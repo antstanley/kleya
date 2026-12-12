@@ -159,7 +159,7 @@ search ~/.config/kleya/    ┘                                              │
 | Extension | Parser |
 |---|---|
 | `.toml` | `toml::from_str` |
-| `.yaml`, `.yml` | `serde_yaml::from_str` |
+| `.yaml`, `.yml` | `serde_saphyr::from_str` |
 | `.json` | `serde_json::from_str` |
 | `.jsonc` | `jsonc_parser::parse_to_serde_value` → `serde_json::from_value` |
 
@@ -186,7 +186,7 @@ Neither expander handles `~user` or environment-variable substitution — `~/` a
 
 - `$HOME` is set. If `HOME` is unset *and* a path starts with `~/`, the expander falls back to the path verbatim; subsequent `fs::read` then surfaces `Io(NotFound)`.
 - One config file per invocation. Layering multiple files is not supported and is documented as out of scope.
-- The four format parsers (`toml`, `serde_yaml`, `serde_json`, `jsonc_parser`) agree on the same `serde` data model for the supported field set. The round-trip property test enforces this.
+- The four format parsers (`toml`, `serde-saphyr`, `serde_json`, `jsonc_parser`) agree on the same `serde` data model for the supported field set. The round-trip property test enforces this.
 
 **Decisions**
 

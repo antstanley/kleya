@@ -11,7 +11,7 @@
 ```
 kleya/
 ├── Cargo.toml                       # workspace manifest + dependency catalog
-├── rust-toolchain.toml              # pinned 1.95.0
+├── rust-toolchain.toml              # pinned 1.100.1
 ├── clippy.toml                      # pedantic-adjacent lints
 ├── deny.toml                        # cargo-deny config (licenses + advisories)
 ├── lefthook.yml                     # pre-push hook

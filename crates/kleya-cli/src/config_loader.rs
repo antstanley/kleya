@@ -33,17 +33,19 @@ fn parse_by_ext(path: &Path, text: &str) -> Result<Config> {
         .to_ascii_lowercase();
     match ext.as_str() {
         "toml" => toml::from_str(text).map_err(map_serde),
-        "yaml" | "yml" => serde_yaml::from_str(text).map_err(map_serde),
+        "yaml" | "yml" => serde_saphyr::from_str(text).map_err(map_serde),
         "json" => serde_json::from_str(text).map_err(map_serde),
         "jsonc" => {
-            let json =
-                jsonc_parser::parse_to_serde_value(text, &jsonc_parser::ParseOptions::default())
-                    .map_err(|e| Error::ConfigInvalid {
-                        reason: format!("jsonc: {e}"),
-                    })?
-                    .ok_or_else(|| Error::ConfigInvalid {
-                        reason: "jsonc empty".into(),
-                    })?;
+            let json = jsonc_parser::parse_to_serde_value::<Option<serde_json::Value>>(
+                text,
+                &jsonc_parser::ParseOptions::default(),
+            )
+            .map_err(|e| Error::ConfigInvalid {
+                reason: format!("jsonc: {e}"),
+            })?
+            .ok_or_else(|| Error::ConfigInvalid {
+                reason: "jsonc empty".into(),
+            })?;
             serde_json::from_value(json).map_err(map_serde)
         }
         other => Err(Error::ConfigInvalid {

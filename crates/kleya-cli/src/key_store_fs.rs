@@ -12,7 +12,7 @@ use kleya_core::{
     ports::key_store::KeyStore,
     Error, Result,
 };
-use ssh_key::{rand_core::OsRng, Algorithm, PrivateKey};
+use ssh_key::{getrandom::SysRng, rand_core::UnwrapErr, Algorithm, PrivateKey};
 
 const DIR_MODE: u32 = 0o700;
 const FILE_MODE: u32 = 0o600;
@@ -79,7 +79,7 @@ impl KeyStore for FsKeyStore {
 
     fn generate(&self, name: &KeyName) -> Result<KeyPair> {
         self.ensure_dir()?;
-        let key = PrivateKey::random(&mut OsRng, Algorithm::Ed25519).map_err(|e| {
+        let key = PrivateKey::random(&mut UnwrapErr(SysRng), Algorithm::Ed25519).map_err(|e| {
             Error::ConfigInvalid {
                 reason: format!("ed25519: {e}"),
             }

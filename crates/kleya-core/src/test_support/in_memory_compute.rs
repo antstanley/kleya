@@ -151,10 +151,7 @@ impl CloudCompute for InMemoryCompute {
                         return false;
                     }
                 }
-                if !filter.states.is_empty() && !filter.states.contains(&i.state) {
-                    return false;
-                }
-                true
+                filter.states.is_empty() || filter.states.contains(&i.state)
             })
             .cloned()
             .collect();

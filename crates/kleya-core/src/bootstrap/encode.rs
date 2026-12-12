@@ -39,7 +39,7 @@ pub fn encode_user_data(raw: &str) -> Result<String> {
         b64.len() <= USER_DATA_BASE64_BYTES_MAX,
         "base64 of gzipped data must respect the derived ceiling"
     );
-    debug_assert!(!b64.is_empty());
+    debug_assert_ne!(b64, "");
     Ok(b64)
 }
 
@@ -64,7 +64,7 @@ pub fn encode_user_data_passthrough(raw: &str) -> Result<String> {
         b64.len() <= USER_DATA_BASE64_BYTES_MAX,
         "base64 of raw data must respect the derived ceiling"
     );
-    debug_assert!(!b64.is_empty());
+    debug_assert_ne!(b64, "");
     Ok(b64)
 }
 
@@ -75,7 +75,7 @@ mod tests {
     #[test]
     fn encodes_small_script() {
         let s = encode_user_data("#!/usr/bin/env bash\necho hi\n").expect("encodes");
-        assert!(!s.is_empty());
+        assert_ne!(s, "");
     }
 
     #[test]

@@ -127,7 +127,7 @@ cargo nextest run -p kleya-core --features test-support
 
 # Floci-backed adapter tests (Docker required)
 docker run -d --rm --name kleya-floci -p 4566:4566 \
-  floci/floci@sha256:43f48b8cd04354f356b859cc43a8915a88516df6530d4691159bed39b7e9ea32
+  floci/floci@sha256:8e4febf54c41f18b68d7970e81143fea68ed5f50c54688fae0f23a122587a7b5
 KLEYA_TEST_FLOCI=1 KLEYA_TEST_FLOCI_ENDPOINT=http://localhost:4566 \
 AWS_ACCESS_KEY_ID=test AWS_SECRET_ACCESS_KEY=test AWS_REGION=eu-west-1 \
   cargo nextest run -p kleya-aws --run-ignored all

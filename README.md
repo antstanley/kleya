@@ -50,7 +50,7 @@ cd kleya
 cargo install --path crates/kleya-cli --locked
 ```
 
-Requires the workspace toolchain (Rust 1.95.0; `rust-toolchain.toml` pins it).
+Requires the workspace toolchain (Rust 1.100.1; `rust-toolchain.toml` pins it).
 
 ## Quickstart
 

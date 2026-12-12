@@ -11,7 +11,7 @@ mod tests {
     use super::*;
     #[test]
     fn assets_are_non_empty() {
-        assert!(!SETUP_TEMPLATE.is_empty());
-        assert!(!GHOSTTY_TERMINFO.is_empty());
+        assert_ne!(SETUP_TEMPLATE, "");
+        assert_ne!(GHOSTTY_TERMINFO, "");
     }
 }
