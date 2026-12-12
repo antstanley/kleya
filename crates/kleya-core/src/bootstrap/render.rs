@@ -1,5 +1,5 @@
 use crate::error::{Error, Result};
-use minijinja::{context, Environment};
+use minijinja::{context, Environment, Value};
 
 pub struct BootstrapVars<'a> {
     pub install_ghostty_terminfo: bool,
@@ -58,8 +58,8 @@ pub fn render_with(template: &str, vars: &BootstrapVars<'_>) -> Result<String> {
             install_dev_tools        => vars.install_dev_tools,
             node_major               => vars.node_major,
             python_version           => vars.python_version,
-            extra_pre_lines          => vars.extra_pre_lines,
-            extra_post_lines         => vars.extra_post_lines,
+            extra_pre_lines          => Value::from_iter(vars.extra_pre_lines),
+            extra_post_lines         => Value::from_iter(vars.extra_post_lines),
         })
         .map_err(|e| Error::BootstrapRender {
             reason: e.to_string(),

@@ -7,7 +7,7 @@ This guide is written for both humans and coding agents. It covers the repo layo
 ```
 kleya/
 ├── Cargo.toml                      # workspace + dependency catalog
-├── rust-toolchain.toml             # pinned to 1.95.0
+├── rust-toolchain.toml             # pinned to 1.100.1
 ├── clippy.toml
 ├── deny.toml                       # cargo-deny config (licenses + advisories)
 ├── lefthook.yml                    # pre-push hook: fmt + clippy + Conventional Commits
@@ -52,7 +52,7 @@ kleya/
 ## Required tooling
 
 ```bash
-rustup show active-toolchain   # 1.95.0 (pinned by rust-toolchain.toml)
+rustup show active-toolchain   # 1.100.1 (pinned by rust-toolchain.toml)
 cargo nextest --version        # cargo install cargo-nextest --locked
 cargo llvm-cov --version       # cargo install cargo-llvm-cov --locked
 cargo deny --version           # cargo install cargo-deny --locked
@@ -107,7 +107,7 @@ cargo nextest run -p kleya-core --features test-support
 
 ```bash
 docker run -d --rm --name kleya-floci -p 4566:4566 \
-  floci/floci@sha256:43f48b8cd04354f356b859cc43a8915a88516df6530d4691159bed39b7e9ea32
+  floci/floci@sha256:8e4febf54c41f18b68d7970e81143fea68ed5f50c54688fae0f23a122587a7b5
 
 KLEYA_TEST_FLOCI=1 KLEYA_TEST_FLOCI_ENDPOINT=http://localhost:4566 \
 AWS_ACCESS_KEY_ID=test AWS_SECRET_ACCESS_KEY=test AWS_REGION=eu-west-1 \
@@ -200,7 +200,7 @@ Body should explain the "why" — the "what" is in the diff.
 | `cargo llvm-cov --workspace --fail-under-lines 50` | Yes |
 | Floci integration test (`floci` job) | **No** (continue-on-error; see above) |
 
-All third-party actions are pinned to commit SHAs with a human-readable version comment. When you update an action, look up the new SHA via `gh api repos/<owner>/<repo>/git/refs/tags/<tag> -q '.object.sha'` (deref the tag object for annotated tags).
+All third-party GitHub Actions are locked in `.github/workflows/actions.lock` via `gh actions-lock` (`github/gh-actions-lock`). After adding or bumping an action ref in any workflow, run `gh actions-lock` to narrow tags and update the lockfile, and `gh actions-lock --verify` to validate.
 
 ## Release process (cargo-dist)
 
@@ -243,12 +243,11 @@ git push origin v$NEW               # triggers release.yml
 
 ### After `dist generate`
 
-If you ever re-run `dist generate --mode=ci` (e.g. when bumping `cargo-dist-version`), the regenerated `release.yml` uses unpinned action refs (`actions/checkout@v6` etc.). **Re-apply the SHA pins** so the release workflow stays consistent with `ci.yml`'s supply-chain policy. The `allow-dirty = ["ci"]` setting in `[workspace.metadata.dist]` lets dist tolerate this; without it, `dist host` would abort on the tag push.
+If you ever re-run `dist generate --mode=ci` (e.g. when bumping `cargo-dist-version`), run `gh actions-lock` afterward so `.github/workflows/actions.lock` stays in sync with `release.yml`. The `allow-dirty = ["ci"]` setting in `[workspace.metadata.dist]` lets dist tolerate narrowed action refs in `release.yml`; without it, `dist host` would abort on the tag push.
 
 ## Things in flux
 
 - **Floci `CreateLaunchTemplate`.** The `floci` CI job runs in advisory mode (`continue-on-error: true`). Re-gate (drop the flag) once Floci ships the op or the test is rewritten.
-- **`rustls-webpki` advisories** (RUSTSEC-2026-0098 / 0099 / 0104). Currently ignored in `deny.toml` because upstream hasn't shipped patched 0.101.x / 0.103.x. Remove the ignores when `cargo update` resolves to fixed versions.
 
 ## Pointers
 

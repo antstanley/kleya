@@ -362,9 +362,7 @@ async fn build_template_spec(
     if let Some(t) = template_cfg {
         tags.extend(t.tags.iter().cloned());
     }
-    let security_group_ids = template_cfg
-        .map(|t| t.security_group_ids.clone())
-        .unwrap_or_default();
+    let security_group_ids = template_cfg.map_or_default(|t| t.security_group_ids.clone());
     let subnet_id = template_cfg.and_then(|t| t.subnet_id.clone());
     Ok(TemplateSpec {
         name: template_name,

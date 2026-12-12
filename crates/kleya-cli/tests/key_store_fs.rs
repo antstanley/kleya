@@ -47,5 +47,5 @@ fn fingerprint_is_deterministic_and_well_formatted() {
     assert_eq!(fp1, fp2, "fingerprint must be deterministic");
     let s = fp1.as_str();
     assert_eq!(s.len(), 47, "aa:bb:... format is 47 chars");
-    assert!(s.chars().filter(|c| *c == ':').count() == 15);
+    assert_eq!(s.chars().filter(|c| *c == ':').count(), 15);
 }

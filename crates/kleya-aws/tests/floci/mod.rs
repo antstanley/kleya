@@ -10,12 +10,11 @@ use std::sync::OnceLock;
 
 pub const FLOCI_ENDPOINT_ENV: &str = "KLEYA_TEST_FLOCI_ENDPOINT";
 pub const FLOCI_ENABLE_ENV: &str = "KLEYA_TEST_FLOCI";
-// Pinned to the floci/floci:latest manifest digest captured 2026-05-18 via
-// `curl -H 'Accept: application/vnd.docker.distribution.manifest.v2+json' \
-//   "https://registry-1.docker.io/v2/floci/floci/manifests/latest"`.
+// Pinned to the floci/floci:latest manifest digest captured 2026-12-12 via
+// Docker Hub API (`floci/floci:latest`, published 2026-11-30).
 // Re-pin (and update this comment) when a newer Floci release is adopted.
 pub const FLOCI_IMAGE: &str =
-    "floci/floci@sha256:43f48b8cd04354f356b859cc43a8915a88516df6530d4691159bed39b7e9ea32";
+    "floci/floci@sha256:8e4febf54c41f18b68d7970e81143fea68ed5f50c54688fae0f23a122587a7b5";
 pub const FLOCI_PORT: u16 = 4566;
 
 static STARTED: OnceLock<()> = OnceLock::new();
