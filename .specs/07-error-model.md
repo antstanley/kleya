@@ -31,7 +31,7 @@ Malformed or conflicting forwarding plans return ConfigInvalid (2). Missing tran
 | 6 | LaunchWaitTimeout | Instance did not reach Running within the wait budget |
 | 7 | KeyMismatch, KeyOrphaned, KeyFileMode, UnsupportedKeyAlgorithm | Local or cloud key problem |
 | 8 | CloudInitFailed | Bootstrap SSH command failed or exceeded its 900-second budget |
-| 9 | NoPublicDns, UnmanagedInstance | Attachment lacks an endpoint or eligible key fallback |
+| 9 | NoPublicDns, UnmanagedInstance | Missing endpoint, ineligible key fallback or unmanaged target for a selected preset |
 | 10 | UserAborted | Confirmation declined |
 | 70 | Adapter | Provider failure |
 | 74 | Io | Local I/O or failed process replacement |

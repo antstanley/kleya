@@ -2,7 +2,7 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://kleya.dev/schemas/canonical-types.schema.json",
   "title": "kleya canonical types",
-  "description": "Select a definition by fragment. Config describes the populated record. Error and Deadline are documentation projections. JsonList describes list payloads.",
+  "description": "Select a definition by fragment. Config describes the populated record before attachment checks. Error, Deadline, BootstrapVars and command plans are documentation projections. JsonList and session records describe wire formats.",
   "$defs": {
     "InstanceName": {
       "type": "string",
@@ -1191,12 +1191,10 @@
           ]
         },
         "listen": {
-          "type": "string",
-          "minLength": 1
+          "type": "string"
         },
         "connect": {
-          "type": "string",
-          "minLength": 1
+          "type": "string"
         }
       }
     },
@@ -1210,12 +1208,10 @@
       ],
       "properties": {
         "local": {
-          "type": "string",
-          "minLength": 1
+          "type": "string"
         },
         "remote": {
-          "type": "string",
-          "minLength": 1
+          "type": "string"
         },
         "mode": {
           "const": "rsync-push",
@@ -1271,6 +1267,237 @@
             "env-file"
           ],
           "default": "env-only"
+        }
+      }
+    },
+    "BootstrapVars": {
+      "type": "object",
+      "description": "Inputs to the embedded template renderer before render-time checks.",
+      "additionalProperties": false,
+      "required": [
+        "install_ghostty_terminfo",
+        "enable_credential_forwarding",
+        "ghostty_terminfo_source",
+        "install_dev_tools",
+        "node_major",
+        "python_version",
+        "extra_pre_lines",
+        "extra_post_lines"
+      ],
+      "properties": {
+        "install_ghostty_terminfo": {
+          "type": "boolean"
+        },
+        "enable_credential_forwarding": {
+          "type": "boolean"
+        },
+        "ghostty_terminfo_source": {
+          "type": "string"
+        },
+        "install_dev_tools": {
+          "type": "boolean"
+        },
+        "node_major": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 255
+        },
+        "python_version": {
+          "type": "string"
+        },
+        "extra_pre_lines": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "extra_post_lines": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        }
+      }
+    },
+    "LaunchPlan": {
+      "type": "object",
+      "description": "Resolved core plan. The CLI dry-run line omits regenerate_key.",
+      "additionalProperties": false,
+      "required": [
+        "template",
+        "instance_name",
+        "key_name",
+        "ami_id",
+        "regenerate_key"
+      ],
+      "properties": {
+        "template": {
+          "$ref": "#/$defs/TemplateName"
+        },
+        "instance_name": {
+          "$ref": "#/$defs/InstanceName"
+        },
+        "key_name": {
+          "$ref": "#/$defs/KeyName"
+        },
+        "ami_id": {
+          "$ref": "#/$defs/AmiId"
+        },
+        "regenerate_key": {
+          "type": "boolean"
+        }
+      }
+    },
+    "SshCommand": {
+      "type": "object",
+      "description": "Program and argument vector before execution-only options.",
+      "additionalProperties": false,
+      "required": [
+        "program",
+        "args"
+      ],
+      "properties": {
+        "program": {
+          "type": "string"
+        },
+        "args": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        }
+      }
+    },
+    "ConnectPlan": {
+      "type": "object",
+      "description": "Attachment plan before session preparation. No grant values.",
+      "additionalProperties": false,
+      "required": [
+        "command",
+        "credentials",
+        "paths",
+        "target",
+        "instance_id",
+        "endpoint",
+        "key_path"
+      ],
+      "properties": {
+        "command": {
+          "$ref": "#/$defs/SshCommand"
+        },
+        "credentials": {
+          "$ref": "#/$defs/SshCredentialsCfg"
+        },
+        "paths": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/PathForward"
+          }
+        },
+        "target": {
+          "type": "string"
+        },
+        "instance_id": {
+          "$ref": "#/$defs/InstanceId"
+        },
+        "endpoint": {
+          "type": "string"
+        },
+        "key_path": {
+          "type": "string"
+        }
+      }
+    },
+    "SessionIdentity": {
+      "type": "object",
+      "description": "Successful describe result. Preset-specific identity rules also apply.",
+      "additionalProperties": false,
+      "required": [
+        "identity",
+        "verified"
+      ],
+      "properties": {
+        "identity": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 256,
+          "pattern": "^[A-Za-z0-9_.@:/+=-]+$"
+        },
+        "verified": {
+          "const": true
+        }
+      }
+    },
+    "SessionGrant": {
+      "type": "object",
+      "description": "Successful issue result. Identity equality, preset allowlist and current time are checked at execution.",
+      "additionalProperties": false,
+      "required": [
+        "identity",
+        "verified",
+        "expires",
+        "values"
+      ],
+      "properties": {
+        "identity": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 256,
+          "pattern": "^[A-Za-z0-9_.@:/+=-]+$"
+        },
+        "verified": {
+          "const": true
+        },
+        "expires": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 18446744073709551615
+        },
+        "values": {
+          "type": "object",
+          "minProperties": 1,
+          "additionalProperties": {
+            "type": "string",
+            "pattern": "\\S",
+            "not": {
+              "pattern": "\\u0000"
+            }
+          }
+        }
+      }
+    },
+    "SessionPacket": {
+      "type": "object",
+      "description": "Serialized packet before base64 encoding. The local fingerprint is skipped. The packet size limit is enforced in bytes.",
+      "additionalProperties": false,
+      "required": [
+        "generation",
+        "expires",
+        "git",
+        "values"
+      ],
+      "properties": {
+        "generation": {
+          "type": "string"
+        },
+        "expires": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 18446744073709551615
+        },
+        "git": {
+          "type": "boolean"
+        },
+        "values": {
+          "type": "object",
+          "minProperties": 1,
+          "additionalProperties": {
+            "type": "string",
+            "pattern": "\\S",
+            "not": {
+              "pattern": "\\u0000"
+            }
+          }
         }
       }
     }

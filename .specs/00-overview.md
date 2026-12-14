@@ -63,14 +63,14 @@ Operators who drive agentic coding sessions on disposable cloud boxes need a rep
                                        ┌────────────────────────────────┐
                                        │     kleya-bootstrap-assets     │
                                        │  setup_devbox.sh.j2            │
-                                       │  ghostty.terminfo              │
+                                       │  ghostty.terminfo, session.py  │
                                        └────────────────────────────────┘
 ```
 
 - **`kleya-cli`** parses argv, loads config, builds adapter instances, and dispatches subcommand orchestration.
 - **`kleya-core`** holds all domain types, ports, and orchestration. It reads an optional bootstrap override and keeps AWS SDK types outside core.
-- **`kleya-aws`** implements `CloudCompute` against the AWS SDK. Errors wrap into `kleya_core::Error::Adapter`.
-- **`kleya-bootstrap-assets`** embeds the user-data template and `ghostty.terminfo` source via `include_str!`.
+- **`kleya-aws`** implements `CloudCompute` against the AWS SDK. SDK failures wrap into `kleya_core::Error::Adapter`.
+- **`kleya-bootstrap-assets`** embeds the user-data template and the Ghostty and optional session helper sources via `include_str!`.
 
 ---
 
@@ -104,6 +104,7 @@ Operators who drive agentic coding sessions on disposable cloud boxes need a rep
 | Bootstrap | Embedded `setup_devbox.sh.j2` rendered via `minijinja` | Ghostty terminfo installed server-side via `tic` |
 | Key storage | `FsKeyStore` at `~/.config/kleya/keys` (0700; pem 0600) | Ed25519, OpenSSH format, EC2-style MD5-of-DER-SPKI fingerprints |
 | Concurrency | `tokio` current-thread runtime | SIGINT propagates via `CancellationToken` → `Error::Cancelled` (exit 130) |
+| SSH attachment | [TCP and socket forwards, rsync push and optional session grants](06-launch-and-connect.md#argv-assembly) | [Session authorization](11-credentials-and-sso.md#session-provider-contract) is independent of provisioning. |
 | Telemetry | `tracing` + `tracing-subscriber` | Default text; `--log-format json` switches layers |
 | Release | `cargo-dist`, tag-triggered | Targets: `{x86_64,aarch64}-{unknown-linux-gnu,apple-darwin}` |
 

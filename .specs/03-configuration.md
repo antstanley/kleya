@@ -26,9 +26,9 @@ Serde supplies missing defaults and rejects unknown fields. No files are merged.
 
 [Config::parse](../crates/kleya-core/src/parsed_config.rs) validates the record and retains a raw copy.
 Dispatch applies provider and region separately, with flags before KLEYA environment bindings before file defaults.
-The AWS clients receive the resulting explicit region. The AWS profile order is `--profile`, `KLEYA_PROFILE`, nonblank `AWS_PROFILE`, then a non-default file profile. With no selection, the SDK resolves its own defaults. The file value `default` leaves SDK behavior intact. A blank selected file value is invalid. If AWS_PROFILE is present but empty or whitespace-only, skip it when considering the file. If that leaves no selection, explicitly pass the named default profile to both SDK loaders. An unset AWS_PROFILE with no selection leaves the SDK override unset.
+The AWS clients receive the resulting explicit region. The AWS profile order is `--profile`, `KLEYA_PROFILE`, nonblank `AWS_PROFILE`, then a non-default file profile. With no selection, the SDK resolves its own defaults. The file value `default` leaves SDK behavior intact. A blank selected file value is invalid. If AWS_PROFILE is present but empty or whitespace-only, skip it when considering the file. If that leaves no selection, explicitly pass the named default profile to the shared SDK loader. An unset AWS_PROFILE with no selection leaves the SDK override unset.
 
-If no file matches and no `--config` is supplied, `Config::default()` is used directly and `Config::validate()` runs against the defaults (it always passes — the defaults are the canonical "valid" baseline).
+If no file matches and neither `--config` nor `KLEYA_CONFIG` supplies a path, `Config::default()` is used directly and `Config::validate()` runs against the defaults (it always passes — the defaults are the canonical "valid" baseline).
 
 `kleya config path` prints the resolved path or `<defaults; no file loaded>` when no file was used.
 
@@ -121,16 +121,17 @@ Serde fills omitted top-level fields from defaults. Individual template entries 
 | `defaults.ami_alias` | `"amazon-linux-2023-arm64"` | Resolved via SSM at launch time |
 | `bootstrap.user_data_path` | `None` | Embedded `setup_devbox.sh.j2` is used |
 | `bootstrap.install_ghostty_terminfo` | `true` | Both embedded render paths use this switch. Opaque scripts bypass rendering. |
+| `bootstrap.enable_credential_forwarding` | `false` | Enables the embedded session helper and SSH environment support. |
 | `ssh.user` | `"ec2-user"` | AL2023 |
 | `ssh.tmux` | `true` | `tmux new-session -A -s <session>` appended to argv |
 | `ssh.tmux_session` | `"kleya"` | ConnectService checks CLI overrides and configured session names used with credential presets |
 | `ssh.term` | `"xterm-256color"` | Sent via `ssh -o SetEnv TERM=…`; avoids "missing or unsuitable terminal" when the local `$TERM` (e.g. `xterm-ghostty`) has no terminfo on the remote. `""` forwards the local `$TERM` unchanged |
 | `ssh.extra_args` | `[]` | |
 | `keys.dir` | `"~/.config/kleya/keys"` | Created at mode `0o700`; pem files at `0o600` |
-| `keys.default_key_name` | `"kleya-default"` | Used as the `kleya:key` tag fallback on unmanaged-but-managed-tag-bearing instances |
+| `keys.default_key_name` | `"kleya-default"` | Fallback for a managed instance lacking a `kleya:key` tag |
 | `templates` | `[]` | Zero templates is valid — the zero-config `default` template is created on demand |
 
-Default network selection uses availability zone then subnet ID and the kleya-default group. See [launch](06-launch-and-connect.md).
+Automatic template creation resolves a subnet by zone then ID and selects the kleya-default group. Only the group reaches the AWS template request. See [launch](06-launch-and-connect.md).
 
 ---
 
@@ -149,6 +150,8 @@ Default network selection uses availability zone then subnet ID and the kleya-de
 - `defaults.spot_type` is `"one-time" | "persistent"`.
 
 Validation failures return ConfigInvalid with status 2. Nested errors can identify a rule without naming the full field path or template index.
+
+Forwarding entries deserialize as strings. Attachment checks endpoint grammar, nonempty directories, duplicates and raw-option conflicts after combining config and flags. A selected preset also requires empty `ssh.extra_args`, a nonempty ASCII login containing only letters, digits, underscores, dots or hyphens with no leading hyphen, and a terminal value without whitespace. See [attachment](06-launch-and-connect.md#argv-assembly).
 
 Two other limits apply at load time, before `validate()`:
 
@@ -182,7 +185,7 @@ search ~/.config/kleya/    ┘                                              │
 | `.json` | `serde_json::from_str` |
 | `.jsonc` | `jsonc_parser::parse_to_serde_value` → `serde_json::from_value` |
 
-Anything else returns `ConfigInvalid { reason: "unknown config extension: <ext>" }`. Serde / parser errors are wrapped in `ConfigInvalid { reason: "parse: <display>" }`.
+Anything else returns `ConfigInvalid { reason: "unknown config extension: <ext>" }`. Deserialization failures use `ConfigInvalid` with a `parse:` prefix. JSONC syntax errors use `jsonc:` and a missing JSONC value gives `jsonc empty`.
 
 The [round-trip tests](../crates/kleya-cli/tests/config_roundtrip.rs) compare defaults across TOML, YAML and JSON and parse a separate commented JSONC fixture.
 
@@ -194,16 +197,16 @@ The loader applies `shellexpand::tilde` to the selected path. ParsedConfig expan
 
 ## Template consumers
 
-The [schema](canonical-types.schema.json) describes populated Config records.
+The [schema](canonical-types.schema.json) describes populated Config records. Empty forwarding strings can reach this record before attachment validation.
 Defaults carries compute choices, BootstrapCfg supplies launch rendering options, SshCfg controls attachment and KeysCfg holds local storage settings. Each TemplateCfg contains optional overrides and TagCfg key/value pairs.
 
 ParsedConfig::template returns the first matching name in file order. Duplicate names are accepted.
 
 Explicit template create and update take CLI key, type and AMI before corresponding template values.
 Key and type fall back to global defaults. AMI can remain absent.
-These commands copy configured network fields and tags and use `--user-data` or an embedded render with the configured Ghostty setting.
+These commands copy configured network fields and tags into TemplateSpec and use `--user-data` or an embedded render with the configured Ghostty setting.
 Automatic creation during launch uses the named entry's tags, global compute and bootstrap defaults,
-the resolved AMI and the default network. Existing provider templates bypass that creation path.
+the resolved AMI and the default network. The [EC2 builder](04-provider-port.md#aws-adapter--awsec2) omits subnet_id on both paths. Existing provider templates bypass that creation path.
 
 ## Assumptions and open questions
 

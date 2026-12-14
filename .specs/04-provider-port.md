@@ -79,7 +79,7 @@ handles each operation separately.
 
 `instance_list(InstanceFilter { managed_only: true, .. })` matches **key AND value** — `tag:kleya:managed=true`. A tag with key `kleya:managed` and any other value is not a managed instance. The AWS adapter translates this into a `tag:kleya:managed=true` describe-instances filter.
 
-The EC2 implementation follows DescribeInstances continuation tokens and applies the managed and name filters in the request. After mapping it filters by the optional state shortlist. Template listing also consumes the SDK paginator.
+The EC2 implementation follows DescribeInstances continuation tokens and applies the managed and name filters in the request. After mapping it filters by the optional state shortlist. Template listing also consumes the SDK paginator. It skips records with missing or invalid names or IDs and negative latest versions. A missing latest version becomes zero.
 
 ### Deterministic resolution
 
@@ -153,11 +153,11 @@ Production impl is `AdjAnimalIdGen` — two static word lists indexed by `System
 
 ## AWS adapter — `AwsEc2`
 
-[crates/kleya-aws/src/ec2.rs](../crates/kleya-aws/src/ec2.rs). Implements `CloudCompute` against `aws-sdk-ec2` plus `aws-sdk-ssm` (for the AMI alias resolver). Three deliberate design points:
+[crates/kleya-aws/src/ec2.rs](../crates/kleya-aws/src/ec2.rs). Implements `CloudCompute` against `aws-sdk-ec2` plus `aws-sdk-ssm` (for the AMI alias resolver). The adapter has three integration points.
 
-1. **Client-injection.** The `AwsEc2` struct holds `Arc<Ec2Client>` and `Arc<SsmClient>` so test code in `kleya-aws` can build them against a Floci emulator endpoint via `client::build_ec2_client(region, endpoint_url)`. Production calls pass `None`; tests pass `Some("http://localhost:4566")` plus static `test`/`test` credentials. `kleya-core` never sees this knob.
-2. **Builder mapping is centralised in `build_request_launch_template_data`.** This is the one place `TemplateSpec` becomes a `RequestLaunchTemplateData`. Per-field rules: empty `security_group_ids` is omitted entirely (rather than `Some(vec![])`) so AWS applies the VPC default SG; `MarketKind::OnDemand` omits the market-options field; `ami_id` is only set when explicitly supplied.
-3. **Error surface.** `AwsError::Sdk` wraps a `BoxError`, `AwsError::MissingField` wraps a static `&'static str`, `AwsError::SsmMissing` wraps an SSM parameter name. The `From<AwsError> for kleya_core::Error` impl calls `Error::adapter("aws-ec2", e)`, so the public error always carries the provider tag.
+1. **Client-injection.** The `AwsEc2` struct holds `Arc<Ec2Client>` and `Arc<SsmClient>` so test code in `kleya-aws` can build them against a Floci emulator endpoint via `client::build_ec2_client(region, endpoint_url)`. The [Floci harness](../crates/kleya-aws/tests/floci/mod.rs) supplies its endpoint to that wrapper. CI supplies test credentials. Production [dispatch](../crates/kleya-cli/src/dispatch.rs) calls `client::load_config(region, None, profile)` once to construct both clients. `kleya-core` never sees this knob.
+2. **Builder mapping is centralised in `build_request_launch_template_data`.** This is the one place `TemplateSpec` becomes a `RequestLaunchTemplateData`. Per-field rules: empty `security_group_ids` is omitted entirely (rather than `Some(vec![])`) so AWS applies the VPC default SG; `MarketKind::OnDemand` omits the market-options field; `ami_id` supplies the image when present. Neither `ami_alias` nor `subnet_id` is mapped. Automatic creation still performs both lookups. Only the AMI result determines a request field. RunInstances does not supply a subnet override either.
+3. **Error surface.** `AwsError::Sdk` wraps a `BoxError`, `AwsError::MissingField` wraps a static `&'static str`, `AwsError::SsmMissing` wraps an SSM parameter name. `PostconditionViolated` carries the operation and detail. The `From<AwsError> for kleya_core::Error` impl calls `Error::adapter("aws-ec2", e)`, so the public error always carries the provider tag.
 
 ### Template versions
 
@@ -228,4 +228,5 @@ The CLI dev dependency enables test-support during workspace tests. The isolated
 
 **Open questions**
 
-- (None at this stage.)
+- Should the EC2 adapter send the resolved or configured subnet, or should core stop requiring a subnet lookup?
+- How should the adapter satisfy the port’s absence check when the read after key deletion fails?

@@ -26,9 +26,9 @@ Every option falls back so `kleya launch` with no flags and no config file works
 | `profile` | SDK chain | AWS profile selection follows the configuration precedence rules for AMI lookup and EC2 operations alike. |
 | `template` | `default` | `--template <name>` → built-in `"default"`; auto-created if missing |
 | `instance_type` | `m8g.xlarge` | CLI override or provider template. Automatic creation uses defaults.instance_type. |
-| `market` | `spot` | Template creation uses defaults.market. Explicit spot sets request options. On-demand omits the request override. |
+| `market` | `spot` | Template creation uses defaults.market. Explicit spot sets one-time request options even for a persistent template. On-demand omits the request override. |
 | `ami_id` | resolved at launch | SSM for default alias `/aws/service/ami-amazon-linux-latest/al2023-ami-kernel-default-arm64` |
-| `subnet_id` | first subnet of default VPC | `resolve_default_subnet()` — lowest AZ, then lowest subnet ID |
+| `subnet_id` | resolved for template construction | Lowest zone, then lowest ID in the default VPC response. EC2 receives no subnet selection. |
 | `security_group_ids` | `kleya-default` SG | `ensure_default_security_group("kleya-default")`; opens `22/tcp` from `0.0.0.0/0` |
 | `key_name` | `kleya-default` | Key from the provider default version, otherwise keys.default_key_name |
 | Instance `Name` tag | `kleya-<adj>-<animal>` | `AdjAnimalIdGen::name()`; matches `^[a-z0-9][a-z0-9-]{0,62}$` |
@@ -79,9 +79,9 @@ The default security group permits SSH from all IPv4 addresses. See [open questi
    ↑ wait_or_cancel observes the token without waiting a full interval
 ```
 
-A failure leaves existing resources in place. List shows managed instances, but does not inventory keys, security groups or templates.
+Provisioning has no general rollback. Key regeneration can remove an existing registration. List shows managed instances, but does not inventory keys, security groups or templates.
 
-The dry-run path resolves the plan once and returns before key reconciliation or provisioning. Dispatch prints `template=<name> instance=<name> key=<name> ami=<id>` in that order with a final newline. No attach or wait follows.
+LaunchPlan carries template, instance_name, key_name, ami_id and regenerate_key. The AMI lookup also runs for an existing template, whose image the launch request does not override. The dry-run path resolves the plan once and returns before key reconciliation or provisioning. Dispatch prints `template=<name> instance=<name> key=<name> ami=<id>` in that order with a final newline. No attach or wait follows.
 
 ---
 
@@ -113,11 +113,11 @@ Dry-run skips these checks and cannot establish whether regeneration is needed.
 
 ## `ConnectService::plan` orchestration
 
-The plan records selected names and delivery policy only. For execution with a preset selected, resolve a managed target, confirm the destination and display the intended source identity without secrets. Reject an unverified identity, unsupported capability or ambiguous source before granting access. The print branch returns before execution.
+ConnectPlan includes an SshCommand (program and ordered args), instance ID, endpoint, login target, key path and ordered sync paths. Its credential field contains only preset flags and delivery policy. For execution with a preset selected, resolve a managed target, confirm the destination and display the intended source identity without secrets. Reject an unverified identity, unsupported capability or ambiguous source before granting access. The print branch returns before execution.
 After readiness, before any requested directory sync or attachment, reconcile the requested set with any prior Kleya-managed session state. Disablement, including an empty selection, removes stale grants on supported boxes. Abort on cleanup or preparation failure. Report incomplete cleanup without values. Existing shells can retain earlier values. Reattachment does not refresh those shells.
 
 Append ad-hoc entries after configured entries in each list. A listener is a bare decimal port, host:port or absolute Unix socket path. A destination is host:port or an absolute Unix socket path. Use brackets for IPv6 and decimal ports 1 through 65535. CLI forwarding joins listener and destination with a colon outside brackets. Socket paths containing colons are unsupported. Reject empty hosts, malformed addresses and relative sockets. Non-loopback listeners require an explicit address.
-Reject duplicate normalized listeners within a direction and duplicate sync destinations. Reject typed forwards combined with raw forwarding options in extra_args. Validate the complete plan before side effects. The preview returns before sync.
+Reject duplicate normalized listeners within a direction and duplicate sync destinations. Reject typed forwards combined with raw forwarding options in extra_args. Dispatch validates the merged forwarding options before provisioning. The sync step checks all local source directories after session preparation and before the first transfer. The preview returns before sync.
 
 [crates/kleya-core/src/commands/connect.rs](../crates/kleya-core/src/commands/connect.rs).
 
@@ -153,12 +153,12 @@ The CLI's `Cmd::Connect` arm then:
 
 ### Argv assembly
 
-The git preset permits agent access only for the selected SSH session and copies only explicitly selected public identity fields. It never copies a complete configuration file. The github preset governs GitHub CLI access separately. Reject conflicting raw forwarding options for managed presets. Keep secret values out of argv, previews, tracing and errors.
+The git preset permits agent access only for the selected SSH session and copies only explicitly selected public identity fields. It never copies a complete configuration file. The github preset governs GitHub CLI access separately. Any selected preset rejects all raw SSH arguments and enforces the [user and terminal checks](03-configuration.md#validation). With typed forwarding alone, the conflict check targets raw forwarding and connection-sharing options. Keep secret values out of argv, previews, tracing and errors.
 
-Emit normalized forwards in order after configured extra arguments and before the TTY and destination arguments. Require successful forwarding setup. Forwards last only for the SSH process. A denied bind fails attachment without broadening the listen address.
+Emit normalized forwards in order after configured extra arguments and before the TTY and destination arguments. Port forwarding sets `ExitOnForwardFailure=yes`, `ControlMaster=no` and `ControlPath=none`. Forwards last only for the SSH process. SSH reports bind failures after process replacement. Kleya can run cleanup on a failed sync, final check or exec, but cannot intercept failures once SSH takes over.
 After readiness and any authorized session preparation, before process replacement, run requested rsync-push entries sequentially with the resolved identity, endpoint and host-key policy. Copy directory contents without deleting unrelated destination files. Expand a leading home shorthand on the corresponding host. Stop on first failure. Earlier copies can remain. If session credentials were prepared, invoke the same cleanup as for failed attachment. No supervisor or live mounts are involved.
 
-Session setup, credential-bearing SSH and associated syncs ignore local SSH configuration and restrict authentication to the selected key. The interactive command uses SendEnv for KLEYA_SESSION and invokes the session helper instead of direct tmux. Git adds `-A` only during execution. After sync, Kleya rechecks grant expiry and the selected Git agent fingerprint before replacing the process.
+Session setup, credential-bearing SSH and associated syncs ignore local SSH configuration and restrict authentication to the selected key. The interactive command uses SendEnv for KLEYA_SESSION and invokes the session helper instead of direct tmux. Git adds `-A` only during execution. The helper receives `open`, the delivery mode and, when tmux is enabled, the session name. After sync, Kleya rechecks grant expiry and the selected Git agent fingerprint before replacing the process.
 An empty selection calls cleanup independently of SSH environment support. If the helper is absent but the session directory remains, cleanup fails. For replacements, Kleya clears prior grants after all confirmations and before requesting new values. See the [provider contract](11-credentials-and-sso.md#session-provider-contract). Without presets, ConnectService::build_command constructs the following SSH invocation.
 
 ```
@@ -251,7 +251,7 @@ Four unit tests pin the truth table; see [02-cli-surface.md](02-cli-surface.md) 
 | no flags | Wait for `Running`, print `id name dns` followed by a `connect with: kleya connect <name>` hint, exit 0. Operator runs that next. |
 | `--wait-bootstrap` | Print the hint, probe TCP 22 and wait for cloud-init without attaching. |
 | `--connect` | After Running, probe TCP 22, wait for cloud-init, plan by ID and exec SSH. |
-| `--connect --no-wait-bootstrap` | After `Running`, TCP-probe 22 only, then `execvp` ssh. |
+| `--connect --no-wait-bootstrap` | After Running, probe TCP 22, plan by ID and attach without waiting for cloud-init. |
 
 The `--connect` path reuses the same `ConnectService::plan` as `kleya connect`, with `explicit_instance_id` set to the just-launched id so the resolution skips the tag query.
 
@@ -284,7 +284,7 @@ The service calls `instance_terminate(id)` without a second lookup. Direct ID te
 
 **Assumptions**
 
-- Attachment requires public DNS. A missing endpoint returns `Error::NoPublicDns`.
+- Attachment requires public DNS. When the launch result has no name the connect hint uses the instance ID. A missing endpoint during attachment returns `Error::NoPublicDns`.
 - `ssh-keyscan`-style hostkey-strict mode is not the desired UX. `StrictHostKeyChecking=accept-new` accepts the first key seen and rejects on later mismatches — operators must clear `~/.ssh/known_hosts` to re-accept a recreated instance with a reused name.
 - `cloud-init status --wait` is available on the AL2023 image; the bootstrap script does not need to install it.
 

@@ -23,9 +23,10 @@ The assets live in [crates/kleya-bootstrap-assets/](../crates/kleya-bootstrap-as
 // crates/kleya-bootstrap-assets/src/lib.rs
 pub const SETUP_TEMPLATE: &str   = include_str!("../assets/setup_devbox.sh.j2");
 pub const GHOSTTY_TERMINFO: &str = include_str!("../assets/ghostty.terminfo");
+pub const SESSION_HELPER: &str = include_str!("../assets/session.py");
 ```
 
-A non-empty assertion test guards the two constants. The `ghostty.terminfo` file carries a header comment with the source commit SHA from `ghostty-org/ghostty`; bumping it is an ordinary commit.
+A non-empty assertion test guards the setup and terminfo constants. The renderer supplies [session.py](../crates/kleya-bootstrap-assets/assets/session.py) as `session_helper`. The `ghostty.terminfo` file carries a header comment with the source commit SHA from `ghostty-org/ghostty`; bumping it is an ordinary commit.
 
 ---
 
@@ -66,13 +67,13 @@ The default constructor `BootstrapVars::default_with(GHOSTTY_TERMINFO)` sets:
 
 ## Template body
 
-Enabled images provide session setup, capability detection and cleanup for the login user. Existing templates and opaque overrides receive no automatic modification. A requested mode without matching support fails before credential access and reports the missing capability. No silent switch to persistent delivery occurs.
+With forwarding support enabled, the script installs `/usr/local/bin/kleya-session`, adds `AcceptEnv KLEYA_SESSION`, checks sshd configuration and reloads sshd. Existing templates and opaque overrides receive no automatic modification. A requested mode without matching support fails before credential access and reports the missing capability. No silent switch to persistent delivery occurs.
 
 Cloud-init installs system support as root and runs the developer tool installers under `sudo -H -u ec2-user` with the Amazon Linux login home. The embedded bootstrap installs rsync. Existing boxes and operator-supplied scripts receive no retroactive installation. A transfer requires working rsync on both ends. Pure network forwarding does not require rsync.
 
 The [embedded template](../crates/kleya-bootstrap-assets/assets/setup_devbox.sh.j2) installs the shell, GitHub CLI, tmux, Rust, Node, jj, Python, uv and Claude Code. Remote installation uses network downloads.
 
-1. `{% if install_ghostty_terminfo %} … {% endif %}` and `{% if install_dev_tools %} … {% endif %}` blocks wrap the terminfo install and the dev-tool installs respectively, so either block can be disabled without recompiling.
+1. `{% if install_ghostty_terminfo %} … {% endif %}` and `{% if install_dev_tools %} … {% endif %}` blocks wrap the terminfo install and the optional DNF Development Tools group respectively. The language and agent installers run independently of that group.
 2. A heredoc supplies the embedded source to tic for system-wide installation.
 
 ```bash
@@ -168,7 +169,7 @@ config + flags ─▶ build BootstrapVars (or read override file)
                              │       encode_user_data_passthrough(raw)
                              │                  │
                              ▼                  ▼
-              render(SETUP_TEMPLATE, vars)      base64
+              render_with(SETUP_TEMPLATE, vars)      base64
                              │                  │
                              ▼                  │
               encode_user_data(rendered)        │
@@ -179,7 +180,7 @@ config + flags ─▶ build BootstrapVars (or read override file)
                             TemplateSpec.user_data_base64
                                           │
                                           ▼
-                            CloudCompute::ensure_default_template / template_create
+                            ensure_default_template / template_create / template_update
                                           │
                                           ▼
                                        EC2 RunInstances
@@ -198,14 +199,14 @@ The pure functions `render` and `encode_user_data*` are called from both [comman
 
 - The target OS is Amazon Linux 2023. The script uses `dnf`, `sudo`, and `tic` from `ncurses`. Other distributions would need a different script — operator's responsibility via override.
 - Cloud-init executes the script on first boot. Re-execution can fail on existing clone destinations or append duplicate shell settings.
-- The Ghostty terminfo file at `assets/ghostty.terminfo` is the upstream `ghostty-org/ghostty` source verbatim. `tic -x` accepts it on AL2023.
+- The Ghostty terminfo file at `assets/ghostty.terminfo` is generated from the pinned Ghostty revision. `tic -x` accepts it on AL2023.
 - Operators using `--user-data <path>` know that their script will be executed verbatim by cloud-init; kleya does not lint shebangs or shell syntax.
 
 **Decisions**
 
-- *Embed the user-data and terminfo in the binary.* **No network fetch at launch.** A fresh instance is one base64-decoded blob away from a working environment; nothing to lose if `raw.githubusercontent.com` is having a bad day.
+- *Embed the user-data and terminfo in the binary.* **Kept rendering local.** The remote installation still needs network access.
 - *gzip by default, base64-passthrough for overrides.* **The 16 KiB EC2 cap is the binding constraint; gzip buys ~3-4× headroom on the canonical script.** Operator-supplied scripts are opaque, so we don't add gzip headers they may not expect — pass them through.
-- *minijinja for templating.* **Lighter than full Jinja2 (no Python dep), supports the `{% if %}` blocks we need.** Errors fold into `Error::ConfigInvalid` so the template render path doesn't surface a new error variant.
+- *minijinja for templating.* **Lighter than full Jinja2 (no Python dep), supports the `{% if %}` blocks we need.** Template errors map to `Error::BootstrapRender` (exit 2).
 - *Snapshot the rendered script with `insta`.* **A template change without a corresponding snapshot review is a CI failure.** The rendered shell is what runs on production boxes; any silent change to it is a regression risk.
 - *Compression.* **Selected the best gzip level.** The compressed size determines whether the rendered payload fits.
 

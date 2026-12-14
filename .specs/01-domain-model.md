@@ -56,11 +56,11 @@ InstanceFilter carries name, managed_only and states. EC2 applies the name and o
 A launch-template description, used both for `ensure_default_template` and for explicit `template create / update`:
 
 - `name: TemplateName(String)` (the human handle)
-- `ami_id: Option<AmiId>` and `ami_alias: Option<String>` — at least one must resolve at launch time
+- `ami_id: Option<AmiId>` and `ami_alias: Option<String>` — automatic creation sets the resolved ID. Explicit construction can leave both absent. The EC2 builder reads only the ID
 - `instance_type: String` — passed verbatim to AWS (e.g., `m8g.xlarge`)
 - `key_name: KeyName`
 - `security_group_ids: Vec<SecurityGroupId>` — empty means "let AWS apply the VPC default SG"; the adapter omits the field rather than passing `Some(vec![])`
-- `subnet_id: Option<SubnetId>`
+- `subnet_id: Option<SubnetId>` — retained in core but omitted from the EC2 request
 - `market: MarketKind { Spot | OnDemand }`, `spot_type: SpotType { OneTime | Persistent }`
 - `tags: Vec<Tag>` — `Project=kleya` is always prepended; the four management tags are added at `instance_launch` time, not on the template
 - `user_data_base64: String` — output of [`bootstrap::encode`](../crates/kleya-core/src/bootstrap/encode.rs); see [05-bootstrap-rendering.md](05-bootstrap-rendering.md) for the encoding pipeline
@@ -133,7 +133,7 @@ On non-dry launches, LaunchService observes local presence and asks for the prov
 
 With `--regenerate-key`, the orphan branch deletes the cloud key, generates a local pair and imports the new public key. This flag does not repair a mismatch.
 
-Fingerprints compared are the EC2-style MD5-of-DER-SPKI value (47 chars, colon-separated lowercase hex). The adapter additionally issues a follow-up `DescribeKeyPairs` after `ImportKeyPair` to guard the narrow TOCTOU window where AWS reports `InvalidKeyPair.Duplicate` for a key that was deleted between cache invalidation and the call.
+Fingerprints compared are the EC2-style MD5-of-DER-SPKI value (47 chars, colon-separated lowercase hex). The adapter trusts the cloud fingerprint string without normalizing it. It additionally issues a follow-up `DescribeKeyPairs` after `ImportKeyPair` to guard the narrow TOCTOU window where AWS reports `InvalidKeyPair.Duplicate` for a key that was deleted between cache invalidation and the call.
 
 ## Lifecycle: instance
 
@@ -147,13 +147,13 @@ Mapped at the adapter boundary from EC2 instance state names.
                                   └── Other(String) (unrecognised raw EC2 state)
 ```
 
-`instance_wait_running` polls `Describe*` on `poll_interval` (default 5 s) until `state == Running` or `timeout` (default 600 s) is exceeded. A cancelled `CancellationToken` aborts the sleep immediately and returns `Error::Cancelled { instance }` rather than `Error::LaunchWaitTimeout`.
+`instance_wait_running` polls `Describe*` on `poll_interval` (default 5 s) and returns a Running result before checking elapsed time. With any other state it fails at the timeout (default 600 s) or the attempt cap (whole timeout seconds divided by whole interval seconds, rounded down, plus two). A cancelled `CancellationToken` aborts the sleep immediately and returns `Error::Cancelled { instance }` rather than `Error::LaunchWaitTimeout`.
 
 ---
 
 ## Schema boundaries
 
-[Canonical definitions](canonical-types.schema.json) describe validated values. ManagementTagKey names the management tag keys. InstanceFilter carries optional name, managed-only selection and states. Deadline projects durations in whole seconds and omits the cancellation token. Tag limits count UTF-8 bytes in Rust and characters in JSON Schema.
+[Canonical definitions](canonical-types.schema.json) describe validated values. ManagementTagKey names the management tag keys. InstanceFilter carries optional name, managed-only selection and states. LaunchPlan, ConnectPlan and SshCommand are documentation projections of the [in-process plans](06-launch-and-connect.md), with the key path shown as text. Deadline projects durations in whole seconds and omits the cancellation token. Tag limits count UTF-8 bytes in Rust and characters in JSON Schema.
 
 ## Required query patterns
 
@@ -162,7 +162,7 @@ Mapped at the adapter boundary from EC2 instance state names.
 | Find managed instance by `Name` tag | `instance_list(InstanceFilter { name: Some(handle), managed_only: true, .. })` | `connect`, `terminate` |
 | Resolve an ID | `instance_describe` for connect, `instance_terminate` for termination | Direct ID handles |
 | Confirm a key pair exists | `keypair_fingerprint(KeyName) -> Option<Fingerprint>` | `ensure_keypair` (every non-dry launch) |
-| Find a template by name | `template_get_by_name(TemplateName) -> Option<TemplateSummary>` | `ensure_template`, `template update` |
+| Find a template by name | `template_get_by_name(TemplateName) -> Option<TemplateSummary>` | `build_plan`, `template update` |
 | Lookup default VPC subnet | `resolve_default_subnet() -> SubnetId` | `ensure_template` (lowest AZ, then lowest subnet ID) |
 | Resolve AL2023 AMI by alias | `resolve_ami_alias(&str) -> AmiId` | `build_plan` (`amazon-linux-2023-{arm64,x86_64}`) |
 
@@ -176,7 +176,7 @@ The handle-resolution outcomes (`InstanceNotFound`, single hit, `AmbiguousHandle
 
 - AWS resource IDs match their documented regexes (`i-…`, `sg-…`, `subnet-…`, `ami-…`). Adapter conversions use typed constructors.
 - An instance's `kleya:key` tag value, if present, is itself a valid `KeyName` — written by `instance_launch` from a validated `KeyName`.
-- Tag keys and values fit `TAG_KEY_BYTES_MAX` / `TAG_VALUE_BYTES_MAX`. EC2's own limits (128 / 256) are equal to these caps, so anything EC2 accepts on a `Describe*` round-trip is also accepted by the `Tag::new` validator.
+- Provider tags can exceed local byte caps even when they fit a character limit. Filtering and key selection operate on the tags retained by the mapper.
 
 **Decisions**
 

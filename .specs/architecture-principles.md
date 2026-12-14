@@ -20,6 +20,10 @@ kleya/
 │   │   ├── src/error.rs
 │   │   ├── src/limits.rs
 │   │   ├── src/config.rs
+│   │   ├── src/credentials.rs       # SSH preset policy
+│   │   ├── src/forward.rs           # typed forwards and sync paths
+│   │   ├── src/parsed_config.rs     # validated config view
+│   │   ├── src/json_envelope.rs     # versioned list output
 │   │   ├── src/model/               # InstanceId, KeyName, Region, TemplateSpec, …
 │   │   ├── src/ports/               # CloudCompute, KeyStore, Clock, IdGen
 │   │   ├── src/commands/            # LaunchService, ConnectService, …
@@ -27,7 +31,7 @@ kleya/
 │   │   ├── src/test_support/        # InMemoryCompute, InMemoryKeyStore (feature-gated)
 │   │   └── src/util.rs              # wait_or_cancel — shared async helper
 │   ├── kleya-aws/                   # CloudCompute impl backed by aws-sdk-ec2
-│   │   ├── src/client.rs            # build_ec2_client(region, endpoint_url)
+│   │   ├── src/client.rs            # shared SDK loader and EC2 test wrapper
 │   │   ├── src/ec2.rs               # CloudCompute impl
 │   │   ├── src/mapping.rs           # SDK ↔ core type mapping
 │   │   └── tests/floci/             # Floci-backed integration tests
@@ -36,6 +40,8 @@ kleya/
 │   │   ├── src/clap_args.rs         # clap derive types only
 │   │   ├── src/config_loader.rs     # multi-format loader
 │   │   ├── src/dispatch.rs          # match Cmd { ... } orchestration
+│   │   ├── src/attachment.rs        # preview, sync and exec
+│   │   ├── src/session.rs           # session provider and remote helper protocol
 │   │   ├── src/ssh_probe.rs         # probe_ssh_ready + wait_cloud_init
 │   │   ├── src/key_store_fs.rs      # filesystem KeyStore impl
 │   │   ├── src/exit_code.rs         # Error → i32
@@ -44,7 +50,8 @@ kleya/
 │       ├── src/lib.rs
 │       └── assets/
 │           ├── setup_devbox.sh.j2
-│           └── ghostty.terminfo
+│           ├── ghostty.terminfo
+│           └── session.py
 ├── .specs/                          # contracts, schema and guidelines
 │   └── changes/                     # proposed changes
 ├── docs/
@@ -112,9 +119,9 @@ A clippy lint or build assertion catching `aws_sdk_*` references in `kleya-core`
                  └──────────────────────────────────────────────┘
 ```
 
-- **Drivers** (top): the CLI parses input, builds adapter instances, and hands them to domain services. Nothing else above the domain has business logic.
+- **Drivers** (top): the CLI parses input, builds adapter instances, and hands them to domain services. Dispatch also selects the AWS profile. The CLI owns confirmation, provider calls for session grants, file transfer and process replacement.
 - **Domain** orchestrates port calls. It uses Tokio timers and reads the optional bootstrap file. AWS SDK calls and process replacement stay outside core.
-- **Adapters** (bottom): own provider and key-store I/O. `AwsEc2` for the EC2 + SSM side, `FsKeyStore` for the filesystem side. Errors translate at the adapter boundary into `kleya_core::Error::Adapter`.
+- **Adapters** (bottom): own provider and key-store I/O. `AwsEc2` for the EC2 + SSM side, `FsKeyStore` for the filesystem side. SDK errors translate to `kleya_core::Error::Adapter`. The key store returns core errors directly.
 
 The split is testable: command-level integration tests in `kleya-core/tests/` exercise the domain against `InMemoryCompute` + `InMemoryKeyStore` with no AWS dependency.
 
@@ -122,7 +129,7 @@ The split is testable: command-level integration tests in `kleya-core/tests/` ex
 
 ## Runtime model
 
-- **Async runtime.** `#[tokio::main(flavor = "current_thread")]` — the CLI does not need the multi-thread scheduler. One executor, one current-thread runtime, all work driven by `await` against `tokio::time` / `tokio::net` / `tokio::process`.
+- **Async runtime.** `#[tokio::main(flavor = "current_thread")]` — the CLI does not need the multi-thread scheduler. Readiness, bootstrap and rsync use Tokio. File reads for configuration and keys, prompts and session setup subprocesses can block the executor.
 - **Cancellation.** Main shares a token with instance and TCP polling through wait_or_cancel. Bootstrap SSH uses a separate select against the same token and an overall timeout.
 - Instance polling bounds elapsed time and attempts. The SSH probe checks elapsed time before each attempt. Template and instance listing consume SDK paginators.
 - **Process replacement on `connect`.** The CLI's `Cmd::Connect` arm and the `--connect` post-launch path use `std::os::unix::process::CommandExt::exec()` to replace kleya with ssh. Ctrl-C from then on goes to ssh, not kleya; ssh's exit code becomes kleya's exit code. This is the source of the Unix-only restriction.
@@ -134,13 +141,14 @@ The split is testable: command-level integration tests in `kleya-core/tests/` ex
 | Module | Role |
 |---|---|
 | `error` | One `Error` enum; `Result<T, E = Error>` alias; `adapter(provider, source)` constructor |
-| `limits` | All named bounds; compile-time `const _: () = assert!(…)` cross-checks |
+| `limits` | Shared bounds, SDK timing constants and compile-time assertions. Session-specific limits reside in the CLI. |
 | `config` | `serde(deny_unknown_fields)` structs + `Config::validate()` |
+| `credentials` and `forward` | Preset selection, SSH option validation, endpoint normalization and transfer paths |
 | `parsed_config` | Validated config, provider parsing and path expansion |
 | `json_envelope` | Versioned list result |
 | `model/` | Newtypes with constructor validation; `Lazy<Regex>` for static patterns |
 | `ports/` | Port traits and concrete SystemClock and AdjAnimalIdGen implementations |
-| `commands/` | One file per subcommand; orchestration sits on the ports |
+| `commands/` | One module per cloud command family, orchestrating calls through the ports |
 | `bootstrap/` | Pure `render` + `encode_user_data*`; no I/O |
 | `test_support/` | Feature-gated `InMemoryCompute`, `InMemoryKeyStore`, `FakeClock`, `FakeIdGen` |
 | `util` | Shared async helpers (`wait_or_cancel`); nothing provider-specific |
@@ -153,11 +161,11 @@ Core imports no provider SDK. LaunchService reads the optional override with `to
 
 | Module | Role |
 |---|---|
-| `client` | `build_ec2_client(region, endpoint_url)` — encapsulates `aws-config` and the Floci endpoint override |
+| `client` | `load_config(region, endpoint_url, profile)` supplies one configuration for EC2 and SSM. `build_ec2_client` wraps it for Floci |
 | `ec2` | `AwsEc2` struct + `CloudCompute` impl + `build_request_launch_template_data` |
 | `mapping` | `map_instance(&aws_sdk_ec2::types::Instance) -> Option<Instance>` |
 | `error` | `AwsError` enum + `From<AwsError> for kleya_core::Error` |
-| `tests/floci/` | Floci-backed integration tests gated by `KLEYA_TEST_FLOCI=1` |
+| `tests/floci/` | Floci-backed integration tests gated by the presence of `KLEYA_TEST_FLOCI` |
 
 Dispatch constructs AwsEc2 from EC2 and SSM clients and the selected region.
 
@@ -171,11 +179,13 @@ Dispatch constructs AwsEc2 from EC2 and SSM clients and the selected region.
 | `clap_args.rs` | `clap::Parser` / `clap::Subcommand` derive types only — no logic |
 | `config_loader.rs` | Multi-format config load + path resolution |
 | `dispatch.rs` | `run(cli, cancel)` → `match cli.command { ... }`; builds services and adapters |
+| [attachment.rs](../crates/kleya-cli/src/attachment.rs) | Merge session and forwarding options, preview, prepare grants, sync, check and exec |
+| [session.rs](../crates/kleya-cli/src/session.rs) | Destination consent, provider calls, remote setup and cleanup |
 | `ssh_probe.rs` | TCP-22 probe and `cloud-init status --wait` runner |
 | `key_store_fs.rs` | `FsKeyStore: KeyStore` impl |
 | `exit_code.rs` | `code_for(&Error) -> i32` |
 | `logging.rs` | `tracing-subscriber` init (text vs. JSON layer) |
-| `tests/` | `cli_smoke.rs`, `config_roundtrip.rs`, `key_store_fs.rs` |
+| `tests/` | `cli_smoke.rs`, `config_roundtrip.rs`, `key_store_fs.rs`, `help.rs`, `streams.rs` |
 
 `main.rs` stays tiny on purpose — everything that has a unit test lives in `dispatch.rs` or below, so `main` is the glue you can read at a glance.
 
@@ -213,7 +223,7 @@ See [terminal design](design-guidelines.md) for output rules and
 **Assumptions**
 
 - Unix-only platforms (Linux + macOS). The `execvp` based `connect` path makes this load-bearing; Windows is documented as out of scope.
-- A current-thread tokio runtime is sufficient. No part of the CLI needs CPU parallelism — every blocking moment is I/O against AWS.
+- A current-thread tokio runtime is sufficient. Synchronous setup can delay delivery of the cancellation signal.
 - The four crates fit naturally on the dependency graph above. A future provider crate (`kleya-gcp`, `kleya-hetzner`) follows the same shape as `kleya-aws` — depend on `kleya-core` only, expose one struct that implements `CloudCompute`.
 
 **Decisions**

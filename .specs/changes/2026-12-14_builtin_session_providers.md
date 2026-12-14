@@ -46,15 +46,15 @@ Replace the Unix-only assumption.
 
 ### `.specs/02-cli-surface.md` → `kleya connect` (Add)
 
-> `--creds` and `--no-creds` select presets as before. Help points to `[ssh.credential_sources]` for source selection and explains the optional external override. For example, `kleya connect box --creds aws,github --print` previews the two names and delivery mode without revealing source selectors, identities or store entries. Interactive confirmation identifies the destination, preset, provider and intended public identity on stderr.
+> Help points to `[ssh.credential_sources]` for source selection and explains the optional external override. For example, `kleya connect box --creds aws,github --print` previews the two names and delivery mode without revealing source selectors, identities or store entries. Interactive confirmation identifies the destination, preset, provider and intended public identity on stderr.
 
 ### `.specs/02-cli-surface.md` → `kleya launch` (Add)
 
-> `launch --connect` uses the same source resolution and confirmations as connect. Static selection errors fail before provisioning. A later authorization failure leaves the launched instance running and the printed instance handle available for recovery. A dry run or a launch without attachment never consults a session provider.
+> `launch --connect` uses the same source resolution and confirmations as connect. Before provisioning, validate the merged selection, the syntax of any active external override and the presence of a binding or documented default for each active preset without an override. Installed tools and live identities are checked only during attachment. A later authorization failure leaves the launched instance running and the printed instance handle available for recovery. A dry run or a launch without attachment never consults a session provider.
 
 ### `.specs/03-configuration.md` → Canonical schema (Add)
 
-> The optional `[ssh.credential_sources]` table maps preset names to SessionSource records. Each record names a provider, a non-secret selector and the expected public identity. Values are literal, with no shell or environment expansion. Unknown fields, blank or control-bearing strings, duplicate keys, incompatible preset/provider pairs and invalid identities are rejected. The same rules apply across TOML, YAML, JSON and JSONC. No secret, executable command or inline grant belongs in this table. `config show` round-trips these public settings without provider access.
+> The optional `[ssh.credential_sources]` table is a SessionSources map from preset names to SessionSource records. A binding alone never enables a preset. Each record names a provider, a non-secret selector and the expected public identity. Values are literal, with no shell or environment expansion. Unknown fields, blank or control-bearing strings, duplicate keys, incompatible preset/provider pairs and invalid identities are rejected. The same rules apply across TOML, YAML, JSON and JSONC. No secret, executable command or inline grant belongs in this table. `config show` round-trips these public settings without provider access.
 >
 > ```toml
 > [ssh.credential_sources]
@@ -78,7 +78,7 @@ Replace the Unix-only assumption.
 
 ### `.specs/11-credentials-and-sso.md` → Session provider contract (Modify)
 
-Replace the opening paragraph. Keep the two numbered external protocol steps, variable allowlist and delivery paragraph. Insert the provider rules below the allowlist.
+Replace only the opening paragraph. Keep the numbered external protocol steps, variable allowlist and all following paragraphs on packet structure, consent and delivery. Insert the built-in source rules after the allowlist.
 
 > Built-in adapters share the external provider's two phases, public identity description and authorized issuance. Only external providers use the executable protocol below. `KLEYA_SESSION_PROVIDER` selects a trusted executable by absolute path. Calls receive two arguments, no stdin and one JSON result on stdout. A nonzero status denies access. All providers reject ambiguous sources and keep private diagnostics and values out of public identity fields.
 
@@ -98,11 +98,11 @@ Replace the opening paragraph. Keep the two numbered external protocol steps, va
 >
 > For either native store, the selector is a single ASCII label of 1–128 letters, digits, dots, underscores or hyphens, starting with a letter or digit.
 >
-> For AWS, the selector is the profile or daemon entry name respectively. AWS sources require the exact confirmed `account/role`. Verify the returned session with STS GetCallerIdentity using only that grant. Reject a different account, role or principal type. The daemon adapter uses the documented credential-process interface independently of preview-only AWS CLI features. Document the current preview status and platform limits with the installation link. Kleya never installs the daemon, changes sealed entries, forwards its socket or falls back to provisioning credentials. The SDK can independently use an operator-configured credential process for provisioning.
+> Only `aws-sso` and `credsd` use a profile or daemon entry name as the selector. Store-backed AWS bindings retain their store selectors. All built-in AWS sources require the exact confirmed `account/role`. Verify the returned session with STS GetCallerIdentity using only that grant. Reject a different account, role or principal type. The daemon adapter uses the documented credential-process interface independently of preview-only AWS CLI features. Document the current preview status and platform limits with the installation link. Kleya never installs the daemon, changes sealed entries, forwards its socket or falls back to provisioning credentials. The SDK can independently use an operator-configured credential process for provisioning.
 >
 > Native stores and 1Password accept only dedicated, operator-provisioned session items. The lookup key is scoped by preset and selector. macOS uses service `dev.kleya.session.<preset>` and account equal to the selector. Windows uses target `Kleya/session/<preset>/<selector>`. The signed Windows helper runs locally under the current user's Windows session via WSL. Use a trusted installation path, a private request/response pipe and the same validation as on macOS. Reject unavailable interop, untrusted helpers and mismatched users. Do not enumerate stores, read unrelated application entries, sync caches or change access controls.
 >
-> Each dedicated item, including the Azure vault secret, contains the existing issue payload for one preset. Match the expected identity and verify its binding to the returned authority independently of the item's `verified` flag. Use authoritative service identity and expiry checks or an issuer-signed attestation bound to the exact grant. Reject unknown expiry, permanent tokens, refresh material, ambiguous identities and extra variables. Never manufacture an expiry for a long-lived secret. For GCP match the confirmed email, for GitHub match the login, for Cloudflare match the token ID and for the agent preset match the issuer-verified subject. The agent preset needs explicit authorization for exactly one supported variable. The Cloudflare preset requires a scoped, expiring token. For built-in Git, the local approval covers public fields and a single SSH attachment. Use a 15-minute deadline for starting that attachment. Recheck the fingerprint and deadline after sync. Agent forwarding ends with SSH.
+> Each dedicated item, including the Azure vault secret, contains the existing SessionGrant issue payload for one preset. Match the expected identity and verify its binding to the returned authority independently of the item's `verified` flag. Use authoritative service identity and expiry checks or an issuer-signed attestation bound to the exact grant. Reject unknown expiry, permanent tokens, refresh material, ambiguous identities and extra variables. Never manufacture an expiry for a long-lived secret. For GCP match the confirmed email, for GitHub match the login, for Cloudflare match the token ID and for the agent preset match the issuer-verified subject. The agent preset needs explicit authorization for exactly one supported variable. The Cloudflare preset requires a scoped, expiring token. For built-in Git, the local approval covers public fields and a single SSH attachment. Use a 15-minute deadline for starting that attachment. Recheck the fingerprint and deadline after sync. Agent forwarding ends with SSH.
 >
 > Confirmations, the 48 KiB packet limit, the earliest grant expiry, env-only default and separate env-file consent apply across mixed sources. Kleya does not sign in, refresh remote shells, start a local token cache or expose a command for printing grants.
 
@@ -124,7 +124,7 @@ Replace the first sentence only.
 
 ### `.specs/canonical-types.schema.json` → `$defs` (Modify)
 
-The populated SshCfg adds only `credential_sources`. Source omission supplies an empty SessionSources map. Validate the provider matrix and provider-specific selector grammar in core. The external wire format stays unchanged.
+The populated SshCfg adds only `credential_sources`. Source omission supplies an empty SessionSources map. Validate the provider matrix, provider-specific selector grammar and identity rules in core. Detect duplicate keys while parsing each format, before conversion to a map can discard them. The external wire format stays unchanged.
 
 ```json
 {
@@ -217,10 +217,12 @@ The populated SshCfg adds only `credential_sources`. Source omission supplies an
         },
         "selector": {
           "type": "string",
-          "minLength": 1
+          "pattern": "\\S",
+          "not": { "pattern": "[\\u0000-\\u001f\\u007f-\\u009f]" }
         },
         "identity": {
           "type": "string",
+          "pattern": "^[A-Za-z0-9_.@:/+=-]+$",
           "minLength": 1,
           "maxLength": 256
         }
@@ -232,7 +234,7 @@ The populated SshCfg adds only `credential_sources`. Source omission supplies an
 
 ## Implementation notes
 
-1. Extend `crates/kleya-core/src/config.rs:99` and `crates/kleya-core/src/credentials.rs:28`. Keep selectors separate from the copyable preset flags. Validate before launch through `crates/kleya-cli/src/attachment.rs:75` and `crates/kleya-cli/src/dispatch.rs:131`. Preserve preview output at `attachment.rs:102`.
+1. Extend `crates/kleya-core/src/config.rs:99` and `crates/kleya-core/src/credentials.rs:28`. Keep selectors separate from the copyable preset flags. Validate before launch through `crates/kleya-cli/src/attachment.rs:75` and `crates/kleya-cli/src/dispatch.rs:131`. Preserve preview output at `attachment.rs:102`. Check duplicate keys before the JSONC value conversion at `crates/kleya-cli/src/config_loader.rs:39`.
 2. Extract the provider interface at `crates/kleya-cli/src/session.rs:122`. Route description and issuance at `session.rs:177` through one provider decision per preset. Preserve authorization order at `session.rs:301`. Keep tool and OS calls in adapters and AWS identity checks in kleya-aws. Bound subprocess duration and output, suppress raw diagnostics and cancel children on failure.
 3. Use the [AWS installation guide](https://docs.aws.amazon.com/cli/latest/userguide/getting-started-credsd-install.html) and [credential-process contract](https://docs.aws.amazon.com/cli/latest/userguide/getting-started-credsd-credential-process.html). Gate support on the installed client and service capabilities. Test stopped daemon, expired sign-in, malformed output, profile isolation and wrong STS principal using offline fixtures.
 4. Follow [Apple Keychain Services](https://developer.apple.com/documentation/security/ksecclassgenericpassword) and [Windows Credential Manager](https://learn.microsoft.com/en-us/windows/win32/api/wincred/ns-wincred-credentialw). Package and sign the Windows bridge separately. Test locked, missing, denied, duplicate and wrong-user items. Assert exact lookup counts and no enumeration. Keep existing Unix CLI release targets.
@@ -241,7 +243,7 @@ The populated SshCfg adds only `credential_sources`. Source omission supplies an
 ## Merge plan
 
 1. After implementation and verification, apply each block to the named heading and update affected page dates. Preserve the external protocol, allowlist and provisioning precedence.
-2. Merge the three definitions into the canonical schema. Validate populated defaults, all four source formats, every supported pair, unknown fields and incompatible combinations.
+2. Merge the three definitions into the canonical schema. Validate populated records against the combined schema. Exercise defaults, duplicate keys, all four source formats, provider compatibility and selector grammar through the parser and core validator.
 3. Check platform packaging and test evidence, run spec-reviewer against the resulting branch and verify local links.
 4. Mark this proposal Merged with the merge date, move it to `changes/merged/`, repair relative links and move its [index entry](../README.md#change-specs) from pending to history.
 

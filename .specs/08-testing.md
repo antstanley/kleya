@@ -33,6 +33,7 @@ The fake compute and key store exercise service behavior without AWS credentials
   A separate JSONC sample includes a comment.
 - `key_store_fs.rs` covers key generation, reading, absent paths and deterministic fingerprint formatting.
 
+- [help.rs](../crates/kleya-cli/tests/help.rs) walks the command tree, checks help before setup and verifies environment values remain hidden.
 - `streams.rs` captures dispatch output with fake adapters and checks missing-config failure in the shipped binary.
 See [design acceptance](design-guidelines.md#design-definition-of-done) for transcript checks.
 
@@ -45,6 +46,10 @@ A successful overall workflow does not prove these tests passed.
 
 ## Regression coverage
 
+- [Dispatch fixtures](../crates/kleya-cli/src/dispatch.rs) cover profile precedence and both clients offline, session selection on both attachment routes and invalid explicit options before setup.
+- [Attachment tests](../crates/kleya-cli/src/attachment.rs) cover option merging and ordered transfers that stop on failure. [Session tests](../crates/kleya-cli/src/session.rs) cover refusal, missing capability, replacement, opt-out, invalid grants and cleanup after failed sync.
+- [Render tests](../crates/kleya-core/tests/render_snapshot.rs) check opt-in session support and dependency order independently of the two script snapshots.
+
 - [Dispatch tests](../crates/kleya-cli/src/dispatch.rs) cover the default, explicit wait,
   implicit wait on connect and opt-out. [Cancellation tests](../crates/kleya-core/src/util.rs)
   interrupt the interval sleep. An in-flight TCP attempt has its own two-second budget.
@@ -55,7 +60,7 @@ A successful overall workflow does not prove these tests passed.
   with and without regeneration. The adapter-level acceptance check is to register a
   public key, delete it, register a different key under the same name and compare
   fingerprints. The current Floci suite has no dedicated keypair round-trip test.
-- The [Floci harness](../crates/kleya-aws/tests/floci/mod.rs) requires `KLEYA_TEST_FLOCI`.
+- The [Floci harness](../crates/kleya-aws/tests/floci/mod.rs) checks for the presence of `KLEYA_TEST_FLOCI`.
   Set it to `1` and supply `KLEYA_TEST_FLOCI_ENDPOINT` for an existing emulator.
   Otherwise the harness starts a digest-pinned Docker image once per test process.
   [Instance tests](../crates/kleya-aws/tests/floci/instance_lifecycle.rs) check the name

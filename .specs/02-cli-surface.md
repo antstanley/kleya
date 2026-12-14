@@ -27,7 +27,7 @@ The CLI is a `clap` derive tree rooted at [`clap_args::Cli`](../crates/kleya-cli
 | `-v` / `--verbose` | — | off | Repeatable: 1 → `debug`, 2+ → `trace` for `tracing-subscriber` |
 | `--log-format text\|json` | `KLEYA_LOG_FORMAT` | `text` | Switch the `tracing-subscriber` layer |
 
-Clap gives flags precedence over environment bindings. See [AWS selection](11-credentials-and-sso.md).
+Clap handles `-h` / `--help` and top-level `-V` / `--version` before setup. Flags take precedence over environment bindings. See [AWS selection](11-credentials-and-sso.md).
 
 ---
 
@@ -72,7 +72,7 @@ kleya launch [--template <name>] [--name <instance-name>]
 wait = args.wait_bootstrap || (args.connect && !args.no_wait_bootstrap)
 ```
 
-The three meaningful combinations: `--wait-bootstrap` alone keeps current behaviour without auto-attach; `--connect` alone implies wait; `--connect --no-wait-bootstrap` keeps `--connect` but skips the cloud-init poll. See [06-launch-and-connect.md](06-launch-and-connect.md) for the orchestration timeline.
+With `--dry-run`, dispatch returns before any wait. For a real launch, `--wait-bootstrap` alone keeps current behaviour without auto-attach; `--connect` alone implies wait; `--connect --no-wait-bootstrap` keeps `--connect` but skips the cloud-init poll. See [06-launch-and-connect.md](06-launch-and-connect.md) for the orchestration timeline.
 
 ### `kleya list`
 
@@ -98,7 +98,7 @@ kleya connect <name> [--print] [--no-tmux] [--tmux-session <s>] [--instance-id i
               [--creds PRESETS] [--no-creds PRESETS]
 ```
 
-Name lookup searches managed instances. Direct ID lookup can attach to an instance with a valid `kleya:key` tag even without the managed tag, unless a session preset requires management. Both paths require a local key and public DNS. See [attachment](06-launch-and-connect.md#key-name-fallback-semantics).
+The positional target is required even with `--instance-id`, which takes precedence. Otherwise an `i-` prefix selects ID parsing without name fallback. Name lookup searches managed instances. Direct ID lookup can attach to an instance with a valid `kleya:key` tag even without the managed tag, unless a session preset requires management. Both paths require a local key and public DNS. See [attachment](06-launch-and-connect.md#key-name-fallback-semantics).
 
 | Flag | Effect |
 |---|---|
@@ -113,7 +113,7 @@ Name lookup searches managed instances. Direct ID lookup can attach to an instan
 kleya terminate <name> [--yes]
 ```
 
-A name selects a unique managed instance. A literal `i-` ID goes directly to termination after syntax validation, without a managed-tag check. Unless `--yes` is present, refusal produces `UserAborted` (10).
+A name selects a unique managed instance. Any handle beginning with `i-` takes the ID path and goes directly to termination after syntax validation, without a managed-tag check. Unless `--yes` is present, refusal produces `UserAborted` (10).
 
 ### `kleya template`
 
@@ -153,10 +153,10 @@ Any clap parse error exits 2 via clap's own error path before `code_for` is reac
 
 ## Output conventions
 
-- Dispatch writes results to stdout. Template mutations and termination emit no success record.
+- Template mutations and termination emit no success record.
 - Template rows contain ID, name and latest version with a v prefix.
 - Both list commands emit [JsonList](../crates/kleya-core/src/json_envelope.rs) under `--json`. The object contains `version` (string `"1"`) and `items`, an array of Instance or TemplateSummary records. Zero matches give an empty array.
-- Kleya writes result payloads to stdout. Both list commands emit one JsonList document under `--json`, including on empty results. Diagnostics and confirmation prompts go to stderr. Log format affects diagnostics only.
+- Kleya writes result payloads to stdout. Diagnostics and confirmation prompts go to stderr. Log format affects diagnostics only.
 - A successful `launch --dry-run` writes a single plan line to stdout regardless of verbosity. A failure before result generation leaves stdout empty. Output from an attached SSH process belongs to SSH. See [terminal policy](design-guidelines.md).
 - `--log-format json` changes the formatter only. The May 19 review dropped mandatory
   `command`, `region`, `template` and `instance_id` fields. There is no guaranteed `limit_hit` event.
@@ -184,7 +184,7 @@ Both poll loops use `kleya_core::util::wait_or_cancel` to observe cancellation w
 
 **Assumptions**
 
-- `ssh` is on the operator's `PATH`. `kleya connect` and the chained `--connect` path `execvp` it directly; an absent binary surfaces as `Error::Io(NotFound)` (exit 74).
+- `ssh` is on the operator's `PATH`. A missing executable can fail during setup before process replacement. Both setup I/O and failed exec return status 74.
 - TTY is available for the interactive confirm prompts. There is no `--no-confirm` global flag; per-command `--yes` is the documented escape hatch.
 - The operator's argv parser is GNU-compatible — `--flag=value` and `--flag value` are equivalent everywhere clap accepts them.
 
@@ -192,7 +192,7 @@ Both poll loops use `kleya_core::util::wait_or_cancel` to observe cancellation w
 
 - *Stable exit-code mapping.* **Stable categories can group multiple variants.** Operators and agents script against these; reassigning a code is a breaking change.
 - *`--name` flag on `template update`.* **Both `create` and `update` use `--name` rather than a positional argument.** Older drafts of the design doc had `update <name>` as positional; the consistency win for autocomplete and shell scripts beat the few keystrokes saved.
-- *`--no-wait-bootstrap` only meaningful with `--connect`.* **The flag is silently a no-op when `--connect` is absent.** The alternative — requiring `--wait-bootstrap` to opt in even with `--connect` — surprised operators in the dogfood phase; the implicit wait matches the principle of "after `--connect` returns, you are on a finished box."
+- *`--no-wait-bootstrap` only meaningful with `--connect`.* **Kept the implicit wait for attachment.** Operators can skip the wait on connect. An explicit wait wins even with both flags.
 - *`Cmd::Config Show` round-trips through `toml::to_string_pretty`.* **`kleya config show` always prints TOML regardless of source format.** YAML/JSON/JSONC inputs are normalised to the canonical TOML for human review; serde guarantees the round-trip since all `Config*` structs derive `Serialize + Deserialize`.
 
 **Open questions**
