@@ -221,6 +221,25 @@ async fn admit(endpoint: &Endpoint, a: &mut Admission<'_>) -> Result<(Connection
     }
 }
 
+// Dropping the operation future on heartbeat loss or cancellation must
+// identify work whose completion cannot be established.
+struct Unconfirmed<'a> {
+    confirmed: bool,
+    id: &'a str,
+    instance: &'a str,
+}
+impl Drop for Unconfirmed<'_> {
+    fn drop(&mut self) {
+        if self.confirmed {
+            return;
+        }
+        eprintln!(
+            "outcome unknown for operation {} on {}",
+            self.id, self.instance
+        );
+    }
+}
+
 async fn operations(
     c: &Connection,
     ch: &mut Control,
@@ -255,6 +274,11 @@ async fn operations(
             request,
         })
         .await?;
+        let mut pending = Unconfirmed {
+            confirmed: false,
+            id: &id,
+            instance: &a.record.instance,
+        };
         let future = action.finish(c, ch);
         let result = if revoke {
             timeout_at(deadline, future)
@@ -263,12 +287,11 @@ async fn operations(
         } else {
             future.await
         };
-        if result.is_err() && c.close_reason().is_some() {
-            eprintln!(
-                "outcome unknown for operation {id} on {}",
-                a.record.instance
-            );
-        }
+        let disconnected = matches!(&result, Err(Error::Io(e)) if matches!(e.kind(),
+            io::ErrorKind::UnexpectedEof | io::ErrorKind::BrokenPipe |
+            io::ErrorKind::ConnectionAborted | io::ErrorKind::ConnectionReset | io::ErrorKind::NotConnected));
+        pending.confirmed = result.is_ok() || (!disconnected && c.close_reason().is_none());
+        drop(pending);
         code = result?;
         if revoke {
             a.record.revoke(a.path)?;

@@ -197,6 +197,30 @@ impl<'a> Operator<'a> {
         })
     }
 
+    pub async fn confirm_termination(&self, id: &InstanceId) -> Result<()> {
+        if self.registry.read(id)?.is_none() {
+            return Ok(());
+        }
+        let check = async {
+            loop {
+                let current = self.cloud.instance_describe(id).await?;
+                if current.id != *id {
+                    return Err(failure("termination lookup returned another instance"));
+                }
+                if current.state == InstanceState::Terminated {
+                    let _lock = trust::lock(&self.registry.root)?;
+                    return self.registry.forget(id);
+                }
+                tokio::time::sleep(Duration::from_secs(3)).await;
+            }
+        };
+        tokio::select! {
+            () = self.cancel.cancelled() => Err(Error::Cancelled {instance: id.clone()}),
+            result = tokio::time::timeout(Duration::from_secs(120), check) =>
+                result.map_err(|_| failure("termination unconfirmed, local trust record retained"))?,
+        }
+    }
+
     async fn session(
         &self,
         mut binding: Binding,

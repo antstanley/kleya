@@ -149,12 +149,9 @@ pub async fn run(
             .await?;
             if let Ok(op) = Operator::new(&sdk, compute.as_ref(), &region, selected, &cancel).await
             {
-                if op.registry.read(&id)?.is_some()
-                    && compute.instance_describe(&id).await?.state
-                        == kleya_core::model::instance::InstanceState::Terminated
-                {
-                    op.registry.forget(&id)?;
-                }
+                op.confirm_termination(&id).await?;
+            } else {
+                eprintln!("termination submitted for {id}, unable to check local binding");
             }
             return Ok(0);
         }

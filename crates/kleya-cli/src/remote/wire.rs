@@ -22,7 +22,11 @@ pub const SCRIPT: u8 = 6;
 
 #[must_use]
 pub fn channel_error<T>(_: T) -> Error {
-    failure("remote channel interrupted")
+    std::io::Error::new(
+        std::io::ErrorKind::ConnectionAborted,
+        "remote channel interrupted",
+    )
+    .into()
 }
 #[must_use]
 pub fn protocol() -> Error {
@@ -286,6 +290,59 @@ mod tests {
         assert!(Payload::new(data).receive(&server, JOB).await.is_err());
         upload(&client, JOB, data).await?;
         assert!(reader(&server, SCRIPT).await.is_err());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn pty_resizes_and_preserves_signal_status() -> Result<()> {
+        use crate::remote::process;
+        let (_a, _b, client, server) = pair().await?;
+        let tmp = tempfile::tempdir()?;
+        let settings = process::Settings {
+            cwd: tmp.path().to_owned(),
+            env: std::collections::BTreeMap::from([("PATH".into(), "/bin:/usr/bin".into())]),
+        };
+        let remote = async {
+            let mut ch = Control::open(&client).await?;
+            ch.send(&Frame::Ready(true)).await?;
+            process::pty(
+                &client,
+                &mut ch,
+                settings,
+                vec![
+                    "/bin/sh".into(),
+                    "-c".into(),
+                    "stty size; read -r line; stty size; kill -TERM $$".into(),
+                ],
+                Size { rows: 25, cols: 80 },
+            )
+            .await
+        };
+        let local = async {
+            let mut ch = Control::accept(&server).await?;
+            assert!(matches!(ch.receive().await?, Frame::Ready(true)));
+            let mut input = writer(&server, INPUT).await?;
+            let mut out = reader(&server, OUTPUT).await?;
+            let mut first = [0; 5];
+            out.read_exact(&mut first).await.map_err(channel_error)?;
+            assert_eq!(&first, b"25 80");
+            ch.send(&Frame::Resize(Size {
+                rows: 35,
+                cols: 100,
+            }))
+            .await?;
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            input.write_all(b"go\n").await.map_err(channel_error)?;
+            let rest = out.read_to_end(128).await.map_err(channel_error)?;
+            assert!(rest.windows(6).any(|w| w == b"35 100"));
+            Ok(())
+        };
+        let (code, ()) = tokio::time::timeout(Duration::from_secs(10), async {
+            tokio::try_join!(remote, local)
+        })
+        .await
+        .map_err(channel_error)??;
+        assert_eq!(code, 143);
         Ok(())
     }
 

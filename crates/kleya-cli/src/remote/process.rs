@@ -46,7 +46,7 @@ impl Settings {
             ("LANG".into(), "C.UTF-8".into()),
             (
                 "PATH".into(),
-                format!("{root}/.local/bin:{root}/.cargo/bin:/usr/local/bin:/usr/bin:/bin"),
+                format!("{root}/.local/bin:{root}/.cargo/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"),
             ),
         ]);
         env.extend(machine.env.clone());
