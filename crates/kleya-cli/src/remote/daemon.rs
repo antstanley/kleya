@@ -105,7 +105,7 @@ const JITTER: Duration = Duration::from_secs(1);
 
 fn retry_delay(base: &mut Duration, random: u8) -> Duration {
     let wait = *base + JITTER * u32::from(random) / u32::from(u8::MAX);
-    *base = (*base * 2).min(MAX_RETRY - JITTER);
+    *base = (*base * 2).min(MAX_RETRY.saturating_sub(JITTER));
     wait
 }
 
