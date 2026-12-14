@@ -77,9 +77,16 @@ async fn main() {
             .is_empty());
     }
 }
-fn capture(args: &[&str], seed: bool, format: &str, filter: &str) -> Output {
-    let out = Command::new(std::env::current_exe().unwrap())
+fn isolated(program: impl AsRef<std::ffi::OsStr>) -> Command {
+    let mut child = Command::new(program);
+    child
         .env_clear()
+        .envs(std::env::var_os("LLVM_PROFILE_FILE").map(|path| ("LLVM_PROFILE_FILE", path)));
+    child
+}
+
+fn capture(args: &[&str], seed: bool, format: &str, filter: &str) -> Output {
+    let out = isolated(std::env::current_exe().unwrap())
         .env("KLEYA_TEST_SEED", seed.to_string())
         .env("RUST_LOG", filter)
         .args(["-vv", "--log-format", format])
@@ -95,8 +102,7 @@ fn capture(args: &[&str], seed: bool, format: &str, filter: &str) -> Output {
     out
 }
 fn verify() {
-    let preview = Command::new(std::env::current_exe().unwrap())
-        .env_clear()
+    let preview = isolated(std::env::current_exe().unwrap())
         .env("KLEYA_TEST_SEED", "true")
         .env("RUST_LOG", "off")
         .env("PATH", "/no-tools")
@@ -125,8 +131,7 @@ fn verify() {
         .unwrap()
         .contains("rsync-push \"missing dir\" -> \"~/remote dir\""));
     for (flag, selection) in [("--creds", "git"), ("--no-creds", "none")] {
-        let output = Command::new(std::env::current_exe().unwrap())
-            .env_clear()
+        let output = isolated(std::env::current_exe().unwrap())
             .env("KLEYA_TEST_SEED", "true")
             .env("RUST_LOG", "off")
             .args([
@@ -175,8 +180,7 @@ fn verify() {
                 assert_eq!(capture(args, true, format, filter).stdout, clean.stdout);
             }
         }
-        let error = Command::new(env!("CARGO_BIN_EXE_kleya"))
-            .env_clear()
+        let error = isolated(env!("CARGO_BIN_EXE_kleya"))
             .env("RUST_LOG", "info")
             .args([
                 "--log-format",

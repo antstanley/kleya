@@ -676,6 +676,7 @@ mod profiles {
             let mut child = std::process::Command::new(std::env::current_exe().unwrap());
             child
                 .env_clear()
+                .envs(std::env::var_os("LLVM_PROFILE_FILE").map(|path| ("LLVM_PROFILE_FILE", path)))
                 .env("HOME", dir.path())
                 .env("AWS_SHARED_CREDENTIALS_FILE", &file)
                 .env("AWS_EC2_METADATA_DISABLED", "true")

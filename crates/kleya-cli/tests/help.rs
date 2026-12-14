@@ -10,6 +10,7 @@ fn check(cmd: &clap::Command, path: &mut Vec<String>) {
     }
     let out = Command::new(env!("CARGO_BIN_EXE_kleya"))
         .env_clear()
+        .envs(std::env::var_os("LLVM_PROFILE_FILE").map(|path| ("LLVM_PROFILE_FILE", path)))
         .env("KLEYA_CONFIG", "/private/config-from-env.toml")
         .args(["--config", "/missing-kleya-config.toml"])
         .args(&*path)
