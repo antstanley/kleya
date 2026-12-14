@@ -9,7 +9,11 @@ esac
 test -n "$checksum"
 work=$(mktemp -d)
 trap 'rm -rf -- "$work"' EXIT
-curl --proto '=https' --proto-redir '=https' -fsSL --max-time 180 "$artifact" -o "$work/kleya"
+case "$artifact" in
+    s3://*) timeout 180 aws s3 cp --only-show-errors "$artifact" "$work/kleya" ;;
+    https://*) curl --proto '=https' --proto-redir '=https' -fsSL --max-time 180 "$artifact" -o "$work/kleya" ;;
+    *) exit 1 ;;
+esac
 printf '%s  %s\n' "$checksum" "$work/kleya" | sha256sum -c -
 install -m 0755 "$work/kleya" /usr/local/bin/kleya
 install -d -m 0700 -o ec2-user -g ec2-user /var/lib/kleya

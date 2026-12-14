@@ -19,13 +19,14 @@ pub struct Release<'a> {
 
 fn invalid() -> Error {
     Error::ConfigInvalid {
-        reason: "expected a pinned HTTPS service artifact and public launch parameters".into(),
+        reason: "expected a pinned HTTPS or S3 service artifact and public launch parameters"
+            .into(),
     }
 }
 
 fn pin(input: &str, arch: &str, release: Option<&Release<'_>>) -> Result<String> {
     let (url, sha) = if let Some(r) = release {
-        if !r.url.starts_with("https://")
+        if !(r.url.starts_with("https://") || r.url.starts_with("s3://"))
             || r.url.len() > 2048
             || r.url
                 .bytes()

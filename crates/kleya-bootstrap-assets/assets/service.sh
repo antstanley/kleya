@@ -5,7 +5,7 @@ install -d -m 0755 /usr/local/libexec
 cat >/usr/local/libexec/kleya-check-ssh <<'CHECK'
 #!/usr/bin/env bash
 set -euo pipefail
-for unit in ssh.service ssh.socket sshd.service sshd.socket sshd@.service ssh@.service; do
+for unit in ssh.service ssh.socket sshd.service sshd.socket sshd@kleya-check.service ssh@kleya-check.service; do
     case "$(systemctl show -p LoadState --value "$unit")" in
         masked|not-found) ;;
         *) exit 1 ;;

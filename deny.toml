@@ -14,12 +14,25 @@ allow = [
     "MPL-2.0",
 ]
 confidence-threshold = 0.93
+# iroh networking, browser shims, and Mozilla trust data.
+exceptions = [
+    { crate = "async_io_stream", allow = ["Unlicense"] },
+    { crate = "pharos", allow = ["Unlicense"] },
+    { crate = "ws_stream_wasm", allow = ["Unlicense"] },
+    { crate = "slotmap", allow = ["Zlib"] },
+    { crate = "foldhash", allow = ["Zlib"] },
+    { crate = "webpki-roots", allow = ["CDLA-Permissive-2.0"] },
+    { crate = "webpki-root-certs", allow = ["CDLA-Permissive-2.0"] },
+]
 
 [bans]
 multiple-versions = "warn"
 
 [advisories]
 yanked = "deny"
+ignore = [
+    { id = "RUSTSEC-2026-0543", reason = "Unmaintained chrono only enters via netwatch's Windows backend. Kleya targets Unix. Remove when netwatch migrates." },
+]
 
 [sources]
 unknown-registry = "deny"

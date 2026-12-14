@@ -142,7 +142,19 @@ fn bootstrap(config: &ParsedConfig, pending: &Pending) -> Result<String> {
     };
     let arm = pin("AARCH64")?;
     let x86 = pin("X86_64")?;
-    if arm.is_none() && x86.is_none() {
+    let selected = match config.default_ami_alias.as_str() {
+        "amazon-linux-2023-arm64" => arm.as_ref(),
+        "amazon-linux-2023-x86_64" => x86.as_ref(),
+        _ => return Err(invalid("unsupported service image")),
+    };
+    if selected.is_some_and(|(url, _)| url.starts_with("s3://"))
+        && pending.enrollment != Enrollment::Secret
+    {
+        return Err(invalid(
+            "private S3 artifacts require the automatic enrollment instance profile",
+        ));
+    }
+    if selected.is_none() {
         return Err(invalid("configure the pinned Linux service release (KLEYA_SERVICE_AARCH64_URL and KLEYA_SERVICE_AARCH64_SHA256 or X86_64 equivalents)"));
     }
     let service = ServiceConfig {
