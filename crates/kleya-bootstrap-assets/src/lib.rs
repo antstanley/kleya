@@ -8,6 +8,9 @@ pub const GHOSTTY_TERMINFO: &str = include_str!("../assets/ghostty.terminfo");
 
 pub const SESSION_HELPER: &str = include_str!("../assets/session.py");
 
+pub const SERVICE_GUARD: &str = include_str!("../assets/service.sh");
+pub const SERVICE_INSTALL: &str = include_str!("../assets/install_service.sh");
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -17,6 +20,3 @@ mod tests {
         assert_ne!(GHOSTTY_TERMINFO, "");
     }
 }
-
-pub const SERVICE_GUARD: &str = include_str!("../assets/service.sh");
-pub const SERVICE_INSTALL: &str = include_str!("../assets/install_service.sh");

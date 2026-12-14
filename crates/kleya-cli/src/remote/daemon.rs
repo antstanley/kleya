@@ -1,0 +1,336 @@
+//! Remote systemd entry point and the authenticated operation loop.
+use super::{
+    failure, invalid, pairing,
+    process::{self, Settings},
+    storage::{self, JobInput, MachineStore},
+    terminal,
+    trust::{self, Binding, State},
+    wire::{self, channel_error, protocol, Control, Frame, Request},
+};
+use iroh::{endpoint::Connection, Endpoint};
+use kleya_core::{
+    bootstrap::service::ServiceConfig,
+    remote::{validate_argv, Enrollment, EnrollmentProvider, FRAME_MAX},
+    Error, Result,
+};
+use std::{collections::HashSet, io::Write, path::Path, process::Stdio, time::Duration};
+use tokio::process::Command;
+use tokio_util::sync::CancellationToken;
+
+const STATE: &str = "/var/lib/kleya";
+const HOME: &str = "/home/ec2-user";
+
+pub async fn run(fingerprint: bool, cancel: CancellationToken) -> Result<()> {
+    let state = Path::new(STATE);
+    if fingerprint {
+        let key = trust::identity(state, false)?;
+        println!("{}", super::digest(key.public().as_bytes()));
+        return Ok(());
+    }
+    let _lock = trust::lock(state)?;
+    let config: ServiceConfig = serde_json::from_slice(&storage::read(
+        Path::new("/etc/kleya-service.json"),
+        FRAME_MAX,
+    )?)
+    .map_err(|_| invalid("invalid service configuration"))?;
+    let path = state.join("binding.json");
+    let existing = Binding::load(&path)?;
+    let key = trust::identity(state, existing.is_none())?;
+    let controller = config
+        .controller
+        .parse()
+        .map_err(|_| invalid("invalid controller identity"))?;
+    let mut binding = if let Some(binding) = existing {
+        binding
+    } else {
+        let binding = Binding {
+            provider: "aws".into(),
+            region: "local".into(),
+            account: "workload".into(),
+            instance: kleya_aws::enrollment::instance_id().await?,
+            nonce: config.nonce.clone(),
+            controller,
+            service: None,
+            enrollment: config.enrollment,
+            state: State::Pending,
+            delivery_key: config.delivery_key,
+        };
+        binding.save(&path)?;
+        binding
+    };
+    if binding.controller != controller || binding.nonce != config.nonce {
+        return Err(failure("service launch identity changed"));
+    }
+    if binding.state == State::Revoked {
+        return Ok(());
+    }
+    let endpoint = wire::endpoint(key, false).await?;
+    let machine = MachineStore {
+        state,
+        home: Path::new(HOME),
+    };
+    let result = tokio::select! {
+    ()=cancel.cancelled()=>Ok(()),
+    result=serve(&endpoint,&mut binding,&path,&machine)=>result,
+    };
+    endpoint.close().await;
+    result
+}
+
+async fn serve(
+    endpoint: &Endpoint,
+    b: &mut Binding,
+    path: &Path,
+    machine: &MachineStore<'_>,
+) -> Result<()> {
+    let mut delay = 1u64;
+    while b.state != State::Revoked {
+        if let Ok(c) = endpoint.connect(b.controller, wire::ALPN).await {
+            let paired =
+                tokio::time::timeout(Duration::from_secs(90), authenticate(endpoint, &c, b, path))
+                    .await;
+            if let Ok(Ok(mut channel)) = paired {
+                delay = 1;
+                tokio::select! {
+                _=wire::heartbeat(&c,false)=>(),
+                _=session(&c,&mut channel,b,path,machine)=>(),
+                }
+            }
+            c.close(0u32.into(), b"finished");
+        }
+        if b.state == State::Revoked {
+            break;
+        }
+        let jitter = u64::from(trust::random()?[0]) * 4;
+        tokio::time::sleep(Duration::from_millis((delay * 1000 + jitter).min(30_000))).await;
+        delay = (delay * 2).min(30);
+    }
+    Ok(())
+}
+
+async fn authenticate(
+    endpoint: &Endpoint,
+    c: &Connection,
+    b: &mut Binding,
+    path: &Path,
+) -> Result<Control> {
+    let adapter = if b.state == State::Pending && b.enrollment == Enrollment::Secret {
+        let key = b.delivery_key.as_deref().ok_or_else(protocol)?;
+        Some(kleya_aws::enrollment::KmsDelivery::workload(key).await?)
+    } else {
+        None
+    };
+    pairing::service(
+        c,
+        endpoint.id(),
+        b,
+        path,
+        adapter.as_ref().map(|p| p as &dyn EnrollmentProvider),
+    )
+    .await
+}
+
+async fn cloud_ready() -> bool {
+    Command::new("cloud-init")
+        .arg("status")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .kill_on_drop(true)
+        .status()
+        .await
+        .is_ok_and(|status| status.success())
+}
+
+async fn session(
+    c: &Connection,
+    ch: &mut Control,
+    b: &mut Binding,
+    path: &Path,
+    store: &MachineStore<'_>,
+) -> Result<()> {
+    let mut ready = false;
+    let mut seen = HashSet::new();
+    loop {
+        let frame = ch.receive().await?;
+        match frame {
+            Frame::Check if !ready => {
+                ready = cloud_ready().await;
+                ch.send(&Frame::Ready(ready)).await?;
+            }
+            Frame::Close => {
+                ch.send(&Frame::Closed).await?;
+                ch.tx.finish().map_err(channel_error)?;
+                let _ = tokio::time::timeout(Duration::from_secs(5), ch.tx.stopped()).await;
+                return Ok(());
+            }
+            Frame::Start { id, request } => {
+                trust::nonce_bytes(&id)?;
+                if seen.len() >= 3 || !seen.insert(id) {
+                    return Err(protocol());
+                }
+                if matches!(request, Request::Revoke) {
+                    b.revoke(path)?;
+                    ch.send(&Frame::Finished(0)).await?;
+                    ch.tx.finish().map_err(channel_error)?;
+                    let _ = tokio::time::timeout(Duration::from_secs(5), ch.tx.stopped()).await;
+                    return Ok(());
+                }
+                if !ready {
+                    return Err(protocol());
+                }
+                let response = match execute(c, ch, store, request).await {
+                    Ok(frame) => frame,
+                    Err(Error::ConfigInvalid { .. }) => Frame::Invalid,
+                    Err(_) => Frame::Failed,
+                };
+                let failed = !matches!(response, Frame::Finished(0) | Frame::Created(_));
+                ch.send(&response).await?;
+                if failed {
+                    ready = false;
+                }
+            }
+            _ => return Err(protocol()),
+        }
+    }
+}
+
+async fn blocking<T: Send + 'static>(
+    store: &MachineStore<'_>,
+    f: impl FnOnce(&MachineStore<'_>) -> Result<T> + Send + 'static,
+) -> Result<T> {
+    let (home, state) = (store.home.to_owned(), store.state.to_owned());
+    tokio::task::spawn_blocking(move || {
+        f(&MachineStore {
+            home: &home,
+            state: &state,
+        })
+    })
+    .await
+    .map_err(channel_error)?
+}
+
+async fn execute(
+    c: &Connection,
+    ch: &mut Control,
+    store: &MachineStore<'_>,
+    req: Request,
+) -> Result<Frame> {
+    match req {
+        Request::Configure(payload) => {
+            let bytes = payload.receive(c, wire::MACHINE).await?;
+            blocking(store, move |s| s.apply(&bytes)).await?;
+            Ok(Frame::Finished(0))
+        }
+        Request::Apply { document, script } => {
+            let document = document.receive(c, wire::JOB).await?;
+            let script = if let Some(p) = script {
+                Some(p.receive(c, wire::SCRIPT).await?)
+            } else {
+                None
+            };
+            apply(c, ch, store, JobInput { document, script }).await
+        }
+        Request::Run { argv, pty, term } => run_child(c, ch, store, argv, pty, term).await,
+        Request::Shell { size, term } => {
+            run_child(
+                c,
+                ch,
+                store,
+                vec!["/bin/zsh".into(), "-l".into()],
+                Some(size),
+                term,
+            )
+            .await
+        }
+        Request::Terminal(argv) => {
+            validate_argv(&argv)?;
+            let (adapter, settings) = blocking(store, |s| {
+                let machine = s.recover()?;
+                let settings = Settings::resolve(s.home, &machine, None)?;
+                Ok((
+                    machine
+                        .terminal
+                        .ok_or_else(|| invalid("no remote terminal configured"))?,
+                    settings,
+                ))
+            })
+            .await?;
+            let mut cmd = terminal::command(&adapter)?;
+            settings.configure(&mut cmd);
+            cmd.args(argv);
+            Ok(Frame::Created(terminal::launch(cmd, adapter.result).await?))
+        }
+        Request::Revoke => Err(protocol()),
+    }
+}
+
+async fn run_child(
+    c: &Connection,
+    ch: &mut Control,
+    store: &MachineStore<'_>,
+    argv: Vec<String>,
+    pty: Option<wire::Size>,
+    term: Option<String>,
+) -> Result<Frame> {
+    validate_argv(&argv)?;
+    let mut settings = blocking(store, |s| Settings::resolve(s.home, &s.recover()?, None)).await?;
+    let status = if let Some(size) = pty {
+        if let Some(term) = term {
+            settings.env.insert("TERM".into(), term);
+        }
+        process::pty(c, ch, settings, argv, size).await?
+    } else {
+        process::pipes(c, ch, &settings, &argv, true).await?
+    };
+    Ok(Frame::Finished(status))
+}
+
+fn stage(state: &Path, script: &[u8]) -> Result<tempfile::NamedTempFile> {
+    let mut temp = tempfile::NamedTempFile::new_in(state)?;
+    temp.write_all(script)?;
+    Ok(temp)
+}
+
+async fn apply(
+    c: &Connection,
+    ch: &mut Control,
+    store: &MachineStore<'_>,
+    input: JobInput,
+) -> Result<Frame> {
+    let (settings, steps, _temp) = blocking(store, move |s| {
+        let job = input.validate()?;
+        let settings = Settings::resolve(s.home, &s.recover()?, Some(&job))?;
+        let script = input
+            .script
+            .as_deref()
+            .map(|data| stage(s.state, data))
+            .transpose()?;
+        let mut steps = Vec::new();
+        if let Some(file) = &script {
+            steps.push(vec![
+                "/bin/bash".into(),
+                "-e".into(),
+                file.path().to_str().ok_or_else(protocol)?.to_owned(),
+            ]);
+        }
+        steps.extend(job.commands.unwrap_or_default());
+        Ok((settings, steps, script))
+    })
+    .await?;
+    for (index, argv) in steps.into_iter().enumerate() {
+        ch.send(&Frame::Step(
+            u16::try_from(index + 1).map_err(channel_error)?,
+        ))
+        .await?;
+        let code = process::pipes(c, ch, &settings, &argv, false).await?;
+        ch.send(&Frame::StepDone).await?;
+        if !matches!(ch.receive().await?, Frame::Drained) {
+            return Err(protocol());
+        }
+        if code != 0 {
+            return Ok(Frame::Finished(code));
+        }
+    }
+    Ok(Frame::Finished(0))
+}
