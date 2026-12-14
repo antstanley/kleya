@@ -17,6 +17,15 @@ pub struct Cli {
     /// Select the compute provider (aws only)
     #[arg(long, global = true, hide_env_values = true, env = "KLEYA_PROVIDER")]
     pub provider: Option<String>,
+    /// Refuse to run under any other AWS account. Set by local terminal handoff
+    #[arg(
+        long,
+        global = true,
+        hide = true,
+        hide_env_values = true,
+        env = "KLEYA_EXPECTED_ACCOUNT"
+    )]
+    pub expected_account: Option<String>,
     /// Increase diagnostics (-v debug, -vv trace)
     #[arg(short = 'v', long = "verbose", action = clap::ArgAction::Count, global = true)]
     pub verbose: u8,
@@ -40,6 +49,16 @@ pub enum LogFormat {
 
 #[derive(Subcommand, Debug)]
 pub enum Cmd {
+    /// Run the Linux development service or print its fingerprint
+    Service {
+        #[command(subcommand)]
+        action: Option<ServiceCommand>,
+    },
+    /// Control a managed box over authenticated iroh streams
+    Remote {
+        #[command(subcommand)]
+        action: RemoteCommand,
+    },
     /// Manage launch templates
     Template {
         #[command(subcommand)]
@@ -49,7 +68,7 @@ pub enum Cmd {
     Launch(LaunchArgs),
     /// List managed instances
     List(ListArgs),
-    /// Open or print an SSH session
+    /// Open a service shell or attach to a legacy SSH box
     Connect(ConnectArgs),
     /// Terminate one instance (confirmation defaults to no)
     Terminate(TerminateArgs),
@@ -136,32 +155,34 @@ pub struct TemplateListArgs {
 #[allow(clippy::struct_excessive_bools)]
 pub struct LaunchArgs {
     #[command(flatten)]
+    pub service_options: ServiceOptions,
+    #[command(flatten)]
     pub attachment: crate::attachment::Attachment,
-    /// Use or create this launch template (default: default)
+    /// Use or create this launch template with --ssh
     #[arg(long)]
     pub template: Option<String>,
     /// Set the instance name instead of generating one
     #[arg(long)]
     pub name: Option<String>,
-    /// Override the template instance type for this launch
+    /// Override the instance type for this launch
     #[arg(long)]
     pub instance_type: Option<String>,
-    /// Request Spot capacity. Selecting on-demand leaves the template market unchanged
+    /// Select the service market. With --ssh, on-demand leaves the template market unchanged
     #[arg(long, value_enum)]
     pub market: Option<Market>,
-    /// Attach via SSH after TCP readiness and, by default, cloud-init completion
+    /// Open a terminal after bootstrap (iroh by default, SSH with --ssh)
     #[arg(long)]
     pub connect: bool,
-    /// Wait for cloud-init over SSH even without attachment. Wins over --no-wait-bootstrap
+    /// Wait for authenticated bootstrap readiness even without attachment
     #[arg(long)]
     pub wait_bootstrap: bool,
-    /// With --connect, wait only for TCP port 22 unless --wait-bootstrap is set
+    /// Skip readiness for service launches without work. With --ssh --connect, wait only for TCP port 22 unless --wait-bootstrap is set
     #[arg(long)]
     pub no_wait_bootstrap: bool,
     /// Print the plan without provisioning. May query SSM for the AMI
     #[arg(long)]
     pub dry_run: bool,
-    /// Delete and replace an orphaned cloud key when its local private key is missing
+    /// With --ssh, delete and replace an orphaned cloud key when its local private key is missing
     #[arg(long)]
     pub regenerate_key: bool,
 }
@@ -214,4 +235,114 @@ pub enum ConfigCmd {
     Show,
     /// Print the loaded file path or indicate built-in defaults
     Path,
+}
+
+#[derive(Clone, Copy, Debug, ValueEnum)]
+pub enum EnrollmentArg {
+    Secret,
+    Fingerprint,
+}
+
+#[derive(Args, Debug, Default)]
+pub struct ServiceOptions {
+    /// Use persistent iroh service mode (default). Requires outbound access to relays
+    #[arg(long, conflicts_with = "ssh")]
+    pub service: bool,
+    /// Opt into legacy template provisioning, SSH keys and TCP port 22
+    #[arg(long)]
+    pub ssh: bool,
+    /// Use a single-use secret (default) or independently verify a service fingerprint
+    #[arg(long, value_enum, conflicts_with = "ssh")]
+    pub enrollment: Option<EnrollmentArg>,
+    /// Replace persistent settings on the box from a JSON document
+    #[arg(long, conflicts_with = "ssh")]
+    pub machine: Option<std::path::PathBuf>,
+    /// Run this local job document after machine configuration, before optional attachment
+    #[arg(long, conflicts_with = "ssh")]
+    pub remote_job: Option<std::path::PathBuf>,
+}
+
+#[derive(Subcommand, Debug)]
+pub enum ServiceCommand {
+    /// Print the installed service identity fingerprint
+    Fingerprint,
+}
+
+#[derive(Subcommand, Debug)]
+pub enum RemoteCommand {
+    /// Replace the active machine revision from a JSON document
+    Configure {
+        /// Managed instance name or ID
+        handle: String,
+        /// Local JSON file
+        file: std::path::PathBuf,
+    },
+    /// Run a snapshot of a job and its optional local Bash script
+    Apply {
+        /// Managed instance name or ID
+        handle: String,
+        /// Local JSON file
+        file: std::path::PathBuf,
+    },
+    /// Run one program with separate stdin, stdout and stderr
+    Exec {
+        /// Managed instance name or ID
+        handle: String,
+        #[arg(last = true, required = true)]
+        /// Remote executable and literal arguments
+        argv: Vec<String>,
+    },
+    /// Supervise a coding harness until it exits or the controller disconnects
+    Harness {
+        /// Managed instance name or ID
+        handle: String,
+        #[arg(long)]
+        /// Use a PTY with merged output and terminal resize
+        pty: bool,
+        #[arg(last = true, required = true)]
+        /// Remote executable and literal arguments
+        argv: Vec<String>,
+    },
+    /// Create an external terminal session (remote adapter by default)
+    Terminal {
+        /// Managed instance name or ID
+        handle: String,
+        #[arg(long)]
+        /// Launch in a local terminal using this adapter JSON file
+        local_adapter: Option<std::path::PathBuf>,
+        #[arg(last = true, required = true)]
+        /// Remote executable and literal arguments
+        argv: Vec<String>,
+    },
+    /// Verify an independently obtained SHA-256 fingerprint for a pending launch
+    #[command(
+        override_usage = "kleya remote enroll [OPTIONS] <HANDLE>\n       --fingerprint <SHA>"
+    )]
+    Enroll {
+        /// Managed instance name or ID
+        handle: String,
+        #[arg(long, value_name = "SHA")]
+        /// Full SHA-256 fingerprint from a trusted channel
+        fingerprint: String,
+    },
+    /// Disable service access on a paired box
+    Revoke {
+        /// Managed instance name or ID
+        handle: String,
+    },
+}
+
+impl RemoteCommand {
+    #[must_use]
+    pub fn handle(&self) -> &str {
+        match self {
+            Self::Configure { handle, .. }
+            | Self::Apply { handle, .. }
+            | Self::Exec { handle, .. }
+            | Self::Harness { handle, .. }
+            | Self::Terminal { handle, .. }
+            | Self::Enroll { handle, .. }
+            | Self::Revoke { handle } => handle,
+        }
+    }
 }

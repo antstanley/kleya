@@ -6,7 +6,7 @@ use crate::error::Error;
 use crate::limits::{
     SSH_PROBE_INTERVAL_SECONDS, SSH_PROBE_PORT, SSH_PROBE_TCP_TIMEOUT_MS, SSH_PROBE_TIMEOUT_SECONDS,
 };
-use crate::model::instance::{Instance, InstanceFilter, InstanceId};
+use crate::model::instance::{Instance, InstanceId};
 use crate::model::key::KeyName;
 use crate::model::tag::{KLEYA_TAG_KEY, KLEYA_TAG_MANAGED};
 use crate::parsed_config::ParsedConfig;
@@ -77,6 +77,14 @@ static TMUX_SESSION_RE: Lazy<Regex> =
 
 impl ConnectService {
     pub async fn plan(&self, opts: &ConnectOpts) -> Result<ConnectPlan> {
+        let inst = super::service::resolve(
+            self.compute.as_ref(),
+            &opts.handle,
+            opts.explicit_instance_id.as_deref(),
+            &self.region,
+        )
+        .await?;
+        let key_name = self.resolve_key(&inst)?;
         if let Some(s) = &opts.tmux_session {
             if !TMUX_SESSION_RE.is_match(s) {
                 return Err(Error::InvalidTmuxSession { name: s.clone() });
@@ -95,7 +103,7 @@ impl ConnectService {
             });
         }
         let forwards = ssh.forward.arguments(&ssh.extra_args)?;
-        let inst = self.resolve(opts).await?;
+
         if selected
             && !inst
                 .tags
@@ -104,7 +112,7 @@ impl ConnectService {
         {
             return Err(Error::UnmanagedInstance { instance: inst.id });
         }
-        let key_name = self.resolve_key(&inst)?;
+
         let key_path = self.key_store.private_path(&key_name)?;
         let endpoint = inst.public_dns.clone().ok_or_else(|| Error::NoPublicDns {
             instance: inst.id.clone(),
@@ -123,55 +131,26 @@ impl ConnectService {
         })
     }
 
-    async fn resolve(&self, opts: &ConnectOpts) -> Result<Instance> {
-        if let Some(id) = &opts.explicit_instance_id {
-            return self.compute.instance_describe(&InstanceId::new(id)?).await;
-        }
-        if opts.handle.starts_with("i-") {
-            return self
-                .compute
-                .instance_describe(&InstanceId::new(&opts.handle)?)
-                .await;
-        }
-        let mut candidates = self
-            .compute
-            .instance_list(&InstanceFilter {
-                name: Some(opts.handle.clone()),
-                managed_only: true,
-                states: vec![],
-            })
-            .await?;
-        match candidates.len() {
-            0 => Err(Error::InstanceNotFound {
-                name: opts.handle.clone(),
-                region: self.region.clone(),
-            }),
-            1 => Ok(candidates.swap_remove(0)),
-            _ => Err(Error::AmbiguousHandle {
-                name: opts.handle.clone(),
-                candidates: candidates.into_iter().map(|i| i.id).collect(),
-            }),
-        }
-    }
-
     /// Resolve the same identity for the bootstrap wait and interactive attachment.
     pub fn resolve_key(&self, inst: &Instance) -> Result<KeyName> {
-        let tagged = inst
-            .tags
-            .iter()
-            .find(|t| t.key() == KLEYA_TAG_KEY)
-            .map(|t| t.value().to_string());
-        if let Some(n) = tagged {
-            return KeyName::new(n);
-        }
-        let managed = inst
-            .tags
-            .iter()
-            .any(|t| t.key() == KLEYA_TAG_MANAGED && t.value() == "true");
-        if !managed {
+        let tagged = inst.tags.iter().find(|t| t.key() == KLEYA_TAG_KEY);
+        if tagged.is_none()
+            && !inst
+                .tags
+                .iter()
+                .any(|t| t.key() == KLEYA_TAG_MANAGED && t.value() == "true")
+        {
             return Err(Error::UnmanagedInstance {
                 instance: inst.id.clone(),
             });
+        }
+        if super::service::transport(inst, false)? != super::service::Transport::Ssh {
+            return Err(Error::ConfigInvalid {
+                reason: "SSH requires a legacy instance".into(),
+            });
+        }
+        if let Some(tag) = tagged {
+            return KeyName::new(tag.value());
         }
         Ok(self.config.default_key_name.clone())
     }

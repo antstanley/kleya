@@ -6,7 +6,7 @@ use crate::error::Error;
 use crate::model::{
     instance::{Instance, InstanceFilter, InstanceId, InstanceName, InstanceState},
     key::{Fingerprint, KeyName, PublicKey},
-    launch::{Deadline, LaunchRequest},
+    launch::{Deadline, LaunchRequest, ServiceLaunch},
     region::{AmiId, SecurityGroupId, SubnetId},
     tag::{Tag, KLEYA_TAG_KEY, KLEYA_TAG_MANAGED, KLEYA_TAG_NAME, KLEYA_TAG_TEMPLATE},
     template::{TemplateId, TemplateName, TemplateSpec, TemplateSummary, TemplateVersion},
@@ -21,6 +21,7 @@ struct State {
     sgs: HashMap<String, SecurityGroupId>,
     keypairs: HashMap<KeyName, Fingerprint>,
     next_id: u64,
+    launches: HashMap<String, InstanceId>,
 }
 
 pub struct InMemoryCompute {
@@ -118,6 +119,54 @@ impl CloudCompute for InMemoryCompute {
         Ok(Some(spec.key_name.clone()))
     }
 
+    async fn ensure_service_security_group(
+        &self,
+        name: &str,
+        subnet: &SubnetId,
+    ) -> Result<SecurityGroupId> {
+        let mut s = self.state.lock().expect("mutex");
+        let id = SecurityGroupId::new(format!("sg-{:08x}", s.sgs.len()))?;
+        Ok(s.sgs
+            .entry(format!("{}:{name}", subnet.as_str()))
+            .or_insert(id)
+            .clone())
+    }
+    async fn instance_launch_service(&self, req: &ServiceLaunch) -> Result<Instance> {
+        req.validate()?;
+        let id = self.next_instance_id();
+        let mut s = self.state.lock().expect("mutex");
+        if let Some(existing) = s
+            .launches
+            .get(&req.nonce)
+            .and_then(|key| s.instances.get(key))
+        {
+            return Ok(existing.clone());
+        }
+        let instance = Instance {
+            id: id.clone(),
+            name: Some(req.instance_name.clone()),
+            state: InstanceState::Pending,
+            public_dns: None,
+            public_ip: None,
+            tags: vec![
+                Tag::new(KLEYA_TAG_NAME, req.instance_name.as_str())?,
+                Tag::new(KLEYA_TAG_MANAGED, "true")?,
+                Tag::new(crate::model::tag::KLEYA_TAG_TRANSPORT, "iroh")?,
+            ],
+        };
+        s.launches.insert(req.nonce.clone(), id.clone());
+        s.instances.insert(id, instance.clone());
+        Ok(instance)
+    }
+    async fn instances_by_launch_nonce(&self, nonce: &str) -> Result<Vec<Instance>> {
+        let s = self.state.lock().expect("mutex");
+        Ok(s.launches
+            .get(nonce)
+            .and_then(|id| s.instances.get(id))
+            .cloned()
+            .into_iter()
+            .collect())
+    }
     async fn instance_launch(&self, req: &LaunchRequest) -> Result<Instance> {
         let id = self.next_instance_id();
         let tags = vec![

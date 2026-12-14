@@ -9,6 +9,7 @@
 
 pub mod client;
 pub mod ec2;
+pub mod enrollment;
 pub mod error;
 pub mod mapping;
 pub mod session;

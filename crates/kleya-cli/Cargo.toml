@@ -18,6 +18,11 @@ name = "kleya"
 path = "src/main.rs"
 
 [dependencies]
+iroh = "1.7"
+tempfile = "3"
+zeroize = "1"
+portable-pty = "0.9"
+nix = { version = "0.31", features = ["term", "signal", "fs"] }
 kleya-core = { path = "../kleya-core" }
 kleya-aws = { path = "../kleya-aws" }
 aws-config = { version = "1", features = ["credentials-login"] }
@@ -41,7 +46,7 @@ base64 = { workspace = true }
 shellexpand = "3"
 
 [dev-dependencies]
-tempfile = "3"
+async-trait = { workspace = true }
 tokio = { workspace = true, features = ["macros", "rt-multi-thread", "test-util"] }
 kleya-core = { path = "../kleya-core", features = ["test-support"] }
 
@@ -51,7 +56,7 @@ harness = false
 
 [dependencies.rustix]
 version = "1"
-features = ["process"]
+features = ["process", "termios"]
 
 [dependencies.time]
 version = "0.3"

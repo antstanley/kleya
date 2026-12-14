@@ -20,6 +20,7 @@ pub mod limits;
 pub mod model;
 pub mod parsed_config;
 pub mod ports;
+pub mod remote;
 pub mod sources;
 #[cfg(any(test, feature = "test-support"))]
 pub mod test_support;

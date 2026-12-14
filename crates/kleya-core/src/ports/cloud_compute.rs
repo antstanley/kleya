@@ -1,7 +1,7 @@
 use crate::model::{
     instance::{Instance, InstanceFilter, InstanceId},
     key::{Fingerprint, KeyName, PublicKey},
-    launch::{Deadline, LaunchRequest},
+    launch::{Deadline, LaunchRequest, ServiceLaunch},
     region::{AmiId, SecurityGroupId, SubnetId},
     template::{TemplateId, TemplateName, TemplateSpec, TemplateSummary, TemplateVersion},
 };
@@ -23,6 +23,13 @@ pub trait CloudCompute: Send + Sync {
     /// Read the key on the default template version. None means the version has no key.
     async fn template_default_key(&self, id: &TemplateId) -> Result<Option<KeyName>>;
 
+    async fn ensure_service_security_group(
+        &self,
+        name: &str,
+        subnet: &SubnetId,
+    ) -> Result<SecurityGroupId>;
+    async fn instance_launch_service(&self, request: &ServiceLaunch) -> Result<Instance>;
+    async fn instances_by_launch_nonce(&self, nonce: &str) -> Result<Vec<Instance>>;
     async fn instance_launch(&self, req: &LaunchRequest) -> Result<Instance>;
     async fn instance_list(&self, filter: &InstanceFilter) -> Result<Vec<Instance>>;
     async fn instance_describe(&self, id: &InstanceId) -> Result<Instance>;

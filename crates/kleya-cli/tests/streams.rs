@@ -101,7 +101,20 @@ fn capture(args: &[&str], seed: bool, format: &str, filter: &str) -> Output {
     assert_eq!(out.stderr.is_empty(), filter == "off");
     out
 }
+fn service_preview() {
+    let dry = capture(
+        &["launch", "--name", "box", "--dry-run", "--connect"],
+        false,
+        "text",
+        "off",
+    );
+    assert_eq!(
+        dry.stdout,
+        b"transport=iroh instance=box ami=ami-deadbeef type=m8g.xlarge\n"
+    );
+}
 fn verify() {
+    service_preview();
     let preview = isolated(std::env::current_exe().unwrap())
         .env("KLEYA_TEST_SEED", "true")
         .env("RUST_LOG", "off")
@@ -162,7 +175,7 @@ fn verify() {
                 }
             }
             let plan = capture(
-                &["launch", "--name", "box", "--dry-run", "--connect"],
+                &["launch", "--ssh", "--name", "box", "--dry-run", "--connect"],
                 false,
                 format,
                 filter,

@@ -1,3 +1,4 @@
+mod service;
 use async_trait::async_trait;
 use std::sync::Arc;
 
@@ -8,7 +9,7 @@ use aws_sdk_ssm::Client as SsmClient;
 use kleya_core::model::{
     instance::{Instance, InstanceFilter, InstanceId, InstanceState},
     key::{Fingerprint, KeyName, PublicKey},
-    launch::{Deadline, LaunchRequest},
+    launch::{Deadline, LaunchRequest, ServiceLaunch},
     market::{MarketKind, SpotType},
     region::{AmiId, SecurityGroupId, SubnetId},
     template::{TemplateId, TemplateName, TemplateSpec, TemplateSummary, TemplateVersion},
@@ -54,6 +55,66 @@ impl AwsEc2 {
             }
         }
         Ok(())
+    }
+}
+
+/// Only explicit service refusals can safely release a submission journal.
+#[must_use]
+pub fn definitive_refusal(error: &kleya_core::Error) -> bool {
+    type LaunchError =
+        aws_sdk_ec2::error::SdkError<aws_sdk_ec2::operation::run_instances::RunInstancesError>;
+    let kleya_core::Error::Adapter { source, .. } = error else {
+        return false;
+    };
+    let Some(AwsError::Sdk(err)) = source.downcast_ref::<AwsError>() else {
+        return false;
+    };
+
+    err.downcast_ref::<LaunchError>().is_some_and(|e| {
+        matches!(
+            e.code(),
+            Some(
+                "UnauthorizedOperation"
+                    | "InvalidParameterValue"
+                    | "InvalidParameterCombination"
+                    | "InvalidAMIID.NotFound"
+                    | "InsufficientInstanceCapacity"
+                    | "VcpuLimitExceeded"
+                    | "MaxSpotInstanceCountExceeded"
+                    | "Unsupported"
+                    | "UnsupportedOperation"
+                    | "InvalidInstanceType"
+                    | "InvalidParameter"
+                    | "MissingParameter"
+                    | "InvalidAMIID.Malformed"
+                    | "InvalidAMIID.Unavailable"
+                    | "InvalidSubnetID.NotFound"
+                    | "InvalidGroup.NotFound"
+                    | "InsufficientFreeAddressesInSubnet"
+                    | "InstanceLimitExceeded"
+                    | "SpotMaxPriceTooLow"
+                    | "OptInRequired"
+                    | "PendingVerification"
+                    | "Blocked"
+                    | "AuthFailure"
+            )
+        )
+    })
+}
+
+/// Reads lag behind `RunInstances`. Only a wait on a known ID may tolerate this.
+fn not_yet_visible(error: &kleya_core::Error) -> bool {
+    type LookupError = aws_sdk_ec2::error::SdkError<
+        aws_sdk_ec2::operation::describe_instances::DescribeInstancesError,
+    >;
+    match error {
+        kleya_core::Error::InstanceNotFound { .. } => true,
+        kleya_core::Error::Adapter { source, .. } => {
+            matches!(source.downcast_ref::<AwsError>(), Some(AwsError::Sdk(err))
+                if err.downcast_ref::<LookupError>()
+                    .is_some_and(|e| e.code() == Some("InvalidInstanceID.NotFound")))
+        }
+        _ => false,
     }
 }
 
@@ -252,6 +313,19 @@ impl CloudCompute for AwsEc2 {
         Ok(())
     }
 
+    async fn ensure_service_security_group(
+        &self,
+        name: &str,
+        subnet: &SubnetId,
+    ) -> Result<SecurityGroupId> {
+        self.service_group(name, subnet).await
+    }
+    async fn instance_launch_service(&self, request: &ServiceLaunch) -> Result<Instance> {
+        self.submit_service(request).await
+    }
+    async fn instances_by_launch_nonce(&self, nonce: &str) -> Result<Vec<Instance>> {
+        self.recover_service(nonce).await
+    }
     async fn instance_launch(&self, req: &LaunchRequest) -> Result<Instance> {
         let tags = vec![
             e::Tag::builder()
@@ -363,8 +437,7 @@ impl CloudCompute for AwsEc2 {
                 name: id.as_str().into(),
                 region: self.region.clone(),
             })?;
-        crate::mapping::map_instance(inst)
-            .ok_or_else(|| AwsError::MissingField("instance fields").into())
+        service::selected(inst)
     }
 
     async fn instance_terminate(&self, id: &InstanceId) -> Result<()> {
@@ -387,9 +460,12 @@ impl CloudCompute for AwsEc2 {
         let mut attempts: u32 = 0;
         loop {
             attempts = attempts.saturating_add(1);
-            let inst = self.instance_describe(id).await?;
-            if matches!(inst.state, InstanceState::Running) {
-                return Ok(inst);
+            // A new instance can be invisible to reads for a few seconds.
+            match self.instance_describe(id).await {
+                Ok(inst) if matches!(inst.state, InstanceState::Running) => return Ok(inst),
+                Ok(_) => {}
+                Err(e) if not_yet_visible(&e) => {}
+                Err(e) => return Err(e),
             }
             if start.elapsed() >= deadline.timeout || attempts >= max_attempts {
                 return Err(kleya_core::Error::LaunchWaitTimeout {

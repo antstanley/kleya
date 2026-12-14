@@ -44,42 +44,127 @@ async fn aws_compute(
     region: &str,
     explicit: Option<&str>,
     file: &str,
-) -> kleya_core::Result<kleya_aws::ec2::AwsEc2> {
+) -> kleya_core::Result<(
+    kleya_aws::ec2::AwsEc2,
+    aws_config::SdkConfig,
+    Option<String>,
+)> {
     let aws = std::env::var("AWS_PROFILE").ok();
     let profile = select_profile(explicit, aws.as_deref(), file)?;
-    let cfg = kleya_aws::client::load_config(region, None, profile).await;
-    Ok(kleya_aws::ec2::AwsEc2 {
-        ec2: Arc::new(aws_sdk_ec2::Client::new(&cfg)),
-        ssm: Arc::new(aws_sdk_ssm::Client::new(&cfg)),
-        region: region.to_owned(),
-    })
+    let selected = profile
+        .or(aws.as_deref().filter(|v| !v.is_empty()))
+        .map(str::to_owned);
+    let sdk = kleya_aws::client::load_config(region, None, profile).await;
+    let compute = kleya_aws::ec2::AwsEc2 {
+        ec2: Arc::new(aws_sdk_ec2::Client::new(&sdk)),
+        ssm: Arc::new(aws_sdk_ssm::Client::new(&sdk)),
+        region: region.into(),
+    };
+    Ok((compute, sdk, selected))
 }
 
-pub async fn run(cli: Cli, cancel: tokio_util::sync::CancellationToken) -> kleya_core::Result<()> {
+fn check_service(target: &kleya_core::model::instance::Instance) -> kleya_core::Result<()> {
+    if !target
+        .tags
+        .iter()
+        .any(|t| t.key() == "kleya:managed" && t.value() == "true")
+    {
+        return Err(kleya_core::Error::UnmanagedInstance {
+            instance: target.id.clone(),
+        });
+    }
+    if kleya_core::commands::service::transport(target, false)?
+        != kleya_core::commands::service::Transport::Service
+    {
+        return Err(kleya_core::Error::ConfigInvalid {
+            reason: "remote commands require a service instance".into(),
+        });
+    }
+    Ok(())
+}
+
+pub async fn run(
+    mut cli: Cli,
+    cancel: tokio_util::sync::CancellationToken,
+) -> kleya_core::Result<i32> {
+    use crate::remote::{
+        daemon,
+        operator::{self, Operator},
+    };
+    use kleya_core::commands::service::{self, Transport};
+    let until = operator::deadline();
+    if let Cmd::Service { action } = &cli.command {
+        return daemon::run(action.is_some(), cancel).await.map(|()| 0);
+    }
     let mut config = Arc::new(config_loader::load(cli.config.as_deref())?);
-    apply_attachment(&cli, &mut config)?;
-    let effective_provider = resolve_provider(cli.provider.as_deref(), config.provider)?;
-    tracing::info!(provider = %effective_provider.as_str(), "using provider");
+    resolve_provider(cli.provider.as_deref(), config.provider)?;
     let region = cli
         .region
         .clone()
         .unwrap_or_else(|| config.default_region.as_str().to_string());
-    // NOTE: `Provider` is `#[non_exhaustive]` so downstream library consumers
-    // are not broken by a new variant. Inside this binary we *want* the build
-    // to break when a new variant lands without adapter wiring — the wildcard
-    // arm below is a deliberate `unreachable!` rather than a silent fallback
-    // so anyone adding `Provider::Fly` and forgetting to wire dispatch sees
-    // an immediate, loud failure. On nightly this could be promoted to
-    // `#[deny(non_exhaustive_omitted_patterns)]` for a true compile error.
-    let compute: Arc<dyn CloudCompute> = match effective_provider {
-        kleya_core::parsed_config::Provider::Aws => {
-            Arc::new(aws_compute(&region, cli.profile.as_deref(), &config.default_profile).await?)
+    let (compute, sdk, selection) =
+        aws_compute(&region, cli.profile.as_deref(), &config.default_profile).await?;
+    let compute: Arc<dyn CloudCompute> = Arc::new(compute);
+    let selected = selection.as_deref();
+    let expected = cli.expected_account.clone();
+    let expected = expected.as_deref();
+    match &mut cli.command {
+        Cmd::Launch(a) if !a.service_options.ssh => {
+            let (plan, work) = operator::prepare(a, &config, compute.as_ref()).await?;
+            if a.dry_run {
+                return Ok(0);
+            }
+            let op =
+                Operator::new(&sdk, compute.as_ref(), &region, selected, expected, &cancel).await?;
+            return Box::pin(op.launch(a, &config, plan, work)).await;
         }
-        _ => unreachable!(
-            "Provider::{effective_provider:?} variant is not wired in dispatch::run; \
-             add a match arm that constructs the appropriate CloudCompute adapter"
-        ),
-    };
+        Cmd::Remote { action } => {
+            let target = service::resolve(compute.as_ref(), action.handle(), None, &region).await?;
+            check_service(&target)?;
+            let op =
+                Operator::new(&sdk, compute.as_ref(), &region, selected, expected, &cancel).await?;
+            return Box::pin(op.access(&target, Some(action), until)).await;
+        }
+        Cmd::Connect(a) => {
+            let target =
+                service::resolve(compute.as_ref(), &a.name, a.instance_id.as_deref(), &region)
+                    .await?;
+            let op =
+                Operator::new(&sdk, compute.as_ref(), &region, selected, expected, &cancel).await?;
+            if service::transport(&target, op.registry.read(&target.id)?.is_some())?
+                == Transport::Service
+            {
+                if a.print || a.no_tmux || a.tmux_session.is_some() || a.attachment.explicit() {
+                    return Err(kleya_core::Error::ConfigInvalid {
+                        reason: "SSH options cannot be used with a service instance".into(),
+                    });
+                }
+                return Box::pin(op.access(&target, None, until)).await;
+            }
+            a.instance_id = Some(target.id.to_string());
+        }
+        Cmd::Terminate(a) => {
+            if !a.yes && !confirm(&format!("terminate '{}'", a.name))? {
+                return Err(kleya_core::Error::UserAborted);
+            }
+            let id = TerminateService {
+                compute: compute.clone(),
+                region: region.clone(),
+            }
+            .terminate_by_handle(&a.name)
+            .await?;
+            if let Ok(op) =
+                Operator::new(&sdk, compute.as_ref(), &region, selected, expected, &cancel).await
+            {
+                op.confirm_termination(&id).await?;
+            } else {
+                eprintln!("termination submitted for {id}, unable to check local binding");
+            }
+            return Ok(0);
+        }
+        _ => {}
+    }
+    apply_attachment(&cli, &mut config)?;
     let key_store: Arc<dyn KeyStore> = Arc::new(FsKeyStore::from_parsed(&config)?);
     execute(
         cli,
@@ -92,6 +177,7 @@ pub async fn run(cli: Cli, cancel: tokio_util::sync::CancellationToken) -> kleya
         crate::attachment::attach,
     )
     .await
+    .map(|()| 0)
 }
 
 /// Resolve the effective provider given the CLI override (if any) and the
@@ -114,7 +200,9 @@ pub async fn run_with(
     key_store: Arc<dyn KeyStore>,
     cancel: tokio_util::sync::CancellationToken,
 ) -> kleya_core::Result<()> {
-    apply_attachment(&cli, &mut config)?;
+    if !matches!(&cli.command,Cmd::Launch(a) if !a.service_options.ssh) {
+        apply_attachment(&cli, &mut config)?;
+    }
     execute(
         cli,
         config,
@@ -158,6 +246,19 @@ async fn execute(
     attach: impl AsyncFn(&kleya_core::commands::connect::ConnectPlan) -> kleya_core::Result<()>,
 ) -> kleya_core::Result<()> {
     match cli.command {
+        Cmd::Service { .. } | Cmd::Remote { .. } => Err(kleya_core::Error::ConfigInvalid {
+            reason: "remote commands require a verified provider context".into(),
+        }),
+        Cmd::Launch(args) if !args.service_options.ssh => {
+            crate::remote::operator::prepare(&args, &config, compute.as_ref()).await?;
+            if args.dry_run {
+                Ok(())
+            } else {
+                Err(kleya_core::Error::ConfigInvalid {
+                    reason: "service launch requires verified provider context".into(),
+                })
+            }
+        }
         Cmd::Template { action } => match action {
             TemplateCmd::Create(args) => {
                 let spec = build_template_spec(&config, &args.name, &args).await?;
@@ -482,6 +583,7 @@ mod tests {
 
     fn args(connect: bool, wait: bool, no_wait: bool) -> LaunchArgs {
         LaunchArgs {
+            service_options: crate::clap_args::ServiceOptions::default(),
             attachment: crate::attachment::Attachment::default(),
             template: None,
             name: None,
@@ -585,7 +687,7 @@ mod profiles {
             args.extend(["--profile", flag]);
         }
         let cli = super::Cli::try_parse_from(args).unwrap();
-        let compute = super::aws_compute("eu-west-1", cli.profile.as_deref(), file)
+        let (compute, _, _) = super::aws_compute("eu-west-1", cli.profile.as_deref(), file)
             .await
             .unwrap();
         assert_eq!(compute.ec2.config().region(), compute.ssm.config().region());
@@ -757,6 +859,7 @@ mod attachment_tests {
             for args in [
                 &[
                     "launch",
+                    "--ssh",
                     "--name",
                     "test",
                     "--connect",

@@ -89,3 +89,33 @@ fn session_dependencies_are_ready_before_login_user_setup() {
     assert!(helper.contains("sudo systemctl reload sshd"));
     assert!(developer.contains("cd \"$HOME\""));
 }
+
+#[test]
+fn renders_service_with_and_without_ghostty() -> kleya_core::Result<()> {
+    use kleya_core::bootstrap::service::{render_service, Release, ServiceConfig};
+    use kleya_core::remote::Enrollment;
+    let pin = Release {
+        url: "https://example.org/kleya/v1/linux",
+        sha256: &"a".repeat(64),
+    };
+    for enabled in [true, false] {
+        let mut vars = BootstrapVars::default_with(kleya_bootstrap_assets::GHOSTTY_TERMINFO);
+        vars.install_ghostty_terminfo = enabled;
+        let config = ServiceConfig {
+            controller: "1".repeat(64),
+            nonce: "2".repeat(64),
+            enrollment: Enrollment::Fingerprint,
+            delivery_key: None,
+        };
+        let out = render_service(vars, &config, Some(&pin), Some(&pin))?;
+        insta::assert_snapshot!(
+            if enabled {
+                "service_default"
+            } else {
+                "service_no_ghostty"
+            },
+            out
+        );
+    }
+    Ok(())
+}
