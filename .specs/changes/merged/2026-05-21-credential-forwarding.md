@@ -1,6 +1,6 @@
 # Change — Opt-in session credentials
 
-**Status:** Proposed · **Date:** 2026-05-21 · **Owner:** Ant Stanley · **Target:** Repo-wide
+**Status:** Merged · **Merged:** 2026-12-14 · **Date:** 2026-05-21 · **Owner:** Ant Stanley · **Target:** Repo-wide
 
 Revised 2026-12-14. Add explicit credential presets to interactive attachment. No preset is enabled by default.
 
@@ -8,19 +8,19 @@ Revised 2026-12-14. Add explicit credential presets to interactive attachment. N
 
 Operators need to distinguish local provisioning authority from access granted to a remote session.
 A plan must reveal what is requested without accessing credentials or changing the destination.
-The [forwarding proposal](merged/2026-05-21-ssh-port-forwarding.md) shares SshCfg but is independent.
+The [forwarding proposal](2026-05-21-ssh-port-forwarding.md) shares SshCfg but is independent.
 
 ## Affected spec pages
 
 | Canonical page | Sections |
 |---|---|
-| [02-cli-surface.md](../02-cli-surface.md) | `kleya connect`, `kleya launch` |
-| [03-configuration.md](../03-configuration.md) | Canonical schema, Built-in defaults |
-| [06-launch-and-connect.md](../06-launch-and-connect.md) | `ConnectService::plan` orchestration, Argv assembly |
-| [05-bootstrap-rendering.md](../05-bootstrap-rendering.md) | Template variables, Template body |
-| [11-credentials-and-sso.md](../11-credentials-and-sso.md) | Responsibilities |
-| [07-error-model.md](../07-error-model.md) | Exit-code mapping |
-| [canonical-types.schema.json](../canonical-types.schema.json) | SshCfg and SshCredentialsCfg |
+| [02-cli-surface.md](../../02-cli-surface.md) | `kleya connect`, `kleya launch` |
+| [03-configuration.md](../../03-configuration.md) | Canonical schema, Built-in defaults |
+| [06-launch-and-connect.md](../../06-launch-and-connect.md) | `ConnectService::plan` orchestration, Argv assembly |
+| [05-bootstrap-rendering.md](../../05-bootstrap-rendering.md) | Template variables, Template body |
+| [11-credentials-and-sso.md](../../11-credentials-and-sso.md) | Responsibilities |
+| [07-error-model.md](../../07-error-model.md) | Exit-code mapping |
+| [canonical-types.schema.json](../../canonical-types.schema.json) | SshCfg and SshCredentialsCfg |
 
 ## Proposed changes
 
@@ -180,7 +180,7 @@ required entry already present at merge time, including the sibling proposal's f
 1. After implementation and verification, apply each named block and update the affected page dates. Keep other SSH options and neighboring CLI sections intact.
 2. Add the new definitions. Merge only `credentials` into SshCfg.properties and SshCfg.required. Validate both merge orders against the sibling fragment, including absent source blocks, populated defaults, unknown fields and invalid variants.
 3. Reconcile generated help, the guide and affected examples. Verify links and run spec-reviewer against the resulting branch.
-4. Set status to Merged, add the merge date and move this file to `changes/merged/`. Repair relative and sibling links and move its entry from [pending changes](../README.md#change-specs) to history.
+4. Set status to Merged, add the merge date and move this file to `changes/merged/`. Repair relative and sibling links and move its entry from [pending changes](../../README.md#change-specs) to history.
 
 ## Assumptions and open questions
 

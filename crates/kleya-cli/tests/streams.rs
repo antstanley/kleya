@@ -100,10 +100,15 @@ fn verify() {
         .env("KLEYA_TEST_SEED", "true")
         .env("RUST_LOG", "off")
         .env("PATH", "/no-tools")
+        .env("KLEYA_SESSION_PROVIDER", "/never-run")
         .args([
             "connect",
             "kleya-test-0000",
             "--print",
+            "--creds",
+            "aws,github",
+            "--creds",
+            "aws",
             "-L80:h:443",
             "--forward-path",
             "missing dir:~/remote dir",
@@ -114,6 +119,8 @@ fn verify() {
     let command = String::from_utf8(preview.stdout).unwrap();
     assert_eq!(command.lines().count(), 1);
     assert!(command.contains("-L 127.0.0.1:80:h:443 -t"));
+    assert!(String::from_utf8_lossy(&preview.stderr)
+        .contains("credentials=github,aws delivery=env-only"));
     assert!(String::from_utf8(preview.stderr)
         .unwrap()
         .contains("rsync-push \"missing dir\" -> \"~/remote dir\""));

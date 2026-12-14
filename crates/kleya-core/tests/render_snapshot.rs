@@ -35,6 +35,7 @@ fn render_then_encode_rejects_oversize_extra_post_lines() {
 
     let extras_slice: &[String] = &extras;
     let vars = BootstrapVars {
+        enable_credential_forwarding: false,
         install_ghostty_terminfo: false,
         ghostty_terminfo_source: "",
         install_dev_tools: false,
@@ -49,4 +50,17 @@ fn render_then_encode_rejects_oversize_extra_post_lines() {
         matches!(err, kleya_core::Error::UserDataTooLarge { .. }),
         "got: {err:?}",
     );
+}
+
+#[test]
+fn explicit_session_support_only() {
+    let mut cfg = kleya_core::Config::default();
+    for enabled in [false, true] {
+        cfg.bootstrap.enable_credential_forwarding = enabled;
+        let parsed = cfg.clone().parse().unwrap();
+        let script = render(&BootstrapVars::from_config(&parsed.bootstrap)).unwrap();
+        assert_eq!(script.contains("AcceptEnv KLEYA_SESSION"), enabled);
+        assert_eq!(script.contains("/usr/local/bin/kleya-session"), enabled);
+        kleya_core::bootstrap::encode::encode_user_data(&script).unwrap();
+    }
 }

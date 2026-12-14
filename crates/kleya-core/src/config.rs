@@ -78,6 +78,8 @@ pub struct BootstrapCfg {
     pub user_data_path: Option<String>,
     #[serde(default = "yes")]
     pub install_ghostty_terminfo: bool,
+    #[serde(default)]
+    pub enable_credential_forwarding: bool,
 }
 fn yes() -> bool {
     true
@@ -87,6 +89,7 @@ impl Default for BootstrapCfg {
         Self {
             user_data_path: None,
             install_ghostty_terminfo: true,
+            enable_credential_forwarding: false,
         }
     }
 }
@@ -109,6 +112,8 @@ pub struct SshCfg {
     #[serde(default)]
     pub extra_args: Vec<String>,
     #[serde(default)]
+    pub credentials: crate::credentials::SshCredentialsCfg,
+    #[serde(default)]
     pub forward: crate::forward::SshForwardCfg,
 }
 fn default_ssh_user() -> String {
@@ -128,6 +133,7 @@ impl Default for SshCfg {
             tmux_session: default_session(),
             term: default_term(),
             extra_args: vec![],
+            credentials: crate::credentials::SshCredentialsCfg::default(),
             forward: crate::forward::SshForwardCfg::default(),
         }
     }

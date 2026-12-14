@@ -51,6 +51,14 @@ sudo tic -x -o /usr/share/terminfo /tmp/ghostty.terminfo
 rm /tmp/ghostty.terminfo
 {%- endif %}
 
+{% if enable_credential_forwarding -%}
+sudo install -m 0755 /dev/stdin /usr/local/bin/kleya-session <<'KLEYA_SESSION_HELPER'
+{{ session_helper }}
+KLEYA_SESSION_HELPER
+echo 'AcceptEnv KLEYA_SESSION' | sudo tee /etc/ssh/sshd_config.d/60-kleya-session.conf
+sudo sshd -t
+sudo systemctl reload sshd
+{% endif -%}
 {% for line in extra_pre_lines -%}
 {{ line }}
 {% endfor -%}

@@ -54,6 +54,7 @@ impl SshCommand {
 
 pub struct ConnectPlan {
     pub command: SshCommand,
+    pub credentials: crate::credentials::SshCredentialsCfg,
     pub paths: Vec<crate::forward::PathForward>,
     pub target: String,
     pub instance_id: InstanceId,
@@ -80,8 +81,27 @@ impl ConnectService {
             }
         }
         let ssh = &self.config.ssh;
+        ssh.credentials.validate(ssh)?;
+        let selected = !ssh.credentials.names().is_empty();
+        if selected
+            && !opts.no_tmux
+            && ssh.tmux
+            && !TMUX_SESSION_RE.is_match(opts.tmux_session.as_ref().unwrap_or(&ssh.tmux_session))
+        {
+            return Err(Error::ConfigInvalid {
+                reason: "invalid session name".into(),
+            });
+        }
         let forwards = ssh.forward.arguments(&ssh.extra_args)?;
         let inst = self.resolve(opts).await?;
+        if selected
+            && !inst
+                .tags
+                .iter()
+                .any(|tag| tag.key() == KLEYA_TAG_MANAGED && tag.value() == "true")
+        {
+            return Err(Error::UnmanagedInstance { instance: inst.id });
+        }
         let key_name = self.resolve_key(&inst)?;
         let key_path = self.key_store.private_path(&key_name)?;
         let endpoint = inst.public_dns.clone().ok_or_else(|| Error::NoPublicDns {
@@ -91,6 +111,7 @@ impl ConnectService {
         let command = self.build_command(&target, &key_path, opts, forwards);
         Ok(ConnectPlan {
             command,
+            credentials: ssh.credentials,
             paths: ssh.forward.path.clone(),
             target,
             instance_id: inst.id,
@@ -169,6 +190,24 @@ impl ConnectService {
             "-o".into(),
             "ConnectTimeout=10".into(),
         ];
+        let policy = self.config.ssh.credentials;
+        let selected = !policy.names().is_empty();
+        if selected {
+            args.extend(
+                [
+                    "-F",
+                    "/dev/null",
+                    "-o",
+                    "LogLevel=ERROR",
+                    "-o",
+                    "SendEnv=KLEYA_SESSION",
+                ]
+                .map(String::from),
+            );
+            if policy.git {
+                args.push("-A".into());
+            }
+        }
         // Override the pty's TERM so terminals whose terminfo is missing on the
         // remote (e.g. `xterm-ghostty`) don't break tmux/ncurses with
         // "missing or unsuitable terminal". Empty config keeps the local $TERM.
@@ -182,15 +221,27 @@ impl ConnectService {
         args.extend(forwards);
         args.push("-t".into());
         args.push(target.into());
+        if selected {
+            args.extend(
+                [
+                    "/usr/local/bin/kleya-session",
+                    "open",
+                    policy.delivery.name(),
+                ]
+                .map(String::from),
+            );
+        }
         if !opts.no_tmux && self.config.ssh.tmux {
             let session = opts
                 .tmux_session
                 .clone()
                 .unwrap_or_else(|| self.config.ssh.tmux_session.clone());
-            args.push("tmux".into());
-            args.push("new-session".into());
-            args.push("-A".into());
-            args.push("-s".into());
+            if !selected {
+                args.push("tmux".into());
+                args.push("new-session".into());
+                args.push("-A".into());
+                args.push("-s".into());
+            }
             args.push(session);
         }
         SshCommand {

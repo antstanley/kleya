@@ -6,6 +6,8 @@ pub const SETUP_TEMPLATE: &str = include_str!("../assets/setup_devbox.sh.j2");
 
 pub const GHOSTTY_TERMINFO: &str = include_str!("../assets/ghostty.terminfo");
 
+pub const SESSION_HELPER: &str = include_str!("../assets/session.py");
+
 #[cfg(test)]
 mod tests {
     use super::*;

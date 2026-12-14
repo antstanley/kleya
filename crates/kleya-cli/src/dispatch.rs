@@ -56,7 +56,8 @@ async fn aws_compute(
 }
 
 pub async fn run(cli: Cli, cancel: tokio_util::sync::CancellationToken) -> kleya_core::Result<()> {
-    let config = Arc::new(config_loader::load(cli.config.as_deref())?);
+    let mut config = Arc::new(config_loader::load(cli.config.as_deref())?);
+    apply_attachment(&cli, &mut config)?;
     let effective_provider = resolve_provider(cli.provider.as_deref(), config.provider)?;
     tracing::info!(provider = %effective_provider.as_str(), "using provider");
     let region = cli
@@ -80,7 +81,17 @@ pub async fn run(cli: Cli, cancel: tokio_util::sync::CancellationToken) -> kleya
         ),
     };
     let key_store: Arc<dyn KeyStore> = Arc::new(FsKeyStore::from_parsed(&config)?);
-    run_with(cli, config, region, compute, key_store, cancel).await
+    execute(
+        cli,
+        config,
+        region,
+        compute,
+        key_store,
+        cancel,
+        crate::ssh_probe::probe_ssh_ready,
+        crate::attachment::attach,
+    )
+    .await
 }
 
 /// Resolve the effective provider given the CLI override (if any) and the
@@ -95,7 +106,6 @@ pub(crate) fn resolve_provider(
     }
 }
 
-#[allow(clippy::too_many_lines, clippy::too_many_arguments)]
 pub async fn run_with(
     cli: Cli,
     mut config: Arc<ParsedConfig>,
@@ -104,11 +114,44 @@ pub async fn run_with(
     key_store: Arc<dyn KeyStore>,
     cancel: tokio_util::sync::CancellationToken,
 ) -> kleya_core::Result<()> {
+    apply_attachment(&cli, &mut config)?;
+    execute(
+        cli,
+        config,
+        region,
+        compute,
+        key_store,
+        cancel,
+        crate::ssh_probe::probe_ssh_ready,
+        crate::attachment::attach,
+    )
+    .await
+}
+
+fn apply_attachment(cli: &Cli, config: &mut Arc<ParsedConfig>) -> kleya_core::Result<()> {
     match &cli.command {
-        Cmd::Launch(a) => a.attachment.apply(&mut config, a.connect && !a.dry_run)?,
-        Cmd::Connect(a) => a.attachment.apply(&mut config, true)?,
+        Cmd::Launch(a) => a.attachment.apply(config, a.connect && !a.dry_run)?,
+        Cmd::Connect(a) => a.attachment.apply(config, true)?,
         _ => {}
     }
+    Ok(())
+}
+
+#[allow(clippy::too_many_lines, clippy::too_many_arguments)]
+async fn execute(
+    cli: Cli,
+    config: Arc<ParsedConfig>,
+    region: String,
+    compute: Arc<dyn CloudCompute>,
+    key_store: Arc<dyn KeyStore>,
+    cancel: tokio_util::sync::CancellationToken,
+    probe: impl AsyncFn(
+        &str,
+        &kleya_core::model::instance::InstanceId,
+        &tokio_util::sync::CancellationToken,
+    ) -> kleya_core::Result<()>,
+    attach: impl AsyncFn(&kleya_core::commands::connect::ConnectPlan) -> kleya_core::Result<()>,
+) -> kleya_core::Result<()> {
     match cli.command {
         Cmd::Template { action } => match action {
             TemplateCmd::Create(args) => {
@@ -229,7 +272,7 @@ pub async fn run_with(
                             .ok_or_else(|| kleya_core::Error::NoPublicDns {
                                 instance: inst.id.clone(),
                             })?;
-                    crate::ssh_probe::probe_ssh_ready(&endpoint, &inst.id, &cancel).await?;
+                    probe(&endpoint, &inst.id, &cancel).await?;
                     let svc = ConnectService {
                         compute,
                         key_store,
@@ -260,7 +303,7 @@ pub async fn run_with(
                                 tmux_session: None,
                             })
                             .await?;
-                        return crate::attachment::attach(&plan).await;
+                        return attach(&plan).await;
                     }
                 }
             }
@@ -306,8 +349,8 @@ pub async fn run_with(
                 crate::attachment::preview(&plan);
                 return Ok(());
             }
-            crate::ssh_probe::probe_ssh_ready(&plan.endpoint, &plan.instance_id, &cancel).await?;
-            crate::attachment::attach(&plan).await
+            probe(&plan.endpoint, &plan.instance_id, &cancel).await?;
+            attach(&plan).await
         }
         Cmd::Terminate(args) => {
             if !args.yes && !confirm(&format!("terminate '{}'", args.name))? {
@@ -417,7 +460,7 @@ pub(crate) fn effective_wait_bootstrap(args: &crate::clap_args::LaunchArgs) -> b
     args.wait_bootstrap || (args.connect && !args.no_wait_bootstrap)
 }
 
-fn confirm(action: &str) -> kleya_core::Result<bool> {
+pub(crate) fn confirm(action: &str) -> kleya_core::Result<bool> {
     use std::io::Write as _;
     eprint!("{action}? [y/N] ");
     std::io::stderr().flush()?;
@@ -650,6 +693,76 @@ mod profiles {
                 .status()
                 .unwrap()
                 .success());
+        }
+    }
+}
+
+#[cfg(test)]
+mod attachment_tests {
+    use super::*;
+    use clap::Parser as _;
+    use kleya_core::test_support::{InMemoryCompute, InMemoryKeyStore};
+    #[tokio::test]
+    async fn both_routes_honor_session_selection() {
+        let compute = Arc::new(InMemoryCompute::new());
+        let keys = Arc::new(InMemoryKeyStore::new());
+        let mut config = kleya_core::Config::default();
+        config.ssh.credentials.aws = true;
+        let config = Arc::new(config.parse().unwrap());
+        for args in [
+            &[
+                "launch",
+                "--name",
+                "test",
+                "--connect",
+                "--no-wait-bootstrap",
+                "--creds",
+                "github",
+                "--no-creds",
+                "aws",
+            ][..],
+            &["connect", "test", "--creds", "github", "--no-creds", "aws"],
+        ] {
+            let cli = Cli::parse_from(std::iter::once("kleya").chain(args.iter().copied()));
+            let mut cfg = config.clone();
+            apply_attachment(&cli, &mut cfg).unwrap();
+            let result = execute(
+                cli,
+                cfg,
+                "eu-west-1".into(),
+                compute.clone(),
+                keys.clone(),
+                tokio_util::sync::CancellationToken::new(),
+                async |_, _, _| Ok(()),
+                async |plan| {
+                    assert_eq!(plan.credentials.names(), ["github"]);
+                    assert!(plan
+                        .command
+                        .shell_quote()
+                        .contains("kleya-session open env-only"));
+                    crate::session::Session::new(plan).prepare(&mut |_| false)?;
+                    Ok(())
+                },
+            )
+            .await;
+            assert!(matches!(result, Err(kleya_core::Error::UserAborted)));
+        }
+    }
+
+    #[test]
+    fn explicit_flags_fail_before_setup() {
+        for args in [
+            &["launch", "--creds", "git"][..],
+            &["launch", "--connect", "--dry-run", "--no-creds", "agent"],
+            &["connect", "x", "--creds", "aws", "--no-creds", "aws"],
+            &["connect", "x", "--creds", "git,"],
+        ] {
+            let cli = Cli::parse_from(std::iter::once("kleya").chain(args.iter().copied()));
+            let mut cfg = Arc::new(kleya_core::Config::default().parse().unwrap());
+            assert!(matches!(
+                apply_attachment(&cli, &mut cfg),
+                Err(kleya_core::Error::ConfigInvalid { .. })
+            ));
         }
     }
 }

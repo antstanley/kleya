@@ -12,6 +12,7 @@
 pub mod bootstrap;
 pub mod commands;
 pub mod config;
+pub mod credentials;
 pub mod error;
 pub mod forward;
 pub mod json_envelope;

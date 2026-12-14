@@ -39,6 +39,8 @@ Termination help distinguishes a managed name lookup from direct ID termination 
 
 ### `kleya launch`
 
+Launch accepts the same credential flags only with `--connect`. Explicit credential flags with dry-run or without attachment fail before provisioning. Configured presets have no effect on non-attaching launches. Launch has no print flag.
+
 Launch accepts forwarding flags only with `--connect` and without dry-run. Reject other explicit combinations before provisioning. Configured forwards apply only to attachment. Print remains specific to connect.
 
 Launches a spot (default) instance from a template.
@@ -49,6 +51,7 @@ kleya launch [--template <name>] [--name <instance-name>]
              [--connect] [--wait-bootstrap] [--no-wait-bootstrap]
              [--dry-run] [--regenerate-key]
              [-L LISTEN:DEST] [-R LISTEN:DEST] [--forward-path LOCAL:REMOTE]
+              [--creds PRESETS] [--no-creds PRESETS]
 ```
 
 | Flag | Effect |
@@ -81,15 +84,19 @@ Lists instances tagged `kleya:managed=true` in the active region. Tab-separated 
 
 ### `kleya connect`
 
+Repeatable `--creds` and `--no-creds` accept comma-separated preset names. A name in both lists, an empty element or an unknown name fails with ConfigInvalid before remote work. Repetition within one list is idempotent. Explicit choices override configuration.
+With `--print`, stdout remains one shell-quoted SSH command. A separate stderr summary names the selected presets and delivery policy only. Preview performs ordinary instance and key resolution without credential lookup, forwarding, staging, cleanup or session execution.
+
 Repeatable `-L` and `-R` join a local or remote listener to a destination on the other host. Use `[bind:]port:host:port` or replace either endpoint with an absolute Unix socket path. See the [endpoint grammar](06-launch-and-connect.md#connectserviceplan-orchestration). Repeatable `--forward-path <local:remote>` requests a one-shot directory sync. The two paths must be nonempty and contain no additional colon. Use configuration for paths containing colons.
 With `--print`, stdout remains one quoted SSH command including normalized forwards. A separate stderr preview lists sync sources and destinations in execution order. No probe, binding, transfer or attachment occurs.
 
 ```
 kleya connect <name> [--print] [--no-tmux] [--tmux-session <s>] [--instance-id i-...]
               [-L LISTEN:DEST] [-R LISTEN:DEST] [--forward-path LOCAL:REMOTE]
+              [--creds PRESETS] [--no-creds PRESETS]
 ```
 
-Name lookup searches managed instances. Direct ID lookup can attach to an instance with a valid `kleya:key` tag even without the managed tag. Both paths require a local key and public DNS. See [attachment](06-launch-and-connect.md#key-name-fallback-semantics).
+Name lookup searches managed instances. Direct ID lookup can attach to an instance with a valid `kleya:key` tag even without the managed tag, unless a session preset requires management. Both paths require a local key and public DNS. See [attachment](06-launch-and-connect.md#key-name-fallback-semantics).
 
 | Flag | Effect |
 |---|---|

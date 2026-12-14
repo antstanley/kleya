@@ -36,6 +36,8 @@ If no file matches and no `--config` is supplied, `Config::default()` is used di
 
 ## Canonical schema
 
+The top-level SshCfg contains an optional source block `[ssh.credentials]`. Its populated SshCredentialsCfg has boolean fields git, github, agent, aws, gcp, azure and cloudflare plus delivery. Strict parsing rejects unknown fields. Template entries do not override session policy.
+
 SshCfg accepts `[ssh.forward]` as SshForwardCfg with ordered port and path arrays. Each PortForward requires direction (local or remote), listen and connect. Each PathForward requires local and remote directory names. Its only mode is rsync-push. Each block rejects unknown fields. These are global SSH options.
 
 TOML is the canonical form (`kleya config show` always emits TOML). YAML / JSON / JSONC deserialise into the same `Config` struct via serde â€” the per-format step is purely syntactic.
@@ -54,6 +56,7 @@ ami_alias     = "amazon-linux-2023-arm64"
 [bootstrap]
 # user_data_path = "~/.config/kleya/bootstrap.sh"   # optional override
 install_ghostty_terminfo = true
+enable_credential_forwarding = false
 
 [ssh]
 user         = "ec2-user"
@@ -61,6 +64,16 @@ tmux         = true
 tmux_session = "kleya"
 term         = "xterm-256color"  # TERM sent to the remote pty; "" sends local $TERM
 extra_args   = []                # appended verbatim to the ssh argv
+
+[ssh.credentials]
+delivery = "env-only"
+git = false
+github = false
+agent = false
+aws = false
+gcp = false
+azure = false
+cloudflare = false
 
 [ssh.forward]
 port = []
@@ -90,6 +103,8 @@ Every struct in `kleya_core::config` declares `#[serde(deny_unknown_fields)]` â€
 ---
 
 ## Built-in defaults
+
+All seven presets default to false. Delivery defaults to env-only. Persisting values requires an explicit env-file choice in configuration and consent for the selected destination. An empty block grants no access. For env-file, confirm persistent delivery separately for each destination and invocation. Refusal or unavailable interactive input aborts before preparation.
 
 Both arrays default to empty. A path entry defaults to rsync-push. A TCP listener without a bind address resolves to 127.0.0.1 before argument assembly.
 

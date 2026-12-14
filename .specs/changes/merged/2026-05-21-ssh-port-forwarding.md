@@ -7,7 +7,7 @@ Revised 2026-12-14. Add typed port and socket forwards and a required one-shot d
 ## Motivation
 
 Operators need a repeatable connection plan that can be inspected without binding sockets or copying files.
-The [credential proposal](../2026-05-21-credential-forwarding.md) shares configuration ownership. Neither proposal implicitly activates the other.
+The [credential proposal](2026-05-21-credential-forwarding.md) shares configuration ownership. Neither proposal implicitly activates the other.
 
 ## Affected spec pages
 

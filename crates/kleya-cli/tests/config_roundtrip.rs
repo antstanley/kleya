@@ -60,3 +60,14 @@ fn strict_forwarding() {
         assert!(toml::from_str::<Config>(bad).is_err());
     }
 }
+
+#[test]
+fn strict_session_policy() {
+    let cfg = toml::from_str::<Config>("[ssh.credentials]").unwrap();
+    assert_eq!(cfg, Config::default());
+    assert_eq!(cfg.ssh.credentials.delivery.name(), "env-only");
+    assert_eq!(cfg.ssh.credentials.names(), [] as [&str; 0]);
+    for bad in ["token='secret'", "delivery='persistent'", "git='yes'"] {
+        assert!(toml::from_str::<Config>(&format!("[ssh.credentials]\n{bad}")).is_err());
+    }
+}

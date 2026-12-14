@@ -113,6 +113,9 @@ Dry-run skips these checks and cannot establish whether regeneration is needed.
 
 ## `ConnectService::plan` orchestration
 
+The plan records selected names and delivery policy only. For execution with a preset selected, resolve a managed target, confirm the destination and display the intended source identity without secrets. Reject an unverified identity, unsupported capability or ambiguous source before granting access. The print branch returns before execution.
+After readiness, before any requested directory sync or attachment, reconcile the requested set with any prior Kleya-managed session state. Disablement, including an empty selection, removes stale grants on supported boxes. Abort on cleanup or preparation failure. Report incomplete cleanup without values. Existing shells can retain earlier values. Reattachment does not refresh those shells.
+
 Append ad-hoc entries after configured entries in each list. A listener is a bare decimal port, host:port or absolute Unix socket path. A destination is host:port or an absolute Unix socket path. Use brackets for IPv6 and decimal ports 1 through 65535. CLI forwarding joins listener and destination with a colon outside brackets. Socket paths containing colons are unsupported. Reject empty hosts, malformed addresses and relative sockets. Non-loopback listeners require an explicit address.
 Reject duplicate normalized listeners within a direction and duplicate sync destinations. Reject typed forwards combined with raw forwarding options in extra_args. Validate the complete plan before side effects. The preview returns before sync.
 
@@ -140,20 +143,22 @@ Reject duplicate normalized listeners within a direction and duplicate sync dest
 
 6. command = build_command(endpoint, key_path, opts)
 
-7. return ConnectPlan { command, instance_id, endpoint, key_path, target, paths }
+7. return ConnectPlan { command, instance_id, endpoint, key_path, target, paths, credentials }
 ```
 
 The CLI's `Cmd::Connect` arm then:
 
 - If `--print`: shell-quote `plan.command` and emit on stdout, exit 0.
-- Otherwise: `probe_ssh_ready(endpoint, instance_id, cancel)` then perform requested syncs before `Command::new(plan.command.program).args(&plan.command.args).exec()`. The `exec()` call replaces the kleya process with `ssh`; on failure (`NotFound`, EACCES, etc.) the syscall returns and we map to `Error::Io`.
+- Otherwise: `probe_ssh_ready(endpoint, instance_id, cancel)` then reconcile session grants and perform requested syncs before `Command::new(plan.command.program).args(&plan.command.args).exec()`. The `exec()` call replaces the kleya process with `ssh`; on failure (`NotFound`, EACCES, etc.) the syscall returns and we map to `Error::Io`.
 
 ### Argv assembly
+
+The git preset permits agent access only for the selected SSH session and copies only explicitly selected public identity fields. It never copies a complete configuration file. The github preset governs GitHub CLI access separately. Reject conflicting raw forwarding options for managed presets. Keep secret values out of argv, previews, tracing and errors.
 
 Emit normalized forwards in order after configured extra arguments and before the TTY and destination arguments. Require successful forwarding setup. Forwards last only for the SSH process. A denied bind fails attachment without broadening the listen address.
 After readiness and any authorized session preparation, before process replacement, run requested rsync-push entries sequentially with the resolved identity, endpoint and host-key policy. Copy directory contents without deleting unrelated destination files. Expand a leading home shorthand on the corresponding host. Stop on first failure. Earlier copies can remain. If session credentials were prepared, invoke the same cleanup as for failed attachment. No supervisor or live mounts are involved.
 
-ConnectService::build_command constructs the following SSH invocation.
+Credential-bearing commands ignore local SSH configuration, use SendEnv for KLEYA_SESSION and invoke the session helper instead of direct tmux. Git adds `-A`. See the [provider contract](11-credentials-and-sso.md#session-provider-contract). Without presets, ConnectService::build_command constructs the following SSH invocation.
 
 ```
 ssh -i <key_path>

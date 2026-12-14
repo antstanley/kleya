@@ -18,12 +18,20 @@ struct Options {
     /// Copy directory contents once via rsync before attachment. Repeatable
     #[arg(long, value_name = "LOCAL:REMOTE")]
     forward_path: Vec<String>,
+    /// Grant comma-separated session presets (git, github, agent, aws, gcp, azure, cloudflare). Requires attachment
+    #[arg(long, value_name = "PRESETS")]
+    creds: Vec<String>,
+    /// Disable comma-separated session presets for this attachment
+    #[arg(long, value_name = "PRESETS")]
+    no_creds: Vec<String>,
 }
 
 #[derive(Debug, Default)]
 pub struct Attachment {
     forwards: Vec<(Direction, String)>,
     paths: Vec<String>,
+    creds: Vec<String>,
+    no_creds: Vec<String>,
 }
 impl Args for Attachment {
     fn augment_args(cmd: clap::Command) -> clap::Command {
@@ -50,6 +58,8 @@ impl FromArgMatches for Attachment {
         Ok(Self {
             forwards: ordered.into_iter().map(|(_, v)| v).collect(),
             paths: opts.forward_path,
+            creds: opts.creds,
+            no_creds: opts.no_creds,
         })
     }
     fn update_from_arg_matches(
@@ -64,14 +74,21 @@ impl FromArgMatches for Attachment {
 impl Attachment {
     pub(crate) fn apply(&self, config: &mut Arc<ParsedConfig>, attach: bool) -> Result<()> {
         if !attach {
-            if self.forwards.is_empty() && self.paths.is_empty() {
+            if self.forwards.is_empty()
+                && self.paths.is_empty()
+                && self.creds.is_empty()
+                && self.no_creds.is_empty()
+            {
                 return Ok(());
             }
             return Err(Error::ConfigInvalid {
-                reason: "forwarding requires --connect without --dry-run".into(),
+                reason: "forwarding and credential options require --connect without --dry-run"
+                    .into(),
             });
         }
         let ssh = &mut Arc::make_mut(config).ssh;
+        ssh.credentials.select(&self.creds, &self.no_creds)?;
+        ssh.credentials.validate(ssh)?;
         for (d, raw) in &self.forwards {
             ssh.forward.port.push(PortForward::parse(*d, raw)?);
         }
@@ -84,6 +101,14 @@ impl Attachment {
 }
 
 pub(crate) fn preview(plan: &ConnectPlan) {
+    let presets = plan.credentials.names();
+    if !presets.is_empty() {
+        eprintln!(
+            "credentials={} delivery={}",
+            presets.join(","),
+            plan.credentials.delivery.name()
+        );
+    }
     for path in &plan.paths {
         eprintln!("rsync-push {:?} -> {:?}", path.local, path.remote);
     }
@@ -91,12 +116,21 @@ pub(crate) fn preview(plan: &ConnectPlan) {
 }
 
 pub(crate) async fn attach(plan: &ConnectPlan) -> Result<()> {
-    sync(plan, Path::new("rsync")).await?;
-    Err(Error::Io(
-        Command::new(&plan.command.program)
-            .args(&plan.command.args)
-            .exec(),
-    ))
+    let session = crate::session::Session::new(plan);
+    let packet = session.prepare(&mut crate::session::consent)?;
+    let mut command = Command::new(&plan.command.program);
+    command.args(&plan.command.args).env_remove("KLEYA_SESSION");
+    if let Some(data) = &packet {
+        command.env("KLEYA_SESSION", data);
+    }
+    let failure = match sync(plan, Path::new("rsync")).await {
+        Ok(()) => Error::Io(command.exec()),
+        Err(err) => err,
+    };
+    if packet.is_some() {
+        session.cleanup()?;
+    }
+    Err(failure)
 }
 
 async fn sync(plan: &ConnectPlan, rsync: &Path) -> Result<()> {
@@ -208,6 +242,7 @@ mod tests {
             endpoint: "host".into(),
             instance_id: InstanceId::new("i-deadbeef").unwrap(),
             key_path: "/a b's".into(),
+            credentials: kleya_core::credentials::SshCredentialsCfg::default(),
         };
         assert!(sync(&plan, &rsync).await.is_err());
         fs::write(&rsync,"#!/bin/sh\nprintf '<%s>\\n' \"$@\" >> \"${0%/*}/log\"\n[ \"$7\" != user@host:/second/ ]\n").unwrap();

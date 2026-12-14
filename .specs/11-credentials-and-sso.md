@@ -7,10 +7,32 @@ the process and interactive login belong to the operator's AWS tooling.
 
 ## Responsibilities
 
+Remote session access is independent of the SDK chain used by Kleya. The aws preset requires confirmation of the source account and role separately from provisioning. The agent preset requires explicitly supplied operator authorization. GitHub and cloud presets use their own selected identities. Unavailable or expired authorization fails closed. No preset scans keychains or copies credential directories.
+Env-only delivery creates no remote credential file. Env-file delivery retains selected values in a login-user-owned file with mode 0600 until replacement or removal. Refresh replaces prior contents and excludes disabled grants. Expiry can precede disconnect. Termination submission does not prove erasure or revoke external grants.
+
 - [Clap](../crates/kleya-cli/src/clap_args.rs) parses provider, region and profile inputs.
 - [Dispatch](../crates/kleya-cli/src/dispatch.rs) resolves the provider and region.
 - [Client construction](../crates/kleya-aws/src/client.rs) shares a single SDK configuration across EC2 and SSM.
 - Core services receive a compute port. They do not receive AWS credential objects.
+
+## Session provider contract
+
+`KLEYA_SESSION_PROVIDER` selects an operator-supplied executable by absolute path. It is the trust boundary for source identity and expiry. It must reject ambiguous or unauthorized sources. It must never return a secret in the public identity. Each call receives two arguments, reads no stdin, emits one JSON object on stdout and exits zero on success. Kleya discards provider diagnostics. A nonzero status denies the request.
+
+1. `describe PRESET` returns public metadata such as `{"identity":"alice","verified":true}` without obtaining a grant. Use one printable identifier with ASCII letters, digits or `-_.@:/+=`. AWS uses a 12-digit account number followed by a slash and role. Git uses the single agent key's SHA256 fingerprint.
+2. After all confirmations, `issue PRESET` returns the same fields plus `expires` (Unix seconds) and `values` (an object of nonempty strings). The provider verifies the issued grant belongs to that identity. Kleya rejects a changed identity, unverified or expired grant, unexpected field or unsupported variable. Combined JSON is limited to 48 KiB.
+
+| Preset | Allowed environment |
+|---|---|
+| git | Explicitly selected public fields from GIT_AUTHOR_NAME, GIT_AUTHOR_EMAIL, GIT_COMMITTER_NAME, GIT_COMMITTER_EMAIL. Also forwards the verified single-key SSH agent for this attachment. |
+| github | GH_TOKEN |
+| agent | One explicitly authorized ANTHROPIC_API_KEY, CLAUDE_CODE_OAUTH_TOKEN or OPENAI_API_KEY |
+| aws | AWS_ACCESS_KEY_ID, AWS_SECRET_ACCESS_KEY and AWS_SESSION_TOKEN |
+| gcp | CLOUDSDK_AUTH_ACCESS_TOKEN |
+| azure | AZURE_CLIENT_ID, AZURE_TENANT_ID and AZURE_CLIENT_SECRET |
+| cloudflare | CLOUDFLARE_API_TOKEN |
+
+The helper accepts the transient packet or a persistent generation identifier over SSH SendEnv. File installation uses stdin. A new tmux shell receives values through a private one-shot socket so the tmux server does not inherit the grants. An existing shell retains its prior environment. No background refresh runs.
 
 ## Profile and region resolution
 

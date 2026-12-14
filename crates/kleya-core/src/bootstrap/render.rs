@@ -3,6 +3,7 @@ use minijinja::{context, Environment, Value};
 
 pub struct BootstrapVars<'a> {
     pub install_ghostty_terminfo: bool,
+    pub enable_credential_forwarding: bool,
     pub ghostty_terminfo_source: &'a str,
     pub install_dev_tools: bool,
     pub node_major: u8,
@@ -16,6 +17,7 @@ impl BootstrapVars<'static> {
     #[must_use]
     pub fn from_config(config: &crate::parsed_config::ParsedBootstrap) -> Self {
         Self {
+            enable_credential_forwarding: config.enable_credential_forwarding,
             install_ghostty_terminfo: config.install_ghostty_terminfo,
             ..Self::default_with(kleya_bootstrap_assets::GHOSTTY_TERMINFO)
         }
@@ -26,6 +28,7 @@ impl<'a> BootstrapVars<'a> {
     #[must_use]
     pub fn default_with(ghostty_terminfo_source: &'a str) -> Self {
         Self {
+            enable_credential_forwarding: false,
             install_ghostty_terminfo: true,
             ghostty_terminfo_source,
             install_dev_tools: false,
@@ -64,6 +67,8 @@ pub fn render_with(template: &str, vars: &BootstrapVars<'_>) -> Result<String> {
         })?;
     let out = tpl
         .render(context! {
+            enable_credential_forwarding=>vars.enable_credential_forwarding,
+            session_helper=>kleya_bootstrap_assets::SESSION_HELPER,
             install_ghostty_terminfo => vars.install_ghostty_terminfo,
             ghostty_terminfo_source  => vars.ghostty_terminfo_source,
             install_dev_tools        => vars.install_dev_tools,
@@ -94,6 +99,7 @@ mod tests {
     #[test]
     fn renders_with_ghostty_block() {
         let v = BootstrapVars {
+            enable_credential_forwarding: false,
             install_ghostty_terminfo: true,
             ghostty_terminfo_source: "TERMINFO",
             install_dev_tools: false,
@@ -111,6 +117,7 @@ mod tests {
     #[test]
     fn omits_ghostty_block_when_disabled() {
         let v = BootstrapVars {
+            enable_credential_forwarding: false,
             install_ghostty_terminfo: false,
             ghostty_terminfo_source: "",
             install_dev_tools: false,

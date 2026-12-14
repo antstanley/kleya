@@ -495,7 +495,8 @@
       "type": "object",
       "additionalProperties": false,
       "required": [
-        "install_ghostty_terminfo"
+        "install_ghostty_terminfo",
+        "enable_credential_forwarding"
       ],
       "properties": {
         "user_data_path": {
@@ -506,6 +507,10 @@
         },
         "install_ghostty_terminfo": {
           "type": "boolean"
+        },
+        "enable_credential_forwarding": {
+          "type": "boolean",
+          "default": false
         }
       }
     },
@@ -518,7 +523,8 @@
         "tmux_session",
         "term",
         "extra_args",
-        "forward"
+        "forward",
+        "credentials"
       ],
       "properties": {
         "user": {
@@ -543,6 +549,9 @@
         },
         "forward": {
           "$ref": "#/$defs/SshForwardCfg"
+        },
+        "credentials": {
+          "$ref": "#/$defs/SshCredentialsCfg"
         }
       }
     },
@@ -1211,6 +1220,57 @@
         "mode": {
           "const": "rsync-push",
           "default": "rsync-push"
+        }
+      }
+    },
+    "SshCredentialsCfg": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "git",
+        "github",
+        "agent",
+        "aws",
+        "gcp",
+        "azure",
+        "cloudflare",
+        "delivery"
+      ],
+      "properties": {
+        "git": {
+          "type": "boolean",
+          "default": false
+        },
+        "github": {
+          "type": "boolean",
+          "default": false
+        },
+        "agent": {
+          "type": "boolean",
+          "default": false
+        },
+        "aws": {
+          "type": "boolean",
+          "default": false
+        },
+        "gcp": {
+          "type": "boolean",
+          "default": false
+        },
+        "azure": {
+          "type": "boolean",
+          "default": false
+        },
+        "cloudflare": {
+          "type": "boolean",
+          "default": false
+        },
+        "delivery": {
+          "enum": [
+            "env-only",
+            "env-file"
+          ],
+          "default": "env-only"
         }
       }
     }

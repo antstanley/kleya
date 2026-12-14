@@ -77,6 +77,7 @@ pub struct ParsedBootstrap {
     /// User-data override file path with `~/` expanded against `$HOME`.
     pub user_data_path: Option<PathBuf>,
     pub install_ghostty_terminfo: bool,
+    pub enable_credential_forwarding: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -114,6 +115,7 @@ impl Config {
         let keys_dir = expand_tilde(&keys.dir);
         let bootstrap = ParsedBootstrap {
             user_data_path: bootstrap.user_data_path.as_deref().map(expand_tilde),
+            enable_credential_forwarding: bootstrap.enable_credential_forwarding,
             install_ghostty_terminfo: bootstrap.install_ghostty_terminfo,
         };
         let templates = templates

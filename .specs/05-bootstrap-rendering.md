@@ -31,11 +31,14 @@ A non-empty assertion test guards the two constants. The `ghostty.terminfo` file
 
 ## Template variables
 
+BootstrapVars includes the boolean enable_credential_forwarding, false by default. New embedded templates enable support only when configured during creation. No credential value enters rendered user-data.
+
 [crates/kleya-core/src/bootstrap/render.rs](../crates/kleya-core/src/bootstrap/render.rs).
 
 ```rust
 pub struct BootstrapVars<'a> {
     pub install_ghostty_terminfo: bool,
+    pub enable_credential_forwarding: bool,
     pub ghostty_terminfo_source: &'a str,
     pub install_dev_tools: bool,
     pub node_major: u8,
@@ -49,6 +52,7 @@ The default constructor `BootstrapVars::default_with(GHOSTTY_TERMINFO)` sets:
 
 | Field | Default |
 |---|---|
+| `enable_credential_forwarding` | `false` |
 | `install_ghostty_terminfo` | `true` |
 | `ghostty_terminfo_source` | `kleya_bootstrap_assets::GHOSTTY_TERMINFO` |
 | `install_dev_tools` | `false` |
@@ -61,6 +65,8 @@ The default constructor `BootstrapVars::default_with(GHOSTTY_TERMINFO)` sets:
 ---
 
 ## Template body
+
+Enabled images provide session setup, capability detection and cleanup for the login user. Existing templates and opaque overrides receive no automatic modification. A requested mode without matching support fails before credential access and reports the missing capability. No silent switch to persistent delivery occurs.
 
 The embedded bootstrap installs rsync. Existing boxes and operator-supplied scripts receive no retroactive installation. A transfer requires working rsync on both ends. Pure network forwarding does not require rsync.
 

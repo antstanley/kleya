@@ -26,11 +26,11 @@ Numbered pages follow the product lifecycle. The architecture and guidelines app
 
 ## Change specs
 
-The [changes directory](changes/) contains proposals outside the current contract.
+The [changes directory](changes/) has no pending proposals.
 
-- [Credential forwarding](changes/2026-05-21-credential-forwarding.md)
 
 ### Merged
+- [Credential forwarding](changes/merged/2026-05-21-credential-forwarding.md)
 - [SSH port forwarding](changes/merged/2026-05-21-ssh-port-forwarding.md)
 - [Separate command results from diagnostics](changes/merged/2026-12-14-cli_output.md)
 - [Explain commands and consequential options in help](changes/merged/2026-12-14-cli_help.md)
