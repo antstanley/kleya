@@ -1,8 +1,8 @@
 # kleya — Design Overview
 
-**Status:** Implemented · **Date:** 2026-05-19 · **Owner:** Ant Stanley · **Scope:** Repo-wide
+**Status:** Draft · **Date:** 2026-12-14 · **Owner:** Ant Stanley · **Scope:** Repo-wide
 
-`kleya` is a small Rust CLI that bootstraps AWS EC2 spot instances as Claude-Code-ready development boxes. Zero-config by default: `kleya launch` with no flags and no config file provisions an Amazon Linux 2023 ARM box, installs the agent toolchain (zsh, tmux, git, rust, node, jj, python, uv, Claude Code), and prints an `ssh` invocation to attach.
+`kleya` is a small Rust CLI that bootstraps AWS EC2 spot instances as Claude-Code-ready development boxes. Zero-config by default: `kleya launch` with no flags and no config file provisions an Amazon Linux 2023 ARM box, installs the agent toolchain (zsh, tmux, git, rust, node, jj, python, uv, Claude Code), and prints a `kleya connect` hint.
 
 This document is the entry point. Detail pages are linked from each section.
 
@@ -12,7 +12,7 @@ This document is the entry point. Detail pages are linked from each section.
 
 Operators who drive agentic coding sessions on disposable cloud boxes need a reproducible way to launch, attach to, and tear down a development environment. The legacy approach was a shell pipeline (`launch.sh`) wrapping `aws ec2 …` calls — untyped, hard to test, AWS-only, and brittle to refactor. `kleya` replaces it with a typed, testable, port/adapter-shaped Rust CLI so:
 
-- Bootstrapping is deterministic (embedded user-data, named limits, snapshot-tested rendering).
+- Fixed inputs produce repeatable bootstrap text. The remote installation fetches packages and installers that can change independently.
 - The cloud provider is a swappable port — `kleya-core` does not depend on `aws-sdk-ec2`.
 - Failures map to typed errors and stable exit codes that operators (and agents) can script against.
 
@@ -24,19 +24,19 @@ Operators who drive agentic coding sessions on disposable cloud boxes need a rep
 2. Reach a Claude-Code-ready remote (zsh, tmux, rust, node, jj, python, uv, Claude Code, server-side `xterm-ghostty` terminfo) via a single embedded user-data script.
 3. Idempotent default-resource lifecycle — security group, keypair, launch template are created on first run and reused on subsequent runs.
 4. Provider port (`CloudCompute`) in `kleya-core`; the EC2 implementation lives in `kleya-aws`. Adding a non-AWS backend is a new crate.
-5. Tiger-style discipline — no `unwrap`/`expect`/`panic!` in production paths, all bounds are named constants, every function has at least two assertions.
-6. CLI flags, environment variables, and config files (TOML / YAML / JSON / JSONC) feed the same validated `Config`.
+5. Bound instance polling, TCP probes and bootstrap payload sizes.
+6. Parse four file formats into typed configuration and apply command overrides in dispatch.
 7. Stable exit codes mapping each `Error` variant to a documented integer.
-8. Cancellable via SIGINT — Ctrl-C surfaces `Error::Cancelled` with exit code 130.
+8. Observe cancellation during instance, TCP readiness and bootstrap waits.
 
 ## Non-goals
 
 - Windows support. `kleya` calls `execvp` and Unix mode bits; Windows is documented as out of scope.
 - Multi-region orchestration in a single command — one region per invocation.
 - Spot interruption recovery / re-launch.
-- Non-AWS provider implementations (the port exists; implementations come in later specs).
+- Non-AWS provider implementations.
 - Cost reporting.
-- China and GovCloud regions — the `Region` regex `^[a-z]{2}-[a-z]+-[0-9]+$` accepts only the commercial form.
+- Region or partition discovery. Region validation checks syntax only.
 - Automatic cleanup of pre-existing launch templates not managed by `kleya`.
 
 ---
@@ -67,7 +67,7 @@ Operators who drive agentic coding sessions on disposable cloud boxes need a rep
 ```
 
 - **`kleya-cli`** parses argv, loads config, builds adapter instances, and dispatches subcommand orchestration.
-- **`kleya-core`** holds all domain types, ports, and orchestration. I/O-free and provider-SDK-free.
+- **`kleya-core`** holds all domain types, ports, and orchestration. It reads an optional bootstrap override and keeps AWS SDK types outside core.
 - **`kleya-aws`** implements `CloudCompute` against the AWS SDK. Errors wrap into `kleya_core::Error::Adapter`.
 - **`kleya-bootstrap-assets`** embeds the user-data template and `ghostty.terminfo` source via `include_str!`.
 
@@ -84,9 +84,10 @@ Operators who drive agentic coding sessions on disposable cloud boxes need a rep
 | [05-bootstrap-rendering.md](05-bootstrap-rendering.md) | User-data template, ghostty terminfo, size budgets, override semantics |
 | [06-launch-and-connect.md](06-launch-and-connect.md) | Launch orchestration, key lifecycle, connect flow, SSH probe, cloud-init wait, cancellation |
 | [07-error-model.md](07-error-model.md) | `Error` enum, exit-code mapping, adapter boundary |
-| [08-testing.md](08-testing.md) | Test tiers, Floci, snapshots, property tests, coverage floor |
-| [09-architecture-principles.md](09-architecture-principles.md) | Crate layout, hexagonal layering, dependency graph, runtime/process model |
-| [10-development-guidelines.md](10-development-guidelines.md) | Tiger-style rules, named limits, hooks, CI, release |
+| [08-testing.md](08-testing.md) | Fakes, fixtures, snapshots and CI |
+| [Design guidelines](design-guidelines.md) | Terminal behavior and acceptance |
+| [architecture-principles.md](architecture-principles.md) | Crate layout, hexagonal layering, dependency graph, runtime/process model |
+| [development-guidelines.md](development-guidelines.md) | Tiger-style rules, named limits, hooks, CI, release |
 | [11-credentials-and-sso.md](11-credentials-and-sso.md) | AWS credentials chain, profile / region resolution, SSO + `aws login` console-credentials via cached tokens, why kleya never owns login |
 | [canonical-types.schema.json](canonical-types.schema.json) | JSON Schema for every domain entity referenced above |
 
@@ -112,19 +113,16 @@ Operators who drive agentic coding sessions on disposable cloud boxes need a rep
 **Assumptions**
 
 - The operator has working AWS credentials reachable through `aws-config`'s default chain (env vars, profile, SSO cached token, `aws login` console credentials via the `credential_process` shim, web-identity OIDC, or IMDS). Authentication itself happens outside kleya — `aws sso login`, `aws login`, `aws configure`, `aws-vault`, `granted`, etc. See [11-credentials-and-sso.md](11-credentials-and-sso.md).
-- A default VPC exists in the chosen region. Absence surfaces as `Error::ConfigInvalid { reason: "no default VPC in region X" }`.
+- Automatic template creation requires a default VPC and subnet. Missing resources produce `NoDefaultVpc` or `NoSubnetInDefaultVpc`.
 - The user's Ghostty client recognises `xterm-ghostty` locally; this design only installs the terminfo server-side.
 - Docker is available for running Floci in CI when the AWS-shaped test tier is enabled.
 - The operator's local clock is approximately correct (AWS SDK request signing depends on it).
 
 **Decisions**
 
-- *Single-tool repo, single spec layer.* **All canonical specs live under `docs/specs/` with no per-app layer.** `kleya` is one CLI binary built from a four-crate workspace; the global / per-app split would be ceremony without a second app to anchor it.
-- *Status field uses "Implemented", not "Draft".* **The current canonical spec describes v0.1.0-rc.2 as shipped.** The legacy design docs at `docs/superpowers/specs/` remain as historical drafts; this set is the authoritative reference for what is checked in.
-- *Provider-neutral core.* **`kleya-core` never depends on `aws-sdk-*`.** This makes adding a non-AWS adapter a new sibling crate rather than a `kleya-core` refactor; see [09-architecture-principles.md](09-architecture-principles.md).
+- *Single-tool repo, single spec layer.* **All canonical specs live under `.specs/` with no per-app layer.** `kleya` is one CLI binary built from a four-crate workspace; the global / per-app split would be ceremony without a second app to anchor it.
+- *Provider-neutral core.* **`kleya-core` never depends on `aws-sdk-*`.** This makes adding a non-AWS adapter a new sibling crate rather than a `kleya-core` refactor; see [architecture-principles.md](architecture-principles.md).
 
 **Open questions**
 
-- *Non-AWS adapter shape.* Resolved: `CloudCompute` does not need to grow preemption-notification (or other provider-specific) concepts when a second provider lands; the existing trait shape is sufficient.
-- *China / GovCloud regions.* Deferred: `Region` validation continues to refuse `cn-*` and `us-gov-*`; lift the regex when there is concrete demand.
-- *Security group hardening.* Deferred (open): the auto-created `kleya-default` SG keeps `22/tcp` open from `0.0.0.0/0`. Tightening to the operator's egress IP needs exploration work; revisit before changing the default. See [06-launch-and-connect.md](06-launch-and-connect.md).
+- Should the default SSH ingress rule remain open to all IPv4 addresses?

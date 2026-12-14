@@ -193,22 +193,25 @@ pub async fn run_with(
                                 instance: inst.id.clone(),
                             })?;
                     crate::ssh_probe::probe_ssh_ready(&endpoint, &inst.id, &cancel).await?;
+                    let svc = ConnectService {
+                        compute,
+                        key_store,
+                        config,
+                        region,
+                    };
                     if do_wait {
-                        let key = match inst.tags.iter().find(|t| t.key() == "kleya:key") {
-                            Some(t) => kleya_core::model::key::KeyName::new(t.value())?,
-                            None => config.default_key_name.clone(),
-                        };
-                        let key_path = key_store.private_path(&key)?;
-                        crate::ssh_probe::wait_cloud_init(&key_path, &config.ssh.user, &endpoint)
-                            .await?;
+                        let key = svc.resolve_key(inst)?;
+                        let key_path = svc.key_store.private_path(&key)?;
+                        crate::ssh_probe::wait_cloud_init_cancellable(
+                            &key_path,
+                            &svc.config.ssh.user,
+                            &endpoint,
+                            &inst.id,
+                            &cancel,
+                        )
+                        .await?;
                     }
                     if connect {
-                        let svc = ConnectService {
-                            compute,
-                            key_store,
-                            config,
-                            region,
-                        };
                         let plan = svc
                             .plan(&ConnectOpts {
                                 handle: inst
@@ -355,7 +358,7 @@ async fn build_template_spec(
         })?;
         encode_user_data_passthrough(&raw)?
     } else {
-        let vars = BootstrapVars::default_with(kleya_bootstrap_assets::GHOSTTY_TERMINFO);
+        let vars = BootstrapVars::from_config(&config.bootstrap);
         encode_user_data(&render(&vars)?)?
     };
     let mut tags = vec![Tag::new("Project", "kleya")?];

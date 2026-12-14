@@ -15,6 +15,8 @@ pub const INSTANCE_NAME_BYTES_MAX: usize = 63;
 pub const KEY_NAME_BYTES_MAX: usize = 128;
 pub const LAUNCH_WAIT_SECONDS_MAX: u32 = 600;
 pub const LAUNCH_POLL_INTERVAL_SECONDS: u32 = 5;
+/// Overall budget for the remote cloud-init command, including SSH startup.
+pub const CLOUD_INIT_TIMEOUT_SECONDS: u64 = 900;
 pub const SSH_PROBE_PORT: u16 = 22;
 pub const SSH_PROBE_TIMEOUT_SECONDS: u32 = 180;
 pub const SSH_PROBE_INTERVAL_SECONDS: u32 = 3;

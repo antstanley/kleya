@@ -108,6 +108,16 @@ impl CloudCompute for InMemoryCompute {
         }))
     }
 
+    async fn template_default_key(&self, id: &TemplateId) -> Result<Option<KeyName>> {
+        let state = self.state.lock().expect("mutex");
+        let (_, spec, _) = state
+            .templates
+            .values()
+            .find(|(tid, _, _)| tid == id)
+            .ok_or_else(|| Error::TemplateNotFoundById { id: id.clone() })?;
+        Ok(Some(spec.key_name.clone()))
+    }
+
     async fn instance_launch(&self, req: &LaunchRequest) -> Result<Instance> {
         let id = self.next_instance_id();
         let tags = vec![
@@ -151,7 +161,7 @@ impl CloudCompute for InMemoryCompute {
                         return false;
                     }
                 }
-                filter.states.is_empty() || filter.states.contains(&i.state)
+                filter.matches_state(&i.state)
             })
             .cloned()
             .collect();

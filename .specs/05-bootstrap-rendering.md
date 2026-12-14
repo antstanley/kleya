@@ -1,6 +1,6 @@
 # 05 — Bootstrap Rendering
 
-**Status:** Implemented · **Date:** 2026-05-19 · **Owner:** Ant Stanley
+**Status:** Draft · **Date:** 2026-12-14 · **Owner:** Ant Stanley · **Scope:** Repo-wide
 
 `kleya` bootstraps each instance with a single user-data shell script that the EC2 instance executes via cloud-init on first boot. The script and the `ghostty.terminfo` source it installs are embedded in the binary via `include_str!` at compile time — no network fetch at runtime. Rendering and encoding are pure functions in `kleya-core::bootstrap`; they have no I/O dependencies.
 
@@ -11,9 +11,9 @@
 1. Embed the `setup_devbox.sh.j2` minijinja template and the `ghostty.terminfo` source as compile-time constants.
 2. Render the template into a complete shell script via `bootstrap::render::render(vars)`.
 3. Encode the script for the EC2 `user-data` wire format (gzip + base64 by default; base64-only when the operator supplies an override script).
-4. Enforce the EC2 16 KiB user-data limit at the right boundary so an oversized script returns `Error::UserDataTooLarge` before any AWS call.
+4. Enforce the EC2 16 KiB user-data limit at the right boundary so an oversized script returns `Error::UserDataTooLarge` before submitting the template.
 
-The assets live in [crates/kleya-bootstrap-assets/](../../crates/kleya-bootstrap-assets/); the rendering and encoding functions live in [crates/kleya-core/src/bootstrap/](../../crates/kleya-core/src/bootstrap/).
+The assets live in [crates/kleya-bootstrap-assets/](../crates/kleya-bootstrap-assets/); the rendering and encoding functions live in [crates/kleya-core/src/bootstrap/](../crates/kleya-core/src/bootstrap/).
 
 ---
 
@@ -31,7 +31,7 @@ A non-empty assertion test guards the two constants. The `ghostty.terminfo` file
 
 ## Template variables
 
-[crates/kleya-core/src/bootstrap/render.rs](../../crates/kleya-core/src/bootstrap/render.rs).
+[crates/kleya-core/src/bootstrap/render.rs](../crates/kleya-core/src/bootstrap/render.rs).
 
 ```rust
 pub struct BootstrapVars<'a> {
@@ -56,23 +56,16 @@ The default constructor `BootstrapVars::default_with(GHOSTTY_TERMINFO)` sets:
 | `python_version` | `"3.12"` |
 | `extra_pre_lines` / `extra_post_lines` | empty slices |
 
-`render(vars)` calls `render_with(SETUP_TEMPLATE, vars)`; tests use the same `render_with` against inline test templates for fine-grained assertions. Two preconditions are asserted:
-
-```rust
-assert!(!template.is_empty(), "bootstrap template empty");
-assert!(vars.node_major >= 18, "node_major too low");
-```
-
-The post-condition is `assert!(!out.is_empty(), "rendered output empty")`. minijinja errors are wrapped in `Error::ConfigInvalid { reason: "template render: <e>" }`.
+`render(vars)` calls `render_with(SETUP_TEMPLATE, vars)`; tests use the same `render_with` against inline test templates for fine-grained assertions. An empty template, Node major below 18, MiniJinja failure or empty result returns `Error::BootstrapRender`.
 
 ---
 
 ## Template body
 
-The committed `setup_devbox.sh.j2` is the gist's `setup_devbox.sh` with two structural changes:
+The [embedded template](../crates/kleya-bootstrap-assets/assets/setup_devbox.sh.j2) installs the shell, GitHub CLI, tmux, Rust, Node, jj, Python, uv and Claude Code. Remote installation uses network downloads.
 
 1. `{% if install_ghostty_terminfo %} … {% endif %}` and `{% if install_dev_tools %} … {% endif %}` blocks wrap the terminfo install and the dev-tool installs respectively, so either block can be disabled without recompiling.
-2. A heredoc writes the embedded `ghostty.terminfo` to `/tmp/ghostty.terminfo` and runs `sudo tic -x /tmp/ghostty.terminfo`, so `xterm-ghostty` lands in the system terminfo database. Sketch:
+2. A heredoc supplies the embedded source to tic for system-wide installation.
 
 ```bash
 {% if install_ghostty_terminfo %}
@@ -80,18 +73,22 @@ sudo dnf install -y ncurses
 cat > /tmp/ghostty.terminfo <<'GHOSTTY_TERMINFO_EOF'
 {{ ghostty_terminfo_source }}
 GHOSTTY_TERMINFO_EOF
-sudo tic -x /tmp/ghostty.terminfo
+sudo tic -x -o /usr/share/terminfo /tmp/ghostty.terminfo
 rm /tmp/ghostty.terminfo
 {% endif %}
 ```
 
-The full template body is snapshot-tested via `insta` against the two rendered outputs `setup_devbox_default` (everything on) and `setup_devbox_no_ghostty` (ghostty block disabled) in [crates/kleya-core/tests/render_snapshot.rs](../../crates/kleya-core/tests/render_snapshot.rs). Snapshots are updated with `cargo insta review` only after a deliberate change to the template or its variables.
+The [snapshot tests](../crates/kleya-core/tests/render_snapshot.rs) cover both Ghostty settings. Both production paths use BootstrapVars::from_config to apply the switch before rendering.
 
 ---
 
+Both extra line arrays render at the end of the script, pre before post.
+
 ## Encoding pipeline
 
-[crates/kleya-core/src/bootstrap/encode.rs](../../crates/kleya-core/src/bootstrap/encode.rs) exposes two functions:
+Both encoders reject empty input with ConfigInvalid.
+
+[crates/kleya-core/src/bootstrap/encode.rs](../crates/kleya-core/src/bootstrap/encode.rs) exposes two functions:
 
 ```rust
 pub fn encode_user_data(raw: &str) -> Result<String>;             // default: gzip + base64
@@ -100,7 +97,7 @@ pub fn encode_user_data_passthrough(raw: &str) -> Result<String>; // override: b
 
 ### Default (gzip + base64) path
 
-Used when no `bootstrap.user_data_path` is set. EC2 detects gzip-compressed user-data via the gzip magic bytes; cloud-init decompresses before executing. The operative ceiling is the **gzipped** size, since that is what EC2 stores.
+Embedded renders use gzip before base64. Cloud-init decompresses the result. The compressed bytes determine whether the payload fits.
 
 ```
 preflight: raw.len() <= USER_DATA_RAW_BYTES_MAX * 4   (64 KiB)
@@ -125,7 +122,7 @@ base64:  STANDARD engine
 debug_assert!(b64.len() <= USER_DATA_BASE64_BYTES_MAX)
 ```
 
-The 16 KiB cap is the operative EC2 limit when gzip is not in use. Non-UTF-8 bytes surface as `Error::ConfigInvalid { reason: "user-data not utf-8: ..." }` at the file-read site, not in `encode_user_data_passthrough`.
+The 16 KiB cap is the operative EC2 limit when gzip is not in use. Invalid UTF-8 returns `Error::UserDataNotUtf8` at file read time.
 
 ### Size budget table
 
@@ -141,12 +138,12 @@ Negative-space tests: padding `extra_post_lines` past the operative limit return
 
 ## Override semantics
 
-`bootstrap.user_data_path` in config (or `--user-data <path>` on `kleya template create`) supplies an opaque shell script that replaces the embedded template entirely.
+Launch reads `bootstrap.user_data_path` when creating a missing template. Explicit template create and update use `--user-data` or the default embedded render.
 
-- The file is read as UTF-8; non-UTF-8 returns `Error::ConfigInvalid`.
+- The file is read as UTF-8; non-UTF-8 returns `Error::UserDataNotUtf8`.
 - Size + encoding checks still apply (passthrough path).
 - Templating is skipped — the script is operator-supplied, byte-exact.
-- `install_ghostty_terminfo` has no effect when an override is in use. If both are set, `LaunchService::render_user_data` logs `tracing::warn!("bootstrap.user_data_path is set; install_ghostty_terminfo has no effect")` once per launch.
+- `install_ghostty_terminfo` has no effect when an override is in use. If both are set, `LaunchService::render_user_data` logs `tracing::warn!("bootstrap.user_data_path is set; install_ghostty_terminfo has no effect")` when reading that override.
 
 ---
 
@@ -180,7 +177,7 @@ config + flags ─▶ build BootstrapVars (or read override file)
                                  cloud-init on the instance
 ```
 
-The pure functions `render` and `encode_user_data*` are called from both [commands/launch.rs](../../crates/kleya-core/src/commands/launch.rs)'s `LaunchService::render_user_data` (for `ensure_default_template`) and the CLI's [dispatch.rs](../../crates/kleya-cli/src/dispatch.rs)'s `build_template_spec` (for explicit `template create / update`). The two call sites use the same encoder so behaviour matches across the surface.
+The pure functions `render` and `encode_user_data*` are called from both [commands/launch.rs](../crates/kleya-core/src/commands/launch.rs)'s `LaunchService::render_user_data` (for `ensure_default_template`) and the CLI's [dispatch.rs](../crates/kleya-cli/src/dispatch.rs)'s `build_template_spec` (for explicit `template create / update`). The two call sites use the same encoder so behaviour matches across the surface.
 
 ---
 
@@ -189,7 +186,7 @@ The pure functions `render` and `encode_user_data*` are called from both [comman
 **Assumptions**
 
 - The target OS is Amazon Linux 2023. The script uses `dnf`, `sudo`, and `tic` from `ncurses`. Other distributions would need a different script — operator's responsibility via override.
-- cloud-init runs the user-data on first boot. AL2023 ships cloud-init by default; the script is idempotent on re-run but the only invocation path that matters is the first one.
+- Cloud-init executes the script on first boot. Re-execution can fail on existing clone destinations or append duplicate shell settings.
 - The Ghostty terminfo file at `assets/ghostty.terminfo` is the upstream `ghostty-org/ghostty` source verbatim. `tic -x` accepts it on AL2023.
 - Operators using `--user-data <path>` know that their script will be executed verbatim by cloud-init; kleya does not lint shebangs or shell syntax.
 
@@ -199,10 +196,8 @@ The pure functions `render` and `encode_user_data*` are called from both [comman
 - *gzip by default, base64-passthrough for overrides.* **The 16 KiB EC2 cap is the binding constraint; gzip buys ~3-4× headroom on the canonical script.** Operator-supplied scripts are opaque, so we don't add gzip headers they may not expect — pass them through.
 - *minijinja for templating.* **Lighter than full Jinja2 (no Python dep), supports the `{% if %}` blocks we need.** Errors fold into `Error::ConfigInvalid` so the template render path doesn't surface a new error variant.
 - *Snapshot the rendered script with `insta`.* **A template change without a corresponding snapshot review is a CI failure.** The rendered shell is what runs on production boxes; any silent change to it is a regression risk.
-- *`Compression::best()`, not `Compression::default()`.* **Build-time cost on a 16 KiB script is negligible (~milliseconds), and the headroom matters.** A future template addition that pushes us past 16 KiB raw is easier to absorb at best compression than at default.
+- *Compression.* **Selected the best gzip level.** The compressed size determines whether the rendered payload fits.
 
 **Open questions**
 
-- *Bootstrap script vendoring.* Resolved (action): the current forked-gist `setup_devbox.sh.j2` is not maintainable as-is and needs to be revisited. A follow-up task will choose between consuming the upstream as a git submodule or as a versioned tarball.
-- *Per-template `install_dev_tools`.* Deferred: the flag stays internal (`false` by default, not exposed via config) until a second template type emerges (e.g., a minimal "ssh-only" box).
-- *`tic -x` exit code handling.* Resolved: make it strict. `tic` failure aborts bootstrap rather than being treated as best-effort, so missing `xterm-ghostty` terminfo never reaches a "successful" instance silently.
+- (None at this stage.)

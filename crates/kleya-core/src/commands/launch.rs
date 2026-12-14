@@ -49,7 +49,8 @@ pub struct LaunchPlan {
 
 impl LaunchService {
     pub async fn run(&self, opts: LaunchOpts) -> Result<Option<Instance>> {
-        let plan = self.build_plan(&opts).await?;
+        let (plan, existing) = self.build_plan(&opts).await?;
+        debug_assert_ne!(plan.key_name.as_str(), "");
         if opts.dry_run {
             tracing::info!(
                 template = %plan.template,
@@ -60,7 +61,11 @@ impl LaunchService {
             );
             return Ok(None);
         }
-        self.ensure_template(&plan).await?;
+        self.ensure_keypair(&plan.key_name, plan.regenerate_key)
+            .await?;
+        if !existing {
+            self.ensure_template(&plan).await?;
+        }
         let inst = self
             .compute
             .instance_launch(&LaunchRequest {
@@ -82,10 +87,11 @@ impl LaunchService {
             .compute
             .instance_wait_running(&inst.id, deadline)
             .await?;
+        debug_assert_eq!(running.id, inst.id);
         Ok(Some(running))
     }
 
-    async fn build_plan(&self, opts: &LaunchOpts) -> Result<LaunchPlan> {
+    async fn build_plan(&self, opts: &LaunchOpts) -> Result<(LaunchPlan, bool)> {
         let template_name = TemplateName::new(
             opts.template_name
                 .clone()
@@ -95,31 +101,29 @@ impl LaunchService {
             Some(n) => InstanceName::new(n)?,
             None => InstanceName::new(self.id_gen.name())?,
         };
-        let key_name = self.config.default_key_name.clone();
+        let existing = self.compute.template_get_by_name(&template_name).await?;
+        let template_key = match &existing {
+            Some(template) => self.compute.template_default_key(&template.id).await?,
+            None => None,
+        };
+        let key_name = template_key.unwrap_or_else(|| self.config.default_key_name.clone());
         let ami_id = self
             .compute
             .resolve_ami_alias(&self.config.default_ami_alias)
             .await?;
-        Ok(LaunchPlan {
-            template: template_name,
-            instance_name,
-            key_name,
-            ami_id,
-            regenerate_key: opts.regenerate_key,
-        })
+        Ok((
+            LaunchPlan {
+                template: template_name,
+                instance_name,
+                key_name,
+                ami_id,
+                regenerate_key: opts.regenerate_key,
+            },
+            existing.is_some(),
+        ))
     }
 
     async fn ensure_template(&self, plan: &LaunchPlan) -> Result<()> {
-        self.ensure_keypair(&plan.key_name, plan.regenerate_key)
-            .await?;
-        if self
-            .compute
-            .template_get_by_name(&plan.template)
-            .await?
-            .is_some()
-        {
-            return Ok(());
-        }
         let subnet = self.compute.resolve_default_subnet().await?;
         let sg = self
             .compute
@@ -160,7 +164,7 @@ impl LaunchService {
             })?;
             return encode_user_data_passthrough(&raw);
         }
-        let vars = BootstrapVars::default_with(kleya_bootstrap_assets::GHOSTTY_TERMINFO);
+        let vars = BootstrapVars::from_config(&self.config.bootstrap);
         let rendered = render(&vars)?;
         encode_user_data(&rendered)
     }

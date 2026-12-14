@@ -11,8 +11,11 @@ fn renders_real_template_with_ghostty() {
 
 #[test]
 fn renders_real_template_without_ghostty() {
-    let mut vars = BootstrapVars::default_with("");
-    vars.install_ghostty_terminfo = false;
+    let mut config = kleya_core::Config::default();
+    config.bootstrap.install_ghostty_terminfo = false;
+    let parsed = config.parse().expect("valid config");
+    let vars = BootstrapVars::from_config(&parsed.bootstrap);
+    assert!(!vars.install_ghostty_terminfo);
     let out = render_with(kleya_bootstrap_assets::SETUP_TEMPLATE, &vars).expect("renders");
     insta::assert_snapshot!("setup_devbox_no_ghostty", out);
 }

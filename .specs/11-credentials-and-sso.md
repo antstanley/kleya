@@ -1,0 +1,62 @@
+# 11 — Credentials and SSO
+
+**Status:** Draft · **Date:** 2026-12-14 · **Owner:** Ant Stanley · **Scope:** Repo-wide
+
+Kleya consumes AWS credentials through the SDK. Authentication, account selection outside
+the process and interactive login belong to the operator's AWS tooling.
+
+## Responsibilities
+
+- [Clap](../crates/kleya-cli/src/clap_args.rs) parses provider, region and profile inputs.
+- [Dispatch](../crates/kleya-cli/src/dispatch.rs) resolves the provider and region.
+- [EC2 client construction](../crates/kleya-aws/src/client.rs) and the SSM loader in dispatch
+  each call `aws_config::defaults(BehaviorVersion::latest())` with the region set explicitly.
+- Core services receive a compute port. They do not receive AWS credential objects.
+
+## Profile and region resolution
+
+| Input | Effect |
+|---|---|
+| `--provider`, then `KLEYA_PROVIDER`, then file provider | Only `aws` resolves |
+| `--region`, then `KLEYA_REGION`, then file default_region | Both clients use this region. The built-in value is `eu-west-1`. |
+| `--profile` or `KLEYA_PROFILE` | Populates Cli.profile. Dispatch does not read it. |
+| File default_profile | Retained by ParsedConfig and available through config show. No client consumes it. |
+| `AWS_PROFILE` and SDK configuration | SDK-side inputs. Kleya does not rewrite the environment. |
+
+The explicit client region takes precedence over SDK region discovery.
+A Kleya profile flag does not establish which account executes a request.
+
+## Supported credential sources
+
+The application supplies no custom credential provider. It relies on SDK inputs such as
+environment credentials, shared profiles, cached IAM Identity Center sessions,
+credential processes, web identity and instance metadata. The SDK owns source order and refresh.
+
+## Browser-based login
+
+Both the [CLI manifest](../crates/kleya-cli/Cargo.toml) and [AWS manifest](../crates/kleya-aws/Cargo.toml)
+enable `credentials-login` on aws-config. Existing login sessions are SDK inputs.
+Kleya has no login subcommand, browser callback or token cache of its own.
+Local SSH private keys are independent of AWS authentication.
+
+## Failure surface
+
+There is no separate account probe before dispatch. A failed SDK request can surface as
+[Adapter](07-error-model.md) with status 70. Failure text depends on the provider cause.
+Even a dry-run can require an authenticated SSM alias lookup.
+The SDK loaders do not apply the retry constants or the 30-second AWS_CALL_TIMEOUT_SECONDS constant in [core limits](../crates/kleya-core/src/limits.rs). SDK configuration governs request timing.
+
+## Assumptions and open questions
+
+**Assumptions**
+
+- The selected SDK environment supplies credentials and permissions for the requested operation.
+
+**Decisions**
+
+- *Credential ownership.* **Kept session handling in the SDK.** The application only constructs service clients.
+- *Region.* **Documented the explicit client value.** This identifies the region used for resource operations.
+
+**Open questions**
+
+- Should both clients honor Kleya profile settings, or should the unused inputs be removed?

@@ -24,6 +24,14 @@ pub struct AwsEc2 {
     pub region: String,
 }
 
+fn preferred_subnet(subnets: &[e::Subnet]) -> Option<&str> {
+    subnets
+        .iter()
+        .filter_map(|s| Some((s.availability_zone()?, s.subnet_id()?)))
+        .min()
+        .map(|(_, id)| id)
+}
+
 impl AwsEc2 {
     async fn authorize_default_ingress(&self, group_id: &str) -> Result<()> {
         let auth = self
@@ -217,6 +225,23 @@ impl CloudCompute for AwsEc2 {
         }))
     }
 
+    async fn template_default_key(&self, id: &TemplateId) -> Result<Option<KeyName>> {
+        let out = self
+            .ec2
+            .describe_launch_template_versions()
+            .launch_template_id(id.as_str())
+            .versions("$Default")
+            .send()
+            .await
+            .map_err(sdk)?;
+        let data = out
+            .launch_template_versions()
+            .first()
+            .and_then(e::LaunchTemplateVersion::launch_template_data)
+            .ok_or(AwsError::MissingField("launch_template_data"))?;
+        data.key_name().map(KeyName::new).transpose()
+    }
+
     async fn template_delete(&self, id: &TemplateId) -> Result<()> {
         self.ec2
             .delete_launch_template()
@@ -246,6 +271,8 @@ impl CloudCompute for AwsEc2 {
         let mut run = self
             .ec2
             .run_instances()
+            // Pin the reconciled key even if the default version changes after planning.
+            .key_name(req.key_name.as_str())
             .launch_template(
                 e::LaunchTemplateSpecification::builder()
                     .launch_template_name(req.template.as_str())
@@ -303,13 +330,18 @@ impl CloudCompute for AwsEc2 {
         if let Some(n) = &filter.name {
             req = req.filters(e::Filter::builder().name("tag:Name").values(n).build());
         }
-        let out = req.send().await.map_err(sdk)?;
-        let mut acc = vec![];
-        for r in out.reservations() {
-            for i in r.instances() {
-                if let Some(inst) = crate::mapping::map_instance(i) {
-                    acc.push(inst);
-                }
+        let mut pages = req.into_paginator().send();
+        let mut acc = Vec::new();
+        while let Some(page) = pages.next().await {
+            let page = page.map_err(sdk)?;
+            for reservation in page.reservations() {
+                acc.extend(
+                    reservation
+                        .instances()
+                        .iter()
+                        .filter_map(crate::mapping::map_instance)
+                        .filter(|instance| filter.matches_state(&instance.state)),
+                );
             }
         }
         Ok(acc)
@@ -563,17 +595,7 @@ impl CloudCompute for AwsEc2 {
             .send()
             .await
             .map_err(sdk)?;
-        let mut picked: Option<&e::Subnet> = None;
-        for s in subs.subnets() {
-            match (picked, s.availability_zone()) {
-                (None, Some(_)) => picked = Some(s),
-                (Some(cur), Some(az)) if az < cur.availability_zone().unwrap_or("") => {
-                    picked = Some(s);
-                }
-                _ => {}
-            }
-        }
-        let id = picked.and_then(|s| s.subnet_id()).ok_or_else(|| {
+        let id = preferred_subnet(subs.subnets()).ok_or_else(|| {
             kleya_core::Error::NoSubnetInDefaultVpc {
                 region: self.region.clone(),
             }
@@ -607,5 +629,29 @@ impl CloudCompute for AwsEc2 {
             .and_then(|p| p.value())
             .ok_or_else(|| AwsError::SsmMissing(param.into()))?;
         Ok(AmiId::new(val.to_string())?)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn subnet_ties_use_id_independent_of_order() {
+        let subnet = |az: &str, id: &str| {
+            e::Subnet::builder()
+                .availability_zone(az)
+                .subnet_id(id)
+                .build()
+        };
+        let mut subnets = [
+            subnet("b", "subnet-00000000"),
+            subnet("a", "subnet-00000002"),
+            subnet("a", "subnet-00000001"),
+        ];
+        assert_eq!(preferred_subnet(&subnets), Some("subnet-00000001"));
+        subnets.reverse();
+        assert_eq!(preferred_subnet(&subnets), Some("subnet-00000001"));
+        assert_eq!(preferred_subnet(&[]), None);
     }
 }

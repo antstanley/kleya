@@ -78,7 +78,7 @@ so kleya can only ever mutate resources it owns:
 This makes accidental termination of non-kleya resources structurally
 impossible. The `AwsEc2` adapter already tags every launched instance,
 template, and keypair with `kleya:managed=true` (see
-[docs/specs/04-provider-port.md](specs/04-provider-port.md#runinstances-tagging)).
+[.specs/04-provider-port.md](../.specs/04-provider-port.md#runinstances-tagging)).
 
 ## Environment
 

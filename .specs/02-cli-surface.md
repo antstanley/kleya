@@ -1,14 +1,14 @@
 # 02 — CLI Surface
 
-**Status:** Implemented · **Date:** 2026-05-19 · **Owner:** Ant Stanley
+**Status:** Draft · **Date:** 2026-12-14 · **Owner:** Ant Stanley · **Scope:** Repo-wide
 
-The CLI is a `clap` derive tree rooted at [`clap_args::Cli`](../../crates/kleya-cli/src/clap_args.rs). `main.rs` (~30 lines) parses argv, installs the SIGINT handler, and hands a parsed `Cli` to `dispatch::run`. Every subcommand maps onto a service in `kleya_core::commands`.
+The CLI is a `clap` derive tree rooted at [`clap_args::Cli`](../crates/kleya-cli/src/clap_args.rs). `main.rs` (~30 lines) parses argv, installs the SIGINT handler, and hands a parsed `Cli` to `dispatch::run`. Cloud operations use core services. Dispatch also handles local output and completions.
 
 ---
 
 ## Responsibilities
 
-1. Translate argv (and environment variables, and the config file) into a single validated `Config` plus a typed subcommand.
+1. Parse flags and environment bindings into Cli, then load ParsedConfig separately.
 2. Build adapter instances (`AwsEc2`, `FsKeyStore`) and inject them into the matching service in `kleya_core::commands`.
 3. Marshal service results into stdout, JSON when `--json` is present.
 4. Map `kleya_core::Error` to the documented exit codes; print the error display via `tracing::error!` before exiting.
@@ -21,12 +21,13 @@ The CLI is a `clap` derive tree rooted at [`clap_args::Cli`](../../crates/kleya-
 | Flag | Env | Default | Effect |
 |---|---|---|---|
 | `--config <path>` | `KLEYA_CONFIG` | search order in [03-configuration.md](03-configuration.md) | Force a specific config file |
-| `--profile <p>` | `KLEYA_PROFILE` | `default` (from config) | Override the AWS profile (also honoured by the SDK via `AWS_PROFILE`) |
+| `--profile <p>` | `KLEYA_PROFILE` | unset | Parsed but unused by dispatch |
+| `--provider <p>` | `KLEYA_PROVIDER` | config or `aws` | Select adapter. Only `aws` parses. |
 | `--region <r>` | `KLEYA_REGION` | `eu-west-1` (built-in default) | Override the AWS region |
 | `-v` / `--verbose` | — | off | Repeatable: 1 → `debug`, 2+ → `trace` for `tracing-subscriber` |
 | `--log-format text\|json` | `KLEYA_LOG_FORMAT` | `text` | Switch the `tracing-subscriber` layer |
 
-Only the five `KLEYA_*` variables above (`KLEYA_CONFIG`, `KLEYA_PROFILE`, `KLEYA_REGION`, `KLEYA_LOG_FORMAT`) are read by kleya. Standard AWS SDK variables (`AWS_REGION`, `AWS_PROFILE`, `AWS_ACCESS_KEY_ID`, …) are honoured by the SDK itself.
+Clap gives flags precedence over environment bindings. See [AWS selection](11-credentials-and-sso.md).
 
 ---
 
@@ -40,19 +41,20 @@ Launches a spot (default) instance from a template.
 kleya launch [--template <name>] [--name <instance-name>]
              [--instance-type <t>] [--market spot|on-demand]
              [--connect] [--wait-bootstrap] [--no-wait-bootstrap]
-             [--dry-run]
+             [--dry-run] [--regenerate-key]
 ```
 
 | Flag | Effect |
 |---|---|
-| `--template <name>` | Use a config-defined template; default is `default` (auto-created if missing) |
+| `--template <name>` | Select a provider template by name. Missing templates are created automatically. |
 | `--name <instance-name>` | Tag the instance with this `Name`; auto-generated `kleya-<adj>-<animal>` if omitted |
 | `--instance-type <t>` | Override the template's `instance_type` for this run |
-| `--market spot\|on-demand` | Override the template's market for this run |
+| `--market spot\|on-demand` | Request spot options or omit the override for on-demand. |
 | `--connect` | After SSH is reachable, `execvp` ssh. Implies `--wait-bootstrap` unless `--no-wait-bootstrap` is also passed |
 | `--wait-bootstrap` | Run `cloud-init status --wait` over SSH before returning |
 | `--no-wait-bootstrap` | Opt out of the cloud-init wait when `--connect` is set (TCP-22 readiness only) |
-| `--dry-run` | Resolve and print the launch plan; exit 0 without provisioning |
+| `--dry-run` | Read template metadata, resolve the AMI and log the plan without provisioning |
+| `--regenerate-key` | Replace an orphaned remote key when its local private key is absent |
 
 **Effective wait rule** (single function `dispatch::effective_wait_bootstrap`, unit-tested):
 
@@ -68,7 +70,7 @@ The three meaningful combinations: `--wait-bootstrap` alone keeps current behavi
 kleya list [--json]
 ```
 
-Lists instances tagged `kleya:managed=true` in the active region. Tab-separated columns by default: `id`, `name`, `state`, `public_dns`. `--json` emits a pretty-printed array via `serde_json`.
+Lists instances tagged `kleya:managed=true` in the active region. Tab-separated columns by default: `id`, `name`, `state`, `public_dns`. `--json` emits a versioned object as described below.
 
 ### `kleya connect`
 
@@ -76,14 +78,14 @@ Lists instances tagged `kleya:managed=true` in the active region. Tab-separated 
 kleya connect <name> [--print] [--no-tmux] [--tmux-session <s>] [--instance-id i-...]
 ```
 
-Resolves the handle to a managed instance, reads `kleya:key` (with `keys.default_key_name` as the managed-instance fallback), TCP-probes port 22, and `execvp`s `ssh`. See [06-launch-and-connect.md](06-launch-and-connect.md) for argv assembly and probe timing.
+Name lookup searches managed instances. Direct ID lookup can attach to an instance with a valid `kleya:key` tag even without the managed tag. Both paths require a local key and public DNS. See [attachment](06-launch-and-connect.md#key-name-fallback-semantics).
 
 | Flag | Effect |
 |---|---|
-| `--print` | Print the shell-quoted `ssh` argv and exit 0; do not invoke ssh |
+| `--print` | Print the shell-quoted `ssh` argv, retaining empty arguments, and exit 0; do not invoke ssh |
 | `--no-tmux` | Drop the trailing `tmux new-session -A -s <s>` argv |
 | `--tmux-session <s>` | Override the configured tmux session name; validated against `^[a-z0-9_-]{1,63}$` |
-| `--instance-id i-…` | Resolve directly by AWS instance id; useful for unmanaged instances |
+| `--instance-id i-…` | Resolve directly by AWS instance id; key resolution still applies |
 
 ### `kleya terminate`
 
@@ -91,7 +93,7 @@ Resolves the handle to a managed instance, reads `kleya:key` (with `keys.default
 kleya terminate <name> [--yes]
 ```
 
-Same handle resolution as `connect`. Interactive `y/N` confirmation on stderr unless `--yes` is passed; an unconfirmed answer maps to `Error::ConfigInvalid { reason: "aborted: pass --yes to confirm" }`.
+A name selects a unique managed instance. A literal `i-` ID goes directly to termination after syntax validation, without a managed-tag check. Unless `--yes` is present, refusal produces `UserAborted` (10).
 
 ### `kleya template`
 
@@ -102,12 +104,16 @@ kleya template list   [--json]
 kleya template delete <name> [--yes]
 ```
 
-`update` builds the same `TemplateSpec` as `create`, then calls `template_update` against the existing template's id. Both `create` and `update` take `--name` as a flag (consistency across the surface — see Decisions). `delete` takes a positional name and the same `--yes` semantics as `terminate`.
+Create and update build a TemplateSpec from the same inputs. Update looks up the template ID, creates a version and promotes it to default. If promotion fails, the latest version can differ from the default used by launch. Both actions take `--name`. Delete takes a positional name and uses the same confirmation as terminate.
+
+### `kleya completions <shell>`
+
+Dispatch writes a generated script for bash, zsh, fish, elvish or powershell. Like config commands, it goes through configuration and adapter setup.
 
 ### `kleya config`
 
 ```
-kleya config show       # resolved Config serialised to TOML
+kleya config show       # loaded Config before runtime overrides serialised to TOML
 kleya config path       # path of the loaded config file, or "<defaults; no file loaded>"
 ```
 
@@ -117,21 +123,9 @@ kleya config path       # path of the loaded config file, or "<defaults; no file
 
 ## Exit codes
 
-Single function `exit_code::code_for(&Error) -> i32` in [exit_code.rs](../../crates/kleya-cli/src/exit_code.rs).
+Single function `exit_code::code_for(&Error) -> i32` in [exit_code.rs](../crates/kleya-cli/src/exit_code.rs).
 
-| Code | Cause |
-|---|---|
-| 0 | Success |
-| 1 | `Error::UserDataTooLarge` (raw, gzip, or oversize-input ceiling exceeded) |
-| 2 | `Error::ConfigInvalid` (pre-flight check failed, schema mismatch, tmux session regex, confirm-aborted) |
-| 3 | `Error::InstanceNotFound` |
-| 4 | `Error::AmbiguousHandle` (more than one managed instance matches the name) |
-| 5 | `Error::SshNotReady` (TCP probe exhausted `SSH_PROBE_TIMEOUT_SECONDS`) |
-| 6 | `Error::LaunchWaitTimeout` (state did not reach `Running` within `LAUNCH_WAIT_SECONDS_MAX`) |
-| 7 | `Error::KeyMismatch` or `Error::KeyOrphaned` |
-| 70 | `Error::Adapter` (`aws-ec2` SDK / network / API) — sysexits `EX_SOFTWARE` |
-| 74 | `Error::Io` — sysexits `EX_IOERR` |
-| 130 | `Error::Cancelled` (Ctrl-C / SIGINT, = 128 + SIGINT) |
+See the [complete status table](07-error-model.md#exit-code-mapping).
 
 Any clap parse error exits 2 via clap's own error path before `code_for` is reached.
 
@@ -139,10 +133,12 @@ Any clap parse error exits 2 via clap's own error path before `code_for` is reac
 
 ## Output conventions
 
-- Success messages go to **stdout**; one per command, machine-readable tab-separated for `list` and the `template list` default form.
-- Telemetry / progress goes through `tracing` to **stderr**; JSON mode swaps the formatter only, the destination stays stderr.
-- `--json` flags emit pretty-printed JSON arrays; the shape mirrors the relevant `kleya_core::model::*` Serialize impls.
-- Confirmation prompts (`terminate`, `template delete` without `--yes`) write to **stderr** and read a single `y/N` line from **stdin**.
+- Dispatch writes results to stdout. Template mutations and termination emit no success record.
+- Template rows contain ID, name and latest version with a v prefix.
+- Both list commands emit [JsonList](../crates/kleya-core/src/json_envelope.rs) under `--json`. The object contains `version` (string `"1"`) and `items`, an array of Instance or TemplateSummary records. Zero matches give an empty array.
+- Tracing also uses stdout. Log format and result format are independent. See [terminal policy](design-guidelines.md).
+
+- Confirmation prompts (`terminate`, `template delete` without `--yes`) write to **stderr** and read one line from stdin. Only trimmed y or yes, ignoring ASCII case, confirms. Blank input or EOF declines.
 - Errors are rendered via `tracing::error!(error = %e)` and the process exits with `code_for(&e)`.
 
 ---
@@ -152,7 +148,8 @@ Any clap parse error exits 2 via clap's own error path before `code_for` is reac
 `main.rs` spawns a `tokio::signal::ctrl_c()` listener and routes a single cancel into `dispatch::run`. The token is cloned into:
 
 - `LaunchService::run` via `LaunchOpts.cancel` → `Deadline.cancel` for `instance_wait_running`.
-- `ssh_probe::probe_ssh_ready` directly, as the third positional argument.
+- `ssh_probe::probe_ssh_ready` during TCP readiness.
+- `wait_cloud_init_cancellable` during the bootstrap SSH command. Cancellation drops the child with kill-on-drop enabled.
 
 Both poll loops use `kleya_core::util::wait_or_cancel` to observe cancellation without waiting for the next interval to elapse, returning `Error::Cancelled { instance }` (exit code 130).
 
@@ -168,12 +165,12 @@ Both poll loops use `kleya_core::util::wait_or_cancel` to observe cancellation w
 
 **Decisions**
 
-- *Stable exit-code mapping.* **One integer per `Error` variant, never reused for a different cause.** Operators and agents script against these; reassigning a code is a breaking change.
+- *Stable exit-code mapping.* **Stable categories can group multiple variants.** Operators and agents script against these; reassigning a code is a breaking change.
 - *`--name` flag on `template update`.* **Both `create` and `update` use `--name` rather than a positional argument.** Older drafts of the design doc had `update <name>` as positional; the consistency win for autocomplete and shell scripts beat the few keystrokes saved.
 - *`--no-wait-bootstrap` only meaningful with `--connect`.* **The flag is silently a no-op when `--connect` is absent.** The alternative — requiring `--wait-bootstrap` to opt in even with `--connect` — surprised operators in the dogfood phase; the implicit wait matches the principle of "after `--connect` returns, you are on a finished box."
 - *`Cmd::Config Show` round-trips through `toml::to_string_pretty`.* **`kleya config show` always prints TOML regardless of source format.** YAML/JSON/JSONC inputs are normalised to the canonical TOML for human review; serde guarantees the round-trip since all `Config*` structs derive `Serialize + Deserialize`.
 
 **Open questions**
 
-- *`--json` on `template list` and `list`.* Resolved: prioritise agent-friendly output. List commands ship a stable envelope (e.g. `{ "version": "1", "items": [...] }`) rather than raw `Vec<_>`, since kleya ships skills that consume this. Implementation is deferred to a follow-up task. Shape implemented in this commit; consumers should parse `.version` first and branch on it (current version is `"1"`).
-- *Auto-completion.* Resolved: add `clap_complete` generation now rather than deferring to v0.2.
+- How should structured results be isolated from logs?
+- Should direct termination by ID enforce the same ownership filter as name lookup?

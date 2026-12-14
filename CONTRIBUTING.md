@@ -1,6 +1,6 @@
 # Contributing to kleya
 
-This guide is written for both humans and coding agents. It covers the repo layout, required tooling, coding conventions, the test/CI gate, and the release process. The canonical design specification lives in [`docs/specs/`](docs/specs/) — eleven numbered markdown pages plus a JSON Schema sidecar, indexed by [`docs/README.md`](docs/README.md). Read [`docs/specs/00-overview.md`](docs/specs/00-overview.md) before making non-trivial changes; the historical drafts in [`docs/superpowers/specs/`](docs/superpowers/specs/) are kept for context only.
+This guide is written for both humans and coding agents. It covers the repo layout, required tooling, coding conventions, the test/CI gate, and the release process. The canonical design specification lives in [`.specs/`](.specs/) — numbered product pages and shared guidelines plus a JSON Schema sidecar, indexed by [`.specs/README.md`](.specs/README.md). Read [`.specs/00-overview.md`](.specs/00-overview.md) before making non-trivial changes; the historical drafts in [`docs/superpowers/specs/`](docs/superpowers/specs/) are kept for context only.
 
 ## Repo layout
 
@@ -10,9 +10,9 @@ kleya/
 ├── rust-toolchain.toml             # pinned to 1.100.1
 ├── clippy.toml
 ├── deny.toml                       # cargo-deny config (licenses + advisories)
-├── lefthook.yml                    # pre-push hook: fmt + clippy + Conventional Commits
+├── lefthook.yml                    # pre-push hook: fmt + clippy + nextest
 ├── crates/
-│   ├── kleya-core/                 # domain types, ports, commands. I/O-free.
+│   ├── kleya-core/                 # domain types, ports, commands and override read
 │   │   ├── src/error.rs            # one Error enum per crate (thiserror)
 │   │   ├── src/limits.rs           # named constants — every magic number lives here
 │   │   ├── src/model/              # InstanceId, KeyName, TemplateSpec, ...
@@ -33,9 +33,10 @@ kleya/
 │   │   ├── src/ssh_probe.rs        # probe_ssh_ready + wait_cloud_init
 │   │   └── src/key_store_fs.rs     # filesystem KeyStore impl
 │   └── kleya-bootstrap-assets/     # embeds setup_devbox.sh.j2 + ghostty.terminfo
+├── .specs/                          # canonical contracts and proposed changes
 ├── docs/
-│   ├── README.md                   # index of every spec page + historical drafts
-│   ├── specs/                      # CANONICAL design spec (00-overview → 11-credentials-and-sso)
+│   ├── README.md                   # spec index pointer and historical drafts
+│   ├── e2e-aws.md                  # manual live checks
 │   └── superpowers/
 │       ├── specs/                  # historical drafts; canonical set supersedes them
 │       └── plans/                  # implementation plans (one per change)
@@ -47,7 +48,7 @@ kleya/
 └── CONTRIBUTING.md                 # this file
 ```
 
-**Architectural rule:** `kleya-core` is I/O-free and provider-SDK-free. New I/O goes through a port (trait in `kleya-core/src/ports/`) implemented by an adapter crate. This is what lets us swap AWS for another provider in a separate crate without touching `kleya-core`.
+Keep provider SDKs outside core and route cloud effects through ports. LaunchService reads the optional bootstrap override directly. See [architecture](.specs/architecture-principles.md).
 
 ## Required tooling
 
@@ -118,9 +119,9 @@ AWS_ACCESS_KEY_ID=test AWS_SECRET_ACCESS_KEY=test AWS_REGION=eu-west-1 \
 
 ## Coding conventions (Tiger-style)
 
-Strictly enforced — clippy + lefthook will reject violations.
+Clippy and Lefthook check a subset. Review covers the remaining rules.
 
-- **70-line function cap** (clippy::too-many-lines = warn → deny via workspace config).
+- **70-line function cap** (review rule).
 - **100-column line cap.**
 - **Two assertions per function minimum** for non-trivial functions (one input precondition, one output postcondition).
 - **No `unwrap` / `expect` / `panic!` / `todo!` / `unimplemented!`** in production paths. Workspace clippy config denies them. Use `#[allow(...)]` on test files only.
@@ -174,7 +175,7 @@ jj git push --bookmark main                      # git: git push origin main
 
 ### Conventional Commits
 
-Enforced by lefthook's commit-msg hook. Subject prefixes:
+Checked in review. Subject prefixes:
 
 - `feat:` / `feat(scope):` — new capability
 - `fix:` / `fix(scope):` — bug fix
@@ -251,10 +252,10 @@ If you ever re-run `dist generate --mode=ci` (e.g. when bumping `cargo-dist-vers
 
 ## Pointers
 
-- **Canonical design spec:** [`docs/specs/`](docs/specs/) (indexed by [`docs/README.md`](docs/README.md)) — 11 numbered pages covering overview, domain model, CLI surface, configuration, provider port, bootstrap, launch+connect, error model, testing, architecture principles, development guidelines, and credentials+SSO; plus `canonical-types.schema.json`. Every page closes with `Assumptions / Decisions / Open questions`. This is the source of truth for what is checked into `main`.
-- **In-flight drafts and implementation plans:** [`docs/superpowers/specs/`](docs/superpowers/specs/) and [`docs/superpowers/plans/`](docs/superpowers/plans/). Drafts propose changes; plans drive their implementation. When a draft lands, it's promoted into `docs/specs/` (as a new page or as edits to an existing one) and the draft is either deleted or marked `Status: Withdrawn`. See [`docs/README.md`](docs/README.md#historical-drafts) for the current draft inventory.
+- **Canonical design spec:** [`.specs/`](.specs/) (indexed by [`.specs/README.md`](.specs/README.md)) — product pages and shared guidelines covering overview, domain model, CLI surface, configuration, provider port, bootstrap, launch+connect, error model, testing, architecture principles, design and development guidelines, and credentials+SSO; plus `canonical-types.schema.json`. Every page closes with `Assumptions / Decisions / Open questions`. This is the source of truth for what is checked into `main`.
+- See [pending changes](.specs/README.md#change-specs), [historical drafts](docs/README.md#historical-drafts) and [plans](docs/superpowers/plans/).
 - **Agent handoff:** [`ONBOARDING.md`](ONBOARDING.md) — for fresh agent sessions picking up an in-progress plan.
 
-If you're writing a new canonical spec page, follow the format of the existing numbered files in [`docs/specs/`](docs/specs/): a header (`**Status:** Implemented · **Date:** YYYY-MM-DD · **Owner:** <name>`), one Responsibilities section, body sections that describe what the code does (not what it might do), and the mandatory closing `## Assumptions and open questions` block split into Assumptions / Decisions / Open questions. Status is `Implemented` (the default for the canonical set); use `Draft` only for a clearly-marked design-stage page that will be promoted to `Implemented` when the work lands.
+Canonical pages describe the branch and distinguish adopted guidelines from enforcement. Use the dated owner header and closing assumptions, decisions and open questions. Index proposals separately under `.specs/changes/`.
 
 If you're writing an implementation plan, follow [`docs/superpowers/plans/2026-05-19-credentials-login.md`](docs/superpowers/plans/2026-05-19-credentials-login.md) or [`docs/superpowers/plans/2026-05-19-spec-gaps.md`](docs/superpowers/plans/2026-05-19-spec-gaps.md) — bite-sized phases, explicit verification commands, conventional-commit subject per phase, and a documented `jj describe / jj bookmark move main / jj new / jj git push -b main` sequence at the end of each phase.

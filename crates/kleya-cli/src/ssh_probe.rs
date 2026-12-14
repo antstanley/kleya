@@ -42,12 +42,29 @@ pub async fn probe_ssh_ready(
     }
 }
 
+/// Wait for bootstrap with a bounded child lifetime and cooperative cancellation.
+pub async fn wait_cloud_init_cancellable(
+    key_path: &std::path::Path,
+    ssh_user: &str,
+    endpoint: &str,
+    instance: &InstanceId,
+    cancel: &tokio_util::sync::CancellationToken,
+) -> Result<()> {
+    tokio::select! {
+        biased;
+        () = cancel.cancelled() => Err(Error::Cancelled { instance: instance.clone() }),
+        result = wait_cloud_init(key_path, ssh_user, endpoint) => result,
+    }
+}
+
 pub async fn wait_cloud_init(
     key_path: &std::path::Path,
     ssh_user: &str,
     endpoint: &str,
 ) -> Result<()> {
-    let status = tokio::process::Command::new("ssh")
+    let mut child = tokio::process::Command::new("ssh");
+    child
+        .kill_on_drop(true)
         .arg("-i")
         .arg(key_path)
         .arg("-o")
@@ -57,9 +74,20 @@ pub async fn wait_cloud_init(
         .arg(format!("{ssh_user}@{endpoint}"))
         .arg("cloud-init")
         .arg("status")
-        .arg("--wait")
-        .status()
-        .await?;
+        .arg("--wait");
+    wait_for_status(child.status()).await
+}
+
+async fn wait_for_status(
+    status: impl std::future::Future<Output = std::io::Result<std::process::ExitStatus>>,
+) -> Result<()> {
+    let budget = Duration::from_secs(kleya_core::limits::CLOUD_INIT_TIMEOUT_SECONDS);
+    let status =
+        tokio::time::timeout(budget, status)
+            .await
+            .map_err(|_| Error::CloudInitFailed {
+                status: format!("timed out after {} seconds", budget.as_secs()),
+            })??;
     if !status.success() {
         return Err(Error::CloudInitFailed {
             status: status.to_string(),
@@ -72,6 +100,33 @@ pub async fn wait_cloud_init(
 mod tests {
     use super::*;
     use tokio_util::sync::CancellationToken;
+
+    #[tokio::test(start_paused = true)]
+    async fn stalled_bootstrap_times_out_at_the_budget() {
+        let start = tokio::time::Instant::now();
+        let result = wait_for_status(std::future::pending()).await;
+        assert!(matches!(result, Err(Error::CloudInitFailed { .. })));
+        assert_eq!(
+            start.elapsed().as_secs(),
+            kleya_core::limits::CLOUD_INIT_TIMEOUT_SECONDS
+        );
+    }
+
+    #[tokio::test]
+    async fn cancelled_bootstrap_does_not_start_ssh() {
+        let cancel = CancellationToken::new();
+        cancel.cancel();
+        let id = InstanceId::new("i-cafe0001").unwrap();
+        let result = wait_cloud_init_cancellable(
+            std::path::Path::new("unused"),
+            "test",
+            "invalid",
+            &id,
+            &cancel,
+        )
+        .await;
+        assert!(matches!(result, Err(Error::Cancelled { instance }) if instance == id));
+    }
 
     #[tokio::test]
     async fn returns_cancelled_when_token_pre_cancelled() {

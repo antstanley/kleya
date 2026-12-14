@@ -96,9 +96,28 @@ pub struct InstanceFilter {
     pub states: Vec<InstanceState>,
 }
 
+impl InstanceFilter {
+    /// An empty shortlist accepts all states, including unknown provider values.
+    #[must_use]
+    pub fn matches_state(&self, state: &InstanceState) -> bool {
+        self.states.is_empty() || self.states.contains(state)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn state_shortlist_handles_empty_and_unknown_states() {
+        let mut filter = InstanceFilter::default();
+        let unknown = InstanceState::Other("new".into());
+        assert!(filter.matches_state(&unknown));
+        filter.states.push(InstanceState::Running);
+        assert!(filter.matches_state(&InstanceState::Running));
+        assert!(!filter.matches_state(&unknown));
+        assert!(!filter.matches_state(&InstanceState::Stopped));
+    }
 
     #[test]
     fn name_accepts_simple_lowercase() {

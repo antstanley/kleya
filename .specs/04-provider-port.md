@@ -1,8 +1,8 @@
 # 04 — Provider Port
 
-**Status:** Implemented · **Date:** 2026-05-19 · **Owner:** Ant Stanley
+**Status:** Draft · **Date:** 2026-12-14 · **Owner:** Ant Stanley · **Scope:** Repo-wide
 
-`kleya-core` describes the cloud provider as two `async_trait` ports — `CloudCompute` for compute resources and `KeyStore` for local key material. The AWS implementation lives in `kleya-aws`; the in-memory fakes used by the command tests live behind a `test-support` feature in `kleya-core`. `kleya-core` never imports `aws-sdk-*` directly.
+`kleya-core` describes the cloud provider as an asynchronous compute port and a synchronous key port — `CloudCompute` for compute resources and `KeyStore` for local key material. The AWS implementation lives in `kleya-aws`; the in-memory fakes used by the command tests live behind a `test-support` feature in `kleya-core`. `kleya-core` never imports `aws-sdk-*` directly.
 
 ---
 
@@ -16,7 +16,7 @@
 
 ## `CloudCompute` trait
 
-[crates/kleya-core/src/ports/cloud_compute.rs](../../crates/kleya-core/src/ports/cloud_compute.rs).
+[crates/kleya-core/src/ports/cloud_compute.rs](../crates/kleya-core/src/ports/cloud_compute.rs).
 
 ```rust
 #[async_trait]
@@ -27,6 +27,8 @@ pub trait CloudCompute: Send + Sync {
     async fn template_list(&self) -> Result<Vec<TemplateSummary>>;
     async fn template_delete(&self, id: &TemplateId) -> Result<()>;
     async fn template_get_by_name(&self, name: &TemplateName) -> Result<Option<TemplateSummary>>;
+
+    async fn template_default_key(&self, id: &TemplateId) -> Result<Option<KeyName>>;
 
     // Instances
     async fn instance_launch(&self, req: &LaunchRequest) -> Result<Instance>;
@@ -41,17 +43,19 @@ pub trait CloudCompute: Send + Sync {
     async fn ensure_default_template(&self, spec: &TemplateSpec) -> Result<TemplateId>;
 
     // Resolution helpers
+    fn fingerprint_algorithm(&self) -> &'static str;
+    async fn keypair_delete(&self, name: &KeyName) -> Result<()>;
     async fn keypair_fingerprint(&self, name: &KeyName) -> Result<Option<Fingerprint>>;
     async fn resolve_default_subnet(&self) -> Result<SubnetId>;
     async fn resolve_ami_alias(&self, alias: &str) -> Result<AmiId>;
 }
 ```
 
-The trait is split into four functional groups: durable template CRUD, per-instance lifecycle, idempotent defaults, and read-only resolvers. Each group has a single concern; methods do not cross-cut.
+The port covers templates, instances, defaults and resolution. Key regeneration uses keypair_delete. The AWS fingerprint_algorithm label is `md5-spki-ed25519`.
 
 ### Idempotency contract
 
-All `ensure_default_*` methods must treat provider-side "already exists" responses (`InvalidGroup.Duplicate`, `InvalidKeyPair.Duplicate`, …) as success **after a follow-up `Describe*` confirms the existing resource matches**. The adapter handles this; `kleya-core` orchestration does not retry.
+The adapter reuses resources by name. Each operation has distinct duplicate handling.
 
 - `ensure_default_security_group(name)` — find by name; if absent create; either way authorize the default ingress rule (`22/tcp` from `0.0.0.0/0`), treating `InvalidPermission.Duplicate` as success. Returns the `SecurityGroupId`.
 - `ensure_default_keypair(name, public_key)` — `describe_key_pairs` first; if absent, `import_key_pair`, treating `InvalidKeyPair.Duplicate` as success. **Then unconditionally re-describe** to confirm the key actually exists in EC2 — guards the narrow TOCTOU window where AWS reports `Duplicate` for a key that was deleted between cache invalidation and the call. Without the confirm, a later `RunInstances` would fail with a cryptic `KeyPair does not exist`.
@@ -61,9 +65,11 @@ All `ensure_default_*` methods must treat provider-side "already exists" respons
 
 `instance_list(InstanceFilter { managed_only: true, .. })` matches **key AND value** — `tag:kleya:managed=true`. A tag with key `kleya:managed` and any other value is not a managed instance. The AWS adapter translates this into a `tag:kleya:managed=true` describe-instances filter.
 
+The EC2 implementation follows DescribeInstances continuation tokens and applies the managed and name filters in the request. After mapping it filters by the optional state shortlist. Template listing also consumes the SDK paginator.
+
 ### Deterministic resolution
 
-`resolve_default_subnet()` filters VPCs by `isDefault=true`, then picks the subnet whose `availability_zone` is **lexicographically first** across the default VPC's subnets. This makes the zero-config launch deterministic across runs and across operators with the same default VPC layout.
+Within the default VPC response, the adapter selects the lowest (availability zone, subnet ID) pair in lexical order. It skips records missing either field.
 
 `resolve_ami_alias(alias)` translates a stable shorthand to an SSM-public-parameter lookup and returns the resolved AMI id at launch time. Today two aliases are supported:
 
@@ -72,13 +78,13 @@ All `ensure_default_*` methods must treat provider-side "already exists" respons
 | `amazon-linux-2023-arm64` | `/aws/service/ami-amazon-linux-latest/al2023-ami-kernel-default-arm64` |
 | `amazon-linux-2023-x86_64` | `/aws/service/ami-amazon-linux-latest/al2023-ami-kernel-default-x86_64` |
 
-Any other alias returns `Error::ConfigInvalid`.
+Any other alias returns `Error::UnknownAmiAlias`.
 
 ---
 
 ## `KeyStore` trait
 
-[crates/kleya-core/src/ports/key_store.rs](../../crates/kleya-core/src/ports/key_store.rs).
+[crates/kleya-core/src/ports/key_store.rs](../crates/kleya-core/src/ports/key_store.rs).
 
 ```rust
 pub trait KeyStore: Send + Sync {
@@ -95,9 +101,9 @@ pub trait KeyStore: Send + Sync {
 }
 ```
 
-The only implementation is `FsKeyStore` in [crates/kleya-cli/src/key_store_fs.rs](../../crates/kleya-cli/src/key_store_fs.rs):
+The production implementation is `FsKeyStore` in [crates/kleya-cli/src/key_store_fs.rs](../crates/kleya-cli/src/key_store_fs.rs):
 
-- Directory permissions: `0o700`, asserted at every operation against `keys.dir`.
+- Directory permissions: `0o700`, set and checked by `ensure_dir` for `keys.dir`.
 - File permissions: `0o600`, asserted on read and after write.
 - Key algorithm: **Ed25519** via the `ssh-key` crate; private half written in OpenSSH format.
 - Fingerprint: MD5 over the manually-constructed DER SPKI bytes for Ed25519 (`30 2A 30 05 06 03 2B 65 70 03 21 00 || <32-byte pubkey>` → MD5 → colon-separated hex). The SPKI construction is a single 44-byte buffer with `assert_eq!(der.len(), 44)`; the output is `assert_eq!(out.len(), 47)`.
@@ -108,7 +114,7 @@ The only implementation is `FsKeyStore` in [crates/kleya-cli/src/key_store_fs.rs
 
 ## Supporting ports
 
-### `Clock` ([ports/clock.rs](../../crates/kleya-core/src/ports/clock.rs))
+### `Clock` ([ports/clock.rs](../crates/kleya-core/src/ports/clock.rs))
 
 ```rust
 pub trait Clock: Send + Sync {
@@ -117,9 +123,9 @@ pub trait Clock: Send + Sync {
 }
 ```
 
-`SystemClock` is the production impl. Tests use the tokio runtime's paused-clock harness (`#[tokio::test(start_paused = true)]`) plus a `FakeClock` from `test_support` for the few sync paths.
+SystemClock uses Instant and thread sleep. Async readiness polling uses Tokio and wait_or_cancel.
 
-### `IdGen` ([ports/id_gen.rs](../../crates/kleya-core/src/ports/id_gen.rs))
+### `IdGen` ([ports/id_gen.rs](../crates/kleya-core/src/ports/id_gen.rs))
 
 ```rust
 pub trait IdGen: Send + Sync {
@@ -133,11 +139,19 @@ Production impl is `AdjAnimalIdGen` — two static word lists indexed by `System
 
 ## AWS adapter — `AwsEc2`
 
-[crates/kleya-aws/src/ec2.rs](../../crates/kleya-aws/src/ec2.rs). Implements `CloudCompute` against `aws-sdk-ec2` plus `aws-sdk-ssm` (for the AMI alias resolver). Three deliberate design points:
+[crates/kleya-aws/src/ec2.rs](../crates/kleya-aws/src/ec2.rs). Implements `CloudCompute` against `aws-sdk-ec2` plus `aws-sdk-ssm` (for the AMI alias resolver). Three deliberate design points:
 
 1. **Client-injection.** The `AwsEc2` struct holds `Arc<Ec2Client>` and `Arc<SsmClient>` so test code in `kleya-aws` can build them against a Floci emulator endpoint via `client::build_ec2_client(region, endpoint_url)`. Production calls pass `None`; tests pass `Some("http://localhost:4566")` plus static `test`/`test` credentials. `kleya-core` never sees this knob.
 2. **Builder mapping is centralised in `build_request_launch_template_data`.** This is the one place `TemplateSpec` becomes a `RequestLaunchTemplateData`. Per-field rules: empty `security_group_ids` is omitted entirely (rather than `Some(vec![])`) so AWS applies the VPC default SG; `MarketKind::OnDemand` omits the market-options field; `ami_id` is only set when explicitly supplied.
 3. **Error surface.** `AwsError::Sdk` wraps a `BoxError`, `AwsError::MissingField` wraps a static `&'static str`, `AwsError::SsmMissing` wraps an SSM parameter name. The `From<AwsError> for kleya_core::Error` impl calls `Error::adapter("aws-ec2", e)`, so the public error always carries the provider tag.
+
+### Template versions
+
+The adapter creates a version and then calls ModifyLaunchTemplate to make it the default.
+A failed second request leaves the new version in place. TemplateSummary reports latest_version.
+RunInstances references the template by name without an explicit version, so it uses the default.
+For an existing template, template_default_key reads the $Default version by ID using DescribeLaunchTemplateVersions. Missing version data fails the lookup. A version without a key returns None.
+The launch request explicitly passes the reconciled key and tags the instance with that same name. A template update between planning and submission cannot change this key selection.
 
 ### Cancellation in poll loops
 
@@ -166,19 +180,19 @@ kleya:template   = <template_name>
 kleya:key        = <key_name>
 ```
 
-Plus any tags from `TemplateSpec.tags` (which already include `Project=kleya` and the operator-defined `[[templates.tags]]` block from config). The `kleya:template` and `kleya:key` tags are what lets `connect` resolve the right private key path without a local state file.
+The template supplies Project and configured tags. The instance request supplies the four tags above and ignores LaunchRequest.extra_tags. Connect reads kleya:key for private key selection.
 
 ---
 
 ## In-memory fakes (`test_support`)
 
-Feature-gated under `test-support` in `kleya-core` ([test_support/mod.rs](../../crates/kleya-core/src/test_support/mod.rs)):
+Feature-gated under `test-support` in `kleya-core` ([test_support/mod.rs](../crates/kleya-core/src/test_support/mod.rs)):
 
-- `InMemoryCompute` — a `Mutex<HashMap<…>>` per resource type implementing `CloudCompute`. Used by command-level integration tests.
+- `InMemoryCompute` holds one Mutex around shared state containing separate maps for templates, instances, groups and key fingerprints.
 - `InMemoryKeyStore` — analogous for `KeyStore`. Bypasses Unix mode-bit assertions.
 - `FakeClock`, `FakeIdGen` — deterministic time and name generation.
 
-The feature is enabled by `dev-dependencies` automatically when `kleya-core` is built as a test target. Per-crate test runs (`cargo nextest run -p kleya-core`) need the feature flag explicitly; the workspace test run does not.
+The CLI dev dependency enables test-support during workspace tests. The isolated core command integration target requires explicit feature selection.
 
 ---
 
@@ -188,18 +202,16 @@ The feature is enabled by `dev-dependencies` automatically when `kleya-core` is 
 
 - AWS SDK error metadata exposes `code()` on every error variant we filter on (`InvalidGroup.Duplicate`, `InvalidKeyPair.Duplicate`, `InvalidPermission.Duplicate`). The `aws-sdk-ec2` impl currently satisfies this through `ProvideErrorMetadata`.
 - SSM `GetParameter` for the documented AL2023 public parameters does not require elevated IAM beyond the `ssm:GetParameter` action on the `aws:*` namespace.
-- Floci behaves like real EC2 for the operations the integration tests exercise. The one known divergence (`CreateLaunchTemplate` unsupported by Floci today) is documented in [CONTRIBUTING.md](../../CONTRIBUTING.md) and surfaced as `continue-on-error: true` in CI.
+- Floci behaves like real EC2 for the operations the integration tests exercise. The one known divergence (`CreateLaunchTemplate` unsupported by Floci today) is documented in [CONTRIBUTING.md](../CONTRIBUTING.md) and surfaced as `continue-on-error: true` in CI.
 
 **Decisions**
 
-- *Idempotency is a port contract, not an adapter convenience.* **Every `ensure_default_*` must succeed under concurrent invocations.** `kleya-core` orchestration is straight-line — no retry, no compensation. Putting the duplicate-handling in the adapter makes each call site simple and gives every future provider the same contract.
+- *Template identity.* **Reused the provider name.** Automatic launch leaves an existing same-name template unchanged.
 - *Confirm-after-import on key pairs.* **Unconditional follow-up `DescribeKeyPairs` after a successful or duplicate `ImportKeyPair`.** Cheap (~50 ms) insurance against a real TOCTOU we hit during development; not worth dropping.
-- *Deterministic subnet pick by lexicographic AZ.* **Two operators with the same default VPC layout get the same subnet.** Alternative (alphabetical-by-subnet-id) ties launches to opaque AWS-generated ids that change across regions; AZ names are stable.
+- *Subnet ties.* **Selected the lowest ID within the first zone.** Provider response ordering no longer breaks a tie.
 - *Empty `security_group_ids` omits the field.* **`Some(vec![])` would tell EC2 "explicitly no SGs", which is an error.** Treat empty as "use the VPC default" and let AWS apply it.
 - *MD5-of-DER-SPKI fingerprint, not OpenSSH wire-format.* **EC2 returns SPKI MD5 for imported keys.** The OpenSSH wire-format MD5 is a tempting but wrong shortcut that would cause every fingerprint comparison to mismatch.
 
 **Open questions**
 
-- *Pagination caps.* Deferred: `instance_list` and `template_list` walk SDK paginators without an explicit page-count ceiling. Fine for now; revisit if a real account hits 10k+ launch templates.
-- *Region-pinned clients.* Deferred: single-region `AwsEc2` is fine for now. When a second adapter lands, decide whether per-call region overrides become a `CloudCompute` parameter or a per-instance setting.
-- *Non-AWS adapter parity.* Resolved: add `fn fingerprint_algorithm(&self) -> &str` to `CloudCompute`. The EC2 adapter returns `"md5-spki-ed25519"` (or a similarly stable label) so other providers can identify their own fingerprint format and the local `KeyStore` can match.
+- (None at this stage.)

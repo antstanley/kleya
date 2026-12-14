@@ -38,8 +38,9 @@ impl SshCommand {
         std::iter::once(self.program.as_str())
             .chain(self.args.iter().map(String::as_str))
             .map(|s| {
-                if s.chars()
-                    .all(|c| c.is_ascii_alphanumeric() || "-_/.@=:".contains(c))
+                if !s.is_empty()
+                    && s.chars()
+                        .all(|c| c.is_ascii_alphanumeric() || "-_/.@=:".contains(c))
                 {
                     s.to_string()
                 } else {
@@ -122,7 +123,8 @@ impl ConnectService {
         }
     }
 
-    pub(crate) fn resolve_key(&self, inst: &Instance) -> Result<KeyName> {
+    /// Resolve the same identity for the bootstrap wait and interactive attachment.
+    pub fn resolve_key(&self, inst: &Instance) -> Result<KeyName> {
         let tagged = inst
             .tags
             .iter()
@@ -203,6 +205,15 @@ pub const TCP_TIMEOUT_MS: u32 = SSH_PROBE_TCP_TIMEOUT_MS;
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
 mod tests {
+    #[test]
+    fn printed_command_preserves_empty_arguments() {
+        let cmd = SshCommand {
+            program: "ssh".into(),
+            args: vec![String::new(), "a b".into(), "host".into()],
+        };
+        assert_eq!(cmd.shell_quote(), "ssh '' 'a b' host");
+    }
+
     use super::*;
     use crate::commands::launch::{LaunchOpts, LaunchService};
     use crate::config::Config;

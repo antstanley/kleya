@@ -1,10 +1,10 @@
 # kleya
 
-A small Rust CLI that bootstraps short-lived cloud development boxes for agentic coding sessions. Zero-config by default — `kleya launch` provisions a spot / preemptible instance, runs an embedded bootstrap that installs the usual agent toolchain (zsh, oh-my-zsh, tmux, git, rust, node, jj, python, uv, Claude Code), and prints an `ssh` invocation to attach.
+A small Rust CLI that bootstraps short-lived cloud development boxes for agentic coding sessions. Zero-config by default — `kleya launch` provisions a spot / preemptible instance, runs an embedded bootstrap that installs the usual agent toolchain (zsh, oh-my-zsh, tmux, git, rust, node, jj, python, uv, Claude Code), and prints a `kleya connect` hint to attach.
 
 > **Status:** v0.1.0-rc.4 prerelease. Unix only (Linux + macOS, x86_64 + aarch64). Windows is out of scope.
 
-**Provider support.** kleya is built around a provider-neutral `CloudCompute` port in `kleya-core`. Cloud-specific code lives in adapter crates (`kleya-aws`, and any future siblings) that depend only on `kleya-core` — adding a new provider is a new crate, not a refactor of the binary. **The only adapter shipped in v0.1 is AWS EC2** (Amazon Linux 2023, ARM or x86); the design and tradeoffs of the port are documented in [`docs/specs/04-provider-port.md`](docs/specs/04-provider-port.md). The rest of this README assumes the AWS adapter; sections that are adapter-specific are marked accordingly.
+**Provider support.** kleya is built around a provider-neutral `CloudCompute` port in `kleya-core`. Cloud-specific code lives in adapter crates (`kleya-aws`, and any future siblings) that depend only on `kleya-core` — adding a new provider is a new crate, not a refactor of the binary. **The only adapter shipped in v0.1 is AWS EC2** (Amazon Linux 2023, ARM or x86); the design and tradeoffs of the port are documented in [`.specs/04-provider-port.md`](.specs/04-provider-port.md). The rest of this README assumes the AWS adapter; sections that are adapter-specific are marked accordingly.
 
 ## Prerequisites
 
@@ -16,7 +16,7 @@ A small Rust CLI that bootstraps short-lived cloud development boxes for agentic
 **AWS adapter (the only provider in v0.1):**
 
 - An AWS account with:
-  - Working credentials reachable through the SDK default chain (env vars, profile, IAM Identity Center cached token, `aws login` console credentials, `credential_process` helper, web-identity OIDC, or IMDS — see [`docs/specs/11-credentials-and-sso.md`](docs/specs/11-credentials-and-sso.md)). Authentication happens outside kleya (`aws sso login`, `aws login`, `aws configure`, etc.).
+  - Working credentials reachable through the SDK default chain (env vars, profile, IAM Identity Center cached token, `aws login` console credentials, `credential_process` helper, web-identity OIDC, or IMDS — see [`.specs/11-credentials-and-sso.md`](.specs/11-credentials-and-sso.md)). Authentication happens outside kleya (`aws sso login`, `aws login`, `aws configure`, etc.).
   - A **default VPC** in the region you launch into.
   - Permission to call `ec2:*` for templates, instances, security groups, key pairs, and `ssm:GetParameter` for the AL2023 AMI alias.
 
@@ -74,7 +74,7 @@ kleya terminate <name>
 
 ## Commands
 
-The CLI surface is provider-neutral by intent — every subcommand maps onto a method on `CloudCompute`. The concrete defaults (`m8g.xlarge` instance type, `amazon-linux-2023-arm64` AMI alias, etc.) are AWS-shaped because AWS is the only adapter in v0.1; an additional provider would resolve them from its own catalog.
+Cloud operations use the CloudCompute port. AWS EC2 is the only shipped adapter.
 
 ### `kleya launch`
 
@@ -84,23 +84,26 @@ Launches a spot (default) instance from a template.
 kleya launch [--template <name>] [--name <name>]
              [--instance-type <type>] [--market spot|on-demand]
              [--connect] [--wait-bootstrap] [--no-wait-bootstrap]
-             [--dry-run]
+             [--dry-run] [--regenerate-key]
 ```
 
 | Flag | Meaning |
 |---|---|
-| `--template <name>` | Use a template defined in your config (default: an auto-created `default` template) |
+| `--template <name>` | Select a provider template by name. Launch creates a missing template using global defaults and configured tags. |
 | `--name <name>` | Tag the instance with this human-readable name. Auto-generated if omitted (`kleya-<adj>-<animal>`) |
 | `--instance-type <t>` | Override the template's instance type (e.g. `m7g.xlarge`, `t4g.medium`) |
-| `--market spot\|on-demand` | Override the template's market |
+| `--market spot\|on-demand` | Spot sets request options. On-demand leaves template market options in effect. |
 | `--connect` | After SSH is reachable, wait for cloud-init and `exec` ssh. Implies `--wait-bootstrap` unless overridden |
-| `--wait-bootstrap` | Run `cloud-init status --wait` over SSH before returning |
+| `--wait-bootstrap` | Wait up to 15 minutes for cloud-init over SSH. Ctrl-C stops the local wait and leaves the instance running. |
 | `--no-wait-bootstrap` | Opt out of the cloud-init wait when `--connect` is set (TCP-22 only) |
-| `--dry-run` | Resolve and print the launch plan; exit 0 without provisioning |
+| `--dry-run` | Read template metadata, resolve the AMI and log the plan without provisioning |
+| `--regenerate-key` | Replace an orphaned provider key when the local key is missing |
+
+For an existing template, Kleya reads its default version with `ec2:DescribeLaunchTemplateVersions`, including during dry-run. The template key takes precedence over the configured default. Launch reconciles this key and passes the same name to EC2 and the instance tag. Check the selected key before using `--regenerate-key`.
 
 ### `kleya list`
 
-Lists instances tagged `kleya:managed=true`.
+Lists instances tagged `kleya:managed=true`. Both list commands use a versioned JSON object with `version` and `items`. Tracing can share stdout with the result.
 
 ```
 kleya list [--json]
@@ -108,7 +111,7 @@ kleya list [--json]
 
 ### `kleya connect`
 
-Resolves a handle (name or a provider-native instance id, e.g. `i-…` for AWS) to a managed instance, looks up the right private key via the `kleya:key` tag, and `exec`s ssh.
+Name lookup selects a managed instance. Direct IDs require an eligible key, either a valid kleya:key tag or the managed-instance fallback. Both paths require public DNS.
 
 ```
 kleya connect <name> [--print] [--no-tmux] [--tmux-session <s>] [--instance-id <id>]
@@ -119,7 +122,7 @@ kleya connect <name> [--print] [--no-tmux] [--tmux-session <s>] [--instance-id <
 | `--print` | Print the ssh argv and exit; don't actually connect |
 | `--no-tmux` | Skip the `tmux new-session -A` wrapper |
 | `--tmux-session <s>` | Override the configured tmux session name |
-| `--instance-id <id>` | Resolve by the provider's native instance id instead of name. AWS adapter accepts `i-…`. Useful for unmanaged instances. |
+| `--instance-id <id>` | Resolve by the provider's native instance id instead of name. AWS adapter accepts `i-…`. Key resolution still applies. |
 
 ### `kleya terminate`
 
@@ -127,7 +130,7 @@ kleya connect <name> [--print] [--no-tmux] [--tmux-session <s>] [--instance-id <
 kleya terminate <name> [--yes]
 ```
 
-Confirms interactively unless `--yes` is passed.
+Confirms interactively unless `--yes` is passed. Name lookup filters for managed instances. Direct ID termination does not check management tags.
 
 ### `kleya template`
 
@@ -145,8 +148,8 @@ The `--ami` flag is AWS-adapter-specific; other adapters expose their own equiva
 ### `kleya config`
 
 ```
-kleya config show       # print the merged config (defaults + file + flags) as TOML
-kleya config path       # print the path of the file that was actually loaded (or "<defaults>")
+kleya config show       # print file values and defaults as TOML before CLI overrides
+kleya config path       # print the path of the file that was actually loaded (or "<defaults; no file loaded>")
 ```
 
 ## Agent skill (optional)
@@ -190,7 +193,7 @@ Field names marked _(AWS adapter)_ are interpreted by the AWS adapter; other ada
 
 ```toml
 default_region  = "eu-west-1"    # AWS region for the AWS adapter
-default_profile = "default"      # AWS named profile (AWS adapter)
+default_profile = "default"      # retained in config, unused by dispatch
 
 [defaults]
 instance_type = "m8g.xlarge"
@@ -235,7 +238,8 @@ value = "gpu-experiments"
 | Variable | Effect |
 |---|---|
 | `KLEYA_CONFIG` | Path to config file (overrides default search) |
-| `KLEYA_PROFILE` | Provider profile to use (overrides `default_profile`). On the AWS adapter, this is the AWS named profile. |
+| `KLEYA_PROFILE` | Parsed but unused by dispatch. Use `AWS_PROFILE` for SDK profile selection. |
+| `KLEYA_PROVIDER` | Select the provider. Only `aws` is supported. |
 | `KLEYA_REGION` | Provider region (overrides `default_region`). AWS adapter passes this to the SDK. |
 | `KLEYA_LOG_FORMAT` | `text` (default) or `json` |
 | `AWS_*` | Standard AWS SDK env vars (`AWS_ACCESS_KEY_ID`, `AWS_PROFILE`, …) — honoured by the SDK itself; kleya does not read them directly. |
@@ -247,11 +251,14 @@ value = "gpu-experiments"
 | 0 | Success |
 | 1 | User-data exceeds limits |
 | 2 | Config invalid / pre-flight check failed |
-| 3 | Instance not found |
+| 3 | Instance, template, default VPC or subnet missing |
 | 4 | Handle ambiguous (multiple instances match the name) |
 | 5 | SSH not ready within timeout (default 180s) |
 | 6 | Launch wait timed out (default 600s) |
-| 7 | Key mismatch (local fingerprint differs from the provider's record) or key orphaned (provider has the key, local pem missing) |
+| 7 | Key mismatch, orphan, permissions or unsupported algorithm |
+| 8 | Cloud-init wait failed |
+| 9 | Missing public DNS or unmanaged key fallback |
+| 10 | Confirmation declined |
 | 70 | Provider adapter error (SDK / network / API). On the AWS adapter this includes anything `aws-sdk-ec2` / `aws-sdk-ssm` surfaces. |
 | 74 | I/O error |
 | 130 | Cancelled (Ctrl-C / SIGINT) |
@@ -260,9 +267,9 @@ value = "gpu-experiments"
 
 Most adapter-specific failures surface as `Error::Adapter { provider, source }` (exit code 70) with the provider's own error in the `source` field. The list below is for AWS-adapter-specific cases that have a known kleya-side remediation.
 
-**`Adapter aws-ec2: ... no default VPC` (AWS adapter).** kleya's zero-config path assumes a default VPC in the chosen region. Either create one (`aws ec2 create-default-vpc`) or specify `subnet_id` and `security_group_ids` in a `[[templates]]` block.
+**Missing default VPC (exit 3).** Automatic template creation requires the default VPC. Explicit template creation can use configured network fields.
 
-**`KeyMismatch`.** Your local `~/.config/kleya/keys/<name>.pem` fingerprint differs from what the provider has registered. Either delete the local pem (kleya will treat as orphaned and you can re-import the provider's public half manually), or remove the provider-side key and let kleya regenerate on next launch (`kleya launch --regenerate-key`).
+**KeyMismatch.** The local and provider fingerprints disagree. Check the account, region and key name before changing either key. `--regenerate-key` applies only when the local key is absent.
 
 **`SshNotReady` after 180s.** The probe couldn't reach port 22. Check the provider's firewall / security group allows your IP and that the instance actually started (`kleya list` or the provider console).
 
@@ -270,11 +277,11 @@ Most adapter-specific failures surface as `Error::Adapter { provider, source }` 
 
 ## Design
 
-The full design lives in [`docs/specs/`](docs/specs/) — eleven numbered pages indexed by [`docs/README.md`](docs/README.md). Start with [`docs/specs/00-overview.md`](docs/specs/00-overview.md). The pages most relevant to extending kleya:
+The full design lives in [`.specs/`](.specs/) — product pages and shared guidelines indexed by [`.specs/README.md`](.specs/README.md). Start with [`.specs/00-overview.md`](.specs/00-overview.md). The pages most relevant to extending kleya:
 
-- [`04-provider-port.md`](docs/specs/04-provider-port.md) — the `CloudCompute` trait, idempotency contract, and what a new adapter has to implement.
-- [`06-launch-and-connect.md`](docs/specs/06-launch-and-connect.md) — launch orchestration, key lifecycle, SSH probe.
-- [`11-credentials-and-sso.md`](docs/specs/11-credentials-and-sso.md) — credentials chain, profile / region resolution, and why kleya never owns login.
+- [`04-provider-port.md`](.specs/04-provider-port.md) — the `CloudCompute` trait, idempotency contract, and what a new adapter has to implement.
+- [`06-launch-and-connect.md`](.specs/06-launch-and-connect.md) — launch orchestration, key lifecycle, SSH probe.
+- [`11-credentials-and-sso.md`](.specs/11-credentials-and-sso.md) — credentials chain, profile / region resolution, and why kleya never owns login.
 
 ## License
 
@@ -282,4 +289,4 @@ Dual-licensed under `Apache-2.0 OR MIT` per [`Cargo.toml`](Cargo.toml#L13). You 
 
 ## Contributing
 
-See [CONTRIBUTING.md](CONTRIBUTING.md) for repo layout, tooling, conventions, and the release process. The canonical design spec at [`docs/specs/`](docs/specs/) is the source of truth for non-trivial changes.
+See [CONTRIBUTING.md](CONTRIBUTING.md) for repo layout, tooling, conventions, and the release process. The canonical design spec at [`.specs/`](.specs/) is the source of truth for non-trivial changes.

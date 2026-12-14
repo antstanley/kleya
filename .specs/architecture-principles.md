@@ -1,6 +1,6 @@
-# 09 — Architecture Principles
+# Architecture Principles
 
-**Status:** Implemented · **Date:** 2026-05-19 · **Owner:** Ant Stanley
+**Status:** Draft · **Date:** 2026-12-14 · **Owner:** Ant Stanley · **Scope:** Repo-wide
 
 `kleya` is a four-crate Rust workspace shaped as a hexagonal (ports / adapters) application: domain logic and traits live in `kleya-core`; AWS-specific I/O lives in `kleya-aws`; the CLI binary that wires them together lives in `kleya-cli`; embedded assets live in `kleya-bootstrap-assets`. The rule is one-way dependency flow inward toward `kleya-core`; no provider SDK ever crosses the port boundary.
 
@@ -16,7 +16,7 @@ kleya/
 ├── deny.toml                        # cargo-deny config (licenses + advisories)
 ├── lefthook.yml                     # pre-push hook
 ├── crates/
-│   ├── kleya-core/                  # domain + ports; no I/O, no provider SDKs
+│   ├── kleya-core/                  # domain + ports; no provider SDKs
 │   │   ├── src/error.rs
 │   │   ├── src/limits.rs
 │   │   ├── src/config.rs
@@ -45,8 +45,8 @@ kleya/
 │       └── assets/
 │           ├── setup_devbox.sh.j2
 │           └── ghostty.terminfo
+├── .specs/                         # canonical contracts
 ├── docs/
-│   ├── specs/                       # this directory — canonical specs
 │   └── superpowers/specs/           # historical draft design docs (kept for context)
 ├── .github/workflows/
 │   ├── ci.yml                       # fmt, clippy, nextest, deny, llvm-cov, floci, skill-package
@@ -61,42 +61,24 @@ kleya/
 └── CONTRIBUTING.md
 ```
 
-The workspace is the unit of release — `cargo-dist` builds one `kleya-cli` binary per target triple and a single installer.
+The kleya-cli package builds the `kleya` executable. The dist configuration selects four target triples and a shell installer.
 
 ---
 
 ## Dependency graph
 
-```
-                 ┌────────────────────────────────────────┐
-                 │             kleya-cli (bin)            │
-                 │  → kleya-core                          │
-                 │  → kleya-aws                           │
-                 │  → kleya-bootstrap-assets              │
-                 │  → clap, tokio, tracing, shellexpand,  │
-                 │    ssh-key, md-5, hex, …               │
-                 └─────────────┬──────────────────────────┘
-                               │
-        ┌──────────────────────┼────────────────────────┐
-        ▼                      ▼                        ▼
-┌────────────────────┐ ┌────────────────────┐ ┌────────────────────────────┐
-│      kleya-aws     │ │      kleya-core    │ │  kleya-bootstrap-assets    │
-│  → kleya-core      │ │ (no provider SDKs) │ │ (no kleya-* deps)          │
-│  → aws-sdk-ec2     │ │  → serde, thiserror│ │  include_str! only         │
-│  → aws-sdk-ssm     │ │  → once_cell, regex│ │                            │
-│  → tokio, …        │ │  → minijinja, base64│ │                            │
-└─────────┬──────────┘ │  → flate2, …       │ └────────────────────────────┘
-          │            └────────────────────┘
-          ▼
-   aws-config / aws-sdk-*
+```text
+kleya-cli  -> kleya-aws, kleya-core
+kleya-aws  -> kleya-core
+kleya-core -> kleya-bootstrap-assets
 ```
 
-Rules:
+Both CLI and adapter construct AWS clients. The following rules cover workspace dependencies.
 
-1. `kleya-core` is **leaf-ward** — it depends on no other crate in the workspace. It depends on `kleya-bootstrap-assets` for the embedded constants (one-way; bootstrap-assets has no kleya deps).
+1. The only workspace dependency of `kleya-core` is `kleya-bootstrap-assets`.
 2. `kleya-aws` depends on `kleya-core` only. It must never reference `kleya-cli`. The `client::build_ec2_client(region, endpoint_url)` signature is shaped to support the Floci emulator override without `kleya-core` knowing.
 3. `kleya-cli` is the only crate allowed to build adapter instances and inject them into core services. Tests live throughout but the wiring is here.
-4. `kleya-bootstrap-assets` has zero workspace dependencies — it's a thin `include_str!` crate. Keeping it isolated means rebuilds when the asset changes only affect the binaries that re-link.
+4. `kleya-bootstrap-assets` has zero workspace dependencies — it's a thin `include_str!` crate.
 
 A clippy lint or build assertion catching `aws_sdk_*` references in `kleya-core` is out of scope; the rule is enforced by review.
 
@@ -129,8 +111,8 @@ A clippy lint or build assertion catching `aws_sdk_*` references in `kleya-core`
 ```
 
 - **Drivers** (top): the CLI parses input, builds adapter instances, and hands them to domain services. Nothing else above the domain has business logic.
-- **Domain** (middle): pure orchestration on top of port traits. No `tokio::fs`, no `std::process::Command`, no `aws_sdk_*`. The one exception is `tokio::time` via `wait_or_cancel`, which is provider-neutral.
-- **Adapters** (bottom): own all I/O. `AwsEc2` for the EC2 + SSM side, `FsKeyStore` for the filesystem side. Errors translate at the adapter boundary into `kleya_core::Error::Adapter`.
+- **Domain** orchestrates port calls. It uses Tokio timers and reads the optional bootstrap file. AWS SDK calls and process replacement stay outside core.
+- **Adapters** (bottom): own provider and key-store I/O. `AwsEc2` for the EC2 + SSM side, `FsKeyStore` for the filesystem side. Errors translate at the adapter boundary into `kleya_core::Error::Adapter`.
 
 The split is testable: command-level integration tests in `kleya-core/tests/` exercise the domain against `InMemoryCompute` + `InMemoryKeyStore` with no AWS dependency.
 
@@ -139,8 +121,8 @@ The split is testable: command-level integration tests in `kleya-core/tests/` ex
 ## Runtime model
 
 - **Async runtime.** `#[tokio::main(flavor = "current_thread")]` — the CLI does not need the multi-thread scheduler. One executor, one current-thread runtime, all work driven by `await` against `tokio::time` / `tokio::net` / `tokio::process`.
-- **Cancellation.** Single `tokio_util::sync::CancellationToken` constructed in `main.rs`, cloned into the SIGINT handler and into every poll loop. `kleya_core::util::wait_or_cancel(interval, cancel)` is the only place the token is observed; callers see a `true` return as cancellation and short-circuit with `Error::Cancelled { instance }`.
-- **No recursion.** All loops have an explicit `attempt_count < MAX` bound. `instance_wait_running` derives `max_attempts = timeout / poll_interval + 2`; `probe_ssh_ready` uses `elapsed >= timeout`.
+- **Cancellation.** Main shares a token with instance and TCP polling through wait_or_cancel. Bootstrap SSH uses a separate select against the same token and an overall timeout.
+- Instance polling bounds elapsed time and attempts. The SSH probe checks elapsed time before each attempt. Template and instance listing consume SDK paginators.
 - **Process replacement on `connect`.** The CLI's `Cmd::Connect` arm and the `--connect` post-launch path use `std::os::unix::process::CommandExt::exec()` to replace kleya with ssh. Ctrl-C from then on goes to ssh, not kleya; ssh's exit code becomes kleya's exit code. This is the source of the Unix-only restriction.
 
 ---
@@ -152,14 +134,16 @@ The split is testable: command-level integration tests in `kleya-core/tests/` ex
 | `error` | One `Error` enum; `Result<T, E = Error>` alias; `adapter(provider, source)` constructor |
 | `limits` | All named bounds; compile-time `const _: () = assert!(…)` cross-checks |
 | `config` | `serde(deny_unknown_fields)` structs + `Config::validate()` |
+| `parsed_config` | Validated config, provider parsing and path expansion |
+| `json_envelope` | Versioned list result |
 | `model/` | Newtypes with constructor validation; `Lazy<Regex>` for static patterns |
-| `ports/` | Trait definitions only — no `impl` blocks beyond default constructors for sentinel impls (`SystemClock`, `AdjAnimalIdGen`) |
+| `ports/` | Port traits and concrete SystemClock and AdjAnimalIdGen implementations |
 | `commands/` | One file per subcommand; orchestration sits on the ports |
 | `bootstrap/` | Pure `render` + `encode_user_data*`; no I/O |
 | `test_support/` | Feature-gated `InMemoryCompute`, `InMemoryKeyStore`, `FakeClock`, `FakeIdGen` |
 | `util` | Shared async helpers (`wait_or_cancel`); nothing provider-specific |
 
-No file in `kleya-core/src/` references `aws_sdk_*` or `tokio::fs`. The single file-IO path in `kleya-core` is the override-script read in `LaunchService::render_user_data`, which uses `tokio::fs::read` — the I/O lives in core because it's part of the launch orchestration but does not need a port (it reads a single operator-supplied path).
+Core imports no provider SDK. LaunchService reads the optional override with `tokio::fs::read`. The pure renderer receives text and performs no file access.
 
 ---
 
@@ -173,7 +157,7 @@ No file in `kleya-core/src/` references `aws_sdk_*` or `tokio::fs`. The single f
 | `error` | `AwsError` enum + `From<AwsError> for kleya_core::Error` |
 | `tests/floci/` | Floci-backed integration tests gated by `KLEYA_TEST_FLOCI=1` |
 
-The adapter exposes the `AwsEc2` struct directly because there is exactly one concrete implementation per crate. A future GCP adapter would expose `GcpCompute` analogously; `kleya-cli/src/dispatch.rs` chooses which to instantiate based on configuration.
+Dispatch constructs AwsEc2 from EC2 and SSM clients and the selected region.
 
 ---
 
@@ -214,14 +198,13 @@ Anyone tweaking a limit that breaks these relationships sees a compile error, no
 
 ## Logging shape
 
-[crates/kleya-cli/src/logging.rs](../../crates/kleya-cli/src/logging.rs):
+[crates/kleya-cli/src/logging.rs](../crates/kleya-cli/src/logging.rs):
 
-- `tracing` + `tracing-subscriber` with an `EnvFilter` derived from the verbosity flag.
-- Default human-readable layer; `--log-format json` swaps to a JSON layer. Mandatory structured fields where applicable: `command`, `region`, `template`, `instance_id`.
-- Secrets never logged. The SSH argv (which contains the key path) is logged at `debug` only. `KLEYA_DEBUG_SECRETS=1` is the documented opt-in for full-argv dumps; it is honoured only when `-v` is also at `debug` or higher.
-- Named-limit hits emit `tracing::warn!` with structured `limit_hit` fields so operators can grep / alert on them.
-
----
+A valid `RUST_LOG` filter wins. Otherwise the filter uses `kleya=info,warn`,
+with debug for one verbosity flag and trace for two or more. JSON mode selects the JSON formatter.
+Both formatters suppress the target and use the default stdout writer.
+See [terminal design](design-guidelines.md) for output rules and
+[development guidelines](development-guidelines.md) for contributor obligations.
 
 ## Assumptions and open questions
 
@@ -235,11 +218,10 @@ Anyone tweaking a limit that breaks these relationships sees a compile error, no
 
 - *Hexagonal layering enforced by crate boundaries, not just module names.* **The compiler refuses to import `aws_sdk_ec2` from `kleya-core` because the dependency isn't in `kleya-core/Cargo.toml`.** This is a stronger guarantee than a clippy lint.
 - *`kleya-cli` is the only DI site.* **All `Arc<dyn CloudCompute>` and `Arc<dyn KeyStore>` constructions happen in `dispatch::run` / `dispatch::run_with`.** Tests use `run_with` to inject in-memory fakes; production uses `run` which builds the AWS-backed adapters.
-- *`kleya-bootstrap-assets` is its own crate, not a module of `kleya-core`.* **Asset changes don't force `kleya-core` recompiles.** A change to the bootstrap script re-links the binary but leaves `kleya-core`'s `target/` cache intact.
-- *`#[tokio::main(flavor = "current_thread")]`.* **One executor, no implicit Send bounds.** Multi-thread is overkill for a CLI that issues one AWS call at a time.
+- *Asset ownership.* **Isolated the embedded files in one crate.** Core supplies the shared render inputs for both CLI paths.
+- *Runtime.* **Selected a current-thread executor.** CLI waits yield to Tokio while the signal listener remains active.
 - *Process replacement (`execvp`) on `connect`.* **Cleaner Ctrl-C, ssh exit code passes through.** The alternative — spawn and wait — leaves kleya as ssh's parent and complicates signal handling.
 
 **Open questions**
 
-- *Provider selection at the CLI layer.* Resolved: the provider is chosen via a `provider` config field, with a `--provider` CLI flag override. `dispatch::run` reads that selection rather than constructing `AwsEc2` unconditionally.
-- *Common adapter test harness.* Resolved: each adapter ships its own test harness (Floci for AWS, equivalents for future providers). Do not factor out a shared harness.
+- (None at this stage.)

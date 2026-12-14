@@ -2,7 +2,7 @@ use kleya_core::Error;
 
 /// Map a domain error to the process exit code documented in the spec.
 ///
-/// Codes are stable for scripting consumers — see `docs/specs/07-error-model.md`.
+/// Codes are stable for scripting consumers — see `.specs/07-error-model.md`.
 #[must_use]
 pub fn code_for(err: &Error) -> i32 {
     match err {

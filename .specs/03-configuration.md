@@ -1,8 +1,8 @@
 # 03 — Configuration
 
-**Status:** Implemented · **Date:** 2026-05-19 · **Owner:** Ant Stanley
+**Status:** Draft · **Date:** 2026-12-14 · **Owner:** Ant Stanley · **Scope:** Repo-wide
 
-`kleya` reads optional configuration from a single file in one of four formats and merges it with environment variables and CLI flags. The loader, validator, and merge order are deliberately tight: every option falls back to a built-in default so `kleya launch` works with no file and no flags.
+Kleya loads one optional configuration file. Serde fills omitted defaults. Command overrides apply separately during invocation.
 
 ---
 
@@ -11,28 +11,22 @@
 1. Locate the config file via `--config` flag → `KLEYA_CONFIG` env → the canonical search list.
 2. Parse the file by extension (`toml`, `yaml` / `yml`, `json`, `jsonc`) into the same `Config` struct.
 3. Validate the parsed `Config` against the cross-field rules in `Config::validate`.
-4. Surface the resolved path via `kleya config path` and the merged content via `kleya config show`.
+4. Report the chosen path with `config path`. `config show` serializes the loaded record including defaults, before command overrides.
 
-The file lives in `kleya-cli` ([config_loader.rs](../../crates/kleya-cli/src/config_loader.rs)); the struct definitions and validator live in `kleya-core` ([config.rs](../../crates/kleya-core/src/config.rs)).
+The file lives in `kleya-cli` ([config_loader.rs](../crates/kleya-cli/src/config_loader.rs)); the struct definitions and validator live in `kleya-core` ([config.rs](../crates/kleya-core/src/config.rs)).
 
 ---
 
 ## Precedence
 
-Highest wins:
+Clap selects the explicit path from `--config` then `KLEYA_CONFIG`.
+Otherwise the loader takes the first existing file under `$HOME/.config/kleya/config`
+in extension order toml, yaml, yml, json, jsonc. A read or parse error stops selection.
+Serde supplies missing defaults and rejects unknown fields. No files are merged.
 
-1. **CLI flag** (`--region eu-west-1`, etc.)
-2. **Environment variable**:
-   - `KLEYA_REGION`, `KLEYA_PROFILE`, `KLEYA_CONFIG`, `KLEYA_LOG_FORMAT` (kleya's own surface).
-   - Standard AWS SDK variables (`AWS_REGION`, `AWS_PROFILE`, `AWS_ACCESS_KEY_ID`, …) are honoured by `aws-config` itself; kleya never reads them directly.
-3. **`--config <path>` file**, if supplied.
-4. **First file matching the search order** (extensions probed in order):
-   - `~/.config/kleya/config.toml`
-   - `~/.config/kleya/config.yaml`
-   - `~/.config/kleya/config.yml`
-   - `~/.config/kleya/config.json`
-   - `~/.config/kleya/config.jsonc`
-5. **Built-in defaults** in `Config::default()`.
+[Config::parse](../crates/kleya-core/src/parsed_config.rs) validates the record and retains a raw copy.
+Dispatch applies provider and region separately, with flags before KLEYA environment bindings before file defaults.
+The AWS clients receive the resulting explicit region. [Profile selection](11-credentials-and-sso.md) belongs to the SDK.
 
 If no file matches and no `--config` is supplied, `Config::default()` is used directly and `Config::validate()` runs against the defaults (it always passes — the defaults are the canonical "valid" baseline).
 
@@ -45,6 +39,7 @@ If no file matches and no `--config` is supplied, `Config::default()` is used di
 TOML is the canonical form (`kleya config show` always emits TOML). YAML / JSON / JSONC deserialise into the same `Config` struct via serde — the per-format step is purely syntactic.
 
 ```toml
+provider = "aws"
 default_region  = "eu-west-1"
 default_profile = "default"
 
@@ -74,7 +69,7 @@ default_key_name = "kleya-default"
 [[templates]]
 name           = "gpu"
 instance_type  = "g6.xlarge"
-# ami_id           = "ami-..."           # optional; resolved from ami_alias when absent
+# ami_id           = "ami-..."           # optional for explicit template construction
 # key_name         = "..."
 # security_group_ids = ["sg-..."]
 # subnet_id        = "subnet-..."
@@ -90,34 +85,35 @@ Every struct in `kleya_core::config` declares `#[serde(deny_unknown_fields)]` �
 
 ## Built-in defaults
 
-Every field has a `serde` `default = "fn"` so partial files are merged against defaults at deserialize time. The defaults are the `Config::default()` impl in [config.rs](../../crates/kleya-core/src/config.rs):
+Serde fills omitted top-level fields from defaults. Individual template entries require a name. Each tag requires a key and value.
 
 | Path | Default | Notes |
 |---|---|---|
 | `default_region` | `"eu-west-1"` | Matches the legacy `launch.sh` |
-| `default_profile` | `"default"` | Honoured by `aws-config` when no `AWS_PROFILE` is set |
+| `default_profile` | `"default"` | Retained in config and unused by dispatch |
+| `provider` | `"aws"` | Sole accepted Provider |
 | `defaults.instance_type` | `"m8g.xlarge"` | Graviton4 — matches the legacy script |
 | `defaults.market` | `"spot"` | |
 | `defaults.spot_type` | `"one-time"` | |
 | `defaults.ami_alias` | `"amazon-linux-2023-arm64"` | Resolved via SSM at launch time |
 | `bootstrap.user_data_path` | `None` | Embedded `setup_devbox.sh.j2` is used |
-| `bootstrap.install_ghostty_terminfo` | `true` | Server-side `tic -x` install |
+| `bootstrap.install_ghostty_terminfo` | `true` | Both embedded render paths use this switch. Opaque scripts bypass rendering. |
 | `ssh.user` | `"ec2-user"` | AL2023 |
 | `ssh.tmux` | `true` | `tmux new-session -A -s <session>` appended to argv |
-| `ssh.tmux_session` | `"kleya"` | Validated against `^[a-z0-9_-]{1,63}$` at connect time |
+| `ssh.tmux_session` | `"kleya"` | Only a CLI session override is regex-checked by ConnectService |
 | `ssh.term` | `"xterm-256color"` | Sent via `ssh -o SetEnv TERM=…`; avoids "missing or unsuitable terminal" when the local `$TERM` (e.g. `xterm-ghostty`) has no terminfo on the remote. `""` forwards the local `$TERM` unchanged |
 | `ssh.extra_args` | `[]` | |
 | `keys.dir` | `"~/.config/kleya/keys"` | Created at mode `0o700`; pem files at `0o600` |
 | `keys.default_key_name` | `"kleya-default"` | Used as the `kleya:key` tag fallback on unmanaged-but-managed-tag-bearing instances |
 | `templates` | `[]` | Zero templates is valid — the zero-config `default` template is created on demand |
 
-The two zero-config-launch defaults that are *not* in the file (because they're resolved by the adapter, not the config) are documented in [06-launch-and-connect.md](06-launch-and-connect.md): `subnet_id` (lexicographically-first AZ of the default VPC) and `security_group_ids` (auto-created `kleya-default` SG).
+Default network selection uses availability zone then subnet ID and the kleya-default group. See [launch](06-launch-and-connect.md).
 
 ---
 
 ## Validation
 
-`Config::validate()` runs after deserialization, regardless of source format. It is the only place where bounds and regexes are checked.
+`Config::validate()` runs after deserialization, regardless of source format. Parsing also checks provider, template names, AMI, subnet and security group identifiers.
 
 - `Region::new(&self.default_region)` — must match `^[a-z]{2}-[a-z]+-[0-9]+$`.
 - `KeyName::new(&self.keys.default_key_name)` — must match the `KeyName` regex (see [01-domain-model.md](01-domain-model.md)).
@@ -129,7 +125,7 @@ The two zero-config-launch defaults that are *not* in the file (because they're 
 - `defaults.market` is `"spot" | "on-demand"`.
 - `defaults.spot_type` is `"one-time" | "persistent"`.
 
-Failures raise `Error::ConfigInvalid { reason }` (exit code 2). The reason string names the offending field and the rule it violated.
+Validation failures return ConfigInvalid with status 2. Nested errors can identify a rule without naming the full field path or template index.
 
 Two other limits apply at load time, before `validate()`:
 
@@ -165,20 +161,26 @@ search ~/.config/kleya/    ┘                                              │
 
 Anything else returns `ConfigInvalid { reason: "unknown config extension: <ext>" }`. Serde / parser errors are wrapped in `ConfigInvalid { reason: "parse: <display>" }`.
 
-**Round-trip property.** A `proptest` strategy generates valid `Config` values and asserts that exporting through TOML / YAML / JSON / JSONC and reloading via `parse_by_ext` yields the same `Config`. This is the only place a property test is sanctioned for configuration; see [08-testing.md](08-testing.md).
+The [round-trip tests](../crates/kleya-cli/tests/config_roundtrip.rs) compare defaults across TOML, YAML and JSON and parse a separate commented JSONC fixture.
 
 ---
 
 ## Shell expansion
 
-Paths supplied from config (`keys.dir`, `bootstrap.user_data_path`) and from `--config` are expanded for a leading `~/` against `$HOME`:
+The loader applies `shellexpand::tilde` to the selected path. ParsedConfig expands a leading `~/` in key directory and bootstrap paths using HOME. The raw record keeps original strings.
 
-- `keys.dir` and `--config <path>` use the `shellexpand` crate via `shellexpand::tilde(...)`.
-- `bootstrap.user_data_path` uses an in-tree `shellexpand_tilde` helper in [commands/launch.rs](../../crates/kleya-core/src/commands/launch.rs) (the `kleya-core` crate avoids the `shellexpand` dependency).
+## Template consumers
 
-Neither expander handles `~user` or environment-variable substitution — `~/` against `$HOME` is the entire contract. Paths without `~/` are passed through verbatim.
+The [schema](canonical-types.schema.json) describes populated Config records.
+Defaults carries compute choices, BootstrapCfg supplies launch rendering options, SshCfg controls attachment and KeysCfg holds local storage settings. Each TemplateCfg contains optional overrides and TagCfg key/value pairs.
 
----
+ParsedConfig::template returns the first matching name in file order. Duplicate names are accepted.
+
+Explicit template create and update take CLI key, type and AMI before corresponding template values.
+Key and type fall back to global defaults. AMI can remain absent.
+These commands copy configured network fields and tags and use `--user-data` or an embedded render with the configured Ghostty setting.
+Automatic creation during launch uses the named entry's tags, global compute and bootstrap defaults,
+the resolved AMI and the default network. Existing provider templates bypass that creation path.
 
 ## Assumptions and open questions
 
@@ -192,11 +194,9 @@ Neither expander handles `~user` or environment-variable substitution — `~/` a
 
 - *`deny_unknown_fields` on every config struct.* **Typos must fail loud.** Silently accepting stale or misspelled keys is the most common configuration footgun; the cost of an error message naming the unknown field is small.
 - *Single `Config` struct shared across formats.* **One validator, one set of defaults, one schema.** Per-format quirks live in `parse_by_ext` only; everything downstream of that line is identical regardless of source.
-- *256 KiB file cap.* **Far more than any plausible kleya config (~2 KiB typical) and far less than DoS territory.** Refuses a misdirected gigabyte file with `ConfigInvalid` rather than letting `serde` chew through it.
+- *Size bound.* **Checked the buffer before parsing.** The loader reads the file into memory before checking its length.
 - *Tilde expansion is `~/` only.* **No `~user` lookup, no `$VAR` substitution.** Either feature would need a `pwd` / shell-environment dependency; the limited form covers the user's home directory which is the only documented use case.
 
 **Open questions**
 
-- *Per-template `[ssh]` and `[bootstrap]` overrides.* Deferred: `ssh` and `bootstrap` remain top-level singletons. Revisit when a second concrete use case (e.g. "low-latency dev box" vs. "GPU build box") demands per-template override.
-- *Validation of `instance_type` strings.* Deferred: leave as-is — the CLI forwards the string to AWS and surfaces its "InvalidParameterValue" if wrong. Coupling kleya to a validated EC2 catalogue outweighs the typo-catching benefit today.
-- *Credentials and SSO.* The `Config` struct holds no credentials. Profile and region resolution is in this page; the full credentials story (which sources kleya supports, how SSO cached tokens flow through, what failure looks like, why kleya never drives login itself) is in [11-credentials-and-sso.md](11-credentials-and-sso.md). Not an open question per se — flagged here so readers looking for "how does kleya handle auth" land on the right page.
+- Should the config loader bound the read itself as well as the parser input?

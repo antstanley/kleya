@@ -288,3 +288,57 @@ fn in_memory_compute_declares_fake_md5_fingerprint_algorithm() {
     use kleya_core::ports::cloud_compute::CloudCompute;
     assert_eq!(InMemoryCompute::new().fingerprint_algorithm(), "fake-md5");
 }
+
+#[tokio::test]
+async fn reused_template_key_survives_dry_run_wait_and_connect() {
+    use kleya_core::commands::connect::{ConnectOpts, ConnectService};
+    use kleya_core::ports::{cloud_compute::CloudCompute, key_store::KeyStore};
+    let compute = Arc::new(InMemoryCompute::new());
+    let key_store = Arc::new(InMemoryKeyStore::new());
+    let config = Arc::new(Config::default().parse().unwrap());
+    let mut spec = sample_spec("custom");
+    spec.key_name = KeyName::new("custom-identity").unwrap();
+    compute.template_create(&spec).await.unwrap();
+    let launch = LaunchService {
+        compute: compute.clone(),
+        key_store: key_store.clone(),
+        id_gen: Arc::new(FakeIdGen::new()),
+        config: config.clone(),
+    };
+    let opts = |dry_run| LaunchOpts {
+        template_name: Some("custom".into()),
+        instance_name: None,
+        instance_type: None,
+        market: None,
+        dry_run,
+        regenerate_key: false,
+        cancel: None,
+    };
+    assert!(launch.run(opts(true)).await.unwrap().is_none());
+    assert!(!key_store.exists(&spec.key_name));
+    let inst = launch.run(opts(false)).await.unwrap().unwrap();
+    assert!(key_store.exists(&spec.key_name));
+    assert!(!key_store.exists(&config.default_key_name));
+    assert!(compute
+        .keypair_fingerprint(&spec.key_name)
+        .await
+        .unwrap()
+        .is_some());
+    let connect = ConnectService {
+        compute,
+        key_store,
+        config,
+        region: "eu-west-1".into(),
+    };
+    assert_eq!(connect.resolve_key(&inst).unwrap(), spec.key_name);
+    let plan = connect
+        .plan(&ConnectOpts {
+            handle: inst.id.as_str().into(),
+            explicit_instance_id: None,
+            no_tmux: false,
+            tmux_session: None,
+        })
+        .await
+        .unwrap();
+    assert!(plan.key_path.ends_with("custom-identity.pem"));
+}

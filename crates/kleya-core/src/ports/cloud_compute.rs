@@ -20,6 +20,9 @@ pub trait CloudCompute: Send + Sync {
     async fn template_delete(&self, id: &TemplateId) -> Result<()>;
     async fn template_get_by_name(&self, name: &TemplateName) -> Result<Option<TemplateSummary>>;
 
+    /// Read the key on the default template version. None means the version has no key.
+    async fn template_default_key(&self, id: &TemplateId) -> Result<Option<KeyName>>;
+
     async fn instance_launch(&self, req: &LaunchRequest) -> Result<Instance>;
     async fn instance_list(&self, filter: &InstanceFilter) -> Result<Vec<Instance>>;
     async fn instance_describe(&self, id: &InstanceId) -> Result<Instance>;

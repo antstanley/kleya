@@ -1749,7 +1749,6 @@ dependencies = [
  "hex",
  "jsonc-parser",
  "kleya-aws",
- "kleya-bootstrap-assets",
  "kleya-core",
  "md-5",
  "serde",
