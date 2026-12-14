@@ -4,6 +4,20 @@ set -euxo pipefail
 sudo dnf update -y
 sudo dnf install -y git zsh util-linux-user rsync
 
+{% if enable_credential_forwarding -%}
+cat > /usr/local/bin/kleya-session <<'KLEYA_SESSION_HELPER'
+{{ session_helper }}
+KLEYA_SESSION_HELPER
+chmod 0755 /usr/local/bin/kleya-session
+echo 'AcceptEnv KLEYA_SESSION' | sudo tee /etc/ssh/sshd_config.d/60-kleya-session.conf
+sudo sshd -t
+sudo systemctl reload sshd
+{% endif -%}
+# Cloud-init runs as root and can omit HOME. Install user tools for the AL2023 login.
+sudo -H -u ec2-user /bin/bash <<'KLEYA_USER_SETUP'
+set -exo pipefail
+cd "$HOME"
+
 # zsh + oh-my-zsh
 sudo chsh -s "$(which zsh)" "$(whoami)"
 sh -c "$(curl -fsSL https://raw.githubusercontent.com/ohmyzsh/ohmyzsh/master/tools/install.sh)" "" --unattended
@@ -37,6 +51,8 @@ sudo dnf groupinstall -y "Development Tools"
 curl -fsSL https://claude.ai/install.sh | bash
 echo 'export PATH="$HOME/.local/bin:$PATH"' >> ~/.zshrc
 
+KLEYA_USER_SETUP
+
 {% if install_ghostty_terminfo -%}
 # ghostty terminfo (server-side install)
 sudo dnf install -y ncurses
@@ -51,14 +67,6 @@ sudo tic -x -o /usr/share/terminfo /tmp/ghostty.terminfo
 rm /tmp/ghostty.terminfo
 {%- endif %}
 
-{% if enable_credential_forwarding -%}
-sudo install -m 0755 /dev/stdin /usr/local/bin/kleya-session <<'KLEYA_SESSION_HELPER'
-{{ session_helper }}
-KLEYA_SESSION_HELPER
-echo 'AcceptEnv KLEYA_SESSION' | sudo tee /etc/ssh/sshd_config.d/60-kleya-session.conf
-sudo sshd -t
-sudo systemctl reload sshd
-{% endif -%}
 {% for line in extra_pre_lines -%}
 {{ line }}
 {% endfor -%}

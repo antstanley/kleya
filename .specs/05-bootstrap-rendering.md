@@ -68,7 +68,7 @@ The default constructor `BootstrapVars::default_with(GHOSTTY_TERMINFO)` sets:
 
 Enabled images provide session setup, capability detection and cleanup for the login user. Existing templates and opaque overrides receive no automatic modification. A requested mode without matching support fails before credential access and reports the missing capability. No silent switch to persistent delivery occurs.
 
-The embedded bootstrap installs rsync. Existing boxes and operator-supplied scripts receive no retroactive installation. A transfer requires working rsync on both ends. Pure network forwarding does not require rsync.
+Cloud-init installs system support as root and runs the developer tool installers under `sudo -H -u ec2-user` with the Amazon Linux login home. The embedded bootstrap installs rsync. Existing boxes and operator-supplied scripts receive no retroactive installation. A transfer requires working rsync on both ends. Pure network forwarding does not require rsync.
 
 The [embedded template](../crates/kleya-bootstrap-assets/assets/setup_devbox.sh.j2) installs the shell, GitHub CLI, tmux, Rust, Node, jj, Python, uv and Claude Code. Remote installation uses network downloads.
 

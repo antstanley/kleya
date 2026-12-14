@@ -1,6 +1,5 @@
 ---
 source: crates/kleya-core/tests/render_snapshot.rs
-assertion_line: 9
 expression: out
 ---
 #!/usr/bin/env bash
@@ -8,6 +7,11 @@ set -euxo pipefail
 
 sudo dnf update -y
 sudo dnf install -y git zsh util-linux-user rsync
+
+# Cloud-init runs as root and can omit HOME. Install user tools for the AL2023 login.
+sudo -H -u ec2-user /bin/bash <<'KLEYA_USER_SETUP'
+set -exo pipefail
+cd "$HOME"
 
 # zsh + oh-my-zsh
 sudo chsh -s "$(which zsh)" "$(whoami)"
@@ -39,6 +43,8 @@ curl -LsSf https://astral.sh/uv/install.sh | sh
 
 curl -fsSL https://claude.ai/install.sh | bash
 echo 'export PATH="$HOME/.local/bin:$PATH"' >> ~/.zshrc
+
+KLEYA_USER_SETUP
 
 # ghostty terminfo (server-side install)
 sudo dnf install -y ncurses
