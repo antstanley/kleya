@@ -31,7 +31,7 @@ use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::{UnixListener, UnixStream},
     sync::Notify,
-    task::{JoinHandle, JoinSet},
+    task::{AbortHandle, JoinHandle, JoinSet},
     time::{timeout, Instant},
 };
 use tokio_util::sync::CancellationToken;
@@ -351,6 +351,12 @@ const STALE: Duration = daemon::DIAL;
 const WAITING: usize = 256;
 // The transport rejects a dial it has kept unanswered for its idle timeout.
 const _: () = assert!(STALE.as_secs() < 30);
+// Once a greeting has run this long a waiting dial may take its place. A live
+// service finishes its handshake and hello well inside it, a lost first flight
+// included. A dial can wait this long and then be greeted for as long again
+// before its service gives up.
+const GRACE: Duration = Duration::from_secs(2);
+const _: () = assert!(GRACE.as_secs() * 2 < STALE.as_secs() && GRACE.as_secs() < HELLO.as_secs());
 
 async fn hello(incoming: Incoming, b: Binding) -> Result<Session> {
     let conn = incoming.await.map_err(channel_error)?;
@@ -375,32 +381,59 @@ async fn hello(incoming: Incoming, b: Binding) -> Result<Session> {
 /// here, so a service still sees its dial pending until an invocation takes it.
 #[derive(Default)]
 struct Waiting {
-    dials: Mutex<VecDeque<(Instant, Incoming)>>,
+    held: Mutex<Held>,
     arrived: Notify,
 }
 impl Waiting {
     fn hold(&self, incoming: Incoming) {
-        let mut dials = self.dials.lock().unwrap_or_else(PoisonError::into_inner);
-        prune(&mut dials, WAITING - 1);
-        dials.push_back((Instant::now(), incoming));
-        drop(dials);
+        let mut held = self.held.lock().unwrap_or_else(PoisonError::into_inner);
+        held.prune(WAITING - 1);
+        held.dials.push_back((Instant::now(), incoming));
+        if held.dials.len() - held.passed > GREETING {
+            held.passed += 1;
+        }
+        drop(held);
         self.arrived.notify_one();
     }
     fn take(&self) -> Option<Incoming> {
-        let mut dials = self.dials.lock().unwrap_or_else(PoisonError::into_inner);
-        prune(&mut dials, WAITING);
-        dials.pop_front().map(|(_, incoming)| incoming)
+        let mut held = self.held.lock().unwrap_or_else(PoisonError::into_inner);
+        held.prune(WAITING);
+        held.next()
     }
 }
 
-/// Drop the oldest dials without answering until none is stale and at most
-/// `keep` remain.
-fn prune(dials: &mut VecDeque<(Instant, Incoming)>, keep: usize) {
-    while dials.len() > keep || dials.front().is_some_and(|(at, _)| at.elapsed() >= STALE) {
-        let Some((_, old)) = dials.pop_front() else {
-            break;
-        };
-        old.ignore();
+/// Unanswered dials, oldest first.
+#[derive(Default)]
+struct Held {
+    dials: VecDeque<(Instant, Incoming)>,
+    /// The oldest this many have each seen `GREETING` newer dials arrive.
+    passed: usize,
+}
+impl Held {
+    /// Drop the oldest dials without answering until none is stale and at
+    /// most `keep` remain.
+    fn prune(&mut self, keep: usize) {
+        while self.dials.len() > keep
+            || self
+                .dials
+                .front()
+                .is_some_and(|(at, _)| at.elapsed() >= STALE)
+        {
+            let Some((_, old)) = self.dials.pop_front() else {
+                break;
+            };
+            self.passed = self.passed.saturating_sub(1);
+            old.ignore();
+        }
+    }
+    /// The oldest dial not yet passed over, so that no number of dials ahead
+    /// of a new one delays it by more than `GREETING` places. Then the newest
+    /// that was passed over.
+    fn next(&mut self) -> Option<Incoming> {
+        if self.dials.len() <= self.passed {
+            self.passed = self.passed.saturating_sub(1);
+        }
+        self.dials.remove(self.passed).map(|(_, dial)| dial)
     }
 }
 
@@ -411,24 +444,51 @@ async fn park(endpoint: &Endpoint, waiting: &Waiting) -> Result<()> {
     }
 }
 
-// A service that gave up on a dial can leave one that never answers, so no
-// dial may hold up the ones behind it.
-async fn incoming(waiting: &Waiting, b: &Binding) -> Session {
-    let mut greeting = JoinSet::new();
-    loop {
-        while greeting.len() < GREETING {
-            let Some(next) = waiting.take() else {
-                break;
-            };
-            greeting.spawn(timeout(HELLO, hello(next, b.clone())));
+/// Greetings in flight, oldest first.
+#[derive(Default)]
+struct Greeting {
+    tasks: JoinSet<std::result::Result<Result<Session>, tokio::time::error::Elapsed>>,
+    began: VecDeque<(Instant, AbortHandle)>,
+}
+impl Greeting {
+    /// Greet waiting dials while a greeting is free or the oldest has had its
+    /// grace, which that one then loses. Returns when a dial that arrives
+    /// later could next take a place.
+    fn admit(&mut self, waiting: &Waiting, b: &Binding) -> Option<Instant> {
+        self.began.retain(|(_, task)| !task.is_finished());
+        loop {
+            let full = self.began.len() >= GREETING;
+            if let (true, Some((began, _))) = (full, self.began.front()) {
+                if began.elapsed() < GRACE {
+                    return Some(*began + GRACE);
+                }
+            }
+            let next = waiting.take()?;
+            let slow = if full { self.began.pop_front() } else { None };
+            if let Some((_, slow)) = slow {
+                slow.abort();
+            }
+            let task = self.tasks.spawn(timeout(HELLO, hello(next, b.clone())));
+            self.began.push_back((Instant::now(), task));
         }
+    }
+}
+
+// A dial that never answers, abandoned or hostile, must not hold up the ones
+// behind it. Dropping the greetings cancels them and closes their connections.
+async fn incoming(waiting: &Waiting, b: &Binding) -> Session {
+    let mut greeting = Greeting::default();
+    loop {
+        let due = greeting.admit(waiting, b);
+        let grace = tokio::time::sleep_until(due.unwrap_or_else(Instant::now));
         tokio::select! {
-            () = waiting.arrived.notified(), if greeting.len() < GREETING => (),
-            Some(done) = greeting.join_next() => {
+            () = waiting.arrived.notified() => (),
+            Some(done) = greeting.tasks.join_next() => {
                 if let Ok(Ok(Ok(session))) = done {
                     return session;
                 }
             }
+            () = grace, if due.is_some() => (),
         }
     }
 }
