@@ -23,7 +23,7 @@ Every option falls back so `kleya launch` with no flags and no config file works
 | Option | Default | Resolution path |
 |---|---|---|
 | `region` | `eu-west-1` | `--region` → `KLEYA_REGION` → `Config::default_region` |
-| `profile` | SDK chain | SDK inputs such as `AWS_PROFILE`. Kleya profile fields have no effect. |
+| `profile` | SDK chain | AWS profile selection follows the configuration precedence rules for AMI lookup and EC2 operations alike. |
 | `template` | `default` | `--template <name>` → built-in `"default"`; auto-created if missing |
 | `instance_type` | `m8g.xlarge` | CLI override or provider template. Automatic creation uses defaults.instance_type. |
 | `market` | `spot` | Template creation uses defaults.market. Explicit spot sets request options. On-demand omits the request override. |

@@ -9,8 +9,7 @@ the process and interactive login belong to the operator's AWS tooling.
 
 - [Clap](../crates/kleya-cli/src/clap_args.rs) parses provider, region and profile inputs.
 - [Dispatch](../crates/kleya-cli/src/dispatch.rs) resolves the provider and region.
-- [EC2 client construction](../crates/kleya-aws/src/client.rs) and the SSM loader in dispatch
-  each call `aws_config::defaults(BehaviorVersion::latest())` with the region set explicitly.
+- [Client construction](../crates/kleya-aws/src/client.rs) shares a single SDK configuration across EC2 and SSM.
 - Core services receive a compute port. They do not receive AWS credential objects.
 
 ## Profile and region resolution
@@ -19,9 +18,11 @@ the process and interactive login belong to the operator's AWS tooling.
 |---|---|
 | `--provider`, then `KLEYA_PROVIDER`, then file provider | Only `aws` resolves |
 | `--region`, then `KLEYA_REGION`, then file default_region | Both clients use this region. The built-in value is `eu-west-1`. |
-| `--profile` or `KLEYA_PROFILE` | Populates Cli.profile. Dispatch does not read it. |
-| File default_profile | Retained by ParsedConfig and available through config show. No client consumes it. |
-| `AWS_PROFILE` and SDK configuration | SDK-side inputs. Kleya does not rewrite the environment. |
+| Profile | Flag, Kleya environment, AWS environment, file fallback |
+
+Dispatch resolves the profile once. An explicit flag or Kleya environment binding supplies the SDK profile name. Otherwise a nonblank AWS_PROFILE delegates selection to the SDK. Without it, a file profile other than `default` supplies the name.
+With no Kleya or file override, blank AWS_PROFILE selects the literal default profile explicitly, while an absent variable leaves SDK discovery unchanged. The process environment remains untouched.
+Both clients use the same region and profile decision. The process environment is unchanged. SDK credential precedence still applies. An SDK failure propagates without a Kleya retry under another profile.
 
 The explicit client region takes precedence over SDK region discovery.
 A Kleya profile flag does not establish which account executes a request.
@@ -66,4 +67,4 @@ The SDK loaders do not apply the retry constants or the 30-second AWS_CALL_TIMEO
 
 **Open questions**
 
-- Should both clients honor Kleya profile settings, or should the unused inputs be removed?
+- None.

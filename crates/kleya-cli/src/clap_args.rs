@@ -7,6 +7,7 @@ pub struct Cli {
     pub command: Cmd,
     #[arg(long, global = true, env = "KLEYA_CONFIG")]
     pub config: Option<String>,
+    /// Select an AWS profile ahead of `KLEYA_PROFILE`, `AWS_PROFILE` and file defaults. Does not verify identity.
     #[arg(long, global = true, env = "KLEYA_PROFILE")]
     pub profile: Option<String>,
     #[arg(long, global = true, env = "KLEYA_REGION")]

@@ -32,7 +32,9 @@ The [changes directory](changes/) contains proposals outside the current contrac
 - [SSH port forwarding](changes/2026-05-21-ssh-port-forwarding.md)
 - [Separate command results from diagnostics](changes/2026-12-14-cli_output.md)
 - [Explain commands and consequential options in help](changes/2026-12-14-cli_help.md)
-- [Honor explicit AWS profile selection for EC2 and SSM](changes/2026-12-14-aws_profile.md)
+
+### Merged
+- [Honor explicit AWS profile selection for EC2 and SSM](changes/merged/2026-12-14-aws_profile.md)
 
 ## Design history
 

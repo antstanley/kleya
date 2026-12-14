@@ -21,7 +21,7 @@ The CLI is a `clap` derive tree rooted at [`clap_args::Cli`](../crates/kleya-cli
 | Flag | Env | Default | Effect |
 |---|---|---|---|
 | `--config <path>` | `KLEYA_CONFIG` | search order in [03-configuration.md](03-configuration.md) | Force a specific config file |
-| `--profile <p>` | `KLEYA_PROFILE` | unset | Parsed but unused by dispatch |
+| `--profile <p>` | `KLEYA_PROFILE` | unset | `--profile <name>` overrides `KLEYA_PROFILE`. A blank selected name returns ConfigInvalid before any AWS call. The profile selects SDK configuration and does not verify account identity. |
 | `--provider <p>` | `KLEYA_PROVIDER` | config or `aws` | Select adapter. Only `aws` parses. |
 | `--region <r>` | `KLEYA_REGION` | `eu-west-1` (built-in default) | Override the AWS region |
 | `-v` / `--verbose` | — | off | Repeatable: 1 → `debug`, 2+ → `trace` for `tracing-subscriber` |

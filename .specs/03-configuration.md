@@ -26,7 +26,7 @@ Serde supplies missing defaults and rejects unknown fields. No files are merged.
 
 [Config::parse](../crates/kleya-core/src/parsed_config.rs) validates the record and retains a raw copy.
 Dispatch applies provider and region separately, with flags before KLEYA environment bindings before file defaults.
-The AWS clients receive the resulting explicit region. [Profile selection](11-credentials-and-sso.md) belongs to the SDK.
+The AWS clients receive the resulting explicit region. The AWS profile order is `--profile`, `KLEYA_PROFILE`, nonblank `AWS_PROFILE`, then a non-default file profile. With no selection, the SDK resolves its own defaults. The file value `default` leaves SDK behavior intact. A blank selected file value is invalid. If AWS_PROFILE is present but empty or whitespace-only, skip it when considering the file. If that leaves no selection, explicitly pass the named default profile to both SDK loaders. An unset AWS_PROFILE with no selection leaves the SDK override unset.
 
 If no file matches and no `--config` is supplied, `Config::default()` is used directly and `Config::validate()` runs against the defaults (it always passes — the defaults are the canonical "valid" baseline).
 
@@ -90,7 +90,7 @@ Serde fills omitted top-level fields from defaults. Individual template entries 
 | Path | Default | Notes |
 |---|---|---|
 | `default_region` | `"eu-west-1"` | Matches the legacy `launch.sh` |
-| `default_profile` | `"default"` | Retained in config and unused by dispatch |
+| `default_profile` | `"default"` | `default_profile` defaults to `"default"`. This file value delegates to the SDK. An explicit `--profile default` selects the named default profile. |
 | `provider` | `"aws"` | Sole accepted Provider |
 | `defaults.instance_type` | `"m8g.xlarge"` | Graviton4 — matches the legacy script |
 | `defaults.market` | `"spot"` | |

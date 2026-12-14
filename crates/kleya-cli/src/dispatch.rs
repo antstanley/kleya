@@ -20,6 +20,28 @@ use crate::clap_args::{Cli, Cmd, ConfigCmd, TemplateCmd};
 use crate::config_loader;
 use crate::key_store_fs::FsKeyStore;
 
+fn select_profile<'a>(
+    explicit: Option<&'a str>,
+    aws: Option<&str>,
+    file: &'a str,
+) -> kleya_core::Result<Option<&'a str>> {
+    let selected = if let Some(name) = explicit {
+        name
+    } else if aws.is_some_and(|name| !name.trim().is_empty()) {
+        return Ok(None);
+    } else if file == "default" {
+        return Ok(aws.map(|_| "default"));
+    } else {
+        file
+    };
+    if selected.trim().is_empty() {
+        return Err(kleya_core::Error::ConfigInvalid {
+            reason: "AWS profile must not be blank".into(),
+        });
+    }
+    Ok(Some(selected))
+}
+
 pub async fn run(cli: Cli, cancel: tokio_util::sync::CancellationToken) -> kleya_core::Result<()> {
     let config = Arc::new(config_loader::load(cli.config.as_deref())?);
     let effective_provider = resolve_provider(cli.provider.as_deref(), config.provider)?;
@@ -37,15 +59,15 @@ pub async fn run(cli: Cli, cancel: tokio_util::sync::CancellationToken) -> kleya
     // `#[deny(non_exhaustive_omitted_patterns)]` for a true compile error.
     let compute: Arc<dyn CloudCompute> = match effective_provider {
         kleya_core::parsed_config::Provider::Aws => {
-            let ec2 = kleya_aws::client::build_ec2_client(&region, None).await;
-            let ssm = {
-                use aws_config::BehaviorVersion;
-                let cfg = aws_config::defaults(BehaviorVersion::latest())
-                    .region(aws_sdk_ec2::config::Region::new(region.clone()))
-                    .load()
-                    .await;
-                aws_sdk_ssm::Client::new(&cfg)
-            };
+            let aws = std::env::var("AWS_PROFILE").ok();
+            let profile = select_profile(
+                cli.profile.as_deref(),
+                aws.as_deref(),
+                &config.default_profile,
+            )?;
+            let cfg = kleya_aws::client::load_config(&region, None, profile).await;
+            let ec2 = aws_sdk_ec2::Client::new(&cfg);
+            let ssm = aws_sdk_ssm::Client::new(&cfg);
             Arc::new(kleya_aws::ec2::AwsEc2 {
                 ec2: Arc::new(ec2),
                 ssm: Arc::new(ssm),
@@ -459,6 +481,113 @@ mod tests {
                 assert!(reason.contains("fly"), "reason: {reason}");
             }
             other => panic!("expected ConfigInvalid, got {other:?}"),
+        }
+    }
+}
+
+#[cfg(test)]
+mod profiles {
+    use super::select_profile;
+    use aws_sdk_ec2::config::ProvideCredentials as _;
+
+    #[test]
+    fn precedence() {
+        for aws in [None, Some(""), Some(" "), Some("env")] {
+            for file in ["default", "named", ""] {
+                for flag in ["default", "override"] {
+                    assert_eq!(select_profile(Some(flag), aws, file).unwrap(), Some(flag));
+                }
+                for blank in ["", "  "] {
+                    assert!(select_profile(Some(blank), aws, file).is_err());
+                }
+                if aws == Some("env") {
+                    assert_eq!(select_profile(None, aws, file).unwrap(), None);
+                } else if file.is_empty() {
+                    assert!(select_profile(None, aws, file).is_err());
+                } else {
+                    assert_eq!(
+                        select_profile(None, aws, file).unwrap(),
+                        (file != "default" || aws.is_some()).then_some(file)
+                    );
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn offline_clients() {
+        if std::env::var_os("KLEYA_PROFILE_TEST_CHILD").is_some() {
+            let aws = std::env::var("AWS_PROFILE").ok();
+            for (explicit, file, expected) in [
+                (
+                    None,
+                    "default",
+                    if aws.as_deref() == Some("env") {
+                        "env"
+                    } else {
+                        "default"
+                    },
+                ),
+                (
+                    None,
+                    "named",
+                    if aws.as_deref() == Some("env") {
+                        "env"
+                    } else {
+                        "named"
+                    },
+                ),
+                (Some("default"), "named", "default"),
+                (Some("named"), "default", "named"),
+                (Some("missing"), "named", "missing"),
+            ] {
+                let profile = select_profile(explicit, aws.as_deref(), file).unwrap();
+                let cfg = kleya_aws::client::load_config("eu-west-1", None, profile).await;
+                let ec2 = aws_sdk_ec2::Client::new(&cfg);
+                let ssm = aws_sdk_ssm::Client::new(&cfg);
+                assert_eq!(ec2.config().region(), ssm.config().region());
+                let result = cfg
+                    .credentials_provider()
+                    .unwrap()
+                    .provide_credentials()
+                    .await;
+                if expected == "missing" {
+                    assert!(result.is_err());
+                } else {
+                    assert!(result.is_ok_and(|c| c.access_key_id() == expected));
+                }
+            }
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("credentials");
+        std::fs::write(
+            &file,
+            ["default", "named", "env"]
+                .map(|name| {
+                    format!("[{name}]\naws_access_key_id={name}\naws_secret_access_key=fake\n")
+                })
+                .concat(),
+        )
+        .unwrap();
+        for aws in [None, Some(""), Some("  "), Some("env")] {
+            let mut child = std::process::Command::new(std::env::current_exe().unwrap());
+            child
+                .env_clear()
+                .env("HOME", dir.path())
+                .env("AWS_SHARED_CREDENTIALS_FILE", &file)
+                .env("AWS_EC2_METADATA_DISABLED", "true")
+                .env("KLEYA_PROFILE_TEST_CHILD", "1");
+            #[cfg(target_os = "macos")]
+            child.env("SSL_CERT_FILE", "/etc/ssl/cert.pem");
+            if let Some(value) = aws {
+                child.env("AWS_PROFILE", value);
+            }
+            assert!(child
+                .args(["--exact", "dispatch::profiles::offline_clients"])
+                .status()
+                .unwrap()
+                .success());
         }
     }
 }

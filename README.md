@@ -6,6 +6,10 @@ A small Rust CLI that bootstraps short-lived cloud development boxes for agentic
 
 **Provider support.** kleya is built around a provider-neutral `CloudCompute` port in `kleya-core`. Cloud-specific code lives in adapter crates (`kleya-aws`, and any future siblings) that depend only on `kleya-core` — adding a new provider is a new crate, not a refactor of the binary. **The only adapter shipped in v0.1 is AWS EC2** (Amazon Linux 2023, ARM or x86); the design and tradeoffs of the port are documented in [`.specs/04-provider-port.md`](.specs/04-provider-port.md). The rest of this README assumes the AWS adapter; sections that are adapter-specific are marked accordingly.
 
+**AWS profile migration warning** — Previously ignored Kleya profile settings now apply to EC2 and SSM. A non-default file value can change your target account without a new flag. Check your config and identity before upgrading. Environment credentials can still determine the effective identity. Profile selection does not verify the account.
+
+The AWS profile order is `--profile`, `KLEYA_PROFILE`, nonblank `AWS_PROFILE`, then a non-default file profile. With no selection, the SDK resolves its own defaults. The file value `default` leaves SDK behavior intact. A blank selected file value is invalid. If AWS_PROFILE is present but empty or whitespace-only, skip it when considering the file. If that leaves no selection, explicitly pass the named default profile to both SDK loaders. An unset AWS_PROFILE with no selection leaves the SDK override unset. For example, use `kleya --profile sandbox list` or `KLEYA_PROFILE=default kleya list`.
+
 ## Prerequisites
 
 **Always required:**
@@ -193,7 +197,7 @@ Field names marked _(AWS adapter)_ are interpreted by the AWS adapter; other ada
 
 ```toml
 default_region  = "eu-west-1"    # AWS region for the AWS adapter
-default_profile = "default"      # retained in config, unused by dispatch
+default_profile = "default"      # delegate to SDK discovery
 
 [defaults]
 instance_type = "m8g.xlarge"
@@ -238,11 +242,11 @@ value = "gpu-experiments"
 | Variable | Effect |
 |---|---|
 | `KLEYA_CONFIG` | Path to config file (overrides default search) |
-| `KLEYA_PROFILE` | Parsed but unused by dispatch. Use `AWS_PROFILE` for SDK profile selection. |
+| `KLEYA_PROFILE` | Select an AWS profile unless --profile is supplied. |
 | `KLEYA_PROVIDER` | Select the provider. Only `aws` is supported. |
 | `KLEYA_REGION` | Provider region (overrides `default_region`). AWS adapter passes this to the SDK. |
 | `KLEYA_LOG_FORMAT` | `text` (default) or `json` |
-| `AWS_*` | Standard AWS SDK env vars (`AWS_ACCESS_KEY_ID`, `AWS_PROFILE`, …) — honoured by the SDK itself; kleya does not read them directly. |
+| `AWS_*` | Standard AWS SDK env vars (`AWS_ACCESS_KEY_ID`, `AWS_PROFILE`, …) — honoured by the SDK itself. |
 
 ## Exit codes
 
