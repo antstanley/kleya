@@ -880,7 +880,7 @@ async fn silent(ch: &mut ClientControl) -> bool {
         .is_err()
 }
 
-async fn park(mut ch: ClientControl) -> Result<()> {
+async fn settle(mut ch: ClientControl) -> Result<()> {
     ch.send(&Frame::Close).await?;
     assert!(matches!(ch.receive().await?, Frame::Closed));
     Ok(())
@@ -909,7 +909,7 @@ async fn output_flows_before_input_opens_and_the_status_waits_for_it() -> Result
             tokio::try_join!(out.read_to_end(&mut rest), err.read_to_end(&mut errors))?;
             assert_eq!((rest.as_slice(), errors.len()), (&b"x"[..], 0));
             assert!(matches!(ch.receive().await?, Frame::Finished(0)));
-            park(ch).await?;
+            settle(ch).await?;
 
             // A program that exits at once has delivered everything, but its
             // status is held back until its input stream has been taken.
@@ -927,7 +927,7 @@ async fn output_flows_before_input_opens_and_the_status_waits_for_it() -> Result
             assert!(silent(&mut ch).await);
             let _input = stream(root, wire::INPUT).await?;
             assert!(matches!(ch.receive().await?, Frame::Finished(3)));
-            park(ch).await?;
+            settle(ch).await?;
 
             // The same holds on a terminal.
             let mut ch = acquire(root, a).await?;
@@ -950,7 +950,7 @@ async fn output_flows_before_input_opens_and_the_status_waits_for_it() -> Result
             let mut input = stream(root, wire::INPUT).await?;
             input.write_all(b"go\n").await?;
             assert!(matches!(ch.receive().await?, Frame::Finished(0)));
-            park(ch).await?;
+            settle(ch).await?;
 
             // The comparison switch restores the order that held output back.
             let gated = br#"{"version":1,"env":{"KLEYA_GATED_INPUT":"1"}}"#;
@@ -970,7 +970,7 @@ async fn output_flows_before_input_opens_and_the_status_waits_for_it() -> Result
             tokio::try_join!(out.read_to_end(&mut all), err.read_to_end(&mut errors))?;
             assert_eq!(all, b"late\n");
             assert!(matches!(ch.receive().await?, Frame::Finished(0)));
-            park(ch).await?;
+            settle(ch).await?;
             assert_eq!(ask(root, STATUS).await?, 1);
             Ok(())
         },
