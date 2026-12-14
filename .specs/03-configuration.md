@@ -19,6 +19,8 @@ The file lives in `kleya-cli` ([config_loader.rs](../crates/kleya-cli/src/config
 
 ## Precedence
 
+Resolve enabled presets after applying the existing opt-ins and opt-outs. A set `KLEYA_SESSION_PROVIDER` overrides every enabled preset using the existing absolute-path contract. An empty or relative override fails for active execution. Preview validates syntax and preset combinations but needs no provider binding, installed tool or authorization. Otherwise use the explicit per-preset binding, then its documented default only when the binding is absent. Validate source availability only for active presets during execution. Never retry a failed provider under a different source or identity. An attaching execution with no presets performs cleanup without selecting a source.
+
 Clap selects the explicit path from `--config` then `KLEYA_CONFIG`.
 Otherwise the loader takes the first existing file under `$HOME/.config/kleya/config`
 in extension order toml, yaml, yml, json, jsonc. A read or parse error stops selection.
@@ -35,6 +37,16 @@ If no file matches and neither `--config` nor `KLEYA_CONFIG` supplies a path, `C
 ---
 
 ## Canonical schema
+
+The optional `[ssh.credential_sources]` table is a SessionSources map from preset names to SessionSource records. A binding alone never enables a preset. Each record names a provider, a non-secret selector and the expected public identity. Values are literal, with no shell or environment expansion. Unknown fields, blank or control-bearing strings, duplicate keys, incompatible preset/provider pairs and invalid identities are rejected. The same rules apply across TOML, YAML, JSON and JSONC. No secret, executable command or inline grant belongs in this table. See the [selector checks](../crates/kleya-core/src/sources.rs) and [setup guide](../README.md#choose-session-providers). `config show` round-trips these public settings without provider access.
+
+```toml
+[ssh.credential_sources]
+aws = { provider = "credsd", selector = "dev-readonly", identity = "111122223333/Developer" }
+github = { provider = "gh", selector = "github.com", identity = "alice" }
+agent = { provider = "macos-keychain", selector = "dev-assistant", identity = "alice" }
+cloudflare = { provider = "windows-credential-manager", selector = "dev-dns", identity = "0123456789abcdef0123456789abcdef" }
+```
 
 The top-level SshCfg contains an optional source block `[ssh.credentials]`. Its populated SshCredentialsCfg has boolean fields git, github, agent, aws, gcp, azure and cloudflare plus delivery. Strict parsing rejects unknown fields. Template entries do not override session policy.
 
@@ -103,6 +115,8 @@ Every struct in `kleya_core::config` declares `#[serde(deny_unknown_fields)]` �
 ---
 
 ## Built-in defaults
+
+SessionSources defaults to an empty map. Unbound `git` uses the single-key SSH agent and unbound `github` uses GitHub CLI for github.com when exactly one eligible identity exists. Each still requires explicit preset activation and confirmation. Other presets require a binding or the external override. No account is inferred from the provisioning profile.
 
 All seven presets default to false. Delivery defaults to env-only. Persisting values requires an explicit env-file choice in configuration and consent for the selected destination. An empty block grants no access. For env-file, confirm persistent delivery separately for each destination and invocation. Refusal or unavailable interactive input aborts before preparation.
 
@@ -183,7 +197,7 @@ search ~/.config/kleya/    ┘                                              │
 | `.toml` | `toml::from_str` |
 | `.yaml`, `.yml` | `serde_saphyr::from_str` |
 | `.json` | `serde_json::from_str` |
-| `.jsonc` | `jsonc_parser::parse_to_serde_value` → `serde_json::from_value` |
+| `.jsonc` | `jsonc_parser::parse_to_serde_value::<Option<Config>>` preserves duplicate-key checks |
 
 Anything else returns `ConfigInvalid { reason: "unknown config extension: <ext>" }`. Deserialization failures use `ConfigInvalid` with a `parse:` prefix. JSONC syntax errors use `jsonc:` and a missing JSONC value gives `jsonc empty`.
 

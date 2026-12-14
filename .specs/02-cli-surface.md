@@ -39,6 +39,8 @@ Termination help distinguishes a managed name lookup from direct ID termination 
 
 ### `kleya launch`
 
+`launch --connect` uses the same source resolution and confirmations as connect. Before provisioning, validate the merged selection, the syntax of any active external override and the presence of a binding or documented default for each active preset without an override. Installed tools and live identities are checked only during attachment. A later authorization failure leaves the launched instance running and the printed instance handle available for recovery. A dry run or a launch without attachment never consults a session provider.
+
 Launch accepts the same credential flags only with `--connect`. Explicit credential flags with dry-run or without attachment fail before provisioning. Configured presets have no effect on non-attaching launches. Launch has no print flag.
 
 Launch accepts forwarding flags only with `--connect` and without dry-run. Reject other explicit combinations before provisioning. Configured forwards apply only to attachment. Print remains specific to connect.
@@ -83,6 +85,8 @@ kleya list [--json]
 Lists instances tagged `kleya:managed=true` in the active region. Tab-separated columns by default: `id`, `name`, `state`, `public_dns`. `--json` emits a versioned object as described below.
 
 ### `kleya connect`
+
+Help points to `[ssh.credential_sources]` for source selection and explains the optional external override. For example, `kleya connect box --creds aws,github --print` previews the two names and delivery mode without revealing source selectors, identities or store entries. Interactive confirmation identifies the destination, preset, provider and intended public identity on stderr.
 
 Repeatable `--creds` and `--no-creds` accept comma-separated preset names. A name in both lists, an empty element or an unknown name fails with ConfigInvalid before remote work. Repetition within one list is idempotent. Explicit choices override configuration.
 With `--print`, stdout remains one shell-quoted SSH command. A separate stderr summary names the selected presets and delivery policy only. Preview performs ordinary instance and key resolution without credential lookup, forwarding, staging, cleanup or session execution.

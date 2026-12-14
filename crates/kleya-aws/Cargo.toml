@@ -15,6 +15,9 @@ kleya-core = { path = "../kleya-core" }
 aws-config = { version = "1", features = ["credentials-login"] }
 aws-sdk-ec2 = "1"
 aws-sdk-ssm = "1"
+aws-sdk-sts = "1"
+aws-types = "1"
+aws-runtime = { version = "1", default-features = false }
 aws-credential-types = "1"
 aws-smithy-types = "1"
 aws-smithy-runtime-api = "1"

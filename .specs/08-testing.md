@@ -41,10 +41,12 @@ See [design acceptance](design-guidelines.md#design-definition-of-done) for tran
 
 The separate job starts Floci and selects ignored tests with `--run-ignored all`.
 It sets the emulator endpoint and test credentials. The workflow marks the job
-`continue-on-error` because of launch-template support limitations.
+`continue-on-error` to keep emulator checks advisory.
 A successful overall workflow does not prove these tests passed.
 
 ## Regression coverage
+
+Exercise bindings and duplicate keys in all four formats. The [provider fixtures](../crates/kleya-cli/src/session/fixtures.rs) isolate local tools and check mixed issuance, wrong identities, malformed or expired grants, profile isolation, Git approvals and issuer signatures. Both dispatch paths carry all nine source choices to the consent boundary. The [store tests](../crates/kleya-cli/src/session/stores.rs) cover lookup errors, duplicate entries, cancellation and bridge signature rejection. Run the ignored native macOS test only with an unlocked test keychain. Windows CI invokes the [disposable entry test](../tools/windows-session/test.ps1) through WSL, including wrong-user and wrong-preset checks. The Rust suite verifies the detached signature independently.
 
 - [Dispatch fixtures](../crates/kleya-cli/src/dispatch.rs) cover profile precedence and both clients offline, session selection on both attachment routes and invalid explicit options before setup.
 - [Attachment tests](../crates/kleya-cli/src/attachment.rs) cover option merging and ordered transfers that stop on failure. [Session tests](../crates/kleya-cli/src/session.rs) cover refusal, missing capability, replacement, opt-out, invalid grants and cleanup after failed sync.
@@ -64,8 +66,7 @@ A successful overall workflow does not prove these tests passed.
   Set it to `1` and supply `KLEYA_TEST_FLOCI_ENDPOINT` for an existing emulator.
   Otherwise the harness starts a digest-pinned Docker image once per test process.
   [Instance tests](../crates/kleya-aws/tests/floci/instance_lifecycle.rs) check the name
-  and managed listing before termination. Failed key setup, unsupported template creation
-  or failed launch can end that test early. Inspect skip messages before counting a pass.
+  and managed listing before termination. Key setup, template creation and launch must succeed when the emulator is enabled. Both lifecycle tests use the production gzip encoder.
   For an unknown ID the test accepts an error or absence from a subsequent list.
   It does not check disappearance of the launched instance after termination.
 - [Oversized bootstrap input](05-bootstrap-rendering.md) exercises rendering and encoding
@@ -108,6 +109,7 @@ Snapshots are reviewed with `cargo insta review`; never regenerate blindly. A sn
 |---|---|---|
 | `test` | `fmt --check`, `clippy -D warnings`, `nextest run --workspace`, `deny check`, `llvm-cov --fail-under-lines 50` | Yes |
 | `floci` | Wait for Floci health, run `cargo nextest run -p kleya-aws --run-ignored all` against `localhost:4566` | **No** (`continue-on-error: true`) |
+| `windows-session` | Exercise the signed bridge via WSL and publish its archive | Yes |
 | `skill-package` | Package the `using-kleya` skill, verify the `.skill` archive, smoke-test `install-skill.sh` against a fake `$HOME` | Yes |
 
 Workflow files reference version tags. The separate [Actions lockfile](../.github/workflows/actions.lock) records commit IDs for those references. The workflow text alone does not establish lockfile enforcement.

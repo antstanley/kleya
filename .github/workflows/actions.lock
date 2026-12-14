@@ -5,8 +5,10 @@ version: 'v0.0.3'
 workflows:
     '.github/workflows/ci.yml':
         - 'actions/checkout@v7.0.1'
+        - 'actions/upload-artifact@v7.0.2'
         - 'dtolnay/rust-toolchain@v1'
         - 'swatinem/rust-cache@v2.9.3'
+        - 'vampire/setup-wsl@v7.2.0'
     '.github/workflows/release-skill.yml':
         - 'actions/checkout@v7.0.1'
     '.github/workflows/release.yml':
@@ -39,3 +41,8 @@ dependencies:
         commit: 'sha1-d1527c8f67ef9af357290475d4af4b0fab8f12e0'
         owner_id: 580492
         repo_id: 298565987
+    'vampire/setup-wsl@v7.2.0':
+        ref: 'v7.2.0'
+        commit: 'sha1-4c48163d9f981914dd8caa0fc335fe19cca5bff4'
+        owner_id: 325196
+        repo_id: 292721064

@@ -524,7 +524,8 @@
         "term",
         "extra_args",
         "forward",
-        "credentials"
+        "credentials",
+        "credential_sources"
       ],
       "properties": {
         "user": {
@@ -552,6 +553,9 @@
         },
         "credentials": {
           "$ref": "#/$defs/SshCredentialsCfg"
+        },
+        "credential_sources": {
+          "$ref": "#/$defs/SessionSources"
         }
       }
     },
@@ -1498,6 +1502,61 @@
               "pattern": "\\u0000"
             }
           }
+        }
+      }
+    },
+    "SessionSources": {
+      "type": "object",
+      "default": {},
+      "propertyNames": {
+        "enum": [
+          "git",
+          "github",
+          "agent",
+          "aws",
+          "gcp",
+          "azure",
+          "cloudflare"
+        ]
+      },
+      "additionalProperties": {
+        "$ref": "#/$defs/SessionSource"
+      }
+    },
+    "SessionSource": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "provider",
+        "selector",
+        "identity"
+      ],
+      "properties": {
+        "provider": {
+          "enum": [
+            "ssh-agent",
+            "gh",
+            "aws-sso",
+            "credsd",
+            "gcloud",
+            "az",
+            "op",
+            "macos-keychain",
+            "windows-credential-manager"
+          ]
+        },
+        "selector": {
+          "type": "string",
+          "pattern": "\\S",
+          "not": {
+            "pattern": "[\\u0000-\\u001f\\u007f-\\u009f]"
+          }
+        },
+        "identity": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9_.@:/+=-]+$",
+          "minLength": 1,
+          "maxLength": 256
         }
       }
     }

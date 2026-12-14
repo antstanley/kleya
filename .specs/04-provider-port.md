@@ -216,7 +216,7 @@ The CLI dev dependency enables test-support during workspace tests. The isolated
 
 - AWS SDK error metadata exposes `code()` on every error variant we filter on (`InvalidGroup.Duplicate`, `InvalidKeyPair.Duplicate`, `InvalidPermission.Duplicate`). The `aws-sdk-ec2` impl currently satisfies this through `ProvideErrorMetadata`.
 - SSM `GetParameter` for the documented AL2023 public parameters does not require elevated IAM beyond the `ssm:GetParameter` action on the `aws:*` namespace.
-- Floci behaves like real EC2 for the operations the integration tests exercise. The one known divergence (`CreateLaunchTemplate` unsupported by Floci today) is documented in [CONTRIBUTING.md](../CONTRIBUTING.md) and surfaced as `continue-on-error: true` in CI.
+- The pinned Floci image supports launch template creation with valid gzip user data. The [emulator suite](../CONTRIBUTING.md) runs in advisory mode.
 
 **Decisions**
 

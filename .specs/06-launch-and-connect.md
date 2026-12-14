@@ -113,6 +113,8 @@ Dry-run skips these checks and cannot establish whether regeneration is needed.
 
 ## `ConnectService::plan` orchestration
 
+Planning validates static choices without discovering accounts, invoking helpers, prompting for store access or acquiring session grants. On execution, confirm the managed destination and any persistent delivery, then check remote capability. Present each intended identity using public metadata only. When discovery would require secret access, require an explicit identity before proceeding. Obtain every confirmation before clearing prior grants and requesting replacements. Verify each issued identity and expiry before delivering any values. A mismatch, cancellation or partial failure discards the entire new set and prevents sync and attachment. Existing cleanup, post-sync checks and session lifetime rules apply to every provider.
+
 ConnectPlan includes an SshCommand (program and ordered args), instance ID, endpoint, login target, key path and ordered sync paths. Its credential field contains only preset flags and delivery policy. For execution with a preset selected, resolve a managed target, confirm the destination and display the intended source identity without secrets. Reject an unverified identity, unsupported capability or ambiguous source before granting access. The print branch returns before execution.
 After readiness, before any requested directory sync or attachment, reconcile the requested set with any prior Kleya-managed session state. Disablement, including an empty selection, removes stale grants on supported boxes. Abort on cleanup or preparation failure. Report incomplete cleanup without values. Existing shells can retain earlier values. Reattachment does not refresh those shells.
 

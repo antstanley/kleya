@@ -28,9 +28,10 @@ Numbered pages follow the product lifecycle. The architecture and guidelines app
 
 Pending proposals in the [changes directory](changes/)
 
-- [Built-in session credential providers](changes/2026-12-14_builtin_session_providers.md)
+None.
 
 ### Merged
+- [Built-in session credential providers](changes/merged/2026-12-14_builtin_session_providers.md)
 - [Credential forwarding](changes/merged/2026-05-21-credential-forwarding.md)
 - [SSH port forwarding](changes/merged/2026-05-21-ssh-port-forwarding.md)
 - [Separate command results from diagnostics](changes/merged/2026-12-14-cli_output.md)

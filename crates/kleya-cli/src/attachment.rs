@@ -18,7 +18,7 @@ struct Options {
     /// Copy directory contents once via rsync before attachment. Repeatable
     #[arg(long, value_name = "LOCAL:REMOTE")]
     forward_path: Vec<String>,
-    /// Grant comma-separated session presets (git, github, agent, aws, gcp, azure, cloudflare). Requires attachment
+    /// Grant comma-separated session presets (git, github, agent, aws, gcp, azure, cloudflare). Requires attachment. Select via `[ssh.credential_sources]` or override with `KLEYA_SESSION_PROVIDER`
     #[arg(long, value_name = "PRESETS")]
     creds: Vec<String>,
     /// Disable comma-separated session presets for this attachment
@@ -271,6 +271,7 @@ mod tests {
             endpoint: "host".into(),
             instance_id: InstanceId::new("i-deadbeef").unwrap(),
             key_path: "/a b's".into(),
+            credential_sources: std::collections::BTreeMap::new(),
             credentials: kleya_core::credentials::SshCredentialsCfg::default(),
         };
         assert!(sync(&plan, &rsync).await.is_err());

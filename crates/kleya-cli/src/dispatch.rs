@@ -134,6 +134,11 @@ fn apply_attachment(cli: &Cli, config: &mut Arc<ParsedConfig>) -> kleya_core::Re
         Cmd::Connect(a) => a.attachment.apply(config, true)?,
         _ => {}
     }
+    if matches!(&cli.command, Cmd::Launch(a) if a.connect && !a.dry_run)
+        || matches!(&cli.command, Cmd::Connect(a) if !a.print)
+    {
+        crate::session::preflight(&config.ssh)?;
+    }
     Ok(())
 }
 
@@ -705,51 +710,89 @@ mod attachment_tests {
     use kleya_core::test_support::{InMemoryCompute, InMemoryKeyStore};
     #[tokio::test]
     async fn both_routes_honor_session_selection() {
-        let compute = Arc::new(InMemoryCompute::new());
-        let keys = Arc::new(InMemoryKeyStore::new());
-        let mut config = kleya_core::Config::default();
-        config.ssh.credentials.aws = true;
-        let config = Arc::new(config.parse().unwrap());
-        for args in [
-            &[
-                "launch",
-                "--name",
-                "test",
-                "--connect",
-                "--no-wait-bootstrap",
-                "--creds",
-                "github",
-                "--no-creds",
-                "aws",
-            ][..],
-            &["connect", "test", "--creds", "github", "--no-creds", "aws"],
+        use kleya_core::sources::Provider as P;
+        for (provider, preset, selector, identity) in [
+            (
+                P::SshAgent,
+                "git",
+                "current",
+                "SHA256:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+            ),
+            (P::Gh, "github", "github.com", "alice"),
+            (P::Credsd, "aws", "dev", "111122223333/Dev"),
+            (P::AwsSso, "aws", "dev", "111122223333/Dev"),
+            (P::Gcloud, "gcp", "alice@example.com", "alice@example.com"),
+            (
+                P::Az,
+                "azure",
+                "https://dev.vault.azure.net/secrets/name/0123456789abcdef0123456789abcdef",
+                "11111111-1111-4111-8111-111111111111/22222222-2222-4222-8222-222222222222",
+            ),
+            (
+                P::Op,
+                "agent",
+                "aaaaaaaaaaaaaaaaaaaaaaaaaa/bbbbbbbbbbbbbbbbbbbbbbbbbb/cccccccccccccccccccccccccc",
+                "alice",
+            ),
+            (
+                P::MacosKeychain,
+                "cloudflare",
+                "dns",
+                "0123456789abcdef0123456789abcdef",
+            ),
+            (P::WindowsCredentialManager, "agent", "dev", "alice"),
         ] {
-            let cli = Cli::parse_from(std::iter::once("kleya").chain(args.iter().copied()));
-            let mut cfg = config.clone();
-            apply_attachment(&cli, &mut cfg).unwrap();
-            let result = execute(
-                cli,
-                cfg,
-                "eu-west-1".into(),
-                compute.clone(),
-                keys.clone(),
-                tokio_util::sync::CancellationToken::new(),
-                async |_, _, _| Ok(()),
-                async |plan| {
-                    assert_eq!(plan.credentials.names(), ["github"]);
-                    assert!(plan
-                        .command
-                        .shell_quote()
-                        .contains("kleya-session open env-only"));
-                    crate::session::Session::new(plan).prepare(&mut |_| false)?;
-                    Ok(())
+            let compute = Arc::new(InMemoryCompute::new());
+            let keys = Arc::new(InMemoryKeyStore::new());
+            let mut config = kleya_core::Config::default();
+            config.ssh.credential_sources.insert(
+                preset.into(),
+                kleya_core::sources::SessionSource {
+                    provider,
+                    selector: selector.into(),
+                    identity: identity.into(),
                 },
-            )
-            .await;
-            assert!(matches!(result, Err(kleya_core::Error::UserAborted)));
+            );
+            let config = Arc::new(config.parse().unwrap());
+            for args in [
+                &[
+                    "launch",
+                    "--name",
+                    "test",
+                    "--connect",
+                    "--no-wait-bootstrap",
+                    "--creds",
+                    preset,
+                ][..],
+                &["connect", "test", "--creds", preset],
+            ] {
+                let cli = Cli::parse_from(std::iter::once("kleya").chain(args.iter().copied()));
+                let mut cfg = config.clone();
+                apply_attachment(&cli, &mut cfg).unwrap();
+                let result = execute(
+                    cli,
+                    cfg,
+                    "eu-west-1".into(),
+                    compute.clone(),
+                    keys.clone(),
+                    tokio_util::sync::CancellationToken::new(),
+                    async |_, _, _| Ok(()),
+                    async |plan| {
+                        assert_eq!(plan.credentials.names(), [preset]);
+                        assert!(plan
+                            .command
+                            .shell_quote()
+                            .contains("kleya-session open env-only"));
+                        assert_eq!(plan.credential_sources[preset].provider, provider);
+                        crate::session::Session::new(plan).prepare(&mut |_| false)?;
+                        Ok(())
+                    },
+                )
+                .await;
+                assert!(matches!(result, Err(kleya_core::Error::UserAborted)));
+            }
         }
     }
-
     #[test]
     fn explicit_flags_fail_before_setup() {
         for args in [

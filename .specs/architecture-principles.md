@@ -222,7 +222,7 @@ See [terminal design](design-guidelines.md) for output rules and
 
 **Assumptions**
 
-- Unix-only platforms (Linux + macOS). The `execvp` based `connect` path makes this load-bearing; Windows is documented as out of scope.
+- The main CLI requires Linux or macOS for process replacement on connect. Only the Credential Manager helper runs natively on Windows, invoked from Linux under WSL.
 - A current-thread tokio runtime is sufficient. Synchronous setup can delay delivery of the cancellation signal.
 - The four crates fit naturally on the dependency graph above. A future provider crate (`kleya-gcp`, `kleya-hetzner`) follows the same shape as `kleya-aws` — depend on `kleya-core` only, expose one struct that implements `CloudCompute`.
 

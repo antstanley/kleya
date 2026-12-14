@@ -170,7 +170,42 @@ kleya launch --template session-ready --connect --creds github
 
 All seven presets default off. Repeat either flag or use commas. Preview prints only the SSH command on stdout and reports selected presets and delivery on stderr. Git previews omit SSH agent forwarding. Kleya adds `-A` at execution only after approval and agent verification. Explicit launch options require `--connect` without dry-run. Grants require a managed target, no raw SSH options and interactive approval of the box and each source identity. Kleya uses the instance key without local SSH configuration for session setup and credential-bearing SSH. Provisioning profiles never select remote credentials.
 
-Set `KLEYA_SESSION_PROVIDER` to the absolute path of a trusted local executable that implements the [session provider contract](.specs/11-credentials-and-sso.md#session-provider-contract). It must verify one explicitly selected identity per preset and issue short-lived authorization. Kleya does not scan credential directories or keychains. Use an isolated single-key SSH agent for Git. Agent forwarding lets that destination request signatures during attachment.
+### Choose session providers
+
+Bind each preset to a local source in your Kleya configuration. These names are public and visible in `config show`. Keep all secrets out of the file. Binding a source never turns on a preset.
+
+```toml
+[ssh.credential_sources]
+aws = { provider = "credsd", selector = "dev-readonly", identity = "111122223333/Developer" }
+github = { provider = "gh", selector = "github.com", identity = "alice" }
+gcp = { provider = "gcloud", selector = "alice@example.com", identity = "alice@example.com" }
+agent = { provider = "macos-keychain", selector = "dev-assistant", identity = "alice" }
+```
+
+Preview with `kleya connect box --creds github,aws --print`. Remove `--print` to confirm the destination and identities in a terminal. Use `--no-creds aws` to disable an inherited grant. For migration, an existing absolute `KLEYA_SESSION_PROVIDER` still overrides all bindings using the [external protocol](.specs/11-credentials-and-sso.md#session-provider-contract). Unset it when ready to switch. A rejected source stops attachment. There is no automatic fallback.
+
+- **Git** uses `ssh-agent` with selector `current`. Load a single key. Confirm its SHA256 fingerprint and choose the exact author and committer fields from global Git settings. This is the Git default. Agent forwarding lets the destination request signatures during the attachment.
+- **GitHub** uses a recent `gh` with `auth token --no-refresh --user` and curl. Without a binding, github.com needs one account in the GitHub CLI account index. Use a keyring-backed account. An inline token in the github.com index requires an explicit binding. The API must confirm the login and return a token expiration header. Ordinary non-expiring tokens fail.
+- **AWS** uses either `aws-sso` with a named IAM Identity Center profile and an existing login, or `credsd` with a named daemon entry. Follow the [AWS installation guide](https://docs.aws.amazon.com/cli/latest/userguide/getting-started-credsd-install.html) for Linux or Apple Silicon macOS. Native AWS CLI integration is in developer preview. Kleya uses the [credential-process interface](https://docs.aws.amazon.com/cli/latest/userguide/getting-started-credsd-credential-process.html) of the installed `creds` client. Confirm the exact account and assumed role name returned by STS, including any Identity Center role prefix and suffix. The verification endpoint is commercial AWS us-east-1. Provisioning profiles remain independent.
+- **Google Cloud** uses `gcloud` and curl. Bind the same signed-in email for selector and identity. Google token introspection must confirm a verified email and expiry.
+- **Azure** uses `az` with a versioned Azure Key Vault secret URI. Use the active cloud's vault suffix, the 32-hex-digit secret version and the expected `tenant-id/client-id` (two hyphenated GUIDs). Store a dedicated signed grant as described below.
+
+#### Dedicated session items
+
+For any preset except Git, bind `op` to `account-id/vault-id/item-id` (three 26-character IDs) with a dedicated field labelled `kleya-<preset>`. Use an existing [manual 1Password CLI session](https://developer.1password.com/docs/cli/sign-in-manually/) with `OP_SESSION` or `OP_SESSION_<account-id>`. Among built-in provider tools, only `op` receives those variables. Alternatively, select a single label (1–128 ASCII letters, digits, dots, underscores or hyphens, starting with a letter or digit) with one of these providers.
+
+- `macos-keychain` reads a generic password with service `dev.kleya.session.<preset>` and account equal to the label.
+- `windows-credential-manager` reads a generic credential under `Kleya/session/<preset>/<label>` via the [signed WSL bridge](tools/windows-session/README.md).
+
+These stores and Azure Key Vault take an isolated UTF-8 JSON [SessionGrant](.specs/11-credentials-and-sso.md#session-provider-contract). Require your trusted issuer to sign only short-lived, non-refreshable grants after verifying the exact principal, expiry and permissions. Use the 32-hex-digit token ID for Cloudflare and a scoped token. For agent access the issuer must authorize exactly one supported variable for the subject.
+
+Pin the issuer's raw 32-byte Ed25519 public key as base64 in `~/.config/kleya/session/<preset>.pub` independently of the item. Install the issuer's detached base64 signature in `<preset>.sig` alongside it for each rotation. The signed bytes are compact UTF-8 JSON without a final newline, in the following order, with value keys sorted lexicographically and no ASCII escaping of Unicode. Keep the signing key at the issuer. Never sign a made-up expiry for a permanent token.
+
+```json
+["kleya-session-v1","agent","macos-keychain","dev-assistant",{"identity":"alice","verified":true,"expires":1893456000,"values":{"OPENAI_API_KEY":"synthetic-example"}}]
+```
+
+Only the final object goes in the item. A missing signature, changed item or unknown expiry prevents delivery. Tools are resolved through trusted local PATH entries. Keep the CLI config and issuer pins private to the local user.
 
 The embedded helper checks SSH environment support and runs as the login user. The default sends values in the SSH session environment without a credential file. To retain values, explicitly choose `delivery = "env-file"` and confirm persistence on each attachment. The helper stores `~/.kleya-session/environment.json` with mode 0600. Turning off all presets clears saved grants on the next attachment. A replacement clears the old file after all confirmations, even if the provider then fails to issue new grants. Cleanup failure stops attachment. Existing processes may retain old values. Reattaching to tmux leaves existing shells unchanged. Start a new session or use `--no-tmux` for fresh values. Authorization may expire during use. Termination does not verify erasure or revoke external grants.
 

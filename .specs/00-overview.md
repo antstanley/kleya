@@ -31,7 +31,7 @@ Operators who drive agentic coding sessions on disposable cloud boxes need a rep
 
 ## Non-goals
 
-- Windows support. `kleya` calls `execvp` and Unix mode bits; Windows is documented as out of scope.
+- Native Windows execution of the main CLI remains outside scope. The Linux CLI under WSL can use a separately packaged Windows Credential Manager helper.
 - Multi-region orchestration in a single command — one region per invocation.
 - Spot interruption recovery / re-launch.
 - Non-AWS provider implementations.
@@ -99,7 +99,7 @@ Operators who drive agentic coding sessions on disposable cloud boxes need a rep
 | Area | Implementation | Notes |
 |---|---|---|
 | Cloud provider | AWS EC2 via `aws-sdk-ec2` + `aws-sdk-ssm` | `CloudCompute` port is provider-neutral; no other adapter exists in this branch |
-| Platforms | Unix (Linux + macOS), x86_64 + aarch64 | `execvp`-based connect; Windows out of scope |
+| Platforms | Unix CLI on Linux and macOS, x86_64 and aarch64 | Windows support is confined to the native credential helper invoked through WSL interoperability. SSH and process replacement stay on Unix. |
 | Configuration | TOML / YAML / JSON / JSONC | Same `Config` struct via serde; validated identically across formats |
 | Bootstrap | Embedded `setup_devbox.sh.j2` rendered via `minijinja` | Ghostty terminfo installed server-side via `tic` |
 | Key storage | `FsKeyStore` at `~/.config/kleya/keys` (0700; pem 0600) | Ed25519, OpenSSH format, EC2-style MD5-of-DER-SPKI fingerprints |
