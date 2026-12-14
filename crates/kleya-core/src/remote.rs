@@ -152,6 +152,14 @@ impl RemoteMachine {
                 .strip_prefix(".config/")
                 .ok_or_else(|| invalid("files must be below .config/"))?;
             relative(suffix)?;
+            if Path::new(path)
+                .ancestors()
+                .skip(1)
+                .filter_map(Path::to_str)
+                .any(|parent| machine.files.contains_key(parent))
+            {
+                return Err(invalid("a machine file cannot also be a directory"));
+            }
             if suffix.split('/').any(|s| s.is_empty() || s == ".")
                 || Path::new(suffix).starts_with("kleya")
                 || contents.contains('\0')
@@ -203,6 +211,40 @@ impl RemoteJob {
     }
 }
 
+/// Selected trust ceremony. Never change methods on network failure.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Enrollment {
+    /// Challenge-response using a workload-bound envelope.
+    Secret,
+    /// Operator supplies an independent fingerprint.
+    Fingerprint,
+}
+
+/// Public context authenticated by an enrollment adapter.
+pub struct Delivery<'a> {
+    /// Provider resource ID, verified independently at each end.
+    pub instance: &'a str,
+    /// Public launch correlation token.
+    pub nonce: &'a str,
+    /// Controller endpoint.
+    pub controller: &'a str,
+    /// Box endpoint.
+    pub service: &'a str,
+}
+
+/// A provider may expose only one direction on a given host.
+#[async_trait::async_trait]
+pub trait EnrollmentProvider: Send + Sync {
+    /// Encrypt for a single workload.
+    async fn seal(&self, context: &Delivery<'_>, secret: &[u8; 32]) -> Result<Vec<u8>>;
+    /// Recover the secret using the box's workload identity.
+    async fn open(
+        &self,
+        context: &Delivery<'_>,
+        envelope: &[u8],
+    ) -> Result<zeroize::Zeroizing<[u8; 32]>>;
+}
 #[cfg(test)]
 mod tests {
     use super::*;

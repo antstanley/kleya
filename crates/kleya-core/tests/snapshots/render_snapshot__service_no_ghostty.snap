@@ -1,0 +1,115 @@
+---
+source: crates/kleya-core/tests/render_snapshot.rs
+expression: out
+---
+#!/usr/bin/env bash
+set -euo pipefail
+# The launch firewall has no ingress, including during early cloud-init.
+install -d -m 0755 /usr/local/libexec
+cat >/usr/local/libexec/kleya-check-ssh <<'CHECK'
+#!/usr/bin/env bash
+set -euo pipefail
+for unit in ssh.service ssh.socket sshd.service sshd.socket sshd@.service ssh@.service; do
+    case "$(systemctl show -p LoadState --value "$unit")" in
+        masked|not-found) ;;
+        *) exit 1 ;;
+    esac
+done
+listeners=$(ss -H -ltn 'sport = :22')
+test -z "$listeners"
+CHECK
+chmod 0755 /usr/local/libexec/kleya-check-ssh
+for unit in ssh.socket sshd.socket ssh.service sshd.service sshd@.service ssh@.service; do
+    if systemctl is-active --quiet "$unit"; then systemctl stop "$unit"; fi
+    if systemctl is-enabled --quiet "$unit"; then systemctl disable "$unit"; fi
+    systemctl mask "$unit"
+done
+/usr/local/libexec/kleya-check-ssh
+
+#!/usr/bin/env bash
+set -euxo pipefail
+
+sudo dnf update -y
+sudo dnf install -y git zsh util-linux-user rsync tmux
+
+# Cloud-init runs as root and can omit HOME. Install user tools for the AL2023 login.
+sudo -H -u ec2-user /bin/bash <<'KLEYA_USER_SETUP'
+set -exo pipefail
+cd "$HOME"
+
+# zsh + oh-my-zsh
+sudo chsh -s "$(which zsh)" "$(whoami)"
+sh -c "$(curl -fsSL https://raw.githubusercontent.com/ohmyzsh/ohmyzsh/master/tools/install.sh)" "" --unattended
+git clone https://github.com/zsh-users/zsh-syntax-highlighting.git ${ZSH_CUSTOM:-~/.oh-my-zsh/custom}/plugins/zsh-syntax-highlighting
+git clone https://github.com/zsh-users/zsh-autosuggestions   ${ZSH_CUSTOM:-~/.oh-my-zsh/custom}/plugins/zsh-autosuggestions
+sed -i 's/(git)/(git zsh-autosuggestions zsh-syntax-highlighting)/g' ~/.zshrc
+
+sudo dnf config-manager --add-repo https://cli.github.com/packages/rpm/gh-cli.repo
+sudo dnf install -y gh
+
+curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y
+echo 'export PATH="$PATH:$HOME/.cargo/bin"' >> ~/.zshrc
+
+curl -o- https://raw.githubusercontent.com/nvm-sh/nvm/v0.41.0/install.sh | bash
+export NVM_DIR="$HOME/.nvm"
+[ -s "$NVM_DIR/nvm.sh" ] && \. "$NVM_DIR/nvm.sh"
+nvm install 24
+
+curl -L --proto '=https' --tlsv1.2 -sSf https://raw.githubusercontent.com/cargo-bins/cargo-binstall/main/install-from-binstall-release.sh | bash
+"$HOME/.cargo/bin/cargo" binstall -y --disable-telemetry --strategies crate-meta-data jj-cli
+
+sudo dnf install -y python3.12 python3.12-pip
+echo 'alias python=python3.12' >> ~/.zshrc
+echo 'alias pip=pip3.12' >> ~/.zshrc
+curl -LsSf https://astral.sh/uv/install.sh | sh
+
+
+
+curl -fsSL https://claude.ai/install.sh | bash
+echo 'export PATH="$HOME/.local/bin:$PATH"' >> ~/.zshrc
+
+KLEYA_USER_SETUP
+
+
+
+
+set +x
+set -euo pipefail
+/usr/local/libexec/kleya-check-ssh
+case "$(uname -m)" in
+    aarch64) artifact='https://example.org/kleya/v1/linux'; checksum='aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa' ;;
+    x86_64) artifact='https://example.org/kleya/v1/linux'; checksum='aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa' ;;
+    *) echo 'unsupported Kleya service architecture' >&2; exit 1 ;;
+esac
+test -n "$checksum"
+work=$(mktemp -d)
+trap 'rm -rf -- "$work"' EXIT
+curl --proto '=https' --proto-redir '=https' -fsSL --max-time 180 "$artifact" -o "$work/kleya"
+printf '%s  %s\n' "$checksum" "$work/kleya" | sha256sum -c -
+install -m 0755 "$work/kleya" /usr/local/bin/kleya
+install -d -m 0700 -o ec2-user -g ec2-user /var/lib/kleya
+cat >/etc/kleya-service.json <<'CONFIG'
+{"controller":"1111111111111111111111111111111111111111111111111111111111111111","nonce":"2222222222222222222222222222222222222222222222222222222222222222","enrollment":"fingerprint","delivery_key":null}
+CONFIG
+cat >/etc/systemd/system/kleya.service <<'UNIT'
+[Unit]
+Description=Kleya remote development service
+After=network-online.target cloud-final.service
+Wants=network-online.target
+
+[Service]
+User=ec2-user
+WorkingDirectory=/home/ec2-user
+UMask=0077
+ExecStartPre=+/usr/local/libexec/kleya-check-ssh
+ExecStart=/usr/local/bin/kleya service
+Restart=on-failure
+RestartSec=5s
+TimeoutStopSec=10s
+
+[Install]
+WantedBy=multi-user.target
+UNIT
+systemctl daemon-reload
+systemctl enable kleya.service
+systemctl start --no-block kleya.service

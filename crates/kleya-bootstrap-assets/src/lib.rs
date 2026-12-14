@@ -17,3 +17,6 @@ mod tests {
         assert_ne!(GHOSTTY_TERMINFO, "");
     }
 }
+
+pub const SERVICE_GUARD: &str = include_str!("../assets/service.sh");
+pub const SERVICE_INSTALL: &str = include_str!("../assets/install_service.sh");
