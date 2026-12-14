@@ -109,6 +109,8 @@ Scope SSH help, wait precedence, attachment options, print and key resolution to
 
 ```text
 kleya service [fingerprint]
+kleya daemon status
+kleya daemon stop
 kleya launch [--service | --ssh] [--name NAME] [--instance-type TYPE] [--market spot|on-demand]
              [--dry-run] [--wait-bootstrap] [--no-wait-bootstrap] [--enrollment secret|fingerprint] [--machine FILE] [--remote-job FILE] [--connect]
 kleya connect HANDLE [--instance-id ID]
@@ -122,6 +124,8 @@ kleya remote revoke HANDLE
 ```
 
 > On Linux `kleya service` runs the installed unit's service. `kleya service fingerprint` prints the existing service key fingerprint without starting another endpoint or generating keys.
+>
+> `kleya daemon status` and `kleya daemon stop` inspect and stop the local connection daemon. They load no operator configuration and need no provider credentials. Status prints `stopped`, `running connections=N` or `running busy`. Stop prints `stopped` or fails while an invocation is active.
 >
 > Service mode is the default. Only `launch --ssh` opts into SSH. Explicit `--template`, configured `bootstrap.user_data_path`, `--regenerate-key` and explicit SSH-only flags conflict with service mode. Reject them before provisioning and explain how to explicitly select legacy mode. Ignore configured template entries, SSH attachment preferences and `bootstrap.enable_credential_forwarding` in service mode after normal config validation. Reject explicit credential, forwarding, tmux and `--print` options for service targets before invoking any SSH helper. Never infer SSH launch mode from a template, config file or environment variable. Never switch transports on connection failure. Machine and job options conflict with `--ssh`.
 
