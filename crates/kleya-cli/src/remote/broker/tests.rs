@@ -226,6 +226,53 @@ async fn serve_waits_for_a_closing_daemon() -> Result<()> {
 }
 
 #[tokio::test]
+async fn a_silent_dial_does_not_delay_the_next() -> Result<()> {
+    let (listener, silent, address) = endpoints().await?;
+    let service = Endpoint::bind(presets::Minimal)
+        .await
+        .map_err(channel_error)?;
+    let record = binding(listener.id());
+    // Queued first, this one completes the handshake and never greets.
+    let quiet = async {
+        let c = silent
+            .connect(address.clone(), wire::ALPN)
+            .await
+            .map_err(channel_error)?;
+        c.closed().await;
+        Ok::<_, kleya_core::Error>(())
+    };
+    let peer = async {
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        let c = service
+            .connect(address.clone(), wire::ALPN)
+            .await
+            .map_err(channel_error)?;
+        let mut ch = Control::open(&c).await?;
+        ch.send(&Frame::Hello {
+            instance: record.instance.clone(),
+            nonce: record.nonce.clone(),
+        })
+        .await?;
+        c.closed().await;
+        Ok::<_, kleya_core::Error>(())
+    };
+    let local = async {
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        let session = timeout(HELLO / 2, incoming(&listener, &record))
+            .await
+            .map_err(channel_error)??;
+        assert!(session.conn.remote_id() == service.id());
+        Ok::<_, kleya_core::Error>(())
+    };
+    tokio::select! {
+        biased;
+        result=local=>result,
+        result=quiet=>result,
+        result=peer=>result,
+    }
+}
+
+#[tokio::test]
 async fn reuse_requires_a_responsive_peer() -> Result<()> {
     let (listener, service, address) = endpoints().await?;
     let peer = async {

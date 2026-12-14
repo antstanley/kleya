@@ -10,7 +10,10 @@ use super::{
     wire::{self, channel_error, protocol, ClientControl, Control, Frame},
 };
 use crate::clap_args::DaemonCommand;
-use iroh::{endpoint::Connection, Endpoint, EndpointId};
+use iroh::{
+    endpoint::{Connection, Incoming},
+    Endpoint, EndpointId,
+};
 use kleya_core::{model::instance::InstanceId, Result};
 use std::{
     fs, io,
@@ -338,29 +341,42 @@ impl Drop for Session {
     }
 }
 
+const GREETING: usize = 64;
+
+async fn hello(incoming: Incoming, b: Binding) -> Result<Session> {
+    let conn = incoming.await.map_err(channel_error)?;
+    if b.service.is_some_and(|peer| peer != conn.remote_id()) {
+        return Err(protocol());
+    }
+    let mut control = Control::accept(&conn).await?;
+    match control.receive().await? {
+        Frame::Hello { instance, nonce } if instance == b.instance && nonce == b.nonce => {
+            Ok(Session {
+                conn,
+                control,
+                target: b,
+                heartbeat: None,
+            })
+        }
+        _ => Err(protocol()),
+    }
+}
+
+// Dials queue while nothing accepts. A service that gave up on one can leave
+// an entry that never answers, so no entry may hold up the ones behind it.
 async fn incoming(endpoint: &Endpoint, b: &Binding) -> Result<Session> {
+    let mut greeting = JoinSet::new();
     loop {
-        let incoming = endpoint.accept().await.ok_or_else(protocol)?;
-        let hello = async {
-            let conn = incoming.await.map_err(channel_error)?;
-            if b.service.is_some_and(|peer| peer != conn.remote_id()) {
-                return Err(protocol());
+        tokio::select! {
+            next=endpoint.accept(), if greeting.len() < GREETING => {
+                let incoming = next.ok_or_else(protocol)?;
+                greeting.spawn(timeout(HELLO, hello(incoming, b.clone())));
             }
-            let mut control = Control::accept(&conn).await?;
-            match control.receive().await? {
-                Frame::Hello { instance, nonce } if instance == b.instance && nonce == b.nonce => {
-                    Ok(Session {
-                        conn,
-                        control,
-                        target: b.clone(),
-                        heartbeat: None,
-                    })
+            Some(done)=greeting.join_next() => {
+                if let Ok(Ok(Ok(session))) = done {
+                    return Ok(session);
                 }
-                _ => Err(protocol()),
             }
-        };
-        if let Ok(Ok(session)) = timeout(HELLO, hello).await {
-            return Ok(session);
         }
     }
 }
