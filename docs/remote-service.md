@@ -2,6 +2,8 @@
 
 Kleya runs as `ec2-user` on Amazon Linux 2023. Each box initiates an iroh connection to the controller when you run a command. The local CLI can exit between commands. You need outbound access to the toolchain, the pinned service artifact, iroh discovery and relays. Discovery and relays can see connection metadata. The controller permits one invocation at a time.
 
+When the CLI is offline, the service waits 1–2 seconds, then 2–3 seconds, then 4–5 seconds between attempts. A successful session resets the delay. Each dial can take up to six seconds. The five-second limit applies to the sleep alone. Idle boxes check discovery more often so a returning CLI spends less time waiting for the next dial.
+
 The service manages processes directly. Everything you run shares the development user's files, network, sudo and instance-role access. Use only trusted jobs, tools and configuration. Keep secrets out of documents and command lines.
 
 ## Prepare a release

@@ -99,13 +99,23 @@ fn bind_service(
     Ok(binding)
 }
 
+// Leave room for jitter even at the ceiling so idle boxes stay staggered.
+const MAX_RETRY: Duration = Duration::from_secs(5);
+const JITTER: Duration = Duration::from_secs(1);
+
+fn retry_delay(base: &mut Duration, random: u8) -> Duration {
+    let wait = *base + JITTER * u32::from(random) / u32::from(u8::MAX);
+    *base = (*base * 2).min(MAX_RETRY - JITTER);
+    wait
+}
+
 async fn serve(
     endpoint: &Endpoint,
     b: &mut Binding,
     path: &Path,
     machine: &MachineStore<'_>,
 ) -> Result<()> {
-    let mut delay = 1u64;
+    let mut delay = Duration::from_secs(1);
     while b.state != State::Revoked {
         // A dial that began while the controller was offline keeps trying stale
         // paths until the transport gives up. Bound it so a returning
@@ -116,7 +126,7 @@ async fn serve(
                 tokio::time::timeout(Duration::from_secs(90), authenticate(endpoint, &c, b, path))
                     .await;
             if let Ok(Ok(mut channel)) = paired {
-                delay = 1;
+                delay = Duration::from_secs(1);
                 tokio::select! {
                 _=wire::heartbeat(&c,false)=>(),
                 _=session(&c,&mut channel,b,path,machine)=>(),
@@ -127,9 +137,7 @@ async fn serve(
         if b.state == State::Revoked {
             break;
         }
-        let jitter = u64::from(trust::random()?[0]) * 4;
-        tokio::time::sleep(Duration::from_millis((delay * 1000 + jitter).min(30_000))).await;
-        delay = (delay * 2).min(30);
+        tokio::time::sleep(retry_delay(&mut delay, trust::random()?[0])).await;
     }
     Ok(())
 }
@@ -380,6 +388,23 @@ async fn apply(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn idle_retries_keep_jitter_and_never_exceed_five_seconds() {
+        for random in 0..=u8::MAX {
+            let mut base = Duration::from_secs(1);
+            for seconds in [1, 2, 4, 4, 4] {
+                let wait = retry_delay(&mut base, random);
+                let lower = Duration::from_secs(seconds);
+                assert!((lower..=lower + Duration::from_secs(1)).contains(&wait));
+                if random == 0 {
+                    assert_eq!(wait, lower);
+                } else if random == u8::MAX {
+                    assert_eq!(wait, lower + Duration::from_secs(1));
+                }
+            }
+        }
+    }
 
     #[test]
     fn restart_checks_workload_and_local_pin() -> Result<()> {
