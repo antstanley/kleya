@@ -264,3 +264,14 @@ async fn reuse_requires_a_responsive_peer() -> Result<()> {
     .map_err(channel_error)??;
     Ok(())
 }
+
+#[test]
+fn socket_paths_respect_the_platform_limit() {
+    let root = |len: usize| PathBuf::from(format!("/{}", "a".repeat(len - 1)));
+    // The longer socket name, its separator and the terminating NUL.
+    let longest = SUN_PATH - SOCKET.len() - 2;
+    assert!(reachable(&root(longest - 1)));
+    assert!(reachable(&root(longest)));
+    assert!(!reachable(&root(longest + 1)));
+    assert!(reachable(Path::new("/home/user/.config/kleya/remote")));
+}

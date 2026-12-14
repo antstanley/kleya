@@ -296,7 +296,16 @@ impl<'a> Operator<'a> {
             fingerprint: manual,
             provider: provider.as_ref().map(|p| p as &dyn EnrollmentProvider),
         };
-        if std::env::var_os("KLEYA_NO_DAEMON").is_some_and(|v| v == "1") {
+        let root = &self.registry.root;
+        let mut direct = std::env::var_os("KLEYA_NO_DAEMON").is_some_and(|v| v == "1");
+        if !direct && !super::broker::reachable(root) {
+            eprintln!(
+                "warning: {} is too long for a Unix socket, connecting without the local daemon",
+                root.display()
+            );
+            direct = true;
+        }
+        if direct {
             let _owner = trust::lock(&self.registry.root.join("daemon"))?;
             let endpoint = wire::endpoint(key, true).await?;
             let result = tokio::select! {

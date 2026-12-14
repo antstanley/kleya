@@ -8,6 +8,8 @@ The first command that needs a service connection starts a per-user daemon. Subs
 
 Run `kleya daemon status` to see the number of idle connections or whether a command is active. Run `kleya daemon stop` to close idle connections. Stop refuses to interrupt active work. Neither command needs AWS credentials. The daemon holds up to 16 idle connections and exits after 15 minutes without a service request. To run with a temporary endpoint, stop the daemon first and set `KLEYA_NO_DAEMON=1` for that invocation.
 
+Unix socket paths are limited to 103 bytes on macOS and 107 on Linux. When `~/.config/kleya/remote/controller.sock` would be longer, each command prints a warning and connects with a temporary endpoint instead. `kleya daemon status` and `kleya daemon stop` then print `disabled` with the reason.
+
 Auto-start passes only `HOME` from the CLI environment. The daemon closes every other file descriptor it inherited before it opens its own. The daemon uses your controller key and owner-only Unix sockets under `~/.config/kleya/remote`. Enrollment, AWS credentials and terminal handling stay in the foreground CLI. Losing the CLI during attached work closes that session. Kleya never retries an interrupted command automatically.
 
 When the controller is offline, the service waits 1–2 seconds, then 2–3 seconds, then 4–5 seconds between attempts. A successful session resets the delay. Each dial can take up to six seconds. The five-second limit applies to the sleep alone. Idle boxes check discovery more often so a returning controller spends less time waiting for the next dial.

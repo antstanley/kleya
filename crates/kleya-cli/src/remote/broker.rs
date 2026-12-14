@@ -37,6 +37,8 @@ const HELLO: Duration = Duration::from_secs(10);
 const HANDOVER: Duration = Duration::from_secs(5);
 const PROBE: Duration = Duration::from_secs(3);
 const FD_SCAN: i32 = 4096;
+// A socket address holds the path and its terminating NUL.
+const SUN_PATH: usize = if cfg!(target_os = "linux") { 108 } else { 104 };
 const MAGIC: &[u8] = b"kleya/local/1";
 const USE: u8 = 1;
 const STATUS: u8 = 2;
@@ -44,6 +46,13 @@ const STOP: u8 = 3;
 
 fn unavailable() -> kleya_core::Error {
     failure("local daemon unavailable or incompatible, run kleya daemon stop and retry")
+}
+
+/// Whether both daemon sockets under this state directory can be bound.
+pub(super) fn reachable(root: &Path) -> bool {
+    [SOCKET, DATA]
+        .iter()
+        .all(|name| root.join(name).as_os_str().len() < SUN_PATH)
 }
 
 struct Socket {
@@ -175,6 +184,16 @@ async fn request(s: &mut UnixStream, op: u8) -> Result<()> {
 
 pub async fn manage(action: DaemonCommand, cancel: CancellationToken) -> Result<i32> {
     let root = Registry::root()?;
+    if !reachable(&root) {
+        if matches!(action, DaemonCommand::Serve) {
+            return Err(failure("state directory is too long for a Unix socket"));
+        }
+        println!(
+            "disabled: {} is too long for a Unix socket, commands connect directly",
+            root.display()
+        );
+        return Ok(0);
+    }
     if matches!(action, DaemonCommand::Serve) {
         storage::private_dir(&root)?;
         let _owner = claim(&root.join("daemon")).await?;

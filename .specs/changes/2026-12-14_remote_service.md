@@ -61,11 +61,11 @@ Qualify the process replacement bullet and append the service lifecycle.
 
 > The Linux executable enters `kleya service` without loading operator configuration or provisioning clients. Only the selected enrollment adapter may initialize a workload client for protected delivery. A systemd unit starts it after cloud-final and network readiness, enables it across boots and restarts it on failure. Core owns validation and operation ordering. The CLI owns iroh, process supervision and terminal handling. Run as the development user with no added privileges. Jobs share that user's files, permissions, network access and trust boundary, including any existing sudo or instance-role access. There is no OCI runtime or sandbox.
 >
-> The CLI starts a per-user daemon on demand to own the durable iroh endpoint. Only one invocation may use the controller at a time. A second invocation reports busy. With `KLEYA_NO_DAEMON=1`, a single invocation can own the endpoint when the daemon is stopped. The remote service waits and retries while the controller is offline.
+> The CLI starts a per-user daemon on demand to own the durable iroh endpoint. Only one invocation may use the controller at a time. A second invocation reports busy. With `KLEYA_NO_DAEMON=1`, a single invocation can own the endpoint when the daemon is stopped. When the state directory is too long for the platform's Unix socket address, warn once on stderr and use that same direct mode. The remote service waits and retries while the controller is offline.
 >
 > The daemon accepts same-user clients over private Unix sockets, without inheriting operator credentials. At startup it closes every inherited descriptor above standard error before opening its own. The CLI verifies provider context and retains responsibility for enrollment and foreground I/O. Reuse requires the current paired record and matching endpoint IDs, scope, instance and launch nonce. Before reuse the daemon repeats `Park` and waits up to three seconds for `Parked`. It closes a silent session and waits for a new dial. After completed work the daemon requests `Park` and caches only sessions acknowledging `Parked`. Reset readiness and the per-invocation operation limit while retaining replay protection. Drop interrupted sessions without retrying work.
 >
-> Keep at most 16 idle sessions and exit after 15 minutes of inactivity. `kleya daemon status` reports stopped, running with a connection count, or busy. `kleya daemon stop` closes idle sessions and refuses during an active invocation.
+> Keep at most 16 idle sessions and exit after 15 minutes of inactivity. `kleya daemon status` reports stopped, running with a connection count, busy, or disabled by an overlong socket path. `kleya daemon stop` closes idle sessions and refuses during an active invocation.
 
 ### `.specs/architecture-principles.md` → Assumptions and open questions (Modify)
 
@@ -125,7 +125,7 @@ kleya remote revoke HANDLE
 
 > On Linux `kleya service` runs the installed unit's service. `kleya service fingerprint` prints the existing service key fingerprint without starting another endpoint or generating keys.
 >
-> `kleya daemon status` and `kleya daemon stop` inspect and stop the local connection daemon. They load no operator configuration and need no provider credentials. Status prints `stopped`, `running connections=N` or `running busy`. Stop prints `stopped` or fails while an invocation is active.
+> `kleya daemon status` and `kleya daemon stop` inspect and stop the local connection daemon. They load no operator configuration and need no provider credentials. Status prints `stopped`, `running connections=N` or `running busy`. Stop prints `stopped` or fails while an invocation is active. Both print `disabled` with the reason when the socket path exceeds the platform limit.
 >
 > Service mode is the default. Only `launch --ssh` opts into SSH. Explicit `--template`, configured `bootstrap.user_data_path`, `--regenerate-key` and explicit SSH-only flags conflict with service mode. Reject them before provisioning and explain how to explicitly select legacy mode. Ignore configured template entries, SSH attachment preferences and `bootstrap.enable_credential_forwarding` in service mode after normal config validation. Reject explicit credential, forwarding, tmux and `--print` options for service targets before invoking any SSH helper. Never infer SSH launch mode from a template, config file or environment variable. Never switch transports on connection failure. Machine and job options conflict with `--ssh`.
 
