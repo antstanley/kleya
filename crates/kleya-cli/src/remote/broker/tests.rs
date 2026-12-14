@@ -203,3 +203,20 @@ async fn bind_replaces_only_stale_sockets() -> Result<()> {
     assert!(!path.exists());
     Ok(())
 }
+
+#[tokio::test(start_paused = true)]
+async fn serve_waits_for_a_closing_daemon() -> Result<()> {
+    let home = tempfile::tempdir()?;
+    let dir = home.path().join("daemon");
+    let held = trust::lock(&dir)?;
+    // A daemon that stays up still refuses a duplicate.
+    assert!(claim(&dir).await.is_err());
+    let release = async move {
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        drop(held);
+    };
+    let (claimed, ()) = tokio::join!(claim(&dir), release);
+    claimed?;
+    assert!(trust::lock(&dir).is_ok());
+    Ok(())
+}

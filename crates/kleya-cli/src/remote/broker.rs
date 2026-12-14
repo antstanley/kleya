@@ -34,6 +34,7 @@ const SOCKET: &str = "controller.sock";
 const DATA: &str = "streams.sock";
 const IDLE: Duration = Duration::from_mins(15);
 const HELLO: Duration = Duration::from_secs(10);
+const HANDOVER: Duration = Duration::from_secs(5);
 const MAGIC: &[u8] = b"kleya/local/1";
 const USE: u8 = 1;
 const STATUS: u8 = 2;
@@ -133,6 +134,19 @@ async fn start(root: &Path) -> Result<UnixStream> {
     Err(unavailable())
 }
 
+// An exiting daemon removes its socket before its endpoint has closed and the
+// lock is released. A successor started in that window waits for the handover.
+async fn claim(dir: &Path) -> Result<fs::File> {
+    let until = Instant::now() + HANDOVER;
+    loop {
+        match trust::lock(dir) {
+            Ok(file) => return Ok(file),
+            Err(e) if Instant::now() >= until => return Err(e),
+            Err(_) => tokio::time::sleep(Duration::from_millis(25)).await,
+        }
+    }
+}
+
 async fn request(s: &mut UnixStream, op: u8) -> Result<()> {
     s.write_all(MAGIC).await?;
     s.write_u8(op).await?;
@@ -143,7 +157,7 @@ pub async fn manage(action: DaemonCommand, cancel: CancellationToken) -> Result<
     let root = Registry::root()?;
     if matches!(action, DaemonCommand::Serve) {
         storage::private_dir(&root)?;
-        let _owner = trust::lock(&root.join("daemon"))?;
+        let _owner = claim(&root.join("daemon")).await?;
         let key = trust::identity(&root, false)?;
         let endpoint = wire::endpoint(key, true).await?;
         let shutdown = async {
