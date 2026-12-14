@@ -1,8 +1,18 @@
 # Remote service setup
 
-Kleya runs as `ec2-user` on Amazon Linux 2023. Each box initiates an iroh connection to the controller when you run a command. The local CLI can exit between commands. You need outbound access to the toolchain, the pinned service artifact, iroh discovery and relays. Discovery and relays can see connection metadata. The controller permits one invocation at a time.
+Kleya runs as `ec2-user` on Amazon Linux 2023. Each box initiates an outbound iroh connection to the controller. You need outbound access to the toolchain, the pinned service artifact, iroh discovery and relays. Discovery and relays can see connection metadata. The controller permits one invocation at a time.
 
-When the CLI is offline, the service waits 1–2 seconds, then 2–3 seconds, then 4–5 seconds between attempts. A successful session resets the delay. Each dial can take up to six seconds. The five-second limit applies to the sleep alone. Idle boxes check discovery more often so a returning CLI spends less time waiting for the next dial.
+## Local connection daemon
+
+The first command that needs a service connection starts a per-user daemon. Subsequent commands can reuse the authenticated connection without waiting for a new dial. The CLI still checks the AWS account, target, trust record and readiness for each work request. A cold start, a sleeping laptop or a disconnected box can still incur a reconnect delay. The daemon checks that a kept connection still answers before reusing it and otherwise waits for the box to dial again. Update the Linux service as well as the CLI for connection reuse.
+
+Run `kleya daemon status` to see the number of idle connections or whether a command is active. Run `kleya daemon stop` to close idle connections. Stop refuses to interrupt active work. Neither command needs AWS credentials. The daemon holds up to 16 idle connections and exits after 15 minutes without a service request. To run with a temporary endpoint, stop the daemon first and set `KLEYA_NO_DAEMON=1` for that invocation.
+
+Unix socket paths are limited to 103 bytes on macOS and 107 on Linux. When `~/.config/kleya/remote/controller.sock` would be longer, each command prints a warning and connects with a temporary endpoint instead. `kleya daemon status` and `kleya daemon stop` then print `disabled` with the reason.
+
+Auto-start passes only `HOME` from the CLI environment. The daemon closes every other file descriptor it inherited before it opens its own. The daemon uses your controller key and owner-only Unix sockets under `~/.config/kleya/remote`. Enrollment, AWS credentials and terminal handling stay in the foreground CLI. Losing the CLI during attached work closes that session. Kleya never retries an interrupted command automatically.
+
+When the controller is offline, the service waits 1–2 seconds, then 2–3 seconds, then 4–5 seconds between attempts. A successful session resets the delay. Each dial can take up to six seconds. The five-second limit applies to the sleep alone. Idle boxes check discovery more often so a returning controller spends less time waiting for the next dial.
 
 The service manages processes directly. Everything you run shares the development user's files, network, sudo and instance-role access. Use only trusted jobs, tools and configuration. Keep secrets out of documents and command lines.
 

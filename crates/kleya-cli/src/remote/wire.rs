@@ -132,13 +132,16 @@ pub enum Frame {
     Resize(Size),
     Cancel,
     Drained,
+    /// Finish a CLI invocation but retain the authenticated transport.
+    Park,
+    Parked,
     Close,
     Closed,
 }
 
-pub struct Control {
-    pub tx: SendStream,
-    pub rx: RecvStream,
+pub struct Control<W = SendStream, R = RecvStream> {
+    pub tx: W,
+    pub rx: R,
 }
 
 impl Control {
@@ -150,6 +153,18 @@ impl Control {
         let (tx, rx) = conn.accept_bi().await.map_err(channel_error)?;
         Ok(Self { tx, rx })
     }
+    pub(super) fn boxed(self) -> ClientControl {
+        Control {
+            tx: Box::new(self.tx),
+            rx: Box::new(self.rx),
+        }
+    }
+}
+
+pub(super) type ClientControl =
+    Control<Box<dyn tokio::io::AsyncWrite + Unpin>, Box<dyn tokio::io::AsyncRead + Unpin>>;
+
+impl<W: tokio::io::AsyncWrite + Unpin, R: tokio::io::AsyncRead + Unpin> Control<W, R> {
     pub async fn send(&mut self, frame: &Frame) -> Result<()> {
         send(&mut self.tx, frame).await
     }

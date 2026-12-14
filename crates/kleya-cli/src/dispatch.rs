@@ -92,6 +92,9 @@ pub async fn run(
         operator::{self, Operator},
     };
     use kleya_core::commands::service::{self, Transport};
+    if let Cmd::Daemon { action } = cli.command {
+        return crate::remote::broker::manage(action, cancel).await;
+    }
     let until = operator::deadline();
     if let Cmd::Service { action } = &cli.command {
         return daemon::run(action.is_some(), cancel).await.map(|()| 0);
@@ -246,9 +249,11 @@ async fn execute(
     attach: impl AsyncFn(&kleya_core::commands::connect::ConnectPlan) -> kleya_core::Result<()>,
 ) -> kleya_core::Result<()> {
     match cli.command {
-        Cmd::Service { .. } | Cmd::Remote { .. } => Err(kleya_core::Error::ConfigInvalid {
-            reason: "remote commands require a verified provider context".into(),
-        }),
+        Cmd::Daemon { .. } | Cmd::Service { .. } | Cmd::Remote { .. } => {
+            Err(kleya_core::Error::ConfigInvalid {
+                reason: "remote commands require a verified provider context".into(),
+            })
+        }
         Cmd::Launch(args) if !args.service_options.ssh => {
             crate::remote::operator::prepare(&args, &config, compute.as_ref()).await?;
             if args.dry_run {
