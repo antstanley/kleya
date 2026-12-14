@@ -332,6 +332,7 @@ mod tests {
                     "stty size; read -r line; stty size; kill -TERM $$".into(),
                 ],
                 Size { rows: 25, cols: 80 },
+                &mut false,
             )
             .await
         };
@@ -383,6 +384,7 @@ mod tests {
                 settings,
                 argv.map(String::from).to_vec(),
                 Size { rows: 25, cols: 80 },
+                &mut false,
             )
             .await
         };
@@ -450,7 +452,8 @@ mod tests {
             "-c".into(),
             "cat; head -c 524288 /dev/zero >&2; printf end; exit 37".into(),
         ];
-        let child = process::pipes(&client, &mut ch, &settings, &argv, true);
+        let mut opened = false;
+        let child = process::pipes(&client, &mut ch, &settings, &argv, true, &mut opened);
         let local = async {
             upload(&server, INPUT, b"hi\x00\xff").await?;
             let mut out = reader(&server, OUTPUT).await?;

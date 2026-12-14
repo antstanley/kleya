@@ -788,6 +788,225 @@ async fn failed_start_against_a_service_without_park_falls_back_to_a_new_dial() 
     Ok(())
 }
 
+/// Run `body` through the daemon against the real service session. The
+/// service dials once, so a session that should have been kept is missed.
+async fn against_service(
+    body: impl AsyncFnOnce(&Path, &mut Admission<'_>, &std::cell::Cell<bool>) -> Result<()>,
+) -> Result<()> {
+    let Bench {
+        home,
+        root,
+        remote,
+        path,
+        mut record,
+        listener,
+        service,
+        address,
+    } = bench().await?;
+    let store = MachineStore {
+        home: home.path(),
+        state: &remote,
+    };
+    let mut copy = record.clone();
+    // Set once the service session is expected to end.
+    let done = std::cell::Cell::new(false);
+    let peer = async {
+        let c = service
+            .connect(address, wire::ALPN)
+            .await
+            .map_err(channel_error)?;
+        let state = remote.join("binding.json");
+        let mut ch = pairing::service(&c, service.id(), &mut copy, &state, None).await?;
+        let result = tokio::select! {
+            result=daemon::session(&c,&mut ch,&mut copy,&state,&store,async ||true)=>result,
+            result=wire::heartbeat(&c,false)=>result,
+        };
+        if done.get() {
+            std::future::pending::<()>().await;
+        }
+        result.and_then(|()| Err(protocol()))
+    };
+    let local = async {
+        while !root.join(SOCKET).exists() {
+            tokio::task::yield_now().await;
+        }
+        let fp = digest(service.id().as_bytes());
+        let mut a = Admission {
+            record: &mut record,
+            path: &path,
+            fingerprint: Some(&fp),
+            provider: None,
+        };
+        command(&root, &mut a, Action::Enroll).await?;
+        a.fingerprint = None;
+        command(
+            &root,
+            &mut a,
+            Action::Configure(br#"{"version":1}"#.to_vec()),
+        )
+        .await?;
+        body(&root, &mut a, &done).await?;
+        done.set(true);
+        assert_eq!(ask(&root, STOP).await?, 0);
+        Ok::<_, kleya_core::Error>(())
+    };
+    Box::pin(timeout(Duration::from_secs(30), async {
+        tokio::select! {
+            result=async{tokio::try_join!(serve(&root, &listener), local)}=>result.map(|_|()),
+            result=peer=>result,
+        }
+    }))
+    .await
+    .map_err(channel_error)?
+}
+
+async fn start(ch: &mut ClientControl, script: &str, pty: Option<wire::Size>) -> Result<()> {
+    ch.send(&Frame::Check).await?;
+    assert!(matches!(ch.receive().await?, Frame::Ready(true)));
+    ch.send(&Frame::Start {
+        id: hex::encode(trust::random()?),
+        request: Request::Run {
+            argv: vec!["/bin/sh".into(), "-c".into(), script.into()],
+            pty,
+            term: None,
+        },
+    })
+    .await
+}
+
+async fn silent(ch: &mut ClientControl) -> bool {
+    timeout(Duration::from_millis(200), ch.receive())
+        .await
+        .is_err()
+}
+
+async fn park(mut ch: ClientControl) -> Result<()> {
+    ch.send(&Frame::Close).await?;
+    assert!(matches!(ch.receive().await?, Frame::Closed));
+    Ok(())
+}
+
+const PATIENCE: Duration = Duration::from_secs(5);
+
+#[tokio::test]
+async fn output_flows_before_input_opens_and_the_status_waits_for_it() -> Result<()> {
+    against_service(
+        async |root: &Path, a: &mut Admission<'_>, _: &std::cell::Cell<bool>| {
+            // A program that reads its input late has already been heard from.
+            let mut ch = acquire(root, a).await?;
+            start(&mut ch, "echo early; cat", None).await?;
+            let mut out = stream(root, wire::OUTPUT).await?;
+            let mut first = [0; 6];
+            timeout(PATIENCE, out.read_exact(&mut first))
+                .await
+                .map_err(channel_error)??;
+            assert_eq!(&first, b"early\n");
+            let mut err = stream(root, wire::STDERR).await?;
+            let mut input = stream(root, wire::INPUT).await?;
+            input.write_all(b"x").await?;
+            input.shutdown().await?;
+            let (mut rest, mut errors) = (Vec::new(), Vec::new());
+            tokio::try_join!(out.read_to_end(&mut rest), err.read_to_end(&mut errors))?;
+            assert_eq!((rest.as_slice(), errors.len()), (&b"x"[..], 0));
+            assert!(matches!(ch.receive().await?, Frame::Finished(0)));
+            park(ch).await?;
+
+            // A program that exits at once has delivered everything, but its
+            // status is held back until its input stream has been taken.
+            let mut ch = acquire(root, a).await?;
+            start(&mut ch, "echo gone; exit 3", None).await?;
+            let mut out = stream(root, wire::OUTPUT).await?;
+            let mut err = stream(root, wire::STDERR).await?;
+            let (mut all, mut errors) = (Vec::new(), Vec::new());
+            timeout(PATIENCE, async {
+                tokio::try_join!(out.read_to_end(&mut all), err.read_to_end(&mut errors))
+            })
+            .await
+            .map_err(channel_error)??;
+            assert_eq!((all.as_slice(), errors.len()), (&b"gone\n"[..], 0));
+            assert!(silent(&mut ch).await);
+            let _input = stream(root, wire::INPUT).await?;
+            assert!(matches!(ch.receive().await?, Frame::Finished(3)));
+            park(ch).await?;
+
+            // The same holds on a terminal.
+            let mut ch = acquire(root, a).await?;
+            let size = wire::Size { rows: 25, cols: 80 };
+            start(&mut ch, "echo early; read -r line", Some(size)).await?;
+            let mut out = stream(root, wire::OUTPUT).await?;
+            let mut seen = Vec::new();
+            timeout(PATIENCE, async {
+                while !seen.windows(5).any(|w| w == b"early") {
+                    let mut chunk = [0; 64];
+                    let n = out.read(&mut chunk).await?;
+                    assert_ne!(n, 0);
+                    seen.extend_from_slice(&chunk[..n]);
+                }
+                Ok::<_, kleya_core::Error>(())
+            })
+            .await
+            .map_err(channel_error)??;
+            assert!(silent(&mut ch).await);
+            let mut input = stream(root, wire::INPUT).await?;
+            input.write_all(b"go\n").await?;
+            assert!(matches!(ch.receive().await?, Frame::Finished(0)));
+            park(ch).await?;
+
+            // The comparison switch restores the order that held output back.
+            let gated = br#"{"version":1,"env":{"KLEYA_GATED_INPUT":"1"}}"#;
+            command(root, a, Action::Configure(gated.to_vec())).await?;
+            let mut ch = acquire(root, a).await?;
+            start(&mut ch, "echo late", None).await?;
+            let mut out = stream(root, wire::OUTPUT).await?;
+            let mut err = stream(root, wire::STDERR).await?;
+            let mut byte = [0; 1];
+            assert!(
+                timeout(Duration::from_millis(300), out.read_exact(&mut byte))
+                    .await
+                    .is_err()
+            );
+            let _input = stream(root, wire::INPUT).await?;
+            let (mut all, mut errors) = (Vec::new(), Vec::new());
+            tokio::try_join!(out.read_to_end(&mut all), err.read_to_end(&mut errors))?;
+            assert_eq!(all, b"late\n");
+            assert!(matches!(ch.receive().await?, Frame::Finished(0)));
+            park(ch).await?;
+            assert_eq!(ask(root, STATUS).await?, 1);
+            Ok(())
+        },
+    )
+    .await
+}
+
+#[tokio::test]
+async fn failure_after_output_opens_ends_the_session_instead_of_parking_it() -> Result<()> {
+    against_service(
+        async |root: &Path, a: &mut Admission<'_>, done: &std::cell::Cell<bool>| {
+            let mut ch = acquire(root, a).await?;
+            start(&mut ch, "echo up; cat", None).await?;
+            let mut out = stream(root, wire::OUTPUT).await?;
+            let mut first = [0; 3];
+            timeout(PATIENCE, out.read_exact(&mut first))
+                .await
+                .map_err(channel_error)??;
+            // Input is never opened. Any control frame cancels a running program,
+            // and the refusal now arrives with streams the client may not hold.
+            done.set(true);
+            ch.send(&Frame::Check).await?;
+            assert!(matches!(ch.receive().await?, Frame::Failed(_)));
+            // The client believes the session is reusable. The service does not answer.
+            let closing = async {
+                ch.send(&Frame::Close).await?;
+                ch.receive().await
+            };
+            assert!(closing.await.is_err());
+            assert_eq!(ask(root, STATUS).await?, 0);
+            Ok(())
+        },
+    )
+    .await
+}
+
 /// Stands in for the CLI front end on a host without provider credentials,
 /// so `scripts/measure-input-order.sh` can time a real daemon against a real
 /// service. One process is one invocation. `KLEYA_WAN` selects `controller`
@@ -838,7 +1057,11 @@ async fn wan() -> Result<()> {
     };
     let action = match role.as_str() {
         "enroll" => Action::Enroll,
-        "configure" => Action::Configure(br#"{"version":1}"#.to_vec()),
+        "configure" => Action::Configure(
+            std::env::var("KLEYA_WAN_MACHINE")
+                .unwrap_or_else(|_| r#"{"version":1}"#.into())
+                .into_bytes(),
+        ),
         _ => Action::Exec(
             serde_json::from_str(&var("KLEYA_WAN_ARGV")?).map_err(|_| protocol())?,
             false,

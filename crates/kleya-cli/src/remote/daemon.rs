@@ -218,13 +218,24 @@ pub(super) async fn session(
                 if !ready {
                     return Err(protocol());
                 }
-                let response = match execute(c, ch, store, request).await {
+                let mut opened = false;
+                let result = execute(c, ch, store, request, &mut opened).await;
+                // A program that failed after a stream was opened for it may
+                // leave that stream behind. Report the failure, then end the
+                // session so that it can never be parked and reused.
+                let tainted = opened && result.is_err();
+                let response = match result {
                     Ok(frame) => frame,
                     Err(e @ Error::ConfigInvalid { .. }) => Frame::Invalid(reason(&e)),
                     Err(e) => Frame::Failed(reason(&e)),
                 };
                 let failed = !matches!(response, Frame::Finished(0) | Frame::Created(_));
                 ch.send(&response).await?;
+                if tainted {
+                    ch.tx.finish().map_err(channel_error)?;
+                    let _ = tokio::time::timeout(Duration::from_secs(5), ch.tx.stopped()).await;
+                    return Err(protocol());
+                }
                 if failed {
                     ready = false;
                 }
@@ -274,6 +285,7 @@ async fn execute(
     ch: &mut Control,
     store: &MachineStore<'_>,
     req: Request,
+    opened: &mut bool,
 ) -> Result<Frame> {
     match req {
         Request::Configure(payload) => {
@@ -288,9 +300,9 @@ async fn execute(
             } else {
                 None
             };
-            apply(c, ch, store, JobInput { document, script }).await
+            apply(c, ch, store, JobInput { document, script }, opened).await
         }
-        Request::Run { argv, pty, term } => run_child(c, ch, store, argv, pty, term).await,
+        Request::Run { argv, pty, term } => run_child(c, ch, store, argv, pty, term, opened).await,
         Request::Shell { size, term } => {
             run_child(
                 c,
@@ -299,6 +311,7 @@ async fn execute(
                 vec!["/bin/zsh".into(), "-l".into()],
                 Some(size),
                 term,
+                opened,
             )
             .await
         }
@@ -331,6 +344,7 @@ async fn run_child(
     argv: Vec<String>,
     pty: Option<wire::Size>,
     term: Option<String>,
+    opened: &mut bool,
 ) -> Result<Frame> {
     validate_argv(&argv)?;
     let mut settings = blocking(store, |s| Settings::resolve(s.home, &s.recover()?, None)).await?;
@@ -338,9 +352,9 @@ async fn run_child(
         if let Some(term) = term {
             settings.env.insert("TERM".into(), term);
         }
-        process::pty(c, ch, settings, argv, size).await?
+        process::pty(c, ch, settings, argv, size, opened).await?
     } else {
-        process::pipes(c, ch, &settings, &argv, true).await?
+        process::pipes(c, ch, &settings, &argv, true, opened).await?
     };
     Ok(Frame::Finished(status))
 }
@@ -356,6 +370,7 @@ async fn apply(
     ch: &mut Control,
     store: &MachineStore<'_>,
     input: JobInput,
+    opened: &mut bool,
 ) -> Result<Frame> {
     let (settings, steps, _temp) = blocking(store, move |s| {
         let job = input.validate()?;
@@ -382,7 +397,7 @@ async fn apply(
             u16::try_from(index + 1).map_err(channel_error)?,
         ))
         .await?;
-        let code = process::pipes(c, ch, &settings, &argv, false).await?;
+        let code = process::pipes(c, ch, &settings, &argv, false, opened).await?;
         ch.send(&Frame::StepDone).await?;
         if !matches!(ch.receive().await?, Frame::Drained) {
             return Err(protocol());

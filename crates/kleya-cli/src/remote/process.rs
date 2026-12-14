@@ -23,13 +23,17 @@ use std::{
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
     process::Command,
-    sync::mpsc,
+    sync::{mpsc, Notify},
 };
 
 pub struct Settings {
     pub cwd: PathBuf,
     pub env: Environment,
 }
+
+/// Measurement only: a machine environment with this variable set to 1
+/// restores the relay order in which no output moved before INPUT arrived.
+const GATED: &str = "KLEYA_GATED_INPUT";
 
 impl Settings {
     pub fn resolve(home: &Path, machine: &RemoteMachine, job: Option<&RemoteJob>) -> Result<Self> {
@@ -58,6 +62,9 @@ impl Settings {
             env.extend(job.env.clone());
         }
         Ok(Self { cwd, env })
+    }
+    fn gated(&self) -> bool {
+        self.env.get(GATED).is_some_and(|v| v == "1")
     }
     pub fn configure(&self, cmd: &mut Command) {
         cmd.current_dir(&self.cwd).env_clear().envs(&self.env);
@@ -113,12 +120,16 @@ async fn input(
     std::future::pending().await
 }
 
+/// `opened` is set once a stream exists for this program. A failure from then
+/// on may leave a stream the controller never took, so the caller must end
+/// the session instead of offering it to another command.
 pub async fn pipes(
     c: &Connection,
     ch: &mut Control,
     settings: &Settings,
     argv: &[String],
     interactive: bool,
+    opened: &mut bool,
 ) -> Result<i32> {
     validate_argv(argv)?;
     let mut cmd = Command::new(&argv[0]);
@@ -143,24 +154,32 @@ pub async fn pipes(
     let stdout = child.stdout.take().ok_or_else(protocol)?;
     let stderr = child.stderr.take().ok_or_else(protocol)?;
     let stdin = child.stdin.take();
-    // Opening OUTPUT tells the controller that the program started. Nothing
-    // above this line may open a stream, and nothing between here and the
-    // INPUT accept may fail while the connection lives: a controller that
-    // sees a failure before OUTPUT keeps the session for its next command.
+    // Opening OUTPUT tells the controller that the program started, and it
+    // may wait for that before it opens INPUT. Nothing above this line may
+    // open a stream: a controller that sees a failure before OUTPUT keeps
+    // the session for its next command.
+    *opened = true;
     let out = wire::writer(c, wire::OUTPUT).await?;
     let err = wire::writer(c, wire::STDERR).await?;
-    // Consume this command's stream even when a fast child exits before reading.
-    let incoming = if stdin.is_some() {
+    let early = if stdin.is_some() && settings.gated() {
         Some(wire::reader(c, wire::INPUT).await?)
     } else {
         None
     };
+    // Output is relayed while INPUT is still on its way. The status waits for
+    // it, so this command's stream is consumed even when a fast child exits
+    // before reading and the next command cannot mistake it for its own.
+    let accepted = Notify::new();
     let pump = async {
-        if let (Some(stdin), Some(rx)) = (stdin, incoming) {
-            input(rx, stdin).await
-        } else {
-            std::future::pending().await
-        }
+        let Some(stdin) = stdin else {
+            return std::future::pending().await;
+        };
+        let rx = match early {
+            Some(rx) => rx,
+            None => wire::reader(c, wire::INPUT).await?,
+        };
+        accepted.notify_one();
+        input(rx, stdin).await
     };
     let wait = async {
         let (status, (), ()) = tokio::try_join!(
@@ -168,6 +187,9 @@ pub async fn pipes(
             output(stdout, out),
             output(stderr, err)
         )?;
+        if interactive {
+            accepted.notified().await;
+        }
         Ok::<_, kleya_core::Error>(
             status
                 .code()
@@ -282,8 +304,10 @@ pub async fn pty(
     settings: Settings,
     argv: Vec<String>,
     size: Size,
+    opened: &mut bool,
 ) -> Result<i32> {
     validate_argv(&argv)?;
+    let gated = settings.gated();
     let Terminal {
         master,
         child,
@@ -309,8 +333,14 @@ pub async fn pty(
     let reader = master.try_clone_reader().map_err(channel_error)?;
     let writer = master.take_writer().map_err(channel_error)?;
     // The same start signal and ordering as pipe mode.
+    *opened = true;
     let mut output = wire::writer(c, wire::OUTPUT).await?;
-    let input = wire::reader(c, wire::INPUT).await?;
+    let early = if gated {
+        Some(wire::reader(c, wire::INPUT).await?)
+    } else {
+        None
+    };
+    let accepted = Notify::new();
     let run = async {
         let mut wait = wait;
         let status = {
@@ -332,9 +362,15 @@ pub async fn pty(
             }
         };
         output.finish().map_err(channel_error)?;
+        accepted.notified().await;
         Ok::<_, kleya_core::Error>(status)
     };
     let feed = async {
+        let input = match early {
+            Some(rx) => rx,
+            None => wire::reader(c, wire::INPUT).await?,
+        };
+        accepted.notify_one();
         sink(input, writer).await?;
         std::future::pending::<Result<()>>().await
     };
