@@ -109,7 +109,7 @@ fn retry_delay(base: &mut Duration, random: u8) -> Duration {
     wait
 }
 
-async fn serve(
+pub(super) async fn serve(
     endpoint: &Endpoint,
     b: &mut Binding,
     path: &Path,

@@ -589,4 +589,6 @@ async fn serve(root: &Path, endpoint: &Endpoint) -> Result<()> {
 }
 
 #[cfg(test)]
+mod idle;
+#[cfg(test)]
 mod tests;
