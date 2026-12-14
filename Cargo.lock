@@ -2500,6 +2500,7 @@ version = "0.1.0-rc.4"
 name = "kleya-cli"
 version = "0.1.0-rc.4"
 dependencies = [
+ "async-trait",
  "aws-config",
  "aws-sdk-ec2",
  "aws-sdk-ssm",

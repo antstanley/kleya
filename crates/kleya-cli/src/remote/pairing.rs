@@ -74,9 +74,17 @@ impl Admission<'_> {
         if b.service.is_some_and(|id| id != peer) {
             return Ok(None);
         }
-        let mut channel = Control::accept(c).await?;
-        let Frame::Hello { instance, nonce } = channel.receive().await? else {
-            return Err(protocol());
+        let hello = async {
+            let mut channel = Control::accept(c).await?;
+            let Frame::Hello { instance, nonce } = channel.receive().await? else {
+                return Err(protocol());
+            };
+            Ok((channel, instance, nonce))
+        };
+        let Ok(Ok((mut channel, instance, nonce))) =
+            tokio::time::timeout(Duration::from_secs(10), hello).await
+        else {
+            return Ok(None);
         };
         if b.instance != instance || b.nonce != nonce {
             return Ok(None);

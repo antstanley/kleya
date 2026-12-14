@@ -248,26 +248,36 @@ pub async fn pty(
     validate_argv(&argv)?;
     let Terminal {
         master,
-        mut child,
+        child,
         mut group,
     } = tokio::task::spawn_blocking(move || spawn_pty(&settings, &argv, size))
         .await
         .map_err(channel_error)??;
+    // portable-pty converts a Unix signal into a localized description and
+    // exit code 1. Reap the direct child by PID to preserve shell status.
+    let pid = group.0.ok_or_else(protocol)?;
+    let wait = tokio::task::spawn_blocking(move || {
+        use nix::sys::wait::{waitpid, WaitStatus};
+        let _child = child;
+        loop {
+            match waitpid(pid, None) {
+                Ok(WaitStatus::Exited(_, status)) => return Ok(status),
+                Ok(WaitStatus::Signaled(_, signal, _)) => return Ok(128 + signal as i32),
+                Err(nix::errno::Errno::EINTR) | Ok(_) => (),
+                Err(e) => return Err(kleya_core::Error::from(io::Error::from(e))),
+            }
+        }
+    });
     let reader = master.try_clone_reader().map_err(channel_error)?;
     let writer = master.take_writer().map_err(channel_error)?;
     let output = wire::writer(c, wire::OUTPUT).await?;
     let input = wire::reader(c, wire::INPUT).await?;
     let run = async {
         let (status, ()) = tokio::try_join!(
-            async {
-                tokio::task::spawn_blocking(move || child.wait())
-                    .await
-                    .map_err(channel_error)?
-                    .map_err(kleya_core::Error::from)
-            },
+            async { wait.await.map_err(channel_error)? },
             source(reader, output)
         )?;
-        Ok::<_, kleya_core::Error>(i32::try_from(status.exit_code()).unwrap_or(1))
+        Ok::<_, kleya_core::Error>(status)
     };
     let feed = async {
         sink(input, writer).await?;

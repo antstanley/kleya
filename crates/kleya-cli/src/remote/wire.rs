@@ -195,24 +195,36 @@ pub async fn upload(conn: &Connection, role: u8, bytes: &[u8]) -> Result<()> {
 
 /// A dedicated duplex stream avoids heartbeat starvation behind process output.
 pub async fn heartbeat(conn: &Connection, controller: bool) -> Result<()> {
-    let (mut tx, mut rx) = if controller {
-        conn.open_bi().await
-    } else {
-        conn.accept_bi().await
-    }
+    let expired = || failure("remote heartbeat expired");
+    let silence = Duration::from_secs(30);
+    let (mut tx, mut rx) = tokio::time::timeout(silence, async {
+        if controller {
+            conn.open_bi().await
+        } else {
+            conn.accept_bi().await
+        }
+    })
+    .await
+    .map_err(|_| expired())?
     .map_err(channel_error)?;
-    loop {
-        tokio::time::timeout(Duration::from_secs(30), async {
+    let send = async {
+        loop {
             tx.write_u8(1).await?;
-            if rx.read_u8().await? != 1 {
+            tokio::time::sleep(Duration::from_secs(10)).await;
+        }
+    };
+    let receive = async {
+        loop {
+            if tokio::time::timeout(silence, rx.read_u8())
+                .await
+                .map_err(|_| expired())??
+                != 1
+            {
                 return Err(protocol());
             }
-            Ok(())
-        })
-        .await
-        .map_err(|_| failure("remote heartbeat expired"))??;
-        tokio::time::sleep(Duration::from_secs(10)).await;
-    }
+        }
+    };
+    tokio::select! { result = send => result, result = receive => result }
 }
 
 #[cfg(test)]
@@ -235,7 +247,7 @@ mod tests {
         );
         Ok(())
     }
-    async fn pair() -> Result<(Endpoint, Endpoint, Connection, Connection)> {
+    pub(super) async fn pair() -> Result<(Endpoint, Endpoint, Connection, Connection)> {
         let a = Endpoint::builder(presets::Minimal)
             .alpns(vec![ALPN.to_vec()])
             .bind()
@@ -340,6 +352,98 @@ mod tests {
         .await
         .map_err(channel_error)??;
         assert_eq!(status, 37);
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod enrollment_tests {
+    use super::*;
+    use crate::remote::{
+        pairing,
+        trust::{Binding, State},
+    };
+    use kleya_core::remote::{Delivery, EnrollmentProvider};
+    use zeroize::Zeroizing;
+
+    #[derive(Default)]
+    struct FakeDelivery(std::sync::Mutex<Option<(String, Zeroizing<[u8; 32]>)>>);
+
+    fn context(d: &Delivery<'_>) -> String {
+        format!("{}/{}/{}/{}", d.instance, d.nonce, d.controller, d.service)
+    }
+    #[async_trait::async_trait]
+    impl EnrollmentProvider for FakeDelivery {
+        async fn seal(&self, d: &Delivery<'_>, secret: &[u8; 32]) -> Result<Vec<u8>> {
+            *self.0.lock().map_err(channel_error)? = Some((context(d), Zeroizing::new(*secret)));
+            Ok(vec![42])
+        }
+        async fn open(&self, d: &Delivery<'_>, envelope: &[u8]) -> Result<Zeroizing<[u8; 32]>> {
+            let (expected, secret) = self
+                .0
+                .lock()
+                .map_err(channel_error)?
+                .take()
+                .ok_or_else(protocol)?;
+            if context(d) != expected || envelope != [42] {
+                return Err(protocol());
+            }
+            Ok(secret)
+        }
+    }
+
+    #[tokio::test]
+    async fn opaque_resource_automatic_pairing_and_recommit_without_delivery() -> Result<()> {
+        let (a, b, client, server) = super::tests::pair().await?;
+        let dir = tempfile::tempdir()?;
+        let local = dir.path().join("controller");
+        let remote = dir.path().join("box");
+        let mut record = Binding {
+            provider: "fixture".into(),
+            region: "lab".into(),
+            account: "owner".into(),
+            instance: "opaque-resource".into(),
+            nonce: "3".repeat(64),
+            controller: a.id(),
+            service: None,
+            enrollment: Enrollment::Secret,
+            state: State::Pending,
+            delivery_key: None,
+        };
+        let pending = record.clone();
+        let mut peer = pending.clone();
+        let fake = FakeDelivery::default();
+        for attempt in 0..3 {
+            if attempt == 1 {
+                // Controller persisted commit, but service never received it.
+                peer = pending.clone();
+            }
+            let provider = (attempt == 0).then_some(&fake as &dyn EnrollmentProvider);
+            let mut admission = pairing::Admission {
+                record: &mut record,
+                path: &local,
+                fingerprint: None,
+                provider,
+            };
+            let (_box, controller) = tokio::try_join!(
+                pairing::service(&client, b.id(), &mut peer, &remote, provider),
+                admission.accept(&server)
+            )?;
+            assert!(controller.is_some());
+            assert_eq!(record.service, Some(b.id()));
+            assert_eq!(peer.state, State::Paired);
+            record = Binding::load(&local)?.ok_or_else(protocol)?;
+            peer = Binding::load(&remote)?.ok_or_else(protocol)?;
+        }
+        assert!(record.manual(&local).is_err());
+        peer.revoke(&remote)?;
+        assert!(pairing::service(&client, b.id(), &mut peer, &remote, None)
+            .await
+            .is_err());
+        assert_eq!(
+            Binding::load(&remote)?.ok_or_else(protocol)?.state,
+            State::Revoked
+        );
         Ok(())
     }
 }
