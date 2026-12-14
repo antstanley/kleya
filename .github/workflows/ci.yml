@@ -23,12 +23,8 @@ jobs:
       - run: cargo deny check
       - run: cargo llvm-cov --workspace --fail-under-lines 50
 
-  # Floci doesn't currently implement CreateLaunchTemplate (returns
-  # UnsupportedOperation), so the only floci-backed integration test we have
-  # cannot succeed against it today. Keep the job around as a smoke check —
-  # marked continue-on-error so it doesn't block the workflow — and re-enable
-  # the gate (drop continue-on-error) once floci supports the operation or
-  # the test is rewritten against the supported subset.
+  # Keep emulator coverage advisory. The pinned image validates the SSH public
+  # key and gzip payload before exercising the launch-template lifecycle.
   floci:
     runs-on: ubuntu-latest
     continue-on-error: true

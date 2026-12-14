@@ -26,10 +26,6 @@ async fn build_adapter(endpoint: &str) -> kleya_aws::ec2::AwsEc2 {
     }
 }
 
-fn floci_skip(reason: &str) {
-    eprintln!("floci skip (instance_lifecycle): {reason}");
-}
-
 #[tokio::test]
 #[ignore = "requires KLEYA_TEST_FLOCI=1 and a running floci endpoint"]
 async fn instance_launch_then_list_then_terminate() {
@@ -43,13 +39,13 @@ async fn instance_launch_then_list_then_terminate() {
 
     let key = model::key::KeyName::new("floci-instance-test").unwrap();
     let public = model::key::PublicKey::new(
-        "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIDummyFLOCITestKeyMaterial",
+        "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAII7p2xIgO6UeZnwPtGJXUvd99S43x8rGHz+IOMgVnGbf floci-test",
     )
     .unwrap();
-    if let Err(e) = adapter.ensure_default_keypair(&key, &public).await {
-        floci_skip(&format!("ensure_default_keypair failed: {e}"));
-        return;
-    }
+    adapter
+        .ensure_default_keypair(&key, &public)
+        .await
+        .expect("import test public key");
 
     let spec = model::template::TemplateSpec {
         name: model::template::TemplateName::new("floci-instance-template").unwrap(),
@@ -62,12 +58,13 @@ async fn instance_launch_then_list_then_terminate() {
         market: model::market::MarketKind::OnDemand,
         spot_type: model::market::SpotType::OneTime,
         tags: vec![],
-        user_data_base64: "H4sIAAAA".into(),
+        user_data_base64: kleya_core::bootstrap::encode::encode_user_data("#cloud-config\n{}\n")
+            .expect("encode valid cloud-init"),
     };
-    if adapter.ensure_default_template(&spec).await.is_err() {
-        floci_skip("CreateLaunchTemplate not supported by floci");
-        return;
-    }
+    adapter
+        .ensure_default_template(&spec)
+        .await
+        .expect("create test launch template");
 
     let req = model::launch::LaunchRequest {
         template: spec.name.clone(),
@@ -78,13 +75,10 @@ async fn instance_launch_then_list_then_terminate() {
         extra_tags: vec![],
         key_name: key,
     };
-    let inst = match adapter.instance_launch(&req).await {
-        Ok(i) => i,
-        Err(e) => {
-            floci_skip(&format!("instance_launch failed: {e}"));
-            return;
-        }
-    };
+    let inst = adapter
+        .instance_launch(&req)
+        .await
+        .expect("launch from test template");
     assert_eq!(
         inst.name
             .as_ref()

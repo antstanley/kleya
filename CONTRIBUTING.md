@@ -113,7 +113,7 @@ AWS_ACCESS_KEY_ID=test AWS_SECRET_ACCESS_KEY=test AWS_REGION=eu-west-1 \
   cargo nextest run -p kleya-aws --run-ignored all
 ```
 
-> **Known limitation:** Floci doesn't currently implement `CreateLaunchTemplate`. The CI floci job runs with `continue-on-error: true` until upstream support lands or the test is rewritten against the supported subset.
+> The pinned Floci image validates public keys and user data. Use a valid disposable public key and the production gzip encoder in lifecycle fixtures. The emulator job remains advisory.
 
 ## Coding conventions (Tiger-style)
 
@@ -246,7 +246,7 @@ If you ever re-run `dist generate --mode=ci` (e.g. when bumping `cargo-dist-vers
 
 ## Things in flux
 
-- **Floci `CreateLaunchTemplate`.** The `floci` CI job runs in advisory mode (`continue-on-error: true`). Re-gate (drop the flag) once Floci ships the op or the test is rewritten.
+- **Floci.** The `floci` job runs in advisory mode. Check the individual job result for template and instance lifecycle failures.
 
 ## Pointers
 

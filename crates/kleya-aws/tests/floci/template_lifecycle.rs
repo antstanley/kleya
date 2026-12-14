@@ -44,7 +44,8 @@ async fn create_list_delete_template() {
         market: model::market::MarketKind::Spot,
         spot_type: model::market::SpotType::OneTime,
         tags: vec![],
-        user_data_base64: "H4sIAAAA".into(),
+        user_data_base64: kleya_core::bootstrap::encode::encode_user_data("#cloud-config\n{}\n")
+            .expect("encode valid cloud-init"),
     };
     use kleya_core::ports::cloud_compute::CloudCompute;
     let id = adapter.template_create(&spec).await.expect("create");

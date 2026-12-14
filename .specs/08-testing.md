@@ -41,7 +41,7 @@ See [design acceptance](design-guidelines.md#design-definition-of-done) for tran
 
 The separate job starts Floci and selects ignored tests with `--run-ignored all`.
 It sets the emulator endpoint and test credentials. The workflow marks the job
-`continue-on-error` because of launch-template support limitations.
+`continue-on-error` to keep emulator checks advisory.
 A successful overall workflow does not prove these tests passed.
 
 ## Regression coverage
@@ -66,8 +66,7 @@ Exercise bindings and duplicate keys in all four formats. The [provider fixtures
   Set it to `1` and supply `KLEYA_TEST_FLOCI_ENDPOINT` for an existing emulator.
   Otherwise the harness starts a digest-pinned Docker image once per test process.
   [Instance tests](../crates/kleya-aws/tests/floci/instance_lifecycle.rs) check the name
-  and managed listing before termination. Failed key setup, unsupported template creation
-  or failed launch can end that test early. Inspect skip messages before counting a pass.
+  and managed listing before termination. Key setup, template creation and launch must succeed when the emulator is enabled. Both lifecycle tests use the production gzip encoder.
   For an unknown ID the test accepts an error or absence from a subsequent list.
   It does not check disappearance of the launched instance after termination.
 - [Oversized bootstrap input](05-bootstrap-rendering.md) exercises rendering and encoding
