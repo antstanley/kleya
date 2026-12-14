@@ -1,6 +1,6 @@
 # Change: Run bootstrap jobs and coding harnesses through a remote Kleya service
 
-**Status:** Accepted · **Date:** 2026-12-14 · **Owner:** Ant Stanley · **Target:** Repo-wide
+**Status:** Implemented · **Date:** 2026-12-14 · **Owner:** Ant Stanley · **Target:** Repo-wide
 
 Install a persistent Kleya systemd service during bootstrap. It connects back to the local CLI over [iroh](https://github.com/n0-computer/iroh), without SSH, a public hostname or inbound ports. Apply persistent machine settings and run individual jobs. Supervise coding harnesses directly with pipes or a PTY. Optionally delegate terminal sessions to a configured adapter such as Rex.
 
@@ -549,6 +549,8 @@ Fold these Draft 2020-12 definitions into the same schema document. Replace only
 - *Terminal location.* **Support local and remote adapters.** Only locally trusted configuration may start desktop programs.
 - *Enrollment.* **Single-use secret by default, explicit fingerprint verification as an alternative.** Issue the proof only when the CLI is online. Provider adapters handle protected delivery. Both methods pin the same durable identities.
 
-### Open questions
+### Verification
 
-Do live tests confirm the proposed AWS delivery policy and 60-second proof window before release? Both are implementation checks. The enrollment choices are settled.
+On 2026-12-14, ARM64 and x86_64 Amazon Linux 2023 instances enrolled through the same restricted role in eu-west-1. Only the intended instance could decrypt the KMS fixture. Both rejected missing and altered context. The service reconnected after reboot with SSH disabled on both architectures. The x86_64 box also ran a persistent Rex 1.0.1 session. The live exercise used Linux revision `7ea6255a` before the independent review fixes.
+
+A real-time loopback iroh test verified that a silent peer's challenge expired at 60 seconds and the controller binding stayed pending. Run it with `cargo test -p kleya-cli --test service_controller silent_peer_expires -- --ignored`. See the [operator guide](../../docs/remote-service.md) for setup and recovery.

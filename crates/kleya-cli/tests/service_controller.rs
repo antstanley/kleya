@@ -57,18 +57,21 @@ impl Fixture {
         })
     }
 
-    async fn dial(&self) -> Result<(Connection, Control)> {
+    async fn connect(&self) -> Result<Connection> {
         let mut address = EndpointAddr::new(self.controller.id());
         for addr in self.controller.bound_sockets() {
             if addr.is_ipv4() {
                 address = address.with_ip_addr(([127, 0, 0, 1], addr.port()).into());
             }
         }
-        let conn = self
-            .service
+        self.service
             .connect(address, wire::ALPN)
             .await
-            .map_err(channel_error)?;
+            .map_err(channel_error)
+    }
+
+    async fn dial(&self) -> Result<(Connection, Control)> {
+        let conn = self.connect().await?;
         let ch = pairing::service(
             &conn,
             self.service.id(),
@@ -223,5 +226,63 @@ async fn readiness_and_trust_timeouts_differ_from_cancellation() -> Result<()> {
         f.run(vec![], deadline(), &cancel).await,
         Err(Error::Cancelled { .. })
     ));
+    Ok(())
+}
+
+/// Release check with real clocks and a real QUIC peer. Never send a proof.
+#[tokio::test]
+#[ignore = "holds an enrollment connection for one real minute"]
+async fn silent_peer_expires_one_minute_after_issuance() -> Result<()> {
+    use kleya_core::remote::{Delivery, EnrollmentProvider};
+    struct Opaque;
+    #[async_trait::async_trait]
+    impl EnrollmentProvider for Opaque {
+        async fn seal(&self, _: &Delivery<'_>, _: &[u8; 32]) -> Result<Vec<u8>> {
+            Ok(vec![42])
+        }
+        async fn open(&self, _: &Delivery<'_>, _: &[u8]) -> Result<zeroize::Zeroizing<[u8; 32]>> {
+            Err(protocol())
+        }
+    }
+
+    let f = Fixture::new().await?;
+    let mut pending = f.binding.clone();
+    pending.state = State::Pending;
+    pending.enrollment = Enrollment::Secret;
+    pending.service = None;
+    pending.save(&f.path)?;
+    let mut admission = Admission {
+        record: &mut pending,
+        path: &f.path,
+        fingerprint: None,
+        provider: Some(&Opaque),
+    };
+    let (peer, server) = tokio::try_join!(f.connect(), async {
+        f.controller
+            .accept()
+            .await
+            .ok_or_else(protocol)?
+            .await
+            .map_err(channel_error)
+    })?;
+    let mut ch = Control::open(&peer).await?;
+    ch.send(&Frame::Hello {
+        instance: f.binding.instance.clone(),
+        nonce: f.binding.nonce.clone(),
+    })
+    .await?;
+    let started = Instant::now();
+    let (admitted, challenge) = timeout(Duration::from_secs(70), async {
+        tokio::join!(admission.accept(&server), ch.receive())
+    })
+    .await
+    .map_err(channel_error)?;
+    assert!(matches!(challenge?, Frame::Challenge { .. }));
+    assert!(matches!(admitted, Err(Error::Io(e)) if e.to_string().contains("proof expired")));
+    assert!(started.elapsed() >= Duration::from_secs(60));
+    assert_eq!(
+        Binding::load(&f.path)?.ok_or_else(protocol)?.state,
+        State::Pending
+    );
     Ok(())
 }
