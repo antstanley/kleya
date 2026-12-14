@@ -43,6 +43,7 @@ impl Tag {
     }
 }
 
+pub const KLEYA_TAG_TRANSPORT: &str = "kleya:transport";
 pub const KLEYA_TAG_MANAGED: &str = "kleya:managed";
 pub const KLEYA_TAG_TEMPLATE: &str = "kleya:template";
 pub const KLEYA_TAG_KEY: &str = "kleya:key";

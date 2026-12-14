@@ -1,3 +1,4 @@
+mod service;
 use async_trait::async_trait;
 use std::sync::Arc;
 
@@ -8,7 +9,7 @@ use aws_sdk_ssm::Client as SsmClient;
 use kleya_core::model::{
     instance::{Instance, InstanceFilter, InstanceId, InstanceState},
     key::{Fingerprint, KeyName, PublicKey},
-    launch::{Deadline, LaunchRequest},
+    launch::{Deadline, LaunchRequest, ServiceLaunch},
     market::{MarketKind, SpotType},
     region::{AmiId, SecurityGroupId, SubnetId},
     template::{TemplateId, TemplateName, TemplateSpec, TemplateSummary, TemplateVersion},
@@ -252,6 +253,19 @@ impl CloudCompute for AwsEc2 {
         Ok(())
     }
 
+    async fn ensure_service_security_group(
+        &self,
+        name: &str,
+        subnet: &SubnetId,
+    ) -> Result<SecurityGroupId> {
+        self.service_group(name, subnet).await
+    }
+    async fn instance_launch_service(&self, request: &ServiceLaunch) -> Result<Instance> {
+        self.submit_service(request).await
+    }
+    async fn instances_by_launch_nonce(&self, nonce: &str) -> Result<Vec<Instance>> {
+        self.recover_service(nonce).await
+    }
     async fn instance_launch(&self, req: &LaunchRequest) -> Result<Instance> {
         let tags = vec![
             e::Tag::builder()
@@ -363,8 +377,7 @@ impl CloudCompute for AwsEc2 {
                 name: id.as_str().into(),
                 region: self.region.clone(),
             })?;
-        crate::mapping::map_instance(inst)
-            .ok_or_else(|| AwsError::MissingField("instance fields").into())
+        service::selected(inst)
     }
 
     async fn instance_terminate(&self, id: &InstanceId) -> Result<()> {

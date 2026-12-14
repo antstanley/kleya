@@ -25,3 +25,36 @@ pub struct Deadline {
     pub poll_interval: Duration,
     pub cancel: Option<CancellationToken>,
 }
+
+/// Direct launch. Never carries SSH configuration or secret material.
+#[derive(Clone)]
+pub struct ServiceLaunch {
+    pub nonce: String,
+    pub enrollment: crate::remote::Enrollment,
+    pub instance_name: InstanceName,
+    pub ami_id: super::region::AmiId,
+    pub instance_type: String,
+    pub subnet_id: super::region::SubnetId,
+    pub group: super::region::SecurityGroupId,
+    pub market: MarketKind,
+    pub spot_type: Option<SpotType>,
+    pub user_data_base64: String,
+}
+impl ServiceLaunch {
+    pub fn validate(&self) -> crate::Result<()> {
+        if self.nonce.len() != 64
+            || !self
+                .nonce
+                .bytes()
+                .all(|b| b.is_ascii_digit() || matches!(b, b'a'..=b'f'))
+            || (self.market == MarketKind::Spot) != self.spot_type.is_some()
+            || self.instance_type.trim().is_empty()
+            || self.user_data_base64.is_empty()
+        {
+            return Err(crate::Error::ConfigInvalid {
+                reason: "invalid service launch parameters".into(),
+            });
+        }
+        Ok(())
+    }
+}
