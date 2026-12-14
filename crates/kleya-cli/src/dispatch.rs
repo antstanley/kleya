@@ -106,26 +106,31 @@ pub async fn run(
         aws_compute(&region, cli.profile.as_deref(), &config.default_profile).await?;
     let compute: Arc<dyn CloudCompute> = Arc::new(compute);
     let selected = selection.as_deref();
+    let expected = cli.expected_account.clone();
+    let expected = expected.as_deref();
     match &mut cli.command {
         Cmd::Launch(a) if !a.service_options.ssh => {
             let (plan, work) = operator::prepare(a, &config, compute.as_ref()).await?;
             if a.dry_run {
                 return Ok(0);
             }
-            let op = Operator::new(&sdk, compute.as_ref(), &region, selected, &cancel).await?;
+            let op =
+                Operator::new(&sdk, compute.as_ref(), &region, selected, expected, &cancel).await?;
             return Box::pin(op.launch(a, &config, plan, work)).await;
         }
         Cmd::Remote { action } => {
             let target = service::resolve(compute.as_ref(), action.handle(), None, &region).await?;
             check_service(&target)?;
-            let op = Operator::new(&sdk, compute.as_ref(), &region, selected, &cancel).await?;
+            let op =
+                Operator::new(&sdk, compute.as_ref(), &region, selected, expected, &cancel).await?;
             return Box::pin(op.access(&target, Some(action), until)).await;
         }
         Cmd::Connect(a) => {
             let target =
                 service::resolve(compute.as_ref(), &a.name, a.instance_id.as_deref(), &region)
                     .await?;
-            let op = Operator::new(&sdk, compute.as_ref(), &region, selected, &cancel).await?;
+            let op =
+                Operator::new(&sdk, compute.as_ref(), &region, selected, expected, &cancel).await?;
             if service::transport(&target, op.registry.read(&target.id)?.is_some())?
                 == Transport::Service
             {
@@ -148,7 +153,8 @@ pub async fn run(
             }
             .terminate_by_handle(&a.name)
             .await?;
-            if let Ok(op) = Operator::new(&sdk, compute.as_ref(), &region, selected, &cancel).await
+            if let Ok(op) =
+                Operator::new(&sdk, compute.as_ref(), &region, selected, expected, &cancel).await
             {
                 op.confirm_termination(&id).await?;
             } else {

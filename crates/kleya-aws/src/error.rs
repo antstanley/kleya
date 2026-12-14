@@ -2,7 +2,7 @@ use kleya_core::error::{BoxError, Error as CoreError};
 
 #[derive(Debug, thiserror::Error)]
 pub enum AwsError {
-    #[error("ec2 sdk: {0}")]
+    #[error("ec2 sdk: {}", causes(.0))]
     Sdk(#[from] BoxError),
     /// An expected field is missing on a successful SDK response.
     #[error("missing field in response: {0}")]
@@ -19,6 +19,22 @@ pub enum AwsError {
         op: &'static str,
         detail: &'static str,
     },
+}
+
+/// The SDK's own message is only "service error". The provider's code and
+/// explanation are further down the source chain.
+fn causes(error: &BoxError) -> String {
+    let mut text = error.to_string();
+    let mut next = error.source();
+    while let Some(cause) = next {
+        let part = cause.to_string();
+        if !part.is_empty() && !text.ends_with(&part) {
+            text.push_str(": ");
+            text.push_str(&part);
+        }
+        next = cause.source();
+    }
+    text
 }
 
 impl From<AwsError> for CoreError {

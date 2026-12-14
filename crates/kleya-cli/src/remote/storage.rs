@@ -154,9 +154,48 @@ impl MachineStore<'_> {
     pub fn recover(&self) -> Result<RemoteMachine> {
         let intent = self.state.join("pending-machine.json");
         if let Some(next) = optional(&intent, FILE_MAX)? {
-            self.replace(&next, true)?;
+            // Roll forward when possible. Otherwise restore the active revision,
+            // so an unfinished change can never block later work.
+            if self.replace(&next, true).is_err() {
+                self.rollback(&next)?;
+            }
         }
         RemoteMachine::parse(&self.active()?)
+    }
+
+    /// Return every managed file to the active revision and discard the intent.
+    fn rollback(&self, next: &[u8]) -> Result<()> {
+        let intent = self.state.join("pending-machine.json");
+        let old = RemoteMachine::parse(&self.active()?)?;
+        // Intents are validated before they are journaled. An unreadable one
+        // was never applied.
+        let Ok(new) = RemoteMachine::parse(next) else {
+            return remove(&intent);
+        };
+        let paths = old
+            .files
+            .keys()
+            .chain(new.files.keys())
+            .collect::<std::collections::BTreeSet<_>>();
+        for name in paths {
+            let file = beneath(self.home, name, false)?;
+            let actual = optional(&file, FILE_MAX)?;
+            let original = old.files.get(name).map(String::as_bytes);
+            if actual.as_deref() == original {
+                continue;
+            }
+            if actual.as_deref() != new.files.get(name).map(String::as_bytes) {
+                return Err(failure(
+                    "managed file conflict: preserve local edits before configuring",
+                ));
+            }
+            if let Some(contents) = original {
+                atomic(&beneath(self.home, name, true)?, contents)?;
+            } else {
+                remove(&file)?;
+            }
+        }
+        remove(&intent)
     }
 
     pub fn apply(&self, next: &[u8]) -> Result<()> {
@@ -197,15 +236,25 @@ impl MachineStore<'_> {
         if !recovering {
             atomic(&intent, next)?;
         }
-        for (name, wanted) in changes {
-            let file = beneath(self.home, name, true)?;
-            if let Some(contents) = wanted {
-                atomic(&file, contents)?;
-            } else {
-                remove(&file)?;
+        let write = || -> Result<()> {
+            for (name, wanted) in changes {
+                let file = beneath(self.home, name, true)?;
+                if let Some(contents) = wanted {
+                    atomic(&file, contents)?;
+                } else {
+                    remove(&file)?;
+                }
             }
+            atomic(&self.state.join("machine.json"), next)
+        };
+        if let Err(e) = write() {
+            // Recovery decides for itself. A fresh change must leave the active
+            // revision in place and report the original failure.
+            if !recovering {
+                let _ = self.rollback(next);
+            }
+            return Err(e);
         }
-        atomic(&self.state.join("machine.json"), next)?;
         remove(&intent)
     }
 }
@@ -217,6 +266,9 @@ mod tests {
     const FIRST: &[u8] =
         br#"{"version":1,"files":{".config/example/a":"one",".config/example/b":"two"}}"#;
     const NEXT: &[u8] = br#"{"version":1,"files":{".config/example/a":"changed"}}"#;
+    const ONE: &[u8] = br#"{"version":1,"files":{".config/example/a":"one"}}"#;
+    const TWO: &[u8] =
+        br#"{"version":1,"files":{".config/example/a":"changed",".config/other/x":"new"}}"#;
 
     #[test]
     fn conflict_recovery_and_removal() -> Result<()> {
@@ -241,6 +293,35 @@ mod tests {
         assert!(!b.exists());
         store.apply(EMPTY)?;
         assert!(!a.exists());
+        Ok(())
+    }
+    #[test]
+    fn failed_change_rolls_back_and_never_blocks_later_work() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let state = tempfile::tempdir()?;
+        let store = MachineStore {
+            home: root.path(),
+            state: state.path(),
+        };
+        store.apply(ONE)?;
+        let a = root.path().join(".config/example/a");
+        let other = root.path().join(".config/other");
+        let intent = state.path().join("pending-machine.json");
+        fs::create_dir(&other)?;
+        fs::set_permissions(&other, fs::Permissions::from_mode(0o500))?;
+        assert!(store.apply(TWO).is_err());
+        assert_eq!(fs::read(&a)?, b"one");
+        assert!(!intent.exists());
+        assert_eq!(store.recover()?.files.len(), 1);
+        // A crash left the journal and a partial write behind.
+        atomic(&intent, TWO)?;
+        atomic(&a, b"changed")?;
+        assert_eq!(store.recover()?.files.len(), 1);
+        assert_eq!(fs::read(&a)?, b"one");
+        assert!(!intent.exists());
+        store.apply(EMPTY)?;
+        assert!(!a.exists());
+        fs::set_permissions(&other, fs::Permissions::from_mode(0o700))?;
         Ok(())
     }
     #[test]

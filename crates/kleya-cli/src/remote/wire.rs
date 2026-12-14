@@ -125,8 +125,10 @@ pub enum Frame {
     StepDone,
     Finished(i32),
     Created(String),
-    Invalid,
-    Failed,
+    /// Rejected input, with a reason free of payload contents.
+    Invalid(String),
+    /// Failed execution, with a reason free of payload contents.
+    Failed(String),
     Resize(Size),
     Cancel,
     Drained,
@@ -343,6 +345,47 @@ mod tests {
         .await
         .map_err(channel_error)??;
         assert_eq!(code, 143);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn pty_session_ends_with_its_foreground_program() -> Result<()> {
+        use crate::remote::process;
+        let (_a, _b, client, server) = pair().await?;
+        let tmp = tempfile::tempdir()?;
+        let settings = process::Settings {
+            cwd: tmp.path().to_owned(),
+            env: std::collections::BTreeMap::from([("PATH".into(), "/bin:/usr/bin".into())]),
+        };
+        let remote = async {
+            let mut ch = Control::open(&client).await?;
+            ch.send(&Frame::Ready(true)).await?;
+            // The background job keeps the terminal open long after the exit.
+            let argv = ["/bin/sh", "-c", "echo before; sleep 30 & exit 6"];
+            process::pty(
+                &client,
+                &mut ch,
+                settings,
+                argv.map(String::from).to_vec(),
+                Size { rows: 25, cols: 80 },
+            )
+            .await
+        };
+        let local = async {
+            let mut ch = Control::accept(&server).await?;
+            assert!(matches!(ch.receive().await?, Frame::Ready(true)));
+            let _input = writer(&server, INPUT).await?;
+            let mut out = reader(&server, OUTPUT).await?;
+            let seen = out.read_to_end(128).await.map_err(channel_error)?;
+            assert!(seen.windows(6).any(|w| w == b"before"));
+            Ok(())
+        };
+        let (code, ()) = tokio::time::timeout(Duration::from_secs(10), async {
+            tokio::try_join!(remote, local)
+        })
+        .await
+        .map_err(channel_error)??;
+        assert_eq!(code, 6);
         Ok(())
     }
 

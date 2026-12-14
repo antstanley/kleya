@@ -127,7 +127,11 @@ impl Registry {
         super::trust::nonce_bytes(&pending.nonce)?;
         let instances = cloud.instances_by_launch_nonce(&pending.nonce).await?;
         let [instance] = instances.as_slice() else {
-            return Err(failure("unresolved launch: no unique client token match. Inspect provider records before retrying"));
+            return Err(kleya_core::Error::Io(std::io::Error::other(format!(
+                "unresolved launch: no unique client token match. Inspect provider records. \
+                 Once no instance from that launch exists, remove {}",
+                self.journal().display()
+            ))));
         };
         if transport(instance, false)? != Transport::Service {
             return Err(failure("unresolved launch transport"));

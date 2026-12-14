@@ -15,6 +15,7 @@ use kleya_core::{
     Error, Result,
 };
 use std::{
+    cell::Cell,
     io::{self, Write},
     time::Duration,
 };
@@ -31,26 +32,62 @@ pub enum Action {
     Revoke,
 }
 
+// The service is trusted, but its text still reaches a terminal.
+fn printable(reason: &str) -> String {
+    reason
+        .chars()
+        .filter(|c| !c.is_control())
+        .take(200)
+        .collect()
+}
+
 fn response(frame: Frame) -> Result<Frame> {
     match frame {
-        Frame::Invalid => Err(invalid(
-            "remote input rejected or no terminal adapter configured",
-        )),
-        Frame::Failed => Err(failure("remote execution failed")),
+        Frame::Invalid(reason) => Err(invalid(&format!(
+            "remote rejected the request: {}",
+            printable(&reason)
+        ))),
+        Frame::Failed(reason) => Err(Error::Io(io::Error::other(format!(
+            "remote execution failed: {}",
+            printable(&reason)
+        )))),
         other => Ok(other),
     }
 }
 
-struct Label(u16, &'static str);
-impl Write for Label {
+/// Prefix every line of one job channel, including lines split across reads.
+struct Label<W> {
+    step: u16,
+    channel: &'static str,
+    midline: bool,
+    out: W,
+}
+impl<W: Write> Label<W> {
+    fn new(step: u16, channel: &'static str, out: W) -> Self {
+        Self {
+            step,
+            channel,
+            midline: false,
+            out,
+        }
+    }
+}
+impl<W: Write> Write for Label<W> {
     fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-        let mut err = io::stderr().lock();
-        write!(err, "[step {} {}] ", self.0, self.1)?;
-        err.write_all(bytes)?;
+        // One buffer per read keeps a line whole against the other channel.
+        let mut text = Vec::with_capacity(bytes.len() + 32);
+        for line in bytes.split_inclusive(|&b| b == b'\n') {
+            if !self.midline {
+                write!(text, "[step {} {}] ", self.step, self.channel)?;
+            }
+            text.extend_from_slice(line);
+            self.midline = !line.ends_with(b"\n");
+        }
+        self.out.write_all(&text)?;
         Ok(bytes.len())
     }
     fn flush(&mut self) -> io::Result<()> {
-        io::stderr().flush()
+        self.out.flush()
     }
 }
 
@@ -59,17 +96,17 @@ async fn step(conn: &Connection, ch: &mut Control, n: u16) -> Result<()> {
         let out = wire::reader(conn, wire::OUTPUT).await?;
         let err = wire::reader(conn, wire::STDERR).await?;
         tokio::try_join!(
-            process::sink(out, Label(n, "stdout")),
-            process::sink(err, Label(n, "stderr"))
+            process::sink(out, Label::new(n, "stdout", io::stderr())),
+            process::sink(err, Label::new(n, "stderr", io::stderr()))
         )?;
         Ok(())
     };
     let done = async {
         match ch.receive().await? {
             Frame::StepDone => Ok(()),
-            Frame::Failed => Err(Error::Io(io::Error::other(format!(
-                "remote step {n} failed"
-            )))),
+            Frame::Failed(reason) | Frame::Invalid(reason) => Err(Error::Io(io::Error::other(
+                format!("remote step {n} failed: {}", printable(&reason)),
+            ))),
             _ => Err(protocol()),
         }
     };
@@ -271,6 +308,7 @@ async fn operations(
     actions: Vec<Action>,
     deadline: Instant,
     work: bool,
+    settled: &Cell<Option<i32>>,
 ) -> Result<i32> {
     if work {
         timeout_at(deadline, async {
@@ -325,22 +363,15 @@ async fn operations(
             break;
         }
     }
+    // Every requested operation has reported its result. The closing
+    // handshake is a courtesy: a command that stops the service or the box
+    // must still return its own status.
+    settled.set(Some(code));
     let close = async {
         ch.send(&Frame::Close).await?;
-        if !matches!(ch.receive().await?, Frame::Closed) {
-            return Err(protocol());
-        }
-        Ok(())
+        ch.receive().await
     };
-    if work {
-        timeout(Duration::from_secs(30), close)
-            .await
-            .map_err(|_| failure("service close timed out"))??;
-    } else {
-        timeout_at(deadline, close)
-            .await
-            .map_err(|_| expired(false))??;
-    }
+    let _ = timeout(Duration::from_secs(5), close).await;
     Ok(code)
 }
 
@@ -360,17 +391,29 @@ pub async fn run(
     ()=cancel.cancelled()=>return Err(Error::Cancelled{instance}),
     r=timeout_at(deadline,admit(endpoint,a))=>r.map_err(|_|expired(work))??,
     };
+    let settled = Cell::new(None);
     tokio::select! {
     biased;
     ()=cancel.cancelled()=>{c.close(1u32.into(),b"cancelled");Err(Error::Cancelled{instance})}
-    r=operations(&c,&mut ch,a,actions,deadline,work)=>r,
-    _=wire::heartbeat(&c,true)=>Err(failure("lost service heartbeat")),
+    r=operations(&c,&mut ch,a,actions,deadline,work,&settled)=>r,
+    _=wire::heartbeat(&c,true)=>settled.get().ok_or_else(||failure("lost service heartbeat")),
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn labels_every_line_across_split_reads() -> io::Result<()> {
+        let mut label = Label::new(3, "stdout", Vec::new());
+        label.write_all(b"one\ntwo\npar")?;
+        label.write_all(b"tial\n\xff")?;
+        assert_eq!(
+            label.out,
+            b"[step 3 stdout] one\n[step 3 stdout] two\n[step 3 stdout] partial\n[step 3 stdout] \xff"
+        );
+        Ok(())
+    }
     #[test]
     fn literal_command_limits_include_frame_overhead() -> Result<()> {
         let mut args = vec!["program".into()];

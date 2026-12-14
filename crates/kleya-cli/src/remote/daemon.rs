@@ -20,6 +20,7 @@ use tokio_util::sync::CancellationToken;
 
 const STATE: &str = "/var/lib/kleya";
 const HOME: &str = "/home/ec2-user";
+const DIAL: Duration = Duration::from_secs(6);
 
 pub async fn run(fingerprint: bool, cancel: CancellationToken) -> Result<()> {
     let state = Path::new(STATE);
@@ -106,7 +107,11 @@ async fn serve(
 ) -> Result<()> {
     let mut delay = 1u64;
     while b.state != State::Revoked {
-        if let Ok(c) = endpoint.connect(b.controller, wire::ALPN).await {
+        // A dial that began while the controller was offline keeps trying stale
+        // paths until the transport gives up. Bound it so a returning
+        // controller is found by a fresh attempt.
+        let dial = tokio::time::timeout(DIAL, endpoint.connect(b.controller, wire::ALPN)).await;
+        if let Ok(Ok(c)) = dial {
             let paired =
                 tokio::time::timeout(Duration::from_secs(90), authenticate(endpoint, &c, b, path))
                     .await;
@@ -198,8 +203,8 @@ async fn session(
                 }
                 let response = match execute(c, ch, store, request).await {
                     Ok(frame) => frame,
-                    Err(Error::ConfigInvalid { .. }) => Frame::Invalid,
-                    Err(_) => Frame::Failed,
+                    Err(e @ Error::ConfigInvalid { .. }) => Frame::Invalid(reason(&e)),
+                    Err(e) => Frame::Failed(reason(&e)),
                 };
                 let failed = !matches!(response, Frame::Finished(0) | Frame::Created(_));
                 ch.send(&response).await?;
@@ -210,6 +215,18 @@ async fn session(
             _ => return Err(protocol()),
         }
     }
+}
+
+/// Describe a failure to the controller without argv, environment, file
+/// contents or paths. Operating system errors are reduced to their category.
+fn reason(error: &Error) -> String {
+    let text = match error {
+        Error::ConfigInvalid { reason } => reason.clone(),
+        Error::Io(e) if e.kind() == std::io::ErrorKind::Other => e.to_string(),
+        Error::Io(e) => e.kind().to_string(),
+        _ => "internal error".into(),
+    };
+    text.chars().filter(|c| !c.is_control()).take(200).collect()
 }
 
 async fn blocking<T: Send + 'static>(

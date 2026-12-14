@@ -188,7 +188,9 @@ pub async fn service(
         .await
         .map_err(|_| timeout())?;
         if let Err(e) = result {
-            channel.send(&Frame::Failed).await?;
+            channel
+                .send(&Frame::Failed("enrollment proof unavailable".into()))
+                .await?;
             return Err(e);
         }
         frame = channel.receive().await?;

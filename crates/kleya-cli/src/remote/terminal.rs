@@ -102,14 +102,28 @@ pub async fn launch(mut command: Command, format: AdapterResult) -> Result<Strin
             .kill_on_drop(true)
             .spawn()?;
         let mut output = Vec::new();
-        child
+        let mut stdout = child
             .stdout
             .take()
             .ok_or_else(malformed)?
-            .take(FRAME_MAX as u64 + 1)
-            .read_to_end(&mut output)
-            .await?;
-        if output.len() > FRAME_MAX || !child.wait().await?.success() {
+            .take(FRAME_MAX as u64 + 1);
+        let status = {
+            let read = stdout.read_to_end(&mut output);
+            tokio::pin!(read);
+            tokio::select! {
+                result = &mut read => {
+                    result?;
+                    child.wait().await?
+                }
+                status = child.wait() => {
+                    // A launcher may leave a session daemon holding its
+                    // stdout. Its own exit completes the creation result.
+                    let _ = tokio::time::timeout(Duration::from_millis(500), &mut read).await;
+                    status?
+                }
+            }
+        };
+        if output.len() > FRAME_MAX || !status.success() {
             return Err(malformed());
         }
         parse(output, format)
@@ -136,6 +150,12 @@ mod tests {
             )?,
             "session:123"
         );
+        // The launcher exits while a background process keeps its stdout open.
+        let mut cmd = Command::new("/bin/sh");
+        cmd.args(["-c", "echo detached; sleep 20 &"]);
+        let started = std::time::Instant::now();
+        assert_eq!(launch(cmd, AdapterResult::Line).await?, "detached");
+        assert!(started.elapsed() < Duration::from_secs(10));
         for bad in ["", "one\ntwo", "\x1b[0m"] {
             assert!(parse(bad.as_bytes().to_vec(), AdapterResult::Line).is_err());
         }

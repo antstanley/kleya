@@ -48,8 +48,11 @@ pub fn identity(dir: &Path, create: bool) -> Result<SecretKey> {
     if let Some(data) = optional(&path, 32)? {
         let bytes = Zeroizing::new(data);
         let meta = path.symlink_metadata()?;
+        // A root console may read an existing key, for example to print the
+        // fingerprint. Only the owner may create or replace one.
+        let user = rustix::process::geteuid();
         if meta.mode() & 0o077 != 0
-            || meta.uid() != rustix::process::geteuid().as_raw()
+            || (meta.uid() != user.as_raw() && (create || !user.is_root()))
             || meta.nlink() != 1
         {
             return Err(failure("insecure endpoint key permissions"));

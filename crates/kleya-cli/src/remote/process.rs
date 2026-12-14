@@ -127,7 +127,12 @@ pub async fn pipes(
         })
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
-        .spawn()?;
+        .spawn()
+        .map_err(|e| match e.kind() {
+            io::ErrorKind::NotFound => failure("program not found"),
+            io::ErrorKind::PermissionDenied => failure("program is not executable"),
+            _ => e.into(),
+        })?;
     let mut group = Group::new(child.id())?;
     let stdout = child.stdout.take().ok_or_else(protocol)?;
     let stderr = child.stderr.take().ok_or_else(protocol)?;
@@ -161,11 +166,18 @@ pub async fn pipes(
 }
 
 const CHUNK: usize = 16 * 1024;
+const DRAIN: Duration = Duration::from_millis(500);
 const QUEUE: usize = 8;
 
 /// Blocking OS descriptors have dedicated workers, never the async runtime's
 /// stdin handle (which otherwise prevents shutdown while a read is pending).
-pub async fn source(mut source: impl Read + Send + 'static, mut stream: SendStream) -> Result<()> {
+pub async fn source(source: impl Read + Send + 'static, mut stream: SendStream) -> Result<()> {
+    pump(source, &mut stream).await?;
+    stream.finish().map_err(channel_error)
+}
+
+/// Copy until end of input, leaving the stream open for the caller to finish.
+async fn pump(mut source: impl Read + Send + 'static, stream: &mut SendStream) -> Result<()> {
     let (tx, mut rx) = mpsc::channel(QUEUE);
     std::thread::Builder::new().spawn(move || loop {
         let mut bytes = vec![0; CHUNK];
@@ -185,7 +197,7 @@ pub async fn source(mut source: impl Read + Send + 'static, mut stream: SendStre
     while let Some(data) = rx.recv().await {
         stream.write_all(&data?).await.map_err(channel_error)?;
     }
-    stream.finish().map_err(channel_error)
+    Ok(())
 }
 
 pub async fn sink(
@@ -270,13 +282,29 @@ pub async fn pty(
     });
     let reader = master.try_clone_reader().map_err(channel_error)?;
     let writer = master.take_writer().map_err(channel_error)?;
-    let output = wire::writer(c, wire::OUTPUT).await?;
+    let mut output = wire::writer(c, wire::OUTPUT).await?;
     let input = wire::reader(c, wire::INPUT).await?;
     let run = async {
-        let (status, ()) = tokio::try_join!(
-            async { wait.await.map_err(channel_error)? },
-            source(reader, output)
-        )?;
+        let mut wait = wait;
+        let status = {
+            let copy = pump(reader, &mut output);
+            tokio::pin!(copy);
+            tokio::select! {
+                result = &mut copy => {
+                    result?;
+                    (&mut wait).await.map_err(channel_error)??
+                }
+                status = &mut wait => {
+                    let status = status.map_err(channel_error)??;
+                    // The session ends with its foreground program. A background
+                    // job may keep the terminal open indefinitely, so only
+                    // collect output that is already on its way.
+                    let _ = tokio::time::timeout(DRAIN, &mut copy).await;
+                    status
+                }
+            }
+        };
+        output.finish().map_err(channel_error)?;
         Ok::<_, kleya_core::Error>(status)
     };
     let feed = async {

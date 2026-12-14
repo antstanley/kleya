@@ -203,6 +203,8 @@ echo session-id"#;
             "eu-west-1",
             "--profile",
             "lab",
+            "--expected-account",
+            op.registry.account.as_str(),
             "remote",
             "harness",
             "--pty",
@@ -212,5 +214,55 @@ echo session-id"#;
             "$HOME a"
         ]
     );
+    Ok(())
+}
+
+#[tokio::test]
+async fn unresolved_launch_never_locks_out_a_bound_box() -> Result<()> {
+    use kleya_cli::{clap_args::RemoteCommand, remote::operator::Operator};
+    use tokio::time::{Duration, Instant};
+    use tokio_util::sync::CancellationToken;
+
+    let f = Fixture::new()?;
+    let id = f.submit().await?;
+    let mut binding = f.registry.finish(&id, &f.pending)?;
+    binding.commit(&f.registry.path(&id), iroh::SecretKey::generate().public())?;
+    // A later launch failed ambiguously and left its journal behind.
+    f.registry.begin(&Pending {
+        nonce: hex::encode(trust::random()?),
+        ..f.pending.clone()
+    })?;
+    let bound = f.cloud.instance_describe(&id).await?;
+    let adapter = f.registry.root.join("echo.json");
+    std::fs::write(
+        &adapter,
+        r#"{"name":"echo","launch":["/bin/echo","session"],"result":"line"}"#,
+    )?;
+    let sdk = aws_config::SdkConfig::builder().build();
+    let cancel = CancellationToken::new();
+    let op = Operator {
+        sdk: &sdk,
+        cloud: &f.cloud,
+        registry: f.registry,
+        cancel: &cancel,
+        profile: None,
+    };
+    let action = RemoteCommand::Terminal {
+        handle: "dev".into(),
+        local_adapter: Some(adapter),
+        argv: vec!["true".into()],
+    };
+    let until = Instant::now() + Duration::from_secs(30);
+    assert_eq!(op.access(&bound, Some(&action), until).await?, 0);
+    // The journal still refuses a new launch and names the file to inspect.
+    let refused = op.registry.reconcile(&f.cloud, true).await;
+    assert!(matches!(&refused, Err(Error::Io(e)) if e.to_string().contains("launch.json")));
+    // A target without its own trust record stops at the unresolved launch.
+    let mut unbound = bound.clone();
+    unbound.id = InstanceId::new("i-0123456789abcdef0")?;
+    assert!(matches!(
+        op.access(&unbound, Some(&action), until).await,
+        Err(Error::Io(e)) if e.to_string().contains("unresolved launch")
+    ));
     Ok(())
 }

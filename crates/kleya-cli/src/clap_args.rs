@@ -17,6 +17,15 @@ pub struct Cli {
     /// Select the compute provider (aws only)
     #[arg(long, global = true, hide_env_values = true, env = "KLEYA_PROVIDER")]
     pub provider: Option<String>,
+    /// Refuse to run under any other AWS account. Set by local terminal handoff
+    #[arg(
+        long,
+        global = true,
+        hide = true,
+        hide_env_values = true,
+        env = "KLEYA_EXPECTED_ACCOUNT"
+    )]
+    pub expected_account: Option<String>,
     /// Increase diagnostics (-v debug, -vv trace)
     #[arg(short = 'v', long = "verbose", action = clap::ArgAction::Count, global = true)]
     pub verbose: u8,

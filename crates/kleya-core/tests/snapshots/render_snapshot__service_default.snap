@@ -384,7 +384,6 @@ Wants=network-online.target
 [Service]
 User=ec2-user
 WorkingDirectory=/home/ec2-user
-UMask=0077
 ExecStartPre=+/usr/local/libexec/kleya-check-ssh
 ExecStart=/usr/local/bin/kleya service
 Restart=on-failure

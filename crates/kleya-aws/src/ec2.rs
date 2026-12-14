@@ -82,10 +82,40 @@ pub fn definitive_refusal(error: &kleya_core::Error) -> bool {
                     | "VcpuLimitExceeded"
                     | "MaxSpotInstanceCountExceeded"
                     | "Unsupported"
+                    | "UnsupportedOperation"
                     | "InvalidInstanceType"
+                    | "InvalidParameter"
+                    | "MissingParameter"
+                    | "InvalidAMIID.Malformed"
+                    | "InvalidAMIID.Unavailable"
+                    | "InvalidSubnetID.NotFound"
+                    | "InvalidGroup.NotFound"
+                    | "InsufficientFreeAddressesInSubnet"
+                    | "InstanceLimitExceeded"
+                    | "SpotMaxPriceTooLow"
+                    | "OptInRequired"
+                    | "PendingVerification"
+                    | "Blocked"
+                    | "AuthFailure"
             )
         )
     })
+}
+
+/// Reads lag behind `RunInstances`. Only a wait on a known ID may tolerate this.
+fn not_yet_visible(error: &kleya_core::Error) -> bool {
+    type LookupError = aws_sdk_ec2::error::SdkError<
+        aws_sdk_ec2::operation::describe_instances::DescribeInstancesError,
+    >;
+    match error {
+        kleya_core::Error::InstanceNotFound { .. } => true,
+        kleya_core::Error::Adapter { source, .. } => {
+            matches!(source.downcast_ref::<AwsError>(), Some(AwsError::Sdk(err))
+                if err.downcast_ref::<LookupError>()
+                    .is_some_and(|e| e.code() == Some("InvalidInstanceID.NotFound")))
+        }
+        _ => false,
+    }
 }
 
 fn sdk<E: std::error::Error + Send + Sync + 'static>(e: E) -> AwsError {
@@ -430,9 +460,12 @@ impl CloudCompute for AwsEc2 {
         let mut attempts: u32 = 0;
         loop {
             attempts = attempts.saturating_add(1);
-            let inst = self.instance_describe(id).await?;
-            if matches!(inst.state, InstanceState::Running) {
-                return Ok(inst);
+            // A new instance can be invisible to reads for a few seconds.
+            match self.instance_describe(id).await {
+                Ok(inst) if matches!(inst.state, InstanceState::Running) => return Ok(inst),
+                Ok(_) => {}
+                Err(e) if not_yet_visible(&e) => {}
+                Err(e) => return Err(e),
             }
             if start.elapsed() >= deadline.timeout || attempts >= max_attempts {
                 return Err(kleya_core::Error::LaunchWaitTimeout {

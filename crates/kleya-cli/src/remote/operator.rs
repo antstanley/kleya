@@ -182,10 +182,11 @@ impl<'a> Operator<'a> {
         cloud: &'a dyn CloudCompute,
         region: &str,
         profile: Option<&'a str>,
+        expected: Option<&str>,
         cancel: &'a CancellationToken,
     ) -> Result<Self> {
         let account = kleya_aws::enrollment::account(sdk).await?;
-        if std::env::var("KLEYA_EXPECTED_ACCOUNT").is_ok_and(|expected| account != expected) {
+        if expected.is_some_and(|expected| account != expected) {
             return Err(invalid("AWS account changed before terminal handoff"));
         }
         Ok(Self {
@@ -441,7 +442,14 @@ impl<'a> Operator<'a> {
     ) -> Result<i32> {
         let id = &instance.id;
         let lock = trust::lock(&self.registry.root)?;
-        self.registry.reconcile(self.cloud, false).await?;
+        if let Err(e) = self.registry.reconcile(self.cloud, false).await {
+            // An unresolved launch refuses new launches and its own enrollment.
+            // It must not lock out a box that already holds a trust record.
+            if self.registry.read(id)?.is_none() {
+                return Err(e);
+            }
+            eprintln!("warning: {e}");
+        }
         if instance.state == InstanceState::Terminated {
             self.registry.forget(id)?;
             return Err(failure("instance terminated"));
@@ -516,6 +524,8 @@ impl<'a> Operator<'a> {
             .arg(std::env::current_exe()?)
             .args(["--provider", "aws", "--region", &self.registry.region]);
         cmd.args(["--profile", self.profile.unwrap_or("default")]);
+        // A terminal may start the command without this process environment.
+        cmd.args(["--expected-account", &self.registry.account]);
         cmd.args(["remote", "harness", "--pty", id.as_str(), "--"])
             .args(argv);
         let reference = tokio::select! {
