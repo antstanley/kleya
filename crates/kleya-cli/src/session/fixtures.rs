@@ -23,6 +23,8 @@ fn isolated_sources() {
         .env("KLEYA_SOURCE_FIXTURE", "1")
         .env("AWS_PROFILE", "provisioning")
         .env("GH_TOKEN", "ambient")
+        .env("OP_SESSION", "synthetic-session")
+        .env("OP_SERVICE_ACCOUNT_TOKEN", "ambient")
         .args(["--exact", NAME, "--nocapture"]);
     if let Some(path) = std::env::var_os("LLVM_PROFILE_FILE") {
         cmd.env("LLVM_PROFILE_FILE", path);
@@ -75,7 +77,7 @@ esac"#,
     fs::create_dir_all(".config/gh").unwrap();
     fs::write(
         ".config/gh/hosts.yml",
-        "github.com:\n  user: alice\n  users:\n    alice: {}\n",
+        "other.example: {}\ngithub.com:\n  git_protocol: https\n  user: alice\n  users:\n    alice:\n",
     )
     .unwrap();
     let mut count = 0;
@@ -102,6 +104,13 @@ esac"#,
     )
     .unwrap();
     assert!(authorize(&p, None, &mut |_| true, || Ok(())).is_err());
+    for host in [
+        "github.com:\n  user: alice\n  users:\n    alice:\n      oauth_token: synthetic\n",
+        "github.com:\n  user: alice\n  oauth_token: synthetic\n  users:\n    alice: {}\n",
+    ] {
+        fs::write(".config/gh/hosts.yml", host).unwrap();
+        assert!(authorize(&p, None, &mut |_| unreachable!(), || unreachable!()).is_err());
+    }
     assert_eq!(fs::read_to_string("calls").unwrap(), "github\ngoogle\n");
     git();
     daemon();
@@ -134,10 +143,18 @@ fn git() {
     assert_eq!(packet.values.len(), 1);
     assert_eq!(packet.values["GIT_AUTHOR_NAME"], "Alice");
     script(Path::new("ssh-add"), "echo '256 other'");
-    assert!(Prepared {
+    let prepared = Prepared {
         fingerprint: packet.fingerprint,
         data: String::new(),
-        expires: packet.expires
+        expires: packet.expires,
+    };
+    assert!(prepared.check().is_err());
+    script(Path::new("ssh-add"), &format!("echo '256 {fp} user'"));
+    script(Path::new("git"), "printf 'Alice\\n\\n'");
+    assert!(authorize(&p, None, &mut |_| true, || unreachable!()).is_err());
+    assert!(Prepared {
+        expires: 1,
+        ..prepared
     }
     .check()
     .is_err());
@@ -201,7 +218,13 @@ fn stores() {
     .unwrap();
     let field =
         serde_json::json!({"label":"kleya-agent","value":serde_json::to_string(&grant).unwrap()});
-    script(Path::new("op"), &format!("echo '{field}'"));
+    script(
+        Path::new("op"),
+        &format!(
+            r#"test "$OP_SESSION" = synthetic-session && test -z "$OP_SERVICE_ACCOUNT_TOKEN" || exit 2
+echo '{field}'"#
+        ),
+    );
     assert!(stores::issue(P::Op, selector, "agent", "alice").is_ok());
     script(
         Path::new("op"),
@@ -211,15 +234,21 @@ fn stores() {
 }
 
 fn azure() {
-    let selector = "https://dev.vault.azure.net/secrets/kleya/version";
-    let identity = "tenant/client";
+    let selector = "https://dev.vault.azure.net/secrets/kleya/0123456789abcdef0123456789abcdef";
+    let identity = "11111111-1111-4111-8111-111111111111/22222222-2222-4222-8222-222222222222";
     let grant = Grant {
         identity: identity.into(),
         verified: true,
         expires: 4_102_444_800,
         values: BTreeMap::from([
-            ("AZURE_TENANT_ID".into(), "tenant".into()),
-            ("AZURE_CLIENT_ID".into(), "client".into()),
+            (
+                "AZURE_TENANT_ID".into(),
+                "11111111-1111-4111-8111-111111111111".into(),
+            ),
+            (
+                "AZURE_CLIENT_ID".into(),
+                "22222222-2222-4222-8222-222222222222".into(),
+            ),
             ("AZURE_CLIENT_SECRET".into(), "synthetic".into()),
         ]),
     };

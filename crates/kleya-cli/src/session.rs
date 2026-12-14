@@ -196,7 +196,7 @@ fn authorize(
         let choice = Choice::resolve(preset, provider, plan.credential_sources.get(preset))?;
         let (public, git) = choice.describe().map_err(|e| choice.diagnostic(e))?;
         if !public.verified || !verify_identity(preset, &public.identity) {
-            return Err(invalid("unverified session identity"));
+            return Err(choice.diagnostic(invalid("unverified session identity")));
         }
         let label = if preset == "aws" {
             "AWS account/role"
@@ -211,8 +211,9 @@ fn authorize(
         )) {
             return Err(Error::UserAborted);
         }
+        let consent_time = now()?.as_secs();
         let approved = git.approve(ask)?;
-        identities.push((choice, public.identity, approved, now()?.as_secs()));
+        identities.push((choice, public.identity, approved, consent_time));
     }
     // Consent is complete. Remove disabled grants even if issuance later fails.
     cleanup()?;
@@ -226,7 +227,7 @@ fn authorize(
     for (choice, identity, approved, consent_time) in identities {
         let preset = choice.preset;
         if preset == "git" {
-            verify_agent(&identity)?;
+            verify_agent(&identity).map_err(|e| choice.diagnostic(e))?;
             packet.fingerprint = Some(identity.clone());
         }
         let grant = choice
@@ -237,9 +238,9 @@ fn authorize(
             || !allowed(preset, &grant)
             || grant.expires <= now()?.as_secs()
         {
-            return Err(invalid(
+            return Err(choice.diagnostic(invalid(
                 "session authorization invalid, expired or identity changed",
-            ));
+            )));
         }
         if preset == "git" && provider.is_none() {
             packet.expires = packet.expires.min(consent_time + 900);

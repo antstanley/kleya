@@ -119,7 +119,7 @@ impl<'a> Choice<'a> {
                 (key, Git::read()?)
             }
             Backend::Builtin(_, _, Some(identity)) => (identity.to_owned(), empty),
-            Backend::Builtin(P::Gh, host, None) => (unique_login(host)?, empty),
+            Backend::Builtin(P::Gh, "github.com", None) => (unique_login()?, empty),
             Backend::Builtin(_, _, None) => return Err(denied()),
         };
         Ok((
@@ -237,30 +237,50 @@ fn aws(provider: P, selector: &str, identity: &str) -> Result<Grant> {
 
 // Discovery reads the public account index only. Do not invoke auth status,
 // which checks credentials and can silently refresh them.
-fn unique_login(host: &str) -> Result<String> {
+fn unique_login() -> Result<String> {
+    #[derive(Deserialize)]
+    struct Index {
+        #[serde(rename = "github.com")]
+        github: Host,
+    }
     #[derive(Deserialize)]
     struct Host {
-        // Account names alone are public metadata. Discard all field values.
-        #[allow(clippy::zero_sized_map_values)]
-        users: BTreeMap<String, serde::de::IgnoredAny>,
+        #[serde(deserialize_with = "kleya_core::sources::unique_map")]
+        users: BTreeMap<String, Option<Account>>,
         user: String,
+        #[serde(flatten)]
+        account: Account,
+    }
+    #[derive(Deserialize)]
+    struct Account {
+        oauth_token: Option<serde::de::IgnoredAny>,
+        refresh_token: Option<serde::de::IgnoredAny>,
+    }
+    impl Account {
+        fn inline_credentials(&self) -> bool {
+            self.oauth_token.is_some() || self.refresh_token.is_some()
+        }
     }
     let dir = std::env::var_os("GH_CONFIG_DIR")
         .map(std::path::PathBuf::from)
         .or_else(|| std::env::var_os("XDG_CONFIG_HOME").map(|v| Path::new(&v).join("gh")))
-        .unwrap_or(stores::home()?.join(".config/gh"));
+        .map_or_else(|| stores::home().map(|p| p.join(".config/gh")), Ok)?;
+    if !dir.is_absolute() {
+        return Err(denied());
+    }
     let data = stores::read(&dir.join("hosts.yml"))?;
-    let hosts: BTreeMap<String, Host> =
-        serde_saphyr::from_str(std::str::from_utf8(&data).map_err(|_| denied())?)
-            .map_err(|_| denied())?;
-    let h = hosts.get(host).ok_or_else(denied)?;
-    if h.users.len() != 1
+    let hosts: Index = serde_saphyr::from_str(std::str::from_utf8(&data).map_err(|_| denied())?)
+        .map_err(|_| denied())?;
+    let h = hosts.github;
+    if h.account.inline_credentials()
+        || h.users.len() != 1
         || !h.users.contains_key(&h.user)
+        || h.users.values().flatten().any(Account::inline_credentials)
         || !kleya_core::sources::valid_identity("github", &h.user)
     {
         return Err(denied());
     }
-    Ok(h.user.clone())
+    Ok(h.user)
 }
 
 fn bearer(s: &str) -> Result<()> {
@@ -384,4 +404,19 @@ fn google(account: &str) -> Result<Grant> {
         expires: info.exp.parse().map_err(|_| denied())?,
         values: Fields::from([("CLOUDSDK_AUTH_ACCESS_TOKEN".into(), token)]),
     })
+}
+
+#[cfg(test)]
+#[test]
+fn github_requires_one_authoritative_expiry_and_exact_login() {
+    let expiry = "GitHub-Authentication-Token-Expiration: 2100-01-01 00:00:00 UTC\r\n";
+    let response = format!("HTTP/2 200 OK\r\n{expiry}\r\n{{\"login\":\"alice\"}}");
+    for bad in [
+        response.replace("alice", "bob"),
+        response.replace(expiry, ""),
+        response.replace(expiry, &expiry.repeat(2)),
+        response.replace("200", "302"),
+    ] {
+        assert!(github_response(bad.as_bytes(), "synthetic".into(), "alice").is_err());
+    }
 }

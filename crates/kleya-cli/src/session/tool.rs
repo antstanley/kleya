@@ -17,6 +17,9 @@ pub(super) fn run<T: Send>(future: impl Future<Output = Result<T>> + Send) -> Re
     std::thread::scope(|scope| {
         scope
             .spawn(move || {
+                // RUST_LOG may enable verbose SDK traces. Only our redacted
+                // diagnostics should escape the isolated provider worker.
+                let _guard = tracing::dispatcher::set_default(&tracing::Dispatch::none());
                 let runtime = tokio::runtime::Builder::new_current_thread()
                     .enable_all()
                     .build()
@@ -42,6 +45,7 @@ pub(super) fn local(program: &str, args: &[&str]) -> Command {
         "TMPDIR",
         "XDG_RUNTIME_DIR",
         "XDG_CONFIG_HOME",
+        "DBUS_SESSION_BUS_ADDRESS",
         "SSH_AUTH_SOCK",
         "GH_CONFIG_DIR",
         "CLOUDSDK_CONFIG",
@@ -61,10 +65,19 @@ pub(super) fn local(program: &str, args: &[&str]) -> Command {
 }
 
 pub(super) fn capture(command: Command, input: &[u8]) -> Result<Vec<u8>> {
-    run(exchange(command, input, TIMEOUT))
+    run(exchange(command, input, TIMEOUT, false))
 }
 
-async fn exchange(command: Command, input: &[u8], timeout: Duration) -> Result<Vec<u8>> {
+pub(super) fn bridge_capture(command: Command, input: &[u8]) -> Result<Vec<u8>> {
+    run(exchange(command, input, TIMEOUT, true))
+}
+
+async fn exchange(
+    command: Command,
+    input: &[u8],
+    timeout: Duration,
+    bridge: bool,
+) -> Result<Vec<u8>> {
     let failure = || io("session helper transport failed");
     let mut child = tokio::process::Command::from(command)
         .process_group(0)
@@ -93,6 +106,9 @@ async fn exchange(command: Command, input: &[u8], timeout: Duration) -> Result<V
             return Err(invalid("oversized provider output"));
         }
         let status = child.wait().await.map_err(|_| failure())?;
+        if bridge && status.code() == Some(74) {
+            return Err(failure());
+        }
         if !status.success() {
             return Err(invalid("session authorization unavailable"));
         }
@@ -111,7 +127,12 @@ async fn exchange(command: Command, input: &[u8], timeout: Duration) -> Result<V
 
 pub(super) fn text(cmd: Command) -> Result<String> {
     String::from_utf8(capture(cmd, &[])?)
-        .map(|s| s.trim_end_matches(['\r', '\n']).to_owned())
+        .map(|mut s| {
+            if s.ends_with('\n') {
+                s.pop();
+            }
+            s
+        })
         .map_err(|_| invalid("invalid provider response"))
 }
 
@@ -125,9 +146,23 @@ mod tests {
                 local("sh", &["-c", script]),
                 &[],
                 Duration::from_millis(250),
+                false,
             )
             .await;
             assert!(result.is_err());
         }
+    }
+
+    #[test]
+    fn bridge_transport_status_is_distinct_from_refusal() {
+        let cmd = || local("sh", &["-c", "exit 74"]);
+        assert!(matches!(
+            bridge_capture(cmd(), &[]),
+            Err(super::super::Error::Io(_))
+        ));
+        assert!(matches!(
+            capture(cmd(), &[]),
+            Err(super::super::Error::ConfigInvalid { .. })
+        ));
     }
 }

@@ -74,9 +74,10 @@ pub(super) fn issue(provider: P, selector: &str, preset: &str, identity: &str) -
                 ],
             );
             cmd.env("OP_BIOMETRIC_UNLOCK_ENABLED", "false");
-            let session = format!("OP_SESSION_{account}");
-            if let Some(value) = std::env::var_os(&session) {
-                cmd.env(session, value);
+            for session in ["OP_SESSION".to_owned(), format!("OP_SESSION_{account}")] {
+                if let Some(value) = std::env::var_os(&session) {
+                    cmd.env(session, value);
+                }
             }
             let field: Field = parse(&tool::capture(cmd, &[])?)?;
             if field.label != format!("kleya-{preset}") {
@@ -131,16 +132,7 @@ fn azure(selector: &str) -> Result<Vec<u8>> {
             "--only-show-errors",
         ],
     ))?;
-    if !matches!(
-        suffix.as_str(),
-        ".vault.azure.net"
-            | ".vault.azure.cn"
-            | ".vault.usgovcloudapi.net"
-            | ".vault.microsoftazure.de"
-    ) || !domain
-        .strip_suffix(&suffix)
-        .is_some_and(|v| !v.is_empty() && !v.contains('.'))
-    {
+    if domain.split_once('.').map(|(_, s)| s) != suffix.strip_prefix('.') {
         return Err(denied());
     }
     let value: String = parse(&tool::capture(
@@ -218,9 +210,49 @@ fn bridge(script: &[u8], sig: &[u8]) -> Result<String> {
     Ok(STANDARD.encode(utf16))
 }
 
+fn interop(release: &str, handlers: &Path) -> bool {
+    release.to_ascii_lowercase().contains("microsoft")
+        && std::fs::read_dir(handlers).is_ok_and(|entries| {
+            entries.flatten().any(|entry| {
+                entry
+                    .file_name()
+                    .to_string_lossy()
+                    .starts_with("WSLInterop")
+                    && std::fs::read_to_string(entry.path()).is_ok_and(|info| {
+                        info.lines().next() == Some("enabled")
+                            && info.lines().any(|line| line == "interpreter /init")
+                    })
+            })
+        })
+}
+
+fn windows_blob(response: &[u8]) -> Result<Vec<u8>> {
+    let blob = STANDARD.decode(response).map_err(|_| denied())?;
+    // CredWriteW accepts opaque blobs. GUI and cmdkey password entries use
+    // UTF-16LE, whereas an issuer can store the UTF-8 JSON bytes directly.
+    if blob.is_empty() || blob.len() > 2560 {
+        return Err(denied());
+    }
+    if !blob.contains(&0) {
+        return Ok(blob);
+    }
+    let (pairs, remainder) = blob.as_chunks::<2>();
+    if !remainder.is_empty() {
+        return Err(denied());
+    }
+    let units: Vec<_> = pairs.iter().copied().map(u16::from_le_bytes).collect();
+    String::from_utf16(&units)
+        .map(String::into_bytes)
+        .map_err(|_| denied())
+}
+
 fn windows(root: &Path, preset: &str, selector: &str) -> Result<Vec<u8>> {
     const PS: &str = "/mnt/c/Windows/System32/WindowsPowerShell/v1.0/powershell.exe";
-    if !Path::new("/proc/sys/fs/binfmt_misc/WSLInterop").exists() || !Path::new(PS).is_file() {
+    if !interop(
+        &std::fs::read_to_string("/proc/sys/kernel/osrelease").unwrap_or_default(),
+        Path::new("/proc/sys/fs/binfmt_misc"),
+    ) || !Path::new(PS).is_file()
+    {
         return Err(denied());
     }
     let code = bridge(
@@ -232,7 +264,7 @@ fn windows(root: &Path, preset: &str, selector: &str) -> Result<Vec<u8>> {
         return Err(denied());
     }
     let request = serde_json::json!({"sid":sid.trim(),"preset":preset,"selector":selector});
-    let response = tool::capture(
+    let response = tool::bridge_capture(
         tool::local(
             PS,
             &[
@@ -248,13 +280,43 @@ fn windows(root: &Path, preset: &str, selector: &str) -> Result<Vec<u8>> {
     match response.trim_ascii() {
         b"cancel" => Err(Error::UserAborted),
         b"denied" => Err(denied()),
-        value => STANDARD.decode(value).map_err(|_| denied()),
+        value => windows_blob(value),
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn wsl_interop_handlers_and_blob_encodings() {
+        let dir = tempfile::tempdir().unwrap();
+        let release = "6.6.87.2-microsoft-standard-WSL2";
+        for name in ["WSLInterop", "WSLInterop-late"] {
+            let path = dir.path().join(name);
+            for bad in [
+                "disabled\ninterpreter /init",
+                "enabled\ninterpreter /tmp/init",
+            ] {
+                std::fs::write(&path, bad).unwrap();
+                assert!(!interop(release, dir.path()));
+            }
+            std::fs::write(&path, "enabled\ninterpreter /init\nflags: PF\n").unwrap();
+            assert!(interop(release, dir.path()));
+            assert!(!interop("Linux", dir.path()));
+            std::fs::remove_file(path).unwrap();
+        }
+        let json = r#"{"secret":"λ🔑"}"#;
+        let wide: Vec<_> = json.encode_utf16().flat_map(u16::to_le_bytes).collect();
+        for data in [json.as_bytes(), wide.as_slice()] {
+            assert_eq!(
+                windows_blob(STANDARD.encode(data).as_bytes()).unwrap(),
+                json.as_bytes()
+            );
+        }
+        for bad in [vec![], vec![0, 0xd8], vec![b'{', 0, b'}'], vec![1; 2561]] {
+            assert!(windows_blob(STANDARD.encode(bad).as_bytes()).is_err());
+        }
+    }
     #[test]
     fn exact_keychain_lookup() {
         for result in [

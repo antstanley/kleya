@@ -85,17 +85,38 @@ fn host(s: &str) -> bool {
         && s.split('.')
             .all(|p| label(p, 63) && !p.contains('_') && !p.ends_with('-'))
 }
-fn id(s: &str) -> bool {
-    !s.is_empty() && s.len() <= 128 && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+fn hex_id(s: &str) -> bool {
+    s.len() == 32 && s.bytes().all(|b| b.is_ascii_hexdigit())
+}
+fn guid(s: &str) -> bool {
+    s.len() == 36
+        && s.bytes().enumerate().all(|(i, b)| match i {
+            8 | 13 | 18 | 23 => b == b'-',
+            _ => b.is_ascii_hexdigit(),
+        })
 }
 #[must_use]
 pub fn vault_host(uri: &str) -> Option<&str> {
     let mut parts = uri.strip_prefix("https://")?.split('/');
     let domain = parts.next()?;
+    let (vault, suffix) = domain.split_once('.')?;
     (host(domain)
+        && (3..=24).contains(&vault.len())
+        && vault.as_bytes()[0].is_ascii_alphabetic()
+        && !vault.contains("--")
+        && matches!(
+            suffix,
+            "vault.azure.net"
+                | "vault.azure.cn"
+                | "vault.usgovcloudapi.net"
+                | "vault.microsoftazure.de"
+        )
         && parts.next()? == "secrets"
-        && id(parts.next()?)
-        && id(parts.next()?)
+        && parts.next().is_some_and(|name| {
+            (1..=127).contains(&name.len())
+                && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        })
+        && hex_id(parts.next()?)
         && parts.next().is_none())
     .then_some(domain)
 }
@@ -113,22 +134,27 @@ pub fn valid_identity(preset: &str, s: &str) -> bool {
         "aws" => s.split_once('/').is_some_and(|(account, role)| {
             account.len() == 12
                 && account.bytes().all(|b| b.is_ascii_digit())
-                && !role.is_empty()
-                && !role.contains('/')
+                && (1..=64).contains(&role.len())
+                && !role.contains(['/', ':'])
         }),
         "git" => s.strip_prefix("SHA256:").is_some_and(|v| {
-            v.len() == 43
-                && v.bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || b"+/".contains(&b))
+            use base64::{engine::general_purpose::STANDARD_NO_PAD, Engine as _};
+            v.len() == 43 && STANDARD_NO_PAD.decode(v).is_ok()
         }),
         "azure" => s
             .split_once('/')
-            .is_some_and(|(tenant, client)| id(tenant) && id(client)),
+            .is_some_and(|(tenant, client)| guid(tenant) && guid(client)),
         "gcp" => s.split_once('@').is_some_and(|(user, domain)| {
-            !user.is_empty() && !user.starts_with('-') && host(domain)
+            !user.is_empty()
+                && !user.starts_with(['-', '.'])
+                && !user.ends_with('.')
+                && !user.contains("..")
+                && !user.contains([':', '/'])
+                && host(domain)
         }),
-        "github" => label(s, 100),
-        "cloudflare" | "agent" => true,
+        "github" => label(s, 100) && !s.contains('.') && !s.ends_with('-'),
+        "cloudflare" => hex_id(s),
+        "agent" => true,
         _ => false,
     }
 }
@@ -176,6 +202,25 @@ pub fn validate(sources: &SessionSources) -> Result<()> {
 mod tests {
     use super::*;
     #[test]
+    fn reject_malformed_authorities_before_attachment() {
+        for (preset, identity) in [
+            ("azure", "tenant/client"),
+            ("cloudflare", "token"),
+            ("aws", "111122223333/A:B"),
+            ("gcp", "a/b@example.com"),
+            ("github", "a.example"),
+            ("git", "SHA256:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAB"),
+        ] {
+            assert!(!valid_identity(preset, identity));
+        }
+        for uri in [
+            "https://dev.vault.azure.net/secrets/name/latest",
+            "https://dev.vault.example.org/secrets/name/0123456789abcdef0123456789abcdef",
+        ] {
+            assert!(vault_host(uri).is_none());
+        }
+    }
+    #[test]
     fn provider_matrix() {
         let ids =
             "aaaaaaaaaaaaaaaaaaaaaaaaaa/bbbbbbbbbbbbbbbbbbbbbbbbbb/cccccccccccccccccccccccccc";
@@ -187,7 +232,7 @@ mod tests {
             (Provider::Credsd, "dev", "aws"),
             (
                 Provider::Az,
-                "https://dev.vault.azure.net/secrets/name/version",
+                "https://dev.vault.azure.net/secrets/name/0123456789abcdef0123456789abcdef",
                 "azure",
             ),
             (Provider::Op, ids, "store"),
@@ -199,9 +244,12 @@ mod tests {
                 ("git", "SHA256:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"),
                 ("github", "alice"),
                 ("aws", "111122223333/Dev"),
-                ("azure", "tenant/client"),
+                (
+                    "azure",
+                    "11111111-1111-4111-8111-111111111111/22222222-2222-4222-8222-222222222222",
+                ),
                 ("gcp", "alice@example.com"),
-                ("cloudflare", "token"),
+                ("cloudflare", "0123456789abcdef0123456789abcdef"),
             ] {
                 let mut source = SessionSource {
                     provider,
