@@ -99,7 +99,15 @@ match (local_exists, cloud_fingerprint) {
 }
 ```
 
-A real launch reconciles the selected key before creating a template or running an instance. Both dry-run and launch read the provider template first. Only a real launch can generate or import a key. The request specifies the same name for the instance key and its kleya:key tag.
+A real launch reconciles the selected key before creating a template or running an instance. Both dry-run and launch read the provider template first. Only a real launch can generate or import a key. The request specifies the same name for the instance key and its `kleya:key` tag.
+
+Rechecking an existing template catches local or remote key drift before launch.
+`--regenerate-key` authorizes [deletion](04-provider-port.md#idempotency-contract)
+only for a cloud-only key, including a key selected from an existing template. It
+never bypasses a fingerprint mismatch. Deletion, generation and import are separate
+steps. If generation fails after deletion, the old registration is gone. If import
+fails after generation, the next launch observes the remaining local and cloud state.
+Dry-run skips these checks and cannot establish whether regeneration is needed.
 
 ---
 

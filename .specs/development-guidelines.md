@@ -102,7 +102,12 @@ Explain invariants, side effects and errors on public APIs. Update contracts, ex
 ## Repository hygiene
 
 Keep Cargo.lock aligned with dependency changes. Exclude credentials, private keys, build artifacts
-and local config. Keep historical drafts separate from the [canonical index](README.md).
+and local config. Never log secrets or full SSH argument lists. Explicit `connect --print`
+output is a user-requested result and can contain local paths and operator-supplied arguments.
+
+Keep every specification under [`.specs/`](README.md). Put proposals in [changes/](changes/).
+When a proposal lands, fold the outcome into the relevant pages. For withdrawals, record
+the decision on the owning page. Guides and plans under `docs/` link back here.
 Review generated workflow and action lock changes together.
 
 ## Guidelines for AI agents

@@ -1,6 +1,6 @@
 # Contributing to kleya
 
-This guide is written for both humans and coding agents. It covers the repo layout, required tooling, coding conventions, the test/CI gate, and the release process. The canonical design specification lives in [`.specs/`](.specs/) — numbered product pages and shared guidelines plus a JSON Schema sidecar, indexed by [`.specs/README.md`](.specs/README.md). Read [`.specs/00-overview.md`](.specs/00-overview.md) before making non-trivial changes; the historical drafts in [`docs/superpowers/specs/`](docs/superpowers/specs/) are kept for context only.
+This guide is written for both humans and coding agents. It covers the repo layout, required tooling, coding conventions, the test/CI gate, and the release process. The canonical design specification lives in [`.specs/`](.specs/) — numbered product pages and shared guidelines plus a JSON Schema sidecar, indexed by [`.specs/README.md`](.specs/README.md). Read [`.specs/00-overview.md`](.specs/00-overview.md) before making non-trivial changes. See [design history](.specs/README.md#design-history) for earlier decisions.
 
 ## Repo layout
 
@@ -35,15 +35,13 @@ kleya/
 │   └── kleya-bootstrap-assets/     # embeds setup_devbox.sh.j2 + ghostty.terminfo
 ├── .specs/                          # canonical contracts and proposed changes
 ├── docs/
-│   ├── README.md                   # spec index pointer and historical drafts
+│   ├── README.md                   # guide and plan index
 │   ├── e2e-aws.md                  # manual live checks
-│   └── superpowers/
-│       ├── specs/                  # historical drafts; canonical set supersedes them
-│       └── plans/                  # implementation plans (one per change)
+│   └── superpowers/plans/          # implementation plans
 ├── .github/workflows/
 │   ├── ci.yml                      # fmt, clippy, nextest, deny, llvm-cov, floci
 │   └── release.yml                 # cargo-dist; tag-triggered
-├── ONBOARDING.md                   # agent handoff for the bootstrap plan
+├── ONBOARDING.md                   # agent handoff and setup
 ├── README.md                       # end-user docs
 └── CONTRIBUTING.md                 # this file
 ```
@@ -253,9 +251,9 @@ If you ever re-run `dist generate --mode=ci` (e.g. when bumping `cargo-dist-vers
 ## Pointers
 
 - **Canonical design spec:** [`.specs/`](.specs/) (indexed by [`.specs/README.md`](.specs/README.md)) — product pages and shared guidelines covering overview, domain model, CLI surface, configuration, provider port, bootstrap, launch+connect, error model, testing, architecture principles, design and development guidelines, and credentials+SSO; plus `canonical-types.schema.json`. Every page closes with `Assumptions / Decisions / Open questions`. This is the source of truth for what is checked into `main`.
-- See [pending changes](.specs/README.md#change-specs), [historical drafts](docs/README.md#historical-drafts) and [plans](docs/superpowers/plans/).
+- See [pending changes](.specs/README.md#change-specs), [design history](.specs/README.md#design-history) and [plans](docs/superpowers/plans/).
 - **Agent handoff:** [`ONBOARDING.md`](ONBOARDING.md) — for fresh agent sessions picking up an in-progress plan.
 
-Canonical pages describe the branch and distinguish adopted guidelines from enforcement. Use the dated owner header and closing assumptions, decisions and open questions. Index proposals separately under `.specs/changes/`.
+Keep all specifications in `.specs/`. Link to the relevant pages from operational notes and plans. Canonical pages describe the branch and distinguish adopted guidelines from enforcement. Use the dated owner header and closing assumptions, decisions and open questions. Index proposals separately under `.specs/changes/`.
 
 If you're writing an implementation plan, follow [`docs/superpowers/plans/2026-05-19-credentials-login.md`](docs/superpowers/plans/2026-05-19-credentials-login.md) or [`docs/superpowers/plans/2026-05-19-spec-gaps.md`](docs/superpowers/plans/2026-05-19-spec-gaps.md) — bite-sized phases, explicit verification commands, conventional-commit subject per phase, and a documented `jj describe / jj bookmark move main / jj new / jj git push -b main` sequence at the end of each phase.

@@ -1,5 +1,7 @@
 # Review-Fix Implementation Plan
 
+> **Historical implementation plan.** These steps describe earlier work. Use the [current specification](../../../.specs/06-launch-and-connect.md) and [spec index](../../../.specs/README.md) for requirements.
+
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
 **Goal:** Resolve all eight findings from the review of the pending `kleya` branch (cancellation semantics, encode preflight, connect managed gate, `--connect` implication rule, async file I/O, CLI surface cleanups).

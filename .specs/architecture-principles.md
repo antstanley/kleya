@@ -45,9 +45,11 @@ kleya/
 │       └── assets/
 │           ├── setup_devbox.sh.j2
 │           └── ghostty.terminfo
-├── .specs/                         # canonical contracts
+├── .specs/                          # contracts, schema and guidelines
+│   └── changes/                     # proposed changes
 ├── docs/
-│   └── superpowers/specs/           # historical draft design docs (kept for context)
+│   ├── e2e-aws.md                   # manual live checks
+│   └── superpowers/plans/           # implementation history
 ├── .github/workflows/
 │   ├── ci.yml                       # fmt, clippy, nextest, deny, llvm-cov, floci, skill-package
 │   └── release.yml                  # cargo-dist; tag-triggered

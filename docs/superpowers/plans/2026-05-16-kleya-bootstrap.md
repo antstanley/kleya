@@ -1,5 +1,7 @@
 # Kleya Bootstrap CLI — Implementation Plan
 
+> **Historical implementation plan.** These steps describe earlier work. Use the [current specification](../../../.specs/00-overview.md) and [spec index](../../../.specs/README.md) for requirements.
+
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
 **Goal:** Build `kleya`, a Rust CLI that bootstraps AWS spot instances for agentic coding environments, with a port/adapter architecture ready for non-AWS providers.
@@ -102,7 +104,7 @@ kleya-bootstrap/
       src/lib.rs
       assets/setup_devbox.sh.j2
       assets/ghostty.terminfo
-  docs/superpowers/specs/2026-05-16-kleya-bootstrap-design.md
+  .specs/README.md
   docs/superpowers/plans/2026-05-16-kleya-bootstrap.md
 ```
 
@@ -4286,24 +4288,24 @@ Expected: prints a resolved plan; exits 0. (Will hit AWS for SSM AMI resolution 
 
 ## Self-Review
 
-**Spec coverage check** (against `docs/superpowers/specs/2026-05-16-kleya-bootstrap-design.md`):
+**Task coverage** grouped by topic. See the [current specification index](../../../.specs/README.md).
 
-| Spec section | Task(s) |
+| Topic | Task(s) |
 |---|---|
-| §2 Workspace layout | Task 1 |
-| §3 Provider port | Task 6 |
-| §4 CLI surface | Task 18 |
-| §5 Configuration + multi-format | Task 5, 19 |
-| §6 Zero-config defaults + ensure-* flow | Task 12, 16 |
-| §7 Bootstrap rendering + ghostty | Task 7, 8, 9 |
-| §8 Connect flow + tag-based key lookup | Task 14, 18 |
-| §9 Key management (Ed25519, modes) | Task 20 |
-| §10 Error model + exit codes | Task 3, 18 |
-| §11 Named limits | Task 2 |
-| §12 Testing (fakes + Floci tiers) | Task 10, 11, 17 |
-| §13 Telemetry / logging | Task 18 |
-| §14 Runtime / current-thread / signal | Task 18 (`#[tokio::main(flavor = "current_thread")]`) |
-| §15 Hygiene (lefthook, deny, CI) | Task 22 |
+| Workspace layout | Task 1 |
+| Provider port | Task 6 |
+| CLI surface | Task 18 |
+| Configuration + multi-format | Task 5, 19 |
+| Zero-config defaults + ensure-* flow | Task 12, 16 |
+| Bootstrap rendering + ghostty | Task 7, 8, 9 |
+| Connect flow + tag-based key lookup | Task 14, 18 |
+| Key management (Ed25519, modes) | Task 20 |
+| Error model + exit codes | Task 3, 18 |
+| Named limits | Task 2 |
+| Testing (fakes + Floci tiers) | Task 10, 11, 17 |
+| Telemetry / logging | Task 18 |
+| Runtime / current-thread / signal | Task 18 (`#[tokio::main(flavor = "current_thread")]`) |
+| Hygiene (lefthook, deny, CI) | Task 22 |
 
 **Placeholder scan:** the `todo!()` in Task 21 Step 1 is annotated as a "shown for clarity, real implementation pastes the body from Task 18" — replace it during implementation. No other `TBD`/`TODO` markers remain.
 

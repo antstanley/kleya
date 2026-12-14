@@ -1,5 +1,5 @@
 //! TCP-level SSH readiness probe — connect to port 22 with backoff until the
-//! deadline. Spec §8: returns `Error::SshNotReady` on exhaustion.
+//! deadline. Exhaustion returns `Error::SshNotReady`. See `.specs/06-launch-and-connect.md`.
 
 use std::time::{Duration, Instant};
 

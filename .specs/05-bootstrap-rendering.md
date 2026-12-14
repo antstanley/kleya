@@ -132,7 +132,10 @@ The 16 KiB cap is the operative EC2 limit when gzip is not in use. Invalid UTF-8
 | `USER_DATA_GZIP_BYTES_MAX` | 16 KiB | post-gzip in default path | EC2 enforced on the compressed bytes |
 | `USER_DATA_BASE64_BYTES_MAX` | 21 848 | `debug_assert!` only | 4/3 × 16 KiB rounded up — sanity bound on the base64 form; not EC2-enforced (base64 is transport encoding) |
 
-Negative-space tests: padding `extra_post_lines` past the operative limit returns `Error::UserDataTooLarge { bytes, max }`; the test names are `rejects_when_gzip_exceeds_cap`, `passthrough_rejects_oversize_raw_input`, and `rejects_oversize_raw_input`.
+The [encoder tests](../crates/kleya-core/src/bootstrap/encode.rs) cover raw preflight,
+gzip output and passthrough limits separately. The [render-to-encode regression](../crates/kleya-core/tests/render_snapshot.rs)
+pads `extra_post_lines` beyond 64 KiB, renders the real template and expects
+`Error::UserDataTooLarge` at preflight. Even highly compressible input must fail there.
 
 ---
 
@@ -140,7 +143,7 @@ Negative-space tests: padding `extra_post_lines` past the operative limit return
 
 Launch reads `bootstrap.user_data_path` when creating a missing template. Explicit template create and update use `--user-data` or the default embedded render.
 
-- The file is read as UTF-8; non-UTF-8 returns `Error::UserDataNotUtf8`.
+- Both paths read asynchronously with `tokio::fs::read` and require UTF-8. Invalid text returns `Error::UserDataNotUtf8`.
 - Size + encoding checks still apply (passthrough path).
 - Templating is skipped — the script is operator-supplied, byte-exact.
 - `install_ghostty_terminfo` has no effect when an override is in use. If both are set, `LaunchService::render_user_data` logs `tracing::warn!("bootstrap.user_data_path is set; install_ghostty_terminfo has no effect")` when reading that override.

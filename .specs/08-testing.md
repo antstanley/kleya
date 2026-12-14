@@ -43,6 +43,41 @@ It sets the emulator endpoint and test credentials. The workflow marks the job
 `continue-on-error` because of launch-template support limitations.
 A successful overall workflow does not prove these tests passed.
 
+## Regression coverage
+
+- [Dispatch tests](../crates/kleya-cli/src/dispatch.rs) cover the default, explicit wait,
+  implicit wait on connect and opt-out. [Cancellation tests](../crates/kleya-core/src/util.rs)
+  interrupt the interval sleep. An in-flight TCP attempt has its own two-second budget.
+  When checking manually, interrupt a retry interval and expect exit 130 with the instance ID.
+  Compare `launch --connect` with `launch --connect --no-wait-bootstrap` on a slow bootstrap.
+  Both paths still probe SSH.
+- [Core fakes](../crates/kleya-core/tests/commands_with_fakes.rs) cover a cloud-only key
+  with and without regeneration. The adapter-level acceptance check is to register a
+  public key, delete it, register a different key under the same name and compare
+  fingerprints. The current Floci suite has no dedicated keypair round-trip test.
+- The [Floci harness](../crates/kleya-aws/tests/floci/mod.rs) requires `KLEYA_TEST_FLOCI`.
+  Set it to `1` and supply `KLEYA_TEST_FLOCI_ENDPOINT` for an existing emulator.
+  Otherwise the harness starts a digest-pinned Docker image once per test process.
+  [Instance tests](../crates/kleya-aws/tests/floci/instance_lifecycle.rs) check the name
+  and managed listing before termination. Failed key setup, unsupported template creation
+  or failed launch can end that test early. Inspect skip messages before counting a pass.
+  For an unknown ID the test accepts an error or absence from a subsequent list.
+  It does not check disappearance of the launched instance after termination.
+- [Oversized bootstrap input](05-bootstrap-rendering.md) exercises rendering and encoding
+  together. Snapshot comparisons alone cannot detect a missing size check.
+
+### Acceptance checks beyond the current fixtures
+
+The earlier designs also called for the following checks. Treat them as verification
+targets when changing these paths. A green default suite does not establish all of them.
+
+| Path | Expected observation |
+|---|---|
+| Configuration | Round-trip non-default valid records through TOML, YAML, JSON and commented JSONC. Compare the parsed records before applying CLI overrides. |
+| Local keys | Generate a key in a temporary directory. Verify directory mode `0700` and file mode `0600`, then widen the file permissions and verify that access fails. |
+| Orphan recovery | Parse `launch --regenerate-key --dry-run` and verify the flag reaches planning without deleting or importing a key. A real launch against fakes must still reject mismatched fingerprints. |
+| Instance lifecycle | Check that a managed-only list without a name filter includes the new ID and that a running-only list excludes it after termination. Exercise provider failures separately from unsupported emulator operations. |
+
 ## Snapshot tests (`insta`)
 
 Stored at [crates/kleya-core/tests/snapshots/](../crates/kleya-core/tests/snapshots/):

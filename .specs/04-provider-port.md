@@ -55,11 +55,25 @@ The port covers templates, instances, defaults and resolution. Key regeneration 
 
 ### Idempotency contract
 
-The adapter reuses resources by name. Each operation has distinct duplicate handling.
+The adapter reuses resources by name. Sequential reuse and a race between two creators
+have different outcomes. Core does not retry duplicate errors. The [EC2 adapter](../crates/kleya-aws/src/ec2.rs)
+handles each operation separately.
 
-- `ensure_default_security_group(name)` — find by name; if absent create; either way authorize the default ingress rule (`22/tcp` from `0.0.0.0/0`), treating `InvalidPermission.Duplicate` as success. Returns the `SecurityGroupId`.
-- `ensure_default_keypair(name, public_key)` — `describe_key_pairs` first; if absent, `import_key_pair`, treating `InvalidKeyPair.Duplicate` as success. **Then unconditionally re-describe** to confirm the key actually exists in EC2 — guards the narrow TOCTOU window where AWS reports `Duplicate` for a key that was deleted between cache invalidation and the call. Without the confirm, a later `RunInstances` would fail with a cryptic `KeyPair does not exist`.
-- `ensure_default_template(spec)` — `template_get_by_name` first; if `Some`, return that id; otherwise `template_create`. Note that this never *updates* an existing template; differing `spec` against an existing same-named template is a no-op. Explicit `template update` is the path for that.
+- `ensure_default_security_group(name)` looks up the group and creates it if absent.
+  On `InvalidGroup.Duplicate` it looks up the ID again. Both paths authorize TCP 22
+  from `0.0.0.0/0` and accept `InvalidPermission.Duplicate`.
+- `ensure_default_keypair(name, public_key)` returns immediately if the name exists.
+  After import or `InvalidKeyPair.Duplicate`, it describes the key again and requires
+  a result. This confirms presence only. [Launch](06-launch-and-connect.md#keypair-lifecycle)
+  compares fingerprints when both halves exist at initial observation.
+- `keypair_delete(name)` accepts `InvalidKeyPair.NotFound` and propagates other delete
+  failures. It then calls `DescribeKeyPairs` once. A successful response still listing
+  the key yields a postcondition failure mapped to `Adapter` (exit 70). The current
+  adapter ignores errors from this follow-up read, so success alone cannot prove absence.
+  The in-memory implementation removes the entry and tolerates an absent name.
+- `ensure_default_template(spec)` returns the existing ID without comparing or updating
+  its contents. Otherwise it creates the template. A competing create can still return
+  an adapter error. Use `template update` to change an existing template.
 
 ### Tag-match semantics
 

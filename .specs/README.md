@@ -1,6 +1,10 @@
 # Kleya specifications
 
-Start with the [overview](00-overview.md). The four Rust crates ship one CLI.
+`.specs/` is the only source of Kleya specifications. Start with the [overview](00-overview.md).
+Keep current behavior and decisions in the pages below. Put proposed changes in [changes/](changes/)
+until they land. Operational guides and implementation plans link here for requirements.
+
+The four Rust crates ship one CLI.
 Numbered pages follow the product lifecycle. The architecture and guidelines apply across the workspace.
 
 | Page | Topic |
@@ -30,4 +34,13 @@ The [changes directory](changes/) contains proposals outside the current contrac
 - [Explain commands and consequential options in help](changes/2026-12-14-cli_help.md)
 - [Honor explicit AWS profile selection for EC2 and SSM](changes/2026-12-14-aws_profile.md)
 
-[Operational notes and historical drafts](../docs/README.md) retain their original context.
+## Design history
+
+The May 2026 designs have been consolidated into the pages below. Use version history for the original drafts.
+
+| Design | Where the decisions live |
+|---|---|
+| May 16 · Bootstrap CLI | [Scope and architecture](00-overview.md), [defaults and launch](06-launch-and-connect.md), [rendering](05-bootstrap-rendering.md) and the domain, interface and development pages above |
+| May 18 · Review fixes | [CLI flags and cancellation](02-cli-surface.md), [bootstrap waits and key selection](06-launch-and-connect.md), [payload checks](05-bootstrap-rendering.md) and [EC2 request mapping](04-provider-port.md) |
+| May 19 · Spec gaps | [Orphan recovery](06-launch-and-connect.md#keypair-lifecycle), [provider postconditions](04-provider-port.md#idempotency-contract), [regression coverage](08-testing.md#regression-coverage) and [logging](02-cli-surface.md#output-conventions) |
+| May 19 · SSO login (withdrawn) | [External authentication and native session consumption](11-credentials-and-sso.md#browser-based-login) |

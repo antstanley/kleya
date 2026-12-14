@@ -35,8 +35,15 @@ credential processes, web identity and instance metadata. The SDK owns source or
 ## Browser-based login
 
 Both the [CLI manifest](../crates/kleya-cli/Cargo.toml) and [AWS manifest](../crates/kleya-aws/Cargo.toml)
-enable `credentials-login` on aws-config. Existing login sessions are SDK inputs.
-Kleya has no login subcommand, browser callback or token cache of its own.
+enable `credentials-login` on `aws-config` (commit `a35b331b`). The SDK's
+`LoginCredentialsProvider` can consume a profile with `login_session` written by
+`aws login` directly. No `credential_process` shim is required for that profile.
+IAM Identity Center users run `aws sso login` externally and the SDK consumes the cached session.
+
+On 2026-05-19 the operator withdrew the proposal for `kleya sso login`, `logout` and
+`status`. Authentication stays outside Kleya for AWS and future providers. Kleya does
+not initiate device authorization, open a browser, manage its own token cache or
+expose a login-specific error or exit code. This decision allows SDK session refresh.
 Local SSH private keys are independent of AWS authentication.
 
 ## Failure surface
@@ -54,7 +61,7 @@ The SDK loaders do not apply the retry constants or the 30-second AWS_CALL_TIMEO
 
 **Decisions**
 
-- *Credential ownership.* **Kept session handling in the SDK.** The application only constructs service clients.
+- *Credential ownership.* **Enable native session consumption only.** The SDK handles credentials while operators choose their login tool.
 - *Region.* **Documented the explicit client value.** This identifies the region used for resource operations.
 
 **Open questions**

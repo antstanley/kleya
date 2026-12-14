@@ -36,8 +36,9 @@ Operators who drive agentic coding sessions on disposable cloud boxes need a rep
 - Spot interruption recovery / re-launch.
 - Non-AWS provider implementations.
 - Cost reporting.
+- WireGuard and mesh networking. Kleya relies on an SSH-reachable endpoint.
 - Region or partition discovery. Region validation checks syntax only.
-- Automatic cleanup of pre-existing launch templates not managed by `kleya`.
+- Automatic migration or cleanup of existing launch templates. Selecting `default` leaves differently named templates alone.
 
 ---
 
@@ -112,7 +113,7 @@ Operators who drive agentic coding sessions on disposable cloud boxes need a rep
 
 **Assumptions**
 
-- The operator has working AWS credentials reachable through `aws-config`'s default chain (env vars, profile, SSO cached token, `aws login` console credentials via the `credential_process` shim, web-identity OIDC, or IMDS). Authentication itself happens outside kleya — `aws sso login`, `aws login`, `aws configure`, `aws-vault`, `granted`, etc. See [11-credentials-and-sso.md](11-credentials-and-sso.md).
+- The operator has working AWS credentials reachable through `aws-config`'s default chain (env vars, profile, SSO cached token, native `aws login` sessions, `credential_process` helpers, web-identity OIDC, or IMDS). Authentication itself happens outside kleya — `aws sso login`, `aws login`, `aws configure`, `aws-vault`, `granted`, etc. See [11-credentials-and-sso.md](11-credentials-and-sso.md).
 - Automatic template creation requires a default VPC and subnet. Missing resources produce `NoDefaultVpc` or `NoSubnetInDefaultVpc`.
 - The user's Ghostty client recognises `xterm-ghostty` locally; this design only installs the terminfo server-side.
 - Docker is available for running Floci in CI when the AWS-shaped test tier is enabled.

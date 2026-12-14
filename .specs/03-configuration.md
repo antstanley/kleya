@@ -188,7 +188,7 @@ the resolved AMI and the default network. Existing provider templates bypass tha
 
 - `$HOME` is set. If `HOME` is unset *and* a path starts with `~/`, the expander falls back to the path verbatim; subsequent `fs::read` then surfaces `Io(NotFound)`.
 - One config file per invocation. Layering multiple files is not supported and is documented as out of scope.
-- The four format parsers (`toml`, `serde-saphyr`, `serde_json`, `jsonc_parser`) agree on the same `serde` data model for the supported field set. The round-trip property test enforces this.
+- The four format parsers (`toml`, `serde-saphyr`, `serde_json`, `jsonc_parser`) agree on the same `serde` data model for the supported field set. The [fixtures](08-testing.md#cli-fixtures) sample this property. They do not exercise every valid configuration.
 
 **Decisions**
 

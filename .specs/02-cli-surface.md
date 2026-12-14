@@ -137,6 +137,10 @@ Any clap parse error exits 2 via clap's own error path before `code_for` is reac
 - Template rows contain ID, name and latest version with a v prefix.
 - Both list commands emit [JsonList](../crates/kleya-core/src/json_envelope.rs) under `--json`. The object contains `version` (string `"1"`) and `items`, an array of Instance or TemplateSummary records. Zero matches give an empty array.
 - Tracing also uses stdout. Log format and result format are independent. See [terminal policy](design-guidelines.md).
+- `--log-format json` changes the formatter only. The May 19 review dropped mandatory
+  `command`, `region`, `template` and `instance_id` fields. There is no guaranteed `limit_hit` event.
+  Kleya does not read the draft `KLEYA_DEBUG_SECRETS` switch.
+  See [logging filters](architecture-principles.md#logging-shape).
 
 - Confirmation prompts (`terminate`, `template delete` without `--yes`) write to **stderr** and read one line from stdin. Only trimmed y or yes, ignoring ASCII case, confirms. Blank input or EOF declines.
 - Errors are rendered via `tracing::error!(error = %e)` and the process exits with `code_for(&e)`.

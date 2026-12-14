@@ -43,10 +43,9 @@ pub fn encode_user_data(raw: &str) -> Result<String> {
     Ok(b64)
 }
 
-/// Uncompressed path: caller supplied an opaque script via `bootstrap.user_data_path` /
-/// `--user-data <path>`. Per spec §7 we **still apply the size + encoding checks** but
-/// skip templating. The operative limit is `USER_DATA_RAW_BYTES_MAX` (16 KiB) since
-/// nothing is gzipped on the wire.
+/// Encode a script from `bootstrap.user_data_path` or `--user-data <path>` without templating.
+/// The uncompressed input must fit `USER_DATA_RAW_BYTES_MAX` (16 KiB).
+/// See `.specs/05-bootstrap-rendering.md` for the size and encoding checks.
 pub fn encode_user_data_passthrough(raw: &str) -> Result<String> {
     if raw.is_empty() {
         return Err(Error::ConfigInvalid {

@@ -1,8 +1,10 @@
 # Enable `credentials-login` on `aws-config` — Implementation Plan
 
+> **Historical implementation plan.** These steps describe earlier work. Use the [current specification](../../../.specs/11-credentials-and-sso.md#browser-based-login) and [spec index](../../../.specs/README.md) for requirements.
+
 > **For agentic workers:** REQUIRED SUB-SKILL: `superpowers:executing-plans`. Steps use checkbox (`- [ ]`) syntax. Repo is jj-managed; per-phase VCS sequence is documented below.
 
-**Goal:** Close the Open Question on `docs/specs/11-credentials-and-sso.md` by enabling the `credentials-login` Cargo feature on the workspace `aws-config` dependency. After this change, profiles written by `aws login` (AWS CLI v2 ≥ 2.32.0) — i.e., profiles carrying `login_session = arn:aws:iam::…:user/...` — are consumed natively through the default credentials chain via `aws_config::login::LoginCredentialsProvider`. No CLI surface changes; no code changes beyond the two `Cargo.toml` lines.
+**Goal:** Close the Open Question on `.specs/11-credentials-and-sso.md` by enabling the `credentials-login` Cargo feature on the workspace `aws-config` dependency. After this change, profiles written by `aws login` (AWS CLI v2 ≥ 2.32.0) — i.e., profiles carrying `login_session = arn:aws:iam::…:user/...` — are consumed natively through the default credentials chain via `aws_config::login::LoginCredentialsProvider`. No CLI surface changes; no code changes beyond the two `Cargo.toml` lines.
 
 **Architecture:** Two-line additive feature flip. The `LoginCredentialsProvider` and the `BaseProvider::LoginSession` dispatcher arm in `aws-config` 1.8.x already exist and are gated `#[cfg(feature = "credentials-login")]` (verified against smithy-rs `adc0a46`). Adding the feature to `kleya-aws/Cargo.toml` and `kleya-cli/Cargo.toml` makes both crates' `aws-config` instances eligible; cargo unifies the feature set across the workspace, so a single enable site is technically sufficient, but explicit per-crate features make the dependency self-describing. After the flip, the binary gains `aws-sdk-signin` + RustCrypto crates (`p256`, `sha2`, `base64-simd`, `uuid`, `rand`, `zeroize`).
 
@@ -109,28 +111,13 @@ jj git push -b main
 
 ## Phase 2 — Update the spec docs
 
-### Files
-
-- Modify: `docs/specs/11-credentials-and-sso.md`
-- Modify: `docs/superpowers/specs/2026-05-19-sso-login-design.md`
-
-### Step 1: `docs/specs/11-credentials-and-sso.md`
-
-- Intro paragraph — drop the "via the `credential_process` shim otherwise" parenthetical; `aws login` is now natively supported.
-- Credentials-sources table row for `aws login` — drop the "**when the `credentials-login` Cargo feature is enabled**" caveat; the feature is now enabled.
-- "Browser-based login → `aws login`" section — rewrite the "Current state in kleya" subsection to say the feature is enabled; remove the `credential_process` shim block (or keep as historical "previously required a shim" footnote — operator-friendly). Source-reference links to smithy-rs stay.
-- "What kleya does and does not touch" — `~/.aws/login/cache/<sha256>` is now read **directly** by `aws-config`, not indirectly via the shim.
-- Decisions — promote the "enable credentials-login" item from Open Questions into a Decision. New Decision: *Enable `credentials-login` on `aws-config`.* **Done.** The feature gates both `LoginCredentialsProvider` (the consumer kleya needs) and `aws-sdk-signin` (the producer kleya does not wire into any CLI surface). Rationale: native `login_session` profile consumption with no CLI surface change; binary size hit of ~1 MB is acceptable.
-- Open Questions — remove the "Enable the `credentials-login` feature" item.
-
-### Step 2: `docs/superpowers/specs/2026-05-19-sso-login-design.md`
-
-- Update the "What this withdrawal does not decide" section: the credentials-login feature is now enabled. Cite this plan and commit.
+The [credential decision](../../../.specs/11-credentials-and-sso.md#browser-based-login)
+records both the feature enablement and withdrawal of the interactive SSO commands.
 
 ### Step 3: Cross-link sweep
 
 ```
-for f in docs/specs/11-credentials-and-sso.md docs/specs/00-overview.md docs/specs/03-configuration.md docs/README.md docs/superpowers/specs/2026-05-19-sso-login-design.md; do
+for f in .specs/11-credentials-and-sso.md .specs/00-overview.md .specs/03-configuration.md docs/README.md; do
   grep -oE '\]\(([^)]+)\)' "$f" | sed -E 's/^\]\((.*)\)$/\1/' | while read link; do
     case "$link" in
       http*) ;; \#*) ;;
@@ -162,5 +149,5 @@ jj git push -b main
 - [ ] `cargo fmt --all -- --check` clean.
 - [ ] `jj log -r 'main..@-' --no-graph` empty (every phase advanced through main).
 - [ ] `jj git push -b main` reflects the three phases on `origin/main`.
-- [ ] `docs/specs/11-credentials-and-sso.md` no longer carries the "Enable the `credentials-login` feature" Open Question.
-- [ ] Manual: `cargo run -p kleya-cli -- --help` lists no `kleya login` / `kleya sso login` subcommand (the principle from the withdrawn-draft Decision holds).
+- [ ] `.specs/11-credentials-and-sso.md` no longer carries the "Enable the `credentials-login` feature" Open Question.
+- [ ] Manual: `cargo run -p kleya-cli -- --help` lists no `kleya login` / `kleya sso login` subcommand (the external authentication decision holds).
