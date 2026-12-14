@@ -44,3 +44,7 @@ shellexpand = "3"
 tempfile = "3"
 tokio = { workspace = true, features = ["macros", "rt-multi-thread", "test-util"] }
 kleya-core = { path = "../kleya-core", features = ["test-support"] }
+
+[[test]]
+name = "streams"
+harness = false

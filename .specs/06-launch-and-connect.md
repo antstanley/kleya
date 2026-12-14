@@ -56,7 +56,7 @@ The default security group permits SSH from all IPv4 addresses. See [open questi
    └── AmiId         = compute.resolve_ami_alias(config.defaults.ami_alias)
                                               ↑ deterministic SSM lookup
 
-2. if opts.dry_run: tracing::info!("dry-run plan", …); return Ok(None)
+2. Dry-run emits the plan through dispatch and returns before ensure_template.
 
 3. ensure_keypair(&plan.key_name), then ensure_template only if missing
    ├── resolve_default_subnet()                   ← lowest AZ and subnet ID
@@ -81,7 +81,7 @@ The default security group permits SSH from all IPv4 addresses. See [open questi
 
 A failure leaves existing resources in place. List shows managed instances, but does not inventory keys, security groups or templates.
 
-Dry-run emits template, instance, key and AMI in a single info event. Log filtering can suppress it. AMI resolution precedes this return.
+The dry-run path resolves the plan once and returns before key reconciliation or provisioning. Dispatch prints `template=<name> instance=<name> key=<name> ami=<id>` in that order with a final newline. No attach or wait follows.
 
 ---
 

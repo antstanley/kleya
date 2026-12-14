@@ -1,6 +1,6 @@
 # Change — Separate command results from diagnostics
 
-**Status:** Proposed · **Date:** 2026-12-14 · **Owner:** Ant Stanley · **Target:** Repo-wide
+**Status:** Merged · **Merged:** 2026-12-14 · **Date:** 2026-12-14 · **Owner:** Ant Stanley · **Target:** Repo-wide
 
 Route tracing to stderr in both formats. Make a successful dry-run plan a command result on stdout.
 
@@ -14,10 +14,10 @@ Routing all tracing to stderr alone would also move the dry-run plan. Its visibi
 
 | Canonical page | Change |
 |---|---|
-| [02-cli-surface.md](../02-cli-surface.md) | Separate process streams and replace the dry-run flag description |
-| [architecture-principles.md](../architecture-principles.md) | Set tracing writer |
-| [06-launch-and-connect.md](../06-launch-and-connect.md) | Replace the plan log event |
-| [design-guidelines.md](../design-guidelines.md) | Replace the mixed-stream observation |
+| [02-cli-surface.md](../../02-cli-surface.md) | Separate process streams and replace the dry-run flag description |
+| [architecture-principles.md](../../architecture-principles.md) | Set tracing writer |
+| [06-launch-and-connect.md](../../06-launch-and-connect.md) | Replace the plan log event |
+| [design-guidelines.md](../../design-guidelines.md) | Replace the mixed-stream observation |
 
 ## Proposed changes
 
@@ -64,7 +64,7 @@ Replace only the observation beginning “The logger uses” through “with a r
 1. After the checks above pass and the change ships, apply each block to its named section and update the page dates.
 2. Remove the corresponding resolved questions and reconcile the user guide. The canonical schema stays unchanged.
 3. Mark this proposal Merged, add the merge date and move it to `changes/merged/`. Adjust relative links for the extra directory.
-4. Replace its pending entry in [the index](../README.md#change-specs) with a history link and verify all links.
+4. Replace its pending entry in [the index](../../README.md#change-specs) with a history link and verify all links.
 
 ## Assumptions and open questions
 

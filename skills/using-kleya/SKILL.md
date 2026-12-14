@@ -36,7 +36,7 @@ Defaults: spot, AL2023 aarch64, the auto-`default` template. The name is auto-ge
 
 - `--connect` waits for SSH (port 22), then waits for cloud-init to finish, then `exec`s ssh into a tmux session. This is the right default for "give me a box and drop me in." Implies `--wait-bootstrap`.
 - `--no-wait-bootstrap` (paired with `--connect`) skips the cloud-init wait. Only use when the user explicitly wants the SSH prompt before bootstrap finishes — note that Claude Code / rust / etc. won't be installed yet.
-- `--dry-run` resolves the launch plan (AMI, subnet, SG, key, user-data size) and prints it without provisioning. Use this when the user wants to check what kleya is about to do, or when you suspect a config error before paying for an instance.
+- `--dry-run` resolves the launch plan (template, instance, key, AMI) and prints it without provisioning. Use this when the user wants to check what kleya is about to do, or when you suspect a config error before paying for an instance.
 - `--instance-type` and `--market` override the template's value for a single launch (e.g. `--instance-type m7g.xlarge`, `--market on-demand`).
 
 When launching without `--connect`, kleya prints an ssh command. Hand that to the user verbatim — don't rephrase it.

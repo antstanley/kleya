@@ -182,17 +182,27 @@ pub async fn run_with(
             });
             let connect = args.connect;
             let do_wait = effective_wait_bootstrap(&args);
-            let res = svc
-                .run(LaunchOpts {
-                    template_name: args.template,
-                    instance_name: args.name.clone(),
-                    instance_type: args.instance_type,
-                    market,
-                    dry_run: args.dry_run,
-                    regenerate_key: args.regenerate_key,
-                    cancel: Some(cancel.clone()),
-                })
-                .await?;
+            let opts = LaunchOpts {
+                template_name: args.template,
+                instance_name: args.name.clone(),
+                instance_type: args.instance_type,
+                market,
+                dry_run: args.dry_run,
+                regenerate_key: args.regenerate_key,
+                cancel: Some(cancel.clone()),
+            };
+            if opts.dry_run {
+                let plan = svc.plan(&opts).await?;
+                println!(
+                    "template={} instance={} key={} ami={}",
+                    plan.template,
+                    plan.instance_name.as_str(),
+                    plan.key_name,
+                    plan.ami_id
+                );
+                return Ok(());
+            }
+            let res = svc.run(opts).await?;
             if let Some(inst) = &res {
                 println!(
                     "launched: id={} name={} dns={}",

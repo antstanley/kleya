@@ -10,12 +10,17 @@ pub fn init(verbosity: u8, json: bool) {
         .unwrap_or_else(|_| EnvFilter::new(format!("kleya={level},warn")));
     if json {
         tracing_subscriber::registry()
-            .with(fmt::layer().json().with_target(false))
+            .with(
+                fmt::layer()
+                    .json()
+                    .with_writer(std::io::stderr)
+                    .with_target(false),
+            )
             .with(filter)
             .init();
     } else {
         tracing_subscriber::registry()
-            .with(fmt::layer().with_target(false))
+            .with(fmt::layer().with_writer(std::io::stderr).with_target(false))
             .with(filter)
             .init();
     }

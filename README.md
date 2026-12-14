@@ -12,6 +12,9 @@ The AWS profile order is `--profile`, `KLEYA_PROFILE`, nonblank `AWS_PROFILE`, t
 
 Use `kleya --help` to discover commands and `kleya template update --help` for action-specific guidance. Help works before configuration and AWS setup.
 
+Scripts reading diagnostics from stdout should now capture stderr. Kleya writes result payloads to stdout. Both list commands emit one JsonList document under `--json`, including on empty results. Diagnostics and confirmation prompts go to stderr. Log format affects diagnostics only.
+A successful `launch --dry-run` writes a single plan line to stdout regardless of verbosity. A failure before result generation leaves stdout empty. Output from an attached SSH process belongs to SSH.
+
 ## Prerequisites
 
 **Always required:**
@@ -102,14 +105,14 @@ kleya launch [--template <name>] [--name <name>]
 | `--connect` | After SSH is reachable, wait for cloud-init and `exec` ssh. Implies `--wait-bootstrap` unless overridden |
 | `--wait-bootstrap` | Wait up to 15 minutes for cloud-init over SSH. Ctrl-C stops the local wait and leaves the instance running. |
 | `--no-wait-bootstrap` | Opt out of the cloud-init wait when `--connect` is set (TCP-22 only) |
-| `--dry-run` | Read template metadata, resolve the AMI and log the plan without provisioning |
+| `--dry-run` | Resolve the AMI and print one plan line on stdout without provisioning, independent of the log filter. |
 | `--regenerate-key` | Replace an orphaned provider key when the local key is missing |
 
 For an existing template, Kleya reads its default version with `ec2:DescribeLaunchTemplateVersions`, including during dry-run. The template key takes precedence over the configured default. Launch reconciles this key and passes the same name to EC2 and the instance tag. Check the selected key before using `--regenerate-key`.
 
 ### `kleya list`
 
-Lists instances tagged `kleya:managed=true`. Both list commands use a versioned JSON object with `version` and `items`. Tracing can share stdout with the result.
+Lists instances tagged `kleya:managed=true`. Both list commands use a versioned JSON object with `version` and `items`. Tracing goes to stderr.
 
 ```
 kleya list [--json]

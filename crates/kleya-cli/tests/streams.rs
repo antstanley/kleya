@@ -1,0 +1,142 @@
+//! Standalone test harness so the child has clean process streams.
+#![allow(clippy::unwrap_used)]
+use clap::Parser as _;
+use kleya_cli::{
+    clap_args::{Cli, LogFormat},
+    dispatch, logging,
+};
+use kleya_core::{
+    commands::launch::{LaunchOpts, LaunchService},
+    ports::{cloud_compute::CloudCompute as _, key_store::KeyStore as _},
+    test_support::{FakeIdGen, InMemoryCompute, InMemoryKeyStore},
+};
+use std::{
+    process::{Command, Output},
+    sync::Arc,
+};
+
+#[tokio::main(flavor = "current_thread")]
+async fn main() {
+    if std::env::args().any(|a| a == "--list") {
+        if !std::env::args().any(|a| a == "--ignored") {
+            println!("streams: test");
+        }
+        return;
+    }
+    let Ok(seed) = std::env::var("KLEYA_TEST_SEED") else {
+        verify();
+        return;
+    };
+    let cli = Cli::parse();
+    logging::init(cli.verbose, matches!(cli.log_format, LogFormat::Json));
+    tracing::warn!("fixture diagnostic");
+    let config = Arc::new(kleya_core::Config::default().parse().unwrap());
+    let compute = Arc::new(InMemoryCompute::new());
+    let keys = Arc::new(InMemoryKeyStore::new());
+    if seed == "true" {
+        LaunchService {
+            compute: compute.clone(),
+            key_store: keys.clone(),
+            config: config.clone(),
+            id_gen: Arc::new(FakeIdGen::new()),
+        }
+        .run(LaunchOpts {
+            template_name: None,
+            instance_name: None,
+            instance_type: None,
+            market: None,
+            dry_run: false,
+            regenerate_key: false,
+            cancel: None,
+        })
+        .await
+        .unwrap();
+    }
+    dispatch::run_with(
+        cli,
+        config.clone(),
+        "eu-west-1".into(),
+        compute.clone(),
+        keys.clone(),
+        tokio_util::sync::CancellationToken::new(),
+    )
+    .await
+    .unwrap();
+    if seed == "false" {
+        assert!(!keys.exists(&config.default_key_name));
+        assert!(compute
+            .keypair_fingerprint(&config.default_key_name)
+            .await
+            .unwrap()
+            .is_none());
+        assert!(compute.template_list().await.unwrap().is_empty());
+        assert!(kleya_core::commands::list::ListService { compute }
+            .list_managed()
+            .await
+            .unwrap()
+            .is_empty());
+    }
+}
+fn capture(args: &[&str], seed: bool, format: &str, filter: &str) -> Output {
+    let out = Command::new(std::env::current_exe().unwrap())
+        .env_clear()
+        .env("KLEYA_TEST_SEED", seed.to_string())
+        .env("RUST_LOG", filter)
+        .args(["-vv", "--log-format", format])
+        .args(args)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(out.stderr.is_empty(), filter == "off");
+    out
+}
+fn verify() {
+    for format in ["text", "json"] {
+        for filter in ["trace", "off"] {
+            for seed in [true, false] {
+                for args in [&["list", "--json"][..], &["template", "list", "--json"]] {
+                    let out = capture(args, seed, format, filter);
+                    let value: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+                    assert_eq!(value["version"], "1");
+                    assert_eq!(value["items"].as_array().unwrap().len(), usize::from(seed));
+                }
+            }
+            let plan = capture(
+                &["launch", "--name", "box", "--dry-run", "--connect"],
+                false,
+                format,
+                filter,
+            );
+            assert_eq!(
+                plan.stdout,
+                b"template=default instance=box key=kleya-default ami=ami-deadbeef\n"
+            );
+            for args in [
+                &["connect", "kleya-test-0000", "--print"][..],
+                &["completions", "bash"],
+            ] {
+                let clean = capture(args, true, "text", "off");
+                assert_ne!(clean.stdout, [] as [u8; 0]);
+                assert_eq!(capture(args, true, format, filter).stdout, clean.stdout);
+            }
+        }
+        let error = Command::new(env!("CARGO_BIN_EXE_kleya"))
+            .env_clear()
+            .env("RUST_LOG", "info")
+            .args([
+                "--log-format",
+                format,
+                "--config",
+                "/missing-kleya-test.toml",
+                "list",
+            ])
+            .output()
+            .unwrap();
+        assert_eq!(error.status.code(), Some(74));
+        assert!(error.stdout.is_empty() && !error.stderr.is_empty());
+    }
+}

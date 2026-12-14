@@ -52,13 +52,6 @@ impl LaunchService {
         let (plan, existing) = self.build_plan(&opts).await?;
         debug_assert_ne!(plan.key_name.as_str(), "");
         if opts.dry_run {
-            tracing::info!(
-                template = %plan.template,
-                instance = %plan.instance_name.as_str(),
-                key = %plan.key_name,
-                ami = %plan.ami_id,
-                "dry-run plan"
-            );
             return Ok(None);
         }
         self.ensure_keypair(&plan.key_name, plan.regenerate_key)
@@ -89,6 +82,11 @@ impl LaunchService {
             .await?;
         debug_assert_eq!(running.id, inst.id);
         Ok(Some(running))
+    }
+
+    /// Resolve a read-only plan without reconciling keys or provisioning.
+    pub async fn plan(&self, opts: &LaunchOpts) -> Result<LaunchPlan> {
+        self.build_plan(opts).await.map(|(plan, _)| plan)
     }
 
     async fn build_plan(&self, opts: &LaunchOpts) -> Result<(LaunchPlan, bool)> {

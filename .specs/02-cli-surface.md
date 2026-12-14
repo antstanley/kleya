@@ -57,7 +57,7 @@ kleya launch [--template <name>] [--name <instance-name>]
 | `--connect` | After SSH is reachable, `execvp` ssh. Implies `--wait-bootstrap` unless `--no-wait-bootstrap` is also passed |
 | `--wait-bootstrap` | Run `cloud-init status --wait` over SSH before returning |
 | `--no-wait-bootstrap` | Opt out of the cloud-init wait when `--connect` is set (TCP-22 readiness only) |
-| `--dry-run` | Read template metadata, resolve the AMI and log the plan without provisioning |
+| `--dry-run` | Resolve the AMI and print one plan line on stdout without provisioning, independent of the log filter. |
 | `--regenerate-key` | Replace an orphaned remote key when its local private key is absent |
 
 **Effective wait rule** (single function `dispatch::effective_wait_bootstrap`, unit-tested):
@@ -140,7 +140,8 @@ Any clap parse error exits 2 via clap's own error path before `code_for` is reac
 - Dispatch writes results to stdout. Template mutations and termination emit no success record.
 - Template rows contain ID, name and latest version with a v prefix.
 - Both list commands emit [JsonList](../crates/kleya-core/src/json_envelope.rs) under `--json`. The object contains `version` (string `"1"`) and `items`, an array of Instance or TemplateSummary records. Zero matches give an empty array.
-- Tracing also uses stdout. Log format and result format are independent. See [terminal policy](design-guidelines.md).
+- Kleya writes result payloads to stdout. Both list commands emit one JsonList document under `--json`, including on empty results. Diagnostics and confirmation prompts go to stderr. Log format affects diagnostics only.
+- A successful `launch --dry-run` writes a single plan line to stdout regardless of verbosity. A failure before result generation leaves stdout empty. Output from an attached SSH process belongs to SSH. See [terminal policy](design-guidelines.md).
 - `--log-format json` changes the formatter only. The May 19 review dropped mandatory
   `command`, `region`, `template` and `instance_id` fields. There is no guaranteed `limit_hit` event.
   Kleya does not read the draft `KLEYA_DEBUG_SECRETS` switch.
@@ -180,5 +181,4 @@ Both poll loops use `kleya_core::util::wait_or_cancel` to observe cancellation w
 
 **Open questions**
 
-- How should structured results be isolated from logs?
 - Should direct termination by ID enforce the same ownership filter as name lookup?

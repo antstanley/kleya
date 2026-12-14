@@ -33,7 +33,7 @@ The fake compute and key store exercise service behavior without AWS credentials
   A separate JSONC sample includes a comment.
 - `key_store_fs.rs` covers key generation, reading, absent paths and deterministic fingerprint formatting.
 
-These tests do not establish that stdout from a real binary contains only the requested result.
+- `streams.rs` captures dispatch output with fake adapters and checks missing-config failure in the shipped binary.
 See [design acceptance](design-guidelines.md#design-definition-of-done) for transcript checks.
 
 ### Floci

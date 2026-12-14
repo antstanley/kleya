@@ -204,7 +204,7 @@ Anyone tweaking a limit that breaks these relationships sees a compile error, no
 
 A valid `RUST_LOG` filter wins. Otherwise the filter uses `kleya=info,warn`,
 with debug for one verbosity flag and trace for two or more. JSON mode selects the JSON formatter.
-Both formatters suppress the target and use the default stdout writer.
+Both text and JSON formatters write to stderr and suppress the target. The environment filter affects diagnostics only.
 See [terminal design](design-guidelines.md) for output rules and
 [development guidelines](development-guidelines.md) for contributor obligations.
 
