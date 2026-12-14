@@ -4,7 +4,7 @@ Kleya runs as `ec2-user` on Amazon Linux 2023. Each box initiates an outbound ir
 
 ## Local connection daemon
 
-The first command that needs a service connection starts a per-user daemon. Subsequent commands can reuse the authenticated connection without waiting for a new dial. The CLI still checks the AWS account, target, trust record and readiness for each work request. A cold start, a sleeping laptop or a disconnected box can still incur a reconnect delay. Update the Linux service as well as the CLI for connection reuse.
+The first command that needs a service connection starts a per-user daemon. Subsequent commands can reuse the authenticated connection without waiting for a new dial. The CLI still checks the AWS account, target, trust record and readiness for each work request. A cold start, a sleeping laptop or a disconnected box can still incur a reconnect delay. The daemon checks that a kept connection still answers before reusing it and otherwise waits for the box to dial again. Update the Linux service as well as the CLI for connection reuse.
 
 Run `kleya daemon status` to see the number of idle connections or whether a command is active. Run `kleya daemon stop` to close idle connections. Stop refuses to interrupt active work. Neither command needs AWS credentials. The daemon holds up to 16 idle connections and exits after 15 minutes without a service request. To run with a temporary endpoint, stop the daemon first and set `KLEYA_NO_DAEMON=1` for that invocation.
 

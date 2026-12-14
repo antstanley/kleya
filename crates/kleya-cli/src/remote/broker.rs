@@ -35,6 +35,7 @@ const DATA: &str = "streams.sock";
 const IDLE: Duration = Duration::from_mins(15);
 const HELLO: Duration = Duration::from_secs(10);
 const HANDOVER: Duration = Duration::from_secs(5);
+const PROBE: Duration = Duration::from_secs(3);
 const MAGIC: &[u8] = b"kleya/local/1";
 const USE: u8 = 1;
 const STATUS: u8 = 2;
@@ -270,6 +271,15 @@ impl Session {
             && b.service == Some(self.conn.remote_id())
             && b == &self.target
     }
+    // A peer lost without a close stays live until its heartbeat expires. A
+    // parked service answers Park again without changing any state.
+    async fn responsive(&mut self) -> bool {
+        let probe = async {
+            self.control.send(&Frame::Park).await?;
+            self.control.receive().await
+        };
+        matches!(timeout(PROBE, probe).await, Ok(Ok(Frame::Parked)))
+    }
     fn keep_alive(&mut self) {
         let conn = self.conn.clone();
         self.heartbeat = Some(tokio::spawn(async move {
@@ -449,9 +459,18 @@ async fn lease(
     let b = timeout(HELLO, target(s, endpoint, root))
         .await
         .map_err(channel_error)??;
-    let cached = cache.iter().position(|entry| entry.matches(&b));
-    let mut session = if let Some(i) = cached {
-        cache.swap_remove(i)
+    let mut parked = None;
+    let found = cache.iter().position(|entry| entry.matches(&b));
+    if let Some(i) = found {
+        let mut entry = cache.swap_remove(i);
+        // Dropping a silent session closes it. The service then dials again.
+        if entry.responsive().await {
+            parked = Some(entry);
+        }
+    }
+    let cached = parked.is_some();
+    let mut session = if let Some(entry) = parked {
+        entry
     } else {
         tokio::select! {
             result=incoming(endpoint,&b)=>result?,
@@ -459,9 +478,9 @@ async fn lease(
         }
     };
     let socket = Socket::bind(root.join(DATA))?;
-    s.write_u8(u8::from(cached.is_some())).await?;
+    s.write_u8(u8::from(cached)).await?;
     s.write_all(session.conn.remote_id().as_bytes()).await?;
-    if cached.is_none() {
+    if !cached {
         timeout(Duration::from_secs(90), enroll(s, &mut session))
             .await
             .map_err(channel_error)??;

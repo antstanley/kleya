@@ -65,6 +65,21 @@ async fn binary(root: &Path, a: &mut Admission<'_>) -> Result<()> {
     Ok(())
 }
 
+fn binding(controller: EndpointId) -> Binding {
+    Binding {
+        controller,
+        provider: "aws".into(),
+        account: "012345678901".into(),
+        region: "eu-west-1".into(),
+        instance: "i-12345678".into(),
+        nonce: "a".repeat(64),
+        state: State::Pending,
+        enrollment: Enrollment::Fingerprint,
+        service: None,
+        delivery_key: None,
+    }
+}
+
 async fn endpoints() -> Result<(Endpoint, Endpoint, EndpointAddr)> {
     let listener = Endpoint::builder(presets::Minimal)
         .alpns(vec![wire::ALPN.to_vec()])
@@ -95,18 +110,7 @@ async fn one_dial_many_invocations() -> Result<()> {
         state: &remote,
     };
     let (listener, service, address) = endpoints().await?;
-    let mut record = Binding {
-        controller: listener.id(),
-        provider: "aws".into(),
-        account: "012345678901".into(),
-        region: "eu-west-1".into(),
-        instance: "i-12345678".into(),
-        nonce: "a".repeat(64),
-        state: State::Pending,
-        enrollment: Enrollment::Fingerprint,
-        service: None,
-        delivery_key: None,
-    };
+    let mut record = binding(listener.id());
     let dir = root.join("aws/012345678901/eu-west-1");
     storage::private_dir(&dir)?;
     let path = dir.join("i-12345678.json");
@@ -218,5 +222,45 @@ async fn serve_waits_for_a_closing_daemon() -> Result<()> {
     let (claimed, ()) = tokio::join!(claim(&dir), release);
     claimed?;
     assert!(trust::lock(&dir).is_ok());
+    Ok(())
+}
+
+#[tokio::test]
+async fn reuse_requires_a_responsive_peer() -> Result<()> {
+    let (listener, service, address) = endpoints().await?;
+    let peer = async {
+        let c = service
+            .connect(address, wire::ALPN)
+            .await
+            .map_err(channel_error)?;
+        let mut ch = Control::open(&c).await?;
+        ch.send(&Frame::Paired).await?;
+        assert!(matches!(ch.receive().await?, Frame::Park));
+        ch.send(&Frame::Parked).await?;
+        assert!(matches!(ch.receive().await?, Frame::Park));
+        // Any other outcome, including silence, must not be reused.
+        c.close(0u32.into(), b"gone");
+        Ok::<_, kleya_core::Error>(())
+    };
+    let local = async {
+        let incoming = listener.accept().await.ok_or_else(protocol)?;
+        let conn = incoming.await.map_err(channel_error)?;
+        let mut control = Control::accept(&conn).await?;
+        assert!(matches!(control.receive().await?, Frame::Paired));
+        let mut session = Session {
+            conn,
+            control,
+            heartbeat: None,
+            target: binding(listener.id()),
+        };
+        assert!(session.responsive().await);
+        assert!(!session.responsive().await);
+        Ok::<_, kleya_core::Error>(())
+    };
+    timeout(Duration::from_secs(30), async {
+        tokio::try_join!(peer, local)
+    })
+    .await
+    .map_err(channel_error)??;
     Ok(())
 }
