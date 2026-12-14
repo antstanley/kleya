@@ -64,3 +64,28 @@ fn explicit_session_support_only() {
         kleya_core::bootstrap::encode::encode_user_data(&script).unwrap();
     }
 }
+
+#[test]
+fn session_dependencies_are_ready_before_login_user_setup() {
+    let mut vars = BootstrapVars::default_with(kleya_bootstrap_assets::GHOSTTY_TERMINFO);
+    vars.enable_credential_forwarding = true;
+    let script = render(&vars).unwrap();
+    let (system, developer) = script
+        .split_once("sudo -H -u ec2-user /bin/bash <<'KLEYA_USER_SETUP'\n")
+        .expect("cloud-init must leave HOME expansion to the login user");
+    let (packages, helper) = system
+        .split_once("cat > /usr/local/bin/kleya-session <<'KLEYA_SESSION_HELPER'\n")
+        .expect("install the session helper before developer tools");
+    for package in ["rsync", "tmux"] {
+        assert!(
+            packages
+                .lines()
+                .any(|line| line.starts_with("sudo dnf install ")
+                    && line.split_whitespace().any(|arg| arg == package)),
+            "missing {package} before session setup"
+        );
+    }
+    assert!(helper.starts_with(kleya_bootstrap_assets::SESSION_HELPER));
+    assert!(helper.contains("sudo systemctl reload sshd"));
+    assert!(developer.contains("cd \"$HOME\""));
+}

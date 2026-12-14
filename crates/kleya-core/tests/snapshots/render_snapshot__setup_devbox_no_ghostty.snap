@@ -6,7 +6,7 @@ expression: out
 set -euxo pipefail
 
 sudo dnf update -y
-sudo dnf install -y git zsh util-linux-user rsync
+sudo dnf install -y git zsh util-linux-user rsync tmux
 
 # Cloud-init runs as root and can omit HOME. Install user tools for the AL2023 login.
 sudo -H -u ec2-user /bin/bash <<'KLEYA_USER_SETUP'
@@ -21,7 +21,7 @@ git clone https://github.com/zsh-users/zsh-autosuggestions   ${ZSH_CUSTOM:-~/.oh
 sed -i 's/(git)/(git zsh-autosuggestions zsh-syntax-highlighting)/g' ~/.zshrc
 
 sudo dnf config-manager --add-repo https://cli.github.com/packages/rpm/gh-cli.repo
-sudo dnf install -y gh tmux
+sudo dnf install -y gh
 
 curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y
 echo 'export PATH="$PATH:$HOME/.cargo/bin"' >> ~/.zshrc
