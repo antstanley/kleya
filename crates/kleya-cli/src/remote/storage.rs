@@ -185,11 +185,12 @@ impl MachineStore<'_> {
                     "managed file conflict: preserve local edits before configuring",
                 ));
             }
-            if actual.as_deref() != wanted {
+            let exposed = actual.is_some() && fs::symlink_metadata(&file)?.mode() & 0o077 != 0;
+            if actual.as_deref() != wanted || exposed {
                 changes.push((name, wanted));
             }
         }
-        if !recovering && digest(next) == digest(&current) {
+        if !recovering && changes.is_empty() && digest(next) == digest(&current) {
             return Ok(());
         }
         let intent = self.state.join("pending-machine.json");
@@ -212,7 +213,7 @@ impl MachineStore<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::os::unix::fs::symlink;
+    use std::os::unix::fs::{symlink, PermissionsExt as _};
     const FIRST: &[u8] =
         br#"{"version":1,"files":{".config/example/a":"one",".config/example/b":"two"}}"#;
     const NEXT: &[u8] = br#"{"version":1,"files":{".config/example/a":"changed"}}"#;
@@ -227,6 +228,7 @@ mod tests {
         let a = root.path().join(".config/example/a");
         let b = a.with_file_name("b");
         store.apply(FIRST)?;
+        fs::set_permissions(&a, fs::Permissions::from_mode(0o644))?;
         store.apply(FIRST)?;
         assert_eq!(fs::metadata(&a)?.mode() & 0o777, 0o600);
         fs::write(&b, "local")?;

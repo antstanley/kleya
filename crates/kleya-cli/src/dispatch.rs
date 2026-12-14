@@ -92,6 +92,7 @@ pub async fn run(
         operator::{self, Operator},
     };
     use kleya_core::commands::service::{self, Transport};
+    let until = operator::deadline();
     if let Cmd::Service { action } = &cli.command {
         return daemon::run(action.is_some(), cancel).await.map(|()| 0);
     }
@@ -118,7 +119,7 @@ pub async fn run(
             let target = service::resolve(compute.as_ref(), action.handle(), None, &region).await?;
             check_service(&target)?;
             let op = Operator::new(&sdk, compute.as_ref(), &region, selected, &cancel).await?;
-            return Box::pin(op.access(&target, Some(action))).await;
+            return Box::pin(op.access(&target, Some(action), until)).await;
         }
         Cmd::Connect(a) => {
             let target =
@@ -133,7 +134,7 @@ pub async fn run(
                         reason: "SSH options cannot be used with a service instance".into(),
                     });
                 }
-                return Box::pin(op.access(&target, None)).await;
+                return Box::pin(op.access(&target, None, until)).await;
             }
             a.instance_id = Some(target.id.to_string());
         }

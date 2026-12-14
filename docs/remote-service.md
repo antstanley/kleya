@@ -49,7 +49,7 @@ Allow the role to read the exact build object with `s3:GetObject` if using S3. T
 
 Check that no other role policy, key policy or grant provides broader decryption. Preflight checks key and profile metadata only. Test the policy using two instances sharing the role. Encrypt a disposable fixture with the first instance ARN, enrollment purpose, nonce and endpoint IDs. Only the first instance should decrypt it with the original context. Missing or changed context must fail.
 
-Kleya issues a fresh one-use challenge when the CLI is online. The enrollment window is 60 seconds from issuance. Paired boxes reconnect without KMS. The default launch group has no ingress. Bootstrap masks SSH services and sockets and checks for listeners before installation and on startup. To prevent even brief early-boot SSH daemon runtime, use an image with SSH already disabled.
+Kleya issues a fresh one-use challenge when the CLI is online. The enrollment window is 60 seconds from issuance. Paired boxes reconnect without KMS. At startup the service checks its account, region and instance ID using the EC2 identity document over IMDSv2, including in fingerprint mode. The default launch group has no ingress. Bootstrap masks SSH services and sockets and checks for listeners before installation and on startup. To prevent even brief early-boot SSH daemon runtime, use an image with SSH already disabled.
 
 ## Run and update a box
 
@@ -62,7 +62,7 @@ kleya remote harness dev --pty -- claude
 kleya connect dev
 ```
 
-Without work or an explicit wait, launch returns after Running. The next invocation completes enrollment. Requested work waits up to 15 minutes for authenticated readiness. A machine update precedes the job, then `--connect` opens a login shell. An admitted program can run longer. Pipes preserve stdout and stderr separately. A PTY combines them and forwards resize and keystrokes. Disconnecting stops attached programs. Exec, harness and shells return the child status. Failed jobs return 74 with the step number and available status.
+Without work or an explicit wait, launch returns after Running. The next invocation completes enrollment. Requested work waits up to 15 minutes for authenticated readiness. While waiting or connected, the CLI checks instance state every 15 seconds and disconnects on observed shutdown. A machine update precedes the job, then `--connect` opens a login shell. An admitted program can run longer. Pipes preserve stdout and stderr separately. A PTY combines them and forwards resize and keystrokes. Disconnecting stops attached programs. Exec, harness and shells return the child status. Failed jobs return 74 with the step number and available status.
 
 A sample `machine.json` follows. Apply a full replacement with `kleya remote configure dev machine.json`. An omitted terminal selects direct execution. Paths stay under the development home. Choose an existing cwd. Managed files must be under `.config/` outside Kleya state. Preserve local edits before reconfiguration. Unchanged omitted files are removed.
 
@@ -70,7 +70,7 @@ A sample `machine.json` follows. Apply a full replacement with `kleya remote con
 {"version":1,"cwd":".","env":{"EDITOR":"vim"},"files":{".config/example/settings":"ready\n"}}
 ```
 
-For `kleya remote apply dev job.json`, place `prepare.sh` next to the local document. Both inputs are snapshotted before execution. The script runs with Bash -e. Each subsequent command receives a fresh environment with the same overrides, closed stdin and inherited working directory. Failure stops the job. Use literal argv. The document limit is 64 KiB for jobs and 1 MiB each for machine settings, terminal settings and scripts.
+For `kleya remote apply dev job.json`, place `prepare.sh` next to the local document. Both inputs are snapshotted before execution. The script runs with Bash -e. Each subsequent command receives a fresh environment with the same overrides, closed stdin and inherited working directory. Failure stops the job. Use literal argv with at most 256 entries including the program. Standalone commands must fit a 64 KiB JSON control frame, including metadata and escaping. The document limit is 64 KiB for jobs and 1 MiB each for machine settings, terminal settings and scripts.
 
 ```json
 {"version":1,"env":{"RUST_BACKTRACE":"1"},"script":"prepare.sh","commands":[["git","--version"],["rustc","--version"]]}

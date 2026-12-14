@@ -130,3 +130,87 @@ async fn failed_binding_write_remains_recoverable_until_confirmed_termination() 
     r.begin(&f.pending)?;
     Ok(())
 }
+
+#[tokio::test]
+async fn local_adapter_hands_off_lock_and_pins_context() -> Result<()> {
+    use kleya_cli::{clap_args::RemoteCommand, remote::operator::Operator};
+    use tokio::time::{sleep, timeout, Duration};
+    use tokio_util::sync::CancellationToken;
+
+    let f = Fixture::new()?;
+    let id = f.submit().await?;
+    let mut binding = f.registry.finish(&id, &f.pending)?;
+    binding.commit(&f.registry.path(&id), iroh::SecretKey::generate().public())?;
+    let instance = f.cloud.instance_describe(&id).await?;
+    let adapter = f.registry.root.join("desktop.json");
+    let marker = f.registry.root.join("handoff");
+    let signal = f.registry.root.join("release");
+    let wrapper = r#"set -eu
+marker=$1
+release=$2
+shift 2
+printf '%s\n' "$KLEYA_EXPECTED_ACCOUNT" "$@" >"$marker"
+while [ ! -f "$release" ]; do sleep 0.05; done
+echo session-id"#;
+    std::fs::write(&adapter,serde_json::json!({
+        "name":"fixture","launch":["/bin/sh","-c",wrapper,"fixture",marker,signal],"result":"line"
+    }).to_string())?;
+    let sdk = aws_config::SdkConfig::builder().build();
+    let cancel = CancellationToken::new();
+    let op = Operator {
+        sdk: &sdk,
+        cloud: &f.cloud,
+        registry: f.registry,
+        cancel: &cancel,
+        profile: Some("lab"),
+    };
+    let action = RemoteCommand::Terminal {
+        handle: "dev".into(),
+        local_adapter: Some(adapter),
+        argv: vec!["program".into(), "$HOME a".into()],
+    };
+    let child = async {
+        while !marker.try_exists()? {
+            sleep(Duration::from_millis(10)).await;
+        }
+        let _lock = trust::lock(&op.registry.root)?;
+        std::fs::write(&signal, b"")?;
+        Ok::<_, Error>(())
+    };
+    let (code, ()) = timeout(Duration::from_secs(10), async {
+        tokio::try_join!(
+            op.access(
+                &instance,
+                Some(&action),
+                tokio::time::Instant::now() + Duration::from_secs(30)
+            ),
+            child
+        )
+    })
+    .await
+    .map_err(|_| std::io::Error::other("terminal handoff timed out"))??;
+    assert_eq!(code, 0);
+    let data = std::fs::read_to_string(marker)?;
+    let args = data.lines().collect::<Vec<_>>();
+    assert_eq!(args[0], op.registry.account);
+    assert!(std::path::Path::new(args[1]).is_absolute());
+    assert_eq!(
+        &args[2..],
+        [
+            "--provider",
+            "aws",
+            "--region",
+            "eu-west-1",
+            "--profile",
+            "lab",
+            "remote",
+            "harness",
+            "--pty",
+            id.as_str(),
+            "--",
+            "program",
+            "$HOME a"
+        ]
+    );
+    Ok(())
+}

@@ -11,7 +11,7 @@ use zeroize::Zeroizing;
 fn unavailable() -> Error {
     Error::adapter(
         "aws-enrollment",
-        std::io::Error::other("unable to verify AWS enrollment prerequisites or deliver proof"),
+        std::io::Error::other("unable to verify AWS enrollment prerequisites or deliver proof. For manual launches use --enrollment fingerprint"),
     )
 }
 fn config_error() -> Error {
@@ -92,14 +92,56 @@ fn partition<'a>(key: &'a str, account: &str, region: &str) -> Result<&'a str> {
     Ok(part)
 }
 
-pub async fn instance_id() -> Result<String> {
-    let client = imds::Client::builder().build();
-    let raw = client
-        .get("/latest/meta-data/instance-id")
-        .await
-        .map_err(|_| unavailable())?;
-    let value = kleya_core::model::instance::InstanceId::new(raw.as_ref())?;
-    Ok(value.to_string())
+/// EC2 instance identity document fields available without an instance profile.
+pub struct WorkloadIdentity {
+    pub instance: String,
+    pub region: String,
+    pub account: String,
+}
+
+impl WorkloadIdentity {
+    fn parse(document: &str) -> Result<Self> {
+        let info: serde_json::Value = serde_json::from_str(document).map_err(|_| unavailable())?;
+        let field = |name| {
+            info.get(name)
+                .and_then(serde_json::Value::as_str)
+                .ok_or_else(unavailable)
+        };
+        let account = field("accountId")?;
+        if account.len() != 12 || !account.bytes().all(|b| b.is_ascii_digit()) {
+            return Err(unavailable());
+        }
+        Ok(Self {
+            instance: kleya_core::model::instance::InstanceId::new(field("instanceId")?)?
+                .to_string(),
+            region: kleya_core::model::region::Region::new(field("region")?)?.to_string(),
+            account: account.into(),
+        })
+    }
+
+    pub async fn load() -> Result<Self> {
+        let document = imds::Client::builder()
+            .build()
+            .get("/latest/dynamic/instance-identity/document")
+            .await
+            .map_err(|_| unavailable())?;
+        Self::parse(document.as_ref())
+    }
+}
+
+/// Resolve workload metadata only when the controller actually sends a challenge.
+/// A manual enrollment or a repeated commit must work without a delivery client.
+pub struct WorkloadDelivery<'a>(pub &'a str);
+
+#[async_trait::async_trait]
+impl EnrollmentProvider for WorkloadDelivery<'_> {
+    async fn seal(&self, _: &Delivery<'_>, _: &[u8; 32]) -> Result<Vec<u8>> {
+        Err(unavailable())
+    }
+
+    async fn open(&self, d: &Delivery<'_>, envelope: &[u8]) -> Result<Zeroizing<[u8; 32]>> {
+        KmsDelivery::workload(self.0).await?.open(d, envelope).await
+    }
 }
 
 pub struct KmsDelivery {
@@ -121,31 +163,17 @@ impl KmsDelivery {
     }
     pub async fn workload(key: &str) -> Result<Self> {
         let client = imds::Client::builder().build();
-        let id = instance_id().await?;
-        let region = client
-            .get("/latest/meta-data/placement/region")
-            .await
-            .map_err(|_| unavailable())?;
-        let account = client
-            .get("/latest/dynamic/instance-identity/document")
-            .await
-            .map_err(|_| unavailable())?;
-        let info: serde_json::Value =
-            serde_json::from_str(account.as_ref()).map_err(|_| unavailable())?;
-        let owner = info
-            .get("accountId")
-            .and_then(serde_json::Value::as_str)
-            .ok_or_else(unavailable)?;
+        let identity = WorkloadIdentity::load().await?;
         let credentials = imds::credentials::ImdsCredentialsProvider::builder()
             .imds_client(client)
             .build();
         let cfg = aws_config::defaults(aws_config::BehaviorVersion::latest())
-            .region(aws_types::region::Region::new(region.as_ref().to_owned()))
+            .region(aws_types::region::Region::new(identity.region.clone()))
             .credentials_provider(credentials)
             .load()
             .await;
-        let mut adapter = Self::controller(&cfg, key, owner, region.as_ref())?;
-        adapter.workload = Some(id);
+        let mut adapter = Self::controller(&cfg, key, &identity.account, &identity.region)?;
+        adapter.workload = Some(identity.instance);
         Ok(adapter)
     }
     fn context(&self, d: &Delivery<'_>) -> HashMap<String, String> {
@@ -202,5 +230,28 @@ impl EnrollmentProvider for KmsDelivery {
         Ok(Zeroizing::new(
             plain.as_slice().try_into().map_err(|_| unavailable())?,
         ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn workload_requires_complete_identity() -> Result<()> {
+        let id = WorkloadIdentity::parse(
+            r#"{"instanceId":"i-01234567","region":"eu-west-1","accountId":"012345678901"}"#,
+        )?;
+        assert_eq!(id.account, "012345678901");
+        assert_eq!(id.region, "eu-west-1");
+        assert_eq!(id.instance, "i-01234567");
+        for bad in [
+            r#"{"instanceId":"i-01234567","region":"eu-west-1"}"#,
+            r#"{"instanceId":"i-01234567","region":"eu-west-1","accountId":"workload"}"#,
+            r#"{"instanceId":"i-01234567","region":"local","accountId":"012345678901"}"#,
+        ] {
+            assert!(WorkloadIdentity::parse(bad).is_err());
+        }
+        Ok(())
     }
 }

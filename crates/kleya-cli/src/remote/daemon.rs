@@ -8,6 +8,7 @@ use super::{
     wire::{self, channel_error, protocol, Control, Frame, Request},
 };
 use iroh::{endpoint::Connection, Endpoint};
+use kleya_aws::enrollment::WorkloadIdentity;
 use kleya_core::{
     bootstrap::service::ServiceConfig,
     remote::{validate_argv, Enrollment, EnrollmentProvider, FRAME_MAX},
@@ -36,31 +37,8 @@ pub async fn run(fingerprint: bool, cancel: CancellationToken) -> Result<()> {
     let path = state.join("binding.json");
     let existing = Binding::load(&path)?;
     let key = trust::identity(state, existing.is_none())?;
-    let controller = config
-        .controller
-        .parse()
-        .map_err(|_| invalid("invalid controller identity"))?;
-    let mut binding = if let Some(binding) = existing {
-        binding
-    } else {
-        let binding = Binding {
-            provider: "aws".into(),
-            region: "local".into(),
-            account: "workload".into(),
-            instance: kleya_aws::enrollment::instance_id().await?,
-            nonce: config.nonce.clone(),
-            controller,
-            service: None,
-            enrollment: config.enrollment,
-            state: State::Pending,
-            delivery_key: config.delivery_key,
-        };
-        binding.save(&path)?;
-        binding
-    };
-    if binding.controller != controller || binding.nonce != config.nonce {
-        return Err(failure("service launch identity changed"));
-    }
+    let identity = WorkloadIdentity::load().await?;
+    let mut binding = bind_service(&path, existing, &config, &identity, key.public())?;
     if binding.state == State::Revoked {
         return Ok(());
     }
@@ -75,6 +53,49 @@ pub async fn run(fingerprint: bool, cancel: CancellationToken) -> Result<()> {
     };
     endpoint.close().await;
     result
+}
+
+fn bind_service(
+    path: &Path,
+    existing: Option<Binding>,
+    config: &ServiceConfig,
+    identity: &WorkloadIdentity,
+    local: iroh::EndpointId,
+) -> Result<Binding> {
+    let controller = config
+        .controller
+        .parse()
+        .map_err(|_| invalid("invalid controller identity"))?;
+    if let Some(b) = existing {
+        if b.provider != "aws"
+            || b.instance != identity.instance
+            || b.region != identity.region
+            || b.account != identity.account
+            || b.controller != controller
+            || b.nonce != config.nonce
+            || b.service.is_some_and(|id| id != local)
+            || (b.enrollment == Enrollment::Secret
+                && (config.enrollment != Enrollment::Secret
+                    || (b.state == State::Pending && b.delivery_key != config.delivery_key)))
+        {
+            return Err(failure("service launch identity changed"));
+        }
+        return Ok(b);
+    }
+    let binding = Binding {
+        provider: "aws".into(),
+        region: identity.region.clone(),
+        account: identity.account.clone(),
+        instance: identity.instance.clone(),
+        nonce: config.nonce.clone(),
+        controller,
+        service: None,
+        enrollment: config.enrollment,
+        state: State::Pending,
+        delivery_key: config.delivery_key.clone(),
+    };
+    binding.save(path)?;
+    Ok(binding)
 }
 
 async fn serve(
@@ -114,12 +135,8 @@ async fn authenticate(
     b: &mut Binding,
     path: &Path,
 ) -> Result<Control> {
-    let adapter = if b.state == State::Pending && b.enrollment == Enrollment::Secret {
-        let key = b.delivery_key.as_deref().ok_or_else(protocol)?;
-        Some(kleya_aws::enrollment::KmsDelivery::workload(key).await?)
-    } else {
-        None
-    };
+    let key = b.delivery_key.clone();
+    let adapter = key.as_deref().map(kleya_aws::enrollment::WorkloadDelivery);
     pairing::service(
         c,
         endpoint.id(),
@@ -201,6 +218,14 @@ async fn blocking<T: Send + 'static>(
 ) -> Result<T> {
     let (home, state) = (store.home.to_owned(), store.state.to_owned());
     tokio::task::spawn_blocking(move || {
+        // A cancelled session drops its JoinHandle, but an in-flight filesystem
+        // transaction still runs to completion. Serialize recovery with that writer.
+        let gate = std::fs::File::options()
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(state.join("machine.lock"))?;
+        gate.lock()?;
         f(&MachineStore {
             home: &home,
             state: &state,
@@ -333,4 +358,38 @@ async fn apply(
         }
     }
     Ok(Frame::Finished(0))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn restart_checks_workload_and_local_pin() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("binding");
+        let config = ServiceConfig {
+            controller: iroh::SecretKey::generate().public().to_string(),
+            nonce: "a".repeat(64),
+            enrollment: Enrollment::Secret,
+            delivery_key: Some("key".into()),
+        };
+        let mut identity = WorkloadIdentity {
+            account: "012345678901".into(),
+            region: "eu-west-1".into(),
+            instance: "i-01234567".into(),
+        };
+        let key = iroh::SecretKey::generate().public();
+        let mut binding = bind_service(&path, None, &config, &identity, key)?;
+        binding.manual(&path)?;
+        binding.commit(&path, key)?;
+        let reload = |identity: &WorkloadIdentity, key| {
+            bind_service(&path, Binding::load(&path)?, &config, identity, key)
+        };
+        assert_eq!(reload(&identity, key)?.state, State::Paired);
+        assert!(reload(&identity, iroh::SecretKey::generate().public()).is_err());
+        identity.instance = "i-76543210".into();
+        assert!(reload(&identity, key).is_err());
+        Ok(())
+    }
 }

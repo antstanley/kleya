@@ -9,7 +9,11 @@ use super::{
     wire::{self, protocol, Control, Frame, Payload, Request},
 };
 use iroh::{endpoint::Connection, Endpoint};
-use kleya_core::{model::instance::InstanceId, Error, Result};
+use kleya_core::{
+    model::instance::InstanceId,
+    remote::{validate_argv, FRAME_MAX},
+    Error, Result,
+};
 use std::{
     io::{self, Write},
     time::Duration,
@@ -61,10 +65,13 @@ async fn step(conn: &Connection, ch: &mut Control, n: u16) -> Result<()> {
         Ok(())
     };
     let done = async {
-        if !matches!(response(ch.receive().await?)?, Frame::StepDone) {
-            return Err(protocol());
+        match ch.receive().await? {
+            Frame::StepDone => Ok(()),
+            Frame::Failed => Err(Error::Io(io::Error::other(format!(
+                "remote step {n} failed"
+            )))),
+            _ => Err(protocol()),
         }
-        Ok(())
     };
     tokio::try_join!(drain, done)?;
     ch.send(&Frame::Drained).await
@@ -149,6 +156,23 @@ async fn foreground(conn: &Connection, ch: &mut Control, pty: bool) -> Result<i3
 }
 
 impl Action {
+    pub(super) fn validate(&self) -> Result<()> {
+        let (Self::Exec(args, _) | Self::Terminal(args)) = self else {
+            return Ok(());
+        };
+        validate_argv(args)?;
+        let frame = Frame::Start {
+            id: "0".repeat(64),
+            request: self.request()?,
+        };
+        if serde_json::to_vec(&frame).map_err(|_| protocol())?.len() > FRAME_MAX {
+            return Err(invalid(
+                "remote command exceeds the 64 KiB control frame limit",
+            ));
+        }
+        Ok(())
+    }
+
     fn request(&self) -> Result<Request> {
         let term = || std::env::var("TERM").ok();
         Ok(match self {
@@ -161,7 +185,7 @@ impl Action {
             Self::Exec(args, pty) => Request::Run {
                 argv: args.clone(),
                 pty: pty.then(terminal::dimensions).transpose()?,
-                term: term(),
+                term: pty.then(term).flatten(),
             },
             Self::Shell => Request::Shell {
                 size: terminal::dimensions()?,
@@ -183,7 +207,7 @@ impl Action {
                 let Frame::Created(reference) = response(ch.receive().await?)? else {
                     return Err(protocol());
                 };
-                if reference.is_empty() || reference.chars().any(char::is_control) {
+                if reference.trim().is_empty() || reference.chars().any(char::is_control) {
                     return Err(protocol());
                 }
                 println!("{reference}");
@@ -301,9 +325,21 @@ async fn operations(
             break;
         }
     }
-    ch.send(&Frame::Close).await?;
-    if !matches!(ch.receive().await?, Frame::Closed) {
-        return Err(protocol());
+    let close = async {
+        ch.send(&Frame::Close).await?;
+        if !matches!(ch.receive().await?, Frame::Closed) {
+            return Err(protocol());
+        }
+        Ok(())
+    };
+    if work {
+        timeout(Duration::from_secs(30), close)
+            .await
+            .map_err(|_| failure("service close timed out"))??;
+    } else {
+        timeout_at(deadline, close)
+            .await
+            .map_err(|_| expired(false))??;
     }
     Ok(code)
 }
@@ -329,5 +365,31 @@ pub async fn run(
     ()=cancel.cancelled()=>{c.close(1u32.into(),b"cancelled");Err(Error::Cancelled{instance})}
     r=operations(&c,&mut ch,a,actions,deadline,work)=>r,
     _=wire::heartbeat(&c,true)=>Err(failure("lost service heartbeat")),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn literal_command_limits_include_frame_overhead() -> Result<()> {
+        let mut args = vec!["program".into()];
+        args.resize(256, String::new());
+        Action::Exec(args.clone(), false).validate()?;
+        args.push(String::new());
+        assert!(matches!(
+            Action::Exec(args, false).validate(),
+            Err(Error::ConfigInvalid { .. })
+        ));
+        for action in [
+            Action::Exec(vec!["x".repeat(FRAME_MAX)], false),
+            Action::Terminal(vec!["\"".repeat(FRAME_MAX / 2)]),
+        ] {
+            assert!(matches!(
+                action.validate(),
+                Err(Error::ConfigInvalid { .. })
+            ));
+        }
+        Ok(())
     }
 }

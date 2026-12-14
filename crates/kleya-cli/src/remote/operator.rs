@@ -47,7 +47,7 @@ pub struct Operator<'a> {
     pub profile: Option<&'a str>,
 }
 
-fn deadline() -> Instant {
+pub(crate) fn deadline() -> Instant {
     Instant::now() + Duration::from_mins(15)
 }
 fn fingerprint(value: &str) -> Result<&str> {
@@ -208,8 +208,12 @@ impl<'a> Operator<'a> {
                     return Err(failure("termination lookup returned another instance"));
                 }
                 if current.state == InstanceState::Terminated {
-                    let _lock = trust::lock(&self.registry.root)?;
-                    return self.registry.forget(id);
+                    if self.registry.read(id)?.is_none() {
+                        return Ok(());
+                    }
+                    if let Ok(_lock) = trust::lock(&self.registry.root) {
+                        return self.registry.forget(id);
+                    }
                 }
                 tokio::time::sleep(Duration::from_secs(3)).await;
             }
@@ -218,6 +222,31 @@ impl<'a> Operator<'a> {
             () = self.cancel.cancelled() => Err(Error::Cancelled {instance: id.clone()}),
             result = tokio::time::timeout(Duration::from_secs(120), check) =>
                 result.map_err(|_| failure("termination unconfirmed, local trust record retained"))?,
+        }
+    }
+
+    // A session can outlive the invocation that requested termination. Only an
+    // authoritative state transition permits removal of its trust record.
+    async fn watch_shutdown(&self, id: &InstanceId) -> Result<i32> {
+        loop {
+            tokio::time::sleep(Duration::from_secs(15)).await;
+            let Ok(current) = self.cloud.instance_describe(id).await else {
+                continue;
+            };
+            if current.id != *id {
+                return Err(failure("instance lookup returned another instance"));
+            }
+            if current.state == InstanceState::Terminated {
+                self.registry.forget(id)?;
+                return Err(failure("instance terminated"));
+            }
+            if !matches!(
+                current.state,
+                InstanceState::Pending | InstanceState::Running
+            ) {
+                return Err(failure("instance is not available"));
+            }
+            service::transport(&current, true)?;
         }
     }
 
@@ -267,7 +296,10 @@ impl<'a> Operator<'a> {
             provider: provider.as_ref().map(|p| p as &dyn EnrollmentProvider),
         };
         let endpoint = wire::endpoint(key, true).await?;
-        let result = controller::run(&endpoint, &mut admission, actions, until, self.cancel).await;
+        let result = tokio::select! {
+            result = controller::run(&endpoint, &mut admission, actions, until, self.cancel) => result,
+            result = self.watch_shutdown(&id) => result,
+        };
         endpoint.close().await;
         result
     }
@@ -401,8 +433,12 @@ impl<'a> Operator<'a> {
         self.session(binding, work, fp.as_deref(), until).await
     }
 
-    pub async fn access(&self, instance: &Instance, action: Option<&RemoteCommand>) -> Result<i32> {
-        let until = deadline();
+    pub async fn access(
+        &self,
+        instance: &Instance,
+        action: Option<&RemoteCommand>,
+        until: Instant,
+    ) -> Result<i32> {
         let id = &instance.id;
         let lock = trust::lock(&self.registry.root)?;
         self.registry.reconcile(self.cloud, false).await?;
@@ -410,9 +446,9 @@ impl<'a> Operator<'a> {
             self.registry.forget(id)?;
             return Err(failure("instance terminated"));
         }
-        if matches!(
+        if !matches!(
             instance.state,
-            InstanceState::ShuttingDown | InstanceState::Stopping | InstanceState::Stopped
+            InstanceState::Running | InstanceState::Pending
         ) {
             return Err(failure("instance is not available"));
         }
@@ -446,6 +482,11 @@ impl<'a> Operator<'a> {
                     if binding.state == State::Revoked {
                         return Err(failure("revoked service"));
                     }
+                    if binding.state == State::Pending
+                        && binding.enrollment == Enrollment::Fingerprint
+                    {
+                        return Err(failure("verify this instance with remote enroll --fingerprint before connecting"));
+                    }
                     drop(lock);
                     return self.local_terminal(path, id, argv).await;
                 }
@@ -464,6 +505,7 @@ impl<'a> Operator<'a> {
                 Action::Revoke
             }
         };
+        op.validate()?;
         self.session(binding, vec![op], manual, until).await
     }
 
@@ -473,12 +515,14 @@ impl<'a> Operator<'a> {
         cmd.env("KLEYA_EXPECTED_ACCOUNT", &self.registry.account)
             .arg(std::env::current_exe()?)
             .args(["--provider", "aws", "--region", &self.registry.region]);
-        if let Some(profile) = self.profile {
-            cmd.args(["--profile", profile]);
-        }
+        cmd.args(["--profile", self.profile.unwrap_or("default")]);
         cmd.args(["remote", "harness", "--pty", id.as_str(), "--"])
             .args(argv);
-        println!("{}", terminal::launch(cmd, adapter.result).await?);
+        let reference = tokio::select! {
+            () = self.cancel.cancelled() => return Err(Error::Cancelled { instance: id.clone() }),
+            result = terminal::launch(cmd, adapter.result) => result?,
+        };
+        println!("{reference}");
         Ok(0)
     }
 }

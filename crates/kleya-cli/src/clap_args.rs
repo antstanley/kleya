@@ -155,10 +155,10 @@ pub struct LaunchArgs {
     /// Set the instance name instead of generating one
     #[arg(long)]
     pub name: Option<String>,
-    /// Override the template instance type for this launch
+    /// Override the instance type for this launch
     #[arg(long)]
     pub instance_type: Option<String>,
-    /// Request Spot capacity. Selecting on-demand leaves the template market unchanged
+    /// Select the service market. With --ssh, on-demand leaves the template market unchanged
     #[arg(long, value_enum)]
     pub market: Option<Market>,
     /// Open a terminal after bootstrap (iroh by default, SSH with --ssh)
@@ -167,13 +167,13 @@ pub struct LaunchArgs {
     /// Wait for authenticated bootstrap readiness even without attachment
     #[arg(long)]
     pub wait_bootstrap: bool,
-    /// With --connect, wait only for TCP port 22 unless --wait-bootstrap is set
+    /// Skip readiness for service launches without work. With --ssh --connect, wait only for TCP port 22 unless --wait-bootstrap is set
     #[arg(long)]
     pub no_wait_bootstrap: bool,
     /// Print the plan without provisioning. May query SSM for the AMI
     #[arg(long)]
     pub dry_run: bool,
-    /// Delete and replace an orphaned cloud key when its local private key is missing
+    /// With --ssh, delete and replace an orphaned cloud key when its local private key is missing
     #[arg(long)]
     pub regenerate_key: bool,
 }
