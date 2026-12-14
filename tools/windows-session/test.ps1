@@ -9,7 +9,7 @@ $code = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes([IO.File]::R
 function Invoke-Bridge([string]$user,[string]$preset) {
     $json = @{sid=$user; preset=$preset; selector=$label} | ConvertTo-Json -Compress
     if ($ThroughWSL) {
-        $result = wsl.exe --exec /bin/sh tools/windows-session/test-wsl.sh $user $preset $label $code
+        $result = wsl.exe --cd $PSScriptRoot --exec /bin/sh ./test-wsl.sh $user $preset $label $code
     } else {
         $result = $json | powershell.exe -NonInteractive -NoProfile -EncodedCommand $code
     }
@@ -28,3 +28,4 @@ try {
     cmdkey.exe "/delete:$target"
     if ($LASTEXITCODE -ne 0) { throw 'cleanup failed' }
 }
+if ((Invoke-Bridge $sid agent) -ne 'denied') { throw 'removed entry still available' }
