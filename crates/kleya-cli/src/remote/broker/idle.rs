@@ -1,7 +1,8 @@
-//! Measures dials that arrive while the daemon is not accepting. Services run
-//! the production dial loop against an endpoint nobody polls. `idle_dials_backlog`
-//! then drains the queue with counters and `idle_dials_lease` times real leases.
-//! One extra service prints how long each of its dials took.
+//! Measures dials that arrive while no invocation wants them. Services run the
+//! production dial loop. `idle_dials_backlog` leaves them in an endpoint nobody
+//! polls and then drains it with counters, which is what the daemon avoids by
+//! holding recent dials itself. `idle_dials_lease` times leases from the real
+//! daemon loop. One extra service prints how long each of its dials took.
 //!
 //! ```text
 //! KLEYA_IDLE_BOXES=20 KLEYA_IDLE_SECS=600 \

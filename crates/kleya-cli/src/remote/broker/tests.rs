@@ -232,6 +232,7 @@ async fn a_silent_dial_does_not_delay_the_next() -> Result<()> {
         .await
         .map_err(channel_error)?;
     let record = binding(listener.id());
+    let waiting = Waiting::default();
     // Queued first, this one completes the handshake and never greets.
     let quiet = async {
         let c = silent
@@ -258,9 +259,9 @@ async fn a_silent_dial_does_not_delay_the_next() -> Result<()> {
     };
     let local = async {
         tokio::time::sleep(Duration::from_millis(400)).await;
-        let session = timeout(HELLO / 2, incoming(&listener, &record))
+        let session = timeout(HELLO / 2, incoming(&waiting, &record))
             .await
-            .map_err(channel_error)??;
+            .map_err(channel_error)?;
         assert!(session.conn.remote_id() == service.id());
         Ok::<_, kleya_core::Error>(())
     };
@@ -269,6 +270,7 @@ async fn a_silent_dial_does_not_delay_the_next() -> Result<()> {
         result=local=>result,
         result=quiet=>result,
         result=peer=>result,
+        result=park(&listener,&waiting)=>result,
     }
 }
 

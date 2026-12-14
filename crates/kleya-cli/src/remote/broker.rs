@@ -16,6 +16,7 @@ use iroh::{
 };
 use kleya_core::{model::instance::InstanceId, Result};
 use std::{
+    collections::VecDeque,
     fs, io,
     os::unix::{
         fs::{FileTypeExt, MetadataExt, PermissionsExt},
@@ -23,11 +24,13 @@ use std::{
     },
     path::{Path, PathBuf},
     process::{Command, Stdio},
+    sync::{Mutex, PoisonError},
     time::Duration,
 };
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::{UnixListener, UnixStream},
+    sync::Notify,
     task::{JoinHandle, JoinSet},
     time::{timeout, Instant},
 };
@@ -342,6 +345,9 @@ impl Drop for Session {
 }
 
 const GREETING: usize = 64;
+// The transport's idle timeout, after which it rejects an unanswered dial.
+const STALE: Duration = Duration::from_secs(30);
+const WAITING: usize = 256;
 
 async fn hello(incoming: Incoming, b: Binding) -> Result<Session> {
     let conn = incoming.await.map_err(channel_error)?;
@@ -362,19 +368,55 @@ async fn hello(incoming: Incoming, b: Binding) -> Result<Session> {
     }
 }
 
-// Dials queue while nothing accepts. A service that gave up on one can leave
-// an entry that never answers, so no entry may hold up the ones behind it.
-async fn incoming(endpoint: &Endpoint, b: &Binding) -> Result<Session> {
+/// Dials that arrived while no invocation wanted them. Nothing is answered
+/// here, so a service still sees its dial pending until an invocation takes it.
+#[derive(Default)]
+struct Waiting {
+    dials: Mutex<VecDeque<(Instant, Incoming)>>,
+    arrived: Notify,
+}
+impl Waiting {
+    fn hold(&self, incoming: Incoming) {
+        let mut dials = self.dials.lock().unwrap_or_else(PoisonError::into_inner);
+        while dials.len() >= WAITING || dials.front().is_some_and(|(at, _)| at.elapsed() >= STALE) {
+            let Some((_, old)) = dials.pop_front() else {
+                break;
+            };
+            old.ignore();
+        }
+        dials.push_back((Instant::now(), incoming));
+        drop(dials);
+        self.arrived.notify_one();
+    }
+    fn take(&self) -> Option<Incoming> {
+        let mut dials = self.dials.lock().unwrap_or_else(PoisonError::into_inner);
+        dials.pop_front().map(|(_, incoming)| incoming)
+    }
+}
+
+// Left in the transport, unanswered dials are kept for the life of the endpoint.
+async fn park(endpoint: &Endpoint, waiting: &Waiting) -> Result<()> {
+    loop {
+        waiting.hold(endpoint.accept().await.ok_or_else(protocol)?);
+    }
+}
+
+// A service that gave up on a dial can leave one that never answers, so no
+// dial may hold up the ones behind it.
+async fn incoming(waiting: &Waiting, b: &Binding) -> Session {
     let mut greeting = JoinSet::new();
     loop {
+        while greeting.len() < GREETING {
+            let Some(next) = waiting.take() else {
+                break;
+            };
+            greeting.spawn(timeout(HELLO, hello(next, b.clone())));
+        }
         tokio::select! {
-            next=endpoint.accept(), if greeting.len() < GREETING => {
-                let incoming = next.ok_or_else(protocol)?;
-                greeting.spawn(timeout(HELLO, hello(incoming, b.clone())));
-            }
-            Some(done)=greeting.join_next() => {
+            () = waiting.arrived.notified(), if greeting.len() < GREETING => (),
+            Some(done) = greeting.join_next() => {
                 if let Ok(Ok(Ok(session))) = done {
-                    return Ok(session);
+                    return session;
                 }
             }
         }
@@ -510,6 +552,7 @@ async fn target(s: &mut UnixStream, endpoint: &Endpoint, root: &Path) -> Result<
 async fn lease(
     root: &Path,
     endpoint: &Endpoint,
+    waiting: &Waiting,
     s: &mut UnixStream,
     cache: &mut Vec<Session>,
 ) -> Result<()> {
@@ -530,7 +573,7 @@ async fn lease(
         entry
     } else {
         tokio::select! {
-            result=incoming(endpoint,&b)=>result?,
+            session=incoming(waiting,&b)=>session,
             _=s.read_u8()=>return Err(protocol()),
         }
     };
@@ -560,6 +603,14 @@ async fn header(s: &mut UnixStream) -> Result<u8> {
 }
 
 async fn serve(root: &Path, endpoint: &Endpoint) -> Result<()> {
+    let waiting = Waiting::default();
+    tokio::select! {
+        result=Box::pin(requests(root,endpoint,&waiting))=>result,
+        result=park(endpoint,&waiting)=>result,
+    }
+}
+
+async fn requests(root: &Path, endpoint: &Endpoint, waiting: &Waiting) -> Result<()> {
     let socket = Socket::bind(root.join(SOCKET))?;
     let mut cache = Vec::new();
     let mut until = Instant::now() + IDLE;
@@ -571,7 +622,7 @@ async fn serve(root: &Path, endpoint: &Endpoint) -> Result<()> {
         cache.retain(Session::live);
         match timeout(HELLO, header(&mut s)).await {
             Ok(Ok(USE)) => {
-                let active = lease(root, endpoint, &mut s, &mut cache);
+                let active = lease(root, endpoint, waiting, &mut s, &mut cache);
                 tokio::pin!(active);
                 loop {
                     tokio::select! {
