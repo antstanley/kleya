@@ -114,6 +114,9 @@ pub struct SshCfg {
     #[serde(default)]
     pub credentials: crate::credentials::SshCredentialsCfg,
     #[serde(default)]
+    #[serde(deserialize_with = "crate::sources::unique_map")]
+    pub credential_sources: crate::sources::SessionSources,
+    #[serde(default)]
     pub forward: crate::forward::SshForwardCfg,
 }
 fn default_ssh_user() -> String {
@@ -133,6 +136,7 @@ impl Default for SshCfg {
             tmux_session: default_session(),
             term: default_term(),
             extra_args: vec![],
+            credential_sources: std::collections::BTreeMap::new(),
             credentials: crate::credentials::SshCredentialsCfg::default(),
             forward: crate::forward::SshForwardCfg::default(),
         }
@@ -199,6 +203,7 @@ impl Default for Config {
 
 impl Config {
     pub fn validate(&self) -> Result<()> {
+        crate::sources::validate(&self.ssh.credential_sources)?;
         Region::new(&self.default_region)?;
         KeyName::new(&self.keys.default_key_name)?;
         if self.templates.len() > TEMPLATES_COUNT_MAX {

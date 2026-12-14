@@ -1,12 +1,12 @@
 # Change — Built-in providers for opt-in session credentials
 
-**Status:** Proposed · **Date:** 2026-12-14 · **Owner:** Ant Stanley · **Target:** Repo-wide
+**Status:** Merged · **Merged:** 2026-12-14 · **Date:** 2026-12-14 · **Owner:** Ant Stanley · **Target:** Repo-wide
 
 Let operators use the seven existing SSH credential presets without writing a provider executable. Add AWS Credential Daemon, IAM Identity Center, GitHub CLI, SSH agent, Google Cloud CLI, Azure CLI, 1Password CLI, macOS Keychain and Windows Credential Manager integrations. Preserve the existing external provider protocol.
 
 ## Motivation
 
-[Session credentials](merged/2026-05-21-credential-forwarding.md) currently require a custom executable even when a local tool can supply a verified grant. The operator has to implement identity selection, expiry handling and error redaction.
+[Session credentials](2026-05-21-credential-forwarding.md) currently require a custom executable even when a local tool can supply a verified grant. The operator has to implement identity selection, expiry handling and error redaction.
 
 A source used to provision a box may have much broader permissions than a session needs. Keep the two selections independent. Installing a tool or registering a source must never enable a preset.
 
@@ -14,15 +14,15 @@ A source used to provision a box may have much broader permissions than a sessio
 
 | Canonical page | Sections |
 |---|---|
-| [00-overview.md](../00-overview.md) | Non-goals, Scope summary |
-| [02-cli-surface.md](../02-cli-surface.md) | `kleya connect`, `kleya launch` |
-| [03-configuration.md](../03-configuration.md) | Canonical schema, Built-in defaults, Precedence |
-| [06-launch-and-connect.md](../06-launch-and-connect.md) | `ConnectService::plan` orchestration |
-| [07-error-model.md](../07-error-model.md) | Exit-code mapping |
-| [08-testing.md](../08-testing.md) | Regression coverage |
-| [11-credentials-and-sso.md](../11-credentials-and-sso.md) | Session provider contract, Supported credential sources |
-| [architecture-principles.md](../architecture-principles.md) | Assumptions and open questions |
-| [canonical-types.schema.json](../canonical-types.schema.json) | SshCfg, SessionSources, SessionSource |
+| [00-overview.md](../../00-overview.md) | Non-goals, Scope summary |
+| [02-cli-surface.md](../../02-cli-surface.md) | `kleya connect`, `kleya launch` |
+| [03-configuration.md](../../03-configuration.md) | Canonical schema, Built-in defaults, Precedence |
+| [06-launch-and-connect.md](../../06-launch-and-connect.md) | `ConnectService::plan` orchestration |
+| [07-error-model.md](../../07-error-model.md) | Exit-code mapping |
+| [08-testing.md](../../08-testing.md) | Regression coverage |
+| [11-credentials-and-sso.md](../../11-credentials-and-sso.md) | Session provider contract, Supported credential sources |
+| [architecture-principles.md](../../architecture-principles.md) | Assumptions and open questions |
+| [canonical-types.schema.json](../../canonical-types.schema.json) | SshCfg, SessionSources, SessionSource |
 
 ## Proposed changes
 
@@ -245,7 +245,7 @@ The populated SshCfg adds only `credential_sources`. Source omission supplies an
 1. After implementation and verification, apply each block to the named heading and update affected page dates. Preserve the external protocol, allowlist and provisioning precedence.
 2. Merge the three definitions into the canonical schema. Validate populated records against the combined schema. Exercise defaults, duplicate keys, all four source formats, provider compatibility and selector grammar through the parser and core validator.
 3. Check platform packaging and test evidence, run spec-reviewer against the resulting branch and verify local links.
-4. Mark this proposal Merged with the merge date, move it to `changes/merged/`, repair relative links and move its [index entry](../README.md#change-specs) from pending to history.
+4. Mark this proposal Merged with the merge date, move it to `changes/merged/`, repair relative links and move its [index entry](../../README.md#change-specs) from pending to history.
 
 ## Assumptions and open questions
 

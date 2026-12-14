@@ -1,6 +1,10 @@
 //! Explicit, independently authorized session grants. No provisioning credentials.
+mod providers;
+mod stores;
+mod tool;
 use base64::{engine::general_purpose::STANDARD, Engine as _};
 use kleya_core::{commands::connect::ConnectPlan, credentials::Delivery, Error, Result};
+use providers::Choice;
 use serde::{Deserialize, Serialize};
 use std::{
     collections::BTreeMap,
@@ -29,12 +33,13 @@ struct Identity {
     verified: bool,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct Grant {
     identity: String,
     verified: bool,
     expires: u64,
+    #[serde(deserialize_with = "kleya_core::sources::unique_map")]
     values: BTreeMap<String, String>,
 }
 
@@ -124,33 +129,39 @@ fn source<T: serde::de::DeserializeOwned>(
     action: &str,
     preset: &str,
 ) -> Result<T> {
-    let out = Command::new(provider)
-        .args([action, preset])
-        .stdin(Stdio::null())
-        .stderr(Stdio::null())
-        .output()
-        .map_err(|_| io("cannot start session provider"))?;
-    if !out.status.success() {
-        return Err(invalid("session authorization unavailable"));
-    }
-    serde_json::from_slice(&out.stdout).map_err(|_| invalid("invalid session provider response"))
+    let mut cmd = Command::new(provider);
+    cmd.args([action, preset]);
+    parse(&tool::capture(cmd, &[])?)
+}
+
+fn parse<T: serde::de::DeserializeOwned>(data: &[u8]) -> Result<T> {
+    serde_json::from_slice(data).map_err(|_| invalid("invalid provider response"))
+}
+
+fn fingerprint() -> Result<String> {
+    let keys = tool::text(tool::local("ssh-add", &["-l", "-E", "sha256"]))?;
+    keys.split_whitespace()
+        .nth(1)
+        .filter(|s| keys.lines().count() == 1 && kleya_core::sources::valid_identity("git", s))
+        .map(str::to_owned)
+        .ok_or_else(|| invalid("load exactly one SSH key"))
 }
 
 fn verify_agent(identity: &str) -> Result<()> {
-    let out = Command::new("ssh-add")
-        .args(["-l", "-E", "sha256"])
-        .stdin(Stdio::null())
-        .stderr(Stdio::null())
-        .output()
-        .map_err(|_| invalid("SSH agent unavailable"))?;
-    let keys = String::from_utf8_lossy(&out.stdout);
-    if !out.status.success()
-        || keys.lines().count() != 1
-        || keys.split_whitespace().nth(1) != Some(identity)
-    {
-        return Err(invalid(
-            "SSH agent must contain only the authorized Git identity",
-        ));
+    if fingerprint()? != identity {
+        return Err(invalid("SSH agent identity changed"));
+    }
+    Ok(())
+}
+
+pub(crate) fn preflight(ssh: &kleya_core::config::SshCfg) -> Result<()> {
+    let provider = std::env::var_os("KLEYA_SESSION_PROVIDER").map(PathBuf::from);
+    for preset in ssh.credentials.names() {
+        Choice::resolve(
+            preset,
+            provider.as_deref(),
+            ssh.credential_sources.get(preset),
+        )?;
     }
     Ok(())
 }
@@ -176,13 +187,14 @@ impl Prepared {
 
 fn authorize(
     plan: &ConnectPlan,
-    provider: &Path,
+    provider: Option<&Path>,
     ask: &mut impl FnMut(&str) -> bool,
     cleanup: impl FnOnce() -> Result<()>,
 ) -> Result<Packet> {
     let mut identities = vec![];
     for preset in plan.credentials.names() {
-        let public: Identity = source(provider, "describe", preset)?;
+        let choice = Choice::resolve(preset, provider, plan.credential_sources.get(preset))?;
+        let (public, git) = choice.describe().map_err(|e| choice.diagnostic(e))?;
         if !public.verified || !verify_identity(preset, &public.identity) {
             return Err(invalid("unverified session identity"));
         }
@@ -192,12 +204,15 @@ fn authorize(
             preset
         };
         if !ask(&format!(
-            "Authorize {label} {} for {}",
-            public.identity, plan.target
+            "Authorize {label} {} via {} for {}",
+            public.identity,
+            choice.name(),
+            plan.target
         )) {
             return Err(Error::UserAborted);
         }
-        identities.push((preset, public.identity));
+        let approved = git.approve(ask)?;
+        identities.push((choice, public.identity, approved, now()?.as_secs()));
     }
     // Consent is complete. Remove disabled grants even if issuance later fails.
     cleanup()?;
@@ -208,12 +223,15 @@ fn authorize(
         fingerprint: None,
         values: BTreeMap::new(),
     };
-    for (preset, identity) in identities {
+    for (choice, identity, approved, consent_time) in identities {
+        let preset = choice.preset;
         if preset == "git" {
             verify_agent(&identity)?;
             packet.fingerprint = Some(identity.clone());
         }
-        let grant: Grant = source(provider, "issue", preset)?;
+        let grant = choice
+            .issue(&identity, approved)
+            .map_err(|e| choice.diagnostic(e))?;
         if !grant.verified
             || grant.identity != identity
             || !allowed(preset, &grant)
@@ -223,8 +241,14 @@ fn authorize(
                 "session authorization invalid, expired or identity changed",
             ));
         }
+        if preset == "git" && provider.is_none() {
+            packet.expires = packet.expires.min(consent_time + 900);
+        }
         packet.expires = packet.expires.min(grant.expires);
         packet.values.extend(grant.values);
+    }
+    if packet.expires <= now()?.as_secs() {
+        return Err(invalid("session expired during authorization"));
     }
     Ok(packet)
 }
@@ -323,12 +347,7 @@ impl<'a> Session<'a> {
                 "missing kleya-session-v1 capability for session delivery",
             ));
         }
-        let provider = self
-            .provider
-            .as_deref()
-            .filter(|p| p.is_absolute())
-            .ok_or_else(|| invalid("set KLEYA_SESSION_PROVIDER to a trusted absolute path"))?;
-        let packet = authorize(plan, provider, ask, || self.cleanup())?;
+        let packet = authorize(plan, self.provider.as_deref(), ask, || self.cleanup())?;
         let bytes = serde_json::to_vec(&packet).map_err(|_| io("cannot encode session"))?;
         if bytes.len() > 48 * 1024 {
             return Err(invalid("session too large"));
@@ -366,7 +385,7 @@ mod tests {
     };
     use std::{fs, os::unix::fs::PermissionsExt as _};
 
-    fn script(path: &Path, body: &str) {
+    pub(super) fn script(path: &Path, body: &str) {
         fs::write(
             path,
             format!("#!/bin/sh\ncd \"${{0%/*}}\" || exit 1\n{body}\n"),
@@ -375,13 +394,14 @@ mod tests {
         fs::set_permissions(path, fs::Permissions::from_mode(0o700)).unwrap();
     }
 
-    fn plan() -> ConnectPlan {
+    pub(super) fn plan() -> ConnectPlan {
         ConnectPlan {
             command: SshCommand {
                 program: "ssh".into(),
                 args: vec![],
             },
             paths: vec![],
+            credential_sources: std::collections::BTreeMap::new(),
             credentials: SshCredentialsCfg {
                 github: true,
                 ..Default::default()
@@ -567,10 +587,13 @@ fi"#;
             PROVIDER.replace("true", "false"),
         ] {
             script(&provider, &bad);
-            let Err(err) = authorize(&p, &provider, &mut |_| true, || Ok(())) else {
+            let Err(err) = authorize(&p, Some(&provider), &mut |_| true, || Ok(())) else {
                 unreachable!()
             };
             assert!(!err.to_string().contains("synthetic-secret"));
         }
     }
 }
+
+#[cfg(test)]
+mod fixtures;

@@ -47,6 +47,8 @@ When launching without `--connect`, kleya prints an ssh command. Hand that to th
 kleya connect <name> [--creds github] [--no-creds aws] [-L 8080:localhost:80] [-R 9000:localhost:9000] [--forward-path local:remote] [--print] [--no-tmux] [--tmux-session <s>] [--instance-id i-...]
 ```
 
+For session grants, preview with `kleya connect <name> --creds github,aws --print`. Obtain explicit approval and have the user confirm the target and identities at the terminal. Never ask for token values. Bind public settings under `[ssh.credential_sources]`, for example `aws = { provider = "credsd", selector = "dev", identity = "111122223333/Developer" }`. An absolute `KLEYA_SESSION_PROVIDER` overrides every source. Unset it to migrate. Defaults are single-key ssh-agent for Git and one github.com gh account for GitHub. Other choices include aws-sso, gcloud, az, op, macos-keychain and windows-credential-manager via WSL. Dedicated store entries require issuer signatures. Follow the [setup guide](https://github.com/antstanley/kleya#choose-session-providers). Reject permanent or unverified grants. Use env-only unless persistence was explicitly requested.
+
 The handle is the **name** (the tag), not the AWS instance id. If two instances share a name kleya exits with code 4 (`Handle ambiguous`) — resolve with `--instance-id i-...`. `--print` prints the ssh argv without executing, useful when the user wants to script around it or wire it into another tool. `--no-tmux` skips the `tmux new-session -A` wrapper if the user prefers a raw shell.
 
 ### List
@@ -224,7 +226,7 @@ The shape of the handoff:
 
 1. **Launch and connect:** `kleya launch --connect` (or `kleya launch` first and then `kleya connect <name>` once it prints the name). You need `--wait-bootstrap` to be in effect — the default when `--connect` is set — because Claude Code won't exist on the box until cloud-init finishes.
 2. **Get the work onto the box.** Cleanest path: commit the plan + any working changes to a branch, push, and `git clone` (or `git pull`) on the remote. Alternative for unpushed scratch: `scp` the plan file across, or `cat plan.md | ssh ... 'cat > plan.md'`.
-3. **Authenticate Claude Code on the remote.** The bootstrap installs `claude` but does not auth it. The agent needs `ANTHROPIC_API_KEY` (or whichever auth method the user prefers) exported on the remote — pass it across with `ssh -o SendEnv=ANTHROPIC_API_KEY` plus `AcceptEnv ANTHROPIC_API_KEY` on the remote, or have the user paste it once. Confirm with the user before exfiltrating credentials.
+3. **Authenticate Claude Code on the remote.** For a session-ready box, use `--creds agent` with an approved expiring grant. Otherwise have the user authenticate interactively.
 4. **Start claude in a detached tmux window so it survives disconnect.** From inside the connected tmux session:
    ```bash
    tmux new-window -d -n impl 'cd <repo> && claude --dangerously-skip-permissions -p "execute the plan at <path>" 2>&1 | tee impl.log'

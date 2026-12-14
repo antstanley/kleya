@@ -36,17 +36,17 @@ fn parse_by_ext(path: &Path, text: &str) -> Result<Config> {
         "yaml" | "yml" => serde_saphyr::from_str(text).map_err(map_serde),
         "json" => serde_json::from_str(text).map_err(map_serde),
         "jsonc" => {
-            let json = jsonc_parser::parse_to_serde_value::<Option<serde_json::Value>>(
+            let json = jsonc_parser::parse_to_serde_value::<Option<Config>>(
                 text,
                 &jsonc_parser::ParseOptions::default(),
             )
-            .map_err(|e| Error::ConfigInvalid {
-                reason: format!("jsonc: {e}"),
+            .map_err(|_| Error::ConfigInvalid {
+                reason: "jsonc: check syntax, field names, types and duplicate keys".into(),
             })?
             .ok_or_else(|| Error::ConfigInvalid {
                 reason: "jsonc empty".into(),
             })?;
-            serde_json::from_value(json).map_err(map_serde)
+            Ok(json)
         }
         other => Err(Error::ConfigInvalid {
             reason: format!("unknown config extension: {other}"),
@@ -54,9 +54,9 @@ fn parse_by_ext(path: &Path, text: &str) -> Result<Config> {
     }
 }
 
-fn map_serde<E: std::fmt::Display>(e: E) -> Error {
+fn map_serde<E>(_: E) -> Error {
     Error::ConfigInvalid {
-        reason: format!("parse: {e}"),
+        reason: "parse: check config syntax, field names, types and duplicate keys".into(),
     }
 }
 
@@ -73,4 +73,50 @@ pub fn resolved_path(explicit: Option<&str>) -> Option<String> {
         }
     }
     None
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::*;
+    #[test]
+    fn literal_bindings_and_duplicate_keys() {
+        let field = r#"{"provider":"credsd","selector":"dev","identity":"111122223333/Dev"}"#;
+        let entry = r#"{provider="credsd",selector="dev",identity="111122223333/Dev"}"#;
+        for (ext, one, two) in [
+            (
+                "toml",
+                format!("[ssh.credential_sources]\naws={entry}"),
+                format!("[ssh.credential_sources]\naws={entry}\naws={entry}"),
+            ),
+            (
+                "yaml",
+                format!("ssh:\n  credential_sources:\n    aws: {field}"),
+                format!("ssh:\n  credential_sources:\n    aws: {field}\n    aws: {field}"),
+            ),
+            (
+                "json",
+                format!(r#"{{"ssh":{{"credential_sources":{{"aws":{field}}}}}}}"#),
+                format!(r#"{{"ssh":{{"credential_sources":{{"aws":{field},"aws":{field}}}}}}}"#),
+            ),
+            (
+                "jsonc",
+                format!(r#"{{/*binding*/"ssh":{{"credential_sources":{{"aws":{field},}}}}}}"#),
+                format!(
+                    r#"{{"ssh":{{"credential_sources":{{"aws":{field},/*again*/"aws":{field}}}}}}}"#
+                ),
+            ),
+        ] {
+            let path = PathBuf::from(format!("test.{ext}"));
+            let cfg = parse_by_ext(&path, &one).unwrap().parse().unwrap();
+            assert_eq!(cfg.ssh.credential_sources["aws"].selector, "dev");
+            assert_eq!(cfg.ssh.credentials.names(), [] as [&str; 0]);
+            assert!(parse_by_ext(&path, &two).is_err(), "{ext}");
+            for bad in ["gh", "unknown"] {
+                assert!(parse_by_ext(&path, &one.replace("credsd", bad))
+                    .and_then(Config::parse)
+                    .is_err());
+            }
+        }
+    }
 }

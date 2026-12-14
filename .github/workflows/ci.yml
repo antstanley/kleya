@@ -108,3 +108,19 @@ jobs:
           PATH="$FAKE/bin:$PATH" HOME="$FAKE" sh scripts/install-skill.sh
           after=$(sha256sum "$FAKE/.codex/AGENTS.md" | cut -d' ' -f1)
           [ "$before" = "$after" ] || { echo "AGENTS.md install is not idempotent" >&2; exit 1; }
+
+  windows-session:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v7.0.1
+      - name: Exercise a disposable Windows Credential Manager entry
+        shell: powershell
+        run: ./tools/windows-session/test.ps1
+      - uses: actions/upload-artifact@v7.0.2
+        with:
+          name: kleya-windows-session
+          if-no-files-found: error
+          path: |
+            tools/windows-session/kleya-session.ps1
+            tools/windows-session/kleya-session.sig
+            tools/windows-session/README.md

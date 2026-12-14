@@ -13,6 +13,8 @@ The [core error enum](../crates/kleya-core/src/error.rs) carries typed causes th
 
 ## Exit-code mapping
 
+Invalid source configuration, unsupported platform, missing authorization, expired grants and identity mismatches return ConfigInvalid (2). Refused or unavailable interactive consent, including cancellation of a native consent dialog, returns UserAborted (10). Helper launch, timeout, store transport and cleanup I/O failures return Io (74). Diagnostics name the preset, provider and corrective action. They omit raw tool output, store contents, private locators and credential values.
+
 Invalid selection and unsupported delivery use ConfigInvalid (2). Refused or unavailable consent returns UserAborted (10). Credential preparation or cleanup I/O failures use Io (74) with redacted context. No failed setup proceeds to interactive attachment.
 
 Malformed or conflicting forwarding plans return ConfigInvalid (2). Missing transfer tools and unsuccessful pre-attach transfers return Io (74), identify the failed entry and prevent attachment. SSH owns failure status after process replacement.

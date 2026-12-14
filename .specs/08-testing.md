@@ -46,6 +46,8 @@ A successful overall workflow does not prove these tests passed.
 
 ## Regression coverage
 
+Exercise bindings and duplicate keys in all four formats. The [provider fixtures](../crates/kleya-cli/src/session/fixtures.rs) isolate local tools and check mixed issuance, wrong identities, malformed or expired grants, profile isolation, Git approvals and issuer signatures. Both dispatch paths carry all nine source choices to the consent boundary. The [store tests](../crates/kleya-cli/src/session/stores.rs) cover lookup errors, duplicate entries, cancellation and bridge signature rejection. Run the ignored native macOS test only with an unlocked test keychain. Windows CI runs the [disposable entry test](../tools/windows-session/test.ps1) on the native host. WSL interop requires separate end-to-end verification.
+
 - [Dispatch fixtures](../crates/kleya-cli/src/dispatch.rs) cover profile precedence and both clients offline, session selection on both attachment routes and invalid explicit options before setup.
 - [Attachment tests](../crates/kleya-cli/src/attachment.rs) cover option merging and ordered transfers that stop on failure. [Session tests](../crates/kleya-cli/src/session.rs) cover refusal, missing capability, replacement, opt-out, invalid grants and cleanup after failed sync.
 - [Render tests](../crates/kleya-core/tests/render_snapshot.rs) check opt-in session support and dependency order independently of the two script snapshots.

@@ -54,6 +54,8 @@ impl SshCommand {
 
 pub struct ConnectPlan {
     pub command: SshCommand,
+    /// Public bindings for session authorization.
+    pub credential_sources: crate::sources::SessionSources,
     pub credentials: crate::credentials::SshCredentialsCfg,
     pub paths: Vec<crate::forward::PathForward>,
     pub target: String,
@@ -111,6 +113,7 @@ impl ConnectService {
         let command = self.build_command(&target, &key_path, opts, forwards);
         Ok(ConnectPlan {
             command,
+            credential_sources: ssh.credential_sources.clone(),
             credentials: ssh.credentials,
             paths: ssh.forward.path.clone(),
             target,
