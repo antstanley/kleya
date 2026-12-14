@@ -1,6 +1,8 @@
 # kleya
 
-A small Rust CLI that bootstraps short-lived cloud development boxes for agentic coding sessions. Zero-config by default — `kleya launch` provisions a spot / preemptible instance, runs an embedded bootstrap that installs the usual agent toolchain (zsh, oh-my-zsh, tmux, git, rust, node, jj, python, uv, Claude Code), and prints a `kleya connect` hint to attach.
+Kleya launches short-lived development boxes for coding agents. By default a persistent Linux service connects back to the CLI over iroh. SSH stays disabled. Run jobs, stream a harness over pipes or a PTY, or create a session in a terminal of your choice.
+
+**On this branch**, build from source and follow the [service setup guide](docs/remote-service.md) to pin a Linux executable and configure enrollment. The published rc.4 installer predates service mode. For the previous template workflow, use `kleya launch --ssh`.
 
 > **Status:** v0.1.0-rc.4 prerelease. Unix only (Linux + macOS, x86_64 + aarch64). Windows is out of scope.
 
@@ -17,7 +19,7 @@ A successful `launch --dry-run` writes a single plan line to stdout regardless o
 
 ## Prerequisites
 
-**Always required:**
+**Only for legacy SSH attachment**
 
 - The `ssh` binary on your `PATH` (kleya `exec`s it for `connect`).
 - `tmux` on the **remote** instance (installed by the bootstrap script).
@@ -27,7 +29,7 @@ A successful `launch --dry-run` writes a single plan line to stdout regardless o
 - An AWS account with:
   - Working credentials reachable through the SDK default chain (env vars, profile, IAM Identity Center cached token, `aws login` console credentials, `credential_process` helper, web-identity OIDC, or IMDS — see [`.specs/11-credentials-and-sso.md`](.specs/11-credentials-and-sso.md)). Authentication happens outside kleya (`aws sso login`, `aws login`, `aws configure`, etc.).
   - A **default VPC** in the region you launch into.
-  - Permission to call `ec2:*` for templates, instances, security groups, key pairs, and `ssm:GetParameter` for the AL2023 AMI alias.
+  - For legacy provisioning, permission to call `ec2:*` for templates, instances, security groups, key pairs, and `ssm:GetParameter` for the AL2023 AMI alias.
 
 ## Install
 
@@ -63,9 +65,24 @@ Requires the workspace toolchain (Rust 1.100.1; `rust-toolchain.toml` pins it).
 
 ## Quickstart
 
+After [setting up the release and enrollment](docs/remote-service.md), run these commands from the same local account.
+
+```sh
+kleya launch --name dev --dry-run
+kleya launch --name dev --wait-bootstrap
+kleya remote exec dev -- git --version
+kleya remote harness dev --pty -- claude
+kleya connect dev
+kleya terminate dev
+```
+
+Use `--machine FILE` and `--remote-job FILE` at launch or `kleya remote configure` and `kleya remote apply` later. A direct harness ends on disconnect. See [external terminals](docs/remote-service.md#optional-external-terminals) for persistent sessions.
+
+### Legacy SSH quickstart
+
 ```bash
 # 1. Launch a zero-config spot instance and wait for it to be reachable
-kleya launch --connect
+kleya launch --ssh --connect
 
 # 2. Once you're in, work happens on the remote box. Detach with Ctrl-b d.
 
@@ -79,18 +96,18 @@ kleya list
 kleya terminate <name>
 ```
 
-`kleya launch --connect` waits for SSH to come up, waits for cloud-init to finish (so you land on a fully bootstrapped box), and then `exec`s ssh + `tmux new-session -A`. The named tmux session means subsequent `kleya connect <name>` calls reattach to the same session.
+`kleya launch --ssh --connect` waits for SSH to come up, waits for cloud-init to finish (so you land on a fully bootstrapped box), and then `exec`s ssh + `tmux new-session -A`. The named tmux session means subsequent `kleya connect <name>` calls reattach to the same session.
 
 ## Commands
 
 Cloud operations use the CloudCompute port. AWS EC2 is the only shipped adapter.
 
-### `kleya launch`
+### `kleya launch --ssh`
 
 Launches a spot (default) instance from a template.
 
 ```
-kleya launch [--template <name>] [--name <name>]
+kleya launch --ssh [--template <name>] [--name <name>]
              [--instance-type <type>] [--market spot|on-demand]
              [--connect] [--wait-bootstrap] [--no-wait-bootstrap]
              [--dry-run] [--regenerate-key]
@@ -120,7 +137,7 @@ kleya list [--json]
 
 ### `kleya connect`
 
-Name lookup selects a managed instance. Direct IDs require an eligible key, either a valid kleya:key tag or the managed-instance fallback. Both paths require public DNS.
+A managed name or instance ID selects the box. Service attachment opens a login shell over iroh and requires a terminal and local trust record. The options below other than `--instance-id` apply only to SSH. Legacy attachment needs public DNS and either a valid key tag or a managed legacy template tag for key fallback.
 
 ```
 kleya connect <name> [--print] [--no-tmux] [--tmux-session <s>] [--instance-id <id>]
@@ -137,7 +154,7 @@ kleya connect <name> [--print] [--no-tmux] [--tmux-session <s>] [--instance-id <
 
 ```sh
 kleya connect box -L 8080:localhost:80 -R /tmp/remote.sock:/tmp/local.sock --print
-kleya launch --connect --forward-path './my project:~/project'
+kleya launch --ssh --connect --forward-path './my project:~/project'
 ```
 
 Repeat options as needed. Use bracketed IPv6 and ports 1–65535. Bare listeners bind to 127.0.0.1. Specify a bind address explicitly for wider access. Forwards end with SSH. Use `--print` on connect to inspect the SSH command on stdout and copy order on stderr without transferring anything. Explicit launch options require attachment and exclude dry-run.
@@ -165,7 +182,7 @@ delivery = "env-only"
 
 ```sh
 kleya connect box --creds github,agent --no-creds aws --print
-kleya launch --template session-ready --connect --creds github
+kleya launch --ssh --template session-ready --connect --creds github
 ```
 
 All seven presets default off. Repeat either flag or use commas. Preview prints only the SSH command on stdout and reports selected presets and delivery on stderr. Git previews omit SSH agent forwarding. Kleya adds `-A` at execution only after approval and agent verification. Explicit launch options require `--connect` without dry-run. Grants require a managed target, no raw SSH options and interactive approval of the box and each source identity. Kleya uses the instance key without local SSH configuration for session setup and credential-bearing SSH. Provisioning profiles never select remote credentials.
@@ -219,7 +236,7 @@ Confirms interactively unless `--yes` is passed. Name lookup filters for managed
 
 ### `kleya template`
 
-Templates capture provider-specific launch configuration so `kleya launch --template <n>` is a one-shot. On the AWS adapter these map to EC2 Launch Templates.
+Templates capture provider-specific launch configuration so `kleya launch --ssh --template <n>` is a one-shot. On the AWS adapter these map to EC2 Launch Templates.
 
 ```
 kleya template create --name <n> [--ami ami-...] [--instance-type <t>] [--key-name <k>] [--user-data <path>]
@@ -258,7 +275,7 @@ Restart your agent after install. To pin a specific version, pass `--version=v0.
 
 ## Configuration
 
-Optional. `kleya launch` with no flags and no config file launches a working dev box.
+The TOML file is optional. Service launches also need [release and enrollment settings](docs/remote-service.md).
 
 ### File location
 
@@ -304,7 +321,7 @@ dir              = "~/.config/kleya/keys"
 default_key_name = "kleya-default"
 
 # Optional per-template overrides. Templates are created on demand by
-# `kleya template create`, or implicitly by `kleya launch --template <name>`.
+# `kleya template create`, or implicitly by `kleya launch --ssh --template <name>`.
 [[templates]]
 name           = "gpu"
 instance_type  = "g6.xlarge"
@@ -358,7 +375,7 @@ Most adapter-specific failures surface as `Error::Adapter { provider, source }` 
 
 **`SshNotReady` after 180s.** The probe couldn't reach port 22. Check the provider's firewall / security group allows your IP and that the instance actually started (`kleya list` or the provider console).
 
-**`launch --connect` drops you mid-bootstrap.** Use `--wait-bootstrap` (the default when `--connect` is set unless `--no-wait-bootstrap` is also passed). The wait runs `cloud-init status --wait` over SSH before returning control.
+**`launch --ssh --connect` drops you mid-bootstrap.** Use `--wait-bootstrap` (the default when `--connect` is set unless `--no-wait-bootstrap` is also passed). The wait runs `cloud-init status --wait` over SSH before returning control.
 
 ## Design
 

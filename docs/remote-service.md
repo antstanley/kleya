@@ -1,0 +1,101 @@
+# Remote service setup
+
+Kleya runs as `ec2-user` on Amazon Linux 2023. Each box initiates an iroh connection to the controller when you run a command. The local CLI can exit between commands. You need outbound access to the toolchain, the pinned service artifact, iroh discovery and relays. Discovery and relays can see connection metadata. The controller permits one invocation at a time.
+
+The service manages processes directly. Everything you run shares the development user's files, network, sudo and instance-role access. Use only trusted jobs, tools and configuration. Keep secrets out of documents and command lines.
+
+## Prepare a release
+
+Use a matching revision of the controller and the Linux executable. Build on the target architecture on AL2023 with the workspace toolchain and native prerequisites (GCC, G++, make, Perl, CMake and OpenSSL development headers). Publish the **raw executable** at a versioned HTTPS URL or a private S3 object. The current prerelease requires operator-supplied pins. A local macOS binary or a tarball will not work.
+
+```sh
+cargo build --locked --release --bin kleya
+sha256sum target/release/kleya
+aws s3 cp target/release/kleya "s3://$BUCKET/kleya/$(git rev-parse HEAD)/aarch64"
+```
+
+On the controller, set the following variables with the URL and trusted digest from your build. For an x86_64 AMI use `KLEYA_SERVICE_X86_64_URL` and `KLEYA_SERVICE_X86_64_SHA256`, select `defaults.ami_alias = "amazon-linux-2023-x86_64"` and choose an x86_64 instance type. The URL and checksum are public launch parameters. Never include credentials or signed query strings.
+
+```sh
+export KLEYA_SERVICE_AARCH64_URL="s3://$BUCKET/kleya/$REVISION/aarch64"
+export KLEYA_SERVICE_AARCH64_SHA256="$TRUSTED_SHA256"
+export KLEYA_AWS_ENROLLMENT_KEY_ARN="$KEY_ARN"
+export KLEYA_AWS_ENROLLMENT_PROFILE_ARN="$PROFILE_ARN"
+```
+
+## Set up automatic enrollment
+
+Create a dedicated symmetric ENCRYPT_DECRYPT KMS key in the selected account and region. Create a role trusted by `ec2.amazonaws.com` and an instance profile containing just that role. Set the profile ARN above, distinct from the role ARN. In addition to EC2 launch, describe, subnet, security group and AMI parameter permissions, the controller uses STS GetCallerIdentity, IAM GetInstanceProfile and PassRole on the corresponding resources, and KMS DescribeKey and Encrypt on the dedicated key.
+
+Allow the role to read the exact build object with `s3:GetObject` if using S3. The key policy must enable this restricted role permission. Substitute the key ARN in this example and leave the AWS policy variable intact.
+
+```json
+{
+  "Version": "2012-10-17",
+  "Statement": [{
+    "Effect": "Allow",
+    "Action": "kms:Decrypt",
+    "Resource": "arn:aws:kms:REGION:ACCOUNT:key/KEY-ID",
+    "Condition": {
+      "Null": {"ec2:SourceInstanceArn": "false"},
+      "StringEquals": {
+        "kms:EncryptionContext:instance": "${ec2:SourceInstanceArn}",
+        "kms:EncryptionContext:purpose": "kleya/enroll/1"
+      }
+    }
+  }]
+}
+```
+
+Check that no other role policy, key policy or grant provides broader decryption. Preflight checks key and profile metadata only. Test the policy using two instances sharing the role. Encrypt a disposable fixture with the first instance ARN, enrollment purpose, nonce and endpoint IDs. Only the first instance should decrypt it with the original context. Missing or changed context must fail.
+
+Kleya issues a fresh one-use challenge when the CLI is online. The enrollment window is 60 seconds from issuance. Paired boxes reconnect without KMS. The default launch group has no ingress. Bootstrap masks SSH services and sockets and checks for listeners before installation and on startup. To prevent even brief early-boot SSH daemon runtime, use an image with SSH already disabled.
+
+## Run and update a box
+
+```sh
+kleya launch --name dev --dry-run
+kleya launch --name dev --machine machine.json --remote-job job.json
+kleya remote exec dev -- git --version
+kleya remote harness dev -- codex exec -
+kleya remote harness dev --pty -- claude
+kleya connect dev
+```
+
+Without work or an explicit wait, launch returns after Running. The next invocation completes enrollment. Requested work waits up to 15 minutes for authenticated readiness. A machine update precedes the job, then `--connect` opens a login shell. An admitted program can run longer. Pipes preserve stdout and stderr separately. A PTY combines them and forwards resize and keystrokes. Disconnecting stops attached programs. Exec, harness and shells return the child status. Failed jobs return 74 with the step number and available status.
+
+A sample `machine.json` follows. Apply a full replacement with `kleya remote configure dev machine.json`. An omitted terminal selects direct execution. Paths stay under the development home. Choose an existing cwd. Managed files must be under `.config/` outside Kleya state. Preserve local edits before reconfiguration. Unchanged omitted files are removed.
+
+```json
+{"version":1,"cwd":".","env":{"EDITOR":"vim"},"files":{".config/example/settings":"ready\n"}}
+```
+
+For `kleya remote apply dev job.json`, place `prepare.sh` next to the local document. Both inputs are snapshotted before execution. The script runs with Bash -e. Each subsequent command receives a fresh environment with the same overrides, closed stdin and inherited working directory. Failure stops the job. Use literal argv. The document limit is 64 KiB for jobs and 1 MiB each for machine settings, terminal settings and scripts.
+
+```json
+{"version":1,"env":{"RUST_BACKTRACE":"1"},"script":"prepare.sh","commands":[["git","--version"],["rustc","--version"]]}
+```
+
+## Optional external terminals
+
+Install and authenticate harnesses separately. For a persistent remote session, install [Rex for Linux](https://www.superlogical.com/rex/docs/linux/installation) on the box and add this field to your machine document. Reconfigure, then run `kleya remote terminal dev -- claude`. The returned session ID belongs to Rex. Use `kleya remote exec dev -- rex kill SESSION_ID` to close it.
+
+```json
+{"terminal":{"name":"rex","launch":["rex","new","--json","--shell=none","--"],"result":"rex-json"}}
+```
+
+For cmux, herdr or another desktop terminal, supply your own compatible wrapper on the controller. For example, save this standalone adapter as `desktop.json`.
+
+```json
+{"name":"desktop","launch":["/usr/local/bin/kleya-terminal-wrapper","--"],"result":"line"}
+```
+
+Run `kleya remote terminal dev --local-adapter desktop.json -- claude`. The wrapper receives a local Kleya PTY command pinned to the selected instance. It must start that command in a terminal and return one session reference on stdout within 30 seconds. The child verifies the account and acquires the controller lock. Session creation acknowledges only the terminal launch.
+
+## Recovery and teardown
+
+- For manual enrollment use a public HTTPS artifact and `kleya launch --enrollment fingerprint`. No instance profile or KMS key is attached. Obtain the full fingerprint by running `kleya service fingerprint` as the development user through an independent trusted console. Use `kleya remote enroll dev --fingerprint HEX` to verify it. This also explicitly switches a pending automatic launch to manual mode. A mismatch leaves it pending in manual mode.
+- Keep `~/.config/kleya/remote` and `/var/lib/kleya` private. Never clone the box identity. A lost or compromised controller key requires terminating and replacing affected boxes.
+- After a lost launch response, rerun in the same account and region. The journal uses the provider client token to recover an unambiguous launch. Inspect unresolved cases in EC2 before proceeding. A recovered launch does not replay work. For an unknown operation outcome, inspect remote state before deciding whether to repeat it.
+- `kleya remote revoke dev` needs a live connection and disables access. Offline revocation is unconfirmed. `kleya terminate dev` uses the provider and removes the binding after confirmed termination. Failed bootstrap and cancellation leave the instance running.
+- Use `kleya launch --ssh` for legacy templates, key pairs, forwarding or tmux. There is no SSH fallback for a service box.

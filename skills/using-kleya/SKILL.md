@@ -5,51 +5,35 @@ description: Use whenever the user wants to spin up, attach to, list, or tear do
 
 # Using kleya
 
-`kleya` is a Rust CLI that bootstraps AWS EC2 spot instances as Claude-Code-ready dev boxes. Zero-config: `kleya launch` with no flags provisions an Amazon Linux 2023 ARM spot instance, installs zsh/oh-my-zsh/tmux/git/rust/node/jj/python/uv/Claude Code, and prints an `ssh` command to attach. You can also let kleya do the SSH for you with `--connect`.
+Kleya provisions development boxes on EC2. Check `kleya launch --help` first. Service-capable builds default to outbound iroh with SSH disabled. Require a pinned Linux release and either the dedicated enrollment key and instance profile or explicit manual enrollment. See the [service setup guide](https://github.com/antstanley/kleya/blob/main/docs/remote-service.md). Never switch to SSH to work around a service failure.
 
 This skill is for an agent driving kleya locally — launching, attaching, listing, terminating, and managing templates/config. Not for agents who already landed on a kleya box.
 
 ## When to reach for kleya vs. the AWS CLI
 
-If the user wants a dev box, sandbox, throwaway VM, or "a place to run Claude Code", default to `kleya launch` rather than hand-rolling `aws ec2 run-instances`. Kleya handles the things people forget: the AL2023 ARM AMI alias, default VPC + subnet lookup, security group with their public IP allowed, key pair creation, user-data bootstrap, tags so `kleya list` finds it later, and waiting for cloud-init to actually finish before handing them a shell.
-
-Only fall back to raw `aws` when the user asks for something kleya doesn't cover (e.g. attaching an existing EBS volume, joining a non-default VPC without writing a template first, IAM, S3, …).
-
-## The mental model in one paragraph
-
-A kleya instance is an EC2 spot instance tagged `kleya:managed=true`, `kleya:name=<name>`, `kleya:key=<keyname>`. The name is the handle for every subsequent command. `kleya list` shows your fleet (filtered by those tags). `kleya connect <name>` resolves the name → instance → public IP → key path, then `exec`s `ssh ... 'tmux new-session -A -s kleya'`. Because tmux attaches by name, every reconnect drops you back into the same session. Termination is `kleya terminate <name>`.
-
-Templates are saved sets of launch defaults (instance type, AMI, key, security groups, subnet, tags) stored in `~/.config/kleya/config.toml` under `[[templates]]`. `kleya launch` without `--template` uses a `default` template that kleya auto-creates on first run.
+Use `kleya launch` for a new box. Pick `--ssh` only when the user wants legacy SSH provisioning. Key pairs, templates, port 22, grants and tmux apply only to that mode.
 
 ## The lifecycle commands
 
-### Launch
+### Launch and connect
 
+```sh
+kleya launch --dry-run
+kleya launch --name dev --wait-bootstrap
+kleya remote exec dev -- git --version
+kleya remote harness dev --pty -- claude
+kleya connect dev
 ```
-kleya launch [--template <name>] [--name <name>]
-             [--instance-type <type>] [--market spot|on-demand]
-             [--connect] [--wait-bootstrap | --no-wait-bootstrap]
-             [--dry-run]
-```
 
-Defaults: spot, AL2023 aarch64, the auto-`default` template. The name is auto-generated (`kleya-<adj>-<animal>`) if you don't supply one. **Print the assigned name back to the user** — they need it for every other command.
+Print the assigned name and ID. Service mode supports `--machine FILE` and `--remote-job FILE` before optional `--connect`. Use `remote configure HANDLE FILE` to replace machine settings and `remote apply HANDLE FILE` to submit a job explicitly. Confirm the outcome before repeating interrupted work. PTY and connect require a terminal. Use `remote terminal HANDLE -- PROGRAM` with an installed adapter for detached sessions.
 
-- `--connect` waits for SSH (port 22), then waits for cloud-init to finish, then `exec`s ssh into a tmux session. This is the right default for "give me a box and drop me in." Implies `--wait-bootstrap`.
-- `--no-wait-bootstrap` (paired with `--connect`) skips the cloud-init wait. Only use when the user explicitly wants the SSH prompt before bootstrap finishes — note that Claude Code / rust / etc. won't be installed yet.
-- `--dry-run` resolves the launch plan (template, instance, key, AMI) and prints it without provisioning. Use this when the user wants to check what kleya is about to do, or when you suspect a config error before paying for an instance.
-- `--instance-type` and `--market` override the template's value for a single launch (e.g. `--instance-type m7g.xlarge`, `--market on-demand`).
+### Legacy SSH only
 
-When launching without `--connect`, kleya prints an ssh command. Hand that to the user verbatim — don't rephrase it.
-
-### Connect
-
-```
-kleya connect <name> [--creds github] [--no-creds aws] [-L 8080:localhost:80] [-R 9000:localhost:9000] [--forward-path local:remote] [--print] [--no-tmux] [--tmux-session <s>] [--instance-id i-...]
-```
+`kleya launch --ssh --connect` provisions a template-backed instance and connects with SSH and tmux. Only in this mode can `--no-wait-bootstrap` skip the cloud-init wait during attachment.
 
 For session grants, preview with `kleya connect <name> --creds github,aws --print`. Obtain explicit approval and have the user confirm the target and identities at the terminal. Never ask for token values. Bind public settings under `[ssh.credential_sources]`, for example `aws = { provider = "credsd", selector = "dev", identity = "111122223333/Developer" }`. An absolute `KLEYA_SESSION_PROVIDER` overrides every source. Unset it to migrate. Defaults are single-key ssh-agent for Git and one github.com gh account for GitHub. Other choices include aws-sso, gcloud, az, op, macos-keychain and windows-credential-manager via WSL. Dedicated store entries require issuer signatures. Follow the [setup guide](https://github.com/antstanley/kleya#choose-session-providers). Reject permanent or unverified grants. Use env-only unless persistence was explicitly requested.
 
-The handle is the **name** (the tag), not the AWS instance id. If two instances share a name kleya exits with code 4 (`Handle ambiguous`) — resolve with `--instance-id i-...`. `--print` prints the ssh argv without executing, useful when the user wants to script around it or wire it into another tool. `--no-tmux` skips the `tmux new-session -A` wrapper if the user prefers a raw shell.
+Use a name or immutable instance ID. If two instances share a name kleya exits with code 4 (`Handle ambiguous`) — resolve with `--instance-id i-...`. `--print` prints the ssh argv without executing, useful when the user wants to script around it or wire it into another tool. `--no-tmux` skips the `tmux new-session -A` wrapper if the user prefers a raw shell.
 
 ### List
 
@@ -69,12 +53,12 @@ Interactive confirmation by default. Pass `--yes` only when the user has explici
 
 ## Templates and config
 
-The simplest way to drive kleya is zero-config + per-launch flags. Reach for templates and config files when the user has settled into a repeatable setup.
+The simplest way to drive kleya is per-launch flags after setup. Reach for templates and config files when the user has settled into a repeatable setup.
 
 ### When to write a template vs. pass flags
 
 - One-off ("just give me a box once"): flags only. `kleya launch --instance-type m7g.xlarge --market on-demand`.
-- Repeated launches with the same shape: save a template once, then `kleya launch --template <name>` from then on.
+- Repeated launches with the same shape: save a template once, then `kleya launch --ssh --template <name>` from then on.
 - Different shapes for different jobs (e.g. a `gpu` box and a `cheap` box): one `[[templates]]` block per shape, named.
 
 ### Creating templates
@@ -268,7 +252,7 @@ Things to watch for:
 
 - **EBS fills up surprisingly fast** during big builds. The default AL2023 root volume is generous but not unlimited. If a suite produces multi-GB artifacts (coverage profiles, fuzz corpora), check `df -h` periodically or `du -sh target/` after the run.
 - **Avoid `cargo nextest` "fail-fast" on long runs** unless the user prefers it — they may want a full pass/fail breakdown rather than aborting on the first failure after 30 minutes of work.
-- **Re-running the same suite tomorrow?** Save the template. `kleya template create --name test-runner --instance-type c7g.4xlarge` (plus any tags/key/AMI) so next time it's `kleya launch --template test-runner --connect`.
+- **Re-running the same suite tomorrow?** Save the template. `kleya template create --name test-runner --instance-type c7g.4xlarge` (plus any tags/key/AMI) so next time it's `kleya launch --ssh --template test-runner --connect`.
 
 ### "Set up kleya in a new AWS account"
 

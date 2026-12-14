@@ -5,6 +5,7 @@ The [design history](../.specs/README.md#design-history) maps earlier designs to
 
 - [User guide](../README.md)
 - [Contributor guide](../CONTRIBUTING.md)
+- [Remote service setup](remote-service.md)
 - [Live AWS checks](e2e-aws.md)
 - [Historical implementation plans](superpowers/plans/)
 
