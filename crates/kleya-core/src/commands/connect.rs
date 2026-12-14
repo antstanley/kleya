@@ -200,13 +200,12 @@ impl ConnectService {
                     "-o",
                     "LogLevel=ERROR",
                     "-o",
+                    "IdentitiesOnly=yes",
+                    "-o",
                     "SendEnv=KLEYA_SESSION",
                 ]
                 .map(String::from),
             );
-            if policy.git {
-                args.push("-A".into());
-            }
         }
         // Override the pty's TERM so terminals whose terminfo is missing on the
         // remote (e.g. `xterm-ghostty`) don't break tmux/ncurses with

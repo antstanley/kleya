@@ -124,6 +124,28 @@ fn verify() {
     assert!(String::from_utf8(preview.stderr)
         .unwrap()
         .contains("rsync-push \"missing dir\" -> \"~/remote dir\""));
+    for (flag, selection) in [("--creds", "git"), ("--no-creds", "none")] {
+        let output = Command::new(std::env::current_exe().unwrap())
+            .env_clear()
+            .env("KLEYA_TEST_SEED", "true")
+            .env("RUST_LOG", "off")
+            .args([
+                "connect",
+                "kleya-test-0000",
+                "--print",
+                "--no-tmux",
+                flag,
+                "git",
+            ])
+            .output()
+            .unwrap();
+        assert!(output.status.success());
+        assert!(!String::from_utf8_lossy(&output.stdout).contains(" -A "));
+        assert_eq!(
+            String::from_utf8_lossy(&output.stderr),
+            format!("credentials={selection} delivery=env-only\n")
+        );
+    }
     for format in ["text", "json"] {
         for filter in ["trace", "off"] {
             for seed in [true, false] {

@@ -98,32 +98,55 @@ impl Attachment {
         ssh.forward.arguments(&ssh.extra_args)?;
         Ok(())
     }
-}
 
-pub(crate) fn preview(plan: &ConnectPlan) {
-    let presets = plan.credentials.names();
-    if !presets.is_empty() {
-        eprintln!(
-            "credentials={} delivery={}",
-            presets.join(","),
-            plan.credentials.delivery.name()
-        );
+    pub(crate) fn preview(&self, plan: &ConnectPlan) {
+        let presets = plan.credentials.names();
+        if presets.is_empty() && !self.no_creds.is_empty() {
+            eprintln!(
+                "credentials=none delivery={}",
+                plan.credentials.delivery.name()
+            );
+        } else if !presets.is_empty() {
+            eprintln!(
+                "credentials={} delivery={}",
+                presets.join(","),
+                plan.credentials.delivery.name()
+            );
+        }
+        for path in &plan.paths {
+            eprintln!("rsync-push {:?} -> {:?}", path.local, path.remote);
+        }
+        println!("{}", plan.command.shell_quote());
     }
-    for path in &plan.paths {
-        eprintln!("rsync-push {:?} -> {:?}", path.local, path.remote);
-    }
-    println!("{}", plan.command.shell_quote());
 }
 
 pub(crate) async fn attach(plan: &ConnectPlan) -> Result<()> {
     let session = crate::session::Session::new(plan);
-    let packet = session.prepare(&mut crate::session::consent)?;
+    attach_with(plan, &session, &mut crate::session::consent).await
+}
+
+pub(crate) async fn attach_with(
+    plan: &ConnectPlan,
+    session: &crate::session::Session<'_>,
+    ask: &mut impl FnMut(&str) -> bool,
+) -> Result<()> {
+    let packet = session.prepare(ask)?;
     let mut command = Command::new(&plan.command.program);
-    command.args(&plan.command.args).env_remove("KLEYA_SESSION");
-    if let Some(data) = &packet {
-        command.env("KLEYA_SESSION", data);
+    // A copy of --print output must never enable agent forwarding by itself.
+    if plan.credentials.git {
+        command.arg("-A");
     }
-    let failure = match sync(plan, Path::new("rsync")).await {
+    command.args(&plan.command.args).env_remove("KLEYA_SESSION");
+    if let Some(prepared) = &packet {
+        command.env("KLEYA_SESSION", &prepared.data);
+    }
+    let ready = sync(plan, Path::new("rsync")).await.and_then(|()| {
+        if let Some(prepared) = &packet {
+            prepared.check()?;
+        }
+        Ok(())
+    });
+    let failure = match ready {
         Ok(()) => Error::Io(command.exec()),
         Err(err) => err,
     };
@@ -145,8 +168,13 @@ async fn sync(plan: &ConnectPlan, rsync: &Path) -> Result<()> {
             reason: "invalid key path for rsync".into(),
         })?
         .replace('\'', "''");
+    let options = if plan.credentials.names().is_empty() {
+        ""
+    } else {
+        "-F /dev/null -o IdentitiesOnly=yes "
+    };
     let ssh = format!(
-        "ssh -i '{key}' -o StrictHostKeyChecking=accept-new -o ConnectTimeout=10 \
+        "ssh {options}-i '{key}' -o StrictHostKeyChecking=accept-new -o ConnectTimeout=10 \
          -o ClearAllForwardings=yes -o ForwardAgent=no -o ControlPath=none"
     );
     let failed = |i: usize, why: &str| {
@@ -170,6 +198,7 @@ async fn sync(plan: &ConnectPlan, rsync: &Path) -> Result<()> {
         // configured directory names literal, including after ~/ expansion.
         let prefix = if remote.starts_with(':') { "./" } else { "" };
         let status = tokio::process::Command::new(rsync)
+            .env_remove("KLEYA_SESSION")
             .args(["-a", "-s", "-e", &ssh, "--"])
             .arg(dir.join(""))
             .arg(format!("{}:{prefix}{remote}/", plan.target))

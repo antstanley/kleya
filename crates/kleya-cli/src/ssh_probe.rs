@@ -65,6 +65,15 @@ pub async fn wait_cloud_init(
     let mut child = tokio::process::Command::new("ssh");
     child
         .kill_on_drop(true)
+        .env_remove("KLEYA_SESSION")
+        .args([
+            "-o",
+            "ForwardAgent=no",
+            "-o",
+            "ClearAllForwardings=yes",
+            "-o",
+            "ControlPath=none",
+        ])
         .arg("-i")
         .arg(key_path)
         .arg("-o")

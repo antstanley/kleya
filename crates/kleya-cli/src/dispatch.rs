@@ -346,7 +346,7 @@ async fn execute(
                 })
                 .await?;
             if args.print {
-                crate::attachment::preview(&plan);
+                args.attachment.preview(&plan);
                 return Ok(());
             }
             probe(&plan.endpoint, &plan.instance_id, &cancel).await?;

@@ -87,6 +87,8 @@ Lists instances tagged `kleya:managed=true` in the active region. Tab-separated 
 Repeatable `--creds` and `--no-creds` accept comma-separated preset names. A name in both lists, an empty element or an unknown name fails with ConfigInvalid before remote work. Repetition within one list is idempotent. Explicit choices override configuration.
 With `--print`, stdout remains one shell-quoted SSH command. A separate stderr summary names the selected presets and delivery policy only. Preview performs ordinary instance and key resolution without credential lookup, forwarding, staging, cleanup or session execution.
 
+An explicit opt-out that clears the selection reports `credentials=none` and the delivery mode. Git previews omit the execution-only SSH agent forwarding flag.
+
 Repeatable `-L` and `-R` join a local or remote listener to a destination on the other host. Use `[bind:]port:host:port` or replace either endpoint with an absolute Unix socket path. See the [endpoint grammar](06-launch-and-connect.md#connectserviceplan-orchestration). Repeatable `--forward-path <local:remote>` requests a one-shot directory sync. The two paths must be nonempty and contain no additional colon. Use configuration for paths containing colons.
 With `--print`, stdout remains one quoted SSH command including normalized forwards. A separate stderr preview lists sync sources and destinations in execution order. No probe, binding, transfer or attachment occurs.
 

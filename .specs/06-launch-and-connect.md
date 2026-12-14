@@ -158,7 +158,8 @@ The git preset permits agent access only for the selected SSH session and copies
 Emit normalized forwards in order after configured extra arguments and before the TTY and destination arguments. Require successful forwarding setup. Forwards last only for the SSH process. A denied bind fails attachment without broadening the listen address.
 After readiness and any authorized session preparation, before process replacement, run requested rsync-push entries sequentially with the resolved identity, endpoint and host-key policy. Copy directory contents without deleting unrelated destination files. Expand a leading home shorthand on the corresponding host. Stop on first failure. Earlier copies can remain. If session credentials were prepared, invoke the same cleanup as for failed attachment. No supervisor or live mounts are involved.
 
-Credential-bearing commands ignore local SSH configuration, use SendEnv for KLEYA_SESSION and invoke the session helper instead of direct tmux. Git adds `-A`. See the [provider contract](11-credentials-and-sso.md#session-provider-contract). Without presets, ConnectService::build_command constructs the following SSH invocation.
+Session setup, credential-bearing SSH and associated syncs ignore local SSH configuration and restrict authentication to the selected key. The interactive command uses SendEnv for KLEYA_SESSION and invokes the session helper instead of direct tmux. Git adds `-A` only during execution. After sync, Kleya rechecks grant expiry and the selected Git agent fingerprint before replacing the process.
+An empty selection calls cleanup independently of SSH environment support. If the helper is absent but the session directory remains, cleanup fails. For replacements, Kleya clears prior grants after all confirmations and before requesting new values. See the [provider contract](11-credentials-and-sso.md#session-provider-contract). Without presets, ConnectService::build_command constructs the following SSH invocation.
 
 ```
 ssh -i <key_path>
@@ -226,7 +227,8 @@ The probe checks the interval at compile time, asserts a nonempty endpoint and c
 - `--connect` implies the wait unless `--no-wait-bootstrap` is also passed.
 
 ```
-ssh -i <key_path> -o StrictHostKeyChecking=accept-new -o ConnectTimeout=10 \
+ssh -o ForwardAgent=no -o ClearAllForwardings=yes -o ControlPath=none \
+    -i <key_path> -o StrictHostKeyChecking=accept-new -o ConnectTimeout=10 \
     <ssh.user>@<endpoint> cloud-init status --wait
 ```
 

@@ -22,12 +22,12 @@ def private(path, mode):
 
 
 def cleanup():
-    if not os.path.lexists(ROOT):
-        return
-    private(ROOT, stat.S_IFDIR | 0o700)
-    if os.path.lexists(FILE):
+    try:
+        private(ROOT, stat.S_IFDIR | 0o700)
         private(FILE, stat.S_IFREG | 0o600)
         FILE.unlink()
+    except FileNotFoundError:
+        pass
 
 
 def validate(data):
@@ -51,12 +51,15 @@ def store(data):
 
 
 def shell(values):
+    os.environ.pop("SSH_AUTH_SOCK", None)
     os.environ.update(values)
     login = os.environ["SHELL"]
     os.execv(login, ["-" + os.path.basename(login)])
 
 
 def open_session(mode, session=None):
+    if mode not in ("env-only", "env-file"):
+        raise ValueError()
     packet = json.loads(base64.b64decode(os.environ.pop("KLEYA_SESSION"), validate=True))
     if mode == "env-file":
         private(ROOT, stat.S_IFDIR | 0o700)

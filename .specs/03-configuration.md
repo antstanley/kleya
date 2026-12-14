@@ -123,7 +123,7 @@ Serde fills omitted top-level fields from defaults. Individual template entries 
 | `bootstrap.install_ghostty_terminfo` | `true` | Both embedded render paths use this switch. Opaque scripts bypass rendering. |
 | `ssh.user` | `"ec2-user"` | AL2023 |
 | `ssh.tmux` | `true` | `tmux new-session -A -s <session>` appended to argv |
-| `ssh.tmux_session` | `"kleya"` | Only a CLI session override is regex-checked by ConnectService |
+| `ssh.tmux_session` | `"kleya"` | ConnectService checks CLI overrides and configured session names used with credential presets |
 | `ssh.term` | `"xterm-256color"` | Sent via `ssh -o SetEnv TERM=…`; avoids "missing or unsuitable terminal" when the local `$TERM` (e.g. `xterm-ghostty`) has no terminfo on the remote. `""` forwards the local `$TERM` unchanged |
 | `ssh.extra_args` | `[]` | |
 | `keys.dir` | `"~/.config/kleya/keys"` | Created at mode `0o700`; pem files at `0o600` |
