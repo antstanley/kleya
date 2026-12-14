@@ -111,11 +111,18 @@ jobs:
 
   windows-session:
     runs-on: windows-latest
+    permissions:
+      contents: read
     steps:
       - uses: actions/checkout@v7.0.1
-      - name: Exercise a disposable Windows Credential Manager entry
+      - uses: Vampire/setup-wsl@v7.2.0
+        with:
+          distribution: Ubuntu-24.04
+          wsl-version: 2
+          use-cache: false
+      - name: Exercise a disposable Windows Credential Manager entry through WSL
         shell: powershell
-        run: ./tools/windows-session/test.ps1
+        run: ./tools/windows-session/test.ps1 -ThroughWSL
       - uses: actions/upload-artifact@v7.0.2
         with:
           name: kleya-windows-session

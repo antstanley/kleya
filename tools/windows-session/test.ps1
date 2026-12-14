@@ -1,4 +1,5 @@
 # Disposable entry for a Windows user on a CI runner.
+param([switch]$ThroughWSL)
 $ErrorActionPreference = 'Stop'
 $label = 'test-' + [Guid]::NewGuid().ToString('N')
 $target = "Kleya/session/agent/$label"
@@ -7,7 +8,11 @@ $path = Join-Path $PSScriptRoot kleya-session.ps1
 $code = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes([IO.File]::ReadAllText($path)))
 function Invoke-Bridge([string]$user,[string]$preset) {
     $json = @{sid=$user; preset=$preset; selector=$label} | ConvertTo-Json -Compress
-    $result = $json | powershell.exe -NonInteractive -NoProfile -EncodedCommand $code
+    if ($ThroughWSL) {
+        $result = $json | wsl.exe --exec /mnt/c/Windows/System32/WindowsPowerShell/v1.0/powershell.exe -NonInteractive -NoProfile -EncodedCommand $code
+    } else {
+        $result = $json | powershell.exe -NonInteractive -NoProfile -EncodedCommand $code
+    }
     if ($LASTEXITCODE -ne 0) { return 'failed' }
     return $result
 }
