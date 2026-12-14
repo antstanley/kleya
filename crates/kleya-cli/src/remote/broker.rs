@@ -182,6 +182,25 @@ async fn request(s: &mut UnixStream, op: u8) -> Result<()> {
     Ok(())
 }
 
+async fn host(root: &Path, cancel: CancellationToken) -> Result<i32> {
+    storage::private_dir(root)?;
+    let _owner = claim(&root.join("daemon")).await?;
+    let key = trust::identity(root, false)?;
+    let endpoint = wire::endpoint(key, true).await?;
+    let shutdown = async {
+        let mut signal = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
+        signal.recv().await;
+        Ok::<_, kleya_core::Error>(())
+    };
+    let result = tokio::select! {
+        ()=cancel.cancelled()=>Ok(()),
+        result=shutdown=>result,
+        result=serve(root,&endpoint)=>result,
+    };
+    endpoint.close().await;
+    result.map(|()| 0)
+}
+
 pub async fn manage(action: DaemonCommand, cancel: CancellationToken) -> Result<i32> {
     let root = Registry::root()?;
     if !reachable(&root) {
@@ -195,23 +214,7 @@ pub async fn manage(action: DaemonCommand, cancel: CancellationToken) -> Result<
         return Ok(0);
     }
     if matches!(action, DaemonCommand::Serve) {
-        storage::private_dir(&root)?;
-        let _owner = claim(&root.join("daemon")).await?;
-        let key = trust::identity(&root, false)?;
-        let endpoint = wire::endpoint(key, true).await?;
-        let shutdown = async {
-            let mut signal =
-                tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
-            signal.recv().await;
-            Ok::<_, kleya_core::Error>(())
-        };
-        let result = tokio::select! {
-            ()=cancel.cancelled()=>Ok(()),
-            result=shutdown=>result,
-            result=serve(&root,&endpoint)=>result,
-        };
-        endpoint.close().await;
-        return result.map(|()| 0);
+        return host(&root, cancel).await;
     }
     if !root.try_exists()? {
         println!("stopped");

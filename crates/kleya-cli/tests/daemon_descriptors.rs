@@ -39,6 +39,6 @@ fn serve_closes_inherited_descriptors() {
     let running = child.try_wait().unwrap().is_none();
     child.kill().unwrap();
     child.wait().unwrap();
-    assert!(rest.is_empty());
+    assert_eq!(rest, b"");
     assert!(running, "the write end stayed open until the daemon exited");
 }
