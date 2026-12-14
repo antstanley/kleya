@@ -49,6 +49,11 @@ pub enum LogFormat {
 
 #[derive(Subcommand, Debug)]
 pub enum Cmd {
+    /// Inspect or stop the local iroh connection daemon
+    Daemon {
+        #[command(subcommand)]
+        action: DaemonCommand,
+    },
     /// Run the Linux development service or print its fingerprint
     Service {
         #[command(subcommand)]
@@ -260,6 +265,17 @@ pub struct ServiceOptions {
     /// Run this local job document after machine configuration, before optional attachment
     #[arg(long, conflicts_with = "ssh")]
     pub remote_job: Option<std::path::PathBuf>,
+}
+
+#[derive(Subcommand, Debug)]
+pub enum DaemonCommand {
+    /// Print whether the local daemon is running
+    Status,
+    /// Close idle connections and exit the local daemon
+    Stop,
+    /// Run the local daemon in the foreground
+    #[command(hide = true)]
+    Serve,
 }
 
 #[derive(Subcommand, Debug)]

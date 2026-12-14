@@ -36,21 +36,29 @@ pub struct Registry {
 
 impl Registry {
     pub fn new(account: String, region: String) -> Result<Self> {
+        Self::at(Self::root()?, account, region)
+    }
+
+    pub(super) fn at(root: PathBuf, account: String, region: String) -> Result<Self> {
         kleya_core::model::region::Region::new(&region)?;
         if account.len() != 12 || !account.bytes().all(|b| b.is_ascii_digit()) {
             return Err(invalid("invalid AWS account"));
-        }
-        let home = std::env::var_os("HOME")
-            .ok_or_else(|| failure("HOME is required for service trust"))?;
-        let root = PathBuf::from(home).join(".config/kleya/remote");
-        if !root.is_absolute() {
-            return Err(invalid("HOME must be absolute"));
         }
         Ok(Self {
             root,
             account,
             region,
         })
+    }
+
+    pub(super) fn root() -> Result<PathBuf> {
+        let home = std::env::var_os("HOME")
+            .ok_or_else(|| failure("HOME is required for service trust"))?;
+        let root = PathBuf::from(home).join(".config/kleya/remote");
+        if !root.is_absolute() {
+            return Err(invalid("HOME must be absolute"));
+        }
+        Ok(root)
     }
 
     fn scope(&self) -> PathBuf {

@@ -20,7 +20,11 @@ use std::{
     process::Stdio,
     time::Duration,
 };
-use tokio::{io::AsyncRead, process::Command, sync::mpsc};
+use tokio::{
+    io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
+    process::Command,
+    sync::mpsc,
+};
 
 pub struct Settings {
     pub cwd: PathBuf,
@@ -96,8 +100,10 @@ async fn output(mut reader: impl AsyncRead + Unpin, mut stream: SendStream) -> R
     tokio::io::copy(&mut reader, &mut stream).await?;
     stream.finish().map_err(channel_error)
 }
-async fn input(conn: &Connection, mut stdin: tokio::process::ChildStdin) -> Result<()> {
-    let mut rx = wire::reader(conn, wire::INPUT).await?;
+async fn input(
+    mut rx: iroh::endpoint::RecvStream,
+    mut stdin: tokio::process::ChildStdin,
+) -> Result<()> {
     if let Err(e) = tokio::io::copy(&mut rx, &mut stdin).await {
         if e.kind() != io::ErrorKind::BrokenPipe {
             return Err(e.into());
@@ -139,9 +145,15 @@ pub async fn pipes(
     let stdin = child.stdin.take();
     let out = wire::writer(c, wire::OUTPUT).await?;
     let err = wire::writer(c, wire::STDERR).await?;
+    // Consume this command's stream even when a fast child exits before reading.
+    let incoming = if stdin.is_some() {
+        Some(wire::reader(c, wire::INPUT).await?)
+    } else {
+        None
+    };
     let pump = async {
-        if let Some(stdin) = stdin {
-            input(c, stdin).await
+        if let (Some(stdin), Some(rx)) = (stdin, incoming) {
+            input(rx, stdin).await
         } else {
             std::future::pending().await
         }
@@ -171,13 +183,19 @@ const QUEUE: usize = 8;
 
 /// Blocking OS descriptors have dedicated workers, never the async runtime's
 /// stdin handle (which otherwise prevents shutdown while a read is pending).
-pub async fn source(source: impl Read + Send + 'static, mut stream: SendStream) -> Result<()> {
+pub async fn source(
+    source: impl Read + Send + 'static,
+    mut stream: impl AsyncWrite + Unpin,
+) -> Result<()> {
     pump(source, &mut stream).await?;
-    stream.finish().map_err(channel_error)
+    stream.shutdown().await.map_err(channel_error)
 }
 
 /// Copy until end of input, leaving the stream open for the caller to finish.
-async fn pump(mut source: impl Read + Send + 'static, stream: &mut SendStream) -> Result<()> {
+async fn pump(
+    mut source: impl Read + Send + 'static,
+    stream: &mut (impl AsyncWrite + Unpin),
+) -> Result<()> {
     let (tx, mut rx) = mpsc::channel(QUEUE);
     std::thread::Builder::new().spawn(move || loop {
         let mut bytes = vec![0; CHUNK];
@@ -201,7 +219,7 @@ async fn pump(mut source: impl Read + Send + 'static, stream: &mut SendStream) -
 }
 
 pub async fn sink(
-    mut stream: iroh::endpoint::RecvStream,
+    mut stream: impl AsyncRead + Unpin,
     mut sink: impl Write + Send + 'static,
 ) -> Result<()> {
     let (tx, mut rx) = mpsc::channel::<Vec<u8>>(QUEUE);
@@ -213,7 +231,11 @@ pub async fn sink(
         Ok::<_, io::Error>(())
     });
     let mut buf = vec![0; CHUNK];
-    while let Some(n) = stream.read(&mut buf).await.map_err(channel_error)? {
+    loop {
+        let n = stream.read(&mut buf).await.map_err(channel_error)?;
+        if n == 0 {
+            break;
+        }
         tx.send(buf[..n].to_vec()).await.map_err(channel_error)?;
     }
     drop(tx);

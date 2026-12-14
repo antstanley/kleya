@@ -61,7 +61,11 @@ Qualify the process replacement bullet and append the service lifecycle.
 
 > The Linux executable enters `kleya service` without loading operator configuration or provisioning clients. Only the selected enrollment adapter may initialize a workload client for protected delivery. A systemd unit starts it after cloud-final and network readiness, enables it across boots and restarts it on failure. Core owns validation and operation ordering. The CLI owns iroh, process supervision and terminal handling. Run as the development user with no added privileges. Jobs share that user's files, permissions, network access and trust boundary, including any existing sudo or instance-role access. There is no OCI runtime or sandbox.
 >
-> The local CLI binds its durable identity only while active. One invocation holds the identity lock at a time. A second invocation reports busy. No background local process is required. The remote service waits and retries while the controller is offline.
+> The CLI starts a per-user daemon on demand to own the durable iroh endpoint. Only one invocation may use the controller at a time. A second invocation reports busy. With `KLEYA_NO_DAEMON=1`, a single invocation can own the endpoint when the daemon is stopped. The remote service waits and retries while the controller is offline.
+>
+> The daemon accepts same-user clients over private Unix sockets, without inheriting operator credentials. The CLI verifies provider context and retains responsibility for enrollment and foreground I/O. Reuse requires the current paired record and matching endpoint IDs, scope, instance and launch nonce. After completed work the daemon requests `Park` and caches only sessions acknowledging `Parked`. Reset readiness and the per-invocation operation limit while retaining replay protection. Drop interrupted sessions without retrying work.
+>
+> Keep at most 16 idle sessions and exit after 15 minutes of inactivity. `kleya daemon status` reports stopped, running with a connection count, or busy. `kleya daemon stop` closes idle sessions and refuses during an active invocation.
 
 ### `.specs/architecture-principles.md` → Assumptions and open questions (Modify)
 

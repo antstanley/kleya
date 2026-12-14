@@ -6,7 +6,7 @@ use super::{
     process,
     storage::JobInput,
     terminal, trust,
-    wire::{self, protocol, Control, Frame, Payload, Request},
+    wire::{self, protocol, ClientControl, Control, Frame, Payload, Request},
 };
 use iroh::{endpoint::Connection, Endpoint};
 use kleya_core::{
@@ -91,10 +91,41 @@ impl<W: Write> Write for Label<W> {
     }
 }
 
-async fn step(conn: &Connection, ch: &mut Control, n: u16) -> Result<()> {
+// The CLI still owns terminal state, cancellation, enrollment and operation
+// ordering. Each payload has its own flow-controlled stream on both transports.
+enum Link<'a> {
+    Direct(&'a Connection),
+    Local(&'a std::path::Path),
+}
+
+impl Link<'_> {
+    async fn reader(&self, role: u8) -> Result<Box<dyn tokio::io::AsyncRead + Unpin>> {
+        match self {
+            Self::Direct(c) => Ok(Box::new(wire::reader(c, role).await?)),
+            Self::Local(path) => Ok(Box::new(super::broker::stream(path, role).await?)),
+        }
+    }
+
+    async fn writer(&self, role: u8) -> Result<Box<dyn tokio::io::AsyncWrite + Unpin>> {
+        match self {
+            Self::Direct(c) => Ok(Box::new(wire::writer(c, role).await?)),
+            Self::Local(path) => Ok(Box::new(super::broker::stream(path, role).await?)),
+        }
+    }
+
+    async fn upload(&self, role: u8, data: &[u8]) -> Result<()> {
+        use tokio::io::AsyncWriteExt;
+        let mut tx = self.writer(role).await?;
+        tx.write_all(data).await?;
+        tx.shutdown().await?;
+        Ok(())
+    }
+}
+
+async fn step(conn: &Link<'_>, ch: &mut ClientControl, n: u16) -> Result<()> {
     let drain = async {
-        let out = wire::reader(conn, wire::OUTPUT).await?;
-        let err = wire::reader(conn, wire::STDERR).await?;
+        let out = conn.reader(wire::OUTPUT).await?;
+        let err = conn.reader(wire::STDERR).await?;
         tokio::try_join!(
             process::sink(out, Label::new(n, "stdout", io::stderr())),
             process::sink(err, Label::new(n, "stderr", io::stderr()))
@@ -114,10 +145,10 @@ async fn step(conn: &Connection, ch: &mut Control, n: u16) -> Result<()> {
     ch.send(&Frame::Drained).await
 }
 
-async fn job(conn: &Connection, ch: &mut Control, job: JobInput) -> Result<i32> {
-    wire::upload(conn, wire::JOB, &job.document).await?;
+async fn job(conn: &Link<'_>, ch: &mut ClientControl, job: JobInput) -> Result<i32> {
+    conn.upload(wire::JOB, &job.document).await?;
     if let Some(script) = job.script {
-        wire::upload(conn, wire::SCRIPT, &script).await?;
+        conn.upload(wire::SCRIPT, &script).await?;
     }
     let mut number = 0;
     loop {
@@ -138,14 +169,14 @@ async fn job(conn: &Connection, ch: &mut Control, job: JobInput) -> Result<i32> 
 }
 
 async fn forward_input(
-    conn: &Connection,
-    tx: &mut iroh::endpoint::SendStream,
+    conn: &Link<'_>,
+    tx: &mut (impl tokio::io::AsyncWrite + Unpin),
     pty: bool,
 ) -> Result<()> {
     let mut changes =
         tokio::signal::unix::signal(tokio::signal::unix::SignalKind::window_change())?;
     let feed = async {
-        let stream = wire::writer(conn, wire::INPUT).await?;
+        let stream = conn.writer(wire::INPUT).await?;
         // A child may stop reading early. Its output and status are still authoritative.
         let _ = process::source(io::stdin(), stream).await;
         std::future::pending::<Result<()>>().await
@@ -161,18 +192,18 @@ async fn forward_input(
     tokio::select! {r=feed=>r,r=resize=>r}
 }
 
-async fn foreground(conn: &Connection, ch: &mut Control, pty: bool) -> Result<i32> {
+async fn foreground(conn: &Link<'_>, ch: &mut ClientControl, pty: bool) -> Result<i32> {
     let _raw = if pty {
         Some(terminal::RawTerminal::enter()?)
     } else {
         None
     };
     let output = async {
-        let out = wire::reader(conn, wire::OUTPUT).await?;
+        let out = conn.reader(wire::OUTPUT).await?;
         if pty {
             process::sink(out, io::stdout()).await?;
         } else {
-            let err = wire::reader(conn, wire::STDERR).await?;
+            let err = conn.reader(wire::STDERR).await?;
             tokio::try_join!(
                 process::sink(out, io::stdout()),
                 process::sink(err, io::stderr())
@@ -233,11 +264,11 @@ impl Action {
         })
     }
 
-    async fn finish(self, c: &Connection, ch: &mut Control) -> Result<i32> {
+    async fn finish(self, c: &Link<'_>, ch: &mut ClientControl) -> Result<i32> {
         match self {
             Self::Enroll => return Err(protocol()),
             Self::Apply(input) => return job(c, ch, input).await,
-            Self::Configure(input) => wire::upload(c, wire::MACHINE, &input).await?,
+            Self::Configure(input) => c.upload(wire::MACHINE, &input).await?,
             Self::Shell => return foreground(c, ch, true).await,
             Self::Exec(_, pty) => return foreground(c, ch, pty).await,
             Self::Terminal(_) => {
@@ -302,8 +333,8 @@ impl Drop for Unconfirmed<'_> {
 }
 
 async fn operations(
-    c: &Connection,
-    ch: &mut Control,
+    c: &Link<'_>,
+    ch: &mut ClientControl,
     a: &mut Admission<'_>,
     actions: Vec<Action>,
     deadline: Instant,
@@ -352,7 +383,8 @@ async fn operations(
         let disconnected = matches!(&result, Err(Error::Io(e)) if matches!(e.kind(),
             io::ErrorKind::UnexpectedEof | io::ErrorKind::BrokenPipe |
             io::ErrorKind::ConnectionAborted | io::ErrorKind::ConnectionReset | io::ErrorKind::NotConnected));
-        pending.confirmed = result.is_ok() || (!disconnected && c.close_reason().is_none());
+        pending.confirmed = result.is_ok()
+            || (!disconnected && !matches!(c, Link::Direct(conn) if conn.close_reason().is_some()));
         drop(pending);
         code = result?;
         if revoke {
@@ -387,16 +419,52 @@ pub async fn run(
         .any(|op| !matches!(op, Action::Revoke | Action::Enroll))
         || actions.is_empty();
     let instance = InstanceId::new(&a.record.instance)?;
-    let (c, mut ch) = tokio::select! {
+    let (c, ch) = tokio::select! {
     ()=cancel.cancelled()=>return Err(Error::Cancelled{instance}),
     r=timeout_at(deadline,admit(endpoint,a))=>r.map_err(|_|expired(work))??,
     };
+    let mut ch = ch.boxed();
+    let link = Link::Direct(&c);
     let settled = Cell::new(None);
     tokio::select! {
     biased;
     ()=cancel.cancelled()=>{c.close(1u32.into(),b"cancelled");Err(Error::Cancelled{instance})}
-    r=operations(&c,&mut ch,a,actions,deadline,work,&settled)=>r,
+    r=operations(&link,&mut ch,a,actions,deadline,work,&settled)=>r,
     _=wire::heartbeat(&c,true)=>settled.get().ok_or_else(||failure("lost service heartbeat")),
+    }
+}
+
+pub(super) async fn local(
+    root: &std::path::Path,
+    a: &mut Admission<'_>,
+    actions: Vec<Action>,
+    deadline: Instant,
+    cancel: &CancellationToken,
+) -> Result<i32> {
+    let instance = InstanceId::new(&a.record.instance)?;
+    let work = actions.is_empty()
+        || actions
+            .iter()
+            .any(|op| !matches!(op, Action::Revoke | Action::Enroll));
+    let run = async {
+        let mut ch = timeout_at(deadline, super::broker::acquire(root, a))
+            .await
+            .map_err(|_| expired(work))??;
+        operations(
+            &Link::Local(root),
+            &mut ch,
+            a,
+            actions,
+            deadline,
+            work,
+            &Cell::new(None),
+        )
+        .await
+    };
+    tokio::select! {
+        biased;
+        ()=cancel.cancelled()=>Err(Error::Cancelled{instance}),
+        result=run=>result,
     }
 }
 

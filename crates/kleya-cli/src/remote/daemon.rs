@@ -129,7 +129,7 @@ async fn serve(
                 delay = Duration::from_secs(1);
                 tokio::select! {
                 _=wire::heartbeat(&c,false)=>(),
-                _=session(&c,&mut channel,b,path,machine)=>(),
+                _=session(&c,&mut channel,b,path,machine,cloud_ready)=>(),
                 }
             }
             c.close(0u32.into(), b"finished");
@@ -172,21 +172,29 @@ async fn cloud_ready() -> bool {
         .is_ok_and(|status| status.success())
 }
 
-async fn session(
+pub(super) async fn session(
     c: &Connection,
     ch: &mut Control,
     b: &mut Binding,
     path: &Path,
     store: &MachineStore<'_>,
+    check: impl AsyncFn() -> bool,
 ) -> Result<()> {
     let mut ready = false;
     let mut seen = HashSet::new();
+    let mut starts = 0;
     loop {
         let frame = ch.receive().await?;
         match frame {
             Frame::Check if !ready => {
-                ready = cloud_ready().await;
+                ready = check().await;
                 ch.send(&Frame::Ready(ready)).await?;
+            }
+            Frame::Park if seen.len() < 4096 => {
+                // Begin the next invocation with a fresh readiness check.
+                ready = false;
+                starts = 0;
+                ch.send(&Frame::Parked).await?;
             }
             Frame::Close => {
                 ch.send(&Frame::Closed).await?;
@@ -196,7 +204,8 @@ async fn session(
             }
             Frame::Start { id, request } => {
                 trust::nonce_bytes(&id)?;
-                if seen.len() >= 3 || !seen.insert(id) {
+                starts += 1;
+                if starts > 3 || !seen.insert(id) {
                     return Err(protocol());
                 }
                 if matches!(request, Request::Revoke) {

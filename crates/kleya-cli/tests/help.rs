@@ -38,6 +38,7 @@ fn complete_tree_before_setup() {
             .map(clap::Command::get_name)
             .collect::<Vec<_>>(),
         [
+            "daemon",
             "service",
             "remote",
             "template",

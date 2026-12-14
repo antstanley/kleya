@@ -22,8 +22,8 @@ fn timeout() -> kleya_core::Error {
     failure("enrollment proof expired")
 }
 
-async fn automatic(
-    channel: &mut Control,
+async fn automatic<W: tokio::io::AsyncWrite + Unpin, R: tokio::io::AsyncRead + Unpin>(
+    channel: &mut Control<W, R>,
     b: &Binding,
     service: EndpointId,
     provider: &dyn EnrollmentProvider,
@@ -89,6 +89,22 @@ impl Admission<'_> {
         if b.instance != instance || b.nonce != nonce {
             return Ok(None);
         }
+        self.verify(peer, &mut channel).await?;
+        Ok(Some(channel))
+    }
+
+    pub(super) async fn verify<
+        W: tokio::io::AsyncWrite + Unpin,
+        R: tokio::io::AsyncRead + Unpin,
+    >(
+        &mut self,
+        peer: EndpointId,
+        channel: &mut Control<W, R>,
+    ) -> Result<()> {
+        let b = &mut *self.record;
+        if b.state == State::Revoked || b.service.is_some_and(|id| id != peer) {
+            return Err(rejected());
+        }
         if b.state == State::Pending {
             match b.enrollment {
                 Enrollment::Fingerprint => {
@@ -101,7 +117,7 @@ impl Admission<'_> {
                 }
                 Enrollment::Secret => {
                     let provider = self.provider.ok_or_else(rejected)?;
-                    tokio::time::timeout(WINDOW, automatic(&mut channel, b, peer, provider))
+                    tokio::time::timeout(WINDOW, automatic(channel, b, peer, provider))
                         .await
                         .map_err(|_| timeout())??;
                 }
@@ -112,7 +128,7 @@ impl Admission<'_> {
         if !matches!(channel.receive().await?, Frame::Paired) {
             return Err(rejected());
         }
-        Ok(Some(channel))
+        Ok(())
     }
 }
 

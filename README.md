@@ -76,6 +76,8 @@ kleya connect dev
 kleya terminate dev
 ```
 
+The [local daemon](docs/remote-service.md#local-connection-daemon) keeps service connections warm between commands. Inspect it with `kleya daemon status` or close idle connections with `kleya daemon stop`.
+
 Use `--machine FILE` and `--remote-job FILE` at launch or `kleya remote configure` and `kleya remote apply` later. A direct harness ends on disconnect. See [external terminals](docs/remote-service.md#optional-external-terminals) for persistent sessions.
 
 ### Legacy SSH quickstart

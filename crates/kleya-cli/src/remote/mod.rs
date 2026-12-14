@@ -14,6 +14,7 @@ fn failure(reason: &'static str) -> Error {
 fn digest(bytes: &[u8]) -> String {
     hex::encode(ring::digest::digest(&ring::digest::SHA256, bytes))
 }
+pub mod broker;
 pub mod controller;
 pub mod daemon;
 pub mod operator;
