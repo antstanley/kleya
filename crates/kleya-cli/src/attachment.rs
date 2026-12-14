@@ -72,6 +72,13 @@ impl FromArgMatches for Attachment {
 }
 
 impl Attachment {
+    pub(crate) fn explicit(&self) -> bool {
+        !(self.forwards.is_empty()
+            && self.paths.is_empty()
+            && self.creds.is_empty()
+            && self.no_creds.is_empty())
+    }
+
     pub(crate) fn apply(&self, config: &mut Arc<ParsedConfig>, attach: bool) -> Result<()> {
         if !attach {
             if self.forwards.is_empty()

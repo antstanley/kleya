@@ -16,6 +16,7 @@ fn digest(bytes: &[u8]) -> String {
 }
 pub mod controller;
 pub mod daemon;
+pub mod operator;
 pub mod pairing;
 pub mod process;
 pub mod registry;

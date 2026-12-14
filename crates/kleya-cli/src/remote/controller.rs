@@ -18,6 +18,7 @@ use tokio::time::{timeout, timeout_at, Instant};
 use tokio_util::sync::CancellationToken;
 
 pub enum Action {
+    Enroll,
     Configure(Vec<u8>),
     Apply(JobInput),
     Exec(Vec<String>, bool),
@@ -151,6 +152,7 @@ impl Action {
     fn request(&self) -> Result<Request> {
         let term = || std::env::var("TERM").ok();
         Ok(match self {
+            Self::Enroll => return Err(protocol()),
             Self::Configure(bytes) => Request::Configure(Payload::new(bytes)),
             Self::Apply(input) => Request::Apply {
                 document: Payload::new(&input.document),
@@ -172,6 +174,7 @@ impl Action {
 
     async fn finish(self, c: &Connection, ch: &mut Control) -> Result<i32> {
         match self {
+            Self::Enroll => return Err(protocol()),
             Self::Apply(input) => return job(c, ch, input).await,
             Self::Configure(input) => wire::upload(c, wire::MACHINE, &input).await?,
             Self::Shell => return foreground(c, ch, true).await,
@@ -241,6 +244,9 @@ async fn operations(
     }
     let mut code = 0;
     for action in actions {
+        if matches!(action, Action::Enroll) {
+            continue;
+        }
         let revoke = matches!(action, Action::Revoke);
         let id = hex::encode(trust::random()?);
         let request = action.request()?;
@@ -286,7 +292,10 @@ pub async fn run(
     deadline: Instant,
     cancel: &CancellationToken,
 ) -> Result<i32> {
-    let work = actions.iter().any(|op| !matches!(op, Action::Revoke)) || actions.is_empty();
+    let work = actions
+        .iter()
+        .any(|op| !matches!(op, Action::Revoke | Action::Enroll))
+        || actions.is_empty();
     let instance = InstanceId::new(&a.record.instance)?;
     let (c, mut ch) = tokio::select! {
     ()=cancel.cancelled()=>return Err(Error::Cancelled{instance}),

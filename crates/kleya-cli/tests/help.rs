@@ -38,6 +38,8 @@ fn complete_tree_before_setup() {
             .map(clap::Command::get_name)
             .collect::<Vec<_>>(),
         [
+            "service",
+            "remote",
             "template",
             "launch",
             "list",

@@ -22,7 +22,7 @@ async fn main() -> ExitCode {
         }
     });
     match dispatch::run(cli, cancel).await {
-        Ok(()) => ExitCode::SUCCESS,
+        Ok(status) => ExitCode::from(u8::try_from(status).unwrap_or(1)),
         Err(e) => {
             tracing::error!(error = %e);
             ExitCode::from(u8::try_from(exit_code::code_for(&e)).unwrap_or(1))

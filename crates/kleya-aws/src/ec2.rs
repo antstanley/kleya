@@ -58,6 +58,36 @@ impl AwsEc2 {
     }
 }
 
+/// Only explicit service refusals can safely release a submission journal.
+#[must_use]
+pub fn definitive_refusal(error: &kleya_core::Error) -> bool {
+    type LaunchError =
+        aws_sdk_ec2::error::SdkError<aws_sdk_ec2::operation::run_instances::RunInstancesError>;
+    let kleya_core::Error::Adapter { source, .. } = error else {
+        return false;
+    };
+    let Some(AwsError::Sdk(err)) = source.downcast_ref::<AwsError>() else {
+        return false;
+    };
+
+    err.downcast_ref::<LaunchError>().is_some_and(|e| {
+        matches!(
+            e.code(),
+            Some(
+                "UnauthorizedOperation"
+                    | "InvalidParameterValue"
+                    | "InvalidParameterCombination"
+                    | "InvalidAMIID.NotFound"
+                    | "InsufficientInstanceCapacity"
+                    | "VcpuLimitExceeded"
+                    | "MaxSpotInstanceCountExceeded"
+                    | "Unsupported"
+                    | "InvalidInstanceType"
+            )
+        )
+    })
+}
+
 fn sdk<E: std::error::Error + Send + Sync + 'static>(e: E) -> AwsError {
     AwsError::Sdk(Box::new(e))
 }
