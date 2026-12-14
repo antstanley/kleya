@@ -111,7 +111,10 @@ async fn sync(plan: &ConnectPlan, rsync: &Path) -> Result<()> {
             reason: "invalid key path for rsync".into(),
         })?
         .replace('\'', "''");
-    let ssh=format!("ssh -i '{key}' -o StrictHostKeyChecking=accept-new -o ConnectTimeout=10 -o ClearAllForwardings=yes -o ForwardAgent=no");
+    let ssh = format!(
+        "ssh -i '{key}' -o StrictHostKeyChecking=accept-new -o ConnectTimeout=10 \
+         -o ClearAllForwardings=yes -o ForwardAgent=no -o ControlPath=none"
+    );
     let failed = |i: usize, why: &str| {
         Error::Io(std::io::Error::other(format!(
             "rsync-push entry {}: {why}",
@@ -129,10 +132,13 @@ async fn sync(plan: &ConnectPlan, rsync: &Path) -> Result<()> {
     }
     for (i, (path, dir)) in plan.paths.iter().zip(sources).enumerate() {
         let remote = path.destination();
+        // A double colon selects rsync daemon mode. Keep leading colons in
+        // configured directory names literal, including after ~/ expansion.
+        let prefix = if remote.starts_with(':') { "./" } else { "" };
         let status = tokio::process::Command::new(rsync)
             .args(["-a", "-s", "-e", &ssh, "--"])
             .arg(dir.join(""))
-            .arg(format!("{}:{remote}/", plan.target))
+            .arg(format!("{}:{prefix}{remote}/", plan.target))
             .kill_on_drop(true)
             .status()
             .await
@@ -201,7 +207,7 @@ mod tests {
             target: "user@host".into(),
             endpoint: "host".into(),
             instance_id: InstanceId::new("i-deadbeef").unwrap(),
-            key_path: "/a b".into(),
+            key_path: "/a b's".into(),
         };
         assert!(sync(&plan, &rsync).await.is_err());
         fs::write(&rsync,"#!/bin/sh\nprintf '<%s>\\n' \"$@\" >> \"${0%/*}/log\"\n[ \"$7\" != user@host:/second/ ]\n").unwrap();
@@ -212,10 +218,14 @@ mod tests {
         assert!(
             args.contains("a b/>")
                 && args.contains("<user@host:first copy/>")
-                && args.contains("ssh -i '/a b'")
+                && args.contains("ssh -i '/a b''s'")
         );
         assert!(!args.contains("third"));
         plan.paths.truncate(1);
+        plan.paths[0].remote = "~/:directory".into();
         sync(&plan, &rsync).await.unwrap();
+        assert!(fs::read_to_string(&log)
+            .unwrap()
+            .contains("<user@host:./:directory/>"));
     }
 }

@@ -77,7 +77,11 @@ fn endpoint(raw: &str, listener: bool) -> Result<String> {
         invalid("invalid SSH endpoint (use decimal ports, bracketed IPv6 or absolute socket paths)")
     };
     if raw.starts_with('/') {
-        if raw.contains([':', '[', ']']) || raw.chars().any(char::is_control) || raw.ends_with('/')
+        if raw.contains(':')
+            || raw.chars().any(char::is_control)
+            || raw.ends_with('/')
+            || raw.ends_with("/.")
+            || raw.ends_with("/..")
         {
             return Err(bad());
         }
@@ -145,9 +149,22 @@ impl PathForward {
 
 #[must_use]
 pub fn raw_forward(arg: &str) -> bool {
-    let option = arg
-        .strip_prefix("-o")
-        .unwrap_or(arg)
+    // ssh accepts combined flags, including -NL... and -voLocalForward=...
+    // Stop at options taking a value so -iLocalKey is not a false positive.
+    let option = if let Some(flags) = arg.strip_prefix('-') {
+        let flags = flags.trim_start_matches(|c: char| "46aCfGkKNnqsTtVvxyZ".contains(c));
+        if flags.starts_with(['L', 'R', 'D', 'W', 'w', 'g', 'A', 'X', 'Y', 'M', 'S', 'O']) {
+            return true;
+        }
+        let Some(option) = flags.strip_prefix('o') else {
+            return false;
+        };
+        option
+    } else {
+        // Separate value following -o.
+        arg
+    };
+    let option = option
         .trim_start()
         .split(['=', ' ', '\t'])
         .next()
@@ -161,13 +178,16 @@ pub fn raw_forward(arg: &str) -> bool {
             | "clearallforwardings"
             | "exitonforwardfailure"
             | "gatewayports"
+            | "controlmaster"
+            | "controlpath"
+            | "controlpersist"
+            | "tunnel"
+            | "tunneldevice"
+            | "streamlocalbindmask"
             | "streamlocalbindunlink"
             | "forwardagent"
             | "forwardx11"
-    ) || arg.strip_prefix('-').is_some_and(|s| {
-        s.trim_start_matches(['v', 'q', 't', '4', '6', 'C'])
-            .starts_with(['L', 'R', 'D', 'W', 'w', 'g', 'A', 'X', 'Y'])
-    })
+    )
 }
 
 impl SshForwardCfg {
@@ -222,7 +242,8 @@ impl SshForwardCfg {
                 }
                 .into(),
             );
-            args.push(format!("{listen}:{connect}"));
+            // OpenSSH consumes backslashes as escapes in -L and -R.
+            args.push(format!("{listen}:{connect}").replace('\\', "\\\\"));
         }
         Ok(args)
     }
@@ -252,6 +273,8 @@ mod tests {
                 "[bad]:2:h:4",
                 "2:relative/s",
                 "2:/tmp/a:b",
+                "2:/tmp/.",
+                "/tmp/..:h:2",
                 "2:999.2.2.1:22",
                 "2:1",
                 "2:-x:1",
@@ -259,6 +282,15 @@ mod tests {
                 assert!(PortForward::parse(direction, bad).is_err(), "{bad}");
             }
         }
+    }
+    #[test]
+    fn socket_names_survive_ssh_escaping() {
+        let port = PortForward::parse(Direction::Local, r"/a\b:/c[d]").unwrap();
+        let cfg = SshForwardCfg {
+            port: vec![port],
+            path: vec![],
+        };
+        assert_eq!(cfg.arguments(&[]).unwrap().last().unwrap(), r"/a\\b:/c[d]");
     }
     #[test]
     fn duplicates_and_raw() {
@@ -272,9 +304,15 @@ mod tests {
             "-oLocalForward=1 h:2",
             "RemoteForward 1 h:2",
             "-oExitOnForwardFailure=no",
+            "-NL1:x:1",
+            "-voLocalForward=1 h:2",
+            "-S/tmp/control",
+            "-oControlPath=/tmp/control",
+            "-oTunnel=yes",
         ] {
             assert!(cfg.arguments(&[option.into()]).is_err());
         }
+        assert!(cfg.arguments(&["-iLocalKey".into(), "-vvC".into()]).is_ok());
         cfg.port
             .push(PortForward::parse(Direction::Remote, "127.0.0.1:022:h:2").unwrap());
         assert!(cfg.arguments(&[]).is_ok());

@@ -48,6 +48,7 @@ kleya launch [--template <name>] [--name <instance-name>]
              [--instance-type <t>] [--market spot|on-demand]
              [--connect] [--wait-bootstrap] [--no-wait-bootstrap]
              [--dry-run] [--regenerate-key]
+             [-L LISTEN:DEST] [-R LISTEN:DEST] [--forward-path LOCAL:REMOTE]
 ```
 
 | Flag | Effect |
@@ -80,11 +81,12 @@ Lists instances tagged `kleya:managed=true` in the active region. Tab-separated 
 
 ### `kleya connect`
 
-Repeatable `-L` and `-R` accept TCP and Unix-socket endpoints in the forms below. Repeatable `--forward-path <local:remote>` requests a one-shot directory sync. The two paths must be nonempty and contain no additional colon. Use configuration for paths containing colons.
+Repeatable `-L` and `-R` join a local or remote listener to a destination on the other host. Use `[bind:]port:host:port` or replace either endpoint with an absolute Unix socket path. See the [endpoint grammar](06-launch-and-connect.md#connectserviceplan-orchestration). Repeatable `--forward-path <local:remote>` requests a one-shot directory sync. The two paths must be nonempty and contain no additional colon. Use configuration for paths containing colons.
 With `--print`, stdout remains one quoted SSH command including normalized forwards. A separate stderr preview lists sync sources and destinations in execution order. No probe, binding, transfer or attachment occurs.
 
 ```
 kleya connect <name> [--print] [--no-tmux] [--tmux-session <s>] [--instance-id i-...]
+              [-L LISTEN:DEST] [-R LISTEN:DEST] [--forward-path LOCAL:REMOTE]
 ```
 
 Name lookup searches managed instances. Direct ID lookup can attach to an instance with a valid `kleya:key` tag even without the managed tag. Both paths require a local key and public DNS. See [attachment](06-launch-and-connect.md#key-name-fallback-semantics).
