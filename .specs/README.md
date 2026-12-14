@@ -26,8 +26,9 @@ Numbered pages follow the product lifecycle. The architecture and guidelines app
 
 ## Change specs
 
-The [changes directory](changes/) has no pending proposals.
+Pending proposals in the [changes directory](changes/)
 
+- [Built-in session credential providers](changes/2026-12-14_builtin_session_providers.md)
 
 ### Merged
 - [Credential forwarding](changes/merged/2026-05-21-credential-forwarding.md)
