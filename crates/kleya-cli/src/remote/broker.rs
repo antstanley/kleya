@@ -2,7 +2,7 @@
 //! performs any enrollment and owns all file and terminal I/O. This process
 //! retains only the endpoint and authenticated, idle transport sessions.
 use super::{
-    failure,
+    daemon, failure,
     pairing::Admission,
     registry::Registry,
     storage,
@@ -345,9 +345,12 @@ impl Drop for Session {
 }
 
 const GREETING: usize = 64;
-// The transport's idle timeout, after which it rejects an unanswered dial.
-const STALE: Duration = Duration::from_secs(30);
+// A service abandons a dial after this long. Greeting one held longer can only
+// wait out the hello timeout, and enough of them fill every greeting.
+const STALE: Duration = daemon::DIAL;
 const WAITING: usize = 256;
+// The transport rejects a dial it has kept unanswered for its idle timeout.
+const _: () = assert!(STALE.as_secs() < 30);
 
 async fn hello(incoming: Incoming, b: Binding) -> Result<Session> {
     let conn = incoming.await.map_err(channel_error)?;
@@ -378,19 +381,26 @@ struct Waiting {
 impl Waiting {
     fn hold(&self, incoming: Incoming) {
         let mut dials = self.dials.lock().unwrap_or_else(PoisonError::into_inner);
-        while dials.len() >= WAITING || dials.front().is_some_and(|(at, _)| at.elapsed() >= STALE) {
-            let Some((_, old)) = dials.pop_front() else {
-                break;
-            };
-            old.ignore();
-        }
+        prune(&mut dials, WAITING - 1);
         dials.push_back((Instant::now(), incoming));
         drop(dials);
         self.arrived.notify_one();
     }
     fn take(&self) -> Option<Incoming> {
         let mut dials = self.dials.lock().unwrap_or_else(PoisonError::into_inner);
+        prune(&mut dials, WAITING);
         dials.pop_front().map(|(_, incoming)| incoming)
+    }
+}
+
+/// Drop the oldest dials without answering until none is stale and at most
+/// `keep` remain.
+fn prune(dials: &mut VecDeque<(Instant, Incoming)>, keep: usize) {
+    while dials.len() > keep || dials.front().is_some_and(|(at, _)| at.elapsed() >= STALE) {
+        let Some((_, old)) = dials.pop_front() else {
+            break;
+        };
+        old.ignore();
     }
 }
 

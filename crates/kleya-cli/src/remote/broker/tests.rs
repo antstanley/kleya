@@ -3,7 +3,7 @@
 use super::*;
 use crate::remote::{
     controller::{self, Action},
-    daemon, digest, pairing,
+    digest, pairing,
     storage::{JobInput, MachineStore},
     wire::Request,
 };
@@ -242,21 +242,6 @@ async fn a_silent_dial_does_not_delay_the_next() -> Result<()> {
         c.closed().await;
         Ok::<_, kleya_core::Error>(())
     };
-    let peer = async {
-        tokio::time::sleep(Duration::from_millis(200)).await;
-        let c = service
-            .connect(address.clone(), wire::ALPN)
-            .await
-            .map_err(channel_error)?;
-        let mut ch = Control::open(&c).await?;
-        ch.send(&Frame::Hello {
-            instance: record.instance.clone(),
-            nonce: record.nonce.clone(),
-        })
-        .await?;
-        c.closed().await;
-        Ok::<_, kleya_core::Error>(())
-    };
     let local = async {
         tokio::time::sleep(Duration::from_millis(400)).await;
         let session = timeout(HELLO / 2, incoming(&waiting, &record))
@@ -269,7 +254,67 @@ async fn a_silent_dial_does_not_delay_the_next() -> Result<()> {
         biased;
         result=local=>result,
         result=quiet=>result,
-        result=peer=>result,
+        result=greets(&service,address.clone(),&record)=>result,
+        result=park(&listener,&waiting)=>result,
+    }
+}
+
+/// Dial shortly after the test begins, greet as the selected service and stay.
+async fn greets(service: &Endpoint, address: EndpointAddr, record: &Binding) -> Result<()> {
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let c = service
+        .connect(address, wire::ALPN)
+        .await
+        .map_err(channel_error)?;
+    let mut ch = Control::open(&c).await?;
+    ch.send(&Frame::Hello {
+        instance: record.instance.clone(),
+        nonce: record.nonce.clone(),
+    })
+    .await?;
+    c.closed().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn abandoned_dials_are_not_greeted() -> Result<()> {
+    let (listener, silent, address) = endpoints().await?;
+    let service = Endpoint::bind(presets::Minimal)
+        .await
+        .map_err(channel_error)?;
+    let record = binding(listener.id());
+    let waiting = Waiting::default();
+    // Enough to occupy every greeting until the hello timeout, were they greeted.
+    let mut quiet = JoinSet::new();
+    for _ in 0..GREETING {
+        let (silent, address) = (silent.clone(), address.clone());
+        quiet.spawn(async move {
+            if let Ok(c) = silent.connect(address, wire::ALPN).await {
+                c.closed().await;
+            }
+        });
+    }
+    // Held for as long as a service keeps a dial open.
+    let held = Instant::now()
+        .checked_sub(daemon::DIAL)
+        .ok_or_else(protocol)?;
+    for _ in 0..GREETING {
+        let dial = listener.accept().await.ok_or_else(protocol)?;
+        let mut dials = waiting.dials.lock().map_err(channel_error)?;
+        dials.push_back((held, dial));
+    }
+    let local = async {
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        let session = timeout(HELLO / 2, incoming(&waiting, &record))
+            .await
+            .map_err(channel_error)?;
+        assert!(session.conn.remote_id() == service.id());
+        Ok::<_, kleya_core::Error>(())
+    };
+    tokio::select! {
+        biased;
+        result=local=>result,
+        result=greets(&service,address.clone(),&record)=>result,
         result=park(&listener,&waiting)=>result,
     }
 }

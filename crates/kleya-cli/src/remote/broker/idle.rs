@@ -14,7 +14,7 @@
 //! The split roles derive every key from a shared `KLEYA_IDLE_SEED`. Start the
 //! boxes first and give both roles the same box count and duration.
 use super::*;
-use crate::remote::{daemon, digest, storage::MachineStore};
+use crate::remote::{digest, storage::MachineStore};
 use iroh::{address_lookup::MemoryLookup, endpoint::presets, EndpointAddr, SecretKey};
 use kleya_core::remote::Enrollment;
 use std::collections::BTreeMap;
