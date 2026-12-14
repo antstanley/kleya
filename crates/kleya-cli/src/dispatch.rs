@@ -42,6 +42,21 @@ fn select_profile<'a>(
     Ok(Some(selected))
 }
 
+async fn aws_compute(
+    region: &str,
+    explicit: Option<&str>,
+    file: &str,
+) -> kleya_core::Result<kleya_aws::ec2::AwsEc2> {
+    let aws = std::env::var("AWS_PROFILE").ok();
+    let profile = select_profile(explicit, aws.as_deref(), file)?;
+    let cfg = kleya_aws::client::load_config(region, None, profile).await;
+    Ok(kleya_aws::ec2::AwsEc2 {
+        ec2: Arc::new(aws_sdk_ec2::Client::new(&cfg)),
+        ssm: Arc::new(aws_sdk_ssm::Client::new(&cfg)),
+        region: region.to_owned(),
+    })
+}
+
 pub async fn run(cli: Cli, cancel: tokio_util::sync::CancellationToken) -> kleya_core::Result<()> {
     let config = Arc::new(config_loader::load(cli.config.as_deref())?);
     let effective_provider = resolve_provider(cli.provider.as_deref(), config.provider)?;
@@ -59,20 +74,7 @@ pub async fn run(cli: Cli, cancel: tokio_util::sync::CancellationToken) -> kleya
     // `#[deny(non_exhaustive_omitted_patterns)]` for a true compile error.
     let compute: Arc<dyn CloudCompute> = match effective_provider {
         kleya_core::parsed_config::Provider::Aws => {
-            let aws = std::env::var("AWS_PROFILE").ok();
-            let profile = select_profile(
-                cli.profile.as_deref(),
-                aws.as_deref(),
-                &config.default_profile,
-            )?;
-            let cfg = kleya_aws::client::load_config(&region, None, profile).await;
-            let ec2 = aws_sdk_ec2::Client::new(&cfg);
-            let ssm = aws_sdk_ssm::Client::new(&cfg);
-            Arc::new(kleya_aws::ec2::AwsEc2 {
-                ec2: Arc::new(ec2),
-                ssm: Arc::new(ssm),
-                region: region.clone(),
-            })
+            Arc::new(aws_compute(&region, cli.profile.as_deref(), &config.default_profile).await?)
         }
         _ => unreachable!(
             "Provider::{effective_provider:?} variant is not wired in dispatch::run; \
@@ -488,7 +490,76 @@ mod tests {
 #[cfg(test)]
 mod profiles {
     use super::select_profile;
-    use aws_sdk_ec2::config::ProvideCredentials as _;
+    use aws_sdk_ec2::config::{
+        interceptors::BeforeTransmitInterceptorContextRef, ConfigBag, Intercept, RuntimeComponents,
+    };
+    use clap::Parser as _;
+    use std::sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc,
+    };
+
+    #[derive(Clone, Debug)]
+    struct CheckSigner {
+        expected: &'static str,
+        signed: Arc<AtomicBool>,
+    }
+
+    impl Intercept for CheckSigner {
+        fn name(&self) -> &'static str {
+            "CheckSigner"
+        }
+
+        fn read_before_transmit(
+            &self,
+            context: &BeforeTransmitInterceptorContextRef<'_>,
+            _: &RuntimeComponents,
+            _: &mut ConfigBag,
+        ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+            let auth = context.request().headers().get("authorization").unwrap();
+            assert!(auth.contains(&format!("Credential={}/", self.expected)));
+            self.signed.store(true, Ordering::Relaxed);
+            Err("offline test stopped before transmission".into())
+        }
+    }
+
+    async fn check_clients(explicit: Option<&str>, file: &str, expected: &'static str) {
+        let mut args = vec!["kleya", "list"];
+        if let Some(flag) = explicit {
+            args.extend(["--profile", flag]);
+        }
+        let cli = super::Cli::try_parse_from(args).unwrap();
+        let compute = super::aws_compute("eu-west-1", cli.profile.as_deref(), file)
+            .await
+            .unwrap();
+        assert_eq!(compute.ec2.config().region(), compute.ssm.config().region());
+        let check = CheckSigner {
+            expected,
+            signed: Arc::default(),
+        };
+        assert!(compute
+            .ec2
+            .describe_instances()
+            .customize()
+            .interceptor(check.clone())
+            .send()
+            .await
+            .is_err());
+        assert_eq!(
+            check.signed.swap(false, Ordering::Relaxed),
+            expected != "missing"
+        );
+        assert!(compute
+            .ssm
+            .get_parameter()
+            .name("test")
+            .customize()
+            .interceptor(check.clone())
+            .send()
+            .await
+            .is_err());
+        assert_eq!(check.signed.load(Ordering::Relaxed), expected != "missing");
+    }
 
     #[test]
     fn precedence() {
@@ -517,45 +588,19 @@ mod profiles {
     #[tokio::test]
     async fn offline_clients() {
         if std::env::var_os("KLEYA_PROFILE_TEST_CHILD").is_some() {
-            let aws = std::env::var("AWS_PROFILE").ok();
-            for (explicit, file, expected) in [
-                (
-                    None,
-                    "default",
-                    if aws.as_deref() == Some("env") {
-                        "env"
-                    } else {
-                        "default"
-                    },
-                ),
-                (
-                    None,
-                    "named",
-                    if aws.as_deref() == Some("env") {
-                        "env"
-                    } else {
-                        "named"
-                    },
-                ),
-                (Some("default"), "named", "default"),
-                (Some("named"), "default", "named"),
-                (Some("missing"), "named", "missing"),
-            ] {
-                let profile = select_profile(explicit, aws.as_deref(), file).unwrap();
-                let cfg = kleya_aws::client::load_config("eu-west-1", None, profile).await;
-                let ec2 = aws_sdk_ec2::Client::new(&cfg);
-                let ssm = aws_sdk_ssm::Client::new(&cfg);
-                assert_eq!(ec2.config().region(), ssm.config().region());
-                let result = cfg
-                    .credentials_provider()
-                    .unwrap()
-                    .provide_credentials()
-                    .await;
-                if expected == "missing" {
-                    assert!(result.is_err());
-                } else {
-                    assert!(result.is_ok_and(|c| c.access_key_id() == expected));
+            if std::env::var_os("KLEYA_PROFILE").is_some() {
+                check_clients(None, "default", "named").await;
+                check_clients(Some("default"), "named", "default").await;
+            } else {
+                let env = (std::env::var("AWS_PROFILE").as_deref() == Ok("env")).then_some("env");
+                let absent = super::config_loader::load(None).unwrap();
+                check_clients(None, &absent.default_profile, env.unwrap_or("default")).await;
+                for file in ["default", "named"] {
+                    check_clients(None, file, env.unwrap_or(file)).await;
                 }
+                check_clients(Some("default"), "named", "default").await;
+                check_clients(Some("named"), "default", "named").await;
+                check_clients(Some("missing"), "named", "missing").await;
             }
             return;
         }
@@ -570,7 +615,13 @@ mod profiles {
                 .concat(),
         )
         .unwrap();
-        for aws in [None, Some(""), Some("  "), Some("env")] {
+        for (aws, kleya) in [
+            (None, None),
+            (Some(""), None),
+            (Some("  "), None),
+            (Some("env"), None),
+            (Some("env"), Some("named")),
+        ] {
             let mut child = std::process::Command::new(std::env::current_exe().unwrap());
             child
                 .env_clear()
@@ -582,6 +633,9 @@ mod profiles {
             child.env("SSL_CERT_FILE", "/etc/ssl/cert.pem");
             if let Some(value) = aws {
                 child.env("AWS_PROFILE", value);
+            }
+            if let Some(value) = kleya {
+                child.env("KLEYA_PROFILE", value);
             }
             assert!(child
                 .args(["--exact", "dispatch::profiles::offline_clients"])
