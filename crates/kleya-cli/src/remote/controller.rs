@@ -5,7 +5,9 @@ use super::{
     pairing::Admission,
     process,
     storage::JobInput,
-    terminal, trust,
+    terminal,
+    timing::{self, Flag, Mark, Stamp},
+    trust,
     wire::{self, protocol, ClientControl, Control, Frame, Payload, Request},
 };
 use iroh::{endpoint::Connection, Endpoint};
@@ -19,7 +21,10 @@ use std::{
     io::{self, Write},
     time::Duration,
 };
-use tokio::time::{timeout, timeout_at, Instant};
+use tokio::{
+    sync::Notify,
+    time::{timeout, timeout_at, Instant},
+};
 use tokio_util::sync::CancellationToken;
 
 pub enum Action {
@@ -95,21 +100,23 @@ impl<W: Write> Write for Label<W> {
 // ordering. Each payload has its own flow-controlled stream on both transports.
 enum Link<'a> {
     Direct(&'a Connection),
-    Local(&'a std::path::Path),
+    /// The daemon's socket directory, and whether input opens before the
+    /// program is known to have started.
+    Local(&'a std::path::Path, bool),
 }
 
 impl Link<'_> {
     async fn reader(&self, role: u8) -> Result<Box<dyn tokio::io::AsyncRead + Unpin>> {
         match self {
             Self::Direct(c) => Ok(Box::new(wire::reader(c, role).await?)),
-            Self::Local(path) => Ok(Box::new(super::broker::stream(path, role).await?)),
+            Self::Local(path, _) => Ok(Box::new(super::broker::stream(path, role).await?)),
         }
     }
 
     async fn writer(&self, role: u8) -> Result<Box<dyn tokio::io::AsyncWrite + Unpin>> {
         match self {
             Self::Direct(c) => Ok(Box::new(wire::writer(c, role).await?)),
-            Self::Local(path) => Ok(Box::new(super::broker::stream(path, role).await?)),
+            Self::Local(path, _) => Ok(Box::new(super::broker::stream(path, role).await?)),
         }
     }
 
@@ -120,6 +127,25 @@ impl Link<'_> {
         tx.shutdown().await?;
         Ok(())
     }
+
+    // A session that ends with its invocation cannot hand a stream to a later
+    // command, so only the daemon path pays the wait.
+    fn defers(&self) -> bool {
+        matches!(self, Self::Local(_, false))
+    }
+}
+
+/// What a foreground command has put on the transport so far.
+#[derive(Default)]
+struct Opening {
+    /// Signalled when the service opens OUTPUT, which follows a successful spawn.
+    started: Notify,
+    /// The service opened OUTPUT.
+    seen: Cell<bool>,
+    /// OUTPUT was requested from the transport.
+    asked: Cell<bool>,
+    /// INPUT was requested from the transport.
+    input: Cell<bool>,
 }
 
 async fn step(conn: &Link<'_>, ch: &mut ClientControl, n: u16) -> Result<()> {
@@ -172,11 +198,20 @@ async fn forward_input(
     conn: &Link<'_>,
     tx: &mut (impl tokio::io::AsyncWrite + Unpin),
     pty: bool,
+    opening: &Opening,
 ) -> Result<()> {
     let mut changes =
         tokio::signal::unix::signal(tokio::signal::unix::SignalKind::window_change())?;
     let feed = async {
-        let stream = conn.writer(wire::INPUT).await?;
+        // The service accepts INPUT only after it has spawned the program and
+        // opened OUTPUT. Opening it later leaves nothing behind when the spawn
+        // fails, at the cost of one round trip before input flows.
+        if conn.defers() {
+            opening.started.notified().await;
+        }
+        timing::flag(Flag::InputFirst, !opening.asked.get());
+        opening.input.set(true);
+        let stream = Stamp(conn.writer(wire::INPUT).await?, Mark::Stdin);
         // A child may stop reading early. Its output and status are still authoritative.
         let _ = process::source(io::stdin(), stream).await;
         std::future::pending::<Result<()>>().await
@@ -192,33 +227,53 @@ async fn forward_input(
     tokio::select! {r=feed=>r,r=resize=>r}
 }
 
-async fn foreground(conn: &Link<'_>, ch: &mut ClientControl, pty: bool) -> Result<i32> {
+async fn foreground(
+    conn: &Link<'_>,
+    ch: &mut ClientControl,
+    pty: bool,
+    clean: &Cell<bool>,
+) -> Result<i32> {
     let _raw = if pty {
         Some(terminal::RawTerminal::enter()?)
     } else {
         None
     };
+    let opening = Opening::default();
     let output = async {
+        opening.asked.set(true);
         let out = conn.reader(wire::OUTPUT).await?;
+        opening.seen.set(true);
+        timing::mark(Mark::Started);
+        opening.started.notify_one();
+        let stdout = Stamp(io::stdout(), Mark::Output);
         if pty {
-            process::sink(out, io::stdout()).await?;
+            process::sink(out, stdout).await?;
         } else {
             let err = conn.reader(wire::STDERR).await?;
-            tokio::try_join!(
-                process::sink(out, io::stdout()),
-                process::sink(err, io::stderr())
-            )?;
+            tokio::try_join!(process::sink(out, stdout), process::sink(err, io::stderr()))?;
         }
         Ok(())
     };
     let status = async {
-        match response(wire::receive(&mut ch.rx).await?)? {
-            Frame::Finished(code) => Ok(code),
+        let frame = wire::receive(&mut ch.rx).await?;
+        // A refusal with no stream opened in either direction leaves the
+        // transport as the next command expects to find it.
+        if matches!(frame, Frame::Invalid(_) | Frame::Failed(_))
+            && !opening.input.get()
+            && !opening.seen.get()
+        {
+            clean.set(true);
+        }
+        match response(frame)? {
+            Frame::Finished(code) => {
+                timing::mark(Mark::Exit);
+                Ok(code)
+            }
             _ => Err(protocol()),
         }
     };
     tokio::select! {
-    result=forward_input(conn,&mut ch.tx,pty)=>{result?;Err(protocol())}
+    result=forward_input(conn,&mut ch.tx,pty,&opening)=>{result?;Err(protocol())}
     result=async{tokio::try_join!(output,status)}=>Ok(result?.1),
     }
 }
@@ -264,13 +319,13 @@ impl Action {
         })
     }
 
-    async fn finish(self, c: &Link<'_>, ch: &mut ClientControl) -> Result<i32> {
+    async fn finish(self, c: &Link<'_>, ch: &mut ClientControl, clean: &Cell<bool>) -> Result<i32> {
         match self {
             Self::Enroll => return Err(protocol()),
             Self::Apply(input) => return job(c, ch, input).await,
             Self::Configure(input) => c.upload(wire::MACHINE, &input).await?,
-            Self::Shell => return foreground(c, ch, true).await,
-            Self::Exec(_, pty) => return foreground(c, ch, pty).await,
+            Self::Shell => return Box::pin(foreground(c, ch, true, clean)).await,
+            Self::Exec(_, pty) => return Box::pin(foreground(c, ch, pty, clean)).await,
             Self::Terminal(_) => {
                 let Frame::Created(reference) = response(ch.receive().await?)? else {
                     return Err(protocol());
@@ -332,6 +387,16 @@ impl Drop for Unconfirmed<'_> {
     }
 }
 
+// A courtesy: a command that stops the service or the box must still return
+// its own status. Through the daemon this is also the request to park.
+async fn close(ch: &mut ClientControl) {
+    let close = async {
+        ch.send(&Frame::Close).await?;
+        ch.receive().await
+    };
+    let _ = timeout(Duration::from_secs(5), close).await;
+}
+
 async fn operations(
     c: &Link<'_>,
     ch: &mut ClientControl,
@@ -353,6 +418,7 @@ async fn operations(
         })
         .await
         .map_err(|_| expired(true))??;
+        timing::mark(Mark::Ready);
     }
     let mut code = 0;
     for action in actions {
@@ -367,12 +433,14 @@ async fn operations(
             request,
         })
         .await?;
+        timing::mark(Mark::Dispatched);
+        let clean = Cell::new(false);
         let mut pending = Unconfirmed {
             confirmed: false,
             id: &id,
             instance: &a.record.instance,
         };
-        let future = action.finish(c, ch);
+        let future = action.finish(c, ch, &clean);
         let result = if revoke {
             timeout_at(deadline, future)
                 .await
@@ -386,6 +454,11 @@ async fn operations(
         pending.confirmed = result.is_ok()
             || (!disconnected && !matches!(c, Link::Direct(conn) if conn.close_reason().is_some()));
         drop(pending);
+        // The program never started and no stream was opened, so the daemon
+        // can keep this session for the next command.
+        if result.is_err() && clean.get() && c.defers() {
+            close(ch).await;
+        }
         code = result?;
         if revoke {
             a.record.revoke(a.path)?;
@@ -395,15 +468,9 @@ async fn operations(
             break;
         }
     }
-    // Every requested operation has reported its result. The closing
-    // handshake is a courtesy: a command that stops the service or the box
-    // must still return its own status.
+    // Every requested operation has reported its result.
     settled.set(Some(code));
-    let close = async {
-        ch.send(&Frame::Close).await?;
-        ch.receive().await
-    };
-    let _ = timeout(Duration::from_secs(5), close).await;
+    close(ch).await;
     Ok(code)
 }
 
@@ -446,12 +513,15 @@ pub(super) async fn local(
         || actions
             .iter()
             .any(|op| !matches!(op, Action::Revoke | Action::Enroll));
+    // Measurement only: restore the order in which input opened with the request.
+    let eager = std::env::var_os("KLEYA_EAGER_INPUT").is_some_and(|v| v == "1");
     let run = async {
         let mut ch = timeout_at(deadline, super::broker::acquire(root, a))
             .await
             .map_err(|_| expired(work))??;
+        timing::mark(Mark::Acquired);
         operations(
-            &Link::Local(root),
+            &Link::Local(root, eager),
             &mut ch,
             a,
             actions,
@@ -461,11 +531,13 @@ pub(super) async fn local(
         )
         .await
     };
-    tokio::select! {
+    let result = tokio::select! {
         biased;
         ()=cancel.cancelled()=>Err(Error::Cancelled{instance}),
         result=run=>result,
-    }
+    };
+    timing::report(eager);
+    result
 }
 
 #[cfg(test)]

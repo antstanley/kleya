@@ -35,6 +35,7 @@ async fn run(cli: clap_args::Cli) -> ExitCode {
         matches!(cli.log_format, clap_args::LogFormat::Json),
     );
     let cancel = CancellationToken::new();
+    kleya_cli::remote::timing::start();
     let cancel_for_signal = cancel.clone();
     tokio::spawn(async move {
         if let Ok(()) = tokio::signal::ctrl_c().await {

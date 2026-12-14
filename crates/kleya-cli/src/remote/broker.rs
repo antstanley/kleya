@@ -286,6 +286,7 @@ pub(super) async fn acquire(root: &Path, a: &mut Admission<'_>) -> Result<Client
         .await?;
     socket.write_all(&bytes).await?;
     let cached = socket.read_u8().await.map_err(|_| unavailable())?;
+    super::timing::flag(super::timing::Flag::Warm, cached == 1);
     let mut key = [0; 32];
     socket.read_exact(&mut key).await?;
     let peer = EndpointId::from_bytes(&key).map_err(channel_error)?;
@@ -532,10 +533,12 @@ async fn data(socket: &Socket, conn: &Connection) -> Result<()> {
             return Err(protocol());
         }
         let role = stream.read_u8().await?;
-        stream.write_u8(role).await?;
         match role {
             role @ (wire::OUTPUT | wire::STDERR) => {
                 let mut rx = wire::reader(conn, role).await?;
+                // The echo tells the client that the service opened this
+                // stream, which it does only once the program has started.
+                stream.write_u8(role).await?;
                 tasks.spawn(async move {
                     tokio::io::copy(&mut rx, &mut stream).await?;
                     stream.shutdown().await?;
@@ -543,6 +546,7 @@ async fn data(socket: &Socket, conn: &Connection) -> Result<()> {
                 });
             }
             role @ (wire::INPUT | wire::MACHINE | wire::JOB | wire::SCRIPT) => {
+                stream.write_u8(role).await?;
                 let mut tx = wire::writer(conn, role).await?;
                 tasks.spawn(async move {
                     let copy = async {

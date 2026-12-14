@@ -143,6 +143,10 @@ pub async fn pipes(
     let stdout = child.stdout.take().ok_or_else(protocol)?;
     let stderr = child.stderr.take().ok_or_else(protocol)?;
     let stdin = child.stdin.take();
+    // Opening OUTPUT tells the controller that the program started. Nothing
+    // above this line may open a stream, and nothing between here and the
+    // INPUT accept may fail while the connection lives: a controller that
+    // sees a failure before OUTPUT keeps the session for its next command.
     let out = wire::writer(c, wire::OUTPUT).await?;
     let err = wire::writer(c, wire::STDERR).await?;
     // Consume this command's stream even when a fast child exits before reading.
@@ -304,6 +308,7 @@ pub async fn pty(
     });
     let reader = master.try_clone_reader().map_err(channel_error)?;
     let writer = master.take_writer().map_err(channel_error)?;
+    // The same start signal and ordering as pipe mode.
     let mut output = wire::writer(c, wire::OUTPUT).await?;
     let input = wire::reader(c, wire::INPUT).await?;
     let run = async {

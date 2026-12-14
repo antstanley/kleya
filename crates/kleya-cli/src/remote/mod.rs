@@ -22,5 +22,6 @@ pub mod pairing;
 pub mod process;
 pub mod registry;
 pub mod terminal;
+pub mod timing;
 pub mod trust;
 pub mod wire;

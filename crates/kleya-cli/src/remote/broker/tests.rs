@@ -577,3 +577,282 @@ fn socket_paths_respect_the_platform_limit() {
     assert!(!reachable(&root(longest + 1)));
     assert!(reachable(Path::new("/home/user/.config/kleya/remote")));
 }
+
+struct Bench {
+    home: tempfile::TempDir,
+    root: PathBuf,
+    remote: PathBuf,
+    path: PathBuf,
+    record: Binding,
+    listener: Endpoint,
+    service: Endpoint,
+    address: EndpointAddr,
+}
+
+async fn bench() -> Result<Bench> {
+    let home = tempfile::tempdir_in("/tmp")?;
+    let root = home.path().join("local");
+    storage::private_dir(&root)?;
+    let remote = home.path().join("remote");
+    storage::private_dir(&remote)?;
+    let (listener, service, address) = endpoints().await?;
+    let record = binding(listener.id());
+    let dir = root.join("aws/012345678901/eu-west-1");
+    storage::private_dir(&dir)?;
+    let path = dir.join("i-12345678.json");
+    record.save(&path)?;
+    Ok(Bench {
+        home,
+        root,
+        remote,
+        path,
+        record,
+        listener,
+        service,
+        address,
+    })
+}
+
+async fn ask(root: &Path, op: u8) -> Result<u8> {
+    let mut socket = connect(root).await?.ok_or_else(protocol)?;
+    request(&mut socket, op).await?;
+    Ok(socket.read_u8().await?)
+}
+
+fn exec(argv: &[&str]) -> Action {
+    Action::Exec(argv.iter().map(|&arg| arg.to_owned()).collect(), false)
+}
+
+fn not_found(result: &Result<i32>) -> bool {
+    matches!(result, Err(e) if e.to_string().contains("program not found"))
+}
+
+#[tokio::test]
+async fn failed_start_parks_and_the_next_command_reuses_the_session() -> Result<()> {
+    let Bench {
+        home,
+        root,
+        remote,
+        path,
+        mut record,
+        listener,
+        service,
+        address,
+    } = bench().await?;
+    let store = MachineStore {
+        home: home.path(),
+        state: &remote,
+    };
+    let mut copy = record.clone();
+    let done = std::cell::Cell::new(false);
+    // The service dials once. A dropped session would leave every later
+    // command waiting for a dial that never comes.
+    let peer = async {
+        let c = service
+            .connect(address, wire::ALPN)
+            .await
+            .map_err(channel_error)?;
+        let state = remote.join("binding.json");
+        let mut ch = pairing::service(&c, service.id(), &mut copy, &state, None).await?;
+        let result = tokio::select! {
+            result=daemon::session(&c,&mut ch,&mut copy,&state,&store,async ||true)=>result,
+            result=wire::heartbeat(&c,false)=>result,
+        };
+        if done.get() {
+            std::future::pending::<()>().await;
+        }
+        result.and_then(|()| Err(protocol()))
+    };
+    let local = async {
+        while !root.join(SOCKET).exists() {
+            tokio::task::yield_now().await;
+        }
+        let fp = digest(service.id().as_bytes());
+        let mut a = Admission {
+            record: &mut record,
+            path: &path,
+            fingerprint: Some(&fp),
+            provider: None,
+        };
+        command(&root, &mut a, Action::Enroll).await?;
+        a.fingerprint = None;
+        command(
+            &root,
+            &mut a,
+            Action::Configure(br#"{"version":1}"#.to_vec()),
+        )
+        .await?;
+        for _ in 0..2 {
+            let missing = command(&root, &mut a, exec(&["/nonexistent/kleya-test"])).await;
+            assert!(not_found(&missing), "{missing:?}");
+            assert_eq!(ask(&root, STATUS).await?, 1);
+            assert_eq!(
+                command(&root, &mut a, exec(&["/bin/sh", "-c", "exit 7"])).await?,
+                7
+            );
+        }
+        let missing = command(&root, &mut a, exec(&["/nonexistent/kleya-test"])).await;
+        assert!(not_found(&missing), "{missing:?}");
+        // A stream left over from the refused command would be taken for this
+        // command's input and corrupt or truncate it.
+        binary(&root, &mut a).await?;
+        assert_eq!(ask(&root, STATUS).await?, 1);
+        done.set(true);
+        assert_eq!(ask(&root, STOP).await?, 0);
+        Ok::<_, kleya_core::Error>(())
+    };
+    Box::pin(timeout(Duration::from_secs(30), async {
+        tokio::select! {
+            result=async{tokio::try_join!(serve(&root, &listener), local)}=>result.map(|_|()),
+            result=peer=>result,
+        }
+    }))
+    .await
+    .map_err(channel_error)?
+}
+
+#[tokio::test]
+async fn failed_start_against_a_service_without_park_falls_back_to_a_new_dial() -> Result<()> {
+    let Bench {
+        home: _home,
+        root,
+        remote,
+        path,
+        mut record,
+        listener,
+        service,
+        address,
+    } = bench().await?;
+    let mut copy = record.clone();
+    // An older service: no start acknowledgement beyond its output stream,
+    // input accepted only after output opened, and Park ends the session.
+    let peer = async {
+        let state = remote.join("binding.json");
+        for round in 0..2 {
+            let c = service
+                .connect(address.clone(), wire::ALPN)
+                .await
+                .map_err(channel_error)?;
+            let mut ch = pairing::service(&c, service.id(), &mut copy, &state, None).await?;
+            let script = async {
+                assert!(matches!(ch.receive().await?, Frame::Check));
+                ch.send(&Frame::Ready(true)).await?;
+                assert!(matches!(ch.receive().await?, Frame::Start { .. }));
+                if round == 0 {
+                    ch.send(&Frame::Failed("program not found".into())).await?;
+                } else {
+                    let mut out = wire::writer(&c, wire::OUTPUT).await?;
+                    let mut err = wire::writer(&c, wire::STDERR).await?;
+                    let _input = wire::reader(&c, wire::INPUT).await?;
+                    out.finish().map_err(channel_error)?;
+                    err.finish().map_err(channel_error)?;
+                    ch.send(&Frame::Finished(0)).await?;
+                }
+                assert!(matches!(ch.receive().await?, Frame::Park));
+                Ok::<_, kleya_core::Error>(())
+            };
+            tokio::select! {
+                result=script=>result?,
+                _=wire::heartbeat(&c,false)=>return Err(protocol()),
+            }
+            c.close(0u32.into(), b"unknown frame");
+        }
+        Ok::<_, kleya_core::Error>(())
+    };
+    let local = async {
+        while !root.join(SOCKET).exists() {
+            tokio::task::yield_now().await;
+        }
+        let fp = digest(service.id().as_bytes());
+        let mut a = Admission {
+            record: &mut record,
+            path: &path,
+            fingerprint: Some(&fp),
+            provider: None,
+        };
+        // The refusal is still reported, promptly, and nothing is kept.
+        let refused = command(&root, &mut a, exec(&["/bin/true"])).await;
+        assert!(not_found(&refused), "{refused:?}");
+        assert_eq!(ask(&root, STATUS).await?, 0);
+        a.fingerprint = None;
+        assert_eq!(command(&root, &mut a, exec(&["/bin/true"])).await?, 0);
+        assert_eq!(ask(&root, STATUS).await?, 0);
+        assert_eq!(ask(&root, STOP).await?, 0);
+        Ok::<_, kleya_core::Error>(())
+    };
+    timeout(Duration::from_secs(30), async {
+        tokio::try_join!(serve(&root, &listener), peer, local)
+    })
+    .await
+    .map_err(channel_error)??;
+    Ok(())
+}
+
+/// Stands in for the CLI front end on a host without provider credentials,
+/// so `scripts/measure-input-order.sh` can time a real daemon against a real
+/// service. One process is one invocation. `KLEYA_WAN` selects `controller`
+/// (create and print the controller identity), `enroll`, `configure` or `exec`.
+#[tokio::test]
+#[ignore = "needs a running daemon and a real service, see scripts/measure-input-order.sh"]
+async fn wan() -> Result<()> {
+    crate::remote::timing::start();
+    let var = |name: &str| std::env::var(name).map_err(|_| protocol());
+    let root = Registry::root()?;
+    let role = var("KLEYA_WAN")?;
+    if role == "controller" {
+        storage::private_dir(&root)?;
+        println!("{}", trust::identity(&root, true)?.public());
+        return Ok(());
+    }
+    let registry = Registry::at(
+        root.clone(),
+        var("KLEYA_WAN_ACCOUNT")?,
+        var("KLEYA_WAN_REGION")?,
+    )?;
+    let path = registry.path(&InstanceId::new(&var("KLEYA_WAN_INSTANCE")?)?);
+    let mut record = if let Some(found) = Binding::load(&path)? {
+        found
+    } else {
+        storage::private_dir(path.parent().ok_or_else(protocol)?)?;
+        let new = Binding {
+            controller: trust::identity(&root, false)?.public(),
+            provider: "aws".into(),
+            account: var("KLEYA_WAN_ACCOUNT")?,
+            region: var("KLEYA_WAN_REGION")?,
+            instance: var("KLEYA_WAN_INSTANCE")?,
+            nonce: var("KLEYA_WAN_NONCE")?,
+            state: State::Pending,
+            enrollment: Enrollment::Fingerprint,
+            service: None,
+            delivery_key: None,
+        };
+        new.save(&path)?;
+        new
+    };
+    let fingerprint = std::env::var("KLEYA_WAN_FINGERPRINT").ok();
+    let mut a = Admission {
+        record: &mut record,
+        path: &path,
+        fingerprint: fingerprint.as_deref(),
+        provider: None,
+    };
+    let action = match role.as_str() {
+        "enroll" => Action::Enroll,
+        "configure" => Action::Configure(br#"{"version":1}"#.to_vec()),
+        _ => Action::Exec(
+            serde_json::from_str(&var("KLEYA_WAN_ARGV")?).map_err(|_| protocol())?,
+            false,
+        ),
+    };
+    let deadline = Instant::now() + Duration::from_mins(1);
+    let code = controller::local(
+        &root,
+        &mut a,
+        vec![action],
+        deadline,
+        &CancellationToken::new(),
+    )
+    .await?;
+    assert_eq!(code, 0);
+    Ok(())
+}
