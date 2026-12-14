@@ -6,16 +6,16 @@ pub struct Cli {
     #[command(subcommand)]
     pub command: Cmd,
     /// Load this file instead of searching for configuration
-    #[arg(long, global = true, env = "KLEYA_CONFIG")]
+    #[arg(long, global = true, hide_env_values = true, env = "KLEYA_CONFIG")]
     pub config: Option<String>,
     /// Select an AWS profile ahead of `KLEYA_PROFILE`, `AWS_PROFILE` and file defaults. Does not verify identity.
-    #[arg(long, global = true, env = "KLEYA_PROFILE")]
+    #[arg(long, global = true, hide_env_values = true, env = "KLEYA_PROFILE")]
     pub profile: Option<String>,
     /// Override the configured AWS region
-    #[arg(long, global = true, env = "KLEYA_REGION")]
+    #[arg(long, global = true, hide_env_values = true, env = "KLEYA_REGION")]
     pub region: Option<String>,
     /// Select the compute provider (aws only)
-    #[arg(long, global = true, env = "KLEYA_PROVIDER")]
+    #[arg(long, global = true, hide_env_values = true, env = "KLEYA_PROVIDER")]
     pub provider: Option<String>,
     /// Increase diagnostics (-v debug, -vv trace)
     #[arg(short = 'v', long = "verbose", action = clap::ArgAction::Count, global = true)]
@@ -25,6 +25,7 @@ pub struct Cli {
         long,
         global = true,
         value_enum,
+        hide_env_values = true,
         env = "KLEYA_LOG_FORMAT",
         default_value_t = LogFormat::Text
     )]
@@ -143,7 +144,7 @@ pub struct LaunchArgs {
     /// Override the template instance type for this launch
     #[arg(long)]
     pub instance_type: Option<String>,
-    /// Override the template market
+    /// Request Spot capacity. Selecting on-demand leaves the template market unchanged
     #[arg(long, value_enum)]
     pub market: Option<Market>,
     /// Attach via SSH after TCP readiness and, by default, cloud-init completion

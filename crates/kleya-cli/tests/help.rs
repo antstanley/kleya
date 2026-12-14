@@ -10,6 +10,7 @@ fn check(cmd: &clap::Command, path: &mut Vec<String>) {
     }
     let out = Command::new(env!("CARGO_BIN_EXE_kleya"))
         .env_clear()
+        .env("KLEYA_CONFIG", "/private/config-from-env.toml")
         .args(["--config", "/missing-kleya-config.toml"])
         .args(&*path)
         .arg("--help")
@@ -19,6 +20,8 @@ fn check(cmd: &clap::Command, path: &mut Vec<String>) {
         out.status.success() && out.stderr.is_empty() && !out.stdout.is_empty(),
         "{path:?}"
     );
+    let help = String::from_utf8(out.stdout).unwrap();
+    assert!(help.contains("KLEYA_CONFIG") && !help.contains("/private/config-from-env.toml"));
     for child in cmd.get_subcommands().filter(|c| c.get_name() != "help") {
         path.push(child.get_name().into());
         check(child, path);
@@ -52,6 +55,22 @@ fn complete_tree_before_setup() {
     assert_eq!(output.status.code(), Some(2));
 }
 
+fn check_width(cmd: &mut clap::Command, width: usize) {
+    let page = cmd.render_long_help().to_string();
+    assert!(
+        page.lines().all(|line| line.chars().count() <= width),
+        "{} exceeds {width}",
+        cmd.get_name()
+    );
+    if cmd.get_name() == "launch" {
+        let words = page.split_whitespace().collect::<Vec<_>>().join(" ");
+        assert!(words.contains("on-demand leaves the template market unchanged"));
+    }
+    for child in cmd.get_subcommands_mut().filter(|c| c.get_name() != "help") {
+        check_width(child, width);
+    }
+}
+
 #[test]
 fn plain_widths() {
     for width in [60, 120] {
@@ -59,17 +78,6 @@ fn plain_widths() {
             .term_width(width)
             .color(clap::ColorChoice::Never);
         root.build();
-        for name in ["launch", "terminate", "connect", "template"] {
-            let page = root
-                .find_subcommand_mut(name)
-                .unwrap()
-                .render_long_help()
-                .to_string();
-            println!("{page}");
-            assert!(
-                page.lines().all(|line| line.chars().count() <= width),
-                "{name} exceeds {width}"
-            );
-        }
+        check_width(&mut root, width);
     }
 }
