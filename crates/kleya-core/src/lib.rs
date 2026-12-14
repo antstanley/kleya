@@ -13,6 +13,7 @@ pub mod bootstrap;
 pub mod commands;
 pub mod config;
 pub mod error;
+pub mod forward;
 pub mod json_envelope;
 pub mod limits;
 pub mod model;

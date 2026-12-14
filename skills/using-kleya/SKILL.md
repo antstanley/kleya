@@ -44,7 +44,7 @@ When launching without `--connect`, kleya prints an ssh command. Hand that to th
 ### Connect
 
 ```
-kleya connect <name> [--print] [--no-tmux] [--tmux-session <s>] [--instance-id i-...]
+kleya connect <name> [-L 8080:localhost:80] [-R 9000:localhost:9000] [--forward-path local:remote] [--print] [--no-tmux] [--tmux-session <s>] [--instance-id i-...]
 ```
 
 The handle is the **name** (the tag), not the AWS instance id. If two instances share a name kleya exits with code 4 (`Handle ambiguous`) — resolve with `--instance-id i-...`. `--print` prints the ssh argv without executing, useful when the user wants to script around it or wire it into another tool. `--no-tmux` skips the `tmux new-session -A` wrapper if the user prefers a raw shell.
@@ -291,7 +291,7 @@ kleya launch [--template <n>] [--name <n>] [--instance-type <t>]
              [--market spot|on-demand] [--connect]
              [--wait-bootstrap|--no-wait-bootstrap] [--dry-run]
 kleya list   [--json]
-kleya connect <name> [--print] [--no-tmux] [--tmux-session <s>] [--instance-id i-...]
+kleya connect <name> [-L 8080:localhost:80] [-R 9000:localhost:9000] [--forward-path local:remote] [--print] [--no-tmux] [--tmux-session <s>] [--instance-id i-...]
 kleya terminate <name> [--yes]
 
 kleya template create --name <n> [--ami <id>] [--instance-type <t>]

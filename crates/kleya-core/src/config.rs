@@ -108,6 +108,8 @@ pub struct SshCfg {
     pub term: String,
     #[serde(default)]
     pub extra_args: Vec<String>,
+    #[serde(default)]
+    pub forward: crate::forward::SshForwardCfg,
 }
 fn default_ssh_user() -> String {
     "ec2-user".into()
@@ -126,6 +128,7 @@ impl Default for SshCfg {
             tmux_session: default_session(),
             term: default_term(),
             extra_args: vec![],
+            forward: crate::forward::SshForwardCfg::default(),
         }
     }
 }

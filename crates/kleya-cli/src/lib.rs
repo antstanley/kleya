@@ -7,6 +7,7 @@
     clippy::module_name_repetitions
 )]
 
+pub mod attachment;
 pub mod clap_args;
 pub mod config_loader;
 pub mod dispatch;

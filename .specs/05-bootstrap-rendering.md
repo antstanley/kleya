@@ -62,6 +62,8 @@ The default constructor `BootstrapVars::default_with(GHOSTTY_TERMINFO)` sets:
 
 ## Template body
 
+The embedded bootstrap installs rsync. Existing boxes and operator-supplied scripts receive no retroactive installation. A transfer requires working rsync on both ends. Pure network forwarding does not require rsync.
+
 The [embedded template](../crates/kleya-bootstrap-assets/assets/setup_devbox.sh.j2) installs the shell, GitHub CLI, tmux, Rust, Node, jj, Python, uv and Claude Code. Remote installation uses network downloads.
 
 1. `{% if install_ghostty_terminfo %} … {% endif %}` and `{% if install_dev_tools %} … {% endif %}` blocks wrap the terminfo install and the dev-tool installs respectively, so either block can be disabled without recompiling.

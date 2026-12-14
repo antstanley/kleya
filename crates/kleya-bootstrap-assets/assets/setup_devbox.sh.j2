@@ -2,7 +2,7 @@
 set -euxo pipefail
 
 sudo dnf update -y
-sudo dnf install -y git zsh util-linux-user
+sudo dnf install -y git zsh util-linux-user rsync
 
 # zsh + oh-my-zsh
 sudo chsh -s "$(which zsh)" "$(whoami)"

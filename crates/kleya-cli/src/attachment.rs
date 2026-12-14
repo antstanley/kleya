@@ -1,0 +1,221 @@
+//! Options shared by interactive launch and connect.
+use clap::{Args, FromArgMatches};
+use kleya_core::{
+    commands::connect::ConnectPlan,
+    forward::{Direction, PathForward, PortForward},
+    Error, ParsedConfig, Result,
+};
+use std::{os::unix::process::CommandExt as _, path::Path, process::Command, sync::Arc};
+
+#[derive(Args)]
+struct Options {
+    /// Forward a local listener to a remote endpoint ([bind:]port:host:port or absolute sockets). Repeatable
+    #[arg(short = 'L', value_name = "LISTEN:DEST")]
+    local: Vec<String>,
+    /// Forward a remote listener to a local endpoint. Repeatable
+    #[arg(short = 'R', value_name = "LISTEN:DEST")]
+    remote: Vec<String>,
+    /// Copy directory contents once via rsync before attachment. Repeatable
+    #[arg(long, value_name = "LOCAL:REMOTE")]
+    forward_path: Vec<String>,
+}
+
+#[derive(Debug, Default)]
+pub struct Attachment {
+    forwards: Vec<(Direction, String)>,
+    paths: Vec<String>,
+}
+impl Args for Attachment {
+    fn augment_args(cmd: clap::Command) -> clap::Command {
+        Options::augment_args(cmd)
+    }
+    fn augment_args_for_update(cmd: clap::Command) -> clap::Command {
+        Options::augment_args_for_update(cmd)
+    }
+}
+impl FromArgMatches for Attachment {
+    fn from_arg_matches(m: &clap::ArgMatches) -> std::result::Result<Self, clap::Error> {
+        let opts = Options::from_arg_matches(m)?;
+        // Preserve interleaved -L and -R occurrences.
+        let mut ordered = vec![];
+        for (key, direction, items) in [
+            ("local", Direction::Local, opts.local),
+            ("remote", Direction::Remote, opts.remote),
+        ] {
+            for (index, value) in m.indices_of(key).into_iter().flatten().zip(items) {
+                ordered.push((index, (direction, value)));
+            }
+        }
+        ordered.sort_by_key(|(i, _)| *i);
+        Ok(Self {
+            forwards: ordered.into_iter().map(|(_, v)| v).collect(),
+            paths: opts.forward_path,
+        })
+    }
+    fn update_from_arg_matches(
+        &mut self,
+        m: &clap::ArgMatches,
+    ) -> std::result::Result<(), clap::Error> {
+        *self = Self::from_arg_matches(m)?;
+        Ok(())
+    }
+}
+
+impl Attachment {
+    pub(crate) fn apply(&self, config: &mut Arc<ParsedConfig>, attach: bool) -> Result<()> {
+        if !attach {
+            if self.forwards.is_empty() && self.paths.is_empty() {
+                return Ok(());
+            }
+            return Err(Error::ConfigInvalid {
+                reason: "forwarding requires --connect without --dry-run".into(),
+            });
+        }
+        let ssh = &mut Arc::make_mut(config).ssh;
+        for (d, raw) in &self.forwards {
+            ssh.forward.port.push(PortForward::parse(*d, raw)?);
+        }
+        for raw in &self.paths {
+            ssh.forward.path.push(PathForward::parse(raw)?);
+        }
+        ssh.forward.arguments(&ssh.extra_args)?;
+        Ok(())
+    }
+}
+
+pub(crate) fn preview(plan: &ConnectPlan) {
+    for path in &plan.paths {
+        eprintln!("rsync-push {:?} -> {:?}", path.local, path.remote);
+    }
+    println!("{}", plan.command.shell_quote());
+}
+
+pub(crate) async fn attach(plan: &ConnectPlan) -> Result<()> {
+    sync(plan, Path::new("rsync")).await?;
+    Err(Error::Io(
+        Command::new(&plan.command.program)
+            .args(&plan.command.args)
+            .exec(),
+    ))
+}
+
+async fn sync(plan: &ConnectPlan, rsync: &Path) -> Result<()> {
+    if plan.paths.is_empty() {
+        return Ok(());
+    }
+    // rsync parses -e itself. Inside single quotes a doubled quote is literal.
+    let key = plan
+        .key_path
+        .to_str()
+        .ok_or_else(|| Error::ConfigInvalid {
+            reason: "invalid key path for rsync".into(),
+        })?
+        .replace('\'', "''");
+    let ssh=format!("ssh -i '{key}' -o StrictHostKeyChecking=accept-new -o ConnectTimeout=10 -o ClearAllForwardings=yes -o ForwardAgent=no");
+    let failed = |i: usize, why: &str| {
+        Error::Io(std::io::Error::other(format!(
+            "rsync-push entry {}: {why}",
+            i + 1
+        )))
+    };
+    let mut sources = vec![];
+    for (i, path) in plan.paths.iter().enumerate() {
+        let local = shellexpand::tilde(&path.local);
+        let dir = std::path::absolute(local.as_ref()).map_err(|_| failed(i, "invalid source"))?;
+        if !dir.is_dir() {
+            return Err(failed(i, "source directory unavailable"));
+        }
+        sources.push(dir);
+    }
+    for (i, (path, dir)) in plan.paths.iter().zip(sources).enumerate() {
+        let remote = path.destination();
+        let status = tokio::process::Command::new(rsync)
+            .args(["-a", "-s", "-e", &ssh, "--"])
+            .arg(dir.join(""))
+            .arg(format!("{}:{remote}/", plan.target))
+            .kill_on_drop(true)
+            .status()
+            .await
+            .map_err(|_| failed(i, "cannot start rsync"))?;
+        if !status.success() {
+            return Err(failed(i, "transfer failed"));
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::clap_args::{Cli, Cmd};
+    use clap::Parser as _;
+    use kleya_core::{commands::connect::SshCommand, model::instance::InstanceId};
+    use std::{fs, os::unix::fs::PermissionsExt as _};
+
+    #[test]
+    fn merge_and_gate() {
+        let mut config = Arc::new(kleya_core::Config::default().parse().unwrap());
+        Arc::make_mut(&mut config)
+            .ssh
+            .forward
+            .port
+            .push(PortForward::parse(Direction::Local, "2:h:3").unwrap());
+        let Cmd::Launch(a) =
+            Cli::parse_from(["kleya", "launch", "-R1:h:1", "-L3:h:2", "-R4:h:3"]).command
+        else {
+            unreachable!()
+        };
+        assert!(a.attachment.apply(&mut config, false).is_err());
+        a.attachment.apply(&mut config, true).unwrap();
+        let args = config.ssh.forward.arguments(&[]).unwrap();
+        assert_eq!(
+            &args[args.len() - 8..],
+            [
+                "-L",
+                "127.0.0.1:2:h:3",
+                "-R",
+                "127.0.0.1:1:h:1",
+                "-L",
+                "127.0.0.1:3:h:2",
+                "-R",
+                "127.0.0.1:4:h:3"
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn ordered_transfers_stop_on_failure() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("a b");
+        fs::create_dir(&dir).unwrap();
+        let rsync = tmp.path().join("rsync");
+        let log = tmp.path().join("log");
+        let mut plan = ConnectPlan {
+            command: SshCommand {
+                program: "ssh".into(),
+                args: vec![],
+            },
+            paths: ["~/first copy", "/second", "/third"]
+                .map(|r| PathForward::parse(&format!("{}:{r}", dir.display())).unwrap())
+                .into(),
+            target: "user@host".into(),
+            endpoint: "host".into(),
+            instance_id: InstanceId::new("i-deadbeef").unwrap(),
+            key_path: "/a b".into(),
+        };
+        assert!(sync(&plan, &rsync).await.is_err());
+        fs::write(&rsync,"#!/bin/sh\nprintf '<%s>\\n' \"$@\" >> \"${0%/*}/log\"\n[ \"$7\" != user@host:/second/ ]\n").unwrap();
+        fs::set_permissions(&rsync, fs::Permissions::from_mode(0o700)).unwrap();
+        let failure = sync(&plan, &rsync).await.unwrap_err();
+        assert!(failure.to_string().contains("entry 2"));
+        let args = fs::read_to_string(&log).unwrap();
+        assert!(
+            args.contains("a b/>")
+                && args.contains("<user@host:first copy/>")
+                && args.contains("ssh -i '/a b'")
+        );
+        assert!(!args.contains("third"));
+        plan.paths.truncate(1);
+        sync(&plan, &rsync).await.unwrap();
+    }
+}

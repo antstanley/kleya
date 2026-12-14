@@ -36,6 +36,8 @@ If no file matches and no `--config` is supplied, `Config::default()` is used di
 
 ## Canonical schema
 
+SshCfg accepts `[ssh.forward]` as SshForwardCfg with ordered port and path arrays. Each PortForward requires direction (local or remote), listen and connect. Each PathForward requires local and remote directory names. Its only mode is rsync-push. Each block rejects unknown fields. These are global SSH options.
+
 TOML is the canonical form (`kleya config show` always emits TOML). YAML / JSON / JSONC deserialise into the same `Config` struct via serde â€” the per-format step is purely syntactic.
 
 ```toml
@@ -59,6 +61,10 @@ tmux         = true
 tmux_session = "kleya"
 term         = "xterm-256color"  # TERM sent to the remote pty; "" sends local $TERM
 extra_args   = []                # appended verbatim to the ssh argv
+
+[ssh.forward]
+port = []
+path = []
 
 [keys]
 dir              = "~/.config/kleya/keys"
@@ -84,6 +90,8 @@ Every struct in `kleya_core::config` declares `#[serde(deny_unknown_fields)]` â€
 ---
 
 ## Built-in defaults
+
+Both arrays default to empty. A path entry defaults to rsync-push. A TCP listener without a bind address resolves to 127.0.0.1 before argument assembly.
 
 Serde fills omitted top-level fields from defaults. Individual template entries require a name. Each tag requires a key and value.
 

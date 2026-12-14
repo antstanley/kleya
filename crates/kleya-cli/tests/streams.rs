@@ -95,6 +95,28 @@ fn capture(args: &[&str], seed: bool, format: &str, filter: &str) -> Output {
     out
 }
 fn verify() {
+    let preview = Command::new(std::env::current_exe().unwrap())
+        .env_clear()
+        .env("KLEYA_TEST_SEED", "true")
+        .env("RUST_LOG", "off")
+        .env("PATH", "/no-tools")
+        .args([
+            "connect",
+            "kleya-test-0000",
+            "--print",
+            "-L80:h:443",
+            "--forward-path",
+            "missing dir:~/remote dir",
+        ])
+        .output()
+        .unwrap();
+    assert!(preview.status.success());
+    let command = String::from_utf8(preview.stdout).unwrap();
+    assert_eq!(command.lines().count(), 1);
+    assert!(command.contains("-L 127.0.0.1:80:h:443 -t"));
+    assert!(String::from_utf8(preview.stderr)
+        .unwrap()
+        .contains("rsync-push \"missing dir\" -> \"~/remote dir\""));
     for format in ["text", "json"] {
         for filter in ["trace", "off"] {
             for seed in [true, false] {

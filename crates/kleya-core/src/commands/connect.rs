@@ -54,6 +54,8 @@ impl SshCommand {
 
 pub struct ConnectPlan {
     pub command: SshCommand,
+    pub paths: Vec<crate::forward::PathForward>,
+    pub target: String,
     pub instance_id: InstanceId,
     pub endpoint: String,
     pub key_path: PathBuf,
@@ -77,15 +79,20 @@ impl ConnectService {
                 return Err(Error::InvalidTmuxSession { name: s.clone() });
             }
         }
+        let ssh = &self.config.ssh;
+        let forwards = ssh.forward.arguments(&ssh.extra_args)?;
         let inst = self.resolve(opts).await?;
         let key_name = self.resolve_key(&inst)?;
         let key_path = self.key_store.private_path(&key_name)?;
         let endpoint = inst.public_dns.clone().ok_or_else(|| Error::NoPublicDns {
             instance: inst.id.clone(),
         })?;
-        let command = self.build_command(&endpoint, &key_path, opts);
+        let target = format!("{}@{endpoint}", ssh.user);
+        let command = self.build_command(&target, &key_path, opts, forwards);
         Ok(ConnectPlan {
             command,
+            paths: ssh.forward.path.clone(),
+            target,
             instance_id: inst.id,
             endpoint,
             key_path,
@@ -147,9 +154,10 @@ impl ConnectService {
 
     fn build_command(
         &self,
-        endpoint: &str,
+        target: &str,
         key_path: &std::path::Path,
         opts: &ConnectOpts,
+        forwards: Vec<String>,
     ) -> SshCommand {
         let mut args: Vec<String> = vec![
             "-i".into(),
@@ -171,8 +179,9 @@ impl ConnectService {
         for a in &self.config.ssh.extra_args {
             args.push(a.clone());
         }
+        args.extend(forwards);
         args.push("-t".into());
-        args.push(format!("{}@{endpoint}", self.config.ssh.user));
+        args.push(target.into());
         if !opts.no_tmux && self.config.ssh.tmux {
             let session = opts
                 .tmux_session

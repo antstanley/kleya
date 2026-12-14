@@ -39,6 +39,8 @@ Termination help distinguishes a managed name lookup from direct ID termination 
 
 ### `kleya launch`
 
+Launch accepts forwarding flags only with `--connect` and without dry-run. Reject other explicit combinations before provisioning. Configured forwards apply only to attachment. Print remains specific to connect.
+
 Launches a spot (default) instance from a template.
 
 ```
@@ -77,6 +79,9 @@ kleya list [--json]
 Lists instances tagged `kleya:managed=true` in the active region. Tab-separated columns by default: `id`, `name`, `state`, `public_dns`. `--json` emits a versioned object as described below.
 
 ### `kleya connect`
+
+Repeatable `-L` and `-R` accept TCP and Unix-socket endpoints in the forms below. Repeatable `--forward-path <local:remote>` requests a one-shot directory sync. The two paths must be nonempty and contain no additional colon. Use configuration for paths containing colons.
+With `--print`, stdout remains one quoted SSH command including normalized forwards. A separate stderr preview lists sync sources and destinations in execution order. No probe, binding, transfer or attachment occurs.
 
 ```
 kleya connect <name> [--print] [--no-tmux] [--tmux-session <s>] [--instance-id i-...]

@@ -517,7 +517,8 @@
         "tmux",
         "tmux_session",
         "term",
-        "extra_args"
+        "extra_args",
+        "forward"
       ],
       "properties": {
         "user": {
@@ -539,6 +540,9 @@
           "items": {
             "type": "string"
           }
+        },
+        "forward": {
+          "$ref": "#/$defs/SshForwardCfg"
         }
       }
     },
@@ -1135,6 +1139,78 @@
               }
             }
           ]
+        }
+      }
+    },
+    "SshForwardCfg": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "port",
+        "path"
+      ],
+      "properties": {
+        "port": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/PortForward"
+          },
+          "default": []
+        },
+        "path": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/PathForward"
+          },
+          "default": []
+        }
+      }
+    },
+    "PortForward": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "direction",
+        "listen",
+        "connect"
+      ],
+      "properties": {
+        "direction": {
+          "enum": [
+            "local",
+            "remote"
+          ]
+        },
+        "listen": {
+          "type": "string",
+          "minLength": 1
+        },
+        "connect": {
+          "type": "string",
+          "minLength": 1
+        }
+      }
+    },
+    "PathForward": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "local",
+        "remote",
+        "mode"
+      ],
+      "properties": {
+        "local": {
+          "type": "string",
+          "minLength": 1
+        },
+        "remote": {
+          "type": "string",
+          "minLength": 1
+        },
+        "mode": {
+          "const": "rsync-push",
+          "default": "rsync-push"
         }
       }
     }

@@ -36,3 +36,27 @@ fn jsonc_with_comments_parses() {
     let c: Config = serde_json::from_value(v).expect("config");
     assert_eq!(c.default_region, "us-east-1");
 }
+
+#[test]
+fn strict_forwarding() {
+    let defaults = toml::from_str::<Config>("").unwrap();
+    assert_eq!(
+        defaults.ssh.forward,
+        toml::from_str::<Config>("[ssh.forward]")
+            .unwrap()
+            .ssh
+            .forward
+    );
+    let cfg: Config = toml::from_str("[[ssh.forward.path]]\nlocal='a:b'\nremote='~/a:b'").unwrap();
+    assert_eq!(
+        cfg.ssh.forward.path[0].mode,
+        kleya_core::forward::Mode::RsyncPush
+    );
+    for bad in [
+        "[ssh.forward]\nunknown=true",
+        "[[ssh.forward.path]]\nlocal='x'\nremote='y'\nmode='pull'",
+        "[[ssh.forward.port]]\ndirection='out'\nlisten='1'\nconnect='h:2'",
+    ] {
+        assert!(toml::from_str::<Config>(bad).is_err());
+    }
+}

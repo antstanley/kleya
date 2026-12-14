@@ -133,6 +133,23 @@ kleya connect <name> [--print] [--no-tmux] [--tmux-session <s>] [--instance-id <
 | `--tmux-session <s>` | Override the configured tmux session name |
 | `--instance-id <id>` | Resolve by the provider's native instance id instead of name. AWS adapter accepts `i-…`. Key resolution still applies. |
 
+#### Forwards and directory copies
+
+```sh
+kleya connect box -L 8080:localhost:80 -R /tmp/remote.sock:/tmp/local.sock --print
+kleya launch --connect --forward-path './my project:~/project'
+```
+
+Repeat options as needed. Use bracketed IPv6 and ports 1–65535. Bare listeners bind to 127.0.0.1. Specify a bind address explicitly for wider access. Forwards end with SSH. Use `--print` on connect to inspect the SSH command on stdout and copy order on stderr without transferring anything. Explicit launch options require attachment and exclude dry-run.
+
+```toml
+[ssh.forward]
+port = [{ direction = "local", listen = "8080", connect = "[::1]:80" }]
+path = [{ local = "~/work:src", remote = "~/work", mode = "rsync-push" }]
+```
+
+Configured entries run first. Use config for directory names with colons. Avoid duplicate listeners or destinations and raw forwarding flags in extra_args. Each copy needs rsync with protected argument support on both hosts. The embedded bootstrap installs rsync on new boxes. Copies merge directory contents without deleting unrelated files. Failure stops attachment and later copies. Earlier changes remain.
+
 ### `kleya terminate`
 
 ```

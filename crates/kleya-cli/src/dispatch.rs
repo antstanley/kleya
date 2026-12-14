@@ -1,5 +1,3 @@
-use std::os::unix::process::CommandExt as _;
-use std::process::Command;
 use std::sync::Arc;
 
 use kleya_core::commands::{
@@ -100,12 +98,17 @@ pub(crate) fn resolve_provider(
 #[allow(clippy::too_many_lines, clippy::too_many_arguments)]
 pub async fn run_with(
     cli: Cli,
-    config: Arc<ParsedConfig>,
+    mut config: Arc<ParsedConfig>,
     region: String,
     compute: Arc<dyn CloudCompute>,
     key_store: Arc<dyn KeyStore>,
     cancel: tokio_util::sync::CancellationToken,
 ) -> kleya_core::Result<()> {
+    match &cli.command {
+        Cmd::Launch(a) => a.attachment.apply(&mut config, a.connect && !a.dry_run)?,
+        Cmd::Connect(a) => a.attachment.apply(&mut config, true)?,
+        _ => {}
+    }
     match cli.command {
         Cmd::Template { action } => match action {
             TemplateCmd::Create(args) => {
@@ -257,10 +260,7 @@ pub async fn run_with(
                                 tmux_session: None,
                             })
                             .await?;
-                        let err = Command::new(&plan.command.program)
-                            .args(&plan.command.args)
-                            .exec();
-                        return Err(kleya_core::Error::Io(err));
+                        return crate::attachment::attach(&plan).await;
                     }
                 }
             }
@@ -303,14 +303,11 @@ pub async fn run_with(
                 })
                 .await?;
             if args.print {
-                println!("{}", plan.command.shell_quote());
+                crate::attachment::preview(&plan);
                 return Ok(());
             }
             crate::ssh_probe::probe_ssh_ready(&plan.endpoint, &plan.instance_id, &cancel).await?;
-            let err = Command::new(&plan.command.program)
-                .args(&plan.command.args)
-                .exec();
-            Err(kleya_core::Error::Io(err))
+            crate::attachment::attach(&plan).await
         }
         Cmd::Terminate(args) => {
             if !args.yes && !confirm(&format!("terminate '{}'", args.name))? {
@@ -437,6 +434,7 @@ mod tests {
 
     fn args(connect: bool, wait: bool, no_wait: bool) -> LaunchArgs {
         LaunchArgs {
+            attachment: crate::attachment::Attachment::default(),
             template: None,
             name: None,
             instance_type: None,

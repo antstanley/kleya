@@ -135,6 +135,8 @@ pub struct TemplateListArgs {
 #[derive(Args, Debug)]
 #[allow(clippy::struct_excessive_bools)]
 pub struct LaunchArgs {
+    #[command(flatten)]
+    pub attachment: crate::attachment::Attachment,
     /// Use or create this launch template (default: default)
     #[arg(long)]
     pub template: Option<String>,
@@ -179,6 +181,8 @@ pub struct ListArgs {
 
 #[derive(Args, Debug)]
 pub struct ConnectArgs {
+    #[command(flatten)]
+    pub attachment: crate::attachment::Attachment,
     /// Managed name or instance ID
     pub name: String,
     /// Resolve instance and local key, then print the SSH command without connecting

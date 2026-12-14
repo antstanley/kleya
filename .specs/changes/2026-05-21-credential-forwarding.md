@@ -8,7 +8,7 @@ Revised 2026-12-14. Add explicit credential presets to interactive attachment. N
 
 Operators need to distinguish local provisioning authority from access granted to a remote session.
 A plan must reveal what is requested without accessing credentials or changing the destination.
-The [forwarding proposal](2026-05-21-ssh-port-forwarding.md) shares SshCfg but is independent.
+The [forwarding proposal](merged/2026-05-21-ssh-port-forwarding.md) shares SshCfg but is independent.
 
 ## Affected spec pages
 
