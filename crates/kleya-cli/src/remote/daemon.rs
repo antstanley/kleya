@@ -20,7 +20,7 @@ use tokio_util::sync::CancellationToken;
 
 const STATE: &str = "/var/lib/kleya";
 const HOME: &str = "/home/ec2-user";
-const DIAL: Duration = Duration::from_secs(6);
+pub(super) const DIAL: Duration = Duration::from_secs(6);
 
 pub async fn run(fingerprint: bool, cancel: CancellationToken) -> Result<()> {
     let state = Path::new(STATE);
@@ -109,7 +109,7 @@ fn retry_delay(base: &mut Duration, random: u8) -> Duration {
     wait
 }
 
-async fn serve(
+pub(super) async fn serve(
     endpoint: &Endpoint,
     b: &mut Binding,
     path: &Path,
