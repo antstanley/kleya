@@ -48,7 +48,7 @@ The text list, missing-value marker, connect hint and confirmation wording appea
 Both list commands construct [JsonList](../crates/kleya-core/src/json_envelope.rs).
 The logger uses the formatter's default writer. A missing config file produced an error on stdout
 in the local debug binary. A diagnostic can therefore share a stream with a result.
-Top-level help lists the commands but only completions has a description among the application commands.
+The clap tree provides a short purpose for every command and nested action. Consequential options state their effect before an operator invokes the command.
 The generated help and missing-file check establish text behavior only.
 
 ## Design definition of done
@@ -80,5 +80,4 @@ technology used. Mark each check verified, failed, not tested or not applicable 
 **Open questions**
 
 - How should the logger separate diagnostics from payloads while preserving the dry-run plan?
-- Which help descriptions should fill the gaps in the command tree?
 - Which terminal and screen-reader combinations form the acceptance baseline? Narrow-window and assistive technology checks remain untested.

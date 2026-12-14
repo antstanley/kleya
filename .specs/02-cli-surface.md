@@ -33,6 +33,10 @@ Clap gives flags precedence over environment bindings. See [AWS selection](11-cr
 
 ## Subcommands
 
+Top-level help pairs each verb with a purpose. Template and config help describe every nested action. Command help explains positional targets, accepted choices and the effect of each flag.
+Launch help distinguishes Running, TCP readiness and cloud-init completion. It explains that explicit wait wins, dry-run may consult SSM and regeneration replaces an orphaned cloud key.
+Termination help distinguishes a managed name lookup from direct ID termination without an ownership check. Help for both destructive commands explains the default refusal and `--yes`. List help identifies the versioned JSON envelope. Connect help explains that printing still resolves the instance and key.
+
 ### `kleya launch`
 
 Launches a spot (default) instance from a template.

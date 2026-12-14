@@ -10,6 +10,8 @@ A small Rust CLI that bootstraps short-lived cloud development boxes for agentic
 
 The AWS profile order is `--profile`, `KLEYA_PROFILE`, nonblank `AWS_PROFILE`, then a non-default file profile. With no selection, the SDK resolves its own defaults. The file value `default` leaves SDK behavior intact. A blank selected file value is invalid. If AWS_PROFILE is present but empty or whitespace-only, skip it when considering the file. If that leaves no selection, explicitly pass the named default profile to both SDK loaders. An unset AWS_PROFILE with no selection leaves the SDK override unset. For example, use `kleya --profile sandbox list` or `KLEYA_PROFILE=default kleya list`.
 
+Use `kleya --help` to discover commands and `kleya template update --help` for action-specific guidance. Help works before configuration and AWS setup.
+
 ## Prerequisites
 
 **Always required:**
