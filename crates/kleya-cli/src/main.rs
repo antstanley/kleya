@@ -6,9 +6,30 @@ use tokio_util::sync::CancellationToken;
 
 use kleya_cli::{clap_args, dispatch, exit_code, logging};
 
-#[tokio::main(flavor = "current_thread")]
-async fn main() -> ExitCode {
+fn main() -> ExitCode {
     let cli = clap_args::Cli::parse();
+    if matches!(
+        cli.command,
+        clap_args::Cmd::Daemon {
+            action: clap_args::DaemonCommand::Serve
+        }
+    ) {
+        // Nothing of the daemon's own is open yet, not even the runtime.
+        kleya_cli::remote::broker::close_inherited();
+    }
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build();
+    match runtime {
+        Ok(runtime) => runtime.block_on(run(cli)),
+        Err(e) => {
+            eprintln!("cannot start the async runtime: {e}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+async fn run(cli: clap_args::Cli) -> ExitCode {
     logging::init(
         cli.verbose,
         matches!(cli.log_format, clap_args::LogFormat::Json),

@@ -36,6 +36,7 @@ const IDLE: Duration = Duration::from_mins(15);
 const HELLO: Duration = Duration::from_secs(10);
 const HANDOVER: Duration = Duration::from_secs(5);
 const PROBE: Duration = Duration::from_secs(3);
+const FD_SCAN: i32 = 4096;
 const MAGIC: &[u8] = b"kleya/local/1";
 const USE: u8 = 1;
 const STATUS: u8 = 2;
@@ -113,6 +114,7 @@ async fn start(root: &Path) -> Result<UnixStream> {
         return Ok(s);
     }
     // Do not inherit AWS credentials, launch variables or terminal descriptors.
+    // The daemon closes any other descriptor passed down by this CLI's parent.
     let mut child = Command::new(std::env::current_exe()?)
         .args(["daemon", "serve"])
         .env_clear()
@@ -144,6 +146,23 @@ async fn claim(dir: &Path) -> Result<fs::File> {
             Ok(file) => return Ok(file),
             Err(e) if Instant::now() >= until => return Err(e),
             Err(_) => tokio::time::sleep(Duration::from_millis(25)).await,
+        }
+    }
+}
+
+/// Close every descriptor above standard error that the daemon inherited
+/// through the invoking CLI. Call before this process opens anything of its
+/// own, including the async runtime.
+pub fn close_inherited() {
+    // Collect first. The listing holds a descriptor of its own until it ends.
+    let listed = fs::read_dir("/dev/fd").ok().map(|dir| {
+        dir.filter_map(|entry| entry.ok()?.file_name().to_str()?.parse().ok())
+            .collect::<Vec<i32>>()
+    });
+    for fd in listed.unwrap_or_else(|| (0..FD_SCAN).collect()) {
+        if fd > 2 {
+            // The listing's own number is already closed again.
+            let _ = nix::unistd::close(fd);
         }
     }
 }
