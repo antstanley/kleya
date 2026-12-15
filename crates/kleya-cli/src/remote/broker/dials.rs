@@ -46,7 +46,9 @@ const SITE: u32 = 48;
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub(super) enum Source {
     /// The relay admits a sender only under the identity it proved there.
-    Relay(EndpointId),
+    /// Held as bytes, since keys compare slowly by design and these are
+    /// compared for every dial held.
+    Relay([u8; 32]),
     /// An address the sender has shown it receives at, or its IPv6 site.
     Net(IpAddr),
     Other,
@@ -54,7 +56,7 @@ pub(super) enum Source {
 impl Source {
     pub(super) fn of(addr: &IncomingAddr) -> Self {
         match addr {
-            IncomingAddr::Relay { endpoint_id, .. } => Self::Relay(*endpoint_id),
+            IncomingAddr::Relay { endpoint_id, .. } => Self::Relay(*endpoint_id.as_bytes()),
             IncomingAddr::Ip(addr) => match addr.ip().to_canonical() {
                 IpAddr::V6(ip) => {
                     let site = u128::from(ip) & (u128::MAX << (u128::BITS - SITE));
@@ -256,7 +258,7 @@ impl<T> Places<T> {
         let entries = held.dials.iter().enumerate();
         let ranked = entries.filter_map(|(at, entry)| {
             let wanted = match (&entry.source, want) {
-                (Source::Relay(id), Some(want)) if id != want => return None,
+                (Source::Relay(id), Some(want)) if id != want.as_bytes() => return None,
                 (Source::Relay(_), Some(_)) => true,
                 _ => false,
             };

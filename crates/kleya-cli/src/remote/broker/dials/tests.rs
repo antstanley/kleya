@@ -4,7 +4,7 @@
 //! would be. One from `SLOW` takes longer than the grace to do the same.
 use super::*;
 use iroh::SecretKey;
-use std::{cell::RefCell, collections::HashMap, net::Ipv4Addr};
+use std::{collections::HashMap, net::Ipv4Addr};
 
 const LIVE: u32 = 1_000_000;
 const SLOW: u32 = 2_000_000;
@@ -22,19 +22,16 @@ fn net(host: u8) -> Source {
     Source::Net(IpAddr::V4(Ipv4Addr::new(10, 0, 0, host)))
 }
 
-/// A relayed identity. Deriving one is slow, so each is derived once.
+/// A relayed identity, one for each index.
 fn relay(index: u32) -> Source {
-    thread_local! {
-        static KNOWN: RefCell<HashMap<u32, Source>> = RefCell::new(HashMap::new());
-    }
-    KNOWN.with_borrow_mut(|known| {
-        let derive = || {
-            let mut seed = [7; 32];
-            seed[..4].copy_from_slice(&index.to_be_bytes());
-            Source::Relay(SecretKey::from_bytes(&seed).public())
-        };
-        known.entry(index).or_insert_with(derive).clone()
-    })
+    let mut id = [7; 32];
+    id[..4].copy_from_slice(&index.to_be_bytes());
+    Source::Relay(id)
+}
+
+/// The identity a paired record names. Only this one has to be a real key.
+fn service() -> Source {
+    Source::Relay(*SecretKey::from_bytes(&[7; 32]).public().as_bytes())
 }
 
 /// A direct address never seen before, one for each index.
@@ -63,7 +60,7 @@ impl Sim {
             places: Places::new(now),
             now,
             want: match want {
-                Some(Source::Relay(id)) => Some(*id),
+                Some(Source::Relay(id)) => EndpointId::from_bytes(id).ok(),
                 _ => None,
             },
             began: HashMap::new(),
@@ -238,7 +235,7 @@ fn new_sources_slower_than_places_turn_over_delay_by_the_grace_at_most() {
 
 #[test]
 fn the_relay_named_service_is_greeted_at_once_and_other_identities_never() {
-    let wanted = relay(u32::MAX);
+    let wanted = service();
     for rate in [320, 1000] {
         // Stalled direct dials fill every place first. The relayed flood is
         // from more identities than can be held at once.
