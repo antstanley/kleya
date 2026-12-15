@@ -13,12 +13,31 @@
 //! or `operator` and `boxes` on separate hosts using discovery and relays.
 //! The split roles derive every key from a shared `KLEYA_IDLE_SEED`. Start the
 //! boxes first and give both roles the same box count and duration.
+//!
+//! `KLEYA_IDLE_FLOOD` adds that many dials a second which complete the
+//! handshake and never greet, from `KLEYA_IDLE_SOURCES` endpoints. On loopback
+//! each binds its own address from 127.0.0.2 up. The `attacker` role runs only
+//! the flood. `KLEYA_IDLE_LEASES` sets how many cold leases are timed.
+//! `KLEYA_IDLE_PAIRED=1` leases paired records, which name their service,
+//! where the default is a record still to be enrolled.
 use super::*;
-use crate::remote::{digest, storage::MachineStore};
+use crate::remote::{daemon, digest, storage::MachineStore};
 use iroh::{address_lookup::MemoryLookup, endpoint::presets, EndpointAddr, SecretKey};
 use kleya_core::remote::Enrollment;
-use std::collections::BTreeMap;
+use std::{
+    collections::BTreeMap,
+    net::Ipv4Addr,
+    sync::atomic::{AtomicUsize, Ordering},
+};
 use tokio::task::LocalSet;
+
+/// How the flood's own dials ended, to show what it really delivered.
+static GREETED: AtomicUsize = AtomicUsize::new(0);
+static REFUSED: AtomicUsize = AtomicUsize::new(0);
+static UNANSWERED: AtomicUsize = AtomicUsize::new(0);
+
+/// Dials a second that one flooding endpoint sustains in a debug build.
+const FLOOD_EACH: usize = 25;
 
 /// No queued entry takes this long to appear, so a gap ends the backlog.
 const QUIET: Duration = Duration::from_millis(200);
@@ -30,6 +49,7 @@ enum Role {
     Loopback,
     Operator,
     Boxes,
+    Attacker,
 }
 
 struct Plan {
@@ -37,6 +57,19 @@ struct Plan {
     boxes: usize,
     idle: Duration,
     seed: String,
+    flood: u32,
+    sources: usize,
+    leases: usize,
+    paired: bool,
+}
+
+fn flooded() -> String {
+    format!(
+        "flood dials so far: greeted {}, refused {}, unanswered {}",
+        GREETED.load(Ordering::Relaxed),
+        REFUSED.load(Ordering::Relaxed),
+        UNANSWERED.load(Ordering::Relaxed)
+    )
 }
 
 fn setting(name: &str) -> Option<String> {
@@ -63,6 +96,7 @@ impl Plan {
             None | Some("loopback") => Role::Loopback,
             Some("operator") => Role::Operator,
             Some("boxes") => Role::Boxes,
+            Some("attacker") => Role::Attacker,
             Some(_) => return Err(failure("unknown KLEYA_IDLE_ROLE")),
         };
         let seed = match (role, setting("KLEYA_IDLE_SEED")) {
@@ -75,6 +109,10 @@ impl Plan {
             boxes: usize::try_from(number("KLEYA_IDLE_BOXES", 5)?).map_err(channel_error)?,
             idle: Duration::from_secs(number("KLEYA_IDLE_SECS", 60)?),
             seed,
+            flood: u32::try_from(number("KLEYA_IDLE_FLOOD", 0)?).map_err(channel_error)?,
+            sources: usize::try_from(number("KLEYA_IDLE_SOURCES", 1)?).map_err(channel_error)?,
+            leases: usize::try_from(number("KLEYA_IDLE_LEASES", 2)?).map_err(channel_error)?,
+            paired: number("KLEYA_IDLE_PAIRED", 0)? != 0,
         })
     }
 
@@ -99,9 +137,13 @@ impl Plan {
             region: "eu-west-1".into(),
             instance: format!("i-{index:08x}"),
             nonce: "a".repeat(64),
-            state: State::Pending,
+            state: if self.paired {
+                State::Paired
+            } else {
+                State::Pending
+            },
             enrollment: Enrollment::Fingerprint,
-            service: None,
+            service: self.paired.then_some(self.id(index)?),
             delivery_key: None,
         })
     }
@@ -124,6 +166,16 @@ impl Plan {
     }
 
     async fn dialer(&self, key: SecretKey, listener: Option<&Endpoint>) -> Result<Endpoint> {
+        self.dialer_from(key, listener, None).await
+    }
+
+    /// On loopback `from` is the only address the endpoint sends from.
+    async fn dialer_from(
+        &self,
+        key: SecretKey,
+        listener: Option<&Endpoint>,
+        from: Option<Ipv4Addr>,
+    ) -> Result<Endpoint> {
         let Some(listener) = listener else {
             return wire::endpoint(key, false).await;
         };
@@ -133,12 +185,58 @@ impl Plan {
                 address = address.with_ip_addr(([127, 0, 0, 1], addr.port()).into());
             }
         }
-        Endpoint::builder(presets::Minimal)
+        let mut builder = Endpoint::builder(presets::Minimal)
             .secret_key(key)
-            .address_lookup(MemoryLookup::from_endpoint_info([address]))
-            .bind()
-            .await
-            .map_err(channel_error)
+            .address_lookup(MemoryLookup::from_endpoint_info([address]));
+        if let Some(from) = from {
+            builder = builder
+                .clear_ip_transports()
+                .bind_addr((from, 0))
+                .map_err(channel_error)?;
+        }
+        builder.bind().await.map_err(channel_error)
+    }
+
+    /// Dials that complete the handshake and never greet, at a steady rate.
+    async fn flood(&self, listener: Option<&Endpoint>) -> Result<()> {
+        if self.flood == 0 {
+            return Ok(());
+        }
+        let controller = self.id(0)?;
+        // One endpoint cannot keep up with many dials a second, so each
+        // source address is shared by as many as its rate needs.
+        let each = usize::try_from(self.flood).map_err(channel_error)? / self.sources;
+        let mut endpoints = Vec::new();
+        for index in 0..self.sources * each.div_ceil(FLOOD_EACH) {
+            let source = u8::try_from(index % self.sources + 2).map_err(channel_error)?;
+            let from = Ipv4Addr::new(127, 0, 0, source);
+            let key = SecretKey::generate();
+            endpoints.push(self.dialer_from(key, listener, Some(from)).await?);
+        }
+        let every = Duration::from_secs(1) / self.flood;
+        tokio::task::spawn_local(async move {
+            let mut pace = tokio::time::interval(every);
+            let mut dials = JoinSet::new();
+            for endpoint in endpoints.iter().cycle() {
+                pace.tick().await;
+                let endpoint = endpoint.clone();
+                dials.spawn(async move {
+                    let dial = endpoint.connect(controller, wire::ALPN);
+                    let outcome = match timeout(Duration::from_secs(6), dial).await {
+                        Ok(Ok(conn)) => {
+                            GREETED.fetch_add(1, Ordering::Relaxed);
+                            let _ = timeout(HELLO, conn.closed()).await;
+                            return;
+                        }
+                        Ok(Err(_)) => &REFUSED,
+                        Err(_) => &UNANSWERED,
+                    };
+                    outcome.fetch_add(1, Ordering::Relaxed);
+                });
+                while dials.try_join_next().is_some() {}
+            }
+        });
+        Ok(())
     }
 
     /// Every service runs the production loop until the test ends.
@@ -181,9 +279,18 @@ impl Plan {
     }
 
     async fn remote(&self) -> Result<()> {
-        self.dial(None).await?;
-        self.probe(None).await?;
-        tokio::time::sleep(self.idle + Duration::from_mins(5)).await;
+        let until = Instant::now() + self.idle + Duration::from_mins(5);
+        if self.role == Role::Attacker {
+            self.flood(None).await?;
+            while Instant::now() < until {
+                tokio::time::sleep(Duration::from_secs(10)).await;
+                println!("{}", flooded());
+            }
+        } else {
+            self.dial(None).await?;
+            self.probe(None).await?;
+            tokio::time::sleep_until(until).await;
+        }
         Ok(())
     }
 }
@@ -303,7 +410,7 @@ async fn cold(root: &Path, plan: &Plan, index: usize) -> Result<Duration> {
 async fn idle_dials_backlog() -> Result<()> {
     let plan = Plan::read()?;
     let run = async {
-        if plan.role == Role::Boxes {
+        if matches!(plan.role, Role::Boxes | Role::Attacker) {
             return plan.remote().await;
         }
         let listener = plan.listener().await?;
@@ -340,7 +447,7 @@ async fn idle_dials_backlog() -> Result<()> {
 async fn idle_dials_lease() -> Result<()> {
     let plan = Plan::read()?;
     let run = async {
-        if plan.role == Role::Boxes {
+        if matches!(plan.role, Role::Boxes | Role::Attacker) {
             return plan.remote().await;
         }
         let home = tempfile::tempdir_in("/tmp")?;
@@ -368,6 +475,9 @@ async fn idle_dials_lease() -> Result<()> {
         };
         println!("cold, fresh daemon: {:?}", lease(&root, &mut a).await?);
         a.fingerprint = None;
+        if plan.role == Role::Loopback {
+            plan.flood(Some(&listener)).await?;
+        }
         let empty = resident();
         let mut left = plan.idle;
         while !left.is_zero() {
@@ -377,12 +487,13 @@ async fn idle_dials_lease() -> Result<()> {
             println!("parked: {:?}", lease(&root, &mut a).await?);
         }
         let queued = resident();
-        if plan.boxes > 1 {
-            let deep = cold(&root, &plan, plan.boxes).await?;
-            println!("cold, after {:?} of unanswered dials: {deep:?}", plan.idle);
-        }
-        if plan.boxes > 2 {
-            println!("cold, right after: {:?}", cold(&root, &plan, 2).await?);
+        // Each lease is the first for its box. The last box goes first.
+        for index in (2..=plan.boxes).rev().take(plan.leases) {
+            match cold(&root, &plan, index).await {
+                Ok(took) => println!("cold, box {index}: {took:?}"),
+                Err(e) => println!("cold, box {index}: failed, {e}"),
+            }
+            println!("{}", flooded());
         }
         println!(
             "resident KiB: before {empty:?}, queued {queued:?}, after {:?}",
