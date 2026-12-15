@@ -17,7 +17,12 @@
 //! `KLEYA_IDLE_FLOOD` adds that many dials a second which complete the
 //! handshake and never greet, from `KLEYA_IDLE_SOURCES` endpoints. On loopback
 //! each binds its own address from 127.0.0.2 up. The `attacker` role runs only
-//! the flood. `KLEYA_IDLE_LEASES` sets how many cold leases are timed.
+//! the flood. `KLEYA_IDLE_REFUSED=1` has the flood ask for a protocol the
+//! daemon does not speak, so each of its greetings ends at once.
+//! `KLEYA_IDLE_HUNG=1` adds an endpoint at the services' own address that
+//! dials once a second, completes the handshake and never greets, as a box
+//! whose service has hung. `KLEYA_IDLE_LEASES` sets how many cold leases are
+//! timed.
 //! `KLEYA_IDLE_PAIRED=1` leases paired records, which name their service,
 //! where the default is a record still to be enrolled.
 use super::*;
@@ -38,6 +43,9 @@ static UNANSWERED: AtomicUsize = AtomicUsize::new(0);
 
 /// Dials a second that one flooding endpoint sustains in a debug build.
 const FLOOD_EACH: usize = 25;
+
+/// A protocol the daemon refuses during the handshake.
+const UNSPOKEN: &[u8] = b"kleya/unspoken";
 
 /// No queued entry takes this long to appear, so a gap ends the backlog.
 const QUIET: Duration = Duration::from_millis(200);
@@ -61,6 +69,8 @@ struct Plan {
     sources: usize,
     leases: usize,
     paired: bool,
+    refused: bool,
+    hung: bool,
 }
 
 fn flooded() -> String {
@@ -113,6 +123,8 @@ impl Plan {
             sources: usize::try_from(number("KLEYA_IDLE_SOURCES", 1)?).map_err(channel_error)?,
             leases: usize::try_from(number("KLEYA_IDLE_LEASES", 2)?).map_err(channel_error)?,
             paired: number("KLEYA_IDLE_PAIRED", 0)? != 0,
+            refused: number("KLEYA_IDLE_REFUSED", 0)? != 0,
+            hung: number("KLEYA_IDLE_HUNG", 0)? != 0,
         })
     }
 
@@ -197,7 +209,8 @@ impl Plan {
         builder.bind().await.map_err(channel_error)
     }
 
-    /// Dials that complete the handshake and never greet, at a steady rate.
+    /// Dials that complete the handshake and never greet, or that the daemon
+    /// refuses as soon as it greets them, at a steady rate.
     async fn flood(&self, listener: Option<&Endpoint>) -> Result<()> {
         if self.flood == 0 {
             return Ok(());
@@ -214,6 +227,7 @@ impl Plan {
             endpoints.push(self.dialer_from(key, listener, Some(from)).await?);
         }
         let every = Duration::from_secs(1) / self.flood;
+        let protocol: &[u8] = if self.refused { UNSPOKEN } else { wire::ALPN };
         tokio::task::spawn_local(async move {
             let mut pace = tokio::time::interval(every);
             let mut dials = JoinSet::new();
@@ -221,7 +235,7 @@ impl Plan {
                 pace.tick().await;
                 let endpoint = endpoint.clone();
                 dials.spawn(async move {
-                    let dial = endpoint.connect(controller, wire::ALPN);
+                    let dial = endpoint.connect(controller, protocol);
                     let outcome = match timeout(Duration::from_secs(6), dial).await {
                         Ok(Ok(conn)) => {
                             GREETED.fetch_add(1, Ordering::Relaxed);
@@ -232,6 +246,31 @@ impl Plan {
                         Err(_) => &UNANSWERED,
                     };
                     outcome.fetch_add(1, Ordering::Relaxed);
+                });
+                while dials.try_join_next().is_some() {}
+            }
+        });
+        Ok(())
+    }
+
+    /// A dial a second from the services' own address that never greets.
+    async fn hang(&self, listener: Option<&Endpoint>) -> Result<()> {
+        if !self.hung {
+            return Ok(());
+        }
+        let endpoint = self.dialer(SecretKey::generate(), listener).await?;
+        let controller = self.id(0)?;
+        tokio::task::spawn_local(async move {
+            let mut pace = tokio::time::interval(Duration::from_secs(1));
+            let mut dials = JoinSet::new();
+            loop {
+                pace.tick().await;
+                let endpoint = endpoint.clone();
+                dials.spawn(async move {
+                    let dial = endpoint.connect(controller, wire::ALPN);
+                    if let Ok(Ok(conn)) = timeout(Duration::from_secs(6), dial).await {
+                        let _ = timeout(HELLO, conn.closed()).await;
+                    }
                 });
                 while dials.try_join_next().is_some() {}
             }
@@ -477,6 +516,7 @@ async fn idle_dials_lease() -> Result<()> {
         a.fingerprint = None;
         if plan.role == Role::Loopback {
             plan.flood(Some(&listener)).await?;
+            plan.hang(Some(&listener)).await?;
         }
         let empty = resident();
         let mut left = plan.idle;
