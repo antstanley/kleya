@@ -250,6 +250,29 @@ async fn a_failed_write_is_reported_without_reading_on() -> Result<()> {
     Ok(())
 }
 
+#[tokio::test]
+async fn a_dropped_copy_has_let_go_of_its_file() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let dest = dir.path().join("file");
+    let data = noise(CHUNK * (QUEUE + 2));
+    for _ in 0..20 {
+        let (file, _stage) = partial(&dest)?;
+        let (mut tx, mut rx) = tokio::io::duplex(CHUNK);
+        // Cancelled with chunks still queued for the writer.
+        tokio::select! {
+            biased;
+            _ = receive(&mut rx, file, Context::new(&SHA256), 0) => unreachable!(),
+            result = tx.write_all(&data) => result?,
+        }
+        // The next attempt finds the partial download unlocked and at rest.
+        let (again, _stage) = partial(&dest)?;
+        let size = again.metadata()?.len();
+        std::thread::sleep(Duration::from_millis(5));
+        assert_eq!(again.metadata()?.len(), size);
+    }
+    Ok(())
+}
+
 #[test]
 fn box_paths_follow_the_command_directory_and_home() -> Result<()> {
     let (home, cwd) = (Path::new("/home/dev"), Path::new("/home/dev/work"));

@@ -47,6 +47,45 @@ fn joined<T>(task: std::result::Result<Result<T>, tokio::task::JoinError>) -> Re
     task.map_err(channel_error)?
 }
 
+/// Blocking work on a destination file that has ended by the time the copy
+/// returns, even a copy dropped on cancellation or a lost heartbeat. Left to
+/// finish on its own, it would still be writing the file, and holding the
+/// lock of a partial download, after the copy had reported back.
+struct Worker<T> {
+    task: tokio::task::JoinHandle<()>,
+    done: std::sync::mpsc::Receiver<T>,
+}
+
+/// Work that never ran lets go of its files before it reports that it ended.
+struct Job<F, T> {
+    work: F,
+    done: std::sync::mpsc::SyncSender<T>,
+}
+
+impl<T: Send + 'static> Worker<T> {
+    fn start(work: impl FnOnce() -> T + Send + 'static) -> Self {
+        let (tx, done) = std::sync::mpsc::sync_channel(1);
+        let job = Job { work, done: tx };
+        let task = tokio::task::spawn_blocking(move || {
+            let Job { work, done } = job;
+            let _ = done.send(work());
+        });
+        Self { task, done }
+    }
+
+    async fn join(mut self) -> Result<T> {
+        (&mut self.task).await.map_err(channel_error)?;
+        self.done.try_recv().map_err(channel_error)
+    }
+}
+
+impl<T> Drop for Worker<T> {
+    fn drop(&mut self) {
+        // The result is dropped here, which closes any file it carries.
+        let _ = self.done.recv();
+    }
+}
+
 /// Hash `source` to its end and return the number of bytes read.
 fn absorb(mut source: impl Read, hash: &mut Context) -> io::Result<u64> {
     let mut chunk = vec![0; CHUNK];
@@ -118,7 +157,7 @@ pub async fn receive(
     mut size: u64,
 ) -> Result<(File, Sum)> {
     let (tx, mut rx) = mpsc::channel::<Vec<u8>>(QUEUE);
-    let writer = tokio::task::spawn_blocking(move || {
+    let writer = Worker::start(move || {
         while let Some(chunk) = rx.blocking_recv() {
             file.write_all(&chunk)?;
             hash.update(&chunk);
@@ -126,7 +165,9 @@ pub async fn receive(
         }
         Ok::<_, Error>((file, sum(size, hash)))
     });
-    let read = async {
+    // The reader owns the queue. A dropped copy closes it with the reader,
+    // before it waits for the writer.
+    let read = async move {
         loop {
             let mut chunk = vec![0; CHUNK];
             let filled = fill(stream, &mut chunk).await?;
@@ -138,11 +179,10 @@ pub async fn receive(
         }
     };
     let ended = read.await;
-    drop(tx);
     // Everything that arrived is written before a lost stream is reported.
-    let written = joined(writer.await);
+    let written = writer.join().await;
     ended?;
-    written
+    written?
 }
 
 fn parent(path: &Path) -> &Path {
@@ -410,7 +450,9 @@ impl Download {
         ) {
             return Err(protocol());
         }
-        joined(tokio::task::spawn_blocking(move || landing.commit(&file, mode)).await)?;
+        Worker::start(move || landing.commit(&file, mode))
+            .join()
+            .await??;
         report(&got);
         Ok(0)
     }
@@ -599,7 +641,9 @@ pub(super) async fn store(
     if got != sent {
         return Err(failure(MISMATCH));
     }
-    joined(tokio::task::spawn_blocking(move || landing.commit(&file, mode)).await)?;
+    Worker::start(move || landing.commit(&file, mode))
+        .join()
+        .await??;
     Ok(Frame::Finished(0))
 }
 
