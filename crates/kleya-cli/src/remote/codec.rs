@@ -5,12 +5,17 @@
 //! or a typed line of input from waiting for the next.
 use async_compression::{
     tokio::{bufread::ZstdDecoder, write::ZstdEncoder},
+    zstd::DParameter,
     Level,
 };
 use tokio::io::{AsyncRead, AsyncWrite, BufReader};
 
 /// Compressed bytes read from the transport at a time.
 const BUFFER: usize = 64 * 1024;
+/// A frame names the window its reader must keep in memory, and the decoder
+/// would accept 128 MiB for each stream on the word of the peer. The sender
+/// above uses 512 KiB. Refuse a frame that asks for more than 8 MiB.
+const WINDOW_LOG_MAX: u32 = 23;
 
 /// The sending half. Shutting it down ends the frame and then the stream.
 pub fn writer<'a, W: AsyncWrite + Unpin + 'a>(
@@ -30,7 +35,9 @@ pub fn reader<'a, R: AsyncRead + Unpin + 'a>(
     zstd: bool,
 ) -> Box<dyn AsyncRead + Unpin + 'a> {
     if zstd {
-        Box::new(ZstdDecoder::new(BufReader::with_capacity(BUFFER, stream)))
+        let limit = [DParameter::window_log_max(WINDOW_LOG_MAX)];
+        let stream = BufReader::with_capacity(BUFFER, stream);
+        Box::new(ZstdDecoder::with_params(stream, &limit))
     } else {
         Box::new(stream)
     }
@@ -111,6 +118,63 @@ mod tests {
             rx.read_exact(&mut seen).await?;
             assert_eq!(seen, line);
         }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_frame_that_asks_for_a_large_window_is_refused() -> std::io::Result<()> {
+        use async_compression::zstd::CParameter;
+        // What the sender writes needs no more than the limit allows.
+        let framed = async |window_log: Option<u32>| {
+            let mut wire = Vec::new();
+            let params: Vec<_> = window_log.map(CParameter::window_log).into_iter().collect();
+            let mut tx: Box<dyn AsyncWrite + Unpin + '_> = match window_log {
+                Some(_) => Box::new(ZstdEncoder::with_quality_and_params(
+                    &mut wire,
+                    Level::Fastest,
+                    &params,
+                )),
+                None => writer(&mut wire, true),
+            };
+            tx.write_all(&sample()).await?;
+            tx.shutdown().await?;
+            drop(tx);
+            Ok::<_, std::io::Error>(wire)
+        };
+        let mut seen = Vec::new();
+        for (window_log, accepted) in [
+            (None, true),
+            (Some(WINDOW_LOG_MAX), true),
+            (Some(27), false),
+        ] {
+            let wire = framed(window_log).await?;
+            seen.clear();
+            let read = reader(&wire[..], true).read_to_end(&mut seen).await;
+            assert_eq!(read.is_ok(), accepted);
+            assert_eq!(seen == sample(), accepted);
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_stream_that_ends_after_a_flush_without_its_frame_end_is_an_error(
+    ) -> std::io::Result<()> {
+        // A sender that is dropped, not shut down, after a whole flushed
+        // block leaves a stream that ends cleanly at a block boundary.
+        let mut wire = Vec::new();
+        let mut tx = writer(&mut wire, true);
+        tx.write_all(b"a whole line\n").await?;
+        tx.flush().await?;
+        drop(tx);
+        assert!(wire.len() > 4);
+        let mut seen = Vec::new();
+        let read = reader(&wire[..], true).read_to_end(&mut seen).await;
+        assert_eq!(
+            read.map_err(|e| e.kind()),
+            Err(std::io::ErrorKind::UnexpectedEof)
+        );
+        // The line itself arrived before the error did.
+        assert_eq!(seen, b"a whole line\n");
         Ok(())
     }
 
