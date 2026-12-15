@@ -116,9 +116,9 @@ An existing destination file is never replaced unless you pass `--force`. A dest
 | Destination exists | `destination exists, pass --force to replace it` | 2 |
 | Another copy is using `DEST.kleya-part` | `another copy holds this partial download` | 74 |
 | Connection lost during the copy | `remote channel interrupted` or `lost service heartbeat` | 74 |
-| Box or local daemon older than this command | `File copy needs this Kleya revision or later` | 74 |
+| Session ended before the box answered, for example a box or local daemon older than this command | `the session ended before the box accepted the copy` | 74 |
 
-File copy adds requests to the existing protocol. The other commands keep working between an older and a newer end. A box that predates file copy closes the session when asked for one, and the command says so instead of waiting. Update the box, run `kleya daemon stop` so the next command starts a current local daemon, and retry.
+File copy adds requests to the existing protocol. The other commands keep working between an older and a newer end. A box that predates file copy closes the session when asked for one, and the command reports that the session ended instead of waiting. It cannot tell an older box from a dropped connection, so it names both. If the box or the local daemon is older, update the box, run `kleya daemon stop` so the next command starts a current local daemon, and retry.
 
 ## Optional external terminals
 

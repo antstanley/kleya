@@ -32,9 +32,8 @@ const PART: &str = ".kleya-part";
 const EXISTS: &str = "destination exists, pass --force to replace it";
 const SHARED: &str = "another copy holds this partial download, let it finish and retry";
 const MISMATCH: &str = "copy failed verification, the destination was left unchanged";
-const SKEW: &str = "the session ended before the box accepted the copy. File copy needs this \
-    Kleya revision or later on the box and in the local daemon. Update the box, run kleya \
-    daemon stop and retry";
+const ENDED: &str = "the session ended before the box accepted the copy. If the box or the \
+    local daemon predates file copy, update the box, run kleya daemon stop and retry";
 
 fn sum(size: u64, hash: Context) -> Sum {
     Sum {
@@ -379,10 +378,11 @@ fn check(path: &str) -> Result<()> {
 }
 
 /// The first reply to a copy request. A service or local daemon that predates
-/// file copy cannot read the request and ends the session instead.
+/// file copy cannot read the request and ends the session instead. So does a
+/// lost connection, and the two cannot be told apart from here.
 fn accepted(reply: Result<Frame>) -> Result<Frame> {
     match reply {
-        Err(Error::Io(_)) => Err(failure(SKEW)),
+        Err(Error::Io(_)) => Err(failure(ENDED)),
         other => answer(other?),
     }
 }

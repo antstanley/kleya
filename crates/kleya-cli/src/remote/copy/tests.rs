@@ -574,11 +574,12 @@ async fn a_wrong_sum_never_reaches_the_destination() -> Result<()> {
 }
 
 #[tokio::test]
-async fn an_older_service_is_reported_not_awaited() -> Result<()> {
+async fn a_session_that_ends_on_the_request_is_reported_not_awaited() -> Result<()> {
     let rig = Rig::new().await?;
     let action = plan(":file", &rig.local("file"), false, false)?;
     let peer = async {
-        // A service that cannot read the request ends its session.
+        // A service that cannot read the request ends its session. A dropped
+        // connection looks the same, so the message must not claim either.
         let (c, _ch, _) = rig.asked().await?;
         c.close(0u32.into(), b"finished");
         Ok::<_, Error>(())
@@ -589,7 +590,11 @@ async fn an_older_service_is_reported_not_awaited() -> Result<()> {
     .await
     .map_err(channel_error)?;
     peer?;
-    assert!(message(status).contains("needs this Kleya revision or later"));
+    assert!(matches!(status, Err(Error::Io(_))));
+    let text = message(status);
+    assert!(text.contains("the session ended before the box accepted the copy"));
+    assert!(text.contains("If the box or the local daemon predates file copy"));
+    assert!(!text.contains("needs this Kleya revision"));
     assert_eq!(names(&rig.local), NONE);
     Ok(())
 }

@@ -391,7 +391,7 @@ Example `dev.json`
 >
 > A source that changes while it is read is copied as read. The digest proves that what arrived is what was sent, not that it is a snapshot. A failed read on the box ends the stream normally and the reason follows on the control stream. A failed write on the box drains the stream first for the same reason. A copy from the box changes nothing there, so an interrupted one reports no unknown outcome. An interrupted copy to the box does.
 >
-> The two requests, two frames and two stream roles are additions to protocol `kleya/remote/1`. Earlier operations are unaffected when the two ends differ in revision. A service or local daemon that predates file copy cannot read the request and ends the session. The controller reports that file copy needs a current revision on the box and in the local daemon and exits with Io (74). It never waits for a reply that cannot come.
+> The two requests, two frames and two stream roles are additions to protocol `kleya/remote/1`. Earlier operations are unaffected when the two ends differ in revision. A service or local daemon that predates file copy cannot read the request and ends the session. The controller cannot tell that from a lost connection. It reports that the session ended before the box accepted the copy and that a box or local daemon that predates file copy must be updated, and exits with Io (74). It never waits for a reply that cannot come.
 
 ### `.specs/12-remote-service.md` → Assumptions and open questions (Add)
 
