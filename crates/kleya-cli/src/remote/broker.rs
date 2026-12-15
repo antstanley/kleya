@@ -42,6 +42,8 @@ const IDLE: Duration = Duration::from_mins(15);
 const HELLO: Duration = Duration::from_secs(10);
 const HANDOVER: Duration = Duration::from_secs(5);
 const PROBE: Duration = Duration::from_secs(3);
+// A greeting must be able to outlast its grace, or none would ever give way.
+const _: () = assert!(dials::GRACE.as_secs() < HELLO.as_secs());
 const FD_SCAN: i32 = 4096;
 // A socket address holds the path and its terminating NUL.
 const SUN_PATH: usize = if cfg!(target_os = "linux") { 108 } else { 104 };
