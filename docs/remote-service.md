@@ -4,7 +4,7 @@ Kleya runs as `ec2-user` on Amazon Linux 2023. Each box initiates an outbound ir
 
 ## Local connection daemon
 
-The first command that needs a service connection starts a per-user daemon. Subsequent commands can reuse the authenticated connection without waiting for a new dial. The CLI still checks the AWS account, target, trust record and readiness for each work request. A cold start, a sleeping laptop or a disconnected box can still incur a reconnect delay. The daemon checks that a kept connection still answers before reusing it and otherwise waits for the box to dial again. Update the Linux service as well as the CLI for connection reuse.
+The first command that needs a service connection starts a per-user daemon. Subsequent commands can reuse the authenticated connection without waiting for a new dial. The CLI still checks the AWS account, target, trust record and readiness for each work request. A cold start, a sleeping laptop or a disconnected box can still incur a reconnect delay. The daemon checks that a kept connection still answers before reusing it and otherwise waits for the box to dial again. A command does not wait for that answer: its readiness check and its first operation travel right behind the daemon's probe, which saves one network round trip on every command over a kept connection. If the kept connection has died, the command waits for the box to dial again and offers the same operation there. Update the Linux service as well as the CLI for connection reuse.
 
 Run `kleya daemon status` to see the number of idle connections or whether a command is active. Run `kleya daemon stop` to close idle connections. Stop refuses to interrupt active work. Neither command needs AWS credentials. The daemon holds up to 16 idle connections and exits after 15 minutes without a service request. To run with a temporary endpoint, stop the daemon first and set `KLEYA_NO_DAEMON=1` for that invocation.
 
@@ -13,6 +13,19 @@ Unix socket paths are limited to 103 bytes on macOS and 107 on Linux. When `~/.c
 Auto-start passes only `HOME` from the CLI environment. The daemon closes every other file descriptor it inherited before it opens its own. The daemon uses your controller key and owner-only Unix sockets under `~/.config/kleya/remote`. Enrollment, AWS credentials and terminal handling stay in the foreground CLI. Losing the CLI during attached work closes that session. Kleya never retries an interrupted command automatically.
 
 When the controller is offline, the service waits 1–2 seconds, then 2–3 seconds, then 4–5 seconds between attempts. A successful session resets the delay. Each dial can take up to six seconds. The five-second limit applies to the sleep alone. Idle boxes check discovery more often so a returning controller spends less time waiting for the next dial.
+
+## Protocol versions and transfer speed
+
+This release speaks protocol 2 and still accepts protocol 1. A CLI and a Linux service from different releases work together on protocol 1, as before and without the additions below, so you can update either end first. After updating the CLI, run `kleya daemon stop` once if a command reports that the local daemon is incompatible. The next command starts the new daemon.
+
+With both ends on protocol 2:
+
+- `remote exec` and `remote harness` without `--pty` compress stdin, stdout and stderr with zstd. Each line is sent as soon as it is written, and binary data is unchanged. PTY sessions, shells, job steps and uploaded documents are not compressed. Text that compresses threefold arrives about three times faster on any link slower than about 2 Gbit/s. On a faster link the compressor is the slower part, so set `KLEYA_NO_COMPRESSION=1` there to send program streams as they are.
+- A command on a kept connection needs two network round trips and the box's readiness check before its program's first output arrives, where earlier releases needed three. Between London and Virginia that took 0.30 seconds in place of 0.37.
+
+On either protocol a single stream is no longer held to about 130 Mbit/s on a long path. Between two hosts in London and Virginia with a 74 ms round trip and several gigabits between them, 1 GiB of random bytes from a remote program took 66 seconds with the earlier release and 2.6 seconds with this one, about 400 MiB/s. The same amount of CSV took 3.7 seconds compressed and 2.5 seconds with `KLEYA_NO_COMPRESSION=1`. With the box's sending rate held to 100 Mbit/s, 100 MB of CSV took 9.2 seconds uncompressed and 3.1 seconds compressed. Piping 1 GiB into a remote program ran at about 230 MiB/s for random bytes and 360 MiB/s for CSV. To carry these rates each end may hold more in memory than before: up to 64 MiB per stream waiting for a reader that has stopped reading, and up to 128 MiB per connection waiting to be acknowledged.
+
+Kleya uses a direct path between the controller and the box whenever one can be established and falls back to an iroh relay otherwise. The public relays throttle each endpoint, in these measurements to about 1 Mbit/s, and no setting in Kleya changes that. Over a relay 100 MB of random bytes took 14 minutes with either release, and 100 MB of CSV took 846 seconds before and 264 seconds with compression. To time your own path, see the header of `scripts/wire-bench.py`.
 
 The service manages processes directly. Everything you run shares the development user's files, network, sudo and instance-role access. Use only trusted jobs, tools and configuration. Keep secrets out of documents and command lines.
 
