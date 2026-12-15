@@ -1,7 +1,7 @@
 //! Framed control messages and bounded, role-tagged QUIC payload streams.
 use super::{digest, failure};
 use iroh::{
-    endpoint::{presets, Connection, RecvStream, SendStream},
+    endpoint::{presets, Connection, QuicTransportConfig, RecvStream, SendStream, VarInt},
     Endpoint, SecretKey,
 };
 use kleya_core::{
@@ -33,9 +33,20 @@ pub fn protocol() -> Error {
     failure("invalid remote protocol state")
 }
 
+/// Bytes one stream may have in flight before its reader takes them. The
+/// transport's default of 1.25 MB allows about 16 MiB/s across an ocean.
+const STREAM_WINDOW: u32 = 64 * 1024 * 1024;
+/// Bytes a sender may hold unacknowledged across all streams of a connection.
+const SEND_WINDOW: u64 = 128 * 1024 * 1024;
+
 pub async fn endpoint(key: SecretKey, listen: bool) -> Result<Endpoint> {
     // N0's publisher filters discovery records to relays only.
     let mut builder = Endpoint::builder(presets::N0).secret_key(key);
+    let transport = QuicTransportConfig::builder()
+        .stream_receive_window(VarInt::from_u32(STREAM_WINDOW))
+        .send_window(SEND_WINDOW)
+        .build();
+    builder = builder.transport_config(transport);
     if listen {
         builder = builder.alpns(vec![ALPN.to_vec()]);
     }
