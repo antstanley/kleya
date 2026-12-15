@@ -87,7 +87,7 @@ fn binding(controller: EndpointId) -> Binding {
 
 async fn endpoints() -> Result<(Endpoint, Endpoint, EndpointAddr)> {
     let listener = Endpoint::builder(presets::Minimal)
-        .alpns(vec![wire::ALPN.to_vec(), wire::ALPN_V1.to_vec()])
+        .alpns(vec![wire::ALPN.to_vec()])
         .bind()
         .await
         .map_err(channel_error)?;
@@ -195,13 +195,13 @@ async fn one_dial_many_invocations() -> Result<()> {
     Ok(())
 }
 
-/// Greet as a current service on its named run and pair by hand.
+/// Greet as a service on its named run and pair by hand.
 async fn paired(c: &Connection, record: &Binding, boot: &str) -> Result<Control> {
     let mut ch = Control::open(c).await?;
     ch.send(&Frame::Hello {
         instance: record.instance.clone(),
         nonce: record.nonce.clone(),
-        boot: Some(boot.repeat(64)),
+        boot: boot.repeat(64),
     })
     .await?;
     assert!(matches!(ch.receive().await?, Frame::Commit(_)));
@@ -356,12 +356,6 @@ async fn beside_the_daemon(
     .map_err(channel_error)?
 }
 
-/// Whether the peer sends nothing more for a while.
-async fn quiet(ch: &mut Control) -> bool {
-    let more = timeout(Duration::from_millis(400), ch.rx.read_u8()).await;
-    more.is_err()
-}
-
 /// A command with nothing to start, only a readiness check, has offered
 /// nothing to a parked session that went silent. Its check is asked again
 /// of whatever service dials next, a restarted one included.
@@ -397,78 +391,24 @@ async fn a_check_alone_is_asked_again_of_a_restarted_service() -> Result<()> {
     Box::pin(beside_the_daemon(&root, &listener, work)).await
 }
 
-/// A service of an earlier release does not remember the operations it has
-/// started, so its parked session is sent nothing until it has answered the
-/// probe, and its first start waits for its readiness reply.
+/// A service names its run in its greeting. A greeting that names none the
+/// daemon could compare is refused.
 #[tokio::test]
-async fn an_earlier_service_answers_before_anything_more_is_sent() -> Result<()> {
-    let home = tempfile::tempdir_in("/tmp")?;
-    let (listener, service, address) = endpoints().await?;
-    let (root, mut record, path) = recorded(home.path(), &listener)?;
-    let greeting = record.clone();
-    let machine = br#"{"version":1}"#;
-    let peer = async {
-        let dial = service.connect(address.clone(), wire::ALPN_V1);
-        let c = dial.await.map_err(channel_error)?;
-        let mut ch = Control::open(&c).await?;
-        ch.send(&Frame::Hello {
-            instance: greeting.instance.clone(),
-            nonce: greeting.nonce.clone(),
-            boot: None,
-        })
-        .await?;
-        assert!(matches!(ch.receive().await?, Frame::Commit(_)));
-        ch.send(&Frame::Paired).await?;
-        assert!(matches!(ch.receive().await?, Frame::Park));
-        ch.send(&Frame::Parked).await?;
-        assert!(matches!(ch.receive().await?, Frame::Park));
-        assert!(quiet(&mut ch).await);
-        ch.send(&Frame::Parked).await?;
-        assert!(matches!(ch.receive().await?, Frame::Check));
-        assert!(quiet(&mut ch).await);
-        ch.send(&Frame::Ready(true)).await?;
-        let Frame::Start {
-            request: Request::Configure(payload),
-            ..
-        } = ch.receive().await?
-        else {
-            return Err(protocol());
-        };
-        assert_eq!(payload.receive(&c, wire::MACHINE).await?, machine);
-        ch.send(&Frame::Finished(0)).await?;
-        assert!(matches!(ch.receive().await?, Frame::Park));
-        ch.send(&Frame::Parked).await?;
-        Ok::<_, kleya_core::Error>(())
-    };
-    let local = async {
-        let actions = vec![Action::Configure(machine.to_vec())];
-        let code = invocations(&root, &mut record, &path, service.id(), actions).await?;
-        assert_eq!(code, 0);
-        Ok::<_, kleya_core::Error>(())
-    };
-    let work = async { tokio::try_join!(peer, local).map(|_| ()) };
-    Box::pin(beside_the_daemon(&root, &listener, work)).await
-}
-
-/// A current service names its run in its greeting and an earlier one
-/// cannot. A greeting that does otherwise is refused.
-#[tokio::test]
-async fn a_greeting_names_a_run_on_the_current_protocol_and_only_there() -> Result<()> {
+async fn a_greeting_names_the_run_of_its_service() -> Result<()> {
     let (listener, service, address) = endpoints().await?;
     let record = binding(listener.id());
-    for (current, named) in [(true, true), (false, false), (true, false), (false, true)] {
+    for (boot, named) in [
+        ("1".repeat(64), true),
+        (String::new(), false),
+        ("x".repeat(64), false),
+    ] {
         let peer = async {
-            let c = if current {
-                wire::dial(&service, address.clone()).await?
-            } else {
-                let dial = service.connect(address.clone(), wire::ALPN_V1);
-                dial.await.map_err(channel_error)?
-            };
+            let c = wire::dial(&service, address.clone()).await?;
             let mut ch = Control::open(&c).await?;
             ch.send(&Frame::Hello {
                 instance: record.instance.clone(),
                 nonce: record.nonce.clone(),
-                boot: named.then(|| "1".repeat(64)),
+                boot: boot.clone(),
             })
             .await?;
             c.closed().await;
@@ -482,10 +422,9 @@ async fn a_greeting_names_a_run_on_the_current_protocol_and_only_there() -> Resu
             result=peer=>{result?;return Err(protocol())}
             session=greeted=>session?,
         };
-        assert_eq!(session.is_ok(), current == named);
+        assert_eq!(session.is_ok(), named);
         if let Ok(session) = session {
-            assert_eq!(wire::current(&session.conn), current);
-            assert_eq!(session.boot != [0; 32], named);
+            assert_eq!(session.boot, [0x11; 32]);
         }
     }
     Ok(())
@@ -604,7 +543,7 @@ async fn greets(
     ch.send(&Frame::Hello {
         instance: record.instance.clone(),
         nonce: record.nonce.clone(),
-        boot: Some("0".repeat(64)),
+        boot: "0".repeat(64),
     })
     .await?;
     c.closed().await;
@@ -855,7 +794,7 @@ async fn a_greeting_keeps_its_place_for_its_grace() -> Result<()> {
         ch.send(&Frame::Hello {
             instance: record.instance.clone(),
             nonce: record.nonce.clone(),
-            boot: Some("0".repeat(64)),
+            boot: "0".repeat(64),
         })
         .await?;
         std::future::pending::<Result<()>>().await

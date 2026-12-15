@@ -300,9 +300,7 @@ pub(super) async fn stream(root: &Path, role: u8) -> Result<UnixStream> {
 /// One invocation's use of a session.
 pub(super) struct Lease {
     pub ch: ClientControl,
-    /// Both ends of the session speak the current protocol.
-    pub current: bool,
-    /// Names the run of the service at the other end, zero if it gave none.
+    /// Names the run of the service at the other end.
     pub boot: [u8; 32],
 }
 
@@ -322,7 +320,6 @@ pub(super) async fn acquire(root: &Path, a: &mut Admission<'_>, ahead: bool) -> 
     let cached = socket.read_u8().await.map_err(|_| unavailable())?;
     let mut key = [0; 32];
     socket.read_exact(&mut key).await?;
-    let current = socket.read_u8().await? == 1;
     let mut boot = [0; 32];
     socket.read_exact(&mut boot).await?;
     let peer = EndpointId::from_bytes(&key).map_err(channel_error)?;
@@ -336,7 +333,7 @@ pub(super) async fn acquire(root: &Path, a: &mut Admission<'_>, ahead: bool) -> 
         1 if a.record.state == State::Paired && a.record.service == Some(peer) => (),
         _ => return Err(protocol()),
     }
-    Ok(Lease { ch, current, boot })
+    Ok(Lease { ch, boot })
 }
 
 struct Session {
@@ -394,12 +391,7 @@ async fn hello(incoming: Incoming, b: Binding) -> Result<Session> {
             nonce,
             boot,
         } if instance == b.instance && nonce == b.nonce => {
-            // A current service names its run. An earlier one cannot.
-            let boot = match boot {
-                Some(boot) if wire::current(&conn) => trust::nonce_bytes(&boot)?,
-                None if !wire::current(&conn) => [0; 32],
-                _ => return Err(protocol()),
-            };
+            let boot = trust::nonce_bytes(&boot)?;
             Ok(Session {
                 conn,
                 control,
@@ -664,9 +656,9 @@ async fn lease(
     if let Some(i) = found {
         let mut entry = cache.swap_remove(i);
         // Dropping a silent session closes it. The service then dials again.
-        if ahead && wire::current(&entry.conn) {
+        if ahead {
             // The answer is awaited while the caller's first frames travel
-            // behind the probe. Such a service refuses a start it has seen.
+            // behind the probe. The service refuses a start it has begun.
             probed = entry.control.send(&Frame::Park).await.is_ok();
             parked = probed.then_some(entry);
         } else if entry.responsive().await {
@@ -685,7 +677,6 @@ async fn lease(
     let socket = Socket::bind(root.join(DATA))?;
     s.write_u8(u8::from(cached)).await?;
     s.write_all(session.conn.remote_id().as_bytes()).await?;
-    s.write_u8(u8::from(wire::current(&session.conn))).await?;
     s.write_all(&session.boot).await?;
     if !cached {
         timeout(Duration::from_secs(90), enroll(s, &mut session))

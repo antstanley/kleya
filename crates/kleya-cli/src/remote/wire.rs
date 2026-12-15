@@ -1,9 +1,7 @@
 //! Framed control messages and bounded, role-tagged QUIC payload streams.
 use super::{digest, failure};
 use iroh::{
-    endpoint::{
-        presets, ConnectOptions, Connection, QuicTransportConfig, RecvStream, SendStream, VarInt,
-    },
+    endpoint::{presets, Connection, QuicTransportConfig, RecvStream, SendStream, VarInt},
     Endpoint, EndpointAddr, SecretKey,
 };
 use kleya_core::{
@@ -14,13 +12,16 @@ use serde::{Deserialize, Serialize};
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-/// The current protocol. Its additions are stream compression, a service
-/// that names its run and remembers started operations across connections,
-/// and with them a first operation sent ahead of the replies before it.
+/// The one protocol both ends speak. Nothing is negotiated: an end built
+/// from a revision with another name fails the handshake, so a change that
+/// an earlier end could misread takes a new name here.
 pub const ALPN: &[u8] = b"kleya/remote/2";
-/// The protocol of earlier releases. Either end still accepts it from a
-/// peer that offers nothing newer, and then uses none of the additions.
-pub const ALPN_V1: &[u8] = b"kleya/remote/1";
+
+/// What a listening end accepts.
+#[must_use]
+pub fn accepted() -> Vec<Vec<u8>> {
+    vec![ALPN.to_vec()]
+}
 pub const INPUT: u8 = 1;
 pub const OUTPUT: u8 = 2;
 pub const STDERR: u8 = 3;
@@ -67,21 +68,13 @@ pub async fn endpoint(key: SecretKey, listen: bool) -> Result<Endpoint> {
     let mut builder = Endpoint::builder(presets::N0).secret_key(key);
     builder = builder.transport_config(transport(STREAM_WINDOW));
     if listen {
-        // The accepting end chooses, so the current protocol comes first.
-        builder = builder.alpns(vec![ALPN.to_vec(), ALPN_V1.to_vec()]);
+        builder = builder.alpns(accepted());
     }
     builder.bind().await.map_err(channel_error)
 }
 
-/// Dial offering both protocols. The accepting end picks the newest it has.
 pub async fn dial(endpoint: &Endpoint, peer: impl Into<EndpointAddr>) -> Result<Connection> {
-    let options = ConnectOptions::new().with_additional_alpns(vec![ALPN_V1.to_vec()]);
-    endpoint
-        .connect_with_opts(peer, ALPN, options)
-        .await
-        .map_err(channel_error)?
-        .await
-        .map_err(channel_error)
+    endpoint.connect(peer, ALPN).await.map_err(channel_error)
 }
 
 /// Close an endpoint without waiting on a slow path. The transport holds a
@@ -90,12 +83,6 @@ pub async fn dial(endpoint: &Endpoint, peer: impl Into<EndpointAddr>) -> Result<
 /// state lock for as long. The peers are told at once either way.
 pub async fn close(endpoint: &Endpoint) {
     let _ = tokio::time::timeout(CLOSE, endpoint.close()).await;
-}
-
-/// Whether both ends of this connection speak the current protocol.
-#[must_use]
-pub fn current(conn: &Connection) -> bool {
-    conn.alpn() == ALPN
 }
 
 #[derive(Serialize, Deserialize)]
@@ -148,9 +135,7 @@ pub enum Request {
         argv: Vec<String>,
         pty: Option<Size>,
         term: Option<String>,
-        /// Each of the program's three streams is one zstd frame. Only sent
-        /// as true, and only on the current protocol.
-        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        /// Each of the program's three streams is one zstd frame.
         zstd: bool,
     },
     Shell {
@@ -167,9 +152,8 @@ pub enum Frame {
     Hello {
         instance: String,
         nonce: String,
-        /// Names this run of the service. Only sent on the current protocol.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        boot: Option<String>,
+        /// Names this run of the service.
+        boot: String,
     },
     Challenge {
         envelope: String,
@@ -335,23 +319,12 @@ mod tests {
         Ok(())
     }
     pub(super) async fn pair() -> Result<(Endpoint, Endpoint, Connection, Connection)> {
-        pair_as(&[ALPN, ALPN_V1], true).await
-    }
-
-    /// `accepts` is what the controller's end speaks. The service's end
-    /// offers both protocols, or as an earlier release only the first.
-    async fn pair_as(
-        accepts: &[&[u8]],
-        both: bool,
-    ) -> Result<(Endpoint, Endpoint, Connection, Connection)> {
-        pair_with(accepts, both, None).await
+        pair_with(None).await
     }
 
     /// With `window` both ends use the production transport settings scaled
     /// to that stream window.
     async fn pair_with(
-        accepts: &[&[u8]],
-        both: bool,
         window: Option<u32>,
     ) -> Result<(Endpoint, Endpoint, Connection, Connection)> {
         let builder = || {
@@ -362,7 +335,7 @@ mod tests {
             }
         };
         let a = builder()
-            .alpns(accepts.iter().map(|alpn| alpn.to_vec()).collect())
+            .alpns(accepted())
             .bind()
             .await
             .map_err(channel_error)?;
@@ -373,22 +346,13 @@ mod tests {
                 address = address.with_ip_addr(([127, 0, 0, 1], addr.port()).into());
             }
         }
-        let (client, server) = tokio::try_join!(
-            async {
-                if both {
-                    dial(&b, address).await
-                } else {
-                    b.connect(address, ALPN_V1).await.map_err(channel_error)
-                }
-            },
-            async {
-                a.accept()
-                    .await
-                    .ok_or_else(protocol)?
-                    .await
-                    .map_err(channel_error)
-            }
-        )?;
+        let (client, server) = tokio::try_join!(dial(&b, address), async {
+            a.accept()
+                .await
+                .ok_or_else(protocol)?
+                .await
+                .map_err(channel_error)
+        })?;
         assert_eq!(server.remote_id(), b.id());
         Ok((a, b, client, server))
     }
@@ -400,7 +364,7 @@ mod tests {
         use std::sync::atomic::{AtomicUsize, Ordering};
         const STREAM: usize = 1024 * 1024;
         let window = u32::try_from(STREAM).map_err(channel_error)?;
-        let (_a, _b, client, server) = pair_with(&[ALPN, ALPN_V1], true, Some(window)).await?;
+        let (_a, _b, client, server) = pair_with(Some(window)).await?;
         let sent = AtomicUsize::new(0);
         // Each stream stays within its own window, and nothing reads them.
         let part = vec![7; STREAM * 3 / 4];
@@ -435,72 +399,49 @@ mod tests {
         Ok(())
     }
 
+    /// Nothing is negotiated. An end that speaks a protocol by another name
+    /// is refused during the handshake, at once, and no stream is opened.
     #[tokio::test]
-    async fn either_end_falls_back_to_the_earlier_protocol() -> Result<()> {
-        let both: &[&[u8]] = &[ALPN, ALPN_V1];
-        // What the controller accepts, what the service offers, the outcome.
-        for (accepts, offers, now) in [
-            (both, true, true),
-            (both, false, false),
-            (&[ALPN_V1][..], true, false),
-        ] {
-            let (_a, _b, client, server) = pair_as(accepts, offers).await?;
-            assert_eq!(current(&client), now);
-            assert_eq!(current(&server), now);
-            // Whichever was chosen, a payload stream arrives whole.
-            upload(&client, JOB, b"abc\x00\xff").await?;
-            let seen = Payload::new(b"abc\x00\xff").receive(&server, JOB).await?;
-            assert_eq!(seen, b"abc\x00\xff");
+    async fn an_end_of_another_revision_is_refused_in_the_handshake() -> Result<()> {
+        let (a, _b, _client, _server) = pair().await?;
+        let other = Endpoint::builder(presets::Minimal)
+            .bind()
+            .await
+            .map_err(channel_error)?;
+        let mut address = iroh::EndpointAddr::new(a.id());
+        for addr in a.bound_sockets() {
+            if addr.is_ipv4() {
+                address = address.with_ip_addr(([127, 0, 0, 1], addr.port()).into());
+            }
         }
+        let began = std::time::Instant::now();
+        let dial = async { other.connect(address, b"kleya/remote/1").await.is_err() };
+        // The handshake runs once the accepting end takes the dial.
+        let accept = async {
+            let incoming = a.accept().await.ok_or_else(protocol)?;
+            Ok::<_, Error>(incoming.await.is_err())
+        };
+        let both = async { tokio::join!(dial, accept) };
+        let (dialer, accepter) = tokio::time::timeout(Duration::from_secs(10), both)
+            .await
+            .map_err(channel_error)?;
+        assert!(dialer && accepter?);
+        assert!(began.elapsed() < Duration::from_secs(5));
         Ok(())
     }
 
+    /// The fields are always present, so an end that leaves one out, as a
+    /// revision without it would, is refused and not read as a default.
     #[test]
-    fn frames_without_the_additions_keep_their_earlier_encoding() -> Result<()> {
-        let text = |frame: &Frame| serde_json::to_string(frame).map_err(|_| protocol());
-        let run = |zstd| Frame::Start {
-            id: "1".into(),
-            request: Request::Run {
-                argv: vec!["x".into()],
-                pty: None,
-                term: None,
-                zstd,
-            },
-        };
-        let earlier =
-            r#"{"Start":{"id":"1","request":{"Run":{"argv":["x"],"pty":null,"term":null}}}}"#;
-        assert_eq!(text(&run(false))?, earlier);
-        assert!(text(&run(true))?.contains(r#""zstd":true"#));
-        let hello = |boot| Frame::Hello {
-            instance: "i".into(),
-            nonce: "n".into(),
-            boot,
-        };
-        assert_eq!(
-            text(&hello(None))?,
-            r#"{"Hello":{"instance":"i","nonce":"n"}}"#
-        );
-        assert!(text(&hello(Some("b".into())))?.contains(r#""boot":"b""#));
-        // A field this release does not know is still refused, as an earlier
-        // release refuses these two.
-        for unknown in [
-            r#"{"Hello":{"instance":"i","nonce":"n","boot":"b","later":1}}"#,
-            r#"{"Start":{"id":"1","request":{"Run":{"argv":["x"],"pty":null,"term":null,"zstd":true,"later":1}}}}"#,
-        ] {
-            assert!(serde_json::from_str::<Frame>(unknown).is_err());
-            let known = unknown.replace(r#","later":1"#, "");
-            assert!(serde_json::from_str::<Frame>(&known).is_ok());
+    fn a_frame_without_a_field_or_with_an_unknown_one_is_refused() {
+        let hello = r#"{"Hello":{"instance":"i","nonce":"n","boot":"b"}}"#;
+        let start = r#"{"Start":{"id":"1","request":{"Run":{"argv":["x"],"pty":null,"term":null,"zstd":true}}}}"#;
+        for (whole, field) in [(hello, r#","boot":"b""#), (start, r#","zstd":true"#)] {
+            assert!(serde_json::from_str::<Frame>(whole).is_ok());
+            assert!(serde_json::from_str::<Frame>(&whole.replace(field, "")).is_err());
+            let unknown = whole.replace(field, &format!(r#"{field},"later":1"#));
+            assert!(serde_json::from_str::<Frame>(&unknown).is_err());
         }
-        // What an earlier peer sends still parses, and asks for no compression.
-        let parsed: Frame = serde_json::from_str(earlier).map_err(|_| protocol())?;
-        assert!(matches!(
-            parsed,
-            Frame::Start {
-                request: Request::Run { zstd: false, .. },
-                ..
-            }
-        ));
-        Ok(())
     }
 
     /// A paired record of the service on the dialing end of [`pair`].
@@ -521,29 +462,24 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn the_service_names_its_run_only_on_the_current_protocol() -> Result<()> {
-        let both: &[&[u8]] = &[ALPN, ALPN_V1];
-        for (accepts, now) in [(both, true), (&[ALPN_V1][..], false)] {
-            let (a, b, client, server) = pair_as(accepts, true).await?;
-            let tmp = tempfile::tempdir()?;
-            let path = tmp.path().join("binding");
-            let mut binding = bound(a.id());
-            let greeting = async {
-                let mut ch = Control::accept(&server).await?;
-                ch.receive().await
-            };
-            let service =
-                crate::remote::pairing::service(&client, b.id(), &mut binding, &path, None);
-            let frame = tokio::select! {
-                frame = greeting => frame?,
-                _ = service => return Err(protocol()),
-            };
-            let Frame::Hello { boot, .. } = frame else {
-                return Err(protocol());
-            };
-            // An earlier controller rejects a greeting with a field it does not know.
-            assert_eq!(boot.is_some(), now);
-        }
+    async fn the_service_names_its_run_in_its_greeting() -> Result<()> {
+        let (a, b, client, server) = pair().await?;
+        let tmp = tempfile::tempdir()?;
+        let path = tmp.path().join("binding");
+        let mut binding = bound(a.id());
+        let greeting = async {
+            let mut ch = Control::accept(&server).await?;
+            ch.receive().await
+        };
+        let service = crate::remote::pairing::service(&client, b.id(), &mut binding, &path, None);
+        let frame = tokio::select! {
+            frame = greeting => frame?,
+            _ = service => return Err(protocol()),
+        };
+        let Frame::Hello { boot, .. } = frame else {
+            return Err(protocol());
+        };
+        assert_eq!(boot, crate::remote::daemon::boot()?);
         Ok(())
     }
 

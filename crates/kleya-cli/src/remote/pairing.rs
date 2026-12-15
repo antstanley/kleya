@@ -3,7 +3,7 @@
 use super::{
     digest, failure,
     trust::{self, Binding, State},
-    wire::{self, protocol, Control, Frame},
+    wire::{protocol, Control, Frame},
 };
 use iroh::{endpoint::Connection, EndpointId};
 use kleya_core::{
@@ -178,12 +178,7 @@ pub async fn service(
         return Err(rejected());
     }
     let mut channel = Control::open(c).await?;
-    // An earlier controller rejects a greeting with a field it does not know.
-    let boot = if wire::current(c) {
-        Some(super::daemon::boot()?.to_owned())
-    } else {
-        None
-    };
+    let boot = super::daemon::boot()?.to_owned();
     channel
         .send(&Frame::Hello {
             instance: b.instance.clone(),

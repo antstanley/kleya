@@ -27,7 +27,7 @@ impl Fixture {
     async fn new() -> Result<Self> {
         let dir = tempfile::tempdir()?;
         let controller = Endpoint::builder(presets::Minimal)
-            .alpns(vec![wire::ALPN.to_vec(), wire::ALPN_V1.to_vec()])
+            .alpns(vec![wire::ALPN.to_vec()])
             .bind()
             .await
             .map_err(channel_error)?;
@@ -58,33 +58,17 @@ impl Fixture {
     }
 
     async fn connect(&self) -> Result<Connection> {
-        self.connect_as(true).await
-    }
-
-    /// As a current service, or as an earlier release that offers only the
-    /// earlier protocol.
-    async fn connect_as(&self, current: bool) -> Result<Connection> {
         let mut address = EndpointAddr::new(self.controller.id());
         for addr in self.controller.bound_sockets() {
             if addr.is_ipv4() {
                 address = address.with_ip_addr(([127, 0, 0, 1], addr.port()).into());
             }
         }
-        if current {
-            return wire::dial(&self.service, address).await;
-        }
-        self.service
-            .connect(address, wire::ALPN_V1)
-            .await
-            .map_err(channel_error)
+        wire::dial(&self.service, address).await
     }
 
     async fn dial(&self) -> Result<(Connection, Control)> {
-        self.dial_as(true).await
-    }
-
-    async fn dial_as(&self, current: bool) -> Result<(Connection, Control)> {
-        let conn = self.connect_as(current).await?;
+        let conn = self.connect().await?;
         let ch = pairing::service(
             &conn,
             self.service.id(),
@@ -232,50 +216,40 @@ async fn the_first_start_travels_ahead_of_the_readiness_reply() -> Result<()> {
     Ok(())
 }
 
-/// A service of an earlier release is never asked to compress, and is sent
-/// its first start only after it has answered the readiness check.
+/// A program run through pipes is asked to compress its streams.
 #[tokio::test]
-async fn compression_and_the_early_start_are_asked_only_of_a_current_service() -> Result<()> {
-    for current in [true, false] {
-        let f = Fixture::new().await?;
-        let cancel = CancellationToken::new();
-        let client = f.run(
-            vec![Action::Exec(vec!["true".into()], false)],
-            deadline(),
-            &cancel,
-        );
-        let peer = async {
-            let (c, mut ch) = f.dial_as(current).await?;
-            assert_eq!(wire::current(&c), current);
-            assert!(matches!(ch.receive().await?, Frame::Check));
-            if !current {
-                // Nor is it sent a start before it has answered the check.
-                use tokio::io::AsyncReadExt as _;
-                let early = timeout(Duration::from_millis(500), ch.rx.read_u8()).await;
-                assert!(early.is_err());
-            }
-            ch.send(&Frame::Ready(true)).await?;
-            let Frame::Start {
-                request: Request::Run {
-                    zstd, pty: None, ..
-                },
-                ..
-            } = ch.receive().await?
-            else {
-                return Err(protocol());
-            };
-            assert_eq!(zstd, current);
-            c.close(1u32.into(), b"seen enough");
-            Ok::<_, Error>(())
+async fn a_piped_program_is_asked_to_compress_its_streams() -> Result<()> {
+    let f = Fixture::new().await?;
+    let cancel = CancellationToken::new();
+    let client = f.run(
+        vec![Action::Exec(vec!["true".into()], false)],
+        deadline(),
+        &cancel,
+    );
+    let peer = async {
+        let (c, mut ch) = f.dial().await?;
+        assert!(matches!(ch.receive().await?, Frame::Check));
+        ch.send(&Frame::Ready(true)).await?;
+        let Frame::Start {
+            request: Request::Run {
+                zstd, pty: None, ..
+            },
+            ..
+        } = ch.receive().await?
+        else {
+            return Err(protocol());
         };
-        let (result, peer) = timeout(Duration::from_secs(12), async {
-            tokio::join!(client, peer)
-        })
-        .await
-        .map_err(channel_error)?;
-        peer?;
-        assert!(matches!(result, Err(Error::Io(_))));
-    }
+        assert!(zstd);
+        c.close(1u32.into(), b"seen enough");
+        Ok::<_, Error>(())
+    };
+    let (result, peer) = timeout(Duration::from_secs(12), async {
+        tokio::join!(client, peer)
+    })
+    .await
+    .map_err(channel_error)?;
+    peer?;
+    assert!(matches!(result, Err(Error::Io(_))));
     Ok(())
 }
 
@@ -380,7 +354,7 @@ async fn silent_peer_expires_one_minute_after_issuance() -> Result<()> {
     ch.send(&Frame::Hello {
         instance: f.binding.instance.clone(),
         nonce: f.binding.nonce.clone(),
-        boot: None,
+        boot: "0".repeat(64),
     })
     .await?;
     let started = Instant::now();

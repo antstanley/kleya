@@ -237,7 +237,7 @@ impl Action {
         validate_argv(args)?;
         let frame = Frame::Start {
             id: "0".repeat(64),
-            request: self.request(true)?,
+            request: self.request()?,
         };
         if serde_json::to_vec(&frame).map_err(|_| protocol())?.len() > FRAME_MAX {
             return Err(invalid(
@@ -247,17 +247,15 @@ impl Action {
         Ok(())
     }
 
-    /// Whether this action's streams are compressed on a session where both
-    /// ends speak the current protocol. A terminal's echo is never held back.
-    /// Above about 2 Gbit/s the compressor is slower than the link, so an
-    /// operator on such a link may turn it off.
-    fn zstd(&self, current: bool) -> bool {
-        current
-            && matches!(self, Self::Exec(_, false))
-            && std::env::var_os("KLEYA_NO_COMPRESSION").is_none_or(|v| v != "1")
+    /// Whether this action's streams are compressed. A terminal's echo is
+    /// never held back. Above about 2 Gbit/s the compressor is slower than
+    /// the link, so an operator on such a link may turn it off.
+    fn zstd(&self) -> bool {
+        let pty = !matches!(self, Self::Exec(_, false));
+        compressed(pty, std::env::var_os("KLEYA_NO_COMPRESSION").as_deref())
     }
 
-    fn request(&self, current: bool) -> Result<Request> {
+    fn request(&self) -> Result<Request> {
         let term = || std::env::var("TERM").ok();
         Ok(match self {
             Self::Enroll => return Err(protocol()),
@@ -270,7 +268,7 @@ impl Action {
                 argv: args.clone(),
                 pty: pty.then(terminal::dimensions).transpose()?,
                 term: pty.then(term).flatten(),
-                zstd: self.zstd(current),
+                zstd: self.zstd(),
             },
             Self::Shell => Request::Shell {
                 size: terminal::dimensions()?,
@@ -281,8 +279,8 @@ impl Action {
         })
     }
 
-    async fn finish(self, c: &Link<'_>, ch: &mut ClientControl, current: bool) -> Result<i32> {
-        let zstd = self.zstd(current);
+    async fn finish(self, c: &Link<'_>, ch: &mut ClientControl) -> Result<i32> {
+        let zstd = self.zstd();
         match self {
             Self::Enroll => return Err(protocol()),
             Self::Apply(input) => return job(c, ch, input).await,
@@ -353,13 +351,16 @@ impl Drop for Unconfirmed<'_> {
 /// One session as an invocation sees it.
 struct Session<'a> {
     link: Link<'a>,
-    /// Both ends speak the current protocol.
-    current: bool,
     /// The first operation's ID, the same if it must be sent again.
     first: &'a str,
     /// The local daemon found the parked session dead. Nothing ran on it.
     stale: Cell<bool>,
     settled: Cell<Option<i32>>,
+}
+
+/// `opt_out` is the value of `KLEYA_NO_COMPRESSION`. Only `1` turns it off.
+fn compressed(pty: bool, opt_out: Option<&std::ffi::OsStr>) -> bool {
+    !pty && opt_out.is_none_or(|v| v != "1")
 }
 
 fn unready() -> Error {
@@ -377,7 +378,7 @@ async fn perform(
     pending: &mut Unconfirmed<'_>,
 ) -> Result<i32> {
     let revoke = matches!(action, Action::Revoke);
-    let future = action.finish(&s.link, ch, s.current);
+    let future = action.finish(&s.link, ch);
     let result = if revoke {
         timeout_at(deadline, future)
             .await
@@ -404,12 +405,10 @@ async fn ready(s: &Session<'_>, ch: &mut ClientControl, deadline: Instant) -> Re
     Ok(matches!(reply, Frame::Ready(true)))
 }
 
-/// On the current protocol the readiness check and the first operation
-/// leave together, so a ready box starts work one round trip after the
-/// session is in hand. The service answers the check before it reads the
-/// start, and it runs nothing while not ready. An earlier service is sent
-/// nothing until it has answered, as its own release would. An action stays
-/// in `actions` until its start is answered.
+/// The readiness check and the first operation leave together, so a ready
+/// box starts work one round trip after the session is in hand. The service
+/// answers the check before it reads the start, and it runs nothing while
+/// not ready. An action stays in `actions` until its start is answered.
 async fn operations(
     s: &Session<'_>,
     ch: &mut ClientControl,
@@ -421,19 +420,13 @@ async fn operations(
     let mut unread = work;
     if work {
         ch.send(&Frame::Check).await?;
-        if !s.current {
-            if !ready(s, ch, deadline).await? {
-                return Err(unready());
-            }
-            unread = false;
-        }
     }
     let mut code = 0;
     let mut id = s.first.to_owned();
     actions.retain(|action| !matches!(action, Action::Enroll));
     while let Some(action) = actions.front() {
         let revoke = matches!(action, Action::Revoke);
-        let request = action.request(s.current)?;
+        let request = action.request()?;
         let start = Frame::Start {
             id: id.clone(),
             request,
@@ -502,7 +495,6 @@ pub async fn run(
     let first = hex::encode(trust::random()?);
     let session = Session {
         link: Link::Direct(&c),
-        current: wire::current(&c),
         first: &first,
         stale: Cell::new(false),
         settled: Cell::new(None),
@@ -519,7 +511,7 @@ pub async fn run(
 /// Run through the local daemon. A parked session is used without waiting
 /// to learn that it still answers. If it does not, the same first operation
 /// goes to the session the service dials next. That is safe only because a
-/// current service refuses a start it has already begun, and only while the
+/// service refuses a start it has already begun, and only while the
 /// service that may have begun it is the one still running. A service does
 /// not begin an operation that carries a stream until that stream arrives,
 /// and this end sends none on a session it has not heard from, so such an
@@ -540,7 +532,7 @@ async fn attempts(
             .map_err(|_| expired(work))??;
         // The silent session was offered a start only if an operation waits.
         let offered = actions.iter().any(|op| !matches!(op, Action::Enroll));
-        if offered && stale.is_some_and(|boot| !lease.current || boot != lease.boot) {
+        if offered && stale.is_some_and(|boot| boot != lease.boot) {
             eprintln!(
                 "outcome unknown for operation {first} on {}",
                 a.record.instance
@@ -551,7 +543,6 @@ async fn attempts(
         }
         let session = Session {
             link: Link::Local(root),
-            current: lease.current,
             first: &first,
             stale: Cell::new(false),
             settled: Cell::new(None),
@@ -587,6 +578,20 @@ pub(super) async fn local(
 mod tests {
     use super::*;
     #[test]
+    fn pipes_are_compressed_unless_the_operator_opts_out() {
+        use std::ffi::OsStr;
+        assert!(compressed(false, None));
+        assert!(!compressed(false, Some(OsStr::new("1"))));
+        // Only the documented value turns it off.
+        assert!(compressed(false, Some(OsStr::new("0"))));
+        assert!(compressed(false, Some(OsStr::new(""))));
+        // A terminal's echo must not wait in a compressor.
+        assert!(!compressed(true, None));
+        assert!(!Action::Shell.zstd());
+        assert!(!Action::Exec(vec!["x".into()], true).zstd());
+        assert!(!Action::Revoke.zstd());
+    }
+    #[test]
     fn labels_every_line_across_split_reads() -> io::Result<()> {
         let mut label = Label::new(3, "stdout", Vec::new());
         label.write_all(b"one\ntwo\npar")?;
@@ -596,16 +601,6 @@ mod tests {
             b"[step 3 stdout] one\n[step 3 stdout] two\n[step 3 stdout] partial\n[step 3 stdout] \xff"
         );
         Ok(())
-    }
-    #[test]
-    fn only_piped_programs_on_the_current_protocol_are_compressed() {
-        let piped = Action::Exec(vec!["x".into()], false);
-        assert!(piped.zstd(true));
-        assert!(!piped.zstd(false));
-        // A terminal's echo must not wait in a compressor.
-        assert!(!Action::Exec(vec!["x".into()], true).zstd(true));
-        assert!(!Action::Shell.zstd(true));
-        assert!(!Action::Revoke.zstd(true));
     }
     #[test]
     fn literal_command_limits_include_frame_overhead() -> Result<()> {
