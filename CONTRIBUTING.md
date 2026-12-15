@@ -11,6 +11,7 @@ kleya/
 ├── clippy.toml
 ├── deny.toml                       # cargo-deny config (licenses + advisories)
 ├── lefthook.yml                    # pre-push hook: fmt + clippy + nextest
+├── .config/nextest.toml            # runs the local daemon's timed tests a few at a time
 ├── crates/
 │   ├── kleya-core/                 # domain types, ports, commands and override read
 │   │   ├── src/error.rs            # one Error enum per crate (thiserror)

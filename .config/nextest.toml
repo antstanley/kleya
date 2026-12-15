@@ -1,0 +1,9 @@
+# The daemon's tests time real handshakes against its two-second grace, and
+# its policy tests are long simulations. Run together on every processor they
+# slow one another past those bounds, so only a few run at once.
+[test-groups.daemon]
+max-threads = 4
+
+[[profile.default.overrides]]
+filter = 'package(kleya-cli) & test(/^remote::broker::/)'
+test-group = 'daemon'
