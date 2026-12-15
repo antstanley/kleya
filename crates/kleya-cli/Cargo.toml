@@ -54,6 +54,10 @@ kleya-core = { path = "../kleya-core", features = ["test-support"] }
 name = "streams"
 harness = false
 
+[[test]]
+name = "wire_bench"
+harness = false
+
 [dependencies.rustix]
 version = "1"
 features = ["process", "termios"]
