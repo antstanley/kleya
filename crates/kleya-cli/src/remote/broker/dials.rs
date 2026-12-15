@@ -1,0 +1,365 @@
+//! Which unanswered dial an invocation greets next, and which greeting gives
+//! way to it. Nothing here is authenticated. A dial is known only by where it
+//! came from, so the rules keep any one source from holding up the others.
+use crate::remote::daemon;
+use iroh::{
+    endpoint::{Incoming, IncomingAddr},
+    EndpointId,
+};
+use std::{
+    collections::{HashMap, VecDeque},
+    net::{IpAddr, Ipv6Addr},
+    time::Duration,
+};
+use tokio::time::Instant;
+
+pub(super) const GREETING: usize = 64;
+// A service abandons a dial after this long. Greeting one held longer can only
+// wait out the hello timeout, and enough of them fill every greeting.
+pub(super) const STALE: Duration = daemon::DIAL;
+pub(super) const WAITING: usize = 256;
+// The transport rejects a dial it has kept unanswered for its idle timeout.
+const _: () = assert!(STALE.as_secs() < 30);
+// Once a greeting has run this long a waiting dial may take its place. A live
+// service finishes its handshake and hello well inside it, a lost first flight
+// included. A dial can wait this long and then be greeted for as long again
+// before its service gives up.
+pub(super) const GRACE: Duration = Duration::from_secs(2);
+const _: () = assert!(GRACE.as_secs() * 2 < STALE.as_secs());
+// A source keeps its grace on this many greetings. Beyond that its oldest
+// gives way at once to a dial from a source that has fewer.
+pub(super) const SHARE: usize = 16;
+const _: () = assert!(SHARE * 4 == GREETING);
+// Greetings begun in one invocation: this many at once, then one per `PACE`.
+// A handshake is the daemon's largest cost for a peer it has not authenticated.
+const BURST: u32 = 256;
+const PACE: Duration = Duration::from_millis(16);
+const _: () = assert!(BURST as usize == WAITING);
+// The least wait before asking again whether a greeting may give way.
+const RECHECK: Duration = Duration::from_millis(100);
+// Sources remembered in one invocation. Later ones are treated as new each time.
+const SOURCES: usize = 4096;
+// One site commonly holds every address under an IPv6 prefix of this length.
+const SITE: u32 = 48;
+
+/// Where a dial came from, as far as anything vouches for it.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub(super) enum Source {
+    /// The relay admits a sender only under the identity it proved there.
+    Relay(EndpointId),
+    /// An address the sender has shown it receives at, or its IPv6 site.
+    Net(IpAddr),
+    Other,
+}
+impl Source {
+    pub(super) fn of(addr: &IncomingAddr) -> Self {
+        match addr {
+            IncomingAddr::Relay { endpoint_id, .. } => Self::Relay(*endpoint_id),
+            IncomingAddr::Ip(addr) => match addr.ip().to_canonical() {
+                IpAddr::V6(ip) => {
+                    let site = u128::from(ip) & (u128::MAX << (u128::BITS - SITE));
+                    Self::Net(IpAddr::V6(Ipv6Addr::from(site)))
+                }
+                ip @ IpAddr::V4(_) => Self::Net(ip),
+            },
+            _ => Self::Other,
+        }
+    }
+}
+
+pub(super) trait Dial {
+    /// Drop without answering.
+    fn ignore(self);
+}
+impl Dial for Incoming {
+    fn ignore(self) {
+        Incoming::ignore(self);
+    }
+}
+
+pub(super) struct Entry<D> {
+    pub(super) at: Instant,
+    pub(super) source: Source,
+    /// Has seen `GREETING` newer dials arrive from its own source.
+    passed: bool,
+    pub(super) dial: D,
+}
+
+/// Unanswered dials, oldest first.
+pub(super) struct Held<D> {
+    pub(super) dials: VecDeque<Entry<D>>,
+}
+impl<D> Default for Held<D> {
+    fn default() -> Self {
+        Self {
+            dials: VecDeque::new(),
+        }
+    }
+}
+impl<D: Dial> Held<D> {
+    /// Drop dials without answering until none is stale and at most `keep`
+    /// remain. The source holding the most loses its oldest, so one source
+    /// cannot push out another's.
+    pub(super) fn prune(&mut self, keep: usize) {
+        while self.dials.front().is_some_and(|e| e.at.elapsed() >= STALE) {
+            self.drop_at(0);
+        }
+        while self.dials.len() > keep {
+            let mut held = HashMap::new();
+            for entry in &self.dials {
+                *held.entry(&entry.source).or_insert(0_usize) += 1;
+            }
+            let most = held.values().copied().max().unwrap_or(0);
+            let at = self.dials.iter().position(|e| held[&e.source] == most);
+            self.drop_at(at.unwrap_or(0));
+        }
+    }
+    fn drop_at(&mut self, at: usize) {
+        if let Some(old) = self.dials.remove(at) {
+            old.dial.ignore();
+        }
+    }
+    pub(super) fn hold(&mut self, at: Instant, source: Source, dial: D) {
+        self.prune(WAITING - 1);
+        let mut ahead = self
+            .dials
+            .iter_mut()
+            .filter(|e| e.source == source && !e.passed);
+        let oldest = ahead.next();
+        if ahead.count() + 1 >= GREETING {
+            if let Some(oldest) = oldest {
+                oldest.passed = true;
+            }
+        }
+        self.dials.push_back(Entry {
+            at,
+            source,
+            passed: false,
+            dial,
+        });
+    }
+}
+
+struct Flight<T> {
+    began: Instant,
+    source: Source,
+    wanted: bool,
+    task: T,
+}
+
+/// What to do about the dial that should be greeted next.
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum Plan {
+    /// Greet the held dial at `dial`, first ending the greeting at `instead`.
+    Start {
+        dial: usize,
+        instead: Option<usize>,
+        wanted: bool,
+    },
+    /// Nothing can start before this time, or before another dial arrives.
+    Wait(Option<Instant>),
+}
+
+/// What one source has had of an invocation's greetings.
+#[derive(Clone, Copy, Default)]
+struct Tally {
+    flying: usize,
+    /// How long its greetings have held places.
+    used: Duration,
+    /// One of its greetings has run its whole grace.
+    stalled: bool,
+}
+impl Tally {
+    fn add(&mut self, held: Duration) {
+        self.used += held;
+        self.stalled |= held >= GRACE;
+    }
+}
+
+/// Greetings in flight, oldest first, for one invocation.
+pub(super) struct Places<T> {
+    flights: VecDeque<Flight<T>>,
+    /// The greetings that have ended, by source.
+    ended: HashMap<Source, Tally>,
+    /// When the next greeting could begin had every one been `PACE` apart.
+    paced: Instant,
+}
+impl<T> Places<T> {
+    pub(super) fn new(now: Instant) -> Self {
+        Self {
+            flights: VecDeque::new(),
+            ended: HashMap::new(),
+            paced: now,
+        }
+    }
+    /// Forget the greetings that have ended.
+    pub(super) fn retain(&mut self, now: Instant, mut alive: impl FnMut(&T) -> bool) {
+        let mut ended = Vec::new();
+        self.flights.retain(|flight| {
+            let alive = alive(&flight.task);
+            if !alive {
+                ended.push((flight.source.clone(), flight.began));
+            }
+            alive
+        });
+        for (source, began) in ended {
+            self.charge(source, now.saturating_duration_since(began));
+        }
+    }
+    fn charge(&mut self, source: Source, held: Duration) {
+        if self.ended.len() < SOURCES || self.ended.contains_key(&source) {
+            self.ended.entry(source).or_default().add(held);
+        }
+    }
+    /// Every source with a greeting in flight, ended greetings included.
+    fn flying(&self, now: Instant) -> HashMap<&Source, Tally> {
+        let mut flying = HashMap::new();
+        for flight in &self.flights {
+            let tally = flying
+                .entry(&flight.source)
+                .or_insert_with(|| self.ended.get(&flight.source).copied().unwrap_or_default());
+            tally.flying += 1;
+            tally.add(now.saturating_duration_since(flight.began));
+        }
+        flying
+    }
+    fn tally(&self, flying: &HashMap<&Source, Tally>, source: &Source) -> Tally {
+        let known = flying.get(source).or_else(|| self.ended.get(source));
+        known.copied().unwrap_or_default()
+    }
+
+    /// The dial to greet next. The service the relay names as the wanted one
+    /// comes first and any other the relay names is left alone. Then a source
+    /// within its share before one beyond it, one that has not stalled before
+    /// one that has, the source whose greetings in this invocation have held
+    /// places for the least time, and within a source the oldest dial not
+    /// passed over, then the newest that was.
+    fn best<D>(
+        &self,
+        held: &Held<D>,
+        want: Option<&EndpointId>,
+        flying: &HashMap<&Source, Tally>,
+    ) -> Option<(usize, bool)> {
+        let entries = held.dials.iter().enumerate();
+        let ranked = entries.filter_map(|(at, entry)| {
+            let wanted = match (&entry.source, want) {
+                (Source::Relay(id), Some(want)) if id != want => return None,
+                (Source::Relay(_), Some(_)) => true,
+                _ => false,
+            };
+            let tally = self.tally(flying, &entry.source);
+            let beyond = tally.flying >= SHARE;
+            let order = if entry.passed { usize::MAX - at } else { at };
+            let rank = (
+                !wanted,
+                beyond,
+                tally.stalled,
+                tally.used,
+                entry.passed,
+                order,
+            );
+            Some((rank, at, wanted))
+        });
+        let (_, at, wanted) = ranked.min_by_key(|(rank, ..)| *rank)?;
+        Some((at, wanted))
+    }
+
+    /// The greeting that gives way to a dial from `source`, or when one will.
+    /// The wanted service takes any place. A source within its share takes
+    /// one from a source beyond its own and, if it has not stalled, from a
+    /// source that has. Otherwise a greeting gives way once it has had its
+    /// grace, to its own source or to one with fewer greetings that has held
+    /// places for no longer. A source which stalls thus cannot keep ending
+    /// the slow greeting of one which does not. Of those that may give way,
+    /// the one whose source has held places longest does.
+    fn yielding(
+        &self,
+        source: &Source,
+        wanted: bool,
+        flying: &HashMap<&Source, Tally>,
+        now: Instant,
+    ) -> std::result::Result<usize, Option<Instant>> {
+        let mine = self.tally(flying, source);
+        let mut gives: Option<(Duration, Duration, usize)> = None;
+        let mut due: Option<Instant> = None;
+        for (at, flight) in self.flights.iter().enumerate().filter(|(_, f)| !f.wanted) {
+            let theirs = flying[&flight.source];
+            let other = &flight.source != source;
+            // Only a source within its share takes a place before its grace is
+            // up, so that no two sources can keep taking from each other.
+            let within = other && mine.flying < SHARE;
+            let beyond = within && theirs.flying > SHARE;
+            let stalled = within && !mine.stalled && theirs.stalled;
+            let graced = flight.began + GRACE;
+            let behind = mine.used.saturating_sub(theirs.used);
+            let fewer = !other || mine.flying < theirs.flying;
+            if wanted || beyond || stalled || (fewer && graced <= now && behind.is_zero()) {
+                let age = now.saturating_duration_since(flight.began);
+                if gives.is_none_or(|(used, oldest, _)| (theirs.used, age) > (used, oldest)) {
+                    gives = Some((theirs.used, age, at));
+                }
+                continue;
+            }
+            // Its source gains on the waiting one as its greetings run on.
+            let gains = behind / u32::try_from(theirs.flying).unwrap_or(u32::MAX);
+            let level = if behind.is_zero() {
+                now
+            } else {
+                now + gains.max(RECHECK)
+            };
+            let when = if within && !mine.stalled {
+                Some(graced)
+            } else if fewer {
+                Some(graced.max(level))
+            } else {
+                None
+            };
+            due = due.into_iter().chain(when).min();
+        }
+        gives.map(|(.., at)| at).ok_or(due)
+    }
+
+    pub(super) fn plan<D>(&self, held: &Held<D>, want: Option<&EndpointId>, now: Instant) -> Plan {
+        let flying = self.flying(now);
+        let Some((dial, wanted)) = self.best(held, want, &flying) else {
+            return Plan::Wait(None);
+        };
+        let instead = if self.flights.len() < GREETING {
+            None
+        } else {
+            match self.yielding(&held.dials[dial].source, wanted, &flying, now) {
+                Ok(at) => Some(at),
+                Err(due) => return Plan::Wait(due),
+            }
+        };
+        let ahead = self.paced.saturating_duration_since(now);
+        match ahead.checked_sub(PACE * (BURST - 1)) {
+            Some(early) if !early.is_zero() => Plan::Wait(Some(now + early)),
+            _ => Plan::Start {
+                dial,
+                instead,
+                wanted,
+            },
+        }
+    }
+
+    /// End the greeting at `at` and hand back its task.
+    pub(super) fn remove(&mut self, at: usize, now: Instant) -> Option<T> {
+        let flight = self.flights.remove(at)?;
+        self.charge(flight.source, now.saturating_duration_since(flight.began));
+        Some(flight.task)
+    }
+
+    pub(super) fn begin(&mut self, source: Source, wanted: bool, task: T, now: Instant) {
+        self.paced = self.paced.max(now) + PACE;
+        self.flights.push_back(Flight {
+            began: now,
+            source,
+            wanted,
+            task,
+        });
+    }
+}
+
+#[cfg(test)]
+mod tests;

@@ -2,7 +2,7 @@
 //! performs any enrollment and owns all file and terminal I/O. This process
 //! retains only the endpoint and authenticated, idle transport sessions.
 use super::{
-    daemon, failure,
+    failure,
     pairing::Admission,
     registry::Registry,
     storage,
@@ -10,13 +10,13 @@ use super::{
     wire::{self, channel_error, protocol, ClientControl, Control, Frame},
 };
 use crate::clap_args::DaemonCommand;
+use dials::{Held, Places, Plan, Source, WAITING};
 use iroh::{
-    endpoint::{Connection, Incoming},
+    endpoint::{Connection, Incoming, IncomingAddr},
     Endpoint, EndpointId,
 };
 use kleya_core::{model::instance::InstanceId, Result};
 use std::{
-    collections::VecDeque,
     fs, io,
     os::unix::{
         fs::{FileTypeExt, MetadataExt, PermissionsExt},
@@ -344,20 +344,6 @@ impl Drop for Session {
     }
 }
 
-const GREETING: usize = 64;
-// A service abandons a dial after this long. Greeting one held longer can only
-// wait out the hello timeout, and enough of them fill every greeting.
-const STALE: Duration = daemon::DIAL;
-const WAITING: usize = 256;
-// The transport rejects a dial it has kept unanswered for its idle timeout.
-const _: () = assert!(STALE.as_secs() < 30);
-// Once a greeting has run this long a waiting dial may take its place. A live
-// service finishes its handshake and hello well inside it, a lost first flight
-// included. A dial can wait this long and then be greeted for as long again
-// before its service gives up.
-const GRACE: Duration = Duration::from_secs(2);
-const _: () = assert!(GRACE.as_secs() * 2 < STALE.as_secs() && GRACE.as_secs() < HELLO.as_secs());
-
 async fn hello(incoming: Incoming, b: Binding) -> Result<Session> {
     let conn = incoming.await.map_err(channel_error)?;
     if b.service.is_some_and(|peer| peer != conn.remote_id()) {
@@ -381,95 +367,70 @@ async fn hello(incoming: Incoming, b: Binding) -> Result<Session> {
 /// here, so a service still sees its dial pending until an invocation takes it.
 #[derive(Default)]
 struct Waiting {
-    held: Mutex<Held>,
+    held: Mutex<Held<Incoming>>,
     arrived: Notify,
 }
 impl Waiting {
-    fn hold(&self, incoming: Incoming) {
+    fn hold(&self, source: Source, incoming: Incoming) {
         let mut held = self.held.lock().unwrap_or_else(PoisonError::into_inner);
-        held.prune(WAITING - 1);
-        held.dials.push_back((Instant::now(), incoming));
-        if held.dials.len() - held.passed > GREETING {
-            held.passed += 1;
-        }
+        held.hold(Instant::now(), source, incoming);
         drop(held);
         self.arrived.notify_one();
-    }
-    fn take(&self) -> Option<Incoming> {
-        let mut held = self.held.lock().unwrap_or_else(PoisonError::into_inner);
-        held.prune(WAITING);
-        held.next()
-    }
-}
-
-/// Unanswered dials, oldest first.
-#[derive(Default)]
-struct Held {
-    dials: VecDeque<(Instant, Incoming)>,
-    /// The oldest this many have each seen `GREETING` newer dials arrive.
-    passed: usize,
-}
-impl Held {
-    /// Drop the oldest dials without answering until none is stale and at
-    /// most `keep` remain.
-    fn prune(&mut self, keep: usize) {
-        while self.dials.len() > keep
-            || self
-                .dials
-                .front()
-                .is_some_and(|(at, _)| at.elapsed() >= STALE)
-        {
-            let Some((_, old)) = self.dials.pop_front() else {
-                break;
-            };
-            self.passed = self.passed.saturating_sub(1);
-            old.ignore();
-        }
-    }
-    /// The oldest dial not yet passed over, so that no number of dials ahead
-    /// of a new one delays it by more than `GREETING` places. Then the newest
-    /// that was passed over.
-    fn next(&mut self) -> Option<Incoming> {
-        if self.dials.len() <= self.passed {
-            self.passed = self.passed.saturating_sub(1);
-        }
-        self.dials.remove(self.passed).map(|(_, dial)| dial)
     }
 }
 
 // Left in the transport, unanswered dials are kept for the life of the endpoint.
 async fn park(endpoint: &Endpoint, waiting: &Waiting) -> Result<()> {
     loop {
-        waiting.hold(endpoint.accept().await.ok_or_else(protocol)?);
+        let incoming = endpoint.accept().await.ok_or_else(protocol)?;
+        let from = incoming.remote_addr();
+        // Anyone can write any address on a datagram. Ask a direct sender to
+        // show it receives there before its address counts as a source. A
+        // relay has already made its sender prove the identity it reports.
+        if matches!(from, IncomingAddr::Ip(_)) && !incoming.remote_addr_validated() {
+            if let Err(refused) = incoming.retry() {
+                refused.into_incoming().ignore();
+            }
+        } else {
+            waiting.hold(Source::of(&from), incoming);
+        }
+        // Let a waiting invocation take each dial before the next can push it out.
+        tokio::task::yield_now().await;
     }
 }
 
-/// Greetings in flight, oldest first.
-#[derive(Default)]
+/// Greetings in flight for one invocation.
 struct Greeting {
     tasks: JoinSet<std::result::Result<Result<Session>, tokio::time::error::Elapsed>>,
-    began: VecDeque<(Instant, AbortHandle)>,
+    places: Places<AbortHandle>,
 }
 impl Greeting {
-    /// Greet waiting dials while a greeting is free or the oldest has had its
-    /// grace, which that one then loses. Returns when a dial that arrives
-    /// later could next take a place.
+    /// Greet waiting dials for as long as the plan allows. Returns when a
+    /// greeting could next begin without another dial arriving.
     fn admit(&mut self, waiting: &Waiting, b: &Binding) -> Option<Instant> {
-        self.began.retain(|(_, task)| !task.is_finished());
+        self.places
+            .retain(Instant::now(), |task| !task.is_finished());
         loop {
-            let full = self.began.len() >= GREETING;
-            if let (true, Some((began, _))) = (full, self.began.front()) {
-                if began.elapsed() < GRACE {
-                    return Some(*began + GRACE);
-                }
-            }
-            let next = waiting.take()?;
-            let slow = if full { self.began.pop_front() } else { None };
-            if let Some((_, slow)) = slow {
+            let now = Instant::now();
+            let mut held = waiting.held.lock().unwrap_or_else(PoisonError::into_inner);
+            held.prune(WAITING);
+            let (dial, instead, wanted) = match self.places.plan(&held, b.service.as_ref(), now) {
+                Plan::Wait(due) => return due,
+                Plan::Start {
+                    dial,
+                    instead,
+                    wanted,
+                } => (dial, instead, wanted),
+            };
+            let next = held.dials.remove(dial)?;
+            drop(held);
+            if let Some(slow) = instead.and_then(|at| self.places.remove(at, now)) {
                 slow.abort();
             }
-            let task = self.tasks.spawn(timeout(HELLO, hello(next, b.clone())));
-            self.began.push_back((Instant::now(), task));
+            let task = self
+                .tasks
+                .spawn(timeout(HELLO, hello(next.dial, b.clone())));
+            self.places.begin(next.source, wanted, task, now);
         }
     }
 }
@@ -477,7 +438,10 @@ impl Greeting {
 // A dial that never answers, abandoned or hostile, must not hold up the ones
 // behind it. Dropping the greetings cancels them and closes their connections.
 async fn incoming(waiting: &Waiting, b: &Binding) -> Session {
-    let mut greeting = Greeting::default();
+    let mut greeting = Greeting {
+        tasks: JoinSet::new(),
+        places: Places::new(Instant::now()),
+    };
     loop {
         let due = greeting.admit(waiting, b);
         let grace = tokio::time::sleep_until(due.unwrap_or_else(Instant::now));
@@ -725,6 +689,7 @@ async fn requests(root: &Path, endpoint: &Endpoint, waiting: &Waiting) -> Result
     }
 }
 
+mod dials;
 #[cfg(test)]
 mod idle;
 #[cfg(test)]
