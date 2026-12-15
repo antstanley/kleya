@@ -1,6 +1,6 @@
 //! Supervision for one foreground child. Each channel has independent backpressure.
 use super::{
-    failure, storage,
+    codec, failure, storage,
     wire::{self, channel_error, protocol, Control, Frame, Size},
 };
 use iroh::endpoint::{Connection, SendStream};
@@ -98,17 +98,18 @@ impl Drop for Group {
 
 /// Output gathered into one write to the transport. The transport walks its
 /// unacknowledged writes for every packet, so many small ones cost a core.
-const GATHER: usize = 256 * 1024;
+pub(super) const GATHER: usize = 256 * 1024;
 
-async fn output(mut reader: impl AsyncRead + Unpin, stream: SendStream) -> Result<()> {
-    let mut stream = tokio::io::BufWriter::with_capacity(GATHER, stream);
+async fn output(mut reader: impl AsyncRead + Unpin, stream: SendStream, zstd: bool) -> Result<()> {
+    let stream = tokio::io::BufWriter::with_capacity(GATHER, stream);
+    let mut stream = codec::writer(stream, zstd);
     // The copy flushes whenever the child has nothing more ready to read.
     tokio::io::copy(&mut reader, &mut stream).await?;
-    // Flushes what is gathered, then finishes the stream.
+    // Ends a compressed frame, then finishes the stream.
     stream.shutdown().await.map_err(channel_error)
 }
 async fn input(
-    mut rx: iroh::endpoint::RecvStream,
+    mut rx: impl AsyncRead + Unpin,
     mut stdin: tokio::process::ChildStdin,
 ) -> Result<()> {
     if let Err(e) = tokio::io::copy(&mut rx, &mut stdin).await {
@@ -126,6 +127,7 @@ pub async fn pipes(
     settings: &Settings,
     argv: &[String],
     interactive: bool,
+    zstd: bool,
 ) -> Result<i32> {
     validate_argv(argv)?;
     let mut cmd = Command::new(&argv[0]);
@@ -160,7 +162,7 @@ pub async fn pipes(
     };
     let pump = async {
         if let (Some(stdin), Some(rx)) = (stdin, incoming) {
-            input(rx, stdin).await
+            input(codec::reader(rx, zstd), stdin).await
         } else {
             std::future::pending().await
         }
@@ -168,8 +170,8 @@ pub async fn pipes(
     let wait = async {
         let (status, (), ()) = tokio::try_join!(
             async { Ok::<_, kleya_core::Error>(child.wait().await?) },
-            output(stdout, out),
-            output(stderr, err)
+            output(stdout, out, zstd),
+            output(stderr, err, zstd)
         )?;
         Ok::<_, kleya_core::Error>(
             status
@@ -221,6 +223,10 @@ async fn pump(
     })?;
     while let Some(data) = rx.recv().await {
         stream.write_all(&data?).await.map_err(channel_error)?;
+        if rx.is_empty() {
+            // A compressing stream holds bytes back until it is flushed.
+            stream.flush().await.map_err(channel_error)?;
+        }
     }
     Ok(())
 }

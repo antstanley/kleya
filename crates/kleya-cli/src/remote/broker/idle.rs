@@ -413,9 +413,10 @@ async fn drain(listener: &Endpoint, target: EndpointId) -> Result<Drained> {
 /// One invocation: wait for a usable session, then park it.
 async fn lease(root: &Path, a: &mut Admission<'_>) -> Result<Duration> {
     let began = Instant::now();
-    let mut ch = timeout(Duration::from_mins(2), acquire(root, a))
+    let mut ch = timeout(Duration::from_mins(2), acquire(root, a, false))
         .await
-        .map_err(channel_error)??;
+        .map_err(channel_error)??
+        .ch;
     let took = began.elapsed();
     ch.send(&Frame::Close).await?;
     if !matches!(ch.receive().await?, Frame::Closed) {

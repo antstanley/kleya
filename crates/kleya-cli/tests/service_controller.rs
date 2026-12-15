@@ -27,7 +27,7 @@ impl Fixture {
     async fn new() -> Result<Self> {
         let dir = tempfile::tempdir()?;
         let controller = Endpoint::builder(presets::Minimal)
-            .alpns(vec![wire::ALPN.to_vec()])
+            .alpns(vec![wire::ALPN.to_vec(), wire::ALPN_V1.to_vec()])
             .bind()
             .await
             .map_err(channel_error)?;
@@ -58,20 +58,33 @@ impl Fixture {
     }
 
     async fn connect(&self) -> Result<Connection> {
+        self.connect_as(true).await
+    }
+
+    /// As a current service, or as an earlier release that offers only the
+    /// earlier protocol.
+    async fn connect_as(&self, current: bool) -> Result<Connection> {
         let mut address = EndpointAddr::new(self.controller.id());
         for addr in self.controller.bound_sockets() {
             if addr.is_ipv4() {
                 address = address.with_ip_addr(([127, 0, 0, 1], addr.port()).into());
             }
         }
+        if current {
+            return wire::dial(&self.service, address).await;
+        }
         self.service
-            .connect(address, wire::ALPN)
+            .connect(address, wire::ALPN_V1)
             .await
             .map_err(channel_error)
     }
 
     async fn dial(&self) -> Result<(Connection, Control)> {
-        let conn = self.connect().await?;
+        self.dial_as(true).await
+    }
+
+    async fn dial_as(&self, current: bool) -> Result<(Connection, Control)> {
+        let conn = self.connect_as(current).await?;
         let ch = pairing::service(
             &conn,
             self.service.id(),
@@ -165,6 +178,97 @@ async fn sends_machine_before_snapshot_and_waits_for_drain() -> Result<()> {
     .await
     .map_err(channel_error)??;
     assert_eq!(status, 0);
+    Ok(())
+}
+
+/// The first start leaves with the readiness check. A ready box then starts
+/// work one round trip after the session is in hand.
+#[tokio::test]
+async fn the_first_start_travels_ahead_of_the_readiness_reply() -> Result<()> {
+    for ready in [true, false] {
+        let f = Fixture::new().await?;
+        let machine = br#"{"version":1}"#;
+        let cancel = CancellationToken::new();
+        let client = f.run(
+            vec![Action::Configure(machine.to_vec())],
+            deadline(),
+            &cancel,
+        );
+        let peer = async {
+            let (c, mut ch) = f.dial().await?;
+            assert!(matches!(ch.receive().await?, Frame::Check));
+            // The check is still unanswered, and the start is already here.
+            let Frame::Start {
+                request: Request::Configure(payload),
+                ..
+            } = ch.receive().await?
+            else {
+                return Err(protocol());
+            };
+            ch.send(&Frame::Ready(ready)).await?;
+            if !ready {
+                // Told the box is not ready, the controller sends no payload.
+                assert!(c.accept_uni().await.is_err());
+                return Ok(());
+            }
+            assert_eq!(payload.receive(&c, wire::MACHINE).await?, machine);
+            ch.send(&Frame::Finished(0)).await?;
+            assert!(matches!(ch.receive().await?, Frame::Close));
+            ch.send(&Frame::Closed).await?;
+            Ok::<_, Error>(())
+        };
+        let (result, peer) = timeout(Duration::from_secs(12), async {
+            tokio::join!(client, peer)
+        })
+        .await
+        .map_err(channel_error)?;
+        peer?;
+        if ready {
+            assert_eq!(result?, 0);
+        } else {
+            assert!(matches!(result, Err(Error::CloudInitFailed { .. })));
+        }
+    }
+    Ok(())
+}
+
+/// A service of an earlier release is never asked to compress.
+#[tokio::test]
+async fn compression_is_asked_only_of_a_current_service() -> Result<()> {
+    for current in [true, false] {
+        let f = Fixture::new().await?;
+        let cancel = CancellationToken::new();
+        let client = f.run(
+            vec![Action::Exec(vec!["true".into()], false)],
+            deadline(),
+            &cancel,
+        );
+        let peer = async {
+            let (c, mut ch) = f.dial_as(current).await?;
+            assert_eq!(wire::current(&c), current);
+            assert!(matches!(ch.receive().await?, Frame::Check));
+            ch.send(&Frame::Ready(true)).await?;
+            let Frame::Start {
+                request: Request::Run {
+                    zstd, pty: None, ..
+                },
+                ..
+            } = ch.receive().await?
+            else {
+                return Err(protocol());
+            };
+            assert_eq!(zstd, current);
+            c.close(1u32.into(), b"seen enough");
+            Ok::<_, Error>(())
+        };
+        let (result, peer) = timeout(Duration::from_secs(12), async {
+            tokio::join!(client, peer)
+        })
+        .await
+        .map_err(channel_error)?;
+        peer?;
+        assert!(matches!(result, Err(Error::Io(_))));
+    }
     Ok(())
 }
 
@@ -269,6 +373,7 @@ async fn silent_peer_expires_one_minute_after_issuance() -> Result<()> {
     ch.send(&Frame::Hello {
         instance: f.binding.instance.clone(),
         nonce: f.binding.nonce.clone(),
+        boot: None,
     })
     .await?;
     let started = Instant::now();

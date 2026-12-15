@@ -1,8 +1,10 @@
 //! Framed control messages and bounded, role-tagged QUIC payload streams.
 use super::{digest, failure};
 use iroh::{
-    endpoint::{presets, Connection, QuicTransportConfig, RecvStream, SendStream, VarInt},
-    Endpoint, SecretKey,
+    endpoint::{
+        presets, ConnectOptions, Connection, QuicTransportConfig, RecvStream, SendStream, VarInt,
+    },
+    Endpoint, EndpointAddr, SecretKey,
 };
 use kleya_core::{
     remote::{Enrollment, FILE_MAX, FRAME_MAX},
@@ -12,7 +14,13 @@ use serde::{Deserialize, Serialize};
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-pub const ALPN: &[u8] = b"kleya/remote/1";
+/// The current protocol. Its additions are stream compression, a service
+/// that names its run and remembers started operations across connections,
+/// and with them a first operation sent ahead of the replies before it.
+pub const ALPN: &[u8] = b"kleya/remote/2";
+/// The protocol of earlier releases. Either end still accepts it from a
+/// peer that offers nothing newer, and then uses none of the additions.
+pub const ALPN_V1: &[u8] = b"kleya/remote/1";
 pub const INPUT: u8 = 1;
 pub const OUTPUT: u8 = 2;
 pub const STDERR: u8 = 3;
@@ -48,9 +56,27 @@ pub async fn endpoint(key: SecretKey, listen: bool) -> Result<Endpoint> {
         .build();
     builder = builder.transport_config(transport);
     if listen {
-        builder = builder.alpns(vec![ALPN.to_vec()]);
+        // The accepting end chooses, so the current protocol comes first.
+        builder = builder.alpns(vec![ALPN.to_vec(), ALPN_V1.to_vec()]);
     }
     builder.bind().await.map_err(channel_error)
+}
+
+/// Dial offering both protocols. The accepting end picks the newest it has.
+pub async fn dial(endpoint: &Endpoint, peer: impl Into<EndpointAddr>) -> Result<Connection> {
+    let options = ConnectOptions::new().with_additional_alpns(vec![ALPN_V1.to_vec()]);
+    endpoint
+        .connect_with_opts(peer, ALPN, options)
+        .await
+        .map_err(channel_error)?
+        .await
+        .map_err(channel_error)
+}
+
+/// Whether both ends of this connection speak the current protocol.
+#[must_use]
+pub fn current(conn: &Connection) -> bool {
+    conn.alpn() == ALPN
 }
 
 #[derive(Serialize, Deserialize)]
@@ -103,6 +129,10 @@ pub enum Request {
         argv: Vec<String>,
         pty: Option<Size>,
         term: Option<String>,
+        /// Each of the program's three streams is one zstd frame. Only sent
+        /// as true, and only on the current protocol.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        zstd: bool,
     },
     Shell {
         size: Size,
@@ -118,6 +148,9 @@ pub enum Frame {
     Hello {
         instance: String,
         nonce: String,
+        /// Names this run of the service. Only sent on the current protocol.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        boot: Option<String>,
     },
     Challenge {
         envelope: String,
@@ -148,6 +181,9 @@ pub enum Frame {
     Parked,
     Close,
     Closed,
+    /// From the local daemon only: the parked session did not answer, and
+    /// nothing sent on it since the lease began will be answered.
+    Stale,
 }
 
 pub struct Control<W = SendStream, R = RecvStream> {
@@ -280,8 +316,17 @@ mod tests {
         Ok(())
     }
     pub(super) async fn pair() -> Result<(Endpoint, Endpoint, Connection, Connection)> {
+        pair_as(&[ALPN, ALPN_V1], true).await
+    }
+
+    /// `accepts` is what the controller's end speaks. The service's end
+    /// offers both protocols, or as an earlier release only the first.
+    async fn pair_as(
+        accepts: &[&[u8]],
+        both: bool,
+    ) -> Result<(Endpoint, Endpoint, Connection, Connection)> {
         let a = Endpoint::builder(presets::Minimal)
-            .alpns(vec![ALPN.to_vec()])
+            .alpns(accepts.iter().map(|alpn| alpn.to_vec()).collect())
             .bind()
             .await
             .map_err(channel_error)?;
@@ -295,7 +340,13 @@ mod tests {
             }
         }
         let (client, server) = tokio::try_join!(
-            async { b.connect(address, ALPN).await.map_err(channel_error) },
+            async {
+                if both {
+                    dial(&b, address).await
+                } else {
+                    b.connect(address, ALPN_V1).await.map_err(channel_error)
+                }
+            },
             async {
                 a.accept()
                     .await
@@ -306,6 +357,132 @@ mod tests {
         )?;
         assert_eq!(server.remote_id(), b.id());
         Ok((a, b, client, server))
+    }
+
+    #[tokio::test]
+    async fn either_end_falls_back_to_the_earlier_protocol() -> Result<()> {
+        let both: &[&[u8]] = &[ALPN, ALPN_V1];
+        // What the controller accepts, what the service offers, the outcome.
+        for (accepts, offers, now) in [
+            (both, true, true),
+            (both, false, false),
+            (&[ALPN_V1][..], true, false),
+        ] {
+            let (_a, _b, client, server) = pair_as(accepts, offers).await?;
+            assert_eq!(current(&client), now);
+            assert_eq!(current(&server), now);
+            // Whichever was chosen, a payload stream arrives whole.
+            upload(&client, JOB, b"abc\x00\xff").await?;
+            let seen = Payload::new(b"abc\x00\xff").receive(&server, JOB).await?;
+            assert_eq!(seen, b"abc\x00\xff");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn frames_without_the_additions_keep_their_earlier_encoding() -> Result<()> {
+        let text = |frame: &Frame| serde_json::to_string(frame).map_err(|_| protocol());
+        let run = |zstd| Frame::Start {
+            id: "1".into(),
+            request: Request::Run {
+                argv: vec!["x".into()],
+                pty: None,
+                term: None,
+                zstd,
+            },
+        };
+        let earlier =
+            r#"{"Start":{"id":"1","request":{"Run":{"argv":["x"],"pty":null,"term":null}}}}"#;
+        assert_eq!(text(&run(false))?, earlier);
+        assert!(text(&run(true))?.contains(r#""zstd":true"#));
+        let hello = |boot| Frame::Hello {
+            instance: "i".into(),
+            nonce: "n".into(),
+            boot,
+        };
+        assert_eq!(
+            text(&hello(None))?,
+            r#"{"Hello":{"instance":"i","nonce":"n"}}"#
+        );
+        assert!(text(&hello(Some("b".into())))?.contains(r#""boot":"b""#));
+        // What an earlier peer sends still parses, and asks for no compression.
+        let parsed: Frame = serde_json::from_str(earlier).map_err(|_| protocol())?;
+        assert!(matches!(
+            parsed,
+            Frame::Start {
+                request: Request::Run { zstd: false, .. },
+                ..
+            }
+        ));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_start_already_seen_is_refused_on_a_later_session() -> Result<()> {
+        use crate::remote::{
+            daemon,
+            storage::MachineStore,
+            trust::{self, Binding, State},
+        };
+        let (a, _b, client, server) = pair().await?;
+        let tmp = tempfile::tempdir()?;
+        let store = MachineStore {
+            home: tmp.path(),
+            state: tmp.path(),
+        };
+        let path = tmp.path().join("binding");
+        let mut binding = Binding {
+            provider: "test".into(),
+            account: "test".into(),
+            region: "test".into(),
+            nonce: "1".repeat(64),
+            instance: "i-12345678".into(),
+            controller: a.id(),
+            service: None,
+            enrollment: Enrollment::Fingerprint,
+            state: State::Paired,
+            delivery_key: None,
+        };
+        let id = hex::encode(trust::random()?);
+        let other = hex::encode(trust::random()?);
+        // Each round is a new session of the same service run.
+        for (id, runs) in [(&id, true), (&id, false), (&other, true)] {
+            let service = async {
+                let mut ch = Control::open(&client).await?;
+                ch.send(&Frame::Paired).await?;
+                let check = async || true;
+                let ended = daemon::session(&client, &mut ch, &mut binding, &path, &store, check);
+                Ok::<_, Error>(ended.await)
+            };
+            let controller = async {
+                let mut ch = Control::accept(&server).await?;
+                assert!(matches!(ch.receive().await?, Frame::Paired));
+                ch.send(&Frame::Check).await?;
+                ch.send(&Frame::Start {
+                    id: id.clone(),
+                    request: Request::Terminal(vec!["x".into()]),
+                })
+                .await?;
+                assert!(matches!(ch.receive().await?, Frame::Ready(true)));
+                let reply = ch.receive().await;
+                if runs {
+                    // No terminal is configured, so the request itself fails.
+                    assert!(matches!(reply?, Frame::Invalid(_) | Frame::Failed(_)));
+                    ch.send(&Frame::Close).await?;
+                    assert!(matches!(ch.receive().await?, Frame::Closed));
+                } else {
+                    assert!(reply.is_err());
+                }
+                Ok::<_, Error>(())
+            };
+            let (ended, ()) = tokio::time::timeout(Duration::from_secs(15), async {
+                tokio::try_join!(service, controller)
+            })
+            .await
+            .map_err(channel_error)??;
+            assert_eq!(ended.is_ok(), runs);
+        }
+        Ok(())
     }
 
     #[tokio::test]
@@ -417,8 +594,17 @@ mod tests {
 
     #[tokio::test]
     async fn manual_and_binary_pipes() -> Result<()> {
+        binary_pipes(false).await
+    }
+
+    #[tokio::test]
+    async fn compressed_binary_pipes() -> Result<()> {
+        binary_pipes(true).await
+    }
+
+    async fn binary_pipes(zstd: bool) -> Result<()> {
         use crate::remote::{
-            pairing, process,
+            codec, pairing, process,
             trust::{Binding, State},
         };
         let (a, b, client, server) = pair().await?;
@@ -461,13 +647,15 @@ mod tests {
             "-c".into(),
             "cat; head -c 524288 /dev/zero >&2; printf end; exit 37".into(),
         ];
-        let child = process::pipes(&client, &mut ch, &settings, &argv, true);
+        let child = process::pipes(&client, &mut ch, &settings, &argv, true, zstd);
         let local = async {
-            upload(&server, INPUT, b"hi\x00\xff").await?;
-            let mut out = reader(&server, OUTPUT).await?;
-            let mut err = reader(&server, STDERR).await?;
-            let (stdout, stderr) = tokio::try_join!(out.read_to_end(128), err.read_to_end(524_288))
-                .map_err(channel_error)?;
+            let mut input = codec::writer(writer(&server, INPUT).await?, zstd);
+            input.write_all(b"hi\x00\xff").await?;
+            input.shutdown().await?;
+            let mut out = codec::reader(reader(&server, OUTPUT).await?, zstd);
+            let mut err = codec::reader(reader(&server, STDERR).await?, zstd);
+            let (mut stdout, mut stderr) = (Vec::new(), Vec::new());
+            tokio::try_join!(out.read_to_end(&mut stdout), err.read_to_end(&mut stderr))?;
             assert_eq!(stdout, b"hi\x00\xffend");
             assert_eq!(stderr, vec![0; 524_288]);
             Ok(())

@@ -14,13 +14,66 @@ use kleya_core::{
     remote::{validate_argv, Enrollment, EnrollmentProvider, FRAME_MAX},
     Error, Result,
 };
-use std::{collections::HashSet, io::Write, path::Path, process::Stdio, time::Duration};
+use std::{
+    collections::{HashSet, VecDeque},
+    io::Write,
+    path::Path,
+    process::Stdio,
+    sync::{Mutex, OnceLock, PoisonError},
+    time::Duration,
+};
 use tokio::process::Command;
 use tokio_util::sync::CancellationToken;
 
 const STATE: &str = "/var/lib/kleya";
 const HOME: &str = "/home/ec2-user";
 pub(super) const DIAL: Duration = Duration::from_secs(6);
+/// Operations remembered across connections. One invocation starts at most
+/// three, and a repeated start follows the first within seconds.
+const REMEMBERED: usize = 4096;
+
+/// Names this run of the service. A controller that must send a start again
+/// uses it to tell whether the service that may hold the first still runs.
+pub(super) fn boot() -> Result<&'static str> {
+    static BOOT: OnceLock<String> = OnceLock::new();
+    if let Some(boot) = BOOT.get() {
+        return Ok(boot);
+    }
+    let fresh = hex::encode(trust::random()?);
+    Ok(BOOT.get_or_init(|| fresh))
+}
+
+/// The operations this run has started, oldest first, on any connection. A
+/// start sent on a connection that then failed may still have arrived, so
+/// the same operation offered again on the next connection is refused.
+#[derive(Default)]
+struct Started {
+    known: HashSet<String>,
+    order: VecDeque<String>,
+}
+impl Started {
+    fn insert(&mut self, id: &str, limit: usize) -> bool {
+        if !self.known.insert(id.to_owned()) {
+            return false;
+        }
+        self.order.push_back(id.to_owned());
+        if self.order.len() > limit {
+            if let Some(oldest) = self.order.pop_front() {
+                self.known.remove(&oldest);
+            }
+        }
+        true
+    }
+}
+
+fn first_start(id: &str) -> bool {
+    static STARTED: OnceLock<Mutex<Started>> = OnceLock::new();
+    STARTED
+        .get_or_init(Mutex::default)
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .insert(id, REMEMBERED)
+}
 
 pub async fn run(fingerprint: bool, cancel: CancellationToken) -> Result<()> {
     let state = Path::new(STATE);
@@ -120,7 +173,7 @@ pub(super) async fn serve(
         // A dial that began while the controller was offline keeps trying stale
         // paths until the transport gives up. Bound it so a returning
         // controller is found by a fresh attempt.
-        let dial = tokio::time::timeout(DIAL, endpoint.connect(b.controller, wire::ALPN)).await;
+        let dial = tokio::time::timeout(DIAL, wire::dial(endpoint, b.controller)).await;
         if let Ok(Ok(c)) = dial {
             let paired =
                 tokio::time::timeout(Duration::from_secs(90), authenticate(endpoint, &c, b, path))
@@ -205,7 +258,7 @@ pub(super) async fn session(
             Frame::Start { id, request } => {
                 trust::nonce_bytes(&id)?;
                 starts += 1;
-                if starts > 3 || !seen.insert(id) {
+                if starts > 3 || !seen.insert(id.clone()) || !first_start(&id) {
                     return Err(protocol());
                 }
                 if matches!(request, Request::Revoke) {
@@ -290,17 +343,15 @@ async fn execute(
             };
             apply(c, ch, store, JobInput { document, script }).await
         }
-        Request::Run { argv, pty, term } => run_child(c, ch, store, argv, pty, term).await,
+        Request::Run {
+            argv,
+            pty,
+            term,
+            zstd,
+        } => run_child(c, ch, store, argv, pty, term, zstd).await,
         Request::Shell { size, term } => {
-            run_child(
-                c,
-                ch,
-                store,
-                vec!["/bin/zsh".into(), "-l".into()],
-                Some(size),
-                term,
-            )
-            .await
+            let argv = vec!["/bin/zsh".into(), "-l".into()];
+            run_child(c, ch, store, argv, Some(size), term, false).await
         }
         Request::Terminal(argv) => {
             validate_argv(&argv)?;
@@ -331,6 +382,7 @@ async fn run_child(
     argv: Vec<String>,
     pty: Option<wire::Size>,
     term: Option<String>,
+    zstd: bool,
 ) -> Result<Frame> {
     validate_argv(&argv)?;
     let mut settings = blocking(store, |s| Settings::resolve(s.home, &s.recover()?, None)).await?;
@@ -340,7 +392,7 @@ async fn run_child(
         }
         process::pty(c, ch, settings, argv, size).await?
     } else {
-        process::pipes(c, ch, &settings, &argv, true).await?
+        process::pipes(c, ch, &settings, &argv, true, zstd).await?
     };
     Ok(Frame::Finished(status))
 }
@@ -382,7 +434,7 @@ async fn apply(
             u16::try_from(index + 1).map_err(channel_error)?,
         ))
         .await?;
-        let code = process::pipes(c, ch, &settings, &argv, false).await?;
+        let code = process::pipes(c, ch, &settings, &argv, false, false).await?;
         ch.send(&Frame::StepDone).await?;
         if !matches!(ch.receive().await?, Frame::Drained) {
             return Err(protocol());
@@ -413,6 +465,26 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn a_started_operation_is_refused_again_until_it_is_forgotten() -> Result<()> {
+        let mut started = Started::default();
+        assert!(started.insert("a", 2));
+        assert!(!started.insert("a", 2));
+        assert!(started.insert("b", 2));
+        assert!(!started.insert("a", 2));
+        // The third pushes out the oldest, and only the oldest.
+        assert!(started.insert("c", 2));
+        assert!(!started.insert("b", 2));
+        assert!(started.insert("a", 2));
+        assert_eq!(started.known.len(), started.order.len());
+        let id = hex::encode(trust::random()?);
+        assert!(first_start(&id));
+        assert!(!first_start(&id));
+        assert_eq!(boot()?, boot()?);
+        assert!(trust::nonce_bytes(boot()?).is_ok());
+        Ok(())
     }
 
     #[test]

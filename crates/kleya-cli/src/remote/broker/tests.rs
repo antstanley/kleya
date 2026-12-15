@@ -26,7 +26,7 @@ async fn command(root: &Path, a: &mut Admission<'_>, action: Action) -> Result<i
 }
 
 async fn binary(root: &Path, a: &mut Admission<'_>) -> Result<()> {
-    let mut ch = acquire(root, a).await?;
+    let mut ch = acquire(root, a, false).await?.ch;
     for op in [STATUS, STOP] {
         let mut other = connect(root).await?.ok_or_else(protocol)?;
         request(&mut other, op).await?;
@@ -44,6 +44,7 @@ async fn binary(root: &Path, a: &mut Admission<'_>) -> Result<()> {
             ],
             pty: None,
             term: None,
+            zstd: false,
         },
     })
     .await?;
@@ -152,7 +153,7 @@ async fn one_dial_many_invocations() -> Result<()> {
         a.fingerprint = None;
         // A stale caller cannot select the parked peer with another nonce.
         a.record.nonce = "b".repeat(64);
-        assert!(acquire(&root, &mut a).await.is_err());
+        assert!(acquire(&root, &mut a, false).await.is_err());
         a.record.nonce = "a".repeat(64);
         let machine = br#"{"version":1,"env":{"PERSIST":"yes"}}"#;
         command(&root, &mut a, Action::Configure(machine.to_vec())).await?;
@@ -192,6 +193,143 @@ async fn one_dial_many_invocations() -> Result<()> {
     assert_eq!(copy.state, State::Revoked);
     assert!(!root.join(SOCKET).exists());
     Ok(())
+}
+
+/// Greet as a current service on its named run and pair by hand.
+async fn paired(c: &Connection, record: &Binding, boot: &str) -> Result<Control> {
+    let mut ch = Control::open(c).await?;
+    ch.send(&Frame::Hello {
+        instance: record.instance.clone(),
+        nonce: record.nonce.clone(),
+        boot: Some(boot.repeat(64)),
+    })
+    .await?;
+    assert!(matches!(ch.receive().await?, Frame::Commit(_)));
+    ch.send(&Frame::Paired).await?;
+    Ok(ch)
+}
+
+/// A parked service stops answering while a command's probe, check and
+/// start are already on their way to it. The service returns on a new
+/// connection, as the same run or after a restart.
+async fn parked_session_goes_silent(restarted: bool) -> Result<()> {
+    let home = tempfile::tempdir_in("/tmp")?;
+    let root = home.path().join("local");
+    storage::private_dir(&root)?;
+    let (listener, service, address) = endpoints().await?;
+    let mut record = binding(listener.id());
+    let greeting = record.clone();
+    let dir = root.join("aws/012345678901/eu-west-1");
+    storage::private_dir(&dir)?;
+    let path = dir.join("i-12345678.json");
+    record.save(&path)?;
+    let machine = br#"{"version":1}"#;
+    let peer = async {
+        let first = wire::dial(&service, address.clone()).await?;
+        let mut ch = paired(&first, &greeting, "1").await?;
+        // The enrolling invocation ends and leaves the session parked.
+        assert!(matches!(ch.receive().await?, Frame::Park));
+        ch.send(&Frame::Parked).await?;
+        // The next one's frames all arrive, and none is answered.
+        assert!(matches!(ch.receive().await?, Frame::Park));
+        assert!(matches!(ch.receive().await?, Frame::Check));
+        let Frame::Start { id, .. } = ch.receive().await? else {
+            return Err(protocol());
+        };
+        first.closed().await;
+        let second = wire::dial(&service, address.clone()).await?;
+        let mut ch = paired(&second, &greeting, if restarted { "2" } else { "1" }).await?;
+        if restarted {
+            // Nothing can say whether the first start ran. It is not repeated.
+            assert!(ch.receive().await.is_err());
+            return Ok(());
+        }
+        assert!(matches!(ch.receive().await?, Frame::Check));
+        ch.send(&Frame::Ready(true)).await?;
+        let Frame::Start {
+            id: again,
+            request: Request::Configure(payload),
+        } = ch.receive().await?
+        else {
+            return Err(protocol());
+        };
+        // The same operation, which a real service refuses had it run before.
+        assert_eq!(again, id);
+        assert_eq!(payload.receive(&second, wire::MACHINE).await?, machine);
+        ch.send(&Frame::Finished(0)).await?;
+        assert!(matches!(ch.receive().await?, Frame::Park));
+        ch.send(&Frame::Parked).await?;
+        Ok::<_, kleya_core::Error>(())
+    };
+    let local = async {
+        while !root.join(SOCKET).exists() {
+            tokio::task::yield_now().await;
+        }
+        let fp = digest(service.id().as_bytes());
+        let mut a = Admission {
+            record: &mut record,
+            path: &path,
+            fingerprint: Some(&fp),
+            provider: None,
+        };
+        command(&root, &mut a, Action::Enroll).await?;
+        a.fingerprint = None;
+        let result = command(&root, &mut a, Action::Configure(machine.to_vec())).await;
+        if restarted {
+            assert!(
+                matches!(result, Err(kleya_core::Error::Io(e)) if e.to_string().contains("restarted"))
+            );
+        } else {
+            assert_eq!(result?, 0);
+        }
+        Ok::<_, kleya_core::Error>(())
+    };
+    timeout(Duration::from_secs(30), async {
+        tokio::select! {
+            result=serve(&root,&listener)=>result,
+            result=async{tokio::try_join!(peer,local)}=>result.map(|_|()),
+        }
+    })
+    .await
+    .map_err(channel_error)?
+}
+
+#[tokio::test]
+async fn a_silent_parked_session_gives_way_to_the_next_dial() -> Result<()> {
+    Box::pin(parked_session_goes_silent(false)).await
+}
+
+#[tokio::test]
+async fn a_start_is_not_repeated_to_a_restarted_service() -> Result<()> {
+    Box::pin(parked_session_goes_silent(true)).await
+}
+
+#[tokio::test]
+async fn an_earlier_release_may_ask_status_or_stop_but_not_lease() -> Result<()> {
+    for (magic, op, known) in [
+        (MAGIC, USE, true),
+        (MAGIC_V1, STATUS, true),
+        (MAGIC_V1, STOP, true),
+        (MAGIC_V1, USE, false),
+        (&b"kleya/local/0"[..], STATUS, false),
+    ] {
+        let (mut near, mut far) = UnixStream::pair()?;
+        near.write_all(magic).await?;
+        near.write_u8(op).await?;
+        assert_eq!(header(&mut far).await.ok(), known.then_some(op));
+    }
+    // A daemon that hangs up on both greetings is reported, not waited for.
+    let home = tempfile::tempdir_in("/tmp")?;
+    let listener = UnixListener::bind(home.path().join(SOCKET))?;
+    let hang_up = async {
+        while let Ok(accepted) = listener.accept().await {
+            drop(accepted);
+        }
+    };
+    tokio::select! {
+        ()=hang_up=>Err(protocol()),
+        answer=ask(home.path(),STATUS)=>{assert!(answer.is_err());Ok(())}
+    }
 }
 
 #[tokio::test]
@@ -279,6 +417,7 @@ async fn greets(
     ch.send(&Frame::Hello {
         instance: record.instance.clone(),
         nonce: record.nonce.clone(),
+        boot: Some("0".repeat(64)),
     })
     .await?;
     c.closed().await;
@@ -529,6 +668,7 @@ async fn a_greeting_keeps_its_place_for_its_grace() -> Result<()> {
         ch.send(&Frame::Hello {
             instance: record.instance.clone(),
             nonce: record.nonce.clone(),
+            boot: Some("0".repeat(64)),
         })
         .await?;
         std::future::pending::<Result<()>>().await
@@ -650,6 +790,7 @@ async fn reuse_requires_a_responsive_peer() -> Result<()> {
             control,
             heartbeat: None,
             target: binding(listener.id()),
+            boot: [0; 32],
         };
         assert!(session.responsive().await);
         assert!(!session.responsive().await);

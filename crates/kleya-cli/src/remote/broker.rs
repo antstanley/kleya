@@ -47,7 +47,11 @@ const _: () = assert!(dials::GRACE.as_secs() < HELLO.as_secs());
 const FD_SCAN: i32 = 4096;
 // A socket address holds the path and its terminating NUL.
 const SUN_PATH: usize = if cfg!(target_os = "linux") { 108 } else { 104 };
-const MAGIC: &[u8] = b"kleya/local/1";
+// Raised with any change to what an invocation and the daemon say to each
+// other. Status and stop are unchanged and still understood under the
+// earlier greeting, so either release can stop the other's daemon.
+const MAGIC: &[u8] = b"kleya/local/2";
+const MAGIC_V1: &[u8] = b"kleya/local/1";
 const USE: u8 = 1;
 const STATUS: u8 = 2;
 const STOP: u8 = 3;
@@ -190,6 +194,26 @@ async fn request(s: &mut UnixStream, op: u8) -> Result<()> {
     Ok(())
 }
 
+/// Ask a running daemon for its session count, or to stop. A daemon of an
+/// earlier release hangs up on the current greeting and answers its own.
+async fn ask(root: &Path, op: u8) -> Result<Option<u8>> {
+    for magic in [MAGIC, MAGIC_V1] {
+        let Some(mut socket) = connect(root).await? else {
+            return Ok(None);
+        };
+        let answer = timeout(Duration::from_secs(3), async {
+            socket.write_all(magic).await?;
+            socket.write_u8(op).await?;
+            socket.read_u8().await
+        })
+        .await;
+        if let Ok(Ok(count)) = answer {
+            return Ok(Some(count));
+        }
+    }
+    Err(unavailable())
+}
+
 async fn host(root: &Path, cancel: CancellationToken) -> Result<i32> {
     storage::private_dir(root)?;
     let _owner = claim(&root.join("daemon")).await?;
@@ -235,16 +259,10 @@ pub async fn manage(action: DaemonCommand, cancel: CancellationToken) -> Result<
     } else {
         None
     };
-    let Some(mut socket) = connect(&root).await? else {
+    let Some(count) = ask(&root, if stop { STOP } else { STATUS }).await? else {
         println!("stopped");
         return Ok(0);
     };
-    let count = timeout(Duration::from_secs(3), async {
-        request(&mut socket, if stop { STOP } else { STATUS }).await?;
-        Ok::<_, kleya_core::Error>(socket.read_u8().await?)
-    })
-    .await
-    .map_err(|_| unavailable())??;
     if count == u8::MAX {
         if stop {
             return Err(failure("Kleya endpoint is busy"));
@@ -279,7 +297,20 @@ pub(super) async fn stream(root: &Path, role: u8) -> Result<UnixStream> {
     Ok(s)
 }
 
-pub(super) async fn acquire(root: &Path, a: &mut Admission<'_>) -> Result<ClientControl> {
+/// One invocation's use of a session.
+pub(super) struct Lease {
+    pub ch: ClientControl,
+    /// Both ends of the session speak the current protocol.
+    pub current: bool,
+    /// Names the run of the service at the other end, zero if it gave none.
+    pub boot: [u8; 32],
+}
+
+/// With `ahead` the caller's first frames follow the daemon's own probe of a
+/// parked session without waiting for its answer. A session that proves dead
+/// then answers them with [`Frame::Stale`]. Without it the daemon hands over
+/// only a session that has already answered.
+pub(super) async fn acquire(root: &Path, a: &mut Admission<'_>, ahead: bool) -> Result<Lease> {
     let mut socket = start(root).await?;
     request(&mut socket, USE).await?;
     let bytes = serde_json::to_vec(&a.record).map_err(|_| protocol())?;
@@ -287,9 +318,13 @@ pub(super) async fn acquire(root: &Path, a: &mut Admission<'_>) -> Result<Client
         .write_u16(u16::try_from(bytes.len()).map_err(channel_error)?)
         .await?;
     socket.write_all(&bytes).await?;
+    socket.write_u8(u8::from(ahead)).await?;
     let cached = socket.read_u8().await.map_err(|_| unavailable())?;
     let mut key = [0; 32];
     socket.read_exact(&mut key).await?;
+    let current = socket.read_u8().await? == 1;
+    let mut boot = [0; 32];
+    socket.read_exact(&mut boot).await?;
     let peer = EndpointId::from_bytes(&key).map_err(channel_error)?;
     let (rx, tx) = socket.into_split();
     let mut ch: ClientControl = Control {
@@ -301,7 +336,7 @@ pub(super) async fn acquire(root: &Path, a: &mut Admission<'_>) -> Result<Client
         1 if a.record.state == State::Paired && a.record.service == Some(peer) => (),
         _ => return Err(protocol()),
     }
-    Ok(ch)
+    Ok(Lease { ch, current, boot })
 }
 
 struct Session {
@@ -309,6 +344,7 @@ struct Session {
     control: Control,
     heartbeat: Option<JoinHandle<()>>,
     target: Binding,
+    boot: [u8; 32],
 }
 impl Session {
     fn live(&self) -> bool {
@@ -353,12 +389,23 @@ async fn hello(incoming: Incoming, b: Binding) -> Result<Session> {
     }
     let mut control = Control::accept(&conn).await?;
     match control.receive().await? {
-        Frame::Hello { instance, nonce } if instance == b.instance && nonce == b.nonce => {
+        Frame::Hello {
+            instance,
+            nonce,
+            boot,
+        } if instance == b.instance && nonce == b.nonce => {
+            // A current service names its run. An earlier one cannot.
+            let boot = match boot {
+                Some(boot) if wire::current(&conn) => trust::nonce_bytes(&boot)?,
+                None if !wire::current(&conn) => [0; 32],
+                _ => return Err(protocol()),
+            };
             Ok(Session {
                 conn,
                 control,
                 target: b,
                 heartbeat: None,
+                boot,
             })
         }
         _ => Err(protocol()),
@@ -529,7 +576,13 @@ async fn data(socket: &Socket, conn: &Connection) -> Result<()> {
     }
 }
 
-async fn bridge(session: &mut Session, s: &mut UnixStream, socket: &Socket) -> Result<()> {
+/// With `probed` a probe went to the session just before, unanswered so far.
+async fn bridge(
+    session: &mut Session,
+    s: &mut UnixStream,
+    socket: &Socket,
+    probed: bool,
+) -> Result<()> {
     let (mut reader, mut writer) = s.split();
     let tx = &mut session.control.tx;
     let rx = &mut session.control.rx;
@@ -548,6 +601,15 @@ async fn bridge(session: &mut Session, s: &mut UnixStream, socket: &Socket) -> R
         }
     };
     let back = async {
+        if probed {
+            // A parked service answers the probe ahead of anything the caller
+            // sent behind it, however long that work then takes.
+            let answer = timeout(PROBE, wire::receive(rx)).await;
+            if !matches!(answer, Ok(Ok(Frame::Parked))) {
+                wire::send(&mut writer, &Frame::Stale).await?;
+                return Err(protocol());
+            }
+        }
         loop {
             let frame = wire::receive(rx).await?;
             if matches!(frame, Frame::Parked) {
@@ -567,10 +629,11 @@ async fn bridge(session: &mut Session, s: &mut UnixStream, socket: &Socket) -> R
     }
 }
 
-async fn target(s: &mut UnixStream, endpoint: &Endpoint, root: &Path) -> Result<Binding> {
+async fn target(s: &mut UnixStream, endpoint: &Endpoint, root: &Path) -> Result<(Binding, bool)> {
     let n = s.read_u16().await?;
     let mut bytes = vec![0; usize::from(n)];
     s.read_exact(&mut bytes).await?;
+    let ahead = s.read_u8().await? == 1;
     let b: Binding = serde_json::from_slice(&bytes).map_err(|_| protocol())?;
     if b.state == State::Revoked || b.controller != endpoint.id() || b.provider != "aws" {
         return Err(protocol());
@@ -582,7 +645,7 @@ async fn target(s: &mut UnixStream, endpoint: &Endpoint, root: &Path) -> Result<
     if current != b {
         return Err(protocol());
     }
-    Ok(b)
+    Ok((b, ahead))
 }
 
 async fn lease(
@@ -592,15 +655,21 @@ async fn lease(
     s: &mut UnixStream,
     cache: &mut Vec<Session>,
 ) -> Result<()> {
-    let b = timeout(HELLO, target(s, endpoint, root))
+    let (b, ahead) = timeout(HELLO, target(s, endpoint, root))
         .await
         .map_err(channel_error)??;
     let mut parked = None;
+    let mut probed = false;
     let found = cache.iter().position(|entry| entry.matches(&b));
     if let Some(i) = found {
         let mut entry = cache.swap_remove(i);
         // Dropping a silent session closes it. The service then dials again.
-        if entry.responsive().await {
+        if ahead && wire::current(&entry.conn) {
+            // The answer is awaited while the caller's first frames travel
+            // behind the probe. Such a service refuses a start it has seen.
+            probed = entry.control.send(&Frame::Park).await.is_ok();
+            parked = probed.then_some(entry);
+        } else if entry.responsive().await {
             parked = Some(entry);
         }
     }
@@ -616,12 +685,14 @@ async fn lease(
     let socket = Socket::bind(root.join(DATA))?;
     s.write_u8(u8::from(cached)).await?;
     s.write_all(session.conn.remote_id().as_bytes()).await?;
+    s.write_u8(u8::from(wire::current(&session.conn))).await?;
+    s.write_all(&session.boot).await?;
     if !cached {
         timeout(Duration::from_secs(90), enroll(s, &mut session))
             .await
             .map_err(channel_error)??;
     }
-    bridge(&mut session, s, &socket).await?;
+    bridge(&mut session, s, &socket, probed).await?;
     if cache.len() >= 16 {
         cache.remove(0);
     }
@@ -632,10 +703,12 @@ async fn lease(
 async fn header(s: &mut UnixStream) -> Result<u8> {
     let mut bytes = [0; MAGIC.len()];
     s.read_exact(&mut bytes).await?;
-    if bytes != MAGIC {
-        return Err(protocol());
+    let op = s.read_u8().await?;
+    if bytes == MAGIC || (bytes == MAGIC_V1 && op != USE) {
+        Ok(op)
+    } else {
+        Err(protocol())
     }
-    Ok(s.read_u8().await?)
 }
 
 async fn serve(root: &Path, endpoint: &Endpoint) -> Result<()> {

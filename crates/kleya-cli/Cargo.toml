@@ -19,6 +19,7 @@ path = "src/main.rs"
 
 [dependencies]
 iroh = "1.7"
+async-compression = { version = "0.4", default-features = false, features = ["tokio", "zstd"] }
 tempfile = "3"
 zeroize = "1"
 portable-pty = "0.9"

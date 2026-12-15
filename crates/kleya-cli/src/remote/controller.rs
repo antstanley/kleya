@@ -1,7 +1,7 @@
 //! Local session. Only readiness has a startup deadline. Once dispatched,
 //! an operation is never automatically repeated.
 use super::{
-    failure, invalid,
+    codec, failure, invalid,
     pairing::Admission,
     process,
     storage::JobInput,
@@ -16,6 +16,7 @@ use kleya_core::{
 };
 use std::{
     cell::Cell,
+    collections::VecDeque,
     io::{self, Write},
     time::Duration,
 };
@@ -172,11 +173,16 @@ async fn forward_input(
     conn: &Link<'_>,
     tx: &mut (impl tokio::io::AsyncWrite + Unpin),
     pty: bool,
+    zstd: bool,
 ) -> Result<()> {
     let mut changes =
         tokio::signal::unix::signal(tokio::signal::unix::SignalKind::window_change())?;
     let feed = async {
+        // The compressor writes a block in pieces. One write of each keeps
+        // the transport from tracking every piece.
         let stream = conn.writer(wire::INPUT).await?;
+        let stream = tokio::io::BufWriter::with_capacity(process::GATHER, stream);
+        let stream = codec::writer(stream, zstd);
         // A child may stop reading early. Its output and status are still authoritative.
         let _ = process::source(io::stdin(), stream).await;
         std::future::pending::<Result<()>>().await
@@ -192,18 +198,18 @@ async fn forward_input(
     tokio::select! {r=feed=>r,r=resize=>r}
 }
 
-async fn foreground(conn: &Link<'_>, ch: &mut ClientControl, pty: bool) -> Result<i32> {
+async fn foreground(conn: &Link<'_>, ch: &mut ClientControl, pty: bool, zstd: bool) -> Result<i32> {
     let _raw = if pty {
         Some(terminal::RawTerminal::enter()?)
     } else {
         None
     };
     let output = async {
-        let out = conn.reader(wire::OUTPUT).await?;
+        let out = codec::reader(conn.reader(wire::OUTPUT).await?, zstd);
         if pty {
             process::sink(out, io::stdout()).await?;
         } else {
-            let err = conn.reader(wire::STDERR).await?;
+            let err = codec::reader(conn.reader(wire::STDERR).await?, zstd);
             tokio::try_join!(
                 process::sink(out, io::stdout()),
                 process::sink(err, io::stderr())
@@ -218,7 +224,7 @@ async fn foreground(conn: &Link<'_>, ch: &mut ClientControl, pty: bool) -> Resul
         }
     };
     tokio::select! {
-    result=forward_input(conn,&mut ch.tx,pty)=>{result?;Err(protocol())}
+    result=forward_input(conn,&mut ch.tx,pty,zstd)=>{result?;Err(protocol())}
     result=async{tokio::try_join!(output,status)}=>Ok(result?.1),
     }
 }
@@ -231,7 +237,7 @@ impl Action {
         validate_argv(args)?;
         let frame = Frame::Start {
             id: "0".repeat(64),
-            request: self.request()?,
+            request: self.request(true)?,
         };
         if serde_json::to_vec(&frame).map_err(|_| protocol())?.len() > FRAME_MAX {
             return Err(invalid(
@@ -241,7 +247,17 @@ impl Action {
         Ok(())
     }
 
-    fn request(&self) -> Result<Request> {
+    /// Whether this action's streams are compressed on a session where both
+    /// ends speak the current protocol. A terminal's echo is never held back.
+    /// Above about 2 Gbit/s the compressor is slower than the link, so an
+    /// operator on such a link may turn it off.
+    fn zstd(&self, current: bool) -> bool {
+        current
+            && matches!(self, Self::Exec(_, false))
+            && std::env::var_os("KLEYA_NO_COMPRESSION").is_none_or(|v| v != "1")
+    }
+
+    fn request(&self, current: bool) -> Result<Request> {
         let term = || std::env::var("TERM").ok();
         Ok(match self {
             Self::Enroll => return Err(protocol()),
@@ -254,6 +270,7 @@ impl Action {
                 argv: args.clone(),
                 pty: pty.then(terminal::dimensions).transpose()?,
                 term: pty.then(term).flatten(),
+                zstd: self.zstd(current),
             },
             Self::Shell => Request::Shell {
                 size: terminal::dimensions()?,
@@ -264,13 +281,14 @@ impl Action {
         })
     }
 
-    async fn finish(self, c: &Link<'_>, ch: &mut ClientControl) -> Result<i32> {
+    async fn finish(self, c: &Link<'_>, ch: &mut ClientControl, current: bool) -> Result<i32> {
+        let zstd = self.zstd(current);
         match self {
             Self::Enroll => return Err(protocol()),
             Self::Apply(input) => return job(c, ch, input).await,
             Self::Configure(input) => c.upload(wire::MACHINE, &input).await?,
-            Self::Shell => return foreground(c, ch, true).await,
-            Self::Exec(_, pty) => return foreground(c, ch, pty).await,
+            Self::Shell => return foreground(c, ch, true, false).await,
+            Self::Exec(_, pty) => return foreground(c, ch, pty, zstd).await,
             Self::Terminal(_) => {
                 let Frame::Created(reference) = response(ch.receive().await?)? else {
                     return Err(protocol());
@@ -332,59 +350,96 @@ impl Drop for Unconfirmed<'_> {
     }
 }
 
+/// One session as an invocation sees it.
+struct Session<'a> {
+    link: Link<'a>,
+    /// Both ends speak the current protocol.
+    current: bool,
+    /// The first operation's ID, the same if it must be sent again.
+    first: &'a str,
+    /// The local daemon found the parked session dead. Nothing ran on it.
+    stale: Cell<bool>,
+    settled: Cell<Option<i32>>,
+}
+
+fn unready() -> Error {
+    Error::CloudInitFailed {
+        status: "remote cloud-init failed".into(),
+    }
+}
+
+/// Run one started operation to its result, noting whether that is certain.
+async fn perform(
+    s: &Session<'_>,
+    ch: &mut ClientControl,
+    action: Action,
+    deadline: Instant,
+    pending: &mut Unconfirmed<'_>,
+) -> Result<i32> {
+    let revoke = matches!(action, Action::Revoke);
+    let future = action.finish(&s.link, ch, s.current);
+    let result = if revoke {
+        timeout_at(deadline, future)
+            .await
+            .map_err(|_| expired(false))?
+    } else {
+        future.await
+    };
+    let disconnected = matches!(&result, Err(Error::Io(e)) if matches!(e.kind(),
+        io::ErrorKind::UnexpectedEof | io::ErrorKind::BrokenPipe |
+        io::ErrorKind::ConnectionAborted | io::ErrorKind::ConnectionReset | io::ErrorKind::NotConnected));
+    pending.confirmed = result.is_ok()
+        || (!disconnected
+            && !matches!(s.link, Link::Direct(conn) if conn.close_reason().is_some()));
+    result
+}
+
+/// The readiness check and the first operation leave together, so a ready
+/// box starts work one round trip after the session is in hand. The service
+/// answers the check before it reads the start, and it runs nothing while
+/// not ready. An action stays in `actions` until its start is answered.
 async fn operations(
-    c: &Link<'_>,
+    s: &Session<'_>,
     ch: &mut ClientControl,
     a: &mut Admission<'_>,
-    actions: Vec<Action>,
+    actions: &mut VecDeque<Action>,
     deadline: Instant,
     work: bool,
-    settled: &Cell<Option<i32>>,
 ) -> Result<i32> {
+    let mut unread = work;
     if work {
-        timeout_at(deadline, async {
-            ch.send(&Frame::Check).await?;
-            if !matches!(ch.receive().await?, Frame::Ready(true)) {
-                return Err(Error::CloudInitFailed {
-                    status: "remote cloud-init failed".into(),
-                });
-            }
-            Ok(())
-        })
-        .await
-        .map_err(|_| expired(true))??;
+        ch.send(&Frame::Check).await?;
     }
     let mut code = 0;
-    for action in actions {
-        if matches!(action, Action::Enroll) {
-            continue;
-        }
+    let mut id = s.first.to_owned();
+    actions.retain(|action| !matches!(action, Action::Enroll));
+    while let Some(action) = actions.front() {
         let revoke = matches!(action, Action::Revoke);
-        let id = hex::encode(trust::random()?);
-        let request = action.request()?;
-        ch.send(&Frame::Start {
+        let request = action.request(s.current)?;
+        let start = Frame::Start {
             id: id.clone(),
             request,
-        })
-        .await?;
+        };
+        ch.send(&start).await?;
         let mut pending = Unconfirmed {
             confirmed: false,
             id: &id,
             instance: &a.record.instance,
         };
-        let future = action.finish(c, ch);
-        let result = if revoke {
-            timeout_at(deadline, future)
+        if std::mem::take(&mut unread) {
+            let reply = timeout_at(deadline, ch.receive())
                 .await
-                .map_err(|_| expired(false))?
-        } else {
-            future.await
-        };
-        let disconnected = matches!(&result, Err(Error::Io(e)) if matches!(e.kind(),
-            io::ErrorKind::UnexpectedEof | io::ErrorKind::BrokenPipe |
-            io::ErrorKind::ConnectionAborted | io::ErrorKind::ConnectionReset | io::ErrorKind::NotConnected));
-        pending.confirmed = result.is_ok()
-            || (!disconnected && !matches!(c, Link::Direct(conn) if conn.close_reason().is_some()));
+                .map_err(|_| expired(true))??;
+            if !matches!(reply, Frame::Ready(true)) {
+                // A service that is not ready runs nothing. After a stale
+                // session the caller offers this same operation again.
+                pending.confirmed = true;
+                s.stale.set(matches!(reply, Frame::Stale));
+                return Err(unready());
+            }
+        }
+        let action = actions.pop_front().ok_or_else(protocol)?;
+        let result = perform(s, ch, action, deadline, &mut pending).await;
         drop(pending);
         code = result?;
         if revoke {
@@ -394,17 +449,34 @@ async fn operations(
         if code != 0 {
             break;
         }
+        id = hex::encode(trust::random()?);
+    }
+    if unread {
+        let reply = timeout_at(deadline, ch.receive())
+            .await
+            .map_err(|_| expired(true))??;
+        if !matches!(reply, Frame::Ready(true)) {
+            s.stale.set(matches!(reply, Frame::Stale));
+            return Err(unready());
+        }
     }
     // Every requested operation has reported its result. The closing
     // handshake is a courtesy: a command that stops the service or the box
     // must still return its own status.
-    settled.set(Some(code));
+    s.settled.set(Some(code));
     let close = async {
         ch.send(&Frame::Close).await?;
         ch.receive().await
     };
     let _ = timeout(Duration::from_secs(5), close).await;
     Ok(code)
+}
+
+fn works(actions: &[Action]) -> bool {
+    actions.is_empty()
+        || actions
+            .iter()
+            .any(|op| !matches!(op, Action::Revoke | Action::Enroll))
 }
 
 pub async fn run(
@@ -414,23 +486,74 @@ pub async fn run(
     deadline: Instant,
     cancel: &CancellationToken,
 ) -> Result<i32> {
-    let work = actions
-        .iter()
-        .any(|op| !matches!(op, Action::Revoke | Action::Enroll))
-        || actions.is_empty();
+    let work = works(&actions);
     let instance = InstanceId::new(&a.record.instance)?;
     let (c, ch) = tokio::select! {
     ()=cancel.cancelled()=>return Err(Error::Cancelled{instance}),
     r=timeout_at(deadline,admit(endpoint,a))=>r.map_err(|_|expired(work))??,
     };
     let mut ch = ch.boxed();
-    let link = Link::Direct(&c);
-    let settled = Cell::new(None);
+    let first = hex::encode(trust::random()?);
+    let session = Session {
+        link: Link::Direct(&c),
+        current: wire::current(&c),
+        first: &first,
+        stale: Cell::new(false),
+        settled: Cell::new(None),
+    };
+    let mut actions = VecDeque::from(actions);
     tokio::select! {
     biased;
     ()=cancel.cancelled()=>{c.close(1u32.into(),b"cancelled");Err(Error::Cancelled{instance})}
-    r=operations(&link,&mut ch,a,actions,deadline,work,&settled)=>r,
-    _=wire::heartbeat(&c,true)=>settled.get().ok_or_else(||failure("lost service heartbeat")),
+    r=operations(&session,&mut ch,a,&mut actions,deadline,work)=>r,
+    _=wire::heartbeat(&c,true)=>session.settled.get().ok_or_else(||failure("lost service heartbeat")),
+    }
+}
+
+/// Run through the local daemon. A parked session is used without waiting
+/// to learn that it still answers. If it does not, the same first operation
+/// goes to the session the service dials next. That is safe only because a
+/// current service refuses a start it has already seen, and only while the
+/// service that may have seen it is the one still running.
+async fn attempts(
+    root: &std::path::Path,
+    a: &mut Admission<'_>,
+    actions: Vec<Action>,
+    deadline: Instant,
+) -> Result<i32> {
+    let work = works(&actions);
+    let first = hex::encode(trust::random()?);
+    let mut actions = VecDeque::from(actions);
+    let mut stale = None;
+    loop {
+        let lease = timeout_at(deadline, super::broker::acquire(root, a, work))
+            .await
+            .map_err(|_| expired(work))??;
+        if stale.is_some_and(|boot| !lease.current || boot != lease.boot) {
+            eprintln!(
+                "outcome unknown for operation {first} on {}",
+                a.record.instance
+            );
+            return Err(failure(
+                "the service restarted while a command was starting",
+            ));
+        }
+        let session = Session {
+            link: Link::Local(root),
+            current: lease.current,
+            first: &first,
+            stale: Cell::new(false),
+            settled: Cell::new(None),
+        };
+        let mut ch = lease.ch;
+        let result = operations(&session, &mut ch, a, &mut actions, deadline, work).await;
+        if !session.stale.get() {
+            return result;
+        }
+        if stale.is_some() {
+            return Err(failure("the service session stopped answering twice"));
+        }
+        stale = Some(lease.boot);
     }
 }
 
@@ -442,29 +565,10 @@ pub(super) async fn local(
     cancel: &CancellationToken,
 ) -> Result<i32> {
     let instance = InstanceId::new(&a.record.instance)?;
-    let work = actions.is_empty()
-        || actions
-            .iter()
-            .any(|op| !matches!(op, Action::Revoke | Action::Enroll));
-    let run = async {
-        let mut ch = timeout_at(deadline, super::broker::acquire(root, a))
-            .await
-            .map_err(|_| expired(work))??;
-        operations(
-            &Link::Local(root),
-            &mut ch,
-            a,
-            actions,
-            deadline,
-            work,
-            &Cell::new(None),
-        )
-        .await
-    };
     tokio::select! {
         biased;
         ()=cancel.cancelled()=>Err(Error::Cancelled{instance}),
-        result=run=>result,
+        result=attempts(root,a,actions,deadline)=>result,
     }
 }
 
@@ -481,6 +585,16 @@ mod tests {
             b"[step 3 stdout] one\n[step 3 stdout] two\n[step 3 stdout] partial\n[step 3 stdout] \xff"
         );
         Ok(())
+    }
+    #[test]
+    fn only_piped_programs_on_the_current_protocol_are_compressed() {
+        let piped = Action::Exec(vec!["x".into()], false);
+        assert!(piped.zstd(true));
+        assert!(!piped.zstd(false));
+        // A terminal's echo must not wait in a compressor.
+        assert!(!Action::Exec(vec!["x".into()], true).zstd(true));
+        assert!(!Action::Shell.zstd(true));
+        assert!(!Action::Revoke.zstd(true));
     }
     #[test]
     fn literal_command_limits_include_frame_overhead() -> Result<()> {
