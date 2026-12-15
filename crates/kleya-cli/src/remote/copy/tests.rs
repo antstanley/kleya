@@ -139,6 +139,25 @@ impl Rig {
         Ok((c, ch, request))
     }
 
+    /// A stand-in controller that sends one request to the real service loop.
+    async fn ask(&self, request: Request) -> Result<(Connection, Control)> {
+        let mut record = self.binding.clone();
+        let mut admission = Admission {
+            record: &mut record,
+            path: &self.record,
+            fingerprint: None,
+            provider: None,
+        };
+        let incoming = self.controller.accept().await.ok_or_else(protocol)?;
+        let c = incoming.await.map_err(channel_error)?;
+        let mut ch = admission.accept(&c).await?.ok_or_else(protocol)?;
+        ch.send(&Frame::Check).await?;
+        assert!(matches!(ch.receive().await?, Frame::Ready(true)));
+        let id = "7".repeat(64);
+        ch.send(&Frame::Start { id, request }).await?;
+        Ok((c, ch))
+    }
+
     async fn run(&self, actions: Vec<Action>) -> Result<i32> {
         let mut record = self.binding.clone();
         let mut admission = Admission {
@@ -586,5 +605,125 @@ fn one_copy_at_a_time_holds_a_partial_download() -> Result<()> {
     drop(first);
     assert_eq!(names(dir.path()), NONE);
     assert!(plan(":file", dest, false, true).is_ok());
+    Ok(())
+}
+
+fn store() -> Request {
+    Request::Store {
+        path: "file".into(),
+        name: "file".into(),
+        mode: 0o6755,
+        force: false,
+    }
+}
+
+/// Send `bytes` to the real service as a file and report `claim` for them.
+async fn stored(rig: &Rig, bytes: &[u8], claim: Sum) -> Result<Frame> {
+    let controller = async {
+        let (c, mut ch) = rig.ask(store()).await?;
+        assert!(matches!(ch.receive().await?, Frame::File { offset: 0, .. }));
+        wire::upload(&c, wire::STORE, bytes).await?;
+        ch.send(&Frame::Sent(claim)).await?;
+        let reply = ch.receive().await?;
+        c.close(0u32.into(), b"finished");
+        Ok::<_, Error>(reply)
+    };
+    let (reply, _) = timeout(Duration::from_secs(30), async {
+        tokio::join!(controller, rig.serve())
+    })
+    .await
+    .map_err(channel_error)?;
+    reply
+}
+
+#[tokio::test]
+async fn the_box_places_only_bytes_that_match_their_sum() -> Result<()> {
+    let rig = Rig::new().await?;
+    let data = noise(CHUNK + 9);
+    let whole = Sum {
+        size: data.len() as u64,
+        sha256: digest(&data),
+    };
+    let other = Sum {
+        size: whole.size,
+        sha256: digest(b"other"),
+    };
+    // Bytes that differ from the reported ones, then a stream that ended early.
+    for (bytes, claim) in [(&data[..], other), (&data[..CHUNK], whole.clone())] {
+        let reply = stored(&rig, bytes, claim).await?;
+        assert!(matches!(reply, Frame::Failed(reason) if reason.contains("failed verification")));
+        assert_eq!(names(&rig.home), NONE);
+    }
+    // Of the requested mode only the permission bits are applied.
+    let reply = stored(&rig, &data, whole).await?;
+    assert!(matches!(reply, Frame::Finished(0)));
+    assert_eq!(fs::read(rig.home.join("file"))?, data);
+    assert_eq!(fs::metadata(rig.home.join("file"))?.mode() & 0o7777, 0o755);
+    assert_eq!(names(&rig.home), ["file"]);
+    Ok(())
+}
+
+#[tokio::test]
+async fn an_interrupted_upload_leaves_nothing_on_the_box() -> Result<()> {
+    let rig = Rig::new().await?;
+    let controller = async {
+        let (c, mut ch) = rig.ask(store()).await?;
+        assert!(matches!(ch.receive().await?, Frame::File { offset: 0, .. }));
+        let mut stream = wire::writer(&c, wire::STORE).await?;
+        stream
+            .write_all(&noise(CHUNK * 3))
+            .await
+            .map_err(channel_error)?;
+        // Let the bytes arrive before the connection goes.
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let staged = names(&rig.home);
+        c.close(1u32.into(), b"lost");
+        Ok::<_, Error>(staged)
+    };
+    let (staged, _) = timeout(Duration::from_secs(30), async {
+        tokio::join!(controller, rig.serve())
+    })
+    .await
+    .map_err(channel_error)?;
+    let staged = staged?;
+    assert!(staged.len() == 1 && staged[0].starts_with(".kleya-"));
+    assert_eq!(names(&rig.home), NONE);
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_download_takes_only_permission_bits_from_the_box() -> Result<()> {
+    let rig = Rig::new().await?;
+    let dest = rig.local("file");
+    let action = plan(":file", &dest, false, false)?;
+    let peer = async {
+        let (c, mut ch, _) = rig.asked().await?;
+        ch.send(&Frame::File {
+            size: 4,
+            mode: 0o6755,
+            offset: 0,
+        })
+        .await?;
+        wire::upload(&c, wire::FETCH, b"data").await?;
+        ch.send(&Frame::Sent(Sum {
+            size: 4,
+            sha256: digest(b"data"),
+        }))
+        .await?;
+        ch.send(&Frame::Finished(0)).await?;
+        assert!(matches!(ch.receive().await?, Frame::Close));
+        ch.send(&Frame::Closed).await?;
+        c.closed().await;
+        Ok::<_, Error>(())
+    };
+    let (status, peer) = timeout(Duration::from_secs(30), async {
+        tokio::join!(rig.run(vec![action]), peer)
+    })
+    .await
+    .map_err(channel_error)?;
+    peer?;
+    assert_eq!(status?, 0);
+    assert_eq!(fs::read(&dest)?, b"data");
+    assert_eq!(fs::metadata(&dest)?.mode() & 0o7777, 0o755);
     Ok(())
 }
