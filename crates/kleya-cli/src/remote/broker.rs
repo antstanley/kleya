@@ -524,6 +524,14 @@ async fn data(socket: &Socket, conn: &Connection) -> Result<()> {
                     }
                 });
             }
+            wire::FETCH => {
+                let rx = wire::reader(conn, role).await?;
+                tasks.spawn(super::copy::relay_down(rx, stream));
+            }
+            wire::STORE => {
+                let tx = wire::writer(conn, role).await?;
+                tasks.spawn(super::copy::relay_up(stream, tx));
+            }
             _ => return Err(protocol()),
         }
     }

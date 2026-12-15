@@ -1,7 +1,7 @@
 //! Local session. Only readiness has a startup deadline. Once dispatched,
 //! an operation is never automatically repeated.
 use super::{
-    failure, invalid,
+    copy, failure, invalid,
     pairing::Admission,
     process,
     storage::JobInput,
@@ -30,10 +30,12 @@ pub enum Action {
     Shell,
     Terminal(Vec<String>),
     Revoke,
+    Download(Box<copy::Download>),
+    Upload(Box<copy::Upload>),
 }
 
 // The service is trusted, but its text still reaches a terminal.
-fn printable(reason: &str) -> String {
+pub(super) fn printable(reason: &str) -> String {
     reason
         .chars()
         .filter(|c| !c.is_control())
@@ -261,6 +263,8 @@ impl Action {
             },
             Self::Terminal(args) => Request::Terminal(args.clone()),
             Self::Revoke => Request::Revoke,
+            Self::Download(copy) => copy.request(),
+            Self::Upload(copy) => copy.request(),
         })
     }
 
@@ -282,6 +286,8 @@ impl Action {
                 return Ok(0);
             }
             Self::Revoke => (),
+            Self::Download(copy) => return copy.run(ch, c.reader(wire::FETCH)).await,
+            Self::Upload(copy) => return copy.run(ch, c.writer(wire::STORE)).await,
         }
         if !matches!(response(ch.receive().await?)?, Frame::Finished(0)) {
             return Err(protocol());
@@ -360,6 +366,8 @@ async fn operations(
             continue;
         }
         let revoke = matches!(action, Action::Revoke);
+        // A download changes nothing on the box, so its outcome is never in doubt.
+        let harmless = matches!(action, Action::Download(_));
         let id = hex::encode(trust::random()?);
         let request = action.request()?;
         ch.send(&Frame::Start {
@@ -368,7 +376,7 @@ async fn operations(
         })
         .await?;
         let mut pending = Unconfirmed {
-            confirmed: false,
+            confirmed: harmless,
             id: &id,
             instance: &a.record.instance,
         };
@@ -383,7 +391,8 @@ async fn operations(
         let disconnected = matches!(&result, Err(Error::Io(e)) if matches!(e.kind(),
             io::ErrorKind::UnexpectedEof | io::ErrorKind::BrokenPipe |
             io::ErrorKind::ConnectionAborted | io::ErrorKind::ConnectionReset | io::ErrorKind::NotConnected));
-        pending.confirmed = result.is_ok()
+        pending.confirmed = harmless
+            || result.is_ok()
             || (!disconnected && !matches!(c, Link::Direct(conn) if conn.close_reason().is_some()));
         drop(pending);
         code = result?;

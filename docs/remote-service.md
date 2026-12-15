@@ -88,6 +88,37 @@ For `kleya remote apply dev job.json`, place `prepare.sh` next to the local docu
 {"version":1,"env":{"RUST_BACKTRACE":"1"},"script":"prepare.sh","commands":[["git","--version"],["rustc","--version"]]}
 ```
 
+## Copy files
+
+```sh
+kleya remote copy dev :build/out.tar.zst ./out.tar.zst
+kleya remote copy dev :~/logs/run.csv ./logs/
+kleya remote copy dev ./patch.diff :
+kleya remote copy dev :data/big.bin . --resume
+```
+
+`kleya remote copy HANDLE SOURCE DEST` copies one regular file. Write the path on the box with a leading colon. Exactly one of the two paths has one. A relative path on the box starts in the directory a `remote exec` command starts in, which is the machine `cwd` or the development home. `:~/` means the development home and a lone `:` means that starting directory. Your shell leaves `~` alone after a colon. The box reads and writes as the development user, so a copy reaches only what a command run there could reach. Symlinks are followed. Directories, pipes and devices are refused.
+
+A copy goes through the same account check, trust record and readiness check as every other remote command, and works with or without the local daemon. It is binary safe and has no size limit. Each end holds at most about 1.5 MiB of the file at a time.
+
+The receiving end writes a temporary file beside the destination and hashes what it writes. The sending end reports the length and SHA-256 of what it read. Only when both match does the file get its final name, after an fsync and with the source's permission bits. Ownership and timestamps are not copied. A lost connection, Ctrl-C or a failed check removes the temporary file and leaves the destination name as it was. On success the command prints `copied N bytes sha256=HEX`, which you can compare with `sha256sum` on either side.
+
+An existing destination file is never replaced unless you pass `--force`. A destination that is a directory receives the file under its source name. Without `--force` a copy fails with status 2 before anything is transferred, and again at the last step if the file appeared in the meantime.
+
+`--resume` applies to copies from the box. The bytes are kept in `DEST.kleya-part` when the copy is interrupted, and the next run with `--resume` continues from them. The box first checks that its own file still begins with those bytes and starts over if it does not. The final check always covers the whole file. Copies to the box do not resume. Directories are not copied. Pack them with `tar` over `remote exec` first.
+
+| Failure | Message contains | Status |
+|---|---|---|
+| Source missing on either side | `source file not found` | 74 |
+| Source is a directory, pipe or device | `source is not a regular file` | 74 |
+| Source unreadable | `permission denied reading the source file` | 74 |
+| Destination directory missing or read-only | `destination directory not found`, `destination directory is not writable` | 74 |
+| Destination exists | `destination exists, pass --force to replace it` | 2 |
+| Connection lost during the copy | `remote channel interrupted` or `lost service heartbeat` | 74 |
+| Box or local daemon older than this command | `File copy needs this Kleya revision or later` | 74 |
+
+File copy adds requests to the existing protocol. The other commands keep working between an older and a newer end. A box that predates file copy closes the session when asked for one, and the command says so instead of waiting. Update the box, run `kleya daemon stop` so the next command starts a current local daemon, and retry.
+
 ## Optional external terminals
 
 Install and authenticate harnesses separately. For a persistent remote session, install [Rex for Linux](https://www.superlogical.com/rex/docs/linux/installation) on the box and add this field to your machine document. Reconfigure, then run `kleya remote terminal dev -- claude`. The returned session ID belongs to Rex. Use `kleya remote exec dev -- rex kill SESSION_ID` to close it.

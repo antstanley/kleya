@@ -1,6 +1,6 @@
 //! Remote systemd entry point and the authenticated operation loop.
 use super::{
-    failure, invalid, pairing,
+    copy, failure, invalid, pairing,
     process::{self, Settings},
     storage::{self, JobInput, MachineStore},
     terminal,
@@ -321,7 +321,26 @@ async fn execute(
             Ok(Frame::Created(terminal::launch(cmd, adapter.result).await?))
         }
         Request::Revoke => Err(protocol()),
+        Request::Fetch { path, resume } => {
+            let path = locate(store, &path).await?;
+            copy::fetch(c, ch, path, resume).await
+        }
+        Request::Store {
+            path,
+            name,
+            mode,
+            force,
+        } => {
+            let path = locate(store, &path).await?;
+            copy::store(c, ch, path, name, mode, force).await
+        }
     }
+}
+
+/// A copied file is found from the directory a remote command would start in.
+async fn locate(store: &MachineStore<'_>, path: &str) -> Result<std::path::PathBuf> {
+    let settings = blocking(store, |s| Settings::resolve(s.home, &s.recover()?, None)).await?;
+    copy::resolve(store.home, &settings.cwd, path)
 }
 
 async fn run_child(

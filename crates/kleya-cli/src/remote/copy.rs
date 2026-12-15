@@ -1,0 +1,605 @@
+//! Streamed, verified copy of one regular file in either direction. Neither
+//! end holds more than a few chunks. The receiver gives the bytes their final
+//! name only once the sender's length and SHA-256 match its own.
+use super::{
+    controller::{printable, Action},
+    failure, invalid,
+    wire::{self, channel_error, protocol, ClientControl, Control, Frame, Request, Sum},
+};
+use iroh::endpoint::{Connection, RecvStream, SendStream};
+use kleya_core::{Error, Result};
+use nix::libc::{O_NOFOLLOW, O_NONBLOCK};
+use ring::digest::{Context, SHA256};
+use std::{
+    fs::{self, File, OpenOptions, Permissions},
+    future::Future,
+    io::{self, ErrorKind, Read, Seek, SeekFrom, Write},
+    os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt},
+    path::{Path, PathBuf},
+};
+use tempfile::TempPath;
+use tokio::{
+    io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader},
+    net::UnixStream,
+    sync::mpsc,
+};
+
+/// File bytes move in pieces of this size, a few of them queued at a time.
+pub const CHUNK: usize = 256 * 1024;
+const QUEUE: usize = 4;
+const PATH_MAX: usize = 4096;
+const PART: &str = ".kleya-part";
+const EXISTS: &str = "destination exists, pass --force to replace it";
+const MISMATCH: &str = "copy failed verification, the destination was left unchanged";
+const SKEW: &str = "the session ended before the box accepted the copy. File copy needs this \
+    Kleya revision or later on the box and in the local daemon. Update the box, run kleya \
+    daemon stop and retry";
+
+fn sum(size: u64, hash: Context) -> Sum {
+    Sum {
+        size,
+        sha256: hex::encode(hash.finish()),
+    }
+}
+
+fn joined<T>(task: std::result::Result<Result<T>, tokio::task::JoinError>) -> Result<T> {
+    task.map_err(channel_error)?
+}
+
+/// Hash `source` to its end and return the number of bytes read.
+fn absorb(mut source: impl Read, hash: &mut Context) -> io::Result<u64> {
+    let mut chunk = vec![0; CHUNK];
+    let mut size = 0;
+    loop {
+        match source.read(&mut chunk) {
+            Ok(0) => return Ok(size),
+            Ok(n) => {
+                hash.update(&chunk[..n]);
+                size += n as u64;
+            }
+            Err(e) if e.kind() == ErrorKind::Interrupted => (),
+            Err(e) => return Err(e),
+        }
+    }
+}
+
+/// Read `file` from its position to its end onto `stream`. `hash` and `size`
+/// already cover every byte before that position.
+pub async fn send(
+    mut file: File,
+    mut hash: Context,
+    mut size: u64,
+    stream: &mut (impl AsyncWrite + Unpin),
+) -> Result<Sum> {
+    let (tx, mut rx) = mpsc::channel::<Vec<u8>>(QUEUE);
+    let reader = tokio::task::spawn_blocking(move || loop {
+        let mut chunk = vec![0; CHUNK];
+        match file.read(&mut chunk) {
+            Ok(0) => return Ok(sum(size, hash)),
+            Ok(n) => chunk.truncate(n),
+            Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+            Err(e) => return Err(Error::Io(e)),
+        }
+        hash.update(&chunk);
+        size += chunk.len() as u64;
+        if tx.blocking_send(chunk).is_err() {
+            return Err(channel_error(()));
+        }
+    });
+    while let Some(chunk) = rx.recv().await {
+        stream.write_all(&chunk).await.map_err(channel_error)?;
+    }
+    joined(reader.await)
+}
+
+/// Fill `chunk` from `stream`. A short count means the stream has ended.
+async fn fill(stream: &mut (impl AsyncRead + Unpin), chunk: &mut [u8]) -> Result<usize> {
+    let mut filled = 0;
+    while filled < chunk.len() {
+        let n = stream
+            .read(&mut chunk[filled..])
+            .await
+            .map_err(channel_error)?;
+        if n == 0 {
+            break;
+        }
+        filled += n;
+    }
+    Ok(filled)
+}
+
+/// Append `stream` to its end onto `file`, which already holds the bytes that
+/// `hash` and `size` cover. Returns the file with the sum of all it now holds.
+pub async fn receive(
+    stream: &mut (impl AsyncRead + Unpin),
+    mut file: File,
+    mut hash: Context,
+    mut size: u64,
+) -> Result<(File, Sum)> {
+    let (tx, mut rx) = mpsc::channel::<Vec<u8>>(QUEUE);
+    let writer = tokio::task::spawn_blocking(move || {
+        while let Some(chunk) = rx.blocking_recv() {
+            file.write_all(&chunk)?;
+            hash.update(&chunk);
+            size += chunk.len() as u64;
+        }
+        Ok::<_, Error>((file, sum(size, hash)))
+    });
+    let read = async {
+        loop {
+            let mut chunk = vec![0; CHUNK];
+            let filled = fill(stream, &mut chunk).await?;
+            chunk.truncate(filled);
+            // A closed queue means the writer failed. Its error is reported below.
+            if (filled > 0 && tx.send(chunk).await.is_err()) || filled < CHUNK {
+                return Ok::<_, Error>(());
+            }
+        }
+    };
+    let ended = read.await;
+    drop(tx);
+    // Everything that arrived is written before a lost stream is reported.
+    let written = joined(writer.await);
+    ended?;
+    written
+}
+
+fn parent(path: &Path) -> &Path {
+    match path.parent() {
+        Some(dir) if !dir.as_os_str().is_empty() => dir,
+        _ => Path::new("."),
+    }
+}
+
+fn unwritable(e: io::Error) -> Error {
+    match e.kind() {
+        ErrorKind::NotFound => failure("destination directory not found"),
+        ErrorKind::PermissionDenied => failure("destination directory is not writable"),
+        _ => e.into(),
+    }
+}
+
+/// Received bytes under a temporary name beside their destination.
+pub struct Landing {
+    path: PathBuf,
+    stage: Option<TempPath>,
+    force: bool,
+    resume: bool,
+}
+
+impl Drop for Landing {
+    fn drop(&mut self) {
+        // Only the bytes of a resumable download outlive a failed copy, and
+        // only under their own name.
+        let Some(stage) = self.stage.take() else {
+            return;
+        };
+        if self.resume && stage.metadata().is_ok_and(|meta| meta.len() > 0) {
+            if let Ok(kept) = stage.keep() {
+                eprintln!(
+                    "partial copy kept in {}, repeat the command with --resume to continue",
+                    kept.display()
+                );
+            }
+        }
+    }
+}
+
+impl Landing {
+    /// Settle the final name, refuse to replace a file unless forced and
+    /// create the temporary one. `name` applies when `path` is a directory.
+    pub fn open(path: &Path, name: &str, force: bool, resume: bool) -> Result<(Self, File)> {
+        let mut path = path.to_owned();
+        if path.is_dir() {
+            if Path::new(name).file_name().and_then(|n| n.to_str()) != Some(name) {
+                return Err(invalid("expected a plain file name"));
+            }
+            path.push(name);
+        } else if path.as_os_str().as_encoded_bytes().ends_with(b"/") {
+            return Err(failure("destination directory not found"));
+        }
+        match fs::symlink_metadata(&path) {
+            Ok(meta) if meta.is_dir() => return Err(invalid("destination is a directory")),
+            Ok(_) if !force => return Err(invalid(EXISTS)),
+            Ok(_) => (),
+            Err(e) if e.kind() == ErrorKind::NotFound => (),
+            Err(e) => return Err(unwritable(e)),
+        }
+        let (file, stage) = if resume {
+            partial(&path)?
+        } else {
+            tempfile::Builder::new()
+                .prefix(".kleya-")
+                .tempfile_in(parent(&path))
+                .map_err(unwritable)?
+                .into_parts()
+        };
+        let stage = Some(stage);
+        let landing = Self {
+            path,
+            stage,
+            force,
+            resume,
+        };
+        Ok((landing, file))
+    }
+
+    /// Make the bytes durable under their final name with the sender's mode.
+    fn commit(mut self, file: &File, mode: u32) -> Result<()> {
+        file.set_permissions(Permissions::from_mode(mode & 0o777))?;
+        file.sync_all()?;
+        let stage = self.stage.take().ok_or_else(protocol)?;
+        let placed = if self.force {
+            stage.persist(&self.path)
+        } else {
+            stage.persist_noclobber(&self.path)
+        };
+        if let Err(e) = placed {
+            self.stage = Some(e.path);
+            return Err(match e.error.kind() {
+                ErrorKind::AlreadyExists => invalid(EXISTS),
+                _ => e.error.into(),
+            });
+        }
+        File::open(parent(&self.path))?.sync_all()?;
+        Ok(())
+    }
+
+    /// Remove bytes that failed verification, resumable or not.
+    fn discard(mut self) {
+        self.resume = false;
+    }
+}
+
+/// The named file that carries an interrupted download to the next attempt.
+fn partial(path: &Path) -> Result<(File, TempPath)> {
+    let mut name = path
+        .file_name()
+        .ok_or_else(|| invalid("destination has no file name"))?
+        .to_owned();
+    name.push(PART);
+    let stage = path.with_file_name(name);
+    let file = OpenOptions::new()
+        .read(true)
+        .append(true)
+        .create(true)
+        .mode(0o600)
+        .custom_flags(O_NOFOLLOW)
+        .open(&stage)
+        .map_err(unwritable)?;
+    if !file.metadata()?.is_file() {
+        return Err(invalid("partial download is not a regular file"));
+    }
+    Ok((file, TempPath::try_from_path(stage)?))
+}
+
+/// A regular file opened for reading, with its length and permission bits.
+fn regular(path: &Path) -> Result<(File, u64, u32)> {
+    let file = OpenOptions::new()
+        .read(true)
+        .custom_flags(O_NONBLOCK)
+        .open(path)
+        .map_err(|e| match e.kind() {
+            ErrorKind::NotFound => failure("source file not found"),
+            ErrorKind::PermissionDenied => failure("permission denied reading the source file"),
+            _ => e.into(),
+        })?;
+    let meta = file.metadata()?;
+    if !meta.is_file() {
+        return Err(failure("source is not a regular file"));
+    }
+    Ok((file, meta.len(), meta.mode() & 0o777))
+}
+
+/// Where a path given for the box points. Relative paths start at the working
+/// directory remote commands run in, and `~` is the development home.
+pub fn resolve(home: &Path, cwd: &Path, path: &str) -> Result<PathBuf> {
+    check(path)?;
+    Ok(if path == "~" {
+        home.to_owned()
+    } else if let Some(rest) = path.strip_prefix("~/") {
+        home.join(rest)
+    } else {
+        cwd.join(path)
+    })
+}
+
+fn check(path: &str) -> Result<()> {
+    if path.is_empty() || path.contains('\0') || path.len() > PATH_MAX {
+        return Err(invalid(
+            "expected a NUL-free remote path of 1 to 4096 bytes",
+        ));
+    }
+    Ok(())
+}
+
+/// The first reply to a copy request. A service or local daemon that predates
+/// file copy cannot read the request and ends the session instead.
+fn accepted(reply: Result<Frame>) -> Result<Frame> {
+    match reply {
+        Err(Error::Io(_)) => Err(failure(SKEW)),
+        other => answer(other?),
+    }
+}
+
+fn answer(frame: Frame) -> Result<Frame> {
+    match frame {
+        Frame::Invalid(reason) => Err(invalid(&format!(
+            "remote rejected the copy: {}",
+            printable(&reason)
+        ))),
+        Frame::Failed(reason) => Err(Error::Io(io::Error::other(format!(
+            "remote copy failed: {}",
+            printable(&reason)
+        )))),
+        other => Ok(other),
+    }
+}
+
+fn report(sum: &Sum) {
+    println!("copied {} bytes sha256={}", sum.size, sum.sha256);
+}
+
+/// A copy from the box whose local destination is checked and staged.
+pub struct Download {
+    remote: String,
+    landing: Landing,
+    file: File,
+    held: Option<(Context, Sum)>,
+}
+
+impl Download {
+    pub(super) fn request(&self) -> Request {
+        Request::Fetch {
+            path: self.remote.clone(),
+            resume: self.held.as_ref().map(|(_, sum)| sum.clone()),
+        }
+    }
+
+    pub(super) async fn run(
+        self,
+        ch: &mut ClientControl,
+        stream: impl Future<Output = Result<Box<dyn AsyncRead + Unpin>>>,
+    ) -> Result<i32> {
+        let Self {
+            landing,
+            file,
+            held,
+            ..
+        } = self;
+        let Frame::File { mode, offset, .. } = accepted(ch.receive().await)? else {
+            return Err(protocol());
+        };
+        let (hash, start) = match held {
+            Some((hash, sum)) if offset == sum.size => (hash, offset),
+            _ if offset == 0 => {
+                file.set_len(0)?;
+                (Context::new(&SHA256), 0)
+            }
+            _ => return Err(protocol()),
+        };
+        let mut stream = stream.await?;
+        let (file, got) = receive(&mut stream, file, hash, start).await?;
+        let Frame::Sent(sent) = answer(ch.receive().await.map_err(channel_error)?)? else {
+            return Err(protocol());
+        };
+        if got != sent {
+            landing.discard();
+            return Err(failure(MISMATCH));
+        }
+        if !matches!(
+            answer(ch.receive().await.map_err(channel_error)?)?,
+            Frame::Finished(0)
+        ) {
+            return Err(protocol());
+        }
+        joined(tokio::task::spawn_blocking(move || landing.commit(&file, mode)).await)?;
+        report(&got);
+        Ok(0)
+    }
+}
+
+/// A copy to the box whose local source is open and known to be regular.
+pub struct Upload {
+    remote: String,
+    name: String,
+    force: bool,
+    file: File,
+    mode: u32,
+}
+
+impl Upload {
+    pub(super) fn request(&self) -> Request {
+        Request::Store {
+            path: self.remote.clone(),
+            name: self.name.clone(),
+            mode: self.mode,
+            force: self.force,
+        }
+    }
+
+    pub(super) async fn run(
+        self,
+        ch: &mut ClientControl,
+        stream: impl Future<Output = Result<Box<dyn AsyncWrite + Unpin>>>,
+    ) -> Result<i32> {
+        if !matches!(accepted(ch.receive().await)?, Frame::File { offset: 0, .. }) {
+            return Err(protocol());
+        }
+        let mut stream = stream.await?;
+        let sent = send(self.file, Context::new(&SHA256), 0, &mut stream).await?;
+        stream.shutdown().await.map_err(channel_error)?;
+        ch.send(&Frame::Sent(sent.clone())).await?;
+        if !matches!(
+            answer(ch.receive().await.map_err(channel_error)?)?,
+            Frame::Finished(0)
+        ) {
+            return Err(protocol());
+        }
+        report(&sent);
+        Ok(0)
+    }
+}
+
+/// Check the local side of a copy before any connection is made. A leading
+/// colon marks the one path that is on the box.
+pub fn plan(source: &str, dest: &str, force: bool, resume: bool) -> Result<Action> {
+    match (source.strip_prefix(':'), dest.strip_prefix(':')) {
+        (Some(remote), None) => {
+            check(remote)?;
+            let name = Path::new(remote)
+                .file_name()
+                .and_then(|name| name.to_str())
+                .ok_or_else(|| invalid("expected a file path on the box after the colon"))?;
+            let (landing, mut file) = Landing::open(Path::new(dest), name, force, resume)?;
+            let mut held = None;
+            if resume {
+                let mut hash = Context::new(&SHA256);
+                let size = absorb(&mut file, &mut hash)?;
+                held = (size > 0).then(|| (hash.clone(), sum(size, hash)));
+            }
+            Ok(Action::Download(Box::new(Download {
+                remote: remote.into(),
+                landing,
+                file,
+                held,
+            })))
+        }
+        (None, Some(_)) if resume => Err(invalid("--resume applies only to a copy from the box")),
+        (None, Some(remote)) => {
+            let remote = if remote.is_empty() { "." } else { remote };
+            check(remote)?;
+            let path = Path::new(source);
+            let name = path
+                .file_name()
+                .and_then(|name| name.to_str())
+                .ok_or_else(|| invalid("expected a local source file with a UTF-8 name"))?;
+            let (file, _, mode) = regular(path)?;
+            Ok(Action::Upload(Box::new(Upload {
+                remote: remote.into(),
+                name: name.into(),
+                force,
+                file,
+                mode,
+            })))
+        }
+        _ => Err(invalid(
+            "expected exactly one path on the box, written with a leading colon",
+        )),
+    }
+}
+
+/// A source on the box, positioned after the bytes the controller holds.
+struct Source {
+    file: File,
+    hash: Context,
+    offset: u64,
+    size: u64,
+    mode: u32,
+}
+
+impl Source {
+    /// Skip what a previous attempt delivered only if those bytes still match.
+    fn open(path: &Path, resume: Option<&Sum>) -> Result<Self> {
+        let (mut file, size, mode) = regular(path)?;
+        let mut hash = Context::new(&SHA256);
+        let mut offset = 0;
+        if let Some(held) = resume.filter(|held| held.size <= size) {
+            let read = absorb((&file).take(held.size), &mut hash)?;
+            if sum(read, hash.clone()) == *held {
+                offset = held.size;
+            } else {
+                file.seek(SeekFrom::Start(0))?;
+                hash = Context::new(&SHA256);
+            }
+        }
+        Ok(Self {
+            file,
+            hash,
+            offset,
+            size,
+            mode,
+        })
+    }
+}
+
+/// Box side of a download.
+pub(super) async fn fetch(
+    c: &Connection,
+    ch: &mut Control,
+    path: PathBuf,
+    resume: Option<Sum>,
+) -> Result<Frame> {
+    let open = move || Source::open(&path, resume.as_ref());
+    let source = joined(tokio::task::spawn_blocking(open).await)?;
+    ch.send(&Frame::File {
+        size: source.size,
+        mode: source.mode,
+        offset: source.offset,
+    })
+    .await?;
+    let mut stream = wire::writer(c, wire::FETCH).await?;
+    let sent = tokio::select! {
+        result = send(source.file, source.hash, source.offset, &mut stream) => result,
+        _ = ch.receive() => Err(failure("copy cancelled")),
+    };
+    // End the stream even after a failed read, so that the reason arrives
+    // rather than a reset.
+    stream.finish().map_err(channel_error)?;
+    ch.send(&Frame::Sent(sent?)).await?;
+    Ok(Frame::Finished(0))
+}
+
+/// Box side of an upload.
+pub(super) async fn store(
+    c: &Connection,
+    ch: &mut Control,
+    path: PathBuf,
+    name: String,
+    mode: u32,
+    force: bool,
+) -> Result<Frame> {
+    let open = move || Landing::open(&path, &name, force, false);
+    let (landing, file) = joined(tokio::task::spawn_blocking(open).await)?;
+    ch.send(&Frame::File {
+        size: 0,
+        mode,
+        offset: 0,
+    })
+    .await?;
+    let mut stream = wire::reader(c, wire::STORE).await?;
+    let received = receive(&mut stream, file, Context::new(&SHA256), 0).await;
+    if received.is_err() {
+        // Take the rest, so that the reason arrives rather than a reset.
+        tokio::io::copy(&mut stream, &mut tokio::io::sink())
+            .await
+            .map_err(channel_error)?;
+    }
+    let Frame::Sent(sent) = ch.receive().await? else {
+        return Err(protocol());
+    };
+    let (file, got) = received?;
+    if got != sent {
+        return Err(failure(MISMATCH));
+    }
+    joined(tokio::task::spawn_blocking(move || landing.commit(&file, mode)).await)?;
+    Ok(Frame::Finished(0))
+}
+
+/// Local daemon side of a download, from the box to the invoking CLI.
+pub(super) async fn relay_down(rx: RecvStream, mut socket: UnixStream) -> Result<()> {
+    let mut rx = BufReader::with_capacity(CHUNK, rx);
+    tokio::io::copy_buf(&mut rx, &mut socket).await?;
+    socket.shutdown().await?;
+    Ok(())
+}
+
+/// Local daemon side of an upload, from the invoking CLI to the box.
+pub(super) async fn relay_up(socket: UnixStream, mut tx: SendStream) -> Result<()> {
+    let mut socket = BufReader::with_capacity(CHUNK, socket);
+    tokio::io::copy_buf(&mut socket, &mut tx).await?;
+    tx.finish().map_err(channel_error)
+}
+
+#[cfg(test)]
+mod tests;

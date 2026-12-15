@@ -72,6 +72,7 @@ kleya launch --name dev --dry-run
 kleya launch --name dev --wait-bootstrap
 kleya remote exec dev -- git --version
 kleya remote harness dev --pty -- claude
+kleya remote copy dev :build/out.tar.zst .
 kleya connect dev
 kleya terminate dev
 ```

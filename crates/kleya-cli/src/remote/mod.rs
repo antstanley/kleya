@@ -16,6 +16,7 @@ fn digest(bytes: &[u8]) -> String {
 }
 pub mod broker;
 pub mod controller;
+pub mod copy;
 pub mod daemon;
 pub mod operator;
 pub mod pairing;

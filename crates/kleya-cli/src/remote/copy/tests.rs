@@ -1,0 +1,572 @@
+//! A loopback service and controller copy real files over a direct connection.
+use super::*;
+use crate::remote::{
+    controller, daemon, digest,
+    pairing::{self, Admission},
+    storage::{self, MachineStore},
+    trust::{Binding, State},
+};
+use iroh::{endpoint::presets, Endpoint, EndpointAddr};
+use kleya_core::remote::Enrollment;
+use std::time::Duration;
+use tokio::time::{timeout, Instant};
+use tokio_util::sync::CancellationToken;
+
+/// Bytes with no period shorter than the queue of chunks.
+fn noise(len: usize) -> Vec<u8> {
+    let mut state = 0x9e37_79b9_7f4a_7c15_u64;
+    (0..len)
+        .map(|_| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state.to_le_bytes()[0]
+        })
+        .collect()
+}
+
+const NONE: [&str; 0] = [];
+
+fn mode(path: &Path) -> u32 {
+    fs::metadata(path).unwrap().mode() & 0o777
+}
+
+fn names(dir: &Path) -> Vec<String> {
+    let mut names: Vec<String> = fs::read_dir(dir)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+        .collect();
+    names.sort();
+    names
+}
+
+fn message(result: Result<i32>) -> String {
+    result.unwrap_err().to_string()
+}
+
+struct Rig {
+    dir: tempfile::TempDir,
+    controller: Endpoint,
+    service: Endpoint,
+    binding: Binding,
+    record: PathBuf,
+    home: PathBuf,
+    local: PathBuf,
+}
+
+impl Rig {
+    async fn new() -> Result<Self> {
+        let dir = tempfile::tempdir()?;
+        let controller = Endpoint::builder(presets::Minimal)
+            .alpns(vec![wire::ALPN.to_vec()])
+            .bind()
+            .await
+            .map_err(channel_error)?;
+        let service = Endpoint::bind(presets::Minimal)
+            .await
+            .map_err(channel_error)?;
+        let binding = Binding {
+            provider: "test".into(),
+            account: "owner".into(),
+            region: "local".into(),
+            instance: "i-01234567".into(),
+            nonce: "c".repeat(64),
+            controller: controller.id(),
+            service: Some(service.id()),
+            enrollment: Enrollment::Fingerprint,
+            state: State::Paired,
+            delivery_key: None,
+        };
+        let record = dir.path().join("controller");
+        binding.save(&record)?;
+        let (home, local) = (dir.path().join("home"), dir.path().join("local"));
+        for path in [&home, &local, &dir.path().join("state")] {
+            storage::private_dir(path)?;
+        }
+        Ok(Self {
+            dir,
+            controller,
+            service,
+            binding,
+            record,
+            home,
+            local,
+        })
+    }
+
+    async fn dial(&self) -> Result<(Connection, Control)> {
+        let mut address = EndpointAddr::new(self.controller.id());
+        for addr in self.controller.bound_sockets() {
+            if addr.is_ipv4() {
+                address = address.with_ip_addr(([127, 0, 0, 1], addr.port()).into());
+            }
+        }
+        let c = self
+            .service
+            .connect(address, wire::ALPN)
+            .await
+            .map_err(channel_error)?;
+        let path = self.dir.path().join("service");
+        let mut record = self.binding.clone();
+        let ch = pairing::service(&c, self.service.id(), &mut record, &path, None).await?;
+        Ok((c, ch))
+    }
+
+    /// The service's own session loop, for one dial.
+    async fn serve(&self) -> Result<()> {
+        let (c, mut ch) = self.dial().await?;
+        let state = self.dir.path().join("state");
+        let store = MachineStore {
+            home: &self.home,
+            state: &state,
+        };
+        let path = self.dir.path().join("service");
+        let mut record = self.binding.clone();
+        tokio::select! {
+            result = daemon::session(&c, &mut ch, &mut record, &path, &store, async || true) => result,
+            result = wire::heartbeat(&c, false) => result,
+        }
+    }
+
+    /// A stand-in service that answers readiness and hands over the request.
+    async fn asked(&self) -> Result<(Connection, Control, Request)> {
+        let (c, mut ch) = self.dial().await?;
+        assert!(matches!(ch.receive().await?, Frame::Check));
+        ch.send(&Frame::Ready(true)).await?;
+        let Frame::Start { request, .. } = ch.receive().await? else {
+            return Err(protocol());
+        };
+        Ok((c, ch, request))
+    }
+
+    async fn run(&self, actions: Vec<Action>) -> Result<i32> {
+        let mut record = self.binding.clone();
+        let mut admission = Admission {
+            record: &mut record,
+            path: &self.record,
+            fingerprint: None,
+            provider: None,
+        };
+        let until = Instant::now() + Duration::from_secs(20);
+        let cancel = CancellationToken::new();
+        controller::run(&self.controller, &mut admission, actions, until, &cancel).await
+    }
+
+    /// One invocation against the real service loop.
+    async fn invoke(&self, actions: Vec<Action>) -> Result<i32> {
+        let work = async {
+            let (run, serve) = (self.run(actions), self.serve());
+            tokio::pin!(run, serve);
+            let mut served = None;
+            let status = tokio::select! {
+                status = &mut run => status,
+                result = &mut serve => {
+                    served = Some(result);
+                    run.await
+                }
+            };
+            // The service session ends with the invocation, cleanly or not.
+            if status.is_ok() && served.is_none() {
+                let _ = serve.await;
+            }
+            status
+        };
+        timeout(Duration::from_secs(60), work)
+            .await
+            .map_err(channel_error)?
+    }
+
+    async fn copy(&self, source: &str, dest: &str, force: bool, resume: bool) -> Result<i32> {
+        self.invoke(vec![plan(source, dest, force, resume)?]).await
+    }
+
+    fn local(&self, name: &str) -> String {
+        self.local.join(name).to_str().unwrap().to_owned()
+    }
+}
+
+#[tokio::test]
+async fn streams_carry_exact_bytes_and_their_sum() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    for len in [0, 1, CHUNK - 1, CHUNK, CHUNK * (QUEUE + 3) + 17] {
+        let data = noise(len);
+        let (source, dest) = (dir.path().join("source"), dir.path().join("dest"));
+        fs::write(&source, &data)?;
+        // A pipe far smaller than a chunk forces many partial reads and writes.
+        let (mut tx, mut rx) = tokio::io::duplex(1500);
+        let hash = || Context::new(&SHA256);
+        let out = async {
+            let sent = send(File::open(&source)?, hash(), 0, &mut tx).await?;
+            tx.shutdown().await?;
+            Ok::<_, Error>(sent)
+        };
+        let (sent, (_, got)) =
+            tokio::try_join!(out, receive(&mut rx, File::create(&dest)?, hash(), 0))?;
+        assert_eq!(sent, got);
+        assert_eq!(sent.size, len as u64);
+        assert_eq!(sent.sha256, digest(&data));
+        assert_eq!(fs::read(&dest)?, data);
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_failed_write_is_reported_without_reading_on() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("dest");
+    fs::write(&path, b"")?;
+    let (mut tx, mut rx) = tokio::io::duplex(1500);
+    let feed = async {
+        // The receiver stops reading, so this never completes.
+        let _ = tx.write_all(&noise(CHUNK * (QUEUE + 4))).await;
+        std::future::pending::<()>().await;
+    };
+    // Opened for reading only, so the first write fails.
+    let sink = receive(&mut rx, File::open(&path)?, Context::new(&SHA256), 0);
+    let result = tokio::select! {
+        result = sink => result,
+        () = feed => unreachable!(),
+    };
+    assert!(matches!(result, Err(Error::Io(_))));
+    Ok(())
+}
+
+#[test]
+fn box_paths_follow_the_command_directory_and_home() -> Result<()> {
+    let (home, cwd) = (Path::new("/home/dev"), Path::new("/home/dev/work"));
+    for (given, expected) in [
+        ("out.bin", "/home/dev/work/out.bin"),
+        ("./a/../out.bin", "/home/dev/work/./a/../out.bin"),
+        ("/var/log/x", "/var/log/x"),
+        ("~", "/home/dev"),
+        ("~/x", "/home/dev/x"),
+        ("~other/x", "/home/dev/work/~other/x"),
+    ] {
+        assert_eq!(resolve(home, cwd, given)?, Path::new(expected));
+    }
+    for bad in ["", "a\0b", &"x".repeat(PATH_MAX + 1)] {
+        assert!(matches!(
+            resolve(home, cwd, bad),
+            Err(Error::ConfigInvalid { .. })
+        ));
+    }
+    Ok(())
+}
+
+#[test]
+fn a_copy_names_exactly_one_path_on_the_box() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let local = dir.path().join("file");
+    fs::write(&local, b"x")?;
+    let local = local.to_str().unwrap();
+    let other = dir.path().join("other");
+    let other = other.to_str().unwrap();
+    for (source, dest, resume) in [
+        (local, other, false),
+        (":a", ":b", false),
+        (":", other, false),
+        (":dir/..", other, false),
+        (local, ":x", true),
+    ] {
+        assert!(matches!(
+            plan(source, dest, false, resume),
+            Err(Error::ConfigInvalid { .. })
+        ));
+    }
+    assert!(matches!(plan(local, ":", false, false)?, Action::Upload(_)));
+    assert!(matches!(
+        plan(":a", other, false, false)?,
+        Action::Download(_)
+    ));
+    // Planning a download stages nothing that outlives it.
+    assert_eq!(names(dir.path()), ["file"]);
+    Ok(())
+}
+
+#[tokio::test]
+async fn downloads_binary_empty_and_large_files() -> Result<()> {
+    let rig = Rig::new().await?;
+    for (name, len, bits) in [
+        ("empty", 0, 0o644),
+        ("small.bin", 5, 0o600),
+        ("large.bin", CHUNK * (QUEUE + 6) + 4321, 0o750),
+    ] {
+        let data = noise(len);
+        let source = rig.home.join(name);
+        fs::write(&source, &data)?;
+        fs::set_permissions(&source, Permissions::from_mode(bits))?;
+        let dest = rig.local(name);
+        assert_eq!(rig.copy(&format!(":{name}"), &dest, false, false).await?, 0);
+        assert_eq!(fs::read(&dest)?, data);
+        assert_eq!(mode(Path::new(&dest)), bits);
+    }
+    assert_eq!(names(&rig.local), ["empty", "large.bin", "small.bin"]);
+    // Absolute and home paths, a directory destination and a symlinked source.
+    fs::create_dir(rig.home.join("sub"))?;
+    fs::write(rig.home.join("sub/inner"), b"\x00\xffinner")?;
+    std::os::unix::fs::symlink("sub/inner", rig.home.join("link"))?;
+    let absolute = format!(":{}", rig.home.join("sub/inner").display());
+    for (source, name) in [(absolute.as_str(), "inner"), (":~/link", "link")] {
+        assert_eq!(rig.copy(source, &rig.local(""), false, false).await?, 0);
+        assert_eq!(fs::read(rig.local.join(name))?, b"\x00\xffinner");
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn an_existing_destination_is_kept_unless_forced() -> Result<()> {
+    let rig = Rig::new().await?;
+    fs::write(rig.home.join("file"), b"new contents")?;
+    let dest = rig.local("file");
+    fs::write(&dest, b"old")?;
+    assert!(matches!(
+        rig.copy(":file", &dest, false, false).await,
+        Err(Error::ConfigInvalid { .. })
+    ));
+    assert_eq!(fs::read(&dest)?, b"old");
+    assert_eq!(rig.copy(":file", &dest, true, false).await?, 0);
+    assert_eq!(fs::read(&dest)?, b"new contents");
+    // A file that appears during the copy is not replaced either.
+    let late = rig.local("late");
+    let action = plan(":file", &late, false, false)?;
+    fs::write(&late, b"raced")?;
+    let status = rig.invoke(vec![action]).await;
+    assert!(matches!(status, Err(Error::ConfigInvalid { .. })));
+    assert_eq!(fs::read(&late)?, b"raced");
+    assert_eq!(names(&rig.local), ["file", "late"]);
+    Ok(())
+}
+
+#[tokio::test]
+async fn uploads_verify_and_never_replace_unasked() -> Result<()> {
+    let rig = Rig::new().await?;
+    let data = noise(CHUNK * (QUEUE + 2) + 99);
+    let source = rig.local("up.bin");
+    fs::write(&source, &data)?;
+    fs::set_permissions(&source, Permissions::from_mode(0o640))?;
+    fs::create_dir(rig.home.join("into"))?;
+    // The command directory, a directory and an explicit name.
+    for (dest, landed) in [
+        (":", "up.bin"),
+        (":into", "into/up.bin"),
+        (":~/named", "named"),
+    ] {
+        assert_eq!(rig.copy(&source, dest, false, false).await?, 0);
+        assert_eq!(fs::read(rig.home.join(landed))?, data);
+        assert_eq!(mode(&rig.home.join(landed)), 0o640);
+    }
+    fs::write(&source, b"second")?;
+    let refused = rig.copy(&source, ":named", false, false).await;
+    assert!(matches!(refused, Err(Error::ConfigInvalid { .. })));
+    assert_eq!(fs::read(rig.home.join("named"))?, data);
+    assert_eq!(rig.copy(&source, ":named", true, false).await?, 0);
+    assert_eq!(fs::read(rig.home.join("named"))?, b"second");
+    assert!(
+        message(rig.copy(&source, ":missing/dir/", false, false).await)
+            .contains("destination directory not found")
+    );
+    assert_eq!(names(&rig.home), ["into", "named", "up.bin"]);
+    Ok(())
+}
+
+#[tokio::test]
+async fn unusable_sources_and_destinations_are_named() -> Result<()> {
+    let rig = Rig::new().await?;
+    let dest = rig.local("out");
+    fs::create_dir(rig.home.join("dir"))?;
+    nix::unistd::mkfifo(&rig.home.join("pipe"), nix::sys::stat::Mode::S_IRWXU)
+        .map_err(io::Error::from)?;
+    fs::write(rig.home.join("secret"), b"x")?;
+    fs::set_permissions(rig.home.join("secret"), Permissions::from_mode(0o000))?;
+    let root = rustix::process::geteuid().is_root();
+    for (source, reason) in [
+        (":missing", "remote copy failed: source file not found"),
+        (":dir", "remote copy failed: source is not a regular file"),
+        (":pipe", "remote copy failed: source is not a regular file"),
+        (":secret", "permission denied reading the source file"),
+    ] {
+        if root && source == ":secret" {
+            continue;
+        }
+        let result = rig.copy(source, &dest, false, false).await;
+        assert!(matches!(result, Err(Error::Io(_))));
+        assert!(message(result).contains(reason));
+    }
+    assert_eq!(names(&rig.local), NONE);
+    let source = rig.home.join("dir").to_str().unwrap().to_owned();
+    assert!(message(rig.copy(&source, ":x", false, false).await).contains("not a regular file"));
+    let missing = rig.local("no/such/out");
+    assert!(message(rig.copy(":dir", &missing, false, false).await)
+        .contains("destination directory not found"));
+    let closed = rig.local.join("closed");
+    fs::create_dir(&closed)?;
+    fs::set_permissions(&closed, Permissions::from_mode(0o555))?;
+    if !root {
+        let inside = closed.join("out");
+        assert!(message(
+            rig.copy(":dir", inside.to_str().unwrap(), false, false)
+                .await
+        )
+        .contains("destination directory is not writable"));
+    }
+    Ok(())
+}
+
+/// Deliver the first `cut` bytes of `data`, then lose the connection.
+async fn interrupted(rig: &Rig, dest: &str, resume: bool, data: &[u8], cut: usize) -> Result<()> {
+    let action = plan(":file", dest, false, resume)?;
+    let peer = async {
+        let (c, mut ch, request) = rig.asked().await?;
+        assert!(matches!(request, Request::Fetch { resume: None, .. }));
+        ch.send(&Frame::File {
+            size: data.len() as u64,
+            mode: 0o644,
+            offset: 0,
+        })
+        .await?;
+        let mut stream = wire::writer(&c, wire::FETCH).await?;
+        stream
+            .write_all(&data[..cut])
+            .await
+            .map_err(channel_error)?;
+        // Let the bytes arrive before the connection goes.
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        c.close(1u32.into(), b"lost");
+        Ok::<_, Error>(())
+    };
+    let (status, peer) = timeout(Duration::from_secs(30), async {
+        tokio::join!(rig.run(vec![action]), peer)
+    })
+    .await
+    .map_err(channel_error)?;
+    peer?;
+    assert!(matches!(status, Err(Error::Io(_))));
+    Ok(())
+}
+
+#[tokio::test]
+async fn an_interrupted_download_leaves_nothing_under_the_final_name() -> Result<()> {
+    let rig = Rig::new().await?;
+    let data = noise(CHUNK * 6 + 5);
+    let dest = rig.local("file");
+    interrupted(&rig, &dest, false, &data, CHUNK * 3).await?;
+    assert_eq!(names(&rig.local), NONE);
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_resumed_download_continues_or_starts_over() -> Result<()> {
+    let rig = Rig::new().await?;
+    let data = noise(CHUNK * 6 + 5);
+    fs::write(rig.home.join("file"), &data)?;
+    let dest = rig.local("file");
+    let part = rig.local.join("file.kleya-part");
+    interrupted(&rig, &dest, true, &data, CHUNK * 3).await?;
+    assert_eq!(names(&rig.local), ["file.kleya-part"]);
+    let kept = fs::read(&part)?;
+    assert!(!kept.is_empty() && data.starts_with(&kept));
+    // The service skips what is held only because it still matches.
+    let action = plan(":file", &dest, false, true)?;
+    let Action::Download(download) = &action else {
+        return Err(protocol());
+    };
+    let Request::Fetch {
+        resume: Some(held), ..
+    } = download.request()
+    else {
+        return Err(protocol());
+    };
+    assert_eq!(held.size, kept.len() as u64);
+    assert_eq!(held.sha256, digest(&kept));
+    assert_eq!(rig.invoke(vec![action]).await?, 0);
+    assert_eq!(fs::read(&dest)?, data);
+    assert_eq!(names(&rig.local), ["file"]);
+    // A partial file from other contents is replaced from the first byte.
+    fs::remove_file(&dest)?;
+    fs::write(
+        &part,
+        noise(CHUNK + 1).iter().map(|b| !b).collect::<Vec<_>>(),
+    )?;
+    assert_eq!(rig.copy(":file", &dest, false, true).await?, 0);
+    assert_eq!(fs::read(&dest)?, data);
+    assert_eq!(names(&rig.local), ["file"]);
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_wrong_sum_never_reaches_the_destination() -> Result<()> {
+    let rig = Rig::new().await?;
+    for resume in [false, true] {
+        let dest = rig.local("file");
+        let action = plan(":file", &dest, false, resume)?;
+        let peer = async {
+            let (c, mut ch, _) = rig.asked().await?;
+            ch.send(&Frame::File {
+                size: 4,
+                mode: 0o644,
+                offset: 0,
+            })
+            .await?;
+            wire::upload(&c, wire::FETCH, b"data").await?;
+            ch.send(&Frame::Sent(Sum {
+                size: 4,
+                sha256: digest(b"date"),
+            }))
+            .await?;
+            c.closed().await;
+            Ok::<_, Error>(())
+        };
+        let status = timeout(Duration::from_secs(30), async {
+            tokio::select! {
+                status = rig.run(vec![action]) => status,
+                result = peer => result.map(|()| 0),
+            }
+        })
+        .await
+        .map_err(channel_error)?;
+        assert!(message(status).contains("failed verification"));
+        assert_eq!(names(&rig.local), NONE);
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn an_older_service_is_reported_not_awaited() -> Result<()> {
+    let rig = Rig::new().await?;
+    let action = plan(":file", &rig.local("file"), false, false)?;
+    let peer = async {
+        // A service that cannot read the request ends its session.
+        let (c, _ch, _) = rig.asked().await?;
+        c.close(0u32.into(), b"finished");
+        Ok::<_, Error>(())
+    };
+    let (status, peer) = timeout(Duration::from_secs(30), async {
+        tokio::join!(rig.run(vec![action]), peer)
+    })
+    .await
+    .map_err(channel_error)?;
+    peer?;
+    assert!(message(status).contains("needs this Kleya revision or later"));
+    assert_eq!(names(&rig.local), NONE);
+    Ok(())
+}
+
+#[tokio::test]
+async fn one_session_copies_both_ways_around_a_command() -> Result<()> {
+    let rig = Rig::new().await?;
+    let data = noise(CHUNK * 2 + 1);
+    fs::write(rig.home.join("down"), &data)?;
+    fs::write(rig.local.join("up"), b"up")?;
+    let actions = vec![
+        plan(":down", &rig.local("down"), false, false)?,
+        Action::Exec(
+            vec!["/bin/sh".into(), "-c".into(), "test -f down".into()],
+            false,
+        ),
+        plan(&rig.local("up"), ":", false, false)?,
+    ];
+    assert_eq!(rig.invoke(actions).await?, 0);
+    assert_eq!(fs::read(rig.local.join("down"))?, data);
+    assert_eq!(fs::read(rig.home.join("up"))?, b"up");
+    Ok(())
+}

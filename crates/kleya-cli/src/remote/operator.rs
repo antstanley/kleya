@@ -2,7 +2,7 @@
 //! touching local trust records. The service itself never enters this module.
 use super::{
     controller::{self, Action},
-    failure, invalid,
+    copy, failure, invalid,
     pairing::Admission,
     registry::{Pending, Registry},
     storage::{self, JobInput},
@@ -528,6 +528,13 @@ impl<'a> Operator<'a> {
                 }
                 Action::Revoke
             }
+            Some(RemoteCommand::Copy {
+                source,
+                dest,
+                force,
+                resume,
+                ..
+            }) => copy::plan(source, dest, *force, *resume)?,
         };
         op.validate()?;
         self.session(binding, vec![op], manual, until).await

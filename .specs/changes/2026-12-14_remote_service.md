@@ -24,7 +24,7 @@ A developer can close the laptop, return later and send another job without re-e
 | [Provider](../04-provider-port.md) | `CloudCompute` trait, Idempotency contract, AWS adapter — `AwsEc2`, Template versions, `RunInstances` tagging |
 | [Bootstrap](../05-bootstrap-rendering.md) | Template variables, Template body, Override semantics, End-to-end flow |
 | [Launch and connect](../06-launch-and-connect.md) | 06 — Launch and Connect, Responsibilities, Zero-config defaults, `LaunchService::run` orchestration, Keypair lifecycle, `ConnectService::plan` orchestration, Key-name fallback semantics, Cloud-init wait, Launch ↔ connect chaining, Terminate, Assumptions and open questions |
-| New `.specs/12-remote-service.md` | Enrollment, Machine settings, Job execution, Process I/O and terminals, Assumptions and open questions |
+| New `.specs/12-remote-service.md` | Enrollment, Machine settings, Job execution, Process I/O and terminals, File copy, Assumptions and open questions |
 | [Errors](../07-error-model.md) | Exit-code mapping |
 | [Testing](../08-testing.md) | Regression coverage, Acceptance checks beyond the current fixtures, Snapshot tests (`insta`) |
 | [Credentials](../11-credentials-and-sso.md) | Profile and region resolution |
@@ -119,6 +119,7 @@ kleya remote apply HANDLE FILE
 kleya remote exec HANDLE -- PROGRAM [ARG...]
 kleya remote harness HANDLE [--pty] -- PROGRAM [ARG...]
 kleya remote terminal HANDLE [--local-adapter FILE] -- PROGRAM [ARG...]
+kleya remote copy HANDLE SOURCE DEST [--force] [--resume]
 kleya remote enroll HANDLE --fingerprint SHA256_HEX
 kleya remote revoke HANDLE
 ```
@@ -133,7 +134,7 @@ kleya remote revoke HANDLE
 >
 > Service launches default to `--enrollment secret`. Select `--enrollment fingerprint` before launch to avoid a secret delivery dependency. Explicit enrollment options conflict with `--ssh`. After a real fingerprint launch print the controller ID, target and verification instructions on stderr. Dry-run skips prompting and readiness. When a real fingerprint launch requests readiness, read the independently obtained full fingerprint from the controlling terminal before work. Without a terminal, reject that combination before launch. For a pending fingerprint launch without requested readiness, print a `remote enroll` hint before the connect hint. Until explicit verification succeeds, other operations on that pending fingerprint binding stop with enrollment instructions. For a pending instance, `remote enroll` accepts an independently obtained fingerprint explicitly, including recovery from an unavailable delivery adapter. Never replace a paired or revoked binding this way.
 >
-> Configure replaces persistent settings. Apply explicitly runs a job. Exec and harness start one foreground program with pipes. Harness also supports PTY mode. Terminal asks the selected adapter to create a session. Everything following `--` is literal argv. Revoke disables the controller on the box.
+> Configure replaces persistent settings. Apply explicitly runs a job. Exec and harness start one foreground program with pipes. Harness also supports PTY mode. Terminal asks the selected adapter to create a session. Everything following `--` is literal argv. Revoke disables the controller on the box. Copy moves one regular file from or to the box. Exactly one of SOURCE and DEST begins with a colon and names the path on the box. Reject both or neither, and `--resume` on a copy to the box, before connecting. `--force` permits replacing an existing destination file.
 
 ```sh
 kleya launch --name dev-box --machine machine.json --remote-job dev.json --connect
@@ -144,11 +145,13 @@ kleya remote harness dev-box --pty -- claude
 kleya remote harness dev-box -- codex exec -
 kleya remote terminal dev-box -- agy
 kleya remote terminal dev-box --local-adapter desktop.json -- claude
+kleya remote copy dev-box :build/out.tar.zst ./out.tar.zst
+kleya remote copy dev-box ./patch.diff :
 ```
 
 ### `.specs/02-cli-surface.md` → Output conventions (Add)
 
-> Dry-run prints only its plan line on stdout. Real launch prints the existing instance record with a dash for absent DNS. Print the connect hint when no attachment follows. Launch and apply report job progress on stderr, labelled by step and channel. Standalone apply returns status only. Configure, enroll and revoke have no success payload. Prompts go to stderr and never consume piped program input. Foreground exec and harness reserve stdout for child stdout or PTY bytes. Pipe mode forwards child stderr to stderr. Kleya diagnostics also use stderr and never enter the child's input. Terminal prints the adapter's session reference and a newline on success. No payloads enter tracing.
+> Dry-run prints only its plan line on stdout. Real launch prints the existing instance record with a dash for absent DNS. Print the connect hint when no attachment follows. Launch and apply report job progress on stderr, labelled by step and channel. Standalone apply returns status only. Configure, enroll and revoke have no success payload. Prompts go to stderr and never consume piped program input. Foreground exec and harness reserve stdout for child stdout or PTY bytes. Pipe mode forwards child stderr to stderr. Kleya diagnostics also use stderr and never enter the child's input. Terminal prints the adapter's session reference and a newline on success. Copy prints `copied N bytes sha256=HEX` once the destination has its final name and nothing before. No payloads enter tracing.
 
 ### `.specs/02-cli-surface.md` → SIGINT handling (Add)
 
@@ -376,6 +379,20 @@ Example `dev.json`
 >
 > With no terminal adapter, shell and harness work directly and `remote terminal` reports that no adapter is configured. Selecting an adapter never intercepts direct harness streams. For [Rex](https://www.superlogical.com/rex/docs/what-is-rex), parse the session ID from the creation result. For other terminals such as cmux or herdr, a compatible adapter or wrapper must exist on the target platform. No built-in compatibility is assumed. Apply machine cwd and environment on the remote side only. Require a successful creation acknowledgement within 30 seconds, with at most 64 KiB of adapter output and one nonempty reference free of control characters. Creation success does not imply program success. The terminal owns the resulting session and determines how to resume or close it. Kleya does not kill detached sessions on disconnect, promise survival across reboot or emulate separate stderr from a PTY.
 
+### `.specs/12-remote-service.md` → File copy (Add)
+
+> Copy one regular file per operation, from the box or to it, through the same admission as every other operation: the selected instance, its trust record, the pinned identities and a readiness check. Nothing else opens a path to a file. The box opens files as the development user. A relative path starts in the directory a standalone command starts in, `~` and a leading `~/` name the development home and an absolute path is used as given. Follow symlinks as a program run there would. Refuse a source that is not a regular file without blocking on it. A copy reaches nothing that a command from the same operator could not.
+>
+> The controller sends one `Start` with `Fetch` (box to controller) or `Store` (controller to box). The box answers `File` with the source size, permission bits and starting offset once it has opened the source or staged the destination, or rejects the request without opening a stream. The sender writes the bytes, uncompressed, to one dedicated stream with role 7 for a fetch and role 8 for a store. After the last byte it reports `Sent` with the byte count and the SHA-256 of the whole file on the control stream. The box then answers `Finished`. Each end moves 256 KiB pieces with at most four queued, so memory does not grow with the file. There is no size limit. The local daemon relays the stream like any other and counts it against its eight streams per invocation.
+>
+> The receiver writes a temporary file in the destination directory, hashes what it writes and compares count and digest with `Sent`. Only on a match does it set the source's permission bits (none above 0777, no ownership or timestamps), sync the file, give it its final name and sync the directory. A mismatch, a lost connection or cancellation removes the temporary file and leaves the final name as it was. Refuse an existing destination before any transfer unless forced, and again at the final step if it appeared meanwhile. A forced copy replaces it with one rename. A destination that is a directory receives the file under its source name.
+>
+> With `--resume` a copy from the box stages in `DEST.kleya-part` and leaves that file in place when the connection is lost or the command is cancelled. The next attempt sends its length and SHA-256. The box continues from that offset only if its own leading bytes have the same digest and otherwise starts from the first byte. The final comparison always covers the whole file, and a failed comparison removes the partial file. Copies to the box do not resume.
+>
+> A source that changes while it is read is copied as read. The digest proves that what arrived is what was sent, not that it is a snapshot. A failed read on the box ends the stream normally and the reason follows on the control stream. A failed write on the box drains the stream first for the same reason. A copy from the box changes nothing there, so an interrupted one reports no unknown outcome. An interrupted copy to the box does.
+>
+> The two requests, two frames and two stream roles are additions to protocol `kleya/remote/1`. Earlier operations are unaffected when the two ends differ in revision. A service or local daemon that predates file copy cannot read the request and ends the session. The controller reports that file copy needs a current revision on the box and in the local daemon and exits with Io (74). It never waits for a reply that cannot come.
+
 ### `.specs/12-remote-service.md` → Assumptions and open questions (Add)
 
 **Assumptions**
@@ -385,6 +402,8 @@ Example `dev.json`
 **Decisions**
 
 > *Process lifetime.* **Separated service, attached child and terminal session lifetimes.** Reconnecting restores access without replaying work.
+>
+> *File copy transport.* **A request and one dedicated stream on the admitted session, verified with SHA-256.** Content-addressed transfer with iroh-blobs was measured and set aside. See Decisions below.
 
 **Open questions**
 
@@ -402,6 +421,8 @@ Example `dev.json`
 
 > Preserve provisioning and legacy SSH codes. Map invalid options or input documents, unknown or conflicting transport evidence, missing required TTY or absent terminal selection to ConfigInvalid (2), unmanaged service targets to UnmanagedInstance (9), failed bootstrap or readiness timeout to CloudInitFailed (8), cancellation to Cancelled (130) and provider errors to Adapter (70). Missing trust, pairing rejection, busy controller, transport, staging, adapter execution and spawn failures use Io (74). An explicit rejection takes precedence over timeout. Expiry of the overall readiness wait uses 8, while standalone enrollment or revocation timeout, unknown operation outcome and terminal adapter timeout use 74.
 >
+> For copy, a missing, unreadable or non-regular source, a missing or unwritable destination directory, a failed verification, a lost connection and a box or local daemon that predates file copy use Io (74). An existing destination without `--force` and a malformed pair of paths use ConfigInvalid (2).
+>
 > Apply and launch job failures use Io (74) with step and child status when available. Foreground exec, harness and service shells (including launch attachment) pass through child exit status or 128 plus signal number. Omit argv, environment, files and pairing material from diagnostics.
 
 ### `.specs/08-testing.md` → Regression coverage (Modify)
@@ -415,6 +436,7 @@ Qualify the existing SSH checks.
 > - Delay first contact until long after launch, then check expiry at 60 seconds from issuance. Test secret redaction, fresh challenges, transcript substitution, concurrent proofs, crash before and after commit, and reconnect with delivery disabled. Test independent fingerprint match and mismatch, no implicit downgrade, and manual launch without a key or role. Confirm the AWS adapter rejects decryption by a different instance sharing the same role and rejects missing or altered context.
 > - Test machine rollback after interrupted writes, conflicts, omitted files, path escapes, persistence and job overrides. Verify first-failure behavior, input limits, cleanup and redaction. Exercise no terminal, local and remote fixture adapters, lock handoff, rejection of remote-supplied local commands and malformed responses.
 
+> - Copy binary, empty and multi-chunk files in both directions over loopback iroh, directly and through the local daemon. Compare bytes, digest and permission bits. Cover a missing, unreadable, directory and FIFO source, an existing destination with and without force including one that appears mid-copy, an unwritable destination directory, a wrong digest, a connection lost mid-copy with and without resume, a stale partial file, a peer that ends the session on the request, and reuse of the parked session after copies in both directions.
 > - Check lost launch responses, binding write failures, journal recovery without resubmission, subnet-scoped group checks, spot and on-demand request shapes, secret readiness without a prompt, termination confirmation, account drift, missing and conflicting transport evidence, manual recovery after failed proof, machine cwd inheritance, service dry-run output, child status outside ExitCode and adapter timeouts. Capture help, prompts, stdout and stderr under the terminal design checks.
 > - Drive a fixture harness with binary input, delayed output after EOF and simultaneous stderr larger than the queue. Verify exact bytes, status, resize, terminal restoration and disconnect cleanup. Exercise a real Linux Rex session surviving CLI exit, then explicitly clean it up. Test missing binaries and unsupported architectures.
 
@@ -556,9 +578,13 @@ Fold these Draft 2020-12 definitions into the same schema document. Replace only
 - *Default transport.* **SSH is off by default.** Legacy provisioning requires `--ssh`.
 - *Terminal location.* **Support local and remote adapters.** Only locally trusted configuration may start desktop programs.
 - *Enrollment.* **Single-use secret by default, explicit fingerprint verification as an alternative.** Issue the proof only when the CLI is online. Provider adapters handle protected delivery. Both methods pin the same durable identities.
+- *File copy.* **A request and one dedicated stream on the admitted session, verified with SHA-256 and placed atomically.** iroh-blobs 0.105.0 was evaluated and set aside. It resolves against iroh 1.7.0 and passes `cargo deny check`, but adds 50 packages and 6.0 MB (13%) to the stripped x86_64 Linux binary. It serves from a content store that must import and hash the whole file before the first byte moves, and its file store needs a multi-threaded runtime. The requester opens the stream under a second ALPN, where the box only dials out, and the request would have to run in the local daemon that owns the connection, moving file I/O out of the CLI. Its verified streaming and resume are not needed for one file on an authenticated session: a whole-file digest and a prefix check give both. SHA-256 runs at 1.8 GB/s on the test box, against 16 MB/s per stream on the measured link, so BLAKE3 would add a direct dependency for no gain and a digest that `sha256sum` cannot check.
+- *Copy compatibility.* **Additions to `kleya/remote/1` without negotiation.** An older peer cannot read the request and ends the session, which the CLI reports. Bumping the ALPN would have cut every existing command off from older boxes.
 
 ### Verification
 
 On 2026-12-14, ARM64 and x86_64 Amazon Linux 2023 instances enrolled through the same restricted role in eu-west-1. Only the intended instance could decrypt the KMS fixture. Both rejected missing and altered context. The service reconnected after reboot with SSH disabled on both architectures. The x86_64 box also ran a persistent Rex 1.0.1 session. The live exercise used Linux revision `7ea6255a` before the independent review fixes.
+
+On 2026-12-15 file copy ran between x86_64 Amazon Linux 2023 instances, the controller in eu-west-2 and the box in us-east-1 at 75 ms round trip on a direct path, with the installed service unit and the local daemon from a release build. A harness stood in for the provider lookups of `kleya remote` and called the same session code. Random and CSV files of 100 MB and 1 GB arrived with matching SHA-256 at 15 to 16 MB/s through the daemon and directly, the same rate as `remote exec cat` on that build. One iperf3 TCP stream on the link carried 45 MB/s. The CLI peaked at 9 MiB resident through the daemon, the daemon at 28 MiB and the service at 34 MiB. Interrupting a 1 GB copy with SIGINT and by restarting the service left nothing under the final name. With `--resume` the next run fetched only the remaining bytes and the digest matched. The service and the local daemon built from `92474874`, which predates file copy, each ended the session, and the CLI reported it in under half a second with status 74.
 
 A real-time loopback iroh test verified that a silent peer's challenge expired at 60 seconds and the controller binding stayed pending. Run it with `cargo test -p kleya-cli --test service_controller silent_peer_expires -- --ignored`. See the [operator guide](../../docs/remote-service.md) for setup and recovery.
