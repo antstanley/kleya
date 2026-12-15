@@ -1,15 +1,18 @@
 //! Both ends use real iroh connections and Unix sockets. The single service
 //! dial must last through enrollment, repeated CLI clients and revocation.
-use super::*;
+use super::{
+    dials::{GRACE, GREETING},
+    *,
+};
 use crate::remote::{
     controller::{self, Action},
-    digest, pairing,
+    daemon, digest, pairing,
     storage::{JobInput, MachineStore},
     wire::Request,
 };
 use iroh::{endpoint::presets, EndpointAddr};
 use kleya_core::remote::Enrollment;
-use std::future::Future;
+use std::{future::Future, net::Ipv4Addr};
 
 async fn command(root: &Path, a: &mut Admission<'_>, action: Action) -> Result<i32> {
     controller::local(
@@ -300,6 +303,15 @@ async fn held(waiting: &Waiting, count: usize) -> Result<()> {
 /// flight, as a peer that stalls partway through the handshake. They last
 /// until the returned handle is dropped.
 fn stalled(address: EndpointAddr, count: usize) -> Stalled {
+    stalled_from(address, count, None)
+}
+
+/// A second loopback address, so that dials from it are another source.
+#[cfg(target_os = "linux")]
+const ELSEWHERE: Ipv4Addr = Ipv4Addr::new(127, 0, 0, 2);
+
+/// `from` is the only address the stalling endpoint sends from.
+fn stalled_from(address: EndpointAddr, count: usize, from: Option<Ipv4Addr>) -> Stalled {
     let (hold, release) = std::sync::mpsc::channel::<()>();
     let (stopped, frozen) = tokio::sync::oneshot::channel();
     std::thread::spawn(move || {
@@ -310,7 +322,11 @@ fn stalled(address: EndpointAddr, count: usize) -> Stalled {
             return;
         };
         let dials = runtime.block_on(async {
-            let endpoint = Endpoint::bind(presets::Minimal).await.ok()?;
+            let mut builder = Endpoint::builder(presets::Minimal);
+            if let Some(from) = from {
+                builder = builder.clear_ip_transports().bind_addr((from, 0)).ok()?;
+            }
+            let endpoint = builder.bind().await.ok()?;
             let mut dials = JoinSet::new();
             for _ in 0..count {
                 let (endpoint, address) = (endpoint.clone(), address.clone());
@@ -343,8 +359,9 @@ struct Stalled {
 }
 
 /// Every greeting is taken by a dial that never greets before the selected
-/// service dials. `stall` leaves them partway through the handshake.
-async fn crowded(stall: bool) -> Result<()> {
+/// service dials. `stall` leaves them partway through the handshake, from
+/// another address if `from` is given.
+async fn crowded(stall: bool, from: Option<Ipv4Addr>) -> Result<()> {
     let (listener, silent, address) = endpoints().await?;
     let service = Endpoint::bind(presets::Minimal)
         .await
@@ -353,7 +370,7 @@ async fn crowded(stall: bool) -> Result<()> {
     let waiting = Waiting::default();
     let greeting = Notify::new();
     let mut quiet = JoinSet::new();
-    let mut flood = stall.then(|| stalled(address.clone(), GREETING));
+    let mut flood = stall.then(|| stalled_from(address.clone(), GREETING, from));
     let live = if stall { 0 } else { GREETING };
     for _ in 0..live {
         let (silent, address) = (silent.clone(), address.clone());
@@ -374,8 +391,13 @@ async fn crowded(stall: bool) -> Result<()> {
             .await
             .map_err(channel_error)?;
         assert!(session.conn.remote_id() == service.id());
-        // No greeting gave way before it had its grace.
-        assert!(began.elapsed() >= GRACE);
+        if from.is_some() {
+            // A source beyond its share gives way at once to another.
+            assert!(began.elapsed() < GRACE);
+        } else {
+            // From one source, no greeting gave way before it had its grace.
+            assert!(began.elapsed() >= GRACE);
+        }
         Ok::<_, kleya_core::Error>(())
     };
     let after = async {
@@ -392,12 +414,86 @@ async fn crowded(stall: bool) -> Result<()> {
 
 #[tokio::test]
 async fn silent_dials_give_way_to_a_waiting_dial() -> Result<()> {
-    crowded(false).await
+    crowded(false, None).await
 }
 
 #[tokio::test]
 async fn stalled_handshakes_give_way_to_a_waiting_dial() -> Result<()> {
-    crowded(true).await
+    crowded(true, None).await
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn another_address_holding_every_greeting_delays_no_one() -> Result<()> {
+    // The record is pending, so this is also a box enrolling through a flood.
+    crowded(true, Some(ELSEWHERE)).await
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn boxes_sharing_an_address_are_greeted_through_a_flood() -> Result<()> {
+    let (listener, service, address) = endpoints().await?;
+    let record = binding(listener.id());
+    let mut neighbor = record.clone();
+    neighbor.instance = "i-87654321".into();
+    let waiting = Waiting::default();
+    let greeting = Notify::new();
+    let mut flood = stalled_from(address.clone(), GREETING, Some(ELSEWHERE));
+    // Other boxes behind the same address dial first and are turned away.
+    let fleet = async {
+        greeting.notified().await;
+        let mut boxes = JoinSet::new();
+        for _ in 0..dials::SHARE / 2 {
+            let (service, address, neighbor) = (service.clone(), address.clone(), neighbor.clone());
+            boxes.spawn(async move { greets(&service, address, &neighbor, async {}).await });
+        }
+        while boxes.join_next().await.is_some() {}
+        std::future::pending::<Result<()>>().await
+    };
+    let local = async {
+        (&mut flood.frozen).await.map_err(channel_error)?;
+        held(&waiting, GREETING).await?;
+        greeting.notify_waiters();
+        let session = timeout(HELLO / 2, incoming(&waiting, &record))
+            .await
+            .map_err(channel_error)?;
+        // How soon is for the test before this one and the plan's own
+        // tests. Greeting this many at once is slow on a busy machine.
+        assert!(session.conn.remote_id() == service.id());
+        Ok::<_, kleya_core::Error>(())
+    };
+    let after = async {
+        greeting.notified().await;
+        soon().await;
+    };
+    tokio::select! {
+        biased;
+        result=local=>result,
+        result=fleet=>result,
+        result=greets(&service,address.clone(),&record,after)=>result,
+        result=park(&listener,&waiting)=>result,
+    }
+}
+
+#[tokio::test]
+async fn a_direct_dial_must_show_it_receives_at_its_address() -> Result<()> {
+    let (listener, service, address) = endpoints().await?;
+    let waiting = Waiting::default();
+    let dial = service.connect(address, wire::ALPN);
+    let local = async {
+        held(&waiting, 1).await?;
+        let held = waiting.held.lock().map_err(channel_error)?;
+        let first = held.dials.front().ok_or_else(protocol)?;
+        assert!(first.dial.remote_addr_validated());
+        assert!(matches!(first.source, Source::Net(ip) if ip.is_loopback()));
+        Ok::<_, kleya_core::Error>(())
+    };
+    tokio::select! {
+        biased;
+        result=local=>result,
+        _=dial=>Err(protocol()),
+        result=park(&listener,&waiting)=>result,
+    }
 }
 
 #[tokio::test]
@@ -509,7 +605,7 @@ async fn abandoned_dials_are_not_greeted() -> Result<()> {
     for _ in 0..GREETING {
         let dial = listener.accept().await.ok_or_else(protocol)?;
         let mut waiting = waiting.held.lock().map_err(channel_error)?;
-        waiting.dials.push_back((held, dial));
+        waiting.hold(held, Source::Other, dial);
     }
     let local = async {
         tokio::time::sleep(Duration::from_millis(400)).await;
