@@ -9,6 +9,7 @@
 //! wire_bench enroll INSTANCE SHA256    pair with the service fingerprint
 //! wire_bench exec INSTANCE ARGV...     run one program, as `kleya remote exec`
 //! wire_bench pty INSTANCE ARGV...      the same under a PTY, as `remote harness --pty`
+//! wire_bench apply INSTANCE FILE       run a job document, as `kleya remote apply`
 //! ```
 //!
 //! `wire_bench daemon serve` is the local daemon, which the commands above
@@ -38,7 +39,7 @@ const ACCOUNT: &str = "012345678901";
 
 fn usage() -> Error {
     Error::ConfigInvalid {
-        reason: "usage: wire_bench init|enroll|exec|pty INSTANCE ARGUMENTS".into(),
+        reason: "usage: wire_bench init|enroll|exec|pty|apply INSTANCE ARGUMENTS".into(),
     }
 }
 
@@ -86,6 +87,10 @@ async fn run(mut args: impl Iterator<Item = String>) -> Result<i32> {
             fingerprint: fingerprint.clone(),
         },
         ("exec", [_, ..]) => RemoteCommand::Exec { handle, argv: rest },
+        ("apply", [file]) => RemoteCommand::Apply {
+            handle,
+            file: file.into(),
+        },
         ("pty", [_, ..]) => RemoteCommand::Harness {
             handle,
             pty: true,
