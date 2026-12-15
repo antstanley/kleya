@@ -352,3 +352,30 @@ fn sources_are_an_address_a_site_or_a_relayed_identity() {
     assert_eq!(ip("[2001:db8:1:2::3]:1"), ip("[2001:db8:1:ffff::9]:2"));
     assert_ne!(ip("[2001:db8:1::3]:1"), ip("[2001:db8:2::3]:1"));
 }
+
+#[test]
+fn a_source_turned_away_at_once_does_not_starve_one_that_stalled() {
+    // These dial faster than the pace and each greeting ends at once, as one
+    // for another protocol would. They never stall and hold places for no
+    // time, while the service has had one slow greeting already.
+    for sources in [1, 8] {
+        let mut sim = Sim::new(None);
+        sim.dial(net(2), SLOW);
+        for tick in 0..12_000_u32 {
+            for dial in tick * 320 / 1000..(tick + 1) * 320 / 1000 {
+                let host = u8::try_from(dial % sources).unwrap_or(0);
+                sim.dial(net(3 + host), LIVE + 1 + dial);
+            }
+            if tick == 6000 {
+                sim.dial(net(2), LIVE);
+            }
+            sim.tick();
+        }
+        let waited = sim.waited(LIVE);
+        let turns = PACE * (sources + 1) + SOON;
+        assert!(
+            waited.is_some_and(|w| w <= turns),
+            "{waited:?} from {sources}"
+        );
+    }
+}
