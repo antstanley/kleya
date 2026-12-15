@@ -206,22 +206,28 @@ pub struct Landing {
     stage: Option<TempPath>,
     force: bool,
     resume: bool,
+    /// A second handle on a locked partial download, to unlock it by.
+    lock: Option<File>,
 }
 
 impl Drop for Landing {
     fn drop(&mut self) {
         // Only the bytes of a resumable download outlive a failed copy, and
         // only under their own name.
-        let Some(stage) = self.stage.take() else {
-            return;
-        };
-        if self.resume && stage.metadata().is_ok_and(|meta| meta.len() > 0) {
-            if let Ok(kept) = stage.keep() {
-                eprintln!(
-                    "partial copy kept in {}, repeat the command with --resume to continue",
-                    kept.display()
-                );
+        if let Some(stage) = self.stage.take() {
+            if self.resume && stage.metadata().is_ok_and(|meta| meta.len() > 0) {
+                if let Ok(kept) = stage.keep() {
+                    eprintln!(
+                        "partial copy kept in {}, repeat the command with --resume to continue",
+                        kept.display()
+                    );
+                }
             }
+        }
+        // Closing the file is not enough. A child process started meanwhile
+        // holds a copy of the handle, and with it the lock, until it execs.
+        if let Some(lock) = self.lock.take() {
+            let _ = lock.unlock();
         }
     }
 }
@@ -256,11 +262,13 @@ impl Landing {
                 .into_parts()
         };
         let stage = Some(stage);
+        let lock = if resume { file.try_clone().ok() } else { None };
         let landing = Self {
             path,
             stage,
             force,
             resume,
+            lock,
         };
         Ok((landing, file))
     }
