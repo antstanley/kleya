@@ -51,6 +51,11 @@ struct Sim {
     ticks: u32,
     /// Greetings that gave way to another dial.
     ended: Vec<u32>,
+    /// The wait the plan last answered with, while nothing has changed since.
+    promised: Option<Plan>,
+    /// Greetings that could begin sooner than the plan had said. The daemon
+    /// asks again only then, so it would have begun each of them late.
+    unannounced: u32,
 }
 impl Sim {
     fn new(want: Option<&Source>) -> Self {
@@ -68,10 +73,13 @@ impl Sim {
             live: Vec::new(),
             ticks: 0,
             ended: Vec::new(),
+            promised: None,
+            unannounced: 0,
         }
     }
     fn dial(&mut self, source: Source, dial: u32) {
         self.arrived.insert(dial, self.now);
+        self.promised = None;
         self.held.hold(self.now, source, dial);
     }
     /// Move the clock one tick, first starting whatever the plan allows if
@@ -93,12 +101,28 @@ impl Sim {
             .collect();
         self.places.retain(now, |dial| !done.contains(dial));
         self.live.retain(|(at, _)| *at > now);
-        while let Plan::Start {
-            dial,
-            instead,
-            wanted,
-        } = self.places.plan(&self.held, self.want.as_ref(), now)
-        {
+        if !done.is_empty() {
+            self.promised = None;
+        }
+        loop {
+            let (dial, instead, wanted) =
+                match self.places.plan(&self.held, self.want.as_ref(), now) {
+                    Plan::Start {
+                        dial,
+                        instead,
+                        wanted,
+                    } => (dial, instead, wanted),
+                    wait @ Plan::Wait(_) => {
+                        self.promised = Some(wait);
+                        break;
+                    }
+                };
+            // The plan may say to ask up to `RECHECK` later than it need.
+            let late = |due: Option<Instant>| due.is_none_or(|due| due > now + RECHECK);
+            let unannounced = |wait| matches!(wait, Plan::Wait(due) if late(due));
+            if self.promised.take().is_some_and(unannounced) {
+                self.unannounced += 1;
+            }
             let Some(next) = self.held.take(dial) else {
                 break;
             };
@@ -167,6 +191,7 @@ fn dials_ahead_from_its_own_source_delay_a_dial_by_the_grace_at_most() {
     }
     let waited = sim.waited(LIVE);
     assert!(waited.is_some_and(|w| w <= GRACE), "{waited:?}");
+    assert_eq!(sim.unannounced, 0);
 }
 
 #[test]
@@ -203,6 +228,7 @@ fn sources_yet_to_stall_delay_a_dial_by_the_grace_at_most() {
         waited.is_some_and(|w| w <= GRACE && w > GRACE / 2),
         "{waited:?}"
     );
+    assert_eq!(sim.unannounced, 0);
 }
 
 #[test]
@@ -378,4 +404,28 @@ fn a_source_turned_away_at_once_does_not_starve_one_that_stalled() {
             "{waited:?} from {sources}"
         );
     }
+}
+
+#[test]
+fn the_plan_says_when_a_source_that_must_wait_can_take_a_place() {
+    // The first source has held places far longer than any other, so its
+    // dial waits until the others have held places as long.
+    let mut sim = Sim::new(None);
+    for dial in 0..30 {
+        sim.dial(net(1), SLOW + dial);
+    }
+    for tick in 0..5200_u32 {
+        if tick == 3100 {
+            for dial in 0..64 {
+                sim.dial(net(3 + u8::try_from(dial % 4).unwrap_or(0)), dial);
+            }
+        }
+        sim.tick();
+    }
+    sim.dial(net(1), 100);
+    for _ in 0..5000 {
+        sim.tick();
+    }
+    assert!(sim.waited(100).is_some_and(|w| w > GRACE));
+    assert_eq!(sim.unannounced, 0);
 }
