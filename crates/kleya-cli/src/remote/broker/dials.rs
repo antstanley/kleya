@@ -88,11 +88,14 @@ pub(super) struct Entry<D> {
 /// Unanswered dials, oldest first.
 pub(super) struct Held<D> {
     pub(super) dials: VecDeque<Entry<D>>,
+    /// How many of them each source has.
+    counts: HashMap<Source, usize>,
 }
 impl<D> Default for Held<D> {
     fn default() -> Self {
         Self {
             dials: VecDeque::new(),
+            counts: HashMap::new(),
         }
     }
 }
@@ -100,27 +103,36 @@ impl<D: Dial> Held<D> {
     /// Drop dials without answering until none is stale and at most `keep`
     /// remain. The source holding the most loses its oldest, so one source
     /// cannot push out another's.
-    pub(super) fn prune(&mut self, keep: usize) {
-        while self.dials.front().is_some_and(|e| e.at.elapsed() >= STALE) {
+    pub(super) fn prune(&mut self, now: Instant, keep: usize) {
+        let stale = |e: &Entry<D>| now.saturating_duration_since(e.at) >= STALE;
+        while self.dials.front().is_some_and(stale) {
             self.drop_at(0);
         }
         while self.dials.len() > keep {
-            let mut held = HashMap::new();
-            for entry in &self.dials {
-                *held.entry(&entry.source).or_insert(0_usize) += 1;
-            }
-            let most = held.values().copied().max().unwrap_or(0);
-            let at = self.dials.iter().position(|e| held[&e.source] == most);
+            let most = self.counts.values().copied().max().unwrap_or(0);
+            let largest = |e: &Entry<D>| self.counts.get(&e.source) == Some(&most);
+            let at = self.dials.iter().position(largest);
             self.drop_at(at.unwrap_or(0));
         }
     }
     fn drop_at(&mut self, at: usize) {
-        if let Some(old) = self.dials.remove(at) {
+        if let Some(old) = self.take(at) {
             old.dial.ignore();
         }
     }
+    /// Stop holding the dial at `at`, for the caller to answer.
+    pub(super) fn take(&mut self, at: usize) -> Option<Entry<D>> {
+        let entry = self.dials.remove(at)?;
+        if let Some(count) = self.counts.get_mut(&entry.source) {
+            *count -= 1;
+            if *count == 0 {
+                self.counts.remove(&entry.source);
+            }
+        }
+        Some(entry)
+    }
     pub(super) fn hold(&mut self, at: Instant, source: Source, dial: D) {
-        self.prune(WAITING - 1);
+        self.prune(at, WAITING - 1);
         let mut ahead = self
             .dials
             .iter_mut()
@@ -131,6 +143,7 @@ impl<D: Dial> Held<D> {
                 oldest.passed = true;
             }
         }
+        *self.counts.entry(source.clone()).or_insert(0) += 1;
         self.dials.push_back(Entry {
             at,
             source,

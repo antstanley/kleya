@@ -413,7 +413,7 @@ impl Greeting {
         loop {
             let now = Instant::now();
             let mut held = waiting.held.lock().unwrap_or_else(PoisonError::into_inner);
-            held.prune(WAITING);
+            held.prune(now, WAITING);
             let (dial, instead, wanted) = match self.places.plan(&held, b.service.as_ref(), now) {
                 Plan::Wait(due) => return due,
                 Plan::Start {
@@ -422,7 +422,7 @@ impl Greeting {
                     wanted,
                 } => (dial, instead, wanted),
             };
-            let next = held.dials.remove(dial)?;
+            let next = held.take(dial)?;
             drop(held);
             if let Some(slow) = instead.and_then(|at| self.places.remove(at, now)) {
                 slow.abort();

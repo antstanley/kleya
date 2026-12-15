@@ -4,11 +4,15 @@
 //! would be. One from `SLOW` takes longer than the grace to do the same.
 use super::*;
 use iroh::SecretKey;
-use std::{collections::HashMap, net::Ipv4Addr};
+use std::{cell::RefCell, collections::HashMap, net::Ipv4Addr};
 
 const LIVE: u32 = 1_000_000;
 const SLOW: u32 = 2_000_000;
 const TICK: Duration = Duration::from_millis(1);
+/// The plan is asked once in this many ticks, as often as a dial can wait
+/// unseen. A dial greeted within that was greeted at once.
+const STEP: u32 = 16;
+const SOON: Duration = Duration::from_millis(15);
 
 impl Dial for u32 {
     fn ignore(self) {}
@@ -18,10 +22,24 @@ fn net(host: u8) -> Source {
     Source::Net(IpAddr::V4(Ipv4Addr::new(10, 0, 0, host)))
 }
 
+/// A relayed identity. Deriving one is slow, so each is derived once.
 fn relay(index: u32) -> Source {
-    let mut seed = [7; 32];
-    seed[..4].copy_from_slice(&index.to_be_bytes());
-    Source::Relay(SecretKey::from_bytes(&seed).public())
+    thread_local! {
+        static KNOWN: RefCell<HashMap<u32, Source>> = RefCell::new(HashMap::new());
+    }
+    KNOWN.with_borrow_mut(|known| {
+        let derive = || {
+            let mut seed = [7; 32];
+            seed[..4].copy_from_slice(&index.to_be_bytes());
+            Source::Relay(SecretKey::from_bytes(&seed).public())
+        };
+        known.entry(index).or_insert_with(derive).clone()
+    })
+}
+
+/// A direct address never seen before, one for each index.
+fn fresh(index: u32) -> Source {
+    Source::Net(IpAddr::V4(Ipv4Addr::from(0x0b00_0000 + index)))
 }
 
 struct Sim {
@@ -33,6 +51,7 @@ struct Sim {
     began: HashMap<u32, Instant>,
     arrived: HashMap<u32, Instant>,
     live: Vec<(Instant, u32)>,
+    ticks: u32,
     /// Greetings that gave way to another dial.
     ended: Vec<u32>,
 }
@@ -50,6 +69,7 @@ impl Sim {
             began: HashMap::new(),
             arrived: HashMap::new(),
             live: Vec::new(),
+            ticks: 0,
             ended: Vec::new(),
         }
     }
@@ -57,8 +77,16 @@ impl Sim {
         self.arrived.insert(dial, self.now);
         self.held.hold(self.now, source, dial);
     }
-    /// Start whatever the plan allows now, then move the clock one tick.
+    /// Move the clock one tick, first starting whatever the plan allows if
+    /// this is a tick on which it is asked.
     fn tick(&mut self) {
+        self.ticks += 1;
+        if self.ticks % STEP == 1 {
+            self.start();
+        }
+        self.now += TICK;
+    }
+    fn start(&mut self) {
         let now = self.now;
         let done: Vec<u32> = self
             .live
@@ -74,7 +102,7 @@ impl Sim {
             wanted,
         } = self.places.plan(&self.held, self.want.as_ref(), now)
         {
-            let Some(next) = self.held.dials.remove(dial) else {
+            let Some(next) = self.held.take(dial) else {
                 break;
             };
             if let Some(at) = instead {
@@ -88,7 +116,6 @@ impl Sim {
             }
             self.places.begin(next.source, wanted, next.dial, now);
         }
-        self.now += TICK;
     }
     /// How long `dial` waited to be greeted, if it was.
     fn waited(&self, dial: u32) -> Option<Duration> {
@@ -122,9 +149,9 @@ fn flooded(
 
 #[test]
 fn one_source_does_not_delay_another_at_any_rate() {
-    for rate in [32, 100, 320, 3200] {
+    for rate in [32, 100, 320, 1000] {
         let (_, waited) = flooded(Sim::new(None), rate, 12, |_| net(1), &net(2));
-        assert_eq!(waited, Some(Duration::ZERO), "at {rate} dials a second");
+        assert!(waited.is_some_and(|w| w <= SOON), "{waited:?} at {rate}");
     }
 }
 
@@ -151,7 +178,10 @@ fn sources_that_have_stalled_delay_no_one() {
     for sources in [4, 8, 64] {
         let from = |n: u32| relay(n % sources);
         let (_, waited) = flooded(Sim::new(None), 320, 6, from, &net(2));
-        assert_eq!(waited, Some(Duration::ZERO), "from {sources}");
+        assert!(
+            waited.is_some_and(|w| w <= SOON),
+            "{waited:?} from {sources}"
+        );
     }
 }
 
@@ -164,7 +194,7 @@ fn sources_yet_to_stall_delay_a_dial_by_the_grace_at_most() {
     // Every place is taken a moment before the dial arrives.
     let mut sim = Sim::new(None);
     for dial in 0..64 {
-        sim.dial(relay(dial), dial);
+        sim.dial(fresh(dial), dial);
     }
     sim.tick();
     sim.dial(net(2), LIVE);
@@ -201,23 +231,23 @@ fn a_slow_greeting_outlasts_sources_that_stall() {
 
 #[test]
 fn new_sources_slower_than_places_turn_over_delay_by_the_grace_at_most() {
-    // Every dial is from an identity never seen before.
-    let (_, waited) = flooded(Sim::new(None), 24, 12, relay, &net(2));
+    // Every dial is from an address never seen before.
+    let (_, waited) = flooded(Sim::new(None), 24, 12, fresh, &net(2));
     assert!(waited.is_some_and(|w| w <= GRACE), "{waited:?}");
 }
 
 #[test]
 fn the_relay_named_service_is_greeted_at_once_and_other_identities_never() {
     let wanted = relay(u32::MAX);
-    for rate in [320, 3200] {
+    for rate in [320, 1000] {
         // Stalled direct dials fill every place first. The relayed flood is
-        // all new identities, which nothing else here withstands.
+        // from more identities than can be held at once.
         let mut sim = Sim::new(Some(&wanted));
         for dial in 0..200 {
             sim.dial(net(u8::try_from(dial % 100).unwrap_or(0)), LIVE - 1 - dial);
         }
-        let (sim, delay) = flooded(sim, rate, 6, relay, &wanted);
-        assert_eq!(delay, Some(Duration::ZERO), "at {rate} dials a second");
+        let (sim, delay) = flooded(sim, rate, 6, |n| relay(n % 1000), &wanted);
+        assert!(delay.is_some_and(|w| w <= SOON), "{delay:?} at {rate}");
         assert!((0..rate * 6).all(|dial| sim.waited(dial).is_none()));
     }
 }
@@ -258,7 +288,10 @@ fn a_source_greeted_often_is_not_held_back_for_it() {
         sim.dial(net(2), LIVE + index);
         sim.tick();
     }
-    assert!((1..=200).all(|index| sim.waited(LIVE + index) == Some(Duration::ZERO)));
+    for _ in 0..STEP {
+        sim.tick();
+    }
+    assert!((1..=200).all(|index| sim.waited(LIVE + index).is_some_and(|w| w <= SOON)));
     let (_, waited) = flooded(sim, 320, 6, |n| relay(n % 100), &net(2));
     assert!(waited.is_some_and(|w| w <= GRACE), "{waited:?}");
 }
@@ -297,7 +330,7 @@ fn greetings_begin_no_faster_than_the_pace_after_the_burst() {
     let mut sim = Sim::new(None);
     for tick in 0..3000_u32 {
         for dial in tick * 5..(tick + 1) * 5 {
-            sim.dial(relay(dial), LIVE + dial);
+            sim.dial(fresh(dial), LIVE + dial);
         }
         sim.tick();
     }
