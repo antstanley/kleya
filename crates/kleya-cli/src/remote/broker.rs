@@ -229,7 +229,7 @@ async fn host(root: &Path, cancel: CancellationToken) -> Result<i32> {
         result=shutdown=>result,
         result=serve(root,&endpoint)=>result,
     };
-    endpoint.close().await;
+    wire::close(&endpoint).await;
     result.map(|()| 0)
 }
 

@@ -100,7 +100,11 @@ impl Drop for Group {
 /// unacknowledged writes for every packet, so many small ones cost a core.
 pub(super) const GATHER: usize = 256 * 1024;
 
-async fn output(mut reader: impl AsyncRead + Unpin, stream: SendStream, zstd: bool) -> Result<()> {
+pub(super) async fn output(
+    mut reader: impl AsyncRead + Unpin,
+    stream: SendStream,
+    zstd: bool,
+) -> Result<()> {
     let stream = tokio::io::BufWriter::with_capacity(GATHER, stream);
     let mut stream = codec::writer(stream, zstd);
     // The copy flushes whenever the child has nothing more ready to read.
@@ -121,19 +125,10 @@ async fn input(
     std::future::pending().await
 }
 
-pub async fn pipes(
-    c: &Connection,
-    ch: &mut Control,
-    settings: &Settings,
-    argv: &[String],
-    interactive: bool,
-    zstd: bool,
-) -> Result<i32> {
-    validate_argv(argv)?;
+fn spawn(settings: &Settings, argv: &[String], interactive: bool) -> Result<tokio::process::Child> {
     let mut cmd = Command::new(&argv[0]);
     settings.configure(&mut cmd);
-    let mut child = cmd
-        .args(&argv[1..])
+    cmd.args(&argv[1..])
         .process_group(0)
         .stdin(if interactive {
             Stdio::piped()
@@ -147,19 +142,43 @@ pub async fn pipes(
             io::ErrorKind::NotFound => failure("program not found"),
             io::ErrorKind::PermissionDenied => failure("program is not executable"),
             _ => e.into(),
-        })?;
-    let mut group = Group::new(child.id())?;
-    let stdout = child.stdout.take().ok_or_else(protocol)?;
-    let stderr = child.stderr.take().ok_or_else(protocol)?;
-    let stdin = child.stdin.take();
+        })
+}
+
+/// `begin` is called once the program is about to start, and may refuse.
+pub async fn pipes(
+    c: &Connection,
+    ch: &mut Control,
+    settings: &Settings,
+    argv: &[String],
+    interactive: bool,
+    zstd: bool,
+    begin: impl FnOnce() -> Result<()>,
+) -> Result<i32> {
+    validate_argv(argv)?;
     let out = wire::writer(c, wire::OUTPUT).await?;
     let err = wire::writer(c, wire::STDERR).await?;
-    // Consume this command's stream even when a fast child exits before reading.
-    let incoming = if stdin.is_some() {
+    // The controller sends this stream once it has read that the service is
+    // ready, so nothing is run for a controller that never got that far. The
+    // stream is consumed even when a fast child exits before reading.
+    let incoming = if interactive {
         Some(wire::reader(c, wire::INPUT).await?)
     } else {
         None
     };
+    let mut child = match begin().and_then(|()| spawn(settings, argv, interactive)) {
+        Ok(child) => child,
+        Err(e) => {
+            // End both streams whole, so that this reason is what is reported.
+            let nothing = tokio::io::empty;
+            let _ = tokio::join!(output(nothing(), out, zstd), output(nothing(), err, zstd));
+            return Err(e);
+        }
+    };
+    let mut group = Group::new(child.id())?;
+    let stdout = child.stdout.take().ok_or_else(protocol)?;
+    let stderr = child.stderr.take().ok_or_else(protocol)?;
+    let stdin = child.stdin.take();
     let pump = async {
         if let (Some(stdin), Some(rx)) = (stdin, incoming) {
             input(codec::reader(rx, zstd), stdin).await
@@ -285,14 +304,21 @@ fn spawn_pty(settings: &Settings, argv: &[String], size: Size) -> Result<Termina
     })
 }
 
+/// `begin` is called once the program is about to start, and may refuse.
 pub async fn pty(
     c: &Connection,
     ch: &mut Control,
     settings: Settings,
     argv: Vec<String>,
     size: Size,
+    begin: impl FnOnce() -> Result<()>,
 ) -> Result<i32> {
     validate_argv(&argv)?;
+    let mut output = wire::writer(c, wire::OUTPUT).await?;
+    // As for pipes, the program starts only for a controller that has read
+    // that the service is ready and sent this stream.
+    let input = wire::reader(c, wire::INPUT).await?;
+    begin()?;
     let Terminal {
         master,
         child,
@@ -317,8 +343,6 @@ pub async fn pty(
     });
     let reader = master.try_clone_reader().map_err(channel_error)?;
     let writer = master.take_writer().map_err(channel_error)?;
-    let mut output = wire::writer(c, wire::OUTPUT).await?;
-    let input = wire::reader(c, wire::INPUT).await?;
     let run = async {
         let mut wait = wait;
         let status = {

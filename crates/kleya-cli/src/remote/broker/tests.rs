@@ -87,7 +87,7 @@ fn binding(controller: EndpointId) -> Binding {
 
 async fn endpoints() -> Result<(Endpoint, Endpoint, EndpointAddr)> {
     let listener = Endpoint::builder(presets::Minimal)
-        .alpns(vec![wire::ALPN.to_vec()])
+        .alpns(vec![wire::ALPN.to_vec(), wire::ALPN_V1.to_vec()])
         .bind()
         .await
         .map_err(channel_error)?;
@@ -302,6 +302,193 @@ async fn a_silent_parked_session_gives_way_to_the_next_dial() -> Result<()> {
 #[tokio::test]
 async fn a_start_is_not_repeated_to_a_restarted_service() -> Result<()> {
     Box::pin(parked_session_goes_silent(true)).await
+}
+
+/// A state directory under `home` that holds one pending record.
+fn recorded(home: &Path, listener: &Endpoint) -> Result<(PathBuf, Binding, PathBuf)> {
+    let root = home.join("local");
+    storage::private_dir(&root)?;
+    let record = binding(listener.id());
+    let dir = root.join("aws/012345678901/eu-west-1");
+    storage::private_dir(&dir)?;
+    let path = dir.join("i-12345678.json");
+    record.save(&path)?;
+    Ok((root, record, path))
+}
+
+/// Enroll through the daemon, then run `actions` as the next invocation.
+async fn invocations(
+    root: &Path,
+    record: &mut Binding,
+    path: &Path,
+    service: EndpointId,
+    actions: Vec<Action>,
+) -> Result<i32> {
+    while !root.join(SOCKET).exists() {
+        tokio::task::yield_now().await;
+    }
+    let fp = digest(service.as_bytes());
+    let mut a = Admission {
+        record,
+        path,
+        fingerprint: Some(&fp),
+        provider: None,
+    };
+    command(root, &mut a, Action::Enroll).await?;
+    a.fingerprint = None;
+    let until = Instant::now() + HELLO;
+    controller::local(root, &mut a, actions, until, &CancellationToken::new()).await
+}
+
+/// Run the daemon for as long as `work` takes.
+async fn beside_the_daemon(
+    root: &Path,
+    listener: &Endpoint,
+    work: impl Future<Output = Result<()>>,
+) -> Result<()> {
+    timeout(Duration::from_secs(30), async {
+        tokio::select! {
+            result=serve(root,listener)=>result,
+            result=work=>result,
+        }
+    })
+    .await
+    .map_err(channel_error)?
+}
+
+/// Whether the peer sends nothing more for a while.
+async fn quiet(ch: &mut Control) -> bool {
+    let more = timeout(Duration::from_millis(400), ch.rx.read_u8()).await;
+    more.is_err()
+}
+
+/// A command with nothing to start, only a readiness check, has offered
+/// nothing to a parked session that went silent. Its check is asked again
+/// of whatever service dials next, a restarted one included.
+#[tokio::test]
+async fn a_check_alone_is_asked_again_of_a_restarted_service() -> Result<()> {
+    let home = tempfile::tempdir_in("/tmp")?;
+    let (listener, service, address) = endpoints().await?;
+    let (root, mut record, path) = recorded(home.path(), &listener)?;
+    let greeting = record.clone();
+    let peer = async {
+        let first = wire::dial(&service, address.clone()).await?;
+        let mut ch = paired(&first, &greeting, "1").await?;
+        assert!(matches!(ch.receive().await?, Frame::Park));
+        ch.send(&Frame::Parked).await?;
+        // The probe and the check arrive, and neither is answered.
+        assert!(matches!(ch.receive().await?, Frame::Park));
+        assert!(matches!(ch.receive().await?, Frame::Check));
+        first.closed().await;
+        let second = wire::dial(&service, address.clone()).await?;
+        let mut ch = paired(&second, &greeting, "2").await?;
+        assert!(matches!(ch.receive().await?, Frame::Check));
+        ch.send(&Frame::Ready(true)).await?;
+        assert!(matches!(ch.receive().await?, Frame::Park));
+        ch.send(&Frame::Parked).await?;
+        Ok::<_, kleya_core::Error>(())
+    };
+    let local = async {
+        let code = invocations(&root, &mut record, &path, service.id(), Vec::new()).await?;
+        assert_eq!(code, 0);
+        Ok::<_, kleya_core::Error>(())
+    };
+    let work = async { tokio::try_join!(peer, local).map(|_| ()) };
+    Box::pin(beside_the_daemon(&root, &listener, work)).await
+}
+
+/// A service of an earlier release does not remember the operations it has
+/// started, so its parked session is sent nothing until it has answered the
+/// probe, and its first start waits for its readiness reply.
+#[tokio::test]
+async fn an_earlier_service_answers_before_anything_more_is_sent() -> Result<()> {
+    let home = tempfile::tempdir_in("/tmp")?;
+    let (listener, service, address) = endpoints().await?;
+    let (root, mut record, path) = recorded(home.path(), &listener)?;
+    let greeting = record.clone();
+    let machine = br#"{"version":1}"#;
+    let peer = async {
+        let dial = service.connect(address.clone(), wire::ALPN_V1);
+        let c = dial.await.map_err(channel_error)?;
+        let mut ch = Control::open(&c).await?;
+        ch.send(&Frame::Hello {
+            instance: greeting.instance.clone(),
+            nonce: greeting.nonce.clone(),
+            boot: None,
+        })
+        .await?;
+        assert!(matches!(ch.receive().await?, Frame::Commit(_)));
+        ch.send(&Frame::Paired).await?;
+        assert!(matches!(ch.receive().await?, Frame::Park));
+        ch.send(&Frame::Parked).await?;
+        assert!(matches!(ch.receive().await?, Frame::Park));
+        assert!(quiet(&mut ch).await);
+        ch.send(&Frame::Parked).await?;
+        assert!(matches!(ch.receive().await?, Frame::Check));
+        assert!(quiet(&mut ch).await);
+        ch.send(&Frame::Ready(true)).await?;
+        let Frame::Start {
+            request: Request::Configure(payload),
+            ..
+        } = ch.receive().await?
+        else {
+            return Err(protocol());
+        };
+        assert_eq!(payload.receive(&c, wire::MACHINE).await?, machine);
+        ch.send(&Frame::Finished(0)).await?;
+        assert!(matches!(ch.receive().await?, Frame::Park));
+        ch.send(&Frame::Parked).await?;
+        Ok::<_, kleya_core::Error>(())
+    };
+    let local = async {
+        let actions = vec![Action::Configure(machine.to_vec())];
+        let code = invocations(&root, &mut record, &path, service.id(), actions).await?;
+        assert_eq!(code, 0);
+        Ok::<_, kleya_core::Error>(())
+    };
+    let work = async { tokio::try_join!(peer, local).map(|_| ()) };
+    Box::pin(beside_the_daemon(&root, &listener, work)).await
+}
+
+/// A current service names its run in its greeting and an earlier one
+/// cannot. A greeting that does otherwise is refused.
+#[tokio::test]
+async fn a_greeting_names_a_run_on_the_current_protocol_and_only_there() -> Result<()> {
+    let (listener, service, address) = endpoints().await?;
+    let record = binding(listener.id());
+    for (current, named) in [(true, true), (false, false), (true, false), (false, true)] {
+        let peer = async {
+            let c = if current {
+                wire::dial(&service, address.clone()).await?
+            } else {
+                let dial = service.connect(address.clone(), wire::ALPN_V1);
+                dial.await.map_err(channel_error)?
+            };
+            let mut ch = Control::open(&c).await?;
+            ch.send(&Frame::Hello {
+                instance: record.instance.clone(),
+                nonce: record.nonce.clone(),
+                boot: named.then(|| "1".repeat(64)),
+            })
+            .await?;
+            c.closed().await;
+            Ok::<_, kleya_core::Error>(())
+        };
+        let greeted = async {
+            let incoming = listener.accept().await.ok_or_else(protocol)?;
+            Ok::<_, kleya_core::Error>(hello(incoming, record.clone()).await)
+        };
+        let session = tokio::select! {
+            result=peer=>{result?;return Err(protocol())}
+            session=greeted=>session?,
+        };
+        assert_eq!(session.is_ok(), current == named);
+        if let Ok(session) = session {
+            assert_eq!(wire::current(&session.conn), current);
+            assert_eq!(session.boot != [0; 32], named);
+        }
+    }
+    Ok(())
 }
 
 #[tokio::test]

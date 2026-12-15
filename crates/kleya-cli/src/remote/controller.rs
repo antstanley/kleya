@@ -394,10 +394,22 @@ async fn perform(
     result
 }
 
-/// The readiness check and the first operation leave together, so a ready
-/// box starts work one round trip after the session is in hand. The service
-/// answers the check before it reads the start, and it runs nothing while
-/// not ready. An action stays in `actions` until its start is answered.
+/// Whether the service answered that it is ready. A session the local
+/// daemon found dead is noted for the caller.
+async fn ready(s: &Session<'_>, ch: &mut ClientControl, deadline: Instant) -> Result<bool> {
+    let reply = timeout_at(deadline, ch.receive())
+        .await
+        .map_err(|_| expired(true))??;
+    s.stale.set(matches!(reply, Frame::Stale));
+    Ok(matches!(reply, Frame::Ready(true)))
+}
+
+/// On the current protocol the readiness check and the first operation
+/// leave together, so a ready box starts work one round trip after the
+/// session is in hand. The service answers the check before it reads the
+/// start, and it runs nothing while not ready. An earlier service is sent
+/// nothing until it has answered, as its own release would. An action stays
+/// in `actions` until its start is answered.
 async fn operations(
     s: &Session<'_>,
     ch: &mut ClientControl,
@@ -409,6 +421,12 @@ async fn operations(
     let mut unread = work;
     if work {
         ch.send(&Frame::Check).await?;
+        if !s.current {
+            if !ready(s, ch, deadline).await? {
+                return Err(unready());
+            }
+            unread = false;
+        }
     }
     let mut code = 0;
     let mut id = s.first.to_owned();
@@ -426,17 +444,11 @@ async fn operations(
             id: &id,
             instance: &a.record.instance,
         };
-        if std::mem::take(&mut unread) {
-            let reply = timeout_at(deadline, ch.receive())
-                .await
-                .map_err(|_| expired(true))??;
-            if !matches!(reply, Frame::Ready(true)) {
-                // A service that is not ready runs nothing. After a stale
-                // session the caller offers this same operation again.
-                pending.confirmed = true;
-                s.stale.set(matches!(reply, Frame::Stale));
-                return Err(unready());
-            }
+        if std::mem::take(&mut unread) && !ready(s, ch, deadline).await? {
+            // A service that is not ready runs nothing. After a stale
+            // session the caller offers this same operation again.
+            pending.confirmed = true;
+            return Err(unready());
         }
         let action = actions.pop_front().ok_or_else(protocol)?;
         let result = perform(s, ch, action, deadline, &mut pending).await;
@@ -451,14 +463,8 @@ async fn operations(
         }
         id = hex::encode(trust::random()?);
     }
-    if unread {
-        let reply = timeout_at(deadline, ch.receive())
-            .await
-            .map_err(|_| expired(true))??;
-        if !matches!(reply, Frame::Ready(true)) {
-            s.stale.set(matches!(reply, Frame::Stale));
-            return Err(unready());
-        }
+    if unread && !ready(s, ch, deadline).await? {
+        return Err(unready());
     }
     // Every requested operation has reported its result. The closing
     // handshake is a courtesy: a command that stops the service or the box
@@ -513,8 +519,11 @@ pub async fn run(
 /// Run through the local daemon. A parked session is used without waiting
 /// to learn that it still answers. If it does not, the same first operation
 /// goes to the session the service dials next. That is safe only because a
-/// current service refuses a start it has already seen, and only while the
-/// service that may have seen it is the one still running.
+/// current service refuses a start it has already begun, and only while the
+/// service that may have begun it is the one still running. A service does
+/// not begin an operation that carries a stream until that stream arrives,
+/// and this end sends none on a session it has not heard from, so such an
+/// operation is still accepted there.
 async fn attempts(
     root: &std::path::Path,
     a: &mut Admission<'_>,
@@ -529,7 +538,9 @@ async fn attempts(
         let lease = timeout_at(deadline, super::broker::acquire(root, a, work))
             .await
             .map_err(|_| expired(work))??;
-        if stale.is_some_and(|boot| !lease.current || boot != lease.boot) {
+        // The silent session was offered a start only if an operation waits.
+        let offered = actions.iter().any(|op| !matches!(op, Action::Enroll));
+        if offered && stale.is_some_and(|boot| !lease.current || boot != lease.boot) {
             eprintln!(
                 "outcome unknown for operation {first} on {}",
                 a.record.instance

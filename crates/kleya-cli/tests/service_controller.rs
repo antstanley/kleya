@@ -232,9 +232,10 @@ async fn the_first_start_travels_ahead_of_the_readiness_reply() -> Result<()> {
     Ok(())
 }
 
-/// A service of an earlier release is never asked to compress.
+/// A service of an earlier release is never asked to compress, and is sent
+/// its first start only after it has answered the readiness check.
 #[tokio::test]
-async fn compression_is_asked_only_of_a_current_service() -> Result<()> {
+async fn compression_and_the_early_start_are_asked_only_of_a_current_service() -> Result<()> {
     for current in [true, false] {
         let f = Fixture::new().await?;
         let cancel = CancellationToken::new();
@@ -247,6 +248,12 @@ async fn compression_is_asked_only_of_a_current_service() -> Result<()> {
             let (c, mut ch) = f.dial_as(current).await?;
             assert_eq!(wire::current(&c), current);
             assert!(matches!(ch.receive().await?, Frame::Check));
+            if !current {
+                // Nor is it sent a start before it has answered the check.
+                use tokio::io::AsyncReadExt as _;
+                let early = timeout(Duration::from_millis(500), ch.rx.read_u8()).await;
+                assert!(early.is_err());
+            }
             ch.send(&Frame::Ready(true)).await?;
             let Frame::Start {
                 request: Request::Run {
