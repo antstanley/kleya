@@ -570,3 +570,21 @@ async fn one_session_copies_both_ways_around_a_command() -> Result<()> {
     assert_eq!(fs::read(rig.home.join("up"))?, b"up");
     Ok(())
 }
+
+#[test]
+fn one_copy_at_a_time_holds_a_partial_download() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let dest = dir.path().join("file");
+    let dest = dest.to_str().unwrap();
+    let first = plan(":file", dest, false, true)?;
+    // A second copy would append to the same bytes and verify only its own.
+    let second = plan(":file", dest, false, true).map(|_| 0);
+    assert!(matches!(second, Err(Error::Io(_))));
+    assert!(message(second).contains("another copy holds this partial download"));
+    // Being refused removes nothing the first copy relies on.
+    assert_eq!(names(dir.path()), ["file.kleya-part"]);
+    drop(first);
+    assert_eq!(names(dir.path()), NONE);
+    assert!(plan(":file", dest, false, true).is_ok());
+    Ok(())
+}

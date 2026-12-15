@@ -8,7 +8,7 @@ use super::{
 };
 use iroh::endpoint::{Connection, RecvStream, SendStream};
 use kleya_core::{Error, Result};
-use nix::libc::{O_NOFOLLOW, O_NONBLOCK};
+use nix::libc::{O_NOCTTY, O_NOFOLLOW, O_NONBLOCK};
 use ring::digest::{Context, SHA256};
 use std::{
     fs::{self, File, OpenOptions, Permissions},
@@ -30,6 +30,7 @@ const QUEUE: usize = 4;
 const PATH_MAX: usize = 4096;
 const PART: &str = ".kleya-part";
 const EXISTS: &str = "destination exists, pass --force to replace it";
+const SHARED: &str = "another copy holds this partial download, let it finish and retry";
 const MISMATCH: &str = "copy failed verification, the destination was left unchanged";
 const SKEW: &str = "the session ended before the box accepted the copy. File copy needs this \
     Kleya revision or later on the box and in the local daemon. Update the box, run kleya \
@@ -252,6 +253,9 @@ impl Landing {
 }
 
 /// The named file that carries an interrupted download to the next attempt.
+/// It stays locked until the copy ends. Two copies appending to the same
+/// bytes would each verify its own stream and leave a file that matches
+/// neither.
 fn partial(path: &Path) -> Result<(File, TempPath)> {
     let mut name = path
         .file_name()
@@ -267,8 +271,20 @@ fn partial(path: &Path) -> Result<(File, TempPath)> {
         .custom_flags(O_NOFOLLOW)
         .open(&stage)
         .map_err(unwritable)?;
-    if !file.metadata()?.is_file() {
+    let meta = file.metadata()?;
+    if !meta.is_file() {
         return Err(invalid("partial download is not a regular file"));
+    }
+    // Its owner could rewrite bytes after they were hashed.
+    if meta.uid() != rustix::process::geteuid().as_raw() {
+        return Err(failure("partial download belongs to another user"));
+    }
+    file.try_lock().map_err(|_| failure(SHARED))?;
+    // A copy that ended between the open and the lock has renamed or removed
+    // these bytes. They are no longer the partial download.
+    let named = fs::symlink_metadata(&stage).map_err(|_| failure(SHARED))?;
+    if (named.dev(), named.ino()) != (meta.dev(), meta.ino()) {
+        return Err(failure(SHARED));
     }
     Ok((file, TempPath::try_from_path(stage)?))
 }
@@ -277,7 +293,8 @@ fn partial(path: &Path) -> Result<(File, TempPath)> {
 fn regular(path: &Path) -> Result<(File, u64, u32)> {
     let file = OpenOptions::new()
         .read(true)
-        .custom_flags(O_NONBLOCK)
+        // Never wait for a pipe's writer or adopt a terminal as this process's own.
+        .custom_flags(O_NONBLOCK | O_NOCTTY)
         .open(path)
         .map_err(|e| match e.kind() {
             ErrorKind::NotFound => failure("source file not found"),

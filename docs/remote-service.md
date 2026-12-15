@@ -103,9 +103,9 @@ A copy goes through the same account check, trust record and readiness check as 
 
 The receiving end writes a temporary file beside the destination and hashes what it writes. The sending end reports the length and SHA-256 of what it read. Only when both match does the file get its final name, after an fsync and with the source's permission bits. Ownership and timestamps are not copied. A lost connection, Ctrl-C or a failed check removes the temporary file and leaves the destination name as it was. On success the command prints `copied N bytes sha256=HEX`, which you can compare with `sha256sum` on either side.
 
-An existing destination file is never replaced unless you pass `--force`. A destination that is a directory receives the file under its source name. Without `--force` a copy fails with status 2 before anything is transferred, and again at the last step if the file appeared in the meantime.
+An existing destination file is never replaced unless you pass `--force`. A destination that is a directory receives the file under its source name. Without `--force` a copy fails with status 2 before anything is transferred, and again at the last step if the file appeared in the meantime. With `--force` a destination that is a symbolic link to a file is replaced itself. The file it pointed to is left alone.
 
-`--resume` applies to copies from the box. The bytes are kept in `DEST.kleya-part` when the copy is interrupted, and the next run with `--resume` continues from them. The box first checks that its own file still begins with those bytes and starts over if it does not. The final check always covers the whole file. Copies to the box do not resume. Directories are not copied. Pack them with `tar` over `remote exec` first.
+`--resume` applies to copies from the box. The bytes are kept in `DEST.kleya-part` when the copy is interrupted, and the next run with `--resume` continues from them. The box first checks that its own file still begins with those bytes and starts over if it does not. The final check always covers the whole file. The partial file is locked while a copy uses it, so a second copy to the same destination is refused instead of appending to the same bytes. Copies to the box do not resume. Directories are not copied. Pack them with `tar` over `remote exec` first.
 
 | Failure | Message contains | Status |
 |---|---|---|
@@ -114,6 +114,7 @@ An existing destination file is never replaced unless you pass `--force`. A dest
 | Source unreadable | `permission denied reading the source file` | 74 |
 | Destination directory missing or read-only | `destination directory not found`, `destination directory is not writable` | 74 |
 | Destination exists | `destination exists, pass --force to replace it` | 2 |
+| Another copy is using `DEST.kleya-part` | `another copy holds this partial download` | 74 |
 | Connection lost during the copy | `remote channel interrupted` or `lost service heartbeat` | 74 |
 | Box or local daemon older than this command | `File copy needs this Kleya revision or later` | 74 |
 
