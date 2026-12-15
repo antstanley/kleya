@@ -96,9 +96,16 @@ impl Drop for Group {
     }
 }
 
-async fn output(mut reader: impl AsyncRead + Unpin, mut stream: SendStream) -> Result<()> {
+/// Output gathered into one write to the transport. The transport walks its
+/// unacknowledged writes for every packet, so many small ones cost a core.
+const GATHER: usize = 256 * 1024;
+
+async fn output(mut reader: impl AsyncRead + Unpin, stream: SendStream) -> Result<()> {
+    let mut stream = tokio::io::BufWriter::with_capacity(GATHER, stream);
+    // The copy flushes whenever the child has nothing more ready to read.
     tokio::io::copy(&mut reader, &mut stream).await?;
-    stream.finish().map_err(channel_error)
+    // Flushes what is gathered, then finishes the stream.
+    stream.shutdown().await.map_err(channel_error)
 }
 async fn input(
     mut rx: iroh::endpoint::RecvStream,
