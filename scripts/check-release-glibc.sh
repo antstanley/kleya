@@ -42,11 +42,15 @@ declared() {
     ' "$installer"
 }
 
-# required BIN: the newest GLIBC_x.y symbol version BIN needs.
+# required BIN: the newest GLIBC_x.y version BIN needs. Only the version
+# needs the loader enforces count: one whose every reference is weak (Rust's
+# std probes newer functions that way) is flagged WEAK, and the loader runs
+# the binary without it.
 required() {
     readelf --version-info --wide "$1" |
-        grep -o 'GLIBC_[0-9][0-9.]*' |
-        sed 's/^GLIBC_//' |
+        awk '/Name: GLIBC_[0-9]/ && !/Flags:.*WEAK/ {
+            sub(/.*Name: GLIBC_/, ""); sub(/[^0-9.].*/, ""); print
+        }' |
         sort -t. -k1,1n -k2,2n -k3,3n |
         tail -n 1
 }
