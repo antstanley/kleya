@@ -271,6 +271,10 @@ jobs:
       # artifact only by the digest listed in blake3.sum, and refuse a
       # release that has none.
       - name: Publish BLAKE3 digests
+        # This step builds a crate and its dependencies, build scripts
+        # included. None of that needs the token that publishes the release.
+        env:
+          GH_TOKEN: ""
         run: |
           cargo install b3sum --version 1.8.2 --locked
           cd artifacts
