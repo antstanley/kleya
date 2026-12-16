@@ -41,6 +41,9 @@ pub fn current() -> Result<Version> {
 pub enum Decision {
     /// Nothing newer is published. Holds the newest that is, if any.
     Current(Option<Version>),
+    /// The version the operator named is the one that runs. Newer ones may
+    /// well be published.
+    Installed,
     Install,
 }
 
@@ -49,6 +52,7 @@ pub enum Decision {
 #[must_use]
 pub fn decide(current: &Version, found: Option<&Release>, named: bool) -> Decision {
     match found {
+        Some(r) if named && r.version == *current => Decision::Installed,
         Some(r) if r.version == *current => Decision::Current(Some(r.version.clone())),
         Some(r) if named || r.version > *current => Decision::Install,
         Some(r) => Decision::Current(Some(r.version.clone())),
@@ -144,6 +148,10 @@ async fn perform(
     let found = find(source, o, &now).await?;
     println!("current: {now} (revision {})", revision::LOCAL);
     match decide(&now, found.as_ref(), o.version.is_some()) {
+        Decision::Installed => {
+            println!("kleya {now} is already installed");
+            return Ok(None);
+        }
         Decision::Current(Some(newest)) if newest == now => {
             println!("kleya {now} is the newest release");
             return Ok(None);

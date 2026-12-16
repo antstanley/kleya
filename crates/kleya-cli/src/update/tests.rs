@@ -50,7 +50,12 @@ fn only_a_newer_release_or_a_named_one_is_installed() -> Result<()> {
         Decision::Install
     );
     assert_eq!(decide(&now, Some(&found("1.2.0")?), false), same);
-    assert_eq!(decide(&now, Some(&found("1.2.0")?), true), same);
+    // Named, it is the one installed, whatever else is published: it is
+    // not called the newest release.
+    assert_eq!(
+        decide(&now, Some(&found("1.2.0")?), true),
+        Decision::Installed
+    );
     let older = Decision::Current(Some(release::version("1.1.0")?));
     assert_eq!(decide(&now, Some(&found("1.1.0")?), false), older);
     assert_eq!(
