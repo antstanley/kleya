@@ -69,10 +69,10 @@ allow-dirty = ["ci"]
 # (v*.*.*) build real artifacts and draft a Release.
 pr-run-mode = "plan"
 # Unix-only — kleya uses std::os::unix::process::CommandExt::exec.
+# x86_64 macOS is deliberately not built.
 targets = [
     "x86_64-unknown-linux-gnu",
     "aarch64-unknown-linux-gnu",
-    "x86_64-apple-darwin",
     "aarch64-apple-darwin",
 ]
 # `curl -fsSL <release-url>/install.sh | sh`

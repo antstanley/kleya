@@ -278,11 +278,12 @@ async fn an_executable_that_cannot_be_replaced_is_found_out_before_asking() -> R
     assert!(perform(&options(true), &source, TARGET, Some(&missing))
         .await
         .is_err());
-    let unsupported = text(perform(&options(true), &source, "wasm32-wasip1", None).await);
-    assert!(
-        unsupported.contains("no release is published"),
-        "{unsupported}"
-    );
+    // x86_64 macOS builds from source but has no release to update from.
+    for target in ["wasm32-wasip1", "x86_64-apple-darwin"] {
+        let unsupported = text(perform(&options(true), &source, target, None).await);
+        let expected = format!("no release is published for {target}");
+        assert!(unsupported.contains(&expected), "{unsupported}");
+    }
     assert!(!server.hits().iter().any(|path| path.starts_with("/dl/")));
     Ok(())
 }
