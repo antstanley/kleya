@@ -57,6 +57,9 @@ insta = "1"
 # Bump in lockstep with the installed `dist` binary.
 cargo-dist-version = "0.34.0"
 ci = "github"
+# The workflow also has one step dist does not generate, "Publish BLAKE3
+# digests", which adds `blake3.sum` to a release. `kleya update` refuses a
+# release without it, so carry that step over after every `dist generate`.
 # `gh actions-lock` narrows action refs (e.g. `@v7` -> `@v7.0.1`) in
 # `release.yml`; `allow-dirty = ["ci"]` tells `dist host` not to abort when
 # the on-disk workflow differs from what `dist generate` would produce.
