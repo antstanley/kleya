@@ -707,24 +707,40 @@ async fn bridge(
     }
 }
 
+/// A lease request as it arrives, before the daemon has understood any of
+/// it but the revision of the command that sent it.
+struct Asked {
+    record: Vec<u8>,
+    ahead: bool,
+    allow: bool,
+    revision: String,
+}
+
+async fn asked(s: &mut UnixStream) -> Result<Asked> {
+    let n = s.read_u16().await?;
+    let mut record = vec![0; usize::from(n)];
+    s.read_exact(&mut record).await?;
+    let ahead = s.read_u8().await? == 1;
+    let allow = s.read_u8().await? == 1;
+    let revision = revision::receive(s).await?.ok_or_else(protocol)?;
+    Ok(Asked {
+        record,
+        ahead,
+        allow,
+        revision,
+    })
+}
+
 /// What an invocation asks of the daemon.
 struct Wanted {
     b: Binding,
     ahead: bool,
     /// The operator lets it work with a service of another revision.
     allow: bool,
-    /// The revision of the command that asks.
-    revision: String,
 }
 
-async fn target(s: &mut UnixStream, endpoint: &Endpoint, root: &Path) -> Result<Wanted> {
-    let n = s.read_u16().await?;
-    let mut bytes = vec![0; usize::from(n)];
-    s.read_exact(&mut bytes).await?;
-    let ahead = s.read_u8().await? == 1;
-    let allow = s.read_u8().await? == 1;
-    let revision = revision::receive(s).await?.ok_or_else(protocol)?;
-    let b: Binding = serde_json::from_slice(&bytes).map_err(|_| protocol())?;
+fn target(asked: &Asked, endpoint: &Endpoint, root: &Path) -> Result<Wanted> {
+    let b: Binding = serde_json::from_slice(&asked.record).map_err(|_| protocol())?;
     if b.state == State::Revoked || b.controller != endpoint.id() || b.provider != "aws" {
         return Err(protocol());
     }
@@ -737,9 +753,8 @@ async fn target(s: &mut UnixStream, endpoint: &Endpoint, root: &Path) -> Result<
     }
     Ok(Wanted {
         b,
-        ahead,
-        allow,
-        revision,
+        ahead: asked.ahead,
+        allow: asked.allow,
     })
 }
 
@@ -773,14 +788,15 @@ async fn lease(
     s: &mut UnixStream,
     cache: &mut Vec<Session>,
 ) -> Result<()> {
-    let w = timeout(HELLO, target(s, endpoint, root))
-        .await
-        .map_err(channel_error)??;
+    let sent = timeout(HELLO, asked(s)).await.map_err(channel_error)??;
     // A daemon outlives the command that started it. One left from before
-    // the command was rebuilt hands none of its sessions to the new one.
-    if w.revision != revision::LOCAL {
+    // the command was rebuilt hands none of its sessions to the new one. It
+    // says so before it reads the record, which another build may write in
+    // a form this one cannot read.
+    if sent.revision != revision::LOCAL {
         return refuse(s, OTHER_DAEMON, revision::LOCAL).await;
     }
+    let w = target(&sent, endpoint, root)?;
     // A session parked on the operator's word is not for a command without it.
     let held = cache.iter().find(|entry| entry.matches(&w.b));
     if let Some(theirs) = held

@@ -566,6 +566,47 @@ async fn a_parked_session_is_not_reused_across_a_revision_change() -> Result<()>
     Box::pin(beside_the_daemon(&root, &listener, work)).await
 }
 
+/// A daemon left by another build names itself to a command even when it
+/// cannot accept the record that command sends, as when the two builds
+/// write their records differently. The command would otherwise learn only
+/// that the daemon hung up.
+#[tokio::test]
+async fn a_daemon_names_its_revision_before_it_reads_the_record() -> Result<()> {
+    let home = tempfile::tempdir_in("/tmp")?;
+    let (listener, _service, _address) = endpoints().await?;
+    let (root, mut record, path) = recorded(home.path(), &listener)?;
+    let local = async {
+        while !root.join(SOCKET).exists() {
+            tokio::task::yield_now().await;
+        }
+        // Not the record this daemon holds.
+        record.nonce = "b".repeat(64);
+        let mut a = Admission {
+            record: &mut record,
+            path: &path,
+            fingerprint: None,
+            provider: None,
+        };
+        let who = Caller {
+            revision: "ffffffffffff",
+            allow: false,
+        };
+        let stale = leased(&root, &mut a, &who).await;
+        assert!(matches!(stale, Err(kleya_core::Error::Io(e))
+            if e.to_string().contains("ffffffffffff")
+                && e.to_string().contains(revision::LOCAL)
+                && e.to_string().contains("kleya daemon stop")));
+        // The same record from a command of this build is refused unnamed.
+        let who = Caller {
+            revision: revision::LOCAL,
+            allow: false,
+        };
+        assert!(leased(&root, &mut a, &who).await.is_err());
+        Ok::<_, kleya_core::Error>(())
+    };
+    Box::pin(beside_the_daemon(&root, &listener, local)).await
+}
+
 /// A service names its run in its greeting. A greeting that names none the
 /// daemon could compare is refused.
 #[tokio::test]
