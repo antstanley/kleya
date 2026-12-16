@@ -27,8 +27,14 @@ use tokio::{
 };
 
 const HELLO: Duration = Duration::from_secs(10);
-/// The box checks the executable by running it once before it answers.
-const VERDICT: Duration = Duration::from_mins(2);
+/// How long the box may take to say whether it took the executable. Writing
+/// the executable to the stream returns once the transport holds it, which
+/// for one that fits the send window is at once, long before a slow link
+/// has carried it. So this wait is the transfer as well: as long as the box
+/// itself allows the executable to arrive, and then its check, which runs
+/// the executable once. A box that is gone is found out sooner than this,
+/// by the transport.
+const VERDICT: Duration = update::BODY.saturating_add(Duration::from_mins(2));
 /// A service that does not start is restored after its probation and one
 /// restart. A box that has not come back by then is reported as it is.
 pub const RETURN: Duration = Duration::from_mins(4);

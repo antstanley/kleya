@@ -277,6 +277,16 @@ async fn a_box_that_never_comes_back_is_reported_and_others_are_passed_over() ->
     Ok(())
 }
 
+/// The controller hands the whole executable to the transport at once and
+/// then waits for the verdict, so that wait is also the time the link takes
+/// to carry it. At two megabits a second forty megabytes take close to
+/// three minutes: a controller that gives up after two closes the
+/// connection on a box that is still receiving, every time.
+#[test]
+fn the_controller_waits_for_the_verdict_as_long_as_the_box_takes_the_executable() {
+    assert!(VERDICT >= update::BODY + Duration::from_mins(1));
+}
+
 #[tokio::test]
 async fn only_a_real_file_of_a_sane_size_is_pushed() -> Result<()> {
     let dir = tempfile::tempdir()?;

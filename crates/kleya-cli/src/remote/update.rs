@@ -42,7 +42,6 @@ use kleya_core::Result;
 use std::{
     fs,
     io::Write as _,
-    os::unix::fs::PermissionsExt,
     path::{Path, PathBuf},
     sync::{
         atomic::{AtomicBool, Ordering},
@@ -61,8 +60,9 @@ const ACCEPTED: u8 = 0;
 const REFUSED: u8 = 1;
 /// How long a service waits for the controller to fetch what it will push.
 const OFFER: Duration = Duration::from_mins(15);
-/// How long the executable may take to arrive.
-const BODY: Duration = Duration::from_mins(30);
+/// How long the executable may take to arrive. The controller waits at
+/// least this long for the verdict, see `push::VERDICT`.
+pub(super) const BODY: Duration = Duration::from_mins(30);
 /// How long a pushed service has to be seen working by a controller.
 pub const PROBATION: Duration = Duration::from_mins(2);
 /// What a service on probation is allowed beyond it before it is stopped
