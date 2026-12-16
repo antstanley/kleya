@@ -242,6 +242,50 @@ async fn the_unit_restores_the_last_service_only_for_one_on_probation() -> Resul
     Ok(())
 }
 
+/// The unit's step after every stop, as `install_service.sh` writes it,
+/// with its path pointed at the test's directory.
+fn stopped_step(seat: &Seat) -> Result<std::process::ExitStatus> {
+    let install = kleya_bootstrap_assets::SERVICE_INSTALL;
+    let (_, rest) = install
+        .split_once("<<'UNCONFIRMED'\n")
+        .ok_or_else(protocol)?;
+    let (script, _) = rest.split_once("\nUNCONFIRMED\n").ok_or_else(protocol)?;
+    let pending = seat.pending();
+    let pending = pending.to_str().ok_or_else(protocol)?;
+    assert!(script.contains("/opt/kleya/bin/kleya.pending"));
+    let script = script.replace("/opt/kleya/bin/kleya.pending", &format!("'{pending}'"));
+    Ok(std::process::Command::new("bash")
+        .arg("-c")
+        .arg(script)
+        .stdout(std::process::Stdio::null())
+        .status()?)
+}
+
+/// A unit restarts only after a failure. A pushed service that exits
+/// cleanly before it is confirmed must count as one, or the box is left
+/// without a service. Any other stop must not, or a service that was
+/// revoked, or stopped by hand, would be started again.
+#[tokio::test]
+async fn a_stop_counts_as_a_failure_only_while_the_service_is_unconfirmed() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let seat = seated(dir.path())?;
+    assert!(stopped_step(&seat)?.success());
+    let new = executable("newrevision1");
+    let push = offer(new.as_bytes(), "newrevision1");
+    assert!(pushed(&seat, &push, new.as_bytes()).await?.0);
+    assert_eq!(stopped_step(&seat)?.code(), Some(1));
+    // The start that follows restores the last service and clears the
+    // mark, so the stop after that is an ordinary one: no loop.
+    assert!(restore_step(&seat)?.success());
+    assert_eq!(fs::read_to_string(&seat.exe)?, OLD);
+    assert!(stopped_step(&seat)?.success());
+    // A confirmed service stops as any service does.
+    assert!(pushed(&seat, &push, new.as_bytes()).await?.0);
+    seat.confirm()?;
+    assert!(stopped_step(&seat)?.success());
+    Ok(())
+}
+
 #[tokio::test]
 async fn what_is_not_the_announced_executable_changes_nothing() -> Result<()> {
     let dir = tempfile::tempdir()?;

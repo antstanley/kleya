@@ -110,6 +110,23 @@ fi
 exit 0
 RESTORE
 chmod 0755 /usr/local/libexec/kleya-restore
+# The unit starts a service again only after a failure. A pushed service
+# that exits cleanly while it is on probation would leave the box without
+# one, and nothing else reaches a box. This step runs after every stop, as
+# the service's user, and turns that exit into a failure. The unit then
+# starts again and the step above restores the previous service. systemd
+# never restarts a unit that an administrator stopped, so a stop during a
+# probation ends as failed and stays stopped, and the previous service is
+# restored at the next start.
+cat >/usr/local/libexec/kleya-unconfirmed <<'UNCONFIRMED'
+#!/usr/bin/env bash
+if [ -e /opt/kleya/bin/kleya.pending ]; then
+    echo 'kleya: the pushed service stopped before a controller confirmed it'
+    exit 1
+fi
+exit 0
+UNCONFIRMED
+chmod 0755 /usr/local/libexec/kleya-unconfirmed
 cat >/etc/kleya-service.json <<'CONFIG'
 {"controller":"1111111111111111111111111111111111111111111111111111111111111111","nonce":"2222222222222222222222222222222222222222222222222222222222222222","enrollment":"fingerprint","delivery_key":null}
 CONFIG
@@ -125,6 +142,7 @@ WorkingDirectory=/home/ec2-user
 ExecStartPre=+/usr/local/libexec/kleya-check-ssh
 ExecStartPre=/usr/local/libexec/kleya-restore
 ExecStart=/opt/kleya/bin/kleya service
+ExecStopPost=/usr/local/libexec/kleya-unconfirmed
 Restart=on-failure
 RestartSec=5s
 TimeoutStopSec=10s

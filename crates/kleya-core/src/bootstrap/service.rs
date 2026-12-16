@@ -103,6 +103,10 @@ mod tests {
             assert!(script.contains("ExecStart=/opt/kleya/bin/kleya service"));
             assert!(script.contains("-o ec2-user -g ec2-user \"$work/kleya\" /opt/kleya/bin/kleya"));
             assert!(script.contains("ExecStartPre=/usr/local/libexec/kleya-restore"));
+            // After the service itself, so that it sees how that one ended.
+            assert!(script.contains(
+                "ExecStart=/opt/kleya/bin/kleya service\nExecStopPost=/usr/local/libexec/kleya-unconfirmed\n"
+            ));
             assert!(!script.contains("KLEYA_ARM_URL"));
             super::super::encode::encode_user_data(&script)?;
         }
