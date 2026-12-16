@@ -35,6 +35,8 @@ use tokio::{
 /// File bytes move in pieces of this size, a few of them queued at a time.
 pub const CHUNK: usize = 256 * 1024;
 const QUEUE: usize = 4;
+/// Bytes given to a stream before the transport gets a turn.
+const TURN: usize = 32 * 1024;
 const PATH_MAX: usize = 4096;
 const PART: &str = ".kleya-part";
 const EXISTS: &str = "destination exists, pass --force to replace it";
@@ -152,7 +154,12 @@ pub async fn send(
     });
     let mut first = true;
     while let Some(chunk) = rx.recv().await {
-        stream.write_all(&chunk).await.map_err(channel_error)?;
+        for part in chunk.chunks(TURN) {
+            stream.write_all(part).await.map_err(channel_error)?;
+            // Compressing a whole piece keeps this thread for a millisecond,
+            // and it is the thread that moves the transport's packets.
+            tokio::task::yield_now().await;
+        }
         if std::mem::take(&mut first) {
             // A file that compresses well can pass whole through the
             // compressor before one byte leaves. The receiver finds out
