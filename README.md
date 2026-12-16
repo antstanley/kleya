@@ -4,7 +4,7 @@ Kleya launches short-lived development boxes for coding agents. By default a per
 
 **On this branch**, build from source and follow the [service setup guide](docs/remote-service.md) to pin a Linux executable and configure enrollment. The published rc.4 installer predates service mode. For the previous template workflow, use `kleya launch --ssh`.
 
-> **Status:** v0.1.0-rc.5 prerelease. Unix only (Linux + macOS, x86_64 + aarch64). Windows is out of scope.
+> **Status:** v0.1.0-rc.5 prerelease. Unix only. Releases are built for Linux on x86_64 and aarch64 and for macOS on Apple silicon; Intel Macs are not supported. Windows is out of scope.
 
 **Provider support.** kleya is built around a provider-neutral `CloudCompute` port in `kleya-core`. Cloud-specific code lives in adapter crates (`kleya-aws`, and any future siblings) that depend only on `kleya-core` — adding a new provider is a new crate, not a refactor of the binary. **The only adapter shipped in v0.1 is AWS EC2** (Amazon Linux 2023, ARM or x86); the design and tradeoffs of the port are documented in [`.specs/04-provider-port.md`](.specs/04-provider-port.md). The rest of this README assumes the AWS adapter; sections that are adapter-specific are marked accordingly.
 
@@ -40,7 +40,7 @@ curl --proto '=https' --tlsv1.2 -LsSf \
   https://github.com/antstanley/kleya/releases/download/v0.1.0-rc.5/kleya-cli-installer.sh | sh
 ```
 
-Installs `kleya` to `~/.cargo/bin/` (or `~/.local/bin/`, whichever is on your PATH).
+Installs `kleya` to `~/.cargo/bin/` (or `~/.local/bin/`, whichever is on your PATH). On Linux, the installer of the releases after `v0.1.0-rc.5` needs glibc 2.34 or newer, which Amazon Linux 2023 has. Earlier installers need 2.35 and refuse Amazon Linux 2023.
 
 Once installed, `kleya update` moves it to the newest release and `kleya remote update BOX` moves a box's service to match. See [Update Kleya and the service on a box](docs/remote-service.md#update-kleya-and-the-service-on-a-box).
 
@@ -50,7 +50,6 @@ Grab the right tarball from [the releases page](https://github.com/antstanley/kl
 
 - `kleya-cli-x86_64-unknown-linux-gnu.tar.xz`
 - `kleya-cli-aarch64-unknown-linux-gnu.tar.xz`
-- `kleya-cli-x86_64-apple-darwin.tar.xz`
 - `kleya-cli-aarch64-apple-darwin.tar.xz`
 
 Each tarball contains a single `kleya` binary. A matching `.sha256` checksum file is published alongside each tarball; `sha256.sum` aggregates all of them. From the release after `v0.1.0-rc.4` on, `blake3.sum` lists a BLAKE3 digest for every file of the release. `kleya update` accepts a download only by that digest.
