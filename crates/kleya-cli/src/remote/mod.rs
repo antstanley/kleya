@@ -22,6 +22,7 @@ pub mod operator;
 pub mod pairing;
 pub mod process;
 pub mod registry;
+pub mod revision;
 pub mod terminal;
 pub mod trust;
 pub mod wire;

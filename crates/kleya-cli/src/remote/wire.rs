@@ -469,6 +469,9 @@ mod tests {
         let mut binding = bound(a.id());
         let greeting = async {
             let mut ch = Control::accept(&server).await?;
+            // Its build comes first, in a form that is not a frame.
+            let announced = crate::remote::revision::receive(&mut ch.rx).await?;
+            assert_eq!(announced.as_deref(), Some(crate::remote::revision::LOCAL));
             ch.receive().await
         };
         let service = crate::remote::pairing::service(&client, b.id(), &mut binding, &path, None);

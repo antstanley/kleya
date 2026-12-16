@@ -5,6 +5,7 @@ use super::{
     failure,
     pairing::Admission,
     registry::Registry,
+    revision::{self, Verdict},
     storage,
     trust::{self, Binding, State},
     wire::{self, channel_error, protocol, ClientControl, Control, Frame},
@@ -304,11 +305,51 @@ pub(super) struct Lease {
     pub boot: [u8; 32],
 }
 
+/// What the daemon answers a lease request with before anything else.
+const FRESH: u8 = 0;
+const CACHED: u8 = 1;
+/// The service is built from another revision, which follows.
+const OTHER_SERVICE: u8 = 2;
+/// The daemon is built from another revision than the command, which follows.
+const OTHER_DAEMON: u8 = 3;
+
+fn other_daemon(daemon: &str, local: &str) -> kleya_core::Error {
+    kleya_core::Error::Io(io::Error::other(format!(
+        "the local daemon is built from revision {daemon} and this kleya from revision {local}: \
+         run kleya daemon stop and retry"
+    )))
+}
+
 /// With `ahead` the caller's first frames follow the daemon's own probe of a
 /// parked session without waiting for its answer. A session that proves dead
 /// then answers them with [`Frame::Stale`]. Without it the daemon hands over
 /// only a session that has already answered.
 pub(super) async fn acquire(root: &Path, a: &mut Admission<'_>, ahead: bool) -> Result<Lease> {
+    let who = Caller {
+        revision: revision::LOCAL,
+        allow: revision::allowed(),
+    };
+    acquire_as(root, a, ahead, &who).await
+}
+
+/// The command's own revision, and whether its operator lets it work with a
+/// service of another.
+struct Caller<'a> {
+    revision: &'a str,
+    allow: bool,
+}
+
+async fn refusal(socket: &mut UnixStream) -> Result<String> {
+    let theirs = revision::receive(socket).await?;
+    Ok(theirs.unwrap_or_else(|| revision::UNKNOWN.to_owned()))
+}
+
+async fn acquire_as(
+    root: &Path,
+    a: &mut Admission<'_>,
+    ahead: bool,
+    who: &Caller<'_>,
+) -> Result<Lease> {
     let mut socket = start(root).await?;
     request(&mut socket, USE).await?;
     let bytes = serde_json::to_vec(&a.record).map_err(|_| protocol())?;
@@ -317,11 +358,29 @@ pub(super) async fn acquire(root: &Path, a: &mut Admission<'_>, ahead: bool) -> 
         .await?;
     socket.write_all(&bytes).await?;
     socket.write_u8(u8::from(ahead)).await?;
+    socket.write_u8(u8::from(who.allow)).await?;
+    revision::send(&mut socket, who.revision).await?;
     let cached = socket.read_u8().await.map_err(|_| unavailable())?;
+    let instance = a.record.instance.clone();
+    match cached {
+        OTHER_SERVICE => {
+            let theirs = refusal(&mut socket).await?;
+            return Err(revision::mismatch(&instance, &theirs, who.revision));
+        }
+        OTHER_DAEMON => return Err(other_daemon(&refusal(&mut socket).await?, who.revision)),
+        _ => (),
+    }
     let mut key = [0; 32];
     socket.read_exact(&mut key).await?;
     let mut boot = [0; 32];
     socket.read_exact(&mut boot).await?;
+    let service = refusal(&mut socket).await?;
+    if service != who.revision {
+        if !who.allow {
+            return Err(revision::mismatch(&instance, &service, who.revision));
+        }
+        revision::warn(&instance, &service, who.revision);
+    }
     let peer = EndpointId::from_bytes(&key).map_err(channel_error)?;
     let (rx, tx) = socket.into_split();
     let mut ch: ClientControl = Control {
@@ -329,8 +388,8 @@ pub(super) async fn acquire(root: &Path, a: &mut Admission<'_>, ahead: bool) -> 
         rx: Box::new(rx),
     };
     match cached {
-        0 => a.verify(peer, &mut ch).await?,
-        1 if a.record.state == State::Paired && a.record.service == Some(peer) => (),
+        FRESH => a.verify(peer, &mut ch).await?,
+        CACHED if a.record.state == State::Paired && a.record.service == Some(peer) => (),
         _ => return Err(protocol()),
     }
     Ok(Lease { ch, boot })
@@ -342,8 +401,18 @@ struct Session {
     heartbeat: Option<JoinHandle<()>>,
     target: Binding,
     boot: [u8; 32],
+    /// What the service announced, or that it could not be read.
+    revision: String,
+    /// The greeting frame could be read and names this record. It always
+    /// can from a service of this revision.
+    greeted: bool,
 }
 impl Session {
+    /// Whether an invocation may use this session: always for a service of
+    /// this revision, and for another only on the operator's word.
+    fn usable(&self, allow: bool) -> bool {
+        self.revision == revision::LOCAL || (allow && self.greeted)
+    }
     fn live(&self) -> bool {
         self.conn.close_reason().is_none()
     }
@@ -379,29 +448,46 @@ impl Drop for Session {
     }
 }
 
+/// Greet one dial. A dial from anyone but the service this record waits for
+/// is an error here and is passed over, whatever revision it announces. A
+/// session of another revision is returned only for that service, see
+/// [`revision::verdict`], and the lease then refuses it by name.
 async fn hello(incoming: Incoming, b: Binding) -> Result<Session> {
     let conn = incoming.await.map_err(channel_error)?;
     if b.service.is_some_and(|peer| peer != conn.remote_id()) {
         return Err(protocol());
     }
+    // The transport authenticated the dialer as the paired service.
+    let known = b.service.is_some();
     let mut control = Control::accept(&conn).await?;
-    match control.receive().await? {
-        Frame::Hello {
+    let theirs = revision::receive(&mut control.rx).await?;
+    revision::send(&mut control.tx, revision::LOCAL).await?;
+    let boot = match control.receive().await {
+        Ok(Frame::Hello {
             instance,
             nonce,
             boot,
-        } if instance == b.instance && nonce == b.nonce => {
-            let boot = trust::nonce_bytes(&boot)?;
-            Ok(Session {
-                conn,
-                control,
-                target: b,
-                heartbeat: None,
-                boot,
-            })
-        }
-        _ => Err(protocol()),
+        }) if instance == b.instance && nonce == b.nonce => Some(boot),
+        _ => None,
+    };
+    let greeted = boot.is_some();
+    let local = revision::LOCAL;
+    if revision::verdict(theirs.as_deref(), local, known, greeted, true) == Verdict::Ignore {
+        return Err(protocol());
     }
+    let boot = match boot {
+        Some(boot) => trust::nonce_bytes(&boot)?,
+        None => [0; 32],
+    };
+    Ok(Session {
+        conn,
+        control,
+        target: b,
+        heartbeat: None,
+        boot,
+        revision: theirs.unwrap_or_else(|| revision::UNKNOWN.to_owned()),
+        greeted,
+    })
 }
 
 /// Dials that arrived while no invocation wanted them. Nothing is answered
@@ -621,11 +707,23 @@ async fn bridge(
     }
 }
 
-async fn target(s: &mut UnixStream, endpoint: &Endpoint, root: &Path) -> Result<(Binding, bool)> {
+/// What an invocation asks of the daemon.
+struct Wanted {
+    b: Binding,
+    ahead: bool,
+    /// The operator lets it work with a service of another revision.
+    allow: bool,
+    /// The revision of the command that asks.
+    revision: String,
+}
+
+async fn target(s: &mut UnixStream, endpoint: &Endpoint, root: &Path) -> Result<Wanted> {
     let n = s.read_u16().await?;
     let mut bytes = vec![0; usize::from(n)];
     s.read_exact(&mut bytes).await?;
     let ahead = s.read_u8().await? == 1;
+    let allow = s.read_u8().await? == 1;
+    let revision = revision::receive(s).await?.ok_or_else(protocol)?;
     let b: Binding = serde_json::from_slice(&bytes).map_err(|_| protocol())?;
     if b.state == State::Revoked || b.controller != endpoint.id() || b.provider != "aws" {
         return Err(protocol());
@@ -637,7 +735,35 @@ async fn target(s: &mut UnixStream, endpoint: &Endpoint, root: &Path) -> Result<
     if current != b {
         return Err(protocol());
     }
-    Ok((b, ahead))
+    Ok(Wanted {
+        b,
+        ahead,
+        allow,
+        revision,
+    })
+}
+
+/// Answer an invocation with the revision that stands in its way.
+async fn refuse(s: &mut UnixStream, why: u8, theirs: &str) -> Result<()> {
+    s.write_u8(why).await?;
+    revision::send(s, theirs).await
+}
+
+/// A session this record parked earlier, probed or about to be.
+async fn reuse(cache: &mut Vec<Session>, w: &Wanted) -> (Option<Session>, bool) {
+    let Some(i) = cache.iter().position(|entry| entry.matches(&w.b)) else {
+        return (None, false);
+    };
+    let mut entry = cache.swap_remove(i);
+    // Dropping a silent session closes it. The service then dials again.
+    if w.ahead {
+        // The answer is awaited while the caller's first frames travel
+        // behind the probe. The service refuses a start it has begun.
+        let probed = entry.control.send(&Frame::Park).await.is_ok();
+        return (probed.then_some(entry), probed);
+    }
+    let alive = entry.responsive().await;
+    (alive.then_some(entry), false)
 }
 
 async fn lease(
@@ -647,37 +773,40 @@ async fn lease(
     s: &mut UnixStream,
     cache: &mut Vec<Session>,
 ) -> Result<()> {
-    let (b, ahead) = timeout(HELLO, target(s, endpoint, root))
+    let w = timeout(HELLO, target(s, endpoint, root))
         .await
         .map_err(channel_error)??;
-    let mut parked = None;
-    let mut probed = false;
-    let found = cache.iter().position(|entry| entry.matches(&b));
-    if let Some(i) = found {
-        let mut entry = cache.swap_remove(i);
-        // Dropping a silent session closes it. The service then dials again.
-        if ahead {
-            // The answer is awaited while the caller's first frames travel
-            // behind the probe. The service refuses a start it has begun.
-            probed = entry.control.send(&Frame::Park).await.is_ok();
-            parked = probed.then_some(entry);
-        } else if entry.responsive().await {
-            parked = Some(entry);
-        }
+    // A daemon outlives the command that started it. One left from before
+    // the command was rebuilt hands none of its sessions to the new one.
+    if w.revision != revision::LOCAL {
+        return refuse(s, OTHER_DAEMON, revision::LOCAL).await;
     }
+    // A session parked on the operator's word is not for a command without it.
+    let held = cache.iter().find(|entry| entry.matches(&w.b));
+    if let Some(theirs) = held.filter(|e| !e.usable(w.allow)).map(|e| e.revision.clone()) {
+        return refuse(s, OTHER_SERVICE, &theirs).await;
+    }
+    let (parked, probed) = reuse(cache, &w).await;
     let cached = parked.is_some();
     let mut session = if let Some(entry) = parked {
         entry
     } else {
         tokio::select! {
-            session=incoming(waiting,&b)=>session,
+            session=incoming(waiting,&w.b)=>session,
             _=s.read_u8()=>return Err(protocol()),
         }
     };
+    if !session.usable(w.allow) {
+        // The service logs why its sessions end.
+        let local = revision::LOCAL.as_bytes();
+        session.conn.close(revision::REFUSED.into(), local);
+        return refuse(s, OTHER_SERVICE, &session.revision).await;
+    }
     let socket = Socket::bind(root.join(DATA))?;
-    s.write_u8(u8::from(cached)).await?;
+    s.write_u8(if cached { CACHED } else { FRESH }).await?;
     s.write_all(session.conn.remote_id().as_bytes()).await?;
     s.write_all(&session.boot).await?;
+    revision::send(s, &session.revision).await?;
     if !cached {
         timeout(Duration::from_secs(90), enroll(s, &mut session))
             .await
