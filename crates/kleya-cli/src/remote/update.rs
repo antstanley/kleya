@@ -153,6 +153,8 @@ fn beside(exe: &Path, suffix: &str) -> PathBuf {
 /// Where the service runs from, and what it keeps beside its executable.
 pub struct Seat {
     pub exe: PathBuf,
+    /// How long an executable just put in place has to be seen working.
+    pub probation: Duration,
 }
 
 impl Seat {
@@ -160,6 +162,7 @@ impl Seat {
     pub fn current() -> Result<Self> {
         Ok(Self {
             exe: std::env::current_exe()?.canonicalize()?,
+            probation: PROBATION,
         })
     }
 

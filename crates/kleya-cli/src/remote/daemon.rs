@@ -222,7 +222,7 @@ fn unconfirmed() -> Error {
 
 /// With a `seat` the service can be replaced by its controller, and one
 /// that was just put in place must be seen working by a controller within
-/// [`update::PROBATION`] or it exits, for the unit to restore the last.
+/// [`Seat::probation`] or it exits, for the unit to restore the last.
 pub(super) async fn serve_from(
     endpoint: &Endpoint,
     b: &mut Binding,
@@ -233,7 +233,7 @@ pub(super) async fn serve_from(
     let mut delay = Duration::from_secs(1);
     let mut probation = seat
         .filter(|seat| seat.on_probation())
-        .map(|_| tokio::time::Instant::now() + update::PROBATION);
+        .map(|seat| tokio::time::Instant::now() + seat.probation);
     while b.state != State::Revoked {
         if probation.is_some_and(|until| tokio::time::Instant::now() >= until) {
             return Err(unconfirmed());

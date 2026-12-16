@@ -16,7 +16,10 @@ pub(crate) fn seated(dir: &Path) -> Result<Seat> {
     let exe = dir.join("kleya");
     fs::write(&exe, OLD)?;
     fs::set_permissions(&exe, fs::Permissions::from_mode(0o755))?;
-    Ok(Seat { exe })
+    Ok(Seat {
+        exe,
+        probation: PROBATION,
+    })
 }
 
 fn ends() -> (Half, Half) {

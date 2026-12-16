@@ -365,3 +365,75 @@ async fn the_release_of_this_version_is_fetched_for_the_target_of_the_box() -> R
     assert!(why.contains("publishes no BLAKE3"), "{why}");
     Ok(())
 }
+
+/// The production loop of a service whose executable was just pushed.
+async fn on_probation(
+    f: &mut Fixture,
+    probation: Duration,
+) -> Result<crate::remote::daemon::Ended> {
+    use crate::remote::{daemon, storage::MachineStore};
+    fs::write(f.seat.pending(), revision::LOCAL)?;
+    fs::write(f.seat.previous(), OLD)?;
+    f.seat.probation = probation;
+    let state = f.dir.path().join("state");
+    fs::create_dir(&state)?;
+    let store = MachineStore {
+        home: &state,
+        state: &state,
+    };
+    let path = state.join("binding.json");
+    let mut record = f.binding.clone();
+    daemon::serve_from(&f.service, &mut record, &path, &store, Some(&f.seat)).await
+}
+
+#[tokio::test]
+async fn a_handshake_with_the_controller_ends_the_probation_of_a_pushed_service() -> Result<()> {
+    let mut f = Fixture::new().await?;
+    let controller = f.controller.clone();
+    let mut record = f.binding.clone();
+    let path = f.path.clone();
+    let pending = f.seat.pending();
+    let previous = f.seat.previous();
+    let seen = async {
+        let mut admission = Admission {
+            record: &mut record,
+            path: &path,
+            fingerprint: None,
+            provider: None,
+        };
+        returned(&controller, &mut admission, Fixture::soon()).await?;
+        // The service confirms as the handshake completes at its end.
+        for _ in 0..100 {
+            if !pending.try_exists()? {
+                return Ok(());
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        Err(failed("the pushed service was never confirmed"))
+    };
+    // The service would serve on for ever, so the controller's view ends it.
+    let confirmed = tokio::select! {
+        ended = on_probation(&mut f, Duration::from_secs(60)) => ended.map(|_| ()),
+        seen = seen => seen,
+    };
+    confirmed?;
+    assert!(previous.try_exists()?);
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_pushed_service_no_controller_sees_working_exits_for_the_unit_to_restore() -> Result<()> {
+    let mut f = Fixture::new().await?;
+    // The controller is there and never completes a handshake.
+    let ended = timeout(
+        Duration::from_secs(60),
+        on_probation(&mut f, Duration::from_secs(2)),
+    )
+    .await
+    .map_err(channel_error)?;
+    let why = text(ended);
+    assert!(why.contains("no controller completed a handshake"), "{why}");
+    // The mark is still there, which is what the unit's step acts on.
+    assert!(f.seat.on_probation());
+    Ok(())
+}
