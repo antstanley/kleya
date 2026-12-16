@@ -141,7 +141,7 @@ pub fn listed(sums: &str, name: &str) -> Option<String> {
         let (digest, rest) = line.split_once(' ')?;
         let listed = rest.strip_prefix(' ').or_else(|| rest.strip_prefix('*'))?;
         let hex = digest.len() == 64 && digest.bytes().all(|b| b.is_ascii_hexdigit());
-        (hex && listed == name).then(|| digest.to_ascii_lowercase())
+        (hex && !name.is_empty() && listed == name).then(|| digest.to_ascii_lowercase())
     })
 }
 
@@ -178,7 +178,7 @@ impl Source {
         }
         // Both of rustls's providers are compiled in, so one must be named.
         // A second call finds the first one's choice in place.
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
         let client = reqwest::Client::builder()
             .https_only(secure)
             .redirect(redirects(secure))
@@ -253,7 +253,9 @@ impl Source {
     pub async fn releases(&self) -> Result<Vec<Release>> {
         let url = format!("{}/releases?per_page=100", self.repository());
         let json = "application/vnd.github+json";
-        let body = self.get(&url, json, "the list of releases", JSON_MAX).await?;
+        let body = self
+            .get(&url, json, "the list of releases", JSON_MAX)
+            .await?;
         let all: Vec<Published> = serde_json::from_slice(&body)
             .map_err(|_| failed("the list of releases could not be read"))?;
         Ok(all.into_iter().filter_map(Release::new).collect())
@@ -301,8 +303,7 @@ impl Source {
             .get(&sums.url, "application/octet-stream", &what, SUMS_MAX)
             .await?;
         let text = String::from_utf8(body).map_err(|_| failed(format!("{what} is not text")))?;
-        listed(&text, name)
-            .ok_or_else(|| failed(format!("{what} lists no digest for {name}")))
+        listed(&text, name).ok_or_else(|| failed(format!("{what} lists no digest for {name}")))
     }
 
     /// Download the archive for `target` into `dir` and verify it. Nothing
@@ -315,7 +316,9 @@ impl Source {
             .asset(&name)
             .ok_or_else(|| failed(format!("release {tag} has no artifact {name}")))?;
         if asset.size == 0 || asset.size > ARTIFACT_MAX {
-            return Err(failed(format!("{name} of release {tag} has an unusable size")));
+            return Err(failed(format!(
+                "{name} of release {tag} has an unusable size"
+            )));
         }
         let expected = self.digest(release, &name).await?;
         let what = format!("{name} of release {tag}");

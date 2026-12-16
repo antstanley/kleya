@@ -79,8 +79,7 @@ async fn answer(mut socket: tokio::net::TcpStream, routes: Routes, hits: Arc<Mut
         .unwrap_or_else(|| Reply::status(404));
     let location = reply
         .location
-        .map(|to| format!("Location: {to}\r\n"))
-        .unwrap_or_default();
+        .map_or_default(|to| format!("Location: {to}\r\n"));
     let head = format!(
         "HTTP/1.1 {} X\r\nContent-Length: {}\r\nConnection: close\r\n{location}\r\n",
         reply.status,
@@ -176,7 +175,7 @@ impl Server {
 }
 
 fn text(result: Result<impl Sized>) -> String {
-    result.err().map(|e| e.to_string()).unwrap_or_default()
+    result.err().map_or_default(|e| e.to_string())
 }
 
 fn named(tag: &str, prerelease: bool) -> Release {
@@ -243,7 +242,11 @@ fn a_digest_is_taken_only_for_the_named_file() {
 fn only_https_is_spoken_outside_tests() -> Result<()> {
     let url = |text: &str| reqwest::Url::parse(text).map_err(|_| failed("url"));
     assert!(permitted(&url("https://api.github.com/x")?, true));
-    for other in ["http://api.github.com/x", "ftp://host/x", "file:///etc/passwd"] {
+    for other in [
+        "http://api.github.com/x",
+        "ftp://host/x",
+        "file:///etc/passwd",
+    ] {
         assert!(!permitted(&url(other)?, true), "{other}");
     }
     assert!(permitted(&url("http://127.0.0.1:1/x")?, false));
@@ -316,7 +319,11 @@ async fn the_commit_of_a_tag_is_a_full_hash_or_nothing() -> Result<()> {
     let source = server.source()?;
     server.put(&path, Reply::ok(format!("{}\n", "AB".repeat(20))));
     assert_eq!(source.commit("v9.9.9").await?, "ab".repeat(20));
-    for bad in ["abc123", "<html>not a hash, a page of this length</html>", ""] {
+    for bad in [
+        "abc123",
+        "<html>not a hash, a page of this length</html>",
+        "",
+    ] {
         server.put(&path, Reply::ok(bad));
         assert!(source.commit("v9.9.9").await.is_err(), "{bad}");
     }
@@ -344,7 +351,10 @@ async fn an_artifact_is_kept_only_if_its_published_digest_matches() -> Result<()
     assert!(refused.contains("Nothing was installed"), "{refused}");
     assert!(!path.exists());
     // Cut short, and longer than the release says.
-    for wrong in [bytes[..bytes.len() - 1].to_vec(), [&bytes[..], b"more"].concat()] {
+    for wrong in [
+        bytes[..bytes.len() - 1].to_vec(),
+        [&bytes[..], b"more"].concat(),
+    ] {
         server.put(&format!("/dl/v9.9.9/{name}"), Reply::ok(wrong));
         assert!(source.download(&found, TARGET, dir.path()).await.is_err());
         assert!(!path.exists());
@@ -387,7 +397,11 @@ async fn a_release_without_this_target_or_with_an_absurd_size_is_refused() -> Re
     let source = server.source()?;
     let mut found = source.tagged(&version("9.9.9")?).await?;
     let dir = tempfile::tempdir()?;
-    let other = text(source.download(&found, "x86_64-apple-darwin", dir.path()).await);
+    let other = text(
+        source
+            .download(&found, "x86_64-apple-darwin", dir.path())
+            .await,
+    );
     assert!(other.contains("has no artifact"), "{other}");
     let none = text(source.download(&found, "wasm32-wasip1", dir.path()).await);
     assert!(none.contains("no release is published"), "{none}");

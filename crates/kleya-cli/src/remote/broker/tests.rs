@@ -291,14 +291,15 @@ async fn parked_session_goes_silent(restarted: bool) -> Result<()> {
         }
         Ok::<_, kleya_core::Error>(())
     };
-    timeout(Duration::from_secs(30), async {
+    let both = Box::pin(async {
         tokio::select! {
             result=serve(&root,&listener)=>result,
             result=async{tokio::try_join!(peer,local)}=>result.map(|_|()),
         }
-    })
-    .await
-    .map_err(channel_error)?
+    });
+    timeout(Duration::from_secs(30), both)
+        .await
+        .map_err(channel_error)?
 }
 
 #[tokio::test]

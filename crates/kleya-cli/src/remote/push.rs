@@ -8,7 +8,7 @@ use super::{
     revision,
     trust::Binding,
     update::{self, Offer, BINARY_MAX},
-    wire::{self, channel_error, protocol, Control, Frame},
+    wire::{channel_error, protocol, Control, Frame},
 };
 use crate::update::{
     archive,
@@ -255,7 +255,10 @@ pub async fn push(
         return Ok(None);
     }
     let asked = async {
-        ch.tx.write_all(&update::MAGIC).await?;
+        ch.tx
+            .write_all(&update::MAGIC)
+            .await
+            .map_err(channel_error)?;
         skip_greeting(&mut ch.rx).await?;
         update::answered(&mut ch.rx).await
     };

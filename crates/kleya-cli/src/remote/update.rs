@@ -34,8 +34,7 @@
 //! before that, or never gets there, the unit's `ExecStartPre` step puts the
 //! previous executable back, see `install_service.sh`.
 use super::{
-    failure, revision,
-    storage,
+    failure, revision, storage,
     wire::{protocol, Control},
 };
 use crate::update::{archive, install};
@@ -234,6 +233,7 @@ impl Seat {
     }
 
     /// Become the executable now in place. Returns only if that failed.
+    #[must_use]
     pub fn restart(&self) -> kleya_core::Error {
         use std::os::unix::process::CommandExt as _;
         std::process::Command::new(&self.exe)
@@ -277,7 +277,11 @@ async fn body(
 
 /// Whether the staged executable runs on this box and is of the revision
 /// the controller named.
-async fn proven(staged: &Path, exe: &Path, offer: &Offer) -> Result<std::result::Result<(), String>> {
+async fn proven(
+    staged: &Path,
+    exe: &Path,
+    offer: &Offer,
+) -> Result<std::result::Result<(), String>> {
     let mode = fs::metadata(exe)?.permissions().mode() & 0o7777;
     fs::set_permissions(staged, fs::Permissions::from_mode(mode | 0o100))?;
     let Ok(said) = archive::says(staged, &["service", "revision"]).await else {

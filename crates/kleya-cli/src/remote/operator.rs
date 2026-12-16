@@ -537,6 +537,19 @@ impl<'a> Operator<'a> {
         self.session(binding, vec![op], manual, until).await
     }
 
+    /// One `kleya remote` command against a resolved box.
+    pub async fn remote(
+        &self,
+        instance: &Instance,
+        action: &RemoteCommand,
+        until: Instant,
+    ) -> Result<i32> {
+        if let RemoteCommand::Update { binary, .. } = action {
+            return self.update(instance, binary.as_deref(), until).await;
+        }
+        self.access(instance, Some(action), until).await
+    }
+
     /// Push the service of this revision to a paired box. `binary` is the
     /// executable to push, where the release of this version is not it.
     pub async fn update(

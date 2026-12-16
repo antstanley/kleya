@@ -29,7 +29,7 @@ fn installed(dir: &Path) -> Result<std::path::PathBuf> {
 }
 
 fn text(result: Result<impl Sized>) -> String {
-    result.err().map(|e| e.to_string()).unwrap_or_default()
+    result.err().map_or_default(|e| e.to_string())
 }
 
 fn found(version: &str) -> Result<Release> {
@@ -45,12 +45,18 @@ fn found(version: &str) -> Result<Release> {
 fn only_a_newer_release_or_a_named_one_is_installed() -> Result<()> {
     let now = release::version("1.2.0")?;
     let same = Decision::Current(Some(now.clone()));
-    assert_eq!(decide(&now, Some(&found("1.3.0")?), false), Decision::Install);
+    assert_eq!(
+        decide(&now, Some(&found("1.3.0")?), false),
+        Decision::Install
+    );
     assert_eq!(decide(&now, Some(&found("1.2.0")?), false), same);
     assert_eq!(decide(&now, Some(&found("1.2.0")?), true), same);
     let older = Decision::Current(Some(release::version("1.1.0")?));
     assert_eq!(decide(&now, Some(&found("1.1.0")?), false), older);
-    assert_eq!(decide(&now, Some(&found("1.1.0")?), true), Decision::Install);
+    assert_eq!(
+        decide(&now, Some(&found("1.1.0")?), true),
+        Decision::Install
+    );
     assert_eq!(decide(&now, None, false), Decision::Current(None));
     // A release candidate is older than the release it leads to.
     let candidate = release::version("1.2.0-rc.1")?;
@@ -129,11 +135,16 @@ async fn nothing_is_done_when_no_release_is_newer() -> Result<()> {
     let exe = installed(dir.path())?;
     let source = server.source()?;
     // No release at all is an error from the server, not an update.
-    assert!(perform(&options(true), &source, TARGET, Some(&exe)).await.is_err());
+    assert!(perform(&options(true), &source, TARGET, Some(&exe))
+        .await
+        .is_err());
     server.publish(&format!("v{OLDER}"), &script(OLDER))?;
     let now = format!("v{}", env!("CARGO_PKG_VERSION"));
     server.publish(&now, &script(env!("CARGO_PKG_VERSION")))?;
-    assert_eq!(perform(&options(true), &source, TARGET, Some(&exe)).await?, None);
+    assert_eq!(
+        perform(&options(true), &source, TARGET, Some(&exe)).await?,
+        None
+    );
     let mut same = options(true);
     same.version = Some(now);
     assert_eq!(perform(&same, &source, TARGET, Some(&exe)).await?, None);
@@ -231,9 +242,14 @@ async fn an_executable_that_cannot_be_replaced_is_found_out_before_asking() -> R
     let source = server.source()?;
     let dir = tempfile::tempdir()?;
     let missing = dir.path().join("kleya");
-    assert!(perform(&options(true), &source, TARGET, Some(&missing)).await.is_err());
+    assert!(perform(&options(true), &source, TARGET, Some(&missing))
+        .await
+        .is_err());
     let unsupported = text(perform(&options(true), &source, "wasm32-wasip1", None).await);
-    assert!(unsupported.contains("no release is published"), "{unsupported}");
+    assert!(
+        unsupported.contains("no release is published"),
+        "{unsupported}"
+    );
     assert!(!server.hits().iter().any(|path| path.starts_with("/dl/")));
     Ok(())
 }

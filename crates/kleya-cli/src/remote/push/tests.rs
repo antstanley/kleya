@@ -9,6 +9,7 @@ use crate::remote::{
         tests::{executable, seated, OLD},
         Seat,
     },
+    wire,
 };
 use crate::update::release::tests::{Server, TARGET};
 use iroh::{address_lookup::MemoryLookup, endpoint::presets, EndpointAddr};
@@ -118,7 +119,7 @@ impl Fixture {
 }
 
 fn text(result: Result<impl Sized>) -> String {
-    result.err().map(|e| e.to_string()).unwrap_or_default()
+    result.err().map_or_default(|e| e.to_string())
 }
 
 #[tokio::test]
@@ -144,7 +145,10 @@ async fn a_box_of_another_revision_is_updated_and_seen_to_come_back() -> Result<
     .map_err(channel_error)?;
     served?;
     assert_eq!(status?, 0);
-    assert_eq!(fs::read_to_string(&f.seat.exe)?, executable(revision::LOCAL));
+    assert_eq!(
+        fs::read_to_string(&f.seat.exe)?,
+        executable(revision::LOCAL)
+    );
     assert_eq!(fs::read_to_string(f.seat.previous())?, OLD);
     assert_eq!(fs::read_to_string(f.seat.pending())?, revision::LOCAL);
     Ok(())
@@ -198,7 +202,10 @@ async fn a_service_from_before_updates_is_named_as_such() -> Result<()> {
     let (found, served) = tokio::join!(pushing, old);
     served?;
     let why = text(found);
-    assert!(why.contains("did not answer the request to update"), "{why}");
+    assert!(
+        why.contains("did not answer the request to update"),
+        "{why}"
+    );
     assert!(why.contains(BEFORE), "{why}");
     Ok(())
 }
@@ -281,7 +288,10 @@ async fn only_a_real_file_of_a_sane_size_is_pushed() -> Result<()> {
     Origin::File(file.clone()).check().await?;
     let staged = Origin::File(file).stage("any-target-at-all").await?;
     assert_eq!(staged.offer.size, 13);
-    assert_eq!(staged.offer.blake3, *blake3::hash(b"an executable").as_bytes());
+    assert_eq!(
+        staged.offer.blake3,
+        *blake3::hash(b"an executable").as_bytes()
+    );
     assert_eq!(staged.offer.revision, revision::LOCAL);
     Ok(())
 }
@@ -331,11 +341,19 @@ async fn the_release_of_this_version_is_fetched_for_the_target_of_the_box() -> R
     let staged = origin.stage(TARGET).await?;
     assert_eq!(fs::read_to_string(&staged.path)?, script);
     assert_eq!(staged.offer.size, script.len() as u64);
-    assert_eq!(staged.offer.blake3, *blake3::hash(script.as_bytes()).as_bytes());
+    assert_eq!(
+        staged.offer.blake3,
+        *blake3::hash(script.as_bytes()).as_bytes()
+    );
     // A box of a target the release was not built for, or of none it knows.
     let other = text(origin.stage("x86_64-unknown-linux-gnu").await.map(|_| ()));
     assert!(other.contains("has no artifact"), "{other}");
-    let unknown = text(origin.stage("riscv64gc-unknown-linux-gnu").await.map(|_| ()));
+    let unknown = text(
+        origin
+            .stage("riscv64gc-unknown-linux-gnu")
+            .await
+            .map(|_| ()),
+    );
     assert!(unknown.contains("no release is published"), "{unknown}");
     // A release without BLAKE3 digests is not pushed either.
     let bare = Server::start().await?;

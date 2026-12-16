@@ -2542,6 +2542,7 @@ dependencies = [
  "iroh",
  "jsonc-parser",
  "kleya-aws",
+ "kleya-bootstrap-assets",
  "kleya-core",
  "md-5",
  "nix 0.31.4",

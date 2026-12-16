@@ -176,7 +176,7 @@ mod tests {
         fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o500))?;
         let refused = check(&exe).map(|_| ()).and(replace(&exe, &new));
         fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700))?;
-        let text = refused.err().map(|e| e.to_string()).unwrap_or_default();
+        let text = refused.err().map_or_default(|e| e.to_string());
         assert!(text.contains("cannot write to"), "{text}");
         assert_eq!(fs::read(&exe)?, b"old");
         Ok(())

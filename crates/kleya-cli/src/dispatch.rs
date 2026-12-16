@@ -83,34 +83,48 @@ fn check_service(target: &kleya_core::model::instance::Instance) -> kleya_core::
     Ok(())
 }
 
+async fn update(
+    a: &crate::clap_args::UpdateArgs,
+    cancel: &tokio_util::sync::CancellationToken,
+) -> kleya_core::Result<i32> {
+    let options = crate::update::Options {
+        check: a.check,
+        yes: a.yes,
+        pre: a.pre,
+        version: a.release.clone(),
+    };
+    crate::update::run(&options, cancel).await
+}
+
+async fn service(
+    action: Option<&crate::clap_args::ServiceCommand>,
+    cancel: tokio_util::sync::CancellationToken,
+) -> kleya_core::Result<i32> {
+    // What a box runs a pushed executable for, before it lets it take over.
+    if matches!(action, Some(crate::clap_args::ServiceCommand::Revision)) {
+        println!("{}", crate::remote::revision::LOCAL);
+        return Ok(0);
+    }
+    crate::remote::daemon::run(action.is_some(), cancel)
+        .await
+        .map(|()| 0)
+}
+
 pub async fn run(
     mut cli: Cli,
     cancel: tokio_util::sync::CancellationToken,
 ) -> kleya_core::Result<i32> {
-    use crate::remote::{
-        daemon,
-        operator::{self, Operator},
-    };
+    use crate::remote::operator::{self, Operator};
     use kleya_core::commands::service::{self, Transport};
     if let Cmd::Daemon { action } = cli.command {
         return crate::remote::broker::manage(action, cancel).await;
     }
     if let Cmd::Update(a) = &cli.command {
-        let options = crate::update::Options {
-            check: a.check,
-            yes: a.yes,
-            pre: a.pre,
-            version: a.release.clone(),
-        };
-        return crate::update::run(&options, &cancel).await;
+        return update(a, &cancel).await;
     }
     let until = operator::deadline();
     if let Cmd::Service { action } = &cli.command {
-        if matches!(action, Some(crate::clap_args::ServiceCommand::Revision)) {
-            println!("{}", crate::remote::revision::LOCAL);
-            return Ok(0);
-        }
-        return daemon::run(action.is_some(), cancel).await.map(|()| 0);
+        return service(action.as_ref(), cancel).await;
     }
     let mut config = Arc::new(config_loader::load(cli.config.as_deref())?);
     resolve_provider(cli.provider.as_deref(), config.provider)?;
@@ -139,10 +153,7 @@ pub async fn run(
             check_service(&target)?;
             let op =
                 Operator::new(&sdk, compute.as_ref(), &region, selected, expected, &cancel).await?;
-            if let crate::clap_args::RemoteCommand::Update { binary, .. } = action {
-                return Box::pin(op.update(&target, binary.as_deref(), until)).await;
-            }
-            return Box::pin(op.access(&target, Some(action), until)).await;
+            return Box::pin(op.remote(&target, action, until)).await;
         }
         Cmd::Connect(a) => {
             let target =

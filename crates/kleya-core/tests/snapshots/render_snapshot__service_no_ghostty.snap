@@ -90,8 +90,26 @@ case "$artifact" in
     *) exit 1 ;;
 esac
 printf '%s  %s\n' "$checksum" "$work/kleya" | sha256sum -c -
-install -m 0755 "$work/kleya" /usr/local/bin/kleya
+# The service replaces its own executable when its controller pushes a new
+# one, so the executable and its directory belong to the service's user.
+install -d -m 0755 -o ec2-user -g ec2-user /opt/kleya /opt/kleya/bin
+install -m 0755 -o ec2-user -g ec2-user "$work/kleya" /opt/kleya/bin/kleya
+ln -sfn /opt/kleya/bin/kleya /usr/local/bin/kleya
 install -d -m 0700 -o ec2-user -g ec2-user /var/lib/kleya
+# A pushed service is on probation until a controller has seen it working.
+# One that exits before that is replaced by the service it replaced.
+cat >/usr/local/libexec/kleya-restore <<'RESTORE'
+#!/usr/bin/env bash
+bin=/opt/kleya/bin/kleya
+if [ -e "$bin.pending" ]; then
+    if [ -x "$bin.previous" ]; then
+        mv -f -- "$bin.previous" "$bin" && echo 'kleya: restored the previous service'
+    fi
+    rm -f -- "$bin.pending"
+fi
+exit 0
+RESTORE
+chmod 0755 /usr/local/libexec/kleya-restore
 cat >/etc/kleya-service.json <<'CONFIG'
 {"controller":"1111111111111111111111111111111111111111111111111111111111111111","nonce":"2222222222222222222222222222222222222222222222222222222222222222","enrollment":"fingerprint","delivery_key":null}
 CONFIG
@@ -105,7 +123,8 @@ Wants=network-online.target
 User=ec2-user
 WorkingDirectory=/home/ec2-user
 ExecStartPre=+/usr/local/libexec/kleya-check-ssh
-ExecStart=/usr/local/bin/kleya service
+ExecStartPre=/usr/local/libexec/kleya-restore
+ExecStart=/opt/kleya/bin/kleya service
 Restart=on-failure
 RestartSec=5s
 TimeoutStopSec=10s

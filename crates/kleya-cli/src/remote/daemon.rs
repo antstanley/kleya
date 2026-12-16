@@ -200,13 +200,17 @@ pub(super) enum Ended {
     Replaced,
 }
 
+/// The loop of a service that cannot be replaced, as the tests run it.
+#[cfg(test)]
 pub(super) async fn serve(
     endpoint: &Endpoint,
     b: &mut Binding,
     path: &Path,
     machine: &MachineStore<'_>,
 ) -> Result<()> {
-    serve_from(endpoint, b, path, machine, None).await.map(|_| ())
+    serve_from(endpoint, b, path, machine, None)
+        .await
+        .map(|_| ())
 }
 
 fn unconfirmed() -> Error {

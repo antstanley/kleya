@@ -128,7 +128,10 @@ pub(crate) mod tests {
         let archive = packed(from.path(), target, "#!/bin/sh\necho kleya 9.9.9\n")?;
         let exe = extract(&archive, target, to.path()).await?;
         assert_eq!(exe, to.path().join(member(target)));
-        assert!(!to.path().join("kleya-cli-aarch64-unknown-linux-gnu/README.md").exists());
+        assert!(!to
+            .path()
+            .join("kleya-cli-aarch64-unknown-linux-gnu/README.md")
+            .exists());
         assert_eq!(says(&exe, &["--version"]).await?, "kleya 9.9.9");
         Ok(())
     }
@@ -146,8 +149,7 @@ pub(crate) mod tests {
         let text = extract(&junk, "x86_64-apple-darwin", to.path())
             .await
             .err()
-            .map(|e| e.to_string())
-            .unwrap_or_default();
+            .map_or_default(|e| e.to_string());
         assert!(text.contains("tar could not unpack"), "{text}");
         Ok(())
     }

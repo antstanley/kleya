@@ -49,14 +49,14 @@ fn beside_exe(seat: &Seat) -> Result<Vec<String>> {
 async fn pushed(
     seat: &Seat,
     offer: &Offer,
-    sent: &[u8],
+    bytes: &[u8],
 ) -> Result<(bool, std::result::Result<String, String>)> {
     let (mut controller, mut service) = ends();
     let push = async {
         let target = answered(&mut controller.rx).await?;
         assert_eq!(target.as_deref(), Ok(crate::update::TARGET));
         offer.send(&mut controller.tx).await?;
-        controller.tx.write_all(sent).await?;
+        controller.tx.write_all(bytes).await?;
         answered(&mut controller.rx).await
     };
     let (replaced, verdict) = tokio::join!(accept(&mut service, seat, true), push);
@@ -67,7 +67,7 @@ async fn pushed(
 async fn the_exchange_keeps_its_encoding() -> Result<()> {
     assert_eq!(MAGIC, [0xFF, 0x4B, 0x55, 0x01]);
     // No frame begins with the request's first byte.
-    assert!(kleya_core::remote::FRAME_MAX < 1 << 24);
+    const { assert!(kleya_core::remote::FRAME_MAX < 1 << 24) };
     let mut wire = Vec::new();
     answer(&mut wire, Ok("aarch64-unknown-linux-gnu")).await?;
     assert_eq!(wire, b"\x00\x19aarch64-unknown-linux-gnu");
@@ -121,11 +121,19 @@ async fn a_proven_executable_takes_the_place_and_the_last_one_is_kept() -> Resul
     let seat = seated(dir.path())?;
     fs::set_permissions(&seat.exe, fs::Permissions::from_mode(0o750))?;
     let new = executable("newrevision1");
-    let (replaced, verdict) = pushed(&seat, &offer(new.as_bytes(), "newrevision1"), new.as_bytes()).await?;
+    let (replaced, verdict) = pushed(
+        &seat,
+        &offer(new.as_bytes(), "newrevision1"),
+        new.as_bytes(),
+    )
+    .await?;
     assert!(replaced);
     assert_eq!(verdict, Ok("restarting".into()));
     assert_eq!(fs::read_to_string(&seat.exe)?, new);
-    assert_eq!(fs::metadata(&seat.exe)?.permissions().mode() & 0o7777, 0o750);
+    assert_eq!(
+        fs::metadata(&seat.exe)?.permissions().mode() & 0o7777,
+        0o750
+    );
     assert_eq!(fs::read_to_string(seat.previous())?, OLD);
     assert_eq!(fs::read_to_string(seat.pending())?, "newrevision1");
     assert_eq!(
@@ -147,12 +155,22 @@ async fn an_unconfirmed_executable_gives_way_to_the_one_before_it() -> Result<()
     let dir = tempfile::tempdir()?;
     let seat = seated(dir.path())?;
     let first = executable("first1234567");
-    let (replaced, _) = pushed(&seat, &offer(first.as_bytes(), "first1234567"), first.as_bytes()).await?;
+    let (replaced, _) = pushed(
+        &seat,
+        &offer(first.as_bytes(), "first1234567"),
+        first.as_bytes(),
+    )
+    .await?;
     assert!(replaced);
     // A second push while the first is on probation: what is kept to fall
     // back on is still the service that was last seen working.
     let second = executable("second123456");
-    let (replaced, _) = pushed(&seat, &offer(second.as_bytes(), "second123456"), second.as_bytes()).await?;
+    let (replaced, _) = pushed(
+        &seat,
+        &offer(second.as_bytes(), "second123456"),
+        second.as_bytes(),
+    )
+    .await?;
     assert!(replaced);
     assert_eq!(fs::read_to_string(&seat.exe)?, second);
     assert_eq!(fs::read_to_string(seat.previous())?, OLD);
@@ -160,10 +178,20 @@ async fn an_unconfirmed_executable_gives_way_to_the_one_before_it() -> Result<()
     assert_eq!(fs::read_to_string(&seat.exe)?, OLD);
     assert_eq!(beside_exe(&seat)?, ["kleya"]);
     // Confirmed, the next push keeps the confirmed one.
-    let (replaced, _) = pushed(&seat, &offer(first.as_bytes(), "first1234567"), first.as_bytes()).await?;
+    let (replaced, _) = pushed(
+        &seat,
+        &offer(first.as_bytes(), "first1234567"),
+        first.as_bytes(),
+    )
+    .await?;
     assert!(replaced);
     seat.confirm()?;
-    let (replaced, _) = pushed(&seat, &offer(second.as_bytes(), "second123456"), second.as_bytes()).await?;
+    let (replaced, _) = pushed(
+        &seat,
+        &offer(second.as_bytes(), "second123456"),
+        second.as_bytes(),
+    )
+    .await?;
     assert!(replaced);
     assert_eq!(fs::read_to_string(seat.previous())?, first);
     Ok(())
@@ -173,9 +201,7 @@ async fn an_unconfirmed_executable_gives_way_to_the_one_before_it() -> Result<()
 /// pointed at the test's directory.
 fn restore_step(seat: &Seat) -> Result<std::process::ExitStatus> {
     let install = kleya_bootstrap_assets::SERVICE_INSTALL;
-    let (_, rest) = install
-        .split_once("<<'RESTORE'\n")
-        .ok_or_else(protocol)?;
+    let (_, rest) = install.split_once("<<'RESTORE'\n").ok_or_else(protocol)?;
     let (script, _) = rest.split_once("\nRESTORE\n").ok_or_else(protocol)?;
     let exe = seat.exe.to_str().ok_or_else(protocol)?;
     assert!(script.contains("bin=/opt/kleya/bin/kleya\n"));
@@ -195,13 +221,13 @@ async fn the_unit_restores_the_last_service_only_for_one_on_probation() -> Resul
     assert_eq!(beside_exe(&seat)?, ["kleya"]);
     let new = executable("newrevision1");
     let push = offer(new.as_bytes(), "newrevision1");
-    pushed(&seat, &push, new.as_bytes()).await?;
+    assert!(pushed(&seat, &push, new.as_bytes()).await?.1.is_ok());
     // The pushed service exited before any controller saw it working.
     assert!(restore_step(&seat)?.success());
     assert_eq!(fs::read_to_string(&seat.exe)?, OLD);
     assert_eq!(beside_exe(&seat)?, ["kleya"]);
     // Confirmed, a later restart of the unit leaves it in place.
-    pushed(&seat, &push, new.as_bytes()).await?;
+    assert!(pushed(&seat, &push, new.as_bytes()).await?.1.is_ok());
     seat.confirm()?;
     assert!(restore_step(&seat)?.success());
     assert_eq!(fs::read_to_string(&seat.exe)?, new);
@@ -234,7 +260,10 @@ async fn what_is_not_the_announced_executable_changes_nothing() -> Result<()> {
     let why = verdict.err().unwrap_or_default();
     assert!(why.contains("built from revision newrevision1"), "{why}");
     // It does not run here: another architecture's, or no executable.
-    for junk in [&b"\x7fELF\x02\x01\x01\0not for this machine"[..], b"#!/bin/sh\nexit 1\n"] {
+    for junk in [
+        &b"\x7fELF\x02\x01\x01\0not for this machine"[..],
+        b"#!/bin/sh\nexit 1\n",
+    ] {
         let (replaced, verdict) = pushed(&seat, &offer(junk, "newrevision1"), junk).await?;
         assert!(!replaced);
         let why = verdict.err().unwrap_or_default();
@@ -260,7 +289,7 @@ async fn a_push_that_is_cut_short_changes_nothing() -> Result<()> {
     let new = executable("newrevision1");
     let (mut controller, mut service) = ends();
     let push = async {
-        answered(&mut controller.rx).await?;
+        assert!(answered(&mut controller.rx).await?.is_ok());
         offer(new.as_bytes(), "newrevision1")
             .send(&mut controller.tx)
             .await?;
@@ -269,8 +298,8 @@ async fn a_push_that_is_cut_short_changes_nothing() -> Result<()> {
         drop(controller);
         Ok::<_, kleya_core::Error>(())
     };
-    let (replaced, sent) = tokio::join!(accept(&mut service, &seat, true), push);
-    sent?;
+    let (replaced, wrote) = tokio::join!(accept(&mut service, &seat, true), push);
+    wrote?;
     assert!(replaced.is_err());
     assert_eq!(fs::read_to_string(&seat.exe)?, OLD);
     assert_eq!(beside_exe(&seat)?, ["kleya"]);
@@ -283,7 +312,10 @@ async fn a_service_that_is_not_paired_or_cannot_write_refuses_at_once() -> Resul
     let seat = seated(dir.path())?;
     let (mut controller, mut service) = ends();
     assert!(!accept(&mut service, &seat, false).await?);
-    let why = answered(&mut controller.rx).await?.err().unwrap_or_default();
+    let why = answered(&mut controller.rx)
+        .await?
+        .err()
+        .unwrap_or_default();
     assert!(why.contains("only a paired box"), "{why}");
     if rustix::process::geteuid().is_root() {
         return Ok(());
@@ -294,7 +326,10 @@ async fn a_service_that_is_not_paired_or_cannot_write_refuses_at_once() -> Resul
     let refused = accept(&mut service, &seat, true).await;
     fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700))?;
     assert!(!refused?);
-    let why = answered(&mut controller.rx).await?.err().unwrap_or_default();
+    let why = answered(&mut controller.rx)
+        .await?
+        .err()
+        .unwrap_or_default();
     assert!(why.contains("cannot write beside its executable"), "{why}");
     assert_eq!(beside_exe(&seat)?, ["kleya"]);
     Ok(())
