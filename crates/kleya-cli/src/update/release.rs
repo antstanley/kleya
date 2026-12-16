@@ -121,6 +121,19 @@ impl Release {
     fn asset(&self, name: &str) -> Option<&Asset> {
         self.assets.iter().find(|a| a.name == name)
     }
+
+    /// The asset that lists the digests, without which nothing of this
+    /// release is installed.
+    pub fn sums(&self) -> Result<&Asset> {
+        self.asset(SUMS).ok_or_else(|| {
+            failed(format!(
+                "release {} publishes no BLAKE3 digests ({SUMS}), so its artifacts cannot be \
+                 verified and it is not installed. Releases made before kleya could update \
+                 itself have none: install such a release with its installer script",
+                self.tag
+            ))
+        })
+    }
 }
 
 /// The newest release this binary may move to. A prerelease is considered
@@ -291,13 +304,7 @@ impl Source {
     /// The digest the release publishes for one of its assets.
     async fn digest(&self, release: &Release, name: &str) -> Result<String> {
         let tag = &release.tag;
-        let sums = release.asset(SUMS).ok_or_else(|| {
-            failed(format!(
-                "release {tag} publishes no BLAKE3 digests ({SUMS}), so its artifacts cannot be \
-                 verified and it is not installed. Releases made before kleya could update \
-                 itself have none: install such a release with its installer script"
-            ))
-        })?;
+        let sums = release.sums()?;
         let what = format!("{SUMS} of release {tag}");
         let body = self
             .get(&sums.url, "application/octet-stream", &what, SUMS_MAX)

@@ -153,6 +153,8 @@ async fn perform(
     let found = found.ok_or_else(|| failed("no release was found"))?;
     println!("available: {} ({})", found.version, found.tag);
     release::supported(target)?;
+    // Said now, before a check reports an update that would then be refused.
+    found.sums()?;
     if o.check {
         println!("run kleya update to install it");
         return Ok(None);

@@ -230,6 +230,12 @@ async fn a_download_that_is_not_the_release_it_claims_changes_nothing() -> Resul
     server.release(&tag, &assets);
     let unverified = text(perform(&options(true), &source, TARGET, Some(&exe)).await);
     assert!(unverified.contains("publishes no BLAKE3"), "{unverified}");
+    // A check says so too, where it would otherwise offer the update.
+    let mut check = options(false);
+    check.check = true;
+    let offered = text(perform(&check, &source, TARGET, Some(&exe)).await);
+    assert!(offered.contains("publishes no BLAKE3"), "{offered}");
+    assert!(!server.hits().iter().any(|path| path.starts_with("/dl/")));
     assert_eq!(fs::read_to_string(&exe)?, OLD);
     assert_eq!(fs::read_dir(dir.path())?.count(), 1);
     Ok(())
