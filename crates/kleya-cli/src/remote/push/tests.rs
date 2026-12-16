@@ -158,7 +158,12 @@ async fn a_box_of_another_revision_is_updated_and_seen_to_come_back() -> Result<
 async fn a_box_of_this_revision_is_left_alone() -> Result<()> {
     let f = Fixture::new().await?;
     let origin = f.built(revision::LOCAL)?;
-    let pushing = push(&f.controller, &f.binding, &origin, Fixture::soon());
+    // Nothing is pushed. The dial is handed back for the handshake, which
+    // this stand-in for a service does not go on to.
+    let pushing = async {
+        let pushed = push(&f.controller, &f.binding, &origin, Fixture::soon()).await?;
+        Ok::<_, Error>(pushed.sent())
+    };
     let (found, served) = tokio::join!(pushing, f.serve_once(revision::LOCAL));
     assert!(found?.is_none());
     assert!(!served.unwrap_or(false));
@@ -438,6 +443,47 @@ async fn a_pushed_service_no_controller_sees_working_exits_for_the_unit_to_resto
     Ok(())
 }
 
+/// An operator whose first `remote update` was interrupted after the box
+/// took the executable runs the command again. The box announces this
+/// revision, so nothing is pushed, but the service is still on probation:
+/// told that the box "already runs" it, the operator must not then lose it
+/// to the restore two minutes later.
+#[tokio::test]
+async fn a_box_already_updated_but_unconfirmed_is_confirmed_and_not_just_reported() -> Result<()> {
+    let mut f = Fixture::new().await?;
+    let controller = f.controller.clone();
+    let origin = f.built(revision::LOCAL)?;
+    let mut record = f.binding.clone();
+    let path = f.path.clone();
+    let pending = f.seat.pending();
+    let again = async {
+        let mut admission = Admission {
+            record: &mut record,
+            path: &path,
+            fingerprint: None,
+            provider: None,
+        };
+        let status = run(&controller, &mut admission, &origin, Fixture::soon()).await?;
+        assert_eq!(status, 0);
+        for _ in 0..100 {
+            if !pending.try_exists()? {
+                return Ok(());
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        Err(failed(
+            "the box was reported as updated and left on probation",
+        ))
+    };
+    let confirmed = tokio::select! {
+        ended = on_probation(&mut f, Duration::from_secs(60)) => ended.map(|_| ()),
+        again = again => again,
+    };
+    confirmed?;
+    assert_eq!(fs::read_to_string(&f.seat.exe)?, OLD);
+    Ok(())
+}
+
 /// The production loop of a service, until it is replaced or `stop` ends.
 async fn production(
     f: &Fixture,
@@ -469,7 +515,7 @@ async fn the_running_service_takes_a_push_and_gives_way() -> Result<()> {
     let pushing = async {
         let found = push_as(&f.controller, &f.binding, &origin, Fixture::soon(), AFTER).await?;
         assert_eq!(
-            found.map(|found| found.revision).as_deref(),
+            found.sent().map(|found| found.revision).as_deref(),
             Some(revision::LOCAL)
         );
         // The service stops serving on its own, to become the new one.

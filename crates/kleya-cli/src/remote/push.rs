@@ -238,14 +238,38 @@ pub struct Found {
     pub target: String,
 }
 
-/// Ask the paired service to take an update and push it. Returns `None`
-/// when the box already runs this revision and nothing was sent.
+/// What became of a request to update.
+pub enum Pushed {
+    /// The box already runs this revision and nothing was sent. Its dial is
+    /// handed back, greeted and no further: the service may be one that an
+    /// earlier push put in place and that no controller has confirmed yet,
+    /// so the caller completes the handshake with it, see [`seen`].
+    Current(Connection, Control),
+    /// The box took the executable and is restarting.
+    Sent(Found),
+}
+
+impl Pushed {
+    /// What the box ran before, if anything was pushed.
+    #[must_use]
+    pub fn sent(self) -> Option<Found> {
+        match self {
+            Self::Current(conn, _) => {
+                conn.close(0u32.into(), b"finished");
+                None
+            }
+            Self::Sent(found) => Some(found),
+        }
+    }
+}
+
+/// Ask the paired service to take an update and push it.
 pub async fn push(
     endpoint: &Endpoint,
     b: &Binding,
     origin: &Origin,
     until: Instant,
-) -> Result<Option<Found>> {
+) -> Result<Pushed> {
     push_as(endpoint, b, origin, until, revision::LOCAL).await
 }
 
@@ -257,14 +281,13 @@ async fn push_as(
     origin: &Origin,
     until: Instant,
     local: &str,
-) -> Result<Option<Found>> {
+) -> Result<Pushed> {
     let (conn, mut ch, theirs) = timeout_at(until, dialed(endpoint, b))
         .await
         .map_err(|_| failed("the box did not connect in time"))??;
     let revision = theirs.unwrap_or_else(|| revision::UNKNOWN.to_owned());
     if revision == local {
-        conn.close(0u32.into(), b"finished");
-        return Ok(None);
+        return Ok(Pushed::Current(conn, ch));
     }
     let asked = async {
         ch.tx
@@ -294,7 +317,7 @@ async fn push_as(
     let sent = send(&mut ch, b, &staged).await;
     conn.close(0u32.into(), b"finished");
     sent?;
-    Ok(Some(Found { revision, target }))
+    Ok(Pushed::Sent(Found { revision, target }))
 }
 
 fn restored(b: &Binding, theirs: &str) -> Error {
@@ -326,26 +349,36 @@ pub async fn returned(endpoint: &Endpoint, a: &mut Admission<'_>, until: Instant
             let theirs = theirs.unwrap_or_else(|| revision::UNKNOWN.to_owned());
             return Err(restored(a.record, &theirs));
         }
-        let greeting = timeout(HELLO, ch.receive()).await;
-        let matched = matches!(&greeting, Ok(Ok(Frame::Hello { instance, nonce, .. }))
-            if *instance == a.record.instance && *nonce == a.record.nonce);
-        if !matched {
-            conn.close(0u32.into(), b"not selected");
-            continue;
+        if seen(&conn, &mut ch, a).await? {
+            return Ok(());
         }
-        let peer = conn.remote_id();
-        timeout(HELLO, a.verify(peer, &mut ch))
-            .await
-            .map_err(|_| failed("the updated service stopped answering"))??;
-        // The handshake is what the box waited for. Closing is a courtesy.
-        let close = async {
-            ch.send(&Frame::Close).await?;
-            ch.receive().await
-        };
-        let _ = timeout(Duration::from_secs(5), close).await;
-        conn.close(0u32.into(), b"finished");
-        return Ok(());
     }
+}
+
+/// Complete the pairing handshake with a service of this revision that has
+/// announced itself on `ch`, which is what ends the probation of one that
+/// was pushed. Returns `false` for a dial whose greeting is not that of the
+/// box this record names. The connection is closed either way.
+async fn seen(conn: &Connection, ch: &mut Control, a: &mut Admission<'_>) -> Result<bool> {
+    let greeting = timeout(HELLO, ch.receive()).await;
+    let matched = matches!(&greeting, Ok(Ok(Frame::Hello { instance, nonce, .. }))
+        if *instance == a.record.instance && *nonce == a.record.nonce);
+    if !matched {
+        conn.close(0u32.into(), b"not selected");
+        return Ok(false);
+    }
+    let peer = conn.remote_id();
+    timeout(HELLO, a.verify(peer, ch))
+        .await
+        .map_err(|_| failed("the service of this revision stopped answering"))??;
+    // The handshake is what the box waited for. Closing is a courtesy.
+    let close = async {
+        ch.send(&Frame::Close).await?;
+        ch.receive().await
+    };
+    let _ = timeout(Duration::from_secs(5), close).await;
+    conn.close(0u32.into(), b"finished");
+    Ok(true)
 }
 
 /// Push, then wait for the box to come back. Returns the process status.
@@ -356,12 +389,24 @@ pub async fn run(
     until: Instant,
 ) -> Result<i32> {
     let name = a.record.instance.clone();
-    let Some(found) = push(endpoint, a.record, origin, until).await? else {
-        println!(
-            "{name} already runs the service of revision {}",
-            revision::LOCAL
-        );
-        return Ok(0);
+    let found = match push(endpoint, a.record, origin, until).await? {
+        Pushed::Sent(found) => found,
+        Pushed::Current(conn, mut ch) => {
+            // A service an interrupted push left on probation is confirmed
+            // by this handshake. Reporting it as running without one would
+            // let the box put its previous service back two minutes later.
+            if !seen(&conn, &mut ch, a).await? {
+                return Err(failed(format!(
+                    "{name} announced revision {} but did not greet as that box",
+                    revision::LOCAL
+                )));
+            }
+            println!(
+                "{name} already runs the service of revision {}",
+                revision::LOCAL
+            );
+            return Ok(0);
+        }
     };
     eprintln!("the box took the update, waiting for its service to restart");
     returned(endpoint, a, Instant::now() + RETURN).await?;
