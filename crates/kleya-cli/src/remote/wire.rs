@@ -486,6 +486,48 @@ mod tests {
         Ok(())
     }
 
+    /// A service cannot make a controller of another revision work, but it
+    /// learns that revision, for its log, from the controller's announcement
+    /// or from the reason the controller closed with.
+    #[tokio::test]
+    async fn a_refused_service_learns_the_revision_of_its_controller() -> Result<()> {
+        use crate::remote::{pairing, revision};
+        const OTHER: &str = "0123456789ab";
+        for announces in [true, false] {
+            let (a, b, client, server) = pair().await?;
+            let tmp = tempfile::tempdir()?;
+            let path = tmp.path().join("binding");
+            let mut binding = bound(a.id());
+            let controller = async {
+                let mut ch = Control::accept(&server).await?;
+                let theirs = revision::receive(&mut ch.rx).await?;
+                assert_eq!(theirs.as_deref(), Some(revision::LOCAL));
+                if announces {
+                    revision::send(&mut ch.tx, OTHER).await?;
+                    // Long enough for the announcement to leave first.
+                    tokio::time::sleep(Duration::from_millis(200)).await;
+                }
+                server.close(revision::REFUSED.into(), OTHER.as_bytes());
+                Ok::<_, Error>(())
+            };
+            let service = pairing::service(&client, b.id(), &mut binding, &path, None);
+            let (ended, controller) = tokio::time::timeout(Duration::from_secs(10), async {
+                tokio::join!(service, controller)
+            })
+            .await
+            .map_err(channel_error)?;
+            controller?;
+            assert!(ended.is_err());
+            assert_eq!(pairing::refused(&client).as_deref(), Some(OTHER));
+        }
+        // A connection closed for another reason names no revision.
+        let (_a, _b, client, server) = pair().await?;
+        server.close(0u32.into(), b"finished");
+        client.closed().await;
+        assert_eq!(pairing::refused(&client), None);
+        Ok(())
+    }
+
     /// A program's line reaches the other end while the program runs on,
     /// through the gathering buffer and through a compressor.
     #[tokio::test]

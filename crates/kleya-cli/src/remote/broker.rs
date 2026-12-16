@@ -783,7 +783,10 @@ async fn lease(
     }
     // A session parked on the operator's word is not for a command without it.
     let held = cache.iter().find(|entry| entry.matches(&w.b));
-    if let Some(theirs) = held.filter(|e| !e.usable(w.allow)).map(|e| e.revision.clone()) {
+    if let Some(theirs) = held
+        .filter(|e| !e.usable(w.allow))
+        .map(|e| e.revision.clone())
+    {
         return refuse(s, OTHER_SERVICE, &theirs).await;
     }
     let (parked, probed) = reuse(cache, &w).await;

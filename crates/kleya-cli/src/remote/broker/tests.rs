@@ -201,7 +201,12 @@ async fn paired(c: &Connection, record: &Binding, boot: &str) -> Result<Control>
 }
 
 /// The same, announcing a build of `announced`.
-async fn paired_as(c: &Connection, record: &Binding, boot: &str, announced: &str) -> Result<Control> {
+async fn paired_as(
+    c: &Connection,
+    record: &Binding,
+    boot: &str,
+    announced: &str,
+) -> Result<Control> {
     let mut ch = Control::open(c).await?;
     pairing::greet(&mut ch, record, &boot.repeat(64), announced).await?;
     let theirs = revision::receive(&mut ch.rx).await?;

@@ -73,9 +73,19 @@ pub enum Verdict {
 /// ties a dialer to a record that is not paired yet. A dialer that is
 /// neither is never a reason to end a command, whatever it announces.
 #[must_use]
-pub fn verdict(theirs: Option<&str>, local: &str, known: bool, matched: bool, allow: bool) -> Verdict {
+pub fn verdict(
+    theirs: Option<&str>,
+    local: &str,
+    known: bool,
+    matched: bool,
+    allow: bool,
+) -> Verdict {
     if theirs == Some(local) {
-        return if matched { Verdict::Proceed } else { Verdict::Ignore };
+        return if matched {
+            Verdict::Proceed
+        } else {
+            Verdict::Ignore
+        };
     }
     let theirs_by_greeting = matched && theirs.is_some();
     if !(known || theirs_by_greeting) {

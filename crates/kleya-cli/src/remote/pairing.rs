@@ -99,7 +99,9 @@ impl Admission<'_> {
         let theirs = theirs.as_deref();
         match revision::verdict(theirs, local, known, matched, allow) {
             Verdict::Proceed => (),
-            Verdict::Allowed => revision::warn(&b.instance, theirs.unwrap_or(revision::UNKNOWN), local),
+            Verdict::Allowed => {
+                revision::warn(&b.instance, theirs.unwrap_or(revision::UNKNOWN), local);
+            }
             Verdict::Ignore => return Ok(None),
             Verdict::Refuse => {
                 // The service logs why its sessions end.
@@ -200,7 +202,7 @@ pub async fn greet<W: tokio::io::AsyncWrite + Unpin, R: tokio::io::AsyncRead + U
 
 /// The revision of a controller that closed this connection because it is
 /// built from another one.
-fn refused(c: &Connection) -> Option<String> {
+pub(super) fn refused(c: &Connection) -> Option<String> {
     use iroh::endpoint::ConnectionError;
     let Some(ConnectionError::ApplicationClosed(close)) = c.close_reason() else {
         return None;
