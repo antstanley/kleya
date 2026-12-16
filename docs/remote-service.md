@@ -16,7 +16,17 @@ When the controller is offline, the service waits 1–2 seconds, then 2–3 seco
 
 ## Matching revisions and transfer speed
 
-The CLI and the Linux service on a box must be built from the same revision of Kleya. Nothing is negotiated between them. A service from another revision is refused when it connects and keeps retrying, so a command to that box waits and ends after up to 15 minutes with `service readiness deadline exceeded`, the same as for a box that is not running. No data is exchanged with such a service. Update the service on the box when you update the CLI. After updating the CLI, run `kleya daemon stop` once if a command reports that the local daemon is incompatible. The next command starts the new daemon.
+The CLI and the Linux service on a box must be built from the same revision of Kleya. Nothing is negotiated between them. Each end announces its revision when the service connects: the commit it was built from, with `-dirty` if the sources under `crates/`, `Cargo.toml` or `Cargo.lock` differed from that commit, or the package version for a build made outside a checkout of this repository. If the two differ, the command ends at once with exit status 74 and a message such as:
+
+```text
+the service on i-0123456789abcdef0 is built from revision 9a0f0d94c1e2 and this kleya from revision b7abf2c510d2: update the service on the box or use the kleya of its revision (KLEYA_ALLOW_REVISION_MISMATCH=1 connects anyway)
+```
+
+The service writes the matching line to its log, which `journalctl -u kleya` shows on the box. A box that is stopped or unreachable still ends with `service readiness deadline exceeded` after up to 15 minutes.
+
+A box installs its service once, at launch, from the artifact you pinned. To move a box to a new revision, launch a new box from the new artifact, or replace `/usr/local/bin/kleya` on the box and run `sudo systemctl restart kleya`. Kleya opens no other way into a service box, so the replacement has to travel through a command, and a rebuilt CLI is refused by every box it launched earlier. For that, and for trying a change to the CLI against a running box, set `KLEYA_ALLOW_REVISION_MISMATCH=1`. The command then works with the service as it is and prints a warning each time. The two revisions may not understand each other, so use it to update the box and not for other work. Two builds from different uncommitted changes to one commit carry the same revision and are not told apart.
+
+The local daemon is checked the same way. After you update or rebuild the CLI, a daemon started by the earlier build is still running, and the next command reports both revisions and asks you to run `kleya daemon stop`. The command after that starts the new daemon. The override does not apply to the daemon.
 
 Program streams and the start of a command work as follows:
 
