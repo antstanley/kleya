@@ -527,6 +527,9 @@ async fn interrupted(rig: &Rig, dest: &str, resume: bool, data: &[u8], cut: usiz
     let peer = async {
         let (c, mut ch, request) = rig.asked().await?;
         assert!(matches!(request, Request::Fetch { resume: None, .. }));
+        // A file's stream is compressed unless the operator opted out.
+        let opted_out = std::env::var_os("KLEYA_NO_COMPRESSION").is_some_and(|v| v == "1");
+        assert_eq!(zstd(&request), !opted_out);
         ch.send(&Frame::File {
             size: data.len() as u64,
             mode: 0o644,

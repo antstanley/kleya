@@ -189,6 +189,8 @@ async fn copies_keep_the_parked_session() -> Result<()> {
 
 /// What the service on the next dial does with the copy offered again.
 async fn second_session(c: &Connection, ch: &mut Control, first: Option<String>) -> Result<()> {
+    // Only a copy that was not offered before has read its partial file.
+    let resumed = first.is_none();
     assert!(matches!(ch.receive().await?, Frame::Check));
     ch.send(&Frame::Ready(true)).await?;
     let Frame::Start { id, request } = ch.receive().await? else {
@@ -197,6 +199,7 @@ async fn second_session(c: &Connection, ch: &mut Control, first: Option<String>)
     let Request::Fetch { resume, .. } = &request else {
         return Err(protocol());
     };
+    assert_eq!(resume.is_some(), resumed);
     // A copy that was offered to the silent session is the same operation.
     assert!(first.is_none_or(|first| first == id));
     let offset = resume.as_ref().map_or(0, |held| held.size);
