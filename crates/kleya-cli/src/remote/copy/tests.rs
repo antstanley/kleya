@@ -922,3 +922,81 @@ async fn a_stopped_upload_reports_the_reason_that_follows() -> Result<()> {
     assert!(message(status).contains("remote copy failed: no storage space"));
     Ok(())
 }
+
+#[tokio::test]
+async fn a_refusal_ends_an_upload_that_is_still_sending() -> Result<()> {
+    let rig = Rig::new().await?;
+    File::create(rig.local.join("big"))?.set_len(64 << 20)?;
+    let action = plan(&rig.local("big"), ":big", false, false)?;
+    let peer = async {
+        let (c, mut ch, _) = rig.asked().await?;
+        ch.send(&Frame::File {
+            size: 0,
+            mode: 0o644,
+            offset: 0,
+        })
+        .await?;
+        // The stream is neither read nor stopped, so the sender is held by
+        // flow control and learns of the refusal from the control stream alone.
+        let _stream = wire::reader(&c, wire::STORE).await?;
+        ch.send(&Frame::Invalid("destination is a directory".into()))
+            .await?;
+        c.closed().await;
+        Ok::<_, Error>(())
+    };
+    let (status, peer) = timeout(Duration::from_secs(30), async {
+        tokio::join!(rig.run(vec![action]), peer)
+    })
+    .await
+    .map_err(channel_error)?;
+    peer?;
+    assert!(matches!(status, Err(Error::ConfigInvalid { .. })));
+    assert!(message(status).contains("remote rejected the copy: destination is a directory"));
+    Ok(())
+}
+
+#[tokio::test]
+async fn the_relay_passes_a_stop_on_and_survives_it() -> Result<()> {
+    let rig = Rig::new().await?;
+    let mut address = EndpointAddr::new(rig.controller.id());
+    for addr in rig.controller.bound_sockets() {
+        if addr.is_ipv4() {
+            address = address.with_ip_addr(([127, 0, 0, 1], addr.port()).into());
+        }
+    }
+    let (far, near) = tokio::try_join!(
+        async {
+            let dial = rig.service.connect(address, wire::ALPN).await;
+            dial.map_err(channel_error)
+        },
+        async {
+            let incoming = rig.controller.accept().await.ok_or_else(protocol)?;
+            incoming.await.map_err(channel_error)
+        }
+    )?;
+    let tx = wire::writer(&near, wire::STORE).await?;
+    let (mut command, daemon) = UnixStream::pair()?;
+    let refuse = async {
+        let mut stream = wire::reader(&far, wire::STORE).await?;
+        stream.stop(0u32.into()).map_err(channel_error)
+    };
+    // The command writes for as long as its socket takes bytes.
+    let writing = async {
+        let piece = vec![0; CHUNK];
+        let mut wrote = 0_u64;
+        while wrote < 1 << 30 && command.write_all(&piece).await.is_ok() {
+            wrote += CHUNK as u64;
+        }
+        wrote
+    };
+    let (relayed, refused, wrote) = timeout(Duration::from_secs(30), async {
+        tokio::join!(relay_up(daemon, tx), refuse, writing)
+    })
+    .await
+    .map_err(channel_error)?;
+    refused?;
+    // Ending in an error would end the session before the reason passed.
+    assert!(relayed.is_ok());
+    assert!(wrote < 1 << 28);
+    Ok(())
+}
