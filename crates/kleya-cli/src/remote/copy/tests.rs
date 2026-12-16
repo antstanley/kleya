@@ -1323,3 +1323,19 @@ async fn a_download_cut_short_by_the_box_reports_its_reason() -> Result<()> {
     assert_eq!(names(&rig.local), NONE);
     Ok(())
 }
+
+/// A service removes what an interrupted push left beside its executable
+/// when it starts. Nothing a copy stages there has such a name.
+#[test]
+fn staged_copies_are_not_taken_for_a_pushed_service() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let swept = crate::update::install::STAGED;
+    for resume in [false, true] {
+        let (_landing, _file) = Landing::open(dir.path(), "file", false, resume)?;
+        let staged = names(dir.path());
+        assert_eq!(staged.len(), 1);
+        assert!(staged.iter().all(|name| !name.starts_with(swept)));
+        assert!(!STAGE.starts_with(swept) && !swept.starts_with(STAGE));
+    }
+    Ok(())
+}

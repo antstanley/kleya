@@ -20,4 +20,7 @@ fn main() {
     }
     let revision = found.map_or(version, |here| here.revision);
     println!("cargo:rustc-env=KLEYA_REVISION={revision}");
+    // The release artifact that replaces this binary is named for its target.
+    let target = std::env::var("TARGET").unwrap_or_default();
+    println!("cargo:rustc-env=KLEYA_TARGET={target}");
 }

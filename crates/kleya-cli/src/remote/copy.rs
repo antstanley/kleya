@@ -39,6 +39,7 @@ const QUEUE: usize = 4;
 const TURN: usize = 32 * 1024;
 const PATH_MAX: usize = 4096;
 const PART: &str = ".kleya-part";
+const STAGE: &str = ".kleya-copy-";
 const EXISTS: &str = "destination exists, pass --force to replace it";
 const SHARED: &str = "another copy holds this partial download, let it finish and retry";
 const MISMATCH: &str = "copy failed verification, the destination was left unchanged";
@@ -300,8 +301,10 @@ impl Landing {
         let (file, stage) = if resume {
             partial(&path)?
         } else {
+            // Not the prefix of a pushed service's staging file, which a
+            // service removes from beside its executable when it starts.
             tempfile::Builder::new()
-                .prefix(".kleya-")
+                .prefix(STAGE)
                 .tempfile_in(parent(&path))
                 .map_err(unwritable)?
                 .into_parts()

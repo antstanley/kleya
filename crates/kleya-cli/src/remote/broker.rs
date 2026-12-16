@@ -254,35 +254,69 @@ pub async fn manage(action: DaemonCommand, cancel: CancellationToken) -> Result<
         return Ok(0);
     }
     storage::private_dir(&root)?;
-    let stop = matches!(action, DaemonCommand::Stop);
-    let _guard = if stop {
-        Some(trust::lock(&root)?)
-    } else {
-        None
-    };
-    let Some(count) = ask(&root, if stop { STOP } else { STATUS }).await? else {
-        println!("stopped");
-        return Ok(0);
-    };
-    if count == u8::MAX {
-        if stop {
-            return Err(failure("Kleya endpoint is busy"));
-        }
-        println!("running busy");
-    } else if stop {
-        // Wait for endpoint shutdown before the next invocation can rebind.
-        timeout(HELLO, async {
-            while trust::lock(&root.join("daemon")).is_err() {
-                tokio::time::sleep(Duration::from_millis(25)).await;
+    if matches!(action, DaemonCommand::Stop) {
+        let _guard = trust::lock(&root)?;
+        return match halt(&root).await? {
+            Halt::Busy => Err(failure("Kleya endpoint is busy")),
+            Halt::Absent | Halt::Stopped => {
+                println!("stopped");
+                Ok(0)
             }
-        })
-        .await
-        .map_err(|_| unavailable())?;
-        println!("stopped");
-    } else {
-        println!("running connections={count}");
+        };
+    }
+    match ask(&root, STATUS).await? {
+        None => println!("stopped"),
+        Some(u8::MAX) => println!("running busy"),
+        Some(count) => println!("running connections={count}"),
     }
     Ok(0)
+}
+
+/// What became of the local daemon when it was asked to stop.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Halt {
+    /// None was running.
+    Absent,
+    /// It has closed its endpoint and released it.
+    Stopped,
+    /// A command is using it, and it was left alone.
+    Busy,
+}
+
+/// Ask the local daemon to stop and wait until its endpoint is free. Call
+/// under the state directory's lock, so that no command starts another.
+pub(super) async fn halt(root: &Path) -> Result<Halt> {
+    let Some(count) = ask(root, STOP).await? else {
+        return Ok(Halt::Absent);
+    };
+    if count == u8::MAX {
+        return Ok(Halt::Busy);
+    }
+    // Wait for endpoint shutdown before the next invocation can rebind.
+    timeout(HELLO, async {
+        while trust::lock(&root.join("daemon")).is_err() {
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .map_err(|_| unavailable())?;
+    Ok(Halt::Stopped)
+}
+
+/// Stop the daemon that an executable left running before it was replaced,
+/// so that the next command starts the new one. A daemon that could not be
+/// asked counts as busy: the next command says what to do about it.
+pub async fn retire() -> Halt {
+    let Ok(root) = Registry::root() else {
+        return Halt::Absent;
+    };
+    if !root.try_exists().unwrap_or(false) || !reachable(&root) {
+        return Halt::Absent;
+    }
+    let Ok(_guard) = trust::lock(&root) else {
+        return Halt::Busy;
+    };
+    halt(&root).await.unwrap_or(Halt::Busy)
 }
 
 /// One IPC connection per unidirectional QUIC stream keeps backpressure

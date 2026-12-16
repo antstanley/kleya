@@ -1,9 +1,11 @@
 //! Public CLI operations. Resolve and verify the selected cloud account before
 //! touching local trust records. The service itself never enters this module.
 use super::{
+    broker::Halt,
     controller::{self, Action},
     copy, failure, invalid,
     pairing::Admission,
+    push::{self, Origin},
     registry::{Pending, Registry},
     storage::{self, JobInput},
     terminal,
@@ -522,6 +524,8 @@ impl<'a> Operator<'a> {
                 manual = Some(fp.as_str());
                 Action::Enroll
             }
+            // Dispatched to `update`, which does not use a session.
+            Some(RemoteCommand::Update { .. }) => return Err(wire::protocol()),
             Some(RemoteCommand::Revoke { .. }) => {
                 if binding.state != State::Paired {
                     return Err(failure("revocation requires a paired instance"));
@@ -538,6 +542,73 @@ impl<'a> Operator<'a> {
         };
         op.validate()?;
         self.session(binding, vec![op], manual, until).await
+    }
+
+    /// One `kleya remote` command against a resolved box.
+    pub async fn remote(
+        &self,
+        instance: &Instance,
+        action: &RemoteCommand,
+        until: Instant,
+    ) -> Result<i32> {
+        if let RemoteCommand::Update { binary, .. } = action {
+            return self.update(instance, binary.as_deref(), until).await;
+        }
+        self.access(instance, Some(action), until).await
+    }
+
+    /// Push the service of this revision to a paired box. `binary` is the
+    /// executable to push, where the release of this version is not it.
+    pub async fn update(
+        &self,
+        instance: &Instance,
+        binary: Option<&Path>,
+        until: Instant,
+    ) -> Result<i32> {
+        let id = &instance.id;
+        let root = &self.registry.root;
+        let _lock = trust::lock(root)?;
+        if !matches!(
+            instance.state,
+            InstanceState::Running | InstanceState::Pending
+        ) {
+            return Err(failure("instance is not available"));
+        }
+        let mut binding = self
+            .registry
+            .read(id)?
+            .ok_or_else(|| failure("missing service trust record"))?;
+        let key = trust::identity(root, false)?;
+        if binding.controller != key.public() || binding.state != State::Paired {
+            return Err(failure("only a box paired with this controller is updated"));
+        }
+        let origin = match binary {
+            Some(path) => Origin::File(path.to_owned()),
+            None => Origin::Release(crate::update::release::Source::from_env()?),
+        };
+        origin.check().await?;
+        // The daemon holds the endpoint and its sessions are of no use here.
+        if super::broker::reachable(root) && super::broker::halt(root).await? == Halt::Busy {
+            return Err(failure(
+                "another command is using the connection to the box: retry when it has finished",
+            ));
+        }
+        let _owner = trust::lock(&root.join("daemon"))?;
+        let endpoint = wire::endpoint(key, true).await?;
+        let path = self.registry.path(id);
+        let mut admission = Admission {
+            record: &mut binding,
+            path: &path,
+            fingerprint: None,
+            provider: None,
+        };
+        let result = tokio::select! {
+            () = self.cancel.cancelled() => Err(Error::Cancelled { instance: id.clone() }),
+            result = push::run(&endpoint, &mut admission, &origin, until) => result,
+            result = self.watch_shutdown(id) => result,
+        };
+        wire::close(&endpoint).await;
+        result
     }
 
     async fn local_terminal(&self, path: &Path, id: &InstanceId, argv: &[String]) -> Result<i32> {

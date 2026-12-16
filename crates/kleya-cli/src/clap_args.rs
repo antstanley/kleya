@@ -84,6 +84,25 @@ pub enum Cmd {
     },
     /// Print shell completion script for the requested shell.
     Completions(CompletionsArgs),
+    /// Replace this kleya with the newest release (confirmation defaults to no)
+    #[command(visible_alias = "upgrade")]
+    Update(UpdateArgs),
+}
+
+#[derive(Args, Debug)]
+pub struct UpdateArgs {
+    /// Report the installed and the newest version and change nothing
+    #[arg(long, conflicts_with = "yes")]
+    pub check: bool,
+    /// Skip confirmation and replace the executable
+    #[arg(long, short = 'y')]
+    pub yes: bool,
+    /// Consider prereleases. A prerelease build always does
+    #[arg(long, conflicts_with = "release")]
+    pub pre: bool,
+    /// Install this release, such as 0.1.0 or v0.1.0-rc.5, even if it is older
+    #[arg(long = "version", value_name = "VERSION")]
+    pub release: Option<String>,
 }
 
 #[derive(Args, Debug)]
@@ -282,6 +301,8 @@ pub enum DaemonCommand {
 pub enum ServiceCommand {
     /// Print the installed service identity fingerprint
     Fingerprint,
+    /// Print the revision this executable is built from
+    Revision,
 }
 
 #[derive(Subcommand, Debug)]
@@ -361,6 +382,14 @@ pub enum RemoteCommand {
         /// Keep an interrupted copy from the box as DEST.kleya-part and continue from it
         resume: bool,
     },
+    /// Replace the service on a paired box with the one of this kleya's revision
+    Update {
+        /// Managed instance name or ID
+        handle: String,
+        #[arg(long, value_name = "FILE")]
+        /// Push this Linux executable instead of the release of this version
+        binary: Option<std::path::PathBuf>,
+    },
 }
 
 impl RemoteCommand {
@@ -374,6 +403,7 @@ impl RemoteCommand {
             | Self::Terminal { handle, .. }
             | Self::Enroll { handle, .. }
             | Self::Copy { handle, .. }
+            | Self::Update { handle, .. }
             | Self::Revoke { handle } => handle,
         }
     }

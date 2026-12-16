@@ -15,6 +15,12 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 /// The one protocol both ends speak. Nothing is negotiated: an end built
 /// from a revision with another name fails the handshake, so a change that
 /// an earlier end could misread takes a new name here.
+///
+/// A new name also cuts a box off from [`super::update`], the one exchange
+/// that works across revisions and the way a box is moved to a new one.
+/// Since both ends announce their revision and refuse a different one, a
+/// change to the frames needs no new name. Take one only if the opening of
+/// the control stream itself changes: the announcement or the update magic.
 pub const ALPN: &[u8] = b"kleya/remote/2";
 
 /// What a listening end accepts.
@@ -272,7 +278,21 @@ pub async fn send(writer: &mut (impl tokio::io::AsyncWrite + Unpin), frame: &Fra
 }
 
 pub async fn receive(reader: &mut (impl tokio::io::AsyncRead + Unpin)) -> Result<Frame> {
-    let size = reader.read_u32().await? as usize;
+    let first = reader.read_u8().await?;
+    receive_after(first, reader).await
+}
+
+/// Read a frame whose first byte, the high byte of its length, was already
+/// taken. No frame is long enough for that byte to be anything but zero,
+/// which is how an end tells a frame from the start of an update, see
+/// [`super::update::MAGIC`].
+pub async fn receive_after(
+    first: u8,
+    reader: &mut (impl tokio::io::AsyncRead + Unpin),
+) -> Result<Frame> {
+    let mut rest = [0; 3];
+    reader.read_exact(&mut rest).await?;
+    let size = u32::from_be_bytes([first, rest[0], rest[1], rest[2]]) as usize;
     if size == 0 || size > FRAME_MAX {
         return Err(protocol());
     }

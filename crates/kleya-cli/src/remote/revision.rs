@@ -116,7 +116,8 @@ pub fn mismatch(instance: &str, theirs: &str, local: &str, allowed: bool) -> Err
     };
     Error::Io(std::io::Error::other(format!(
         "the service on {instance} is built from revision {theirs} and this kleya from revision \
-         {local}: update the service on the box or use the kleya of its revision ({word})"
+         {local}: update the service on the box with kleya remote update {instance}, or use \
+         the kleya of its revision ({word})"
     )))
 }
 
