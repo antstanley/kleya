@@ -14,7 +14,7 @@ use crate::remote::{
 use crate::update::release::tests::{Server, TARGET};
 use iroh::{address_lookup::MemoryLookup, endpoint::presets, EndpointAddr};
 use kleya_core::remote::Enrollment;
-use std::fs;
+use std::{fs, future::Future};
 
 const BEFORE: &str = "0ldrev1s10n0";
 
@@ -435,5 +435,75 @@ async fn a_pushed_service_no_controller_sees_working_exits_for_the_unit_to_resto
     assert!(why.contains("no controller completed a handshake"), "{why}");
     // The mark is still there, which is what the unit's step acts on.
     assert!(f.seat.on_probation());
+    Ok(())
+}
+
+/// The production loop of a service, until it is replaced or `stop` ends.
+async fn production(
+    f: &Fixture,
+    stop: impl Future<Output = Result<()>>,
+) -> Result<Option<crate::remote::daemon::Ended>> {
+    use crate::remote::{daemon, storage::MachineStore};
+    let state = f.dir.path().join("state");
+    fs::create_dir(&state)?;
+    let store = MachineStore {
+        home: &state,
+        state: &state,
+    };
+    let path = state.join("binding.json");
+    let mut record = f.binding.clone();
+    tokio::select! {
+        ended = daemon::serve_from(&f.service, &mut record, &path, &store, Some(&f.seat)) => {
+            ended.map(Some)
+        }
+        stopped = stop => stopped.map(|()| None),
+    }
+}
+
+const AFTER: &str = "n3wrev1s10n0";
+
+#[tokio::test]
+async fn the_running_service_takes_a_push_and_gives_way() -> Result<()> {
+    let f = Fixture::new().await?;
+    let origin = f.built(AFTER)?;
+    let pushing = async {
+        let found = push_as(&f.controller, &f.binding, &origin, Fixture::soon(), AFTER).await?;
+        assert_eq!(
+            found.map(|found| found.revision).as_deref(),
+            Some(revision::LOCAL)
+        );
+        // The service stops serving on its own, to become the new one.
+        std::future::pending::<Result<()>>().await
+    };
+    let ended = timeout(Duration::from_secs(30), production(&f, pushing))
+        .await
+        .map_err(channel_error)??;
+    assert_eq!(ended, Some(crate::remote::daemon::Ended::Replaced));
+    assert_eq!(fs::read_to_string(&f.seat.exe)?, executable(AFTER));
+    assert_eq!(fs::read_to_string(f.seat.previous())?, OLD);
+    assert_eq!(fs::read_to_string(f.seat.pending())?, AFTER);
+    Ok(())
+}
+
+#[tokio::test]
+async fn the_running_service_says_why_it_refuses_and_serves_on() -> Result<()> {
+    let f = Fixture::new().await?;
+    // The executable names another revision than the controller asks for.
+    let origin = f.built("an0therbu1ld")?;
+    let pushing = async {
+        let refused = push_as(&f.controller, &f.binding, &origin, Fixture::soon(), AFTER).await;
+        let why = text(refused);
+        assert!(why.contains("refused the update"), "{why}");
+        assert!(why.contains("built from revision an0therbu1ld"), "{why}");
+        // It dials again as before, and takes one that is what it says.
+        let origin = f.built(AFTER)?;
+        push_as(&f.controller, &f.binding, &origin, Fixture::soon(), AFTER).await?;
+        std::future::pending::<Result<()>>().await
+    };
+    let ended = timeout(Duration::from_secs(40), production(&f, pushing))
+        .await
+        .map_err(channel_error)??;
+    assert_eq!(ended, Some(crate::remote::daemon::Ended::Replaced));
+    assert_eq!(fs::read_to_string(&f.seat.exe)?, executable(AFTER));
     Ok(())
 }

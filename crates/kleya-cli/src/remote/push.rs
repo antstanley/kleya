@@ -246,11 +246,23 @@ pub async fn push(
     origin: &Origin,
     until: Instant,
 ) -> Result<Option<Found>> {
+    push_as(endpoint, b, origin, until, revision::LOCAL).await
+}
+
+/// `local` is the revision the box is moved to: this build's, except in
+/// tests, where one build has to stand for two revisions.
+async fn push_as(
+    endpoint: &Endpoint,
+    b: &Binding,
+    origin: &Origin,
+    until: Instant,
+    local: &str,
+) -> Result<Option<Found>> {
     let (conn, mut ch, theirs) = timeout_at(until, dialed(endpoint, b))
         .await
         .map_err(|_| failed("the box did not connect in time"))??;
     let revision = theirs.unwrap_or_else(|| revision::UNKNOWN.to_owned());
-    if revision == revision::LOCAL {
+    if revision == local {
         conn.close(0u32.into(), b"finished");
         return Ok(None);
     }
@@ -271,7 +283,8 @@ pub async fn push(
         "{} runs the service of revision {revision} for {target}",
         instance(b)
     );
-    let staged = origin.stage(&target).await?;
+    let mut staged = origin.stage(&target).await?;
+    local.clone_into(&mut staged.offer.revision);
     eprintln!(
         "pushing revision {} ({} bytes, BLAKE3 {})",
         staged.offer.revision,

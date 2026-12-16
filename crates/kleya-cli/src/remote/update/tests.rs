@@ -270,7 +270,7 @@ async fn what_is_not_the_announced_executable_changes_nothing() -> Result<()> {
         let (replaced, verdict) = pushed(&seat, &offer(junk, "newrevision1"), junk).await?;
         assert!(!replaced);
         let why = verdict.err().unwrap_or_default();
-        assert!(why.contains("does not run on this box"), "{why}");
+        assert!(why.contains("does not run as kleya on this box"), "{why}");
     }
     // A size nobody would send is refused before a byte of it is read.
     for size in [0, BINARY_MAX + 1] {

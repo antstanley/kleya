@@ -102,6 +102,8 @@ pub async fn run(fingerprint: bool, cancel: CancellationToken) -> Result<()> {
         println!("{}", super::digest(key.public().as_bytes()));
         return Ok(());
     }
+    let seat = Seat::current()?;
+    seat.watch();
     let lock = trust::lock(state)?;
     let config: ServiceConfig = serde_json::from_slice(&storage::read(
         Path::new("/etc/kleya-service.json"),
@@ -121,7 +123,6 @@ pub async fn run(fingerprint: bool, cancel: CancellationToken) -> Result<()> {
         state,
         home: Path::new(HOME),
     };
-    let seat = Seat::current()?;
     let result = tokio::select! {
     ()=cancel.cancelled()=>Ok(Ended::Stopped),
     result=serve_from(&endpoint,&mut binding,&path,&machine,Some(&seat))=>result,
@@ -262,12 +263,13 @@ pub(super) async fn serve_from(
                 Ok(Ok(Greeted::Update(mut channel))) => {
                     delay = Duration::from_secs(1);
                     replaced = replace(&mut channel, b, seat).await;
+                    // The controller closes once it has read the answer,
+                    // which closing first could take from it.
+                    let _ = tokio::time::timeout(Duration::from_secs(5), c.closed()).await;
                 }
                 _ => (),
             }
             if replaced {
-                // The controller closes once it has read the answer.
-                let _ = tokio::time::timeout(Duration::from_secs(5), c.closed()).await;
                 return Ok(Ended::Replaced);
             }
             c.close(0u32.into(), b"finished");

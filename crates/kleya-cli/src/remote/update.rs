@@ -61,6 +61,9 @@ const OFFER: Duration = Duration::from_mins(15);
 const BODY: Duration = Duration::from_mins(30);
 /// How long a pushed service has to be seen working by a controller.
 pub const PROBATION: Duration = Duration::from_mins(2);
+/// What a service on probation is allowed beyond it before it is stopped
+/// from outside its serving loop.
+const STARTUP: Duration = Duration::from_secs(30);
 const CHUNK: usize = 64 * 1024;
 
 /// Whether the byte that follows the controller's announcement opens an
@@ -184,6 +187,27 @@ impl Seat {
         self.pending().try_exists().unwrap_or(false)
     }
 
+    /// Make sure an executable on probation does not outstay it by hanging
+    /// somewhere the serving loop's own check is never reached, such as
+    /// while it starts. The process exits and the unit restores the last.
+    pub fn watch(&self) {
+        if !self.on_probation() {
+            return;
+        }
+        let pending = self.pending();
+        let limit = self.probation + STARTUP;
+        let watch = move || {
+            std::thread::sleep(limit);
+            if pending.try_exists().unwrap_or(false) {
+                eprintln!("this pushed service was not confirmed in time, exiting");
+                std::process::exit(1);
+            }
+        };
+        if std::thread::Builder::new().spawn(watch).is_err() {
+            tracing::warn!("could not watch this pushed service's probation");
+        }
+    }
+
     /// A controller has completed a handshake with this executable.
     pub fn confirm(&self) -> Result<()> {
         if !self.on_probation() {
@@ -289,7 +313,7 @@ async fn proven(
     fs::set_permissions(staged, fs::Permissions::from_mode(mode | 0o100))?;
     let Ok(said) = archive::says(staged, &["service", "revision"]).await else {
         return Ok(Err(format!(
-            "the executable does not run on this box, which needs one for {}",
+            "the executable does not run as kleya on this box, which needs one for {}",
             crate::update::TARGET
         )));
     };
