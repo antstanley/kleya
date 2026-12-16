@@ -1358,8 +1358,35 @@ async fn a_download_that_is_lost_or_cancelled_leaves_no_doubt() -> Result<()> {
     let dest = rig.local("file");
     cancelled_once_accepted(&rig, plan(":file", &dest, false, false)?).await?;
     assert_eq!(doubted(), 0);
-    // The connection goes while the file is on its way.
-    interrupted(&rig, &dest, false, &noise(CHUNK), CHUNK / 2).await?;
+    // The session ends under a copy that has begun, with the connection
+    // still up, so that the copy itself reports the loss.
+    let peer = async {
+        let (c, mut ch, request) = rig.asked().await?;
+        ch.send(&Frame::File {
+            size: 1 << 20,
+            mode: 0o644,
+            offset: 0,
+        })
+        .await?;
+        let mut raw = wire::writer(&c, wire::FETCH).await?;
+        {
+            let mut stream = packed(&mut raw, zstd(&request));
+            stream.write_all(b"part").await.map_err(channel_error)?;
+            stream.flush().await.map_err(channel_error)?;
+        }
+        raw.finish().map_err(channel_error)?;
+        ch.tx.finish().map_err(channel_error)?;
+        c.closed().await;
+        Ok::<_, Error>(())
+    };
+    let action = plan(":file", &dest, false, false)?;
+    let (status, peer) = timeout(Duration::from_secs(30), async {
+        tokio::join!(rig.run(vec![action]), peer)
+    })
+    .await
+    .map_err(channel_error)?;
+    peer?;
+    assert!(message(status).contains("remote channel interrupted"));
     assert_eq!(doubted(), 0);
     assert_eq!(names(&rig.local), NONE);
     // The box may or may not hold an upload that ends the same way.
