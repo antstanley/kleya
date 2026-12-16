@@ -243,6 +243,14 @@ impl Action {
         Ok(())
     }
 
+    /// Local work that waits until the session is admitted and ready.
+    async fn prepare(&mut self) -> Result<()> {
+        if let Self::Download(copy) = self {
+            copy.prepare().await?;
+        }
+        Ok(())
+    }
+
     fn request(&self) -> Result<Request> {
         let term = || std::env::var("TERM").ok();
         Ok(match self {
@@ -361,10 +369,11 @@ async fn operations(
         .map_err(|_| expired(true))??;
     }
     let mut code = 0;
-    for action in actions {
+    for mut action in actions {
         if matches!(action, Action::Enroll) {
             continue;
         }
+        action.prepare().await?;
         let revoke = matches!(action, Action::Revoke);
         // A download changes nothing on the box, so its outcome is never in doubt.
         let harmless = matches!(action, Action::Download(_));

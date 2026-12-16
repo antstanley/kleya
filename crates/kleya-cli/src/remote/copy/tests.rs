@@ -178,6 +178,10 @@ impl Rig {
     }
 
     async fn run(&self, actions: Vec<Action>) -> Result<i32> {
+        self.run_until(actions, &CancellationToken::new()).await
+    }
+
+    async fn run_until(&self, actions: Vec<Action>, cancel: &CancellationToken) -> Result<i32> {
         let mut record = self.binding.clone();
         let mut admission = Admission {
             record: &mut record,
@@ -186,8 +190,7 @@ impl Rig {
             provider: None,
         };
         let until = Instant::now() + Duration::from_secs(20);
-        let cancel = CancellationToken::new();
-        controller::run(&self.controller, &mut admission, actions, until, &cancel).await
+        controller::run(&self.controller, &mut admission, actions, until, cancel).await
     }
 
     /// One invocation against the real service loop.
@@ -528,10 +531,11 @@ async fn a_resumed_download_continues_or_starts_over() -> Result<()> {
     let kept = fs::read(&part)?;
     assert!(!kept.is_empty() && data.starts_with(&kept));
     // The service skips what is held only because it still matches.
-    let action = plan(":file", &dest, false, true)?;
-    let Action::Download(download) = &action else {
+    let mut action = plan(":file", &dest, false, true)?;
+    let Action::Download(download) = &mut action else {
         return Err(protocol());
     };
+    download.prepare().await?;
     let Request::Fetch {
         resume: Some(held), ..
     } = download.request()
@@ -773,5 +777,72 @@ async fn a_download_takes_only_permission_bits_from_the_box() -> Result<()> {
     assert_eq!(status?, 0);
     assert_eq!(fs::read(&dest)?, b"data");
     assert_eq!(fs::metadata(&dest)?.mode() & 0o7777, 0o755);
+    Ok(())
+}
+
+/// A stand-in service that answers the readiness check and then only waits.
+async fn idle(rig: &Rig, ready: bool) -> Result<()> {
+    let (c, mut ch) = rig.dial().await?;
+    assert!(matches!(ch.receive().await?, Frame::Check));
+    ch.send(&Frame::Ready(ready)).await?;
+    c.closed().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_partial_download_is_not_read_before_the_session_is_ready() -> Result<()> {
+    let rig = Rig::new().await?;
+    let dest = rig.local("file");
+    fs::write(rig.local.join("file.kleya-part"), noise(CHUNK))?;
+    let action = plan(":file", &dest, false, true)?;
+    let Action::Download(download) = &action else {
+        return Err(protocol());
+    };
+    // A second handle shares the position that any read would have moved.
+    let mut probe = download.file.as_ref().ok_or_else(protocol)?.try_clone()?;
+    assert_eq!(probe.stream_position()?, 0);
+    // A box that is not ready ends the invocation before any request.
+    let (status, peer) = timeout(Duration::from_secs(30), async {
+        tokio::join!(rig.run(vec![action]), idle(&rig, false))
+    })
+    .await
+    .map_err(channel_error)?;
+    peer?;
+    assert!(matches!(status, Err(Error::CloudInitFailed { .. })));
+    assert_eq!(probe.stream_position()?, 0);
+    assert_eq!(names(&rig.local), ["file.kleya-part"]);
+    Ok(())
+}
+
+#[tokio::test]
+async fn cancelling_while_a_partial_download_is_hashed_ends_at_once() -> Result<()> {
+    let rig = Rig::new().await?;
+    let dest = rig.local("file");
+    let part = rig.local.join("file.kleya-part");
+    // Far more than can be hashed in the time allowed below. It holds no blocks.
+    let size = 1 << 38;
+    File::create(&part)?.set_len(size)?;
+    let action = plan(":file", &dest, false, true)?;
+    let cancel = CancellationToken::new();
+    let interrupt = async {
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        cancel.cancel();
+    };
+    let began = std::time::Instant::now();
+    let (status, peer, ()) = timeout(Duration::from_secs(30), async {
+        tokio::join!(
+            rig.run_until(vec![action], &cancel),
+            idle(&rig, true),
+            interrupt
+        )
+    })
+    .await
+    .map_err(channel_error)?;
+    peer?;
+    assert!(matches!(status, Err(Error::Cancelled { .. })));
+    assert!(began.elapsed() < Duration::from_secs(10));
+    // The bytes are intact and the next attempt may take them.
+    assert_eq!(fs::metadata(&part)?.len(), size);
+    assert!(plan(":file", &dest, false, true).is_ok());
     Ok(())
 }

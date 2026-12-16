@@ -16,6 +16,10 @@ use std::{
     io::{self, ErrorKind, Read, Seek, SeekFrom, Write},
     os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt},
     path::{Path, PathBuf},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc,
+    },
 };
 use tempfile::TempPath;
 use tokio::{
@@ -57,10 +61,12 @@ fn joined<T>(task: std::result::Result<Result<T>, tokio::task::JoinError>) -> Re
 /// Blocking work on a destination file that has ended by the time the copy
 /// returns, even a copy dropped on cancellation or a lost heartbeat. Left to
 /// finish on its own, it would still be writing the file, and holding the
-/// lock of a partial download, after the copy had reported back.
+/// lock of a partial download, after the copy had reported back. Work that
+/// may take long watches `stop`, which is set when the copy is dropped.
 struct Worker<T> {
     task: tokio::task::JoinHandle<()>,
     done: std::sync::mpsc::Receiver<T>,
+    stop: Arc<AtomicBool>,
 }
 
 /// Work that never ran lets go of its files before it reports that it ended.
@@ -70,14 +76,16 @@ struct Job<F, T> {
 }
 
 impl<T: Send + 'static> Worker<T> {
-    fn start(work: impl FnOnce() -> T + Send + 'static) -> Self {
+    fn start(work: impl FnOnce(&AtomicBool) -> T + Send + 'static) -> Self {
         let (tx, done) = std::sync::mpsc::sync_channel(1);
         let job = Job { work, done: tx };
+        let stop = Arc::new(AtomicBool::new(false));
+        let flag = stop.clone();
         let task = tokio::task::spawn_blocking(move || {
             let Job { work, done } = job;
-            let _ = done.send(work());
+            let _ = done.send(work(&flag));
         });
-        Self { task, done }
+        Self { task, done, stop }
     }
 
     async fn join(mut self) -> Result<T> {
@@ -88,16 +96,21 @@ impl<T: Send + 'static> Worker<T> {
 
 impl<T> Drop for Worker<T> {
     fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
         // The result is dropped here, which closes any file it carries.
         let _ = self.done.recv();
     }
 }
 
-/// Hash `source` to its end and return the number of bytes read.
-fn absorb(mut source: impl Read, hash: &mut Hasher) -> io::Result<u64> {
+/// Hash `source` to its end and return the number of bytes read. A large
+/// file takes seconds, so the work gives up between pieces once `stop` is set.
+fn absorb(mut source: impl Read, hash: &mut Hasher, stop: &AtomicBool) -> io::Result<u64> {
     let mut chunk = vec![0; CHUNK];
     let mut size = 0;
     loop {
+        if stop.load(Ordering::Relaxed) {
+            return Err(io::Error::other("hashing cancelled"));
+        }
         match source.read(&mut chunk) {
             Ok(0) => return Ok(size),
             Ok(n) => {
@@ -164,7 +177,7 @@ pub async fn receive(
     mut size: u64,
 ) -> Result<(File, Sum)> {
     let (tx, mut rx) = mpsc::channel::<Vec<u8>>(QUEUE);
-    let writer = Worker::start(move || {
+    let writer = Worker::start(move |_| {
         while let Some(chunk) = rx.blocking_recv() {
             file.write_all(&chunk)?;
             hash.update(&chunk);
@@ -417,11 +430,37 @@ fn report(sum: &Sum) {
 pub struct Download {
     remote: String,
     landing: Landing,
-    file: File,
+    file: Option<File>,
+    /// A partial download whose bytes are still to be hashed.
+    unread: bool,
     held: Option<(Hash, Sum)>,
 }
 
 impl Download {
+    /// Hash what an interrupted download left behind. This is for the moment
+    /// the session is admitted and ready, not before: gigabytes take seconds
+    /// to read, and a refused session should cost none of them. The work
+    /// leaves the runtime free, and dropping this future ends it within one
+    /// piece with the file closed.
+    pub(super) async fn prepare(&mut self) -> Result<()> {
+        if !std::mem::take(&mut self.unread) {
+            return Ok(());
+        }
+        let mut file = self.file.take().ok_or_else(protocol)?;
+        let hashed = Worker::start(move |stop| {
+            let mut hash = fresh();
+            let size = absorb(&mut file, &mut hash, stop)?;
+            Ok::<_, Error>((file, hash, size))
+        });
+        let (file, hash, size) = hashed.join().await??;
+        self.file = Some(file);
+        self.held = (size > 0).then(|| {
+            let held = sum(size, &hash);
+            (hash, held)
+        });
+        Ok(())
+    }
+
     pub(super) fn request(&self) -> Request {
         Request::Fetch {
             path: self.remote.clone(),
@@ -440,6 +479,7 @@ impl Download {
             held,
             ..
         } = self;
+        let file = file.ok_or_else(protocol)?;
         let Frame::File { mode, offset, .. } = accepted(ch.receive().await)? else {
             return Err(protocol());
         };
@@ -466,7 +506,7 @@ impl Download {
         ) {
             return Err(protocol());
         }
-        Worker::start(move || landing.commit(&file, mode))
+        Worker::start(move |_| landing.commit(&file, mode))
             .join()
             .await??;
         report(&got);
@@ -517,7 +557,9 @@ impl Upload {
 }
 
 /// Check the local side of a copy before any connection is made. A leading
-/// colon marks the one path that is on the box.
+/// colon marks the one path that is on the box. Nothing here reads file
+/// contents: it stats paths, opens the source or stages the destination, and
+/// that is all an unadmitted invocation costs.
 pub fn plan(source: &str, dest: &str, force: bool, resume: bool) -> Result<Action> {
     match (source.strip_prefix(':'), dest.strip_prefix(':')) {
         (Some(remote), None) => {
@@ -526,18 +568,16 @@ pub fn plan(source: &str, dest: &str, force: bool, resume: bool) -> Result<Actio
                 .file_name()
                 .and_then(|name| name.to_str())
                 .ok_or_else(|| invalid("expected a file path on the box after the colon"))?;
-            let (landing, mut file) = Landing::open(Path::new(dest), name, force, resume)?;
-            let mut held = None;
-            if resume {
-                let mut hash = fresh();
-                let size = absorb(&mut file, &mut hash)?;
-                held = (size > 0).then(|| (hash.clone(), sum(size, &hash)));
-            }
+            // The partial file is opened, checked and locked here, which is
+            // cheap and refuses a second copy before any network work. Its
+            // bytes are read later, by `Download::prepare`.
+            let (landing, file) = Landing::open(Path::new(dest), name, force, resume)?;
             Ok(Action::Download(Box::new(Download {
                 remote: remote.into(),
                 landing,
-                file,
-                held,
+                file: Some(file),
+                unread: resume,
+                held: None,
             })))
         }
         (None, Some(_)) if resume => Err(invalid("--resume applies only to a copy from the box")),
@@ -575,12 +615,12 @@ struct Source {
 
 impl Source {
     /// Skip what a previous attempt delivered only if those bytes still match.
-    fn open(path: &Path, resume: Option<&Sum>) -> Result<Self> {
+    fn open(path: &Path, resume: Option<&Sum>, stop: &AtomicBool) -> Result<Self> {
         let (mut file, size, mode) = regular(path)?;
         let mut hash = fresh();
         let mut offset = 0;
         if let Some(held) = resume.filter(|held| held.size <= size) {
-            let read = absorb((&file).take(held.size), &mut hash)?;
+            let read = absorb((&file).take(held.size), &mut hash, stop)?;
             if sum(read, &hash) == *held {
                 offset = held.size;
             } else {
@@ -605,8 +645,9 @@ pub(super) async fn fetch(
     path: PathBuf,
     resume: Option<Sum>,
 ) -> Result<Frame> {
-    let open = move || Source::open(&path, resume.as_ref());
-    let source = joined(tokio::task::spawn_blocking(open).await)?;
+    // A session that ends while the prefix is hashed stops the hashing.
+    let open = Worker::start(move |stop| Source::open(&path, resume.as_ref(), stop));
+    let source = open.join().await??;
     ch.send(&Frame::File {
         size: source.size,
         mode: source.mode,
@@ -657,7 +698,7 @@ pub(super) async fn store(
     if got != sent {
         return Err(failure(MISMATCH));
     }
-    Worker::start(move || landing.commit(&file, mode))
+    Worker::start(move |_| landing.commit(&file, mode))
         .join()
         .await??;
     Ok(Frame::Finished(0))
