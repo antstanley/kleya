@@ -312,7 +312,7 @@ impl<'a> Operator<'a> {
                 result = controller::run(&endpoint, &mut admission, actions, until, self.cancel) => result,
                 result = self.watch_shutdown(&id) => result,
             };
-            endpoint.close().await;
+            wire::close(&endpoint).await;
             return result;
         }
         tokio::select! {

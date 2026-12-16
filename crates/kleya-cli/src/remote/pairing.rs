@@ -2,6 +2,7 @@
 //! until both sides have committed the endpoint pair.
 use super::{
     digest, failure,
+    revision::{self, Verdict},
     trust::{self, Binding, State},
     wire::{protocol, Control, Frame},
 };
@@ -65,6 +66,9 @@ pub struct Admission<'a> {
 }
 
 impl Admission<'_> {
+    /// A dial from anyone but the service this record waits for is passed
+    /// over, and so is whatever revision it announces. See
+    /// [`revision::verdict`] for who may end the command.
     pub async fn accept(&mut self, c: &Connection) -> Result<Option<Control>> {
         let b = &mut *self.record;
         let peer = c.remote_id();
@@ -74,20 +78,37 @@ impl Admission<'_> {
         if b.service.is_some_and(|id| id != peer) {
             return Ok(None);
         }
+        // The transport authenticated the dialer as the paired service.
+        let known = b.service == Some(peer);
         let hello = async {
             let mut channel = Control::accept(c).await?;
-            let Frame::Hello { instance, nonce } = channel.receive().await? else {
-                return Err(protocol());
-            };
-            Ok((channel, instance, nonce))
+            let theirs = revision::receive(&mut channel.rx).await?;
+            revision::send(&mut channel.tx, revision::LOCAL).await?;
+            let greeting = channel.receive().await;
+            Ok::<_, kleya_core::Error>((channel, theirs, greeting))
         };
-        let Ok(Ok((mut channel, instance, nonce))) =
+        let Ok(Ok((mut channel, theirs, greeting))) =
             tokio::time::timeout(Duration::from_secs(10), hello).await
         else {
             return Ok(None);
         };
-        if b.instance != instance || b.nonce != nonce {
-            return Ok(None);
+        let matched = matches!(&greeting, Ok(Frame::Hello { instance, nonce, .. })
+            if *instance == b.instance && *nonce == b.nonce);
+        let allow = revision::allowed();
+        let local = revision::LOCAL;
+        let theirs = theirs.as_deref();
+        match revision::verdict(theirs, local, known, matched, allow) {
+            Verdict::Proceed => (),
+            Verdict::Allowed => {
+                revision::warn(&b.instance, theirs.unwrap_or(revision::UNKNOWN), local);
+            }
+            Verdict::Ignore => return Ok(None),
+            Verdict::Refuse => {
+                // The service logs why its sessions end.
+                c.close(revision::REFUSED.into(), local.as_bytes());
+                let theirs = theirs.unwrap_or(revision::UNKNOWN);
+                return Err(revision::mismatch(&b.instance, theirs, local, allow));
+            }
         }
         self.verify(peer, &mut channel).await?;
         Ok(Some(channel))
@@ -160,6 +181,47 @@ async fn respond(
     channel.send(&Frame::Proof(proof)).await
 }
 
+/// Announce this build's revision and greet, as a service does first on its
+/// control stream. Both leave together, so the announcement costs no round
+/// trip.
+pub async fn greet<W: tokio::io::AsyncWrite + Unpin, R: tokio::io::AsyncRead + Unpin>(
+    channel: &mut Control<W, R>,
+    b: &Binding,
+    boot: &str,
+    announced: &str,
+) -> Result<()> {
+    revision::send(&mut channel.tx, announced).await?;
+    channel
+        .send(&Frame::Hello {
+            instance: b.instance.clone(),
+            nonce: b.nonce.clone(),
+            boot: boot.to_owned(),
+        })
+        .await
+}
+
+/// The revision of a controller that closed this connection because it is
+/// built from another one.
+pub(super) fn refused(c: &Connection) -> Option<String> {
+    use iroh::endpoint::ConnectionError;
+    let Some(ConnectionError::ApplicationClosed(close)) = c.close_reason() else {
+        return None;
+    };
+    if close.error_code != revision::REFUSED.into() {
+        return None;
+    }
+    Some(String::from_utf8_lossy(&close.reason).into_owned())
+}
+
+fn differs(theirs: &str) {
+    tracing::warn!(
+        "the controller is built from revision {theirs} and this service from revision {}: \
+         it refuses this service unless its operator allows the mismatch, until the service \
+         on this box or the controller is updated",
+        revision::LOCAL
+    );
+}
+
 /// A committed controller can repeat commit after losing an acknowledgement.
 pub async fn service(
     c: &Connection,
@@ -168,6 +230,25 @@ pub async fn service(
     path: &Path,
     provider: Option<&dyn EnrollmentProvider>,
 ) -> Result<Control> {
+    let mut said = false;
+    let result = paired(c, local, b, path, provider, &mut said).await;
+    if result.is_err() && !said {
+        // The controller cannot be made to work, but this log can say why.
+        if let Some(theirs) = refused(c) {
+            differs(&theirs);
+        }
+    }
+    result
+}
+
+async fn paired(
+    c: &Connection,
+    local: EndpointId,
+    b: &mut Binding,
+    path: &Path,
+    provider: Option<&dyn EnrollmentProvider>,
+    said: &mut bool,
+) -> Result<Control> {
     if b.controller != c.remote_id()
         || b.state == State::Revoked
         || b.service.is_some_and(|id| id != local)
@@ -175,12 +256,17 @@ pub async fn service(
         return Err(rejected());
     }
     let mut channel = Control::open(c).await?;
-    channel
-        .send(&Frame::Hello {
-            instance: b.instance.clone(),
-            nonce: b.nonce.clone(),
-        })
-        .await?;
+    greet(&mut channel, b, super::daemon::boot()?, revision::LOCAL).await?;
+    // The controller announces itself before its first frame. It is the one
+    // that refuses, or goes on if its operator said so.
+    match revision::receive(&mut channel.rx).await? {
+        Some(theirs) if theirs == revision::LOCAL => (),
+        Some(theirs) => {
+            differs(&theirs);
+            *said = true;
+        }
+        None => return Err(protocol()),
+    }
     let mut frame = channel.receive().await?;
     if let Frame::Challenge {
         envelope,

@@ -6,6 +6,7 @@ use iroh::{
 use kleya_cli::remote::{
     controller::{self, Action},
     pairing::{self, Admission},
+    revision,
     storage::JobInput,
     trust::{Binding, State},
     wire::{self, channel_error, protocol, Control, Frame, Request},
@@ -64,10 +65,7 @@ impl Fixture {
                 address = address.with_ip_addr(([127, 0, 0, 1], addr.port()).into());
             }
         }
-        self.service
-            .connect(address, wire::ALPN)
-            .await
-            .map_err(channel_error)
+        wire::dial(&self.service, address).await
     }
 
     async fn dial(&self) -> Result<(Connection, Control)> {
@@ -165,6 +163,226 @@ async fn sends_machine_before_snapshot_and_waits_for_drain() -> Result<()> {
     .await
     .map_err(channel_error)??;
     assert_eq!(status, 0);
+    Ok(())
+}
+
+/// The first start leaves with the readiness check. A ready box then starts
+/// work one round trip after the session is in hand.
+#[tokio::test]
+async fn the_first_start_travels_ahead_of_the_readiness_reply() -> Result<()> {
+    for ready in [true, false] {
+        let f = Fixture::new().await?;
+        let machine = br#"{"version":1}"#;
+        let cancel = CancellationToken::new();
+        let client = f.run(
+            vec![Action::Configure(machine.to_vec())],
+            deadline(),
+            &cancel,
+        );
+        let peer = async {
+            let (c, mut ch) = f.dial().await?;
+            assert!(matches!(ch.receive().await?, Frame::Check));
+            // The check is still unanswered, and the start is already here.
+            let Frame::Start {
+                request: Request::Configure(payload),
+                ..
+            } = ch.receive().await?
+            else {
+                return Err(protocol());
+            };
+            ch.send(&Frame::Ready(ready)).await?;
+            if !ready {
+                // Told the box is not ready, the controller sends no payload.
+                assert!(c.accept_uni().await.is_err());
+                return Ok(());
+            }
+            assert_eq!(payload.receive(&c, wire::MACHINE).await?, machine);
+            ch.send(&Frame::Finished(0)).await?;
+            assert!(matches!(ch.receive().await?, Frame::Close));
+            ch.send(&Frame::Closed).await?;
+            Ok::<_, Error>(())
+        };
+        let (result, peer) = timeout(Duration::from_secs(12), async {
+            tokio::join!(client, peer)
+        })
+        .await
+        .map_err(channel_error)?;
+        peer?;
+        if ready {
+            assert_eq!(result?, 0);
+        } else {
+            assert!(matches!(result, Err(Error::CloudInitFailed { .. })));
+        }
+    }
+    Ok(())
+}
+
+/// A program run through pipes is asked to compress its streams.
+#[tokio::test]
+async fn a_piped_program_is_asked_to_compress_its_streams() -> Result<()> {
+    let f = Fixture::new().await?;
+    let cancel = CancellationToken::new();
+    let client = f.run(
+        vec![Action::Exec(vec!["true".into()], false)],
+        deadline(),
+        &cancel,
+    );
+    let peer = async {
+        let (c, mut ch) = f.dial().await?;
+        assert!(matches!(ch.receive().await?, Frame::Check));
+        ch.send(&Frame::Ready(true)).await?;
+        let Frame::Start {
+            request: Request::Run {
+                zstd, pty: None, ..
+            },
+            ..
+        } = ch.receive().await?
+        else {
+            return Err(protocol());
+        };
+        assert!(zstd);
+        c.close(1u32.into(), b"seen enough");
+        Ok::<_, Error>(())
+    };
+    let (result, peer) = timeout(Duration::from_secs(12), async {
+        tokio::join!(client, peer)
+    })
+    .await
+    .map_err(channel_error)?;
+    peer?;
+    assert!(matches!(result, Err(Error::Io(_))));
+    Ok(())
+}
+
+/// A build that is not this one.
+const OTHER: &str = "0123456789ab-dirty";
+
+async fn dial_from(from: &Endpoint, f: &Fixture) -> Result<Connection> {
+    let mut address = EndpointAddr::new(f.controller.id());
+    for addr in f.controller.bound_sockets() {
+        if addr.is_ipv4() {
+            address = address.with_ip_addr(([127, 0, 0, 1], addr.port()).into());
+        }
+    }
+    wire::dial(from, address).await
+}
+
+/// The paired service dials built from another revision, with a greeting
+/// frame this build cannot read. The command ends at once, long before its
+/// readiness deadline, and names both builds. The service is told too.
+#[tokio::test]
+async fn a_service_of_another_revision_ends_the_command_and_names_both() -> Result<()> {
+    let f = Fixture::new().await?;
+    let cancel = CancellationToken::new();
+    let far = Instant::now() + Duration::from_mins(15);
+    let began = Instant::now();
+    let client = f.run(vec![Action::Exec(vec!["true".into()], false)], far, &cancel);
+    let peer = async {
+        let c = f.connect().await?;
+        let mut ch = Control::open(&c).await?;
+        revision::send(&mut ch.tx, OTHER).await?;
+        // A frame of a later frame set, which this build cannot read.
+        let later = b"\0\0\0\x10{\"Greeting\":{}}}";
+        tokio::io::AsyncWriteExt::write_all(&mut ch.tx, later).await?;
+        let reason = c.closed().await;
+        Ok::<_, Error>(reason)
+    };
+    let (result, reason) = timeout(Duration::from_secs(12), async {
+        tokio::join!(client, peer)
+    })
+    .await
+    .map_err(channel_error)?;
+    assert!(began.elapsed() < Duration::from_secs(5));
+    let Err(Error::Io(e)) = result else {
+        return Err(protocol());
+    };
+    let text = e.to_string();
+    for part in [OTHER, revision::LOCAL, "i-01234567", "update the service"] {
+        assert!(text.contains(part), "{text}");
+    }
+    let iroh::endpoint::ConnectionError::ApplicationClosed(close) = reason? else {
+        return Err(protocol());
+    };
+    assert_eq!(close.error_code, revision::REFUSED.into());
+    assert_eq!(&close.reason[..], revision::LOCAL.as_bytes());
+    Ok(())
+}
+
+/// Anyone can dial and announce anything. A dialer that is not the paired
+/// service does not end the command, even with that service's greeting, and
+/// the service that then dials is served as before.
+#[tokio::test]
+async fn another_dialer_of_another_revision_does_not_end_the_command() -> Result<()> {
+    let f = Fixture::new().await?;
+    let cancel = CancellationToken::new();
+    let client = f.run(Vec::new(), deadline(), &cancel);
+    let other = Endpoint::bind(presets::Minimal)
+        .await
+        .map_err(channel_error)?;
+    let peer = async {
+        let c = dial_from(&other, &f).await?;
+        let mut ch = Control::open(&c).await?;
+        pairing::greet(&mut ch, &f.binding, &"3".repeat(64), OTHER).await?;
+        // Passed over: nothing is answered on it, least of all a refusal.
+        let early = timeout(Duration::from_millis(500), revision::receive(&mut ch.rx)).await;
+        assert!(!matches!(early, Ok(Ok(Some(_)))));
+        let (_c, mut ch) = f.dial().await?;
+        assert!(matches!(ch.receive().await?, Frame::Check));
+        ch.send(&Frame::Ready(true)).await?;
+        assert!(matches!(ch.receive().await?, Frame::Close));
+        ch.send(&Frame::Closed).await?;
+        Ok::<_, Error>(())
+    };
+    let (result, peer) = timeout(Duration::from_secs(12), async {
+        tokio::join!(client, peer)
+    })
+    .await
+    .map_err(channel_error)?;
+    peer?;
+    assert_eq!(result?, 0);
+    Ok(())
+}
+
+/// A record that is not paired yet knows its service only by the instance
+/// and launch nonce in the greeting. A dial without them is passed over
+/// whatever it announces. One with them ends the enrollment by name, as a
+/// wrong fingerprint from such a dial already does.
+#[tokio::test]
+async fn an_unpaired_record_goes_by_the_greeting() -> Result<()> {
+    for matched in [false, true] {
+        let f = Fixture::new().await?;
+        let mut pending = f.binding.clone();
+        pending.state = State::Pending;
+        pending.service = None;
+        let mut admission = Admission {
+            record: &mut pending,
+            path: &f.path,
+            fingerprint: None,
+            provider: None,
+        };
+        let (peer, server) = tokio::try_join!(f.connect(), async {
+            f.controller
+                .accept()
+                .await
+                .ok_or_else(protocol)?
+                .await
+                .map_err(channel_error)
+        })?;
+        let mut greeting = f.binding.clone();
+        if !matched {
+            greeting.nonce = "c".repeat(64);
+        }
+        let mut ch = Control::open(&peer).await?;
+        pairing::greet(&mut ch, &greeting, &"0".repeat(64), OTHER).await?;
+        let admitted = timeout(Duration::from_secs(12), admission.accept(&server))
+            .await
+            .map_err(channel_error)?;
+        if matched {
+            assert!(matches!(admitted, Err(Error::Io(e)) if e.to_string().contains(OTHER)));
+        } else {
+            assert!(matches!(admitted, Ok(None)));
+        }
+    }
     Ok(())
 }
 
@@ -266,14 +484,13 @@ async fn silent_peer_expires_one_minute_after_issuance() -> Result<()> {
             .map_err(channel_error)
     })?;
     let mut ch = Control::open(&peer).await?;
-    ch.send(&Frame::Hello {
-        instance: f.binding.instance.clone(),
-        nonce: f.binding.nonce.clone(),
-    })
-    .await?;
+    pairing::greet(&mut ch, &f.binding, &"0".repeat(64), revision::LOCAL).await?;
     let started = Instant::now();
     let (admitted, challenge) = timeout(Duration::from_secs(70), async {
-        tokio::join!(admission.accept(&server), ch.receive())
+        tokio::join!(admission.accept(&server), async {
+            revision::receive(&mut ch.rx).await?;
+            ch.receive().await
+        })
     })
     .await
     .map_err(channel_error)?;
