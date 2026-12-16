@@ -645,6 +645,28 @@ mod tests {
         assert!(!Action::Revoke.zstd());
     }
     #[test]
+    fn a_copy_asks_for_the_compression_its_stream_uses_in_both_directions() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let (source, dest) = (dir.path().join("source"), dir.path().join("dest"));
+        std::fs::write(&source, b"data")?;
+        let (source, dest) = (source.to_str(), dest.to_str());
+        let (source, dest) = (source.ok_or_else(protocol)?, dest.ok_or_else(protocol)?);
+        let opted_out = std::env::var_os("KLEYA_NO_COMPRESSION").is_some_and(|v| v == "1");
+        for action in [
+            copy::plan(":file", dest, false, false)?,
+            copy::plan(source, ":", false, false)?,
+        ] {
+            // The stream is packed by this answer, and the box by the request.
+            assert_eq!(action.zstd(), !opted_out);
+            let (Request::Fetch { zstd, .. } | Request::Store { zstd, .. }) = action.request()?
+            else {
+                return Err(protocol());
+            };
+            assert_eq!(zstd, action.zstd());
+        }
+        Ok(())
+    }
+    #[test]
     fn labels_every_line_across_split_reads() -> io::Result<()> {
         let mut label = Label::new(3, "stdout", Vec::new());
         label.write_all(b"one\ntwo\npar")?;
