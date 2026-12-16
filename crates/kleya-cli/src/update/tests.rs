@@ -108,6 +108,28 @@ async fn a_newer_release_replaces_the_executable_and_keeps_its_mode() -> Result<
     Ok(())
 }
 
+/// The directory a download is unpacked in may forbid running anything, as
+/// a `noexec` temporary directory does. The new executable is tried beside
+/// the one it replaces, where executables do run. This one answers only
+/// when it is run from there.
+#[tokio::test]
+async fn the_new_executable_is_tried_where_it_is_installed() -> Result<()> {
+    let server = Server::start().await?;
+    let dir = tempfile::tempdir()?;
+    let exe = installed(dir.path())?;
+    let only_beside = format!(
+        "#!/bin/sh\ncase \"$0\" in\n'{}'/*) echo kleya {NEWER} ;;\n*) exit 1 ;;\nesac\n",
+        dir.path().display()
+    );
+    server.publish(&format!("v{NEWER}"), &only_beside)?;
+    let source = server.source()?;
+    let to = perform(&options(true), &source, TARGET, Some(&exe)).await?;
+    assert_eq!(to, Some(release::version(NEWER)?));
+    assert_eq!(fs::read_to_string(&exe)?, only_beside);
+    assert_eq!(fs::read_dir(dir.path())?.count(), 1);
+    Ok(())
+}
+
 #[tokio::test]
 async fn a_check_and_an_unconfirmed_update_download_and_change_nothing() -> Result<()> {
     let server = Server::start().await?;

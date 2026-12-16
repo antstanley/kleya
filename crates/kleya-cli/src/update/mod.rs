@@ -84,14 +84,19 @@ async fn find(source: &Source, o: &Options, current: &Version) -> Result<Option<
     Ok(release::newest(&all, current, o.pre).cloned())
 }
 
-/// Download, verify, unpack and try the release's executable, then put it
-/// in the place of `exe`.
+/// Download, verify and unpack the release's executable, try it beside
+/// `exe`, and put it in the place of `exe`.
 pub async fn install(source: &Source, found: &Release, target: &str, exe: &Path) -> Result<()> {
+    let interrupted = |_| failed("the update was interrupted");
     let work = tempfile::tempdir()?;
     let packed = source.download(found, target, work.path()).await?;
     let new = archive::extract(&packed, target, work.path()).await?;
+    let beside = exe.to_owned();
+    let staged = tokio::task::spawn_blocking(move || install::copy(&beside, &new))
+        .await
+        .map_err(interrupted)??;
     let wanted = format!("kleya {}", found.version);
-    let said = archive::says(&new, &["--version"]).await?;
+    let said = archive::says(&staged, &["--version"]).await?;
     if said != wanted {
         return Err(failed(format!(
             "the executable in release {} calls itself \"{said}\", not \"{wanted}\". \
@@ -100,9 +105,9 @@ pub async fn install(source: &Source, found: &Release, target: &str, exe: &Path)
         )));
     }
     let exe = exe.to_owned();
-    tokio::task::spawn_blocking(move || install::replace(&exe, &new))
+    tokio::task::spawn_blocking(move || install::promote(staged, &exe))
         .await
-        .map_err(|_| failed("the update was interrupted"))?
+        .map_err(interrupted)?
 }
 
 /// A daemon started by the replaced executable still runs it. It is asked
