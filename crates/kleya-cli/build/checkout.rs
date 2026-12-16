@@ -30,7 +30,11 @@ fn git(root: &Path, args: &[&str]) -> Option<String> {
     ] {
         command.env_remove(name);
     }
-    let out = command.arg("-C").arg(root).args(args).output().ok()?;
+    // Only reading: `git status` otherwise rewrites the index it has just
+    // refreshed, which is one of the watched files, and the next build
+    // would run this again for nothing.
+    command.arg("--no-optional-locks").arg("-C").arg(root);
+    let out = command.args(args).output().ok()?;
     if !out.status.success() {
         return None;
     }
