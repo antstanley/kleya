@@ -224,8 +224,10 @@ async fn second_session(c: &Connection, ch: &mut Control, first: Option<String>)
 /// A parked service stops answering while a download's frames are on their
 /// way to it. The download is served by the session the service dials next,
 /// once. A resumed one has not been requested yet, since its partial file is
-/// read only for a session that answered.
-async fn download_meets_a_silent_session(resumed: bool) -> Result<()> {
+/// read only for a session that answered. Neither is in doubt when the next
+/// dial is from a service that has `restarted`: a download changed nothing on
+/// the box, whichever run of the service was offered it.
+async fn download_meets_a_silent_session(resumed: bool, restarted: bool) -> Result<()> {
     let home = tempfile::tempdir_in("/tmp")?;
     let root = home.path().join("local");
     storage::private_dir(&root)?;
@@ -257,7 +259,8 @@ async fn download_meets_a_silent_session(resumed: bool) -> Result<()> {
         }
         first.closed().await;
         let second = wire::dial(&service, address.clone()).await?;
-        let mut ch = paired(&second, &greeting, "1").await?;
+        let boot = if restarted { "2" } else { "1" };
+        let mut ch = paired(&second, &greeting, boot).await?;
         second_session(&second, &mut ch, offered).await
     };
     let local = async {
@@ -293,10 +296,63 @@ async fn download_meets_a_silent_session(resumed: bool) -> Result<()> {
 
 #[tokio::test]
 async fn a_download_offered_to_a_silent_session_is_served_by_the_next() -> Result<()> {
-    Box::pin(download_meets_a_silent_session(false)).await
+    Box::pin(download_meets_a_silent_session(false, false)).await
 }
 
 #[tokio::test]
 async fn a_resumed_download_waits_for_a_session_that_answers() -> Result<()> {
-    Box::pin(download_meets_a_silent_session(true)).await
+    Box::pin(download_meets_a_silent_session(true, false)).await
+}
+
+#[tokio::test]
+async fn a_download_offered_to_a_silent_session_is_served_after_a_restart() -> Result<()> {
+    Box::pin(download_meets_a_silent_session(false, true)).await
+}
+
+#[tokio::test]
+async fn a_resumed_download_never_offered_is_served_after_a_restart() -> Result<()> {
+    Box::pin(download_meets_a_silent_session(true, true)).await
+}
+
+/// An upload is a start like any other. One offered to a session that went
+/// silent is not repeated to a service that has restarted since.
+#[tokio::test]
+async fn an_upload_offered_to_a_silent_session_is_not_repeated_after_a_restart() -> Result<()> {
+    let home = tempfile::tempdir_in("/tmp")?;
+    let (listener, service, address) = endpoints().await?;
+    let (root, mut record, path) = recorded(home.path(), &listener)?;
+    let greeting = record.clone();
+    let source = home.path().join("file");
+    fs::write(&source, b"data")?;
+    let peer = async {
+        let first = wire::dial(&service, address.clone()).await?;
+        let mut ch = paired(&first, &greeting, "1").await?;
+        assert!(matches!(ch.receive().await?, Frame::Park));
+        ch.send(&Frame::Parked).await?;
+        assert!(matches!(ch.receive().await?, Frame::Park));
+        assert!(matches!(ch.receive().await?, Frame::Check));
+        let offered = ch.receive().await?;
+        assert!(matches!(
+            offered,
+            Frame::Start {
+                request: Request::Store { .. },
+                ..
+            }
+        ));
+        first.closed().await;
+        let second = wire::dial(&service, address.clone()).await?;
+        let mut ch = paired(&second, &greeting, "2").await?;
+        assert!(ch.receive().await.is_err());
+        Ok::<_, kleya_core::Error>(())
+    };
+    let local = async {
+        let action = plan(source.to_str().ok_or_else(protocol)?, ":file", false, false)?;
+        let result = invocations(&root, &mut record, &path, service.id(), vec![action]).await;
+        assert!(
+            matches!(result, Err(kleya_core::Error::Io(e)) if e.to_string().contains("restarted"))
+        );
+        Ok::<_, kleya_core::Error>(())
+    };
+    let work = async { tokio::try_join!(peer, local).map(|_| ()) };
+    Box::pin(beside_the_daemon(&root, &listener, work)).await
 }

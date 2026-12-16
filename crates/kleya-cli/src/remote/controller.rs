@@ -565,7 +565,7 @@ pub async fn run(
 /// and this end sends none on a session it has not heard from, so such an
 /// operation is still accepted there. A download sends no stream and
 /// changes nothing on the box, so the service never counts it as begun and
-/// serves it again.
+/// serves it again, and so does a service that has restarted since.
 async fn attempts(
     root: &std::path::Path,
     a: &mut Admission<'_>,
@@ -580,8 +580,11 @@ async fn attempts(
         let lease = timeout_at(deadline, super::broker::acquire(root, a, work))
             .await
             .map_err(|_| expired(work))??;
-        // The silent session was offered a start only if an operation waits.
-        let offered = actions.iter().any(|op| !matches!(op, Action::Enroll));
+        // The silent session was offered the first operation that waits, if
+        // any. A download is not in doubt whichever service was offered it:
+        // it changed nothing there, and a resumed one was not sent at all.
+        let first_up = actions.iter().find(|op| !matches!(op, Action::Enroll));
+        let offered = first_up.is_some_and(|op| !matches!(op, Action::Download(_)));
         if offered && stale.is_some_and(|boot| boot != lease.boot) {
             eprintln!(
                 "outcome unknown for operation {first} on {}",
