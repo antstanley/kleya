@@ -23,7 +23,7 @@ use std::{
 };
 use tempfile::TempPath;
 use tokio::{
-    io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader},
+    io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader},
     net::UnixStream,
     sync::mpsc,
 };
@@ -281,6 +281,8 @@ impl Landing {
                 .map_err(unwritable)?
                 .into_parts()
         };
+        #[cfg(test)]
+        let file = tests::staged(file, &stage)?;
         let stage = Some(stage);
         let lock = if resume { file.try_clone().ok() } else { None };
         let landing = Self {
@@ -422,6 +424,19 @@ fn answer(frame: Frame) -> Result<Frame> {
     }
 }
 
+/// What the box said in place of taking the rest of an upload.
+fn refusal(reply: Result<Frame>) -> Error {
+    match reply.map_err(channel_error).and_then(answer) {
+        Err(reason) => reason,
+        Ok(_) => protocol(),
+    }
+}
+
+/// Whether sending ended because the stream no longer takes bytes.
+fn cut(error: &Error) -> bool {
+    matches!(error, Error::Io(e) if e.kind() == ErrorKind::ConnectionAborted)
+}
+
 fn report(sum: &Sum) {
     println!("copied {} bytes blake3={}", sum.size, sum.blake3);
 }
@@ -542,11 +557,31 @@ impl Upload {
             return Err(protocol());
         }
         let mut stream = stream.await?;
-        let sent = send(self.file, fresh(), 0, &mut stream).await?;
-        stream.shutdown().await.map_err(channel_error)?;
-        ch.send(&Frame::Sent(sent.clone())).await?;
+        // One read of the control stream spans the transfer. The box may
+        // refuse the rest at any moment, and a read dropped half way through
+        // a frame would lose its reason.
+        let reply = wire::receive(&mut ch.rx);
+        tokio::pin!(reply);
+        let sending = async {
+            let sent = send(self.file, fresh(), 0, &mut stream).await?;
+            stream.shutdown().await.map_err(channel_error)?;
+            Ok::<_, Error>(sent)
+        };
+        let sent = tokio::select! {
+            biased;
+            early = &mut reply => return Err(refusal(early)),
+            sent = sending => sent,
+        };
+        let sent = match sent {
+            Ok(sent) => sent,
+            // The box stopped the stream before its reason arrived. Wait for
+            // the reason, so that it is reported and not the stopped stream.
+            Err(e) if cut(&e) => return Err(refusal(reply.await)),
+            Err(e) => return Err(e),
+        };
+        wire::send(&mut ch.tx, &Frame::Sent(sent.clone())).await?;
         if !matches!(
-            answer(ch.receive().await.map_err(channel_error)?)?,
+            answer(reply.await.map_err(channel_error)?)?,
             Frame::Finished(0)
         ) {
             return Err(protocol());
@@ -684,17 +719,18 @@ pub(super) async fn store(
     })
     .await?;
     let mut stream = wire::reader(c, wire::STORE).await?;
-    let received = receive(&mut stream, file, fresh(), 0).await;
-    if received.is_err() {
-        // Take the rest, so that the reason arrives rather than a reset.
-        tokio::io::copy(&mut stream, &mut tokio::io::sink())
-            .await
-            .map_err(channel_error)?;
-    }
+    let (file, got) = match receive(&mut stream, file, fresh(), 0).await {
+        Ok(received) => received,
+        Err(e) => {
+            // Refuse the rest at once. The controller stops sending and
+            // reads the reason on the control stream.
+            let _ = stream.stop(0u32.into());
+            return Err(e);
+        }
+    };
     let Frame::Sent(sent) = ch.receive().await? else {
         return Err(protocol());
     };
-    let (file, got) = received?;
     if got != sent {
         return Err(failure(MISMATCH));
     }
@@ -713,11 +749,41 @@ pub(super) async fn relay_down(rx: RecvStream, mut socket: UnixStream) -> Result
 }
 
 /// Local daemon side of an upload, from the invoking CLI to the box.
+/// When the box stops the stream, the socket is closed without reading on,
+/// which stops the CLI. The session lives on to carry the box's reason.
 pub(super) async fn relay_up(socket: UnixStream, mut tx: SendStream) -> Result<()> {
+    let refused = tx.stopped();
     let mut socket = BufReader::with_capacity(CHUNK, socket);
-    tokio::io::copy_buf(&mut socket, &mut tx).await?;
-    tx.finish().map_err(channel_error)
+    let copy = async {
+        loop {
+            let chunk = socket.fill_buf().await?;
+            if chunk.is_empty() {
+                return Ok::<_, Error>(true);
+            }
+            let taken = chunk.len();
+            if tx.write_all(chunk).await.is_err() {
+                return Ok(false);
+            }
+            socket.consume(taken);
+        }
+    };
+    let whole = tokio::select! {
+        ended = copy => ended?,
+        _ = refused => false,
+    };
+    if whole {
+        tx.finish().map_err(channel_error)?;
+    }
+    Ok(())
 }
 
 #[cfg(test)]
-mod tests;
+impl Upload {
+    /// A handle that shares the source's position, to see how far it was read.
+    pub(in crate::remote) fn probe(&self) -> io::Result<File> {
+        self.file.try_clone()
+    }
+}
+
+#[cfg(test)]
+pub(super) mod tests;

@@ -27,6 +27,23 @@ fn noise(len: usize) -> Vec<u8> {
 
 const NONE: [&str; 0] = [];
 
+static FULL: std::sync::Mutex<Vec<PathBuf>> = std::sync::Mutex::new(Vec::new());
+
+/// Make every file staged in `dir` refuse writes, as a full disk would.
+pub(in crate::remote) fn refuse_writes(dir: &Path) {
+    FULL.lock().unwrap().push(dir.to_owned());
+}
+
+/// Called where a destination is staged. Only a reader is handed on for a
+/// directory that refuses writes.
+pub(super) fn staged(file: File, stage: &Path) -> io::Result<File> {
+    let full = FULL.lock().unwrap();
+    if full.iter().any(|dir| stage.parent() == Some(dir)) {
+        return File::open(stage);
+    }
+    Ok(file)
+}
+
 fn b3(bytes: &[u8]) -> String {
     blake3::hash(bytes).to_hex().to_string()
 }
@@ -844,5 +861,64 @@ async fn cancelling_while_a_partial_download_is_hashed_ends_at_once() -> Result<
     // The bytes are intact and the next attempt may take them.
     assert_eq!(fs::metadata(&part)?.len(), size);
     assert!(plan(":file", &dest, false, true).is_ok());
+    Ok(())
+}
+
+#[tokio::test]
+async fn an_upload_the_box_cannot_store_stops_early() -> Result<()> {
+    let rig = Rig::new().await?;
+    let full = rig.home.join("full");
+    fs::create_dir(&full)?;
+    refuse_writes(&full);
+    // A gigabyte that holds no blocks. Read to its end it would take seconds.
+    let size = 1 << 30;
+    File::create(rig.local.join("big"))?.set_len(size)?;
+    let action = plan(&rig.local("big"), ":full/big", false, false)?;
+    let Action::Upload(upload) = &action else {
+        return Err(protocol());
+    };
+    let mut probe = upload.probe()?;
+    let status = rig.invoke(vec![action]).await;
+    assert!(matches!(status, Err(Error::Io(_))));
+    assert!(message(status).contains("remote copy failed"));
+    // What was sent is at most what was read from the source.
+    assert!(probe.stream_position()? < size / 4);
+    assert_eq!(names(&full), NONE);
+    // The next command has a session of its own and works.
+    fs::write(rig.local.join("small"), b"fits")?;
+    assert_eq!(rig.copy(&rig.local("small"), ":", false, false).await?, 0);
+    assert_eq!(fs::read(rig.home.join("small"))?, b"fits");
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_stopped_upload_reports_the_reason_that_follows() -> Result<()> {
+    let rig = Rig::new().await?;
+    File::create(rig.local.join("big"))?.set_len(64 << 20)?;
+    let action = plan(&rig.local("big"), ":big", false, false)?;
+    let peer = async {
+        let (c, mut ch, _) = rig.asked().await?;
+        ch.send(&Frame::File {
+            size: 0,
+            mode: 0o644,
+            offset: 0,
+        })
+        .await?;
+        let mut stream = wire::reader(&c, wire::STORE).await?;
+        stream.stop(0u32.into()).map_err(channel_error)?;
+        // The stream fails under the sender well before the reason is sent.
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        ch.send(&Frame::Failed("no storage space".into())).await?;
+        c.closed().await;
+        Ok::<_, Error>(())
+    };
+    let (status, peer) = timeout(Duration::from_secs(30), async {
+        tokio::join!(rig.run(vec![action]), peer)
+    })
+    .await
+    .map_err(channel_error)?;
+    peer?;
+    assert!(matches!(status, Err(Error::Io(_))));
+    assert!(message(status).contains("remote copy failed: no storage space"));
     Ok(())
 }

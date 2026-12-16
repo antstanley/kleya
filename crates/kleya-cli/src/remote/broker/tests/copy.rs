@@ -52,6 +52,38 @@ async fn copy(root: &Path, a: &mut Admission<'_>, source: &str, dest: &str) -> R
     .await
 }
 
+/// An upload the box cannot write is stopped through the relay, reports the
+/// box's reason and leaves nothing behind. Its session is not kept.
+async fn stopped_upload(
+    root: &Path,
+    a: &mut Admission<'_>,
+    work: &Path,
+    files: &Path,
+) -> Result<()> {
+    let full = work.join("full");
+    fs::create_dir(&full)?;
+    crate::remote::copy::tests::refuse_writes(&full);
+    let size = 1 << 30;
+    let big = files.join("big");
+    fs::File::create(&big)?.set_len(size)?;
+    let action = plan(
+        big.to_str().ok_or_else(protocol)?,
+        ":full/big",
+        false,
+        false,
+    )?;
+    let Action::Upload(upload) = &action else {
+        return Err(protocol());
+    };
+    let mut probe = upload.probe()?;
+    let status = command(root, a, action).await;
+    assert!(status.is_err_and(|e| e.to_string().contains("remote copy failed")));
+    assert!(std::io::Seek::stream_position(&mut probe)? < size / 4);
+    assert_eq!(fs::read_dir(&full)?.count(), 0);
+    fs::remove_file(&big)?;
+    Ok(())
+}
+
 #[tokio::test]
 async fn copies_keep_the_parked_session() -> Result<()> {
     let home = tempfile::tempdir_in("/tmp")?;
@@ -114,6 +146,10 @@ async fn copies_keep_the_parked_session() -> Result<()> {
         assert_eq!(copy(&root, &mut a, ":down.bin", &down).await?, 0);
         assert_eq!(fs::read(&down)?, data);
         assert_eq!(dials.get(), 2);
+        stopped_upload(&root, &mut a, &work, &files).await?;
+        assert_eq!(copy(&root, &mut a, ":sent.bin", &missing).await?, 0);
+        assert_eq!(dials.get(), 3);
+        fs::remove_file(&missing)?;
         let mut stop = connect(&root).await?.ok_or_else(protocol)?;
         request(&mut stop, STOP).await?;
         assert_eq!(stop.read_u8().await?, 0);
