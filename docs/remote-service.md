@@ -185,7 +185,7 @@ An existing destination file is never replaced unless you pass `--force`. A dest
 
 A box or local daemon built from another revision is [refused by name](#matching-revisions-and-transfer-speed) before any copy starts. If you connect anyway with `KLEYA_ALLOW_REVISION_MISMATCH=1` to a box that predates file copy, it closes the session when asked for one, and the command reports that the session ended instead of waiting. It cannot tell that from a dropped connection, so the message names both.
 
-When a kept connection has gone silent, the command gives it up and sends the same copy to the connection the box makes next. A copy from the box is simply served again. A copy to the box had sent no bytes yet.
+When a kept connection has gone silent, the command gives it up and sends the same copy to the connection the box makes next. A copy from the box is simply served again, also when the service on the box restarted in between. A copy to the box had sent no bytes yet.
 
 ## Optional external terminals
 
