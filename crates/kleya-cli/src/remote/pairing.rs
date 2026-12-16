@@ -216,7 +216,8 @@ pub(super) fn refused(c: &Connection) -> Option<String> {
 fn differs(theirs: &str) {
     tracing::warn!(
         "the controller is built from revision {theirs} and this service from revision {}: \
-         it refuses this service until the service on this box or the controller is updated",
+         it refuses this service unless its operator allows the mismatch, until the service \
+         on this box or the controller is updated",
         revision::LOCAL
     );
 }
@@ -229,8 +230,9 @@ pub async fn service(
     path: &Path,
     provider: Option<&dyn EnrollmentProvider>,
 ) -> Result<Control> {
-    let result = paired(c, local, b, path, provider).await;
-    if result.is_err() {
+    let mut said = false;
+    let result = paired(c, local, b, path, provider, &mut said).await;
+    if result.is_err() && !said {
         // The controller cannot be made to work, but this log can say why.
         if let Some(theirs) = refused(c) {
             differs(&theirs);
@@ -245,6 +247,7 @@ async fn paired(
     b: &mut Binding,
     path: &Path,
     provider: Option<&dyn EnrollmentProvider>,
+    said: &mut bool,
 ) -> Result<Control> {
     if b.controller != c.remote_id()
         || b.state == State::Revoked
@@ -258,8 +261,10 @@ async fn paired(
     // that refuses, or goes on if its operator said so.
     match revision::receive(&mut channel.rx).await? {
         Some(theirs) if theirs == revision::LOCAL => (),
-        Some(theirs) if refused(c).is_none() => differs(&theirs),
-        Some(_) => (),
+        Some(theirs) => {
+            differs(&theirs);
+            *said = true;
+        }
         None => return Err(protocol()),
     }
     let mut frame = channel.receive().await?;
