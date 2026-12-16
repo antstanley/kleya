@@ -50,18 +50,35 @@ pub async fn extract(archive: &Path, target: &str, dir: &Path) -> Result<PathBuf
     Ok(path)
 }
 
+async fn run(exe: &Path, args: &[&str]) -> std::io::Result<std::process::Output> {
+    // A file that some process still holds open for writing cannot be run.
+    // Another thread's child may hold this one for the moment between its
+    // fork and its exec, so that refusal is given a few chances to pass.
+    let mut tries = 0;
+    loop {
+        let out = Command::new(exe)
+            .args(args)
+            .env_clear()
+            .current_dir("/")
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .kill_on_drop(true)
+            .output()
+            .await;
+        tries += 1;
+        match out {
+            Err(e) if e.kind() == std::io::ErrorKind::ExecutableFileBusy && tries < 20 => {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            out => return out,
+        }
+    }
+}
+
 /// What an executable prints for `args`, if it runs at all on this machine.
 pub async fn says(exe: &Path, args: &[&str]) -> Result<String> {
-    let run = Command::new(exe)
-        .args(args)
-        .env_clear()
-        .current_dir("/")
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .kill_on_drop(true)
-        .output();
-    let out = tokio::time::timeout(Duration::from_secs(20), run)
+    let out = tokio::time::timeout(Duration::from_secs(20), run(exe, args))
         .await
         .map_err(|_| failed("the new executable did not answer"))?
         .map_err(|e| failed(format!("the new executable does not run here: {e}")))?;
@@ -69,7 +86,12 @@ pub async fn says(exe: &Path, args: &[&str]) -> Result<String> {
         return Err(failed("the new executable does not run here"));
     }
     let text = String::from_utf8_lossy(&out.stdout);
-    Ok(text.trim().chars().filter(|c| !c.is_control()).take(200).collect())
+    Ok(text
+        .trim()
+        .chars()
+        .filter(|c| !c.is_control())
+        .take(200)
+        .collect())
 }
 
 #[cfg(test)]
