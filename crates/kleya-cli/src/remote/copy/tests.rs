@@ -640,6 +640,30 @@ async fn a_session_that_ends_on_the_request_is_reported_not_awaited() -> Result<
 }
 
 #[tokio::test]
+async fn an_unreadable_first_reply_is_not_called_an_ended_session() -> Result<()> {
+    let rig = Rig::new().await?;
+    let action = plan(":file", &rig.local("file"), false, false)?;
+    let peer = async {
+        let (c, mut ch, _) = rig.asked().await?;
+        // A frame of no length is never valid. The session is still up.
+        ch.tx.write_u32(0).await?;
+        c.closed().await;
+        Ok::<_, Error>(())
+    };
+    let (status, peer) = timeout(Duration::from_secs(30), async {
+        tokio::join!(rig.run(vec![action]), peer)
+    })
+    .await
+    .map_err(channel_error)?;
+    peer?;
+    let text = message(status);
+    assert!(text.contains("invalid remote protocol state"));
+    assert!(!text.contains("the session ended"));
+    assert_eq!(names(&rig.local), NONE);
+    Ok(())
+}
+
+#[tokio::test]
 async fn one_session_copies_both_ways_around_a_command() -> Result<()> {
     let rig = Rig::new().await?;
     let data = noise(CHUNK * 2 + 1);

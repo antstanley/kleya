@@ -402,10 +402,11 @@ fn check(path: &str) -> Result<()> {
 
 /// The first reply to a copy request. A service or local daemon that predates
 /// file copy cannot read the request and ends the session instead. So does a
-/// lost connection, and the two cannot be told apart from here.
+/// lost connection, and the two cannot be told apart from here. A reply that
+/// arrived and could not be read is a different failure and keeps its own name.
 fn accepted(reply: Result<Frame>) -> Result<Frame> {
     match reply {
-        Err(Error::Io(_)) => Err(failure(ENDED)),
+        Err(Error::Io(e)) if e.kind() != ErrorKind::Other => Err(failure(ENDED)),
         other => answer(other?),
     }
 }
