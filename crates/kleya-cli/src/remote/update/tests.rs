@@ -1,4 +1,5 @@
 use super::*;
+use std::os::unix::fs::PermissionsExt as _;
 use tokio::io::{duplex, split, DuplexStream, ReadHalf, WriteHalf};
 
 type Half = Control<WriteHalf<DuplexStream>, ReadHalf<DuplexStream>>;
@@ -279,6 +280,30 @@ async fn what_is_not_the_announced_executable_changes_nothing() -> Result<()> {
     }
     assert_eq!(fs::read_to_string(&seat.exe)?, OLD);
     assert_eq!(beside_exe(&seat)?, ["kleya"]);
+    Ok(())
+}
+
+/// The executable is what was announced and runs, and then the swap itself
+/// fails. The service that runs stays, and it is not left on probation.
+#[tokio::test]
+async fn an_executable_that_cannot_be_put_in_place_changes_nothing() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let seat = seated(dir.path())?;
+    // What was kept from an earlier update cannot be removed.
+    fs::create_dir(seat.previous())?;
+    fs::write(seat.previous().join("held"), b"")?;
+    let new = executable("newrevision1");
+    let push = offer(new.as_bytes(), "newrevision1");
+    let (replaced, verdict) = pushed(&seat, &push, new.as_bytes()).await?;
+    assert!(!replaced);
+    let why = verdict.err().unwrap_or_default();
+    assert!(
+        why.contains("could not put the executable in place"),
+        "{why}"
+    );
+    assert_eq!(fs::read_to_string(&seat.exe)?, OLD);
+    assert!(!seat.on_probation());
+    assert_eq!(beside_exe(&seat)?, ["kleya", "kleya.previous"]);
     Ok(())
 }
 
