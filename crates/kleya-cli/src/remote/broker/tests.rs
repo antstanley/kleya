@@ -523,9 +523,10 @@ async fn a_parked_session_is_not_reused_across_a_revision_change() -> Result<()>
     let peer = async {
         let c = wire::dial(&service, address.clone()).await?;
         let mut ch = paired_as(&c, &greeting, "1", OTHER).await?;
-        // The end of the first lease, then the probe and the end of the
-        // last. The refused commands in between send this service nothing.
-        for _ in 0..3 {
+        // The end of the first lease, the probe for the command that is
+        // refused this session, then the probe and the end of the last. The
+        // commands of another build send this service nothing.
+        for _ in 0..4 {
             assert!(matches!(ch.receive().await?, Frame::Park));
             ch.send(&Frame::Parked).await?;
         }
@@ -559,6 +560,60 @@ async fn a_parked_session_is_not_reused_across_a_revision_change() -> Result<()>
                     && e.to_string().contains("kleya daemon stop")));
         }
         leased(&root, &mut a, &word(local, true)).await?;
+        drop(finished);
+        Ok::<_, kleya_core::Error>(())
+    };
+    let work = async { tokio::try_join!(peer, local).map(|_| ()) };
+    Box::pin(beside_the_daemon(&root, &listener, work)).await
+}
+
+/// A box given a new service under the operator's word can leave the old
+/// session parked and silent, as after a reboot. A command without that
+/// word is not refused over a session that no longer answers. It is served
+/// by the service that dials next.
+#[tokio::test]
+async fn a_silent_session_of_another_revision_gives_way_to_the_next_dial() -> Result<()> {
+    let home = tempfile::tempdir_in("/tmp")?;
+    let (listener, service, address) = endpoints().await?;
+    let (root, mut record, path) = recorded(home.path(), &listener)?;
+    let greeting = record.clone();
+    let (finished, done) = tokio::sync::oneshot::channel::<()>();
+    let peer = async {
+        let first = wire::dial(&service, address.clone()).await?;
+        let mut ch = paired_as(&first, &greeting, "1", OTHER).await?;
+        assert!(matches!(ch.receive().await?, Frame::Park));
+        ch.send(&Frame::Parked).await?;
+        // The next command's probe is never answered.
+        assert!(matches!(ch.receive().await?, Frame::Park));
+        first.closed().await;
+        assert_eq!(refused_by(&first), None);
+        let second = wire::dial(&service, address.clone()).await?;
+        let mut ch = paired(&second, &greeting, "2").await?;
+        assert!(matches!(ch.receive().await?, Frame::Park));
+        ch.send(&Frame::Parked).await?;
+        // Held open until the last answer has been read at the other end.
+        let _ = done.await;
+        Ok::<_, kleya_core::Error>(())
+    };
+    let local = async {
+        while !root.join(SOCKET).exists() {
+            tokio::task::yield_now().await;
+        }
+        let fp = digest(service.id().as_bytes());
+        let mut a = Admission {
+            record: &mut record,
+            path: &path,
+            fingerprint: Some(&fp),
+            provider: None,
+        };
+        let local = revision::LOCAL;
+        let word = |allow| Caller {
+            revision: local,
+            allow,
+        };
+        leased(&root, &mut a, &word(true)).await?;
+        a.fingerprint = None;
+        leased(&root, &mut a, &word(false)).await?;
         drop(finished);
         Ok::<_, kleya_core::Error>(())
     };

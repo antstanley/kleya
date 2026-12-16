@@ -764,6 +764,24 @@ async fn refuse(s: &mut UnixStream, why: u8, theirs: &str) -> Result<()> {
     revision::send(s, theirs).await
 }
 
+/// The revision of a parked session that this command may not use, if the
+/// session still answers. One that has gone silent says nothing about the
+/// service now on the box, which may have been replaced and be dialing. It
+/// is dropped, which closes it, and the command goes on to the next dial.
+async fn withheld(cache: &mut Vec<Session>, w: &Wanted) -> Option<String> {
+    let i = cache.iter().position(|entry| entry.matches(&w.b))?;
+    if cache.get(i)?.usable(w.allow) {
+        return None;
+    }
+    let mut entry = cache.swap_remove(i);
+    if !entry.responsive().await {
+        return None;
+    }
+    let theirs = entry.revision.clone();
+    cache.push(entry);
+    Some(theirs)
+}
+
 /// A session this record parked earlier, probed or about to be.
 async fn reuse(cache: &mut Vec<Session>, w: &Wanted) -> (Option<Session>, bool) {
     let Some(i) = cache.iter().position(|entry| entry.matches(&w.b)) else {
@@ -798,11 +816,7 @@ async fn lease(
     }
     let w = target(&sent, endpoint, root)?;
     // A session parked on the operator's word is not for a command without it.
-    let held = cache.iter().find(|entry| entry.matches(&w.b));
-    if let Some(theirs) = held
-        .filter(|e| !e.usable(w.allow))
-        .map(|e| e.revision.clone())
-    {
+    if let Some(theirs) = withheld(cache, &w).await {
         return refuse(s, OTHER_SERVICE, &theirs).await;
     }
     let (parked, probed) = reuse(cache, &w).await;
