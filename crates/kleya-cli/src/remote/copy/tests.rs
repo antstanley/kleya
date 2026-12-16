@@ -997,6 +997,34 @@ async fn only_the_frame_after_a_refused_upload_may_be_a_late_sum() -> Result<()>
 }
 
 #[tokio::test]
+async fn a_sum_after_any_other_failed_request_ends_the_session() -> Result<()> {
+    let rig = Rig::new().await?;
+    let controller = async {
+        let request = Request::Fetch {
+            path: "missing".into(),
+            resume: None,
+        };
+        let (_c, mut ch) = rig.ask(request).await?;
+        assert!(matches!(ch.receive().await?, Frame::Failed(_)));
+        // Only a refused upload can have a sum on its way.
+        let stray = Sum {
+            size: 0,
+            blake3: b3(b""),
+        };
+        ch.send(&Frame::Sent(stray)).await?;
+        Ok::<_, Error>(ch.receive().await.is_err())
+    };
+    let (ended, served) = timeout(Duration::from_secs(30), async {
+        tokio::join!(controller, rig.serve())
+    })
+    .await
+    .map_err(channel_error)?;
+    assert!(ended?);
+    assert!(served.is_err());
+    Ok(())
+}
+
+#[tokio::test]
 async fn a_stopped_upload_that_gets_no_reason_reports_the_lost_channel() -> Result<()> {
     let rig = Rig::new().await?;
     File::create(rig.local.join("big"))?.set_len(64 << 20)?;
