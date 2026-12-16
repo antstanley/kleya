@@ -105,6 +105,7 @@ pub async fn run(fingerprint: bool, cancel: CancellationToken) -> Result<()> {
     let seat = Seat::current()?;
     seat.watch();
     let lock = trust::lock(state)?;
+    seat.sweep();
     let config: ServiceConfig = serde_json::from_slice(&storage::read(
         Path::new("/etc/kleya-service.json"),
         FRAME_MAX,

@@ -360,6 +360,29 @@ async fn the_watch_of_a_confirmed_service_leaves_the_next_push_alone() -> Result
 }
 
 #[test]
+fn what_a_killed_service_left_half_received_is_removed_at_the_next_start() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let seat = seated(dir.path())?;
+    // Killed while the executable arrived: nothing ran the file's cleanup.
+    let (_, left) = install::stage(&seat.exe)?.keep().map_err(|e| e.error)?;
+    fs::write(&left, vec![0; 4096])?;
+    fs::write(seat.previous(), OLD)?;
+    fs::write(seat.pending(), "x")?;
+    fs::create_dir(dir.path().join(".kleya-update-a-directory"))?;
+    seat.sweep();
+    assert_eq!(
+        beside_exe(&seat)?,
+        [
+            ".kleya-update-a-directory",
+            "kleya",
+            "kleya.pending",
+            "kleya.previous"
+        ]
+    );
+    Ok(())
+}
+
+#[test]
 fn this_executable_has_a_seat() -> Result<()> {
     let seat = Seat::current()?;
     assert!(seat.exe.is_absolute());

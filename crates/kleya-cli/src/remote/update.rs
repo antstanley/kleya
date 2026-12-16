@@ -186,6 +186,26 @@ impl Seat {
         }
     }
 
+    /// Remove what a service that was killed while it took a push left
+    /// beside the executable: up to [`BINARY_MAX`] bytes each time, which
+    /// nothing else would ever remove. Call under the service's state lock,
+    /// so that no running service is still writing one of them.
+    pub fn sweep(&self) {
+        let Some(dir) = self.exe.parent() else { return };
+        let Ok(entries) = fs::read_dir(dir) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let stale = entry
+                .file_name()
+                .to_str()
+                .is_some_and(|name| name.starts_with(install::STAGED));
+            if stale && entry.file_type().is_ok_and(|kind| kind.is_file()) {
+                let _ = fs::remove_file(entry.path());
+            }
+        }
+    }
+
     /// The executable that was replaced, kept until the next update.
     #[must_use]
     pub fn previous(&self) -> PathBuf {
