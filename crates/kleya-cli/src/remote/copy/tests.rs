@@ -1202,6 +1202,22 @@ async fn the_relay_passes_a_stop_on_and_survives_it() -> Result<()> {
     // Ending in an error would end the session before the reason passed.
     assert!(relayed.is_ok());
     assert!(wrote < 1 << 28);
+    // A command with nothing to write just then is let go of as well. The
+    // relay does not wait for its next bytes to find the stream stopped.
+    let tx = wire::writer(&near, wire::STORE).await?;
+    let (mut idle, daemon) = UnixStream::pair()?;
+    let refuse = async {
+        let mut stream = wire::reader(&far, wire::STORE).await?;
+        stream.stop(0u32.into()).map_err(channel_error)
+    };
+    let (relayed, refused) = timeout(Duration::from_secs(10), async {
+        tokio::join!(relay_up(daemon, tx), refuse)
+    })
+    .await
+    .map_err(channel_error)?;
+    refused?;
+    assert!(relayed.is_ok());
+    assert_eq!(idle.read(&mut [0; 1]).await?, 0);
     Ok(())
 }
 
