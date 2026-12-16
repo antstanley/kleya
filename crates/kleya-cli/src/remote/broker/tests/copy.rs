@@ -81,6 +81,19 @@ async fn stopped_upload(
     assert!(std::io::Seek::stream_position(&mut probe)? < size / 4);
     assert_eq!(fs::read_dir(&full)?.count(), 0);
     fs::remove_file(&big)?;
+    // A file sent whole before the box refuses it still ends with the reason.
+    let small = files.join("small");
+    fs::write(&small, b"does not fit")?;
+    let action = plan(
+        small.to_str().ok_or_else(protocol)?,
+        ":full/small",
+        false,
+        false,
+    )?;
+    let status = command(root, a, action).await;
+    assert!(status.is_err_and(|e| e.to_string().contains("remote copy failed")));
+    assert_eq!(fs::read_dir(&full)?.count(), 0);
+    fs::remove_file(&small)?;
     Ok(())
 }
 
@@ -148,7 +161,8 @@ async fn copies_keep_the_parked_session() -> Result<()> {
         assert_eq!(dials.get(), 2);
         stopped_upload(&root, &mut a, &work, &files).await?;
         assert_eq!(copy(&root, &mut a, ":sent.bin", &missing).await?, 0);
-        assert_eq!(dials.get(), 3);
+        // Each of the two refused uploads ended its session.
+        assert_eq!(dials.get(), 4);
         fs::remove_file(&missing)?;
         let mut stop = connect(&root).await?.ok_or_else(protocol)?;
         request(&mut stop, STOP).await?;

@@ -183,9 +183,14 @@ pub(super) async fn session(
     let mut ready = false;
     let mut seen = HashSet::new();
     let mut starts = 0;
+    // Set after an upload the box refused. Its controller may have sent the
+    // last byte and the sum before it heard, and must still get the reason.
+    let mut refused = false;
     loop {
         let frame = ch.receive().await?;
+        let late = std::mem::take(&mut refused);
         match frame {
+            Frame::Sent(_) if late => (),
             Frame::Check if !ready => {
                 ready = check().await;
                 ch.send(&Frame::Ready(ready)).await?;
@@ -218,6 +223,7 @@ pub(super) async fn session(
                 if !ready {
                     return Err(protocol());
                 }
+                let upload = matches!(request, Request::Store { .. });
                 let response = match execute(c, ch, store, request).await {
                     Ok(frame) => frame,
                     Err(e @ Error::ConfigInvalid { .. }) => Frame::Invalid(reason(&e)),
@@ -227,6 +233,7 @@ pub(super) async fn session(
                 ch.send(&response).await?;
                 if failed {
                     ready = false;
+                    refused = upload;
                 }
             }
             _ => return Err(protocol()),

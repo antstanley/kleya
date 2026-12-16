@@ -892,6 +892,87 @@ async fn an_upload_the_box_cannot_store_stops_early() -> Result<()> {
 }
 
 #[tokio::test]
+async fn a_small_upload_the_box_cannot_store_reports_the_reason() -> Result<()> {
+    let rig = Rig::new().await?;
+    let full = rig.home.join("full");
+    fs::create_dir(&full)?;
+    refuse_writes(&full);
+    // Small enough to be sent, ended and summed before the box refuses it.
+    fs::write(rig.local.join("small"), noise(1000))?;
+    for _ in 0..5 {
+        let status = rig
+            .copy(&rig.local("small"), ":full/small", false, false)
+            .await;
+        assert!(matches!(status, Err(Error::Io(_))));
+        assert!(message(status).contains("remote copy failed"));
+        assert_eq!(names(&full), NONE);
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn the_box_gives_its_reason_to_a_sum_that_was_already_sent() -> Result<()> {
+    let rig = Rig::new().await?;
+    refuse_writes(&rig.home);
+    let data = noise(1000);
+    let claim = Sum {
+        size: data.len() as u64,
+        blake3: b3(&data),
+    };
+    let controller = async {
+        let (c, mut ch) = rig.ask(store()).await?;
+        assert!(matches!(ch.receive().await?, Frame::File { offset: 0, .. }));
+        // The sum is on the control stream before the box has failed to
+        // write a byte, as it is for any file that fits the stream's window.
+        ch.send(&Frame::Sent(claim)).await?;
+        wire::upload(&c, wire::STORE, &data).await?;
+        let reply = ch.receive().await;
+        c.close(0u32.into(), b"finished");
+        reply
+    };
+    let (reply, _) = timeout(Duration::from_secs(30), async {
+        tokio::join!(controller, rig.serve())
+    })
+    .await
+    .map_err(channel_error)?;
+    // The session did not end on the stray sum, which would lose the reason.
+    assert!(matches!(reply?, Frame::Failed(_)));
+    assert_eq!(names(&rig.home), NONE);
+    Ok(())
+}
+
+#[tokio::test]
+async fn only_the_frame_after_a_refused_upload_may_be_a_late_sum() -> Result<()> {
+    let rig = Rig::new().await?;
+    refuse_writes(&rig.home);
+    let data = noise(1000);
+    let claim = Sum {
+        size: data.len() as u64,
+        blake3: b3(&data),
+    };
+    let controller = async {
+        let (c, mut ch) = rig.ask(store()).await?;
+        assert!(matches!(ch.receive().await?, Frame::File { offset: 0, .. }));
+        wire::upload(&c, wire::STORE, &data).await?;
+        assert!(matches!(ch.receive().await?, Frame::Failed(_)));
+        // The next frame is acted on, not taken for the late sum.
+        ch.send(&Frame::Park).await?;
+        assert!(matches!(ch.receive().await?, Frame::Parked));
+        // A sum any later is the protocol error it always was.
+        ch.send(&Frame::Sent(claim)).await?;
+        Ok::<_, Error>(ch.receive().await.is_err())
+    };
+    let (ended, served) = timeout(Duration::from_secs(30), async {
+        tokio::join!(controller, rig.serve())
+    })
+    .await
+    .map_err(channel_error)?;
+    assert!(ended?);
+    assert!(served.is_err());
+    Ok(())
+}
+
+#[tokio::test]
 async fn a_stopped_upload_reports_the_reason_that_follows() -> Result<()> {
     let rig = Rig::new().await?;
     File::create(rig.local.join("big"))?.set_len(64 << 20)?;
