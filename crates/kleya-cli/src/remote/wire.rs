@@ -486,13 +486,57 @@ mod tests {
         Ok(())
     }
 
+    /// What this thread logs while it is the default subscriber.
+    #[derive(Clone, Default)]
+    struct Logged(std::sync::Arc<std::sync::Mutex<Vec<String>>>);
+    impl Logged {
+        /// The lines logged since the last call.
+        fn taken(&self) -> Vec<String> {
+            let mut lines = self
+                .0
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            std::mem::take(&mut *lines)
+        }
+    }
+    impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for Logged {
+        fn on_event(
+            &self,
+            event: &tracing::Event<'_>,
+            _: tracing_subscriber::layer::Context<'_, S>,
+        ) {
+            struct Message(String);
+            impl tracing::field::Visit for Message {
+                fn record_debug(
+                    &mut self,
+                    field: &tracing::field::Field,
+                    value: &dyn std::fmt::Debug,
+                ) {
+                    if field.name() == "message" {
+                        self.0 = format!("{value:?}");
+                    }
+                }
+            }
+            let mut message = Message(String::new());
+            event.record(&mut message);
+            self.0
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .push(message.0);
+        }
+    }
+
     /// A service cannot make a controller of another revision work, but it
-    /// learns that revision, for its log, from the controller's announcement
-    /// or from the reason the controller closed with.
+    /// learns that revision from the controller's announcement or from the
+    /// reason the controller closed with, and logs it once either way.
     #[tokio::test]
     async fn a_refused_service_learns_the_revision_of_its_controller() -> Result<()> {
         use crate::remote::{pairing, revision};
+        use tracing_subscriber::layer::SubscriberExt;
         const OTHER: &str = "0123456789ab";
+        let logged = Logged::default();
+        let subscriber = tracing_subscriber::registry().with(logged.clone());
+        let _guard = tracing::subscriber::set_default(subscriber);
         for announces in [true, false] {
             let (a, b, client, server) = pair().await?;
             let tmp = tempfile::tempdir()?;
@@ -519,6 +563,17 @@ mod tests {
             controller?;
             assert!(ended.is_err());
             assert_eq!(pairing::refused(&client).as_deref(), Some(OTHER));
+            let lines = logged.taken();
+            let told: Vec<_> = lines
+                .iter()
+                .filter(|line| line.contains("the controller is built from revision"))
+                .collect();
+            assert_eq!(told.len(), 1, "{lines:?}");
+            assert!(told.iter().all(|line| line.contains(OTHER)), "{lines:?}");
+            assert!(
+                told.iter().all(|line| line.contains(revision::LOCAL)),
+                "{lines:?}"
+            );
         }
         // A connection closed for another reason names no revision.
         let (_a, _b, client, server) = pair().await?;
