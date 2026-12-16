@@ -42,6 +42,7 @@ jsonc-parser = { workspace = true }
 ssh-key = { workspace = true }
 md-5 = "0.11"
 hex = "0.4"
+blake3 = "1.8"
 base64 = { workspace = true }
 shellexpand = "3"
 

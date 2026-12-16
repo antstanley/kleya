@@ -1,15 +1,15 @@
 //! Streamed, verified copy of one regular file in either direction. Neither
 //! end holds more than a few chunks. The receiver gives the bytes their final
-//! name only once the sender's length and SHA-256 match its own.
+//! name only once the sender's length and BLAKE3 digest match its own.
 use super::{
     controller::{printable, Action},
     failure, invalid,
     wire::{self, channel_error, protocol, ClientControl, Control, Frame, Request, Sum},
 };
+use blake3::Hasher;
 use iroh::endpoint::{Connection, RecvStream, SendStream};
 use kleya_core::{Error, Result};
 use nix::libc::{O_NOCTTY, O_NOFOLLOW, O_NONBLOCK};
-use ring::digest::{Context, SHA256};
 use std::{
     fs::{self, File, OpenOptions, Permissions},
     future::Future,
@@ -35,10 +35,18 @@ const MISMATCH: &str = "copy failed verification, the destination was left uncha
 const ENDED: &str = "the session ended before the box accepted the copy. If the box or the \
     local daemon predates file copy, update the box, run kleya daemon stop and retry";
 
-fn sum(size: u64, hash: Context) -> Sum {
+/// A digest in progress. It is boxed because the state is two kilobytes that
+/// would otherwise sit in every future a copy passes through.
+type Hash = Box<Hasher>;
+
+fn fresh() -> Hash {
+    Box::new(Hasher::new())
+}
+
+fn sum(size: u64, hash: &Hasher) -> Sum {
     Sum {
         size,
-        sha256: hex::encode(hash.finish()),
+        blake3: hash.finalize().to_hex().to_string(),
     }
 }
 
@@ -86,7 +94,7 @@ impl<T> Drop for Worker<T> {
 }
 
 /// Hash `source` to its end and return the number of bytes read.
-fn absorb(mut source: impl Read, hash: &mut Context) -> io::Result<u64> {
+fn absorb(mut source: impl Read, hash: &mut Hasher) -> io::Result<u64> {
     let mut chunk = vec![0; CHUNK];
     let mut size = 0;
     loop {
@@ -106,7 +114,7 @@ fn absorb(mut source: impl Read, hash: &mut Context) -> io::Result<u64> {
 /// already cover every byte before that position.
 pub async fn send(
     mut file: File,
-    mut hash: Context,
+    mut hash: Hash,
     mut size: u64,
     stream: &mut (impl AsyncWrite + Unpin),
 ) -> Result<Sum> {
@@ -114,7 +122,7 @@ pub async fn send(
     let reader = tokio::task::spawn_blocking(move || loop {
         let mut chunk = vec![0; CHUNK];
         match file.read(&mut chunk) {
-            Ok(0) => return Ok(sum(size, hash)),
+            Ok(0) => return Ok(sum(size, &hash)),
             Ok(n) => chunk.truncate(n),
             Err(e) if e.kind() == ErrorKind::Interrupted => continue,
             Err(e) => return Err(Error::Io(e)),
@@ -152,7 +160,7 @@ async fn fill(stream: &mut (impl AsyncRead + Unpin), chunk: &mut [u8]) -> Result
 pub async fn receive(
     stream: &mut (impl AsyncRead + Unpin),
     mut file: File,
-    mut hash: Context,
+    mut hash: Hash,
     mut size: u64,
 ) -> Result<(File, Sum)> {
     let (tx, mut rx) = mpsc::channel::<Vec<u8>>(QUEUE);
@@ -162,7 +170,7 @@ pub async fn receive(
             hash.update(&chunk);
             size += chunk.len() as u64;
         }
-        Ok::<_, Error>((file, sum(size, hash)))
+        Ok::<_, Error>((file, sum(size, &hash)))
     });
     // The reader owns the queue. A dropped copy closes it with the reader,
     // before it waits for the writer.
@@ -402,7 +410,7 @@ fn answer(frame: Frame) -> Result<Frame> {
 }
 
 fn report(sum: &Sum) {
-    println!("copied {} bytes sha256={}", sum.size, sum.sha256);
+    println!("copied {} bytes blake3={}", sum.size, sum.blake3);
 }
 
 /// A copy from the box whose local destination is checked and staged.
@@ -410,7 +418,7 @@ pub struct Download {
     remote: String,
     landing: Landing,
     file: File,
-    held: Option<(Context, Sum)>,
+    held: Option<(Hash, Sum)>,
 }
 
 impl Download {
@@ -439,7 +447,7 @@ impl Download {
             Some((hash, sum)) if offset == sum.size => (hash, offset),
             _ if offset == 0 => {
                 file.set_len(0)?;
-                (Context::new(&SHA256), 0)
+                (fresh(), 0)
             }
             _ => return Err(protocol()),
         };
@@ -494,7 +502,7 @@ impl Upload {
             return Err(protocol());
         }
         let mut stream = stream.await?;
-        let sent = send(self.file, Context::new(&SHA256), 0, &mut stream).await?;
+        let sent = send(self.file, fresh(), 0, &mut stream).await?;
         stream.shutdown().await.map_err(channel_error)?;
         ch.send(&Frame::Sent(sent.clone())).await?;
         if !matches!(
@@ -521,9 +529,9 @@ pub fn plan(source: &str, dest: &str, force: bool, resume: bool) -> Result<Actio
             let (landing, mut file) = Landing::open(Path::new(dest), name, force, resume)?;
             let mut held = None;
             if resume {
-                let mut hash = Context::new(&SHA256);
+                let mut hash = fresh();
                 let size = absorb(&mut file, &mut hash)?;
-                held = (size > 0).then(|| (hash.clone(), sum(size, hash)));
+                held = (size > 0).then(|| (hash.clone(), sum(size, &hash)));
             }
             Ok(Action::Download(Box::new(Download {
                 remote: remote.into(),
@@ -559,7 +567,7 @@ pub fn plan(source: &str, dest: &str, force: bool, resume: bool) -> Result<Actio
 /// A source on the box, positioned after the bytes the controller holds.
 struct Source {
     file: File,
-    hash: Context,
+    hash: Hash,
     offset: u64,
     size: u64,
     mode: u32,
@@ -569,15 +577,15 @@ impl Source {
     /// Skip what a previous attempt delivered only if those bytes still match.
     fn open(path: &Path, resume: Option<&Sum>) -> Result<Self> {
         let (mut file, size, mode) = regular(path)?;
-        let mut hash = Context::new(&SHA256);
+        let mut hash = fresh();
         let mut offset = 0;
         if let Some(held) = resume.filter(|held| held.size <= size) {
             let read = absorb((&file).take(held.size), &mut hash)?;
-            if sum(read, hash.clone()) == *held {
+            if sum(read, &hash) == *held {
                 offset = held.size;
             } else {
                 file.seek(SeekFrom::Start(0))?;
-                hash = Context::new(&SHA256);
+                hash = fresh();
             }
         }
         Ok(Self {
@@ -635,7 +643,7 @@ pub(super) async fn store(
     })
     .await?;
     let mut stream = wire::reader(c, wire::STORE).await?;
-    let received = receive(&mut stream, file, Context::new(&SHA256), 0).await;
+    let received = receive(&mut stream, file, fresh(), 0).await;
     if received.is_err() {
         // Take the rest, so that the reason arrives rather than a reset.
         tokio::io::copy(&mut stream, &mut tokio::io::sink())

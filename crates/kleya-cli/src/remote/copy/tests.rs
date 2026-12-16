@@ -1,7 +1,7 @@
 //! A loopback service and controller copy real files over a direct connection.
 use super::*;
 use crate::remote::{
-    controller, daemon, digest,
+    controller, daemon,
     pairing::{self, Admission},
     storage::{self, MachineStore},
     trust::{Binding, State},
@@ -26,6 +26,25 @@ fn noise(len: usize) -> Vec<u8> {
 }
 
 const NONE: [&str; 0] = [];
+
+fn b3(bytes: &[u8]) -> String {
+    blake3::hash(bytes).to_hex().to_string()
+}
+
+#[test]
+fn sums_are_blake3_of_the_bytes() {
+    // Known answers from the BLAKE3 test vectors, not from this crate.
+    let empty = "af1349b9f5f9a1a6a0404dea36dcc9499bcb25c9adc112b7cc9a93cae41f3262";
+    let abc = "6437b3ac38465133ffb63b75273a8db548c558465d79db03fd359c6cd5bd9d85";
+    assert_eq!(sum(0, &Hasher::new()).blake3, empty);
+    let mut hash = Hasher::new();
+    // Hashed in pieces, as a resumed copy continues from a prefix.
+    hash.update(b"a");
+    let prefix = hash.clone();
+    hash.update(b"bc");
+    assert_eq!(sum(3, &hash).blake3, abc);
+    assert_ne!(sum(1, &prefix).blake3, abc);
+}
 
 fn mode(path: &Path) -> u32 {
     fs::metadata(path).unwrap().mode() & 0o777
@@ -213,7 +232,7 @@ async fn streams_carry_exact_bytes_and_their_sum() -> Result<()> {
         fs::write(&source, &data)?;
         // A pipe far smaller than a chunk forces many partial reads and writes.
         let (mut tx, mut rx) = tokio::io::duplex(1500);
-        let hash = || Context::new(&SHA256);
+        let hash = fresh;
         let out = async {
             let sent = send(File::open(&source)?, hash(), 0, &mut tx).await?;
             tx.shutdown().await?;
@@ -223,7 +242,7 @@ async fn streams_carry_exact_bytes_and_their_sum() -> Result<()> {
             tokio::try_join!(out, receive(&mut rx, File::create(&dest)?, hash(), 0))?;
         assert_eq!(sent, got);
         assert_eq!(sent.size, len as u64);
-        assert_eq!(sent.sha256, digest(&data));
+        assert_eq!(sent.blake3, b3(&data));
         assert_eq!(fs::read(&dest)?, data);
     }
     Ok(())
@@ -241,7 +260,7 @@ async fn a_failed_write_is_reported_without_reading_on() -> Result<()> {
         std::future::pending::<()>().await;
     };
     // Opened for reading only, so the first write fails.
-    let sink = receive(&mut rx, File::open(&path)?, Context::new(&SHA256), 0);
+    let sink = receive(&mut rx, File::open(&path)?, fresh(), 0);
     let result = tokio::select! {
         result = sink => result,
         () = feed => unreachable!(),
@@ -261,7 +280,7 @@ async fn a_dropped_copy_has_let_go_of_its_file() -> Result<()> {
         // Cancelled with chunks still queued for the writer.
         tokio::select! {
             biased;
-            _ = receive(&mut rx, file, Context::new(&SHA256), 0) => unreachable!(),
+            _ = receive(&mut rx, file, fresh(), 0) => unreachable!(),
             result = tx.write_all(&data) => result?,
         }
         drop(landing);
@@ -520,7 +539,7 @@ async fn a_resumed_download_continues_or_starts_over() -> Result<()> {
         return Err(protocol());
     };
     assert_eq!(held.size, kept.len() as u64);
-    assert_eq!(held.sha256, digest(&kept));
+    assert_eq!(held.blake3, b3(&kept));
     assert_eq!(rig.invoke(vec![action]).await?, 0);
     assert_eq!(fs::read(&dest)?, data);
     assert_eq!(names(&rig.local), ["file"]);
@@ -553,7 +572,7 @@ async fn a_wrong_sum_never_reaches_the_destination() -> Result<()> {
             wire::upload(&c, wire::FETCH, b"data").await?;
             ch.send(&Frame::Sent(Sum {
                 size: 4,
-                sha256: digest(b"date"),
+                blake3: b3(b"date"),
             }))
             .await?;
             c.closed().await;
@@ -671,11 +690,11 @@ async fn the_box_places_only_bytes_that_match_their_sum() -> Result<()> {
     let data = noise(CHUNK + 9);
     let whole = Sum {
         size: data.len() as u64,
-        sha256: digest(&data),
+        blake3: b3(&data),
     };
     let other = Sum {
         size: whole.size,
-        sha256: digest(b"other"),
+        blake3: b3(b"other"),
     };
     // Bytes that differ from the reported ones, then a stream that ended early.
     for (bytes, claim) in [(&data[..], other), (&data[..CHUNK], whole.clone())] {
@@ -736,7 +755,7 @@ async fn a_download_takes_only_permission_bits_from_the_box() -> Result<()> {
         wire::upload(&c, wire::FETCH, b"data").await?;
         ch.send(&Frame::Sent(Sum {
             size: 4,
-            sha256: digest(b"data"),
+            blake3: b3(b"data"),
         }))
         .await?;
         ch.send(&Frame::Finished(0)).await?;

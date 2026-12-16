@@ -77,12 +77,12 @@ impl Payload {
     }
 }
 
-/// Length and SHA-256 of a run of file bytes, counted from the first byte.
+/// Length and BLAKE3 digest of a run of file bytes, counted from the first byte.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Sum {
     pub size: u64,
-    pub sha256: String,
+    pub blake3: String,
 }
 
 #[derive(Clone, Copy, Serialize, Deserialize)]

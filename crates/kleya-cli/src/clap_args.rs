@@ -346,7 +346,7 @@ pub enum RemoteCommand {
         /// Managed instance name or ID
         handle: String,
     },
-    /// Copy one regular file from or to the box, verified by SHA-256
+    /// Copy one regular file from or to the box, verified by BLAKE3
     Copy {
         /// Managed instance name or ID
         handle: String,
