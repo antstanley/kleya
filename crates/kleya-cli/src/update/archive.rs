@@ -1,0 +1,145 @@
+//! Taking the executable out of a verified release archive.
+//!
+//! The archive is unpacked by the system's `tar`, as the release's own
+//! installer script does, so no decompressor is built into Kleya. Only the
+//! one member is taken, into a directory nobody else can write to.
+use super::release::failed;
+use kleya_core::Result;
+use std::{
+    path::{Path, PathBuf},
+    process::Stdio,
+    time::Duration,
+};
+use tokio::process::Command;
+
+/// The executable inside the archive `dist` builds for `target`.
+#[must_use]
+pub fn member(target: &str) -> String {
+    format!("kleya-cli-{target}/kleya")
+}
+
+/// Unpack the executable from `archive` into `dir` and return its path.
+pub async fn extract(archive: &Path, target: &str, dir: &Path) -> Result<PathBuf> {
+    let member = member(target);
+    let run = Command::new("tar")
+        .arg("-xJf")
+        .arg(archive)
+        .arg("-C")
+        .arg(dir)
+        .arg(&member)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true)
+        .output();
+    let out = tokio::time::timeout(Duration::from_secs(120), run)
+        .await
+        .map_err(|_| failed("unpacking the release archive timed out"))?
+        .map_err(|e| failed(format!("cannot run tar to unpack the release archive: {e}")))?;
+    if !out.status.success() {
+        let said = String::from_utf8_lossy(&out.stderr);
+        let said: String = said.chars().filter(|c| !c.is_control()).take(200).collect();
+        return Err(failed(format!(
+            "tar could not unpack {member} from the release archive (it needs xz support): {said}"
+        )));
+    }
+    let path = dir.join(member);
+    if !path.symlink_metadata()?.is_file() {
+        return Err(failed("the release archive holds no kleya executable"));
+    }
+    Ok(path)
+}
+
+/// What an executable prints for `args`, if it runs at all on this machine.
+pub async fn says(exe: &Path, args: &[&str]) -> Result<String> {
+    let run = Command::new(exe)
+        .args(args)
+        .env_clear()
+        .current_dir("/")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .kill_on_drop(true)
+        .output();
+    let out = tokio::time::timeout(Duration::from_secs(20), run)
+        .await
+        .map_err(|_| failed("the new executable did not answer"))?
+        .map_err(|e| failed(format!("the new executable does not run here: {e}")))?;
+    if !out.status.success() {
+        return Err(failed("the new executable does not run here"));
+    }
+    let text = String::from_utf8_lossy(&out.stdout);
+    Ok(text.trim().chars().filter(|c| !c.is_control()).take(200).collect())
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use super::*;
+    use std::{fs, os::unix::fs::PermissionsExt};
+
+    /// An archive laid out as a release's, holding `script` as the executable.
+    pub(crate) fn packed(dir: &Path, target: &str, script: &str) -> Result<PathBuf> {
+        let root = dir.join(format!("kleya-cli-{target}"));
+        fs::create_dir_all(&root)?;
+        fs::write(root.join("README.md"), "read me")?;
+        let exe = root.join("kleya");
+        fs::write(&exe, script)?;
+        fs::set_permissions(&exe, fs::Permissions::from_mode(0o755))?;
+        let archive = dir.join(super::super::release::archive(target));
+        let status = std::process::Command::new("tar")
+            .arg("-cJf")
+            .arg(&archive)
+            .arg("-C")
+            .arg(dir)
+            .arg(format!("kleya-cli-{target}"))
+            .status()?;
+        assert!(status.success());
+        fs::remove_dir_all(root)?;
+        Ok(archive)
+    }
+
+    #[tokio::test]
+    async fn only_the_executable_is_taken_from_the_archive() -> Result<()> {
+        let from = tempfile::tempdir()?;
+        let to = tempfile::tempdir()?;
+        let target = "aarch64-unknown-linux-gnu";
+        let archive = packed(from.path(), target, "#!/bin/sh\necho kleya 9.9.9\n")?;
+        let exe = extract(&archive, target, to.path()).await?;
+        assert_eq!(exe, to.path().join(member(target)));
+        assert!(!to.path().join("kleya-cli-aarch64-unknown-linux-gnu/README.md").exists());
+        assert_eq!(says(&exe, &["--version"]).await?, "kleya 9.9.9");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn an_archive_without_the_executable_or_that_is_no_archive_is_refused() -> Result<()> {
+        let from = tempfile::tempdir()?;
+        let to = tempfile::tempdir()?;
+        let archive = packed(from.path(), "x86_64-apple-darwin", "x")?;
+        // Built for another target, so the member has another name.
+        let wrong = extract(&archive, "aarch64-apple-darwin", to.path()).await;
+        assert!(wrong.is_err());
+        let junk = from.path().join("junk.tar.xz");
+        fs::write(&junk, b"not an archive")?;
+        let text = extract(&junk, "x86_64-apple-darwin", to.path())
+            .await
+            .err()
+            .map(|e| e.to_string())
+            .unwrap_or_default();
+        assert!(text.contains("tar could not unpack"), "{text}");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn an_executable_that_fails_or_cannot_run_says_nothing() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let exe = dir.path().join("kleya");
+        fs::write(&exe, "#!/bin/sh\nexit 3\n")?;
+        fs::set_permissions(&exe, fs::Permissions::from_mode(0o755))?;
+        assert!(says(&exe, &["--version"]).await.is_err());
+        fs::write(&exe, [0x7f, b'E', b'L', b'F', 0, 0, 0, 0])?;
+        assert!(says(&exe, &["--version"]).await.is_err());
+        assert!(says(&dir.path().join("missing"), &[]).await.is_err());
+        Ok(())
+    }
+}

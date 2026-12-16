@@ -98,6 +98,11 @@ mod tests {
             assert_eq!(script.contains("tic -x"), enabled);
             assert!(script.contains("systemctl start --no-block"));
             assert!(script.contains("sha256sum -c"));
+            // The service runs from a directory it can write, and a pushed
+            // one that fails is replaced before the next start.
+            assert!(script.contains("ExecStart=/opt/kleya/bin/kleya service"));
+            assert!(script.contains("-o ec2-user -g ec2-user \"$work/kleya\" /opt/kleya/bin/kleya"));
+            assert!(script.contains("ExecStartPre=/usr/local/libexec/kleya-restore"));
             assert!(!script.contains("KLEYA_ARM_URL"));
             super::super::encode::encode_user_data(&script)?;
         }

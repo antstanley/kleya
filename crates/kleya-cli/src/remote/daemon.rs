@@ -1,10 +1,12 @@
 //! Remote systemd entry point and the authenticated operation loop.
 use super::{
-    failure, invalid, pairing,
+    failure, invalid,
+    pairing::{self, Greeted},
     process::{self, Settings},
     storage::{self, JobInput, MachineStore},
     terminal,
     trust::{self, Binding, State},
+    update::{self, Seat},
     wire::{self, channel_error, protocol, Control, Frame, Request},
 };
 use iroh::{endpoint::Connection, Endpoint};
@@ -100,7 +102,7 @@ pub async fn run(fingerprint: bool, cancel: CancellationToken) -> Result<()> {
         println!("{}", super::digest(key.public().as_bytes()));
         return Ok(());
     }
-    let _lock = trust::lock(state)?;
+    let lock = trust::lock(state)?;
     let config: ServiceConfig = serde_json::from_slice(&storage::read(
         Path::new("/etc/kleya-service.json"),
         FRAME_MAX,
@@ -119,12 +121,21 @@ pub async fn run(fingerprint: bool, cancel: CancellationToken) -> Result<()> {
         state,
         home: Path::new(HOME),
     };
+    let seat = Seat::current()?;
     let result = tokio::select! {
-    ()=cancel.cancelled()=>Ok(()),
-    result=serve(&endpoint,&mut binding,&path,&machine)=>result,
+    ()=cancel.cancelled()=>Ok(Ended::Stopped),
+    result=serve_from(&endpoint,&mut binding,&path,&machine,Some(&seat))=>result,
     };
     wire::close(&endpoint).await;
-    result
+    if result? == Ended::Replaced {
+        // The new executable takes the state lock itself.
+        drop(lock);
+        let e = seat.restart();
+        tracing::error!("could not start the pushed service, restoring the previous one: {e}");
+        seat.restore()?;
+        return Err(e);
+    }
+    Ok(())
 }
 
 fn bind_service(
@@ -180,14 +191,49 @@ fn retry_delay(base: &mut Duration, random: u8) -> Duration {
     wait
 }
 
+/// How a service stops serving.
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum Ended {
+    /// Revoked, or told to stop.
+    Stopped,
+    /// A pushed executable is in place and this process gives way to it.
+    Replaced,
+}
+
 pub(super) async fn serve(
     endpoint: &Endpoint,
     b: &mut Binding,
     path: &Path,
     machine: &MachineStore<'_>,
 ) -> Result<()> {
+    serve_from(endpoint, b, path, machine, None).await.map(|_| ())
+}
+
+fn unconfirmed() -> Error {
+    failure(
+        "no controller completed a handshake with this pushed service in time: exiting so that \
+         the previous service is restored",
+    )
+}
+
+/// With a `seat` the service can be replaced by its controller, and one
+/// that was just put in place must be seen working by a controller within
+/// [`update::PROBATION`] or it exits, for the unit to restore the last.
+pub(super) async fn serve_from(
+    endpoint: &Endpoint,
+    b: &mut Binding,
+    path: &Path,
+    machine: &MachineStore<'_>,
+    seat: Option<&Seat>,
+) -> Result<Ended> {
     let mut delay = Duration::from_secs(1);
+    let mut probation = seat
+        .filter(|seat| seat.on_probation())
+        .map(|_| tokio::time::Instant::now() + update::PROBATION);
     while b.state != State::Revoked {
+        if probation.is_some_and(|until| tokio::time::Instant::now() >= until) {
+            return Err(unconfirmed());
+        }
         // A dial that began while the controller was offline keeps trying stale
         // paths until the transport gives up. Bound it so a returning
         // controller is found by a fresh attempt.
@@ -196,12 +242,29 @@ pub(super) async fn serve(
             let paired =
                 tokio::time::timeout(Duration::from_secs(90), authenticate(endpoint, &c, b, path))
                     .await;
-            if let Ok(Ok(mut channel)) = paired {
-                delay = Duration::from_secs(1);
-                tokio::select! {
-                _=wire::heartbeat(&c,false)=>(),
-                _=session(&c,&mut channel,b,path,machine,cloud_ready)=>(),
+            let mut replaced = false;
+            match paired {
+                Ok(Ok(Greeted::Session(mut channel))) => {
+                    delay = Duration::from_secs(1);
+                    if let Some(seat) = seat {
+                        seat.confirm()?;
+                        probation = None;
+                    }
+                    tokio::select! {
+                    _=wire::heartbeat(&c,false)=>(),
+                    _=session(&c,&mut channel,b,path,machine,cloud_ready)=>(),
+                    }
                 }
+                Ok(Ok(Greeted::Update(mut channel))) => {
+                    delay = Duration::from_secs(1);
+                    replaced = replace(&mut channel, b, seat).await;
+                }
+                _ => (),
+            }
+            if replaced {
+                // The controller closes once it has read the answer.
+                let _ = tokio::time::timeout(Duration::from_secs(5), c.closed()).await;
+                return Ok(Ended::Replaced);
             }
             c.close(0u32.into(), b"finished");
         }
@@ -210,7 +273,24 @@ pub(super) async fn serve(
         }
         tokio::time::sleep(retry_delay(&mut delay, trust::random()?[0])).await;
     }
-    Ok(())
+    Ok(Ended::Stopped)
+}
+
+/// Take a pushed executable. Whatever goes wrong, the service that runs
+/// goes on running, so a failure here is logged and is not one of serving.
+async fn replace(channel: &mut Control, b: &Binding, seat: Option<&Seat>) -> bool {
+    let Some(seat) = seat else { return false };
+    let paired = b.state == State::Paired;
+    match update::accept(channel, seat, paired).await {
+        Ok(replaced) => {
+            let _ = channel.tx.finish();
+            replaced
+        }
+        Err(e) => {
+            tracing::warn!("a pushed service was not taken: {e}");
+            false
+        }
+    }
 }
 
 async fn authenticate(
@@ -218,10 +298,10 @@ async fn authenticate(
     c: &Connection,
     b: &mut Binding,
     path: &Path,
-) -> Result<Control> {
+) -> Result<Greeted> {
     let key = b.delivery_key.clone();
     let adapter = key.as_deref().map(kleya_aws::enrollment::WorkloadDelivery);
-    pairing::service(
+    pairing::greeted(
         c,
         endpoint.id(),
         b,
