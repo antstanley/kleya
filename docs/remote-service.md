@@ -19,7 +19,7 @@ When the controller is offline, the service waits 1–2 seconds, then 2–3 seco
 The CLI and the Linux service on a box must be built from the same revision of Kleya. Nothing is negotiated between them. Each end announces its revision when the service connects: the commit it was built from, with `-dirty` if the sources under `crates/`, `Cargo.toml` or `Cargo.lock` differed from that commit, or the package version for a build made outside a checkout of this repository. If the two differ, the command ends at once with exit status 74 and a message such as:
 
 ```text
-the service on i-0123456789abcdef0 is built from revision 9a0f0d94c1e2 and this kleya from revision b7abf2c510d2: update the service on the box or use the kleya of its revision (KLEYA_ALLOW_REVISION_MISMATCH=1 connects anyway)
+the service on i-0123456789abcdef0 is built from revision 9a0f0d94c1e2 and this kleya from revision b7abf2c510d2: update the service on the box with kleya remote update i-0123456789abcdef0, or use the kleya of its revision (KLEYA_ALLOW_REVISION_MISMATCH=1 connects anyway)
 ```
 
 The service writes the matching line to its log, which `journalctl -u kleya` shows on the box. A box that is stopped or unreachable still ends with `service readiness deadline exceeded` after up to 15 minutes.
