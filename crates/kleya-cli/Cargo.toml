@@ -45,11 +45,16 @@ md-5 = "0.11"
 hex = "0.4"
 base64 = { workspace = true }
 shellexpand = "3"
+blake3 = "1"
+semver = "1"
+reqwest = { version = "0.13", default-features = false, features = ["rustls-no-provider", "http2"] }
+rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std"] }
 
 [dev-dependencies]
 async-trait = { workspace = true }
 tokio = { workspace = true, features = ["macros", "rt-multi-thread", "test-util"] }
 kleya-core = { path = "../kleya-core", features = ["test-support"] }
+kleya-bootstrap-assets = { path = "../kleya-bootstrap-assets" }
 
 [[test]]
 name = "streams"

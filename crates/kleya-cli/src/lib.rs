@@ -17,3 +17,4 @@ pub mod logging;
 pub mod remote;
 mod session;
 pub mod ssh_probe;
+pub mod update;

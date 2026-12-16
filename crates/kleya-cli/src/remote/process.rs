@@ -18,6 +18,7 @@ use std::{
     os::unix::process::ExitStatusExt,
     path::{Path, PathBuf},
     process::Stdio,
+    sync::{Condvar, Mutex, PoisonError},
     time::Duration,
 };
 use tokio::{
@@ -79,11 +80,50 @@ impl Group {
         self.0 = None;
     }
 }
+/// Groups that were told to end and are still to be killed if they do not.
+/// The thread that does it dies with the process image, so a service that
+/// is about to become another executable waits for this first, see
+/// [`settle`]. Otherwise a program that ignores the first signal would
+/// outlive the command that started it for as long as the unit runs.
+static ESCALATING: (Mutex<usize>, Condvar) = (Mutex::new(0), Condvar::new());
+
+fn escalating() -> std::sync::MutexGuard<'static, usize> {
+    ESCALATING.0.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// One group on its way out. Counted until its thread is done with it.
+struct Escalation;
+impl Escalation {
+    fn begin() -> Self {
+        *escalating() += 1;
+        Self
+    }
+}
+impl Drop for Escalation {
+    fn drop(&mut self) {
+        let mut left = escalating();
+        *left = left.saturating_sub(1);
+        ESCALATING.1.notify_all();
+    }
+}
+
+/// Wait until every group that was told to end has ended or been killed,
+/// for at most `limit`. Returns whether that is so.
+pub(super) fn settle(limit: Duration) -> bool {
+    let (left, _) = ESCALATING
+        .1
+        .wait_timeout_while(escalating(), limit, |left| *left > 0)
+        .unwrap_or_else(PoisonError::into_inner);
+    *left == 0
+}
+
 impl Drop for Group {
     fn drop(&mut self) {
         if let Some(group) = self.0.take() {
             let _ = killpg(group, Signal::SIGTERM);
+            let escalation = Escalation::begin();
             std::thread::spawn(move || {
+                let _escalation = escalation;
                 for _ in 0..50 {
                     if killpg(group, None).is_err() {
                         return;
@@ -382,5 +422,47 @@ pub async fn pty(
     result=run=>{let code=result?;group.complete();Ok(code)}
     result=feed=>{result?;Err(protocol())}
     result=control=>result,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::{io::BufRead as _, os::unix::process::CommandExt as _};
+
+    /// A command's program ignores the signal that ends it and is killed
+    /// five seconds later, by a thread. A service that becomes a pushed
+    /// executable within those seconds takes the thread with it, so it
+    /// waits for the thread first.
+    #[test]
+    fn a_group_that_ignores_the_first_signal_is_gone_once_the_service_has_settled() -> Result<()> {
+        let mut child = std::process::Command::new("sh")
+            .args(["-c", "trap '' TERM; echo ready; sleep 20"])
+            .process_group(0)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .spawn()?;
+        // The trap is in place once it says so.
+        let out = child.stdout.take().ok_or_else(protocol)?;
+        let mut line = String::new();
+        io::BufReader::new(out).read_line(&mut line)?;
+        assert_eq!(line.trim(), "ready");
+        drop(Group::new(Some(child.id()))?);
+        assert!(child.try_wait()?.is_none());
+        assert!(settle(Duration::from_secs(30)));
+        // The kill has been sent, and no more than its delivery is waited
+        // for here: the thread that sends it is gone once the service has
+        // become another executable.
+        let mut status = None;
+        for _ in 0..100 {
+            status = child.try_wait()?;
+            if status.is_some() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let status = status.ok_or_else(protocol)?;
+        assert_eq!(status.signal(), Some(Signal::SIGKILL as i32));
+        Ok(())
     }
 }

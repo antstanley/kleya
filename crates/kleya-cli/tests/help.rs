@@ -47,7 +47,8 @@ fn complete_tree_before_setup() {
             "connect",
             "terminate",
             "config",
-            "completions"
+            "completions",
+            "update"
         ]
     );
     cmd.build();

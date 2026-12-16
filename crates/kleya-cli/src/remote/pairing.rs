@@ -12,6 +12,7 @@ use kleya_core::{
     Result,
 };
 use std::{path::Path, time::Duration};
+use tokio::io::AsyncReadExt as _;
 use zeroize::Zeroizing;
 
 const WINDOW: Duration = Duration::from_secs(60);
@@ -222,7 +223,17 @@ fn differs(theirs: &str) {
     );
 }
 
+/// What a controller wants of a service it has greeted.
+pub enum Greeted {
+    /// A session, on a control stream both ends have committed to.
+    Session(Control),
+    /// To replace this service, see [`super::update`]. Nothing was committed.
+    Update(Control),
+}
+
 /// A committed controller can repeat commit after losing an acknowledgement.
+/// A controller that asks for an update instead is refused here: only a
+/// service that can replace itself takes that, through [`greeted`].
 pub async fn service(
     c: &Connection,
     local: EndpointId,
@@ -230,6 +241,19 @@ pub async fn service(
     path: &Path,
     provider: Option<&dyn EnrollmentProvider>,
 ) -> Result<Control> {
+    match greeted(c, local, b, path, provider).await? {
+        Greeted::Session(channel) => Ok(channel),
+        Greeted::Update(_) => Err(protocol()),
+    }
+}
+
+pub async fn greeted(
+    c: &Connection,
+    local: EndpointId,
+    b: &mut Binding,
+    path: &Path,
+    provider: Option<&dyn EnrollmentProvider>,
+) -> Result<Greeted> {
     let mut said = false;
     let result = paired(c, local, b, path, provider, &mut said).await;
     if result.is_err() && !said {
@@ -248,7 +272,7 @@ async fn paired(
     path: &Path,
     provider: Option<&dyn EnrollmentProvider>,
     said: &mut bool,
-) -> Result<Control> {
+) -> Result<Greeted> {
     if b.controller != c.remote_id()
         || b.state == State::Revoked
         || b.service.is_some_and(|id| id != local)
@@ -257,17 +281,34 @@ async fn paired(
     }
     let mut channel = Control::open(c).await?;
     greet(&mut channel, b, super::daemon::boot()?, revision::LOCAL).await?;
-    // The controller announces itself before its first frame. It is the one
+    // The controller announces itself before anything else. It is the one
     // that refuses, or goes on if its operator said so.
-    match revision::receive(&mut channel.rx).await? {
-        Some(theirs) if theirs == revision::LOCAL => (),
-        Some(theirs) => {
-            differs(&theirs);
-            *said = true;
-        }
-        None => return Err(protocol()),
+    let theirs = revision::receive(&mut channel.rx)
+        .await?
+        .ok_or_else(protocol)?;
+    // Then a frame, or the request to replace this service, which is the
+    // one thing a controller of another revision may ask of it.
+    let first = channel.rx.read_u8().await;
+    if matches!(first, Ok(first) if super::update::begins(first, &mut channel.rx).await?) {
+        return Ok(Greeted::Update(channel));
     }
-    let mut frame = channel.receive().await?;
+    if theirs != revision::LOCAL {
+        differs(&theirs);
+        *said = true;
+    }
+    let first = first?;
+    let frame = super::wire::receive_after(first, &mut channel.rx).await?;
+    commit(channel, frame, local, b, path, provider).await
+}
+
+async fn commit(
+    mut channel: Control,
+    mut frame: Frame,
+    local: EndpointId,
+    b: &mut Binding,
+    path: &Path,
+    provider: Option<&dyn EnrollmentProvider>,
+) -> Result<Greeted> {
     if let Frame::Challenge {
         envelope,
         challenge,
@@ -308,5 +349,5 @@ async fn paired(
     }
     b.commit(path, local)?;
     channel.send(&Frame::Paired).await?;
-    Ok(channel)
+    Ok(Greeted::Session(channel))
 }

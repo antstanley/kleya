@@ -262,6 +262,26 @@ Things to watch for:
 4. `kleya launch --dry-run` to confirm the resolution chain works without provisioning.
 5. `kleya launch --connect`.
 
+### "Kleya says the service on the box is built from another revision"
+
+The CLI was updated or rebuilt after the box was launched. Push the matching service to the box. It keeps the box and everything on it:
+
+```bash
+kleya remote update <box>                    # a released kleya: pushes that release's Linux service
+kleya remote update <box> --binary ./kleya   # any other build: a Linux executable of the same commit
+```
+
+The command prints `updated <id> from revision … to …` once the box has come back on the new service. Exit 74 with "came back running the service of revision …" means the box restored its previous service: nothing is broken, read the message and `journalctl -u kleya` on the box before retrying. A box launched before `remote update` existed answers "did not answer the request to update" and has to be relaunched. Do not reach for `KLEYA_ALLOW_REVISION_MISMATCH=1` to do ordinary work.
+
+### "Update kleya itself"
+
+```bash
+kleya update --check   # what is installed, what is available, no change
+kleya update --yes     # replace this kleya with the newest release
+```
+
+Without `--yes` it asks, and with no terminal it refuses (exit 2) instead of going ahead, so always pass `--yes` when you run it for the user after they agreed, never before. It refuses a release that publishes no BLAKE3 digests (every release up to `v0.1.0-rc.4`) and a `kleya` installed by a package manager. Afterwards run `kleya remote update <box>` for each running box.
+
 ## Things to be careful about
 
 - **Termination is irreversible.** Spot instances don't have stop/start, only terminate. EBS data goes with them. Don't pass `--yes` autonomously.
@@ -288,6 +308,9 @@ kleya template delete <name> [--yes]
 
 kleya config show
 kleya config path
+
+kleya update [--check] [--yes] [--version <v>] [--pre]     # alias: kleya upgrade
+kleya remote update <box> [--binary <linux-executable>]
 
 # global flags valid on every command
 --config <path> --profile <p> --region <r> -v|--verbose

@@ -42,6 +42,8 @@ curl --proto '=https' --tlsv1.2 -LsSf \
 
 Installs `kleya` to `~/.cargo/bin/` (or `~/.local/bin/`, whichever is on your PATH).
 
+Once installed, `kleya update` moves it to the newest release and `kleya remote update BOX` moves a box's service to match. See [Update Kleya and the service on a box](docs/remote-service.md#update-kleya-and-the-service-on-a-box).
+
 ### Manual download
 
 Grab the right tarball from [the releases page](https://github.com/antstanley/kleya/releases) for your target:
@@ -51,7 +53,7 @@ Grab the right tarball from [the releases page](https://github.com/antstanley/kl
 - `kleya-cli-x86_64-apple-darwin.tar.xz`
 - `kleya-cli-aarch64-apple-darwin.tar.xz`
 
-Each tarball contains a single `kleya` binary. A matching `.sha256` checksum file is published alongside each tarball; `sha256.sum` aggregates all of them.
+Each tarball contains a single `kleya` binary. A matching `.sha256` checksum file is published alongside each tarball; `sha256.sum` aggregates all of them. From the release after `v0.1.0-rc.4` on, `blake3.sum` lists a BLAKE3 digest for every file of the release. `kleya update` accepts a download only by that digest.
 
 ### From source
 
@@ -256,6 +258,15 @@ kleya config show       # print file values and defaults as TOML before CLI over
 kleya config path       # print the path of the file that was actually loaded (or "<defaults; no file loaded>")
 ```
 
+### `kleya update`
+
+```bash
+kleya update [--check] [--yes] [--version <v>] [--pre]   # alias: kleya upgrade
+kleya remote update <box> [--binary <file>]
+```
+
+`kleya update` replaces this `kleya` with the newest release after showing both versions and asking. `--check` only reports. `--yes` skips the question, and without a terminal the command refuses unless it is given. `kleya remote update` pushes the service of this `kleya`'s revision to a paired box and waits until the box has come back running it. Both verify what they install with BLAKE3. Details, limits and recovery are in [docs/remote-service.md](docs/remote-service.md#update-kleya-and-the-service-on-a-box).
+
 ## Agent skill (optional)
 
 If you drive kleya from a coding agent (Claude Code, Cursor, OpenCode, Codex), you can install a companion **skill** that teaches the agent the launch / connect / templates / unattended-handoff workflows so it stops reaching for raw `aws ec2` commands.
@@ -346,6 +357,7 @@ value = "gpu-experiments"
 | `KLEYA_PROVIDER` | Select the provider. Only `aws` is supported. |
 | `KLEYA_REGION` | Provider region (overrides `default_region`). AWS adapter passes this to the SDK. |
 | `KLEYA_LOG_FORMAT` | `text` (default) or `json` |
+| `KLEYA_UPDATE_API_URL` | HTTPS endpoint with GitHub's releases API that `kleya update` and `kleya remote update` read instead of `api.github.com`, for a mirror. |
 | `AWS_*` | Standard AWS SDK env vars (`AWS_ACCESS_KEY_ID`, `AWS_PROFILE`, …) — honoured by the SDK itself. |
 
 ## Exit codes
@@ -354,7 +366,7 @@ value = "gpu-experiments"
 |---|---|
 | 0 | Success |
 | 1 | User-data exceeds limits |
-| 2 | Config invalid / pre-flight check failed |
+| 2 | Config invalid / pre-flight check failed, or `kleya update` without `--yes` and without a terminal |
 | 3 | Instance, template, default VPC or subnet missing |
 | 4 | Handle ambiguous (multiple instances match the name) |
 | 5 | SSH not ready within timeout (default 180s) |

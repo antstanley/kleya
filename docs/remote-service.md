@@ -19,12 +19,12 @@ When the controller is offline, the service waits 1–2 seconds, then 2–3 seco
 The CLI and the Linux service on a box must be built from the same revision of Kleya. Nothing is negotiated between them. Each end announces its revision when the service connects: the commit it was built from, with `-dirty` if the sources under `crates/`, `Cargo.toml` or `Cargo.lock` differed from that commit, or the package version for a build made outside a checkout of this repository. If the two differ, the command ends at once with exit status 74 and a message such as:
 
 ```text
-the service on i-0123456789abcdef0 is built from revision 9a0f0d94c1e2 and this kleya from revision b7abf2c510d2: update the service on the box or use the kleya of its revision (KLEYA_ALLOW_REVISION_MISMATCH=1 connects anyway)
+the service on i-0123456789abcdef0 is built from revision 9a0f0d94c1e2 and this kleya from revision b7abf2c510d2: update the service on the box with kleya remote update i-0123456789abcdef0, or use the kleya of its revision (KLEYA_ALLOW_REVISION_MISMATCH=1 connects anyway)
 ```
 
 The service writes the matching line to its log, which `journalctl -u kleya` shows on the box. A box that is stopped or unreachable still ends with `service readiness deadline exceeded` after up to 15 minutes.
 
-A box installs its service once, at launch, from the artifact you pinned. To move a box to a new revision, launch a new box from the new artifact, or replace `/usr/local/bin/kleya` on the box and run `sudo systemctl restart kleya`. Kleya opens no other way into a service box, so the replacement has to travel through a command, and a rebuilt CLI is refused by every box it launched earlier. For that, and for trying a change to the CLI against a running box, set `KLEYA_ALLOW_REVISION_MISMATCH=1`. The command then works with the service as it is and prints a warning each time. If even the greeting of that service cannot be read, the command is refused all the same and the message says so. The two revisions may not understand each other, so use it to update the box and not for other work. Two builds from different uncommitted changes to one commit carry the same revision and are not told apart.
+A box installs its service at launch from the artifact you pinned, and a rebuilt or updated CLI is refused by every box it launched earlier. Move such a box to the CLI's revision with [`kleya remote update`](#update-kleya-and-the-service-on-a-box), which is the one command that works across the difference. `KLEYA_ALLOW_REVISION_MISMATCH=1` is still there for trying a change to the CLI against a running box: the command then works with the service as it is and prints a warning each time. If even the greeting of that service cannot be read, the command is refused all the same and the message says so. The two revisions may not understand each other, so do not use it for other work. Two builds from different uncommitted changes to one commit carry the same revision and are not told apart.
 
 The local daemon is checked the same way. After you update or rebuild the CLI, a daemon started by the earlier build is still running, and the next command reports both revisions and asks you to run `kleya daemon stop`. The command after that starts the new daemon. The override does not apply to the daemon.
 
@@ -38,6 +38,48 @@ A single stream is no longer held to about 130 Mbit/s on a long path. Between tw
 Kleya uses a direct path between the controller and the box whenever one can be established and falls back to an iroh relay otherwise. The public relays throttle each endpoint, in these measurements to about 1 Mbit/s, and no setting in Kleya changes that. Over a relay 100 MB of random bytes took 14 minutes with either release, and 100 MB of CSV took 846 seconds before and 264 seconds with compression. To time your own path, see the header of `scripts/wire-bench.py`.
 
 The service manages processes directly. Everything you run shares the development user's files, network, sudo and instance-role access. Use only trusted jobs, tools and configuration. Keep secrets out of documents and command lines.
+
+## Update Kleya and the service on a box
+
+`kleya update`, or `kleya upgrade`, replaces the `kleya` you are running with a [published release](https://github.com/antstanley/kleya/releases). It prints the installed and the available version, checks that the executable can be replaced, asks, and only then downloads.
+
+```sh
+kleya update --check          # report both versions and change nothing
+kleya update                  # ask, then replace this kleya with the newest release
+kleya update --yes            # the same without asking, for scripts
+kleya update --version 0.1.0  # install that release, even an older one
+kleya update --pre            # also consider prereleases
+```
+
+- A prerelease such as `0.1.0-rc.5` is offered only to a `kleya` that is itself a prerelease, or with `--pre`. Versions are compared as semantic versions, so `0.1.0` is newer than `0.1.0-rc.5`.
+- Without `--yes` the command asks, with no as the default. If standard input is not a terminal it refuses with exit status 2 and changes nothing. Declining ends with exit status 10.
+- The download is the release archive for the platform this `kleya` was built for. It is fetched over HTTPS only, and a redirect to anything else is refused. It is accepted only if its BLAKE3 digest is the one the release lists in `blake3.sum`. A release without that file is refused, which includes every release up to `v0.1.0-rc.4`: install those with their installer script. The release pipeline produces no signature or attestation, so there is none to check. The digest comes from the same place as the archive and guards against a damaged or substituted download, not against a release that was itself tampered with.
+- The new executable is written beside the old one, run once there (`--version`) and must name the release's version. It is then flushed and renamed over the old one, keeping the old file's mode, so there is never a partly written `kleya` on disk. The archive is unpacked by the system's `tar`, which needs xz support.
+- A `kleya` under Homebrew, Nix, snap or a system directory such as `/usr/bin` is left to its package manager. A directory you cannot write to is reported before anything is downloaded.
+- `KLEYA_UPDATE_API_URL` names another HTTPS endpoint with GitHub's releases API, for a mirror.
+
+After an update the command stops the local daemon the earlier `kleya` left running. If a command is using it, run `kleya daemon stop` yourself afterwards. Every box you launched earlier still runs the service of the earlier revision and is refused until you update it:
+
+```sh
+kleya remote update dev                       # push the release of this kleya's version
+kleya remote update dev --binary ./kleya      # push a Linux executable you built
+```
+
+`kleya remote update` moves the service on a paired box to the revision of the `kleya` you run, whatever revision the box runs now. It needs no SSH and no other way in: the executable travels over the connection the box makes to you, authenticated by the same pairing as every other command.
+
+1. The command stops the local daemon and waits for the box to connect. A box that already runs your revision is sent nothing. The command still completes a handshake with it, so a service that an interrupted `kleya remote update` left unconfirmed is confirmed and kept.
+2. The box names the platform it was built for. Without `--binary`, the command downloads the release of its own version for that platform, verified as above. That only works for a `kleya` that is itself that release: one built from any other commit is told so before it connects, and needs `--binary` with a Linux executable built from the same commit for the box's architecture (`cargo build --locked --release --bin kleya` on AL2023, see below).
+3. The box receives the executable beside its own and accepts it only if its BLAKE3 digest is the one announced and if, run on the box, it names your revision. Otherwise the box keeps its service and the command reports why.
+4. The box keeps the executable it replaces as `/opt/kleya/bin/kleya.previous`, renames the new one into place and becomes it without a restart of the unit, so programs the service started earlier, such as a Rex session, keep running. No operation is in progress at that moment, because a box serves one connection at a time and this one carries only the update. A program of an earlier command that ignored the signal to end is killed first, which can delay the switch by a few seconds.
+5. The command waits up to four minutes for the box to connect again and completes a handshake with it, then prints `updated i-… from revision … to …`. That handshake is what the box waits for: a new service that no controller has seen working within two minutes exits, even if it hangs while starting, and systemd puts the previous executable back before the next start. The same happens if the new service fails to start. The command then reports that the box came back on its old revision, or that it has not come back, with exit status 74.
+
+If you interrupt the command after the box took the update, the box restores its previous service two minutes later unless another command of the new revision reaches it first. A box launched before this release cannot take an update: its service does not know the request and its executable sits in a directory only root can write. Launch a new box, or as a last resort replace `/usr/local/bin/kleya` on it with `KLEYA_ALLOW_REVISION_MISMATCH=1 kleya remote exec` and `sudo`, then `sudo systemctl restart kleya`. 
+
+A pushed service that stops for any reason before it is confirmed is replaced by the previous one, also when it exits without an error: the unit counts a stop during the probation as a failure and starts again. If you run `systemctl stop kleya` on the box during a probation, the unit shows as failed and stays stopped, and the previous service is restored when it is next started.
+
+The service's executable and `/opt/kleya/bin` belong to `ec2-user`, because the service replaces its own executable, and `/usr/local/bin/kleya` links to it. So `root` running `kleya` on a box runs a file `ec2-user` can replace. On a Kleya box `ec2-user` has passwordless `sudo` and this gives it nothing it lacks. If you remove that, treat this layout as a path from `ec2-user` to root.
+
+The update exchange is the same in every revision from this one on. It is kept apart from the rest of the protocol for that reason, and carries nothing but an executable that the paired controller, which may already run any program on the box, wants the box to run as its service.
 
 ## Prepare a release
 
