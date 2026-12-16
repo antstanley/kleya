@@ -34,6 +34,10 @@ pub const STDERR: u8 = 3;
 pub const MACHINE: u8 = 4;
 pub const JOB: u8 = 5;
 pub const SCRIPT: u8 = 6;
+/// File contents from the box to the controller.
+pub const FETCH: u8 = 7;
+/// File contents from the controller to the box.
+pub const STORE: u8 = 8;
 
 #[must_use]
 pub fn channel_error<T>(_: T) -> Error {
@@ -122,6 +126,14 @@ impl Payload {
     }
 }
 
+/// Length and BLAKE3 digest of a run of file bytes, counted from the first byte.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Sum {
+    pub size: u64,
+    pub blake3: String,
+}
+
 #[derive(Clone, Copy, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Size {
@@ -150,6 +162,22 @@ pub enum Request {
     },
     Terminal(Vec<String>),
     Revoke,
+    /// Send one regular file. `resume` describes bytes the controller holds.
+    Fetch {
+        path: String,
+        resume: Option<Sum>,
+        /// The file's stream is one zstd frame.
+        zstd: bool,
+    },
+    /// Receive one regular file. `name` is used when `path` is a directory.
+    Store {
+        path: String,
+        name: String,
+        mode: u32,
+        force: bool,
+        /// The file's stream is one zstd frame.
+        zstd: bool,
+    },
 }
 
 #[derive(Serialize, Deserialize)]
@@ -190,6 +218,14 @@ pub enum Frame {
     Parked,
     Close,
     Closed,
+    /// A file transfer may begin. Its stream starts at `offset`.
+    File {
+        size: u64,
+        mode: u32,
+        offset: u64,
+    },
+    /// Every byte of a file transfer has been written to its stream.
+    Sent(Sum),
     /// From the local daemon only: the parked session did not answer, and
     /// nothing sent on it since the lease began will be answered.
     Stale,

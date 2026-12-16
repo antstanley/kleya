@@ -3,7 +3,7 @@
 use super::{
     broker::Halt,
     controller::{self, Action},
-    failure, invalid,
+    copy, failure, invalid,
     pairing::Admission,
     push::{self, Origin},
     registry::{Pending, Registry},
@@ -532,6 +532,13 @@ impl<'a> Operator<'a> {
                 }
                 Action::Revoke
             }
+            Some(RemoteCommand::Copy {
+                source,
+                dest,
+                force,
+                resume,
+                ..
+            }) => copy::plan(source, dest, *force, *resume)?,
         };
         op.validate()?;
         self.session(binding, vec![op], manual, until).await

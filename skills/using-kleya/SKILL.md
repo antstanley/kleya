@@ -25,7 +25,7 @@ kleya remote harness dev --pty -- claude
 kleya connect dev
 ```
 
-Print the assigned name and ID. Service mode supports `--machine FILE` and `--remote-job FILE` before optional `--connect`. Use `remote configure HANDLE FILE` to replace machine settings and `remote apply HANDLE FILE` to submit a job explicitly. Confirm the outcome before repeating interrupted work. PTY and connect require a terminal. Use `remote terminal HANDLE -- PROGRAM` with an installed adapter for detached sessions.
+Print the assigned name and ID. Service mode supports `--machine FILE` and `--remote-job FILE` before optional `--connect`. Use `remote configure HANDLE FILE` to replace machine settings and `remote apply HANDLE FILE` to submit a job explicitly. Confirm the outcome before repeating interrupted work. PTY and connect require a terminal. Use `remote terminal HANDLE -- PROGRAM` with an installed adapter for detached sessions. Use `remote copy HANDLE :REMOTE_FILE LOCAL` or `remote copy HANDLE LOCAL_FILE :REMOTE` to move one file. The path on the box takes a leading colon. Add `--force` to replace an existing destination and `--resume` to continue an interrupted copy from the box. Success prints `copied N bytes blake3=HEX`. Compare it with `b3sum FILE` on either side when the user wants proof.
 
 ### Legacy SSH only
 

@@ -1,6 +1,6 @@
 //! Remote systemd entry point and the authenticated operation loop.
 use super::{
-    failure, invalid,
+    copy, failure, invalid,
     pairing::{self, Greeted},
     process::{self, Settings},
     storage::{self, JobInput, MachineStore},
@@ -351,9 +351,14 @@ pub(super) async fn session(
     let mut ready = false;
     let mut seen = HashSet::new();
     let mut starts = 0;
+    // Set after an upload the box refused. Its controller may have sent the
+    // last byte and the sum before it heard, and must still get the reason.
+    let mut refused = false;
     loop {
         let frame = ch.receive().await?;
+        let late = std::mem::take(&mut refused);
         match frame {
+            Frame::Sent(_) if late => (),
             Frame::Check if !ready => {
                 ready = check().await;
                 ch.send(&Frame::Ready(ready)).await?;
@@ -386,6 +391,7 @@ pub(super) async fn session(
                 if !ready {
                     return Err(protocol());
                 }
+                let upload = matches!(request, Request::Store { .. });
                 let response = match execute(c, ch, store, request, &id).await {
                     Ok(frame) => frame,
                     Err(e @ Error::ConfigInvalid { .. }) => Frame::Invalid(reason(&e)),
@@ -395,6 +401,7 @@ pub(super) async fn session(
                 ch.send(&response).await?;
                 if failed {
                     ready = false;
+                    refused = upload;
                 }
             }
             _ => return Err(protocol()),
@@ -507,7 +514,37 @@ async fn execute(
             Ok(Frame::Created(terminal::launch(cmd, adapter.result).await?))
         }
         Request::Revoke => Err(protocol()),
+        // Reading a file changes nothing, and its controller sends no
+        // stream. It never begins in the sense of [`Started`], so a start
+        // offered again after a session went silent is served again.
+        Request::Fetch { path, resume, zstd } => {
+            let path = locate(store, &path).await?;
+            copy::fetch(c, ch, path, resume, zstd).await
+        }
+        Request::Store {
+            path,
+            name,
+            mode,
+            force,
+            zstd,
+        } => {
+            let path = locate(store, &path).await?;
+            let upload = copy::Incoming {
+                path,
+                name,
+                mode,
+                force,
+                zstd,
+            };
+            copy::store(c, ch, upload, || begin(id)).await
+        }
     }
+}
+
+/// A copied file is found from the directory a remote command would start in.
+async fn locate(store: &MachineStore<'_>, path: &str) -> Result<std::path::PathBuf> {
+    let settings = blocking(store, |s| Settings::resolve(s.home, &s.recover()?, None)).await?;
+    copy::resolve(store.home, &settings.cwd, path)
 }
 
 struct Program {

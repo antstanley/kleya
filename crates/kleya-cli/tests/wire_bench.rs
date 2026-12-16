@@ -10,6 +10,8 @@
 //! wire_bench exec INSTANCE ARGV...     run one program, as `kleya remote exec`
 //! wire_bench pty INSTANCE ARGV...      the same under a PTY, as `remote harness --pty`
 //! wire_bench apply INSTANCE FILE       run a job document, as `kleya remote apply`
+//! wire_bench copy INSTANCE SOURCE DEST [--force|--resume]
+//!                                      copy one file, as `kleya remote copy`
 //! ```
 //!
 //! `wire_bench daemon serve` is the local daemon, which the commands above
@@ -39,7 +41,7 @@ const ACCOUNT: &str = "012345678901";
 
 fn usage() -> Error {
     Error::ConfigInvalid {
-        reason: "usage: wire_bench init|enroll|exec|pty|apply INSTANCE ARGUMENTS".into(),
+        reason: "usage: wire_bench init|enroll|exec|pty|apply|copy INSTANCE ARGUMENTS".into(),
     }
 }
 
@@ -90,6 +92,13 @@ async fn run(mut args: impl Iterator<Item = String>) -> Result<i32> {
         ("apply", [file]) => RemoteCommand::Apply {
             handle,
             file: file.into(),
+        },
+        ("copy", [source, dest, flags @ ..]) => RemoteCommand::Copy {
+            handle,
+            source: source.clone(),
+            dest: dest.clone(),
+            force: flags.iter().any(|flag| flag == "--force"),
+            resume: flags.iter().any(|flag| flag == "--resume"),
         },
         ("pty", [_, ..]) => RemoteCommand::Harness {
             handle,

@@ -1,7 +1,7 @@
 //! Local session. Only readiness has a startup deadline. Once dispatched,
 //! an operation is never automatically repeated.
 use super::{
-    codec, failure, invalid,
+    codec, copy, failure, invalid,
     pairing::Admission,
     process,
     storage::JobInput,
@@ -31,10 +31,12 @@ pub enum Action {
     Shell,
     Terminal(Vec<String>),
     Revoke,
+    Download(Box<copy::Download>),
+    Upload(Box<copy::Upload>),
 }
 
 // The service is trusted, but its text still reaches a terminal.
-fn printable(reason: &str) -> String {
+pub(super) fn printable(reason: &str) -> String {
     reason
         .chars()
         .filter(|c| !c.is_control())
@@ -247,11 +249,29 @@ impl Action {
         Ok(())
     }
 
+    /// Whether the request cannot be written before local work that waits
+    /// for a ready session. Such an action is not sent ahead of the answer
+    /// to the readiness check.
+    fn deferred(&self) -> bool {
+        matches!(self, Self::Download(copy) if copy.deferred())
+    }
+
+    /// Local work that waits until the session is admitted and ready.
+    async fn prepare(&mut self) -> Result<()> {
+        if let Self::Download(copy) = self {
+            copy.prepare().await?;
+        }
+        Ok(())
+    }
+
     /// Whether this action's streams are compressed. A terminal's echo is
     /// never held back. Above about 2 Gbit/s the compressor is slower than
     /// the link, so an operator on such a link may turn it off.
     fn zstd(&self) -> bool {
-        let pty = !matches!(self, Self::Exec(_, false));
+        let pty = !matches!(
+            self,
+            Self::Exec(_, false) | Self::Download(_) | Self::Upload(_)
+        );
         compressed(pty, std::env::var_os("KLEYA_NO_COMPRESSION").as_deref())
     }
 
@@ -276,6 +296,8 @@ impl Action {
             },
             Self::Terminal(args) => Request::Terminal(args.clone()),
             Self::Revoke => Request::Revoke,
+            Self::Download(copy) => copy.request(self.zstd()),
+            Self::Upload(copy) => copy.request(self.zstd()),
         })
     }
 
@@ -298,6 +320,8 @@ impl Action {
                 return Ok(0);
             }
             Self::Revoke => (),
+            Self::Download(copy) => return copy.run(ch, c.reader(wire::FETCH), zstd).await,
+            Self::Upload(copy) => return copy.run(ch, c.writer(wire::STORE), zstd).await,
         }
         if !matches!(response(ch.receive().await?)?, Frame::Finished(0)) {
             return Err(protocol());
@@ -341,6 +365,8 @@ impl Drop for Unconfirmed<'_> {
         if self.confirmed {
             return;
         }
+        #[cfg(test)]
+        tests::doubt();
         eprintln!(
             "outcome unknown for operation {} on {}",
             self.id, self.instance
@@ -378,6 +404,8 @@ async fn perform(
     pending: &mut Unconfirmed<'_>,
 ) -> Result<i32> {
     let revoke = matches!(action, Action::Revoke);
+    // A download changes nothing on the box, so its outcome is never in doubt.
+    let harmless = matches!(action, Action::Download(_));
     let future = action.finish(&s.link, ch);
     let result = if revoke {
         timeout_at(deadline, future)
@@ -389,7 +417,8 @@ async fn perform(
     let disconnected = matches!(&result, Err(Error::Io(e)) if matches!(e.kind(),
         io::ErrorKind::UnexpectedEof | io::ErrorKind::BrokenPipe |
         io::ErrorKind::ConnectionAborted | io::ErrorKind::ConnectionReset | io::ErrorKind::NotConnected));
-    pending.confirmed = result.is_ok()
+    pending.confirmed = harmless
+        || result.is_ok()
         || (!disconnected
             && !matches!(s.link, Link::Direct(conn) if conn.close_reason().is_some()));
     result
@@ -403,6 +432,25 @@ async fn ready(s: &Session<'_>, ch: &mut ClientControl, deadline: Instant) -> Re
         .map_err(|_| expired(true))??;
     s.stale.set(matches!(reply, Frame::Stale));
     Ok(matches!(reply, Frame::Ready(true)))
+}
+
+/// Do the local work an action needs before its request can be written. It
+/// waits for the answer to the readiness check, so a session that is
+/// refused, not ready or found dead costs none of it.
+async fn prepared(
+    s: &Session<'_>,
+    ch: &mut ClientControl,
+    action: &mut Action,
+    deadline: Instant,
+    unread: &mut bool,
+) -> Result<()> {
+    if !action.deferred() {
+        return Ok(());
+    }
+    if std::mem::take(unread) && !ready(s, ch, deadline).await? {
+        return Err(unready());
+    }
+    action.prepare().await
 }
 
 /// The readiness check and the first operation leave together, so a ready
@@ -424,8 +472,10 @@ async fn operations(
     let mut code = 0;
     let mut id = s.first.to_owned();
     actions.retain(|action| !matches!(action, Action::Enroll));
-    while let Some(action) = actions.front() {
+    while let Some(action) = actions.front_mut() {
+        prepared(s, ch, action, deadline, &mut unread).await?;
         let revoke = matches!(action, Action::Revoke);
+        let harmless = matches!(action, Action::Download(_));
         let request = action.request()?;
         let start = Frame::Start {
             id: id.clone(),
@@ -433,7 +483,7 @@ async fn operations(
         };
         ch.send(&start).await?;
         let mut pending = Unconfirmed {
-            confirmed: false,
+            confirmed: harmless,
             id: &id,
             instance: &a.record.instance,
         };
@@ -515,7 +565,9 @@ pub async fn run(
 /// service that may have begun it is the one still running. A service does
 /// not begin an operation that carries a stream until that stream arrives,
 /// and this end sends none on a session it has not heard from, so such an
-/// operation is still accepted there.
+/// operation is still accepted there. A download sends no stream and
+/// changes nothing on the box, so the service never counts it as begun and
+/// serves it again, and so does a service that has restarted since.
 async fn attempts(
     root: &std::path::Path,
     a: &mut Admission<'_>,
@@ -530,8 +582,11 @@ async fn attempts(
         let lease = timeout_at(deadline, super::broker::acquire(root, a, work))
             .await
             .map_err(|_| expired(work))??;
-        // The silent session was offered a start only if an operation waits.
-        let offered = actions.iter().any(|op| !matches!(op, Action::Enroll));
+        // The silent session was offered the first operation that waits, if
+        // any. A download is not in doubt whichever service was offered it:
+        // it changed nothing there, and a resumed one was not sent at all.
+        let first_up = actions.iter().find(|op| !matches!(op, Action::Enroll));
+        let offered = first_up.is_some_and(|op| !matches!(op, Action::Download(_)));
         if offered && stale.is_some_and(|boot| boot != lease.boot) {
             eprintln!(
                 "outcome unknown for operation {first} on {}",
@@ -570,13 +625,26 @@ pub(super) async fn local(
     tokio::select! {
         biased;
         ()=cancel.cancelled()=>Err(Error::Cancelled{instance}),
-        result=attempts(root,a,actions,deadline)=>result,
+        result=Box::pin(attempts(root,a,actions,deadline))=>result,
     }
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
+
+    thread_local! {
+        /// How many operations this thread reported as of unknown outcome.
+        static DOUBTED: Cell<usize> = const { Cell::new(0) };
+    }
+    pub(super) fn doubt() {
+        DOUBTED.with(|count| count.set(count.get() + 1));
+    }
+    /// A test's invocations run on its own thread, so the count is its own.
+    pub(in crate::remote) fn doubted() -> usize {
+        DOUBTED.with(Cell::get)
+    }
+
     #[test]
     fn pipes_are_compressed_unless_the_operator_opts_out() {
         use std::ffi::OsStr;
@@ -590,6 +658,28 @@ mod tests {
         assert!(!Action::Shell.zstd());
         assert!(!Action::Exec(vec!["x".into()], true).zstd());
         assert!(!Action::Revoke.zstd());
+    }
+    #[test]
+    fn a_copy_asks_for_the_compression_its_stream_uses_in_both_directions() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let (source, dest) = (dir.path().join("source"), dir.path().join("dest"));
+        std::fs::write(&source, b"data")?;
+        let (source, dest) = (source.to_str(), dest.to_str());
+        let (source, dest) = (source.ok_or_else(protocol)?, dest.ok_or_else(protocol)?);
+        let opted_out = std::env::var_os("KLEYA_NO_COMPRESSION").is_some_and(|v| v == "1");
+        for action in [
+            copy::plan(":file", dest, false, false)?,
+            copy::plan(source, ":", false, false)?,
+        ] {
+            // The stream is packed by this answer, and the box by the request.
+            assert_eq!(action.zstd(), !opted_out);
+            let (Request::Fetch { zstd, .. } | Request::Store { zstd, .. }) = action.request()?
+            else {
+                return Err(protocol());
+            };
+            assert_eq!(zstd, action.zstd());
+        }
+        Ok(())
     }
     #[test]
     fn labels_every_line_across_split_reads() -> io::Result<()> {

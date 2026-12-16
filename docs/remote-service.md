@@ -153,6 +153,40 @@ For `kleya remote apply dev job.json`, place `prepare.sh` next to the local docu
 {"version":1,"env":{"RUST_BACKTRACE":"1"},"script":"prepare.sh","commands":[["git","--version"],["rustc","--version"]]}
 ```
 
+## Copy files
+
+```sh
+kleya remote copy dev :build/out.tar.zst ./out.tar.zst
+kleya remote copy dev :~/logs/run.csv ./logs/
+kleya remote copy dev ./patch.diff :
+kleya remote copy dev :data/big.bin . --resume
+```
+
+`kleya remote copy HANDLE SOURCE DEST` copies one regular file. Write the path on the box with a leading colon. Exactly one of the two paths has one. A relative path on the box starts in the directory a `remote exec` command starts in, which is the machine `cwd` or the development home. `:~/` means the development home and a lone `:` means that starting directory. Your shell leaves `~` alone after a colon. The box reads and writes as the development user, so a copy reaches only what a command run there could reach. Symlinks are followed. Directories, pipes and devices are refused.
+
+A copy goes through the same account check, trust record and readiness check as every other remote command, and works with or without the local daemon. It is binary safe and has no size limit. The file's stream is compressed with zstd like a program's pipes, and `KLEYA_NO_COMPRESSION=1` turns that off for a file that does not compress on a link faster than about 2 Gbit/s. The digest is always of the file's own bytes. Each end holds about 1.5 MiB of the file itself, and the transport may hold up to 64 MiB more for a receiver that has stopped reading. A copy moves at the rate of `remote exec cat`: between London and Virginia 1 GiB took 2.9 to 4.5 seconds from the box through the local daemon, random bytes or CSV, compressed or not.
+
+The receiving end writes a temporary file beside the destination and hashes what it writes. The sending end reports the length and BLAKE3 digest of what it read. Only when both match does the file get its final name, after an fsync and with the source's permission bits. Ownership and timestamps are not copied. A lost connection, Ctrl-C or a failed check removes the temporary file and leaves the destination name as it was. When the box cannot store an upload, for example because its disk is full, it stops the transfer at once and the command ends with the box's reason instead of sending the rest. Measured to a full filesystem, a 1 GiB upload ended in under a second with about 0.5 MiB sent. On success the command prints `copied N bytes blake3=HEX`, which you can compare with `b3sum FILE` on either side. `b3sum` is not part of a base system. Install it with `cargo install b3sum` or from your package manager.
+
+An existing destination file is never replaced unless you pass `--force`. A destination that is a directory receives the file under its source name. Without `--force` a copy fails with status 2 before anything is transferred, and again at the last step if the file appeared in the meantime. With `--force` a destination that is a symbolic link to a file is replaced itself. The file it pointed to is left alone.
+
+`--resume` applies to copies from the box. The bytes are kept in `DEST.kleya-part` when the copy is interrupted, and the next run with `--resume` continues from them. It hashes the kept bytes once the box is connected and ready, which takes a few seconds per 10 GB. Ctrl-C during that leaves the partial file as it was. The box first checks that its own file still begins with those bytes and starts over if it does not. The final check always covers the whole file. The partial file is locked while a copy uses it, so a second copy to the same destination is refused instead of appending to the same bytes. Copies to the box do not resume. Directories are not copied. Pack them with `tar` over `remote exec` first.
+
+| Failure | Message contains | Status |
+|---|---|---|
+| Source missing on either side | `source file not found` | 74 |
+| Source is a directory, pipe or device | `source is not a regular file` | 74 |
+| Source unreadable | `permission denied reading the source file` | 74 |
+| Destination directory missing or read-only | `destination directory not found`, `destination directory is not writable` | 74 |
+| Destination exists | `destination exists, pass --force to replace it` | 2 |
+| Another copy is using `DEST.kleya-part` | `another copy holds this partial download` | 74 |
+| Connection lost during the copy | `remote channel interrupted` or `lost service heartbeat` | 74 |
+| Session ended before the box answered | `the session ended before the box accepted the copy` | 74 |
+
+A box or local daemon built from another revision is [refused by name](#matching-revisions-and-transfer-speed) before any copy starts. If you connect anyway with `KLEYA_ALLOW_REVISION_MISMATCH=1` to a box that predates file copy, it closes the session when asked for one, and the command reports that the session ended instead of waiting. It cannot tell that from a dropped connection, so the message names both.
+
+When a kept connection has gone silent, the command gives it up and sends the same copy to the connection the box makes next. A copy from the box is simply served again, also when the service on the box restarted in between. A copy to the box had sent no bytes yet.
+
 ## Optional external terminals
 
 Install and authenticate harnesses separately. For a persistent remote session, install [Rex for Linux](https://www.superlogical.com/rex/docs/linux/installation) on the box and add this field to your machine document. Reconfigure, then run `kleya remote terminal dev -- claude`. The returned session ID belongs to Rex. Use `kleya remote exec dev -- rex kill SESSION_ID` to close it.

@@ -4,6 +4,13 @@
 [test-groups.daemon]
 max-threads = 4
 
+# A file copy keeps megabytes moving through the daemon. It takes every slot
+# of the group, so it never runs beside a test that times handshakes.
+[[profile.default.overrides]]
+filter = 'package(kleya-cli) & test(/^remote::broker::tests::copy::/)'
+test-group = 'daemon'
+threads-required = 4
+
 [[profile.default.overrides]]
 filter = 'package(kleya-cli) & test(/^remote::broker::/)'
 test-group = 'daemon'

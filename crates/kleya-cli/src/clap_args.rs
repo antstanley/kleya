@@ -367,6 +367,21 @@ pub enum RemoteCommand {
         /// Managed instance name or ID
         handle: String,
     },
+    /// Copy one regular file from or to the box, verified by BLAKE3
+    Copy {
+        /// Managed instance name or ID
+        handle: String,
+        /// Source file. A leading colon marks a path on the box
+        source: String,
+        /// Destination file or directory. A leading colon marks a path on the box
+        dest: String,
+        #[arg(long)]
+        /// Replace an existing destination file
+        force: bool,
+        #[arg(long)]
+        /// Keep an interrupted copy from the box as DEST.kleya-part and continue from it
+        resume: bool,
+    },
     /// Replace the service on a paired box with the one of this kleya's revision
     Update {
         /// Managed instance name or ID
@@ -387,6 +402,7 @@ impl RemoteCommand {
             | Self::Harness { handle, .. }
             | Self::Terminal { handle, .. }
             | Self::Enroll { handle, .. }
+            | Self::Copy { handle, .. }
             | Self::Update { handle, .. }
             | Self::Revoke { handle } => handle,
         }

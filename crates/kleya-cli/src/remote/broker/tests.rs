@@ -1202,3 +1202,5 @@ fn socket_paths_respect_the_platform_limit() {
     assert!(!reachable(&root(longest + 1)));
     assert!(reachable(Path::new("/home/user/.config/kleya/remote")));
 }
+
+mod copy;
