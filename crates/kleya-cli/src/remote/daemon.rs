@@ -34,6 +34,11 @@ pub(super) const DIAL: Duration = Duration::from_secs(6);
 /// three, and a repeated start follows the first within seconds.
 const REMEMBERED: usize = 4096;
 
+/// How long a service that gives way to a pushed executable waits for the
+/// programs of earlier commands to be gone. They are killed after five
+/// seconds if they ignore the signal to end.
+const SETTLE: Duration = Duration::from_secs(8);
+
 /// Names this run of the service. A controller that must send a start again
 /// uses it to tell whether the service that may hold the first still runs.
 pub(super) fn boot() -> Result<&'static str> {
@@ -130,6 +135,11 @@ pub async fn run(fingerprint: bool, cancel: CancellationToken) -> Result<()> {
     };
     wire::close(&endpoint).await;
     if result? == Ended::Replaced {
+        // A program of an earlier command that ignored the signal to end is
+        // killed by a thread, which would not survive what follows.
+        if !process::settle(SETTLE) {
+            tracing::warn!("programs of an earlier command may still be running");
+        }
         // The new executable takes the state lock itself.
         drop(lock);
         let e = seat.restart();
