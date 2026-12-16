@@ -2,8 +2,10 @@
 //! end holds more than a few chunks. The receiver gives the bytes their final
 //! name only once the sender's length and BLAKE3 digest match its own.
 use super::{
+    codec,
     controller::{printable, Action},
     failure, invalid,
+    process::GATHER,
     wire::{self, channel_error, protocol, ClientControl, Control, Frame, Request, Sum},
 };
 use blake3::Hasher;
@@ -23,7 +25,9 @@ use std::{
 };
 use tempfile::TempPath;
 use tokio::{
-    io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader},
+    io::{
+        AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader, BufWriter,
+    },
     net::UnixStream,
     sync::mpsc,
 };
@@ -146,8 +150,16 @@ pub async fn send(
             return Err(channel_error(()));
         }
     });
+    let mut first = true;
     while let Some(chunk) = rx.recv().await {
         stream.write_all(&chunk).await.map_err(channel_error)?;
+        if std::mem::take(&mut first) {
+            // A file that compresses well can pass whole through the
+            // compressor before one byte leaves. The receiver finds out
+            // whether it can store the file on its first write, so let it
+            // have that write now.
+            stream.flush().await.map_err(channel_error)?;
+        }
     }
     joined(reader.await)
 }
@@ -190,7 +202,13 @@ pub async fn receive(
     let read = async move {
         loop {
             let mut chunk = vec![0; CHUNK];
-            let filled = fill(stream, &mut chunk).await?;
+            // A writer that failed is noticed at once, not when the next
+            // piece is complete. A sender whose bytes compress well may
+            // take long to fill one.
+            let filled = tokio::select! {
+                filled = fill(stream, &mut chunk) => filled?,
+                () = tx.closed() => return Ok(()),
+            };
             chunk.truncate(filled);
             // A closed queue means the writer failed. Its error is reported below.
             if (filled > 0 && tx.send(chunk).await.is_err()) || filled < CHUNK {
@@ -438,6 +456,24 @@ fn cut(error: &Error) -> bool {
     matches!(error, Error::Io(e) if e.kind() == ErrorKind::ConnectionAborted)
 }
 
+/// What a download reports when its stream ended short. The box's reason
+/// is preferred. Without one the short stream itself is the report.
+fn short(reply: Result<Frame>, stream: Error) -> Error {
+    match reply.map_err(channel_error).and_then(answer) {
+        Err(reason) => reason,
+        Ok(_) => stream,
+    }
+}
+
+/// The sending end of a file's stream. The compressor writes a block in
+/// pieces, and one write of each keeps the transport from tracking every one.
+fn packed<'a>(
+    stream: impl AsyncWrite + Unpin + 'a,
+    zstd: bool,
+) -> Box<dyn AsyncWrite + Unpin + 'a> {
+    codec::writer(BufWriter::with_capacity(GATHER, stream), zstd)
+}
+
 fn report(sum: &Sum) {
     println!("copied {} bytes blake3={}", sum.size, sum.blake3);
 }
@@ -477,10 +513,16 @@ impl Download {
         Ok(())
     }
 
-    pub(super) fn request(&self) -> Request {
+    /// Whether a partial file is still to be hashed before the request.
+    pub(super) fn deferred(&self) -> bool {
+        self.unread
+    }
+
+    pub(super) fn request(&self, zstd: bool) -> Request {
         Request::Fetch {
             path: self.remote.clone(),
             resume: self.held.as_ref().map(|(_, sum)| sum.clone()),
+            zstd,
         }
     }
 
@@ -488,6 +530,7 @@ impl Download {
         self,
         ch: &mut ClientControl,
         stream: impl Future<Output = Result<Box<dyn AsyncRead + Unpin>>>,
+        zstd: bool,
     ) -> Result<i32> {
         let Self {
             landing,
@@ -507,8 +550,14 @@ impl Download {
             }
             _ => return Err(protocol()),
         };
-        let mut stream = stream.await?;
-        let (file, got) = receive(&mut stream, file, hash, start).await?;
+        let mut stream = codec::reader(stream.await?, zstd);
+        let (file, got) = match receive(&mut stream, file, hash, start).await {
+            Ok(received) => received,
+            // A box that could not read on ends the stream short and says
+            // why. Report its reason, not the short stream.
+            Err(e) if cut(&e) => return Err(short(ch.receive().await, e)),
+            Err(e) => return Err(e),
+        };
         let Frame::Sent(sent) = answer(ch.receive().await.map_err(channel_error)?)? else {
             return Err(protocol());
         };
@@ -540,12 +589,13 @@ pub struct Upload {
 }
 
 impl Upload {
-    pub(super) fn request(&self) -> Request {
+    pub(super) fn request(&self, zstd: bool) -> Request {
         Request::Store {
             path: self.remote.clone(),
             name: self.name.clone(),
             mode: self.mode,
             force: self.force,
+            zstd,
         }
     }
 
@@ -553,11 +603,12 @@ impl Upload {
         self,
         ch: &mut ClientControl,
         stream: impl Future<Output = Result<Box<dyn AsyncWrite + Unpin>>>,
+        zstd: bool,
     ) -> Result<i32> {
         if !matches!(accepted(ch.receive().await)?, Frame::File { offset: 0, .. }) {
             return Err(protocol());
         }
-        let mut stream = stream.await?;
+        let mut stream = packed(stream.await?, zstd);
         // One read of the control stream spans the transfer. The box may
         // refuse the rest at any moment, and a read dropped half way through
         // a frame would lose its reason.
@@ -680,6 +731,7 @@ pub(super) async fn fetch(
     ch: &mut Control,
     path: PathBuf,
     resume: Option<Sum>,
+    zstd: bool,
 ) -> Result<Frame> {
     // A session that ends while the prefix is hashed stops the hashing.
     let open = Worker::start(move |stop| Source::open(&path, resume.as_ref(), stop));
@@ -690,27 +742,54 @@ pub(super) async fn fetch(
         offset: source.offset,
     })
     .await?;
-    let mut stream = wire::writer(c, wire::FETCH).await?;
-    let sent = tokio::select! {
-        result = send(source.file, source.hash, source.offset, &mut stream) => result,
-        _ = ch.receive() => Err(failure("copy cancelled")),
+    let mut raw = wire::writer(c, wire::FETCH).await?;
+    let sent = {
+        let mut stream = packed(&mut raw, zstd);
+        let whole = async {
+            let sent = send(source.file, source.hash, source.offset, &mut stream).await?;
+            stream.shutdown().await.map_err(channel_error)?;
+            Ok(sent)
+        };
+        tokio::select! {
+            result = whole => result,
+            _ = ch.receive() => Err(failure("copy cancelled")),
+        }
     };
-    // End the stream even after a failed read, so that the reason arrives
-    // rather than a reset.
-    stream.finish().map_err(channel_error)?;
+    if sent.is_err() {
+        // End the stream after a failed read too, without waiting for the
+        // controller to take what is queued, so that the reason arrives
+        // rather than a reset.
+        let _ = raw.finish();
+    }
     ch.send(&Frame::Sent(sent?)).await?;
     Ok(Frame::Finished(0))
 }
 
-/// Box side of an upload.
+/// An upload as the box was asked for it.
+pub(super) struct Incoming {
+    pub path: PathBuf,
+    pub name: String,
+    pub mode: u32,
+    pub force: bool,
+    pub zstd: bool,
+}
+
+/// Box side of an upload. `begin` is called once the controller's stream
+/// has arrived, and may refuse. Until then nothing is staged that the end of
+/// the session does not remove.
 pub(super) async fn store(
     c: &Connection,
     ch: &mut Control,
-    path: PathBuf,
-    name: String,
-    mode: u32,
-    force: bool,
+    upload: Incoming,
+    begin: impl FnOnce() -> Result<()>,
 ) -> Result<Frame> {
+    let Incoming {
+        path,
+        name,
+        mode,
+        force,
+        zstd,
+    } = upload;
     let open = move || Landing::open(&path, &name, force, false);
     let (landing, file) = joined(tokio::task::spawn_blocking(open).await)?;
     ch.send(&Frame::File {
@@ -719,13 +798,18 @@ pub(super) async fn store(
         offset: 0,
     })
     .await?;
-    let mut stream = wire::reader(c, wire::STORE).await?;
-    let (file, got) = match receive(&mut stream, file, fresh(), 0).await {
+    let mut raw = wire::reader(c, wire::STORE).await?;
+    begin()?;
+    let received = {
+        let mut stream = codec::reader(&mut raw, zstd);
+        receive(&mut stream, file, fresh(), 0).await
+    };
+    let (file, got) = match received {
         Ok(received) => received,
         Err(e) => {
             // Refuse the rest at once. The controller stops sending and
             // reads the reason on the control stream.
-            let _ = stream.stop(0u32.into());
+            let _ = raw.stop(0u32.into());
             return Err(e);
         }
     };

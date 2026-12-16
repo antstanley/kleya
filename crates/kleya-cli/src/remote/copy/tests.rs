@@ -63,6 +63,25 @@ fn sums_are_blake3_of_the_bytes() {
     assert_ne!(sum(1, &prefix).blake3, abc);
 }
 
+/// Whether the controller asked for its file as one zstd frame.
+fn zstd(request: &Request) -> bool {
+    matches!(
+        request,
+        Request::Fetch { zstd: true, .. } | Request::Store { zstd: true, .. }
+    )
+}
+
+/// Send `bytes` as the whole stream of a download, as the box would.
+pub(in crate::remote) async fn deliver(
+    c: &Connection,
+    request: &Request,
+    bytes: &[u8],
+) -> Result<()> {
+    let mut stream = packed(wire::writer(c, wire::FETCH).await?, zstd(request));
+    stream.write_all(bytes).await.map_err(channel_error)?;
+    stream.shutdown().await.map_err(channel_error)
+}
+
 fn mode(path: &Path) -> u32 {
     fs::metadata(path).unwrap().mode() & 0o777
 }
@@ -177,6 +196,14 @@ impl Rig {
 
     /// A stand-in controller that sends one request to the real service loop.
     async fn ask(&self, request: Request) -> Result<(Connection, Control)> {
+        // The service remembers what it began for as long as it runs, which
+        // here is the whole test binary.
+        let id = hex::encode(crate::remote::trust::random()?);
+        self.ask_as(request, &id).await
+    }
+
+    /// The same, under an operation ID the caller chose.
+    async fn ask_as(&self, request: Request, id: &str) -> Result<(Connection, Control)> {
         let mut record = self.binding.clone();
         let mut admission = Admission {
             record: &mut record,
@@ -189,7 +216,7 @@ impl Rig {
         let mut ch = admission.accept(&c).await?.ok_or_else(protocol)?;
         ch.send(&Frame::Check).await?;
         assert!(matches!(ch.receive().await?, Frame::Ready(true)));
-        let id = "7".repeat(64);
+        let id = id.to_owned();
         ch.send(&Frame::Start { id, request }).await?;
         Ok((c, ch))
     }
@@ -506,11 +533,12 @@ async fn interrupted(rig: &Rig, dest: &str, resume: bool, data: &[u8], cut: usiz
             offset: 0,
         })
         .await?;
-        let mut stream = wire::writer(&c, wire::FETCH).await?;
+        let mut stream = packed(wire::writer(&c, wire::FETCH).await?, zstd(&request));
         stream
             .write_all(&data[..cut])
             .await
             .map_err(channel_error)?;
+        stream.flush().await.map_err(channel_error)?;
         // Let the bytes arrive before the connection goes.
         tokio::time::sleep(Duration::from_millis(300)).await;
         c.close(1u32.into(), b"lost");
@@ -555,7 +583,7 @@ async fn a_resumed_download_continues_or_starts_over() -> Result<()> {
     download.prepare().await?;
     let Request::Fetch {
         resume: Some(held), ..
-    } = download.request()
+    } = download.request(true)
     else {
         return Err(protocol());
     };
@@ -583,14 +611,14 @@ async fn a_wrong_sum_never_reaches_the_destination() -> Result<()> {
         let dest = rig.local("file");
         let action = plan(":file", &dest, false, resume)?;
         let peer = async {
-            let (c, mut ch, _) = rig.asked().await?;
+            let (c, mut ch, request) = rig.asked().await?;
             ch.send(&Frame::File {
                 size: 4,
                 mode: 0o644,
                 offset: 0,
             })
             .await?;
-            wire::upload(&c, wire::FETCH, b"data").await?;
+            deliver(&c, &request, b"data").await?;
             ch.send(&Frame::Sent(Sum {
                 size: 4,
                 blake3: b3(b"date"),
@@ -620,8 +648,11 @@ async fn a_session_that_ends_on_the_request_is_reported_not_awaited() -> Result<
     let peer = async {
         // A service that cannot read the request ends its session. A dropped
         // connection looks the same, so the message must not claim either.
-        let (c, _ch, _) = rig.asked().await?;
-        c.close(0u32.into(), b"finished");
+        let (c, mut ch, _) = rig.asked().await?;
+        // The readiness answer is left to arrive. Closing the connection
+        // could discard it, and the command would then report only that.
+        ch.tx.finish().map_err(channel_error)?;
+        let _ = timeout(Duration::from_secs(10), c.closed()).await;
         Ok::<_, Error>(())
     };
     let (status, peer) = timeout(Duration::from_secs(30), async {
@@ -702,11 +733,16 @@ fn one_copy_at_a_time_holds_a_partial_download() -> Result<()> {
 }
 
 fn store() -> Request {
+    store_at("file")
+}
+
+fn store_at(path: &str) -> Request {
     Request::Store {
-        path: "file".into(),
+        path: path.into(),
         name: "file".into(),
         mode: 0o6755,
         force: false,
+        zstd: false,
     }
 }
 
@@ -790,14 +826,14 @@ async fn a_download_takes_only_permission_bits_from_the_box() -> Result<()> {
     let dest = rig.local("file");
     let action = plan(":file", &dest, false, false)?;
     let peer = async {
-        let (c, mut ch, _) = rig.asked().await?;
+        let (c, mut ch, request) = rig.asked().await?;
         ch.send(&Frame::File {
             size: 4,
             mode: 0o6755,
             offset: 0,
         })
         .await?;
-        wire::upload(&c, wire::FETCH, b"data").await?;
+        deliver(&c, &request, b"data").await?;
         ch.send(&Frame::Sent(Sum {
             size: 4,
             blake3: b3(b"data"),
@@ -894,8 +930,9 @@ async fn an_upload_the_box_cannot_store_stops_early() -> Result<()> {
     let full = rig.home.join("full");
     fs::create_dir(&full)?;
     refuse_writes(&full);
-    // A gigabyte that holds no blocks. Read to its end it would take seconds.
-    let size = 1 << 30;
+    // Eight gigabytes that hold no blocks. They compress to almost nothing,
+    // so the bound is on what is read, and reading all of it takes seconds.
+    let size = 1 << 33;
     File::create(rig.local.join("big"))?.set_len(size)?;
     let action = plan(&rig.local("big"), ":full/big", false, false)?;
     let Action::Upload(upload) = &action else {
@@ -1003,6 +1040,7 @@ async fn a_sum_after_any_other_failed_request_ends_the_session() -> Result<()> {
         let request = Request::Fetch {
             path: "missing".into(),
             resume: None,
+            zstd: false,
         };
         let (_c, mut ch) = rig.ask(request).await?;
         assert!(matches!(ch.receive().await?, Frame::Failed(_)));
@@ -1161,5 +1199,124 @@ async fn the_relay_passes_a_stop_on_and_survives_it() -> Result<()> {
     // Ending in an error would end the session before the reason passed.
     assert!(relayed.is_ok());
     assert!(wrote < 1 << 28);
+    Ok(())
+}
+
+/// One session of the real service against `controller`.
+async fn session<T>(rig: &Rig, controller: impl Future<Output = Result<T>>) -> Result<T> {
+    let (reply, _) = timeout(Duration::from_secs(30), async {
+        tokio::join!(controller, rig.serve())
+    })
+    .await
+    .map_err(channel_error)?;
+    reply
+}
+
+/// A controller that gives up a session offers its first operation again
+/// on the next one. A download begins nothing on the box, so the service
+/// serves it every time it is asked.
+#[tokio::test]
+async fn a_download_offered_again_is_served_again() -> Result<()> {
+    let rig = Rig::new().await?;
+    fs::write(rig.home.join("file"), b"data")?;
+    let id = hex::encode(crate::remote::trust::random()?);
+    for _ in 0..2 {
+        let controller = async {
+            let request = Request::Fetch {
+                path: "file".into(),
+                resume: None,
+                zstd: false,
+            };
+            let (c, mut ch) = rig.ask_as(request, &id).await?;
+            assert!(matches!(ch.receive().await?, Frame::File { size: 4, .. }));
+            let mut stream = wire::reader(&c, wire::FETCH).await?;
+            let bytes = stream.read_to_end(64).await.map_err(channel_error)?;
+            assert_eq!(bytes, b"data");
+            assert!(matches!(ch.receive().await?, Frame::Sent(_)));
+            assert!(matches!(ch.receive().await?, Frame::Finished(0)));
+            c.close(0u32.into(), b"finished");
+            Ok(())
+        };
+        session(&rig, controller).await?;
+    }
+    Ok(())
+}
+
+/// An upload begins when its stream arrives. Before that a lost session
+/// leaves nothing behind and the same start is accepted again. After it the
+/// same start is refused, as a command that ran is.
+#[tokio::test]
+async fn an_upload_begins_with_its_stream_and_only_once() -> Result<()> {
+    let rig = Rig::new().await?;
+    let id = hex::encode(crate::remote::trust::random()?);
+    let abandoned = async {
+        let (c, mut ch) = rig.ask_as(store(), &id).await?;
+        assert!(matches!(ch.receive().await?, Frame::File { offset: 0, .. }));
+        c.close(1u32.into(), b"lost");
+        Ok(())
+    };
+    session(&rig, abandoned).await?;
+    assert_eq!(names(&rig.home), NONE);
+    let whole = async {
+        let (c, mut ch) = rig.ask_as(store(), &id).await?;
+        assert!(matches!(ch.receive().await?, Frame::File { offset: 0, .. }));
+        wire::upload(&c, wire::STORE, b"data").await?;
+        let sent = Sum {
+            size: 4,
+            blake3: b3(b"data"),
+        };
+        ch.send(&Frame::Sent(sent)).await?;
+        assert!(matches!(ch.receive().await?, Frame::Finished(0)));
+        c.close(0u32.into(), b"finished");
+        Ok(())
+    };
+    session(&rig, whole).await?;
+    assert_eq!(fs::read(rig.home.join("file"))?, b"data");
+    let repeated = async {
+        let (_c, mut ch) = rig.ask_as(store_at("again"), &id).await?;
+        // The session ends on the start. Nothing is staged for it.
+        assert!(ch.receive().await.is_err());
+        Ok(())
+    };
+    session(&rig, repeated).await?;
+    assert_eq!(names(&rig.home), ["file"]);
+    Ok(())
+}
+
+/// A box that cannot read its file on ends the stream short and gives its
+/// reason. The reason is reported, also when the stream is compressed and
+/// ends inside a frame.
+#[tokio::test]
+async fn a_download_cut_short_by_the_box_reports_its_reason() -> Result<()> {
+    let rig = Rig::new().await?;
+    let dest = rig.local("file");
+    let action = plan(":file", &dest, false, false)?;
+    let peer = async {
+        let (c, mut ch, request) = rig.asked().await?;
+        ch.send(&Frame::File {
+            size: 1 << 20,
+            mode: 0o644,
+            offset: 0,
+        })
+        .await?;
+        let mut raw = wire::writer(&c, wire::FETCH).await?;
+        {
+            let mut stream = packed(&mut raw, zstd(&request));
+            stream.write_all(b"part").await.map_err(channel_error)?;
+            stream.flush().await.map_err(channel_error)?;
+        }
+        raw.finish().map_err(channel_error)?;
+        ch.send(&Frame::Failed("input/output error".into())).await?;
+        c.closed().await;
+        Ok::<_, Error>(())
+    };
+    let (status, peer) = timeout(Duration::from_secs(30), async {
+        tokio::join!(rig.run(vec![action]), peer)
+    })
+    .await
+    .map_err(channel_error)?;
+    peer?;
+    assert!(message(status).contains("remote copy failed: input/output error"));
+    assert_eq!(names(&rig.local), NONE);
     Ok(())
 }

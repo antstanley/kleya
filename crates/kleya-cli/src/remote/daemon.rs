@@ -14,13 +14,84 @@ use kleya_core::{
     remote::{validate_argv, Enrollment, EnrollmentProvider, FRAME_MAX},
     Error, Result,
 };
-use std::{collections::HashSet, io::Write, path::Path, process::Stdio, time::Duration};
+use std::{
+    collections::{HashSet, VecDeque},
+    io::Write,
+    path::Path,
+    process::Stdio,
+    sync::{Mutex, OnceLock, PoisonError},
+    time::Duration,
+};
 use tokio::process::Command;
 use tokio_util::sync::CancellationToken;
 
 const STATE: &str = "/var/lib/kleya";
 const HOME: &str = "/home/ec2-user";
 pub(super) const DIAL: Duration = Duration::from_secs(6);
+/// Operations remembered across connections. One invocation starts at most
+/// three, and a repeated start follows the first within seconds.
+const REMEMBERED: usize = 4096;
+
+/// Names this run of the service. A controller that must send a start again
+/// uses it to tell whether the service that may hold the first still runs.
+pub(super) fn boot() -> Result<&'static str> {
+    static BOOT: OnceLock<String> = OnceLock::new();
+    if let Some(boot) = BOOT.get() {
+        return Ok(boot);
+    }
+    let fresh = hex::encode(trust::random()?);
+    Ok(BOOT.get_or_init(|| fresh))
+}
+
+/// The operations this run has begun, oldest first, on any connection. An
+/// operation begins when the service takes its first step that has an
+/// effect. For every request that carries a stream from the controller that
+/// is after the stream arrives, which the controller sends only once it has
+/// read that this service is ready. A start that arrived on a connection the
+/// controller then gave up, before sending that stream, has therefore begun
+/// nothing and is accepted again on the next connection. One that did begin
+/// is refused there.
+#[derive(Default)]
+struct Started {
+    known: HashSet<String>,
+    order: VecDeque<String>,
+}
+impl Started {
+    fn insert(&mut self, id: &str, limit: usize) -> bool {
+        if !self.known.insert(id.to_owned()) {
+            return false;
+        }
+        self.order.push_back(id.to_owned());
+        if self.order.len() > limit {
+            if let Some(oldest) = self.order.pop_front() {
+                self.known.remove(&oldest);
+            }
+        }
+        true
+    }
+}
+
+fn started() -> std::sync::MutexGuard<'static, Started> {
+    static STARTED: OnceLock<Mutex<Started>> = OnceLock::new();
+    STARTED
+        .get_or_init(Mutex::default)
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Whether this run has begun the operation on any connection.
+fn begun(id: &str) -> bool {
+    started().known.contains(id)
+}
+
+/// Note that the operation begins now. Refused if it already has.
+fn begin(id: &str) -> Result<()> {
+    if started().insert(id, REMEMBERED) {
+        Ok(())
+    } else {
+        Err(protocol())
+    }
+}
 
 pub async fn run(fingerprint: bool, cancel: CancellationToken) -> Result<()> {
     let state = Path::new(STATE);
@@ -52,7 +123,7 @@ pub async fn run(fingerprint: bool, cancel: CancellationToken) -> Result<()> {
     ()=cancel.cancelled()=>Ok(()),
     result=serve(&endpoint,&mut binding,&path,&machine)=>result,
     };
-    endpoint.close().await;
+    wire::close(&endpoint).await;
     result
 }
 
@@ -120,7 +191,7 @@ pub(super) async fn serve(
         // A dial that began while the controller was offline keeps trying stale
         // paths until the transport gives up. Bound it so a returning
         // controller is found by a fresh attempt.
-        let dial = tokio::time::timeout(DIAL, endpoint.connect(b.controller, wire::ALPN)).await;
+        let dial = tokio::time::timeout(DIAL, wire::dial(endpoint, b.controller)).await;
         if let Ok(Ok(c)) = dial {
             let paired =
                 tokio::time::timeout(Duration::from_secs(90), authenticate(endpoint, &c, b, path))
@@ -210,7 +281,7 @@ pub(super) async fn session(
             Frame::Start { id, request } => {
                 trust::nonce_bytes(&id)?;
                 starts += 1;
-                if starts > 3 || !seen.insert(id) {
+                if starts > 3 || !seen.insert(id.clone()) || begun(&id) {
                     return Err(protocol());
                 }
                 if matches!(request, Request::Revoke) {
@@ -224,7 +295,7 @@ pub(super) async fn session(
                     return Err(protocol());
                 }
                 let upload = matches!(request, Request::Store { .. });
-                let response = match execute(c, ch, store, request).await {
+                let response = match execute(c, ch, store, request, &id).await {
                     Ok(frame) => frame,
                     Err(e @ Error::ConfigInvalid { .. }) => Frame::Invalid(reason(&e)),
                     Err(e) => Frame::Failed(reason(&e)),
@@ -276,20 +347,26 @@ async fn blocking<T: Send + 'static>(
     .map_err(channel_error)?
 }
 
+/// Each request begins, in the sense of [`Started`], only after the first
+/// stream its controller sends for it. A terminal request carries none and
+/// begins at once.
 async fn execute(
     c: &Connection,
     ch: &mut Control,
     store: &MachineStore<'_>,
     req: Request,
+    id: &str,
 ) -> Result<Frame> {
     match req {
         Request::Configure(payload) => {
             let bytes = payload.receive(c, wire::MACHINE).await?;
+            begin(id)?;
             blocking(store, move |s| s.apply(&bytes)).await?;
             Ok(Frame::Finished(0))
         }
         Request::Apply { document, script } => {
             let document = document.receive(c, wire::JOB).await?;
+            begin(id)?;
             let script = if let Some(p) = script {
                 Some(p.receive(c, wire::SCRIPT).await?)
             } else {
@@ -297,20 +374,32 @@ async fn execute(
             };
             apply(c, ch, store, JobInput { document, script }).await
         }
-        Request::Run { argv, pty, term } => run_child(c, ch, store, argv, pty, term).await,
-        Request::Shell { size, term } => {
-            run_child(
-                c,
-                ch,
-                store,
-                vec!["/bin/zsh".into(), "-l".into()],
-                Some(size),
+        Request::Run {
+            argv,
+            pty,
+            term,
+            zstd,
+        } => {
+            let program = Program {
+                argv,
+                pty,
                 term,
-            )
-            .await
+                zstd,
+            };
+            run_child(c, ch, store, program, id).await
+        }
+        Request::Shell { size, term } => {
+            let program = Program {
+                argv: vec!["/bin/zsh".into(), "-l".into()],
+                pty: Some(size),
+                term,
+                zstd: false,
+            };
+            run_child(c, ch, store, program, id).await
         }
         Request::Terminal(argv) => {
             validate_argv(&argv)?;
+            begin(id)?;
             let (adapter, settings) = blocking(store, |s| {
                 let machine = s.recover()?;
                 let settings = Settings::resolve(s.home, &machine, None)?;
@@ -328,18 +417,29 @@ async fn execute(
             Ok(Frame::Created(terminal::launch(cmd, adapter.result).await?))
         }
         Request::Revoke => Err(protocol()),
-        Request::Fetch { path, resume } => {
+        // Reading a file changes nothing, and its controller sends no
+        // stream. It never begins in the sense of [`Started`], so a start
+        // offered again after a session went silent is served again.
+        Request::Fetch { path, resume, zstd } => {
             let path = locate(store, &path).await?;
-            copy::fetch(c, ch, path, resume).await
+            copy::fetch(c, ch, path, resume, zstd).await
         }
         Request::Store {
             path,
             name,
             mode,
             force,
+            zstd,
         } => {
             let path = locate(store, &path).await?;
-            copy::store(c, ch, path, name, mode, force).await
+            let upload = copy::Incoming {
+                path,
+                name,
+                mode,
+                force,
+                zstd,
+            };
+            copy::store(c, ch, upload, || begin(id)).await
         }
     }
 }
@@ -350,23 +450,35 @@ async fn locate(store: &MachineStore<'_>, path: &str) -> Result<std::path::PathB
     copy::resolve(store.home, &settings.cwd, path)
 }
 
+struct Program {
+    argv: Vec<String>,
+    pty: Option<wire::Size>,
+    term: Option<String>,
+    zstd: bool,
+}
+
 async fn run_child(
     c: &Connection,
     ch: &mut Control,
     store: &MachineStore<'_>,
-    argv: Vec<String>,
-    pty: Option<wire::Size>,
-    term: Option<String>,
+    program: Program,
+    id: &str,
 ) -> Result<Frame> {
+    let Program {
+        argv,
+        pty,
+        term,
+        zstd,
+    } = program;
     validate_argv(&argv)?;
     let mut settings = blocking(store, |s| Settings::resolve(s.home, &s.recover()?, None)).await?;
     let status = if let Some(size) = pty {
         if let Some(term) = term {
             settings.env.insert("TERM".into(), term);
         }
-        process::pty(c, ch, settings, argv, size).await?
+        process::pty(c, ch, settings, argv, size, || begin(id)).await?
     } else {
-        process::pipes(c, ch, &settings, &argv, true).await?
+        process::pipes(c, ch, &settings, &argv, true, zstd, || begin(id)).await?
     };
     Ok(Frame::Finished(status))
 }
@@ -408,7 +520,7 @@ async fn apply(
             u16::try_from(index + 1).map_err(channel_error)?,
         ))
         .await?;
-        let code = process::pipes(c, ch, &settings, &argv, false).await?;
+        let code = process::pipes(c, ch, &settings, &argv, false, false, || Ok(())).await?;
         ch.send(&Frame::StepDone).await?;
         if !matches!(ch.receive().await?, Frame::Drained) {
             return Err(protocol());
@@ -439,6 +551,28 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn a_started_operation_is_refused_again_until_it_is_forgotten() -> Result<()> {
+        let mut started = Started::default();
+        assert!(started.insert("a", 2));
+        assert!(!started.insert("a", 2));
+        assert!(started.insert("b", 2));
+        assert!(!started.insert("a", 2));
+        // The third pushes out the oldest, and only the oldest.
+        assert!(started.insert("c", 2));
+        assert!(!started.insert("b", 2));
+        assert!(started.insert("a", 2));
+        assert_eq!(started.known.len(), started.order.len());
+        let id = hex::encode(trust::random()?);
+        assert!(!begun(&id));
+        assert!(begin(&id).is_ok());
+        assert!(begun(&id));
+        assert!(begin(&id).is_err());
+        assert_eq!(boot()?, boot()?);
+        assert!(trust::nonce_bytes(boot()?).is_ok());
+        Ok(())
     }
 
     #[test]

@@ -63,7 +63,7 @@ async fn stopped_upload(
     let full = work.join("full");
     fs::create_dir(&full)?;
     crate::remote::copy::tests::refuse_writes(&full);
-    let size = 1 << 30;
+    let size = 1 << 33;
     let big = files.join("big");
     fs::File::create(&big)?.set_len(size)?;
     let action = plan(
@@ -185,4 +185,115 @@ async fn copies_keep_the_parked_session() -> Result<()> {
     left.sort();
     assert_eq!(left, ["down.bin", "resumed", "up.bin"]);
     Ok(())
+}
+
+/// What the service on the next dial does with the copy offered again.
+async fn second_session(c: &Connection, ch: &mut Control, first: Option<String>) -> Result<()> {
+    assert!(matches!(ch.receive().await?, Frame::Check));
+    ch.send(&Frame::Ready(true)).await?;
+    let Frame::Start { id, request } = ch.receive().await? else {
+        return Err(protocol());
+    };
+    let Request::Fetch { resume, .. } = &request else {
+        return Err(protocol());
+    };
+    // A copy that was offered to the silent session is the same operation.
+    assert!(first.is_none_or(|first| first == id));
+    let offset = resume.as_ref().map_or(0, |held| held.size);
+    ch.send(&Frame::File {
+        size: 4,
+        mode: 0o644,
+        offset,
+    })
+    .await?;
+    let rest = usize::try_from(offset).map_err(channel_error)?;
+    crate::remote::copy::tests::deliver(c, &request, &b"data"[rest..]).await?;
+    let sent = wire::Sum {
+        size: 4,
+        blake3: blake3::hash(b"data").to_hex().to_string(),
+    };
+    ch.send(&Frame::Sent(sent)).await?;
+    ch.send(&Frame::Finished(0)).await?;
+    assert!(matches!(ch.receive().await?, Frame::Park));
+    ch.send(&Frame::Parked).await
+}
+
+/// A parked service stops answering while a download's frames are on their
+/// way to it. The download is served by the session the service dials next,
+/// once. A resumed one has not been requested yet, since its partial file is
+/// read only for a session that answered.
+async fn download_meets_a_silent_session(resumed: bool) -> Result<()> {
+    let home = tempfile::tempdir_in("/tmp")?;
+    let root = home.path().join("local");
+    storage::private_dir(&root)?;
+    let (listener, service, address) = endpoints().await?;
+    let mut record = binding(listener.id());
+    let greeting = record.clone();
+    let dir = root.join("aws/012345678901/eu-west-1");
+    storage::private_dir(&dir)?;
+    let path = dir.join("i-12345678.json");
+    record.save(&path)?;
+    let dest = home.path().join("file");
+    if resumed {
+        fs::write(home.path().join("file.kleya-part"), b"da")?;
+    }
+    let peer = async {
+        let first = wire::dial(&service, address.clone()).await?;
+        let mut ch = paired(&first, &greeting, "1").await?;
+        assert!(matches!(ch.receive().await?, Frame::Park));
+        ch.send(&Frame::Parked).await?;
+        // The next invocation's frames all arrive, and none is answered.
+        assert!(matches!(ch.receive().await?, Frame::Park));
+        assert!(matches!(ch.receive().await?, Frame::Check));
+        let mut offered = None;
+        if !resumed {
+            let Frame::Start { id, .. } = ch.receive().await? else {
+                return Err(protocol());
+            };
+            offered = Some(id);
+        }
+        first.closed().await;
+        let second = wire::dial(&service, address.clone()).await?;
+        let mut ch = paired(&second, &greeting, "1").await?;
+        second_session(&second, &mut ch, offered).await
+    };
+    let local = async {
+        while !root.join(SOCKET).exists() {
+            tokio::task::yield_now().await;
+        }
+        let fp = digest(service.id().as_bytes());
+        let mut a = Admission {
+            record: &mut record,
+            path: &path,
+            fingerprint: Some(&fp),
+            provider: None,
+        };
+        command(&root, &mut a, Action::Enroll).await?;
+        a.fingerprint = None;
+        let dest = dest.to_str().ok_or_else(protocol)?;
+        let action = plan(":file", dest, false, resumed)?;
+        assert_eq!(command(&root, &mut a, action).await?, 0);
+        Ok::<_, kleya_core::Error>(())
+    };
+    timeout(Duration::from_secs(30), async {
+        tokio::select! {
+            result=serve(&root,&listener)=>result,
+            result=async{tokio::try_join!(peer,local)}=>result.map(|_|()),
+        }
+    })
+    .await
+    .map_err(channel_error)??;
+    assert_eq!(fs::read(&dest)?, b"data");
+    assert_eq!(fs::read_dir(home.path())?.count(), 2);
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_download_offered_to_a_silent_session_is_served_by_the_next() -> Result<()> {
+    Box::pin(download_meets_a_silent_session(false)).await
+}
+
+#[tokio::test]
+async fn a_resumed_download_waits_for_a_session_that_answers() -> Result<()> {
+    Box::pin(download_meets_a_silent_session(true)).await
 }
