@@ -586,7 +586,10 @@ async fn a_greeting_names_the_run_of_its_service() -> Result<()> {
         };
         let greeted = async {
             let incoming = listener.accept().await.ok_or_else(protocol)?;
-            Ok::<_, kleya_core::Error>(hello(incoming, record.clone()).await)
+            // Bounded as the daemon bounds it, so that a greeting which never
+            // comes fails this test and does not hold it.
+            let greeted = timeout(HELLO, hello(incoming, record.clone())).await;
+            greeted.map_err(channel_error)
         };
         let session = tokio::select! {
             result=peer=>{result?;return Err(protocol())}

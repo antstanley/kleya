@@ -52,7 +52,12 @@ pub async fn receive(reader: &mut (impl AsyncRead + Unpin)) -> Result<Option<Str
 /// The operator asked to work with a service of another revision.
 #[must_use]
 pub fn allowed() -> bool {
-    std::env::var_os(OVERRIDE).is_some_and(|v| v == "1")
+    allows(std::env::var_os(OVERRIDE).as_deref())
+}
+
+/// Only `1` is that word, so that it is never given by accident.
+fn allows(value: Option<&std::ffi::OsStr>) -> bool {
+    value.is_some_and(|v| v == "1")
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -182,6 +187,16 @@ mod tests {
         assert_eq!(v(Some("b"), false, true, false), Refuse);
         assert_eq!(v(Some("b"), true, true, true), Allowed);
         assert_eq!(v(Some("b"), false, true, true), Allowed);
+    }
+
+    #[test]
+    fn only_one_value_allows_another_revision() {
+        use std::ffi::OsStr;
+        assert!(allows(Some(OsStr::new("1"))));
+        for other in ["", "0", "true", "yes"] {
+            assert!(!allows(Some(OsStr::new(other))));
+        }
+        assert!(!allows(None));
     }
 
     #[test]
