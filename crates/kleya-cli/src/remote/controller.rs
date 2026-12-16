@@ -365,6 +365,8 @@ impl Drop for Unconfirmed<'_> {
         if self.confirmed {
             return;
         }
+        #[cfg(test)]
+        tests::doubt();
         eprintln!(
             "outcome unknown for operation {} on {}",
             self.id, self.instance
@@ -628,8 +630,21 @@ pub(super) async fn local(
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
+
+    thread_local! {
+        /// How many operations this thread reported as of unknown outcome.
+        static DOUBTED: Cell<usize> = const { Cell::new(0) };
+    }
+    pub(super) fn doubt() {
+        DOUBTED.with(|count| count.set(count.get() + 1));
+    }
+    /// A test's invocations run on its own thread, so the count is its own.
+    pub(in crate::remote) fn doubted() -> usize {
+        DOUBTED.with(Cell::get)
+    }
+
     #[test]
     fn pipes_are_compressed_unless_the_operator_opts_out() {
         use std::ffi::OsStr;

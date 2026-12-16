@@ -1324,6 +1324,51 @@ async fn a_download_cut_short_by_the_box_reports_its_reason() -> Result<()> {
     Ok(())
 }
 
+/// Start `action`, let the box accept it and cancel the command there.
+async fn cancelled_once_accepted(rig: &Rig, action: Action) -> Result<()> {
+    let cancel = CancellationToken::new();
+    let peer = async {
+        let (c, mut ch, _) = rig.asked().await?;
+        ch.send(&Frame::File {
+            size: 4,
+            mode: 0o644,
+            offset: 0,
+        })
+        .await?;
+        cancel.cancel();
+        c.closed().await;
+        Ok::<_, Error>(())
+    };
+    let (status, peer) = timeout(Duration::from_secs(30), async {
+        tokio::join!(rig.run_until(vec![action], &cancel), peer)
+    })
+    .await
+    .map_err(channel_error)?;
+    peer?;
+    assert!(matches!(status, Err(Error::Cancelled { .. })));
+    Ok(())
+}
+
+/// A download changes nothing on the box. However it ends, the command does
+/// not report its outcome as unknown, as it does for an upload it gave up.
+#[tokio::test]
+async fn a_download_that_is_lost_or_cancelled_leaves_no_doubt() -> Result<()> {
+    use controller::tests::doubted;
+    let rig = Rig::new().await?;
+    let dest = rig.local("file");
+    cancelled_once_accepted(&rig, plan(":file", &dest, false, false)?).await?;
+    assert_eq!(doubted(), 0);
+    // The connection goes while the file is on its way.
+    interrupted(&rig, &dest, false, &noise(CHUNK), CHUNK / 2).await?;
+    assert_eq!(doubted(), 0);
+    assert_eq!(names(&rig.local), NONE);
+    // The box may or may not hold an upload that ends the same way.
+    fs::write(rig.local.join("up"), b"data")?;
+    cancelled_once_accepted(&rig, plan(&rig.local("up"), ":up", false, false)?).await?;
+    assert_eq!(doubted(), 1);
+    Ok(())
+}
+
 /// A service removes what an interrupted push left beside its executable
 /// when it starts. Nothing a copy stages there has such a name.
 #[test]
