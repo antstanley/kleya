@@ -107,7 +107,7 @@ impl Admission<'_> {
                 // The service logs why its sessions end.
                 c.close(revision::REFUSED.into(), local.as_bytes());
                 let theirs = theirs.unwrap_or(revision::UNKNOWN);
-                return Err(revision::mismatch(&b.instance, theirs, local));
+                return Err(revision::mismatch(&b.instance, theirs, local, allow));
             }
         }
         self.verify(peer, &mut channel).await?;

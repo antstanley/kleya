@@ -365,7 +365,12 @@ async fn acquire_as(
     match cached {
         OTHER_SERVICE => {
             let theirs = refusal(&mut socket).await?;
-            return Err(revision::mismatch(&instance, &theirs, who.revision));
+            return Err(revision::mismatch(
+                &instance,
+                &theirs,
+                who.revision,
+                who.allow,
+            ));
         }
         OTHER_DAEMON => return Err(other_daemon(&refusal(&mut socket).await?, who.revision)),
         _ => (),
@@ -377,7 +382,7 @@ async fn acquire_as(
     let service = refusal(&mut socket).await?;
     if service != who.revision {
         if !who.allow {
-            return Err(revision::mismatch(&instance, &service, who.revision));
+            return Err(revision::mismatch(&instance, &service, who.revision, false));
         }
         revision::warn(&instance, &service, who.revision);
     }

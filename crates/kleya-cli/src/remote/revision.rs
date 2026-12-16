@@ -104,12 +104,19 @@ pub fn verdict(
     }
 }
 
+/// `allowed` is that the operator already asked to work with another
+/// revision. A service is refused all the same only when its greeting
+/// cannot be read, and the message does not offer that word again.
 #[must_use]
-pub fn mismatch(instance: &str, theirs: &str, local: &str) -> Error {
+pub fn mismatch(instance: &str, theirs: &str, local: &str, allowed: bool) -> Error {
+    let word = if allowed {
+        format!("{OVERRIDE}=1 is set, but the greeting of that service cannot be read")
+    } else {
+        format!("{OVERRIDE}=1 connects anyway")
+    };
     Error::Io(std::io::Error::other(format!(
         "the service on {instance} is built from revision {theirs} and this kleya from revision \
-         {local}: update the service on the box or use the kleya of its revision \
-         ({OVERRIDE}=1 connects anyway)"
+         {local}: update the service on the box or use the kleya of its revision ({word})"
     )))
 }
 
@@ -201,9 +208,23 @@ mod tests {
 
     #[test]
     fn the_error_names_both_revisions_and_the_remedy() {
-        let text = mismatch("i-12345678", "aaaa", "bbbb").to_string();
-        for part in ["i-12345678", "aaaa", "bbbb", "update the service", OVERRIDE] {
+        let text = mismatch("i-12345678", "aaaa", "bbbb", false).to_string();
+        let offer = format!("{OVERRIDE}=1 connects anyway");
+        for part in [
+            "i-12345678",
+            "aaaa",
+            "bbbb",
+            "update the service",
+            offer.as_str(),
+        ] {
             assert!(text.contains(part), "{text}");
         }
+        // Refused although the operator gave the word: it is not offered
+        // again as the way to connect.
+        let text = mismatch("i-12345678", "aaaa", "bbbb", true).to_string();
+        for part in ["i-12345678", "aaaa", "bbbb", "update the service", "is set"] {
+            assert!(text.contains(part), "{text}");
+        }
+        assert!(!text.contains("connects anyway"), "{text}");
     }
 }
