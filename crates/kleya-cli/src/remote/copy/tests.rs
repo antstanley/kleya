@@ -997,6 +997,36 @@ async fn only_the_frame_after_a_refused_upload_may_be_a_late_sum() -> Result<()>
 }
 
 #[tokio::test]
+async fn a_stopped_upload_that_gets_no_reason_reports_the_lost_channel() -> Result<()> {
+    let rig = Rig::new().await?;
+    File::create(rig.local.join("big"))?.set_len(64 << 20)?;
+    let action = plan(&rig.local("big"), ":big", false, false)?;
+    let peer = async {
+        let (c, mut ch, _) = rig.asked().await?;
+        ch.send(&Frame::File {
+            size: 0,
+            mode: 0o644,
+            offset: 0,
+        })
+        .await?;
+        let mut stream = wire::reader(&c, wire::STORE).await?;
+        stream.stop(0u32.into()).map_err(channel_error)?;
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        c.close(1u32.into(), b"lost");
+        Ok::<_, Error>(())
+    };
+    let (status, peer) = timeout(Duration::from_secs(30), async {
+        tokio::join!(rig.run(vec![action]), peer)
+    })
+    .await
+    .map_err(channel_error)?;
+    peer?;
+    assert!(matches!(status, Err(Error::Io(_))));
+    assert!(message(status).contains("remote channel interrupted"));
+    Ok(())
+}
+
+#[tokio::test]
 async fn a_stopped_upload_reports_the_reason_that_follows() -> Result<()> {
     let rig = Rig::new().await?;
     File::create(rig.local.join("big"))?.set_len(64 << 20)?;
