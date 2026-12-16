@@ -49,11 +49,14 @@ fn parent(exe: &Path) -> Result<&Path> {
         .ok_or_else(|| failed(format!("{} has no directory", exe.display())))
 }
 
+/// What every staged file's name begins with.
+pub const STAGED: &str = ".kleya-update-";
+
 /// A file in the directory of `exe`, to be renamed over it.
 pub fn stage(exe: &Path) -> Result<NamedTempFile> {
     let dir = parent(exe)?;
     tempfile::Builder::new()
-        .prefix(".kleya-update-")
+        .prefix(STAGED)
         .tempfile_in(dir)
         .map_err(|e| unwritable(exe, &e))
 }
@@ -103,11 +106,29 @@ pub fn promote(staged: tempfile::TempPath, exe: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Replace `exe` with a copy of `new`, atomically, keeping its mode.
-pub fn replace(exe: &Path, new: &Path) -> Result<()> {
+/// Let a staged file be run before it is promoted: the mode of the
+/// executable it replaces, and its owner may execute it.
+pub fn runnable(staged: &Path, exe: &Path) -> Result<()> {
+    let mode = fs::metadata(exe)?.permissions().mode() & 0o7777;
+    fs::set_permissions(staged, fs::Permissions::from_mode(mode | 0o100))?;
+    Ok(())
+}
+
+/// A copy of `new` beside `exe`, closed and runnable, to be tried there and
+/// then promoted. It is tried where it will be installed because that is a
+/// place executables run from, which the directory a download is unpacked
+/// in need not be: a temporary directory is often mounted `noexec`.
+pub fn copy(exe: &Path, new: &Path) -> Result<tempfile::TempPath> {
     let mut staged = stage(exe)?;
     io::copy(&mut File::open(new)?, staged.as_file_mut())?;
-    promote(staged.into_temp_path(), exe)
+    let staged = staged.into_temp_path();
+    runnable(&staged, exe)?;
+    Ok(staged)
+}
+
+/// Replace `exe` with a copy of `new`, atomically, keeping its mode.
+pub fn replace(exe: &Path, new: &Path) -> Result<()> {
+    promote(copy(exe, new)?, exe)
 }
 
 #[cfg(test)]

@@ -44,6 +44,10 @@ use std::{
     io::Write as _,
     os::unix::fs::PermissionsExt,
     path::{Path, PathBuf},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc,
+    },
     time::Duration,
 };
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
@@ -158,15 +162,28 @@ pub struct Seat {
     pub exe: PathBuf,
     /// How long an executable just put in place has to be seen working.
     pub probation: Duration,
+    /// Set once a controller has confirmed the executable this process
+    /// runs. The mark beside it then no longer speaks of this process: if
+    /// it appears again it belongs to the next executable pushed.
+    confirmed: Arc<AtomicBool>,
 }
 
 impl Seat {
     /// The executable of this process, behind any symbolic link.
     pub fn current() -> Result<Self> {
-        Ok(Self {
-            exe: std::env::current_exe()?.canonicalize()?,
-            probation: PROBATION,
-        })
+        Ok(Self::at(
+            std::env::current_exe()?.canonicalize()?,
+            PROBATION,
+        ))
+    }
+
+    #[must_use]
+    pub fn at(exe: PathBuf, probation: Duration) -> Self {
+        Self {
+            exe,
+            probation,
+            confirmed: Arc::default(),
+        }
     }
 
     /// The executable that was replaced, kept until the next update.
@@ -194,11 +211,11 @@ impl Seat {
         if !self.on_probation() {
             return;
         }
-        let pending = self.pending();
+        let overdue = self.overdue();
         let limit = self.probation + STARTUP;
         let watch = move || {
             std::thread::sleep(limit);
-            if pending.try_exists().unwrap_or(false) {
+            if overdue() {
                 eprintln!("this pushed service was not confirmed in time, exiting");
                 std::process::exit(1);
             }
@@ -208,12 +225,23 @@ impl Seat {
         }
     }
 
+    /// Whether, asked when its probation has passed, the executable this
+    /// process runs is still unconfirmed. A mark that is there after this
+    /// process was confirmed is that of a later push, which this process is
+    /// taking or has just taken: exiting on it would undo that push.
+    fn overdue(&self) -> impl Fn() -> bool + Send + 'static {
+        let pending = self.pending();
+        let confirmed = self.confirmed.clone();
+        move || !confirmed.load(Ordering::SeqCst) && pending.try_exists().unwrap_or(false)
+    }
+
     /// A controller has completed a handshake with this executable.
     pub fn confirm(&self) -> Result<()> {
         if !self.on_probation() {
             return Ok(());
         }
         fs::remove_file(self.pending())?;
+        self.confirmed.store(true, Ordering::SeqCst);
         tracing::info!(
             "the pushed service of revision {} is confirmed",
             revision::LOCAL
@@ -309,8 +337,7 @@ async fn proven(
     exe: &Path,
     offer: &Offer,
 ) -> Result<std::result::Result<(), String>> {
-    let mode = fs::metadata(exe)?.permissions().mode() & 0o7777;
-    fs::set_permissions(staged, fs::Permissions::from_mode(mode | 0o100))?;
+    install::runnable(staged, exe)?;
     let Ok(said) = archive::says(staged, &["service", "revision"]).await else {
         return Ok(Err(format!(
             "the executable does not run as kleya on this box, which needs one for {}",

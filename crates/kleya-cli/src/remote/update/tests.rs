@@ -16,10 +16,7 @@ pub(crate) fn seated(dir: &Path) -> Result<Seat> {
     let exe = dir.join("kleya");
     fs::write(&exe, OLD)?;
     fs::set_permissions(&exe, fs::Permissions::from_mode(0o755))?;
-    Ok(Seat {
-        exe,
-        probation: PROBATION,
-    })
+    Ok(Seat::at(exe, PROBATION))
 }
 
 fn ends() -> (Half, Half) {
@@ -335,6 +332,30 @@ async fn a_service_that_is_not_paired_or_cannot_write_refuses_at_once() -> Resul
         .unwrap_or_default();
     assert!(why.contains("cannot write beside its executable"), "{why}");
     assert_eq!(beside_exe(&seat)?, ["kleya"]);
+    Ok(())
+}
+
+/// A service that was itself pushed and then confirmed takes the next push
+/// a little before its own probation would have ended. The mark it writes
+/// for the new executable must not be read by its own watch as "I was never
+/// confirmed": that exit would have the unit undo the push it just took.
+#[tokio::test]
+async fn the_watch_of_a_confirmed_service_leaves_the_next_push_alone() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let seat = seated(dir.path())?;
+    let first = executable("first1234567");
+    let push = offer(first.as_bytes(), "first1234567");
+    assert!(pushed(&seat, &push, first.as_bytes()).await?.0);
+    // What the watch thread asks once the probation has passed.
+    let overdue = seat.overdue();
+    assert!(overdue());
+    seat.confirm()?;
+    assert!(!overdue());
+    let second = executable("second123456");
+    let push = offer(second.as_bytes(), "second123456");
+    assert!(pushed(&seat, &push, second.as_bytes()).await?.0);
+    assert!(seat.on_probation());
+    assert!(!overdue());
     Ok(())
 }
 
