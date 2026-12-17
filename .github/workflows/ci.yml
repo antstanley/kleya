@@ -104,6 +104,17 @@ jobs:
           PATH="$FAKE/bin:$PATH" HOME="$FAKE" sh scripts/install-skill.sh
           after=$(sha256sum "$FAKE/.codex/AGENTS.md" | cut -d' ' -f1)
           [ "$before" = "$after" ] || { echo "AGENTS.md install is not idempotent" >&2; exit 1; }
+      - name: Check a release's installer fetches the skill from its own release
+        run: |
+          # The same substitution as release-skill.yml, with a made-up tag.
+          sed 's|^VERSION_DEFAULT="__VERSION__"$|VERSION_DEFAULT="v0.0.0-ci.1"|' \
+            scripts/install-skill.sh > "$RUNNER_TEMP/install-skill.sh"
+          out=$(HOME="$RUNNER_TEMP" sh "$RUNNER_TEMP/install-skill.sh" --dry-run --target=claude 2>&1)
+          echo "$out"
+          case "$out" in
+            *"/releases/download/v0.0.0-ci.1/using-kleya.skill"*) ;;
+            *) echo "error: the release installer does not fetch its own release's skill" >&2; exit 1 ;;
+          esac
 
   windows-session:
     runs-on: windows-latest

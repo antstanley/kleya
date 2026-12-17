@@ -77,6 +77,10 @@ targets = [
 ]
 # `curl -fsSL <release-url>/install.sh | sh`
 installers = ["shell"]
+# `dist generate` adds a `custom-release-skill` job that calls
+# `.github/workflows/release-skill.yml` to package the agent skill and its
+# installer. `host` attaches them to the release with the dist artifacts.
+global-artifacts-jobs = ["./release-skill"]
 
 # The oldest glibc the shell installer accepts. Without this, dist declares
 # the glibc of the runner that built the binary (2.35 on ubuntu-22.04), so

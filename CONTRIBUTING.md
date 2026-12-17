@@ -40,8 +40,9 @@ kleya/
 │   ├── e2e-aws.md                  # manual live checks
 │   └── superpowers/plans/          # implementation plans
 ├── .github/workflows/
-│   ├── ci.yml                      # fmt, clippy, nextest, deny, llvm-cov, floci
-│   └── release.yml                 # cargo-dist; tag-triggered
+│   ├── ci.yml                      # fmt, clippy, nextest, deny, llvm-cov, floci, skill-package
+│   ├── release.yml                 # cargo-dist; tag-triggered
+│   └── release-skill.yml           # packages the agent skill; called by release.yml
 ├── ONBOARDING.md                   # agent handoff and setup
 ├── README.md                       # end-user docs
 └── CONTRIBUTING.md                 # this file
@@ -208,7 +209,7 @@ Releases are driven by tag pushes. The workflow is in `.github/workflows/release
 
 ### Cutting a release
 
-A version bump touches six files: the four `crates/*/Cargo.toml`, `Cargo.lock` (the four workspace-member entries), and `README.md` (the status line, the two installer URLs, and the `--version` pin). Keep them in lockstep.
+A version bump touches six files: the four `crates/*/Cargo.toml`, `Cargo.lock` (the four workspace-member entries), and `README.md` (the status line and the three installer URLs). Keep them in lockstep.
 
 ```bash
 # 1. Bump versions across the workspace (OLD -> NEW, e.g. 0.1.0-rc.2 -> 0.1.0-rc.3)
@@ -237,14 +238,25 @@ git push origin v$NEW               # triggers release.yml
 #      - kleya-cli-aarch64-apple-darwin.tar.xz
 #      - kleya-cli-installer.sh
 #      - source.tar.gz
-#      - sha256.sum
+#      - sha256.sum, blake3.sum
+#      - using-kleya.skill, install-skill.sh (from release-skill.yml)
 #    Auto-publishes a GitHub Release at /releases/tag/v$NEW
 #    (prerelease flag is auto-set if the version has a -rc/-alpha/-beta suffix).
 ```
 
 ### After `dist generate`
 
-If you ever re-run `dist generate --mode=ci` (e.g. when bumping `cargo-dist-version`), run `gh actions-lock` afterward so `.github/workflows/actions.lock` stays in sync with `release.yml`. The `allow-dirty = ["ci"]` setting in `[workspace.metadata.dist]` lets dist tolerate narrowed action refs in `release.yml`; without it, `dist host` would abort on the tag push. Carry over the two steps dist does not generate: "Publish BLAKE3 digests" in `host` and "Check glibc requirement" in `build-global-artifacts`.
+If you ever re-run `dist generate --mode=ci` (e.g. when bumping `cargo-dist-version`), run `gh actions-lock` afterward so `.github/workflows/actions.lock` stays in sync with `release.yml`. The `allow-dirty = ["ci"]` setting in `[workspace.metadata.dist]` lets dist tolerate narrowed action refs in `release.yml`; without it, `dist host` would abort on the tag push. Carry over the two steps dist does not generate: "Publish BLAKE3 digests" in `host` and "Check glibc requirement" in `build-global-artifacts`. The `custom-release-skill` job is generated from `global-artifacts-jobs` and needs no carrying over. dist writes its call as `uses: $/.github/workflows/release-skill.yml`, GitHub's same-repository syntax, which `actionlint` 1.7.12 does not yet recognise.
+
+### Agent skill files
+
+`release-skill.yml` packages `skills/using-kleya/` as `using-kleya.skill` and writes `install-skill.sh` with the release tag in place of `__VERSION__`, so the installer takes the skill from its own release. On a tag push release.yml calls it as a `global-artifacts-jobs` custom job, and `host` attaches both files to the release with the dist artifacts and lists them in `blake3.sum`. A failure in it stops the release before `host` creates it.
+
+It cannot run on `release: published`: release.yml creates the release with the `GITHUB_TOKEN`, and events caused by that token start no workflow. To add the files to a release published without them, run the workflow by hand with the release's tag. That uploads them to the existing release, without changing its `blake3.sum`, and fails if the release already has either file:
+
+```bash
+gh workflow run release-skill.yml -f tag=v0.1.0-rc.6
+```
 
 ### Linux glibc floor
 

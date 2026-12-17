@@ -276,7 +276,12 @@ curl --proto '=https' --tlsv1.2 -fsSL \
   https://github.com/antstanley/kleya/releases/download/v0.1.0-rc.6/install-skill.sh | sh
 ```
 
-The installer autodetects which agents you have configured (it looks for `~/.claude/`, `~/.cursor/`, `~/.config/opencode/`, `~/.agents/`, `~/.codex/`) and writes the skill to each one's native location. Override with `--target=claude,opencode` (comma-separated) or `--target=all`.
+The installer autodetects which agents you have configured (it looks for `~/.claude/`, `~/.cursor/`, `~/.config/opencode/`, `~/.agents/`, `~/.codex/`) and writes the skill to each one's native location. Override with `--target=claude,opencode` (comma-separated) or `--target=all`, passed after `sh -s --`:
+
+```bash
+curl --proto '=https' --tlsv1.2 -fsSL \
+  https://github.com/antstanley/kleya/releases/download/v0.1.0-rc.6/install-skill.sh | sh -s -- --target=claude,opencode
+```
 
 - `~/.claude/skills/using-kleya/SKILL.md` — Claude Code
 - `~/.cursor/skills/using-kleya/SKILL.md` — Cursor (also picks up the Claude path)
@@ -284,7 +289,7 @@ The installer autodetects which agents you have configured (it looks for `~/.cla
 - `~/.agents/skills/using-kleya/SKILL.md` — `.agents` folder spec (cross-agent fallback)
 - `~/.codex/AGENTS.md` — Codex (appended between idempotent marker comments)
 
-Restart your agent after install. To pin a specific version, pass `--version=v0.1.0-rc.6`.
+Restart your agent after install. The skill comes from the same release as the installer. `--version=<tag>` takes it from another release instead.
 
 ## Configuration
 
