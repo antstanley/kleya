@@ -191,7 +191,7 @@ Body should explain the "why" — the "what" is in the diff.
 
 ## CI pipeline
 
-`.github/workflows/ci.yml` runs on every push to `main` and on PRs:
+`.github/workflows/ci.yml` runs on every push to `main` and on PRs. A new push to a PR cancels the run for the push before it; runs on `main` are never cancelled:
 
 | Step | Blocks merge? |
 |---|---|
