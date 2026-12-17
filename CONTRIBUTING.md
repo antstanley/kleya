@@ -271,7 +271,7 @@ If you ever re-run `dist generate --mode=ci` (e.g. when bumping `cargo-dist-vers
 
 ### Agent skill files
 
-`release-skill.yml` packages `skills/using-kleya/` as `using-kleya.skill` and writes `install-skill.sh` with the release tag in place of `__VERSION__`, so the installer takes the skill from its own release. On a tag push release.yml calls it as a `global-artifacts-jobs` custom job, and `host` attaches both files to the release with the dist artifacts and lists them in `blake3.sum`. A failure in it stops the release before `host` creates it.
+`release-skill.yml` packages `skills/using-kleya/` as `using-kleya.skill` and writes `install-skill.sh` with the release tag in place of `__VERSION__`, so the installer takes the skill from its own release. On a tag push release.yml calls it as a `global-artifacts-jobs` custom job, and `host` attaches both files to the release with the dist artifacts and lists them in `blake3.sum`. A failure in it stops the release before `host` creates it. It accepts the tags release.yml's trigger does, with or without a leading `v` or a `package/` prefix, as long as they use only letters, digits and `.`, `_`, `+`, `/`, `-` and do not start with `-`.
 
 Keep every job in `release-skill.yml` at `contents: read`. release.yml grants its calling job no more, and GitHub checks a called workflow's permissions when it loads the caller, whether or not the job would run. A job there that asks for more stops the release from starting at the tag push. CI's `skill-package` job fails if the file asks for a write permission.
 

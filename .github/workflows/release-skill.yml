@@ -49,12 +49,16 @@ jobs:
     steps:
       - name: Check the tag
         run: |
-          # The tag is substituted into a sed expression and a URL below.
+          # Accepts what release.yml's trigger does, a tag with x.y.z in it
+          # (v0.1.0, 0.1.0, kleya-cli/0.1.0-rc.1), less any tag that is not
+          # safe in the sed expression and URL below or as a command argument.
           case "$TAG" in
-            *[!A-Za-z0-9._+-]*) echo "error: '$TAG' is not a release tag" >&2; exit 1 ;;
-            v[0-9]*) ;;
-            *) echo "error: '$TAG' is not a release tag (v...)" >&2; exit 1 ;;
+            -*|*[!A-Za-z0-9._+/-]*)
+              echo "error: '$TAG' has a character a release tag here may not have" >&2; exit 1 ;;
           esac
+          if ! printf '%s\n' "$TAG" | grep -Eq '[0-9]+\.[0-9]+\.[0-9]+'; then
+            echo "error: '$TAG' is not a release tag: it has no x.y.z version" >&2; exit 1
+          fi
       - uses: actions/checkout@v7.0.1
         with:
           ref: ${{ inputs.tag && format('refs/tags/{0}', inputs.tag) || github.sha }}
