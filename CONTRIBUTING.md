@@ -89,12 +89,15 @@ gh auth setup-git
 # Build everything
 cargo build --workspace
 
-# Full test suite (what CI runs)
+# Tests, without coverage (what the pre-push hook runs)
 cargo nextest run --workspace
-cargo clippy --workspace --all-targets --all-features -- -D warnings
+
+# Full gate (what CI runs). The llvm-cov line runs the same tests under
+# nextest, once, and measures coverage.
 cargo fmt --all -- --check
+cargo clippy --workspace --all-targets --all-features -- -D warnings
+cargo llvm-cov nextest --workspace --fail-under-lines 50
 cargo deny check
-cargo llvm-cov --workspace --fail-under-lines 50
 
 # Run a single test
 cargo nextest run -p kleya-core --lib error::tests::cancelled_display_contains_instance
@@ -197,9 +200,8 @@ Body should explain the "why" — the "what" is in the diff.
 |---|---|
 | `cargo fmt --check` | Yes |
 | `cargo clippy --workspace --all-targets --all-features -- -D warnings` | Yes |
-| `cargo nextest run --workspace` | Yes |
+| `cargo llvm-cov nextest --workspace --fail-under-lines 50` (the tests, run once, with coverage) | Yes |
 | `cargo deny check` | Yes |
-| `cargo llvm-cov --workspace --fail-under-lines 50` | Yes |
 | Floci integration test (`floci` job) | **No** (continue-on-error; see above) |
 
 All third-party GitHub Actions are locked in `.github/workflows/actions.lock` via `gh actions-lock` (`github/gh-actions-lock`). After adding or bumping an action ref in any workflow, run `gh actions-lock` to narrow tags and update the lockfile, and `gh actions-lock --verify` to validate.

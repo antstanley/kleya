@@ -97,7 +97,7 @@ Snapshots are reviewed with `cargo insta review`; never regenerate blindly. A sn
 
 ## Coverage
 
-`cargo llvm-cov --workspace --fail-under-lines 50` runs in CI. The 50 % line floor is a guardrail, not a target — agent contributors are expected to add tests for the code they write, not pad against the floor. No adapter-specific exclusion appears in the workflow command.
+`cargo llvm-cov nextest --workspace --fail-under-lines 50` runs in CI. It is the one run of the suite there: nextest runs the tests and llvm-cov measures them. The 50 % line floor is a guardrail, not a target — agent contributors are expected to add tests for the code they write, not pad against the floor. No adapter-specific exclusion appears in the workflow command.
 
 ---
 
@@ -107,7 +107,7 @@ Snapshots are reviewed with `cargo insta review`; never regenerate blindly. A sn
 
 | Job | Steps | Blocking? |
 |---|---|---|
-| `test` | `fmt --check`, `clippy -D warnings`, `nextest run --workspace`, `deny check`, `llvm-cov --fail-under-lines 50` | Yes |
+| `test` | `fmt --check`, `clippy -D warnings`, `llvm-cov nextest --workspace --fail-under-lines 50`, `deny check` | Yes |
 | `floci` | Wait for Floci health, run `cargo nextest run -p kleya-aws --run-ignored all` against `localhost:4566` | **No** (`continue-on-error: true`) |
 | `windows-session` | Exercise the signed bridge via WSL and publish its archive | Yes |
 | `skill-package` | Package the `using-kleya` skill, verify the `.skill` archive, smoke-test `install-skill.sh` against a fake `$HOME`, check that a release's installer fetches the skill from its own release | Yes |

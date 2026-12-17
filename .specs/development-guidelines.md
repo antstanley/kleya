@@ -123,7 +123,7 @@ Report exact checks run, gaps and residual state. Never suppress a failing check
   `cargo clippy --workspace --all-targets --all-features -- -D warnings` and
   `cargo nextest run --workspace --no-fail-fast`.
 - [CI](../.github/workflows/ci.yml) runs workspace tests, formatting and Clippy,
-  `cargo deny check` and `cargo llvm-cov --workspace --fail-under-lines 50`.
+  `cargo deny check` and `cargo llvm-cov nextest --workspace --fail-under-lines 50`.
   Skill packaging has a separate job. Floci is non-blocking.
 - Review affected terminal journeys and document any verification gaps. For documentation changes,
   resolve links and check schema references against the implementation.
