@@ -40,7 +40,9 @@ kleya/
 │   ├── e2e-aws.md                  # manual live checks
 │   └── superpowers/plans/          # implementation plans
 ├── .github/workflows/
-│   ├── ci.yml                      # fmt, clippy, nextest, deny, llvm-cov, floci, skill-package
+│   ├── ci.yml                      # Rust: fmt, clippy, nextest with llvm-cov, deny, floci
+│   ├── skill-package.yml           # packages the agent skill, tests its installer
+│   ├── windows-session.yml         # exercises the Windows session bridge
 │   ├── release.yml                 # cargo-dist; tag-triggered
 │   ├── release-skill.yml           # packages the agent skill; called by release.yml
 │   └── release-skill-backfill.yml  # manual; adds the skill to an existing release
@@ -194,7 +196,17 @@ Body should explain the "why" — the "what" is in the diff.
 
 ## CI pipeline
 
-`.github/workflows/ci.yml` runs on every push to `main` and on PRs. A new push to a PR cancels the run for the push before it; runs on `main` are never cancelled:
+Three workflows run on pushes to `main` and on PRs, each only when a file it depends on has changed. A change to documentation alone starts none of them. In each, a new push to a PR cancels the run for the push before it; runs on `main` are never cancelled.
+
+| Workflow | Jobs | Runs when the change touches |
+|---|---|---|
+| `ci.yml` | `test`, `floci` | anything except `**.md`, `docs/`, `.specs/`, `skills/`, `scripts/` and the other workflow files |
+| `skill-package.yml` | `skill-package` | `skills/`, `scripts/package_skill.py`, `scripts/install-skill.sh`, `release-skill.yml`, or the workflow itself |
+| `windows-session.yml` | `windows-session` | `tools/windows-session/`, or the workflow itself |
+
+`ci.yml` lists what it ignores, so a new kind of file runs the Rust jobs until someone says otherwise. Before adding a path to that list, check that no Rust code, test, build script or `cargo deny` reads it. `tools/windows-session/` is not on it: `kleya-cli` embeds the bridge script and its signature. On a PR the paths are those of the whole PR, not of the last push.
+
+`ci.yml` runs:
 
 | Step | Blocks merge? |
 |---|---|

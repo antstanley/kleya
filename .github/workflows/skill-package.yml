@@ -1,0 +1,91 @@
+# Packages the agent skill and tests its installer. Runs only when one of
+# their inputs changes; release-skill.yml is one, because the last two steps
+# check that workflow.
+name: skill-package
+on:
+  push:
+    branches: [main]
+    paths: &inputs
+      - "skills/**"
+      - "scripts/package_skill.py"
+      - "scripts/install-skill.sh"
+      - ".github/workflows/skill-package.yml"
+      - ".github/workflows/release-skill.yml"
+  pull_request:
+    branches: [main]
+    paths: *inputs
+# A new push to a pull request cancels the run for the push before it. Runs
+# on main each get a group of their own, so none is cancelled.
+concurrency:
+  group: skill-package-${{ github.event.pull_request.number || github.sha }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+permissions:
+  contents: read
+jobs:
+  skill-package:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7.0.1
+      - name: Package the skill
+        run: python3 scripts/package_skill.py skills/using-kleya -o target/skill-dist
+      - name: Verify archive is non-empty and contains SKILL.md
+        run: |
+          test -s target/skill-dist/using-kleya.skill
+          unzip -l target/skill-dist/using-kleya.skill | grep -q 'using-kleya/SKILL.md'
+          # Guard against shipping eval material — the package excludes evals/ by design.
+          if unzip -l target/skill-dist/using-kleya.skill | grep -q 'using-kleya/evals/'; then
+            echo "error: evals/ leaked into the .skill package" >&2
+            exit 1
+          fi
+      - name: Smoke-test install-skill.sh against a fake $HOME
+        run: |
+          set -eu
+          FAKE=$(mktemp -d)
+          mkdir -p "$FAKE/.claude" "$FAKE/.codex" "$FAKE/.cursor" \
+                   "$FAKE/.config/opencode" "$FAKE/.agents" "$FAKE/bin"
+          # Stub `curl` so the installer pulls the freshly-built archive
+          # without hitting the network.
+          cat >"$FAKE/bin/curl" <<EOF
+          #!/bin/sh
+          while [ \$# -gt 0 ]; do
+            case "\$1" in
+              -o) out="\$2"; shift 2 ;;
+              -*) shift ;;
+              *)  shift ;;
+            esac
+          done
+          cp "$PWD/target/skill-dist/using-kleya.skill" "\$out"
+          EOF
+          chmod +x "$FAKE/bin/curl"
+          PATH="$FAKE/bin:$PATH" HOME="$FAKE" sh scripts/install-skill.sh
+          # Verify each detected target got the SKILL.md / AGENTS.md update.
+          test -f "$FAKE/.claude/skills/using-kleya/SKILL.md"
+          test -f "$FAKE/.cursor/skills/using-kleya/SKILL.md"
+          test -f "$FAKE/.config/opencode/skills/using-kleya/SKILL.md"
+          test -f "$FAKE/.agents/skills/using-kleya/SKILL.md"
+          grep -q 'using-kleya skill' "$FAKE/.codex/AGENTS.md"
+          # Re-run and confirm AGENTS.md stays byte-identical (idempotent).
+          before=$(sha256sum "$FAKE/.codex/AGENTS.md" | cut -d' ' -f1)
+          PATH="$FAKE/bin:$PATH" HOME="$FAKE" sh scripts/install-skill.sh
+          after=$(sha256sum "$FAKE/.codex/AGENTS.md" | cut -d' ' -f1)
+          [ "$before" = "$after" ] || { echo "AGENTS.md install is not idempotent" >&2; exit 1; }
+      - name: Check a release's installer fetches the skill from its own release
+        run: |
+          # The same substitution as release-skill.yml, with a made-up tag.
+          sed 's|^VERSION_DEFAULT="__VERSION__"$|VERSION_DEFAULT="v0.0.0-ci.1"|' \
+            scripts/install-skill.sh > "$RUNNER_TEMP/install-skill.sh"
+          out=$(HOME="$RUNNER_TEMP" sh "$RUNNER_TEMP/install-skill.sh" --dry-run --target=claude 2>&1)
+          echo "$out"
+          case "$out" in
+            *"/releases/download/v0.0.0-ci.1/using-kleya.skill"*) ;;
+            *) echo "error: the release installer does not fetch its own release's skill" >&2; exit 1 ;;
+          esac
+
+      - name: Check release-skill.yml asks for no write permission
+        run: |
+          # release.yml grants the job that calls it `contents: read`, and
+          # would not start at a tag push if it asked for more.
+          if grep -nE '^[^#]*:[[:space:]]*"?(write|write-all|admin)"?[[:space:]]*$' .github/workflows/release-skill.yml; then
+            echo "error: release-skill.yml asks for a write permission" >&2
+            exit 1
+          fi

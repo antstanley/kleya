@@ -1,0 +1,41 @@
+# Exercises the signed Windows session bridge through WSL. Runs only when
+# the bridge, its tests or this workflow change. The Rust test that checks
+# the bridge's signature is in ci.yml.
+name: windows-session
+on:
+  push:
+    branches: [main]
+    paths: &inputs
+      - "tools/windows-session/**"
+      - ".github/workflows/windows-session.yml"
+  pull_request:
+    branches: [main]
+    paths: *inputs
+# A new push to a pull request cancels the run for the push before it. Runs
+# on main each get a group of their own, so none is cancelled.
+concurrency:
+  group: windows-session-${{ github.event.pull_request.number || github.sha }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+jobs:
+  windows-session:
+    runs-on: windows-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v7.0.1
+      - uses: Vampire/setup-wsl@v7.2.0
+        with:
+          distribution: Ubuntu-24.04
+          wsl-version: 2
+          use-cache: false
+      - name: Exercise a disposable Windows Credential Manager entry through WSL
+        shell: powershell
+        run: ./tools/windows-session/test.ps1 -ThroughWSL
+      - uses: actions/upload-artifact@v7.0.2
+        with:
+          name: kleya-windows-session
+          if-no-files-found: error
+          path: |
+            tools/windows-session/kleya-session.ps1
+            tools/windows-session/kleya-session.sig
+            tools/windows-session/README.md

@@ -58,7 +58,9 @@ kleya/
 │   ├── e2e-aws.md                   # manual live checks
 │   └── superpowers/plans/           # implementation history
 ├── .github/workflows/
-│   ├── ci.yml                       # fmt, clippy, nextest, deny, llvm-cov, floci, skill-package
+│   ├── ci.yml                       # Rust: fmt, clippy, nextest with llvm-cov, deny, floci
+│   ├── skill-package.yml            # packages the agent skill, tests its installer
+│   ├── windows-session.yml          # exercises the Windows session bridge
 │   ├── release.yml                  # cargo-dist; tag-triggered
 │   ├── release-skill.yml            # packages the agent skill for a release
 │   └── release-skill-backfill.yml   # manual; adds the skill to an existing release

@@ -103,14 +103,14 @@ Snapshots are reviewed with `cargo insta review`; never regenerate blindly. A sn
 
 ## CI matrix
 
-[.github/workflows/ci.yml](../.github/workflows/ci.yml):
+[ci.yml](../.github/workflows/ci.yml) has `test` and `floci`, [skill-package.yml](../.github/workflows/skill-package.yml) has `skill-package`, and [windows-session.yml](../.github/workflows/windows-session.yml) has `windows-session`. Each workflow runs on a push to `main` or a pull request only when a path it depends on changed, so a documentation-only change runs none. `ci.yml` runs unless every changed file is documentation, the skill, a script or another workflow.
 
 | Job | Steps | Blocking? |
 |---|---|---|
 | `test` | `fmt --check`, `clippy -D warnings`, `llvm-cov nextest --workspace --fail-under-lines 50`, `deny check` | Yes |
 | `floci` | Wait for Floci health, run `cargo nextest run -p kleya-aws --run-ignored all` against `localhost:4566` | **No** (`continue-on-error: true`) |
 | `windows-session` | Exercise the signed bridge via WSL and publish its archive | Yes |
-| `skill-package` | Package the `using-kleya` skill, verify the `.skill` archive, smoke-test `install-skill.sh` against a fake `$HOME`, check that a release's installer fetches the skill from its own release | Yes |
+| `skill-package` | Package the `using-kleya` skill, verify the `.skill` archive, smoke-test `install-skill.sh` against a fake `$HOME`, check that a release's installer fetches the skill from its own release and that `release-skill.yml` asks for no write permission | Yes |
 
 Workflow files reference version tags. The separate [Actions lockfile](../.github/workflows/actions.lock) records commit IDs for those references. The workflow text alone does not establish lockfile enforcement.
 
