@@ -81,6 +81,10 @@ installers = ["shell"]
 # `.github/workflows/release-skill.yml` to package the agent skill and its
 # installer. `host` attaches them to the release with the dist artifacts.
 global-artifacts-jobs = ["./release-skill"]
+# That job only reads the repository. Without this it would get the
+# workflow's `contents: write`. GitHub refuses to start release.yml, on pull
+# requests too, if a job in release-skill.yml asks for more than this.
+github-custom-job-permissions = { "release-skill" = { contents = "read" } }
 
 # The oldest glibc the shell installer accepts. Without this, dist declares
 # the glibc of the runner that built the binary (2.35 on ubuntu-22.04), so

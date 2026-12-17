@@ -1,18 +1,21 @@
 # Packages the agent skill (skills/using-kleya/) and its installer for a
-# release.
+# release, as the `artifacts-release-skill` workflow artifact.
 #
-# Two ways in:
+# Two callers:
 #
-# - `workflow_call`, from release.yml. `global-artifacts-jobs` in
+# - release.yml, on a tag push. `global-artifacts-jobs` in
 #   [workspace.metadata.dist] in Cargo.toml makes `dist generate` add a
-#   `custom-release-skill` job that calls this workflow on a tag push. The
-#   files are uploaded as the `artifacts-release-skill` workflow artifact,
-#   which the `host` job collects with the dist artifacts (`artifacts-*`) and
-#   attaches when it creates the GitHub Release. They are also listed in
-#   `blake3.sum`.
-# - `workflow_dispatch`, by hand, with the tag of an existing release, to add
-#   the files to a release that was published without them. They are not
-#   added to that release's `blake3.sum`.
+#   `custom-release-skill` job that calls this workflow. The `host` job
+#   collects the artifact with the dist artifacts (`artifacts-*`) and
+#   attaches the files when it creates the GitHub Release. They are also
+#   listed in `blake3.sum`.
+# - release-skill-backfill.yml, by hand, with the tag of a release that was
+#   published without the files.
+#
+# Keep every job here at `contents: read`. release.yml grants its calling job
+# no more, and GitHub checks that when it loads release.yml, before any `if:`.
+# A job asking for more would stop release.yml from starting, on pull
+# requests too.
 #
 # This workflow used to run on `release: published`. It never ran: release.yml
 # creates the release with the GITHUB_TOKEN, and events caused by that token
@@ -24,14 +27,15 @@ on:
     inputs:
       # Passed by every dist custom job; unused here.
       plan:
-        required: true
+        required: false
         type: string
-  workflow_dispatch:
-    inputs:
+        default: ""
+      # Set by release-skill-backfill.yml. Empty when release.yml calls, and
+      # the tag is then the one whose push started release.yml.
       tag:
-        description: "Existing release tag to add the skill files to, e.g. v0.1.0-rc.6"
-        required: true
+        required: false
         type: string
+        default: ""
 
 permissions:
   contents: read
@@ -39,11 +43,9 @@ permissions:
 jobs:
   package:
     runs-on: ubuntu-latest
-    permissions:
-      contents: read
     env:
-      # Under workflow_call the event is release.yml's tag push.
-      TAG: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
+      # The github context is the caller's.
+      TAG: ${{ inputs.tag || github.ref_name }}
     steps:
       - name: Check the tag
         run: |
@@ -55,7 +57,7 @@ jobs:
           esac
       - uses: actions/checkout@v7.0.1
         with:
-          ref: ${{ github.event_name == 'workflow_dispatch' && format('refs/tags/{0}', inputs.tag) || github.sha }}
+          ref: ${{ inputs.tag && format('refs/tags/{0}', inputs.tag) || github.sha }}
           persist-credentials: false
       - name: Package the skill
         run: python3 scripts/package_skill.py skills/using-kleya -o target/skill-dist
@@ -83,29 +85,3 @@ jobs:
           path: |
             target/skill-dist/using-kleya.skill
             target/skill-dist/install-skill.sh
-
-  # Backfill only: attach the files to the existing release.
-  attach:
-    if: github.event_name == 'workflow_dispatch'
-    needs:
-      - package
-    runs-on: ubuntu-latest
-    permissions:
-      contents: write
-    env:
-      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-      TAG: ${{ inputs.tag }}
-    steps:
-      - name: Fetch skill files
-        uses: actions/download-artifact@v8.0.2
-        with:
-          name: artifacts-release-skill
-          path: skill-dist
-      - name: Attach to release
-        # No --clobber: a release that already has the files keeps them, so
-        # the digests in its blake3.sum stay true.
-        run: |
-          gh release view "$TAG" --repo "$GITHUB_REPOSITORY" > /dev/null
-          gh release upload "$TAG" --repo "$GITHUB_REPOSITORY" \
-            skill-dist/using-kleya.skill \
-            skill-dist/install-skill.sh

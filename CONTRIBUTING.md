@@ -42,7 +42,8 @@ kleya/
 ├── .github/workflows/
 │   ├── ci.yml                      # fmt, clippy, nextest, deny, llvm-cov, floci, skill-package
 │   ├── release.yml                 # cargo-dist; tag-triggered
-│   └── release-skill.yml           # packages the agent skill; called by release.yml
+│   ├── release-skill.yml           # packages the agent skill; called by release.yml
+│   └── release-skill-backfill.yml  # manual; adds the skill to an existing release
 ├── ONBOARDING.md                   # agent handoff and setup
 ├── README.md                       # end-user docs
 └── CONTRIBUTING.md                 # this file
@@ -246,16 +247,18 @@ git push origin v$NEW               # triggers release.yml
 
 ### After `dist generate`
 
-If you ever re-run `dist generate --mode=ci` (e.g. when bumping `cargo-dist-version`), run `gh actions-lock` afterward so `.github/workflows/actions.lock` stays in sync with `release.yml`. The `allow-dirty = ["ci"]` setting in `[workspace.metadata.dist]` lets dist tolerate narrowed action refs in `release.yml`; without it, `dist host` would abort on the tag push. Carry over the two steps dist does not generate: "Publish BLAKE3 digests" in `host` and "Check glibc requirement" in `build-global-artifacts`. The `custom-release-skill` job is generated from `global-artifacts-jobs` and needs no carrying over. dist writes its call as `uses: $/.github/workflows/release-skill.yml`, GitHub's same-repository syntax, which `actionlint` 1.7.12 does not yet recognise.
+If you ever re-run `dist generate --mode=ci` (e.g. when bumping `cargo-dist-version`), run `gh actions-lock` afterward so `.github/workflows/actions.lock` stays in sync with `release.yml`. The `allow-dirty = ["ci"]` setting in `[workspace.metadata.dist]` lets dist tolerate narrowed action refs in `release.yml`; without it, `dist host` would abort on the tag push. Carry over the two steps dist does not generate: "Publish BLAKE3 digests" in `host` and "Check glibc requirement" in `build-global-artifacts`. The `custom-release-skill` job, with its `contents: read`, is generated from `global-artifacts-jobs` and `github-custom-job-permissions` and needs no carrying over. dist writes its call as `uses: $/.github/workflows/release-skill.yml`, GitHub's same-repository syntax, which `actionlint` 1.7.12 does not yet recognise.
 
 ### Agent skill files
 
 `release-skill.yml` packages `skills/using-kleya/` as `using-kleya.skill` and writes `install-skill.sh` with the release tag in place of `__VERSION__`, so the installer takes the skill from its own release. On a tag push release.yml calls it as a `global-artifacts-jobs` custom job, and `host` attaches both files to the release with the dist artifacts and lists them in `blake3.sum`. A failure in it stops the release before `host` creates it.
 
-It cannot run on `release: published`: release.yml creates the release with the `GITHUB_TOKEN`, and events caused by that token start no workflow. To add the files to a release published without them, run the workflow by hand with the release's tag. That uploads them to the existing release, without changing its `blake3.sum`, and fails if the release already has either file:
+Keep every job in `release-skill.yml` at `contents: read`. release.yml grants its calling job no more, and GitHub checks a called workflow's permissions when it loads the caller, whether or not the job would run. A job there that asks for more stops release.yml from starting, on pull requests too.
+
+It cannot run on `release: published`: release.yml creates the release with the `GITHUB_TOKEN`, and events caused by that token start no workflow. To add the files to a release published without them, run `release-skill-backfill.yml` by hand with the release's tag. It packages the files from the tagged tree and uploads them to the existing release, without changing its `blake3.sum`. It fails if the release already has either file, and for `v0.1.0-rc.1`, whose tree has no skill:
 
 ```bash
-gh workflow run release-skill.yml -f tag=v0.1.0-rc.6
+gh workflow run release-skill-backfill.yml -f tag=v0.1.0-rc.6
 ```
 
 ### Linux glibc floor

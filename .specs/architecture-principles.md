@@ -60,7 +60,8 @@ kleya/
 ├── .github/workflows/
 │   ├── ci.yml                       # fmt, clippy, nextest, deny, llvm-cov, floci, skill-package
 │   ├── release.yml                  # cargo-dist; tag-triggered
-│   └── release-skill.yml            # packages the agent skill for a release
+│   ├── release-skill.yml            # packages the agent skill for a release
+│   └── release-skill-backfill.yml   # manual; adds the skill to an existing release
 ├── scripts/
 │   ├── package_skill.py             # builds the .skill archive
 │   └── install-skill.sh             # installs the skill across detected agents
