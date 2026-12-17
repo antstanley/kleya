@@ -53,7 +53,7 @@ jobs:
         run: |
           have=$(gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json assets --jq '.assets[].name')
           for file in using-kleya.skill install-skill.sh; do
-            if printf '%s\n' "$have" | grep -Fxq -- "$file"; then
+            if grep -Fxq -- "$file" <<< "$have"; then
               echo "skipped $file: $TAG already has it"
             else
               gh release upload "$TAG" --repo "$GITHUB_REPOSITORY" "skill-dist/$file"
