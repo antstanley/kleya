@@ -99,14 +99,14 @@ Operators who drive agentic coding sessions on disposable cloud boxes need a rep
 | Area | Implementation | Notes |
 |---|---|---|
 | Cloud provider | AWS EC2 via `aws-sdk-ec2` + `aws-sdk-ssm` | `CloudCompute` port is provider-neutral; no other adapter exists in this branch |
-| Platforms | Unix CLI on Linux and macOS, x86_64 and aarch64 | Windows support is confined to the native credential helper invoked through WSL interoperability. SSH and process replacement stay on Unix. |
+| Platforms | Unix CLI on Linux (x86_64 and aarch64) and macOS (aarch64) | Windows support is confined to the native credential helper invoked through WSL interoperability. SSH and process replacement stay on Unix. |
 | Configuration | TOML / YAML / JSON / JSONC | Same `Config` struct via serde; validated identically across formats |
 | Bootstrap | Embedded `setup_devbox.sh.j2` rendered via `minijinja` | Ghostty terminfo installed server-side via `tic` |
 | Key storage | `FsKeyStore` at `~/.config/kleya/keys` (0700; pem 0600) | Ed25519, OpenSSH format, EC2-style MD5-of-DER-SPKI fingerprints |
 | Concurrency | `tokio` current-thread runtime | SIGINT propagates via `CancellationToken` → `Error::Cancelled` (exit 130) |
 | SSH attachment | [TCP and socket forwards, rsync push and optional session grants](06-launch-and-connect.md#argv-assembly) | [Session authorization](11-credentials-and-sso.md#session-provider-contract) is independent of provisioning. |
 | Telemetry | `tracing` + `tracing-subscriber` | Default text; `--log-format json` switches layers |
-| Release | `cargo-dist`, tag-triggered | Targets: `{x86_64,aarch64}-{unknown-linux-gnu,apple-darwin}` |
+| Release | `cargo-dist`, tag-triggered | Targets: `{x86_64,aarch64}-unknown-linux-gnu`, `aarch64-apple-darwin`. The Linux installer requires glibc 2.34 (Amazon Linux 2023), checked against the built binaries. |
 
 ---
 
@@ -123,6 +123,7 @@ Operators who drive agentic coding sessions on disposable cloud boxes need a rep
 **Decisions**
 
 - *Single-tool repo, single spec layer.* **All canonical specs live under `.specs/` with no per-app layer.** `kleya` is one CLI binary built from a four-crate workspace; the global / per-app split would be ceremony without a second app to anchor it.
+- *No x86_64 macOS release.* **Releases are not built for `x86_64-apple-darwin`.** `kleya update` on a source build for it refuses with the list of released targets.
 - *Provider-neutral core.* **`kleya-core` never depends on `aws-sdk-*`.** This makes adding a non-AWS adapter a new sibling crate rather than a `kleya-core` refactor; see [architecture-principles.md](architecture-principles.md).
 
 **Open questions**

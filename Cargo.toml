@@ -57,9 +57,10 @@ insta = "1"
 # Bump in lockstep with the installed `dist` binary.
 cargo-dist-version = "0.34.0"
 ci = "github"
-# The workflow also has one step dist does not generate, "Publish BLAKE3
-# digests", which adds `blake3.sum` to a release. `kleya update` refuses a
-# release without it, so carry that step over after every `dist generate`.
+# The workflow also has two steps dist does not generate; carry both over
+# after every `dist generate`. "Publish BLAKE3 digests" adds `blake3.sum` to
+# a release, and `kleya update` refuses a release without it. "Check glibc
+# requirement" is described at `min-glibc-version` below.
 # `gh actions-lock` narrows action refs (e.g. `@v7` -> `@v7.0.1`) in
 # `release.yml`; `allow-dirty = ["ci"]` tells `dist host` not to abort when
 # the on-disk workflow differs from what `dist generate` would produce.
@@ -68,14 +69,24 @@ allow-dirty = ["ci"]
 # (v*.*.*) build real artifacts and draft a Release.
 pr-run-mode = "plan"
 # Unix-only — kleya uses std::os::unix::process::CommandExt::exec.
+# x86_64 macOS is deliberately not built.
 targets = [
     "x86_64-unknown-linux-gnu",
     "aarch64-unknown-linux-gnu",
-    "x86_64-apple-darwin",
     "aarch64-apple-darwin",
 ]
 # `curl -fsSL <release-url>/install.sh | sh`
 installers = ["shell"]
+
+# The oldest glibc the shell installer accepts. Without this, dist declares
+# the glibc of the runner that built the binary (2.35 on ubuntu-22.04), so
+# the installer refused Amazon Linux 2023 (glibc 2.34), which the binaries
+# run on: they need at most GLIBC_2.34. The "Check glibc requirement" step
+# in release.yml, another step dist does not generate, fails a release whose
+# Linux binary needs a newer glibc than the installer declares.
+[workspace.metadata.dist.min-glibc-version]
+x86_64-unknown-linux-gnu = "2.34"
+aarch64-unknown-linux-gnu = "2.34"
 
 # Profile that `dist` builds release artifacts with.
 [profile.dist]

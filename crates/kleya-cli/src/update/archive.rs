@@ -140,13 +140,13 @@ pub(crate) mod tests {
     async fn an_archive_without_the_executable_or_that_is_no_archive_is_refused() -> Result<()> {
         let from = tempfile::tempdir()?;
         let to = tempfile::tempdir()?;
-        let archive = packed(from.path(), "x86_64-apple-darwin", "x")?;
+        let archive = packed(from.path(), "x86_64-unknown-linux-gnu", "x")?;
         // Built for another target, so the member has another name.
-        let wrong = extract(&archive, "aarch64-apple-darwin", to.path()).await;
+        let wrong = extract(&archive, "aarch64-unknown-linux-gnu", to.path()).await;
         assert!(wrong.is_err());
         let junk = from.path().join("junk.tar.xz");
         fs::write(&junk, b"not an archive")?;
-        let text = extract(&junk, "x86_64-apple-darwin", to.path())
+        let text = extract(&junk, "x86_64-unknown-linux-gnu", to.path())
             .await
             .err()
             .map_or_default(|e| e.to_string());

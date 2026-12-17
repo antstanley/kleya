@@ -257,6 +257,7 @@ fn only_https_is_spoken_outside_tests() -> Result<()> {
     assert!(Source::build("https://mirror.example/api/", true).is_ok());
     assert!(supported("aarch64-unknown-linux-gnu").is_ok());
     assert!(text(supported("riscv64gc-unknown-linux-gnu")).contains("no release is published"));
+    assert!(text(supported("x86_64-apple-darwin")).contains("no release is published"));
     Ok(())
 }
 
@@ -399,7 +400,7 @@ async fn a_release_without_this_target_or_with_an_absurd_size_is_refused() -> Re
     let dir = tempfile::tempdir()?;
     let other = text(
         source
-            .download(&found, "x86_64-apple-darwin", dir.path())
+            .download(&found, "x86_64-unknown-linux-gnu", dir.path())
             .await,
     );
     assert!(other.contains("has no artifact"), "{other}");

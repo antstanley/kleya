@@ -20,11 +20,11 @@ pub const REPOSITORY: &str = "antstanley/kleya";
 pub const ENDPOINT: &str = "KLEYA_UPDATE_API_URL";
 /// The release asset that lists the BLAKE3 digest of every other asset.
 pub const SUMS: &str = "blake3.sum";
-/// The targets a release is built for, as `dist` is configured.
-pub const TARGETS: [&str; 4] = [
+/// The targets a release is built for, as `dist` is configured. Intel
+/// macOS is not one: a `kleya` built for it from source cannot update.
+pub const TARGETS: [&str; 3] = [
     "x86_64-unknown-linux-gnu",
     "aarch64-unknown-linux-gnu",
-    "x86_64-apple-darwin",
     "aarch64-apple-darwin",
 ];
 const API: &str = "https://api.github.com";

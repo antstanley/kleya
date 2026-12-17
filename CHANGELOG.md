@@ -1,5 +1,9 @@
 # Unreleased
 
+The shell installer now installs on Amazon Linux 2023, x86_64 and aarch64. It required glibc 2.35 and refused Amazon Linux 2023's 2.34, although the binaries need no newer than 2.34. It now requires 2.34, and a release fails if a Linux binary would need more.
+
+**x86_64 macOS is no longer built.** Releases cover Linux on x86_64 and aarch64 and macOS on Apple silicon. A `kleya` built from source on an Intel Mac cannot `kleya update` and says that no release is published for its target.
+
 `kleya remote copy HANDLE SOURCE DEST` [copies one file](docs/remote-service.md#copy-files) from or to a box, with the box path written after a colon. Copies are streamed without a size limit, checked by BLAKE3 and written atomically. `--force` replaces an existing destination and `--resume` continues an interrupted copy from the box. A file's stream is compressed like a program's, with the same `KLEYA_NO_COMPRESSION=1`. Between London and Virginia 1 GiB arrives in 3 to 4 seconds, as fast as `remote exec cat`.
 
 `kleya update`, also `kleya upgrade`, [replaces the `kleya` you run with the newest release](docs/remote-service.md#update-kleya-and-the-service-on-a-box). It shows the installed and the available version and asks first. `--yes` skips the question, `--check` only reports, `--version` installs a named release and `--pre` considers prereleases. Without a terminal and without `--yes` it refuses. The download is verified against a BLAKE3 digest that releases now publish as `blake3.sum`, and a release without one is refused, which includes every release up to `v0.1.0-rc.4`.

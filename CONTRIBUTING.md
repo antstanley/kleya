@@ -233,7 +233,8 @@ git push origin v$NEW               # triggers release.yml
 
 # 5. Wait for the release workflow (~30 min — macOS LTO dominates).
 #    It produces:
-#      - kleya-cli-{x86_64,aarch64}-{unknown-linux-gnu,apple-darwin}.tar.xz
+#      - kleya-cli-{x86_64,aarch64}-unknown-linux-gnu.tar.xz
+#      - kleya-cli-aarch64-apple-darwin.tar.xz
 #      - kleya-cli-installer.sh
 #      - source.tar.gz
 #      - sha256.sum
@@ -243,7 +244,11 @@ git push origin v$NEW               # triggers release.yml
 
 ### After `dist generate`
 
-If you ever re-run `dist generate --mode=ci` (e.g. when bumping `cargo-dist-version`), run `gh actions-lock` afterward so `.github/workflows/actions.lock` stays in sync with `release.yml`. The `allow-dirty = ["ci"]` setting in `[workspace.metadata.dist]` lets dist tolerate narrowed action refs in `release.yml`; without it, `dist host` would abort on the tag push.
+If you ever re-run `dist generate --mode=ci` (e.g. when bumping `cargo-dist-version`), run `gh actions-lock` afterward so `.github/workflows/actions.lock` stays in sync with `release.yml`. The `allow-dirty = ["ci"]` setting in `[workspace.metadata.dist]` lets dist tolerate narrowed action refs in `release.yml`; without it, `dist host` would abort on the tag push. Carry over the two steps dist does not generate: "Publish BLAKE3 digests" in `host` and "Check glibc requirement" in `build-global-artifacts`.
+
+### Linux glibc floor
+
+The shell installer refuses a Linux system whose glibc is older than `min-glibc-version` in `[workspace.metadata.dist]`, 2.34 so that Amazon Linux 2023 installs. dist would otherwise declare the glibc of the runner that built the binary (2.35 on `ubuntu-22.04`), not what the binary needs. The "Check glibc requirement" step runs [`scripts/check-release-glibc.sh`](scripts/check-release-glibc.sh) on the built artifacts and fails the release if a Linux `kleya` needs a newer `GLIBC_x.y` version than the installer declares. Versions referenced only weakly (flagged `WEAK` in `readelf --version-info`) do not count: the loader runs the binary without them. If it fails, find the dependency that raised the requirement, or raise the floor knowing Amazon Linux 2023 would then be refused. To check by hand, `sh scripts/check-release-glibc.sh DIR` with the installer and the Linux archives in `DIR`.
 
 ## Things in flux
 
