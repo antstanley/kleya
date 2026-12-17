@@ -24,9 +24,10 @@ set -eu
 
 REPO="antstanley/kleya"
 SKILL_NAME="using-kleya"
-# Filled in at release time by the release-skill workflow. Defaults to
-# "latest" so a script bundled into a release still works when run directly
-# without substitution (e.g. from a local clone during development).
+# Replaced with the release tag by the release-skill workflow, so a published
+# installer takes the skill from its own release. Left as is (e.g. run from a
+# local clone) the script uses "latest", which GitHub resolves to the newest
+# release that is not a prerelease.
 VERSION_DEFAULT="__VERSION__"
 
 TARGET_LIST=""
@@ -40,7 +41,9 @@ install-skill.sh — install the using-kleya skill across coding agents.
 Options:
   --target=<list>     comma-separated subset of: claude, cursor, opencode, agents, codex, all
                       (default: autodetect from $HOME/.<dir>)
-  --version=<tag>     pin to a specific release tag (default: latest published)
+  --version=<tag>     take the skill from this release tag (default: the release
+                      this installer was downloaded from; from a checkout, the
+                      latest release that is not a prerelease)
   --dry-run           print what would be installed without touching the filesystem
   -h, --help          show this message
 EOF
@@ -60,9 +63,11 @@ for arg in "$@"; do
     esac
 done
 
-# If the script wasn't substituted at release time, treat as latest.
+# If the script wasn't substituted at release time, treat as latest. The
+# placeholder is split here so that the release-time substitution, which
+# replaces it in VERSION_DEFAULT above, leaves this test alone.
 case "$VERSION" in
-    __VERSION__|"") VERSION="latest" ;;
+    "__VER""SION__"|"") VERSION="latest" ;;
 esac
 
 # ---------------------------------------------------------------------------

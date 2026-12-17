@@ -97,20 +97,20 @@ Snapshots are reviewed with `cargo insta review`; never regenerate blindly. A sn
 
 ## Coverage
 
-`cargo llvm-cov --workspace --fail-under-lines 50` runs in CI. The 50 % line floor is a guardrail, not a target — agent contributors are expected to add tests for the code they write, not pad against the floor. No adapter-specific exclusion appears in the workflow command.
+`cargo llvm-cov nextest --workspace --fail-under-lines 50` runs in CI. It is the one run of the suite there: nextest runs the tests and llvm-cov measures them. The 50 % line floor is a guardrail, not a target — agent contributors are expected to add tests for the code they write, not pad against the floor. No adapter-specific exclusion appears in the workflow command.
 
 ---
 
 ## CI matrix
 
-[.github/workflows/ci.yml](../.github/workflows/ci.yml):
+[ci.yml](../.github/workflows/ci.yml) has `test` and `floci`, [skill-package.yml](../.github/workflows/skill-package.yml) has `skill-package`, and [windows-session.yml](../.github/workflows/windows-session.yml) has `windows-session`. Each workflow runs on a push to `main` or a pull request only when a path it depends on changed, so a documentation-only change runs none. `ci.yml` runs unless every changed file is documentation, the skill, a script or another workflow.
 
 | Job | Steps | Blocking? |
 |---|---|---|
-| `test` | `fmt --check`, `clippy -D warnings`, `nextest run --workspace`, `deny check`, `llvm-cov --fail-under-lines 50` | Yes |
+| `test` | `fmt --check`, `clippy -D warnings`, `llvm-cov nextest --workspace --fail-under-lines 50`, `deny check` | Yes |
 | `floci` | Wait for Floci health, run `cargo nextest run -p kleya-aws --run-ignored all` against `localhost:4566` | **No** (`continue-on-error: true`) |
 | `windows-session` | Exercise the signed bridge via WSL and publish its archive | Yes |
-| `skill-package` | Package the `using-kleya` skill, verify the `.skill` archive, smoke-test `install-skill.sh` against a fake `$HOME` | Yes |
+| `skill-package` | Package the `using-kleya` skill, verify the `.skill` archive, smoke-test `install-skill.sh` against a fake `$HOME`, check that a release's installer fetches the skill from its own release and that `release-skill.yml` asks for no write permission | Yes |
 
 Workflow files reference version tags. The separate [Actions lockfile](../.github/workflows/actions.lock) records commit IDs for those references. The workflow text alone does not establish lockfile enforcement.
 

@@ -1,5 +1,7 @@
 # Unreleased
 
+Releases now carry the [agent skill](README.md#agent-skill-optional) as `using-kleya.skill` and its installer as `install-skill.sh`. No release up to `v0.1.0-rc.6` has them, so the documented `install-skill.sh` URL was not found. The installer now takes the skill from its own release. It used to ask for the latest release that is not a prerelease, and there is none.
+
 The shell installer now installs on Amazon Linux 2023, x86_64 and aarch64. It required glibc 2.35 and refused Amazon Linux 2023's 2.34, although the binaries need no newer than 2.34. It now requires 2.34, and a release fails if a Linux binary would need more.
 
 **x86_64 macOS is no longer built.** Releases cover Linux on x86_64 and aarch64 and macOS on Apple silicon. A `kleya` built from source on an Intel Mac cannot `kleya update` and says that no release is published for its target.

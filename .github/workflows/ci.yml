@@ -1,9 +1,32 @@
 name: ci
+# The Rust jobs. They are skipped when every changed file is one that no
+# Rust build, test or `cargo deny` reads: documentation, the agent skill and
+# its scripts, and the other workflows. Anything else runs them, including
+# tools/windows-session/, whose script and signature kleya-cli embeds.
+# skill-package.yml and windows-session.yml cover what is ignored here.
 on:
   push:
     branches: [main]
+    paths-ignore: &not-rust
+      - "**.md"
+      - "docs/**"
+      - ".specs/**"
+      - "skills/**"
+      - "scripts/**"
+      - ".github/workflows/release.yml"
+      - ".github/workflows/release-skill.yml"
+      - ".github/workflows/release-skill-backfill.yml"
+      - ".github/workflows/skill-package.yml"
+      - ".github/workflows/windows-session.yml"
   pull_request:
     branches: [main]
+    paths-ignore: *not-rust
+# A new push to a pull request cancels the run for the push before it. Runs
+# on main each get a group of their own, so none is cancelled or left
+# pending: each one saves the caches pull requests start from.
+concurrency:
+  group: ci-${{ github.event.pull_request.number || github.sha }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 jobs:
   test:
     runs-on: ubuntu-latest
@@ -19,9 +42,10 @@ jobs:
       - run: cargo install cargo-llvm-cov --locked
       - run: cargo fmt --all -- --check
       - run: cargo clippy --workspace --all-targets --all-features -- -D warnings
-      - run: cargo nextest run --workspace
+      # One run of the suite, under nextest and its .config/nextest.toml,
+      # that also measures coverage.
+      - run: cargo llvm-cov nextest --workspace --fail-under-lines 50
       - run: cargo deny check
-      - run: cargo llvm-cov --workspace --fail-under-lines 50
 
   # Keep emulator coverage advisory. The pinned image validates the SSH public
   # key and gzip payload before exercising the launch-template lifecycle.
@@ -56,74 +80,3 @@ jobs:
           AWS_ACCESS_KEY_ID=test AWS_SECRET_ACCESS_KEY=test AWS_SESSION_TOKEN=test \
           AWS_REGION=eu-west-1 \
             cargo nextest run -p kleya-aws --run-ignored all
-
-  skill-package:
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v7.0.1
-      - name: Package the skill
-        run: python3 scripts/package_skill.py skills/using-kleya -o target/skill-dist
-      - name: Verify archive is non-empty and contains SKILL.md
-        run: |
-          test -s target/skill-dist/using-kleya.skill
-          unzip -l target/skill-dist/using-kleya.skill | grep -q 'using-kleya/SKILL.md'
-          # Guard against shipping eval material — the package excludes evals/ by design.
-          if unzip -l target/skill-dist/using-kleya.skill | grep -q 'using-kleya/evals/'; then
-            echo "error: evals/ leaked into the .skill package" >&2
-            exit 1
-          fi
-      - name: Smoke-test install-skill.sh against a fake $HOME
-        run: |
-          set -eu
-          FAKE=$(mktemp -d)
-          mkdir -p "$FAKE/.claude" "$FAKE/.codex" "$FAKE/.cursor" \
-                   "$FAKE/.config/opencode" "$FAKE/.agents" "$FAKE/bin"
-          # Stub `curl` so the installer pulls the freshly-built archive
-          # without hitting the network.
-          cat >"$FAKE/bin/curl" <<EOF
-          #!/bin/sh
-          while [ \$# -gt 0 ]; do
-            case "\$1" in
-              -o) out="\$2"; shift 2 ;;
-              -*) shift ;;
-              *)  shift ;;
-            esac
-          done
-          cp "$PWD/target/skill-dist/using-kleya.skill" "\$out"
-          EOF
-          chmod +x "$FAKE/bin/curl"
-          PATH="$FAKE/bin:$PATH" HOME="$FAKE" sh scripts/install-skill.sh
-          # Verify each detected target got the SKILL.md / AGENTS.md update.
-          test -f "$FAKE/.claude/skills/using-kleya/SKILL.md"
-          test -f "$FAKE/.cursor/skills/using-kleya/SKILL.md"
-          test -f "$FAKE/.config/opencode/skills/using-kleya/SKILL.md"
-          test -f "$FAKE/.agents/skills/using-kleya/SKILL.md"
-          grep -q 'using-kleya skill' "$FAKE/.codex/AGENTS.md"
-          # Re-run and confirm AGENTS.md stays byte-identical (idempotent).
-          before=$(sha256sum "$FAKE/.codex/AGENTS.md" | cut -d' ' -f1)
-          PATH="$FAKE/bin:$PATH" HOME="$FAKE" sh scripts/install-skill.sh
-          after=$(sha256sum "$FAKE/.codex/AGENTS.md" | cut -d' ' -f1)
-          [ "$before" = "$after" ] || { echo "AGENTS.md install is not idempotent" >&2; exit 1; }
-
-  windows-session:
-    runs-on: windows-latest
-    permissions:
-      contents: read
-    steps:
-      - uses: actions/checkout@v7.0.1
-      - uses: Vampire/setup-wsl@v7.2.0
-        with:
-          distribution: Ubuntu-24.04
-          wsl-version: 2
-          use-cache: false
-      - name: Exercise a disposable Windows Credential Manager entry through WSL
-        shell: powershell
-        run: ./tools/windows-session/test.ps1 -ThroughWSL
-      - uses: actions/upload-artifact@v7.0.2
-        with:
-          name: kleya-windows-session
-          if-no-files-found: error
-          path: |
-            tools/windows-session/kleya-session.ps1
-            tools/windows-session/kleya-session.sig
-            tools/windows-session/README.md

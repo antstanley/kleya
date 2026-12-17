@@ -1,0 +1,62 @@
+# Adds the agent skill and its installer to a release that was published
+# without them:
+#
+#   gh workflow run release-skill-backfill.yml -f tag=v0.1.0-rc.6
+#
+# release-skill.yml packages the files from the tagged tree, and `attach`
+# uploads those the existing release does not have. They are not added to
+# that release's `blake3.sum`. New releases get the files from release.yml and do not need
+# this.
+#
+# `attach` is here, not in release-skill.yml, because it needs
+# `contents: write`, which release.yml does not grant that workflow.
+name: release-skill-backfill
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Existing release tag to add the skill files to, e.g. v0.1.0-rc.6"
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  package:
+    uses: ./.github/workflows/release-skill.yml
+    with:
+      tag: ${{ inputs.tag }}
+    permissions:
+      contents: read
+
+  attach:
+    needs:
+      - package
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      TAG: ${{ inputs.tag }}
+    steps:
+      - name: Fetch skill files
+        uses: actions/download-artifact@v8.0.2
+        with:
+          name: artifacts-release-skill
+          path: skill-dist
+      - name: Attach to release
+        # A file the release already has is left alone, never replaced, so
+        # the digests in its blake3.sum stay true. That also lets a run that
+        # failed after one upload be run again.
+        run: |
+          have=$(gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json assets --jq '.assets[].name')
+          for file in using-kleya.skill install-skill.sh; do
+            if grep -Fxq -- "$file" <<< "$have"; then
+              echo "skipped $file: $TAG already has it"
+            else
+              gh release upload "$TAG" --repo "$GITHUB_REPOSITORY" "skill-dist/$file"
+              echo "attached $file to $TAG"
+            fi
+          done
