@@ -122,6 +122,15 @@ jobs:
             *) echo "error: the release installer does not fetch its own release's skill" >&2; exit 1 ;;
           esac
 
+      - name: Check release-skill.yml asks for no write permission
+        run: |
+          # release.yml grants the job that calls it `contents: read`, and
+          # would not start at a tag push if it asked for more.
+          if grep -nE '^[^#]*:[[:space:]]*"?(write|write-all|admin)"?[[:space:]]*$' .github/workflows/release-skill.yml; then
+            echo "error: release-skill.yml asks for a write permission" >&2
+            exit 1
+          fi
+
   windows-session:
     runs-on: windows-latest
     permissions:

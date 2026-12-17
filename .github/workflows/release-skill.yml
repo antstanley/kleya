@@ -14,8 +14,8 @@
 #
 # Keep every job here at `contents: read`. release.yml grants its calling job
 # no more, and GitHub checks that when it loads release.yml, before any `if:`.
-# A job asking for more would stop release.yml from starting, on pull
-# requests too.
+# A job asking for more would stop a release from starting at the tag push.
+# CI's `skill-package` job fails if this file asks for a write permission.
 #
 # This workflow used to run on `release: published`. It never ran: release.yml
 # creates the release with the GITHUB_TOKEN, and events caused by that token

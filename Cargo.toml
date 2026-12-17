@@ -65,9 +65,10 @@ ci = "github"
 # `release.yml`; `allow-dirty = ["ci"]` tells `dist host` not to abort when
 # the on-disk workflow differs from what `dist generate` would produce.
 allow-dirty = ["ci"]
-# `plan` on PRs/main pushes runs the matrix in dry-run mode; tag pushes
-# (v*.*.*) build real artifacts and draft a Release.
-pr-run-mode = "plan"
+# release.yml runs on tag pushes only, not on pull requests: `dist plan` on
+# every push to a pull request was a second workflow run each time. A broken
+# dist config now shows at the tag push, so run `dist plan` before tagging.
+pr-run-mode = "skip"
 # Unix-only — kleya uses std::os::unix::process::CommandExt::exec.
 # x86_64 macOS is deliberately not built.
 targets = [
@@ -82,8 +83,9 @@ installers = ["shell"]
 # installer. `host` attaches them to the release with the dist artifacts.
 global-artifacts-jobs = ["./release-skill"]
 # That job only reads the repository. Without this it would get the
-# workflow's `contents: write`. GitHub refuses to start release.yml, on pull
-# requests too, if a job in release-skill.yml asks for more than this.
+# workflow's `contents: write`. GitHub refuses to start release.yml if a job
+# in release-skill.yml asks for more than this; CI's `skill-package` job
+# checks that none does.
 github-custom-job-permissions = { "release-skill" = { contents = "read" } }
 
 # The oldest glibc the shell installer accepts. Without this, dist declares
