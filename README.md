@@ -4,7 +4,7 @@ Kleya launches short-lived development boxes for coding agents. By default a per
 
 **On this branch**, build from source and follow the [service setup guide](docs/remote-service.md) to pin a Linux executable and configure enrollment. The published rc.4 installer predates service mode. For the previous template workflow, use `kleya launch --ssh`.
 
-> **Status:** v0.1.0-rc.6 prerelease. Unix only. Releases are built for Linux on x86_64 and aarch64 and for macOS on Apple silicon; Intel Macs are not supported. Windows is out of scope.
+> **Status:** v0.1.0-rc.7 prerelease. Unix only. Releases are built for Linux on x86_64 and aarch64 and for macOS on Apple silicon; Intel Macs are not supported. Windows is out of scope.
 
 **Provider support.** kleya is built around a provider-neutral `CloudCompute` port in `kleya-core`. Cloud-specific code lives in adapter crates (`kleya-aws`, and any future siblings) that depend only on `kleya-core` — adding a new provider is a new crate, not a refactor of the binary. **The only adapter shipped in v0.1 is AWS EC2** (Amazon Linux 2023, ARM or x86); the design and tradeoffs of the port are documented in [`.specs/04-provider-port.md`](.specs/04-provider-port.md). The rest of this README assumes the AWS adapter; sections that are adapter-specific are marked accordingly.
 
@@ -37,7 +37,7 @@ A successful `launch --dry-run` writes a single plan line to stdout regardless o
 
 ```bash
 curl --proto '=https' --tlsv1.2 -LsSf \
-  https://github.com/antstanley/kleya/releases/download/v0.1.0-rc.6/kleya-cli-installer.sh | sh
+  https://github.com/antstanley/kleya/releases/download/v0.1.0-rc.7/kleya-cli-installer.sh | sh
 ```
 
 Installs `kleya` to `~/.cargo/bin/` (or `~/.local/bin/`, whichever is on your PATH). On Linux, the installer of the releases after `v0.1.0-rc.5` needs glibc 2.34 or newer, which Amazon Linux 2023 has. Earlier installers need 2.35 and refuse Amazon Linux 2023.
@@ -273,14 +273,14 @@ If you drive kleya from a coding agent (Claude Code, Cursor, OpenCode, Codex), y
 
 ```bash
 curl --proto '=https' --tlsv1.2 -fsSL \
-  https://github.com/antstanley/kleya/releases/download/v0.1.0-rc.6/install-skill.sh | sh
+  https://github.com/antstanley/kleya/releases/download/v0.1.0-rc.7/install-skill.sh | sh
 ```
 
 The installer autodetects which agents you have configured (it looks for `~/.claude/`, `~/.cursor/`, `~/.config/opencode/`, `~/.agents/`, `~/.codex/`) and writes the skill to each one's native location. Override with `--target=claude,opencode` (comma-separated) or `--target=all`, passed after `sh -s --`:
 
 ```bash
 curl --proto '=https' --tlsv1.2 -fsSL \
-  https://github.com/antstanley/kleya/releases/download/v0.1.0-rc.6/install-skill.sh | sh -s -- --target=claude,opencode
+  https://github.com/antstanley/kleya/releases/download/v0.1.0-rc.7/install-skill.sh | sh -s -- --target=claude,opencode
 ```
 
 - `~/.claude/skills/using-kleya/SKILL.md` — Claude Code
