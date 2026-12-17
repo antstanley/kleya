@@ -4,8 +4,8 @@
 #   gh workflow run release-skill-backfill.yml -f tag=v0.1.0-rc.6
 #
 # release-skill.yml packages the files from the tagged tree, and `attach`
-# uploads them to the existing release. They are not added to that release's
-# `blake3.sum`. New releases get the files from release.yml and do not need
+# uploads those the existing release does not have. They are not added to
+# that release's `blake3.sum`. New releases get the files from release.yml and do not need
 # this.
 #
 # `attach` is here, not in release-skill.yml, because it needs
@@ -47,10 +47,16 @@ jobs:
           name: artifacts-release-skill
           path: skill-dist
       - name: Attach to release
-        # No --clobber: a release that already has the files keeps them, so
-        # the digests in its blake3.sum stay true.
+        # A file the release already has is left alone, never replaced, so
+        # the digests in its blake3.sum stay true. That also lets a run that
+        # failed after one upload be run again.
         run: |
-          gh release view "$TAG" --repo "$GITHUB_REPOSITORY" > /dev/null
-          gh release upload "$TAG" --repo "$GITHUB_REPOSITORY" \
-            skill-dist/using-kleya.skill \
-            skill-dist/install-skill.sh
+          have=$(gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json assets --jq '.assets[].name')
+          for file in using-kleya.skill install-skill.sh; do
+            if printf '%s\n' "$have" | grep -Fxq -- "$file"; then
+              echo "skipped $file: $TAG already has it"
+            else
+              gh release upload "$TAG" --repo "$GITHUB_REPOSITORY" "skill-dist/$file"
+              echo "attached $file to $TAG"
+            fi
+          done

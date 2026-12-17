@@ -275,7 +275,7 @@ If you ever re-run `dist generate --mode=ci` (e.g. when bumping `cargo-dist-vers
 
 Keep every job in `release-skill.yml` at `contents: read`. release.yml grants its calling job no more, and GitHub checks a called workflow's permissions when it loads the caller, whether or not the job would run. A job there that asks for more stops the release from starting at the tag push. CI's `skill-package` job fails if the file asks for a write permission.
 
-It cannot run on `release: published`: release.yml creates the release with the `GITHUB_TOKEN`, and events caused by that token start no workflow. To add the files to a release published without them, run `release-skill-backfill.yml` by hand with the release's tag. It packages the files from the tagged tree and uploads them to the existing release, without changing its `blake3.sum`. It fails if the release already has either file, and for `v0.1.0-rc.1`, whose tree has no skill:
+It cannot run on `release: published`: release.yml creates the release with the `GITHUB_TOKEN`, and events caused by that token start no workflow. To add the files to a release published without them, run `release-skill-backfill.yml` by hand with the release's tag. It packages the files from the tagged tree and uploads them to the existing release, without changing its `blake3.sum`. A file the release already has is left as it is and reported as skipped, so a run that failed part-way can be run again. It fails for `v0.1.0-rc.1`, whose tree has no skill:
 
 ```bash
 gh workflow run release-skill-backfill.yml -f tag=v0.1.0-rc.6
