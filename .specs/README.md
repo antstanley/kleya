@@ -26,6 +26,10 @@ Numbered pages follow the product lifecycle. The architecture and guidelines app
 
 ## Change specs
 
+### Proposed
+
+- [Geo-distributed sparse workspace filesystem (`kleya-space`)](changes/2026-12-17-kleya_space.md)
+
 ### Implemented
 
 - [Remote service, bootstrap jobs and coding harnesses](changes/2026-12-14_remote_service.md)
