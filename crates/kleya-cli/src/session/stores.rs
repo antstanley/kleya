@@ -1,12 +1,21 @@
 //! Exact lookups of dedicated items. Store metadata is not a trust anchor.
 use super::{allowed, invalid, io, parse, tool, Error, Grant, Result, STANDARD};
+use aws_lc_rs::signature::{UnparsedPublicKey, ED25519, ML_DSA_65};
 use base64::Engine as _;
 use kleya_core::sources::{vault_host, Provider as P};
-use ring::signature::{UnparsedPublicKey, ED25519};
 use std::{
     io::Read,
     path::{Path, PathBuf},
 };
+
+const ML_DSA_65_PUB_BYTES: usize = 1952;
+const ED25519_PUB_BYTES: usize = 32;
+const HYBRID_PUB_BYTES: usize = ML_DSA_65_PUB_BYTES + ED25519_PUB_BYTES;
+const ML_DSA_65_SIG_BYTES: usize = 3309;
+const ED25519_SIG_BYTES: usize = 64;
+const HYBRID_SIG_BYTES: usize = ML_DSA_65_SIG_BYTES + ED25519_SIG_BYTES;
+const _: () = assert!(HYBRID_PUB_BYTES == 1984);
+const _: () = assert!(HYBRID_SIG_BYTES == 3373);
 
 fn denied() -> Error {
     invalid("check session store authorization")
@@ -33,58 +42,83 @@ pub(super) fn read(path: &Path) -> Result<Vec<u8>> {
     Ok(data)
 }
 
-fn signature(key: &[u8], message: &[u8], sig: &[u8]) -> Result<()> {
+fn ed25519_signature(key: &[u8], message: &[u8], sig: &[u8]) -> Result<()> {
     let key = STANDARD.decode(key.trim_ascii()).map_err(|_| denied())?;
     let sig = STANDARD.decode(sig.trim_ascii()).map_err(|_| denied())?;
+    if key.len() != ED25519_PUB_BYTES || sig.len() != ED25519_SIG_BYTES {
+        return Err(denied());
+    }
     UnparsedPublicKey::new(&ED25519, key)
         .verify(message, &sig)
         .map_err(|_| denied())
 }
 
+fn hybrid_signature(key: &[u8], message: &[u8], sig: &[u8]) -> Result<()> {
+    let key = STANDARD.decode(key.trim_ascii()).map_err(|_| denied())?;
+    let sig = STANDARD.decode(sig.trim_ascii()).map_err(|_| denied())?;
+    if key.len() != HYBRID_PUB_BYTES || sig.len() != HYBRID_SIG_BYTES {
+        return Err(denied());
+    }
+    let (pq_pub, ed_pub) = key.split_at(ML_DSA_65_PUB_BYTES);
+    let (pq_sig, ed_sig) = sig.split_at(ML_DSA_65_SIG_BYTES);
+    debug_assert_eq!(ed_pub.len(), ED25519_PUB_BYTES);
+    debug_assert_eq!(ed_sig.len(), ED25519_SIG_BYTES);
+    UnparsedPublicKey::new(&ML_DSA_65, pq_pub)
+        .verify(message, pq_sig)
+        .map_err(|_| denied())?;
+    UnparsedPublicKey::new(&ED25519, ed_pub)
+        .verify(message, ed_sig)
+        .map_err(|_| denied())
+}
+
+fn op(preset: &str, selector: &str) -> Result<Vec<u8>> {
+    #[derive(serde::Deserialize)]
+    struct Field {
+        label: String,
+        value: String,
+    }
+
+    let [account, vault, item] = selector.split('/').collect::<Vec<_>>()[..] else {
+        return Err(denied());
+    };
+    let expected_label = format!("kleya-{preset}");
+    let mut cmd = tool::local(
+        "op",
+        &[
+            "item",
+            "get",
+            item,
+            "--account",
+            account,
+            "--vault",
+            vault,
+            "--fields",
+            &format!("label={expected_label}"),
+            "--reveal",
+            "--format",
+            "json",
+        ],
+    );
+    cmd.env("OP_BIOMETRIC_UNLOCK_ENABLED", "false");
+    for session in ["OP_SESSION".to_owned(), format!("OP_SESSION_{account}")] {
+        if let Some(value) = std::env::var_os(&session) {
+            cmd.env(session, value);
+        }
+    }
+    let field: Field = parse(&tool::capture(cmd, &[])?)?;
+    if field.label != expected_label {
+        return Err(denied());
+    }
+    Ok(field.value.into_bytes())
+}
+
 pub(super) fn issue(provider: P, selector: &str, preset: &str, identity: &str) -> Result<Grant> {
+    assert_ne!(preset, "");
     let root = home()?.join(".config/kleya/session");
     let data = match provider {
         P::MacosKeychain => macos(preset, selector)?,
         P::WindowsCredentialManager => windows(&root, preset, selector)?,
-        P::Op => {
-            #[derive(serde::Deserialize)]
-            struct Field {
-                label: String,
-                value: String,
-            }
-
-            let [account, vault, item] = selector.split('/').collect::<Vec<_>>()[..] else {
-                return Err(denied());
-            };
-            let mut cmd = tool::local(
-                "op",
-                &[
-                    "item",
-                    "get",
-                    item,
-                    "--account",
-                    account,
-                    "--vault",
-                    vault,
-                    "--fields",
-                    &format!("label=kleya-{preset}"),
-                    "--reveal",
-                    "--format",
-                    "json",
-                ],
-            );
-            cmd.env("OP_BIOMETRIC_UNLOCK_ENABLED", "false");
-            for session in ["OP_SESSION".to_owned(), format!("OP_SESSION_{account}")] {
-                if let Some(value) = std::env::var_os(&session) {
-                    cmd.env(session, value);
-                }
-            }
-            let field: Field = parse(&tool::capture(cmd, &[])?)?;
-            if field.label != format!("kleya-{preset}") {
-                return Err(denied());
-            }
-            field.value.into_bytes()
-        }
+        P::Op => op(preset, selector)?,
         P::Az => azure(selector)?,
         _ => return Err(denied()),
     };
@@ -103,18 +137,19 @@ pub(super) fn issue(provider: P, selector: &str, preset: &str, identity: &str) -
     // An issuer attests the exact tuple, including the service's expiry and
     // scoped authority. A copied item cannot authorize a different binding.
     let message = serde_json::to_vec(&(
-        "kleya-session-v1",
+        "kleya-session-v2",
         preset,
         provider.name(),
         selector,
         &grant,
     ))
     .map_err(|_| denied())?;
-    signature(
+    hybrid_signature(
         &read(&root.join(format!("{preset}.pub")))?,
         &message,
         &read(&root.join(format!("{preset}.sig")))?,
     )?;
+    debug_assert!(grant.verified);
     Ok(grant)
 }
 
@@ -201,7 +236,7 @@ fn macos(_preset: &str, _selector: &str) -> Result<Vec<u8>> {
 }
 
 fn bridge(script: &[u8], sig: &[u8]) -> Result<String> {
-    signature(include_bytes!("bridge.pub"), script, sig)?;
+    ed25519_signature(include_bytes!("bridge.pub"), script, sig)?;
     let utf16: Vec<u8> = std::str::from_utf8(script)
         .map_err(|_| denied())?
         .encode_utf16()
@@ -348,6 +383,72 @@ mod tests {
         let sig = include_bytes!("../../../../tools/windows-session/kleya-session.sig");
         assert!(bridge(script, sig).is_ok());
         assert!(bridge(&script[1..], sig).is_err());
+    }
+
+    #[test]
+    fn hybrid_mldsa65_ed25519_requires_both_halves() {
+        use aws_lc_rs::signature::{Ed25519KeyPair, KeyPair as _, PqdsaKeyPair, ML_DSA_65_SIGNING};
+        let pq = PqdsaKeyPair::from_seed(&ML_DSA_65_SIGNING, &[7; 32]).unwrap();
+        let ed = Ed25519KeyPair::from_seed_unchecked(&[8; 32]).unwrap();
+        let msg = b"[\"kleya-session-v2\",\"agent\",\"op\",\"id\",{}]";
+        let mut pub_raw = pq.public_key().as_ref().to_vec();
+        pub_raw.extend_from_slice(ed.public_key().as_ref());
+        let mut sig_raw = vec![0u8; ML_DSA_65_SIG_BYTES];
+        assert_eq!(pq.sign(msg, &mut sig_raw).unwrap(), ML_DSA_65_SIG_BYTES);
+        sig_raw.extend_from_slice(ed.sign(msg).as_ref());
+
+        let pub_b64 = STANDARD.encode(&pub_raw);
+        let sig_b64 = STANDARD.encode(&sig_raw);
+        assert!(hybrid_signature(pub_b64.as_bytes(), msg, sig_b64.as_bytes()).is_ok());
+
+        // Corrupting the ML-DSA-65 signature half while Ed25519 remains valid fails.
+        let mut bad_pq = sig_raw.clone();
+        bad_pq[0] ^= 1;
+        assert!(
+            hybrid_signature(pub_b64.as_bytes(), msg, STANDARD.encode(&bad_pq).as_bytes()).is_err()
+        );
+
+        // Corrupting the Ed25519 signature half while ML-DSA-65 remains valid fails.
+        let mut bad_ed = sig_raw.clone();
+        bad_ed[ML_DSA_65_SIG_BYTES + 1] ^= 1;
+        assert!(
+            hybrid_signature(pub_b64.as_bytes(), msg, STANDARD.encode(&bad_ed).as_bytes()).is_err()
+        );
+
+        // Bare 32-byte Ed25519 key / 64-byte signature downgrade is rejected.
+        assert!(hybrid_signature(
+            STANDARD.encode(ed.public_key().as_ref()).as_bytes(),
+            msg,
+            STANDARD.encode(ed.sign(msg).as_ref()).as_bytes()
+        )
+        .is_err());
+
+        // Corrupting either public key half independently fails verification.
+        let mut bad_pq_pub = pub_raw.clone();
+        bad_pq_pub[0] ^= 1;
+        assert!(hybrid_signature(
+            STANDARD.encode(&bad_pq_pub).as_bytes(),
+            msg,
+            sig_b64.as_bytes()
+        )
+        .is_err());
+        let mut bad_ed_pub = pub_raw.clone();
+        bad_ed_pub[ML_DSA_65_PUB_BYTES] ^= 1;
+        assert!(hybrid_signature(
+            STANDARD.encode(&bad_ed_pub).as_bytes(),
+            msg,
+            sig_b64.as_bytes()
+        )
+        .is_err());
+
+        // A signature over a `kleya-session-v1` tuple is rejected when checked as v2.
+        let v1_msg = b"[\"kleya-session-v1\",\"agent\",\"op\",\"id\",{}]";
+        let mut v1_sig = vec![0u8; ML_DSA_65_SIG_BYTES];
+        assert_eq!(pq.sign(v1_msg, &mut v1_sig).unwrap(), ML_DSA_65_SIG_BYTES);
+        v1_sig.extend_from_slice(ed.sign(v1_msg).as_ref());
+        assert!(
+            hybrid_signature(pub_b64.as_bytes(), msg, STANDARD.encode(&v1_sig).as_bytes()).is_err()
+        );
     }
 }
 

@@ -96,7 +96,9 @@ async fn lost_response_blocks_resubmission_then_preserves_paired_binding() -> Re
         .ok_or_else(|| std::io::Error::other("missing binding"))?;
     assert_eq!(binding.state, State::Pending);
     let peer = iroh::SecretKey::generate().public();
-    binding.commit(&r.path(&id), peer)?;
+    let pqc = trust::pqc_generate()?;
+    let pqc_hash = trust::pqc_digest(aws_lc_rs::signature::KeyPair::public_key(&pqc).as_ref());
+    binding.commit_pqc(&r.path(&id), peer, &pqc_hash, &trust::random()?)?;
     // Simulate a crash between saving the binding and unlinking the journal.
     r.begin(&f.pending)?;
     r.reconcile(&f.cloud, false).await?;
@@ -140,7 +142,14 @@ async fn local_adapter_hands_off_lock_and_pins_context() -> Result<()> {
     let f = Fixture::new()?;
     let id = f.submit().await?;
     let mut binding = f.registry.finish(&id, &f.pending)?;
-    binding.commit(&f.registry.path(&id), iroh::SecretKey::generate().public())?;
+    let pqc = trust::pqc_generate()?;
+    let pqc_hash = trust::pqc_digest(aws_lc_rs::signature::KeyPair::public_key(&pqc).as_ref());
+    binding.commit_pqc(
+        &f.registry.path(&id),
+        iroh::SecretKey::generate().public(),
+        &pqc_hash,
+        &trust::random()?,
+    )?;
     let instance = f.cloud.instance_describe(&id).await?;
     let adapter = f.registry.root.join("desktop.json");
     let marker = f.registry.root.join("handoff");
@@ -226,7 +235,14 @@ async fn unresolved_launch_never_locks_out_a_bound_box() -> Result<()> {
     let f = Fixture::new()?;
     let id = f.submit().await?;
     let mut binding = f.registry.finish(&id, &f.pending)?;
-    binding.commit(&f.registry.path(&id), iroh::SecretKey::generate().public())?;
+    let pqc = trust::pqc_generate()?;
+    let pqc_hash = trust::pqc_digest(aws_lc_rs::signature::KeyPair::public_key(&pqc).as_ref());
+    binding.commit_pqc(
+        &f.registry.path(&id),
+        iroh::SecretKey::generate().public(),
+        &pqc_hash,
+        &trust::random()?,
+    )?;
     // A later launch failed ambiguously and left its journal behind.
     f.registry.begin(&Pending {
         nonce: hex::encode(trust::random()?),

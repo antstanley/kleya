@@ -3,9 +3,31 @@ use super::{
     tests::{plan, script},
     *,
 };
+use aws_lc_rs::signature::{Ed25519KeyPair, KeyPair as _, PqdsaKeyPair, ML_DSA_65_SIGNING};
 use kleya_core::sources::{Provider as P, SessionSource};
-use ring::signature::{Ed25519KeyPair, KeyPair as _};
 use std::fs;
+
+fn write_hybrid_pin(root: &Path, preset: &str, seed: u8, message: &[u8]) {
+    let pq = PqdsaKeyPair::from_seed(&ML_DSA_65_SIGNING, &[seed; 32]).unwrap();
+    let ed = Ed25519KeyPair::from_seed_unchecked(&[seed.wrapping_add(100); 32]).unwrap();
+    let mut pub_bytes = pq.public_key().as_ref().to_vec();
+    pub_bytes.extend_from_slice(ed.public_key().as_ref());
+    let mut pq_sig = vec![0u8; ML_DSA_65_SIGNING.signature_len()];
+    let n = pq.sign(message, &mut pq_sig).unwrap();
+    assert_eq!(n, pq_sig.len());
+    let mut sig_bytes = pq_sig;
+    sig_bytes.extend_from_slice(ed.sign(message).as_ref());
+    fs::write(
+        root.join(format!("{preset}.pub")),
+        STANDARD.encode(pub_bytes),
+    )
+    .unwrap();
+    fs::write(
+        root.join(format!("{preset}.sig")),
+        STANDARD.encode(sig_bytes),
+    )
+    .unwrap();
+}
 
 #[test]
 fn isolated_sources() {
@@ -195,7 +217,6 @@ echo call >> daemon
 fn stores() {
     let root = Path::new(".config/kleya/session");
     fs::create_dir_all(root).unwrap();
-    let key = Ed25519KeyPair::from_seed_unchecked(&[42; 32]).unwrap();
     let selector =
         "aaaaaaaaaaaaaaaaaaaaaaaaaa/bbbbbbbbbbbbbbbbbbbbbbbbbb/cccccccccccccccccccccccccc";
     let grant = Grant {
@@ -205,17 +226,8 @@ fn stores() {
         values: BTreeMap::from([("OPENAI_API_KEY".into(), "synthetic".into())]),
     };
     let message =
-        serde_json::to_vec(&("kleya-session-v1", "agent", "op", selector, &grant)).unwrap();
-    fs::write(
-        root.join("agent.pub"),
-        STANDARD.encode(key.public_key().as_ref()),
-    )
-    .unwrap();
-    fs::write(
-        root.join("agent.sig"),
-        STANDARD.encode(key.sign(&message).as_ref()),
-    )
-    .unwrap();
+        serde_json::to_vec(&("kleya-session-v2", "agent", "op", selector, &grant)).unwrap();
+    write_hybrid_pin(root, "agent", 42, &message);
     let field =
         serde_json::json!({"label":"kleya-agent","value":serde_json::to_string(&grant).unwrap()});
     script(
@@ -254,19 +266,9 @@ fn azure() {
     };
     let root = Path::new(".config/kleya/session");
     fs::create_dir_all(root).unwrap();
-    let key = Ed25519KeyPair::from_seed_unchecked(&[43; 32]).unwrap();
     let message =
-        serde_json::to_vec(&("kleya-session-v1", "azure", "az", selector, &grant)).unwrap();
-    fs::write(
-        root.join("azure.pub"),
-        STANDARD.encode(key.public_key().as_ref()),
-    )
-    .unwrap();
-    fs::write(
-        root.join("azure.sig"),
-        STANDARD.encode(key.sign(&message).as_ref()),
-    )
-    .unwrap();
+        serde_json::to_vec(&("kleya-session-v2", "azure", "az", selector, &grant)).unwrap();
+    write_hybrid_pin(root, "azure", 43, &message);
     let value = serde_json::to_string(&serde_json::to_string(&grant).unwrap()).unwrap();
     script(
         Path::new("az"),
@@ -309,8 +311,8 @@ sso_region=us-east-1
     .unwrap();
     let path = format!(
         ".aws/sso/cache/{}.json",
-        hex::encode(ring::digest::digest(
-            &ring::digest::SHA1_FOR_LEGACY_USE_ONLY,
+        hex::encode(aws_lc_rs::digest::digest(
+            &aws_lc_rs::digest::SHA1_FOR_LEGACY_USE_ONLY,
             b"expired"
         ))
     );

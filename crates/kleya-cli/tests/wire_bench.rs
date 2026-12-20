@@ -6,7 +6,7 @@
 //!
 //! ```text
 //! wire_bench init INSTANCE NONCE       create the controller key and a pending record
-//! wire_bench enroll INSTANCE SHA256    pair with the service fingerprint
+//! wire_bench enroll INSTANCE BLAKE3    pair with the service fingerprint
 //! wire_bench exec INSTANCE ARGV...     run one program, as `kleya remote exec`
 //! wire_bench pty INSTANCE ARGV...      the same under a PTY, as `remote harness --pty`
 //! wire_bench apply INSTANCE FILE       run a job document, as `kleya remote apply`
@@ -63,6 +63,8 @@ fn init(registry: &Registry, id: &InstanceId, nonce: &str) -> Result<()> {
         nonce: nonce.into(),
         controller,
         service: None,
+        service_pqc: None,
+        pairing_key: None,
         enrollment: Enrollment::Fingerprint,
         state: State::Pending,
         delivery_key: None,

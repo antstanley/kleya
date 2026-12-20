@@ -54,6 +54,8 @@ impl Fixture {
             nonce: "b".repeat(64),
             controller: controller.id(),
             service: Some(service.id()),
+            service_pqc: None,
+            pairing_key: None,
             enrollment: Enrollment::Fingerprint,
             state: State::Paired,
             delivery_key: None,

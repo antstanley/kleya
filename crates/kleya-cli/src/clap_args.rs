@@ -351,15 +351,15 @@ pub enum RemoteCommand {
         /// Remote executable and literal arguments
         argv: Vec<String>,
     },
-    /// Verify an independently obtained SHA-256 fingerprint for a pending launch
+    /// Verify an independently obtained BLAKE3 fingerprint for a pending launch
     #[command(
-        override_usage = "kleya remote enroll [OPTIONS] <HANDLE>\n       --fingerprint <SHA>"
+        override_usage = "kleya remote enroll [OPTIONS] <HANDLE>\n       --fingerprint <HEX>"
     )]
     Enroll {
         /// Managed instance name or ID
         handle: String,
-        #[arg(long, value_name = "SHA")]
-        /// Full SHA-256 fingerprint from a trusted channel
+        #[arg(long, value_name = "HEX")]
+        /// Full BLAKE3 fingerprint from a trusted channel
         fingerprint: String,
     },
     /// Disable service access on a paired box

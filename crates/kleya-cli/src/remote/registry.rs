@@ -112,6 +112,8 @@ impl Registry {
                 controller: pending.controller,
                 nonce: pending.nonce.clone(),
                 service: None,
+                service_pqc: None,
+                pairing_key: None,
                 enrollment: pending.enrollment,
                 state: State::Pending,
                 delivery_key: pending.delivery_key.clone(),

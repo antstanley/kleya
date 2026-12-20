@@ -54,7 +54,7 @@ pub(crate) fn deadline() -> Instant {
 }
 fn fingerprint(value: &str) -> Result<&str> {
     if value.len() != 64 || !value.bytes().all(|b| b.is_ascii_hexdigit()) {
-        return Err(invalid("expected the full SHA-256 fingerprint"));
+        return Err(invalid("expected the full BLAKE3 fingerprint"));
     }
     Ok(value)
 }
@@ -440,7 +440,7 @@ impl<'a> Operator<'a> {
                 eprintln!("Enter the full service fingerprint:");
                 fp = Some(read_fingerprint(until, self.cancel, id).await?);
             } else {
-                println!("enroll with: kleya remote enroll {id} --fingerprint SHA256_HEX");
+                println!("enroll with: kleya remote enroll {id} --fingerprint BLAKE3_HEX");
             }
         }
         if !args.connect {

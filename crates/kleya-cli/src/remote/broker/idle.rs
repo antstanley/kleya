@@ -141,7 +141,21 @@ impl Plan {
         Ok(self.key(index)?.public())
     }
 
+    fn pqc(&self, index: usize) -> Result<aws_lc_rs::signature::PqdsaKeyPair> {
+        let seed = blake3::derive_key(
+            "kleya 2026-12-17 idle fixture pqc seed",
+            format!("{}/{index}", self.seed).as_bytes(),
+        );
+        aws_lc_rs::signature::PqdsaKeyPair::from_seed(
+            &aws_lc_rs::signature::ML_DSA_65_SIGNING,
+            &seed,
+        )
+        .map_err(channel_error)
+    }
+
     fn record(&self, index: usize) -> Result<Binding> {
+        let pqc = self.pqc(index)?;
+        let pqc_hash = trust::pqc_digest(aws_lc_rs::signature::KeyPair::public_key(&pqc).as_ref());
         Ok(Binding {
             controller: self.id(0)?,
             provider: "aws".into(),
@@ -156,6 +170,8 @@ impl Plan {
             },
             enrollment: Enrollment::Fingerprint,
             service: self.paired.then_some(self.id(index)?),
+            service_pqc: self.paired.then_some(pqc_hash),
+            pairing_key: self.paired.then(|| "22".repeat(32)),
             delivery_key: None,
         })
     }
@@ -284,6 +300,11 @@ impl Plan {
             let endpoint = self.dialer(self.key(index)?, listener).await?;
             let mut record = self.record(index)?;
             let dir = tempfile::tempdir_in("/tmp")?;
+            let seed = blake3::derive_key(
+                "kleya 2026-12-17 idle fixture pqc seed",
+                format!("{}/{index}", self.seed).as_bytes(),
+            );
+            storage::atomic(&dir.path().join("pqc_identity"), &seed)?;
             tokio::task::spawn_local(async move {
                 let store = MachineStore {
                     home: dir.path(),
@@ -431,7 +452,12 @@ fn enrolled(root: &Path, plan: &Plan, index: usize) -> Result<(Binding, PathBuf,
     storage::private_dir(&dir)?;
     let path = dir.join(format!("{}.json", record.instance));
     record.save(&path)?;
-    Ok((record, path, digest(plan.id(index)?.as_bytes())))
+    let pqc = plan.pqc(index)?;
+    let fp = trust::service_fingerprint(
+        plan.id(index)?,
+        aws_lc_rs::signature::KeyPair::public_key(&pqc).as_ref(),
+    );
+    Ok((record, path, fp))
 }
 
 async fn cold(root: &Path, plan: &Plan, index: usize) -> Result<Duration> {

@@ -439,3 +439,42 @@ async fn a_redirect_is_followed_a_few_times_and_no_further() -> Result<()> {
     assert!(scheme.contains("redirected"), "{scheme}");
     Ok(())
 }
+
+#[tokio::test]
+async fn https_client_sends_tls13_only_and_x25519_mlkem768_key_share() -> Result<()> {
+    let listener = TcpListener::bind(("127.0.0.1", 0)).await?;
+    let addr = listener.local_addr()?;
+    let source = Source::build(&format!("https://{addr}"), true)?;
+    let (accepted, request) = tokio::join!(
+        tokio::time::timeout(Duration::from_secs(5), async {
+            let (mut socket, _) = listener.accept().await?;
+            let mut header = [0u8; 5];
+            socket.read_exact(&mut header).await?;
+            // TLS record type 0x16 (Handshake)
+            assert_eq!(header[0], 0x16);
+            let len = usize::from(u16::from_be_bytes([header[3], header[4]]));
+            let mut body = vec![0u8; len];
+            socket.read_exact(&mut body).await?;
+            Ok::<_, std::io::Error>(body)
+        }),
+        source.releases()
+    );
+    assert!(request.is_err());
+    let hello = accepted.map_err(|_| failed("accept timed out"))??;
+    // Handshake type 0x01 (ClientHello)
+    assert_eq!(hello.first().copied(), Some(0x01));
+    // TLS `key_share` (ext 0x0033) entry for X25519MLKEM768 (0x11ec) with 1216-byte (0x04c0) share
+    assert!(
+        hello.windows(4).any(|w| w == [0x11, 0xec, 0x04, 0xc0]),
+        "ClientHello missing X25519MLKEM768 1216-byte key share"
+    );
+    // TLS `supported_versions` (ext 0x002b) must offer only TLS 1.3 (0x0304):
+    // ext_id 0x002b, ext_len 0x0003, list_len 0x02, version 0x0304.
+    assert!(
+        hello
+            .windows(7)
+            .any(|w| w == [0x00, 0x2b, 0x00, 0x03, 0x02, 0x03, 0x04]),
+        "ClientHello did not restrict supported_versions strictly to TLS 1.3"
+    );
+    Ok(())
+}

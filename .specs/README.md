@@ -30,6 +30,7 @@ Numbered pages follow the product lifecycle. The architecture and guidelines app
 
 - [Remote service, bootstrap jobs and coding harnesses](changes/2026-12-14_remote_service.md)
 - [Self-update and pushed service updates](changes/2026-12-16_self_update.md)
+- [Post-quantum hybrids and BLAKE3 migration](changes/2026-12-17-post_quantum_and_blake3.md)
 
 ### Merged
 - [Built-in session credential providers](changes/merged/2026-12-14_builtin_session_providers.md)

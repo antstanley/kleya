@@ -104,7 +104,14 @@ pub async fn run(fingerprint: bool, cancel: CancellationToken) -> Result<()> {
     let state = Path::new(STATE);
     if fingerprint {
         let key = trust::identity(state, false)?;
-        println!("{}", super::digest(key.public().as_bytes()));
+        let pqc = trust::pqc_identity(state, false)?;
+        println!(
+            "{}",
+            trust::service_fingerprint(
+                key.public(),
+                aws_lc_rs::signature::KeyPair::public_key(&pqc).as_ref()
+            )
+        );
         return Ok(());
     }
     let seat = Seat::current()?;
@@ -118,9 +125,13 @@ pub async fn run(fingerprint: bool, cancel: CancellationToken) -> Result<()> {
     .map_err(|_| invalid("invalid service configuration"))?;
     let path = state.join("binding.json");
     let existing = Binding::load(&path)?;
+    let create_pqc = existing
+        .as_ref()
+        .is_none_or(|b| b.state == State::Paired && b.service_pqc.is_none());
     let key = trust::identity(state, existing.is_none())?;
+    let pqc = trust::pqc_identity(state, create_pqc)?;
     let identity = WorkloadIdentity::load().await?;
-    let mut binding = bind_service(&path, existing, &config, &identity, key.public())?;
+    let mut binding = bind_service(&path, existing, &config, &identity, key.public(), &pqc)?;
     if binding.state == State::Revoked {
         return Ok(());
     }
@@ -156,11 +167,13 @@ fn bind_service(
     config: &ServiceConfig,
     identity: &WorkloadIdentity,
     local: iroh::EndpointId,
+    pqc: &aws_lc_rs::signature::PqdsaKeyPair,
 ) -> Result<Binding> {
     let controller = config
         .controller
         .parse()
         .map_err(|_| invalid("invalid controller identity"))?;
+    let local_pqc = trust::pqc_digest(aws_lc_rs::signature::KeyPair::public_key(pqc).as_ref());
     if let Some(b) = existing {
         if b.provider != "aws"
             || b.instance != identity.instance
@@ -169,6 +182,9 @@ fn bind_service(
             || b.controller != controller
             || b.nonce != config.nonce
             || b.service.is_some_and(|id| id != local)
+            || b.service_pqc
+                .as_deref()
+                .is_some_and(|pinned| pinned != local_pqc)
             || (b.enrollment == Enrollment::Secret
                 && (config.enrollment != Enrollment::Secret
                     || (b.state == State::Pending && b.delivery_key != config.delivery_key)))
@@ -185,6 +201,8 @@ fn bind_service(
         nonce: config.nonce.clone(),
         controller,
         service: None,
+        service_pqc: None,
+        pairing_key: None,
         enrollment: config.enrollment,
         state: State::Pending,
         delivery_key: config.delivery_key.clone(),
@@ -242,6 +260,7 @@ pub(super) async fn serve_from(
     machine: &MachineStore<'_>,
     seat: Option<&Seat>,
 ) -> Result<Ended> {
+    let pqc = trust::pqc_identity(machine.state, b.service_pqc.is_none())?;
     let mut delay = Duration::from_secs(1);
     let mut probation = seat
         .filter(|seat| seat.on_probation())
@@ -255,9 +274,11 @@ pub(super) async fn serve_from(
         // controller is found by a fresh attempt.
         let dial = tokio::time::timeout(DIAL, wire::dial(endpoint, b.controller)).await;
         if let Ok(Ok(c)) = dial {
-            let paired =
-                tokio::time::timeout(Duration::from_secs(90), authenticate(endpoint, &c, b, path))
-                    .await;
+            let paired = tokio::time::timeout(
+                Duration::from_secs(90),
+                authenticate(endpoint, &pqc, &c, b, path),
+            )
+            .await;
             let mut replaced = false;
             match paired {
                 Ok(Ok(Greeted::Session(mut channel))) => {
@@ -312,6 +333,7 @@ async fn replace(channel: &mut Control, b: &Binding, seat: Option<&Seat>) -> boo
 
 async fn authenticate(
     endpoint: &Endpoint,
+    pqc: &aws_lc_rs::signature::PqdsaKeyPair,
     c: &Connection,
     b: &mut Binding,
     path: &Path,
@@ -321,6 +343,7 @@ async fn authenticate(
     pairing::greeted(
         c,
         endpoint.id(),
+        pqc,
         b,
         path,
         adapter.as_ref().map(|p| p as &dyn EnrollmentProvider),
@@ -688,16 +711,20 @@ mod tests {
             instance: "i-01234567".into(),
         };
         let key = iroh::SecretKey::generate().public();
-        let mut binding = bind_service(&path, None, &config, &identity, key)?;
+        let pqc = trust::pqc_generate()?;
+        let mut binding = bind_service(&path, None, &config, &identity, key, &pqc)?;
         binding.manual(&path)?;
-        binding.commit(&path, key)?;
-        let reload = |identity: &WorkloadIdentity, key| {
-            bind_service(&path, Binding::load(&path)?, &config, identity, key)
-        };
-        assert_eq!(reload(&identity, key)?.state, State::Paired);
-        assert!(reload(&identity, iroh::SecretKey::generate().public()).is_err());
+        let pqc_hash = trust::pqc_digest(aws_lc_rs::signature::KeyPair::public_key(&pqc).as_ref());
+        binding.commit_pqc(&path, key, &pqc_hash, &trust::random()?)?;
+        let reload =
+            |identity: &WorkloadIdentity, key, pqc: &aws_lc_rs::signature::PqdsaKeyPair| {
+                bind_service(&path, Binding::load(&path)?, &config, identity, key, pqc)
+            };
+        assert_eq!(reload(&identity, key, &pqc)?.state, State::Paired);
+        assert!(reload(&identity, iroh::SecretKey::generate().public(), &pqc).is_err());
+        assert!(reload(&identity, key, &trust::pqc_generate()?).is_err());
         identity.instance = "i-76543210".into();
-        assert!(reload(&identity, key).is_err());
+        assert!(reload(&identity, key, &pqc).is_err());
         Ok(())
     }
 }

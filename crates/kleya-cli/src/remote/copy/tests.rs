@@ -120,6 +120,10 @@ impl Rig {
         let service = Endpoint::bind(presets::Minimal)
             .await
             .map_err(channel_error)?;
+        let pqc = crate::remote::trust::pqc_identity(dir.path(), true)?;
+        let pqc_hash = crate::remote::trust::pqc_digest(
+            aws_lc_rs::signature::KeyPair::public_key(&pqc).as_ref(),
+        );
         let binding = Binding {
             provider: "test".into(),
             account: "owner".into(),
@@ -128,6 +132,8 @@ impl Rig {
             nonce: "c".repeat(64),
             controller: controller.id(),
             service: Some(service.id()),
+            service_pqc: Some(pqc_hash),
+            pairing_key: Some("11".repeat(32)),
             enrollment: Enrollment::Fingerprint,
             state: State::Paired,
             delivery_key: None,

@@ -6,7 +6,7 @@ use super::{
 };
 use crate::remote::{
     controller::{self, Action},
-    daemon, digest, pairing,
+    daemon, pairing,
     storage::{JobInput, MachineStore},
     wire::Request,
 };
@@ -81,8 +81,26 @@ fn binding(controller: EndpointId) -> Binding {
         state: State::Pending,
         enrollment: Enrollment::Fingerprint,
         service: None,
+        service_pqc: None,
+        pairing_key: None,
         delivery_key: None,
     }
+}
+
+fn test_pqc(service: EndpointId) -> Result<aws_lc_rs::signature::PqdsaKeyPair> {
+    aws_lc_rs::signature::PqdsaKeyPair::from_seed(
+        &aws_lc_rs::signature::ML_DSA_65_SIGNING,
+        service.as_bytes(),
+    )
+    .map_err(channel_error)
+}
+
+fn test_fp(service: EndpointId) -> Result<String> {
+    let pqc = test_pqc(service)?;
+    Ok(trust::service_fingerprint(
+        service,
+        aws_lc_rs::signature::KeyPair::public_key(&pqc).as_ref(),
+    ))
 }
 
 async fn endpoints() -> Result<(Endpoint, Endpoint, EndpointAddr)> {
@@ -110,6 +128,7 @@ async fn one_dial_many_invocations() -> Result<()> {
     storage::private_dir(&root)?;
     let remote = home.path().join("remote");
     storage::private_dir(&remote)?;
+    let remote_pqc = trust::pqc_identity(&remote, true)?;
     let store = MachineStore {
         home: home.path(),
         state: &remote,
@@ -141,7 +160,10 @@ async fn one_dial_many_invocations() -> Result<()> {
         while !root.join(SOCKET).exists() {
             tokio::task::yield_now().await;
         }
-        let fp = digest(service.id().as_bytes());
+        let fp = trust::service_fingerprint(
+            service.id(),
+            aws_lc_rs::signature::KeyPair::public_key(&remote_pqc).as_ref(),
+        );
         let mut a = Admission {
             record: &mut record,
             path: &path,
@@ -195,25 +217,32 @@ async fn one_dial_many_invocations() -> Result<()> {
     Ok(())
 }
 
-/// Greet as a service on its named run and pair by hand.
-async fn paired(c: &Connection, record: &Binding, boot: &str) -> Result<Control> {
-    paired_as(c, record, boot, revision::LOCAL).await
+/// Greet as a service on its named run and complete the post-quantum pairing handshake.
+async fn paired(
+    c: &Connection,
+    service: EndpointId,
+    record: &mut Binding,
+    boot: &str,
+) -> Result<Control> {
+    paired_as(c, service, record, boot, revision::LOCAL).await
 }
 
 /// The same, announcing a build of `announced`.
 async fn paired_as(
     c: &Connection,
-    record: &Binding,
+    service: EndpointId,
+    record: &mut Binding,
     boot: &str,
     announced: &str,
 ) -> Result<Control> {
+    let tmp = tempfile::tempdir()?;
+    let state = tmp.path().join("binding.json");
+    let pqc = test_pqc(service)?;
     let mut ch = Control::open(c).await?;
     pairing::greet(&mut ch, record, &boot.repeat(64), announced).await?;
     let theirs = revision::receive(&mut ch.rx).await?;
     assert_eq!(theirs.as_deref(), Some(revision::LOCAL));
-    assert!(matches!(ch.receive().await?, Frame::Commit(_)));
-    ch.send(&Frame::Paired).await?;
-    Ok(ch)
+    pairing::finish_service(ch, service, &pqc, record, &state, None).await
 }
 
 /// A parked service stops answering while a command's probe, check and
@@ -225,7 +254,7 @@ async fn parked_session_goes_silent(restarted: bool) -> Result<()> {
     storage::private_dir(&root)?;
     let (listener, service, address) = endpoints().await?;
     let mut record = binding(listener.id());
-    let greeting = record.clone();
+    let mut greeting = record.clone();
     let dir = root.join("aws/012345678901/eu-west-1");
     storage::private_dir(&dir)?;
     let path = dir.join("i-12345678.json");
@@ -233,7 +262,7 @@ async fn parked_session_goes_silent(restarted: bool) -> Result<()> {
     let machine = br#"{"version":1}"#;
     let peer = async {
         let first = wire::dial(&service, address.clone()).await?;
-        let mut ch = paired(&first, &greeting, "1").await?;
+        let mut ch = paired(&first, service.id(), &mut greeting, "1").await?;
         // The enrolling invocation ends and leaves the session parked.
         assert!(matches!(ch.receive().await?, Frame::Park));
         ch.send(&Frame::Parked).await?;
@@ -245,7 +274,13 @@ async fn parked_session_goes_silent(restarted: bool) -> Result<()> {
         };
         first.closed().await;
         let second = wire::dial(&service, address.clone()).await?;
-        let mut ch = paired(&second, &greeting, if restarted { "2" } else { "1" }).await?;
+        let mut ch = paired(
+            &second,
+            service.id(),
+            &mut greeting,
+            if restarted { "2" } else { "1" },
+        )
+        .await?;
         if restarted {
             // Nothing can say whether the first start ran. It is not repeated.
             assert!(ch.receive().await.is_err());
@@ -272,7 +307,7 @@ async fn parked_session_goes_silent(restarted: bool) -> Result<()> {
         while !root.join(SOCKET).exists() {
             tokio::task::yield_now().await;
         }
-        let fp = digest(service.id().as_bytes());
+        let fp = test_fp(service.id())?;
         let mut a = Admission {
             record: &mut record,
             path: &path,
@@ -335,7 +370,7 @@ async fn invocations(
     while !root.join(SOCKET).exists() {
         tokio::task::yield_now().await;
     }
-    let fp = digest(service.as_bytes());
+    let fp = test_fp(service)?;
     let mut a = Admission {
         record,
         path,
@@ -372,10 +407,10 @@ async fn a_check_alone_is_asked_again_of_a_restarted_service() -> Result<()> {
     let home = tempfile::tempdir_in("/tmp")?;
     let (listener, service, address) = endpoints().await?;
     let (root, mut record, path) = recorded(home.path(), &listener)?;
-    let greeting = record.clone();
+    let mut greeting = record.clone();
     let peer = async {
         let first = wire::dial(&service, address.clone()).await?;
-        let mut ch = paired(&first, &greeting, "1").await?;
+        let mut ch = paired(&first, service.id(), &mut greeting, "1").await?;
         assert!(matches!(ch.receive().await?, Frame::Park));
         ch.send(&Frame::Parked).await?;
         // The probe and the check arrive, and neither is answered.
@@ -383,7 +418,7 @@ async fn a_check_alone_is_asked_again_of_a_restarted_service() -> Result<()> {
         assert!(matches!(ch.receive().await?, Frame::Check));
         first.closed().await;
         let second = wire::dial(&service, address.clone()).await?;
-        let mut ch = paired(&second, &greeting, "2").await?;
+        let mut ch = paired(&second, service.id(), &mut greeting, "2").await?;
         assert!(matches!(ch.receive().await?, Frame::Check));
         ch.send(&Frame::Ready(true)).await?;
         assert!(matches!(ch.receive().await?, Frame::Park));
@@ -417,9 +452,13 @@ fn refused_by(c: &Connection) -> Option<String> {
 
 /// Enroll as this build, leave the session parked and then let it die, as
 /// a box does whose service is replaced.
-async fn enrolled_then_gone(service: &Endpoint, address: &EndpointAddr, b: &Binding) -> Result<()> {
+async fn enrolled_then_gone(
+    service: &Endpoint,
+    address: &EndpointAddr,
+    b: &mut Binding,
+) -> Result<()> {
     let first = wire::dial(service, address.clone()).await?;
-    let mut ch = paired(&first, b, "1").await?;
+    let mut ch = paired(&first, service.id(), b, "1").await?;
     assert!(matches!(ch.receive().await?, Frame::Park));
     ch.send(&Frame::Parked).await?;
     // The next command's probe is never answered.
@@ -436,10 +475,10 @@ async fn a_service_of_another_revision_ends_the_command_by_name() -> Result<()> 
     let home = tempfile::tempdir_in("/tmp")?;
     let (listener, service, address) = endpoints().await?;
     let (root, mut record, path) = recorded(home.path(), &listener)?;
-    let greeting = record.clone();
+    let mut greeting = record.clone();
     let began = Instant::now();
     let peer = async {
-        enrolled_then_gone(&service, &address, &greeting).await?;
+        enrolled_then_gone(&service, &address, &mut greeting).await?;
         let second = wire::dial(&service, address.clone()).await?;
         let mut ch = Control::open(&second).await?;
         revision::send(&mut ch.tx, OTHER).await?;
@@ -475,19 +514,19 @@ async fn another_dialer_of_another_revision_is_passed_over() -> Result<()> {
     let home = tempfile::tempdir_in("/tmp")?;
     let (listener, service, address) = endpoints().await?;
     let (root, mut record, path) = recorded(home.path(), &listener)?;
-    let greeting = record.clone();
+    let mut greeting = record.clone();
     let other = Endpoint::bind(presets::Minimal)
         .await
         .map_err(channel_error)?;
     let peer = async {
-        enrolled_then_gone(&service, &address, &greeting).await?;
+        enrolled_then_gone(&service, &address, &mut greeting).await?;
         let c = wire::dial(&other, address.clone()).await?;
         let mut ch = Control::open(&c).await?;
         pairing::greet(&mut ch, &greeting, &"3".repeat(64), OTHER).await?;
         c.closed().await;
         assert_eq!(refused_by(&c), None);
         let second = wire::dial(&service, address.clone()).await?;
-        let mut ch = paired(&second, &greeting, "2").await?;
+        let mut ch = paired(&second, service.id(), &mut greeting, "2").await?;
         assert!(matches!(ch.receive().await?, Frame::Check));
         ch.send(&Frame::Ready(true)).await?;
         assert!(matches!(ch.receive().await?, Frame::Park));
@@ -519,11 +558,11 @@ async fn a_parked_session_is_not_reused_across_a_revision_change() -> Result<()>
     let home = tempfile::tempdir_in("/tmp")?;
     let (listener, service, address) = endpoints().await?;
     let (root, mut record, path) = recorded(home.path(), &listener)?;
-    let greeting = record.clone();
+    let mut greeting = record.clone();
     let (finished, done) = tokio::sync::oneshot::channel::<()>();
     let peer = async {
         let c = wire::dial(&service, address.clone()).await?;
-        let mut ch = paired_as(&c, &greeting, "1", OTHER).await?;
+        let mut ch = paired_as(&c, service.id(), &mut greeting, "1", OTHER).await?;
         // The end of the first lease, the probe for the command that is
         // refused this session, then the probe and the end of the last. The
         // commands of another build send this service nothing.
@@ -539,7 +578,7 @@ async fn a_parked_session_is_not_reused_across_a_revision_change() -> Result<()>
         while !root.join(SOCKET).exists() {
             tokio::task::yield_now().await;
         }
-        let fp = digest(service.id().as_bytes());
+        let fp = test_fp(service.id())?;
         let mut a = Admission {
             record: &mut record,
             path: &path,
@@ -577,11 +616,11 @@ async fn a_silent_session_of_another_revision_gives_way_to_the_next_dial() -> Re
     let home = tempfile::tempdir_in("/tmp")?;
     let (listener, service, address) = endpoints().await?;
     let (root, mut record, path) = recorded(home.path(), &listener)?;
-    let greeting = record.clone();
+    let mut greeting = record.clone();
     let (finished, done) = tokio::sync::oneshot::channel::<()>();
     let peer = async {
         let first = wire::dial(&service, address.clone()).await?;
-        let mut ch = paired_as(&first, &greeting, "1", OTHER).await?;
+        let mut ch = paired_as(&first, service.id(), &mut greeting, "1", OTHER).await?;
         assert!(matches!(ch.receive().await?, Frame::Park));
         ch.send(&Frame::Parked).await?;
         // The next command's probe is never answered.
@@ -589,7 +628,7 @@ async fn a_silent_session_of_another_revision_gives_way_to_the_next_dial() -> Re
         first.closed().await;
         assert_eq!(refused_by(&first), None);
         let second = wire::dial(&service, address.clone()).await?;
-        let mut ch = paired(&second, &greeting, "2").await?;
+        let mut ch = paired(&second, service.id(), &mut greeting, "2").await?;
         assert!(matches!(ch.receive().await?, Frame::Park));
         ch.send(&Frame::Parked).await?;
         // Held open until the last answer has been read at the other end.
@@ -600,7 +639,7 @@ async fn a_silent_session_of_another_revision_gives_way_to_the_next_dial() -> Re
         while !root.join(SOCKET).exists() {
             tokio::task::yield_now().await;
         }
-        let fp = digest(service.id().as_bytes());
+        let fp = test_fp(service.id())?;
         let mut a = Admission {
             record: &mut record,
             path: &path,
