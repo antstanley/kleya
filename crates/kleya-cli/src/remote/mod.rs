@@ -12,7 +12,7 @@ fn failure(reason: &'static str) -> Error {
     Error::Io(std::io::Error::other(reason))
 }
 fn digest(bytes: &[u8]) -> String {
-    hex::encode(ring::digest::digest(&ring::digest::SHA256, bytes))
+    blake3::hash(bytes).to_hex().to_string()
 }
 pub mod broker;
 pub mod codec;

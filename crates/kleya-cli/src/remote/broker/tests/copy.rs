@@ -105,6 +105,7 @@ async fn copies_keep_the_parked_session() -> Result<()> {
     for dir in [&root, &remote, &work, &files] {
         storage::private_dir(dir)?;
     }
+    let remote_pqc = trust::pqc_identity(&remote, true)?;
     let store = MachineStore {
         home: &work,
         state: &remote,
@@ -126,7 +127,10 @@ async fn copies_keep_the_parked_session() -> Result<()> {
         while !root.join(SOCKET).exists() {
             tokio::task::yield_now().await;
         }
-        let fp = digest(endpoint.id().as_bytes());
+        let fp = trust::service_fingerprint(
+            endpoint.id(),
+            aws_lc_rs::signature::KeyPair::public_key(&remote_pqc).as_ref(),
+        );
         let mut a = Admission {
             record: &mut record,
             path: &path,
@@ -233,7 +237,7 @@ async fn download_meets_a_silent_session(resumed: bool, restarted: bool) -> Resu
     storage::private_dir(&root)?;
     let (listener, service, address) = endpoints().await?;
     let mut record = binding(listener.id());
-    let greeting = record.clone();
+    let mut greeting = record.clone();
     let dir = root.join("aws/012345678901/eu-west-1");
     storage::private_dir(&dir)?;
     let path = dir.join("i-12345678.json");
@@ -244,7 +248,7 @@ async fn download_meets_a_silent_session(resumed: bool, restarted: bool) -> Resu
     }
     let peer = async {
         let first = wire::dial(&service, address.clone()).await?;
-        let mut ch = paired(&first, &greeting, "1").await?;
+        let mut ch = paired(&first, service.id(), &mut greeting, "1").await?;
         assert!(matches!(ch.receive().await?, Frame::Park));
         ch.send(&Frame::Parked).await?;
         // The next invocation's frames all arrive, and none is answered.
@@ -260,14 +264,14 @@ async fn download_meets_a_silent_session(resumed: bool, restarted: bool) -> Resu
         first.closed().await;
         let second = wire::dial(&service, address.clone()).await?;
         let boot = if restarted { "2" } else { "1" };
-        let mut ch = paired(&second, &greeting, boot).await?;
+        let mut ch = paired(&second, service.id(), &mut greeting, boot).await?;
         second_session(&second, &mut ch, offered).await
     };
     let local = async {
         while !root.join(SOCKET).exists() {
             tokio::task::yield_now().await;
         }
-        let fp = digest(service.id().as_bytes());
+        let fp = test_fp(service.id())?;
         let mut a = Admission {
             record: &mut record,
             path: &path,
@@ -321,12 +325,12 @@ async fn an_upload_offered_to_a_silent_session_is_not_repeated_after_a_restart()
     let home = tempfile::tempdir_in("/tmp")?;
     let (listener, service, address) = endpoints().await?;
     let (root, mut record, path) = recorded(home.path(), &listener)?;
-    let greeting = record.clone();
+    let mut greeting = record.clone();
     let source = home.path().join("file");
     fs::write(&source, b"data")?;
     let peer = async {
         let first = wire::dial(&service, address.clone()).await?;
-        let mut ch = paired(&first, &greeting, "1").await?;
+        let mut ch = paired(&first, service.id(), &mut greeting, "1").await?;
         assert!(matches!(ch.receive().await?, Frame::Park));
         ch.send(&Frame::Parked).await?;
         assert!(matches!(ch.receive().await?, Frame::Park));
@@ -341,7 +345,7 @@ async fn an_upload_offered_to_a_silent_session_is_not_repeated_after_a_restart()
         ));
         first.closed().await;
         let second = wire::dial(&service, address.clone()).await?;
-        let mut ch = paired(&second, &greeting, "2").await?;
+        let mut ch = paired(&second, service.id(), &mut greeting, "2").await?;
         assert!(ch.receive().await.is_err());
         Ok::<_, kleya_core::Error>(())
     };

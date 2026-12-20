@@ -220,10 +220,10 @@ For any preset except Git, bind `op` to `account-id/vault-id/item-id` (three 26-
 
 These stores and Azure Key Vault take an isolated UTF-8 JSON [SessionGrant](.specs/11-credentials-and-sso.md#session-provider-contract). Require your trusted issuer to sign only short-lived, non-refreshable grants after verifying the exact principal, expiry and permissions. Use the 32-hex-digit token ID for Cloudflare and a scoped token. For agent access the issuer must authorize exactly one supported variable for the subject.
 
-Pin the issuer's raw 32-byte Ed25519 public key as base64 in `~/.config/kleya/session/<preset>.pub` independently of the item. Install the issuer's detached base64 signature in `<preset>.sig` alongside it for each rotation. The signed bytes are compact UTF-8 JSON without a final newline, in the following order, with value keys sorted lexicographically and no ASCII escaping of Unicode. Keep the signing key at the issuer. Never sign a made-up expiry for a permanent token.
+Pin the issuer's raw 1,984-byte `mldsa65-ed25519` public key (`1,952`-byte FIPS 204 `ML-DSA-65` public key concatenated with `32`-byte `Ed25519` public key) as base64 in `~/.config/kleya/session/<preset>.pub` independently of the item. Install the issuer's detached 3,373-byte base64 composite signature (`3,309`-byte `ML-DSA-65` signature concatenated with `64`-byte `Ed25519` signature) in `<preset>.sig` alongside it for each rotation. Both signature halves must verify. The signed bytes are compact UTF-8 JSON without a final newline, in the following order, with value keys sorted lexicographically and no ASCII escaping of Unicode. Keep the signing keys at the issuer. Never sign a made-up expiry for a permanent token.
 
 ```json
-["kleya-session-v1","agent","macos-keychain","dev-assistant",{"identity":"alice","verified":true,"expires":1893456000,"values":{"OPENAI_API_KEY":"synthetic-example"}}]
+["kleya-session-v2","agent","macos-keychain","dev-assistant",{"identity":"alice","verified":true,"expires":1893456000,"values":{"OPENAI_API_KEY":"synthetic-example"}}]
 ```
 
 Only the final object goes in the item. A missing signature, changed item or unknown expiry prevents delivery. Tools are resolved through trusted local PATH entries. Keep the CLI config and issuer pins private to the local user.

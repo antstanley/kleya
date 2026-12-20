@@ -35,6 +35,10 @@ impl Fixture {
         let service = Endpoint::bind(presets::Minimal)
             .await
             .map_err(channel_error)?;
+        let pqc = kleya_cli::remote::trust::pqc_identity(dir.path(), true)?;
+        let pqc_hash = kleya_cli::remote::trust::pqc_digest(
+            aws_lc_rs::signature::KeyPair::public_key(&pqc).as_ref(),
+        );
         let binding = Binding {
             provider: "test".into(),
             account: "owner".into(),
@@ -43,6 +47,8 @@ impl Fixture {
             nonce: "b".repeat(64),
             controller: controller.id(),
             service: Some(service.id()),
+            service_pqc: Some(pqc_hash),
+            pairing_key: Some("33".repeat(32)),
             enrollment: Enrollment::Fingerprint,
             state: State::Paired,
             delivery_key: None,
@@ -468,6 +474,8 @@ async fn silent_peer_expires_one_minute_after_issuance() -> Result<()> {
     pending.state = State::Pending;
     pending.enrollment = Enrollment::Secret;
     pending.service = None;
+    pending.service_pqc = None;
+    pending.pairing_key = None;
     pending.save(&f.path)?;
     let mut admission = Admission {
         record: &mut pending,
@@ -501,5 +509,113 @@ async fn silent_peer_expires_one_minute_after_issuance() -> Result<()> {
         Binding::load(&f.path)?.ok_or_else(protocol)?.state,
         State::Pending
     );
+    Ok(())
+}
+
+#[tokio::test]
+async fn paired_reconnect_rejects_same_ed25519_with_wrong_pairing_key_or_pqc_key() -> Result<()> {
+    let f = Fixture::new().await?;
+    let cancel = CancellationToken::new();
+
+    // Case 1: Matching Ed25519 endpoint and ML-DSA-65 key, but mismatched pairing_key.
+    let mut wrong_pk = f.binding.clone();
+    wrong_pk.pairing_key = Some("44".repeat(32));
+    let (client_res, peer_res) = timeout(Duration::from_secs(10), async {
+        tokio::join!(f.run(vec![], deadline(), &cancel), async {
+            let conn = f.connect().await?;
+            pairing::service(
+                &conn,
+                f.service.id(),
+                &mut wrong_pk,
+                &f.dir.path().join("service"),
+                None,
+            )
+            .await
+        })
+    })
+    .await
+    .map_err(channel_error)?;
+    assert!(client_res.is_err());
+    assert!(peer_res.is_err());
+
+    // Case 2: Matching Ed25519 endpoint and pairing_key, but different ML-DSA-65 key.
+    let other_dir = tempfile::tempdir()?;
+    let other_pqc = kleya_cli::remote::trust::pqc_identity(other_dir.path(), true)?;
+    let mut wrong_pqc = f.binding.clone();
+    wrong_pqc.service_pqc = Some(kleya_cli::remote::trust::pqc_digest(
+        aws_lc_rs::signature::KeyPair::public_key(&other_pqc).as_ref(),
+    ));
+    let (client_res, peer_res) = timeout(Duration::from_secs(10), async {
+        tokio::join!(f.run(vec![], deadline(), &cancel), async {
+            let conn = f.connect().await?;
+            pairing::service(
+                &conn,
+                f.service.id(),
+                &mut wrong_pqc,
+                &other_dir.path().join("service"),
+                None,
+            )
+            .await
+        })
+    })
+    .await
+    .map_err(channel_error)?;
+    assert!(client_res.is_err());
+    assert!(peer_res.is_err());
+    Ok(())
+}
+
+#[tokio::test]
+async fn legacy_paired_binding_upgrades_to_pqc_once_and_refuses_downgrade() -> Result<()> {
+    let f = Fixture::new().await?;
+    let mut legacy = f.binding.clone();
+    legacy.service_pqc = None;
+    legacy.pairing_key = None;
+    legacy.save(&f.path)?;
+    let mut box_record = legacy.clone();
+    let box_path = f.dir.path().join("box_binding");
+    box_record.save(&box_path)?;
+
+    let mut admission = Admission {
+        record: &mut legacy,
+        path: &f.path,
+        fingerprint: None,
+        provider: None,
+    };
+    let (peer, server) = tokio::try_join!(f.connect(), async {
+        f.controller
+            .accept()
+            .await
+            .ok_or_else(protocol)?
+            .await
+            .map_err(channel_error)
+    })?;
+    let (_box_ch, local_ch) = tokio::try_join!(
+        pairing::service(&peer, f.service.id(), &mut box_record, &box_path, None),
+        admission.accept(&server)
+    )?;
+    assert!(local_ch.is_some());
+    assert!(admission.record.service_pqc.is_some() && admission.record.pairing_key.is_some());
+    assert_eq!(admission.record.service_pqc, box_record.service_pqc);
+    assert_eq!(admission.record.pairing_key, box_record.pairing_key);
+
+    // Once upgraded, a peer claiming Upgrade without pairing_key is rejected.
+    let mut downgrade = box_record.clone();
+    downgrade.service_pqc = None;
+    downgrade.pairing_key = None;
+    let (peer2, server2) = tokio::try_join!(f.connect(), async {
+        f.controller
+            .accept()
+            .await
+            .ok_or_else(protocol)?
+            .await
+            .map_err(channel_error)
+    })?;
+    let (box_res, ctrl_res) = tokio::join!(
+        pairing::service(&peer2, f.service.id(), &mut downgrade, &box_path, None),
+        admission.accept(&server2)
+    );
+    assert!(ctrl_res.is_err());
+    assert!(box_res.is_err());
     Ok(())
 }

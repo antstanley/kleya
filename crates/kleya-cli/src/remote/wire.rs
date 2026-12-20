@@ -99,14 +99,14 @@ pub async fn close(endpoint: &Endpoint) {
 #[serde(deny_unknown_fields)]
 pub struct Payload {
     size: usize,
-    sha256: String,
+    blake3: String,
 }
 impl Payload {
     #[must_use]
     pub fn new(data: &[u8]) -> Self {
         Self {
             size: data.len(),
-            sha256: digest(data),
+            blake3: digest(data),
         }
     }
     pub async fn receive(&self, c: &Connection, role: u8) -> Result<Vec<u8>> {
@@ -119,11 +119,19 @@ impl Payload {
             .read_to_end(self.size)
             .await
             .map_err(channel_error)?;
-        if data.len() != self.size || digest(&data) != self.sha256 {
+        if data.len() != self.size || digest(&data) != self.blake3 {
             return Err(failure("invalid payload digest or length"));
         }
         Ok(data)
     }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ProofMode {
+    Pending,
+    Upgrade,
+    Paired,
 }
 
 /// Length and BLAKE3 digest of a run of file bytes, counted from the first byte.
@@ -190,11 +198,22 @@ pub enum Frame {
         boot: String,
     },
     Challenge {
-        envelope: String,
+        kem_pub: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        envelope: Option<String>,
         challenge: [u8; 32],
     },
-    Proof(Vec<u8>),
-    Commit(Enrollment),
+    Proof {
+        kem_ct: String,
+        pqc_pub: String,
+        pqc_sig: String,
+        mode: ProofMode,
+        tag: [u8; 32],
+    },
+    Commit {
+        method: Enrollment,
+        tag: [u8; 32],
+    },
     Paired,
     Check,
     Ready(bool),
@@ -511,6 +530,8 @@ mod tests {
             instance: "i-12345678".into(),
             controller,
             service: None,
+            service_pqc: None,
+            pairing_key: None,
             enrollment: Enrollment::Fingerprint,
             state: State::Paired,
             delivery_key: None,
@@ -1095,12 +1116,18 @@ mod tests {
             instance: "i-12345678".into(),
             controller: a.id(),
             service: None,
+            service_pqc: None,
+            pairing_key: None,
             enrollment: Enrollment::Fingerprint,
             state: State::Pending,
             delivery_key: None,
         };
         let mut copy = record.clone();
-        let fp = digest(b.id().as_bytes());
+        let pqc = crate::remote::trust::pqc_identity(tmp.path(), true)?;
+        let fp = crate::remote::trust::service_fingerprint(
+            b.id(),
+            aws_lc_rs::signature::KeyPair::public_key(&pqc).as_ref(),
+        );
         let mut admission = pairing::Admission {
             record: &mut record,
             path: &path,
@@ -1196,6 +1223,8 @@ mod enrollment_tests {
             nonce: "3".repeat(64),
             controller: a.id(),
             service: None,
+            service_pqc: None,
+            pairing_key: None,
             enrollment: Enrollment::Secret,
             state: State::Pending,
             delivery_key: None,

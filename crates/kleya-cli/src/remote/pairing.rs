@@ -1,11 +1,16 @@
 //! A controller owns a single pending challenge. No process frames are accepted
-//! until both sides have committed the endpoint pair.
+//! until both sides have committed the endpoint pair and post-quantum proof.
 use super::{
-    digest, failure,
+    failure,
     revision::{self, Verdict},
-    trust::{self, Binding, State},
-    wire::{protocol, Control, Frame},
+    trust::{self, Binding, HandshakeKeys, State, TranscriptInput},
+    wire::{protocol, Control, Frame, ProofMode},
 };
+use aws_lc_rs::{
+    kem::{Ciphertext, DecapsulationKey, EncapsulationKey, ML_KEM_768},
+    signature::{KeyPair as _, PqdsaKeyPair},
+};
+use base64::{engine::general_purpose::STANDARD, Engine as _};
 use iroh::{endpoint::Connection, EndpointId};
 use kleya_core::{
     remote::{Delivery, Enrollment, EnrollmentProvider},
@@ -24,37 +29,204 @@ fn timeout() -> kleya_core::Error {
     failure("enrollment proof expired")
 }
 
-async fn automatic<W: tokio::io::AsyncWrite + Unpin, R: tokio::io::AsyncRead + Unpin>(
+struct Encapsulated {
+    ek_raw: Vec<u8>,
+    ct_raw: Vec<u8>,
+    shared: Zeroizing<[u8; 32]>,
+}
+
+struct ServiceChallenge<'a> {
+    local: EndpointId,
+    pqc: &'a PqdsaKeyPair,
+    kem_pub: &'a str,
+    envelope: Option<&'a str>,
+    challenge: &'a [u8; 32],
+}
+
+fn generate_kem() -> Result<(DecapsulationKey, Vec<u8>)> {
+    let dk = DecapsulationKey::generate(&ML_KEM_768)
+        .map_err(|_| failure("post-quantum key encapsulation failed"))?;
+    let ek = dk
+        .encapsulation_key()
+        .map_err(|_| failure("post-quantum key encapsulation failed"))?;
+    let raw = ek
+        .key_bytes()
+        .map_err(|_| failure("post-quantum key encapsulation failed"))?;
+    assert_eq!(raw.as_ref().len(), trust::ML_KEM_768_EK_BYTES);
+    Ok((dk, raw.as_ref().to_vec()))
+}
+
+fn encapsulate_kem(kem_pub: &str) -> Result<Encapsulated> {
+    let ek_raw = STANDARD.decode(kem_pub).map_err(|_| protocol())?;
+    if ek_raw.len() != trust::ML_KEM_768_EK_BYTES {
+        return Err(rejected());
+    }
+    let ek = EncapsulationKey::new(&ML_KEM_768, &ek_raw).map_err(|_| rejected())?;
+    let (ct, ss) = ek
+        .encapsulate()
+        .map_err(|_| failure("post-quantum key encapsulation failed"))?;
+    let ss_bytes: [u8; 32] = ss.as_ref().try_into().map_err(|_| rejected())?;
+    assert_eq!(ct.as_ref().len(), trust::ML_KEM_768_CT_BYTES);
+    Ok(Encapsulated {
+        ek_raw,
+        ct_raw: ct.as_ref().to_vec(),
+        shared: Zeroizing::new(ss_bytes),
+    })
+}
+
+fn decapsulate_kem(dk: &DecapsulationKey, kem_ct: &str) -> Result<(Vec<u8>, Zeroizing<[u8; 32]>)> {
+    let ct_raw = STANDARD.decode(kem_ct).map_err(|_| protocol())?;
+    if ct_raw.len() != trust::ML_KEM_768_CT_BYTES {
+        return Err(rejected());
+    }
+    let ss = dk
+        .decapsulate(Ciphertext::from(ct_raw.as_slice()))
+        .map_err(|_| rejected())?;
+    let ss_bytes: [u8; 32] = ss.as_ref().try_into().map_err(|_| rejected())?;
+    assert_eq!(ss_bytes.len(), trust::ML_KEM_768_SS_BYTES);
+    Ok((ct_raw, Zeroizing::new(ss_bytes)))
+}
+
+struct ReceivedProof {
+    kem_ct: String,
+    pqc_pub: String,
+    pqc_sig: String,
+    mode: ProofMode,
+    tag: [u8; 32],
+}
+
+async fn issue_challenge<W: tokio::io::AsyncWrite + Unpin, R: tokio::io::AsyncRead + Unpin>(
     channel: &mut Control<W, R>,
     b: &Binding,
     service: EndpointId,
-    provider: &dyn EnrollmentProvider,
-) -> Result<()> {
-    let secret = Zeroizing::new(trust::random()?);
-    let challenge = trust::random()?;
-    let data = trust::transcript(
-        &trust::nonce_bytes(&b.nonce)?,
-        b.controller,
-        service,
-        &challenge,
-    );
-    let delivery = Delivery {
-        instance: &b.instance,
-        nonce: &b.nonce,
-        controller: &b.controller.to_string(),
-        service: &service.to_string(),
+    provider: Option<&dyn EnrollmentProvider>,
+    ek_raw: &[u8],
+    challenge: [u8; 32],
+) -> Result<(Option<Zeroizing<[u8; 32]>>, ReceivedProof)> {
+    let (kms_secret, envelope) = if b.state == State::Pending && b.enrollment == Enrollment::Secret
+    {
+        let p = provider.ok_or_else(rejected)?;
+        let secret = Zeroizing::new(trust::random()?);
+        let delivery = Delivery {
+            instance: &b.instance,
+            nonce: &b.nonce,
+            controller: &b.controller.to_string(),
+            service: &service.to_string(),
+        };
+        let sealed = hex::encode(p.seal(&delivery, &secret).await?);
+        (Some(secret), Some(sealed))
+    } else {
+        (None, None)
     };
-    let envelope = hex::encode(provider.seal(&delivery, &secret).await?);
     channel
         .send(&Frame::Challenge {
+            kem_pub: STANDARD.encode(ek_raw),
             envelope,
             challenge,
         })
         .await?;
-    let Frame::Proof(tag) = channel.receive().await? else {
+    let Frame::Proof {
+        kem_ct,
+        pqc_pub,
+        pqc_sig,
+        mode,
+        tag,
+    } = channel.receive().await?
+    else {
         return Err(rejected());
     };
-    trust::verify(&secret, &data, &tag)
+    Ok((
+        kms_secret,
+        ReceivedProof {
+            kem_ct,
+            pqc_pub,
+            pqc_sig,
+            mode,
+            tag,
+        },
+    ))
+}
+
+struct ControllerProofCtx<'a> {
+    peer: EndpointId,
+    fingerprint: Option<&'a str>,
+    pqc_pub: &'a [u8],
+    pqc_hash: &'a str,
+    kem_ss: &'a [u8; 32],
+    kms_secret: Option<&'a [u8; 32]>,
+    mode: ProofMode,
+    data: &'a [u8],
+}
+
+fn derive_controller_keys(
+    b: &Binding,
+    ctx: &ControllerProofCtx<'_>,
+) -> Result<(HandshakeKeys, bool)> {
+    let existing_pk = b.pairing_key_bytes()?;
+    match (b.state, existing_pk.as_ref(), ctx.mode) {
+        (State::Pending, None, ProofMode::Pending) => {
+            let keys = match b.enrollment {
+                Enrollment::Fingerprint => {
+                    let expected = ctx.fingerprint.ok_or_else(rejected)?;
+                    if !trust::service_fingerprint(ctx.peer, ctx.pqc_pub)
+                        .eq_ignore_ascii_case(expected)
+                    {
+                        return Err(rejected());
+                    }
+                    trust::derive_handshake_keys(
+                        trust::ENROLL_MANUAL_CONTEXT,
+                        None,
+                        ctx.kem_ss,
+                        ctx.data,
+                    )
+                }
+                Enrollment::Secret => {
+                    let secret = ctx.kms_secret.ok_or_else(rejected)?;
+                    trust::derive_handshake_keys(
+                        trust::ENROLL_SECRET_CONTEXT,
+                        Some(secret),
+                        ctx.kem_ss,
+                        ctx.data,
+                    )
+                }
+            };
+            Ok((keys, true))
+        }
+        (State::Paired, Some(pk), ProofMode::Paired) => {
+            if b.service_pqc.as_deref() != Some(ctx.pqc_hash) {
+                return Err(rejected());
+            }
+            let keys = trust::derive_handshake_keys(
+                trust::SESSION_REKEY_CONTEXT,
+                Some(pk),
+                ctx.kem_ss,
+                ctx.data,
+            );
+            Ok((keys, false))
+        }
+        (State::Paired, Some(_), ProofMode::Pending) => {
+            if b.service_pqc.as_deref() != Some(ctx.pqc_hash) {
+                return Err(rejected());
+            }
+            let keys = trust::derive_handshake_keys(
+                trust::ENROLL_MANUAL_CONTEXT,
+                None,
+                ctx.kem_ss,
+                ctx.data,
+            );
+            Ok((keys, true))
+        }
+        (State::Paired, None, ProofMode::Upgrade) if b.service_pqc.is_none() => {
+            let keys = trust::derive_handshake_keys(
+                trust::ENROLL_MANUAL_CONTEXT,
+                None,
+                ctx.kem_ss,
+                ctx.data,
+            );
+            Ok((keys, true))
+        }
+        _ => Err(rejected()),
+    }
 }
 
 /// The local key must correspond to the record. Other boxes dialing the same
@@ -79,7 +251,6 @@ impl Admission<'_> {
         if b.service.is_some_and(|id| id != peer) {
             return Ok(None);
         }
-        // The transport authenticated the dialer as the paired service.
         let known = b.service == Some(peer);
         let hello = async {
             let mut channel = Control::accept(c).await?;
@@ -105,7 +276,6 @@ impl Admission<'_> {
             }
             Verdict::Ignore => return Ok(None),
             Verdict::Refuse => {
-                // The service logs why its sessions end.
                 c.close(revision::REFUSED.into(), local.as_bytes());
                 let theirs = theirs.unwrap_or(revision::UNKNOWN);
                 return Err(revision::mismatch(&b.instance, theirs, local, allow));
@@ -123,63 +293,108 @@ impl Admission<'_> {
         peer: EndpointId,
         channel: &mut Control<W, R>,
     ) -> Result<()> {
-        let b = &mut *self.record;
-        if b.state == State::Revoked || b.service.is_some_and(|id| id != peer) {
+        if self.record.state == State::Revoked || self.record.service.is_some_and(|id| id != peer) {
             return Err(rejected());
         }
-        if b.state == State::Pending {
-            match b.enrollment {
-                Enrollment::Fingerprint => {
-                    let expected = self.fingerprint.ok_or_else(|| {
-                        failure("verify the service fingerprint using kleya remote enroll")
-                    })?;
-                    if !digest(peer.as_bytes()).eq_ignore_ascii_case(expected) {
-                        return Err(rejected());
-                    }
-                }
-                Enrollment::Secret => {
-                    let provider = self.provider.ok_or_else(rejected)?;
-                    tokio::time::timeout(WINDOW, automatic(channel, b, peer, provider))
-                        .await
-                        .map_err(|_| timeout())??;
-                }
-            }
-            b.commit(self.path, peer)?;
+        if self.record.state == State::Pending
+            && self.record.enrollment == Enrollment::Fingerprint
+            && self.fingerprint.is_none()
+        {
+            return Err(failure(
+                "verify the service fingerprint using kleya remote enroll",
+            ));
         }
-        channel.send(&Frame::Commit(b.enrollment)).await?;
+        let (dk, ek_raw) = generate_kem()?;
+        let challenge = trust::random()?;
+        let (kms_secret, proof) = tokio::time::timeout(
+            WINDOW,
+            issue_challenge(
+                channel,
+                self.record,
+                peer,
+                self.provider,
+                &ek_raw,
+                challenge,
+            ),
+        )
+        .await
+        .map_err(|_| timeout())??;
+        let secret_ref = kms_secret.as_deref();
+        let ack_tag = self.check_proof(peer, &dk, &ek_raw, &challenge, secret_ref, &proof)?;
+        channel
+            .send(&Frame::Commit {
+                method: self.record.enrollment,
+                tag: ack_tag,
+            })
+            .await?;
         if !matches!(channel.receive().await?, Frame::Paired) {
             return Err(rejected());
         }
         Ok(())
     }
+
+    fn check_proof(
+        &mut self,
+        peer: EndpointId,
+        dk: &DecapsulationKey,
+        ek_raw: &[u8],
+        challenge: &[u8; 32],
+        kms_secret: Option<&[u8; 32]>,
+        proof: &ReceivedProof,
+    ) -> Result<[u8; 32]> {
+        let (ct_raw, kem_ss) = decapsulate_kem(dk, &proof.kem_ct)?;
+        let pqc_pub = STANDARD.decode(&proof.pqc_pub).map_err(|_| protocol())?;
+        let pqc_sig = STANDARD.decode(&proof.pqc_sig).map_err(|_| protocol())?;
+        let nonce = trust::nonce_bytes(&self.record.nonce)?;
+        let data = trust::transcript(&TranscriptInput {
+            nonce: &nonce,
+            controller: self.record.controller,
+            service: peer,
+            challenge,
+            kem_pub: ek_raw,
+            kem_ct: &ct_raw,
+            service_pqc_pub: &pqc_pub,
+        });
+        trust::pqc_verify(&pqc_pub, &data, &pqc_sig)?;
+        let pqc_hash = trust::pqc_digest(&pqc_pub);
+        let (keys, persist) = derive_controller_keys(
+            self.record,
+            &ControllerProofCtx {
+                peer,
+                fingerprint: self.fingerprint,
+                pqc_pub: &pqc_pub,
+                pqc_hash: &pqc_hash,
+                kem_ss: &kem_ss,
+                kms_secret,
+                mode: proof.mode,
+                data: &data,
+            },
+        )?;
+        trust::verify_tag(&keys.service_proof, &data, &proof.tag)?;
+        if persist {
+            self.record
+                .commit_pqc(self.path, peer, &pqc_hash, &keys.pairing)?;
+        }
+        Ok(trust::proof_tag(&keys.controller_ack, &data))
+    }
 }
 
-async fn respond(
-    channel: &mut Control,
+async fn open_secret(
     b: &Binding,
     service: EndpointId,
     provider: &dyn EnrollmentProvider,
     envelope: &str,
-    challenge: &[u8; 32],
-) -> Result<()> {
+) -> Result<Zeroizing<[u8; 32]>> {
     let delivery = Delivery {
         instance: &b.instance,
         nonce: &b.nonce,
         controller: &b.controller.to_string(),
         service: &service.to_string(),
     };
-    let secret = provider
-        .open(&delivery, &hex::decode(envelope).map_err(|_| protocol())?)
-        .await?;
-    let data = trust::transcript(
-        &trust::nonce_bytes(&b.nonce)?,
-        b.controller,
-        service,
-        challenge,
-    );
-    let proof = trust::proof(&secret, &data);
-    drop(secret);
-    channel.send(&Frame::Proof(proof)).await
+    let raw = hex::decode(envelope).map_err(|_| protocol())?;
+    tokio::time::timeout(WINDOW, provider.open(&delivery, &raw))
+        .await
+        .map_err(|_| timeout())?
 }
 
 /// Announce this build's revision and greet, as a service does first on its
@@ -241,7 +456,9 @@ pub async fn service(
     path: &Path,
     provider: Option<&dyn EnrollmentProvider>,
 ) -> Result<Control> {
-    match greeted(c, local, b, path, provider).await? {
+    let dir = path.parent().ok_or_else(protocol)?;
+    let pqc = trust::pqc_identity(dir, true)?;
+    match greeted(c, local, &pqc, b, path, provider).await? {
         Greeted::Session(channel) => Ok(channel),
         Greeted::Update(_) => Err(protocol()),
     }
@@ -250,14 +467,14 @@ pub async fn service(
 pub async fn greeted(
     c: &Connection,
     local: EndpointId,
+    pqc: &PqdsaKeyPair,
     b: &mut Binding,
     path: &Path,
     provider: Option<&dyn EnrollmentProvider>,
 ) -> Result<Greeted> {
     let mut said = false;
-    let result = paired(c, local, b, path, provider, &mut said).await;
+    let result = paired(c, local, pqc, b, path, provider, &mut said).await;
     if result.is_err() && !said {
-        // The controller cannot be made to work, but this log can say why.
         if let Some(theirs) = refused(c) {
             differs(&theirs);
         }
@@ -268,6 +485,7 @@ pub async fn greeted(
 async fn paired(
     c: &Connection,
     local: EndpointId,
+    pqc: &PqdsaKeyPair,
     b: &mut Binding,
     path: &Path,
     provider: Option<&dyn EnrollmentProvider>,
@@ -281,13 +499,9 @@ async fn paired(
     }
     let mut channel = Control::open(c).await?;
     greet(&mut channel, b, super::daemon::boot()?, revision::LOCAL).await?;
-    // The controller announces itself before anything else. It is the one
-    // that refuses, or goes on if its operator said so.
     let theirs = revision::receive(&mut channel.rx)
         .await?
         .ok_or_else(protocol)?;
-    // Then a frame, or the request to replace this service, which is the
-    // one thing a controller of another revision may ask of it.
     let first = channel.rx.read_u8().await;
     if matches!(first, Ok(first) if super::update::begins(first, &mut channel.rx).await?) {
         return Ok(Greeted::Update(channel));
@@ -298,56 +512,150 @@ async fn paired(
     }
     let first = first?;
     let frame = super::wire::receive_after(first, &mut channel.rx).await?;
-    commit(channel, frame, local, b, path, provider).await
+    commit(channel, frame, local, pqc, b, path, provider).await
+}
+
+#[cfg(test)]
+pub(super) async fn finish_service(
+    mut channel: Control,
+    local: EndpointId,
+    pqc: &PqdsaKeyPair,
+    b: &mut Binding,
+    path: &Path,
+    provider: Option<&dyn EnrollmentProvider>,
+) -> Result<Control> {
+    let frame = channel.receive().await?;
+    match commit(channel, frame, local, pqc, b, path, provider).await? {
+        Greeted::Session(ch) => Ok(ch),
+        Greeted::Update(_) => Err(protocol()),
+    }
+}
+
+async fn derive_service_keys(
+    channel: &mut Control,
+    b: &Binding,
+    provider: Option<&dyn EnrollmentProvider>,
+    req: &ServiceChallenge<'_>,
+    kem_ss: &[u8; 32],
+    data: &[u8],
+) -> Result<(HandshakeKeys, ProofMode)> {
+    let pqc_pub = req.pqc.public_key().as_ref();
+    let existing_pk = b.pairing_key_bytes()?;
+    match (b.state, existing_pk.as_ref(), req.envelope) {
+        (State::Pending, None, Some(env)) => {
+            if b.enrollment != Enrollment::Secret {
+                return Err(rejected());
+            }
+            let p = provider.ok_or_else(rejected)?;
+            let secret = match open_secret(b, req.local, p, env).await {
+                Ok(secret) => secret,
+                Err(e) => {
+                    channel
+                        .send(&Frame::Failed("enrollment proof unavailable".into()))
+                        .await?;
+                    return Err(e);
+                }
+            };
+            let keys = trust::derive_handshake_keys(
+                trust::ENROLL_SECRET_CONTEXT,
+                Some(&secret),
+                kem_ss,
+                data,
+            );
+            Ok((keys, ProofMode::Pending))
+        }
+        (State::Pending, None, None) => Ok((
+            trust::derive_handshake_keys(trust::ENROLL_MANUAL_CONTEXT, None, kem_ss, data),
+            ProofMode::Pending,
+        )),
+        (State::Paired, Some(pk), None) => {
+            if b.service_pqc.as_deref() != Some(trust::pqc_digest(pqc_pub).as_str()) {
+                return Err(rejected());
+            }
+            Ok((
+                trust::derive_handshake_keys(trust::SESSION_REKEY_CONTEXT, Some(pk), kem_ss, data),
+                ProofMode::Paired,
+            ))
+        }
+        (State::Paired, None, None) if b.service_pqc.is_none() => Ok((
+            trust::derive_handshake_keys(trust::ENROLL_MANUAL_CONTEXT, None, kem_ss, data),
+            ProofMode::Upgrade,
+        )),
+        _ => Err(rejected()),
+    }
+}
+
+async fn prepare_service_proof(
+    channel: &mut Control,
+    b: &Binding,
+    provider: Option<&dyn EnrollmentProvider>,
+    req: &ServiceChallenge<'_>,
+) -> Result<(Vec<u8>, HandshakeKeys, ProofMode)> {
+    let enc = encapsulate_kem(req.kem_pub)?;
+    let pqc_pub = req.pqc.public_key().as_ref();
+    let nonce = trust::nonce_bytes(&b.nonce)?;
+    let data = trust::transcript(&TranscriptInput {
+        nonce: &nonce,
+        controller: b.controller,
+        service: req.local,
+        challenge: req.challenge,
+        kem_pub: &enc.ek_raw,
+        kem_ct: &enc.ct_raw,
+        service_pqc_pub: pqc_pub,
+    });
+    let (keys, mode) = derive_service_keys(channel, b, provider, req, &enc.shared, &data).await?;
+    let sig = trust::pqc_sign(req.pqc, &data)?;
+    channel
+        .send(&Frame::Proof {
+            kem_ct: STANDARD.encode(&enc.ct_raw),
+            pqc_pub: STANDARD.encode(pqc_pub),
+            pqc_sig: STANDARD.encode(&sig),
+            mode,
+            tag: trust::proof_tag(&keys.service_proof, &data),
+        })
+        .await?;
+    Ok((data, keys, mode))
 }
 
 async fn commit(
     mut channel: Control,
-    mut frame: Frame,
+    frame: Frame,
     local: EndpointId,
+    pqc: &PqdsaKeyPair,
     b: &mut Binding,
     path: &Path,
     provider: Option<&dyn EnrollmentProvider>,
 ) -> Result<Greeted> {
-    if let Frame::Challenge {
+    let Frame::Challenge {
+        kem_pub,
         envelope,
         challenge,
     } = frame
-    {
-        if b.state != State::Pending || b.enrollment != Enrollment::Secret {
-            return Err(rejected());
-        }
-        let result = tokio::time::timeout(
-            WINDOW,
-            respond(
-                &mut channel,
-                b,
-                local,
-                provider.ok_or_else(rejected)?,
-                &envelope,
-                &challenge,
-            ),
-        )
-        .await
-        .map_err(|_| timeout())?;
-        if let Err(e) = result {
-            channel
-                .send(&Frame::Failed("enrollment proof unavailable".into()))
-                .await?;
-            return Err(e);
-        }
-        frame = channel.receive().await?;
-    }
-    let Frame::Commit(method) = frame else {
+    else {
         return Err(protocol());
     };
+    let req = ServiceChallenge {
+        local,
+        pqc,
+        kem_pub: &kem_pub,
+        envelope: envelope.as_deref(),
+        challenge: &challenge,
+    };
+    let (data, keys, mode) = prepare_service_proof(&mut channel, b, provider, &req).await?;
+    let Frame::Commit { method, tag } = channel.receive().await? else {
+        return Err(protocol());
+    };
+    trust::verify_tag(&keys.controller_ack, &data, &tag)?;
     if method != b.enrollment {
         if method != Enrollment::Fingerprint {
             return Err(rejected());
         }
         b.manual(path)?;
     }
-    b.commit(path, local)?;
+    if matches!(mode, ProofMode::Pending | ProofMode::Upgrade) {
+        let pqc_hash = trust::pqc_digest(pqc.public_key().as_ref());
+        b.commit_pqc(path, local, &pqc_hash, &keys.pairing)?;
+    }
     channel.send(&Frame::Paired).await?;
     Ok(Greeted::Session(channel))
 }

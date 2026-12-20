@@ -625,7 +625,7 @@ async fn incoming(waiting: &Waiting, b: &Binding) -> Session {
 
 // Only the CLI sees the fingerprint or the KMS client. The broker forwards
 // the sealed challenge and authenticated peer's response on this connection.
-async fn enroll(s: &mut UnixStream, session: &mut Session) -> Result<()> {
+async fn enroll(root: &Path, s: &mut UnixStream, session: &mut Session) -> Result<()> {
     let mut frame = wire::receive(s).await?;
     if matches!(frame, Frame::Challenge { .. }) {
         session.control.send(&frame).await?;
@@ -633,7 +633,7 @@ async fn enroll(s: &mut UnixStream, session: &mut Session) -> Result<()> {
         wire::send(s, &proof).await?;
         frame = wire::receive(s).await?;
     }
-    if !matches!(frame, Frame::Commit(_)) {
+    if !matches!(frame, Frame::Commit { .. }) {
         return Err(protocol());
     }
     session.control.send(&frame).await?;
@@ -641,9 +641,19 @@ async fn enroll(s: &mut UnixStream, session: &mut Session) -> Result<()> {
     if !matches!(paired, Frame::Paired) {
         return Err(protocol());
     }
-    session.target.state = State::Paired;
-    session.target.service = Some(session.conn.remote_id());
-    session.target.delivery_key = None;
+    let registry = Registry::at(
+        root.to_owned(),
+        session.target.account.clone(),
+        session.target.region.clone(),
+    )?;
+    session.target = registry
+        .read(&InstanceId::new(&session.target.instance)?)?
+        .ok_or_else(protocol)?;
+    if session.target.state != State::Paired
+        || session.target.service != Some(session.conn.remote_id())
+    {
+        return Err(protocol());
+    }
     session.keep_alive();
     wire::send(s, &paired).await
 }
@@ -888,7 +898,7 @@ async fn lease(
     s.write_all(&session.boot).await?;
     revision::send(s, &session.revision).await?;
     if !cached {
-        timeout(Duration::from_secs(90), enroll(s, &mut session))
+        timeout(Duration::from_secs(90), enroll(root, s, &mut session))
             .await
             .map_err(channel_error)??;
     }
