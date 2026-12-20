@@ -1,24 +1,28 @@
 # 06 — Launch and Connect
 
-**Status:** Draft · **Date:** 2026-12-14 · **Owner:** Ant Stanley · **Scope:** Repo-wide
+**Status:** Draft · **Date:** 2026-12-20 · **Owner:** Ant Stanley · **Scope:** Repo-wide
 
-This page describes the runtime orchestration that turns `kleya launch` and `kleya connect` into a working remote shell. Each subcommand is a straight-line sequence of `CloudCompute` + `KeyStore` calls; the cross-cutting concerns (cancellation, idempotency, error mapping) are handled by the ports described in [04-provider-port.md](04-provider-port.md).
+This page describes the runtime orchestration that turns `kleya launch` and `kleya connect` into a working remote shell. Launch and connect use `CloudCompute` in both modes; only SSH depends on `KeyStore`. Cross-cutting concerns (cancellation, idempotency, error mapping) are handled by the ports described in [04-provider-port.md](04-provider-port.md), and remote service sessions follow [12-remote-service.md](12-remote-service.md).
 
 ---
 
 ## Responsibilities
 
-1. Build a `LaunchPlan` from CLI / config / defaults, validate it, and either print it (`--dry-run`) or execute.
-2. Reconcile keys on non-dry launches. A mismatch and an orphan have distinct errors.
-3. Ensure default resources (security group, template) idempotently, then `RunInstances` with the four management tags.
-4. Wait for `state == Running` against a cancellable `Deadline`.
-5. On `--connect` (and equivalent post-launch path), TCP-probe port 22, optionally wait for cloud-init, then `execvp` ssh.
+Both modes use the same Running deadline. Only SSH uses `LaunchPlan`, `ConnectPlan`, SSH probes, grants, forwarding and `exec`. Service mode uses `ServiceLaunch`, an independent identity and a supervised remote connection.
+
+1. For SSH (`launch --ssh`), build a `LaunchPlan` from CLI / config / defaults, validate it, and either print it (`--dry-run`) or execute.
+2. For SSH, reconcile keys on non-dry launches. A mismatch and an orphan have distinct errors.
+3. For SSH, ensure default resources (security group, template) idempotently, then `RunInstances` with the four management tags.
+4. Wait for `state == Running` against a cancellable `Deadline` (both modes).
+5. On SSH `--connect` (and equivalent post-launch path), TCP-probe port 22, optionally wait for cloud-init, then `execvp` ssh.
 
 ---
 
 ## Zero-config defaults
 
-Every option falls back so `kleya launch` with no flags and no config file works:
+After provider setup, service launches retain region, profile, AMI, naming and Running deadline defaults. Resolve type and market from flags then compute defaults. Apply `defaults.spot_type` to spot requests and omit spot options for on-demand. Send the selected default VPC subnet directly. Use `kleya-service` with no ingress, no keypair, no SSH probe and no public DNS requirement. Outbound access to release artifacts, iroh discovery and relays is required. The existing template, key, port 22 and tmux defaults below apply only to legacy SSH launches.
+
+`kleya launch --ssh` uses the following defaults without further flags or a configuration file:
 
 | Option | Default | Resolution path |
 |---|---|---|
@@ -38,13 +42,13 @@ Every option falls back so `kleya launch` with no flags and no config file works
 | `wait_timeout` | 600 s | `LAUNCH_WAIT_SECONDS_MAX` |
 | `poll_interval` | 5 s | `LAUNCH_POLL_INTERVAL_SECONDS` |
 
-The default security group permits SSH from all IPv4 addresses. See [open questions](00-overview.md#assumptions-and-open-questions).
+The default SSH security group permits SSH from all IPv4 addresses on legacy `--ssh` launches. See [open questions](00-overview.md#assumptions-and-open-questions).
 
 ---
 
 ## `LaunchService::run` orchestration
 
-[crates/kleya-core/src/commands/launch.rs](../crates/kleya-core/src/commands/launch.rs).
+[crates/kleya-core/src/commands/launch.rs](../crates/kleya-core/src/commands/launch.rs). This template plan, SSH dry-run line and submission sequence apply only to `launch --ssh`. Provisioning has no automatic rollback in either mode.
 
 ```
 1. build_plan(opts)
@@ -87,7 +91,9 @@ LaunchPlan carries template, instance_name, key_name, ami_id and regenerate_key.
 
 ## Keypair lifecycle
 
-`LaunchService::ensure_keypair` uses KeyState::observe to distinguish Synced, LocalOnly, CloudOnly and Absent on every non-dry launch. The full lifecycle table is in [01-domain-model.md](01-domain-model.md#lifecycle-keypair). Summary:
+Reconcile keys only for real SSH launches. Service planning and execution skip SSH key and template checks entirely.
+
+`LaunchService::ensure_keypair` uses KeyState::observe to distinguish Synced, LocalOnly, CloudOnly and Absent on every non-dry SSH launch. The full lifecycle table is in [01-domain-model.md](01-domain-model.md#lifecycle-keypair). Summary:
 
 ```
 match (local_exists, cloud_fingerprint) {
@@ -113,9 +119,11 @@ Dry-run skips these checks and cannot establish whether regeneration is needed.
 
 ## `ConnectService::plan` orchestration
 
-Planning validates static choices without discovering accounts, invoking helpers, prompting for store access or acquiring session grants. On execution, confirm the managed destination and any persistent delivery, then check remote capability. Present each intended identity using public metadata only. When discovery would require secret access, require an explicit identity before proceeding. Obtain every confirmation before clearing prior grants and requesting replacements. Verify each issued identity and expiry before delivering any values. A mismatch, cancellation or partial failure discards the entire new set and prevents sync and attachment. Existing cleanup, post-sync checks and session lifetime rules apply to every provider.
+The `kleya:transport=iroh` tag selects service mode. Require management and reject any SSH key or template tag. After launch recovery, require a matching `RemoteBinding` for access. Missing trust on a valid service target is a trust failure. Reject malformed or duplicate transport, key or template tags and unknown transport values before filtering invalid tags. A binding with a missing transport tag fails closed. If binding lookup fails, never treat that error as evidence of absence. When the transport tag and binding are both absent, only a valid `kleya:key` or a managed instance with a valid `kleya:template` identifies legacy SSH. Preserve the explicit-ID key rule and apply default key fallback only to identified managed legacy instances without a key tag. Never use management alone as transport evidence.
 
-ConnectPlan includes an SshCommand (program and ordered args), instance ID, endpoint, login target, key path and ordered sync paths. Its credential field contains only preset flags and delivery policy. For execution with a preset selected, resolve a managed target, confirm the destination and display the intended source identity without secrets. Reject an unverified identity, unsupported capability or ambiguous source before granting access. The print branch returns before execution.
+For identified SSH targets, planning validates static choices without discovering accounts, invoking helpers, prompting for store access or acquiring session grants. On execution, confirm the managed destination and any persistent delivery, then check remote capability. Present each intended identity using public metadata only. When discovery would require secret access, require an explicit identity before proceeding. Obtain every confirmation before clearing prior grants and requesting replacements. Verify each issued identity and expiry before delivering any values. A mismatch, cancellation or partial failure discards the entire new set and prevents sync and attachment. Existing cleanup, post-sync checks and session lifetime rules apply to every provider.
+
+ConnectPlan includes an SshCommand (program and ordered args), instance ID, endpoint, login target, key path, ordered sync paths, credential preset flags and delivery policy (`credentials`), and configured source bindings (`credential_sources`). For execution with a preset selected, resolve a managed target, confirm the destination and display the intended source identity without secrets. Reject an unverified identity, unsupported capability or ambiguous source before granting access. The print branch returns before execution.
 After readiness, before any requested directory sync or attachment, reconcile the requested set with any prior Kleya-managed session state. Disablement, including an empty selection, removes stale grants on supported boxes. Abort on cleanup or preparation failure. Report incomplete cleanup without values. Existing shells can retain earlier values. Reattachment does not refresh those shells.
 
 Append ad-hoc entries after configured entries in each list. A listener is a bare decimal port, host:port or absolute Unix socket path. A destination is host:port or an absolute Unix socket path. Use brackets for IPv6 and decimal ports 1 through 65535. CLI forwarding joins listener and destination with a colon outside brackets. Socket paths containing colons are unsupported. Reject empty hosts, malformed addresses and relative sockets. Non-loopback listeners require an explicit address.
@@ -124,9 +132,7 @@ Reject duplicate normalized listeners within a direction and duplicate sync dest
 [crates/kleya-core/src/commands/connect.rs](../crates/kleya-core/src/commands/connect.rs).
 
 ```
-1. validate(opts.tmux_session) if present (regex ^[a-z0-9_-]{1,63}$)
-
-2. resolve(opts) → Instance
+1. resolve(opts) → Instance
    ├── opts.explicit_instance_id    → instance_describe
    ├── opts.handle starts with "i-" → instance_describe
    └── otherwise                    → instance_list(filter = name + managed_only)
@@ -134,18 +140,25 @@ Reject duplicate normalized listeners within a direction and duplicate sync dest
                                           ├── 1 match    → use it
                                           └── >1 matches → Error::AmbiguousHandle
 
-3. resolve_key(&inst) → KeyName
-   ├── tag kleya:key present    → that value
-   ├── tag kleya:managed=true   → config.keys.default_key_name (validated)
-   └── neither                  → Error::UnmanagedInstance
+2. select_transport(&raw_inst)
+   ├── kleya:transport=iroh (managed, no key/template tag) → service shell over iroh PTY
+   ├── valid kleya:key or (managed + valid kleya:template) → SSH ConnectPlan below
+   └── otherwise / malformed / conflicting                 → fail closed
 
-4. key_path = key_store.private_path(&key_name)     ← mode 0600 asserted
+3. validate(opts.tmux_session) if present (regex ^[a-z0-9_-]{1,63}$, SSH only)
 
-5. endpoint = inst.public_dns or Error::NoPublicDns
+4. resolve_key(&inst) → KeyName (identified SSH target only)
+   ├── tag kleya:key present                              → that value
+   ├── tag kleya:managed=true + valid kleya:template      → config.keys.default_key_name (validated)
+   └── neither                                            → Error::UnmanagedInstance
 
-6. command = build_command(endpoint, key_path, opts)
+5. key_path = key_store.private_path(&key_name)     ← mode 0600 asserted
 
-7. return ConnectPlan { command, instance_id, endpoint, key_path, target, paths, credentials }
+6. endpoint = inst.public_dns or Error::NoPublicDns
+
+7. command = build_command(endpoint, key_path, opts)
+
+8. return ConnectPlan { command, instance_id, endpoint, key_path, target, paths, credentials, credential_sources }
 ```
 
 The CLI's `Cmd::Connect` arm then:
@@ -181,7 +194,7 @@ ssh -i <key_path>
 
 ### Key-name fallback semantics
 
-A valid `kleya:key` tag selects the key directly. Without it, only `kleya:managed=true` permits the default key. Other instances return `Error::UnmanagedInstance`. Explicit ID lookup does not bypass this check.
+Only an identified SSH target can reach key selection. A valid key tag selects its key. Without that tag, require both management and a valid template tag for default key fallback, including on explicit ID lookup. Other instances return `Error::UnmanagedInstance`.
 
 ---
 
@@ -223,7 +236,9 @@ The probe checks the interval at compile time, asserts a nonempty endpoint and c
 
 ## Cloud-init wait
 
-`probe_ssh_ready` confirms only that port 22 is reachable — the instance may still be mid-bootstrap. When the operator wants to land on a fully bootstrapped box, they ask for the cloud-init wait:
+The SSH probe, command and wait expression below apply only to SSH. Service readiness uses authenticated cloud-init status.
+
+`probe_ssh_ready` confirms only that port 22 is reachable — the instance may still be mid-bootstrap. When the operator wants to land on a fully bootstrapped SSH box, they ask for the cloud-init wait:
 
 - `--wait-bootstrap` runs `cloud-init status --wait` over SSH explicitly.
 - `--connect` implies the wait unless `--no-wait-bootstrap` is also passed.
@@ -246,16 +261,26 @@ Four unit tests pin the truth table; see [02-cli-surface.md](02-cli-surface.md) 
 
 ## Launch ↔ connect chaining
 
-`kleya launch` does **not** auto-attach by default. The four meaningful invocations:
+`kleya launch` does **not** auto-attach by default in either mode.
 
-| Flags | Behaviour |
+Validate and snapshot local inputs before provisioning. Service dry-run prints `transport=iroh instance=<name> ami=<id> type=<type>` and returns without creating identities, binding sockets or mutating cloud state. On a real service launch acquire the controller lock and resolve any interrupted submission first. Then validate delivery prerequisites for secret mode, prepare the identity and generate the launch nonce. Before submission privately journal the nonce, controller, enrollment parameters and verified provider context. Submit the request, persist the pending binding for the returned ID, then wait for Running and print the instance record.
+
+After an interrupted submission check the journal under the controller lock on the next real service launch or service access in that context. Query `instances_by_launch_nonce` before new submission or enrollment. Recover only a single matching live managed service instance. Commit its pending binding only if absent. Preserve any matching binding already committed. Report the recovered ID and stop a new launch with Io (74) before creating a second box. For missing, ambiguous or conflicting evidence report the unresolved launch and refuse to retry automatically. A definitive provider refusal before creation clears the failed submission journal. Clear the journal after binding commit or confirmed termination of the uniquely matched instance. If the binding cannot be persisted, report the known instance ID for termination and deny enrollment. Never adopt an unbound instance by name.
+
+After a successful service launch without requested readiness print the applicable hints and return. A later command completes pending enrollment. Never resume a machine change, job or attachment from the launch journal.
+
+Machine settings, jobs, `--wait-bootstrap` and `--connect` on a service launch require authenticated readiness. Reject `--no-wait-bootstrap` with these options. Use one connection across the requested stages. Wait up to 900 seconds after Running for enrollment and a successful cloud-init status reported by the service. Apply machine settings, run the job and open the shell in that order, skipping omitted stages. Stop on failure. Cancellation leaves the instance running and preserves confirmed settings. Standalone work uses the same trust and readiness checks with a fresh 900-second deadline starting at invocation. Enrollment and revocation perform only their own trust exchange within that deadline. For a local terminal adapter the child owns readiness.
+
+For `kleya launch --ssh`, the four meaningful invocations are:
+
+| Flags (`launch --ssh`) | Behaviour |
 |---|---|
 | no flags | Wait for `Running`, print `id name dns` followed by a `connect with: kleya connect <name>` hint, exit 0. Operator runs that next. |
 | `--wait-bootstrap` | Print the hint, probe TCP 22 and wait for cloud-init without attaching. |
 | `--connect` | After Running, probe TCP 22, wait for cloud-init, plan by ID and exec SSH. |
 | `--connect --no-wait-bootstrap` | After Running, probe TCP 22, plan by ID and attach without waiting for cloud-init. |
 
-The `--connect` path reuses the same `ConnectService::plan` as `kleya connect`, with `explicit_instance_id` set to the just-launched id so the resolution skips the tag query.
+The `launch --ssh --connect` path reuses the same `ConnectService::plan` as `kleya connect`, with `explicit_instance_id` set to the newly launched id so the resolution skips the tag query.
 
 ---
 
@@ -280,24 +305,26 @@ AWS calls already in progress can complete. After process replacement SSH handle
 
 The service calls `instance_terminate(id)` without a second lookup. Direct ID termination does not check management tags. Dispatch prompts before resolution unless `--yes` is present.
 
+Submission alone does not prove termination. Invalidate attempts on observed shutdown, close active sessions and remove the matching binding only after authoritative termination confirmation. Recheck on later lookup. A failed lookup never authorizes reuse.
+
 ---
 
 ## Assumptions and open questions
 
 **Assumptions**
 
-- Attachment requires public DNS. When the launch result has no name the connect hint uses the instance ID. A missing endpoint during attachment returns `Error::NoPublicDns`.
-- `ssh-keyscan`-style hostkey-strict mode is not the desired UX. `StrictHostKeyChecking=accept-new` accepts the first key seen and rejects on later mismatches — operators must clear `~/.ssh/known_hosts` to re-accept a recreated instance with a reused name.
+- SSH attachment requires public DNS. When the launch result has no name the connect hint uses the instance ID. A missing endpoint during SSH attachment returns `Error::NoPublicDns`. Service launches and service connections do not require public DNS.
+- `ssh-keyscan`-style hostkey-strict mode is not the desired UX on SSH boxes. `StrictHostKeyChecking=accept-new` accepts the first key seen and rejects on later mismatches — operators must clear `~/.ssh/known_hosts` to re-accept a recreated SSH instance with a reused name.
 - `cloud-init status --wait` is available on the AL2023 image; the bootstrap script does not need to install it.
 
 **Decisions**
 
-- *No state file.* **The instance carries its own metadata via the Name and three Kleya tags.** A local state file would diverge under multi-terminal use and would need lock-file handling on `terminate`. Tags survive instance restarts and are read-only to the operator unless they explicitly `aws ec2 create-tags`.
-- *Key reconciliation.* **Used the existing default version as the source of key identity.** Explicit templates can use a different key from the local default. Dry-run remains read-only.
-- *Wait budget.* **Allowed 15 minutes for bootstrap.** Installation can continue beyond the TCP readiness window. The timeout bounds the local wait independently of instance creation.
-- *`--connect` implies cloud-init wait.* **Operators want to land on a finished box; the implicit wait avoids a confused "why is `claude` not on the path?" report.** `--no-wait-bootstrap` is the explicit opt-out.
-- *Process ownership.* **Used exec for attachment.** SSH inherits the process ID and handles subsequent terminal signals.
-- *Probe TCP-22 rather than full SSH handshake.* **Faster, simpler, and good enough.** SSH key exchange adds a couple seconds without changing the answer for a freshly booted instance.
+- *Selection and trust.* **Kept provider lookup authoritative and stored service trust locally.** A binding cannot select an instance by itself.
+- *Key reconciliation (SSH only).* **Used the existing default version as the source of key identity.** Explicit templates can use a different key from the local default. Dry-run remains read-only.
+- *Wait budget.* **Allowed 15 minutes for bootstrap.** Installation can continue beyond the TCP readiness window or initial iroh dial. The timeout bounds the local wait independently of instance creation.
+- *`--connect` implies cloud-init wait.* **Operators want to land on a finished box; the implicit wait avoids a confused "why is `claude` not on the path?" report.** On `launch --ssh`, `--no-wait-bootstrap` is the explicit opt-out; service work always requires authenticated readiness.
+- *Process ownership.* **Used exec for SSH attachment and supervised iroh sessions in the CLI.** On SSH, `ssh` inherits the process ID and handles subsequent terminal signals.
+- *Probe TCP-22 rather than full SSH handshake (SSH only).* **Faster, simpler, and good enough for legacy SSH readiness.** SSH key exchange adds a couple seconds without changing the answer for a freshly booted SSH instance.
 
 **Open questions**
 

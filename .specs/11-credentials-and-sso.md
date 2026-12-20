@@ -1,6 +1,6 @@
 # 11 — Credentials and SSO
 
-**Status:** Draft · **Date:** 2026-12-14 · **Owner:** Ant Stanley · **Scope:** Repo-wide
+**Status:** Draft · **Date:** 2026-12-20 · **Owner:** Ant Stanley · **Scope:** Repo-wide
 
 Kleya consumes AWS credentials through the SDK. Authentication, account selection outside
 the process and interactive login belong to the operator's AWS tooling.
@@ -56,7 +56,9 @@ Each dedicated item, including the Azure vault secret, contains the existing Ses
 
 Confirmations, the 48 KiB packet limit, the earliest grant expiry, env-only default and separate env-file consent apply across mixed sources. Kleya does not sign in, refresh remote shells, start a local token cache or expose a command for printing grants.
 
-Dedicated items use the [detached issuer signature format](../README.md#dedicated-session-items). The [Windows bridge](../tools/windows-session/README.md) verifies the intended SID and the CLI verifies the script before invoking it.
+Dedicated store items in `macos-keychain`, `windows-credential-manager`, `op` and `az` use the [detached issuer signature format](../README.md#dedicated-session-items) and verify a composite `mldsa65-ed25519` attestation before issuing a `SessionGrant`. `~/.config/kleya/session/<preset>.pub` holds the base64-encoded 1,984-byte raw public key (`1,952`-byte FIPS 204 `ML-DSA-65` public key concatenated with `32`-byte `Ed25519` public key), and `<preset>.sig` holds the base64-encoded 3,373-byte raw signature (`3,309`-byte `ML-DSA-65` signature concatenated with `64`-byte `Ed25519` signature) over the compact UTF-8 JSON tuple `["kleya-session-v2", preset, provider, selector, grant]`. Both signature halves must verify; any other key or signature length, or a `kleya-session-v1` attestation, fails with `ConfigInvalid`.
+
+The [Windows bridge](../tools/windows-session/README.md) verifies the intended SID, and the CLI continues to verify the pre-signed helper script (`kleya-session.ps1` and `kleya-session.sig`) as a 64-byte `Ed25519` signature against the embedded 32-byte `bridge.pub` key through `aws-lc-rs`.
 
 The [schema](canonical-types.schema.json) names the two successful provider records SessionIdentity and SessionGrant. SessionPacket contains a generation string, earliest expiry, git flag and combined values. The local fingerprint stays outside the packet. Preset-specific keys, identity checks and expiry are enforced in [session.rs](../crates/kleya-cli/src/session.rs).
 Consent requires terminal input and stderr. Kleya confirms the destination and any persistence before the capability probe, then confirms each identity and clears old grants before issuance.
@@ -77,6 +79,10 @@ Both clients use the same region and profile decision. SDK credential precedence
 
 The explicit client region takes precedence over SDK region discovery.
 A Kleya profile flag does not establish which account executes a request.
+
+Local service operations use the same resolved SDK settings as provisioning. During dispatch verify the actual account through STS GetCallerIdentity before accessing service trust records. Never infer it from a profile name. Bind the selected region and account to the exact instance. The service uses its own workload identity for secret delivery and never receives operator credentials.
+
+For new AWS secret launches use operator-supplied `KLEYA_AWS_ENROLLMENT_KEY_ARN` and `KLEYA_AWS_ENROLLMENT_PROFILE_ARN`. Validate the key region and both accounts. Pin the key ARN as `RemoteBinding.delivery_key` for pending secret enrollment. Pass the profile ARN to the launch adapter as setup configuration. The service reconstructs its ARN from trusted workload metadata. Fingerprint enrollment and paired connections require neither variable, KMS access nor an enrollment role. SSH session presets remain independent.
 
 ## Supported credential sources
 
@@ -118,4 +124,4 @@ The shared SDK loader does not apply the retry constants (five attempts, 200 ms 
 
 **Open questions**
 
-- None.
+- (None at this stage.)

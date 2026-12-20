@@ -1,6 +1,6 @@
 # 04 — Provider Port
 
-**Status:** Draft · **Date:** 2026-12-14 · **Owner:** Ant Stanley · **Scope:** Repo-wide
+**Status:** Draft · **Date:** 2026-12-20 · **Owner:** Ant Stanley · **Scope:** Repo-wide
 
 `kleya-core` describes the cloud provider as an asynchronous compute port and a synchronous key port — `CloudCompute` for compute resources and `KeyStore` for local key material. The AWS implementation lives in `kleya-aws`; the in-memory fakes used by the command tests live behind a `test-support` feature in `kleya-core`. `kleya-core` never imports `aws-sdk-*` directly.
 
@@ -31,6 +31,13 @@ pub trait CloudCompute: Send + Sync {
     async fn template_default_key(&self, id: &TemplateId) -> Result<Option<KeyName>>;
 
     // Instances
+    async fn ensure_service_security_group(
+        &self,
+        name: &str,
+        subnet: &SubnetId,
+    ) -> Result<SecurityGroupId>;
+    async fn instance_launch_service(&self, request: &ServiceLaunch) -> Result<Instance>;
+    async fn instances_by_launch_nonce(&self, nonce: &str) -> Result<Vec<Instance>>;
     async fn instance_launch(&self, req: &LaunchRequest) -> Result<Instance>;
     async fn instance_list(&self, filter: &InstanceFilter) -> Result<Vec<Instance>>;
     async fn instance_describe(&self, id: &InstanceId) -> Result<Instance>;
@@ -53,6 +60,8 @@ pub trait CloudCompute: Send + Sync {
 
 The port covers templates, instances, defaults and resolution. Key regeneration uses keypair_delete. The AWS fingerprint_algorithm label is `md5-spki-ed25519`.
 
+`ensure_service_security_group(name, subnet)` returns a SecurityGroupId for an egress-only policy. `instance_launch_service(request: &ServiceLaunch)` returns one Instance. `instances_by_launch_nonce(nonce)` returns every matching Instance in the verified provider context. AWS queries by client token across all result pages. Validate the selected raw record before mapping for attachment, recovery and service operations. The provider adapter translates that policy to its native resources. The `EnrollmentProvider` port is separate from compute. Its controller side seals a secret for a resolved target. Its service side opens the opaque envelope for that workload. Only the adapter knows the provider identity mechanism. The pairing protocol requires no console reader, central Kleya broker or provider-specific resource IDs. Verify adapter prerequisites before automatic launch. If unavailable, explain how to select fingerprint enrollment and stop before provisioning. Existing SSH LaunchRequest and TemplateSpec stay unchanged. Fakes exercise launch without any console or SSH capability.
+
 ### Idempotency contract
 
 The adapter reuses resources by name. Sequential reuse and a race between two creators
@@ -74,6 +83,7 @@ handles each operation separately.
 - `ensure_default_template(spec)` returns the existing ID without comparing or updating
   its contents. Otherwise it creates the template. A competing create can still return
   an adapter error. Use `template update` to change an existing template.
+- `ensure_service_security_group(name, subnet)` ensures the service group in the selected subnet's VPC. On duplicate creation re-read the group. Check egress and absence of ingress on creation and reuse. Reject incompatible groups without altering them. Never call the SSH group helper.
 
 ### Tag-match semantics
 
@@ -156,10 +166,16 @@ Production impl is `AdjAnimalIdGen` — two static word lists indexed by `System
 [crates/kleya-aws/src/ec2.rs](../crates/kleya-aws/src/ec2.rs). Implements `CloudCompute` against `aws-sdk-ec2` plus `aws-sdk-ssm` (for the AMI alias resolver). The adapter has three integration points.
 
 1. **Client-injection.** The `AwsEc2` struct holds `Arc<Ec2Client>` and `Arc<SsmClient>` so test code in `kleya-aws` can build them against a Floci emulator endpoint via `client::build_ec2_client(region, endpoint_url)`. The [Floci harness](../crates/kleya-aws/tests/floci/mod.rs) supplies its endpoint to that wrapper. CI supplies test credentials. Production [dispatch](../crates/kleya-cli/src/dispatch.rs) calls `client::load_config(region, None, profile)` once to construct both clients. `kleya-core` never sees this knob.
-2. **Builder mapping is centralised in `build_request_launch_template_data`.** This is the one place `TemplateSpec` becomes a `RequestLaunchTemplateData`. Per-field rules: empty `security_group_ids` is omitted entirely (rather than `Some(vec![])`) so AWS applies the VPC default SG; `MarketKind::OnDemand` omits the market-options field; `ami_id` supplies the image when present. Neither `ami_alias` nor `subnet_id` is mapped. Automatic creation still performs both lookups. Only the AMI result determines a request field. RunInstances does not supply a subnet override either.
+2. **Builder mapping is centralised in `build_request_launch_template_data`.** This is the one place `TemplateSpec` becomes a `RequestLaunchTemplateData`. Per-field rules: empty `security_group_ids` is omitted entirely (rather than `Some(vec![])`) so AWS applies the VPC default SG; `MarketKind::OnDemand` omits the market-options field; `ami_id` supplies the image when present. Neither `ami_alias` nor `subnet_id` is mapped on template launches. Automatic creation still performs both lookups. Only the AMI result determines a template request field. Template-based `RunInstances` does not supply a subnet override either. For direct service launches, submit `RunInstances` with the resolved image, type, subnet, group, market and per-instance user data. Omit `KeyName` and launch template. Use `ServiceLaunch.nonce` as the idempotency token for identical request retries. Require IMDSv2. The service group is the only group attached.
 3. **Error surface.** `AwsError::Sdk` wraps a `BoxError`, `AwsError::MissingField` wraps a static `&'static str`, `AwsError::SsmMissing` wraps an SSM parameter name. `PostconditionViolated` carries the operation and detail. The `From<AwsError> for kleya_core::Error` impl calls `Error::adapter("aws-ec2", e)`, so the public error always carries the provider tag.
 
+The AWS delivery adapter uses a dedicated symmetric KMS key and a restricted EC2 instance profile provisioned by the operator. For secret mode only, preflight the regional key and profile, then attach the profile at launch. The launcher needs permission to pass that role and encrypt with that key. The service uses only the instance role for decryption. Fingerprint mode requires neither resource.
+
+Encrypt with a public context containing purpose, target instance ARN resolved by the CLI, launch nonce and both endpoint IDs. Require the dedicated role's decrypt permission to match the context ARN against the request's `ec2:SourceInstanceArn` and require the enrollment purpose. Reject absent source context. No broader decrypt grant may bypass that check. Pin the permitted key and reconstruct context from trusted inputs before decrypting. Never put secrets in context. See [KMS context conditions](https://docs.aws.amazon.com/kms/latest/developerguide/conditions-kms.html), [instance role source](https://docs.aws.amazon.com/IAM/latest/UserGuide/reference_policies_condition-keys.html#condition-keys-ec2sourceinstancearn) and [context logging](https://docs.aws.amazon.com/kms/latest/developerguide/encrypt_context.html). Validate this policy with two real instances sharing a role before release.
+
 ### Template versions
+
+Only template launches select the default template version and pass a reconciled key. Direct service launches use neither.
 
 The adapter creates a version and then calls ModifyLaunchTemplate to make it the default.
 A failed second request leaves the new version in place. TemplateSummary reports latest_version.
@@ -185,7 +201,9 @@ Callers observe a `true` return as cancellation and short-circuit with `Error::C
 
 ### `RunInstances` tagging
 
-Every instance launched by the AWS adapter is tagged with at minimum:
+Only SSH template launches require the four existing management tags and receive template tags. Service launches set `Name`, `kleya:managed=true` and `kleya:transport=iroh` without `kleya:key` or `kleya:template`.
+
+Every SSH template instance launched by the AWS adapter is tagged with at minimum:
 
 ```
 Name             = <instance_name>

@@ -21,6 +21,7 @@ Numbered pages follow the product lifecycle. The architecture and guidelines app
 | [architecture-principles.md](architecture-principles.md) | Crate layout, hexagonal layering, dependency graph, runtime / process model |
 | [development-guidelines.md](development-guidelines.md) | Tiger-style rules, named limits, hooks, CI, release process |
 | [11-credentials-and-sso.md](11-credentials-and-sso.md) | AWS credentials chain, profile / region resolution, SSO + `aws login` console-credentials via cached tokens, why kleya never owns login |
+| [12-remote-service.md](12-remote-service.md) | Enrollment, machine settings, job execution, process I/O, file copy and service updates |
 | [canonical-types.schema.json](canonical-types.schema.json) | JSON Schema (Draft 2020-12) for every domain entity, config struct, and error variant |
 | [Design guidelines](design-guidelines.md) | Terminal output, keyboard interaction, accessibility and acceptance |
 
@@ -30,13 +31,11 @@ Numbered pages follow the product lifecycle. The architecture and guidelines app
 
 - [Geo-distributed sparse workspace filesystem (`kleya-space`)](changes/2026-12-17-kleya_space.md)
 
-### Implemented
-
-- [Remote service, bootstrap jobs and coding harnesses](changes/2026-12-14_remote_service.md)
-- [Self-update and pushed service updates](changes/2026-12-16_self_update.md)
-- [Post-quantum hybrids and BLAKE3 migration](changes/2026-12-17-post_quantum_and_blake3.md)
-
 ### Merged
+
+- [Post-quantum hybrids and BLAKE3 migration](changes/merged/2026-12-17-post_quantum_and_blake3.md)
+- [Self-update and pushed service updates](changes/merged/2026-12-16_self_update.md)
+- [Remote service, bootstrap jobs and coding harnesses](changes/merged/2026-12-14_remote_service.md)
 - [Built-in session credential providers](changes/merged/2026-12-14_builtin_session_providers.md)
 - [Credential forwarding](changes/merged/2026-05-21-credential-forwarding.md)
 - [SSH port forwarding](changes/merged/2026-05-21-ssh-port-forwarding.md)

@@ -1,6 +1,6 @@
 # Development guidelines
 
-**Status:** Draft · **Date:** 2026-12-14 · **Owner:** Ant Stanley · **Scope:** Repo-wide
+**Status:** Draft · **Date:** 2026-12-20 · **Owner:** Ant Stanley · **Scope:** Repo-wide
 
 Rust contributions follow Tiger Style. These rules apply across the four workspace crates.
 [Architecture](architecture-principles.md) defines ownership. [Testing](08-testing.md) records actual coverage mechanisms.
@@ -55,7 +55,7 @@ Use optional values for genuine absence and distinguish absence from an unsucces
 
 Declare bounds in [limits.rs](../crates/kleya-core/src/limits.rs) with units in their names.
 Show where each bound takes effect. A constant alone does not constrain an SDK call.
-Bound waits and attempts, preserve cancellation and test just below, at and above each threshold.
+Bound waits and attempts, preserve cancellation and test immediately below, at and above each threshold.
 Document concrete values alongside the affected contract.
 
 ## Version control

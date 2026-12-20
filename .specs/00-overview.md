@@ -1,8 +1,8 @@
 # kleya — Design Overview
 
-**Status:** Draft · **Date:** 2026-12-14 · **Owner:** Ant Stanley · **Scope:** Repo-wide
+**Status:** Draft · **Date:** 2026-12-20 · **Owner:** Ant Stanley · **Scope:** Repo-wide
 
-`kleya` is a small Rust CLI that bootstraps AWS EC2 spot instances as Claude-Code-ready development boxes. Zero-config by default: `kleya launch` with no flags and no config file provisions an Amazon Linux 2023 ARM box, installs the agent toolchain (zsh, tmux, git, rust, node, jj, python, uv, Claude Code), and prints a `kleya connect` hint.
+`kleya` is a small Rust CLI that bootstraps AWS EC2 spot instances as Claude-Code-ready development boxes. After one-time provider setup, `kleya launch` requires no flags or operator config file. It provisions an Amazon Linux 2023 ARM box with a persistent Kleya service, installs the agent toolchain (zsh, tmux, git, rust, node, jj, python, uv, Claude Code) and prints a connect hint.
 
 This document is the entry point. Detail pages are linked from each section.
 
@@ -20,9 +20,9 @@ Operators who drive agentic coding sessions on disposable cloud boxes need a rep
 
 ## Goals
 
-1. Launch a working dev box with zero configuration — `kleya launch` resolves every option to a built-in default.
+1. Launch with built-in compute defaults. Automatic enrollment requires provider delivery setup. Explicit fingerprint enrollment skips that requirement.
 2. Reach a Claude-Code-ready remote (zsh, tmux, rust, node, jj, python, uv, Claude Code, server-side `xterm-ghostty` terminfo) via a single embedded user-data script.
-3. Idempotent default-resource lifecycle — security group, keypair, launch template are created on first run and reused on subsequent runs.
+3. Create and reuse an egress-only service security group. Only SSH launches reconcile keys and templates and use the SSH group.
 4. Provider port (`CloudCompute`) in `kleya-core`; the EC2 implementation lives in `kleya-aws`. Adding a non-AWS backend is a new crate.
 5. Bound instance polling, TCP probes and bootstrap payload sizes.
 6. Parse four file formats into typed configuration and apply command overrides in dispatch.
@@ -36,7 +36,7 @@ Operators who drive agentic coding sessions on disposable cloud boxes need a rep
 - Spot interruption recovery / re-launch.
 - Non-AWS provider implementations.
 - Cost reporting.
-- WireGuard and mesh networking. Kleya relies on an SSH-reachable endpoint.
+- WireGuard and general mesh routing remain outside scope. SSH reachability is required only for the legacy route.
 - Region or partition discovery. Region validation checks syntax only.
 - Automatic migration or cleanup of existing launch templates. Selecting `default` leaves differently named templates alone.
 
@@ -64,13 +64,14 @@ Operators who drive agentic coding sessions on disposable cloud boxes need a rep
                                        │     kleya-bootstrap-assets     │
                                        │  setup_devbox.sh.j2            │
                                        │  ghostty.terminfo, session.py  │
+                                       │  service.sh, install_service.sh│
                                        └────────────────────────────────┘
 ```
 
 - **`kleya-cli`** parses argv, loads config, builds adapter instances, and dispatches subcommand orchestration.
 - **`kleya-core`** holds all domain types, ports, and orchestration. It reads an optional bootstrap override and keeps AWS SDK types outside core.
 - **`kleya-aws`** implements `CloudCompute` against the AWS SDK. SDK failures wrap into `kleya_core::Error::Adapter`.
-- **`kleya-bootstrap-assets`** embeds the user-data template and the Ghostty and optional session helper sources via `include_str!`.
+- **`kleya-bootstrap-assets`** embeds the user-data template, Ghostty terminfo, optional session helper, and service bootstrap helpers (`service.sh`, `install_service.sh`) via `include_str!`.
 
 ---
 
@@ -90,6 +91,7 @@ Operators who drive agentic coding sessions on disposable cloud boxes need a rep
 | [architecture-principles.md](architecture-principles.md) | Crate layout, hexagonal layering, dependency graph, runtime/process model |
 | [development-guidelines.md](development-guidelines.md) | Tiger-style rules, named limits, hooks, CI, release |
 | [11-credentials-and-sso.md](11-credentials-and-sso.md) | AWS credentials chain, profile / region resolution, SSO + `aws login` console-credentials via cached tokens, why kleya never owns login |
+| [12-remote-service.md](12-remote-service.md) | Enrollment, machine settings, job execution and terminal sessions |
 | [canonical-types.schema.json](canonical-types.schema.json) | JSON Schema for every domain entity referenced above |
 
 ---

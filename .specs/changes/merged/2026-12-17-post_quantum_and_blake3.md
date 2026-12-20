@@ -1,6 +1,6 @@
 # Change: Replace internal SHA-256 and bare Ed25519 trust anchors with BLAKE3 and post-quantum hybrids
 
-**Status:** Implemented · **Date:** 2026-12-17 · **Owner:** Ant Stanley · **Target:** Repo-wide
+**Status:** Merged · **Merged:** 2026-12-20 · **Date:** 2026-12-17 · **Owner:** Ant Stanley · **Target:** Repo-wide
 
 Replace internal SHA-256 digests and HMAC-SHA-256 proofs in the remote protocol with BLAKE3, remove the direct `ring` dependency in favor of `aws-lc-rs`, and enforce TLS 1.3 with post-quantum hybrid key exchange (`X25519MLKEM768`) on HTTPS release downloads. Upgrade detached session store issuer attestations to `kleya-session-v2` composite `mldsa65-ed25519`, and protect every remote service enrollment and reconnect with an ephemeral `ML-KEM-768` encapsulation, durable `ML-DSA-65` service signatures and a two-tier `BLAKE3` / `BLAKE3-XOF` key schedule.
 
@@ -18,11 +18,11 @@ Three cryptographic surfaces in Kleya relied on internal SHA-256 digests, classi
 
 | Page | Change |
 |---|---|
-| [CLI](../02-cli-surface.md) | Subcommands (`kleya service fingerprint` and `kleya remote enroll` from [2026-12-14_remote_service.md](2026-12-14_remote_service.md); `kleya update` from [2026-12-16_self_update.md](2026-12-16_self_update.md)) |
-| [Testing](../08-testing.md) | Regression coverage |
-| [Credentials and SSO](../11-credentials-and-sso.md) | Session provider contract (detached issuer signature format) |
-| `.specs/12-remote-service.md` (from the [remote service change](2026-12-14_remote_service.md)) | Enrollment, Job execution |
-| [Schema](../canonical-types.schema.json) | `$defs.RemoteBinding` (from the [remote service change](2026-12-14_remote_service.md)) |
+| [CLI](../../02-cli-surface.md) | Subcommands (`kleya service fingerprint` and `kleya remote enroll` from [2026-12-14_remote_service.md](2026-12-14_remote_service.md); `kleya update` from [2026-12-16_self_update.md](2026-12-16_self_update.md)) |
+| [Testing](../../08-testing.md) | Regression coverage |
+| [Credentials and SSO](../../11-credentials-and-sso.md) | Session provider contract (detached issuer signature format) |
+| [12-remote-service.md](../../12-remote-service.md) (from the [remote service change](2026-12-14_remote_service.md)) | Enrollment, Job execution |
+| [Schema](../../canonical-types.schema.json) | `$defs.RemoteBinding` (from the [remote service change](2026-12-14_remote_service.md)) |
 
 ## Proposed changes
 
@@ -43,9 +43,9 @@ In the service subcommand synopsis and prose introduced by [2026-12-14_remote_se
 
 Replace only the dedicated-item signature paragraph (`Dedicated items use the detached issuer signature format...`), keeping all preceding built-in source rules and following `SessionPacket` and helper paragraphs unchanged:
 
-> Dedicated store items in `macos-keychain`, `windows-credential-manager`, `op` and `az` use the [detached issuer signature format](../../README.md#dedicated-session-items) and verify a composite `mldsa65-ed25519` attestation before issuing a `SessionGrant`. `~/.config/kleya/session/<preset>.pub` holds the base64-encoded 1,984-byte raw public key (`1,952`-byte FIPS 204 `ML-DSA-65` public key concatenated with `32`-byte `Ed25519` public key), and `<preset>.sig` holds the base64-encoded 3,373-byte raw signature (`3,309`-byte `ML-DSA-65` signature concatenated with `64`-byte `Ed25519` signature) over the compact UTF-8 JSON tuple `["kleya-session-v2", preset, provider, selector, grant]`. Both signature halves must verify; any other key or signature length, or a `kleya-session-v1` attestation, fails with `ConfigInvalid`.
+> Dedicated store items in `macos-keychain`, `windows-credential-manager`, `op` and `az` use the [detached issuer signature format](../../../README.md#dedicated-session-items) and verify a composite `mldsa65-ed25519` attestation before issuing a `SessionGrant`. `~/.config/kleya/session/<preset>.pub` holds the base64-encoded 1,984-byte raw public key (`1,952`-byte FIPS 204 `ML-DSA-65` public key concatenated with `32`-byte `Ed25519` public key), and `<preset>.sig` holds the base64-encoded 3,373-byte raw signature (`3,309`-byte `ML-DSA-65` signature concatenated with `64`-byte `Ed25519` signature) over the compact UTF-8 JSON tuple `["kleya-session-v2", preset, provider, selector, grant]`. Both signature halves must verify; any other key or signature length, or a `kleya-session-v1` attestation, fails with `ConfigInvalid`.
 >
-> The [Windows bridge](../../tools/windows-session/README.md) verifies the intended SID, and the CLI continues to verify the pre-signed helper script (`kleya-session.ps1` and `kleya-session.sig`) as a 64-byte `Ed25519` signature against the embedded 32-byte `bridge.pub` key through `aws-lc-rs`.
+> The [Windows bridge](../../../tools/windows-session/README.md) verifies the intended SID, and the CLI continues to verify the pre-signed helper script (`kleya-session.ps1` and `kleya-session.sig`) as a 64-byte `Ed25519` signature against the embedded 32-byte `bridge.pub` key through `aws-lc-rs`.
 
 ### `.specs/12-remote-service.md` → Enrollment (Modify)
 

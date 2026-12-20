@@ -1,6 +1,6 @@
 # 07 — Error Model
 
-**Status:** Draft · **Date:** 2026-12-14 · **Owner:** Ant Stanley · **Scope:** Repo-wide
+**Status:** Draft · **Date:** 2026-12-20 · **Owner:** Ant Stanley · **Scope:** Repo-wide
 
 The [core error enum](../crates/kleya-core/src/error.rs) carries typed causes through the services.
 [Main](../crates/kleya-cli/src/main.rs) records the display string and converts the error into a process status.
@@ -42,6 +42,14 @@ Malformed or conflicting forwarding plans return ConfigInvalid (2). Missing tran
 Clap handles invalid syntax before dispatch and can also return 2.
 After a successful Unix exec the SSH process owns the eventual exit code.
 Cancellation leaves resources in place. A wait error does not establish that launch failed to create a box.
+
+Preserve provisioning and legacy SSH codes. Map invalid options or input documents, unknown or conflicting transport evidence, missing required TTY or absent terminal selection to `ConfigInvalid` (2), unmanaged service targets to `UnmanagedInstance` (9), failed bootstrap or readiness timeout to `CloudInitFailed` (8), cancellation to `Cancelled` (130) and provider errors to `Adapter` (70). Missing trust, pairing rejection, busy controller, transport, staging, adapter execution and spawn failures use `Io` (74). An explicit rejection takes precedence over timeout. Expiry of the overall readiness wait uses 8, while standalone enrollment or revocation timeout, unknown operation outcome and terminal adapter timeout use 74.
+
+For copy, a missing, unreadable or non-regular source, a missing or unwritable destination directory, a partial file held by another copy, a failed verification, a lost connection and a box or local daemon that predates file copy use `Io` (74). An existing destination without `--force` and a malformed pair of paths use `ConfigInvalid` (2).
+
+`kleya update` without `--yes` and without a terminal is `ConfigInvalid` (2). Declining or cancelling `kleya update` (or cancelling a service launch before `ServiceLaunch` submission) is `UserAborted` (10). Every failed download, verification, replacement or push is `Io` (74).
+
+Apply and launch job failures use `Io` (74) with step and child status when available. Foreground exec, harness and service shells (including launch attachment) pass through child exit status or 128 plus signal number. Omit argv, environment, files and pairing material from diagnostics.
 
 ## Adapter boundary
 
