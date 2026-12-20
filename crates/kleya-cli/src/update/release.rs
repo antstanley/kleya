@@ -189,11 +189,20 @@ impl Source {
                 reason: format!("{ENDPOINT} must be an https:// URL"),
             });
         }
+        assert_ne!(api, "");
         // Both of rustls's providers are compiled in, so one must be named.
-        // A second call finds the first one's choice in place.
+        // Require the active provider to prioritize X25519MLKEM768 over TLS 1.3.
         let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+        let first_kx = rustls::crypto::CryptoProvider::get_default()
+            .and_then(|p| p.kx_groups.first())
+            .map(|g| g.name());
+        if first_kx != Some(rustls::NamedGroup::X25519MLKEM768) {
+            return Err(failed("post-quantum TLS key exchange unavailable"));
+        }
+        debug_assert_eq!(first_kx, Some(rustls::NamedGroup::X25519MLKEM768));
         let client = reqwest::Client::builder()
             .https_only(secure)
+            .min_tls_version(reqwest::tls::Version::TLS_1_3)
             .redirect(redirects(secure))
             .user_agent(concat!("kleya/", env!("CARGO_PKG_VERSION")))
             .connect_timeout(Duration::from_secs(20))

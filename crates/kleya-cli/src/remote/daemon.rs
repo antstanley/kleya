@@ -125,7 +125,9 @@ pub async fn run(fingerprint: bool, cancel: CancellationToken) -> Result<()> {
     .map_err(|_| invalid("invalid service configuration"))?;
     let path = state.join("binding.json");
     let existing = Binding::load(&path)?;
-    let create_pqc = existing.as_ref().is_none_or(|b| b.service_pqc.is_none());
+    let create_pqc = existing
+        .as_ref()
+        .is_none_or(|b| b.state == State::Paired && b.service_pqc.is_none());
     let key = trust::identity(state, existing.is_none())?;
     let pqc = trust::pqc_identity(state, create_pqc)?;
     let identity = WorkloadIdentity::load().await?;

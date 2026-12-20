@@ -71,50 +71,54 @@ fn hybrid_signature(key: &[u8], message: &[u8], sig: &[u8]) -> Result<()> {
         .map_err(|_| denied())
 }
 
+fn op(preset: &str, selector: &str) -> Result<Vec<u8>> {
+    #[derive(serde::Deserialize)]
+    struct Field {
+        label: String,
+        value: String,
+    }
+
+    let [account, vault, item] = selector.split('/').collect::<Vec<_>>()[..] else {
+        return Err(denied());
+    };
+    let expected_label = format!("kleya-{preset}");
+    let mut cmd = tool::local(
+        "op",
+        &[
+            "item",
+            "get",
+            item,
+            "--account",
+            account,
+            "--vault",
+            vault,
+            "--fields",
+            &format!("label={expected_label}"),
+            "--reveal",
+            "--format",
+            "json",
+        ],
+    );
+    cmd.env("OP_BIOMETRIC_UNLOCK_ENABLED", "false");
+    for session in ["OP_SESSION".to_owned(), format!("OP_SESSION_{account}")] {
+        if let Some(value) = std::env::var_os(&session) {
+            cmd.env(session, value);
+        }
+    }
+    let field: Field = parse(&tool::capture(cmd, &[])?)?;
+    if field.label != expected_label {
+        return Err(denied());
+    }
+    Ok(field.value.into_bytes())
+}
+
 pub(super) fn issue(provider: P, selector: &str, preset: &str, identity: &str) -> Result<Grant> {
+    assert_ne!(preset, "");
     let root = home()?.join(".config/kleya/session");
     let data = match provider {
         P::MacosKeychain => macos(preset, selector)?,
         P::WindowsCredentialManager => windows(&root, preset, selector)?,
-        P::Op => {
-            #[derive(serde::Deserialize)]
-            struct Field {
-                label: String,
-                value: String,
-            }
-
-            let [account, vault, item] = selector.split('/').collect::<Vec<_>>()[..] else {
-                return Err(denied());
-            };
-            let mut cmd = tool::local(
-                "op",
-                &[
-                    "item",
-                    "get",
-                    item,
-                    "--account",
-                    account,
-                    "--vault",
-                    vault,
-                    "--fields",
-                    &format!("label=kleya-{preset}"),
-                    "--reveal",
-                    "--format",
-                    "json",
-                ],
-            );
-            cmd.env("OP_BIOMETRIC_UNLOCK_ENABLED", "false");
-            for session in ["OP_SESSION".to_owned(), format!("OP_SESSION_{account}")] {
-                if let Some(value) = std::env::var_os(&session) {
-                    cmd.env(session, value);
-                }
-            }
-            let field: Field = parse(&tool::capture(cmd, &[])?)?;
-            if field.label != format!("kleya-{preset}") {
-                return Err(denied());
-            }
-            field.value.into_bytes()
-        }
+        P::Op => op(preset, selector)?,
         P::Az => azure(selector)?,
         _ => return Err(denied()),
     };
@@ -145,6 +149,7 @@ pub(super) fn issue(provider: P, selector: &str, preset: &str, identity: &str) -
         &message,
         &read(&root.join(format!("{preset}.sig")))?,
     )?;
+    debug_assert!(grant.verified);
     Ok(grant)
 }
 
@@ -417,6 +422,33 @@ mod tests {
             STANDARD.encode(ed.sign(msg).as_ref()).as_bytes()
         )
         .is_err());
+
+        // Corrupting either public key half independently fails verification.
+        let mut bad_pq_pub = pub_raw.clone();
+        bad_pq_pub[0] ^= 1;
+        assert!(hybrid_signature(
+            STANDARD.encode(&bad_pq_pub).as_bytes(),
+            msg,
+            sig_b64.as_bytes()
+        )
+        .is_err());
+        let mut bad_ed_pub = pub_raw.clone();
+        bad_ed_pub[ML_DSA_65_PUB_BYTES] ^= 1;
+        assert!(hybrid_signature(
+            STANDARD.encode(&bad_ed_pub).as_bytes(),
+            msg,
+            sig_b64.as_bytes()
+        )
+        .is_err());
+
+        // A signature over a `kleya-session-v1` tuple is rejected when checked as v2.
+        let v1_msg = b"[\"kleya-session-v1\",\"agent\",\"op\",\"id\",{}]";
+        let mut v1_sig = vec![0u8; ML_DSA_65_SIG_BYTES];
+        assert_eq!(pq.sign(v1_msg, &mut v1_sig).unwrap(), ML_DSA_65_SIG_BYTES);
+        v1_sig.extend_from_slice(ed.sign(v1_msg).as_ref());
+        assert!(
+            hybrid_signature(pub_b64.as_bytes(), msg, STANDARD.encode(&v1_sig).as_bytes()).is_err()
+        );
     }
 }
 

@@ -428,7 +428,11 @@ async fn acquire_as(
     };
     match cached {
         FRESH => a.verify(peer, &mut ch).await?,
-        CACHED if a.record.state == State::Paired && a.record.service == Some(peer) => (),
+        CACHED
+            if a.record.state == State::Paired
+                && a.record.service == Some(peer)
+                && a.record.service_pqc.is_some()
+                && a.record.pairing_key.is_some() => {}
         _ => return Err(protocol()),
     }
     Ok(Lease { ch, boot })
@@ -651,6 +655,8 @@ async fn enroll(root: &Path, s: &mut UnixStream, session: &mut Session) -> Resul
         .ok_or_else(protocol)?;
     if session.target.state != State::Paired
         || session.target.service != Some(session.conn.remote_id())
+        || session.target.service_pqc.is_none()
+        || session.target.pairing_key.is_none()
     {
         return Err(protocol());
     }

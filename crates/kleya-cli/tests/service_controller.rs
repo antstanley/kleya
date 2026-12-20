@@ -619,3 +619,68 @@ async fn legacy_paired_binding_upgrades_to_pqc_once_and_refuses_downgrade() -> R
     assert!(box_res.is_err());
     Ok(())
 }
+
+#[tokio::test]
+async fn malformed_proof_key_and_ciphertext_lengths_reject_without_panic() -> Result<()> {
+    use base64::{engine::general_purpose::STANDARD, Engine as _};
+    let f = Fixture::new().await?;
+    for (kem_ct, pqc_pub, pqc_sig) in [
+        // Short ML-DSA-65 public key alongside valid-length ML-KEM-768 ciphertext
+        (
+            STANDARD.encode([0u8; 1088]),
+            STANDARD.encode([0u8; 32]),
+            STANDARD.encode([0u8; 3309]),
+        ),
+        // Short ML-DSA-65 signature alongside valid-length ML-DSA-65 public key
+        (
+            STANDARD.encode([0u8; 1088]),
+            STANDARD.encode([0u8; 1952]),
+            STANDARD.encode([0u8; 64]),
+        ),
+        // Short ML-KEM-768 ciphertext
+        (
+            STANDARD.encode([0u8; 32]),
+            STANDARD.encode([0u8; 1952]),
+            STANDARD.encode([0u8; 3309]),
+        ),
+    ] {
+        let mut record = f.binding.clone();
+        let mut admission = Admission {
+            record: &mut record,
+            path: &f.path,
+            fingerprint: None,
+            provider: None,
+        };
+        let (peer, server) = tokio::try_join!(f.connect(), async {
+            f.controller
+                .accept()
+                .await
+                .ok_or_else(protocol)?
+                .await
+                .map_err(channel_error)
+        })?;
+        let rogue = async {
+            let mut ch = Control::open(&peer).await?;
+            pairing::greet(&mut ch, &f.binding, &"0".repeat(64), revision::LOCAL).await?;
+            let _ = revision::receive(&mut ch.rx).await?;
+            let Frame::Challenge { .. } = ch.receive().await? else {
+                return Err(protocol());
+            };
+            ch.send(&Frame::Proof {
+                kem_ct,
+                pqc_pub,
+                pqc_sig,
+                mode: kleya_cli::remote::wire::ProofMode::Paired,
+                tag: [0u8; 32],
+            })
+            .await
+        };
+        let (ctrl_res, _) = timeout(Duration::from_secs(10), async {
+            tokio::join!(admission.accept(&server), rogue)
+        })
+        .await
+        .map_err(channel_error)?;
+        assert!(ctrl_res.is_err());
+    }
+    Ok(())
+}

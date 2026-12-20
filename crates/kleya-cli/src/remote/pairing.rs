@@ -52,8 +52,10 @@ fn generate_kem() -> Result<(DecapsulationKey, Vec<u8>)> {
     let raw = ek
         .key_bytes()
         .map_err(|_| failure("post-quantum key encapsulation failed"))?;
-    assert_eq!(raw.as_ref().len(), trust::ML_KEM_768_EK_BYTES);
-    Ok((dk, raw.as_ref().to_vec()))
+    let bytes = raw.as_ref().to_vec();
+    assert_eq!(bytes.len(), trust::ML_KEM_768_EK_BYTES);
+    debug_assert!(bytes.iter().any(|&b| b != 0));
+    Ok((dk, bytes))
 }
 
 fn encapsulate_kem(kem_pub: &str) -> Result<Encapsulated> {
@@ -67,6 +69,7 @@ fn encapsulate_kem(kem_pub: &str) -> Result<Encapsulated> {
         .map_err(|_| failure("post-quantum key encapsulation failed"))?;
     let ss_bytes: [u8; 32] = ss.as_ref().try_into().map_err(|_| rejected())?;
     assert_eq!(ct.as_ref().len(), trust::ML_KEM_768_CT_BYTES);
+    assert_eq!(ss_bytes.len(), trust::ML_KEM_768_SS_BYTES);
     Ok(Encapsulated {
         ek_raw,
         ct_raw: ct.as_ref().to_vec(),
@@ -83,6 +86,7 @@ fn decapsulate_kem(dk: &DecapsulationKey, kem_ct: &str) -> Result<(Vec<u8>, Zero
         .decapsulate(Ciphertext::from(ct_raw.as_slice()))
         .map_err(|_| rejected())?;
     let ss_bytes: [u8; 32] = ss.as_ref().try_into().map_err(|_| rejected())?;
+    assert_eq!(ct_raw.len(), trust::ML_KEM_768_CT_BYTES);
     assert_eq!(ss_bytes.len(), trust::ML_KEM_768_SS_BYTES);
     Ok((ct_raw, Zeroizing::new(ss_bytes)))
 }
@@ -162,6 +166,10 @@ fn derive_controller_keys(
     b: &Binding,
     ctx: &ControllerProofCtx<'_>,
 ) -> Result<(HandshakeKeys, bool)> {
+    debug_assert_eq!(ctx.pqc_pub.len(), trust::ML_DSA_65_PUB_BYTES);
+    debug_assert_eq!(ctx.data.len(), trust::TRANSCRIPT_BYTES);
+    let derive =
+        |context, secret| trust::derive_handshake_keys(context, secret, ctx.kem_ss, ctx.data);
     let existing_pk = b.pairing_key_bytes()?;
     match (b.state, existing_pk.as_ref(), ctx.mode) {
         (State::Pending, None, ProofMode::Pending) => {
@@ -173,21 +181,11 @@ fn derive_controller_keys(
                     {
                         return Err(rejected());
                     }
-                    trust::derive_handshake_keys(
-                        trust::ENROLL_MANUAL_CONTEXT,
-                        None,
-                        ctx.kem_ss,
-                        ctx.data,
-                    )
+                    derive(trust::ENROLL_MANUAL_CONTEXT, None)
                 }
                 Enrollment::Secret => {
                     let secret = ctx.kms_secret.ok_or_else(rejected)?;
-                    trust::derive_handshake_keys(
-                        trust::ENROLL_SECRET_CONTEXT,
-                        Some(secret),
-                        ctx.kem_ss,
-                        ctx.data,
-                    )
+                    derive(trust::ENROLL_SECRET_CONTEXT, Some(secret))
                 }
             };
             Ok((keys, true))
@@ -196,34 +194,16 @@ fn derive_controller_keys(
             if b.service_pqc.as_deref() != Some(ctx.pqc_hash) {
                 return Err(rejected());
             }
-            let keys = trust::derive_handshake_keys(
-                trust::SESSION_REKEY_CONTEXT,
-                Some(pk),
-                ctx.kem_ss,
-                ctx.data,
-            );
-            Ok((keys, false))
+            Ok((derive(trust::SESSION_REKEY_CONTEXT, Some(pk)), false))
         }
         (State::Paired, Some(_), ProofMode::Pending) => {
             if b.service_pqc.as_deref() != Some(ctx.pqc_hash) {
                 return Err(rejected());
             }
-            let keys = trust::derive_handshake_keys(
-                trust::ENROLL_MANUAL_CONTEXT,
-                None,
-                ctx.kem_ss,
-                ctx.data,
-            );
-            Ok((keys, true))
+            Ok((derive(trust::ENROLL_MANUAL_CONTEXT, None), true))
         }
         (State::Paired, None, ProofMode::Upgrade) if b.service_pqc.is_none() => {
-            let keys = trust::derive_handshake_keys(
-                trust::ENROLL_MANUAL_CONTEXT,
-                None,
-                ctx.kem_ss,
-                ctx.data,
-            );
-            Ok((keys, true))
+            Ok((derive(trust::ENROLL_MANUAL_CONTEXT, None), true))
         }
         _ => Err(rejected()),
     }
@@ -342,9 +322,15 @@ impl Admission<'_> {
         kms_secret: Option<&[u8; 32]>,
         proof: &ReceivedProof,
     ) -> Result<[u8; 32]> {
+        debug_assert_eq!(ek_raw.len(), trust::ML_KEM_768_EK_BYTES);
         let (ct_raw, kem_ss) = decapsulate_kem(dk, &proof.kem_ct)?;
         let pqc_pub = STANDARD.decode(&proof.pqc_pub).map_err(|_| protocol())?;
         let pqc_sig = STANDARD.decode(&proof.pqc_sig).map_err(|_| protocol())?;
+        if pqc_pub.len() != trust::ML_DSA_65_PUB_BYTES
+            || pqc_sig.len() != trust::ML_DSA_65_SIG_BYTES
+        {
+            return Err(rejected());
+        }
         let nonce = trust::nonce_bytes(&self.record.nonce)?;
         let data = trust::transcript(&TranscriptInput {
             nonce: &nonce,
@@ -375,6 +361,7 @@ impl Admission<'_> {
             self.record
                 .commit_pqc(self.path, peer, &pqc_hash, &keys.pairing)?;
         }
+        debug_assert_eq!(self.record.state, State::Paired);
         Ok(trust::proof_tag(&keys.controller_ack, &data))
     }
 }
@@ -540,6 +527,8 @@ async fn derive_service_keys(
     data: &[u8],
 ) -> Result<(HandshakeKeys, ProofMode)> {
     let pqc_pub = req.pqc.public_key().as_ref();
+    debug_assert_eq!(pqc_pub.len(), trust::ML_DSA_65_PUB_BYTES);
+    debug_assert_eq!(data.len(), trust::TRANSCRIPT_BYTES);
     let existing_pk = b.pairing_key_bytes()?;
     match (b.state, existing_pk.as_ref(), req.envelope) {
         (State::Pending, None, Some(env)) => {
@@ -605,6 +594,8 @@ async fn prepare_service_proof(
     });
     let (keys, mode) = derive_service_keys(channel, b, provider, req, &enc.shared, &data).await?;
     let sig = trust::pqc_sign(req.pqc, &data)?;
+    debug_assert_eq!(data.len(), trust::TRANSCRIPT_BYTES);
+    debug_assert_eq!(sig.len(), trust::ML_DSA_65_SIG_BYTES);
     channel
         .send(&Frame::Proof {
             kem_ct: STANDARD.encode(&enc.ct_raw),
@@ -656,6 +647,8 @@ async fn commit(
         let pqc_hash = trust::pqc_digest(pqc.public_key().as_ref());
         b.commit_pqc(path, local, &pqc_hash, &keys.pairing)?;
     }
+    debug_assert_eq!(b.state, State::Paired);
+    debug_assert!(b.service_pqc.is_some() && b.pairing_key.is_some());
     channel.send(&Frame::Paired).await?;
     Ok(Greeted::Session(channel))
 }

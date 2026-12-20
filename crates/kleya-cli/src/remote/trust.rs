@@ -25,6 +25,13 @@ pub const ML_DSA_65_SIG_BYTES: usize = 3309;
 pub const ML_KEM_768_EK_BYTES: usize = 1184;
 pub const ML_KEM_768_CT_BYTES: usize = 1088;
 pub const ML_KEM_768_SS_BYTES: usize = 32;
+pub const TRANSCRIPT_BYTES: usize =
+    8 * 4 + 14 + 32 * 4 + ML_KEM_768_EK_BYTES + ML_KEM_768_CT_BYTES + ML_DSA_65_PUB_BYTES;
+const _: () = assert!(ML_DSA_65_PUB_BYTES == 1952 && ML_DSA_65_SIG_BYTES == 3309);
+const _: () = assert!(
+    ML_KEM_768_EK_BYTES == 1184 && ML_KEM_768_CT_BYTES == 1088 && ML_KEM_768_SS_BYTES == 32
+);
+const _: () = assert!(TRANSCRIPT_BYTES == 4398);
 
 const FINGERPRINT_CONTEXT: &str = "kleya 2026-12-17 service fingerprint v2";
 pub const ENROLL_SECRET_CONTEXT: &str = "kleya 2026-12-17 enroll-secret xof v1";
@@ -93,16 +100,19 @@ pub fn identity(dir: &Path, create: bool) -> Result<SecretKey> {
 pub fn pqc_identity(dir: &Path, create: bool) -> Result<PqdsaKeyPair> {
     let path = dir.join("pqc_identity");
     if let Some(seed) = load_seed_32(&path, create)? {
-        return PqdsaKeyPair::from_seed(&ML_DSA_65_SIGNING, seed.as_slice())
-            .map_err(|_| failure("invalid post-quantum endpoint key"));
+        let key = PqdsaKeyPair::from_seed(&ML_DSA_65_SIGNING, seed.as_slice())
+            .map_err(|_| failure("invalid post-quantum endpoint key"))?;
+        debug_assert_eq!(key.public_key().as_ref().len(), ML_DSA_65_PUB_BYTES);
+        return Ok(key);
     }
     if !create {
         return Err(failure("missing post-quantum endpoint key"));
     }
     let seed = Zeroizing::new(random()?);
+    assert_eq!(seed.len(), 32);
     let key = PqdsaKeyPair::from_seed(&ML_DSA_65_SIGNING, seed.as_slice())
         .map_err(|_| failure("post-quantum key generation failed"))?;
-    debug_assert_eq!(key.public_key().as_ref().len(), ML_DSA_65_PUB_BYTES);
+    assert_eq!(key.public_key().as_ref().len(), ML_DSA_65_PUB_BYTES);
     atomic(&path, seed.as_slice())?;
     Ok(key)
 }
@@ -147,6 +157,18 @@ pub enum State {
     Revoked,
 }
 
+fn present<'de, T: Deserialize<'de>, D: serde::Deserializer<'de>>(
+    d: D,
+) -> std::result::Result<Option<T>, D::Error> {
+    T::deserialize(d).map(Some)
+}
+
+fn nullable<'de, T: Deserialize<'de>, D: serde::Deserializer<'de>>(
+    d: D,
+) -> std::result::Result<Option<T>, D::Error> {
+    Option::<T>::deserialize(d)
+}
+
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Binding {
@@ -156,14 +178,27 @@ pub struct Binding {
     pub instance: String,
     pub nonce: String,
     pub controller: EndpointId,
+    #[serde(deserialize_with = "nullable")]
     pub service: Option<EndpointId>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub service_pqc: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub pairing_key: Option<String>,
     pub enrollment: Enrollment,
     pub state: State,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub delivery_key: Option<String>,
 }
 
@@ -203,16 +238,19 @@ impl Binding {
         if [&self.provider, &self.account, &self.region, &self.instance]
             .iter()
             .any(|s| s.is_empty())
+            || self.delivery_key.as_ref().is_some_and(String::is_empty)
             || (self.state == State::Pending) != self.service.is_none()
             || self.service_pqc.is_some() != self.pairing_key.is_some()
             || (self.state == State::Pending && self.pairing_key.is_some())
             || (self.provider == "aws"
                 && self.state == State::Pending
                 && self.enrollment == Enrollment::Secret
-                && self.delivery_key.as_ref().is_none_or(String::is_empty))
+                && self.delivery_key.is_none())
         {
             return Err(failure("inconsistent enrollment record"));
         }
+        debug_assert!(self.state != State::Pending || self.service_pqc.is_none());
+        debug_assert_eq!(self.service_pqc.is_some(), self.pairing_key.is_some());
         Ok(())
     }
 
@@ -244,22 +282,6 @@ impl Binding {
         self.save(path)
     }
 
-    pub fn commit(&mut self, path: &Path, id: EndpointId) -> Result<()> {
-        if self.state == State::Paired && self.service == Some(id) {
-            return Ok(());
-        }
-        if self.state != State::Pending {
-            return Err(failure("endpoint identity mismatch or revoked"));
-        }
-        let mut new = self.clone();
-        new.service = Some(id);
-        new.state = State::Paired;
-        new.delivery_key = None;
-        new.save(path)?;
-        *self = new;
-        Ok(())
-    }
-
     /// Persist a verified post-quantum service identity and 32-byte symmetric pairing key.
     pub fn commit_pqc(
         &mut self,
@@ -279,6 +301,7 @@ impl Binding {
             return Err(failure("endpoint identity mismatch or revoked"));
         }
         let encoded_key = hex::encode(pairing_key);
+        assert_eq!(encoded_key.len(), 64);
         if self.state == State::Paired
             && self.service == Some(id)
             && self.service_pqc.as_deref() == Some(service_pqc)
@@ -294,6 +317,7 @@ impl Binding {
         new.delivery_key = None;
         new.save(path)?;
         assert_eq!(new.state, State::Paired);
+        assert!(new.service_pqc.is_some() && new.pairing_key.is_some());
         *self = new;
         Ok(())
     }
@@ -333,11 +357,12 @@ pub fn transcript(input: &TranscriptInput<'_>) -> Vec<u8> {
         input.kem_ct,
         input.service_pqc_pub,
     ];
-    let mut bytes = Vec::with_capacity(4352);
+    let mut bytes = Vec::with_capacity(TRANSCRIPT_BYTES);
     for field in fields {
         bytes.extend_from_slice(&u32::try_from(field.len()).unwrap_or(u32::MAX).to_be_bytes());
         bytes.extend_from_slice(field);
     }
+    debug_assert_eq!(bytes.len(), TRANSCRIPT_BYTES);
     bytes
 }
 
@@ -439,9 +464,12 @@ mod tests {
             kem_ct: &ct,
             service_pqc_pub: pqc.public_key().as_ref(),
         });
+        assert_eq!(data.len(), TRANSCRIPT_BYTES);
         let sig = pqc_sign(&pqc, &data)?;
         pqc_verify(pqc.public_key().as_ref(), &data, &sig)?;
         let keys = derive_handshake_keys(ENROLL_SECRET_CONTEXT, Some(&[2; 32]), &[3; 32], &data);
+        let unkeyed = derive_handshake_keys(ENROLL_SECRET_CONTEXT, None, &[3; 32], &data);
+        assert_ne!(*keys.pairing, *unkeyed.pairing);
         let tag = proof_tag(&keys.service_proof, &data);
         verify_tag(&keys.service_proof, &data, &tag)?;
         assert!(verify_tag(&keys.controller_ack, &data, &tag).is_err());
@@ -524,6 +552,70 @@ mod tests {
         b.revoke(&path)?;
         assert!(Binding::load(&path)?
             .is_some_and(|mut b| b.commit_pqc(&path, peer, &digest, &pk).is_err()));
+        Ok(())
+    }
+
+    #[test]
+    fn remote_binding_validation_matches_json_schema_constraints() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let path = tmp.path().join("binding.json");
+        let c = SecretKey::generate().public();
+        let s = SecretKey::generate().public();
+        let hex64 = "a".repeat(64);
+        for bad in [
+            // Missing required `service` property on pending record
+            serde_json::json!({
+                "provider":"aws","account":"1","region":"r","instance":"i",
+                "nonce":hex64,"controller":c,"enrollment":"fingerprint","state":"pending"
+            }),
+            // Explicit null on optional `service_pqc`, `pairing_key`, `delivery_key`
+            serde_json::json!({
+                "provider":"aws","account":"1","region":"r","instance":"i",
+                "nonce":hex64,"controller":c,"service":s,"service_pqc":null,"pairing_key":null,
+                "enrollment":"fingerprint","state":"paired"
+            }),
+            serde_json::json!({
+                "provider":"aws","account":"1","region":"r","instance":"i",
+                "nonce":hex64,"controller":c,"service":null,"delivery_key":null,
+                "enrollment":"fingerprint","state":"pending"
+            }),
+            // Empty `delivery_key` even when paired or non-aws (`minLength: 1`)
+            serde_json::json!({
+                "provider":"test","account":"1","region":"r","instance":"i",
+                "nonce":hex64,"controller":c,"service":s,"delivery_key":"",
+                "enrollment":"fingerprint","state":"paired"
+            }),
+            // DependentRequired: `service_pqc` without `pairing_key`
+            serde_json::json!({
+                "provider":"aws","account":"1","region":"r","instance":"i",
+                "nonce":hex64,"controller":c,"service":s,"service_pqc":hex64,
+                "enrollment":"fingerprint","state":"paired"
+            }),
+            // PQC pins forbidden while `state == "pending"`
+            serde_json::json!({
+                "provider":"aws","account":"1","region":"r","instance":"i",
+                "nonce":hex64,"controller":c,"service":null,"service_pqc":hex64,"pairing_key":hex64,
+                "enrollment":"fingerprint","state":"pending"
+            }),
+            // Uppercase hex rejected (`^[0-9a-f]{64}$`)
+            serde_json::json!({
+                "provider":"aws","account":"1","region":"r","instance":"i",
+                "nonce":hex64,"controller":c,"service":s,
+                "service_pqc":"A".repeat(64),"pairing_key":hex64,
+                "enrollment":"fingerprint","state":"paired"
+            }),
+        ] {
+            std::fs::write(&path, serde_json::to_vec(&bad).unwrap())?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))?;
+            }
+            assert!(
+                Binding::load(&path).is_err(),
+                "accepted invalid record: {bad}"
+            );
+        }
         Ok(())
     }
 }
