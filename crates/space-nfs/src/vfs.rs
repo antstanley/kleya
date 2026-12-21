@@ -9,7 +9,10 @@ use async_trait::async_trait;
 use base64::{engine::general_purpose::STANDARD as B64, Engine as _};
 use space_core::{
     crypto::format_allowed_signers,
-    limits::{COLD_READ_JUKEBOX_SECONDS, COLD_READ_TIMEOUT_SECONDS},
+    limits::{
+        COLD_READ_JUKEBOX_SECONDS, COLD_READ_TIMEOUT_SECONDS, PREFETCH_MAX_BYTES,
+        PREFETCH_MAX_FILES,
+    },
     merkle::chunks_for_range,
     model::{Blake3Digest, ChunkRef, CommitSigningCert, InodePayload, SpaceName, WorkspaceName},
     slices::{route_path, SliceRoute, SpaceIgnore},
@@ -69,6 +72,21 @@ enum WriteKind {
     CreateOrMutate,
     ExclusiveOrRename,
     ModifyInPlace,
+}
+
+fn validate_entry_name(name: &str) -> std::result::Result<(), NfsStat3> {
+    if name.len() > 255 {
+        return Err(NfsStat3::NameTooLong);
+    }
+    if name.is_empty()
+        || name == "."
+        || name == ".."
+        || name.contains('/')
+        || name.contains('\0')
+    {
+        return Err(NfsStat3::Inval);
+    }
+    Ok(())
 }
 
 /// Directory listing entry returned by [`SpaceVfs::readdir`].
@@ -137,6 +155,8 @@ pub struct SpaceVfs {
     online: AtomicBool,
     allowed_signers: RwLock<(Vec<u8>, u64)>,
     parent_map: RwLock<BTreeMap<u64, (u64, String)>>,
+    extra_links: RwLock<BTreeMap<u64, Vec<(u64, String)>>>,
+    prefetched_dirs: Mutex<BTreeSet<u64>>,
     cold_read_started: Mutex<BTreeMap<Blake3Digest, Instant>>,
     cold_policy: ColdReadPolicy,
     mount_root: RwLock<Option<String>>,
@@ -163,6 +183,8 @@ impl SpaceVfs {
             online: AtomicBool::new(true),
             allowed_signers: RwLock::new((Vec::new(), now_ns)),
             parent_map: RwLock::new(BTreeMap::new()),
+            extra_links: RwLock::new(BTreeMap::new()),
+            prefetched_dirs: Mutex::new(BTreeSet::new()),
             cold_read_started: Mutex::new(BTreeMap::new()),
             cold_policy,
             mount_root: RwLock::new(None),
@@ -399,11 +421,16 @@ impl SpaceVfs {
     fn rebuild_parent_map(&self) -> Result<()> {
         let mut stack = vec![ROOT_INO];
         let mut map = BTreeMap::new();
+        let mut extras: BTreeMap<u64, Vec<(u64, String)>> = BTreeMap::new();
         while let Some(dir_ino) = stack.pop() {
             let entries = self.store.get_dirents(dir_ino)?;
             for (name, child_ino) in entries {
                 if let Some(child) = self.store.get_inode(child_ino)? {
-                    map.entry(child_ino).or_insert((dir_ino, name));
+                    if let std::collections::btree_map::Entry::Vacant(e) = map.entry(child_ino) {
+                        e.insert((dir_ino, name));
+                    } else {
+                        extras.entry(child_ino).or_default().push((dir_ino, name));
+                    }
                     if child.ftype == FType3::Dir {
                         stack.push(child_ino);
                     }
@@ -413,7 +440,65 @@ impl SpaceVfs {
         if let Ok(mut pm) = self.parent_map.write() {
             *pm = map;
         }
+        if let Ok(mut ex) = self.extra_links.write() {
+            *ex = extras;
+        }
         Ok(())
+    }
+
+    fn unlink_parent_ref(&self, ino: u64, dir_ino: u64, name: &str, final_unlink: bool) {
+        if final_unlink {
+            if let Ok(mut pm) = self.parent_map.write() {
+                pm.remove(&ino);
+            }
+            if let Ok(mut ex) = self.extra_links.write() {
+                ex.remove(&ino);
+            }
+            return;
+        }
+        if let (Ok(mut pm), Ok(mut ex)) = (self.parent_map.write(), self.extra_links.write()) {
+            if pm
+                .get(&ino)
+                .is_some_and(|(p, n)| *p == dir_ino && n == name)
+            {
+                if let Some(links) = ex.get_mut(&ino) {
+                    if let Some(replacement) = links.pop() {
+                        pm.insert(ino, replacement);
+                    }
+                    if links.is_empty() {
+                        ex.remove(&ino);
+                    }
+                }
+            } else if let Some(links) = ex.get_mut(&ino) {
+                links.retain(|(p, n)| !(*p == dir_ino && n == name));
+                if links.is_empty() {
+                    ex.remove(&ino);
+                }
+            }
+        }
+    }
+
+    fn is_same_or_descendant(&self, ancestor_ino: u64, candidate_dir_ino: u64) -> bool {
+        if ancestor_ino == candidate_dir_ino {
+            return true;
+        }
+        let Ok(pm) = self.parent_map.read() else {
+            return false;
+        };
+        let mut cur = candidate_dir_ino;
+        let mut depth = 0usize;
+        while cur != ROOT_INO && depth < 128 {
+            if cur == ancestor_ino {
+                return true;
+            }
+            if let Some((parent, _)) = pm.get(&cur) {
+                cur = *parent;
+                depth += 1;
+            } else {
+                break;
+            }
+        }
+        cur == ancestor_ino
     }
 
     fn rel_path_for(&self, ino: u64, leaf: Option<&str>) -> String {
@@ -509,6 +594,17 @@ impl SpaceVfs {
         self.rel_path_for(dir_ino, None) == "repo/.git/kleya-space"
     }
 
+    fn load_inode_or_wcc(&self, ino: u64) -> std::result::Result<StoredInode, (NfsStat3, WccData)> {
+        let empty = WccData {
+            before: None,
+            after: None,
+        };
+        self.store
+            .get_inode(ino)
+            .map_err(|_| (NfsStat3::Io, empty))?
+            .ok_or((NfsStat3::Stale, empty))
+    }
+
     /// `NFSPROC3_GETATTR`
     pub fn getattr(&self, ino: u64) -> std::result::Result<FAttr3, NfsStat3> {
         if ino == VIRTUAL_ALLOWED_SIGNERS_INO {
@@ -524,8 +620,17 @@ impl SpaceVfs {
 
     /// `NFSPROC3_ACCESS`
     pub fn access(&self, ino: u64, requested: u32) -> std::result::Result<(u32, FAttr3), NfsStat3> {
-        let attr = self.getattr(ino)?;
         if ino == VIRTUAL_ALLOWED_SIGNERS_INO {
+            let attr = self.virtual_allowed_signers_attr();
+            return Ok((requested & access3::ALL_READ, attr));
+        }
+        let inode = self
+            .store
+            .get_inode(ino)
+            .map_err(|_| NfsStat3::Io)?
+            .ok_or(NfsStat3::Stale)?;
+        let attr = inode.to_fattr3();
+        if inode.artifact_published {
             return Ok((requested & access3::ALL_READ, attr));
         }
         let rel = self.rel_path_for(ino, None);
@@ -609,7 +714,72 @@ impl SpaceVfs {
         Ok((target, attr))
     }
 
-    async fn hydrate_chunk(&self, digest: &Blake3Digest) -> std::result::Result<Vec<u8>, NfsStat3> {
+    fn maybe_spawn_directory_prefetch(&self, file_ino: u64) {
+        let parent_ino = self
+            .parent_map
+            .read()
+            .ok()
+            .and_then(|pm| pm.get(&file_ino).map(|(p, _)| *p));
+        let Some(dir_ino) = parent_ino else {
+            return;
+        };
+        let should_trigger = self
+            .prefetched_dirs
+            .lock()
+            .is_ok_and(|mut seen| seen.insert(dir_ino));
+        if !should_trigger {
+            return;
+        }
+        let Ok(entries) = self.store.get_dirents(dir_ino) else {
+            return;
+        };
+        let mut batch: Vec<Blake3Digest> = Vec::new();
+        let mut total_bytes: usize = 0;
+        for (_, sibling_ino) in entries {
+            if sibling_ino == file_ino || batch.len() >= PREFETCH_MAX_FILES {
+                continue;
+            }
+            let Ok(Some(sib)) = self.store.get_inode(sibling_ino) else {
+                continue;
+            };
+            if sib.has_upper_extents {
+                continue;
+            }
+            if let Some(InodePayload::SingleChunk { blake3 }) = sib.remote_payload {
+                let sz = usize::try_from(sib.size).unwrap_or(usize::MAX);
+                if total_bytes.saturating_add(sz) > PREFETCH_MAX_BYTES {
+                    continue;
+                }
+                if self.store.get_cached_chunk(&blake3).ok().flatten().is_none() {
+                    total_bytes += sz;
+                    batch.push(blake3);
+                }
+            }
+        }
+        if batch.is_empty() {
+            return;
+        }
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            let store = Arc::clone(&self.store);
+            let hydrator = Arc::clone(&self.hydrator);
+            handle.spawn(async move {
+                for digest in batch {
+                    if store.get_cached_chunk(&digest).ok().flatten().is_some() {
+                        continue;
+                    }
+                    if let Ok(Some(bytes)) = hydrator.fetch_chunk(&digest).await {
+                        let _ = store.put_cached_chunk(&digest, &bytes);
+                    }
+                }
+            });
+        }
+    }
+
+    async fn hydrate_chunk(
+        &self,
+        file_ino: u64,
+        digest: &Blake3Digest,
+    ) -> std::result::Result<Vec<u8>, NfsStat3> {
         if let Ok(Some(cached)) = self.store.get_cached_chunk(digest) {
             if let Ok(mut started) = self.cold_read_started.lock() {
                 started.remove(digest);
@@ -623,25 +793,44 @@ impl SpaceVfs {
             if let Ok(mut started) = self.cold_read_started.lock() {
                 started.remove(digest);
             }
-            Ok(bytes)
+            self.maybe_spawn_directory_prefetch(file_ino);
+            return Ok(bytes);
+        }
+
+        let first = if let Ok(mut started) = self.cold_read_started.lock() {
+            *started.entry(*digest).or_insert_with(Instant::now)
         } else {
-            let elapsed = if let Ok(mut started) = self.cold_read_started.lock() {
-                let first = *started.entry(*digest).or_insert_with(Instant::now);
-                let el = first.elapsed();
-                if el >= self.cold_policy.timeout_window {
+            Instant::now()
+        };
+        let elapsed = first.elapsed();
+        if elapsed < self.cold_policy.jukebox_window {
+            return Err(NfsStat3::Jukebox);
+        }
+        while first.elapsed() < self.cold_policy.timeout_window {
+            let remaining = self
+                .cold_policy
+                .timeout_window
+                .saturating_sub(first.elapsed());
+            let step = remaining.min(Duration::from_millis(50));
+            if step.is_zero() {
+                break;
+            }
+            tokio::time::sleep(step).await;
+            if let Ok(Some(bytes)) = self.hydrator.fetch_chunk(digest).await {
+                if self.store.put_cached_chunk(digest, &bytes).is_err() {
+                    return Err(NfsStat3::Io);
+                }
+                if let Ok(mut started) = self.cold_read_started.lock() {
                     started.remove(digest);
                 }
-                el
-            } else {
-                Duration::ZERO
-            };
-            if elapsed >= self.cold_policy.timeout_window {
-                Err(NfsStat3::Io)
-            } else {
-                let _ = self.cold_policy.jukebox_window;
-                Err(NfsStat3::Jukebox)
+                self.maybe_spawn_directory_prefetch(file_ino);
+                return Ok(bytes);
             }
         }
+        if let Ok(mut started) = self.cold_read_started.lock() {
+            started.remove(digest);
+        }
+        Err(NfsStat3::Io)
     }
 
     /// `NFSPROC3_READ`
@@ -714,7 +903,7 @@ impl SpaceVfs {
                 Ok(raw[start..end].to_vec())
             }
             Some(InodePayload::SingleChunk { blake3 }) => {
-                let chunk = self.hydrate_chunk(blake3).await?;
+                let chunk = self.hydrate_chunk(inode.ino, blake3).await?;
                 let start = usize::try_from(offset)
                     .unwrap_or(chunk.len())
                     .min(chunk.len());
@@ -726,7 +915,7 @@ impl SpaceVfs {
                 let slices = chunks_for_range(manifest, offset, to_read as u64);
                 let mut out = Vec::with_capacity(to_read);
                 for slice in slices {
-                    let chunk = self.hydrate_chunk(&slice.blake3).await?;
+                    let chunk = self.hydrate_chunk(inode.ino, &slice.blake3).await?;
                     let end = slice.in_chunk_offset + slice.copy_len;
                     let part = chunk.get(slice.in_chunk_offset..end).ok_or(NfsStat3::Io)?;
                     out.extend_from_slice(part);
@@ -802,27 +991,7 @@ impl SpaceVfs {
                 },
             ));
         }
-        let mut inode = match self.store.get_inode(ino) {
-            Ok(Some(i)) => i,
-            Ok(None) => {
-                return Err((
-                    NfsStat3::Stale,
-                    WccData {
-                        before: None,
-                        after: None,
-                    },
-                ))
-            }
-            Err(_) => {
-                return Err((
-                    NfsStat3::Io,
-                    WccData {
-                        before: None,
-                        after: None,
-                    },
-                ))
-            }
-        };
+        let mut inode = self.load_inode_or_wcc(ino)?;
         let pre = inode.to_fattr3();
         let err_wcc = WccData {
             before: Some(pre.to_wcc_attr()),
@@ -900,27 +1069,7 @@ impl SpaceVfs {
                 },
             ));
         }
-        let mut inode = match self.store.get_inode(ino) {
-            Ok(Some(i)) => i,
-            Ok(None) => {
-                return Err((
-                    NfsStat3::Stale,
-                    WccData {
-                        before: None,
-                        after: None,
-                    },
-                ))
-            }
-            Err(_) => {
-                return Err((
-                    NfsStat3::Io,
-                    WccData {
-                        before: None,
-                        after: None,
-                    },
-                ))
-            }
-        };
+        let mut inode = self.load_inode_or_wcc(ino)?;
         let pre_attr = inode.to_fattr3();
         let err_wcc = WccData {
             before: Some(pre_attr.to_wcc_attr()),
@@ -931,14 +1080,25 @@ impl SpaceVfs {
                 return Err((NfsStat3::NotSync, err_wcc));
             }
         }
-        if inode.artifact_published && sattr.size.is_some() {
+        if inode.artifact_published {
             return Err((NfsStat3::RoFs, err_wcc));
+        }
+        if sattr
+            .atime
+            .flatten()
+            .is_some_and(|t| t.nseconds >= 1_000_000_000)
+            || sattr
+                .mtime
+                .flatten()
+                .is_some_and(|t| t.nseconds >= 1_000_000_000)
+        {
+            return Err((NfsStat3::Inval, err_wcc));
         }
         let rel = self.rel_path_for(ino, None);
         if let Err(stat) = self.check_write_allowed(&rel, WriteKind::ModifyInPlace) {
             return Err((stat, err_wcc));
         }
-        if sattr.size.is_some() {
+        if sattr.size.is_some_and(|sz| sz > 0) {
             if let Err(stat) = self.materialize_remote_if_needed(&mut inode).await {
                 return Err((stat, err_wcc));
             }
@@ -992,7 +1152,7 @@ impl SpaceVfs {
 
     /// `NFSPROC3_CREATE` with idempotent `CREATE3 EXCLUSIVE` (`createverf3`) support.
     #[allow(clippy::too_many_lines)]
-    pub fn create(
+    pub async fn create(
         &self,
         dir_ino: u64,
         name: &str,
@@ -1000,14 +1160,27 @@ impl SpaceVfs {
         uid: u32,
         gid: u32,
     ) -> std::result::Result<CreatedEntry, (NfsStat3, WccData)> {
-        if name.is_empty() || name.contains('/') || name == "." || name == ".." {
+        if let Err(stat) = validate_entry_name(name) {
             return Err((
-                NfsStat3::Inval,
+                stat,
                 WccData {
                     before: None,
                     after: None,
                 },
             ));
+        }
+        if let CreateHow3::Unchecked(sattr) = how {
+            if sattr.size.is_some_and(|sz| sz > 0) {
+                if let Ok(entries) = self.store.get_dirents(dir_ino) {
+                    if let Some(&existing_ino) = entries.get(name) {
+                        if let Ok(Some(mut existing)) = self.store.get_inode(existing_ino) {
+                            if existing.ftype == FType3::Reg && !existing.artifact_published {
+                                let _ = self.materialize_remote_if_needed(&mut existing).await;
+                            }
+                        }
+                    }
+                }
+            }
         }
         let _guard = self.meta_lock.lock().map_err(|_| {
             (
@@ -1018,25 +1191,7 @@ impl SpaceVfs {
                 },
             )
         })?;
-        let mut dir = self
-            .store
-            .get_inode(dir_ino)
-            .map_err(|_| {
-                (
-                    NfsStat3::Io,
-                    WccData {
-                        before: None,
-                        after: None,
-                    },
-                )
-            })?
-            .ok_or((
-                NfsStat3::Stale,
-                WccData {
-                    before: None,
-                    after: None,
-                },
-            ))?;
+        let mut dir = self.load_inode_or_wcc(dir_ino)?;
         let pre_dir = dir.to_fattr3();
         let err_wcc = WccData {
             before: Some(pre_dir.to_wcc_attr()),
@@ -1178,9 +1333,9 @@ impl SpaceVfs {
         uid: u32,
         gid: u32,
     ) -> std::result::Result<CreatedEntry, (NfsStat3, WccData)> {
-        if name.is_empty() || name.contains('/') || name == "." || name == ".." {
+        if let Err(stat) = validate_entry_name(name) {
             return Err((
-                NfsStat3::Inval,
+                stat,
                 WccData {
                     before: None,
                     after: None,
@@ -1196,25 +1351,7 @@ impl SpaceVfs {
                 },
             )
         })?;
-        let mut dir = self
-            .store
-            .get_inode(dir_ino)
-            .map_err(|_| {
-                (
-                    NfsStat3::Io,
-                    WccData {
-                        before: None,
-                        after: None,
-                    },
-                )
-            })?
-            .ok_or((
-                NfsStat3::Stale,
-                WccData {
-                    before: None,
-                    after: None,
-                },
-            ))?;
+        let mut dir = self.load_inode_or_wcc(dir_ino)?;
         let pre_dir = dir.to_fattr3();
         let err_wcc = WccData {
             before: Some(pre_dir.to_wcc_attr()),
@@ -1297,8 +1434,16 @@ impl SpaceVfs {
         uid: u32,
         gid: u32,
     ) -> std::result::Result<CreatedEntry, (NfsStat3, WccData)> {
-        if name.is_empty() || name.contains('/') || name == "." || name == ".." || target.is_empty()
-        {
+        if let Err(stat) = validate_entry_name(name) {
+            return Err((
+                stat,
+                WccData {
+                    before: None,
+                    after: None,
+                },
+            ));
+        }
+        if target.is_empty() || target.contains('\0') {
             return Err((
                 NfsStat3::Inval,
                 WccData {
@@ -1316,25 +1461,7 @@ impl SpaceVfs {
                 },
             )
         })?;
-        let mut dir = self
-            .store
-            .get_inode(dir_ino)
-            .map_err(|_| {
-                (
-                    NfsStat3::Io,
-                    WccData {
-                        before: None,
-                        after: None,
-                    },
-                )
-            })?
-            .ok_or((
-                NfsStat3::Stale,
-                WccData {
-                    before: None,
-                    after: None,
-                },
-            ))?;
+        let mut dir = self.load_inode_or_wcc(dir_ino)?;
         let pre_dir = dir.to_fattr3();
         let err_wcc = WccData {
             before: Some(pre_dir.to_wcc_attr()),
@@ -1408,6 +1535,15 @@ impl SpaceVfs {
         dir_ino: u64,
         name: &str,
     ) -> std::result::Result<WccData, (NfsStat3, WccData)> {
+        if let Err(stat) = validate_entry_name(name) {
+            return Err((
+                stat,
+                WccData {
+                    before: None,
+                    after: None,
+                },
+            ));
+        }
         let _guard = self.meta_lock.lock().map_err(|_| {
             (
                 NfsStat3::Io,
@@ -1417,25 +1553,7 @@ impl SpaceVfs {
                 },
             )
         })?;
-        let mut dir = self
-            .store
-            .get_inode(dir_ino)
-            .map_err(|_| {
-                (
-                    NfsStat3::Io,
-                    WccData {
-                        before: None,
-                        after: None,
-                    },
-                )
-            })?
-            .ok_or((
-                NfsStat3::Stale,
-                WccData {
-                    before: None,
-                    after: None,
-                },
-            ))?;
+        let mut dir = self.load_inode_or_wcc(dir_ino)?;
         let pre_dir = dir.to_fattr3();
         let err_wcc = WccData {
             before: Some(pre_dir.to_wcc_attr()),
@@ -1452,7 +1570,7 @@ impl SpaceVfs {
             .store
             .get_dirents(dir_ino)
             .map_err(|_| (NfsStat3::Io, err_wcc))?;
-        let Some(child_ino) = entries.remove(name) else {
+        let Some(&child_ino) = entries.get(name) else {
             return Err((NfsStat3::NoEnt, err_wcc));
         };
         let mut child = self
@@ -1463,6 +1581,10 @@ impl SpaceVfs {
         if child.ftype == FType3::Dir {
             return Err((NfsStat3::IsDir, err_wcc));
         }
+        if child.artifact_published {
+            return Err((NfsStat3::RoFs, err_wcc));
+        }
+        entries.remove(name);
         self.store
             .put_dirents(dir_ino, &entries)
             .map_err(|_| (NfsStat3::Io, err_wcc))?;
@@ -1471,14 +1593,13 @@ impl SpaceVfs {
         if child.nlink == 0 {
             let _ = self.store.delete_all_upper_extents(child_ino, child.size);
             let _ = self.store.delete_inode(child_ino);
-            if let Ok(mut pm) = self.parent_map.write() {
-                pm.remove(&child_ino);
-            }
+            self.unlink_parent_ref(child_ino, dir_ino, name, true);
         } else {
             child.ctime_ns = now;
             self.store
                 .put_inode(&child)
                 .map_err(|_| (NfsStat3::Io, err_wcc))?;
+            self.unlink_parent_ref(child_ino, dir_ino, name, false);
         }
         dir.mtime_ns = now;
         dir.ctime_ns = now;
@@ -1497,9 +1618,9 @@ impl SpaceVfs {
         dir_ino: u64,
         name: &str,
     ) -> std::result::Result<WccData, (NfsStat3, WccData)> {
-        if name == "." || name == ".." {
+        if let Err(stat) = validate_entry_name(name) {
             return Err((
-                NfsStat3::Inval,
+                stat,
                 WccData {
                     before: None,
                     after: None,
@@ -1515,25 +1636,7 @@ impl SpaceVfs {
                 },
             )
         })?;
-        let mut dir = self
-            .store
-            .get_inode(dir_ino)
-            .map_err(|_| {
-                (
-                    NfsStat3::Io,
-                    WccData {
-                        before: None,
-                        after: None,
-                    },
-                )
-            })?
-            .ok_or((
-                NfsStat3::Stale,
-                WccData {
-                    before: None,
-                    after: None,
-                },
-            ))?;
+        let mut dir = self.load_inode_or_wcc(dir_ino)?;
         let pre_dir = dir.to_fattr3();
         let err_wcc = WccData {
             before: Some(pre_dir.to_wcc_attr()),
@@ -1603,14 +1706,11 @@ impl SpaceVfs {
             before: None,
             after: None,
         };
-        if from_name.is_empty()
-            || to_name.is_empty()
-            || from_name == "."
-            || from_name == ".."
-            || to_name == "."
-            || to_name == ".."
-        {
-            return Err((NfsStat3::Inval, empty_wcc, empty_wcc));
+        if let Err(stat) = validate_entry_name(from_name) {
+            return Err((stat, empty_wcc, empty_wcc));
+        }
+        if let Err(stat) = validate_entry_name(to_name) {
+            return Err((stat, empty_wcc, empty_wcc));
         }
         let _guard = self
             .meta_lock
@@ -1659,6 +1759,13 @@ impl SpaceVfs {
             .map_err(|_| (NfsStat3::Io, err_from, err_to))?
             .ok_or((NfsStat3::NoEnt, err_from, err_to))?;
 
+        if moved_inode.artifact_published {
+            return Err((NfsStat3::RoFs, err_from, err_to));
+        }
+        if moved_inode.ftype == FType3::Dir && self.is_same_or_descendant(moved_ino, to_dir_ino) {
+            return Err((NfsStat3::Inval, err_from, err_to));
+        }
+
         if from_dir_ino == to_dir_ino && from_name == to_name {
             return Ok((err_from, err_to));
         }
@@ -1702,12 +1809,14 @@ impl SpaceVfs {
                                 .store
                                 .delete_all_upper_extents(existing_ino, existing.size);
                             let _ = self.store.delete_inode(existing_ino);
+                            self.unlink_parent_ref(existing_ino, to_dir_ino, to_name, true);
                         } else {
                             let _ = self.store.put_inode(&existing);
+                            self.unlink_parent_ref(existing_ino, to_dir_ino, to_name, false);
                         }
                     }
-                    if let Ok(mut pm) = self.parent_map.write() {
-                        pm.remove(&existing_ino);
+                    if existing.ftype == FType3::Dir {
+                        self.unlink_parent_ref(existing_ino, to_dir_ino, to_name, true);
                     }
                 }
             }
@@ -1787,6 +1896,9 @@ impl SpaceVfs {
             before: None,
             after: None,
         };
+        if let Err(stat) = validate_entry_name(name) {
+            return Err((stat, None, empty_wcc));
+        }
         if file_ino == VIRTUAL_ALLOWED_SIGNERS_INO {
             return Err((
                 NfsStat3::RoFs,
@@ -1816,10 +1928,24 @@ impl SpaceVfs {
         if target.ftype == FType3::Dir {
             return Err((NfsStat3::IsDir, Some(target.to_fattr3()), err_wcc));
         }
+        if target.artifact_published {
+            return Err((NfsStat3::RoFs, Some(target.to_fattr3()), err_wcc));
+        }
         if dir.ftype != FType3::Dir {
             return Err((NfsStat3::NotDir, Some(target.to_fattr3()), err_wcc));
         }
+        let src_rel = self.rel_path_for(file_ino, None);
         let dest_rel = self.rel_path_for(dir_ino, Some(name));
+        let ignore = self
+            .ignore
+            .read()
+            .map_or_else(|_| SpaceIgnore::with_defaults(), |g| g.clone());
+        if route_path(&src_rel, &ignore) != route_path(&dest_rel, &ignore) {
+            return Err((NfsStat3::XDev, Some(target.to_fattr3()), err_wcc));
+        }
+        if let Err(stat) = self.check_write_allowed(&src_rel, WriteKind::CreateOrMutate) {
+            return Err((stat, Some(target.to_fattr3()), err_wcc));
+        }
         if let Err(stat) = self.check_write_allowed(&dest_rel, WriteKind::CreateOrMutate) {
             return Err((stat, Some(target.to_fattr3()), err_wcc));
         }
@@ -1845,6 +1971,11 @@ impl SpaceVfs {
         self.store
             .put_inode(&dir)
             .map_err(|_| (NfsStat3::Io, Some(target.to_fattr3()), err_wcc))?;
+        if let Ok(mut ex) = self.extra_links.write() {
+            ex.entry(file_ino)
+                .or_default()
+                .push((dir_ino, name.to_owned()));
+        }
         Ok((
             target.to_fattr3(),
             WccData {

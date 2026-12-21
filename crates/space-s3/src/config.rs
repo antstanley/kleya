@@ -53,9 +53,11 @@ impl S3StoreConfig {
                 reason: "S3 bucket name must be non-empty and contain no '/'".into(),
             });
         }
-        if self.prefix.contains("..") || self.prefix.chars().any(char::is_control) {
+        if self.prefix.split('/').any(|seg| seg == "..")
+            || self.prefix.chars().any(char::is_control)
+        {
             return Err(SpaceError::Validation {
-                reason: "S3 prefix must not contain '..' or control characters".into(),
+                reason: "S3 prefix must not contain '..' segments or control characters".into(),
             });
         }
         if let Some(url) = &self.endpoint_url {

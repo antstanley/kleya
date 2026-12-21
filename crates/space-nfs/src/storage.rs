@@ -114,6 +114,7 @@ pub struct EncryptedLocalStore {
     next_ino: AtomicU64,
     last_ns: AtomicU64,
     lru_seq: AtomicU64,
+    tmp_seq: AtomicU64,
     io_lock: Mutex<()>,
 }
 
@@ -129,10 +130,18 @@ fn wall_nanos() -> u64 {
         })
 }
 
-fn atomic_write(path: &Path, bytes: &[u8]) -> Result<()> {
-    let tmp = path.with_extension("tmp");
+fn atomic_write(path: &Path, bytes: &[u8], tmp_id: u64) -> Result<()> {
+    let tmp = path.with_extension(format!("tmp.{tmp_id}"));
     fs::write(&tmp, bytes)?;
-    fs::rename(&tmp, path)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600));
+    }
+    if let Err(err) = fs::rename(&tmp, path) {
+        let _ = fs::remove_file(&tmp);
+        return Err(SpaceError::Io(err));
+    }
     Ok(())
 }
 
@@ -143,7 +152,11 @@ impl EncryptedLocalStore {
         k_local: [u8; AEAD_KEY_BYTES],
         cache_max_bytes: u64,
     ) -> Result<Self> {
-        assert!(cache_max_bytes > 0);
+        if cache_max_bytes == 0 {
+            return Err(SpaceError::Validation {
+                reason: "EncryptedLocalStore cache_max_bytes must be > 0".into(),
+            });
+        }
         fs::create_dir_all(state_dir)?;
         let upper_dir = state_dir.join("upper");
         let cache_dir = state_dir.join("cache");
@@ -164,6 +177,11 @@ impl EncryptedLocalStore {
 
         let db_path = state_dir.join("meta.redb");
         let db = Database::create(&db_path).map_err(map_redb)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&db_path, fs::Permissions::from_mode(0o600))?;
+        }
 
         // Ensure all tables exist in one initial write transaction.
         {
@@ -186,6 +204,7 @@ impl EncryptedLocalStore {
             next_ino: AtomicU64::new(FIRST_DYNAMIC_INO),
             last_ns: AtomicU64::new(wall_nanos()),
             lru_seq: AtomicU64::new(1),
+            tmp_seq: AtomicU64::new(1),
             io_lock: Mutex::new(()),
         };
 
@@ -378,7 +397,8 @@ impl EncryptedLocalStore {
         let path = self.extent_path(ino, extent_idx);
         let aad = Self::extent_aad(ino, extent_idx);
         let sealed = seal_local_blob(&self.k_local, aad.as_bytes(), plain)?;
-        atomic_write(&path, &sealed)
+        let tmp_id = self.tmp_seq.fetch_add(1, Ordering::SeqCst);
+        atomic_write(&path, &sealed, tmp_id)
     }
 
     /// Write `data` at `[offset, offset + data.len())` into `64 KiB` AEAD-sealed local upper extents.
@@ -532,7 +552,8 @@ impl EncryptedLocalStore {
         }
         let aad = format!("cache:chunk:{digest}");
         let sealed = seal_local_blob(&self.k_local, aad.as_bytes(), plaintext)?;
-        atomic_write(&self.cache_path(digest), &sealed)?;
+        let tmp_id = self.tmp_seq.fetch_add(1, Ordering::SeqCst);
+        atomic_write(&self.cache_path(digest), &sealed, tmp_id)?;
         let seq = self.lru_seq.fetch_add(1, Ordering::SeqCst);
         let byte_len = u32::try_from(plaintext.len()).unwrap_or(u32::MAX);
         self.record_lru(digest, seq, byte_len)?;

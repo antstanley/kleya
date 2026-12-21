@@ -89,7 +89,10 @@ impl S3ObjectStore {
     /// Resolve a Space-relative object key against the configured S3 prefix.
     pub fn full_key(&self, rel_key: &str) -> Result<String> {
         let trimmed = rel_key.trim_start_matches('/');
-        if trimmed.is_empty() || trimmed.contains("..") || trimmed.chars().any(char::is_control) {
+        if trimmed.is_empty()
+            || trimmed.split('/').any(|seg| seg == "..")
+            || trimmed.chars().any(char::is_control)
+        {
             return Err(SpaceError::Validation {
                 reason: format!("invalid S3 object key '{rel_key}'"),
             });
@@ -103,7 +106,7 @@ impl S3ObjectStore {
 
     fn full_list_prefix(&self, rel_prefix: &str) -> Result<String> {
         let trimmed = rel_prefix.trim_start_matches('/');
-        if trimmed.contains("..") || trimmed.chars().any(char::is_control) {
+        if trimmed.split('/').any(|seg| seg == "..") || trimmed.chars().any(char::is_control) {
             return Err(SpaceError::Validation {
                 reason: format!("invalid S3 list prefix '{rel_prefix}'"),
             });

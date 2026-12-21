@@ -5,8 +5,9 @@ use crate::{
     limits::{
         AEAD_NONCE_BYTES, AEAD_SALT_BYTES, CACHE_MAX_GIB_DEFAULT, CACHE_MAX_GIB_MAX,
         CACHE_MAX_GIB_MIN, CHUNK_MAX_BYTES, ED25519_PUB_B64_LEN, ED25519_PUB_BYTES,
-        ED25519_SIG_B64_LEN, ED25519_SIG_BYTES, INLINE_FILE_B64_MAX, ML_DSA_65_PUB_B64_LEN,
-        ML_DSA_65_PUB_BYTES, ML_DSA_65_SIG_B64_LEN, ML_DSA_65_SIG_BYTES, PACKLET_PREFIX_BYTES,
+        ED25519_SIG_B64_LEN, ED25519_SIG_BYTES, INLINE_FILE_B64_MAX, INLINE_FILE_BYTES_MAX,
+        ML_DSA_65_PUB_B64_LEN, ML_DSA_65_PUB_BYTES, ML_DSA_65_SIG_B64_LEN, ML_DSA_65_SIG_BYTES,
+        PACKLET_PREFIX_BYTES,
     },
     model::identifiers::{
         AuthorIdentity, Blake3Digest, CommitVcs, GrantRole, IrohEndpointId, KeyStoreKind,
@@ -472,7 +473,7 @@ pub struct WorkspaceLease {
 }
 
 impl WorkspaceLease {
-    /// Validate structural invariants (`epoch >= 1`, holder/key presence matches).
+    /// Validate structural invariants (`epoch >= 1`, holder/key presence matches, valid key).
     pub fn validate_shape(&self) -> Result<()> {
         if self.epoch == 0 {
             return Err(SpaceError::Validation {
@@ -484,6 +485,9 @@ impl WorkspaceLease {
                 reason: "WorkspaceLease holder and holder_public_key must both be null or non-null"
                     .into(),
             });
+        }
+        if let Some(pk) = &self.holder_public_key {
+            let _ = pk.decode_raw()?;
         }
         Ok(())
     }
@@ -627,18 +631,42 @@ pub struct InodeEntry {
 impl InodeEntry {
     /// Validate filename and payload bounds.
     pub fn validate(&self) -> Result<()> {
-        if self.name.is_empty() || self.name.contains('/') || self.name.contains('\0') {
+        if self.name.is_empty()
+            || self.name == "."
+            || self.name == ".."
+            || self.name.contains('/')
+            || self.name.contains('\0')
+        {
             return Err(SpaceError::Validation {
-                reason: "InodeEntry.name must be non-empty without '/' or NUL".into(),
+                reason: "InodeEntry.name must be non-empty, not '.' or '..', without '/' or NUL"
+                    .into(),
             });
         }
         match &self.payload {
-            InodePayload::Inline { data_b64 } if data_b64.len() > INLINE_FILE_B64_MAX => {
-                return Err(SpaceError::PayloadTooLarge {
-                    kind: "inline file base64",
-                    bytes: data_b64.len(),
-                    max: INLINE_FILE_B64_MAX,
-                });
+            InodePayload::Inline { data_b64 } => {
+                if data_b64.len() > INLINE_FILE_B64_MAX {
+                    return Err(SpaceError::PayloadTooLarge {
+                        kind: "inline file base64",
+                        bytes: data_b64.len(),
+                        max: INLINE_FILE_B64_MAX,
+                    });
+                }
+                let raw = B64.decode(data_b64).map_err(|_| SpaceError::Validation {
+                    reason: "invalid base64 in InodePayload::Inline".into(),
+                })?;
+                if raw.len() > INLINE_FILE_BYTES_MAX {
+                    return Err(SpaceError::PayloadTooLarge {
+                        kind: "inline file bytes",
+                        bytes: raw.len(),
+                        max: INLINE_FILE_BYTES_MAX,
+                    });
+                }
+                if self.size != raw.len() as u64 {
+                    return Err(SpaceError::Validation {
+                        reason: "InodeEntry.size does not match decoded inline payload length"
+                            .into(),
+                    });
+                }
             }
             InodePayload::Symlink { target } if target.is_empty() => {
                 return Err(SpaceError::Validation {
@@ -854,6 +882,28 @@ pub struct CommitAttestation {
     pub signature: HybridSignature,
 }
 
+impl CommitAttestation {
+    /// Validate structural bounds (`version == 1`, `epoch >= 1`, optional `commit_id` hex pattern).
+    pub fn validate_shape(&self) -> Result<()> {
+        if self.version != 1 || self.epoch == 0 {
+            return Err(SpaceError::Validation {
+                reason: "invalid CommitAttestation version or epoch".into(),
+            });
+        }
+        if let Some(cid) = &self.commit_id {
+            let is_lower_hex = cid
+                .bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b));
+            if !(40..=128).contains(&cid.len()) || !is_lower_hex {
+                return Err(SpaceError::Validation {
+                    reason: "CommitAttestation.commit_id must match ^[0-9a-f]{40,128}$".into(),
+                });
+            }
+        }
+        Ok(())
+    }
+}
+
 /// Short-lived S3 lock record coordinating `.git/refs` updates (`refs/git_lock.sealed`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -963,4 +1013,50 @@ pub enum ControlFrame {
         /// Revoked generation counter.
         generation: u64,
     },
+}
+
+impl ControlFrame {
+    /// Validate schema invariants on incoming or outgoing `kleya/space/1` control frames.
+    pub fn validate(&self) -> Result<()> {
+        if let Self::AnnounceSnapshot {
+            slice,
+            workspace,
+            epoch,
+            seq,
+            ..
+        } = self
+        {
+            if *seq == 0 {
+                return Err(SpaceError::Validation {
+                    reason: "ControlFrame::AnnounceSnapshot seq must be >= 1".into(),
+                });
+            }
+            match slice {
+                SliceKind::LeasedWorkspace => {
+                    if workspace.is_none() || *epoch == 0 {
+                        return Err(SpaceError::Validation {
+                            reason:
+                                "AnnounceSnapshot for leased-workspace requires workspace and epoch >= 1"
+                                    .into(),
+                        });
+                    }
+                }
+                SliceKind::UnionCas | SliceKind::Coord => {
+                    if workspace.is_some() || *epoch != 0 {
+                        return Err(SpaceError::Validation {
+                            reason:
+                                "AnnounceSnapshot for non-workspace slice requires workspace=null and epoch=0"
+                                    .into(),
+                        });
+                    }
+                }
+                SliceKind::LocalScratch => {
+                    return Err(SpaceError::Validation {
+                        reason: "local-scratch slice cannot be announced".into(),
+                    });
+                }
+            }
+        }
+        Ok(())
+    }
 }

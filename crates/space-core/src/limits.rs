@@ -102,6 +102,10 @@ pub const FETCH_CHUNKS_MAX_BATCH: usize = 1_024;
 pub const CONTROL_FRAME_BYTES_MAX: usize = 65_536;
 /// Maximum plaintext `SessionPacket` size in bytes (48 KiB).
 pub const SESSION_PACKET_BYTES_MAX: usize = 49_152;
+/// Hard ceiling on decompressed `.spack` header CBOR bytes (4 MiB).
+pub const PACKLET_HEADER_DECOMPRESSED_BYTES_MAX: usize = 4 * 1024 * 1024;
+/// Hard ceiling on decompressed `.snap` bundle CBOR bytes (64 MiB).
+pub const SNAPSHOT_DECOMPRESSED_BYTES_MAX: usize = 64 * 1024 * 1024;
 /// Maximum allowed `AuthorIdentity` string length in bytes.
 pub const AUTHOR_FIELD_BYTES_MAX: usize = 256;
 
@@ -133,6 +137,8 @@ const _: () = assert!(
 const _: () = assert!(CACHE_MAX_GIB_MIN <= CACHE_MAX_GIB_DEFAULT);
 const _: () = assert!(CACHE_MAX_GIB_DEFAULT <= CACHE_MAX_GIB_MAX);
 const _: () = assert!(INLINE_FILE_B64_MAX == 5_464);
+const _: () = assert!(PACKLET_HEADER_DECOMPRESSED_BYTES_MAX < PACKLET_MAX_BYTES);
+const _: () = assert!(PACKLET_HEADER_DECOMPRESSED_BYTES_MAX < SNAPSHOT_DECOMPRESSED_BYTES_MAX);
 
 #[cfg(test)]
 mod tests {

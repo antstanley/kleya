@@ -192,6 +192,60 @@ impl RpcClient {
         let to_wcc = parse_wcc(&mut r);
         (stat, from_wcc, to_wcc)
     }
+
+    async fn mkdir(&mut self, dir_fh: &[u8], name: &str) -> (u32, Option<Vec<u8>>) {
+        let mut w = XdrWriter::new();
+        w.write_opaque(dir_fh);
+        w.write_string(name);
+        for _ in 0..6 {
+            w.write_u32(0);
+        }
+        let body = self
+            .call(NFS_PROGRAM, NFS_V3, nfs_proc::MKDIR, &w.into_bytes())
+            .await;
+        let (stat, fh, _) = parse_create_reply(&body);
+        (stat, fh)
+    }
+
+    async fn remove(&mut self, dir_fh: &[u8], name: &str) -> u32 {
+        let mut w = XdrWriter::new();
+        w.write_opaque(dir_fh);
+        w.write_string(name);
+        let body = self
+            .call(NFS_PROGRAM, NFS_V3, nfs_proc::REMOVE, &w.into_bytes())
+            .await;
+        XdrReader::new(&body).read_u32().unwrap()
+    }
+
+    async fn rmdir(&mut self, dir_fh: &[u8], name: &str) -> u32 {
+        let mut w = XdrWriter::new();
+        w.write_opaque(dir_fh);
+        w.write_string(name);
+        let body = self
+            .call(NFS_PROGRAM, NFS_V3, nfs_proc::RMDIR, &w.into_bytes())
+            .await;
+        XdrReader::new(&body).read_u32().unwrap()
+    }
+
+    async fn link(&mut self, file_fh: &[u8], dir_fh: &[u8], name: &str) -> u32 {
+        let mut w = XdrWriter::new();
+        w.write_opaque(file_fh);
+        w.write_opaque(dir_fh);
+        w.write_string(name);
+        let body = self
+            .call(NFS_PROGRAM, NFS_V3, nfs_proc::LINK, &w.into_bytes())
+            .await;
+        XdrReader::new(&body).read_u32().unwrap()
+    }
+
+    async fn fsstat(&mut self, fh: &[u8]) -> u32 {
+        let mut w = XdrWriter::new();
+        w.write_opaque(fh);
+        let body = self
+            .call(NFS_PROGRAM, NFS_V3, nfs_proc::FSSTAT, &w.into_bytes())
+            .await;
+        XdrReader::new(&body).read_u32().unwrap()
+    }
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -562,4 +616,149 @@ async fn nfsv3_cold_read_jukebox_timeout_and_sparse_lru_hydration() {
     assert_eq!(hydrator.fetched.read().unwrap().len(), 1);
 
     server_on.shutdown().await;
+}
+
+#[tokio::test]
+#[allow(clippy::too_many_lines)]
+async fn nfsv3_adversarial_hardlinks_cycles_stale_handles_and_prefetch() {
+    let tmp = tempfile::tempdir().unwrap();
+    let k_local: [u8; 32] = random_bytes().unwrap();
+    let store = Arc::new(EncryptedLocalStore::open(tmp.path(), k_local, 8 * 1024 * 1024).unwrap());
+
+    let sib_a = vec![b'A'; 8_000];
+    let sib_b = vec![b'B'; 8_000];
+    let da = Blake3Digest::hash(&sib_a);
+    let db = Blake3Digest::hash(&sib_b);
+    let mut chunks = BTreeMap::new();
+    chunks.insert(da, sib_a.clone());
+    chunks.insert(db, sib_b.clone());
+    let hydrator = Arc::new(MapHydrator::new(chunks));
+
+    let vfs = Arc::new(
+        SpaceVfs::new(
+            SpaceName::new("adv-space").unwrap(),
+            Arc::clone(&store),
+            Arc::clone(&hydrator) as Arc<dyn ChunkHydrator>,
+            ColdReadPolicy::default(),
+        )
+        .unwrap(),
+    );
+    let ws_a = WorkspaceName::new("ws-a").unwrap();
+    let ws_b = WorkspaceName::new("ws-b").unwrap();
+    vfs.activate_workspace_lease(&ws_a).unwrap();
+    vfs.activate_workspace_lease(&ws_b).unwrap();
+
+    vfs.seed_remote_file(
+        "artifacts/dir/file_a.bin",
+        0o444,
+        sib_a.len() as u64,
+        InodePayload::SingleChunk { blake3: da },
+        None,
+        true,
+    )
+    .unwrap();
+    vfs.seed_remote_file(
+        "artifacts/dir/file_b.bin",
+        0o444,
+        sib_b.len() as u64,
+        InodePayload::SingleChunk { blake3: db },
+        None,
+        true,
+    )
+    .unwrap();
+
+    let server = NfsServer::bind_loopback(Arc::clone(&vfs)).await.unwrap();
+    let mut cli = RpcClient::connect(server.addr()).await;
+    let root_fh = cli.mount("/adv-space").await;
+
+    // 1. FSSTAT3 on stale/wrong-mount filehandle returns NFS3ERR_STALE (70).
+    let stale_fh = [0xFFu8; 16];
+    assert_eq!(cli.fsstat(&stale_fh).await, NfsStat3::Stale as u32);
+
+    // 2. Virtual `repo/.git/kleya-space` directory cannot be removed or modified (`ROFS`).
+    let (_, repo_fh) = cli.lookup(&root_fh, "repo").await;
+    let (_, git_fh) = cli.lookup(&repo_fh.unwrap(), ".git").await;
+    let git_fh = git_fh.unwrap();
+    assert_eq!(
+        cli.rmdir(&git_fh, "kleya-space").await,
+        NfsStat3::RoFs as u32
+    );
+
+    // 3. Directory RENAME3 into own descendant fails with NFS3ERR_INVAL (22).
+    let (_, ws_fh) = cli.lookup(&root_fh, "ws").await;
+    let ws_fh = ws_fh.unwrap();
+    let (_, wsa_fh) = cli.lookup(&ws_fh, "ws-a").await;
+    let wsa_fh = wsa_fh.unwrap();
+    let (_, wsb_fh) = cli.lookup(&ws_fh, "ws-b").await;
+    let wsb_fh = wsb_fh.unwrap();
+
+    let (s, dir_p) = cli.mkdir(&wsa_fh, "parent").await;
+    assert_eq!(s, 0);
+    let dir_p = dir_p.unwrap();
+    let (s, dir_c) = cli.mkdir(&dir_p, "child").await;
+    assert_eq!(s, 0);
+    let dir_c = dir_c.unwrap();
+    let (s_cycle, _, _) = cli.rename(&wsa_fh, "parent", &dir_c, "sub").await;
+    assert_eq!(s_cycle, NfsStat3::Inval as u32);
+
+    // 4. Cross-workspace hard link fails with NFS3ERR_XDEV (18); same-workspace hard link
+    // survives unlinking + rmdir of its original directory and remains writable!
+    let (s, tmp_dir) = cli.mkdir(&wsa_fh, "staging").await;
+    assert_eq!(s, 0);
+    let tmp_dir = tmp_dir.unwrap();
+    let (s, orig_fh) = cli.create_unchecked(&tmp_dir, "obj.tmp").await;
+    assert_eq!(s, 0);
+    let orig_fh = orig_fh.unwrap();
+    assert_eq!(
+        cli.link(&orig_fh, &wsb_fh, "cross_ws_link").await,
+        NfsStat3::XDev as u32
+    );
+    assert_eq!(cli.link(&orig_fh, &wsa_fh, "kept.dat").await, 0);
+    assert_eq!(cli.remove(&tmp_dir, "obj.tmp").await, 0);
+    assert_eq!(cli.rmdir(&wsa_fh, "staging").await, 0);
+    let (s_write_after, _) = cli.write_file(&orig_fh, 0, b"still-writable").await;
+    assert_eq!(s_write_after, 0);
+
+    // 5. Published artifact cannot be unlinked (`REMOVE3 -> ROFS`), AND concurrent cold reads
+    // hydrate cleanly while prefetching sibling SingleChunk files in the background!
+    let (_, art_fh) = cli.lookup(&root_fh, "artifacts").await;
+    let (_, art_dir_fh) = cli.lookup(&art_fh.unwrap(), "dir").await;
+    let art_dir_fh = art_dir_fh.unwrap();
+    assert_eq!(
+        cli.remove(&art_dir_fh, "file_a.bin").await,
+        NfsStat3::RoFs as u32
+    );
+    let (_, fa_fh) = cli.lookup(&art_dir_fh, "file_a.bin").await;
+    let fa_fh = fa_fh.unwrap();
+
+    // Fire 6 concurrent cold READ3 requests on `file_a.bin` to verify race-free atomic cache writes.
+    let addr = server.addr();
+    let mut tasks = Vec::new();
+    for _ in 0..6 {
+        let fh_clone = fa_fh.clone();
+        tasks.push(tokio::spawn(async move {
+            let mut c = RpcClient::connect(addr).await;
+            c.read_file(&fh_clone, 0, 16_384).await
+        }));
+    }
+    for t in tasks {
+        let (st, bytes) = t.await.unwrap();
+        assert_eq!(st, 0);
+        assert_eq!(bytes, sib_a);
+    }
+
+    // Allow background directory prefetch task to warm `file_b.bin` into local cache.
+    for _ in 0..20 {
+        if store.get_cached_chunk(&db).unwrap().is_some() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(
+        store.get_cached_chunk(&db).unwrap().as_deref(),
+        Some(sib_b.as_slice()),
+        "expected first cold read in directory to prefetch sibling SingleChunk file"
+    );
+
+    server.shutdown().await;
 }

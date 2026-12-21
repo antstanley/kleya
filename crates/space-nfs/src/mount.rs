@@ -36,8 +36,24 @@ pub fn linux_mount_args(port: u16, space: &SpaceName, mountpoint: &Path) -> Vec<
     ]
 }
 
+#[cfg(target_os = "linux")]
+fn is_effective_root() -> bool {
+    use std::os::unix::fs::MetadataExt;
+    std::fs::metadata("/proc/self").is_ok_and(|m| m.uid() == 0)
+}
+
+#[cfg(not(target_os = "linux"))]
+const fn is_effective_root() -> bool {
+    false
+}
+
 /// Mount a loopback `NFSv3` Space at `mountpoint` using the host OS mount utility.
 pub async fn mount_space(port: u16, space: &SpaceName, mountpoint: &Path) -> Result<()> {
+    if port == 0 {
+        return Err(SpaceError::Validation {
+            reason: "NFSv3 loopback port must be non-zero".into(),
+        });
+    }
     if !mountpoint.is_dir() {
         std::fs::create_dir_all(mountpoint)?;
     }
@@ -46,10 +62,13 @@ pub async fn mount_space(port: u16, space: &SpaceName, mountpoint: &Path) -> Res
         Command::new("/sbin/mount_nfs").args(&args).output().await?
     } else if cfg!(target_os = "linux") {
         let args = linux_mount_args(port, space, mountpoint);
-        // Use non-interactive sudo if not already root.
-        let mut cmd = Command::new("sudo");
-        cmd.arg("-n").arg("mount").args(&args);
-        cmd.output().await?
+        if is_effective_root() {
+            Command::new("mount").args(&args).output().await?
+        } else {
+            let mut cmd = Command::new("sudo");
+            cmd.arg("-n").arg("mount").args(&args);
+            cmd.output().await?
+        }
     } else {
         return Err(SpaceError::Validation {
             reason: "unsupported OS for loopback NFSv3 mount".into(),
@@ -77,8 +96,13 @@ pub async fn unmount_space(mountpoint: &Path, force: bool) -> Result<()> {
         cmd.arg(mountpoint);
         cmd.output().await?
     } else if cfg!(target_os = "linux") {
-        let mut cmd = Command::new("sudo");
-        cmd.arg("-n").arg("umount");
+        let mut cmd = if is_effective_root() {
+            Command::new("umount")
+        } else {
+            let mut c = Command::new("sudo");
+            c.arg("-n").arg("umount");
+            c
+        };
         if force {
             cmd.arg("-l");
         }

@@ -96,6 +96,14 @@ pub fn sign_commit_sshsig_and_attest(
     commit_id: Option<String>,
     now_unix: u64,
 ) -> Result<SignedCommitOutput> {
+    if now_unix < cert.issued_at {
+        return Err(SpaceError::Unauthorized {
+            reason: format!(
+                "commit timestamp {now_unix} precedes CommitSigningCert.issued_at {}",
+                cert.issued_at
+            ),
+        });
+    }
     if now_unix >= cert.expires_at {
         return Err(SpaceError::GrantExpired {
             expires_at: cert.expires_at,

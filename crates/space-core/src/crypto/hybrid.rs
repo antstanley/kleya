@@ -20,26 +20,79 @@ use zeroize::Zeroizing;
 /// Domain separation prefix for all `kleya-space` hybrid signatures.
 pub const SIG_DOMAIN_PREFIX: &[u8] = b"kleya-space-sig-v1\0";
 
-/// Serialize a value to deterministic CBOR bytes.
-pub fn canonical_cbor<T: Serialize>(value: &T) -> Result<Vec<u8>> {
+fn encode_raw_cbor_value(val: &ciborium::Value) -> Result<Vec<u8>> {
     let mut out = Vec::new();
-    ciborium::into_writer(value, &mut out).map_err(|e| SpaceError::Serialization {
+    ciborium::into_writer(val, &mut out).map_err(|e| SpaceError::Serialization {
         reason: format!("CBOR encoding failed: {e}"),
     })?;
+    Ok(out)
+}
+
+fn canonicalize_cbor_value(val: ciborium::Value) -> Result<ciborium::Value> {
+    match val {
+        ciborium::Value::Array(items) => {
+            let mut out = Vec::with_capacity(items.len());
+            for item in items {
+                out.push(canonicalize_cbor_value(item)?);
+            }
+            Ok(ciborium::Value::Array(out))
+        }
+        ciborium::Value::Map(entries) => {
+            let mut keyed: Vec<(Vec<u8>, ciborium::Value, ciborium::Value)> =
+                Vec::with_capacity(entries.len());
+            for (k, v) in entries {
+                let canon_k = canonicalize_cbor_value(k)?;
+                let canon_v = canonicalize_cbor_value(v)?;
+                let k_bytes = encode_raw_cbor_value(&canon_k)?;
+                keyed.push((k_bytes, canon_k, canon_v));
+            }
+            // RFC 8949 §4.2.1: sort map keys in bytewise lexicographic order of deterministic CBOR.
+            keyed.sort_by(|a, b| a.0.cmp(&b.0));
+            for pair in keyed.windows(2) {
+                if pair[0].0 == pair[1].0 {
+                    return Err(SpaceError::Serialization {
+                        reason: "duplicate map key in canonical CBOR".into(),
+                    });
+                }
+            }
+            let sorted = keyed.into_iter().map(|(_, k, v)| (k, v)).collect();
+            Ok(ciborium::Value::Map(sorted))
+        }
+        ciborium::Value::Tag(tag, inner) => Ok(ciborium::Value::Tag(
+            tag,
+            Box::new(canonicalize_cbor_value(*inner)?),
+        )),
+        ciborium::Value::Float(f) if f.is_nan() => Err(SpaceError::Serialization {
+            reason: "NaN float forbidden in canonical CBOR".into(),
+        }),
+        other => Ok(other),
+    }
+}
+
+/// Serialize a value to RFC 8949 §4.2 deterministic canonical CBOR bytes.
+pub fn canonical_cbor<T: Serialize>(value: &T) -> Result<Vec<u8>> {
+    let raw_val = ciborium::Value::serialized(value).map_err(|e| SpaceError::Serialization {
+        reason: format!("CBOR value conversion failed: {e}"),
+    })?;
+    let canon_val = canonicalize_cbor_value(raw_val)?;
+    let out = encode_raw_cbor_value(&canon_val)?;
     debug_assert_ne!(out.len(), 0);
     Ok(out)
 }
 
-fn build_signature_transcript(record_tag: &str, cbor_payload: &[u8]) -> Vec<u8> {
-    assert_ne!(record_tag, "");
-    assert!(record_tag.is_ascii());
+fn build_signature_transcript(record_tag: &str, cbor_payload: &[u8]) -> Result<Vec<u8>> {
+    if record_tag.is_empty() || !record_tag.is_ascii() || record_tag.contains('\0') {
+        return Err(SpaceError::Validation {
+            reason: "signature record_tag must be non-empty ASCII without NUL".into(),
+        });
+    }
     let mut transcript =
         Vec::with_capacity(SIG_DOMAIN_PREFIX.len() + record_tag.len() + 1 + cbor_payload.len());
     transcript.extend_from_slice(SIG_DOMAIN_PREFIX);
     transcript.extend_from_slice(record_tag.as_bytes());
     transcript.push(0);
     transcript.extend_from_slice(cbor_payload);
-    transcript
+    Ok(transcript)
 }
 
 /// Hybrid `ML-DSA-65 + Ed25519` signing keypair backed by 32-byte zeroizing seeds.
@@ -180,7 +233,7 @@ impl HybridSigningKeyPair {
     /// Sign a domain-separated record transcript:
     /// `b"kleya-space-sig-v1\0" || record_tag || b"\0" || cbor_payload`.
     pub fn sign_record(&self, record_tag: &str, cbor_payload: &[u8]) -> Result<HybridSignature> {
-        let transcript = build_signature_transcript(record_tag, cbor_payload);
+        let transcript = build_signature_transcript(record_tag, cbor_payload)?;
         let mut pq_sig = vec![0u8; ML_DSA_65_SIG_BYTES];
         let written =
             self.mldsa65
@@ -209,7 +262,7 @@ pub fn verify_hybrid_signature(
 ) -> Result<()> {
     let (mldsa_pub, ed_pub) = public_key.decode_raw()?;
     let (mldsa_sig, ed_sig) = signature.decode_raw()?;
-    let transcript = build_signature_transcript(record_tag, cbor_payload);
+    let transcript = build_signature_transcript(record_tag, cbor_payload)?;
 
     UnparsedPublicKey::new(&ML_DSA_65, &mldsa_pub)
         .verify(&transcript, &mldsa_sig)

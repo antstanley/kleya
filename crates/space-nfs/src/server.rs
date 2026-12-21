@@ -369,7 +369,7 @@ async fn handle_nfs(ctx: &ServerCtx, call: &RpcCall<'_>) -> Vec<u8> {
             let Ok(fh_res) = decode_fh(&mut r, ctx.mount_id) else {
                 return build_accepted_reply(call.xid, AcceptStat::GarbageArgs, &[]);
             };
-            let (Ok(offset), Ok(_count), Ok(_stable), Ok(data)) = (
+            let (Ok(offset), Ok(count), Ok(_stable), Ok(data)) = (
                 r.read_u64(),
                 r.read_u32(),
                 r.read_u32(),
@@ -378,19 +378,37 @@ async fn handle_nfs(ctx: &ServerCtx, call: &RpcCall<'_>) -> Vec<u8> {
                 return build_accepted_reply(call.xid, AcceptStat::GarbageArgs, &[]);
             };
             match fh_res {
-                Ok(ino) => match ctx.vfs.write(ino, offset, &data).await {
-                    Ok(res) => {
-                        w.write_u32(NfsStat3::Ok as u32);
-                        res.file_wcc.encode(&mut w);
-                        w.write_u32(res.count);
-                        w.write_u32(FILE_SYNC);
-                        w.write_fixed_opaque(&ctx.write_verf);
+                Ok(ino) => {
+                    if (count as usize) != data.len() {
+                        w.write_u32(NfsStat3::Inval as u32);
+                        let attr = ctx.vfs.getattr(ino).ok();
+                        match attr {
+                            Some(a) => {
+                                w.write_bool(true);
+                                a.to_wcc_attr().encode(&mut w);
+                                encode_post_op_attr(&mut w, Some(&a));
+                            }
+                            None => {
+                                w.write_bool(false);
+                                w.write_bool(false);
+                            }
+                        }
+                        return build_accepted_reply(call.xid, AcceptStat::Success, &w.into_bytes());
                     }
-                    Err((stat, wcc)) => {
-                        w.write_u32(stat as u32);
-                        wcc.encode(&mut w);
+                    match ctx.vfs.write(ino, offset, &data).await {
+                        Ok(res) => {
+                            w.write_u32(NfsStat3::Ok as u32);
+                            res.file_wcc.encode(&mut w);
+                            w.write_u32(res.count);
+                            w.write_u32(FILE_SYNC);
+                            w.write_fixed_opaque(&ctx.write_verf);
+                        }
+                        Err((stat, wcc)) => {
+                            w.write_u32(stat as u32);
+                            wcc.encode(&mut w);
+                        }
                     }
-                },
+                }
                 Err(stat) => {
                     w.write_u32(stat as u32);
                     w.write_bool(false);
@@ -411,6 +429,7 @@ async fn handle_nfs(ctx: &ServerCtx, call: &RpcCall<'_>) -> Vec<u8> {
                     match ctx
                         .vfs
                         .create(dir_ino, &name, how, call.cred.uid, call.cred.gid)
+                        .await
                     {
                         Ok(created) => {
                             w.write_u32(NfsStat3::Ok as u32);
@@ -632,56 +651,79 @@ async fn handle_nfs(ctx: &ServerCtx, call: &RpcCall<'_>) -> Vec<u8> {
             let Ok(fh_res) = decode_fh(&mut r, ctx.mount_id) else {
                 return build_accepted_reply(call.xid, AcceptStat::GarbageArgs, &[]);
             };
-            let attr = fh_res.ok().and_then(|ino| ctx.vfs.getattr(ino).ok());
-            w.write_u32(NfsStat3::Ok as u32);
-            encode_post_op_attr(&mut w, attr.as_ref());
-            let total_bytes: u64 = 1_099_511_627_776; // 1 TiB logical sparse space
-            w.write_u64(total_bytes);
-            w.write_u64(total_bytes / 2);
-            w.write_u64(total_bytes / 2);
-            w.write_u64(10_000_000);
-            w.write_u64(9_000_000);
-            w.write_u64(9_000_000);
-            w.write_u32(0); // invarsec
+            match fh_res.and_then(|ino| ctx.vfs.getattr(ino)) {
+                Ok(attr) => {
+                    w.write_u32(NfsStat3::Ok as u32);
+                    encode_post_op_attr(&mut w, Some(&attr));
+                    let total_bytes: u64 = 1_099_511_627_776; // 1 TiB logical sparse space
+                    w.write_u64(total_bytes);
+                    w.write_u64(total_bytes / 2);
+                    w.write_u64(total_bytes / 2);
+                    w.write_u64(10_000_000);
+                    w.write_u64(9_000_000);
+                    w.write_u64(9_000_000);
+                    w.write_u32(0); // invarsec
+                }
+                Err(stat) => {
+                    w.write_u32(stat as u32);
+                    encode_post_op_attr(&mut w, None);
+                }
+            }
             build_accepted_reply(call.xid, AcceptStat::Success, &w.into_bytes())
         }
         nfs_proc::FSINFO => {
             let Ok(fh_res) = decode_fh(&mut r, ctx.mount_id) else {
                 return build_accepted_reply(call.xid, AcceptStat::GarbageArgs, &[]);
             };
-            let attr = fh_res.ok().and_then(|ino| ctx.vfs.getattr(ino).ok());
-            w.write_u32(NfsStat3::Ok as u32);
-            encode_post_op_attr(&mut w, attr.as_ref());
-            w.write_u32(1_048_576); // rtmax
-            w.write_u32(65_536); // rtpref
-            w.write_u32(4_096); // rtmult
-            w.write_u32(1_048_576); // wtmax
-            w.write_u32(65_536); // wtpref
-            w.write_u32(4_096); // wtmult
-            w.write_u32(65_536); // dtpref
-            w.write_u64(u64::MAX / 2); // maxfilesize
-            w.write_u32(0); // time_delta.seconds
-            w.write_u32(1); // time_delta.nseconds
-            w.write_u32(FSF3_LINK | FSF3_SYMLINK | FSF3_HOMOGENEOUS | FSF3_CANSETTIME);
+            match fh_res.and_then(|ino| ctx.vfs.getattr(ino)) {
+                Ok(attr) => {
+                    w.write_u32(NfsStat3::Ok as u32);
+                    encode_post_op_attr(&mut w, Some(&attr));
+                    w.write_u32(1_048_576); // rtmax
+                    w.write_u32(65_536); // rtpref
+                    w.write_u32(4_096); // rtmult
+                    w.write_u32(1_048_576); // wtmax
+                    w.write_u32(65_536); // wtpref
+                    w.write_u32(4_096); // wtmult
+                    w.write_u32(65_536); // dtpref
+                    w.write_u64(u64::MAX / 2); // maxfilesize
+                    w.write_u32(0); // time_delta.seconds
+                    w.write_u32(1); // time_delta.nseconds
+                    w.write_u32(FSF3_LINK | FSF3_SYMLINK | FSF3_HOMOGENEOUS | FSF3_CANSETTIME);
+                }
+                Err(stat) => {
+                    w.write_u32(stat as u32);
+                    encode_post_op_attr(&mut w, None);
+                }
+            }
             build_accepted_reply(call.xid, AcceptStat::Success, &w.into_bytes())
         }
         nfs_proc::PATHCONF => {
             let Ok(fh_res) = decode_fh(&mut r, ctx.mount_id) else {
                 return build_accepted_reply(call.xid, AcceptStat::GarbageArgs, &[]);
             };
-            let attr = fh_res.ok().and_then(|ino| ctx.vfs.getattr(ino).ok());
-            w.write_u32(NfsStat3::Ok as u32);
-            encode_post_op_attr(&mut w, attr.as_ref());
-            w.write_u32(32_000); // linkmax
-            w.write_u32(255); // name_max
-            w.write_bool(true); // no_trunc
-            w.write_bool(false); // chown_restricted
-            w.write_bool(false); // case_insensitive
-            w.write_bool(true); // case_preserving
+            match fh_res.and_then(|ino| ctx.vfs.getattr(ino)) {
+                Ok(attr) => {
+                    w.write_u32(NfsStat3::Ok as u32);
+                    encode_post_op_attr(&mut w, Some(&attr));
+                    w.write_u32(32_000); // linkmax
+                    w.write_u32(255); // name_max
+                    w.write_bool(true); // no_trunc
+                    w.write_bool(false); // chown_restricted
+                    w.write_bool(false); // case_insensitive
+                    w.write_bool(true); // case_preserving
+                }
+                Err(stat) => {
+                    w.write_u32(stat as u32);
+                    encode_post_op_attr(&mut w, None);
+                }
+            }
             build_accepted_reply(call.xid, AcceptStat::Success, &w.into_bytes())
         }
         nfs_proc::COMMIT => {
-            let Ok(fh_res) = decode_fh(&mut r, ctx.mount_id) else {
+            let (Ok(fh_res), Ok(_offset), Ok(_count)) =
+                (decode_fh(&mut r, ctx.mount_id), r.read_u64(), r.read_u32())
+            else {
                 return build_accepted_reply(call.xid, AcceptStat::GarbageArgs, &[]);
             };
             match fh_res.and_then(|ino| ctx.vfs.getattr(ino)) {

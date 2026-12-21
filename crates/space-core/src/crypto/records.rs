@@ -56,8 +56,9 @@ pub fn verify_key_check_tag(
 /// Verify signer authority for member-signed records per `01-domain-model.md`:
 /// - If `grant` is `None`, `signer_public_key` MUST hash to `space_id` (root signer).
 /// - If `grant` is `Some(g)`, `g` MUST verify under `root_public_key`, match `space_id`,
-///   `signer_public_key`, optional `expected_member`, not be expired at `now_unix`, and
-///   satisfy writer/workspace scope when `require_writer` is `true`.
+///   `signer_public_key`, optional `expected_member`, not be expired at `now_unix`, have
+///   covered `record_timestamp` (`g.issued_at <= ts < g.expires_at`), and satisfy
+///   writer/workspace scope when `require_writer` is `true`.
 #[allow(clippy::too_many_arguments)]
 fn verify_member_authority(
     space_id: &SpaceId,
@@ -67,6 +68,7 @@ fn verify_member_authority(
     expected_member: Option<&IrohEndpointId>,
     require_writer: bool,
     workspace_scope: Option<&WorkspaceName>,
+    record_timestamp: Option<u64>,
     now_unix: u64,
 ) -> Result<()> {
     if root_public_key.space_id()? != *space_id {
@@ -85,6 +87,22 @@ fn verify_member_authority(
         }
         Some(g) => {
             verify_space_grant(g, space_id, root_public_key, now_unix)?;
+            if let Some(ts) = record_timestamp {
+                if ts < g.issued_at {
+                    return Err(SpaceError::Unauthorized {
+                        reason: format!(
+                            "record timestamp {ts} precedes SpaceGrant.issued_at {}",
+                            g.issued_at
+                        ),
+                    });
+                }
+                if ts >= g.expires_at {
+                    return Err(SpaceError::GrantExpired {
+                        expires_at: g.expires_at,
+                        now: ts,
+                    });
+                }
+            }
             if g.member_public_key != *signer_public_key {
                 return Err(SpaceError::Unauthorized {
                     reason: "signer_public_key does not match SpaceGrant.member_public_key".into(),
@@ -271,6 +289,12 @@ pub fn verify_space_grant(
             reason: format!("unsupported SpaceGrant version {}", grant.version),
         });
     }
+    if grant.expires_at <= grant.issued_at {
+        return Err(SpaceError::Validation {
+            reason: "SpaceGrant.expires_at must be greater than issued_at".into(),
+        });
+    }
+    let _ = grant.member_public_key.decode_raw()?;
     if grant.space_id != *expected_space_id || root_public_key.space_id()? != *expected_space_id {
         return Err(SpaceError::Unauthorized {
             reason: "SpaceGrant space_id mismatch".into(),
@@ -366,6 +390,7 @@ pub fn verify_peer_presence(
         Some(&record.endpoint_id),
         false,
         None,
+        Some(record.updated_at),
         now_unix,
     )?;
     let payload = canonical_cbor(&PeerPresenceBody {
@@ -464,14 +489,25 @@ pub fn verify_workspace_lease(
             reason: "WorkspaceLease space_id mismatch".into(),
         });
     }
+    if lease.grant.is_some() {
+        if let Some(holder_pk) = &lease.holder_public_key {
+            if *holder_pk != lease.signer_public_key {
+                return Err(SpaceError::Unauthorized {
+                    reason: "WorkspaceLease holder_public_key must match grant-bound signer_public_key"
+                        .into(),
+                });
+            }
+        }
+    }
     verify_member_authority(
         expected_space_id,
         root_public_key,
         &lease.signer_public_key,
         lease.grant.as_ref(),
-        None,
+        lease.holder.as_ref(),
         true,
         Some(&lease.workspace),
+        Some(lease.updated_at),
         now_unix,
     )?;
     let payload = canonical_cbor(&WorkspaceLeaseBody {
@@ -569,6 +605,7 @@ pub fn verify_slice_root(
         Some(&record.author_endpoint),
         true,
         None,
+        Some(record.updated_at),
         now_unix,
     )?;
     let payload = canonical_cbor(&SliceRootBody {
@@ -651,6 +688,7 @@ pub fn verify_op_head_record(
         None,
         true,
         Some(&record.workspace),
+        Some(record.created_at),
         now_unix,
     )?;
     let payload = canonical_cbor(&OpHeadRecordBody {
@@ -755,6 +793,7 @@ pub fn verify_snapshot_header(
         Some(&hdr.author_endpoint),
         true,
         hdr.workspace.as_ref(),
+        Some(hdr.created_at),
         now_unix,
     )?;
     let payload = canonical_cbor(&SnapshotHeaderBody {
@@ -822,9 +861,10 @@ pub fn sign_commit_signing_cert(
         });
     }
     if let Some(g) = &grant {
-        if expires_at > g.expires_at {
+        if issued_at < g.issued_at || expires_at > g.expires_at {
             return Err(SpaceError::Validation {
-                reason: "CommitSigningCert.expires_at cannot exceed SpaceGrant.expires_at".into(),
+                reason: "CommitSigningCert validity window must fit inside SpaceGrant validity"
+                    .into(),
             });
         }
     }
@@ -886,12 +926,25 @@ pub fn verify_commit_signing_cert(
             actual: cert.commit_public_key.commit_cert_id()?.to_hex(),
         });
     }
+    if cert.expires_at <= cert.issued_at {
+        return Err(SpaceError::Validation {
+            reason: "CommitSigningCert.expires_at must be > issued_at".into(),
+        });
+    }
     if let Some(g) = &cert.grant {
-        if cert.expires_at > g.expires_at {
+        if cert.issued_at < g.issued_at || cert.expires_at > g.expires_at {
             return Err(SpaceError::Unauthorized {
-                reason: "CommitSigningCert expires_at exceeds SpaceGrant.expires_at".into(),
+                reason: "CommitSigningCert validity window exceeds SpaceGrant bounds".into(),
             });
         }
+    }
+    if at_unix < cert.issued_at {
+        return Err(SpaceError::Unauthorized {
+            reason: format!(
+                "timestamp {at_unix} precedes CommitSigningCert.issued_at {}",
+                cert.issued_at
+            ),
+        });
     }
     if at_unix >= cert.expires_at {
         return Err(SpaceError::GrantExpired {
@@ -907,6 +960,7 @@ pub fn verify_commit_signing_cert(
         Some(&cert.holder),
         true,
         Some(&cert.workspace),
+        Some(cert.issued_at),
         at_unix,
     )?;
     let payload = canonical_cbor(&CommitSigningCertBody {
@@ -984,7 +1038,7 @@ pub fn sign_commit_attestation(
         created_at,
     })?;
     let signature = commit_signer.sign_record("commit-attestation", &payload)?;
-    Ok(CommitAttestation {
+    let att = CommitAttestation {
         version: 1,
         space_id,
         workspace,
@@ -996,16 +1050,14 @@ pub fn sign_commit_attestation(
         commit_id,
         created_at,
         signature,
-    })
+    };
+    att.validate_shape()?;
+    Ok(att)
 }
 
 /// Verify a [`CommitAttestation`] under its bound [`CommitSigningCert::commit_public_key`].
 pub fn verify_commit_attestation(att: &CommitAttestation, cert: &CommitSigningCert) -> Result<()> {
-    if att.version != 1 || att.epoch == 0 {
-        return Err(SpaceError::Validation {
-            reason: "invalid CommitAttestation version or epoch".into(),
-        });
-    }
+    att.validate_shape()?;
     if att.space_id != cert.space_id
         || att.workspace != cert.workspace
         || att.epoch != cert.epoch
@@ -1059,6 +1111,11 @@ pub fn sign_git_ref_lock(
     expires_at: u64,
     grant: Option<SpaceGrant>,
 ) -> Result<GitRefLock> {
+    if expires_at <= acquired_at {
+        return Err(SpaceError::Validation {
+            reason: "GitRefLock.expires_at must be greater than acquired_at".into(),
+        });
+    }
     let signer_public_key = signer.public_key().clone();
     let payload = canonical_cbor(&GitRefLockBody {
         space_id: &space_id,
@@ -1089,6 +1146,11 @@ pub fn verify_git_ref_lock(
     root_public_key: &HybridSigningPublicKey,
     now_unix: u64,
 ) -> Result<()> {
+    if lock.expires_at <= lock.acquired_at {
+        return Err(SpaceError::Validation {
+            reason: "GitRefLock.expires_at must be greater than acquired_at".into(),
+        });
+    }
     if lock.space_id != *expected_space_id {
         return Err(SpaceError::Unauthorized {
             reason: "GitRefLock space_id mismatch".into(),
@@ -1102,6 +1164,7 @@ pub fn verify_git_ref_lock(
         Some(&lock.holder),
         true,
         Some(&lock.workspace),
+        Some(lock.acquired_at),
         now_unix,
     )?;
     let payload = canonical_cbor(&GitRefLockBody {
@@ -1199,6 +1262,7 @@ pub fn verify_quarantine_record(
         Some(&record.holder),
         true,
         Some(&record.workspace),
+        Some(record.created_at),
         now_unix,
     )?;
     let payload = canonical_cbor(&QuarantineRecordBody {

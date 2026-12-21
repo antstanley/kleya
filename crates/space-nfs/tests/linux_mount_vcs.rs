@@ -7,8 +7,11 @@
 #[cfg(target_os = "linux")]
 mod linux_e2e {
     use space_core::{
-        crypto::{random_bytes, sign_commit_signing_cert, HybridSigningKeyPair},
-        model::{AuthorIdentity, IrohEndpointId, SpaceName, WorkspaceName},
+        crypto::{
+            random_bytes, sign_commit_signing_cert, sign_commit_sshsig_and_attest,
+            HybridSigningKeyPair,
+        },
+        model::{AuthorIdentity, CommitVcs, IrohEndpointId, SpaceName, WorkspaceName},
     };
     use space_nfs::{
         mount_space, unmount_space, ColdReadPolicy, EncryptedLocalStore, NfsServer,
@@ -146,6 +149,45 @@ mod linux_e2e {
             let allowed_text = fs::read_to_string(&allowed_path).unwrap();
             assert!(allowed_text.contains("linux-bot@example.com namespaces=\"git\""));
             assert!(fs::write(&allowed_path, b"hack").is_err());
+
+            // Verify real OpenSSH `ssh-keygen -Y verify` accepts our virtual `allowed_signers` + `SSHSIG`!
+            if Command::new("ssh-keygen").arg("-?").output().is_ok() {
+                let payload = b"tree 4b825dc642cb6eb9a060e54bf8d69288fbee4904\n\nSigned commit\n";
+                let signed = sign_commit_sshsig_and_attest(
+                    &commit_kp,
+                    &cert,
+                    CommitVcs::Git,
+                    payload,
+                    None,
+                    1_760_000_100,
+                )
+                .unwrap();
+                let sig_tmp = state_for_test.join("test_commit.sig");
+                let msg_tmp = state_for_test.join("test_commit.msg");
+                fs::write(&sig_tmp, &signed.sshsig_pem).unwrap();
+                fs::write(&msg_tmp, payload).unwrap();
+                let msg_file = fs::File::open(&msg_tmp).unwrap();
+                run_ok(
+                    Command::new("ssh-keygen")
+                        .args([
+                            "-Y",
+                            "verify",
+                            "-f",
+                            &allowed_path.display().to_string(),
+                            "-I",
+                            "linux-bot@example.com",
+                            "-n",
+                            "git",
+                            "-O",
+                            "verify-time=20251009120000Z",
+                            "-s",
+                            &sig_tmp.display().to_string(),
+                        ])
+                        .stdin(msg_file),
+                );
+                let _ = fs::remove_file(&sig_tmp);
+                let _ = fs::remove_file(&msg_tmp);
+            }
 
             // 2. Direct file creation in `repo/` outside `.git`/`.jj` fails with EACCES.
             assert!(fs::write(mp_for_test.join("repo/forbidden.txt"), b"no").is_err());

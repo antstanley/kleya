@@ -468,7 +468,7 @@ impl AuthorIdentity {
     pub fn validate(&self) -> Result<()> {
         if self.author_name.is_empty()
             || self.author_name.len() > AUTHOR_FIELD_BYTES_MAX
-            || self.author_name.bytes().any(|b| b < 0x20 || b == 0x7f)
+            || self.author_name.chars().any(char::is_control)
         {
             return Err(SpaceError::Validation {
                 reason: "author_name must be 1..=256 bytes without control characters".into(),
@@ -478,8 +478,8 @@ impl AuthorIdentity {
             || self.author_email.len() > AUTHOR_FIELD_BYTES_MAX
             || self
                 .author_email
-                .bytes()
-                .any(|b| b <= 0x20 || b == 0x7f || b.is_ascii_whitespace())
+                .chars()
+                .any(|c| c.is_control() || c.is_whitespace())
         {
             return Err(SpaceError::Validation {
                 reason: "author_email must be 3..=256 bytes without control chars or whitespace"

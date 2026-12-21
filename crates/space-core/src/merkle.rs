@@ -8,12 +8,15 @@ use crate::{
         kdf::{frame_nonce, SpaceDomainKeys},
     },
     error::{Result, SpaceError},
-    limits::{AEAD_SALT_BYTES, INLINE_FILE_BYTES_MAX, SINGLE_CHUNK_BYTES_MAX},
+    limits::{
+        AEAD_SALT_BYTES, INLINE_FILE_BYTES_MAX, SINGLE_CHUNK_BYTES_MAX,
+        SNAPSHOT_DECOMPRESSED_BYTES_MAX,
+    },
     model::{Blake3Digest, ChunkRef, InodeEntry, InodePayload, SnapshotHeader},
 };
 use base64::{engine::general_purpose::STANDARD as B64, Engine as _};
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::{collections::BTreeMap, io::Read as _};
 
 const SNAP_AAD: &[u8] = b"kleya-space-snap-v1";
 const SNAP_ZSTD_LEVEL: i32 = 3;
@@ -28,6 +31,123 @@ pub struct SnapshotBundle {
     pub directories: BTreeMap<Blake3Digest, Vec<InodeEntry>>,
     /// Map from `manifest_blake3` to file chunk lists.
     pub manifests: BTreeMap<Blake3Digest, Vec<ChunkRef>>,
+}
+
+impl SnapshotBundle {
+    /// Verify full Merkle integrity of header, directory tables, and chunk manifests.
+    pub fn validate_merkle(&self) -> Result<()> {
+        self.header.validate_shape()?;
+        if !self.directories.contains_key(&self.header.root_tree) {
+            return Err(SpaceError::Validation {
+                reason: "SnapshotBundle.directories missing header.root_tree".into(),
+            });
+        }
+        for (expected_dir_b3, entries) in &self.directories {
+            for pair in entries.windows(2) {
+                if pair[0].name >= pair[1].name {
+                    return Err(SpaceError::Validation {
+                        reason: "SnapshotBundle directory entries must be strictly sorted and unique"
+                            .into(),
+                    });
+                }
+            }
+            for entry in entries {
+                entry.validate()?;
+                match &entry.payload {
+                    InodePayload::Dir { children_blake3 } => {
+                        if !self.directories.contains_key(children_blake3) {
+                            return Err(SpaceError::Validation {
+                                reason: format!(
+                                    "SnapshotBundle missing child directory {children_blake3}"
+                                ),
+                            });
+                        }
+                    }
+                    InodePayload::Chunked { manifest_blake3 } => {
+                        let Some(chunks) = self.manifests.get(manifest_blake3) else {
+                            return Err(SpaceError::Validation {
+                                reason: format!(
+                                    "SnapshotBundle missing chunk manifest {manifest_blake3}"
+                                ),
+                            });
+                        };
+                        let total_len: u64 = chunks.iter().map(|c| u64::from(c.len)).sum();
+                        if total_len != entry.size {
+                            return Err(SpaceError::Validation {
+                                reason: "InodeEntry.size does not match chunk manifest total length"
+                                    .into(),
+                            });
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            let actual_dir_b3 = hash_directory(entries)?;
+            if actual_dir_b3 != *expected_dir_b3 {
+                return Err(SpaceError::IntegrityMismatch {
+                    expected: expected_dir_b3.to_hex(),
+                    actual: actual_dir_b3.to_hex(),
+                });
+            }
+        }
+        for (expected_man_b3, chunks) in &self.manifests {
+            if chunks.is_empty() {
+                return Err(SpaceError::Validation {
+                    reason: "SnapshotBundle chunk manifest must not be empty".into(),
+                });
+            }
+            let mut expected_offset = 0u64;
+            for c in chunks {
+                c.validate()?;
+                if c.offset != expected_offset {
+                    return Err(SpaceError::Validation {
+                        reason: "ChunkRef offsets in manifest must be contiguous from 0".into(),
+                    });
+                }
+                expected_offset = expected_offset.checked_add(u64::from(c.len)).ok_or_else(|| {
+                    SpaceError::Validation {
+                        reason: "ChunkRef offset overflow".into(),
+                    }
+                })?;
+            }
+            let actual_man_b3 = hash_manifest(chunks)?;
+            if actual_man_b3 != *expected_man_b3 {
+                return Err(SpaceError::IntegrityMismatch {
+                    expected: expected_man_b3.to_hex(),
+                    actual: actual_man_b3.to_hex(),
+                });
+            }
+        }
+        Ok(())
+    }
+}
+
+pub(crate) fn decompress_zstd_bounded(
+    compressed: &[u8],
+    max_bytes: usize,
+    kind: &'static str,
+) -> Result<Vec<u8>> {
+    let decoder = zstd::stream::read::Decoder::new(compressed).map_err(|e| {
+        SpaceError::Compression {
+            reason: format!("{kind} zstd decoder init failed: {e}"),
+        }
+    })?;
+    let limit = (max_bytes as u64).saturating_add(1);
+    let mut out = Vec::new();
+    decoder
+        .take(limit)
+        .read_to_end(&mut out)
+        .map_err(|e| SpaceError::Compression {
+            reason: format!("{kind} zstd decompression failed: {e}"),
+        })?;
+    if out.len() > max_bytes {
+        return Err(SpaceError::PayloadTooLarge {
+            kind,
+            bytes: out.len(),
+            max: max_bytes,
+        });
+    }
+    Ok(out)
 }
 
 /// Output of indexing a regular file's bytes according to the 3-tier size thresholds.
@@ -58,6 +178,13 @@ pub struct ChunkReadSlice {
 pub fn hash_directory(entries: &[InodeEntry]) -> Result<Blake3Digest> {
     let mut sorted = entries.to_vec();
     sorted.sort_by(|a, b| a.name.cmp(&b.name));
+    for pair in sorted.windows(2) {
+        if pair[0].name == pair[1].name {
+            return Err(SpaceError::Validation {
+                reason: format!("duplicate directory entry name '{}'", pair[0].name),
+            });
+        }
+    }
     for entry in &sorted {
         entry.validate()?;
     }
@@ -176,8 +303,15 @@ pub fn chunks_for_range(chunks: &[ChunkRef], offset: u64, count: u64) -> Vec<Chu
 /// Encode a [`SnapshotBundle`] into an encrypted `.snap` object:
 /// `object_salt (32 B) || ChaCha20-Poly1305(k_obj, nonce=0, aad="kleya-space-snap-v1", zstd(cbor))`.
 pub fn encode_snapshot(keys: &SpaceDomainKeys, bundle: &SnapshotBundle) -> Result<Vec<u8>> {
-    bundle.header.validate_shape()?;
+    bundle.validate_merkle()?;
     let cbor = canonical_cbor(bundle)?;
+    if cbor.len() > SNAPSHOT_DECOMPRESSED_BYTES_MAX {
+        return Err(SpaceError::PayloadTooLarge {
+            kind: "snapshot CBOR",
+            bytes: cbor.len(),
+            max: SNAPSHOT_DECOMPRESSED_BYTES_MAX,
+        });
+    }
     let compressed =
         zstd::bulk::compress(&cbor, SNAP_ZSTD_LEVEL).map_err(|e| SpaceError::Compression {
             reason: format!("snapshot zstd compression failed: {e}"),
@@ -211,14 +345,12 @@ pub fn decode_snapshot(keys: &SpaceDomainKeys, bytes: &[u8]) -> Result<SnapshotB
     let nonce = frame_nonce(0);
     let compressed = open_aead(&k_obj, &nonce, SNAP_AAD, &bytes[AEAD_SALT_BYTES..])?;
     let cbor =
-        zstd::stream::decode_all(compressed.as_slice()).map_err(|e| SpaceError::Compression {
-            reason: format!("snapshot zstd decompression failed: {e}"),
-        })?;
+        decompress_zstd_bounded(&compressed, SNAPSHOT_DECOMPRESSED_BYTES_MAX, "snapshot")?;
     let bundle: SnapshotBundle =
         ciborium::from_reader(cbor.as_slice()).map_err(|e| SpaceError::Serialization {
             reason: format!("snapshot CBOR decoding failed: {e}"),
         })?;
-    bundle.header.validate_shape()?;
+    bundle.validate_merkle()?;
     Ok(bundle)
 }
 

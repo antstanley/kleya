@@ -7,7 +7,7 @@ use crate::{
         kdf::{s3_keys, SpaceDomainKeys},
         records::{
             sign_git_ref_lock, sign_quarantine_record, sign_workspace_lease, verify_git_ref_lock,
-            verify_workspace_lease,
+            verify_space_grant, verify_workspace_lease,
         },
     },
     error::{Result, SpaceError},
@@ -131,10 +131,14 @@ impl<'a> WorkspaceLeaseManager<'a> {
     }
 
     /// Fetch and verify the current [`WorkspaceLease`] and its S3 `ETag`.
+    ///
+    /// Persisted S3 leases are verified against the timestamp at which they were signed
+    /// (`lease.updated_at`), so workspaces remain recoverable via `attach` / `--takeover`
+    /// even after a prior node's 24-hour `SpaceGrant` has expired.
     pub async fn fetch(
         &self,
         workspace: &WorkspaceName,
-        now_unix: u64,
+        _now_unix: u64,
     ) -> Result<Option<(WorkspaceLease, String)>> {
         let key = s3_keys::workspace_lease(self.keys, workspace);
         let Some(obj) = self.store.get(&key).await? else {
@@ -142,13 +146,20 @@ impl<'a> WorkspaceLeaseManager<'a> {
         };
         let env = decode_sealed_json(&obj.bytes)?;
         let lease: WorkspaceLease = open_envelope(self.keys, LEASE_AAD, &env)?;
-        verify_workspace_lease(&lease, &self.space_id, self.root_public_key, now_unix)?;
+        verify_workspace_lease(&lease, &self.space_id, self.root_public_key, lease.updated_at)?;
         if lease.workspace != *workspace {
             return Err(SpaceError::Unauthorized {
                 reason: "decrypted WorkspaceLease workspace name mismatch".into(),
             });
         }
         Ok(Some((lease, obj.etag)))
+    }
+
+    fn verify_acting_grant(&self, grant: Option<&SpaceGrant>, now_unix: u64) -> Result<()> {
+        if let Some(g) = grant {
+            verify_space_grant(g, &self.space_id, self.root_public_key, now_unix)?;
+        }
+        Ok(())
     }
 
     /// Create the initial lease record at `epoch = 1` using `If-None-Match: "*"`.
@@ -164,6 +175,7 @@ impl<'a> WorkspaceLeaseManager<'a> {
         initial_snapshot: Blake3Digest,
         now_unix: u64,
     ) -> Result<(WorkspaceLease, String)> {
+        self.verify_acting_grant(grant.as_ref(), now_unix)?;
         let holder_pk = holder.as_ref().map(|_| signer.public_key().clone());
         let lease = sign_workspace_lease(
             signer,
@@ -206,6 +218,7 @@ impl<'a> WorkspaceLeaseManager<'a> {
         takeover: bool,
         now_unix: u64,
     ) -> Result<(WorkspaceLease, String)> {
+        self.verify_acting_grant(grant.as_ref(), now_unix)?;
         let (current, etag) =
             self.fetch(workspace, now_unix)
                 .await?
@@ -263,6 +276,7 @@ impl<'a> WorkspaceLeaseManager<'a> {
         final_snapshot: Blake3Digest,
         now_unix: u64,
     ) -> Result<(WorkspaceLease, String)> {
+        self.verify_acting_grant(grant.as_ref(), now_unix)?;
         let (current, etag) =
             self.fetch(workspace, now_unix)
                 .await?
@@ -358,6 +372,7 @@ impl<'a> WorkspaceLeaseManager<'a> {
         dirty_snapshot: Blake3Digest,
         now_unix: u64,
     ) -> Result<FlushOutcome> {
+        self.verify_acting_grant(grant.as_ref(), now_unix)?;
         let updated = sign_workspace_lease(
             signer,
             self.space_id,
@@ -465,6 +480,9 @@ impl<'a> GitRefLockManager<'a> {
         workspace: WorkspaceName,
         now_unix: u64,
     ) -> Result<(GitRefLock, String)> {
+        if let Some(g) = grant.as_ref() {
+            verify_space_grant(g, &self.space_id, self.root_public_key, now_unix)?;
+        }
         let expires_at = now_unix.saturating_add(GIT_LOCK_TTL_SECONDS);
         let lock = sign_git_ref_lock(
             signer,
@@ -494,13 +512,14 @@ impl<'a> GitRefLockManager<'a> {
                 };
                 let existing_env = decode_sealed_json(&existing_obj.bytes)?;
                 let existing: GitRefLock = open_envelope(self.keys, GIT_LOCK_AAD, &existing_env)?;
-                // Note: stale lock recovery may encounter an expired grant; still check expires_at.
-                let _ = verify_git_ref_lock(
+                // Stale lock recovery verifies signature authority at `existing.acquired_at`
+                // while rejecting forged/unauthorized locks.
+                verify_git_ref_lock(
                     &existing,
                     &self.space_id,
                     self.root_public_key,
                     existing.acquired_at,
-                );
+                )?;
                 if now_unix < existing.expires_at {
                     return Err(SpaceError::Conflict {
                         reason: format!(

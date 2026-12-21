@@ -82,7 +82,7 @@ impl SpaceDomainKeys {
     /// Deterministically anonymize a sensitive identifier into a 64-char lowercase hex token.
     #[must_use]
     pub fn anonymize_token(&self, token: &str) -> String {
-        assert_ne!(token, "");
+        debug_assert_ne!(token, "");
         let mac = blake3::keyed_hash(&self.k_name, token.as_bytes())
             .to_hex()
             .to_string();
@@ -238,7 +238,7 @@ pub mod s3_keys {
         fenced_epoch: u64,
         holder: &IrohEndpointId,
     ) -> String {
-        assert!(fenced_epoch >= 1);
+        debug_assert!(fenced_epoch >= 1);
         let token = format!("{workspace}:{fenced_epoch}:{holder}");
         let mac = keys.anonymize_token(&token);
         format!("quarantine/{mac}.sealed")

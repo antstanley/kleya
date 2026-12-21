@@ -148,13 +148,21 @@ fn matches_pattern(pattern: &str, path: &str, segments: &[&str]) -> bool {
     path == pat || path.starts_with(&format!("{pat}/"))
 }
 
-/// Normalize a Space-relative POSIX path by stripping leading/trailing slashes and `.` segments.
+/// Normalize a Space-relative POSIX path by stripping leading/trailing slashes, `.` segments,
+/// and resolving lexical `..` segments clamped at the mount root.
 #[must_use]
 pub fn normalize_rel_path(path: &str) -> String {
-    path.split('/')
-        .filter(|seg| !seg.is_empty() && *seg != ".")
-        .collect::<Vec<_>>()
-        .join("/")
+    let mut stack: Vec<&str> = Vec::new();
+    for seg in path.split('/') {
+        match seg {
+            "" | "." => {}
+            ".." => {
+                let _ = stack.pop();
+            }
+            other => stack.push(other),
+        }
+    }
+    stack.join("/")
 }
 
 /// Return `true` when `rel_path` is the virtual read-only `allowed_signers` file.
@@ -231,7 +239,7 @@ pub fn route_path(rel_path: &str, ignore: &SpaceIgnore) -> SliceRoute {
         if git_rel == "worktrees" {
             return SliceRoute::RootVirtual;
         }
-        if git_rel == "kleya-space/allowed_signers" {
+        if git_rel == "kleya-space" || git_rel.starts_with("kleya-space/") {
             return SliceRoute::Coord {
                 read_only_virtual: true,
                 requires_git_ref_lock: false,

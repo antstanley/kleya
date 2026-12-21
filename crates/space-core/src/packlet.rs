@@ -17,8 +17,10 @@ use crate::{
     },
     error::{Result, SpaceError},
     limits::{
-        AEAD_SALT_BYTES, CHUNK_MAX_BYTES, PACKLET_MAGIC, PACKLET_MAX_BYTES, PACKLET_PREFIX_BYTES,
+        AEAD_SALT_BYTES, AEAD_TAG_BYTES, CHUNK_MAX_BYTES, PACKLET_HEADER_DECOMPRESSED_BYTES_MAX,
+        PACKLET_MAGIC, PACKLET_MAX_BYTES, PACKLET_PREFIX_BYTES,
     },
+    merkle::decompress_zstd_bounded,
     model::{Blake3Digest, PackletHeader, PackletIndexEntry},
 };
 use std::collections::BTreeMap;
@@ -207,6 +209,9 @@ fn seal_chunk_frames(
     Ok(sealed_frames)
 }
 
+const ZSTD_SKIPPABLE_MAGIC_LE: [u8; 4] = [0x50, 0x2A, 0x4D, 0x18];
+const SOLVE_HEADER_ATTEMPTS_MAX: usize = 8;
+
 fn solve_packlet_header(
     sealed_frames: &[SealedChunkFrame],
     k_obj: &[u8; 32],
@@ -214,7 +219,7 @@ fn solve_packlet_header(
     packlet_blake3: Blake3Digest,
 ) -> Result<(PackletHeader, Vec<u8>)> {
     let mut header_len_guess: u64 = 0;
-    loop {
+    for attempt in 0..SOLVE_HEADER_ATTEMPTS_MAX {
         let mut cursor = (PACKLET_PREFIX_BYTES as u64) + header_len_guess;
         let mut entries = Vec::with_capacity(sealed_frames.len());
         for (digest, uncompressed_len, frame) in sealed_frames {
@@ -238,11 +243,21 @@ fn solve_packlet_header(
             entries,
         };
         let hdr_cbor = canonical_cbor(&hdr)?;
-        let hdr_compressed = zstd::bulk::compress(&hdr_cbor, SPACK_ZSTD_LEVEL).map_err(|e| {
+        let mut hdr_compressed = zstd::bulk::compress(&hdr_cbor, SPACK_ZSTD_LEVEL).map_err(|e| {
             SpaceError::Compression {
                 reason: format!("packlet header zstd compression failed: {e}"),
             }
         })?;
+        let unpadded_sealed_len = (hdr_compressed.len() + AEAD_TAG_BYTES) as u64;
+        if unpadded_sealed_len < header_len_guess && header_len_guess - unpadded_sealed_len >= 8 {
+            // Append an RFC 8878 zstd skippable frame so non-monotonic LZ77 shrinkage
+            // terminates deterministically without shifting chunk offsets.
+            let pad_total = usize::try_from(header_len_guess - unpadded_sealed_len).unwrap_or(8);
+            let payload_len = u32::try_from(pad_total - 8).unwrap_or(0);
+            hdr_compressed.extend_from_slice(&ZSTD_SKIPPABLE_MAGIC_LE);
+            hdr_compressed.extend_from_slice(&payload_len.to_le_bytes());
+            hdr_compressed.resize(hdr_compressed.len() + (payload_len as usize), 0);
+        }
         let hdr_sealed = seal_aead(
             k_obj,
             &frame_nonce(0),
@@ -253,8 +268,16 @@ fn solve_packlet_header(
         if actual_len == header_len_guess {
             return Ok((hdr, hdr_sealed));
         }
-        header_len_guess = actual_len;
+        header_len_guess = if attempt >= 3 {
+            // Add 8 bytes of skippable-frame headroom to break any 1-7 byte compression cycle.
+            actual_len.max(header_len_guess).saturating_add(8)
+        } else {
+            actual_len
+        };
     }
+    Err(SpaceError::Compression {
+        reason: "packlet header offset solver failed to converge within 8 attempts".into(),
+    })
 }
 
 /// Parse the 40-byte unencrypted `.spack` prefix (`magic`, `header_frame_len`, `object_salt`).
@@ -293,10 +316,11 @@ pub fn decode_header(
         &header_aad(object_salt),
         header_frame_bytes,
     )?;
-    let cbor =
-        zstd::stream::decode_all(compressed.as_slice()).map_err(|e| SpaceError::Compression {
-            reason: format!("packlet header decompression failed: {e}"),
-        })?;
+    let cbor = decompress_zstd_bounded(
+        &compressed,
+        PACKLET_HEADER_DECOMPRESSED_BYTES_MAX,
+        "packlet header",
+    )?;
     let header: PackletHeader =
         ciborium::from_reader(cbor.as_slice()).map_err(|e| SpaceError::Serialization {
             reason: format!("packlet header CBOR decoding failed: {e}"),
@@ -306,10 +330,40 @@ pub fn decode_header(
             reason: "invalid PackletHeader version or empty entries".into(),
         });
     }
+    let mut expected_cursor = (PACKLET_PREFIX_BYTES as u64)
+        .checked_add(header_frame_bytes.len() as u64)
+        .ok_or_else(|| SpaceError::Validation {
+            reason: "packlet header length overflow".into(),
+        })?;
     let mut digests = Vec::with_capacity(header.entries.len());
-    for entry in &header.entries {
+    for (i, entry) in header.entries.iter().enumerate() {
         entry.validate()?;
+        if i > 0 && header.entries[i - 1].chunk >= entry.chunk {
+            return Err(SpaceError::Validation {
+                reason: "PackletHeader entries must be strictly sorted by chunk digest".into(),
+            });
+        }
+        if entry.frame_offset != expected_cursor {
+            return Err(SpaceError::Validation {
+                reason: format!(
+                    "PackletHeader entry {i} non-contiguous frame_offset {} != {expected_cursor}",
+                    entry.frame_offset
+                ),
+            });
+        }
+        expected_cursor = expected_cursor
+            .checked_add(u64::from(entry.frame_len))
+            .ok_or_else(|| SpaceError::Validation {
+                reason: "packlet frame offset overflow".into(),
+            })?;
         digests.push(entry.chunk);
+    }
+    if expected_cursor > PACKLET_MAX_BYTES as u64 {
+        return Err(SpaceError::PayloadTooLarge {
+            kind: "packlet",
+            bytes: usize::try_from(expected_cursor).unwrap_or(usize::MAX),
+            max: PACKLET_MAX_BYTES,
+        });
     }
     let expected_packlet_b3 = compute_packlet_blake3(object_salt, &digests);
     if expected_packlet_b3 != header.packlet_blake3 {
@@ -390,7 +444,11 @@ pub fn decode_full_packlet(keys: &SpaceDomainKeys, bytes: &[u8]) -> Result<Decod
         let start = usize::try_from(entry.frame_offset).map_err(|_| SpaceError::Validation {
             reason: "frame_offset overflows usize".into(),
         })?;
-        let end = start.saturating_add(entry.frame_len as usize);
+        let end = start
+            .checked_add(entry.frame_len as usize)
+            .ok_or_else(|| SpaceError::Validation {
+                reason: "frame end overflows usize".into(),
+            })?;
         if end > bytes.len() {
             return Err(SpaceError::Crypto {
                 reason: "packlet truncated inside chunk frame".into(),
