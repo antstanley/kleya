@@ -4,34 +4,7 @@ Kleya is built around strict process and dependency isolation. Instead of shippi
 
 ## System topology
 
-```text
-  ┌─────────────────────────────────────────────────────────────────────────┐
-  │                       Operator Workstation                              │
-  │                                                                         │
-  │   kleya (CLI) ──── stdio JSON-RPC ────▶ kleya-node-<provider>           │
-  │      │                                  kleya-auth-<name>               │
-  │      │ AF_UNIX (0600, kleya-ipc v1)                                     │
-  │      ▼                                                                  │
-  │   kleyad (Core) ◀── AF_UNIX (0600) ──▶ kleya-spaced (optional, local)   │
-  │      │                                       │                          │
-  │      │                                       ▼ Loopback NFSv3           │
-  │      │                                   ~/space/<name>                 │
-  └──────┼──────────────────────────────────────────────────────────────────┘
-         │ QUIC / iroh 1.7 (direct UDP when possible, relay fallback)
-         │ ALPNs: kleya/core/1, kleya/node/1, kleya/space/1
-         ▼
-  ┌─────────────────────────────────────────────────────────────────────────┐
-  │                       Remote Compute Node                               │
-  │                                                                         │
-  │   kleyad (Core) ──── one-shot stdio ──▶ kleya-enroll-<provider> (opt.)  │
-  │      │                                                                  │
-  │      ├── AF_UNIX (0600) ──▶ kleya-noded (Nodes execution daemon)        │
-  │      └── AF_UNIX (0600) ──▶ kleya-spaced (Spaces daemon, optional)      │
-  │                                   │                                     │
-  │                                   ▼ Loopback NFSv3                      │
-  │                               /home/ec2-user/space/<name>               │
-  └─────────────────────────────────────────────────────────────────────────┘
-```
+![Kleya modular architecture](assets/architecture.svg)
 
 ## Core (`kleyad`)
 

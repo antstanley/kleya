@@ -8,6 +8,8 @@ All peer networking runs over outbound **iroh** QUIC tunnels managed by a single
 
 ## Architecture at a glance
 
+![Kleya modular architecture](docs/assets/architecture.svg)
+
 Kleya splits responsibilities cleanly across six focused binaries:
 
 | Binary | Role |
