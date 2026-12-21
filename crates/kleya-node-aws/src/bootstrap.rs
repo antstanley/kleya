@@ -321,7 +321,7 @@ pub fn render_node_bootstrap(spec: &NodeLaunchSpec, cfg: &AwsProviderConfig) -> 
 pub fn render_encoded_user_data(spec: &NodeLaunchSpec, cfg: &AwsProviderConfig) -> Result<String> {
     let script = render_node_bootstrap(spec, cfg)?;
     let encoded = encode_user_data(&script)?;
-    debug_assert!(!encoded.is_empty());
+    debug_assert_ne!(encoded, "");
     Ok(encoded)
 }
 

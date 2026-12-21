@@ -18,7 +18,7 @@ use node_core::{ProviderNode, ProviderNodeId, ProviderNodeState};
 ///
 /// Panics if `scope` is empty.
 pub fn map_instance(instance: &e::Instance, scope: &str) -> Result<ProviderNode> {
-    assert!(!scope.is_empty(), "scope must not be empty");
+    assert_ne!(scope, "", "scope must not be empty");
     let raw_id = instance
         .instance_id()
         .ok_or(AwsPluginError::MissingField("instance_id"))?;

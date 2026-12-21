@@ -47,7 +47,8 @@ pub async fn resolve_account(cfg: &SdkConfig) -> Result<String> {
 ///
 /// Panics if `account` or `region` is empty.
 pub fn parse_kms_partition<'a>(key_arn: &'a str, account: &str, region: &str) -> Result<&'a str> {
-    assert!(!account.is_empty() && !region.is_empty());
+    assert_ne!(account, "");
+    assert_ne!(region, "");
     let part = key_arn
         .split(':')
         .nth(1)
@@ -81,7 +82,8 @@ pub fn build_seal_encryption_context(
     controller: &str,
     node_endpoint: &str,
 ) -> HashMap<String, String> {
-    assert!(!partition.is_empty() && !host_id.is_empty());
+    assert_ne!(partition, "");
+    assert_ne!(host_id, "");
     let instance_arn = format!("arn:{partition}:ec2:{region}:{account}:instance/{host_id}");
     HashMap::from([
         ("purpose".into(), "kleya/enroll/1".into()),

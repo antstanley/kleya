@@ -111,8 +111,7 @@ impl RemoteArgv {
     /// Returns [`kleya_core::Error::ConfigInvalid`] if [`validate_argv`] fails.
     pub fn new(args: Vec<String>) -> Result<Self> {
         validate_argv(&args)?;
-        debug_assert!(!args.is_empty());
-        debug_assert!(args.len() <= ARGV_MAX_LEN);
+        debug_assert!((1..=ARGV_MAX_LEN).contains(&args.len()));
         Ok(Self(args))
     }
 

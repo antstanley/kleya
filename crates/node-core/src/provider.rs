@@ -36,7 +36,7 @@ impl ProviderNodeId {
                 "provider node id must be 1..=128 non-control bytes",
             ));
         }
-        debug_assert!(!raw.is_empty() && raw.len() <= PROVIDER_NODE_ID_MAX);
+        debug_assert!((1..=PROVIDER_NODE_ID_MAX).contains(&raw.len()));
         Ok(Self(raw))
     }
 

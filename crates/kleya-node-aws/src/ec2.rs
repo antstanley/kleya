@@ -99,7 +99,7 @@ pub fn preferred_subnet(subnets: &[e::Subnet]) -> Option<&str> {
 ///
 /// Panics if `vpc` is empty.
 pub fn validate_service_group(group: &e::SecurityGroup, vpc: &str) -> Result<SecurityGroupId> {
-    assert!(!vpc.is_empty(), "vpc id must not be empty");
+    assert_ne!(vpc, "", "vpc id must not be empty");
     let has_egress = group.ip_permissions_egress().iter().any(|rule| {
         rule.ip_protocol() == Some("-1")
             && rule

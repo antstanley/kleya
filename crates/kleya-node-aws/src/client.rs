@@ -14,7 +14,7 @@ pub async fn load_sdk_config(
     endpoint_url: Option<&str>,
     profile: Option<&str>,
 ) -> aws_config::SdkConfig {
-    assert!(!region.is_empty(), "AWS region must not be empty");
+    assert_ne!(region, "", "AWS region must not be empty");
     let mut loader =
         aws_config::defaults(BehaviorVersion::latest()).region(Region::new(region.to_owned()));
     if let Some(url) = endpoint_url {
