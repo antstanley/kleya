@@ -230,6 +230,7 @@ async fn cap_list_and_daemon_status_talk_to_kleyad_sock() {
 }
 
 #[tokio::test]
+#[allow(clippy::too_many_lines)]
 async fn space_status_sign_commit_and_exit_code_75_on_fenced_lease() {
     let (tmp, _bin_dir, run_dir, cfg_path) = setup_env_dir();
     let cap_sock =
