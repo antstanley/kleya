@@ -104,7 +104,10 @@ mod tests {
         let mut wire = Vec::new();
         send(&mut wire, "0123abcd4567").await?;
         assert_eq!(wire, b"\x0c0123abcd4567");
-        assert_eq!(receive(&mut &wire[..]).await?.as_deref(), Some("0123abcd4567"));
+        assert_eq!(
+            receive(&mut &wire[..]).await?.as_deref(),
+            Some("0123abcd4567")
+        );
         // Length-prefixed JSON frame starts with 0x00 high byte -> None
         assert_eq!(receive(&mut &b"\0\0\0\x02{}"[..]).await?, None);
         assert!(send(&mut Vec::new(), "").await.is_err());

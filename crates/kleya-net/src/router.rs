@@ -345,12 +345,12 @@ impl BusRouter {
         role: Option<u8>,
     ) -> std::result::Result<BusResponse, (BusErrorCode, String)> {
         let (conn, stream_id, route_key_prefix) = {
-            let mut sessions = self
-                .sessions
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner);
+            let mut sessions = self.sessions.lock().unwrap_or_else(PoisonError::into_inner);
             let Some(session) = sessions.get_mut(session_id) else {
-                return Err((BusErrorCode::NotFound, format!("unknown session {session_id}")));
+                return Err((
+                    BusErrorCode::NotFound,
+                    format!("unknown session {session_id}"),
+                ));
             };
             let id = session.next_stream_id;
             session.next_stream_id += 1;
@@ -420,8 +420,8 @@ impl BusRouter {
 
     fn allocate_session_id(&self) -> String {
         let seq = self.next_session_seq.fetch_add(1, Ordering::Relaxed);
-        let rand_suffix = random_32()
-            .map_or_else(|_| "0000000000000000".into(), |b| hex::encode(&b[..8]));
+        let rand_suffix =
+            random_32().map_or_else(|_| "0000000000000000".into(), |b| hex::encode(&b[..8]));
         format!("sess-{seq}-{rand_suffix}")
     }
 
@@ -493,8 +493,7 @@ impl BusRouter {
             }
             Lookup::Single { policy, notify_tx } => Some((policy, notify_tx, None)),
             Lookup::Multiplexed => {
-                let first_bi =
-                    tokio::time::timeout(ROUTE_KEY_READ_TIMEOUT, conn.accept_bi()).await;
+                let first_bi = tokio::time::timeout(ROUTE_KEY_READ_TIMEOUT, conn.accept_bi()).await;
                 let Ok(Ok((tx, mut rx))) = first_bi else {
                     conn.close(UNKNOWN_ROUTE_CLOSE_CODE.into(), b"missing route_key stream");
                     return None;
@@ -512,9 +511,7 @@ impl BusRouter {
                         .lock()
                         .unwrap_or_else(PoisonError::into_inner);
                     map.values()
-                        .find(|r| {
-                            r.descriptor.alpn.as_bytes() == alpn && r.route_key == Some(rk)
-                        })
+                        .find(|r| r.descriptor.alpn.as_bytes() == alpn && r.route_key == Some(rk))
                         .map(|r| (r.descriptor.auth_policy, r.notify_tx.clone()))
                 };
                 let Some((policy, notify_tx)) = found else {
@@ -537,7 +534,10 @@ impl BusRouter {
         let peer_ep = conn.remote_id();
         let verified_peer_pqc = self.verified_paired_pqc(&peer_ep);
         if policy == CapabilityAuthPolicy::PairedControllerOnly && verified_peer_pqc.is_none() {
-            conn.close(UNAUTHORIZED_CLOSE_CODE.into(), b"paired controller required");
+            conn.close(
+                UNAUTHORIZED_CLOSE_CODE.into(),
+                b"paired controller required",
+            );
             return;
         }
 
@@ -628,7 +628,9 @@ impl BusRouter {
         tokio::spawn(async move {
             let mut stream_seq: u64 = 1_000_000;
             while let Ok(rx) = conn.accept_uni().await {
-                let Ok(claim_token) = router_uni.stream_bridge.register(BridgedStream::UniRecv(rx))
+                let Ok(claim_token) = router_uni
+                    .stream_bridge
+                    .register(BridgedStream::UniRecv(rx))
                 else {
                     break;
                 };
@@ -665,9 +667,8 @@ impl BusServer {
         router: Arc<BusRouter>,
         core_handler: Option<Arc<dyn CoreSessionHandler>>,
     ) -> Result<Self> {
-        let control_listener = Arc::new(PrivateUnixListener::bind(
-            run_dir.join(KLEYAD_SOCKET_NAME),
-        )?);
+        let control_listener =
+            Arc::new(PrivateUnixListener::bind(run_dir.join(KLEYAD_SOCKET_NAME))?);
         let streams_listener = Arc::new(PrivateUnixListener::bind(
             run_dir.join(KLEYAD_STREAMS_SOCKET_NAME),
         )?);

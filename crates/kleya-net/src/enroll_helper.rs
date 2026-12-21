@@ -88,8 +88,8 @@ impl EnrollOpener for ProcessEnrollOpener {
     async fn open(&self, request: &EnrollOpenRequest) -> Result<Zeroizing<[u8; 32]>> {
         request.validate()?;
         let exe = verify_trusted_executable(&self.bin_dir, &self.binary_name())?;
-        let mut payload =
-            serde_json::to_vec(request).map_err(|_| failure("cannot encode enroll-open request"))?;
+        let mut payload = serde_json::to_vec(request)
+            .map_err(|_| failure("cannot encode enroll-open request"))?;
         payload.push(b'\n');
 
         let mut child = Command::new(&exe)

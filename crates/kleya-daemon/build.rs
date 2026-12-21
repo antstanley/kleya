@@ -35,11 +35,7 @@ fn commit_revision(root: &Path) -> Option<String> {
     let mut status = vec!["status", "--porcelain", "--untracked-files=normal", "--"];
     status.extend(SOURCES);
     let dirty = git(root, &status).is_none_or(|changed| !changed.is_empty());
-    Some(if dirty {
-        format!("{hash}-dirty")
-    } else {
-        hash
-    })
+    Some(if dirty { format!("{hash}-dirty") } else { hash })
 }
 
 fn main() {

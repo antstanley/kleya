@@ -14,8 +14,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 pub const STREAM_RECEIVE_WINDOW: u32 = 64 * 1024 * 1024;
 
 /// Whole-connection QUIC receive window (136 MiB = 2 * 64 MiB + 8 MiB headroom).
-pub const CONNECTION_RECEIVE_WINDOW: u32 =
-    STREAM_RECEIVE_WINDOW * 2 + (STREAM_RECEIVE_WINDOW / 8);
+pub const CONNECTION_RECEIVE_WINDOW: u32 = STREAM_RECEIVE_WINDOW * 2 + (STREAM_RECEIVE_WINDOW / 8);
 
 /// Whole-connection QUIC send window (128 MiB).
 pub const SEND_WINDOW: u64 = 128 * 1024 * 1024;

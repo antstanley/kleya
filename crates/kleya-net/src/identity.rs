@@ -53,7 +53,9 @@ fn load_seed_32(path: &Path, create: bool) -> Result<Option<Zeroizing<[u8; 32]>>
         || (meta.uid() != user.as_raw() && (create || !user.is_root()))
         || meta.nlink() != 1
     {
-        return Err(failure("insecure host identity key permissions or link count"));
+        return Err(failure(
+            "insecure host identity key permissions or link count",
+        ));
     }
     let raw: [u8; 32] = bytes
         .as_slice()
@@ -221,7 +223,8 @@ pub fn load_host_binding(path: &Path) -> Result<Option<HostBinding>> {
 /// Validate and atomically persist a [`HostBinding`] at `path` with mode `0600`.
 pub fn save_host_binding(binding: &HostBinding, path: &Path) -> Result<()> {
     binding.validate()?;
-    let bytes = serde_json::to_vec(binding).map_err(|_| failure("cannot encode host trust record"))?;
+    let bytes =
+        serde_json::to_vec(binding).map_err(|_| failure("cannot encode host trust record"))?;
     atomic_write(path, &bytes)
 }
 

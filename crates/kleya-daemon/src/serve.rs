@@ -47,7 +47,11 @@ pub fn resolve_state_dir(override_dir: Option<&Path>, system_node: bool) -> Resu
         .filter(|v| !v.is_empty())
         .map(PathBuf::from)
         .filter(|p| p.is_absolute())
-        .ok_or_else(|| Error::Io(std::io::Error::other("HOME must be set to an absolute path")))?;
+        .ok_or_else(|| {
+            Error::Io(std::io::Error::other(
+                "HOME must be set to an absolute path",
+            ))
+        })?;
     Ok(home.join(".config/kleya/daemon"))
 }
 

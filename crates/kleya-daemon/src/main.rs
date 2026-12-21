@@ -9,7 +9,11 @@ use std::{path::PathBuf, process::ExitCode};
 use tokio_util::sync::CancellationToken;
 
 #[derive(Debug, Parser)]
-#[command(name = "kleyad", version, about = "Kleya headless Core networking daemon")]
+#[command(
+    name = "kleyad",
+    version,
+    about = "Kleya headless Core networking daemon"
+)]
 struct Cli {
     /// Increase diagnostic verbosity (`-v`, `-vv`).
     #[arg(short, long, action = clap::ArgAction::Count, global = true)]
@@ -122,10 +126,8 @@ async fn run(cli: Cli) -> ExitCode {
             let cancel_sig = cancel.clone();
             tokio::spawn(async move {
                 let ctrl_c = tokio::signal::ctrl_c();
-                let mut term = tokio::signal::unix::signal(
-                    tokio::signal::unix::SignalKind::terminate(),
-                )
-                .ok();
+                let mut term =
+                    tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).ok();
                 tokio::select! {
                     _ = ctrl_c => {}
                     () = async {

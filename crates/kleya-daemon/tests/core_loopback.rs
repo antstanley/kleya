@@ -9,8 +9,8 @@ use kleya_core::{
 use kleya_daemon::{core_session::DaemonCoreHandler, LOCAL_REVISION};
 use kleya_ipc::{
     claim_stream, BusClient, BusClientKind, BusHello, BusRequest, BusResponse,
-    CapabilityAuthPolicy, CapabilityDescriptor, CoreFrame, HostBinding, HostBindingState,
-    NodeKind, PrivateUnixListener, StreamDirection,
+    CapabilityAuthPolicy, CapabilityDescriptor, CoreFrame, HostBinding, HostBindingState, NodeKind,
+    PrivateUnixListener, StreamDirection,
 };
 use kleya_net::{
     enroll_helper::{ControllerSealer, ProcessEnrollOpener, SealContext},
@@ -171,7 +171,9 @@ async fn end_to_end_pqc_enroll_helper_capability_control_and_paired_node_enforce
         } if endpoint_id == &node_id.endpoint_id() && fingerprint == &node_id.fingerprint()
     ));
     let caps = cli.request(&BusRequest::ListCapabilities).await?;
-    assert!(matches!(caps, BusResponse::Capabilities { ref capabilities } if capabilities.len() == 1));
+    assert!(
+        matches!(caps, BusResponse::Capabilities { ref capabilities } if capabilities.len() == 1)
+    );
 
     // Run real `kleya/core/1` secret enrollment via spawned ProcessEnrollOpener
     let nonce = Blake3Digest::from_bytes(&random_32()?);
@@ -194,34 +196,32 @@ async fn end_to_end_pqc_enroll_helper_capability_control_and_paired_node_enforce
     let node_bpath = node_state.join("binding.json");
 
     // Dial controller from Node on kleya/core/1
-    let ctrl_ep_direct =
-        bind_endpoint(ctrl_id.transport.clone(), vec![AlpnName::core_v1().as_bytes().to_vec()], true)
-            .await?;
+    let ctrl_ep_direct = bind_endpoint(
+        ctrl_id.transport.clone(),
+        vec![AlpnName::core_v1().as_bytes().to_vec()],
+        true,
+    )
+    .await?;
     let direct_addrs: Vec<String> = ctrl_ep_direct
         .bound_sockets()
         .into_iter()
         .filter(SocketAddr::is_ipv4)
         .map(|s| format!("127.0.0.1:{}", s.port()))
         .collect();
-    let ctrl_addr = kleya_net::transport::build_endpoint_addr(
-        &ctrl_id.endpoint_id(),
-        None,
-        &direct_addrs,
-    )?;
+    let ctrl_addr =
+        kleya_net::transport::build_endpoint_addr(&ctrl_id.endpoint_id(), None, &direct_addrs)?;
     let _ = ctrl_addrs;
 
     let core_alpn = AlpnName::core_v1();
-    let (node_core_conn, ctrl_core_conn) = tokio::try_join!(
-        dial_alpn(&node_ep, ctrl_addr, &core_alpn),
-        async {
+    let (node_core_conn, ctrl_core_conn) =
+        tokio::try_join!(dial_alpn(&node_ep, ctrl_addr, &core_alpn), async {
             ctrl_ep_direct
                 .accept()
                 .await
                 .unwrap()
                 .await
                 .map_err(|_| Error::Io(std::io::Error::other("accept")))
-        }
-    )?;
+        })?;
 
     let opener = Arc::new(ProcessEnrollOpener::new(bin_dir, PluginName::new("mock")?));
     let sealer = FixedSealer {
@@ -246,7 +246,13 @@ async fn end_to_end_pqc_enroll_helper_capability_control_and_paired_node_enforce
     let node_router_ref = Arc::clone(&node_router);
     let node_core_task = tokio::spawn(async move {
         node_handler
-            .run_node_core_session(&node_core_conn, &node_router_ref, &mut node_binding, &node_bpath, "boot-e2e")
+            .run_node_core_session(
+                &node_core_conn,
+                &node_router_ref,
+                &mut node_binding,
+                &node_bpath,
+                "boot-e2e",
+            )
             .await
     });
 
@@ -267,7 +273,10 @@ async fn end_to_end_pqc_enroll_helper_capability_control_and_paired_node_enforce
     let CoreFrame::CapabilityControlReply { payload_b64 } = ctrl_ch.receive().await? else {
         panic!("expected CapabilityControlReply");
     };
-    assert_eq!(STANDARD.decode(payload_b64).unwrap(), b"OK:opaque-grant-bytes");
+    assert_eq!(
+        STANDARD.decode(payload_b64).unwrap(),
+        b"OK:opaque-grant-bytes"
+    );
 
     // Now that ctrl_id is actively paired on node_router, dialing kleya/node/1 from ctrl_router MUST succeed!
     let mut ctrl_cli = BusClient::connect(&ctrl_sock, &cap_hello).await?;

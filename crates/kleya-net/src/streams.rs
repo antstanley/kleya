@@ -62,10 +62,7 @@ impl StreamBridge {
     pub fn register(&self, stream: BridgedStream) -> Result<StreamClaimToken> {
         let now = Instant::now();
         let token_bytes = random_32()?;
-        let mut map = self
-            .pending
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
+        let mut map = self.pending.lock().unwrap_or_else(PoisonError::into_inner);
         prune_expired(&mut map, now);
         map.insert(
             token_bytes,
@@ -81,10 +78,7 @@ impl StreamBridge {
     #[must_use]
     pub fn take(&self, token: &[u8; 32]) -> Option<BridgedStream> {
         let now = Instant::now();
-        let mut map = self
-            .pending
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
+        let mut map = self.pending.lock().unwrap_or_else(PoisonError::into_inner);
         prune_expired(&mut map, now);
         map.remove(token).map(|p| p.stream)
     }
@@ -93,10 +87,7 @@ impl StreamBridge {
     #[must_use]
     pub fn pending_count(&self) -> usize {
         let now = Instant::now();
-        let mut map = self
-            .pending
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
+        let mut map = self.pending.lock().unwrap_or_else(PoisonError::into_inner);
         prune_expired(&mut map, now);
         map.len()
     }
@@ -196,7 +187,8 @@ mod tests {
         ));
 
         let alpn = AlpnName::node_v1();
-        let ep_a = bind_endpoint(SecretKey::generate(), vec![alpn.as_bytes().to_vec()], true).await?;
+        let ep_a =
+            bind_endpoint(SecretKey::generate(), vec![alpn.as_bytes().to_vec()], true).await?;
         let ep_b = bind_endpoint(SecretKey::generate(), vec![], true).await?;
         let mut addr = iroh::EndpointAddr::new(ep_a.id());
         for s in ep_a.bound_sockets() {
@@ -219,7 +211,8 @@ mod tests {
         c_tx.write_all(b"hello-via-bridge")
             .await
             .map_err(|_| crate::storage::failure("write"))?;
-        c_tx.finish().map_err(|_| crate::storage::failure("finish"))?;
+        c_tx.finish()
+            .map_err(|_| crate::storage::failure("finish"))?;
 
         let (s_tx, s_rx) = s_conn
             .accept_bi()

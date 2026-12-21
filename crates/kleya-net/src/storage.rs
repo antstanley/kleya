@@ -31,7 +31,9 @@ pub fn private_dir(dir: &Path) -> Result<()> {
         || meta.mode() & 0o077 != 0
         || meta.uid() != rustix::process::geteuid().as_raw()
     {
-        return Err(failure("expected a private owner-only 0700 Kleya directory"));
+        return Err(failure(
+            "expected a private owner-only 0700 Kleya directory",
+        ));
     }
     Ok(())
 }

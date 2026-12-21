@@ -254,7 +254,10 @@ fn encapsulate_kem(kem_pub_b64: &str) -> Result<Encapsulated> {
     })
 }
 
-fn decapsulate_kem(dk: &DecapsulationKey, kem_ct_b64: &str) -> Result<(Vec<u8>, Zeroizing<[u8; 32]>)> {
+fn decapsulate_kem(
+    dk: &DecapsulationKey,
+    kem_ct_b64: &str,
+) -> Result<(Vec<u8>, Zeroizing<[u8; 32]>)> {
     let ct_raw = STANDARD.decode(kem_ct_b64).map_err(|_| protocol())?;
     if ct_raw.len() != ML_KEM_768_CT_BYTES {
         return Err(rejected());
@@ -346,7 +349,10 @@ pub async fn controller_handshake(
         Verdict::Proceed | Verdict::Allowed => (),
         Verdict::Ignore => return Ok(None),
         Verdict::Refuse => {
-            conn.close(revision::REFUSED.into(), admission.local_revision.as_bytes());
+            conn.close(
+                revision::REFUSED.into(),
+                admission.local_revision.as_bytes(),
+            );
             return Err(failure("remote kleyad revision mismatch"));
         }
     }
@@ -591,10 +597,7 @@ pub async fn node_handshake(
     let first = ch.rx.read_u8().await?;
     if first == UPDATE_MAGIC[0] {
         let mut rest = [0u8; 3];
-        ch.rx
-            .read_exact(&mut rest)
-            .await
-            .map_err(|_| protocol())?;
+        ch.rx.read_exact(&mut rest).await.map_err(|_| protocol())?;
         if rest != UPDATE_MAGIC[1..] {
             return Err(protocol());
         }
@@ -756,8 +759,12 @@ mod tests {
         node_id: &HostIdentity,
     ) -> Result<(iroh::Endpoint, iroh::Endpoint, Connection, Connection)> {
         let alpn = AlpnName::core_v1();
-        let server_ep =
-            bind_endpoint(ctrl_id.transport.clone(), vec![alpn.as_bytes().to_vec()], true).await?;
+        let server_ep = bind_endpoint(
+            ctrl_id.transport.clone(),
+            vec![alpn.as_bytes().to_vec()],
+            true,
+        )
+        .await?;
         let client_ep = bind_endpoint(node_id.transport.clone(), vec![], true).await?;
         let mut addr = iroh::EndpointAddr::new(server_ep.id());
         for sock in server_ep.bound_sockets() {
@@ -859,7 +866,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn fingerprint_enrollment_rejects_wrong_fingerprint_and_accepts_right_one() -> Result<()> {
+    async fn fingerprint_enrollment_rejects_wrong_fingerprint_and_accepts_right_one() -> Result<()>
+    {
         let tmp = tempfile::tempdir()?;
         let ctrl_id = HostIdentity::generate_ephemeral()?;
         let node_id = HostIdentity::generate_ephemeral()?;

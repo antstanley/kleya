@@ -331,9 +331,7 @@ impl AlpnName {
     pub fn new(raw: impl Into<String>) -> Result<Self> {
         let raw = raw.into();
         if raw.is_empty() || raw.len() > ALPN_BYTES_MAX {
-            return Err(invalid(format!(
-                "alpn must be 1..={ALPN_BYTES_MAX} bytes"
-            )));
+            return Err(invalid(format!("alpn must be 1..={ALPN_BYTES_MAX} bytes")));
         }
         if !ALPN_NAME_RE.is_match(&raw) {
             return Err(invalid(format!(
@@ -460,7 +458,13 @@ mod tests {
         assert_eq!(ep.as_str(), "ab".repeat(32));
         assert_eq!(ep.to_bytes().unwrap(), bytes);
 
-        for bad in ["", &"a".repeat(63), &"a".repeat(65), &"A".repeat(64), &"g".repeat(64)] {
+        for bad in [
+            "",
+            &"a".repeat(63),
+            &"a".repeat(65),
+            &"A".repeat(64),
+            &"g".repeat(64),
+        ] {
             assert!(Blake3Digest::new(bad).is_err(), "digest accepted {bad}");
             assert!(IrohEndpointId::new(bad).is_err(), "endpoint accepted {bad}");
             let json = serde_json::to_string(bad).unwrap();

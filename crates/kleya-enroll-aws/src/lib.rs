@@ -253,7 +253,8 @@ pub async fn open_enrollment_secret(
         ));
     }
 
-    let partition = parse_kms_partition(&request.delivery_key, &identity.account, &identity.region)?;
+    let partition =
+        parse_kms_partition(&request.delivery_key, &identity.account, &identity.region)?;
     let ciphertext = STANDARD
         .decode(&request.envelope_b64)
         .map_err(|_| unavailable("invalid base64 ciphertext envelope"))?;
@@ -279,10 +280,7 @@ pub async fn open_enrollment_secret(
 }
 
 /// Process a single raw JSON line from stdin and produce a serializable [`EnrollOpenResponse`].
-pub async fn handle_json_line(
-    line: &str,
-    backend: &dyn AwsWorkloadBackend,
-) -> EnrollOpenResponse {
+pub async fn handle_json_line(line: &str, backend: &dyn AwsWorkloadBackend) -> EnrollOpenResponse {
     let request: EnrollOpenRequest = match serde_json::from_str(line) {
         Ok(req) => req,
         Err(_) => {
@@ -337,7 +335,10 @@ mod tests {
             _ciphertext: Vec<u8>,
         ) -> Result<DecryptedEnvelope> {
             assert_eq!(region, self.identity.region);
-            assert_eq!(ctx.get("purpose").map(String::as_str), Some("kleya/enroll/1"));
+            assert_eq!(
+                ctx.get("purpose").map(String::as_str),
+                Some("kleya/enroll/1")
+            );
             assert!(ctx
                 .get("instance")
                 .is_some_and(|v| v.ends_with(&format!(":instance/{}", self.identity.instance))));

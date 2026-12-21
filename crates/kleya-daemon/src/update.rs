@@ -376,7 +376,10 @@ pub async fn accept_update<W: AsyncWrite + Unpin, R: AsyncRead + Unpin>(
         send_answer(&mut ch.tx, Err("kleyad executable has no parent directory")).await?;
         return Ok(false);
     };
-    let Ok(mut staged) = tempfile::Builder::new().prefix(STAGED_PREFIX).tempfile_in(dir) else {
+    let Ok(mut staged) = tempfile::Builder::new()
+        .prefix(STAGED_PREFIX)
+        .tempfile_in(dir)
+    else {
         send_answer(&mut ch.tx, Err("cannot stage update beside kleyad")).await?;
         return Ok(false);
     };
@@ -448,7 +451,8 @@ mod tests {
             Ok::<_, Error>(())
         };
 
-        let (replaced, ()) = tokio::try_join!(accept_update(&mut node_ch, &seat, true), controller)?;
+        let (replaced, ()) =
+            tokio::try_join!(accept_update(&mut node_ch, &seat, true), controller)?;
         assert!(replaced);
         assert!(seat.on_probation());
         assert_eq!(fs::read(&exe)?, new_script);

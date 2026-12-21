@@ -3,9 +3,8 @@
 
 use base64::{engine::general_purpose::STANDARD, Engine as _};
 use kleya_core::{
-    limits::HEX_DIGEST_BYTES,
-    remote::Enrollment,
-    AlpnName, Blake3Digest, CapabilityName, Error, IpcVersion, IrohEndpointId, PluginName, Result,
+    limits::HEX_DIGEST_BYTES, remote::Enrollment, AlpnName, Blake3Digest, CapabilityName, Error,
+    IpcVersion, IrohEndpointId, PluginName, Result,
 };
 use once_cell::sync::Lazy;
 use regex::Regex;
@@ -170,7 +169,9 @@ impl HostBinding {
             return Err(invalid("host binding scope and host_id must be non-empty"));
         }
         if self.delivery_key.as_ref().is_some_and(String::is_empty) {
-            return Err(invalid("host binding delivery_key must be non-empty when set"));
+            return Err(invalid(
+                "host binding delivery_key must be non-empty when set",
+            ));
         }
         if self.node_pqc.is_some() != self.pairing_key.is_some() {
             return Err(invalid(
@@ -188,9 +189,7 @@ impl HostBinding {
                     ));
                 }
                 if self.enrollment == Enrollment::Secret && self.delivery_key.is_none() {
-                    return Err(invalid(
-                        "pending secret host binding requires delivery_key",
-                    ));
+                    return Err(invalid("pending secret host binding requires delivery_key"));
                 }
             }
             HostBindingState::Paired | HostBindingState::Revoked => {
@@ -237,10 +236,7 @@ impl EnrollOpenRequest {
                 "expected protocol '{ENROLL_PROVIDER_PROTOCOL_V1}'"
             )));
         }
-        if self.delivery_key.is_empty()
-            || self.host_id.is_empty()
-            || self.envelope_b64.is_empty()
-        {
+        if self.delivery_key.is_empty() || self.host_id.is_empty() || self.envelope_b64.is_empty() {
             return Err(invalid("enroll-open request fields must be non-empty"));
         }
         Ok(())

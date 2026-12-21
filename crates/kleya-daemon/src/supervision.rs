@@ -283,8 +283,14 @@ mod tests {
         fs::write(&spaced_path, b"old-spaced")?;
         let new_spaced = b"new-spaced";
         let digest = Blake3Digest::from_bytes(blake3::hash(new_spaced).as_bytes());
-        sup.install_binary(&spaces_cap, new_spaced, &digest, RestartMode::StageOnly, &router)
-            .await?;
+        sup.install_binary(
+            &spaces_cap,
+            new_spaced,
+            &digest,
+            RestartMode::StageOnly,
+            &router,
+        )
+        .await?;
         assert_eq!(fs::read(&spaced_path)?, new_spaced);
         assert_eq!(units.restarts.load(Ordering::SeqCst), 0);
 
@@ -295,7 +301,13 @@ mod tests {
         let new_noded = b"broken-noded";
         let ndigest = Blake3Digest::from_bytes(blake3::hash(new_noded).as_bytes());
         let err = sup
-            .install_binary(&nodes_cap, new_noded, &ndigest, RestartMode::RestartUnit, &router)
+            .install_binary(
+                &nodes_cap,
+                new_noded,
+                &ndigest,
+                RestartMode::RestartUnit,
+                &router,
+            )
             .await;
         assert!(err.is_err());
         assert_eq!(fs::read(&noded_path)?, b"old-noded");

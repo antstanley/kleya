@@ -157,7 +157,10 @@ mod tests {
         let cap = CapabilityName::new("spaces")?;
         let base = Path::new("/tmp/kleya-test");
         let path = capability_socket_path(base, &cap, "my-space")?;
-        assert_eq!(path, PathBuf::from("/tmp/kleya-test/caps/spaces/my-space.sock"));
+        assert_eq!(
+            path,
+            PathBuf::from("/tmp/kleya-test/caps/spaces/my-space.sock")
+        );
         assert!(capability_socket_path(base, &cap, "../escape").is_err());
         Ok(())
     }

@@ -32,8 +32,8 @@ where
     if payload.is_empty() || payload.len() > FRAME_MAX {
         return Err(protocol_err("IPC frame exceeds FRAME_MAX or is empty"));
     }
-    let len = u32::try_from(payload.len())
-        .map_err(|_| protocol_err("IPC frame length overflow"))?;
+    let len =
+        u32::try_from(payload.len()).map_err(|_| protocol_err("IPC frame length overflow"))?;
     let mut framed = Vec::with_capacity(4 + payload.len());
     framed.extend_from_slice(&len.to_be_bytes());
     framed.extend_from_slice(&payload);

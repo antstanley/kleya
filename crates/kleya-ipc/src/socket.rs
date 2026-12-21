@@ -68,11 +68,7 @@ impl PrivateUnixListener {
 
         let uid = rustix::process::geteuid().as_raw();
         match path.symlink_metadata() {
-            Ok(meta)
-                if !meta.is_symlink()
-                    && meta.file_type().is_socket()
-                    && meta.uid() == uid =>
-            {
+            Ok(meta) if !meta.is_symlink() && meta.file_type().is_socket() && meta.uid() == uid => {
                 fs::remove_file(&path)?;
             }
             Ok(_) => {

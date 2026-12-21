@@ -312,8 +312,7 @@ impl CoreSessionHandler for DaemonCoreHandler {
                     local_revision: LOCAL_REVISION,
                     allow_revision_mismatch: kleya_net::revision::mismatch_allowed(),
                 };
-                if let Ok(Some((mut ch, _boot))) =
-                    controller_handshake(&conn, &mut admission).await
+                if let Ok(Some((mut ch, _boot))) = controller_handshake(&conn, &mut admission).await
                 {
                     if let Some(pqc) = admission.binding.node_pqc.clone() {
                         router.mark_peer_paired(conn.remote_id(), pqc);
@@ -374,9 +373,7 @@ impl CoreSessionHandler for DaemonCoreHandler {
 mod tests {
     use super::*;
     use kleya_core::{Blake3Digest, CapabilityName, IpcVersion, PluginName};
-    use kleya_ipc::{
-        CapabilityAuthPolicy, CapabilityDescriptor, NodeKind, PrivateUnixListener,
-    };
+    use kleya_ipc::{CapabilityAuthPolicy, CapabilityDescriptor, NodeKind, PrivateUnixListener};
     use kleya_net::{identity::HostIdentity, transport::bind_endpoint};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::sync::mpsc;
@@ -457,7 +454,9 @@ mod tests {
                 .await?;
             let reply = ctrl_ch.receive().await?;
             let CoreFrame::CapabilityControlReply { payload_b64 } = reply else {
-                return Err(Error::Io(std::io::Error::other("expected CapabilityControlReply")));
+                return Err(Error::Io(std::io::Error::other(
+                    "expected CapabilityControlReply",
+                )));
             };
             let decoded = STANDARD
                 .decode(payload_b64)

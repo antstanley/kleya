@@ -9,7 +9,10 @@ use std::{
 };
 
 fn untrusted(reason: impl Into<String>) -> Error {
-    Error::Io(io::Error::new(io::ErrorKind::PermissionDenied, reason.into()))
+    Error::Io(io::Error::new(
+        io::ErrorKind::PermissionDenied,
+        reason.into(),
+    ))
 }
 
 fn is_trusted_owner(uid: u32) -> bool {
