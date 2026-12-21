@@ -860,7 +860,7 @@ mod tests {
         });
         serve_rpc(
             backend,
-            BufReader::new(input.as_bytes()),
+            BufReader::new(std::io::Cursor::new(input.into_bytes())),
             &mut output,
             CancellationToken::new(),
         )
@@ -1009,7 +1009,7 @@ mod tests {
         });
         serve_rpc(
             backend,
-            BufReader::new(input.as_bytes()),
+            BufReader::new(std::io::Cursor::new(input.into_bytes())),
             &mut output,
             CancellationToken::new(),
         )
