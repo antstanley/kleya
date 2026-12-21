@@ -94,6 +94,7 @@ impl EnrollOpener for ProcessEnrollOpener {
 
         let mut child = Command::new(&exe)
             .env_clear()
+            .env("PATH", "/usr/bin:/bin")
             .current_dir("/")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -111,14 +112,25 @@ impl EnrollOpener for ProcessEnrollOpener {
             .ok_or_else(|| failure("enroll helper missing stdout pipe"))?;
 
         let exchange = async {
-            stdin.write_all(&payload).await?;
-            stdin.shutdown().await?;
-            drop(stdin);
-
-            let mut out = Zeroizing::new(Vec::new());
-            let mut limited = (&mut stdout).take((ENROLL_HELPER_OUTPUT_BYTES_MAX + 1) as u64);
-            limited.read_to_end(&mut out).await?;
+            let write_fut = async move {
+                let res = stdin.write_all(&payload).await;
+                let _ = stdin.shutdown().await;
+                res
+            };
+            let read_fut = async {
+                let mut out = Zeroizing::new(Vec::new());
+                let mut limited = (&mut stdout).take((ENROLL_HELPER_OUTPUT_BYTES_MAX + 1) as u64);
+                let res = limited.read_to_end(&mut out).await;
+                (out, res)
+            };
+            let (write_res, (out, read_res)) = tokio::join!(write_fut, read_fut);
+            read_res?;
             let status = child.wait().await?;
+            if let Err(e) = write_res {
+                if e.kind() != std::io::ErrorKind::BrokenPipe || out.is_empty() {
+                    return Err(e.into());
+                }
+            }
             if out.len() > ENROLL_HELPER_OUTPUT_BYTES_MAX {
                 return Err(failure("enroll helper output exceeded 64 KiB cap"));
             }
@@ -134,9 +146,8 @@ impl EnrollOpener for ProcessEnrollOpener {
             let response: EnrollOpenResponse =
                 serde_json::from_str(line).map_err(|_| failure("invalid enroll helper JSON"))?;
             response.validate()?;
-            match response {
+            match &response {
                 EnrollOpenResponse::Secret { secret_b64 } => {
-                    let secret_b64 = Zeroizing::new(secret_b64);
                     let raw = Zeroizing::new(
                         STANDARD
                             .decode(secret_b64.as_str())
@@ -151,7 +162,7 @@ impl EnrollOpener for ProcessEnrollOpener {
                 EnrollOpenResponse::Error { reason } => Err(Error::PluginFailed {
                     plugin: self.provider.as_str().to_owned(),
                     code: "enroll-open".into(),
-                    message: reason,
+                    message: reason.clone(),
                 }),
             }
         };

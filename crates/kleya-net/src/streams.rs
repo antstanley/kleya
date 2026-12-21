@@ -26,8 +26,11 @@ const CLAIM_TTL: Duration = Duration::from_secs(STREAM_CLAIM_TTL_SECONDS);
 const CLAIM_READ_TIMEOUT: Duration = Duration::from_secs(5);
 const CLAIM_ACCEPTED: u8 = 0;
 const CLAIM_REJECTED: u8 = 1;
+/// Upper bound on concurrently unclaimed QUIC stream tokens to prevent memory exhaustion.
+pub const PENDING_STREAM_CLAIMS_MAX: usize = 4096;
 
 const _: () = assert!(STREAM_COPY_BUF_BYTES == 256 * 1024);
+const _: () = assert!(PENDING_STREAM_CLAIMS_MAX >= 64);
 
 /// A QUIC stream awaiting its single-use claim on `kleyad-streams.sock`.
 pub enum BridgedStream {
@@ -64,6 +67,11 @@ impl StreamBridge {
         let token_bytes = random_32()?;
         let mut map = self.pending.lock().unwrap_or_else(PoisonError::into_inner);
         prune_expired(&mut map, now);
+        if map.len() >= PENDING_STREAM_CLAIMS_MAX {
+            return Err(crate::storage::failure(
+                "pending stream claim table saturated",
+            ));
+        }
         map.insert(
             token_bytes,
             PendingClaim {

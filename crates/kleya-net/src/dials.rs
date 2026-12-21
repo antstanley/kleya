@@ -77,6 +77,12 @@ impl Dial for Incoming {
     }
 }
 
+impl Dial for iroh::endpoint::Connection {
+    fn ignore(self) {
+        self.close(0u32.into(), b"dropped");
+    }
+}
+
 /// Apply QUIC Retry validation to direct IP dials before admitting them into [`Held`].
 /// Returns `Some((source, incoming))` when admitted, or `None` if a Retry packet was sent
 /// or the dial was dropped.

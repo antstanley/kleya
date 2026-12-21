@@ -19,7 +19,7 @@ path = "src/main.rs"
 
 [dependencies]
 async-trait = { workspace = true }
-aws-config = "1"
+aws-config = { version = "1", default-features = false, features = ["default-https-client", "rt-tokio"] }
 aws-sdk-kms = "1"
 aws-types = "1"
 base64 = { workspace = true }

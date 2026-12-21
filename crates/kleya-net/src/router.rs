@@ -2,7 +2,7 @@
 //! `paired-controller-only` enforcement, `DialPeer`, and `kleyad.sock` bus server.
 
 use crate::{
-    dials::admit_or_retry,
+    dials::{admit_or_retry, Source, STALE_DIAL_TIMEOUT},
     identity::{random_32, HostIdentity},
     storage::failure,
     streams::{serve_streams, BridgedStream, StreamBridge},
@@ -25,10 +25,10 @@ use std::{
     collections::{BTreeSet, HashMap},
     path::PathBuf,
     sync::{
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicU64, AtomicUsize, Ordering},
         Arc, Mutex, PoisonError,
     },
-    time::Duration,
+    time::{Duration, Instant},
 };
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
@@ -38,6 +38,7 @@ use tokio::{
 use tokio_util::sync::CancellationToken;
 
 const ROUTE_KEY_READ_TIMEOUT: Duration = Duration::from_secs(5);
+const CAPABILITY_CONTROL_TIMEOUT: Duration = Duration::from_secs(30);
 const UNAUTHORIZED_CLOSE_CODE: u32 = 4;
 const UNKNOWN_ROUTE_CLOSE_CODE: u32 = 5;
 
@@ -45,8 +46,8 @@ const UNKNOWN_ROUTE_CLOSE_CODE: u32 = 5;
 /// and `BusRequest::RemoteCoreRequest` without coupling `kleya-net` to daemon CLI/update logic.
 #[async_trait]
 pub trait CoreSessionHandler: Send + Sync {
-    /// Handle an incoming QUIC connection on ALPN `kleya/core/1`.
-    async fn handle_incoming_core(&self, conn: Connection, router: Arc<BusRouter>);
+    /// Handle an incoming QUIC connection on ALPN `kleya/core/1` with its classified [`Source`].
+    async fn handle_incoming_core(&self, source: Source, conn: Connection, router: Arc<BusRouter>);
 
     /// Execute a `BusRequest::RemoteCoreRequest` from the local CLI against a remote Node.
     async fn handle_remote_core_request(
@@ -58,6 +59,7 @@ pub trait CoreSessionHandler: Send + Sync {
 }
 
 struct RegisteredCapability {
+    epoch: u64,
     descriptor: CapabilityDescriptor,
     route_key: Option<[u8; 32]>,
     notify_tx: mpsc::UnboundedSender<BusResponse>,
@@ -67,7 +69,12 @@ struct ActiveSession {
     conn: Connection,
     pending_outbound_route_key: Option<[u8; 32]>,
     next_stream_id: u64,
+    owner_capability: Option<(CapabilityName, String)>,
+    owner_cli_client_id: Option<u64>,
 }
+
+/// Cached `(relay_url, direct_addrs)` connection hints for a remote peer.
+pub type PeerAddrHints = (Option<String>, Vec<String>);
 
 /// Shared state for per-ALPN capability routing, peer authorization, and session tracking.
 pub struct BusRouter {
@@ -76,9 +83,14 @@ pub struct BusRouter {
     revision: String,
     stream_bridge: Arc<StreamBridge>,
     capabilities: Mutex<HashMap<(CapabilityName, String), RegisteredCapability>>,
-    /// Peers currently authenticated on an active paired `kleya/core/1` session -> peer PQC digest.
-    paired_peers: Mutex<HashMap<EndpointId, Blake3Digest>>,
+    /// Peers currently authenticated on one or more active paired `kleya/core/1` sessions -> `(refcount, peer PQC digest)`.
+    paired_peers: Mutex<HashMap<EndpointId, (usize, Blake3Digest)>>,
     sessions: Mutex<HashMap<String, ActiveSession>>,
+    peer_hints: Mutex<HashMap<EndpointId, PeerAddrHints>>,
+    last_activity: Mutex<Instant>,
+    active_bus_clients: AtomicUsize,
+    next_client_seq: AtomicU64,
+    next_reg_epoch: AtomicU64,
     next_session_seq: AtomicU64,
 }
 
@@ -94,6 +106,11 @@ impl BusRouter {
             capabilities: Mutex::new(HashMap::new()),
             paired_peers: Mutex::new(HashMap::new()),
             sessions: Mutex::new(HashMap::new()),
+            peer_hints: Mutex::new(HashMap::new()),
+            last_activity: Mutex::new(Instant::now()),
+            active_bus_clients: AtomicUsize::new(0),
+            next_client_seq: AtomicU64::new(1),
+            next_reg_epoch: AtomicU64::new(1),
             next_session_seq: AtomicU64::new(1),
         };
         router.sync_endpoint_alpns();
@@ -124,20 +141,131 @@ impl BusRouter {
         &self.stream_bridge
     }
 
-    /// Mark a remote peer as actively authenticated on a paired `kleya/core/1` session.
-    pub fn mark_peer_paired(&self, peer: EndpointId, peer_pqc: Blake3Digest) {
-        self.paired_peers
+    /// Record fresh activity on this router (resets workstation inactivity timer).
+    pub fn touch_activity(&self) {
+        *self
+            .last_activity
             .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .insert(peer, peer_pqc);
+            .unwrap_or_else(PoisonError::into_inner) = Instant::now();
     }
 
-    /// Remove a peer from the active paired set (e.g. when its `kleya/core/1` session ends or revokes).
+    /// Elapsed duration since the most recent bus or session activity.
+    #[must_use]
+    pub fn idle_elapsed(&self) -> Duration {
+        let last = *self
+            .last_activity
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        Instant::now().saturating_duration_since(last)
+    }
+
+    /// Number of currently registered capability instances.
+    #[must_use]
+    pub fn registered_capability_count(&self) -> usize {
+        self.capabilities
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .len()
+    }
+
+    /// Number of active routed capability sessions.
+    #[must_use]
+    pub fn active_session_count(&self) -> usize {
+        self.sessions
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .len()
+    }
+
+    /// Number of active local connections on `kleyad.sock`.
+    #[must_use]
+    pub fn active_bus_client_count(&self) -> usize {
+        self.active_bus_clients.load(Ordering::Relaxed)
+    }
+
+    /// Record optional relay and direct address hints for `peer` (used by `DialPeer` and offline tests).
+    pub fn set_peer_addr_hints(
+        &self,
+        peer: EndpointId,
+        relay_url: Option<String>,
+        direct_addrs: Vec<String>,
+    ) {
+        if relay_url.is_some() || !direct_addrs.is_empty() {
+            self.peer_hints
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .insert(peer, (relay_url, direct_addrs));
+        }
+    }
+
+    /// Retrieve cached relay and direct address hints for `peer`, if any.
+    #[must_use]
+    pub fn peer_addr_hints(&self, peer: &EndpointId) -> Option<PeerAddrHints> {
+        self.peer_hints
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(peer)
+            .cloned()
+    }
+
+    /// Mark a remote peer as actively authenticated on a paired `kleya/core/1` session (refcounted).
+    pub fn mark_peer_paired(&self, peer: EndpointId, peer_pqc: Blake3Digest) {
+        let mut map = self
+            .paired_peers
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        match map.get_mut(&peer) {
+            Some((count, existing_pqc)) => {
+                *count += 1;
+                *existing_pqc = peer_pqc;
+            }
+            None => {
+                map.insert(peer, (1, peer_pqc));
+            }
+        }
+    }
+
+    /// Decrement the active paired `kleya/core/1` session count for `peer`, removing when zero.
     pub fn unmark_peer_paired(&self, peer: &EndpointId) {
+        let mut map = self
+            .paired_peers
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let remove = match map.get_mut(peer) {
+            Some((count, _)) if *count > 1 => {
+                *count -= 1;
+                false
+            }
+            Some(_) => true,
+            None => false,
+        };
+        if remove {
+            map.remove(peer);
+        }
+    }
+
+    /// Immediately revoke `peer` regardless of refcount and close all active capability sessions
+    /// associated with `peer` (`01-identity-and-enrollment.md` revocation contract).
+    pub fn revoke_peer(&self, peer: &EndpointId) {
         self.paired_peers
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .remove(peer);
+        let mut to_close = Vec::new();
+        {
+            let mut sessions = self.sessions.lock().unwrap_or_else(PoisonError::into_inner);
+            sessions.retain(|_, session| {
+                if &session.conn.remote_id() == peer {
+                    to_close.push(session.conn.clone());
+                    false
+                } else {
+                    true
+                }
+            });
+        }
+        for conn in to_close {
+            conn.close(UNAUTHORIZED_CLOSE_CODE.into(), b"revoked");
+        }
     }
 
     /// Check whether `peer` currently holds an active post-quantum-authenticated `kleya/core/1` session.
@@ -147,7 +275,7 @@ impl BusRouter {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .get(peer)
-            .cloned()
+            .map(|(_, pqc)| pqc.clone())
     }
 
     /// Return all currently registered [`CapabilityDescriptor`]s.
@@ -173,11 +301,22 @@ impl BusRouter {
         capability: &CapabilityName,
         instance: &str,
     ) -> Option<CapabilityDescriptor> {
+        self.find_capability_with_epoch(capability, instance)
+            .map(|(_, desc)| desc)
+    }
+
+    /// Look up `(registration_epoch, descriptor)` for `(capability, instance)`.
+    #[must_use]
+    pub fn find_capability_with_epoch(
+        &self,
+        capability: &CapabilityName,
+        instance: &str,
+    ) -> Option<(u64, CapabilityDescriptor)> {
         self.capabilities
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .get(&(capability.clone(), instance.to_owned()))
-            .map(|r| r.descriptor.clone())
+            .map(|r| (r.epoch, r.descriptor.clone()))
     }
 
     /// Register a capability daemon and refresh `Endpoint::set_alpns`.
@@ -234,31 +373,73 @@ impl BusRouter {
             }
         }
 
+        let epoch = self.next_reg_epoch.fetch_add(1, Ordering::Relaxed);
         map.insert(
             key,
             RegisteredCapability {
+                epoch,
                 descriptor,
                 route_key,
                 notify_tx,
             },
         );
         drop(map);
+        self.touch_activity();
         self.sync_endpoint_alpns();
         Ok(())
     }
 
-    /// Unregister a capability instance and refresh `Endpoint::set_alpns`.
+    /// Unregister a capability instance, close its active sessions, and refresh `Endpoint::set_alpns`.
     pub fn unregister_capability(&self, capability: &CapabilityName, instance: &str) -> bool {
+        let key = (capability.clone(), instance.to_owned());
         let removed = self
             .capabilities
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .remove(&(capability.clone(), instance.to_owned()))
+            .remove(&key)
             .is_some();
         if removed {
+            self.close_sessions_for_capability(&key);
+            self.touch_activity();
             self.sync_endpoint_alpns();
         }
         removed
+    }
+
+    fn close_sessions_for_capability(&self, cap_key: &(CapabilityName, String)) {
+        let mut to_close = Vec::new();
+        {
+            let mut sessions = self.sessions.lock().unwrap_or_else(PoisonError::into_inner);
+            sessions.retain(|_, s| {
+                if s.owner_capability.as_ref() == Some(cap_key) {
+                    to_close.push(s.conn.clone());
+                    false
+                } else {
+                    true
+                }
+            });
+        }
+        for conn in to_close {
+            conn.close(0u32.into(), b"capability unregistered");
+        }
+    }
+
+    fn close_sessions_for_cli_client(&self, client_id: u64) {
+        let mut to_close = Vec::new();
+        {
+            let mut sessions = self.sessions.lock().unwrap_or_else(PoisonError::into_inner);
+            sessions.retain(|_, s| {
+                if s.owner_cli_client_id == Some(client_id) {
+                    to_close.push(s.conn.clone());
+                    false
+                } else {
+                    true
+                }
+            });
+        }
+        for conn in to_close {
+            conn.close(0u32.into(), b"cli disconnected");
+        }
     }
 
     fn sync_endpoint_alpns(&self) {
@@ -288,6 +469,7 @@ impl BusRouter {
 
     /// Dial a remote peer on a dedicated per-ALPN QUIC connection with optional `route_key`
     /// and explicit relay/direct address hints.
+    #[allow(clippy::too_many_arguments)]
     pub async fn dial_peer(
         self: &Arc<Self>,
         peer: IrohEndpointId,
@@ -296,7 +478,15 @@ impl BusRouter {
         relay_url: Option<String>,
         direct_addrs: Vec<String>,
         owner_notify: mpsc::UnboundedSender<BusResponse>,
+        owner_cli_client_id: Option<u64>,
+        owner_capability: Option<(CapabilityName, String)>,
     ) -> std::result::Result<BusResponse, (BusErrorCode, String)> {
+        if alpn.as_str() == kleya_core::model::primitives::ALPN_CORE_V1 {
+            return Err((
+                BusErrorCode::Invalid,
+                "kleya/core/1 is reserved for kleyad; use RemoteCoreRequest".into(),
+            ));
+        }
         let rk_bytes = match route_key {
             Some(rk) => Some(
                 rk.to_bytes()
@@ -306,6 +496,7 @@ impl BusRouter {
         };
         let addr = build_endpoint_addr(&peer, relay_url.as_deref(), &direct_addrs)
             .map_err(|e| (BusErrorCode::Invalid, e.to_string()))?;
+        self.set_peer_addr_hints(addr.id, relay_url, direct_addrs);
         let conn = dial_alpn(&self.endpoint, addr, &alpn)
             .await
             .map_err(|e| (BusErrorCode::Io, e.to_string()))?;
@@ -313,6 +504,7 @@ impl BusRouter {
             export_channel_binding(&conn).map_err(|e| (BusErrorCode::Io, e.to_string()))?;
         let verified_peer_pqc = self.verified_paired_pqc(&conn.remote_id());
         let session_id = self.allocate_session_id();
+        self.touch_activity();
 
         self.sessions
             .lock()
@@ -323,6 +515,8 @@ impl BusRouter {
                     conn: conn.clone(),
                     pending_outbound_route_key: rk_bytes,
                     next_stream_id: 1,
+                    owner_capability,
+                    owner_cli_client_id,
                 },
             );
 
@@ -431,27 +625,77 @@ impl BusRouter {
         incoming: Incoming,
         core_handler: Option<Arc<dyn CoreSessionHandler>>,
     ) {
-        let Some((_source, admitted)) = admit_or_retry(incoming) else {
+        let Some((source, admitted)) = admit_or_retry(incoming) else {
             return;
         };
-        let Ok(conn) = admitted.await else {
+        let Ok(Ok(conn)) = tokio::time::timeout(STALE_DIAL_TIMEOUT, admitted).await else {
             return;
         };
         let alpn = conn.alpn().to_vec();
         if alpn == AlpnName::core_v1().as_bytes() {
             if let Some(handler) = core_handler {
-                handler.handle_incoming_core(conn, Arc::clone(self)).await;
+                handler
+                    .handle_incoming_core(source, conn, Arc::clone(self))
+                    .await;
             }
             return;
         }
         self.route_capability_connection(conn, &alpn).await;
     }
 
+    #[allow(clippy::type_complexity)]
+    async fn resolve_multiplexed_target(
+        &self,
+        conn: &Connection,
+        alpn: &[u8],
+        all_paired_only: bool,
+    ) -> Option<(
+        (CapabilityName, String),
+        CapabilityAuthPolicy,
+        mpsc::UnboundedSender<BusResponse>,
+        Option<(iroh::endpoint::SendStream, iroh::endpoint::RecvStream)>,
+    )> {
+        if all_paired_only && self.verified_paired_pqc(&conn.remote_id()).is_none() {
+            conn.close(
+                UNAUTHORIZED_CLOSE_CODE.into(),
+                b"paired controller required",
+            );
+            return None;
+        }
+        let first_bi = tokio::time::timeout(ROUTE_KEY_READ_TIMEOUT, conn.accept_bi()).await;
+        let Ok(Ok((tx, mut rx))) = first_bi else {
+            conn.close(UNKNOWN_ROUTE_CLOSE_CODE.into(), b"missing route_key stream");
+            return None;
+        };
+        let mut rk = [0u8; 32];
+        let read = tokio::time::timeout(ROUTE_KEY_READ_TIMEOUT, rx.read_exact(&mut rk)).await;
+        if !matches!(read, Ok(Ok(()))) {
+            conn.close(UNKNOWN_ROUTE_CLOSE_CODE.into(), b"invalid route_key prefix");
+            return None;
+        }
+        let found = {
+            let map = self
+                .capabilities
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            map.iter()
+                .find(|(_, r)| r.descriptor.alpn.as_bytes() == alpn && r.route_key == Some(rk))
+                .map(|(k, r)| (k.clone(), r.descriptor.auth_policy, r.notify_tx.clone()))
+        };
+        let Some((cap_key, policy, notify_tx)) = found else {
+            conn.close(UNKNOWN_ROUTE_CLOSE_CODE.into(), b"unknown route_key");
+            return None;
+        };
+        Some((cap_key, policy, notify_tx, Some((tx, rx))))
+    }
+
+    #[allow(clippy::type_complexity)]
     async fn resolve_capability_target(
         &self,
         conn: &Connection,
         alpn: &[u8],
     ) -> Option<(
+        (CapabilityName, String),
         CapabilityAuthPolicy,
         mpsc::UnboundedSender<BusResponse>,
         Option<(iroh::endpoint::SendStream, iroh::endpoint::RecvStream)>,
@@ -459,10 +703,13 @@ impl BusRouter {
         enum Lookup {
             None,
             Single {
+                cap_key: (CapabilityName, String),
                 policy: CapabilityAuthPolicy,
                 notify_tx: mpsc::UnboundedSender<BusResponse>,
             },
-            Multiplexed,
+            Multiplexed {
+                all_paired_only: bool,
+            },
         }
 
         let lookup = {
@@ -471,17 +718,25 @@ impl BusRouter {
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner);
             let mut matched = Lookup::None;
-            for reg in map.values() {
+            let mut all_paired_only = true;
+            for (cap_key, reg) in map.iter() {
                 if reg.descriptor.alpn.as_bytes() == alpn {
+                    if reg.descriptor.auth_policy != CapabilityAuthPolicy::PairedControllerOnly {
+                        all_paired_only = false;
+                    }
                     if reg.route_key.is_none() {
                         matched = Lookup::Single {
+                            cap_key: cap_key.clone(),
                             policy: reg.descriptor.auth_policy,
                             notify_tx: reg.notify_tx.clone(),
                         };
                         break;
                     }
-                    matched = Lookup::Multiplexed;
+                    matched = Lookup::Multiplexed { all_paired_only };
                 }
+            }
+            if let Lookup::Multiplexed { .. } = matched {
+                matched = Lookup::Multiplexed { all_paired_only };
             }
             matched
         };
@@ -491,40 +746,20 @@ impl BusRouter {
                 conn.close(UNKNOWN_ROUTE_CLOSE_CODE.into(), b"unregistered alpn");
                 None
             }
-            Lookup::Single { policy, notify_tx } => Some((policy, notify_tx, None)),
-            Lookup::Multiplexed => {
-                let first_bi = tokio::time::timeout(ROUTE_KEY_READ_TIMEOUT, conn.accept_bi()).await;
-                let Ok(Ok((tx, mut rx))) = first_bi else {
-                    conn.close(UNKNOWN_ROUTE_CLOSE_CODE.into(), b"missing route_key stream");
-                    return None;
-                };
-                let mut rk = [0u8; 32];
-                let read =
-                    tokio::time::timeout(ROUTE_KEY_READ_TIMEOUT, rx.read_exact(&mut rk)).await;
-                if !matches!(read, Ok(Ok(()))) {
-                    conn.close(UNKNOWN_ROUTE_CLOSE_CODE.into(), b"invalid route_key prefix");
-                    return None;
-                }
-                let found = {
-                    let map = self
-                        .capabilities
-                        .lock()
-                        .unwrap_or_else(PoisonError::into_inner);
-                    map.values()
-                        .find(|r| r.descriptor.alpn.as_bytes() == alpn && r.route_key == Some(rk))
-                        .map(|r| (r.descriptor.auth_policy, r.notify_tx.clone()))
-                };
-                let Some((policy, notify_tx)) = found else {
-                    conn.close(UNKNOWN_ROUTE_CLOSE_CODE.into(), b"unknown route_key");
-                    return None;
-                };
-                Some((policy, notify_tx, Some((tx, rx))))
+            Lookup::Single {
+                cap_key,
+                policy,
+                notify_tx,
+            } => Some((cap_key, policy, notify_tx, None)),
+            Lookup::Multiplexed { all_paired_only } => {
+                self.resolve_multiplexed_target(conn, alpn, all_paired_only)
+                    .await
             }
         }
     }
 
     async fn route_capability_connection(self: &Arc<Self>, conn: Connection, alpn: &[u8]) {
-        let Some((policy, notify_tx, initial_bi)) =
+        let Some((cap_key, policy, notify_tx, initial_bi)) =
             self.resolve_capability_target(&conn, alpn).await
         else {
             return;
@@ -547,6 +782,7 @@ impl BusRouter {
         };
         let session_id = self.allocate_session_id();
         let peer = IrohEndpointId::from_bytes(peer_ep.as_bytes());
+        self.touch_activity();
 
         self.sessions
             .lock()
@@ -557,6 +793,8 @@ impl BusRouter {
                     conn: conn.clone(),
                     pending_outbound_route_key: None,
                     next_stream_id: 1,
+                    owner_capability: Some(cap_key),
+                    owner_cli_client_id: None,
                 },
             );
 
@@ -750,31 +988,48 @@ impl BusServer {
     }
 }
 
+fn handle_register_request(
+    descriptor: CapabilityDescriptor,
+    client_kind: BusClientKind,
+    router: &BusRouter,
+    notify_tx: &mpsc::UnboundedSender<BusResponse>,
+    owned_caps: &mut Vec<(CapabilityName, String)>,
+) -> BusResponse {
+    if client_kind != BusClientKind::Capability {
+        return BusResponse::Error {
+            code: BusErrorCode::Unauthorized,
+            reason: "only capability clients may register capabilities".into(),
+        };
+    }
+    let key = (descriptor.capability.clone(), descriptor.instance.clone());
+    match router.register_capability(descriptor, notify_tx.clone()) {
+        Ok(()) => {
+            owned_caps.push(key);
+            BusResponse::Ok
+        }
+        Err((code, reason)) => BusResponse::Error { code, reason },
+    }
+}
+
 async fn dispatch_bus_request(
     req: BusRequest,
+    client_id: u64,
     client_kind: BusClientKind,
     router: &Arc<BusRouter>,
     core_handler: Option<&Arc<dyn CoreSessionHandler>>,
     notify_tx: &mpsc::UnboundedSender<BusResponse>,
     owned_caps: &mut Vec<(CapabilityName, String)>,
 ) -> BusResponse {
+    router.touch_activity();
+    if let Err(e) = req.validate() {
+        return BusResponse::Error {
+            code: BusErrorCode::Invalid,
+            reason: e.to_string(),
+        };
+    }
     match req {
         BusRequest::RegisterCapability { descriptor } => {
-            if client_kind == BusClientKind::Capability {
-                let key = (descriptor.capability.clone(), descriptor.instance.clone());
-                match router.register_capability(descriptor, notify_tx.clone()) {
-                    Ok(()) => {
-                        owned_caps.push(key);
-                        BusResponse::Ok
-                    }
-                    Err((code, reason)) => BusResponse::Error { code, reason },
-                }
-            } else {
-                BusResponse::Error {
-                    code: BusErrorCode::Unauthorized,
-                    reason: "only capability clients may register capabilities".into(),
-                }
-            }
+            handle_register_request(descriptor, client_kind, router, notify_tx, owned_caps)
         }
         BusRequest::UnregisterCapability {
             capability,
@@ -800,20 +1055,23 @@ async fn dispatch_bus_request(
             route_key,
             relay_url,
             direct_addrs,
-        } => match router
-            .dial_peer(
-                peer,
-                alpn,
-                route_key,
-                relay_url,
-                direct_addrs,
-                notify_tx.clone(),
-            )
-            .await
-        {
-            Ok(resp) => resp,
-            Err((code, reason)) => BusResponse::Error { code, reason },
-        },
+        } => {
+            let cli_owner = (client_kind == BusClientKind::Cli).then_some(client_id);
+            let cap_owner = owned_caps.first().cloned();
+            router
+                .dial_peer(
+                    peer,
+                    alpn,
+                    route_key,
+                    relay_url,
+                    direct_addrs,
+                    notify_tx.clone(),
+                    cli_owner,
+                    cap_owner,
+                )
+                .await
+                .unwrap_or_else(|(code, reason)| BusResponse::Error { code, reason })
+        }
         BusRequest::CloseSession { session_id } => {
             if router.close_session(&session_id) {
                 BusResponse::Ok
@@ -828,26 +1086,23 @@ async fn dispatch_bus_request(
             session_id,
             direction,
             role,
-        } => match router.open_stream(&session_id, direction, role).await {
-            Ok(resp) => resp,
-            Err((code, reason)) => BusResponse::Error { code, reason },
+        } => router
+            .open_stream(&session_id, direction, role)
+            .await
+            .unwrap_or_else(|(code, reason)| BusResponse::Error { code, reason }),
+        BusRequest::RemoteCoreRequest { binding, frame } => match core_handler {
+            Some(handler) => handler
+                .handle_remote_core_request(binding, frame, Arc::clone(router))
+                .await
+                .map_or_else(
+                    |(code, reason)| BusResponse::Error { code, reason },
+                    |reply_frame| BusResponse::RemoteCoreReply { frame: reply_frame },
+                ),
+            None => BusResponse::Error {
+                code: BusErrorCode::NotFound,
+                reason: "remote core request handler unavailable".into(),
+            },
         },
-        BusRequest::RemoteCoreRequest { binding, frame } => {
-            if let Some(handler) = core_handler {
-                match handler
-                    .handle_remote_core_request(binding, frame, Arc::clone(router))
-                    .await
-                {
-                    Ok(reply_frame) => BusResponse::RemoteCoreReply { frame: reply_frame },
-                    Err((code, reason)) => BusResponse::Error { code, reason },
-                }
-            } else {
-                BusResponse::Error {
-                    code: BusErrorCode::NotFound,
-                    reason: "remote core request handler unavailable".into(),
-                }
-            }
-        }
     }
 }
 
@@ -856,8 +1111,13 @@ async fn handle_bus_client(
     router: Arc<BusRouter>,
     core_handler: Option<Arc<dyn CoreSessionHandler>>,
 ) {
+    let client_id = router.next_client_seq.fetch_add(1, Ordering::Relaxed);
+    router.active_bus_clients.fetch_add(1, Ordering::Relaxed);
+    router.touch_activity();
+
     let (mut reader, mut writer) = stream.into_split();
     let Ok(hello) = read_frame::<_, BusHello>(&mut reader).await else {
+        router.active_bus_clients.fetch_sub(1, Ordering::Relaxed);
         return;
     };
     if hello.validate().is_err() || hello.ipc_version != IpcVersion::V1 {
@@ -869,6 +1129,7 @@ async fn handle_bus_client(
             },
         )
         .await;
+        router.active_bus_clients.fetch_sub(1, Ordering::Relaxed);
         return;
     }
 
@@ -885,6 +1146,7 @@ async fn handle_bus_client(
     while let Ok(req) = read_frame::<_, BusRequest>(&mut reader).await {
         let reply = dispatch_bus_request(
             req,
+            client_id,
             hello.client_kind,
             &router,
             core_handler.as_ref(),
@@ -897,16 +1159,21 @@ async fn handle_bus_client(
         }
     }
 
-    // Kernel EOF cleanup: immediately unregister all capabilities owned by this connection.
+    // Kernel EOF cleanup: immediately unregister all capabilities and close CLI sessions owned by this connection.
     for (cap, instance) in owned_caps {
         router.unregister_capability(&cap, &instance);
     }
+    if hello.client_kind == BusClientKind::Cli {
+        router.close_sessions_for_cli_client(client_id);
+    }
+    router.active_bus_clients.fetch_sub(1, Ordering::Relaxed);
+    router.touch_activity();
     drop(notify_tx);
     let _ = writer_task.await;
 }
 
 /// Forward an opaque `CoreFrame::CapabilityControl` payload verbatim to a registered
-/// capability's `0600` control socket and return the raw reply bytes (bounded by `FRAME_MAX`).
+/// capability's `0600` control socket and return the raw reply bytes (bounded by `FRAME_MAX` and 30s timeout).
 pub async fn forward_capability_control(
     control_socket: &std::path::Path,
     payload: &[u8],
@@ -914,19 +1181,23 @@ pub async fn forward_capability_control(
     if payload.is_empty() || payload.len() > kleya_ipc::FRAME_MAX {
         return Err(failure("capability control payload exceeds FRAME_MAX"));
     }
-    let mut stream = kleya_ipc::connect_verified(control_socket).await?;
     let len = u32::try_from(payload.len()).map_err(|_| failure("payload length overflow"))?;
-    stream.write_all(&len.to_be_bytes()).await?;
-    stream.write_all(payload).await?;
-    stream.flush().await?;
+    tokio::time::timeout(CAPABILITY_CONTROL_TIMEOUT, async {
+        let mut stream = kleya_ipc::connect_verified(control_socket).await?;
+        stream.write_all(&len.to_be_bytes()).await?;
+        stream.write_all(payload).await?;
+        stream.flush().await?;
 
-    let reply_len = stream.read_u32().await? as usize;
-    if reply_len == 0 || reply_len > kleya_ipc::FRAME_MAX {
-        return Err(failure("capability control reply exceeds FRAME_MAX"));
-    }
-    let mut reply = vec![0u8; reply_len];
-    stream.read_exact(&mut reply).await?;
-    Ok(reply)
+        let reply_len = stream.read_u32().await? as usize;
+        if reply_len == 0 || reply_len > kleya_ipc::FRAME_MAX {
+            return Err(failure("capability control reply exceeds FRAME_MAX"));
+        }
+        let mut reply = vec![0u8; reply_len];
+        stream.read_exact(&mut reply).await?;
+        Ok(reply)
+    })
+    .await
+    .map_err(|_| failure("capability control socket timed out"))?
 }
 
 #[cfg(test)]

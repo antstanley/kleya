@@ -1,6 +1,7 @@
 //! Canonical protocol messages for the `v1` Unix-socket capability bus,
 //! `kleya/core/1` control frames, `HostBinding` trust records, and `enroll-provider/v1`.
 
+use crate::paths::socket_path_fits;
 use base64::{engine::general_purpose::STANDARD, Engine as _};
 use kleya_core::{
     limits::HEX_DIGEST_BYTES, remote::Enrollment, AlpnName, Blake3Digest, CapabilityName, Error,
@@ -10,7 +11,9 @@ use once_cell::sync::Lazy;
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 use std::fmt;
+use std::path::Path;
 use std::str::FromStr;
+use zeroize::{Zeroize, Zeroizing};
 
 /// Protocol version identifier for one-shot workload enrollment helpers.
 pub const ENROLL_PROVIDER_PROTOCOL_V1: &str = "enroll-provider/v1";
@@ -24,10 +27,18 @@ pub const REVISION_BYTES_MAX: usize = 64;
 /// Maximum binary size accepted by `CoreFrame::InstallCapability` (256 MiB).
 pub const CAPABILITY_BINARY_BYTES_MAX: u64 = 256 * 1024 * 1024;
 
+/// Maximum byte length of a host identifier (`ProviderNodeId` bound).
+pub const HOST_ID_BYTES_MAX: usize = 128;
+
+/// Maximum byte length of a provider scope identifier.
+pub const SCOPE_BYTES_MAX: usize = 256;
+
 const _: () = assert!(INSTANCE_ID_BYTES_MAX == 63);
 const _: () = assert!(REVISION_BYTES_MAX == 64);
 const _: () = assert!(CAPABILITY_BINARY_BYTES_MAX == 268_435_456);
+const _: () = assert!(HOST_ID_BYTES_MAX == 128 && SCOPE_BYTES_MAX == 256);
 
+// Constant regex literal verified by protocol unit tests.
 #[allow(clippy::expect_used, clippy::disallowed_methods)]
 static INSTANCE_ID_RE: Lazy<Regex> =
     Lazy::new(|| Regex::new(r"^[a-z0-9][a-z0-9_-]{0,62}$").expect("static regex compiles"));
@@ -61,6 +72,31 @@ pub fn validate_instance_id(instance: &str) -> Result<()> {
         return Err(invalid(format!(
             "instance id '{instance}' must match ^[a-z0-9][a-z0-9_-]{{0,62}}$"
         )));
+    }
+    Ok(())
+}
+
+/// Validate a host identifier (`1..=128` printable ASCII bytes, free of path separators or `..`).
+pub fn validate_host_id(host_id: &str) -> Result<()> {
+    if host_id.is_empty()
+        || host_id.len() > HOST_ID_BYTES_MAX
+        || host_id == "."
+        || host_id == ".."
+        || host_id.contains('/')
+        || host_id.contains('\\')
+        || !host_id.bytes().all(|b| b.is_ascii_graphic())
+    {
+        return Err(invalid(
+            "host_id must be 1..=128 printable path-safe ASCII characters",
+        ));
+    }
+    Ok(())
+}
+
+/// Validate a provider/operator scope identifier (`1..=256` non-control UTF-8 bytes).
+pub fn validate_scope(scope: &str) -> Result<()> {
+    if scope.is_empty() || scope.len() > SCOPE_BYTES_MAX || scope.chars().any(char::is_control) {
+        return Err(invalid("scope must be 1..=256 non-control characters"));
     }
     Ok(())
 }
@@ -165,12 +201,15 @@ pub struct HostBinding {
 impl HostBinding {
     /// Verify all schema invariants on this trust record.
     pub fn validate(&self) -> Result<()> {
-        if self.scope.is_empty() || self.host_id.is_empty() {
-            return Err(invalid("host binding scope and host_id must be non-empty"));
-        }
-        if self.delivery_key.as_ref().is_some_and(String::is_empty) {
+        validate_scope(&self.scope)?;
+        validate_host_id(&self.host_id)?;
+        if self
+            .delivery_key
+            .as_ref()
+            .is_some_and(|k| k.is_empty() || k.chars().any(char::is_control))
+        {
             return Err(invalid(
-                "host binding delivery_key must be non-empty when set",
+                "host binding delivery_key must be non-empty and free of control characters",
             ));
         }
         if self.node_pqc.is_some() != self.pairing_key.is_some() {
@@ -236,7 +275,11 @@ impl EnrollOpenRequest {
                 "expected protocol '{ENROLL_PROVIDER_PROTOCOL_V1}'"
             )));
         }
-        if self.delivery_key.is_empty() || self.host_id.is_empty() || self.envelope_b64.is_empty() {
+        validate_host_id(&self.host_id)?;
+        if self.delivery_key.is_empty()
+            || self.delivery_key.chars().any(char::is_control)
+            || self.envelope_b64.is_empty()
+        {
             return Err(invalid("enroll-open request fields must be non-empty"));
         }
         Ok(())
@@ -249,7 +292,7 @@ impl EnrollOpenRequest {
 pub enum EnrollOpenResponse {
     /// Decrypted 32-byte secret encoded as 44-character standard base64.
     Secret {
-        /// Standard base64 encoding of the 32-byte secret.
+        /// Standard base64 encoding of the 32-byte secret (zeroized on drop).
         secret_b64: String,
     },
     /// Helper refused or failed to open the envelope.
@@ -259,17 +302,27 @@ pub enum EnrollOpenResponse {
     },
 }
 
+impl Drop for EnrollOpenResponse {
+    fn drop(&mut self) {
+        if let Self::Secret { secret_b64 } = self {
+            secret_b64.zeroize();
+        }
+    }
+}
+
 impl EnrollOpenResponse {
-    /// Validate reply invariants and decode the 32-byte secret when `Secret`.
+    /// Validate reply invariants and decode the 32-byte secret in `Zeroizing` memory when `Secret`.
     pub fn validate(&self) -> Result<()> {
         match self {
             Self::Secret { secret_b64 } => {
                 if secret_b64.len() != 44 {
                     return Err(invalid("enroll secret_b64 must be 44 base64 characters"));
                 }
-                let decoded = STANDARD
-                    .decode(secret_b64)
-                    .map_err(|_| invalid("enroll secret_b64 is not valid base64"))?;
+                let decoded = Zeroizing::new(
+                    STANDARD
+                        .decode(secret_b64)
+                        .map_err(|_| invalid("enroll secret_b64 is not valid base64"))?,
+                );
                 if decoded.len() != 32 {
                     return Err(invalid("enroll secret_b64 must decode to 32 bytes"));
                 }
@@ -313,8 +366,15 @@ impl CapabilityDescriptor {
     pub fn validate(&self) -> Result<()> {
         validate_instance_id(&self.instance)?;
         validate_revision(&self.revision)?;
-        if self.control_socket.is_empty() || self.control_socket.contains('\0') {
-            return Err(invalid("control_socket must be a non-empty NUL-free path"));
+        let sock_path = Path::new(&self.control_socket);
+        if self.control_socket.is_empty()
+            || self.control_socket.contains('\0')
+            || !sock_path.is_absolute()
+            || !socket_path_fits(sock_path)
+        {
+            return Err(invalid(
+                "control_socket must be a non-empty NUL-free absolute path fitting SUN_LEN",
+            ));
         }
         Ok(())
     }
@@ -711,6 +771,116 @@ pub enum CoreFrame {
     Revoke,
 }
 
+impl BusRequest {
+    /// Validate schema constraints on a local capability bus request.
+    pub fn validate(&self) -> Result<()> {
+        match self {
+            Self::RegisterCapability { descriptor } => descriptor.validate(),
+            Self::UnregisterCapability { instance, .. } => validate_instance_id(instance),
+            Self::ListCapabilities | Self::HostInfo => Ok(()),
+            Self::DialPeer {
+                relay_url,
+                direct_addrs,
+                ..
+            } => {
+                if relay_url.as_ref().is_some_and(String::is_empty) {
+                    return Err(invalid("relay_url must not be empty when present"));
+                }
+                if direct_addrs.iter().any(String::is_empty) {
+                    return Err(invalid("direct_addrs entries must be non-empty"));
+                }
+                Ok(())
+            }
+            Self::CloseSession { session_id } | Self::OpenStream { session_id, .. } => {
+                if session_id.is_empty() {
+                    return Err(invalid("session_id must be non-empty"));
+                }
+                Ok(())
+            }
+            Self::RemoteCoreRequest { binding, frame } => {
+                binding.validate()?;
+                frame.validate()
+            }
+        }
+    }
+}
+
+impl CoreFrame {
+    /// Validate schema constraints on a `kleya/core/1` control frame.
+    pub fn validate(&self) -> Result<()> {
+        match self {
+            Self::Hello { host_id, boot, .. } => {
+                validate_host_id(host_id)?;
+                if boot.is_empty() || boot.len() > HOST_ID_BYTES_MAX {
+                    return Err(invalid("hello boot identifier must be 1..=128 bytes"));
+                }
+                Ok(())
+            }
+            Self::Challenge {
+                kem_pub, envelope, ..
+            } => {
+                if kem_pub.is_empty() || envelope.as_ref().is_some_and(String::is_empty) {
+                    return Err(invalid("challenge kem_pub and envelope must be non-empty"));
+                }
+                Ok(())
+            }
+            Self::Proof {
+                kem_ct,
+                pqc_pub,
+                pqc_sig,
+                ..
+            } => {
+                if kem_ct.is_empty() || pqc_pub.is_empty() || pqc_sig.is_empty() {
+                    return Err(invalid("proof fields must be non-empty"));
+                }
+                Ok(())
+            }
+            Self::CapabilityControl {
+                instance,
+                payload_b64,
+                ..
+            } => {
+                validate_instance_id(instance)?;
+                if payload_b64.is_empty() {
+                    return Err(invalid("capability-control payload_b64 must be non-empty"));
+                }
+                Ok(())
+            }
+            Self::CapabilityControlReply { payload_b64 } => {
+                if payload_b64.is_empty() {
+                    return Err(invalid(
+                        "capability-control-reply payload_b64 must be non-empty",
+                    ));
+                }
+                Ok(())
+            }
+            Self::Error { reason, .. } => {
+                if reason.is_empty() {
+                    return Err(invalid("core error reason must be non-empty"));
+                }
+                Ok(())
+            }
+            Self::InstallCapability { size, revision, .. } => {
+                if *size == 0 || *size > CAPABILITY_BINARY_BYTES_MAX {
+                    return Err(invalid("install-capability size out of bounds"));
+                }
+                validate_revision(revision)
+            }
+            Self::EnableCapability { instance, .. } | Self::DisableCapability { instance, .. } => {
+                validate_instance_id(instance)
+            }
+            Self::Commit { .. }
+            | Self::Paired
+            | Self::ListCapabilities
+            | Self::Capabilities { .. }
+            | Self::Ok
+            | Self::Park
+            | Self::Parked
+            | Self::Revoke => Ok(()),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -839,5 +1009,36 @@ mod tests {
             reason: "access denied".into(),
         };
         assert!(err.validate().is_ok());
+
+        // Path traversal host_id and invalid control_socket / frame sizes rejected
+        let mut bad_req = req;
+        bad_req.host_id = "../escape".into();
+        assert!(bad_req.validate().is_err());
+
+        assert!(CoreFrame::Hello {
+            host_id: "box-1".into(),
+            nonce: Blake3Digest::new(hex64('a')).unwrap(),
+            boot: String::new(),
+        }
+        .validate()
+        .is_err());
+
+        assert!(CoreFrame::InstallCapability {
+            capability: CapabilityName::new("nodes").unwrap(),
+            size: 0,
+            blake3: Blake3Digest::new(hex64('b')).unwrap(),
+            revision: "rev1".into(),
+            restart_mode: RestartMode::RestartUnit,
+        }
+        .validate()
+        .is_err());
+
+        assert!(BusRequest::OpenStream {
+            session_id: String::new(),
+            direction: StreamDirection::Bi,
+            role: None,
+        }
+        .validate()
+        .is_err());
     }
 }

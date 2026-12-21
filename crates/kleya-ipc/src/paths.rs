@@ -33,6 +33,16 @@ pub fn socket_path_fits(path: &Path) -> bool {
     path.as_os_str().as_encoded_bytes().len() <= SUN_PATH_MAX
 }
 
+fn is_private_owned_dir(dir: &Path, uid: u32) -> bool {
+    if !dir.is_absolute() {
+        return false;
+    }
+    let Ok(meta) = fs::symlink_metadata(dir) else {
+        return false;
+    };
+    !meta.is_symlink() && meta.is_dir() && meta.mode().trailing_zeros() >= 6 && meta.uid() == uid
+}
+
 /// Create `dir` (recursively) with mode `0700` and verify it is a real directory
 /// (never a symlink), owned by the effective UID, with no group/world access bits.
 pub fn ensure_private_dir(dir: &Path) -> Result<()> {
@@ -57,7 +67,8 @@ pub fn ensure_private_dir(dir: &Path) -> Result<()> {
 ///
 /// Order:
 /// 1. Explicit `override_dir` if provided.
-/// 2. `$XDG_RUNTIME_DIR/kleya` when set, absolute, and fits `SUN_PATH_MAX`.
+/// 2. `$XDG_RUNTIME_DIR/kleya` when set, absolute, and `$XDG_RUNTIME_DIR` is an existing
+///    owner-only (`0700`) non-symlink directory owned by the effective UID.
 /// 3. `/run/kleya` when `system_node` is true, else `$HOME/.config/kleya/run`.
 /// 4. Automatic fallback to `/tmp/kleya-<uid>` when the primary candidate exceeds `SUN_PATH_MAX`
 ///    for `kleyad.sock` or `kleyad-streams.sock`.
@@ -68,7 +79,7 @@ pub fn resolve_runtime_dir(override_dir: Option<&Path>, system_node: bool) -> Re
     } else if let Some(xdg) = std::env::var_os("XDG_RUNTIME_DIR")
         .filter(|v| !v.is_empty())
         .map(PathBuf::from)
-        .filter(|p| p.is_absolute())
+        .filter(|p| is_private_owned_dir(p, uid))
     {
         xdg.join("kleya")
     } else if system_node {
@@ -108,6 +119,11 @@ pub fn capability_socket_path(
     capability: &CapabilityName,
     instance: &str,
 ) -> Result<PathBuf> {
+    if !run_dir.is_absolute() {
+        return Err(Error::ConfigInvalid {
+            reason: "runtime directory must be an absolute path".into(),
+        });
+    }
     validate_instance_id(instance)?;
     let path = run_dir
         .join(CAP_SOCKETS_SUBDIR)
@@ -117,6 +133,23 @@ pub fn capability_socket_path(
         return Err(io_err("capability socket path exceeds platform SUN_LEN"));
     }
     Ok(path)
+}
+
+/// Create and verify every directory level (`<run_dir>`, `<run_dir>/caps`,
+/// `<run_dir>/caps/<capability>`) with `0700` owner-only non-symlink permissions,
+/// returning `<run_dir>/caps/<capability>/<instance>.sock`.
+pub fn ensure_capability_socket_dir(
+    run_dir: &Path,
+    capability: &CapabilityName,
+    instance: &str,
+) -> Result<PathBuf> {
+    let sock = capability_socket_path(run_dir, capability, instance)?;
+    ensure_private_dir(run_dir)?;
+    let caps_root = run_dir.join(CAP_SOCKETS_SUBDIR);
+    ensure_private_dir(&caps_root)?;
+    let capability_dir = caps_root.join(capability.as_str());
+    ensure_private_dir(&capability_dir)?;
+    Ok(sock)
 }
 
 #[cfg(test)]
@@ -155,13 +188,34 @@ mod tests {
     #[test]
     fn capability_socket_path_validates_instance_and_length() -> Result<()> {
         let cap = CapabilityName::new("spaces")?;
-        let base = Path::new("/tmp/kleya-test");
-        let path = capability_socket_path(base, &cap, "my-space")?;
-        assert_eq!(
-            path,
-            PathBuf::from("/tmp/kleya-test/caps/spaces/my-space.sock")
-        );
-        assert!(capability_socket_path(base, &cap, "../escape").is_err());
+        let tmp = tempfile::tempdir_in("/tmp")?;
+        let base = tmp.path().join("run");
+        let path = ensure_capability_socket_dir(&base, &cap, "my-space")?;
+        assert_eq!(path, base.join("caps/spaces/my-space.sock"));
+        for dir in [&base, &base.join("caps"), &base.join("caps/spaces")] {
+            let meta = fs::symlink_metadata(dir)?;
+            assert_eq!(meta.mode() & 0o777, 0o700);
+        }
+        assert!(capability_socket_path(&base, &cap, "../escape").is_err());
+        assert!(capability_socket_path(Path::new("relative/run"), &cap, "ok").is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn untrusted_xdg_runtime_dir_is_ignored() -> Result<()> {
+        let tmp = tempfile::tempdir_in("/tmp")?;
+        let bad_xdg = tmp.path().join("xdg-open");
+        fs::create_dir(&bad_xdg)?;
+        fs::set_permissions(&bad_xdg, fs::Permissions::from_mode(0o755))?;
+        assert!(!is_private_owned_dir(
+            &bad_xdg,
+            rustix::process::geteuid().as_raw()
+        ));
+        fs::set_permissions(&bad_xdg, fs::Permissions::from_mode(0o700))?;
+        assert!(is_private_owned_dir(
+            &bad_xdg,
+            rustix::process::geteuid().as_raw()
+        ));
         Ok(())
     }
 }

@@ -10,6 +10,7 @@ use std::{
     path::Path,
 };
 use tempfile::NamedTempFile;
+use zeroize::Zeroizing;
 
 pub(crate) fn failure(reason: &'static str) -> Error {
     Error::Io(std::io::Error::other(reason))
@@ -78,6 +79,43 @@ pub fn read_optional(path: &Path, max: usize) -> Result<Option<Vec<u8>>> {
         Err(Error::Io(e)) if e.kind() == ErrorKind::NotFound => Ok(None),
         Err(e) => Err(e),
     }
+}
+
+/// Read an optional 32-byte private key seed directly from an `O_NOFOLLOW` descriptor,
+/// verifying `fstat` (`is_file`, `0600`, `nlink == 1`, `uid`, `len == 32`) before reading
+/// into [`Zeroizing`] memory (eliminating `open`-to-`lstat` TOCTOU and intermediate `Vec` copies).
+pub fn read_secret_32(
+    path: &Path,
+    allow_root_readonly: bool,
+) -> Result<Option<Zeroizing<[u8; 32]>>> {
+    let mut file = match OpenOptions::new()
+        .read(true)
+        .custom_flags(O_NOFOLLOW | O_NONBLOCK)
+        .open(path)
+    {
+        Ok(f) => f,
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e.into()),
+    };
+    let meta = file.metadata()?;
+    let user = rustix::process::geteuid();
+    let owner_ok = meta.uid() == user.as_raw() || (allow_root_readonly && user.is_root());
+    if !meta.is_file() || (meta.mode() & 0o077 != 0) || !owner_ok || meta.nlink() != 1 {
+        return Err(failure(
+            "insecure host identity key permissions or link count",
+        ));
+    }
+    if meta.len() != 32 {
+        return Err(failure("invalid 32-byte host identity seed"));
+    }
+    let mut seed = Zeroizing::new([0u8; 32]);
+    file.read_exact(&mut *seed)
+        .map_err(|_| failure("invalid 32-byte host identity seed"))?;
+    let mut extra = [0u8; 1];
+    if file.read(&mut extra)? != 0 {
+        return Err(failure("invalid 32-byte host identity seed"));
+    }
+    Ok(Some(seed))
 }
 
 /// Atomically write `data` to `path` with mode `0600`, syncing both file and parent directory.

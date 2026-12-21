@@ -3,7 +3,7 @@
 
 use async_trait::async_trait;
 use kleya_core::{Blake3Digest, CapabilityName, Error, Result};
-use kleya_ipc::RestartMode;
+use kleya_ipc::{validate_revision, verify_trusted_bin_dir, RestartMode};
 use kleya_net::router::BusRouter;
 use std::{
     fs::{self, File},
@@ -67,12 +67,20 @@ pub struct SystemdUnitController {
 impl SystemdUnitController {
     async fn run_systemctl(&self, action: &str, unit: &str) -> Result<()> {
         let mut cmd = Command::new("systemctl");
+        cmd.env_clear().env("PATH", "/usr/bin:/bin");
         if self.user_scope {
+            if let Some(xdg) = std::env::var_os("XDG_RUNTIME_DIR") {
+                cmd.env("XDG_RUNTIME_DIR", xdg);
+            }
+            if let Some(dbus) = std::env::var_os("DBUS_SESSION_BUS_ADDRESS") {
+                cmd.env("DBUS_SESSION_BUS_ADDRESS", dbus);
+            }
             cmd.arg("--user");
         }
         let status = tokio::time::timeout(
             Duration::from_secs(30),
             cmd.arg(action)
+                .arg("--")
                 .arg(unit)
                 .stdin(Stdio::null())
                 .stdout(Stdio::null())
@@ -140,21 +148,27 @@ impl CapabilitySupervisor {
         &self.bin_dir
     }
 
-    /// Verify digest, atomically swap `bin_dir/kleya-<cap>d`, and apply `restart_mode`:
+    /// Verify `bin_dir` trust, digest, and revision, atomically swap `bin_dir/kleya-<cap>d`,
+    /// and apply `restart_mode`:
     /// - `StageOnly`: swap on disk without killing active mount-holding units (`kleya-spaced`).
     /// - `RestartUnit`: keep `.previous`, restart unit, and roll back if the capability fails
-    ///   to register on `kleyad.sock` within `self.probation` (15 seconds).
+    ///   to complete a fresh registration matching `expected_revision` on `kleyad.sock`
+    ///   within `self.probation` (15 seconds).
     pub async fn install_binary(
         &self,
         capability: &CapabilityName,
         bytes: &[u8],
         expected_blake3: &Blake3Digest,
+        expected_revision: &str,
         restart_mode: RestartMode,
         router: &BusRouter,
     ) -> Result<()> {
         if bytes.is_empty() {
             return Err(io_err("capability binary cannot be empty"));
         }
+        validate_revision(expected_revision)?;
+        verify_trusted_bin_dir(&self.bin_dir)?;
+
         let actual = Blake3Digest::from_bytes(blake3::hash(bytes).as_bytes());
         if &actual != expected_blake3 {
             return Err(io_err("capability binary BLAKE3 digest mismatch"));
@@ -170,6 +184,10 @@ impl CapabilitySupervisor {
         staged.write_all(bytes)?;
         staged.as_file().sync_all()?;
         fs::set_permissions(staged.path(), fs::Permissions::from_mode(0o755))?;
+
+        let prev_epoch = router
+            .find_capability_with_epoch(capability, "default")
+            .map_or(0, |(epoch, _)| epoch);
 
         if had_previous {
             let _ = fs::remove_file(&previous);
@@ -189,11 +207,13 @@ impl CapabilitySupervisor {
             return Err(e);
         }
 
-        // Wait up to probation (15s) for the restarted capability to register on kleyad.sock.
+        // Wait up to probation (15s) for a fresh post-restart registration matching expected_revision.
         let deadline = tokio::time::Instant::now() + self.probation;
         while tokio::time::Instant::now() < deadline {
-            if router.find_capability(capability, "default").is_some() {
-                return Ok(());
+            if let Some((epoch, desc)) = router.find_capability_with_epoch(capability, "default") {
+                if epoch > prev_epoch && desc.revision == expected_revision {
+                    return Ok(());
+                }
             }
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
@@ -266,7 +286,9 @@ mod tests {
     async fn stage_only_swaps_without_restart_and_restart_unit_rolls_back_on_timeout() -> Result<()>
     {
         let tmp = tempfile::tempdir()?;
-        let bin_dir = tmp.path().to_path_buf();
+        let bin_dir = tmp.path().join("bin");
+        fs::create_dir(&bin_dir)?;
+        fs::set_permissions(&bin_dir, fs::Permissions::from_mode(0o755))?;
         let units = Arc::new(MockUnits {
             restarts: AtomicUsize::new(0),
         });
@@ -287,6 +309,7 @@ mod tests {
             &spaces_cap,
             new_spaced,
             &digest,
+            "rev2",
             RestartMode::StageOnly,
             &router,
         )
@@ -305,6 +328,7 @@ mod tests {
                 &nodes_cap,
                 new_noded,
                 &ndigest,
+                "rev2",
                 RestartMode::RestartUnit,
                 &router,
             )
@@ -312,6 +336,36 @@ mod tests {
         assert!(err.is_err());
         assert_eq!(fs::read(&noded_path)?, b"old-noded");
         assert_eq!(units.restarts.load(Ordering::SeqCst), 2); // initial restart + rollback restart
+
+        // Pre-existing registration from old epoch/revision must NOT falsely satisfy RestartUnit probation!
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        router
+            .register_capability(
+                kleya_ipc::CapabilityDescriptor {
+                    capability: nodes_cap.clone(),
+                    instance: "default".into(),
+                    alpn: kleya_core::AlpnName::node_v1(),
+                    route_key: None,
+                    auth_policy: kleya_ipc::CapabilityAuthPolicy::PairedControllerOnly,
+                    control_socket: "/tmp/kleya-noded-test.sock".into(),
+                    revision: "rev1".into(),
+                    ipc_version: kleya_core::IpcVersion::V1,
+                },
+                tx,
+            )
+            .map_err(|(_, m)| io_err(m))?;
+        let stale_err = sup
+            .install_binary(
+                &nodes_cap,
+                new_noded,
+                &ndigest,
+                "rev2",
+                RestartMode::RestartUnit,
+                &router,
+            )
+            .await;
+        assert!(stale_err.is_err());
+        assert_eq!(fs::read(&noded_path)?, b"old-noded");
         Ok(())
     }
 }

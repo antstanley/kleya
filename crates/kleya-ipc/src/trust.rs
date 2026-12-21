@@ -20,6 +20,26 @@ fn is_trusted_owner(uid: u32) -> bool {
     uid == euid || uid == 0
 }
 
+/// Verify that `bin_dir` is an absolute, non-symlink directory owned by the effective UID
+/// or `root`, with neither group nor world write bits (`mode & 0o022 == 0`).
+pub fn verify_trusted_bin_dir(bin_dir: &Path) -> Result<()> {
+    if !bin_dir.is_absolute() {
+        return Err(Error::ConfigInvalid {
+            reason: "trusted bin_dir must be an absolute path".into(),
+        });
+    }
+    let dir_meta = fs::symlink_metadata(bin_dir)?;
+    if dir_meta.is_symlink() || !dir_meta.is_dir() {
+        return Err(untrusted("trusted bin_dir must be a non-symlink directory"));
+    }
+    if !is_trusted_owner(dir_meta.uid()) || (dir_meta.mode() & 0o022 != 0) {
+        return Err(untrusted(
+            "trusted bin_dir must be owned by user or root and not group/world-writable",
+        ));
+    }
+    Ok(())
+}
+
 /// Verify that `bin_dir` and `bin_dir/<binary_name>` satisfy Kleya's trusted binary policy:
 ///
 /// 1. `binary_name` is a plain filename with no path separators, NULs, or `..`.
@@ -39,21 +59,7 @@ pub fn verify_trusted_executable(bin_dir: &Path, binary_name: &str) -> Result<Pa
             reason: "invalid plugin or capability binary name".into(),
         });
     }
-    if !bin_dir.is_absolute() {
-        return Err(Error::ConfigInvalid {
-            reason: "trusted bin_dir must be an absolute path".into(),
-        });
-    }
-
-    let dir_meta = fs::symlink_metadata(bin_dir)?;
-    if dir_meta.is_symlink() || !dir_meta.is_dir() {
-        return Err(untrusted("trusted bin_dir must be a non-symlink directory"));
-    }
-    if !is_trusted_owner(dir_meta.uid()) || (dir_meta.mode() & 0o022 != 0) {
-        return Err(untrusted(
-            "trusted bin_dir must be owned by user or root and not group/world-writable",
-        ));
-    }
+    verify_trusted_bin_dir(bin_dir)?;
 
     let exe_path = bin_dir.join(binary_name);
     let exe_meta = fs::symlink_metadata(&exe_path)?;

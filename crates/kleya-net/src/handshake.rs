@@ -20,8 +20,8 @@ use iroh::{
 };
 use kleya_core::{remote::Enrollment, Blake3Digest, Error, IrohEndpointId, Result};
 use kleya_ipc::{
-    read_frame, read_frame_after, write_frame, CoreFrame, CoreProofMode, EnrollOpenRequest,
-    HostBinding, HostBindingState, ENROLL_PROVIDER_PROTOCOL_V1,
+    read_frame, read_frame_after, write_frame, CoreErrorCode, CoreFrame, CoreProofMode,
+    EnrollOpenRequest, HostBinding, HostBindingState, ENROLL_PROVIDER_PROTOCOL_V1,
 };
 use std::{path::Path, time::Duration};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite};
@@ -51,6 +51,9 @@ pub const CORE_SECRET_XOF_CONTEXT: &str = "kleya 2026-12-21 core-secret xof v1";
 pub const CORE_MANUAL_XOF_CONTEXT: &str = "kleya 2026-12-21 core-manual xof v1";
 /// BLAKE3-XOF context for paired reconnect handshakes.
 pub const CORE_REKEY_XOF_CONTEXT: &str = "kleya 2026-12-21 core-rekey xof v1";
+
+/// Initial greeting / revision exchange bound (10 seconds).
+pub const HELLO_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// One-active-challenge monotonic deadline (60 seconds).
 pub const HANDSHAKE_WINDOW: Duration = Duration::from_secs(60);
@@ -215,6 +218,19 @@ pub fn verify_tag(key: &[u8; 32], data: &[u8], tag: &Blake3Digest) -> Result<()>
     }
 }
 
+/// Constant-time verification of all 64 hex digits (32 bytes) of the composite host fingerprint.
+pub fn verify_fingerprint(actual: &Blake3Digest, expected: &str) -> Result<()> {
+    let normalized = expected.to_ascii_lowercase();
+    let expected_digest = Blake3Digest::new(normalized).map_err(|_| rejected())?;
+    let actual_bytes = actual.to_bytes()?;
+    let expected_bytes = expected_digest.to_bytes()?;
+    if blake3::Hash::from(actual_bytes) == blake3::Hash::from(expected_bytes) {
+        Ok(())
+    } else {
+        Err(rejected())
+    }
+}
+
 fn generate_kem() -> Result<(DecapsulationKey, Vec<u8>)> {
     let dk = DecapsulationKey::generate(&ML_KEM_768)
         .map_err(|_| failure("ML-KEM-768 key generation failed"))?;
@@ -322,18 +338,22 @@ pub async fn controller_handshake(
         let greeting = ch.receive().await;
         Ok::<_, Error>((ch, theirs, greeting))
     };
-    let Ok(Ok((mut ch, theirs, greeting))) =
-        tokio::time::timeout(Duration::from_secs(10), hello).await
+    let Ok(Ok((mut ch, theirs, greeting))) = tokio::time::timeout(HELLO_TIMEOUT, hello).await
     else {
         return Ok(None);
     };
 
     let boot = match &greeting {
-        Ok(CoreFrame::Hello {
-            host_id,
-            nonce,
-            boot,
-        }) if *host_id == admission.binding.host_id && *nonce == admission.binding.nonce => {
+        Ok(
+            frame @ CoreFrame::Hello {
+                host_id,
+                nonce,
+                boot,
+            },
+        ) if frame.validate().is_ok()
+            && *host_id == admission.binding.host_id
+            && *nonce == admission.binding.nonce =>
+        {
             Some(boot.clone())
         }
         _ => None,
@@ -465,9 +485,7 @@ fn verify_and_commit_controller_proof(
                 Enrollment::Fingerprint => {
                     let expected = admission.fingerprint.ok_or_else(rejected)?;
                     let actual = host_fingerprint(peer, &pqc_pub_raw);
-                    if !actual.as_str().eq_ignore_ascii_case(expected) {
-                        return Err(rejected());
-                    }
+                    verify_fingerprint(&actual, expected)?;
                     derive_handshake_keys(CORE_MANUAL_XOF_CONTEXT, None, &kem_ss, &data)
                 }
                 Enrollment::Secret => {
@@ -550,19 +568,25 @@ pub async fn controller_verify_channel<W: AsyncWrite + Unpin, R: AsyncRead + Unp
         admission,
     )?;
 
-    ch.send(&CoreFrame::Commit {
-        method: admission.binding.enrollment,
-        tag: ack_tag,
+    let finish = tokio::time::timeout(HANDSHAKE_WINDOW, async {
+        ch.send(&CoreFrame::Commit {
+            method: admission.binding.enrollment,
+            tag: ack_tag,
+        })
+        .await?;
+        ch.receive().await
     })
-    .await?;
-    if !matches!(ch.receive().await?, CoreFrame::Paired) {
+    .await
+    .map_err(|_| expired())??;
+    if !matches!(finish, CoreFrame::Paired) {
         return Err(rejected());
     }
     Ok(())
 }
 
-/// Execute the Node side of the `kleya/core/1` handshake on an outbound connection
-/// to the controller. Detects the frozen `FF 4B 55 01` self-update prefix before frame parsing.
+/// Execute the Node side of the `kleya/core/1` handshake on a connection with its controller
+/// (outbound dial from Node or inbound dial from Controller). Detects the frozen `FF 4B 55 01`
+/// self-update prefix before frame parsing.
 pub async fn node_handshake(
     conn: &Connection,
     local: &HostIdentity,
@@ -584,28 +608,110 @@ pub async fn node_handshake(
         return Err(rejected());
     }
 
-    let mut ch = CoreControl::open(conn).await?;
-    revision::send(&mut ch.tx, local_revision).await?;
-    ch.send(&CoreFrame::Hello {
+    let hello_frame = CoreFrame::Hello {
         host_id: binding.host_id.clone(),
         nonce: binding.nonce.clone(),
         boot: boot.to_owned(),
-    })
-    .await?;
+    };
+    hello_frame.validate()?;
 
-    let _theirs = revision::receive(&mut ch.rx).await?.ok_or_else(protocol)?;
-    let first = ch.rx.read_u8().await?;
+    let opening = tokio::time::timeout(HELLO_TIMEOUT, async {
+        let mut ch = CoreControl::open(conn).await?;
+        revision::send(&mut ch.tx, local_revision).await?;
+        ch.send(&hello_frame).await?;
+        let _theirs = revision::receive(&mut ch.rx).await?.ok_or_else(protocol)?;
+        let first = ch.rx.read_u8().await?;
+        Ok::<_, Error>((ch, first))
+    })
+    .await
+    .map_err(|_| expired())??;
+    let (mut ch, first) = opening;
+
     if first == UPDATE_MAGIC[0] {
-        let mut rest = [0u8; 3];
-        ch.rx.read_exact(&mut rest).await.map_err(|_| protocol())?;
+        let rest = tokio::time::timeout(HELLO_TIMEOUT, async {
+            let mut buf = [0u8; 3];
+            ch.rx.read_exact(&mut buf).await.map_err(|_| protocol())?;
+            Ok::<_, Error>(buf)
+        })
+        .await
+        .map_err(|_| expired())??;
         if rest != UPDATE_MAGIC[1..] {
             return Err(protocol());
         }
         return Ok(Greeted::Update(ch));
     }
 
-    let frame: CoreFrame = read_frame_after(first, &mut ch.rx).await?;
+    let frame: CoreFrame =
+        tokio::time::timeout(HANDSHAKE_WINDOW, read_frame_after(first, &mut ch.rx))
+            .await
+            .map_err(|_| expired())??;
     node_finish_handshake(ch, frame, local, binding, binding_path, opener).await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn derive_node_keys<W: AsyncWrite + Unpin, R: AsyncRead + Unpin>(
+    ch: &mut CoreControl<W, R>,
+    local: &HostIdentity,
+    binding: &HostBinding,
+    envelope: Option<&str>,
+    kem_ss: &[u8; 32],
+    data: &[u8],
+    opener: Option<&dyn EnrollOpener>,
+) -> Result<(HandshakeKeys, CoreProofMode)> {
+    let existing_pk = pairing_key_bytes(binding)?;
+    match (binding.state, existing_pk.as_ref(), envelope) {
+        (HostBindingState::Pending, None, Some(env_b64)) => {
+            if binding.enrollment != Enrollment::Secret {
+                return Err(rejected());
+            }
+            let delivery_key = binding
+                .delivery_key
+                .as_deref()
+                .ok_or_else(rejected)?
+                .to_owned();
+            let opener = opener.ok_or_else(rejected)?;
+            let req = EnrollOpenRequest {
+                protocol: ENROLL_PROVIDER_PROTOCOL_V1.into(),
+                delivery_key,
+                host_id: binding.host_id.clone(),
+                nonce: binding.nonce.clone(),
+                controller: binding.controller.clone(),
+                node_endpoint: local.endpoint_id(),
+                envelope_b64: env_b64.to_owned(),
+            };
+            let secret = match tokio::time::timeout(HANDSHAKE_WINDOW, opener.open(&req)).await {
+                Ok(Ok(secret)) => secret,
+                Ok(Err(e)) => {
+                    let _ = ch
+                        .send(&CoreFrame::Error {
+                            code: CoreErrorCode::Unauthorized,
+                            reason: "enrollment secret open failed".into(),
+                        })
+                        .await;
+                    return Err(e);
+                }
+                Err(_) => return Err(expired()),
+            };
+            Ok((
+                derive_handshake_keys(CORE_SECRET_XOF_CONTEXT, Some(&secret), kem_ss, data),
+                CoreProofMode::Pending,
+            ))
+        }
+        (HostBindingState::Pending, None, None) => Ok((
+            derive_handshake_keys(CORE_MANUAL_XOF_CONTEXT, None, kem_ss, data),
+            CoreProofMode::Pending,
+        )),
+        (HostBindingState::Paired, Some(pk), None) => {
+            if binding.node_pqc.as_ref() != Some(&local.pqc_digest()) {
+                return Err(rejected());
+            }
+            Ok((
+                derive_handshake_keys(CORE_REKEY_XOF_CONTEXT, Some(pk), kem_ss, data),
+                CoreProofMode::Paired,
+            ))
+        }
+        _ => Err(rejected()),
+    }
 }
 
 async fn node_finish_handshake<W: AsyncWrite + Unpin, R: AsyncRead + Unpin>(
@@ -640,62 +746,33 @@ async fn node_finish_handshake<W: AsyncWrite + Unpin, R: AsyncRead + Unpin>(
         node_pqc_pub: pqc_pub,
     });
 
-    let existing_pk = pairing_key_bytes(binding)?;
-    let (keys, mode) = match (binding.state, existing_pk.as_ref(), envelope.as_deref()) {
-        (HostBindingState::Pending, None, Some(env_b64)) => {
-            if binding.enrollment != Enrollment::Secret {
-                return Err(rejected());
-            }
-            let delivery_key = binding
-                .delivery_key
-                .as_deref()
-                .ok_or_else(rejected)?
-                .to_owned();
-            let opener = opener.ok_or_else(rejected)?;
-            let req = EnrollOpenRequest {
-                protocol: ENROLL_PROVIDER_PROTOCOL_V1.into(),
-                delivery_key,
-                host_id: binding.host_id.clone(),
-                nonce: binding.nonce.clone(),
-                controller: binding.controller.clone(),
-                node_endpoint: local.endpoint_id(),
-                envelope_b64: env_b64.to_owned(),
-            };
-            let secret = tokio::time::timeout(HANDSHAKE_WINDOW, opener.open(&req))
-                .await
-                .map_err(|_| expired())??;
-            (
-                derive_handshake_keys(CORE_SECRET_XOF_CONTEXT, Some(&secret), &enc.shared, &data),
-                CoreProofMode::Pending,
-            )
-        }
-        (HostBindingState::Pending, None, None) => (
-            derive_handshake_keys(CORE_MANUAL_XOF_CONTEXT, None, &enc.shared, &data),
-            CoreProofMode::Pending,
-        ),
-        (HostBindingState::Paired, Some(pk), None) => {
-            if binding.node_pqc.as_ref() != Some(&local.pqc_digest()) {
-                return Err(rejected());
-            }
-            (
-                derive_handshake_keys(CORE_REKEY_XOF_CONTEXT, Some(pk), &enc.shared, &data),
-                CoreProofMode::Paired,
-            )
-        }
-        _ => return Err(rejected()),
-    };
-
-    let sig = pqc_sign(&local.pqc, &data)?;
-    ch.send(&CoreFrame::Proof {
-        kem_ct: STANDARD.encode(&enc.ct_raw),
-        pqc_pub: STANDARD.encode(pqc_pub),
-        pqc_sig: STANDARD.encode(&sig),
-        mode,
-        tag: proof_tag(&keys.node_proof, &data),
-    })
+    let (keys, mode) = derive_node_keys(
+        &mut ch,
+        local,
+        binding,
+        envelope.as_deref(),
+        &enc.shared,
+        &data,
+        opener,
+    )
     .await?;
 
-    let CoreFrame::Commit { method, tag } = ch.receive().await? else {
+    let sig = pqc_sign(&local.pqc, &data)?;
+    let commit_frame = tokio::time::timeout(HANDSHAKE_WINDOW, async {
+        ch.send(&CoreFrame::Proof {
+            kem_ct: STANDARD.encode(&enc.ct_raw),
+            pqc_pub: STANDARD.encode(pqc_pub),
+            pqc_sig: STANDARD.encode(&sig),
+            mode,
+            tag: proof_tag(&keys.node_proof, &data),
+        })
+        .await?;
+        ch.receive().await
+    })
+    .await
+    .map_err(|_| expired())??;
+
+    let CoreFrame::Commit { method, tag } = commit_frame else {
         return Err(protocol());
     };
     verify_tag(&keys.controller_ack, &data, &tag)?;
@@ -715,7 +792,9 @@ async fn node_finish_handshake<W: AsyncWrite + Unpin, R: AsyncRead + Unpin>(
         )?;
     }
     assert_eq!(binding.state, HostBindingState::Paired);
-    ch.send(&CoreFrame::Paired).await?;
+    tokio::time::timeout(HANDSHAKE_WINDOW, ch.send(&CoreFrame::Paired))
+        .await
+        .map_err(|_| expired())??;
     Ok(Greeted::Session(ch))
 }
 

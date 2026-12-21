@@ -22,7 +22,7 @@ use kleya_core::{
 };
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
-use zeroize::Zeroizing;
+use zeroize::{Zeroize, Zeroizing};
 
 /// Canonical protocol string for `enroll-provider/v1`.
 pub const ENROLL_PROVIDER_PROTOCOL_V1: &str = "enroll-provider/v1";
@@ -62,7 +62,7 @@ pub struct EnrollOpenRequest {
 pub enum EnrollOpenResponse {
     /// Decrypted 32-byte enrollment secret encoded as 44-character standard base64.
     Secret {
-        /// Base64 encoding of the 32-byte secret.
+        /// Base64 encoding of the 32-byte secret (zeroized on drop).
         secret_b64: String,
     },
     /// Sanitized error reply.
@@ -70,6 +70,14 @@ pub enum EnrollOpenResponse {
         /// Failure reason free of secret material.
         reason: String,
     },
+}
+
+impl Drop for EnrollOpenResponse {
+    fn drop(&mut self) {
+        if let Self::Secret { secret_b64 } = self {
+            secret_b64.zeroize();
+        }
+    }
 }
 
 /// EC2 instance identity document fields obtained exclusively from local `IMDSv2`.
@@ -205,12 +213,12 @@ impl AwsWorkloadBackend for LiveAwsWorkloadBackend {
         let credentials = imds::credentials::ImdsCredentialsProvider::builder()
             .imds_client(imds_client)
             .build();
-        let sdk_cfg = aws_config::defaults(aws_config::BehaviorVersion::latest())
+        let kms_cfg = aws_sdk_kms::Config::builder()
+            .behavior_version(aws_sdk_kms::config::BehaviorVersion::latest())
             .region(aws_types::region::Region::new(region.to_owned()))
             .credentials_provider(credentials)
-            .load()
-            .await;
-        let out = KmsClient::new(&sdk_cfg)
+            .build();
+        let out = KmsClient::from_conf(kms_cfg)
             .decrypt()
             .key_id(key_id)
             .set_encryption_context(Some(encryption_context))
@@ -291,7 +299,7 @@ pub async fn handle_json_line(line: &str, backend: &dyn AwsWorkloadBackend) -> E
     };
     match open_enrollment_secret(&request, backend).await {
         Ok(secret) => EnrollOpenResponse::Secret {
-            secret_b64: STANDARD.encode(*secret),
+            secret_b64: STANDARD.encode(secret.as_slice()),
         },
         Err(e) => {
             let reason: String = e

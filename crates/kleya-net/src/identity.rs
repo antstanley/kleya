@@ -1,7 +1,7 @@
 //! Durable `Ed25519` + `ML-DSA-65` host identity, composite `BLAKE3` fingerprint
 //! (`kleya 2026-12-21 host fingerprint v3`), and atomic [`HostBinding`] persistence.
 
-use crate::storage::{atomic_write, failure, read_optional};
+use crate::storage::{atomic_write, failure, read_optional, read_secret_32};
 use aws_lc_rs::{
     rand::{SecureRandom, SystemRandom},
     signature::{KeyPair as _, PqdsaKeyPair, UnparsedPublicKey, ML_DSA_65, ML_DSA_65_SIGNING},
@@ -9,7 +9,7 @@ use aws_lc_rs::{
 use iroh::{EndpointId, SecretKey};
 use kleya_core::{remote::Enrollment, Blake3Digest, IrohEndpointId, Result};
 use kleya_ipc::{HostBinding, HostBindingState, FRAME_MAX};
-use std::{os::unix::fs::MetadataExt, path::Path};
+use std::path::Path;
 use zeroize::Zeroizing;
 
 /// Raw ML-DSA-65 public key length in bytes (FIPS 204).
@@ -41,27 +41,7 @@ pub fn random_32() -> Result<[u8; 32]> {
 }
 
 fn load_seed_32(path: &Path, create: bool) -> Result<Option<Zeroizing<[u8; 32]>>> {
-    let Some(data) = read_optional(path, 32)? else {
-        return Ok(None);
-    };
-    let bytes = Zeroizing::new(data);
-    let meta = path.symlink_metadata()?;
-    let user = rustix::process::geteuid();
-    if meta.is_symlink()
-        || !meta.is_file()
-        || meta.mode() & 0o077 != 0
-        || (meta.uid() != user.as_raw() && (create || !user.is_root()))
-        || meta.nlink() != 1
-    {
-        return Err(failure(
-            "insecure host identity key permissions or link count",
-        ));
-    }
-    let raw: [u8; 32] = bytes
-        .as_slice()
-        .try_into()
-        .map_err(|_| failure("invalid 32-byte host identity seed"))?;
-    Ok(Some(Zeroizing::new(raw)))
+    read_secret_32(path, !create)
 }
 
 /// Durable composite host identity (`Ed25519` + `ML-DSA-65`).
@@ -74,8 +54,16 @@ pub struct HostIdentity {
 
 impl HostIdentity {
     /// Load (or create when `create == true`) the durable `Ed25519` and `ML-DSA-65` seeds
-    /// from `dir`. Missing keys never silently rotate when `create == false`.
+    /// from `dir`. Missing keys never silently rotate when `create == false` or when only
+    /// one half of the composite identity is present on disk.
     pub fn load_or_create(dir: &Path, create: bool) -> Result<Self> {
+        let id_exists = dir.join("identity").symlink_metadata().is_ok();
+        let pqc_exists = dir.join("pqc_identity").symlink_metadata().is_ok();
+        if id_exists != pqc_exists {
+            return Err(failure(
+                "incomplete host identity on disk (refusing partial key rotation)",
+            ));
+        }
         let transport = load_transport_key(dir, create)?;
         let pqc = load_pqc_key(dir, create)?;
         assert_eq!(pqc.public_key().as_ref().len(), ML_DSA_65_PUB_BYTES);
@@ -332,6 +320,10 @@ mod tests {
         let empty = tmp.path().join("empty");
         crate::storage::private_dir(&empty)?;
         assert!(HostIdentity::load_or_create(&empty, false).is_err());
+
+        // Deleting only one half of composite identity refuses partial key rotation even when create == true
+        std::fs::remove_file(dir.join("pqc_identity"))?;
+        assert!(HostIdentity::load_or_create(&dir, true).is_err());
         Ok(())
     }
 

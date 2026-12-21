@@ -24,10 +24,13 @@ fn io_err(msg: &str) -> Error {
 /// Close every file descriptor above stderr (`fd > 2`) inherited from a parent process.
 /// Call before creating any async runtime or opening daemon sockets.
 pub fn close_inherited_fds() {
-    let listed = fs::read_dir("/dev/fd").ok().map(|dir| {
-        dir.filter_map(|entry| entry.ok()?.file_name().to_str()?.parse().ok())
-            .collect::<Vec<i32>>()
-    });
+    let listed = fs::read_dir("/dev/fd")
+        .or_else(|_| fs::read_dir("/proc/self/fd"))
+        .ok()
+        .map(|dir| {
+            dir.filter_map(|entry| entry.ok()?.file_name().to_str()?.parse().ok())
+                .collect::<Vec<i32>>()
+        });
     for fd in listed.unwrap_or_else(|| (0..FD_SCAN_MAX).collect()) {
         if fd > 2 {
             let _ = nix::unistd::close(fd);
@@ -112,11 +115,15 @@ impl Drop for PrivateUnixListener {
     }
 }
 
-/// Connect to an owner-only Unix socket and verify both socket metadata and peer UID.
+/// Connect to an owner-only (`0600`) Unix socket and verify both socket metadata and peer UID.
 pub async fn connect_verified(path: &Path) -> Result<UnixStream> {
     let meta = path.symlink_metadata()?;
     let uid = rustix::process::geteuid().as_raw();
-    if meta.is_symlink() || !meta.file_type().is_socket() || meta.uid() != uid {
+    if meta.is_symlink()
+        || !meta.file_type().is_socket()
+        || meta.uid() != uid
+        || (meta.mode() & 0o077 != 0)
+    {
         return Err(io_err("refusing to connect to untrusted unix socket"));
     }
     let stream = UnixStream::connect(path).await?;
@@ -181,6 +188,17 @@ mod tests {
         let regular = dir.join("kleyad.sock");
         fs::write(&regular, b"not a socket")?;
         assert!(PrivateUnixListener::bind(regular).is_err());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn connect_verified_refuses_group_accessible_socket() -> Result<()> {
+        let tmp = tempfile::tempdir_in("/tmp")?;
+        let dir = tmp.path().join("run");
+        let sock_path = dir.join("leaky.sock");
+        let _listener = PrivateUnixListener::bind(sock_path.clone())?;
+        fs::set_permissions(&sock_path, fs::Permissions::from_mode(0o660))?;
+        assert!(connect_verified(&sock_path).await.is_err());
         Ok(())
     }
 }

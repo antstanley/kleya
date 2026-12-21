@@ -20,16 +20,18 @@ pub mod trust;
 
 pub use frame::{read_frame, read_frame_after, write_frame, BusClient, FRAME_MAX};
 pub use paths::{
-    capability_socket_path, ensure_private_dir, resolve_runtime_dir, socket_path_fits,
-    CAP_SOCKETS_SUBDIR, KLEYAD_SOCKET_NAME, KLEYAD_STREAMS_SOCKET_NAME, SUN_PATH_MAX,
+    capability_socket_path, ensure_capability_socket_dir, ensure_private_dir, resolve_runtime_dir,
+    socket_path_fits, CAP_SOCKETS_SUBDIR, KLEYAD_SOCKET_NAME, KLEYAD_STREAMS_SOCKET_NAME,
+    SUN_PATH_MAX,
 };
 pub use protocol::{
-    validate_instance_id, BusClientKind, BusErrorCode, BusHello, BusRequest, BusResponse,
-    CapabilityAuthPolicy, CapabilityDescriptor, CoreErrorCode, CoreFrame, CoreProofMode,
-    EnrollOpenRequest, EnrollOpenResponse, HostBinding, HostBindingState, NodeKind, RestartMode,
-    StreamClaimToken, StreamDirection, ENROLL_PROVIDER_PROTOCOL_V1,
+    validate_host_id, validate_instance_id, validate_revision, validate_scope, BusClientKind,
+    BusErrorCode, BusHello, BusRequest, BusResponse, CapabilityAuthPolicy, CapabilityDescriptor,
+    CoreErrorCode, CoreFrame, CoreProofMode, EnrollOpenRequest, EnrollOpenResponse, HostBinding,
+    HostBindingState, NodeKind, RestartMode, StreamClaimToken, StreamDirection,
+    ENROLL_PROVIDER_PROTOCOL_V1,
 };
 pub use socket::{
     claim_stream, close_inherited_fds, connect_verified, verify_peer_uid, PrivateUnixListener,
 };
-pub use trust::verify_trusted_executable;
+pub use trust::{verify_trusted_bin_dir, verify_trusted_executable};

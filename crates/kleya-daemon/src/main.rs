@@ -140,12 +140,15 @@ async fn run(cli: Cli) -> ExitCode {
                 }
                 cancel_sig.cancel();
             });
+            let restart_args: Vec<String> = std::env::args().skip(1).collect();
             let opts = serve::ServeOptions {
                 state_dir,
                 run_dir,
                 bin_dir,
                 system_node,
                 loopback_only,
+                idle_timeout_override: None,
+                restart_args,
             };
             match serve::run_daemon(opts, cancel).await {
                 Ok(()) => ExitCode::SUCCESS,

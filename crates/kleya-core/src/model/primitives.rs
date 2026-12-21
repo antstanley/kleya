@@ -17,14 +17,17 @@ pub const ALPN_NODE_V1: &str = "kleya/node/1";
 /// Canonical ALPN for Spaces mesh (`kleya-spaced`).
 pub const ALPN_SPACE_V1: &str = "kleya/space/1";
 
+// Constant regex literals below are compile-time constant patterns verified by unit tests.
 #[allow(clippy::expect_used, clippy::disallowed_methods)]
 static CAPABILITY_NAME_RE: Lazy<Regex> =
     Lazy::new(|| Regex::new(r"^[a-z][a-z0-9-]{0,31}$").expect("static regex compiles"));
 
+// Constant regex literal verified by `capability_and_plugin_names_enforce_bounds_and_charset`.
 #[allow(clippy::expect_used, clippy::disallowed_methods)]
 static PLUGIN_NAME_RE: Lazy<Regex> =
     Lazy::new(|| Regex::new(r"^[a-z][a-z0-9-]{0,31}$").expect("static regex compiles"));
 
+// Constant regex literal verified by `alpn_name_enforces_canonical_grammar`.
 #[allow(clippy::expect_used, clippy::disallowed_methods)]
 static ALPN_NAME_RE: Lazy<Regex> = Lazy::new(|| {
     Regex::new(r"^kleya/(core|node|space|cap/[a-z][a-z0-9-]{0,31})/[1-9][0-9]*$")

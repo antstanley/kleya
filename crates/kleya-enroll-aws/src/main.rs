@@ -37,7 +37,15 @@ async fn run() -> ExitCode {
         .await;
         return ExitCode::SUCCESS;
     };
-    let line = text.lines().next().unwrap_or("");
+    let mut lines = text.lines().filter(|l| !l.is_empty());
+    let line = lines.next().unwrap_or("");
+    if lines.next().is_some() {
+        let _ = write_response(&EnrollOpenResponse::Error {
+            reason: "enroll-provider/v1 expects a single JSON request line".into(),
+        })
+        .await;
+        return ExitCode::SUCCESS;
+    }
     let backend = LiveAwsWorkloadBackend;
     let response = handle_json_line(line, &backend).await;
     if write_response(&response).await.is_err() {

@@ -16,7 +16,7 @@ aws-lc-rs = { version = "1", default-features = false, features = ["alloc", "aws
 base64 = { workspace = true }
 blake3 = "1"
 hex = "0.4"
-iroh = "1.7"
+iroh = { version = "1.7", default-features = false, features = ["metrics", "fast-apple-datapath", "portmapper", "tls-aws-lc-rs"] }
 kleya-core = { path = "../kleya-core" }
 kleya-ipc = { path = "../kleya-ipc" }
 nix = { version = "0.31", features = ["fs"] }
