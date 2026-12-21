@@ -482,12 +482,20 @@ mod tests {
                     ..
                 }
             ));
-            drop(ctrl_ch);
+
+            // Revoke persists Revoked state and closes session
+            ctrl_ch.send(&CoreFrame::Revoke).await?;
+            assert_eq!(ctrl_ch.receive().await?, CoreFrame::Ok);
             Ok::<_, Error>(())
         };
 
         let server = serve_core_session(&mut node_ch, &router, None, &mut binding, &bpath);
         tokio::try_join!(client, server)?;
+        assert_eq!(binding.state, HostBindingState::Revoked);
+        assert_eq!(
+            load_host_binding(&bpath)?.map(|b| b.state),
+            Some(HostBindingState::Revoked)
+        );
         cap_server
             .await
             .map_err(|_| Error::Io(std::io::Error::other("join")))??;

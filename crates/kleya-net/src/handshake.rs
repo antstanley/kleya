@@ -888,4 +888,71 @@ mod tests {
         assert_eq!(cb2.state, HostBindingState::Paired);
         Ok(())
     }
+
+    #[tokio::test]
+    async fn lost_commit_recovery_rotates_pairing_key_only_for_matching_pqc_pin() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let ctrl_id = HostIdentity::generate_ephemeral()?;
+        let node_id = HostIdentity::generate_ephemeral()?;
+        let nonce = Blake3Digest::from_bytes(&random_32()?);
+
+        // Controller already persisted Paired (commit was lost in transit), Node still Pending
+        let old_pk = Blake3Digest::from_bytes(&[0x11; 32]);
+        let mut ctrl_binding = HostBinding {
+            node_kind: NodeKind::BareMetal,
+            provider: PluginName::new("manual")?,
+            scope: "lab".into(),
+            host_id: "box-lost".into(),
+            nonce: nonce.clone(),
+            delivery_key: None,
+            controller: ctrl_id.endpoint_id(),
+            node_endpoint: Some(node_id.endpoint_id()),
+            node_pqc: Some(node_id.pqc_digest()),
+            pairing_key: Some(old_pk.clone()),
+            enrollment: Enrollment::Fingerprint,
+            state: HostBindingState::Paired,
+        };
+        let mut node_binding = HostBinding {
+            node_kind: NodeKind::BareMetal,
+            provider: PluginName::new("manual")?,
+            scope: "lab".into(),
+            host_id: "box-lost".into(),
+            nonce,
+            delivery_key: None,
+            controller: ctrl_id.endpoint_id(),
+            node_endpoint: None,
+            node_pqc: None,
+            pairing_key: None,
+            enrollment: Enrollment::Fingerprint,
+            state: HostBindingState::Pending,
+        };
+
+        let (_s, _c, ctrl_conn, node_conn) = loopback_pair(&ctrl_id, &node_id).await?;
+        let mut admission = ControllerAdmission {
+            binding: &mut ctrl_binding,
+            binding_path: &tmp.path().join("ctrl-recover.json"),
+            fingerprint: None,
+            sealer: None,
+            local_revision: "rev1",
+            allow_revision_mismatch: false,
+        };
+        let (c_res, n_res) = tokio::try_join!(
+            controller_handshake(&ctrl_conn, &mut admission),
+            node_handshake(
+                &node_conn,
+                &node_id,
+                &mut node_binding,
+                &tmp.path().join("node-recover.json"),
+                "boot-rec",
+                "rev1",
+                None,
+            )
+        )?;
+        assert!(c_res.is_some());
+        assert!(matches!(n_res, Greeted::Session(_)));
+        assert_eq!(node_binding.state, HostBindingState::Paired);
+        assert_eq!(ctrl_binding.pairing_key, node_binding.pairing_key);
+        assert_ne!(ctrl_binding.pairing_key, Some(old_pk));
+        Ok(())
+    }
 }
