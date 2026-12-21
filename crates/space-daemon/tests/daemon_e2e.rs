@@ -1391,8 +1391,9 @@ async fn causal_spack_before_snap_flush_s3_range_hydration_when_kleyad_offline_a
     let puts = store.recorded_puts();
     let spack_pos = puts
         .iter()
-        .position(|k| k.starts_with("packlets/") && k.ends_with(".spack"))
+        .position(|k| k.starts_with("packlets/"))
         .expect("packlet uploaded");
+    assert!(puts[spack_pos].strip_suffix(".spack").is_some());
     let snap_pos = puts
         .iter()
         .position(|k| k == &s3_keys::snapshot(&flushed_snap))
