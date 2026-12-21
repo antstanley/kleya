@@ -181,11 +181,9 @@ pub async fn seal(cfg: &SdkConfig, req: &SealRequest<'_>) -> Result<String> {
         B64.decode(req.secret_b64)
             .map_err(|_| AwsPluginError::ConfigInvalid("invalid base64 enrollment secret".into()))?,
     );
-    let secret: Zeroizing<[u8; 32]> = Zeroizing::new(
-        raw.as_slice()
-            .try_into()
-            .map_err(|_| AwsPluginError::ConfigInvalid("enrollment secret must be 32 bytes".into()))?,
-    );
+    let secret: Zeroizing<[u8; 32]> = Zeroizing::new(raw.as_slice().try_into().map_err(|_| {
+        AwsPluginError::ConfigInvalid("enrollment secret must be 32 bytes".into())
+    })?);
     let account = resolve_account(cfg).await?;
     let partition = parse_kms_partition(req.delivery_key, &account, req.region)?;
     let context = build_seal_encryption_context(
@@ -227,7 +225,12 @@ mod tests {
         assert_eq!(part, "aws");
         assert!(parse_kms_partition(key, "999999999999", "eu-west-1").is_err());
         assert!(parse_kms_partition(key, "123456789012", "us-east-1").is_err());
-        assert!(parse_kms_partition("arn:aws-bad:kms:eu-west-1:123456789012:key/abc", "123456789012", "eu-west-1").is_err());
+        assert!(parse_kms_partition(
+            "arn:aws-bad:kms:eu-west-1:123456789012:key/abc",
+            "123456789012",
+            "eu-west-1"
+        )
+        .is_err());
 
         let ctx = build_seal_encryption_context(
             part,

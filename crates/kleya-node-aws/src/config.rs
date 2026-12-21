@@ -207,8 +207,9 @@ impl AwsProviderConfig {
                 "provider_config must be a JSON object".into(),
             ));
         }
-        let cfg: Self = serde_json::from_value(value.clone())
-            .map_err(|e| AwsPluginError::ConfigInvalid(format!("invalid aws provider_config: {e}")))?;
+        let cfg: Self = serde_json::from_value(value.clone()).map_err(|e| {
+            AwsPluginError::ConfigInvalid(format!("invalid aws provider_config: {e}"))
+        })?;
         cfg.validate()?;
         Ok(cfg)
     }

@@ -207,8 +207,9 @@ fn render_install_section(
         delivery_key: spec.delivery_key.as_deref(),
         enabled_capabilities: &spec.enabled_capabilities,
     };
-    let kleyad_json = serde_json::to_string(&kleyad_cfg)
-        .map_err(|e| AwsPluginError::ConfigInvalid(format!("failed to encode kleyad config: {e}")))?;
+    let kleyad_json = serde_json::to_string(&kleyad_cfg).map_err(|e| {
+        AwsPluginError::ConfigInvalid(format!("failed to encode kleyad config: {e}"))
+    })?;
 
     let noded_cfg = NodeDaemonConfig {
         readiness: NodeReadinessProbe::CloudInit,
@@ -216,8 +217,9 @@ fn render_install_section(
         kleyad_socket: None,
     };
     noded_cfg.validate()?;
-    let noded_json = serde_json::to_string(&noded_cfg)
-        .map_err(|e| AwsPluginError::ConfigInvalid(format!("failed to encode noded config: {e}")))?;
+    let noded_json = serde_json::to_string(&noded_cfg).map_err(|e| {
+        AwsPluginError::ConfigInvalid(format!("failed to encode noded config: {e}"))
+    })?;
 
     let mut out = String::from(
         r#"set +x
@@ -396,7 +398,9 @@ mod tests {
         with_ghostty.install_ghostty_terminfo = true;
         assert!(render_encoded_user_data(&spec, &with_ghostty).is_ok());
 
-        let install_only = render_install_section(&spec, &sample_cfg("https", false, false), false, false).unwrap();
+        let install_only =
+            render_install_section(&spec, &sample_cfg("https", false, false), false, false)
+                .unwrap();
         insta::assert_snapshot!("install_fingerprint_nodes_only", install_only);
     }
 

@@ -130,7 +130,9 @@ pub fn validate_service_group(group: &e::SecurityGroup, vpc: &str) -> Result<Sec
 /// # Errors
 ///
 /// Returns [`AwsPluginError::MissingField`] if the AMI omits `RootDeviceName`.
-pub fn build_encrypted_root_block_device_mapping(image: &e::Image) -> Result<e::BlockDeviceMapping> {
+pub fn build_encrypted_root_block_device_mapping(
+    image: &e::Image,
+) -> Result<e::BlockDeviceMapping> {
     let root_name = image
         .root_device_name()
         .filter(|s| !s.is_empty())

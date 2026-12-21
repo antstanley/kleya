@@ -1,0 +1,517 @@
+//! Foreground child process supervision in pipe and PTY modes over `UnixStream`s.
+//!
+//! Each channel has independent backpressure (`256 KiB` gather / bounded queues),
+//! pipe mode optionally wraps streams in zstd level 1, and cancellation escalates
+//! from `SIGTERM` to `SIGKILL` on the child's process group after 5 seconds.
+
+use crate::{channel_error, codec, failure, protocol, session::ControlChannel, storage};
+use kleya_core::Result;
+use nix::{
+    sys::signal::{killpg, Signal},
+    unistd::Pid,
+};
+use node_core::{validate_argv, Environment, NodeFrame, RemoteJob, RemoteMachine, TerminalSize};
+use portable_pty::{CommandBuilder, MasterPty, PtySize};
+use std::{
+    io::{self, Read, Write},
+    os::unix::process::ExitStatusExt,
+    path::{Path, PathBuf},
+    process::Stdio,
+    sync::{Condvar, Mutex, PoisonError},
+    time::Duration,
+};
+use tokio::{
+    io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufWriter},
+    process::Command,
+    sync::mpsc,
+};
+
+/// Output gather buffer size (`256 KiB`) bounding transport writes and per-channel backpressure.
+pub const GATHER_BYTES: usize = 256 * 1024;
+const CHUNK_BYTES: usize = 16 * 1024;
+const PTY_DRAIN_TIMEOUT: Duration = Duration::from_millis(500);
+/// `16 * 16 KiB = 256 KiB` bounded channel queue for blocking PTY I/O bridges.
+const QUEUE_SLOTS: usize = 16;
+
+const _: () = assert!(GATHER_BYTES == 256 * 1024);
+const _: () = assert!(CHUNK_BYTES * QUEUE_SLOTS == GATHER_BYTES);
+
+fn to_pty_size(size: TerminalSize) -> PtySize {
+    PtySize {
+        rows: size.rows,
+        cols: size.cols,
+        pixel_width: 0,
+        pixel_height: 0,
+    }
+}
+
+/// Resolved execution directory and sanitized environment for a child process.
+pub struct Settings {
+    /// Working directory strictly beneath the development user's home.
+    pub cwd: PathBuf,
+    /// Clean environment overlay (`HOME`, `USER`, `LANG`, `PATH` + machine/job env).
+    pub env: Environment,
+}
+
+impl Settings {
+    /// Resolve clean execution settings for a standalone command or [`RemoteJob`].
+    ///
+    /// Never inherits ambient controller, SSH, AWS, or session credentials.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`kleya_core::Error::ConfigInvalid`] if `cwd` escapes `home` or is missing.
+    pub fn resolve(home: &Path, machine: &RemoteMachine, job: Option<&RemoteJob>) -> Result<Self> {
+        let cwd = storage::resolve_cwd(
+            home,
+            job.and_then(|j| j.cwd.as_deref())
+                .or(machine.cwd.as_deref()),
+        )?;
+        let root = home
+            .to_str()
+            .ok_or_else(|| failure("invalid home directory"))?;
+        let mut env = Environment::from([
+            ("HOME".into(), root.into()),
+            (
+                "USER".into(),
+                std::env::var("USER").unwrap_or_else(|_| "ec2-user".into()),
+            ),
+            ("LANG".into(), "C.UTF-8".into()),
+            (
+                "PATH".into(),
+                format!(
+                    "{root}/.local/bin:{root}/.cargo/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
+                ),
+            ),
+        ]);
+        env.extend(machine.env.clone());
+        if let Some(job) = job {
+            env.extend(job.env.clone());
+        }
+        Ok(Self { cwd, env })
+    }
+
+    /// Apply clean `current_dir` and `env_clear` + `envs` to a `tokio::process::Command`.
+    pub fn configure(&self, cmd: &mut Command) {
+        cmd.current_dir(&self.cwd).env_clear().envs(&self.env);
+    }
+}
+
+static ESCALATING: (Mutex<usize>, Condvar) = (Mutex::new(0), Condvar::new());
+
+fn escalating() -> std::sync::MutexGuard<'static, usize> {
+    ESCALATING.0.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+struct Escalation;
+impl Escalation {
+    fn begin() -> Self {
+        *escalating() += 1;
+        Self
+    }
+}
+impl Drop for Escalation {
+    fn drop(&mut self) {
+        let mut left = escalating();
+        *left = left.saturating_sub(1);
+        ESCALATING.1.notify_all();
+    }
+}
+
+/// Wait up to `limit` for every cancelling process group to exit or receive `SIGKILL`.
+#[must_use]
+pub fn settle(limit: Duration) -> bool {
+    let (left, _) = ESCALATING
+        .1
+        .wait_timeout_while(escalating(), limit, |left| *left > 0)
+        .unwrap_or_else(PoisonError::into_inner);
+    *left == 0
+}
+
+/// Guard owning a child's Unix process group (`SIGTERM` -> 5s -> `SIGKILL` on drop).
+struct ProcessGroup(Option<Pid>);
+
+impl ProcessGroup {
+    fn new(id: Option<u32>) -> Result<Self> {
+        let raw = id
+            .and_then(|n| i32::try_from(n).ok())
+            .filter(|&pid| pid > 1)
+            .ok_or_else(protocol)?;
+        Ok(Self(Some(Pid::from_raw(raw))))
+    }
+
+    fn complete(&mut self) {
+        self.0 = None;
+    }
+}
+
+impl Drop for ProcessGroup {
+    fn drop(&mut self) {
+        if let Some(group) = self.0.take() {
+            let _ = killpg(group, Signal::SIGTERM);
+            let escalation = Escalation::begin();
+            std::thread::spawn(move || {
+                let _escalation = escalation;
+                for _ in 0..50 {
+                    if killpg(group, None).is_err() {
+                        return;
+                    }
+                    std::thread::sleep(Duration::from_millis(100));
+                }
+                let _ = killpg(group, Signal::SIGKILL);
+            });
+        }
+    }
+}
+
+/// Copy an async reader onto a stream with `256 KiB` gathering and optional zstd framing.
+///
+/// # Errors
+///
+/// Returns I/O or channel interruption errors.
+pub async fn pump_output<R, W>(mut reader: R, stream: W, zstd: bool) -> Result<()>
+where
+    R: AsyncRead + Unpin,
+    W: AsyncWrite + Unpin,
+{
+    let stream = BufWriter::with_capacity(GATHER_BYTES, stream);
+    let mut stream = codec::writer(stream, zstd);
+    tokio::io::copy(&mut reader, &mut stream).await?;
+    stream.shutdown().await.map_err(channel_error)
+}
+
+async fn pump_input<R: AsyncRead + Unpin>(
+    mut rx: R,
+    mut stdin: tokio::process::ChildStdin,
+) -> Result<()> {
+    if let Err(e) = tokio::io::copy(&mut rx, &mut stdin).await {
+        if e.kind() != io::ErrorKind::BrokenPipe {
+            return Err(e.into());
+        }
+    }
+    drop(stdin);
+    std::future::pending().await
+}
+
+fn spawn_piped(
+    settings: &Settings,
+    argv: &[String],
+    interactive: bool,
+) -> Result<tokio::process::Child> {
+    let mut cmd = Command::new(&argv[0]);
+    settings.configure(&mut cmd);
+    cmd.args(&argv[1..])
+        .process_group(0)
+        .stdin(if interactive {
+            Stdio::piped()
+        } else {
+            Stdio::null()
+        })
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| match e.kind() {
+            io::ErrorKind::NotFound => failure("program not found"),
+            io::ErrorKind::PermissionDenied => failure("program is not executable"),
+            _ => e.into(),
+        })
+}
+
+/// Bridged unidirectional streams for one pipe-mode child process.
+pub struct PipeStreams<W1, W2, R> {
+    /// Outbound stdout (`OUTPUT`) stream.
+    pub stdout: W1,
+    /// Outbound stderr (`STDERR`) stream.
+    pub stderr: W2,
+    /// Optional inbound stdin (`INPUT`) stream (`None` for job steps).
+    pub stdin: Option<R>,
+}
+
+/// Supervise one pipe-mode child process over bridged `OUTPUT`, `STDERR`, and optional `INPUT` streams.
+///
+/// `begin` runs immediately before spawning the child (after `INPUT` has arrived if interactive).
+///
+/// # Errors
+///
+/// Returns spawn, stream, cancellation, or protocol errors.
+pub async fn run_pipes<W1, W2, R>(
+    streams: PipeStreams<W1, W2, R>,
+    control: &mut ControlChannel,
+    settings: &Settings,
+    argv: &[String],
+    zstd: bool,
+    begin: impl FnOnce() -> Result<()>,
+) -> Result<i32>
+where
+    W1: AsyncWrite + Unpin,
+    W2: AsyncWrite + Unpin,
+    R: AsyncRead + Unpin,
+{
+    let PipeStreams {
+        stdout: out_stream,
+        stderr: err_stream,
+        stdin: in_stream,
+    } = streams;
+    validate_argv(argv)?;
+    let interactive = in_stream.is_some();
+    let mut child = match begin().and_then(|()| spawn_piped(settings, argv, interactive)) {
+        Ok(child) => child,
+        Err(e) => {
+            let empty = tokio::io::empty;
+            let _ = tokio::join!(
+                pump_output(empty(), out_stream, zstd),
+                pump_output(empty(), err_stream, zstd)
+            );
+            return Err(e);
+        }
+    };
+    let mut group = ProcessGroup::new(child.id())?;
+    let stdout = child.stdout.take().ok_or_else(protocol)?;
+    let stderr = child.stderr.take().ok_or_else(protocol)?;
+    let stdin = child.stdin.take();
+
+    let feed = async {
+        if let (Some(stdin), Some(rx)) = (stdin, in_stream) {
+            pump_input(codec::reader(rx, zstd), stdin).await
+        } else {
+            std::future::pending().await
+        }
+    };
+    let wait = async {
+        let (status, (), ()) = tokio::try_join!(
+            async { Ok::<_, kleya_core::Error>(child.wait().await?) },
+            pump_output(stdout, out_stream, zstd),
+            pump_output(stderr, err_stream, zstd),
+        )?;
+        Ok::<_, kleya_core::Error>(
+            status
+                .code()
+                .unwrap_or_else(|| 128 + status.signal().unwrap_or(0)),
+        )
+    };
+    tokio::select! {
+        result = wait => {
+            let code = result?;
+            group.complete();
+            Ok(code)
+        }
+        result = feed => {
+            result?;
+            Err(protocol())
+        }
+        _ = control.receive() => Err(failure("execution cancelled")),
+    }
+}
+
+async fn pump_blocking_reader<W: AsyncWrite + Unpin>(
+    mut source: impl Read + Send + 'static,
+    stream: &mut W,
+) -> Result<()> {
+    let (tx, mut rx) = mpsc::channel(QUEUE_SLOTS);
+    std::thread::Builder::new().spawn(move || loop {
+        let mut bytes = vec![0; CHUNK_BYTES];
+        match source.read(&mut bytes) {
+            Ok(0) => break,
+            Ok(n) => bytes.truncate(n),
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => {
+                let _ = tx.blocking_send(Err(e));
+                break;
+            }
+        }
+        if tx.blocking_send(Ok(bytes)).is_err() {
+            break;
+        }
+    })?;
+    while let Some(data) = rx.recv().await {
+        stream.write_all(&data?).await.map_err(channel_error)?;
+        if rx.is_empty() {
+            stream.flush().await.map_err(channel_error)?;
+        }
+    }
+    Ok(())
+}
+
+async fn pump_blocking_writer<R: AsyncRead + Unpin>(
+    mut stream: R,
+    mut sink: impl Write + Send + 'static,
+) -> Result<()> {
+    let (tx, mut rx) = mpsc::channel::<Vec<u8>>(QUEUE_SLOTS);
+    let worker = tokio::task::spawn_blocking(move || {
+        while let Some(data) = rx.blocking_recv() {
+            sink.write_all(&data)?;
+            sink.flush()?;
+        }
+        Ok::<_, io::Error>(())
+    });
+    let mut buf = vec![0; CHUNK_BYTES];
+    loop {
+        let n = stream.read(&mut buf).await.map_err(channel_error)?;
+        if n == 0 {
+            break;
+        }
+        tx.send(buf[..n].to_vec()).await.map_err(channel_error)?;
+    }
+    drop(tx);
+    worker.await.map_err(channel_error)??;
+    Ok(())
+}
+
+struct PtyChild {
+    master: Box<dyn MasterPty + Send>,
+    child: Box<dyn portable_pty::Child + Send + Sync>,
+    group: ProcessGroup,
+}
+
+fn spawn_pty(settings: &Settings, argv: &[String], size: TerminalSize) -> Result<PtyChild> {
+    let pair = portable_pty::native_pty_system()
+        .openpty(to_pty_size(size))
+        .map_err(channel_error)?;
+    let mut cmd = CommandBuilder::new(&argv[0]);
+    cmd.args(&argv[1..]);
+    cmd.env_clear();
+    for (k, v) in &settings.env {
+        cmd.env(k, v);
+    }
+    cmd.cwd(&settings.cwd);
+    let child = pair
+        .slave
+        .spawn_command(cmd)
+        .map_err(|_| failure("PTY child failed to start"))?;
+    let group = ProcessGroup::new(child.process_id())?;
+    Ok(PtyChild {
+        master: pair.master,
+        child,
+        group,
+    })
+}
+
+/// Supervise one PTY-mode child process over bridged `OUTPUT` and `INPUT` streams,
+/// handling `NodeFrame::Resize` and `Cancel`.
+///
+/// # Errors
+///
+/// Returns PTY spawn, resize, stream, or cancellation errors.
+pub async fn run_pty<W, R>(
+    mut out_stream: W,
+    in_stream: R,
+    control: &mut ControlChannel,
+    settings: Settings,
+    argv: Vec<String>,
+    size: TerminalSize,
+    begin: impl FnOnce() -> Result<()>,
+) -> Result<i32>
+where
+    W: AsyncWrite + Unpin,
+    R: AsyncRead + Unpin,
+{
+    validate_argv(&argv)?;
+    begin()?;
+    let PtyChild {
+        master,
+        child,
+        mut group,
+    } = tokio::task::spawn_blocking(move || spawn_pty(&settings, &argv, size))
+        .await
+        .map_err(channel_error)??;
+
+    let pid = group.0.ok_or_else(protocol)?;
+    let wait = tokio::task::spawn_blocking(move || {
+        use nix::sys::wait::{waitpid, WaitStatus};
+        let _child = child;
+        loop {
+            match waitpid(pid, None) {
+                Ok(WaitStatus::Exited(_, status)) => return Ok(status),
+                Ok(WaitStatus::Signaled(_, signal, _)) => return Ok(128 + signal as i32),
+                Err(nix::errno::Errno::EINTR) | Ok(_) => (),
+                Err(e) => return Err(kleya_core::Error::from(io::Error::from(e))),
+            }
+        }
+    });
+
+    let reader = master.try_clone_reader().map_err(channel_error)?;
+    let writer = master.take_writer().map_err(channel_error)?;
+
+    let run = async {
+        let mut wait = wait;
+        let status = {
+            let copy = pump_blocking_reader(reader, &mut out_stream);
+            tokio::pin!(copy);
+            tokio::select! {
+                result = &mut copy => {
+                    result?;
+                    (&mut wait).await.map_err(channel_error)??
+                }
+                status = &mut wait => {
+                    let status = status.map_err(channel_error)??;
+                    let _ = tokio::time::timeout(PTY_DRAIN_TIMEOUT, &mut copy).await;
+                    status
+                }
+            }
+        };
+        out_stream.shutdown().await.map_err(channel_error)?;
+        Ok::<_, kleya_core::Error>(status)
+    };
+    let feed = async {
+        pump_blocking_writer(in_stream, writer).await?;
+        std::future::pending::<Result<()>>().await
+    };
+    let ctrl = async {
+        loop {
+            match control.receive().await? {
+                NodeFrame::Resize { size } => {
+                    master.resize(to_pty_size(size)).map_err(channel_error)?;
+                }
+                _ => return Err(failure("PTY cancelled")),
+            }
+        }
+    };
+    tokio::select! {
+        result = run => {
+            let code = result?;
+            group.complete();
+            Ok(code)
+        }
+        result = feed => {
+            result?;
+            Err(protocol())
+        }
+        result = ctrl => result,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::{io::BufRead as _, os::unix::process::CommandExt as _};
+
+    #[test]
+    fn group_ignoring_sigterm_is_sigkilled_and_settled() -> Result<()> {
+        let mut child = std::process::Command::new("sh")
+            .args(["-c", "trap '' TERM; echo ready; sleep 20"])
+            .process_group(0)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .spawn()?;
+        let out = child.stdout.take().ok_or_else(protocol)?;
+        let mut line = String::new();
+        io::BufReader::new(out).read_line(&mut line)?;
+        assert_eq!(line.trim(), "ready");
+
+        drop(ProcessGroup::new(Some(child.id()))?);
+        assert!(child.try_wait()?.is_none());
+        assert!(settle(Duration::from_secs(30)));
+
+        let mut status = None;
+        for _ in 0..100 {
+            status = child.try_wait()?;
+            if status.is_some() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let status = status.ok_or_else(protocol)?;
+        assert_eq!(status.signal(), Some(Signal::SIGKILL as i32));
+        Ok(())
+    }
+}

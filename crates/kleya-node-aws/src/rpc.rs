@@ -706,7 +706,9 @@ mod tests {
         ) -> Result<ProviderNode> {
             tokio::select! {
                 () = cancel.cancelled() => Err(AwsPluginError::Cancelled("cancelled".into())),
-                () = tokio::time::sleep(self.wait_delay) => Ok(self.sample_node(node_id.as_str(), ProviderNodeState::Running)),
+                () = tokio::time::sleep(self.wait_delay) => {
+                    Ok(self.sample_node(node_id.as_str(), ProviderNodeState::Running))
+                }
             }
         }
 

@@ -1,0 +1,621 @@
+//! `kleya/node/1` authenticated session loop over `kleyad-streams.sock` bridges.
+
+use crate::{
+    channel_error, copy, failure, invalid,
+    process::{self, Settings},
+    protocol, readiness,
+    storage::{JobInput, MachineStore},
+    terminal, LOCAL_REVISION,
+};
+use kleya_core::{Error, Result};
+use kleya_ipc::{
+    claim_stream, read_frame, write_frame, BusClient, BusClientKind, BusHello, BusRequest,
+    BusResponse, StreamDirection,
+};
+use node_core::{
+    blake3_hex, validate_argv, NodeFrame, NodeReadinessProbe, NodeRequest, OpReplayRing, Payload,
+    StreamRole, TerminalSize, FILE_MAX, FRAME_MAX,
+};
+use std::{
+    collections::{HashMap, HashSet, VecDeque},
+    io::Write,
+    path::{Path, PathBuf},
+    sync::{Arc, Mutex, PoisonError},
+    time::Duration,
+};
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
+    net::UnixStream,
+    sync::mpsc,
+};
+
+const MAX_STARTS_PER_SESSION: usize = 3;
+const STREAM_WAIT_TIMEOUT: Duration = Duration::from_secs(30);
+const REVISION_OVERRIDE_ENV: &str = "KLEYA_ALLOW_REVISION_MISMATCH";
+
+/// Framed bidirectional control stream (`kleya/node/1` `NodeFrame`s).
+pub struct ControlChannel {
+    stream: UnixStream,
+}
+
+impl ControlChannel {
+    /// Wrap a claimed bidirectional control `UnixStream`.
+    #[must_use]
+    pub fn new(stream: UnixStream) -> Self {
+        Self { stream }
+    }
+
+    /// Exchange and verify the 1-byte length-prefixed ASCII build revision.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the remote revision is malformed or mismatches [`LOCAL_REVISION`]
+    /// without `KLEYA_ALLOW_REVISION_MISMATCH=1`.
+    pub async fn verify_revision(&mut self) -> Result<()> {
+        send_revision(&mut self.stream, LOCAL_REVISION).await?;
+        let peer = recv_revision(&mut self.stream).await?;
+        let allow_mismatch = std::env::var_os(REVISION_OVERRIDE_ENV).is_some_and(|v| v == "1");
+        if peer.as_deref() != Some(LOCAL_REVISION) && !allow_mismatch {
+            return Err(failure("node revision mismatch"));
+        }
+        Ok(())
+    }
+
+    /// Send one validated [`NodeFrame`].
+    ///
+    /// # Errors
+    ///
+    /// Returns framing or I/O errors.
+    pub async fn send(&mut self, frame: &NodeFrame) -> Result<()> {
+        frame.validate()?;
+        write_frame(&mut self.stream, frame).await
+    }
+
+    /// Receive and validate the next [`NodeFrame`].
+    ///
+    /// # Errors
+    ///
+    /// Returns framing, validation, or EOF errors.
+    pub async fn receive(&mut self) -> Result<NodeFrame> {
+        let frame: NodeFrame = read_frame(&mut self.stream).await?;
+        frame.validate()?;
+        Ok(frame)
+    }
+
+    /// Gracefully shut down the write half of the control stream.
+    pub async fn finish(&mut self) {
+        let _ = self.stream.shutdown().await;
+    }
+}
+
+async fn send_revision(stream: &mut UnixStream, rev: &str) -> Result<()> {
+    let len = u8::try_from(rev.len()).map_err(|_| protocol())?;
+    let mut buf = Vec::with_capacity(1 + rev.len());
+    buf.push(len);
+    buf.extend_from_slice(rev.as_bytes());
+    stream.write_all(&buf).await?;
+    stream.flush().await?;
+    Ok(())
+}
+
+async fn recv_revision(stream: &mut UnixStream) -> Result<Option<String>> {
+    let len = usize::from(stream.read_u8().await?);
+    if len == 0 || len > 64 {
+        return Ok(None);
+    }
+    let mut bytes = vec![0u8; len];
+    stream.read_exact(&mut bytes).await?;
+    if !bytes.iter().all(u8::is_ascii_graphic) {
+        return Ok(None);
+    }
+    Ok(String::from_utf8(bytes).ok())
+}
+
+/// Shared execution context passed to every `kleya/node/1` session task.
+pub struct SessionContext {
+    /// Path to `kleyad.sock` for opening outbound unidirectional streams.
+    pub kleyad_sock: PathBuf,
+    /// Path to `kleyad-streams.sock` for claiming bridged streams.
+    pub streams_sock: PathBuf,
+    /// Development user's home directory.
+    pub home_dir: PathBuf,
+    /// Private state directory for `machine.json` and `machine.lock`.
+    pub state_dir: PathBuf,
+    /// Configured readiness probe.
+    pub readiness: NodeReadinessProbe,
+    /// Shared 4,096-entry op-ID replay ring across all connections.
+    pub replay_ring: Arc<Mutex<OpReplayRing>>,
+}
+
+impl SessionContext {
+    fn has_begun(&self, id: &str) -> bool {
+        self.replay_ring
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .contains(id)
+    }
+
+    fn mark_begun(&self, id: &str) -> Result<()> {
+        let inserted = self
+            .replay_ring
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .record(id)?;
+        if inserted {
+            Ok(())
+        } else {
+            Err(protocol())
+        }
+    }
+}
+
+/// Per-session stream bridge opening outbound uni streams via `kleyad.sock` and
+/// demultiplexing inbound role-tagged uni streams delivered by the bus event loop.
+pub struct SessionStreams {
+    session_id: String,
+    kleyad_sock: PathBuf,
+    streams_sock: PathBuf,
+    inbound_uni: mpsc::UnboundedReceiver<(StreamRole, UnixStream)>,
+    buffered: HashMap<StreamRole, VecDeque<UnixStream>>,
+}
+
+impl SessionStreams {
+    /// Construct a new stream bridge for `session_id`.
+    #[must_use]
+    pub fn new(
+        session_id: String,
+        kleyad_sock: PathBuf,
+        streams_sock: PathBuf,
+        inbound_uni: mpsc::UnboundedReceiver<(StreamRole, UnixStream)>,
+    ) -> Self {
+        Self {
+            session_id,
+            kleyad_sock,
+            streams_sock,
+            inbound_uni,
+            buffered: HashMap::new(),
+        }
+    }
+
+    /// Open and claim an outbound unidirectional stream tagged with `role`.
+    ///
+    /// `kleyad` automatically writes the 1-byte `role` header onto the QUIC stream.
+    ///
+    /// # Errors
+    ///
+    /// Returns bus or stream-claim errors.
+    pub async fn open_uni(&self, role: StreamRole) -> Result<UnixStream> {
+        let hello = BusHello {
+            ipc_version: kleya_core::IpcVersion::V1,
+            client_kind: BusClientKind::Capability,
+            revision: LOCAL_REVISION.into(),
+        };
+        let mut rpc = BusClient::connect(&self.kleyad_sock, &hello).await?;
+        let resp = rpc
+            .request(&BusRequest::OpenStream {
+                session_id: self.session_id.clone(),
+                direction: StreamDirection::Uni,
+                role: Some(role.as_u8()),
+            })
+            .await?;
+        match resp {
+            BusResponse::StreamReady { claim_token, .. } => {
+                claim_stream(&self.streams_sock, &claim_token).await
+            }
+            BusResponse::Error { reason, .. } => Err(failure(&reason)),
+            _ => Err(protocol()),
+        }
+    }
+
+    /// Wait for the next inbound unidirectional stream carrying `expected` role byte.
+    ///
+    /// # Errors
+    ///
+    /// Returns channel error if the session ends or times out waiting for the stream.
+    pub async fn accept_uni(&mut self, expected: StreamRole) -> Result<UnixStream> {
+        if let Some(stream) = self
+            .buffered
+            .get_mut(&expected)
+            .and_then(VecDeque::pop_front)
+        {
+            return Ok(stream);
+        }
+        tokio::time::timeout(STREAM_WAIT_TIMEOUT, async {
+            while let Some((role, stream)) = self.inbound_uni.recv().await {
+                if role == expected {
+                    return Ok(stream);
+                }
+                self.buffered.entry(role).or_default().push_back(stream);
+            }
+            Err(channel_error(()))
+        })
+        .await
+        .map_err(channel_error)?
+    }
+
+    /// Receive a bounded payload stream (`MACHINE`, `JOB`, or `SCRIPT`) and verify
+    /// its exact length and BLAKE3 digest against `payload`.
+    ///
+    /// # Errors
+    ///
+    /// Returns protocol or digest-mismatch errors.
+    pub async fn receive_payload(
+        &mut self,
+        role: StreamRole,
+        payload: &Payload,
+    ) -> Result<Vec<u8>> {
+        let max = if role == StreamRole::Job {
+            FRAME_MAX
+        } else {
+            FILE_MAX
+        };
+        payload.validate()?;
+        if payload.size > max {
+            return Err(protocol());
+        }
+        let stream = self.accept_uni(role).await?;
+        let mut data = Vec::with_capacity(payload.size.min(64 * 1024));
+        stream
+            .take(payload.size as u64 + 1)
+            .read_to_end(&mut data)
+            .await
+            .map_err(channel_error)?;
+        if data.len() != payload.size || blake3_hex(&data) != payload.blake3 {
+            return Err(failure("invalid payload digest or length"));
+        }
+        Ok(data)
+    }
+
+    /// Best-effort close of this session on `kleyad`.
+    pub async fn close_session(&self) {
+        let hello = BusHello {
+            ipc_version: kleya_core::IpcVersion::V1,
+            client_kind: BusClientKind::Capability,
+            revision: LOCAL_REVISION.into(),
+        };
+        if let Ok(mut rpc) = BusClient::connect(&self.kleyad_sock, &hello).await {
+            let _ = rpc
+                .request(&BusRequest::CloseSession {
+                    session_id: self.session_id.clone(),
+                })
+                .await;
+        }
+    }
+}
+
+/// Serve one authenticated `kleya/node/1` session until EOF, error, or protocol rejection.
+///
+/// # Errors
+///
+/// Returns protocol, revision, or I/O errors.
+pub async fn serve_session(
+    ctx: Arc<SessionContext>,
+    mut control: ControlChannel,
+    mut streams: SessionStreams,
+) -> Result<()> {
+    control.verify_revision().await?;
+    let mut ready = false;
+    let mut seen: HashSet<String> = HashSet::new();
+    let mut starts: usize = 0;
+    let mut refused_upload = false;
+
+    loop {
+        let frame = match control.receive().await {
+            Ok(frame) => frame,
+            Err(Error::Io(e)) if e.kind() == std::io::ErrorKind::UnexpectedEof => {
+                return Ok(());
+            }
+            Err(err) => return Err(err),
+        };
+        let late = std::mem::take(&mut refused_upload);
+        match frame {
+            NodeFrame::Sent { .. } if late => {}
+            NodeFrame::Check if !ready => {
+                ready = readiness::evaluate(&ctx.readiness).await;
+                control.send(&NodeFrame::Ready { ready }).await?;
+                if !ready {
+                    control.finish().await;
+                    streams.close_session().await;
+                    return Ok(());
+                }
+            }
+            NodeFrame::Start { id, request } => {
+                starts += 1;
+                if starts > MAX_STARTS_PER_SESSION
+                    || !seen.insert(id.clone())
+                    || ctx.has_begun(&id)
+                    || !ready
+                {
+                    return Err(protocol());
+                }
+                let is_upload = matches!(request, NodeRequest::Store { .. });
+                let response = match execute(&ctx, &mut control, &mut streams, request, &id).await {
+                    Ok(resp) => resp,
+                    Err(e @ Error::ConfigInvalid { .. }) => NodeFrame::Invalid {
+                        reason: sanitize_reason(&e),
+                    },
+                    Err(e) => NodeFrame::Failed {
+                        reason: sanitize_reason(&e),
+                    },
+                };
+                let failed = !matches!(
+                    response,
+                    NodeFrame::Finished { status: 0 } | NodeFrame::Created { .. }
+                );
+                control.send(&response).await?;
+                if failed {
+                    ready = false;
+                    refused_upload = is_upload;
+                }
+            }
+            _ => return Err(protocol()),
+        }
+    }
+}
+
+fn sanitize_reason(error: &Error) -> String {
+    let text = match error {
+        Error::ConfigInvalid { reason } => reason.clone(),
+        Error::Io(e) if e.kind() == std::io::ErrorKind::Other => e.to_string(),
+        Error::Io(e) => e.kind().to_string(),
+        _ => "internal error".into(),
+    };
+    let cleaned: String = text.chars().filter(|c| !c.is_control()).take(200).collect();
+    if cleaned.is_empty() {
+        "internal error".into()
+    } else {
+        cleaned
+    }
+}
+
+async fn with_machine_store<T: Send + 'static>(
+    ctx: &SessionContext,
+    f: impl FnOnce(&MachineStore<'_>) -> Result<T> + Send + 'static,
+) -> Result<T> {
+    let home = ctx.home_dir.clone();
+    let state = ctx.state_dir.clone();
+    tokio::task::spawn_blocking(move || {
+        crate::storage::private_dir(&state)?;
+        let gate = std::fs::File::options()
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(state.join("machine.lock"))?;
+        gate.lock()?;
+        f(&MachineStore {
+            home: &home,
+            state: &state,
+        })
+    })
+    .await
+    .map_err(channel_error)?
+}
+
+async fn execute(
+    ctx: &SessionContext,
+    control: &mut ControlChannel,
+    streams: &mut SessionStreams,
+    req: NodeRequest,
+    op_id: &str,
+) -> Result<NodeFrame> {
+    match req {
+        NodeRequest::Configure { document } => {
+            let bytes = streams.receive_payload(StreamRole::Machine, &document).await?;
+            ctx.mark_begun(op_id)?;
+            with_machine_store(ctx, move |s| s.apply(&bytes)).await?;
+            Ok(NodeFrame::Finished { status: 0 })
+        }
+        NodeRequest::Apply { document, script } => {
+            let doc_bytes = streams.receive_payload(StreamRole::Job, &document).await?;
+            ctx.mark_begun(op_id)?;
+            let script_bytes = match script {
+                Some(meta) => Some(streams.receive_payload(StreamRole::Script, &meta).await?),
+                None => None,
+            };
+            execute_job(
+                ctx,
+                control,
+                streams,
+                JobInput {
+                    document: doc_bytes,
+                    script: script_bytes,
+                },
+            )
+            .await
+        }
+        NodeRequest::Run {
+            argv,
+            pty,
+            term,
+            zstd,
+        } => {
+            execute_program(ctx, control, streams, argv.into_vec(), pty, term, zstd, op_id).await
+        }
+        NodeRequest::Shell { size, term } => {
+            let shell = resolve_login_shell();
+            execute_program(
+                ctx,
+                control,
+                streams,
+                vec![shell, "-l".into()],
+                Some(size),
+                term,
+                false,
+                op_id,
+            )
+            .await
+        }
+        NodeRequest::Terminal { argv } => {
+            validate_argv(argv.as_slice())?;
+            ctx.mark_begun(op_id)?;
+            let (adapter, settings) = with_machine_store(ctx, |s| {
+                let machine = s.recover()?;
+                let settings = Settings::resolve(s.home, &machine, None)?;
+                let adapter = machine
+                    .terminal
+                    .ok_or_else(|| invalid("no remote terminal configured"))?;
+                Ok((adapter, settings))
+            })
+            .await?;
+            let mut cmd = terminal::build_command(&adapter)?;
+            settings.configure(&mut cmd);
+            cmd.args(argv.as_slice());
+            let reference = terminal::launch(cmd, adapter.result).await?;
+            Ok(NodeFrame::Created { reference })
+        }
+        NodeRequest::Fetch { path, resume, zstd } => {
+            let resolved = locate_copy_path(ctx, &path).await?;
+            copy::serve_fetch(control, resolved, resume, zstd, || {
+                streams.open_uni(StreamRole::Fetch)
+            })
+            .await
+        }
+        NodeRequest::Store {
+            path,
+            name,
+            mode,
+            force,
+            zstd,
+        } => {
+            let resolved = locate_copy_path(ctx, &path).await?;
+            let upload = copy::IncomingStore {
+                path: resolved,
+                name,
+                mode,
+                force,
+                zstd,
+            };
+            copy::serve_store(
+                control,
+                upload,
+                || streams.accept_uni(StreamRole::Store),
+                || ctx.mark_begun(op_id),
+            )
+            .await
+        }
+    }
+}
+
+fn resolve_login_shell() -> String {
+    for candidate in ["/bin/zsh", "/usr/bin/zsh", "/bin/bash", "/bin/sh"] {
+        if Path::new(candidate).exists() {
+            return candidate.into();
+        }
+    }
+    "/bin/sh".into()
+}
+
+async fn locate_copy_path(ctx: &SessionContext, path: &str) -> Result<PathBuf> {
+    let settings =
+        with_machine_store(ctx, |s| Settings::resolve(s.home, &s.recover()?, None)).await?;
+    copy::resolve_path(&ctx.home_dir, &settings.cwd, path)
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn execute_program(
+    ctx: &SessionContext,
+    control: &mut ControlChannel,
+    streams: &mut SessionStreams,
+    argv: Vec<String>,
+    pty: Option<TerminalSize>,
+    term: Option<String>,
+    zstd: bool,
+    op_id: &str,
+) -> Result<NodeFrame> {
+    validate_argv(&argv)?;
+    let mut settings =
+        with_machine_store(ctx, |s| Settings::resolve(s.home, &s.recover()?, None)).await?;
+    let status = if let Some(size) = pty {
+        if let Some(term) = term {
+            settings.env.insert("TERM".into(), term);
+        }
+        let out = streams.open_uni(StreamRole::Output).await?;
+        let input = streams.accept_uni(StreamRole::Input).await?;
+        process::run_pty(out, input, control, settings, argv, size, || {
+            ctx.mark_begun(op_id)
+        })
+        .await?
+    } else {
+        let out = streams.open_uni(StreamRole::Output).await?;
+        let err = streams.open_uni(StreamRole::Stderr).await?;
+        let input = streams.accept_uni(StreamRole::Input).await?;
+        process::run_pipes(
+            process::PipeStreams {
+                stdout: out,
+                stderr: err,
+                stdin: Some(input),
+            },
+            control,
+            &settings,
+            &argv,
+            zstd,
+            || ctx.mark_begun(op_id),
+        )
+        .await?
+    };
+    Ok(NodeFrame::Finished { status })
+}
+
+fn stage_script(state: &Path, script: &[u8]) -> Result<tempfile::NamedTempFile> {
+    let mut temp = tempfile::NamedTempFile::new_in(state)?;
+    temp.write_all(script)?;
+    Ok(temp)
+}
+
+async fn execute_job(
+    ctx: &SessionContext,
+    control: &mut ControlChannel,
+    streams: &mut SessionStreams,
+    input: JobInput,
+) -> Result<NodeFrame> {
+    let (settings, steps, _temp) = with_machine_store(ctx, move |s| {
+        let job = input.validate()?;
+        let settings = Settings::resolve(s.home, &s.recover()?, Some(&job))?;
+        let script = input
+            .script
+            .as_deref()
+            .map(|data| stage_script(s.state, data))
+            .transpose()?;
+        let mut steps = Vec::new();
+        if let Some(file) = &script {
+            steps.push(vec![
+                "/bin/bash".into(),
+                "-e".into(),
+                file.path().to_str().ok_or_else(protocol)?.to_owned(),
+            ]);
+        }
+        if let Some(cmds) = job.commands {
+            steps.extend(cmds.into_iter().map(node_core::RemoteArgv::into_vec));
+        }
+        Ok((settings, steps, script))
+    })
+    .await?;
+
+    for (index, argv) in steps.into_iter().enumerate() {
+        let step = u16::try_from(index + 1).map_err(channel_error)?;
+        control.send(&NodeFrame::Step { step }).await?;
+        let out = streams.open_uni(StreamRole::Output).await?;
+        let err = streams.open_uni(StreamRole::Stderr).await?;
+        let code = process::run_pipes::<_, _, tokio::io::Empty>(
+            process::PipeStreams {
+                stdout: out,
+                stderr: err,
+                stdin: None,
+            },
+            control,
+            &settings,
+            &argv,
+            false,
+            || Ok(()),
+        )
+        .await?;
+        control.send(&NodeFrame::StepDone).await?;
+        if !matches!(control.receive().await?, NodeFrame::Drained) {
+            return Err(protocol());
+        }
+        if code != 0 {
+            return Ok(NodeFrame::Finished { status: code });
+        }
+    }
+    Ok(NodeFrame::Finished { status: 0 })
+}

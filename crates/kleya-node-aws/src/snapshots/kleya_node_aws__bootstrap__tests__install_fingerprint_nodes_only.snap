@@ -1,0 +1,108 @@
+---
+source: crates/kleya-node-aws/src/bootstrap.rs
+expression: install_only
+---
+set +x
+set -euo pipefail
+/usr/local/libexec/kleya-check-ssh
+work=$(mktemp -d)
+trap 'rm -rf -- "$work"' EXIT
+install -d -m 0755 -o ec2-user -g ec2-user /opt/kleya /opt/kleya/bin
+install -d -m 0700 -o ec2-user -g ec2-user /var/lib/kleya /var/lib/kleya/nodes
+install -d -m 0755 /etc/kleya
+
+kleya_fetch() {
+    local name="$1" url="$2" sha="$3"
+    case "$url" in
+        s3://*) timeout 180 aws s3 cp --only-show-errors "$url" "$work/$name" ;;
+        https://*) curl --proto '=https' --proto-redir '=https' -fsSL --max-time 180 "$url" -o "$work/$name" ;;
+        *) echo "unsupported artifact URL scheme for $name" >&2; exit 1 ;;
+    esac
+    printf '%s  %s\n' "$sha" "$work/$name" | sha256sum -c -
+    install -m 0755 -o ec2-user -g ec2-user "$work/$name" "/opt/kleya/bin/$name"
+}
+
+case "$(uname -m)" in
+    aarch64)
+        kleya_fetch 'kleyad' 'https://releases.kleya.dev/v0.1/kleyad-arm64' 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa'
+        kleya_fetch 'kleya-noded' 'https://releases.kleya.dev/v0.1/kleya-noded-arm64' 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa'
+        kleya_fetch 'kleya' 'https://releases.kleya.dev/v0.1/kleya-arm64' 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa'
+        ;;
+    *) echo 'unsupported Kleya Node architecture' >&2; exit 1 ;;
+esac
+
+ln -sfn /opt/kleya/bin/kleya /usr/local/bin/kleya
+cat >/usr/local/libexec/kleyad-restore <<'RESTORE'
+#!/usr/bin/env bash
+bin=/opt/kleya/bin/kleyad
+if [ -e "$bin.pending" ]; then
+    if [ -x "$bin.previous" ]; then
+        mv -f -- "$bin.previous" "$bin" && echo 'kleyad: restored the previous daemon'
+    fi
+    rm -f -- "$bin.pending"
+fi
+exit 0
+RESTORE
+chmod 0755 /usr/local/libexec/kleyad-restore
+
+cat >/usr/local/libexec/kleyad-unconfirmed <<'UNCONFIRMED'
+#!/usr/bin/env bash
+if [ -e /opt/kleya/bin/kleyad.pending ]; then
+    echo 'kleyad: the pushed daemon stopped before a controller confirmed it'
+    exit 1
+fi
+exit 0
+UNCONFIRMED
+chmod 0755 /usr/local/libexec/kleyad-unconfirmed
+
+cat >/etc/kleya/kleyad.json <<'KLEYAD_CONFIG'
+{"node_kind":"aws-ec2","provider":"aws","controller":"cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc","nonce":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb","enrollment":"fingerprint","delivery_key":null,"enabled_capabilities":["nodes"]}
+KLEYAD_CONFIG
+chmod 0644 /etc/kleya/kleyad.json
+
+cat >/etc/kleya/noded.json <<'NODED_CONFIG'
+{"readiness":{"kind":"cloud-init"},"state_dir":"/var/lib/kleya/nodes","kleyad_socket":null}
+NODED_CONFIG
+chmod 0644 /etc/kleya/noded.json
+
+cat >/etc/systemd/system/kleyad.service <<'KLEYAD_UNIT'
+[Unit]
+Description=Kleya core networking and capability bus daemon
+After=network-online.target cloud-final.service
+Wants=network-online.target
+
+[Service]
+User=ec2-user
+WorkingDirectory=/home/ec2-user
+ExecStartPre=+/usr/local/libexec/kleya-check-ssh
+ExecStartPre=/usr/local/libexec/kleyad-restore
+ExecStart=/opt/kleya/bin/kleyad serve --config /etc/kleya/kleyad.json
+ExecStopPost=/usr/local/libexec/kleyad-unconfirmed
+Restart=on-failure
+RestartSec=5s
+TimeoutStopSec=10s
+
+[Install]
+WantedBy=multi-user.target
+KLEYAD_UNIT
+
+cat >/etc/systemd/system/kleya-noded.service <<'NODED_UNIT'
+[Unit]
+Description=Kleya remote compute execution capability daemon
+After=network-online.target kleyad.service
+Wants=kleyad.service
+
+[Service]
+User=ec2-user
+WorkingDirectory=/home/ec2-user
+ExecStart=/opt/kleya/bin/kleya-noded serve --config /etc/kleya/noded.json
+Restart=on-failure
+RestartSec=5s
+TimeoutStopSec=10s
+
+[Install]
+WantedBy=multi-user.target
+NODED_UNIT
+systemctl daemon-reload
+systemctl enable kleyad.service kleya-noded.service
+systemctl start --no-block kleyad.service kleya-noded.service
