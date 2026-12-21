@@ -1,0 +1,156 @@
+//! Typed error model for `kleya-node-aws` mapped onto `node-provider/v1` error codes.
+
+use kleya_core::error::BoxError;
+use node_core::ProviderErrorCode;
+
+/// Result alias for `kleya-node-aws`.
+pub type Result<T, E = AwsPluginError> = std::result::Result<T, E>;
+
+/// Typed failure modes inside `kleya-node-aws`.
+#[derive(Debug, thiserror::Error)]
+pub enum AwsPluginError {
+    /// Invalid configuration, launch spec, or JSON-RPC input.
+    #[error("{0}")]
+    ConfigInvalid(String),
+    /// Requested AWS resource was not found.
+    #[error("{0}")]
+    NotFound(String),
+    /// Wait deadline elapsed before target state was reached.
+    #[error("{0}")]
+    Timeout(String),
+    /// Resource exists but is not managed by Kleya.
+    #[error("{0}")]
+    Unmanaged(String),
+    /// Operation was cancelled via RPC `cancel` or SIGINT.
+    #[error("{0}")]
+    Cancelled(String),
+    /// Expected field missing on an otherwise successful AWS SDK response.
+    #[error("missing field in AWS response: {0}")]
+    MissingField(&'static str),
+    /// Required SSM parameter was not found or had no value.
+    #[error("ssm parameter not found: {0}")]
+    SsmMissing(String),
+    /// Upstream AWS SDK failure with flattened cause chain.
+    #[error("aws sdk: {}", causes(.0))]
+    Sdk(#[source] BoxError),
+}
+
+impl AwsPluginError {
+    /// Wrap any AWS SDK error preserving its full source chain.
+    pub fn sdk<E: std::error::Error + Send + Sync + 'static>(err: E) -> Self {
+        Self::Sdk(Box::new(err))
+    }
+
+    /// Map this error to a stable `node-provider/v1` [`ProviderErrorCode`].
+    #[must_use]
+    pub const fn code(&self) -> ProviderErrorCode {
+        match self {
+            Self::ConfigInvalid(_) => ProviderErrorCode::ConfigInvalid,
+            Self::NotFound(_) | Self::SsmMissing(_) => ProviderErrorCode::NotFound,
+            Self::Timeout(_) => ProviderErrorCode::Timeout,
+            Self::Unmanaged(_) => ProviderErrorCode::Unmanaged,
+            Self::Cancelled(_) => ProviderErrorCode::Cancelled,
+            Self::MissingField(_) | Self::Sdk(_) => ProviderErrorCode::Provider,
+        }
+    }
+
+    /// Sanitized operator-facing error message without control characters.
+    #[must_use]
+    pub fn sanitized_message(&self) -> String {
+        let raw = self.to_string();
+        let cleaned: String = raw
+            .chars()
+            .map(|c| if c.is_control() { ' ' } else { c })
+            .take(512)
+            .collect();
+        if cleaned.trim().is_empty() {
+            "aws provider error".into()
+        } else {
+            cleaned
+        }
+    }
+}
+
+impl From<kleya_core::Error> for AwsPluginError {
+    fn from(err: kleya_core::Error) -> Self {
+        match err {
+            kleya_core::Error::ConfigInvalid { reason }
+            | kleya_core::Error::BootstrapRender { reason }
+            | kleya_core::Error::UserDataNotUtf8 { reason } => Self::ConfigInvalid(reason),
+            kleya_core::Error::UserDataTooLarge { bytes, max } => {
+                Self::ConfigInvalid(format!("user-data exceeds limit: {bytes} > {max}"))
+            }
+            kleya_core::Error::InstanceNotFound { name, region } => {
+                Self::NotFound(format!("instance {name} not found in {region}"))
+            }
+            kleya_core::Error::LaunchWaitTimeout {
+                instance,
+                elapsed_seconds,
+            } => Self::Timeout(format!(
+                "instance {instance} did not reach running within {elapsed_seconds}s"
+            )),
+            kleya_core::Error::Cancelled { instance } => {
+                Self::Cancelled(format!("cancelled wait for {instance}"))
+            }
+            kleya_core::Error::UnmanagedInstance { instance } => {
+                Self::Unmanaged(format!("instance {instance} is not managed by kleya"))
+            }
+            other => Self::Sdk(Box::new(other)),
+        }
+    }
+}
+
+fn causes(error: &BoxError) -> String {
+    let mut text = error.to_string();
+    let mut next = error.source();
+    while let Some(cause) = next {
+        let part = cause.to_string();
+        if !part.is_empty() && !text.ends_with(&part) {
+            text.push_str(": ");
+            text.push_str(&part);
+        }
+        next = cause.source();
+    }
+    text
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn maps_every_error_variant_to_expected_provider_code() {
+        assert_eq!(
+            AwsPluginError::ConfigInvalid("bad".into()).code(),
+            ProviderErrorCode::ConfigInvalid
+        );
+        assert_eq!(
+            AwsPluginError::NotFound("gone".into()).code(),
+            ProviderErrorCode::NotFound
+        );
+        assert_eq!(
+            AwsPluginError::Timeout("late".into()).code(),
+            ProviderErrorCode::Timeout
+        );
+        assert_eq!(
+            AwsPluginError::Unmanaged("foreign".into()).code(),
+            ProviderErrorCode::Unmanaged
+        );
+        assert_eq!(
+            AwsPluginError::Cancelled("ctrl-c".into()).code(),
+            ProviderErrorCode::Cancelled
+        );
+        assert_eq!(
+            AwsPluginError::MissingField("id").code(),
+            ProviderErrorCode::Provider
+        );
+    }
+
+    #[test]
+    fn sanitizes_control_characters_in_messages() {
+        let err = AwsPluginError::ConfigInvalid("line1\nline2\x1b[31m".into());
+        let msg = err.sanitized_message();
+        assert!(!msg.chars().any(char::is_control));
+        assert!(msg.contains("line1"));
+    }
+}

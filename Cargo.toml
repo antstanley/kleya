@@ -12,6 +12,9 @@ members = [
     "crates/space-core",
     "crates/space-s3",
     "crates/space-nfs",
+    "crates/node-core",
+    "crates/kleya-node-aws",
+    "crates/node-daemon",
 ]
 
 [workspace.package]

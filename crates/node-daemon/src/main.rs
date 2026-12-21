@@ -1,0 +1,201 @@
+//! `kleya-noded` binary entry point.
+//!
+//! Closes inherited descriptors above stderr before constructing the Tokio runtime.
+
+use clap::{Parser, Subcommand, ValueEnum};
+use node_core::{NodeDaemonConfig, NodeReadinessProbe};
+use node_daemon::{
+    bus::{run_node_daemon, NodeDaemonOptions},
+    storage::read_bounded,
+    LOCAL_REVISION,
+};
+use std::path::PathBuf;
+use tokio_util::sync::CancellationToken;
+use tracing_subscriber::EnvFilter;
+
+#[derive(Debug, Parser)]
+#[command(
+    name = "kleya-noded",
+    about = "Kleya remote compute execution capability daemon"
+)]
+struct Cli {
+    #[command(subcommand)]
+    command: Command,
+}
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
+enum ReadinessArg {
+    CloudInit,
+    Immediate,
+}
+
+#[derive(Debug, Subcommand)]
+enum Command {
+    /// Connect to local `kleyad` and serve `kleya/node/1` sessions.
+    Serve {
+        /// Optional JSON `NodeDaemonConfig` path (e.g. `/etc/kleya/noded.json`).
+        #[arg(long)]
+        config: Option<PathBuf>,
+        /// Override private state directory.
+        #[arg(long)]
+        state_dir: Option<PathBuf>,
+        /// Override `kleyad` runtime socket directory.
+        #[arg(long)]
+        run_dir: Option<PathBuf>,
+        /// Override explicit `kleyad.sock` path.
+        #[arg(long)]
+        kleyad_socket: Option<PathBuf>,
+        /// Override development user home directory.
+        #[arg(long)]
+        home_dir: Option<PathBuf>,
+        /// Override readiness probe mode (`cloud-init` or `immediate`).
+        #[arg(long, value_enum)]
+        readiness: Option<ReadinessArg>,
+        /// Use Linux system Node socket defaults (`/run/kleya`).
+        #[arg(long)]
+        system_node: bool,
+    },
+    /// Print the running `kleya-noded` revision and exit.
+    Revision,
+}
+
+fn default_home() -> PathBuf {
+    std::env::var_os("HOME")
+        .filter(|v| !v.is_empty())
+        .map_or_else(|| PathBuf::from("/home/ec2-user"), PathBuf::from)
+}
+
+struct ServeArgs {
+    config: Option<PathBuf>,
+    state_dir: Option<PathBuf>,
+    run_dir: Option<PathBuf>,
+    kleyad_socket: Option<PathBuf>,
+    home_dir: Option<PathBuf>,
+    readiness: Option<ReadinessArg>,
+    system_node: bool,
+}
+
+fn build_options(args: ServeArgs) -> kleya_core::Result<NodeDaemonOptions> {
+    let file_cfg = match args.config {
+        Some(path) => {
+            let bytes = read_bounded(&path, node_core::FRAME_MAX)?;
+            Some(NodeDaemonConfig::parse(&bytes)?)
+        }
+        None => None,
+    };
+    let readiness = match args.readiness {
+        Some(ReadinessArg::CloudInit) => NodeReadinessProbe::CloudInit,
+        Some(ReadinessArg::Immediate) => NodeReadinessProbe::Immediate,
+        None => file_cfg
+            .as_ref()
+            .map_or(NodeReadinessProbe::Immediate, |c| c.readiness.clone()),
+    };
+    let state_dir = args.state_dir.unwrap_or_else(|| {
+        file_cfg.as_ref().map_or_else(
+            || PathBuf::from("/var/lib/kleya/nodes"),
+            |c| PathBuf::from(&c.state_dir),
+        )
+    });
+    let kleyad_socket = args.kleyad_socket.or_else(|| {
+        file_cfg
+            .as_ref()
+            .and_then(|c| c.kleyad_socket.as_ref())
+            .map(PathBuf::from)
+    });
+    Ok(NodeDaemonOptions {
+        readiness,
+        state_dir,
+        home_dir: args.home_dir.unwrap_or_else(default_home),
+        kleyad_socket,
+        run_dir: args.run_dir,
+        system_node: args.system_node,
+    })
+}
+
+fn main() -> std::process::ExitCode {
+    let cli = Cli::parse();
+    if matches!(cli.command, Command::Revision) {
+        println!("{LOCAL_REVISION}");
+        return std::process::ExitCode::SUCCESS;
+    }
+
+    // Close inherited fds above stderr before building the async runtime.
+    kleya_ipc::close_inherited_fds();
+
+    let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"));
+    tracing_subscriber::fmt()
+        .with_writer(std::io::stderr)
+        .with_env_filter(filter)
+        .json()
+        .init();
+
+    let Command::Serve {
+        config,
+        state_dir,
+        run_dir,
+        kleyad_socket,
+        home_dir,
+        readiness,
+        system_node,
+    } = cli.command
+    else {
+        return std::process::ExitCode::SUCCESS;
+    };
+
+    let opts = match build_options(ServeArgs {
+        config,
+        state_dir,
+        run_dir,
+        kleyad_socket,
+        home_dir,
+        readiness,
+        system_node,
+    }) {
+        Ok(opts) => opts,
+        Err(err) => {
+            tracing::error!(error = %err, "invalid node daemon config");
+            return std::process::ExitCode::FAILURE;
+        }
+    };
+
+    let rt = match tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+    {
+        Ok(rt) => rt,
+        Err(err) => {
+            tracing::error!(error = %err, "failed to construct Tokio runtime");
+            return std::process::ExitCode::FAILURE;
+        }
+    };
+
+    let cancel = CancellationToken::new();
+    let sig_cancel = cancel.clone();
+    rt.spawn(async move {
+        let ctrl_c = tokio::signal::ctrl_c();
+        let mut term =
+            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).ok();
+        tokio::select! {
+            _ = ctrl_c => {}
+            () = async {
+                if let Some(ref mut s) = term {
+                    s.recv().await;
+                } else {
+                    std::future::pending::<()>().await;
+                }
+            } => {}
+        }
+        sig_cancel.cancel();
+    });
+
+    let outcome = rt.block_on(run_node_daemon(opts, cancel));
+    let _ = node_daemon::process::settle(std::time::Duration::from_secs(6));
+    match outcome {
+        Ok(()) => std::process::ExitCode::SUCCESS,
+        Err(err) => {
+            tracing::error!(error = %err, "kleya-noded exited with error");
+            std::process::ExitCode::FAILURE
+        }
+    }
+}

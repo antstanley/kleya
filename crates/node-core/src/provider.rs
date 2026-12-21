@@ -1,0 +1,848 @@
+//! Out-of-process compute provider plugin (`node-provider/v1`) stdio JSON-RPC types.
+
+use crate::{config_invalid, is_lower_hex_64, is_valid_node_name, is_valid_slug, FRAME_MAX};
+use base64::{engine::general_purpose::STANDARD as B64, Engine as _};
+use kleya_core::{model::market::MarketKind, remote::Enrollment, Result};
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
+
+/// Protocol version string for stdio JSON-RPC compute provider plugins.
+pub const NODE_PROVIDER_PROTOCOL: &str = "node-provider/v1";
+
+/// Maximum length of a [`ProviderNodeId`] in bytes.
+pub const PROVIDER_NODE_ID_MAX: usize = 128;
+
+/// Maximum `timeout_seconds` accepted by `wait-running` RPCs.
+pub const WAIT_RUNNING_TIMEOUT_MAX_SECONDS: u32 = 3600;
+
+const _: () = assert!(PROVIDER_NODE_ID_MAX == 128);
+const _: () = assert!(WAIT_RUNNING_TIMEOUT_MAX_SECONDS == 3600);
+
+/// Provider-neutral immutable compute resource identifier
+/// (for example EC2 `i-...`, Hetzner server ID, or container ID).
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct ProviderNodeId(String);
+
+impl ProviderNodeId {
+    /// Construct a validated [`ProviderNodeId`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`kleya_core::Error::ConfigInvalid`] if empty, longer than
+    /// [`PROVIDER_NODE_ID_MAX`] bytes, or containing control characters.
+    pub fn new(raw: impl Into<String>) -> Result<Self> {
+        let raw = raw.into();
+        if raw.is_empty() || raw.len() > PROVIDER_NODE_ID_MAX || raw.chars().any(char::is_control) {
+            return Err(config_invalid(
+                "provider node id must be 1..=128 non-control bytes",
+            ));
+        }
+        debug_assert!((1..=PROVIDER_NODE_ID_MAX).contains(&raw.len()));
+        Ok(Self(raw))
+    }
+
+    /// Borrow the identifier string.
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl std::fmt::Display for ProviderNodeId {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl Serialize for ProviderNodeId {
+    fn serialize<S: Serializer>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error> {
+        self.0.serialize(serializer)
+    }
+}
+
+impl<'de> Deserialize<'de> for ProviderNodeId {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> std::result::Result<Self, D::Error> {
+        let raw = String::deserialize(deserializer)?;
+        Self::new(raw).map_err(serde::de::Error::custom)
+    }
+}
+
+/// Lifecycle state reported by a compute provider plugin.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum ProviderNodeState {
+    /// Node creation is in progress.
+    Pending,
+    /// Node is running and reachable over the network.
+    Running,
+    /// Node is shutting down / stopping.
+    Stopping,
+    /// Node is stopped.
+    Stopped,
+    /// Node has been permanently terminated.
+    Terminated,
+    /// Provider reported an unrecognized or transitional state.
+    Unknown,
+}
+
+/// Compute target kind supported by a provider plugin.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum NodeKind {
+    /// AWS EC2 virtual machine.
+    AwsEc2,
+    /// Bare-metal Linux host.
+    BareMetal,
+    /// Enrolled macOS host.
+    Macos,
+    /// Containerized Linux host.
+    Container,
+}
+
+/// Provider-neutral summary of a compute Node.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ProviderNode {
+    /// Validated plugin identifier (for example `"aws"`).
+    pub provider: String,
+    /// Provider account/region or operator scope identifier.
+    pub scope: String,
+    /// Immutable compute resource identifier.
+    pub node_id: ProviderNodeId,
+    /// Optional human-readable Node name (`1..=63` chars).
+    #[serde(default)]
+    pub name: Option<String>,
+    /// Current lifecycle state.
+    pub state: ProviderNodeState,
+    /// `true` when tagged/owned as a Kleya-managed Node.
+    pub managed: bool,
+    /// Optional operator-facing single-line summary (e.g. instance type / AZ).
+    #[serde(default)]
+    pub summary: Option<String>,
+}
+
+impl ProviderNode {
+    /// Validate invariants of a [`ProviderNode`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`kleya_core::Error::ConfigInvalid`] if `provider`, `scope`, or `name` is invalid.
+    pub fn validate(&self) -> Result<()> {
+        if !is_valid_slug(&self.provider) {
+            return Err(config_invalid("invalid provider plugin name"));
+        }
+        if self.scope.is_empty() || self.scope.contains('\0') {
+            return Err(config_invalid("provider node scope must be nonempty"));
+        }
+        if let Some(name) = &self.name {
+            if name.is_empty() || name.len() > 63 || name.chars().any(char::is_control) {
+                return Err(config_invalid("provider node name must be 1..=63 chars"));
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Static capability advertisement returned by `describe-provider`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct NodeProviderInfo {
+    /// Validated plugin identifier (for example `"aws"`).
+    pub provider: String,
+    /// Protocol identifier (must equal [`NODE_PROVIDER_PROTOCOL`]).
+    pub protocol: String,
+    /// Plugin version string (`1..=64` chars).
+    pub version: String,
+    /// Compute kinds supported by this plugin (nonempty).
+    pub node_kinds: Vec<NodeKind>,
+    /// Enrollment methods supported by this plugin (nonempty).
+    pub enrollment_modes: Vec<Enrollment>,
+}
+
+impl NodeProviderInfo {
+    /// Validate provider advertisement fields.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`kleya_core::Error::ConfigInvalid`] on malformed protocol, version, or empty lists.
+    pub fn validate(&self) -> Result<()> {
+        if !is_valid_slug(&self.provider) {
+            return Err(config_invalid("invalid provider plugin name"));
+        }
+        if self.protocol != NODE_PROVIDER_PROTOCOL {
+            return Err(config_invalid("unsupported node provider protocol"));
+        }
+        if self.version.is_empty() || self.version.len() > 64 {
+            return Err(config_invalid("provider version must be 1..=64 chars"));
+        }
+        if self.node_kinds.is_empty() || self.enrollment_modes.is_empty() {
+            return Err(config_invalid(
+                "provider must advertise at least one node kind and enrollment mode",
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// Public launch inputs passed to a compute provider plugin's `launch` RPC.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct NodeLaunchSpec {
+    /// Validated Node name (`^[a-z0-9][a-z0-9-]{0,62}$`).
+    pub name: String,
+    /// 64-hex launch idempotency and correlation nonce.
+    pub launch_nonce: String,
+    /// Controller's 64-hex `iroh::EndpointId`.
+    pub controller: String,
+    /// Selected trust ceremony (`secret` or `fingerprint`).
+    pub enrollment: Enrollment,
+    /// Public delivery key identifier (required for `secret`, absent for `fingerprint`).
+    #[serde(default)]
+    pub delivery_key: Option<String>,
+    /// Optional provider instance-type override.
+    #[serde(default)]
+    pub instance_type: Option<String>,
+    /// Optional capacity market override (`spot` or `on-demand`).
+    #[serde(default)]
+    pub market: Option<MarketKind>,
+    /// Enabled capabilities to install on first boot (e.g. `["nodes", "spaces"]`).
+    pub enabled_capabilities: Vec<String>,
+    /// When `true`, plan and validate without provisioning cloud resources.
+    pub dry_run: bool,
+    /// Opaque provider-specific configuration object (from `[providers.<name>]`).
+    pub provider_config: serde_json::Value,
+}
+
+impl NodeLaunchSpec {
+    /// Validate public launch parameters before provider dispatch.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`kleya_core::Error::ConfigInvalid`] if any field fails contract validation.
+    pub fn validate(&self) -> Result<()> {
+        if !is_valid_node_name(&self.name) {
+            return Err(config_invalid(
+                "node name must match ^[a-z0-9][a-z0-9-]{0,62}$",
+            ));
+        }
+        if !is_lower_hex_64(&self.launch_nonce) {
+            return Err(config_invalid(
+                "launch_nonce must be 64 lowercase hex chars",
+            ));
+        }
+        if !is_lower_hex_64(&self.controller) {
+            return Err(config_invalid("controller must be 64 lowercase hex chars"));
+        }
+        match self.enrollment {
+            Enrollment::Secret => {
+                if self.delivery_key.as_deref().is_none_or(str::is_empty) {
+                    return Err(config_invalid(
+                        "secret enrollment requires a nonempty delivery_key",
+                    ));
+                }
+            }
+            Enrollment::Fingerprint => {
+                if self.delivery_key.is_some() {
+                    return Err(config_invalid(
+                        "fingerprint enrollment must not carry a delivery_key",
+                    ));
+                }
+            }
+        }
+        if self.instance_type.as_deref().is_some_and(str::is_empty) {
+            return Err(config_invalid("instance_type override must be nonempty"));
+        }
+        for cap in &self.enabled_capabilities {
+            if !is_valid_slug(cap) {
+                return Err(config_invalid("invalid capability name in launch spec"));
+            }
+        }
+        if !self.provider_config.is_object() {
+            return Err(config_invalid("provider_config must be a JSON object"));
+        }
+        Ok(())
+    }
+}
+
+/// Line-delimited UTF-8 JSON-RPC request from `kleya` CLI to `kleya-node-<provider>`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "kebab-case", deny_unknown_fields)]
+pub enum NodeProviderRequest {
+    /// Query provider identity, supported Node kinds, and enrollment modes.
+    DescribeProvider {
+        /// Monotonic request ID (`>= 1`).
+        id: u64,
+        /// Must equal [`NODE_PROVIDER_PROTOCOL`].
+        protocol: String,
+    },
+    /// Verify cloud prerequisites for `--enrollment secret`.
+    EnrollmentPreflight {
+        /// Monotonic request ID (`>= 1`).
+        id: u64,
+        /// Must equal [`NODE_PROVIDER_PROTOCOL`].
+        protocol: String,
+        /// Provider configuration object.
+        provider_config: serde_json::Value,
+    },
+    /// Launch a Node (or validate a dry-run launch plan).
+    Launch {
+        /// Monotonic request ID (`>= 1`).
+        id: u64,
+        /// Must equal [`NODE_PROVIDER_PROTOCOL`].
+        protocol: String,
+        /// Public launch specification.
+        spec: NodeLaunchSpec,
+    },
+    /// Poll a Node until it reaches [`ProviderNodeState::Running`].
+    WaitRunning {
+        /// Monotonic request ID (`>= 1`).
+        id: u64,
+        /// Must equal [`NODE_PROVIDER_PROTOCOL`].
+        protocol: String,
+        /// Immutable provider Node identifier.
+        node_id: ProviderNodeId,
+        /// Maximum poll duration in seconds (`1..=3600`).
+        timeout_seconds: u32,
+        /// Provider configuration object.
+        provider_config: serde_json::Value,
+    },
+    /// List Kleya-managed Nodes in the resolved scope.
+    List {
+        /// Monotonic request ID (`>= 1`).
+        id: u64,
+        /// Must equal [`NODE_PROVIDER_PROTOCOL`].
+        protocol: String,
+        /// Optional exact Node name filter.
+        #[serde(default)]
+        name: Option<String>,
+        /// Provider configuration object.
+        provider_config: serde_json::Value,
+    },
+    /// Describe one Node by its immutable provider ID.
+    Describe {
+        /// Monotonic request ID (`>= 1`).
+        id: u64,
+        /// Must equal [`NODE_PROVIDER_PROTOCOL`].
+        protocol: String,
+        /// Immutable provider Node identifier.
+        node_id: ProviderNodeId,
+        /// Provider configuration object.
+        provider_config: serde_json::Value,
+    },
+    /// Recover Nodes launched with a given idempotency `launch_nonce`.
+    FindByNonce {
+        /// Monotonic request ID (`>= 1`).
+        id: u64,
+        /// Must equal [`NODE_PROVIDER_PROTOCOL`].
+        protocol: String,
+        /// 64-hex launch nonce.
+        launch_nonce: String,
+        /// Provider configuration object.
+        provider_config: serde_json::Value,
+    },
+    /// Authoritatively terminate a Node.
+    Terminate {
+        /// Monotonic request ID (`>= 1`).
+        id: u64,
+        /// Must equal [`NODE_PROVIDER_PROTOCOL`].
+        protocol: String,
+        /// Immutable provider Node identifier.
+        node_id: ProviderNodeId,
+        /// Provider configuration object.
+        provider_config: serde_json::Value,
+    },
+    /// Seal a 32-byte enrollment secret for a specific workload identity.
+    EnrollmentSeal {
+        /// Monotonic request ID (`>= 1`).
+        id: u64,
+        /// Must equal [`NODE_PROVIDER_PROTOCOL`].
+        protocol: String,
+        /// Pinned delivery key identifier (e.g. KMS key ARN).
+        delivery_key: String,
+        /// Target workload host ID (e.g. EC2 instance ID).
+        host_id: ProviderNodeId,
+        /// 64-hex launch nonce.
+        nonce: String,
+        /// Controller 64-hex `iroh::EndpointId`.
+        controller: String,
+        /// Node 64-hex `iroh::EndpointId`.
+        node_endpoint: String,
+        /// Standard base64 encoding of the 32-byte enrollment secret (44 chars).
+        secret_b64: String,
+        /// Provider configuration object.
+        provider_config: serde_json::Value,
+    },
+    /// Abort an in-flight `wait-running` or API poll before EOF teardown.
+    Cancel {
+        /// Monotonic request ID (`>= 1`).
+        id: u64,
+        /// Must equal [`NODE_PROVIDER_PROTOCOL`].
+        protocol: String,
+    },
+}
+
+impl NodeProviderRequest {
+    /// Request correlation ID.
+    #[must_use]
+    pub const fn id(&self) -> u64 {
+        match self {
+            Self::DescribeProvider { id, .. }
+            | Self::EnrollmentPreflight { id, .. }
+            | Self::Launch { id, .. }
+            | Self::WaitRunning { id, .. }
+            | Self::List { id, .. }
+            | Self::Describe { id, .. }
+            | Self::FindByNonce { id, .. }
+            | Self::Terminate { id, .. }
+            | Self::EnrollmentSeal { id, .. }
+            | Self::Cancel { id, .. } => *id,
+        }
+    }
+
+    /// Declared protocol string.
+    #[must_use]
+    pub fn protocol(&self) -> &str {
+        match self {
+            Self::DescribeProvider { protocol, .. }
+            | Self::EnrollmentPreflight { protocol, .. }
+            | Self::Launch { protocol, .. }
+            | Self::WaitRunning { protocol, .. }
+            | Self::List { protocol, .. }
+            | Self::Describe { protocol, .. }
+            | Self::FindByNonce { protocol, .. }
+            | Self::Terminate { protocol, .. }
+            | Self::EnrollmentSeal { protocol, .. }
+            | Self::Cancel { protocol, .. } => protocol,
+        }
+    }
+
+    /// Validate common envelope and variant-specific invariants.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`kleya_core::Error::ConfigInvalid`] if `id == 0`, protocol mismatches,
+    /// or any payload field fails schema validation.
+    pub fn validate(&self) -> Result<()> {
+        if self.id() == 0 {
+            return Err(config_invalid("request id must be >= 1"));
+        }
+        if self.protocol() != NODE_PROVIDER_PROTOCOL {
+            return Err(config_invalid(format!(
+                "expected protocol {NODE_PROVIDER_PROTOCOL}"
+            )));
+        }
+        match self {
+            Self::DescribeProvider { .. } | Self::Cancel { .. } => Ok(()),
+            Self::EnrollmentPreflight {
+                provider_config, ..
+            }
+            | Self::Describe {
+                provider_config, ..
+            }
+            | Self::Terminate {
+                provider_config, ..
+            } => require_object(provider_config),
+            Self::List {
+                name,
+                provider_config,
+                ..
+            } => {
+                if let Some(n) = name {
+                    if n.is_empty() || n.len() > 63 || n.chars().any(char::is_control) {
+                        return Err(config_invalid(
+                            "list name filter must be 1..=63 non-control chars",
+                        ));
+                    }
+                }
+                require_object(provider_config)
+            }
+            Self::Launch { spec, .. } => spec.validate(),
+            Self::WaitRunning {
+                timeout_seconds,
+                provider_config,
+                ..
+            } => {
+                if !(1..=WAIT_RUNNING_TIMEOUT_MAX_SECONDS).contains(timeout_seconds) {
+                    return Err(config_invalid("timeout_seconds must be in 1..=3600"));
+                }
+                require_object(provider_config)
+            }
+            Self::FindByNonce {
+                launch_nonce,
+                provider_config,
+                ..
+            } => {
+                if !is_lower_hex_64(launch_nonce) {
+                    return Err(config_invalid(
+                        "launch_nonce must be 64 lowercase hex chars",
+                    ));
+                }
+                require_object(provider_config)
+            }
+            Self::EnrollmentSeal {
+                delivery_key,
+                nonce,
+                controller,
+                node_endpoint,
+                secret_b64,
+                provider_config,
+                ..
+            } => {
+                if delivery_key.is_empty() {
+                    return Err(config_invalid("delivery_key must be nonempty"));
+                }
+                if !is_lower_hex_64(nonce)
+                    || !is_lower_hex_64(controller)
+                    || !is_lower_hex_64(node_endpoint)
+                {
+                    return Err(config_invalid(
+                        "nonce, controller, and node_endpoint must be 64 lowercase hex chars",
+                    ));
+                }
+                if secret_b64.len() != 44 || !B64.decode(secret_b64).is_ok_and(|b| b.len() == 32) {
+                    return Err(config_invalid(
+                        "secret_b64 must be a 44-character standard base64 32-byte secret",
+                    ));
+                }
+                require_object(provider_config)
+            }
+        }
+    }
+}
+
+fn require_object(value: &serde_json::Value) -> Result<()> {
+    if value.is_object() {
+        Ok(())
+    } else {
+        Err(config_invalid("provider_config must be a JSON object"))
+    }
+}
+
+/// Structured error category returned by compute provider plugins.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum ProviderErrorCode {
+    /// Invalid configuration or request parameters.
+    ConfigInvalid,
+    /// Target resource does not exist.
+    NotFound,
+    /// Wait budget expired.
+    Timeout,
+    /// Resource is not managed by Kleya.
+    Unmanaged,
+    /// Upstream cloud provider error.
+    Provider,
+    /// Operation cancelled by caller or signal.
+    Cancelled,
+}
+
+/// Line-delimited UTF-8 JSON-RPC response from `kleya-node-<provider>` to `kleya` CLI.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "kebab-case", deny_unknown_fields)]
+pub enum NodeProviderResponse {
+    /// Generic acknowledgement (`terminate`, `cancel`).
+    Ok {
+        /// Matching request ID.
+        id: u64,
+    },
+    /// Reply to `describe-provider`.
+    ProviderInfo {
+        /// Matching request ID.
+        id: u64,
+        /// Provider metadata.
+        info: NodeProviderInfo,
+    },
+    /// Reply to `enrollment-preflight`.
+    Preflight {
+        /// Matching request ID.
+        id: u64,
+        /// Verified account/region scope string.
+        scope: String,
+        /// Pinned delivery key identifier.
+        delivery_key: String,
+    },
+    /// Reply to `launch` (either `dry_run_summary` or live `node`).
+    Launched {
+        /// Matching request ID.
+        id: u64,
+        /// Non-null human-readable plan summary when `dry_run == true`.
+        dry_run_summary: Option<String>,
+        /// Created Node when `dry_run == false`.
+        #[serde(default)]
+        node: Option<ProviderNode>,
+    },
+    /// Reply to `describe` or `wait-running`.
+    Node {
+        /// Matching request ID.
+        id: u64,
+        /// Single Node record.
+        node: ProviderNode,
+    },
+    /// Reply to `list` or `find-by-nonce`.
+    Nodes {
+        /// Matching request ID.
+        id: u64,
+        /// Matching Node records.
+        nodes: Vec<ProviderNode>,
+    },
+    /// Reply to `enrollment-seal`.
+    Sealed {
+        /// Matching request ID.
+        id: u64,
+        /// Base64-encoded ciphertext envelope.
+        envelope_b64: String,
+    },
+    /// Structured error response.
+    Error {
+        /// Matching request ID (or `0` when the request ID could not be parsed).
+        id: u64,
+        /// Stable error category.
+        code: ProviderErrorCode,
+        /// Operator-facing diagnostic message.
+        message: String,
+    },
+}
+
+impl NodeProviderResponse {
+    /// Response correlation ID.
+    #[must_use]
+    pub const fn id(&self) -> u64 {
+        match self {
+            Self::Ok { id }
+            | Self::ProviderInfo { id, .. }
+            | Self::Preflight { id, .. }
+            | Self::Launched { id, .. }
+            | Self::Node { id, .. }
+            | Self::Nodes { id, .. }
+            | Self::Sealed { id, .. }
+            | Self::Error { id, .. } => *id,
+        }
+    }
+
+    /// Validate response shape invariants.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`kleya_core::Error::ConfigInvalid`] if nested structures fail validation.
+    pub fn validate(&self) -> Result<()> {
+        match self {
+            Self::Ok { .. } => Ok(()),
+            Self::ProviderInfo { info, .. } => info.validate(),
+            Self::Preflight {
+                scope,
+                delivery_key,
+                ..
+            } => {
+                if scope.is_empty() || delivery_key.is_empty() {
+                    return Err(config_invalid("preflight scope and delivery_key required"));
+                }
+                Ok(())
+            }
+            Self::Launched {
+                dry_run_summary,
+                node,
+                ..
+            } => {
+                if dry_run_summary.is_some() == node.is_some() {
+                    return Err(config_invalid(
+                        "launched response must set exactly one of dry_run_summary or node",
+                    ));
+                }
+                if dry_run_summary.as_deref().is_some_and(str::is_empty) {
+                    return Err(config_invalid("dry_run_summary must be nonempty when set"));
+                }
+                if let Some(node) = node {
+                    node.validate()?;
+                }
+                Ok(())
+            }
+            Self::Node { node, .. } => node.validate(),
+            Self::Nodes { nodes, .. } => {
+                for node in nodes {
+                    node.validate()?;
+                }
+                Ok(())
+            }
+            Self::Sealed { envelope_b64, .. } => {
+                if envelope_b64.is_empty() {
+                    return Err(config_invalid("sealed envelope_b64 must be nonempty"));
+                }
+                Ok(())
+            }
+            Self::Error { message, .. } => {
+                if message.is_empty() {
+                    return Err(config_invalid("error message must be nonempty"));
+                }
+                Ok(())
+            }
+        }
+    }
+}
+
+/// Encode a `node-provider/v1` JSON-RPC message as one UTF-8 line (`<= FRAME_MAX`, no trailing newline).
+///
+/// # Errors
+///
+/// Returns [`kleya_core::Error::ConfigInvalid`] if serialization fails, contains newlines,
+/// or exceeds [`FRAME_MAX`].
+pub fn encode_rpc_line<T: Serialize>(value: &T) -> Result<String> {
+    let line =
+        serde_json::to_string(value).map_err(|_| config_invalid("failed to serialize rpc line"))?;
+    if line.len() > FRAME_MAX {
+        return Err(config_invalid("rpc line exceeds FRAME_MAX"));
+    }
+    if line.contains('\n') || line.contains('\r') {
+        return Err(config_invalid("rpc line must not contain line breaks"));
+    }
+    debug_assert!(line.len() <= FRAME_MAX);
+    Ok(line)
+}
+
+/// Decode one line-delimited UTF-8 `node-provider/v1` JSON-RPC message (`<= FRAME_MAX`).
+///
+/// # Errors
+///
+/// Returns [`kleya_core::Error::ConfigInvalid`] if `line` is empty, exceeds [`FRAME_MAX`],
+/// or fails JSON deserialization.
+pub fn decode_rpc_line<T: for<'de> Deserialize<'de>>(line: &str) -> Result<T> {
+    let trimmed = line.trim_end_matches(['\r', '\n']);
+    if trimmed.is_empty() {
+        return Err(config_invalid("empty rpc line"));
+    }
+    if trimmed.len() > FRAME_MAX {
+        return Err(config_invalid("rpc line exceeds FRAME_MAX"));
+    }
+    serde_json::from_str(trimmed)
+        .map_err(|e| config_invalid(format!("invalid rpc JSON at column {}: {}", e.column(), e)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn provider_node_id_bounds() {
+        assert!(ProviderNodeId::new("").is_err());
+        assert!(ProviderNodeId::new("bad\nid").is_err());
+        assert!(ProviderNodeId::new("a".repeat(PROVIDER_NODE_ID_MAX)).is_ok());
+        assert!(ProviderNodeId::new("a".repeat(PROVIDER_NODE_ID_MAX + 1)).is_err());
+    }
+
+    #[test]
+    fn provider_requests_roundtrip_and_validate() {
+        let hex64 = "a".repeat(64);
+        let secret_b64 = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=";
+        assert_eq!(secret_b64.len(), 44);
+
+        let requests = vec![
+            NodeProviderRequest::DescribeProvider {
+                id: 1,
+                protocol: NODE_PROVIDER_PROTOCOL.into(),
+            },
+            NodeProviderRequest::EnrollmentPreflight {
+                id: 2,
+                protocol: NODE_PROVIDER_PROTOCOL.into(),
+                provider_config: json!({"region": "eu-west-1"}),
+            },
+            NodeProviderRequest::Launch {
+                id: 3,
+                protocol: NODE_PROVIDER_PROTOCOL.into(),
+                spec: NodeLaunchSpec {
+                    name: "devbox-1".into(),
+                    launch_nonce: hex64.clone(),
+                    controller: hex64.clone(),
+                    enrollment: Enrollment::Fingerprint,
+                    delivery_key: None,
+                    instance_type: Some("m8g.xlarge".into()),
+                    market: Some(MarketKind::Spot),
+                    enabled_capabilities: vec!["nodes".into(), "spaces".into()],
+                    dry_run: true,
+                    provider_config: json!({"region": "eu-west-1"}),
+                },
+            },
+            NodeProviderRequest::WaitRunning {
+                id: 4,
+                protocol: NODE_PROVIDER_PROTOCOL.into(),
+                node_id: ProviderNodeId::new("i-0123456789abcdef0").unwrap(),
+                timeout_seconds: 600,
+                provider_config: json!({}),
+            },
+            NodeProviderRequest::List {
+                id: 5,
+                protocol: NODE_PROVIDER_PROTOCOL.into(),
+                name: Some("devbox-1".into()),
+                provider_config: json!({}),
+            },
+            NodeProviderRequest::Describe {
+                id: 6,
+                protocol: NODE_PROVIDER_PROTOCOL.into(),
+                node_id: ProviderNodeId::new("i-0123456789abcdef0").unwrap(),
+                provider_config: json!({}),
+            },
+            NodeProviderRequest::FindByNonce {
+                id: 7,
+                protocol: NODE_PROVIDER_PROTOCOL.into(),
+                launch_nonce: hex64.clone(),
+                provider_config: json!({}),
+            },
+            NodeProviderRequest::Terminate {
+                id: 8,
+                protocol: NODE_PROVIDER_PROTOCOL.into(),
+                node_id: ProviderNodeId::new("i-0123456789abcdef0").unwrap(),
+                provider_config: json!({}),
+            },
+            NodeProviderRequest::EnrollmentSeal {
+                id: 9,
+                protocol: NODE_PROVIDER_PROTOCOL.into(),
+                delivery_key: "arn:aws:kms:eu-west-1:123456789012:key/abc".into(),
+                host_id: ProviderNodeId::new("i-0123456789abcdef0").unwrap(),
+                nonce: hex64.clone(),
+                controller: hex64.clone(),
+                node_endpoint: hex64,
+                secret_b64: secret_b64.into(),
+                provider_config: json!({}),
+            },
+            NodeProviderRequest::Cancel {
+                id: 10,
+                protocol: NODE_PROVIDER_PROTOCOL.into(),
+            },
+        ];
+
+        for req in requests {
+            req.validate().unwrap();
+            let line = encode_rpc_line(&req).unwrap();
+            let decoded: NodeProviderRequest = decode_rpc_line(&line).unwrap();
+            assert_eq!(decoded, req);
+        }
+    }
+
+    #[test]
+    fn provider_responses_match_schema() {
+        let node = ProviderNode {
+            provider: "aws".into(),
+            scope: "123456789012/eu-west-1".into(),
+            node_id: ProviderNodeId::new("i-01234567").unwrap(),
+            name: Some("devbox".into()),
+            state: ProviderNodeState::Running,
+            managed: true,
+            summary: Some("m8g.xlarge".into()),
+        };
+        let launched = NodeProviderResponse::Launched {
+            id: 3,
+            dry_run_summary: None,
+            node: Some(node),
+        };
+        launched.validate().unwrap();
+        let line = encode_rpc_line(&launched).unwrap();
+        // Schema requires `dry_run_summary` key even when null.
+        assert!(line.contains(r#""dry_run_summary":null"#));
+        let decoded: NodeProviderResponse = decode_rpc_line(&line).unwrap();
+        assert_eq!(decoded, launched);
+    }
+
+    #[test]
+    fn rpc_line_rejects_oversized_payload() {
+        let huge = "a".repeat(FRAME_MAX + 1);
+        assert!(decode_rpc_line::<NodeProviderRequest>(&huge).is_err());
+    }
+}
