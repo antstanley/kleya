@@ -50,7 +50,7 @@ fn decode_hex_32(s: &str, label: &str) -> Result<[u8; 32]> {
     let mut out = [0u8; 32];
     let bytes = s.as_bytes();
     let (pairs, rem) = bytes.as_chunks::<2>();
-    debug_assert!(rem.is_empty());
+    debug_assert_eq!(rem, []);
     for (slot, pair) in out.iter_mut().zip(pairs) {
         let hi = hex_nibble(pair[0])?;
         let lo = hex_nibble(pair[1])?;
