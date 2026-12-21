@@ -10,6 +10,7 @@ fn options(yes: bool) -> Options {
         yes,
         pre: false,
         version: None,
+        json: false,
     }
 }
 

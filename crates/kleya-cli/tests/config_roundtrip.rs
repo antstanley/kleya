@@ -1,6 +1,6 @@
 #![allow(missing_docs, clippy::unwrap_used)]
 
-use kleya_core::Config;
+use kleya_core::{Config, PluginName};
 
 #[test]
 fn defaults_serialize_in_all_formats_and_reparse_equal() {
@@ -19,12 +19,21 @@ fn defaults_serialize_in_all_formats_and_reparse_equal() {
 }
 
 #[test]
-fn jsonc_with_comments_parses() {
+fn jsonc_with_comments_and_provider_tables_parses() {
     let jsonc = r#"
         {
             // comment
-            "default_region": "us-east-1",
-            "default_profile": "default"
+            "default_provider": "aws",
+            "capabilities": {
+                "enabled": ["nodes", "spaces"],
+                "auto_install": false
+            },
+            "providers": {
+                "aws": {
+                    "region": "us-east-1",
+                    "profile": "default"
+                }
+            }
         }
     "#;
     let v = jsonc_parser::parse_to_serde_value::<Option<serde_json::Value>>(
@@ -34,40 +43,27 @@ fn jsonc_with_comments_parses() {
     .expect("jsonc")
     .expect("value");
     let c: Config = serde_json::from_value(v).expect("config");
-    assert_eq!(c.default_region, "us-east-1");
+    let parsed = c.parse().expect("parsed");
+    let aws = PluginName::new("aws").unwrap();
+    assert_eq!(parsed.default_provider.as_ref(), Some(&aws));
+    assert_eq!(parsed.provider_config(&aws)["region"], "us-east-1");
 }
 
 #[test]
-fn strict_forwarding() {
-    let defaults = toml::from_str::<Config>("").unwrap();
-    assert_eq!(
-        defaults.ssh.forward,
-        toml::from_str::<Config>("[ssh.forward]")
-            .unwrap()
-            .ssh
-            .forward
-    );
-    let cfg: Config = toml::from_str("[[ssh.forward.path]]\nlocal='a:b'\nremote='~/a:b'").unwrap();
-    assert_eq!(
-        cfg.ssh.forward.path[0].mode,
-        kleya_core::forward::Mode::RsyncPush
-    );
+fn strict_config_rejects_unknown_and_legacy_sections() {
     for bad in [
-        "[ssh.forward]\nunknown=true",
-        "[[ssh.forward.path]]\nlocal='x'\nremote='y'\nmode='pull'",
-        "[[ssh.forward.port]]\ndirection='out'\nlisten='1'\nconnect='h:2'",
+        "[ssh]\nuser = 'ec2-user'\n",
+        "[keys]\ndir = '~/.config/kleya/keys'\n",
+        "[[templates]]\nname = 'default'\n",
+        "[defaults]\nmarket = 'spot'\n",
+        "[bootstrap]\ninstall_ghostty_terminfo = true\n",
+        "default_region = 'eu-west-1'\n",
+        "provider = 'aws'\n",
+        "[capabilities]\nunknown = true\n",
     ] {
-        assert!(toml::from_str::<Config>(bad).is_err());
-    }
-}
-
-#[test]
-fn strict_session_policy() {
-    let cfg = toml::from_str::<Config>("[ssh.credentials]").unwrap();
-    assert_eq!(cfg, Config::default());
-    assert_eq!(cfg.ssh.credentials.delivery.name(), "env-only");
-    assert_eq!(cfg.ssh.credentials.names(), [] as [&str; 0]);
-    for bad in ["token='secret'", "delivery='persistent'", "git='yes'"] {
-        assert!(toml::from_str::<Config>(&format!("[ssh.credentials]\n{bad}")).is_err());
+        assert!(
+            toml::from_str::<Config>(bad).is_err(),
+            "expected rejection for legacy/unknown TOML: {bad}"
+        );
     }
 }

@@ -1,0 +1,19 @@
+[package]
+name = "kleya-auth-aws"
+version = "0.1.0-rc.7"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+kleya-core = { path = "../kleya-core" }
+aws-config = { version = "1", features = ["credentials-login"] }
+aws-credential-types = "1"
+aws-runtime = { version = "1", default-features = false }
+aws-sdk-sts = "1"
+aws-types = "1"

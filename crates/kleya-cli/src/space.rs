@@ -1,0 +1,1332 @@
+//! Spaces capability CLI (`kleya space ...`) over local `caps/spaces/<space>.sock`,
+//! remote `CoreFrame::CapabilityControl`, and one-shot `kleya-spaced worker` invocations.
+//!
+//! `kleya-cli` links zero `aws-sdk-s3`, zero `redb`, and zero `space-nfs` crates.
+
+use crate::{
+    bindings::{write_private_atomic, BindingStore},
+    bus::{resolve_bin_dir, resolve_runtime_paths, send_capability_ipc, KleyadBus},
+    cap::map_core_error,
+    clap_args::{
+        KeyStoreArg, LeaseModeArg, SignCommitArgs, SpaceArtifactCommand, SpaceCommand,
+        SpaceCredsCommand, SpaceDaemonCommand, SpaceScratchCommand, SpaceWsCommand, VcsModeArg,
+    },
+    envelope::{print_json_data, print_json_list},
+    session,
+};
+use base64::{engine::general_purpose::STANDARD as B64, Engine as _};
+use kleya_core::{CapabilityName, Error, ParsedConfig, Result};
+use kleya_ipc::{
+    ensure_private_dir, verify_trusted_bin_dir, verify_trusted_executable, CoreFrame, HostBinding,
+};
+use space_core::{
+    crypto::{
+        random_bytes, seal_credentials, sign_space_grant, DecodedKeyEnvelope, HybridSigningKeyPair,
+        MlKem768KeyPair, SpaceDomainKeys,
+    },
+    AuthorIdentity, CommitVcs, GrantRole, KeyEnvelope, KeyStoreKind, LeaseMode, SpaceConfig,
+    SpaceIpcErrorCode, SpaceIpcRequest, SpaceIpcResponse, SpaceName, VcsMode, WorkspaceName,
+    IPC_VERSION_V1,
+};
+use std::{
+    fs,
+    io::{self, Read as _},
+    path::{Path, PathBuf},
+    process::Stdio,
+    time::{Duration, SystemTime, UNIX_EPOCH},
+};
+use tokio::process::Command;
+use tokio_util::sync::CancellationToken;
+use zeroize::Zeroizing;
+
+const SPACED_AUTOSTART_TIMEOUT: Duration = Duration::from_secs(5);
+const SPACED_AUTOSTART_POLL: Duration = Duration::from_millis(50);
+
+/// Dispatch `kleya space <subcommand>`.
+#[allow(clippy::too_many_lines)]
+pub async fn run_space(
+    action: SpaceCommand,
+    cfg: &ParsedConfig,
+    cancel: &CancellationToken,
+) -> Result<i32> {
+    match action {
+        SpaceCommand::Init {
+            name,
+            bucket,
+            prefix,
+            endpoint_url,
+            region,
+            key_store,
+            key_selector,
+            vcs,
+            cache_max_gib,
+            no_commit_signing,
+            author_name,
+            author_email,
+        } => {
+            let space_name = parse_space_name(&name)?;
+            let signer = HybridSigningKeyPair::generate().map_err(map_space_err)?;
+            let master_key = Zeroizing::new(random_bytes::<32>().map_err(map_space_err)?);
+            let local_salt = Zeroizing::new(random_bytes::<32>().map_err(map_space_err)?);
+            let envelope = signer.to_key_envelope(&master_key, Some(&local_salt));
+            let space_id = signer.space_id();
+            let author_template = match (author_name, author_email) {
+                (Some(n), Some(e)) => {
+                    let a = AuthorIdentity {
+                        author_name: n,
+                        author_email: e,
+                    };
+                    a.validate().map_err(map_space_err)?;
+                    Some(a)
+                }
+                (None, None) => None,
+                _ => {
+                    return Err(Error::ConfigInvalid {
+                        reason: "--author-name and --author-email must be provided together".into(),
+                    });
+                }
+            };
+            let space_cfg = SpaceConfig {
+                space_name: space_name.clone(),
+                space_id,
+                bucket,
+                prefix,
+                endpoint_url,
+                region,
+                key_store: map_key_store_arg(key_store),
+                key_selector,
+                cache_max_gib,
+                commit_signing: !no_commit_signing,
+                credential_sources: cfg.credentials.clone(),
+                author_template,
+            };
+            space_cfg.validate().map_err(map_space_err)?;
+            save_space_config(&space_cfg)?;
+            save_key_envelope(&space_cfg, &envelope)?;
+
+            // Delegate S3 manifest initialization to one-shot `kleya-spaced worker init`
+            // if installed, keeping aws-sdk-s3 completely out of kleya-cli.
+            let vcs_str = match vcs {
+                VcsModeArg::Git => "git",
+                VcsModeArg::Jj => "jj",
+                VcsModeArg::Both => "both",
+            };
+            if let Ok(spaced) = find_trusted_spaced(cfg) {
+                run_spaced_worker(
+                    &spaced,
+                    &[
+                        "worker",
+                        "init",
+                        "--space",
+                        space_name.as_str(),
+                        "--vcs",
+                        vcs_str,
+                    ],
+                    cancel,
+                )
+                .await?;
+            }
+            let _ = VcsMode::Both;
+            println!("initialized space '{space_name}' (space_id={space_id})");
+            Ok(0)
+        }
+        SpaceCommand::Mount {
+            name,
+            mountpoint,
+            ws,
+            lease_mode,
+        } => {
+            let space_cfg = load_space_config(&name)?;
+            let mp = match mountpoint {
+                Some(p) => p,
+                None => default_mountpoint(&space_cfg.space_name)?,
+            };
+            let ws_name = ws.as_deref().map(parse_ws_name).transpose()?;
+            let mode = map_lease_mode(lease_mode);
+            mount_local_space(cfg, &space_cfg, &mp, ws_name, mode, cancel).await?;
+            println!("mounted space '{}' at {}", space_cfg.space_name, mp.display());
+            Ok(0)
+        }
+        SpaceCommand::Unmount {
+            name,
+            force,
+            offline,
+        } => {
+            let space_name = parse_space_name(&name)?;
+            let resp = send_local_space_ipc(
+                space_name.as_str(),
+                &SpaceIpcRequest::Unmount {
+                    ipc_version: IPC_VERSION_V1,
+                    force,
+                    offline,
+                },
+            )
+            .await?;
+            expect_space_ok(space_name.as_str(), None, resp)?;
+            println!("unmounted space '{space_name}'");
+            Ok(0)
+        }
+        SpaceCommand::Status { name, json } => {
+            let space_name = parse_space_name(&name)?;
+            let resp = send_local_space_ipc(
+                space_name.as_str(),
+                &SpaceIpcRequest::Status {
+                    ipc_version: IPC_VERSION_V1,
+                },
+            )
+            .await?;
+            match resp {
+                SpaceIpcResponse::Status {
+                    space_name,
+                    space_id,
+                    mounted,
+                    mountpoint,
+                    leased_workspaces,
+                    online_peers,
+                } => {
+                    if json {
+                        let payload = serde_json::json!({
+                            "space_name": space_name,
+                            "space_id": space_id,
+                            "mounted": mounted,
+                            "mountpoint": mountpoint,
+                            "leased_workspaces": leased_workspaces,
+                            "online_peers": online_peers,
+                        });
+                        print_json_data(&payload)?;
+                    } else {
+                        println!(
+                            "space={space_name} id={space_id} mounted={mounted} mountpoint={} peers={online_peers} leased={}",
+                            mountpoint.as_deref().unwrap_or("-"),
+                            leased_workspaces.len(),
+                        );
+                    }
+                    Ok(0)
+                }
+                SpaceIpcResponse::Error { code, reason } => {
+                    Err(map_space_ipc_error(code, space_name.as_str(), None, reason))
+                }
+                _ => Err(Error::Io(io::Error::other(
+                    "unexpected SpaceIpcResponse to Status",
+                ))),
+            }
+        }
+        SpaceCommand::Ws { action } => run_space_ws(action).await,
+        SpaceCommand::Attach {
+            name,
+            node,
+            ws,
+            mountpoint,
+            lease_mode,
+            grant_ttl_hours,
+        } => {
+            let store = BindingStore::open_default()?;
+            let binding = store
+                .resolve(&node)?
+                .ok_or_else(|| Error::InstanceNotFound {
+                    name: node.clone(),
+                    region: "local-bindings".into(),
+                })?;
+            attach_remote_space(
+                cfg,
+                &name,
+                &binding,
+                ws.as_deref(),
+                mountpoint.as_deref(),
+                map_lease_mode(lease_mode),
+                grant_ttl_hours,
+                cancel,
+            )
+            .await?;
+            println!("attached space '{name}' to node '{node}'");
+            Ok(0)
+        }
+        SpaceCommand::Scratch { action } => run_space_scratch(action).await,
+        SpaceCommand::Artifact { action } => run_space_artifact(action).await,
+        SpaceCommand::Creds { action } => run_space_creds(action, cfg, cancel).await,
+        SpaceCommand::VerifyCommit { name, rev, json } => {
+            let space_name = parse_space_name(&name)?;
+            let req = SpaceIpcRequest::VerifyCommit {
+                ipc_version: IPC_VERSION_V1,
+                rev: rev.clone(),
+            };
+            let resp = match send_local_space_ipc(space_name.as_str(), &req).await {
+                Ok(r) => r,
+                Err(_) => {
+                    // Fallback to one-shot `kleya-spaced worker verify-commit` when unmounted.
+                    let spaced = find_trusted_spaced(cfg)?;
+                    let status = run_spaced_worker(
+                        &spaced,
+                        &[
+                            "worker",
+                            "verify-commit",
+                            "--space",
+                            space_name.as_str(),
+                            "--rev",
+                            &rev,
+                        ],
+                        cancel,
+                    )
+                    .await?;
+                    return Ok(status);
+                }
+            };
+            match resp {
+                SpaceIpcResponse::CommitVerified {
+                    verified,
+                    cert_id,
+                    author,
+                } => {
+                    if json {
+                        let payload = serde_json::json!({
+                            "verified": verified,
+                            "cert_id": cert_id,
+                            "author": author,
+                        });
+                        print_json_data(&payload)?;
+                    } else {
+                        println!(
+                            "verified={verified} cert_id={cert_id} author={} <{}>",
+                            author.author_name, author.author_email
+                        );
+                    }
+                    Ok(if verified { 0 } else { 1 })
+                }
+                SpaceIpcResponse::Error { code, reason } => {
+                    Err(map_space_ipc_error(code, space_name.as_str(), None, reason))
+                }
+                _ => Err(Error::Io(io::Error::other(
+                    "unexpected SpaceIpcResponse to VerifyCommit",
+                ))),
+            }
+        }
+        SpaceCommand::SignCommit(args) => run_sign_commit(&args).await,
+        SpaceCommand::Exec { name, ws, argv } => run_space_exec(&name, &ws, &argv).await,
+        SpaceCommand::Gc { name, dry_run } => {
+            let space_name = parse_space_name(&name)?;
+            let spaced = find_trusted_spaced(cfg)?;
+            let mut args = vec!["worker", "gc", "--space", space_name.as_str()];
+            if dry_run {
+                args.push("--dry-run");
+            }
+            run_spaced_worker(&spaced, &args, cancel).await
+        }
+        SpaceCommand::Daemon { action } => match action {
+            SpaceDaemonCommand::Status { name } => {
+                let space_name = parse_space_name(&name)?;
+                match send_local_space_ipc(
+                    space_name.as_str(),
+                    &SpaceIpcRequest::Status {
+                        ipc_version: IPC_VERSION_V1,
+                    },
+                )
+                .await
+                {
+                    Ok(SpaceIpcResponse::Status { mounted, .. }) => {
+                        println!("running mounted={mounted}");
+                    }
+                    _ => println!("stopped"),
+                }
+                Ok(0)
+            }
+            SpaceDaemonCommand::Stop { name, force } => {
+                let space_name = parse_space_name(&name)?;
+                let resp = send_local_space_ipc(
+                    space_name.as_str(),
+                    &SpaceIpcRequest::Unmount {
+                        ipc_version: IPC_VERSION_V1,
+                        force,
+                        offline: false,
+                    },
+                )
+                .await?;
+                expect_space_ok(space_name.as_str(), None, resp)?;
+                println!("stopped kleya-spaced for '{space_name}'");
+                Ok(0)
+            }
+        },
+    }
+}
+
+async fn run_space_ws(action: SpaceWsCommand) -> Result<i32> {
+    match action {
+        SpaceWsCommand::Attach {
+            name,
+            ws,
+            lease_mode,
+            takeover,
+        } => {
+            let space_name = parse_space_name(&name)?;
+            let ws_name = parse_ws_name(&ws)?;
+            let resp = send_local_space_ipc(
+                space_name.as_str(),
+                &SpaceIpcRequest::WsAttach {
+                    ipc_version: IPC_VERSION_V1,
+                    workspace: ws_name.clone(),
+                    mode: map_lease_mode(lease_mode),
+                    takeover,
+                },
+            )
+            .await?;
+            expect_space_ok(space_name.as_str(), Some(ws_name.as_str()), resp)?;
+            println!("attached workspace '{ws_name}' in space '{space_name}'");
+            Ok(0)
+        }
+        SpaceWsCommand::Release { name, ws } => {
+            let space_name = parse_space_name(&name)?;
+            let ws_name = parse_ws_name(&ws)?;
+            let resp = send_local_space_ipc(
+                space_name.as_str(),
+                &SpaceIpcRequest::WsRelease {
+                    ipc_version: IPC_VERSION_V1,
+                    workspace: ws_name.clone(),
+                },
+            )
+            .await?;
+            expect_space_ok(space_name.as_str(), Some(ws_name.as_str()), resp)?;
+            println!("released workspace '{ws_name}' in space '{space_name}'");
+            Ok(0)
+        }
+        SpaceWsCommand::List { name, json } => {
+            let space_name = parse_space_name(&name)?;
+            let resp = send_local_space_ipc(
+                space_name.as_str(),
+                &SpaceIpcRequest::Status {
+                    ipc_version: IPC_VERSION_V1,
+                },
+            )
+            .await?;
+            match resp {
+                SpaceIpcResponse::Status {
+                    leased_workspaces, ..
+                } => {
+                    if json {
+                        let items: Vec<serde_json::Value> = leased_workspaces
+                            .iter()
+                            .map(|w| serde_json::json!({ "workspace": w }))
+                            .collect();
+                        print_json_list(&items)?;
+                    } else {
+                        for ws in leased_workspaces {
+                            println!("{ws}");
+                        }
+                    }
+                    Ok(0)
+                }
+                SpaceIpcResponse::Error { code, reason } => {
+                    Err(map_space_ipc_error(code, space_name.as_str(), None, reason))
+                }
+                _ => Err(Error::Io(io::Error::other("unexpected status response"))),
+            }
+        }
+    }
+}
+
+async fn run_space_scratch(action: SpaceScratchCommand) -> Result<i32> {
+    let (name, clean) = match action {
+        SpaceScratchCommand::Path { name } => (name, false),
+        SpaceScratchCommand::Clean { name } => (name, true),
+    };
+    let mp = mounted_space_root(&name).await?;
+    let scratch = mp.join("scratch");
+    if clean {
+        if scratch.exists() {
+            for entry in fs::read_dir(&scratch)? {
+                let entry = entry?;
+                let path = entry.path();
+                if path.is_dir() {
+                    fs::remove_dir_all(&path)?;
+                } else {
+                    fs::remove_file(&path)?;
+                }
+            }
+        }
+        println!("cleaned {}", scratch.display());
+    } else {
+        println!("{}", scratch.display());
+    }
+    Ok(0)
+}
+
+async fn run_space_artifact(action: SpaceArtifactCommand) -> Result<i32> {
+    match action {
+        SpaceArtifactCommand::Publish { name, file, key } => {
+            let mp = mounted_space_root(&name).await?;
+            let rel = match key {
+                Some(k) => k,
+                None => file
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .ok_or_else(|| Error::ConfigInvalid {
+                        reason: "artifact file must have a valid UTF-8 name".into(),
+                    })?
+                    .to_owned(),
+            };
+            validate_rel_path(&rel)?;
+            let dest = mp.join("artifacts").join(&rel);
+            if let Some(parent) = dest.parent() {
+                fs::create_dir_all(parent)?;
+            }
+            fs::copy(&file, &dest)?;
+            println!("published artifacts/{rel}");
+            Ok(0)
+        }
+        SpaceArtifactCommand::List { name, json } => {
+            let mp = mounted_space_root(&name).await?;
+            let root = mp.join("artifacts");
+            let mut entries = Vec::new();
+            if root.is_dir() {
+                for entry in fs::read_dir(&root)? {
+                    let entry = entry?;
+                    if let Some(s) = entry.file_name().to_str() {
+                        entries.push(s.to_owned());
+                    }
+                }
+            }
+            entries.sort();
+            if json {
+                let items: Vec<serde_json::Value> = entries
+                    .iter()
+                    .map(|k| serde_json::json!({ "key": k }))
+                    .collect();
+                print_json_list(&items)?;
+            } else {
+                for e in entries {
+                    println!("{e}");
+                }
+            }
+            Ok(0)
+        }
+        SpaceArtifactCommand::Get { name, key, dest } => {
+            validate_rel_path(&key)?;
+            let mp = mounted_space_root(&name).await?;
+            fs::copy(mp.join("artifacts").join(&key), &dest)?;
+            println!("fetched artifacts/{key} -> {}", dest.display());
+            Ok(0)
+        }
+    }
+}
+
+async fn run_space_creds(
+    action: SpaceCredsCommand,
+    cfg: &ParsedConfig,
+    cancel: &CancellationToken,
+) -> Result<i32> {
+    match action {
+        SpaceCredsCommand::Sync {
+            name,
+            presets,
+            persist_s3,
+            node,
+        } => {
+            let space_cfg = load_space_config(&name)?;
+            let decoded = unlock_key_envelope(&space_cfg)?;
+            let domain_keys = SpaceDomainKeys::derive_from_master(&decoded.master_key);
+            let preset_refs: Vec<&str> = presets.iter().map(String::as_str).collect();
+            let mut sources = cfg.credentials.clone();
+            sources.extend(space_cfg.credential_sources.clone());
+            let bin_dir = resolve_bin_dir(cfg).ok();
+            let (packet, bytes) = session::authorize_presets(
+                &preset_refs,
+                &sources,
+                bin_dir.as_deref(),
+                &format!("space:{name}"),
+                &mut session::consent,
+            )?;
+            let sealed = seal_credentials(
+                &domain_keys,
+                &decoded.signer,
+                space_cfg.space_id,
+                packet.generation,
+                packet.expires,
+                &bytes,
+            )
+            .map_err(map_space_err)?;
+            drop(decoded);
+            drop(domain_keys);
+            drop(bytes);
+
+            let req = SpaceIpcRequest::InstallCreds {
+                ipc_version: IPC_VERSION_V1,
+                sealed,
+                persist_s3,
+            };
+            let resp = dispatch_space_request(cfg, &name, node.as_deref(), &req, cancel).await?;
+            expect_space_ok(&name, None, resp)?;
+            println!("installed credentials for space '{name}'");
+            Ok(0)
+        }
+        SpaceCredsCommand::Revoke { name, node } => {
+            let req = SpaceIpcRequest::RevokeCreds {
+                ipc_version: IPC_VERSION_V1,
+            };
+            let resp = dispatch_space_request(cfg, &name, node.as_deref(), &req, cancel).await?;
+            expect_space_ok(&name, None, resp)?;
+            println!("revoked credentials for space '{name}'");
+            Ok(0)
+        }
+    }
+}
+
+async fn run_space_exec(name: &str, ws: &str, argv: &[String]) -> Result<i32> {
+    let space_name = parse_space_name(name)?;
+    let ws_name = parse_ws_name(ws)?;
+    let (program, rest) = argv.split_first().ok_or_else(|| Error::ConfigInvalid {
+        reason: "exec requires a command".into(),
+    })?;
+    let resp = send_local_space_ipc(
+        space_name.as_str(),
+        &SpaceIpcRequest::ExecEnv {
+            ipc_version: IPC_VERSION_V1,
+            workspace: ws_name.clone(),
+        },
+    )
+    .await?;
+    let env = match resp {
+        SpaceIpcResponse::ExecEnv { env } => env,
+        SpaceIpcResponse::Error { code, reason } => {
+            return Err(map_space_ipc_error(
+                code,
+                space_name.as_str(),
+                Some(ws_name.as_str()),
+                reason,
+            ));
+        }
+        _ => return Err(Error::Io(io::Error::other("unexpected ExecEnv reply"))),
+    };
+
+    let status = Command::new(program)
+        .args(rest)
+        .envs(env)
+        .stdin(Stdio::inherit())
+        .stdout(Stdio::inherit())
+        .stderr(Stdio::inherit())
+        .status()
+        .await?;
+    Ok(status.code().unwrap_or(1))
+}
+
+/// Implement the `ssh-keygen -Y <sign|verify|check-novalidate|find-principals>` shim.
+pub async fn run_sign_commit(args: &SignCommitArgs) -> Result<i32> {
+    match args.operation.as_str() {
+        "sign" => {
+            let space = args.space.as_deref().ok_or_else(|| Error::ConfigInvalid {
+                reason: "sign-commit requires --space or KLEYA_SPACE".into(),
+            })?;
+            let ws = args.ws.as_deref().ok_or_else(|| Error::ConfigInvalid {
+                reason: "sign-commit requires --ws or KLEYA_WORKSPACE".into(),
+            })?;
+            let space_name = parse_space_name(space)?;
+            let ws_name = parse_ws_name(ws)?;
+
+            let mut payload = Vec::new();
+            let output_file = if let Some(file) = args.files.first() {
+                payload = fs::read(file)?;
+                Some(PathBuf::from(format!("{}.sig", file.display())))
+            } else {
+                io::stdin().read_to_end(&mut payload)?;
+                None
+            };
+            let vcs = if args.namespace == "git" {
+                CommitVcs::Git
+            } else {
+                CommitVcs::Jj
+            };
+            let resp = send_local_space_ipc(
+                space_name.as_str(),
+                &SpaceIpcRequest::SignCommit {
+                    ipc_version: IPC_VERSION_V1,
+                    workspace: ws_name.clone(),
+                    vcs,
+                    payload_b64: B64.encode(&payload),
+                },
+            )
+            .await?;
+            match resp {
+                SpaceIpcResponse::CommitSigned { sshsig_pem, .. } => {
+                    if let Some(sig_path) = output_file {
+                        fs::write(sig_path, &sshsig_pem)?;
+                    } else {
+                        print!("{sshsig_pem}");
+                    }
+                    Ok(0)
+                }
+                SpaceIpcResponse::Error { code, reason } => Err(map_space_ipc_error(
+                    code,
+                    space_name.as_str(),
+                    Some(ws_name.as_str()),
+                    reason,
+                )),
+                _ => Err(Error::Io(io::Error::other(
+                    "unexpected response from SignCommit",
+                ))),
+            }
+        }
+        "verify" | "check-novalidate" | "find-principals" => {
+            // Delegate read-only OpenSSH allowed_signers verification to system ssh-keygen.
+            let mut cmd = Command::new("ssh-keygen");
+            cmd.arg("-Y").arg(&args.operation);
+            if let Some(ref f) = args.key_file {
+                cmd.arg("-f").arg(f);
+            }
+            cmd.arg("-n").arg(&args.namespace);
+            if let Some(ref s) = args.sig_file {
+                cmd.arg("-s").arg(s);
+            }
+            if let Some(ref p) = args.principal {
+                cmd.arg("-I").arg(p);
+            }
+            cmd.args(&args.files);
+            let status = cmd
+                .stdin(Stdio::inherit())
+                .stdout(Stdio::inherit())
+                .stderr(Stdio::inherit())
+                .status()
+                .await?;
+            Ok(status.code().unwrap_or(1))
+        }
+        other => Err(Error::ConfigInvalid {
+            reason: format!("unsupported ssh-keygen -Y operation '{other}'"),
+        }),
+    }
+}
+
+/// Mount a Space locally by spawning `kleya-spaced` from trusted `bin_dir` if needed,
+/// performing `EnrollInfo` -> `SpaceGrant` + `ML-KEM-768` subkey wrap -> `AttachGrant`,
+/// and zeroizing root keys before returning.
+async fn mount_local_space(
+    cfg: &ParsedConfig,
+    space_cfg: &SpaceConfig,
+    mountpoint: &Path,
+    workspace: Option<WorkspaceName>,
+    lease_mode: LeaseMode,
+    cancel: &CancellationToken,
+) -> Result<()> {
+    fs::create_dir_all(mountpoint)?;
+    let name = space_cfg.space_name.as_str();
+    let enroll_req = SpaceIpcRequest::EnrollInfo {
+        ipc_version: IPC_VERSION_V1,
+    };
+    let enroll_resp = match send_local_space_ipc(name, &enroll_req).await {
+        Ok(r) => r,
+        Err(_) => {
+            let spaced = find_trusted_spaced(cfg)?;
+            let paths = resolve_runtime_paths()?;
+            let _ = KleyadBus::connect_or_start(cfg, &paths).await?;
+            let _child = Command::new(&spaced)
+                .args(["serve", "--space", name])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .process_group(0)
+                .spawn()?;
+            wait_for_local_space_enroll(name, cancel).await?
+        }
+    };
+    let attach_req = build_attach_grant_request(
+        space_cfg,
+        enroll_resp,
+        Some(mountpoint.display().to_string()),
+        workspace,
+        Some(lease_mode),
+        24,
+    )?;
+    let reply = send_local_space_ipc(name, &attach_req).await?;
+    expect_space_ok(name, None, reply)
+}
+
+async fn wait_for_local_space_enroll(
+    space_name: &str,
+    cancel: &CancellationToken,
+) -> Result<SpaceIpcResponse> {
+    let req = SpaceIpcRequest::EnrollInfo {
+        ipc_version: IPC_VERSION_V1,
+    };
+    let deadline = std::time::Instant::now() + SPACED_AUTOSTART_TIMEOUT;
+    while std::time::Instant::now() < deadline {
+        if cancel.is_cancelled() {
+            return Err(Error::UserAborted);
+        }
+        if let Ok(resp) = send_local_space_ipc(space_name, &req).await {
+            return Ok(resp);
+        }
+        tokio::time::sleep(SPACED_AUTOSTART_POLL).await;
+    }
+    Err(Error::Io(io::Error::other(format!(
+        "kleya-spaced for '{space_name}' did not start within {}s",
+        SPACED_AUTOSTART_TIMEOUT.as_secs()
+    ))))
+}
+
+/// Mint a bounded `SpaceGrant` + `ML-KEM-768` encapsulated subkey bundle and deliver it
+/// over `kleyad`'s `CoreFrame::CapabilityControl` to a paired remote Node.
+#[allow(clippy::too_many_arguments)]
+pub async fn attach_remote_space(
+    cfg: &ParsedConfig,
+    space_name: &str,
+    binding: &HostBinding,
+    workspace: Option<&str>,
+    mountpoint: Option<&str>,
+    lease_mode: LeaseMode,
+    grant_ttl_hours: u64,
+    cancel: &CancellationToken,
+) -> Result<()> {
+    let space_cfg = load_space_config(space_name)?;
+    let ws_name = workspace.map(parse_ws_name).transpose()?;
+    let enroll_req = SpaceIpcRequest::EnrollInfo {
+        ipc_version: IPC_VERSION_V1,
+    };
+    let enroll_resp = send_remote_space_ipc(cfg, binding, space_name, &enroll_req, cancel).await?;
+    let attach_req = build_attach_grant_request(
+        &space_cfg,
+        enroll_resp,
+        mountpoint.map(str::to_owned),
+        ws_name,
+        Some(lease_mode),
+        grant_ttl_hours,
+    )?;
+    let reply = send_remote_space_ipc(cfg, binding, space_name, &attach_req, cancel).await?;
+    expect_space_ok(space_name, workspace, reply)
+}
+
+/// Unlock root `KeyEnvelope`, mint a signed `SpaceGrant`, wrap `SpaceDomainKeys` under the
+/// daemon's `ML-KEM-768` encapsulation key, and immediately zeroize root secrets.
+pub(crate) fn build_attach_grant_request(
+    space_cfg: &SpaceConfig,
+    enroll_resp: SpaceIpcResponse,
+    mountpoint: Option<String>,
+    workspace: Option<WorkspaceName>,
+    lease_mode: Option<LeaseMode>,
+    grant_ttl_hours: u64,
+) -> Result<SpaceIpcRequest> {
+    let SpaceIpcResponse::EnrollInfo {
+        endpoint_id,
+        member_public_key,
+        mlkem768_encaps_key_b64,
+    } = enroll_resp
+    else {
+        return Err(Error::Io(io::Error::other(
+            "expected EnrollInfo response from kleya-spaced",
+        )));
+    };
+    let decoded = unlock_key_envelope(space_cfg)?;
+    let now_unix = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_err(|_| Error::Io(io::Error::other("system clock unavailable")))?
+        .as_secs();
+    let ttl_secs = grant_ttl_hours.clamp(1, 24 * 30).saturating_mul(3600);
+    let expires_at = now_unix.saturating_add(ttl_secs);
+    let workspaces = workspace.iter().cloned().collect();
+    let grant = sign_space_grant(
+        &decoded.signer,
+        endpoint_id,
+        member_public_key,
+        GrantRole::Writer,
+        workspaces,
+        now_unix,
+        expires_at,
+    )
+    .map_err(map_space_err)?;
+
+    let domain_keys = SpaceDomainKeys::derive_from_master(&decoded.master_key);
+    let subkey_json = Zeroizing::new(
+        serde_json::to_vec(&domain_keys).map_err(|e| Error::Io(io::Error::other(e)))?,
+    );
+    let aad = format!("kleya-space-attach-v1\0{}", space_cfg.space_id);
+    let wrapped =
+        MlKem768KeyPair::encapsulate_for(&mlkem768_encaps_key_b64, aad.as_bytes(), &subkey_json)
+            .map_err(map_space_err)?;
+
+    // Root keys and raw domain subkeys drop and zeroize here before returning.
+    drop(subkey_json);
+    drop(domain_keys);
+    drop(decoded);
+
+    let req = SpaceIpcRequest::AttachGrant {
+        ipc_version: IPC_VERSION_V1,
+        config: Box::new(space_cfg.clone()),
+        grant: Box::new(grant),
+        mlkem768_ciphertext_b64: wrapped.mlkem768_ciphertext_b64,
+        sealed_subkeys_b64: wrapped.sealed_subkeys_b64,
+        mountpoint,
+        workspace,
+        lease_mode,
+    };
+    req.validate().map_err(map_space_err)?;
+    Ok(req)
+}
+
+/// Best-effort graceful unmount/lease release on a remote Node before `kleya terminate`.
+pub async fn release_remote_spaces_best_effort(cfg: &ParsedConfig, binding: &HostBinding) {
+    let Ok(dir) = spaces_config_dir() else {
+        return;
+    };
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    let cancel = CancellationToken::new();
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.extension().and_then(|e| e.to_str()) != Some("json") {
+            continue;
+        }
+        let Some(name) = path.file_stem().and_then(|s| s.to_str()) else {
+            continue;
+        };
+        let req = SpaceIpcRequest::Unmount {
+            ipc_version: IPC_VERSION_V1,
+            force: false,
+            offline: false,
+        };
+        let _ = tokio::time::timeout(
+            Duration::from_secs(5),
+            send_remote_space_ipc(cfg, binding, name, &req, &cancel),
+        )
+        .await;
+    }
+}
+
+async fn dispatch_space_request(
+    cfg: &ParsedConfig,
+    space_name: &str,
+    node: Option<&str>,
+    req: &SpaceIpcRequest,
+    cancel: &CancellationToken,
+) -> Result<SpaceIpcResponse> {
+    if let Some(handle) = node {
+        let store = BindingStore::open_default()?;
+        let binding = store
+            .resolve(handle)?
+            .ok_or_else(|| Error::InstanceNotFound {
+                name: handle.to_owned(),
+                region: "local-bindings".into(),
+            })?;
+        send_remote_space_ipc(cfg, &binding, space_name, req, cancel).await
+    } else {
+        send_local_space_ipc(space_name, req).await
+    }
+}
+
+pub(crate) async fn send_local_space_ipc(
+    space_name: &str,
+    req: &SpaceIpcRequest,
+) -> Result<SpaceIpcResponse> {
+    req.validate().map_err(map_space_err)?;
+    let paths = resolve_runtime_paths()?;
+    let cap = CapabilityName::new("spaces")?;
+    send_capability_ipc(&paths, &cap, space_name, req).await
+}
+
+async fn send_remote_space_ipc(
+    cfg: &ParsedConfig,
+    binding: &HostBinding,
+    space_name: &str,
+    req: &SpaceIpcRequest,
+    cancel: &CancellationToken,
+) -> Result<SpaceIpcResponse> {
+    req.validate().map_err(map_space_err)?;
+    let payload = serde_json::to_vec(req).map_err(|e| Error::Io(io::Error::other(e)))?;
+    let paths = resolve_runtime_paths()?;
+    let mut bus = KleyadBus::connect_or_start(cfg, &paths).await?;
+    let frame = CoreFrame::CapabilityControl {
+        capability: CapabilityName::new("spaces")?,
+        instance: space_name.to_owned(),
+        payload_b64: B64.encode(payload),
+    };
+    let reply = tokio::select! {
+        biased;
+        () = cancel.cancelled() => return Err(Error::UserAborted),
+        res = bus.remote_core(binding.clone(), frame) => res?,
+    };
+    match reply {
+        CoreFrame::CapabilityControlReply { payload_b64 } => {
+            let raw = B64.decode(payload_b64).map_err(|_| {
+                Error::Io(io::Error::other(
+                    "invalid base64 in CapabilityControlReply",
+                ))
+            })?;
+            let resp: SpaceIpcResponse = serde_json::from_slice(&raw)
+                .map_err(|e| Error::Io(io::Error::other(format!("invalid SpaceIpcResponse: {e}"))))?;
+            resp.validate().map_err(map_space_err)?;
+            Ok(resp)
+        }
+        CoreFrame::Error { code, reason } => Err(map_core_error(code, &reason)),
+        _ => Err(Error::Io(io::Error::other(
+            "unexpected CoreFrame reply to CapabilityControl",
+        ))),
+    }
+}
+
+async fn mounted_space_root(name: &str) -> Result<PathBuf> {
+    let space_name = parse_space_name(name)?;
+    let resp = send_local_space_ipc(
+        space_name.as_str(),
+        &SpaceIpcRequest::Status {
+            ipc_version: IPC_VERSION_V1,
+        },
+    )
+    .await?;
+    match resp {
+        SpaceIpcResponse::Status {
+            mounted: true,
+            mountpoint: Some(mp),
+            ..
+        } => Ok(PathBuf::from(mp)),
+        SpaceIpcResponse::Status { .. } => Err(Error::ConfigInvalid {
+            reason: format!("space '{space_name}' is not mounted; run: kleya space mount {space_name}"),
+        }),
+        SpaceIpcResponse::Error { code, reason } => {
+            Err(map_space_ipc_error(code, space_name.as_str(), None, reason))
+        }
+        _ => Err(Error::Io(io::Error::other("unexpected status reply"))),
+    }
+}
+
+async fn run_spaced_worker(
+    spaced: &Path,
+    args: &[&str],
+    cancel: &CancellationToken,
+) -> Result<i32> {
+    let mut child = Command::new(spaced)
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::inherit())
+        .stderr(Stdio::inherit())
+        .kill_on_drop(true)
+        .spawn()?;
+    let status = tokio::select! {
+        biased;
+        () = cancel.cancelled() => {
+            let _ = child.kill().await;
+            return Err(Error::UserAborted);
+        }
+        res = child.wait() => res?,
+    };
+    Ok(status.code().unwrap_or(1))
+}
+
+fn find_trusted_spaced(cfg: &ParsedConfig) -> Result<PathBuf> {
+    let bin_dir = resolve_bin_dir(cfg)?;
+    verify_trusted_bin_dir(&bin_dir)?;
+    let candidate = bin_dir.join("kleya-spaced");
+    if !candidate.exists() {
+        return Err(Error::ConfigInvalid {
+            reason: format!(
+                "kleya-spaced is not installed in {}; run: kleya cap enable spaces",
+                bin_dir.display()
+            ),
+        });
+    }
+    verify_trusted_executable(&bin_dir, &candidate)
+}
+
+fn spaces_config_dir() -> Result<PathBuf> {
+    let dir = if let Some(override_dir) =
+        std::env::var_os("KLEYA_SPACES_DIR").filter(|v| !v.is_empty())
+    {
+        PathBuf::from(override_dir)
+    } else {
+        let home = std::env::var_os("HOME")
+            .map(PathBuf::from)
+            .filter(|p| p.is_absolute())
+            .ok_or_else(|| Error::ConfigInvalid {
+                reason: "HOME must be set to an absolute path".into(),
+            })?;
+        home.join(".config/kleya/spaces")
+    };
+    ensure_private_dir(&dir)?;
+    Ok(dir)
+}
+
+fn default_mountpoint(name: &SpaceName) -> Result<PathBuf> {
+    let home = std::env::var_os("HOME")
+        .map(PathBuf::from)
+        .filter(|p| p.is_absolute())
+        .ok_or_else(|| Error::ConfigInvalid {
+            reason: "HOME must be set to an absolute path".into(),
+        })?;
+    Ok(home.join("space").join(name.as_str()))
+}
+
+/// Load a validated [`SpaceConfig`] from `~/.config/kleya/spaces/<name>.json`.
+pub fn load_space_config(name: &str) -> Result<SpaceConfig> {
+    let space_name = parse_space_name(name)?;
+    let path = spaces_config_dir()?.join(format!("{space_name}.json"));
+    if !path.exists() {
+        return Err(Error::ConfigInvalid {
+            reason: format!(
+                "space '{space_name}' is not configured; run: kleya space init {space_name} --bucket <BUCKET>"
+            ),
+        });
+    }
+    let bytes = fs::read(&path)?;
+    let cfg: SpaceConfig = serde_json::from_slice(&bytes).map_err(|e| Error::ConfigInvalid {
+        reason: format!("invalid space config '{}': {e}", path.display()),
+    })?;
+    cfg.validate().map_err(map_space_err)?;
+    Ok(cfg)
+}
+
+/// Persist a validated [`SpaceConfig`] atomically with `0600` permissions.
+pub fn save_space_config(cfg: &SpaceConfig) -> Result<()> {
+    cfg.validate().map_err(map_space_err)?;
+    let dir = spaces_config_dir()?;
+    let dest = dir.join(format!("{}.json", cfg.space_name));
+    let bytes = serde_json::to_vec_pretty(cfg).map_err(|e| Error::Io(io::Error::other(e)))?;
+    write_private_atomic(&dir, &dest, &bytes)
+}
+
+fn key_envelope_file_path(name: &SpaceName) -> Result<PathBuf> {
+    Ok(spaces_config_dir()?.join(format!("{name}.key")))
+}
+
+fn save_key_envelope(cfg: &SpaceConfig, env: &KeyEnvelope) -> Result<()> {
+    let bytes = Zeroizing::new(serde_json::to_vec(env).map_err(|e| Error::Io(io::Error::other(e)))?);
+    match cfg.key_store {
+        KeyStoreKind::File => {
+            let dir = spaces_config_dir()?;
+            let dest = key_envelope_file_path(&cfg.space_name)?;
+            write_private_atomic(&dir, &dest, &bytes)
+        }
+        #[cfg(target_os = "macos")]
+        KeyStoreKind::MacosKeychain => {
+            let service = format!("dev.kleya.space.{}", cfg.space_name);
+            let account = cfg.space_id.to_hex();
+            security_framework::passwords::set_generic_password(&service, &account, &bytes)
+                .map_err(|e| Error::Io(io::Error::other(format!("macOS keychain store failed: {e}"))))
+        }
+        #[cfg(not(target_os = "macos"))]
+        KeyStoreKind::MacosKeychain => Err(Error::ConfigInvalid {
+            reason: "macos-keychain key store is only supported on macOS".into(),
+        }),
+        KeyStoreKind::WindowsCredentialManager | KeyStoreKind::Op => Err(Error::ConfigInvalid {
+            reason: format!(
+                "key store '{:?}' requires importing the KeyEnvelope into that store manually or using --key-store file",
+                cfg.key_store
+            ),
+        }),
+    }
+}
+
+fn unlock_key_envelope(cfg: &SpaceConfig) -> Result<DecodedKeyEnvelope> {
+    let raw: Zeroizing<Vec<u8>> = match cfg.key_store {
+        KeyStoreKind::File => {
+            let path = key_envelope_file_path(&cfg.space_name)?;
+            Zeroizing::new(fs::read(&path)?)
+        }
+        #[cfg(target_os = "macos")]
+        KeyStoreKind::MacosKeychain => {
+            let service = format!("dev.kleya.space.{}", cfg.space_name);
+            let account = cfg.space_id.to_hex();
+            let data = security_framework::passwords::get_generic_password(&service, &account)
+                .map_err(|e| Error::Io(io::Error::other(format!("macOS keychain unlock failed: {e}"))))?;
+            Zeroizing::new(data)
+        }
+        #[cfg(not(target_os = "macos"))]
+        KeyStoreKind::MacosKeychain => {
+            return Err(Error::ConfigInvalid {
+                reason: "macos-keychain key store is only supported on macOS".into(),
+            });
+        }
+        KeyStoreKind::Op => {
+            let selector = cfg.key_selector.as_deref().ok_or_else(|| Error::ConfigInvalid {
+                reason: "op key_store requires key_selector".into(),
+            })?;
+            let out = std::process::Command::new("op")
+                .args(["read", selector])
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::null())
+                .output()?;
+            if !out.status.success() {
+                return Err(Error::ConfigInvalid {
+                    reason: "1Password unlock failed for Space KeyEnvelope".into(),
+                });
+            }
+            Zeroizing::new(out.stdout)
+        }
+        KeyStoreKind::WindowsCredentialManager => {
+            return Err(Error::ConfigInvalid {
+                reason: "windows-credential-manager unlock is only supported under WSL/Windows".into(),
+            });
+        }
+    };
+    let env: KeyEnvelope = serde_json::from_slice(&raw).map_err(|_| Error::ConfigInvalid {
+        reason: "corrupt KeyEnvelope in key store".into(),
+    })?;
+    HybridSigningKeyPair::from_key_envelope(&env).map_err(map_space_err)
+}
+
+fn parse_space_name(raw: &str) -> Result<SpaceName> {
+    SpaceName::new(raw).map_err(map_space_err)
+}
+
+fn parse_ws_name(raw: &str) -> Result<WorkspaceName> {
+    WorkspaceName::new(raw).map_err(map_space_err)
+}
+
+fn map_lease_mode(arg: LeaseModeArg) -> LeaseMode {
+    match arg {
+        LeaseModeArg::Strict => LeaseMode::Strict,
+        LeaseModeArg::Advisory => LeaseMode::Advisory,
+    }
+}
+
+fn map_key_store_arg(arg: KeyStoreArg) -> KeyStoreKind {
+    match arg {
+        KeyStoreArg::MacosKeychain => KeyStoreKind::MacosKeychain,
+        KeyStoreArg::WindowsCredentialManager => KeyStoreKind::WindowsCredentialManager,
+        KeyStoreArg::Op => KeyStoreKind::Op,
+        KeyStoreArg::File => KeyStoreKind::File,
+    }
+}
+
+fn map_space_err(err: space_core::SpaceError) -> Error {
+    match err {
+        space_core::SpaceError::LeaseFenced {
+            workspace,
+            held_epoch,
+            remote_epoch,
+        } => Error::LeaseFenced {
+            space: String::new(),
+            workspace,
+            reason: format!("epoch {held_epoch} superseded by {remote_epoch}"),
+        },
+        other => Error::ConfigInvalid {
+            reason: other.to_string(),
+        },
+    }
+}
+
+fn map_space_ipc_error(
+    code: SpaceIpcErrorCode,
+    space: &str,
+    workspace: Option<&str>,
+    reason: String,
+) -> Error {
+    match code {
+        SpaceIpcErrorCode::Fenced => Error::LeaseFenced {
+            space: space.to_owned(),
+            workspace: workspace.unwrap_or("unknown").to_owned(),
+            reason,
+        },
+        SpaceIpcErrorCode::Invalid | SpaceIpcErrorCode::Unauthorized => {
+            Error::ConfigInvalid { reason }
+        }
+        SpaceIpcErrorCode::NotFound => Error::InstanceNotFound {
+            name: reason,
+            region: format!("space:{space}"),
+        },
+        SpaceIpcErrorCode::Io => Error::Io(io::Error::other(reason)),
+    }
+}
+
+fn expect_space_ok(space: &str, workspace: Option<&str>, resp: SpaceIpcResponse) -> Result<()> {
+    match resp {
+        SpaceIpcResponse::Ok => Ok(()),
+        SpaceIpcResponse::Error { code, reason } => {
+            Err(map_space_ipc_error(code, space, workspace, reason))
+        }
+        _ => Err(Error::Io(io::Error::other(
+            "unexpected SpaceIpcResponse (expected ok)",
+        ))),
+    }
+}
+
+fn validate_rel_path(rel: &str) -> Result<()> {
+    if rel.is_empty()
+        || rel.contains('\0')
+        || Path::new(rel).is_absolute()
+        || rel.split('/').any(|p| p == ".." || p.is_empty())
+    {
+        return Err(Error::ConfigInvalid {
+            reason: format!("invalid relative artifact path '{rel}'"),
+        });
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::*;
+    use kleya_core::sources::SessionSources;
+    use space_core::IrohEndpointId as SpaceEndpointId;
+
+    #[test]
+    fn attach_grant_roundtrips_mlkem768_wrap_and_signature() -> Result<()> {
+        let tmp = tempfile::tempdir_in("/tmp")?;
+        let spaces_dir = tmp.path().join("spaces");
+        std::env::set_var("KLEYA_SPACES_DIR", &spaces_dir);
+
+        let root = HybridSigningKeyPair::generate().unwrap();
+        let master = [0x42u8; 32];
+        let env = root.to_key_envelope(&master, None);
+        let space_cfg = SpaceConfig {
+            space_name: SpaceName::new("demo").unwrap(),
+            space_id: root.space_id(),
+            bucket: "my-bucket".into(),
+            prefix: String::new(),
+            endpoint_url: None,
+            region: Some("eu-west-1".into()),
+            key_store: KeyStoreKind::File,
+            key_selector: None,
+            cache_max_gib: 20,
+            commit_signing: true,
+            credential_sources: SessionSources::new(),
+            author_template: None,
+        };
+        save_space_config(&space_cfg)?;
+        save_key_envelope(&space_cfg, &env)?;
+
+        // Simulate remote kleya-spaced EnrollInfo.
+        let member_kp = HybridSigningKeyPair::generate().unwrap();
+        let kem = MlKem768KeyPair::generate().unwrap();
+        let enroll_resp = SpaceIpcResponse::EnrollInfo {
+            endpoint_id: SpaceEndpointId::new("a".repeat(64)).unwrap(),
+            member_public_key: member_kp.public_key().clone(),
+            mlkem768_encaps_key_b64: kem.encapsulation_key_b64(),
+        };
+
+        let req = build_attach_grant_request(
+            &space_cfg,
+            enroll_resp,
+            Some("/home/dev/space/demo".into()),
+            Some(WorkspaceName::new("main").unwrap()),
+            Some(LeaseMode::Strict),
+            12,
+        )?;
+        let SpaceIpcRequest::AttachGrant {
+            grant,
+            mlkem768_ciphertext_b64,
+            sealed_subkeys_b64,
+            ..
+        } = req
+        else {
+            panic!("expected AttachGrant");
+        };
+        assert_eq!(grant.space_id, root.space_id());
+        let aad = format!("kleya-space-attach-v1\0{}", space_cfg.space_id);
+        let opened = kem
+            .decapsulate_bundle(&mlkem768_ciphertext_b64, &sealed_subkeys_b64, aad.as_bytes())
+            .unwrap();
+        let recovered: SpaceDomainKeys = serde_json::from_slice(&opened).unwrap();
+        let expected = SpaceDomainKeys::derive_from_master(&master);
+        assert_eq!(recovered.k_obj_root, expected.k_obj_root);
+        assert_eq!(recovered.k_wire_psk, expected.k_wire_psk);
+
+        std::env::remove_var("KLEYA_SPACES_DIR");
+        Ok(())
+    }
+
+    #[test]
+    fn fenced_ipc_error_maps_to_exit_code_75() {
+        let err = map_space_ipc_error(
+            SpaceIpcErrorCode::Fenced,
+            "demo",
+            Some("main"),
+            "superseded by epoch 7".into(),
+        );
+        assert_eq!(crate::exit_code::code_for(&err), 75);
+    }
+}

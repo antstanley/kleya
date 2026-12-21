@@ -4,4 +4,3 @@
 
 pub mod encode;
 pub mod render;
-pub mod service;

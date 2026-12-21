@@ -1,4 +1,4 @@
-//! kleya-cli: command-line entry point (binary + supporting library).
+//! `kleya-cli`: unified human and agent CLI library and entry point.
 
 #![allow(
     missing_docs,
@@ -7,14 +7,17 @@
     clippy::module_name_repetitions
 )]
 
-pub mod attachment;
+pub mod bindings;
+pub mod bus;
+pub mod cap;
 pub mod clap_args;
 pub mod config_loader;
 pub mod dispatch;
+pub mod envelope;
 pub mod exit_code;
-pub mod key_store_fs;
 pub mod logging;
-pub mod remote;
-mod session;
-pub mod ssh_probe;
+pub mod node;
+pub mod plugin;
+pub mod session;
+pub mod space;
 pub mod update;

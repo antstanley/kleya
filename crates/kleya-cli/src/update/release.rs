@@ -52,10 +52,17 @@ fn transport(e: &reqwest::Error) -> Error {
     failed(format!("the release server request {kind}"))
 }
 
-/// The archive `dist` builds for a target.
+/// The archive `dist` builds for `kleya` on a target.
 #[must_use]
 pub fn archive(target: &str) -> String {
-    format!("kleya-cli-{target}.tar.xz")
+    binary_archive("kleya", target)
+}
+
+/// The archive name published for a first-party binary (`kleya`, `kleyad`, `kleya-noded`, etc.).
+#[must_use]
+pub fn binary_archive(binary: &str, target: &str) -> String {
+    let pkg = if binary == "kleya" { "kleya-cli" } else { binary };
+    format!("{pkg}-{target}.tar.xz")
 }
 
 /// Refuse a target no release is built for, before anything is fetched.
@@ -310,35 +317,52 @@ impl Source {
         Ok(text.to_ascii_lowercase())
     }
 
-    /// The digest the release publishes for one of its assets.
-    async fn digest(&self, release: &Release, name: &str) -> Result<String> {
+    /// Fetch and return the full `blake3.sum` text for this release.
+    pub async fn fetch_sums(&self, release: &Release) -> Result<String> {
         let tag = &release.tag;
         let sums = release.sums()?;
         let what = format!("{SUMS} of release {tag}");
         let body = self
             .get(&sums.url, "application/octet-stream", &what, SUMS_MAX)
             .await?;
-        let text = String::from_utf8(body).map_err(|_| failed(format!("{what} is not text")))?;
-        listed(&text, name).ok_or_else(|| failed(format!("{what} lists no digest for {name}")))
+        String::from_utf8(body).map_err(|_| failed(format!("{what} is not text")))
     }
 
-    /// Download the archive for `target` into `dir` and verify it. Nothing
-    /// is returned, and nothing of it should be used, unless it verified.
+    /// The digest the release publishes for one of its assets.
+    async fn digest(&self, release: &Release, name: &str) -> Result<String> {
+        let tag = &release.tag;
+        let text = self.fetch_sums(release).await?;
+        listed(&text, name)
+            .ok_or_else(|| failed(format!("{SUMS} of release {tag} lists no digest for {name}")))
+    }
+
+    /// Download the archive for `kleya` on `target` into `dir` and verify it.
     pub async fn download(&self, release: &Release, target: &str, dir: &Path) -> Result<PathBuf> {
+        self.download_named(release, &archive(target), target, dir)
+            .await
+    }
+
+    /// Download a named release archive for `target` into `dir` and verify its `blake3.sum` digest.
+    pub async fn download_named(
+        &self,
+        release: &Release,
+        name: &str,
+        target: &str,
+        dir: &Path,
+    ) -> Result<PathBuf> {
         supported(target)?;
-        let name = archive(target);
         let tag = &release.tag;
         let asset = release
-            .asset(&name)
+            .asset(name)
             .ok_or_else(|| failed(format!("release {tag} has no artifact {name}")))?;
         if asset.size == 0 || asset.size > ARTIFACT_MAX {
             return Err(failed(format!(
                 "{name} of release {tag} has an unusable size"
             )));
         }
-        let expected = self.digest(release, &name).await?;
+        let expected = self.digest(release, name).await?;
         let what = format!("{name} of release {tag}");
-        let path = dir.join(&name);
+        let path = dir.join(name);
         let fetched = self.fetch(asset, &what, &expected, &path).await;
         if fetched.is_err() {
             let _ = std::fs::remove_file(&path);

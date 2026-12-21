@@ -30,13 +30,4 @@ tokio-util  = { workspace = true }
 path = "../kleya-bootstrap-assets"
 
 [dev-dependencies]
-insta = { workspace = true, features = ["yaml"] }
 tokio = { workspace = true, features = ["macros", "rt", "test-util"] }
-
-[features]
-default = []
-test-support = []
-
-[[test]]
-name = "commands_with_fakes"
-required-features = ["test-support"]

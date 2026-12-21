@@ -1,0 +1,486 @@
+//! Local `kleyad.sock`, `kleyad-streams.sock`, and `caps/<cap>/<instance>.sock` IPC client.
+//!
+//! `kleya` links zero `iroh` crates and delegates all mesh transport to `kleyad`.
+
+use kleya_core::{
+    AlpnName, Blake3Digest, CapabilityName, Error, IpcVersion, IrohEndpointId, ParsedConfig, Result,
+};
+use kleya_ipc::{
+    capability_socket_path, claim_stream, connect_verified, read_frame, resolve_runtime_dir,
+    verify_trusted_bin_dir, verify_trusted_executable, write_frame, BusClientKind, BusErrorCode,
+    BusHello, BusRequest, BusResponse, CapabilityDescriptor, CoreFrame, HostBinding,
+    StreamClaimToken, StreamDirection, KLEYAD_SOCKET_NAME, KLEYAD_STREAMS_SOCKET_NAME,
+};
+use rustix::process::{kill_process, Pid, Signal};
+use serde::{de::DeserializeOwned, Serialize};
+use std::{
+    path::{Path, PathBuf},
+    process::Stdio,
+    time::{Duration, Instant},
+};
+use tokio::net::UnixStream;
+use tokio::process::Command;
+
+/// Build revision compiled into this `kleya` executable.
+pub const LOCAL_REVISION: &str = env!("KLEYA_REVISION");
+
+/// Maximum time to wait for an auto-started local `kleyad` to accept connections.
+const AUTOSTART_TIMEOUT: Duration = Duration::from_secs(5);
+const AUTOSTART_POLL: Duration = Duration::from_millis(50);
+const STOP_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Resolved runtime directory and socket paths for `kleyad`.
+#[derive(Debug, Clone)]
+pub struct RuntimePaths {
+    pub runtime_dir: PathBuf,
+    pub kleyad_sock: PathBuf,
+    pub streams_sock: PathBuf,
+}
+
+/// Host identity reported by `kleyad` in response to `BusRequest::HostInfo`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LocalHostInfo {
+    pub endpoint_id: IrohEndpointId,
+    pub pqc_digest: Blake3Digest,
+    pub fingerprint: Blake3Digest,
+    pub revision: String,
+}
+
+/// Session handle returned by `BusRequest::DialPeer`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OpenedSession {
+    pub session_id: String,
+    pub peer: IrohEndpointId,
+    pub channel_binding: Blake3Digest,
+    pub verified_peer_pqc: Option<Blake3Digest>,
+}
+
+/// Outcome of asking a running local `kleyad` to stop.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DaemonHalt {
+    Stopped,
+    Absent,
+    Busy,
+}
+
+/// Resolve the trusted binary directory for `kleyad`, capability daemons, and plugins.
+pub fn resolve_bin_dir(cfg: &ParsedConfig) -> Result<PathBuf> {
+    if let Some(dir) = &cfg.bin_dir {
+        return Ok(dir.clone());
+    }
+    if let Ok(exe) = std::env::current_exe() {
+        if let Ok(canon) = exe.canonicalize() {
+            if let Some(parent) = canon.parent() {
+                if parent.is_dir() {
+                    return Ok(parent.to_path_buf());
+                }
+            }
+        }
+    }
+    let home = std::env::var_os("HOME")
+        .map(PathBuf::from)
+        .filter(|p| p.is_absolute())
+        .ok_or_else(|| Error::ConfigInvalid {
+            reason: "cannot determine capabilities.bin_dir (HOME is unset)".into(),
+        })?;
+    Ok(home.join(".local/bin"))
+}
+
+/// Resolve `kleyad.sock` and `kleyad-streams.sock` using `KLEYA_RUNTIME_DIR` if set,
+/// otherwise `kleya_ipc::resolve_runtime_dir` (including automatic `SUN_LEN` fallback).
+pub fn resolve_runtime_paths() -> Result<RuntimePaths> {
+    let env_override = std::env::var_os("KLEYA_RUNTIME_DIR")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from);
+    let runtime_dir = resolve_runtime_dir(env_override.as_deref(), false)?;
+    let kleyad_sock = runtime_dir.join(KLEYAD_SOCKET_NAME);
+    let streams_sock = runtime_dir.join(KLEYAD_STREAMS_SOCKET_NAME);
+    Ok(RuntimePaths {
+        runtime_dir,
+        kleyad_sock,
+        streams_sock,
+    })
+}
+
+/// Connected client speaking `BusHello` / `BusRequest` / `BusResponse` over `kleyad.sock`.
+pub struct KleyadBus {
+    stream: UnixStream,
+    paths: RuntimePaths,
+}
+
+impl KleyadBus {
+    /// Connect to an already-running `kleyad` without auto-starting it.
+    pub async fn connect_existing(paths: &RuntimePaths) -> Result<Option<Self>> {
+        if !paths.kleyad_sock.exists() {
+            return Ok(None);
+        }
+        let Ok(mut stream) = connect_verified(&paths.kleyad_sock).await else {
+            return Ok(None);
+        };
+        let hello = BusHello {
+            ipc_version: IpcVersion::V1,
+            client_kind: BusClientKind::Cli,
+            revision: LOCAL_REVISION.to_owned(),
+        };
+        write_frame(&mut stream, &hello).await?;
+        let reply: BusResponse = read_frame(&mut stream).await?;
+        match reply {
+            BusResponse::Ok => Ok(Some(Self {
+                stream,
+                paths: paths.clone(),
+            })),
+            BusResponse::Error { code, reason } => Err(map_bus_error(code, &reason)),
+            _ => Err(Error::Io(std::io::Error::other(
+                "unexpected handshake response from kleyad",
+            ))),
+        }
+    }
+
+    /// Connect to `kleyad`, auto-starting a trusted `kleyad` binary from `bin_dir` if absent.
+    pub async fn connect_or_start(cfg: &ParsedConfig, paths: &RuntimePaths) -> Result<Self> {
+        if let Some(bus) = Self::connect_existing(paths).await? {
+            return Ok(bus);
+        }
+        let bin_dir = resolve_bin_dir(cfg)?;
+        let kleyad = find_trusted_kleyad(&bin_dir)?;
+        spawn_detached_kleyad(&kleyad, &paths.runtime_dir, &bin_dir)?;
+
+        let deadline = Instant::now() + AUTOSTART_TIMEOUT;
+        while Instant::now() < deadline {
+            if let Some(bus) = Self::connect_existing(paths).await? {
+                return Ok(bus);
+            }
+            tokio::time::sleep(AUTOSTART_POLL).await;
+        }
+        Err(Error::Io(std::io::Error::other(format!(
+            "local kleyad did not become ready at {} within {}s",
+            paths.kleyad_sock.display(),
+            AUTOSTART_TIMEOUT.as_secs()
+        ))))
+    }
+
+    /// Borrow the peer's Unix process ID (`SO_PEERCRED` / `LOCAL_PEERCRED`).
+    pub fn peer_pid(&self) -> Result<Option<i32>> {
+        Ok(self.stream.peer_cred()?.pid())
+    }
+
+    /// Borrow the runtime paths used by this bus client.
+    #[must_use]
+    pub fn paths(&self) -> &RuntimePaths {
+        &self.paths
+    }
+
+    /// Send one `BusRequest` and return the matching `BusResponse`.
+    pub async fn request(&mut self, req: &BusRequest) -> Result<BusResponse> {
+        req.validate()?;
+        write_frame(&mut self.stream, req).await?;
+        let resp: BusResponse = read_frame(&mut self.stream).await?;
+        if let BusResponse::Error { code, reason } = resp {
+            return Err(map_bus_error(code, &reason));
+        }
+        Ok(resp)
+    }
+
+    /// Query local `kleyad` identity and revision.
+    pub async fn host_info(&mut self) -> Result<LocalHostInfo> {
+        match self.request(&BusRequest::HostInfo).await? {
+            BusResponse::HostInfo {
+                endpoint_id,
+                pqc_digest,
+                fingerprint,
+                revision,
+            } => Ok(LocalHostInfo {
+                endpoint_id,
+                pqc_digest,
+                fingerprint,
+                revision,
+            }),
+            _ => Err(Error::Io(std::io::Error::other(
+                "unexpected reply to HostInfo",
+            ))),
+        }
+    }
+
+    /// Query capabilities currently registered with `kleyad`.
+    pub async fn list_capabilities(&mut self) -> Result<Vec<CapabilityDescriptor>> {
+        match self.request(&BusRequest::ListCapabilities).await? {
+            BusResponse::Capabilities { capabilities } => Ok(capabilities),
+            _ => Err(Error::Io(std::io::Error::other(
+                "unexpected reply to ListCapabilities",
+            ))),
+        }
+    }
+
+    /// Open a peer session over a capability ALPN.
+    pub async fn dial_peer(
+        &mut self,
+        peer: IrohEndpointId,
+        alpn: AlpnName,
+        route_key: Option<Blake3Digest>,
+        relay_url: Option<String>,
+        direct_addrs: Vec<String>,
+    ) -> Result<OpenedSession> {
+        match self
+            .request(&BusRequest::DialPeer {
+                peer,
+                alpn,
+                route_key,
+                relay_url,
+                direct_addrs,
+            })
+            .await?
+        {
+            BusResponse::SessionOpened {
+                session_id,
+                peer,
+                channel_binding,
+                verified_peer_pqc,
+            } => Ok(OpenedSession {
+                session_id,
+                peer,
+                channel_binding,
+                verified_peer_pqc,
+            }),
+            _ => Err(Error::Io(std::io::Error::other(
+                "unexpected reply to DialPeer",
+            ))),
+        }
+    }
+
+    /// Open a bridged QUIC stream on an active session and claim it on `kleyad-streams.sock`.
+    pub async fn open_and_claim_stream(
+        &mut self,
+        session_id: &str,
+        direction: StreamDirection,
+        role: Option<u8>,
+    ) -> Result<(u64, StreamClaimToken, UnixStream)> {
+        let resp = self
+            .request(&BusRequest::OpenStream {
+                session_id: session_id.to_owned(),
+                direction,
+                role,
+            })
+            .await?;
+        let BusResponse::StreamReady {
+            stream_id,
+            claim_token,
+            ..
+        } = resp
+        else {
+            return Err(Error::Io(std::io::Error::other(
+                "unexpected reply to OpenStream",
+            )));
+        };
+        let stream = claim_stream(&self.paths.streams_sock, &claim_token).await?;
+        Ok((stream_id, claim_token, stream))
+    }
+
+    /// Close an active peer session cleanly.
+    pub async fn close_session(&mut self, session_id: &str) -> Result<()> {
+        let _ = self
+            .request(&BusRequest::CloseSession {
+                session_id: session_id.to_owned(),
+            })
+            .await?;
+        Ok(())
+    }
+
+    /// Send a `kleya/core/1` control frame to a remote `kleyad` via local `kleyad`.
+    pub async fn remote_core(
+        &mut self,
+        binding: HostBinding,
+        frame: CoreFrame,
+    ) -> Result<CoreFrame> {
+        match self
+            .request(&BusRequest::RemoteCoreRequest { binding, frame })
+            .await?
+        {
+            BusResponse::RemoteCoreReply { frame } => Ok(frame),
+            _ => Err(Error::Io(std::io::Error::other(
+                "unexpected reply to RemoteCoreRequest",
+            ))),
+        }
+    }
+}
+
+/// Send a single framed JSON request to a local capability control socket
+/// (`<runtime_dir>/caps/<capability>/<instance>.sock`) and decode its framed response.
+pub async fn send_capability_ipc<Req: Serialize, Resp: DeserializeOwned>(
+    paths: &RuntimePaths,
+    capability: &CapabilityName,
+    instance: &str,
+    req: &Req,
+) -> Result<Resp> {
+    let sock_path = capability_socket_path(&paths.runtime_dir, capability, instance)?;
+    send_unix_ipc(&sock_path, req).await
+}
+
+/// Send a single framed JSON request to an explicit owner-only `0600` Unix socket.
+pub async fn send_unix_ipc<Req: Serialize, Resp: DeserializeOwned>(
+    sock_path: &Path,
+    req: &Req,
+) -> Result<Resp> {
+    let mut stream = connect_verified(sock_path).await?;
+    write_frame(&mut stream, req).await?;
+    read_frame(&mut stream).await
+}
+
+/// Stop the running local `kleyad` daemon cleanly.
+///
+/// When `only_if_idle` is `true` (used by `kleya update`), refuses to stop `kleyad` if any
+/// capability daemons are currently registered and returns [`DaemonHalt::Busy`].
+pub async fn stop_local_kleyad(paths: &RuntimePaths, only_if_idle: bool) -> Result<DaemonHalt> {
+    let Some(mut bus) = KleyadBus::connect_existing(paths).await? else {
+        return Ok(DaemonHalt::Absent);
+    };
+    if only_if_idle && !bus.list_capabilities().await?.is_empty() {
+        return Ok(DaemonHalt::Busy);
+    }
+    let Some(raw_pid) = bus.peer_pid()? else {
+        return Err(Error::Io(std::io::Error::other(
+            "cannot determine local kleyad PID from socket peer credentials",
+        )));
+    };
+    let pid = Pid::from_raw(raw_pid).ok_or_else(|| {
+        Error::Io(std::io::Error::other(
+            "invalid peer PID reported by local kleyad",
+        ))
+    })?;
+    drop(bus);
+
+    kill_process(pid, Signal::TERM)
+        .map_err(|e| Error::Io(std::io::Error::other(format!("SIGTERM kleyad failed: {e}"))))?;
+
+    let deadline = Instant::now() + STOP_TIMEOUT;
+    while Instant::now() < deadline {
+        if KleyadBus::connect_existing(paths).await?.is_none() {
+            return Ok(DaemonHalt::Stopped);
+        }
+        tokio::time::sleep(AUTOSTART_POLL).await;
+    }
+    Ok(DaemonHalt::Busy)
+}
+
+/// Locate and trust-verify `kleyad` inside `bin_dir`.
+pub fn find_trusted_kleyad(bin_dir: &Path) -> Result<PathBuf> {
+    verify_trusted_bin_dir(bin_dir)?;
+    let candidate = bin_dir.join("kleyad");
+    if !candidate.exists() {
+        return Err(Error::ConfigInvalid {
+            reason: format!(
+                "kleyad binary not found in {}; install kleyad alongside kleya or run: kleya update",
+                bin_dir.display()
+            ),
+        });
+    }
+    verify_trusted_executable(bin_dir, &candidate)
+}
+
+fn spawn_detached_kleyad(kleyad: &Path, run_dir: &Path, bin_dir: &Path) -> Result<()> {
+    let mut cmd = Command::new(kleyad);
+    cmd.arg("serve")
+        .arg("--run-dir")
+        .arg(run_dir)
+        .arg("--bin-dir")
+        .arg(bin_dir)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .process_group(0);
+    let _child = cmd.spawn().map_err(|e| {
+        Error::Io(std::io::Error::other(format!(
+            "failed to auto-start {}: {e}",
+            kleyad.display()
+        )))
+    })?;
+    Ok(())
+}
+
+fn map_bus_error(code: BusErrorCode, reason: &str) -> Error {
+    match code {
+        BusErrorCode::Invalid => Error::ConfigInvalid {
+            reason: reason.to_owned(),
+        },
+        BusErrorCode::NotFound => Error::ConfigInvalid {
+            reason: format!("not found on kleyad bus: {reason}"),
+        },
+        BusErrorCode::Unauthorized => Error::ConfigInvalid {
+            reason: format!("unauthorized on kleyad bus: {reason}"),
+        },
+        BusErrorCode::Busy | BusErrorCode::Stale | BusErrorCode::Io => {
+            Error::Io(std::io::Error::other(format!("kleyad bus error: {reason}")))
+        }
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::*;
+    use kleya_ipc::PrivateUnixListener;
+
+    #[tokio::test]
+    async fn bus_client_connects_and_queries_mock_kleyad() -> Result<()> {
+        let tmp = tempfile::tempdir_in("/tmp")?;
+        let run_dir = tmp.path().join("run");
+        let sock = run_dir.join(KLEYAD_SOCKET_NAME);
+        let streams_sock = run_dir.join(KLEYAD_STREAMS_SOCKET_NAME);
+        let listener = PrivateUnixListener::bind(sock.clone())?;
+        let paths = RuntimePaths {
+            runtime_dir: run_dir,
+            kleyad_sock: sock,
+            streams_sock,
+        };
+
+        let ep = IrohEndpointId::new("a".repeat(64))?;
+        let pqc = Blake3Digest::new("b".repeat(64))?;
+        let fp = Blake3Digest::new("c".repeat(64))?;
+        let ep_srv = ep.clone();
+        let pqc_srv = pqc.clone();
+        let fp_srv = fp.clone();
+
+        let server = tokio::spawn(async move {
+            let mut s = listener.accept().await?;
+            let hello: BusHello = read_frame(&mut s).await?;
+            assert_eq!(hello.ipc_version, IpcVersion::V1);
+            assert_eq!(hello.client_kind, BusClientKind::Cli);
+            write_frame(&mut s, &BusResponse::Ok).await?;
+
+            let req: BusRequest = read_frame(&mut s).await?;
+            assert_eq!(req, BusRequest::HostInfo);
+            write_frame(
+                &mut s,
+                &BusResponse::HostInfo {
+                    endpoint_id: ep_srv,
+                    pqc_digest: pqc_srv,
+                    fingerprint: fp_srv,
+                    revision: "rev123".into(),
+                },
+            )
+            .await?;
+
+            let req2: BusRequest = read_frame(&mut s).await?;
+            assert_eq!(req2, BusRequest::ListCapabilities);
+            write_frame(
+                &mut s,
+                &BusResponse::Capabilities {
+                    capabilities: vec![],
+                },
+            )
+            .await?;
+            Ok::<_, Error>(())
+        });
+
+        let mut client = KleyadBus::connect_existing(&paths)
+            .await?
+            .expect("connected");
+        let info = client.host_info().await?;
+        assert_eq!(info.endpoint_id, ep);
+        assert_eq!(info.pqc_digest, pqc);
+        assert_eq!(info.fingerprint, fp);
+        assert_eq!(info.revision, "rev123");
+        assert!(client.list_capabilities().await?.is_empty());
+        server.await.unwrap()?;
+        Ok(())
+    }
+}

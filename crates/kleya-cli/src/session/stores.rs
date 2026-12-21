@@ -1,7 +1,7 @@
 //! Exact lookups of dedicated items. Store metadata is not a trust anchor.
-use super::{allowed, invalid, io, parse, tool, Error, Grant, Result, STANDARD};
+use super::{allowed, invalid, io, parse, tool, Error, Grant, Result};
 use aws_lc_rs::signature::{UnparsedPublicKey, ED25519, ML_DSA_65};
-use base64::Engine as _;
+use base64::{engine::general_purpose::STANDARD, Engine as _};
 use kleya_core::sources::{vault_host, Provider as P};
 use std::{
     io::Read,

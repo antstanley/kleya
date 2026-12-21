@@ -193,7 +193,7 @@ pub fn validate(sources: &SessionSources) -> Result<()> {
         Ok(())
     } else {
         Err(Error::ConfigInvalid {
-            reason: "check ssh.credential_sources preset, provider, selector and identity".into(),
+            reason: "check credentials preset, provider, selector and identity".into(),
         })
     }
 }

@@ -7,13 +7,15 @@ use kleya_core::sources::{Provider as P, SessionSource};
 use serde::Deserialize;
 use std::{
     collections::BTreeMap,
-    path::Path,
+    path::{Path, PathBuf},
     time::{Duration, UNIX_EPOCH},
 };
 use time::{format_description::well_known::Rfc3339, OffsetDateTime};
 
 type Fields = BTreeMap<String, String>;
+
 pub(super) struct Git(Vec<(String, String)>);
+
 impl Git {
     pub(super) fn approve(self, ask: &mut impl FnMut(&str) -> bool) -> Result<Fields> {
         let mut fields = Fields::new();
@@ -30,6 +32,7 @@ impl Git {
         }
         Ok(fields)
     }
+
     fn read() -> Result<Self> {
         let mut fields = vec![];
         for (key, suffix) in [("user.name", "NAME"), ("user.email", "EMAIL")] {
@@ -54,21 +57,23 @@ impl Git {
 }
 
 enum Backend<'a> {
-    External(&'a Path),
+    External(PathBuf),
     Builtin(P, &'a str, Option<&'a str>),
 }
+
 pub(super) struct Choice<'a> {
-    pub(super) preset: &'static str,
+    pub(super) preset: &'a str,
     backend: Backend<'a>,
 }
 
 fn denied() -> Error {
     invalid("authorization unavailable")
 }
+
 impl<'a> Choice<'a> {
     pub(super) fn resolve(
-        preset: &'static str,
-        external: Option<&'a Path>,
+        preset: &'a str,
+        external: Option<PathBuf>,
         binding: Option<&'a SessionSource>,
     ) -> Result<Self> {
         let backend = match (external, binding, preset) {
@@ -83,18 +88,24 @@ impl<'a> Choice<'a> {
             (_, _, "github") => Backend::Builtin(P::Gh, "github.com", None),
             _ => {
                 return Err(invalid(&format!(
-                    "configure ssh.credential_sources.{preset} or KLEYA_SESSION_PROVIDER"
+                    "configure credentials.{preset}, install kleya-auth-{preset}, or set KLEYA_SESSION_PROVIDER"
                 )))
             }
         };
         Ok(Self { preset, backend })
     }
+
+    pub(super) fn is_external(&self) -> bool {
+        matches!(self.backend, Backend::External(_))
+    }
+
     pub(super) fn name(&self) -> &'static str {
         match self.backend {
             Backend::External(_) => "external",
             Backend::Builtin(provider, ..) => provider.name(),
         }
     }
+
     pub(super) fn diagnostic(&self, e: Error) -> Error {
         let context = format!("{} via {}", self.preset, self.name());
         match e {
@@ -107,9 +118,10 @@ impl<'a> Choice<'a> {
             )),
         }
     }
+
     pub(super) fn describe(&self) -> Result<(Identity, Git)> {
         let empty = Git(vec![]);
-        let (identity, git) = match self.backend {
+        let (identity, git) = match &self.backend {
             Backend::External(path) => return Ok((source(path, "describe", self.preset)?, empty)),
             Backend::Builtin(P::SshAgent, _, expected) => {
                 let key = fingerprint()?;
@@ -118,7 +130,7 @@ impl<'a> Choice<'a> {
                 }
                 (key, Git::read()?)
             }
-            Backend::Builtin(_, _, Some(identity)) => (identity.to_owned(), empty),
+            Backend::Builtin(_, _, Some(identity)) => ((*identity).to_owned(), empty),
             Backend::Builtin(P::Gh, "github.com", None) => (unique_login()?, empty),
             Backend::Builtin(_, _, None) => return Err(denied()),
         };
@@ -133,7 +145,7 @@ impl<'a> Choice<'a> {
 
     pub(super) fn issue(&self, identity: &str, git: Fields) -> Result<Grant> {
         let Backend::Builtin(provider, selector, _) = self.backend else {
-            let Backend::External(path) = self.backend else {
+            let Backend::External(ref path) = self.backend else {
                 return Err(denied());
             };
             return source(path, "issue", self.preset);
@@ -161,7 +173,7 @@ impl<'a> Choice<'a> {
             let expiry = UNIX_EPOCH
                 .checked_add(Duration::from_secs(grant.expires))
                 .ok_or_else(denied)?;
-            tool::run(kleya_aws::session::verify(
+            tool::run(kleya_auth_aws::verify(
                 &grant.values["AWS_ACCESS_KEY_ID"],
                 &grant.values["AWS_SECRET_ACCESS_KEY"],
                 &grant.values["AWS_SESSION_TOKEN"],
@@ -182,10 +194,12 @@ struct Process {
     session_token: String,
     expiration: String,
 }
+
 fn expiry(s: &str) -> Result<u64> {
     let time = OffsetDateTime::parse(s, &Rfc3339).map_err(|_| denied())?;
     u64::try_from(time.unix_timestamp()).map_err(|_| denied())
 }
+
 fn aws(provider: P, selector: &str, identity: &str) -> Result<Grant> {
     let (id, secret, token, expires) = if provider == P::Credsd {
         let raw = tool::capture(
@@ -212,7 +226,7 @@ fn aws(provider: P, selector: &str, identity: &str) -> Result<Grant> {
             expiry(&p.expiration)?,
         )
     } else {
-        let c = tool::run(kleya_aws::session::sso(selector))?;
+        let c = tool::run(kleya_auth_aws::sso(selector))?;
         (
             c.access_key_id().into(),
             c.secret_access_key().into(),
@@ -235,8 +249,6 @@ fn aws(provider: P, selector: &str, identity: &str) -> Result<Grant> {
     })
 }
 
-// Discovery reads the public account index only. Do not invoke auth status,
-// which checks credentials and can silently refresh them.
 fn unique_login() -> Result<String> {
     #[derive(Deserialize)]
     struct Index {

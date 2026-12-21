@@ -15,12 +15,29 @@ use tokio::process::Command;
 /// The executable inside the archive `dist` builds for `target`.
 #[must_use]
 pub fn member(target: &str) -> String {
-    format!("kleya-cli-{target}/kleya")
+    binary_member("kleya", target)
 }
 
-/// Unpack the executable from `archive` into `dir` and return its path.
+/// The executable member path inside a first-party binary archive.
+#[must_use]
+pub fn binary_member(binary: &str, target: &str) -> String {
+    let pkg = if binary == "kleya" { "kleya-cli" } else { binary };
+    format!("{pkg}-{target}/{binary}")
+}
+
+/// Unpack the `kleya` executable from `archive` into `dir` and return its path.
 pub async fn extract(archive: &Path, target: &str, dir: &Path) -> Result<PathBuf> {
-    let member = member(target);
+    extract_binary(archive, "kleya", target, dir).await
+}
+
+/// Unpack a named executable from `archive` into `dir` and return its path.
+pub async fn extract_binary(
+    archive: &Path,
+    binary: &str,
+    target: &str,
+    dir: &Path,
+) -> Result<PathBuf> {
+    let member = binary_member(binary, target);
     let run = Command::new("tar")
         .arg("-xJf")
         .arg(archive)
@@ -32,7 +49,7 @@ pub async fn extract(archive: &Path, target: &str, dir: &Path) -> Result<PathBuf
         .stderr(Stdio::piped())
         .kill_on_drop(true)
         .output();
-    let out = tokio::time::timeout(Duration::from_secs(120), run)
+    let out = tokio::time::timeout(Duration::from_mins(2), run)
         .await
         .map_err(|_| failed("unpacking the release archive timed out"))?
         .map_err(|e| failed(format!("cannot run tar to unpack the release archive: {e}")))?;
@@ -45,7 +62,9 @@ pub async fn extract(archive: &Path, target: &str, dir: &Path) -> Result<PathBuf
     }
     let path = dir.join(member);
     if !path.symlink_metadata()?.is_file() {
-        return Err(failed("the release archive holds no kleya executable"));
+        return Err(failed(format!(
+            "the release archive holds no {binary} executable"
+        )));
     }
     Ok(path)
 }

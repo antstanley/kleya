@@ -19,7 +19,8 @@ fn check(cmd: &clap::Command, path: &mut Vec<String>) {
         .unwrap();
     assert!(
         out.status.success() && out.stderr.is_empty() && !out.stdout.is_empty(),
-        "{path:?}"
+        "{path:?} stderr={}",
+        String::from_utf8_lossy(&out.stderr)
     );
     let help = String::from_utf8(out.stdout).unwrap();
     assert!(help.contains("KLEYA_CONFIG") && !help.contains("/private/config-from-env.toml"));
@@ -39,13 +40,13 @@ fn complete_tree_before_setup() {
             .collect::<Vec<_>>(),
         [
             "daemon",
-            "service",
-            "remote",
-            "template",
+            "cap",
             "launch",
             "list",
             "connect",
             "terminate",
+            "node",
+            "space",
             "config",
             "completions",
             "update"
@@ -64,13 +65,9 @@ fn check_width(cmd: &mut clap::Command, width: usize) {
     let page = cmd.render_long_help().to_string();
     assert!(
         page.lines().all(|line| line.chars().count() <= width),
-        "{} exceeds {width}",
+        "{} exceeds {width}:\n{page}",
         cmd.get_name()
     );
-    if cmd.get_name() == "launch" {
-        let words = page.split_whitespace().collect::<Vec<_>>().join(" ");
-        assert!(words.contains("on-demand leaves the template market unchanged"));
-    }
     for child in cmd.get_subcommands_mut().filter(|c| c.get_name() != "help") {
         check_width(child, width);
     }

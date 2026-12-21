@@ -1,30 +1,26 @@
-//! Explicit, independently authorized session grants. No provisioning credentials.
+//! Explicit, independently authorized operator session grants.
+//!
+//! Never consults cloud provisioning credential chains. Issued `SessionPacket` payloads are
+//! returned in `Zeroizing` memory for delivery to `kleya-spaced` (never via legacy SSH `SendEnv`).
+
 mod providers;
 mod stores;
 mod tool;
-use base64::{engine::general_purpose::STANDARD, Engine as _};
-use kleya_core::{commands::connect::ConnectPlan, credentials::Delivery, Error, Result};
+
+use kleya_core::{sources::SessionSources, Error, Result};
 use providers::Choice;
 use serde::{Deserialize, Serialize};
 use std::{
     collections::BTreeMap,
-    io::{IsTerminal as _, Write as _},
+    io::IsTerminal as _,
     path::{Path, PathBuf},
-    process::{Command, Stdio},
+    process::Command,
     time::{SystemTime, UNIX_EPOCH},
 };
+use zeroize::Zeroizing;
 
-const CAPABILITY: &str = "if test -x /usr/local/bin/kleya-session; then \
-    /usr/local/bin/kleya-session capability; else echo unsupported; fi";
-// Revocation must work even if sshd no longer accepts the delivery environment.
-// A missing helper is benign only on boxes without managed state.
-const REVOKE: &str = r#"if test -x /usr/local/bin/kleya-session; then
-    /usr/local/bin/kleya-session clean
-elif test -e "$HOME/.kleya-session" || test -L "$HOME/.kleya-session"; then
-    exit 74
-fi"#;
-const CLEAN: &str = "/usr/local/bin/kleya-session clean";
-const INSTALL: &str = "/usr/local/bin/kleya-session install";
+/// Maximum serialized `SessionPacket` size (`48 KiB`, matching `space-core::SESSION_PACKET_BYTES_MAX`).
+pub const SESSION_PACKET_MAX: usize = 48 * 1024;
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -43,14 +39,12 @@ struct Grant {
     values: BTreeMap<String, String>,
 }
 
-#[derive(Serialize)]
-struct Packet {
-    generation: String,
-    expires: u64,
-    git: bool,
-    #[serde(skip)]
-    fingerprint: Option<String>,
-    values: BTreeMap<String, String>,
+/// Authorized memory-only session credential packet ready for sealing into `SealedCredentials`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SessionPacket {
+    pub generation: u64,
+    pub expires: u64,
+    pub values: BTreeMap<String, String>,
 }
 
 fn invalid(reason: &str) -> Error {
@@ -58,6 +52,7 @@ fn invalid(reason: &str) -> Error {
         reason: reason.into(),
     }
 }
+
 fn io(reason: &str) -> Error {
     Error::Io(std::io::Error::other(reason.to_owned()))
 }
@@ -154,46 +149,44 @@ fn verify_agent(identity: &str) -> Result<()> {
     Ok(())
 }
 
-pub(crate) fn preflight(ssh: &kleya_core::config::SshCfg) -> Result<()> {
-    let provider = std::env::var_os("KLEYA_SESSION_PROVIDER").map(PathBuf::from);
-    for preset in ssh.credentials.names() {
-        Choice::resolve(
-            preset,
-            provider.as_deref(),
-            ssh.credential_sources.get(preset),
-        )?;
-    }
-    Ok(())
-}
-
-pub(crate) struct Prepared {
-    pub(crate) data: String,
-    fingerprint: Option<String>,
-    expires: u64,
-}
-
-impl Prepared {
-    // Sync can take long enough for a grant to expire or the agent to change.
-    pub(crate) fn check(&self) -> Result<()> {
-        if let Some(identity) = &self.fingerprint {
-            verify_agent(identity)?;
-        }
-        if self.expires <= now()?.as_secs() {
-            return Err(invalid("session authorization expired"));
-        }
-        Ok(())
-    }
-}
-
-fn authorize(
-    plan: &ConnectPlan,
-    provider: Option<&Path>,
+/// Interactive two-phase (`describe`, consent prompt on stderr, `issue`) authorization
+/// for a requested list of session presets (`aws`, `github`, `agent`, `gcp`, `azure`, `cloudflare`, `git`).
+///
+/// Resolves providers in order:
+/// 1. Explicit `KLEYA_SESSION_PROVIDER` override (absolute path)
+/// 2. Trusted `kleya-auth-<preset>` plugin in `bin_dir` (if installed)
+/// 3. Configured `SessionSources` binding (`[credentials]` or `SpaceConfig.credential_sources`)
+/// 4. Built-in default (`git` -> `ssh-agent`, `github` -> `gh`)
+pub fn authorize_presets(
+    presets: &[&str],
+    sources: &SessionSources,
+    bin_dir: Option<&Path>,
+    target: &str,
     ask: &mut impl FnMut(&str) -> bool,
-    cleanup: impl FnOnce() -> Result<()>,
-) -> Result<Packet> {
-    let mut identities = vec![];
-    for preset in plan.credentials.names() {
-        let choice = Choice::resolve(preset, provider, plan.credential_sources.get(preset))?;
+) -> Result<(SessionPacket, Zeroizing<Vec<u8>>)> {
+    if presets.is_empty() {
+        return Err(invalid("at least one credential preset is required"));
+    }
+    let env_provider = std::env::var_os("KLEYA_SESSION_PROVIDER").map(PathBuf::from);
+    authorize_with_provider(presets, sources, bin_dir, env_provider.as_deref(), target, ask)
+}
+
+pub(crate) fn authorize_with_provider(
+    presets: &[&str],
+    sources: &SessionSources,
+    bin_dir: Option<&Path>,
+    external_override: Option<&Path>,
+    target: &str,
+    ask: &mut impl FnMut(&str) -> bool,
+) -> Result<(SessionPacket, Zeroizing<Vec<u8>>)> {
+    let mut resolved = Vec::new();
+    for &preset in presets {
+        let auth_plugin = match (external_override, bin_dir) {
+            (Some(ext), _) => Some(ext.to_path_buf()),
+            (None, Some(dir)) => crate::plugin::discover_auth_plugin(dir, preset)?,
+            (None, None) => None,
+        };
+        let choice = Choice::resolve(preset, auth_plugin, sources.get(preset))?;
         let (public, git) = choice.describe().map_err(|e| choice.diagnostic(e))?;
         if !public.verified || !verify_identity(preset, &public.identity) {
             return Err(choice.diagnostic(invalid("unverified session identity")));
@@ -204,31 +197,27 @@ fn authorize(
             preset
         };
         if !ask(&format!(
-            "Authorize {label} {} via {} for {}",
+            "Authorize {label} {} via {} for {target}",
             public.identity,
-            choice.name(),
-            plan.target
+            choice.name()
         )) {
             return Err(Error::UserAborted);
         }
         let consent_time = now()?.as_secs();
         let approved = git.approve(ask)?;
-        identities.push((choice, public.identity, approved, consent_time));
+        resolved.push((choice, public.identity, approved, consent_time));
     }
-    // Consent is complete. Remove disabled grants even if issuance later fails.
-    cleanup()?;
-    let mut packet = Packet {
-        generation: format!("{}-{}", std::process::id(), now()?.as_nanos()),
+
+    let now_secs = now()?.as_secs();
+    let mut packet = SessionPacket {
+        generation: now_secs,
         expires: u64::MAX,
-        git: plan.credentials.git,
-        fingerprint: None,
         values: BTreeMap::new(),
     };
-    for (choice, identity, approved, consent_time) in identities {
+    for (choice, identity, approved, consent_time) in resolved {
         let preset = choice.preset;
         if preset == "git" {
             verify_agent(&identity).map_err(|e| choice.diagnostic(e))?;
-            packet.fingerprint = Some(identity.clone());
         }
         let grant = choice
             .issue(&identity, approved)
@@ -242,7 +231,7 @@ fn authorize(
                 "session authorization invalid, expired or identity changed",
             )));
         }
-        if preset == "git" && provider.is_none() {
+        if preset == "git" && !choice.is_external() {
             packet.expires = packet.expires.min(consent_time + 900);
         }
         packet.expires = packet.expires.min(grant.expires);
@@ -251,182 +240,34 @@ fn authorize(
     if packet.expires <= now()?.as_secs() {
         return Err(invalid("session expired during authorization"));
     }
-    Ok(packet)
+    let bytes = Zeroizing::new(
+        serde_json::to_vec(&packet).map_err(|_| io("cannot encode session packet"))?,
+    );
+    if bytes.len() > SESSION_PACKET_MAX {
+        return Err(invalid("session packet exceeds 48 KiB limit"));
+    }
+    Ok((packet, bytes))
 }
 
-pub(crate) struct Session<'a> {
-    plan: &'a ConnectPlan,
-    ssh: &'a Path,
-    provider: Option<PathBuf>,
-}
-
-impl<'a> Session<'a> {
-    pub(crate) fn new(plan: &'a ConnectPlan) -> Self {
-        Self {
-            plan,
-            ssh: Path::new("ssh"),
-            provider: std::env::var_os("KLEYA_SESSION_PROVIDER").map(PathBuf::from),
-        }
-    }
-
-    fn remote(&self, action: &str, input: Option<&[u8]>) -> Result<Vec<u8>> {
-        let err = || io("session setup failed, cleanup may be incomplete");
-        let mut child = Command::new(self.ssh)
-            .args([
-                "-F",
-                "/dev/null",
-                "-T",
-                "-o",
-                "BatchMode=yes",
-                "-o",
-                "IdentitiesOnly=yes",
-                "-o",
-                "StrictHostKeyChecking=accept-new",
-                "-o",
-                "ConnectTimeout=10",
-                "-o",
-                "ForwardAgent=no",
-                "-o",
-                "SendEnv=KLEYA_SESSION",
-                "-i",
-            ])
-            .arg(&self.plan.key_path)
-            .arg("--")
-            .arg(&self.plan.target)
-            .arg(action)
-            .env("KLEYA_SESSION", "probe")
-            .stdin(if input.is_some() {
-                Stdio::piped()
-            } else {
-                Stdio::null()
-            })
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .spawn()
-            .map_err(|_| err())?;
-        let sent = if let Some(bytes) = input {
-            child.stdin.take().ok_or_else(err)?.write_all(bytes).is_ok()
-        } else {
-            true
-        };
-        let out = child.wait_with_output().map_err(|_| err())?;
-        if action == CAPABILITY && out.status.code() == Some(2) {
-            return Ok(b"unsupported\n".to_vec());
-        }
-        if !sent || !out.status.success() {
-            return Err(err());
-        }
-        Ok(out.stdout)
-    }
-
-    pub(crate) fn cleanup(&self) -> Result<()> {
-        self.remote(CLEAN, None).map(|_| ())
-    }
-
-    pub(crate) fn prepare(&self, ask: &mut impl FnMut(&str) -> bool) -> Result<Option<Prepared>> {
-        let plan = self.plan;
-        let active = !plan.credentials.names().is_empty();
-        let file = plan.credentials.delivery == Delivery::EnvFile;
-        if active
-            && (!ask(&format!(
-                "Grant session access to {} ({})",
-                plan.target, plan.instance_id
-            )) || (file
-                && !ask(&format!(
-                    "Persist grants on {} ({}) until replaced or removed",
-                    plan.target, plan.instance_id
-                ))))
-        {
-            return Err(Error::UserAborted);
-        }
-        if !active {
-            self.remote(REVOKE, None)?;
-            return Ok(None);
-        }
-        if self.remote(CAPABILITY, None)? != b"kleya-session-v1 env-only env-file\n" {
-            return Err(invalid(
-                "missing kleya-session-v1 capability for session delivery",
-            ));
-        }
-        let packet = authorize(plan, self.provider.as_deref(), ask, || self.cleanup())?;
-        let bytes = serde_json::to_vec(&packet).map_err(|_| io("cannot encode session"))?;
-        if bytes.len() > 48 * 1024 {
-            return Err(invalid("session too large"));
-        }
-        let data = if file {
-            if let Err(e) = self.remote(INSTALL, Some(&bytes)) {
-                self.cleanup()?;
-                return Err(e);
-            }
-            let generation =
-                serde_json::to_vec(&packet.generation).map_err(|_| io("cannot encode session"))?;
-            STANDARD.encode(generation)
-        } else {
-            STANDARD.encode(bytes)
-        };
-        Ok(Some(Prepared {
-            data,
-            fingerprint: packet.fingerprint,
-            expires: packet.expires,
-        }))
-    }
-}
-
-pub(crate) fn consent(prompt: &str) -> bool {
+/// Interactive terminal consent callback writing prompts to stderr only.
+pub fn consent(prompt: &str) -> bool {
     std::io::stdin().is_terminal()
         && std::io::stderr().is_terminal()
         && crate::dispatch::confirm(prompt).unwrap_or(false)
 }
 
 #[cfg(test)]
+#[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
-    use kleya_core::{
-        commands::connect::SshCommand, credentials::SshCredentialsCfg, model::instance::InstanceId,
-    };
     use std::{fs, os::unix::fs::PermissionsExt as _};
 
-    pub(super) fn script(path: &Path, body: &str) {
-        fs::write(
-            path,
-            format!("#!/bin/sh\ncd \"${{0%/*}}\" || exit 1\n{body}\n"),
-        )
-        .unwrap();
+    fn write_script(path: &Path, body: &str) {
+        fs::write(path, format!("#!/bin/sh\n{body}\n")).unwrap();
         fs::set_permissions(path, fs::Permissions::from_mode(0o700)).unwrap();
     }
 
-    pub(super) fn plan() -> ConnectPlan {
-        ConnectPlan {
-            command: SshCommand {
-                program: "ssh".into(),
-                args: vec![],
-            },
-            paths: vec![],
-            credential_sources: std::collections::BTreeMap::new(),
-            credentials: SshCredentialsCfg {
-                github: true,
-                ..Default::default()
-            },
-            target: "alice@box".into(),
-            instance_id: InstanceId::new("i-deadbeef").unwrap(),
-            endpoint: "box".into(),
-            key_path: "test-key".into(),
-        }
-    }
-
-    const SSH: &str = r#"
-export HOME="$PWD"
-echo "$@" >> argv
-case "$*" in
- *capability*) python3 -I helper.py capability ;;
- *clean*) python3 -I helper.py clean ;;
- *install) python3 -I helper.py install || exit 74; test ! -e fail ;;
- *) exit 1 ;;
-esac"#;
-
-    const PROVIDER: &str = r#"
-echo "$@" >> calls
-echo 'synthetic-secret' >&2
+    const MOCK_AUTH: &str = r#"
 if [ "$1" = describe ]; then
   echo '{"identity":"alice","verified":true}'
 else
@@ -434,167 +275,62 @@ else
 fi"#;
 
     #[test]
-    fn refusal_and_unsupported_have_no_secret_access() {
-        let root = tempfile::tempdir().unwrap();
-        let ssh = root.path().join("ssh");
-        let provider = root.path().join("provider");
-        script(&provider, PROVIDER);
-        let mut p = plan();
-        p.credentials.delivery = Delivery::EnvFile;
-        let session = Session {
-            plan: &p,
-            ssh: &ssh,
-            provider: Some(provider),
-        };
-        let mut answers = [true, false].into_iter();
-        assert!(matches!(
-            session.prepare(&mut |_| answers.next().unwrap()),
-            Err(Error::UserAborted)
-        ));
-        script(&ssh, "echo unsupported");
-        assert!(matches!(
-            session.prepare(&mut |_| true),
-            Err(Error::ConfigInvalid { .. })
-        ));
-        assert!(!root.path().join("calls").exists());
-    }
+    fn authorize_with_trusted_kleya_auth_plugin_in_bin_dir() {
+        let tmp = tempfile::tempdir_in("/tmp").unwrap();
+        let bin_dir = tmp.path().join("bin");
+        fs::create_dir(&bin_dir).unwrap();
+        fs::set_permissions(&bin_dir, fs::Permissions::from_mode(0o700)).unwrap();
+        write_script(&bin_dir.join("kleya-auth-github"), MOCK_AUTH);
 
-    #[test]
-    fn transient_persistent_replacement_and_opt_out() {
-        let tmp = tempfile::tempdir().unwrap();
-        let dir = tmp.path();
-        fs::write(
-            dir.join("helper.py"),
-            include_str!("../../kleya-bootstrap-assets/assets/session.py"),
-        )
-        .unwrap();
-        let ssh = dir.join("ssh");
-        let provider = dir.join("provider");
-        let file = dir.join(".kleya-session/environment.json");
-        script(&ssh, SSH);
-        script(&provider, PROVIDER);
-        let prepare = |p: &ConnectPlan| {
-            Session {
-                plan: p,
-                ssh: &ssh,
-                provider: Some(provider.clone()),
-            }
-            .prepare(&mut |prompt| {
+        let (packet, bytes) = authorize_with_provider(
+            &["github"],
+            &SessionSources::new(),
+            Some(&bin_dir),
+            None,
+            "space:demo",
+            &mut |prompt| {
+                assert!(prompt.contains("alice"));
                 assert!(!prompt.contains("synthetic-secret"));
                 true
-            })
-        };
-        let mut p = plan();
-        let transient = prepare(&p).unwrap().unwrap();
-        assert!(!file.exists());
-        p.credentials.delivery = Delivery::EnvFile;
-        let saved = prepare(&p).unwrap().unwrap();
-        assert_eq!(
-            fs::metadata(&file).unwrap().permissions().mode() & 0o777,
-            0o600
-        );
-        assert!(fs::read_to_string(&file)
-            .unwrap()
-            .contains("synthetic-secret"));
-        let open = |data: &str, mode: &str| {
-            Command::new("python3")
-                .current_dir(dir)
-                .env("HOME", dir)
-                .env("KLEYA_SESSION", data)
-                .env("SHELL", dir.join("shell"))
-                .args(["-I", "helper.py", "open", mode])
-                .output()
-                .unwrap()
-        };
-        script(&dir.join("shell"), "test \"$GH_TOKEN\" = synthetic-secret");
-        assert!(open(&transient.data, "env-only").status.success());
-        assert!(open(&saved.data, "env-file").status.success());
-        fs::set_permissions(&file, fs::Permissions::from_mode(0o644)).unwrap();
-        assert!(!open(&saved.data, "env-file").status.success());
-        assert!(matches!(prepare(&p), Err(Error::Io(_))));
-        fs::set_permissions(&file, fs::Permissions::from_mode(0o600)).unwrap();
-        prepare(&p).unwrap();
-        assert!(!open(&saved.data, "env-file").status.success());
-        fs::write(dir.join("fail"), "").unwrap();
-        assert!(matches!(prepare(&p), Err(Error::Io(_))));
-        assert!(!file.exists());
-        fs::remove_file(dir.join("fail")).unwrap();
-        prepare(&p).unwrap();
-        script(&provider, &PROVIDER.replace("GH_TOKEN", "OTHER"));
-        assert!(matches!(prepare(&p), Err(Error::ConfigInvalid { .. })));
-        assert!(!file.exists());
-        script(&provider, PROVIDER);
-        prepare(&p).unwrap();
-        script(
-            &ssh,
-            &SSH.replace("python3 -I helper.py capability", "exit 2"),
-        );
-        p.credentials.github = false;
-        assert!(prepare(&p).unwrap().is_none());
-        assert!(!file.exists());
-        assert!(!fs::read_to_string(dir.join("argv"))
-            .unwrap()
-            .contains("synthetic-secret"));
-    }
-
-    #[tokio::test]
-    async fn failed_sync_cleans_persisted_grants_before_returning() {
-        let root = tempfile::tempdir().unwrap();
-        let dir = root.path();
-        fs::write(
-            dir.join("helper.py"),
-            include_str!("../../kleya-bootstrap-assets/assets/session.py"),
+            },
         )
         .unwrap();
-        let ssh = dir.join("ssh");
-        let provider = dir.join("provider");
-        script(&ssh, SSH);
-        script(&provider, PROVIDER);
-        let mut p = plan();
-        p.credentials.delivery = Delivery::EnvFile;
-        p.command.program = dir.join("never-exec").display().to_string();
-        p.paths.push(
-            kleya_core::forward::PathForward::parse(&format!("{}/absent:~/work", dir.display()))
-                .unwrap(),
-        );
-        let session = Session {
-            plan: &p,
-            ssh: &ssh,
-            provider: Some(provider),
-        };
-        let err = crate::attachment::attach_with(&p, &session, &mut |_| true)
-            .await
-            .unwrap_err();
-        assert!(err.to_string().contains("source directory unavailable"));
-        assert!(!dir.join(".kleya-session/environment.json").exists());
-        let argv = fs::read_to_string(dir.join("argv")).unwrap();
-        assert!(argv.contains("install"));
-        assert!(argv.trim_end().ends_with("clean"));
-        assert!(!argv.contains("synthetic-secret"));
+        assert_eq!(packet.values.get("GH_TOKEN").map(String::as_str), Some("synthetic-secret"));
+        assert!(bytes.len() <= SESSION_PACKET_MAX);
     }
 
     #[test]
-    fn reject_changed_expired_and_excess_grants() {
-        let tmp = tempfile::tempdir().unwrap();
-        let provider = tmp.path().join("provider");
-        let p = plan();
+    fn reject_declined_consent_and_expired_or_tampered_grants() {
+        let tmp = tempfile::tempdir_in("/tmp").unwrap();
+        let provider = tmp.path().join("kleya-auth-github");
+        write_script(&provider, MOCK_AUTH);
+        let aborted = authorize_with_provider(
+            &["github"],
+            &SessionSources::new(),
+            None,
+            Some(&provider),
+            "space:demo",
+            &mut |_| false,
+        );
+        assert!(matches!(aborted, Err(Error::UserAborted)));
+
         for bad in [
-            PROVIDER.replace(
-                "alice\",\"verified\":true,\"expires",
-                "bob\",\"verified\":true,\"expires",
-            ),
-            PROVIDER.replace("4102444800", "1"),
-            PROVIDER.replace("GH_TOKEN", "OTHER"),
-            PROVIDER.replace("true", "false"),
+            MOCK_AUTH.replace("alice\",\"verified\":true,\"expires", "bob\",\"verified\":true,\"expires"),
+            MOCK_AUTH.replace("4102444800", "1"),
+            MOCK_AUTH.replace("GH_TOKEN", "UNEXPECTED"),
+            MOCK_AUTH.replace("true", "false"),
         ] {
-            script(&provider, &bad);
-            let Err(err) = authorize(&p, Some(&provider), &mut |_| true, || Ok(())) else {
-                unreachable!()
-            };
+            write_script(&provider, &bad);
+            let err = authorize_with_provider(
+                &["github"],
+                &SessionSources::new(),
+                None,
+                Some(&provider),
+                "space:demo",
+                &mut |_| true,
+            )
+            .unwrap_err();
             assert!(!err.to_string().contains("synthetic-secret"));
         }
     }
 }
-
-#[cfg(test)]
-mod fixtures;

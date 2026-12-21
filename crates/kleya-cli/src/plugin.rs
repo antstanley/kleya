@@ -1,0 +1,582 @@
+//! Trusted `bin_dir` plugin discovery and `node-provider/v1` stdio JSON-RPC client.
+
+use crate::bus::resolve_bin_dir;
+use kleya_core::{
+    model::instance::InstanceId, remote::FRAME_MAX, Error, ParsedConfig, PluginName, Result,
+};
+use kleya_ipc::{verify_trusted_bin_dir, verify_trusted_executable};
+use node_core::{
+    decode_rpc_line, encode_rpc_line, NodeLaunchSpec, NodeProviderInfo, NodeProviderRequest,
+    NodeProviderResponse, ProviderErrorCode, ProviderNode, ProviderNodeId, NODE_PROVIDER_PROTOCOL,
+};
+use std::{
+    fs,
+    path::{Path, PathBuf},
+    process::Stdio,
+    time::Duration,
+};
+use tokio::{
+    io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
+    process::{Child, ChildStdin, ChildStdout, Command},
+};
+use tokio_util::sync::CancellationToken;
+
+const CANCEL_SHUTDOWN_GRACE: Duration = Duration::from_secs(2);
+
+/// Discover all trusted `kleya-node-<provider>` compute provider plugins in `bin_dir`.
+pub fn discover_node_providers(bin_dir: &Path) -> Result<Vec<(PluginName, PathBuf)>> {
+    if !bin_dir.exists() {
+        return Ok(Vec::new());
+    }
+    verify_trusted_bin_dir(bin_dir)?;
+    let mut found = Vec::new();
+    for entry in fs::read_dir(bin_dir)? {
+        let entry = entry?;
+        let file_name = entry.file_name();
+        let Some(name_str) = file_name.to_str() else {
+            continue;
+        };
+        let Some(slug) = name_str.strip_prefix("kleya-node-") else {
+            continue;
+        };
+        let Ok(plugin) = PluginName::new(slug) else {
+            continue;
+        };
+        let path = entry.path();
+        if let Ok(verified) = verify_trusted_executable(bin_dir, &path) {
+            found.push((plugin, verified));
+        }
+    }
+    found.sort_by(|a, b| a.0.cmp(&b.0));
+    Ok(found)
+}
+
+/// Resolve and trust-verify `kleya-node-<provider>` inside `capabilities.bin_dir`.
+pub fn resolve_node_provider_binary(cfg: &ParsedConfig, provider: &PluginName) -> Result<PathBuf> {
+    let bin_dir = resolve_bin_dir(cfg)?;
+    verify_trusted_bin_dir(&bin_dir)?;
+    let path = bin_dir.join(format!("kleya-node-{provider}"));
+    if !path.exists() {
+        return Err(Error::ConfigInvalid {
+            reason: format!(
+                "compute provider plugin 'kleya-node-{provider}' is not installed in {}; \
+                 run: kleya node provider enable {provider}",
+                bin_dir.display()
+            ),
+        });
+    }
+    verify_trusted_executable(&bin_dir, &path)
+}
+
+/// Discover and trust-verify an optional `kleya-auth-<name>` session auth plugin in `bin_dir`.
+pub fn discover_auth_plugin(bin_dir: &Path, name: &str) -> Result<Option<PathBuf>> {
+    if !bin_dir.exists() {
+        return Ok(None);
+    }
+    let slug = PluginName::new(name)?;
+    verify_trusted_bin_dir(bin_dir)?;
+    let path = bin_dir.join(format!("kleya-auth-{slug}"));
+    if !path.exists() {
+        return Ok(None);
+    }
+    verify_trusted_executable(bin_dir, &path).map(Some)
+}
+
+/// Resolve the active compute provider name from `--provider` / `KLEYA_PROVIDER` or config.
+pub fn resolve_active_provider(
+    cli_provider: Option<&str>,
+    cfg: &ParsedConfig,
+) -> Result<PluginName> {
+    if let Some(raw) = cli_provider {
+        return PluginName::new(raw);
+    }
+    cfg.default_provider
+        .clone()
+        .ok_or_else(|| Error::ConfigInvalid {
+            reason: "no compute provider selected; pass --provider <name> or set default_provider \
+                     in ~/.config/kleya/config.toml (e.g. default_provider = \"aws\")"
+                .into(),
+        })
+}
+
+/// Build the provider configuration JSON object forwarded to `kleya-node-<provider>`,
+/// applying optional `--region` / `--profile` CLI overrides when provided.
+#[must_use]
+pub fn build_provider_config(
+    cfg: &ParsedConfig,
+    provider: &PluginName,
+    region_override: Option<&str>,
+    profile_override: Option<&str>,
+) -> serde_json::Value {
+    let mut obj = cfg
+        .providers
+        .get(provider)
+        .cloned()
+        .unwrap_or_default();
+    if let Some(region) = region_override {
+        obj.insert("region".into(), serde_json::Value::String(region.into()));
+    }
+    if let Some(profile) = profile_override {
+        obj.insert("profile".into(), serde_json::Value::String(profile.into()));
+    }
+    serde_json::Value::Object(obj)
+}
+
+/// Long-lived per-invocation stdio JSON-RPC client for one `kleya-node-<provider>` plugin.
+pub struct NodeProviderClient {
+    provider: PluginName,
+    child: Child,
+    stdin: Option<ChildStdin>,
+    stdout: BufReader<ChildStdout>,
+    next_id: u64,
+}
+
+impl NodeProviderClient {
+    /// Spawn a verified `kleya-node-<provider>` executable for this command invocation.
+    pub fn spawn(provider: PluginName, binary: &Path) -> Result<Self> {
+        let mut cmd = Command::new(binary);
+        cmd.stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::inherit())
+            .kill_on_drop(true);
+        let mut child = cmd.spawn().map_err(|e| {
+            Error::Io(std::io::Error::other(format!(
+                "failed to spawn compute provider plugin {}: {e}",
+                binary.display()
+            )))
+        })?;
+        let stdin = child.stdin.take().ok_or_else(|| {
+            Error::Io(std::io::Error::other("provider plugin stdin unavailable"))
+        })?;
+        let stdout = child.stdout.take().ok_or_else(|| {
+            Error::Io(std::io::Error::other("provider plugin stdout unavailable"))
+        })?;
+        Ok(Self {
+            provider,
+            child,
+            stdin: Some(stdin),
+            stdout: BufReader::new(stdout),
+            next_id: 1,
+        })
+    }
+
+    fn alloc_id(&mut self) -> u64 {
+        let id = self.next_id;
+        self.next_id = self.next_id.saturating_add(1);
+        assert!(id >= 1);
+        id
+    }
+
+    /// Send one `node-provider/v1` request and await the correlated response,
+    /// sending `Cancel` before EOF teardown if `cancel` fires mid-call.
+    pub async fn call(
+        &mut self,
+        req: &NodeProviderRequest,
+        cancel: &CancellationToken,
+    ) -> Result<NodeProviderResponse> {
+        req.validate()?;
+        let line = encode_rpc_line(req)?;
+        let expected_id = req.id();
+        let stdin = self.stdin.as_mut().ok_or_else(|| {
+            Error::Io(std::io::Error::other("provider plugin stdin already closed"))
+        })?;
+        stdin.write_all(line.as_bytes()).await?;
+        stdin.write_all(b"\n").await?;
+        stdin.flush().await?;
+
+        let read_fut = read_bounded_line(&mut self.stdout);
+        tokio::pin!(read_fut);
+        let raw_line = tokio::select! {
+            biased;
+            () = cancel.cancelled() => {
+                self.send_cancel_and_teardown().await;
+                return Err(Error::UserAborted);
+            }
+            res = &mut read_fut => res?,
+        };
+        let resp: NodeProviderResponse = decode_rpc_line(&raw_line)?;
+        resp.validate()?;
+        if resp.id() != expected_id && resp.id() != 0 {
+            return Err(Error::Io(std::io::Error::other(format!(
+                "provider '{}' returned mismatched RPC id {} (expected {expected_id})",
+                self.provider,
+                resp.id()
+            ))));
+        }
+        if let NodeProviderResponse::Error { code, message, .. } = resp {
+            return Err(map_provider_error(self.provider.as_str(), code, message));
+        }
+        Ok(resp)
+    }
+
+    /// Send `Cancel`, close stdin, and wait briefly for graceful plugin exit.
+    async fn send_cancel_and_teardown(&mut self) {
+        let cancel_id = self.alloc_id();
+        let cancel_req = NodeProviderRequest::Cancel {
+            id: cancel_id,
+            protocol: NODE_PROVIDER_PROTOCOL.into(),
+        };
+        if let (Some(stdin), Ok(line)) = (self.stdin.as_mut(), encode_rpc_line(&cancel_req)) {
+            let _ = stdin.write_all(line.as_bytes()).await;
+            let _ = stdin.write_all(b"\n").await;
+            let _ = stdin.flush().await;
+        }
+        self.stdin = None;
+        let _ = tokio::time::timeout(CANCEL_SHUTDOWN_GRACE, self.child.wait()).await;
+        let _ = self.child.kill().await;
+    }
+
+    /// Close stdin cleanly and await plugin exit.
+    pub async fn shutdown(mut self) -> Result<()> {
+        self.stdin = None;
+        let _ = tokio::time::timeout(CANCEL_SHUTDOWN_GRACE, self.child.wait()).await;
+        let _ = self.child.kill().await;
+        Ok(())
+    }
+
+    pub async fn describe_provider(
+        &mut self,
+        cancel: &CancellationToken,
+    ) -> Result<NodeProviderInfo> {
+        let id = self.alloc_id();
+        let req = NodeProviderRequest::DescribeProvider {
+            id,
+            protocol: NODE_PROVIDER_PROTOCOL.into(),
+        };
+        match self.call(&req, cancel).await? {
+            NodeProviderResponse::ProviderInfo { info, .. } => Ok(info),
+            _ => Err(Error::Io(std::io::Error::other(
+                "unexpected provider response to describe-provider",
+            ))),
+        }
+    }
+
+    pub async fn enrollment_preflight(
+        &mut self,
+        provider_config: serde_json::Value,
+        cancel: &CancellationToken,
+    ) -> Result<(String, String)> {
+        let id = self.alloc_id();
+        let req = NodeProviderRequest::EnrollmentPreflight {
+            id,
+            protocol: NODE_PROVIDER_PROTOCOL.into(),
+            provider_config,
+        };
+        match self.call(&req, cancel).await? {
+            NodeProviderResponse::Preflight {
+                scope,
+                delivery_key,
+                ..
+            } => Ok((scope, delivery_key)),
+            _ => Err(Error::Io(std::io::Error::other(
+                "unexpected provider response to enrollment-preflight",
+            ))),
+        }
+    }
+
+    pub async fn launch(
+        &mut self,
+        spec: NodeLaunchSpec,
+        cancel: &CancellationToken,
+    ) -> Result<(Option<String>, Option<ProviderNode>)> {
+        let id = self.alloc_id();
+        let req = NodeProviderRequest::Launch {
+            id,
+            protocol: NODE_PROVIDER_PROTOCOL.into(),
+            spec,
+        };
+        match self.call(&req, cancel).await? {
+            NodeProviderResponse::Launched {
+                dry_run_summary,
+                node,
+                ..
+            } => Ok((dry_run_summary, node)),
+            _ => Err(Error::Io(std::io::Error::other(
+                "unexpected provider response to launch",
+            ))),
+        }
+    }
+
+    pub async fn wait_running(
+        &mut self,
+        node_id: ProviderNodeId,
+        timeout_seconds: u32,
+        provider_config: serde_json::Value,
+        cancel: &CancellationToken,
+    ) -> Result<ProviderNode> {
+        let id = self.alloc_id();
+        let req = NodeProviderRequest::WaitRunning {
+            id,
+            protocol: NODE_PROVIDER_PROTOCOL.into(),
+            node_id: node_id.clone(),
+            timeout_seconds,
+            provider_config,
+        };
+        match self.call(&req, cancel).await {
+            Ok(NodeProviderResponse::Node { node, .. }) => Ok(node),
+            Ok(_) => Err(Error::Io(std::io::Error::other(
+                "unexpected provider response to wait-running",
+            ))),
+            Err(Error::UserAborted) => Err(InstanceId::new(node_id.as_str()).map_or(
+                Error::UserAborted,
+                |instance| Error::Cancelled { instance },
+            )),
+            Err(e) => Err(e),
+        }
+    }
+
+    pub async fn list(
+        &mut self,
+        name: Option<String>,
+        provider_config: serde_json::Value,
+        cancel: &CancellationToken,
+    ) -> Result<Vec<ProviderNode>> {
+        let id = self.alloc_id();
+        let req = NodeProviderRequest::List {
+            id,
+            protocol: NODE_PROVIDER_PROTOCOL.into(),
+            name,
+            provider_config,
+        };
+        match self.call(&req, cancel).await? {
+            NodeProviderResponse::Nodes { nodes, .. } => Ok(nodes),
+            _ => Err(Error::Io(std::io::Error::other(
+                "unexpected provider response to list",
+            ))),
+        }
+    }
+
+    pub async fn describe(
+        &mut self,
+        node_id: ProviderNodeId,
+        provider_config: serde_json::Value,
+        cancel: &CancellationToken,
+    ) -> Result<ProviderNode> {
+        let id = self.alloc_id();
+        let req = NodeProviderRequest::Describe {
+            id,
+            protocol: NODE_PROVIDER_PROTOCOL.into(),
+            node_id,
+            provider_config,
+        };
+        match self.call(&req, cancel).await? {
+            NodeProviderResponse::Node { node, .. } => Ok(node),
+            _ => Err(Error::Io(std::io::Error::other(
+                "unexpected provider response to describe",
+            ))),
+        }
+    }
+
+    pub async fn find_by_nonce(
+        &mut self,
+        launch_nonce: String,
+        provider_config: serde_json::Value,
+        cancel: &CancellationToken,
+    ) -> Result<Vec<ProviderNode>> {
+        let id = self.alloc_id();
+        let req = NodeProviderRequest::FindByNonce {
+            id,
+            protocol: NODE_PROVIDER_PROTOCOL.into(),
+            launch_nonce,
+            provider_config,
+        };
+        match self.call(&req, cancel).await? {
+            NodeProviderResponse::Nodes { nodes, .. } => Ok(nodes),
+            _ => Err(Error::Io(std::io::Error::other(
+                "unexpected provider response to find-by-nonce",
+            ))),
+        }
+    }
+
+    pub async fn terminate(
+        &mut self,
+        node_id: ProviderNodeId,
+        provider_config: serde_json::Value,
+        cancel: &CancellationToken,
+    ) -> Result<()> {
+        let id = self.alloc_id();
+        let req = NodeProviderRequest::Terminate {
+            id,
+            protocol: NODE_PROVIDER_PROTOCOL.into(),
+            node_id,
+            provider_config,
+        };
+        match self.call(&req, cancel).await? {
+            NodeProviderResponse::Ok { .. } => Ok(()),
+            _ => Err(Error::Io(std::io::Error::other(
+                "unexpected provider response to terminate",
+            ))),
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn enrollment_seal(
+        &mut self,
+        delivery_key: String,
+        host_id: ProviderNodeId,
+        nonce: String,
+        controller: String,
+        node_endpoint: String,
+        secret_b64: String,
+        provider_config: serde_json::Value,
+        cancel: &CancellationToken,
+    ) -> Result<String> {
+        let id = self.alloc_id();
+        let req = NodeProviderRequest::EnrollmentSeal {
+            id,
+            protocol: NODE_PROVIDER_PROTOCOL.into(),
+            delivery_key,
+            host_id,
+            nonce,
+            controller,
+            node_endpoint,
+            secret_b64,
+            provider_config,
+        };
+        match self.call(&req, cancel).await? {
+            NodeProviderResponse::Sealed { envelope_b64, .. } => Ok(envelope_b64),
+            _ => Err(Error::Io(std::io::Error::other(
+                "unexpected provider response to enrollment-seal",
+            ))),
+        }
+    }
+}
+
+async fn read_bounded_line(reader: &mut BufReader<ChildStdout>) -> Result<String> {
+    let mut buf = Vec::new();
+    let max = (FRAME_MAX + 2) as u64;
+    let n = reader.take(max).read_until(b'\n', &mut buf).await?;
+    if n == 0 {
+        return Err(Error::Io(std::io::Error::other(
+            "compute provider plugin closed stdout before replying",
+        )));
+    }
+    if buf.len() > FRAME_MAX + 1 {
+        return Err(Error::Io(std::io::Error::other(
+            "compute provider plugin response exceeds FRAME_MAX",
+        )));
+    }
+    String::from_utf8(buf).map_err(|_| {
+        Error::Io(std::io::Error::other(
+            "compute provider plugin emitted non-UTF-8 output",
+        ))
+    })
+}
+
+fn map_provider_error(plugin: &str, code: ProviderErrorCode, message: String) -> Error {
+    match code {
+        ProviderErrorCode::ConfigInvalid => Error::ConfigInvalid { reason: message },
+        ProviderErrorCode::NotFound => Error::InstanceNotFound {
+            name: message,
+            region: plugin.to_owned(),
+        },
+        ProviderErrorCode::Timeout => Error::PluginFailed {
+            plugin: plugin.to_owned(),
+            code: "timeout".into(),
+            message,
+        },
+        ProviderErrorCode::Unmanaged => Error::PluginFailed {
+            plugin: plugin.to_owned(),
+            code: "unmanaged".into(),
+            message,
+        },
+        ProviderErrorCode::Cancelled => Error::UserAborted,
+        ProviderErrorCode::Provider => Error::PluginFailed {
+            plugin: plugin.to_owned(),
+            code: "provider".into(),
+            message,
+        },
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+
+    fn write_mock_plugin(dir: &Path, name: &str, body: &str) -> PathBuf {
+        fs::set_permissions(dir, fs::Permissions::from_mode(0o700)).unwrap();
+        let path = dir.join(name);
+        fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).unwrap();
+        path
+    }
+
+    #[tokio::test]
+    async fn provider_client_roundtrips_and_handles_cancel() -> Result<()> {
+        let tmp = tempfile::tempdir_in("/tmp")?;
+        let bin_dir = tmp.path().join("bin");
+        fs::create_dir(&bin_dir)?;
+        let mock = write_mock_plugin(
+            &bin_dir,
+            "kleya-node-mock",
+            r#"
+while IFS= read -r line; do
+  case "$line" in
+    *describe-provider*)
+      echo '{"kind":"provider-info","id":1,"info":{"provider":"mock","protocol":"node-provider/v1","version":"1.0.0","node_kinds":["bare-metal"],"enrollment_modes":["fingerprint"]}}'
+      ;;
+    *list*)
+      echo '{"kind":"nodes","id":2,"nodes":[{"provider":"mock","scope":"lab","node_id":"node-1","name":"alpha","state":"running","managed":true,"summary":"x86_64"}]}'
+      ;;
+    *wait-running*)
+      sleep 10
+      ;;
+    *cancel*)
+      echo '{"kind":"ok","id":4}'
+      exit 0
+      ;;
+  esac
+done
+"#,
+        );
+
+        let discovered = discover_node_providers(&bin_dir)?;
+        assert_eq!(discovered.len(), 1);
+        assert_eq!(discovered[0].0.as_str(), "mock");
+        assert_eq!(discovered[0].1, mock.canonicalize()?);
+
+        let cancel = CancellationToken::new();
+        let mut client = NodeProviderClient::spawn(PluginName::new("mock")?, &mock)?;
+        let info = client.describe_provider(&cancel).await?;
+        assert_eq!(info.provider, "mock");
+        let nodes = client.list(None, serde_json::json!({}), &cancel).await?;
+        assert_eq!(nodes.len(), 1);
+        assert_eq!(nodes[0].node_id.as_str(), "node-1");
+
+        // Verify SIGINT cancellation triggers Cancel RPC and returns cleanly.
+        let cancel_wait = CancellationToken::new();
+        let trigger = cancel_wait.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(80)).await;
+            trigger.cancel();
+        });
+        let err = client
+            .wait_running(
+                ProviderNodeId::new("node-1")?,
+                60,
+                serde_json::json!({}),
+                &cancel_wait,
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(err, Error::UserAborted | Error::Cancelled { .. }));
+        Ok(())
+    }
+
+    #[test]
+    fn missing_provider_returns_actionable_enable_command() {
+        let tmp = tempfile::tempdir_in("/tmp").unwrap();
+        let bin_dir = tmp.path().join("bin");
+        fs::create_dir(&bin_dir).unwrap();
+        fs::set_permissions(&bin_dir, fs::Permissions::from_mode(0o700)).unwrap();
+        let mut raw = kleya_core::Config::default();
+        raw.capabilities.bin_dir = Some(bin_dir.display().to_string());
+        let cfg = raw.parse().unwrap();
+        let err = resolve_node_provider_binary(&cfg, &PluginName::new("aws").unwrap()).unwrap_err();
+        assert!(err
+            .to_string()
+            .contains("kleya node provider enable aws"));
+    }
+}
