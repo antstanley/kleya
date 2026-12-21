@@ -1,6 +1,6 @@
 # Change: Unify human and agent interface in `kleya` CLI with pluggable auth and compute providers
 
-**Status:** Proposed · **Date:** 2026-12-21 · **Owner:** Ant Stanley · **Target:** Repo-wide
+**Status:** Merged · **Merged:** 2026-12-21 · **Date:** 2026-12-21 · **Owner:** Ant Stanley · **Target:** Repo-wide
 
 Consolidate all human and coding-agent commands into the single `kleya` executable (`kleya node`, `kleya space`, `kleya cap`, `kleya daemon`, `kleya launch`, `kleya list`, `kleya connect`, `kleya terminate`, `kleya update`), drop legacy SSH and EC2 launch-template support as part of the Nodes clean break, and strip `iroh`, cloud compute SDKs (`aws-sdk-ec2`, `aws-sdk-ssm`, `aws-sdk-iam`, `aws-sdk-kms`), `space-nfs`, `redb`, and `aws-sdk-s3` out of `kleya-cli`. `kleya` links only lightweight operator auth (`kleya-auth-aws` — 120 LOC of AWS SSO + STS verification — plus built-in tool/keychain adapters and pluggable `kleya-auth-<name>` binaries), delegates network transport to `kleyad` over the `0600` Unix-socket capability bus (`v1`), delegates compute provisioning to out-of-process stdio JSON-RPC plugins (`kleya-node-<provider>`), and delegates Spaces storage to `kleya-spaced`.
 
@@ -20,11 +20,11 @@ This spec builds directly on [Core (`kleyad`)](2026-12-21-core_daemon_and_capabi
 
 | Canonical page | Nature of change |
 |---|---|
-| [`02-cli-surface.md`](../02-cli-surface.md) | Update `Responsibilities`, `Global flags`, `Subcommands`, `Output conventions`, `SIGINT handling`, and `Assumptions and open questions` for unified `kleya node` (including `node provider`), `kleya space`, `kleya cap`, `kleya daemon`, multi-binary `kleya update`, and removal of legacy `--ssh` and `kleya template` |
-| [`03-configuration.md`](../03-configuration.md) | Replace legacy SSH/template config in `Canonical schema`, `Built-in defaults`, `Validation`, and `Template consumers` with `default_provider`, `[capabilities]`, `[credentials]` (`SessionSources`), and opaque `[providers.<name>]` plugin tables |
-| [`07-error-model.md`](../07-error-model.md) | Update `Exit-code mapping` and `Adapter boundary` to add exit code `75` (`LeaseFenced`), add `PluginFailed` / capability-bus mappings, and remove legacy SSH/template/keypair error variants |
-| [`11-credentials-and-sso.md`](../11-credentials-and-sso.md) | Update `Responsibilities`, `Session provider contract`, and `Profile and region resolution` for `kleya-auth-aws` (SSO + STS only), generalized `kleya-auth-<name>` plugins in `bin_dir`, and removal of SSH `SendEnv`/`kleya-session` coupling |
-| [`canonical-types.schema.json`](../canonical-types.schema.json) | Replace `Config` (removing legacy `ssh`/`keys`/`templates`/`defaults`/`bootstrap` in favor of `default_provider`, `capabilities`, `credentials`, `providers`), add `CapabilitiesCfg`, add `75` to `ExitCode`, and update `Error` (`LeaseFenced`, `PluginFailed`, removing SSH-only variants) |
+| [`02-cli-surface.md`](../../02-cli-surface.md) | Update `Responsibilities`, `Global flags`, `Subcommands`, `Output conventions`, `SIGINT handling`, and `Assumptions and open questions` for unified `kleya node` (including `node provider`), `kleya space`, `kleya cap`, `kleya daemon`, multi-binary `kleya update`, and removal of legacy `--ssh` and `kleya template` |
+| [`03-configuration.md`](../../03-configuration.md) | Replace legacy SSH/template config in `Canonical schema`, `Built-in defaults`, `Validation`, and `Template consumers` with `default_provider`, `[capabilities]`, `[credentials]` (`SessionSources`), and opaque `[providers.<name>]` plugin tables |
+| [`07-error-model.md`](../../07-error-model.md) | Update `Exit-code mapping` and `Adapter boundary` to add exit code `75` (`LeaseFenced`), add `PluginFailed` / capability-bus mappings, and remove legacy SSH/template/keypair error variants |
+| [`11-credentials-and-sso.md`](../../11-credentials-and-sso.md) | Update `Responsibilities`, `Session provider contract`, and `Profile and region resolution` for `kleya-auth-aws` (SSO + STS only), generalized `kleya-auth-<name>` plugins in `bin_dir`, and removal of SSH `SendEnv`/`kleya-session` coupling |
+| [`canonical-types.schema.json`](../../canonical-types.schema.json) | Replace `Config` (removing legacy `ssh`/`keys`/`templates`/`defaults`/`bootstrap` in favor of `default_provider`, `capabilities`, `credentials`, `providers`), add `CapabilitiesCfg`, add `75` to `ExitCode`, and update `Error` (`LeaseFenced`, `PluginFailed`, removing SSH-only variants) |
 | Adds `.specs/cli/README.md` | Package spec index with `Read first` pointer to global `.specs/` guidelines |
 | Adds `.specs/cli/specs/00-overview.md` | Problem, goals, non-goals, thin-CLI architecture, and scope summary for `kleya` |
 | Adds `.specs/cli/specs/01-command-tree.md` | Full command tree (`node`, `space`, `cap`, `daemon`, `launch`, `list`, `connect`, `terminate`, `update`), stream rules, and zero-provider bypass rules |
@@ -399,7 +399,7 @@ Create `.specs/cli/specs/canonical-types.schema.json` containing the Draft 2020-
 
 ## Type changes
 
-1. Update root [`canonical-types.schema.json`](../canonical-types.schema.json) (breaking Nodes clean-break replacement of `Config` removing legacy `ssh`/`keys`/`templates`/`defaults`/`bootstrap` in favor of `default_provider`, `capabilities`, `credentials`, and opaque `providers`; `ExitCode` gains `75`; `Error.oneOf` removes legacy SSH/template/keypair variants and appends `LeaseFenced` and `PluginFailed`):
+1. Update root [`canonical-types.schema.json`](../../canonical-types.schema.json) (breaking Nodes clean-break replacement of `Config` removing legacy `ssh`/`keys`/`templates`/`defaults`/`bootstrap` in favor of `default_provider`, `capabilities`, `credentials`, and opaque `providers`; `ExitCode` gains `75`; `Error.oneOf` removes legacy SSH/template/keypair variants and appends `LeaseFenced` and `PluginFailed`):
 
 ```json
 {

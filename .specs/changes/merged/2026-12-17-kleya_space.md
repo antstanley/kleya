@@ -1,6 +1,6 @@
 # Change: Add pluggable Spaces daemon (`kleya-spaced`) for geo-distributed sparse workspace filesystems
 
-**Status:** Proposed · **Date:** 2026-12-21 · **Owner:** Ant Stanley · **Target:** Repo-wide
+**Status:** Merged · **Merged:** 2026-12-21 · **Date:** 2026-12-21 · **Owner:** Ant Stanley · **Target:** Repo-wide
 
 Specify `kleya-spaced`, the pluggable headless Spaces capability daemon built inside the `antstanley/kleya` Cargo workspace and controlled through the unified `kleya space` CLI. `kleya-spaced` mounts one logical project disk space over a pure-Rust loopback NFSv3 server (`127.0.0.1`), replicates directory metadata locally in encrypted `redb`, hydrates 64 KiB FastCDC chunks on demand over `kleyad`'s Unix-socket capability bus (`ALPN kleya/space/1`, zero `iroh` linked into `kleya-spaced`) backed by S3-compatible object storage, encrypts all remote objects, object-key tokens, and local caches/upper extents with client-side `ChaCha20-Poly1305` keyed exclusively through `BLAKE3`, authenticates capabilities and unattended `git`/`jj` commits with hybrid `ML-DSA-65 + Ed25519` signatures, coordinates `jj` workspaces and `git` worktrees across regions with zero always-on servers, and delivers expiring credentials issued through Kleya's built-in session providers.
 
@@ -20,7 +20,7 @@ This spec builds on [Core (`kleyad`)](2026-12-21-core_daemon_and_capability_bus.
 
 | Canonical page | Nature of change |
 |---|---|
-| [`11-credentials-and-sso.md`](../11-credentials-and-sso.md) | Extend `Session provider contract` with shared grant issuance rules and isolated native-store key namespaces for Spaces (`KeyEnvelope`) |
+| [`11-credentials-and-sso.md`](../../11-credentials-and-sso.md) | Extend `Session provider contract` with shared grant issuance rules and isolated native-store key namespaces for Spaces (`KeyEnvelope`) |
 | Adds `.specs/spaces/README.md` | Package spec index with `Read first` pointer to global `.specs/` guidelines and Core/CLI contracts |
 | Adds `.specs/spaces/specs/00-overview.md` | Problem, goals, non-goals, pluggable crate shape (`space-core`, `space-nfs`, `space-s3`, `space-daemon`), and scope summary for `kleya-spaced` |
 | Adds `.specs/spaces/specs/01-domain-model.md` | Validated identifiers, entities (`SliceRoot`, `OpHeadRecord`, `CommitSigningCert`, `CommitAttestation`, etc.), relationships, lease fencing state machine, and named limits |
@@ -736,7 +736,7 @@ Create `.specs/spaces/specs/canonical-types.schema.json` containing the Draft 20
 
 ## Type changes
 
-Create `.specs/spaces/specs/canonical-types.schema.json` (after [Core (`kleyad`)](2026-12-21-core_daemon_and_capability_bus.md) and [CLI (`kleya`)](2026-12-21-unified_cli_and_capabilities.md) fold `Blake3Digest`, `IrohEndpointId`, `IpcVersion`, and `ExitCode` `75` into root [`canonical-types.schema.json`](../canonical-types.schema.json)):
+Create `.specs/spaces/specs/canonical-types.schema.json` (after [Core (`kleyad`)](2026-12-21-core_daemon_and_capability_bus.md) and [CLI (`kleya`)](2026-12-21-unified_cli_and_capabilities.md) fold `Blake3Digest`, `IrohEndpointId`, `IpcVersion`, and `ExitCode` `75` into root [`canonical-types.schema.json`](../../canonical-types.schema.json)):
 
 ```json
 {

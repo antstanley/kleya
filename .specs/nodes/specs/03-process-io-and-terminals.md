@@ -1,0 +1,30 @@
+# 03 — Process I/O, Compression and Terminal Lifecycle
+
+**Status:** Draft · **Date:** 2026-12-21 · **Owner:** Ant Stanley · **Scope:** nodes
+
+`kleya-noded` supervises foreground `exec`, `harness`, and interactive login shell processes over role-tagged `UnixStream` bridges from `kleyad`.
+
+---
+
+## Pipe and PTY rules
+
+- **Backpressure and gathering:** Bound queued bytes to `256 KiB` per channel with independent backpressure so `NodeFrame` control messages (resize, cancel, exit status) remain responsive under output load. Gather program output into writes up to `256 KiB` and flush whenever the child has nothing more ready.
+- **Compression (`zstd` level 1):** Pipe-mode `exec` and `harness` compress `INPUT`, `OUTPUT`, and `STDERR` as one standard zstd frame each unless `KLEYA_NO_COMPRESSION=1` is set on the controller. Senders flush blocks whenever their source drains so interactive lines never stall; readers reject frames declaring windows above `8 MiB` or truncated frames. PTY sessions, shells, job steps, and uploaded documents are uncompressed.
+- **Pipe vs. PTY lifecycle:** Pipe mode preserves opaque non-UTF-8 bytes, closes only child stdin on `INPUT` FIN, and drains `OUTPUT` and `STDERR` through FIN before sending `Finished(status)`. PTY mode requires a local controller terminal, forwards initial `TerminalSize` (`rows`, `cols`), `TERM`, `Resize` (`TerminalSize`) events, and raw keystrokes (including Ctrl-C), merges stdout/stderr, and restores controller terminal state on every exit path.
+- **Cancellation:** On `Cancel` or session disconnect, `kleya-noded` signals the attached process group (`SIGTERM`), waits up to 5 seconds, then sends `SIGKILL` and reaps remaining group members, cancelling pending job steps.
+
+---
+
+## Assumptions and open questions
+
+**Assumptions**
+
+- Process-group termination manages cooperative tools and harnesses; deliberate daemonization remains outside this lifecycle guarantee.
+
+**Decisions**
+
+- *Keep compression inside `kleya-noded` and `kleya` CLI, not `kleyad`.* **Let `kleyad` bridge raw bytes while capabilities choose framing and zstd compression.** Keeps `kleyad` minimal and avoids double-compressing already-compressed `.spack` or `zstd` streams.
+
+**Open questions**
+
+- (None at this stage.)

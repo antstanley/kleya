@@ -1,0 +1,40 @@
+# 02 — Transport, Per-ALPN Isolation and Peer Routing
+
+**Status:** Draft · **Date:** 2026-12-21 · **Owner:** Ant Stanley · **Scope:** core
+
+`kleya-net` binds a single `iroh` 1.7 `Endpoint` per host and multiplexes multiple capability ALPNs over that UDP binding without cross-capability flow-control interference.
+
+---
+
+## Responsibilities
+
+1. Bind one `iroh` 1.7 `Endpoint` (`presets::N0` relay-only discovery) with `64 MiB` stream receive window, `136 MiB` connection receive window, `128 MiB` send window, and a three-second endpoint close drain bound.
+2. Accept all registered capability ALPNs (`kleya/core/1`, `kleya/node/1`, `kleya/space/1`, `kleya/cap/<name>/1`), refusing unregistered ALPNs in the QUIC handshake before any stream opens.
+3. Maintain separate QUIC connections per `(peer, alpn)` pair so bulk Space chunk transfers never starve interactive Node PTYs or Core heartbeats.
+4. Defend incoming dials with source-fairness queuing and QUIC Retry validation, and maintain up to 16 parked controller sessions with 10-second heartbeats and 30-second silence timeouts.
+
+---
+
+## Inbound dial fairness and connection parking
+
+- **Held-dial admission and DoS fairness.** While no session waiter claims incoming dials, `kleyad` retains up to 256 unanswered dials (none past the 6-second dial bound) classified by unauthenticated source (relay-vouched `EndpointId`, direct IPv4 address after QUIC Retry validation, or direct IPv6 `/48` after QUIC Retry validation), evicting the oldest dial from the source holding the most when full. Greeting concurrency caps at 64 simultaneous greetings (10-second hello bound, 256 initial burst then one per 16 ms), prioritizing paired relayed dials and non-stalled sources with fewer than 16 active greetings.
+- **Session parking (`kleya/core/1` and `paired-controller-only` capabilities).** `kleyad` caches up to 16 idle authenticated sessions and exits after 15 minutes of inactivity on workstations when no capability holds an active mount or registered daemon (remaining resident while any capability such as `kleya-spaced` is registered, or permanently under `kleyad.service` on Nodes). Before handing a parked session to a caller, `kleyad` probes with `Park` / `Parked` (3-second bound), answering silent sessions with local `Stale` and draining closed connections within 3 seconds.
+- **Peer-to-peer `N:N` dialing (`capability-e2e`) and multi-instance `route_key` multiplexing.** Any registered capability with `CapabilityAuthPolicy` `"capability-e2e"` (such as `kleya-spaced`) may instruct `kleyad` to dial arbitrary peers via `DialPeer { peer, alpn, route_key, relay_url, direct_addrs }`. `kleyad` applies the explicit relay and direct-address hints to `EndpointAddr` to avoid pkarr lookup delays and opens a dedicated QUIC connection on `alpn`. Single-instance capabilities (`kleya-noded`) register `route_key = null` (at most one registrant per ALPN, zero extra wire bytes). Multi-instance capabilities (such as multiple mounted `kleya-spaced@<space>` daemons sharing ALPN `kleya/space/1`) register an opaque 32-byte `route_key` (`Blake3Digest`), which `kleyad` writes/reads as a 32-byte prefix inside the encrypted QUIC 1-RTT control stream to route incoming sessions to the exact registrant without exposing instance identity in plaintext ALPN or parsing capability payloads.
+- **Controller-only policy enforcement (`paired-controller-only`).** For capabilities registered with `CapabilityAuthPolicy` `"paired-controller-only"` (such as `kleya-noded`), `kleyad` rejects any incoming peer whose `EndpointId` does not have an active, post-quantum-authenticated `kleya/core/1` session for a `paired` `HostBinding` before notifying the capability.
+
+---
+
+## Assumptions and open questions
+
+**Assumptions**
+
+- `iroh` 1.7 supports opening concurrent QUIC connections with distinct ALPNs between the same pair of `EndpointId`s over one UDP socket.
+
+**Decisions**
+
+- *Per-ALPN QUIC connections over shared connection multiplexing.* **Give each `(peer, alpn)` pair its own QUIC connection on the single `iroh::Endpoint`.** Prevents bulk Spaces chunk streams from exhausting the `136 MiB` connection receive window needed by interactive Nodes PTYs while keeping one UDP port and NAT mapping.
+- *Dual auth policy (`paired-controller-only` vs `capability-e2e`).* **Enforce Core `HostBinding` authentication ahead of controller-bound capabilities while delegating `N:N` mesh auth to Space-layer `ML-KEM-768` + `k_wire_psk` + `SpaceGrant`.** Keeps `kleyad` zero-knowledge with respect to Space master subkeys and grants while guaranteeing Nodes execution accepts only paired controllers.
+
+**Open questions**
+
+- (None at this stage.)

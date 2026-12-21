@@ -1,77 +1,73 @@
 # kleya — Design Overview
 
-**Status:** Draft · **Date:** 2026-12-20 · **Owner:** Ant Stanley · **Scope:** Repo-wide
+**Status:** Draft · **Date:** 2026-12-21 · **Owner:** Ant Stanley · **Scope:** Repo-wide
 
-`kleya` is a small Rust CLI that bootstraps AWS EC2 spot instances as Claude-Code-ready development boxes. After one-time provider setup, `kleya launch` requires no flags or operator config file. It provisions an Amazon Linux 2023 ARM box with a persistent Kleya service, installs the agent toolchain (zsh, tmux, git, rust, node, jj, python, uv, Claude Code) and prints a connect hint.
+`kleya` is a modular Rust workspace that provisions and operates post-quantum-authenticated compute Nodes (`kleya-noded` + pluggable `kleya-node-<provider>` plugins) and geo-distributed sparse workspace filesystems (`kleya-spaced`) over one shared, cloud-SDK-free Core networking daemon (`kleyad`) and one unified CLI (`kleya`).
 
-This document is the entry point. Detail pages are linked from each section.
+This document is the entry point. Detail pages and per-component package specs are linked below.
 
 ---
 
 ## Problem
 
-Operators who drive agentic coding sessions on disposable cloud boxes need a reproducible way to launch, attach to, and tear down a development environment. The legacy approach was a shell pipeline (`launch.sh`) wrapping `aws ec2 …` calls — untyped, hard to test, AWS-only, and brittle to refactor. `kleya` replaces it with a typed, testable, port/adapter-shaped Rust CLI so:
+Operators who drive agentic coding sessions across disposable cloud boxes, bare-metal servers, and workstations need a reproducible way to provision compute Nodes, run interactive harnesses and jobs, and share sparse version-controlled workspaces without embedding monolithic cloud SDKs, duplicate `iroh` NAT hole-punches, or fragile SSH shell pipelines. `kleya` separates networking (`kleyad`), interactive CLI UX and auth (`kleya`), remote compute execution (`kleya-noded`), cloud compute provisioning (`kleya-node-<provider>`), workload enrollment (`kleya-enroll-<provider>`), and distributed Spaces (`kleya-spaced`) behind typed, testable contracts so:
 
-- Fixed inputs produce repeatable bootstrap text. The remote installation fetches packages and installers that can change independently.
-- The cloud provider is a swappable port — `kleya-core` does not depend on `aws-sdk-ec2`.
+- Fixed inputs produce repeatable bootstrap scripts and deterministic protocol framing.
+- Every network, cloud-compute, and filesystem dependency stays isolated inside the exact binary that needs it.
 - Failures map to typed errors and stable exit codes that operators (and agents) can script against.
 
 ---
 
 ## Goals
 
-1. Launch with built-in compute defaults. Automatic enrollment requires provider delivery setup. Explicit fingerprint enrollment skips that requirement.
-2. Reach a Claude-Code-ready remote (zsh, tmux, rust, node, jj, python, uv, Claude Code, server-side `xterm-ghostty` terminfo) via a single embedded user-data script.
-3. Create and reuse an egress-only service security group. Only SSH launches reconcile keys and templates and use the SSH group.
-4. Provider port (`CloudCompute`) in `kleya-core`; the EC2 implementation lives in `kleya-aws`. Adding a non-AWS backend is a new crate.
-5. Bound instance polling, TCP probes and bootstrap payload sizes.
-6. Parse four file formats into typed configuration and apply command overrides in dispatch.
-7. Stable exit codes mapping each `Error` variant to a documented integer.
-8. Observe cancellation during instance, TCP readiness and bootstrap waits.
+1. Own one durable `iroh` 1.7 `Endpoint` and post-quantum host identity per machine inside a minimal, cloud-SDK-free `kleyad` daemon.
+2. Keep `kleya` CLI thin and provider-agnostic: zero `iroh`, zero cloud compute SDKs, and zero storage/NFS daemons linked into the CLI binary.
+3. Isolate independent long-running capabilities (`kleya-noded` for Nodes execution, `kleya-spaced` for distributed Spaces) behind an owner-only `0600` Unix-socket capability bus (`v1`) written in 100% safe Rust.
+4. Isolate cloud compute provisioning (`kleya-node-<provider>`), workload secret decryption (`kleya-enroll-<provider>`), and custom session auth (`kleya-auth-<provider>`) behind versioned stdio JSON-RPC plugin contracts.
+5. Bound network polls, IPC framing, and bootstrap payloads with stable typed errors and documented exit codes.
+6. Parse four configuration formats (TOML, YAML, JSON, JSONC) into validated configuration and observe cancellation across every wait.
 
 ## Non-goals
 
 - Native Windows execution of the main CLI remains outside scope. The Linux CLI under WSL can use a separately packaged Windows Credential Manager helper.
 - Multi-region orchestration in a single command — one region per invocation.
-- Spot interruption recovery / re-launch.
-- Non-AWS provider implementations.
+- Spot interruption recovery / automatic re-launch.
 - Cost reporting.
-- WireGuard and general mesh routing remain outside scope. SSH reachability is required only for the legacy route.
+- Legacy SSH provisioning, EC2 launch templates, local SSH keypair reconciliation, and OpenSSH daemon management (dropped as part of the Nodes clean break).
+- WireGuard, general L3 VPN mesh routing, dynamic `.so`/WASM plugin loading, and shared-memory (`mmap`) IPC.
 - Region or partition discovery. Region validation checks syntax only.
-- Automatic migration or cleanup of existing launch templates. Selecting `default` leaves differently named templates alone.
 
 ---
 
 ## System shape
 
-```
-┌──────────────────────────────────────────────────────────────────────────┐
-│                              kleya-cli (bin)                             │
-│  clap_args ─ config_loader ─ logging ─ dispatch ─ ssh_probe ─ FsKeyStore │
-└──────────┬─────────────────────────────────────────────┬─────────────────┘
-           │ Arc<dyn CloudCompute>      Arc<dyn KeyStore>│
-           ▼                                             ▼
-┌────────────────────────────────┐       ┌────────────────────────────────┐
-│           kleya-aws            │       │          kleya-core            │
-│  AwsEc2: impl CloudCompute     │       │  ports/        commands/       │
-│  — aws-sdk-ec2 + aws-sdk-ssm   │       │  model/        bootstrap/      │
-│  — error mapping → adapter()   │       │  config/       limits/  util/  │
-└────────────────────────────────┘       │  test_support/ (feature-gated) │
-                                         └────────────────┬───────────────┘
-                                                          │ include_str!
-                                                          ▼
-                                       ┌────────────────────────────────┐
-                                       │     kleya-bootstrap-assets     │
-                                       │  setup_devbox.sh.j2            │
-                                       │  ghostty.terminfo, session.py  │
-                                       │  service.sh, install_service.sh│
-                                       └────────────────────────────────┘
+```text
+┌──────────────────────────────────────────────────────────────────────────────┐
+│  kleya (CLI — human & agent UX, auth/consent, cross-capability orchestrator) │
+│  Links: kleya-core, kleya-ipc, kleya-auth-aws (SSO+STS), node-core,          │
+│         space-core  |  Auth plugins: kleya-auth-<name> (describe / issue)    │
+└──────────────┬─────────────────────────────────────────┬─────────────────────┘
+               │ 0600 AF_UNIX (kleyad.sock, IPC v1)      │ stdio JSON-RPC (node-provider/v1)
+               ▼                                         ▼
+┌─────────────────────────────────────────┐   ┌────────────────────────────────┐
+│  kleyad (Core daemon — pure net & auth) │   │ Nodes Compute Provider Plugins │
+│  single iroh 1.7 Endpoint ─ PQC ─ ALPN  │   │ • kleya-node-aws (EC2/SSM/KMS) │
+│  ZERO cloud SDKs (invokes one-shot      │   │ • kleya-node-hetzner / gcp / … │
+│  kleya-enroll-<p> helper on first boot) │   └────────────────────────────────┘
+└──────────┬──────────────────┬───────────┘
+           │ ALPN kleya/node/1│ ALPN kleya/space/1 (UnixStream bridge)
+           ▼                  ▼
+┌────────────────────┐ ┌──────────────────────┐
+│ kleya-noded        │ │ kleya-spaced         │
+│ PTY/pipes, jobs,   │ │ NFSv3, FastCDC,      │
+│ copy (0 cloud SDK) │ │ redb, S3 (0 compute) │
+└────────────────────┘ └──────────────────────┘
 ```
 
-- **`kleya-cli`** parses argv, loads config, builds adapter instances, and dispatches subcommand orchestration.
-- **`kleya-core`** holds all domain types, ports, and orchestration. It reads an optional bootstrap override and keeps AWS SDK types outside core.
-- **`kleya-aws`** implements `CloudCompute` against the AWS SDK. SDK failures wrap into `kleya_core::Error::Adapter`.
-- **`kleya-bootstrap-assets`** embeds the user-data template, Ghostty terminfo, optional session helper, and service bootstrap helpers (`service.sh`, `install_service.sh`) via `include_str!`.
+- **`kleya`** owns all human and agent CLI commands, operator auth (`kleya-auth-aws` + `kleya-auth-<name>` plugins), interactive keyring unlock, session credential consent, and cross-capability orchestration. It links zero `iroh`, zero cloud compute SDKs (`ec2`, `ssm`, `iam`, `kms`), zero `space-nfs`, zero `redb`, and zero `aws-sdk-s3`.
+- **`kleyad`** owns the single per-host `iroh` 1.7 `Endpoint`, durable `Ed25519` + `ML-DSA-65` host identity, post-quantum peer/controller authentication, ALPN stream routing over `0600` Unix sockets, and capability binary supervision. It links zero cloud SDKs (delegating cloud-specific first-boot secret decryption to a one-shot `enroll-provider/v1` helper such as `kleya-enroll-aws`), zero NFS/S3 crates, and zero PTY/job execution code.
+- **`kleya-noded`** and **`kleya-spaced`** are independently installed, enabled, and supervised Tier 1 capability daemons connecting to `kleyad` over the `v1` Unix-socket bus.
+- **`kleya-node-<provider>`** (starting with `kleya-node-aws`) are short-lived Tier 2 stdio JSON-RPC compute provider plugins owned by the Nodes contract; Spaces never imports or knows about compute providers.
 
 ---
 
@@ -79,20 +75,24 @@ Operators who drive agentic coding sessions on disposable cloud boxes need a rep
 
 | Page | Topic |
 |---|---|
-| [01-domain-model.md](01-domain-model.md) | Newtypes, regexes, entity tables, lifecycles for instance / template / key |
-| [02-cli-surface.md](02-cli-surface.md) | Commands, flags, environment variables, exit codes |
+| [01-domain-model.md](01-domain-model.md) | Newtypes, regexes, entity tables, and pointers to component domain models |
+| [02-cli-surface.md](02-cli-surface.md) | Commands, flags, environment variables, output conventions, exit codes |
 | [03-configuration.md](03-configuration.md) | Multi-format loader, precedence, canonical schema, validation, round-trip |
-| [04-provider-port.md](04-provider-port.md) | `CloudCompute` and `KeyStore` traits; idempotency contract; AWS adapter mapping |
-| [05-bootstrap-rendering.md](05-bootstrap-rendering.md) | User-data template, ghostty terminfo, size budgets, override semantics |
-| [06-launch-and-connect.md](06-launch-and-connect.md) | Launch orchestration, key lifecycle, connect flow, SSH probe, cloud-init wait, cancellation |
-| [07-error-model.md](07-error-model.md) | `Error` enum, exit-code mapping, adapter boundary |
-| [08-testing.md](08-testing.md) | Fakes, fixtures, snapshots and CI |
+| [04-provider-port.md](04-provider-port.md) | *(Deprecated)* Superseded by [`nodes/specs/05-compute-provider-plugins.md`](nodes/specs/05-compute-provider-plugins.md) |
+| [05-bootstrap-rendering.md](05-bootstrap-rendering.md) | Node bootstrap rendering, ghostty terminfo, size budgets, override semantics |
+| [06-launch-and-connect.md](06-launch-and-connect.md) | Node launch orchestration, `kleya/core/1` enrollment, `kleya/node/1` connect, cancellation |
+| [07-error-model.md](07-error-model.md) | `Error` enum, exit-code mapping, plugin/adapter boundary |
+| [08-testing.md](08-testing.md) | Fakes, fixtures, capability-bus tests, Floci, snapshots and CI |
 | [Design guidelines](design-guidelines.md) | Terminal behavior and acceptance |
 | [architecture-principles.md](architecture-principles.md) | Crate layout, hexagonal layering, dependency graph, runtime/process model |
 | [development-guidelines.md](development-guidelines.md) | Tiger-style rules, named limits, hooks, CI, release |
-| [11-credentials-and-sso.md](11-credentials-and-sso.md) | AWS credentials chain, profile / region resolution, SSO + `aws login` console-credentials via cached tokens, why kleya never owns login |
-| [12-remote-service.md](12-remote-service.md) | Enrollment, machine settings, job execution and terminal sessions |
-| [canonical-types.schema.json](canonical-types.schema.json) | JSON Schema for every domain entity referenced above |
+| [11-credentials-and-sso.md](11-credentials-and-sso.md) | Session auth (`kleya-auth-aws` + `kleya-auth-<name>` plugins), native store namespaces, and provider isolation |
+| [12-remote-service.md](12-remote-service.md) | *(Deprecated)* Superseded by [`core/README.md`](core/README.md) and [`nodes/README.md`](nodes/README.md) |
+| [canonical-types.schema.json](canonical-types.schema.json) | JSON Schema for shared domain primitives, config, session grants, and error variants |
+| [`core/README.md`](core/README.md) | Per-package specification for `kleyad` (`kleya-ipc`, `kleya-net`, `kleya-daemon`, `kleya-enroll-aws`) |
+| [`cli/README.md`](cli/README.md) | Per-package specification for `kleya` (`kleya-cli`, `kleya-auth-aws`) |
+| [`nodes/README.md`](nodes/README.md) | Per-package specification for `kleya-noded` (`node-core`, `node-daemon`) and `kleya-node-aws` |
+| [`spaces/README.md`](spaces/README.md) | Per-package specification for `kleya-spaced` (`space-core`, `space-nfs`, `space-s3`, `space-daemon`) |
 
 ---
 
@@ -100,15 +100,15 @@ Operators who drive agentic coding sessions on disposable cloud boxes need a rep
 
 | Area | Implementation | Notes |
 |---|---|---|
-| Cloud provider | AWS EC2 via `aws-sdk-ec2` + `aws-sdk-ssm` | `CloudCompute` port is provider-neutral; no other adapter exists in this branch |
-| Platforms | Unix CLI on Linux (x86_64 and aarch64) and macOS (aarch64) | Windows support is confined to the native credential helper invoked through WSL interoperability. SSH and process replacement stay on Unix. |
-| Configuration | TOML / YAML / JSON / JSONC | Same `Config` struct via serde; validated identically across formats |
-| Bootstrap | Embedded `setup_devbox.sh.j2` rendered via `minijinja` | Ghostty terminfo installed server-side via `tic` |
-| Key storage | `FsKeyStore` at `~/.config/kleya/keys` (0700; pem 0600) | Ed25519, OpenSSH format, EC2-style MD5-of-DER-SPKI fingerprints |
-| Concurrency | `tokio` current-thread runtime | SIGINT propagates via `CancellationToken` → `Error::Cancelled` (exit 130) |
-| SSH attachment | [TCP and socket forwards, rsync push and optional session grants](06-launch-and-connect.md#argv-assembly) | [Session authorization](11-credentials-and-sso.md#session-provider-contract) is independent of provisioning. |
+| Cloud provider | Out-of-process `node-provider/v1` stdio JSON-RPC plugins (`kleya-node-aws` first) | AWS EC2/SSM/IAM/KMS isolated inside `kleya-node-aws`; bare-metal/macOS/container Nodes need zero compute plugin |
+| Platforms | Unix binaries on Linux (x86_64 and aarch64) and macOS (aarch64) | Windows support is confined to the native credential helper invoked through WSL interoperability |
+| Configuration | TOML / YAML / JSON / JSONC | Provider-neutral `Config` (`default_provider`, `capabilities`, `credentials`, opaque `providers`) validated identically across formats |
+| Bootstrap | Embedded AL2023 Node script + `kleya-bootstrap-assets` rendered inside `kleya-node-aws` | Installs `/opt/kleya/bin/{kleyad,kleya-noded,kleya}`, optional `kleya-enroll-aws`, optional `kleya-spaced` + `nfs-utils`, Ghostty terminfo, masks OpenSSH |
+| Key storage | Durable `Ed25519` + `ML-DSA-65` host keys in `kleyad`; Spaces `KeyEnvelope` in operator native stores | Legacy SSH keypair storage (`FsKeyStore`) and attachment removed |
+| Concurrency | `tokio` runtimes per daemon (`current_thread` in `kleya`/`kleyad`, multi-thread in `kleya-spaced`) | SIGINT propagates via `CancellationToken` → `Error::Cancelled` / `NodeWaitCancelled` (exit 130) |
+| Capabilities | `kleya-noded` (`kleya/node/1`) and `kleya-spaced` (`kleya/space/1`) over `kleyad` `AF_UNIX` bus (`v1`) | Independent failure domains; restarting `kleyad` or `kleya-noded` leaves active Space NFSv3 mounts alive |
 | Telemetry | `tracing` + `tracing-subscriber` | Default text; `--log-format json` switches layers |
-| Release | `cargo-dist`, tag-triggered | Targets: `{x86_64,aarch64}-unknown-linux-gnu`, `aarch64-apple-darwin`. The Linux installer requires glibc 2.34 (Amazon Linux 2023), checked against the built binaries. |
+| Release | `cargo-dist`, tag-triggered | Packages `kleya`, `kleyad`, `kleya-noded`, `kleya-spaced`, `kleya-node-aws`, and `kleya-enroll-aws` across `{x86_64,aarch64}-unknown-linux-gnu` and `aarch64-apple-darwin` under one `blake3.sum` manifest (Linux glibc 2.34 floor) |
 
 ---
 
@@ -116,18 +116,17 @@ Operators who drive agentic coding sessions on disposable cloud boxes need a rep
 
 **Assumptions**
 
-- The operator has working AWS credentials reachable through `aws-config`'s default chain (env vars, profile, SSO cached token, native `aws login` sessions, `credential_process` helpers, web-identity OIDC, or IMDS). Authentication itself happens outside kleya — `aws sso login`, `aws login`, `aws configure`, `aws-vault`, `granted`, etc. See [11-credentials-and-sso.md](11-credentials-and-sso.md).
-- Automatic template creation requires a default VPC and subnet. Missing resources produce `NoDefaultVpc` or `NoSubnetInDefaultVpc`.
-- The user's Ghostty client recognises `xterm-ghostty` locally; this design only installs the terminfo server-side.
-- Docker is available for running Floci in CI when the AWS-shaped test tier is enabled.
-- The operator's local clock is approximately correct (AWS SDK request signing depends on it).
+- Operators provisioning cloud Nodes have working provider credentials reachable through the selected `kleya-node-<provider>` plugin's SDK chain (for AWS: env vars, profile, SSO cached token, native `aws login` sessions, `credential_process`, web-identity OIDC, or IMDS). Authentication itself happens outside Kleya; see [11-credentials-and-sso.md](11-credentials-and-sso.md).
+- The user's Ghostty client recognises `xterm-ghostty` locally; Node bootstrap installs the terminfo server-side.
+- Docker is available for running Floci in CI when the AWS-shaped emulator tier is enabled.
+- The operator's local clock is approximately correct (AWS SDK request signing and grant expiry checks depend on it).
 
 **Decisions**
 
-- *Single-tool repo, single spec layer.* **All canonical specs live under `.specs/` with no per-app layer.** `kleya` is one CLI binary built from a four-crate workspace; the global / per-app split would be ceremony without a second app to anchor it.
+- *Layered component specs.* **Cross-cutting architecture, coding, terminal, credential, and shared-type contracts live at `.specs/`, while per-component specifications live under `.specs/{core,cli,nodes,spaces}/specs/`.** Keeping global rules at the root avoids duplicating policy across `kleya`, `kleyad`, `kleya-noded`, `kleya-spaced`, and provider plugins while giving each component its own bounded spec set and schema sidecar.
 - *No x86_64 macOS release.* **Releases are not built for `x86_64-apple-darwin`.** `kleya update` on a source build for it refuses with the list of released targets.
-- *Provider-neutral core.* **`kleya-core` never depends on `aws-sdk-*`.** This makes adding a non-AWS adapter a new sibling crate rather than a `kleya-core` refactor; see [architecture-principles.md](architecture-principles.md).
+- *Provider-neutral core.* **`kleya-core` never depends on `aws-sdk-*` or `iroh`.** Compute provider SDKs live in standalone `node-provider/v1` plugin binaries; see [architecture-principles.md](architecture-principles.md).
 
 **Open questions**
 
-- Should the default SSH ingress rule remain open to all IPv4 addresses?
+- (None at this stage.)

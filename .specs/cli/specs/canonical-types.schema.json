@@ -1,0 +1,103 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://kleya.dev/schemas/cli-canonical-types.schema.json",
+  "title": "kleya CLI canonical types",
+  "description": "Capability and plugin inventory, multi-binary update plan, and versioned JSON output envelopes emitted by the kleya CLI.",
+  "$defs": {
+    "CapabilityStatus": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["capability", "installed", "enabled", "running"],
+      "properties": {
+        "capability": { "$ref": "https://kleya.dev/schemas/canonical-types.schema.json#/$defs/CapabilityName" },
+        "installed": { "type": "boolean" },
+        "enabled": { "type": "boolean" },
+        "running": { "type": "boolean" },
+        "binary_path": { "type": ["string", "null"], "minLength": 1 },
+        "revision": { "type": ["string", "null"], "minLength": 1, "maxLength": 64 },
+        "alpn": {
+          "anyOf": [
+            { "type": "null" },
+            { "$ref": "https://kleya.dev/schemas/canonical-types.schema.json#/$defs/AlpnName" }
+          ]
+        },
+        "control_socket": { "type": ["string", "null"], "minLength": 1 }
+      }
+    },
+    "ProviderPluginStatus": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["provider", "binary_path", "protocol", "enrollment_modes"],
+      "properties": {
+        "provider": { "$ref": "https://kleya.dev/schemas/canonical-types.schema.json#/$defs/PluginName" },
+        "binary_path": { "type": "string", "minLength": 1 },
+        "protocol": { "const": "node-provider/v1" },
+        "version": { "type": ["string", "null"], "minLength": 1, "maxLength": 64 },
+        "enrollment_modes": {
+          "type": "array",
+          "minItems": 1,
+          "items": { "enum": ["secret", "fingerprint"] }
+        }
+      }
+    },
+    "BinaryUpdateEntry": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["binary", "target", "archive", "blake3", "action"],
+      "properties": {
+        "binary": {
+          "type": "string",
+          "pattern": "^kleya(|d|-noded|-spaced|-node-[a-z][a-z0-9-]{0,31}|-enroll-[a-z][a-z0-9-]{0,31}|-auth-[a-z][a-z0-9-]{0,31})$"
+        },
+        "target": { "enum": ["x86_64-unknown-linux-gnu", "aarch64-unknown-linux-gnu", "aarch64-apple-darwin"] },
+        "archive": { "type": "string", "minLength": 1 },
+        "blake3": { "$ref": "https://kleya.dev/schemas/canonical-types.schema.json#/$defs/Blake3Digest" },
+        "action": { "enum": ["replace", "stage-only", "unchanged"] }
+      }
+    },
+    "UpdatePlan": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["current_version", "target_version", "entries"],
+      "properties": {
+        "current_version": { "type": "string", "minLength": 1 },
+        "target_version": { "type": "string", "minLength": 1 },
+        "entries": {
+          "type": "array",
+          "minItems": 1,
+          "items": { "$ref": "#/$defs/BinaryUpdateEntry" }
+        }
+      }
+    },
+    "CliEnvelope": {
+      "description": "Versioned structured JSON output envelope for capability, plugin, and Space CLI commands.",
+      "oneOf": [
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["version", "items"],
+          "properties": {
+            "version": { "const": "1" },
+            "items": {
+              "type": "array",
+              "anyOf": [
+                { "items": { "$ref": "#/$defs/CapabilityStatus" } },
+                { "items": { "$ref": "#/$defs/ProviderPluginStatus" } },
+                { "items": { "type": "object" } }
+              ]
+            }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["version", "data"],
+          "properties": {
+            "version": { "const": "1" },
+            "data": { "type": "object" }
+          }
+        }
+      ]
+    }
+  }
+}

@@ -1,0 +1,105 @@
+# 02 — Logical Namespace and Version Control Semantics
+
+**Status:** Draft · **Date:** 2026-12-21 · **Owner:** Ant Stanley · **Scope:** spaces
+
+Every host mounts a Space as a single directory tree divided into the four consistency slices defined in [`01-domain-model.md`](01-domain-model.md) (see [`00-overview.md`](00-overview.md) for system shape). Slice rules align filesystem operations with Jujutsu (`jj`) and Git (`git`) on-disk invariants so concurrent multi-geo agents avoid lock contention and repository corruption.
+
+---
+
+## Responsibilities
+
+1. Route every path inside the mount to one of four deterministic slice types (`UnionCas`, `Coord`, `LeasedWorkspace`, `LocalScratch`).
+2. Maintain a headless backing repository under `repo/` shared by all workspaces under `ws/<workspace>/`.
+3. Keep platform-specific build outputs and local secrets isolated to the host that created them.
+4. Expose intentional cross-machine outputs under `artifacts/` and lightweight coordination files under `shared/`.
+
+---
+
+## Directory layout and slice routing
+
+```text
+<mount-root>/
+├── repo/                              # Headless repository (no root working copy)
+│   ├── .git/
+│   │   ├── objects/                   # Slice 1: UnionCas
+│   │   ├── refs/                      # Slice 2: Coord (git_lock.sealed on .lock)
+│   │   ├── packed-refs                # Slice 2: Coord (git_lock.sealed on .lock)
+│   │   ├── config                     # Slice 2: Coord (managed VCS guardrails)
+│   │   ├── kleya-space/allowed_signers # Slice 2: Coord (read-only synthesized OpenSSH allowed_signers)
+│   │   └── worktrees/<ws>/            # Slice 3: LeasedWorkspace(<ws>)
+│   └── .jj/
+│       └── repo/
+│           ├── store/                 # Slice 1: UnionCas (git_target -> ../../../.git)
+│           ├── op_store/              # Slice 1: UnionCas
+│           ├── index/                 # Slice 1: UnionCas
+│           ├── workspace_store/       # Slice 2: Coord (relative ../../../ws/<ws> map)
+│           └── op_heads/heads/        # Slice 2: Coord (OR-Set union)
+├── ws/
+│   ├── <ws>/                          # Slice 3: LeasedWorkspace(<ws>)
+│   │   └── target/, node_modules/...  # Slice 4: LocalScratch (.spaceignore)
+│   └── .quarantine/<ws>@epoch-<E>/    # Read-only fenced recovery trees
+├── artifacts/                         # Slice 1: UnionCas (publish-once outputs)
+└── shared/                            # Slice 2: Coord (blackboard and task claims)
+```
+
+Direct working-tree file creation at `repo/` outside `.git/` and `.jj/` returns `NFS3ERR_ACCES`. All checkouts reside under `ws/<ws>/`.
+
+---
+
+## Jujutsu (`jj workspace`) mechanics
+
+`kleya space ws create <space> <ws>` initializes `ws/<ws>/.jj/repo` containing the relative byte string `../../../repo/.jj/repo` (resolved relative to `ws/<ws>/.jj/`, with `repo/.jj/repo/store/git_target` pointing to `../../../.git`), registers `../../../ws/<ws>` in `repo/.jj/repo/workspace_store/`, and creates `ws/<ws>/.jj/working_copy/` inside Slice 3 (`LeasedWorkspace(<ws>)`).
+
+- Working-copy lock files (`working_copy.lock`), `checkout`, and `tree_state` remain private to `<ws>`'s single-writer lease.
+- New commits, trees, blobs, and operation records written under `repo/.jj/repo/store/`, `repo/.git/objects/`, `repo/.jj/repo/op_store/`, and `repo/.jj/repo/index/` replicate asynchronously as immutable Slice 1 objects.
+- Directory mutations in `repo/.jj/repo/op_heads/heads/` map to an Observed-Remove Set backed by AEAD-sealed `refs/op_heads/<op_mac>.sealed` objects in S3 (where `<op_mac>` is hex `blake3::keyed_hash(&k_name, op_id.as_bytes())` and the decrypted payload is a writer-signed `OpHeadRecord`) plus `AnnounceOpHeads` frames over `kleya/space/1`. Concurrent `jj` commands in different regions leave multiple head IDs present, which `jj` merges automatically on the next invocation using its operation DAG (`View::wc_commit_ids` keys working-copy commits by `WorkspaceId`).
+
+---
+
+## Git (`git worktree`) mechanics
+
+When Git worktrees are enabled on a Space (`--vcs git` or `--vcs both`), `kleya-spaced` enforces four invariants on `repo/.git/`:
+
+1. **Relative pointer paths.** `repo/.git/config` sets `worktree.useRelativePaths = true` (Git 2.48+). `ws/<ws>/.git` stores `gitdir: ../../repo/.git/worktrees/<ws>` and `repo/.git/worktrees/<ws>/gitdir` stores `../../../../ws/<ws>/.git` (with `commondir` set to `../..`) so mounts at `/Users/<op>/space/<name>` and `/home/ec2-user/space/<name>` resolve identically. If an older Git client writes an absolute host prefix matching the local mount root, `kleya-spaced` rewrites it to the matching relative form before snapshotting.
+2. **Lease-bound worktree index.** `repo/.git/worktrees/<ws>/` (`index`, `HEAD`, `logs/`, `commondir`) routes to `LeasedWorkspace(<ws>)`. `git status`, `git diff`, and `git add` run locally with zero network round trips.
+3. **Disabled background garbage collection.** `repo/.git/config` enforces `gc.auto = 0` and `maintenance.auto = false`. Worker hosts never unlink loose objects or rewrite packfiles implicitly; repository compaction runs only through `kleya space gc` holding `refs/git_lock.sealed` and retaining tombstoned objects for a grace epoch.
+4. **Coordinated ref locks with offline journal fallback.** Creating a `.lock` file under `repo/.git/refs/` or `repo/.git/packed-refs.lock` while online acquires `refs/git_lock.sealed` via S3 `If-None-Match: "*"` (`GIT_LOCK_TTL_SECONDS = 15`), flushes referenced Slice 1 objects before committing the ref rename, and deletes `refs/git_lock.sealed`. While offline, ref transitions `(ref_name, old_oid, new_oid)` record in the encrypted local journal and replay via compare-and-swap on reconnect; if `ref_name` moved away from `old_oid` remotely, `kleya-spaced` preserves `new_oid` at `refs/heads/space-diverged/<branch>-<endpoint_short>` without overwriting the remote ref.
+
+---
+
+## Unattended commit signing (`git` and `jj`)
+
+When `SpaceConfig.commit_signing` is `true` (default), acquiring or attaching a writer lease (`ws create`, `ws attach`, `space attach --node`) mints an ephemeral per-(workspace, epoch) composite `mldsa65-ed25519` subkey in `kleya-spaced`'s `Zeroizing` RAM (`cert_id = blake3::hash(b"kleya-space-commit-key-v1\0" || mldsa65_pub_1952b || ed25519_pub_32b)`), and publishes a signed `CommitSigningCert` to `commits/certs/<cert_mac>.sealed` (where `<cert_mac>` is hex `blake3::keyed_hash(&k_name, cert_id.as_bytes())`, attested either directly by the operator's root `HybridSigningPublicKey` or by the holder's writer `SpaceGrant`, with `expires_at` capped by `SpaceGrant.expires_at`).
+
+- `repo/.git/kleya-space/allowed_signers` is a deterministic read-only (`NFS3ERR_ROFS` on direct POSIX writes or unlinks) virtual `Coord` file synthesized locally by `kleya-spaced` from the verified `CommitSigningCert` set in `commits/certs/*.sealed` (ordered by `cert_id`, formatting `<author_email> namespaces="git",valid-after="<UTC>",valid-before="<UTC>" ssh-ed25519 <pub>`), eliminating multi-writer file races and unauthenticated signer injection.
+- `kleya space exec --space <space> --ws <ws>` configures `git` (`gpg.format = ssh`, `commit.gpgsign = true`, `user.signingkey = key::ssh-ed25519 <pub>`, `gpg.ssh.program` invoking `kleya space sign-commit`, `gpg.ssh.allowedSignersFile` pointing to `repo/.git/kleya-space/allowed_signers`) and `jj` (`signing.behavior = "own"`, `signing.backend = "ssh"`, `signing.key = "ssh-ed25519 <pub>"`, `signing.backends.ssh.program` invoking `kleya space sign-commit`, `signing.backends.ssh.allowed-signers` pointing to `repo/.git/kleya-space/allowed_signers`) through environment variables without writing private keys into the mount.
+- Because `git` and `jj` pass the unsigned commit buffer `P` to `sign-commit` on stdin and compute the VCS `commit_id` only after embedding the returned `SSHSIG`, `kleya-spaced` keys attestations on `payload_blake3 = blake3::hash(P)`. On each `-Y sign` request over `caps/spaces/<space>.sock`, `kleya-spaced` checks that its workspace lease epoch is still unfenced and `now < cert.expires_at`, emits a standard OpenSSH `SSHSIG` (`namespace = "git"`) from the subkey's `Ed25519` half (`sshsig_blake3 = blake3::hash(sshsig_pem_bytes)`), and records a detached `CommitAttestation` signed by `CommitSigningCert.commit_public_key` (`HybridSignature` over the `commit-attestation` CBOR transcript binding `cert_id`, `vcs`, `payload_blake3`, and `sshsig_blake3`, with optional `commit_id`) under `commits/sigs/<payload_mac>.sealed` (`<payload_mac> = hex(blake3::keyed_hash(&k_name, payload_blake3.as_bytes()))`, queued in the local encrypted journal while offline and flushed with Slice 1 objects before ref updates). `kleya space sign-commit` also implements `-Y find-principals`, `-Y check-novalidate`, and `-Y verify` against `allowed_signers` so `git log --show-signature`, `git verify-commit`, and `jj log` verify signatures inside `kleya space exec`.
+- Releasing a lease, unmounting, `SpaceGrant` expiry, or HTTP `412` epoch fencing immediately zeroizes the in-memory commit-signing private key. `kleya space verify-commit <space> <rev>` resolves `<rev>` via `kleya-spaced`, extracts its embedded `SSHSIG` and unsigned commit payload `P`, derives `payload_blake3` and `<payload_mac>`, fetches `commits/sigs/<payload_mac>.sealed` and `commits/certs/<cert_mac>.sealed`, and verifies (1) `CommitSigningCert`'s root or `SpaceGrant` `HybridSignature` chain back to `SpaceId`, (2) `CommitAttestation`'s `HybridSignature` under `commit_public_key`, and (3) the embedded `SSHSIG` over `P` under `commit_public_key`'s `Ed25519` half.
+
+---
+
+## Local scratch (Slice 4) and `/artifacts` (Slice 1)
+
+`.spaceignore` at `ws/<ws>/.spaceignore` (seeded with built-in defaults `**/target/`, `**/node_modules/`, `**/.venv/`, `**/__pycache__/`, `**/.pytest_cache/`, `**/*.local`, `**/.env.local`) marks matching subtrees as Slice 4 (`LocalScratch`).
+
+- Slice 4 paths exist inside the lease-holder's encrypted local NVMe upper extent store and remain invisible to snapshot hashing, S3 uploads, and remote read-only observers.
+- By default Slice 4 directories stay in-place inside `kleya-spaced`'s encrypted loopback upper store so tools sensitive to symlink `realpath` resolution (such as Node.js `node_modules`) see canonical paths and all local scratch bytes remain encrypted at rest under `kleya-spaced`'s memory-only key.
+- `kleya space scratch link <space> <ws> <relpath> [--unencrypted-host-scratch]` replaces a Slice 4 directory (such as `target`) with a native POSIX symlink to `/var/tmp/kleya-space/<space>/<ws>/<relpath>` so compiler `mmap` and linker writes bypass loopback TCP entirely. Because native `/var/tmp` files bypass `kleya-spaced` extent encryption and rely instead on host volume encryption (macOS FileVault or encrypted root EBS volumes on Kleya Nodes), `scratch link` requires interactive confirmation or `--unencrypted-host-scratch`, and `kleya space unmount` removes `/var/tmp/kleya-space/<space>/`.
+- Cross-machine build outputs and datasets publish explicitly into `artifacts/<path>` via atomic `RENAME3` or `kleya space artifact publish <space> <source-file> <artifact-relpath>`. Once published, files under `artifacts/` are immutable (`NFS3ERR_ROFS` on in-place modification; replacement uses temp write + rename or a new versioned path).
+
+---
+
+## Assumptions and open questions
+
+**Assumptions**
+
+- Git 2.48 or newer and `jj` are installed on Kleya Nodes by the bootstrap template; the VFS relative-path normalizer covers older local Git installations on operator laptops.
+
+**Decisions**
+
+- *Headless `repo/` directory.* **Forbid a working-tree checkout in `repo/`.** Eliminates contention on a root `.git/index` and colocated `.git/HEAD` across machines.
+- *In-place scratch default with opt-in symlink escape.* **Keep `node_modules/` in-place in the local upper store and reserve native `/var/tmp` symlinks for explicit `scratch link` targets.** Node's module resolver resolves symlinks by default and breaks peer-dependency lookup when `node_modules` points outside the project hierarchy.
+
+**Open questions**
+
+- (None at this stage.)

@@ -1,0 +1,522 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://kleya.dev/schemas/core-canonical-types.schema.json",
+  "title": "kleyad core canonical types",
+  "description": "Host bindings, kleya/core/1 wire frames, enroll-provider/v1 helper frames, and Unix-socket capability bus IPC v1 definitions for kleyad.",
+  "$defs": {
+    "NodeKind": {
+      "type": "string",
+      "enum": ["aws-ec2", "bare-metal", "macos", "container"]
+    },
+    "CapabilityAuthPolicy": {
+      "type": "string",
+      "enum": ["paired-controller-only", "capability-e2e"]
+    },
+    "HostBinding": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "node_kind",
+        "provider",
+        "scope",
+        "host_id",
+        "nonce",
+        "controller",
+        "node_endpoint",
+        "enrollment",
+        "state"
+      ],
+      "properties": {
+        "node_kind": { "$ref": "#/$defs/NodeKind" },
+        "provider": { "$ref": "https://kleya.dev/schemas/canonical-types.schema.json#/$defs/PluginName" },
+        "scope": { "type": "string", "minLength": 1, "description": "Provider account/region or operator scope identifier." },
+        "host_id": { "type": "string", "minLength": 1 },
+        "nonce": { "$ref": "https://kleya.dev/schemas/canonical-types.schema.json#/$defs/Blake3Digest" },
+        "delivery_key": { "type": "string", "minLength": 1 },
+        "controller": { "$ref": "https://kleya.dev/schemas/canonical-types.schema.json#/$defs/IrohEndpointId" },
+        "node_endpoint": {
+          "anyOf": [
+            { "type": "null" },
+            { "$ref": "https://kleya.dev/schemas/canonical-types.schema.json#/$defs/IrohEndpointId" }
+          ]
+        },
+        "node_pqc": { "$ref": "https://kleya.dev/schemas/canonical-types.schema.json#/$defs/Blake3Digest" },
+        "pairing_key": { "$ref": "https://kleya.dev/schemas/canonical-types.schema.json#/$defs/Blake3Digest" },
+        "enrollment": { "enum": ["secret", "fingerprint"] },
+        "state": { "enum": ["pending", "paired", "revoked"] }
+      },
+      "dependentRequired": {
+        "node_pqc": ["pairing_key"],
+        "pairing_key": ["node_pqc"]
+      },
+      "allOf": [
+        {
+          "if": {
+            "required": ["state"],
+            "properties": { "state": { "const": "pending" } }
+          },
+          "then": {
+            "properties": { "node_endpoint": { "type": "null" } },
+            "not": {
+              "anyOf": [
+                { "required": ["node_pqc"] },
+                { "required": ["pairing_key"] }
+              ]
+            }
+          },
+          "else": {
+            "required": ["node_pqc", "pairing_key"],
+            "properties": {
+              "node_endpoint": { "$ref": "https://kleya.dev/schemas/canonical-types.schema.json#/$defs/IrohEndpointId" }
+            }
+          }
+        },
+        {
+          "if": {
+            "required": ["state", "enrollment"],
+            "properties": {
+              "state": { "const": "pending" },
+              "enrollment": { "const": "secret" }
+            }
+          },
+          "then": { "required": ["delivery_key"] }
+        }
+      ]
+    },
+    "RemoteCoreOptions": {
+      "type": "object",
+      "description": "Optional controller parameters attached to BusRequest::RemoteCoreRequest.",
+      "additionalProperties": false,
+      "properties": {
+        "fingerprint": {
+          "anyOf": [
+            { "type": "null" },
+            { "$ref": "https://kleya.dev/schemas/canonical-types.schema.json#/$defs/Blake3Digest" }
+          ]
+        },
+        "target_endpoint": {
+          "anyOf": [
+            { "type": "null" },
+            { "$ref": "https://kleya.dev/schemas/canonical-types.schema.json#/$defs/IrohEndpointId" }
+          ]
+        },
+        "provider_config": { "type": ["object", "null"] },
+        "install_binary_path": { "type": ["string", "null"], "minLength": 1 },
+        "direct_addrs": {
+          "type": "array",
+          "items": { "type": "string", "minLength": 1 }
+        }
+      }
+    },
+    "EnrollOpenRequest": {
+      "type": "object",
+      "description": "One-shot stdin JSON-RPC request from kleyad to kleya-enroll-<provider> on first boot.",
+      "additionalProperties": false,
+      "required": ["protocol", "delivery_key", "host_id", "nonce", "controller", "node_endpoint", "envelope_b64"],
+      "properties": {
+        "protocol": { "const": "enroll-provider/v1" },
+        "delivery_key": { "type": "string", "minLength": 1 },
+        "host_id": { "type": "string", "minLength": 1 },
+        "nonce": { "$ref": "https://kleya.dev/schemas/canonical-types.schema.json#/$defs/Blake3Digest" },
+        "controller": { "$ref": "https://kleya.dev/schemas/canonical-types.schema.json#/$defs/IrohEndpointId" },
+        "node_endpoint": { "$ref": "https://kleya.dev/schemas/canonical-types.schema.json#/$defs/IrohEndpointId" },
+        "envelope_b64": { "type": "string", "minLength": 1 }
+      }
+    },
+    "EnrollOpenResponse": {
+      "description": "One-shot stdout JSON-RPC reply from kleya-enroll-<provider> to kleyad.",
+      "oneOf": [
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["kind", "secret_b64"],
+          "properties": {
+            "kind": { "const": "secret" },
+            "secret_b64": { "type": "string", "minLength": 44, "maxLength": 44 }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["kind", "reason"],
+          "properties": {
+            "kind": { "const": "error" },
+            "reason": { "type": "string", "minLength": 1 }
+          }
+        }
+      ]
+    },
+    "CapabilityDescriptor": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["capability", "instance", "alpn", "auth_policy", "control_socket", "revision", "ipc_version"],
+      "properties": {
+        "capability": { "$ref": "https://kleya.dev/schemas/canonical-types.schema.json#/$defs/CapabilityName" },
+        "instance": { "type": "string", "pattern": "^[a-z0-9][a-z0-9_-]{0,62}$" },
+        "alpn": { "$ref": "https://kleya.dev/schemas/canonical-types.schema.json#/$defs/AlpnName" },
+        "route_key": {
+          "anyOf": [
+            { "type": "null" },
+            { "$ref": "https://kleya.dev/schemas/canonical-types.schema.json#/$defs/Blake3Digest" }
+          ]
+        },
+        "auth_policy": { "$ref": "#/$defs/CapabilityAuthPolicy" },
+        "control_socket": { "type": "string", "minLength": 1 },
+        "revision": { "type": "string", "minLength": 1, "maxLength": 64 },
+        "ipc_version": { "$ref": "https://kleya.dev/schemas/canonical-types.schema.json#/$defs/IpcVersion" }
+      }
+    },
+    "StreamClaimToken": {
+      "type": "string",
+      "description": "Single-use 32-byte random hex token claiming one bridged QUIC stream on kleyad-streams.sock.",
+      "pattern": "^[0-9a-f]{64}$"
+    },
+    "BusHello": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["ipc_version", "client_kind", "revision"],
+      "properties": {
+        "ipc_version": { "$ref": "https://kleya.dev/schemas/canonical-types.schema.json#/$defs/IpcVersion" },
+        "client_kind": { "enum": ["cli", "capability"] },
+        "revision": { "type": "string", "minLength": 1, "maxLength": 64 }
+      }
+    },
+    "BusRequest": {
+      "oneOf": [
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["kind", "descriptor"],
+          "properties": {
+            "kind": { "const": "register-capability" },
+            "descriptor": { "$ref": "#/$defs/CapabilityDescriptor" }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["kind", "capability", "instance"],
+          "properties": {
+            "kind": { "const": "unregister-capability" },
+            "capability": { "$ref": "https://kleya.dev/schemas/canonical-types.schema.json#/$defs/CapabilityName" },
+            "instance": { "type": "string", "minLength": 1 }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["kind"],
+          "properties": { "kind": { "const": "list-capabilities" } }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["kind"],
+          "properties": { "kind": { "const": "host-info" } }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["kind", "peer", "alpn"],
+          "properties": {
+            "kind": { "const": "dial-peer" },
+            "peer": { "$ref": "https://kleya.dev/schemas/canonical-types.schema.json#/$defs/IrohEndpointId" },
+            "alpn": { "$ref": "https://kleya.dev/schemas/canonical-types.schema.json#/$defs/AlpnName" },
+            "route_key": {
+              "anyOf": [
+                { "type": "null" },
+                { "$ref": "https://kleya.dev/schemas/canonical-types.schema.json#/$defs/Blake3Digest" }
+              ]
+            },
+            "relay_url": { "type": ["string", "null"], "format": "uri" },
+            "direct_addrs": {
+              "type": "array",
+              "items": { "type": "string", "minLength": 1 }
+            }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["kind", "session_id"],
+          "properties": {
+            "kind": { "const": "close-session" },
+            "session_id": { "type": "string", "minLength": 1 }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["kind", "session_id", "direction"],
+          "properties": {
+            "kind": { "const": "open-stream" },
+            "session_id": { "type": "string", "minLength": 1 },
+            "direction": { "enum": ["bi", "uni"] },
+            "role": { "type": ["integer", "null"], "minimum": 0, "maximum": 255 }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["kind", "binding", "frame"],
+          "properties": {
+            "kind": { "const": "remote-core-request" },
+            "binding": { "$ref": "#/$defs/HostBinding" },
+            "frame": { "$ref": "#/$defs/CoreFrame" },
+            "options": { "$ref": "#/$defs/RemoteCoreOptions" }
+          }
+        }
+      ]
+    },
+    "BusResponse": {
+      "oneOf": [
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["kind"],
+          "properties": { "kind": { "const": "ok" } }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["kind", "capabilities"],
+          "properties": {
+            "kind": { "const": "capabilities" },
+            "capabilities": {
+              "type": "array",
+              "items": { "$ref": "#/$defs/CapabilityDescriptor" }
+            }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["kind", "endpoint_id", "pqc_digest", "fingerprint", "revision"],
+          "properties": {
+            "kind": { "const": "host-info" },
+            "endpoint_id": { "$ref": "https://kleya.dev/schemas/canonical-types.schema.json#/$defs/IrohEndpointId" },
+            "pqc_digest": { "$ref": "https://kleya.dev/schemas/canonical-types.schema.json#/$defs/Blake3Digest" },
+            "fingerprint": { "$ref": "https://kleya.dev/schemas/canonical-types.schema.json#/$defs/Blake3Digest" },
+            "revision": { "type": "string", "minLength": 1, "maxLength": 64 }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["kind", "session_id", "peer", "channel_binding"],
+          "properties": {
+            "kind": { "const": "session-opened" },
+            "session_id": { "type": "string", "minLength": 1 },
+            "peer": { "$ref": "https://kleya.dev/schemas/canonical-types.schema.json#/$defs/IrohEndpointId" },
+            "channel_binding": { "$ref": "https://kleya.dev/schemas/canonical-types.schema.json#/$defs/Blake3Digest" },
+            "verified_peer_pqc": {
+              "anyOf": [
+                { "type": "null" },
+                { "$ref": "https://kleya.dev/schemas/canonical-types.schema.json#/$defs/Blake3Digest" }
+              ]
+            }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["kind", "session_id", "stream_id", "direction", "claim_token"],
+          "properties": {
+            "kind": { "const": "stream-ready" },
+            "session_id": { "type": "string", "minLength": 1 },
+            "stream_id": { "type": "integer", "minimum": 0 },
+            "direction": { "enum": ["bi", "uni"] },
+            "role": { "type": ["integer", "null"], "minimum": 0, "maximum": 255 },
+            "claim_token": { "$ref": "#/$defs/StreamClaimToken" }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["kind", "frame"],
+          "properties": {
+            "kind": { "const": "remote-core-reply" },
+            "frame": { "$ref": "#/$defs/CoreFrame" },
+            "binding": {
+              "anyOf": [
+                { "type": "null" },
+                { "$ref": "#/$defs/HostBinding" }
+              ]
+            }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["kind", "code", "reason"],
+          "properties": {
+            "kind": { "const": "error" },
+            "code": { "enum": ["invalid", "busy", "unauthorized", "not-found", "stale", "io"] },
+            "reason": { "type": "string", "minLength": 1 }
+          }
+        }
+      ]
+    },
+    "CoreFrame": {
+      "description": "Control frames exchanged over ALPN kleya/core/1 between a controller kleyad and a Node kleyad.",
+      "oneOf": [
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["kind", "host_id", "nonce", "boot"],
+          "properties": {
+            "kind": { "const": "hello" },
+            "host_id": { "type": "string", "minLength": 1 },
+            "nonce": { "$ref": "https://kleya.dev/schemas/canonical-types.schema.json#/$defs/Blake3Digest" },
+            "boot": { "type": "string", "minLength": 1 }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["kind", "kem_pub", "challenge"],
+          "properties": {
+            "kind": { "const": "challenge" },
+            "kem_pub": { "type": "string", "minLength": 1 },
+            "envelope": { "type": ["string", "null"] },
+            "challenge": { "$ref": "https://kleya.dev/schemas/canonical-types.schema.json#/$defs/Blake3Digest" }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["kind", "kem_ct", "pqc_pub", "pqc_sig", "mode", "tag"],
+          "properties": {
+            "kind": { "const": "proof" },
+            "kem_ct": { "type": "string", "minLength": 1 },
+            "pqc_pub": { "type": "string", "minLength": 1 },
+            "pqc_sig": { "type": "string", "minLength": 1 },
+            "mode": { "enum": ["pending", "paired"] },
+            "tag": { "$ref": "https://kleya.dev/schemas/canonical-types.schema.json#/$defs/Blake3Digest" }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["kind", "method", "tag"],
+          "properties": {
+            "kind": { "const": "commit" },
+            "method": { "enum": ["secret", "fingerprint"] },
+            "tag": { "$ref": "https://kleya.dev/schemas/canonical-types.schema.json#/$defs/Blake3Digest" }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["kind"],
+          "properties": { "kind": { "const": "paired" } }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["kind"],
+          "properties": { "kind": { "const": "list-capabilities" } }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["kind", "capabilities"],
+          "properties": {
+            "kind": { "const": "capabilities" },
+            "capabilities": {
+              "type": "array",
+              "items": { "$ref": "#/$defs/CapabilityDescriptor" }
+            }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["kind", "capability", "instance", "payload_b64"],
+          "properties": {
+            "kind": { "const": "capability-control" },
+            "capability": { "$ref": "https://kleya.dev/schemas/canonical-types.schema.json#/$defs/CapabilityName" },
+            "instance": { "type": "string", "pattern": "^[a-z0-9][a-z0-9_-]{0,62}$" },
+            "payload_b64": { "type": "string", "minLength": 1 }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["kind", "payload_b64"],
+          "properties": {
+            "kind": { "const": "capability-control-reply" },
+            "payload_b64": { "type": "string", "minLength": 1 }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["kind"],
+          "properties": { "kind": { "const": "ok" } }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["kind", "code", "reason"],
+          "properties": {
+            "kind": { "const": "error" },
+            "code": { "enum": ["invalid", "unauthorized", "not-found", "io"] },
+            "reason": { "type": "string", "minLength": 1 }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["kind", "capability", "size", "blake3", "revision", "restart_mode"],
+          "properties": {
+            "kind": { "const": "install-capability" },
+            "capability": { "$ref": "https://kleya.dev/schemas/canonical-types.schema.json#/$defs/CapabilityName" },
+            "size": { "type": "integer", "minimum": 1, "maximum": 268435456 },
+            "blake3": { "$ref": "https://kleya.dev/schemas/canonical-types.schema.json#/$defs/Blake3Digest" },
+            "revision": { "type": "string", "minLength": 1, "maxLength": 64 },
+            "restart_mode": { "enum": ["restart-unit", "stage-only"] }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["kind", "capability", "instance"],
+          "properties": {
+            "kind": { "const": "enable-capability" },
+            "capability": { "$ref": "https://kleya.dev/schemas/canonical-types.schema.json#/$defs/CapabilityName" },
+            "instance": { "type": "string", "minLength": 1 }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["kind", "capability", "instance"],
+          "properties": {
+            "kind": { "const": "disable-capability" },
+            "capability": { "$ref": "https://kleya.dev/schemas/canonical-types.schema.json#/$defs/CapabilityName" },
+            "instance": { "type": "string", "minLength": 1 }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["kind"],
+          "properties": { "kind": { "const": "park" } }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["kind"],
+          "properties": { "kind": { "const": "parked" } }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["kind"],
+          "properties": { "kind": { "const": "revoke" } }
+        }
+      ]
+    }
+  }
+}

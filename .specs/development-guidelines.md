@@ -1,8 +1,8 @@
 # Development guidelines
 
-**Status:** Draft · **Date:** 2026-12-20 · **Owner:** Ant Stanley · **Scope:** Repo-wide
+**Status:** Draft · **Date:** 2026-12-21 · **Owner:** Ant Stanley · **Scope:** Repo-wide
 
-Rust contributions follow Tiger Style. These rules apply across the four workspace crates.
+Rust contributions follow Tiger Style. These rules apply across all workspace crates.
 [Architecture](architecture-principles.md) defines ownership. [Testing](08-testing.md) records actual coverage mechanisms.
 
 ## Toolchain
@@ -30,7 +30,7 @@ Keep resource use bounded and failure paths explicit. Prefer simple iteration to
 
 Validate file contents, CLI values, provider responses and stored key material at entry.
 Use typed values across service boundaries. Check required response fields even on successful SDK calls.
-Treat duplicate-resource replies according to the [provider contract](04-provider-port.md).
+Treat duplicate-resource replies according to the [compute provider contract](nodes/specs/05-compute-provider-plugins.md).
 
 ### Assertions in Rust
 
@@ -102,8 +102,7 @@ Explain invariants, side effects and errors on public APIs. Update contracts, ex
 ## Repository hygiene
 
 Keep Cargo.lock aligned with dependency changes. Exclude credentials, private keys, build artifacts
-and local config. Never log secrets or full SSH argument lists. Explicit `connect --print`
-output is a user-requested result and can contain local paths and operator-supplied arguments.
+and local config. Never log secrets, private key material, or unredacted session grant values.
 
 Keep every specification under [`.specs/`](README.md). Put proposals in [changes/](changes/).
 When a proposal lands, fold the outcome into the relevant pages. For withdrawals, record

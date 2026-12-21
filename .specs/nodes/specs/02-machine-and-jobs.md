@@ -1,0 +1,35 @@
+# 02 — Machine Settings, Jobs and Terminal Adapters
+
+**Status:** Draft · **Date:** 2026-12-21 · **Owner:** Ant Stanley · **Scope:** nodes
+
+`kleya-noded` owns persistent `RemoteMachine` configuration, snapshot `RemoteJob` execution, and external `TerminalAdapter` creation using the canonical schemas in [`../../canonical-types.schema.json`](../../canonical-types.schema.json).
+
+---
+
+## Machine settings (`RemoteMachine`)
+
+`RemoteMachine` is a full replacement document (`<= 1 MiB`, strict UTF-8 JSON, no unknown fields, duplicate keys, or NULs). Omitted `cwd` means home, `env` and `files` default to empty, and absent/null `terminal` means none. Managed file keys require a literal `.config/` prefix under the development user's home (excluding Kleya state) and reject absolute paths, traversal, symlinks, and unmanaged collisions. `kleya-noded` verifies `Payload.blake3`, stages privately, checks existing managed file digests against local edits, writes owner-only replacements, removes omitted unchanged managed files, journals transitions for crash rollback before serving work, and activates the revision by content digest across reboots.
+
+## Job execution (`RemoteJob`)
+
+`RemoteJob` (`<= 64 KiB` JSON plus optional relative regular script `<= 1 MiB`) verifies declared lengths and 64-hex `BLAKE3` digests (`Payload.blake3`) before staging. Omitted `cwd` inherits active machine `cwd` or home, resolved strictly within home with no symlink escape. Steps execute with `HOME`, `USER`, `LANG`, and tool `PATH` (never inheriting controller, SSH, AWS, or session credentials), running the optional script via `/bin/bash -e` followed by `RemoteArgv` entries in order with stdin closed. Stop at first failure and clean up staged inputs.
+
+## Terminal adapters (`TerminalAdapter`)
+
+A `TerminalAdapter` in `RemoteMachine` launches a remote terminal executable via literal argv (never through a shell), returning either a one-line reference or a Rex JSON session ID within 30 seconds (`<= 64 KiB` output, no control characters). On the controller side, `kleya node terminal HANDLE --local-adapter FILE -- PROGRAM [ARG...]` reads a trusted local adapter JSON (`<= 1 MiB`) and spawns the local terminal running `kleya node harness --pty` pinned to the resolved provider context, immutable host ID, and verified scope (`--expected-account` and `KLEYA_EXPECTED_ACCOUNT`).
+
+---
+
+## Assumptions and open questions
+
+**Assumptions**
+
+- Optional external terminals such as Rex are installed independently on the target host before `kleya node terminal` invokes them.
+
+**Decisions**
+
+- *Preserve `RemoteMachine`, `RemoteJob`, and `TerminalAdapter` schemas verbatim.* **Keep existing validated document shapes unchanged across the `kleya-noded` extraction.** Avoids gratuitous churn for operator JSON files while isolating execution in `node-daemon`.
+
+**Open questions**
+
+- (None at this stage.)
