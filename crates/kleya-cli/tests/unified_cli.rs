@@ -500,6 +500,8 @@ async fn full_cli_to_kleyad_to_noded_loopback_e2e() {
     let node_run = tmp.path().join("node-run");
     let node_home = tmp.path().join("node-home");
     let daemon_machine_state = tmp.path().join("noded-state");
+    kleya_net::storage::private_dir(&ctrl_state).unwrap();
+    kleya_net::storage::private_dir(&node_state).unwrap();
     fs::create_dir_all(&node_home).unwrap();
 
     let ctrl_id = Arc::new(HostIdentity::load_or_create(&ctrl_state, true).unwrap());
