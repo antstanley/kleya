@@ -313,6 +313,7 @@ pub enum NodeCommand {
         argv: Vec<String>,
     },
     /// Pair a Node by out-of-band BLAKE3 fingerprint (cloud or bare-metal)
+    #[command(override_usage = "kleya node enroll [OPTIONS] <HANDLE>\n       --fingerprint <HEX>")]
     Enroll {
         /// Node name or host ID
         handle: String,
@@ -507,6 +508,7 @@ pub enum SpaceCommand {
     /// OpenSSH ssh-keygen -Y compatible commit signing shim for git and jj
     SignCommit(SignCommitArgs),
     /// Run a child command with scoped Space workspace credentials
+    #[command(override_usage = "kleya space exec [OPTIONS] --ws <WS> <NAME>\n       -- <ARGV>...")]
     Exec {
         /// Space handle
         name: String,
@@ -599,6 +601,7 @@ pub enum SpaceArtifactCommand {
         json: bool,
     },
     /// Copy a published artifact out of a mounted Space
+    #[command(override_usage = "kleya space artifact get [OPTIONS] <NAME> <KEY>\n       <DEST>")]
     Get {
         /// Space handle
         name: String,
@@ -612,6 +615,9 @@ pub enum SpaceArtifactCommand {
 #[derive(Subcommand, Debug)]
 pub enum SpaceCredsCommand {
     /// Authorize session presets and install a root-signed SealedCredentials packet
+    #[command(
+        override_usage = "kleya space creds sync [OPTIONS] <NAME>\n       --preset <PRESETS>"
+    )]
     Sync {
         /// Space handle
         name: String,

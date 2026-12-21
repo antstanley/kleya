@@ -9,6 +9,7 @@ use node_core::{
     decode_rpc_line, encode_rpc_line, NodeLaunchSpec, NodeProviderInfo, NodeProviderRequest,
     NodeProviderResponse, ProviderErrorCode, ProviderNode, ProviderNodeId, NODE_PROVIDER_PROTOCOL,
 };
+use rustix::process::{kill_process_group, Pid, Signal};
 use std::{
     fs,
     path::{Path, PathBuf},
@@ -132,7 +133,8 @@ impl NodeProviderClient {
     /// Spawn a verified `kleya-node-<provider>` executable for this command invocation.
     pub fn spawn(provider: PluginName, binary: &Path) -> Result<Self> {
         let mut cmd = Command::new(binary);
-        cmd.stdin(Stdio::piped())
+        cmd.process_group(0)
+            .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::inherit())
             .kill_on_drop(true);
@@ -226,13 +228,26 @@ impl NodeProviderClient {
         }
         self.stdin = None;
         let _ = tokio::time::timeout(CANCEL_SHUTDOWN_GRACE, self.child.wait()).await;
+        self.kill_group();
         let _ = self.child.kill().await;
+    }
+
+    fn kill_group(&self) {
+        if let Some(pid) = self
+            .child
+            .id()
+            .and_then(|id| i32::try_from(id).ok())
+            .and_then(Pid::from_raw)
+        {
+            let _ = kill_process_group(pid, Signal::KILL);
+        }
     }
 
     /// Close stdin cleanly and await plugin exit.
     pub async fn shutdown(mut self) -> Result<()> {
         self.stdin = None;
         let _ = tokio::time::timeout(CANCEL_SHUTDOWN_GRACE, self.child.wait()).await;
+        self.kill_group();
         let _ = self.child.kill().await;
         Ok(())
     }
@@ -522,7 +537,9 @@ while IFS= read -r line; do
       echo '{"kind":"nodes","id":2,"nodes":[{"provider":"mock","scope":"lab","node_id":"node-1","name":"alpha","state":"running","managed":true,"summary":"x86_64"}]}'
       ;;
     *wait-running*)
-      sleep 10
+      read -r cancel_line
+      echo '{"kind":"ok","id":4}'
+      exit 0
       ;;
     *cancel*)
       echo '{"kind":"ok","id":4}'
