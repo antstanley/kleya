@@ -1350,7 +1350,7 @@ async fn causal_spack_before_snap_flush_s3_range_hydration_when_kleyad_offline_a
         .create(
             ws_ino,
             "large.bin",
-            CreateHow3::Unchecked(default_sattr.clone()),
+            CreateHow3::Unchecked(default_sattr),
             0,
             0,
         )
@@ -1362,7 +1362,7 @@ async fn causal_spack_before_snap_flush_s3_range_hydration_when_kleyad_offline_a
         .create(
             ws_ino,
             "note.txt",
-            CreateHow3::Unchecked(default_sattr.clone()),
+            CreateHow3::Unchecked(default_sattr),
             0,
             0,
         )
@@ -1378,7 +1378,7 @@ async fn causal_spack_before_snap_flush_s3_range_hydration_when_kleyad_offline_a
         .create(
             target_dir_ino,
             "ignored.o",
-            CreateHow3::Unchecked(default_sattr.clone()),
+            CreateHow3::Unchecked(default_sattr),
             0,
             0,
         )
@@ -1493,7 +1493,7 @@ async fn causal_spack_before_snap_flush_s3_range_hydration_when_kleyad_offline_a
         .create(
             ws_a_ino,
             "uncommitted.txt",
-            CreateHow3::Unchecked(default_sattr.clone()),
+            CreateHow3::Unchecked(default_sattr),
             0,
             0,
         )
@@ -1524,7 +1524,7 @@ async fn causal_spack_before_snap_flush_s3_range_hydration_when_kleyad_offline_a
         .create(
             ws_b_ino,
             "winner.txt",
-            CreateHow3::Unchecked(default_sattr.clone()),
+            CreateHow3::Unchecked(default_sattr),
             0,
             0,
         )

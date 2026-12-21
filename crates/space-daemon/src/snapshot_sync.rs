@@ -215,13 +215,12 @@ pub async fn build_and_upload_workspace_snapshot(
 ) -> Result<(Blake3Digest, SnapshotBundle)> {
     let ws_rel = format!("ws/{}", params.workspace);
     let mut collector = TreeCollector::new(params.vfs, params.ignore);
-    let root_tree = match params.vfs.lookup_rel_path(&ws_rel)? {
-        Some(dir_ino) => collector.collect_dir(dir_ino, &ws_rel, 0)?,
-        None => {
-            let empty_digest = hash_directory(&[])?;
-            collector.directories.insert(empty_digest, Vec::new());
-            empty_digest
-        }
+    let root_tree = if let Some(dir_ino) = params.vfs.lookup_rel_path(&ws_rel)? {
+        collector.collect_dir(dir_ino, &ws_rel, 0)?
+    } else {
+        let empty_digest = hash_directory(&[])?;
+        collector.directories.insert(empty_digest, Vec::new());
+        empty_digest
     };
 
     // Causal Step 1: seal and upload all `.spack` packlets BEFORE uploading `.snap`.

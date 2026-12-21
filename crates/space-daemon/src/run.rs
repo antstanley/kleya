@@ -25,7 +25,7 @@ pub struct RunningDaemon {
     registration_task: JoinHandle<()>,
     ipc_task: JoinHandle<()>,
     expiry_task: JoinHandle<()>,
-    _instance_lock: Flock<File>,
+    instance_lock: Flock<File>,
 }
 
 impl RunningDaemon {
@@ -64,7 +64,7 @@ impl RunningDaemon {
         let _ = self.registration_task.await;
         let _ = self.expiry_task.await;
         let res = self.daemon.shutdown_cleanup().await;
-        drop(self._instance_lock);
+        drop(self.instance_lock);
         res
     }
 }
@@ -157,7 +157,7 @@ pub fn start(options: DaemonOptions, shutdown: CancellationToken) -> Result<Runn
         registration_task,
         ipc_task,
         expiry_task,
-        _instance_lock: instance_lock,
+        instance_lock,
     })
 }
 

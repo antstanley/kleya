@@ -947,35 +947,55 @@ impl SpaceDaemon {
                 winning_lease,
                 ..
             } => {
-                // HTTP 412 epoch advance: fence local workspace ROFS, zeroize commit signer,
-                // preserve orphaned tree under `ws/.quarantine/<ws>@epoch-<old>/`, and adopt winning snapshot.
-                attached.vfs.fence_workspace(workspace);
-                attached.leases.remove(workspace);
-                let quarantine_dir = format!(
-                    "ws/.quarantine/{workspace}@epoch-{}",
-                    quarantine.fenced_epoch
-                );
-                let _ = materialize_bundle_into_vfs(&attached.vfs, &bundle, &quarantine_dir);
-                let ws_dir = format!("ws/{workspace}");
-                let _ = hydrate_snapshot_into_vfs(
-                    &attached.vfs,
-                    &self.mesh,
-                    attached.store.as_ref(),
-                    &subkeys.domain_keys,
-                    attached.config.space_id,
-                    &subkeys.root_public_key,
+                self.apply_fenced_quarantine(
+                    attached,
+                    &subkeys,
+                    workspace,
+                    &bundle,
+                    quarantine.fenced_epoch,
+                    winning_lease.epoch,
                     &winning_lease.root_snapshot,
-                    &ws_dir,
+                    now,
                 )
-                .await;
-                self.publish_peer_presence(attached, now).await;
-                Err(SpaceError::LeaseFenced {
-                    workspace: workspace.to_string(),
-                    local_epoch: quarantine.fenced_epoch,
-                    remote_epoch: winning_lease.epoch,
-                })
+                .await
             }
         }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn apply_fenced_quarantine(
+        &self,
+        attached: &mut AttachedSpace,
+        subkeys: &AttachSubkeys,
+        workspace: &WorkspaceName,
+        orphaned_bundle: &space_core::merkle::SnapshotBundle,
+        fenced_epoch: u64,
+        winning_epoch: u64,
+        winning_snapshot: &Blake3Digest,
+        now: u64,
+    ) -> Result<Blake3Digest> {
+        attached.vfs.fence_workspace(workspace);
+        attached.leases.remove(workspace);
+        let quarantine_dir = format!("ws/.quarantine/{workspace}@epoch-{fenced_epoch}");
+        let _ = materialize_bundle_into_vfs(&attached.vfs, orphaned_bundle, &quarantine_dir);
+        let ws_dir = format!("ws/{workspace}");
+        let _ = hydrate_snapshot_into_vfs(
+            &attached.vfs,
+            &self.mesh,
+            attached.store.as_ref(),
+            &subkeys.domain_keys,
+            attached.config.space_id,
+            &subkeys.root_public_key,
+            winning_snapshot,
+            &ws_dir,
+        )
+        .await;
+        self.publish_peer_presence(attached, now).await;
+        Err(SpaceError::LeaseFenced {
+            workspace: workspace.to_string(),
+            local_epoch: fenced_epoch,
+            remote_epoch: winning_epoch,
+        })
     }
 
     async fn release_all_leases(&self, attached: &mut AttachedSpace) -> Result<()> {
@@ -1062,36 +1082,33 @@ impl SpaceDaemon {
             &subkeys.domain_keys,
             attached.store.as_ref(),
         );
-        let (lease, etag, hydrate_existing) = match mgr.fetch(&workspace, now).await? {
-            None => {
-                let (lease, etag) = mgr
-                    .create_initial(
-                        &self.member_signer,
-                        Some(attached.grant.clone()),
-                        workspace.clone(),
-                        Some(attached.host_endpoint),
-                        mode,
-                        attached.default_vcs,
-                        empty_workspace_digest(),
-                        signed_at,
-                    )
-                    .await?;
-                (lease, etag, false)
-            }
-            Some(_) => {
-                let (lease, etag) = mgr
-                    .attach(
-                        &self.member_signer,
-                        Some(attached.grant.clone()),
-                        &workspace,
-                        attached.host_endpoint,
-                        mode,
-                        takeover,
-                        signed_at,
-                    )
-                    .await?;
-                (lease, etag, true)
-            }
+        let (lease, etag, hydrate_existing) = if mgr.fetch(&workspace, now).await?.is_none() {
+            let (lease, etag) = mgr
+                .create_initial(
+                    &self.member_signer,
+                    Some(attached.grant.clone()),
+                    workspace.clone(),
+                    Some(attached.host_endpoint),
+                    mode,
+                    attached.default_vcs,
+                    empty_workspace_digest(),
+                    signed_at,
+                )
+                .await?;
+            (lease, etag, false)
+        } else {
+            let (lease, etag) = mgr
+                .attach(
+                    &self.member_signer,
+                    Some(attached.grant.clone()),
+                    &workspace,
+                    attached.host_endpoint,
+                    mode,
+                    takeover,
+                    signed_at,
+                )
+                .await?;
+            (lease, etag, true)
         };
         attached.vfs.activate_workspace_lease(&workspace)?;
         if hydrate_existing && lease.root_snapshot != empty_workspace_digest() {
