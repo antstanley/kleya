@@ -1,6 +1,6 @@
 # Change: Let Kleya update itself and push a new service to a box
 
-**Status:** Implemented · **Date:** 2026-12-16 · **Owner:** Ant Stanley · **Target:** Repo-wide
+**Status:** Merged · **Merged:** 2026-12-20 · **Date:** 2026-12-16 · **Owner:** Ant Stanley · **Target:** Repo-wide
 
 Add `kleya update` (alias `upgrade`), which replaces the running executable with a published release after a confirmation, and `kleya remote update`, which moves the service on a paired box to the controller's revision over the existing iroh connection.
 
@@ -14,11 +14,11 @@ The CLI and the service on a box must be built from the same revision, and a com
 
 | Page | Change |
 |---|---|
-| [CLI](../02-cli-surface.md) | Subcommands, Exit codes |
-| [Bootstrap](../05-bootstrap-rendering.md) | Template body |
-| [Errors](../07-error-model.md) | Exit-code mapping |
-| [Testing](../08-testing.md) | Regression coverage |
-| `.specs/12-remote-service.md` (from the [remote service change](2026-12-14_remote_service.md)) | New section: Updating the service |
+| [CLI](../../02-cli-surface.md) | Subcommands, Exit codes |
+| [Bootstrap](../../05-bootstrap-rendering.md) | Template body |
+| [Errors](../../07-error-model.md) | Exit-code mapping |
+| [Testing](../../08-testing.md) | Regression coverage |
+| [12-remote-service.md](../../12-remote-service.md) (from the [remote service change](2026-12-14_remote_service.md)) | New section: Updating the service |
 
 ## Proposed changes
 
@@ -40,7 +40,7 @@ The CLI and the service on a box must be built from the same revision, and a com
 >
 > ### `kleya remote update <handle> [--binary <file>]`
 >
-> Push the service of this build's revision to a paired box. See [Updating the service](12-remote-service.md).
+> Push the service of this build's revision to a paired box. See [Updating the service](../../12-remote-service.md#updating-the-service).
 >
 > ### `kleya service revision`
 >

@@ -1,6 +1,6 @@
 # 03 — Configuration
 
-**Status:** Draft · **Date:** 2026-12-14 · **Owner:** Ant Stanley · **Scope:** Repo-wide
+**Status:** Draft · **Date:** 2026-12-20 · **Owner:** Ant Stanley · **Scope:** Repo-wide
 
 Kleya loads one optional configuration file. Serde fills omitted defaults. Command overrides apply separately during invocation.
 
@@ -19,7 +19,9 @@ The file lives in `kleya-cli` ([config_loader.rs](../crates/kleya-cli/src/config
 
 ## Precedence
 
-Resolve enabled presets after applying the existing opt-ins and opt-outs. A set `KLEYA_SESSION_PROVIDER` overrides every enabled preset using the existing absolute-path contract. An empty or relative override fails for active execution. Preview validates syntax and preset combinations but needs no provider binding, installed tool or authorization. Otherwise use the explicit per-preset binding, then its documented default only when the binding is absent. Validate source availability only for active presets during execution. Never retry a failed provider under a different source or identity. An attaching execution with no presets performs cleanup without selecting a source.
+For SSH attachments, resolve enabled presets after applying the existing opt-ins and opt-outs. A set `KLEYA_SESSION_PROVIDER` overrides every enabled preset using the existing absolute-path contract. An empty or relative override fails for active execution. Preview validates syntax and preset combinations but needs no provider binding, installed tool or authorization. Otherwise use the explicit per-preset binding, then its documented default only when the binding is absent. Validate source availability only for active presets during execution. Never retry a failed provider under a different source or identity. An attaching execution with no presets performs cleanup without selecting a source.
+
+Operator config remains local. Machine and job files are separate, versioned UTF-8 JSON documents supplied explicitly. Resolve cwd and environment from service defaults, then the active machine revision, then job overrides. Merge environment by key. Job overrides affect only that execution. They never update the machine record, controller identity or adapter selection. The program itself runs with the development user's permissions.
 
 Clap selects the explicit path from `--config` then `KLEYA_CONFIG`.
 Otherwise the loader takes the first existing file under `$HOME/.config/kleya/config`
@@ -95,8 +97,8 @@ path = []
 dir              = "~/.config/kleya/keys"
 default_key_name = "kleya-default"
 
-# Zero or more template blocks. Templates referenced by name from
-# `kleya launch --template <name>` or auto-created on first launch.
+# SSH launches select templates with `kleya launch --ssh --template <name>`.
+# A missing provider template is created only during a real SSH launch.
 [[templates]]
 name           = "gpu"
 instance_type  = "g6.xlarge"
@@ -145,7 +147,7 @@ Serde fills omitted top-level fields from defaults. Individual template entries 
 | `keys.default_key_name` | `"kleya-default"` | Fallback for a managed instance lacking a `kleya:key` tag |
 | `templates` | `[]` | Zero templates is valid — the zero-config `default` template is created on demand |
 
-Automatic template creation resolves a subnet by zone then ID and selects the kleya-default group. Only the group reaches the AWS template request. See [launch](06-launch-and-connect.md).
+Automatic template creation, default key fallback, SSH environment support and session provider defaults apply to SSH only. Service launch uses the global compute defaults and Ghostty switch. Automatic template creation resolves a subnet by zone then ID and selects the kleya-default group. Only the group reaches the AWS template request. See [launch](06-launch-and-connect.md).
 
 ---
 

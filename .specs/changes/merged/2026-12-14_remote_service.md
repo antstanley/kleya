@@ -1,6 +1,6 @@
 # Change: Run bootstrap jobs and coding harnesses through a remote Kleya service
 
-**Status:** Implemented · **Date:** 2026-12-14 · **Owner:** Ant Stanley · **Target:** Repo-wide
+**Status:** Merged · **Merged:** 2026-12-20 · **Date:** 2026-12-14 · **Owner:** Ant Stanley · **Target:** Repo-wide
 
 Install a persistent Kleya systemd service during bootstrap. It connects back to the local CLI over [iroh](https://github.com/n0-computer/iroh), without SSH, a public hostname or inbound ports. Apply persistent machine settings and run individual jobs. Supervise coding harnesses directly with pipes or a PTY. Optionally delegate terminal sessions to a configured adapter such as Rex.
 
@@ -16,19 +16,19 @@ A developer can close the laptop, return later and send another job without re-e
 
 | Page | Change |
 |---|---|
-| [Overview](../00-overview.md) | kleya — Design Overview, Goals, Non-goals, Detail pages |
-| [Architecture](../architecture-principles.md) | Runtime model, Assumptions and open questions |
-| [Domain](../01-domain-model.md) | Entities, Relationships, Lifecycle: keypair, Required query patterns |
-| [CLI](../02-cli-surface.md) | Responsibilities, Subcommands, Output conventions, SIGINT handling, Assumptions and open questions |
-| [Configuration](../03-configuration.md) | Precedence, Canonical schema, Built-in defaults |
-| [Provider](../04-provider-port.md) | `CloudCompute` trait, Idempotency contract, AWS adapter — `AwsEc2`, Template versions, `RunInstances` tagging |
-| [Bootstrap](../05-bootstrap-rendering.md) | Template variables, Template body, Override semantics, End-to-end flow |
-| [Launch and connect](../06-launch-and-connect.md) | 06 — Launch and Connect, Responsibilities, Zero-config defaults, `LaunchService::run` orchestration, Keypair lifecycle, `ConnectService::plan` orchestration, Key-name fallback semantics, Cloud-init wait, Launch ↔ connect chaining, Terminate, Assumptions and open questions |
-| New `.specs/12-remote-service.md` | Enrollment, Machine settings, Job execution, Process I/O and terminals, File copy, Assumptions and open questions |
-| [Errors](../07-error-model.md) | Exit-code mapping |
-| [Testing](../08-testing.md) | Regression coverage, Acceptance checks beyond the current fixtures, Snapshot tests (`insta`) |
-| [Credentials](../11-credentials-and-sso.md) | Profile and region resolution |
-| [Canonical types](../canonical-types.schema.json) | Add service definitions and modify ManagementTagKey and ExitCode under `$defs` |
+| [Overview](../../00-overview.md) | kleya — Design Overview, Goals, Non-goals, Detail pages |
+| [Architecture](../../architecture-principles.md) | Runtime model, Assumptions and open questions |
+| [Domain](../../01-domain-model.md) | Entities, Relationships, Lifecycle: keypair, Required query patterns |
+| [CLI](../../02-cli-surface.md) | Responsibilities, Subcommands, Output conventions, SIGINT handling, Assumptions and open questions |
+| [Configuration](../../03-configuration.md) | Precedence, Canonical schema, Built-in defaults |
+| [Provider](../../04-provider-port.md) | `CloudCompute` trait, Idempotency contract, AWS adapter — `AwsEc2`, Template versions, `RunInstances` tagging |
+| [Bootstrap](../../05-bootstrap-rendering.md) | Template variables, Template body, Override semantics, End-to-end flow |
+| [Launch and connect](../../06-launch-and-connect.md) | 06 — Launch and Connect, Responsibilities, Zero-config defaults, `LaunchService::run` orchestration, Keypair lifecycle, `ConnectService::plan` orchestration, Key-name fallback semantics, Cloud-init wait, Launch ↔ connect chaining, Terminate, Assumptions and open questions |
+| New [12-remote-service.md](../../12-remote-service.md) | Enrollment, Machine settings, Job execution, Process I/O and terminals, File copy, Assumptions and open questions |
+| [Errors](../../07-error-model.md) | Exit-code mapping |
+| [Testing](../../08-testing.md) | Regression coverage, Acceptance checks beyond the current fixtures, Snapshot tests (`insta`) |
+| [Credentials](../../11-credentials-and-sso.md) | Profile and region resolution |
+| [Canonical types](../../canonical-types.schema.json) | Add service definitions and modify ManagementTagKey and ExitCode under `$defs` |
 
 ## Proposed changes
 
@@ -596,4 +596,4 @@ Later on 2026-12-16, after the merge of the pipelined protocol and the 64 MiB wi
 
 On 2026-12-16 a release build on one c7i.8xlarge (x86_64 Amazon Linux 2023, gp3 volume) was measured over loopback iroh against the service's session loop. Hashing 1 GiB in memory took 0.59 s with SHA-256 and 0.20 s with BLAKE3. A 10 GB partial file was hashed in 37 s from disk and 7.2 s from the page cache with SHA-256 during argument checking, and in 35 s from disk and 2.7 s from cache with BLAKE3 after admission, where the wait from disk is the volume's read rate. An upload of 1 GiB to a destination on a full 64 KiB tmpfs read and sent the whole file in 1.8 to 4.0 s before the change and stopped after 3 MiB in 0.06 to 0.13 s after it, with the reason `no storage space` both times.
 
-A real-time loopback iroh test verified that a silent peer's challenge expired at 60 seconds and the controller binding stayed pending. Run it with `cargo test -p kleya-cli --test service_controller silent_peer_expires -- --ignored`. See the [operator guide](../../docs/remote-service.md) for setup and recovery.
+A real-time loopback iroh test verified that a silent peer's challenge expired at 60 seconds and the controller binding stayed pending. Run it with `cargo test -p kleya-cli --test service_controller silent_peer_expires -- --ignored`. See the [operator guide](../../../docs/remote-service.md) for setup and recovery.

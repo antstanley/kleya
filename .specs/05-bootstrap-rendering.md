@@ -1,6 +1,6 @@
 # 05 — Bootstrap Rendering
 
-**Status:** Draft · **Date:** 2026-12-14 · **Owner:** Ant Stanley · **Scope:** Repo-wide
+**Status:** Draft · **Date:** 2026-12-20 · **Owner:** Ant Stanley · **Scope:** Repo-wide
 
 `kleya` bootstraps each instance with a single user-data shell script that the EC2 instance executes via cloud-init on first boot. The script and the `ghostty.terminfo` source it installs are embedded in the binary via `include_str!` at compile time — no network fetch at runtime. Rendering and encoding are pure functions in `kleya-core::bootstrap`; they have no I/O dependencies.
 
@@ -23,10 +23,12 @@ The assets live in [crates/kleya-bootstrap-assets/](../crates/kleya-bootstrap-as
 // crates/kleya-bootstrap-assets/src/lib.rs
 pub const SETUP_TEMPLATE: &str   = include_str!("../assets/setup_devbox.sh.j2");
 pub const GHOSTTY_TERMINFO: &str = include_str!("../assets/ghostty.terminfo");
-pub const SESSION_HELPER: &str = include_str!("../assets/session.py");
+pub const SESSION_HELPER: &str   = include_str!("../assets/session.py");
+pub const SERVICE_GUARD: &str    = include_str!("../assets/service.sh");
+pub const SERVICE_INSTALL: &str  = include_str!("../assets/install_service.sh");
 ```
 
-A non-empty assertion test guards the setup and terminfo constants. The renderer supplies [session.py](../crates/kleya-bootstrap-assets/assets/session.py) as `session_helper`. The `ghostty.terminfo` file carries a header comment with the source commit SHA from `ghostty-org/ghostty`; bumping it is an ordinary commit.
+A non-empty assertion test guards the setup and terminfo constants. The SSH renderer supplies [session.py](../crates/kleya-bootstrap-assets/assets/session.py) as `session_helper`, and the service renderer composes [service.sh](../crates/kleya-bootstrap-assets/assets/service.sh) and [install_service.sh](../crates/kleya-bootstrap-assets/assets/install_service.sh) around the base template. The `ghostty.terminfo` file carries a header comment with the source commit SHA from `ghostty-org/ghostty`; bumping it is an ordinary commit.
 
 ---
 
@@ -63,13 +65,17 @@ The default constructor `BootstrapVars::default_with(GHOSTTY_TERMINFO)` sets:
 
 `render(vars)` calls `render_with(SETUP_TEMPLATE, vars)`; tests use the same `render_with` against inline test templates for fine-grained assertions. An empty template, Node major below 18, MiniJinja failure or empty result returns `Error::BootstrapRender`.
 
+The service renderer ([bootstrap/service.rs](../crates/kleya-core/src/bootstrap/service.rs)) takes the existing `BootstrapVars` with forwarding forced off, plus separate public arguments (`ServiceConfig` and `ServiceBinary`) for the controller, nonce, enrollment mode, delivery key ARN, and pinned Linux release URL and SHA-256 digest (`KLEYA_SERVICE_AARCH64_URL` / `KLEYA_SERVICE_AARCH64_SHA256` for `amazon-linux-2023-arm64`, or `KLEYA_SERVICE_X86_64_URL` / `KLEYA_SERVICE_X86_64_SHA256` for `amazon-linux-2023-x86_64`). The `BootstrapVars` shape stays unchanged.
+
 ---
 
 ## Template body
 
 With forwarding support enabled, the script installs `/usr/local/bin/kleya-session`, adds `AcceptEnv KLEYA_SESSION`, checks sshd configuration and reloads sshd. Existing templates and opaque overrides receive no automatic modification. A requested mode without matching support fails before credential access and reports the missing capability. No silent switch to persistent delivery occurs.
 
-Cloud-init installs system support as root and runs the developer tool installers under `sudo -H -u ec2-user` with the Amazon Linux login home. The embedded bootstrap installs rsync. Existing boxes and operator-supplied scripts receive no retroactive installation. A transfer requires working rsync on both ends. Pure network forwarding does not require rsync.
+Cloud-init installs system support as root and runs the developer tool installers under `sudo -H -u ec2-user` with the Amazon Linux login home. The embedded bootstrap installs rsync. Existing boxes and operator-supplied scripts receive no retroactive installation. SSH directory sync requires rsync on both ends. Pure network forwarding does not require rsync. Service payloads travel over iroh.
+
+The service install step creates `/opt/kleya/bin` owned by `ec2-user`, installs the verified executable there with that owner, links `/usr/local/bin/kleya` to it, writes `/usr/local/libexec/kleya-restore` and adds it to the unit as an `ExecStartPre` step after the SSH check. `ExecStart` is `/opt/kleya/bin/kleya service`. It also writes `/usr/local/libexec/kleya-unconfirmed` and adds it to the unit as an `ExecStopPost` step. Neither step runs as root. **Ownership.** The executable and its directory are writable by `ec2-user`, and `/usr/local/bin/kleya` is on root's path, so root running `kleya` on a box executes a file `ec2-user` can replace. That is no new boundary only because `ec2-user` has passwordless `sudo` on these boxes. If that is ever taken away, this layout becomes a way from `ec2-user` to root and must change with it, for instance to a root-owned helper that installs a verified executable.
 
 The [embedded template](../crates/kleya-bootstrap-assets/assets/setup_devbox.sh.j2) installs the shell, GitHub CLI, tmux, Rust, Node, jj, Python, uv and Claude Code. Remote installation uses network downloads.
 
@@ -87,7 +93,7 @@ rm /tmp/ghostty.terminfo
 {% endif %}
 ```
 
-The [snapshot tests](../crates/kleya-core/tests/render_snapshot.rs) cover both Ghostty settings. Both production paths use BootstrapVars::from_config to apply the switch before rendering.
+The [snapshot tests](../crates/kleya-core/tests/render_snapshot.rs) cover both Ghostty settings. The two SSH render paths use BootstrapVars::from_config to apply the switch before rendering, and the service renderer honors the same Ghostty switch.
 
 ---
 
@@ -157,6 +163,10 @@ Launch reads `bootstrap.user_data_path` when creating a missing template. Explic
 - Templating is skipped — the script is operator-supplied, byte-exact.
 - `install_ghostty_terminfo` has no effect when an override is in use. If both are set, `LaunchService::render_user_data` logs `tracing::warn!("bootstrap.user_data_path is set; install_ghostty_terminfo has no effect")` when reading that override.
 
+Legacy template rendering and passthrough remain unchanged. For service launches render the embedded setup per instance, retaining its toolchain and size checks. Pass the controller public ID, enrollment mode, public adapter parameters and unique public launch nonce. These values are public. Keep enrollment proof delivery separate from public parameters. Install the matching Linux Kleya release for the image architecture from the pinned `https://` or `s3://` URL (`s3://` requires `--enrollment secret` so the instance profile is attached), verify it on boot with `sha256sum -c` against the pinned 64-hex SHA-256 digest before executing, and install the systemd unit automatically. Enable it and queue startup without blocking cloud-final. Fail closed on missing artifacts or failed verification. Never embed machine files, job contents, grants or private keys. No external terminal is installed by default.
+
+From instance creation deny all inbound connections at the provider firewall. Before package installation, stop, disable and mask the image's OpenSSH daemon and socket activation units, including applicable `ssh`, `sshd` and socket aliases. Skip SSH helper configuration. Verify again after package installation and on reboot. Fail readiness if an SSH listener remains or activation is possible. Absence of OpenSSH is valid. The firewall covers the interval before bootstrap runs. Images that require zero daemon runtime must ship with SSH disabled. No failure, recovery path or terminal adapter enables SSH automatically.
+
 ---
 
 ## End-to-end flow
@@ -189,6 +199,8 @@ config + flags ─▶ build BootstrapVars (or read override file)
                                  cloud-init on the instance
 ```
 
+The template diagram describes SSH launches. Service rendering passes gzip and base64 output directly to `ServiceLaunch.user_data_base64` and then `RunInstances`.
+
 The pure functions `render` and `encode_user_data*` are called from both [commands/launch.rs](../crates/kleya-core/src/commands/launch.rs)'s `LaunchService::render_user_data` (for `ensure_default_template`) and the CLI's [dispatch.rs](../crates/kleya-cli/src/dispatch.rs)'s `build_template_spec` (for explicit `template create / update`). The two call sites use the same encoder so behaviour matches across the surface.
 
 ---
@@ -208,7 +220,7 @@ The pure functions `render` and `encode_user_data*` are called from both [comman
 - *gzip by default, base64-passthrough for overrides.* **The 16 KiB EC2 cap is the binding constraint; gzip buys ~3-4× headroom on the canonical script.** Operator-supplied scripts are opaque, so we don't add gzip headers they may not expect — pass them through.
 - *minijinja for templating.* **Lighter than full Jinja2 (no Python dep), supports the `{% if %}` blocks we need.** Template errors map to `Error::BootstrapRender` (exit 2).
 - *Snapshot the rendered script with `insta`.* **A template change without a corresponding snapshot review is a CI failure.** The rendered shell is what runs on production boxes; any silent change to it is a regression risk.
-- *Compression.* **Selected the best gzip level.** The compressed size determines whether the rendered payload fits.
+- *Compression.* **Selected maximum gzip compression (level 9).** The compressed size determines whether the rendered payload fits.
 
 **Open questions**
 

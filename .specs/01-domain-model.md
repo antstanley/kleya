@@ -1,6 +1,6 @@
 # 01 — Domain Model
 
-**Status:** Draft · **Date:** 2026-12-14 · **Owner:** Ant Stanley · **Scope:** Repo-wide
+**Status:** Draft · **Date:** 2026-12-20 · **Owner:** Ant Stanley · **Scope:** Repo-wide
 
 `kleya-core::model` holds the workspace's domain types. Constructors validate identifiers. Some fields, including DNS and instance type, remain strings.
 
@@ -42,13 +42,13 @@ The [AWS mapper](../crates/kleya-aws/src/mapping.rs) converts an EC2 record with
 - `public_dns: Option<String>`, `public_ip: Option<String>`
 - `tags: Vec<Tag>` contains only complete, valid pairs. Invalid tags are dropped. A missing or invalid Name leaves name absent. Empty DNS becomes absent. A missing state maps to Other("unknown").
 
-InstanceFilter carries name, managed_only and states. EC2 applies the name and ownership predicates. Both adapters use InstanceFilter::matches_state on the mapped state. An empty shortlist accepts every state.
+InstanceFilter carries name, managed_only and states. EC2 applies the name and ownership predicates. Both adapters use InstanceFilter::matches_state on the mapped state. An empty shortlist accepts every state. Listing retains its existing tag filtering. Attachment and service operations validate transport evidence on the selected raw provider record before discarding invalid tags.
 
 ### `KeyName` / `KeyPair` / `PublicKey` / `Fingerprint` ([model/key.rs](../crates/kleya-core/src/model/key.rs))
 
 - `KeyName` — validated newtype (see regex above).
 - `PublicKey(String)` — OpenSSH wire-format text of the public half (`ssh-ed25519 AAAA…`).
-- `KeyPair { name: KeyName, public: PublicKey, private: String }` — only returned by `KeyStore::generate`; the `private` field is the OpenSSH-PEM body that was just written to disk at mode `0o600`.
+- `KeyPair { name: KeyName, public: PublicKey, private: String }` — only returned by `KeyStore::generate`; the `private` field is the OpenSSH-PEM body that was newly written to disk at mode `0o600`.
 - `Fingerprint(String)` — EC2-style **MD5 of the DER-encoded SubjectPublicKeyInfo** of the public key, formatted as colon-separated lowercase hex (`aa:bb:cc:…`, 47 chars). The local `KeyStore::fingerprint` impl computes this from the stored public half so it compares equal to what AWS returns from `DescribeKeyPairs` for an `ImportKeyPair`-imported key.
 
 ### `TemplateSpec` and friends ([model/template.rs](../crates/kleya-core/src/model/template.rs))
@@ -81,18 +81,27 @@ The runtime invocation shape, distinct from `TemplateSpec` which describes the d
 
 ### `Tag` ([model/tag.rs](../crates/kleya-core/src/model/tag.rs))
 
-A `(String, String)` pair with length validation. The four management tag keys are constants:
+A `(String, String)` pair with length validation. Management tag keys span both launch modes:
 
 - `KLEYA_TAG_NAME = "Name"` — human handle
 - `KLEYA_TAG_MANAGED = "kleya:managed"` — value `"true"` for instances kleya owns
-- `KLEYA_TAG_TEMPLATE = "kleya:template"` — template name the instance was launched from
-- `KLEYA_TAG_KEY = "kleya:key"` — `KeyName` of the private key that opens this instance
+- `KLEYA_TAG_TRANSPORT = "kleya:transport"` — value `"iroh"` for service launches
+- `KLEYA_TAG_TEMPLATE = "kleya:template"` — template name an SSH instance was launched from
+- `KLEYA_TAG_KEY = "kleya:key"` — `KeyName` of the private key that opens an SSH instance
+
+Service launches use Name and kleya:managed=true plus `KLEYA_TAG_TRANSPORT = "kleya:transport"` with value `iroh`. The four existing keys (`Name`, `kleya:managed`, `kleya:template`, `kleya:key`) describe SSH launches. ManagementTagKey covers both sets.
 
 **Tag-match semantics.** When filtering by `kleya:managed`, the match is on **key AND value** (`tag:kleya:managed=true`). A tag with key `kleya:managed` and any value other than `"true"` is not a managed instance.
+
+### Service entities
+
+`ServiceLaunch` is the resolved input for a direct, keyless launch. `RemoteMachine` holds persistent settings, `RemoteJob` holds one execution request and `RemoteArgv` carries a literal program and arguments. `TerminalAdapter` describes how to create an optional external session. `RemoteBinding` records the authenticated relationship between one controller and one box. See [12-remote-service.md](12-remote-service.md).
 
 ---
 
 ## Relationships
+
+SSH launch relationships:
 
 ```
 TemplateSpec ─┐
@@ -108,13 +117,13 @@ KeyStore (fs) ──── fingerprint ─── must equal ─── CloudCompu
                                                   (EC2 DescribeKeyPairs)
 ```
 
-Connect selects the private key named by `kleya:key`. An invalid value fails validation. Only an absent tag allows fallback to the configured default, and only for managed instances. There is no local instance registry.
+The existing keypair relationships and key queries apply to SSH launches only. On an identified SSH box, connect selects the private key named by `kleya:key`; an invalid value fails validation, and only an absent tag allows fallback to the configured default on identified managed SSH instances. Service boxes have no `kleya:key`. Provider lookup remains authoritative for instance selection. A private local `RemoteBinding` indexed by provider, account, region and immutable instance ID supplies trust state only. Never reuse it by name or fall back to an SSH key for service boxes.
 
 ---
 
 ## Lifecycle: keypair
 
-On non-dry launches, LaunchService observes local presence and asks for the provider fingerprint. Registration can require additional lookups before and after import. Dry-run stops before key reconciliation.
+Only non-dry SSH launches observe local and provider SSH keys. LaunchService asks for the provider fingerprint, and registration can require additional lookups before and after import. Dry-run stops before key reconciliation. Service identity files have an independent lifecycle.
 
 ```
          ┌───────────────────────────────────────────────────────────┐
@@ -159,12 +168,15 @@ Mapped at the adapter boundary from EC2 instance state names.
 
 | Query | Access path | Where used |
 |---|---|---|
-| Find managed instance by `Name` tag | `instance_list(InstanceFilter { name: Some(handle), managed_only: true, .. })` | `connect`, `terminate` |
-| Resolve an ID | `instance_describe` for connect, `instance_terminate` for termination | Direct ID handles |
-| Confirm a key pair exists | `keypair_fingerprint(KeyName) -> Option<Fingerprint>` | `ensure_keypair` (every non-dry launch) |
-| Find a template by name | `template_get_by_name(TemplateName) -> Option<TemplateSummary>` | `build_plan`, `template update` |
-| Lookup default VPC subnet | `resolve_default_subnet() -> SubnetId` | `ensure_template` (lowest AZ, then lowest subnet ID) |
-| Resolve AL2023 AMI by alias | `resolve_ami_alias(&str) -> AmiId` | `build_plan` (`amazon-linux-2023-{arm64,x86_64}`) |
+| Find managed instance by `Name` tag | `instance_list(InstanceFilter { name: Some(handle), managed_only: true, .. })` | `connect`, `terminate`, `remote` |
+| Resolve an ID | `instance_describe` for connect and remote, `instance_terminate` for termination | Direct ID handles |
+| Recover interrupted service launch | `instances_by_launch_nonce(nonce)` | Service launch journal recovery |
+| Confirm a key pair exists | `keypair_fingerprint(KeyName) -> Option<Fingerprint>` | `ensure_keypair` (non-dry SSH launches) |
+| Find a template by name | `template_get_by_name(TemplateName) -> Option<TemplateSummary>` | `build_plan` (SSH launches), `template update` |
+| Lookup default VPC subnet | `resolve_default_subnet() -> SubnetId` | `ensure_template` (SSH) and service launches (lowest AZ, then lowest subnet ID) |
+| Resolve AL2023 AMI by alias | `resolve_ami_alias(&str) -> AmiId` | `build_plan` (SSH) and service launches (`amazon-linux-2023-{arm64,x86_64}`) |
+
+Only SSH launches require keypair and template lookups. Both modes resolve the image alias. Service launches also select a subnet directly. Remote commands use the managed name or ID lookup and require management even for explicit IDs.
 
 The handle-resolution outcomes (`InstanceNotFound`, single hit, `AmbiguousHandle`) are spelled out in [06-launch-and-connect.md](06-launch-and-connect.md).
 
