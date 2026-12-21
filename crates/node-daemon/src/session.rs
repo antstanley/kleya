@@ -391,11 +391,7 @@ async fn with_machine_store<T: Send + 'static>(
     .map_err(channel_error)?
 }
 
-async fn execute_terminal(
-    ctx: &SessionContext,
-    argv: &[String],
-    op_id: &str,
-) -> Result<NodeFrame> {
+async fn execute_terminal(ctx: &SessionContext, argv: &[String], op_id: &str) -> Result<NodeFrame> {
     validate_argv(argv)?;
     ctx.mark_begun(op_id)?;
     let (adapter, settings) = with_machine_store(ctx, |s| {
