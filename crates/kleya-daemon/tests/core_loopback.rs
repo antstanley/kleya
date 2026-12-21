@@ -273,11 +273,13 @@ async fn end_to_end_pqc_enroll_helper_remote_core_request_park_install_and_revok
                 instance: "default".into(),
                 payload_b64: STANDARD.encode(b"opaque-grant-bytes"),
             },
+            options: kleya_ipc::RemoteCoreOptions::default(),
         })
         .await?;
     match cap_reply {
         BusResponse::RemoteCoreReply {
             frame: CoreFrame::CapabilityControlReply { payload_b64 },
+            ..
         } => {
             assert_eq!(
                 STANDARD.decode(payload_b64).unwrap(),
@@ -378,14 +380,16 @@ async fn end_to_end_pqc_enroll_helper_remote_core_request_park_install_and_revok
         .request(&BusRequest::RemoteCoreRequest {
             binding: paired_binding,
             frame: CoreFrame::Revoke,
+            options: kleya_ipc::RemoteCoreOptions::default(),
         })
         .await?;
-    assert_eq!(
+    assert!(matches!(
         revoke_reply,
         BusResponse::RemoteCoreReply {
-            frame: CoreFrame::Ok
+            frame: CoreFrame::Ok,
+            ..
         }
-    );
+    ));
     assert_eq!(node_router.active_session_count(), 0);
     assert!(node_router
         .verified_paired_pqc(&ctrl_id.iroh_id())

@@ -17,7 +17,7 @@ use std::{
     process::Command,
     time::{SystemTime, UNIX_EPOCH},
 };
-use zeroize::Zeroizing;
+use zeroize::{Zeroize, Zeroizing};
 
 /// Maximum serialized `SessionPacket` size (`48 KiB`, matching `space-core::SESSION_PACKET_BYTES_MAX`).
 pub const SESSION_PACKET_MAX: usize = 48 * 1024;
@@ -39,12 +39,34 @@ struct Grant {
     values: BTreeMap<String, String>,
 }
 
+impl Drop for Grant {
+    fn drop(&mut self) {
+        self.identity.zeroize();
+        self.expires.zeroize();
+        for value in self.values.values_mut() {
+            value.zeroize();
+        }
+        self.values.clear();
+    }
+}
+
 /// Authorized memory-only session credential packet ready for sealing into `SealedCredentials`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SessionPacket {
     pub generation: u64,
     pub expires: u64,
     pub values: BTreeMap<String, String>,
+}
+
+impl Drop for SessionPacket {
+    fn drop(&mut self) {
+        self.generation.zeroize();
+        self.expires.zeroize();
+        for value in self.values.values_mut() {
+            value.zeroize();
+        }
+        self.values.clear();
+    }
 }
 
 fn invalid(reason: &str) -> Error {
@@ -242,7 +264,9 @@ pub(crate) fn authorize_with_provider(
             packet.expires = packet.expires.min(consent_time + 900);
         }
         packet.expires = packet.expires.min(grant.expires);
-        packet.values.extend(grant.values);
+        for (k, v) in &grant.values {
+            packet.values.insert(k.clone(), v.clone());
+        }
     }
     if packet.expires <= now()?.as_secs() {
         return Err(invalid("session expired during authorization"));

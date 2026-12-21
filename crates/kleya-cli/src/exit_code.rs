@@ -11,15 +11,15 @@ pub fn code_for(err: &Error) -> i32 {
         Error::InstanceNotFound { .. }
         | Error::NoDefaultVpc { .. }
         | Error::NoSubnetInDefaultVpc { .. } => 3,
-        Error::AmbiguousHandle { .. } => 4,
-        Error::LaunchWaitTimeout { .. } => 6,
+        Error::AmbiguousHandle { .. } | Error::AmbiguousNodeHandle { .. } => 4,
+        Error::LaunchWaitTimeout { .. } | Error::NodeWaitTimeout { .. } => 6,
         Error::CloudInitFailed { .. } => 8,
-        Error::UnmanagedInstance { .. } => 9,
+        Error::UnmanagedInstance { .. } | Error::UnmanagedNode { .. } => 9,
         Error::UserAborted => 10,
         Error::Adapter { .. } | Error::PluginFailed { .. } => 70,
         Error::Io(_) => 74,
         Error::LeaseFenced { .. } => 75,
-        Error::Cancelled { .. } => 130,
+        Error::Cancelled { .. } | Error::NodeWaitCancelled { .. } => 130,
     }
 }
 

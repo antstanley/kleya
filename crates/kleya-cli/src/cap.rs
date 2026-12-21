@@ -1,7 +1,7 @@
 //! `kleya daemon` and `kleya cap` command implementations.
 
 use crate::{
-    bindings::BindingStore,
+    bindings::{read_bounded_file, BindingStore},
     bus::{
         find_trusted_kleyad, resolve_bin_dir, resolve_runtime_paths, stop_local_kleyad, DaemonHalt,
         KleyadBus,
@@ -12,12 +12,11 @@ use crate::{
 };
 use kleya_core::{AlpnName, Blake3Digest, CapabilityName, Error, ParsedConfig, Result};
 use kleya_ipc::{
-    verify_trusted_bin_dir, verify_trusted_executable, CapabilityDescriptor, CoreErrorCode,
-    CoreFrame, RestartMode,
+    protocol::CAPABILITY_BINARY_BYTES_MAX, verify_trusted_bin_dir, verify_trusted_executable,
+    CapabilityDescriptor, CoreErrorCode, CoreFrame, NodeKind, RemoteCoreOptions, RestartMode,
 };
 use std::{
     collections::BTreeMap,
-    fs,
     path::{Path, PathBuf},
     process::Stdio,
 };
@@ -275,6 +274,25 @@ async fn install_local_capability(
     update::install_named_binary(&bin_name, &bin_dir, cancel).await
 }
 
+/// Check whether an executable payload matches the target Node OS (`ELF` for Linux,
+/// `Mach-O` for macOS, or `#!` interpreter scripts in cross-platform tests).
+#[must_use]
+pub(crate) fn binary_matches_node_kind(bytes: &[u8], kind: NodeKind) -> bool {
+    if bytes.starts_with(b"#!") {
+        return true;
+    }
+    match kind {
+        NodeKind::AwsEc2 | NodeKind::BareMetal | NodeKind::Container => {
+            bytes.starts_with(b"\x7fELF")
+        }
+        NodeKind::Macos => {
+            bytes.starts_with(&[0xCF, 0xFA, 0xED, 0xFE])
+                || bytes.starts_with(&[0xFE, 0xED, 0xFA, 0xCF])
+                || bytes.starts_with(&[0xCA, 0xFE, 0xBA, 0xBE])
+        }
+    }
+}
+
 async fn enable_remote_capability(
     cfg: &ParsedConfig,
     handle: &str,
@@ -282,7 +300,7 @@ async fn enable_remote_capability(
     cancel: &CancellationToken,
 ) -> Result<()> {
     let store = BindingStore::open_default()?;
-    let binding = store
+    let mut binding = store
         .resolve(handle)?
         .ok_or_else(|| Error::InstanceNotFound {
             name: handle.to_owned(),
@@ -291,33 +309,46 @@ async fn enable_remote_capability(
     let paths = resolve_runtime_paths()?;
     let mut bus = KleyadBus::connect_or_start(cfg, &paths).await?;
 
-    // Check if the capability binary is already present locally in bin_dir to push if needed,
-    // then issue EnableCapability over kleya/core/1.
+    // Push the local capability binary only when it is verified and matches the target Node OS.
     let bin_dir = resolve_bin_dir(cfg)?;
     let bin_name = capability_binary_name(cap);
     let local_bin = bin_dir.join(&bin_name);
-    if local_bin.exists() && verify_trusted_executable(&bin_dir, &bin_name).is_ok() {
-        let bytes = fs::read(&local_bin)?;
-        let digest = Blake3Digest::from_bytes(blake3::hash(&bytes).as_bytes());
-        let restart_mode = if cap.as_str() == "spaces" {
-            RestartMode::StageOnly
-        } else {
-            RestartMode::RestartUnit
-        };
-        let install_frame = CoreFrame::InstallCapability {
-            capability: cap.clone(),
-            size: bytes.len() as u64,
-            blake3: digest,
-            revision: crate::bus::LOCAL_REVISION.to_owned(),
-            restart_mode,
-        };
-        let reply = tokio::select! {
-            biased;
-            () = cancel.cancelled() => return Err(Error::UserAborted),
-            res = bus.remote_core(binding.clone(), install_frame) => res?,
-        };
-        if let CoreFrame::Error { code, reason } = reply {
-            return Err(map_core_error(code, &reason));
+    let max_bin = usize::try_from(CAPABILITY_BINARY_BYTES_MAX).unwrap_or(usize::MAX);
+    if local_bin.exists() {
+        if let Ok(verified_path) = verify_trusted_executable(&bin_dir, &bin_name) {
+            let bytes = read_bounded_file(&verified_path, max_bin)?;
+            if !bytes.is_empty() && binary_matches_node_kind(&bytes, binding.node_kind) {
+                let digest = Blake3Digest::from_bytes(blake3::hash(&bytes).as_bytes());
+                let restart_mode = if cap.as_str() == "spaces" {
+                    RestartMode::StageOnly
+                } else {
+                    RestartMode::RestartUnit
+                };
+                let install_frame = CoreFrame::InstallCapability {
+                    capability: cap.clone(),
+                    size: bytes.len() as u64,
+                    blake3: digest,
+                    revision: crate::bus::LOCAL_REVISION.to_owned(),
+                    restart_mode,
+                };
+                let mut opts = RemoteCoreOptions::default();
+                opts.install_binary_path = Some(verified_path.display().to_string());
+                let fut = bus.remote_core_with_options(binding.clone(), install_frame, opts);
+                let (updated, reply) = tokio::select! {
+                    biased;
+                    () = cancel.cancelled() => return Err(Error::UserAborted),
+                    res = fut => res?,
+                };
+                if let Some(b) = updated {
+                    if b != binding {
+                        store.save(&b, None)?;
+                        binding = b;
+                    }
+                }
+                if let CoreFrame::Error { code, reason } = reply {
+                    return Err(map_core_error(code, &reason));
+                }
+            }
         }
     }
 
@@ -325,11 +356,20 @@ async fn enable_remote_capability(
         capability: cap.clone(),
         instance: "default".into(),
     };
-    let reply = tokio::select! {
+    let (updated, reply) = tokio::select! {
         biased;
         () = cancel.cancelled() => return Err(Error::UserAborted),
-        res = bus.remote_core(binding, enable_frame) => res?,
+        res = bus.remote_core_with_options(
+            binding.clone(),
+            enable_frame,
+            RemoteCoreOptions::default(),
+        ) => res?,
     };
+    if let Some(b) = updated {
+        if b != binding {
+            store.save(&b, None)?;
+        }
+    }
     match reply {
         CoreFrame::Ok => Ok(()),
         CoreFrame::Error { code, reason } => Err(map_core_error(code, &reason)),

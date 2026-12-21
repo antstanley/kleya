@@ -28,7 +28,7 @@ pub use protocol::{
     validate_host_id, validate_instance_id, validate_revision, validate_scope, BusClientKind,
     BusErrorCode, BusHello, BusRequest, BusResponse, CapabilityAuthPolicy, CapabilityDescriptor,
     CoreErrorCode, CoreFrame, CoreProofMode, EnrollOpenRequest, EnrollOpenResponse, HostBinding,
-    HostBindingState, NodeKind, RestartMode, StreamClaimToken, StreamDirection,
+    HostBindingState, NodeKind, RemoteCoreOptions, RestartMode, StreamClaimToken, StreamDirection,
     ENROLL_PROVIDER_PROTOCOL_V1,
 };
 pub use socket::{

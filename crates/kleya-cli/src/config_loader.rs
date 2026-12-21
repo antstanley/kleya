@@ -1,6 +1,6 @@
-use std::fs;
 use std::path::{Path, PathBuf};
 
+use crate::bindings::read_bounded_file;
 use kleya_core::limits::CONFIG_BYTES_MAX;
 use kleya_core::{Config, Error, ParsedConfig, Result};
 
@@ -11,12 +11,7 @@ pub fn load(explicit: Option<&str>) -> Result<ParsedConfig> {
         return Config::default().parse();
     };
     let p = PathBuf::from(shellexpand::tilde(&path).to_string());
-    let bytes = fs::read(&p)?;
-    if bytes.len() > CONFIG_BYTES_MAX {
-        return Err(Error::ConfigInvalid {
-            reason: format!("config file {} bytes > {CONFIG_BYTES_MAX}", bytes.len()),
-        });
-    }
+    let bytes = read_bounded_file(&p, CONFIG_BYTES_MAX)?;
     let text = String::from_utf8(bytes).map_err(|e| Error::ConfigInvalid {
         reason: format!("config not utf-8: {e}"),
     })?;

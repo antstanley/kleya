@@ -1,14 +1,16 @@
 //! Owner-only local `HostBinding` trust store (`~/.config/kleya/bindings/`).
 
-use kleya_core::{Error, Result};
+use kleya_core::{remote::FRAME_MAX, Error, Result};
 use kleya_ipc::{ensure_private_dir, validate_host_id, HostBinding};
+use nix::libc::{O_NOCTTY, O_NOFOLLOW, O_NONBLOCK};
 use std::{
     collections::BTreeMap,
-    fs::{self, File},
-    io::Write as _,
-    os::unix::fs::PermissionsExt as _,
+    fs::{self, File, OpenOptions},
+    io::{Read as _, Write as _},
+    os::unix::fs::{MetadataExt as _, OpenOptionsExt as _, PermissionsExt as _},
     path::{Path, PathBuf},
 };
+use zeroize::Zeroizing;
 
 const ALIASES_FILE: &str = "aliases.json";
 
@@ -54,8 +56,8 @@ impl BindingStore {
     pub fn save(&self, binding: &HostBinding, alias: Option<&str>) -> Result<()> {
         binding.validate()?;
         let path = self.binding_path(&binding.host_id)?;
-        let bytes =
-            serde_json::to_vec_pretty(binding).map_err(|e| Error::Io(std::io::Error::other(e)))?;
+        let raw = serde_json::to_vec_pretty(binding).map_err(std::io::Error::other)?;
+        let bytes = Zeroizing::new(raw);
         write_private_atomic(&self.dir, &path, &bytes)?;
         if let Some(name) = alias {
             if !name.is_empty() && name != binding.host_id {
@@ -87,7 +89,7 @@ impl BindingStore {
         if !path.exists() {
             return Ok(None);
         }
-        let bytes = fs::read(&path)?;
+        let bytes = read_private_secret_file(&path, FRAME_MAX)?;
         let binding: HostBinding =
             serde_json::from_slice(&bytes).map_err(|e| Error::ConfigInvalid {
                 reason: format!("corrupt host binding '{}': {e}", path.display()),
@@ -119,7 +121,7 @@ impl BindingStore {
         if !path.exists() {
             return Ok(BTreeMap::new());
         }
-        let bytes = fs::read(&path)?;
+        let bytes = read_bounded_file(&path, FRAME_MAX)?;
         serde_json::from_slice(&bytes).map_err(|e| Error::ConfigInvalid {
             reason: format!("corrupt binding aliases: {e}"),
         })
@@ -131,6 +133,81 @@ impl BindingStore {
             serde_json::to_vec_pretty(aliases).map_err(|e| Error::Io(std::io::Error::other(e)))?;
         write_private_atomic(&self.dir, &path, &bytes)
     }
+}
+
+/// Read a regular file with `O_NONBLOCK | O_NOCTTY`, enforcing `max_bytes` before allocation.
+pub(crate) fn read_bounded_file(path: &Path, max_bytes: usize) -> Result<Vec<u8>> {
+    let file = OpenOptions::new()
+        .read(true)
+        .custom_flags(O_NONBLOCK | O_NOCTTY)
+        .open(path)?;
+    let meta = file.metadata()?;
+    if !meta.is_file() {
+        return Err(Error::ConfigInvalid {
+            reason: format!("'{}' is not a regular file", path.display()),
+        });
+    }
+    let max_u64 = max_bytes as u64;
+    if meta.len() > max_u64 {
+        return Err(Error::ConfigInvalid {
+            reason: format!(
+                "file '{}' ({} bytes) exceeds {max_bytes}-byte limit",
+                path.display(),
+                meta.len()
+            ),
+        });
+    }
+    let cap = usize::try_from(meta.len()).unwrap_or(0);
+    let mut buf = Vec::with_capacity(cap);
+    file.take(max_u64 + 1).read_to_end(&mut buf)?;
+    if buf.len() > max_bytes {
+        return Err(Error::ConfigInvalid {
+            reason: format!("file '{}' exceeds {max_bytes}-byte limit", path.display()),
+        });
+    }
+    Ok(buf)
+}
+
+/// Read an owner-only (`0600`/`0400`) non-symlink secret file into [`Zeroizing`] memory.
+pub(crate) fn read_private_secret_file(
+    path: &Path,
+    max_bytes: usize,
+) -> Result<Zeroizing<Vec<u8>>> {
+    let file = OpenOptions::new()
+        .read(true)
+        .custom_flags(O_NONBLOCK | O_NOCTTY | O_NOFOLLOW)
+        .open(path)?;
+    let meta = file.metadata()?;
+    let euid = rustix::process::geteuid().as_raw();
+    if !meta.is_file() || meta.uid() != euid || (meta.mode() & 0o077 != 0) {
+        return Err(Error::ConfigInvalid {
+            reason: format!(
+                "secret file '{}' must be an owner-only (0600) regular file",
+                path.display()
+            ),
+        });
+    }
+    let max_u64 = max_bytes as u64;
+    if meta.len() > max_u64 {
+        return Err(Error::ConfigInvalid {
+            reason: format!(
+                "secret file '{}' exceeds {max_bytes}-byte limit",
+                path.display()
+            ),
+        });
+    }
+    let cap = usize::try_from(meta.len()).unwrap_or(0);
+    let mut buf = Zeroizing::new(Vec::with_capacity(cap));
+    file.take(max_u64 + 1).read_to_end(&mut buf)?;
+    if buf.len() > max_bytes {
+        return Err(Error::ConfigInvalid {
+            reason: format!(
+                "secret file '{}' exceeds {max_bytes}-byte limit",
+                path.display()
+            ),
+        });
+    }
+    Ok(buf)
 }
 
 pub(crate) fn write_private_atomic(dir: &Path, dest: &Path, bytes: &[u8]) -> Result<()> {

@@ -27,18 +27,34 @@ pub enum Error {
         candidates: Vec<InstanceId>,
     },
 
+    #[error("ambiguous handle: {name} matches {} nodes", .candidates.len())]
+    AmbiguousNodeHandle {
+        name: String,
+        candidates: Vec<String>,
+    },
+
     #[error("launch timed out after {elapsed_seconds}s for {instance}")]
     LaunchWaitTimeout {
         instance: InstanceId,
         elapsed_seconds: u32,
     },
 
+    #[error("launch timed out after {elapsed_seconds}s for {node}")]
+    NodeWaitTimeout { node: String, elapsed_seconds: u32 },
+
     #[error("cancelled: {instance}")]
     Cancelled { instance: InstanceId },
+
+    #[error("cancelled: {node}")]
+    NodeWaitCancelled { node: String },
 
     /// Instance was found but lacks Kleya management ownership.
     #[error("instance {instance} is not managed by kleya")]
     UnmanagedInstance { instance: InstanceId },
+
+    /// Node was found but lacks Kleya management ownership.
+    #[error("node {node} is not managed by kleya")]
+    UnmanagedNode { node: String },
 
     /// Bootstrap user-data template rendering failed.
     #[error("bootstrap template render failed: {reason}")]

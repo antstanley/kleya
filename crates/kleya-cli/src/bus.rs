@@ -9,15 +9,18 @@ use kleya_ipc::{
     capability_socket_path, claim_stream, connect_verified, read_frame, resolve_runtime_dir,
     verify_trusted_bin_dir, verify_trusted_executable, write_frame, BusClientKind, BusErrorCode,
     BusHello, BusRequest, BusResponse, CapabilityDescriptor, CoreFrame, HostBinding,
-    StreamClaimToken, StreamDirection, KLEYAD_SOCKET_NAME, KLEYAD_STREAMS_SOCKET_NAME,
+    RemoteCoreOptions, StreamClaimToken, StreamDirection, KLEYAD_SOCKET_NAME,
+    KLEYAD_STREAMS_SOCKET_NAME,
 };
 use rustix::process::{kill_process, Pid, Signal};
 use serde::{de::DeserializeOwned, Serialize};
 use std::{
+    collections::{HashMap, VecDeque},
     path::{Path, PathBuf},
     process::Stdio,
     time::{Duration, Instant},
 };
+use tokio::io::AsyncReadExt as _;
 use tokio::net::UnixStream;
 use tokio::process::Command;
 
@@ -28,6 +31,10 @@ pub const LOCAL_REVISION: &str = env!("KLEYA_REVISION");
 const AUTOSTART_TIMEOUT: Duration = Duration::from_secs(5);
 const AUTOSTART_POLL: Duration = Duration::from_millis(50);
 const STOP_TIMEOUT: Duration = Duration::from_secs(5);
+const INBOUND_STREAM_TIMEOUT: Duration = Duration::from_secs(30);
+const INBOUND_UNI_STREAM_ID_MIN: u64 = 1_000_000;
+const MAX_BUFFERED_UNI_CLAIMS: usize = 32;
+const MAX_CLAIMED_UNI_STREAMS: usize = 16;
 
 /// Resolved runtime directory and socket paths for `kleyad`.
 #[derive(Debug, Clone)]
@@ -102,10 +109,27 @@ pub fn resolve_runtime_paths() -> Result<RuntimePaths> {
     })
 }
 
+/// Parse optional `KLEYA_PEER_DIRECT_ADDRS` comma-separated `host:port` hints (for LAN/loopback tests).
+#[must_use]
+pub fn direct_addrs_from_env() -> Vec<String> {
+    std::env::var("KLEYA_PEER_DIRECT_ADDRS")
+        .ok()
+        .map(|raw| {
+            raw.split(',')
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
 /// Connected client speaking `BusHello` / `BusRequest` / `BusResponse` over `kleyad.sock`.
 pub struct KleyadBus {
     stream: UnixStream,
     paths: RuntimePaths,
+    pending_uni_claims: VecDeque<(String, StreamClaimToken)>,
+    claimed_uni_roles: HashMap<u8, VecDeque<UnixStream>>,
 }
 
 impl KleyadBus {
@@ -122,18 +146,14 @@ impl KleyadBus {
             client_kind: BusClientKind::Cli,
             revision: LOCAL_REVISION.to_owned(),
         };
+        hello.validate()?;
         write_frame(&mut stream, &hello).await?;
-        let reply: BusResponse = read_frame(&mut stream).await?;
-        match reply {
-            BusResponse::Ok => Ok(Some(Self {
-                stream,
-                paths: paths.clone(),
-            })),
-            BusResponse::Error { code, reason } => Err(map_bus_error(code, &reason)),
-            _ => Err(Error::Io(std::io::Error::other(
-                "unexpected handshake response from kleyad",
-            ))),
-        }
+        Ok(Some(Self {
+            stream,
+            paths: paths.clone(),
+            pending_uni_claims: VecDeque::new(),
+            claimed_uni_roles: HashMap::new(),
+        }))
     }
 
     /// Connect to `kleyad`, auto-starting a trusted `kleyad` binary from `bin_dir` if absent.
@@ -170,15 +190,95 @@ impl KleyadBus {
         &self.paths
     }
 
-    /// Send one `BusRequest` and return the matching `BusResponse`.
+    /// Send one `BusRequest` and return the matching `BusResponse`, buffering any asynchronous
+    /// inbound unidirectional `StreamReady` notifications emitted by active sessions.
     pub async fn request(&mut self, req: &BusRequest) -> Result<BusResponse> {
         req.validate()?;
         write_frame(&mut self.stream, req).await?;
-        let resp: BusResponse = read_frame(&mut self.stream).await?;
-        if let BusResponse::Error { code, reason } = resp {
-            return Err(map_bus_error(code, &reason));
+        loop {
+            let resp: BusResponse = read_frame(&mut self.stream).await?;
+            match resp {
+                BusResponse::StreamReady {
+                    session_id,
+                    stream_id,
+                    direction: StreamDirection::Uni,
+                    role: None,
+                    claim_token,
+                } if stream_id >= INBOUND_UNI_STREAM_ID_MIN => {
+                    if self.pending_uni_claims.len() >= MAX_BUFFERED_UNI_CLAIMS {
+                        return Err(Error::Io(std::io::Error::other(
+                            "inbound unidirectional stream queue overflow",
+                        )));
+                    }
+                    self.pending_uni_claims
+                        .push_back((session_id, claim_token));
+                }
+                BusResponse::Error { code, reason } => {
+                    return Err(map_bus_error(code, &reason));
+                }
+                other => return Ok(other),
+            }
         }
-        Ok(resp)
+    }
+
+    /// Accept and claim the next inbound unidirectional stream carrying `expected_role`
+    /// on `expected_session_id`.
+    pub async fn accept_uni_stream(
+        &mut self,
+        expected_session_id: &str,
+        expected_role: u8,
+    ) -> Result<UnixStream> {
+        if let Some(stream) = self
+            .claimed_uni_roles
+            .get_mut(&expected_role)
+            .and_then(VecDeque::pop_front)
+        {
+            return Ok(stream);
+        }
+        tokio::time::timeout(INBOUND_STREAM_TIMEOUT, async {
+            loop {
+                let (sess_id, token) = if let Some(queued) = self.pending_uni_claims.pop_front() {
+                    queued
+                } else {
+                    match read_frame::<_, BusResponse>(&mut self.stream).await? {
+                        BusResponse::StreamReady {
+                            session_id,
+                            direction: StreamDirection::Uni,
+                            claim_token,
+                            ..
+                        } => (session_id, claim_token),
+                        BusResponse::Error { code, reason } => {
+                            return Err(map_bus_error(code, &reason));
+                        }
+                        _ => continue,
+                    }
+                };
+                if sess_id != expected_session_id {
+                    continue;
+                }
+                let mut stream = claim_stream(&self.paths.streams_sock, &token).await?;
+                let role_byte = stream.read_u8().await?;
+                if role_byte == expected_role {
+                    return Ok(stream);
+                }
+                let total: usize = self.claimed_uni_roles.values().map(VecDeque::len).sum();
+                if total >= MAX_CLAIMED_UNI_STREAMS {
+                    return Err(Error::Io(std::io::Error::other(
+                        "buffered inbound role stream limit exceeded",
+                    )));
+                }
+                self.claimed_uni_roles
+                    .entry(role_byte)
+                    .or_default()
+                    .push_back(stream);
+            }
+        })
+        .await
+        .map_err(|_| {
+            Error::Io(std::io::Error::other(
+                "timed out waiting for inbound capability stream",
+            ))
+        })?
     }
 
     /// Query local `kleyad` identity and revision.
@@ -291,11 +391,33 @@ impl KleyadBus {
         binding: HostBinding,
         frame: CoreFrame,
     ) -> Result<CoreFrame> {
+        let mut options = RemoteCoreOptions::default();
+        options.direct_addrs = direct_addrs_from_env();
+        let (_updated, reply) = self
+            .remote_core_with_options(binding, frame, options)
+            .await?;
+        Ok(reply)
+    }
+
+    /// Send a `kleya/core/1` control frame with explicit options and return `(updated_binding, reply)`.
+    pub async fn remote_core_with_options(
+        &mut self,
+        binding: HostBinding,
+        frame: CoreFrame,
+        mut options: RemoteCoreOptions,
+    ) -> Result<(Option<HostBinding>, CoreFrame)> {
+        if options.direct_addrs.is_empty() {
+            options.direct_addrs = direct_addrs_from_env();
+        }
         match self
-            .request(&BusRequest::RemoteCoreRequest { binding, frame })
+            .request(&BusRequest::RemoteCoreRequest {
+                binding,
+                frame,
+                options,
+            })
             .await?
         {
-            BusResponse::RemoteCoreReply { frame } => Ok(frame),
+            BusResponse::RemoteCoreReply { frame, binding } => Ok((binding, frame)),
             _ => Err(Error::Io(std::io::Error::other(
                 "unexpected reply to RemoteCoreRequest",
             ))),
@@ -444,7 +566,6 @@ mod tests {
             let hello: BusHello = read_frame(&mut s).await?;
             assert_eq!(hello.ipc_version, IpcVersion::V1);
             assert_eq!(hello.client_kind, BusClientKind::Cli);
-            write_frame(&mut s, &BusResponse::Ok).await?;
 
             let req: BusRequest = read_frame(&mut s).await?;
             assert_eq!(req, BusRequest::HostInfo);

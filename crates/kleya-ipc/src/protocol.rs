@@ -477,6 +477,59 @@ impl BusHello {
     }
 }
 
+/// Optional controller parameters attached to a [`BusRequest::RemoteCoreRequest`].
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RemoteCoreOptions {
+    /// Expected composite host fingerprint (for pending `fingerprint` enrollment).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fingerprint: Option<Blake3Digest>,
+    /// Target `EndpointId` to dial when `binding.node_endpoint` is still `None` (manual `--endpoint`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_endpoint: Option<IrohEndpointId>,
+    /// Provider configuration JSON object forwarded to `kleya-node-<provider>` during `secret` sealing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider_config: Option<serde_json::Value>,
+    /// Local binary path to stream on a unidirectional QUIC stream for `CoreFrame::InstallCapability`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub install_binary_path: Option<String>,
+    /// Direct socket address hints (e.g. `127.0.0.1:12345`) for LAN/loopback dialing.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub direct_addrs: Vec<String>,
+}
+
+impl RemoteCoreOptions {
+    /// Return `true` if no options are set.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.fingerprint.is_none()
+            && self.target_endpoint.is_none()
+            && self.provider_config.is_none()
+            && self.install_binary_path.is_none()
+            && self.direct_addrs.is_empty()
+    }
+
+    /// Validate optional fields.
+    pub fn validate(&self) -> Result<()> {
+        if let Some(cfg) = &self.provider_config {
+            if !cfg.is_object() {
+                return Err(invalid("provider_config must be a JSON object"));
+            }
+        }
+        if let Some(path) = &self.install_binary_path {
+            if path.is_empty() || path.contains('\0') || !Path::new(path).is_absolute() {
+                return Err(invalid(
+                    "install_binary_path must be a non-empty NUL-free absolute path",
+                ));
+            }
+        }
+        if self.direct_addrs.iter().any(String::is_empty) {
+            return Err(invalid("direct_addrs entries must be non-empty"));
+        }
+        Ok(())
+    }
+}
+
 /// Direction of a bridged QUIC stream.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -544,6 +597,9 @@ pub enum BusRequest {
         binding: HostBinding,
         /// Core control frame to send over `kleya/core/1`.
         frame: CoreFrame,
+        /// Optional enrollment, address-hint, and binary-stream parameters.
+        #[serde(default, skip_serializing_if = "RemoteCoreOptions::is_empty")]
+        options: RemoteCoreOptions,
     },
 }
 
@@ -617,6 +673,9 @@ pub enum BusResponse {
     RemoteCoreReply {
         /// Returned `CoreFrame`.
         frame: CoreFrame,
+        /// Updated `HostBinding` after enrollment, rekey, or revocation.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        binding: Option<HostBinding>,
     },
     /// Error response on the bus.
     Error {
@@ -797,8 +856,13 @@ impl BusRequest {
                 }
                 Ok(())
             }
-            Self::RemoteCoreRequest { binding, frame } => {
+            Self::RemoteCoreRequest {
+                binding,
+                frame,
+                options,
+            } => {
                 binding.validate()?;
+                options.validate()?;
                 frame.validate()
             }
         }

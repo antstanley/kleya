@@ -335,8 +335,24 @@ impl NodeProviderClient {
             Ok(_) => Err(Error::Io(std::io::Error::other(
                 "unexpected provider response to wait-running",
             ))),
-            Err(Error::UserAborted) => Err(InstanceId::new(node_id.as_str())
-                .map_or(Error::UserAborted, |instance| Error::Cancelled { instance })),
+            Err(Error::UserAborted) => Err(InstanceId::new(node_id.as_str()).map_or_else(
+                |_| Error::NodeWaitCancelled {
+                    node: node_id.as_str().to_owned(),
+                },
+                |instance| Error::Cancelled { instance },
+            )),
+            Err(Error::PluginFailed { ref code, .. }) if code == "timeout" => {
+                Err(InstanceId::new(node_id.as_str()).map_or_else(
+                    |_| Error::NodeWaitTimeout {
+                        node: node_id.as_str().to_owned(),
+                        elapsed_seconds: timeout_seconds,
+                    },
+                    |instance| Error::LaunchWaitTimeout {
+                        instance,
+                        elapsed_seconds: timeout_seconds,
+                    },
+                ))
+            }
             Err(e) => Err(e),
         }
     }
@@ -491,11 +507,17 @@ fn map_provider_error(plugin: &str, code: ProviderErrorCode, message: String) ->
             code: "timeout".into(),
             message,
         },
-        ProviderErrorCode::Unmanaged => Error::PluginFailed {
-            plugin: plugin.to_owned(),
-            code: "unmanaged".into(),
-            message,
-        },
+        ProviderErrorCode::Unmanaged => {
+            if let Some(id_token) = message
+                .split_whitespace()
+                .find(|w| w.starts_with("i-"))
+                .and_then(|w| InstanceId::new(w).ok())
+            {
+                Error::UnmanagedInstance { instance: id_token }
+            } else {
+                Error::UnmanagedNode { node: message }
+            }
+        }
         ProviderErrorCode::Cancelled => Error::UserAborted,
         ProviderErrorCode::Provider => Error::PluginFailed {
             plugin: plugin.to_owned(),
@@ -579,7 +601,10 @@ done
             )
             .await
             .unwrap_err();
-        assert!(matches!(err, Error::UserAborted | Error::Cancelled { .. }));
+        assert!(matches!(
+            err,
+            Error::UserAborted | Error::Cancelled { .. } | Error::NodeWaitCancelled { .. }
+        ));
         Ok(())
     }
 

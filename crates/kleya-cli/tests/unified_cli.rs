@@ -187,7 +187,6 @@ async fn cap_list_and_daemon_status_talk_to_kleyad_sock() {
     let server = tokio::spawn(async move {
         let mut s = listener.accept().await.unwrap();
         let _hello: BusHello = read_frame(&mut s).await.unwrap();
-        write_frame(&mut s, &BusResponse::Ok).await.unwrap();
         let req: BusRequest = read_frame(&mut s).await.unwrap();
         assert_eq!(req, BusRequest::ListCapabilities);
         write_frame(
@@ -389,4 +388,445 @@ fn multi_binary_update_plan_stages_mounted_spaced() {
         Blake3Digest::new(digest).unwrap(),
         IrohEndpointId::new("b".repeat(64)).unwrap(),
     );
+}
+
+#[test]
+fn launch_conflict_flags_and_provider_error_exit_codes() {
+    let (tmp, bin_dir, run_dir, cfg_path) = setup_env_dir();
+    write_exec(
+        &bin_dir.join("kleya-node-mock"),
+        r#"
+while IFS= read -r line; do
+  case "$line" in
+    *describe*)
+      echo '{"kind":"error","id":1,"code":"not-found","message":"missing"}'
+      ;;
+    *list*ambig*)
+      echo '{"kind":"nodes","id":2,"nodes":[{"provider":"mock","scope":"lab","node_id":"node-a","name":"ambig","state":"running","managed":true},{"provider":"mock","scope":"lab","node_id":"node-b","name":"ambig","state":"running","managed":true}]}'
+      ;;
+    *list*foreign*)
+      echo '{"kind":"nodes","id":2,"nodes":[{"provider":"mock","scope":"lab","node_id":"node-foreign","name":"foreign","state":"running","managed":false}]}'
+      ;;
+    *terminate*)
+      echo '{"kind":"error","id":3,"code":"unmanaged","message":"node-foreign is not managed by kleya"}'
+      ;;
+  esac
+done
+"#,
+    );
+
+    // 1. --no-wait-bootstrap + --wait-bootstrap must fail with exit code 2 before spawning plugin
+    let conflict = Command::new(kleya_bin())
+        .env("HOME", tmp.path())
+        .env("KLEYA_RUNTIME_DIR", &run_dir)
+        .args([
+            "--config",
+            cfg_path.to_str().unwrap(),
+            "--provider",
+            "mock",
+            "launch",
+            "--no-wait-bootstrap",
+            "--wait-bootstrap",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(conflict.status.code(), Some(2));
+
+    // 2. Ambiguous handle (multiple matching nodes) must exit with code 4
+    let ambig = Command::new(kleya_bin())
+        .env("HOME", tmp.path())
+        .env("KLEYA_RUNTIME_DIR", &run_dir)
+        .args([
+            "--config",
+            cfg_path.to_str().unwrap(),
+            "--provider",
+            "mock",
+            "terminate",
+            "ambig",
+            "--yes",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(
+        ambig.status.code(),
+        Some(4),
+        "stderr={}",
+        String::from_utf8_lossy(&ambig.stderr)
+    );
+
+    // 3. Unmanaged node termination refusal must exit with code 9
+    let unmanaged = Command::new(kleya_bin())
+        .env("HOME", tmp.path())
+        .env("KLEYA_RUNTIME_DIR", &run_dir)
+        .args([
+            "--config",
+            cfg_path.to_str().unwrap(),
+            "--provider",
+            "mock",
+            "terminate",
+            "foreign",
+            "--yes",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(
+        unmanaged.status.code(),
+        Some(9),
+        "stderr={}",
+        String::from_utf8_lossy(&unmanaged.stderr)
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[allow(clippy::too_many_lines)]
+async fn full_cli_to_kleyad_to_noded_loopback_e2e() {
+    use kleya_cli::node::manual_enroll_nonce;
+    use kleya_core::{remote::Enrollment, PluginName};
+    use kleya_daemon::core_session::DaemonCoreHandler;
+    use kleya_ipc::{HostBinding, HostBindingState, NodeKind};
+    use kleya_net::{
+        identity::{save_host_binding, HostIdentity},
+        router::{BusRouter, BusServer},
+        transport::{bind_endpoint, close_endpoint},
+    };
+    use node_core::NodeReadinessProbe;
+    use node_daemon::bus::{run_node_daemon, NodeDaemonOptions};
+    use std::{net::SocketAddr, sync::Arc, time::Duration};
+    use tokio_util::sync::CancellationToken;
+
+    let (tmp, _bin_dir, ctrl_run, cfg_path) = setup_env_dir();
+    let ctrl_state = tmp.path().join("ctrl-state");
+    let node_state = tmp.path().join("node-state");
+    let node_run = tmp.path().join("node-run");
+    let node_home = tmp.path().join("node-home");
+    let noded_state = tmp.path().join("noded-state");
+    fs::create_dir_all(&node_home).unwrap();
+
+    let ctrl_id = Arc::new(HostIdentity::load_or_create(&ctrl_state, true).unwrap());
+    let node_id = Arc::new(HostIdentity::load_or_create(&node_state, true).unwrap());
+
+    let ctrl_ep = bind_endpoint(
+        ctrl_id.transport.clone(),
+        vec![AlpnName::core_v1().as_bytes().to_vec()],
+        true,
+    )
+    .await
+    .unwrap();
+    let node_ep = bind_endpoint(
+        node_id.transport.clone(),
+        vec![AlpnName::core_v1().as_bytes().to_vec()],
+        true,
+    )
+    .await
+    .unwrap();
+
+    let node_addrs: Vec<String> = node_ep
+        .bound_sockets()
+        .into_iter()
+        .filter(SocketAddr::is_ipv4)
+        .map(|s| format!("127.0.0.1:{}", s.port()))
+        .collect();
+    let direct_addrs_env = node_addrs.join(",");
+
+    let ctrl_router = Arc::new(BusRouter::new(
+        ctrl_ep.clone(),
+        Arc::clone(&ctrl_id),
+        kleya_daemon::LOCAL_REVISION.to_owned(),
+    ));
+    let node_router = Arc::new(BusRouter::new(
+        node_ep.clone(),
+        Arc::clone(&node_id),
+        kleya_daemon::LOCAL_REVISION.to_owned(),
+    ));
+
+    // Seed Node's pending binding expecting manual fingerprint enrollment from Controller.
+    let pending_node_binding = HostBinding {
+        node_kind: NodeKind::BareMetal,
+        provider: PluginName::new("manual").unwrap(),
+        scope: "manual".into(),
+        host_id: "studio".into(),
+        nonce: manual_enroll_nonce(&ctrl_id.endpoint_id(), "studio"),
+        delivery_key: None,
+        controller: ctrl_id.endpoint_id(),
+        node_endpoint: None,
+        node_pqc: None,
+        pairing_key: None,
+        enrollment: Enrollment::Fingerprint,
+        state: HostBindingState::Pending,
+    };
+    save_host_binding(&pending_node_binding, &node_state.join("binding.json")).unwrap();
+
+    let ctrl_handler = Arc::new(DaemonCoreHandler::new(ctrl_state));
+    let node_handler = Arc::new(DaemonCoreHandler::new(node_state));
+
+    let ctrl_server =
+        BusServer::bind(&ctrl_run, Arc::clone(&ctrl_router), Some(ctrl_handler)).unwrap();
+    let node_server =
+        BusServer::bind(&node_run, Arc::clone(&node_router), Some(node_handler)).unwrap();
+
+    let cancel = CancellationToken::new();
+    let ctrl_srv_task = tokio::spawn(ctrl_server.run(cancel.clone()));
+    let node_srv_task = tokio::spawn(node_server.run(cancel.clone()));
+
+    // Spawn real `kleya-noded` registered on Node `kleyad`.
+    let noded_opts = NodeDaemonOptions {
+        readiness: NodeReadinessProbe::Immediate,
+        state_dir: noded_state,
+        home_dir: node_home.clone(),
+        kleyad_socket: None,
+        run_dir: Some(node_run.clone()),
+        system_node: false,
+    };
+    let noded_task = tokio::spawn(run_node_daemon(noded_opts, cancel.clone()));
+    for _ in 0..60 {
+        if node_router.registered_capability_count() == 1 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert_eq!(node_router.registered_capability_count(), 1);
+
+    let home = tmp.path().to_path_buf();
+    let cfg_str = cfg_path.to_str().unwrap().to_owned();
+    let node_fp = node_id.fingerprint().to_string();
+    let node_ep_hex = node_id.endpoint_id().to_string();
+    let work_dir = tmp.path().join("work");
+    fs::create_dir_all(&work_dir).unwrap();
+
+    tokio::task::spawn_blocking(move || {
+        let run_cli = |extra_env: &[(&str, &str)], args: &[&str], stdin_data: Option<&[u8]>| {
+            let mut cmd = Command::new(kleya_bin());
+            cmd.env("HOME", &home)
+                .env("KLEYA_RUNTIME_DIR", &ctrl_run)
+                .env("KLEYA_PEER_DIRECT_ADDRS", &direct_addrs_env)
+                .env("KLEYA_ALLOW_REVISION_MISMATCH", "1")
+                .args(["--config", &cfg_str])
+                .args(args)
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped());
+            for (k, v) in extra_env {
+                cmd.env(k, v);
+            }
+            if let Some(bytes) = stdin_data {
+                let mut child = cmd.stdin(Stdio::piped()).spawn().unwrap();
+                child.stdin.take().unwrap().write_all(bytes).unwrap();
+                child.wait_with_output().unwrap()
+            } else {
+                cmd.stdin(Stdio::null()).output().unwrap()
+            }
+        };
+
+        // 1. `kleya daemon status` connects to real `kleyad` without deadlocking on BusHello!
+        let st = run_cli(&[], &["daemon", "status"], None);
+        assert!(
+            st.status.success(),
+            "{}",
+            String::from_utf8_lossy(&st.stderr)
+        );
+        assert!(String::from_utf8_lossy(&st.stdout).contains("running endpoint="));
+
+        // 2. Wrong fingerprint is rejected fail-closed.
+        let wrong_fp = "f".repeat(64);
+        let bad_enroll = run_cli(
+            &[],
+            &[
+                "node",
+                "enroll",
+                "studio",
+                "--fingerprint",
+                &wrong_fp,
+                "--endpoint",
+                &node_ep_hex,
+            ],
+            None,
+        );
+        assert!(!bad_enroll.status.success());
+
+        // 3. Real `kleya/core/1` PQC enrollment succeeds with the true host fingerprint.
+        let enroll = run_cli(
+            &[],
+            &[
+                "node",
+                "enroll",
+                "studio",
+                "--fingerprint",
+                &node_fp,
+                "--endpoint",
+                &node_ep_hex,
+            ],
+            None,
+        );
+        assert!(
+            enroll.status.success(),
+            "enroll stderr={}",
+            String::from_utf8_lossy(&enroll.stderr)
+        );
+
+        // 4. `kleya cap list --node studio --json` queries remote `kleyad` over parked PQC session.
+        let caps = run_cli(&[], &["cap", "list", "--node", "studio", "--json"], None);
+        assert!(
+            caps.status.success(),
+            "caps stderr={}",
+            String::from_utf8_lossy(&caps.stderr)
+        );
+        let caps_json: serde_json::Value = serde_json::from_slice(&caps.stdout).unwrap();
+        assert_eq!(caps_json["items"][0]["capability"], "nodes");
+        assert_eq!(caps_json["items"][0]["alpn"], "kleya/node/1");
+
+        // 5. `--expected-account` scope pinning rejects mismatched scope with exit code 2.
+        let bad_scope = run_cli(
+            &[],
+            &[
+                "--expected-account",
+                "wrong-account",
+                "node",
+                "exec",
+                "studio",
+                "--",
+                "/bin/echo",
+                "nope",
+            ],
+            None,
+        );
+        assert_eq!(bad_scope.status.code(), Some(2));
+
+        // 6. `kleya node configure` writes machine settings over `kleya/node/1`.
+        let machine_path = work_dir.join("machine.json");
+        fs::write(&machine_path, r#"{"env":{"MESH_TAG":"pqc-verified"}}"#).unwrap();
+        let cfg_out = run_cli(
+            &[],
+            &["node", "configure", "studio", machine_path.to_str().unwrap()],
+            None,
+        );
+        assert!(
+            cfg_out.status.success(),
+            "configure stderr={}",
+            String::from_utf8_lossy(&cfg_out.stderr)
+        );
+
+        // 7. `kleya node exec` pumps zstd-compressed stdin, stdout, and stderr end-to-end.
+        let exec_out = run_cli(
+            &[],
+            &[
+                "node",
+                "exec",
+                "studio",
+                "--",
+                "/bin/sh",
+                "-c",
+                "cat; printf ':%s' \"$MESH_TAG\"; printf 'err-stream' >&2",
+            ],
+            Some(b"stdin-payload"),
+        );
+        assert!(
+            exec_out.status.success(),
+            "exec stderr={}",
+            String::from_utf8_lossy(&exec_out.stderr)
+        );
+        assert_eq!(exec_out.stdout, b"stdin-payload:pqc-verified");
+        assert_eq!(exec_out.stderr, b"err-stream");
+
+        // 8. `kleya node apply` executes script + commands, draining step stdout/stderr before Drained.
+        let script_path = work_dir.join("setup.sh");
+        fs::write(&script_path, "printf 'step1-ok\\n'\n").unwrap();
+        let job_path = work_dir.join("job.json");
+        fs::write(
+            &job_path,
+            r#"{"script":"setup.sh","commands":[["/bin/sh","-c","printf 'step2-ok\n'"]]}"#,
+        )
+        .unwrap();
+        let apply_out = run_cli(
+            &[],
+            &["node", "apply", "studio", job_path.to_str().unwrap()],
+            None,
+        );
+        assert!(
+            apply_out.status.success(),
+            "apply stderr={}",
+            String::from_utf8_lossy(&apply_out.stderr)
+        );
+        assert_eq!(apply_out.stdout, b"step1-ok\nstep2-ok\n");
+
+        // 9. `kleya node copy` uploads, refuses overwrite without --force, and resumes partial download.
+        let src_file = work_dir.join("payload.bin");
+        let payload: Vec<u8> = (0..=255u8).cycle().take(90_000).collect();
+        fs::write(&src_file, &payload).unwrap();
+        let up = run_cli(
+            &[],
+            &[
+                "node",
+                "copy",
+                "studio",
+                src_file.to_str().unwrap(),
+                ":uploaded.bin",
+            ],
+            None,
+        );
+        assert!(
+            up.status.success(),
+            "upload stderr={}",
+            String::from_utf8_lossy(&up.stderr)
+        );
+        assert_eq!(fs::read(node_home.join("uploaded.bin")).unwrap(), payload);
+
+        let up_dup = run_cli(
+            &[],
+            &[
+                "node",
+                "copy",
+                "studio",
+                src_file.to_str().unwrap(),
+                ":uploaded.bin",
+            ],
+            None,
+        );
+        assert_eq!(up_dup.status.code(), Some(2));
+
+        let dst_file = work_dir.join("downloaded.bin");
+        let part_file = work_dir.join("downloaded.bin.kleya-part");
+        fs::write(&part_file, &payload[..12_345]).unwrap();
+        fs::set_permissions(&part_file, fs::Permissions::from_mode(0o600)).unwrap();
+        let down = run_cli(
+            &[],
+            &[
+                "node",
+                "copy",
+                "studio",
+                ":uploaded.bin",
+                dst_file.to_str().unwrap(),
+                "--resume",
+            ],
+            None,
+        );
+        assert!(
+            down.status.success(),
+            "download stderr={}",
+            String::from_utf8_lossy(&down.stderr)
+        );
+        assert_eq!(fs::read(&dst_file).unwrap(), payload);
+        assert!(!part_file.exists());
+
+        // 10. `kleya node revoke` permanently revokes the binding on both sides.
+        let rev = run_cli(&[], &["node", "revoke", "studio"], None);
+        assert!(
+            rev.status.success(),
+            "revoke stderr={}",
+            String::from_utf8_lossy(&rev.stderr)
+        );
+        let after_rev = run_cli(
+            &[],
+            &["node", "exec", "studio", "--", "/bin/echo", "blocked"],
+            None,
+        );
+        assert!(!after_rev.status.success());
+    })
+    .await
+    .unwrap();
+
+    cancel.cancel();
+    let _ = noded_task.await;
+    let _ = ctrl_srv_task.await;
+    let _ = node_srv_task.await;
+    close_endpoint(&ctrl_ep).await;
+    close_endpoint(&node_ep).await;
 }

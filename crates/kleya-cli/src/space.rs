@@ -4,7 +4,7 @@
 //! `kleya-cli` links zero `aws-sdk-s3`, zero `redb`, and zero `space-nfs` crates.
 
 use crate::{
-    bindings::{write_private_atomic, BindingStore},
+    bindings::{read_bounded_file, read_private_secret_file, write_private_atomic, BindingStore},
     bus::{resolve_bin_dir, resolve_runtime_paths, send_capability_ipc, KleyadBus},
     cap::map_core_error,
     clap_args::{
@@ -15,7 +15,10 @@ use crate::{
     session,
 };
 use base64::{engine::general_purpose::STANDARD as B64, Engine as _};
-use kleya_core::{CapabilityName, Error, ParsedConfig, Result};
+use kleya_core::{
+    remote::{FILE_MAX, FRAME_MAX},
+    CapabilityName, Error, ParsedConfig, Result,
+};
 use kleya_ipc::{
     ensure_private_dir, verify_trusted_bin_dir, verify_trusted_executable, CoreFrame, HostBinding,
 };
@@ -735,10 +738,17 @@ pub async fn run_sign_commit(args: &SignCommitArgs) -> Result<i32> {
 
             let mut payload = Vec::new();
             let output_file = if let Some(file) = args.files.first() {
-                payload = fs::read(file)?;
+                payload = read_bounded_file(file, FILE_MAX)?;
                 Some(PathBuf::from(format!("{}.sig", file.display())))
             } else {
-                io::stdin().read_to_end(&mut payload)?;
+                io::stdin()
+                    .take(FILE_MAX as u64 + 1)
+                    .read_to_end(&mut payload)?;
+                if payload.len() > FILE_MAX {
+                    return Err(Error::ConfigInvalid {
+                        reason: "sign-commit stdin payload exceeds 1 MiB limit".into(),
+                    });
+                }
                 None
             };
             let vcs = if args.namespace == "git" {
@@ -911,6 +921,27 @@ pub(crate) fn build_attach_grant_request(
     lease_mode: Option<LeaseMode>,
     grant_ttl_hours: u64,
 ) -> Result<SpaceIpcRequest> {
+    let spaces_dir = spaces_config_dir()?;
+    build_attach_grant_request_in(
+        &spaces_dir,
+        space_cfg,
+        enroll_resp,
+        mountpoint,
+        workspace,
+        lease_mode,
+        grant_ttl_hours,
+    )
+}
+
+pub(crate) fn build_attach_grant_request_in(
+    spaces_dir: &Path,
+    space_cfg: &SpaceConfig,
+    enroll_resp: SpaceIpcResponse,
+    mountpoint: Option<String>,
+    workspace: Option<WorkspaceName>,
+    lease_mode: Option<LeaseMode>,
+    grant_ttl_hours: u64,
+) -> Result<SpaceIpcRequest> {
     let SpaceIpcResponse::EnrollInfo {
         endpoint_id,
         member_public_key,
@@ -921,7 +952,7 @@ pub(crate) fn build_attach_grant_request(
             "expected EnrollInfo response from kleya-spaced",
         )));
     };
-    let decoded = unlock_key_envelope(space_cfg)?;
+    let decoded = unlock_key_envelope_in(spaces_dir, space_cfg)?;
     let now = now_unix()?;
     let ttl_secs = grant_ttl_hours.clamp(1, 24 * 30).saturating_mul(3600);
     let expires_at = now.saturating_add(ttl_secs);
@@ -1187,8 +1218,13 @@ fn now_unix() -> Result<u64> {
 
 /// Load a validated [`SpaceConfig`] from `~/.config/kleya/spaces/<name>.json`.
 pub fn load_space_config(name: &str) -> Result<SpaceConfig> {
+    let dir = spaces_config_dir()?;
+    load_space_config_in(&dir, name)
+}
+
+fn load_space_config_in(dir: &Path, name: &str) -> Result<SpaceConfig> {
     let space_name = parse_space_name(name)?;
-    let path = spaces_config_dir()?.join(format!("{space_name}.json"));
+    let path = dir.join(format!("{space_name}.json"));
     if !path.exists() {
         return Err(Error::ConfigInvalid {
             reason: format!(
@@ -1196,7 +1232,7 @@ pub fn load_space_config(name: &str) -> Result<SpaceConfig> {
             ),
         });
     }
-    let bytes = fs::read(&path)?;
+    let bytes = read_bounded_file(&path, FRAME_MAX)?;
     let cfg: SpaceConfig = serde_json::from_slice(&bytes).map_err(|e| Error::ConfigInvalid {
         reason: format!("invalid space config '{}': {e}", path.display()),
     })?;
@@ -1206,25 +1242,31 @@ pub fn load_space_config(name: &str) -> Result<SpaceConfig> {
 
 /// Persist a validated [`SpaceConfig`] atomically with `0600` permissions.
 pub fn save_space_config(cfg: &SpaceConfig) -> Result<()> {
-    cfg.validate().map_err(map_space_err)?;
     let dir = spaces_config_dir()?;
-    let dest = dir.join(format!("{}.json", cfg.space_name));
-    let bytes = serde_json::to_vec_pretty(cfg).map_err(|e| Error::Io(io::Error::other(e)))?;
-    write_private_atomic(&dir, &dest, &bytes)
+    save_space_config_in(&dir, cfg)
 }
 
-fn key_envelope_file_path(name: &SpaceName) -> Result<PathBuf> {
-    Ok(spaces_config_dir()?.join(format!("{name}.key")))
+fn save_space_config_in(dir: &Path, cfg: &SpaceConfig) -> Result<()> {
+    ensure_private_dir(dir)?;
+    cfg.validate().map_err(map_space_err)?;
+    let dest = dir.join(format!("{}.json", cfg.space_name));
+    let bytes = serde_json::to_vec_pretty(cfg).map_err(|e| Error::Io(io::Error::other(e)))?;
+    write_private_atomic(dir, &dest, &bytes)
 }
 
 fn save_key_envelope(cfg: &SpaceConfig, env: &KeyEnvelope) -> Result<()> {
+    let dir = spaces_config_dir()?;
+    save_key_envelope_in(&dir, cfg, env)
+}
+
+fn save_key_envelope_in(dir: &Path, cfg: &SpaceConfig, env: &KeyEnvelope) -> Result<()> {
     let bytes =
         Zeroizing::new(serde_json::to_vec(env).map_err(|e| Error::Io(io::Error::other(e)))?);
     match cfg.key_store {
         KeyStoreKind::File => {
-            let dir = spaces_config_dir()?;
-            let dest = key_envelope_file_path(&cfg.space_name)?;
-            write_private_atomic(&dir, &dest, &bytes)
+            ensure_private_dir(dir)?;
+            let dest = dir.join(format!("{}.key", cfg.space_name));
+            write_private_atomic(dir, &dest, &bytes)
         }
         #[cfg(target_os = "macos")]
         KeyStoreKind::MacosKeychain => {
@@ -1249,10 +1291,15 @@ fn save_key_envelope(cfg: &SpaceConfig, env: &KeyEnvelope) -> Result<()> {
 }
 
 fn unlock_key_envelope(cfg: &SpaceConfig) -> Result<DecodedKeyEnvelope> {
+    let dir = spaces_config_dir()?;
+    unlock_key_envelope_in(&dir, cfg)
+}
+
+fn unlock_key_envelope_in(dir: &Path, cfg: &SpaceConfig) -> Result<DecodedKeyEnvelope> {
     let raw: Zeroizing<Vec<u8>> = match cfg.key_store {
         KeyStoreKind::File => {
-            let path = key_envelope_file_path(&cfg.space_name)?;
-            Zeroizing::new(fs::read(&path)?)
+            let path = dir.join(format!("{}.key", cfg.space_name));
+            read_private_secret_file(&path, FRAME_MAX)?
         }
         #[cfg(target_os = "macos")]
         KeyStoreKind::MacosKeychain => {
@@ -1405,7 +1452,6 @@ mod tests {
     fn attach_grant_roundtrips_mlkem768_wrap_and_signature() -> Result<()> {
         let tmp = tempfile::tempdir_in("/tmp")?;
         let spaces_dir = tmp.path().join("spaces");
-        std::env::set_var("KLEYA_SPACES_DIR", &spaces_dir);
 
         let root = HybridSigningKeyPair::generate().unwrap();
         let master = [0x42u8; 32];
@@ -1424,8 +1470,9 @@ mod tests {
             credential_sources: SessionSources::new(),
             author_template: None,
         };
-        save_space_config(&space_cfg)?;
-        save_key_envelope(&space_cfg, &env)?;
+        save_space_config_in(&spaces_dir, &space_cfg)?;
+        save_key_envelope_in(&spaces_dir, &space_cfg, &env)?;
+        assert_eq!(load_space_config_in(&spaces_dir, "demo")?, space_cfg);
 
         // Simulate remote kleya-spaced EnrollInfo.
         let member_kp = HybridSigningKeyPair::generate().unwrap();
@@ -1436,7 +1483,8 @@ mod tests {
             mlkem768_encaps_key_b64: kem.encapsulation_key_b64(),
         };
 
-        let req = build_attach_grant_request(
+        let req = build_attach_grant_request_in(
+            &spaces_dir,
             &space_cfg,
             enroll_resp,
             Some("/home/dev/space/demo".into()),
@@ -1461,8 +1509,6 @@ mod tests {
         assert_eq!(recovered.domain_keys.k_obj_root, expected.k_obj_root);
         assert_eq!(recovered.domain_keys.k_wire_psk, expected.k_wire_psk);
         assert_eq!(recovered.root_public_key, *root.public_key());
-
-        std::env::remove_var("KLEYA_SPACES_DIR");
         Ok(())
     }
 

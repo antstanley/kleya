@@ -12,7 +12,7 @@ workspace = true
 
 [dependencies]
 kleya-core = { path = "../kleya-core" }
-aws-config = { version = "1", features = ["credentials-login"] }
+aws-config = { version = "1", default-features = false, features = ["behavior-version-latest", "default-https-client", "rt-tokio", "sso"] }
 aws-credential-types = "1"
 aws-runtime = { version = "1", default-features = false }
 aws-sdk-sts = "1"
