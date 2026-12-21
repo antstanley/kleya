@@ -55,7 +55,7 @@ use tokio::{
 use tokio_util::sync::CancellationToken;
 
 const WAIT_RUNNING_TIMEOUT_SECS: u32 = 600;
-const BOOTSTRAP_READY_BUDGET: Duration = Duration::from_secs(900);
+const BOOTSTRAP_READY_BUDGET: Duration = Duration::from_mins(15);
 const BOOTSTRAP_POLL_MIN: Duration = Duration::from_millis(200);
 const BOOTSTRAP_POLL_MAX: Duration = Duration::from_secs(2);
 const NODE_REVISION_TIMEOUT: Duration = Duration::from_secs(15);
@@ -802,14 +802,11 @@ async fn run_node_revoke(cfg: &ParsedConfig, binding: &HostBinding) -> Result<i3
     if let CoreFrame::Error { code, reason } = reply {
         return Err(map_core_error(code, &reason));
     }
-    let revoked = match updated_opt {
-        Some(b) => b,
-        None => {
-            let mut b = binding.clone();
-            b.state = HostBindingState::Revoked;
-            b
-        }
-    };
+    let revoked = updated_opt.unwrap_or_else(|| {
+        let mut b = binding.clone();
+        b.state = HostBindingState::Revoked;
+        b
+    });
     let store = BindingStore::open_default()?;
     store.save(&revoked, None)?;
     println!("revoked node '{}'", binding.host_id);
@@ -926,16 +923,15 @@ async fn ensure_paired_for_node_session(
     if let CoreFrame::Error { code, reason } = reply {
         return Err(map_core_error(code, &reason));
     }
-    let current = match updated {
-        Some(b) => {
-            if &b != binding {
-                if let Ok(store) = BindingStore::open_default() {
-                    let _ = store.save(&b, None);
-                }
+    let current = if let Some(b) = updated {
+        if &b != binding {
+            if let Ok(store) = BindingStore::open_default() {
+                let _ = store.save(&b, None);
             }
-            b
         }
-        None => binding.clone(),
+        b
+    } else {
+        binding.clone()
     };
     if current.state != HostBindingState::Paired {
         return Err(Error::ConfigInvalid {
