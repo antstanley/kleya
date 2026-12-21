@@ -1,6 +1,6 @@
 //! Controller-side AWS secret enrollment (`enrollment-preflight` and `enrollment-seal`).
 //!
-//! Workload-side IMDSv2 + KMS decryption lives exclusively in `kleya-enroll-aws`.
+//! Workload-side `IMDSv2` + KMS decryption lives exclusively in `kleya-enroll-aws`.
 
 use crate::{AwsPluginError, Result};
 use aws_config::SdkConfig;

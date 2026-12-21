@@ -1,7 +1,12 @@
 //! End-to-end loopback tests running a real `kleyad` (`BusServer` + `BusRouter`)
 //! and a real `kleya-noded` over owner-only `AF_UNIX` sockets + loopback `iroh`.
 
-#![allow(missing_docs, clippy::unwrap_used, clippy::expect_used)]
+#![allow(
+    missing_docs,
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::too_many_lines
+)]
 
 use kleya_core::{AlpnName, CapabilityName};
 use kleya_ipc::{read_frame, write_frame};
@@ -413,7 +418,9 @@ async fn full_loopback_kleyad_plus_noded_lifecycle() {
     // 4g. Store + Fetch with --resume prefix verification
     {
         let (conn, mut tx, mut rx) = open_ready_session(&ctrl_ep, node_addr.clone()).await;
-        let file_bytes: Vec<u8> = (0..100_000u32).map(|i| (i % 251) as u8).collect();
+        let file_bytes: Vec<u8> = (0..100_000u32)
+            .map(|i| u8::try_from(i % 251).unwrap())
+            .collect();
         let expected_sum = Sum {
             size: file_bytes.len() as u64,
             blake3: blake3_hex(&file_bytes),

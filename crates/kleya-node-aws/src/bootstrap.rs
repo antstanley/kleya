@@ -117,7 +117,7 @@ chmod 0755 /usr/local/libexec/kleyad-unconfirmed
 
 fn append_systemd_units(out: &mut String, spaces_enabled: bool) {
     out.push_str(
-        r#"cat >/etc/systemd/system/kleyad.service <<'KLEYAD_UNIT'
+        r"cat >/etc/systemd/system/kleyad.service <<'KLEYAD_UNIT'
 [Unit]
 Description=Kleya core networking and capability bus daemon
 After=network-online.target cloud-final.service
@@ -155,11 +155,11 @@ TimeoutStopSec=10s
 [Install]
 WantedBy=multi-user.target
 NODED_UNIT
-"#,
+",
     );
     if spaces_enabled {
         out.push_str(
-            r#"
+            r"
 cat >/etc/systemd/system/kleya-spaced@.service <<'SPACED_UNIT'
 [Unit]
 Description=Kleya Spaces sparse NFSv3 capability daemon (%i)
@@ -177,14 +177,14 @@ TimeoutStopSec=15s
 [Install]
 WantedBy=multi-user.target
 SPACED_UNIT
-"#,
+",
         );
     }
     out.push_str(
-        r#"systemctl daemon-reload
+        r"systemctl daemon-reload
 systemctl enable kleyad.service kleya-noded.service
 systemctl start --no-block kleyad.service kleya-noded.service
-"#,
+",
     );
 }
 

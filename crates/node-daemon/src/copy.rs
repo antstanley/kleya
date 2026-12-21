@@ -351,7 +351,7 @@ pub async fn serve_fetch<F, Fut, W>(
 where
     F: FnOnce() -> Fut,
     Fut: std::future::Future<Output = Result<W>>,
-    W: AsyncWrite + Unpin,
+    W: AsyncWrite + Unpin + Send,
 {
     let source = Worker::start(move |stop| FetchSource::open(&path, resume.as_ref(), stop))
         .join()
@@ -412,7 +412,7 @@ pub async fn serve_store<F, Fut, R>(
 where
     F: FnOnce() -> Fut,
     Fut: std::future::Future<Output = Result<R>>,
-    R: AsyncRead + Unpin,
+    R: AsyncRead + Unpin + Send,
 {
     let IncomingStore {
         path,

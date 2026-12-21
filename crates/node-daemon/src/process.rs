@@ -172,7 +172,7 @@ impl Drop for ProcessGroup {
 pub async fn pump_output<R, W>(mut reader: R, stream: W, zstd: bool) -> Result<()>
 where
     R: AsyncRead + Unpin,
-    W: AsyncWrite + Unpin,
+    W: AsyncWrite + Unpin + Send,
 {
     let stream = BufWriter::with_capacity(GATHER_BYTES, stream);
     let mut stream = codec::writer(stream, zstd);
@@ -243,9 +243,9 @@ pub async fn run_pipes<W1, W2, R>(
     begin: impl FnOnce() -> Result<()>,
 ) -> Result<i32>
 where
-    W1: AsyncWrite + Unpin,
-    W2: AsyncWrite + Unpin,
-    R: AsyncRead + Unpin,
+    W1: AsyncWrite + Unpin + Send,
+    W2: AsyncWrite + Unpin + Send,
+    R: AsyncRead + Unpin + Send,
 {
     let PipeStreams {
         stdout: out_stream,
@@ -457,6 +457,7 @@ where
         std::future::pending::<Result<()>>().await
     };
     let ctrl = async {
+        let master = master;
         loop {
             match control.receive().await? {
                 NodeFrame::Resize { size } => {

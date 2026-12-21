@@ -290,19 +290,16 @@ async fn write_response<W: AsyncWrite + Unpin>(
     writer: &mut W,
     response: &NodeProviderResponse,
 ) -> std::io::Result<()> {
-    let encoded = match encode_rpc_line(response) {
-        Ok(line) => line,
-        Err(_) => {
-            let fallback = NodeProviderResponse::Error {
-                id: response.id(),
-                code: ProviderErrorCode::Provider,
-                message: "response exceeded FRAME_MAX".into(),
-            };
-            encode_rpc_line(&fallback).unwrap_or_else(|_| {
-                r#"{"id":0,"kind":"error","code":"provider","message":"encoding error"}"#.into()
-            })
-        }
-    };
+    let encoded = encode_rpc_line(response).unwrap_or_else(|_| {
+        let fallback = NodeProviderResponse::Error {
+            id: response.id(),
+            code: ProviderErrorCode::Provider,
+            message: "response exceeded FRAME_MAX".into(),
+        };
+        encode_rpc_line(&fallback).unwrap_or_else(|_| {
+            r#"{"id":0,"kind":"error","code":"provider","message":"encoding error"}"#.into()
+        })
+    });
     writer.write_all(encoded.as_bytes()).await?;
     writer.write_all(b"\n").await?;
     writer.flush().await
@@ -313,6 +310,26 @@ fn error_response(id: u64, err: &AwsPluginError) -> NodeProviderResponse {
         id,
         code: err.code(),
         message: err.sanitized_message(),
+    }
+}
+
+async fn execute_launch(
+    backend: &dyn NodeProviderBackend,
+    id: u64,
+    spec: &NodeLaunchSpec,
+) -> NodeProviderResponse {
+    match backend.launch(spec).await {
+        Ok(LaunchOutcome::DryRun(summary)) => NodeProviderResponse::Launched {
+            id,
+            dry_run_summary: Some(summary),
+            node: None,
+        },
+        Ok(LaunchOutcome::Created(node)) => NodeProviderResponse::Launched {
+            id,
+            dry_run_summary: None,
+            node: Some(node),
+        },
+        Err(err) => error_response(id, &err),
     }
 }
 
@@ -337,36 +354,24 @@ async fn execute_request(
             },
             Err(err) => error_response(id, &err),
         },
-        NodeProviderRequest::Launch { spec, .. } => match backend.launch(&spec).await {
-            Ok(LaunchOutcome::DryRun(summary)) => NodeProviderResponse::Launched {
-                id,
-                dry_run_summary: Some(summary),
-                node: None,
-            },
-            Ok(LaunchOutcome::Created(node)) => NodeProviderResponse::Launched {
-                id,
-                dry_run_summary: None,
-                node: Some(node),
-            },
-            Err(err) => error_response(id, &err),
-        },
+        NodeProviderRequest::Launch { spec, .. } => {
+            execute_launch(backend.as_ref(), id, &spec).await
+        }
         NodeProviderRequest::WaitRunning {
             node_id,
             timeout_seconds,
             provider_config,
             ..
-        } => match backend
-            .wait_running(
-                &node_id,
-                Duration::from_secs(u64::from(timeout_seconds)),
-                &provider_config,
-                &cancel,
-            )
-            .await
-        {
-            Ok(node) => NodeProviderResponse::Node { id, node },
-            Err(err) => error_response(id, &err),
-        },
+        } => {
+            let timeout = Duration::from_secs(u64::from(timeout_seconds));
+            match backend
+                .wait_running(&node_id, timeout, &provider_config, &cancel)
+                .await
+            {
+                Ok(node) => NodeProviderResponse::Node { id, node },
+                Err(err) => error_response(id, &err),
+            }
+        }
         NodeProviderRequest::List {
             name,
             provider_config,
@@ -408,8 +413,8 @@ async fn execute_request(
             secret_b64,
             provider_config,
             ..
-        } => match backend
-            .enrollment_seal(&EnrollmentSealParams {
+        } => {
+            let params = EnrollmentSealParams {
                 delivery_key: &delivery_key,
                 host_id: &host_id,
                 nonce: &nonce,
@@ -417,12 +422,12 @@ async fn execute_request(
                 node_endpoint: &node_endpoint,
                 secret_b64: &secret_b64,
                 provider_config: &provider_config,
-            })
-            .await
-        {
-            Ok(envelope_b64) => NodeProviderResponse::Sealed { id, envelope_b64 },
-            Err(err) => error_response(id, &err),
-        },
+            };
+            match backend.enrollment_seal(&params).await {
+                Ok(envelope_b64) => NodeProviderResponse::Sealed { id, envelope_b64 },
+                Err(err) => error_response(id, &err),
+            }
+        }
         NodeProviderRequest::Cancel { .. } => NodeProviderResponse::Ok { id },
     }
 }
@@ -617,39 +622,41 @@ fn handle_line_while_busy(
             code: ProviderErrorCode::ConfigInvalid,
             message: "only cancel is accepted while another request is in flight".into(),
         }),
-        Err(resp) => Some(resp),
+        Err(resp) => Some(*resp),
     }
 }
 
 fn parse_and_check_request(
     line: &str,
     last_id: &mut u64,
-) -> std::result::Result<NodeProviderRequest, NodeProviderResponse> {
-    let req: NodeProviderRequest =
-        decode_rpc_line(line).map_err(|e| NodeProviderResponse::Error {
+) -> std::result::Result<NodeProviderRequest, Box<NodeProviderResponse>> {
+    let req: NodeProviderRequest = decode_rpc_line(line).map_err(|e| {
+        Box::new(NodeProviderResponse::Error {
             id: 0,
             code: ProviderErrorCode::ConfigInvalid,
             message: e.to_string(),
-        })?;
+        })
+    })?;
     if let Err(e) = req.validate() {
-        return Err(NodeProviderResponse::Error {
+        return Err(Box::new(NodeProviderResponse::Error {
             id: req.id(),
             code: ProviderErrorCode::ConfigInvalid,
             message: e.to_string(),
-        });
+        }));
     }
     if req.id() <= *last_id {
-        return Err(NodeProviderResponse::Error {
+        return Err(Box::new(NodeProviderResponse::Error {
             id: req.id(),
             code: ProviderErrorCode::ConfigInvalid,
             message: "request id must be strictly monotonic".into(),
-        });
+        }));
     }
     *last_id = req.id();
     Ok(req)
 }
 
 #[cfg(test)]
+#[allow(clippy::too_many_lines)]
 mod tests {
     use super::*;
     use kleya_core::model::market::MarketKind;

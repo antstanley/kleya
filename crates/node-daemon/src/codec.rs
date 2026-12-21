@@ -19,10 +19,10 @@ const WINDOW_LOG_MAX: u32 = 23;
 const _: () = assert!(WINDOW_LOG_MAX == 23);
 
 /// Wrap `stream` in a zstd level-1 encoder when `zstd` is true.
-pub fn writer<'a, W: AsyncWrite + Unpin + 'a>(
+pub fn writer<'a, W: AsyncWrite + Unpin + Send + 'a>(
     stream: W,
     zstd: bool,
-) -> Box<dyn AsyncWrite + Unpin + 'a> {
+) -> Box<dyn AsyncWrite + Unpin + Send + 'a> {
     if zstd {
         Box::new(ZstdEncoder::with_quality(stream, Level::Fastest))
     } else {
@@ -31,10 +31,10 @@ pub fn writer<'a, W: AsyncWrite + Unpin + 'a>(
 }
 
 /// Wrap `stream` in a window-bounded zstd decoder when `zstd` is true.
-pub fn reader<'a, R: AsyncRead + Unpin + 'a>(
+pub fn reader<'a, R: AsyncRead + Unpin + Send + 'a>(
     stream: R,
     zstd: bool,
-) -> Box<dyn AsyncRead + Unpin + 'a> {
+) -> Box<dyn AsyncRead + Unpin + Send + 'a> {
     if zstd {
         let limit = [DParameter::window_log_max(WINDOW_LOG_MAX)];
         let stream = BufReader::with_capacity(BUFFER, stream);

@@ -1,7 +1,7 @@
 //! AWS EC2 + SSM provisioning for `kleya-node-aws`.
 //!
 //! Enforces encrypted root EBS mappings via `ec2:DescribeImages`, zero-ingress
-//! `kleya-service` security groups, IMDSv2 required, idempotent `ClientToken`
+//! `kleya-service` security groups, `IMDSv2` required, idempotent `ClientToken`
 //! launches, and zero legacy SSH keypairs or launch templates.
 
 use crate::{

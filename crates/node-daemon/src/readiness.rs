@@ -54,13 +54,13 @@ async fn check_cloud_init_and_ssh() -> bool {
 }
 
 async fn check_command(argv: &[String]) -> bool {
-    let Some((program, args)) = argv.split_first() else {
+    let Some((program, rest)) = argv.split_first() else {
         return false;
     };
     tokio::time::timeout(
         COMMAND_PROBE_TIMEOUT,
         Command::new(program)
-            .args(args)
+            .args(rest)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
