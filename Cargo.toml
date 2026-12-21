@@ -12,6 +12,7 @@ members = [
     "crates/space-core",
     "crates/space-s3",
     "crates/space-nfs",
+    "crates/space-daemon",
     "crates/node-core",
     "crates/kleya-node-aws",
     "crates/node-daemon",

@@ -5,14 +5,20 @@
 //! `SHA-256`, `HMAC-SHA256`, or `HKDF-SHA256`).
 
 pub mod aead;
+pub mod attach;
 pub mod commit_sign;
 pub mod hybrid;
 pub mod kdf;
 pub mod records;
 
 pub use aead::{
-    open_aead, open_credentials, open_envelope, open_local_blob, random_bytes, seal_aead,
-    seal_credentials, seal_envelope, seal_local_blob, MlKem768KeyPair, SealedSubkeyBundle,
+    mlkem768_encapsulate, open_aead, open_credentials, open_envelope, open_local_blob,
+    random_bytes, seal_aead, seal_credentials, seal_envelope, seal_local_blob, MlKem768KeyPair,
+    SealedSubkeyBundle,
+};
+pub use attach::{
+    attach_aad, open_attach_subkeys, seal_attach_subkeys, AttachSubkeys, ScopedS3Credentials,
+    ATTACH_SUBKEYS_BYTES_MAX,
 };
 pub use commit_sign::{
     format_allowed_signers, format_openssh_ed25519_pubkey, sign_commit_sshsig_and_attest,

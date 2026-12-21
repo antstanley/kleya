@@ -1,0 +1,79 @@
+//! Named bounds and timings for `kleya-spaced`.
+
+#![allow(clippy::assertions_on_constants)]
+
+use space_core::limits::{CHUNK_MAX_BYTES, CONTROL_FRAME_BYTES_MAX};
+use std::time::Duration;
+
+/// Binary revision reported to `kleyad` and peers (printable ASCII, `1..=64` bytes).
+pub const DAEMON_REVISION: &str = env!("KLEYA_REVISION");
+
+/// `kleya/space/1` inner tunnel wire revision.
+pub const WIRE_REVISION: &str = "kleya-space-wire-v1";
+
+/// Minimum jittered reconnect delay to `kleyad.sock` (200 ms).
+pub const BUS_RECONNECT_MIN: Duration = Duration::from_millis(200);
+
+/// Maximum jittered reconnect delay to `kleyad.sock` (2 s).
+pub const BUS_RECONNECT_MAX: Duration = Duration::from_secs(2);
+
+/// Bound on one plaintext handshake frame (`WireHello` with a full `SpaceGrant`).
+pub const HANDSHAKE_FRAME_BYTES_MAX: usize = 32 * 1024;
+
+/// Bound on one sealed wire frame (one zstd chunk frame plus slack).
+pub const WIRE_FRAME_BYTES_MAX: usize = CHUNK_MAX_BYTES + 64 * 1024;
+
+/// Plaintext bytes per `.snap` data frame on `FETCH_SNAPSHOT` streams.
+pub const SNAPSHOT_STREAM_FRAME_BYTES: usize = 64 * 1024;
+
+/// Deadline for the full inner post-quantum handshake.
+pub const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Deadline for one `FETCH_CHUNKS` / `FETCH_SNAPSHOT` exchange.
+pub const FETCH_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Deadline for one local control-socket request/response exchange.
+pub const IPC_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Deadline for `git cat-file` during `verify-commit`.
+pub const GIT_TIMEOUT: Duration = Duration::from_secs(15);
+
+/// Maximum raw commit object size read from `git cat-file commit` (4 MiB).
+pub const COMMIT_OBJECT_BYTES_MAX: usize = 4 * 1024 * 1024;
+
+/// Maximum concurrently connected outbound peers per daemon.
+pub const OUTBOUND_PEERS_MAX: usize = 64;
+
+/// Maximum concurrently tracked inbound peer sessions per daemon.
+pub const INBOUND_SESSIONS_MAX: usize = 256;
+
+/// Maximum retained peer control frames for status and diagnostics.
+pub const CONTROL_LOG_MAX: usize = 1_024;
+
+/// Maximum concurrent local connections serviced on `<run>/caps/spaces/<space>.sock`.
+pub const IPC_CONNECTIONS_MAX: usize = 64;
+
+/// Sliding replay-detection window size for inbound `kleya/space/1` `stream_id`s.
+pub const STREAM_REPLAY_WINDOW_MAX: usize = 4_096;
+
+/// Maximum unsolicited `BusResponse` frames discarded while awaiting an `OpenStream` reply.
+pub const UNSOLICITED_BUS_FRAMES_MAX: usize = 64;
+
+/// Maximum directory nesting depth traversed during workspace snapshot build/hydration.
+pub const SNAPSHOT_TREE_DEPTH_MAX: usize = 64;
+
+/// Poll cadence for proactive `SpaceGrant` expiry enforcement and key zeroization.
+pub const GRANT_EXPIRY_POLL_INTERVAL: Duration = Duration::from_secs(1);
+
+/// Default commit-signing certificate lifetime when the grant allows longer (24 h).
+pub const COMMIT_CERT_TTL_SECONDS: u64 = 24 * 60 * 60;
+
+/// Bytes per GiB used to convert `SpaceConfig.cache_max_gib`.
+pub const BYTES_PER_GIB: u64 = 1024 * 1024 * 1024;
+
+const _: () = assert!(BUS_RECONNECT_MIN.as_millis() == 200);
+const _: () = assert!(BUS_RECONNECT_MAX.as_millis() == 2_000);
+const _: () = assert!(HANDSHAKE_FRAME_BYTES_MAX < WIRE_FRAME_BYTES_MAX);
+const _: () = assert!(CONTROL_FRAME_BYTES_MAX < WIRE_FRAME_BYTES_MAX);
+const _: () = assert!(SNAPSHOT_STREAM_FRAME_BYTES < WIRE_FRAME_BYTES_MAX);
+const _: () = assert!(DAEMON_REVISION.len() <= 64);
