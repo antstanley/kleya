@@ -32,6 +32,7 @@ pub use identity::{
     save_host_binding, HostIdentity, FINGERPRINT_CONTEXT, ML_DSA_65_PUB_BYTES, ML_DSA_65_SIG_BYTES,
     ML_KEM_768_CT_BYTES, ML_KEM_768_EK_BYTES, ML_KEM_768_SS_BYTES,
 };
+pub use iroh::endpoint::Connection;
 pub use router::{BusRouter, BusServer, CoreSessionHandler};
 pub use streams::{BridgedStream, StreamBridge};
 pub use transport::{

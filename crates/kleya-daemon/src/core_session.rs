@@ -8,7 +8,6 @@ use crate::{
 };
 use async_trait::async_trait;
 use base64::{engine::general_purpose::STANDARD, Engine as _};
-use iroh::endpoint::Connection;
 use kleya_core::{AlpnName, Error, Result};
 use kleya_ipc::{
     BusErrorCode, CoreErrorCode, CoreFrame, HostBinding, HostBindingState, RestartMode, FRAME_MAX,
@@ -19,6 +18,7 @@ use kleya_net::{
     identity::{load_host_binding, revoke_binding, save_host_binding},
     router::{forward_capability_control, BusRouter, CoreSessionHandler},
     transport::{build_endpoint_addr, dial_alpn},
+    Connection,
 };
 use std::{
     path::{Path, PathBuf},
@@ -335,7 +335,7 @@ impl CoreSessionHandler for DaemonCoreHandler {
 
     async fn handle_remote_core_request(
         &self,
-        mut binding: HostBinding,
+        binding: HostBinding,
         frame: CoreFrame,
         router: Arc<BusRouter>,
     ) -> std::result::Result<CoreFrame, (BusErrorCode, String)> {
