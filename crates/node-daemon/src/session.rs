@@ -391,6 +391,29 @@ async fn with_machine_store<T: Send + 'static>(
     .map_err(channel_error)?
 }
 
+async fn execute_terminal(
+    ctx: &SessionContext,
+    argv: &[String],
+    op_id: &str,
+) -> Result<NodeFrame> {
+    validate_argv(argv)?;
+    ctx.mark_begun(op_id)?;
+    let (adapter, settings) = with_machine_store(ctx, |s| {
+        let machine = s.recover()?;
+        let settings = Settings::resolve(s.home, &machine, None)?;
+        let adapter = machine
+            .terminal
+            .ok_or_else(|| invalid("no remote terminal configured"))?;
+        Ok((adapter, settings))
+    })
+    .await?;
+    let mut cmd = terminal::build_command(&adapter)?;
+    settings.configure(&mut cmd);
+    cmd.args(argv);
+    let reference = terminal::launch(cmd, adapter.result).await?;
+    Ok(NodeFrame::Created { reference })
+}
+
 async fn execute(
     ctx: &SessionContext,
     control: &mut ControlChannel,
@@ -414,16 +437,11 @@ async fn execute(
                 Some(meta) => Some(streams.receive_payload(StreamRole::Script, &meta).await?),
                 None => None,
             };
-            execute_job(
-                ctx,
-                control,
-                streams,
-                JobInput {
-                    document: doc_bytes,
-                    script: script_bytes,
-                },
-            )
-            .await
+            let input = JobInput {
+                document: doc_bytes,
+                script: script_bytes,
+            };
+            execute_job(ctx, control, streams, input).await
         }
         NodeRequest::Run {
             argv,
@@ -444,37 +462,10 @@ async fn execute(
             .await
         }
         NodeRequest::Shell { size, term } => {
-            let shell = resolve_login_shell();
-            execute_program(
-                ctx,
-                control,
-                streams,
-                vec![shell, "-l".into()],
-                Some(size),
-                term,
-                false,
-                op_id,
-            )
-            .await
+            let argv = vec![resolve_login_shell(), "-l".into()];
+            execute_program(ctx, control, streams, argv, Some(size), term, false, op_id).await
         }
-        NodeRequest::Terminal { argv } => {
-            validate_argv(argv.as_slice())?;
-            ctx.mark_begun(op_id)?;
-            let (adapter, settings) = with_machine_store(ctx, |s| {
-                let machine = s.recover()?;
-                let settings = Settings::resolve(s.home, &machine, None)?;
-                let adapter = machine
-                    .terminal
-                    .ok_or_else(|| invalid("no remote terminal configured"))?;
-                Ok((adapter, settings))
-            })
-            .await?;
-            let mut cmd = terminal::build_command(&adapter)?;
-            settings.configure(&mut cmd);
-            cmd.args(argv.as_slice());
-            let reference = terminal::launch(cmd, adapter.result).await?;
-            Ok(NodeFrame::Created { reference })
-        }
+        NodeRequest::Terminal { argv } => execute_terminal(ctx, argv.as_slice(), op_id).await,
         NodeRequest::Fetch { path, resume, zstd } => {
             let resolved = locate_copy_path(ctx, &path).await?;
             copy::serve_fetch(control, resolved, resume, zstd, || {

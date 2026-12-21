@@ -212,13 +212,7 @@ struct SessionChannels {
     uni_tx: mpsc::UnboundedSender<(StreamRole, UnixStream)>,
 }
 
-async fn connect_and_serve(
-    kleyad_sock: &Path,
-    streams_sock: &Path,
-    control_sock: &Path,
-    ctx: Arc<SessionContext>,
-    cancel: CancellationToken,
-) -> Result<bool> {
+async fn register_on_bus(kleyad_sock: &Path, control_sock: &Path) -> Result<BusClient> {
     let hello = BusHello {
         ipc_version: IpcVersion::V1,
         client_kind: BusClientKind::Capability,
@@ -248,11 +242,54 @@ async fn connect_and_serve(
                 socket = %kleyad_sock.display(),
                 "kleya-noded registered with kleyad"
             );
+            Ok(client)
         }
-        BusResponse::Error { reason, .. } => return Err(failure(&reason)),
-        _ => return Err(failure("unexpected registration response from kleyad")),
+        BusResponse::Error { reason, .. } => Err(failure(&reason)),
+        _ => Err(failure("unexpected registration response from kleyad")),
     }
+}
 
+fn dispatch_stream_ready(
+    chan: &mut SessionChannels,
+    streams_sock: &Path,
+    direction: StreamDirection,
+    claim_token: kleya_ipc::StreamClaimToken,
+) {
+    match direction {
+        StreamDirection::Bi => {
+            if let Some(bi_tx) = chan.bi_tx.take() {
+                let ss = streams_sock.to_path_buf();
+                tokio::spawn(async move {
+                    if let Ok(stream) = claim_stream(&ss, &claim_token).await {
+                        let _ = bi_tx.send(stream);
+                    }
+                });
+            }
+        }
+        StreamDirection::Uni => {
+            let uni_tx = chan.uni_tx.clone();
+            let ss = streams_sock.to_path_buf();
+            tokio::spawn(async move {
+                if let Ok(mut stream) = claim_stream(&ss, &claim_token).await {
+                    if let Ok(byte) = stream.read_u8().await {
+                        if let Some(role) = StreamRole::from_u8(byte) {
+                            let _ = uni_tx.send((role, stream));
+                        }
+                    }
+                }
+            });
+        }
+    }
+}
+
+async fn connect_and_serve(
+    kleyad_sock: &Path,
+    streams_sock: &Path,
+    control_sock: &Path,
+    ctx: Arc<SessionContext>,
+    cancel: CancellationToken,
+) -> Result<bool> {
+    let client = register_on_bus(kleyad_sock, control_sock).await?;
     let (mut reader, _writer) = client.into_split();
     let mut sessions: HashMap<String, SessionChannels> = HashMap::new();
 
@@ -297,33 +334,8 @@ async fn connect_and_serve(
                 claim_token,
                 ..
             } => {
-                let Some(chan) = sessions.get_mut(&session_id) else {
-                    continue;
-                };
-                match direction {
-                    StreamDirection::Bi => {
-                        if let Some(bi_tx) = chan.bi_tx.take() {
-                            let ss = streams_sock.to_path_buf();
-                            tokio::spawn(async move {
-                                if let Ok(stream) = claim_stream(&ss, &claim_token).await {
-                                    let _ = bi_tx.send(stream);
-                                }
-                            });
-                        }
-                    }
-                    StreamDirection::Uni => {
-                        let uni_tx = chan.uni_tx.clone();
-                        let ss = streams_sock.to_path_buf();
-                        tokio::spawn(async move {
-                            if let Ok(mut stream) = claim_stream(&ss, &claim_token).await {
-                                if let Ok(byte) = stream.read_u8().await {
-                                    if let Some(role) = StreamRole::from_u8(byte) {
-                                        let _ = uni_tx.send((role, stream));
-                                    }
-                                }
-                            }
-                        });
-                    }
+                if let Some(chan) = sessions.get_mut(&session_id) {
+                    dispatch_stream_ready(chan, streams_sock, direction, claim_token);
                 }
             }
             _ => {}
