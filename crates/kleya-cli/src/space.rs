@@ -1431,7 +1431,7 @@ mod tests {
         let member_kp = HybridSigningKeyPair::generate().unwrap();
         let kem = MlKem768KeyPair::generate().unwrap();
         let enroll_resp = SpaceIpcResponse::EnrollInfo {
-            endpoint_id: SpaceEndpointId::new("a".repeat(64)).unwrap(),
+            endpoint_id: SpaceEndpointId::from_hex(&"a".repeat(64)).unwrap(),
             member_public_key: member_kp.public_key().clone(),
             mlkem768_encaps_key_b64: kem.encapsulation_key_b64(),
         };
