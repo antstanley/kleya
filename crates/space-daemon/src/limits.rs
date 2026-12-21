@@ -5,8 +5,8 @@
 use space_core::limits::{CHUNK_MAX_BYTES, CONTROL_FRAME_BYTES_MAX};
 use std::time::Duration;
 
-/// Binary revision reported to `kleyad` and peers (printable ASCII, `<= 64` bytes).
-pub const DAEMON_REVISION: &str = concat!("kleya-spaced-", env!("CARGO_PKG_VERSION"));
+/// Binary revision reported to `kleyad` and peers (printable ASCII, `1..=64` bytes).
+pub const DAEMON_REVISION: &str = env!("KLEYA_REVISION");
 
 /// `kleya/space/1` inner tunnel wire revision.
 pub const WIRE_REVISION: &str = "kleya-space-wire-v1";
