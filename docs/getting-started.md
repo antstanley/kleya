@@ -176,19 +176,18 @@ kleya space ws list work
 ```
 
 Inside `~/space/work/`:
-- `ws/main/` is your exclusively leased working tree (`jj` workspace and/or `git` worktree).
+- `ws/main/` is your exclusively leased working tree (`jj` workspace and/or `git` worktree). Paths inside `ws/<ws>/` matching `.spaceignore` (such as `target/`, `node_modules/`, `*.local`, `.env.local`) stay strictly host-local (Slice 4) and are never uploaded.
 - `artifacts/` is a publish-once content-addressed artifact store (`kleya space artifact publish/list/get`).
 - `shared/` holds coordinated cross-host files.
-- `scratch/` (and paths matching `.spaceignore`, such as `target/` and `node_modules/`) stays host-local.
 
 ### Attach the Space to a remote Node
 
 You can attach a Space to an already-running Node, or launch and attach in a single command:
 
 ```bash
-# Attach to an existing paired Node (mints a bounded SpaceGrant + ML-KEM-768 wrapped subkeys)
+# Attach and mount on an existing paired Node (mints a bounded SpaceGrant + ML-KEM-768 wrapped subkeys)
 kleya cap enable spaces --node dev
-kleya space attach work --node dev --ws agent-1
+kleya space attach work --node dev --mountpoint /home/ec2-user/space/work --ws agent-1
 
 # Or provision a new Node with Spaces enabled and attached in one pass
 kleya launch --name worker --space work --ws agent-1 --connect
@@ -205,7 +204,7 @@ kleya terminate dev
 
 ## 6. Update Kleya
 
-Update `kleya`, `kleyad`, and all locally installed companion binaries (`kleya-noded`, `kleya-spaced`, `kleya-node-*`, `kleya-enroll-*`, `kleya-auth-*`) atomically:
+Update `kleya` and any locally installed first-party companion binaries in the same directory (`kleyad`, `kleya-noded`, `kleya-spaced`, `kleya-node-*`, `kleya-enroll-*`, `kleya-auth-*` listed in the release's `blake3.sum`; third-party plugins are left untouched):
 
 ```bash
 kleya update --check   # preview the UpdatePlan without changing anything

@@ -124,13 +124,13 @@ kleya-spaced = { url = "https://releases.example.com/v0.1.0-rc.7/kleya-spaced-aa
 
 | Field | Default / Constraints | Description |
 |---|---|---|
-| `space_name` | `^[a-z0-9][a-z0-9-]{0,31}$` (up to 63 bytes in core model) | Local Space handle |
+| `space_name` | `^[a-z0-9][a-z0-9-]{0,62}$` (`1..=63` bytes) | Local Space handle |
 | `space_id` | Derived from root key | 64-hex cryptographic Space identity |
 | `bucket` | Required, non-empty | S3-compatible bucket name |
 | `prefix` | `""` | Optional key prefix within the bucket |
 | `endpoint_url` | `null` | Custom S3 endpoint URL (R2, Tigris, MinIO) |
 | `region` | `null` | S3 region name |
-| `key_store` | `"file"` | One of `"file"`, `"macos-keychain"`, `"windows-credential-manager"`, `"op"` |
+| `key_store` | `"file"` | `"file"` or `"macos-keychain"` (directly supported by `space init`); `"op"` (unlocked via `op read <key_selector>` after manual `KeyEnvelope` import); `"windows-credential-manager"` (reserved in schema) |
 | `key_selector` | `null` | Required when `key_store` is `"op"` (passed to `op read <selector>`) |
 | `cache_max_gib` | `20` (`1..=16384`) | Local NVMe chunk cache LRU budget in GiB |
 | `commit_signing` | `true` | Unattended per-(workspace, epoch) commit signing |
@@ -164,14 +164,15 @@ When `key_store` is `"file"`, the root `KeyEnvelope` is stored at `~/.config/kle
 | `KLEYA_REGION` | `--region` | Unset | Pass-through provider region forwarded to `kleya-node-<provider>` |
 | `KLEYA_LOG_FORMAT` | `--log-format` | `text` | Diagnostic log formatter on stderr: `text` or `json` |
 | `KLEYA_EXPECTED_ACCOUNT` | `--expected-account` *(hidden)* | Unset | Pins verified provider scope across local terminal adapter child spawns |
-| `KLEYA_SPACE` | `space sign-commit --space` | Unset | Space handle for Git/Jujutsu commit signing shim |
-| `KLEYA_WORKSPACE` | `space sign-commit --ws` | Unset | Workspace handle for Git/Jujutsu commit signing shim |
+| `KLEYA_SPACE` | `space sign-commit --space` | Unset | Space handle for Git/Jujutsu commit signing shim (also exported by `kleya space exec`) |
+| `KLEYA_WORKSPACE` | `space sign-commit --ws` | Unset | Workspace handle read by `kleya space sign-commit` |
+| `KLEYA_SPACE_WS` | — | Set by `kleya-spaced` | Leased workspace handle exported into `kleya space exec` child environments |
 | `KLEYA_RUNTIME_DIR` | — | Auto-resolved | Override `kleyad` Unix socket runtime directory |
 | `KLEYA_BINDINGS_DIR` | — | `~/.config/kleya/bindings` | Override local `HostBinding` trust store directory |
 | `KLEYA_SPACES_DIR` | — | `~/.config/kleya/spaces` | Override per-Space config and key envelope directory |
 | `KLEYA_PEER_DIRECT_ADDRS` | — | Unset | Comma-separated `host:port` direct address hints passed to `kleyad` when dialing peers (useful on LAN/loopback) |
 | `KLEYA_NO_COMPRESSION` | — | Unset | Set to `1` to disable zstd compression on pipe-mode `node exec` / `harness` and `node copy` |
-| `KLEYA_ALLOW_REVISION_MISMATCH` | — | Unset | Set to `1` to allow `kleya` (or `kleya-noded`) to connect across differing build revisions (for development only) |
+| `KLEYA_ALLOW_REVISION_MISMATCH` | — | Unset | Set to `1` to allow `kleya`, `kleyad`, and `kleya-noded` to connect across differing build revisions (for development only) |
 | `KLEYA_UPDATE_API_URL` | — | `https://api.github.com` | HTTPS mirror endpoint implementing GitHub's Releases API for `kleya update`, `cap enable/update`, and `node provider enable/update` |
 | `KLEYA_SESSION_PROVIDER` | — | Unset | Absolute path to an external session credential provider executable overriding all `[credentials]` bindings and `kleya-auth-*` plugins |
 | `RUST_LOG` | — | `kleya=info,warn` | Standard `tracing-subscriber` filter override (also honored by `kleyad`, `kleya-noded`, `kleya-spaced`, and `kleya-node-aws`) |

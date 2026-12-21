@@ -37,10 +37,10 @@ kleya space init work \
 What `init` does:
 1. Generates a hybrid `ML-DSA-65 + Ed25519` root signing keypair (`space_id = BLAKE3(root_public_key)`), a 32-byte Space Master AEAD key, and a local cache salt.
 2. Saves `~/.config/kleya/spaces/work.json` (`0600`) and stores the root `KeyEnvelope` (`< 400` bytes JSON) in the selected `--key-store`:
-   - `file` *(default)*: `~/.config/kleya/spaces/<name>.key` (`0600` in a `0700` directory)
-   - `macos-keychain`: generic password under service `dev.kleya.space.<name>`, account `<space_id>`
-   - `op`: unlocked via `op read <key-selector>` (requires `--key-selector`)
-   - `windows-credential-manager`: WSL/Windows Credential Manager
+   - `file` *(default)*: written directly by `space init` to `~/.config/kleya/spaces/<name>.key` (`0600` in a `0700` directory)
+   - `macos-keychain` *(macOS only)*: written directly by `space init` as a generic password under service `dev.kleya.space.<name>`, account `<space_id>`
+   - `op`: initialize with `--key-store file`, import the `KeyEnvelope` JSON into 1Password, then set `"key_store": "op"` and `"key_selector": "op://..."` in `<name>.json` (subsequent unlocks run `op read <key_selector>`; passing `--key-store op` directly to `space init` exits `2`)
+   - `windows-credential-manager`: reserved in schema (`space init` and unlock currently reject it with exit `2`)
 3. Invokes `kleya-spaced worker` (if installed) to sign and upload the encrypted `manifest.sealed` to S3.
 
 ### Mount (`kleya space mount`)
@@ -73,7 +73,7 @@ Inside a mounted Space (for example `~/space/work/`), every path routes determin
 | `repo/.git/objects/`, `repo/.jj/repo/{store,op_store,index}/`, `artifacts/` | **Slice 1 — Union-CAS** | Append-only content-addressed objects (FastCDC 16–256 KiB chunks, 64 KiB average, bundled into 8–16 MiB `.spack` packlets, files <= 4 KiB inline). `artifacts/` is publish-once and read-only once committed. |
 | `repo/.git/refs/`, `repo/.git/packed-refs`, `repo/.jj/repo/op_heads/`, `shared/`, `repo/.git/kleya-space/allowed_signers` | **Slice 2 — Coordinated** | Strongly coordinated metadata. Git `.lock` creation under `repo/.git/refs/` or `packed-refs.lock` acquires `refs/git_lock.sealed` (15s TTL). `shared/` fails closed on offline exclusive claims. `allowed_signers` is a virtual read-only OpenSSH signers file. |
 | `ws/<ws>/...`, `repo/.git/worktrees/<ws>/...` | **Slice 3 — Leased workspace** | Single-writer checkout governed by an exclusive `WorkspaceLease` with monotonically increasing `epoch`. Dirty writes coalesce over a 350 ms window into encrypted snapshots and `.spack` uploads. |
-| `scratch/`, plus `.spaceignore` matches inside `ws/<ws>/` | **Slice 4 — Local scratch** | Strictly host-local NVMe storage; never uploaded to S3 or replicated to peers. |
+| `.spaceignore` matches inside `ws/<ws>/` | **Slice 4 — Local scratch** | Strictly host-local NVMe storage; never uploaded to S3 or replicated to peers. (Top-level paths outside `repo/`, `ws/`, `artifacts/`, and `shared/` are read-only.) |
 
 Direct file creation in `repo/` outside `.git/` and `.jj/` is forbidden (`NFS3ERR_ACCES`) — always edit inside a leased workspace under `ws/<ws>/`.
 
@@ -91,7 +91,7 @@ Built-in default `.spaceignore` patterns automatically route heavy build caches 
 **/.env.local
 ```
 
-Inspect or clean the host-local scratch directory:
+Inspect or clean the `<mountpoint>/scratch` helper path if present on disk:
 
 ```bash
 kleya space scratch path work
@@ -141,13 +141,14 @@ Files under `<mountpoint>/shared/` use Slice 2 coordinated semantics for small c
 ### Option 1: Attach to an already-paired Node
 
 ```bash
-kleya space attach work --node dev --ws agent-1 --grant-ttl-hours 24
+# Attach and mount the Space at /home/ec2-user/space/work on the remote Node
+kleya space attach work --node dev --mountpoint /home/ec2-user/space/work --ws agent-1 --grant-ttl-hours 24
 ```
 
 `kleya` fetches the remote `kleya-spaced`'s `EnrollInfo` over `kleyad` (`CoreFrame::CapabilityControl`), unlocks your local root `KeyEnvelope`, mints a bounded `SpaceGrant` (clamped to `1..=720` hours, default `24`), wraps `AttachSubkeys` under the daemon's `ML-KEM-768` encapsulation key, sends `AttachGrant`, and zeroizes the root key immediately. The remote Node never receives your root key.
 
 Optional overrides:
-- `--mountpoint <PATH>`: custom mountpoint on the remote Node
+- `--mountpoint <PATH>`: target directory on the remote Node where `kleya-spaced` performs the OS loopback NFSv3 mount (if omitted, `kleya-spaced` attaches the Space VFS, `kleya/space/1` mesh, and workspace lease without mounting into the remote OS directory tree)
 - `--lease-mode strict|optimistic`: offline lease policy (default `strict`)
 - `--grant-ttl-hours <HOURS>`: grant validity window (default `24`)
 
@@ -167,8 +168,8 @@ kleya node harness dev --pty --space work --ws agent-1 -- claude
 
 When `commit_signing` is enabled (the default; pass `--no-commit-signing` to `space init` to disable), `kleya-spaced` automatically derives scoped per-`(workspace, epoch)` signing keys and exposes an OpenSSH `ssh-keygen -Y` compatible shim:
 
-- **`kleya space exec work --ws agent-1 -- <cmd>`** runs `<cmd>` with the workspace's scoped credential environment and Git/Jujutsu signing configured to invoke `kleya space sign-commit` (`KLEYA_SPACE` and `KLEYA_WORKSPACE` set automatically).
-- **`kleya space sign-commit -Y sign`** signs Git or Jujutsu commit payloads via `kleya-spaced` and produces both an OpenSSH `SSHSIG` signature (verifiable with `repo/.git/kleya-space/allowed_signers`) and a hybrid `mldsa65-ed25519` commit attestation.
+- **`kleya space exec work --ws agent-1 -- <cmd>`** runs `<cmd>` with the workspace's active session credentials, author identity (`GIT_AUTHOR_*`, `GIT_COMMITTER_*`, `JJ_USER`, `JJ_EMAIL`), `KLEYA_SPACE`, `KLEYA_SPACE_WS`, and `GIT_CONFIG_*` entries pointing `gpg.ssh.program` at `kleya-spaced`'s `--sign-program` (default `kleya-space-sign-commit`) and `gpg.ssh.allowedSignersFile` at `<mountpoint>/repo/.git/kleya-space/allowed_signers`.
+- **`kleya space sign-commit -Y sign`** signs Git or Jujutsu commit payloads via `kleya-spaced` (reading `--space` / `KLEYA_SPACE` and `--ws` / `KLEYA_WORKSPACE`; if installing a `kleya-space-sign-commit` wrapper on `PATH`, forward `exec kleya space sign-commit --ws "${KLEYA_WORKSPACE:-$KLEYA_SPACE_WS}" "$@"`) and produces both an OpenSSH `SSHSIG` signature and a hybrid `mldsa65-ed25519` commit attestation.
 - **`kleya space sign-commit -Y verify|check-novalidate|find-principals`** delegates verification operations to `ssh-keygen`.
 
 Verify any commit's hybrid PQ attestation chain (works whether the Space is mounted locally or unmounted via `kleya-spaced worker`):

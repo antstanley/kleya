@@ -75,10 +75,10 @@ kleya node harness dev --pty -- claude
 kleya node copy dev :build/out.tar.zst .
 kleya connect dev
 
-# 4. Initialize and mount an encrypted Space locally, or attach it to a Node
+# 4. Initialize and mount an encrypted Space locally, or attach & mount it on a Node
 kleya space init work --bucket my-kleya-spaces --region eu-west-1
 kleya space mount work --ws main
-kleya space attach work --node dev --ws agent-1
+kleya space attach work --node dev --mountpoint /home/ec2-user/space/work --ws agent-1
 
 # 5. Clean up when done (releases reachable Space leases before terminating)
 kleya terminate dev

@@ -277,7 +277,7 @@ kleya space init <NAME> --bucket <BUCKET> [--prefix <PREFIX>] [--endpoint-url <U
 | `--prefix <PREFIX>` | `""` | Optional key prefix within the bucket |
 | `--endpoint-url <URL>` | Unset | Custom S3-compatible endpoint URL (R2, Tigris, MinIO) |
 | `--region <REGION>` | Unset | S3 region name |
-| `--key-store <STORE>` | `file` | Root `KeyEnvelope` backend: `file`, `macos-keychain`, `windows-credential-manager`, `op` |
+| `--key-store <STORE>` | `file` | Root `KeyEnvelope` backend: `file` or `macos-keychain` (`space init` writes directly); `op` (requires manual `KeyEnvelope` import after `--key-store file`); `windows-credential-manager` (reserved) |
 | `--key-selector <SELECTOR>` | Unset | Required when `--key-store op` is selected (`op read <selector>`) |
 | `--vcs <MODE>` | `both` | Enabled VCS mode: `git`, `jj`, or `both` |
 | `--cache-max-gib <GIB>` | `20` | Local NVMe chunk cache LRU budget in GiB (`1..=16384`) |
@@ -343,7 +343,7 @@ Mints a bounded `SpaceGrant` + `ML-KEM-768` encapsulated subkey bundle and deliv
 |---|---|---|
 | `--node <NODE>` | Required | Paired Node name or host ID |
 | `--ws <WS>` | Unset | Workspace to attach on the Node |
-| `--mountpoint <PATH>` | Remote default | Remote mountpoint override |
+| `--mountpoint <PATH>` | Unset (headless VFS/mesh attach) | Target directory on the remote Node to mount via loopback NFSv3 (e.g. `/home/ec2-user/space/<NAME>`) |
 | `--lease-mode <MODE>` | `strict` | `strict` or `optimistic` |
 | `--grant-ttl-hours <HOURS>` | `24` (clamped `1..=720`) | Grant validity window in hours |
 
@@ -391,7 +391,7 @@ kleya space sign-commit -Y <OP> [-f <FILE>] [-n <NAMESPACE>] [-s <SIGFILE>]
                         [-I <PRINCIPAL>] [--space <SPACE>] [--ws <WS>] [FILES]...
 ```
 
-OpenSSH `ssh-keygen -Y` compatible commit signing shim used automatically by Git (`gpg.ssh.program`) and Jujutsu inside `kleya space exec`.
+OpenSSH `ssh-keygen -Y` compatible commit signing shim. Inside `kleya space exec`, `kleya-spaced` sets `KLEYA_SPACE`, `KLEYA_SPACE_WS`, and `gpg.ssh.program` (default `kleya-space-sign-commit`, configurable via `kleya-spaced serve --sign-program`); `kleya space sign-commit` reads `--space` / `KLEYA_SPACE` and `--ws` / `KLEYA_WORKSPACE`.
 
 | Flag | Env | Default | Description |
 |---|---|---|---|
@@ -454,7 +454,7 @@ Prints a shell completion script to stdout.
 kleya update [--check] [-y|--yes] [--pre] [--version <VERSION>] [--json]
 ```
 
-Builds and executes a multi-binary `UpdatePlan` for `kleya`, `kleyad`, and all locally installed first-party companion binaries (`kleya-noded`, `kleya-spaced`, `kleya-node-*`, `kleya-enroll-*`, `kleya-auth-*`), verified against `blake3.sum` over TLS 1.3 (`X25519MLKEM768` preferred).
+Builds and executes a multi-binary `UpdatePlan` for `kleya` and any locally installed first-party companion binaries in the same directory (`kleyad`, `kleya-noded`, `kleya-spaced`, `kleya-node-*`, `kleya-enroll-*`, `kleya-auth-*` published in the release's `blake3.sum`; third-party plugins are left untouched), verified against `blake3.sum` over TLS 1.3 (`X25519MLKEM768` preferred).
 
 | Flag | Default | Description |
 |---|---|---|
@@ -480,7 +480,7 @@ Single mapping in `crates/kleya-cli/src/exit_code.rs`:
 | `6` | `LaunchWaitTimeout`, `NodeWaitTimeout` | Node did not reach `running` within wait timeout (600s default) |
 | `8` | `CloudInitFailed` | Node enrollment or readiness probe failed or exceeded 15-minute budget |
 | `9` | `UnmanagedInstance`, `UnmanagedNode` | Target Node lacks Kleya management ownership |
-| `10` | `UserAborted` | Confirmation or interactive session consent declined |
+| `10` | `UserAborted` | Confirmation or interactive session consent declined (or in-flight RPC aborted) |
 | `70` | `Adapter`, `PluginFailed` | Compute provider plugin or auth adapter error |
 | `74` | `Io` | Local I/O, IPC failure, unreachable `kleyad.sock`, revision mismatch, copy/update verification failure |
 | `75` | `LeaseFenced` | Active Space workspace lease fenced by higher epoch (`HTTP 412`) or exceeded 120s strict offline grace |
