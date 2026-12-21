@@ -169,7 +169,7 @@ pub fn derive_handshake_keys(
     kem_ss: &[u8; 32],
     transcript_bytes: &[u8],
 ) -> HandshakeKeys {
-    assert!(!context.is_empty());
+    assert_ne!(context, "");
     assert_eq!(transcript_bytes.len(), TRANSCRIPT_BYTES);
     let th = blake3::hash(transcript_bytes);
     let mut hasher = blake3::Hasher::new_derive_key(context);
@@ -355,6 +355,157 @@ pub async fn controller_handshake(
     Ok(Some((ch, boot.unwrap_or_default())))
 }
 
+struct ReceivedProof {
+    kem_ct: String,
+    pqc_pub: String,
+    pqc_sig: String,
+    mode: CoreProofMode,
+    tag: Blake3Digest,
+}
+
+async fn send_challenge_and_recv_proof<W: AsyncWrite + Unpin, R: AsyncRead + Unpin>(
+    peer_id: &IrohEndpointId,
+    ch: &mut CoreControl<W, R>,
+    admission: &ControllerAdmission<'_>,
+    ek_raw: &[u8],
+    challenge: Blake3Digest,
+) -> Result<(Option<Zeroizing<[u8; 32]>>, ReceivedProof)> {
+    let (kms_secret, envelope) = if admission.binding.state == HostBindingState::Pending
+        && admission.binding.enrollment == Enrollment::Secret
+    {
+        let sealer = admission.sealer.ok_or_else(rejected)?;
+        let secret = Zeroizing::new(random_32()?);
+        let ctx = SealContext {
+            host_id: &admission.binding.host_id,
+            nonce: admission.binding.nonce.as_str(),
+            controller: admission.binding.controller.as_str(),
+            node_endpoint: peer_id.as_str(),
+        };
+        let ciphertext = sealer.seal(&ctx, &secret).await?;
+        (Some(secret), Some(STANDARD.encode(ciphertext)))
+    } else {
+        (None, None)
+    };
+
+    let proof = tokio::time::timeout(HANDSHAKE_WINDOW, async {
+        ch.send(&CoreFrame::Challenge {
+            kem_pub: STANDARD.encode(ek_raw),
+            envelope,
+            challenge,
+        })
+        .await?;
+        ch.receive().await
+    })
+    .await
+    .map_err(|_| expired())??;
+
+    let CoreFrame::Proof {
+        kem_ct,
+        pqc_pub,
+        pqc_sig,
+        mode,
+        tag,
+    } = proof
+    else {
+        return Err(rejected());
+    };
+    Ok((
+        kms_secret,
+        ReceivedProof {
+            kem_ct,
+            pqc_pub,
+            pqc_sig,
+            mode,
+            tag,
+        },
+    ))
+}
+
+fn verify_and_commit_controller_proof(
+    peer: EndpointId,
+    dk: &DecapsulationKey,
+    ek_raw: &[u8],
+    challenge_raw: &[u8; 32],
+    kms_secret: Option<&[u8; 32]>,
+    proof: &ReceivedProof,
+    admission: &mut ControllerAdmission<'_>,
+) -> Result<Blake3Digest> {
+    let (ct_raw, kem_ss) = decapsulate_kem(dk, &proof.kem_ct)?;
+    let pqc_pub_raw = STANDARD.decode(&proof.pqc_pub).map_err(|_| protocol())?;
+    let pqc_sig_raw = STANDARD.decode(&proof.pqc_sig).map_err(|_| protocol())?;
+    if pqc_pub_raw.len() != ML_DSA_65_PUB_BYTES || pqc_sig_raw.len() != ML_DSA_65_SIG_BYTES {
+        return Err(rejected());
+    }
+
+    let controller_ep = EndpointId::from_bytes(&admission.binding.controller.to_bytes()?)
+        .map_err(|_| protocol())?;
+    let nonce_bytes = admission.binding.nonce.to_bytes()?;
+    let data = transcript(&TranscriptInput {
+        nonce: &nonce_bytes,
+        controller: controller_ep,
+        node: peer,
+        challenge: challenge_raw,
+        kem_pub: ek_raw,
+        kem_ct: &ct_raw,
+        node_pqc_pub: &pqc_pub_raw,
+    });
+    pqc_verify(&pqc_pub_raw, &data, &pqc_sig_raw)?;
+    let pqc_hash = pqc_digest(&pqc_pub_raw);
+
+    let existing_pk = pairing_key_bytes(admission.binding)?;
+    let (keys, persist) = match (admission.binding.state, existing_pk.as_ref(), proof.mode) {
+        (HostBindingState::Pending, None, CoreProofMode::Pending) => {
+            let keys = match admission.binding.enrollment {
+                Enrollment::Fingerprint => {
+                    let expected = admission.fingerprint.ok_or_else(rejected)?;
+                    let actual = host_fingerprint(peer, &pqc_pub_raw);
+                    if !actual.as_str().eq_ignore_ascii_case(expected) {
+                        return Err(rejected());
+                    }
+                    derive_handshake_keys(CORE_MANUAL_XOF_CONTEXT, None, &kem_ss, &data)
+                }
+                Enrollment::Secret => {
+                    let secret = kms_secret.ok_or_else(rejected)?;
+                    derive_handshake_keys(CORE_SECRET_XOF_CONTEXT, Some(secret), &kem_ss, &data)
+                }
+            };
+            (keys, true)
+        }
+        (HostBindingState::Paired, Some(pk), CoreProofMode::Paired) => {
+            if admission.binding.node_pqc.as_ref() != Some(&pqc_hash) {
+                return Err(rejected());
+            }
+            (
+                derive_handshake_keys(CORE_REKEY_XOF_CONTEXT, Some(pk), &kem_ss, &data),
+                false,
+            )
+        }
+        (HostBindingState::Paired, Some(_), CoreProofMode::Pending) => {
+            if admission.binding.node_pqc.as_ref() != Some(&pqc_hash) {
+                return Err(rejected());
+            }
+            (
+                derive_handshake_keys(CORE_MANUAL_XOF_CONTEXT, None, &kem_ss, &data),
+                true,
+            )
+        }
+        _ => return Err(rejected()),
+    };
+
+    verify_tag(&keys.node_proof, &data, &proof.tag)?;
+    if persist {
+        commit_binding_pqc(
+            admission.binding,
+            admission.binding_path,
+            peer,
+            &pqc_hash,
+            &keys.pairing,
+        )?;
+    }
+    assert_eq!(admission.binding.state, HostBindingState::Paired);
+    Ok(proof_tag(&keys.controller_ack, &data))
+}
+
 /// Run `Challenge` -> `Proof` -> `Commit` -> `Paired` on an already-greeted `CoreControl`.
 pub async fn controller_verify_channel<W: AsyncWrite + Unpin, R: AsyncRead + Unpin>(
     peer: EndpointId,
@@ -381,123 +532,18 @@ pub async fn controller_verify_channel<W: AsyncWrite + Unpin, R: AsyncRead + Unp
     let (dk, ek_raw) = generate_kem()?;
     let challenge_raw = random_32()?;
     let challenge = Blake3Digest::from_bytes(&challenge_raw);
+    let (kms_secret, proof) =
+        send_challenge_and_recv_proof(&peer_id, ch, admission, &ek_raw, challenge).await?;
+    let ack_tag = verify_and_commit_controller_proof(
+        peer,
+        &dk,
+        &ek_raw,
+        &challenge_raw,
+        kms_secret.as_deref(),
+        &proof,
+        admission,
+    )?;
 
-    let (kms_secret, envelope) = if admission.binding.state == HostBindingState::Pending
-        && admission.binding.enrollment == Enrollment::Secret
-    {
-        let sealer = admission.sealer.ok_or_else(rejected)?;
-        let secret = Zeroizing::new(random_32()?);
-        let ctx = SealContext {
-            host_id: &admission.binding.host_id,
-            nonce: admission.binding.nonce.as_str(),
-            controller: admission.binding.controller.as_str(),
-            node_endpoint: peer_id.as_str(),
-        };
-        let ciphertext = sealer.seal(&ctx, &secret).await?;
-        (Some(secret), Some(STANDARD.encode(ciphertext)))
-    } else {
-        (None, None)
-    };
-
-    let proof = tokio::time::timeout(HANDSHAKE_WINDOW, async {
-        ch.send(&CoreFrame::Challenge {
-            kem_pub: STANDARD.encode(&ek_raw),
-            envelope,
-            challenge: challenge.clone(),
-        })
-        .await?;
-        ch.receive().await
-    })
-    .await
-    .map_err(|_| expired())??;
-
-    let CoreFrame::Proof {
-        kem_ct,
-        pqc_pub,
-        pqc_sig,
-        mode,
-        tag,
-    } = proof
-    else {
-        return Err(rejected());
-    };
-
-    let (ct_raw, kem_ss) = decapsulate_kem(&dk, &kem_ct)?;
-    let pqc_pub_raw = STANDARD.decode(&pqc_pub).map_err(|_| protocol())?;
-    let pqc_sig_raw = STANDARD.decode(&pqc_sig).map_err(|_| protocol())?;
-    if pqc_pub_raw.len() != ML_DSA_65_PUB_BYTES || pqc_sig_raw.len() != ML_DSA_65_SIG_BYTES {
-        return Err(rejected());
-    }
-
-    let controller_ep = EndpointId::from_bytes(&admission.binding.controller.to_bytes()?)
-        .map_err(|_| protocol())?;
-    let nonce_bytes = admission.binding.nonce.to_bytes()?;
-    let data = transcript(&TranscriptInput {
-        nonce: &nonce_bytes,
-        controller: controller_ep,
-        node: peer,
-        challenge: &challenge_raw,
-        kem_pub: &ek_raw,
-        kem_ct: &ct_raw,
-        node_pqc_pub: &pqc_pub_raw,
-    });
-    pqc_verify(&pqc_pub_raw, &data, &pqc_sig_raw)?;
-    let pqc_hash = pqc_digest(&pqc_pub_raw);
-
-    let existing_pk = pairing_key_bytes(admission.binding)?;
-    let (keys, persist) = match (admission.binding.state, existing_pk.as_ref(), mode) {
-        (HostBindingState::Pending, None, CoreProofMode::Pending) => {
-            let keys = match admission.binding.enrollment {
-                Enrollment::Fingerprint => {
-                    let expected = admission.fingerprint.ok_or_else(rejected)?;
-                    let actual = host_fingerprint(peer, &pqc_pub_raw);
-                    if !actual.as_str().eq_ignore_ascii_case(expected) {
-                        return Err(rejected());
-                    }
-                    derive_handshake_keys(CORE_MANUAL_XOF_CONTEXT, None, &kem_ss, &data)
-                }
-                Enrollment::Secret => {
-                    let secret = kms_secret.as_deref().ok_or_else(rejected)?;
-                    derive_handshake_keys(CORE_SECRET_XOF_CONTEXT, Some(secret), &kem_ss, &data)
-                }
-            };
-            (keys, true)
-        }
-        (HostBindingState::Paired, Some(pk), CoreProofMode::Paired) => {
-            if admission.binding.node_pqc.as_ref() != Some(&pqc_hash) {
-                return Err(rejected());
-            }
-            (
-                derive_handshake_keys(CORE_REKEY_XOF_CONTEXT, Some(pk), &kem_ss, &data),
-                false,
-            )
-        }
-        // Lost-commit recovery: controller persisted Paired, Node still Pending.
-        (HostBindingState::Paired, Some(_), CoreProofMode::Pending) => {
-            if admission.binding.node_pqc.as_ref() != Some(&pqc_hash) {
-                return Err(rejected());
-            }
-            (
-                derive_handshake_keys(CORE_MANUAL_XOF_CONTEXT, None, &kem_ss, &data),
-                true,
-            )
-        }
-        _ => return Err(rejected()),
-    };
-
-    verify_tag(&keys.node_proof, &data, &tag)?;
-    if persist {
-        commit_binding_pqc(
-            admission.binding,
-            admission.binding_path,
-            peer,
-            &pqc_hash,
-            &keys.pairing,
-        )?;
-    }
-    assert_eq!(admission.binding.state, HostBindingState::Paired);
-
-    let ack_tag = proof_tag(&keys.controller_ack, &data);
     ch.send(&CoreFrame::Commit {
         method: admission.binding.enrollment,
         tag: ack_tag,

@@ -421,8 +421,7 @@ impl BusRouter {
     fn allocate_session_id(&self) -> String {
         let seq = self.next_session_seq.fetch_add(1, Ordering::Relaxed);
         let rand_suffix = random_32()
-            .map(|b| hex::encode(&b[..8]))
-            .unwrap_or_else(|_| "0000000000000000".into());
+            .map_or_else(|_| "0000000000000000".into(), |b| hex::encode(&b[..8]));
         format!("sess-{seq}-{rand_suffix}")
     }
 
@@ -448,8 +447,15 @@ impl BusRouter {
         self.route_capability_connection(conn, &alpn).await;
     }
 
-    async fn route_capability_connection(self: &Arc<Self>, conn: Connection, alpn: &[u8]) {
-        // Inspect whether this ALPN has a single route_key=None registrant or uses route_key multiplexing.
+    async fn resolve_capability_target(
+        &self,
+        conn: &Connection,
+        alpn: &[u8],
+    ) -> Option<(
+        CapabilityAuthPolicy,
+        mpsc::UnboundedSender<BusResponse>,
+        Option<(iroh::endpoint::SendStream, iroh::endpoint::RecvStream)>,
+    )> {
         enum Lookup {
             None,
             Single {
@@ -480,24 +486,25 @@ impl BusRouter {
             matched
         };
 
-        let (policy, notify_tx, initial_bi) = match lookup {
+        match lookup {
             Lookup::None => {
                 conn.close(UNKNOWN_ROUTE_CLOSE_CODE.into(), b"unregistered alpn");
-                return;
+                None
             }
-            Lookup::Single { policy, notify_tx } => (policy, notify_tx, None),
+            Lookup::Single { policy, notify_tx } => Some((policy, notify_tx, None)),
             Lookup::Multiplexed => {
                 let first_bi =
                     tokio::time::timeout(ROUTE_KEY_READ_TIMEOUT, conn.accept_bi()).await;
                 let Ok(Ok((tx, mut rx))) = first_bi else {
                     conn.close(UNKNOWN_ROUTE_CLOSE_CODE.into(), b"missing route_key stream");
-                    return;
+                    return None;
                 };
                 let mut rk = [0u8; 32];
-                let read = tokio::time::timeout(ROUTE_KEY_READ_TIMEOUT, rx.read_exact(&mut rk)).await;
-                if !matches!(read, Ok(Ok(_))) {
+                let read =
+                    tokio::time::timeout(ROUTE_KEY_READ_TIMEOUT, rx.read_exact(&mut rk)).await;
+                if !matches!(read, Ok(Ok(()))) {
                     conn.close(UNKNOWN_ROUTE_CLOSE_CODE.into(), b"invalid route_key prefix");
-                    return;
+                    return None;
                 }
                 let found = {
                     let map = self
@@ -512,10 +519,18 @@ impl BusRouter {
                 };
                 let Some((policy, notify_tx)) = found else {
                     conn.close(UNKNOWN_ROUTE_CLOSE_CODE.into(), b"unknown route_key");
-                    return;
+                    return None;
                 };
-                (policy, notify_tx, Some((tx, rx)))
+                Some((policy, notify_tx, Some((tx, rx))))
             }
+        }
+    }
+
+    async fn route_capability_connection(self: &Arc<Self>, conn: Connection, alpn: &[u8]) {
+        let Some((policy, notify_tx, initial_bi)) =
+            self.resolve_capability_target(&conn, alpn).await
+        else {
+            return;
         };
 
         // Enforce paired-controller-only BEFORE notifying the capability!
@@ -734,6 +749,107 @@ impl BusServer {
     }
 }
 
+async fn dispatch_bus_request(
+    req: BusRequest,
+    client_kind: BusClientKind,
+    router: &Arc<BusRouter>,
+    core_handler: Option<&Arc<dyn CoreSessionHandler>>,
+    notify_tx: &mpsc::UnboundedSender<BusResponse>,
+    owned_caps: &mut Vec<(CapabilityName, String)>,
+) -> BusResponse {
+    match req {
+        BusRequest::RegisterCapability { descriptor } => {
+            if client_kind == BusClientKind::Capability {
+                let key = (descriptor.capability.clone(), descriptor.instance.clone());
+                match router.register_capability(descriptor, notify_tx.clone()) {
+                    Ok(()) => {
+                        owned_caps.push(key);
+                        BusResponse::Ok
+                    }
+                    Err((code, reason)) => BusResponse::Error { code, reason },
+                }
+            } else {
+                BusResponse::Error {
+                    code: BusErrorCode::Unauthorized,
+                    reason: "only capability clients may register capabilities".into(),
+                }
+            }
+        }
+        BusRequest::UnregisterCapability {
+            capability,
+            instance,
+        } => {
+            owned_caps.retain(|(c, i)| !(c == &capability && i == &instance));
+            if router.unregister_capability(&capability, &instance) {
+                BusResponse::Ok
+            } else {
+                BusResponse::Error {
+                    code: BusErrorCode::NotFound,
+                    reason: format!("capability {capability}/{instance} not registered"),
+                }
+            }
+        }
+        BusRequest::ListCapabilities => BusResponse::Capabilities {
+            capabilities: router.list_capabilities(),
+        },
+        BusRequest::HostInfo => router.host_info(),
+        BusRequest::DialPeer {
+            peer,
+            alpn,
+            route_key,
+            relay_url,
+            direct_addrs,
+        } => match router
+            .dial_peer(
+                peer,
+                alpn,
+                route_key,
+                relay_url,
+                direct_addrs,
+                notify_tx.clone(),
+            )
+            .await
+        {
+            Ok(resp) => resp,
+            Err((code, reason)) => BusResponse::Error { code, reason },
+        },
+        BusRequest::CloseSession { session_id } => {
+            if router.close_session(&session_id) {
+                BusResponse::Ok
+            } else {
+                BusResponse::Error {
+                    code: BusErrorCode::NotFound,
+                    reason: format!("unknown session {session_id}"),
+                }
+            }
+        }
+        BusRequest::OpenStream {
+            session_id,
+            direction,
+            role,
+        } => match router.open_stream(&session_id, direction, role).await {
+            Ok(resp) => resp,
+            Err((code, reason)) => BusResponse::Error { code, reason },
+        },
+        BusRequest::RemoteCoreRequest { binding, frame } => {
+            if let Some(handler) = core_handler {
+                match handler
+                    .handle_remote_core_request(binding, frame, Arc::clone(router))
+                    .await
+                {
+                    Ok(reply_frame) => BusResponse::RemoteCoreReply { frame: reply_frame },
+                    Err((code, reason)) => BusResponse::Error { code, reason },
+                }
+            } else {
+                BusResponse::Error {
+                    code: BusErrorCode::NotFound,
+                    reason: "remote core request handler unavailable".into(),
+                }
+            }
+        }
+    }
+}
+
 async fn handle_bus_client(
     stream: UnixStream,
     router: Arc<BusRouter>,
@@ -766,97 +882,15 @@ async fn handle_bus_client(
 
     let mut owned_caps: Vec<(CapabilityName, String)> = Vec::new();
     while let Ok(req) = read_frame::<_, BusRequest>(&mut reader).await {
-        let reply = match req {
-            BusRequest::RegisterCapability { descriptor } => {
-                if hello.client_kind != BusClientKind::Capability {
-                    BusResponse::Error {
-                        code: BusErrorCode::Unauthorized,
-                        reason: "only capability clients may register capabilities".into(),
-                    }
-                } else {
-                    let key = (descriptor.capability.clone(), descriptor.instance.clone());
-                    match router.register_capability(descriptor, notify_tx.clone()) {
-                        Ok(()) => {
-                            owned_caps.push(key);
-                            BusResponse::Ok
-                        }
-                        Err((code, reason)) => BusResponse::Error { code, reason },
-                    }
-                }
-            }
-            BusRequest::UnregisterCapability {
-                capability,
-                instance,
-            } => {
-                owned_caps.retain(|(c, i)| !(c == &capability && i == &instance));
-                if router.unregister_capability(&capability, &instance) {
-                    BusResponse::Ok
-                } else {
-                    BusResponse::Error {
-                        code: BusErrorCode::NotFound,
-                        reason: format!("capability {capability}/{instance} not registered"),
-                    }
-                }
-            }
-            BusRequest::ListCapabilities => BusResponse::Capabilities {
-                capabilities: router.list_capabilities(),
-            },
-            BusRequest::HostInfo => router.host_info(),
-            BusRequest::DialPeer {
-                peer,
-                alpn,
-                route_key,
-                relay_url,
-                direct_addrs,
-            } => match router
-                .dial_peer(
-                    peer,
-                    alpn,
-                    route_key,
-                    relay_url,
-                    direct_addrs,
-                    notify_tx.clone(),
-                )
-                .await
-            {
-                Ok(resp) => resp,
-                Err((code, reason)) => BusResponse::Error { code, reason },
-            },
-            BusRequest::CloseSession { session_id } => {
-                if router.close_session(&session_id) {
-                    BusResponse::Ok
-                } else {
-                    BusResponse::Error {
-                        code: BusErrorCode::NotFound,
-                        reason: format!("unknown session {session_id}"),
-                    }
-                }
-            }
-            BusRequest::OpenStream {
-                session_id,
-                direction,
-                role,
-            } => match router.open_stream(&session_id, direction, role).await {
-                Ok(resp) => resp,
-                Err((code, reason)) => BusResponse::Error { code, reason },
-            },
-            BusRequest::RemoteCoreRequest { binding, frame } => {
-                if let Some(handler) = &core_handler {
-                    match handler
-                        .handle_remote_core_request(binding, frame, Arc::clone(&router))
-                        .await
-                    {
-                        Ok(reply_frame) => BusResponse::RemoteCoreReply { frame: reply_frame },
-                        Err((code, reason)) => BusResponse::Error { code, reason },
-                    }
-                } else {
-                    BusResponse::Error {
-                        code: BusErrorCode::NotFound,
-                        reason: "remote core request handler unavailable".into(),
-                    }
-                }
-            }
-        };
+        let reply = dispatch_bus_request(
+            req,
+            hello.client_kind,
+            &router,
+            core_handler.as_ref(),
+            &notify_tx,
+            &mut owned_caps,
+        )
+        .await;
         if notify_tx.send(reply).is_err() {
             break;
         }
@@ -928,6 +962,37 @@ mod tests {
         Ok((router, ctrl_sock, streams_sock, addrs, cancel, handle))
     }
 
+    async fn register_space_instance(
+        sock: &std::path::Path,
+        instance: &str,
+        route_key: Blake3Digest,
+    ) -> Result<BusClient> {
+        let hello = BusHello {
+            ipc_version: IpcVersion::V1,
+            client_kind: BusClientKind::Capability,
+            revision: "testrev".into(),
+        };
+        let mut client = BusClient::connect(sock, &hello).await?;
+        assert_eq!(
+            client
+                .request(&BusRequest::RegisterCapability {
+                    descriptor: CapabilityDescriptor {
+                        capability: CapabilityName::new("spaces")?,
+                        instance: instance.into(),
+                        alpn: AlpnName::space_v1(),
+                        route_key: Some(route_key),
+                        auth_policy: CapabilityAuthPolicy::CapabilityE2e,
+                        control_socket: format!("/tmp/{instance}.sock"),
+                        revision: "testrev".into(),
+                        ipc_version: IpcVersion::V1,
+                    },
+                })
+                .await?,
+            BusResponse::Ok
+        );
+        Ok(client)
+    }
+
     #[tokio::test]
     async fn route_key_multiplexes_two_instances_on_same_alpn_and_preserves_channel_binding(
     ) -> Result<()> {
@@ -940,52 +1005,14 @@ mod tests {
 
         let rk_alpha = Blake3Digest::from_bytes(&blake3::derive_key("test-route", b"alpha"));
         let rk_beta = Blake3Digest::from_bytes(&blake3::derive_key("test-route", b"beta"));
+        let mut cap_alpha = register_space_instance(&sock_a, "alpha", rk_alpha).await?;
+        let mut cap_beta = register_space_instance(&sock_a, "beta", rk_beta.clone()).await?;
 
         let hello_cap = BusHello {
             ipc_version: IpcVersion::V1,
             client_kind: BusClientKind::Capability,
             revision: "testrev".into(),
         };
-
-        let mut cap_alpha = BusClient::connect(&sock_a, &hello_cap).await?;
-        assert_eq!(
-            cap_alpha
-                .request(&BusRequest::RegisterCapability {
-                    descriptor: CapabilityDescriptor {
-                        capability: CapabilityName::new("spaces")?,
-                        instance: "alpha".into(),
-                        alpn: AlpnName::space_v1(),
-                        route_key: Some(rk_alpha.clone()),
-                        auth_policy: CapabilityAuthPolicy::CapabilityE2e,
-                        control_socket: "/tmp/alpha.sock".into(),
-                        revision: "testrev".into(),
-                        ipc_version: IpcVersion::V1,
-                    },
-                })
-                .await?,
-            BusResponse::Ok
-        );
-
-        let mut cap_beta = BusClient::connect(&sock_a, &hello_cap).await?;
-        assert_eq!(
-            cap_beta
-                .request(&BusRequest::RegisterCapability {
-                    descriptor: CapabilityDescriptor {
-                        capability: CapabilityName::new("spaces")?,
-                        instance: "beta".into(),
-                        alpn: AlpnName::space_v1(),
-                        route_key: Some(rk_beta.clone()),
-                        auth_policy: CapabilityAuthPolicy::CapabilityE2e,
-                        control_socket: "/tmp/beta.sock".into(),
-                        revision: "testrev".into(),
-                        ipc_version: IpcVersion::V1,
-                    },
-                })
-                .await?,
-            BusResponse::Ok
-        );
-
-        // Dial beta from node B
         let mut dialer = BusClient::connect(&sock_b, &hello_cap).await?;
         let BusResponse::SessionOpened {
             session_id,
@@ -1018,7 +1045,6 @@ mod tests {
             return Err(failure("expected StreamReady"));
         };
 
-        // Beta (NOT alpha) must receive SessionOpened + StreamReady with matching channel_binding
         let BusResponse::SessionOpened {
             channel_binding: beta_cb,
             ..
@@ -1038,21 +1064,17 @@ mod tests {
 
         let mut u_dial = claim_stream(&streams_b, &dial_token).await?;
         let mut u_beta = claim_stream(&streams_a, &beta_token).await?;
-
         u_dial.write_all(b"secret-for-beta").await?;
         u_dial.shutdown().await?;
         let mut got = Vec::new();
         u_beta.read_to_end(&mut got).await?;
         assert_eq!(got, b"secret-for-beta");
 
-        // Alpha should have received nothing
         assert!(
             tokio::time::timeout(Duration::from_millis(100), cap_alpha.recv())
                 .await
                 .is_err()
         );
-
-        // Dropping cap_alpha unregisters it automatically via kernel EOF
         drop(cap_alpha);
         tokio::time::sleep(Duration::from_millis(50)).await;
         assert_eq!(router_a.list_capabilities().len(), 1);

@@ -1,4 +1,4 @@
-//! Unauthenticated held-dial fairness queue and QUIC Retry DoS defense.
+//! Unauthenticated held-dial fairness queue and QUIC Retry `DoS` defense.
 //!
 //! Holds at most 256 unanswered dials (none past the 6-second dial bound),
 //! classified by relay-vouched `EndpointId`, validated IPv4 address, or
@@ -439,7 +439,7 @@ mod tests {
     use super::*;
     use std::net::Ipv4Addr;
 
-    struct DummyDial(usize);
+    struct DummyDial;
     impl Dial for DummyDial {
         fn ignore(self) {}
     }
@@ -450,9 +450,9 @@ mod tests {
         let mut held = Held::default();
         let quiet = Source::Net(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1)));
         let noisy = Source::Net(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 2)));
-        held.hold(now, quiet.clone(), DummyDial(0));
-        for i in 1..=WAITING_DIALS_MAX + 50 {
-            held.hold(now, noisy.clone(), DummyDial(i));
+        held.hold(now, quiet.clone(), DummyDial);
+        for _ in 1..=WAITING_DIALS_MAX + 50 {
+            held.hold(now, noisy.clone(), DummyDial);
         }
         assert_eq!(held.dials.len(), WAITING_DIALS_MAX);
         assert!(held.dials.iter().any(|e| e.source == quiet));
@@ -464,8 +464,8 @@ mod tests {
         let mut held = Held::default();
         let want_key = iroh::SecretKey::generate().public();
         let other_key = iroh::SecretKey::generate().public();
-        held.hold(now, Source::Relay(*other_key.as_bytes()), DummyDial(1));
-        held.hold(now, Source::Relay(*want_key.as_bytes()), DummyDial(2));
+        held.hold(now, Source::Relay(*other_key.as_bytes()), DummyDial);
+        held.hold(now, Source::Relay(*want_key.as_bytes()), DummyDial);
         let places: Places<()> = Places::new(now);
         assert_eq!(
             places.plan(&held, Some(&want_key), now),

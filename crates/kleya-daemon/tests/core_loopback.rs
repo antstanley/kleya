@@ -1,4 +1,4 @@
-#![allow(missing_docs, clippy::unwrap_used)]
+#![allow(missing_docs, clippy::unwrap_used, clippy::too_many_lines)]
 
 use async_trait::async_trait;
 use base64::{engine::general_purpose::STANDARD, Engine as _};
