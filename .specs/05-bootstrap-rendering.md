@@ -9,7 +9,7 @@ Cloud Node bootstrap rendering produces the user-data script executed via `cloud
 ## Responsibilities
 
 1. Embed the base `setup_devbox.sh.j2` minijinja template, `ghostty.terminfo`, and Node install helpers as compile-time constants in `kleya-bootstrap-assets`.
-2. Render the template via `kleya_core::bootstrap::render` and compose per-provider Node installation scripts inside each compute provider plugin (`kleya-node-aws` for AL2023).
+2. Render the template via `kleya_core::bootstrap::render(&BootstrapVars)` and compose per-provider Node installation scripts inside each compute provider plugin (`kleya-node-aws` for AL2023).
 3. Encode the script for cloud user-data transport (gzip + base64) while enforcing the 16 KiB compressed EC2 wire bound (`USER_DATA_GZIP_BYTES_MAX`) before provisioning.
 4. Keep all bootstrap inputs strictly public — never embedding machine files, job contents, grants, or private keys.
 

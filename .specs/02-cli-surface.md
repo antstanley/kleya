@@ -47,18 +47,18 @@ Provider-specific environment variables (such as AWS KMS enrollment ARNs or init
 ## Subcommands
 
 ```text
-kleya daemon [status | stop | fingerprint]
-kleya cap [list | enable <cap> | disable <cap> | update [<cap>]] [--node HANDLE]
+kleya daemon <status | stop | fingerprint>
+kleya cap <list [--json] | enable <cap> | disable <cap> [--force] | update [<cap>]> [--node HANDLE]
 kleya launch [--provider NAME] [--name NAME] [--instance-type TYPE] [--market spot|on-demand]
              [--dry-run] [--wait-bootstrap] [--no-wait-bootstrap] [--enrollment secret|fingerprint]
-             [--machine FILE] [--remote-job FILE] [--space SPACE --ws WS] [--connect]
+             [--machine FILE] [--remote-job FILE] [--space SPACE [--ws WS] [--lease-mode strict|optimistic]] [--connect]
 kleya list [--provider NAME] [--json]
 kleya connect HANDLE [--provider NAME]
 kleya terminate HANDLE [--provider NAME] [--yes]
-kleya node provider [list | enable <provider> | disable <provider> | update [<provider>]]
+kleya node provider <list [--json] | enable <provider> | disable <provider> | update [<provider>]>
 kleya node <configure|apply|exec|harness|terminal|copy|enroll|update|revoke> HANDLE ...
 kleya space <init|mount|unmount|status|ws|attach|scratch|artifact|creds|verify-commit|sign-commit|exec|gc|daemon> ...
-kleya update [--check] [--yes|-y] [--version <V>] [--pre]
+kleya update [--check] [--yes|-y] [--version <V>] [--pre] [--json]
 kleya config <show | path>
 kleya completions <shell>
 ```
@@ -84,7 +84,7 @@ kleya completions <shell>
 
 ### `kleya update` (alias `upgrade`)
 
-`kleya update [--check] [--yes|-y] [--version <V>] [--pre]` builds a multi-binary `UpdatePlan` for `kleya`, `kleyad`, and every locally installed first-party capability/plugin binary, verifying all archives against `blake3.sum` over TLS 1.3 with `X25519MLKEM768` preferred first. Active `kleya-spaced` mounts stay running on their mapped inodes (`stage-only`). See [`cli/specs/02-capability-lifecycle.md`](cli/specs/02-capability-lifecycle.md).
+`kleya update [--check] [--yes|-y] [--version <V>] [--pre] [--json]` builds a multi-binary `UpdatePlan` for `kleya`, `kleyad`, and every locally installed first-party capability/plugin binary, verifying all archives against `blake3.sum` over TLS 1.3 with `X25519MLKEM768` preferred first. Active `kleya-spaced` mounts stay running on their mapped inodes (`stage-only`). See [`cli/specs/02-capability-lifecycle.md`](cli/specs/02-capability-lifecycle.md).
 
 ### `kleya config` and `kleya completions`
 
@@ -108,10 +108,10 @@ Any clap parse error exits 2 via clap's own error path before `code_for` is reac
 
 - Kleya writes result payloads to stdout. Diagnostics, consent summaries, fingerprint guidance, and confirmation prompts go to stderr. Log format affects diagnostics only.
 - `--log-format json` changes the formatter only. See [logging filters](architecture-principles.md#logging-shape).
-- Confirmation prompts (`terminate`, `update`, `space gc` without `--yes`) write to **stderr** and read one line from stdin. Only trimmed `y` or `yes`, ignoring ASCII case, confirms. Blank input or EOF declines (`UserAborted`, 10).
+- Confirmation prompts (`terminate` and `update` without `--yes`) write to **stderr** and read one line from stdin. Only trimmed `y` or `yes`, ignoring ASCII case, confirms. Blank input or EOF declines (`UserAborted`, 10).
 - Errors are rendered via `tracing::error!(error = %e)` and the process exits with `code_for(&e)`.
 - Foreground `kleya node exec`, `kleya node harness`, and `kleya space exec` reserve stdout for child bytes and return child exit status (or `128 + signal`) directly.
-- All structured `--json` subcommands emit versioned `{ "version": "1", ... }` JSON envelopes on stdout while writing prompts, consent summaries, progress, and `tracing` diagnostics exclusively to stderr. `kleya list --json` emits `ProviderNode` items; `kleya cap list --json` and `kleya node provider list --json` emit `CliEnvelope` list items; and `kleya space status --json`, `kleya space ws list --json`, and `kleya space verify-commit --json` emit `CliEnvelope` records.
+- All structured `--json` subcommands emit versioned `{ "version": "1", ... }` JSON envelopes (`JsonList` or `JsonData`, matching `CliEnvelope`) on stdout while writing prompts, consent summaries, progress, and `tracing` diagnostics exclusively to stderr. `kleya list --json` emits `ProviderNode` items; `kleya cap list --json`, `kleya node provider list --json`, `kleya space ws list --json`, and `kleya space artifact list --json` emit `CliEnvelope` list items; and `kleya space status --json`, `kleya space verify-commit --json`, and `kleya update --json` emit `CliEnvelope` single-record `data` payloads.
 
 ---
 

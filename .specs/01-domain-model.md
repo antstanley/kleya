@@ -22,11 +22,15 @@ See [`canonical-types.schema.json`](canonical-types.schema.json) for the JSON Sc
 | `InstanceName` | `^[a-z0-9][a-z0-9-]{0,62}$` | `INSTANCE_NAME_BYTES_MAX = 63` | [model/instance.rs](../crates/kleya-core/src/model/instance.rs) |
 | `InstanceId` | `^i-[0-9a-f]{8,32}$` | n/a | [model/instance.rs](../crates/kleya-core/src/model/instance.rs) |
 | `Region` | `^[a-z]{2}-[a-z]+-[0-9]+$` | n/a | [model/region.rs](../crates/kleya-core/src/model/region.rs) |
+| `AmiId` | `^ami-[0-9a-f]{8,17}$` | n/a | [model/region.rs](../crates/kleya-core/src/model/region.rs) |
+| `SubnetId` | `^subnet-[0-9a-f]{8,17}$` | n/a | [model/region.rs](../crates/kleya-core/src/model/region.rs) |
+| `SecurityGroupId` | `^sg-[0-9a-f]{8,17}$` | n/a | [model/region.rs](../crates/kleya-core/src/model/region.rs) |
 | `Blake3Digest` | `^[0-9a-f]{64}$` | 64 | [model/primitives.rs](../crates/kleya-core/src/model/primitives.rs) |
 | `IrohEndpointId` | `^[0-9a-f]{64}$` | 64 | [model/primitives.rs](../crates/kleya-core/src/model/primitives.rs) |
 | `CapabilityName` | `^[a-z][a-z0-9-]{0,31}$` | 32 | [model/primitives.rs](../crates/kleya-core/src/model/primitives.rs) |
 | `PluginName` | `^[a-z][a-z0-9-]{0,31}$` | 32 | [model/primitives.rs](../crates/kleya-core/src/model/primitives.rs) |
-| `AlpnName` | `^kleya/(core\|node\|space\|cap/[a-z][a-z0-9-]{0,31})/[1-9][0-9]*$` | n/a | [model/primitives.rs](../crates/kleya-core/src/model/primitives.rs) |
+| `AlpnName` | `^kleya/(core\|node\|space\|cap/[a-z][a-z0-9-]{0,31})/[1-9][0-9]*$` | `ALPN_BYTES_MAX = 64` | [model/primitives.rs](../crates/kleya-core/src/model/primitives.rs) |
+| `IpcVersion` | integer `>= 1` | `u32` | [model/primitives.rs](../crates/kleya-core/src/model/primitives.rs) |
 | Tag key | non-empty | `TAG_KEY_BYTES_MAX = 128` | [model/tag.rs](../crates/kleya-core/src/model/tag.rs) |
 | Tag value | (no minimum) | `TAG_VALUE_BYTES_MAX = 256` | [model/tag.rs](../crates/kleya-core/src/model/tag.rs) |
 
@@ -46,7 +50,7 @@ A `(String, String)` pair with length validation. Management tag keys identify K
 
 ### Node entities
 
-`ProviderNode`, `NodeLaunchSpec`, `NodeProviderInfo`, `RemoteMachine`, `RemoteJob`, `RemoteArgv`, and `TerminalAdapter` belong to [`nodes`](nodes/README.md). Host identity and pairing trust live in `HostBinding` (owned by [`core`](core/README.md)). Legacy SSH `KeyPair`, `TemplateSpec`, and `LaunchRequest` entities are removed in the Nodes clean break; AWS-specific resource identifiers (`AmiId`, `SubnetId`, `SecurityGroupId`) live inside `kleya-node-aws`.
+`ProviderNode`, `NodeLaunchSpec`, `NodeProviderInfo`, `RemoteMachine`, `RemoteJob`, `RemoteArgv`, and `TerminalAdapter` belong to [`nodes`](nodes/README.md). Shared instance mapping and market helpers (`Instance`, `InstanceState`, `InstanceFilter`, `MarketKind`, `SpotType`) and validated resource ID newtypes (`AmiId`, `SubnetId`, `SecurityGroupId`) remain in `kleya-core::model` for consumption by `kleya-node-aws` and shared error variants. Host identity and pairing trust live in `HostBinding` (owned by [`core`](core/README.md)). Legacy SSH `KeyPair`, `TemplateSpec`, and `LaunchRequest` entities are removed in the Nodes clean break.
 
 ### Space entities
 

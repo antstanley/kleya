@@ -2,7 +2,7 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://kleya.dev/schemas/canonical-types.schema.json",
   "title": "kleya canonical types",
-  "description": "Select a definition by fragment. Contains shared workspace primitives, provider-neutral Config, Error/ExitCode projections, JsonList, session records, and shared Node document types. Component-specific types live in core, cli, nodes, and spaces schema sidecars.",
+  "description": "Select a definition by fragment. Contains shared workspace primitives, provider-neutral Config, Error/ExitCode projections, JsonList/JsonData envelopes, session records, and shared Node document types. Component-specific types live in core, cli, nodes, and spaces schema sidecars.",
   "$defs": {
     "Blake3Digest": {
       "type": "string",
@@ -197,17 +197,6 @@
         }
       }
     },
-    "ManagementTagKey": {
-      "type": "string",
-      "description": "Management tag keys applied by compute provider plugins such as kleya-node-aws.",
-      "enum": [
-        "Name",
-        "kleya:managed",
-        "kleya:transport",
-        "kleya:launch-nonce",
-        "kleya:controller"
-      ]
-    },
     "MarketKind": {
       "type": "string",
       "enum": [
@@ -221,27 +210,6 @@
         "one-time",
         "persistent"
       ]
-    },
-    "Deadline": {
-      "type": "object",
-      "additionalProperties": false,
-      "required": [
-        "timeout",
-        "poll_interval"
-      ],
-      "properties": {
-        "timeout": {
-          "type": "integer",
-          "minimum": 0,
-          "maximum": 18446744073709551615
-        },
-        "poll_interval": {
-          "type": "integer",
-          "minimum": 0,
-          "maximum": 18446744073709551615
-        }
-      },
-      "description": "Projection of the launch durations in whole seconds. The in-process cancellation token is omitted."
     },
     "CapabilitiesCfg": {
       "type": "object",
@@ -744,6 +712,23 @@
         }
       }
     },
+    "JsonData": {
+      "type": "object",
+      "description": "Versioned wrapper for --json single-record outputs.",
+      "additionalProperties": false,
+      "required": [
+        "version",
+        "data"
+      ],
+      "properties": {
+        "version": {
+          "const": "1"
+        },
+        "data": {
+          "type": "object"
+        }
+      }
+    },
     "BootstrapVars": {
       "type": "object",
       "description": "Inputs to the embedded AL2023 Node bootstrap template renderer before render-time checks.",
@@ -853,25 +838,23 @@
     },
     "SessionPacket": {
       "type": "object",
-      "description": "Serialized session credential packet. The local fingerprint is skipped. The packet size limit is enforced in bytes.",
+      "description": "Serialized session credential packet. The packet size limit (48 KiB) is enforced in bytes.",
       "additionalProperties": false,
       "required": [
         "generation",
         "expires",
-        "git",
         "values"
       ],
       "properties": {
         "generation": {
-          "type": "string"
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 18446744073709551615
         },
         "expires": {
           "type": "integer",
           "minimum": 0,
           "maximum": 18446744073709551615
-        },
-        "git": {
-          "type": "boolean"
         },
         "values": {
           "type": "object",

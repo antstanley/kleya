@@ -14,6 +14,10 @@ Prior to the modular capability refactor (`2026-12-21`), `kleya-cli` bundled bot
 2. **`kleya-noded` ([`nodes/README.md`](nodes/README.md)):** Pluggable Nodes execution daemon on ALPN `kleya/node/1` owning `NodeReadinessProbe`, `RemoteMachine`, `RemoteJob`, `TerminalAdapter`, pipe/PTY process I/O, and streaming BLAKE3 file copy.
 3. **`kleya-enroll-aws` ([`core/specs/01-identity-and-enrollment.md`](core/specs/01-identity-and-enrollment.md)):** Out-of-process one-shot `enroll-provider/v1` helper keeping AWS IMDSv2/KMS SDKs out of `kleyad`.
 
+### Updating the service
+
+Remote `kleyad` self-update probation (`FF 4B 55 01`) and `CoreFrame::InstallCapability` capability binary updates now live in [`core/specs/04-supervision-and-updates.md`](core/specs/04-supervision-and-updates.md) and [`cli/specs/02-capability-lifecycle.md`](cli/specs/02-capability-lifecycle.md).
+
 ---
 
 ## Assumptions and open questions

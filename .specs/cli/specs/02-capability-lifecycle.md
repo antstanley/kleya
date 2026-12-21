@@ -21,13 +21,13 @@
 2. **`kleya cap enable <cap> [--node HANDLE]`**:
    - Verifies `<cap>` is a known capability (`nodes`, `spaces`, or future registered capability) and resolves the target host's target triple (`x86_64-unknown-linux-gnu`, `aarch64-unknown-linux-gnu`, `aarch64-apple-darwin`).
    - If `kleya-<cap>d` is absent (or older than `kleya`'s version), downloads `kleya-<cap>d-<target>.tar.xz` over TLS 1.3 with `X25519MLKEM768` preferred first, verifies length and `BLAKE3` digest against the matching release's `blake3.sum`, and installs it in `bin_dir` (locally) or pushes it via `CoreFrame::InstallCapability` (remotely, checking ELF/Mach-O format compatibility with the target `NodeKind`) followed by `CoreFrame::EnableCapability`.
-3. **`kleya cap disable <cap> [--node HANDLE]`** stops the capability's service unit or background daemon cleanly (flushing dirty Space leases before stopping `kleya-spaced` unless `--force`), unregisters its ALPN from `kleyad`, and marks it disabled without deleting user data.
+3. **`kleya cap disable <cap> [--node HANDLE] [--force]`** stops the capability's service unit or background daemon cleanly (flushing dirty Space leases before stopping `kleya-spaced` unless `--force`), unregisters its ALPN from `kleyad`, and marks it disabled without deleting user data.
 4. **`kleya node provider [list | enable <provider> | disable <provider> | update [<provider>]]`**:
    - `list` scans `bin_dir` for valid `kleya-node-<provider>` binaries, calls `DescribeProvider` (`node-provider/v1`), and prints `ProviderPluginStatus` records (including third-party plugins dropped into `bin_dir`).
    - `enable <provider>` downloads and verifies `kleya-node-<provider>-<target>.tar.xz` against `blake3.sum` for first-party providers (such as `aws`), or validates an already-present custom plugin binary in `bin_dir`.
    - `disable <provider>` removes it from the enabled provider list without deleting provider cloud state.
-5. **`kleya update [--check] [--yes] [--version V] [--pre]`**:
-   - Resolves the target release and verifies `blake3.sum` before `--check` exits 0.
+5. **`kleya update [--check] [--yes] [--version V] [--pre] [--json]`**:
+   - Resolves the target release and verifies `blake3.sum` before `--check` exits 0 (emitting the `UpdatePlan` inside a `CliEnvelope` when `--json` is passed).
    - Builds an `UpdatePlan` of `BinaryUpdateEntry` records listing `kleya`, `kleyad`, and every locally installed first-party capability or plugin binary (`kleya-spaced`, `kleya-noded`, `kleya-node-aws`, `kleya-enroll-aws`), downloads and verifies all archives in the plan against `blake3.sum`, atomically swaps all binaries, stops `kleyad` if idle (leaving active `kleya-spaced` mounts running on their mapped inodes), and reminds the operator that paired Nodes can update via `kleya node update` or `kleya cap update --node`.
 
 ---

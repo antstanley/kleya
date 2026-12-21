@@ -52,7 +52,7 @@ kleya/
 │       ├── src/bindings.rs          # paired host binding store helpers
 │       ├── src/plugin.rs            # trusted bin_dir discovery + stdio JSON-RPC clients
 │       ├── src/node.rs              # node / launch / list / connect / terminate flows
-│       ├── src/space.rs             # space init / attach / mount / ws / exec / sync / gc flows
+│       ├── src/space.rs             # space init / attach / mount / unmount / status / ws / scratch / artifact / creds / verify-commit / sign-commit / exec / gc / daemon flows
 │       ├── src/cap.rs               # cap enable / disable / list / status / update flows
 │       ├── src/session.rs           # session consent, kleya-auth-aws + kleya-auth-<name> plugins
 │       ├── src/envelope.rs          # versioned CLI JSON envelopes
@@ -165,7 +165,7 @@ Each binary crate (`kleya-cli`, `kleya-daemon`, `node-daemon`, `space-daemon`, `
 | `sources` | `Provider`, `SessionSource`, `SessionSources`, and duplicate-free source map validation |
 | `remote` | `RemoteMachine`, `RemoteJob`, `TerminalAdapter`, and shared wire frame/document bounds |
 | `parsed_config` | Validated config view and path expansion |
-| `json_envelope` | Versioned list result (`JsonList`) |
+| `json_envelope` | Versioned `--json` output wrappers (`JsonList`, `JsonData`) |
 | `model/` | Validated primitives (`Blake3Digest`, `IrohEndpointId`, `CapabilityName`, `PluginName`, `AlpnName`, `IpcVersion`) plus shared instance, market, region, and tag types |
 | `bootstrap/` | Pure `render` + `encode_user_data*` for Node bootstrap scripts; no I/O |
 | `util` | Shared async helpers (`wait_or_cancel`); nothing provider-specific |

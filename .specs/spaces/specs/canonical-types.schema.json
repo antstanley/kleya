@@ -743,6 +743,143 @@
         { "type": "object", "additionalProperties": false, "required": ["kind", "env"], "properties": { "kind": { "const": "exec-env" }, "env": { "type": "object", "additionalProperties": { "type": "string" } } } },
         { "type": "object", "additionalProperties": false, "required": ["kind", "code", "reason"], "properties": { "kind": { "const": "error" }, "code": { "enum": ["invalid", "fenced", "unauthorized", "not-found", "io"] }, "reason": { "type": "string", "minLength": 1 } } }
       ]
+    },
+    "SpaceDomainKeys": {
+      "type": "object",
+      "description": "Disjoint 256-bit domain subkeys derived from the Space Master Key via blake3::derive_key.",
+      "additionalProperties": false,
+      "required": ["k_obj_root", "k_name", "k_local_root", "k_wire_psk"],
+      "properties": {
+        "k_obj_root": { "type": "array", "minItems": 32, "maxItems": 32, "items": { "type": "integer", "minimum": 0, "maximum": 255 } },
+        "k_name": { "type": "array", "minItems": 32, "maxItems": 32, "items": { "type": "integer", "minimum": 0, "maximum": 255 } },
+        "k_local_root": { "type": "array", "minItems": 32, "maxItems": 32, "items": { "type": "integer", "minimum": 0, "maximum": 255 } },
+        "k_wire_psk": { "type": "array", "minItems": 32, "maxItems": 32, "items": { "type": "integer", "minimum": 0, "maximum": 255 } }
+      }
+    },
+    "ScopedS3Credentials": {
+      "type": "object",
+      "description": "Optional scoped, expiring S3 credentials delivered inside AttachSubkeys.",
+      "additionalProperties": false,
+      "required": ["access_key_id", "secret_access_key"],
+      "properties": {
+        "access_key_id": { "type": "string", "minLength": 1 },
+        "secret_access_key": { "type": "string", "minLength": 1 },
+        "session_token": { "type": ["string", "null"], "minLength": 1 },
+        "expires_at": { "type": ["integer", "null"], "minimum": 0 }
+      }
+    },
+    "AttachSubkeys": {
+      "type": "object",
+      "description": "Derived domain subkey bundle sealed under ML-KEM-768 for AttachGrant and passed to one-shot kleya-spaced worker commands.",
+      "additionalProperties": false,
+      "required": ["domain_keys", "root_public_key"],
+      "properties": {
+        "domain_keys": { "$ref": "#/$defs/SpaceDomainKeys" },
+        "root_public_key": { "$ref": "#/$defs/HybridSigningPublicKey" },
+        "s3_credentials": {
+          "anyOf": [{ "type": "null" }, { "$ref": "#/$defs/ScopedS3Credentials" }]
+        }
+      }
+    },
+    "WorkerLockAuthority": {
+      "type": "object",
+      "description": "Short-lived writer authority used by kleya-spaced worker gc to hold refs/git_lock.sealed.",
+      "additionalProperties": false,
+      "required": ["member", "workspace", "mldsa65_seed_b64", "ed25519_seed_b64", "grant"],
+      "properties": {
+        "member": { "$ref": "https://kleya.dev/schemas/canonical-types.schema.json#/$defs/IrohEndpointId" },
+        "workspace": { "$ref": "#/$defs/WorkspaceName" },
+        "mldsa65_seed_b64": { "type": "string", "minLength": 44, "maxLength": 44 },
+        "ed25519_seed_b64": { "type": "string", "minLength": 44, "maxLength": 44 },
+        "grant": { "$ref": "#/$defs/SpaceGrant" }
+      }
+    },
+    "WorkerRequest": {
+      "description": "One-shot JSON request written to kleya-spaced worker stdin for unmounted init, gc, and verify-commit.",
+      "oneOf": [
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["kind", "config", "manifest", "subkeys"],
+          "properties": {
+            "kind": { "const": "init" },
+            "config": { "$ref": "#/$defs/SpaceConfig" },
+            "manifest": { "$ref": "#/$defs/SpaceManifest" },
+            "subkeys": { "$ref": "#/$defs/AttachSubkeys" }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["kind", "config", "subkeys", "dry_run"],
+          "properties": {
+            "kind": { "const": "gc" },
+            "config": { "$ref": "#/$defs/SpaceConfig" },
+            "subkeys": { "$ref": "#/$defs/AttachSubkeys" },
+            "dry_run": { "type": "boolean" },
+            "lock": {
+              "anyOf": [{ "type": "null" }, { "$ref": "#/$defs/WorkerLockAuthority" }]
+            }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["kind", "config", "subkeys", "repo_path", "rev"],
+          "properties": {
+            "kind": { "const": "verify-commit" },
+            "config": { "$ref": "#/$defs/SpaceConfig" },
+            "subkeys": { "$ref": "#/$defs/AttachSubkeys" },
+            "repo_path": { "type": "string", "minLength": 1 },
+            "rev": { "type": "string", "minLength": 1, "maxLength": 256 }
+          }
+        }
+      ]
+    },
+    "WorkerResponse": {
+      "description": "One-shot JSON response written to kleya-spaced worker stdout.",
+      "oneOf": [
+        { "type": "object", "additionalProperties": false, "required": ["kind"], "properties": { "kind": { "const": "ok" } } },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["kind", "dry_run", "unreferenced_snapshots", "unreferenced_packlets", "deleted"],
+          "properties": {
+            "kind": { "const": "gc-report" },
+            "dry_run": { "type": "boolean" },
+            "unreferenced_snapshots": {
+              "type": "array",
+              "items": { "$ref": "https://kleya.dev/schemas/canonical-types.schema.json#/$defs/Blake3Digest" }
+            },
+            "unreferenced_packlets": {
+              "type": "array",
+              "items": { "$ref": "https://kleya.dev/schemas/canonical-types.schema.json#/$defs/Blake3Digest" }
+            },
+            "deleted": { "type": "integer", "minimum": 0 }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["kind", "verified", "cert_id", "author"],
+          "properties": {
+            "kind": { "const": "commit-verified" },
+            "verified": { "type": "boolean" },
+            "cert_id": { "$ref": "https://kleya.dev/schemas/canonical-types.schema.json#/$defs/Blake3Digest" },
+            "author": { "$ref": "#/$defs/AuthorIdentity" }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["kind", "code", "reason"],
+          "properties": {
+            "kind": { "const": "error" },
+            "code": { "enum": ["invalid", "fenced", "unauthorized", "not-found", "io"] },
+            "reason": { "type": "string", "minLength": 1 }
+          }
+        }
+      ]
     }
   }
 }

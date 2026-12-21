@@ -19,7 +19,7 @@ The loader lives in `kleya-cli` ([config_loader.rs](../crates/kleya-cli/src/conf
 
 ## Precedence
 
-Operator config remains local. Machine (`RemoteMachine`) and job (`RemoteJob`) files are separate, versioned UTF-8 JSON documents supplied explicitly. Space configurations live per-Space under `~/.config/kleya/spaces/<space>/config.{toml,yaml,yml,json,jsonc}`.
+Operator config remains local. Machine (`RemoteMachine`) and job (`RemoteJob`) files are separate, versioned UTF-8 JSON documents supplied explicitly. Per-Space configurations live under `~/.config/kleya/spaces/<space>.json` (overridable via `KLEYA_SPACES_DIR`, written atomically at mode `0600`).
 
 Clap selects the explicit path from `--config` then `KLEYA_CONFIG`. Otherwise the loader takes the first existing file under `$HOME/.config/kleya/config` in extension order `toml`, `yaml`, `yml`, `json`, `jsonc`. A read or parse error stops selection. Serde supplies missing defaults and rejects unknown fields. No files are merged.
 

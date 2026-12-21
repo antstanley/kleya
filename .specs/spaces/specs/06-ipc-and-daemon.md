@@ -11,35 +11,41 @@
 ## `kleya space` command mapping
 
 ```text
-kleya space init <space> --bucket <s3-uri> [--endpoint-url <url>] [--region <r>] [--key-store macos-keychain|windows-credential-manager|op|file] [--key-selector <sel>] [--repo <path>] [--vcs jj|git|both]
-kleya space mount <space> <mountpoint> [--ws <ws>] [--lease-mode optimistic|strict] [--cache-max-gib <n>]
-kleya space unmount <space-or-mountpoint> [--force] [--offline]
-kleya space status [<space>] [--json]
-kleya space ws create <space> <ws> [--vcs jj|git|both] [--from <rev>]
-kleya space ws list <space> [--json]
-kleya space ws attach <space> <ws> [--takeover] [--lease-mode optimistic|strict]
-kleya space ws release <space> <ws>
-kleya space attach <space> --node <handle> --ws <ws> [--vcs jj|git|both] [--ttl <seconds>] [--takeover]
-kleya space scratch link <space> <ws> <relpath> [--unencrypted-host-scratch]
-kleya space artifact publish <space> <source-file> <artifact-relpath>
-kleya space creds grant <space> --creds <presets> [--persist-s3]
-kleya space creds revoke <space>
-kleya space verify-commit <space> <rev> [--json]
+kleya space init <name> --bucket <bucket> [--prefix <prefix>] [--endpoint-url <url>] [--region <r>]
+                 [--key-store macos-keychain|windows-credential-manager|op|file] [--key-selector <sel>]
+                 [--vcs git|jj|both] [--cache-max-gib <n>] [--no-commit-signing]
+                 [--author-name <name> --author-email <email>]
+kleya space mount <name> [--mountpoint <path>] [--ws <ws>] [--lease-mode strict|optimistic]
+kleya space unmount <name> [--force] [--offline]
+kleya space status <name> [--json]
+kleya space ws attach <name> <ws> [--lease-mode strict|optimistic] [--takeover]
+kleya space ws release <name> <ws>
+kleya space ws list <name> [--json]
+kleya space attach <name> --node <handle> [--ws <ws>] [--mountpoint <path>]
+                   [--lease-mode strict|optimistic] [--grant-ttl-hours <hours>]
+kleya space scratch <path|clean> <name>
+kleya space artifact publish <name> <file> [--key <relpath>]
+kleya space artifact list <name> [--json]
+kleya space artifact get <name> <key> <dest>
+kleya space creds sync <name> --preset <preset>... [--persist-s3] [--node <handle>]
+kleya space creds revoke <name> [--node <handle>]
+kleya space verify-commit <name> <rev> [--json]
 kleya space sign-commit -Y <sign|verify|check-novalidate|find-principals> [ssh-keygen-args...]
-kleya space exec --space <space> --ws <ws> -- <program> [arg...]
-kleya space gc <space> [--dry-run] [--yes]
-kleya space daemon [status | stop | restart] [<space>]
+kleya space exec --ws <ws> <name> -- <program> [arg...]
+kleya space gc <name> [--dry-run]
+kleya space daemon status <name>
+kleya space daemon stop <name> [--force]
 ```
 
-`--bucket s3://<bucket>[/<prefix>]` populates `SpaceConfig.bucket` and `SpaceConfig.prefix`. `--key-store` also accepts shorthands `keychain` and `wincred`, normalizing them to `macos-keychain` and `windows-credential-manager`.
+`kleya space init` persists `SpaceConfig` atomically at `~/.config/kleya/spaces/<name>.json` (`0600`, overridable via `KLEYA_SPACES_DIR`), stores `KeyEnvelope` in the selected `--key-store` (default `file` at `~/.config/kleya/spaces/<name>.key`), and publishes the initial `manifest.sealed` via `kleya-spaced worker` when `kleya-spaced` is installed in `capabilities.bin_dir`. `kleya space mount` defaults `--mountpoint` to `~/space/<name>`.
 
 ---
 
 ## Daemon lifecycle and unmounted worker mode
 
-- **Mounted per-Space daemon (`kleya-spaced`):** `kleya space mount` starts one per-Space `kleya-spaced` process (or `kleya-spaced@<space>.service` on Linux Nodes) owning `~/.config/kleya/spaces/<space>/lock`, the encrypted `redb` database, encrypted NVMe cache and upper store, `127.0.0.1` loopback NFSv3 listener, and `<run>/caps/spaces/<space>.sock` (`0600`), then registers `capability = "spaces"`, `instance = <space>`, `alpn = "kleya/space/1"`, `route_key = blake3::derive_key("kleya/space-route/1", space_id.as_bytes())`, and `auth_policy = "capability-e2e"` with local `kleyad`. Initial key and grant delivery completes via `SpaceIpcRequest::EnrollInfo` and `SpaceIpcRequest::AttachGrant` (either locally from `kleya space mount` or forwarded through `kleyad`'s `CoreFrame::CapabilityControl` from `kleya space attach --node`).
-- **Short-lived unmounted S3 worker mode:** When a Space is not currently mounted locally, `kleya space init`, `kleya space gc`, and `kleya space verify-commit` spawn `kleya-spaced` in one-shot stdio worker mode (closing inherited descriptors above stderr) so `kleya` CLI never links `aws-sdk-s3` or `redb`.
-- **Clean unmount and stage-without-kill upgrades:** `kleya space unmount` flushes dirty snapshots and packlets to S3, releases active workspace leases (unless `--offline`), unmounts the OS mountpoint, removes `/var/tmp/kleya-space/<space>/`, deletes `peers/<endpoint_mac>.sealed`, unregisters from `kleyad`, zeroizes in-memory keys, and stops `kleya-spaced`. Upgrading `kleya-spaced` on disk never kills active mounts; `kleya space daemon restart <space>` performs an explicit flush-unmount-remount cycle when the operator chooses to adopt a newly staged binary.
+- **Mounted per-Space daemon (`kleya-spaced`):** `kleya space mount` starts one per-Space `kleya-spaced` process (`kleya-spaced serve --space <name>`, or `kleya-spaced@<space>.service` on Linux Nodes) acquiring a non-blocking exclusive `0600` flock on `<state_dir>/<space>/lock` (`~/.local/share/kleya-space/<space>/lock`, overridable via `KLEYA_SPACE_STATE_DIR`) before cleaning stale `run-*` directories, opening the encrypted `redb` database, encrypted NVMe cache and upper store, `127.0.0.1` loopback NFSv3 listener, and `<run>/caps/spaces/<space>.sock` (`0600`, bounded to 64 concurrent IPC connections), and registering `capability = "spaces"`, `instance = <space>`, `alpn = "kleya/space/1"`, `route_key = blake3::derive_key("kleya/space-route/1", space_id.as_bytes())`, and `auth_policy = "capability-e2e"` with local `kleyad`. Initial key and grant delivery completes via `SpaceIpcRequest::EnrollInfo` and `SpaceIpcRequest::AttachGrant` (either locally from `kleya space mount` or forwarded through `kleyad`'s `CoreFrame::CapabilityControl` from `kleya space attach --node`), while a background expiry watcher immediately zeroizes `AttachSubkeys`, active credentials, and commit-signing keys when `SpaceGrant.expires_at` passes.
+- **Short-lived unmounted S3 worker mode (`kleya-spaced worker`):** `kleya space init`, `kleya space gc`, and unmounted `kleya space verify-commit` spawn `kleya-spaced worker` (closing inherited descriptors above stderr), write one `WorkerRequest` JSON document (`<= 1 MiB`, read into `Zeroizing` memory; non-dry-run `gc` carries a root-signed `WorkerLockAuthority` so `refs/git_lock.sealed` is acquired before scanning live roots and candidates) to stdin, and read one `WorkerResponse` JSON document from stdout so `kleya` CLI never links `aws-sdk-s3` or `redb`.
+- **Clean unmount and stage-without-kill upgrades:** `kleya space unmount` (and `kleya space daemon stop`) flushes dirty snapshots and packlets to S3 in causal `.spack` -> `.snap` -> `WorkspaceLease` order, releases active workspace leases (unless `--offline`), unmounts the OS mountpoint, deletes `peers/<endpoint_mac>.sealed`, sends `BusRequest::UnregisterCapability` to `kleyad`, zeroizes in-memory keys, and stops `kleya-spaced`. Upgrading `kleya-spaced` on disk never kills active mounts (`stage-only`); operators adopt a newly staged binary by running `kleya space unmount` (or `kleya space daemon stop`) followed by `kleya space mount`.
 
 ---
 
