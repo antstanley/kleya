@@ -1,0 +1,112 @@
+# Spaces (`kleya-spaced`) — Design Overview
+
+**Status:** Draft · **Date:** 2026-12-21 · **Owner:** Ant Stanley · **Scope:** spaces
+
+**Read first:** [`../../architecture-principles.md`](../../architecture-principles.md), [`../../core/specs/03-capability-bus-ipc.md`](../../core/specs/03-capability-bus-ipc.md), and [`../../cli/specs/01-command-tree.md`](../../cli/specs/01-command-tree.md).
+
+`kleya-spaced` is the pluggable headless daemon that mounts one logical, geo-distributed sparse project disk across an operator workstation and multiple Kleya Nodes. It serves a pure-Rust loopback NFSv3 mount (`127.0.0.1`), transfers hot chunks peer-to-peer through local `kleyad` (`ALPN kleya/space/1`), and persists encrypted snapshots, chunk packlets, and lease records in an S3-compatible bucket with zero always-on servers. All human and agent commands enter through the unified `kleya space` CLI.
+
+---
+
+## Problem
+
+Multi-agent workflows span an operator laptop and ephemeral compute Nodes across regions (for example, ARM build Nodes in `eu-west-1` and GPU Nodes in `us-east-1`). Single-host `git worktree` tools cannot cross machine boundaries, while generic distributed POSIX filesystems require permanent metadata clusters and stall version-control and build commands on cross-region `stat()` latency.
+
+Agents also need controlled access to scoped credentials (`GH_TOKEN`, model API keys, cloud role sessions, and VCS author/signing identities) without writing secret files into a mounted working tree where `jj` auto-snapshotting or `git add` can commit them.
+
+---
+
+## Goals
+
+1. Present one logical directory tree (`repo/`, `ws/`, `artifacts/`, `shared/`) across macOS and Linux hosts with sub-millisecond local metadata lookups.
+2. Hydrate file contents sparsely at 64 KiB average FastCDC chunk granularity so multi-gigabyte Git packfiles and datasets transfer only read slices.
+3. Support concurrent `jj` workspaces and `git` worktrees across geographies with 0 ms WAN write latency inside each machine's leased workspace.
+4. Keep build churn and private files (`target/`, `node_modules/`, `.venv/`, `*.local`) strictly local to the active host.
+5. Require no cloud infrastructure beyond one S3-compatible bucket supporting `If-Match`, `If-None-Match`, and byte-range `GET`.
+6. Encrypt all remote S3 payloads, identifying S3 key tokens, local `redb` metadata values, local chunk caches, and local workspace upper extents at rest using `ChaCha20-Poly1305` and `BLAKE3` key derivation (`derive_key`, `keyed_hash`, `BLAKE3-XOF`) backed by local operator stores, with zero internal `SHA-256` or cloud KMS dependencies.
+7. Authenticate root manifests, grants, leases, and peer sessions with hybrid post-quantum `ML-DSA-65 + Ed25519` signatures and an end-to-end `ML-KEM-768` + `k_wire_psk` tunnel inside `kleya/space/1` streams bridged from `kleyad`, keeping Space encryption keys completely out of `kleyad` memory.
+8. Attach expiring credentials, per-workspace VCS identities, and operator-attested per-workspace hybrid `mldsa65-ed25519` commit-signing subkeys without exposing secret files inside the mount.
+9. Recover deterministically from network partitions, `kleyad` / `kleya-noded` restarts, and spot terminations via S3 epoch fencing, quarantine snapshots, and divergent-ref preservation.
+
+## Non-goals
+
+- Shipping a separate human CLI binary (all UX lives in `kleya space ...`).
+- Embedding `iroh` or NAT traversal inside `kleya-spaced` (owned by `kleyad`).
+- FUSE kernel bindings (`libfuse`, `macFUSE`) or macOS kernel extensions.
+- Multi-writer concurrent POSIX edits to the same checked-out workspace directory from two machines simultaneously.
+- Cloud-managed KMS, external relational databases, Redis, etcd, or 24/7 coordinator servers.
+- Native Windows mounts (Linux under WSL remains compatible with the Windows Credential Manager bridge for operator key and grant lookup via `kleya`).
+- Automatic background lease theft on transient heartbeat timeouts without explicit `--takeover` or provider-confirmed Node termination.
+
+---
+
+## System shape
+
+```text
+┌───────────────────────────────────────────────────────────────────────────┐
+│                        kleya (CLI: `kleya space ...`)                     │
+│  keyring unlock ─ SpaceGrant minting ─ consent ─ caps/spaces/<s.sock>     │
+└──────────────────────────────────────┬────────────────────────────────────┘
+                                       │ 0600 Unix socket (Space IPC v1)
+                                       ▼
+┌───────────────────────────────────────────────────────────────────────────┐
+│                     space-daemon (`kleya-spaced`)                         │
+│  local IPC server ─ bus client (kleyad.sock) ─ Space e2e crypto ─ leases  │
+└──────────────┬───────────────────────┬──────────────────────────┬─────────┘
+               │                       │                          │
+               ▼                       ▼                          ▼
+┌─────────────────────┐ ┌─────────────────────────┐ ┌───────────────────────┐
+│      space-nfs      │ │       kleya-ipc         │ │       space-s3        │
+│ 127.0.0.1 MOUNTv3 + │ │ kleyad.sock +           │ │ S3-compatible store   │
+│ NFSv3 loopback srv  │ │ kleyad-streams.sock     │ │ If-Match + Range GET  │
+└──────────┬──────────┘ │ (ALPN kleya/space/1)    │ └───────────┬───────────┘
+           │            └─────────────────────────┘             │
+           └───────────────────────────┬────────────────────────┘
+                                       ▼
+                        ┌─────────────────────────────┐
+                        │         space-core          │
+                        │ model/   merkle/   slices/  │
+                        │ leases/  packlet/  crypto/  │
+                        │ ports/   limits/   fakes/   │
+                        └─────────────────────────────┘
+```
+
+- **`space-core`** owns validated types, slice routing, FastCDC chunking, BLAKE3 Merkle trees, `.spack` codecs, `ChaCha20-Poly1305` envelope crypto, lease state machines, and deterministic multi-geo partition fakes. It imports only `kleya-core` (for `SessionSources`) and zero S3, `iroh`, or OS mount crates.
+- **`space-nfs`** implements an asynchronous pure-Rust ONC-RPC, `MOUNTv3`, and `NFSv3` server bound to `127.0.0.1` plus platform mount helpers (`mount_nfs` on macOS, `mount.nfs` on Linux).
+- **`space-s3`** implements the `ObjectStore` port against any S3-compatible endpoint using conditional `PUT` (`If-Match` / `If-None-Match`) and HTTP `Range` reads.
+- **`space-daemon` (`kleya-spaced`)** wires `space-core`, `space-nfs`, `space-s3`, and `kleya-ipc` into the headless per-Space daemon, keeping `iroh`, EC2 provisioning, and interactive CLI UX strictly outside the binary.
+
+---
+
+## Scope summary
+
+| Area | Implementation | Notes |
+|---|---|---|
+| Platforms | `aarch64-apple-darwin`, `{x86_64,aarch64}-unknown-linux-gnu` | Same target matrix and glibc 2.34 floor as `kleya` |
+| OS mount | Loopback `NFSv3` + `MOUNTv3` on `127.0.0.1` | Zero FUSE, zero kexts, `unsafe_code = "forbid"` across workspace |
+| Cloud storage | Any S3-compatible bucket (`If-Match`, `If-None-Match`, `Range`) | AWS S3, Cloudflare R2, Tigris, MinIO; direct from `kleya-spaced` |
+| Encryption & KDF | `aws-lc-rs` `ChaCha20-Poly1305` + `blake3` (`derive_key`, `keyed_hash`, `BLAKE3-XOF`) | Zero internal `SHA-256`; covers S3 payloads/keys and local NVMe cache, `redb` values, and upper extents |
+| Post-quantum auth & KEX | Hybrid `mldsa65-ed25519` signatures + `ML-KEM-768` + `k_wire_psk` inner tunnel | `SpaceId = BLAKE3(root_pubkeys)`; `kleyad` never sees Space keys or plaintext |
+| Peer transport | Routed through local `kleyad` (`ALPN = b"kleya/space/1"`) | Dedicated QUIC connection per peer, 1:1 `UnixStream` claim-token bridge |
+| VCS support | Jujutsu (`jj workspace`) and Git (`git worktree`) | Headless `repo/` store + leased `ws/<name>/` checkouts + hybrid `mldsa65-ed25519` unattended commit signing |
+| Release | `cargo-dist` in `antstanley/kleya` (`kleya-spaced-<target>.tar.xz`) | Published alongside `kleya`, `kleyad`, `kleya-noded`, and first-party provider plugins under one `blake3.sum` |
+
+---
+
+## Assumptions and open questions
+
+**Assumptions**
+
+- Target Linux Nodes provide `mount.nfs` (`nfs-utils` on Amazon Linux 2023) and passwordless `sudo` for the development user, while macOS hosts provide `/sbin/mount_nfs`.
+- The selected S3-compatible bucket enforces strong read-after-write consistency and atomic `If-Match` and `If-None-Match` conditional writes.
+- Clocks across participating hosts stay within five minutes for credential and presence expiry checks; lease fencing relies on monotonic integer epochs rather than wall-clock ordering.
+
+**Decisions**
+
+- *Headless `kleya-spaced` binary driven by `kleya space` CLI.* **Separate the Spaces daemon binary from the human/agent CLI and from Core networking (`kleyad`).** Prevents `kleya-noded` or `kleyad` restarts from dropping live NFSv3 mounts, keeps `space-nfs`/`redb`/`aws-sdk-s3` out of `kleya`, and lets laptops mount Spaces without installing `kleya-noded`.
+- *Skip FUSE.* **Use a single pure-Rust loopback NFSv3 server on both macOS and Linux.** Eliminates `libfuse` C bindings, preserves `unsafe_code = "forbid"` workspace-wide, and avoids macOS Recovery Mode kernel-extension installation.
+- *Zero cloud servers.* **Coordinate exclusively through S3 conditional writes and `kleyad`-bridged peer-to-peer streams.** Keeps idle infrastructure cost at zero beyond stored S3 bytes.
+
+**Open questions**
+
+- (None at this stage.)

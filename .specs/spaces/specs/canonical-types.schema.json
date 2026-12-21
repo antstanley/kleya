@@ -1,0 +1,885 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://kleya.dev/schemas/spaces-canonical-types.schema.json",
+  "title": "kleya-spaced canonical types",
+  "description": "Authoritative configuration, S3 object, kleya/space/1 wire-frame, and local IPC definitions for kleya-spaced.",
+  "$defs": {
+    "SpaceName": {
+      "type": "string",
+      "pattern": "^[a-z0-9][a-z0-9-]{0,62}$",
+      "maxLength": 63
+    },
+    "WorkspaceName": {
+      "type": "string",
+      "pattern": "^[a-z0-9][a-z0-9_-]{0,62}$",
+      "maxLength": 63,
+      "not": {
+        "enum": ["repo", "artifacts", "shared"]
+      }
+    },
+    "SpaceId": {
+      "type": "string",
+      "description": "Lowercase hexadecimal encoding of the 32-byte BLAKE3 digest of the canonical root HybridSigningPublicKey.",
+      "pattern": "^[0-9a-f]{64}$"
+    },
+    "HybridSigningPublicKey": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["alg", "mldsa65_pub_b64", "ed25519_pub_b64"],
+      "properties": {
+        "alg": { "const": "mldsa65-ed25519" },
+        "mldsa65_pub_b64": { "type": "string", "minLength": 2604, "maxLength": 2604 },
+        "ed25519_pub_b64": { "type": "string", "minLength": 44, "maxLength": 44 }
+      }
+    },
+    "HybridSignature": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["alg", "mldsa65_sig_b64", "ed25519_sig_b64"],
+      "properties": {
+        "alg": { "const": "mldsa65-ed25519" },
+        "mldsa65_sig_b64": { "type": "string", "minLength": 4412, "maxLength": 4412 },
+        "ed25519_sig_b64": { "type": "string", "minLength": 88, "maxLength": 88 }
+      }
+    },
+    "SliceKind": {
+      "type": "string",
+      "enum": ["union-cas", "coord", "leased-workspace", "local-scratch"]
+    },
+    "LeaseMode": {
+      "type": "string",
+      "enum": ["optimistic", "strict"]
+    },
+    "VcsMode": {
+      "type": "string",
+      "enum": ["jj", "git", "both"]
+    },
+    "AuthorIdentity": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["author_name", "author_email"],
+      "properties": {
+        "author_name": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 256,
+          "not": { "pattern": "[\\u0000-\\u001f\\u007f]" }
+        },
+        "author_email": {
+          "type": "string",
+          "minLength": 3,
+          "maxLength": 256,
+          "not": { "pattern": "[\\u0000-\\u001f\\u007f\\s]" }
+        }
+      }
+    },
+    "SpaceConfig": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["space_name", "space_id", "bucket", "prefix", "key_store"],
+      "properties": {
+        "space_name": { "$ref": "#/$defs/SpaceName" },
+        "space_id": { "$ref": "#/$defs/SpaceId" },
+        "bucket": { "type": "string", "minLength": 1 },
+        "prefix": { "type": "string" },
+        "endpoint_url": { "type": ["string", "null"], "format": "uri" },
+        "region": { "type": ["string", "null"], "minLength": 1 },
+        "key_store": {
+          "enum": ["macos-keychain", "windows-credential-manager", "op", "file"]
+        },
+        "key_selector": { "type": ["string", "null"], "minLength": 1 },
+        "cache_max_gib": { "type": "integer", "minimum": 1, "maximum": 16384, "default": 20 },
+        "commit_signing": { "type": "boolean", "default": true },
+        "credential_sources": {
+          "$ref": "https://kleya.dev/schemas/canonical-types.schema.json#/$defs/SessionSources"
+        },
+        "author_template": {
+          "anyOf": [{ "type": "null" }, { "$ref": "#/$defs/AuthorIdentity" }]
+        }
+      },
+      "if": {
+        "required": ["key_store"],
+        "properties": { "key_store": { "const": "op" } }
+      },
+      "then": {
+        "required": ["key_selector"],
+        "properties": {
+          "key_selector": { "type": "string", "minLength": 1 }
+        }
+      }
+    },
+    "KeyEnvelope": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["version", "space_id", "mldsa65_seed_b64", "ed25519_seed_b64", "master_aead_key_b64"],
+      "properties": {
+        "version": { "const": 1 },
+        "space_id": { "$ref": "#/$defs/SpaceId" },
+        "mldsa65_seed_b64": {
+          "type": "string",
+          "description": "Base64 encoding of the 32-byte FIPS 204 ML-DSA-65 seed reconstructed via PqdsaKeyPair::from_seed(&ML_DSA_65_SIGNING, &seed).",
+          "minLength": 44,
+          "maxLength": 44
+        },
+        "ed25519_seed_b64": { "type": "string", "minLength": 44, "maxLength": 44 },
+        "master_aead_key_b64": { "type": "string", "minLength": 44, "maxLength": 44 },
+        "local_disk_salt_b64": { "type": ["string", "null"], "minLength": 44, "maxLength": 44 }
+      }
+    },
+    "SealedEnvelope": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["version", "salt_b64", "nonce_b64", "ciphertext_b64"],
+      "properties": {
+        "version": { "const": 1 },
+        "salt_b64": { "type": "string", "minLength": 44, "maxLength": 44 },
+        "nonce_b64": { "type": "string", "minLength": 16, "maxLength": 16 },
+        "ciphertext_b64": { "type": "string", "minLength": 1 }
+      }
+    },
+    "SpaceManifest": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["version", "space_id", "space_name", "root_public_key", "vcs", "created_at", "key_check_b64", "default_ignore", "signature"],
+      "properties": {
+        "version": { "const": 1 },
+        "space_id": { "$ref": "#/$defs/SpaceId" },
+        "space_name": { "$ref": "#/$defs/SpaceName" },
+        "root_public_key": { "$ref": "#/$defs/HybridSigningPublicKey" },
+        "vcs": { "$ref": "#/$defs/VcsMode" },
+        "created_at": { "type": "integer", "minimum": 0 },
+        "key_check_b64": { "type": "string", "minLength": 1 },
+        "default_ignore": {
+          "type": "array",
+          "items": { "type": "string", "minLength": 1 }
+        },
+        "signature": { "$ref": "#/$defs/HybridSignature" }
+      }
+    },
+    "SpaceGrant": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["version", "space_id", "member", "member_public_key", "role", "workspaces", "issued_at", "expires_at", "signature"],
+      "properties": {
+        "version": { "const": 1 },
+        "space_id": { "$ref": "#/$defs/SpaceId" },
+        "member": {
+          "$ref": "https://kleya.dev/schemas/canonical-types.schema.json#/$defs/IrohEndpointId"
+        },
+        "member_public_key": { "$ref": "#/$defs/HybridSigningPublicKey" },
+        "role": { "enum": ["writer", "reader"] },
+        "workspaces": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/WorkspaceName" }
+        },
+        "issued_at": { "type": "integer", "minimum": 0 },
+        "expires_at": { "type": "integer", "minimum": 0 },
+        "signature": { "$ref": "#/$defs/HybridSignature" }
+      }
+    },
+    "PeerPresence": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["space_id", "endpoint_id", "member_public_key", "leased_workspaces", "updated_at", "signature"],
+      "properties": {
+        "space_id": { "$ref": "#/$defs/SpaceId" },
+        "endpoint_id": {
+          "$ref": "https://kleya.dev/schemas/canonical-types.schema.json#/$defs/IrohEndpointId"
+        },
+        "member_public_key": { "$ref": "#/$defs/HybridSigningPublicKey" },
+        "grant": {
+          "anyOf": [{ "type": "null" }, { "$ref": "#/$defs/SpaceGrant" }]
+        },
+        "relay_url": { "type": ["string", "null"], "format": "uri" },
+        "direct_addrs": {
+          "type": "array",
+          "items": { "type": "string", "minLength": 1 }
+        },
+        "leased_workspaces": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/WorkspaceName" }
+        },
+        "updated_at": { "type": "integer", "minimum": 0 },
+        "signature": { "$ref": "#/$defs/HybridSignature" }
+      }
+    },
+    "WorkspaceLease": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["space_id", "workspace", "holder", "holder_public_key", "epoch", "mode", "vcs", "root_snapshot", "updated_at", "signer_public_key", "signature"],
+      "properties": {
+        "space_id": { "$ref": "#/$defs/SpaceId" },
+        "workspace": { "$ref": "#/$defs/WorkspaceName" },
+        "holder": {
+          "anyOf": [
+            { "type": "null" },
+            { "$ref": "https://kleya.dev/schemas/canonical-types.schema.json#/$defs/IrohEndpointId" }
+          ]
+        },
+        "holder_public_key": {
+          "anyOf": [{ "type": "null" }, { "$ref": "#/$defs/HybridSigningPublicKey" }]
+        },
+        "epoch": { "type": "integer", "minimum": 1 },
+        "mode": { "$ref": "#/$defs/LeaseMode" },
+        "vcs": { "$ref": "#/$defs/VcsMode" },
+        "root_snapshot": {
+          "$ref": "https://kleya.dev/schemas/canonical-types.schema.json#/$defs/Blake3Digest"
+        },
+        "updated_at": { "type": "integer", "minimum": 0 },
+        "signer_public_key": { "$ref": "#/$defs/HybridSigningPublicKey" },
+        "grant": {
+          "anyOf": [{ "type": "null" }, { "$ref": "#/$defs/SpaceGrant" }]
+        },
+        "signature": { "$ref": "#/$defs/HybridSignature" }
+      },
+      "if": {
+        "required": ["holder"],
+        "properties": { "holder": { "type": "null" } }
+      },
+      "then": { "properties": { "holder_public_key": { "type": "null" } } },
+      "else": { "properties": { "holder_public_key": { "$ref": "#/$defs/HybridSigningPublicKey" } } }
+    },
+    "SliceRoot": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["space_id", "slice", "seq", "root_snapshot", "updated_at", "author_endpoint", "signer_public_key", "signature"],
+      "properties": {
+        "space_id": { "$ref": "#/$defs/SpaceId" },
+        "slice": {
+          "type": "string",
+          "enum": ["union-cas", "coord"]
+        },
+        "seq": { "type": "integer", "minimum": 1 },
+        "root_snapshot": {
+          "$ref": "https://kleya.dev/schemas/canonical-types.schema.json#/$defs/Blake3Digest"
+        },
+        "updated_at": { "type": "integer", "minimum": 0 },
+        "author_endpoint": {
+          "$ref": "https://kleya.dev/schemas/canonical-types.schema.json#/$defs/IrohEndpointId"
+        },
+        "signer_public_key": { "$ref": "#/$defs/HybridSigningPublicKey" },
+        "grant": {
+          "anyOf": [{ "type": "null" }, { "$ref": "#/$defs/SpaceGrant" }]
+        },
+        "signature": { "$ref": "#/$defs/HybridSignature" }
+      }
+    },
+    "OpHeadRecord": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["space_id", "op_id", "workspace", "created_at", "signer_public_key", "signature"],
+      "properties": {
+        "space_id": { "$ref": "#/$defs/SpaceId" },
+        "op_id": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64,128}$"
+        },
+        "workspace": { "$ref": "#/$defs/WorkspaceName" },
+        "created_at": { "type": "integer", "minimum": 0 },
+        "signer_public_key": { "$ref": "#/$defs/HybridSigningPublicKey" },
+        "grant": {
+          "anyOf": [{ "type": "null" }, { "$ref": "#/$defs/SpaceGrant" }]
+        },
+        "signature": { "$ref": "#/$defs/HybridSignature" }
+      }
+    },
+    "ChunkRef": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["offset", "len", "blake3"],
+      "properties": {
+        "offset": { "type": "integer", "minimum": 0 },
+        "len": { "type": "integer", "minimum": 1, "maximum": 262144 },
+        "blake3": {
+          "$ref": "https://kleya.dev/schemas/canonical-types.schema.json#/$defs/Blake3Digest"
+        }
+      }
+    },
+    "InodeEntry": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["name", "mode", "size", "mtime_ns", "payload"],
+      "properties": {
+        "name": { "type": "string", "minLength": 1, "not": { "pattern": "[/\\u0000]" } },
+        "mode": { "type": "integer", "minimum": 0 },
+        "size": { "type": "integer", "minimum": 0 },
+        "mtime_ns": { "type": "integer", "minimum": 0 },
+        "payload": {
+          "oneOf": [
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["kind", "data_b64"],
+              "properties": {
+                "kind": { "const": "inline" },
+                "data_b64": { "type": "string", "maxLength": 5464 }
+              }
+            },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["kind", "blake3"],
+              "properties": {
+                "kind": { "const": "single-chunk" },
+                "blake3": {
+                  "$ref": "https://kleya.dev/schemas/canonical-types.schema.json#/$defs/Blake3Digest"
+                }
+              }
+            },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["kind", "manifest_blake3"],
+              "properties": {
+                "kind": { "const": "chunked" },
+                "manifest_blake3": {
+                  "$ref": "https://kleya.dev/schemas/canonical-types.schema.json#/$defs/Blake3Digest"
+                }
+              }
+            },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["kind", "target"],
+              "properties": {
+                "kind": { "const": "symlink" },
+                "target": { "type": "string", "minLength": 1 }
+              }
+            },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["kind", "children_blake3"],
+              "properties": {
+                "kind": { "const": "dir" },
+                "children_blake3": {
+                  "$ref": "https://kleya.dev/schemas/canonical-types.schema.json#/$defs/Blake3Digest"
+                }
+              }
+            }
+          ]
+        }
+      }
+    },
+    "SnapshotHeader": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["space_id", "slice", "epoch", "seq", "root_tree", "created_at", "author_endpoint", "signer_public_key", "signature"],
+      "properties": {
+        "space_id": { "$ref": "#/$defs/SpaceId" },
+        "slice": {
+          "type": "string",
+          "enum": ["union-cas", "coord", "leased-workspace"]
+        },
+        "workspace": {
+          "anyOf": [{ "type": "null" }, { "$ref": "#/$defs/WorkspaceName" }]
+        },
+        "epoch": { "type": "integer", "minimum": 0 },
+        "seq": { "type": "integer", "minimum": 1 },
+        "parent_snapshot": {
+          "anyOf": [
+            { "type": "null" },
+            { "$ref": "https://kleya.dev/schemas/canonical-types.schema.json#/$defs/Blake3Digest" }
+          ]
+        },
+        "root_tree": {
+          "$ref": "https://kleya.dev/schemas/canonical-types.schema.json#/$defs/Blake3Digest"
+        },
+        "created_at": { "type": "integer", "minimum": 0 },
+        "author_endpoint": {
+          "$ref": "https://kleya.dev/schemas/canonical-types.schema.json#/$defs/IrohEndpointId"
+        },
+        "signer_public_key": { "$ref": "#/$defs/HybridSigningPublicKey" },
+        "grant": {
+          "anyOf": [{ "type": "null" }, { "$ref": "#/$defs/SpaceGrant" }]
+        },
+        "signature": { "$ref": "#/$defs/HybridSignature" }
+      },
+      "if": {
+        "required": ["slice"],
+        "properties": { "slice": { "const": "leased-workspace" } }
+      },
+      "then": {
+        "required": ["workspace"],
+        "properties": {
+          "workspace": { "$ref": "#/$defs/WorkspaceName" },
+          "epoch": { "type": "integer", "minimum": 1 }
+        }
+      },
+      "else": {
+        "properties": {
+          "workspace": { "type": "null" },
+          "epoch": { "const": 0 }
+        }
+      }
+    },
+    "PackletIndexEntry": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["chunk", "frame_offset", "frame_len", "uncompressed_len"],
+      "properties": {
+        "chunk": {
+          "$ref": "https://kleya.dev/schemas/canonical-types.schema.json#/$defs/Blake3Digest"
+        },
+        "frame_offset": { "type": "integer", "minimum": 40 },
+        "frame_len": { "type": "integer", "minimum": 17 },
+        "uncompressed_len": { "type": "integer", "minimum": 1, "maximum": 262144 }
+      }
+    },
+    "PackletHeader": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["version", "packlet_blake3", "entries"],
+      "properties": {
+        "version": { "const": 1 },
+        "packlet_blake3": {
+          "$ref": "https://kleya.dev/schemas/canonical-types.schema.json#/$defs/Blake3Digest"
+        },
+        "entries": {
+          "type": "array",
+          "minItems": 1,
+          "items": { "$ref": "#/$defs/PackletIndexEntry" }
+        }
+      }
+    },
+    "SealedCredentials": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["version", "space_id", "generation", "expires", "salt_b64", "nonce_b64", "ciphertext_b64", "signature"],
+      "properties": {
+        "version": { "const": 1 },
+        "space_id": { "$ref": "#/$defs/SpaceId" },
+        "generation": { "type": "integer", "minimum": 0 },
+        "expires": {
+          "$ref": "https://kleya.dev/schemas/canonical-types.schema.json#/$defs/SessionGrant/properties/expires"
+        },
+        "salt_b64": { "type": "string", "minLength": 44, "maxLength": 44 },
+        "nonce_b64": { "type": "string", "minLength": 16, "maxLength": 16 },
+        "ciphertext_b64": { "type": "string", "minLength": 1 },
+        "signature": { "$ref": "#/$defs/HybridSignature" }
+      }
+    },
+    "CommitSigningCert": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "version",
+        "cert_id",
+        "space_id",
+        "workspace",
+        "epoch",
+        "holder",
+        "author",
+        "commit_public_key",
+        "issued_at",
+        "expires_at",
+        "signer_public_key",
+        "signature"
+      ],
+      "properties": {
+        "version": { "const": 1 },
+        "cert_id": {
+          "$ref": "https://kleya.dev/schemas/canonical-types.schema.json#/$defs/Blake3Digest"
+        },
+        "space_id": { "$ref": "#/$defs/SpaceId" },
+        "workspace": { "$ref": "#/$defs/WorkspaceName" },
+        "epoch": { "type": "integer", "minimum": 1 },
+        "holder": {
+          "$ref": "https://kleya.dev/schemas/canonical-types.schema.json#/$defs/IrohEndpointId"
+        },
+        "author": { "$ref": "#/$defs/AuthorIdentity" },
+        "commit_public_key": { "$ref": "#/$defs/HybridSigningPublicKey" },
+        "issued_at": { "type": "integer", "minimum": 0 },
+        "expires_at": { "type": "integer", "minimum": 0 },
+        "signer_public_key": { "$ref": "#/$defs/HybridSigningPublicKey" },
+        "grant": {
+          "anyOf": [{ "type": "null" }, { "$ref": "#/$defs/SpaceGrant" }]
+        },
+        "signature": { "$ref": "#/$defs/HybridSignature" }
+      }
+    },
+    "CommitAttestation": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "version",
+        "space_id",
+        "workspace",
+        "epoch",
+        "cert_id",
+        "vcs",
+        "payload_blake3",
+        "sshsig_blake3",
+        "created_at",
+        "signature"
+      ],
+      "properties": {
+        "version": { "const": 1 },
+        "space_id": { "$ref": "#/$defs/SpaceId" },
+        "workspace": { "$ref": "#/$defs/WorkspaceName" },
+        "epoch": { "type": "integer", "minimum": 1 },
+        "cert_id": {
+          "$ref": "https://kleya.dev/schemas/canonical-types.schema.json#/$defs/Blake3Digest"
+        },
+        "vcs": {
+          "type": "string",
+          "enum": ["jj", "git"]
+        },
+        "payload_blake3": {
+          "$ref": "https://kleya.dev/schemas/canonical-types.schema.json#/$defs/Blake3Digest"
+        },
+        "sshsig_blake3": {
+          "$ref": "https://kleya.dev/schemas/canonical-types.schema.json#/$defs/Blake3Digest"
+        },
+        "commit_id": {
+          "anyOf": [
+            { "type": "null" },
+            { "type": "string", "pattern": "^[0-9a-f]{40,128}$" }
+          ]
+        },
+        "created_at": { "type": "integer", "minimum": 0 },
+        "signature": { "$ref": "#/$defs/HybridSignature" }
+      }
+    },
+    "GitRefLock": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["space_id", "holder", "workspace", "acquired_at", "expires_at", "signer_public_key", "signature"],
+      "properties": {
+        "space_id": { "$ref": "#/$defs/SpaceId" },
+        "holder": {
+          "$ref": "https://kleya.dev/schemas/canonical-types.schema.json#/$defs/IrohEndpointId"
+        },
+        "workspace": { "$ref": "#/$defs/WorkspaceName" },
+        "acquired_at": { "type": "integer", "minimum": 0 },
+        "expires_at": { "type": "integer", "minimum": 0 },
+        "signer_public_key": { "$ref": "#/$defs/HybridSigningPublicKey" },
+        "grant": {
+          "anyOf": [{ "type": "null" }, { "$ref": "#/$defs/SpaceGrant" }]
+        },
+        "signature": { "$ref": "#/$defs/HybridSignature" }
+      }
+    },
+    "QuarantineRecord": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["space_id", "workspace", "fenced_epoch", "winning_epoch", "holder", "orphaned_snapshot", "created_at", "signer_public_key", "signature"],
+      "properties": {
+        "space_id": { "$ref": "#/$defs/SpaceId" },
+        "workspace": { "$ref": "#/$defs/WorkspaceName" },
+        "fenced_epoch": { "type": "integer", "minimum": 1 },
+        "winning_epoch": { "type": "integer", "minimum": 2 },
+        "holder": {
+          "$ref": "https://kleya.dev/schemas/canonical-types.schema.json#/$defs/IrohEndpointId"
+        },
+        "orphaned_snapshot": {
+          "$ref": "https://kleya.dev/schemas/canonical-types.schema.json#/$defs/Blake3Digest"
+        },
+        "created_at": { "type": "integer", "minimum": 0 },
+        "signer_public_key": { "$ref": "#/$defs/HybridSigningPublicKey" },
+        "grant": {
+          "anyOf": [{ "type": "null" }, { "$ref": "#/$defs/SpaceGrant" }]
+        },
+        "signature": { "$ref": "#/$defs/HybridSignature" }
+      }
+    },
+    "ControlFrame": {
+      "description": "Encrypted length-prefixed CBOR control message on protocol kleya/space/1.",
+      "oneOf": [
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["kind", "slice", "workspace", "epoch", "seq", "snapshot_b3"],
+          "properties": {
+            "kind": { "const": "announce-snapshot" },
+            "slice": {
+              "type": "string",
+              "enum": ["union-cas", "coord", "leased-workspace"]
+            },
+            "workspace": {
+              "anyOf": [{ "type": "null" }, { "$ref": "#/$defs/WorkspaceName" }]
+            },
+            "epoch": { "type": "integer", "minimum": 0 },
+            "seq": { "type": "integer", "minimum": 1 },
+            "snapshot_b3": {
+              "$ref": "https://kleya.dev/schemas/canonical-types.schema.json#/$defs/Blake3Digest"
+            },
+            "inline_small_tree": {
+              "type": ["string", "null"],
+              "description": "Optional base64-encoded sealed .snap payload when small enough to ride inline."
+            }
+          },
+          "if": {
+            "required": ["slice"],
+            "properties": { "slice": { "const": "leased-workspace" } }
+          },
+          "then": {
+            "properties": {
+              "workspace": { "$ref": "#/$defs/WorkspaceName" },
+              "epoch": { "type": "integer", "minimum": 1 }
+            }
+          },
+          "else": {
+            "properties": {
+              "workspace": { "type": "null" },
+              "epoch": { "const": 0 }
+            }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["kind", "added", "removed"],
+          "properties": {
+            "kind": { "const": "announce-op-heads" },
+            "added": {
+              "type": "array",
+              "items": { "type": "string", "pattern": "^[0-9a-f]{64,128}$" }
+            },
+            "removed": {
+              "type": "array",
+              "items": { "type": "string", "pattern": "^[0-9a-f]{64,128}$" }
+            }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["kind", "generation", "expires", "sealed_b3"],
+          "properties": {
+            "kind": { "const": "announce-credentials" },
+            "generation": { "type": "integer", "minimum": 0 },
+            "expires": {
+              "$ref": "https://kleya.dev/schemas/canonical-types.schema.json#/$defs/SessionGrant/properties/expires"
+            },
+            "sealed_b3": {
+              "$ref": "https://kleya.dev/schemas/canonical-types.schema.json#/$defs/Blake3Digest"
+            }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["kind", "generation"],
+          "properties": {
+            "kind": { "const": "revoke-credentials" },
+            "generation": { "type": "integer", "minimum": 0 }
+          }
+        }
+      ]
+    },
+    "SpaceIpcRequest": {
+      "description": "Local 0600 Unix-socket control requests from kleya CLI (or forwarded via kleyad CoreFrame::CapabilityControl) to kleya-spaced.",
+      "oneOf": [
+        { "type": "object", "additionalProperties": false, "required": ["ipc_version", "kind"], "properties": { "ipc_version": { "$ref": "https://kleya.dev/schemas/canonical-types.schema.json#/$defs/IpcVersion" }, "kind": { "const": "enroll-info" } } },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["ipc_version", "kind", "config", "grant", "mlkem768_ciphertext_b64", "sealed_subkeys_b64"],
+          "properties": {
+            "ipc_version": { "$ref": "https://kleya.dev/schemas/canonical-types.schema.json#/$defs/IpcVersion" },
+            "kind": { "const": "attach-grant" },
+            "config": { "$ref": "#/$defs/SpaceConfig" },
+            "grant": { "$ref": "#/$defs/SpaceGrant" },
+            "mlkem768_ciphertext_b64": { "type": "string", "minLength": 1452, "maxLength": 1452 },
+            "sealed_subkeys_b64": { "type": "string", "minLength": 1 },
+            "mountpoint": { "type": ["string", "null"], "minLength": 1 },
+            "workspace": { "anyOf": [{ "type": "null" }, { "$ref": "#/$defs/WorkspaceName" }] },
+            "lease_mode": { "anyOf": [{ "type": "null" }, { "$ref": "#/$defs/LeaseMode" }] }
+          }
+        },
+        { "type": "object", "additionalProperties": false, "required": ["ipc_version", "kind"], "properties": { "ipc_version": { "$ref": "https://kleya.dev/schemas/canonical-types.schema.json#/$defs/IpcVersion" }, "kind": { "const": "status" } } },
+        { "type": "object", "additionalProperties": false, "required": ["ipc_version", "kind", "force", "offline"], "properties": { "ipc_version": { "$ref": "https://kleya.dev/schemas/canonical-types.schema.json#/$defs/IpcVersion" }, "kind": { "const": "unmount" }, "force": { "type": "boolean" }, "offline": { "type": "boolean" } } },
+        { "type": "object", "additionalProperties": false, "required": ["ipc_version", "kind", "workspace", "mode"], "properties": { "ipc_version": { "$ref": "https://kleya.dev/schemas/canonical-types.schema.json#/$defs/IpcVersion" }, "kind": { "const": "ws-attach" }, "workspace": { "$ref": "#/$defs/WorkspaceName" }, "mode": { "$ref": "#/$defs/LeaseMode" }, "takeover": { "type": "boolean", "default": false } } },
+        { "type": "object", "additionalProperties": false, "required": ["ipc_version", "kind", "workspace"], "properties": { "ipc_version": { "$ref": "https://kleya.dev/schemas/canonical-types.schema.json#/$defs/IpcVersion" }, "kind": { "const": "ws-release" }, "workspace": { "$ref": "#/$defs/WorkspaceName" } } },
+        { "type": "object", "additionalProperties": false, "required": ["ipc_version", "kind", "workspace"], "properties": { "ipc_version": { "$ref": "https://kleya.dev/schemas/canonical-types.schema.json#/$defs/IpcVersion" }, "kind": { "const": "exec-env" }, "workspace": { "$ref": "#/$defs/WorkspaceName" } } },
+        { "type": "object", "additionalProperties": false, "required": ["ipc_version", "kind", "workspace", "vcs", "payload_b64"], "properties": { "ipc_version": { "$ref": "https://kleya.dev/schemas/canonical-types.schema.json#/$defs/IpcVersion" }, "kind": { "const": "sign-commit" }, "workspace": { "$ref": "#/$defs/WorkspaceName" }, "vcs": { "enum": ["jj", "git"] }, "payload_b64": { "type": "string", "minLength": 1 } } },
+        { "type": "object", "additionalProperties": false, "required": ["ipc_version", "kind", "rev"], "properties": { "ipc_version": { "$ref": "https://kleya.dev/schemas/canonical-types.schema.json#/$defs/IpcVersion" }, "kind": { "const": "verify-commit" }, "rev": { "type": "string", "minLength": 1 } } },
+        { "type": "object", "additionalProperties": false, "required": ["ipc_version", "kind", "sealed", "persist_s3"], "properties": { "ipc_version": { "$ref": "https://kleya.dev/schemas/canonical-types.schema.json#/$defs/IpcVersion" }, "kind": { "const": "install-creds" }, "sealed": { "$ref": "#/$defs/SealedCredentials" }, "persist_s3": { "type": "boolean" } } },
+        { "type": "object", "additionalProperties": false, "required": ["ipc_version", "kind"], "properties": { "ipc_version": { "$ref": "https://kleya.dev/schemas/canonical-types.schema.json#/$defs/IpcVersion" }, "kind": { "const": "revoke-creds" } } }
+      ]
+    },
+    "SpaceIpcResponse": {
+      "description": "Local 0600 Unix-socket control responses from kleya-spaced to kleya CLI.",
+      "oneOf": [
+        { "type": "object", "additionalProperties": false, "required": ["kind"], "properties": { "kind": { "const": "ok" } } },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["kind", "endpoint_id", "member_public_key", "mlkem768_encaps_key_b64"],
+          "properties": {
+            "kind": { "const": "enroll-info" },
+            "endpoint_id": { "$ref": "https://kleya.dev/schemas/canonical-types.schema.json#/$defs/IrohEndpointId" },
+            "member_public_key": { "$ref": "#/$defs/HybridSigningPublicKey" },
+            "mlkem768_encaps_key_b64": { "type": "string", "minLength": 1580, "maxLength": 1580 }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["kind", "space_name", "space_id", "mounted", "leased_workspaces", "online_peers"],
+          "properties": {
+            "kind": { "const": "status" },
+            "space_name": { "$ref": "#/$defs/SpaceName" },
+            "space_id": { "$ref": "#/$defs/SpaceId" },
+            "mounted": { "type": "boolean" },
+            "mountpoint": { "type": ["string", "null"] },
+            "leased_workspaces": { "type": "array", "items": { "$ref": "#/$defs/WorkspaceName" } },
+            "online_peers": { "type": "integer", "minimum": 0 }
+          }
+        },
+        { "type": "object", "additionalProperties": false, "required": ["kind", "sshsig_pem", "cert_id", "payload_blake3"], "properties": { "kind": { "const": "commit-signed" }, "sshsig_pem": { "type": "string", "minLength": 1 }, "cert_id": { "$ref": "https://kleya.dev/schemas/canonical-types.schema.json#/$defs/Blake3Digest" }, "payload_blake3": { "$ref": "https://kleya.dev/schemas/canonical-types.schema.json#/$defs/Blake3Digest" } } },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["kind", "verified", "cert_id", "author"],
+          "properties": {
+            "kind": { "const": "commit-verified" },
+            "verified": { "type": "boolean" },
+            "cert_id": { "$ref": "https://kleya.dev/schemas/canonical-types.schema.json#/$defs/Blake3Digest" },
+            "author": { "$ref": "#/$defs/AuthorIdentity" }
+          }
+        },
+        { "type": "object", "additionalProperties": false, "required": ["kind", "env"], "properties": { "kind": { "const": "exec-env" }, "env": { "type": "object", "additionalProperties": { "type": "string" } } } },
+        { "type": "object", "additionalProperties": false, "required": ["kind", "code", "reason"], "properties": { "kind": { "const": "error" }, "code": { "enum": ["invalid", "fenced", "unauthorized", "not-found", "io"] }, "reason": { "type": "string", "minLength": 1 } } }
+      ]
+    },
+    "SpaceDomainKeys": {
+      "type": "object",
+      "description": "Disjoint 256-bit domain subkeys derived from the Space Master Key via blake3::derive_key.",
+      "additionalProperties": false,
+      "required": ["k_obj_root", "k_name", "k_local_root", "k_wire_psk"],
+      "properties": {
+        "k_obj_root": { "type": "array", "minItems": 32, "maxItems": 32, "items": { "type": "integer", "minimum": 0, "maximum": 255 } },
+        "k_name": { "type": "array", "minItems": 32, "maxItems": 32, "items": { "type": "integer", "minimum": 0, "maximum": 255 } },
+        "k_local_root": { "type": "array", "minItems": 32, "maxItems": 32, "items": { "type": "integer", "minimum": 0, "maximum": 255 } },
+        "k_wire_psk": { "type": "array", "minItems": 32, "maxItems": 32, "items": { "type": "integer", "minimum": 0, "maximum": 255 } }
+      }
+    },
+    "ScopedS3Credentials": {
+      "type": "object",
+      "description": "Optional scoped, expiring S3 credentials delivered inside AttachSubkeys.",
+      "additionalProperties": false,
+      "required": ["access_key_id", "secret_access_key"],
+      "properties": {
+        "access_key_id": { "type": "string", "minLength": 1 },
+        "secret_access_key": { "type": "string", "minLength": 1 },
+        "session_token": { "type": ["string", "null"], "minLength": 1 },
+        "expires_at": { "type": ["integer", "null"], "minimum": 0 }
+      }
+    },
+    "AttachSubkeys": {
+      "type": "object",
+      "description": "Derived domain subkey bundle sealed under ML-KEM-768 for AttachGrant and passed to one-shot kleya-spaced worker commands.",
+      "additionalProperties": false,
+      "required": ["domain_keys", "root_public_key"],
+      "properties": {
+        "domain_keys": { "$ref": "#/$defs/SpaceDomainKeys" },
+        "root_public_key": { "$ref": "#/$defs/HybridSigningPublicKey" },
+        "s3_credentials": {
+          "anyOf": [{ "type": "null" }, { "$ref": "#/$defs/ScopedS3Credentials" }]
+        }
+      }
+    },
+    "WorkerLockAuthority": {
+      "type": "object",
+      "description": "Short-lived writer authority used by kleya-spaced worker gc to hold refs/git_lock.sealed.",
+      "additionalProperties": false,
+      "required": ["member", "workspace", "mldsa65_seed_b64", "ed25519_seed_b64", "grant"],
+      "properties": {
+        "member": { "$ref": "https://kleya.dev/schemas/canonical-types.schema.json#/$defs/IrohEndpointId" },
+        "workspace": { "$ref": "#/$defs/WorkspaceName" },
+        "mldsa65_seed_b64": { "type": "string", "minLength": 44, "maxLength": 44 },
+        "ed25519_seed_b64": { "type": "string", "minLength": 44, "maxLength": 44 },
+        "grant": { "$ref": "#/$defs/SpaceGrant" }
+      }
+    },
+    "WorkerRequest": {
+      "description": "One-shot JSON request written to kleya-spaced worker stdin for unmounted init, gc, and verify-commit.",
+      "oneOf": [
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["kind", "config", "manifest", "subkeys"],
+          "properties": {
+            "kind": { "const": "init" },
+            "config": { "$ref": "#/$defs/SpaceConfig" },
+            "manifest": { "$ref": "#/$defs/SpaceManifest" },
+            "subkeys": { "$ref": "#/$defs/AttachSubkeys" }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["kind", "config", "subkeys", "dry_run"],
+          "properties": {
+            "kind": { "const": "gc" },
+            "config": { "$ref": "#/$defs/SpaceConfig" },
+            "subkeys": { "$ref": "#/$defs/AttachSubkeys" },
+            "dry_run": { "type": "boolean" },
+            "lock": {
+              "anyOf": [{ "type": "null" }, { "$ref": "#/$defs/WorkerLockAuthority" }]
+            }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["kind", "config", "subkeys", "repo_path", "rev"],
+          "properties": {
+            "kind": { "const": "verify-commit" },
+            "config": { "$ref": "#/$defs/SpaceConfig" },
+            "subkeys": { "$ref": "#/$defs/AttachSubkeys" },
+            "repo_path": { "type": "string", "minLength": 1 },
+            "rev": { "type": "string", "minLength": 1, "maxLength": 256 }
+          }
+        }
+      ]
+    },
+    "WorkerResponse": {
+      "description": "One-shot JSON response written to kleya-spaced worker stdout.",
+      "oneOf": [
+        { "type": "object", "additionalProperties": false, "required": ["kind"], "properties": { "kind": { "const": "ok" } } },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["kind", "dry_run", "unreferenced_snapshots", "unreferenced_packlets", "deleted"],
+          "properties": {
+            "kind": { "const": "gc-report" },
+            "dry_run": { "type": "boolean" },
+            "unreferenced_snapshots": {
+              "type": "array",
+              "items": { "$ref": "https://kleya.dev/schemas/canonical-types.schema.json#/$defs/Blake3Digest" }
+            },
+            "unreferenced_packlets": {
+              "type": "array",
+              "items": { "$ref": "https://kleya.dev/schemas/canonical-types.schema.json#/$defs/Blake3Digest" }
+            },
+            "deleted": { "type": "integer", "minimum": 0 }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["kind", "verified", "cert_id", "author"],
+          "properties": {
+            "kind": { "const": "commit-verified" },
+            "verified": { "type": "boolean" },
+            "cert_id": { "$ref": "https://kleya.dev/schemas/canonical-types.schema.json#/$defs/Blake3Digest" },
+            "author": { "$ref": "#/$defs/AuthorIdentity" }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["kind", "code", "reason"],
+          "properties": {
+            "kind": { "const": "error" },
+            "code": { "enum": ["invalid", "fenced", "unauthorized", "not-found", "io"] },
+            "reason": { "type": "string", "minLength": 1 }
+          }
+        }
+      ]
+    }
+  }
+}

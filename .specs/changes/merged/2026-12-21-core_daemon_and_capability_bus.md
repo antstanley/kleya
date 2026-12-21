@@ -1,6 +1,6 @@
 # Change: Extract minimal Core daemon (`kleyad`) owning `iroh` networking and the Unix-socket capability bus
 
-**Status:** Proposed · **Date:** 2026-12-21 · **Owner:** Ant Stanley · **Target:** Repo-wide
+**Status:** Merged · **Merged:** 2026-12-21 · **Date:** 2026-12-21 · **Owner:** Ant Stanley · **Target:** Repo-wide
 
 Extract networking, durable post-quantum host identity, peer authentication, ALPN stream routing, and capability binary supervision out of `kleya-cli` into a minimal, headless, cloud-SDK-free Core daemon binary (`kleyad`). A single `kleyad` process per host (on operator laptops and remote Nodes alike) owns one `iroh` 1.7 `Endpoint` and exposes an owner-only `0600` Unix-socket capability bus (`v1`) so pluggable capability binaries (`kleya-noded`, `kleya-spaced`, and future `kleya-<cap>d` daemons) share one NAT hole-punch, one host identity, and one update/probation pipeline while running in isolated failure and upgrade domains. Cloud-specific workload secret decryption (`--enrollment secret`) delegates to a one-shot stdio JSON-RPC helper (`enroll-provider/v1`, such as `kleya-enroll-aws`) so `kleyad` links zero cloud SDKs.
 
@@ -20,11 +20,11 @@ This change spec is the foundation of the four-part modular refactor alongside [
 
 | Canonical page | Nature of change |
 |---|---|
-| [`README.md`](../README.md) | Update workspace crate/binary summary and add a `Component packages` table linking to `core/`, `cli/`, `nodes/`, and `spaces/` |
-| [`00-overview.md`](../00-overview.md) | Update `Goals`, `Non-goals`, `System shape`, `Scope summary`, and `Assumptions and open questions` for the modular zero-SDK Core + pluggable capability/provider architecture and removal of legacy SSH |
-| [`architecture-principles.md`](../architecture-principles.md) | Update `Architecture Principles`, `Workspace layout`, `Dependency graph`, `Hexagonal layering`, `Runtime model`, `Module-level conventions in kleya-core`, `Module-level conventions in kleya-aws`, `Module-level conventions in kleya-cli`, and `Assumptions and open questions` |
-| [`development-guidelines.md`](../development-guidelines.md) | Update opening crate-scope sentence in `Development guidelines` from four crates to all workspace crates |
-| [`canonical-types.schema.json`](../canonical-types.schema.json) | Add shared `Blake3Digest`, `IrohEndpointId`, `CapabilityName`, `PluginName`, `AlpnName`, and `IpcVersion` definitions under `$defs` |
+| [`README.md`](../../README.md) | Update workspace crate/binary summary and add a `Component packages` table linking to `core/`, `cli/`, `nodes/`, and `spaces/` |
+| [`00-overview.md`](../../00-overview.md) | Update `Goals`, `Non-goals`, `System shape`, `Scope summary`, and `Assumptions and open questions` for the modular zero-SDK Core + pluggable capability/provider architecture and removal of legacy SSH |
+| [`architecture-principles.md`](../../architecture-principles.md) | Update `Architecture Principles`, `Workspace layout`, `Dependency graph`, `Hexagonal layering`, `Runtime model`, `Module-level conventions in kleya-core`, `Module-level conventions in kleya-aws`, `Module-level conventions in kleya-cli`, and `Assumptions and open questions` |
+| [`development-guidelines.md`](../../development-guidelines.md) | Update opening crate-scope sentence in `Development guidelines` from four crates to all workspace crates |
+| [`canonical-types.schema.json`](../../canonical-types.schema.json) | Add shared `Blake3Digest`, `IrohEndpointId`, `CapabilityName`, `PluginName`, `AlpnName`, and `IpcVersion` definitions under `$defs` |
 | Adds `.specs/core/README.md` | Package spec index with `Read first` pointer to global `.specs/` guidelines |
 | Adds `.specs/core/specs/00-overview.md` | Problem, goals, non-goals, zero-cloud-SDK crate shape, and scope summary for `kleyad` |
 | Adds `.specs/core/specs/01-identity-and-enrollment.md` | Durable `Ed25519` + `ML-DSA-65` host identity, composite `BLAKE3` fingerprint, `ML-KEM-768` + `BLAKE3-XOF` `kleya/core/1` enrollment, and `enroll-provider/v1` one-shot workload helper protocol |
@@ -516,7 +516,7 @@ Create `.specs/core/specs/canonical-types.schema.json` containing the Draft 2020
 
 ## Type changes
 
-1. Fold shared primitives into root [`canonical-types.schema.json`](../canonical-types.schema.json):
+1. Fold shared primitives into root [`canonical-types.schema.json`](../../canonical-types.schema.json):
 
 ```json
 {

@@ -1,14 +1,14 @@
 # Architecture Principles
 
-**Status:** Draft · **Date:** 2026-12-20 · **Owner:** Ant Stanley · **Scope:** Repo-wide
+**Status:** Draft · **Date:** 2026-12-21 · **Owner:** Ant Stanley · **Scope:** Repo-wide
 
-`kleya` is a four-crate Rust workspace shaped as a hexagonal (ports / adapters) application: domain logic and traits live in `kleya-core`; AWS-specific I/O lives in `kleya-aws`; the CLI binary that wires them together lives in `kleya-cli`; embedded assets live in `kleya-bootstrap-assets`. The rule is one-way dependency flow inward toward `kleya-core`; no provider SDK ever crosses the port boundary.
+`kleya` is a multi-crate hexagonal Rust workspace shipping modular core, CLI, capability, and provider binaries (`kleya`, `kleyad`, `kleya-noded`, `kleya-spaced`, `kleya-node-aws`, and `kleya-enroll-aws`). Shared primitives live in `kleya-core`; the versioned local Unix-socket bus contract lives in `kleya-ipc`; transport and post-quantum peer authentication live in `kleya-net` (`kleyad`); lightweight operator AWS SSO/STS auth lives in `kleya-auth-aws` (`kleya`); Nodes domain and `node-provider/v1` types live in `node-core`; Spaces domain types live in `space-core`; and cloud compute provisioning and workload secret decryption live in out-of-process stdio JSON-RPC plugins (`kleya-node-aws`, `kleya-enroll-aws`) with one-way inward dependencies.
 
 ---
 
 ## Workspace layout
 
-```
+```text
 kleya/
 ├── Cargo.toml                       # workspace manifest + dependency catalog
 ├── rust-toolchain.toml              # pinned 1.100.1
@@ -16,54 +16,55 @@ kleya/
 ├── deny.toml                        # cargo-deny config (licenses + advisories)
 ├── lefthook.yml                     # pre-push hook
 ├── crates/
-│   ├── kleya-core/                  # domain + ports; no provider SDKs
+│   ├── kleya-core/                  # shared domain primitives, config, errors, limits, bootstrap render
 │   │   ├── src/error.rs
 │   │   ├── src/limits.rs
-│   │   ├── src/config.rs
-│   │   ├── src/credentials.rs       # SSH preset policy
+│   │   ├── src/config.rs            # provider-neutral Config + CapabilitiesCfg
 │   │   ├── src/sources.rs           # SessionSource / SessionSources bindings
-│   │   ├── src/forward.rs           # typed forwards and sync paths
-│   │   ├── src/remote.rs            # RemoteMachine, RemoteJob, EnrollmentProvider, wire bounds
+│   │   ├── src/remote.rs            # RemoteMachine, RemoteJob, TerminalAdapter, wire bounds
 │   │   ├── src/parsed_config.rs     # validated config view
 │   │   ├── src/json_envelope.rs     # versioned list output
-│   │   ├── src/model/               # InstanceId, KeyName, Region, TemplateSpec, …
-│   │   ├── src/ports/               # CloudCompute, KeyStore, Clock, IdGen
-│   │   ├── src/commands/            # LaunchService, ConnectService, ServiceLaunch, …
-│   │   ├── src/bootstrap/           # pure render + encode for SSH and service user-data
-│   │   ├── src/test_support/        # InMemoryCompute, InMemoryKeyStore (feature-gated)
+│   │   ├── src/model/               # primitives (Blake3Digest, IrohEndpointId, CapabilityName, …), instance, region, tag
+│   │   ├── src/bootstrap/           # pure render + encode for AL2023 Node user-data
 │   │   └── src/util.rs              # wait_or_cancel — shared async helper
-│   ├── kleya-aws/                   # CloudCompute + EnrollmentProvider impls on AWS SDKs
-│   │   ├── src/client.rs            # shared SDK loader and EC2 test wrapper
-│   │   ├── src/ec2.rs               # CloudCompute impl (+ src/ec2/service.rs)
-│   │   ├── src/enrollment.rs        # KMS, IAM, STS and IMDSv2 enrollment delivery
-│   │   ├── src/session.rs           # AWS SSO and STS session verification helpers
-│   │   ├── src/mapping.rs           # SDK ↔ core type mapping
-│   │   ├── src/error.rs             # AwsError → kleya_core::Error
-│   │   └── tests/floci/             # Floci-backed integration tests
-│   ├── kleya-cli/                   # the `kleya` binary
-│   │   ├── build.rs                 # embeds KLEYA_REVISION and KLEYA_TARGET
-│   │   ├── src/main.rs              # ~50 lines: parse → daemon fd scrub → runtime → dispatch
-│   │   ├── src/clap_args.rs         # clap derive types only
-│   │   ├── src/config_loader.rs     # multi-format loader
-│   │   ├── src/dispatch.rs          # match Cmd { ... } orchestration
-│   │   ├── src/attachment.rs        # preview, sync and exec
-│   │   ├── src/remote/              # iroh service, local daemon, pairing, execution, copy
-│   │   ├── src/update/              # self-update and release verification
-│   │   ├── src/session.rs           # session provider and remote helper protocol
-│   │   ├── src/ssh_probe.rs         # probe_ssh_ready + wait_cloud_init
-│   │   ├── src/key_store_fs.rs      # filesystem KeyStore impl
-│   │   ├── src/exit_code.rs         # Error → i32
-│   │   └── src/logging.rs           # tracing-subscriber setup
-│   └── kleya-bootstrap-assets/      # embeds bootstrap templates and helpers
-│       ├── src/lib.rs
-│       └── assets/
-│           ├── setup_devbox.sh.j2
-│           ├── ghostty.terminfo
-│           ├── session.py
-│           ├── service.sh
-│           └── install_service.sh
-├── .specs/                          # contracts, schema and guidelines
-│   └── changes/                     # proposed changes
+│   ├── kleya-bootstrap-assets/      # embeds AL2023 bootstrap templates and helpers
+│   │   ├── src/lib.rs
+│   │   └── assets/
+│   ├── kleya-ipc/                   # versioned AF_UNIX capability bus protocol (v1), safe-Rust stream bridge
+│   ├── kleya-net/                   # sole crate depending on iroh 1.7; ML-KEM-768 / ML-DSA-65 enrollment + ALPN router
+│   ├── kleya-daemon/                # `kleyad` binary: headless Core daemon (zero cloud SDKs)
+│   ├── kleya-auth-aws/              # lightweight AWS SSO + STS GetCallerIdentity verifier for `kleya`
+│   ├── kleya-enroll-aws/            # `kleya-enroll-aws` binary: enroll-provider/v1 IMDSv2 + KMS Decrypt helper
+│   ├── node-core/                   # Nodes protocol frames, readiness probes, and node-provider/v1 RPC schema
+│   ├── node-daemon/                 # `kleya-noded` binary: remote Node machine/job/PTY/copy capability daemon
+│   ├── kleya-node-aws/              # `kleya-node-aws` binary: node-provider/v1 EC2/SSM/IAM/KMS plugin + Floci tests
+│   ├── space-core/                  # Spaces domain model, hybrid PQ crypto, FastCDC, .spack, leases, VCS helpers
+│   ├── space-s3/                    # Spaces S3-compatible ObjectStore adapter (If-Match/If-None-Match/Range)
+│   ├── space-nfs/                   # Spaces pure-Rust loopback MOUNTv3/NFSv3 server + encrypted redb cache
+│   ├── space-daemon/                # `kleya-spaced` binary: Spaces capability daemon + local control IPC
+│   └── kleya-cli/                   # `kleya` binary: thin operator CLI over kleya-ipc + Tier 2 stdio plugins
+│       ├── build.rs                 # embeds KLEYA_REVISION and KLEYA_TARGET
+│       ├── src/main.rs              # parse → runtime → SIGINT → dispatch → exit code
+│       ├── src/clap_args.rs         # clap derive types only
+│       ├── src/config_loader.rs     # multi-format config loader
+│       ├── src/dispatch.rs          # top-level command orchestration
+│       ├── src/bus.rs               # kleya-ipc v1 client (zero iroh)
+│       ├── src/bindings.rs          # paired host binding store helpers
+│       ├── src/plugin.rs            # trusted bin_dir discovery + stdio JSON-RPC clients
+│       ├── src/node.rs              # node / launch / list / connect / terminate flows
+│       ├── src/space.rs             # space init / attach / mount / unmount / status / ws / scratch / artifact / creds / verify-commit / sign-commit / exec / gc / daemon flows
+│       ├── src/cap.rs               # cap enable / disable / list / status / update flows
+│       ├── src/session.rs           # session consent, kleya-auth-aws + kleya-auth-<name> plugins
+│       ├── src/envelope.rs          # versioned CLI JSON envelopes
+│       ├── src/update/              # multi-binary release verification (`blake3.sum`) + atomic swap
+│       ├── src/exit_code.rs         # Error → i32
+│       └── src/logging.rs           # tracing-subscriber setup
+├── .specs/                          # repo-wide contracts, schema, guidelines, and per-component specs
+│   ├── core/                        # kleyad contracts & schema
+│   ├── cli/                         # kleya CLI contracts & schema
+│   ├── nodes/                       # kleya-noded & node-provider/v1 contracts & schema
+│   ├── spaces/                      # kleya-spaced contracts & schema
+│   └── changes/                     # active proposals and merged/ archive
 ├── docs/
 │   ├── e2e-aws.md                   # manual live checks
 │   └── superpowers/plans/           # implementation history
@@ -84,86 +85,73 @@ kleya/
 └── CONTRIBUTING.md
 ```
 
-The kleya-cli package builds the `kleya` executable. The dist configuration selects three target triples (`x86_64-unknown-linux-gnu`, `aarch64-unknown-linux-gnu`, `aarch64-apple-darwin`) and a shell installer.
+The workspace builds six executables (`kleya`, `kleyad`, `kleya-noded`, `kleya-spaced`, `kleya-node-aws`, `kleya-enroll-aws`). `cargo-dist` packages each across `{x86_64,aarch64}-unknown-linux-gnu` and `aarch64-apple-darwin` under one `blake3.sum` digest manifest. Remote Linux Nodes install `kleyad` plus only the enabled capability binaries (`kleya-noded`, optional `kleya-spaced`) and optional `kleya-enroll-aws` (on AWS EC2 `--enrollment secret` Nodes only); operator workstations install `kleya`, `kleyad`, any locally enabled capabilities (`kleya-spaced`), and any desired compute provider plugins (`kleya-node-aws`) without installing `kleya-noded` or `kleya-enroll-aws`.
 
 ---
 
 ## Dependency graph
 
 ```text
-kleya-cli  -> kleya-aws, kleya-core
-kleya-aws  -> kleya-core
-kleya-core -> kleya-bootstrap-assets
+kleya-core                   -> kleya-bootstrap-assets
+kleya-ipc                    -> kleya-core
+kleya-net                    -> kleya-core, kleya-ipc
+kleya-daemon (kleyad)        -> kleya-net, kleya-ipc, kleya-core
+kleya-auth-aws               -> kleya-core                                   (aws-config SSO + aws-sdk-sts only)
+kleya-enroll-aws             -> kleya-core                                   (IMDSv2 + aws-sdk-kms Decrypt only)
+node-core                    -> kleya-core
+node-daemon (kleya-noded)    -> node-core, kleya-ipc, kleya-core
+kleya-node-aws               -> node-core, kleya-core, kleya-bootstrap-assets (EC2/SSM/IAM/KMS/STS)
+space-core                   -> kleya-core
+space-nfs                    -> space-core
+space-s3                     -> space-core
+space-daemon (kleya-spaced)  -> space-core, space-nfs, space-s3, kleya-ipc, kleya-core
+kleya-cli (kleya)            -> kleya-core, kleya-ipc, kleya-auth-aws, node-core, space-core
 ```
 
-Both CLI and adapter construct AWS clients. The following rules cover workspace dependencies.
+Workspace dependency rules (dev-dependencies for in-process integration harnesses excluded):
 
-1. The only workspace dependency of `kleya-core` is `kleya-bootstrap-assets`.
-2. `kleya-aws` depends on `kleya-core` only. It must never reference `kleya-cli`. The `client::build_ec2_client(region, endpoint_url)` signature is shaped to support the Floci emulator override without `kleya-core` knowing.
-3. `kleya-cli` is the only crate allowed to build adapter instances and inject them into core services. Tests live throughout but the wiring is here.
-4. `kleya-bootstrap-assets` has zero workspace dependencies — it's a thin `include_str!` crate.
-
-A clippy lint or build assertion catching `aws_sdk_*` references in `kleya-core` is out of scope; the rule is enforced by review.
+1. `kleya-core` depends only on `kleya-bootstrap-assets` (a thin `include_str!` crate with zero workspace dependencies) and imports no cloud SDK, `iroh`, or OS mount crate.
+2. `kleyad` (`kleya-daemon`) and `kleya-net` import zero cloud SDKs; `kleya-net` is the sole workspace crate depending on `iroh`.
+3. `kleya-cli` links only `kleya-auth-aws` (SSO + STS session auth) and zero compute provisioning SDKs (`aws-sdk-ec2`, `aws-sdk-ssm`, `aws-sdk-iam`, `aws-sdk-kms`), zero `iroh`, zero `space-nfs`, zero `redb`, and zero `aws-sdk-s3`.
+4. `kleya-node-aws` isolates AWS EC2/SSM/IAM/KMS provisioning and AL2023 bootstrap rendering as an out-of-process `node-provider/v1` plugin; `kleya-enroll-aws` isolates remote EC2 IMDSv2 + KMS decryption as a tiny `enroll-provider/v1` helper.
+5. `node-core` and `space-core` depend only on `kleya-core` and import zero network, cloud, or OS-mount crates; Spaces never depends on `node-core` or any compute provider plugin.
 
 ---
 
 ## Hexagonal layering
 
-```
-                 ┌──────────────────────────────────────────────┐
-                 │                  Drivers                     │
-                 │  clap_args ─▶ dispatch ─▶ ConnectService …   │
-                 │              (in kleya-cli)                  │
-                 └──────────────────────┬───────────────────────┘
-                                        │ injects adapters via Arc<dyn …>
-                                        ▼
-                 ┌──────────────────────────────────────────────┐
-                 │                  Domain                      │
-                 │  commands/ ─ model/ ─ bootstrap/ ─ config/   │
-                 │  ports/ define trait CloudCompute, KeyStore  │
-                 │              (in kleya-core)                 │
-                 └──────────────────────┬───────────────────────┘
-                                        │ impl CloudCompute for AwsEc2
-                                        ▼
-                 ┌──────────────────────────────────────────────┐
-                 │                Adapters                      │
-                 │  AwsEc2 ─ aws-sdk-ec2 + aws-sdk-ssm          │
-                 │  enrollment / session ─ kms, iam, sts, imds  │
-                 │  FsKeyStore ─ std::fs + ssh-key + md-5       │
-                 │       (in kleya-aws, kleya-cli)              │
-                 └──────────────────────────────────────────────┘
+```text
+  ┌─────────────────────────────────────────────────────────────────────────┐
+  │                       Operator Workstation                              │
+  │  kleya (kleya-cli) ── stdio JSON-RPC ──▶ kleya-node-<p> / kleya-auth-<p>│
+  │         │ AF_UNIX (kleya-ipc v1)                                        │
+  │         ▼                                                               │
+  │  kleyad (kleya-daemon + kleya-net) ◀── AF_UNIX ──▶ kleya-spaced (opt.)  │
+  └───────────────────────────┬─────────────────────────────────────────────┘
+                              │ QUIC / iroh 1.7 (kleya/core/1, node/1, space/1)
+                              ▼
+  ┌─────────────────────────────────────────────────────────────────────────┐
+  │                       Remote Compute Node                               │
+  │  kleyad (kleya-daemon + kleya-net) ── one-shot ──▶ kleya-enroll-<p>     │
+  │         │ AF_UNIX (kleya-ipc v1)                                        │
+  │         ├──▶ kleya-noded (node-daemon + node-core)                      │
+  │         └──▶ kleya-spaced (space-daemon + space-core/s3/nfs, opt.)      │
+  └─────────────────────────────────────────────────────────────────────────┘
 ```
 
-- **Drivers** (top): the CLI parses input, builds adapter instances, and hands them to domain services. Dispatch also selects the AWS profile. The CLI owns confirmation, provider calls for session grants, file transfer and process replacement.
-- **Domain** orchestrates port calls. It uses Tokio timers and reads the optional bootstrap file. AWS SDK calls and process replacement stay outside core.
-- **Adapters** (bottom): own provider and key-store I/O. `AwsEc2`, `enrollment` and `session` cover EC2, SSM, KMS, IAM, STS and IMDSv2 calls; `FsKeyStore` covers the local SSH key directory. SDK errors translate to `kleya_core::Error::Adapter`. The key store returns core errors directly.
+Each binary crate (`kleya-cli`, `kleya-daemon`, `node-daemon`, `space-daemon`, `kleya-node-aws`, `kleya-enroll-aws`) wires only the adapters required by its role, communicating across Tier 1 capability boundaries via `kleya-ipc` (`AF_UNIX`) and across Tier 2 provider/auth/enrollment plugin boundaries via versioned stdio JSON-RPC:
 
-The split is testable: command-level integration tests in `kleya-core/tests/` exercise the domain against `InMemoryCompute` + `InMemoryKeyStore` with no AWS dependency.
+- **Shared and capability domain crates** (`kleya-core`, `node-core`, `space-core`) stay pure, deterministic, and SDK-free so unit and state-machine tests run with in-memory fakes.
+- **Adapter crates** (`kleya-net`, `kleya-auth-aws`, `space-s3`, `space-nfs`) isolate networking, session auth, S3 HTTP, and ONC-RPC/NFSv3 I/O behind typed ports.
+- **Executable crates** (`kleya-cli`, `kleya-daemon`, `node-daemon`, `space-daemon`, `kleya-node-aws`, `kleya-enroll-aws`) compose only the adapters needed for their trust boundary.
 
 ---
 
 ## Runtime model
 
-- **Async runtime.** `main.rs` parses argv first, closes inherited descriptors above stderr when entering `daemon serve`, and constructs a single-threaded Tokio runtime explicitly via `tokio::runtime::Builder::new_current_thread().enable_all().build()`. Readiness, bootstrap and rsync use Tokio. File reads for configuration and keys, prompts and session setup subprocesses can block the executor.
-- **Cancellation.** Main shares a token with instance and TCP polling through wait_or_cancel. Bootstrap SSH uses a separate select against the same token and an overall timeout.
-- Instance polling bounds elapsed time and attempts. The SSH probe checks elapsed time before each attempt. Template and instance listing consume SDK paginators.
-- **Process replacement on `connect`.** Only SSH attachment replaces Kleya with ssh. The CLI's `Cmd::Connect` arm and the `--connect` post-launch path on SSH targets use `std::os::unix::process::CommandExt::exec()` to replace kleya with ssh; Ctrl-C from then on goes to ssh, not kleya, and ssh's exit code becomes kleya's exit code. For service attachment Kleya owns the transport and terminal until exit. During service operation, blocking process and filesystem work stays off the current-thread I/O loop.
-
-The Linux executable enters `kleya service` without loading operator configuration or provisioning clients. Only the selected enrollment adapter may initialize a workload client for protected delivery. A systemd unit starts it after cloud-final and network readiness, enables it across boots and restarts it on failure. Core owns validation and operation ordering. The CLI owns iroh, process supervision and terminal handling. Run as the development user with no added privileges. Jobs share that user's files, permissions, network access and trust boundary, including any existing sudo or instance-role access. There is no OCI runtime or sandbox.
-
-The CLI starts a per-user daemon on demand to own the durable iroh endpoint. Only one invocation may use the controller at a time. A second invocation reports busy. With `KLEYA_NO_DAEMON=1`, a single invocation can own the endpoint when the daemon is stopped. When the state directory is too long for the platform's Unix socket address, warn once on stderr and use that same direct mode. The remote service waits and retries while the controller is offline.
-
-The daemon accepts same-user clients over private Unix sockets, without inheriting operator credentials. At startup it closes every inherited descriptor above standard error before opening its own. The CLI verifies provider context and retains responsibility for enrollment and foreground I/O. Reuse requires the current paired record with `service_pqc` and `pairing_key` and matching endpoint IDs, scope, instance and launch nonce. Before reuse the daemon repeats `Park` and requires `Parked` within three seconds, closing a silent session and waiting for a new dial.
-
-For an invocation that has work, the daemon does not hold the invocation back for `Parked`: the invocation's readiness check and first start follow the probe at once, and a session that stays silent answers them with a local `Stale` frame. The invocation then offers the same operation ID once more on the session the service dials next, and only if that session names the same service run. Otherwise it reports the outcome as unknown, unless it had no operation to start or the operation is a file fetch, which changes nothing on the box (see [12-remote-service.md](12-remote-service.md#file-copy)). A session that is alive but answers later than three seconds is closed in the same way. Its service may already hold the start, so a service begins an operation, and from then on refuses its ID, only when the first stream that the controller sends for it arrives: the machine document, the job document, or a program's input stream. The controller sends that stream only after it has read the readiness reply on the same session. A service therefore opens a program's output streams, waits for its input stream and only then starts the program, under a PTY as well. A start left on a session the daemon gave up has begun nothing and is accepted on the next session. A terminal adapter request carries no stream and begins when it is read, so after a silent session the service refuses its repeat and the invocation reports the outcome as unknown. For an invocation without work, the daemon waits for `Parked` before it hands the session over.
-
-While no invocation wants them, the daemon holds incoming dials unanswered, at most 256 and none past the service's six-second dial bound, and drops the rest without a reply. Nothing about a held dial is authenticated, so the daemon knows each only by its source: the endpoint ID a relay vouches for, a directly connected IPv4 address, or a directly connected IPv6 /48. A direct dial counts only once its sender has returned a QUIC Retry token, which shows that it receives at that address. When more than 256 dials are held, the source holding the most loses its oldest, so services that share one address keep 256 held dials between them divided by the number of sources dialing.
-
-An invocation without a reusable session greets up to 64 held dials at once, each bounded by the ten-second hello timeout, and takes the first that matches its record. For a paired record, greet a relayed dial from the recorded service before any other, in place of another greeting if all are busy, and never greet a relayed dial from another endpoint ID. Otherwise greet a source with fewer than 16 greetings before one with more, then a source none of whose greetings in this invocation has run two seconds before one that has stalled so, then the source whose greetings have held places for the least time. Within one source greet the oldest dial that has not yet seen 64 newer ones arrive from it, then the newest of the rest. When every greeting is busy and a dial waits whose source has fewer than 16 greetings, cancel a greeting of a source that has more than 16, or of a source that has stalled if the waiting dial's source has not. Failing that, cancel a greeting that has had two seconds if it is from the waiting dial's own source, or from a source with more greetings that has held places for at least as long. A source that stalls thus cannot end the slow greeting of one that does not. Of the greetings that may be cancelled, take the one whose source has held places longest, then the oldest.
-
-Begin at most 256 greetings at once in one invocation and one every 16 ms after that. When that pace allows only one more greeting to begin, take the sources in that order for as long as each has a place for its dial, and give the greeting to the one among them that began a greeting longest ago. Sources whose greetings end at once thus delay a dial that has a place by 16 ms each and cannot take every turn. While the first source in that order waits for a place, greet no other dial and end no greeting, so that the greeting it waits for is still there when it may be cancelled. However fast other sources dial, they delay a dial's greeting by at most two seconds, and not at all once each has stalled or while three or fewer of them hold the greetings, unless about 32 or more sources a second that have not yet stalled each send a dial that does. Within its own source a dial waits at most two seconds unless 64 newer dials arrive from that source first. Not defended: a peer that shares the service's address or relay identity, one on the network path, a relay that misreports identities, and, for an unpaired record or a direct dial, a peer with enough distinct addresses or relay identities to supply those sources. After completed work the daemon requests `Park` and caches only sessions acknowledging `Parked`. Reset readiness and the per-invocation operation limit while retaining replay protection. Drop interrupted sessions without retrying work.
-
-Keep at most 16 idle sessions and exit after 15 minutes of inactivity. `kleya daemon status` reports stopped, running with a connection count, busy, or disabled by an overlong socket path. `kleya daemon stop` closes idle sessions and refuses during an active invocation. A process that closes its endpoint waits at most three seconds for the transport to drain closed connections.
+- **Async runtime.** `kleya` and each daemon construct a bounded Tokio runtime (`kleya` uses `current_thread` for CLI orchestration; daemons close inherited descriptors above standard error before opening sockets). Blocking filesystem or subprocess work stays off hot I/O loops.
+- **Cancellation.** `kleya` shares a cancellation token via `wait_or_cancel` so SIGINT cancels active `node-provider/v1` child RPCs (sending `Cancel` before closing stdin), `kleyad.sock` bus requests, `kleya-spaced` IPC calls, Node operations, and Space `exec` invocations cleanly.
+- **Core daemon (`kleyad`) and capability bus.** One headless, cloud-SDK-free `kleyad` daemon owns the per-host `iroh` 1.7 `Endpoint` on both operator workstations (auto-started on demand by `kleya`) and remote Nodes (run as `kleyad.service` under systemd). `kleyad` closes inherited descriptors above standard error before building its Tokio runtime, retains no ambient operator credentials, defends held dials with source-fairness and QUIC Retry validation, routes per-ALPN QUIC connections to registered capability daemons (`kleya-noded`, `kleya-spaced`) over owner-only `0600` Unix sockets, invokes an optional one-shot `enroll-provider/v1` helper on first boot when `--enrollment secret` is active, and drains closed endpoints within three seconds. Short-lived Tier 2 plugins (`kleya-node-<provider>`, `kleya-auth-<name>`) run as child processes of `kleya` over stdin/stdout JSON-RPC with bounded timeouts and clean cancellation on SIGINT. See [`core/specs/02-transport-and-alpn-router.md`](core/specs/02-transport-and-alpn-router.md) and [`core/specs/03-capability-bus-ipc.md`](core/specs/03-capability-bus-ipc.md).
 
 ---
 
@@ -172,37 +160,27 @@ Keep at most 16 idle sessions and exit after 15 minutes of inactivity. `kleya da
 | Module | Role |
 |---|---|
 | `error` | One `Error` enum; `Result<T, E = Error>` alias; `adapter(provider, source)` constructor |
-| `limits` | Shared bounds, SDK timing constants and compile-time assertions. Session-specific limits reside in the CLI. |
-| `config` | `serde(deny_unknown_fields)` structs + `Config::validate()` |
-| `credentials` and `forward` | Preset selection, SSH option validation, endpoint normalization and transfer paths |
-| `sources` | `Provider`, `SessionSource`, `SessionSources` and duplicate-free source map validation |
-| `remote` | `RemoteMachine`, `RemoteJob`, `TerminalAdapter`, `Enrollment`, `Delivery`, `EnrollmentProvider` and wire frame/document bounds |
-| `parsed_config` | Validated config, provider parsing and path expansion |
-| `json_envelope` | Versioned list result |
-| `model/` | Newtypes with constructor validation; `Lazy<Regex>` for static patterns |
-| `ports/` | Port traits and concrete SystemClock and AdjAnimalIdGen implementations |
-| `commands/` | One module per cloud command family, orchestrating calls through the ports |
-| `bootstrap/` | Pure `render` + `encode_user_data*`; no I/O |
-| `test_support/` | Feature-gated `InMemoryCompute`, `InMemoryKeyStore`, `FakeClock`, `FakeIdGen` |
+| `limits` | Shared bounds, wire/IPC/timing constants, and compile-time assertions |
+| `config` | `serde(deny_unknown_fields)` provider-neutral `Config` and `CapabilitiesCfg` + `Config::validate()` |
+| `sources` | `Provider`, `SessionSource`, `SessionSources`, and duplicate-free source map validation |
+| `remote` | `RemoteMachine`, `RemoteJob`, `TerminalAdapter`, and shared wire frame/document bounds |
+| `parsed_config` | Validated config view and path expansion |
+| `json_envelope` | Versioned `--json` output wrappers (`JsonList`, `JsonData`) |
+| `model/` | Validated primitives (`Blake3Digest`, `IrohEndpointId`, `CapabilityName`, `PluginName`, `AlpnName`, `IpcVersion`) plus shared instance, market, region, and tag types |
+| `bootstrap/` | Pure `render` + `encode_user_data*` for Node bootstrap scripts; no I/O |
 | `util` | Shared async helpers (`wait_or_cancel`); nothing provider-specific |
 
-Core imports no provider SDK. LaunchService reads the optional override with `tokio::fs::read`. The pure renderer receives text and performs no file access.
+`kleya-core` imports no provider SDK, `iroh`, or OS mount library.
 
 ---
 
-## Module-level conventions in `kleya-aws`
+## Split AWS crates (`kleya-auth-aws`, `kleya-node-aws`, `kleya-enroll-aws`)
 
-| Module | Role |
-|---|---|
-| `client` | `load_config(region, endpoint_url, profile)` supplies one configuration for EC2 and SSM. `build_ec2_client` wraps it for Floci |
-| `ec2` (`ec2/service`) | `AwsEc2` struct + `CloudCompute` impl + `build_request_launch_template_data` + closed-ingress service security group and `ServiceLaunch` provisioning |
-| `enrollment` | KMS envelope sealing/decryption, IAM instance-profile and KMS preflight, STS 12-digit account check and IMDSv2 workload identity |
-| `session` | AWS SSO token and STS caller-identity verification helpers |
-| `mapping` | `map_instance(&aws_sdk_ec2::types::Instance) -> Option<Instance>` |
-| `error` | `AwsError` enum + `From<AwsError> for kleya_core::Error` |
-| `tests/floci/` | Floci-backed integration tests gated by the presence of `KLEYA_TEST_FLOCI` |
+`kleya-aws` is retired and split by responsibility into three focused crates:
 
-Dispatch constructs AwsEc2 from EC2 and SSM clients and the selected region.
+- **`kleya-auth-aws`** (`session.rs` — AWS SSO profile reader + STS `GetCallerIdentity` verification for `kleya` CLI session grants; zero EC2/SSM/IAM/KMS).
+- **`kleya-node-aws`** (standalone `node-provider/v1` binary owning `ec2.rs`, `ec2/service.rs`, `mapping.rs`, `client.rs`, AL2023 bootstrap rendering, controller KMS preflight/seal, and Floci tests; installed on operator workstations only).
+- **`kleya-enroll-aws`** (standalone `enroll-provider/v1` binary owning `WorkloadIdentity` IMDSv2 + KMS `Decrypt`; installed on AWS EC2 `--enrollment secret` Nodes only).
 
 ---
 
@@ -211,27 +189,28 @@ Dispatch constructs AwsEc2 from EC2 and SSM clients and the selected region.
 | Module | Role |
 |---|---|
 | `build.rs` | Embeds `KLEYA_REVISION` (commit or dirty digest) and `KLEYA_TARGET` at compile time |
-| `main.rs` | Argv parse, `daemon serve` inherited-fd scrub, single-thread Tokio runtime builder, tracing init, SIGINT handler, dispatch entry, exit-code translation (~50 lines) |
+| `main.rs` | Argv parse, Tokio runtime builder, tracing init, SIGINT handler, dispatch entry, exit-code translation |
 | `clap_args.rs` | `clap::Parser` / `clap::Subcommand` derive types only — no logic |
 | `config_loader.rs` | Multi-format config load + path resolution |
-| `dispatch.rs` | `run(cli, cancel)` → `match cli.command { ... }`; builds services and adapters |
-| [attachment.rs](../crates/kleya-cli/src/attachment.rs) | Merge session and forwarding options, preview, prepare grants, sync, check and exec |
-| [remote/](../crates/kleya-cli/src/remote/mod.rs) | Remote iroh service, local connection daemon, post-quantum pairing, machine/job execution, copy and service update |
-| [update/](../crates/kleya-cli/src/update/mod.rs) | CLI self-update, release verification (`blake3.sum`, TLS 1.3 `X25519MLKEM768`) and atomic binary replacement |
-| [session.rs](../crates/kleya-cli/src/session.rs) | Destination consent, provider calls, remote setup and cleanup |
-| `ssh_probe.rs` | TCP-22 probe and `cloud-init status --wait` runner |
-| `key_store_fs.rs` | `FsKeyStore: KeyStore` impl |
+| `dispatch.rs` | `run(cli, cancel)` top-level command dispatch |
+| [bus.rs](../crates/kleya-cli/src/bus.rs) | `kleya-ipc` `v1` client connecting to `kleyad.sock`, `kleyad-streams.sock`, and `caps/<cap>/<instance>.sock` (zero `iroh` linked in `kleya-cli`) |
+| [bindings.rs](../crates/kleya-cli/src/bindings.rs) | Local paired `HostBinding` inspection and resolution |
+| [plugin.rs](../crates/kleya-cli/src/plugin.rs) | Trusted `bin_dir` discovery and stdio JSON-RPC clients for `kleya-node-<provider>` (`node-provider/v1`) and `kleya-auth-<name>` (`describe`/`issue`) |
+| [node.rs](../crates/kleya-cli/src/node.rs), [space.rs](../crates/kleya-cli/src/space.rs), [cap.rs](../crates/kleya-cli/src/cap.rs) | CLI subcommand orchestration over `kleyad`, compute provider plugins, and local/remote capability sockets |
+| [session.rs](../crates/kleya-cli/src/session.rs) | Destination consent, `kleya-auth-aws` + `kleya-auth-<name>` providers, and in-memory session grant issuance |
+| [envelope.rs](../crates/kleya-cli/src/envelope.rs) | Versioned CLI `--json` response envelopes |
+| [update/](../crates/kleya-cli/src/update/mod.rs) | Multi-binary update, release verification (`blake3.sum`, TLS 1.3 `X25519MLKEM768`), and atomic binary replacement |
 | `exit_code.rs` | `code_for(&Error) -> i32` |
 | `logging.rs` | `tracing-subscriber` init (text vs. JSON layer) |
-| `tests/` | `cli_smoke.rs`, `config_roundtrip.rs`, `key_store_fs.rs`, `help.rs`, `streams.rs`, `build_revision.rs`, `daemon_descriptors.rs`, `service_controller.rs`, `service_recovery.rs`, `wire_bench.rs` |
+| `tests/` | `cli_smoke.rs`, `config_roundtrip.rs`, `help.rs`, `build_revision.rs`, `unified_cli.rs` |
 
-`main.rs` stays tiny on purpose — everything that has a unit test lives in `dispatch.rs` or below, so `main` is the glue you can read at a glance.
+`main.rs` stays tiny on purpose — everything testable lives in `dispatch.rs` or below, so `main` is glue you can read at a glance.
 
 ---
 
 ## Compile-time invariants
 
-In `kleya-core/src/limits.rs`:
+In [`kleya-core/src/limits.rs`](../crates/kleya-core/src/limits.rs):
 
 ```rust
 const _: () = assert!(LAUNCH_POLL_INTERVAL_SECONDS <= LAUNCH_WAIT_SECONDS_MAX);
@@ -240,6 +219,11 @@ const _: () = assert!(AWS_RETRY_BACKOFF_BASE_MS <= AWS_RETRY_BACKOFF_CAP_MS);
 const _: () = assert!(USER_DATA_GZIP_BYTES_MAX <= USER_DATA_RAW_BYTES_MAX);
 const _: () = assert!(USER_DATA_BASE64_BYTES_MAX >= USER_DATA_RAW_BYTES_MAX);
 const _: () = assert!(TAG_KEY_BYTES_MAX > 0 && TAG_VALUE_BYTES_MAX > 0);
+const _: () = assert!(HEX_DIGEST_BYTES == 64);
+const _: () = assert!(CAPABILITY_NAME_BYTES_MAX == 32 && PLUGIN_NAME_BYTES_MAX == 32);
+const _: () = assert!(IPC_FRAME_BYTES_MAX == 65_536);
+const _: () = assert!(STREAM_COPY_BUF_BYTES == 262_144);
+const _: () = assert!(STREAM_CLAIM_TTL_SECONDS > 0 && ENROLL_HELPER_TIMEOUT_SECONDS > 0);
 ```
 
 Anyone tweaking a limit that breaks these relationships sees a compile error, not a runtime surprise.
@@ -260,17 +244,16 @@ See [terminal design](design-guidelines.md) for output rules and
 
 **Assumptions**
 
-- The main CLI requires Linux or macOS for process replacement on connect. Only the Credential Manager helper runs natively on Windows, invoked from Linux under WSL.
-- A current-thread tokio runtime is sufficient. Synchronous setup can delay delivery of the cancellation signal.
-- The four crates fit naturally on the dependency graph above. A future provider crate (`kleya-gcp`, `kleya-hetzner`) follows the same shape as `kleya-aws` — depend on `kleya-core` only, expose one struct that implements `CloudCompute`.
+- The CLI and daemons target Linux and macOS (`{x86_64,aarch64}-unknown-linux-gnu`, `aarch64-apple-darwin`). Only the Credential Manager helper runs natively on Windows, invoked from Linux under WSL.
+- A current-thread Tokio runtime is sufficient for short-lived `kleya` CLI invocations; background daemons isolate blocking work from async I/O loops.
+- New Tier 1 capabilities (`kleya-<cap>d`) follow the `kleya-ipc` `v1` bus contract, and new Tier 2 compute providers (`kleya-node-<provider>`) follow `node-provider/v1` without modifying `kleya-core`, `kleyad`, or `kleya-cli`.
 
 **Decisions**
 
-- *Hexagonal layering enforced by crate boundaries, not module names alone.* **The compiler refuses to import `aws_sdk_ec2` from `kleya-core` because the dependency isn't in `kleya-core/Cargo.toml`.** This is a stronger guarantee than a clippy lint.
-- *`kleya-cli` is the only DI site.* **All `Arc<dyn CloudCompute>` and `Arc<dyn KeyStore>` constructions happen in `dispatch::run` / `dispatch::run_with`.** Tests use `run_with` to inject in-memory fakes; production uses `run` which builds the AWS-backed adapters.
-- *Asset ownership.* **Isolated the embedded files in one crate.** Core supplies the shared render inputs for both CLI paths.
-- *Runtime.* **Selected a current-thread executor.** CLI waits yield to Tokio while the signal listener remains active.
-- *Process ownership.* **Kept exec for SSH and supervised service attachment in the CLI.** The controller must remain available while streaming.
+- *Hexagonal layering enforced by crate boundaries, not module names alone.* **The compiler refuses to import cloud provisioning SDKs or `iroh` from `kleya-core` or `kleya-cli` because those dependencies are absent from their `Cargo.toml` manifests.** This is a stronger guarantee than a clippy lint.
+- *Per-binary DI sites and two-tier plugins.* **Each executable crate wires only the adapters required by its role; long-running capabilities use `kleya-ipc` (`AF_UNIX`) while short-lived cloud/auth/enrollment providers use stdio JSON-RPC plugins.** Keeps `iroh` isolated in `kleyad`, cloud compute SDKs isolated in `kleya-node-<provider>`, workload decryption isolated in `kleya-enroll-<provider>`, PTY/job execution isolated in `kleya-noded`, and NFSv3/S3 isolated in `kleya-spaced`.
+- *Asset ownership.* **Isolated the embedded files in `kleya-bootstrap-assets`.** Keeps templates and helper scripts self-contained with zero workspace dependencies.
+- *Runtime.* **Selected a current-thread executor for `kleya` CLI.** CLI waits yield to Tokio while the signal listener remains active.
 
 **Open questions**
 

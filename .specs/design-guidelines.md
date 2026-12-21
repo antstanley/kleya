@@ -1,6 +1,6 @@
 # Terminal design guidelines
 
-**Status:** Draft · **Date:** 2026-12-14 · **Owner:** Ant Stanley · **Scope:** Repo-wide
+**Status:** Draft · **Date:** 2026-12-21 · **Owner:** Ant Stanley · **Scope:** Repo-wide
 
 Kleya serves an operator at a Unix terminal and programs reading the same commands through pipes.
 The shared design unit is one invocation. A reader needs to identify the target, understand the result
@@ -31,22 +31,22 @@ The rules below consolidate terminal conventions. The evidence section distingui
 | Journey | Rule |
 |---|---|
 | Discover | Keep the command tree navigable through keyboard help and completions. Explain unfamiliar verbs in place. |
-| Launch | Distinguish a running instance from SSH reachability and cloud-init completion. A printed DNS name proves neither readiness condition. |
+| Launch | Distinguish a running Node from `kleya/core/1` enrollment and `kleya-noded` readiness. A provider `running` state alone proves neither readiness condition. |
 | Inspect | Keep the column order stable. Zero resources yield zero rows. JSON retains an empty items array. |
 | Automate | Reserve stdout for results and generated scripts. Route diagnostics to stderr. A JSON result must parse as one document. |
 | Confirm | Include verb and exact target before the default-negative prompt. Flush before reading. Only an explicit affirmative or the documented bypass authorizes the command. |
 | Recover | Identify the failed operation and available handle. Keep private key contents and credentials out of diagnostics. |
-| Attach | Separate printing the SSH command from handing control to SSH. Respect the operator's tmux and terminal settings. |
+| Attach | Separate non-attaching launch summaries and enrollment hints from interactive PTY sessions (`kleya connect`, `kleya node harness --pty`). Respect the operator's terminal settings and restore raw terminal mode on every exit path. |
 
 A narrow terminal may wrap a long endpoint. Preserve the original characters for copying.
 Avoid alignment that depends on a fixed tab stop. Keep prompts usable without a pointer or color.
-Kleya owns the transcript until process replacement. The remote shell and tmux own subsequent interaction.
+Kleya owns the transcript until interactive PTY handoff or child execution; the remote shell or harness owns foreground terminal bytes during an active session.
 
 ## Implementation evidence
 
-The text list, missing-value marker, connect hint and confirmation wording appear in dispatch.
-Both list commands construct [JsonList](../crates/kleya-core/src/json_envelope.rs).
-Both tracing formatters direct diagnostics to stderr. List documents, completion scripts and printed SSH commands remain independently consumable on stdout.
+The text list, missing-value marker, enrollment/connect hints and confirmation wording appear in [`dispatch.rs`](../crates/kleya-cli/src/dispatch.rs), [`node.rs`](../crates/kleya-cli/src/node.rs), [`cap.rs`](../crates/kleya-cli/src/cap.rs), and [`space.rs`](../crates/kleya-cli/src/space.rs).
+Structured `--json` commands construct [`JsonList`](../crates/kleya-core/src/json_envelope.rs) or [`JsonData`](../crates/kleya-core/src/json_envelope.rs) via [`envelope.rs`](../crates/kleya-cli/src/envelope.rs).
+Both tracing formatters direct diagnostics to stderr. JSON envelopes and completion scripts remain independently consumable on stdout.
 The clap tree provides a short purpose for every command and nested action. Consequential options state their effect before an operator invokes the command.
 The generated help and missing-file check establish text behavior only.
 

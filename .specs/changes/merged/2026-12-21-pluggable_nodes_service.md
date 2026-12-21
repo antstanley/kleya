@@ -1,6 +1,6 @@
 # Change: Extract Nodes execution service (`kleya-noded`) and pluggable compute providers (`node-provider/v1`)
 
-**Status:** Proposed · **Date:** 2026-12-21 · **Owner:** Ant Stanley · **Target:** Repo-wide
+**Status:** Merged · **Merged:** 2026-12-21 · **Date:** 2026-12-21 · **Owner:** Ant Stanley · **Target:** Repo-wide
 
 Extract remote machine configuration (`RemoteMachine`), job execution (`RemoteJob`), PTY/pipe process and harness supervision, external terminal adapters, and streaming BLAKE3 file copy into an independent Tier 1 capability binary (`kleya-noded`), and move cloud compute provisioning out of `kleya-cli` / `kleya-aws` into out-of-process Tier 2 stdio JSON-RPC provider plugins (`node-provider/v1`, starting with `kleya-node-aws`). Drop legacy SSH provisioning, launch templates, and local SSH keypair management as part of the clean break. `kleya-noded` links zero `iroh` and zero cloud SDKs, registers ALPN `kleya/node/1` (`auth_policy = "paired-controller-only"`) with local `kleyad`, runs on compute Nodes across cloud VMs, bare-metal servers, containers, and macOS hosts, and is never installed on pure-client workstations. Spaces (`kleya-spaced`) has zero dependency on `node-core` or any compute provider plugin.
 
@@ -20,12 +20,12 @@ This spec builds on [Core (`kleyad`)](2026-12-21-core_daemon_and_capability_bus.
 
 | Canonical page | Nature of change |
 |---|---|
-| [`01-domain-model.md`](../01-domain-model.md) | Update `Entities`, `Relationships`, and `Required query patterns` to drop legacy SSH/template entities and point to `HostBinding` in `core/` and Node execution + compute-provider entities in `nodes/` |
-| [`04-provider-port.md`](../04-provider-port.md) | Mark `04 — Provider Port` as `Deprecated` (superseded by out-of-process `node-provider/v1` plugins in `.specs/nodes/specs/05-compute-provider-plugins.md`) |
-| [`05-bootstrap-rendering.md`](../05-bootstrap-rendering.md) | Update `Template body`, `Override semantics`, and `End-to-end flow` to remove legacy SSH templates and define generic Node install snippets + `kleya-node-aws` AL2023 bootstrap (`/opt/kleya/bin/{kleyad,kleya-noded,kleya}`, optional `kleya-enroll-aws`, optional `kleya-spaced` + `nfs-utils`) |
-| [`06-launch-and-connect.md`](../06-launch-and-connect.md) | Update `Responsibilities`, `Zero-config defaults`, `Launch ↔ connect chaining`, and `Terminate` for clean SSH-free Node launch via `node-provider/v1`, Core `kleya/core/1` enrollment, and `kleya/node/1` execution |
-| [`08-testing.md`](../08-testing.md) | Add capability-bus loopback, `node-provider/v1` fake plugin, `enroll-provider/v1`, failure-isolation, and multi-`NodeKind` readiness coverage under `Regression coverage` |
-| [`12-remote-service.md`](../12-remote-service.md) | Mark `12 — Remote service` as `Deprecated`, superseded by `.specs/core/` (`kleyad`) and `.specs/nodes/` (`kleya-noded`) |
+| [`01-domain-model.md`](../../01-domain-model.md) | Update `Entities`, `Relationships`, and `Required query patterns` to drop legacy SSH/template entities and point to `HostBinding` in `core/` and Node execution + compute-provider entities in `nodes/` |
+| [`04-provider-port.md`](../../04-provider-port.md) | Mark `04 — Provider Port` as `Deprecated` (superseded by out-of-process `node-provider/v1` plugins in `.specs/nodes/specs/05-compute-provider-plugins.md`) |
+| [`05-bootstrap-rendering.md`](../../05-bootstrap-rendering.md) | Update `Template body`, `Override semantics`, and `End-to-end flow` to remove legacy SSH templates and define generic Node install snippets + `kleya-node-aws` AL2023 bootstrap (`/opt/kleya/bin/{kleyad,kleya-noded,kleya}`, optional `kleya-enroll-aws`, optional `kleya-spaced` + `nfs-utils`) |
+| [`06-launch-and-connect.md`](../../06-launch-and-connect.md) | Update `Responsibilities`, `Zero-config defaults`, `Launch ↔ connect chaining`, and `Terminate` for clean SSH-free Node launch via `node-provider/v1`, Core `kleya/core/1` enrollment, and `kleya/node/1` execution |
+| [`08-testing.md`](../../08-testing.md) | Add capability-bus loopback, `node-provider/v1` fake plugin, `enroll-provider/v1`, failure-isolation, and multi-`NodeKind` readiness coverage under `Regression coverage` |
+| [`12-remote-service.md`](../../12-remote-service.md) | Mark `12 — Remote service` as `Deprecated`, superseded by `.specs/core/` (`kleyad`) and `.specs/nodes/` (`kleya-noded`) |
 | Adds `.specs/nodes/README.md` | Package spec index with `Read first` pointer to global `.specs/` guidelines |
 | Adds `.specs/nodes/specs/00-overview.md` | Problem, goals, non-goals, crate/plugin shape, and scope summary for `kleya-noded` and `node-provider/v1` |
 | Adds `.specs/nodes/specs/01-protocol-and-readiness.md` | `kleya/node/1` framing over `kleyad-streams.sock`, role tags, 4,096-entry op-ID replay ring, stream-start semantics, and pluggable Node readiness probes |
@@ -55,11 +55,11 @@ Replace the SSH keypair relationship diagram and `RemoteBinding` sentence with:
 
 ### `.specs/01-domain-model.md` → Required query patterns (Modify)
 
-Replace the SSH keypair/template rows with `node-provider/v1` plugin queries (`List`, `Describe`, `FindByNonce`, `Terminate`) documented in [`nodes/specs/05-compute-provider-plugins.md`](nodes/specs/05-compute-provider-plugins.md).
+Replace the SSH keypair/template rows with `node-provider/v1` plugin queries (`List`, `Describe`, `FindByNonce`, `Terminate`) documented in [`nodes/specs/05-compute-provider-plugins.md`](../../nodes/specs/05-compute-provider-plugins.md).
 
 ### `.specs/04-provider-port.md` → 04 — Provider Port (Modify)
 
-Replace the status header and opening paragraph with a deprecation notice pointing to [`nodes/specs/05-compute-provider-plugins.md`](../nodes/specs/05-compute-provider-plugins.md):
+Replace the status header and opening paragraph with a deprecation notice pointing to [`nodes/specs/05-compute-provider-plugins.md`](../../nodes/specs/05-compute-provider-plugins.md):
 
 > **Status:** Deprecated · **Date:** 2026-12-21 · **Owner:** Ant Stanley · **Scope:** Repo-wide
 >
@@ -113,7 +113,7 @@ Append:
 
 ### `.specs/12-remote-service.md` → 12 — Remote service (Modify)
 
-Replace the status header and opening paragraph with a deprecation notice pointing to [`core/README.md`](../core/README.md) and [`nodes/README.md`](../nodes/README.md):
+Replace the status header and opening paragraph with a deprecation notice pointing to [`core/README.md`](../../core/README.md) and [`nodes/README.md`](../../nodes/README.md):
 
 > **Status:** Deprecated · **Date:** 2026-12-21 · **Owner:** Ant Stanley · **Scope:** Repo-wide
 >
@@ -422,7 +422,7 @@ Create `.specs/nodes/specs/canonical-types.schema.json` containing the Draft 202
 
 ## Type changes
 
-Create `.specs/nodes/specs/canonical-types.schema.json` (reusing `RemoteMachine`, `RemoteJob`, `RemoteArgv`, `TerminalAdapter`, `Blake3Digest`, `IrohEndpointId`, `CapabilityName`, and `PluginName` from root [`canonical-types.schema.json`](../canonical-types.schema.json)):
+Create `.specs/nodes/specs/canonical-types.schema.json` (reusing `RemoteMachine`, `RemoteJob`, `RemoteArgv`, `TerminalAdapter`, `Blake3Digest`, `IrohEndpointId`, `CapabilityName`, and `PluginName` from root [`canonical-types.schema.json`](../../canonical-types.schema.json)):
 
 ```json
 {

@@ -2,11 +2,52 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://kleya.dev/schemas/canonical-types.schema.json",
   "title": "kleya canonical types",
-  "description": "Select a definition by fragment. Config describes the populated record before attachment checks. Error, Deadline, BootstrapVars and command plans are documentation projections. JsonList and session records describe wire formats.",
+  "description": "Select a definition by fragment. Contains shared workspace primitives, provider-neutral Config, Error/ExitCode projections, JsonList/JsonData envelopes, session records, and shared Node document types. Component-specific types live in core, cli, nodes, and spaces schema sidecars.",
   "$defs": {
+    "Blake3Digest": {
+      "type": "string",
+      "description": "Lowercase hexadecimal encoding of a 32-byte BLAKE3 digest.",
+      "pattern": "^[0-9a-f]{64}$",
+      "minLength": 64,
+      "maxLength": 64
+    },
+    "IrohEndpointId": {
+      "type": "string",
+      "description": "Lowercase hexadecimal encoding of a 32-byte iroh EndpointId (Ed25519 public key).",
+      "pattern": "^[0-9a-f]{64}$",
+      "minLength": 64,
+      "maxLength": 64
+    },
+    "CapabilityName": {
+      "type": "string",
+      "description": "Validated pluggable Tier 1 capability identifier (e.g. nodes, spaces).",
+      "pattern": "^[a-z][a-z0-9-]{0,31}$",
+      "minLength": 1,
+      "maxLength": 32
+    },
+    "PluginName": {
+      "type": "string",
+      "description": "Validated Tier 2 provider, auth, or enrollment plugin identifier (e.g. aws, hetzner, gcp).",
+      "pattern": "^[a-z][a-z0-9-]{0,31}$",
+      "minLength": 1,
+      "maxLength": 32
+    },
+    "AlpnName": {
+      "type": "string",
+      "description": "Validated Kleya QUIC ALPN protocol identifier.",
+      "pattern": "^kleya/(core|node|space|cap/[a-z][a-z0-9-]{0,31})/[1-9][0-9]*$",
+      "minLength": 1,
+      "maxLength": 64
+    },
+    "IpcVersion": {
+      "type": "integer",
+      "description": "Local Unix-socket capability bus protocol version.",
+      "minimum": 1,
+      "maximum": 4294967295
+    },
     "InstanceName": {
       "type": "string",
-      "description": "Human-readable name for an instance. Used as the `Name` tag.",
+      "description": "Human-readable name for a compute instance or Node. Used as the `Name` tag.",
       "pattern": "^[a-z0-9][a-z0-9-]{0,62}$",
       "maxLength": 63
     },
@@ -94,7 +135,7 @@
     },
     "InstanceFilter": {
       "type": "object",
-      "description": "Optional filter for `instance_list`. Tag-matching is on key AND value (`tag:kleya:managed=true`).",
+      "description": "Optional filter for cloud instance listing. Tag-matching is on key AND value (`tag:kleya:managed=true`).",
       "additionalProperties": false,
       "properties": {
         "name": {
@@ -115,47 +156,6 @@
           "default": []
         }
       }
-    },
-    "KeyName": {
-      "type": "string",
-      "description": "Validated key-pair name. Leading char excludes '.' to prevent hidden-file / path-traversal segments.",
-      "pattern": "^[A-Za-z0-9_-][A-Za-z0-9_.-]{0,127}$",
-      "maxLength": 128,
-      "minLength": 1
-    },
-    "PublicKey": {
-      "type": "string",
-      "description": "OpenSSH wire-format public key text (`ssh-ed25519 AAAA... [comment]`).",
-      "minLength": 1
-    },
-    "KeyPair": {
-      "type": "object",
-      "description": "A freshly-generated key pair, returned only by `KeyStore::generate`.",
-      "additionalProperties": false,
-      "required": [
-        "name",
-        "public",
-        "private"
-      ],
-      "properties": {
-        "name": {
-          "$ref": "#/$defs/KeyName"
-        },
-        "public": {
-          "$ref": "#/$defs/PublicKey"
-        },
-        "private": {
-          "type": "string",
-          "description": "OpenSSH-PEM body written at mode 0600."
-        }
-      }
-    },
-    "Fingerprint": {
-      "type": "string",
-      "description": "EC2-style MD5 of the DER-encoded SPKI of the public key, colon-separated lowercase hex (47 chars).",
-      "pattern": "^[0-9a-f]{2}(:[0-9a-f]{2}){15}$",
-      "maxLength": 47,
-      "minLength": 47
     },
     "Region": {
       "type": "string",
@@ -197,131 +197,6 @@
         }
       }
     },
-    "ManagementTagKey": {
-      "type": "string",
-      "description": "Management tag keys across both launch modes.",
-      "enum": [
-        "Name",
-        "kleya:managed",
-        "kleya:template",
-        "kleya:key",
-        "kleya:transport"
-      ]
-    },
-    "TemplateName": {
-      "type": "string",
-      "description": "Human handle for a launch template.",
-      "pattern": "^[A-Za-z0-9._-]{1,128}$"
-    },
-    "TemplateId": {
-      "type": "string",
-      "description": "AWS launch-template identifier.",
-      "pattern": "^lt-[0-9a-f]{8,32}$"
-    },
-    "TemplateVersion": {
-      "type": "integer",
-      "minimum": 0,
-      "description": "Monotonic launch-template version.",
-      "maximum": 18446744073709551615
-    },
-    "TemplateSpec": {
-      "type": "object",
-      "description": "Inputs to ensure_default_template / template_create / template_update.",
-      "additionalProperties": false,
-      "required": [
-        "name",
-        "ami_id",
-        "ami_alias",
-        "instance_type",
-        "key_name",
-        "security_group_ids",
-        "subnet_id",
-        "market",
-        "spot_type",
-        "tags",
-        "user_data_base64"
-      ],
-      "properties": {
-        "name": {
-          "$ref": "#/$defs/TemplateName"
-        },
-        "ami_id": {
-          "anyOf": [
-            {
-              "type": "null"
-            },
-            {
-              "$ref": "#/$defs/AmiId"
-            }
-          ]
-        },
-        "ami_alias": {
-          "type": [
-            "string",
-            "null"
-          ]
-        },
-        "instance_type": {
-          "type": "string"
-        },
-        "key_name": {
-          "$ref": "#/$defs/KeyName"
-        },
-        "security_group_ids": {
-          "type": "array",
-          "items": {
-            "$ref": "#/$defs/SecurityGroupId"
-          },
-          "description": "Empty array means 'let AWS apply the VPC default SG'; the adapter omits the field rather than passing Some(vec![])."
-        },
-        "subnet_id": {
-          "anyOf": [
-            {
-              "type": "null"
-            },
-            {
-              "$ref": "#/$defs/SubnetId"
-            }
-          ]
-        },
-        "market": {
-          "$ref": "#/$defs/MarketKind"
-        },
-        "spot_type": {
-          "$ref": "#/$defs/SpotType"
-        },
-        "tags": {
-          "type": "array",
-          "items": {
-            "$ref": "#/$defs/Tag"
-          }
-        },
-        "user_data_base64": {
-          "type": "string",
-          "description": "Output of bootstrap::encode_user_data or encode_user_data_passthrough."
-        }
-      }
-    },
-    "TemplateSummary": {
-      "type": "object",
-      "additionalProperties": false,
-      "required": [
-        "id",
-        "name",
-        "latest_version"
-      ],
-      "properties": {
-        "id": {
-          "$ref": "#/$defs/TemplateId"
-        },
-        "name": {
-          "$ref": "#/$defs/TemplateName"
-        },
-        "latest_version": {
-          "$ref": "#/$defs/TemplateVersion"
-        }
-      }
-    },
     "MarketKind": {
       "type": "string",
       "enum": [
@@ -336,336 +211,76 @@
         "persistent"
       ]
     },
-    "LaunchRequest": {
+    "CapabilitiesCfg": {
       "type": "object",
-      "description": "Runtime invocation shape for instance_launch.",
+      "description": "Tier 1 capability enablement and trusted binary directory configuration.",
       "additionalProperties": false,
-      "required": [
-        "template",
-        "instance_name",
-        "instance_type_override",
-        "market_override",
-        "spot_type_override",
-        "extra_tags",
-        "key_name"
-      ],
       "properties": {
-        "template": {
-          "$ref": "#/$defs/TemplateName"
-        },
-        "instance_name": {
-          "$ref": "#/$defs/InstanceName"
-        },
-        "instance_type_override": {
-          "type": [
-            "string",
-            "null"
-          ]
-        },
-        "market_override": {
-          "anyOf": [
-            {
-              "type": "null"
-            },
-            {
-              "$ref": "#/$defs/MarketKind"
-            }
-          ]
-        },
-        "spot_type_override": {
-          "anyOf": [
-            {
-              "type": "null"
-            },
-            {
-              "$ref": "#/$defs/SpotType"
-            }
-          ]
-        },
-        "extra_tags": {
+        "enabled": {
           "type": "array",
           "items": {
-            "$ref": "#/$defs/Tag"
-          }
+            "$ref": "#/$defs/CapabilityName"
+          },
+          "default": [
+            "nodes"
+          ]
         },
-        "key_name": {
-          "$ref": "#/$defs/KeyName"
+        "auto_install": {
+          "type": "boolean",
+          "default": false
+        },
+        "bin_dir": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "type": "string",
+              "minLength": 1,
+              "pattern": "^[^\\u0000]+$"
+            }
+          ],
+          "default": null
         }
       }
-    },
-    "Deadline": {
-      "type": "object",
-      "additionalProperties": false,
-      "required": [
-        "timeout",
-        "poll_interval"
-      ],
-      "properties": {
-        "timeout": {
-          "type": "integer",
-          "minimum": 0,
-          "maximum": 18446744073709551615
-        },
-        "poll_interval": {
-          "type": "integer",
-          "minimum": 0,
-          "maximum": 18446744073709551615
-        }
-      },
-      "description": "Projection of the launch durations in whole seconds. The in-process cancellation token is omitted."
     },
     "Config": {
       "type": "object",
-      "description": "Top-level loaded configuration. Source format may be TOML, YAML, JSON, or JSONC; this is the deserialised shape.",
+      "description": "Top-level provider-neutral loaded configuration. Source format may be TOML, YAML, JSON, or JSONC.",
       "additionalProperties": false,
-      "required": [
-        "default_region",
-        "default_profile",
-        "defaults",
-        "bootstrap",
-        "ssh",
-        "keys",
-        "templates",
-        "provider"
-      ],
       "properties": {
-        "default_region": {
-          "$ref": "#/$defs/Region"
+        "default_provider": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "$ref": "#/$defs/PluginName"
+            }
+          ],
+          "default": null
         },
-        "default_profile": {
-          "type": "string"
-        },
-        "defaults": {
-          "$ref": "#/$defs/Defaults"
-        },
-        "bootstrap": {
-          "$ref": "#/$defs/BootstrapCfg"
-        },
-        "ssh": {
-          "$ref": "#/$defs/SshCfg"
-        },
-        "keys": {
-          "$ref": "#/$defs/KeysCfg"
-        },
-        "templates": {
-          "type": "array",
-          "items": {
-            "$ref": "#/$defs/TemplateCfg"
-          },
-          "maxItems": 64
-        },
-        "provider": {
-          "const": "aws"
-        }
-      }
-    },
-    "Defaults": {
-      "type": "object",
-      "additionalProperties": false,
-      "required": [
-        "instance_type",
-        "market",
-        "spot_type",
-        "ami_alias"
-      ],
-      "properties": {
-        "instance_type": {
-          "type": "string"
-        },
-        "market": {
-          "type": "string",
-          "enum": [
-            "spot",
-            "on-demand"
-          ]
-        },
-        "spot_type": {
-          "type": "string",
-          "enum": [
-            "one-time",
-            "persistent"
-          ]
-        },
-        "ami_alias": {
-          "type": "string",
-          "description": "AWS checks supported aliases during lookup."
-        }
-      }
-    },
-    "BootstrapCfg": {
-      "type": "object",
-      "additionalProperties": false,
-      "required": [
-        "install_ghostty_terminfo",
-        "enable_credential_forwarding"
-      ],
-      "properties": {
-        "user_data_path": {
-          "type": [
-            "string",
-            "null"
-          ]
-        },
-        "install_ghostty_terminfo": {
-          "type": "boolean"
-        },
-        "enable_credential_forwarding": {
-          "type": "boolean",
-          "default": false
-        }
-      }
-    },
-    "SshCfg": {
-      "type": "object",
-      "additionalProperties": false,
-      "required": [
-        "user",
-        "tmux",
-        "tmux_session",
-        "term",
-        "extra_args",
-        "forward",
-        "credentials",
-        "credential_sources"
-      ],
-      "properties": {
-        "user": {
-          "type": "string"
-        },
-        "tmux": {
-          "type": "boolean"
-        },
-        "tmux_session": {
-          "type": "string",
-          "description": "The CLI session override has a separate pattern check."
-        },
-        "term": {
-          "type": "string",
-          "description": "TERM sent to the remote pty via `ssh -o SetEnv`; empty string forwards the local $TERM."
-        },
-        "extra_args": {
-          "type": "array",
-          "items": {
-            "type": "string"
-          }
-        },
-        "forward": {
-          "$ref": "#/$defs/SshForwardCfg"
+        "capabilities": {
+          "$ref": "#/$defs/CapabilitiesCfg"
         },
         "credentials": {
-          "$ref": "#/$defs/SshCredentialsCfg"
-        },
-        "credential_sources": {
           "$ref": "#/$defs/SessionSources"
-        }
-      }
-    },
-    "KeysCfg": {
-      "type": "object",
-      "additionalProperties": false,
-      "required": [
-        "dir",
-        "default_key_name"
-      ],
-      "properties": {
-        "dir": {
-          "type": "string"
         },
-        "default_key_name": {
-          "$ref": "#/$defs/KeyName"
-        }
-      }
-    },
-    "TemplateCfg": {
-      "type": "object",
-      "additionalProperties": false,
-      "required": [
-        "name",
-        "tags"
-      ],
-      "properties": {
-        "name": {
-          "$ref": "#/$defs/TemplateName"
-        },
-        "ami_id": {
-          "anyOf": [
-            {
-              "type": "null"
-            },
-            {
-              "$ref": "#/$defs/AmiId"
-            }
-          ]
-        },
-        "instance_type": {
-          "type": [
-            "string",
-            "null"
-          ]
-        },
-        "key_name": {
-          "anyOf": [
-            {
-              "type": "null"
-            },
-            {
-              "$ref": "#/$defs/KeyName"
-            }
-          ]
-        },
-        "security_group_ids": {
-          "anyOf": [
-            {
-              "type": "null"
-            },
-            {
-              "type": "array",
-              "items": {
-                "$ref": "#/$defs/SecurityGroupId"
-              }
-            }
-          ]
-        },
-        "subnet_id": {
-          "anyOf": [
-            {
-              "type": "null"
-            },
-            {
-              "$ref": "#/$defs/SubnetId"
-            }
-          ]
-        },
-        "tags": {
-          "type": "array",
-          "items": {
-            "$ref": "#/$defs/TagCfg"
+        "providers": {
+          "type": "object",
+          "description": "Opaque per-plugin configuration tables validated strictly by each kleya-node-<name> plugin.",
+          "propertyNames": {
+            "$ref": "#/$defs/PluginName"
           },
-          "maxItems": 50
-        }
-      }
-    },
-    "TagCfg": {
-      "type": "object",
-      "additionalProperties": false,
-      "required": [
-        "key",
-        "value"
-      ],
-      "properties": {
-        "key": {
-          "type": "string",
-          "minLength": 1,
-          "maxLength": 128
-        },
-        "value": {
-          "type": "string",
-          "maxLength": 256
+          "additionalProperties": {
+            "type": "object"
+          },
+          "default": {}
         }
       }
     },
     "Error": {
-      "description": "Documentation projection of the Rust variants. kind identifies the variant. Io and boxed sources use display strings. The logger formats the entire error as text.",
+      "description": "Documentation projection of the Rust kleya_core::Error variants. kind identifies the variant. Io and boxed sources use display strings.",
       "oneOf": [
         {
           "type": "object",
@@ -704,6 +319,22 @@
               "type": "integer",
               "minimum": 0,
               "maximum": 18446744073709551615
+            }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "kind",
+            "reason"
+          ],
+          "properties": {
+            "kind": {
+              "const": "UserDataNotUtf8"
+            },
+            "reason": {
+              "type": "string"
             }
           }
         },
@@ -755,20 +386,21 @@
           "additionalProperties": false,
           "required": [
             "kind",
-            "instance",
-            "elapsed_seconds"
+            "name",
+            "candidates"
           ],
           "properties": {
             "kind": {
-              "const": "SshNotReady"
+              "const": "AmbiguousNodeHandle"
             },
-            "instance": {
-              "$ref": "#/$defs/InstanceId"
+            "name": {
+              "type": "string"
             },
-            "elapsed_seconds": {
-              "type": "integer",
-              "minimum": 0,
-              "maximum": 4294967295
+            "candidates": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
             }
           }
         },
@@ -799,6 +431,28 @@
           "additionalProperties": false,
           "required": [
             "kind",
+            "node",
+            "elapsed_seconds"
+          ],
+          "properties": {
+            "kind": {
+              "const": "NodeWaitTimeout"
+            },
+            "node": {
+              "type": "string"
+            },
+            "elapsed_seconds": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 4294967295
+            }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "kind",
             "instance"
           ],
           "properties": {
@@ -815,170 +469,14 @@
           "additionalProperties": false,
           "required": [
             "kind",
-            "name"
+            "node"
           ],
           "properties": {
             "kind": {
-              "const": "KeyMismatch"
+              "const": "NodeWaitCancelled"
             },
-            "name": {
-              "$ref": "#/$defs/KeyName"
-            }
-          }
-        },
-        {
-          "type": "object",
-          "additionalProperties": false,
-          "required": [
-            "kind",
-            "name"
-          ],
-          "properties": {
-            "kind": {
-              "const": "KeyOrphaned"
-            },
-            "name": {
-              "$ref": "#/$defs/KeyName"
-            }
-          }
-        },
-        {
-          "type": "object",
-          "additionalProperties": false,
-          "required": [
-            "kind",
-            "provider",
-            "source"
-          ],
-          "properties": {
-            "kind": {
-              "const": "Adapter"
-            },
-            "provider": {
+            "node": {
               "type": "string"
-            },
-            "source": {
-              "type": "string"
-            }
-          }
-        },
-        {
-          "type": "object",
-          "additionalProperties": false,
-          "required": [
-            "kind",
-            "message"
-          ],
-          "properties": {
-            "kind": {
-              "const": "Io"
-            },
-            "message": {
-              "type": "string"
-            }
-          }
-        },
-        {
-          "type": "object",
-          "additionalProperties": false,
-          "required": [
-            "kind",
-            "reason"
-          ],
-          "properties": {
-            "kind": {
-              "const": "UserDataNotUtf8"
-            },
-            "reason": {
-              "type": "string"
-            }
-          }
-        },
-        {
-          "type": "object",
-          "additionalProperties": false,
-          "required": [
-            "kind",
-            "path",
-            "mode",
-            "want"
-          ],
-          "properties": {
-            "kind": {
-              "const": "KeyFileMode"
-            },
-            "path": {
-              "type": "string"
-            },
-            "mode": {
-              "type": "integer",
-              "minimum": 0,
-              "maximum": 4294967295
-            },
-            "want": {
-              "type": "integer",
-              "minimum": 0,
-              "maximum": 4294967295
-            }
-          }
-        },
-        {
-          "type": "object",
-          "additionalProperties": false,
-          "required": [
-            "kind"
-          ],
-          "properties": {
-            "kind": {
-              "const": "UnsupportedKeyAlgorithm"
-            }
-          }
-        },
-        {
-          "type": "object",
-          "additionalProperties": false,
-          "required": [
-            "kind",
-            "name"
-          ],
-          "properties": {
-            "kind": {
-              "const": "TemplateNotFound"
-            },
-            "name": {
-              "$ref": "#/$defs/TemplateName"
-            }
-          }
-        },
-        {
-          "type": "object",
-          "additionalProperties": false,
-          "required": [
-            "kind",
-            "id"
-          ],
-          "properties": {
-            "kind": {
-              "const": "TemplateNotFoundById"
-            },
-            "id": {
-              "$ref": "#/$defs/TemplateId"
-            }
-          }
-        },
-        {
-          "type": "object",
-          "additionalProperties": false,
-          "required": [
-            "kind",
-            "instance"
-          ],
-          "properties": {
-            "kind": {
-              "const": "NoPublicDns"
-            },
-            "instance": {
-              "$ref": "#/$defs/InstanceId"
             }
           }
         },
@@ -995,6 +493,22 @@
             },
             "instance": {
               "$ref": "#/$defs/InstanceId"
+            }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "kind",
+            "node"
+          ],
+          "properties": {
+            "kind": {
+              "const": "UnmanagedNode"
+            },
+            "node": {
+              "type": "string"
             }
           }
         },
@@ -1034,43 +548,11 @@
           "type": "object",
           "additionalProperties": false,
           "required": [
-            "kind",
-            "name"
-          ],
-          "properties": {
-            "kind": {
-              "const": "InvalidTmuxSession"
-            },
-            "name": {
-              "type": "string"
-            }
-          }
-        },
-        {
-          "type": "object",
-          "additionalProperties": false,
-          "required": [
             "kind"
           ],
           "properties": {
             "kind": {
               "const": "UserAborted"
-            }
-          }
-        },
-        {
-          "type": "object",
-          "additionalProperties": false,
-          "required": [
-            "kind",
-            "alias"
-          ],
-          "properties": {
-            "kind": {
-              "const": "UnknownAmiAlias"
-            },
-            "alias": {
-              "type": "string"
             }
           }
         },
@@ -1105,26 +587,109 @@
               "type": "string"
             }
           }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "kind",
+            "space",
+            "workspace",
+            "reason"
+          ],
+          "properties": {
+            "kind": {
+              "const": "LeaseFenced"
+            },
+            "space": {
+              "type": "string"
+            },
+            "workspace": {
+              "type": "string"
+            },
+            "reason": {
+              "type": "string"
+            }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "kind",
+            "plugin",
+            "code",
+            "message"
+          ],
+          "properties": {
+            "kind": {
+              "const": "PluginFailed"
+            },
+            "plugin": {
+              "type": "string"
+            },
+            "code": {
+              "type": "string"
+            },
+            "message": {
+              "type": "string"
+            }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "kind",
+            "provider",
+            "source"
+          ],
+          "properties": {
+            "kind": {
+              "const": "Adapter"
+            },
+            "provider": {
+              "type": "string"
+            },
+            "source": {
+              "type": "string"
+            }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "kind",
+            "message"
+          ],
+          "properties": {
+            "kind": {
+              "const": "Io"
+            },
+            "message": {
+              "type": "string"
+            }
+          }
         }
       ]
     },
     "ExitCode": {
       "type": "integer",
-      "description": "Kleya status categories excluding child and SSH status passthrough.",
+      "description": "Kleya status categories excluding child process status passthrough.",
       "enum": [
         0,
         1,
         2,
         3,
         4,
-        5,
         6,
-        7,
         8,
         9,
         10,
         70,
         74,
+        75,
         130
       ]
     },
@@ -1141,143 +706,32 @@
         },
         "items": {
           "type": "array",
-          "anyOf": [
-            {
-              "items": {
-                "$ref": "#/$defs/Instance"
-              }
-            },
-            {
-              "items": {
-                "$ref": "#/$defs/TemplateSummary"
-              }
-            }
-          ]
-        }
-      }
-    },
-    "SshForwardCfg": {
-      "type": "object",
-      "additionalProperties": false,
-      "required": [
-        "port",
-        "path"
-      ],
-      "properties": {
-        "port": {
-          "type": "array",
           "items": {
-            "$ref": "#/$defs/PortForward"
-          },
-          "default": []
-        },
-        "path": {
-          "type": "array",
-          "items": {
-            "$ref": "#/$defs/PathForward"
-          },
-          "default": []
+            "type": "object"
+          }
         }
       }
     },
-    "PortForward": {
+    "JsonData": {
       "type": "object",
+      "description": "Versioned wrapper for --json single-record outputs.",
       "additionalProperties": false,
       "required": [
-        "direction",
-        "listen",
-        "connect"
+        "version",
+        "data"
       ],
       "properties": {
-        "direction": {
-          "enum": [
-            "local",
-            "remote"
-          ]
+        "version": {
+          "const": "1"
         },
-        "listen": {
-          "type": "string"
-        },
-        "connect": {
-          "type": "string"
-        }
-      }
-    },
-    "PathForward": {
-      "type": "object",
-      "additionalProperties": false,
-      "required": [
-        "local",
-        "remote",
-        "mode"
-      ],
-      "properties": {
-        "local": {
-          "type": "string"
-        },
-        "remote": {
-          "type": "string"
-        },
-        "mode": {
-          "const": "rsync-push",
-          "default": "rsync-push"
-        }
-      }
-    },
-    "SshCredentialsCfg": {
-      "type": "object",
-      "additionalProperties": false,
-      "required": [
-        "git",
-        "github",
-        "agent",
-        "aws",
-        "gcp",
-        "azure",
-        "cloudflare",
-        "delivery"
-      ],
-      "properties": {
-        "git": {
-          "type": "boolean",
-          "default": false
-        },
-        "github": {
-          "type": "boolean",
-          "default": false
-        },
-        "agent": {
-          "type": "boolean",
-          "default": false
-        },
-        "aws": {
-          "type": "boolean",
-          "default": false
-        },
-        "gcp": {
-          "type": "boolean",
-          "default": false
-        },
-        "azure": {
-          "type": "boolean",
-          "default": false
-        },
-        "cloudflare": {
-          "type": "boolean",
-          "default": false
-        },
-        "delivery": {
-          "enum": [
-            "env-only",
-            "env-file"
-          ],
-          "default": "env-only"
+        "data": {
+          "type": "object"
         }
       }
     },
     "BootstrapVars": {
       "type": "object",
-      "description": "Inputs to the embedded template renderer before render-time checks.",
+      "description": "Inputs to the embedded AL2023 Node bootstrap template renderer before render-time checks.",
       "additionalProperties": false,
       "required": [
         "install_ghostty_terminfo",
@@ -1321,99 +775,6 @@
           "items": {
             "type": "string"
           }
-        }
-      }
-    },
-    "LaunchPlan": {
-      "type": "object",
-      "description": "Resolved core plan. The CLI dry-run line omits regenerate_key.",
-      "additionalProperties": false,
-      "required": [
-        "template",
-        "instance_name",
-        "key_name",
-        "ami_id",
-        "regenerate_key"
-      ],
-      "properties": {
-        "template": {
-          "$ref": "#/$defs/TemplateName"
-        },
-        "instance_name": {
-          "$ref": "#/$defs/InstanceName"
-        },
-        "key_name": {
-          "$ref": "#/$defs/KeyName"
-        },
-        "ami_id": {
-          "$ref": "#/$defs/AmiId"
-        },
-        "regenerate_key": {
-          "type": "boolean"
-        }
-      }
-    },
-    "SshCommand": {
-      "type": "object",
-      "description": "Program and argument vector before execution-only options.",
-      "additionalProperties": false,
-      "required": [
-        "program",
-        "args"
-      ],
-      "properties": {
-        "program": {
-          "type": "string"
-        },
-        "args": {
-          "type": "array",
-          "items": {
-            "type": "string"
-          }
-        }
-      }
-    },
-    "ConnectPlan": {
-      "type": "object",
-      "description": "Attachment plan before session preparation. No grant values.",
-      "additionalProperties": false,
-      "required": [
-        "command",
-        "credentials",
-        "credential_sources",
-        "paths",
-        "target",
-        "instance_id",
-        "endpoint",
-        "key_path"
-      ],
-      "properties": {
-        "command": {
-          "$ref": "#/$defs/SshCommand"
-        },
-        "credentials": {
-          "$ref": "#/$defs/SshCredentialsCfg"
-        },
-        "credential_sources": {
-          "$ref": "#/$defs/SessionSources"
-        },
-        "paths": {
-          "type": "array",
-          "items": {
-            "$ref": "#/$defs/PathForward"
-          }
-        },
-        "target": {
-          "type": "string"
-        },
-        "instance_id": {
-          "$ref": "#/$defs/InstanceId"
-        },
-        "endpoint": {
-          "type": "string"
-        },
-        "key_path": {
-          "type": "string"
         }
       }
     },
@@ -1477,25 +838,23 @@
     },
     "SessionPacket": {
       "type": "object",
-      "description": "Serialized packet before base64 encoding. The local fingerprint is skipped. The packet size limit is enforced in bytes.",
+      "description": "Serialized session credential packet. The packet size limit (48 KiB) is enforced in bytes.",
       "additionalProperties": false,
       "required": [
         "generation",
         "expires",
-        "git",
         "values"
       ],
       "properties": {
         "generation": {
-          "type": "string"
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 18446744073709551615
         },
         "expires": {
           "type": "integer",
           "minimum": 0,
           "maximum": 18446744073709551615
-        },
-        "git": {
-          "type": "boolean"
         },
         "values": {
           "type": "object",
@@ -1564,225 +923,6 @@
           "maxLength": 256
         }
       }
-    },
-    "ServiceLaunch": {
-      "type": "object",
-      "additionalProperties": false,
-      "required": [
-        "nonce",
-        "enrollment",
-        "instance_name",
-        "ami_id",
-        "instance_type",
-        "subnet_id",
-        "group",
-        "market",
-        "user_data_base64"
-      ],
-      "if": {
-        "properties": {
-          "market": {
-            "const": "spot"
-          }
-        }
-      },
-      "then": {
-        "required": [
-          "spot_type"
-        ]
-      },
-      "else": {
-        "not": {
-          "required": [
-            "spot_type"
-          ]
-        }
-      },
-      "properties": {
-        "nonce": {
-          "$ref": "#/$defs/RemoteBinding/properties/nonce"
-        },
-        "enrollment": {
-          "enum": [
-            "secret",
-            "fingerprint"
-          ]
-        },
-        "instance_name": {
-          "$ref": "#/$defs/InstanceName"
-        },
-        "ami_id": {
-          "$ref": "#/$defs/AmiId"
-        },
-        "instance_type": {
-          "type": "string",
-          "minLength": 1
-        },
-        "subnet_id": {
-          "$ref": "#/$defs/SubnetId"
-        },
-        "group": {
-          "$ref": "#/$defs/SecurityGroupId"
-        },
-        "market": {
-          "$ref": "#/$defs/MarketKind"
-        },
-        "spot_type": {
-          "$ref": "#/$defs/SpotType"
-        },
-        "user_data_base64": {
-          "type": "string",
-          "minLength": 1
-        }
-      }
-    },
-    "RemoteBinding": {
-      "type": "object",
-      "additionalProperties": false,
-      "required": [
-        "provider",
-        "account",
-        "region",
-        "instance",
-        "nonce",
-        "controller",
-        "service",
-        "enrollment",
-        "state"
-      ],
-      "properties": {
-        "provider": {
-          "type": "string",
-          "minLength": 1
-        },
-        "account": {
-          "type": "string",
-          "minLength": 1
-        },
-        "region": {
-          "type": "string",
-          "minLength": 1
-        },
-        "instance": {
-          "type": "string",
-          "minLength": 1
-        },
-        "nonce": {
-          "type": "string",
-          "pattern": "^[0-9a-f]{64}$"
-        },
-        "delivery_key": {
-          "type": "string",
-          "minLength": 1,
-          "description": "Public delivery key identifier pinned for AWS pending secret enrollment."
-        },
-        "controller": {
-          "type": "string",
-          "minLength": 1
-        },
-        "service": {
-          "type": [
-            "string",
-            "null"
-          ],
-          "minLength": 1
-        },
-        "service_pqc": {
-          "type": "string",
-          "pattern": "^[0-9a-f]{64}$",
-          "description": "Lowercase hex BLAKE3 digest of the service's durable 1952-byte ML-DSA-65 public key."
-        },
-        "pairing_key": {
-          "type": "string",
-          "pattern": "^[0-9a-f]{64}$",
-          "description": "Lowercase hex 32-byte post-quantum symmetric pairing secret established via ML-KEM-768 and BLAKE3-XOF."
-        },
-        "enrollment": {
-          "$ref": "#/$defs/ServiceLaunch/properties/enrollment"
-        },
-        "state": {
-          "enum": [
-            "pending",
-            "paired",
-            "revoked"
-          ]
-        }
-      },
-      "dependentRequired": {
-        "service_pqc": [
-          "pairing_key"
-        ],
-        "pairing_key": [
-          "service_pqc"
-        ]
-      },
-      "allOf": [
-        {
-          "if": {
-            "required": [
-              "provider",
-              "state",
-              "enrollment"
-            ],
-            "properties": {
-              "provider": {
-                "const": "aws"
-              },
-              "state": {
-                "const": "pending"
-              },
-              "enrollment": {
-                "const": "secret"
-              }
-            }
-          },
-          "then": {
-            "required": [
-              "delivery_key"
-            ]
-          }
-        },
-        {
-          "if": {
-            "required": [
-              "state"
-            ],
-            "properties": {
-              "state": {
-                "const": "pending"
-              }
-            }
-          },
-          "then": {
-            "properties": {
-              "service": {
-                "type": "null"
-              }
-            },
-            "not": {
-              "anyOf": [
-                {
-                  "required": [
-                    "service_pqc"
-                  ]
-                },
-                {
-                  "required": [
-                    "pairing_key"
-                  ]
-                }
-              ]
-            }
-          },
-          "else": {
-            "properties": {
-              "service": {
-                "type": "string"
-              }
-            }
-          }
-        }
-      ]
     },
     "RemoteMachine": {
       "type": "object",

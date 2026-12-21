@@ -1,0 +1,79 @@
+# 04 — End-to-End Peer Tunnel over `kleyad`, Key Management and Attached Credentials
+
+**Status:** Draft · **Date:** 2026-12-21 · **Owner:** Ant Stanley · **Scope:** spaces
+
+**Read first:** [`../../11-credentials-and-sso.md`](../../11-credentials-and-sso.md) and [`../../core/specs/03-capability-bus-ipc.md`](../../core/specs/03-capability-bus-ipc.md).
+
+Hosts mounting the same Space form an `N:N` authenticated peer mesh on ALPN `kleya/space/1` transported by local `kleyad` while keeping Space encryption keys and end-to-end authentication strictly inside `kleya-spaced`. Operator-approved credentials and identities attach to the Space through encrypted, expiring in-memory grants rather than files inside the mount.
+
+---
+
+## Responsibilities
+
+1. Store Space root hybrid signing (`ML-DSA-65` + `Ed25519`) and master encryption keys in operator-local credential stores unlocked exclusively by `kleya` CLI without cloud KMS dependencies.
+2. Register `capability = "spaces"`, `instance = <space>`, `alpn = "kleya/space/1"`, `route_key = blake3::derive_key("kleya/space-route/1", space_id.as_bytes())`, and `auth_policy = "capability-e2e"` on `kleyad.sock` so multiple mounted Spaces coexist on one `kleyad` without leaking `SpaceId` in plaintext ALPN, and authenticate peer sessions end-to-end inside `kleya-spaced` using `SpaceGrant` (`HybridSignature`), `ML-KEM-768`, `kleyad`'s 32-byte QUIC `channel_binding`, and `k_wire_psk`.
+3. Discover peers across geographies via encrypted `peers/<endpoint_mac>.sealed` records containing `relay_url` and direct address hints passed to `kleyad`'s `DialPeer` bus RPC.
+4. Deliver verified, expiring credential presets (`github`, `agent`, `aws`, `gcp`, `azure`, `cloudflare`, `git`) and per-workspace VCS author and signing identities to agent processes in memory.
+
+---
+
+## Key management and `SpaceGrant` enrollment
+
+`kleya space init <name> --bucket <bucket>` generates a hybrid `ML-DSA-65 + Ed25519` root signing keypair (`aws_lc_rs::signature::{PqdsaKeyPair, ML_DSA_65, ML_DSA_65_SIGNING}` persisted as its 32-byte FIPS 204 seed and reconstructed via `PqdsaKeyPair::from_seed(&ML_DSA_65_SIGNING, &seed)`, plus `aws_lc_rs::signature::ED25519`; `SpaceId` is the 64-char hex `BLAKE3` digest of the canonical `HybridSigningPublicKey`) and a 32-byte Space Master Key using OS CSPRNG (`aws_lc_rs::rand::SystemRandom`), storing `KeyEnvelope` in the configured local store (`~/.config/kleya/spaces/<name>.key` at mode `0600` inside a `0700` directory for `file`, `macos-keychain` service `dev.kleya.space.<name>` with account `<space_id>`, `op` selector read via `op read <key_selector>`, or `windows-credential-manager` under WSL/Windows).
+
+Neither `kleyad` nor any `kleya-spaced` daemon ever retains the root signing private keys or raw Master Key:
+
+- Each `kleya-spaced` instance generates an ephemeral daemon-scoped `HybridSigningPublicKey` pair and `ML-KEM-768` encapsulation keypair in `Zeroizing` RAM, and queries local `kleyad` (`BusRequest::HostInfo`) for the host's `IrohEndpointId`.
+- On the operator workstation, `kleya space mount` unlocks `KeyEnvelope` once in `kleya`, queries `SpaceIpcRequest::EnrollInfo` from local `kleya-spaced` over `caps/spaces/<space>.sock`, mints a root-signed `SpaceGrant` binding `(host_endpoint_id, member_public_key)`, encapsulates the derived domain subkeys under `mlkem768_encaps_key`, sends `SpaceIpcRequest::AttachGrant` over `caps/spaces/<space>.sock`, and zeroizes the root keys before exiting.
+- On a remote Node, `kleya space attach <space> --node <handle> [--ws <ws>] [--grant-ttl-hours <hours>]` (or `kleya launch --space <space> [--ws <ws>]`) ensures `kleya-spaced` is installed and enabled via `kleyad` (`kleya/core/1`), forwards `SpaceIpcRequest::EnrollInfo` inside `CoreFrame::CapabilityControl` over the paired `kleya/core/1` session to obtain `(IrohEndpointId, HybridSigningPublicKey, mlkem768_encaps_key)`, signs a bounded `SpaceGrant` (`expires_at` default 24 hours, scoped to `<ws>` when provided), encapsulates `AttachSubkeys` (`SpaceDomainKeys` + `root_public_key` + optional `ScopedS3Credentials`) inside `sealed_subkeys_b64` under `aws_lc_rs::kem::ML_KEM_768`, and forwards `SpaceIpcRequest::AttachGrant` (carrying `SpaceConfig`, `SpaceGrant`, `mlkem768_ciphertext_b64`, and `sealed_subkeys_b64`) directly to remote `kleya-spaced` via `CoreFrame::CapabilityControl`. `kleyad` forwards the payload verbatim without decrypting Space keys or S3 credentials.
+- Remote `kleya-spaced` holds decrypted subkeys in `Zeroizing` memory. If `kleya-spaced` restarts or the Node reboots, the operator re-attaches or refreshes the grant; terminating a Node or letting `SpaceGrant.expires_at` pass revokes peer mesh admission automatically.
+
+---
+
+## Post-quantum inner peer tunnel (`kleya/space/1` over `kleyad`)
+
+`kleyad` opens dedicated per-peer QUIC connections on `kleya/space/1` and bridges each stream 1:1 over `kleyad-streams.sock`. Inside those streams, `kleya-spaced` runs an end-to-end post-quantum + symmetric tunnel so neither `kleyad` nor bare `Ed25519`/`X25519` outer transport is a single point of failure:
+
+1. **Post-quantum mutual greeting.**
+   - Dialer sends `(revision, nonce_a, mlkem768_encaps_key_a, SpaceGrant_a)` on the first bridged bidirectional control stream.
+   - Listener verifies `SpaceGrant_a` (`ML-DSA-65` and `Ed25519` must both pass against `SpaceId`, `SpaceGrant_a.member` matches `peer` from `kleyad`'s `SessionOpened`, and `now < SpaceGrant_a.expires_at`), encapsulates `(mlkem768_ct_b, ss_pq) = ML_KEM_768.encapsulate(mlkem768_encaps_key_a)`, and replies `(revision, nonce_b, mlkem768_ct_b, SpaceGrant_b)`, which the dialer verifies under the same rules.
+   - Both sides combine `channel_binding` (the 32-byte QUIC TLS 1.3 `EXPORTER-kleya-cap-v1` value delivered by `kleyad` in `SessionOpened`) into `transcript = blake3::hash(len_prefixed(b"kleya/space/1", space_id, revision_a, revision_b, nonce_a, nonce_b, mlkem768_encaps_key_a, mlkem768_ct_b, SpaceGrant_a, SpaceGrant_b, channel_binding))`, and expand 128 bytes from `BLAKE3-XOF`: `blake3::Hasher::new_keyed(&k_wire_psk).update(&ss_pq).update(transcript.as_bytes()).finalize_xof()` -> `(k_a2b_aead, k_b2a_aead, k_confirm_a, k_confirm_b)`.
+   - Both sides exchange and verify `blake3::keyed_hash(&k_confirm_*, transcript.as_bytes())` plus a domain-separated `HybridSignature` by each peer's `member_public_key` over `transcript` before admitting any Space frame. Confidentiality holds if any one of `ML-KEM-768`, `X25519`, or `k_wire_psk` holds; `kleyad` sees only AEAD ciphertext on `kleyad-streams.sock`.
+2. **Encrypted control frames (`ControlFrame` in [`canonical-types.schema.json`](canonical-types.schema.json), max 64 KiB length-prefixed CBOR sealed under `k_a2b_aead` / `k_b2a_aead` with 12-byte counter nonces).**
+   - `AnnounceSnapshot { slice, workspace, epoch, seq, snapshot_b3, inline_small_tree }`
+   - `AnnounceOpHeads { added: Vec<String>, removed: Vec<String> }`
+   - `AnnounceCredentials { generation, expires, sealed_b3 }`
+   - `RevokeCredentials { generation }`
+3. **Unidirectional role-tagged streams (claimed from `kleyad-streams.sock` and AEAD-framed under per-stream keys derived via `blake3::keyed_hash(&k_*_aead, &stream_id_le)` with sequential 12-byte big-endian frame counter nonces and a trailing authenticated zero-length EOF frame so truncated streams fail closed).**
+   - `0x01 FETCH_CHUNKS` / `0x02 CHUNK_DATA`: requester sends up to 1,024 `Blake3Digest` entries; responder streams length-framed zstd-compressed chunks.
+   - `0x03 FETCH_SNAPSHOT`: streams `.snap` bytes directly from the lease-holder before S3 packlet flush completes.
+
+---
+
+## Space-attached credentials and identities
+
+Space configuration declares public identity bindings (`SessionSources` from [`../../canonical-types.schema.json`](../../canonical-types.schema.json)) and an optional `AuthorIdentity` template (for example, `author_name = "Kleya ({workspace})"`, `author_email = "alice+{workspace}@example.com"`).
+
+- **Issuance.** `kleya space creds sync <space> --preset <preset>... [--persist-s3] [--node <handle>]` runs Kleya's two-phase `describe` and interactive stderr confirmation flow inside `kleya` CLI, verifies returned identities and expiries, packs the combined `SessionPacket` (`<= 48 KiB`), seals it under `ChaCha20-Poly1305` as `SealedCredentials`, delivers it to local or paired-Node `kleya-spaced` for broadcast over `kleya/space/1`, and optionally writes `grants/current.sealed` to S3 when `--persist-s3` is passed.
+- **Zero filesystem exposure.** `kleya-spaced` never exposes credentials as files inside the NFS mount, preventing `jj` working-copy auto-snapshots and `git add` from capturing secrets.
+- **Consumption.** `kleya space exec --ws <ws> <space> -- <program> [args...]` connects to `caps/spaces/<space>.sock`, verifies `now < packet.expires` when a `SessionPacket` is active, injects allowed preset environment variables plus `GIT_AUTHOR_NAME`, `GIT_AUTHOR_EMAIL`, `GIT_COMMITTER_NAME`, `GIT_COMMITTER_EMAIL`, `JJ_USER`, and `JJ_EMAIL`, and wires `kleya space sign-commit` (`KLEYA_SPACE`, `KLEYA_WORKSPACE`, `GIT_CONFIG_*`, `JJ_CONFIG`) for `git` and `jj` when `commit_signing` is enabled so rotating `GH_TOKEN` or credentials on the operator machine updates subsequent commands immediately.
+- **Git push, fetch, and unattended commit signing.** Unattended remote Nodes push and fetch over HTTPS using an expiring `github` (`GH_TOKEN`) grant while signing `git` and `jj` commits locally through `kleya-spaced`'s memory-only per-(workspace, epoch) `mldsa65-ed25519` subkey (`CommitSigningCert` + `CommitAttestation`, see [`02-namespace-and-vcs.md`](02-namespace-and-vcs.md#unattended-commit-signing-git-and-jj)). Live `ssh-agent` forwarding remains an explicit opt-in override only while the operator peer stays connected.
+- **Revocation.** `kleya space creds revoke <space> [--node <handle>]` instructs local or paired-Node `kleya-spaced` to delete `grants/current.sealed` from S3, zeroize its active in-memory credential packet immediately, and broadcast `RevokeCredentials` to all connected peers, which zeroize the in-memory packet upon receipt.
+
+---
+
+## Assumptions and open questions
+
+**Assumptions**
+
+- S3 access from remote Nodes uses either temporary STS/R2 credentials supplied during `kleya space attach` or an instance role scoped strictly to `s3://<bucket>/<prefix>/*` (never a Space KMS decrypt role).
+
+**Decisions**
+
+- *End-to-end Space encryption above `kleyad`.* **Keep `ML-KEM-768` + `k_wire_psk` + `SpaceGrant` authentication inside `kleya-spaced` rather than delegating Space decryption to `kleyad`.** Preserves zero-knowledge isolation in `kleyad` so Core remains a thin transport router with zero Space key material.
+- *Out-of-mount credential delivery.* **Deliver Space grants only through `caps/spaces/<space>.sock` and `kleya space exec` process environments.** Jujutsu snapshots untracked files into commit storage automatically on every command, making in-tree secret files unsafe even temporarily.
+- *Per-(workspace, epoch) hybrid commit-signing subkeys.* **Mint memory-only `mldsa65-ed25519` workspace signing subkeys attested by `CommitSigningCert`, emit native OpenSSH `SSHSIG` signatures for `git` and `jj` alongside detached post-quantum `CommitAttestation` records, and zeroize keys on lease release or epoch fencing.** Keeps unattended cloud-agent commits cryptographically attributable without forwarding a persistent operator `ssh-agent`.
+
+**Open questions**
+
+- (None at this stage.)
