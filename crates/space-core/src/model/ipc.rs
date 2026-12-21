@@ -1,0 +1,304 @@
+//! Local `0600` Unix-socket IPC request/response frames for `kleya-spaced`.
+
+use crate::{
+    error::{Result, SpaceError},
+    limits::{IPC_VERSION_V1, ML_KEM_768_CT_B64_LEN, ML_KEM_768_EK_B64_LEN},
+    model::{
+        identifiers::{
+            AuthorIdentity, Blake3Digest, CommitVcs, IrohEndpointId, LeaseMode, SpaceId, SpaceName,
+            WorkspaceName,
+        },
+        records::{HybridSigningPublicKey, SealedCredentials, SpaceConfig, SpaceGrant},
+    },
+};
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+
+/// Structured error category returned in [`SpaceIpcResponse::Error`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum SpaceIpcErrorCode {
+    /// Invalid request, arguments, or unsupported IPC version.
+    Invalid,
+    /// Workspace lease is fenced (`75`).
+    Fenced,
+    /// Missing or expired grant/authorization.
+    Unauthorized,
+    /// Space, workspace, or commit artifact not found.
+    NotFound,
+    /// Storage, NFS, or internal I/O failure.
+    Io,
+}
+
+/// Control request sent from `kleya space ...` (or forwarded via `kleyad`'s
+/// `CoreFrame::CapabilityControl`) to `kleya-spaced` over `caps/spaces/<space>.sock`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "kebab-case", deny_unknown_fields)]
+pub enum SpaceIpcRequest {
+    /// Request the daemon's `(endpoint_id, member_public_key, mlkem768_encaps_key_b64)`.
+    EnrollInfo {
+        /// Protocol version (`1`).
+        ipc_version: u32,
+    },
+    /// Deliver `SpaceConfig`, root-signed `SpaceGrant`, and `ML-KEM-768`-encapsulated subkeys.
+    AttachGrant {
+        /// Protocol version (`1`).
+        ipc_version: u32,
+        /// Public Space configuration.
+        config: Box<SpaceConfig>,
+        /// Root-signed member capability grant.
+        grant: Box<SpaceGrant>,
+        /// Base64 of the 1,088-byte `ML-KEM-768` ciphertext (1,452 chars).
+        mlkem768_ciphertext_b64: String,
+        /// Base64 of the AEAD-sealed subkey + optional scoped S3 credential bundle.
+        sealed_subkeys_b64: String,
+        /// Optional mountpoint path to mount immediately.
+        #[serde(default)]
+        mountpoint: Option<String>,
+        /// Optional workspace handle to attach immediately.
+        #[serde(default)]
+        workspace: Option<WorkspaceName>,
+        /// Optional lease mode override.
+        #[serde(default)]
+        lease_mode: Option<LeaseMode>,
+    },
+    /// Query current mount, lease, and peer connectivity status.
+    Status {
+        /// Protocol version (`1`).
+        ipc_version: u32,
+    },
+    /// Flush dirty snapshots, release leases (unless `offline`), and stop the daemon.
+    Unmount {
+        /// Protocol version (`1`).
+        ipc_version: u32,
+        /// Force unmount even if flush fails.
+        force: bool,
+        /// Skip S3 lease release while disconnected.
+        offline: bool,
+    },
+    /// Attach or take over a workspace lease.
+    WsAttach {
+        /// Protocol version (`1`).
+        ipc_version: u32,
+        /// Target workspace handle.
+        workspace: WorkspaceName,
+        /// Offline lease continuation mode.
+        mode: LeaseMode,
+        /// Explicit operator takeover flag (default `false`).
+        #[serde(default)]
+        takeover: bool,
+    },
+    /// Gracefully flush and release a leased workspace.
+    WsRelease {
+        /// Protocol version (`1`).
+        ipc_version: u32,
+        /// Target workspace handle.
+        workspace: WorkspaceName,
+    },
+    /// Request scoped environment variables for `kleya space exec`.
+    ExecEnv {
+        /// Protocol version (`1`).
+        ipc_version: u32,
+        /// Target workspace handle.
+        workspace: WorkspaceName,
+    },
+    /// Sign a Git or Jujutsu commit payload using the memory-only workspace subkey.
+    SignCommit {
+        /// Protocol version (`1`).
+        ipc_version: u32,
+        /// Target workspace handle.
+        workspace: WorkspaceName,
+        /// VCS producing the commit buffer.
+        vcs: CommitVcs,
+        /// Base64-encoded unsigned commit payload `P`.
+        payload_b64: String,
+    },
+    /// Verify a commit's `CommitSigningCert` + `CommitAttestation` + `SSHSIG` chain.
+    VerifyCommit {
+        /// Protocol version (`1`).
+        ipc_version: u32,
+        /// Revision specifier (`rev`).
+        rev: String,
+    },
+    /// Install a root-signed `SealedCredentials` packet in daemon memory (and optionally S3).
+    InstallCreds {
+        /// Protocol version (`1`).
+        ipc_version: u32,
+        /// Root-signed sealed credential packet.
+        sealed: SealedCredentials,
+        /// Persist `grants/current.sealed` to S3 when `true`.
+        persist_s3: bool,
+    },
+    /// Zeroize cached credentials and broadcast revocation.
+    RevokeCreds {
+        /// Protocol version (`1`).
+        ipc_version: u32,
+    },
+}
+
+impl SpaceIpcRequest {
+    /// Return the IPC protocol version carried by this request.
+    #[must_use]
+    pub const fn ipc_version(&self) -> u32 {
+        match self {
+            Self::EnrollInfo { ipc_version }
+            | Self::AttachGrant { ipc_version, .. }
+            | Self::Status { ipc_version }
+            | Self::Unmount { ipc_version, .. }
+            | Self::WsAttach { ipc_version, .. }
+            | Self::WsRelease { ipc_version, .. }
+            | Self::ExecEnv { ipc_version, .. }
+            | Self::SignCommit { ipc_version, .. }
+            | Self::VerifyCommit { ipc_version, .. }
+            | Self::InstallCreds { ipc_version, .. }
+            | Self::RevokeCreds { ipc_version } => *ipc_version,
+        }
+    }
+
+    /// Validate protocol version and structural field bounds.
+    pub fn validate(&self) -> Result<()> {
+        if self.ipc_version() != IPC_VERSION_V1 {
+            return Err(SpaceError::Validation {
+                reason: format!("unsupported ipc_version {}", self.ipc_version()),
+            });
+        }
+        match self {
+            Self::AttachGrant {
+                config,
+                mlkem768_ciphertext_b64,
+                sealed_subkeys_b64,
+                mountpoint,
+                ..
+            } => {
+                config.validate()?;
+                if mlkem768_ciphertext_b64.len() != ML_KEM_768_CT_B64_LEN {
+                    return Err(SpaceError::Validation {
+                        reason: format!(
+                            "mlkem768_ciphertext_b64 must be {ML_KEM_768_CT_B64_LEN} chars"
+                        ),
+                    });
+                }
+                if sealed_subkeys_b64.is_empty() {
+                    return Err(SpaceError::Validation {
+                        reason: "sealed_subkeys_b64 must not be empty".into(),
+                    });
+                }
+                if mountpoint.as_deref().is_some_and(str::is_empty) {
+                    return Err(SpaceError::Validation {
+                        reason: "mountpoint must not be empty when set".into(),
+                    });
+                }
+            }
+            Self::SignCommit { payload_b64, .. } if payload_b64.is_empty() => {
+                return Err(SpaceError::Validation {
+                    reason: "payload_b64 must not be empty".into(),
+                });
+            }
+            Self::VerifyCommit { rev, .. } if rev.is_empty() => {
+                return Err(SpaceError::Validation {
+                    reason: "rev must not be empty".into(),
+                });
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+}
+
+/// Local `0600` Unix-socket control response returned by `kleya-spaced`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "kebab-case", deny_unknown_fields)]
+pub enum SpaceIpcResponse {
+    /// Command succeeded with no extra payload.
+    Ok,
+    /// Ephemeral daemon identity and `ML-KEM-768` encapsulation key for enrollment.
+    EnrollInfo {
+        /// Host `iroh` endpoint ID reported by `kleyad`.
+        endpoint_id: IrohEndpointId,
+        /// Ephemeral daemon-scoped hybrid public key.
+        member_public_key: HybridSigningPublicKey,
+        /// Base64 of the 1,184-byte `ML-KEM-768` encapsulation key (1,580 chars).
+        mlkem768_encaps_key_b64: String,
+    },
+    /// Current mounted Space status summary.
+    Status {
+        /// Space handle.
+        space_name: SpaceName,
+        /// Cryptographic Space identity.
+        space_id: SpaceId,
+        /// Whether the loopback `NFSv3` mount is active.
+        mounted: bool,
+        /// Active mountpoint path if mounted.
+        #[serde(default)]
+        mountpoint: Option<String>,
+        /// Workspaces currently leased by this daemon.
+        leased_workspaces: Vec<WorkspaceName>,
+        /// Number of online authenticated peers.
+        online_peers: u64,
+    },
+    /// Result of signing a VCS commit buffer.
+    CommitSigned {
+        /// OpenSSH `SSHSIG` PEM armor (`-----BEGIN SSH SIGNATURE-----...`).
+        sshsig_pem: String,
+        /// Certificate ID used for signing.
+        cert_id: Blake3Digest,
+        /// `BLAKE3` digest of the unsigned commit payload `P`.
+        payload_blake3: Blake3Digest,
+    },
+    /// Result of verifying a signed commit chain.
+    CommitVerified {
+        /// Whether all three verification checks passed.
+        verified: bool,
+        /// Verified certificate ID.
+        cert_id: Blake3Digest,
+        /// Attested author identity.
+        author: AuthorIdentity,
+    },
+    /// Scoped environment variables injected into `kleya space exec`.
+    ExecEnv {
+        /// Key-value environment map.
+        env: BTreeMap<String, String>,
+    },
+    /// Structured error response.
+    Error {
+        /// Machine-readable error category.
+        code: SpaceIpcErrorCode,
+        /// Non-secret human-readable reason.
+        reason: String,
+    },
+}
+
+impl SpaceIpcResponse {
+    /// Validate structural invariants on outgoing/incoming IPC responses.
+    pub fn validate(&self) -> Result<()> {
+        match self {
+            Self::EnrollInfo {
+                mlkem768_encaps_key_b64,
+                member_public_key,
+                ..
+            } => {
+                let _ = member_public_key.decode_raw()?;
+                if mlkem768_encaps_key_b64.len() != ML_KEM_768_EK_B64_LEN {
+                    return Err(SpaceError::Validation {
+                        reason: format!(
+                            "mlkem768_encaps_key_b64 must be {ML_KEM_768_EK_B64_LEN} chars"
+                        ),
+                    });
+                }
+            }
+            Self::CommitSigned { sshsig_pem, .. } if sshsig_pem.is_empty() => {
+                return Err(SpaceError::Validation {
+                    reason: "sshsig_pem must not be empty".into(),
+                });
+            }
+            Self::CommitVerified { author, .. } => author.validate()?,
+            Self::Error { reason, .. } if reason.is_empty() => {
+                return Err(SpaceError::Validation {
+                    reason: "error reason must not be empty".into(),
+                });
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+}

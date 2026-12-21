@@ -1,0 +1,356 @@
+//! Deterministic four-slice namespace router and `.spaceignore` matcher.
+
+use crate::model::{SliceKind, WorkspaceName};
+
+/// Built-in default `.spaceignore` patterns routing build churn and local secrets to Slice 4.
+pub const DEFAULT_SPACEIGNORE_PATTERNS: [&str; 7] = [
+    "**/target/",
+    "**/node_modules/",
+    "**/.venv/",
+    "**/__pycache__/",
+    "**/.pytest_cache/",
+    "**/*.local",
+    "**/.env.local",
+];
+
+/// Relative path of the virtual read-only OpenSSH `allowed_signers` file.
+pub const VIRTUAL_ALLOWED_SIGNERS_PATH: &str = "repo/.git/kleya-space/allowed_signers";
+
+/// Routing decision for a normalized relative path inside a mounted Space.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SliceRoute {
+    /// Virtual top-level container directories (`""`, `repo`, `repo/.git`, `repo/.jj`, `ws`).
+    RootVirtual,
+    /// Slice 1: append-only content-addressed objects or immutable published artifacts.
+    UnionCas {
+        /// `true` when under `artifacts/` (publish-once, read-only once committed).
+        is_artifact: bool,
+    },
+    /// Slice 2: coordinated metadata (`repo/.git/refs`, `op_heads`, `shared/`, `allowed_signers`).
+    Coord {
+        /// `true` when path is virtual read-only `repo/.git/kleya-space/allowed_signers`.
+        read_only_virtual: bool,
+        /// `true` when creating `.lock` requires `refs/git_lock.sealed`.
+        requires_git_ref_lock: bool,
+        /// `true` when path is under `shared/` (fail-closed on offline exclusive claims).
+        is_shared: bool,
+    },
+    /// Slice 3: single-writer leased workspace checkout (`ws/<ws>/...` or `repo/.git/worktrees/<ws>/...`).
+    LeasedWorkspace(WorkspaceName),
+    /// Slice 4: host-local ignored scratch inside a leased workspace.
+    LocalScratch(WorkspaceName),
+    /// Read-only fenced recovery tree under `ws/.quarantine/...`.
+    QuarantineReadOnly,
+    /// Direct working-tree file creation inside `repo/` outside `.git/` and `.jj/` (`NFS3ERR_ACCES`).
+    ForbiddenRepoRoot,
+}
+
+impl SliceRoute {
+    /// Return the corresponding [`SliceKind`] when routed to one of the four consistency slices.
+    #[must_use]
+    pub const fn slice_kind(&self) -> Option<SliceKind> {
+        match self {
+            Self::UnionCas { .. } => Some(SliceKind::UnionCas),
+            Self::Coord { .. } => Some(SliceKind::Coord),
+            Self::LeasedWorkspace(_) => Some(SliceKind::LeasedWorkspace),
+            Self::LocalScratch(_) => Some(SliceKind::LocalScratch),
+            Self::RootVirtual | Self::QuarantineReadOnly | Self::ForbiddenRepoRoot => None,
+        }
+    }
+}
+
+/// Compiled `.spaceignore` rule set for routing Slice 4 (`LocalScratch`) paths inside a workspace.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SpaceIgnore {
+    patterns: Vec<String>,
+}
+
+impl Default for SpaceIgnore {
+    fn default() -> Self {
+        Self::with_defaults()
+    }
+}
+
+impl SpaceIgnore {
+    /// Create a rule set pre-seeded with [`DEFAULT_SPACEIGNORE_PATTERNS`].
+    #[must_use]
+    pub fn with_defaults() -> Self {
+        Self {
+            patterns: DEFAULT_SPACEIGNORE_PATTERNS
+                .iter()
+                .map(|s| (*s).to_owned())
+                .collect(),
+        }
+    }
+
+    /// Build a rule set from custom patterns (ignoring blank lines and `#` comments).
+    #[must_use]
+    pub fn from_patterns<I, S>(patterns: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: AsRef<str>,
+    {
+        let mut out = Vec::new();
+        for raw in patterns {
+            let trimmed = raw.as_ref().trim();
+            if !trimmed.is_empty() && !trimmed.starts_with('#') {
+                out.push(trimmed.to_owned());
+            }
+        }
+        Self { patterns: out }
+    }
+
+    /// Return the configured pattern list.
+    #[must_use]
+    pub fn patterns(&self) -> &[String] {
+        &self.patterns
+    }
+
+    /// Check whether `ws_rel_path` (relative to `ws/<ws>/`) matches any `.spaceignore` pattern.
+    #[must_use]
+    pub fn is_ignored(&self, ws_rel_path: &str) -> bool {
+        let norm = ws_rel_path.trim_matches('/');
+        if norm.is_empty() {
+            return false;
+        }
+        let segments: Vec<&str> = norm.split('/').collect();
+        for pat in &self.patterns {
+            if matches_pattern(pat, norm, &segments) {
+                return true;
+            }
+        }
+        false
+    }
+}
+
+fn matches_pattern(pattern: &str, path: &str, segments: &[&str]) -> bool {
+    let dir_only = pattern.ends_with('/');
+    let pat = pattern.trim_end_matches('/');
+    if let Some(rest) = pat.strip_prefix("**/") {
+        if dir_only {
+            return segments.contains(&rest);
+        }
+        if let Some(ext) = rest.strip_prefix("*.") {
+            return segments.last().is_some_and(|leaf| {
+                leaf.ends_with(&format!(".{ext}")) && leaf.len() > ext.len() + 1
+            });
+        }
+        return segments.contains(&rest);
+    }
+    if dir_only {
+        return segments.first().is_some_and(|&first| first == pat);
+    }
+    if let Some(ext) = pat.strip_prefix("*.") {
+        return segments
+            .last()
+            .is_some_and(|leaf| leaf.ends_with(&format!(".{ext}")) && leaf.len() > ext.len() + 1);
+    }
+    path == pat || path.starts_with(&format!("{pat}/"))
+}
+
+/// Normalize a Space-relative POSIX path by stripping leading/trailing slashes and `.` segments.
+#[must_use]
+pub fn normalize_rel_path(path: &str) -> String {
+    path.split('/')
+        .filter(|seg| !seg.is_empty() && *seg != ".")
+        .collect::<Vec<_>>()
+        .join("/")
+}
+
+/// Return `true` when `rel_path` is the virtual read-only `allowed_signers` file.
+#[must_use]
+pub fn is_virtual_allowed_signers(rel_path: &str) -> bool {
+    normalize_rel_path(rel_path) == VIRTUAL_ALLOWED_SIGNERS_PATH
+}
+
+/// Return `true` when creating a `.lock` file at `rel_path` requires acquiring `refs/git_lock.sealed`.
+#[must_use]
+pub fn is_git_ref_lock_path(rel_path: &str) -> bool {
+    let norm = normalize_rel_path(rel_path);
+    norm == "repo/.git/packed-refs.lock"
+        || (norm.starts_with("repo/.git/refs/")
+            && std::path::Path::new(&norm)
+                .extension()
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("lock")))
+}
+
+/// Route a Space-relative path to its consistency slice according to `02-namespace-and-vcs.md`.
+#[must_use]
+pub fn route_path(rel_path: &str, ignore: &SpaceIgnore) -> SliceRoute {
+    let norm = normalize_rel_path(rel_path);
+    if norm.is_empty()
+        || matches!(
+            norm.as_str(),
+            "repo" | "ws" | "repo/.git" | "repo/.jj" | "repo/.jj/repo"
+        )
+    {
+        return SliceRoute::RootVirtual;
+    }
+
+    // `artifacts/` -> Slice 1 UnionCas
+    if norm == "artifacts" || norm.starts_with("artifacts/") {
+        return SliceRoute::UnionCas { is_artifact: true };
+    }
+
+    // `shared/` -> Slice 2 Coord (fail-closed exclusive claims)
+    if norm == "shared" || norm.starts_with("shared/") {
+        return SliceRoute::Coord {
+            read_only_virtual: false,
+            requires_git_ref_lock: false,
+            is_shared: true,
+        };
+    }
+
+    // `ws/...`
+    if let Some(rest) = norm.strip_prefix("ws/") {
+        if rest == ".quarantine" || rest.starts_with(".quarantine/") {
+            return SliceRoute::QuarantineReadOnly;
+        }
+        let (ws_seg, sub) = rest.split_once('/').unwrap_or((rest, ""));
+        if let Ok(ws) = WorkspaceName::new(ws_seg) {
+            if !sub.is_empty() && ignore.is_ignored(sub) {
+                return SliceRoute::LocalScratch(ws);
+            }
+            return SliceRoute::LeasedWorkspace(ws);
+        }
+        return SliceRoute::RootVirtual;
+    }
+
+    // `repo/.git/...`
+    if let Some(git_rel) = norm.strip_prefix("repo/.git/") {
+        if git_rel == "objects" || git_rel.starts_with("objects/") {
+            return SliceRoute::UnionCas { is_artifact: false };
+        }
+        if let Some(wt_rest) = git_rel.strip_prefix("worktrees/") {
+            let ws_seg = wt_rest.split('/').next().unwrap_or("");
+            if let Ok(ws) = WorkspaceName::new(ws_seg) {
+                return SliceRoute::LeasedWorkspace(ws);
+            }
+            return SliceRoute::RootVirtual;
+        }
+        if git_rel == "worktrees" {
+            return SliceRoute::RootVirtual;
+        }
+        if git_rel == "kleya-space/allowed_signers" {
+            return SliceRoute::Coord {
+                read_only_virtual: true,
+                requires_git_ref_lock: false,
+                is_shared: false,
+            };
+        }
+        let requires_git_ref_lock = is_git_ref_lock_path(&norm);
+        return SliceRoute::Coord {
+            read_only_virtual: false,
+            requires_git_ref_lock,
+            is_shared: false,
+        };
+    }
+
+    // `repo/.jj/...`
+    if let Some(jj_rel) = norm.strip_prefix("repo/.jj/repo/") {
+        if jj_rel == "store"
+            || jj_rel.starts_with("store/")
+            || jj_rel == "op_store"
+            || jj_rel.starts_with("op_store/")
+            || jj_rel == "index"
+            || jj_rel.starts_with("index/")
+        {
+            return SliceRoute::UnionCas { is_artifact: false };
+        }
+        return SliceRoute::Coord {
+            read_only_virtual: false,
+            requires_git_ref_lock: false,
+            is_shared: false,
+        };
+    }
+    if norm.starts_with("repo/.jj/") {
+        return SliceRoute::Coord {
+            read_only_virtual: false,
+            requires_git_ref_lock: false,
+            is_shared: false,
+        };
+    }
+
+    // Any other path under `repo/` is forbidden working-tree creation (`NFS3ERR_ACCES`).
+    if norm.starts_with("repo/") {
+        return SliceRoute::ForbiddenRepoRoot;
+    }
+
+    SliceRoute::RootVirtual
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn routes_all_four_slices_and_guardrails() {
+        let ignore = SpaceIgnore::with_defaults();
+        let ws = WorkspaceName::new("agent-1").unwrap();
+
+        assert_eq!(
+            route_path("repo/.git/objects/ab/cdef", &ignore),
+            SliceRoute::UnionCas { is_artifact: false }
+        );
+        assert_eq!(
+            route_path("repo/.jj/repo/store/git_target", &ignore),
+            SliceRoute::UnionCas { is_artifact: false }
+        );
+        assert_eq!(
+            route_path("artifacts/v1/kleya.tar.xz", &ignore),
+            SliceRoute::UnionCas { is_artifact: true }
+        );
+        assert_eq!(
+            route_path("repo/.git/refs/heads/main.lock", &ignore),
+            SliceRoute::Coord {
+                read_only_virtual: false,
+                requires_git_ref_lock: true,
+                is_shared: false,
+            }
+        );
+        assert_eq!(
+            route_path("repo/.git/kleya-space/allowed_signers", &ignore),
+            SliceRoute::Coord {
+                read_only_virtual: true,
+                requires_git_ref_lock: false,
+                is_shared: false,
+            }
+        );
+        assert_eq!(
+            route_path("shared/tasks/claim-1", &ignore),
+            SliceRoute::Coord {
+                read_only_virtual: false,
+                requires_git_ref_lock: false,
+                is_shared: true,
+            }
+        );
+        assert_eq!(
+            route_path("ws/agent-1/src/lib.rs", &ignore),
+            SliceRoute::LeasedWorkspace(ws.clone())
+        );
+        assert_eq!(
+            route_path("repo/.git/worktrees/agent-1/index", &ignore),
+            SliceRoute::LeasedWorkspace(ws.clone())
+        );
+        assert_eq!(
+            route_path("ws/agent-1/target/debug/kleya", &ignore),
+            SliceRoute::LocalScratch(ws.clone())
+        );
+        assert_eq!(
+            route_path("ws/agent-1/web/node_modules/pkg/index.js", &ignore),
+            SliceRoute::LocalScratch(ws.clone())
+        );
+        assert_eq!(
+            route_path("ws/agent-1/.env.local", &ignore),
+            SliceRoute::LocalScratch(ws)
+        );
+        assert_eq!(
+            route_path("ws/.quarantine/agent-1@epoch-2/src/lib.rs", &ignore),
+            SliceRoute::QuarantineReadOnly
+        );
+        assert_eq!(
+            route_path("repo/README.md", &ignore),
+            SliceRoute::ForbiddenRepoRoot
+        );
+    }
+}

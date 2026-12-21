@@ -1,0 +1,36 @@
+//! Post-quantum hybrid cryptography, two-tier `BLAKE3` key schedule, `ChaCha20-Poly1305`
+//! AEAD envelopes, `ML-KEM-768` subkey encapsulation, and unattended commit signing.
+//!
+//! All primitives rely exclusively on `aws-lc-rs` and `blake3` (zero `ring`, zero internal
+//! `SHA-256`, `HMAC-SHA256`, or `HKDF-SHA256`).
+
+pub mod aead;
+pub mod commit_sign;
+pub mod hybrid;
+pub mod kdf;
+pub mod records;
+
+pub use aead::{
+    open_aead, open_credentials, open_envelope, open_local_blob, random_bytes, seal_aead,
+    seal_credentials, seal_envelope, seal_local_blob, MlKem768KeyPair, SealedSubkeyBundle,
+};
+pub use commit_sign::{
+    format_allowed_signers, format_openssh_ed25519_pubkey, sign_commit_sshsig_and_attest,
+    verify_commit_chain, SignedCommitOutput,
+};
+pub use hybrid::{
+    canonical_cbor, verify_hybrid_signature, DecodedKeyEnvelope, HybridSigningKeyPair,
+};
+pub use kdf::{
+    derive_route_key, derive_stream_key, frame_nonce, s3_keys, SpaceDomainKeys, WireSessionKeys,
+    K_LOCAL_ROOT_CTX, K_NAME_CTX, K_OBJ_ROOT_CTX, K_WIRE_PSK_CTX, SPACE_ROUTE_CTX,
+};
+pub use records::{
+    create_key_check_tag, sign_commit_attestation, sign_commit_signing_cert, sign_git_ref_lock,
+    sign_op_head_record, sign_peer_presence, sign_quarantine_record, sign_slice_root,
+    sign_snapshot_header, sign_space_grant, sign_space_manifest, sign_workspace_lease,
+    verify_commit_attestation, verify_commit_signing_cert, verify_git_ref_lock,
+    verify_key_check_tag, verify_op_head_record, verify_peer_presence, verify_quarantine_record,
+    verify_slice_root, verify_snapshot_header, verify_space_grant, verify_space_manifest,
+    verify_workspace_lease,
+};

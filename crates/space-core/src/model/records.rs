@@ -1,0 +1,966 @@
+//! Canonical data records, S3 envelopes, Merkle entries, and `kleya/space/1` control frames.
+
+use crate::{
+    error::{Result, SpaceError},
+    limits::{
+        AEAD_NONCE_BYTES, AEAD_SALT_BYTES, CACHE_MAX_GIB_DEFAULT, CACHE_MAX_GIB_MAX,
+        CACHE_MAX_GIB_MIN, CHUNK_MAX_BYTES, ED25519_PUB_B64_LEN, ED25519_PUB_BYTES,
+        ED25519_SIG_B64_LEN, ED25519_SIG_BYTES, INLINE_FILE_B64_MAX, ML_DSA_65_PUB_B64_LEN,
+        ML_DSA_65_PUB_BYTES, ML_DSA_65_SIG_B64_LEN, ML_DSA_65_SIG_BYTES, PACKLET_PREFIX_BYTES,
+    },
+    model::identifiers::{
+        AuthorIdentity, Blake3Digest, CommitVcs, GrantRole, IrohEndpointId, KeyStoreKind,
+        LeaseMode, OpId, SliceKind, SpaceId, SpaceName, VcsMode, WorkspaceName,
+    },
+};
+use base64::{engine::general_purpose::STANDARD as B64, Engine as _};
+use kleya_core::sources::SessionSources;
+use serde::{Deserialize, Serialize};
+use zeroize::{Zeroize, ZeroizeOnDrop};
+
+/// Canonical algorithm identifier for hybrid `ML-DSA-65 + Ed25519` keys and signatures.
+pub const HYBRID_ALG_MLDSA65_ED25519: &str = "mldsa65-ed25519";
+
+const fn default_cache_max_gib() -> u32 {
+    CACHE_MAX_GIB_DEFAULT
+}
+
+const fn default_commit_signing() -> bool {
+    true
+}
+
+/// Composite root or member hybrid verifying key (`ML-DSA-65` + `Ed25519`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HybridSigningPublicKey {
+    /// Must equal `"mldsa65-ed25519"`.
+    pub alg: String,
+    /// Standard base64 encoding of the 1,952-byte `ML-DSA-65` public key (2,604 chars).
+    pub mldsa65_pub_b64: String,
+    /// Standard base64 encoding of the 32-byte `Ed25519` public key (44 chars).
+    pub ed25519_pub_b64: String,
+}
+
+impl HybridSigningPublicKey {
+    /// Construct from raw `ML-DSA-65` (1,952 bytes) and `Ed25519` (32 bytes) public keys.
+    pub fn from_raw(mldsa65_pub: &[u8], ed25519_pub: &[u8]) -> Result<Self> {
+        if mldsa65_pub.len() != ML_DSA_65_PUB_BYTES {
+            return Err(SpaceError::Crypto {
+                reason: format!(
+                    "ML-DSA-65 public key must be {ML_DSA_65_PUB_BYTES} bytes, got {}",
+                    mldsa65_pub.len()
+                ),
+            });
+        }
+        if ed25519_pub.len() != ED25519_PUB_BYTES {
+            return Err(SpaceError::Crypto {
+                reason: format!(
+                    "Ed25519 public key must be {ED25519_PUB_BYTES} bytes, got {}",
+                    ed25519_pub.len()
+                ),
+            });
+        }
+        let key = Self {
+            alg: HYBRID_ALG_MLDSA65_ED25519.to_owned(),
+            mldsa65_pub_b64: B64.encode(mldsa65_pub),
+            ed25519_pub_b64: B64.encode(ed25519_pub),
+        };
+        debug_assert_eq!(key.mldsa65_pub_b64.len(), ML_DSA_65_PUB_B64_LEN);
+        debug_assert_eq!(key.ed25519_pub_b64.len(), ED25519_PUB_B64_LEN);
+        Ok(key)
+    }
+
+    /// Decode and validate both public key halves.
+    pub fn decode_raw(&self) -> Result<(Vec<u8>, [u8; ED25519_PUB_BYTES])> {
+        if self.alg != HYBRID_ALG_MLDSA65_ED25519 {
+            return Err(SpaceError::Crypto {
+                reason: format!("unsupported hybrid key algorithm '{}'", self.alg),
+            });
+        }
+        if self.mldsa65_pub_b64.len() != ML_DSA_65_PUB_B64_LEN
+            || self.ed25519_pub_b64.len() != ED25519_PUB_B64_LEN
+        {
+            return Err(SpaceError::Crypto {
+                reason: "invalid base64 length in HybridSigningPublicKey".into(),
+            });
+        }
+        let mldsa = B64
+            .decode(&self.mldsa65_pub_b64)
+            .map_err(|_| SpaceError::Crypto {
+                reason: "invalid base64 for mldsa65_pub_b64".into(),
+            })?;
+        let ed = B64
+            .decode(&self.ed25519_pub_b64)
+            .map_err(|_| SpaceError::Crypto {
+                reason: "invalid base64 for ed25519_pub_b64".into(),
+            })?;
+        if mldsa.len() != ML_DSA_65_PUB_BYTES {
+            return Err(SpaceError::Crypto {
+                reason: "decoded ML-DSA-65 public key length mismatch".into(),
+            });
+        }
+        let ed_arr: [u8; ED25519_PUB_BYTES] = ed.try_into().map_err(|_| SpaceError::Crypto {
+            reason: "decoded Ed25519 public key length mismatch".into(),
+        })?;
+        Ok((mldsa, ed_arr))
+    }
+
+    /// Derive the deterministic [`SpaceId`] for this root public key.
+    pub fn space_id(&self) -> Result<SpaceId> {
+        let (mldsa, ed) = self.decode_raw()?;
+        Ok(SpaceId::from_raw_pubkeys(&mldsa, &ed))
+    }
+
+    /// Derive the deterministic commit certificate ID:
+    /// `blake3::hash(b"kleya-space-commit-key-v1\0" || mldsa65_pub || ed25519_pub)`.
+    pub fn commit_cert_id(&self) -> Result<Blake3Digest> {
+        let (mldsa, ed) = self.decode_raw()?;
+        let mut hasher = blake3::Hasher::new();
+        hasher.update(b"kleya-space-commit-key-v1\0");
+        hasher.update(&mldsa);
+        hasher.update(&ed);
+        Ok(Blake3Digest::from_bytes(*hasher.finalize().as_bytes()))
+    }
+}
+
+/// Composite post-quantum + classical signature (`ML-DSA-65` + `Ed25519`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HybridSignature {
+    /// Must equal `"mldsa65-ed25519"`.
+    pub alg: String,
+    /// Standard base64 encoding of the 3,309-byte `ML-DSA-65` signature (4,412 chars).
+    pub mldsa65_sig_b64: String,
+    /// Standard base64 encoding of the 64-byte `Ed25519` signature (88 chars).
+    pub ed25519_sig_b64: String,
+}
+
+impl HybridSignature {
+    /// Construct from raw signature bytes.
+    pub fn from_raw(mldsa65_sig: &[u8], ed25519_sig: &[u8]) -> Result<Self> {
+        if mldsa65_sig.len() != ML_DSA_65_SIG_BYTES || ed25519_sig.len() != ED25519_SIG_BYTES {
+            return Err(SpaceError::Crypto {
+                reason: "invalid raw signature lengths".into(),
+            });
+        }
+        let sig = Self {
+            alg: HYBRID_ALG_MLDSA65_ED25519.to_owned(),
+            mldsa65_sig_b64: B64.encode(mldsa65_sig),
+            ed25519_sig_b64: B64.encode(ed25519_sig),
+        };
+        debug_assert_eq!(sig.mldsa65_sig_b64.len(), ML_DSA_65_SIG_B64_LEN);
+        debug_assert_eq!(sig.ed25519_sig_b64.len(), ED25519_SIG_B64_LEN);
+        Ok(sig)
+    }
+
+    /// Decode and validate both raw signature halves.
+    pub fn decode_raw(&self) -> Result<(Vec<u8>, [u8; ED25519_SIG_BYTES])> {
+        if self.alg != HYBRID_ALG_MLDSA65_ED25519 {
+            return Err(SpaceError::SignatureInvalid {
+                reason: format!("unsupported signature algorithm '{}'", self.alg),
+            });
+        }
+        if self.mldsa65_sig_b64.len() != ML_DSA_65_SIG_B64_LEN
+            || self.ed25519_sig_b64.len() != ED25519_SIG_B64_LEN
+        {
+            return Err(SpaceError::SignatureInvalid {
+                reason: "invalid base64 length in HybridSignature".into(),
+            });
+        }
+        let mldsa =
+            B64.decode(&self.mldsa65_sig_b64)
+                .map_err(|_| SpaceError::SignatureInvalid {
+                    reason: "invalid base64 for mldsa65_sig_b64".into(),
+                })?;
+        let ed = B64
+            .decode(&self.ed25519_sig_b64)
+            .map_err(|_| SpaceError::SignatureInvalid {
+                reason: "invalid base64 for ed25519_sig_b64".into(),
+            })?;
+        if mldsa.len() != ML_DSA_65_SIG_BYTES {
+            return Err(SpaceError::SignatureInvalid {
+                reason: "decoded ML-DSA-65 signature length mismatch".into(),
+            });
+        }
+        let ed_arr: [u8; ED25519_SIG_BYTES] =
+            ed.try_into().map_err(|_| SpaceError::SignatureInvalid {
+                reason: "decoded Ed25519 signature length mismatch".into(),
+            })?;
+        Ok((mldsa, ed_arr))
+    }
+}
+
+/// Local per-Space configuration record.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SpaceConfig {
+    /// Local Space handle.
+    pub space_name: SpaceName,
+    /// Cryptographic Space identity.
+    pub space_id: SpaceId,
+    /// S3 bucket name.
+    pub bucket: String,
+    /// Optional key prefix within the bucket (empty string when unset).
+    pub prefix: String,
+    /// Optional custom S3-compatible endpoint URI (e.g. R2, Tigris, `MinIO`).
+    #[serde(default)]
+    pub endpoint_url: Option<String>,
+    /// Optional S3 region name.
+    #[serde(default)]
+    pub region: Option<String>,
+    /// Operator keyring backend holding [`KeyEnvelope`].
+    pub key_store: KeyStoreKind,
+    /// Key selector (required when `key_store == KeyStoreKind::Op`).
+    #[serde(default)]
+    pub key_selector: Option<String>,
+    /// Local `NVMe` chunk LRU budget in GiB (`1..=16384`, default `20`).
+    #[serde(default = "default_cache_max_gib")]
+    pub cache_max_gib: u32,
+    /// Enable unattended per-(workspace, epoch) commit signing (default `true`).
+    #[serde(default = "default_commit_signing")]
+    pub commit_signing: bool,
+    /// Public session credential source declarations.
+    #[serde(default)]
+    pub credential_sources: SessionSources,
+    /// Optional per-workspace VCS author template.
+    #[serde(default)]
+    pub author_template: Option<AuthorIdentity>,
+}
+
+impl SpaceConfig {
+    /// Validate configuration invariants required by the canonical schema.
+    pub fn validate(&self) -> Result<()> {
+        if self.bucket.is_empty() {
+            return Err(SpaceError::Validation {
+                reason: "bucket must not be empty".into(),
+            });
+        }
+        if !(CACHE_MAX_GIB_MIN..=CACHE_MAX_GIB_MAX).contains(&self.cache_max_gib) {
+            return Err(SpaceError::Validation {
+                reason: format!(
+                    "cache_max_gib must be in {CACHE_MAX_GIB_MIN}..={CACHE_MAX_GIB_MAX}"
+                ),
+            });
+        }
+        if self.key_store == KeyStoreKind::Op
+            && self.key_selector.as_deref().is_none_or(str::is_empty)
+        {
+            return Err(SpaceError::Validation {
+                reason: "key_selector is required when key_store is 'op'".into(),
+            });
+        }
+        if let Some(region) = &self.region {
+            if region.is_empty() {
+                return Err(SpaceError::Validation {
+                    reason: "region must not be empty when specified".into(),
+                });
+            }
+        }
+        if let Some(author) = &self.author_template {
+            author.validate()?;
+        }
+        kleya_core::sources::validate(&self.credential_sources).map_err(|e| {
+            SpaceError::Validation {
+                reason: e.to_string(),
+            }
+        })?;
+        Ok(())
+    }
+}
+
+/// Local operator keyring record storing 32-byte FIPS 204 `ML-DSA-65` and `Ed25519` seeds
+/// alongside the 32-byte Space Master Key (`< 400` bytes JSON, safe for Windows Credential Manager).
+#[derive(Clone, Serialize, Deserialize, Zeroize, ZeroizeOnDrop)]
+#[serde(deny_unknown_fields)]
+pub struct KeyEnvelope {
+    /// Envelope schema version (must be `1`).
+    pub version: u32,
+    /// Space cryptographic identity.
+    #[zeroize(skip)]
+    pub space_id: SpaceId,
+    /// Base64 of the 32-byte FIPS 204 `ML-DSA-65` seed.
+    pub mldsa65_seed_b64: String,
+    /// Base64 of the 32-byte `Ed25519` seed.
+    pub ed25519_seed_b64: String,
+    /// Base64 of the 32-byte Space Master AEAD key.
+    pub master_aead_key_b64: String,
+    /// Optional base64 of the 32-byte persistent local-disk cache salt.
+    #[serde(default)]
+    pub local_disk_salt_b64: Option<String>,
+}
+
+impl std::fmt::Debug for KeyEnvelope {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("KeyEnvelope")
+            .field("version", &self.version)
+            .field("space_id", &self.space_id)
+            .field("mldsa65_seed_b64", &"<redacted>")
+            .field("ed25519_seed_b64", &"<redacted>")
+            .field("master_aead_key_b64", &"<redacted>")
+            .field(
+                "local_disk_salt_b64",
+                &self.local_disk_salt_b64.as_ref().map(|_| "<redacted>"),
+            )
+            .finish()
+    }
+}
+
+/// Self-contained `ChaCha20-Poly1305` AEAD envelope wrapping S3 control records.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SealedEnvelope {
+    /// Envelope version (`1`).
+    pub version: u32,
+    /// Base64 of the 32-byte random per-object salt (44 chars).
+    pub salt_b64: String,
+    /// Base64 of the 12-byte random nonce (16 chars).
+    pub nonce_b64: String,
+    /// Base64 of the AEAD ciphertext + 16-byte Poly1305 tag.
+    pub ciphertext_b64: String,
+}
+
+impl SealedEnvelope {
+    /// Decode and validate salt, nonce, and ciphertext lengths.
+    pub fn decode_parts(&self) -> Result<([u8; AEAD_SALT_BYTES], [u8; AEAD_NONCE_BYTES], Vec<u8>)> {
+        if self.version != 1 {
+            return Err(SpaceError::Crypto {
+                reason: format!("unsupported SealedEnvelope version {}", self.version),
+            });
+        }
+        let salt_vec = B64.decode(&self.salt_b64).map_err(|_| SpaceError::Crypto {
+            reason: "invalid base64 salt in SealedEnvelope".into(),
+        })?;
+        let nonce_vec = B64
+            .decode(&self.nonce_b64)
+            .map_err(|_| SpaceError::Crypto {
+                reason: "invalid base64 nonce in SealedEnvelope".into(),
+            })?;
+        let ciphertext = B64
+            .decode(&self.ciphertext_b64)
+            .map_err(|_| SpaceError::Crypto {
+                reason: "invalid base64 ciphertext in SealedEnvelope".into(),
+            })?;
+        let salt: [u8; AEAD_SALT_BYTES] = salt_vec.try_into().map_err(|_| SpaceError::Crypto {
+            reason: "SealedEnvelope salt must be 32 bytes".into(),
+        })?;
+        let nonce: [u8; AEAD_NONCE_BYTES] =
+            nonce_vec.try_into().map_err(|_| SpaceError::Crypto {
+                reason: "SealedEnvelope nonce must be 12 bytes".into(),
+            })?;
+        if ciphertext.is_empty() {
+            return Err(SpaceError::Crypto {
+                reason: "SealedEnvelope ciphertext must not be empty".into(),
+            });
+        }
+        Ok((salt, nonce, ciphertext))
+    }
+}
+
+/// Root Space metadata decrypted from `manifest.sealed`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SpaceManifest {
+    /// Manifest version (`1`).
+    pub version: u32,
+    /// Cryptographic Space identity matching `BLAKE3(root_public_key)`.
+    pub space_id: SpaceId,
+    /// Local Space handle.
+    pub space_name: SpaceName,
+    /// Root hybrid verifying key.
+    pub root_public_key: HybridSigningPublicKey,
+    /// Enabled VCS integration mode.
+    pub vcs: VcsMode,
+    /// Unix creation timestamp.
+    pub created_at: u64,
+    /// Base64 AEAD verification tag proving knowledge of `k_obj_root`.
+    pub key_check_b64: String,
+    /// Default `.spaceignore` patterns.
+    pub default_ignore: Vec<String>,
+    /// Root hybrid signature over the canonical CBOR payload.
+    pub signature: HybridSignature,
+}
+
+/// Root-signed capability authorizing a peer endpoint to join a Space.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SpaceGrant {
+    /// Grant schema version (`1`).
+    pub version: u32,
+    /// Target Space identity.
+    pub space_id: SpaceId,
+    /// Bound `iroh` endpoint identifier.
+    pub member: IrohEndpointId,
+    /// Ephemeral daemon-scoped hybrid verifying key for `member`.
+    pub member_public_key: HybridSigningPublicKey,
+    /// Authorized role (`writer` or `reader`).
+    pub role: GrantRole,
+    /// Allowed workspace list; empty on `Writer` grants authorizes all workspaces.
+    pub workspaces: Vec<WorkspaceName>,
+    /// Unix issuance timestamp.
+    pub issued_at: u64,
+    /// Unix expiration timestamp.
+    pub expires_at: u64,
+    /// Root hybrid signature.
+    pub signature: HybridSignature,
+}
+
+impl SpaceGrant {
+    /// Check whether this grant permits mutating `workspace`.
+    #[must_use]
+    pub fn allows_workspace_write(&self, workspace: &WorkspaceName) -> bool {
+        self.role == GrantRole::Writer
+            && (self.workspaces.is_empty() || self.workspaces.contains(workspace))
+    }
+}
+
+/// Per-node encrypted peer discovery record from `peers/<endpoint_mac>.sealed`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PeerPresence {
+    /// Target Space identity.
+    pub space_id: SpaceId,
+    /// Advertising peer endpoint identifier.
+    pub endpoint_id: IrohEndpointId,
+    /// Advertising peer's hybrid public key.
+    pub member_public_key: HybridSigningPublicKey,
+    /// Optional root-signed grant (absent when signed directly by root key).
+    #[serde(default)]
+    pub grant: Option<SpaceGrant>,
+    /// Optional relay URL hint for direct `DialPeer`.
+    #[serde(default)]
+    pub relay_url: Option<String>,
+    /// Direct socket address hints.
+    #[serde(default)]
+    pub direct_addrs: Vec<String>,
+    /// Workspaces currently leased by this peer.
+    pub leased_workspaces: Vec<WorkspaceName>,
+    /// Unix update timestamp.
+    pub updated_at: u64,
+    /// Member hybrid signature.
+    pub signature: HybridSignature,
+}
+
+/// Persistent S3 CAS workspace lease record from `leases/ws-<ws_mac>.sealed`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WorkspaceLease {
+    /// Target Space identity.
+    pub space_id: SpaceId,
+    /// Workspace handle.
+    pub workspace: WorkspaceName,
+    /// Current lease holder endpoint (`None` when released).
+    pub holder: Option<IrohEndpointId>,
+    /// Current lease holder public key (`None` iff `holder` is `None`).
+    pub holder_public_key: Option<HybridSigningPublicKey>,
+    /// Strictly monotonic fencing epoch (`>= 1`).
+    pub epoch: u64,
+    /// Offline write policy.
+    pub mode: LeaseMode,
+    /// VCS mode for this workspace.
+    pub vcs: VcsMode,
+    /// Latest committed workspace `SnapshotHeader` digest.
+    pub root_snapshot: Blake3Digest,
+    /// Unix update timestamp.
+    pub updated_at: u64,
+    /// Signer public key (root or authorized writer).
+    pub signer_public_key: HybridSigningPublicKey,
+    /// Optional writer grant authorizing `signer_public_key`.
+    #[serde(default)]
+    pub grant: Option<SpaceGrant>,
+    /// Hybrid signature.
+    pub signature: HybridSignature,
+}
+
+impl WorkspaceLease {
+    /// Validate structural invariants (`epoch >= 1`, holder/key presence matches).
+    pub fn validate_shape(&self) -> Result<()> {
+        if self.epoch == 0 {
+            return Err(SpaceError::Validation {
+                reason: "WorkspaceLease.epoch must be >= 1".into(),
+            });
+        }
+        if self.holder.is_none() != self.holder_public_key.is_none() {
+            return Err(SpaceError::Validation {
+                reason: "WorkspaceLease holder and holder_public_key must both be null or non-null"
+                    .into(),
+            });
+        }
+        Ok(())
+    }
+}
+
+/// S3 CAS head pointer for `roots/union_cas.sealed` or `roots/coord.sealed`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SliceRoot {
+    /// Target Space identity.
+    pub space_id: SpaceId,
+    /// Must be `UnionCas` or `Coord`.
+    pub slice: SliceKind,
+    /// Monotonic sequence counter (`>= 1`).
+    pub seq: u64,
+    /// Latest slice `SnapshotHeader` digest.
+    pub root_snapshot: Blake3Digest,
+    /// Unix update timestamp.
+    pub updated_at: u64,
+    /// Authoring endpoint identifier.
+    pub author_endpoint: IrohEndpointId,
+    /// Signer public key.
+    pub signer_public_key: HybridSigningPublicKey,
+    /// Optional writer grant.
+    #[serde(default)]
+    pub grant: Option<SpaceGrant>,
+    /// Hybrid signature.
+    pub signature: HybridSignature,
+}
+
+impl SliceRoot {
+    /// Validate slice kind and monotonic sequence lower bound.
+    pub fn validate_shape(&self) -> Result<()> {
+        if !matches!(self.slice, SliceKind::UnionCas | SliceKind::Coord) {
+            return Err(SpaceError::Validation {
+                reason: "SliceRoot.slice must be 'union-cas' or 'coord'".into(),
+            });
+        }
+        if self.seq == 0 {
+            return Err(SpaceError::Validation {
+                reason: "SliceRoot.seq must be >= 1".into(),
+            });
+        }
+        Ok(())
+    }
+}
+
+/// Signed Jujutsu operation-head marker decrypted from `refs/op_heads/<op_mac>.sealed`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct OpHeadRecord {
+    /// Target Space identity.
+    pub space_id: SpaceId,
+    /// Jujutsu operation ID.
+    pub op_id: OpId,
+    /// Publishing workspace handle.
+    pub workspace: WorkspaceName,
+    /// Unix creation timestamp.
+    pub created_at: u64,
+    /// Signer public key.
+    pub signer_public_key: HybridSigningPublicKey,
+    /// Optional writer grant.
+    #[serde(default)]
+    pub grant: Option<SpaceGrant>,
+    /// Hybrid signature.
+    pub signature: HybridSignature,
+}
+
+/// Byte-range reference to a single content-addressed `FastCDC` chunk.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ChunkRef {
+    /// Starting byte offset within the file.
+    pub offset: u64,
+    /// Plaintext byte length (`1..=262_144`).
+    pub len: u32,
+    /// `BLAKE3` digest of the chunk plaintext.
+    pub blake3: Blake3Digest,
+}
+
+impl ChunkRef {
+    /// Validate chunk length bounds.
+    pub fn validate(&self) -> Result<()> {
+        let len = self.len as usize;
+        if len == 0 || len > CHUNK_MAX_BYTES {
+            return Err(SpaceError::Validation {
+                reason: format!("ChunkRef.len must be in 1..={CHUNK_MAX_BYTES}, got {len}"),
+            });
+        }
+        Ok(())
+    }
+}
+
+/// Payload representation for an [`InodeEntry`] in a directory Merkle tree.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "kebab-case", deny_unknown_fields)]
+pub enum InodePayload {
+    /// Small regular file (`<= 4_096` bytes) stored inline in the snapshot.
+    Inline {
+        /// Base64-encoded file contents (max 5,464 chars).
+        data_b64: String,
+    },
+    /// Medium regular file (`4_097..=65_536` bytes) stored as one chunk.
+    SingleChunk {
+        /// `BLAKE3` digest of the file chunk.
+        blake3: Blake3Digest,
+    },
+    /// Large regular file (`> 65_536` bytes) indexed by a `Vec<ChunkRef>` manifest.
+    Chunked {
+        /// `BLAKE3` digest of the canonical CBOR `Vec<ChunkRef>` manifest.
+        manifest_blake3: Blake3Digest,
+    },
+    /// Symbolic link.
+    Symlink {
+        /// Link target path string (non-empty).
+        target: String,
+    },
+    /// Directory pointing to a child `Vec<InodeEntry>` table.
+    Dir {
+        /// `BLAKE3` digest of the sorted child `Vec<InodeEntry>` table.
+        children_blake3: Blake3Digest,
+    },
+}
+
+/// Single entry inside a Merkle directory table.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct InodeEntry {
+    /// Entry filename (non-empty, contains neither `/` nor `\0`).
+    pub name: String,
+    /// POSIX mode bits.
+    pub mode: u32,
+    /// File byte size (`0` for directories unless tracking metadata size).
+    pub size: u64,
+    /// Modification timestamp in nanoseconds since Unix epoch.
+    pub mtime_ns: u64,
+    /// Typed payload pointer.
+    pub payload: InodePayload,
+}
+
+impl InodeEntry {
+    /// Validate filename and payload bounds.
+    pub fn validate(&self) -> Result<()> {
+        if self.name.is_empty() || self.name.contains('/') || self.name.contains('\0') {
+            return Err(SpaceError::Validation {
+                reason: "InodeEntry.name must be non-empty without '/' or NUL".into(),
+            });
+        }
+        match &self.payload {
+            InodePayload::Inline { data_b64 } if data_b64.len() > INLINE_FILE_B64_MAX => {
+                return Err(SpaceError::PayloadTooLarge {
+                    kind: "inline file base64",
+                    bytes: data_b64.len(),
+                    max: INLINE_FILE_B64_MAX,
+                });
+            }
+            InodePayload::Symlink { target } if target.is_empty() => {
+                return Err(SpaceError::Validation {
+                    reason: "symlink target must not be empty".into(),
+                });
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+}
+
+/// Signed root descriptor for a non-scratch slice revision.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SnapshotHeader {
+    /// Target Space identity.
+    pub space_id: SpaceId,
+    /// Slice kind (`union-cas`, `coord`, or `leased-workspace`).
+    pub slice: SliceKind,
+    /// Workspace handle (`Some` iff `slice == LeasedWorkspace`).
+    #[serde(default)]
+    pub workspace: Option<WorkspaceName>,
+    /// Lease epoch (`>= 1` for `LeasedWorkspace`, `0` otherwise).
+    pub epoch: u64,
+    /// Monotonic snapshot sequence number (`>= 1`).
+    pub seq: u64,
+    /// Optional predecessor snapshot digest.
+    #[serde(default)]
+    pub parent_snapshot: Option<Blake3Digest>,
+    /// Root directory `children_blake3` digest.
+    pub root_tree: Blake3Digest,
+    /// Unix creation timestamp.
+    pub created_at: u64,
+    /// Authoring peer endpoint ID.
+    pub author_endpoint: IrohEndpointId,
+    /// Signer public key.
+    pub signer_public_key: HybridSigningPublicKey,
+    /// Optional writer grant.
+    #[serde(default)]
+    pub grant: Option<SpaceGrant>,
+    /// Hybrid signature.
+    pub signature: HybridSignature,
+}
+
+impl SnapshotHeader {
+    /// Enforce schema invariants coupling `slice`, `workspace`, `epoch`, and `seq`.
+    pub fn validate_shape(&self) -> Result<()> {
+        if self.seq == 0 {
+            return Err(SpaceError::Validation {
+                reason: "SnapshotHeader.seq must be >= 1".into(),
+            });
+        }
+        match self.slice {
+            SliceKind::LeasedWorkspace => {
+                if self.workspace.is_none() || self.epoch == 0 {
+                    return Err(SpaceError::Validation {
+                        reason: "leased-workspace snapshot requires workspace and epoch >= 1"
+                            .into(),
+                    });
+                }
+            }
+            SliceKind::UnionCas | SliceKind::Coord => {
+                if self.workspace.is_some() || self.epoch != 0 {
+                    return Err(SpaceError::Validation {
+                        reason: "non-workspace snapshot requires workspace=null and epoch=0".into(),
+                    });
+                }
+            }
+            SliceKind::LocalScratch => {
+                return Err(SpaceError::Validation {
+                    reason: "local-scratch slice cannot be snapshotted".into(),
+                });
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Chunk offset index entry stored inside an encrypted `.spack` [`PackletHeader`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PackletIndexEntry {
+    /// Expected `BLAKE3` digest of the uncompressed chunk plaintext.
+    pub chunk: Blake3Digest,
+    /// Byte offset of the AEAD-sealed chunk frame within the `.spack` object (`>= 40`).
+    pub frame_offset: u64,
+    /// Byte length of the AEAD-sealed chunk frame (`>= 17`, i.e. >= 1 byte + 16-byte tag).
+    pub frame_len: u32,
+    /// Uncompressed chunk byte length (`1..=262_144`).
+    pub uncompressed_len: u32,
+}
+
+impl PackletIndexEntry {
+    /// Validate byte offsets and length bounds.
+    pub fn validate(&self) -> Result<()> {
+        if self.frame_offset < PACKLET_PREFIX_BYTES as u64 {
+            return Err(SpaceError::Validation {
+                reason: "PackletIndexEntry.frame_offset must be >= 40".into(),
+            });
+        }
+        if self.frame_len < 17 {
+            return Err(SpaceError::Validation {
+                reason: "PackletIndexEntry.frame_len must be >= 17".into(),
+            });
+        }
+        let ulen = self.uncompressed_len as usize;
+        if ulen == 0 || ulen > CHUNK_MAX_BYTES {
+            return Err(SpaceError::Validation {
+                reason: format!(
+                    "PackletIndexEntry.uncompressed_len must be in 1..={CHUNK_MAX_BYTES}"
+                ),
+            });
+        }
+        Ok(())
+    }
+}
+
+/// Encrypted header table at byte offset 40 of every `.spack` packlet object.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PackletHeader {
+    /// Packlet format version (`1`).
+    pub version: u32,
+    /// Deterministic packlet digest:
+    /// `blake3::hash(b"kleya-space-packlet-v1\0" || object_salt || entries[0].chunk || ...)`.
+    pub packlet_blake3: Blake3Digest,
+    /// Ordered list of chunk frames (frame `i` uses 12-byte big-endian nonce `i + 1`).
+    pub entries: Vec<PackletIndexEntry>,
+}
+
+/// Root-signed `ChaCha20-Poly1305` sealed `SessionPacket` for Space-attached credentials.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SealedCredentials {
+    /// Packet version (`1`).
+    pub version: u32,
+    /// Target Space identity.
+    pub space_id: SpaceId,
+    /// Monotonic credential generation identifier.
+    pub generation: u64,
+    /// Unix expiration timestamp.
+    pub expires: u64,
+    /// Base64 of 32-byte salt used to derive `k_creds = blake3::keyed_hash(&k_obj_root, &salt)`.
+    pub salt_b64: String,
+    /// Base64 of 12-byte AEAD nonce.
+    pub nonce_b64: String,
+    /// Base64 of AEAD ciphertext + tag sealing the serialized `SessionPacket`.
+    pub ciphertext_b64: String,
+    /// Root hybrid signature.
+    pub signature: HybridSignature,
+}
+
+/// Operator- or writer-grant-attested per-(workspace, epoch) commit-signing certificate.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CommitSigningCert {
+    /// Certificate format version (`1`).
+    pub version: u32,
+    /// `blake3::hash(b"kleya-space-commit-key-v1\0" || mldsa65_pub || ed25519_pub)`.
+    pub cert_id: Blake3Digest,
+    /// Target Space identity.
+    pub space_id: SpaceId,
+    /// Bound workspace handle.
+    pub workspace: WorkspaceName,
+    /// Bound workspace lease epoch (`>= 1`).
+    pub epoch: u64,
+    /// Holding peer endpoint identifier.
+    pub holder: IrohEndpointId,
+    /// Verified VCS author identity.
+    pub author: AuthorIdentity,
+    /// Ephemeral per-(workspace, epoch) hybrid commit-signing public key.
+    pub commit_public_key: HybridSigningPublicKey,
+    /// Unix issuance timestamp.
+    pub issued_at: u64,
+    /// Unix expiration timestamp (capped by `SpaceGrant.expires_at` if present).
+    pub expires_at: u64,
+    /// Attesting signer public key.
+    pub signer_public_key: HybridSigningPublicKey,
+    /// Optional writer grant authorizing `signer_public_key`.
+    #[serde(default)]
+    pub grant: Option<SpaceGrant>,
+    /// Hybrid signature by `signer_public_key`.
+    pub signature: HybridSignature,
+}
+
+/// Detached post-quantum `mldsa65-ed25519` commit attestation paired with OpenSSH `SSHSIG`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CommitAttestation {
+    /// Attestation format version (`1`).
+    pub version: u32,
+    /// Target Space identity.
+    pub space_id: SpaceId,
+    /// Workspace handle.
+    pub workspace: WorkspaceName,
+    /// Lease epoch (`>= 1`).
+    pub epoch: u64,
+    /// Referenced [`CommitSigningCert::cert_id`].
+    pub cert_id: Blake3Digest,
+    /// VCS engine (`jj` or `git`).
+    pub vcs: CommitVcs,
+    /// `BLAKE3` digest of the unsigned commit payload `P`.
+    pub payload_blake3: Blake3Digest,
+    /// `BLAKE3` digest of the emitted OpenSSH `SSHSIG` PEM armor.
+    pub sshsig_blake3: Blake3Digest,
+    /// Optional VCS commit ID hex (`40..=128` lowercase hex chars).
+    #[serde(default)]
+    pub commit_id: Option<String>,
+    /// Unix creation timestamp.
+    pub created_at: u64,
+    /// Hybrid signature by `CommitSigningCert.commit_public_key`.
+    pub signature: HybridSignature,
+}
+
+/// Short-lived S3 lock record coordinating `.git/refs` updates (`refs/git_lock.sealed`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GitRefLock {
+    /// Target Space identity.
+    pub space_id: SpaceId,
+    /// Lock holder endpoint ID.
+    pub holder: IrohEndpointId,
+    /// Lock holder workspace.
+    pub workspace: WorkspaceName,
+    /// Unix acquisition timestamp.
+    pub acquired_at: u64,
+    /// Unix stale expiry ceiling (`acquired_at + GIT_LOCK_TTL_SECONDS`).
+    pub expires_at: u64,
+    /// Signer public key.
+    pub signer_public_key: HybridSigningPublicKey,
+    /// Optional writer grant.
+    #[serde(default)]
+    pub grant: Option<SpaceGrant>,
+    /// Hybrid signature.
+    pub signature: HybridSignature,
+}
+
+/// Recovery pointer published when a fenced host preserves orphaned offline workspace edits.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct QuarantineRecord {
+    /// Target Space identity.
+    pub space_id: SpaceId,
+    /// Workspace handle.
+    pub workspace: WorkspaceName,
+    /// Fenced local epoch (`>= 1`).
+    pub fenced_epoch: u64,
+    /// Winning remote epoch (`>= 2` and `> fenced_epoch`).
+    pub winning_epoch: u64,
+    /// Fenced host endpoint ID.
+    pub holder: IrohEndpointId,
+    /// Digest of the preserved orphaned `SnapshotHeader`.
+    pub orphaned_snapshot: Blake3Digest,
+    /// Unix creation timestamp.
+    pub created_at: u64,
+    /// Signer public key.
+    pub signer_public_key: HybridSigningPublicKey,
+    /// Optional writer grant.
+    #[serde(default)]
+    pub grant: Option<SpaceGrant>,
+    /// Hybrid signature.
+    pub signature: HybridSignature,
+}
+
+impl QuarantineRecord {
+    /// Validate epoch ordering invariants.
+    pub fn validate_shape(&self) -> Result<()> {
+        if self.fenced_epoch == 0
+            || self.winning_epoch < 2
+            || self.winning_epoch <= self.fenced_epoch
+        {
+            return Err(SpaceError::Validation {
+                reason:
+                    "QuarantineRecord requires fenced_epoch >= 1 and winning_epoch > fenced_epoch"
+                        .into(),
+            });
+        }
+        Ok(())
+    }
+}
+
+/// Encrypted length-prefixed CBOR control frame exchanged over `kleya/space/1`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "kebab-case", deny_unknown_fields)]
+pub enum ControlFrame {
+    /// Announce a newly published snapshot header.
+    AnnounceSnapshot {
+        /// Slice kind (`union-cas`, `coord`, or `leased-workspace`).
+        slice: SliceKind,
+        /// Workspace handle (`Some` iff `leased-workspace`).
+        #[serde(default)]
+        workspace: Option<WorkspaceName>,
+        /// Lease epoch (`>= 1` iff `leased-workspace`, `0` otherwise).
+        epoch: u64,
+        /// Monotonic sequence number (`>= 1`).
+        seq: u64,
+        /// Snapshot header digest.
+        snapshot_b3: Blake3Digest,
+        /// Optional inline base64-encoded sealed `.snap` payload.
+        #[serde(default)]
+        inline_small_tree: Option<String>,
+    },
+    /// Broadcast `jj` operation head additions and removals.
+    AnnounceOpHeads {
+        /// Newly created `jj` op IDs.
+        added: Vec<OpId>,
+        /// Superseded `jj` op IDs.
+        removed: Vec<OpId>,
+    },
+    /// Notify peers of a newly sealed credential packet generation.
+    AnnounceCredentials {
+        /// Credential generation counter.
+        generation: u64,
+        /// Unix expiration timestamp.
+        expires: u64,
+        /// Digest of the sealed credential packet.
+        sealed_b3: Blake3Digest,
+    },
+    /// Instruct peers to zeroize cached credentials up to `generation`.
+    RevokeCredentials {
+        /// Revoked generation counter.
+        generation: u64,
+    },
+}

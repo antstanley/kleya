@@ -1,0 +1,27 @@
+//! `space-core`: pure domain model, post-quantum hybrid cryptography,
+//! `FastCDC` chunking, BLAKE3 Merkle snapshots, `.spack` packlets, slice routing,
+//! workspace lease state machines, and deterministic multi-geo partition fakes.
+//!
+//! This crate has zero `iroh`, S3 HTTP, OS mount, `ring`, or internal `SHA-256`
+//! dependencies.
+
+#![allow(
+    clippy::missing_errors_doc,
+    clippy::missing_panics_doc,
+    clippy::module_name_repetitions
+)]
+
+pub mod chunker;
+pub mod crypto;
+pub mod error;
+pub mod fakes;
+pub mod leases;
+pub mod limits;
+pub mod merkle;
+pub mod model;
+pub mod packlet;
+pub mod ports;
+pub mod slices;
+pub mod vcs;
+
+pub use error::{Result, SpaceError, SpaceExitCode};
