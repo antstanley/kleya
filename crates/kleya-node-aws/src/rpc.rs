@@ -669,7 +669,7 @@ mod tests {
     }
 
     impl FakeBackend {
-        fn sample_node(&self, id: &str, state: ProviderNodeState) -> ProviderNode {
+        fn sample_node(id: &str, state: ProviderNodeState) -> ProviderNode {
             ProviderNode {
                 provider: "aws".into(),
                 scope: "123456789012/eu-west-1".into(),
@@ -705,7 +705,7 @@ mod tests {
             if spec.dry_run {
                 Ok(LaunchOutcome::DryRun(format!("dry-run {}", spec.name)))
             } else {
-                Ok(LaunchOutcome::Created(self.sample_node(
+                Ok(LaunchOutcome::Created(Self::sample_node(
                     "i-0123456789abcdef0",
                     ProviderNodeState::Pending,
                 )))
@@ -722,13 +722,13 @@ mod tests {
             tokio::select! {
                 () = cancel.cancelled() => Err(AwsPluginError::Cancelled("cancelled".into())),
                 () = tokio::time::sleep(self.wait_delay) => {
-                    Ok(self.sample_node(node_id.as_str(), ProviderNodeState::Running))
+                    Ok(Self::sample_node(node_id.as_str(), ProviderNodeState::Running))
                 }
             }
         }
 
         async fn list(&self, _: Option<&str>, _: &serde_json::Value) -> Result<Vec<ProviderNode>> {
-            Ok(vec![self.sample_node(
+            Ok(vec![Self::sample_node(
                 "i-0123456789abcdef0",
                 ProviderNodeState::Running,
             )])
@@ -739,11 +739,11 @@ mod tests {
             node_id: &ProviderNodeId,
             _: &serde_json::Value,
         ) -> Result<ProviderNode> {
-            Ok(self.sample_node(node_id.as_str(), ProviderNodeState::Running))
+            Ok(Self::sample_node(node_id.as_str(), ProviderNodeState::Running))
         }
 
         async fn find_by_nonce(&self, _: &str, _: &serde_json::Value) -> Result<Vec<ProviderNode>> {
-            Ok(vec![self.sample_node(
+            Ok(vec![Self::sample_node(
                 "i-0123456789abcdef0",
                 ProviderNodeState::Running,
             )])
