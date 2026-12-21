@@ -479,7 +479,7 @@ mod tests {
         assert_eq!(info.pqc_digest, pqc);
         assert_eq!(info.fingerprint, fp);
         assert_eq!(info.revision, "rev123");
-        assert!(client.list_capabilities().await?.is_empty());
+        assert_eq!(client.list_capabilities().await?, Vec::new());
         server.await.unwrap()?;
         Ok(())
     }
