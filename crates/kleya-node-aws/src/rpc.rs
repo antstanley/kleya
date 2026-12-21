@@ -739,7 +739,10 @@ mod tests {
             node_id: &ProviderNodeId,
             _: &serde_json::Value,
         ) -> Result<ProviderNode> {
-            Ok(Self::sample_node(node_id.as_str(), ProviderNodeState::Running))
+            Ok(Self::sample_node(
+                node_id.as_str(),
+                ProviderNodeState::Running,
+            ))
         }
 
         async fn find_by_nonce(&self, _: &str, _: &serde_json::Value) -> Result<Vec<ProviderNode>> {
