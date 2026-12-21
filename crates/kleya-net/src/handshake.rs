@@ -393,8 +393,8 @@ pub async fn controller_verify_channel<W: AsyncWrite + Unpin, R: AsyncRead + Unp
             controller: admission.binding.controller.as_str(),
             node_endpoint: peer_id.as_str(),
         };
-        let sealed = sealer.seal(&ctx, &secret).await?;
-        (Some(secret), Some(STANDARD.encode(sealed)))
+        let ciphertext = sealer.seal(&ctx, &secret).await?;
+        (Some(secret), Some(STANDARD.encode(ciphertext)))
     } else {
         (None, None)
     };
@@ -545,7 +545,10 @@ pub async fn node_handshake(
     let first = ch.rx.read_u8().await?;
     if first == UPDATE_MAGIC[0] {
         let mut rest = [0u8; 3];
-        ch.rx.read_exact(&mut rest).await?;
+        ch.rx
+            .read_exact(&mut rest)
+            .await
+            .map_err(|_| protocol())?;
         if rest != UPDATE_MAGIC[1..] {
             return Err(protocol());
         }
@@ -836,9 +839,11 @@ mod tests {
         let mut nb = base.clone();
         let (_s, _c, ctrl_conn, node_conn) = loopback_pair(&ctrl_id, &node_id).await?;
         let wrong_fp = "0".repeat(64);
+        let bad_c_path = tmp.path().join("bad-c.json");
+        let bad_n_path = tmp.path().join("bad-n.json");
         let mut bad_adm = ControllerAdmission {
             binding: &mut cb,
-            binding_path: &tmp.path().join("bad-c.json"),
+            binding_path: &bad_c_path,
             fingerprint: Some(&wrong_fp),
             sealer: None,
             local_revision: "rev1",
@@ -850,7 +855,7 @@ mod tests {
                 &node_conn,
                 &node_id,
                 &mut nb,
-                &tmp.path().join("bad-n.json"),
+                &bad_n_path,
                 "boot-1",
                 "rev1",
                 None,
@@ -863,9 +868,11 @@ mod tests {
         let mut nb2 = base;
         let (_s2, _c2, ctrl_conn2, node_conn2) = loopback_pair(&ctrl_id, &node_id).await?;
         let right_fp = node_id.fingerprint();
+        let good_c_path = tmp.path().join("good-c.json");
+        let good_n_path = tmp.path().join("good-n.json");
         let mut good_adm = ControllerAdmission {
             binding: &mut cb2,
-            binding_path: &tmp.path().join("good-c.json"),
+            binding_path: &good_c_path,
             fingerprint: Some(right_fp.as_str()),
             sealer: None,
             local_revision: "rev1",
@@ -877,7 +884,7 @@ mod tests {
                 &node_conn2,
                 &node_id,
                 &mut nb2,
-                &tmp.path().join("good-n.json"),
+                &good_n_path,
                 "boot-1",
                 "rev1",
                 None,
@@ -928,9 +935,11 @@ mod tests {
         };
 
         let (_s, _c, ctrl_conn, node_conn) = loopback_pair(&ctrl_id, &node_id).await?;
+        let ctrl_rec_path = tmp.path().join("ctrl-recover.json");
+        let node_rec_path = tmp.path().join("node-recover.json");
         let mut admission = ControllerAdmission {
             binding: &mut ctrl_binding,
-            binding_path: &tmp.path().join("ctrl-recover.json"),
+            binding_path: &ctrl_rec_path,
             fingerprint: None,
             sealer: None,
             local_revision: "rev1",
@@ -942,7 +951,7 @@ mod tests {
                 &node_conn,
                 &node_id,
                 &mut node_binding,
-                &tmp.path().join("node-recover.json"),
+                &node_rec_path,
                 "boot-rec",
                 "rev1",
                 None,

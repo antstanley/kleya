@@ -216,7 +216,9 @@ mod tests {
             .open_bi()
             .await
             .map_err(|_| crate::storage::failure("open_bi"))?;
-        c_tx.write_all(b"hello-via-bridge").await?;
+        c_tx.write_all(b"hello-via-bridge")
+            .await
+            .map_err(|_| crate::storage::failure("write"))?;
         c_tx.finish().map_err(|_| crate::storage::failure("finish"))?;
 
         let (s_tx, s_rx) = s_conn
@@ -235,8 +237,10 @@ mod tests {
         claimed.write_all(b"pong").await?;
         claimed.shutdown().await?;
 
-        let mut reply = Vec::new();
-        c_rx.read_to_end(&mut reply).await?;
+        let reply = c_rx
+            .read_to_end(1024)
+            .await
+            .map_err(|_| crate::storage::failure("read_to_end"))?;
         assert_eq!(reply, b"pong");
 
         cancel.cancel();

@@ -200,8 +200,8 @@ mod tests {
         std::fs::set_permissions(&helper, std::fs::Permissions::from_mode(0o755))?;
 
         let opener = ProcessEnrollOpener::new(bin.clone(), PluginName::new("mock")?);
-        let opened = opener.open(&sample_request()).await?;
-        assert_eq!(*opened, secret);
+        let recovered = opener.open(&sample_request()).await?;
+        assert_eq!(*recovered, secret);
 
         // Structured error reply maps to Error::PluginFailed
         std::fs::write(

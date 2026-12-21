@@ -172,38 +172,38 @@ mod tests {
         let a = bind_endpoint(SecretKey::generate(), vec![alpn.as_bytes().to_vec()], true).await?;
         let b = bind_endpoint(SecretKey::generate(), vec![], true).await?;
 
-        let addrs: Vec<String> = a
+        let hints: Vec<String> = a
             .bound_sockets()
             .into_iter()
             .filter(SocketAddr::is_ipv4)
             .map(|s| format!("127.0.0.1:{}", s.port()))
             .collect();
         let peer_id = IrohEndpointId::from_bytes(a.id().as_bytes());
-        let addr1 = build_endpoint_addr(&peer_id, None, &addrs)?;
-        let addr2 = build_endpoint_addr(&peer_id, None, &addrs)?;
+        let first_addr = build_endpoint_addr(&peer_id, None, &hints)?;
+        let second_addr = build_endpoint_addr(&peer_id, None, &hints)?;
 
-        let (c1, s1) = tokio::try_join!(dial_alpn(&b, addr1, &alpn), async {
+        let (c1, s1) = tokio::try_join!(dial_alpn(&b, first_addr, &alpn), async {
             a.accept()
                 .await
                 .ok_or_else(|| failure("closed"))?
                 .await
                 .map_err(channel_err)
         })?;
-        let cb_c1 = export_channel_binding(&c1)?;
-        let cb_s1 = export_channel_binding(&s1)?;
-        assert_eq!(cb_c1, cb_s1);
+        let client_binding_1 = export_channel_binding(&c1)?;
+        let server_binding_1 = export_channel_binding(&s1)?;
+        assert_eq!(client_binding_1, server_binding_1);
 
-        let (c2, s2) = tokio::try_join!(dial_alpn(&b, addr2, &alpn), async {
+        let (c2, s2) = tokio::try_join!(dial_alpn(&b, second_addr, &alpn), async {
             a.accept()
                 .await
                 .ok_or_else(|| failure("closed"))?
                 .await
                 .map_err(channel_err)
         })?;
-        let cb_c2 = export_channel_binding(&c2)?;
-        let cb_s2 = export_channel_binding(&s2)?;
-        assert_eq!(cb_c2, cb_s2);
-        assert_ne!(cb_c1, cb_c2);
+        let client_binding_2 = export_channel_binding(&c2)?;
+        let server_binding_2 = export_channel_binding(&s2)?;
+        assert_eq!(client_binding_2, server_binding_2);
+        assert_ne!(client_binding_1, client_binding_2);
 
         close_endpoint(&b).await;
         close_endpoint(&a).await;

@@ -1,8 +1,8 @@
 //! Standalone `enroll-provider/v1` AWS workload enrollment helper (`kleya-enroll-aws`).
 //!
-//! Links ONLY `aws-config` (IMDSv2) and `aws-sdk-kms` (`Decrypt`) — zero EC2, SSM,
+//! Links ONLY `aws-config` (`IMDSv2`) and `aws-sdk-kms` (`Decrypt`) — zero EC2, SSM,
 //! IAM, or STS SDKs. Reconstructs the target instance ARN exclusively from local
-//! IMDSv2 metadata, verifies `WorkloadIdentity.instance == host_id` and
+//! `IMDSv2` metadata, verifies `WorkloadIdentity.instance == host_id` and
 //! `response.key_id == delivery_key`, and zeroes plaintext buffers before exiting.
 
 #![allow(
@@ -44,7 +44,7 @@ pub struct EnrollOpenRequest {
     pub protocol: String,
     /// Expected AWS KMS key ARN (`arn:<partition>:kms:<region>:<account>:key/<id>`).
     pub delivery_key: String,
-    /// Expected EC2 instance ID verified against IMDSv2 metadata.
+    /// Expected EC2 instance ID verified against `IMDSv2` metadata.
     pub host_id: String,
     /// Public 32-byte launch correlation nonce.
     pub nonce: Blake3Digest,
@@ -72,7 +72,7 @@ pub enum EnrollOpenResponse {
     },
 }
 
-/// EC2 instance identity document fields obtained exclusively from local IMDSv2.
+/// EC2 instance identity document fields obtained exclusively from local `IMDSv2`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WorkloadIdentity {
     /// EC2 instance identifier (`i-...`).
@@ -84,7 +84,7 @@ pub struct WorkloadIdentity {
 }
 
 impl WorkloadIdentity {
-    /// Parse and validate an IMDSv2 `/latest/dynamic/instance-identity/document` JSON payload.
+    /// Parse and validate an `IMDSv2` `/latest/dynamic/instance-identity/document` JSON payload.
     pub fn parse(document: &str) -> Result<Self> {
         let info: serde_json::Value =
             serde_json::from_str(document).map_err(|_| unavailable("invalid IMDSv2 document"))?;
@@ -107,7 +107,7 @@ impl WorkloadIdentity {
         })
     }
 
-    /// Load workload metadata from local IMDSv2.
+    /// Load workload metadata from local `IMDSv2`.
     pub async fn load_imds() -> Result<Self> {
         let document = imds::Client::builder()
             .build()
@@ -172,10 +172,10 @@ pub struct DecryptedEnvelope {
 /// Workload identity and KMS Decrypt backend (real AWS IMDSv2+KMS in production, mock in tests).
 #[async_trait]
 pub trait AwsWorkloadBackend: Send + Sync {
-    /// Load local EC2 workload identity via IMDSv2.
+    /// Load local EC2 workload identity via `IMDSv2`.
     async fn workload_identity(&self) -> Result<WorkloadIdentity>;
 
-    /// Invoke AWS KMS `Decrypt` using IMDSv2 credentials ONLY.
+    /// Invoke AWS KMS `Decrypt` using `IMDSv2` credentials ONLY.
     async fn kms_decrypt(
         &self,
         region: &str,
@@ -185,7 +185,7 @@ pub trait AwsWorkloadBackend: Send + Sync {
     ) -> Result<DecryptedEnvelope>;
 }
 
-/// Production AWS backend using exclusively IMDSv2 metadata + IMDSv2 credentials + `aws-sdk-kms` Decrypt.
+/// Production AWS backend using exclusively `IMDSv2` metadata + `IMDSv2` credentials + `aws-sdk-kms` Decrypt.
 pub struct LiveAwsWorkloadBackend;
 
 #[async_trait]
