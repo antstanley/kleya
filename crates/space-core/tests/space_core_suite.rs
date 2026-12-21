@@ -719,7 +719,10 @@ async fn adversarial_cbor_merkle_authority_traversal_and_grant_expiry_longevity(
     }
     let cbor_a = canonical_cbor(&OrderA { aa: 1, z: 2 }).unwrap();
     let cbor_b = canonical_cbor(&OrderB { z: 2, aa: 1 }).unwrap();
-    assert_eq!(cbor_a, cbor_b, "canonical CBOR must sort map keys per RFC 8949 §4.2");
+    assert_eq!(
+        cbor_a, cbor_b,
+        "canonical CBOR must sort map keys per RFC 8949 §4.2"
+    );
 
     // 2. Signature transcript rejects empty, non-ASCII, and NUL-containing record tags cleanly.
     let root = HybridSigningKeyPair::generate().unwrap();

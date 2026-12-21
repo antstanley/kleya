@@ -493,8 +493,9 @@ pub fn verify_workspace_lease(
         if let Some(holder_pk) = &lease.holder_public_key {
             if *holder_pk != lease.signer_public_key {
                 return Err(SpaceError::Unauthorized {
-                    reason: "WorkspaceLease holder_public_key must match grant-bound signer_public_key"
-                        .into(),
+                    reason:
+                        "WorkspaceLease holder_public_key must match grant-bound signer_public_key"
+                            .into(),
                 });
             }
         }

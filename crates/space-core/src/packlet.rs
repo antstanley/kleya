@@ -243,11 +243,12 @@ fn solve_packlet_header(
             entries,
         };
         let hdr_cbor = canonical_cbor(&hdr)?;
-        let mut hdr_compressed = zstd::bulk::compress(&hdr_cbor, SPACK_ZSTD_LEVEL).map_err(|e| {
-            SpaceError::Compression {
-                reason: format!("packlet header zstd compression failed: {e}"),
-            }
-        })?;
+        let mut hdr_compressed =
+            zstd::bulk::compress(&hdr_cbor, SPACK_ZSTD_LEVEL).map_err(|e| {
+                SpaceError::Compression {
+                    reason: format!("packlet header zstd compression failed: {e}"),
+                }
+            })?;
         let unpadded_sealed_len = (hdr_compressed.len() + AEAD_TAG_BYTES) as u64;
         if unpadded_sealed_len < header_len_guess && header_len_guess - unpadded_sealed_len >= 8 {
             // Append an RFC 8878 zstd skippable frame so non-monotonic LZ77 shrinkage
@@ -444,11 +445,12 @@ pub fn decode_full_packlet(keys: &SpaceDomainKeys, bytes: &[u8]) -> Result<Decod
         let start = usize::try_from(entry.frame_offset).map_err(|_| SpaceError::Validation {
             reason: "frame_offset overflows usize".into(),
         })?;
-        let end = start
-            .checked_add(entry.frame_len as usize)
-            .ok_or_else(|| SpaceError::Validation {
-                reason: "frame end overflows usize".into(),
-            })?;
+        let end =
+            start
+                .checked_add(entry.frame_len as usize)
+                .ok_or_else(|| SpaceError::Validation {
+                    reason: "frame end overflows usize".into(),
+                })?;
         if end > bytes.len() {
             return Err(SpaceError::Crypto {
                 reason: "packlet truncated inside chunk frame".into(),

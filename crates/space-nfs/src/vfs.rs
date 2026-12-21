@@ -78,12 +78,7 @@ fn validate_entry_name(name: &str) -> std::result::Result<(), NfsStat3> {
     if name.len() > 255 {
         return Err(NfsStat3::NameTooLong);
     }
-    if name.is_empty()
-        || name == "."
-        || name == ".."
-        || name.contains('/')
-        || name.contains('\0')
-    {
+    if name.is_empty() || name == "." || name == ".." || name.contains('/') || name.contains('\0') {
         return Err(NfsStat3::Inval);
     }
     Ok(())
@@ -750,7 +745,13 @@ impl SpaceVfs {
                 if total_bytes.saturating_add(sz) > PREFETCH_MAX_BYTES {
                     continue;
                 }
-                if self.store.get_cached_chunk(&blake3).ok().flatten().is_none() {
+                if self
+                    .store
+                    .get_cached_chunk(&blake3)
+                    .ok()
+                    .flatten()
+                    .is_none()
+                {
                     total_bytes += sz;
                     batch.push(blake3);
                 }

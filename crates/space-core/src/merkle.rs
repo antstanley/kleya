@@ -46,8 +46,9 @@ impl SnapshotBundle {
             for pair in entries.windows(2) {
                 if pair[0].name >= pair[1].name {
                     return Err(SpaceError::Validation {
-                        reason: "SnapshotBundle directory entries must be strictly sorted and unique"
-                            .into(),
+                        reason:
+                            "SnapshotBundle directory entries must be strictly sorted and unique"
+                                .into(),
                     });
                 }
             }
@@ -74,8 +75,9 @@ impl SnapshotBundle {
                         let total_len: u64 = chunks.iter().map(|c| u64::from(c.len)).sum();
                         if total_len != entry.size {
                             return Err(SpaceError::Validation {
-                                reason: "InodeEntry.size does not match chunk manifest total length"
-                                    .into(),
+                                reason:
+                                    "InodeEntry.size does not match chunk manifest total length"
+                                        .into(),
                             });
                         }
                     }
@@ -104,11 +106,12 @@ impl SnapshotBundle {
                         reason: "ChunkRef offsets in manifest must be contiguous from 0".into(),
                     });
                 }
-                expected_offset = expected_offset.checked_add(u64::from(c.len)).ok_or_else(|| {
-                    SpaceError::Validation {
-                        reason: "ChunkRef offset overflow".into(),
-                    }
-                })?;
+                expected_offset =
+                    expected_offset
+                        .checked_add(u64::from(c.len))
+                        .ok_or_else(|| SpaceError::Validation {
+                            reason: "ChunkRef offset overflow".into(),
+                        })?;
             }
             let actual_man_b3 = hash_manifest(chunks)?;
             if actual_man_b3 != *expected_man_b3 {
@@ -127,11 +130,10 @@ pub(crate) fn decompress_zstd_bounded(
     max_bytes: usize,
     kind: &'static str,
 ) -> Result<Vec<u8>> {
-    let decoder = zstd::stream::read::Decoder::new(compressed).map_err(|e| {
-        SpaceError::Compression {
+    let decoder =
+        zstd::stream::read::Decoder::new(compressed).map_err(|e| SpaceError::Compression {
             reason: format!("{kind} zstd decoder init failed: {e}"),
-        }
-    })?;
+        })?;
     let limit = (max_bytes as u64).saturating_add(1);
     let mut out = Vec::new();
     decoder
@@ -344,8 +346,7 @@ pub fn decode_snapshot(keys: &SpaceDomainKeys, bytes: &[u8]) -> Result<SnapshotB
     let k_obj = keys.derive_object_key(&salt);
     let nonce = frame_nonce(0);
     let compressed = open_aead(&k_obj, &nonce, SNAP_AAD, &bytes[AEAD_SALT_BYTES..])?;
-    let cbor =
-        decompress_zstd_bounded(&compressed, SNAPSHOT_DECOMPRESSED_BYTES_MAX, "snapshot")?;
+    let cbor = decompress_zstd_bounded(&compressed, SNAPSHOT_DECOMPRESSED_BYTES_MAX, "snapshot")?;
     let bundle: SnapshotBundle =
         ciborium::from_reader(cbor.as_slice()).map_err(|e| SpaceError::Serialization {
             reason: format!("snapshot CBOR decoding failed: {e}"),

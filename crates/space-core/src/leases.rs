@@ -146,7 +146,12 @@ impl<'a> WorkspaceLeaseManager<'a> {
         };
         let env = decode_sealed_json(&obj.bytes)?;
         let lease: WorkspaceLease = open_envelope(self.keys, LEASE_AAD, &env)?;
-        verify_workspace_lease(&lease, &self.space_id, self.root_public_key, lease.updated_at)?;
+        verify_workspace_lease(
+            &lease,
+            &self.space_id,
+            self.root_public_key,
+            lease.updated_at,
+        )?;
         if lease.workspace != *workspace {
             return Err(SpaceError::Unauthorized {
                 reason: "decrypted WorkspaceLease workspace name mismatch".into(),

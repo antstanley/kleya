@@ -382,18 +382,19 @@ async fn handle_nfs(ctx: &ServerCtx, call: &RpcCall<'_>) -> Vec<u8> {
                     if (count as usize) != data.len() {
                         w.write_u32(NfsStat3::Inval as u32);
                         let attr = ctx.vfs.getattr(ino).ok();
-                        match attr {
-                            Some(a) => {
-                                w.write_bool(true);
-                                a.to_wcc_attr().encode(&mut w);
-                                encode_post_op_attr(&mut w, Some(&a));
-                            }
-                            None => {
-                                w.write_bool(false);
-                                w.write_bool(false);
-                            }
+                        if let Some(a) = attr {
+                            w.write_bool(true);
+                            a.to_wcc_attr().encode(&mut w);
+                            encode_post_op_attr(&mut w, Some(&a));
+                        } else {
+                            w.write_bool(false);
+                            w.write_bool(false);
                         }
-                        return build_accepted_reply(call.xid, AcceptStat::Success, &w.into_bytes());
+                        return build_accepted_reply(
+                            call.xid,
+                            AcceptStat::Success,
+                            &w.into_bytes(),
+                        );
                     }
                     match ctx.vfs.write(ino, offset, &data).await {
                         Ok(res) => {
