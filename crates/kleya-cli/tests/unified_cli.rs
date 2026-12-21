@@ -499,7 +499,7 @@ async fn full_cli_to_kleyad_to_noded_loopback_e2e() {
     let node_state = tmp.path().join("node-state");
     let node_run = tmp.path().join("node-run");
     let node_home = tmp.path().join("node-home");
-    let noded_state = tmp.path().join("noded-state");
+    let daemon_machine_state = tmp.path().join("noded-state");
     fs::create_dir_all(&node_home).unwrap();
 
     let ctrl_id = Arc::new(HostIdentity::load_or_create(&ctrl_state, true).unwrap());
@@ -571,7 +571,7 @@ async fn full_cli_to_kleyad_to_noded_loopback_e2e() {
     // Spawn real `kleya-noded` registered on Node `kleyad`.
     let noded_opts = NodeDaemonOptions {
         readiness: NodeReadinessProbe::Immediate,
-        state_dir: noded_state,
+        state_dir: daemon_machine_state,
         home_dir: node_home.clone(),
         kleyad_socket: None,
         run_dir: Some(node_run.clone()),
@@ -588,7 +588,7 @@ async fn full_cli_to_kleyad_to_noded_loopback_e2e() {
 
     let home = tmp.path().to_path_buf();
     let cfg_str = cfg_path.to_str().unwrap().to_owned();
-    let node_fp = node_id.fingerprint().to_string();
+    let node_fingerprint = node_id.fingerprint().to_string();
     let node_ep_hex = node_id.endpoint_id().to_string();
     let work_dir = tmp.path().join("work");
     fs::create_dir_all(&work_dir).unwrap();
@@ -650,7 +650,7 @@ async fn full_cli_to_kleyad_to_noded_loopback_e2e() {
                 "enroll",
                 "studio",
                 "--fingerprint",
-                &node_fp,
+                &node_fingerprint,
                 "--endpoint",
                 &node_ep_hex,
             ],
