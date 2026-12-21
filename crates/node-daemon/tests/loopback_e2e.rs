@@ -345,8 +345,7 @@ async fn full_loopback_kleyad_plus_noded_lifecycle() {
             for _ in 0..2 {
                 let mut uni = conn.accept_uni().await.unwrap();
                 let role = StreamRole::from_u8(uni.read_u8().await.unwrap()).unwrap();
-                let mut buf = Vec::new();
-                uni.read_to_end(&mut buf).await.unwrap();
+                let buf = uni.read_to_end(1024 * 1024).await.unwrap();
                 if role == StreamRole::Output {
                     out_buf = buf;
                 }
@@ -400,8 +399,7 @@ async fn full_loopback_kleyad_plus_noded_lifecycle() {
         .await
         .unwrap();
         let mut out_rx = accept_role_uni(&conn, StreamRole::Output).await;
-        let mut pty_out = Vec::new();
-        out_rx.read_to_end(&mut pty_out).await.unwrap();
+        let pty_out = out_rx.read_to_end(1024 * 1024).await.unwrap();
         let _ = in_tx.finish();
         assert!(
             String::from_utf8_lossy(&pty_out).contains("pty-term=xterm-256color"),
