@@ -859,23 +859,21 @@ impl SpaceDaemon {
         workspace: &WorkspaceName,
     ) -> Result<Blake3Digest> {
         let now = self.options.clock.now_unix();
-        let (epoch, next_seq, etag, mode, vcs, parent_snapshot) = {
-            let active = attached
-                .leases
-                .get(workspace)
-                .ok_or_else(|| SpaceError::NotFound {
-                    key: format!("active lease '{workspace}'"),
-                })?;
-            let parent = (active.snapshot != empty_workspace_digest()).then_some(active.snapshot);
-            (
-                active.epoch,
-                active.seq.saturating_add(1),
-                active.etag.clone(),
-                active.mode,
-                active.vcs,
-                parent,
-            )
-        };
+        let active = attached
+            .leases
+            .get(workspace)
+            .ok_or_else(|| SpaceError::NotFound {
+                key: format!("active lease '{workspace}'"),
+            })?;
+        let (epoch, next_seq, etag, mode, vcs) = (
+            active.epoch,
+            active.seq.saturating_add(1),
+            active.etag.clone(),
+            active.mode,
+            active.vcs,
+        );
+        let parent_snapshot =
+            (active.snapshot != empty_workspace_digest()).then_some(active.snapshot);
         let subkeys = attached.require_live_subkeys(now)?.clone();
         verify_space_grant(
             &attached.grant,
@@ -926,20 +924,15 @@ impl SpaceDaemon {
 
         match outcome {
             FlushOutcome::Flushed { new_etag } => {
-                if let Some(active) = attached.leases.get_mut(workspace) {
-                    active.etag = new_etag;
-                    active.snapshot = snap_digest;
-                    active.seq = next_seq;
-                }
-                let frame = ControlFrame::AnnounceSnapshot {
-                    slice: SliceKind::LeasedWorkspace,
-                    workspace: Some(workspace.clone()),
+                self.record_flushed_snapshot(
+                    attached,
+                    workspace,
                     epoch,
-                    seq: next_seq,
-                    snapshot_b3: snap_digest,
-                    inline_small_tree: None,
-                };
-                let _ = self.mesh.announce(&frame).await;
+                    next_seq,
+                    new_etag,
+                    snap_digest,
+                )
+                .await;
                 Ok(snap_digest)
             }
             FlushOutcome::Fenced {
@@ -960,6 +953,33 @@ impl SpaceDaemon {
                 .await
             }
         }
+    }
+
+    async fn record_flushed_snapshot(
+        &self,
+        attached: &mut AttachedSpace,
+        workspace: &WorkspaceName,
+        epoch: u64,
+        seq: u64,
+        new_etag: String,
+        snap_digest: Blake3Digest,
+    ) {
+        if let Some(slot) = attached.leases.get_mut(workspace) {
+            slot.etag = new_etag;
+            slot.snapshot = snap_digest;
+            slot.seq = seq;
+        }
+        let _ = self
+            .mesh
+            .announce(&ControlFrame::AnnounceSnapshot {
+                slice: SliceKind::LeasedWorkspace,
+                workspace: Some(workspace.clone()),
+                epoch,
+                seq,
+                snapshot_b3: snap_digest,
+                inline_small_tree: None,
+            })
+            .await;
     }
 
     #[allow(clippy::too_many_arguments)]
