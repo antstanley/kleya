@@ -550,8 +550,14 @@ where
     loop {
         if inflight.is_some() {
             if matches!(
-                poll_inflight(&mut inflight, &mut line_rx, &mut writer, &shutdown, &mut last_id)
-                    .await?,
+                poll_inflight(
+                    &mut inflight,
+                    &mut line_rx,
+                    &mut writer,
+                    &shutdown,
+                    &mut last_id
+                )
+                .await?,
                 LoopControl::Exit
             ) {
                 break;
@@ -619,11 +625,12 @@ fn parse_and_check_request(
     line: &str,
     last_id: &mut u64,
 ) -> std::result::Result<NodeProviderRequest, NodeProviderResponse> {
-    let req: NodeProviderRequest = decode_rpc_line(line).map_err(|e| NodeProviderResponse::Error {
-        id: 0,
-        code: ProviderErrorCode::ConfigInvalid,
-        message: e.to_string(),
-    })?;
+    let req: NodeProviderRequest =
+        decode_rpc_line(line).map_err(|e| NodeProviderResponse::Error {
+            id: 0,
+            code: ProviderErrorCode::ConfigInvalid,
+            message: e.to_string(),
+        })?;
     if let Err(e) = req.validate() {
         return Err(NodeProviderResponse::Error {
             id: req.id(),
@@ -691,9 +698,10 @@ mod tests {
             if spec.dry_run {
                 Ok(LaunchOutcome::DryRun(format!("dry-run {}", spec.name)))
             } else {
-                Ok(LaunchOutcome::Created(
-                    self.sample_node("i-0123456789abcdef0", ProviderNodeState::Pending),
-                ))
+                Ok(LaunchOutcome::Created(self.sample_node(
+                    "i-0123456789abcdef0",
+                    ProviderNodeState::Pending,
+                )))
             }
         }
 
@@ -712,14 +720,11 @@ mod tests {
             }
         }
 
-        async fn list(
-            &self,
-            _: Option<&str>,
-            _: &serde_json::Value,
-        ) -> Result<Vec<ProviderNode>> {
-            Ok(vec![
-                self.sample_node("i-0123456789abcdef0", ProviderNodeState::Running),
-            ])
+        async fn list(&self, _: Option<&str>, _: &serde_json::Value) -> Result<Vec<ProviderNode>> {
+            Ok(vec![self.sample_node(
+                "i-0123456789abcdef0",
+                ProviderNodeState::Running,
+            )])
         }
 
         async fn describe(
@@ -730,14 +735,11 @@ mod tests {
             Ok(self.sample_node(node_id.as_str(), ProviderNodeState::Running))
         }
 
-        async fn find_by_nonce(
-            &self,
-            _: &str,
-            _: &serde_json::Value,
-        ) -> Result<Vec<ProviderNode>> {
-            Ok(vec![
-                self.sample_node("i-0123456789abcdef0", ProviderNodeState::Running),
-            ])
+        async fn find_by_nonce(&self, _: &str, _: &serde_json::Value) -> Result<Vec<ProviderNode>> {
+            Ok(vec![self.sample_node(
+                "i-0123456789abcdef0",
+                ProviderNodeState::Running,
+            )])
         }
 
         async fn terminate(&self, _: &ProviderNodeId, _: &serde_json::Value) -> Result<()> {
@@ -859,10 +861,8 @@ mod tests {
         .unwrap();
 
         let text = String::from_utf8(output).unwrap();
-        let responses: Vec<NodeProviderResponse> = text
-            .lines()
-            .map(|l| decode_rpc_line(l).unwrap())
-            .collect();
+        let responses: Vec<NodeProviderResponse> =
+            text.lines().map(|l| decode_rpc_line(l).unwrap()).collect();
         assert_eq!(responses.len(), 10);
         assert!(matches!(
             responses[0],
@@ -888,10 +888,22 @@ mod tests {
                 node: Some(_)
             }
         ));
-        assert!(matches!(responses[4], NodeProviderResponse::Node { id: 5, .. }));
-        assert!(matches!(responses[5], NodeProviderResponse::Nodes { id: 6, .. }));
-        assert!(matches!(responses[6], NodeProviderResponse::Node { id: 7, .. }));
-        assert!(matches!(responses[7], NodeProviderResponse::Nodes { id: 8, .. }));
+        assert!(matches!(
+            responses[4],
+            NodeProviderResponse::Node { id: 5, .. }
+        ));
+        assert!(matches!(
+            responses[5],
+            NodeProviderResponse::Nodes { id: 6, .. }
+        ));
+        assert!(matches!(
+            responses[6],
+            NodeProviderResponse::Node { id: 7, .. }
+        ));
+        assert!(matches!(
+            responses[7],
+            NodeProviderResponse::Nodes { id: 8, .. }
+        ));
         assert!(matches!(
             responses[8],
             NodeProviderResponse::Sealed { id: 9, .. }
@@ -908,9 +920,14 @@ mod tests {
             wait_delay: Duration::from_secs(30),
         });
         let server = tokio::spawn(async move {
-            serve_rpc(backend, BufReader::new(rx), out_tx, CancellationToken::new())
-                .await
-                .unwrap();
+            serve_rpc(
+                backend,
+                BufReader::new(rx),
+                out_tx,
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap();
         });
 
         let wait_req = encode_rpc_line(&NodeProviderRequest::WaitRunning {
@@ -921,7 +938,9 @@ mod tests {
             provider_config: json!({}),
         })
         .unwrap();
-        tx.write_all(format!("{wait_req}\n").as_bytes()).await.unwrap();
+        tx.write_all(format!("{wait_req}\n").as_bytes())
+            .await
+            .unwrap();
         tokio::time::sleep(Duration::from_millis(30)).await;
 
         let cancel_req = encode_rpc_line(&NodeProviderRequest::Cancel {
@@ -929,7 +948,9 @@ mod tests {
             protocol: NODE_PROVIDER_PROTOCOL.into(),
         })
         .unwrap();
-        tx.write_all(format!("{cancel_req}\n").as_bytes()).await.unwrap();
+        tx.write_all(format!("{cancel_req}\n").as_bytes())
+            .await
+            .unwrap();
         drop(tx);
 
         tokio::time::timeout(Duration::from_secs(2), server)
@@ -947,7 +968,9 @@ mod tests {
             lines.push(decode_rpc_line::<NodeProviderResponse>(&s).unwrap());
         }
         assert_eq!(lines.len(), 2);
-        assert!(lines.iter().any(|r| matches!(r, NodeProviderResponse::Ok { id: 2 })));
+        assert!(lines
+            .iter()
+            .any(|r| matches!(r, NodeProviderResponse::Ok { id: 2 })));
         assert!(lines.iter().any(|r| matches!(
             r,
             NodeProviderResponse::Error {
@@ -987,10 +1010,8 @@ mod tests {
         .unwrap();
 
         let text = String::from_utf8(output).unwrap();
-        let responses: Vec<NodeProviderResponse> = text
-            .lines()
-            .map(|l| decode_rpc_line(l).unwrap())
-            .collect();
+        let responses: Vec<NodeProviderResponse> =
+            text.lines().map(|l| decode_rpc_line(l).unwrap()).collect();
         assert_eq!(responses.len(), 3);
         assert!(matches!(
             responses[0],

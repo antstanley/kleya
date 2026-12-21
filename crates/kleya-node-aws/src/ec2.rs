@@ -5,9 +5,7 @@
 //! launches, and zero legacy SSH keypairs or launch templates.
 
 use crate::{
-    bootstrap::render_encoded_user_data,
-    config::AwsProviderConfig,
-    mapping::map_instance,
+    bootstrap::render_encoded_user_data, config::AwsProviderConfig, mapping::map_instance,
     AwsPluginError, Result,
 };
 use aws_sdk_ec2::{error::ProvideErrorMetadata, types as e, Client as Ec2Client};
@@ -450,8 +448,9 @@ impl AwsEc2Provider {
                 SpotType::Persistent => e::SpotMarketOptions::builder()
                     .spot_instance_type(e::SpotInstanceType::Persistent)
                     .instance_interruption_behavior(e::InstanceInterruptionBehavior::Stop),
-                SpotType::OneTime => e::SpotMarketOptions::builder()
-                    .spot_instance_type(e::SpotInstanceType::OneTime),
+                SpotType::OneTime => {
+                    e::SpotMarketOptions::builder().spot_instance_type(e::SpotInstanceType::OneTime)
+                }
             };
             run = run.instance_market_options(
                 e::InstanceMarketOptionsRequest::builder()
@@ -463,7 +462,9 @@ impl AwsEc2Provider {
 
         let out = run.send().await.map_err(AwsPluginError::sdk)?;
         let [instance] = out.instances() else {
-            return Err(AwsPluginError::MissingField("exactly one launched instance"));
+            return Err(AwsPluginError::MissingField(
+                "exactly one launched instance",
+            ));
         };
         Ok(LaunchOutcome::Created(map_instance(instance, &self.scope)?))
     }
@@ -611,7 +612,9 @@ impl AwsEc2Provider {
                 )));
             }
             let remaining = timeout.saturating_sub(start.elapsed());
-            let sleep_for = WAIT_POLL_INTERVAL.min(remaining).max(Duration::from_millis(1));
+            let sleep_for = WAIT_POLL_INTERVAL
+                .min(remaining)
+                .max(Duration::from_millis(1));
             if wait_or_cancel(sleep_for, Some(cancel)).await {
                 return Err(AwsPluginError::Cancelled(format!(
                     "wait-running cancelled for {node_id}"

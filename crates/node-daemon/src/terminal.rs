@@ -47,7 +47,11 @@ fn parse_reference(data: Vec<u8>, format: AdapterResult) -> Result<String> {
 ///
 /// Returns an error if the adapter launch argv is empty.
 pub fn build_command(adapter: &TerminalAdapter) -> Result<Command> {
-    let (program, args) = adapter.launch.as_slice().split_first().ok_or_else(malformed)?;
+    let (program, args) = adapter
+        .launch
+        .as_slice()
+        .split_first()
+        .ok_or_else(malformed)?;
     let mut cmd = Command::new(program);
     cmd.args(args);
     Ok(cmd)

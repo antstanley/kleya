@@ -141,7 +141,9 @@ async fn full_loopback_kleyad_plus_noded_lifecycle() {
     )
     .await
     .unwrap();
-    assert!(String::from_utf8(ctrl_reply).unwrap().contains(r#""status":"ok""#));
+    assert!(String::from_utf8(ctrl_reply)
+        .unwrap()
+        .contains(r#""status":"ok""#));
 
     // 3. Unpaired peer MUST be rejected by paired-controller-only enforcement
     let stranger_id = HostIdentity::generate_ephemeral().unwrap();
@@ -328,7 +330,12 @@ async fn full_loopback_kleyad_plus_noded_lifecycle() {
         let mut outputs = Vec::new();
         for expected_step in [1u16, 2u16] {
             let step_frame: NodeFrame = read_frame(&mut rx).await.unwrap();
-            assert_eq!(step_frame, NodeFrame::Step { step: expected_step });
+            assert_eq!(
+                step_frame,
+                NodeFrame::Step {
+                    step: expected_step
+                }
+            );
             let mut out_buf = Vec::new();
             for _ in 0..2 {
                 let mut uni = conn.accept_uni().await.unwrap();
@@ -379,7 +386,10 @@ async fn full_loopback_kleyad_plus_noded_lifecycle() {
         write_frame(
             &mut tx,
             &NodeFrame::Resize {
-                size: TerminalSize { rows: 40, cols: 120 },
+                size: TerminalSize {
+                    rows: 40,
+                    cols: 120,
+                },
             },
         )
         .await
@@ -432,9 +442,14 @@ async fn full_loopback_kleyad_plus_noded_lifecycle() {
         let mut store_zstd = codec::writer(store_raw, true);
         store_zstd.write_all(&file_bytes).await.unwrap();
         store_zstd.shutdown().await.unwrap();
-        write_frame(&mut tx, &NodeFrame::Sent { sum: expected_sum.clone() })
-            .await
-            .unwrap();
+        write_frame(
+            &mut tx,
+            &NodeFrame::Sent {
+                sum: expected_sum.clone(),
+            },
+        )
+        .await
+        .unwrap();
         assert_eq!(
             read_frame::<_, NodeFrame>(&mut rx).await.unwrap(),
             NodeFrame::Finished { status: 0 }

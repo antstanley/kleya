@@ -33,11 +33,7 @@ struct KleyadPublicConfig<'a> {
     enabled_capabilities: &'a [String],
 }
 
-fn validate_arch_pins(
-    arch: &ArchArtifacts,
-    secret_mode: bool,
-    spaces_enabled: bool,
-) -> Result<()> {
+fn validate_arch_pins(arch: &ArchArtifacts, secret_mode: bool, spaces_enabled: bool) -> Result<()> {
     arch.kleyad.validate("kleyad", secret_mode)?;
     arch.kleya_noded.validate("kleya-noded", secret_mode)?;
     arch.kleya.validate("kleya", secret_mode)?;
@@ -306,7 +302,10 @@ pub fn render_node_bootstrap(spec: &NodeLaunchSpec, cfg: &AwsProviderConfig) -> 
     };
     let devbox = render_devbox(&vars)?;
     let install = render_install_section(spec, cfg, secret_mode, spaces_enabled)?;
-    let full = format!("{}\n{devbox}\n{install}", kleya_bootstrap_assets::SERVICE_GUARD);
+    let full = format!(
+        "{}\n{devbox}\n{install}",
+        kleya_bootstrap_assets::SERVICE_GUARD
+    );
     debug_assert!(!full.contains("AcceptEnv"));
     debug_assert!(full.contains("kleyad.service"));
     debug_assert!(full.contains("kleya-noded.service"));

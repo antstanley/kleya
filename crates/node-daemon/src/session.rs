@@ -400,7 +400,9 @@ async fn execute(
 ) -> Result<NodeFrame> {
     match req {
         NodeRequest::Configure { document } => {
-            let bytes = streams.receive_payload(StreamRole::Machine, &document).await?;
+            let bytes = streams
+                .receive_payload(StreamRole::Machine, &document)
+                .await?;
             ctx.mark_begun(op_id)?;
             with_machine_store(ctx, move |s| s.apply(&bytes)).await?;
             Ok(NodeFrame::Finished { status: 0 })
@@ -429,7 +431,17 @@ async fn execute(
             term,
             zstd,
         } => {
-            execute_program(ctx, control, streams, argv.into_vec(), pty, term, zstd, op_id).await
+            execute_program(
+                ctx,
+                control,
+                streams,
+                argv.into_vec(),
+                pty,
+                term,
+                zstd,
+                op_id,
+            )
+            .await
         }
         NodeRequest::Shell { size, term } => {
             let shell = resolve_login_shell();

@@ -14,7 +14,10 @@ use tokio_util::sync::CancellationToken;
 use tracing_subscriber::EnvFilter;
 
 #[derive(Debug, Parser)]
-#[command(name = "kleya-noded", about = "Kleya remote compute execution capability daemon")]
+#[command(
+    name = "kleya-noded",
+    about = "Kleya remote compute execution capability daemon"
+)]
 struct Cli {
     #[command(subcommand)]
     command: Command,

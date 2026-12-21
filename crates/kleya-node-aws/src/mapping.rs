@@ -68,9 +68,7 @@ pub fn map_instance(instance: &e::Instance, scope: &str) -> Result<ProviderNode>
         .and_then(|v| InstanceName::new(v).ok())
         .map(|n| n.as_str().to_owned());
 
-    let summary = instance
-        .instance_type()
-        .map(|ty| ty.as_str().to_owned());
+    let summary = instance.instance_type().map(|ty| ty.as_str().to_owned());
 
     let node = ProviderNode {
         provider: "aws".into(),

@@ -31,7 +31,10 @@ async fn binary_speaks_node_provider_v1_on_stdio() {
         protocol: NODE_PROVIDER_PROTOCOL.into(),
     })
     .unwrap();
-    stdin.write_all(format!("{req1}\n").as_bytes()).await.unwrap();
+    stdin
+        .write_all(format!("{req1}\n").as_bytes())
+        .await
+        .unwrap();
     stdin.flush().await.unwrap();
 
     let mut line = String::new();
@@ -57,7 +60,10 @@ async fn binary_speaks_node_provider_v1_on_stdio() {
         protocol: NODE_PROVIDER_PROTOCOL.into(),
     })
     .unwrap();
-    stdin.write_all(format!("{req2}\n").as_bytes()).await.unwrap();
+    stdin
+        .write_all(format!("{req2}\n").as_bytes())
+        .await
+        .unwrap();
     stdin.flush().await.unwrap();
 
     line.clear();
@@ -71,7 +77,10 @@ async fn binary_speaks_node_provider_v1_on_stdio() {
         protocol: "node-provider/v99".into(),
     })
     .unwrap();
-    stdin.write_all(format!("{req3}\n").as_bytes()).await.unwrap();
+    stdin
+        .write_all(format!("{req3}\n").as_bytes())
+        .await
+        .unwrap();
     stdin.flush().await.unwrap();
 
     line.clear();

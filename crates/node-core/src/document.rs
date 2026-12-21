@@ -404,10 +404,9 @@ mod tests {
                 "expected rejection for {text}"
             );
         }
-        let valid = RemoteMachine::parse(
-            br#"{"version":1,"files":{".config/a":"x"},"terminal":null}"#,
-        )
-        .unwrap();
+        let valid =
+            RemoteMachine::parse(br#"{"version":1,"files":{".config/a":"x"},"terminal":null}"#)
+                .unwrap();
         assert_eq!(valid.files.get(".config/a").map(String::as_str), Some("x"));
         assert!(valid.terminal.is_none());
     }

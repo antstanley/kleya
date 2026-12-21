@@ -442,8 +442,13 @@ impl NodeFrame {
     /// Returns [`kleya_core::Error::ConfigInvalid`] if any field violates schema bounds.
     pub fn validate(&self) -> Result<()> {
         match self {
-            Self::Check | Self::Ready { .. } | Self::Step { .. } | Self::StepDone
-            | Self::Finished { .. } | Self::Cancel | Self::Drained => Ok(()),
+            Self::Check
+            | Self::Ready { .. }
+            | Self::Step { .. }
+            | Self::StepDone
+            | Self::Finished { .. }
+            | Self::Cancel
+            | Self::Drained => Ok(()),
             Self::Start { id, request } => {
                 if !is_lower_hex_64(id) {
                     return Err(config_invalid("start id must be 64 lowercase hex chars"));
@@ -481,7 +486,8 @@ impl NodeFrame {
     /// serialized JSON exceeds [`FRAME_MAX`].
     pub fn to_json_bytes(&self) -> Result<Vec<u8>> {
         self.validate()?;
-        let bytes = serde_json::to_vec(self).map_err(|_| config_invalid("failed to encode frame"))?;
+        let bytes =
+            serde_json::to_vec(self).map_err(|_| config_invalid("failed to encode frame"))?;
         if bytes.len() > FRAME_MAX {
             return Err(config_invalid("encoded NodeFrame exceeds FRAME_MAX"));
         }
@@ -498,8 +504,8 @@ impl NodeFrame {
         if bytes.len() > FRAME_MAX {
             return Err(config_invalid("NodeFrame exceeds FRAME_MAX"));
         }
-        let frame: Self = serde_json::from_slice(bytes)
-            .map_err(|_| config_invalid("invalid NodeFrame JSON"))?;
+        let frame: Self =
+            serde_json::from_slice(bytes).map_err(|_| config_invalid("invalid NodeFrame JSON"))?;
         frame.validate()?;
         Ok(frame)
     }
@@ -548,10 +554,10 @@ mod tests {
         );
         assert_eq!(cmd.kleyad_socket.as_deref(), Some("/run/kleya/kleyad.sock"));
 
-        assert!(NodeDaemonConfig::parse(
-            br#"{"readiness":{"kind":"immediate"},"state_dir":""}"#
-        )
-        .is_err());
+        assert!(
+            NodeDaemonConfig::parse(br#"{"readiness":{"kind":"immediate"},"state_dir":""}"#)
+                .is_err()
+        );
     }
 
     #[test]

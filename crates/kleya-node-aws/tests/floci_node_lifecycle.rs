@@ -20,10 +20,7 @@ fn floci_endpoint() -> Option<String> {
     if std::env::var(FLOCI_ENABLE_ENV).is_err() {
         return None;
     }
-    Some(
-        std::env::var(FLOCI_ENDPOINT_ENV)
-            .unwrap_or_else(|_| "http://localhost:4566".into()),
-    )
+    Some(std::env::var(FLOCI_ENDPOINT_ENV).unwrap_or_else(|_| "http://localhost:4566".into()))
 }
 
 fn pin(name: &str) -> ArtifactPin {
@@ -100,22 +97,13 @@ async fn floci_node_launch_describe_find_by_nonce_and_terminate() {
     let described = provider.describe(&node.node_id).await.expect("describe");
     assert_eq!(described.node_id, node.node_id);
 
-    let listed = provider
-        .list(Some("floci-node-test"))
-        .await
-        .expect("list");
+    let listed = provider.list(Some("floci-node-test")).await.expect("list");
     assert!(listed.iter().any(|n| n.node_id == node.node_id));
 
-    let recovered = provider
-        .find_by_nonce(&nonce)
-        .await
-        .expect("find_by_nonce");
+    let recovered = provider.find_by_nonce(&nonce).await.expect("find_by_nonce");
     assert!(recovered.iter().any(|n| n.node_id == node.node_id));
 
-    provider
-        .terminate(&node.node_id)
-        .await
-        .expect("terminate");
+    provider.terminate(&node.node_id).await.expect("terminate");
     let after = provider.describe(&node.node_id).await;
     assert!(
         after.is_err()

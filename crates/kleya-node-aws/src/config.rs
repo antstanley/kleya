@@ -36,8 +36,8 @@ impl ArtifactPin {
     /// Returns [`AwsPluginError::ConfigInvalid`] if URL or digest is invalid,
     /// or if an `s3://` URL is requested without `allow_s3`.
     pub fn validate(&self, label: &str, allow_s3: bool) -> Result<()> {
-        let valid_scheme = self.url.starts_with("https://")
-            || (allow_s3 && self.url.starts_with("s3://"));
+        let valid_scheme =
+            self.url.starts_with("https://") || (allow_s3 && self.url.starts_with("s3://"));
         if !valid_scheme {
             return Err(AwsPluginError::ConfigInvalid(format!(
                 "artifact '{label}' must use https:// (or s3:// with --enrollment secret)"
@@ -222,8 +222,7 @@ impl AwsProviderConfig {
     /// instance type, or bootstrap version fields.
     pub fn validate(&self) -> Result<()> {
         Region::new(&self.region)?;
-        if self.instance_type.trim().is_empty()
-            || self.instance_type.chars().any(char::is_control)
+        if self.instance_type.trim().is_empty() || self.instance_type.chars().any(char::is_control)
         {
             return Err(AwsPluginError::ConfigInvalid(
                 "instance_type must be a nonempty control-free string".into(),

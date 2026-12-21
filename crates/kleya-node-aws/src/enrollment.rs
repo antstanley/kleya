@@ -107,7 +107,9 @@ pub async fn preflight(cfg: &SdkConfig, region: &str) -> Result<(String, String)
         .map_err(|_| config_error("missing KLEYA_AWS_ENROLLMENT_PROFILE_ARN"))?;
     let partition = parse_kms_partition(&key, &account, region)?;
     if !profile.starts_with(&format!("arn:{partition}:iam::{account}:instance-profile/")) {
-        return Err(config_error("instance profile ARN account/partition mismatch"));
+        return Err(config_error(
+            "instance profile ARN account/partition mismatch",
+        ));
     }
     let profile_name = profile
         .rsplit('/')
@@ -177,13 +179,14 @@ pub struct SealRequest<'a> {
 /// Returns [`AwsPluginError::ConfigInvalid`] on bad key ARN or secret length, or
 /// [`AwsPluginError::Sdk`] if KMS `Encrypt` fails or returns a mismatched key ARN.
 pub async fn seal(cfg: &SdkConfig, req: &SealRequest<'_>) -> Result<String> {
-    let raw = Zeroizing::new(
-        B64.decode(req.secret_b64)
-            .map_err(|_| AwsPluginError::ConfigInvalid("invalid base64 enrollment secret".into()))?,
-    );
-    let secret: Zeroizing<[u8; 32]> = Zeroizing::new(raw.as_slice().try_into().map_err(|_| {
-        AwsPluginError::ConfigInvalid("enrollment secret must be 32 bytes".into())
-    })?);
+    let raw =
+        Zeroizing::new(B64.decode(req.secret_b64).map_err(|_| {
+            AwsPluginError::ConfigInvalid("invalid base64 enrollment secret".into())
+        })?);
+    let secret: Zeroizing<[u8; 32]> =
+        Zeroizing::new(raw.as_slice().try_into().map_err(|_| {
+            AwsPluginError::ConfigInvalid("enrollment secret must be 32 bytes".into())
+        })?);
     let account = resolve_account(cfg).await?;
     let partition = parse_kms_partition(req.delivery_key, &account, req.region)?;
     let context = build_seal_encryption_context(
@@ -241,7 +244,10 @@ mod tests {
             &"b".repeat(64),
             &"c".repeat(64),
         );
-        assert_eq!(ctx.get("purpose").map(String::as_str), Some("kleya/enroll/1"));
+        assert_eq!(
+            ctx.get("purpose").map(String::as_str),
+            Some("kleya/enroll/1")
+        );
         assert_eq!(
             ctx.get("instance").map(String::as_str),
             Some("arn:aws:ec2:eu-west-1:123456789012:instance/i-0123456789abcdef0")

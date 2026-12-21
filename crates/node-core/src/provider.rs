@@ -31,10 +31,7 @@ impl ProviderNodeId {
     /// [`PROVIDER_NODE_ID_MAX`] bytes, or containing control characters.
     pub fn new(raw: impl Into<String>) -> Result<Self> {
         let raw = raw.into();
-        if raw.is_empty()
-            || raw.len() > PROVIDER_NODE_ID_MAX
-            || raw.chars().any(char::is_control)
-        {
+        if raw.is_empty() || raw.len() > PROVIDER_NODE_ID_MAX || raw.chars().any(char::is_control) {
             return Err(config_invalid(
                 "provider node id must be 1..=128 non-control bytes",
             ));
@@ -228,7 +225,9 @@ impl NodeLaunchSpec {
             ));
         }
         if !is_lower_hex_64(&self.launch_nonce) {
-            return Err(config_invalid("launch_nonce must be 64 lowercase hex chars"));
+            return Err(config_invalid(
+                "launch_nonce must be 64 lowercase hex chars",
+            ));
         }
         if !is_lower_hex_64(&self.controller) {
             return Err(config_invalid("controller must be 64 lowercase hex chars"));
@@ -462,7 +461,9 @@ impl NodeProviderRequest {
                 ..
             } => {
                 if !is_lower_hex_64(launch_nonce) {
-                    return Err(config_invalid("launch_nonce must be 64 lowercase hex chars"));
+                    return Err(config_invalid(
+                        "launch_nonce must be 64 lowercase hex chars",
+                    ));
                 }
                 require_object(provider_config)
             }
@@ -486,9 +487,7 @@ impl NodeProviderRequest {
                         "nonce, controller, and node_endpoint must be 64 lowercase hex chars",
                     ));
                 }
-                if secret_b64.len() != 44
-                    || !B64.decode(secret_b64).is_ok_and(|b| b.len() == 32)
-                {
+                if secret_b64.len() != 44 || !B64.decode(secret_b64).is_ok_and(|b| b.len() == 32) {
                     return Err(config_invalid(
                         "secret_b64 must be a 44-character standard base64 32-byte secret",
                     ));
@@ -689,13 +688,8 @@ pub fn decode_rpc_line<T: for<'de> Deserialize<'de>>(line: &str) -> Result<T> {
     if trimmed.len() > FRAME_MAX {
         return Err(config_invalid("rpc line exceeds FRAME_MAX"));
     }
-    serde_json::from_str(trimmed).map_err(|e| {
-        config_invalid(format!(
-            "invalid rpc JSON at column {}: {}",
-            e.column(),
-            e
-        ))
-    })
+    serde_json::from_str(trimmed)
+        .map_err(|e| config_invalid(format!("invalid rpc JSON at column {}: {}", e.column(), e)))
 }
 
 #[cfg(test)]
