@@ -17,7 +17,7 @@ use node_core::{
     NodeProviderRequest, NodeProviderResponse, ProviderErrorCode, ProviderNode, ProviderNodeId,
     FRAME_MAX, NODE_PROVIDER_PROTOCOL,
 };
-use std::{sync::Arc, time::Duration};
+use std::{collections::VecDeque, sync::Arc, time::Duration};
 use tokio::{
     io::{AsyncBufRead, AsyncBufReadExt, AsyncWrite, AsyncWriteExt},
     sync::mpsc,
@@ -432,10 +432,18 @@ async fn execute_request(
     }
 }
 
+const PENDING_MAX: usize = 64;
+
 type InFlightOp = (
     CancellationToken,
     tokio::task::JoinHandle<NodeProviderResponse>,
 );
+
+struct RpcLoopState {
+    last_id: u64,
+    eof_seen: bool,
+    pending: VecDeque<LineRead>,
+}
 
 enum LoopControl {
     Continue,
@@ -447,11 +455,12 @@ async fn poll_inflight<W: AsyncWrite + Unpin>(
     line_rx: &mut mpsc::Receiver<LineRead>,
     writer: &mut W,
     shutdown: &CancellationToken,
-    last_id: &mut u64,
+    state: &mut RpcLoopState,
 ) -> std::io::Result<LoopControl> {
     let Some((op_cancel, mut handle)) = inflight.take() else {
         return Ok(LoopControl::Continue);
     };
+    let can_read = !state.eof_seen && state.pending.len() < PENDING_MAX;
     tokio::select! {
         res = &mut handle => {
             if let Ok(resp) = res {
@@ -466,28 +475,23 @@ async fn poll_inflight<W: AsyncWrite + Unpin>(
             }
             Ok(LoopControl::Exit)
         }
-        maybe_line = line_rx.recv() => match maybe_line {
+        maybe_line = line_rx.recv(), if can_read => match maybe_line {
             None | Some(LineRead::Eof) => {
-                op_cancel.cancel();
-                if let Ok(Ok(resp)) = tokio::time::timeout(Duration::from_secs(2), handle).await {
-                    write_response(writer, &resp).await?;
-                }
-                Ok(LoopControl::Exit)
-            }
-            Some(LineRead::Oversized) => {
-                write_frame_error(writer, "request line exceeds FRAME_MAX (65536 bytes)").await?;
-                *inflight = Some((op_cancel, handle));
-                Ok(LoopControl::Continue)
-            }
-            Some(LineRead::InvalidUtf8) => {
-                write_frame_error(writer, "request line is not valid UTF-8").await?;
+                state.eof_seen = true;
                 *inflight = Some((op_cancel, handle));
                 Ok(LoopControl::Continue)
             }
             Some(LineRead::Line(line)) => {
-                if let Some(resp) = handle_line_while_busy(&line, last_id, &op_cancel) {
+                if let Some(resp) = try_handle_cancel(&line, &mut state.last_id, &op_cancel) {
                     write_response(writer, &resp).await?;
+                } else {
+                    state.pending.push_back(LineRead::Line(line));
                 }
+                *inflight = Some((op_cancel, handle));
+                Ok(LoopControl::Continue)
+            }
+            Some(other) => {
+                state.pending.push_back(other);
                 *inflight = Some((op_cancel, handle));
                 Ok(LoopControl::Continue)
             }
@@ -549,7 +553,11 @@ where
         }
     });
 
-    let mut last_id: u64 = 0;
+    let mut state = RpcLoopState {
+        last_id: 0,
+        eof_seen: false,
+        pending: VecDeque::new(),
+    };
     let mut inflight: Option<InFlightOp> = None;
 
     loop {
@@ -560,7 +568,7 @@ where
                     &mut line_rx,
                     &mut writer,
                     &shutdown,
-                    &mut last_id
+                    &mut state
                 )
                 .await?,
                 LoopControl::Exit
@@ -570,9 +578,15 @@ where
             continue;
         }
 
-        let item = tokio::select! {
-            () = shutdown.cancelled() => break,
-            item = line_rx.recv() => item,
+        let item = if let Some(queued) = state.pending.pop_front() {
+            Some(queued)
+        } else if state.eof_seen {
+            break;
+        } else {
+            tokio::select! {
+                () = shutdown.cancelled() => break,
+                item = line_rx.recv() => item,
+            }
         };
         match item {
             None | Some(LineRead::Eof) => break,
@@ -584,7 +598,7 @@ where
                 write_frame_error(&mut writer, "request line is not valid UTF-8").await?;
             }
             Some(LineRead::Line(line)) if line.trim().is_empty() => {}
-            Some(LineRead::Line(line)) => match parse_and_check_request(&line, &mut last_id) {
+            Some(LineRead::Line(line)) => match parse_and_check_request(&line, &mut state.last_id) {
                 Ok(NodeProviderRequest::Cancel { id, .. }) => {
                     write_response(&mut writer, &NodeProviderResponse::Ok { id }).await?;
                 }
@@ -604,25 +618,21 @@ where
     Ok(())
 }
 
-fn handle_line_while_busy(
+fn try_handle_cancel(
     line: &str,
     last_id: &mut u64,
     op_cancel: &CancellationToken,
 ) -> Option<NodeProviderResponse> {
-    if line.trim().is_empty() {
+    let Ok(NodeProviderRequest::Cancel { .. }) = decode_rpc_line(line) else {
         return None;
-    }
+    };
     match parse_and_check_request(line, last_id) {
         Ok(NodeProviderRequest::Cancel { id, .. }) => {
             op_cancel.cancel();
             Some(NodeProviderResponse::Ok { id })
         }
-        Ok(other) => Some(NodeProviderResponse::Error {
-            id: other.id(),
-            code: ProviderErrorCode::ConfigInvalid,
-            message: "only cancel is accepted while another request is in flight".into(),
-        }),
         Err(resp) => Some(*resp),
+        Ok(_) => None,
     }
 }
 
