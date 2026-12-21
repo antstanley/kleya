@@ -181,6 +181,7 @@ pub async fn run_list(
 }
 
 /// Dispatch `kleya launch ...` including optional single-pass `--space` attachment.
+#[allow(clippy::too_many_lines)]
 pub async fn run_launch(
     args: &LaunchArgs,
     cli: &Cli,
@@ -596,20 +597,18 @@ async fn run_node_update(
     binary: Option<&Path>,
     cancel: &CancellationToken,
 ) -> Result<i32> {
-    let bin_path = match binary {
-        Some(p) => p.to_path_buf(),
-        None => {
-            let bin_dir = resolve_bin_dir(cfg)?;
-            let candidate = bin_dir.join("kleya-noded");
-            if !candidate.exists() {
-                return Err(Error::ConfigInvalid {
-                    reason:
-                        "pass --binary <FILE> or install kleya-noded via: kleya cap enable nodes"
-                            .into(),
-                });
-            }
-            candidate
+    let bin_path = if let Some(p) = binary {
+        p.to_path_buf()
+    } else {
+        let bin_dir = resolve_bin_dir(cfg)?;
+        let candidate = bin_dir.join("kleya-noded");
+        if !candidate.exists() {
+            return Err(Error::ConfigInvalid {
+                reason: "pass --binary <FILE> or install kleya-noded via: kleya cap enable nodes"
+                    .into(),
+            });
         }
+        candidate
     };
     let bytes = fs::read(&bin_path)?;
     if bytes.is_empty() {
@@ -1024,7 +1023,7 @@ async fn run_node_copy(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 async fn download_file(
     cfg: &ParsedConfig,
     binding: &HostBinding,
@@ -1398,7 +1397,7 @@ fn generate_node_name() -> String {
 }
 
 /// Helper to seal an enrollment secret via `NodeProviderClient` (used during secret enrollment).
-#[allow(dead_code)]
+#[allow(dead_code, clippy::too_many_arguments)]
 pub async fn seal_enrollment_secret(
     client: &mut NodeProviderClient,
     delivery_key: &str,

@@ -820,21 +820,20 @@ async fn mount_local_space(
     let enroll_req = SpaceIpcRequest::EnrollInfo {
         ipc_version: IPC_VERSION_V1,
     };
-    let enroll_resp = match send_local_space_ipc(name, &enroll_req).await {
-        Ok(r) => r,
-        Err(_) => {
-            let spaced = find_trusted_spaced(cfg)?;
-            let paths = resolve_runtime_paths()?;
-            let _ = KleyadBus::connect_or_start(cfg, &paths).await?;
-            let _child = Command::new(&spaced)
-                .args(["serve", "--space", name])
-                .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .process_group(0)
-                .spawn()?;
-            wait_for_local_space_enroll(name, cancel).await?
-        }
+    let enroll_resp = if let Ok(r) = send_local_space_ipc(name, &enroll_req).await {
+        r
+    } else {
+        let spaced = find_trusted_spaced(cfg)?;
+        let paths = resolve_runtime_paths()?;
+        let _ = KleyadBus::connect_or_start(cfg, &paths).await?;
+        let _child = Command::new(&spaced)
+            .args(["serve", "--space", name])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .process_group(0)
+            .spawn()?;
+        wait_for_local_space_enroll(name, cancel).await?
     };
     let attach_req = build_attach_grant_request(
         space_cfg,

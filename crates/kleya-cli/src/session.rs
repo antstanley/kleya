@@ -257,6 +257,7 @@ pub(crate) fn authorize_with_provider(
 }
 
 /// Interactive terminal consent callback writing prompts to stderr only.
+#[must_use]
 pub fn consent(prompt: &str) -> bool {
     std::io::stdin().is_terminal()
         && std::io::stderr().is_terminal()

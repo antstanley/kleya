@@ -41,6 +41,7 @@ const COMPANION_BINARIES: [&str; 5] = [
     "kleya-enroll-aws",
 ];
 
+#[allow(clippy::struct_excessive_bools)]
 pub struct Options {
     /// Report the update plan and change nothing.
     pub check: bool,
@@ -258,8 +259,7 @@ async fn has_mounted_spaces() -> bool {
     };
     bus.list_capabilities()
         .await
-        .map(|caps| caps.iter().any(|c| c.capability.as_str() == "spaces"))
-        .unwrap_or(false)
+        .is_ok_and(|caps| caps.iter().any(|c| c.capability.as_str() == "spaces"))
 }
 
 /// Stop local `kleyad` if idle so the next command starts the updated version.

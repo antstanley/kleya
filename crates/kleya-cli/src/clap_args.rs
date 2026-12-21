@@ -1,5 +1,7 @@
 //! Unified CLI argument tree for `kleya`.
 
+#![allow(clippy::doc_markdown)]
+
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use std::path::PathBuf;
 
@@ -693,6 +695,7 @@ pub struct CompletionsArgs {
 }
 
 #[derive(Args, Debug)]
+#[allow(clippy::struct_excessive_bools)]
 pub struct UpdateArgs {
     /// Report the update plan without downloading or replacing files
     #[arg(long, conflicts_with = "yes")]
