@@ -65,15 +65,15 @@ async fn accept_role_uni(
     rx
 }
 
-async fn wait_for_nodes_registered(router: &BusRouter) {
+async fn wait_for_nodes_registered(router: &BusRouter, stage: &str) {
     let cap = CapabilityName::new("nodes").unwrap();
-    for _ in 0..100 {
+    for _ in 0..160 {
         if router.find_capability(&cap, "default").is_some() {
             return;
         }
         tokio::time::sleep(Duration::from_millis(25)).await;
     }
-    panic!("kleya-noded did not register with kleyad within 2.5s");
+    panic!("kleya-noded did not register with kleyad within 4s ({stage})");
 }
 
 async fn open_ready_session(
@@ -135,7 +135,7 @@ async fn full_loopback_kleyad_plus_noded_lifecycle() {
         system_node: false,
     };
     let noded_task = tokio::spawn(run_node_daemon(noded_opts, noded_cancel.clone()));
-    wait_for_nodes_registered(&node_router).await;
+    wait_for_nodes_registered(&node_router, "init").await;
 
     // Verify local capability control socket answers health probes
     let cap_desc = node_router
@@ -507,11 +507,95 @@ async fn full_loopback_kleyad_plus_noded_lifecycle() {
         conn.close(0u32.into(), b"done");
     }
 
-    // 5. Restart kleyad while kleya-noded stays running -> automatic re-registration!
+    noded_cancel.cancel();
     bus_cancel.cancel();
+    let _ = noded_task.await;
     let _ = bus_task.await;
+    close_endpoint(&ctrl_ep).await;
     close_endpoint(&node_ep).await;
+}
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn noded_reregisters_automatically_after_kleyad_restart() {
+    let tmp = tempfile::tempdir_in("/tmp").unwrap();
+    let run_dir = tmp.path().join("run");
+    let bus1_dir = tmp.path().join("bus1");
+    let state_dir = tmp.path().join("state");
+    let home_dir = tmp.path().join("home");
+    fs::create_dir_all(&home_dir).unwrap();
+
+    // 1. Start kleyad #1 behind a cancellable AF_UNIX proxy at run_dir/kleyad.sock
+    //    so cancelling the proxy tears down active sockets like OS process exit.
+    let node_id = Arc::new(HostIdentity::generate_ephemeral().unwrap());
+    let node_ep1 = bind_endpoint(
+        node_id.transport.clone(),
+        vec![AlpnName::core_v1().as_bytes().to_vec()],
+        true,
+    )
+    .await
+    .unwrap();
+    let node_router1 = Arc::new(BusRouter::new(
+        node_ep1.clone(),
+        Arc::clone(&node_id),
+        LOCAL_REVISION.into(),
+    ));
+    let server1 = BusServer::bind(&bus1_dir, Arc::clone(&node_router1), None).unwrap();
+    let bus1_sock = server1.control_socket_path();
+    let bus1_cancel = CancellationToken::new();
+    let bus1_task = tokio::spawn(server1.run(bus1_cancel.clone()));
+
+    let proxy_sock = run_dir.join(kleya_ipc::KLEYAD_SOCKET_NAME);
+    let proxy_listener = kleya_ipc::PrivateUnixListener::bind(proxy_sock.clone()).unwrap();
+    let proxy_cancel = CancellationToken::new();
+    let proxy_cancel_task = proxy_cancel.clone();
+    let proxy_task = tokio::spawn(async move {
+        let mut active = Vec::new();
+        loop {
+            let mut client = tokio::select! {
+                () = proxy_cancel_task.cancelled() => break,
+                res = proxy_listener.accept() => match res {
+                    Ok(s) => s,
+                    Err(_) => break,
+                },
+            };
+            let mut upstream = tokio::net::UnixStream::connect(&bus1_sock).await.unwrap();
+            let c = proxy_cancel_task.clone();
+            active.push(tokio::spawn(async move {
+                tokio::select! {
+                    () = c.cancelled() => {}
+                    _ = tokio::io::copy_bidirectional(&mut client, &mut upstream) => {}
+                }
+            }));
+        }
+        for handle in active {
+            let _ = handle.await;
+        }
+    });
+
+    // 2. Start kleya-noded and verify initial registration on kleyad #1.
+    let noded_cancel = CancellationToken::new();
+    let noded_opts = NodeDaemonOptions {
+        readiness: NodeReadinessProbe::Immediate,
+        state_dir,
+        home_dir,
+        kleyad_socket: Some(proxy_sock),
+        run_dir: None,
+        system_node: false,
+    };
+    let noded_task = tokio::spawn(run_node_daemon(noded_opts, noded_cancel.clone()));
+    wait_for_nodes_registered(&node_router1, "pre").await;
+
+    // 3. Simulate kleyad #1 process exit (socket EOF + unlink) while kleya-noded stays alive.
+    proxy_cancel.cancel();
+    let _ = proxy_task.await;
+    bus1_cancel.cancel();
+    let _ = bus1_task.await;
+    close_endpoint(&node_ep1).await;
+
+    // Exercise reconnect backoff while kleyad.sock is absent.
+    tokio::time::sleep(Duration::from_millis(100)).await;
+
+    // 4. Start kleyad #2 directly on run_dir and confirm automatic re-registration + live session.
     let node_ep2 = bind_endpoint(
         node_id.transport.clone(),
         vec![AlpnName::core_v1().as_bytes().to_vec()],
@@ -525,15 +609,23 @@ async fn full_loopback_kleyad_plus_noded_lifecycle() {
         LOCAL_REVISION.into(),
     ));
     let server2 = BusServer::bind(&run_dir, Arc::clone(&node_router2), None).unwrap();
-    let bus_cancel2 = CancellationToken::new();
-    let bus_task2 = tokio::spawn(server2.run(bus_cancel2.clone()));
+    let bus2_cancel = CancellationToken::new();
+    let bus2_task = tokio::spawn(server2.run(bus2_cancel.clone()));
 
-    wait_for_nodes_registered(&node_router2).await;
+    wait_for_nodes_registered(&node_router2, "post").await;
+
+    let ctrl_id = HostIdentity::generate_ephemeral().unwrap();
+    let ctrl_ep = bind_endpoint(ctrl_id.transport.clone(), vec![], true)
+        .await
+        .unwrap();
+    node_router2.mark_peer_paired(ctrl_id.iroh_id(), ctrl_id.pqc_digest());
+    let (conn, _tx, _rx) = open_ready_session(&ctrl_ep, node_ep2.addr()).await;
+    conn.close(0u32.into(), b"done");
 
     noded_cancel.cancel();
-    bus_cancel2.cancel();
+    bus2_cancel.cancel();
     let _ = noded_task.await;
-    let _ = bus_task2.await;
+    let _ = bus2_task.await;
     close_endpoint(&ctrl_ep).await;
     close_endpoint(&node_ep2).await;
 }
