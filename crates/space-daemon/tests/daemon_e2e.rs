@@ -1183,7 +1183,7 @@ impl OrderedObjectStore {
 
 #[async_trait::async_trait]
 impl ObjectStore for OrderedObjectStore {
-    async fn get(&self, key: &str) -> space_core::Result<Option<space_core::ports::StoredObject>> {
+    async fn get(&self, key: &str) -> space_core::Result<Option<space_core::ports::ObjectData>> {
         self.inner.get(key).await
     }
 
@@ -1194,10 +1194,6 @@ impl ObjectStore for OrderedObjectStore {
         end_inclusive: u64,
     ) -> space_core::Result<Option<Vec<u8>>> {
         self.inner.get_range(key, start, end_inclusive).await
-    }
-
-    async fn head(&self, key: &str) -> space_core::Result<Option<space_core::ports::ObjectMeta>> {
-        self.inner.head(key).await
     }
 
     async fn put(
@@ -1488,10 +1484,10 @@ async fn causal_spack_before_snap_flush_s3_range_hydration_when_kleyad_offline_a
         SpaceIpcResponse::Ok
     );
     // Host A writes uncommitted offline file at its epoch (epoch 5).
-    let ws_a_ino = vfs_a.lookup_rel_path("ws/ws-split").unwrap().unwrap();
+    let alpha_ws_ino = vfs_a.lookup_rel_path("ws/ws-split").unwrap().unwrap();
     let orphan_file = vfs_a
         .create(
-            ws_a_ino,
+            alpha_ws_ino,
             "uncommitted.txt",
             CreateHow3::Unchecked(default_sattr),
             0,
@@ -1519,10 +1515,10 @@ async fn causal_spack_before_snap_flush_s3_range_hydration_when_kleyad_offline_a
         .unwrap(),
         SpaceIpcResponse::Ok
     );
-    let ws_b_ino = vfs_b.lookup_rel_path("ws/ws-split").unwrap().unwrap();
+    let beta_ws_ino = vfs_b.lookup_rel_path("ws/ws-split").unwrap().unwrap();
     let winner_file = vfs_b
         .create(
-            ws_b_ino,
+            beta_ws_ino,
             "winner.txt",
             CreateHow3::Unchecked(default_sattr),
             0,
@@ -1562,7 +1558,7 @@ async fn causal_spack_before_snap_flush_s3_range_hydration_when_kleyad_offline_a
     // 2) Host A's `ws/ws-split` is fenced ROFS, and its commit-signing key was zeroized/dropped;
     let post_fence_write = vfs_a
         .create(
-            ws_a_ino,
+            alpha_ws_ino,
             "blocked.txt",
             CreateHow3::Unchecked(default_sattr),
             0,
@@ -1746,7 +1742,7 @@ async fn grant_expiry_and_peer_revoke_zeroize_keys_and_enforce_role_authorizatio
     assert!(daemon_a.daemon().content().has_active_creds());
 
     // Reader peer B connects to Host A and attempts to forge a RevokeCredentials broadcast -> REJECTED!
-    let _peer_ba = daemon_b
+    let _reader_client = daemon_b
         .daemon()
         .connect_peer(kleyad_a.endpoint_id, None, kleyad_a.direct_addrs.clone())
         .await
@@ -1769,7 +1765,7 @@ async fn grant_expiry_and_peer_revoke_zeroize_keys_and_enforce_role_authorizatio
     assert_eq!(daemon_a.daemon().content().revoked_generation(), None);
 
     // Unscoped Writer peer C connects to Host A and issues RevokeCreds -> Host A immediately zeroizes ActiveCreds!
-    let peer_ca = daemon_c
+    let writer_client = daemon_c
         .daemon()
         .connect_peer(kleyad_a.endpoint_id, None, kleyad_a.direct_addrs.clone())
         .await
@@ -1778,10 +1774,8 @@ async fn grant_expiry_and_peer_revoke_zeroize_keys_and_enforce_role_authorizatio
         .daemon()
         .publish_chunk(b"mesh chunk before expiry")
         .unwrap();
-    assert_eq!(
-        peer_ca.fetch_chunks(&[chunk_digest]).await.unwrap().len(),
-        1
-    );
+    let got_chunks = writer_client.fetch_chunks(&[chunk_digest]).await.unwrap();
+    assert_eq!(got_chunks.len(), 1);
 
     assert_eq!(
         ipc_request(
@@ -1821,7 +1815,7 @@ async fn grant_expiry_and_peer_revoke_zeroize_keys_and_enforce_role_authorizatio
 
     clock.set(2_500);
     // Peer C's established session to Host A must reject chunk fetches once Host A's peer_grant (2000) expired!
-    assert!(peer_ca.fetch_chunks(&[chunk_digest]).await.is_err());
+    assert!(writer_client.fetch_chunks(&[chunk_digest]).await.is_err());
 
     // Operational IPC on Host A triggers deterministic grant expiry eviction & subkey/commit-key zeroization.
     let expired_env = ipc_request(
