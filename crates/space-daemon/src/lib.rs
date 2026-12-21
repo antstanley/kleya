@@ -1,0 +1,38 @@
+//! `kleya-spaced`: the per-Space daemon.
+//!
+//! One `kleya-spaced` process serves exactly one Space on one host. It:
+//!
+//! - registers the `spaces` capability with the local `kleyad` bus under a
+//!   Space-specific route key, so peers of a different Space can never reach
+//!   it;
+//! - runs a post-quantum (`ML-KEM-768`) inner tunnel over `kleyad` byte streams,
+//!   bound to the outer session's channel binding, and mutually verifies
+//!   `SpaceGrant`s before any chunk, snapshot, or control frame flows;
+//! - serves the Space through a loopback `NFSv3` server whose lifetime is
+//!   independent of the `kleyad` connection;
+//! - answers the owner-only capability control socket
+//!   (`<run>/caps/spaces/<space>.sock`) and `CapabilityControl` frames
+//!   forwarded by `kleyad`;
+//! - offers a one-shot, unmounted `worker` mode (`init`, `gc`,
+//!   `verify-commit`) so the CLI never links the S3 or metadata stacks.
+//!
+//! The crate intentionally links no peer-to-peer transport and no compute
+//! provider SDK: every network byte goes through `kleyad`.
+
+// Errors are uniformly `SpaceError`; per-function `# Errors` sections would
+// repeat the type's own documentation.
+#![allow(clippy::missing_errors_doc)]
+// Module-qualified names (`mesh::MeshConfig`) read better than shortened ones.
+#![allow(clippy::module_name_repetitions)]
+
+pub mod bus;
+pub mod content;
+pub mod hydrate;
+pub mod ipc;
+pub mod limits;
+pub mod mesh;
+pub mod records;
+pub mod run;
+pub mod service;
+pub mod wire;
+pub mod worker;

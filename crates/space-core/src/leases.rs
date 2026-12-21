@@ -22,9 +22,12 @@ use crate::{
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
-const LEASE_AAD: &[u8] = b"kleya-space-lease-v1";
-const QUARANTINE_AAD: &[u8] = b"kleya-space-quarantine-v1";
-const GIT_LOCK_AAD: &[u8] = b"kleya-space-git-lock-v1";
+/// AEAD associated data for `leases/ws-<ws_mac>.sealed` envelopes.
+pub const LEASE_AAD: &[u8] = b"kleya-space-lease-v1";
+/// AEAD associated data for `quarantine/<quarantine_mac>.sealed` envelopes.
+pub const QUARANTINE_AAD: &[u8] = b"kleya-space-quarantine-v1";
+/// AEAD associated data for `refs/git_lock.sealed` envelopes.
+pub const GIT_LOCK_AAD: &[u8] = b"kleya-space-git-lock-v1";
 
 /// Local lifecycle state of a workspace lease on a participating host.
 #[derive(Debug, Clone, PartialEq, Eq)]

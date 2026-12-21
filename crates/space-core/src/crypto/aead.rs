@@ -317,6 +317,34 @@ pub struct SealedSubkeyBundle {
     pub sealed_subkeys_b64: String,
 }
 
+/// Encapsulate a fresh 32-byte shared secret under a raw 1,184-byte `ML-KEM-768`
+/// encapsulation key, returning `(1,088-byte ciphertext, shared secret)`.
+///
+/// Used by the `kleya/space/1` inner peer handshake, where the shared secret is mixed
+/// into the `k_wire_psk` `BLAKE3-XOF` key schedule rather than used as an AEAD key directly.
+pub fn mlkem768_encapsulate(
+    encaps_key: &[u8],
+) -> Result<(Vec<u8>, Zeroizing<[u8; ML_KEM_768_SS_BYTES]>)> {
+    if encaps_key.len() != ML_KEM_768_EK_BYTES {
+        return Err(SpaceError::Crypto {
+            reason: "ML-KEM-768 encapsulation key length mismatch".into(),
+        });
+    }
+    let ek = EncapsulationKey::new(&ML_KEM_768, encaps_key).map_err(|_| SpaceError::Crypto {
+        reason: "invalid ML-KEM-768 encapsulation key".into(),
+    })?;
+    let (ct, ss) = ek.encapsulate().map_err(|_| SpaceError::Crypto {
+        reason: "ML-KEM-768 encapsulation failed".into(),
+    })?;
+    let shared: [u8; ML_KEM_768_SS_BYTES] =
+        ss.as_ref().try_into().map_err(|_| SpaceError::Crypto {
+            reason: "ML-KEM-768 shared secret length mismatch".into(),
+        })?;
+    let ciphertext = ct.as_ref().to_vec();
+    assert_eq!(ciphertext.len(), ML_KEM_768_CT_BYTES);
+    Ok((ciphertext, Zeroizing::new(shared)))
+}
+
 /// Ephemeral `ML-KEM-768` decapsulation keypair held in `kleya-spaced` memory for enrollment.
 pub struct MlKem768KeyPair {
     dk: DecapsulationKey,
@@ -380,6 +408,26 @@ impl MlKem768KeyPair {
             mlkem768_ciphertext_b64: B64.encode(ct.as_ref()),
             sealed_subkeys_b64: B64.encode(sealed),
         })
+    }
+
+    /// Decapsulate a raw 1,088-byte `ML-KEM-768` ciphertext into its 32-byte shared secret.
+    pub fn decapsulate(&self, ciphertext: &[u8]) -> Result<Zeroizing<[u8; ML_KEM_768_SS_BYTES]>> {
+        if ciphertext.len() != ML_KEM_768_CT_BYTES {
+            return Err(SpaceError::Crypto {
+                reason: "ML-KEM-768 ciphertext length mismatch".into(),
+            });
+        }
+        let ss = self
+            .dk
+            .decapsulate(Ciphertext::from(ciphertext))
+            .map_err(|_| SpaceError::Crypto {
+                reason: "ML-KEM-768 decapsulation failed".into(),
+            })?;
+        let shared: [u8; ML_KEM_768_SS_BYTES] =
+            ss.as_ref().try_into().map_err(|_| SpaceError::Crypto {
+                reason: "ML-KEM-768 shared secret length mismatch".into(),
+            })?;
+        Ok(Zeroizing::new(shared))
     }
 
     /// Decapsulate and open a [`SealedSubkeyBundle`] received via `AttachGrant`.

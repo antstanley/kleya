@@ -2767,6 +2767,7 @@ dependencies = [
  "serde_json",
  "tempfile",
  "tokio",
+ "zeroize",
 ]
 
 [[package]]
@@ -3236,6 +3237,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "554fa94a7dd9ef63d7b2dbf7d851466945d4ee6a0f76f512dba1f3a406d2a872"
 dependencies = [
  "aes-gcm",
+ "aws-lc-rs",
  "bytes",
  "derive_more",
  "enum-assoc",
@@ -4423,6 +4425,32 @@ dependencies = [
 ]
 
 [[package]]
+name = "space-daemon"
+version = "0.1.0-rc.7"
+dependencies = [
+ "async-trait",
+ "base64 0.23.1",
+ "blake3",
+ "ciborium",
+ "clap",
+ "kleya-core",
+ "kleya-ipc",
+ "kleya-net",
+ "serde",
+ "serde_json",
+ "space-core",
+ "space-nfs",
+ "space-s3",
+ "tempfile",
+ "tokio",
+ "tokio-util",
+ "tracing",
+ "tracing-subscriber",
+ "zeroize",
+ "zstd",
+]
+
+[[package]]
 name = "space-nfs"
 version = "0.1.0-rc.7"
 dependencies = [
@@ -4849,6 +4877,7 @@ version = "0.13.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "9c0b2bf81da5942ea4a3754b29770ad29a37c37b87de363977814d1c8773cee8"
 dependencies = [
+ "aws-lc-rs",
  "base64 0.22.1",
  "bytes",
  "futures-core",
