@@ -101,9 +101,7 @@ mod tests {
             (
                 "jsonc",
                 format!(r#"{{/*binding*/"credentials":{{"aws":{field},}}}}"#),
-                format!(
-                    r#"{{"credentials":{{"aws":{field},/*again*/"aws":{field}}}}}"#
-                ),
+                format!(r#"{{"credentials":{{"aws":{field},/*again*/"aws":{field}}}}}"#),
             ),
         ] {
             let path = PathBuf::from(format!("test.{ext}"));

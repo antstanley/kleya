@@ -168,7 +168,14 @@ pub fn authorize_presets(
         return Err(invalid("at least one credential preset is required"));
     }
     let env_provider = std::env::var_os("KLEYA_SESSION_PROVIDER").map(PathBuf::from);
-    authorize_with_provider(presets, sources, bin_dir, env_provider.as_deref(), target, ask)
+    authorize_with_provider(
+        presets,
+        sources,
+        bin_dir,
+        env_provider.as_deref(),
+        target,
+        ask,
+    )
 }
 
 pub(crate) fn authorize_with_provider(
@@ -295,7 +302,10 @@ fi"#;
             },
         )
         .unwrap();
-        assert_eq!(packet.values.get("GH_TOKEN").map(String::as_str), Some("synthetic-secret"));
+        assert_eq!(
+            packet.values.get("GH_TOKEN").map(String::as_str),
+            Some("synthetic-secret")
+        );
         assert!(bytes.len() <= SESSION_PACKET_MAX);
     }
 
@@ -315,7 +325,10 @@ fi"#;
         assert!(matches!(aborted, Err(Error::UserAborted)));
 
         for bad in [
-            MOCK_AUTH.replace("alice\",\"verified\":true,\"expires", "bob\",\"verified\":true,\"expires"),
+            MOCK_AUTH.replace(
+                "alice\",\"verified\":true,\"expires",
+                "bob\",\"verified\":true,\"expires",
+            ),
             MOCK_AUTH.replace("4102444800", "1"),
             MOCK_AUTH.replace("GH_TOKEN", "UNEXPECTED"),
             MOCK_AUTH.replace("true", "false"),

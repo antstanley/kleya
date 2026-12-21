@@ -21,7 +21,11 @@ pub fn member(target: &str) -> String {
 /// The executable member path inside a first-party binary archive.
 #[must_use]
 pub fn binary_member(binary: &str, target: &str) -> String {
-    let pkg = if binary == "kleya" { "kleya-cli" } else { binary };
+    let pkg = if binary == "kleya" {
+        "kleya-cli"
+    } else {
+        binary
+    };
     format!("{pkg}-{target}/{binary}")
 }
 

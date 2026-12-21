@@ -54,8 +54,8 @@ impl BindingStore {
     pub fn save(&self, binding: &HostBinding, alias: Option<&str>) -> Result<()> {
         binding.validate()?;
         let path = self.binding_path(&binding.host_id)?;
-        let bytes = serde_json::to_vec_pretty(binding)
-            .map_err(|e| Error::Io(std::io::Error::other(e)))?;
+        let bytes =
+            serde_json::to_vec_pretty(binding).map_err(|e| Error::Io(std::io::Error::other(e)))?;
         write_private_atomic(&self.dir, &path, &bytes)?;
         if let Some(name) = alias {
             if !name.is_empty() && name != binding.host_id {
@@ -88,11 +88,10 @@ impl BindingStore {
             return Ok(None);
         }
         let bytes = fs::read(&path)?;
-        let binding: HostBinding = serde_json::from_slice(&bytes).map_err(|e| {
-            Error::ConfigInvalid {
+        let binding: HostBinding =
+            serde_json::from_slice(&bytes).map_err(|e| Error::ConfigInvalid {
                 reason: format!("corrupt host binding '{}': {e}", path.display()),
-            }
-        })?;
+            })?;
         binding.validate()?;
         Ok(Some(binding))
     }

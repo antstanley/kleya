@@ -56,9 +56,10 @@ impl ParsedConfig {
     /// Return the JSON object configured under `[providers.<name>]`, or `{}` if absent.
     #[must_use]
     pub fn provider_config(&self, provider: &PluginName) -> serde_json::Value {
-        self.providers
-            .get(provider)
-            .map_or_else(|| serde_json::json!({}), |m| serde_json::Value::Object(m.clone()))
+        self.providers.get(provider).map_or_else(
+            || serde_json::json!({}),
+            |m| serde_json::Value::Object(m.clone()),
+        )
     }
 }
 

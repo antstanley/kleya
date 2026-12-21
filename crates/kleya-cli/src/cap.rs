@@ -3,8 +3,8 @@
 use crate::{
     bindings::BindingStore,
     bus::{
-        find_trusted_kleyad, resolve_bin_dir, resolve_runtime_paths, stop_local_kleyad,
-        DaemonHalt, KleyadBus,
+        find_trusted_kleyad, resolve_bin_dir, resolve_runtime_paths, stop_local_kleyad, DaemonHalt,
+        KleyadBus,
     },
     clap_args::{CapCommand, DaemonCommand},
     envelope::{print_json_list, CapabilityStatus},

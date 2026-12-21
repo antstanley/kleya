@@ -176,6 +176,8 @@ mod tests {
 
         assert!(serde_json::from_str::<Config>(r#"{"default_provider": "BAD_NAME"}"#).is_err());
         assert!(serde_json::from_str::<Config>(r#"{"providers": {"BAD": {}}}"#).is_err());
-        assert!(serde_json::from_str::<Config>(r#"{"providers": {"aws": {}, "aws": {}}}"#).is_err());
+        assert!(
+            serde_json::from_str::<Config>(r#"{"providers": {"aws": {}, "aws": {}}}"#).is_err()
+        );
     }
 }

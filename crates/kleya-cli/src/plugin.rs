@@ -108,11 +108,7 @@ pub fn build_provider_config(
     region_override: Option<&str>,
     profile_override: Option<&str>,
 ) -> serde_json::Value {
-    let mut obj = cfg
-        .providers
-        .get(provider)
-        .cloned()
-        .unwrap_or_default();
+    let mut obj = cfg.providers.get(provider).cloned().unwrap_or_default();
     if let Some(region) = region_override {
         obj.insert("region".into(), serde_json::Value::String(region.into()));
     }
@@ -145,9 +141,10 @@ impl NodeProviderClient {
                 binary.display()
             )))
         })?;
-        let stdin = child.stdin.take().ok_or_else(|| {
-            Error::Io(std::io::Error::other("provider plugin stdin unavailable"))
-        })?;
+        let stdin = child
+            .stdin
+            .take()
+            .ok_or_else(|| Error::Io(std::io::Error::other("provider plugin stdin unavailable")))?;
         let stdout = child.stdout.take().ok_or_else(|| {
             Error::Io(std::io::Error::other("provider plugin stdout unavailable"))
         })?;
@@ -178,7 +175,9 @@ impl NodeProviderClient {
         let line = encode_rpc_line(req)?;
         let expected_id = req.id();
         let stdin = self.stdin.as_mut().ok_or_else(|| {
-            Error::Io(std::io::Error::other("provider plugin stdin already closed"))
+            Error::Io(std::io::Error::other(
+                "provider plugin stdin already closed",
+            ))
         })?;
         stdin.write_all(line.as_bytes()).await?;
         stdin.write_all(b"\n").await?;
@@ -317,10 +316,8 @@ impl NodeProviderClient {
             Ok(_) => Err(Error::Io(std::io::Error::other(
                 "unexpected provider response to wait-running",
             ))),
-            Err(Error::UserAborted) => Err(InstanceId::new(node_id.as_str()).map_or(
-                Error::UserAborted,
-                |instance| Error::Cancelled { instance },
-            )),
+            Err(Error::UserAborted) => Err(InstanceId::new(node_id.as_str())
+                .map_or(Error::UserAborted, |instance| Error::Cancelled { instance })),
             Err(e) => Err(e),
         }
     }
@@ -575,8 +572,6 @@ done
         raw.capabilities.bin_dir = Some(bin_dir.display().to_string());
         let cfg = raw.parse().unwrap();
         let err = resolve_node_provider_binary(&cfg, &PluginName::new("aws").unwrap()).unwrap_err();
-        assert!(err
-            .to_string()
-            .contains("kleya node provider enable aws"));
+        assert!(err.to_string().contains("kleya node provider enable aws"));
     }
 }

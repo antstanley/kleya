@@ -61,7 +61,11 @@ pub fn archive(target: &str) -> String {
 /// The archive name published for a first-party binary (`kleya`, `kleyad`, `kleya-noded`, etc.).
 #[must_use]
 pub fn binary_archive(binary: &str, target: &str) -> String {
-    let pkg = if binary == "kleya" { "kleya-cli" } else { binary };
+    let pkg = if binary == "kleya" {
+        "kleya-cli"
+    } else {
+        binary
+    };
     format!("{pkg}-{target}.tar.xz")
 }
 
@@ -332,8 +336,11 @@ impl Source {
     async fn digest(&self, release: &Release, name: &str) -> Result<String> {
         let tag = &release.tag;
         let text = self.fetch_sums(release).await?;
-        listed(&text, name)
-            .ok_or_else(|| failed(format!("{SUMS} of release {tag} lists no digest for {name}")))
+        listed(&text, name).ok_or_else(|| {
+            failed(format!(
+                "{SUMS} of release {tag} lists no digest for {name}"
+            ))
+        })
     }
 
     /// Download the archive for `kleya` on `target` into `dir` and verify it.

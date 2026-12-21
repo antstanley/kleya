@@ -328,7 +328,8 @@ async fn perform(
             let sums_text = source.fetch_sums(&found).await?;
             let bin_dir = exe.and_then(Path::parent);
             let spaces_mounted = has_mounted_spaces().await;
-            let plan = build_update_plan(&now, &found, &sums_text, target, bin_dir, spaces_mounted)?;
+            let plan =
+                build_update_plan(&now, &found, &sums_text, target, bin_dir, spaces_mounted)?;
             print_json_data(&plan)?;
         } else {
             println!("available: {} ({})", found.version, found.tag);

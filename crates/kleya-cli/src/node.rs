@@ -155,7 +155,12 @@ pub async fn run_list(
 ) -> Result<i32> {
     let provider = resolve_active_provider(cli.provider.as_deref(), cfg)?;
     let binary = resolve_node_provider_binary(cfg, &provider)?;
-    let pcfg = build_provider_config(cfg, &provider, cli.region.as_deref(), cli.profile.as_deref());
+    let pcfg = build_provider_config(
+        cfg,
+        &provider,
+        cli.region.as_deref(),
+        cli.profile.as_deref(),
+    );
     let mut client = NodeProviderClient::spawn(provider, &binary)?;
     let nodes = client.list(None, pcfg, cancel).await?;
     let _ = client.shutdown().await;
@@ -185,7 +190,12 @@ pub async fn run_launch(
 ) -> Result<i32> {
     let provider = resolve_active_provider(cli.provider.as_deref(), cfg)?;
     let binary = resolve_node_provider_binary(cfg, &provider)?;
-    let pcfg = build_provider_config(cfg, &provider, cli.region.as_deref(), cli.profile.as_deref());
+    let pcfg = build_provider_config(
+        cfg,
+        &provider,
+        cli.region.as_deref(),
+        cli.profile.as_deref(),
+    );
 
     // Pre-validate local inputs before making any cloud API calls.
     let machine_bytes = match &args.machine {
@@ -332,14 +342,9 @@ pub async fn run_launch(
         return Ok(0);
     }
 
-    let binding = store
-        .resolve(running.node_id.as_str())?
-        .unwrap_or(pending);
+    let binding = store.resolve(running.node_id.as_str())?.unwrap_or(pending);
     if let Some(space_name) = args.space.as_deref() {
-        let ws = args
-            .ws
-            .as_deref()
-            .unwrap_or("main");
+        let ws = args.ws.as_deref().unwrap_or("main");
         let lease_mode = to_space_lease_mode(args.lease_mode.unwrap_or(LeaseModeArg::Strict));
         space::attach_remote_space(
             cfg,
@@ -357,7 +362,8 @@ pub async fn run_launch(
         run_node_configure(cfg, &binding, &bytes, cancel).await?;
     }
     if let Some((job_bytes, script_bytes)) = job_bundle {
-        let status = run_node_apply(cfg, &binding, &job_bytes, script_bytes.as_deref(), cancel).await?;
+        let status =
+            run_node_apply(cfg, &binding, &job_bytes, script_bytes.as_deref(), cancel).await?;
         if status != 0 {
             return Ok(status);
         }
@@ -402,7 +408,12 @@ pub async fn run_terminate(
 
     let provider = resolve_active_provider(cli.provider.as_deref(), cfg)?;
     let binary = resolve_node_provider_binary(cfg, &provider)?;
-    let pcfg = build_provider_config(cfg, &provider, cli.region.as_deref(), cli.profile.as_deref());
+    let pcfg = build_provider_config(
+        cfg,
+        &provider,
+        cli.region.as_deref(),
+        cli.profile.as_deref(),
+    );
     let mut client = NodeProviderClient::spawn(provider, &binary)?;
 
     let target_id = if let Some(ref b) = existing_binding {
@@ -432,16 +443,7 @@ pub async fn run_node(
             fingerprint,
             endpoint,
             node_kind,
-        } => {
-            run_node_enroll(
-                cfg,
-                &handle,
-                &fingerprint,
-                endpoint.as_deref(),
-                node_kind,
-            )
-            .await
-        }
+        } => run_node_enroll(cfg, &handle, &fingerprint, endpoint.as_deref(), node_kind).await,
         NodeCommand::Configure { handle, file } => {
             let bytes = fs::read(&file)?;
             let _ = RemoteMachine::parse(&bytes)?;
@@ -570,10 +572,7 @@ async fn run_node_enroll(
         binding.state = HostBindingState::Paired;
     }
     store.save(&binding, Some(handle))?;
-    println!(
-        "enrolled node '{}' (host_id={})",
-        handle, binding.host_id
-    );
+    println!("enrolled node '{}' (host_id={})", handle, binding.host_id);
     Ok(0)
 }
 
@@ -605,8 +604,9 @@ async fn run_node_update(
             let candidate = bin_dir.join("kleya-noded");
             if !candidate.exists() {
                 return Err(Error::ConfigInvalid {
-                    reason: "pass --binary <FILE> or install kleya-noded via: kleya cap enable nodes"
-                        .into(),
+                    reason:
+                        "pass --binary <FILE> or install kleya-noded via: kleya cap enable nodes"
+                            .into(),
                 });
             }
             candidate
@@ -956,7 +956,11 @@ async fn launch_adapter_command(mut command: Command, format: AdapterResult) -> 
 }
 
 fn parse_adapter_reference(data: Vec<u8>, format: AdapterResult) -> Result<String> {
-    let bad = || Error::Io(io::Error::other("terminal adapter returned an invalid reference"));
+    let bad = || {
+        Error::Io(io::Error::other(
+            "terminal adapter returned an invalid reference",
+        ))
+    };
     let reference = match format {
         AdapterResult::Line => {
             let mut line = String::from_utf8(data).map_err(|_| bad())?;
@@ -996,7 +1000,17 @@ async fn run_node_copy(
     let zstd = std::env::var_os("KLEYA_NO_COMPRESSION").as_deref() != Some("1".as_ref());
     match (source.strip_prefix(':'), dest.strip_prefix(':')) {
         (Some(remote), None) => {
-            download_file(cfg, binding, remote, Path::new(dest), force, resume, zstd, cancel).await
+            download_file(
+                cfg,
+                binding,
+                remote,
+                Path::new(dest),
+                force,
+                resume,
+                zstd,
+                cancel,
+            )
+            .await
         }
         (None, Some(_)) if resume => Err(Error::ConfigInvalid {
             reason: "--resume applies only to downloads from a Node".into(),
@@ -1092,14 +1106,17 @@ async fn download_file(
         Box::new(raw_stream)
     };
 
-    let (mut tmp, mut hasher, mut total) = if let Some((h, s)) = existing_resume.filter(|(_, s)| s.size == offset) {
-        let f = OpenOptions::new().append(true).open(&part_path)?;
-        (None, (f, h), offset)
-    } else {
-        let t = tempfile::Builder::new().prefix(".kleya-copy-").tempfile_in(parent)?;
-        let f = t.as_file().try_clone()?;
-        (Some(t), (f, blake3::Hasher::new()), 0u64)
-    };
+    let (mut tmp, mut hasher, mut total) =
+        if let Some((h, s)) = existing_resume.filter(|(_, s)| s.size == offset) {
+            let f = OpenOptions::new().append(true).open(&part_path)?;
+            (None, (f, h), offset)
+        } else {
+            let t = tempfile::Builder::new()
+                .prefix(".kleya-copy-")
+                .tempfile_in(parent)?;
+            let f = t.as_file().try_clone()?;
+            (Some(t), (f, blake3::Hasher::new()), 0u64)
+        };
 
     let mut buf = vec![0u8; COPY_BUF_BYTES];
     loop {
@@ -1200,7 +1217,9 @@ async fn upload_file(
         )
         .await?;
     let mut writer: Box<dyn AsyncWrite + Unpin> = if zstd {
-        Box::new(async_compression::tokio::write::ZstdEncoder::new(raw_stream))
+        Box::new(async_compression::tokio::write::ZstdEncoder::new(
+            raw_stream,
+        ))
     } else {
         Box::new(raw_stream)
     };
@@ -1285,7 +1304,12 @@ pub async fn resolve_binding_for_handle(
     }
     let provider = resolve_active_provider(cli.provider.as_deref(), cfg)?;
     let binary = resolve_node_provider_binary(cfg, &provider)?;
-    let pcfg = build_provider_config(cfg, &provider, cli.region.as_deref(), cli.profile.as_deref());
+    let pcfg = build_provider_config(
+        cfg,
+        &provider,
+        cli.region.as_deref(),
+        cli.profile.as_deref(),
+    );
     let mut client = NodeProviderClient::spawn(provider, &binary)?;
     let node_id = resolve_provider_node_id(&mut client, handle, &pcfg, cancel).await?;
     let _ = client.shutdown().await;
@@ -1304,7 +1328,11 @@ async fn resolve_provider_node_id(
     cancel: &CancellationToken,
 ) -> Result<ProviderNodeId> {
     if let Ok(id) = ProviderNodeId::new(handle) {
-        if client.describe(id.clone(), pcfg.clone(), cancel).await.is_ok() {
+        if client
+            .describe(id.clone(), pcfg.clone(), cancel)
+            .await
+            .is_ok()
+        {
             return Ok(id);
         }
     }

@@ -108,7 +108,11 @@ done
         ])
         .output()
         .unwrap();
-    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
     let v: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
     assert_eq!(v["version"], "1");
     assert_eq!(v["items"][0]["provider"], "mock");
@@ -128,7 +132,11 @@ done
         ])
         .output()
         .unwrap();
-    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
     let v: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
     assert_eq!(v["version"], "1");
     assert_eq!(v["items"][0]["node_id"], "node-01");
@@ -149,7 +157,11 @@ done
         ])
         .output()
         .unwrap();
-    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
     assert!(String::from_utf8_lossy(&out.stdout).contains("mock dry-run plan ok"));
 }
 
@@ -158,7 +170,9 @@ async fn cap_list_and_daemon_status_talk_to_kleyad_sock() {
     let (tmp, _bin_dir, run_dir, cfg_path) = setup_env_dir();
     let sock = run_dir.join(KLEYAD_SOCKET_NAME);
     let listener = PrivateUnixListener::bind(sock.clone()).unwrap();
-    let cap_sock = capability_socket_path(&run_dir, &CapabilityName::new("nodes").unwrap(), "default").unwrap();
+    let cap_sock =
+        capability_socket_path(&run_dir, &CapabilityName::new("nodes").unwrap(), "default")
+            .unwrap();
     let desc = CapabilityDescriptor {
         capability: CapabilityName::new("nodes").unwrap(),
         instance: "default".into(),
@@ -201,7 +215,11 @@ async fn cap_list_and_daemon_status_talk_to_kleyad_sock() {
     .unwrap();
     server.await.unwrap();
 
-    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
     let v: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
     assert_eq!(v["version"], "1");
     let items = v["items"].as_array().unwrap();
@@ -299,13 +317,20 @@ async fn space_status_sign_commit_and_exit_code_75_on_fenced_lease() {
             .stderr(Stdio::piped())
             .spawn()
             .unwrap();
-        child.stdin.take().unwrap().write_all(b"commit-body").unwrap();
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(b"commit-body")
+            .unwrap();
         let out2 = child.wait_with_output().unwrap();
 
         let out3 = Command::new(kleya_bin())
             .env("HOME", &home)
             .env("KLEYA_RUNTIME_DIR", &run_dir_c)
-            .args(["--config", &cfg_str, "space", "ws", "attach", "demo", "main"])
+            .args([
+                "--config", &cfg_str, "space", "ws", "attach", "demo", "main",
+            ])
             .output()
             .unwrap();
         (out1, out2, out3)

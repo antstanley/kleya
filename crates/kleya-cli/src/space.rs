@@ -21,16 +21,15 @@ use kleya_ipc::{
 };
 use space_core::{
     crypto::{
-        random_bytes, seal_attach_subkeys, seal_credentials, sign_space_grant,
-        sign_space_manifest, AttachSubkeys, DecodedKeyEnvelope, HybridSigningKeyPair,
-        SpaceDomainKeys,
+        random_bytes, seal_attach_subkeys, seal_credentials, sign_space_grant, sign_space_manifest,
+        AttachSubkeys, DecodedKeyEnvelope, HybridSigningKeyPair, SpaceDomainKeys,
     },
     limits::IPC_VERSION_V1,
     model::{
         worker::{WorkerLockAuthority, WorkerRequest, WorkerResponse},
         AuthorIdentity, CommitVcs, GrantRole, IrohEndpointId as SpaceEndpointId, KeyEnvelope,
-        KeyStoreKind, LeaseMode, SpaceConfig, SpaceIpcErrorCode, SpaceIpcRequest,
-        SpaceIpcResponse, SpaceName, VcsMode, WorkspaceName,
+        KeyStoreKind, LeaseMode, SpaceConfig, SpaceIpcErrorCode, SpaceIpcRequest, SpaceIpcResponse,
+        SpaceName, VcsMode, WorkspaceName,
     },
 };
 use std::{
@@ -142,12 +141,7 @@ pub async fn run_space(
                 match invoke_spaced_worker(&spaced, &req, cancel).await? {
                     WorkerResponse::Ok => {}
                     WorkerResponse::Error { code, reason } => {
-                        return Err(map_space_ipc_error(
-                            code,
-                            space_name.as_str(),
-                            None,
-                            reason,
-                        ));
+                        return Err(map_space_ipc_error(code, space_name.as_str(), None, reason));
                     }
                     _ => {
                         return Err(Error::Io(io::Error::other(
@@ -459,7 +453,9 @@ async fn run_space_gc(
             );
             Ok(0)
         }
-        WorkerResponse::Error { code, reason } => Err(map_space_ipc_error(code, name, None, reason)),
+        WorkerResponse::Error { code, reason } => {
+            Err(map_space_ipc_error(code, name, None, reason))
+        }
         _ => Err(Error::Io(io::Error::other(
             "unexpected worker response to gc",
         ))),
@@ -1004,7 +1000,8 @@ async fn invoke_spaced_worker(
     cancel: &CancellationToken,
 ) -> Result<WorkerResponse> {
     req.validate().map_err(map_space_err)?;
-    let encoded = Zeroizing::new(serde_json::to_vec(req).map_err(|e| Error::Io(io::Error::other(e)))?);
+    let encoded =
+        Zeroizing::new(serde_json::to_vec(req).map_err(|e| Error::Io(io::Error::other(e)))?);
     let mut child = Command::new(spaced)
         .arg("worker")
         .stdin(Stdio::piped())
@@ -1097,9 +1094,7 @@ async fn send_remote_space_ipc(
     match reply {
         CoreFrame::CapabilityControlReply { payload_b64 } => {
             let raw = B64.decode(payload_b64).map_err(|_| {
-                Error::Io(io::Error::other(
-                    "invalid base64 in CapabilityControlReply",
-                ))
+                Error::Io(io::Error::other("invalid base64 in CapabilityControlReply"))
             })?;
             let resp: SpaceIpcResponse = serde_json::from_slice(&raw).map_err(|e| {
                 Error::Io(io::Error::other(format!("invalid SpaceIpcResponse: {e}")))
@@ -1264,10 +1259,12 @@ fn unlock_key_envelope(cfg: &SpaceConfig) -> Result<DecodedKeyEnvelope> {
         KeyStoreKind::MacosKeychain => {
             let service = format!("dev.kleya.space.{}", cfg.space_name);
             let account = cfg.space_id.to_hex();
-            let data =
-                security_framework::passwords::get_generic_password(&service, &account).map_err(
-                    |e| Error::Io(io::Error::other(format!("macOS keychain unlock failed: {e}"))),
-                )?;
+            let data = security_framework::passwords::get_generic_password(&service, &account)
+                .map_err(|e| {
+                    Error::Io(io::Error::other(format!(
+                        "macOS keychain unlock failed: {e}"
+                    )))
+                })?;
             Zeroizing::new(data)
         }
         #[cfg(not(target_os = "macos"))]
@@ -1458,13 +1455,9 @@ mod tests {
             panic!("expected AttachGrant");
         };
         assert_eq!(grant.space_id, root.space_id());
-        let recovered = open_attach_subkeys(
-            &kem,
-            &grant,
-            &mlkem768_ciphertext_b64,
-            &sealed_subkeys_b64,
-        )
-        .unwrap();
+        let recovered =
+            open_attach_subkeys(&kem, &grant, &mlkem768_ciphertext_b64, &sealed_subkeys_b64)
+                .unwrap();
         let expected = SpaceDomainKeys::derive_from_master(&master);
         assert_eq!(recovered.domain_keys.k_obj_root, expected.k_obj_root);
         assert_eq!(recovered.domain_keys.k_wire_psk, expected.k_wire_psk);
