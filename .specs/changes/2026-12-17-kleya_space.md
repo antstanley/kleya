@@ -1,16 +1,18 @@
-# Change: Add kleya-space geo-distributed sparse workspace filesystem
+# Change: Add pluggable Spaces daemon (`kleya-spaced`) for geo-distributed sparse workspace filesystems
 
-**Status:** Proposed · **Date:** 2026-12-20 · **Owner:** Ant Stanley · **Target:** Repo-wide
+**Status:** Proposed · **Date:** 2026-12-21 · **Owner:** Ant Stanley · **Target:** Repo-wide
 
-Specify `kleya-space`, a companion Rust CLI and per-host loopback NFSv3 daemon built inside the `antstanley/kleya` Cargo workspace that mounts one logical project disk space across an operator's machine and geo-distributed Kleya boxes. Nodes replicate directory metadata locally, hydrate 64 KiB FastCDC chunks on demand over a post-quantum-hardened `iroh` mesh backed by S3-compatible object storage, encrypt all remote objects, object-key identifiers and local daemon caches and upper extents at rest with client-side `ChaCha20-Poly1305` keyed exclusively through `BLAKE3` (`derive_key`, `keyed_hash` and `BLAKE3-XOF`), authenticate capabilities and unattended `git` / `jj` commits with hybrid `ML-DSA-65 + Ed25519` signatures, coordinate `jj` workspaces and `git` worktrees across regions without an always-on server, and attach expiring identities and credentials issued through Kleya's built-in session providers.
+Specify `kleya-spaced`, the pluggable headless Spaces capability daemon built inside the `antstanley/kleya` Cargo workspace and controlled through the unified `kleya space` CLI. `kleya-spaced` mounts one logical project disk space over a pure-Rust loopback NFSv3 server (`127.0.0.1`), replicates directory metadata locally in encrypted `redb`, hydrates 64 KiB FastCDC chunks on demand over `kleyad`'s Unix-socket capability bus (`ALPN kleya/space/1`, zero `iroh` linked into `kleya-spaced`) backed by S3-compatible object storage, encrypts all remote objects, object-key tokens, and local caches/upper extents with client-side `ChaCha20-Poly1305` keyed exclusively through `BLAKE3`, authenticates capabilities and unattended `git`/`jj` commits with hybrid `ML-DSA-65 + Ed25519` signatures, coordinates `jj` workspaces and `git` worktrees across regions with zero always-on servers, and delivers expiring credentials issued through Kleya's built-in session providers.
 
 ---
 
 ## Motivation
 
-Kleya provisions isolated Linux development boxes across regions and supervises coding harnesses over `iroh`, while `remote copy` transfers single regular files between one controller and one box. Running multiple coding agents across separate physical machines and geographies still leaves each box with an isolated disk: agents cannot share one backing Git or Jujutsu repository, inspect another agent's uncommitted checkout, publish binary artifacts without manual `tar` transfers, or survive spot reclamation with dirty working state intact.
+Running multiple coding agents across separate physical machines and geographies still leaves each Node with an isolated disk: agents cannot share one backing Git or Jujutsu repository, inspect another agent's uncommitted checkout, publish binary artifacts without manual file transfers, or survive spot reclamation with dirty working state intact. Traditional shared POSIX filesystems either stall `git status` and compiler lookups on cross-region metadata round trips or require always-on metadata clusters that violate Kleya's scale-to-zero model.
 
-Traditional shared POSIX filesystems either stall `git status` and compiler lookups on cross-region metadata round trips or require always-on metadata servers that violate Kleya's scale-to-zero spot model. `kleya-space` partitions one logical namespace into four consistency slices matched to version-control and build workloads, serves mounts through a pure-Rust localhost NFSv3 server with no FUSE or kernel extensions, and requires no cloud infrastructure beyond an S3-compatible bucket.
+Implementing Spaces as a headless pluggable capability binary (`kleya-spaced`) managed by `kleya` and routed over `kleyad`'s Unix-socket capability bus (`v1`) decouples filesystem and S3 dependencies from both `kleya` (CLI) and `kleya-noded` (Nodes execution): restarting `kleyad` or `kleya-noded` never drops an active NFSv3 mount, operator laptops mount Spaces without installing remote-execution handlers, and remote Nodes attach Spaces natively through `kleyad` over `kleya/core/1` with zero cross-CLI subprocess shelling.
+
+This spec builds on [Core (`kleyad`)](2026-12-21-core_daemon_and_capability_bus.md) and [CLI (`kleya`)](2026-12-21-unified_cli_and_capabilities.md), and composes optionally with [Nodes (`kleya-noded`)](2026-12-21-pluggable_nodes_service.md).
 
 ---
 
@@ -18,136 +20,61 @@ Traditional shared POSIX filesystems either stall `git status` and compiler look
 
 | Canonical page | Nature of change |
 |---|---|
-| [`README.md`](../README.md) | Update workspace crate/CLI summary and add a `Companion packages` table linking to `kleya-space/README.md` |
-| [`00-overview.md`](../00-overview.md) | Update `Assumptions and open questions` layering decision for the companion `kleya-space` specification set |
-| [`architecture-principles.md`](../architecture-principles.md) | Update opening paragraph, `Workspace layout`, `Dependency graph`, and `Assumptions and open questions` for the nine-crate, two-CLI Cargo workspace |
-| [`development-guidelines.md`](../development-guidelines.md) | Update opening paragraph from four workspace crates to all workspace crates |
-| [`04-provider-port.md`](../04-provider-port.md) | Require encrypted root EBS block-device mappings in `AWS adapter — AwsEc2` for template and service launches |
-| [`05-bootstrap-rendering.md`](../05-bootstrap-rendering.md) | Note `nfs-utils` (`mount.nfs`) installation in `Template body` on Amazon Linux 2023 boxes |
-| [`11-credentials-and-sso.md`](../11-credentials-and-sso.md) | Extend `Session provider contract` with shared grant issuance rules and isolated native-store key namespaces for `kleya-space` |
-| [`canonical-types.schema.json`](../canonical-types.schema.json) | Add shared `Blake3Digest` and `IrohEndpointId` definitions under `$defs` |
-| Adds `.specs/kleya-space/README.md` | Package spec index with `Read first` pointer to global `.specs/` guidelines |
-| Adds `.specs/kleya-space/specs/00-overview.md` | Problem, goals, non-goals, hexagonal crate shape and scope summary for `kleya-space` |
-| Adds `.specs/kleya-space/specs/01-domain-model.md` | Validated identifiers, entities, relationships, lease and split-brain state machines, and named limits |
-| Adds `.specs/kleya-space/specs/02-namespace-and-vcs.md` | Four consistency slices, headless `repo/` layout, `jj` workspaces, `git` worktrees, `.spaceignore` scratch and `/artifacts` |
-| Adds `.specs/kleya-space/specs/03-sparse-storage-and-s3.md` | Local metadata engine, FastCDC + BLAKE3 chunking, encrypted `.spack` packlets, S3 prefix layout and conditional-write protocol |
-| Adds `.specs/kleya-space/specs/04-mesh-and-credentials.md` | `iroh` `kleya/space/1` peer mesh, serverless peer discovery, local key wrapping, and Space-attached credentials and identities |
-| Adds `.specs/kleya-space/specs/05-loopback-nfs-and-recovery.md` | Single-port `MOUNTv3` + `NFSv3` loopback server, cache and lock semantics, offline degradation, epoch fencing and quarantine recovery |
-| Adds `.specs/kleya-space/specs/06-cli-and-daemon.md` | `kleya-space` commands, flags, `spaced` lifecycle, environment variables and exit codes |
-| Adds `.specs/kleya-space/specs/canonical-types.schema.json` | JSON Schema (Draft 2020-12) for `kleya-space` configuration, wire frames, manifests, leases and grants |
+| [`11-credentials-and-sso.md`](../11-credentials-and-sso.md) | Extend `Session provider contract` with shared grant issuance rules and isolated native-store key namespaces for Spaces (`KeyEnvelope`) |
+| Adds `.specs/spaces/README.md` | Package spec index with `Read first` pointer to global `.specs/` guidelines and Core/CLI contracts |
+| Adds `.specs/spaces/specs/00-overview.md` | Problem, goals, non-goals, pluggable crate shape (`space-core`, `space-nfs`, `space-s3`, `space-daemon`), and scope summary for `kleya-spaced` |
+| Adds `.specs/spaces/specs/01-domain-model.md` | Validated identifiers, entities (`SliceRoot`, `OpHeadRecord`, `CommitSigningCert`, `CommitAttestation`, etc.), relationships, lease fencing state machine, and named limits |
+| Adds `.specs/spaces/specs/02-namespace-and-vcs.md` | Four consistency slices, headless `repo/` layout, `jj` workspaces, `git` worktrees, unattended hybrid commit signing, `.spaceignore` scratch, and `/artifacts` |
+| Adds `.specs/spaces/specs/03-sparse-storage-and-s3.md` | Local encrypted `redb` engine, FastCDC + BLAKE3 chunking, encrypted `.spack` packlets, S3 prefix layout, and conditional-write protocol |
+| Adds `.specs/spaces/specs/04-mesh-and-credentials.md` | End-to-end post-quantum `kleya/space/1` tunnel over `kleyad`'s capability bus, serverless peer discovery, local key wrapping, and Space-attached credentials |
+| Adds `.specs/spaces/specs/05-loopback-nfs-and-recovery.md` | Single-port `MOUNTv3` + `NFSv3` loopback server, local VFS locking, resilience to `kleyad`/`kleya-noded` restarts, offline degradation, epoch fencing, and quarantine recovery |
+| Adds `.specs/spaces/specs/06-ipc-and-daemon.md` | Local `kleya-spaced` `0600` control socket (`caps/spaces/<space>.sock`), unmounted S3 worker mode, `kleya-spaced@<space>.service` lifecycle, and `kleya space` command mapping |
+| Adds `.specs/spaces/specs/canonical-types.schema.json` | JSON Schema (Draft 2020-12) for Space configuration, S3 records, `kleya/space/1` frames, and local `kleya` ↔ `kleya-spaced` control IPC |
 
 ---
 
 ## Proposed changes
 
-### `.specs/README.md` → Kleya specifications (Modify)
-
-Replace `The four Rust crates ship one CLI.` with `Nine Rust crates in one Cargo workspace ship two CLIs (kleya and kleya-space).`, and add a `## Companion packages` table before `## Change specs`:
-
-> ## Companion packages
->
-> | Package | Entry point | Scope |
-> |---|---|---|
-> | [`kleya-space`](kleya-space/README.md) | `kleya-space` (`crates/space-*`) | Geo-distributed sparse workspace filesystem over loopback NFSv3, `iroh` and S3 |
-
-### `.specs/00-overview.md` → Assumptions and open questions (Modify)
-
-Replace the `*Single-tool repo, single spec layer.*` bullet under `**Decisions**`.
-
-> - *Layered companion specs.* **Core `kleya` pages and shared guidelines live at `.specs/`, while the companion `kleya-space` specification lives under `.specs/kleya-space/specs/`.** Keeping cross-cutting architecture, Tiger-Style development rules and shared credential schemas at the root avoids duplicating policy across the `kleya` and `kleya-space` binaries in the shared `antstanley/kleya` Cargo workspace.
-
-### `.specs/architecture-principles.md` → Architecture Principles (Modify)
-
-Update the opening paragraph from `four-crate Rust workspace` to `nine-crate Rust workspace shipping two CLIs (kleya and kleya-space)`.
-
-### `.specs/architecture-principles.md` → Workspace layout (Modify)
-
-Add `crates/space-{core,nfs,iroh,s3,cli}` under `crates/` in the `Workspace layout` tree (plus `.specs/kleya-space/` under `.specs/`), and update the binary build summary paragraph below the tree:
-
-> `kleya-cli` builds the `kleya` executable and `space-cli` builds the `kleya-space` executable. The `cargo-dist` configuration packages both binaries (`kleya-cli-<target>.tar.xz` and `space-cli-<target>.tar.xz`) across the three target triples (`x86_64-unknown-linux-gnu`, `aarch64-unknown-linux-gnu`, `aarch64-apple-darwin`) with shell installers and a single `blake3.sum` release manifest.
-
-### `.specs/architecture-principles.md` → Dependency graph (Modify)
-
-Extend the dependency block and numbered workspace rules for the `space-*` crates:
-
-> ```text
-> kleya-cli  -> kleya-aws, kleya-core
-> kleya-aws  -> kleya-core
-> kleya-core -> kleya-bootstrap-assets
-> space-cli  -> space-nfs, space-iroh, space-s3, space-core, kleya-cli, kleya-aws, kleya-core
-> space-nfs  -> space-core
-> space-iroh -> space-core
-> space-s3   -> space-core
-> space-core -> kleya-core
-> ```
->
-> 3. `kleya-cli` and `space-cli` are the only crates allowed to build adapter instances and inject them into their respective domain services (`kleya-core` and `space-core`).
-> 5. `space-core`'s only workspace dependency is `kleya-core` (for shared `SessionSources` types); it imports no AWS/S3 SDK, `iroh`, or OS mount crates. `space-nfs`, `space-iroh` and `space-s3` depend only on `space-core`.
-
-### `.specs/architecture-principles.md` → Assumptions and open questions (Modify)
-
-Update the third `**Assumptions**` bullet (`The four crates fit naturally...` → `The nine crates fit naturally on the dependency graph above...`) and the `*kleya-cli is the only DI site.*` `**Decisions**` bullet so `kleya-cli` and `space-cli` are the two driver/DI crates for `kleya` and `kleya-space`.
-
-### `.specs/development-guidelines.md` → Development guidelines (Modify)
-
-Replace `These rules apply across the four workspace crates.` with `These rules apply across all workspace crates.`
-
-### `.specs/04-provider-port.md` → AWS adapter — `AwsEc2` (Add)
-
-Append a subsection after `### RunInstances tagging`.
-
-> ### Root volume encryption
->
-> `template_create` and `template_update` (when `spec.ami_id` is set, passing the resolved root mapping into `build_request_launch_template_data`) and direct `ServiceLaunch` `RunInstances` submissions (`submit_service`) resolve the AMI's `RootDeviceName` and root `Ebs` defaults (`VolumeSize`, `VolumeType`, `Iops`, `Throughput`) via `ec2:DescribeImages` and include a `BlockDeviceMapping` setting `Encrypted = true` and `DeleteOnTermination = true` without a custom `KmsKeyId` (selecting the region's default AWS-managed `aws/ebs` key). Root filesystems, `/tmp` and `/var/tmp` on managed boxes remain encrypted at the EBS block layer even in AWS accounts where region-level EBS encryption by default is disabled.
-
-### `.specs/05-bootstrap-rendering.md` → Template body (Modify)
-
-Update the system-package paragraph (`The embedded bootstrap installs rsync.`) to record that the embedded Amazon Linux 2023 bootstrap template installs both `rsync` and `nfs-utils` (`mount.nfs`) so companion `kleya-space` loopback NFSv3 mounts require no post-boot package installation.
-
 ### `.specs/11-credentials-and-sso.md` → Session provider contract (Add)
 
 Append after the paragraph on native stores and 1Password lookup keys (`dev.kleya.session.<preset>` and `Kleya/session/<preset>/<selector>`).
 
-> Companion `kleya-space` credential attachments reuse the same two-phase `describe` and `issue` contract, preset variable allowlists, identity checks and non-manufactured expiry rules. Space root key envelopes use the separate native-store namespace `dev.kleya.space.<space>` (account `master-key`, or configured `key_selector`) on macOS and target `Kleya/space/<space>/<selector>` (`master-key` when `key_selector` is unset) on Windows (storing `ML-DSA-65` as its 32-byte FIPS 204 seed reconstructed via `PqdsaKeyPair::from_seed(&ML_DSA_65_SIGNING, &seed)` so the serialized `KeyEnvelope` stays below Windows Credential Manager's 2560-byte blob limit), or an explicit `op` account/vault/item selector with field `kleya-space-master-key`. Neither tool enumerates or reads the other's store namespace.
+> Companion Spaces credential attachments managed through `kleya space creds` reuse the same two-phase `describe` and `issue` contract, preset variable allowlists, identity checks, and non-manufactured expiry rules. Space root key envelopes (`KeyEnvelope`) use the separate native-store namespace `dev.kleya.space.<space>` (account `master-key`, or configured `key_selector`) on macOS and target `Kleya/space/<space>/<selector>` (`master-key` when `key_selector` is unset) on Windows (storing `ML-DSA-65` as its 32-byte FIPS 204 seed reconstructed via `PqdsaKeyPair::from_seed(&ML_DSA_65_SIGNING, &seed)` so the serialized `KeyEnvelope` stays below Windows Credential Manager's 2560-byte blob limit), or an explicit `op` account/vault/item selector with field `kleya-space-master-key`. Neither capability enumerates or reads the other's store namespace.
 
-### `.specs/canonical-types.schema.json` → `$defs` (Add)
+### `.specs/spaces/README.md` (Add)
 
-Add `Blake3Digest` (64 lowercase hex characters) and `IrohEndpointId` (64 lowercase hex characters encoding a 32-byte `iroh` overlay routing identifier, treated as untrusted addressing metadata rather than a trust root) to the root shared schema so both `kleya` and `kleya-space` reference one canonical representation.
-
-### `.specs/kleya-space/README.md` (Add)
-
-> # kleya-space specifications
+> # Kleya Spaces (`kleya-spaced`) specifications
 >
-> **Read first:** Global architecture rules in [`../architecture-principles.md`](../architecture-principles.md), coding and testing discipline in [`../development-guidelines.md`](../development-guidelines.md), terminal conventions in [`../design-guidelines.md`](../design-guidelines.md), and session credential rules in [`../11-credentials-and-sso.md`](../11-credentials-and-sso.md) apply across `kleya-space`.
+> **Read first:** Global architecture rules in [`../architecture-principles.md`](../architecture-principles.md), coding and testing discipline in [`../development-guidelines.md`](../development-guidelines.md), terminal conventions in [`../design-guidelines.md`](../design-guidelines.md), session credential rules in [`../11-credentials-and-sso.md`](../11-credentials-and-sso.md), Core capability bus rules in [`../core/specs/03-capability-bus-ipc.md`](../core/specs/03-capability-bus-ipc.md), and CLI command conventions in [`../cli/specs/01-command-tree.md`](../cli/specs/01-command-tree.md) apply across `kleya-spaced`.
 >
 > | Page | Topic |
 > |---|---|
-> | [`specs/00-overview.md`](specs/00-overview.md) | Purpose, goals, non-goals, crate graph and scope summary |
-> | [`specs/01-domain-model.md`](specs/01-domain-model.md) | Identifiers, entities, relationships, lease lifecycle and named limits |
-> | [`specs/02-namespace-and-vcs.md`](specs/02-namespace-and-vcs.md) | Consistency slices, `jj` workspaces, `git` worktrees, local scratch and `/artifacts` |
-> | [`specs/03-sparse-storage-and-s3.md`](specs/03-sparse-storage-and-s3.md) | Replicated metadata, FastCDC + BLAKE3 chunks, `.spack` packlets and S3 conditional writes |
-> | [`specs/04-mesh-and-credentials.md`](specs/04-mesh-and-credentials.md) | `iroh` peer mesh, serverless discovery, client-side encryption and Space-attached credentials |
-> | [`specs/05-loopback-nfs-and-recovery.md`](specs/05-loopback-nfs-and-recovery.md) | Loopback `NFSv3` + `MOUNTv3` server, offline behavior, split-brain fencing and quarantine |
-> | [`specs/06-cli-and-daemon.md`](specs/06-cli-and-daemon.md) | CLI surface, `spaced` daemon, Kleya box attachment and exit codes |
-> | [`specs/canonical-types.schema.json`](specs/canonical-types.schema.json) | JSON Schema (Draft 2020-12) for every `kleya-space` entity |
+> | [`specs/00-overview.md`](specs/00-overview.md) | Purpose, goals, non-goals, pluggable crate graph, and scope summary |
+> | [`specs/01-domain-model.md`](specs/01-domain-model.md) | Identifiers, entities, relationships, lease lifecycle, and named limits |
+> | [`specs/02-namespace-and-vcs.md`](specs/02-namespace-and-vcs.md) | Consistency slices, `jj` workspaces, `git` worktrees, unattended commit signing, local scratch, and `/artifacts` |
+> | [`specs/03-sparse-storage-and-s3.md`](specs/03-sparse-storage-and-s3.md) | Replicated metadata, FastCDC + BLAKE3 chunks, `.spack` packlets, and S3 conditional writes |
+> | [`specs/04-mesh-and-credentials.md`](specs/04-mesh-and-credentials.md) | End-to-end `kleya/space/1` tunnel over `kleyad`, serverless discovery, client-side encryption, and Space-attached credentials |
+> | [`specs/05-loopback-nfs-and-recovery.md`](specs/05-loopback-nfs-and-recovery.md) | Loopback `NFSv3` + `MOUNTv3` server, offline behavior, split-brain fencing, and quarantine |
+> | [`specs/06-ipc-and-daemon.md`](specs/06-ipc-and-daemon.md) | Local `kleya-spaced` IPC, daemon lifecycle, `kleya-spaced@<space>.service`, and `kleya space` dispatch |
+> | [`specs/canonical-types.schema.json`](specs/canonical-types.schema.json) | JSON Schema (Draft 2020-12) for every Spaces entity, wire frame, and local IPC message |
 
-### `.specs/kleya-space/specs/00-overview.md` (Add)
+### `.specs/spaces/specs/00-overview.md` (Add)
 
-> # kleya-space — Design Overview
+> # Spaces (`kleya-spaced`) — Design Overview
 >
-> **Status:** Draft · **Date:** 2026-12-20 · **Owner:** Ant Stanley · **Scope:** kleya-space
+> **Status:** Draft · **Date:** 2026-12-21 · **Owner:** Ant Stanley · **Scope:** spaces
 >
-> **Read first:** [`../../architecture-principles.md`](../../architecture-principles.md) and [`../../development-guidelines.md`](../../development-guidelines.md).
+> **Read first:** [`../../architecture-principles.md`](../../architecture-principles.md), [`../../core/specs/03-capability-bus-ipc.md`](../../core/specs/03-capability-bus-ipc.md), and [`../../cli/specs/01-command-tree.md`](../../cli/specs/01-command-tree.md).
 >
-> `kleya-space` mounts one logical, geo-distributed sparse project disk across an operator workstation and multiple Kleya Linux boxes. It runs a per-host user-space loopback NFSv3 daemon (`spaced`), transfers hot data peer-to-peer over `iroh`, and persists encrypted snapshots, chunk packlets and lease records in an S3-compatible bucket with zero always-on servers.
+> `kleya-spaced` is the pluggable headless daemon that mounts one logical, geo-distributed sparse project disk across an operator workstation and multiple Kleya Nodes. It serves a pure-Rust loopback NFSv3 mount (`127.0.0.1`), transfers hot chunks peer-to-peer through local `kleyad` (`ALPN kleya/space/1`), and persists encrypted snapshots, chunk packlets, and lease records in an S3-compatible bucket with zero always-on servers. All human and agent commands enter through the unified `kleya space` CLI.
 >
 > ---
 >
 > ## Problem
 >
-> Multi-agent workflows span an operator laptop and ephemeral cloud instances across regions (for example, ARM build boxes in `eu-west-1` and GPU boxes in `us-east-1`). Single-host `git worktree` tools cannot cross machine boundaries, while generic distributed POSIX filesystems require permanent metadata clusters and stall version-control and build commands on cross-region `stat()` latency.
+> Multi-agent workflows span an operator laptop and ephemeral compute Nodes across regions (for example, ARM build Nodes in `eu-west-1` and GPU Nodes in `us-east-1`). Single-host `git worktree` tools cannot cross machine boundaries, while generic distributed POSIX filesystems require permanent metadata clusters and stall version-control and build commands on cross-region `stat()` latency.
 >
-> Agents also need controlled access to scoped credentials (`GH_TOKEN`, model API keys, cloud role sessions and VCS author identities) without writing secret files into a mounted working tree where `jj` auto-snapshotting or `git add` can commit them.
+> Agents also need controlled access to scoped credentials (`GH_TOKEN`, model API keys, cloud role sessions, and VCS author/signing identities) without writing secret files into a mounted working tree where `jj` auto-snapshotting or `git add` can commit them.
 >
 > ---
 >
@@ -157,19 +84,21 @@ Add `Blake3Digest` (64 lowercase hex characters) and `IrohEndpointId` (64 lowerc
 > 2. Hydrate file contents sparsely at 64 KiB average FastCDC chunk granularity so multi-gigabyte Git packfiles and datasets transfer only read slices.
 > 3. Support concurrent `jj` workspaces and `git` worktrees across geographies with 0 ms WAN write latency inside each machine's leased workspace.
 > 4. Keep build churn and private files (`target/`, `node_modules/`, `.venv/`, `*.local`) strictly local to the active host.
-> 5. Require no cloud infrastructure beyond one S3-compatible bucket supporting `If-Match`, `If-None-Match` and byte-range `GET`.
-> 6. Encrypt all remote S3 payloads, identifying S3 key tokens, local `redb` metadata values, local chunk caches and local workspace upper extents at rest using `ChaCha20-Poly1305` and `BLAKE3` key derivation (`derive_key`, `keyed_hash`, `BLAKE3-XOF`) backed by local operator stores, with zero internal `SHA-256` or cloud KMS dependencies.
-> 7. Authenticate root manifests, grants, leases and peer sessions with hybrid post-quantum `ML-DSA-65 + Ed25519` signatures and `ML-KEM-768` + symmetric PSK wire handshakes (`aws-lc-rs`), treating `iroh` `EndpointId` values strictly as untrusted routing hints.
-> 8. Attach expiring credentials, per-workspace VCS identities and operator-attested per-workspace hybrid `mldsa65-ed25519` commit-signing subkeys issued through Kleya's session provider contract without exposing secret files inside the mount.
-> 9. Recover deterministically from network partitions and spot terminations via S3 epoch fencing, quarantine snapshots and divergent-ref preservation.
+> 5. Require no cloud infrastructure beyond one S3-compatible bucket supporting `If-Match`, `If-None-Match`, and byte-range `GET`.
+> 6. Encrypt all remote S3 payloads, identifying S3 key tokens, local `redb` metadata values, local chunk caches, and local workspace upper extents at rest using `ChaCha20-Poly1305` and `BLAKE3` key derivation (`derive_key`, `keyed_hash`, `BLAKE3-XOF`) backed by local operator stores, with zero internal `SHA-256` or cloud KMS dependencies.
+> 7. Authenticate root manifests, grants, leases, and peer sessions with hybrid post-quantum `ML-DSA-65 + Ed25519` signatures and an end-to-end `ML-KEM-768` + `k_wire_psk` tunnel inside `kleya/space/1` streams bridged from `kleyad`, keeping Space encryption keys completely out of `kleyad` memory.
+> 8. Attach expiring credentials, per-workspace VCS identities, and operator-attested per-workspace hybrid `mldsa65-ed25519` commit-signing subkeys without exposing secret files inside the mount.
+> 9. Recover deterministically from network partitions, `kleyad` / `kleya-noded` restarts, and spot terminations via S3 epoch fencing, quarantine snapshots, and divergent-ref preservation.
 >
 > ## Non-goals
 >
+> - Shipping a separate human CLI binary (all UX lives in `kleya space ...`).
+> - Embedding `iroh` or NAT traversal inside `kleya-spaced` (owned by `kleyad`).
 > - FUSE kernel bindings (`libfuse`, `macFUSE`) or macOS kernel extensions.
 > - Multi-writer concurrent POSIX edits to the same checked-out workspace directory from two machines simultaneously.
-> - Cloud-managed KMS, external relational databases, Redis, etcd or 24/7 coordinator servers.
-> - Native Windows mounts (Linux under WSL remains compatible with the Windows Credential Manager bridge for operator key and grant lookup).
-> - Automatic background lease theft on transient heartbeat timeouts without explicit `--takeover` or provider-confirmed instance termination.
+> - Cloud-managed KMS, external relational databases, Redis, etcd, or 24/7 coordinator servers.
+> - Native Windows mounts (Linux under WSL remains compatible with the Windows Credential Manager bridge for operator key and grant lookup via `kleya`).
+> - Automatic background lease theft on transient heartbeat timeouts without explicit `--takeover` or provider-confirmed Node termination.
 >
 > ---
 >
@@ -177,46 +106,37 @@ Add `Blake3Digest` (64 lowercase hex characters) and `IrohEndpointId` (64 lowerc
 >
 > ```text
 > ┌───────────────────────────────────────────────────────────────────────────┐
-> │                           space-cli (`kleya-space`)                       │
-> │  clap_args ─ config_loader ─ creds_issuer ─ kleya_attach ─ daemon_ctl     │
-> └──────────┬───────────────────────┬───────────────────────┬────────────────┘
->            │                       │                       │
->            ▼                       ▼                       ▼
-> ┌─────────────────────┐ ┌─────────────────────┐ ┌───────────────────────────┐
-> │      space-nfs      │ │     space-iroh      │ │         space-s3          │
-> │ 127.0.0.1 MOUNTv3 + │ │ iroh 1.7 peer mesh  │ │ S3-compatible ObjectStore │
-> │ NFSv3 loopback srv  │ │ ALPN kleya/space/1  │ │ If-Match + Range GET      │
-> └──────────┬──────────┘ └──────────┬──────────┘ └─────────────┬─────────────┘
->            │                       │                          │
->            └───────────────────────┼──────────────────────────┘
->                                    ▼
->                     ┌─────────────────────────────┐
->                     │         space-core          │
->                     │ model/   merkle/   slices/  │
->                     │ leases/  packlet/  crypto/  │
->                     │ ports/   limits/   fakes/   │
->                     └─────────────────────────────┘
+> │                        kleya (CLI: `kleya space ...`)                     │
+> │  keyring unlock ─ SpaceGrant minting ─ consent ─ caps/spaces/<s.sock>     │
+> └──────────────────────────────────────┬────────────────────────────────────┘
+>                                        │ 0600 Unix socket (Space IPC v1)
+>                                        ▼
+> ┌───────────────────────────────────────────────────────────────────────────┐
+> │                     space-daemon (`kleya-spaced`)                         │
+> │  local IPC server ─ bus client (kleyad.sock) ─ Space e2e crypto ─ leases  │
+> └──────────────┬───────────────────────┬──────────────────────────┬─────────┘
+>                │                       │                          │
+>                ▼                       ▼                          ▼
+> ┌─────────────────────┐ ┌─────────────────────────┐ ┌───────────────────────┐
+> │      space-nfs      │ │       kleya-ipc         │ │       space-s3        │
+> │ 127.0.0.1 MOUNTv3 + │ │ kleyad.sock +           │ │ S3-compatible store   │
+> │ NFSv3 loopback srv  │ │ kleyad-streams.sock     │ │ If-Match + Range GET  │
+> └──────────┬──────────┘ │ (ALPN kleya/space/1)    │ └───────────┬───────────┘
+>            │            └─────────────────────────┘             │
+>            └───────────────────────────┬────────────────────────┘
+>                                        ▼
+>                         ┌─────────────────────────────┐
+>                         │         space-core          │
+>                         │ model/   merkle/   slices/  │
+>                         │ leases/  packlet/  crypto/  │
+>                         │ ports/   limits/   fakes/   │
+>                         └─────────────────────────────┘
 > ```
 >
-> - **`space-core`** owns validated types, slice routing, FastCDC chunking, BLAKE3 Merkle trees, `.spack` codecs, `ChaCha20-Poly1305` envelope crypto, lease state machines and deterministic multi-geo partition fakes. It imports no S3, `iroh`, or OS mount crates.
-> - **`space-nfs`** implements an asynchronous pure-Rust ONC-RPC, `MOUNTv3` and `NFSv3` server bound to `127.0.0.1` plus platform mount helpers (`mount_nfs` on macOS, `mount.nfs` on Linux).
-> - **`space-iroh`** runs the peer-to-peer `iroh` 1.7 endpoint with 64 MiB stream windows, mutual `SpaceGrant` authentication, snapshot announcements and zstd-compressed chunk streams.
+> - **`space-core`** owns validated types, slice routing, FastCDC chunking, BLAKE3 Merkle trees, `.spack` codecs, `ChaCha20-Poly1305` envelope crypto, lease state machines, and deterministic multi-geo partition fakes. It imports only `kleya-core` (for `SessionSources`) and zero S3, `iroh`, or OS mount crates.
+> - **`space-nfs`** implements an asynchronous pure-Rust ONC-RPC, `MOUNTv3`, and `NFSv3` server bound to `127.0.0.1` plus platform mount helpers (`mount_nfs` on macOS, `mount.nfs` on Linux).
 > - **`space-s3`** implements the `ObjectStore` port against any S3-compatible endpoint using conditional `PUT` (`If-Match` / `If-None-Match`) and HTTP `Range` reads.
-> - **`space-cli`** builds the `kleya-space` executable, supervises the local `spaced` daemon, issues Space-attached credential packets and pairs remote Kleya boxes.
->
-> ---
->
-> ## Detail pages
->
-> | Page | Topic |
-> |---|---|
-> | [`01-domain-model.md`](01-domain-model.md) | Identifiers, entities, relationships, lease fencing lifecycle and required queries |
-> | [`02-namespace-and-vcs.md`](02-namespace-and-vcs.md) | Four consistency slices, headless `repo/`, `jj` workspaces, `git` worktrees, scratch and `artifacts/` |
-> | [`03-sparse-storage-and-s3.md`](03-sparse-storage-and-s3.md) | Replicated metadata, FastCDC + BLAKE3 chunking, `.spack` packlets and S3 layout |
-> | [`04-mesh-and-credentials.md`](04-mesh-and-credentials.md) | Post-quantum `iroh` wire mesh, key enrollment and Space-attached credentials |
-> | [`05-loopback-nfs-and-recovery.md`](05-loopback-nfs-and-recovery.md) | Loopback `NFSv3` + `MOUNTv3` server, local VFS locking and partition recovery |
-> | [`06-cli-and-daemon.md`](06-cli-and-daemon.md) | Subcommands, global flags, environment variables, `spaced` lifecycle and exit codes |
-> | [`canonical-types.schema.json`](canonical-types.schema.json) | JSON Schema (Draft 2020-12) for configuration, S3 records and wire control frames |
+> - **`space-daemon` (`kleya-spaced`)** wires `space-core`, `space-nfs`, `space-s3`, and `kleya-ipc` into the headless per-Space daemon, keeping `iroh`, EC2 provisioning, and interactive CLI UX strictly outside the binary.
 >
 > ---
 >
@@ -226,12 +146,12 @@ Add `Blake3Digest` (64 lowercase hex characters) and `IrohEndpointId` (64 lowerc
 > |---|---|---|
 > | Platforms | `aarch64-apple-darwin`, `{x86_64,aarch64}-unknown-linux-gnu` | Same target matrix and glibc 2.34 floor as `kleya` |
 > | OS mount | Loopback `NFSv3` + `MOUNTv3` on `127.0.0.1` | Zero FUSE, zero kexts, `unsafe_code = "forbid"` across workspace |
-> | Cloud storage | Any S3-compatible bucket (`If-Match`, `If-None-Match`, `Range`) | AWS S3, Cloudflare R2, Tigris, MinIO |
-> | Encryption & KDF | `aws-lc-rs` `ChaCha20-Poly1305` + `blake3` (`derive_key`, `keyed_hash`, `BLAKE3-XOF`) | Zero internal `SHA-256`; covers S3 payloads/keys and local NVMe cache, `redb` values and upper extents |
-> | Post-quantum auth & KEX | Hybrid `mldsa65-ed25519` signatures + `ML-KEM-768` + `k_wire_psk` handshake | `SpaceId = BLAKE3(root_pubkeys)`; `iroh` `EndpointId` is untrusted routing metadata only |
-> | Peer transport | `iroh` 1.7 (`ALPN = b"kleya/space/1"`) | 64 MiB stream window, 136 MiB connection window, 128 MiB send window, inner PQ-AEAD zstd streams |
+> | Cloud storage | Any S3-compatible bucket (`If-Match`, `If-None-Match`, `Range`) | AWS S3, Cloudflare R2, Tigris, MinIO; direct from `kleya-spaced` |
+> | Encryption & KDF | `aws-lc-rs` `ChaCha20-Poly1305` + `blake3` (`derive_key`, `keyed_hash`, `BLAKE3-XOF`) | Zero internal `SHA-256`; covers S3 payloads/keys and local NVMe cache, `redb` values, and upper extents |
+> | Post-quantum auth & KEX | Hybrid `mldsa65-ed25519` signatures + `ML-KEM-768` + `k_wire_psk` inner tunnel | `SpaceId = BLAKE3(root_pubkeys)`; `kleyad` never sees Space keys or plaintext |
+> | Peer transport | Routed through local `kleyad` (`ALPN = b"kleya/space/1"`) | Dedicated QUIC connection per peer, 1:1 `UnixStream` claim-token bridge |
 > | VCS support | Jujutsu (`jj workspace`) and Git (`git worktree`) | Headless `repo/` store + leased `ws/<name>/` checkouts + hybrid `mldsa65-ed25519` unattended commit signing |
-> | Release | `cargo-dist` in `antstanley/kleya` (`crates/space-*`) | Ships `kleya` and `kleya-space` together under one `blake3.sum` manifest |
+> | Release | `cargo-dist` in `antstanley/kleya` (`kleya-spaced-<target>.tar.xz`) | Published alongside `kleya`, `kleyad`, `kleya-noded`, and first-party provider plugins under one `blake3.sum` |
 >
 > ---
 >
@@ -239,30 +159,29 @@ Add `Blake3Digest` (64 lowercase hex characters) and `IrohEndpointId` (64 lowerc
 >
 > **Assumptions**
 >
-> - Target Linux boxes provide `mount.nfs` (`nfs-utils` on Amazon Linux 2023) and passwordless `sudo` for the development user, while macOS hosts provide `/sbin/mount_nfs`.
+> - Target Linux Nodes provide `mount.nfs` (`nfs-utils` on Amazon Linux 2023) and passwordless `sudo` for the development user, while macOS hosts provide `/sbin/mount_nfs`.
 > - The selected S3-compatible bucket enforces strong read-after-write consistency and atomic `If-Match` and `If-None-Match` conditional writes.
 > - Clocks across participating hosts stay within five minutes for credential and presence expiry checks; lease fencing relies on monotonic integer epochs rather than wall-clock ordering.
 >
 > **Decisions**
 >
-> - *Skip FUSE.* **Use a single pure-Rust loopback NFSv3 server on both macOS and Linux.** Eliminates `libfuse` C bindings, preserves `unsafe_code = "forbid"` workspace-wide and avoids macOS Recovery Mode kernel-extension installation.
-> - *Lean wire stack.* **Build directly on `iroh` 1.7 streams and `blake3` rather than `iroh-blobs` and `iroh-docs`.** Matches `kleya`'s measured 400 MiB/s transport configuration and avoids binary bloat and multi-threaded store constraints already documented in Kleya's remote service evaluation.
-> - *Zero cloud servers.* **Coordinate exclusively through S3 conditional writes and peer-to-peer `iroh` streams.** Keeps idle infrastructure cost at zero beyond stored S3 bytes.
-> - *Workspace and release boundary.* **Keep `crates/space-*` inside the `antstanley/kleya` Cargo workspace and publish `kleya` and `kleya-space` through one `cargo-dist` release pipeline.** Sharing `Cargo.lock`, Tiger-Style CI gates, session-provider verification and `blake3.sum` release artifacts prevents version skew when `kleya-space attach --kleya-box` provisions or verifies remote binaries.
+> - *Headless `kleya-spaced` binary driven by `kleya space` CLI.* **Separate the Spaces daemon binary from the human/agent CLI and from Core networking (`kleyad`).** Prevents `kleya-noded` or `kleyad` restarts from dropping live NFSv3 mounts, keeps `space-nfs`/`redb`/`aws-sdk-s3` out of `kleya`, and lets laptops mount Spaces without installing `kleya-noded`.
+> - *Skip FUSE.* **Use a single pure-Rust loopback NFSv3 server on both macOS and Linux.** Eliminates `libfuse` C bindings, preserves `unsafe_code = "forbid"` workspace-wide, and avoids macOS Recovery Mode kernel-extension installation.
+> - *Zero cloud servers.* **Coordinate exclusively through S3 conditional writes and `kleyad`-bridged peer-to-peer streams.** Keeps idle infrastructure cost at zero beyond stored S3 bytes.
 >
 > **Open questions**
 >
 > - (None at this stage.)
 
-### `.specs/kleya-space/specs/01-domain-model.md` (Add)
+### `.specs/spaces/specs/01-domain-model.md` (Add)
 
 > # 01 — Domain Model
 >
-> **Status:** Draft · **Date:** 2026-12-20 · **Owner:** Ant Stanley · **Scope:** kleya-space
+> **Status:** Draft · **Date:** 2026-12-21 · **Owner:** Ant Stanley · **Scope:** spaces
 >
 > **Read first:** [`../../01-domain-model.md`](../../01-domain-model.md) and [`canonical-types.schema.json`](canonical-types.schema.json).
 >
-> `space-core::model` defines validated identifiers, slice descriptors, cryptographic grants, Merkle metadata nodes and lease records. Constructors validate all bounds at parse time.
+> `space-core::model` defines validated identifiers, slice descriptors, cryptographic grants, Merkle metadata nodes, and lease records. Constructors validate all bounds at parse time.
 >
 > ---
 >
@@ -298,22 +217,23 @@ Add `Blake3Digest` (64 lowercase hex characters) and `IrohEndpointId` (64 lowerc
 >
 > ## Entities
 >
-> - **`SpaceConfig`** — local per-Space configuration record (`~/.config/kleya-space/spaces/<space>/config.toml`, also accepted as YAML, JSON or JSONC) holding `space_name`, `space_id`, `bucket`, `prefix`, optional `endpoint_url` and `region`, `key_store`, optional `key_selector` (required when `key_store == "op"`), `cache_max_gib`, `commit_signing` (`bool`, default `true`), `credential_sources` (`SessionSources`) and optional `author_template` (`AuthorIdentity`).
-> - **`SealedEnvelope`** — self-contained AEAD wrapper (`version`, 32-byte random `salt_b64`, 12-byte `nonce_b64`, `ciphertext_b64`) used for every S3 control record so no workspace names, peer addresses or VCS pointers appear in plaintext at rest.
-> - **`SpaceManifest`** — root metadata decrypted from `manifest.sealed` in S3: `version` (`1`), `space_id`, `space_name`, `root_public_key` (`HybridSigningPublicKey` whose `BLAKE3` digest equals `space_id`), `vcs` (`VcsMode`), `created_at`, `key_check_b64` (AEAD verification tag), `default_ignore` patterns and root `signature` (`HybridSignature`). It contains no wrapped private key material.
-> - **`KeyEnvelope`** — local operator keyring record binding `space_id` to its 32-byte FIPS 204 `ML-DSA-65` seed (`mldsa65_seed_b64`, reconstructed via `PqdsaKeyPair::from_seed(&ML_DSA_65_SIGNING, &seed)`), 32-byte `Ed25519` seed (`ed25519_seed_b64`), 32-byte master AEAD key (`master_aead_key_b64`) and optional 32-byte local-cache key salt (`local_disk_salt_b64`) inside a native store (`< 400` bytes JSON, within Windows Credential Manager's 2560-byte limit) or `0600` file.
-> - **`SpaceGrant`** — root-signed capability (`HybridSignature`) issued to a `member` (`IrohEndpointId`) and binding `member_public_key` (`HybridSigningPublicKey`), authorizing `role` (`writer` or `reader`), allowed `workspaces` (empty on `writer` grants authorizes all workspaces; non-empty restricts mutations to listed workspaces), `issued_at` and `expires_at`. A `BLAKE3`-derived domain subkey bundle accompanies enrollment only over an encrypted channel.
-> - **`PeerPresence`** — per-node S3 record decrypted from `peers/<endpoint_mac>.sealed` carrying `space_id`, `endpoint_id`, `member_public_key` (`HybridSigningPublicKey`), optional `grant` (`SpaceGrant`), `relay_url`, `direct_addrs`, `leased_workspaces`, `updated_at` and member `signature` (`HybridSignature`).
-> - **`WorkspaceLease`** — persistent S3 CAS record decrypted from `leases/ws-<ws_mac>.sealed` carrying `space_id`, `workspace`, nullable `holder` (`IrohEndpointId`, `null` when released), nullable `holder_public_key` (`HybridSigningPublicKey`), monotonic `epoch` (`u64 >= 1`), `mode` (`optimistic` or `strict`), `root_snapshot` (`Blake3Digest`), `vcs` (`jj`, `git`, or `both`), `updated_at`, `signer_public_key`, optional `grant` (`SpaceGrant`) and `signature` (`HybridSignature`).
-> - **`SliceRoot`** — S3 CAS head pointer decrypted from `roots/union_cas.sealed` and `roots/coord.sealed` carrying `space_id`, `slice` (`union-cas` or `coord`), monotonic `seq` (`u64 >= 1`), `root_snapshot` (`Blake3Digest`), `updated_at`, `author_endpoint`, `signer_public_key`, optional `grant` (`SpaceGrant`) and `signature` (`HybridSignature`) so cold mounts hydrate non-workspace slices when zero peers are online.
-> - **`OpHeadRecord`** — signed `jj` operation-head marker decrypted from `refs/op_heads/<op_mac>.sealed` carrying `space_id`, `op_id`, `workspace`, `created_at`, `signer_public_key`, optional `grant` (`SpaceGrant`) and `signature` (`HybridSignature`).
+> - **`SpaceConfig`** — local per-Space configuration record (`~/.config/kleya/spaces/<space>/config.toml`, also accepted as YAML, JSON, or JSONC) holding `space_name`, `space_id`, `bucket`, `prefix`, optional `endpoint_url` and `region`, `key_store`, optional `key_selector` (required when `key_store == "op"`), `cache_max_gib`, `commit_signing` (`bool`, default `true`), `credential_sources` (`SessionSources`), and optional `author_template` (`AuthorIdentity`).
+> - **`SealedEnvelope`** — self-contained AEAD wrapper (`version`, 32-byte random `salt_b64`, 12-byte `nonce_b64`, `ciphertext_b64`) used for every S3 control record so no workspace names, peer addresses, or VCS pointers appear in plaintext at rest.
+> - **`SpaceManifest`** — root metadata decrypted from `manifest.sealed` in S3: `version` (`1`), `space_id`, `space_name`, `root_public_key` (`HybridSigningPublicKey` whose `BLAKE3` digest equals `space_id`), `vcs` (`VcsMode`), `created_at`, `key_check_b64` (AEAD verification tag), `default_ignore` patterns, and root `signature` (`HybridSignature`). It contains no wrapped private key material.
+> - **`KeyEnvelope`** — local operator keyring record unlocked exclusively by `kleya` CLI binding `space_id` to its 32-byte FIPS 204 `ML-DSA-65` seed (`mldsa65_seed_b64`, reconstructed via `PqdsaKeyPair::from_seed(&ML_DSA_65_SIGNING, &seed)`), 32-byte `Ed25519` seed (`ed25519_seed_b64`), 32-byte master AEAD key (`master_aead_key_b64`), and optional 32-byte local-cache key salt (`local_disk_salt_b64`) inside a native store (`< 400` bytes JSON, within Windows Credential Manager's 2560-byte limit) or `0600` file.
+> - **`SpaceGrant`** — root-signed capability (`HybridSignature`) issued to a `member` (`IrohEndpointId` owned by that host's `kleyad`) and binding `member_public_key` (`HybridSigningPublicKey` generated in `kleya-spaced` RAM), authorizing `role` (`writer` or `reader`), allowed `workspaces` (empty on `writer` grants authorizes all workspaces; non-empty restricts mutations to listed workspaces), `issued_at`, and `expires_at`. A `BLAKE3`-derived domain subkey bundle accompanies enrollment only over an encrypted channel.
+> - **`PeerPresence`** — per-node S3 record decrypted from `peers/<endpoint_mac>.sealed` carrying `space_id`, `endpoint_id`, `member_public_key`, optional `grant` (`SpaceGrant`), `relay_url`, `direct_addrs`, `leased_workspaces`, `updated_at`, and member `signature`.
+> - **`WorkspaceLease`** — persistent S3 CAS record decrypted from `leases/ws-<ws_mac>.sealed` carrying `space_id`, `workspace`, nullable `holder` (`IrohEndpointId`, `null` when released), nullable `holder_public_key` (`HybridSigningPublicKey`), monotonic `epoch` (`u64 >= 1`), `mode` (`optimistic` or `strict`), `root_snapshot` (`Blake3Digest`), `vcs` (`jj`, `git`, or `both`), `updated_at`, `signer_public_key`, optional `grant`, and `signature`.
+> - **`SliceRoot`** — S3 CAS head pointer decrypted from `roots/union_cas.sealed` and `roots/coord.sealed` carrying `space_id`, `slice` (`union-cas` or `coord`), monotonic `seq` (`u64 >= 1`), `root_snapshot` (`Blake3Digest`), `updated_at`, `author_endpoint`, `signer_public_key`, optional `grant`, and `signature` so cold mounts hydrate non-workspace slices when zero peers are online.
+> - **`OpHeadRecord`** — signed `jj` operation-head marker decrypted from `refs/op_heads/<op_mac>.sealed` carrying `space_id`, `op_id`, `workspace`, `created_at`, `signer_public_key`, optional `grant`, and `signature`.
 > - **`InodeEntry` & `ChunkRef`** — directory Merkle tree nodes mapping relative names to file mode, byte size, `mtime_ns`, and payload descriptor (`Inline`, `SingleChunk`, `Chunked`, `Symlink`, or `Dir`).
 > - **`SnapshotHeader`** — signed root descriptor for a non-scratch slice revision (`space_id`, `slice`, optional `workspace`, `epoch`, `seq`, optional `parent_snapshot`, `root_tree`, `created_at`, `author_endpoint`, `signer_public_key`, optional `grant`, `signature`).
 > - **`PackletHeader` & `PackletIndexEntry`** — plaintext 40-byte framing prefix + AEAD-encrypted chunk table at offset 40 of each `.spack` object mapping `chunk` (`Blake3Digest`) to `(frame_offset, frame_len, uncompressed_len)` and implicit 1-based frame counter nonce.
 > - **`AuthorIdentity` & `SealedCredentials`** — public per-workspace VCS attribution (`author_name`, `author_email`) and ChaCha20-Poly1305 sealed `SessionPacket` (`version`, `space_id`, `generation`, `expires`, `salt_b64`, `nonce_b64`, `ciphertext_b64`, root `signature`) carrying expiring grants across Space members.
 > - **`CommitSigningCert` & `CommitAttestation`** — operator- or `SpaceGrant`-attested per-(workspace, epoch) commit-signing certificate (`cert_id`, `space_id`, `workspace`, `epoch`, `holder`, `author`, `commit_public_key`, `issued_at`, `expires_at`, `signer_public_key`, optional `grant`, `signature`) and detached post-quantum `mldsa65-ed25519` commit attestation (`space_id`, `workspace`, `epoch`, `cert_id`, `vcs`, `payload_blake3`, `sshsig_blake3`, optional `commit_id`, `created_at`, `signature` by `commit_public_key`) pairing with the subkey's OpenSSH `SSHSIG` on unattended `git` and `jj` commits.
-> - **`GitRefLock` & `QuarantineRecord`** — short-lived lock record for `.git/refs` updates and recovery pointer published when a fenced node preserves orphaned offline edits, both binding `space_id`, `signer_public_key`, optional `grant` and `signature`.
-> - **`ControlFrame`** — encrypted `kleya/space/1` CBOR control message (`AnnounceSnapshot`, `AnnounceOpHeads`, `AnnounceCredentials`, or `RevokeCredentials`).
+> - **`GitRefLock` & `QuarantineRecord`** — short-lived lock record for `.git/refs` updates and recovery pointer published when a fenced host preserves orphaned offline edits, both binding `space_id`, `signer_public_key`, optional `grant`, and `signature`.
+> - **`ControlFrame`** — encrypted `kleya/space/1` CBOR peer message (`AnnounceSnapshot`, `AnnounceOpHeads`, `AnnounceCredentials`, or `RevokeCredentials`).
+> - **`SpaceIpcRequest` & `SpaceIpcResponse`** — versioned local `0600` Unix-socket RPC frames (`caps/spaces/<space>.sock`) exchanged between `kleya space ...` and `kleya-spaced`.
 >
 > ---
 >
@@ -337,7 +257,7 @@ Add `Blake3Digest` (64 lowercase hex characters) and `IrohEndpointId` (64 lowerc
 >
 > ## Lifecycle: workspace lease and partition fencing
 >
-> `kleya-space ws create` writes the initial `leases/ws-<ws_mac>.sealed` record with `If-None-Match: "*"` at `epoch = 1`. Subsequent releases (`ws release`, clean `unmount`), re-attachments (`ws attach`) and takeovers (`ws attach --takeover`) never delete the lease object; each transition updates `leases/ws-<ws_mac>.sealed` via `If-Match` and increments `epoch`, preserving `root_snapshot` while unleased and preventing ABA epoch resets.
+> `kleya space ws create` writes the initial `leases/ws-<ws_mac>.sealed` record with `If-None-Match: "*"` at `epoch = 1`. Subsequent releases (`ws release`, clean `unmount`), re-attachments (`ws attach`), and takeovers (`ws attach --takeover`) never delete the lease object; each transition updates `leases/ws-<ws_mac>.sealed` via `If-Match` and increments `epoch`, preserving `root_snapshot` while unleased and preventing ABA epoch resets.
 >
 > ```text
 >   (ws create: If-None-Match "*" -> epoch=1)
@@ -370,8 +290,8 @@ Add `Blake3Digest` (64 lowercase hex characters) and `IrohEndpointId` (64 lowerc
 > | Resolve slice & workspace heads | S3 `GET roots/{union_cas,coord}.sealed` and `leases/ws-<ws_mac>.sealed` (+ ETags cached in `redb`) | `mount`, `ws attach`, `ws release`, heartbeat flush |
 > | Discover active mesh peers | S3 `LIST peers/` + `GET` changed `<endpoint_mac>.sealed` | Startup discovery and background peer refresh |
 > | Lookup directory entry or inode | Local encrypted `redb` `(slice_root, parent_inode, name)` table | `NFSPROC3_LOOKUP`, `GETATTR`, `READDIRPLUS` (0 ms WAN) |
-> | Hydrate file byte range | Local upper extent -> local NVMe chunk LRU -> `iroh` `FETCH_CHUNKS` -> `redb` `PackletHeader` offset + S3 `Range GET` | `NFSPROC3_READ` |
-> | Reconcile `jj` operation heads | Union of local `op_heads`, S3 `refs/op_heads/*.sealed` and `AnnounceOpHeads` | `repo/.jj/repo/op_heads/heads/` lookups |
+> | Hydrate file byte range | Local upper extent -> local NVMe chunk LRU -> `kleyad`-bridged `FETCH_CHUNKS` -> `redb` `PackletHeader` offset + S3 `Range GET` | `NFSPROC3_READ` |
+> | Reconcile `jj` operation heads | Union of local `op_heads`, S3 `refs/op_heads/*.sealed`, and `AnnounceOpHeads` | `repo/.jj/repo/op_heads/heads/` lookups |
 >
 > ---
 >
@@ -390,11 +310,11 @@ Add `Blake3Digest` (64 lowercase hex characters) and `IrohEndpointId` (64 lowerc
 >
 > - (None at this stage.)
 
-### `.specs/kleya-space/specs/02-namespace-and-vcs.md` (Add)
+### `.specs/spaces/specs/02-namespace-and-vcs.md` (Add)
 
 > # 02 — Logical Namespace and Version Control Semantics
 >
-> **Status:** Draft · **Date:** 2026-12-20 · **Owner:** Ant Stanley · **Scope:** kleya-space
+> **Status:** Draft · **Date:** 2026-12-21 · **Owner:** Ant Stanley · **Scope:** spaces
 >
 > Every host mounts a Space as a single directory tree divided into the four consistency slices defined in [`01-domain-model.md`](01-domain-model.md) (see [`00-overview.md`](00-overview.md) for system shape). Slice rules align filesystem operations with Jujutsu (`jj`) and Git (`git`) on-disk invariants so concurrent multi-geo agents avoid lock contention and repository corruption.
 >
@@ -419,7 +339,7 @@ Add `Blake3Digest` (64 lowercase hex characters) and `IrohEndpointId` (64 lowerc
 > │   │   ├── refs/                      # Slice 2: Coord (git_lock.sealed on .lock)
 > │   │   ├── packed-refs                # Slice 2: Coord (git_lock.sealed on .lock)
 > │   │   ├── config                     # Slice 2: Coord (managed VCS guardrails)
-> │   │   ├── kleya-space/allowed_signers # Slice 2: Coord (derived OpenSSH allowed_signers)
+> │   │   ├── kleya-space/allowed_signers # Slice 2: Coord (read-only synthesized OpenSSH allowed_signers)
 > │   │   └── worktrees/<ws>/            # Slice 3: LeasedWorkspace(<ws>)
 > │   └── .jj/
 > │       └── repo/
@@ -442,33 +362,33 @@ Add `Blake3Digest` (64 lowercase hex characters) and `IrohEndpointId` (64 lowerc
 >
 > ## Jujutsu (`jj workspace`) mechanics
 >
-> `kleya-space ws create <space> <ws>` initializes `ws/<ws>/.jj/repo` containing the relative byte string `../../../repo/.jj/repo` (resolved relative to `ws/<ws>/.jj/`, with `repo/.jj/repo/store/git_target` pointing to `../../../.git`), registers `../../../ws/<ws>` in `repo/.jj/repo/workspace_store/`, and creates `ws/<ws>/.jj/working_copy/` inside Slice 3 (`LeasedWorkspace(<ws>)`).
+> `kleya space ws create <space> <ws>` initializes `ws/<ws>/.jj/repo` containing the relative byte string `../../../repo/.jj/repo` (resolved relative to `ws/<ws>/.jj/`, with `repo/.jj/repo/store/git_target` pointing to `../../../.git`), registers `../../../ws/<ws>` in `repo/.jj/repo/workspace_store/`, and creates `ws/<ws>/.jj/working_copy/` inside Slice 3 (`LeasedWorkspace(<ws>)`).
 >
-> - Working-copy lock files (`working_copy.lock`), `checkout` and `tree_state` remain private to `<ws>`'s single-writer lease.
-> - New commits, trees, blobs and operation records written under `repo/.jj/repo/store/`, `repo/.git/objects/`, `repo/.jj/repo/op_store/` and `repo/.jj/repo/index/` replicate asynchronously as immutable Slice 1 objects.
-> - Directory mutations in `repo/.jj/repo/op_heads/heads/` map to an Observed-Remove Set backed by AEAD-sealed `refs/op_heads/<op_mac>.sealed` objects in S3 (where `<op_mac>` is hex `blake3::keyed_hash(&k_name, op_id.as_bytes())` and the decrypted payload is a writer-signed `OpHeadRecord`) plus `AnnounceOpHeads` frames over `iroh`. Concurrent `jj` commands in different regions leave multiple head IDs present, which `jj` merges automatically on the next invocation using its operation DAG (`View::wc_commit_ids` keys working-copy commits by `WorkspaceId`).
+> - Working-copy lock files (`working_copy.lock`), `checkout`, and `tree_state` remain private to `<ws>`'s single-writer lease.
+> - New commits, trees, blobs, and operation records written under `repo/.jj/repo/store/`, `repo/.git/objects/`, `repo/.jj/repo/op_store/`, and `repo/.jj/repo/index/` replicate asynchronously as immutable Slice 1 objects.
+> - Directory mutations in `repo/.jj/repo/op_heads/heads/` map to an Observed-Remove Set backed by AEAD-sealed `refs/op_heads/<op_mac>.sealed` objects in S3 (where `<op_mac>` is hex `blake3::keyed_hash(&k_name, op_id.as_bytes())` and the decrypted payload is a writer-signed `OpHeadRecord`) plus `AnnounceOpHeads` frames over `kleya/space/1`. Concurrent `jj` commands in different regions leave multiple head IDs present, which `jj` merges automatically on the next invocation using its operation DAG (`View::wc_commit_ids` keys working-copy commits by `WorkspaceId`).
 >
 > ---
 >
 > ## Git (`git worktree`) mechanics
 >
-> When Git worktrees are enabled on a Space (`--vcs git` or `--vcs both`), `spaced` enforces four invariants on `repo/.git/`:
+> When Git worktrees are enabled on a Space (`--vcs git` or `--vcs both`), `kleya-spaced` enforces four invariants on `repo/.git/`:
 >
-> 1. **Relative pointer paths.** `repo/.git/config` sets `worktree.useRelativePaths = true` (Git 2.48+). `ws/<ws>/.git` stores `gitdir: ../../repo/.git/worktrees/<ws>` and `repo/.git/worktrees/<ws>/gitdir` stores `../../../../ws/<ws>/.git` (with `commondir` set to `../..`) so mounts at `/Users/<op>/space/<name>` and `/home/ec2-user/space/<name>` resolve identically. If an older Git client writes an absolute host prefix matching the local mount root, `spaced` rewrites it to the matching relative form before snapshotting.
-> 2. **Lease-bound worktree index.** `repo/.git/worktrees/<ws>/` (`index`, `HEAD`, `logs/`, `commondir`) routes to `LeasedWorkspace(<ws>)`. `git status`, `git diff` and `git add` run locally with zero network round trips.
-> 3. **Disabled background garbage collection.** `repo/.git/config` enforces `gc.auto = 0` and `maintenance.auto = false`. Worker nodes never unlink loose objects or rewrite packfiles implicitly; repository compaction runs only through `kleya-space gc` holding `refs/git_lock.sealed` and retaining tombstoned objects for a grace epoch.
-> 4. **Coordinated ref locks with offline journal fallback.** Creating a `.lock` file under `repo/.git/refs/` or `repo/.git/packed-refs.lock` while online acquires `refs/git_lock.sealed` via S3 `If-None-Match: "*"` (`GIT_LOCK_TTL_SECONDS = 15`), flushes referenced Slice 1 objects before committing the ref rename, and deletes `refs/git_lock.sealed`. While offline, ref transitions `(ref_name, old_oid, new_oid)` record in the encrypted local journal and replay via compare-and-swap on reconnect; if `ref_name` moved away from `old_oid` remotely, `spaced` preserves `new_oid` at `refs/heads/space-diverged/<branch>-<endpoint_short>` without overwriting the remote ref.
+> 1. **Relative pointer paths.** `repo/.git/config` sets `worktree.useRelativePaths = true` (Git 2.48+). `ws/<ws>/.git` stores `gitdir: ../../repo/.git/worktrees/<ws>` and `repo/.git/worktrees/<ws>/gitdir` stores `../../../../ws/<ws>/.git` (with `commondir` set to `../..`) so mounts at `/Users/<op>/space/<name>` and `/home/ec2-user/space/<name>` resolve identically. If an older Git client writes an absolute host prefix matching the local mount root, `kleya-spaced` rewrites it to the matching relative form before snapshotting.
+> 2. **Lease-bound worktree index.** `repo/.git/worktrees/<ws>/` (`index`, `HEAD`, `logs/`, `commondir`) routes to `LeasedWorkspace(<ws>)`. `git status`, `git diff`, and `git add` run locally with zero network round trips.
+> 3. **Disabled background garbage collection.** `repo/.git/config` enforces `gc.auto = 0` and `maintenance.auto = false`. Worker hosts never unlink loose objects or rewrite packfiles implicitly; repository compaction runs only through `kleya space gc` holding `refs/git_lock.sealed` and retaining tombstoned objects for a grace epoch.
+> 4. **Coordinated ref locks with offline journal fallback.** Creating a `.lock` file under `repo/.git/refs/` or `repo/.git/packed-refs.lock` while online acquires `refs/git_lock.sealed` via S3 `If-None-Match: "*"` (`GIT_LOCK_TTL_SECONDS = 15`), flushes referenced Slice 1 objects before committing the ref rename, and deletes `refs/git_lock.sealed`. While offline, ref transitions `(ref_name, old_oid, new_oid)` record in the encrypted local journal and replay via compare-and-swap on reconnect; if `ref_name` moved away from `old_oid` remotely, `kleya-spaced` preserves `new_oid` at `refs/heads/space-diverged/<branch>-<endpoint_short>` without overwriting the remote ref.
 >
 > ---
 >
 > ## Unattended commit signing (`git` and `jj`)
 >
-> When `SpaceConfig.commit_signing` is `true` (default), acquiring or attaching a writer lease (`ws create`, `ws attach`, `attach --kleya-box`) mints an ephemeral per-(workspace, epoch) composite `mldsa65-ed25519` subkey in `spaced`'s `Zeroizing` RAM (`cert_id = blake3::hash(b"kleya-space-commit-key-v1\0" || mldsa65_pub_1952b || ed25519_pub_32b)`), and publishes a signed `CommitSigningCert` to `commits/certs/<cert_mac>.sealed` (where `<cert_mac>` is hex `blake3::keyed_hash(&k_name, cert_id.as_bytes())`, attested either directly by the operator's root `HybridSigningPublicKey` or by the holder's writer `SpaceGrant`, with `expires_at` capped by `SpaceGrant.expires_at`).
+> When `SpaceConfig.commit_signing` is `true` (default), acquiring or attaching a writer lease (`ws create`, `ws attach`, `space attach --node`) mints an ephemeral per-(workspace, epoch) composite `mldsa65-ed25519` subkey in `kleya-spaced`'s `Zeroizing` RAM (`cert_id = blake3::hash(b"kleya-space-commit-key-v1\0" || mldsa65_pub_1952b || ed25519_pub_32b)`), and publishes a signed `CommitSigningCert` to `commits/certs/<cert_mac>.sealed` (where `<cert_mac>` is hex `blake3::keyed_hash(&k_name, cert_id.as_bytes())`, attested either directly by the operator's root `HybridSigningPublicKey` or by the holder's writer `SpaceGrant`, with `expires_at` capped by `SpaceGrant.expires_at`).
 >
-> - `repo/.git/kleya-space/allowed_signers` is a deterministic read-only (`NFS3ERR_ROFS` on direct POSIX writes or unlinks) virtual `Coord` file synthesized locally by `spaced` from the verified `CommitSigningCert` set in `commits/certs/*.sealed` (ordered by `cert_id`, formatting `<author_email> namespaces="git",valid-after="<UTC>",valid-before="<UTC>" ssh-ed25519 <pub>`), eliminating multi-writer file races and unauthenticated signer injection.
-> - `kleya-space exec --space <space> --ws <ws>` configures `git` (`gpg.format = ssh`, `commit.gpgsign = true`, `user.signingkey = key::ssh-ed25519 <pub>`, `gpg.ssh.program` invoking `kleya-space sign-commit`, `gpg.ssh.allowedSignersFile` pointing to `repo/.git/kleya-space/allowed_signers`) and `jj` (`signing.behavior = "own"`, `signing.backend = "ssh"`, `signing.key = "ssh-ed25519 <pub>"`, `signing.backends.ssh.program` invoking `kleya-space sign-commit`, `signing.backends.ssh.allowed-signers` pointing to `repo/.git/kleya-space/allowed_signers`) through environment variables without writing private keys into the mount.
-> - Because `git` and `jj` pass the unsigned commit buffer `P` to `sign-commit` on stdin and compute the VCS `commit_id` only after embedding the returned `SSHSIG`, `spaced` keys attestations on `payload_blake3 = blake3::hash(P)`. On each `-Y sign` request over `spaced`'s `0600` control socket, `spaced` checks that its workspace lease epoch is still unfenced and `now < cert.expires_at`, emits a standard OpenSSH `SSHSIG` (`namespace = "git"`) from the subkey's `Ed25519` half (`sshsig_blake3 = blake3::hash(sshsig_pem_bytes)`), and records a detached `CommitAttestation` signed by `CommitSigningCert.commit_public_key` (`HybridSignature` over the `commit-attestation` CBOR transcript binding `cert_id`, `vcs`, `payload_blake3` and `sshsig_blake3`, with optional `commit_id`) under `commits/sigs/<payload_mac>.sealed` (`<payload_mac> = hex(blake3::keyed_hash(&k_name, payload_blake3.as_bytes()))`, queued in the local encrypted journal while offline and flushed with Slice 1 objects before ref updates). `kleya-space sign-commit` also implements `-Y find-principals`, `-Y check-novalidate` and `-Y verify` against `allowed_signers` so `git log --show-signature`, `git verify-commit` and `jj log` verify signatures inside `kleya-space exec`.
-> - Releasing a lease, unmounting, `SpaceGrant` expiry or HTTP `412` epoch fencing immediately zeroizes the in-memory commit-signing private key. `kleya-space verify-commit <space> <rev>` extracts `<rev>`'s embedded `SSHSIG` and unsigned commit payload `P` from `repo/`, derives `payload_blake3` and `<payload_mac>`, fetches `commits/sigs/<payload_mac>.sealed` and `commits/certs/<cert_mac>.sealed`, and verifies (1) `CommitSigningCert`'s root or `SpaceGrant` `HybridSignature` chain back to `SpaceId`, (2) `CommitAttestation`'s `HybridSignature` under `commit_public_key`, and (3) the embedded `SSHSIG` over `P` under `commit_public_key`'s `Ed25519` half.
+> - `repo/.git/kleya-space/allowed_signers` is a deterministic read-only (`NFS3ERR_ROFS` on direct POSIX writes or unlinks) virtual `Coord` file synthesized locally by `kleya-spaced` from the verified `CommitSigningCert` set in `commits/certs/*.sealed` (ordered by `cert_id`, formatting `<author_email> namespaces="git",valid-after="<UTC>",valid-before="<UTC>" ssh-ed25519 <pub>`), eliminating multi-writer file races and unauthenticated signer injection.
+> - `kleya space exec --space <space> --ws <ws>` configures `git` (`gpg.format = ssh`, `commit.gpgsign = true`, `user.signingkey = key::ssh-ed25519 <pub>`, `gpg.ssh.program` invoking `kleya space sign-commit`, `gpg.ssh.allowedSignersFile` pointing to `repo/.git/kleya-space/allowed_signers`) and `jj` (`signing.behavior = "own"`, `signing.backend = "ssh"`, `signing.key = "ssh-ed25519 <pub>"`, `signing.backends.ssh.program` invoking `kleya space sign-commit`, `signing.backends.ssh.allowed-signers` pointing to `repo/.git/kleya-space/allowed_signers`) through environment variables without writing private keys into the mount.
+> - Because `git` and `jj` pass the unsigned commit buffer `P` to `sign-commit` on stdin and compute the VCS `commit_id` only after embedding the returned `SSHSIG`, `kleya-spaced` keys attestations on `payload_blake3 = blake3::hash(P)`. On each `-Y sign` request over `caps/spaces/<space>.sock`, `kleya-spaced` checks that its workspace lease epoch is still unfenced and `now < cert.expires_at`, emits a standard OpenSSH `SSHSIG` (`namespace = "git"`) from the subkey's `Ed25519` half (`sshsig_blake3 = blake3::hash(sshsig_pem_bytes)`), and records a detached `CommitAttestation` signed by `CommitSigningCert.commit_public_key` (`HybridSignature` over the `commit-attestation` CBOR transcript binding `cert_id`, `vcs`, `payload_blake3`, and `sshsig_blake3`, with optional `commit_id`) under `commits/sigs/<payload_mac>.sealed` (`<payload_mac> = hex(blake3::keyed_hash(&k_name, payload_blake3.as_bytes()))`, queued in the local encrypted journal while offline and flushed with Slice 1 objects before ref updates). `kleya space sign-commit` also implements `-Y find-principals`, `-Y check-novalidate`, and `-Y verify` against `allowed_signers` so `git log --show-signature`, `git verify-commit`, and `jj log` verify signatures inside `kleya space exec`.
+> - Releasing a lease, unmounting, `SpaceGrant` expiry, or HTTP `412` epoch fencing immediately zeroizes the in-memory commit-signing private key. `kleya space verify-commit <space> <rev>` resolves `<rev>` via `kleya-spaced`, extracts its embedded `SSHSIG` and unsigned commit payload `P`, derives `payload_blake3` and `<payload_mac>`, fetches `commits/sigs/<payload_mac>.sealed` and `commits/certs/<cert_mac>.sealed`, and verifies (1) `CommitSigningCert`'s root or `SpaceGrant` `HybridSignature` chain back to `SpaceId`, (2) `CommitAttestation`'s `HybridSignature` under `commit_public_key`, and (3) the embedded `SSHSIG` over `P` under `commit_public_key`'s `Ed25519` half.
 >
 > ---
 >
@@ -476,10 +396,10 @@ Add `Blake3Digest` (64 lowercase hex characters) and `IrohEndpointId` (64 lowerc
 >
 > `.spaceignore` at `ws/<ws>/.spaceignore` (seeded with built-in defaults `**/target/`, `**/node_modules/`, `**/.venv/`, `**/__pycache__/`, `**/.pytest_cache/`, `**/*.local`, `**/.env.local`) marks matching subtrees as Slice 4 (`LocalScratch`).
 >
-> - Slice 4 paths exist inside the lease-holder's encrypted local NVMe upper extent store and remain invisible to snapshot hashing, S3 uploads and remote read-only observers.
-> - By default Slice 4 directories stay in-place inside `spaced`'s encrypted loopback upper store so tools sensitive to symlink `realpath` resolution (such as Node.js `node_modules`) see canonical paths and all local scratch bytes remain encrypted at rest under `spaced`'s memory-only key.
-> - `kleya-space scratch link <space> <ws> <relpath> [--unencrypted-host-scratch]` replaces a Slice 4 directory (such as `target`) with a native POSIX symlink to `/var/tmp/kleya-space/<space>/<ws>/<relpath>` so compiler `mmap` and linker writes bypass loopback TCP entirely. Because native `/var/tmp` files bypass `spaced` extent encryption and rely instead on host volume encryption (macOS FileVault or encrypted root EBS volumes on Kleya boxes), `scratch link` requires interactive confirmation or `--unencrypted-host-scratch`, and `kleya-space unmount` removes the `/var/tmp/kleya-space/<space>/` directory tree.
-> - Cross-machine build outputs and datasets publish explicitly into `artifacts/<path>` via atomic `RENAME3` or `kleya-space artifact publish <space> <source-file> <artifact-relpath>`. Once published, files under `artifacts/` are immutable (`NFS3ERR_ROFS` on in-place modification; replacement uses temp write + rename or a new versioned path).
+> - Slice 4 paths exist inside the lease-holder's encrypted local NVMe upper extent store and remain invisible to snapshot hashing, S3 uploads, and remote read-only observers.
+> - By default Slice 4 directories stay in-place inside `kleya-spaced`'s encrypted loopback upper store so tools sensitive to symlink `realpath` resolution (such as Node.js `node_modules`) see canonical paths and all local scratch bytes remain encrypted at rest under `kleya-spaced`'s memory-only key.
+> - `kleya space scratch link <space> <ws> <relpath> [--unencrypted-host-scratch]` replaces a Slice 4 directory (such as `target`) with a native POSIX symlink to `/var/tmp/kleya-space/<space>/<ws>/<relpath>` so compiler `mmap` and linker writes bypass loopback TCP entirely. Because native `/var/tmp` files bypass `kleya-spaced` extent encryption and rely instead on host volume encryption (macOS FileVault or encrypted root EBS volumes on Kleya Nodes), `scratch link` requires interactive confirmation or `--unencrypted-host-scratch`, and `kleya space unmount` removes `/var/tmp/kleya-space/<space>/`.
+> - Cross-machine build outputs and datasets publish explicitly into `artifacts/<path>` via atomic `RENAME3` or `kleya space artifact publish <space> <source-file> <artifact-relpath>`. Once published, files under `artifacts/` are immutable (`NFS3ERR_ROFS` on in-place modification; replacement uses temp write + rename or a new versioned path).
 >
 > ---
 >
@@ -487,7 +407,7 @@ Add `Blake3Digest` (64 lowercase hex characters) and `IrohEndpointId` (64 lowerc
 >
 > **Assumptions**
 >
-> - Git 2.48 or newer and `jj` are installed on Kleya service boxes by the bootstrap template; the VFS relative-path normalizer covers older local Git installations on operator laptops.
+> - Git 2.48 or newer and `jj` are installed on Kleya Nodes by the bootstrap template; the VFS relative-path normalizer covers older local Git installations on operator laptops.
 >
 > **Decisions**
 >
@@ -498,19 +418,19 @@ Add `Blake3Digest` (64 lowercase hex characters) and `IrohEndpointId` (64 lowerc
 >
 > - (None at this stage.)
 
-### `.specs/kleya-space/specs/03-sparse-storage-and-s3.md` (Add)
+### `.specs/spaces/specs/03-sparse-storage-and-s3.md` (Add)
 
 > # 03 — Sparse Storage Engine and S3 Protocol
 >
-> **Status:** Draft · **Date:** 2026-12-20 · **Owner:** Ant Stanley · **Scope:** kleya-space
+> **Status:** Draft · **Date:** 2026-12-21 · **Owner:** Ant Stanley · **Scope:** spaces
 >
-> `kleya-space` separates eager, lightweight metadata replication from lazy, sub-file data hydration for the Merkle entities defined in [`01-domain-model.md`](01-domain-model.md). Every participating host caches the full namespace metadata tree in an embedded `redb` database while fetching file payload chunks on demand from online `iroh` peers or encrypted `.spack` packlets in S3-compatible object storage.
+> `kleya-spaced` separates eager, lightweight metadata replication from lazy, sub-file data hydration for the Merkle entities defined in [`01-domain-model.md`](01-domain-model.md). Every participating host caches the full namespace metadata tree in an embedded `redb` database while fetching file payload chunks on demand from online peers via `kleyad` or encrypted `.spack` packlets directly from S3-compatible object storage.
 >
 > ---
 >
 > ## Responsibilities
 >
-> 1. Maintain local transactional tables for slice roots, inodes, chunk manifests, packlet offset directories and LRU cache accounting.
+> 1. Maintain local transactional tables for slice roots, inodes, chunk manifests, packlet offset directories, and LRU cache accounting.
 > 2. Split files larger than `65_536` bytes with FastCDC and address every chunk by its 32-byte `BLAKE3` digest.
 > 3. Bundle dirty chunks into encrypted `4–16 MiB` `.spack` objects so small-file trees never incur per-file S3 request amplification.
 > 4. Enforce causal upload ordering: all `.spack` objects referenced by a snapshot or VCS pointer reach S3 (or peer memory for peer-only announcements) before the pointer object is written.
@@ -525,7 +445,7 @@ Add `Blake3Digest` (64 lowercase hex characters) and `IrohEndpointId` (64 lowerc
 > | `4_097..=65_536` bytes | `SingleChunk { blake3 }` | 1 chunk lookup |
 > | `> 65_536` bytes | `Chunked { manifest_blake3 }` (`InodeEntry.size` holds total bytes) | Byte-range binary search over `ChunkRef` `(offset, len, blake3)` entries; hydrates only touched chunks |
 >
-> `kleya-space` encrypts data and metadata at rest across both S3-compatible object storage and local host NVMe disks using RFC 8439 `aws_lc_rs::aead::CHACHA20_POLY1305` (12-byte nonces) and a two-tier `BLAKE3` key hierarchy (`blake3::derive_key` with static compile-time context strings followed by `blake3::keyed_hash` / `BLAKE3-XOF`), eliminating `SHA-256`, `HMAC-SHA256` and `HKDF-SHA256` from all Space protocols:
+> `kleya-spaced` encrypts data and metadata at rest across both S3-compatible object storage and local host NVMe disks using RFC 8439 `aws_lc_rs::aead::CHACHA20_POLY1305` (12-byte nonces) and a two-tier `BLAKE3` key hierarchy (`blake3::derive_key` with static compile-time context strings followed by `blake3::keyed_hash` / `BLAKE3-XOF`), eliminating `SHA-256`, `HMAC-SHA256`, and `HKDF-SHA256` from all Space protocols:
 >
 > 1. **Domain root derivation (`blake3::derive_key`).** From the 256-bit Space Master Key, `space-core` derives disjoint 256-bit domain keys using hardcoded ASCII context constants:
 >    - `k_obj_root = blake3::derive_key("kleya-space 2026-12 v1 s3-object-prf", &master_key)`
@@ -533,15 +453,15 @@ Add `Blake3Digest` (64 lowercase hex characters) and `IrohEndpointId` (64 lowerc
 >    - `k_local_root = blake3::derive_key("kleya-space 2026-12 v1 local-disk-prf", &master_key)`
 >    - `k_wire_psk = blake3::derive_key("kleya-space 2026-12 v1 wire-psk", &master_key)`
 > 2. **Remote S3 payload encryption (`k_obj`).** Every remote object generates a fresh 32-byte random `object_salt` (`aws_lc_rs::rand::SystemRandom`), computes `k_obj = blake3::keyed_hash(&k_obj_root, &object_salt)`, and seals payloads with `ChaCha20-Poly1305`:
->    - **Control records** (`manifest.sealed`, `roots/*.sealed`, `peers/*.sealed`, `leases/*.sealed`, `commits/certs/*.sealed`, `commits/sigs/*.sealed`, `refs/op_heads/*.sealed`, `refs/git_lock.sealed`, `quarantine/*.sealed`) serialize as `SealedEnvelope` JSON/CBOR documents (32-byte `salt_b64` + 12-byte `nonce_b64`) so workspace names, slice pointers, peer addresses, lease holders, commit certificates and `jj` operation IDs remain ciphertext in S3.
->    - **`SealedCredentials` packets** (`grants/current.sealed` and `iroh` credential broadcasts) derive `k_creds = blake3::keyed_hash(&k_obj_root, &salt_32b)`, seal the serialized `SessionPacket` under a 12-byte `nonce_b64` with AAD `b"kleya-space-creds-v1\0" || space_id || b"\0" || generation || expires_be8`, and carry a root `HybridSignature`.
+>    - **Control records** (`manifest.sealed`, `roots/*.sealed`, `peers/*.sealed`, `leases/*.sealed`, `commits/certs/*.sealed`, `commits/sigs/*.sealed`, `refs/op_heads/*.sealed`, `refs/git_lock.sealed`, `quarantine/*.sealed`) serialize as `SealedEnvelope` JSON/CBOR documents (32-byte `salt_b64` + 12-byte `nonce_b64`) so workspace names, slice pointers, peer addresses, lease holders, commit certificates, and `jj` operation IDs remain ciphertext in S3.
+>    - **`SealedCredentials` packets** (`grants/current.sealed` and peer credential broadcasts) derive `k_creds = blake3::keyed_hash(&k_obj_root, &salt_32b)`, seal the serialized `SessionPacket` under a 12-byte `nonce_b64` with AAD `b"kleya-space-creds-v1\0" || space_id || b"\0" || generation || expires_be8`, and carry a root `HybridSignature`.
 >    - **`.snap` objects** (`snapshots/<blake3>.snap`, `refs/git_refs.snap`) prefix a 32-byte `object_salt` and compress a serialized CBOR bundle (`SnapshotHeader`, `children_blake3 -> Vec<InodeEntry>` directory tables, and `manifest_blake3 -> Vec<ChunkRef>` file chunk manifests) with zstd (level 3) before AEAD sealing at frame counter `0`.
 >    - **`.spack` objects** carry a 40-byte unencrypted framing prefix (`4-byte magic/version b"SPK\x01" || 4-byte big-endian u32 header_frame_len || 32-byte object_salt`), an AEAD-sealed zstd-compressed `PackletHeader` at bytes `40..(40 + header_frame_len)` (12-byte big-endian frame counter nonce `0`) listing `PackletIndexEntry` records, and sequential independently AEAD-sealed zstd-compressed chunk frames (`entries[i]` sealed under 12-byte big-endian frame counter nonce `i + 1`). `packlet_blake3` (and the `<blake3>` key in `packlets/<blake3>.spack`) equals `blake3::hash(b"kleya-space-packlet-v1\0" || object_salt || entries[0].chunk || ... || entries[N-1].chunk)`. Caching the decrypted header `(frame_offset, frame_len, frame_index)` locally lets any host fetch one 64 KiB chunk out of a 16 MiB packlet with a single HTTP `Range: bytes=<start>-<end>` request and verify `blake3(plaintext)` against the expected `Blake3Digest`.
-> 3. **Remote S3 object-key anonymization (`k_name`).** `blake3::keyed_hash(&k_name, token.as_bytes())` maps `<workspace>`, `<endpoint_id>`, `<op_id>`, `<cert_id>`, `<payload_blake3>` and `<workspace>:<fenced_epoch>:<holder>` to 64-char lowercase hex tokens in S3 paths (`leases/ws-<ws_mac>.sealed`, `peers/<endpoint_mac>.sealed`, `refs/op_heads/<op_mac>.sealed`, `commits/certs/<cert_mac>.sealed`, `commits/sigs/<payload_mac>.sealed`, `quarantine/<quarantine_mac>.sealed`), preventing bucket listings from leaking project structure, epoch numbers, certificate digests or topology.
-> 4. **Local host disk at-rest encryption (`k_local`).** On mount, `spaced` computes `k_local = blake3::keyed_hash(&k_local_root, &local_disk_salt_32b)` held only in `Zeroizing` RAM (on remote Kleya boxes `local_disk_salt_32b` is ephemeral per daemon run; on operator workstations `local_disk_salt_32b` lives inside `KeyEnvelope` in the native credential store so encrypted warm caches survive restarts without placing keys on the filesystem):
+> 3. **Remote S3 object-key anonymization (`k_name`).** `blake3::keyed_hash(&k_name, token.as_bytes())` maps `<workspace>`, `<endpoint_id>`, `<op_id>`, `<cert_id>`, `<payload_blake3>`, and `<workspace>:<fenced_epoch>:<holder>` to 64-char lowercase hex tokens in S3 paths (`leases/ws-<ws_mac>.sealed`, `peers/<endpoint_mac>.sealed`, `refs/op_heads/<op_mac>.sealed`, `commits/certs/<cert_mac>.sealed`, `commits/sigs/<payload_mac>.sealed`, `quarantine/<quarantine_mac>.sealed`), preventing bucket listings from leaking project structure, epoch numbers, certificate digests, or topology.
+> 4. **Local host disk at-rest encryption (`k_local`).** On mount, `kleya-spaced` computes `k_local = blake3::keyed_hash(&k_local_root, &local_disk_salt_32b)` held only in `Zeroizing` RAM (on remote Nodes `local_disk_salt_32b` is ephemeral per daemon run; on operator workstations `local_disk_salt_32b` lives inside `KeyEnvelope` in the native credential store so encrypted warm caches survive restarts without placing keys on the filesystem):
 >    - **Local chunk LRU cache (`cache/`):** Stores cached chunks AEAD-sealed on NVMe and decrypts into memory during `NFSPROC3_READ`.
->    - **Local `redb` database:** Seals all table value blobs (inodes, directory maps, inline `<= 4 KiB` file contents, cached `PackletHeader` directories, `createverf3` tokens and offline ref/op journals) under `k_local` before `redb` transaction commit.
->    - **Local workspace upper store (`upper/`):** Persists dirty Slice 3 workspace writes and in-place Slice 4 scratch files as `LOCAL_EXTENT_BYTES` (`65_536`-byte) AEAD-sealed extent blocks rather than plaintext host files. Stopping `spaced` or rebooting a remote box leaves all local cache, metadata and upper blocks cryptographically unreadable on disk.
+>    - **Local `redb` database:** Seals all table value blobs (inodes, directory maps, inline `<= 4 KiB` file contents, cached `PackletHeader` directories, `createverf3` tokens, and offline ref/op journals) under `k_local` before `redb` transaction commit.
+>    - **Local workspace upper store (`upper/`):** Persists dirty Slice 3 workspace writes and in-place Slice 4 scratch files as `LOCAL_EXTENT_BYTES` (`65_536`-byte) AEAD-sealed extent blocks rather than plaintext host files. Stopping `kleya-spaced` or rebooting a remote Node leaves all local cache, metadata, and upper blocks cryptographically unreadable on disk.
 >
 > ---
 >
@@ -578,9 +498,9 @@ Add `Blake3Digest` (64 lowercase hex characters) and `IrohEndpointId` (64 lowerc
 >   └─▶ Map [offset, offset+count) to ChunkRef slice
 >         ├─▶ Hit in local encrypted NVMe LRU cache? ──yes──▶ AEAD-open + return verified bytes
 >         └─▶ Miss:
->               1. Query connected iroh peers holding slice/chunk (64 MiB window)
+>               1. Query connected peers via kleyad-bridged kleya/space/1 stream (64 MiB window)
 >               2. If no direct peer path (or peer only reachable via throttled public relay
->                  while S3 is reachable), issue S3 HTTP Range GET against PackletHeader index
+>                  while S3 is reachable), issue S3 HTTP Range GET directly from kleya-spaced
 >               3. Decrypt frame, verify blake3(plaintext) == expected digest, seal into local LRU
 >               4. On first cold read in a directory, queue background batch prefetch of
 >                  sibling SingleChunk files (<= 64 KiB, max 32 files / 1 MiB per trigger)
@@ -592,66 +512,67 @@ Add `Blake3Digest` (64 lowercase hex characters) and `IrohEndpointId` (64 lowerc
 >
 > **Assumptions**
 >
-> - S3 `Range` requests return HTTP `206 Partial Content` with deterministic byte offsets across AWS S3, Cloudflare R2, Tigris and MinIO.
+> - S3 `Range` requests return HTTP `206 Partial Content` with deterministic byte offsets across AWS S3, Cloudflare R2, Tigris, and MinIO.
 >
 > **Decisions**
 >
-> - *Prefer S3 `Range` over public relay paths for cold chunks.* **Fall back to S3 when a peer connection is relayed rather than direct.** Kleya measured public `iroh` relays at roughly 1 Mbit/s, whereas S3 `Range` reads saturate regional egress.
-> - *Independent AEAD sealing per chunk frame inside `.spack`.* **Authenticate each chunk frame individually with `BLAKE3`-derived per-object subkeys (`blake3::derive_key` + `blake3::keyed_hash`) and counter nonces rather than encrypting the 16 MiB packlet as one stream.** Enables random-access `Range` decryption of a single 64 KiB chunk without downloading the enclosing 16 MiB object while eliminating `HKDF-SHA256` and `HMAC-SHA256`.
-> - *Encrypt local cache, `redb` values and upper extents under `k_local`.* **Keep all `spaced` local persistence encrypted at rest using an in-memory key.** Because loopback NFSv3 already routes every read and write through `spaced`, sealing 64 KiB local extents protects workspace and cache data on stopped or unencrypted host volumes without FUSE or kernel drivers.
+> - *Direct S3 access from `kleya-spaced`.* **Let `kleya-spaced` talk directly to S3 without proxying object bytes through `kleyad`.** Keeps `aws-sdk-s3` out of `kleyad` and `kleya` while letting cold reads continue transparently even if `kleyad` restarts.
+> - *Independent AEAD sealing per chunk frame inside `.spack`.* **Authenticate each chunk frame individually with `BLAKE3`-derived per-object subkeys and counter nonces rather than encrypting the 16 MiB packlet as one stream.** Enables random-access `Range` decryption of a single 64 KiB chunk without downloading the enclosing 16 MiB object while eliminating `HKDF-SHA256` and `HMAC-SHA256`.
+> - *Encrypt local cache, `redb` values, and upper extents under `k_local`.* **Keep all `kleya-spaced` local persistence encrypted at rest using an in-memory key.** Protects workspace and cache data on stopped or unencrypted host volumes without FUSE or kernel drivers.
 >
 > **Open questions**
 >
 > - (None at this stage.)
 
-### `.specs/kleya-space/specs/04-mesh-and-credentials.md` (Add)
+### `.specs/spaces/specs/04-mesh-and-credentials.md` (Add)
 
-> # 04 — Peer Mesh, Key Management and Attached Credentials
+> # 04 — End-to-End Peer Tunnel over `kleyad`, Key Management and Attached Credentials
 >
-> **Status:** Draft · **Date:** 2026-12-20 · **Owner:** Ant Stanley · **Scope:** kleya-space
+> **Status:** Draft · **Date:** 2026-12-21 · **Owner:** Ant Stanley · **Scope:** spaces
 >
-> **Read first:** [`../../11-credentials-and-sso.md`](../../11-credentials-and-sso.md).
+> **Read first:** [`../../11-credentials-and-sso.md`](../../11-credentials-and-sso.md) and [`../../core/specs/03-capability-bus-ipc.md`](../../core/specs/03-capability-bus-ipc.md).
 >
-> Nodes mounting the same Space form an authenticated peer-to-peer mesh over `iroh` 1.7 (`ALPN = b"kleya/space/1"`) while avoiding any cloud-specific KMS requirement. Operator-approved credentials and identities attach to the Space through encrypted, expiring in-memory grants rather than files inside the mount.
+> Hosts mounting the same Space form an `N:N` authenticated peer mesh on ALPN `kleya/space/1` transported by local `kleyad` while keeping Space encryption keys and end-to-end authentication strictly inside `kleya-spaced`. Operator-approved credentials and identities attach to the Space through encrypted, expiring in-memory grants rather than files inside the mount.
 >
 > ---
 >
 > ## Responsibilities
 >
-> 1. Store Space root hybrid signing (`ML-DSA-65` + `Ed25519`) and master encryption keys in operator-local credential stores without cloud KMS dependencies.
-> 2. Authenticate peer-to-peer `iroh` sessions mutually using `SpaceGrant` certificates (`HybridSignature`) plus a 1-RTT `ML-KEM-768` and `BLAKE3` PSK inner handshake, treating `iroh` `EndpointId` values strictly as untrusted routing hints.
-> 3. Discover peers across geographies via encrypted `peers/<endpoint_mac>.sealed` records containing `relay_url` and direct address hints.
-> 4. Deliver verified, expiring credential presets (`github`, `agent`, `aws`, `gcp`, `azure`, `cloudflare`, `git`) and per-workspace VCS author identities to agent processes in memory.
+> 1. Store Space root hybrid signing (`ML-DSA-65` + `Ed25519`) and master encryption keys in operator-local credential stores unlocked exclusively by `kleya` CLI without cloud KMS dependencies.
+> 2. Register `capability = "spaces"`, `instance = <space>`, `alpn = "kleya/space/1"`, `route_key = blake3::derive_key("kleya/space-route/1", space_id.as_bytes())`, and `auth_policy = "capability-e2e"` on `kleyad.sock` so multiple mounted Spaces coexist on one `kleyad` without leaking `SpaceId` in plaintext ALPN, and authenticate peer sessions end-to-end inside `kleya-spaced` using `SpaceGrant` (`HybridSignature`), `ML-KEM-768`, `kleyad`'s 32-byte QUIC `channel_binding`, and `k_wire_psk`.
+> 3. Discover peers across geographies via encrypted `peers/<endpoint_mac>.sealed` records containing `relay_url` and direct address hints passed to `kleyad`'s `DialPeer` bus RPC.
+> 4. Deliver verified, expiring credential presets (`github`, `agent`, `aws`, `gcp`, `azure`, `cloudflare`, `git`) and per-workspace VCS author and signing identities to agent processes in memory.
 >
 > ---
 >
 > ## Key management and `SpaceGrant` enrollment
 >
-> `kleya-space init <name>` generates a hybrid `ML-DSA-65 + Ed25519` root signing keypair (`aws_lc_rs::signature::{PqdsaKeyPair, ML_DSA_65, ML_DSA_65_SIGNING}` persisted as its 32-byte FIPS 204 seed and reconstructed via `PqdsaKeyPair::from_seed(&ML_DSA_65_SIGNING, &seed)`, plus `aws_lc_rs::signature::ED25519`; `SpaceId` is the 64-char hex `BLAKE3` digest of the canonical `HybridSigningPublicKey`) and a 32-byte Space Master Key using OS CSPRNG (`aws_lc_rs::rand::SystemRandom`), storing the `KeyEnvelope` in the configured local store (`macos-keychain` service `dev.kleya.space.<name>` with account `master-key` or `key_selector`, `windows-credential-manager` target `Kleya/space/<name>/<selector>` defaulting `<selector>` to `master-key`, `op` item field `kleya-space-master-key`, or `~/.config/kleya-space/keys/<space_id>.key` at mode `0600` inside a `0700` directory).
+> `kleya space init <name>` generates a hybrid `ML-DSA-65 + Ed25519` root signing keypair (`aws_lc_rs::signature::{PqdsaKeyPair, ML_DSA_65, ML_DSA_65_SIGNING}` persisted as its 32-byte FIPS 204 seed and reconstructed via `PqdsaKeyPair::from_seed(&ML_DSA_65_SIGNING, &seed)`, plus `aws_lc_rs::signature::ED25519`; `SpaceId` is the 64-char hex `BLAKE3` digest of the canonical `HybridSigningPublicKey`) and a 32-byte Space Master Key using OS CSPRNG (`aws_lc_rs::rand::SystemRandom`), storing `KeyEnvelope` in the configured local store (`macos-keychain` service `dev.kleya.space.<name>` with account `master-key` or `key_selector`, `windows-credential-manager` target `Kleya/space/<name>/<selector>` defaulting `<selector>` to `master-key`, `op` item field `kleya-space-master-key`, or `~/.config/kleya/keys/<space_id>.key` at mode `0600` inside a `0700` directory).
 >
-> Background `spaced` daemons and remote Kleya boxes never retain the root signing private keys or raw Master Key:
+> Neither `kleyad` nor any `kleya-spaced` daemon ever retains the root signing private keys or raw Master Key:
 >
-> - Each `spaced` daemon generates an ephemeral daemon-scoped `HybridSigningPublicKey` pair in `Zeroizing` RAM alongside its `iroh` routing `EndpointId` and `ML-KEM-768` encapsulation keypair. On the operator workstation, `kleya-space mount` unlocks `KeyEnvelope` once, mints a root-signed `SpaceGrant` for the local `spaced` daemon, delivers `(SpaceGrant, derived_domain_subkeys)` over `spaced`'s `0600` Unix socket, and zeroizes the root keys before exiting so every `kleya/space/1` peer authenticates with a `SpaceGrant`.
-> - When `kleya-space attach <name> --kleya-box <handle> --workspace <ws>` runs on the operator host, it verifies `kleya-space` on the box (or uploads `space-cli-<target>.tar.xz` verified against `blake3.sum`), runs `kleya remote exec <handle> -- kleya-space daemon enroll <name> --mountpoint ~/space/<name> --workspace <ws>`, reads the remote `spaced` daemon's `(IrohEndpointId, HybridSigningPublicKey, mlkem768_encaps_key)` greeting from `stdout`, signs a bounded `SpaceGrant` (`HybridSignature`, `expires_at` default 24 hours, scoped to `<ws>`), encapsulates the `BLAKE3`-derived domain subkeys (`k_obj_root`, `k_name`, `k_local_root`, `k_wire_psk`) under `aws_lc_rs::kem::ML_KEM_768`, and writes `(public SpaceConfig fields, SpaceGrant, mlkem768_ciphertext, sealed_subkeys, scoped_s3_credentials)` to `daemon enroll`'s `stdin`, which forwards the bundle into the remote `spaced` daemon over its private Unix socket (`0600`).
-> - Remote `spaced` holds decrypted subkeys in `Zeroizing` memory. If `spaced` restarts or the box reboots, the operator re-attaches or refreshes the grant; terminating a box or letting `SpaceGrant.expires_at` pass revokes peer mesh admission automatically.
+> - Each `kleya-spaced` instance generates an ephemeral daemon-scoped `HybridSigningPublicKey` pair and `ML-KEM-768` encapsulation keypair in `Zeroizing` RAM, and queries local `kleyad` (`BusRequest::HostInfo`) for the host's `IrohEndpointId`.
+> - On the operator workstation, `kleya space mount` unlocks `KeyEnvelope` once in `kleya`, queries `SpaceIpcRequest::EnrollInfo` from local `kleya-spaced` over `caps/spaces/<space>.sock`, mints a root-signed `SpaceGrant` binding `(host_endpoint_id, member_public_key)`, encapsulates the derived domain subkeys under `mlkem768_encaps_key`, sends `SpaceIpcRequest::AttachGrant` over `caps/spaces/<space>.sock`, and zeroizes the root keys before exiting.
+> - On a remote Node, `kleya space attach <space> --node <handle> --ws <ws>` (or `kleya launch --space <space> --ws <ws>`) ensures `kleya-spaced` is installed and enabled via `kleyad` (`kleya/core/1`), forwards `SpaceIpcRequest::EnrollInfo` inside `CoreFrame::CapabilityControl` over the paired `kleya/core/1` session to obtain `(IrohEndpointId, HybridSigningPublicKey, mlkem768_encaps_key)`, signs a bounded `SpaceGrant` (`expires_at` default 24 hours, scoped to `<ws>`), encapsulates `(k_obj_root, k_name, k_local_root, k_wire_psk, optional scoped_s3_credentials)` inside `sealed_subkeys_b64` under `aws_lc_rs::kem::ML_KEM_768`, and forwards `SpaceIpcRequest::AttachGrant` (carrying `SpaceConfig`, `SpaceGrant`, `mlkem768_ciphertext_b64`, and `sealed_subkeys_b64`) directly to remote `kleya-spaced` via `CoreFrame::CapabilityControl`. `kleyad` forwards the payload verbatim without decrypting Space keys or S3 credentials.
+> - Remote `kleya-spaced` holds decrypted subkeys in `Zeroizing` memory. If `kleya-spaced` restarts or the Node reboots, the operator re-attaches or refreshes the grant; terminating a Node or letting `SpaceGrant.expires_at` pass revokes peer mesh admission automatically.
 >
 > ---
 >
-> ## Post-quantum `iroh` wire protocol (`kleya/space/1`)
+> ## Post-quantum inner peer tunnel (`kleya/space/1` over `kleyad`)
 >
-> `space-iroh` uses the same `QuicTransportConfig` window sizing as `kleya` (`64 MiB` stream receive window, `136 MiB` connection receive window, `128 MiB` send window, 3-second close drain bound), and layers a post-quantum + symmetric inner tunnel over `iroh` 1.7 so outer `Ed25519` `EndpointId` values and `X25519` QUIC handshakes are never single points of cryptographic failure:
+> `kleyad` opens dedicated per-peer QUIC connections on `kleya/space/1` and bridges each stream 1:1 over `kleyad-streams.sock`. Inside those streams, `kleya-spaced` runs an end-to-end post-quantum + symmetric tunnel so neither `kleyad` nor bare `Ed25519`/`X25519` outer transport is a single point of failure:
 >
 > 1. **Post-quantum mutual greeting.**
->    - Dialer sends `(revision, nonce_a, mlkem768_encaps_key_a, SpaceGrant_a)`.
->    - Listener verifies `SpaceGrant_a` (`ML-DSA-65` and `Ed25519` must both pass against `SpaceId`, `SpaceGrant_a.member` matches the outer `iroh` `EndpointId`, and `now < SpaceGrant_a.expires_at`), encapsulates `(mlkem768_ct_b, ss_pq) = ML_KEM_768.encapsulate(mlkem768_encaps_key_a)`, and replies `(revision, nonce_b, mlkem768_ct_b, SpaceGrant_b)`, which the dialer verifies under the same rules.
->    - Both sides extract 32 bytes of QUIC TLS 1.3 keying material (`tls_exporter` with label `b"EXPORTER-kleya-space-v1"` and empty context `b""`, binding the outer QUIC channel), hash `transcript = blake3::hash(len_prefixed(b"kleya/space/1", space_id, revision_a, revision_b, nonce_a, nonce_b, mlkem768_encaps_key_a, mlkem768_ct_b, SpaceGrant_a, SpaceGrant_b, tls_exporter))`, and expand 128 bytes from `BLAKE3-XOF`: `blake3::Hasher::new_keyed(&k_wire_psk).update(&ss_pq).update(transcript.as_bytes()).finalize_xof()` -> `(k_a2b_aead, k_b2a_aead, k_confirm_a, k_confirm_b)`.
->    - Both sides exchange and verify `blake3::keyed_hash(&k_confirm_*, transcript.as_bytes())` plus a domain-separated `HybridSignature` by each peer's `member_public_key` over `transcript` before admitting any Space frame. Confidentiality holds if any one of `ML-KEM-768`, `X25519` or `k_wire_psk` holds; authentication holds against external attackers via `k_wire_psk` and `mldsa65-ed25519`.
-> 2. **Encrypted control frames (`ControlFrame` in `canonical-types.schema.json`, max 64 KiB length-prefixed CBOR sealed under `k_a2b_aead` / `k_b2a_aead` with 12-byte counter nonces).**
+>    - Dialer sends `(revision, nonce_a, mlkem768_encaps_key_a, SpaceGrant_a)` on the first bridged bidirectional control stream.
+>    - Listener verifies `SpaceGrant_a` (`ML-DSA-65` and `Ed25519` must both pass against `SpaceId`, `SpaceGrant_a.member` matches `peer` from `kleyad`'s `SessionOpened`, and `now < SpaceGrant_a.expires_at`), encapsulates `(mlkem768_ct_b, ss_pq) = ML_KEM_768.encapsulate(mlkem768_encaps_key_a)`, and replies `(revision, nonce_b, mlkem768_ct_b, SpaceGrant_b)`, which the dialer verifies under the same rules.
+>    - Both sides combine `channel_binding` (the 32-byte QUIC TLS 1.3 `EXPORTER-kleya-cap-v1` value delivered by `kleyad` in `SessionOpened`) into `transcript = blake3::hash(len_prefixed(b"kleya/space/1", space_id, revision_a, revision_b, nonce_a, nonce_b, mlkem768_encaps_key_a, mlkem768_ct_b, SpaceGrant_a, SpaceGrant_b, channel_binding))`, and expand 128 bytes from `BLAKE3-XOF`: `blake3::Hasher::new_keyed(&k_wire_psk).update(&ss_pq).update(transcript.as_bytes()).finalize_xof()` -> `(k_a2b_aead, k_b2a_aead, k_confirm_a, k_confirm_b)`.
+>    - Both sides exchange and verify `blake3::keyed_hash(&k_confirm_*, transcript.as_bytes())` plus a domain-separated `HybridSignature` by each peer's `member_public_key` over `transcript` before admitting any Space frame. Confidentiality holds if any one of `ML-KEM-768`, `X25519`, or `k_wire_psk` holds; `kleyad` sees only AEAD ciphertext on `kleyad-streams.sock`.
+> 2. **Encrypted control frames (`ControlFrame` in [`canonical-types.schema.json`](canonical-types.schema.json), max 64 KiB length-prefixed CBOR sealed under `k_a2b_aead` / `k_b2a_aead` with 12-byte counter nonces).**
 >    - `AnnounceSnapshot { slice, workspace, epoch, seq, snapshot_b3, inline_small_tree }`
 >    - `AnnounceOpHeads { added: Vec<String>, removed: Vec<String> }`
 >    - `AnnounceCredentials { generation, expires, sealed_b3 }`
 >    - `RevokeCredentials { generation }`
-> 3. **Unidirectional role-tagged streams (AEAD-framed under per-stream keys derived via `blake3::keyed_hash(&k_*_aead, &quic_stream_id_le)` with sequential 12-byte big-endian frame counter nonces and a trailing authenticated zero-length EOF frame so truncated streams fail closed).**
+> 3. **Unidirectional role-tagged streams (claimed from `kleyad-streams.sock` and AEAD-framed under per-stream keys derived via `blake3::keyed_hash(&k_*_aead, &stream_id_le)` with sequential 12-byte big-endian frame counter nonces and a trailing authenticated zero-length EOF frame so truncated streams fail closed).**
 >    - `0x01 FETCH_CHUNKS` / `0x02 CHUNK_DATA`: requester sends up to 1,024 `Blake3Digest` entries; responder streams length-framed zstd-compressed chunks.
 >    - `0x03 FETCH_SNAPSHOT`: streams `.snap` bytes directly from the lease-holder before S3 packlet flush completes.
 >
@@ -661,11 +582,11 @@ Add `Blake3Digest` (64 lowercase hex characters) and `IrohEndpointId` (64 lowerc
 >
 > Space configuration declares public identity bindings (`SessionSources` from [`../../canonical-types.schema.json`](../../canonical-types.schema.json)) and an optional `AuthorIdentity` template (for example, `author_name = "Kleya ({workspace})"`, `author_email = "alice+{workspace}@example.com"`).
 >
-> - **Issuance.** `kleya-space creds grant <space> --creds <presets>` runs Kleya's two-phase `describe` and interactive stderr confirmation flow for each selected preset, verifies returned identities and expiries, packs the combined `SessionPacket` (`<= 48 KiB`), seals it under `ChaCha20-Poly1305` as `SealedCredentials`, broadcasts it to online `spaced` peers over `iroh`, and optionally writes `grants/current.sealed` to S3 when `--persist-s3` is confirmed.
-> - **Zero filesystem exposure.** `spaced` never exposes credentials as files inside the NFS mount, preventing `jj` working-copy auto-snapshots and `git add` from capturing secrets.
-> - **Consumption.** `kleya-space exec --space <space> --ws <ws> -- <program> [args...]` connects to the local owner-only `spaced` Unix socket (`~/.config/kleya-space/run/<space>.sock`, mode `0600`), verifies `now < packet.expires` when a `SessionPacket` is active, injects allowed preset environment variables plus `GIT_AUTHOR_NAME`, `GIT_AUTHOR_EMAIL`, `GIT_COMMITTER_NAME`, `GIT_COMMITTER_EMAIL`, `JJ_USER` and `JJ_EMAIL` into the child process, wires `kleya-space sign-commit` for `git` and `jj` when `commit_signing` is enabled, and registers a socket-backed `GIT_ASKPASS` / `credential.helper` so rotating `GH_TOKEN` on the operator machine updates running boxes without restarting shells.
-> - **Git push, fetch and unattended commit signing.** Because local `ssh-agent` sockets vanish when an operator laptop sleeps, unattended remote boxes push and fetch over HTTPS using an expiring `github` (`GH_TOKEN`) grant while signing `git` and `jj` commits locally through `spaced`'s memory-only per-(workspace, epoch) `mldsa65-ed25519` subkey (`CommitSigningCert` + `CommitAttestation`, see [`02-namespace-and-vcs.md`](02-namespace-and-vcs.md#unattended-commit-signing-git-and-jj)). Live `ssh-agent` forwarding remains an explicit opt-in override only while the operator peer stays connected over `iroh`.
-> - **Revocation.** `kleya-space creds revoke <space>` deletes `grants/current.sealed` from S3 and broadcasts `RevokeCredentials` to all connected peers, which zeroize the in-memory packet immediately.
+> - **Issuance.** `kleya space creds grant <space> --creds <presets>` runs Kleya's two-phase `describe` and interactive stderr confirmation flow inside `kleya` CLI, verifies returned identities and expiries, packs the combined `SessionPacket` (`<= 48 KiB`), seals it under `ChaCha20-Poly1305` as `SealedCredentials`, delivers it to local `kleya-spaced` for broadcast over `kleya/space/1`, and optionally writes `grants/current.sealed` to S3 when `--persist-s3` is confirmed.
+> - **Zero filesystem exposure.** `kleya-spaced` never exposes credentials as files inside the NFS mount, preventing `jj` working-copy auto-snapshots and `git add` from capturing secrets.
+> - **Consumption.** `kleya space exec --space <space> --ws <ws> -- <program> [args...]` connects to `caps/spaces/<space>.sock`, verifies `now < packet.expires` when a `SessionPacket` is active, injects allowed preset environment variables plus `GIT_AUTHOR_NAME`, `GIT_AUTHOR_EMAIL`, `GIT_COMMITTER_NAME`, `GIT_COMMITTER_EMAIL`, `JJ_USER`, and `JJ_EMAIL`, wires `kleya space sign-commit` for `git` and `jj` when `commit_signing` is enabled, and registers a socket-backed `GIT_ASKPASS` / `credential.helper` so rotating `GH_TOKEN` on the operator machine updates running Nodes without restarting shells.
+> - **Git push, fetch, and unattended commit signing.** Unattended remote Nodes push and fetch over HTTPS using an expiring `github` (`GH_TOKEN`) grant while signing `git` and `jj` commits locally through `kleya-spaced`'s memory-only per-(workspace, epoch) `mldsa65-ed25519` subkey (`CommitSigningCert` + `CommitAttestation`, see [`02-namespace-and-vcs.md`](02-namespace-and-vcs.md#unattended-commit-signing-git-and-jj)). Live `ssh-agent` forwarding remains an explicit opt-in override only while the operator peer stays connected.
+> - **Revocation.** `kleya space creds revoke <space>` instructs `kleya-spaced` to delete `grants/current.sealed` from S3 and broadcast `RevokeCredentials` to all connected peers, which zeroize the in-memory packet immediately.
 >
 > ---
 >
@@ -673,24 +594,23 @@ Add `Blake3Digest` (64 lowercase hex characters) and `IrohEndpointId` (64 lowerc
 >
 > **Assumptions**
 >
-> - S3 access from remote boxes uses either temporary STS/R2 credentials supplied during `kleya-space attach` or an instance role scoped strictly to `s3://<bucket>/<prefix>/*` (never a Space KMS decrypt role).
+> - S3 access from remote Nodes uses either temporary STS/R2 credentials supplied during `kleya space attach` or an instance role scoped strictly to `s3://<bucket>/<prefix>/*` (never a Space KMS decrypt role).
 >
 > **Decisions**
 >
-> - *Out-of-mount credential delivery.* **Deliver Space grants only through `spaced`'s `0600` control socket and `kleya-space exec` process environments.** Jujutsu snapshots untracked files into commit storage automatically on every command, making in-tree secret files unsafe even temporarily.
-> - *Pass `relay_url` in S3 `PeerPresence`.* **Dial peers with explicit relay hints alongside `EndpointId`.** Eliminates the multi-second pkarr discovery startup delay when a box or returning laptop binds an endpoint.
-> - *Hybrid `mldsa65-ed25519` + `ML-KEM-768` + `BLAKE3` inner tunnel.* **Authenticate capabilities with composite `ML-DSA-65 + Ed25519` signatures and wrap `iroh` streams in an `ML-KEM-768` + `k_wire_psk` `BLAKE3-XOF` session.** Removes bare 256-bit elliptic curves as a confidentiality or spoofing single point of failure without forking `iroh` 1.7.
-> - *Per-(workspace, epoch) hybrid commit-signing subkeys.* **Mint memory-only `mldsa65-ed25519` workspace signing subkeys attested by `CommitSigningCert`, emit native OpenSSH `SSHSIG` signatures for `git` and `jj` alongside detached post-quantum `CommitAttestation` records, and zeroize keys on lease release or epoch fencing.** Keeps unattended cloud-agent commits cryptographically attributable without forwarding a persistent operator `ssh-agent` or waiting for upstream VCS `ML-DSA-65` wire formats.
+> - *End-to-end Space encryption above `kleyad`.* **Keep `ML-KEM-768` + `k_wire_psk` + `SpaceGrant` authentication inside `kleya-spaced` rather than delegating Space decryption to `kleyad`.** Preserves zero-knowledge isolation in `kleyad` so Core remains a thin transport router with zero Space key material.
+> - *Out-of-mount credential delivery.* **Deliver Space grants only through `caps/spaces/<space>.sock` and `kleya space exec` process environments.** Jujutsu snapshots untracked files into commit storage automatically on every command, making in-tree secret files unsafe even temporarily.
+> - *Per-(workspace, epoch) hybrid commit-signing subkeys.* **Mint memory-only `mldsa65-ed25519` workspace signing subkeys attested by `CommitSigningCert`, emit native OpenSSH `SSHSIG` signatures for `git` and `jj` alongside detached post-quantum `CommitAttestation` records, and zeroize keys on lease release or epoch fencing.** Keeps unattended cloud-agent commits cryptographically attributable without forwarding a persistent operator `ssh-agent`.
 >
 > **Open questions**
 >
 > - (None at this stage.)
 
-### `.specs/kleya-space/specs/05-loopback-nfs-and-recovery.md` (Add)
+### `.specs/spaces/specs/05-loopback-nfs-and-recovery.md` (Add)
 
 > # 05 — Loopback NFSv3 Server and Split-Brain Recovery
 >
-> **Status:** Draft · **Date:** 2026-12-20 · **Owner:** Ant Stanley · **Scope:** kleya-space
+> **Status:** Draft · **Date:** 2026-12-21 · **Owner:** Ant Stanley · **Scope:** spaces
 >
 > `space-nfs` exposes the mounted Space to the host kernel by binding a single TCP socket on `127.0.0.1:<ephemeral>` that multiplexes ONC-RPC `MOUNT` version 3 and `NFS` version 3 without contacting `rpcbind`, serving the slices and recovery rules from [`01-domain-model.md`](01-domain-model.md) and [`03-sparse-storage-and-s3.md`](03-sparse-storage-and-s3.md).
 >
@@ -699,9 +619,9 @@ Add `Blake3Digest` (64 lowercase hex characters) and `IrohEndpointId` (64 lowerc
 > ## Responsibilities
 >
 > 1. Serve `NFSv3` and `MOUNTv3` procedures deterministically over `127.0.0.1` with zero `unsafe` code.
-> 2. Enforce slice write rules (`NFS3ERR_ROFS` on non-leased workspaces and published artifacts; `NFS3ERR_ACCES` on root `repo/` working files).
-> 3. Bound cold-read stalls during network outages so local processes never hang uninterruptibly in kernel NFS wait states.
-> 4. Reconcile offline edits, VCS commits and true split-brain lease takeovers without silent data loss.
+> 2. Enforce slice write rules (`NFS3ERR_ROFS` on non-leased workspaces, published artifacts, and `repo/.git/kleya-space/allowed_signers`; `NFS3ERR_ACCES` on root `repo/` working files).
+> 3. Keep local mounts operational across `kleyad` or `kleya-noded` restarts without returning `EIO` to local processes.
+> 4. Bound cold-read stalls during network outages and reconcile offline edits, VCS commits, and true split-brain lease takeovers without silent data loss.
 >
 > ---
 >
@@ -713,6 +633,7 @@ Add `Blake3Digest` (64 lowercase hex characters) and `IrohEndpointId` (64 lowerc
 > - **Idempotent `CREATE3` `EXCLUSIVE`.** `space-nfs` persists the 8-byte `createverf3` verifier inside encrypted `redb` inode metadata so retried `open(O_CREAT | O_EXCL)` calls succeed idempotently for the same verifier and return `NFS3ERR_EXIST` for competing callers. Git and Jujutsu `.lock` files rely on this contract.
 > - **Weak cache consistency (`wcc_data`).** Mutating RPCs (`WRITE3`, `CREATE3`, `REMOVE3`, `RENAME3`, `SETATTR3`) return exact pre-operation and post-operation monotonic `ctime` attributes so the host NFS client invalidates directory and page caches immediately on `rename()`.
 > - **Local VFS locking (`locallocks` / `local_lock=all`).** On macOS `locallocks` (never `nolocks`, which causes `mount_nfs` to reject every `flock()` and `fcntl()` call with `ENOTSUP`) and on Linux `nolock,local_lock=all` execute kernel-local `flock()` and `fcntl()` locks inside the host VFS across processes sharing a single-writer workspace (`cargo`, `jj`, `sqlite`), while cross-host coordination uses S3 conditional writes.
+> - **Resilience to `kleyad` restarts.** When `kleyad` restarts or upgrades, `kleya-spaced` keeps its `127.0.0.1` NFSv3 socket open, serves local writes and warm reads at 0 ms, routes cold chunk reads directly to S3 `Range GET`, and automatically reconnects and re-registers `kleya/space/1` on `kleyad.sock` with jittered backoff (200 ms to 2 s).
 >
 > ---
 >
@@ -720,7 +641,7 @@ Add `Blake3Digest` (64 lowercase hex characters) and `IrohEndpointId` (64 lowerc
 >
 > | Operation during outage | Behavior while cut off from S3 and peers | Behavior on recovery |
 > |---|---|---|
-> | Writes in own leased `ws/<ws>/` (`optimistic` default) | Succeed at 0 ms against encrypted local NVMe upper extents and `redb` journal | If S3 lease `epoch` is unchanged, flush `.spack` packlets then update `WorkspaceLease` (and `roots/{union_cas,coord}.sealed` when shared slices changed) via `If-Match`. If `epoch` advanced (HTTP `412`), fence local `ws/<ws>/` read-only, stop supervised `exec` child with exit code `75`, upload orphaned chunks, publish `QuarantineRecord` (`quarantine/<quarantine_mac>.sealed`, surfaced at `ws/.quarantine/<ws>@epoch-<old>/`), and adopt the winning epoch snapshot |
+> | Writes in own leased `ws/<ws>/` (`optimistic` default) | Succeed at 0 ms against encrypted local NVMe upper extents and `redb` journal | If S3 lease `epoch` is unchanged, flush `.spack` packlets then update `WorkspaceLease` via `If-Match`. If `epoch` advanced (HTTP `412`), fence local `ws/<ws>/` read-only, stop supervised `exec` child with exit code `75`, upload orphaned chunks, publish `QuarantineRecord` at `ws/.quarantine/<ws>@epoch-<old>/`, and adopt the winning epoch snapshot |
 > | Writes in own leased `ws/<ws>/` (`strict` mode) | Continue up to `LEASE_STRICT_GRACE_SECONDS` (120 s), then return `NFS3ERR_ROFS` and signal supervised child with exit code `75` | Same epoch check as `optimistic` |
 > | Cold chunk `READ3` miss | Retry peers and S3; return `NFS3ERR_JUKEBOX` up to `5 s`, then fail fast with `NFS3ERR_IO` at `15 s` while keeping warm/local files responsive | Next `open()` / `read()` hydrates normally |
 > | `jj` commits / rebases in `ws/<ws>/` | Succeed locally; objects queue in encrypted Slice 1 outbox | Upload `.spack` objects first, then publish `refs/op_heads/<op_mac>.sealed`. `jj` 3-way merges concurrent heads on next command (`bookmark??` on colliding bookmark moves) |
@@ -745,74 +666,50 @@ Add `Blake3Digest` (64 lowercase hex characters) and `IrohEndpointId` (64 lowerc
 >
 > - (None at this stage.)
 
-### `.specs/kleya-space/specs/06-cli-and-daemon.md` (Add)
+### `.specs/spaces/specs/06-ipc-and-daemon.md` (Add)
 
-> # 06 — CLI Surface, Daemon Lifecycle and Exit Codes
+> # 06 — Local Spaces IPC, Daemon Lifecycle and CLI Dispatch
 >
-> **Status:** Draft · **Date:** 2026-12-20 · **Owner:** Ant Stanley · **Scope:** kleya-space
+> **Status:** Draft · **Date:** 2026-12-21 · **Owner:** Ant Stanley · **Scope:** spaces
 >
-> **Read first:** [`../../02-cli-surface.md`](../../02-cli-surface.md), [`../../07-error-model.md`](../../07-error-model.md) and [`../../design-guidelines.md`](../../design-guidelines.md).
+> **Read first:** [`../../cli/specs/01-command-tree.md`](../../cli/specs/01-command-tree.md), [`../../core/specs/03-capability-bus-ipc.md`](../../core/specs/03-capability-bus-ipc.md), and [`../../07-error-model.md`](../../07-error-model.md).
 >
-> `kleya-space` follows Kleya's stream discipline: structured results write to stdout (`--json` emits versioned `{ "version": "1", ... }` envelopes matching `kleya_core::JsonList`), while prompts, progress and `tracing` diagnostics write exclusively to stderr.
->
-> ---
->
-> ## Global flags and environment variables
->
-> | Flag | Env | Default | Effect |
-> |---|---|---|---|
-> | `--config <path>` | `KLEYA_SPACE_CONFIG` | `~/.config/kleya-space/spaces/<space>/config.{toml,yaml,yml,json,jsonc}` | Force a specific per-Space config file |
-> | `--log-format text\|json` | `KLEYA_SPACE_LOG_FORMAT` | `text` | Select the stderr `tracing-subscriber` formatter |
-> | `-v` / `--verbose` | `RUST_LOG` | `kleya_space=info,warn` | Repeatable (`-v` debug, `-vv` trace); explicit `RUST_LOG` takes precedence |
-> | — | `KLEYA_SESSION_PROVIDER` | unset | Trusted absolute executable override for `creds grant`, matching [`../../11-credentials-and-sso.md`](../../11-credentials-and-sso.md) |
+> `kleya-spaced` exposes no human CLI; every operator and agent action runs through `kleya space ...` and communicates with `kleya-spaced` over owner-only `0600` Unix sockets using versioned `SpaceIpcRequest` / `SpaceIpcResponse` frames (`ipc_version = 1`).
 >
 > ---
 >
-> ## Subcommands
+> ## `kleya space` command mapping
 >
 > ```text
-> kleya-space init <space> --bucket <s3-uri> [--endpoint-url <url>] [--region <r>] [--key-store macos-keychain|windows-credential-manager|op|file] [--key-selector <sel>] [--repo <path>] [--vcs jj|git|both]
-> kleya-space mount <space> <mountpoint> [--workspace <ws>] [--lease-mode optimistic|strict] [--cache-max-gib <n>]
-> kleya-space unmount <space-or-mountpoint> [--force] [--offline]
-> kleya-space status [<space>] [--json]
-> kleya-space ws create <space> <ws> [--vcs jj|git|both] [--from <rev>]
-> kleya-space ws list <space> [--json]
-> kleya-space ws attach <space> <ws> [--takeover] [--lease-mode optimistic|strict]
-> kleya-space ws release <space> <ws>
-> kleya-space attach <space> --kleya-box <handle> --workspace <ws> [--vcs jj|git|both] [--ttl <seconds>] [--takeover]
-> kleya-space scratch link <space> <ws> <relpath> [--unencrypted-host-scratch]
-> kleya-space artifact publish <space> <source-file> <artifact-relpath>
-> kleya-space creds grant <space> --creds <presets> [--persist-s3]
-> kleya-space creds revoke <space>
-> kleya-space verify-commit <space> <rev> [--json]
-> kleya-space sign-commit -Y <sign|verify|check-novalidate|find-principals> [ssh-keygen-args...]
-> kleya-space exec --space <space> --ws <ws> -- <program> [arg...]
-> kleya-space gc <space> [--dry-run] [--yes]
-> kleya-space daemon enroll <space> --mountpoint <path> [--workspace <ws>]
-> kleya-space daemon status [<space>]
-> kleya-space daemon stop [<space>]
+> kleya space init <space> --bucket <s3-uri> [--endpoint-url <url>] [--region <r>] [--key-store macos-keychain|windows-credential-manager|op|file] [--key-selector <sel>] [--repo <path>] [--vcs jj|git|both]
+> kleya space mount <space> <mountpoint> [--ws <ws>] [--lease-mode optimistic|strict] [--cache-max-gib <n>]
+> kleya space unmount <space-or-mountpoint> [--force] [--offline]
+> kleya space status [<space>] [--json]
+> kleya space ws create <space> <ws> [--vcs jj|git|both] [--from <rev>]
+> kleya space ws list <space> [--json]
+> kleya space ws attach <space> <ws> [--takeover] [--lease-mode optimistic|strict]
+> kleya space ws release <space> <ws>
+> kleya space attach <space> --node <handle> --ws <ws> [--vcs jj|git|both] [--ttl <seconds>] [--takeover]
+> kleya space scratch link <space> <ws> <relpath> [--unencrypted-host-scratch]
+> kleya space artifact publish <space> <source-file> <artifact-relpath>
+> kleya space creds grant <space> --creds <presets> [--persist-s3]
+> kleya space creds revoke <space>
+> kleya space verify-commit <space> <rev> [--json]
+> kleya space sign-commit -Y <sign|verify|check-novalidate|find-principals> [ssh-keygen-args...]
+> kleya space exec --space <space> --ws <ws> -- <program> [arg...]
+> kleya space gc <space> [--dry-run] [--yes]
+> kleya space daemon [status | stop | restart] [<space>]
 > ```
 >
-> `--bucket s3://<bucket>[/<prefix>]` populates `SpaceConfig.bucket` and `SpaceConfig.prefix` (empty string when no key prefix is supplied). `--key-store` also accepts CLI shorthands `keychain` and `wincred`, normalizing them to `macos-keychain` and `windows-credential-manager` in `SpaceConfig`.
+> `--bucket s3://<bucket>[/<prefix>]` populates `SpaceConfig.bucket` and `SpaceConfig.prefix`. `--key-store` also accepts shorthands `keychain` and `wincred`, normalizing them to `macos-keychain` and `windows-credential-manager`.
 >
 > ---
 >
-> ## `spaced` daemon lifecycle and Kleya box integration
+> ## Daemon lifecycle and unmounted worker mode
 >
-> - `kleya-space mount` starts one per-Space background `spaced` process owning `~/.config/kleya-space/spaces/<space>/lock`, the encrypted `redb` database, the encrypted NVMe chunk cache and upper extent store, the `127.0.0.1` loopback NFSv3 listener, the `0600` control socket and the `iroh` mesh endpoint.
-> - Like `kleya daemon`, `spaced` closes inherited descriptors above stderr on startup and retains no ambient operator shell environment.
-> - `kleya-space unmount` flushes dirty workspace snapshots and packlets to S3, releases active workspace leases (unless `--offline`), unmounts the OS mountpoint, removes any `/var/tmp/kleya-space/<space>/` symlinked scratch directories, deletes its `peers/<endpoint_mac>.sealed` presence object, zeroizes in-memory keys and stops `spaced`.
-> - `kleya-space attach <space> --kleya-box <handle> --workspace <ws>` invokes `kleya remote exec <handle>` to verify `kleya-space` is installed on the target box (or uploads `space-cli-<target>.tar.xz` verified against `blake3.sum`), runs `kleya-space daemon enroll <space> --mountpoint ~/space/<space> --workspace <ws>`, reads the remote `spaced` daemon's `(IrohEndpointId, HybridSigningPublicKey, mlkem768_encaps_key)` greeting from stdout, writes `(public SpaceConfig fields, SpaceGrant, mlkem768_ciphertext, sealed_subkeys, scoped_s3_credentials)` to stdin for delivery over the remote `spaced`'s `0600` control socket, mounts `~/space/<space>`, and attaches `<ws>`.
->
-> ---
->
-> ## Exit codes
->
-> `SpaceExitCode` preserves Kleya's shared exit categories (`0` success, `1` payload bound exceeded, `2` invalid config/arguments/expired grant, `3` missing space/workspace/bucket resource, `4` ambiguous handle, `7` key store or signature error, `10` confirmation declined, `70` S3/provider adapter failure, `74` local I/O / NFS mount / wire error, `130` SIGINT cancelled) and reserves one additional Space-specific status:
->
-> | Status | Variant | Meaning |
-> |---|---|---|
-> | `75` | `LeaseFenced` | Active workspace lease was superseded by a higher `epoch` (`412 Precondition Failed`) or exceeded `LEASE_STRICT_GRACE_SECONDS`; local edits were quarantined if dirty and the supervised child was stopped |
+> - **Mounted per-Space daemon (`kleya-spaced`):** `kleya space mount` starts one per-Space `kleya-spaced` process (or `kleya-spaced@<space>.service` on Linux Nodes) owning `~/.config/kleya/spaces/<space>/lock`, the encrypted `redb` database, encrypted NVMe cache and upper store, `127.0.0.1` loopback NFSv3 listener, and `<run>/caps/spaces/<space>.sock` (`0600`), then registers `capability = "spaces"`, `instance = <space>`, `alpn = "kleya/space/1"`, `route_key = blake3::derive_key("kleya/space-route/1", space_id.as_bytes())`, and `auth_policy = "capability-e2e"` with local `kleyad`. Initial key and grant delivery completes via `SpaceIpcRequest::EnrollInfo` and `SpaceIpcRequest::AttachGrant` (either locally from `kleya space mount` or forwarded through `kleyad`'s `CoreFrame::CapabilityControl` from `kleya space attach --node`).
+> - **Short-lived unmounted S3 worker mode:** When a Space is not currently mounted locally, `kleya space init`, `kleya space gc`, and `kleya space verify-commit` spawn `kleya-spaced` in one-shot stdio/socket worker mode (closing inherited descriptors above stderr) so `kleya` CLI never links `aws-sdk-s3` or `redb`.
+> - **Clean unmount and stage-without-kill upgrades:** `kleya space unmount` flushes dirty snapshots and packlets to S3, releases active workspace leases (unless `--offline`), unmounts the OS mountpoint, removes `/var/tmp/kleya-space/<space>/`, deletes `peers/<endpoint_mac>.sealed`, unregisters from `kleyad`, zeroizes in-memory keys, and stops `kleya-spaced`. Upgrading `kleya-spaced` on disk never kills active mounts; `kleya space daemon restart <space>` performs an explicit flush-unmount-remount cycle when the operator chooses to adopt a newly staged binary.
 >
 > ---
 >
@@ -820,53 +717,33 @@ Add `Blake3Digest` (64 lowercase hex characters) and `IrohEndpointId` (64 lowerc
 >
 > **Assumptions**
 >
-> - `kleya` is on `PATH` on the operator workstation when `--kleya-box` is used; standalone mounts without `--kleya-box` do not require `kleya`.
+> - `kleya-spaced` is installed beside `kleya` (or in `capabilities.bin_dir`) once `kleya cap enable spaces` has been run.
 >
 > **Decisions**
 >
-> - *Per-Space daemon isolation.* **Run one `spaced` process per mounted Space.** Isolates memory-only decrypted subkeys, `SealedCredentials` packets and loopback NFS ports so unmounting or revoking one Space never disturbs another.
-> - *Dedicated exit code `75` for lease fencing.* **Distinguish split-brain fencing from generic I/O (`74`).** Allows agent harnesses and orchestrators to detect takeover cleanly and inspect `ws/.quarantine/` rather than blindly retrying a command.
+> - *Per-Space daemon isolation.* **Run one `kleya-spaced` process per mounted Space.** Isolates memory-only decrypted subkeys, `SealedCredentials` packets, and loopback NFSv3 ports so unmounting or revoking one Space never disturbs another.
+> - *One-shot worker mode for unmounted S3 commands.* **Delegate `init`, `gc`, and unmounted `verify-commit` to `kleya-spaced`.** Keeps `aws-sdk-s3` and `redb` strictly out of the `kleya` CLI binary.
 >
 > **Open questions**
 >
 > - (None at this stage.)
 
-### `.specs/kleya-space/specs/canonical-types.schema.json` (Add)
+### `.specs/spaces/specs/canonical-types.schema.json` (Add)
 
-Create the `kleya-space` Draft 2020-12 JSON Schema sidecar containing the domain, wire and configuration definitions given in item 2 of `Type changes` below, referencing root `canonical-types.schema.json` for `Blake3Digest`, `IrohEndpointId`, `SessionSources`, `SessionGrant` and `SessionPacket`.
+Create `.specs/spaces/specs/canonical-types.schema.json` containing the Draft 2020-12 definitions given in `Type changes` below, referencing root `canonical-types.schema.json` for `Blake3Digest`, `IrohEndpointId`, `IpcVersion`, `SessionSources`, `SessionGrant`, and `SessionPacket`.
 
 ---
 
 ## Type changes
 
-1. Fold `Blake3Digest` and `IrohEndpointId` into root [`canonical-types.schema.json`](../canonical-types.schema.json):
-
-```json
-{
-  "$comment": "Fragment for 2026-12-17-kleya_space. Folds into .specs/canonical-types.schema.json on merge.",
-  "$defs": {
-    "Blake3Digest": {
-      "type": "string",
-      "description": "Lowercase hexadecimal encoding of a 32-byte BLAKE3 digest.",
-      "pattern": "^[0-9a-f]{64}$"
-    },
-    "IrohEndpointId": {
-      "type": "string",
-      "description": "Lowercase hexadecimal encoding of a 32-byte iroh EndpointId used strictly as an untrusted overlay routing address.",
-      "pattern": "^[0-9a-f]{64}$"
-    }
-  }
-}
-```
-
-2. Create `.specs/kleya-space/specs/canonical-types.schema.json` referencing the root schema for shared digests, endpoint IDs and session credential records:
+Create `.specs/spaces/specs/canonical-types.schema.json` (after [Core (`kleyad`)](2026-12-21-core_daemon_and_capability_bus.md) and [CLI (`kleya`)](2026-12-21-unified_cli_and_capabilities.md) fold `Blake3Digest`, `IrohEndpointId`, `IpcVersion`, and `ExitCode` `75` into root [`canonical-types.schema.json`](../canonical-types.schema.json)):
 
 ```json
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "$id": "https://kleya.dev/schemas/kleya-space-canonical-types.schema.json",
-  "title": "kleya-space canonical types",
-  "description": "Authoritative configuration, S3 object and wire-frame definitions for kleya-space.",
+  "$id": "https://kleya.dev/schemas/spaces-canonical-types.schema.json",
+  "title": "kleya-spaced canonical types",
+  "description": "Authoritative configuration, S3 object, kleya/space/1 wire-frame, and local IPC definitions for kleya-spaced.",
   "$defs": {
     "SpaceName": {
       "type": "string",
@@ -917,10 +794,6 @@ Create the `kleya-space` Draft 2020-12 JSON Schema sidecar containing the domain
     "VcsMode": {
       "type": "string",
       "enum": ["jj", "git", "both"]
-    },
-    "SpaceExitCode": {
-      "type": "integer",
-      "enum": [0, 1, 2, 3, 4, 7, 10, 70, 74, 75, 130]
     },
     "AuthorIdentity": {
       "type": "object",
@@ -1541,6 +1414,82 @@ Create the `kleya-space` Draft 2020-12 JSON Schema sidecar containing the domain
           }
         }
       ]
+    },
+    "SpaceIpcRequest": {
+      "description": "Local 0600 Unix-socket control requests from kleya CLI (or forwarded via kleyad CoreFrame::CapabilityControl) to kleya-spaced.",
+      "oneOf": [
+        { "type": "object", "additionalProperties": false, "required": ["ipc_version", "kind"], "properties": { "ipc_version": { "$ref": "https://kleya.dev/schemas/canonical-types.schema.json#/$defs/IpcVersion" }, "kind": { "const": "enroll-info" } } },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["ipc_version", "kind", "config", "grant", "mlkem768_ciphertext_b64", "sealed_subkeys_b64"],
+          "properties": {
+            "ipc_version": { "$ref": "https://kleya.dev/schemas/canonical-types.schema.json#/$defs/IpcVersion" },
+            "kind": { "const": "attach-grant" },
+            "config": { "$ref": "#/$defs/SpaceConfig" },
+            "grant": { "$ref": "#/$defs/SpaceGrant" },
+            "mlkem768_ciphertext_b64": { "type": "string", "minLength": 1452, "maxLength": 1452 },
+            "sealed_subkeys_b64": { "type": "string", "minLength": 1 },
+            "mountpoint": { "type": ["string", "null"], "minLength": 1 },
+            "workspace": { "anyOf": [{ "type": "null" }, { "$ref": "#/$defs/WorkspaceName" }] },
+            "lease_mode": { "anyOf": [{ "type": "null" }, { "$ref": "#/$defs/LeaseMode" }] }
+          }
+        },
+        { "type": "object", "additionalProperties": false, "required": ["ipc_version", "kind"], "properties": { "ipc_version": { "$ref": "https://kleya.dev/schemas/canonical-types.schema.json#/$defs/IpcVersion" }, "kind": { "const": "status" } } },
+        { "type": "object", "additionalProperties": false, "required": ["ipc_version", "kind", "force", "offline"], "properties": { "ipc_version": { "$ref": "https://kleya.dev/schemas/canonical-types.schema.json#/$defs/IpcVersion" }, "kind": { "const": "unmount" }, "force": { "type": "boolean" }, "offline": { "type": "boolean" } } },
+        { "type": "object", "additionalProperties": false, "required": ["ipc_version", "kind", "workspace", "mode"], "properties": { "ipc_version": { "$ref": "https://kleya.dev/schemas/canonical-types.schema.json#/$defs/IpcVersion" }, "kind": { "const": "ws-attach" }, "workspace": { "$ref": "#/$defs/WorkspaceName" }, "mode": { "$ref": "#/$defs/LeaseMode" }, "takeover": { "type": "boolean", "default": false } } },
+        { "type": "object", "additionalProperties": false, "required": ["ipc_version", "kind", "workspace"], "properties": { "ipc_version": { "$ref": "https://kleya.dev/schemas/canonical-types.schema.json#/$defs/IpcVersion" }, "kind": { "const": "ws-release" }, "workspace": { "$ref": "#/$defs/WorkspaceName" } } },
+        { "type": "object", "additionalProperties": false, "required": ["ipc_version", "kind", "workspace"], "properties": { "ipc_version": { "$ref": "https://kleya.dev/schemas/canonical-types.schema.json#/$defs/IpcVersion" }, "kind": { "const": "exec-env" }, "workspace": { "$ref": "#/$defs/WorkspaceName" } } },
+        { "type": "object", "additionalProperties": false, "required": ["ipc_version", "kind", "workspace", "vcs", "payload_b64"], "properties": { "ipc_version": { "$ref": "https://kleya.dev/schemas/canonical-types.schema.json#/$defs/IpcVersion" }, "kind": { "const": "sign-commit" }, "workspace": { "$ref": "#/$defs/WorkspaceName" }, "vcs": { "enum": ["jj", "git"] }, "payload_b64": { "type": "string", "minLength": 1 } } },
+        { "type": "object", "additionalProperties": false, "required": ["ipc_version", "kind", "rev"], "properties": { "ipc_version": { "$ref": "https://kleya.dev/schemas/canonical-types.schema.json#/$defs/IpcVersion" }, "kind": { "const": "verify-commit" }, "rev": { "type": "string", "minLength": 1 } } },
+        { "type": "object", "additionalProperties": false, "required": ["ipc_version", "kind", "sealed", "persist_s3"], "properties": { "ipc_version": { "$ref": "https://kleya.dev/schemas/canonical-types.schema.json#/$defs/IpcVersion" }, "kind": { "const": "install-creds" }, "sealed": { "$ref": "#/$defs/SealedCredentials" }, "persist_s3": { "type": "boolean" } } },
+        { "type": "object", "additionalProperties": false, "required": ["ipc_version", "kind"], "properties": { "ipc_version": { "$ref": "https://kleya.dev/schemas/canonical-types.schema.json#/$defs/IpcVersion" }, "kind": { "const": "revoke-creds" } } }
+      ]
+    },
+    "SpaceIpcResponse": {
+      "description": "Local 0600 Unix-socket control responses from kleya-spaced to kleya CLI.",
+      "oneOf": [
+        { "type": "object", "additionalProperties": false, "required": ["kind"], "properties": { "kind": { "const": "ok" } } },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["kind", "endpoint_id", "member_public_key", "mlkem768_encaps_key_b64"],
+          "properties": {
+            "kind": { "const": "enroll-info" },
+            "endpoint_id": { "$ref": "https://kleya.dev/schemas/canonical-types.schema.json#/$defs/IrohEndpointId" },
+            "member_public_key": { "$ref": "#/$defs/HybridSigningPublicKey" },
+            "mlkem768_encaps_key_b64": { "type": "string", "minLength": 1580, "maxLength": 1580 }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["kind", "space_name", "space_id", "mounted", "leased_workspaces", "online_peers"],
+          "properties": {
+            "kind": { "const": "status" },
+            "space_name": { "$ref": "#/$defs/SpaceName" },
+            "space_id": { "$ref": "#/$defs/SpaceId" },
+            "mounted": { "type": "boolean" },
+            "mountpoint": { "type": ["string", "null"] },
+            "leased_workspaces": { "type": "array", "items": { "$ref": "#/$defs/WorkspaceName" } },
+            "online_peers": { "type": "integer", "minimum": 0 }
+          }
+        },
+        { "type": "object", "additionalProperties": false, "required": ["kind", "sshsig_pem", "cert_id", "payload_blake3"], "properties": { "kind": { "const": "commit-signed" }, "sshsig_pem": { "type": "string", "minLength": 1 }, "cert_id": { "$ref": "https://kleya.dev/schemas/canonical-types.schema.json#/$defs/Blake3Digest" }, "payload_blake3": { "$ref": "https://kleya.dev/schemas/canonical-types.schema.json#/$defs/Blake3Digest" } } },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["kind", "verified", "cert_id", "author"],
+          "properties": {
+            "kind": { "const": "commit-verified" },
+            "verified": { "type": "boolean" },
+            "cert_id": { "$ref": "https://kleya.dev/schemas/canonical-types.schema.json#/$defs/Blake3Digest" },
+            "author": { "$ref": "#/$defs/AuthorIdentity" }
+          }
+        },
+        { "type": "object", "additionalProperties": false, "required": ["kind", "env"], "properties": { "kind": { "const": "exec-env" }, "env": { "type": "object", "additionalProperties": { "type": "string" } } } },
+        { "type": "object", "additionalProperties": false, "required": ["kind", "code", "reason"], "properties": { "kind": { "const": "error" }, "code": { "enum": ["invalid", "fenced", "unauthorized", "not-found", "io"] }, "reason": { "type": "string", "minLength": 1 } } }
+      ]
     }
   }
 }
@@ -1550,22 +1499,21 @@ Create the `kleya-space` Draft 2020-12 JSON Schema sidecar containing the domain
 
 ## Implementation notes
 
-1. Extract or share the non-SSH session provider issuance logic in `crates/kleya-core/src/sources.rs:1`, `crates/kleya-cli/src/session/providers.rs:68` and `crates/kleya-cli/src/session/stores.rs:56` so both `kleya` and `kleya-space` call one two-phase `describe` / `issue` implementation while keeping `dev.kleya.session.*` and `dev.kleya.space.*` store keys disjoint.
-2. Build `space-core` first with `blake3` and `aws-lc-rs` (`ChaCha20-Poly1305`, `ML-KEM-768`, `ML-DSA-65 + Ed25519`, zero `ring`, zero `SHA-256`, zero network/cloud/OS-mount dependencies): Gear-table FastCDC chunker, BLAKE3 Merkle snapshots, two-tier `blake3::derive_key` + `blake3::keyed_hash` / `BLAKE3-XOF` key schedule, `.spack` independent-frame AEAD codec, Observed-Remove Set `op_heads` reconciler, `WorkspaceLease` epoch state machine, and deterministic multi-region partition fakes (`SimulatedGeoMesh` + `InMemoryObjectStore` supporting `If-Match` and `If-None-Match`).
-3. Mirror `crates/kleya-cli/src/remote/wire.rs:57` (`STREAM_WINDOW = 64 MiB`, `SEND_WINDOW = 128 MiB`, `CLOSE = 3 s`) and `crates/kleya-cli/src/remote/trust.rs:49` (`0600` owner-checked key files and `Zeroizing` key buffers) in `space-iroh`, layering the `ML-KEM-768` + QUIC TLS exporter + `k_wire_psk` `BLAKE3-XOF` session handshake and `relay_url` dialing from `PeerPresence`.
-4. Implement `space-s3` against `aws-sdk-s3` (isolating `AWS4-HMAC-SHA256` strictly inside the HTTP transport adapter) and test conditional-write fencing (`412 Precondition Failed`), `git_lock.sealed` contention, `blake3::keyed_hash` key-path anonymization and packlet `Range` hydration against local MinIO/Floci fixtures.
-5. Implement `space-nfs` speaking ONC-RPC record marking, `MOUNTv3` and `NFSv3` over `127.0.0.1` backed by `k_local`-encrypted `64 KiB` local extents, verifying idempotent `CREATE3 EXCLUSIVE` (`createverf3`), `RENAME3` `wcc_data` cache invalidation, `NFS3ERR_JUKEBOX` cold-read delay and real `jj workspace add` + `git worktree add` concurrent multi-daemon integration suites.
-6. Enforce encrypted root EBS block-device mappings in `crates/kleya-aws/src/ec2.rs:134` and `crates/kleya-aws/src/ec2/service.rs:86`, and ensure `crates/kleya-bootstrap-assets/assets/setup_devbox.sh.j2:1` installs `nfs-utils` on Amazon Linux 2023 boxes so `mount.nfs` is present out of the box.
+1. Share the session provider issuance logic (`kleya-auth-aws`, built-in adapters, and pluggable `kleya-auth-<name>` binaries) in `crates/kleya-core/src/sources.rs:1`, `crates/kleya-cli/src/session/providers.rs:68`, and `crates/kleya-cli/src/session/stores.rs:56` so `kleya space creds grant` reuses the exact two-phase `describe` / `issue` implementation while keeping `dev.kleya.session.*` and `dev.kleya.space.*` store keys disjoint.
+2. Build `crates/space-core` first with `blake3` and `aws-lc-rs` (`ChaCha20-Poly1305`, `ML-KEM-768`, `ML-DSA-65 + Ed25519`, zero `ring`, zero `SHA-256`, zero network/cloud/OS-mount dependencies): Gear-table FastCDC chunker, BLAKE3 Merkle snapshots, two-tier `blake3::derive_key` + `blake3::keyed_hash` / `BLAKE3-XOF` key schedule, `.spack` independent-frame AEAD codec, Observed-Remove Set `op_heads` reconciler, `WorkspaceLease` epoch state machine, and deterministic multi-region partition fakes (`SimulatedGeoMesh` + `InMemoryObjectStore` supporting `If-Match` and `If-None-Match`).
+3. Implement `crates/space-s3` against `aws-sdk-s3` (isolating `AWS4-HMAC-SHA256` strictly inside the HTTP transport adapter) and test conditional-write fencing (`412 Precondition Failed`), `git_lock.sealed` contention, `blake3::keyed_hash` key-path anonymization, and packlet `Range` hydration against local MinIO/Floci fixtures.
+4. Implement `crates/space-nfs` speaking ONC-RPC record marking, `MOUNTv3`, and `NFSv3` over `127.0.0.1` backed by `k_local`-encrypted `64 KiB` local extents, verifying idempotent `CREATE3 EXCLUSIVE` (`createverf3`), `RENAME3` `wcc_data` cache invalidation, `NFS3ERR_JUKEBOX` cold-read delay, and real `jj workspace add` + `git worktree add` concurrent multi-daemon integration suites.
+5. Implement `crates/space-daemon` (`kleya-spaced`) wiring `space-core`, `space-nfs`, `space-s3`, and `kleya-ipc` (`RegisterCapability` + `DialPeer` + `kleyad-streams.sock` claim tokens + `caps/spaces/<space>.sock` local IPC + one-shot unmounted S3 worker mode), keeping `iroh` completely out of `space-daemon`.
+6. Add `space-daemon` (`kleya-spaced`) to `Cargo.toml` workspace members and `cargo-dist` release targets (`kleya-spaced-<target>.tar.xz` in `blake3.sum`).
 
 ---
 
 ## Merge plan
 
-1. Once `crates/space-{core,nfs,iroh,s3,cli}` and encrypted EBS root mappings ship inside `antstanley/kleya` and pass verification, flip this change spec's `**Status:**` to `Implemented`, then run `spec-reviewer` R3 and R1 checks.
-2. Apply the `00-overview.md`, `architecture-principles.md`, `development-guidelines.md`, `04-provider-port.md`, `05-bootstrap-rendering.md` and `11-credentials-and-sso.md` blocks and update each page's `**Date:**` header.
-3. Fold `Blake3Digest` and `IrohEndpointId` into `.specs/canonical-types.schema.json`.
-4. Create `.specs/kleya-space/README.md`, `.specs/kleya-space/specs/00-overview.md` through `06-cli-and-daemon.md`, and `.specs/kleya-space/specs/canonical-types.schema.json` from the blocks above, and apply the `.specs/README.md` workspace summary and `Companion packages` table update.
-5. Stamp `**Status:** Merged · **Merged:** YYYY-MM-DD`, move this file to `.specs/changes/merged/`, update relative canonical links from `../` to `../../`, and move the `.specs/README.md` link under `### Merged`.
+1. Merge after [Core (`kleyad`)](2026-12-21-core_daemon_and_capability_bus.md) and [CLI (`kleya`)](2026-12-21-unified_cli_and_capabilities.md) (and [Nodes (`kleya-noded`)](2026-12-21-pluggable_nodes_service.md) for `--node` and encrypted root EBS integration) have landed, once `crates/space-{core,nfs,s3,daemon}` pass R3 + R1 checks.
+2. Apply the `11-credentials-and-sso.md` block and bump its `**Date:**` header.
+3. Create `.specs/spaces/README.md`, `.specs/spaces/specs/00-overview.md` through `06-ipc-and-daemon.md`, and `.specs/spaces/specs/canonical-types.schema.json` from the blocks above.
+4. Flip this file's `**Status:**` to `Merged · **Merged:** YYYY-MM-DD`, move it to `.specs/changes/merged/`, update relative canonical links from `../` to `../../`, and move its `.specs/README.md` entry under `### Merged`.
 
 ---
 
@@ -1573,18 +1521,17 @@ Create the `kleya-space` Draft 2020-12 JSON Schema sidecar containing the domain
 
 **Assumptions**
 
-- S3-compatible providers chosen by operators support `If-Match` and `If-None-Match` conditional `PUT` requests (supported by AWS S3, Cloudflare R2, Tigris and MinIO).
-- Single-writer workspace leases match parallel coding-agent execution (`one agent harness per checkout`), while cross-agent collaboration flows through `repo/` (`jj` / `git`), `artifacts/` and `shared/`.
+- S3-compatible providers chosen by operators support `If-Match` and `If-None-Match` conditional `PUT` requests (supported by AWS S3, Cloudflare R2, Tigris, and MinIO).
+- Single-writer workspace leases match parallel coding-agent execution (`one agent harness per checkout`), while cross-agent collaboration flows through `repo/` (`jj` / `git`), `artifacts/`, and `shared/`.
 
 **Decisions**
 
-- *Companion name.* **`kleya-space`.** Pairs directly with `kleya` in CLI discovery, native keychain namespaces (`dev.kleya.space.<space>`) and release distribution.
-- *Both `jj` workspaces and `git` worktrees in v0.1.* **Support both VCS workflows from initial implementation.** Headless `repo/` hosting `.git/` and `.jj/repo/` lets teams mix `jj`-native agents with `git worktree`-bound tools against one backing object store.
-- *Cloud-agnostic at-rest encryption and all-`BLAKE3` key schedule.* **Seal every S3 payload and control record, anonymize S3 object keys with `blake3::keyed_hash`, and encrypt `spaced`'s local NVMe chunk cache, `redb` values and workspace upper extents with `ChaCha20-Poly1305` keys derived via `blake3::derive_key` and `BLAKE3-XOF` from local operator stores, alongside AWS-managed root EBS encryption on Kleya EC2 boxes.** Eliminates `SHA-256`, `HKDF-SHA256`, `HMAC-SHA256`, `ring` and cloud KMS dependencies while hiding workspace topology and cached plaintext on stopped or unencrypted host volumes.
-- *Post-quantum hybrid signatures and `ML-KEM-768` wire tunnel.* **Define `SpaceId` as `BLAKE3(root_pubkeys)`, require composite `mldsa65-ed25519` signatures via `aws-lc-rs`, and wrap `iroh` streams in an `ML-KEM-768` + TLS-exporter + `k_wire_psk` session.** Treats `iroh` 1.7's `Ed25519` `EndpointId` strictly as an untrusted routing address and prevents harvest-now-decrypt-later or peer-spoofing attacks even if 256-bit elliptic curves fail.
+- *Pluggable headless `kleya-spaced` binary over `kleyad`.* **Run Spaces as an independent headless daemon binary (`kleya-spaced`) controlled through `kleya space ...` and sharing `kleyad`'s `iroh` endpoint over `AF_UNIX` `v1` IPC.** Keeps `aws-sdk-s3`, `redb`, and `space-nfs` out of `kleya` and `kleyad`, prevents `kleya-noded` or `kleyad` restarts from dropping live NFSv3 mounts, and removes duplicate `iroh` networking stacks.
+- *Both `jj` workspaces and `git` worktrees from initial rollout.* **Support both VCS workflows from initial implementation.** Headless `repo/` hosting `.git/` and `.jj/repo/` lets teams mix `jj`-native agents with `git worktree`-bound tools against one backing object store.
+- *Cloud-agnostic at-rest encryption and all-`BLAKE3` key schedule.* **Seal every S3 payload and control record, anonymize S3 object keys with `blake3::keyed_hash`, and encrypt `kleya-spaced`'s local NVMe chunk cache, `redb` values, and workspace upper extents with `ChaCha20-Poly1305` keys derived via `blake3::derive_key` and `BLAKE3-XOF` from local operator stores.** Eliminates `SHA-256`, `HKDF-SHA256`, `HMAC-SHA256`, `ring`, and cloud KMS dependencies while hiding workspace topology and cached plaintext on stopped or unencrypted host volumes.
+- *Post-quantum hybrid signatures and end-to-end `ML-KEM-768` peer tunnel.* **Define `SpaceId` as `BLAKE3(root_pubkeys)`, require composite `mldsa65-ed25519` signatures via `aws-lc-rs`, and wrap `kleyad`-bridged `kleya/space/1` streams in an `ML-KEM-768` + `channel_binding` + `k_wire_psk` session.** Keeps Space keys out of `kleyad` and prevents harvest-now-decrypt-later or peer-spoofing attacks even if 256-bit elliptic curves fail.
 - *Optimistic offline workspace writes with split-brain quarantine.* **Keep leased workspaces writable during transient disconnects by default, and quarantine orphaned trees to `ws/.quarantine/<ws>@epoch-<E>/` if an explicit `--takeover` occurred.** Preserves local developer and agent productivity across network blips without risking silent remote overwrites or lost edits.
-- *In-workspace crates and unified release pipeline.* **Keep `crates/space-*` inside `antstanley/kleya` and ship `kleya` and `kleya-space` together via `cargo-dist`.** Eliminates cross-repository lockfile and session-contract drift while letting `kleya-space attach --kleya-box` resolve matching `blake3.sum`-verified release archives from one repository.
-- *Operator-attested per-workspace commit signing.* **Mint memory-only per-(workspace, epoch) `mldsa65-ed25519` commit-signing subkeys (`CommitSigningCert`), sign native OpenSSH `SSHSIG` commit signatures for `git` and `jj` over `spaced`'s `0600` socket alongside detached post-quantum `CommitAttestation` records, and zeroize keys on lease release or epoch fencing.** Enables cryptographically verified unattended agent commits when the operator's local `ssh-agent` is offline while binding signing authority strictly to an unfenced workspace lease epoch.
+- *Operator-attested per-workspace commit signing.* **Mint memory-only per-(workspace, epoch) `mldsa65-ed25519` commit-signing subkeys (`CommitSigningCert`), sign native OpenSSH `SSHSIG` commit signatures for `git` and `jj` over `caps/spaces/<space>.sock` alongside detached post-quantum `CommitAttestation` records keyed on `payload_blake3`, and zeroize keys on lease release or epoch fencing.** Enables cryptographically verified unattended agent commits when the operator's local `ssh-agent` is offline while binding signing authority strictly to an unfenced workspace lease epoch.
 
 **Open questions**
 
