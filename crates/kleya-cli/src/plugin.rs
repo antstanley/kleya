@@ -42,8 +42,7 @@ pub fn discover_node_providers(bin_dir: &Path) -> Result<Vec<(PluginName, PathBu
         let Ok(plugin) = PluginName::new(slug) else {
             continue;
         };
-        let path = entry.path();
-        if let Ok(verified) = verify_trusted_executable(bin_dir, &path) {
+        if let Ok(verified) = verify_trusted_executable(bin_dir, name_str) {
             found.push((plugin, verified));
         }
     }
@@ -55,17 +54,18 @@ pub fn discover_node_providers(bin_dir: &Path) -> Result<Vec<(PluginName, PathBu
 pub fn resolve_node_provider_binary(cfg: &ParsedConfig, provider: &PluginName) -> Result<PathBuf> {
     let bin_dir = resolve_bin_dir(cfg)?;
     verify_trusted_bin_dir(&bin_dir)?;
-    let path = bin_dir.join(format!("kleya-node-{provider}"));
+    let bin_name = format!("kleya-node-{provider}");
+    let path = bin_dir.join(&bin_name);
     if !path.exists() {
         return Err(Error::ConfigInvalid {
             reason: format!(
-                "compute provider plugin 'kleya-node-{provider}' is not installed in {}; \
+                "compute provider plugin '{bin_name}' is not installed in {}; \
                  run: kleya node provider enable {provider}",
                 bin_dir.display()
             ),
         });
     }
-    verify_trusted_executable(&bin_dir, &path)
+    verify_trusted_executable(&bin_dir, &bin_name)
 }
 
 /// Discover and trust-verify an optional `kleya-auth-<name>` session auth plugin in `bin_dir`.
@@ -75,11 +75,12 @@ pub fn discover_auth_plugin(bin_dir: &Path, name: &str) -> Result<Option<PathBuf
     }
     let slug = PluginName::new(name)?;
     verify_trusted_bin_dir(bin_dir)?;
-    let path = bin_dir.join(format!("kleya-auth-{slug}"));
+    let bin_name = format!("kleya-auth-{slug}");
+    let path = bin_dir.join(&bin_name);
     if !path.exists() {
         return Ok(None);
     }
-    verify_trusted_executable(bin_dir, &path).map(Some)
+    verify_trusted_executable(bin_dir, &bin_name).map(Some)
 }
 
 /// Resolve the active compute provider name from `--provider` / `KLEYA_PROVIDER` or config.
@@ -183,15 +184,18 @@ impl NodeProviderClient {
         stdin.write_all(b"\n").await?;
         stdin.flush().await?;
 
-        let read_fut = read_bounded_line(&mut self.stdout);
-        tokio::pin!(read_fut);
-        let raw_line = tokio::select! {
-            biased;
-            () = cancel.cancelled() => {
-                self.send_cancel_and_teardown().await;
-                return Err(Error::UserAborted);
+        let maybe_line = {
+            let read_fut = read_bounded_line(&mut self.stdout);
+            tokio::pin!(read_fut);
+            tokio::select! {
+                biased;
+                () = cancel.cancelled() => None,
+                res = &mut read_fut => Some(res?),
             }
-            res = &mut read_fut => res?,
+        };
+        let Some(raw_line) = maybe_line else {
+            self.send_cancel_and_teardown().await;
+            return Err(Error::UserAborted);
         };
         let resp: NodeProviderResponse = decode_rpc_line(&raw_line)?;
         resp.validate()?;
@@ -532,7 +536,7 @@ done
         let discovered = discover_node_providers(&bin_dir)?;
         assert_eq!(discovered.len(), 1);
         assert_eq!(discovered[0].0.as_str(), "mock");
-        assert_eq!(discovered[0].1, mock.canonicalize()?);
+        assert_eq!(discovered[0].1.canonicalize()?, mock.canonicalize()?);
 
         let cancel = CancellationToken::new();
         let mut client = NodeProviderClient::spawn(PluginName::new("mock")?, &mock)?;

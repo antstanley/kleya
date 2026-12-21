@@ -32,13 +32,12 @@ use nix::sys::termios::{self, SetArg, Termios};
 use node_core::{
     AdapterResult, NodeFrame, NodeLaunchSpec, NodeRequest, Payload, ProviderNode, ProviderNodeId,
     RemoteArgv, RemoteJob, RemoteMachine, StreamRole, Sum, TerminalAdapter, TerminalSize,
-    NODE_PROVIDER_PROTOCOL,
 };
 use std::{
     fs::{self, File, OpenOptions},
     io::{self, ErrorKind, IsTerminal as _, Read as _, Write as _},
     os::unix::fs::{MetadataExt as _, OpenOptionsExt as _, PermissionsExt as _},
-    path::{Path, PathBuf},
+    path::Path,
     process::Stdio,
     time::Duration,
 };
@@ -106,7 +105,7 @@ pub async fn run_provider(
             let existing = bin_dir.join(&bin_name);
             let path = if existing.exists() {
                 kleya_ipc::verify_trusted_bin_dir(&bin_dir)?;
-                kleya_ipc::verify_trusted_executable(&bin_dir, &existing)?
+                kleya_ipc::verify_trusted_executable(&bin_dir, &bin_name)?
             } else {
                 update::install_named_binary(&bin_name, &bin_dir, cancel).await?
             };
@@ -864,7 +863,7 @@ async fn pump_interactive_session(
                     let _ = write_frame(ctrl, &NodeFrame::Resize { size }).await;
                 }
             }
-            frame = read_frame::<NodeFrame, _>(ctrl) => {
+            frame = read_frame::<_, NodeFrame>(ctrl) => {
                 match frame? {
                     NodeFrame::Finished { status } => break Ok(status),
                     NodeFrame::Invalid { reason } => break Err(Error::ConfigInvalid { reason }),
@@ -1107,7 +1106,7 @@ async fn download_file(
     };
 
     let (mut tmp, mut hasher, mut total) =
-        if let Some((h, s)) = existing_resume.filter(|(_, s)| s.size == offset) {
+        if let Some((h, _)) = existing_resume.filter(|(_, s)| s.size == offset) {
             let f = OpenOptions::new().append(true).open(&part_path)?;
             (None, (f, h), offset)
         } else {
@@ -1380,7 +1379,7 @@ fn infer_node_kind(provider: &PluginName) -> NodeKind {
 fn to_space_lease_mode(mode: LeaseModeArg) -> space_core::model::LeaseMode {
     match mode {
         LeaseModeArg::Strict => space_core::model::LeaseMode::Strict,
-        LeaseModeArg::Advisory => space_core::model::LeaseMode::Advisory,
+        LeaseModeArg::Optimistic => space_core::model::LeaseMode::Optimistic,
     }
 }
 
@@ -1488,6 +1487,6 @@ mod tests {
 
     #[test]
     fn protocol_constant_matches_spec() {
-        assert_eq!(NODE_PROVIDER_PROTOCOL, "node-provider/v1");
+        assert_eq!(node_core::NODE_PROVIDER_PROTOCOL, "node-provider/v1");
     }
 }

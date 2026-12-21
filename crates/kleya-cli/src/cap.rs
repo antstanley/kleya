@@ -203,7 +203,7 @@ pub async fn list_local_capabilities(cfg: &ParsedConfig) -> Result<Vec<Capabilit
         let candidate = bin_dir.join(&bin_name);
         let verified = if bin_dir.exists() && candidate.exists() {
             verify_trusted_bin_dir(&bin_dir)
-                .and_then(|()| verify_trusted_executable(&bin_dir, &candidate))
+                .and_then(|()| verify_trusted_executable(&bin_dir, &bin_name))
                 .ok()
         } else {
             None
@@ -270,7 +270,7 @@ async fn install_local_capability(
     let dest = bin_dir.join(&bin_name);
     if dest.exists() {
         verify_trusted_bin_dir(&bin_dir)?;
-        return verify_trusted_executable(&bin_dir, &dest);
+        return verify_trusted_executable(&bin_dir, &bin_name);
     }
     update::install_named_binary(&bin_name, &bin_dir, cancel).await
 }
@@ -294,8 +294,9 @@ async fn enable_remote_capability(
     // Check if the capability binary is already present locally in bin_dir to push if needed,
     // then issue EnableCapability over kleya/core/1.
     let bin_dir = resolve_bin_dir(cfg)?;
-    let local_bin = bin_dir.join(capability_binary_name(cap));
-    if local_bin.exists() && verify_trusted_executable(&bin_dir, &local_bin).is_ok() {
+    let bin_name = capability_binary_name(cap);
+    let local_bin = bin_dir.join(&bin_name);
+    if local_bin.exists() && verify_trusted_executable(&bin_dir, &bin_name).is_ok() {
         let bytes = fs::read(&local_bin)?;
         let digest = Blake3Digest::from_bytes(blake3::hash(&bytes).as_bytes());
         let restart_mode = if cap.as_str() == "spaces" {

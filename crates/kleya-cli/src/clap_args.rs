@@ -205,7 +205,7 @@ pub enum EnrollmentArg {
 #[derive(Clone, Copy, Debug, ValueEnum)]
 pub enum LeaseModeArg {
     Strict,
-    Advisory,
+    Optimistic,
 }
 
 #[derive(Clone, Copy, Debug, ValueEnum)]

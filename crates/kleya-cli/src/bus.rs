@@ -373,7 +373,7 @@ pub fn find_trusted_kleyad(bin_dir: &Path) -> Result<PathBuf> {
             ),
         });
     }
-    verify_trusted_executable(bin_dir, &candidate)
+    verify_trusted_executable(bin_dir, "kleyad")
 }
 
 fn spawn_detached_kleyad(kleyad: &Path, run_dir: &Path, bin_dir: &Path) -> Result<()> {

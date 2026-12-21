@@ -685,7 +685,7 @@ async fn run_space_creds(
 async fn run_space_exec(name: &str, ws: &str, argv: &[String]) -> Result<i32> {
     let space_name = parse_space_name(name)?;
     let ws_name = parse_ws_name(ws)?;
-    let (program, rest) = argv.split_first().ok_or_else(|| Error::ConfigInvalid {
+    let (program, cmd_args) = argv.split_first().ok_or_else(|| Error::ConfigInvalid {
         reason: "exec requires a command".into(),
     })?;
     let resp = send_local_space_ipc(
@@ -710,7 +710,7 @@ async fn run_space_exec(name: &str, ws: &str, argv: &[String]) -> Result<i32> {
     };
 
     let status = Command::new(program)
-        .args(rest)
+        .args(cmd_args)
         .envs(env)
         .stdin(Stdio::inherit())
         .stdout(Stdio::inherit())
@@ -1148,7 +1148,7 @@ fn find_trusted_spaced(cfg: &ParsedConfig) -> Result<PathBuf> {
             ),
         });
     }
-    verify_trusted_executable(&bin_dir, &candidate)
+    verify_trusted_executable(&bin_dir, "kleya-spaced")
 }
 
 fn spaces_config_dir() -> Result<PathBuf> {
@@ -1317,7 +1317,7 @@ fn parse_ws_name(raw: &str) -> Result<WorkspaceName> {
 fn map_lease_mode(arg: LeaseModeArg) -> LeaseMode {
     match arg {
         LeaseModeArg::Strict => LeaseMode::Strict,
-        LeaseModeArg::Advisory => LeaseMode::Advisory,
+        LeaseModeArg::Optimistic => LeaseMode::Optimistic,
     }
 }
 
@@ -1334,12 +1334,12 @@ fn map_space_err(err: space_core::SpaceError) -> Error {
     match err {
         space_core::SpaceError::LeaseFenced {
             workspace,
-            held_epoch,
+            local_epoch,
             remote_epoch,
         } => Error::LeaseFenced {
             space: String::new(),
             workspace,
-            reason: format!("epoch {held_epoch} superseded by {remote_epoch}"),
+            reason: format!("epoch {local_epoch} superseded by {remote_epoch}"),
         },
         other => Error::ConfigInvalid {
             reason: other.to_string(),
