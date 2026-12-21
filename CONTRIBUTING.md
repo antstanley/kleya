@@ -1,44 +1,40 @@
 # Contributing to kleya
 
-This guide is written for both humans and coding agents. It covers the repo layout, required tooling, coding conventions, the test/CI gate, and the release process. The canonical design specification lives in [`.specs/`](.specs/) — numbered product pages and shared guidelines plus a JSON Schema sidecar, indexed by [`.specs/README.md`](.specs/README.md). Read [`.specs/00-overview.md`](.specs/00-overview.md) before making non-trivial changes. See [design history](.specs/README.md#design-history) for earlier decisions.
+This guide is written for both humans and coding agents. It covers the repo layout, required tooling, coding conventions, the test/CI gate, and the release process. The canonical design specification lives in [`.specs/`](.specs/) — numbered product pages, per-package specs (`core`, `cli`, `nodes`, `spaces`), shared guidelines, and JSON Schema sidecars, indexed by [`.specs/README.md`](.specs/README.md). Read [`.specs/00-overview.md`](.specs/00-overview.md) before making non-trivial changes. See [design history](.specs/README.md#design-history) for earlier decisions.
 
 ## Repo layout
 
-```
+```text
 kleya/
-├── Cargo.toml                      # workspace + dependency catalog
+├── Cargo.toml                      # workspace (15 crates) + dependency catalog + cargo-dist config
 ├── rust-toolchain.toml             # pinned to 1.100.1
 ├── clippy.toml
 ├── deny.toml                       # cargo-deny config (licenses + advisories)
 ├── lefthook.yml                    # pre-push hook: fmt + clippy + nextest
-├── .config/nextest.toml            # runs the local daemon's timed tests a few at a time
+├── .config/nextest.toml            # concurrency groups for timed daemon/loopback tests
 ├── crates/
-│   ├── kleya-core/                 # domain types, ports, commands and override read
-│   │   ├── src/error.rs            # one Error enum per crate (thiserror)
-│   │   ├── src/limits.rs           # named constants — every magic number lives here
-│   │   ├── src/model/              # InstanceId, KeyName, TemplateSpec, ...
-│   │   ├── src/ports/              # trait CloudCompute, KeyStore, Clock, IdGen
-│   │   ├── src/commands/           # one file per subcommand (orchestration only)
-│   │   ├── src/bootstrap/          # pure render + encode for user-data
-│   │   ├── src/test_support/       # InMemoryCompute, InMemoryKeyStore (feature-gated)
-│   │   └── src/util.rs             # wait_or_cancel — shared async helper
-│   ├── kleya-aws/                  # CloudCompute impl backed by aws-sdk-ec2
-│   │   ├── src/ec2.rs
-│   │   ├── src/client.rs
-│   │   └── tests/floci/            # Floci-backed integration test
-│   ├── kleya-cli/                  # the `kleya` binary
-│   │   ├── src/main.rs             # ~30 lines: parse → SIGINT handler → dispatch
-│   │   ├── src/clap_args.rs        # clap derive types only
-│   │   ├── src/config_loader.rs    # multi-format loader
-│   │   ├── src/dispatch.rs         # match Cmd { ... } orchestration
-│   │   ├── src/ssh_probe.rs        # probe_ssh_ready + wait_cloud_init
-│   │   └── src/key_store_fs.rs     # filesystem KeyStore impl
-│   └── kleya-bootstrap-assets/     # embeds setup_devbox.sh.j2 + ghostty.terminfo
-├── .specs/                          # canonical contracts and proposed changes
-├── docs/
-│   ├── README.md                   # guide and plan index
-│   ├── e2e-aws.md                  # manual live checks
-│   └── superpowers/plans/          # implementation plans
+│   ├── kleya-core/                 # provider-neutral config, errors, limits, primitives, sources, bootstrap render
+│   ├── kleya-bootstrap-assets/     # embedded AL2023 bootstrap template, service guard, ghostty.terminfo
+│   ├── kleya-ipc/                  # AF_UNIX capability bus protocol (v1), runtime paths, bin_dir trust checks
+│   ├── kleya-net/                  # sole crate linking iroh 1.7; ML-KEM-768 / ML-DSA-65 enrollment + ALPN router
+│   ├── kleya-daemon/               # `kleyad` binary: headless Core daemon (zero cloud SDKs)
+│   ├── kleya-auth-aws/             # lightweight AWS SSO + STS GetCallerIdentity verifier for `kleya`
+│   ├── kleya-enroll-aws/           # `kleya-enroll-aws` binary: enroll-provider/v1 IMDSv2 + KMS Decrypt helper
+│   ├── node-core/                  # Nodes wire protocol, readiness probes, RemoteMachine/RemoteJob, node-provider/v1
+│   ├── node-daemon/                # `kleya-noded` binary: remote Node machine/job/PTY/copy capability daemon
+│   ├── kleya-node-aws/             # `kleya-node-aws` binary: node-provider/v1 EC2/SSM/IAM/KMS plugin + Floci tests
+│   ├── space-core/                 # Spaces domain model, hybrid PQ crypto, FastCDC, .spack, leases, VCS helpers
+│   ├── space-s3/                   # S3-compatible ObjectStore adapter (AWS S3, R2, Tigris, MinIO)
+│   ├── space-nfs/                  # pure-Rust loopback MOUNTv3/NFSv3 server + encrypted redb cache
+│   ├── space-daemon/               # `kleya-spaced` binary: per-Space capability daemon + worker
+│   └── kleya-cli/                  # `kleya` binary: unified CLI over kleya-ipc + Tier 2 stdio plugins
+├── .specs/                         # canonical contracts, schemas, and merged change specs
+├── docs/                           # user-facing guides, CLI reference, troubleshooting, live AWS checks
+├── skills/
+│   └── using-kleya/                # companion coding-agent skill (SKILL.md + dev evals/)
+├── scripts/                        # skill packaging/installer, glibc release checker, wire benchmark
+├── tools/
+│   └── windows-session/            # signed WSL PowerShell bridge for Windows Credential Manager
 ├── .github/workflows/
 │   ├── ci.yml                      # Rust: fmt, clippy, nextest with llvm-cov, deny, floci
 │   ├── skill-package.yml           # packages the agent skill, tests its installer
@@ -47,11 +43,11 @@ kleya/
 │   ├── release-skill.yml           # packages the agent skill; called by release.yml
 │   └── release-skill-backfill.yml  # manual; adds the skill to an existing release
 ├── ONBOARDING.md                   # agent handoff and setup
-├── README.md                       # end-user docs
+├── README.md                       # project overview and docs navigation
 └── CONTRIBUTING.md                 # this file
 ```
 
-Keep provider SDKs outside core and route cloud effects through ports. LaunchService reads the optional bootstrap override directly. See [architecture](.specs/architecture-principles.md).
+Keep cloud SDKs, `iroh`, and OS mount crates strictly inside their designated crates (`kleya-net`, `kleya-node-aws`, `kleya-enroll-aws`, `kleya-auth-aws`, `space-s3`, `space-nfs`). See [architecture principles](.specs/architecture-principles.md).
 
 ## Required tooling
 
@@ -67,7 +63,7 @@ docker --version               # optional; required only for local Floci tests
 gh --version                   # for pushing tags + interacting with releases
 ```
 
-`jj` is preferred but optional — the repo is a colocated jj-on-git checkout, so plain git works too. Agents should use jj.
+`jj` is preferred but optional — the repo is a colocated jj-on-git checkout, so plain git works too. Agents should use `jj`.
 
 ## Local setup
 
@@ -75,7 +71,7 @@ gh --version                   # for pushing tags + interacting with releases
 git clone https://github.com/antstanley/kleya.git
 cd kleya
 
-# Sanity-check the jj overlay (.jj/ is committed):
+# Sanity-check the jj overlay:
 jj status                       # if not a jj repo: jj git init --colocate
 
 # Install pre-push hook
@@ -103,25 +99,23 @@ cargo deny check
 
 # Run a single test
 cargo nextest run -p kleya-core --lib error::tests::cancelled_display_contains_instance
-
-# Per-crate test runs need the test-support feature for kleya-core:
-cargo nextest run -p kleya-core --features test-support
 ```
 
 ### Floci integration tests (optional)
 
-`crates/kleya-aws/tests/floci/template_lifecycle.rs` and `instance_lifecycle.rs` are marked `#[ignore]` and exercise the AWS adapter against [Floci](https://floci.io/), a local AWS emulator. Requires Docker:
+`crates/kleya-node-aws/tests/floci_node_lifecycle.rs` is marked `#[ignore]` and exercises `kleya-node-aws` against [Floci](https://floci.io/), a local AWS emulator. Requires Docker:
 
 ```bash
 docker run -d --rm --name kleya-floci -p 4566:4566 \
   floci/floci@sha256:8e4febf54c41f18b68d7970e81143fea68ed5f50c54688fae0f23a122587a7b5
 
 KLEYA_TEST_FLOCI=1 KLEYA_TEST_FLOCI_ENDPOINT=http://localhost:4566 \
-AWS_ACCESS_KEY_ID=test AWS_SECRET_ACCESS_KEY=test AWS_REGION=eu-west-1 \
-  cargo nextest run -p kleya-aws --run-ignored all
+AWS_ACCESS_KEY_ID=test AWS_SECRET_ACCESS_KEY=test AWS_SESSION_TOKEN=test \
+AWS_REGION=eu-west-1 \
+  cargo nextest run -p kleya-node-aws --run-ignored all
 ```
 
-> The pinned Floci image validates public keys and user data. Use a valid disposable public key and the production gzip encoder in lifecycle fixtures. The emulator job remains advisory.
+> The Floci emulator job runs in advisory mode (`continue-on-error: true`). See [`docs/e2e-aws.md`](docs/e2e-aws.md) for live AWS verification.
 
 ## Coding conventions (Tiger-style)
 
@@ -130,22 +124,22 @@ Clippy and Lefthook check a subset. Review covers the remaining rules.
 - **70-line function cap** (review rule).
 - **100-column line cap.**
 - **Two assertions per function minimum** for non-trivial functions (one input precondition, one output postcondition).
-- **No `unwrap` / `expect` / `panic!` / `todo!` / `unimplemented!`** in production paths. Workspace clippy config denies them. Use `#[allow(...)]` on test files only.
-- **All bounds are named constants** in `crates/kleya-core/src/limits.rs`. Magic numbers anywhere else are a smell.
-- **One `Error` enum per crate** via `thiserror`. Adapter errors wrap into `kleya_core::Error::Adapter { provider, source }` at the public boundary. `kleya-core` never sees provider SDK error types.
-- **Newtypes at the boundary** (`InstanceId`, `KeyName`, `Region`, etc.) validate at construction. Domain code receives the validated newtype, not `String`.
-- **Idempotent `ensure_default_*` methods** on `CloudCompute`. Adapters treat provider-side "already exists" as success after a follow-up `Describe*` confirms the resource matches.
+- **No `unwrap` / `expect` / `panic!` / `todo!` / `unimplemented!`** in production paths. Workspace clippy config denies them (`unsafe_code = "forbid"`). Use `#[allow(...)]` on test code only.
+- **All bounds are named constants** in `crates/kleya-core/src/limits.rs` (or the owning component's `limits.rs`). Magic numbers anywhere else are a smell.
+- **One `Error` enum per crate** via `thiserror`. Plugin and adapter errors translate cleanly at the boundary (`kleya_core::Error::PluginFailed` or `Error::Adapter`) so `kleya-core` never sees cloud SDK types.
+- **Newtypes at the boundary** (`PluginName`, `CapabilityName`, `Blake3Digest`, `IrohEndpointId`, `ProviderNodeId`, `SpaceName`, `WorkspaceName`, etc.) validate at construction. Domain code receives validated newtypes, not raw `String`.
+- **Idempotent resource management** in compute provider plugins (`kleya-node-aws` reuses `kleya-service` SG and uses `launch_nonce` as EC2 `ClientToken`).
 
-If you need to break a rule (e.g. interior `expect` on a `Lazy<Regex>` that can't fail), gate it with a narrow `#[allow(...)]` and a comment explaining why.
+If you need to break a rule (e.g. an interior `expect` on a compiled regex that cannot fail), gate it with a narrow `#[allow(...)]` and a comment explaining why.
 
 ## Testing conventions
 
 - **Unit tests** live in `#[cfg(test)] mod tests` blocks alongside the code they test.
-- **Integration tests** (in `crates/*/tests/`) exercise public APIs and orchestration with `InMemoryCompute` + `InMemoryKeyStore` fakes from `kleya_core::test_support` (feature-gated).
+- **Component & loopback E2E tests** (in `crates/*/tests/`) exercise real `kleyad`, `kleya-noded`, `kleya-spaced`, and `kleya` over `AF_UNIX`, loopback `iroh`, and loopback `NFSv3`.
 - **Boundary tests** — at any named limit, test `value - 1`, `value`, `value + 1`.
 - **Negative space** — every limit, every regex, every parser gets at least one positive and one negative test.
-- **No mocking the database, no mocking IPC.** Use the in-memory fakes that implement the port traits.
-- **Snapshot tests** (via `insta`) for the rendered user-data script. Update with `cargo insta review` only after a deliberate change to the template or its variables.
+- **No mocking IPC or databases** — use in-memory port fakes (`space-core::fakes`, mock `node-provider/v1` binaries, loopback daemons).
+- **Snapshot tests** (via `insta`) cover AL2023 Node bootstrap rendering in `crates/kleya-node-aws/`. Update with `cargo insta review` only after a deliberate change.
 
 ## Mutation testing
 
@@ -160,7 +154,7 @@ Scope and exclusions live in `.mutants.toml`. The aim is **no surviving mutants*
 
 ## VCS workflow (jj-first; git equivalents in parens)
 
-`main` is the integration bookmark. Push directly to `main` — no PR-required workflow, but PRs work fine if you want one.
+`main` is the integration bookmark. Push directly to `main` — or open a pull request when review is desired.
 
 ```bash
 # Make changes…
@@ -222,20 +216,16 @@ All third-party GitHub Actions are locked in `.github/workflows/actions.lock` vi
 
 Releases are driven by tag pushes. The workflow is in `.github/workflows/release.yml`, generated by `dist generate --mode=ci`.
 
-release.yml does not run on pull requests (`pr-run-mode = "skip"`), so nothing checks the release process before the tag push. These now show only then:
-
-- a `[workspace.metadata.dist]` config that dist rejects, or a version or tag it cannot match to the workspace. `dist plan` in step 2 below is the check for this; run it before tagging.
-- a release.yml that GitHub will not load: a syntax error, or a called workflow that asks for more permission than its calling job grants. CI checks only that `release-skill.yml` asks for no write permission.
-- anything in the build, packaging and publishing jobs, as before.
+`release.yml` does not run on pull requests (`pr-run-mode = "skip"`), so run `dist plan` before tagging to catch `[workspace.metadata.dist]` or version mismatches early.
 
 ### Cutting a release
 
-A version bump touches six files: the four `crates/*/Cargo.toml`, `Cargo.lock` (the four workspace-member entries), and `README.md` (the status line and the three installer URLs). Keep them in lockstep.
+Keep versions in lockstep across `crates/*/Cargo.toml`, `Cargo.lock`, `README.md`, and `docs/getting-started.md`:
 
 ```bash
-# 1. Bump versions across the workspace (OLD -> NEW, e.g. 0.1.0-rc.2 -> 0.1.0-rc.3)
-OLD=0.1.0-rc.2; NEW=0.1.0-rc.3
-sed -i "s/$OLD/$NEW/g" crates/*/Cargo.toml README.md   # macOS: sed -i ''
+# 1. Bump versions across the workspace (OLD -> NEW, e.g. 0.1.0-rc.7 -> 0.1.0-rc.8)
+OLD=0.1.0-rc.7; NEW=0.1.0-rc.8
+sed -i "s/$OLD/$NEW/g" crates/*/Cargo.toml README.md docs/getting-started.md   # macOS: sed -i ''
 cargo update --workspace            # refresh Cargo.lock's workspace entries
 
 # 2. Verify dist is happy
@@ -248,53 +238,38 @@ jj bookmark set main -r @-          # point main at the release commit
 jj git push --bookmark main         # CI runs
 
 # 4. After CI is green, create + push the tag.
-#    jj creates the tag (colocated repo exports it to refs/tags/), but
-#    `jj git push` can't push tags (jj 0.41) — so push it with git.
 jj tag set v$NEW -r main            # or: git tag -a v$NEW main -m "v$NEW"
 git push origin v$NEW               # triggers release.yml
 
 # 5. Wait for the release workflow (~30 min — macOS LTO dominates).
-#    It produces:
-#      - kleya-cli-{x86_64,aarch64}-unknown-linux-gnu.tar.xz
-#      - kleya-cli-aarch64-apple-darwin.tar.xz
-#      - kleya-cli-installer.sh
-#      - source.tar.gz
-#      - sha256.sum, blake3.sum
-#      - using-kleya.skill, install-skill.sh (from release-skill.yml)
-#    Auto-publishes a GitHub Release at /releases/tag/v$NEW
-#    (prerelease flag is auto-set if the version has a -rc/-alpha/-beta suffix).
+#    It publishes archives for {x86_64,aarch64}-unknown-linux-gnu and
+#    aarch64-apple-darwin, kleya-cli-installer.sh, sha256.sum, blake3.sum,
+#    using-kleya.skill, and install-skill.sh.
 ```
 
 ### After `dist generate`
 
-If you ever re-run `dist generate --mode=ci` (e.g. when bumping `cargo-dist-version`), run `gh actions-lock` afterward so `.github/workflows/actions.lock` stays in sync with `release.yml`. The `allow-dirty = ["ci"]` setting in `[workspace.metadata.dist]` lets dist tolerate narrowed action refs in `release.yml`; without it, `dist host` would abort on the tag push. Carry over the two steps dist does not generate: "Publish BLAKE3 digests" in `host` and "Check glibc requirement" in `build-global-artifacts`. The `custom-release-skill` job, with its `contents: read`, is generated from `global-artifacts-jobs` and `github-custom-job-permissions` and needs no carrying over. dist writes its call as `uses: $/.github/workflows/release-skill.yml`, GitHub's same-repository syntax, which `actionlint` 1.7.12 does not yet recognise.
+If you ever re-run `dist generate --mode=ci` (e.g. when bumping `cargo-dist-version`), run `gh actions-lock` afterward so `.github/workflows/actions.lock` stays in sync with `release.yml`. The `allow-dirty = ["ci"]` setting in `[workspace.metadata.dist]` lets dist tolerate narrowed action refs in `release.yml`. Carry over the two steps dist does not generate: "Publish BLAKE3 digests" in `host` and "Check glibc requirement" in `build-global-artifacts`.
 
 ### Agent skill files
 
-`release-skill.yml` packages `skills/using-kleya/` as `using-kleya.skill` and writes `install-skill.sh` with the release tag in place of `__VERSION__`, so the installer takes the skill from its own release. On a tag push release.yml calls it as a `global-artifacts-jobs` custom job, and `host` attaches both files to the release with the dist artifacts and lists them in `blake3.sum`. A failure in it stops the release before `host` creates it. It accepts the tags release.yml's trigger does, with or without a leading `v` or a `package/` prefix, as long as they use only letters, digits and `.`, `_`, `+`, `/`, `-` and do not start with `-`.
+`release-skill.yml` packages `skills/using-kleya/` as `using-kleya.skill` and writes `install-skill.sh` with the release tag in place of `__VERSION__`, so the installer takes the skill from its own release. On a tag push `release.yml` calls it as a `global-artifacts-jobs` custom job, and `host` attaches both files to the release and lists them in `blake3.sum`.
 
-Keep every job in `release-skill.yml` at `contents: read`. release.yml grants its calling job no more, and GitHub checks a called workflow's permissions when it loads the caller, whether or not the job would run. A job there that asks for more stops the release from starting at the tag push. CI's `skill-package` job fails if the file asks for a write permission.
-
-It cannot run on `release: published`: release.yml creates the release with the `GITHUB_TOKEN`, and events caused by that token start no workflow. To add the files to a release published without them, run `release-skill-backfill.yml` by hand with the release's tag. It packages the files from the tagged tree and uploads them to the existing release, without changing its `blake3.sum`. A file the release already has is left as it is and reported as skipped, so a run that failed part-way can be run again. It fails for `v0.1.0-rc.1`, whose tree has no skill:
+Keep every job in `release-skill.yml` at `contents: read`. CI's `skill-package` job fails if the file asks for a write permission. To backfill skill assets onto an existing release:
 
 ```bash
-gh workflow run release-skill-backfill.yml -f tag=v0.1.0-rc.6
+gh workflow run release-skill-backfill.yml -f tag=v0.1.0-rc.7
 ```
 
 ### Linux glibc floor
 
-The shell installer refuses a Linux system whose glibc is older than `min-glibc-version` in `[workspace.metadata.dist]`, 2.34 so that Amazon Linux 2023 installs. dist would otherwise declare the glibc of the runner that built the binary (2.35 on `ubuntu-22.04`), not what the binary needs. The "Check glibc requirement" step runs [`scripts/check-release-glibc.sh`](scripts/check-release-glibc.sh) on the built artifacts and fails the release if a Linux `kleya` needs a newer `GLIBC_x.y` version than the installer declares. Versions referenced only weakly (flagged `WEAK` in `readelf --version-info`) do not count: the loader runs the binary without them. If it fails, find the dependency that raised the requirement, or raise the floor knowing Amazon Linux 2023 would then be refused. To check by hand, `sh scripts/check-release-glibc.sh DIR` with the installer and the Linux archives in `DIR`.
-
-## Things in flux
-
-- **Floci.** The `floci` job runs in advisory mode. Check the individual job result for template and instance lifecycle failures.
+The shell installer enforces `min-glibc-version = "2.34"` in `[workspace.metadata.dist]` so Amazon Linux 2023 installs cleanly. The "Check glibc requirement" step runs [`scripts/check-release-glibc.sh`](scripts/check-release-glibc.sh) on built Linux archives and fails the release if a binary requires a newer non-`WEAK` `GLIBC_x.y` symbol version. To check manually: `sh scripts/check-release-glibc.sh DIR`.
 
 ## Pointers
 
-- **Canonical design spec:** [`.specs/`](.specs/) (indexed by [`.specs/README.md`](.specs/README.md)) — product pages and shared guidelines covering overview, domain model, CLI surface, configuration, provider port, bootstrap, launch+connect, error model, testing, architecture principles, design and development guidelines, and credentials+SSO; plus `canonical-types.schema.json`. Every page closes with `Assumptions / Decisions / Open questions`. This is the source of truth for what is checked into `main`.
-- See [pending changes](.specs/README.md#change-specs), [design history](.specs/README.md#design-history) and [plans](docs/superpowers/plans/).
-- **Agent handoff:** [`ONBOARDING.md`](ONBOARDING.md) — for fresh agent sessions picking up an in-progress plan.
+- **User-facing documentation:** [`docs/README.md`](docs/README.md) — getting started, architecture, configuration, Nodes, Spaces, credentials, CLI reference, and troubleshooting.
+- **Canonical design spec:** [`.specs/`](.specs/) (indexed by [`.specs/README.md`](.specs/README.md)) — global and per-package specifications plus JSON Schemas.
+- **Change specs:** [`.specs/README.md#change-specs`](.specs/README.md#change-specs) and [design history](.specs/README.md#design-history).
+- **Agent handoff:** [`ONBOARDING.md`](ONBOARDING.md) — quick orientation for fresh agent sessions.
 
-Keep all specifications in `.specs/`. Link to the relevant pages from operational notes and plans. Canonical pages describe the branch and distinguish adopted guidelines from enforcement. Use the dated owner header and closing assumptions, decisions and open questions. Index proposals separately under `.specs/changes/`.
-
-If you're writing an implementation plan, follow [`docs/superpowers/plans/2026-05-19-credentials-login.md`](docs/superpowers/plans/2026-05-19-credentials-login.md) or [`docs/superpowers/plans/2026-05-19-spec-gaps.md`](docs/superpowers/plans/2026-05-19-spec-gaps.md) — bite-sized phases, explicit verification commands, conventional-commit subject per phase, and a documented `jj describe / jj bookmark move main / jj new / jj git push -b main` sequence at the end of each phase.
+Keep all formal specifications under `.specs/`. Link back to the relevant spec pages from user guides and operational notes.

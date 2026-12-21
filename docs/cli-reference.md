@@ -1,0 +1,546 @@
+# CLI Reference
+
+Complete reference for the `kleya` unified CLI and every companion daemon/helper binary (`kleyad`, `kleya-noded`, `kleya-spaced`, `kleya-node-aws`, `kleya-enroll-aws`), grounded directly in `crates/kleya-cli/src/clap_args.rs` and `exit_code.rs`.
+
+## Global flags (`kleya`)
+
+Global flags apply to every `kleya` subcommand and override environment variables and config files.
+
+| Flag | Environment variable | Default | Description |
+|---|---|---|---|
+| `--config <PATH>` | `KLEYA_CONFIG` | Search order (`~/.config/kleya/config.{toml,yaml,yml,json,jsonc}`) | Load an explicit config file instead of searching |
+| `--profile <PROFILE>` | `KLEYA_PROFILE` | Unset | Pass-through provider profile forwarded to the active compute plugin |
+| `--region <REGION>` | `KLEYA_REGION` | Unset | Pass-through provider region forwarded to the active compute plugin |
+| `--provider <PROVIDER>` | `KLEYA_PROVIDER` | `default_provider` in config | Select the compute provider plugin (`kleya-node-<provider>`) |
+| `-v`, `--verbose` | — | Off (`info`) | Repeatable: `-v` enables `debug`, `-vv` enables `trace` on stderr (`RUST_LOG` overrides) |
+| `--log-format <FORMAT>` | `KLEYA_LOG_FORMAT` | `text` | Diagnostic formatter on stderr: `text` or `json` |
+| `--expected-account <ID>` *(hidden)* | `KLEYA_EXPECTED_ACCOUNT` | Unset | Internal guard pinning the verified provider scope across child harness spawns |
+| `-h`, `--help` | — | — | Print help (works before configuration or provider setup) |
+| `-V`, `--version` | — | — | Print version |
+
+### Stream & `--json` output contract
+
+- **Stdout:** Result payloads only (tables, lines, child stdout, or versioned JSON envelopes).
+- **Stderr:** Diagnostics (`tracing`), confirmation prompts (`[y/N]`), session consent prompts, and progress hints.
+- **`--json` envelopes:** Every `--json` subcommand prints a single versioned JSON document on stdout (`"version": "1"`):
+  - List commands (`list --json`, `cap list --json`, `node provider list --json`, `space ws list --json`, `space artifact list --json`) emit `{"version": "1", "items": [...]}` (including when empty).
+  - Single-object commands (`space status --json`, `space verify-commit --json`, `update --check --json`) emit `{"version": "1", "data": {...}}`.
+
+---
+
+## `kleya daemon`
+
+Inspect, stop, or print the host fingerprint of local `kleyad`. Requires no compute provider plugin.
+
+### `kleya daemon status`
+
+Prints `running endpoint=<64-HEX> revision=<REV> capabilities=<N>` if local `kleyad` is reachable, or `stopped`.
+
+### `kleya daemon stop`
+
+Sends `SIGTERM` to local `kleyad` and waits up to 5 seconds for shutdown.
+
+### `kleya daemon fingerprint`
+
+Prints the host's 64-hex composite BLAKE3 fingerprint (`kleya 2026-12-21 host fingerprint v3`) over its durable `Ed25519` + `ML-DSA-65` keys.
+
+---
+
+## `kleya cap`
+
+Manage Tier 1 capability daemons (`nodes` → `kleya-noded`, `spaces` → `kleya-spaced`, or `<cap>` → `kleya-<cap>d`) locally or on a paired remote Node.
+
+### `kleya cap list`
+
+```text
+kleya cap list [--node <HANDLE>] [--json]
+```
+
+| Flag | Default | Description |
+|---|---|---|
+| `--node <HANDLE>` | Local host | Query a paired remote Node over `kleya/core/1` |
+| `--json` | Off | Emit `JsonList<CapabilityStatus>` (`capability`, `installed`, `enabled`, `running`, `binary_path`, `revision`, `alpn`, `control_socket`) |
+
+### `kleya cap enable`
+
+```text
+kleya cap enable <CAPABILITY> [--node <HANDLE>]
+```
+
+Locally: verifies an existing binary in `bin_dir` or downloads and BLAKE3-verifies it from the matching release. With `--node`: pushes a matching local OS binary (if present in `bin_dir`) and enables the capability unit on the remote Node (`RestartUnit` for `nodes`, `StageOnly` for `spaces`).
+
+### `kleya cap disable`
+
+```text
+kleya cap disable <CAPABILITY> [--node <HANDLE>] [--force]
+```
+
+Stops and disables a capability without deleting user data.
+
+| Flag | Default | Description |
+|---|---|---|
+| `--node <HANDLE>` | Local host | Disable on a paired remote Node |
+| `--force` | Off | Force stop locally even if active Space leases cannot flush |
+
+### `kleya cap update`
+
+```text
+kleya cap update [<CAPABILITY>] [--node <HANDLE>]
+```
+
+Updates one capability (or all capabilities in `capabilities.enabled` when `<CAPABILITY>` is omitted) locally or on `--node <HANDLE>`.
+
+---
+
+## Top-level Node lifecycle commands
+
+### `kleya launch`
+
+Launch a cloud Node via the active `kleya-node-<provider>` compute plugin (`node-provider/v1`), enroll over `kleya/core/1`, and optionally attach a Space, configure machine settings, run a job, and connect.
+
+```text
+kleya launch [--name <NAME>] [--instance-type <TYPE>] [--market spot|on-demand]
+             [--connect] [--wait-bootstrap] [--no-wait-bootstrap] [--dry-run]
+             [--enrollment secret|fingerprint] [--machine <FILE>] [--remote-job <FILE>]
+             [--space <SPACE> [--ws <WS>] [--lease-mode strict|optimistic]]
+```
+
+| Flag | Default | Description |
+|---|---|---|
+| `--name <NAME>` | Auto-generated (`kleya-<8-hex>`) | Node name (`^[a-z0-9][a-z0-9-]{0,62}$`) |
+| `--instance-type <TYPE>` | Provider default (`m8g.xlarge` on AWS) | Override compute instance type |
+| `--market <MARKET>` | Provider default (`spot` on AWS) | `spot` or `on-demand` |
+| `--connect` | Off | Open an interactive PTY login shell after bootstrap (requires a local TTY) |
+| `--wait-bootstrap` | Off | Wait for authenticated `kleya-noded` readiness even without `--connect` |
+| `--no-wait-bootstrap` | Off | Return immediately after compute state reaches `running` (cannot be combined with `--wait-bootstrap`, `--connect`, `--space`, `--machine`, or `--remote-job`) |
+| `--dry-run` | Off | Print one launch plan summary line on stdout without provisioning |
+| `--enrollment <MODE>` | `secret` | `secret` (workload KMS/secret delivery) or `fingerprint` (out-of-band BLAKE3 fingerprint verification) |
+| `--machine <FILE>` | Unset | Apply a `RemoteMachine` JSON document (<= 1 MiB) after readiness |
+| `--remote-job <FILE>` | Unset | Run a `RemoteJob` JSON document (<= 64 KiB; optional script <= 1 MiB) after `--machine` |
+| `--space <SPACE>` | Unset | Attach a configured Space to the launched Node in a single pass (also enables `"spaces"` on first boot) |
+| `--ws <WS>` | `main` (requires `--space`) | Workspace to attach inside `--space` |
+| `--lease-mode <MODE>` | `strict` (requires `--space`) | Offline lease mode for the attached Space workspace: `strict` or `optimistic` |
+
+### `kleya list`
+
+```text
+kleya list [--json]
+```
+
+Lists Kleya-managed Nodes from the active compute provider plugin. With `--json`, emits `JsonList<ProviderNode>` (`provider`, `scope`, `node_id`, `name`, `state`, `managed`, `summary`).
+
+### `kleya connect`
+
+```text
+kleya connect <HANDLE>
+```
+
+Opens an interactive `kleya/node/1` PTY login shell on a paired Node over `kleyad` (requires a local TTY). Returns the remote shell's exit code. Resolves local paired bindings first (no compute plugin required for bare-metal/macOS Nodes).
+
+### `kleya terminate`
+
+```text
+kleya terminate <HANDLE> [--yes]
+```
+
+Confirms interactively on stderr unless `--yes` is passed (declining exits `10`). Performs best-effort unmount/release of any reachable Spaces on the Node, invokes `Terminate` on the active compute provider plugin, and removes the local `HostBinding`.
+
+---
+
+## `kleya node`
+
+Control paired Nodes over `kleyad` (`kleya/core/1` and `kleya/node/1`) and manage compute provider plugins.
+
+### `kleya node provider`
+
+Manage out-of-process `kleya-node-<provider>` compute provider plugins in `capabilities.bin_dir`.
+
+```text
+kleya node provider list [--json]
+kleya node provider enable <PROVIDER>
+kleya node provider disable <PROVIDER>
+kleya node provider update [<PROVIDER>]
+```
+
+- `list --json` emits `JsonList<ProviderPluginStatus>` (`provider`, `binary_path`, `protocol`, `version`, `enrollment_modes`).
+- `enable` downloads and verifies `kleya-node-<provider>` if absent, or verifies permissions if present, then calls `describe-provider`.
+- `disable` prints removal instructions without modifying cloud resources.
+- `update` updates one provider or every discovered `kleya-node-*` plugin in `bin_dir` if `<PROVIDER>` is omitted.
+
+### `kleya node configure`
+
+```text
+kleya node configure <HANDLE> <FILE>
+```
+
+Atomically replaces the Node's persistent `RemoteMachine` JSON configuration (`<= 1 MiB`).
+
+### `kleya node apply`
+
+```text
+kleya node apply <HANDLE> <FILE>
+```
+
+Snapshots and executes a local `RemoteJob` JSON file (`<= 64 KiB`) and its optional sibling Bash script (`<= 1 MiB`), streaming each step's stdout and stderr separately. Returns the job's exit status.
+
+### `kleya node exec`
+
+```text
+kleya node exec <HANDLE> -- <ARGV>...
+```
+
+Runs a single program (`1..=256` literal arguments) on the Node with separate stdin, stdout, and stderr (zstd-compressed unless `KLEYA_NO_COMPRESSION=1`). Returns the child's exit code.
+
+### `kleya node harness`
+
+```text
+kleya node harness <HANDLE> [--pty] [--space <SPACE> [--ws <WS>]] -- <ARGV>...
+```
+
+Supervises a coding harness on a Node until it exits or disconnects. Returns the child's exit code.
+
+| Flag | Default | Description |
+|---|---|---|
+| `--pty` | Off (pipe mode, zstd) | Allocate a remote PTY with merged output, raw local terminal, and SIGWINCH resize (requires local TTY) |
+| `--space <SPACE>` | Unset | Attach `<SPACE>` (`strict` mode, 24h TTL) before starting the harness |
+| `--ws <WS>` | Unset (requires `--space`) | Workspace to attach inside `--space` |
+
+### `kleya node terminal`
+
+```text
+kleya node terminal <HANDLE> [--local-adapter <FILE>] -- <ARGV>...
+```
+
+Launches a remote terminal session using the `TerminalAdapter` configured in `RemoteMachine`, or launches a local desktop terminal via `--local-adapter <FILE>` (`<= 64 KiB`), printing the created session reference on stdout.
+
+### `kleya node enroll`
+
+```text
+kleya node enroll <HANDLE> --fingerprint <HEX> [--endpoint <HEX>] [--node-kind <KIND>]
+```
+
+Pairs a cloud Node launched with `--enrollment fingerprint` (or switches a pending launch to manual mode), or enrolls a bare-metal, macOS, or container Node directly.
+
+| Flag | Default | Description |
+|---|---|---|
+| `--fingerprint <HEX>` | Required | Full 64-hex composite BLAKE3 host fingerprint obtained out-of-band |
+| `--endpoint <HEX>` | Unset (required when no pending launch exists) | Explicit 64-hex `iroh::EndpointId` of the target Node |
+| `--node-kind <KIND>` | `bare-metal` | Node OS/environment class for manual enrollments: `aws-ec2`, `bare-metal`, `macos`, `container` |
+
+### `kleya node revoke`
+
+```text
+kleya node revoke <HANDLE>
+```
+
+Sends `CoreFrame::Revoke` to a live paired Node, revoking this controller's access and marking the local `HostBinding` as `Revoked`.
+
+### `kleya node copy`
+
+```text
+kleya node copy <HANDLE> <SOURCE> <DEST> [--force] [--resume]
+```
+
+Copies one regular file between your workstation and a Node, verified end-to-end with `BLAKE3` (prints `copied <N> bytes blake3=<HEX>`). Prefix the remote path with `:` (exactly one of `SOURCE` or `DEST` must have `:`). Compressed with zstd unless `KLEYA_NO_COMPRESSION=1`.
+
+| Flag | Default | Description |
+|---|---|---|
+| `--force` | Off | Overwrite an existing destination file (without `--force`, exits `2`) |
+| `--resume` | Off | Downloads only: resume an interrupted transfer using `DEST.kleya-part` with remote prefix BLAKE3 verification |
+
+### `kleya node update`
+
+```text
+kleya node update <HANDLE> [--binary <FILE>]
+```
+
+Pushes a verified `kleya-noded` binary (from `bin_dir/kleya-noded` or `--binary <FILE>`) over `kleya/core/1` (`InstallCapability` with `RestartMode::RestartUnit`) after checking the target OS executable format (`ELF` vs `Mach-O`).
+
+---
+
+## `kleya space`
+
+Manage encrypted Spaces, workspaces, scratch, artifacts, credentials, commit signing, and local `kleya-spaced` daemons. Local Space commands require zero compute provider plugins.
+
+### `kleya space init`
+
+```text
+kleya space init <NAME> --bucket <BUCKET> [--prefix <PREFIX>] [--endpoint-url <URL>]
+                 [--region <REGION>] [--key-store <STORE>] [--key-selector <SELECTOR>]
+                 [--vcs <MODE>] [--cache-max-gib <GIB>] [--no-commit-signing]
+                 [--author-name <NAME> --author-email <EMAIL>]
+```
+
+| Flag | Default | Description |
+|---|---|---|
+| `--bucket <BUCKET>` | Required | S3-compatible bucket name |
+| `--prefix <PREFIX>` | `""` | Optional key prefix within the bucket |
+| `--endpoint-url <URL>` | Unset | Custom S3-compatible endpoint URL (R2, Tigris, MinIO) |
+| `--region <REGION>` | Unset | S3 region name |
+| `--key-store <STORE>` | `file` | Root `KeyEnvelope` backend: `file` or `macos-keychain` (`space init` writes directly); `op` (requires manual `KeyEnvelope` import after `--key-store file`); `windows-credential-manager` (reserved) |
+| `--key-selector <SELECTOR>` | Unset | Required when `--key-store op` is selected (`op read <selector>`) |
+| `--vcs <MODE>` | `both` | Enabled VCS mode: `git`, `jj`, or `both` |
+| `--cache-max-gib <GIB>` | `20` | Local NVMe chunk cache LRU budget in GiB (`1..=16384`) |
+| `--no-commit-signing` | Off (signing enabled) | Disable unattended per-`(workspace, epoch)` commit signing |
+| `--author-name <NAME>` | Unset | Default commit author name (must be paired with `--author-email`) |
+| `--author-email <EMAIL>` | Unset | Default commit author email (must be paired with `--author-name`) |
+
+### `kleya space mount`
+
+```text
+kleya space mount <NAME> [--mountpoint <DIR>] [--ws <WS>] [--lease-mode strict|optimistic]
+```
+
+Auto-starts `kleya-spaced`, mints a 24-hour `SpaceGrant` + `ML-KEM-768` subkey wrap, and mounts the Space over loopback NFSv3.
+
+| Flag | Default | Description |
+|---|---|---|
+| `--mountpoint <DIR>` | `~/space/<NAME>` | Local mountpoint directory |
+| `--ws <WS>` | Unset | Optional workspace to attach immediately on mount |
+| `--lease-mode <MODE>` | `strict` | Offline lease mode when attaching `--ws`: `strict` or `optimistic` |
+
+### `kleya space unmount`
+
+```text
+kleya space unmount <NAME> [--force] [--offline]
+```
+
+| Flag | Default | Description |
+|---|---|---|
+| `--force` | Off | Force unmount even if flush fails |
+| `--offline` | Off | Skip S3 lease release while offline |
+
+### `kleya space status`
+
+```text
+kleya space status <NAME> [--json]
+```
+
+Shows Space name, `space_id`, mount state, mountpoint, online peer count, and leased workspaces. `--json` emits `JsonData` (`space_name`, `space_id`, `mounted`, `mountpoint`, `leased_workspaces`, `online_peers`).
+
+### `kleya space ws`
+
+```text
+kleya space ws attach <NAME> <WS> [--lease-mode strict|optimistic] [--takeover]
+kleya space ws release <NAME> <WS>
+kleya space ws list <NAME> [--json]
+```
+
+- `attach`: creates or leases `<WS>` (`--lease-mode` defaults to `strict`; pass `--takeover` to bump epoch and fence a dead/stale holder).
+- `release`: flushes dirty snapshots and releases the S3 lease.
+- `list --json`: emits `JsonList` of `{"workspace": "<ws>"}`.
+
+### `kleya space attach`
+
+```text
+kleya space attach <NAME> --node <NODE> [--ws <WS>] [--mountpoint <PATH>]
+                   [--lease-mode strict|optimistic] [--grant-ttl-hours <HOURS>]
+```
+
+Mints a bounded `SpaceGrant` + `ML-KEM-768` encapsulated subkey bundle and delivers it to a paired remote Node over `kleyad`.
+
+| Flag | Default | Description |
+|---|---|---|
+| `--node <NODE>` | Required | Paired Node name or host ID |
+| `--ws <WS>` | Unset | Workspace to attach on the Node |
+| `--mountpoint <PATH>` | Unset (headless VFS/mesh attach) | Target directory on the remote Node to mount via loopback NFSv3 (e.g. `/home/ec2-user/space/<NAME>`) |
+| `--lease-mode <MODE>` | `strict` | `strict` or `optimistic` |
+| `--grant-ttl-hours <HOURS>` | `24` (clamped `1..=720`) | Grant validity window in hours |
+
+### `kleya space scratch`
+
+```text
+kleya space scratch path <NAME>
+kleya space scratch clean <NAME>
+```
+
+Prints or empties `<mountpoint>/scratch` for a mounted Space.
+
+### `kleya space artifact`
+
+```text
+kleya space artifact publish <NAME> <FILE> [--key <KEY>]
+kleya space artifact list <NAME> [--json]
+kleya space artifact get <NAME> <KEY> <DEST>
+```
+
+Publishes (`--key` defaults to `<FILE>`'s basename), lists (`--json` emits `JsonList` of `{"key": "..."}`), or fetches content-addressed artifacts in `<mountpoint>/artifacts/`.
+
+### `kleya space creds`
+
+```text
+kleya space creds sync <NAME> --preset <PRESET>... [--persist-s3] [--node <NODE>]
+kleya space creds revoke <NAME> [--node <NODE>]
+```
+
+- `sync`: interactively authorizes one or more repeatable `--preset` values (`aws`, `github`, `agent`, `gcp`, `azure`, `cloudflare`, `git`), seals a root-signed `SealedCredentials` packet, and installs it in `kleya-spaced` memory locally or on `--node <NODE>`. Pass `--persist-s3` to also persist `grants/current.sealed` to S3.
+- `revoke`: immediately zeroizes cached credentials locally or on `--node <NODE>`.
+
+### `kleya space verify-commit`
+
+```text
+kleya space verify-commit <NAME> <REV> [--json]
+```
+
+Verifies a Git or Jujutsu commit's hybrid PQ attestation and OpenSSH `SSHSIG` chain (works mounted or unmounted via `kleya-spaced worker`). Exits `0` if verified, `1` if not verified. `--json` emits `JsonData` (`verified`, `cert_id`, `author`).
+
+### `kleya space sign-commit`
+
+```text
+kleya space sign-commit -Y <OP> [-f <FILE>] [-n <NAMESPACE>] [-s <SIGFILE>]
+                        [-I <PRINCIPAL>] [--space <SPACE>] [--ws <WS>] [FILES]...
+```
+
+OpenSSH `ssh-keygen -Y` compatible commit signing shim. Inside `kleya space exec`, `kleya-spaced` sets `KLEYA_SPACE`, `KLEYA_SPACE_WS`, and `gpg.ssh.program` (default `kleya-space-sign-commit`, configurable via `kleya-spaced serve --sign-program`); `kleya space sign-commit` reads `--space` / `KLEYA_SPACE` and `--ws` / `KLEYA_WORKSPACE`.
+
+| Flag | Env | Default | Description |
+|---|---|---|---|
+| `-Y <OP>` | — | Required | `sign`, `verify`, `check-novalidate`, or `find-principals` |
+| `-f <FILE>` | — | Unset | Key marker or `allowed_signers` file path |
+| `-n <NAMESPACE>` | — | `git` | OpenSSH signature namespace |
+| `-s <SIGFILE>` | — | Unset | Signature file path (for verification operations) |
+| `-I <PRINCIPAL>` | — | Unset | Signer principal identity (for `verify`) |
+| `--space <SPACE>` | `KLEYA_SPACE` | Unset | Target Space handle (required for `-Y sign`) |
+| `--ws <WS>` | `KLEYA_WORKSPACE` | Unset | Target workspace handle (required for `-Y sign`) |
+| `[FILES]...` | — | stdin | Payload file(s) (`-Y sign` writes `<file>.sig`, or prints PEM to stdout when reading stdin; max 1 MiB) |
+
+### `kleya space exec`
+
+```text
+kleya space exec <NAME> --ws <WS> -- <ARGV>...
+```
+
+Fetches the leased workspace's scoped credential and commit-signing environment from local `kleya-spaced` and executes `<ARGV>...`, returning the child's exit code.
+
+### `kleya space gc`
+
+```text
+kleya space gc <NAME> [--dry-run]
+```
+
+Scans S3 via `kleya-spaced worker` to report (`--dry-run`) or delete unreachable snapshots and `.spack` packlets.
+
+### `kleya space daemon`
+
+```text
+kleya space daemon status <NAME>
+kleya space daemon stop <NAME> [--force]
+```
+
+Inspects or stops the per-Space local `kleya-spaced` process.
+
+---
+
+## `kleya config`, `kleya completions`, and `kleya update`
+
+### `kleya config`
+
+```text
+kleya config show    # prints loaded config + defaults as canonical TOML (before CLI overrides)
+kleya config path    # prints loaded config file path or "<defaults; no file loaded>"
+```
+
+### `kleya completions`
+
+```text
+kleya completions <SHELL>   # bash | zsh | fish | elvish | powershell
+```
+
+Prints a shell completion script to stdout.
+
+### `kleya update` (alias: `kleya upgrade`)
+
+```text
+kleya update [--check] [-y|--yes] [--pre] [--version <VERSION>] [--json]
+```
+
+Builds and executes a multi-binary `UpdatePlan` for `kleya` and any locally installed first-party companion binaries in the same directory (`kleyad`, `kleya-noded`, `kleya-spaced`, `kleya-node-*`, `kleya-enroll-*`, `kleya-auth-*` published in the release's `blake3.sum`; third-party plugins are left untouched), verified against `blake3.sum` over TLS 1.3 (`X25519MLKEM768` preferred).
+
+| Flag | Default | Description |
+|---|---|---|
+| `--check` | Off (conflicts with `--yes`) | Report available version / `UpdatePlan` without downloading or replacing files |
+| `-y`, `--yes` | Off | Skip interactive confirmation (required when stdin is not a terminal) |
+| `--pre` | Off (conflicts with `--version`) | Consider prereleases even from a stable build (prerelease builds automatically consider prereleases) |
+| `--version <VERSION>` | Latest | Install a specific release version (e.g. `0.1.0` or `v0.1.0-rc.7`), including downgrades |
+| `--json` | Off | With `--check`, emit `JsonData<UpdatePlan>` (`current_version`, `target_version`, `entries[]` with `binary`, `target`, `archive`, `blake3`, `action`: `replace` \| `stage-only` \| `unchanged`) |
+
+---
+
+## Exit codes
+
+Single mapping in `crates/kleya-cli/src/exit_code.rs`:
+
+| Code | `kleya_core::Error` variant(s) | Meaning |
+|---|---|---|
+| `0` | — | Success |
+| `1` | `UserDataTooLarge` | Bootstrap user-data exceeds AWS 16 KiB gzipped cap (also returned by `space verify-commit` when unverified) |
+| `2` | `ConfigInvalid`, `UserDataNotUtf8`, `BootstrapRender` (or clap parse error) | Invalid config, flags, document, destination exists without `--force`, missing/disabled capability or provider, or non-TTY `update` without `--yes` |
+| `3` | `InstanceNotFound`, `NoDefaultVpc`, `NoSubnetInDefaultVpc` | Target Node, binding, default VPC, or subnet not found |
+| `4` | `AmbiguousHandle`, `AmbiguousNodeHandle` | Multiple Nodes matched the handle |
+| `6` | `LaunchWaitTimeout`, `NodeWaitTimeout` | Node did not reach `running` within wait timeout (600s default) |
+| `8` | `CloudInitFailed` | Node enrollment or readiness probe failed or exceeded 15-minute budget |
+| `9` | `UnmanagedInstance`, `UnmanagedNode` | Target Node lacks Kleya management ownership |
+| `10` | `UserAborted` | Confirmation or interactive session consent declined (or in-flight RPC aborted) |
+| `70` | `Adapter`, `PluginFailed` | Compute provider plugin or auth adapter error |
+| `74` | `Io` | Local I/O, IPC failure, unreachable `kleyad.sock`, revision mismatch, copy/update verification failure |
+| `75` | `LeaseFenced` | Active Space workspace lease fenced by higher epoch (`HTTP 412`) or exceeded 120s strict offline grace |
+| `130` | `Cancelled`, `NodeWaitCancelled` | Cancelled via `SIGINT` / Ctrl-C |
+
+Foreground `kleya connect`, `kleya node exec`, `kleya node harness`, `kleya node apply`, and `kleya space exec` pass through the child process's exit code directly.
+
+---
+
+## Companion daemon and helper binaries
+
+### `kleyad` (Core networking & capability bus daemon)
+
+```text
+kleyad [-v|--verbose] [--json-logs] serve [--state-dir <DIR>] [--run-dir <DIR>]
+       [--bin-dir <DIR>] [--system-node] [--loopback-only]
+kleyad [-v|--verbose] [--json-logs] fingerprint [--state-dir <DIR>] [--system-node]
+kleyad revision
+```
+
+- `serve`: Runs the headless Core daemon owning the host `iroh` endpoint and `kleyad.sock` / `kleyad-streams.sock`. Defaults: workstation (`~/.config/kleya/daemon`, 15m idle exit), `--system-node` (`/var/lib/kleya`, `/run/kleya`, `/opt/kleya/bin`, no idle exit). `--loopback-only` binds loopback-only `iroh` for offline testing.
+- `fingerprint`: Prints the durable 64-hex composite BLAKE3 host fingerprint without creating missing keys.
+- `revision`: Prints the build revision string.
+
+### `kleya-noded` (Nodes execution capability daemon)
+
+```text
+kleya-noded serve [--config <FILE>] [--state-dir <DIR>] [--run-dir <DIR>]
+                  [--kleyad-socket <PATH>] [--home-dir <DIR>]
+                  [--readiness cloud-init|immediate] [--system-node]
+kleya-noded revision
+```
+
+- Connects to `kleyad` and serves `kleya/node/1` sessions. Default `state_dir`: `/var/lib/kleya/nodes`; default `readiness`: `immediate` (overridden to `cloud-init` by `/etc/kleya/noded.json` on AWS EC2 Nodes); default `home_dir`: `$HOME` (fallback `/home/ec2-user`).
+
+### `kleya-spaced` (Spaces NFSv3 & S3 capability daemon)
+
+```text
+kleya-spaced serve --space <NAME> [--run-dir <DIR>] [--state-dir <DIR>]
+                   [--system-node] [--sign-program <PROG>]
+kleya-spaced worker
+kleya-spaced revision
+```
+
+- `serve`: Serves one Space over loopback `NFSv3`, `kleyad` capability routing (`kleya/space/1`), and local `<run_dir>/caps/spaces/<space>.sock`. Default `state_dir`: `/var/lib/kleya/spaces` (`--system-node`), `$XDG_STATE_HOME/kleya/spaces`, or `$HOME/.config/kleya/spaces`. `--sign-program` overrides the Git `gpg.ssh.program` invoked inside `kleya space exec`.
+- `worker`: Executes one unmounted S3 operation (`init`, `gc`, or `verify-commit`) over stdin/stdout JSON.
+- `revision`: Prints the daemon build revision.
+
+### `kleya-node-aws` (AWS EC2 compute provider plugin)
+
+```text
+kleya-node-aws
+```
+
+Line-delimited UTF-8 JSON-RPC (`node-provider/v1`) server over stdin/stdout invoked by `kleya`; writes JSON tracing logs to stderr (`RUST_LOG`, default `warn`).
+
+### `kleya-enroll-aws` (AWS workload enrollment helper)
+
+```text
+kleya-enroll-aws
+```
+
+One-shot `enroll-provider/v1` helper invoked by remote `kleyad` on AWS EC2 `--enrollment secret` Nodes. Reads a single JSON `EnrollOpenRequest` line on stdin (`<= 64 KiB`), verifies local `IMDSv2` identity, calls AWS KMS `Decrypt`, and writes one `EnrollOpenResponse` (`secret` or `error`) JSON line to stdout.

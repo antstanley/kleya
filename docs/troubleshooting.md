@@ -1,0 +1,148 @@
+# Troubleshooting
+
+Practical diagnosis and recovery steps for the most common `kleya`, `kleyad`, `kleya-noded`, `kleya-spaced`, and `kleya-node-aws` issues.
+
+Run any command with `-v` (debug) or `-vv` (trace) — or set `RUST_LOG=debug` — to inspect structured diagnostics on stderr without polluting stdout.
+
+## Daemon and Unix socket paths (`SUN_LEN` fallback)
+
+### `local kleyad did not become ready` or unreachable `kleyad.sock` (exit `74`)
+
+1. Check daemon status and binary location:
+   ```bash
+   kleya daemon status
+   kleya config show
+   ```
+2. Verify `kleyad` exists in `capabilities.bin_dir` (defaults to the canonical parent directory of `kleya`, fallback `~/.local/bin`) and satisfies trusted binary permissions (see below).
+3. Test starting `kleyad` in the foreground to see stderr logs directly:
+   ```bash
+   kleyad -v serve
+   ```
+4. If an older daemon is stuck after a rebuild or manual swap, stop it cleanly:
+   ```bash
+   kleya daemon stop
+   ```
+
+### Long `$HOME` paths and automatic `SUN_LEN` fallback
+
+Unix domain socket paths are capped at **103 bytes on macOS** and **107 bytes on Linux**. If `$HOME/.config/kleya/run/kleyad-streams.sock` (or `$XDG_RUNTIME_DIR/kleya/...`) would exceed that limit, Kleya automatically falls back to `/tmp/kleya-<uid>/` (mode `0700`, owned by your UID, non-symlink).
+
+- If `/tmp/kleya-<uid>` already exists with the wrong owner, wrong permissions (e.g. `0755`), or is a symlink, Kleya refuses to use it with exit `74`. Fix permissions with `chmod 0700 /tmp/kleya-$(id -u)` (or remove the stale symlink).
+- To pin a short runtime directory explicitly across `kleya`, `kleyad`, `kleya-noded`, and `kleya-spaced`, export `KLEYA_RUNTIME_DIR=/tmp/kleya-run` (mode `0700`).
+- Note that `$XDG_RUNTIME_DIR` is ignored unless it is an existing, non-symlink, mode `0700` directory owned by your effective UID.
+
+### Revision mismatch between `kleya` and `kleya-noded` (exit `74`)
+
+`kleya` verifies that the paired `kleya-noded` matches its build revision before running Node operations. After updating or rebuilding `kleya`, push the matching `kleya-noded` binary:
+
+```bash
+kleya node update <HANDLE>
+# Or with a locally built Linux binary:
+kleya node update <HANDLE> --binary ./target/aarch64-unknown-linux-gnu/release/kleya-noded
+```
+
+For temporary development testing against an older Node, you may pass `KLEYA_ALLOW_REVISION_MISMATCH=1`, though mismatched wire revisions may not understand each other.
+
+## Trusted `bin_dir` and plugin permission errors
+
+Kleya refuses to execute `kleyad`, `kleya-noded`, `kleya-spaced`, `kleya-node-*`, `kleya-enroll-*`, or `kleya-auth-*` if any trust check fails:
+
+| Error message | Cause | Fix |
+|---|---|---|
+| `trusted bin_dir must be owned by user or root and not group/world-writable` | `bin_dir` has group/world write bits (e.g. `0775` or `0777`) or another owner | `chmod 0755 <bin_dir>` (or `0700`) and ensure owner is you or `root` |
+| `trusted bin_dir must be a non-symlink directory` | `bin_dir` itself is a symlink | Set `capabilities.bin_dir` in `config.toml` to the real canonical directory path |
+| `trusted executable must be a non-symlink regular file` | The binary inside `bin_dir` is a symlink (common with Homebrew/Nix symlinks) | Copy or install the real binary into a dedicated `bin_dir` (e.g. `~/.local/bin`) and configure `capabilities.bin_dir` |
+| `trusted executable must be owned by user or root and not group/world-writable` | Binary mode has `g+w` or `o+w` | `chmod 0755 <bin_dir>/<binary>` |
+| `compute provider plugin 'kleya-node-aws' is not installed` | Plugin missing from `bin_dir` | Run `kleya node provider enable aws` |
+| `kleya-spaced is not installed` | Spaces daemon missing from `bin_dir` | Run `kleya cap enable spaces` |
+
+## AWS EC2 & KMS enrollment errors
+
+### Missing `KLEYA_AWS_ENROLLMENT_KEY_ARN` or `KLEYA_AWS_ENROLLMENT_PROFILE_ARN` (exit `2`)
+
+`kleya launch` defaults to `--enrollment secret`, which requires both environment variables. Either:
+- Export `KLEYA_AWS_ENROLLMENT_KEY_ARN` and `KLEYA_AWS_ENROLLMENT_PROFILE_ARN` matching the selected AWS account and region, **or**
+- Use zero-setup manual enrollment: `kleya launch --enrollment fingerprint` followed by `kleya node enroll <HANDLE> --fingerprint <64-HEX>`.
+
+### KMS / IAM preflight failures (exit `2` or `70`)
+
+`kleya-node-aws` validates all prerequisites before launching:
+- **Account or region mismatch:** The KMS key ARN must match `arn:<partition>:kms:<region>:<account>:key/<id>` for the active STS caller account and target region.
+- **Key spec / usage:** The KMS key must be enabled, `SYMMETRIC_DEFAULT`, and `ENCRYPT_DECRYPT`.
+- **Instance profile:** Must match `arn:<partition>:iam::<account>:instance-profile/...` and attach **exactly one** IAM role.
+- **KMS Decrypt fails on the Node:** Confirm the role policy allows `kms:Decrypt` with `Condition` checking `kms:EncryptionContext:instance == "${ec2:SourceInstanceArn}"` and `kms:EncryptionContext:purpose == "kleya/enroll/1"`, and that the KMS key policy allows the role. Inspect logs on the Node via EC2 Serial Console / SSM with `journalctl -u kleyad -u kleya-noded`.
+
+### Missing default VPC (exit `3`)
+
+If no default VPC exists in the target region, either create one (`aws ec2 create-default-vpc --region <region>`) or set an explicit `subnet_id = "subnet-..."` under `[providers.aws]` in `~/.config/kleya/config.toml`.
+
+### `kleya-service` security group rejected (exit `2`)
+
+If a security group named `kleya-service` already exists in the VPC with any inbound rule (or missing unrestricted outbound IPv4 `0.0.0.0/0`), `kleya-node-aws` refuses to launch. Remove all inbound rules from `kleya-service` (or delete it so Kleya recreates it cleanly).
+
+### Bootstrap readiness timeout (exit `8`) or launch wait timeout (exit `6`)
+
+- **Exit `6` (`LaunchWaitTimeout` / `NodeWaitTimeout`, 600s):** Usually spot capacity exhaustion. Retry once, choose a different instance type, or pass `--market on-demand`.
+- **Exit `8` (`CloudInitFailed`, 15m):** The EC2 instance started, but `kleyad` enrollment or `kleya-noded` readiness (`cloud-init status` = `done` and port 22 closed) did not finish. Check that the instance has outbound internet/S3 access to fetch the pinned binaries in `[providers.aws.artifacts.*]`, that every `sha256` matches the raw Linux executable, and that the instance's architecture (`arm64` vs `x86_64`) matches `ami_alias` and `instance_type`.
+
+### LAN / loopback peer dialing
+
+When testing or running Nodes on a private network without public iroh discovery/relays, supply direct address hints:
+
+```bash
+KLEYA_PEER_DIRECT_ADDRS=192.168.1.50:51820 kleya connect my-box
+```
+
+## Loopback NFSv3 mount tips (macOS & Linux)
+
+### Linux (`mount -t nfs`)
+
+- **Missing `mount.nfs`:** Install `nfs-utils` (AL2023/RHEL/Fedora: `sudo dnf install -y nfs-utils`; Debian/Ubuntu: `sudo apt-get install -y nfs-common`).
+- **Non-root passwordless sudo:** When running `kleya-spaced` as a non-root user on Linux, `space-nfs` runs `sudo -n mount -t nfs ...` and `sudo -n umount ...`. If `sudo -n` fails with `a password is required`, grant passwordless `mount`/`umount` for your user or run the mount helper with appropriate privileges.
+- **Unresponsive stale mount after a crash:** Force-unmount with `kleya space unmount <NAME> --force` (runs `umount -l` on Linux).
+
+### macOS (`mount_nfs`)
+
+- macOS ships `/sbin/mount_nfs` and `/sbin/umount` natively (no FUSE or kernel extension needed).
+- Mounts use `locallocks,nobrowse,vers=3,tcp` so Spotlight and Finder do not index or interfere with sparse workspaces.
+- If a mountpoint is left busy after an abrupt crash, close shells/editors inside `~/space/<NAME>` and run `kleya space unmount <NAME> --force` (runs `/sbin/umount -f`).
+- **Offline cold reads:** Reading an uncached file while offline returns `NFS3ERR_JUKEBOX` for up to 5 seconds and then `NFS3ERR_IO` after 15 seconds. Reconnect to S3 or a peer with the chunk and retry.
+
+## Exit code `75` (`LeaseFenced`) recovery
+
+Exit code **`75`** (`Error::LeaseFenced`) means your host's exclusive lease on a Space workspace was fenced — either because another host explicitly took over the workspace (`--takeover`, bumping the S3 `epoch` and causing `HTTP 412 Precondition Failed`), or because `strict` lease mode lost S3 connectivity for more than **120 seconds**.
+
+When fenced, `kleya-spaced` switches the workspace read-only (`ROFS`) and moves any unflushed local edits safely into the read-only quarantine tree so no work is lost:
+
+```text
+<mountpoint>/ws/.quarantine/<ws>@epoch-<N>/
+```
+
+### Recovery steps
+
+1. **Inspect Space status and quarantined files:**
+   ```bash
+   kleya space status <SPACE>
+   ls -la ~/space/<SPACE>/ws/.quarantine/
+   ```
+2. **Release the fenced workspace lease (or attach a fresh workspace):**
+   ```bash
+   # Attach a new workspace to continue working without disturbing the current holder:
+   kleya space ws attach <SPACE> <NEW-WS>
+
+   # Or, if you are certain the other host is gone, take over the original workspace:
+   kleya space ws attach <SPACE> <WS> --takeover
+   ```
+3. **Compare and rescue your quarantined edits:**
+   ```bash
+   diff -ru ~/space/<SPACE>/ws/<WS>/ ~/space/<SPACE>/ws/.quarantine/<WS>@epoch-<N>/
+   cp ~/space/<SPACE>/ws/.quarantine/<WS>@epoch-<N>/path/to/file ~/space/<SPACE>/ws/<WS>/path/to/file
+   ```
+4. **Verify commits & clean up:** Commit your recovered changes in the active workspace (`jj status` / `git status`). If you expect frequent brief disconnects while editing alone, mount or attach with `--lease-mode optimistic`.
+
+## `kleya update` issues
+
+- **Exit `2` in non-interactive shells:** `kleya update` refuses to prompt when stdin is not a terminal; pass `kleya update --yes` (or `--check` to inspect only).
+- **Package-managed binary:** `kleya update` refuses to overwrite executables managed by Homebrew, Nix, snap, or read-only system directories like `/usr/bin`. Update via your package manager instead.
+- **`kleya-spaced` marked `stage-only`:** Expected behavior whenever Spaces are mounted locally so active NFSv3 mounts are never interrupted. Unmount Spaces and remount to pick up the new binary.
+- **Active capabilities during daemon retirement:** If `kleyad` has active capabilities running after `kleya update`, it stays alive until you run `kleya daemon stop` when ready.

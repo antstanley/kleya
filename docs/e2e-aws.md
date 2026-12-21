@@ -1,16 +1,24 @@
-# kleya e2e against real AWS
+# Live AWS E2E Checks (`kleya-node-aws`)
 
-End-to-end tests that drive `AwsEc2` against a live AWS account. They
-are **opt-in** — never run on CI by default — and live behind the
-`KLEYA_TEST_E2E=1` environment gate. Default to running them in a
-dedicated sandbox account; never against production.
+This page documents opt-in verification of `kleya-node-aws` against a live AWS sandbox account (and its Floci emulator counterpart). Live AWS checks are **never** run in automated CI; run them only against a dedicated sandbox account, never production.
 
-## Required IAM permissions
+## Emulator check (Floci)
 
-The test principal needs the following actions on `Resource: "*"`
-unless noted. Reads are unconditional; mutating EC2 calls may be
-optionally narrowed with tag conditions (see the next section). The
-SSM resource is a narrow public-parameter ARN.
+`crates/kleya-node-aws/tests/floci_node_lifecycle.rs` exercises EC2 Node launch, encrypted root EBS mappings, zero-ingress `kleya-service` security groups, `describe`, `list`, `find-by-nonce`, and `terminate` (including refusal to terminate unmanaged instances) against [Floci](https://floci.io/):
+
+```bash
+docker run -d --rm --name kleya-floci -p 4566:4566 \
+  floci/floci@sha256:8e4febf54c41f18b68d7970e81143fea68ed5f50c54688fae0f23a122587a7b5
+
+KLEYA_TEST_FLOCI=1 KLEYA_TEST_FLOCI_ENDPOINT=http://localhost:4566 \
+AWS_ACCESS_KEY_ID=test AWS_SECRET_ACCESS_KEY=test AWS_SESSION_TOKEN=test \
+AWS_REGION=eu-west-1 \
+  cargo nextest run -p kleya-node-aws --run-ignored all
+```
+
+## Live AWS IAM permissions
+
+To run manual live checks with `kleya` + `kleya-node-aws`, the operator principal needs:
 
 ```json
 {
@@ -20,10 +28,8 @@ SSM resource is a narrow public-parameter ARN.
       "Sid": "Ec2Read",
       "Effect": "Allow",
       "Action": [
+        "ec2:DescribeImages",
         "ec2:DescribeInstances",
-        "ec2:DescribeLaunchTemplates",
-        "ec2:DescribeLaunchTemplateVersions",
-        "ec2:DescribeKeyPairs",
         "ec2:DescribeSecurityGroups",
         "ec2:DescribeVpcs",
         "ec2:DescribeSubnets"
@@ -34,19 +40,10 @@ SSM resource is a narrow public-parameter ARN.
       "Sid": "Ec2Mutate",
       "Effect": "Allow",
       "Action": [
-        "ec2:CreateLaunchTemplate",
-        "ec2:CreateLaunchTemplateVersion",
-        "ec2:ModifyLaunchTemplate",
-        "ec2:DeleteLaunchTemplate",
         "ec2:RunInstances",
         "ec2:TerminateInstances",
-        "ec2:StartInstances",
-        "ec2:StopInstances",
         "ec2:CreateTags",
-        "ec2:ImportKeyPair",
-        "ec2:DeleteKeyPair",
-        "ec2:CreateSecurityGroup",
-        "ec2:AuthorizeSecurityGroupIngress"
+        "ec2:CreateSecurityGroup"
       ],
       "Resource": "*"
     },
@@ -60,96 +57,41 @@ SSM resource is a narrow public-parameter ARN.
 }
 ```
 
-`StartInstances` / `StopInstances` are listed for the forward-looking
-`kleya start` / `kleya stop` commands — they have no consumer in
-`AwsEc2` today, but adding them now means the policy does not need to
-be re-rolled when those land.
+For `--enrollment secret` (the default), also grant `sts:GetCallerIdentity`, `iam:GetInstanceProfile` + `iam:PassRole` on the single-role enrollment instance profile, and `kms:DescribeKey` + `kms:Encrypt` on the dedicated enrollment KMS key (see [Nodes Guide — AWS EC2 provisioning](nodes.md#aws-ec2-provisioning-kleya-node-aws)).
 
-### Optional: tag-scoped mutation for multi-tenant sandboxes
+### Optional tag-scoped guardrails
 
-If the sandbox account is shared, add the following `Condition` blocks
-so kleya can only ever mutate resources it owns:
+In shared sandboxes, restrict mutations to Kleya-tagged resources:
+- `aws:RequestTag/kleya:managed = "true"` on `ec2:RunInstances` and `ec2:CreateTags`.
+- `aws:ResourceTag/kleya:managed = "true"` on `ec2:TerminateInstances`.
 
-- `aws:RequestTag/kleya:managed = "true"` on `ec2:RunInstances`,
-  `ec2:CreateLaunchTemplate`, `ec2:CreateTags`.
-- `aws:ResourceTag/kleya:managed = "true"` on `ec2:TerminateInstances`,
-  `ec2:DeleteLaunchTemplate`, `ec2:DeleteKeyPair`.
+Every instance launched by `kleya-node-aws` is tagged `kleya:managed=true` and `kleya:transport=iroh`.
 
-This makes accidental termination of non-kleya resources structurally
-impossible. The `AwsEc2` adapter already tags every launched instance,
-template, and keypair with `kleya:managed=true` (see
-[.specs/04-provider-port.md](../.specs/04-provider-port.md#runinstances-tagging)).
+## Manual live smoke procedure
 
-## Environment
+1. Configure `~/.config/kleya/config.toml` with `default_provider = "aws"` and pinned AL2023 artifacts under `[providers.aws.artifacts.arm64]`.
+2. Verify dry-run resolution without provisioning:
+   ```bash
+   kleya --region eu-west-1 launch --name e2e-smoke --enrollment fingerprint --dry-run
+   ```
+3. Launch, enroll (automatic `secret` or manual `fingerprint`), run an exec check, copy a file, and terminate:
+   ```bash
+   kleya launch --name e2e-smoke --wait-bootstrap
+   kleya list
+   kleya node exec e2e-smoke -- uname -a
+   kleya terminate e2e-smoke --yes
+   ```
 
-Set in the test shell:
+## Orphan cleanup
 
-```
-KLEYA_TEST_E2E=1          # opt-in gate
-AWS_REGION=eu-west-1          # or another region with a default VPC
-AWS_PROFILE=kleya-sandbox     # or AWS_ACCESS_KEY_ID/SECRET via env
-```
-
-The default VPC must exist in the chosen region; the tests rely on
-`CloudCompute::resolve_default_subnet`, which filters VPCs by
-`isDefault=true` and picks the lexicographically first AZ's subnet.
-Accounts created after December 2013 get a default VPC automatically;
-older accounts may need one created (`aws ec2 create-default-vpc`).
-
-## Running
-
-```
-KLEYA_TEST_E2E=1 cargo nextest run -p kleya-aws --run-ignored all
-```
-
-Tests are `#[ignore]` until the env gate flips them on, mirroring the
-existing Floci pattern (`KLEYA_TEST_FLOCI=1`). Whole-workspace runs
-ignore them; the gate must be set explicitly.
-
-## Cleanup
-
-Every test must clean up its own resources, even on panic:
-
-- Launched instances → `instance_terminate` in test teardown / `Drop`.
-- Created launch templates → `template_delete`.
-- Imported keypairs → `keypair_delete`.
-- Created security groups → leave the `kleya-default` SG in place
-  (idempotent across runs; `ensure_default_security_group` treats an
-  existing same-named SG as success).
-
-We tag every resource with `kleya:e2e-run = <ISO-8601 UTC>` (in
-addition to the standard `kleya:managed=true`) so a janitor can find
-orphans by timestamp.
-
-### Janitor (manual run)
-
-If a crash left orphans behind, enumerate them with the AWS CLI:
+If an interrupted check leaves an EC2 instance behind, inspect Kleya-managed instances in the target region:
 
 ```bash
 aws ec2 describe-instances \
   --filters 'Name=tag:kleya:managed,Values=true' \
             'Name=instance-state-name,Values=pending,running,stopping,stopped' \
-  --query 'Reservations[].Instances[].[InstanceId,LaunchTime,Tags[?Key==`kleya:e2e-run`].Value|[0]]' \
+  --query 'Reservations[].Instances[].[InstanceId,LaunchTime,Tags[?Key==`Name`].Value|[0]]' \
   --output table
 ```
 
-Resources older than 1 hour with a `kleya:e2e-run` tag are safe to
-terminate. Equivalent queries exist for launch templates and key pairs:
-
-```bash
-aws ec2 describe-launch-templates \
-  --filters 'Name=tag:kleya:managed,Values=true' \
-  --query 'LaunchTemplates[].[LaunchTemplateId,LaunchTemplateName,CreateTime]' \
-  --output table
-
-aws ec2 describe-key-pairs \
-  --filters 'Name=tag:kleya:managed,Values=true' \
-  --query 'KeyPairs[].[KeyName,KeyPairId,CreateTime]' \
-  --output table
-```
-
-## Cost shape
-
-Each full e2e run launches one spot `t4g.small` for under 5 minutes:
-roughly $0.001–$0.005 per run. Failed cleanup is the only real cost
-risk — hence the tagging discipline above.
+Terminate stale test instances with `kleya terminate <name>` (or `aws ec2 terminate-instances`). Leave the zero-ingress `kleya-service` security group in place — `kleya-node-aws` reuses it idempotently across runs.

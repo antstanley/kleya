@@ -1,0 +1,204 @@
+# Configuration
+
+Kleya uses one optional, provider-neutral operator configuration file plus per-Space JSON configs and explicit environment variable overrides.
+
+## Configuration file search order
+
+`kleya` resolves its configuration file in this exact order (no files are merged):
+
+1. `--config <path>` CLI flag
+2. `KLEYA_CONFIG` environment variable
+3. First existing file under `$HOME/.config/kleya/` in extension order:
+   - `~/.config/kleya/config.toml`
+   - `~/.config/kleya/config.yaml`
+   - `~/.config/kleya/config.yml`
+   - `~/.config/kleya/config.json`
+   - `~/.config/kleya/config.jsonc`
+4. Built-in defaults (`Config::default()`), if none of the above exists.
+
+Format is detected strictly from the lowercased file extension. Files larger than **256 KiB** (`CONFIG_BYTES_MAX`), non-UTF-8 files, duplicate keys (including in YAML/JSON/JSONC), or unknown top-level fields fail with exit code `2` (`ConfigInvalid`).
+
+Inspect your active configuration at any time:
+
+```bash
+kleya config path   # prints resolved path or "<defaults; no file loaded>"
+kleya config show   # prints loaded config + defaults as canonical TOML (before CLI overrides)
+```
+
+## Full annotated `config.toml`
+
+`kleya-core` strictly validates top-level keys (`default_provider`, `capabilities`, `credentials`, `providers`). Each `[providers.<name>]` table is passed verbatim to `kleya-node-<name>`, which validates its own schema strictly.
+
+```toml
+# Optional default compute provider plugin for `kleya launch`, `list`, and `terminate`.
+# Must match ^[a-z][a-z0-9-]{0,31}$ (e.g. "aws", "hetzner", "gcp").
+# Omit when using only bare-metal/macOS Nodes or local Spaces.
+default_provider = "aws"
+
+[capabilities]
+# Default Tier 1 capabilities installed on newly provisioned cloud Nodes.
+# Default: ["nodes"]. Add "spaces" here or pass `--space` to `kleya launch`.
+enabled = ["nodes", "spaces"]
+
+# Whether missing capability or provider binaries may be auto-downloaded.
+# Default: false (explicitly run `kleya cap enable` / `kleya node provider enable`).
+auto_install = false
+
+# Trusted directory holding `kleyad`, `kleya-noded`, `kleya-spaced`,
+# `kleya-node-<provider>`, and `kleya-auth-<name>`.
+# Supports leading `~/`. Default: directory containing the `kleya` binary (fallback `~/.local/bin`).
+bin_dir = "~/.local/bin"
+
+[credentials]
+# Public, non-secret session credential source bindings (preset -> { provider, selector, identity }).
+# Secrets NEVER go in this file; `kleya config show` prints these bindings.
+aws = { provider = "aws-sso", selector = "dev-readonly", identity = "111122223333/Developer" }
+github = { provider = "gh", selector = "github.com", identity = "alice" }
+gcp = { provider = "gcloud", selector = "alice@example.com", identity = "alice@example.com" }
+agent = { provider = "macos-keychain", selector = "dev-assistant", identity = "alice" }
+
+[providers.aws]
+# Validated strictly by `kleya-node-aws` (unknown fields are rejected).
+region = "eu-west-1"                  # default: "eu-west-1"
+# profile = "sandbox"                 # optional AWS CLI profile; default: SDK default chain
+# endpoint_url = "http://localhost:4566" # optional custom endpoint (e.g. Floci emulator)
+instance_type = "m8g.xlarge"          # default: "m8g.xlarge"
+market = "spot"                       # "spot" (default) or "on-demand"
+spot_type = "one-time"                # "one-time" (default) or "persistent"
+ami_alias = "amazon-linux-2023-arm64" # "amazon-linux-2023-arm64" (default) or "amazon-linux-2023-x86_64"
+# ami_id = "ami-0123456789abcdef0"    # optional explicit AMI ID overriding ami_alias
+# subnet_id = "subnet-0123456789abcd" # optional subnet overriding default VPC lookup
+install_ghostty_terminfo = true       # default: true
+install_dev_tools = false             # install AL2023 "Development Tools" group; default: false
+node_major = 24                       # Node.js major version (>= 18); default: 24
+python_version = "3.12"               # Python version installed in bootstrap; default: "3.12"
+
+# Pinned Linux release binaries fetched by EC2 instances on first boot.
+# URLs must use `https://` (or `s3://` when using `--enrollment secret`).
+# Each `sha256` is a 64-character hex SHA-256 digest of the raw Linux binary.
+[providers.aws.artifacts.arm64]
+kleyad = { url = "https://releases.example.com/v0.1.0-rc.7/kleyad-aarch64", sha256 = "<64-hex>" }
+kleya-noded = { url = "https://releases.example.com/v0.1.0-rc.7/kleya-noded-aarch64", sha256 = "<64-hex>" }
+kleya = { url = "https://releases.example.com/v0.1.0-rc.7/kleya-aarch64", sha256 = "<64-hex>" }
+# Required when launching with `--enrollment secret`:
+kleya-enroll-aws = { url = "https://releases.example.com/v0.1.0-rc.7/kleya-enroll-aws-aarch64", sha256 = "<64-hex>" }
+# Required when "spaces" is enabled (via `capabilities.enabled` or `kleya launch --space`):
+kleya-spaced = { url = "https://releases.example.com/v0.1.0-rc.7/kleya-spaced-aarch64", sha256 = "<64-hex>" }
+
+# Optional x86_64 pins when launching x86_64 AMIs / instance types:
+# [providers.aws.artifacts.x86_64]
+# kleyad = { url = "...", sha256 = "<64-hex>" }
+# kleya-noded = { url = "...", sha256 = "<64-hex>" }
+# kleya = { url = "...", sha256 = "<64-hex>" }
+```
+
+### Runtime override precedence
+
+- **Compute provider:** `--provider <name>` → `KLEYA_PROVIDER` → `default_provider` in config.
+- **Region & profile:** `--region` / `KLEYA_REGION` and `--profile` / `KLEYA_PROFILE` override `region` and `profile` inside `[providers.<name>]` before forwarding `provider_config` to `kleya-node-<provider>`.
+- **AWS custom endpoint:** `providers.aws.endpoint_url` takes precedence over `KLEYA_AWS_ENDPOINT_URL`.
+
+## Per-Space configuration (`~/.config/kleya/spaces/<name>.json`)
+
+`kleya space init` creates an owner-only (`0600`) JSON configuration record in `~/.config/kleya/spaces/<name>.json` (overridable via `KLEYA_SPACES_DIR`):
+
+```json
+{
+  "space_name": "work",
+  "space_id": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+  "bucket": "my-kleya-spaces",
+  "prefix": "",
+  "endpoint_url": null,
+  "region": "eu-west-1",
+  "key_store": "file",
+  "key_selector": null,
+  "cache_max_gib": 20,
+  "commit_signing": true,
+  "credential_sources": {},
+  "author_template": {
+    "author_name": "Alice Example",
+    "author_email": "alice@example.com"
+  }
+}
+```
+
+| Field | Default / Constraints | Description |
+|---|---|---|
+| `space_name` | `^[a-z0-9][a-z0-9-]{0,62}$` (`1..=63` bytes) | Local Space handle |
+| `space_id` | Derived from root key | 64-hex cryptographic Space identity |
+| `bucket` | Required, non-empty | S3-compatible bucket name |
+| `prefix` | `""` | Optional key prefix within the bucket |
+| `endpoint_url` | `null` | Custom S3 endpoint URL (R2, Tigris, MinIO) |
+| `region` | `null` | S3 region name |
+| `key_store` | `"file"` | `"file"` or `"macos-keychain"` (directly supported by `space init`); `"op"` (unlocked via `op read <key_selector>` after manual `KeyEnvelope` import); `"windows-credential-manager"` (reserved in schema) |
+| `key_selector` | `null` | Required when `key_store` is `"op"` (passed to `op read <selector>`) |
+| `cache_max_gib` | `20` (`1..=16384`) | Local NVMe chunk cache LRU budget in GiB |
+| `commit_signing` | `true` | Unattended per-(workspace, epoch) commit signing |
+| `credential_sources` | Copied from `[credentials]` on `init` | Per-Space `SessionSources` overrides merged on top of `[credentials]` during `kleya space creds sync` |
+| `author_template` | `null` | Optional `{ author_name, author_email }` for commits |
+
+When `key_store` is `"file"`, the root `KeyEnvelope` is stored at `~/.config/kleya/spaces/<name>.key` (mode `0600` in a `0700` directory).
+
+## Local files and directories
+
+| Path | Mode | Owner | Purpose |
+|---|---|---|---|
+| `~/.config/kleya/config.{toml,yaml,yml,json,jsonc}` | — | `kleya` | Operator configuration file |
+| `~/.config/kleya/daemon/` | `0700` | `kleyad` (workstation) | Durable `identity`, `pqc_identity`, `lock` |
+| `/var/lib/kleya/` | `0700` | `kleyad --system-node` | Remote Node `identity`, `pqc_identity`, `lock`, `binding.json` |
+| `~/.config/kleya/bindings/` | `0700` | `kleya` | Paired `<host_id>.json` (`0600`) records and `aliases.json` |
+| `~/.config/kleya/spaces/` | `0700` | `kleya` / `kleya-spaced` | `<space>.json`, `<space>.key` (`0600`), and default local Space state |
+| `~/.config/kleya/session/` | `0700` | `kleya` | Dedicated session issuer pins (`<preset>.pub`, `<preset>.sig`) and WSL bridge files |
+| `~/.config/kleya/run/` (or `$XDG_RUNTIME_DIR/kleya`, `/run/kleya`, or `/tmp/kleya-<uid>`) | `0700` | `kleyad` | `kleyad.sock`, `kleyad-streams.sock`, and `caps/<cap>/<instance>.sock` (`0600`) |
+| `~/space/<name>` | — | `kleya space mount` | Default local Space mountpoint |
+
+## Environment variables
+
+### `kleya` CLI
+
+| Variable | CLI flag | Default | Effect |
+|---|---|---|---|
+| `KLEYA_CONFIG` | `--config` | Search order above | Explicit config file path |
+| `KLEYA_PROVIDER` | `--provider` | `default_provider` | Compute provider plugin name (e.g. `aws`) |
+| `KLEYA_PROFILE` | `--profile` | Unset | Pass-through provider profile forwarded to `kleya-node-<provider>` |
+| `KLEYA_REGION` | `--region` | Unset | Pass-through provider region forwarded to `kleya-node-<provider>` |
+| `KLEYA_LOG_FORMAT` | `--log-format` | `text` | Diagnostic log formatter on stderr: `text` or `json` |
+| `KLEYA_EXPECTED_ACCOUNT` | `--expected-account` *(hidden)* | Unset | Pins verified provider scope across local terminal adapter child spawns |
+| `KLEYA_SPACE` | `space sign-commit --space` | Unset | Space handle for Git/Jujutsu commit signing shim (also exported by `kleya space exec`) |
+| `KLEYA_WORKSPACE` | `space sign-commit --ws` | Unset | Workspace handle read by `kleya space sign-commit` |
+| `KLEYA_SPACE_WS` | — | Set by `kleya-spaced` | Leased workspace handle exported into `kleya space exec` child environments |
+| `KLEYA_RUNTIME_DIR` | — | Auto-resolved | Override `kleyad` Unix socket runtime directory |
+| `KLEYA_BINDINGS_DIR` | — | `~/.config/kleya/bindings` | Override local `HostBinding` trust store directory |
+| `KLEYA_SPACES_DIR` | — | `~/.config/kleya/spaces` | Override per-Space config and key envelope directory |
+| `KLEYA_PEER_DIRECT_ADDRS` | — | Unset | Comma-separated `host:port` direct address hints passed to `kleyad` when dialing peers (useful on LAN/loopback) |
+| `KLEYA_NO_COMPRESSION` | — | Unset | Set to `1` to disable zstd compression on pipe-mode `node exec` / `harness` and `node copy` |
+| `KLEYA_ALLOW_REVISION_MISMATCH` | — | Unset | Set to `1` to allow `kleya`, `kleyad`, and `kleya-noded` to connect across differing build revisions (for development only) |
+| `KLEYA_UPDATE_API_URL` | — | `https://api.github.com` | HTTPS mirror endpoint implementing GitHub's Releases API for `kleya update`, `cap enable/update`, and `node provider enable/update` |
+| `KLEYA_SESSION_PROVIDER` | — | Unset | Absolute path to an external session credential provider executable overriding all `[credentials]` bindings and `kleya-auth-*` plugins |
+| `RUST_LOG` | — | `kleya=info,warn` | Standard `tracing-subscriber` filter override (also honored by `kleyad`, `kleya-noded`, `kleya-spaced`, and `kleya-node-aws`) |
+
+### `kleya-node-aws` compute provider plugin
+
+| Variable | Required? | Effect |
+|---|---|---|
+| `KLEYA_AWS_ENROLLMENT_KEY_ARN` | Yes for `--enrollment secret` | Dedicated symmetric `ENCRYPT_DECRYPT` KMS key ARN in the target account and region |
+| `KLEYA_AWS_ENROLLMENT_PROFILE_ARN` | Yes for `--enrollment secret` | Single-role IAM instance profile ARN attached to launched EC2 instances |
+| `KLEYA_AWS_ENDPOINT_URL` | Optional | Fallback custom AWS endpoint URL when `providers.aws.endpoint_url` is unset |
+| `AWS_*` | Standard SDK | Honored by `kleya-node-aws` and `kleya-spaced` (`space-s3`), e.g. `AWS_PROFILE`, `AWS_REGION`, `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`, `AWS_SESSION_TOKEN` |
+
+### System & session helper variables
+
+| Variable | Consumer | Effect |
+|---|---|---|
+| `HOME` | All binaries | Base directory for config, daemon state, bindings, Spaces, and default mountpoints |
+| `XDG_RUNTIME_DIR` | `kleya`, `kleyad`, `kleya-noded`, `kleya-spaced` | Preferred base for `<run_dir>` (`$XDG_RUNTIME_DIR/kleya`) when absolute, non-symlink, owned by you, and mode `0700` |
+| `XDG_STATE_HOME` | `kleya-spaced` | Preferred user-mode Space state directory (`$XDG_STATE_HOME/kleya/spaces`) |
+| `XDG_CONFIG_HOME` | `kleya` (`gh` adapter) | Fallback location for GitHub CLI `hosts.yml` (`$XDG_CONFIG_HOME/gh/hosts.yml`) |
+| `GH_CONFIG_DIR` | `kleya` (`gh` adapter) | Explicit GitHub CLI config directory |
+| `SSH_AUTH_SOCK` | `kleya` (`ssh-agent` adapter) | SSH agent socket for `git` session preset |
+| `OP_SESSION`, `OP_SESSION_<account-id>` | `kleya` (`op` adapter) | Forwarded exclusively to `op` subprocesses for manual 1Password CLI sessions |
+| `CLOUDSDK_CONFIG`, `AZURE_CONFIG_DIR` | `kleya` (`gcloud` / `az` adapters) | Forwarded to `gcloud` and `az` subprocesses |
+| `WSL_INTEROP`, `WSL_DISTRO_NAME` | `kleya` (`windows-credential-manager` adapter) | Forwarded to the signed WSL PowerShell bridge |
+| `DBUS_SESSION_BUS_ADDRESS` | `kleyad`, `kleya` | Passed to `systemctl --user` supervision and Linux keyring helpers |
+| `TERM` | `kleya connect`, `node harness --pty` | Forwarded as the remote PTY `TERM` value |
+| `USER` | `kleya-noded` | Default username in remote process environments (fallback `ec2-user`) |
