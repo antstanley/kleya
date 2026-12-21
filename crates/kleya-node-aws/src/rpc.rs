@@ -598,19 +598,21 @@ where
                 write_frame_error(&mut writer, "request line is not valid UTF-8").await?;
             }
             Some(LineRead::Line(line)) if line.trim().is_empty() => {}
-            Some(LineRead::Line(line)) => match parse_and_check_request(&line, &mut state.last_id) {
-                Ok(NodeProviderRequest::Cancel { id, .. }) => {
-                    write_response(&mut writer, &NodeProviderResponse::Ok { id }).await?;
+            Some(LineRead::Line(line)) => {
+                match parse_and_check_request(&line, &mut state.last_id) {
+                    Ok(NodeProviderRequest::Cancel { id, .. }) => {
+                        write_response(&mut writer, &NodeProviderResponse::Ok { id }).await?;
+                    }
+                    Ok(req) => {
+                        let op_cancel = shutdown.child_token();
+                        let b = Arc::clone(&backend);
+                        let c = op_cancel.clone();
+                        let handle = tokio::spawn(async move { execute_request(b, req, c).await });
+                        inflight = Some((op_cancel, handle));
+                    }
+                    Err(resp) => write_response(&mut writer, &resp).await?,
                 }
-                Ok(req) => {
-                    let op_cancel = shutdown.child_token();
-                    let b = Arc::clone(&backend);
-                    let c = op_cancel.clone();
-                    let handle = tokio::spawn(async move { execute_request(b, req, c).await });
-                    inflight = Some((op_cancel, handle));
-                }
-                Err(resp) => write_response(&mut writer, &resp).await?,
-            },
+            }
         }
     }
 
