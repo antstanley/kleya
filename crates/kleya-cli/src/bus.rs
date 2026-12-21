@@ -210,8 +210,7 @@ impl KleyadBus {
                             "inbound unidirectional stream queue overflow",
                         )));
                     }
-                    self.pending_uni_claims
-                        .push_back((session_id, claim_token));
+                    self.pending_uni_claims.push_back((session_id, claim_token));
                 }
                 BusResponse::Error { code, reason } => {
                     return Err(map_bus_error(code, &reason));

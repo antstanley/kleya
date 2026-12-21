@@ -410,17 +410,10 @@ async fn finish_launch_bootstrap(
 ) -> Result<i32> {
     let deadline = Instant::now() + BOOTSTRAP_READY_BUDGET;
     let host_id = pending.host_id.clone();
-    let binding = enroll_and_wait_node_ready(
-        cfg,
-        store,
-        pending,
-        pcfg,
-        Some(handle),
-        deadline,
-        cancel,
-    )
-    .await
-    .map_err(|e| map_launch_wait_cancel(e, &host_id))?;
+    let binding =
+        enroll_and_wait_node_ready(cfg, store, pending, pcfg, Some(handle), deadline, cancel)
+            .await
+            .map_err(|e| map_launch_wait_cancel(e, &host_id))?;
 
     if let Some(space_name) = args.space.as_deref() {
         let ws = args.ws.as_deref().unwrap_or("main");
@@ -1301,9 +1294,8 @@ async fn pump_interactive_session(
         }
         let _ = writer.shutdown().await;
     });
-    let stdout_task = tokio::spawn(async move {
-        copy_stream_to_std(out_raw, tokio::io::stdout(), zstd).await
-    });
+    let stdout_task =
+        tokio::spawn(async move { copy_stream_to_std(out_raw, tokio::io::stdout(), zstd).await });
     let stderr_task = err_raw.map(|s| {
         tokio::spawn(async move { copy_stream_to_std(s, tokio::io::stderr(), zstd).await })
     });
@@ -1572,7 +1564,16 @@ fn open_locked_part_file(part_path: &Path) -> Result<(File, Option<(blake3::Hash
         size += n as u64;
     }
     let digest = hasher.finalize().to_hex().to_string();
-    Ok((file, Some((hasher, Sum { size, blake3: digest }))))
+    Ok((
+        file,
+        Some((
+            hasher,
+            Sum {
+                size,
+                blake3: digest,
+            },
+        )),
+    ))
 }
 
 #[allow(clippy::too_many_arguments, clippy::too_many_lines)]

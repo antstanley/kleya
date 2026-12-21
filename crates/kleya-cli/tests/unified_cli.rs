@@ -695,7 +695,12 @@ async fn full_cli_to_kleyad_to_noded_loopback_e2e() {
         fs::write(&machine_path, r#"{"env":{"MESH_TAG":"pqc-verified"}}"#).unwrap();
         let cfg_out = run_cli(
             &[],
-            &["node", "configure", "studio", machine_path.to_str().unwrap()],
+            &[
+                "node",
+                "configure",
+                "studio",
+                machine_path.to_str().unwrap(),
+            ],
             None,
         );
         assert!(
