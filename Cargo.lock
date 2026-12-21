@@ -3677,6 +3677,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "redb"
+version = "2.6.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "3d64e07496d293ad8ed401c4d193d5b9f0f97671fbd5bf21d691a0c7d2c53dc8"
+dependencies = [
+ "libc",
+]
+
+[[package]]
 name = "redox_syscall"
 version = "0.5.18"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4334,6 +4343,24 @@ dependencies = [
  "tracing",
  "zeroize",
  "zstd",
+]
+
+[[package]]
+name = "space-nfs"
+version = "0.1.0-rc.7"
+dependencies = [
+ "async-trait",
+ "base64 0.23.1",
+ "blake3",
+ "ciborium",
+ "redb",
+ "serde",
+ "space-core",
+ "tempfile",
+ "thiserror 2.0.21",
+ "tokio",
+ "tracing",
+ "zeroize",
 ]
 
 [[package]]
