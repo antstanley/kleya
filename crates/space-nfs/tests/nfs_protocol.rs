@@ -687,35 +687,35 @@ async fn nfsv3_adversarial_hardlinks_cycles_stale_handles_and_prefetch() {
     // 3. Directory RENAME3 into own descendant fails with NFS3ERR_INVAL (22).
     let (_, ws_fh) = cli.lookup(&root_fh, "ws").await;
     let ws_fh = ws_fh.unwrap();
-    let (_, wsa_fh) = cli.lookup(&ws_fh, "ws-a").await;
-    let wsa_fh = wsa_fh.unwrap();
-    let (_, wsb_fh) = cli.lookup(&ws_fh, "ws-b").await;
-    let wsb_fh = wsb_fh.unwrap();
+    let (_, alpha_ws_fh) = cli.lookup(&ws_fh, "ws-a").await;
+    let alpha_ws_fh = alpha_ws_fh.unwrap();
+    let (_, beta_ws_fh) = cli.lookup(&ws_fh, "ws-b").await;
+    let beta_ws_fh = beta_ws_fh.unwrap();
 
-    let (s, dir_p) = cli.mkdir(&wsa_fh, "parent").await;
+    let (s, dir_p) = cli.mkdir(&alpha_ws_fh, "parent").await;
     assert_eq!(s, 0);
     let dir_p = dir_p.unwrap();
     let (s, dir_c) = cli.mkdir(&dir_p, "child").await;
     assert_eq!(s, 0);
     let dir_c = dir_c.unwrap();
-    let (s_cycle, _, _) = cli.rename(&wsa_fh, "parent", &dir_c, "sub").await;
+    let (s_cycle, _, _) = cli.rename(&alpha_ws_fh, "parent", &dir_c, "sub").await;
     assert_eq!(s_cycle, NfsStat3::Inval as u32);
 
     // 4. Cross-workspace hard link fails with NFS3ERR_XDEV (18); same-workspace hard link
     // survives unlinking + rmdir of its original directory and remains writable!
-    let (s, tmp_dir) = cli.mkdir(&wsa_fh, "staging").await;
+    let (s, tmp_dir) = cli.mkdir(&alpha_ws_fh, "staging").await;
     assert_eq!(s, 0);
     let tmp_dir = tmp_dir.unwrap();
     let (s, orig_fh) = cli.create_unchecked(&tmp_dir, "obj.tmp").await;
     assert_eq!(s, 0);
     let orig_fh = orig_fh.unwrap();
     assert_eq!(
-        cli.link(&orig_fh, &wsb_fh, "cross_ws_link").await,
+        cli.link(&orig_fh, &beta_ws_fh, "cross_ws_link").await,
         NfsStat3::XDev as u32
     );
-    assert_eq!(cli.link(&orig_fh, &wsa_fh, "kept.dat").await, 0);
+    assert_eq!(cli.link(&orig_fh, &alpha_ws_fh, "kept.dat").await, 0);
     assert_eq!(cli.remove(&tmp_dir, "obj.tmp").await, 0);
-    assert_eq!(cli.rmdir(&wsa_fh, "staging").await, 0);
+    assert_eq!(cli.rmdir(&alpha_ws_fh, "staging").await, 0);
     let (s_write_after, _) = cli.write_file(&orig_fh, 0, b"still-writable").await;
     assert_eq!(s_write_after, 0);
 
