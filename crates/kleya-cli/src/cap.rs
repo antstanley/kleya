@@ -346,12 +346,12 @@ async fn disable_local_capability(cap: &CapabilityName, force: bool) -> Result<(
     let active = bus.list_capabilities().await?;
     for desc in active.into_iter().filter(|d| d.capability == *cap) {
         if cap.as_str() == "spaces" {
-            let req = space_core::SpaceIpcRequest::Unmount {
-                ipc_version: space_core::IPC_VERSION_V1,
+            let req = space_core::model::SpaceIpcRequest::Unmount {
+                ipc_version: space_core::limits::IPC_VERSION_V1,
                 force,
                 offline: false,
             };
-            let _ = crate::bus::send_unix_ipc::<_, space_core::SpaceIpcResponse>(
+            let _ = crate::bus::send_unix_ipc::<_, space_core::model::SpaceIpcResponse>(
                 Path::new(&desc.control_socket),
                 &req,
             )

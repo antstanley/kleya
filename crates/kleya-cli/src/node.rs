@@ -476,7 +476,7 @@ pub async fn run_node(
                     &binding,
                     ws.as_deref(),
                     None,
-                    space_core::LeaseMode::Strict,
+                    space_core::model::LeaseMode::Strict,
                     24,
                     cancel,
                 )
@@ -1349,10 +1349,10 @@ fn infer_node_kind(provider: &PluginName) -> NodeKind {
     }
 }
 
-fn to_space_lease_mode(mode: LeaseModeArg) -> space_core::LeaseMode {
+fn to_space_lease_mode(mode: LeaseModeArg) -> space_core::model::LeaseMode {
     match mode {
-        LeaseModeArg::Strict => space_core::LeaseMode::Strict,
-        LeaseModeArg::Advisory => space_core::LeaseMode::Advisory,
+        LeaseModeArg::Strict => space_core::model::LeaseMode::Strict,
+        LeaseModeArg::Advisory => space_core::model::LeaseMode::Advisory,
     }
 }
 

@@ -7,7 +7,7 @@ use kleya_ipc::{
     capability_socket_path, read_frame, write_frame, BusHello, BusRequest, BusResponse,
     CapabilityAuthPolicy, CapabilityDescriptor, PrivateUnixListener, KLEYAD_SOCKET_NAME,
 };
-use space_core::{
+use space_core::model::{
     Blake3Digest as SpaceDigest, SpaceId, SpaceIpcErrorCode, SpaceIpcRequest, SpaceIpcResponse,
     SpaceName, WorkspaceName,
 };
