@@ -1,6 +1,8 @@
 //! Causal `.spack` → `.snap` workspace snapshot builder/uploader and sparse `SpaceVfs` hydrator.
 
-use crate::{content::ContentStore, hydrate::PackletIndex, limits::SNAPSHOT_TREE_DEPTH_MAX, mesh::Mesh};
+use crate::{
+    content::ContentStore, hydrate::PackletIndex, limits::SNAPSHOT_TREE_DEPTH_MAX, mesh::Mesh,
+};
 use space_core::{
     crypto::{
         s3_keys, sign_snapshot_header, verify_snapshot_header, HybridSigningKeyPair,
@@ -123,11 +125,13 @@ impl<'a> TreeCollector<'a> {
         if !inode.has_upper_extents {
             if let Some(payload) = &inode.remote_payload {
                 if let InodePayload::Chunked { manifest_blake3 } = payload {
-                    let manifest = inode.remote_manifest.clone().ok_or_else(|| {
-                        SpaceError::Validation {
-                            reason: "sparse chunked inode missing remote_manifest".into(),
-                        }
-                    })?;
+                    let manifest =
+                        inode
+                            .remote_manifest
+                            .clone()
+                            .ok_or_else(|| SpaceError::Validation {
+                                reason: "sparse chunked inode missing remote_manifest".into(),
+                            })?;
                     let computed = hash_manifest(&manifest)?;
                     if computed != *manifest_blake3 {
                         return Err(SpaceError::IntegrityMismatch {
@@ -224,10 +228,7 @@ pub async fn build_and_upload_workspace_snapshot(
     if !collector.chunks.is_empty() {
         let mut builder = PackletBuilder::new();
         for (digest, chunk_bytes) in collector.chunks {
-            params
-                .vfs
-                .store()
-                .put_cached_chunk(&digest, &chunk_bytes)?;
+            params.vfs.store().put_cached_chunk(&digest, &chunk_bytes)?;
             if !builder.is_empty()
                 && builder.approx_bytes().saturating_add(chunk_bytes.len()) > PACKLET_TARGET_BYTES
             {
@@ -362,14 +363,13 @@ fn populate_dir(
                 )?;
             }
             InodePayload::Chunked { manifest_blake3 } => {
-                let manifest =
-                    bundle
-                        .manifests
-                        .get(manifest_blake3)
-                        .cloned()
-                        .ok_or_else(|| SpaceError::Validation {
-                            reason: format!("snapshot missing manifest {manifest_blake3}"),
-                        })?;
+                let manifest = bundle
+                    .manifests
+                    .get(manifest_blake3)
+                    .cloned()
+                    .ok_or_else(|| SpaceError::Validation {
+                        reason: format!("snapshot missing manifest {manifest_blake3}"),
+                    })?;
                 let _ = vfs.seed_remote_file(
                     &child_rel,
                     entry.mode,

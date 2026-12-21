@@ -1442,7 +1442,10 @@ async fn causal_spack_before_snap_flush_s3_range_hydration_when_kleyad_offline_a
 
     let vfs_b = daemon_b.daemon().vfs().await.unwrap();
     assert!(
-        vfs_b.lookup_rel_path("ws/ws-split/target/ignored.o").unwrap().is_none(),
+        vfs_b
+            .lookup_rel_path("ws/ws-split/target/ignored.o")
+            .unwrap()
+            .is_none(),
         "LocalScratch target/ must be excluded from S3 snapshots"
     );
     let large_b_ino = vfs_b
@@ -1771,7 +1774,10 @@ async fn grant_expiry_and_peer_revoke_zeroize_keys_and_enforce_role_authorizatio
         .connect_peer(kleyad_a.endpoint_id, None, kleyad_a.direct_addrs.clone())
         .await
         .unwrap();
-    let chunk_digest = daemon_a.daemon().publish_chunk(b"mesh chunk before expiry").unwrap();
+    let chunk_digest = daemon_a
+        .daemon()
+        .publish_chunk(b"mesh chunk before expiry")
+        .unwrap();
     assert_eq!(
         peer_ca.fetch_chunks(&[chunk_digest]).await.unwrap().len(),
         1
@@ -1896,7 +1902,10 @@ async fn duplicate_space_daemon_lock_peer_presence_cleanup_and_reader_gc_rejecte
     )
     .await
     .unwrap();
-    assert!(matches!(status, SpaceIpcResponse::Status { mounted: true, .. }));
+    assert!(matches!(
+        status,
+        SpaceIpcResponse::Status { mounted: true, .. }
+    ));
 
     // Clean unmount deletes PeerPresence from S3 and unregisters `spaces/alpha` from kleyad.
     let cap = CapabilityName::new("spaces").unwrap();

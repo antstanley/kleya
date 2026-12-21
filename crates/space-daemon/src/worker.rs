@@ -355,7 +355,8 @@ async fn collect_reachable_chunks(
     referenced_snapshots: &BTreeSet<Blake3Digest>,
 ) -> Result<BTreeSet<Blake3Digest>> {
     let mut chunks = BTreeSet::new();
-    let mut keys_to_scan: Vec<String> = referenced_snapshots.iter().map(s3_keys::snapshot).collect();
+    let mut keys_to_scan: Vec<String> =
+        referenced_snapshots.iter().map(s3_keys::snapshot).collect();
     keys_to_scan.push(s3_keys::git_refs_snap().to_owned());
     for key in keys_to_scan {
         let Some(obj) = store.get(&key).await? else {

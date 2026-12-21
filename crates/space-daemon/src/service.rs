@@ -1430,12 +1430,8 @@ impl SpaceDaemon {
                 reason: format!("credential generation {} is revoked", sealed.generation),
             });
         }
-        let plaintext = open_credentials(
-            &subkeys.domain_keys,
-            &subkeys.root_public_key,
-            &sealed,
-            now,
-        )?;
+        let plaintext =
+            open_credentials(&subkeys.domain_keys, &subkeys.root_public_key, &sealed, now)?;
         let mut packet: SessionPacket =
             serde_json::from_slice(&plaintext).map_err(|e| SpaceError::Serialization {
                 reason: format!("failed to parse decrypted SessionPacket: {e}"),

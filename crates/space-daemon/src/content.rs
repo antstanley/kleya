@@ -4,9 +4,7 @@
 use crate::{limits::CONTROL_LOG_MAX, wire::ContentSource};
 use space_core::{
     limits::SNAPSHOT_DECOMPRESSED_BYTES_MAX,
-    model::{
-        Blake3Digest, ControlFrame, GrantRole, IrohEndpointId, OpId, SliceKind, SpaceGrant,
-    },
+    model::{Blake3Digest, ControlFrame, GrantRole, IrohEndpointId, OpId, SliceKind, SpaceGrant},
     vcs::OpHeadsReconciler,
     Result, SpaceError,
 };
@@ -210,9 +208,7 @@ impl ContentStore {
             } => {
                 if !peer_grant.allows_workspace_write(ws) {
                     return Err(SpaceError::Unauthorized {
-                        reason: format!(
-                            "peer SpaceGrant is not authorized for workspace '{ws}'"
-                        ),
+                        reason: format!("peer SpaceGrant is not authorized for workspace '{ws}'"),
                     });
                 }
             }

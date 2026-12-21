@@ -76,7 +76,10 @@ fn acquire_space_lock(space_state_dir: &Path, space: &str) -> Result<Flock<File>
     if let Ok(meta) = fs::symlink_metadata(&lock_path) {
         if meta.is_symlink() || !meta.is_file() {
             return Err(SpaceError::Validation {
-                reason: format!("refusing symlink or non-regular lock file at '{}'", lock_path.display()),
+                reason: format!(
+                    "refusing symlink or non-regular lock file at '{}'",
+                    lock_path.display()
+                ),
             });
         }
     }

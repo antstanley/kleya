@@ -1037,12 +1037,8 @@ mod tests {
         let mut raw = Vec::new();
         b.read_to_end(&mut raw).await.unwrap();
         // Mismatched stream role or stream_id fails AEAD authentication.
-        let mut wrong_role = SealedReader::new(
-            raw.as_slice(),
-            Zeroizing::new(*key),
-            ROLE_FETCH_CHUNKS,
-            0,
-        );
+        let mut wrong_role =
+            SealedReader::new(raw.as_slice(), Zeroizing::new(*key), ROLE_FETCH_CHUNKS, 0);
         assert!(wrong_role.recv(64).await.is_err());
         raw[6] ^= 0x40;
         let mut r = SealedReader::new(raw.as_slice(), Zeroizing::new(*key), ROLE_CONTROL, 0);
