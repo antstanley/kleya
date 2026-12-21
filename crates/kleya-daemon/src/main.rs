@@ -128,7 +128,7 @@ async fn run(cli: Cli) -> ExitCode {
                 .ok();
                 tokio::select! {
                     _ = ctrl_c => {}
-                    _ = async {
+                    () = async {
                         if let Some(ref mut s) = term {
                             s.recv().await;
                         } else {

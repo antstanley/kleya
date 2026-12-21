@@ -210,8 +210,9 @@ async fn end_to_end_pqc_enroll_helper_capability_control_and_paired_node_enforce
     )?;
     let _ = ctrl_addrs;
 
+    let core_alpn = AlpnName::core_v1();
     let (node_core_conn, ctrl_core_conn) = tokio::try_join!(
-        dial_alpn(&node_ep, ctrl_addr, &AlpnName::core_v1()),
+        dial_alpn(&node_ep, ctrl_addr, &core_alpn),
         async {
             ctrl_ep_direct
                 .accept()
@@ -272,7 +273,7 @@ async fn end_to_end_pqc_enroll_helper_capability_control_and_paired_node_enforce
     let mut ctrl_cli = BusClient::connect(&ctrl_sock, &cap_hello).await?;
     let BusResponse::SessionOpened {
         session_id,
-        channel_binding: ctrl_cb,
+        channel_binding: controller_binding,
         ..
     } = ctrl_cli
         .request(&BusRequest::DialPeer {
@@ -288,7 +289,7 @@ async fn end_to_end_pqc_enroll_helper_capability_control_and_paired_node_enforce
     };
 
     let BusResponse::SessionOpened {
-        channel_binding: node_cb,
+        channel_binding: node_binding_cb,
         verified_peer_pqc,
         ..
     } = tokio::time::timeout(Duration::from_secs(5), noded.recv())
@@ -297,7 +298,7 @@ async fn end_to_end_pqc_enroll_helper_capability_control_and_paired_node_enforce
     else {
         panic!("expected noded SessionOpened");
     };
-    assert_eq!(ctrl_cb, node_cb);
+    assert_eq!(controller_binding, node_binding_cb);
     assert!(verified_peer_pqc.is_some());
 
     // Stream data end-to-end across kleyad-streams.sock
