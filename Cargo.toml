@@ -5,6 +5,9 @@ members = [
     "crates/kleya-aws",
     "crates/kleya-cli",
     "crates/kleya-bootstrap-assets",
+    "crates/space-core",
+    "crates/space-s3",
+    "crates/space-nfs",
 ]
 
 [workspace.package]

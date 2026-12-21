@@ -1,0 +1,158 @@
+//! Named bounds and compile-time invariants for `kleya-space`.
+
+#![allow(clippy::assertions_on_constants)]
+
+/// Maximum byte length of a `SpaceName`.
+pub const SPACE_NAME_BYTES_MAX: usize = 63;
+/// Maximum byte length of a `WorkspaceName`.
+pub const WORKSPACE_NAME_BYTES_MAX: usize = 63;
+
+/// Raw byte length of a `BLAKE3` digest.
+pub const BLAKE3_DIGEST_BYTES: usize = 32;
+/// Lowercase hex length of a `BLAKE3` digest.
+pub const BLAKE3_DIGEST_HEX_LEN: usize = 64;
+/// Lowercase hex length of an `IrohEndpointId`.
+pub const IROH_ENDPOINT_ID_HEX_LEN: usize = 64;
+
+/// Raw byte length of an `ML-DSA-65` public key.
+pub const ML_DSA_65_PUB_BYTES: usize = 1_952;
+/// Raw byte length of an `ML-DSA-65` signature.
+pub const ML_DSA_65_SIG_BYTES: usize = 3_309;
+/// Raw byte length of an `ML-DSA-65` FIPS 204 seed.
+pub const ML_DSA_65_SEED_BYTES: usize = 32;
+/// Raw byte length of an `Ed25519` public key.
+pub const ED25519_PUB_BYTES: usize = 32;
+/// Raw byte length of an `Ed25519` signature.
+pub const ED25519_SIG_BYTES: usize = 64;
+/// Raw byte length of an `Ed25519` seed.
+pub const ED25519_SEED_BYTES: usize = 32;
+
+/// Raw byte length of an `ML-KEM-768` encapsulation key.
+pub const ML_KEM_768_EK_BYTES: usize = 1_184;
+/// Raw byte length of an `ML-KEM-768` ciphertext.
+pub const ML_KEM_768_CT_BYTES: usize = 1_088;
+/// Raw byte length of an `ML-KEM-768` shared secret.
+pub const ML_KEM_768_SS_BYTES: usize = 32;
+
+/// Standard base64 length of an `ML-DSA-65` public key (1952 bytes -> 2604 chars).
+pub const ML_DSA_65_PUB_B64_LEN: usize = 2_604;
+/// Standard base64 length of an `Ed25519` public key (32 bytes -> 44 chars).
+pub const ED25519_PUB_B64_LEN: usize = 44;
+/// Standard base64 length of an `ML-DSA-65` signature (3309 bytes -> 4412 chars).
+pub const ML_DSA_65_SIG_B64_LEN: usize = 4_412;
+/// Standard base64 length of an `Ed25519` signature (64 bytes -> 88 chars).
+pub const ED25519_SIG_B64_LEN: usize = 88;
+/// Standard base64 length of an `ML-KEM-768` encapsulation key (1184 bytes -> 1580 chars).
+pub const ML_KEM_768_EK_B64_LEN: usize = 1_580;
+/// Standard base64 length of an `ML-KEM-768` ciphertext (1088 bytes -> 1452 chars).
+pub const ML_KEM_768_CT_B64_LEN: usize = 1_452;
+
+/// `ChaCha20-Poly1305` symmetric key length in bytes.
+pub const AEAD_KEY_BYTES: usize = 32;
+/// Per-object random salt length in bytes.
+pub const AEAD_SALT_BYTES: usize = 32;
+/// `ChaCha20-Poly1305` nonce length in bytes.
+pub const AEAD_NONCE_BYTES: usize = 12;
+/// `ChaCha20-Poly1305` authentication tag length in bytes.
+pub const AEAD_TAG_BYTES: usize = 16;
+
+/// Files at or below 4 KiB ride inline in `InodeEntry`.
+pub const INLINE_FILE_BYTES_MAX: usize = 4_096;
+/// Maximum standard base64 length for an inline file (`ceil(4096 / 3) * 4`).
+pub const INLINE_FILE_B64_MAX: usize = 5_464;
+/// Files at or below 64 KiB store one `Blake3Digest` without `FastCDC`.
+pub const SINGLE_CHUNK_BYTES_MAX: usize = 65_536;
+/// `FastCDC` minimum chunk size in bytes (16 KiB).
+pub const CHUNK_MIN_BYTES: usize = 16_384;
+/// `FastCDC` target average chunk size in bytes (64 KiB).
+pub const CHUNK_AVG_BYTES: usize = 65_536;
+/// `FastCDC` hard maximum chunk size in bytes (256 KiB).
+pub const CHUNK_MAX_BYTES: usize = 262_144;
+/// Fixed plaintext slice size per AEAD-sealed extent block in the local upper store (64 KiB).
+pub const LOCAL_EXTENT_BYTES: usize = 65_536;
+/// Bundled `.spack` size threshold in bytes (8 MiB).
+pub const PACKLET_TARGET_BYTES: usize = 8_388_608;
+/// Bundled `.spack` hard size ceiling in bytes (16 MiB).
+pub const PACKLET_MAX_BYTES: usize = 16_777_216;
+/// Unencrypted `.spack` framing prefix length (`SPK\x01` + 4-byte BE header len + 32-byte salt).
+pub const PACKLET_PREFIX_BYTES: usize = 40;
+/// 4-byte magic + version prefix for `.spack` objects.
+pub const PACKLET_MAGIC: [u8; 4] = *b"SPK\x01";
+
+/// Coalescing window for dirty local workspace writes in milliseconds.
+pub const SNAPSHOT_DEBOUNCE_MS: u64 = 350;
+/// Background S3 presence and lease refresh cadence in seconds.
+pub const LEASE_HEARTBEAT_SECONDS: u64 = 20;
+/// Maximum offline duration in `strict` lease mode before fencing local writes.
+pub const LEASE_STRICT_GRACE_SECONDS: u64 = 120;
+/// Stale recovery ceiling on `refs/git_lock.sealed` in seconds.
+pub const GIT_LOCK_TTL_SECONDS: u64 = 15;
+/// Window during which offline cold reads return `NFS3ERR_JUKEBOX`.
+pub const COLD_READ_JUKEBOX_SECONDS: u64 = 5;
+/// Hard bound before an unreachable cold chunk returns `NFS3ERR_IO`.
+pub const COLD_READ_TIMEOUT_SECONDS: u64 = 15;
+
+/// Maximum sibling `SingleChunk` files queued by directory cold-read prefetch.
+pub const PREFETCH_MAX_FILES: usize = 32;
+/// Maximum total bytes queued by directory cold-read prefetch (1 MiB).
+pub const PREFETCH_MAX_BYTES: usize = 1_048_576;
+/// Maximum chunk digests in one `FETCH_CHUNKS` wire request.
+pub const FETCH_CHUNKS_MAX_BATCH: usize = 1_024;
+/// Maximum encrypted CBOR control frame length (64 KiB).
+pub const CONTROL_FRAME_BYTES_MAX: usize = 65_536;
+/// Maximum plaintext `SessionPacket` size in bytes (48 KiB).
+pub const SESSION_PACKET_BYTES_MAX: usize = 49_152;
+/// Hard ceiling on decompressed `.spack` header CBOR bytes (4 MiB).
+pub const PACKLET_HEADER_DECOMPRESSED_BYTES_MAX: usize = 4 * 1024 * 1024;
+/// Hard ceiling on decompressed `.snap` bundle CBOR bytes (64 MiB).
+pub const SNAPSHOT_DECOMPRESSED_BYTES_MAX: usize = 64 * 1024 * 1024;
+/// Maximum allowed `AuthorIdentity` string length in bytes.
+pub const AUTHOR_FIELD_BYTES_MAX: usize = 256;
+
+/// Minimum local `NVMe` chunk cache budget in GiB.
+pub const CACHE_MAX_GIB_MIN: u32 = 1;
+/// Maximum local `NVMe` chunk cache budget in GiB.
+pub const CACHE_MAX_GIB_MAX: u32 = 16_384;
+/// Default local `NVMe` chunk cache budget in GiB.
+pub const CACHE_MAX_GIB_DEFAULT: u32 = 20;
+
+/// Current Space local IPC protocol version.
+pub const IPC_VERSION_V1: u32 = 1;
+
+// Compile-time invariants mandated by `.specs/kleya-space/specs/01-domain-model.md`.
+const _: () = assert!(INLINE_FILE_BYTES_MAX < CHUNK_MIN_BYTES);
+const _: () = assert!(CHUNK_MIN_BYTES < CHUNK_AVG_BYTES);
+const _: () = assert!(CHUNK_AVG_BYTES == SINGLE_CHUNK_BYTES_MAX);
+const _: () = assert!(CHUNK_AVG_BYTES < CHUNK_MAX_BYTES);
+const _: () = assert!(CHUNK_MAX_BYTES < PACKLET_TARGET_BYTES);
+const _: () = assert!(PACKLET_TARGET_BYTES <= PACKLET_MAX_BYTES);
+const _: () = assert!(COLD_READ_JUKEBOX_SECONDS < COLD_READ_TIMEOUT_SECONDS);
+const _: () = assert!(LOCAL_EXTENT_BYTES == SINGLE_CHUNK_BYTES_MAX);
+const _: () = assert!(PACKLET_PREFIX_BYTES == 4 + 4 + AEAD_SALT_BYTES);
+const _: () = assert!(ML_DSA_65_PUB_BYTES == 1_952 && ML_DSA_65_SIG_BYTES == 3_309);
+const _: () = assert!(ED25519_PUB_BYTES == 32 && ED25519_SIG_BYTES == 64);
+const _: () = assert!(
+    ML_KEM_768_EK_BYTES == 1_184 && ML_KEM_768_CT_BYTES == 1_088 && ML_KEM_768_SS_BYTES == 32
+);
+const _: () = assert!(CACHE_MAX_GIB_MIN <= CACHE_MAX_GIB_DEFAULT);
+const _: () = assert!(CACHE_MAX_GIB_DEFAULT <= CACHE_MAX_GIB_MAX);
+const _: () = assert!(INLINE_FILE_B64_MAX == 5_464);
+const _: () = assert!(PACKLET_HEADER_DECOMPRESSED_BYTES_MAX < PACKLET_MAX_BYTES);
+const _: () = assert!(PACKLET_HEADER_DECOMPRESSED_BYTES_MAX < SNAPSHOT_DECOMPRESSED_BYTES_MAX);
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn base64_length_constants_match_standard_padded_encoding() {
+        let b64_len = |n: usize| n.div_ceil(3) * 4;
+        assert_eq!(b64_len(ML_DSA_65_PUB_BYTES), ML_DSA_65_PUB_B64_LEN);
+        assert_eq!(b64_len(ED25519_PUB_BYTES), ED25519_PUB_B64_LEN);
+        assert_eq!(b64_len(ML_DSA_65_SIG_BYTES), ML_DSA_65_SIG_B64_LEN);
+        assert_eq!(b64_len(ED25519_SIG_BYTES), ED25519_SIG_B64_LEN);
+        assert_eq!(b64_len(ML_KEM_768_EK_BYTES), ML_KEM_768_EK_B64_LEN);
+        assert_eq!(b64_len(ML_KEM_768_CT_BYTES), ML_KEM_768_CT_B64_LEN);
+        assert_eq!(b64_len(INLINE_FILE_BYTES_MAX), INLINE_FILE_B64_MAX);
+    }
+}
