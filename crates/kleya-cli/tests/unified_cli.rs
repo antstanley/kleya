@@ -694,7 +694,11 @@ async fn full_cli_to_kleyad_to_noded_loopback_e2e() {
 
         // 6. `kleya node configure` writes machine settings over `kleya/node/1`.
         let machine_path = work_dir.join("machine.json");
-        fs::write(&machine_path, r#"{"env":{"MESH_TAG":"pqc-verified"}}"#).unwrap();
+        fs::write(
+            &machine_path,
+            r#"{"version":1,"env":{"MESH_TAG":"pqc-verified"}}"#,
+        )
+        .unwrap();
         let cfg_out = run_cli(
             &[],
             &[
@@ -739,7 +743,7 @@ async fn full_cli_to_kleyad_to_noded_loopback_e2e() {
         let job_path = work_dir.join("job.json");
         fs::write(
             &job_path,
-            r#"{"script":"setup.sh","commands":[["/bin/sh","-c","printf 'step2-ok\n'"]]}"#,
+            r#"{"version":1,"script":"setup.sh","commands":[["/bin/sh","-c","printf 'step2-ok\n'"]]}"#,
         )
         .unwrap();
         let apply_out = run_cli(
