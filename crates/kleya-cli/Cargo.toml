@@ -18,20 +18,18 @@ name = "kleya"
 path = "src/main.rs"
 
 [dependencies]
-iroh = "1.7"
+kleya-core = { path = "../kleya-core" }
+kleya-ipc = { path = "../kleya-ipc" }
+kleya-auth-aws = { path = "../kleya-auth-aws" }
+node-core = { path = "../node-core" }
+space-core = { path = "../space-core" }
 async-compression = { version = "0.4", default-features = false, features = ["tokio", "zstd"] }
 tempfile = "3"
 zeroize = "1"
-portable-pty = "0.9"
 nix = { version = "0.31", features = ["term", "signal", "fs"] }
-kleya-core = { path = "../kleya-core" }
-kleya-aws = { path = "../kleya-aws" }
-aws-config = { version = "1", features = ["credentials-login"] }
-aws-sdk-ec2 = "1"
-aws-sdk-ssm = "1"
 clap = { workspace = true, features = ["wrap_help"] }
 clap_complete = "4"
-tokio = { workspace = true, features = ["macros", "rt", "time", "net", "process", "signal", "io-util"] }
+tokio = { workspace = true, features = ["io-std", "io-util", "macros", "net", "process", "rt", "signal", "time"] }
 tokio-util = { workspace = true }
 tracing = { workspace = true }
 tracing-subscriber = { workspace = true }
@@ -40,8 +38,6 @@ serde_json = { workspace = true }
 serde-saphyr = { workspace = true }
 toml = { workspace = true }
 jsonc-parser = { workspace = true }
-ssh-key = { workspace = true }
-md-5 = "0.11"
 hex = "0.4"
 base64 = { workspace = true }
 shellexpand = "3"
@@ -50,20 +46,6 @@ semver = "1"
 reqwest = { version = "0.13", default-features = false, features = ["rustls-no-provider", "http2"] }
 rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "prefer-post-quantum", "std"] }
 aws-lc-rs = { version = "1", default-features = false, features = ["alloc", "aws-lc-sys", "prebuilt-nasm"] }
-
-[dev-dependencies]
-async-trait = { workspace = true }
-tokio = { workspace = true, features = ["macros", "rt-multi-thread", "test-util"] }
-kleya-core = { path = "../kleya-core", features = ["test-support"] }
-kleya-bootstrap-assets = { path = "../kleya-bootstrap-assets" }
-
-[[test]]
-name = "streams"
-harness = false
-
-[[test]]
-name = "wire_bench"
-harness = false
 
 [dependencies.rustix]
 version = "1"
@@ -75,3 +57,9 @@ features = ["parsing", "macros"]
 
 [target.'cfg(target_os = "macos")'.dependencies]
 security-framework = "3.7"
+
+[dev-dependencies]
+kleya-daemon = { path = "../kleya-daemon" }
+kleya-net = { path = "../kleya-net" }
+node-daemon = { path = "../node-daemon" }
+tokio = { workspace = true, features = ["macros", "rt-multi-thread", "test-util"] }

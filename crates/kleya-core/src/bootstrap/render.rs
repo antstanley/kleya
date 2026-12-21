@@ -12,18 +12,6 @@ pub struct BootstrapVars<'a> {
     pub extra_post_lines: &'a [String],
 }
 
-impl BootstrapVars<'static> {
-    /// Apply the same embedded-script switches for explicit and automatic templates.
-    #[must_use]
-    pub fn from_config(config: &crate::parsed_config::ParsedBootstrap) -> Self {
-        Self {
-            enable_credential_forwarding: config.enable_credential_forwarding,
-            install_ghostty_terminfo: config.install_ghostty_terminfo,
-            ..Self::default_with(kleya_bootstrap_assets::GHOSTTY_TERMINFO)
-        }
-    }
-}
-
 impl<'a> BootstrapVars<'a> {
     #[must_use]
     pub fn default_with(ghostty_terminfo_source: &'a str) -> Self {

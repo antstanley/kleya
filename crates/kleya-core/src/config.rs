@@ -1,180 +1,80 @@
-#![allow(missing_docs)]
+//! Provider-neutral top-level Kleya configuration across TOML, YAML, JSON, and JSONC.
 
 use crate::error::{Error, Result};
-use crate::limits::{TAGS_PER_TEMPLATE_MAX, TEMPLATES_COUNT_MAX};
-use crate::model::{key::KeyName, region::Region, tag::Tag};
-use serde::{Deserialize, Serialize};
+use crate::model::primitives::{CapabilityName, PluginName};
+use crate::sources::SessionSources;
+use serde::{
+    de::{MapAccess, Visitor},
+    Deserialize, Deserializer, Serialize,
+};
+use std::collections::BTreeMap;
+use std::fmt;
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+/// Provider-specific configuration map forwarded verbatim to `kleya-node-<provider>`.
+pub type ProviderConfigMap = BTreeMap<PluginName, serde_json::Map<String, serde_json::Value>>;
+
+/// Refuse duplicate provider keys even across dynamic map formats (TOML/YAML/JSON/JSONC).
+fn unique_provider_map<'de, D: Deserializer<'de>>(
+    d: D,
+) -> std::result::Result<ProviderConfigMap, D::Error> {
+    struct UniqueProviders;
+
+    impl<'de> Visitor<'de> for UniqueProviders {
+        type Value = ProviderConfigMap;
+
+        fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.write_str("a map of unique plugin names to provider configuration objects")
+        }
+
+        fn visit_map<A: MapAccess<'de>>(
+            self,
+            mut access: A,
+        ) -> std::result::Result<Self::Value, A::Error> {
+            let mut result = BTreeMap::new();
+            while let Some((raw_key, value)) =
+                access.next_entry::<String, serde_json::Map<String, serde_json::Value>>()?
+            {
+                let key = PluginName::new(raw_key).map_err(serde::de::Error::custom)?;
+                if result.insert(key, value).is_some() {
+                    return Err(serde::de::Error::custom("duplicate provider key"));
+                }
+            }
+            Ok(result)
+        }
+    }
+
+    d.deserialize_map(UniqueProviders)
+}
+
+/// Top-level provider-neutral Kleya configuration across TOML, YAML, JSON, and JSONC.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct Config {
-    #[serde(default = "default_provider")]
-    pub provider: String,
-    #[serde(default = "default_region")]
-    pub default_region: String,
-    #[serde(default = "default_profile")]
-    pub default_profile: String,
+    /// Optional default compute provider plugin for `kleya launch` / `list` / `terminate`.
     #[serde(default)]
-    pub defaults: Defaults,
-    #[serde(default)]
-    pub bootstrap: BootstrapCfg,
-    #[serde(default)]
-    pub ssh: SshCfg,
-    #[serde(default)]
-    pub keys: KeysCfg,
+    pub default_provider: Option<PluginName>,
+    /// Tier 1 capability enablement and trusted `bin_dir` settings.
     #[serde(default)]
     pub capabilities: CapabilitiesCfg,
-    #[serde(default)]
-    pub templates: Vec<TemplateCfg>,
+    /// Public operator session credential bindings (`SessionSources`).
+    #[serde(default, deserialize_with = "crate::sources::unique_map")]
+    pub credentials: SessionSources,
+    /// Opaque per-plugin configuration tables validated strictly by each `kleya-node-<name>`.
+    #[serde(default, deserialize_with = "unique_provider_map")]
+    pub providers: ProviderConfigMap,
 }
 
-fn default_provider() -> String {
-    "aws".into()
-}
-fn default_region() -> String {
-    "eu-west-1".into()
-}
-fn default_profile() -> String {
-    "default".into()
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(deny_unknown_fields)]
-pub struct Defaults {
-    #[serde(default = "default_instance_type")]
-    pub instance_type: String,
-    #[serde(default = "default_market")]
-    pub market: String,
-    #[serde(default = "default_spot_type")]
-    pub spot_type: String,
-    #[serde(default = "default_ami_alias")]
-    pub ami_alias: String,
-}
-fn default_instance_type() -> String {
-    "m8g.xlarge".into()
-}
-fn default_market() -> String {
-    "spot".into()
-}
-fn default_spot_type() -> String {
-    "one-time".into()
-}
-fn default_ami_alias() -> String {
-    "amazon-linux-2023-arm64".into()
-}
-impl Default for Defaults {
-    fn default() -> Self {
-        Self {
-            instance_type: default_instance_type(),
-            market: default_market(),
-            spot_type: default_spot_type(),
-            ami_alias: default_ami_alias(),
-        }
-    }
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(deny_unknown_fields)]
-pub struct BootstrapCfg {
-    #[serde(default)]
-    pub user_data_path: Option<String>,
-    #[serde(default = "yes")]
-    pub install_ghostty_terminfo: bool,
-    #[serde(default)]
-    pub enable_credential_forwarding: bool,
-}
-fn yes() -> bool {
-    true
-}
-impl Default for BootstrapCfg {
-    fn default() -> Self {
-        Self {
-            user_data_path: None,
-            install_ghostty_terminfo: true,
-            enable_credential_forwarding: false,
-        }
-    }
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(deny_unknown_fields)]
-pub struct SshCfg {
-    #[serde(default = "default_ssh_user")]
-    pub user: String,
-    #[serde(default = "yes")]
-    pub tmux: bool,
-    #[serde(default = "default_session")]
-    pub tmux_session: String,
-    /// `TERM` value sent to the remote pty via `ssh -o SetEnv`. Defaults to
-    /// `xterm-256color` so terminals whose terminfo is absent on the remote
-    /// (e.g. `xterm-ghostty`) don't break tmux/ncurses. Set to empty to send
-    /// the local `$TERM` unchanged.
-    #[serde(default = "default_term")]
-    pub term: String,
-    #[serde(default)]
-    pub extra_args: Vec<String>,
-    #[serde(default)]
-    pub credentials: crate::credentials::SshCredentialsCfg,
-    #[serde(default)]
-    #[serde(deserialize_with = "crate::sources::unique_map")]
-    pub credential_sources: crate::sources::SessionSources,
-    #[serde(default)]
-    pub forward: crate::forward::SshForwardCfg,
-}
-fn default_ssh_user() -> String {
-    "ec2-user".into()
-}
-fn default_session() -> String {
-    "kleya".into()
-}
-fn default_term() -> String {
-    "xterm-256color".into()
-}
-impl Default for SshCfg {
-    fn default() -> Self {
-        Self {
-            user: default_ssh_user(),
-            tmux: true,
-            tmux_session: default_session(),
-            term: default_term(),
-            extra_args: vec![],
-            credential_sources: std::collections::BTreeMap::new(),
-            credentials: crate::credentials::SshCredentialsCfg::default(),
-            forward: crate::forward::SshForwardCfg::default(),
-        }
-    }
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(deny_unknown_fields)]
-pub struct KeysCfg {
-    #[serde(default = "default_keys_dir")]
-    pub dir: String,
-    #[serde(default = "default_key_name")]
-    pub default_key_name: String,
-}
-fn default_keys_dir() -> String {
-    "~/.config/kleya/keys".into()
-}
-fn default_key_name() -> String {
-    "kleya-default".into()
-}
-impl Default for KeysCfg {
-    fn default() -> Self {
-        Self {
-            dir: default_keys_dir(),
-            default_key_name: default_key_name(),
-        }
-    }
-}
-
+/// Tier 1 capability enablement and trusted binary directory configuration.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct CapabilitiesCfg {
+    /// Default Tier 1 capabilities enabled on newly provisioned cloud Nodes.
     #[serde(default = "default_enabled_capabilities")]
     pub enabled: Vec<String>,
+    /// Whether missing capability or provider binaries may be downloaded automatically.
     #[serde(default)]
     pub auto_install: bool,
+    /// Trusted directory for `kleyad`, `kleya-<cap>d`, `kleya-node-<p>`, and `kleya-auth-<p>`.
     #[serde(default)]
     pub bin_dir: Option<String>,
 }
@@ -197,7 +97,7 @@ impl CapabilitiesCfg {
     /// Validate capability names and optional trusted binary directory.
     pub fn validate(&self) -> Result<()> {
         for cap in &self.enabled {
-            crate::model::primitives::CapabilityName::new(cap)?;
+            CapabilityName::new(cap)?;
         }
         if let Some(dir) = &self.bin_dir {
             if dir.is_empty() || dir.contains('\0') {
@@ -210,133 +110,74 @@ impl CapabilitiesCfg {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(deny_unknown_fields)]
-pub struct TemplateCfg {
-    pub name: String,
-    pub ami_id: Option<String>,
-    pub instance_type: Option<String>,
-    pub key_name: Option<String>,
-    pub security_group_ids: Option<Vec<String>>,
-    pub subnet_id: Option<String>,
-    #[serde(default)]
-    pub tags: Vec<TagCfg>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(deny_unknown_fields)]
-pub struct TagCfg {
-    pub key: String,
-    pub value: String,
-}
-
-impl Default for Config {
-    fn default() -> Self {
-        Self {
-            provider: default_provider(),
-            default_region: default_region(),
-            default_profile: default_profile(),
-            defaults: Defaults::default(),
-            bootstrap: BootstrapCfg::default(),
-            ssh: SshCfg::default(),
-            keys: KeysCfg::default(),
-            capabilities: CapabilitiesCfg::default(),
-            templates: vec![],
-        }
-    }
-}
-
 impl Config {
+    /// Validate all provider-neutral configuration invariants.
     pub fn validate(&self) -> Result<()> {
-        crate::sources::validate(&self.ssh.credential_sources)?;
         self.capabilities.validate()?;
-        Region::new(&self.default_region)?;
-        KeyName::new(&self.keys.default_key_name)?;
-        if self.templates.len() > TEMPLATES_COUNT_MAX {
-            return Err(Error::ConfigInvalid {
-                reason: format!(
-                    "too many templates: {} > {TEMPLATES_COUNT_MAX}",
-                    self.templates.len()
-                ),
-            });
-        }
-        for t in &self.templates {
-            if let Some(k) = &t.key_name {
-                KeyName::new(k)?;
-            }
-            if t.tags.len() > TAGS_PER_TEMPLATE_MAX {
-                return Err(Error::ConfigInvalid {
-                    reason: format!(
-                        "template '{}' has {} tags > {TAGS_PER_TEMPLATE_MAX}",
-                        t.name,
-                        t.tags.len()
-                    ),
-                });
-            }
-            for tag in &t.tags {
-                Tag::new(&tag.key, &tag.value)?;
-            }
-        }
-        match self.defaults.market.as_str() {
-            "spot" | "on-demand" => {}
-            other => {
-                return Err(Error::ConfigInvalid {
-                    reason: format!("defaults.market must be spot|on-demand (got '{other}')"),
-                });
-            }
-        }
-        match self.defaults.spot_type.as_str() {
-            "one-time" | "persistent" => {}
-            other => {
-                return Err(Error::ConfigInvalid {
-                    reason: format!(
-                        "defaults.spot_type must be one-time|persistent (got '{other}')"
-                    ),
-                });
-            }
-        }
+        crate::sources::validate(&self.credentials)?;
         Ok(())
     }
 }
 
 #[cfg(test)]
-#[allow(clippy::field_reassign_with_default)]
+#[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
 
     #[test]
     fn defaults_validate() {
-        Config::default().validate().expect("defaults are valid");
+        let cfg = Config::default();
+        cfg.validate().unwrap();
+        assert!(cfg.default_provider.is_none());
+        assert_eq!(cfg.capabilities.enabled, vec!["nodes"]);
+        assert!(!cfg.capabilities.auto_install);
+        assert!(cfg.capabilities.bin_dir.is_none());
+        assert!(cfg.credentials.is_empty());
+        assert!(cfg.providers.is_empty());
     }
 
     #[test]
-    fn rejects_bad_region() {
-        let mut c = Config::default();
-        c.default_region = "not a region".into();
-        assert!(c.validate().is_err());
+    fn rejects_legacy_top_level_fields() {
+        for bad in [
+            r#"{"provider":"aws"}"#,
+            r#"{"default_region":"eu-west-1"}"#,
+            r#"{"ssh":{}}"#,
+            r#"{"keys":{}}"#,
+            r#"{"templates":[]}"#,
+            r#"{"defaults":{}}"#,
+            r#"{"bootstrap":{}}"#,
+        ] {
+            assert!(
+                serde_json::from_str::<Config>(bad).is_err(),
+                "expected legacy config rejection for {bad}"
+            );
+        }
     }
 
     #[test]
-    fn rejects_excess_templates() {
-        let mut c = Config::default();
-        c.templates = (0..=TEMPLATES_COUNT_MAX)
-            .map(|i| TemplateCfg {
-                name: format!("t{i}"),
-                ami_id: None,
-                instance_type: None,
-                key_name: None,
-                security_group_ids: None,
-                subnet_id: None,
-                tags: vec![],
-            })
-            .collect();
-        assert!(c.validate().is_err());
-    }
+    fn accepts_opaque_provider_tables_and_rejects_bad_plugin_names() {
+        let valid: Config = serde_json::from_str(
+            r#"{
+                "default_provider": "aws",
+                "capabilities": {"enabled": ["nodes", "spaces"], "auto_install": false, "bin_dir": "~/.local/bin"},
+                "providers": {
+                    "aws": {"region": "eu-west-1", "instance_type": "m8g.xlarge"},
+                    "hetzner": {"location": "fsn1"}
+                }
+            }"#,
+        )
+        .unwrap();
+        valid.validate().unwrap();
+        assert_eq!(
+            valid.default_provider.as_ref().map(PluginName::as_str),
+            Some("aws")
+        );
+        assert_eq!(valid.providers.len(), 2);
 
-    #[test]
-    fn rejects_unknown_market() {
-        let mut c = Config::default();
-        c.defaults.market = "lottery".into();
-        assert!(c.validate().is_err());
+        assert!(serde_json::from_str::<Config>(r#"{"default_provider": "BAD_NAME"}"#).is_err());
+        assert!(serde_json::from_str::<Config>(r#"{"providers": {"BAD": {}}}"#).is_err());
+        assert!(
+            serde_json::from_str::<Config>(r#"{"providers": {"aws": {}, "aws": {}}}"#).is_err()
+        );
     }
 }

@@ -1,4 +1,4 @@
-//! kleya binary entry point.
+//! `kleya` unified CLI entry point.
 
 use clap::Parser as _;
 use std::process::ExitCode;
@@ -8,15 +8,6 @@ use kleya_cli::{clap_args, dispatch, exit_code, logging};
 
 fn main() -> ExitCode {
     let cli = clap_args::Cli::parse();
-    if matches!(
-        cli.command,
-        clap_args::Cmd::Daemon {
-            action: clap_args::DaemonCommand::Serve
-        }
-    ) {
-        // Nothing of the daemon's own is open yet, not even the runtime.
-        kleya_cli::remote::broker::close_inherited();
-    }
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build();

@@ -1,23 +1,32 @@
+//! Unified CLI argument tree for `kleya`.
+
+#![allow(clippy::doc_markdown)]
+
 use clap::{Args, Parser, Subcommand, ValueEnum};
+use std::path::PathBuf;
 
 #[derive(Parser, Debug)]
-#[command(name = "kleya", version, about = "Bootstrap AWS spot dev boxes")]
+#[command(
+    name = "kleya",
+    version,
+    about = "Unified human and agent CLI for Kleya Nodes, Spaces, and capabilities"
+)]
 pub struct Cli {
     #[command(subcommand)]
     pub command: Cmd,
     /// Load this file instead of searching for configuration
     #[arg(long, global = true, hide_env_values = true, env = "KLEYA_CONFIG")]
     pub config: Option<String>,
-    /// Select an AWS profile ahead of `KLEYA_PROFILE`, `AWS_PROFILE` and file defaults. Does not verify identity.
+    /// Pass-through provider profile forwarded to the active compute plugin
     #[arg(long, global = true, hide_env_values = true, env = "KLEYA_PROFILE")]
     pub profile: Option<String>,
-    /// Override the configured AWS region
+    /// Pass-through provider region forwarded to the active compute plugin
     #[arg(long, global = true, hide_env_values = true, env = "KLEYA_REGION")]
     pub region: Option<String>,
-    /// Select the compute provider (aws only)
+    /// Select the compute provider plugin (e.g. aws, hetzner, gcp)
     #[arg(long, global = true, hide_env_values = true, env = "KLEYA_PROVIDER")]
     pub provider: Option<String>,
-    /// Refuse to run under any other AWS account. Set by local terminal handoff
+    /// Pin the verified provider scope across child harness spawns
     #[arg(
         long,
         global = true,
@@ -49,166 +58,138 @@ pub enum LogFormat {
 
 #[derive(Subcommand, Debug)]
 pub enum Cmd {
-    /// Inspect or stop the local iroh connection daemon
+    /// Inspect, stop, or print the fingerprint of local kleyad
     Daemon {
         #[command(subcommand)]
         action: DaemonCommand,
     },
-    /// Run the Linux development service or print its fingerprint
-    Service {
+    /// Manage Tier 1 capabilities locally or on a paired Node
+    Cap {
         #[command(subcommand)]
-        action: Option<ServiceCommand>,
+        action: CapCommand,
     },
-    /// Control a managed box over authenticated iroh streams
-    Remote {
-        #[command(subcommand)]
-        action: RemoteCommand,
-    },
-    /// Manage launch templates
-    Template {
-        #[command(subcommand)]
-        action: TemplateCmd,
-    },
-    /// Launch one development instance and wait for Running
+    /// Launch a cloud Node via the active compute provider plugin
     Launch(LaunchArgs),
-    /// List managed instances
+    /// List Kleya-managed Nodes from the active compute provider
     List(ListArgs),
-    /// Open a service shell or attach to a legacy SSH box
+    /// Open an interactive shell on a paired Node over kleyad
     Connect(ConnectArgs),
-    /// Terminate one instance (confirmation defaults to no)
+    /// Gracefully release Spaces and terminate a Node
     Terminate(TerminateArgs),
+    /// Control paired Nodes and manage compute provider plugins
+    Node {
+        #[command(subcommand)]
+        action: NodeCommand,
+    },
+    /// Manage encrypted Spaces, workspaces, artifacts, and commit signing
+    Space {
+        #[command(subcommand)]
+        action: SpaceCommand,
+    },
     /// Inspect local configuration
     Config {
         #[command(subcommand)]
         action: ConfigCmd,
     },
-    /// Print shell completion script for the requested shell.
+    /// Print shell completion script for the requested shell
     Completions(CompletionsArgs),
-    /// Replace this kleya with the newest release (confirmation defaults to no)
+    /// Update kleya, kleyad, and installed capability/provider binaries
     #[command(visible_alias = "upgrade")]
     Update(UpdateArgs),
 }
 
-#[derive(Args, Debug)]
-pub struct UpdateArgs {
-    /// Report the installed and the newest version and change nothing
-    #[arg(long, conflicts_with = "yes")]
-    pub check: bool,
-    /// Skip confirmation and replace the executable
-    #[arg(long, short = 'y')]
-    pub yes: bool,
-    /// Consider prereleases. A prerelease build always does
-    #[arg(long, conflicts_with = "release")]
-    pub pre: bool,
-    /// Install this release, such as 0.1.0 or v0.1.0-rc.5, even if it is older
-    #[arg(long = "version", value_name = "VERSION")]
-    pub release: Option<String>,
-}
-
-#[derive(Args, Debug)]
-pub struct CompletionsArgs {
-    /// Target shell (bash, zsh, fish, elvish, powershell).
-    #[arg(value_enum)]
-    pub shell: clap_complete::Shell,
+#[derive(Subcommand, Debug)]
+pub enum DaemonCommand {
+    /// Print whether local kleyad is running and its registered capabilities
+    Status,
+    /// Stop the local kleyad daemon cleanly
+    Stop,
+    /// Print the durable composite BLAKE3 host fingerprint
+    Fingerprint,
 }
 
 #[derive(Subcommand, Debug)]
-pub enum TemplateCmd {
-    /// Create a launch template
-    Create(TemplateCreateArgs),
-    /// Create a version and promote it to default
-    Update(TemplateUpdateArgs),
-    /// List launch templates
-    List(TemplateListArgs),
-    /// Delete a template (confirmation defaults to no)
-    Delete {
-        /// Template name to delete
-        name: String,
-        /// Skip confirmation and delete immediately
+pub enum CapCommand {
+    /// List installed and running capabilities locally or on a Node
+    List {
+        /// Query a paired remote Node instead of the local host
         #[arg(long)]
-        yes: bool,
+        node: Option<String>,
+        /// Print a versioned JSON envelope instead of a table
+        #[arg(long)]
+        json: bool,
     },
-}
-
-#[derive(Args, Debug)]
-pub struct TemplateCreateArgs {
-    /// Launch template name
-    #[arg(long)]
-    pub name: String,
-    /// AMI ID instead of the configured image
-    #[arg(long)]
-    pub ami: Option<String>,
-    /// Override the configured instance type
-    #[arg(long)]
-    pub instance_type: Option<String>,
-    /// Override the configured EC2 key name
-    #[arg(long)]
-    pub key_name: Option<String>,
-    /// Read a UTF-8 bootstrap script instead of rendering the embedded script
-    #[arg(long)]
-    pub user_data: Option<String>,
-}
-
-#[derive(Args, Debug)]
-pub struct TemplateUpdateArgs {
-    /// Launch template name
-    #[arg(long)]
-    pub name: String,
-    /// AMI ID instead of the configured image
-    #[arg(long)]
-    pub ami: Option<String>,
-    /// Override the configured instance type
-    #[arg(long)]
-    pub instance_type: Option<String>,
-    /// Override the configured EC2 key name
-    #[arg(long)]
-    pub key_name: Option<String>,
-    /// Read a UTF-8 bootstrap script instead of rendering the embedded script
-    #[arg(long)]
-    pub user_data: Option<String>,
-}
-
-#[derive(Args, Debug, Default)]
-pub struct TemplateListArgs {
-    /// Print the versioned JSON envelope instead of rows
-    #[arg(long)]
-    pub json: bool,
+    /// Install and enable a Tier 1 capability (e.g. nodes, spaces)
+    Enable {
+        /// Capability name to enable
+        capability: String,
+        /// Target a paired remote Node instead of the local host
+        #[arg(long)]
+        node: Option<String>,
+    },
+    /// Stop and disable a Tier 1 capability without deleting user data
+    Disable {
+        /// Capability name to disable
+        capability: String,
+        /// Target a paired remote Node instead of the local host
+        #[arg(long)]
+        node: Option<String>,
+        /// Force stop even if active Space leases cannot flush
+        #[arg(long)]
+        force: bool,
+    },
+    /// Update one or all enabled capability binaries
+    Update {
+        /// Optional capability name (updates all enabled if omitted)
+        capability: Option<String>,
+        /// Target a paired remote Node instead of the local host
+        #[arg(long)]
+        node: Option<String>,
+    },
 }
 
 #[derive(Args, Debug)]
 #[allow(clippy::struct_excessive_bools)]
 pub struct LaunchArgs {
-    #[command(flatten)]
-    pub service_options: ServiceOptions,
-    #[command(flatten)]
-    pub attachment: crate::attachment::Attachment,
-    /// Use or create this launch template with --ssh
-    #[arg(long)]
-    pub template: Option<String>,
-    /// Set the instance name instead of generating one
+    /// Set the Node name instead of generating one
     #[arg(long)]
     pub name: Option<String>,
-    /// Override the instance type for this launch
+    /// Override the compute instance type for this launch
     #[arg(long)]
     pub instance_type: Option<String>,
-    /// Select the service market. With --ssh, on-demand leaves the template market unchanged
+    /// Select the compute market (spot or on-demand)
     #[arg(long, value_enum)]
     pub market: Option<Market>,
-    /// Open a terminal after bootstrap (iroh by default, SSH with --ssh)
+    /// Open an interactive shell after bootstrap completes
     #[arg(long)]
     pub connect: bool,
-    /// Wait for authenticated bootstrap readiness even without attachment
+    /// Wait for authenticated Node readiness even without --connect
     #[arg(long)]
     pub wait_bootstrap: bool,
-    /// Skip readiness for service launches without work. With --ssh --connect, wait only for TCP port 22 unless --wait-bootstrap is set
+    /// Skip readiness wait when launching without --connect or work
     #[arg(long)]
     pub no_wait_bootstrap: bool,
-    /// Print the plan without provisioning. May query SSM for the AMI
+    /// Print the provider launch plan without provisioning
     #[arg(long)]
     pub dry_run: bool,
-    /// With --ssh, delete and replace an orphaned cloud key when its local private key is missing
+    /// Enrollment ceremony: workload secret (default) or out-of-band fingerprint
+    #[arg(long, value_enum)]
+    pub enrollment: Option<EnrollmentArg>,
+    /// Apply persistent machine settings from a JSON document
     #[arg(long)]
-    pub regenerate_key: bool,
+    pub machine: Option<PathBuf>,
+    /// Run a local job document after machine configuration
+    #[arg(long)]
+    pub remote_job: Option<PathBuf>,
+    /// Attach this Space to the launched Node in a single pass
+    #[arg(long)]
+    pub space: Option<String>,
+    /// Workspace to attach when --space is specified
+    #[arg(long, requires = "space")]
+    pub ws: Option<String>,
+    /// Offline lease mode when attaching a Space workspace
+    #[arg(long, value_enum, requires = "space")]
+    pub lease_mode: Option<LeaseModeArg>,
 }
 
 #[derive(Copy, Clone, Debug, ValueEnum)]
@@ -217,40 +198,491 @@ pub enum Market {
     OnDemand,
 }
 
+#[derive(Clone, Copy, Debug, ValueEnum)]
+pub enum EnrollmentArg {
+    Secret,
+    Fingerprint,
+}
+
+#[derive(Clone, Copy, Debug, ValueEnum)]
+pub enum LeaseModeArg {
+    Strict,
+    Optimistic,
+}
+
+#[derive(Clone, Copy, Debug, ValueEnum)]
+pub enum NodeKindArg {
+    AwsEc2,
+    BareMetal,
+    Macos,
+    Container,
+}
+
+#[derive(Clone, Copy, Debug, ValueEnum)]
+pub enum KeyStoreArg {
+    MacosKeychain,
+    WindowsCredentialManager,
+    Op,
+    File,
+}
+
+#[derive(Clone, Copy, Debug, ValueEnum)]
+pub enum VcsModeArg {
+    Git,
+    Jj,
+    Both,
+}
+
 #[derive(Args, Debug)]
 pub struct ListArgs {
-    /// Print the versioned JSON envelope instead of rows
+    /// Print a versioned JSON envelope instead of rows
     #[arg(long)]
     pub json: bool,
 }
 
 #[derive(Args, Debug)]
 pub struct ConnectArgs {
-    #[command(flatten)]
-    pub attachment: crate::attachment::Attachment,
-    /// Managed name or instance ID
-    pub name: String,
-    /// Resolve instance and local key, then print the SSH command without connecting
-    #[arg(long)]
-    pub print: bool,
-    /// Start a shell without tmux
-    #[arg(long)]
-    pub no_tmux: bool,
-    /// Override the tmux session (1–63 lowercase letters, digits, underscores or hyphens)
-    #[arg(long)]
-    pub tmux_session: Option<String>,
-    /// Resolve this instance ID directly instead of looking up the positional target
-    #[arg(long, name = "instance-id")]
-    pub instance_id: Option<String>,
+    /// Managed Node name or provider ID
+    pub handle: String,
 }
 
 #[derive(Args, Debug)]
 pub struct TerminateArgs {
-    /// Managed name or direct i- ID (no ownership check for IDs)
-    pub name: String,
+    /// Managed Node name or provider ID
+    pub handle: String,
     /// Skip confirmation and terminate immediately
     #[arg(long)]
     pub yes: bool,
+}
+
+#[derive(Subcommand, Debug)]
+pub enum NodeCommand {
+    /// Manage out-of-process compute provider plugins (kleya-node-<provider>)
+    Provider {
+        #[command(subcommand)]
+        action: ProviderCommand,
+    },
+    /// Replace persistent machine configuration from a JSON document
+    Configure {
+        /// Paired Node name or host ID
+        handle: String,
+        /// Local RemoteMachine JSON file
+        file: PathBuf,
+    },
+    /// Run a job snapshot and its optional local Bash script
+    Apply {
+        /// Paired Node name or host ID
+        handle: String,
+        /// Local RemoteJob JSON file
+        file: PathBuf,
+    },
+    /// Run one program on a Node with separate stdin, stdout, and stderr
+    Exec {
+        /// Paired Node name or host ID
+        handle: String,
+        /// Remote executable and literal arguments
+        #[arg(last = true, required = true)]
+        argv: Vec<String>,
+    },
+    /// Supervise a coding harness on a Node until it exits or disconnects
+    Harness {
+        /// Paired Node name or host ID
+        handle: String,
+        /// Allocate a PTY with merged output and terminal resize
+        #[arg(long)]
+        pty: bool,
+        /// Optional Space name to enter before starting the harness
+        #[arg(long)]
+        space: Option<String>,
+        /// Optional workspace name inside --space
+        #[arg(long, requires = "space")]
+        ws: Option<String>,
+        /// Remote executable and literal arguments
+        #[arg(last = true, required = true)]
+        argv: Vec<String>,
+    },
+    /// Launch a remote or local external terminal adapter session
+    Terminal {
+        /// Paired Node name or host ID
+        handle: String,
+        /// Launch in a local terminal using this adapter JSON file
+        #[arg(long)]
+        local_adapter: Option<PathBuf>,
+        /// Remote executable and literal arguments
+        #[arg(last = true, required = true)]
+        argv: Vec<String>,
+    },
+    /// Pair a Node by out-of-band BLAKE3 fingerprint (cloud or bare-metal)
+    #[command(override_usage = "kleya node enroll [OPTIONS] <HANDLE>\n       --fingerprint <HEX>")]
+    Enroll {
+        /// Node name or host ID
+        handle: String,
+        /// Full 64-hex BLAKE3 host fingerprint obtained out-of-band
+        #[arg(long, value_name = "HEX")]
+        fingerprint: String,
+        /// Explicit 64-hex iroh EndpointId (for bare-metal/macOS Nodes)
+        #[arg(long, value_name = "HEX")]
+        endpoint: Option<String>,
+        /// Node environment class for manual enrollments
+        #[arg(long, value_enum, default_value_t = NodeKindArg::BareMetal)]
+        node_kind: NodeKindArg,
+    },
+    /// Revoke this controller's HostBinding on a paired Node
+    Revoke {
+        /// Paired Node name or host ID
+        handle: String,
+    },
+    /// Copy one regular file between local host and Node, verified by BLAKE3
+    Copy {
+        /// Paired Node name or host ID
+        handle: String,
+        /// Source file (prefix with ':' for a path on the Node)
+        source: String,
+        /// Destination path (prefix with ':' for a path on the Node)
+        dest: String,
+        /// Overwrite an existing destination file
+        #[arg(long)]
+        force: bool,
+        /// Resume an interrupted download from DEST.kleya-part
+        #[arg(long)]
+        resume: bool,
+    },
+    /// Push a verified kleya-noded update to a paired Node
+    Update {
+        /// Paired Node name or host ID
+        handle: String,
+        /// Push this Linux executable instead of the matching release
+        #[arg(long, value_name = "FILE")]
+        binary: Option<PathBuf>,
+    },
+}
+
+#[derive(Subcommand, Debug)]
+pub enum ProviderCommand {
+    /// List installed compute provider plugins discovered in bin_dir
+    List {
+        /// Print a versioned JSON envelope instead of rows
+        #[arg(long)]
+        json: bool,
+    },
+    /// Download and verify (or validate) a compute provider plugin
+    Enable {
+        /// Provider plugin name (e.g. aws)
+        provider: String,
+    },
+    /// Disable a compute provider plugin without deleting cloud state
+    Disable {
+        /// Provider plugin name
+        provider: String,
+    },
+    /// Update one or all installed compute provider plugins
+    Update {
+        /// Optional provider plugin name (updates all if omitted)
+        provider: Option<String>,
+    },
+}
+
+#[derive(Subcommand, Debug)]
+pub enum SpaceCommand {
+    /// Initialize a new encrypted Space and store its root KeyEnvelope
+    Init {
+        /// Local Space handle
+        name: String,
+        /// S3 bucket name
+        #[arg(long)]
+        bucket: String,
+        /// Optional key prefix within the bucket
+        #[arg(long, default_value = "")]
+        prefix: String,
+        /// Optional custom S3-compatible endpoint URL
+        #[arg(long)]
+        endpoint_url: Option<String>,
+        /// Optional S3 region name
+        #[arg(long)]
+        region: Option<String>,
+        /// Keyring backend storing the root KeyEnvelope
+        #[arg(long, value_enum, default_value_t = KeyStoreArg::File)]
+        key_store: KeyStoreArg,
+        /// Selector required when --key-store op is used
+        #[arg(long)]
+        key_selector: Option<String>,
+        /// Enabled VCS mode for this Space
+        #[arg(long, value_enum, default_value_t = VcsModeArg::Both)]
+        vcs: VcsModeArg,
+        /// Local NVMe cache LRU budget in GiB
+        #[arg(long, default_value_t = 20)]
+        cache_max_gib: u32,
+        /// Disable unattended per-(workspace, epoch) commit signing
+        #[arg(long)]
+        no_commit_signing: bool,
+        /// Default commit author name
+        #[arg(long)]
+        author_name: Option<String>,
+        /// Default commit author email
+        #[arg(long)]
+        author_email: Option<String>,
+    },
+    /// Mount a Space locally via kleya-spaced and loopback NFSv3
+    Mount {
+        /// Space handle
+        name: String,
+        /// Target local mountpoint directory
+        #[arg(long)]
+        mountpoint: Option<PathBuf>,
+        /// Optional workspace to attach immediately on mount
+        #[arg(long)]
+        ws: Option<String>,
+        /// Offline lease mode when attaching a workspace
+        #[arg(long, value_enum, default_value_t = LeaseModeArg::Strict)]
+        lease_mode: LeaseModeArg,
+    },
+    /// Flush dirty snapshots, release leases, and unmount a local Space
+    Unmount {
+        /// Space handle
+        name: String,
+        /// Force unmount even if flush fails
+        #[arg(long)]
+        force: bool,
+        /// Skip S3 lease release while offline
+        #[arg(long)]
+        offline: bool,
+    },
+    /// Show mount, lease, and peer status for a Space
+    Status {
+        /// Space handle
+        name: String,
+        /// Print a versioned JSON envelope instead of text
+        #[arg(long)]
+        json: bool,
+    },
+    /// Manage Space workspaces and exclusive leases
+    Ws {
+        #[command(subcommand)]
+        action: SpaceWsCommand,
+    },
+    /// Mint a SpaceGrant and attach a Space to a paired remote Node
+    Attach {
+        /// Space handle
+        name: String,
+        /// Paired Node name or host ID
+        #[arg(long)]
+        node: String,
+        /// Workspace to attach on the Node
+        #[arg(long)]
+        ws: Option<String>,
+        /// Remote mountpoint override
+        #[arg(long)]
+        mountpoint: Option<String>,
+        /// Offline lease continuation mode
+        #[arg(long, value_enum, default_value_t = LeaseModeArg::Strict)]
+        lease_mode: LeaseModeArg,
+        /// Grant validity window in hours
+        #[arg(long, default_value_t = 24)]
+        grant_ttl_hours: u64,
+    },
+    /// Manage host-local scratch directories inside a Space
+    Scratch {
+        #[command(subcommand)]
+        action: SpaceScratchCommand,
+    },
+    /// Publish, list, or fetch content-addressed artifacts in a Space
+    Artifact {
+        #[command(subcommand)]
+        action: SpaceArtifactCommand,
+    },
+    /// Sync or revoke memory-only session credentials inside a Space
+    Creds {
+        #[command(subcommand)]
+        action: SpaceCredsCommand,
+    },
+    /// Verify a commit's hybrid PQ attestation and OpenSSH SSHSIG chain
+    VerifyCommit {
+        /// Space handle
+        name: String,
+        /// Git or Jujutsu revision specifier
+        rev: String,
+        /// Print a versioned JSON envelope instead of text
+        #[arg(long)]
+        json: bool,
+    },
+    /// OpenSSH ssh-keygen -Y compatible commit signing shim for git and jj
+    SignCommit(SignCommitArgs),
+    /// Run a child command with scoped Space workspace credentials
+    #[command(override_usage = "kleya space exec [OPTIONS] --ws <WS> <NAME>\n       -- <ARGV>...")]
+    Exec {
+        /// Space handle
+        name: String,
+        /// Target leased workspace
+        #[arg(long)]
+        ws: String,
+        /// Executable and literal arguments
+        #[arg(last = true, required = true)]
+        argv: Vec<String>,
+    },
+    /// Garbage-collect unreachable Space snapshots and packlets
+    Gc {
+        /// Space handle
+        name: String,
+        /// Report reclaimable objects without deleting them
+        #[arg(long)]
+        dry_run: bool,
+    },
+    /// Inspect or stop a Space's local kleya-spaced daemon
+    Daemon {
+        #[command(subcommand)]
+        action: SpaceDaemonCommand,
+    },
+}
+
+#[derive(Subcommand, Debug)]
+pub enum SpaceWsCommand {
+    /// Create or attach a workspace inside a mounted Space
+    Attach {
+        /// Space handle
+        name: String,
+        /// Workspace handle
+        ws: String,
+        /// Offline lease mode
+        #[arg(long, value_enum, default_value_t = LeaseModeArg::Strict)]
+        lease_mode: LeaseModeArg,
+        /// Explicitly take over an existing lease from another host
+        #[arg(long)]
+        takeover: bool,
+    },
+    /// Gracefully flush and release a leased workspace
+    Release {
+        /// Space handle
+        name: String,
+        /// Workspace handle
+        ws: String,
+    },
+    /// List workspaces currently leased on this host
+    List {
+        /// Space handle
+        name: String,
+        /// Print a versioned JSON envelope instead of rows
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+#[derive(Subcommand, Debug)]
+pub enum SpaceScratchCommand {
+    /// Print the host-local scratch path for a mounted Space
+    Path {
+        /// Space handle
+        name: String,
+    },
+    /// Remove files under the host-local scratch directory
+    Clean {
+        /// Space handle
+        name: String,
+    },
+}
+
+#[derive(Subcommand, Debug)]
+pub enum SpaceArtifactCommand {
+    /// Copy a local file into the Space's union-cas artifacts directory
+    Publish {
+        /// Space handle
+        name: String,
+        /// Source file path on disk
+        file: PathBuf,
+        /// Artifact key/path within the artifacts slice
+        #[arg(long)]
+        key: Option<String>,
+    },
+    /// List artifacts published in a mounted Space
+    List {
+        /// Space handle
+        name: String,
+        /// Print a versioned JSON envelope instead of rows
+        #[arg(long)]
+        json: bool,
+    },
+    /// Copy a published artifact out of a mounted Space
+    #[command(override_usage = "kleya space artifact get [OPTIONS] <NAME> <KEY>\n       <DEST>")]
+    Get {
+        /// Space handle
+        name: String,
+        /// Artifact relative path inside artifacts/
+        key: String,
+        /// Destination local file path
+        dest: PathBuf,
+    },
+}
+
+#[derive(Subcommand, Debug)]
+pub enum SpaceCredsCommand {
+    /// Authorize session presets and install a root-signed SealedCredentials packet
+    #[command(
+        override_usage = "kleya space creds sync [OPTIONS] <NAME>\n       --preset <PRESETS>"
+    )]
+    Sync {
+        /// Space handle
+        name: String,
+        /// Credential presets to authorize (e.g. aws, github, agent, gcp, azure, cloudflare, git)
+        #[arg(long = "preset", required = true)]
+        presets: Vec<String>,
+        /// Also persist grants/current.sealed to S3
+        #[arg(long)]
+        persist_s3: bool,
+        /// Deliver credentials to a paired remote Node instead of local kleya-spaced
+        #[arg(long)]
+        node: Option<String>,
+    },
+    /// Zeroize cached credentials inside kleya-spaced and revoke them
+    Revoke {
+        /// Space handle
+        name: String,
+        /// Revoke on a paired remote Node instead of local kleya-spaced
+        #[arg(long)]
+        node: Option<String>,
+    },
+}
+
+#[derive(Subcommand, Debug)]
+pub enum SpaceDaemonCommand {
+    /// Print status of a Space's local kleya-spaced daemon
+    Status {
+        /// Space handle
+        name: String,
+    },
+    /// Stop a Space's local kleya-spaced daemon
+    Stop {
+        /// Space handle
+        name: String,
+        /// Force stop without flushing
+        #[arg(long)]
+        force: bool,
+    },
+}
+
+#[derive(Args, Debug)]
+pub struct SignCommitArgs {
+    /// OpenSSH ssh-keygen -Y operation (sign, verify, check-novalidate, find-principals)
+    #[arg(short = 'Y', value_name = "OP")]
+    pub operation: String,
+    /// Signing key marker or allowed_signers file path
+    #[arg(short = 'f', value_name = "FILE")]
+    pub key_file: Option<PathBuf>,
+    /// OpenSSH signature namespace (e.g. git)
+    #[arg(short = 'n', value_name = "NAMESPACE", default_value = "git")]
+    pub namespace: String,
+    /// Signature file path (for verify / check-novalidate / find-principals)
+    #[arg(short = 's', value_name = "SIGFILE")]
+    pub sig_file: Option<PathBuf>,
+    /// Signer principal identity (for verify)
+    #[arg(short = 'I', value_name = "PRINCIPAL")]
+    pub principal: Option<String>,
+    /// Target Space handle override (also read from KLEYA_SPACE)
+    #[arg(long, env = "KLEYA_SPACE", hide_env_values = true)]
+    pub space: Option<String>,
+    /// Target workspace override (also read from KLEYA_WORKSPACE)
+    #[arg(long, env = "KLEYA_WORKSPACE", hide_env_values = true)]
+    pub ws: Option<String>,
+    /// Payload file path (reads stdin when omitted)
+    pub files: Vec<PathBuf>,
 }
 
 #[derive(Subcommand, Debug)]
@@ -261,150 +693,29 @@ pub enum ConfigCmd {
     Path,
 }
 
-#[derive(Clone, Copy, Debug, ValueEnum)]
-pub enum EnrollmentArg {
-    Secret,
-    Fingerprint,
+#[derive(Args, Debug)]
+pub struct CompletionsArgs {
+    /// Target shell (bash, zsh, fish, elvish, powershell)
+    #[arg(value_enum)]
+    pub shell: clap_complete::Shell,
 }
 
-#[derive(Args, Debug, Default)]
-pub struct ServiceOptions {
-    /// Use persistent iroh service mode (default). Requires outbound access to relays
-    #[arg(long, conflicts_with = "ssh")]
-    pub service: bool,
-    /// Opt into legacy template provisioning, SSH keys and TCP port 22
+#[derive(Args, Debug)]
+#[allow(clippy::struct_excessive_bools)]
+pub struct UpdateArgs {
+    /// Report the update plan without downloading or replacing files
+    #[arg(long, conflicts_with = "yes")]
+    pub check: bool,
+    /// Skip confirmation and replace binaries
+    #[arg(long, short = 'y')]
+    pub yes: bool,
+    /// Consider prereleases even from a stable build
+    #[arg(long, conflicts_with = "release")]
+    pub pre: bool,
+    /// Install a specific release version (e.g. 0.1.0 or v0.1.0-rc.7)
+    #[arg(long = "version", value_name = "VERSION")]
+    pub release: Option<String>,
+    /// Print the UpdatePlan as a versioned JSON envelope
     #[arg(long)]
-    pub ssh: bool,
-    /// Use a single-use secret (default) or independently verify a service fingerprint
-    #[arg(long, value_enum, conflicts_with = "ssh")]
-    pub enrollment: Option<EnrollmentArg>,
-    /// Replace persistent settings on the box from a JSON document
-    #[arg(long, conflicts_with = "ssh")]
-    pub machine: Option<std::path::PathBuf>,
-    /// Run this local job document after machine configuration, before optional attachment
-    #[arg(long, conflicts_with = "ssh")]
-    pub remote_job: Option<std::path::PathBuf>,
-}
-
-#[derive(Subcommand, Debug)]
-pub enum DaemonCommand {
-    /// Print whether the local daemon is running
-    Status,
-    /// Close idle connections and exit the local daemon
-    Stop,
-    /// Run the local daemon in the foreground
-    #[command(hide = true)]
-    Serve,
-}
-
-#[derive(Subcommand, Debug)]
-pub enum ServiceCommand {
-    /// Print the installed service identity fingerprint
-    Fingerprint,
-    /// Print the revision this executable is built from
-    Revision,
-}
-
-#[derive(Subcommand, Debug)]
-pub enum RemoteCommand {
-    /// Replace the active machine revision from a JSON document
-    Configure {
-        /// Managed instance name or ID
-        handle: String,
-        /// Local JSON file
-        file: std::path::PathBuf,
-    },
-    /// Run a snapshot of a job and its optional local Bash script
-    Apply {
-        /// Managed instance name or ID
-        handle: String,
-        /// Local JSON file
-        file: std::path::PathBuf,
-    },
-    /// Run one program with separate stdin, stdout and stderr
-    Exec {
-        /// Managed instance name or ID
-        handle: String,
-        #[arg(last = true, required = true)]
-        /// Remote executable and literal arguments
-        argv: Vec<String>,
-    },
-    /// Supervise a coding harness until it exits or the controller disconnects
-    Harness {
-        /// Managed instance name or ID
-        handle: String,
-        #[arg(long)]
-        /// Use a PTY with merged output and terminal resize
-        pty: bool,
-        #[arg(last = true, required = true)]
-        /// Remote executable and literal arguments
-        argv: Vec<String>,
-    },
-    /// Create an external terminal session (remote adapter by default)
-    Terminal {
-        /// Managed instance name or ID
-        handle: String,
-        #[arg(long)]
-        /// Launch in a local terminal using this adapter JSON file
-        local_adapter: Option<std::path::PathBuf>,
-        #[arg(last = true, required = true)]
-        /// Remote executable and literal arguments
-        argv: Vec<String>,
-    },
-    /// Verify an independently obtained BLAKE3 fingerprint for a pending launch
-    #[command(
-        override_usage = "kleya remote enroll [OPTIONS] <HANDLE>\n       --fingerprint <HEX>"
-    )]
-    Enroll {
-        /// Managed instance name or ID
-        handle: String,
-        #[arg(long, value_name = "HEX")]
-        /// Full BLAKE3 fingerprint from a trusted channel
-        fingerprint: String,
-    },
-    /// Disable service access on a paired box
-    Revoke {
-        /// Managed instance name or ID
-        handle: String,
-    },
-    /// Copy one regular file from or to the box, verified by BLAKE3
-    Copy {
-        /// Managed instance name or ID
-        handle: String,
-        /// Source file. A leading colon marks a path on the box
-        source: String,
-        /// Destination file or directory. A leading colon marks a path on the box
-        dest: String,
-        #[arg(long)]
-        /// Replace an existing destination file
-        force: bool,
-        #[arg(long)]
-        /// Keep an interrupted copy from the box as DEST.kleya-part and continue from it
-        resume: bool,
-    },
-    /// Replace the service on a paired box with the one of this kleya's revision
-    Update {
-        /// Managed instance name or ID
-        handle: String,
-        #[arg(long, value_name = "FILE")]
-        /// Push this Linux executable instead of the release of this version
-        binary: Option<std::path::PathBuf>,
-    },
-}
-
-impl RemoteCommand {
-    #[must_use]
-    pub fn handle(&self) -> &str {
-        match self {
-            Self::Configure { handle, .. }
-            | Self::Apply { handle, .. }
-            | Self::Exec { handle, .. }
-            | Self::Harness { handle, .. }
-            | Self::Terminal { handle, .. }
-            | Self::Enroll { handle, .. }
-            | Self::Copy { handle, .. }
-            | Self::Update { handle, .. }
-            | Self::Revoke { handle } => handle,
-        }
-    }
+    pub json: bool,
 }

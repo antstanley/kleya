@@ -37,6 +37,127 @@ pub trait ControllerSealer: Send + Sync {
     async fn seal(&self, context: &SealContext<'_>, secret: &[u8; 32]) -> Result<Vec<u8>>;
 }
 
+/// Out-of-process stdio JSON-RPC sealer invoking `<bin_dir>/kleya-node-<provider>` (`enrollment-seal`).
+#[derive(Debug, Clone)]
+pub struct ProcessControllerSealer {
+    bin_dir: PathBuf,
+    provider: PluginName,
+    delivery_key: String,
+    provider_config: serde_json::Value,
+    timeout: Duration,
+}
+
+impl ProcessControllerSealer {
+    /// Construct a trusted sealer looking up `kleya-node-<provider>` inside `bin_dir`.
+    #[must_use]
+    pub fn new(
+        bin_dir: PathBuf,
+        provider: PluginName,
+        delivery_key: String,
+        provider_config: serde_json::Value,
+    ) -> Self {
+        Self {
+            bin_dir,
+            provider,
+            delivery_key,
+            provider_config,
+            timeout: Duration::from_secs(ENROLL_HELPER_TIMEOUT_SECONDS),
+        }
+    }
+
+    fn binary_name(&self) -> String {
+        format!("kleya-node-{}", self.provider.as_str())
+    }
+}
+
+#[async_trait]
+impl ControllerSealer for ProcessControllerSealer {
+    async fn seal(&self, context: &SealContext<'_>, secret: &[u8; 32]) -> Result<Vec<u8>> {
+        let exe = verify_trusted_executable(&self.bin_dir, &self.binary_name())?;
+        let secret_b64 = Zeroizing::new(STANDARD.encode(secret));
+        let req = serde_json::json!({
+            "kind": "enrollment-seal",
+            "id": 1u64,
+            "protocol": "node-provider/v1",
+            "delivery_key": self.delivery_key,
+            "host_id": context.host_id,
+            "nonce": context.nonce,
+            "controller": context.controller,
+            "node_endpoint": context.node_endpoint,
+            "secret_b64": secret_b64.as_str(),
+            "provider_config": self.provider_config,
+        });
+        let mut payload = Zeroizing::new(
+            serde_json::to_vec(&req).map_err(|_| failure("cannot encode enrollment-seal"))?,
+        );
+        payload.push(b'\n');
+
+        let mut child = Command::new(&exe)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .kill_on_drop(true)
+            .spawn()?;
+        let mut stdin = child
+            .stdin
+            .take()
+            .ok_or_else(|| failure("provider sealer missing stdin"))?;
+        let mut stdout = child
+            .stdout
+            .take()
+            .ok_or_else(|| failure("provider sealer missing stdout"))?;
+
+        let exchange = async {
+            stdin.write_all(&payload).await?;
+            let _ = stdin.shutdown().await;
+            drop(stdin);
+            let mut out = Vec::new();
+            let mut limited = (&mut stdout).take((ENROLL_HELPER_OUTPUT_BYTES_MAX + 1) as u64);
+            limited.read_to_end(&mut out).await?;
+            let _ = child.wait().await;
+            if out.len() > ENROLL_HELPER_OUTPUT_BYTES_MAX {
+                return Err(failure("provider sealer output exceeded 64 KiB cap"));
+            }
+            let text = std::str::from_utf8(&out)
+                .map_err(|_| failure("provider sealer emitted non-UTF-8 output"))?;
+            let line = text
+                .lines()
+                .next()
+                .ok_or_else(|| failure("provider sealer produced empty output"))?;
+            let parsed: serde_json::Value = serde_json::from_str(line)
+                .map_err(|_| failure("invalid JSON from provider sealer"))?;
+            match parsed.get("kind").and_then(serde_json::Value::as_str) {
+                Some("sealed") => {
+                    let env_b64 = parsed
+                        .get("envelope_b64")
+                        .and_then(serde_json::Value::as_str)
+                        .filter(|s| !s.is_empty())
+                        .ok_or_else(|| failure("missing envelope_b64 in sealed reply"))?;
+                    STANDARD
+                        .decode(env_b64)
+                        .map_err(|_| failure("invalid base64 in sealed reply"))
+                }
+                Some("error") => {
+                    let msg = parsed
+                        .get("message")
+                        .and_then(serde_json::Value::as_str)
+                        .unwrap_or("enrollment-seal failed");
+                    Err(Error::PluginFailed {
+                        plugin: self.provider.as_str().to_owned(),
+                        code: "enrollment-seal".into(),
+                        message: msg.to_owned(),
+                    })
+                }
+                _ => Err(failure("unexpected response to enrollment-seal")),
+            }
+        };
+
+        tokio::time::timeout(self.timeout, exchange)
+            .await
+            .map_err(|_| failure("provider sealer timed out"))?
+    }
+}
+
 /// Node-side workload secret opener port (implemented by [`ProcessEnrollOpener`] or test mocks).
 #[async_trait]
 pub trait EnrollOpener: Send + Sync {

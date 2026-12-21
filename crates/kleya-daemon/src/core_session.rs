@@ -11,11 +11,12 @@ use async_trait::async_trait;
 use base64::{engine::general_purpose::STANDARD, Engine as _};
 use kleya_core::{remote::Enrollment, AlpnName, Blake3Digest, Error, IrohEndpointId, Result};
 use kleya_ipc::{
-    BusErrorCode, CoreErrorCode, CoreFrame, HostBinding, HostBindingState, RestartMode, FRAME_MAX,
+    BusErrorCode, CoreErrorCode, CoreFrame, HostBinding, HostBindingState, RemoteCoreOptions,
+    RestartMode, FRAME_MAX,
 };
 use kleya_net::{
     dials::{Held, Places, Plan, Source, WAITING_DIALS_MAX},
-    enroll_helper::{ControllerSealer, EnrollOpener, ProcessEnrollOpener},
+    enroll_helper::{ControllerSealer, EnrollOpener, ProcessControllerSealer, ProcessEnrollOpener},
     handshake::{controller_handshake, node_handshake, ControllerAdmission, CoreControl, Greeted},
     identity::{load_host_binding, random_32, revoke_binding},
     parse_endpoint_id,
@@ -575,8 +576,15 @@ impl DaemonCoreHandler {
         let mut session = if let Some(reused) = self.try_take_parked_session(&binding).await {
             reused
         } else {
-            self.acquire_fresh_controller_session(binding, &bpath, fingerprint, sealer, &router)
-                .await?
+            self.acquire_fresh_controller_session(
+                binding,
+                &bpath,
+                fingerprint,
+                None,
+                sealer,
+                &router,
+            )
+            .await?
         };
 
         let reply = send_controller_core_frame(&mut session, &frame, install_payload).await?;
@@ -599,6 +607,7 @@ impl DaemonCoreHandler {
         mut binding: HostBinding,
         bpath: &Path,
         fingerprint: Option<&str>,
+        target_endpoint: Option<&IrohEndpointId>,
         sealer: Option<&dyn ControllerSealer>,
         router: &Arc<BusRouter>,
     ) -> CoreRpcResult<ParkedSession> {
@@ -615,8 +624,12 @@ impl DaemonCoreHandler {
             return Ok(session);
         }
 
-        // 2. If `node_endpoint` is known, dial the Node directly on `kleya/core/1` and run `controller_handshake`.
-        if let Some(node_ep) = binding.node_endpoint.clone() {
+        // 2. If `node_endpoint` (or explicit `target_endpoint`) is known, dial the Node directly.
+        if let Some(node_ep) = binding
+            .node_endpoint
+            .clone()
+            .or_else(|| target_endpoint.cloned())
+        {
             let ep =
                 parse_endpoint_id(&node_ep).map_err(|e| (BusErrorCode::Invalid, e.to_string()))?;
             let (relay_hint, addr_hints) = router.peer_addr_hints(&ep).unwrap_or((None, vec![]));
@@ -732,6 +745,39 @@ impl DaemonCoreHandler {
                 }
             }
         }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn execute_remote_core_with_target(
+        &self,
+        binding: HostBinding,
+        frame: CoreFrame,
+        fingerprint: Option<&str>,
+        target_endpoint: Option<&IrohEndpointId>,
+        sealer: Option<&dyn ControllerSealer>,
+        install_payload: Option<&[u8]>,
+        router: Arc<BusRouter>,
+    ) -> CoreRpcResult<(HostBinding, CoreFrame)> {
+        binding
+            .validate()
+            .and_then(|()| frame.validate())
+            .map_err(|e| (BusErrorCode::Invalid, e.to_string()))?;
+        let _guard = self.runtime.ctrl_lock.lock().await;
+        let bpath = self.binding_path(&binding);
+        let mut session = self
+            .acquire_fresh_controller_session(
+                binding,
+                &bpath,
+                fingerprint,
+                target_endpoint,
+                sealer,
+                &router,
+            )
+            .await?;
+        let reply = send_controller_core_frame(&mut session, &frame, install_payload).await?;
+        let final_binding = session.binding.clone();
+        self.store_parked_session(session).await;
+        Ok((final_binding, reply))
     }
 }
 
@@ -855,13 +901,80 @@ impl CoreSessionHandler for DaemonCoreHandler {
         &self,
         binding: HostBinding,
         frame: CoreFrame,
+        options: RemoteCoreOptions,
         router: Arc<BusRouter>,
-    ) -> std::result::Result<CoreFrame, (BusErrorCode, String)> {
-        let (_updated, reply) = self
-            .execute_remote_core_frame(binding, frame, None, None, None, router)
-            .await?;
-        Ok(reply)
+    ) -> std::result::Result<(HostBinding, CoreFrame), (BusErrorCode, String)> {
+        if !options.direct_addrs.is_empty() {
+            if let Some(ep_id) = binding
+                .node_endpoint
+                .as_ref()
+                .or(options.target_endpoint.as_ref())
+                .and_then(|id| parse_endpoint_id(id).ok())
+            {
+                router.set_peer_addr_hints(ep_id, None, options.direct_addrs.clone());
+            }
+        }
+        let install_bytes = match options.install_binary_path.as_deref() {
+            Some(path) => Some(read_install_binary_payload(Path::new(path))?),
+            None => None,
+        };
+        let sealer_holder = if binding.state == HostBindingState::Pending
+            && binding.enrollment == Enrollment::Secret
+        {
+            match (&self.bin_dir, binding.delivery_key.as_ref()) {
+                (Some(bin_dir), Some(delivery_key)) => Some(ProcessControllerSealer::new(
+                    bin_dir.clone(),
+                    binding.provider.clone(),
+                    delivery_key.clone(),
+                    options
+                        .provider_config
+                        .clone()
+                        .unwrap_or_else(|| serde_json::json!({})),
+                )),
+                _ => None,
+            }
+        } else {
+            None
+        };
+        let sealer_ref = sealer_holder.as_ref().map(|s| s as &dyn ControllerSealer);
+
+        if options.target_endpoint.is_some() && binding.node_endpoint.is_none() {
+            return self
+                .execute_remote_core_with_target(
+                    binding,
+                    frame,
+                    options.fingerprint.as_ref().map(Blake3Digest::as_str),
+                    options.target_endpoint.as_ref(),
+                    sealer_ref,
+                    install_bytes.as_deref(),
+                    router,
+                )
+                .await;
+        }
+        self.execute_remote_core_frame(
+            binding,
+            frame,
+            options.fingerprint.as_ref().map(Blake3Digest::as_str),
+            sealer_ref,
+            install_bytes.as_deref(),
+            router,
+        )
+        .await
     }
+}
+
+fn read_install_binary_payload(path: &Path) -> CoreRpcResult<Vec<u8>> {
+    let max =
+        usize::try_from(kleya_ipc::protocol::CAPABILITY_BINARY_BYTES_MAX).unwrap_or(usize::MAX);
+    let bytes = kleya_net::storage::read_bounded(path, max)
+        .map_err(|e| (BusErrorCode::Invalid, e.to_string()))?;
+    if bytes.is_empty() {
+        return Err((
+            BusErrorCode::Invalid,
+            "install binary must not be empty".into(),
+        ));
+    }
+    Ok(bytes)
 }
 
 #[cfg(test)]

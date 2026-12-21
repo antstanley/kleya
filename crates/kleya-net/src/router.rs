@@ -19,7 +19,7 @@ use kleya_core::{
 use kleya_ipc::{
     read_frame, write_frame, BusClientKind, BusErrorCode, BusHello, BusRequest, BusResponse,
     CapabilityAuthPolicy, CapabilityDescriptor, CoreFrame, HostBinding, PrivateUnixListener,
-    StreamDirection, KLEYAD_SOCKET_NAME, KLEYAD_STREAMS_SOCKET_NAME,
+    RemoteCoreOptions, StreamDirection, KLEYAD_SOCKET_NAME, KLEYAD_STREAMS_SOCKET_NAME,
 };
 use std::{
     collections::{BTreeSet, HashMap},
@@ -54,8 +54,9 @@ pub trait CoreSessionHandler: Send + Sync {
         &self,
         binding: HostBinding,
         frame: CoreFrame,
+        options: RemoteCoreOptions,
         router: Arc<BusRouter>,
-    ) -> std::result::Result<CoreFrame, (BusErrorCode, String)>;
+    ) -> std::result::Result<(HostBinding, CoreFrame), (BusErrorCode, String)>;
 }
 
 struct RegisteredCapability {
@@ -1090,18 +1091,35 @@ async fn dispatch_bus_request(
             .open_stream(&session_id, direction, role)
             .await
             .unwrap_or_else(|(code, reason)| BusResponse::Error { code, reason }),
-        BusRequest::RemoteCoreRequest { binding, frame } => match core_handler {
-            Some(handler) => handler
-                .handle_remote_core_request(binding, frame, Arc::clone(router))
-                .await
-                .map_or_else(
-                    |(code, reason)| BusResponse::Error { code, reason },
-                    |reply_frame| BusResponse::RemoteCoreReply { frame: reply_frame },
-                ),
-            None => BusResponse::Error {
-                code: BusErrorCode::NotFound,
-                reason: "remote core request handler unavailable".into(),
-            },
+        BusRequest::RemoteCoreRequest {
+            binding,
+            frame,
+            options,
+        } => handle_remote_core_bus_request(*binding, frame, *options, router, core_handler).await,
+    }
+}
+
+async fn handle_remote_core_bus_request(
+    binding: HostBinding,
+    frame: CoreFrame,
+    options: RemoteCoreOptions,
+    router: &Arc<BusRouter>,
+    core_handler: Option<&Arc<dyn CoreSessionHandler>>,
+) -> BusResponse {
+    match core_handler {
+        Some(handler) => handler
+            .handle_remote_core_request(binding, frame, options, Arc::clone(router))
+            .await
+            .map_or_else(
+                |(code, reason)| BusResponse::Error { code, reason },
+                |(updated_binding, reply_frame)| BusResponse::RemoteCoreReply {
+                    frame: reply_frame,
+                    binding: Some(Box::new(updated_binding)),
+                },
+            ),
+        None => BusResponse::Error {
+            code: BusErrorCode::NotFound,
+            reason: "remote core request handler unavailable".into(),
         },
     }
 }

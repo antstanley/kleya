@@ -1,0 +1,2084 @@
+//! Nodes capability commands (`kleya launch|list|connect|terminate` and `kleya node ...`)
+//! over `node-provider/v1` stdio plugins and `kleyad.sock` bridged streams (zero `iroh`).
+
+use crate::{
+    bindings::{read_bounded_file, BindingStore},
+    bus::{
+        direct_addrs_from_env, resolve_bin_dir, resolve_runtime_paths, KleyadBus, LOCAL_REVISION,
+    },
+    cap::{binary_matches_node_kind, map_core_error},
+    clap_args::{
+        Cli, ConnectArgs, EnrollmentArg, LaunchArgs, LeaseModeArg, ListArgs, Market, NodeCommand,
+        NodeKindArg, ProviderCommand, TerminateArgs,
+    },
+    envelope::{print_json_list, ProviderPluginStatus},
+    plugin::{
+        build_provider_config, discover_node_providers, resolve_active_provider,
+        resolve_node_provider_binary, NodeProviderClient,
+    },
+    space, update,
+};
+use async_compression::{
+    tokio::{bufread::ZstdDecoder, write::ZstdEncoder},
+    zstd::DParameter,
+    Level,
+};
+use aws_lc_rs::rand::{SecureRandom as _, SystemRandom};
+use kleya_core::{
+    model::{instance::InstanceId, market::MarketKind},
+    remote::{Enrollment, FILE_MAX, FRAME_MAX},
+    AlpnName, Blake3Digest, CapabilityName, Error, IrohEndpointId, ParsedConfig, PluginName,
+    Result,
+};
+use kleya_ipc::{
+    protocol::CAPABILITY_BINARY_BYTES_MAX, read_frame, write_frame, CoreFrame, HostBinding,
+    HostBindingState, NodeKind, RemoteCoreOptions, RestartMode, StreamDirection,
+};
+use nix::sys::termios::{self, SetArg, Termios};
+use node_core::{
+    AdapterResult, NodeFrame, NodeLaunchSpec, NodeRequest, Payload, ProviderNode, ProviderNodeId,
+    RemoteArgv, RemoteJob, RemoteMachine, StreamRole, Sum, TerminalAdapter, TerminalSize,
+};
+use std::{
+    fs::{self, File, OpenOptions},
+    io::{self, ErrorKind, IsTerminal as _, Read as _, Seek as _, SeekFrom, Write as _},
+    os::unix::fs::{MetadataExt as _, OpenOptionsExt as _, PermissionsExt as _},
+    path::{Path, PathBuf},
+    process::Stdio,
+    time::{Duration, Instant},
+};
+use tokio::{
+    io::{AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _, BufReader},
+    net::UnixStream,
+    process::Command,
+};
+use tokio_util::sync::CancellationToken;
+
+const WAIT_RUNNING_TIMEOUT_SECS: u32 = 600;
+const BOOTSTRAP_READY_BUDGET: Duration = Duration::from_mins(15);
+const BOOTSTRAP_POLL_MIN: Duration = Duration::from_millis(200);
+const BOOTSTRAP_POLL_MAX: Duration = Duration::from_secs(2);
+const NODE_REVISION_TIMEOUT: Duration = Duration::from_secs(15);
+const STREAM_DRAIN_TIMEOUT: Duration = Duration::from_secs(10);
+const COPY_BUF_BYTES: usize = 256 * 1024;
+const PIPE_CHUNK_BYTES: usize = 16 * 1024;
+const ZSTD_READ_BUF_BYTES: usize = 64 * 1024;
+const ZSTD_WINDOW_LOG_MAX: u32 = 23;
+const ADAPTER_TIMEOUT: Duration = Duration::from_secs(30);
+const MANUAL_NONCE_CONTEXT: &str = "kleya 2026-12-21 manual-enroll nonce v1";
+
+/// Derive the deterministic launch correlation nonce for a manual out-of-band Node enrollment
+/// when no prior pending launch record exists in [`BindingStore`].
+#[must_use]
+pub fn manual_enroll_nonce(controller: &IrohEndpointId, host_id: &str) -> Blake3Digest {
+    let mut hasher = blake3::Hasher::new_derive_key(MANUAL_NONCE_CONTEXT);
+    for part in [controller.as_str().as_bytes(), host_id.as_bytes()] {
+        let len = u32::try_from(part.len()).unwrap_or(u32::MAX);
+        hasher.update(&len.to_be_bytes());
+        hasher.update(part);
+    }
+    Blake3Digest::from_bytes(hasher.finalize().as_bytes())
+}
+
+/// Dispatch `kleya node provider [list | enable | disable | update]`.
+pub async fn run_provider(
+    action: ProviderCommand,
+    cfg: &ParsedConfig,
+    cancel: &CancellationToken,
+) -> Result<i32> {
+    let bin_dir = resolve_bin_dir(cfg)?;
+    match action {
+        ProviderCommand::List { json } => run_provider_list(&bin_dir, json, cancel).await,
+        ProviderCommand::Enable { provider } => {
+            let slug = PluginName::new(provider)?;
+            let bin_name = format!("kleya-node-{slug}");
+            let existing = bin_dir.join(&bin_name);
+            let path = if existing.exists() {
+                kleya_ipc::verify_trusted_bin_dir(&bin_dir)?;
+                kleya_ipc::verify_trusted_executable(&bin_dir, &bin_name)?
+            } else {
+                update::install_named_binary(&bin_name, &bin_dir, cancel).await?
+            };
+            let mut client = NodeProviderClient::spawn(slug.clone(), &path)?;
+            let info = client.describe_provider(cancel).await?;
+            let _ = client.shutdown().await;
+            println!(
+                "enabled compute provider '{}' ({} {})",
+                slug, info.protocol, info.version
+            );
+            Ok(0)
+        }
+        ProviderCommand::Disable { provider } => {
+            let slug = PluginName::new(provider)?;
+            println!(
+                "disabled compute provider '{slug}' (cloud resources are unchanged; \
+                 remove {}/kleya-node-{slug} to uninstall)",
+                bin_dir.display()
+            );
+            Ok(0)
+        }
+        ProviderCommand::Update { provider } => {
+            let targets: Vec<PluginName> = match provider {
+                Some(raw) => vec![PluginName::new(raw)?],
+                None => discover_node_providers(&bin_dir)?
+                    .into_iter()
+                    .map(|(p, _)| p)
+                    .collect(),
+            };
+            for slug in targets {
+                let bin_name = format!("kleya-node-{slug}");
+                let path = update::install_named_binary(&bin_name, &bin_dir, cancel).await?;
+                println!("updated compute provider '{slug}' ({})", path.display());
+            }
+            Ok(0)
+        }
+    }
+}
+
+async fn run_provider_list(bin_dir: &Path, json: bool, cancel: &CancellationToken) -> Result<i32> {
+    let discovered = discover_node_providers(bin_dir)?;
+    let mut statuses = Vec::with_capacity(discovered.len());
+    for (plugin, path) in discovered {
+        let mut client = NodeProviderClient::spawn(plugin.clone(), &path)?;
+        let info = client.describe_provider(cancel).await?;
+        let _ = client.shutdown().await;
+        statuses.push(ProviderPluginStatus {
+            provider: plugin,
+            binary_path: path.display().to_string(),
+            protocol: info.protocol,
+            version: Some(info.version),
+            enrollment_modes: info.enrollment_modes,
+        });
+    }
+    if json {
+        print_json_list(&statuses)?;
+    } else {
+        for s in statuses {
+            let modes: Vec<&str> = s
+                .enrollment_modes
+                .iter()
+                .map(|m| match m {
+                    Enrollment::Secret => "secret",
+                    Enrollment::Fingerprint => "fingerprint",
+                })
+                .collect();
+            println!(
+                "{}\t{}\t{}\t{}",
+                s.provider,
+                s.version.as_deref().unwrap_or("-"),
+                modes.join(","),
+                s.binary_path
+            );
+        }
+    }
+    Ok(0)
+}
+
+/// Dispatch `kleya list [--json]`.
+pub async fn run_list(
+    args: &ListArgs,
+    cli: &Cli,
+    cfg: &ParsedConfig,
+    cancel: &CancellationToken,
+) -> Result<i32> {
+    let provider = resolve_active_provider(cli.provider.as_deref(), cfg)?;
+    let binary = resolve_node_provider_binary(cfg, &provider)?;
+    let pcfg = build_provider_config(
+        cfg,
+        &provider,
+        cli.region.as_deref(),
+        cli.profile.as_deref(),
+    );
+    let mut client = NodeProviderClient::spawn(provider, &binary)?;
+    let nodes = client.list(None, pcfg, cancel).await?;
+    let _ = client.shutdown().await;
+    if args.json {
+        print_json_list(&nodes)?;
+    } else {
+        for n in nodes {
+            println!(
+                "{}\t{}\t{:?}\t{}\t{}",
+                n.node_id,
+                n.name.as_deref().unwrap_or("-"),
+                n.state,
+                n.scope,
+                n.summary.as_deref().unwrap_or("-"),
+            );
+        }
+    }
+    Ok(0)
+}
+
+fn validate_launch_flags(args: &LaunchArgs) -> Result<()> {
+    if args.no_wait_bootstrap
+        && (args.wait_bootstrap
+            || args.connect
+            || args.space.is_some()
+            || args.machine.is_some()
+            || args.remote_job.is_some())
+    {
+        return Err(Error::ConfigInvalid {
+            reason: "--no-wait-bootstrap cannot be combined with --wait-bootstrap, --connect, \
+                     --space, --machine, or --remote-job"
+                .into(),
+        });
+    }
+    if args.connect && !args.dry_run && (!io::stdin().is_terminal() || !io::stdout().is_terminal())
+    {
+        return Err(Error::ConfigInvalid {
+            reason: "a local terminal is required for --connect".into(),
+        });
+    }
+    Ok(())
+}
+
+/// Dispatch `kleya launch ...` including optional single-pass `--space` attachment.
+#[allow(clippy::too_many_lines)]
+pub async fn run_launch(
+    args: &LaunchArgs,
+    cli: &Cli,
+    cfg: &ParsedConfig,
+    cancel: &CancellationToken,
+) -> Result<i32> {
+    validate_launch_flags(args)?;
+    let provider = resolve_active_provider(cli.provider.as_deref(), cfg)?;
+    let binary = resolve_node_provider_binary(cfg, &provider)?;
+    let pcfg = build_provider_config(
+        cfg,
+        &provider,
+        cli.region.as_deref(),
+        cli.profile.as_deref(),
+    );
+
+    let machine_bytes = match &args.machine {
+        Some(path) => {
+            let data = read_bounded_file(path, FILE_MAX)?;
+            let _ = RemoteMachine::parse(&data)?;
+            Some(data)
+        }
+        None => None,
+    };
+    let job_bundle = match &args.remote_job {
+        Some(path) => Some(load_job_bundle(path)?),
+        None => None,
+    };
+    if let Some(space_name) = args.space.as_deref() {
+        let _ = space::load_space_config(space_name)?;
+    }
+
+    let enrollment = match args.enrollment.unwrap_or(EnrollmentArg::Secret) {
+        EnrollmentArg::Secret => Enrollment::Secret,
+        EnrollmentArg::Fingerprint => Enrollment::Fingerprint,
+    };
+    let name = args.name.clone().unwrap_or_else(generate_node_name);
+    let nonce = random_digest()?;
+
+    let paths = resolve_runtime_paths()?;
+    let controller = if args.dry_run {
+        if let Some(mut bus) = KleyadBus::connect_existing(&paths).await? {
+            bus.host_info().await?.endpoint_id
+        } else {
+            IrohEndpointId::new("0".repeat(64))?
+        }
+    } else {
+        let mut bus = KleyadBus::connect_or_start(cfg, &paths).await?;
+        bus.host_info().await?.endpoint_id
+    };
+
+    let mut enabled_capabilities: Vec<String> = cfg
+        .enabled_capabilities
+        .iter()
+        .map(|c| c.as_str().to_owned())
+        .collect();
+    if args.space.is_some() && !enabled_capabilities.iter().any(|c| c == "spaces") {
+        enabled_capabilities.push("spaces".into());
+    }
+
+    let mut client = NodeProviderClient::spawn(provider.clone(), &binary)?;
+    let delivery_key = if enrollment == Enrollment::Secret {
+        let (_scope, key) = client.enrollment_preflight(pcfg.clone(), cancel).await?;
+        Some(key)
+    } else {
+        None
+    };
+
+    let spec = NodeLaunchSpec {
+        name: name.clone(),
+        launch_nonce: nonce.as_str().to_owned(),
+        controller: controller.as_str().to_owned(),
+        enrollment,
+        delivery_key: delivery_key.clone(),
+        instance_type: args.instance_type.clone(),
+        market: args.market.map(|m| match m {
+            Market::Spot => MarketKind::Spot,
+            Market::OnDemand => MarketKind::OnDemand,
+        }),
+        enabled_capabilities,
+        dry_run: args.dry_run,
+        provider_config: pcfg.clone(),
+    };
+
+    let (dry_run_summary, node_opt) = client.launch(spec, cancel).await?;
+    if let Some(summary) = dry_run_summary {
+        let _ = client.shutdown().await;
+        println!("{summary}");
+        return Ok(0);
+    }
+    let launched = node_opt.ok_or_else(|| {
+        Error::Io(io::Error::other(
+            "compute provider returned neither dry_run_summary nor node",
+        ))
+    })?;
+    eprintln!(
+        "launched: id={} name={} provider={} scope={}",
+        launched.node_id,
+        launched.name.as_deref().unwrap_or(&name),
+        launched.provider,
+        launched.scope
+    );
+
+    let pending = HostBinding {
+        node_kind: infer_node_kind(&provider),
+        provider: provider.clone(),
+        scope: launched.scope.clone(),
+        host_id: launched.node_id.as_str().to_owned(),
+        nonce,
+        delivery_key,
+        controller,
+        node_endpoint: None,
+        node_pqc: None,
+        pairing_key: None,
+        enrollment,
+        state: HostBindingState::Pending,
+    };
+    let store = BindingStore::open_default()?;
+    store.save(&pending, launched.name.as_deref().or(Some(&name)))?;
+
+    let running = client
+        .wait_running(
+            launched.node_id.clone(),
+            WAIT_RUNNING_TIMEOUT_SECS,
+            pcfg.clone(),
+            cancel,
+        )
+        .await?;
+    let _ = client.shutdown().await;
+
+    let handle = running
+        .name
+        .as_deref()
+        .unwrap_or_else(|| running.node_id.as_str());
+    println!("ready: id={} name={handle}", running.node_id);
+
+    if enrollment == Enrollment::Fingerprint {
+        eprintln!(
+            "fingerprint enrollment pending: obtain the Node's fingerprint out-of-band and run:\n  \
+             kleya node enroll {handle} --fingerprint <64-HEX>"
+        );
+        return Ok(0);
+    }
+    if args.no_wait_bootstrap {
+        println!("connect with: kleya connect {handle}");
+        return Ok(0);
+    }
+
+    finish_launch_bootstrap(
+        args,
+        cfg,
+        &store,
+        pending,
+        pcfg,
+        handle,
+        machine_bytes.as_deref(),
+        job_bundle.as_ref(),
+        cancel,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn finish_launch_bootstrap(
+    args: &LaunchArgs,
+    cfg: &ParsedConfig,
+    store: &BindingStore,
+    pending: HostBinding,
+    pcfg: serde_json::Value,
+    handle: &str,
+    machine_bytes: Option<&[u8]>,
+    job_bundle: Option<&(Vec<u8>, Option<Vec<u8>>)>,
+    cancel: &CancellationToken,
+) -> Result<i32> {
+    let deadline = Instant::now() + BOOTSTRAP_READY_BUDGET;
+    let host_id = pending.host_id.clone();
+    let binding =
+        enroll_and_wait_node_ready(cfg, store, pending, pcfg, Some(handle), deadline, cancel)
+            .await
+            .map_err(|e| map_launch_wait_cancel(e, &host_id))?;
+
+    if let Some(space_name) = args.space.as_deref() {
+        let ws = args.ws.as_deref().unwrap_or("main");
+        let lease_mode = to_space_lease_mode(args.lease_mode.unwrap_or(LeaseModeArg::Strict));
+        space::attach_remote_space(
+            cfg,
+            space_name,
+            &binding,
+            Some(ws),
+            None,
+            lease_mode,
+            24,
+            cancel,
+        )
+        .await?;
+    }
+    if let Some(bytes) = machine_bytes {
+        run_node_configure(cfg, &binding, bytes, cancel).await?;
+    }
+    if let Some((job_bytes, script_bytes)) = job_bundle {
+        let status =
+            run_node_apply(cfg, &binding, job_bytes, script_bytes.as_deref(), cancel).await?;
+        if status != 0 {
+            return Ok(status);
+        }
+    }
+    if args.connect {
+        return run_node_shell(cfg, &binding, cancel).await;
+    }
+    println!("connect with: kleya connect {handle}");
+    Ok(0)
+}
+
+fn map_launch_wait_cancel(err: Error, host_id: &str) -> Error {
+    match err {
+        Error::UserAborted => InstanceId::new(host_id).map_or_else(
+            |_| Error::NodeWaitCancelled {
+                node: host_id.to_owned(),
+            },
+            |instance| Error::Cancelled { instance },
+        ),
+        other => other,
+    }
+}
+
+async fn enroll_and_wait_node_ready(
+    cfg: &ParsedConfig,
+    store: &BindingStore,
+    mut binding: HostBinding,
+    pcfg: serde_json::Value,
+    alias: Option<&str>,
+    deadline: Instant,
+    cancel: &CancellationToken,
+) -> Result<HostBinding> {
+    let mut backoff = BOOTSTRAP_POLL_MIN;
+    let paths = resolve_runtime_paths()?;
+    while binding.state == HostBindingState::Pending {
+        if cancel.is_cancelled() {
+            return Err(Error::UserAborted);
+        }
+        if Instant::now() >= deadline {
+            return Err(Error::CloudInitFailed {
+                status: "timed out waiting for Node kleya/core/1 enrollment".into(),
+            });
+        }
+        let mut bus = KleyadBus::connect_or_start(cfg, &paths).await?;
+        let opts = RemoteCoreOptions {
+            provider_config: Some(pcfg.clone()),
+            ..RemoteCoreOptions::default()
+        };
+        let fut = bus.remote_core_with_options(binding.clone(), CoreFrame::ListCapabilities, opts);
+        let attempt = tokio::select! {
+            biased;
+            () = cancel.cancelled() => return Err(Error::UserAborted),
+            res = fut => res,
+        };
+        match attempt {
+            Ok((Some(updated), _)) if updated.state == HostBindingState::Paired => {
+                store.save(&updated, alias)?;
+                binding = updated;
+                break;
+            }
+            Err(e @ Error::PluginFailed { .. }) => return Err(e),
+            _ => {
+                sleep_cancellable(backoff, cancel).await?;
+                backoff = (backoff * 2).min(BOOTSTRAP_POLL_MAX);
+            }
+        }
+    }
+
+    backoff = BOOTSTRAP_POLL_MIN;
+    loop {
+        if cancel.is_cancelled() {
+            return Err(Error::UserAborted);
+        }
+        if Instant::now() >= deadline {
+            return Err(Error::CloudInitFailed {
+                status: "timed out waiting for Node bootstrap readiness".into(),
+            });
+        }
+        match open_verified_node_session(cfg, &binding, cancel).await {
+            Ok((mut bus, session_id, _ctrl)) => {
+                let _ = bus.close_session(&session_id).await;
+                return Ok(binding);
+            }
+            Err(Error::UserAborted) => return Err(Error::UserAborted),
+            Err(_) => {
+                sleep_cancellable(backoff, cancel).await?;
+                backoff = (backoff * 2).min(BOOTSTRAP_POLL_MAX);
+            }
+        }
+    }
+}
+
+async fn sleep_cancellable(duration: Duration, cancel: &CancellationToken) -> Result<()> {
+    tokio::select! {
+        biased;
+        () = cancel.cancelled() => Err(Error::UserAborted),
+        () = tokio::time::sleep(duration) => Ok(()),
+    }
+}
+
+/// Dispatch `kleya connect HANDLE`.
+pub async fn run_connect(
+    args: &ConnectArgs,
+    cli: &Cli,
+    cfg: &ParsedConfig,
+    cancel: &CancellationToken,
+) -> Result<i32> {
+    let binding = resolve_binding_for_handle(&args.handle, cli, cfg, cancel).await?;
+    run_node_shell(cfg, &binding, cancel).await
+}
+
+/// Dispatch `kleya terminate HANDLE [--yes]` with graceful Space lease release first.
+pub async fn run_terminate(
+    args: &TerminateArgs,
+    cli: &Cli,
+    cfg: &ParsedConfig,
+    cancel: &CancellationToken,
+) -> Result<i32> {
+    if !args.yes && !crate::dispatch::confirm(&format!("terminate '{}'", args.handle))? {
+        return Err(Error::UserAborted);
+    }
+    let store = BindingStore::open_default()?;
+    let existing_binding = store.resolve(&args.handle)?;
+
+    if let Some(ref binding) = existing_binding {
+        if let Some(expected) = cli.expected_account.as_deref() {
+            if binding.scope != expected {
+                return Err(Error::ConfigInvalid {
+                    reason: format!(
+                        "node scope '{}' does not match expected scope '{expected}'",
+                        binding.scope
+                    ),
+                });
+            }
+        }
+        if binding.state == HostBindingState::Paired {
+            space::release_remote_spaces_best_effort(cfg, binding).await;
+        }
+    }
+
+    let provider = resolve_active_provider(cli.provider.as_deref(), cfg)?;
+    let binary = resolve_node_provider_binary(cfg, &provider)?;
+    let pcfg = build_provider_config(
+        cfg,
+        &provider,
+        cli.region.as_deref(),
+        cli.profile.as_deref(),
+    );
+    let mut client = NodeProviderClient::spawn(provider, &binary)?;
+
+    let target_id = if let Some(ref b) = existing_binding {
+        ProviderNodeId::new(&b.host_id)?
+    } else {
+        resolve_provider_node_id(&mut client, &args.handle, &pcfg, cancel).await?
+    };
+
+    client.terminate(target_id.clone(), pcfg, cancel).await?;
+    let _ = client.shutdown().await;
+    let _ = store.remove(target_id.as_str())?;
+    println!("terminated {target_id}");
+    Ok(0)
+}
+
+/// Dispatch `kleya node <subcommand>`.
+#[allow(clippy::too_many_lines)]
+pub async fn run_node(
+    action: NodeCommand,
+    cli: &Cli,
+    cfg: &ParsedConfig,
+    cancel: &CancellationToken,
+) -> Result<i32> {
+    match action {
+        NodeCommand::Provider { action } => run_provider(action, cfg, cancel).await,
+        NodeCommand::Enroll {
+            handle,
+            fingerprint,
+            endpoint,
+            node_kind,
+        } => {
+            run_node_enroll(
+                cfg,
+                &handle,
+                &fingerprint,
+                endpoint.as_deref(),
+                node_kind,
+                cancel,
+            )
+            .await
+        }
+        NodeCommand::Configure { handle, file } => {
+            let bytes = read_bounded_file(&file, FILE_MAX)?;
+            let _ = RemoteMachine::parse(&bytes)?;
+            let binding = resolve_binding_for_handle(&handle, cli, cfg, cancel).await?;
+            run_node_configure(cfg, &binding, &bytes, cancel).await?;
+            println!("configured {handle}");
+            Ok(0)
+        }
+        NodeCommand::Apply { handle, file } => {
+            let (job_bytes, script_bytes) = load_job_bundle(&file)?;
+            let binding = resolve_binding_for_handle(&handle, cli, cfg, cancel).await?;
+            run_node_apply(cfg, &binding, &job_bytes, script_bytes.as_deref(), cancel).await
+        }
+        NodeCommand::Exec { handle, argv } => {
+            let argv = RemoteArgv::new(argv)?;
+            let binding = resolve_binding_for_handle(&handle, cli, cfg, cancel).await?;
+            run_node_exec(cfg, &binding, argv, false, cancel).await
+        }
+        NodeCommand::Harness {
+            handle,
+            pty,
+            space: space_opt,
+            ws,
+            argv,
+        } => {
+            let argv = RemoteArgv::new(argv)?;
+            let binding = resolve_binding_for_handle(&handle, cli, cfg, cancel).await?;
+            if let Some(space_name) = space_opt.as_deref() {
+                space::attach_remote_space(
+                    cfg,
+                    space_name,
+                    &binding,
+                    ws.as_deref(),
+                    None,
+                    space_core::model::LeaseMode::Strict,
+                    24,
+                    cancel,
+                )
+                .await?;
+            }
+            run_node_exec(cfg, &binding, argv, pty, cancel).await
+        }
+        NodeCommand::Terminal {
+            handle,
+            local_adapter,
+            argv,
+        } => {
+            let argv = RemoteArgv::new(argv)?;
+            let binding = resolve_binding_for_handle(&handle, cli, cfg, cancel).await?;
+            if let Some(adapter_path) = local_adapter {
+                run_local_terminal_adapter(&adapter_path, &binding, &argv).await
+            } else {
+                run_remote_terminal(cfg, &binding, argv, cancel).await
+            }
+        }
+        NodeCommand::Copy {
+            handle,
+            source,
+            dest,
+            force,
+            resume,
+        } => {
+            let binding = resolve_binding_for_handle(&handle, cli, cfg, cancel).await?;
+            run_node_copy(cfg, &binding, &source, &dest, force, resume, cancel).await
+        }
+        NodeCommand::Update { handle, binary } => {
+            let binding = resolve_binding_for_handle(&handle, cli, cfg, cancel).await?;
+            run_node_update(cfg, &binding, binary.as_deref(), cancel).await
+        }
+        NodeCommand::Revoke { handle } => {
+            let binding = resolve_binding_for_handle(&handle, cli, cfg, cancel).await?;
+            run_node_revoke(cfg, &binding).await
+        }
+    }
+}
+
+async fn run_node_enroll(
+    cfg: &ParsedConfig,
+    handle: &str,
+    fingerprint_hex: &str,
+    endpoint_hex: Option<&str>,
+    node_kind: NodeKindArg,
+    cancel: &CancellationToken,
+) -> Result<i32> {
+    let fp = Blake3Digest::new(fingerprint_hex.trim().to_ascii_lowercase())?;
+    let target_endpoint = endpoint_hex
+        .map(|s| IrohEndpointId::new(s.trim().to_ascii_lowercase()))
+        .transpose()?;
+    let store = BindingStore::open_default()?;
+    let paths = resolve_runtime_paths()?;
+    let mut bus = KleyadBus::connect_or_start(cfg, &paths).await?;
+    let host_info = bus.host_info().await?;
+
+    let pending = if let Some(mut existing) = store.resolve(handle)? {
+        if existing.state == HostBindingState::Revoked {
+            return Err(Error::ConfigInvalid {
+                reason: format!("host binding for '{handle}' has been permanently revoked"),
+            });
+        }
+        if existing.state == HostBindingState::Pending {
+            existing.enrollment = Enrollment::Fingerprint;
+            existing.delivery_key = None;
+        }
+        existing
+    } else {
+        if target_endpoint.is_none() {
+            return Err(Error::ConfigInvalid {
+                reason: format!(
+                    "no pending launch for '{handle}'; pass --endpoint <64-HEX> to enroll a manual Node"
+                ),
+            });
+        }
+        let nonce = manual_enroll_nonce(&host_info.endpoint_id, handle);
+        HostBinding {
+            node_kind: match node_kind {
+                NodeKindArg::AwsEc2 => NodeKind::AwsEc2,
+                NodeKindArg::BareMetal => NodeKind::BareMetal,
+                NodeKindArg::Macos => NodeKind::Macos,
+                NodeKindArg::Container => NodeKind::Container,
+            },
+            provider: PluginName::new("manual")?,
+            scope: "manual".into(),
+            host_id: handle.to_owned(),
+            nonce,
+            delivery_key: None,
+            controller: host_info.endpoint_id,
+            node_endpoint: None,
+            node_pqc: None,
+            pairing_key: None,
+            enrollment: Enrollment::Fingerprint,
+            state: HostBindingState::Pending,
+        }
+    };
+
+    let opts = RemoteCoreOptions {
+        fingerprint: Some(fp),
+        target_endpoint,
+        ..RemoteCoreOptions::default()
+    };
+
+    let fut = bus.remote_core_with_options(pending.clone(), CoreFrame::ListCapabilities, opts);
+    let (updated_opt, reply) = tokio::select! {
+        biased;
+        () = cancel.cancelled() => return Err(Error::UserAborted),
+        res = fut => res?,
+    };
+    if let CoreFrame::Error { code, reason } = reply {
+        return Err(map_core_error(code, &reason));
+    }
+    let paired = updated_opt.ok_or_else(|| {
+        Error::Io(io::Error::other(
+            "kleyad did not return an updated Paired HostBinding",
+        ))
+    })?;
+    if paired.state != HostBindingState::Paired {
+        return Err(Error::ConfigInvalid {
+            reason: "kleya/core/1 enrollment did not complete into Paired state".into(),
+        });
+    }
+    store.save(&paired, Some(handle))?;
+    println!("enrolled node '{}' (host_id={})", handle, paired.host_id);
+    Ok(0)
+}
+
+async fn run_node_revoke(cfg: &ParsedConfig, binding: &HostBinding) -> Result<i32> {
+    let paths = resolve_runtime_paths()?;
+    let mut bus = KleyadBus::connect_or_start(cfg, &paths).await?;
+    let (updated_opt, reply) = bus
+        .remote_core_with_options(
+            binding.clone(),
+            CoreFrame::Revoke,
+            RemoteCoreOptions::default(),
+        )
+        .await?;
+    if let CoreFrame::Error { code, reason } = reply {
+        return Err(map_core_error(code, &reason));
+    }
+    let revoked = updated_opt.unwrap_or_else(|| {
+        let mut b = binding.clone();
+        b.state = HostBindingState::Revoked;
+        b
+    });
+    let store = BindingStore::open_default()?;
+    store.save(&revoked, None)?;
+    println!("revoked node '{}'", binding.host_id);
+    Ok(0)
+}
+
+async fn run_node_update(
+    cfg: &ParsedConfig,
+    binding: &HostBinding,
+    binary: Option<&Path>,
+    cancel: &CancellationToken,
+) -> Result<i32> {
+    let bin_path = if let Some(p) = binary {
+        p.to_path_buf()
+    } else {
+        let bin_dir = resolve_bin_dir(cfg)?;
+        let candidate = bin_dir.join("kleya-noded");
+        if !candidate.exists() {
+            return Err(Error::ConfigInvalid {
+                reason: "pass --binary <FILE> or install kleya-noded via: kleya cap enable nodes"
+                    .into(),
+            });
+        }
+        candidate
+    };
+    let max_bin = usize::try_from(CAPABILITY_BINARY_BYTES_MAX).unwrap_or(usize::MAX);
+    let bytes = read_bounded_file(&bin_path, max_bin)?;
+    if bytes.is_empty() {
+        return Err(Error::ConfigInvalid {
+            reason: "node update binary is empty".into(),
+        });
+    }
+    if !binary_matches_node_kind(&bytes, binding.node_kind) {
+        return Err(Error::ConfigInvalid {
+            reason: format!(
+                "binary '{}' does not match target node OS ({:?}); pass a matching executable via --binary",
+                bin_path.display(),
+                binding.node_kind
+            ),
+        });
+    }
+    let canon_path = bin_path.canonicalize()?;
+    let digest = Blake3Digest::from_bytes(blake3::hash(&bytes).as_bytes());
+    let paths = resolve_runtime_paths()?;
+    let mut bus = KleyadBus::connect_or_start(cfg, &paths).await?;
+    let frame = CoreFrame::InstallCapability {
+        capability: CapabilityName::new("nodes")?,
+        size: bytes.len() as u64,
+        blake3: digest,
+        revision: LOCAL_REVISION.to_owned(),
+        restart_mode: RestartMode::RestartUnit,
+    };
+    let opts = RemoteCoreOptions {
+        install_binary_path: Some(canon_path.display().to_string()),
+        ..RemoteCoreOptions::default()
+    };
+    let (updated, reply) = tokio::select! {
+        biased;
+        () = cancel.cancelled() => return Err(Error::UserAborted),
+        res = bus.remote_core_with_options(binding.clone(), frame, opts) => res?,
+    };
+    if let Some(b) = updated {
+        if &b != binding {
+            let _ = BindingStore::open_default().and_then(|s| s.save(&b, None));
+        }
+    }
+    match reply {
+        CoreFrame::Ok => {
+            println!("updated kleya-noded on {}", binding.host_id);
+            Ok(0)
+        }
+        CoreFrame::Error { code, reason } => Err(map_core_error(code, &reason)),
+        _ => Err(Error::Io(io::Error::other(
+            "unexpected reply to InstallCapability",
+        ))),
+    }
+}
+
+async fn ensure_paired_for_node_session(
+    cfg: &ParsedConfig,
+    binding: &HostBinding,
+    bus: &mut KleyadBus,
+    cancel: &CancellationToken,
+) -> Result<HostBinding> {
+    if binding.state == HostBindingState::Revoked {
+        return Err(Error::ConfigInvalid {
+            reason: format!("host binding for '{}' has been revoked", binding.host_id),
+        });
+    }
+    let provider_config = if binding.state == HostBindingState::Pending {
+        if binding.enrollment != Enrollment::Secret {
+            return Err(Error::ConfigInvalid {
+                reason: format!(
+                    "node '{}' is pending fingerprint enrollment; run: \
+                     kleya node enroll {} --fingerprint <64-HEX>",
+                    binding.host_id, binding.host_id
+                ),
+            });
+        }
+        Some(build_provider_config(cfg, &binding.provider, None, None))
+    } else {
+        None
+    };
+    let opts = RemoteCoreOptions {
+        provider_config,
+        ..RemoteCoreOptions::default()
+    };
+
+    let (updated, reply) = tokio::select! {
+        biased;
+        () = cancel.cancelled() => return Err(Error::UserAborted),
+        res = bus.remote_core_with_options(binding.clone(), CoreFrame::Park, opts) => res?,
+    };
+    if let CoreFrame::Error { code, reason } = reply {
+        return Err(map_core_error(code, &reason));
+    }
+    let current = if let Some(b) = updated {
+        if &b != binding {
+            if let Ok(store) = BindingStore::open_default() {
+                let _ = store.save(&b, None);
+            }
+        }
+        b
+    } else {
+        binding.clone()
+    };
+    if current.state != HostBindingState::Paired {
+        return Err(Error::ConfigInvalid {
+            reason: format!("node '{}' is not paired yet", current.host_id),
+        });
+    }
+    Ok(current)
+}
+
+async fn exchange_node_revision(ctrl: &mut UnixStream) -> Result<()> {
+    tokio::time::timeout(NODE_REVISION_TIMEOUT, async {
+        let len = u8::try_from(LOCAL_REVISION.len())
+            .map_err(|_| Error::Io(io::Error::other("invalid local revision length")))?;
+        let mut header = Vec::with_capacity(1 + LOCAL_REVISION.len());
+        header.push(len);
+        header.extend_from_slice(LOCAL_REVISION.as_bytes());
+        ctrl.write_all(&header).await?;
+        ctrl.flush().await?;
+
+        let peer_len = usize::from(ctrl.read_u8().await?);
+        if peer_len == 0 || peer_len > 64 {
+            return Err(Error::Io(io::Error::other(
+                "invalid remote kleya-noded revision header",
+            )));
+        }
+        let mut buf = vec![0u8; peer_len];
+        ctrl.read_exact(&mut buf).await?;
+        if !buf.iter().all(u8::is_ascii_graphic) {
+            return Err(Error::Io(io::Error::other(
+                "non-ASCII remote kleya-noded revision header",
+            )));
+        }
+        let peer_rev = String::from_utf8(buf)
+            .map_err(|_| Error::Io(io::Error::other("invalid UTF-8 revision")))?;
+        let allow_mismatch =
+            std::env::var_os("KLEYA_ALLOW_REVISION_MISMATCH").is_some_and(|v| v == "1");
+        if peer_rev != LOCAL_REVISION && !allow_mismatch {
+            return Err(Error::Io(io::Error::other(format!(
+                "kleya-noded revision mismatch (local={LOCAL_REVISION}, remote={peer_rev}); \
+                 run: kleya node update <HANDLE>"
+            ))));
+        }
+        Ok(())
+    })
+    .await
+    .map_err(|_| Error::Io(io::Error::other("kleya-noded revision handshake timed out")))?
+}
+
+async fn open_verified_node_session(
+    cfg: &ParsedConfig,
+    binding: &HostBinding,
+    cancel: &CancellationToken,
+) -> Result<(KleyadBus, String, UnixStream)> {
+    let paths = resolve_runtime_paths()?;
+    let mut bus = KleyadBus::connect_or_start(cfg, &paths).await?;
+    let active_binding = ensure_paired_for_node_session(cfg, binding, &mut bus, cancel).await?;
+    let peer = active_binding
+        .node_endpoint
+        .clone()
+        .ok_or_else(|| Error::ConfigInvalid {
+            reason: format!("node '{}' is not paired yet", active_binding.host_id),
+        })?;
+    let session = bus
+        .dial_peer(
+            peer,
+            AlpnName::node_v1(),
+            None,
+            None,
+            direct_addrs_from_env(),
+        )
+        .await?;
+    if let (Some(actual_pqc), Some(expected_pqc)) =
+        (&session.verified_peer_pqc, &active_binding.node_pqc)
+    {
+        if actual_pqc != expected_pqc {
+            let _ = bus.close_session(&session.session_id).await;
+            return Err(Error::ConfigInvalid {
+                reason: "remote Node ML-DSA-65 identity does not match pinned HostBinding".into(),
+            });
+        }
+    }
+    let (_stream_id, _token, mut ctrl) = bus
+        .open_and_claim_stream(&session.session_id, StreamDirection::Bi, None)
+        .await?;
+    if let Err(e) = exchange_node_revision(&mut ctrl).await {
+        let _ = bus.close_session(&session.session_id).await;
+        return Err(e);
+    }
+    write_frame(&mut ctrl, &NodeFrame::Check).await?;
+    match read_frame_cancellable(&mut ctrl, cancel).await {
+        Ok(NodeFrame::Ready { ready: true }) => Ok((bus, session.session_id, ctrl)),
+        Ok(NodeFrame::Ready { ready: false }) => {
+            let _ = bus.close_session(&session.session_id).await;
+            Err(Error::CloudInitFailed {
+                status: "node readiness probe reported not ready".into(),
+            })
+        }
+        Ok(other) => {
+            let _ = bus.close_session(&session.session_id).await;
+            Err(Error::Io(io::Error::other(format!(
+                "unexpected readiness frame from kleya-noded: {other:?}"
+            ))))
+        }
+        Err(e) => {
+            let _ = bus.close_session(&session.session_id).await;
+            Err(e)
+        }
+    }
+}
+
+fn zstd_reader<'a, R: AsyncRead + Unpin + Send + 'a>(
+    stream: R,
+    zstd: bool,
+) -> Box<dyn AsyncRead + Unpin + Send + 'a> {
+    if zstd {
+        let params = [DParameter::window_log_max(ZSTD_WINDOW_LOG_MAX)];
+        let buffered = BufReader::with_capacity(ZSTD_READ_BUF_BYTES, stream);
+        Box::new(ZstdDecoder::with_params(buffered, &params))
+    } else {
+        Box::new(stream)
+    }
+}
+
+fn zstd_writer<'a, W: AsyncWrite + Unpin + Send + 'a>(
+    stream: W,
+    zstd: bool,
+) -> Box<dyn AsyncWrite + Unpin + Send + 'a> {
+    if zstd {
+        Box::new(ZstdEncoder::with_quality(stream, Level::Fastest))
+    } else {
+        Box::new(stream)
+    }
+}
+
+async fn copy_stream_to_std<W>(stream: UnixStream, mut sink: W, zstd: bool) -> Result<()>
+where
+    W: AsyncWrite + Unpin,
+{
+    let mut reader = zstd_reader(stream, zstd);
+    let mut buf = vec![0u8; PIPE_CHUNK_BYTES];
+    loop {
+        let n = reader.read(&mut buf).await?;
+        if n == 0 {
+            break;
+        }
+        sink.write_all(&buf[..n]).await?;
+        sink.flush().await?;
+    }
+    Ok(())
+}
+
+async fn run_node_configure(
+    cfg: &ParsedConfig,
+    binding: &HostBinding,
+    machine_bytes: &[u8],
+    cancel: &CancellationToken,
+) -> Result<()> {
+    let (mut bus, session_id, mut ctrl) = open_verified_node_session(cfg, binding, cancel).await?;
+    let op_id = random_digest()?;
+    let start = NodeFrame::Start {
+        id: op_id.as_str().to_owned(),
+        request: NodeRequest::Configure {
+            document: Payload::from_bytes(machine_bytes)?,
+        },
+    };
+    write_frame(&mut ctrl, &start).await?;
+    let (_, _, mut stream) = bus
+        .open_and_claim_stream(
+            &session_id,
+            StreamDirection::Uni,
+            Some(StreamRole::Machine.as_u8()),
+        )
+        .await?;
+    stream.write_all(machine_bytes).await?;
+    stream.shutdown().await?;
+
+    let reply: NodeFrame = read_frame_cancellable(&mut ctrl, cancel).await?;
+    let _ = bus.close_session(&session_id).await;
+    match reply {
+        NodeFrame::Finished { status: 0 } => Ok(()),
+        NodeFrame::Invalid { reason } => Err(Error::ConfigInvalid { reason }),
+        NodeFrame::Failed { reason } => Err(Error::Io(io::Error::other(reason))),
+        other => Err(Error::Io(io::Error::other(format!(
+            "unexpected node configure reply: {other:?}"
+        )))),
+    }
+}
+
+async fn run_node_apply(
+    cfg: &ParsedConfig,
+    binding: &HostBinding,
+    job_bytes: &[u8],
+    script_bytes: Option<&[u8]>,
+    cancel: &CancellationToken,
+) -> Result<i32> {
+    let (mut bus, session_id, mut ctrl) = open_verified_node_session(cfg, binding, cancel).await?;
+    let op_id = random_digest()?;
+    let script_payload = script_bytes.map(Payload::from_bytes).transpose()?;
+    let start = NodeFrame::Start {
+        id: op_id.as_str().to_owned(),
+        request: NodeRequest::Apply {
+            document: Payload::from_bytes(job_bytes)?,
+            script: script_payload,
+        },
+    };
+    write_frame(&mut ctrl, &start).await?;
+
+    let (_, _, mut job_stream) = bus
+        .open_and_claim_stream(
+            &session_id,
+            StreamDirection::Uni,
+            Some(StreamRole::Job.as_u8()),
+        )
+        .await?;
+    job_stream.write_all(job_bytes).await?;
+    job_stream.shutdown().await?;
+
+    if let Some(script) = script_bytes {
+        let (_, _, mut script_stream) = bus
+            .open_and_claim_stream(
+                &session_id,
+                StreamDirection::Uni,
+                Some(StreamRole::Script.as_u8()),
+            )
+            .await?;
+        script_stream.write_all(script).await?;
+        script_stream.shutdown().await?;
+    }
+
+    loop {
+        let frame: NodeFrame = read_frame_cancellable(&mut ctrl, cancel).await?;
+        match frame {
+            NodeFrame::Step { step } => {
+                eprintln!("step {step}");
+                let out_stream = bus
+                    .accept_uni_stream(&session_id, StreamRole::Output.as_u8())
+                    .await?;
+                let err_stream = bus
+                    .accept_uni_stream(&session_id, StreamRole::Stderr.as_u8())
+                    .await?;
+                tokio::select! {
+                    biased;
+                    () = cancel.cancelled() => {
+                        let _ = write_frame(&mut ctrl, &NodeFrame::Cancel).await;
+                        let _ = bus.close_session(&session_id).await;
+                        return Err(Error::UserAborted);
+                    }
+                    res = async {
+                        tokio::try_join!(
+                            copy_stream_to_std(out_stream, tokio::io::stdout(), false),
+                            copy_stream_to_std(err_stream, tokio::io::stderr(), false),
+                        )
+                    } => {
+                        res?;
+                    }
+                }
+            }
+            NodeFrame::StepDone => write_frame(&mut ctrl, &NodeFrame::Drained).await?,
+            NodeFrame::Finished { status } => {
+                let _ = bus.close_session(&session_id).await;
+                return Ok(status);
+            }
+            NodeFrame::Invalid { reason } => {
+                let _ = bus.close_session(&session_id).await;
+                return Err(Error::ConfigInvalid { reason });
+            }
+            NodeFrame::Failed { reason } => {
+                let _ = bus.close_session(&session_id).await;
+                return Err(Error::Io(io::Error::other(reason)));
+            }
+            _ => {}
+        }
+    }
+}
+
+async fn run_node_shell(
+    cfg: &ParsedConfig,
+    binding: &HostBinding,
+    cancel: &CancellationToken,
+) -> Result<i32> {
+    let size = terminal_dimensions()?;
+    let term = std::env::var("TERM").ok();
+    let _raw = RawTerminal::enter()?;
+    let (mut bus, session_id, mut ctrl) = open_verified_node_session(cfg, binding, cancel).await?;
+    let op_id = random_digest()?;
+    write_frame(
+        &mut ctrl,
+        &NodeFrame::Start {
+            id: op_id.as_str().to_owned(),
+            request: NodeRequest::Shell { size, term },
+        },
+    )
+    .await?;
+    pump_interactive_session(&mut bus, &session_id, &mut ctrl, true, false, cancel).await
+}
+
+async fn run_node_exec(
+    cfg: &ParsedConfig,
+    binding: &HostBinding,
+    argv: RemoteArgv,
+    pty: bool,
+    cancel: &CancellationToken,
+) -> Result<i32> {
+    let (size, term, _raw) = if pty {
+        let s = terminal_dimensions()?;
+        let t = std::env::var("TERM").ok();
+        (Some(s), t, Some(RawTerminal::enter()?))
+    } else {
+        (None, None, None)
+    };
+    let zstd = !pty && std::env::var_os("KLEYA_NO_COMPRESSION").as_deref() != Some("1".as_ref());
+    let (mut bus, session_id, mut ctrl) = open_verified_node_session(cfg, binding, cancel).await?;
+    let op_id = random_digest()?;
+    write_frame(
+        &mut ctrl,
+        &NodeFrame::Start {
+            id: op_id.as_str().to_owned(),
+            request: NodeRequest::Run {
+                argv,
+                pty: size,
+                term,
+                zstd,
+            },
+        },
+    )
+    .await?;
+    pump_interactive_session(&mut bus, &session_id, &mut ctrl, pty, zstd, cancel).await
+}
+
+fn spawn_stdin_pump(input_raw: UnixStream, zstd: bool) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        let mut stdin = tokio::io::stdin();
+        let mut writer = zstd_writer(input_raw, zstd);
+        let mut buf = vec![0u8; PIPE_CHUNK_BYTES];
+        while let Ok(n) = stdin.read(&mut buf).await {
+            if n == 0 {
+                break;
+            }
+            if writer.write_all(&buf[..n]).await.is_err() || writer.flush().await.is_err() {
+                break;
+            }
+        }
+        let _ = writer.shutdown().await;
+    })
+}
+
+async fn pump_interactive_session(
+    bus: &mut KleyadBus,
+    session_id: &str,
+    ctrl: &mut UnixStream,
+    pty: bool,
+    zstd: bool,
+    cancel: &CancellationToken,
+) -> Result<i32> {
+    let (_, _, input_raw) = bus
+        .open_and_claim_stream(
+            session_id,
+            StreamDirection::Uni,
+            Some(StreamRole::Input.as_u8()),
+        )
+        .await?;
+    let out_raw = bus
+        .accept_uni_stream(session_id, StreamRole::Output.as_u8())
+        .await?;
+    let err_raw = if pty {
+        None
+    } else {
+        Some(
+            bus.accept_uni_stream(session_id, StreamRole::Stderr.as_u8())
+                .await?,
+        )
+    };
+
+    let stdin_task = spawn_stdin_pump(input_raw, zstd);
+    let stdout_task =
+        tokio::spawn(async move { copy_stream_to_std(out_raw, tokio::io::stdout(), zstd).await });
+    let stderr_task = err_raw.map(|s| {
+        tokio::spawn(async move { copy_stream_to_std(s, tokio::io::stderr(), zstd).await })
+    });
+
+    let mut winch = if pty {
+        tokio::signal::unix::signal(tokio::signal::unix::SignalKind::window_change()).ok()
+    } else {
+        None
+    };
+
+    let status = loop {
+        tokio::select! {
+            biased;
+            () = cancel.cancelled() => {
+                let _ = write_frame(ctrl, &NodeFrame::Cancel).await;
+                break Err(Error::UserAborted);
+            }
+            Some(()) = async {
+                match winch.as_mut() {
+                    Some(sig) => sig.recv().await,
+                    None => std::future::pending().await,
+                }
+            } => {
+                if let Ok(size) = terminal_dimensions() {
+                    let _ = write_frame(ctrl, &NodeFrame::Resize { size }).await;
+                }
+            }
+            frame = read_frame::<_, NodeFrame>(ctrl) => {
+                match frame? {
+                    NodeFrame::Finished { status } => break Ok(status),
+                    NodeFrame::Invalid { reason } => break Err(Error::ConfigInvalid { reason }),
+                    NodeFrame::Failed { reason } => break Err(Error::Io(io::Error::other(reason))),
+                    _ => {}
+                }
+            }
+        }
+    };
+
+    stdin_task.abort();
+    if status.is_ok() {
+        let _ = tokio::time::timeout(STREAM_DRAIN_TIMEOUT, async {
+            let _ = stdout_task.await;
+            if let Some(t) = stderr_task {
+                let _ = t.await;
+            }
+        })
+        .await;
+    } else {
+        stdout_task.abort();
+        if let Some(t) = stderr_task {
+            t.abort();
+        }
+    }
+    let _ = bus.close_session(session_id).await;
+    status
+}
+
+async fn run_remote_terminal(
+    cfg: &ParsedConfig,
+    binding: &HostBinding,
+    argv: RemoteArgv,
+    cancel: &CancellationToken,
+) -> Result<i32> {
+    let (mut bus, session_id, mut ctrl) = open_verified_node_session(cfg, binding, cancel).await?;
+    let op_id = random_digest()?;
+    write_frame(
+        &mut ctrl,
+        &NodeFrame::Start {
+            id: op_id.as_str().to_owned(),
+            request: NodeRequest::Terminal { argv },
+        },
+    )
+    .await?;
+    let reply = read_frame_cancellable(&mut ctrl, cancel).await?;
+    let _ = bus.close_session(&session_id).await;
+    match reply {
+        NodeFrame::Created { reference } => {
+            println!("{reference}");
+            Ok(0)
+        }
+        NodeFrame::Invalid { reason } => Err(Error::ConfigInvalid { reason }),
+        NodeFrame::Failed { reason } => Err(Error::Io(io::Error::other(reason))),
+        other => Err(Error::Io(io::Error::other(format!(
+            "unexpected terminal response: {other:?}"
+        )))),
+    }
+}
+
+async fn run_local_terminal_adapter(
+    adapter_path: &Path,
+    binding: &HostBinding,
+    argv: &RemoteArgv,
+) -> Result<i32> {
+    let bytes = read_bounded_file(adapter_path, FRAME_MAX)?;
+    let adapter = TerminalAdapter::parse(&bytes)?;
+    let mut cmd = Command::new(adapter.launch.program());
+    cmd.args(adapter.launch.args())
+        .env("KLEYA_EXPECTED_ACCOUNT", &binding.scope)
+        .arg(std::env::current_exe()?);
+    if binding.provider.as_str() != "manual" {
+        cmd.args(["--provider", binding.provider.as_str()]);
+    }
+    cmd.args(["--expected-account", &binding.scope])
+        .args(["node", "harness", "--pty", &binding.host_id, "--"])
+        .args(argv.as_slice());
+    let reference = launch_adapter_command(cmd, adapter.result).await?;
+    println!("{reference}");
+    Ok(0)
+}
+
+async fn launch_adapter_command(mut command: Command, format: AdapterResult) -> Result<String> {
+    let out = tokio::time::timeout(ADAPTER_TIMEOUT, async {
+        let mut child = command
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .kill_on_drop(true)
+            .spawn()?;
+        let mut stdout = child
+            .stdout
+            .take()
+            .ok_or_else(|| Error::Io(io::Error::other("adapter stdout unavailable")))?
+            .take(FRAME_MAX as u64 + 1);
+        let mut buf = Vec::new();
+        stdout.read_to_end(&mut buf).await?;
+        let status = child.wait().await?;
+        if buf.len() > FRAME_MAX || !status.success() {
+            return Err(Error::Io(io::Error::other(
+                "terminal adapter returned an invalid session reference",
+            )));
+        }
+        parse_adapter_reference(buf, format)
+    })
+    .await
+    .map_err(|_| Error::Io(io::Error::other("terminal adapter creation timed out")))??;
+    Ok(out)
+}
+
+fn parse_adapter_reference(data: Vec<u8>, format: AdapterResult) -> Result<String> {
+    let bad = || {
+        Error::Io(io::Error::other(
+            "terminal adapter returned an invalid reference",
+        ))
+    };
+    let reference = match format {
+        AdapterResult::Line => {
+            let mut line = String::from_utf8(data).map_err(|_| bad())?;
+            if line.ends_with('\n') {
+                line.pop();
+                if line.ends_with('\r') {
+                    line.pop();
+                }
+            }
+            line
+        }
+        AdapterResult::RexJson => {
+            #[derive(serde::Deserialize)]
+            struct Created {
+                session_id: String,
+            }
+            serde_json::from_slice::<Created>(&data)
+                .map_err(|_| bad())?
+                .session_id
+        }
+    };
+    if reference.trim().is_empty() || reference.chars().any(char::is_control) {
+        return Err(bad());
+    }
+    Ok(reference)
+}
+
+async fn run_node_copy(
+    cfg: &ParsedConfig,
+    binding: &HostBinding,
+    source: &str,
+    dest: &str,
+    force: bool,
+    resume: bool,
+    cancel: &CancellationToken,
+) -> Result<i32> {
+    let zstd = std::env::var_os("KLEYA_NO_COMPRESSION").as_deref() != Some("1".as_ref());
+    match (source.strip_prefix(':'), dest.strip_prefix(':')) {
+        (Some(remote), None) => {
+            download_file(
+                cfg,
+                binding,
+                remote,
+                Path::new(dest),
+                force,
+                resume,
+                zstd,
+                cancel,
+            )
+            .await
+        }
+        (None, Some(_)) if resume => Err(Error::ConfigInvalid {
+            reason: "--resume applies only to downloads from a Node".into(),
+        }),
+        (None, Some(remote)) => {
+            let remote = if remote.is_empty() { "." } else { remote };
+            upload_file(cfg, binding, Path::new(source), remote, force, zstd, cancel).await
+        }
+        _ => Err(Error::ConfigInvalid {
+            reason: "expected exactly one remote path prefixed with ':'".into(),
+        }),
+    }
+}
+
+fn resolve_download_destination(remote: &str, dest: &Path, force: bool) -> Result<PathBuf> {
+    let final_path = if dest.is_dir() {
+        let name = Path::new(remote)
+            .file_name()
+            .and_then(|n| n.to_str())
+            .ok_or_else(|| Error::ConfigInvalid {
+                reason: "remote path must name a file".into(),
+            })?;
+        dest.join(name)
+    } else {
+        dest.to_path_buf()
+    };
+    if final_path.exists() && !force {
+        return Err(Error::ConfigInvalid {
+            reason: "destination exists, pass --force to replace it".into(),
+        });
+    }
+    Ok(final_path)
+}
+
+fn open_locked_part_file(part_path: &Path) -> Result<(File, Option<(blake3::Hasher, Sum)>)> {
+    let mut file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .mode(0o600)
+        .custom_flags(nix::libc::O_NOFOLLOW)
+        .open(part_path)?;
+    let meta = file.metadata()?;
+    let euid = rustix::process::geteuid().as_raw();
+    if !meta.is_file() || meta.uid() != euid || (meta.mode() & 0o077 != 0) {
+        return Err(Error::ConfigInvalid {
+            reason: format!(
+                "partial file '{}' must be an owner-only (0600) regular file",
+                part_path.display()
+            ),
+        });
+    }
+    file.try_lock().map_err(|_| {
+        Error::Io(io::Error::other(format!(
+            "partial file '{}' is locked by another copy process",
+            part_path.display()
+        )))
+    })?;
+    if meta.len() == 0 {
+        return Ok((file, None));
+    }
+    let mut hasher = blake3::Hasher::new();
+    let mut size = 0u64;
+    let mut buf = vec![0u8; COPY_BUF_BYTES];
+    loop {
+        let n = file.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+        size += n as u64;
+    }
+    let digest = hasher.finalize().to_hex().to_string();
+    Ok((
+        file,
+        Some((
+            hasher,
+            Sum {
+                size,
+                blake3: digest,
+            },
+        )),
+    ))
+}
+
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+async fn download_file(
+    cfg: &ParsedConfig,
+    binding: &HostBinding,
+    remote: &str,
+    dest: &Path,
+    force: bool,
+    resume: bool,
+    zstd: bool,
+    cancel: &CancellationToken,
+) -> Result<i32> {
+    let final_path = resolve_download_destination(remote, dest, force)?;
+    let parent = match final_path.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p,
+        _ => Path::new("."),
+    };
+    let mut part_state = if resume {
+        let mut n = final_path
+            .file_name()
+            .ok_or_else(|| Error::ConfigInvalid {
+                reason: "destination has no file name".into(),
+            })?
+            .to_owned();
+        n.push(".kleya-part");
+        let part_path = final_path.with_file_name(n);
+        let (file, prefix) = open_locked_part_file(&part_path)?;
+        Some((part_path, file, prefix))
+    } else {
+        None
+    };
+
+    let resume_sum = part_state
+        .as_ref()
+        .and_then(|(_, _, p)| p.as_ref().map(|(_, s)| s.clone()));
+    let (mut bus, session_id, mut ctrl) = open_verified_node_session(cfg, binding, cancel).await?;
+    let op_id = random_digest()?;
+    write_frame(
+        &mut ctrl,
+        &NodeFrame::Start {
+            id: op_id.as_str().to_owned(),
+            request: NodeRequest::Fetch {
+                path: remote.to_owned(),
+                resume: resume_sum,
+                zstd,
+            },
+        },
+    )
+    .await?;
+
+    let (mode, offset) = match read_frame_cancellable(&mut ctrl, cancel).await? {
+        NodeFrame::File { mode, offset, .. } => (mode, offset),
+        NodeFrame::Invalid { reason } => {
+            let _ = bus.close_session(&session_id).await;
+            return Err(Error::ConfigInvalid { reason });
+        }
+        NodeFrame::Failed { reason } => {
+            let _ = bus.close_session(&session_id).await;
+            return Err(Error::Io(io::Error::other(reason)));
+        }
+        other => {
+            let _ = bus.close_session(&session_id).await;
+            return Err(Error::Io(io::Error::other(format!(
+                "unexpected node copy header: {other:?}"
+            ))));
+        }
+    };
+
+    let raw_stream = bus
+        .accept_uni_stream(&session_id, StreamRole::Fetch.as_u8())
+        .await?;
+    let mut reader = zstd_reader(raw_stream, zstd);
+
+    let (mut staged_tmp, mut sink_file, mut hasher, mut total) =
+        if let Some((part_path, mut file, prefix)) = part_state.take() {
+            if let Some((h, _)) = prefix.filter(|(_, s)| s.size == offset && offset > 0) {
+                file.seek(SeekFrom::End(0))?;
+                part_state = Some((part_path, file.try_clone()?, None));
+                (None, file, h, offset)
+            } else {
+                file.set_len(0)?;
+                file.seek(SeekFrom::Start(0))?;
+                part_state = Some((part_path, file.try_clone()?, None));
+                (None, file, blake3::Hasher::new(), 0u64)
+            }
+        } else {
+            let t = tempfile::Builder::new()
+                .prefix(".kleya-copy-")
+                .tempfile_in(parent)?;
+            let f = t.as_file().try_clone()?;
+            (Some(t), f, blake3::Hasher::new(), 0u64)
+        };
+
+    let mut buf = vec![0u8; COPY_BUF_BYTES];
+    loop {
+        let n = tokio::select! {
+            biased;
+            () = cancel.cancelled() => {
+                let _ = sink_file.sync_all();
+                let _ = bus.close_session(&session_id).await;
+                return Err(Error::UserAborted);
+            }
+            res = reader.read(&mut buf) => res?,
+        };
+        if n == 0 {
+            break;
+        }
+        sink_file.write_all(&buf[..n])?;
+        hasher.update(&buf[..n]);
+        total += n as u64;
+    }
+    sink_file.sync_all()?;
+    let actual = Sum {
+        size: total,
+        blake3: hasher.finalize().to_hex().to_string(),
+    };
+
+    let NodeFrame::Sent { sum: expected } = read_frame_cancellable(&mut ctrl, cancel).await? else {
+        let _ = bus.close_session(&session_id).await;
+        return Err(Error::Io(io::Error::other("missing Sent frame from node")));
+    };
+    let _ = read_frame_cancellable(&mut ctrl, cancel).await;
+    let _ = bus.close_session(&session_id).await;
+
+    if actual != expected {
+        return Err(Error::Io(io::Error::other(
+            "copy failed BLAKE3 verification; destination left unchanged",
+        )));
+    }
+    if let Some(t) = staged_tmp.take() {
+        fs::set_permissions(t.path(), fs::Permissions::from_mode(mode & 0o777))?;
+        if force {
+            t.persist(&final_path).map_err(|e| Error::Io(e.error))?;
+        } else {
+            t.persist_noclobber(&final_path)
+                .map_err(|e| Error::Io(e.error))?;
+        }
+    } else if let Some((part_path, lock_handle, _)) = part_state.take() {
+        fs::set_permissions(&part_path, fs::Permissions::from_mode(mode & 0o777))?;
+        fs::rename(&part_path, &final_path)?;
+        drop(lock_handle);
+    }
+    File::open(parent)?.sync_all()?;
+    println!("copied {} bytes blake3={}", actual.size, actual.blake3);
+    Ok(0)
+}
+
+fn open_upload_source(source: &Path) -> Result<(File, String, u32)> {
+    let file = OpenOptions::new()
+        .read(true)
+        .custom_flags(nix::libc::O_NONBLOCK | nix::libc::O_NOCTTY)
+        .open(source)
+        .map_err(|e| match e.kind() {
+            ErrorKind::NotFound => Error::Io(io::Error::other("source file not found")),
+            _ => Error::Io(e),
+        })?;
+    let meta = file.metadata()?;
+    if !meta.is_file() {
+        return Err(Error::ConfigInvalid {
+            reason: "source is not a regular file".into(),
+        });
+    }
+    let name = source
+        .file_name()
+        .and_then(|n| n.to_str())
+        .ok_or_else(|| Error::ConfigInvalid {
+            reason: "source file must have a valid UTF-8 name".into(),
+        })?
+        .to_owned();
+    Ok((file, name, meta.mode() & 0o777))
+}
+
+async fn upload_file(
+    cfg: &ParsedConfig,
+    binding: &HostBinding,
+    source: &Path,
+    remote: &str,
+    force: bool,
+    zstd: bool,
+    cancel: &CancellationToken,
+) -> Result<i32> {
+    let (mut file, name, mode) = open_upload_source(source)?;
+
+    let (mut bus, session_id, mut ctrl) = open_verified_node_session(cfg, binding, cancel).await?;
+    let op_id = random_digest()?;
+    write_frame(
+        &mut ctrl,
+        &NodeFrame::Start {
+            id: op_id.as_str().to_owned(),
+            request: NodeRequest::Store {
+                path: remote.to_owned(),
+                name,
+                mode,
+                force,
+                zstd,
+            },
+        },
+    )
+    .await?;
+
+    match read_frame_cancellable(&mut ctrl, cancel).await? {
+        NodeFrame::File { offset: 0, .. } => {}
+        NodeFrame::Invalid { reason } => {
+            let _ = bus.close_session(&session_id).await;
+            return Err(Error::ConfigInvalid { reason });
+        }
+        NodeFrame::Failed { reason } => {
+            let _ = bus.close_session(&session_id).await;
+            return Err(Error::Io(io::Error::other(reason)));
+        }
+        other => {
+            let _ = bus.close_session(&session_id).await;
+            return Err(Error::Io(io::Error::other(format!(
+                "remote refused upload: {other:?}"
+            ))));
+        }
+    }
+
+    let (_, _, raw_stream) = bus
+        .open_and_claim_stream(
+            &session_id,
+            StreamDirection::Uni,
+            Some(StreamRole::Store.as_u8()),
+        )
+        .await?;
+    let mut writer = zstd_writer(raw_stream, zstd);
+    let mut hasher = blake3::Hasher::new();
+    let mut total = 0u64;
+    let mut buf = vec![0u8; COPY_BUF_BYTES];
+    loop {
+        let n = file.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        writer.write_all(&buf[..n]).await?;
+        hasher.update(&buf[..n]);
+        total += n as u64;
+    }
+    writer.shutdown().await?;
+    let sum = Sum {
+        size: total,
+        blake3: hasher.finalize().to_hex().to_string(),
+    };
+    write_frame(&mut ctrl, &NodeFrame::Sent { sum: sum.clone() }).await?;
+    let reply = read_frame_cancellable(&mut ctrl, cancel).await?;
+    let _ = bus.close_session(&session_id).await;
+    match reply {
+        NodeFrame::Finished { status: 0 } => {
+            println!("copied {} bytes blake3={}", sum.size, sum.blake3);
+            Ok(0)
+        }
+        NodeFrame::Invalid { reason } => Err(Error::ConfigInvalid { reason }),
+        NodeFrame::Failed { reason } => Err(Error::Io(io::Error::other(reason))),
+        other => Err(Error::Io(io::Error::other(format!(
+            "unexpected upload completion frame: {other:?}"
+        )))),
+    }
+}
+
+async fn read_frame_cancellable(
+    ctrl: &mut UnixStream,
+    cancel: &CancellationToken,
+) -> Result<NodeFrame> {
+    tokio::select! {
+        biased;
+        () = cancel.cancelled() => Err(Error::UserAborted),
+        frame = read_frame(ctrl) => frame,
+    }
+}
+
+fn verify_expected_account(binding: &HostBinding, cli: &Cli) -> Result<()> {
+    if let Some(expected) = cli.expected_account.as_deref() {
+        if binding.scope != expected {
+            return Err(Error::ConfigInvalid {
+                reason: format!(
+                    "node scope '{}' does not match expected scope '{expected}'",
+                    binding.scope
+                ),
+            });
+        }
+    }
+    Ok(())
+}
+
+/// Resolve a handle to a `HostBinding`, checking local paired bindings first
+/// (so bare-metal/macOS Nodes need ZERO cloud provider plugins!) before consulting a provider.
+pub async fn resolve_binding_for_handle(
+    handle: &str,
+    cli: &Cli,
+    cfg: &ParsedConfig,
+    cancel: &CancellationToken,
+) -> Result<HostBinding> {
+    let store = BindingStore::open_default()?;
+    if let Some(binding) = store.resolve(handle)? {
+        verify_expected_account(&binding, cli)?;
+        return Ok(binding);
+    }
+    let provider = resolve_active_provider(cli.provider.as_deref(), cfg)?;
+    let binary = resolve_node_provider_binary(cfg, &provider)?;
+    let pcfg = build_provider_config(
+        cfg,
+        &provider,
+        cli.region.as_deref(),
+        cli.profile.as_deref(),
+    );
+    let mut client = NodeProviderClient::spawn(provider, &binary)?;
+    let node_id = resolve_provider_node_id(&mut client, handle, &pcfg, cancel).await?;
+    let _ = client.shutdown().await;
+    let binding = store
+        .resolve(node_id.as_str())?
+        .ok_or_else(|| Error::InstanceNotFound {
+            name: handle.to_owned(),
+            region: "local-bindings".into(),
+        })?;
+    verify_expected_account(&binding, cli)?;
+    Ok(binding)
+}
+
+async fn resolve_provider_node_id(
+    client: &mut NodeProviderClient,
+    handle: &str,
+    pcfg: &serde_json::Value,
+    cancel: &CancellationToken,
+) -> Result<ProviderNodeId> {
+    if let Ok(id) = ProviderNodeId::new(handle) {
+        if client
+            .describe(id.clone(), pcfg.clone(), cancel)
+            .await
+            .is_ok()
+        {
+            return Ok(id);
+        }
+    }
+    let matches: Vec<ProviderNode> = client
+        .list(Some(handle.to_owned()), pcfg.clone(), cancel)
+        .await?;
+    match matches.as_slice() {
+        [one] => Ok(one.node_id.clone()),
+        [] => Err(Error::InstanceNotFound {
+            name: handle.to_owned(),
+            region: "provider".into(),
+        }),
+        many => {
+            let aws_ids: Option<Vec<InstanceId>> = many
+                .iter()
+                .map(|n| InstanceId::new(n.node_id.as_str()).ok())
+                .collect();
+            if let Some(candidates) = aws_ids {
+                Err(Error::AmbiguousHandle {
+                    name: handle.to_owned(),
+                    candidates,
+                })
+            } else {
+                Err(Error::AmbiguousNodeHandle {
+                    name: handle.to_owned(),
+                    candidates: many.iter().map(|n| n.node_id.as_str().to_owned()).collect(),
+                })
+            }
+        }
+    }
+}
+
+fn load_job_bundle(path: &Path) -> Result<(Vec<u8>, Option<Vec<u8>>)> {
+    let job_bytes = read_bounded_file(path, FRAME_MAX)?;
+    let job = RemoteJob::parse(&job_bytes)?;
+    let script_bytes = if let Some(rel) = &job.script {
+        let base = path.parent().unwrap_or_else(|| Path::new("."));
+        Some(read_bounded_file(&base.join(rel), FILE_MAX)?)
+    } else {
+        None
+    };
+    Ok((job_bytes, script_bytes))
+}
+
+fn infer_node_kind(provider: &PluginName) -> NodeKind {
+    match provider.as_str() {
+        "aws" => NodeKind::AwsEc2,
+        "docker" | "podman" => NodeKind::Container,
+        _ => NodeKind::BareMetal,
+    }
+}
+
+fn to_space_lease_mode(mode: LeaseModeArg) -> space_core::model::LeaseMode {
+    match mode {
+        LeaseModeArg::Strict => space_core::model::LeaseMode::Strict,
+        LeaseModeArg::Optimistic => space_core::model::LeaseMode::Optimistic,
+    }
+}
+
+fn random_digest() -> Result<Blake3Digest> {
+    let mut bytes = [0u8; 32];
+    SystemRandom::new()
+        .fill(&mut bytes)
+        .map_err(|_| Error::Io(io::Error::other("OS CSPRNG failed")))?;
+    Ok(Blake3Digest::from_bytes(&bytes))
+}
+
+fn generate_node_name() -> String {
+    let mut raw = [0u8; 4];
+    let _ = SystemRandom::new().fill(&mut raw);
+    format!("kleya-{}", hex::encode(raw))
+}
+
+struct RawTerminal(Termios);
+
+impl RawTerminal {
+    fn enter() -> Result<Self> {
+        let original = termios::tcgetattr(io::stdin()).map_err(io::Error::from)?;
+        let mut raw = original.clone();
+        termios::cfmakeraw(&mut raw);
+        termios::tcsetattr(io::stdin(), SetArg::TCSANOW, &raw).map_err(io::Error::from)?;
+        Ok(Self(original))
+    }
+}
+
+impl Drop for RawTerminal {
+    fn drop(&mut self) {
+        let _ = termios::tcsetattr(io::stdin(), SetArg::TCSANOW, &self.0);
+    }
+}
+
+fn terminal_dimensions() -> Result<TerminalSize> {
+    if !io::stdin().is_terminal() || !io::stdout().is_terminal() {
+        return Err(Error::ConfigInvalid {
+            reason: "a local terminal is required for interactive sessions".into(),
+        });
+    }
+    let size = rustix::termios::tcgetwinsize(io::stdin()).map_err(io::Error::from)?;
+    let dims = TerminalSize {
+        rows: size.ws_row.max(1),
+        cols: size.ws_col.max(1),
+    };
+    dims.validate()?;
+    Ok(dims)
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn adapter_reference_parses_line_and_rex_json() {
+        assert_eq!(
+            parse_adapter_reference(b"sess-42\n".to_vec(), AdapterResult::Line).unwrap(),
+            "sess-42"
+        );
+        assert_eq!(
+            parse_adapter_reference(
+                br#"{"session_id":"rex:99","extra":true}"#.to_vec(),
+                AdapterResult::RexJson
+            )
+            .unwrap(),
+            "rex:99"
+        );
+        assert!(parse_adapter_reference(b"\x1b[31m".to_vec(), AdapterResult::Line).is_err());
+        assert!(parse_adapter_reference(b"  \n".to_vec(), AdapterResult::Line).is_err());
+    }
+
+    #[test]
+    fn launch_rejects_no_wait_bootstrap_with_conflicting_flags() {
+        let mut base = LaunchArgs {
+            name: None,
+            instance_type: None,
+            market: None,
+            connect: false,
+            wait_bootstrap: false,
+            no_wait_bootstrap: true,
+            dry_run: true,
+            enrollment: None,
+            machine: None,
+            remote_job: None,
+            space: None,
+            ws: None,
+            lease_mode: None,
+        };
+        assert!(validate_launch_flags(&base).is_ok());
+
+        base.wait_bootstrap = true;
+        assert!(validate_launch_flags(&base).is_err());
+        base.wait_bootstrap = false;
+
+        base.connect = true;
+        assert!(validate_launch_flags(&base).is_err());
+        base.connect = false;
+
+        base.space = Some("demo".into());
+        assert!(validate_launch_flags(&base).is_err());
+    }
+
+    #[test]
+    fn protocol_constant_matches_spec() {
+        assert_eq!(node_core::NODE_PROVIDER_PROTOCOL, "node-provider/v1");
+    }
+}

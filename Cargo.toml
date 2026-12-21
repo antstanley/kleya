@@ -6,7 +6,7 @@ members = [
     "crates/kleya-net",
     "crates/kleya-daemon",
     "crates/kleya-enroll-aws",
-    "crates/kleya-aws",
+    "crates/kleya-auth-aws",
     "crates/kleya-cli",
     "crates/kleya-bootstrap-assets",
     "crates/space-core",

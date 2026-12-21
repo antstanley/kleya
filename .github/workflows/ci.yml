@@ -47,8 +47,8 @@ jobs:
       - run: cargo llvm-cov nextest --workspace --fail-under-lines 50
       - run: cargo deny check
 
-  # Keep emulator coverage advisory. The pinned image validates the SSH public
-  # key and gzip payload before exercising the launch-template lifecycle.
+  # Keep emulator coverage advisory. Exercises the kleya-node-aws plugin
+  # against Floci without requiring live AWS credentials.
   floci:
     runs-on: ubuntu-latest
     continue-on-error: true
@@ -79,4 +79,4 @@ jobs:
           KLEYA_TEST_FLOCI=1 KLEYA_TEST_FLOCI_ENDPOINT=http://localhost:4566 \
           AWS_ACCESS_KEY_ID=test AWS_SECRET_ACCESS_KEY=test AWS_SESSION_TOKEN=test \
           AWS_REGION=eu-west-1 \
-            cargo nextest run -p kleya-aws --run-ignored all
+            cargo nextest run -p kleya-node-aws --run-ignored all
