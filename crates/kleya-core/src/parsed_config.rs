@@ -66,6 +66,7 @@ pub struct ParsedConfig {
     pub bootstrap: ParsedBootstrap,
     pub ssh: SshCfg,
     pub keys_dir: PathBuf,
+    pub capabilities: crate::config::CapabilitiesCfg,
     pub templates: Vec<ParsedTemplate>,
     /// Original deserialized config — retained so `kleya config show` can
     /// serialize back to TOML without re-stringifying typed values.
@@ -105,6 +106,7 @@ impl Config {
             bootstrap,
             ssh,
             keys,
+            capabilities,
             templates,
         } = self;
         let provider = Provider::parse(&provider)?;
@@ -134,6 +136,7 @@ impl Config {
             bootstrap,
             ssh,
             keys_dir,
+            capabilities,
             templates,
             raw,
         })

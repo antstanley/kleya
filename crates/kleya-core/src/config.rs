@@ -23,6 +23,8 @@ pub struct Config {
     #[serde(default)]
     pub keys: KeysCfg,
     #[serde(default)]
+    pub capabilities: CapabilitiesCfg,
+    #[serde(default)]
     pub templates: Vec<TemplateCfg>,
 }
 
@@ -168,6 +170,48 @@ impl Default for KeysCfg {
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
+pub struct CapabilitiesCfg {
+    #[serde(default = "default_enabled_capabilities")]
+    pub enabled: Vec<String>,
+    #[serde(default)]
+    pub auto_install: bool,
+    #[serde(default)]
+    pub bin_dir: Option<String>,
+}
+
+fn default_enabled_capabilities() -> Vec<String> {
+    vec!["nodes".into()]
+}
+
+impl Default for CapabilitiesCfg {
+    fn default() -> Self {
+        Self {
+            enabled: default_enabled_capabilities(),
+            auto_install: false,
+            bin_dir: None,
+        }
+    }
+}
+
+impl CapabilitiesCfg {
+    /// Validate capability names and optional trusted binary directory.
+    pub fn validate(&self) -> Result<()> {
+        for cap in &self.enabled {
+            crate::model::primitives::CapabilityName::new(cap)?;
+        }
+        if let Some(dir) = &self.bin_dir {
+            if dir.is_empty() || dir.contains('\0') {
+                return Err(Error::ConfigInvalid {
+                    reason: "capabilities.bin_dir must be a non-empty NUL-free path".into(),
+                });
+            }
+        }
+        Ok(())
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
 pub struct TemplateCfg {
     pub name: String,
     pub ami_id: Option<String>,
@@ -196,6 +240,7 @@ impl Default for Config {
             bootstrap: BootstrapCfg::default(),
             ssh: SshCfg::default(),
             keys: KeysCfg::default(),
+            capabilities: CapabilitiesCfg::default(),
             templates: vec![],
         }
     }
@@ -204,6 +249,7 @@ impl Default for Config {
 impl Config {
     pub fn validate(&self) -> Result<()> {
         crate::sources::validate(&self.ssh.credential_sources)?;
+        self.capabilities.validate()?;
         Region::new(&self.default_region)?;
         KeyName::new(&self.keys.default_key_name)?;
         if self.templates.len() > TEMPLATES_COUNT_MAX {

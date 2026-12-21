@@ -2716,6 +2716,83 @@ dependencies = [
 ]
 
 [[package]]
+name = "kleya-daemon"
+version = "0.1.0-rc.7"
+dependencies = [
+ "async-trait",
+ "base64 0.23.1",
+ "blake3",
+ "clap",
+ "hex",
+ "kleya-core",
+ "kleya-ipc",
+ "kleya-net",
+ "nix 0.31.4",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
+ "tokio-util",
+ "tracing",
+ "tracing-subscriber",
+]
+
+[[package]]
+name = "kleya-enroll-aws"
+version = "0.1.0-rc.7"
+dependencies = [
+ "async-trait",
+ "aws-config",
+ "aws-sdk-kms",
+ "aws-types",
+ "base64 0.23.1",
+ "kleya-core",
+ "serde",
+ "serde_json",
+ "tokio",
+ "zeroize",
+]
+
+[[package]]
+name = "kleya-ipc"
+version = "0.1.0-rc.7"
+dependencies = [
+ "base64 0.23.1",
+ "kleya-core",
+ "nix 0.31.4",
+ "once_cell",
+ "regex",
+ "rustix",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
+]
+
+[[package]]
+name = "kleya-net"
+version = "0.1.0-rc.7"
+dependencies = [
+ "async-trait",
+ "aws-lc-rs",
+ "base64 0.23.1",
+ "blake3",
+ "hex",
+ "iroh",
+ "kleya-core",
+ "kleya-ipc",
+ "nix 0.31.4",
+ "rustix",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
+ "tokio-util",
+ "tracing",
+ "zeroize",
+]
+
+[[package]]
 name = "lazy_static"
 version = "1.5.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"

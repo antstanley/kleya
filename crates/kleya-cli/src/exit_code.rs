@@ -27,8 +27,9 @@ pub fn code_for(err: &Error) -> i32 {
         Error::NoPublicDns { .. } | Error::UnmanagedInstance { .. } => 9,
         Error::UserAborted => 10,
         Error::Cancelled { .. } => 130,
-        Error::Adapter { .. } => 70,
+        Error::Adapter { .. } | Error::PluginFailed { .. } => 70,
         Error::Io(_) => 74,
+        Error::LeaseFenced { .. } => 75,
         Error::UserDataTooLarge { .. } => 1,
     }
 }
@@ -66,5 +67,25 @@ mod tests {
             instance: kleya_core::model::instance::InstanceId::new("i-cafef00d").unwrap(),
         };
         assert_eq!(code_for(&e), 9);
+    }
+
+    #[test]
+    fn lease_fenced_and_plugin_failed_exit_codes() {
+        assert_eq!(
+            code_for(&Error::LeaseFenced {
+                space: "s".into(),
+                workspace: "w".into(),
+                reason: "epoch".into(),
+            }),
+            75
+        );
+        assert_eq!(
+            code_for(&Error::PluginFailed {
+                plugin: "aws".into(),
+                code: "io".into(),
+                message: "boom".into(),
+            }),
+            70
+        );
     }
 }

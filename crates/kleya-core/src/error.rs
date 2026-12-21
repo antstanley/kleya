@@ -105,6 +105,22 @@ pub enum Error {
     #[error("no subnet in default VPC of region {region}")]
     NoSubnetInDefaultVpc { region: String },
 
+    /// Active Space workspace lease was fenced by a higher epoch or exceeded strict grace.
+    #[error("workspace lease fenced ({space}/{workspace}): {reason}")]
+    LeaseFenced {
+        space: String,
+        workspace: String,
+        reason: String,
+    },
+
+    /// Out-of-process provider or capability plugin returned a structured failure.
+    #[error("plugin {plugin} failed ({code}): {message}")]
+    PluginFailed {
+        plugin: String,
+        code: String,
+        message: String,
+    },
+
     #[error("adapter {provider}: {source}")]
     Adapter {
         provider: &'static str,
@@ -182,5 +198,24 @@ mod tests {
             instance: InstanceId::new("i-cafef00d").unwrap(),
         };
         assert!(format!("{e}").contains("i-cafef00d"));
+    }
+
+    #[test]
+    fn lease_fenced_and_plugin_failed_render() {
+        let fenced = Error::LeaseFenced {
+            space: "demo".into(),
+            workspace: "main".into(),
+            reason: "superseded by epoch 4".into(),
+        };
+        let s = format!("{fenced}");
+        assert!(s.contains("demo") && s.contains("main") && s.contains("epoch 4"));
+
+        let plugin = Error::PluginFailed {
+            plugin: "aws".into(),
+            code: "unauthorized".into(),
+            message: "access denied".into(),
+        };
+        let p = format!("{plugin}");
+        assert!(p.contains("aws") && p.contains("unauthorized") && p.contains("access denied"));
     }
 }

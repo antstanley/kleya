@@ -25,6 +25,15 @@ pub const AWS_CALL_TIMEOUT_SECONDS: u32 = 30;
 pub const AWS_RETRY_ATTEMPTS_MAX: u32 = 5;
 pub const AWS_RETRY_BACKOFF_BASE_MS: u32 = 200;
 pub const AWS_RETRY_BACKOFF_CAP_MS: u32 = 5_000;
+pub const HEX_DIGEST_BYTES: usize = 64;
+pub const CAPABILITY_NAME_BYTES_MAX: usize = 32;
+pub const PLUGIN_NAME_BYTES_MAX: usize = 32;
+pub const ALPN_BYTES_MAX: usize = 64;
+pub const IPC_FRAME_BYTES_MAX: usize = 65_536;
+pub const STREAM_CLAIM_TTL_SECONDS: u64 = 10;
+pub const STREAM_COPY_BUF_BYTES: usize = 256 * 1024;
+pub const ENROLL_HELPER_TIMEOUT_SECONDS: u64 = 30;
+pub const ENROLL_HELPER_OUTPUT_BYTES_MAX: usize = 65_536;
 
 const _: () = assert!(LAUNCH_POLL_INTERVAL_SECONDS <= LAUNCH_WAIT_SECONDS_MAX);
 const _: () = assert!(SSH_PROBE_INTERVAL_SECONDS <= SSH_PROBE_TIMEOUT_SECONDS);
@@ -32,6 +41,11 @@ const _: () = assert!(AWS_RETRY_BACKOFF_BASE_MS <= AWS_RETRY_BACKOFF_CAP_MS);
 const _: () = assert!(USER_DATA_GZIP_BYTES_MAX <= USER_DATA_RAW_BYTES_MAX);
 const _: () = assert!(USER_DATA_BASE64_BYTES_MAX >= USER_DATA_RAW_BYTES_MAX);
 const _: () = assert!(TAG_KEY_BYTES_MAX > 0 && TAG_VALUE_BYTES_MAX > 0);
+const _: () = assert!(HEX_DIGEST_BYTES == 64);
+const _: () = assert!(CAPABILITY_NAME_BYTES_MAX == 32 && PLUGIN_NAME_BYTES_MAX == 32);
+const _: () = assert!(IPC_FRAME_BYTES_MAX == 65_536);
+const _: () = assert!(STREAM_COPY_BUF_BYTES == 262_144);
+const _: () = assert!(STREAM_CLAIM_TTL_SECONDS > 0 && ENROLL_HELPER_TIMEOUT_SECONDS > 0);
 
 #[cfg(test)]
 mod tests {
