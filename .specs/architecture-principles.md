@@ -66,8 +66,16 @@ kleya/
 │   ├── spaces/                      # kleya-spaced contracts & schema
 │   └── changes/                     # active proposals and merged/ archive
 ├── docs/
-│   ├── e2e-aws.md                   # manual live checks
-│   └── superpowers/plans/           # implementation history
+│   ├── README.md                    # user-facing documentation index
+│   ├── getting-started.md           # installation, capabilities, first Node & Space
+│   ├── architecture.md              # Core, capability bus, plugins, PQC model
+│   ├── configuration.md             # config schema, Space config, env vars
+│   ├── nodes.md                     # AWS EC2 & bare-metal Nodes, jobs, copy, plugins
+│   ├── spaces.md                    # S3/NFSv3 Spaces, workspaces, signing, recovery
+│   ├── credentials.md               # session presets, issuer pins, auth plugins
+│   ├── cli-reference.md             # complete CLI & companion binary reference
+│   ├── troubleshooting.md           # sockets, permissions, KMS, NFSv3, exit 75
+│   └── e2e-aws.md                   # manual live AWS & Floci checks
 ├── .github/workflows/
 │   ├── ci.yml                       # Rust: fmt, clippy, nextest with llvm-cov, deny, floci
 │   ├── skill-package.yml            # packages the agent skill, tests its installer

@@ -1,0 +1,112 @@
+# Architecture
+
+Kleya is built around strict process and dependency isolation. Instead of shipping a monolithic binary that pulls in every cloud SDK, filesystem driver, and network stack, Kleya separates responsibilities into **Core**, **Tier 1 capabilities**, and **Tier 2 plugins**.
+
+## System topology
+
+```text
+  ┌─────────────────────────────────────────────────────────────────────────┐
+  │                       Operator Workstation                              │
+  │                                                                         │
+  │   kleya (CLI) ──── stdio JSON-RPC ────▶ kleya-node-<provider>           │
+  │      │                                  kleya-auth-<name>               │
+  │      │ AF_UNIX (0600, kleya-ipc v1)                                     │
+  │      ▼                                                                  │
+  │   kleyad (Core) ◀── AF_UNIX (0600) ──▶ kleya-spaced (optional, local)   │
+  │      │                                       │                          │
+  │      │                                       ▼ Loopback NFSv3           │
+  │      │                                   ~/space/<name>                 │
+  └──────┼──────────────────────────────────────────────────────────────────┘
+         │ QUIC / iroh 1.7 (direct UDP when possible, relay fallback)
+         │ ALPNs: kleya/core/1, kleya/node/1, kleya/space/1
+         ▼
+  ┌─────────────────────────────────────────────────────────────────────────┐
+  │                       Remote Compute Node                               │
+  │                                                                         │
+  │   kleyad (Core) ──── one-shot stdio ──▶ kleya-enroll-<provider> (opt.)  │
+  │      │                                                                  │
+  │      ├── AF_UNIX (0600) ──▶ kleya-noded (Nodes execution daemon)        │
+  │      └── AF_UNIX (0600) ──▶ kleya-spaced (Spaces daemon, optional)      │
+  │                                   │                                     │
+  │                                   ▼ Loopback NFSv3                      │
+  │                               /home/ec2-user/space/<name>               │
+  └─────────────────────────────────────────────────────────────────────────┘
+```
+
+## Core (`kleyad`)
+
+`kleyad` is the headless networking and capability-bus daemon that runs on both workstations and remote Nodes:
+
+- **Zero cloud SDKs:** `kleyad` imports no AWS, GCP, Azure, S3, or NFS libraries.
+- **Single `iroh` Endpoint:** `kleya-net` is the sole crate in the workspace that links `iroh`. Every capability shares one UDP socket, NAT traversal path, and relay connection per host.
+- **Durable host identity:** Stored under `~/.config/kleya/daemon/` on workstations or `/var/lib/kleya/` on `--system-node` hosts (`identity`, `pqc_identity`, `lock`, and `binding.json` on Nodes).
+- **ALPN & `route_key` multiplexing:** Routes incoming QUIC connections by ALPN (`kleya/core/1` handled internally; `kleya/node/1` routed to `kleya-noded`; `kleya/space/1` multiplexed per-Space using an opaque `route_key`).
+- **Held-dial fairness & DoS defense:** Protects inbound dialing with source fairness and QUIC Retry validation.
+- **Workstation auto-start & idle exit:** `kleya` auto-starts `kleyad` from trusted `bin_dir` on demand. On workstations (without `--system-node`), `kleyad` exits automatically after 15 minutes with no active sessions or registered capabilities.
+- **FD hygiene:** Before building its Tokio runtime, `kleyad` closes every inherited file descriptor above stderr (`fd > 2`) so no stray handles leak into daemon sockets.
+
+## Tier 1 capabilities (`AF_UNIX` capability bus)
+
+Long-running local services communicate with `kleyad` and `kleya` over owner-only (`0600`) Unix domain sockets inside a `0700` runtime directory (`kleya-ipc` `v1`):
+
+| Socket | Purpose |
+|---|---|
+| `<run_dir>/kleyad.sock` | Framed JSON control RPC (`BusHello`, `BusRequest`, `BusResponse`): host info, capability registration, peer dialing, stream opening, and `kleya/core/1` control frames. |
+| `<run_dir>/kleyad-streams.sock` | Safe-Rust raw byte-stream bridge. When a QUIC stream opens, `kleyad` issues a short-lived one-time `StreamClaimToken` (10-second TTL) over `kleyad.sock`; the client or capability daemon claims the stream on `kleyad-streams.sock` to stream bulk bytes directly (PTYs, pipes, file copy, Space chunks). |
+| `<run_dir>/caps/<capability>/<instance>.sock` | Per-capability local control socket (for example `caps/spaces/<space>.sock`). Also reachable remotely via `CoreFrame::CapabilityControl` over `kleya/core/1`. |
+
+Every connection is verified with peer credentials (`SO_PEERCRED` / `LOCAL_PEERCRED`) to match the effective UID.
+
+### Runtime directory resolution (`SUN_LEN` safe)
+
+Unix socket paths are capped at 103 bytes on macOS and 107 bytes on Linux (`SUN_PATH_MAX`). `kleya-ipc` resolves `<run_dir>` in this order:
+
+1. Explicit `KLEYA_RUNTIME_DIR` (CLI) or `--run-dir` (daemons).
+2. `$XDG_RUNTIME_DIR/kleya` if `$XDG_RUNTIME_DIR` is absolute, non-symlink, owned by you, and mode `0700`.
+3. `/run/kleya` (when `--system-node` is set) or `$HOME/.config/kleya/run`.
+4. **Automatic fallback to `/tmp/kleya-<uid>`** whenever `kleyad.sock` or `kleyad-streams.sock` in the primary candidate would exceed `SUN_PATH_MAX`.
+
+### Failure-domain isolation
+
+Each Tier 1 capability runs in its own OS process (and its own systemd unit on Linux Nodes: `kleyad.service`, `kleya-noded.service`, `kleya-spaced@.service`):
+
+- Restarting or updating `kleyad` or `kleya-noded` leaves active `kleya-spaced` loopback NFSv3 mounts running and serving local reads/writes.
+- Capability daemons re-register with `kleyad` automatically with backoff when `kleyad` restarts.
+- `kleya update` marks `kleya-spaced` as `stage-only` while Spaces are mounted so active filesystems are never abruptly unmounted.
+
+## Tier 2 plugins (stdio JSON-RPC)
+
+Short-lived operations that need cloud SDKs, workload attestation, or external auth tools run as isolated subprocesses discovered in trusted `bin_dir`:
+
+| Plugin pattern | Protocol | Invoked by | Role |
+|---|---|---|---|
+| `kleya-node-<provider>` | `node-provider/v1` (line-delimited JSON-RPC on stdin/stdout; diagnostics on stderr) | `kleya` CLI | Cloud compute provisioning (`describe-provider`, `enrollment-preflight`, `launch`, `wait-running`, `list`, `describe`, `find-by-nonce`, `terminate`, `enrollment-seal`, `cancel`). Ships `kleya-node-aws`. |
+| `kleya-enroll-<provider>` | `enroll-provider/v1` (one-shot single-line JSON on stdin/stdout, 64 KiB cap, 30s timeout) | Remote `kleyad` | Workload-side secret decryption on first boot (`--enrollment secret`). Ships `kleya-enroll-aws` (links only IMDSv2 + KMS `Decrypt`). |
+| `kleya-auth-<name>` | Two-phase CLI (`describe <preset>` and `issue <preset>`, 128 KiB cap, 30s timeout) | `kleya` CLI | Custom operator session credential providers alongside built-in `kleya-auth-aws` and external tool/keychain adapters. |
+
+### Trusted `bin_dir` policy
+
+Before executing `kleyad`, a capability daemon, or any Tier 2 plugin, Kleya verifies:
+1. `bin_dir` is an absolute, non-symlink directory owned by the effective UID or `root`, with no group or world write bits (`mode & 0o022 == 0`).
+2. The target binary is a plain filename (no `/`, `\`, `..`, or NUL), is a non-symlink regular file inside `bin_dir`, is owned by the effective UID or `root`, has no group or world write bits, and has at least one execute bit (`mode & 0o111 != 0`).
+
+## Post-quantum cryptography & security model
+
+Kleya uses defense-in-depth post-quantum hybrids paired with classical primitives across identity, key exchange, storage, and release verification:
+
+| Surface | Primitives | Details |
+|---|---|---|
+| **Host identity (`kleyad`)** | `Ed25519` + `ML-DSA-65` (FIPS 204), `BLAKE3` | Each host holds an `Ed25519` transport key (`iroh::EndpointId`) and an `ML-DSA-65` identity key. The out-of-band host fingerprint is a 64-hex composite `BLAKE3` digest (`kleya 2026-12-21 host fingerprint v3`) over both public keys. |
+| **Node enrollment (`kleya/core/1`)** | `ML-KEM-768` (FIPS 203) + `ML-DSA-65` + `BLAKE3-XOF` | Pairing derives a shared pairing key via `ML-KEM-768` bound to both endpoints, the launch nonce, and either a KMS-sealed 32-byte secret (`--enrollment secret`) or the operator-verified composite BLAKE3 fingerprint (`--enrollment fingerprint`). |
+| **Spaces root & member keys** | `ML-DSA-65` + `Ed25519` (`mldsa65-ed25519`) | Root `KeyEnvelope` stores 32-byte FIPS 204 `ML-DSA-65` and `Ed25519` seeds plus a 32-byte Space Master AEAD key (`< 400` bytes JSON). All manifests, grants, leases, and commit certificates carry dual signatures — both halves must verify. |
+| **Spaces subkey delivery** | `ML-KEM-768` + `ChaCha20-Poly1305` | `kleya` never sends root keys to `kleya-spaced`. It mints a time-bounded `SpaceGrant` and wraps derived domain subkeys (`AttachSubkeys`) to the daemon's ephemeral `ML-KEM-768` encapsulation key, then zeroizes root keys before returning. |
+| **Spaces storage & wire framing** | `ChaCha20-Poly1305` + `BLAKE3` | Every S3 control object (`SealedEnvelope`), `.spack` chunk packlet, local disk cache extent, and `kleya/space/1` control frame is AEAD-encrypted with unique salts/nonces and authenticated with `BLAKE3`. |
+| **Dedicated session grants** | `ML-DSA-65` + `Ed25519` (`kleya-session-v2`) | Keychain / 1Password / Azure Key Vault / Windows Credential Manager session items require a detached 3,373-byte hybrid signature verified against a pinned 1,984-byte issuer public key in `~/.config/kleya/session/<preset>.pub`. |
+| **Release & binary updates** | TLS 1.3 (`X25519MLKEM768` preferred) + `BLAKE3` | `kleya update`, `kleya cap enable`, and `kleya node provider enable` require TLS 1.3 with `X25519MLKEM768` prioritized first and reject any release without a `blake3.sum` digest match (zero SHA-256 fallback). |
+
+### Credential isolation
+
+- **Provisioning credentials** stay strictly inside `kleya-node-<provider>` (for example `kleya-node-aws`).
+- **Operator session grants** are unlocked and interactively approved exclusively in the foreground `kleya` CLI (`kleya space creds sync`), never consulting provisioning profiles, and delivered in memory to `kleya-spaced`.
+- **Workstation & Node daemons** (`kleyad`, `kleya-noded`, `kleya-spaced`) never unlock operator keychains directly.
+- **Zero SSH:** Cloud Node bootstrap masks all SSH units (`ssh.service`, `sshd.service`, and sockets), verifies port 22 has no listener via `/usr/local/libexec/kleya-check-ssh`, and attaches a zero-ingress `kleya-service` security group.
