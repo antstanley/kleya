@@ -29,7 +29,10 @@ Numbered pages follow the product lifecycle. The architecture and guidelines app
 
 ### Proposed
 
-- [Geo-distributed sparse workspace filesystem (`kleya-space`)](changes/2026-12-17-kleya_space.md)
+1. [Core daemon (`kleyad`) and Unix-socket capability bus](changes/2026-12-21-core_daemon_and_capability_bus.md)
+2. [Unified CLI (`kleya`) and capability management](changes/2026-12-21-unified_cli_and_capabilities.md)
+3. [Pluggable Nodes execution service (`kleya-noded`)](changes/2026-12-21-pluggable_nodes_service.md)
+4. [Pluggable Spaces distributed workspace filesystem (`kleya-spaced`)](changes/2026-12-17-kleya_space.md)
 
 ### Merged
 
