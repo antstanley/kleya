@@ -4,7 +4,10 @@
 //! 4-byte big-endian length prefix (`1..=FRAME_MAX`) followed by UTF-8 JSON for
 //! [`SpaceIpcRequest`] / [`SpaceIpcResponse`].
 
-use crate::{limits::IPC_TIMEOUT, service::SpaceDaemon};
+use crate::{
+    limits::{IPC_CONNECTIONS_MAX, IPC_TIMEOUT},
+    service::SpaceDaemon,
+};
 use kleya_core::CapabilityName;
 use kleya_ipc::{connect_verified, ensure_capability_socket_dir, PrivateUnixListener, FRAME_MAX};
 use space_core::{
@@ -18,6 +21,7 @@ use std::{
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::UnixStream,
+    sync::Semaphore,
     task::JoinHandle,
 };
 use tokio_util::sync::CancellationToken;
@@ -47,14 +51,23 @@ pub fn spawn_ipc_server(
     daemon: Arc<SpaceDaemon>,
     shutdown: CancellationToken,
 ) -> JoinHandle<()> {
+    let permits = Arc::new(Semaphore::new(IPC_CONNECTIONS_MAX));
     tokio::spawn(async move {
         loop {
+            let permit = tokio::select! {
+                () = shutdown.cancelled() => return,
+                acquired = Arc::clone(&permits).acquire_owned() => match acquired {
+                    Ok(p) => p,
+                    Err(_) => return,
+                },
+            };
             let stream = tokio::select! {
                 () = shutdown.cancelled() => return,
                 accepted = listener.accept() => match accepted {
                     Ok(s) => s,
                     Err(e) => {
                         debug!(error = %e, "control socket accept error");
+                        drop(permit);
                         continue;
                     }
                 },
@@ -62,6 +75,7 @@ pub fn spawn_ipc_server(
             let daemon = Arc::clone(&daemon);
             let shutdown = shutdown.clone();
             tokio::spawn(async move {
+                let _permit = permit;
                 if let Err(e) = serve_connection(stream, daemon, shutdown).await {
                     debug!(error = %e, "control socket connection closed");
                 }

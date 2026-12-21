@@ -13,7 +13,7 @@ use space_core::{
 };
 use space_nfs::ChunkHydrator;
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     sync::{Arc, Mutex, PoisonError, RwLock},
 };
 
@@ -32,6 +32,7 @@ struct ChunkLocation {
 #[derive(Default)]
 pub struct PackletIndex {
     entries: Mutex<BTreeMap<Blake3Digest, ChunkLocation>>,
+    known_packlets: Mutex<BTreeSet<Blake3Digest>>,
 }
 
 impl PackletIndex {
@@ -39,6 +40,18 @@ impl PackletIndex {
     #[must_use]
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Clear all indexed chunk and packlet locations (called on unmount / grant expiry).
+    pub fn clear(&self) {
+        self.entries
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clear();
+        self.known_packlets
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clear();
     }
 
     /// Number of indexed chunks.
@@ -70,8 +83,17 @@ impl PackletIndex {
             .await?
             .ok_or_else(|| SpaceError::NotFound { key: key.clone() })?;
         let (header_len, salt) = parse_prefix(&prefix)?;
+        if header_len == 0 {
+            return Err(SpaceError::Validation {
+                reason: "packlet header_len must be non-zero".into(),
+            });
+        }
         let start = u64::try_from(PACKLET_PREFIX_BYTES).unwrap_or(40);
-        let end = start + u64::from(header_len) - 1;
+        let end = start
+            .checked_add(u64::from(header_len) - 1)
+            .ok_or_else(|| SpaceError::Validation {
+                reason: "packlet header range overflow".into(),
+            })?;
         let header_bytes = store
             .get_range(&key, start, end)
             .await?
@@ -102,6 +124,11 @@ impl PackletIndex {
                 },
             );
         }
+        drop(map);
+        self.known_packlets
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(*packlet);
         Ok(header.entries.len())
     }
 
@@ -121,7 +148,18 @@ impl PackletIndex {
         let Some(loc) = loc else {
             return Ok(None);
         };
-        let end = loc.entry.frame_offset + u64::from(loc.entry.frame_len) - 1;
+        if loc.entry.frame_len == 0 {
+            return Err(SpaceError::Validation {
+                reason: "packlet entry frame_len must be non-zero".into(),
+            });
+        }
+        let end = loc
+            .entry
+            .frame_offset
+            .checked_add(u64::from(loc.entry.frame_len) - 1)
+            .ok_or_else(|| SpaceError::Validation {
+                reason: "packlet frame range overflow".into(),
+            })?;
         let Some(frame) = store
             .get_range(&loc.key, loc.entry.frame_offset, end)
             .await?
@@ -129,6 +167,40 @@ impl PackletIndex {
             return Ok(None);
         };
         decode_chunk_frame(keys, &loc.salt, loc.index, &loc.entry, &frame).map(Some)
+    }
+
+    /// Hydrate `digest` via a single `Range GET`, lazily indexing any newly uploaded
+    /// `packlets/*.spack` headers via `Range GET` if `digest` is not yet indexed.
+    pub async fn fetch_or_discover(
+        &self,
+        store: &dyn ObjectStore,
+        keys: &SpaceDomainKeys,
+        digest: &Blake3Digest,
+    ) -> Result<Option<Vec<u8>>> {
+        if let Some(found) = self.fetch(store, keys, digest).await? {
+            return Ok(Some(found));
+        }
+        for obj in store.list("packlets/").await? {
+            let Some(hex) = obj
+                .key
+                .strip_prefix("packlets/")
+                .and_then(|s| s.strip_suffix(".spack"))
+            else {
+                continue;
+            };
+            let Ok(packlet_digest) = Blake3Digest::from_hex(hex) else {
+                continue;
+            };
+            let already_known = self
+                .known_packlets
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .contains(&packlet_digest);
+            if !already_known {
+                let _ = self.index_packlet(store, keys, &packlet_digest).await?;
+            }
+        }
+        self.fetch(store, keys, digest).await
     }
 }
 
@@ -183,7 +255,11 @@ impl ChunkHydrator for MeshHydrator {
             }
         }
         match self.s3() {
-            Some((store, keys)) => self.index.fetch(store.as_ref(), &keys, digest).await,
+            Some((store, keys)) => {
+                self.index
+                    .fetch_or_discover(store.as_ref(), &keys, digest)
+                    .await
+            }
             None => Ok(None),
         }
     }

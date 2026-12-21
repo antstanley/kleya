@@ -2,10 +2,15 @@
 
 use crate::{
     ipc::{bind_control_listener, ensure_control_socket_path, spawn_ipc_server},
+    limits::GRANT_EXPIRY_POLL_INTERVAL,
     service::{DaemonOptions, SpaceDaemon},
 };
-use space_core::Result;
+use kleya_ipc::ensure_private_dir;
+use nix::fcntl::{Flock, FlockArg};
+use space_core::{Result, SpaceError};
 use std::{
+    fs::{self, File, OpenOptions},
+    os::unix::fs::{OpenOptionsExt, PermissionsExt},
     path::{Path, PathBuf},
     sync::Arc,
 };
@@ -19,6 +24,8 @@ pub struct RunningDaemon {
     shutdown: CancellationToken,
     registration_task: JoinHandle<()>,
     ipc_task: JoinHandle<()>,
+    expiry_task: JoinHandle<()>,
+    _instance_lock: Flock<File>,
 }
 
 impl RunningDaemon {
@@ -55,32 +62,83 @@ impl RunningDaemon {
     async fn finish(self) -> Result<()> {
         let _ = self.ipc_task.await;
         let _ = self.registration_task.await;
-        self.daemon.shutdown_cleanup().await
+        let _ = self.expiry_task.await;
+        let res = self.daemon.shutdown_cleanup().await;
+        drop(self._instance_lock);
+        res
     }
 }
 
-/// Remove stale ephemeral `run-*` directories left behind by crashed runs.
+fn acquire_space_lock(space_state_dir: &Path, space: &str) -> Result<Flock<File>> {
+    ensure_private_dir(space_state_dir)
+        .map_err(|e| SpaceError::Io(std::io::Error::other(e.to_string())))?;
+    let lock_path = space_state_dir.join("lock");
+    if let Ok(meta) = fs::symlink_metadata(&lock_path) {
+        if meta.is_symlink() || !meta.is_file() {
+            return Err(SpaceError::Validation {
+                reason: format!("refusing symlink or non-regular lock file at '{}'", lock_path.display()),
+            });
+        }
+    }
+    let file = OpenOptions::new()
+        .create(true)
+        .read(true)
+        .write(true)
+        .truncate(false)
+        .mode(0o600)
+        .open(&lock_path)?;
+    fs::set_permissions(&lock_path, fs::Permissions::from_mode(0o600))?;
+    Flock::lock(file, FlockArg::LockExclusiveNonblock).map_err(|(_, errno)| SpaceError::Conflict {
+        reason: format!("kleya-spaced is already running for space '{space}' ({errno})"),
+    })
+}
+
+/// Remove stale ephemeral `run-*` directories left behind by crashed runs (never following symlinks).
 pub fn cleanup_stale_run_dirs(space_state_dir: &Path) {
-    let Ok(entries) = std::fs::read_dir(space_state_dir) else {
+    let Ok(entries) = fs::read_dir(space_state_dir) else {
         return;
     };
     for entry in entries.flatten() {
+        let name_matches = entry
+            .file_name()
+            .to_str()
+            .is_some_and(|name| name.starts_with("run-"));
+        if !name_matches {
+            continue;
+        }
+        let Ok(ft) = entry.file_type() else {
+            continue;
+        };
         let path = entry.path();
-        if path.is_dir()
-            && entry
-                .file_name()
-                .to_str()
-                .is_some_and(|name| name.starts_with("run-"))
-        {
-            let _ = std::fs::remove_dir_all(&path);
+        if ft.is_symlink() {
+            let _ = fs::remove_file(&path);
+        } else if ft.is_dir() {
+            let _ = fs::remove_dir_all(&path);
         }
     }
 }
 
-/// Bind the control socket, start `kleyad` registration and the IPC server, and return
-/// a [`RunningDaemon`] handle.
+fn spawn_grant_expiry_watcher(
+    daemon: Arc<SpaceDaemon>,
+    shutdown: CancellationToken,
+) -> JoinHandle<()> {
+    tokio::spawn(async move {
+        loop {
+            tokio::select! {
+                () = shutdown.cancelled() => return,
+                () = tokio::time::sleep(GRANT_EXPIRY_POLL_INTERVAL) => {
+                    daemon.evict_expired_grant_if_needed().await;
+                }
+            }
+        }
+    })
+}
+
+/// Acquire the per-Space exclusive `0600` lock, clean stale `run-*` directories, bind the
+/// control socket, start `kleyad` registration and the IPC server, and return a [`RunningDaemon`].
 pub fn start(options: DaemonOptions, shutdown: CancellationToken) -> Result<RunningDaemon> {
     let space_state_dir = options.state_dir.join(options.space.as_str());
+    let instance_lock = acquire_space_lock(&space_state_dir, options.space.as_str())?;
     cleanup_stale_run_dirs(&space_state_dir);
 
     let control_socket = ensure_control_socket_path(&options.run_dir, options.space.as_str())?;
@@ -88,12 +146,15 @@ pub fn start(options: DaemonOptions, shutdown: CancellationToken) -> Result<Runn
     let daemon = SpaceDaemon::new(options, control_socket.clone(), shutdown.clone())?;
     let registration_task = daemon.mesh().spawn_registration(shutdown.clone());
     let ipc_task = spawn_ipc_server(listener, Arc::clone(&daemon), shutdown.clone());
+    let expiry_task = spawn_grant_expiry_watcher(Arc::clone(&daemon), shutdown.clone());
     Ok(RunningDaemon {
         daemon,
         control_socket,
         shutdown,
         registration_task,
         ipc_task,
+        expiry_task,
+        _instance_lock: instance_lock,
     })
 }
 

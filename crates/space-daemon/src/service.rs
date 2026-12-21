@@ -1,5 +1,6 @@
 //! Core `SpaceDaemon` service handling `SpaceIpcRequest`s, loopback `NFSv3`,
-//! workspace leases, memory-only commit signing, and session credentials.
+//! workspace leases, causal `.spack` → `.snap` → `WorkspaceLease` flushes, HTTP `412`
+//! split-brain fencing/quarantine, memory-only commit signing, and session credentials.
 
 use crate::{
     bus::{query_host_endpoint, KleyadSockets},
@@ -8,8 +9,12 @@ use crate::{
     limits::{BYTES_PER_GIB, COMMIT_CERT_TTL_SECONDS, COMMIT_OBJECT_BYTES_MAX},
     mesh::{Mesh, PeerClient},
     records::{
-        put_sealed, read_commit_object, verify_commit_object, CommitRecords, S3CommitRecords,
-        COMMIT_CERT_AAD, COMMIT_SIG_AAD,
+        get_sealed, put_sealed, read_commit_object, verify_commit_object, CommitRecords,
+        S3CommitRecords, COMMIT_CERT_AAD, COMMIT_SIG_AAD, MANIFEST_AAD, PEER_PRESENCE_AAD,
+    },
+    snapshot_sync::{
+        build_and_upload_workspace_snapshot, empty_workspace_digest, hydrate_snapshot_into_vfs,
+        materialize_bundle_into_vfs, WorkspaceFlushParams,
     },
     wire::PeerAuth,
 };
@@ -18,17 +23,19 @@ use serde::Deserialize;
 use space_core::{
     crypto::{
         format_openssh_ed25519_pubkey, open_attach_subkeys, open_credentials, random_bytes,
-        s3_keys, sign_commit_signing_cert, sign_commit_sshsig_and_attest, verify_space_grant,
-        AttachSubkeys, HybridSigningKeyPair, MlKem768KeyPair,
+        s3_keys, sign_commit_signing_cert, sign_commit_sshsig_and_attest, sign_peer_presence,
+        verify_space_grant, verify_space_manifest, AttachSubkeys, HybridSigningKeyPair,
+        MlKem768KeyPair,
     },
-    leases::WorkspaceLeaseManager,
+    leases::{FlushOutcome, WorkspaceLeaseManager},
     model::{
         worker::validate_rev, AuthorIdentity, Blake3Digest, CommitAttestation, CommitSigningCert,
-        CommitVcs, ControlFrame, IrohEndpointId, LeaseMode, SealedCredentials, SpaceConfig,
-        SpaceGrant, SpaceIpcErrorCode, SpaceIpcRequest, SpaceIpcResponse, SpaceName, VcsMode,
-        WorkspaceName,
+        CommitVcs, ControlFrame, IrohEndpointId, LeaseMode, SealedCredentials, SliceKind,
+        SpaceConfig, SpaceGrant, SpaceIpcErrorCode, SpaceIpcRequest, SpaceIpcResponse,
+        SpaceManifest, SpaceName, VcsMode, WorkspaceName,
     },
     ports::{Clock, ObjectStore, PutCondition},
+    slices::SpaceIgnore,
     Result, SpaceError,
 };
 use space_nfs::{
@@ -45,7 +52,6 @@ use zeroize::Zeroize;
 /// Default `gpg.ssh.program` shim invoked by Git inside `kleya space exec`.
 pub const DEFAULT_SIGN_PROGRAM: &str = "kleya-space-sign-commit";
 
-const EMPTY_WORKSPACE_SEED: &[u8] = b"kleya-space-empty-workspace-v1";
 const ENV_NAME_BYTES_MAX: usize = 128;
 
 const ENV_DENY_EXACT: &[&str] = &[
@@ -147,31 +153,14 @@ struct SessionPacket {
     values: BTreeMap<String, String>,
 }
 
-struct ActiveCreds {
-    generation: u64,
-    expires: u64,
-    values: BTreeMap<String, String>,
-}
-
-impl Drop for ActiveCreds {
+impl Drop for SessionPacket {
     fn drop(&mut self) {
-        let mut entries = std::mem::take(&mut self.values);
-        for (mut key, mut val) in entries.drain_filter_fallback() {
+        let entries: Vec<(String, String)> = std::mem::take(&mut self.values).into_iter().collect();
+        for (mut key, mut val) in entries {
             key.zeroize();
             val.zeroize();
         }
-        self.generation = 0;
         self.expires = 0;
-    }
-}
-
-trait DrainPairs {
-    fn drain_filter_fallback(&mut self) -> Vec<(String, String)>;
-}
-
-impl DrainPairs for BTreeMap<String, String> {
-    fn drain_filter_fallback(&mut self) -> Vec<(String, String)> {
-        std::mem::take(self).into_iter().collect()
     }
 }
 
@@ -181,11 +170,10 @@ struct CommitSigner {
 }
 
 struct ActiveLease {
-    #[allow(dead_code)]
     mode: LeaseMode,
-    #[allow(dead_code)]
+    vcs: VcsMode,
     epoch: u64,
-    #[allow(dead_code)]
+    seq: u64,
     etag: String,
     snapshot: Blake3Digest,
     commit_signer: Option<CommitSigner>,
@@ -194,20 +182,36 @@ struct ActiveLease {
 struct AttachedSpace {
     config: SpaceConfig,
     grant: SpaceGrant,
-    subkeys: AttachSubkeys,
+    /// Cleared and zeroized immediately when `clock.now_unix() >= grant.expires_at`.
+    subkeys: Option<AttachSubkeys>,
+    default_vcs: VcsMode,
+    ignore: SpaceIgnore,
     store: Arc<dyn ObjectStore>,
     host_endpoint: IrohEndpointId,
     nfs: NfsServerHandle,
     vfs: Arc<SpaceVfs>,
-    #[allow(dead_code)]
     local_store: Arc<EncryptedLocalStore>,
     run_state_dir: PathBuf,
     mountpoint: Option<PathBuf>,
     os_mounted: bool,
     leases: BTreeMap<WorkspaceName, ActiveLease>,
-    creds: Option<ActiveCreds>,
     certs_by_id: BTreeMap<Blake3Digest, CommitSigningCert>,
     attestations_by_payload: BTreeMap<Blake3Digest, CommitAttestation>,
+}
+
+impl AttachedSpace {
+    fn require_live_subkeys(&self, now: u64) -> Result<&AttachSubkeys> {
+        if now >= self.grant.expires_at {
+            return Err(SpaceError::GrantExpired {
+                expires_at: self.grant.expires_at,
+                now,
+            });
+        }
+        self.subkeys.as_ref().ok_or(SpaceError::GrantExpired {
+            expires_at: self.grant.expires_at,
+            now,
+        })
+    }
 }
 
 #[derive(Default)]
@@ -318,6 +322,72 @@ impl SpaceDaemon {
             .map(|a| a.nfs.port())
     }
 
+    /// Borrow the mounted [`SpaceVfs`] handle if attached (for integration tests and inspection).
+    pub async fn vfs(&self) -> Option<Arc<SpaceVfs>> {
+        self.state
+            .lock()
+            .await
+            .attached
+            .as_ref()
+            .map(|a| Arc::clone(&a.vfs))
+    }
+
+    /// Whether decrypted Space domain subkeys are currently resident in memory.
+    pub async fn has_live_subkeys(&self) -> bool {
+        self.state
+            .lock()
+            .await
+            .attached
+            .as_ref()
+            .is_some_and(|a| a.subkeys.is_some())
+    }
+
+    /// Proactively evict and zeroize all in-memory Space subkeys, credentials, and commit-signing
+    /// keys if the active `SpaceGrant` has expired.
+    pub async fn evict_expired_grant_if_needed(&self) {
+        let now = self.options.clock.now_unix();
+        let should_clear_mesh = {
+            let mut guard = self.state.lock().await;
+            let Some(attached) = guard.attached.as_mut() else {
+                return;
+            };
+            if now < attached.grant.expires_at {
+                return;
+            }
+            let had_keys = attached.subkeys.take().is_some();
+            for (ws, lease) in &mut attached.leases {
+                attached.vfs.release_workspace_lease(ws);
+                let _ = lease.commit_signer.take();
+            }
+            had_keys || self.content.has_active_creds()
+        };
+        if should_clear_mesh {
+            self.hydrator.set_s3(None);
+            self.packlet_index.clear();
+            self.content.clear();
+            let _ = self.mesh.set_auth(None).await;
+            warn!(
+                space = %self.options.space,
+                "SpaceGrant expired; zeroized subkeys, credentials, and commit-signing keys"
+            );
+        }
+    }
+
+    /// Causally flush `ws/<workspace>` (`.spack` → `.snap` → `WorkspaceLease` `If-Match`),
+    /// fencing and quarantining orphaned local edits to `ws/.quarantine/<ws>@epoch-<old>/`
+    /// if S3 returns HTTP `412 Precondition Failed`.
+    pub async fn flush_workspace(&self, workspace: &WorkspaceName) -> Result<Blake3Digest> {
+        self.evict_expired_grant_if_needed().await;
+        let mut guard = self.state.lock().await;
+        let attached = guard
+            .attached
+            .as_mut()
+            .ok_or_else(|| SpaceError::NotFound {
+                key: format!("attached space '{}'", self.options.space),
+            })?;
+        self.flush_workspace_locked(attached, workspace).await
+    }
+
     /// Publish a chunk into the encrypted local cache so peers can fetch it.
     pub fn publish_chunk(&self, bytes: &[u8]) -> Result<Blake3Digest> {
         self.content.publish_chunk(bytes)
@@ -335,6 +405,7 @@ impl SpaceDaemon {
         relay_url: Option<String>,
         direct_addrs: Vec<String>,
     ) -> Result<Arc<PeerClient>> {
+        self.evict_expired_grant_if_needed().await;
         self.mesh.connect_peer(peer, relay_url, direct_addrs).await
     }
 
@@ -351,6 +422,14 @@ impl SpaceDaemon {
     }
 
     async fn dispatch_ipc(&self, req: SpaceIpcRequest) -> Result<SpaceIpcResponse> {
+        if !matches!(
+            req,
+            SpaceIpcRequest::EnrollInfo { .. }
+                | SpaceIpcRequest::AttachGrant { .. }
+                | SpaceIpcRequest::Unmount { .. }
+        ) {
+            self.evict_expired_grant_if_needed().await;
+        }
         match req {
             SpaceIpcRequest::EnrollInfo { .. } => self.handle_enroll_info().await,
             SpaceIpcRequest::AttachGrant {
@@ -418,7 +497,7 @@ impl SpaceDaemon {
         })
     }
 
-    #[allow(clippy::too_many_arguments)]
+    #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
     async fn handle_attach_grant(
         &self,
         config: SpaceConfig,
@@ -469,6 +548,25 @@ impl SpaceDaemon {
             self.options.object_store_override.as_ref(),
         )
         .await?;
+
+        // If `manifest.sealed` exists in S3, verify root signature and `key_check_b64` immediately.
+        let mut default_vcs = VcsMode::Git;
+        let mut ignore = SpaceIgnore::with_defaults();
+        if let Some(manifest) = get_sealed::<SpaceManifest>(
+            store.as_ref(),
+            &subkeys.domain_keys,
+            s3_keys::manifest(),
+            MANIFEST_AAD,
+        )
+        .await?
+        {
+            verify_space_manifest(&manifest, &config.space_id, &subkeys.domain_keys)?;
+            default_vcs = manifest.vcs;
+            if !manifest.default_ignore.is_empty() {
+                ignore = SpaceIgnore::from_patterns(manifest.default_ignore);
+            }
+        }
+
         let domain_keys = Arc::new(subkeys.domain_keys.clone());
         let peer_auth = Arc::new(PeerAuth {
             space_id: config.space_id,
@@ -487,8 +585,29 @@ impl SpaceDaemon {
             }
             existing.config = config;
             existing.grant = grant;
-            existing.subkeys = subkeys;
+            existing.subkeys = Some(subkeys);
+            existing.default_vcs = default_vcs;
+            existing.ignore = ignore;
             existing.store = Arc::clone(&store);
+            // Revoke local write access & commit signers for any workspace excluded by the new grant.
+            let revoked_ws: Vec<WorkspaceName> = existing
+                .leases
+                .keys()
+                .filter(|ws| !existing.grant.allows_workspace_write(ws))
+                .cloned()
+                .collect();
+            for ws in revoked_ws {
+                existing.vfs.release_workspace_lease(&ws);
+                existing.leases.remove(&ws);
+            }
+            for (ws, lease) in &mut existing.leases {
+                let _ = existing.vfs.activate_workspace_lease(ws);
+                if !existing.config.commit_signing {
+                    lease.commit_signer = None;
+                }
+            }
+            self.content
+                .set_local(Some(Arc::clone(&existing.local_store)));
             self.hydrator.set_s3(Some(S3Fallback {
                 store,
                 keys: domain_keys,
@@ -503,11 +622,21 @@ impl SpaceDaemon {
                 )
                 .await?;
             }
+            self.publish_peer_presence(existing, now).await;
             return Ok(SpaceIpcResponse::Ok);
         }
 
         let attached = self
-            .initialize_attached(config, grant, subkeys, store, host_endpoint, mountpoint)
+            .initialize_attached(
+                config,
+                grant,
+                subkeys,
+                default_vcs,
+                ignore,
+                store,
+                host_endpoint,
+                mountpoint,
+            )
             .await?;
         self.content
             .set_local(Some(Arc::clone(&attached.local_store)));
@@ -517,23 +646,29 @@ impl SpaceDaemon {
         }));
         self.mesh.set_auth(Some(peer_auth)).await?;
         guard.attached = Some(attached);
-        if let (Some(existing), Some(ws)) = (guard.attached.as_mut(), workspace) {
-            self.attach_workspace_locked(
-                existing,
-                ws,
-                lease_mode.unwrap_or(LeaseMode::Strict),
-                false,
-            )
-            .await?;
+        if let Some(existing) = guard.attached.as_mut() {
+            if let Some(ws) = workspace {
+                self.attach_workspace_locked(
+                    existing,
+                    ws,
+                    lease_mode.unwrap_or(LeaseMode::Strict),
+                    false,
+                )
+                .await?;
+            }
+            self.publish_peer_presence(existing, now).await;
         }
         Ok(SpaceIpcResponse::Ok)
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn initialize_attached(
         &self,
         config: SpaceConfig,
         grant: SpaceGrant,
         subkeys: AttachSubkeys,
+        default_vcs: VcsMode,
+        ignore: SpaceIgnore,
         store: Arc<dyn ObjectStore>,
         host_endpoint: IrohEndpointId,
         mountpoint: Option<String>,
@@ -585,7 +720,9 @@ impl SpaceDaemon {
         Ok(AttachedSpace {
             config,
             grant,
-            subkeys,
+            subkeys: Some(subkeys),
+            default_vcs,
+            ignore,
             store,
             host_endpoint,
             nfs,
@@ -595,13 +732,43 @@ impl SpaceDaemon {
             mountpoint: mount_path,
             os_mounted,
             leases: BTreeMap::new(),
-            creds: None,
             certs_by_id: BTreeMap::new(),
             attestations_by_payload: BTreeMap::new(),
         })
     }
 
+    async fn publish_peer_presence(&self, attached: &AttachedSpace, now: u64) {
+        let Ok(subkeys) = attached.require_live_subkeys(now) else {
+            return;
+        };
+        let signed_at = now.max(attached.grant.issued_at);
+        let leased: Vec<WorkspaceName> = attached.leases.keys().cloned().collect();
+        let Ok(presence) = sign_peer_presence(
+            &self.member_signer,
+            attached.config.space_id,
+            attached.host_endpoint,
+            Some(attached.grant.clone()),
+            None,
+            Vec::new(),
+            leased,
+            signed_at,
+        ) else {
+            return;
+        };
+        let key = s3_keys::peer_presence(&subkeys.domain_keys, &attached.host_endpoint);
+        let _ = put_sealed(
+            attached.store.as_ref(),
+            &subkeys.domain_keys,
+            &key,
+            PEER_PRESENCE_AAD,
+            &presence,
+            PutCondition::Unconditional,
+        )
+        .await;
+    }
+
     async fn handle_status(&self) -> Result<SpaceIpcResponse> {
+        let now = self.options.clock.now_unix();
         let online_peers = self.mesh.online_peer_count().await;
         let guard = self.state.lock().await;
         let attached = guard
@@ -610,6 +777,7 @@ impl SpaceDaemon {
             .ok_or_else(|| SpaceError::NotFound {
                 key: format!("attached space '{}'", self.options.space),
             })?;
+        let _ = attached.require_live_subkeys(now)?;
         Ok(SpaceIpcResponse::Status {
             space_name: attached.config.space_name.clone(),
             space_id: attached.config.space_id,
@@ -626,13 +794,18 @@ impl SpaceDaemon {
     async fn handle_unmount(&self, force: bool, offline: bool) -> Result<SpaceIpcResponse> {
         let mut guard = self.state.lock().await;
         if let Some(attached) = guard.attached.as_mut() {
-            if !offline {
-                let res = self.release_all_leases(attached).await;
-                if let Err(err) = res {
+            let now = self.options.clock.now_unix();
+            if !offline && attached.require_live_subkeys(now).is_ok() {
+                if let Err(err) = self.release_all_leases(attached).await {
                     if !force {
                         return Err(err);
                     }
-                    warn!(error = %err, "force unmount ignoring lease release error");
+                    warn!(error = %err, "force unmount ignoring lease flush/release error");
+                }
+                if let Some(subkeys) = &attached.subkeys {
+                    let peer_key =
+                        s3_keys::peer_presence(&subkeys.domain_keys, &attached.host_endpoint);
+                    let _ = attached.store.delete(&peer_key).await;
                 }
             }
         }
@@ -650,8 +823,9 @@ impl SpaceDaemon {
 
     async fn teardown_attached(&self, attached: Option<AttachedSpace>, force: bool) -> Result<()> {
         self.hydrator.set_s3(None);
+        self.packlet_index.clear();
         self.content.clear();
-        let _ = self.mesh.set_auth(None).await;
+        self.mesh.unregister().await;
         let Some(attached) = attached else {
             return Ok(());
         };
@@ -679,32 +853,165 @@ impl SpaceDaemon {
         Ok(())
     }
 
-    async fn release_all_leases(&self, attached: &mut AttachedSpace) -> Result<()> {
+    async fn flush_workspace_locked(
+        &self,
+        attached: &mut AttachedSpace,
+        workspace: &WorkspaceName,
+    ) -> Result<Blake3Digest> {
         let now = self.options.clock.now_unix();
+        let (epoch, next_seq, etag, mode, vcs, parent_snapshot) = {
+            let active = attached
+                .leases
+                .get(workspace)
+                .ok_or_else(|| SpaceError::NotFound {
+                    key: format!("active lease '{workspace}'"),
+                })?;
+            let parent = (active.snapshot != empty_workspace_digest()).then_some(active.snapshot);
+            (
+                active.epoch,
+                active.seq.saturating_add(1),
+                active.etag.clone(),
+                active.mode,
+                active.vcs,
+                parent,
+            )
+        };
+        let subkeys = attached.require_live_subkeys(now)?.clone();
+        verify_space_grant(
+            &attached.grant,
+            &attached.config.space_id,
+            &subkeys.root_public_key,
+            now,
+        )?;
+
+        let (snap_digest, bundle) = build_and_upload_workspace_snapshot(WorkspaceFlushParams {
+            vfs: &attached.vfs,
+            store: attached.store.as_ref(),
+            packlet_index: &self.packlet_index,
+            content: &self.content,
+            signer: &self.member_signer,
+            grant: &attached.grant,
+            keys: &subkeys.domain_keys,
+            space_id: attached.config.space_id,
+            workspace,
+            epoch,
+            seq: next_seq,
+            parent_snapshot,
+            host_endpoint: attached.host_endpoint,
+            now_unix: now,
+            ignore: attached.ignore.clone(),
+        })
+        .await?;
+
         let mgr = WorkspaceLeaseManager::new(
             attached.config.space_id,
-            &attached.subkeys.root_public_key,
-            &attached.subkeys.domain_keys,
+            &subkeys.root_public_key,
+            &subkeys.domain_keys,
             attached.store.as_ref(),
         );
-        let workspaces: Vec<(WorkspaceName, Blake3Digest)> = attached
-            .leases
-            .iter()
-            .map(|(ws, l)| (ws.clone(), l.snapshot))
-            .collect();
-        for (ws, snapshot) in workspaces {
-            mgr.release(
+        let outcome = mgr
+            .flush_or_fence(
                 &self.member_signer,
                 Some(attached.grant.clone()),
-                &ws,
+                workspace,
                 attached.host_endpoint,
-                snapshot,
-                now,
+                epoch,
+                etag,
+                mode,
+                vcs,
+                snap_digest,
+                now.max(attached.grant.issued_at),
             )
             .await?;
-            attached.vfs.release_workspace_lease(&ws);
-            attached.leases.remove(&ws);
+
+        match outcome {
+            FlushOutcome::Flushed { new_etag } => {
+                if let Some(active) = attached.leases.get_mut(workspace) {
+                    active.etag = new_etag;
+                    active.snapshot = snap_digest;
+                    active.seq = next_seq;
+                }
+                let frame = ControlFrame::AnnounceSnapshot {
+                    slice: SliceKind::LeasedWorkspace,
+                    workspace: Some(workspace.clone()),
+                    epoch,
+                    seq: next_seq,
+                    snapshot_b3: snap_digest,
+                    inline_small_tree: None,
+                };
+                let _ = self.mesh.announce(&frame).await;
+                Ok(snap_digest)
+            }
+            FlushOutcome::Fenced {
+                quarantine,
+                winning_lease,
+                ..
+            } => {
+                // HTTP 412 epoch advance: fence local workspace ROFS, zeroize commit signer,
+                // preserve orphaned tree under `ws/.quarantine/<ws>@epoch-<old>/`, and adopt winning snapshot.
+                attached.vfs.fence_workspace(workspace);
+                attached.leases.remove(workspace);
+                let quarantine_dir = format!(
+                    "ws/.quarantine/{workspace}@epoch-{}",
+                    quarantine.fenced_epoch
+                );
+                let _ = materialize_bundle_into_vfs(&attached.vfs, &bundle, &quarantine_dir);
+                let ws_dir = format!("ws/{workspace}");
+                let _ = hydrate_snapshot_into_vfs(
+                    &attached.vfs,
+                    &self.mesh,
+                    attached.store.as_ref(),
+                    &subkeys.domain_keys,
+                    attached.config.space_id,
+                    &subkeys.root_public_key,
+                    &winning_lease.root_snapshot,
+                    &ws_dir,
+                )
+                .await;
+                self.publish_peer_presence(attached, now).await;
+                Err(SpaceError::LeaseFenced {
+                    workspace: workspace.to_string(),
+                    local_epoch: quarantine.fenced_epoch,
+                    remote_epoch: winning_lease.epoch,
+                })
+            }
         }
+    }
+
+    async fn release_all_leases(&self, attached: &mut AttachedSpace) -> Result<()> {
+        let workspaces: Vec<WorkspaceName> = attached.leases.keys().cloned().collect();
+        for ws in workspaces {
+            self.release_workspace_locked(attached, &ws).await?;
+        }
+        Ok(())
+    }
+
+    async fn release_workspace_locked(
+        &self,
+        attached: &mut AttachedSpace,
+        workspace: &WorkspaceName,
+    ) -> Result<()> {
+        let final_snapshot = self.flush_workspace_locked(attached, workspace).await?;
+        let now = self.options.clock.now_unix();
+        let subkeys = attached.require_live_subkeys(now)?;
+        let mgr = WorkspaceLeaseManager::new(
+            attached.config.space_id,
+            &subkeys.root_public_key,
+            &subkeys.domain_keys,
+            attached.store.as_ref(),
+        );
+        mgr.release(
+            &self.member_signer,
+            Some(attached.grant.clone()),
+            workspace,
+            attached.host_endpoint,
+            final_snapshot,
+            now.max(attached.grant.issued_at),
+        )
+        .await?;
+        attached.vfs.release_workspace_lease(workspace);
+        // Removing ActiveLease drops and zeroizes its memory-only commit-signing key.
+        attached.leases.remove(workspace);
         Ok(())
     }
 
@@ -714,6 +1021,7 @@ impl SpaceDaemon {
         mode: LeaseMode,
         takeover: bool,
     ) -> Result<SpaceIpcResponse> {
+        let now = self.options.clock.now_unix();
         let mut guard = self.state.lock().await;
         let attached = guard
             .attached
@@ -723,6 +1031,7 @@ impl SpaceDaemon {
             })?;
         self.attach_workspace_locked(attached, workspace, mode, takeover)
             .await?;
+        self.publish_peer_presence(attached, now).await;
         Ok(SpaceIpcResponse::Ok)
     }
 
@@ -739,50 +1048,70 @@ impl SpaceDaemon {
             });
         }
         let now = self.options.clock.now_unix();
+        let subkeys = attached.require_live_subkeys(now)?.clone();
         verify_space_grant(
             &attached.grant,
             &attached.config.space_id,
-            &attached.subkeys.root_public_key,
+            &subkeys.root_public_key,
             now,
         )?;
+        let signed_at = now.max(attached.grant.issued_at);
         let mgr = WorkspaceLeaseManager::new(
             attached.config.space_id,
-            &attached.subkeys.root_public_key,
-            &attached.subkeys.domain_keys,
+            &subkeys.root_public_key,
+            &subkeys.domain_keys,
             attached.store.as_ref(),
         );
-        let (lease, etag) = match mgr.fetch(&workspace, now).await? {
+        let (lease, etag, hydrate_existing) = match mgr.fetch(&workspace, now).await? {
             None => {
-                mgr.create_initial(
-                    &self.member_signer,
-                    Some(attached.grant.clone()),
-                    workspace.clone(),
-                    Some(attached.host_endpoint),
-                    mode,
-                    VcsMode::Git,
-                    Blake3Digest::hash(EMPTY_WORKSPACE_SEED),
-                    now,
-                )
-                .await?
+                let (lease, etag) = mgr
+                    .create_initial(
+                        &self.member_signer,
+                        Some(attached.grant.clone()),
+                        workspace.clone(),
+                        Some(attached.host_endpoint),
+                        mode,
+                        attached.default_vcs,
+                        empty_workspace_digest(),
+                        signed_at,
+                    )
+                    .await?;
+                (lease, etag, false)
             }
             Some(_) => {
-                mgr.attach(
-                    &self.member_signer,
-                    Some(attached.grant.clone()),
-                    &workspace,
-                    attached.host_endpoint,
-                    mode,
-                    takeover,
-                    now,
-                )
-                .await?
+                let (lease, etag) = mgr
+                    .attach(
+                        &self.member_signer,
+                        Some(attached.grant.clone()),
+                        &workspace,
+                        attached.host_endpoint,
+                        mode,
+                        takeover,
+                        signed_at,
+                    )
+                    .await?;
+                (lease, etag, true)
             }
         };
         attached.vfs.activate_workspace_lease(&workspace)?;
+        if hydrate_existing && lease.root_snapshot != empty_workspace_digest() {
+            let ws_rel = format!("ws/{workspace}");
+            hydrate_snapshot_into_vfs(
+                &attached.vfs,
+                &self.mesh,
+                attached.store.as_ref(),
+                &subkeys.domain_keys,
+                attached.config.space_id,
+                &subkeys.root_public_key,
+                &lease.root_snapshot,
+                &ws_rel,
+            )
+            .await?;
+        }
 
         let commit_signer = if attached.config.commit_signing {
             Some(
-                self.mint_commit_signer(attached, &workspace, lease.epoch, now)
+                self.mint_commit_signer(attached, &subkeys, &workspace, lease.epoch, now)
                     .await?,
             )
         } else {
@@ -792,7 +1121,9 @@ impl SpaceDaemon {
             workspace,
             ActiveLease {
                 mode: lease.mode,
+                vcs: lease.vcs,
                 epoch: lease.epoch,
+                seq: 0,
                 etag,
                 snapshot: lease.root_snapshot,
                 commit_signer,
@@ -804,16 +1135,21 @@ impl SpaceDaemon {
     async fn mint_commit_signer(
         &self,
         attached: &mut AttachedSpace,
+        subkeys: &AttachSubkeys,
         workspace: &WorkspaceName,
         epoch: u64,
         now: u64,
     ) -> Result<CommitSigner> {
+        let issued_at = now.max(attached.grant.issued_at);
         let expires_at = attached
             .grant
             .expires_at
-            .min(now.saturating_add(COMMIT_CERT_TTL_SECONDS));
-        if expires_at <= now {
-            return Err(SpaceError::GrantExpired { expires_at, now });
+            .min(issued_at.saturating_add(COMMIT_CERT_TTL_SECONDS));
+        if expires_at <= issued_at || now >= attached.grant.expires_at {
+            return Err(SpaceError::GrantExpired {
+                expires_at: attached.grant.expires_at,
+                now,
+            });
         }
         let key = HybridSigningKeyPair::generate()?;
         let author = resolve_author(&attached.config, workspace)?;
@@ -825,14 +1161,14 @@ impl SpaceDaemon {
             attached.host_endpoint,
             author,
             key.public_key().clone(),
-            now,
+            issued_at,
             expires_at,
             Some(attached.grant.clone()),
         )?;
-        let cert_key = s3_keys::commit_cert(&attached.subkeys.domain_keys, &cert.cert_id);
+        let cert_key = s3_keys::commit_cert(&subkeys.domain_keys, &cert.cert_id);
         put_sealed(
             attached.store.as_ref(),
-            &attached.subkeys.domain_keys,
+            &subkeys.domain_keys,
             &cert_key,
             COMMIT_CERT_AAD,
             &cert,
@@ -845,7 +1181,36 @@ impl SpaceDaemon {
         Ok(CommitSigner { key, cert })
     }
 
+    async fn ensure_fresh_commit_signer(
+        &self,
+        attached: &mut AttachedSpace,
+        workspace: &WorkspaceName,
+        now: u64,
+    ) -> Result<()> {
+        if !attached.config.commit_signing {
+            return Ok(());
+        }
+        let subkeys = attached.require_live_subkeys(now)?.clone();
+        let needs_rotation = attached.leases.get(workspace).and_then(|l| {
+            let needs = l
+                .commit_signer
+                .as_ref()
+                .is_none_or(|cs| now >= cs.cert.expires_at);
+            needs.then_some(l.epoch)
+        });
+        if let Some(epoch) = needs_rotation {
+            let fresh = self
+                .mint_commit_signer(attached, &subkeys, workspace, epoch, now)
+                .await?;
+            if let Some(lease) = attached.leases.get_mut(workspace) {
+                lease.commit_signer = Some(fresh);
+            }
+        }
+        Ok(())
+    }
+
     async fn handle_ws_release(&self, workspace: WorkspaceName) -> Result<SpaceIpcResponse> {
+        let now = self.options.clock.now_unix();
         let mut guard = self.state.lock().await;
         let attached = guard
             .attached
@@ -853,56 +1218,28 @@ impl SpaceDaemon {
             .ok_or_else(|| SpaceError::NotFound {
                 key: format!("attached space '{}'", self.options.space),
             })?;
-        let snapshot = attached
-            .leases
-            .get(&workspace)
-            .ok_or_else(|| SpaceError::NotFound {
-                key: format!("active lease '{workspace}'"),
-            })?
-            .snapshot;
-        let now = self.options.clock.now_unix();
-        let mgr = WorkspaceLeaseManager::new(
-            attached.config.space_id,
-            &attached.subkeys.root_public_key,
-            &attached.subkeys.domain_keys,
-            attached.store.as_ref(),
-        );
-        mgr.release(
-            &self.member_signer,
-            Some(attached.grant.clone()),
-            &workspace,
-            attached.host_endpoint,
-            snapshot,
-            now,
-        )
-        .await?;
-        attached.vfs.release_workspace_lease(&workspace);
-        // Removing ActiveLease drops and zeroizes its memory-only commit-signing key.
-        attached.leases.remove(&workspace);
+        self.release_workspace_locked(attached, &workspace).await?;
+        self.publish_peer_presence(attached, now).await;
         Ok(SpaceIpcResponse::Ok)
     }
 
     async fn handle_exec_env(&self, workspace: &WorkspaceName) -> Result<SpaceIpcResponse> {
-        let guard = self.state.lock().await;
+        let now = self.options.clock.now_unix();
+        let mut guard = self.state.lock().await;
         let attached = guard
             .attached
-            .as_ref()
+            .as_mut()
             .ok_or_else(|| SpaceError::NotFound {
                 key: format!("attached space '{}'", self.options.space),
             })?;
-        let now = self.options.clock.now_unix();
+        let _ = attached.require_live_subkeys(now)?;
+        self.ensure_fresh_commit_signer(attached, workspace, now)
+            .await?;
+
         let mut env = BTreeMap::new();
-        if let Some(creds) = &attached.creds {
-            let not_revoked = self
-                .content
-                .revoked_generation()
-                .is_none_or(|rev| creds.generation > rev);
-            if now < creds.expires && not_revoked {
-                for (k, v) in &creds.values {
-                    if is_allowed_exec_env_key(k) {
-                        env.insert(k.clone(), v.clone());
-                    }
-                }
+        for (k, v) in self.content.active_creds_values(now) {
+            if is_allowed_exec_env_key(&k) {
+                env.insert(k, v);
             }
         }
         let author = resolve_author(&attached.config, workspace)?;
@@ -967,6 +1304,7 @@ impl SpaceDaemon {
                 max: COMMIT_OBJECT_BYTES_MAX,
             });
         }
+        let now = self.options.clock.now_unix();
         let mut guard = self.state.lock().await;
         let attached = guard
             .attached
@@ -974,6 +1312,14 @@ impl SpaceDaemon {
             .ok_or_else(|| SpaceError::NotFound {
                 key: format!("attached space '{}'", self.options.space),
             })?;
+        if !attached.grant.allows_workspace_write(workspace) {
+            return Err(SpaceError::Unauthorized {
+                reason: format!("SpaceGrant does not permit signing in workspace '{workspace}'"),
+            });
+        }
+        self.ensure_fresh_commit_signer(attached, workspace, now)
+            .await?;
+        let domain_keys = attached.require_live_subkeys(now)?.domain_keys.clone();
         let active = attached
             .leases
             .get(workspace)
@@ -986,14 +1332,20 @@ impl SpaceDaemon {
             .ok_or_else(|| SpaceError::Unauthorized {
                 reason: format!("commit signing is not active for workspace '{workspace}'"),
             })?;
-        let now = self.options.clock.now_unix();
-        let signed = sign_commit_sshsig_and_attest(&cs.key, &cs.cert, vcs, &payload, None, now)?;
+        let signed = sign_commit_sshsig_and_attest(
+            &cs.key,
+            &cs.cert,
+            vcs,
+            &payload,
+            None,
+            now.max(cs.cert.issued_at),
+        )?;
         let cert_id = cs.cert.cert_id;
         let payload_blake3 = signed.attestation.payload_blake3;
-        let sig_key = s3_keys::commit_sig(&attached.subkeys.domain_keys, &payload_blake3);
+        let sig_key = s3_keys::commit_sig(&domain_keys, &payload_blake3);
         put_sealed(
             attached.store.as_ref(),
-            &attached.subkeys.domain_keys,
+            &domain_keys,
             &sig_key,
             COMMIT_SIG_AAD,
             &signed.attestation,
@@ -1012,6 +1364,7 @@ impl SpaceDaemon {
 
     async fn handle_verify_commit(&self, rev: &str) -> Result<SpaceIpcResponse> {
         validate_rev(rev)?;
+        let now = self.options.clock.now_unix();
         let guard = self.state.lock().await;
         let attached = guard
             .attached
@@ -1019,6 +1372,7 @@ impl SpaceDaemon {
             .ok_or_else(|| SpaceError::NotFound {
                 key: format!("attached space '{}'", self.options.space),
             })?;
+        let subkeys = attached.require_live_subkeys(now)?;
         let mountpoint = attached
             .mountpoint
             .as_ref()
@@ -1031,13 +1385,13 @@ impl SpaceDaemon {
             local_atts: &attached.attestations_by_payload,
             s3: S3CommitRecords {
                 store: attached.store.as_ref(),
-                keys: &attached.subkeys.domain_keys,
+                keys: &subkeys.domain_keys,
             },
         };
         let (cert_id, author) = verify_commit_object(
             &raw,
             &attached.config.space_id,
-            &attached.subkeys.root_public_key,
+            &subkeys.root_public_key,
             &records,
         )
         .await?;
@@ -1053,6 +1407,7 @@ impl SpaceDaemon {
         sealed: SealedCredentials,
         persist_s3: bool,
     ) -> Result<SpaceIpcResponse> {
+        let now = self.options.clock.now_unix();
         let mut guard = self.state.lock().await;
         let attached = guard
             .attached
@@ -1060,6 +1415,7 @@ impl SpaceDaemon {
             .ok_or_else(|| SpaceError::NotFound {
                 key: format!("attached space '{}'", self.options.space),
             })?;
+        let subkeys = attached.require_live_subkeys(now)?;
         if sealed.space_id != attached.config.space_id {
             return Err(SpaceError::Unauthorized {
                 reason: "SealedCredentials.space_id does not match attached Space".into(),
@@ -1074,14 +1430,13 @@ impl SpaceDaemon {
                 reason: format!("credential generation {} is revoked", sealed.generation),
             });
         }
-        let now = self.options.clock.now_unix();
         let plaintext = open_credentials(
-            &attached.subkeys.domain_keys,
-            &attached.subkeys.root_public_key,
+            &subkeys.domain_keys,
+            &subkeys.root_public_key,
             &sealed,
             now,
         )?;
-        let packet: SessionPacket =
+        let mut packet: SessionPacket =
             serde_json::from_slice(&plaintext).map_err(|e| SpaceError::Serialization {
                 reason: format!("failed to parse decrypted SessionPacket: {e}"),
             })?;
@@ -1106,11 +1461,9 @@ impl SpaceDaemon {
                 .await?;
         }
         let effective_expires = sealed.expires.min(packet.expires);
-        attached.creds = Some(ActiveCreds {
-            generation: sealed.generation,
-            expires: effective_expires,
-            values: packet.values,
-        });
+        let values = std::mem::take(&mut packet.values);
+        self.content
+            .install_creds(sealed.generation, effective_expires, values)?;
         let frame = ControlFrame::AnnounceCredentials {
             generation: sealed.generation,
             expires: effective_expires,
@@ -1122,28 +1475,21 @@ impl SpaceDaemon {
     }
 
     async fn handle_revoke_creds(&self) -> Result<SpaceIpcResponse> {
-        let mut guard = self.state.lock().await;
+        let now = self.options.clock.now_unix();
+        let guard = self.state.lock().await;
         let attached = guard
             .attached
-            .as_mut()
+            .as_ref()
             .ok_or_else(|| SpaceError::NotFound {
                 key: format!("attached space '{}'", self.options.space),
             })?;
-        let generation = attached.creds.take().map_or_else(
-            || {
-                self.content
-                    .revoked_generation()
-                    .unwrap_or(0)
-                    .saturating_add(1)
-            },
-            |c| c.generation,
-        );
+        let _ = attached.require_live_subkeys(now)?;
         let host_endpoint = attached.host_endpoint;
         let store = Arc::clone(&attached.store);
         drop(guard);
 
+        let generation = self.content.revoke_local_creds(host_endpoint);
         let frame = ControlFrame::RevokeCredentials { generation };
-        self.content.record_control(host_endpoint, frame.clone());
         let _ = store.delete(s3_keys::grants_current()).await;
         let _ = self.mesh.announce(&frame).await;
         Ok(SpaceIpcResponse::Ok)

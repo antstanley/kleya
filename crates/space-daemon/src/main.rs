@@ -106,13 +106,13 @@ async fn wait_for_shutdown_signal(cancel: CancellationToken) {
 }
 
 fn main() -> ExitCode {
+    close_inherited_fds();
     let cli = Cli::parse();
     if matches!(cli.command, Command::Revision) {
         println!("{DAEMON_REVISION}");
         return ExitCode::SUCCESS;
     }
 
-    close_inherited_fds();
     init_tracing();
 
     let runtime = match tokio::runtime::Builder::new_multi_thread()

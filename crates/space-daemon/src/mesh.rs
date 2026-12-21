@@ -3,7 +3,7 @@
 
 use crate::{
     bus::{
-        from_bus_digest, from_bus_endpoint, register, space_descriptor, DialedSession,
+        from_bus_digest, from_bus_endpoint, register, space_descriptor, unregister, DialedSession,
         KleyadSockets,
     },
     content::ContentStore,
@@ -14,6 +14,7 @@ use crate::{
     wire::{
         decode_control, dialer_handshake, encode_control, listener_handshake, request_chunks,
         request_snapshot, serve_fetch_stream, PeerAuth, SealedWriter, SessionCrypto,
+        StreamReplayWindow, ROLE_CONTROL, ROLE_FETCH_CHUNKS, ROLE_FETCH_SNAPSHOT,
     },
 };
 use kleya_ipc::{claim_stream, read_frame, BusResponse, StreamClaimToken, StreamDirection};
@@ -25,7 +26,7 @@ use space_core::{
     Result, SpaceError,
 };
 use std::{
-    collections::{BTreeMap, BTreeSet, HashMap},
+    collections::{BTreeMap, HashMap},
     path::PathBuf,
     sync::{
         atomic::{AtomicBool, AtomicU64, Ordering},
@@ -62,15 +63,61 @@ pub fn jittered_delay(cap: Duration) -> Duration {
 struct InboundSession {
     peer: IrohEndpointId,
     channel_binding: [u8; 32],
+    local_grant_expires_at: AtomicU64,
     crypto: watch::Sender<Option<Arc<SessionCrypto>>>,
-    seen: Mutex<BTreeSet<u64>>,
+    seen: Mutex<StreamReplayWindow>,
     control: tokio::sync::Mutex<Option<SealedWriter<OwnedWriteHalf>>>,
+}
+
+impl InboundSession {
+    fn is_live(&self, now_unix: u64) -> bool {
+        let local_exp = self.local_grant_expires_at.load(Ordering::SeqCst);
+        self.crypto
+            .borrow()
+            .as_ref()
+            .is_some_and(|c| c.is_valid_at(local_exp, now_unix))
+    }
+
+    fn ensure_live(&self, crypto: &SessionCrypto, now_unix: u64) -> Result<()> {
+        let local_exp = self.local_grant_expires_at.load(Ordering::SeqCst);
+        if !crypto.is_valid_at(local_exp, now_unix) {
+            return Err(SpaceError::GrantExpired {
+                expires_at: local_exp.min(crypto.peer_grant.expires_at),
+                now: now_unix,
+            });
+        }
+        Ok(())
+    }
+}
+
+struct InboundCleanupGuard<'a> {
+    mesh: &'a Mesh,
+    session_id: String,
+    session: Arc<InboundSession>,
+}
+
+impl Drop for InboundCleanupGuard<'_> {
+    fn drop(&mut self) {
+        let mut map = self
+            .mesh
+            .inbound
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if map
+            .get(&self.session_id)
+            .is_some_and(|cur| Arc::ptr_eq(cur, &self.session))
+        {
+            map.remove(&self.session_id);
+        }
+    }
 }
 
 /// Authenticated outbound `kleya/space/1` peer client.
 pub struct PeerClient {
     session: tokio::sync::Mutex<DialedSession>,
     crypto: Arc<SessionCrypto>,
+    local_grant_expires_at: u64,
+    clock: Arc<dyn Clock>,
     next_stream_id: AtomicU64,
     control: tokio::sync::Mutex<SealedWriter<OwnedWriteHalf>>,
     reader: JoinHandle<()>,
@@ -89,18 +136,36 @@ impl PeerClient {
         self.crypto.peer()
     }
 
-    /// Whether the peer's control stream is still being read.
+    /// Whether the peer's control stream is still active and neither `SpaceGrant` has expired.
     #[must_use]
     pub fn is_alive(&self) -> bool {
         !self.reader.is_finished()
+            && self
+                .crypto
+                .is_valid_at(self.local_grant_expires_at, self.clock.now_unix())
+    }
+
+    fn ensure_grants_live(&self) -> Result<()> {
+        let now = self.clock.now_unix();
+        if !self.crypto.is_valid_at(self.local_grant_expires_at, now) {
+            self.reader.abort();
+            return Err(SpaceError::GrantExpired {
+                expires_at: self
+                    .local_grant_expires_at
+                    .min(self.crypto.peer_grant.expires_at),
+                now,
+            });
+        }
+        Ok(())
     }
 
     fn next_id(&self) -> u64 {
         self.next_stream_id.fetch_add(1, Ordering::Relaxed)
     }
 
-    async fn open(&self) -> Result<UnixStream> {
-        self.session.lock().await.open_bi().await
+    async fn open(&self, role: u8) -> Result<UnixStream> {
+        self.ensure_grants_live()?;
+        self.session.lock().await.open_bi(role).await
     }
 
     /// Fetch up to 1,024 chunks; returns only verified chunks the peer held.
@@ -108,7 +173,7 @@ impl PeerClient {
         &self,
         digests: &[Blake3Digest],
     ) -> Result<Vec<(Blake3Digest, Vec<u8>)>> {
-        let stream = self.open().await?;
+        let stream = self.open(ROLE_FETCH_CHUNKS).await?;
         let id = self.next_id();
         tokio::time::timeout(
             FETCH_TIMEOUT,
@@ -120,7 +185,7 @@ impl PeerClient {
 
     /// Fetch one sealed `.snap` object by digest.
     pub async fn fetch_snapshot(&self, digest: &Blake3Digest) -> Result<Option<Vec<u8>>> {
-        let stream = self.open().await?;
+        let stream = self.open(ROLE_FETCH_SNAPSHOT).await?;
         let id = self.next_id();
         tokio::time::timeout(
             FETCH_TIMEOUT,
@@ -131,6 +196,7 @@ impl PeerClient {
     }
 
     async fn send_control(&self, encoded: &[u8]) -> Result<()> {
+        self.ensure_grants_live()?;
         self.control.lock().await.send(encoded).await
     }
 
@@ -224,10 +290,21 @@ impl Mesh {
             Some(a) => derive_route_key(&a.space_id),
             None => random_bytes()?,
         };
+        let new_expires = auth.as_ref().map_or(0, |a| a.grant.expires_at);
         let detaching = auth.is_none();
         *self.auth.write().unwrap_or_else(PoisonError::into_inner) = auth;
         if detaching {
             self.disconnect_all().await;
+        } else {
+            for s in self
+                .inbound
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .values()
+            {
+                s.local_grant_expires_at
+                    .store(new_expires, Ordering::SeqCst);
+            }
         }
         self.route_key.send_if_modified(|current| {
             let changed = *current != key;
@@ -237,29 +314,33 @@ impl Mesh {
         Ok(())
     }
 
-    /// Number of inbound sessions that completed the post-quantum handshake.
+    /// Explicitly disconnect peers and send `UnregisterCapability` to `kleyad.sock` on unmount.
+    pub async fn unregister(&self) {
+        let _ = self.set_auth(None).await;
+        self.registered.store(false, Ordering::SeqCst);
+        let _ = unregister(&self.sockets, &self.space).await;
+    }
+
+    /// Number of active inbound sessions whose post-quantum handshake completed and grants remain live.
     #[must_use]
     pub fn authenticated_inbound_count(&self) -> usize {
+        let now = self.clock.now_unix();
         self.inbound
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .values()
-            .filter(|s| s.crypto.borrow().is_some())
+            .filter(|s| s.is_live(now))
             .count()
     }
 
-    /// Currently connected outbound peers.
+    /// Currently connected and unexpired outbound peers.
     pub async fn peers(&self) -> Vec<Arc<PeerClient>> {
-        self.outbound
-            .lock()
-            .await
-            .values()
-            .filter(|p| p.is_alive())
-            .cloned()
-            .collect()
+        let mut map = self.outbound.lock().await;
+        map.retain(|_, p| p.is_alive());
+        map.values().cloned().collect()
     }
 
-    /// Total authenticated peers (outbound + inbound).
+    /// Total authenticated live peers (outbound + inbound).
     pub async fn online_peer_count(&self) -> u64 {
         let out = self.peers().await.len();
         u64::try_from(out + self.authenticated_inbound_count()).unwrap_or(u64::MAX)
@@ -300,6 +381,7 @@ impl Mesh {
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)
                 .clear();
+            self.outbound.lock().await.retain(|_, p| p.is_alive());
             match outcome {
                 Ok(ServeOutcome::Cancelled) => return,
                 Ok(ServeOutcome::RouteKeyChanged) => {
@@ -362,21 +444,39 @@ impl Mesh {
                 else {
                     return;
                 };
+                let now = self.clock.now_unix();
+                let local_exp = self.auth().map_or(0, |a| a.grant.expires_at);
                 let mut map = self.inbound.lock().unwrap_or_else(PoisonError::into_inner);
+                map.retain(|_, s| s.crypto.borrow().is_none() || s.is_live(now));
                 if map.len() >= INBOUND_SESSIONS_MAX {
                     return;
                 }
                 let (crypto, _) = watch::channel(None);
-                map.insert(
-                    session_id,
-                    Arc::new(InboundSession {
-                        peer,
-                        channel_binding: cb,
-                        crypto,
-                        seen: Mutex::new(BTreeSet::new()),
-                        control: tokio::sync::Mutex::new(None),
-                    }),
-                );
+                let session = Arc::new(InboundSession {
+                    peer,
+                    channel_binding: cb,
+                    local_grant_expires_at: AtomicU64::new(local_exp),
+                    crypto,
+                    seen: Mutex::new(StreamReplayWindow::new()),
+                    control: tokio::sync::Mutex::new(None),
+                });
+                map.insert(session_id.clone(), Arc::clone(&session));
+                drop(map);
+
+                // Evict unclaimed/stalled inbound sessions that never complete stream 0 handshake.
+                let mesh = Arc::clone(self);
+                tokio::spawn(async move {
+                    tokio::time::sleep(HANDSHAKE_TIMEOUT + Duration::from_secs(1)).await;
+                    if session.crypto.borrow().is_none() {
+                        let mut map = mesh.inbound.lock().unwrap_or_else(PoisonError::into_inner);
+                        if map
+                            .get(&session_id)
+                            .is_some_and(|cur| Arc::ptr_eq(cur, &session))
+                        {
+                            map.remove(&session_id);
+                        }
+                    }
+                });
             }
             BusResponse::StreamReady {
                 session_id,
@@ -395,7 +495,13 @@ impl Mesh {
                     let mesh = Arc::clone(self);
                     tokio::spawn(async move {
                         if let Err(e) = mesh
-                            .handle_inbound_stream(session, stream_id, direction, claim_token)
+                            .handle_inbound_stream(
+                                session_id,
+                                session,
+                                stream_id,
+                                direction,
+                                claim_token,
+                            )
                             .await
                         {
                             debug!(error = %e, "inbound kleya/space/1 stream rejected");
@@ -409,6 +515,7 @@ impl Mesh {
 
     async fn handle_inbound_stream(
         &self,
+        session_id: String,
         session: Arc<InboundSession>,
         stream_id: u64,
         direction: StreamDirection,
@@ -423,7 +530,7 @@ impl Mesh {
             });
         }
         if stream_id == 0 {
-            return self.accept_control(&session, stream).await;
+            return self.accept_control(session_id, session, stream).await;
         }
         let mut rx = session.crypto.subscribe();
         let crypto = tokio::time::timeout(HANDSHAKE_TIMEOUT, rx.wait_for(Option::is_some))
@@ -432,6 +539,7 @@ impl Mesh {
             .map_err(|_| timed_out("inner handshake"))?
             .clone()
             .ok_or_else(|| timed_out("inner handshake"))?;
+        session.ensure_live(&crypto, self.clock.now_unix())?;
         tokio::time::timeout(
             FETCH_TIMEOUT,
             serve_fetch_stream(stream, &crypto, &session.seen, self.content.as_ref()),
@@ -440,10 +548,23 @@ impl Mesh {
         .map_err(|_| timed_out("fetch stream"))?
     }
 
-    async fn accept_control(&self, session: &InboundSession, mut stream: UnixStream) -> Result<()> {
+    async fn accept_control(
+        &self,
+        session_id: String,
+        session: Arc<InboundSession>,
+        mut stream: UnixStream,
+    ) -> Result<()> {
+        let _cleanup = InboundCleanupGuard {
+            mesh: self,
+            session_id,
+            session: Arc::clone(&session),
+        };
         let auth = self.auth().ok_or_else(|| SpaceError::Unauthorized {
             reason: "space not attached; refusing inbound peer".into(),
         })?;
+        session
+            .local_grant_expires_at
+            .store(auth.grant.expires_at, Ordering::SeqCst);
         let now = self.clock.now_unix();
         let crypto = tokio::time::timeout(
             HANDSHAKE_TIMEOUT,
@@ -459,12 +580,13 @@ impl Mesh {
         .map_err(|_| timed_out("inner handshake"))??;
         let crypto = Arc::new(crypto);
         let (rd, wr) = stream.into_split();
-        *session.control.lock().await = Some(crypto.sealer(wr, 0));
+        *session.control.lock().await = Some(crypto.sealer(wr, ROLE_CONTROL, 0));
         session.crypto.send_replace(Some(Arc::clone(&crypto)));
-        let mut opener = crypto.opener(rd, 0);
+        let mut opener = crypto.opener(rd, ROLE_CONTROL, 0);
         while let Some(bytes) = opener.recv(CONTROL_FRAME_BYTES_MAX).await? {
+            session.ensure_live(&crypto, self.clock.now_unix())?;
             let frame = decode_control(&bytes)?;
-            self.content.record_control(*crypto.peer(), frame);
+            self.content.record_control(&crypto.peer_grant, frame)?;
         }
         Ok(())
     }
@@ -480,8 +602,9 @@ impl Mesh {
             reason: "space not attached; cannot dial peers".into(),
         })?;
         {
-            let map = self.outbound.lock().await;
-            if let Some(existing) = map.get(&peer).filter(|p| p.is_alive()) {
+            let mut map = self.outbound.lock().await;
+            map.retain(|_, p| p.is_alive());
+            if let Some(existing) = map.get(&peer) {
                 return Ok(Arc::clone(existing));
             }
             if map.len() >= OUTBOUND_PEERS_MAX {
@@ -504,6 +627,8 @@ impl Mesh {
         let peer_client = Arc::new(PeerClient {
             session: tokio::sync::Mutex::new(session),
             crypto,
+            local_grant_expires_at: auth.grant.expires_at,
+            clock: Arc::clone(&self.clock),
             next_stream_id: AtomicU64::new(1),
             control: tokio::sync::Mutex::new(writer),
             reader,
@@ -525,7 +650,7 @@ impl Mesh {
         SealedWriter<OwnedWriteHalf>,
         JoinHandle<()>,
     )> {
-        let mut stream = session.open_bi().await?;
+        let mut stream = session.open_bi(ROLE_CONTROL).await?;
         let now = self.clock.now_unix();
         let crypto = tokio::time::timeout(
             HANDSHAKE_TIMEOUT,
@@ -535,14 +660,26 @@ impl Mesh {
         .map_err(|_| timed_out("inner handshake"))??;
         let crypto = Arc::new(crypto);
         let (rd, wr) = stream.into_split();
-        let writer = crypto.sealer(wr, 0);
+        let writer = crypto.sealer(wr, ROLE_CONTROL, 0);
         let content = Arc::clone(&self.content);
         let reader_crypto = Arc::clone(&crypto);
+        let clock = Arc::clone(&self.clock);
+        let local_exp = auth.grant.expires_at;
         let reader = tokio::spawn(async move {
-            let mut opener = reader_crypto.opener(rd, 0);
+            let mut opener = reader_crypto.opener(rd, ROLE_CONTROL, 0);
             while let Ok(Some(bytes)) = opener.recv(CONTROL_FRAME_BYTES_MAX).await {
+                if !reader_crypto.is_valid_at(local_exp, clock.now_unix()) {
+                    return;
+                }
                 match decode_control(&bytes) {
-                    Ok(frame) => content.record_control(*reader_crypto.peer(), frame),
+                    Ok(frame) => {
+                        if content
+                            .record_control(&reader_crypto.peer_grant, frame)
+                            .is_err()
+                        {
+                            return;
+                        }
+                    }
                     Err(_) => return,
                 }
             }
@@ -550,7 +687,7 @@ impl Mesh {
         Ok((crypto, writer, reader))
     }
 
-    /// Broadcast an encrypted [`ControlFrame`] to every authenticated peer, returning the
+    /// Broadcast an encrypted [`ControlFrame`] to every authenticated live peer, returning the
     /// number of peers that accepted it.
     pub async fn announce(&self, frame: &ControlFrame) -> Result<usize> {
         let encoded = encode_control(frame)?;
@@ -560,11 +697,13 @@ impl Mesh {
                 delivered += 1;
             }
         }
+        let now = self.clock.now_unix();
         let inbound: Vec<Arc<InboundSession>> = self
             .inbound
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .values()
+            .filter(|s| s.is_live(now))
             .cloned()
             .collect();
         for session in inbound {

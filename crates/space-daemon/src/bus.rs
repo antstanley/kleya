@@ -6,7 +6,7 @@
 //! dial uses its own bus connection on which the remote listener never opens streams back.
 //! This keeps request replies and asynchronous notifications unambiguous on every socket.
 
-use crate::limits::DAEMON_REVISION;
+use crate::limits::{DAEMON_REVISION, UNSOLICITED_BUS_FRAMES_MAX};
 use kleya_core::{AlpnName, CapabilityName, IpcVersion};
 use kleya_ipc::{
     claim_stream, BusClient, BusClientKind, BusHello, BusRequest, BusResponse,
@@ -138,6 +138,25 @@ pub async fn register(
     }
 }
 
+/// Explicitly unregister the `spaces` capability instance on `kleyad.sock` (best effort).
+pub async fn unregister(sockets: &KleyadSockets, space: &SpaceName) -> Result<()> {
+    let capability = CapabilityName::new("spaces").map_err(|e| bus_err(&e))?;
+    let mut client = BusClient::connect(&sockets.control, &capability_hello())
+        .await
+        .map_err(|e| bus_err(&e))?;
+    match client
+        .request(&BusRequest::UnregisterCapability {
+            capability,
+            instance: space.as_str().to_owned(),
+        })
+        .await
+        .map_err(|e| bus_err(&e))?
+    {
+        BusResponse::Ok | BusResponse::Error { .. } => Ok(()),
+        other => Err(unexpected(&other)),
+    }
+}
+
 /// Outbound `kleya/space/1` QUIC session owned by a dedicated bus connection.
 pub struct DialedSession {
     client: BusClient,
@@ -196,23 +215,40 @@ impl DialedSession {
         })
     }
 
-    /// Open a new bidirectional stream and claim it on `kleyad-streams.sock`.
-    pub async fn open_bi(&mut self) -> Result<UnixStream> {
-        let resp = self
-            .client
-            .request(&BusRequest::OpenStream {
+    /// Open a new role-tagged bidirectional stream and claim it on `kleyad-streams.sock`,
+    /// ignoring any unsolicited inbound stream notifications sent by a misbehaving peer.
+    pub async fn open_bi(&mut self, role: u8) -> Result<UnixStream> {
+        self.client
+            .send(&BusRequest::OpenStream {
                 session_id: self.session_id.clone(),
                 direction: StreamDirection::Bi,
-                role: None,
+                role: Some(role),
             })
             .await
             .map_err(|e| bus_err(&e))?;
-        let BusResponse::StreamReady { claim_token, .. } = resp else {
-            return Err(unexpected(&resp));
-        };
-        claim_stream(&self.streams_socket, &claim_token)
-            .await
-            .map_err(|e| bus_err(&e))
+        for _ in 0..UNSOLICITED_BUS_FRAMES_MAX {
+            let resp = self.client.recv().await.map_err(|e| bus_err(&e))?;
+            match resp {
+                BusResponse::StreamReady {
+                    session_id,
+                    direction: StreamDirection::Bi,
+                    role: Some(got_role),
+                    claim_token,
+                    ..
+                } if session_id == self.session_id && got_role == role => {
+                    return claim_stream(&self.streams_socket, &claim_token)
+                        .await
+                        .map_err(|e| bus_err(&e));
+                }
+                BusResponse::StreamReady { role: None, .. } => {
+                    // Discard unsolicited inbound stream notification on an outbound dial socket.
+                }
+                other => return Err(unexpected(&other)),
+            }
+        }
+        Err(SpaceError::Io(std::io::Error::other(
+            "exceeded unsolicited bus notification bound during OpenStream",
+        )))
     }
 
     /// Close the QUIC session on `kleyad` (best effort).

@@ -1139,3 +1139,844 @@ async fn worker_init_and_gc_mark_and_sweep() {
         .is_none());
     assert!(store.get(s3_keys::git_lock()).await.unwrap().is_none());
 }
+
+#[derive(Default)]
+struct ManualClock(std::sync::atomic::AtomicU64);
+
+impl ManualClock {
+    fn new(now: u64) -> Self {
+        Self(std::sync::atomic::AtomicU64::new(now))
+    }
+
+    fn set(&self, now: u64) {
+        self.0.store(now, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+impl Clock for ManualClock {
+    fn now_unix(&self) -> u64 {
+        self.0.load(std::sync::atomic::Ordering::SeqCst)
+    }
+}
+
+struct OrderedObjectStore {
+    inner: InMemoryObjectStore,
+    puts: std::sync::Mutex<Vec<String>>,
+}
+
+impl OrderedObjectStore {
+    fn new() -> Self {
+        Self {
+            inner: InMemoryObjectStore::new(),
+            puts: std::sync::Mutex::new(Vec::new()),
+        }
+    }
+
+    fn clear_puts(&self) {
+        self.puts.lock().unwrap().clear();
+    }
+
+    fn recorded_puts(&self) -> Vec<String> {
+        self.puts.lock().unwrap().clone()
+    }
+}
+
+#[async_trait::async_trait]
+impl ObjectStore for OrderedObjectStore {
+    async fn get(&self, key: &str) -> space_core::Result<Option<space_core::ports::StoredObject>> {
+        self.inner.get(key).await
+    }
+
+    async fn get_range(
+        &self,
+        key: &str,
+        start: u64,
+        end_inclusive: u64,
+    ) -> space_core::Result<Option<Vec<u8>>> {
+        self.inner.get_range(key, start, end_inclusive).await
+    }
+
+    async fn head(&self, key: &str) -> space_core::Result<Option<space_core::ports::ObjectMeta>> {
+        self.inner.head(key).await
+    }
+
+    async fn put(
+        &self,
+        key: &str,
+        bytes: Vec<u8>,
+        condition: PutCondition,
+    ) -> space_core::Result<String> {
+        self.puts.lock().unwrap().push(key.to_owned());
+        self.inner.put(key, bytes, condition).await
+    }
+
+    async fn delete(&self, key: &str) -> space_core::Result<()> {
+        self.inner.delete(key).await
+    }
+
+    async fn list(&self, prefix: &str) -> space_core::Result<Vec<space_core::ports::ObjectMeta>> {
+        self.inner.list(prefix).await
+    }
+}
+
+fn spawn_daemon_with_clock(
+    space: &str,
+    run_dir: &Path,
+    state_dir: &Path,
+    store: Arc<dyn ObjectStore>,
+    clock: Arc<dyn Clock>,
+) -> RunningDaemon {
+    let opts = DaemonOptions {
+        space: SpaceName::new(space).unwrap(),
+        run_dir: run_dir.to_path_buf(),
+        state_dir: state_dir.to_path_buf(),
+        sockets: KleyadSockets::in_run_dir(run_dir),
+        object_store_override: Some(store),
+        cache_max_bytes_override: Some(8 * 1024 * 1024),
+        sign_program: DEFAULT_SIGN_PROGRAM.into(),
+        allow_os_mount: false,
+        clock,
+    };
+    start(opts, CancellationToken::new()).unwrap()
+}
+
+fn build_custom_attach_request(
+    auth: &SpaceAuthority,
+    enroll: &SpaceIpcResponse,
+    role: GrantRole,
+    workspaces: Vec<WorkspaceName>,
+    issued_at: u64,
+    expires_at: u64,
+) -> SpaceIpcRequest {
+    let SpaceIpcResponse::EnrollInfo {
+        endpoint_id,
+        member_public_key,
+        mlkem768_encaps_key_b64,
+    } = enroll
+    else {
+        panic!("expected EnrollInfo, got {enroll:?}");
+    };
+    let grant = sign_space_grant(
+        &auth.root,
+        *endpoint_id,
+        member_public_key.clone(),
+        role,
+        workspaces,
+        issued_at,
+        expires_at,
+    )
+    .unwrap();
+    let subkeys = AttachSubkeys {
+        domain_keys: auth.keys.clone(),
+        root_public_key: auth.root.public_key().clone(),
+        s3_credentials: None,
+    };
+    let sealed = seal_attach_subkeys(mlkem768_encaps_key_b64, &grant, &subkeys).unwrap();
+    SpaceIpcRequest::AttachGrant {
+        ipc_version: IPC_VERSION_V1,
+        config: Box::new(auth.config.clone()),
+        grant: Box::new(grant),
+        mlkem768_ciphertext_b64: sealed.mlkem768_ciphertext_b64,
+        sealed_subkeys_b64: sealed.sealed_subkeys_b64,
+        mountpoint: None,
+        workspace: None,
+        lease_mode: None,
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn causal_spack_before_snap_flush_s3_range_hydration_when_kleyad_offline_and_412_quarantine_fencing(
+) {
+    use space_nfs::proto::{CreateHow3, NfsStat3, SAttr3};
+
+    let tmp_a = short_tmp();
+    let tmp_b = short_tmp();
+    let kleyad_a = TestKleyad::start(tmp_a.path().join("run")).await;
+    let kleyad_b = TestKleyad::start(tmp_b.path().join("run")).await;
+
+    let store = Arc::new(OrderedObjectStore::new());
+    let auth = SpaceAuthority::new("alpha", 0x71);
+    let clock = Arc::new(SystemClock);
+
+    let daemon_a = spawn_daemon_with_clock(
+        "alpha",
+        &kleyad_a.run_dir,
+        &tmp_a.path().join("state"),
+        Arc::clone(&store) as Arc<dyn ObjectStore>,
+        Arc::clone(&clock) as Arc<dyn Clock>,
+    );
+    let daemon_b = spawn_daemon_with_clock(
+        "alpha",
+        &kleyad_b.run_dir,
+        &tmp_b.path().join("state"),
+        Arc::clone(&store) as Arc<dyn ObjectStore>,
+        Arc::clone(&clock) as Arc<dyn Clock>,
+    );
+
+    attach_via_ipc(&daemon_a, &auth, None).await;
+    attach_via_ipc(&daemon_b, &auth, None).await;
+
+    let ws = WorkspaceName::new("ws-split").unwrap();
+    assert_eq!(
+        ipc_request(
+            daemon_a.control_socket(),
+            &SpaceIpcRequest::WsAttach {
+                ipc_version: IPC_VERSION_V1,
+                workspace: ws.clone(),
+                mode: LeaseMode::Optimistic,
+                takeover: false,
+            },
+        )
+        .await
+        .unwrap(),
+        SpaceIpcResponse::Ok
+    );
+
+    // Write a multi-chunk (>100 KiB) file, an inline file, and a LocalScratch `target/` file on Host A.
+    let vfs_a = daemon_a.daemon().vfs().await.unwrap();
+    let ws_ino = vfs_a.lookup_rel_path("ws/ws-split").unwrap().unwrap();
+    let default_sattr = SAttr3 {
+        mode: Some(0o644),
+        uid: None,
+        gid: None,
+        size: None,
+        atime: None,
+        mtime: None,
+    };
+    let big_payload: Vec<u8> = (0..140_000u32)
+        .map(|i| u8::try_from((i.wrapping_mul(31) ^ (i >> 7)) & 0xFF).unwrap())
+        .collect();
+    let big_file = vfs_a
+        .create(
+            ws_ino,
+            "large.bin",
+            CreateHow3::Unchecked(default_sattr.clone()),
+            0,
+            0,
+        )
+        .await
+        .unwrap();
+    vfs_a.write(big_file.ino, 0, &big_payload).await.unwrap();
+
+    let note_file = vfs_a
+        .create(
+            ws_ino,
+            "note.txt",
+            CreateHow3::Unchecked(default_sattr.clone()),
+            0,
+            0,
+        )
+        .await
+        .unwrap();
+    vfs_a
+        .write(note_file.ino, 0, b"hello from epoch 1")
+        .await
+        .unwrap();
+
+    let target_dir_ino = vfs_a.seed_remote_dir("ws/ws-split/target", 0o755).unwrap();
+    let scratch_file = vfs_a
+        .create(
+            target_dir_ino,
+            "ignored.o",
+            CreateHow3::Unchecked(default_sattr.clone()),
+            0,
+            0,
+        )
+        .await
+        .unwrap();
+    vfs_a
+        .write(scratch_file.ino, 0, b"local scratch artifact")
+        .await
+        .unwrap();
+
+    // Verify causal upload ordering on flush: packlets/*.spack -> snapshots/*.snap -> leases/ws-*.sealed.
+    store.clear_puts();
+    let flushed_snap = daemon_a.daemon().flush_workspace(&ws).await.unwrap();
+    let puts = store.recorded_puts();
+    let spack_pos = puts
+        .iter()
+        .position(|k| k.starts_with("packlets/") && k.ends_with(".spack"))
+        .expect("packlet uploaded");
+    let snap_pos = puts
+        .iter()
+        .position(|k| k == &s3_keys::snapshot(&flushed_snap))
+        .expect("snapshot uploaded");
+    let lease_pos = puts
+        .iter()
+        .position(|k| k == &s3_keys::workspace_lease(&auth.keys, &ws))
+        .expect("lease updated");
+    assert!(
+        spack_pos < snap_pos && snap_pos < lease_pos,
+        "causal upload order violated: {puts:?}"
+    );
+
+    // Release on Host A, attach on Host B, STOP kleyad_b, and verify cold chunk READ3 succeeds via S3 Range GET!
+    assert_eq!(
+        ipc_request(
+            daemon_a.control_socket(),
+            &SpaceIpcRequest::WsRelease {
+                ipc_version: IPC_VERSION_V1,
+                workspace: ws.clone(),
+            },
+        )
+        .await
+        .unwrap(),
+        SpaceIpcResponse::Ok
+    );
+    assert_eq!(
+        ipc_request(
+            daemon_b.control_socket(),
+            &SpaceIpcRequest::WsAttach {
+                ipc_version: IPC_VERSION_V1,
+                workspace: ws.clone(),
+                mode: LeaseMode::Optimistic,
+                takeover: false,
+            },
+        )
+        .await
+        .unwrap(),
+        SpaceIpcResponse::Ok
+    );
+    // Stop Host B's kleyad so zero mesh peers are reachable; S3 Range GET fallback must serve cold chunks!
+    kleyad_b.stop().await;
+
+    let vfs_b = daemon_b.daemon().vfs().await.unwrap();
+    assert!(
+        vfs_b.lookup_rel_path("ws/ws-split/target/ignored.o").unwrap().is_none(),
+        "LocalScratch target/ must be excluded from S3 snapshots"
+    );
+    let large_b_ino = vfs_b
+        .lookup_rel_path("ws/ws-split/large.bin")
+        .unwrap()
+        .expect("large.bin hydrated sparsely");
+    let read_b = vfs_b
+        .read(large_b_ino, 0, u32::try_from(big_payload.len()).unwrap())
+        .await
+        .expect("cold chunk hydrated via S3 Range GET while kleyad offline");
+    assert_eq!(read_b.data, big_payload);
+
+    // Now test HTTP 412 split-brain fencing + quarantine:
+    // Host B holds epoch 3; Host B writes winner.txt, Wait — first let Host B release so Host A attaches at epoch 5,
+    // then Host B takes over (`takeover: true`) at epoch 6 while Host A still holds dirty offline edits at epoch 5!
+    assert_eq!(
+        ipc_request(
+            daemon_b.control_socket(),
+            &SpaceIpcRequest::WsRelease {
+                ipc_version: IPC_VERSION_V1,
+                workspace: ws.clone(),
+            },
+        )
+        .await
+        .unwrap(),
+        SpaceIpcResponse::Ok
+    );
+    assert_eq!(
+        ipc_request(
+            daemon_a.control_socket(),
+            &SpaceIpcRequest::WsAttach {
+                ipc_version: IPC_VERSION_V1,
+                workspace: ws.clone(),
+                mode: LeaseMode::Optimistic,
+                takeover: false,
+            },
+        )
+        .await
+        .unwrap(),
+        SpaceIpcResponse::Ok
+    );
+    // Host A writes uncommitted offline file at its epoch (epoch 5).
+    let ws_a_ino = vfs_a.lookup_rel_path("ws/ws-split").unwrap().unwrap();
+    let orphan_file = vfs_a
+        .create(
+            ws_a_ino,
+            "uncommitted.txt",
+            CreateHow3::Unchecked(default_sattr.clone()),
+            0,
+            0,
+        )
+        .await
+        .unwrap();
+    vfs_a
+        .write(orphan_file.ino, 0, b"precious offline edit")
+        .await
+        .unwrap();
+
+    // Host B takes over with `takeover: true` (advancing epoch to 6) and flushes `winner.txt`.
+    assert_eq!(
+        ipc_request(
+            daemon_b.control_socket(),
+            &SpaceIpcRequest::WsAttach {
+                ipc_version: IPC_VERSION_V1,
+                workspace: ws.clone(),
+                mode: LeaseMode::Optimistic,
+                takeover: true,
+            },
+        )
+        .await
+        .unwrap(),
+        SpaceIpcResponse::Ok
+    );
+    let ws_b_ino = vfs_b.lookup_rel_path("ws/ws-split").unwrap().unwrap();
+    let winner_file = vfs_b
+        .create(
+            ws_b_ino,
+            "winner.txt",
+            CreateHow3::Unchecked(default_sattr.clone()),
+            0,
+            0,
+        )
+        .await
+        .unwrap();
+    vfs_b
+        .write(winner_file.ino, 0, b"winning epoch payload")
+        .await
+        .unwrap();
+    daemon_b.daemon().flush_workspace(&ws).await.unwrap();
+
+    // Host A now attempts to release/flush its superseded epoch -> HTTP 412 -> Fenced!
+    let fenced_resp = ipc_request(
+        daemon_a.control_socket(),
+        &SpaceIpcRequest::WsRelease {
+            ipc_version: IPC_VERSION_V1,
+            workspace: ws.clone(),
+        },
+    )
+    .await
+    .unwrap();
+    assert!(
+        matches!(
+            fenced_resp,
+            SpaceIpcResponse::Error {
+                code: SpaceIpcErrorCode::Fenced,
+                ..
+            }
+        ),
+        "expected Fenced, got {fenced_resp:?}"
+    );
+
+    // 1) Quarantine record exists in S3;
+    assert_eq!(store.list("quarantine/").await.unwrap().len(), 1);
+    // 2) Host A's `ws/ws-split` is fenced ROFS, and its commit-signing key was zeroized/dropped;
+    let post_fence_write = vfs_a
+        .create(
+            ws_a_ino,
+            "blocked.txt",
+            CreateHow3::Unchecked(default_sattr),
+            0,
+            0,
+        )
+        .await;
+    assert!(matches!(post_fence_write, Err((NfsStat3::RoFs, _))));
+    let sign_after_fence = ipc_request(
+        daemon_a.control_socket(),
+        &SpaceIpcRequest::SignCommit {
+            ipc_version: IPC_VERSION_V1,
+            workspace: ws.clone(),
+            vcs: CommitVcs::Git,
+            payload_b64: B64.encode(b"tree 0000\n\ntest\n"),
+        },
+    )
+    .await
+    .unwrap();
+    assert!(matches!(
+        sign_after_fence,
+        SpaceIpcResponse::Error {
+            code: SpaceIpcErrorCode::NotFound,
+            ..
+        }
+    ));
+    // 3) Orphaned file is preserved under `ws/.quarantine/ws-split@epoch-5/uncommitted.txt`,
+    //    and `ws/ws-split/winner.txt` adopted the winning epoch!
+    let quarantined_ino = vfs_a
+        .lookup_rel_path("ws/.quarantine/ws-split@epoch-5/uncommitted.txt")
+        .unwrap()
+        .expect("orphaned file preserved in ws/.quarantine");
+    let quarantined_data = vfs_a.read(quarantined_ino, 0, 1024).await.unwrap();
+    assert_eq!(quarantined_data.data, b"precious offline edit");
+
+    let adopted_winner_ino = vfs_a
+        .lookup_rel_path("ws/ws-split/winner.txt")
+        .unwrap()
+        .expect("winning snapshot adopted");
+    let adopted_data = vfs_a.read(adopted_winner_ino, 0, 1024).await.unwrap();
+    assert_eq!(adopted_data.data, b"winning epoch payload");
+
+    daemon_b.shutdown().await.unwrap();
+    daemon_a.shutdown().await.unwrap();
+    kleyad_a.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn grant_expiry_and_peer_revoke_zeroize_keys_and_enforce_role_authorization() {
+    let tmp_a = short_tmp();
+    let tmp_b = short_tmp();
+    let tmp_c = short_tmp();
+    let kleyad_a = TestKleyad::start(tmp_a.path().join("run")).await;
+    let kleyad_b = TestKleyad::start(tmp_b.path().join("run")).await;
+    let kleyad_c = TestKleyad::start(tmp_c.path().join("run")).await;
+
+    let clock = Arc::new(ManualClock::new(1_000));
+    let store = Arc::new(InMemoryObjectStore::new());
+    let auth = SpaceAuthority::new("alpha", 0x81);
+
+    let daemon_a = spawn_daemon_with_clock(
+        "alpha",
+        &kleyad_a.run_dir,
+        &tmp_a.path().join("state"),
+        Arc::clone(&store) as Arc<dyn ObjectStore>,
+        Arc::clone(&clock) as Arc<dyn Clock>,
+    );
+    let daemon_b = spawn_daemon_with_clock(
+        "alpha",
+        &kleyad_b.run_dir,
+        &tmp_b.path().join("state"),
+        Arc::clone(&store) as Arc<dyn ObjectStore>,
+        Arc::clone(&clock) as Arc<dyn Clock>,
+    );
+    let daemon_c = spawn_daemon_with_clock(
+        "alpha",
+        &kleyad_c.run_dir,
+        &tmp_c.path().join("state"),
+        Arc::clone(&store) as Arc<dyn ObjectStore>,
+        Arc::clone(&clock) as Arc<dyn Clock>,
+    );
+
+    // Attach Host A (unscoped Writer, expires 2000), Host B (Reader, expires 2000), Host C (unscoped Writer, expires 5000).
+    let enroll_a = ipc_request(
+        daemon_a.control_socket(),
+        &SpaceIpcRequest::EnrollInfo {
+            ipc_version: IPC_VERSION_V1,
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        ipc_request(
+            daemon_a.control_socket(),
+            &build_custom_attach_request(&auth, &enroll_a, GrantRole::Writer, vec![], 990, 2_000),
+        )
+        .await
+        .unwrap(),
+        SpaceIpcResponse::Ok
+    );
+
+    let enroll_b = ipc_request(
+        daemon_b.control_socket(),
+        &SpaceIpcRequest::EnrollInfo {
+            ipc_version: IPC_VERSION_V1,
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        ipc_request(
+            daemon_b.control_socket(),
+            &build_custom_attach_request(&auth, &enroll_b, GrantRole::Reader, vec![], 990, 2_000),
+        )
+        .await
+        .unwrap(),
+        SpaceIpcResponse::Ok
+    );
+
+    let enroll_c = ipc_request(
+        daemon_c.control_socket(),
+        &SpaceIpcRequest::EnrollInfo {
+            ipc_version: IPC_VERSION_V1,
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        ipc_request(
+            daemon_c.control_socket(),
+            &build_custom_attach_request(&auth, &enroll_c, GrantRole::Writer, vec![], 990, 5_000),
+        )
+        .await
+        .unwrap(),
+        SpaceIpcResponse::Ok
+    );
+
+    let cap = CapabilityName::new("spaces").unwrap();
+    let expected_rk =
+        kleya_core::Blake3Digest::from_bytes(&derive_route_key(&auth.config.space_id));
+    for router in [&kleyad_a.router, &kleyad_b.router, &kleyad_c.router] {
+        let r = Arc::clone(router);
+        let c = cap.clone();
+        let rk = expected_rk.clone();
+        wait_until(Duration::from_secs(5), move || {
+            let r = Arc::clone(&r);
+            let c = c.clone();
+            let rk = rk.clone();
+            async move { r.find_capability(&c, "alpha").and_then(|d| d.route_key) == Some(rk) }
+        })
+        .await;
+    }
+
+    // Install active credentials on Host A.
+    let packet_json = serde_json::json!({
+        "generation": "gen-1",
+        "expires": 4_000,
+        "values": { "GH_TOKEN": "ghp_live_token" }
+    });
+    let sealed_creds = seal_credentials(
+        &auth.keys,
+        &auth.root,
+        auth.config.space_id,
+        1,
+        4_000,
+        &serde_json::to_vec(&packet_json).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        ipc_request(
+            daemon_a.control_socket(),
+            &SpaceIpcRequest::InstallCreds {
+                ipc_version: IPC_VERSION_V1,
+                sealed: sealed_creds,
+                persist_s3: false,
+            },
+        )
+        .await
+        .unwrap(),
+        SpaceIpcResponse::Ok
+    );
+    assert!(daemon_a.daemon().content().has_active_creds());
+
+    // Reader peer B connects to Host A and attempts to forge a RevokeCredentials broadcast -> REJECTED!
+    let _peer_ba = daemon_b
+        .daemon()
+        .connect_peer(kleyad_a.endpoint_id, None, kleyad_a.direct_addrs.clone())
+        .await
+        .unwrap();
+    let _ = daemon_b
+        .daemon()
+        .mesh()
+        .announce(&ControlFrame::RevokeCredentials { generation: 99 })
+        .await;
+    // Wait for Host A to reject and evict Reader B's inbound control stream!
+    wait_until(Duration::from_secs(5), || {
+        let d = Arc::clone(daemon_a.daemon());
+        async move { d.mesh().authenticated_inbound_count() == 0 }
+    })
+    .await;
+    assert!(
+        daemon_a.daemon().content().has_active_creds(),
+        "Reader peer must not be able to revoke Space credentials"
+    );
+    assert_eq!(daemon_a.daemon().content().revoked_generation(), None);
+
+    // Unscoped Writer peer C connects to Host A and issues RevokeCreds -> Host A immediately zeroizes ActiveCreds!
+    let peer_ca = daemon_c
+        .daemon()
+        .connect_peer(kleyad_a.endpoint_id, None, kleyad_a.direct_addrs.clone())
+        .await
+        .unwrap();
+    let chunk_digest = daemon_a.daemon().publish_chunk(b"mesh chunk before expiry").unwrap();
+    assert_eq!(
+        peer_ca.fetch_chunks(&[chunk_digest]).await.unwrap().len(),
+        1
+    );
+
+    assert_eq!(
+        ipc_request(
+            daemon_c.control_socket(),
+            &SpaceIpcRequest::RevokeCreds {
+                ipc_version: IPC_VERSION_V1,
+            },
+        )
+        .await
+        .unwrap(),
+        SpaceIpcResponse::Ok
+    );
+    wait_until(Duration::from_secs(5), || {
+        let d = Arc::clone(daemon_a.daemon());
+        async move { !d.content().has_active_creds() }
+    })
+    .await;
+    assert_eq!(daemon_a.daemon().content().revoked_generation(), Some(1));
+
+    // Attach a workspace on Host A before grant expiry, then advance clock past Host A's grant expiry (2000).
+    let ws = WorkspaceName::new("ws-exp").unwrap();
+    assert_eq!(
+        ipc_request(
+            daemon_a.control_socket(),
+            &SpaceIpcRequest::WsAttach {
+                ipc_version: IPC_VERSION_V1,
+                workspace: ws.clone(),
+                mode: LeaseMode::Strict,
+                takeover: false,
+            },
+        )
+        .await
+        .unwrap(),
+        SpaceIpcResponse::Ok
+    );
+    assert!(daemon_a.daemon().has_live_subkeys().await);
+
+    clock.set(2_500);
+    // Peer C's established session to Host A must reject chunk fetches once Host A's peer_grant (2000) expired!
+    assert!(peer_ca.fetch_chunks(&[chunk_digest]).await.is_err());
+
+    // Operational IPC on Host A triggers deterministic grant expiry eviction & subkey/commit-key zeroization.
+    let expired_env = ipc_request(
+        daemon_a.control_socket(),
+        &SpaceIpcRequest::ExecEnv {
+            ipc_version: IPC_VERSION_V1,
+            workspace: ws,
+        },
+    )
+    .await
+    .unwrap();
+    assert!(matches!(
+        expired_env,
+        SpaceIpcResponse::Error {
+            code: SpaceIpcErrorCode::Unauthorized,
+            ..
+        }
+    ));
+    assert!(!daemon_a.daemon().has_live_subkeys().await);
+    assert_eq!(daemon_a.daemon().mesh().online_peer_count().await, 0);
+
+    // Refreshing Host A via a new AttachGrant (expires 6000) restores live subkeys cleanly.
+    assert_eq!(
+        ipc_request(
+            daemon_a.control_socket(),
+            &build_custom_attach_request(&auth, &enroll_a, GrantRole::Writer, vec![], 2_400, 6_000),
+        )
+        .await
+        .unwrap(),
+        SpaceIpcResponse::Ok
+    );
+    assert!(daemon_a.daemon().has_live_subkeys().await);
+
+    daemon_c.shutdown().await.unwrap();
+    daemon_b.shutdown().await.unwrap();
+    daemon_a.shutdown().await.unwrap();
+    kleyad_c.stop().await;
+    kleyad_b.stop().await;
+    kleyad_a.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn duplicate_space_daemon_lock_peer_presence_cleanup_and_reader_gc_rejected() {
+    let tmp = short_tmp();
+    let run_dir = tmp.path().join("run");
+    let state_dir = tmp.path().join("state");
+    let kleyad = TestKleyad::start(run_dir.clone()).await;
+    let store = Arc::new(InMemoryObjectStore::new());
+    let auth = SpaceAuthority::new("alpha", 0x91);
+
+    let daemon = spawn_daemon("alpha", &run_dir, &state_dir, Arc::clone(&store));
+    attach_via_ipc(&daemon, &auth, None).await;
+
+    // PeerPresence record was published on AttachGrant.
+    assert_eq!(store.list("peers/").await.unwrap().len(), 1);
+
+    // Attempting to start a duplicate daemon on the same (state_dir, space) fails without
+    // destroying the live daemon's run-<hex> directory or control socket!
+    let dup_opts = DaemonOptions {
+        space: SpaceName::new("alpha").unwrap(),
+        run_dir: run_dir.clone(),
+        state_dir: state_dir.clone(),
+        sockets: KleyadSockets::in_run_dir(&run_dir),
+        object_store_override: Some(Arc::clone(&store) as Arc<dyn ObjectStore>),
+        cache_max_bytes_override: Some(8 * 1024 * 1024),
+        sign_program: DEFAULT_SIGN_PROGRAM.into(),
+        allow_os_mount: false,
+        clock: Arc::new(SystemClock),
+    };
+    assert!(start(dup_opts, CancellationToken::new()).is_err());
+
+    // Original daemon control socket and state are untouched and healthy.
+    let status = ipc_request(
+        daemon.control_socket(),
+        &SpaceIpcRequest::Status {
+            ipc_version: IPC_VERSION_V1,
+        },
+    )
+    .await
+    .unwrap();
+    assert!(matches!(status, SpaceIpcResponse::Status { mounted: true, .. }));
+
+    // Clean unmount deletes PeerPresence from S3 and unregisters `spaces/alpha` from kleyad.
+    let cap = CapabilityName::new("spaces").unwrap();
+    assert_eq!(
+        ipc_request(
+            daemon.control_socket(),
+            &SpaceIpcRequest::Unmount {
+                ipc_version: IPC_VERSION_V1,
+                force: false,
+                offline: false,
+            },
+        )
+        .await
+        .unwrap(),
+        SpaceIpcResponse::Ok
+    );
+    daemon.wait().await.unwrap();
+    assert_eq!(store.list("peers/").await.unwrap().len(), 0);
+    wait_until(Duration::from_secs(5), || {
+        let router = Arc::clone(&kleyad.router);
+        let cap = cap.clone();
+        async move { router.find_capability(&cap, "alpha").is_none() }
+    })
+    .await;
+
+    // Adversarial worker GC check: Reader grant cannot acquire git_lock or sweep S3 objects.
+    let now = SystemClock.now_unix();
+    let dead_snap = Blake3Digest::hash(b"orphan-snap");
+    store
+        .put(
+            &s3_keys::snapshot(&dead_snap),
+            b"orphan-snap".to_vec(),
+            PutCondition::IfNoneMatchStar,
+        )
+        .await
+        .unwrap();
+    let ml_seed = [0x92u8; 32];
+    let ed_seed = [0x93u8; 32];
+    let reader_kp = HybridSigningKeyPair::from_seeds(ml_seed, ed_seed).unwrap();
+    let ep = IrohEndpointId::from_bytes([0xBB; 32]);
+    let reader_grant = sign_space_grant(
+        &auth.root,
+        ep,
+        reader_kp.public_key().clone(),
+        GrantRole::Reader,
+        vec![],
+        now.saturating_sub(10),
+        now + 600,
+    )
+    .unwrap();
+    let reader_gc = execute_worker(
+        WorkerRequest::Gc {
+            config: Box::new(auth.config.clone()),
+            subkeys: Box::new(AttachSubkeys {
+                domain_keys: auth.keys.clone(),
+                root_public_key: auth.root.public_key().clone(),
+                s3_credentials: None,
+            }),
+            dry_run: false,
+            lock: Some(Box::new(WorkerLockAuthority {
+                member: ep,
+                workspace: WorkspaceName::new("main").unwrap(),
+                mldsa65_seed_b64: B64.encode(ml_seed),
+                ed25519_seed_b64: B64.encode(ed_seed),
+                grant: reader_grant,
+            })),
+        },
+        Some(Arc::clone(&store) as Arc<dyn ObjectStore>),
+        &SystemClock,
+    )
+    .await;
+    assert!(reader_gc.is_err(), "Reader grant must not execute live GC");
+    assert!(
+        store
+            .get(&s3_keys::snapshot(&dead_snap))
+            .await
+            .unwrap()
+            .is_some(),
+        "Unauthorized GC must not delete S3 snapshots"
+    );
+
+    kleyad.stop().await;
+}

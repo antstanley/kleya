@@ -313,6 +313,102 @@ impl SpaceVfs {
         Ok(ino)
     }
 
+    /// Ensure a Space-relative directory path exists and update its mode bits.
+    pub fn seed_remote_dir(&self, rel_path: &str, mode: u32) -> Result<u64> {
+        let segs: Vec<&str> = rel_path.split('/').filter(|s| !s.is_empty()).collect();
+        let dir_ino = self.ensure_dir_path(&segs)?;
+        let _guard = self
+            .meta_lock
+            .lock()
+            .map_err(|_| SpaceError::Io(std::io::Error::other("meta_lock poisoned")))?;
+        if let Some(mut dir) = self.store.get_inode(dir_ino)? {
+            dir.mode = mode & 0o7777;
+            self.store.put_inode(&dir)?;
+        }
+        Ok(dir_ino)
+    }
+
+    /// Seed a symlink at a Space-relative path.
+    pub fn seed_remote_symlink(&self, rel_path: &str, mode: u32, target: &str) -> Result<u64> {
+        let segs: Vec<&str> = rel_path.split('/').filter(|s| !s.is_empty()).collect();
+        if segs.is_empty() || target.is_empty() {
+            return Err(SpaceError::Validation {
+                reason: "seed_remote_symlink requires non-empty path and target".into(),
+            });
+        }
+        let parent_ino = self.ensure_dir_path(&segs[..segs.len() - 1])?;
+        let name = segs[segs.len() - 1];
+        let _guard = self
+            .meta_lock
+            .lock()
+            .map_err(|_| SpaceError::Io(std::io::Error::other("meta_lock poisoned")))?;
+        let now_ns = self.store.next_monotonic_ns();
+        let ino = self.store.alloc_ino()?;
+        let inode = StoredInode {
+            ino,
+            ftype: FType3::Lnk,
+            mode: mode & 0o7777,
+            nlink: 1,
+            uid: self.store.owner_uid(),
+            gid: self.store.owner_gid(),
+            size: target.len() as u64,
+            atime_ns: now_ns,
+            mtime_ns: now_ns,
+            ctime_ns: now_ns,
+            createverf: None,
+            symlink_target: Some(target.to_owned()),
+            remote_payload: None,
+            remote_manifest: None,
+            has_upper_extents: false,
+            artifact_published: false,
+        };
+        self.store.put_inode(&inode)?;
+        let mut entries = self.store.get_dirents(parent_ino)?;
+        entries.insert(name.to_owned(), ino);
+        self.store.put_dirents(parent_ino, &entries)?;
+        if let Ok(mut pm) = self.parent_map.write() {
+            pm.insert(ino, (parent_ino, name.to_owned()));
+        }
+        Ok(ino)
+    }
+
+    /// Resolve a Space-relative path to its inode number if present.
+    pub fn lookup_rel_path(&self, rel_path: &str) -> Result<Option<u64>> {
+        let segs: Vec<&str> = rel_path.split('/').filter(|s| !s.is_empty()).collect();
+        let mut cur = ROOT_INO;
+        for seg in segs {
+            let entries = self.store.get_dirents(cur)?;
+            let Some(&next) = entries.get(seg) else {
+                return Ok(None);
+            };
+            cur = next;
+        }
+        Ok(Some(cur))
+    }
+
+    /// Clear all directory entries inside an existing Space-relative directory path
+    /// (used when replacing a fenced workspace tree with the winning remote epoch snapshot).
+    pub fn clear_dir_contents(&self, rel_path: &str) -> Result<()> {
+        let Some(dir_ino) = self.lookup_rel_path(rel_path)? else {
+            return Ok(());
+        };
+        {
+            let _guard = self
+                .meta_lock
+                .lock()
+                .map_err(|_| SpaceError::Io(std::io::Error::other("meta_lock poisoned")))?;
+            self.store.put_dirents(dir_ino, &BTreeMap::new())?;
+            if let Some(mut dir) = self.store.get_inode(dir_ino)? {
+                let now = self.store.next_monotonic_ns();
+                dir.nlink = 2;
+                dir.mtime_ns = now;
+                dir.ctime_ns = now;
+                self.store.put_inode(&dir)?;
+            }
+        }
+        self.rebuild_parent_map()
+    }
+
     fn ensure_skeleton(&self) -> Result<()> {
         if self.store.get_inode(ROOT_INO)?.is_none() {
             let now = self.store.next_monotonic_ns();

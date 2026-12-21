@@ -19,7 +19,8 @@
 //! trailing authenticated empty frame, so truncated streams fail closed.
 
 use crate::limits::{
-    HANDSHAKE_FRAME_BYTES_MAX, SNAPSHOT_STREAM_FRAME_BYTES, WIRE_FRAME_BYTES_MAX, WIRE_REVISION,
+    HANDSHAKE_FRAME_BYTES_MAX, SNAPSHOT_STREAM_FRAME_BYTES, STREAM_REPLAY_WINDOW_MAX,
+    WIRE_FRAME_BYTES_MAX, WIRE_REVISION,
 };
 use base64::{engine::general_purpose::STANDARD as B64, Engine as _};
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
@@ -43,6 +44,8 @@ use std::{collections::BTreeSet, sync::Arc};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use zeroize::Zeroizing;
 
+/// Stream role tag reserved for the bidirectional control stream (`stream_id = 0`).
+pub const ROLE_CONTROL: u8 = 0x00;
 /// Stream role tag: requester asks for up to 1,024 chunks by `BLAKE3` digest.
 pub const ROLE_FETCH_CHUNKS: u8 = 0x01;
 /// Response frame tag: one length-framed zstd-compressed chunk (or a miss marker).
@@ -50,7 +53,8 @@ pub const ROLE_CHUNK_DATA: u8 = 0x02;
 /// Stream role tag: requester asks for one sealed `.snap` object by digest.
 pub const ROLE_FETCH_SNAPSHOT: u8 = 0x03;
 
-const WIRE_AAD: &[u8] = b"kleya/space/1";
+const WIRE_AAD_PREFIX: &[u8; 14] = b"kleya/space/1\0";
+const STREAM_AAD_BYTES: usize = 14 + 1 + 8;
 const TRANSCRIPT_DOMAIN: &[u8] = b"kleya/space/1";
 const CONFIRM_TAG_DIALER: &str = "space-wire-confirm-a";
 const CONFIRM_TAG_LISTENER: &str = "space-wire-confirm-b";
@@ -121,14 +125,40 @@ pub struct SessionCrypto {
 }
 
 impl SessionCrypto {
-    /// Wrap `writer` with this side's sealing key for `stream_id`.
-    pub fn sealer<W: AsyncWrite + Unpin>(&self, writer: W, stream_id: u64) -> SealedWriter<W> {
-        SealedWriter::new(writer, derive_stream_key(&self.send_root, stream_id))
+    /// Wrap `writer` with this side's sealing key and authenticated `(role, stream_id)` AAD.
+    pub fn sealer<W: AsyncWrite + Unpin>(
+        &self,
+        writer: W,
+        role: u8,
+        stream_id: u64,
+    ) -> SealedWriter<W> {
+        SealedWriter::new(
+            writer,
+            derive_stream_key(&self.send_root, stream_id),
+            role,
+            stream_id,
+        )
     }
 
-    /// Wrap `reader` with the peer's sealing key for `stream_id`.
-    pub fn opener<R: AsyncRead + Unpin>(&self, reader: R, stream_id: u64) -> SealedReader<R> {
-        SealedReader::new(reader, derive_stream_key(&self.recv_root, stream_id))
+    /// Wrap `reader` with the peer's sealing key and authenticated `(role, stream_id)` AAD.
+    pub fn opener<R: AsyncRead + Unpin>(
+        &self,
+        reader: R,
+        role: u8,
+        stream_id: u64,
+    ) -> SealedReader<R> {
+        SealedReader::new(
+            reader,
+            derive_stream_key(&self.recv_root, stream_id),
+            role,
+            stream_id,
+        )
+    }
+
+    /// Check whether both the local and peer `SpaceGrant`s remain unexpired at `now_unix`.
+    #[must_use]
+    pub const fn is_valid_at(&self, local_grant_expires_at: u64, now_unix: u64) -> bool {
+        now_unix < local_grant_expires_at && now_unix < self.peer_grant.expires_at
     }
 
     /// Authenticated peer endpoint (`peer_grant.member`).
@@ -136,6 +166,14 @@ impl SessionCrypto {
     pub const fn peer(&self) -> &IrohEndpointId {
         &self.peer_grant.member
     }
+}
+
+fn stream_aad(role: u8, stream_id: u64) -> [u8; STREAM_AAD_BYTES] {
+    let mut aad = [0u8; STREAM_AAD_BYTES];
+    aad[..14].copy_from_slice(WIRE_AAD_PREFIX);
+    aad[14] = role;
+    aad[15..23].copy_from_slice(&stream_id.to_le_bytes());
+    aad
 }
 
 fn wire_err(reason: impl Into<String>) -> SpaceError {
@@ -213,15 +251,17 @@ async fn read_cbor<R: AsyncRead + Unpin, T: DeserializeOwned>(reader: &mut R) ->
 pub struct SealedWriter<W> {
     inner: W,
     key: Zeroizing<[u8; AEAD_KEY_BYTES]>,
+    aad: [u8; STREAM_AAD_BYTES],
     counter: u64,
     finished: bool,
 }
 
 impl<W: AsyncWrite + Unpin> SealedWriter<W> {
-    fn new(inner: W, key: Zeroizing<[u8; AEAD_KEY_BYTES]>) -> Self {
+    fn new(inner: W, key: Zeroizing<[u8; AEAD_KEY_BYTES]>, role: u8, stream_id: u64) -> Self {
         Self {
             inner,
             key,
+            aad: stream_aad(role, stream_id),
             counter: 0,
             finished: false,
         }
@@ -236,7 +276,7 @@ impl<W: AsyncWrite + Unpin> SealedWriter<W> {
             .counter
             .checked_add(1)
             .ok_or_else(|| wire_err("frame counter exhausted"))?;
-        let sealed = seal_aead(&self.key, &nonce, WIRE_AAD, plaintext)?;
+        let sealed = seal_aead(&self.key, &nonce, &self.aad, plaintext)?;
         write_frame(&mut self.inner, &sealed).await
     }
 
@@ -263,15 +303,17 @@ impl<W: AsyncWrite + Unpin> SealedWriter<W> {
 pub struct SealedReader<R> {
     inner: R,
     key: Zeroizing<[u8; AEAD_KEY_BYTES]>,
+    aad: [u8; STREAM_AAD_BYTES],
     counter: u64,
     done: bool,
 }
 
 impl<R: AsyncRead + Unpin> SealedReader<R> {
-    fn new(inner: R, key: Zeroizing<[u8; AEAD_KEY_BYTES]>) -> Self {
+    fn new(inner: R, key: Zeroizing<[u8; AEAD_KEY_BYTES]>, role: u8, stream_id: u64) -> Self {
         Self {
             inner,
             key,
+            aad: stream_aad(role, stream_id),
             counter: 0,
             done: false,
         }
@@ -294,7 +336,7 @@ impl<R: AsyncRead + Unpin> SealedReader<R> {
             .counter
             .checked_add(1)
             .ok_or_else(|| wire_err("frame counter exhausted"))?;
-        let plaintext = open_aead(&self.key, &nonce, WIRE_AAD, &sealed)?;
+        let plaintext = open_aead(&self.key, &nonce, &self.aad, &sealed)?;
         if plaintext.is_empty() {
             self.done = true;
             return Ok(None);
@@ -314,20 +356,23 @@ fn transcript(
     space_id: &SpaceId,
     hello: &WireHello,
     reply: &WireHelloReply,
+    mlkem768_encaps_key_a: &[u8],
+    mlkem768_ct_b: &[u8],
     channel_binding: &[u8; 32],
 ) -> Result<Blake3Digest> {
     let grant_a = canonical_cbor(&hello.grant)?;
     let grant_b = canonical_cbor(&reply.grant)?;
+    let space_id_hex = space_id.to_hex();
     let mut bytes = Vec::with_capacity(grant_a.len() + grant_b.len() + 4096);
     for field in [
         TRANSCRIPT_DOMAIN,
-        space_id.digest().as_bytes(),
+        space_id_hex.as_bytes(),
         hello.revision.as_bytes(),
         reply.revision.as_bytes(),
         hello.nonce.as_bytes(),
         reply.nonce.as_bytes(),
-        hello.encaps_key_b64.as_bytes(),
-        reply.ciphertext_b64.as_bytes(),
+        mlkem768_encaps_key_a,
+        mlkem768_ct_b,
         &grant_a,
         &grant_b,
         channel_binding,
@@ -335,6 +380,15 @@ fn transcript(
         push_field(&mut bytes, field)?;
     }
     Ok(Blake3Digest::hash(&bytes))
+}
+
+fn check_channel_binding(channel_binding: &[u8; 32]) -> Result<()> {
+    if channel_binding == &[0u8; 32] {
+        return Err(SpaceError::Unauthorized {
+            reason: "kleya/space/1 channel_binding must not be all-zero".into(),
+        });
+    }
+    Ok(())
 }
 
 fn check_revision(revision: &str) -> Result<()> {
@@ -400,6 +454,8 @@ pub async fn dialer_handshake<S: AsyncRead + AsyncWrite + Unpin>(
     channel_binding: &[u8; 32],
     now_unix: u64,
 ) -> Result<SessionCrypto> {
+    check_channel_binding(channel_binding)?;
+    check_peer_grant(auth, &auth.grant, &auth.grant.member, now_unix)?;
     let kem = MlKem768KeyPair::generate()?;
     let hello = WireHello {
         revision: WIRE_REVISION.to_owned(),
@@ -415,7 +471,14 @@ pub async fn dialer_handshake<S: AsyncRead + AsyncWrite + Unpin>(
         .decode(&reply.ciphertext_b64)
         .map_err(|_| wire_err("invalid ML-KEM-768 ciphertext encoding"))?;
     let ss = kem.decapsulate(&ct)?;
-    let th = transcript(&auth.space_id, &hello, &reply, channel_binding)?;
+    let th = transcript(
+        &auth.space_id,
+        &hello,
+        &reply,
+        kem.encapsulation_key_bytes(),
+        &ct,
+        channel_binding,
+    )?;
     let keys = auth.keys.derive_wire_session_keys(&ss, &th);
 
     write_cbor(
@@ -446,6 +509,8 @@ pub async fn listener_handshake<S: AsyncRead + AsyncWrite + Unpin>(
     channel_binding: &[u8; 32],
     now_unix: u64,
 ) -> Result<SessionCrypto> {
+    check_channel_binding(channel_binding)?;
+    check_peer_grant(auth, &auth.grant, &auth.grant.member, now_unix)?;
     let hello: WireHello = read_cbor(stream).await?;
     check_revision(&hello.revision)?;
     check_peer_grant(auth, &hello.grant, expected_peer, now_unix)?;
@@ -460,7 +525,7 @@ pub async fn listener_handshake<S: AsyncRead + AsyncWrite + Unpin>(
         grant: auth.grant.clone(),
     };
     write_cbor(stream, &reply).await?;
-    let th = transcript(&auth.space_id, &hello, &reply, channel_binding)?;
+    let th = transcript(&auth.space_id, &hello, &reply, &ek, &ct, channel_binding)?;
     let keys = auth.keys.derive_wire_session_keys(&ss, &th);
 
     let theirs: WireConfirm = read_cbor(stream).await?;
@@ -532,7 +597,7 @@ pub async fn request_chunks<S: AsyncRead + AsyncWrite + Unpin>(
     let (rd, mut wr) = tokio::io::split(stream);
     wr.write_all(&stream_header(ROLE_FETCH_CHUNKS, stream_id))
         .await?;
-    let mut sealer = crypto.sealer(wr, stream_id);
+    let mut sealer = crypto.sealer(wr, ROLE_FETCH_CHUNKS, stream_id);
     let mut request = Vec::with_capacity(digests.len() * BLAKE3_DIGEST_BYTES);
     for d in digests {
         request.extend_from_slice(d.as_bytes());
@@ -543,7 +608,7 @@ pub async fn request_chunks<S: AsyncRead + AsyncWrite + Unpin>(
     let wanted: BTreeSet<Blake3Digest> = digests.iter().copied().collect();
     let mut seen = BTreeSet::new();
     let mut out = Vec::new();
-    let mut opener = crypto.opener(rd, stream_id);
+    let mut opener = crypto.opener(rd, ROLE_FETCH_CHUNKS, stream_id);
     while let Some(frame) = opener.recv(CHUNK_MAX_BYTES + 1024).await? {
         let (digest, data) = parse_chunk_frame(&frame)?;
         if !wanted.contains(&digest) || !seen.insert(digest) {
@@ -595,11 +660,11 @@ pub async fn request_snapshot<S: AsyncRead + AsyncWrite + Unpin>(
     let (rd, mut wr) = tokio::io::split(stream);
     wr.write_all(&stream_header(ROLE_FETCH_SNAPSHOT, stream_id))
         .await?;
-    let mut sealer = crypto.sealer(wr, stream_id);
+    let mut sealer = crypto.sealer(wr, ROLE_FETCH_SNAPSHOT, stream_id);
     sealer.send(digest.as_bytes()).await?;
     sealer.finish().await?;
 
-    let mut opener = crypto.opener(rd, stream_id);
+    let mut opener = crypto.opener(rd, ROLE_FETCH_SNAPSHOT, stream_id);
     let status = opener
         .recv(1)
         .await?
@@ -643,35 +708,75 @@ pub trait ContentSource: Send + Sync {
     async fn snapshot(&self, digest: &Blake3Digest) -> Option<Vec<u8>>;
 }
 
+/// Bounded sliding window tracking accepted non-zero `stream_id`s per session.
+#[derive(Debug, Default)]
+pub struct StreamReplayWindow {
+    max_seen: u64,
+    seen: BTreeSet<u64>,
+}
+
+impl StreamReplayWindow {
+    /// Create an empty stream replay window.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Record `stream_id`, returning `true` iff non-zero, within the active window, and unseen.
+    pub fn insert(&mut self, stream_id: u64) -> bool {
+        if stream_id == 0 {
+            return false;
+        }
+        let window = u64::try_from(STREAM_REPLAY_WINDOW_MAX).unwrap_or(4_096);
+        if self.max_seen >= window && stream_id <= self.max_seen - window {
+            return false;
+        }
+        if !self.seen.insert(stream_id) {
+            return false;
+        }
+        if stream_id > self.max_seen {
+            self.max_seen = stream_id;
+            let floor = self.max_seen.saturating_sub(window);
+            if floor > 0 {
+                self.seen = self.seen.split_off(&(floor + 1));
+            }
+        }
+        debug_assert!(self.seen.len() <= STREAM_REPLAY_WINDOW_MAX);
+        true
+    }
+}
+
 /// Read a role-tagged stream header, enforcing a unique non-zero `stream_id` per session.
 pub async fn read_stream_header<R: AsyncRead + Unpin>(
     reader: &mut R,
-    seen: &std::sync::Mutex<BTreeSet<u64>>,
+    seen: &std::sync::Mutex<StreamReplayWindow>,
 ) -> Result<(u8, u64)> {
     let mut header = [0u8; STREAM_HEADER_BYTES];
     reader.read_exact(&mut header).await?;
+    let role = header[0];
+    if !matches!(role, ROLE_FETCH_CHUNKS | ROLE_FETCH_SNAPSHOT) {
+        return Err(wire_err("unknown stream role"));
+    }
     let mut id_bytes = [0u8; 8];
     id_bytes.copy_from_slice(&header[1..]);
     let stream_id = u64::from_le_bytes(id_bytes);
-    let fresh = seen
-        .lock()
-        .is_ok_and(|mut s| stream_id != 0 && s.insert(stream_id));
+    let fresh = seen.lock().is_ok_and(|mut s| s.insert(stream_id));
     if !fresh {
-        return Err(wire_err("reused or reserved stream_id"));
+        return Err(wire_err("reused, stale, or reserved stream_id"));
     }
-    Ok((header[0], stream_id))
+    Ok((role, stream_id))
 }
 
 /// Serve one peer-opened fetch stream (`FETCH_CHUNKS` or `FETCH_SNAPSHOT`).
 pub async fn serve_fetch_stream<S: AsyncRead + AsyncWrite + Unpin>(
     stream: S,
     crypto: &SessionCrypto,
-    seen: &std::sync::Mutex<BTreeSet<u64>>,
+    seen: &std::sync::Mutex<StreamReplayWindow>,
     content: &dyn ContentSource,
 ) -> Result<()> {
     let (mut rd, wr) = tokio::io::split(stream);
     let (role, stream_id) = read_stream_header(&mut rd, seen).await?;
-    let mut opener = crypto.opener(rd, stream_id);
+    let mut opener = crypto.opener(rd, role, stream_id);
     let request = opener
         .recv(FETCH_CHUNKS_MAX_BATCH * BLAKE3_DIGEST_BYTES)
         .await?
@@ -679,7 +784,7 @@ pub async fn serve_fetch_stream<S: AsyncRead + AsyncWrite + Unpin>(
     if opener.recv(1).await?.is_some() {
         return Err(wire_err("fetch stream carried more than one request frame"));
     }
-    let mut sealer = crypto.sealer(wr, stream_id);
+    let mut sealer = crypto.sealer(wr, role, stream_id);
     match role {
         ROLE_FETCH_CHUNKS => serve_chunks(&request, &mut sealer, content).await?,
         ROLE_FETCH_SNAPSHOT => serve_snapshot(&request, &mut sealer, content).await?,
@@ -693,9 +798,12 @@ async fn serve_chunks<W: AsyncWrite + Unpin>(
     sealer: &mut SealedWriter<W>,
     content: &dyn ContentSource,
 ) -> Result<()> {
-    if request.is_empty() || !request.len().is_multiple_of(BLAKE3_DIGEST_BYTES) {
+    if request.is_empty()
+        || !request.len().is_multiple_of(BLAKE3_DIGEST_BYTES)
+        || request.len() / BLAKE3_DIGEST_BYTES > FETCH_CHUNKS_MAX_BATCH
+    {
         return Err(wire_err(
-            "FETCH_CHUNKS request must be a non-empty digest list",
+            "FETCH_CHUNKS request must be 1..=1024 BLAKE3 digests",
         ));
     }
     let mut unique = BTreeSet::new();
@@ -831,7 +939,7 @@ mod tests {
         map.insert(Blake3Digest::hash(&chunk), chunk.clone());
         map.insert(Blake3Digest::hash(&snap), snap.clone());
         let content = MapContent(map);
-        let seen = std::sync::Mutex::new(BTreeSet::new());
+        let seen = std::sync::Mutex::new(StreamReplayWindow::new());
         let missing = Blake3Digest::hash(b"absent");
 
         let wanted = [Blake3Digest::hash(&chunk), missing];
@@ -900,6 +1008,10 @@ mod tests {
         let (_, rb) = handshake_pair(&a, &b, [5; 32], [6; 32], 2_000).await;
         assert!(rb.is_err());
 
+        // All-zero channel binding is rejected fail-closed.
+        let (ra, rb) = handshake_pair(&a, &b, [0; 32], [0; 32], 2_000).await;
+        assert!(ra.is_err() && rb.is_err());
+
         // Grant from a foreign root is rejected.
         let foreign_root = HybridSigningKeyPair::generate().unwrap();
         let foreign = peer(&foreign_root, &keys, 0xA1, 9_999);
@@ -911,22 +1023,40 @@ mod tests {
     async fn sealed_stream_detects_truncation_and_tampering() {
         let key = Zeroizing::new([9u8; 32]);
         let (a, b) = tokio::io::duplex(64 * 1024);
-        let mut w = SealedWriter::new(a, Zeroizing::new(*key));
+        let mut w = SealedWriter::new(a, Zeroizing::new(*key), ROLE_CONTROL, 0);
         w.send(b"one").await.unwrap();
         drop(w); // no authenticated EOF
-        let mut r = SealedReader::new(b, Zeroizing::new(*key));
+        let mut r = SealedReader::new(b, Zeroizing::new(*key), ROLE_CONTROL, 0);
         assert_eq!(r.recv(16).await.unwrap(), Some(b"one".to_vec()));
         assert!(r.recv(16).await.is_err());
 
         let (a, mut b) = tokio::io::duplex(64 * 1024);
-        let mut w = SealedWriter::new(a, Zeroizing::new(*key));
+        let mut w = SealedWriter::new(a, Zeroizing::new(*key), ROLE_CONTROL, 0);
         w.send(b"payload").await.unwrap();
         w.finish().await.unwrap();
         let mut raw = Vec::new();
         b.read_to_end(&mut raw).await.unwrap();
+        // Mismatched stream role or stream_id fails AEAD authentication.
+        let mut wrong_role = SealedReader::new(
+            raw.as_slice(),
+            Zeroizing::new(*key),
+            ROLE_FETCH_CHUNKS,
+            0,
+        );
+        assert!(wrong_role.recv(64).await.is_err());
         raw[6] ^= 0x40;
-        let mut r = SealedReader::new(raw.as_slice(), Zeroizing::new(*key));
+        let mut r = SealedReader::new(raw.as_slice(), Zeroizing::new(*key), ROLE_CONTROL, 0);
         assert!(r.recv(64).await.is_err());
+
+        // Sliding stream_id replay window bounds memory while rejecting stale/duplicate IDs.
+        let mut win = StreamReplayWindow::new();
+        assert!(!win.insert(0));
+        for id in 1..=(STREAM_REPLAY_WINDOW_MAX as u64 + 10) {
+            assert!(win.insert(id));
+        }
+        assert!(!win.insert(1));
+        assert!(!win.insert(10));
+        assert!(!win.insert(STREAM_REPLAY_WINDOW_MAX as u64 + 10));
 
         let frame = ControlFrame::RevokeCredentials { generation: 7 };
         assert_eq!(

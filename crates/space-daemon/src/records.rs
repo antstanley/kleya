@@ -12,8 +12,8 @@ use space_core::{
     ports::{ObjectStore, PutCondition},
     Result, SpaceError,
 };
-use std::path::Path;
-use tokio::process::Command;
+use std::{path::Path, process::Stdio};
+use tokio::{io::AsyncReadExt, process::Command};
 
 pub use space_core::leases::{GIT_LOCK_AAD, LEASE_AAD, QUARANTINE_AAD};
 
@@ -25,6 +25,8 @@ pub const SLICE_ROOT_AAD: &[u8] = b"kleya-space-slice-root-v1";
 pub const COMMIT_CERT_AAD: &[u8] = b"kleya-space-commit-cert-v1";
 /// AEAD associated data for `commits/sigs/<payload_mac>.sealed`.
 pub const COMMIT_SIG_AAD: &[u8] = b"kleya-space-commit-sig-v1";
+/// AEAD associated data for `peers/<endpoint_mac>.sealed`.
+pub const PEER_PRESENCE_AAD: &[u8] = b"kleya-space-peer-presence-v1";
 
 /// Seal `value` into a fresh-salt [`SealedEnvelope`] JSON object and store it at `key`.
 pub async fn put_sealed<T: Serialize + Sync>(
@@ -75,7 +77,10 @@ pub fn split_signed_commit(raw: &[u8]) -> Result<(Vec<u8>, String)> {
     let mut found = false;
     for line in headers.split_inclusive(|b| *b == b'\n') {
         let body = line.strip_suffix(b"\n").unwrap_or(line);
-        if let Some(value) = body.strip_prefix(b"gpgsig ") {
+        if let Some(value) = body
+            .strip_prefix(b"gpgsig ")
+            .or_else(|| body.strip_prefix(b"gpgsig-sha256 "))
+        {
             if found {
                 return Err(SpaceError::Validation {
                     reason: "commit carries more than one gpgsig header".into(),
@@ -109,35 +114,54 @@ pub fn split_signed_commit(raw: &[u8]) -> Result<(Vec<u8>, String)> {
     Ok((payload, sig))
 }
 
-/// Read a raw commit object via `git -C <repo> cat-file commit <rev>`.
+/// Read a raw commit object via `git -C <repo> cat-file commit <rev>` with a bounded stream cap.
 pub async fn read_commit_object(repo: &Path, rev: &str) -> Result<Vec<u8>> {
     validate_rev(rev)?;
     let mut cmd = Command::new("git");
     cmd.arg("-C")
         .arg(repo)
-        .args(["cat-file", "commit", "--end-of-options", rev])
+        .args([
+            "-c",
+            "core.fsmonitor=false",
+            "cat-file",
+            "commit",
+            "--end-of-options",
+            rev,
+        ])
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
         .kill_on_drop(true);
-    let output = tokio::time::timeout(GIT_TIMEOUT, cmd.output())
-        .await
-        .map_err(|_| {
-            SpaceError::Io(std::io::Error::new(
-                std::io::ErrorKind::TimedOut,
-                "git cat-file timed out",
-            ))
-        })??;
-    if !output.status.success() {
-        return Err(SpaceError::NotFound {
-            key: format!("commit {rev}"),
-        });
-    }
-    if output.stdout.len() > COMMIT_OBJECT_BYTES_MAX {
-        return Err(SpaceError::PayloadTooLarge {
-            kind: "commit object",
-            bytes: output.stdout.len(),
-            max: COMMIT_OBJECT_BYTES_MAX,
-        });
-    }
-    Ok(output.stdout)
+    tokio::time::timeout(GIT_TIMEOUT, async {
+        let mut child = cmd.spawn()?;
+        let mut stdout_buf = Vec::new();
+        if let Some(stdout) = child.stdout.take() {
+            let limit = u64::try_from(COMMIT_OBJECT_BYTES_MAX + 1).unwrap_or(u64::MAX);
+            stdout.take(limit).read_to_end(&mut stdout_buf).await?;
+        }
+        let status = child.wait().await?;
+        if stdout_buf.len() > COMMIT_OBJECT_BYTES_MAX {
+            return Err(SpaceError::PayloadTooLarge {
+                kind: "commit object",
+                bytes: stdout_buf.len(),
+                max: COMMIT_OBJECT_BYTES_MAX,
+            });
+        }
+        if !status.success() {
+            return Err(SpaceError::NotFound {
+                key: format!("commit {rev}"),
+            });
+        }
+        Ok(stdout_buf)
+    })
+    .await
+    .map_err(|_| {
+        SpaceError::Io(std::io::Error::new(
+            std::io::ErrorKind::TimedOut,
+            "git cat-file timed out",
+        ))
+    })?
 }
 
 /// Source of published commit attestations and certificates.

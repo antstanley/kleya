@@ -50,6 +50,21 @@ pub const INBOUND_SESSIONS_MAX: usize = 256;
 /// Maximum retained peer control frames for status and diagnostics.
 pub const CONTROL_LOG_MAX: usize = 1_024;
 
+/// Maximum concurrent local connections serviced on `<run>/caps/spaces/<space>.sock`.
+pub const IPC_CONNECTIONS_MAX: usize = 64;
+
+/// Sliding replay-detection window size for inbound `kleya/space/1` `stream_id`s.
+pub const STREAM_REPLAY_WINDOW_MAX: usize = 4_096;
+
+/// Maximum unsolicited `BusResponse` frames discarded while awaiting an `OpenStream` reply.
+pub const UNSOLICITED_BUS_FRAMES_MAX: usize = 64;
+
+/// Maximum directory nesting depth traversed during workspace snapshot build/hydration.
+pub const SNAPSHOT_TREE_DEPTH_MAX: usize = 64;
+
+/// Poll cadence for proactive `SpaceGrant` expiry enforcement and key zeroization.
+pub const GRANT_EXPIRY_POLL_INTERVAL: Duration = Duration::from_secs(1);
+
 /// Default commit-signing certificate lifetime when the grant allows longer (24 h).
 pub const COMMIT_CERT_TTL_SECONDS: u64 = 24 * 60 * 60;
 

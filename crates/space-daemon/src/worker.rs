@@ -21,8 +21,8 @@ use space_core::{
     merkle::decode_snapshot,
     model::{
         worker::{WorkerLockAuthority, WorkerRequest, WorkerResponse, WORKER_REQUEST_BYTES_MAX},
-        Blake3Digest, InodePayload, QuarantineRecord, SliceRoot, SpaceConfig, SpaceManifest,
-        WorkspaceLease,
+        Blake3Digest, GrantRole, InodePayload, QuarantineRecord, SliceRoot, SpaceConfig,
+        SpaceManifest, WorkspaceLease,
     },
     packlet::{decode_header, parse_prefix},
     ports::{Clock, ObjectStore, PutCondition, SystemClock},
@@ -35,7 +35,7 @@ use zeroize::Zeroizing;
 /// Execute one [`WorkerRequest`] from stdin, writing a single [`WorkerResponse`] JSON line
 /// to stdout and returning an error if execution failed.
 pub async fn run_stdio_worker() -> Result<()> {
-    let mut buf = Vec::new();
+    let mut buf = Zeroizing::new(Vec::new());
     let max_plus_one = u64::try_from(WORKER_REQUEST_BYTES_MAX + 1).unwrap_or(u64::MAX);
     tokio::io::stdin()
         .take(max_plus_one)
@@ -212,15 +212,81 @@ async fn run_gc(
     let store = build_object_store(config, subkeys, store_override).await?;
     let keys = &subkeys.domain_keys;
 
-    let referenced_snapshots = collect_referenced_snapshots(
-        store.as_ref(),
-        keys,
+    if dry_run {
+        let (unreferenced_snapshots, unreferenced_packlets) =
+            find_unreferenced_objects(store.as_ref(), keys, config, &subkeys.root_public_key)
+                .await?;
+        return Ok(WorkerResponse::GcReport {
+            dry_run: true,
+            unreferenced_snapshots,
+            unreferenced_packlets,
+            deleted: 0,
+        });
+    }
+
+    let authority = lock.ok_or_else(|| SpaceError::Validation {
+        reason: "gc without --dry-run requires WorkerLockAuthority".into(),
+    })?;
+    if authority.grant.role != GrantRole::Writer || !authority.grant.workspaces.is_empty() {
+        return Err(SpaceError::Unauthorized {
+            reason: "gc requires an unscoped writer SpaceGrant".into(),
+        });
+    }
+    let signer = lock_signer(authority)?;
+    if *signer.public_key() != authority.grant.member_public_key {
+        return Err(SpaceError::Unauthorized {
+            reason: "worker lock signer public key does not match grant.member_public_key".into(),
+        });
+    }
+    let lock_mgr = GitRefLockManager::new(
         config.space_id,
         &subkeys.root_public_key,
-    )
-    .await?;
-    let reachable_chunks =
-        collect_reachable_chunks(store.as_ref(), keys, &referenced_snapshots).await?;
+        keys,
+        store.as_ref(),
+    );
+    // Acquire `refs/git_lock.sealed` BEFORE scanning references and listing candidates
+    // so concurrent Git/GC writers cannot race between mark and sweep.
+    let _ = lock_mgr
+        .acquire(
+            &signer,
+            Some(authority.grant.clone()),
+            authority.member,
+            authority.workspace.clone(),
+            clock.now_unix(),
+        )
+        .await?;
+
+    let gc_outcome = async {
+        let (unreferenced_snapshots, unreferenced_packlets) =
+            find_unreferenced_objects(store.as_ref(), keys, config, &subkeys.root_public_key)
+                .await?;
+        let deleted = sweep_unreferenced(
+            store.as_ref(),
+            &unreferenced_snapshots,
+            &unreferenced_packlets,
+        )
+        .await?;
+        Ok::<_, SpaceError>(WorkerResponse::GcReport {
+            dry_run: false,
+            unreferenced_snapshots,
+            unreferenced_packlets,
+            deleted,
+        })
+    }
+    .await;
+    let _ = lock_mgr.release().await;
+    gc_outcome
+}
+
+async fn find_unreferenced_objects(
+    store: &dyn ObjectStore,
+    keys: &SpaceDomainKeys,
+    config: &SpaceConfig,
+    root_public_key: &space_core::model::HybridSigningPublicKey,
+) -> Result<(Vec<Blake3Digest>, Vec<Blake3Digest>)> {
+    let referenced_snapshots =
+        collect_referenced_snapshots(store, keys, config.space_id, root_public_key).await?;
+    let reachable_chunks = collect_reachable_chunks(store, keys, &referenced_snapshots).await?;
 
     let mut unreferenced_snapshots = Vec::new();
     for obj in store.list("snapshots/").await? {
@@ -236,55 +302,12 @@ async fn run_gc(
         let Some(digest) = parse_digest_key(&obj.key, "packlets/", ".spack") else {
             continue;
         };
-        let chunks = read_packlet_chunk_digests(store.as_ref(), keys, &obj.key, &digest).await?;
+        let chunks = read_packlet_chunk_digests(store, keys, &obj.key, &digest).await?;
         if !chunks.iter().any(|c| reachable_chunks.contains(c)) {
             unreferenced_packlets.push(digest);
         }
     }
-
-    if dry_run {
-        return Ok(WorkerResponse::GcReport {
-            dry_run: true,
-            unreferenced_snapshots,
-            unreferenced_packlets,
-            deleted: 0,
-        });
-    }
-
-    let authority = lock.ok_or_else(|| SpaceError::Validation {
-        reason: "gc without --dry-run requires WorkerLockAuthority".into(),
-    })?;
-    let signer = lock_signer(authority)?;
-    let lock_mgr = GitRefLockManager::new(
-        config.space_id,
-        &subkeys.root_public_key,
-        keys,
-        store.as_ref(),
-    );
-    let _ = lock_mgr
-        .acquire(
-            &signer,
-            Some(authority.grant.clone()),
-            authority.member,
-            authority.workspace.clone(),
-            clock.now_unix(),
-        )
-        .await?;
-
-    let sweep_res = sweep_unreferenced(
-        store.as_ref(),
-        &unreferenced_snapshots,
-        &unreferenced_packlets,
-    )
-    .await;
-    let _ = lock_mgr.release().await;
-    let deleted = sweep_res?;
-    Ok(WorkerResponse::GcReport {
-        dry_run: false,
-        unreferenced_snapshots,
-        unreferenced_packlets,
-        deleted,
-    })
+    Ok((unreferenced_snapshots, unreferenced_packlets))
 }
 
 async fn collect_referenced_snapshots(
@@ -332,8 +355,9 @@ async fn collect_reachable_chunks(
     referenced_snapshots: &BTreeSet<Blake3Digest>,
 ) -> Result<BTreeSet<Blake3Digest>> {
     let mut chunks = BTreeSet::new();
-    for digest in referenced_snapshots {
-        let key = s3_keys::snapshot(digest);
+    let mut keys_to_scan: Vec<String> = referenced_snapshots.iter().map(s3_keys::snapshot).collect();
+    keys_to_scan.push(s3_keys::git_refs_snap().to_owned());
+    for key in keys_to_scan {
         let Some(obj) = store.get(&key).await? else {
             continue;
         };

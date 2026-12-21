@@ -34,5 +34,6 @@ pub mod mesh;
 pub mod records;
 pub mod run;
 pub mod service;
+pub mod snapshot_sync;
 pub mod wire;
 pub mod worker;

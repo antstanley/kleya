@@ -198,6 +198,7 @@ impl<'a> WorkspaceLeaseManager<'a> {
             now_unix,
             grant,
         )?;
+        verify_workspace_lease(&lease, &self.space_id, self.root_public_key, now_unix)?;
         let key = s3_keys::workspace_lease(self.keys, &workspace);
         let env = seal_envelope(self.keys, LEASE_AAD, &lease)?;
         let etag = self
@@ -262,6 +263,7 @@ impl<'a> WorkspaceLeaseManager<'a> {
             now_unix,
             grant,
         )?;
+        verify_workspace_lease(&next, &self.space_id, self.root_public_key, now_unix)?;
         let key = s3_keys::workspace_lease(self.keys, workspace);
         let env = seal_envelope(self.keys, LEASE_AAD, &next)?;
         let new_etag = self
@@ -317,6 +319,7 @@ impl<'a> WorkspaceLeaseManager<'a> {
             now_unix,
             grant,
         )?;
+        verify_workspace_lease(&released, &self.space_id, self.root_public_key, now_unix)?;
         let key = s3_keys::workspace_lease(self.keys, workspace);
         let env = seal_envelope(self.keys, LEASE_AAD, &released)?;
         let new_etag = self
@@ -394,6 +397,7 @@ impl<'a> WorkspaceLeaseManager<'a> {
             now_unix,
             grant.clone(),
         )?;
+        verify_workspace_lease(&updated, &self.space_id, self.root_public_key, now_unix)?;
         let key = s3_keys::workspace_lease(self.keys, workspace);
         let env = seal_envelope(self.keys, LEASE_AAD, &updated)?;
         match self
@@ -501,6 +505,7 @@ impl<'a> GitRefLockManager<'a> {
             expires_at,
             grant,
         )?;
+        verify_git_ref_lock(&lock, &self.space_id, self.root_public_key, now_unix)?;
         let env = seal_envelope(self.keys, GIT_LOCK_AAD, &lock)?;
         let body = encode_sealed_json(&env)?;
         let key = s3_keys::git_lock();
