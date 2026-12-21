@@ -1,0 +1,646 @@
+//! `kleya/node/1` wire protocol types, stream roles, and `NodeDaemonConfig`.
+
+use crate::{blake3_hex, config_invalid, is_lower_hex_64, RemoteArgv, FILE_MAX, FRAME_MAX};
+use kleya_core::Result;
+use serde::{Deserialize, Serialize};
+
+/// ALPN registered by `kleya-noded` with local `kleyad`.
+pub const NODE_ALPN: &str = "kleya/node/1";
+
+/// Unidirectional stream role: Controller -> Node foreground stdin / PTY keystrokes.
+pub const STREAM_ROLE_INPUT: u8 = 1;
+/// Unidirectional stream role: Node -> Controller foreground stdout / merged PTY output.
+pub const STREAM_ROLE_OUTPUT: u8 = 2;
+/// Unidirectional stream role: Node -> Controller foreground stderr (pipe mode).
+pub const STREAM_ROLE_STDERR: u8 = 3;
+/// Unidirectional stream role: Controller -> Node `RemoteMachine` JSON (`<= 1 MiB`).
+pub const STREAM_ROLE_MACHINE: u8 = 4;
+/// Unidirectional stream role: Controller -> Node `RemoteJob` JSON (`<= 64 KiB`).
+pub const STREAM_ROLE_JOB: u8 = 5;
+/// Unidirectional stream role: Controller -> Node optional Bash script (`<= 1 MiB`).
+pub const STREAM_ROLE_SCRIPT: u8 = 6;
+/// Unidirectional stream role: Node -> Controller regular file bytes (`copy` download).
+pub const STREAM_ROLE_FETCH: u8 = 7;
+/// Unidirectional stream role: Controller -> Node regular file bytes (`copy` upload).
+pub const STREAM_ROLE_STORE: u8 = 8;
+
+/// Role tag byte identifying dedicated unidirectional payload streams on `kleya/node/1`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[repr(u8)]
+pub enum StreamRole {
+    /// Foreground program stdin or PTY keystrokes.
+    Input = STREAM_ROLE_INPUT,
+    /// Foreground program stdout or merged PTY output.
+    Output = STREAM_ROLE_OUTPUT,
+    /// Foreground program stderr in pipe mode.
+    Stderr = STREAM_ROLE_STDERR,
+    /// `RemoteMachine` JSON document (`<= 1 MiB`).
+    Machine = STREAM_ROLE_MACHINE,
+    /// `RemoteJob` JSON document (`<= 64 KiB`).
+    Job = STREAM_ROLE_JOB,
+    /// Optional `RemoteJob` Bash script (`<= 1 MiB`).
+    Script = STREAM_ROLE_SCRIPT,
+    /// Regular file bytes from Node to Controller.
+    Fetch = STREAM_ROLE_FETCH,
+    /// Regular file bytes from Controller to Node.
+    Store = STREAM_ROLE_STORE,
+}
+
+impl StreamRole {
+    /// Wire byte representation.
+    #[must_use]
+    pub const fn as_u8(self) -> u8 {
+        self as u8
+    }
+
+    /// Decode a wire role byte.
+    #[must_use]
+    pub const fn from_u8(byte: u8) -> Option<Self> {
+        match byte {
+            STREAM_ROLE_INPUT => Some(Self::Input),
+            STREAM_ROLE_OUTPUT => Some(Self::Output),
+            STREAM_ROLE_STDERR => Some(Self::Stderr),
+            STREAM_ROLE_MACHINE => Some(Self::Machine),
+            STREAM_ROLE_JOB => Some(Self::Job),
+            STREAM_ROLE_SCRIPT => Some(Self::Script),
+            STREAM_ROLE_FETCH => Some(Self::Fetch),
+            STREAM_ROLE_STORE => Some(Self::Store),
+            _ => None,
+        }
+    }
+}
+
+/// Pluggable readiness check strategy for `kleya-noded`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "kebab-case", deny_unknown_fields)]
+pub enum NodeReadinessProbe {
+    /// Verify `cloud-init status` succeeded and no OpenSSH units/listeners exist.
+    CloudInit,
+    /// Report ready immediately once `kleya-noded` has initialized.
+    Immediate,
+    /// Execute a literal argv probe with a 5-second timeout; exit code 0 means ready.
+    Command {
+        /// Executable and literal arguments.
+        argv: RemoteArgv,
+    },
+}
+
+/// Configuration loaded by `kleya-noded` at startup.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct NodeDaemonConfig {
+    /// Readiness probe evaluated on `NodeFrame::Check`.
+    pub readiness: NodeReadinessProbe,
+    /// Private state directory for machine revisions and locks.
+    pub state_dir: String,
+    /// Optional explicit path to `kleyad.sock` (resolved automatically if omitted/null).
+    #[serde(default)]
+    pub kleyad_socket: Option<String>,
+}
+
+impl NodeDaemonConfig {
+    /// Validate configuration bounds.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`kleya_core::Error::ConfigInvalid`] if paths are empty or contain NUL bytes.
+    pub fn validate(&self) -> Result<()> {
+        if self.state_dir.is_empty() || self.state_dir.contains('\0') {
+            return Err(config_invalid("state_dir must be a nonempty NUL-free path"));
+        }
+        if let Some(sock) = &self.kleyad_socket {
+            if sock.is_empty() || sock.contains('\0') {
+                return Err(config_invalid(
+                    "kleyad_socket must be a nonempty NUL-free path when set",
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    /// Parse and validate a bounded `NodeDaemonConfig` JSON document (`<= 64 KiB`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`kleya_core::Error::ConfigInvalid`] on size, syntax, or validation failure.
+    pub fn parse(bytes: &[u8]) -> Result<Self> {
+        if bytes.len() > FRAME_MAX {
+            return Err(config_invalid("node daemon config exceeds size limit"));
+        }
+        let cfg: Self = serde_json::from_slice(bytes).map_err(|e| {
+            config_invalid(format!(
+                "invalid node daemon config at line {} column {}",
+                e.line(),
+                e.column()
+            ))
+        })?;
+        cfg.validate()?;
+        Ok(cfg)
+    }
+}
+
+/// Declared length and BLAKE3 digest of a bounded stream payload (`<= 1 MiB`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Payload {
+    /// Exact payload byte length (`0..=1_048_576`).
+    pub size: usize,
+    /// Lowercase 64-character hex BLAKE3 digest.
+    pub blake3: String,
+}
+
+impl Payload {
+    /// Construct a [`Payload`] descriptor from an in-memory buffer.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`kleya_core::Error::ConfigInvalid`] if `data.len() > FILE_MAX`.
+    pub fn from_bytes(data: &[u8]) -> Result<Self> {
+        if data.len() > FILE_MAX {
+            return Err(config_invalid("payload exceeds maximum size"));
+        }
+        let payload = Self {
+            size: data.len(),
+            blake3: blake3_hex(data),
+        };
+        debug_assert!(payload.size <= FILE_MAX);
+        debug_assert!(is_lower_hex_64(&payload.blake3));
+        Ok(payload)
+    }
+
+    /// Validate payload size and digest shape.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`kleya_core::Error::ConfigInvalid`] if `size > FILE_MAX` or `blake3` is malformed.
+    pub fn validate(&self) -> Result<()> {
+        if self.size > FILE_MAX {
+            return Err(config_invalid("payload size exceeds 1 MiB limit"));
+        }
+        if !is_lower_hex_64(&self.blake3) {
+            return Err(config_invalid("payload blake3 digest is invalid"));
+        }
+        Ok(())
+    }
+}
+
+/// Byte count and whole-prefix/whole-file BLAKE3 digest of a file transfer.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Sum {
+    /// Number of uncompressed bytes covered.
+    pub size: u64,
+    /// Lowercase 64-character hex BLAKE3 digest.
+    pub blake3: String,
+}
+
+impl Sum {
+    /// Validate digest syntax.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`kleya_core::Error::ConfigInvalid`] if `blake3` is not 64 lowercase hex chars.
+    pub fn validate(&self) -> Result<()> {
+        if !is_lower_hex_64(&self.blake3) {
+            return Err(config_invalid("file sum blake3 digest is invalid"));
+        }
+        Ok(())
+    }
+}
+
+/// Interactive terminal window dimensions.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TerminalSize {
+    /// Row count (`1..=65535`).
+    pub rows: u16,
+    /// Column count (`1..=65535`).
+    pub cols: u16,
+}
+
+impl TerminalSize {
+    /// Validate non-zero dimensions.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`kleya_core::Error::ConfigInvalid`] if `rows == 0` or `cols == 0`.
+    pub fn validate(self) -> Result<()> {
+        if self.rows == 0 || self.cols == 0 {
+            return Err(config_invalid("terminal dimensions must be at least 1x1"));
+        }
+        Ok(())
+    }
+}
+
+/// Operation payload carried inside [`NodeFrame::Start`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "kebab-case", deny_unknown_fields)]
+pub enum NodeRequest {
+    /// Replace persistent `RemoteMachine` configuration.
+    Configure {
+        /// Metadata for the `MACHINE` stream (`<= 1 MiB`).
+        document: Payload,
+    },
+    /// Execute a `RemoteJob` document and optional script.
+    Apply {
+        /// Metadata for the `JOB` stream (`<= 64 KiB`).
+        document: Payload,
+        /// Optional metadata for the `SCRIPT` stream (`<= 1 MiB`).
+        #[serde(default)]
+        script: Option<Payload>,
+    },
+    /// Run a foreground program in pipe or PTY mode.
+    Run {
+        /// Direct executable and literal arguments.
+        argv: RemoteArgv,
+        /// Optional PTY dimensions (`None` selects pipe mode).
+        #[serde(default)]
+        pty: Option<TerminalSize>,
+        /// Optional `TERM` override for PTY sessions.
+        #[serde(default)]
+        term: Option<String>,
+        /// Compress `INPUT`, `OUTPUT`, and `STDERR` with zstd level 1 (pipe mode).
+        zstd: bool,
+    },
+    /// Open an interactive login shell in PTY mode.
+    Shell {
+        /// Initial PTY dimensions.
+        size: TerminalSize,
+        /// Optional `TERM` override.
+        #[serde(default)]
+        term: Option<String>,
+    },
+    /// Launch a configured remote `TerminalAdapter` with literal child argv.
+    Terminal {
+        /// Literal arguments forwarded to the adapter.
+        argv: RemoteArgv,
+    },
+    /// Download one regular file from the Node (`FETCH` stream).
+    Fetch {
+        /// Target path on the Node.
+        path: String,
+        /// Optional verified local prefix for `--resume`.
+        #[serde(default)]
+        resume: Option<Sum>,
+        /// Compress the `FETCH` stream as one zstd frame.
+        zstd: bool,
+    },
+    /// Upload one regular file to the Node (`STORE` stream).
+    Store {
+        /// Destination path on the Node.
+        path: String,
+        /// Source basename used when `path` is a directory.
+        name: String,
+        /// Unix permission mode bits (`0..=0o777`).
+        mode: u32,
+        /// Overwrite existing destination when true.
+        force: bool,
+        /// Compress the `STORE` stream as one zstd frame.
+        zstd: bool,
+    },
+}
+
+impl NodeRequest {
+    /// Validate request fields against protocol bounds.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`kleya_core::Error::ConfigInvalid`] if any nested payload, size,
+    /// path, or permission mode is out of range.
+    pub fn validate(&self) -> Result<()> {
+        match self {
+            Self::Configure { document } => document.validate(),
+            Self::Apply { document, script } => {
+                document.validate()?;
+                if document.size > FRAME_MAX {
+                    return Err(config_invalid("job document payload exceeds 64 KiB"));
+                }
+                if let Some(script) = script {
+                    script.validate()?;
+                }
+                Ok(())
+            }
+            Self::Run { pty, term, .. } => {
+                if let Some(size) = pty {
+                    size.validate()?;
+                }
+                if term.as_deref().is_some_and(|t| t.contains('\0')) {
+                    return Err(config_invalid("TERM value must not contain NUL"));
+                }
+                Ok(())
+            }
+            Self::Shell { size, term } => {
+                size.validate()?;
+                if term.as_deref().is_some_and(|t| t.contains('\0')) {
+                    return Err(config_invalid("TERM value must not contain NUL"));
+                }
+                Ok(())
+            }
+            Self::Terminal { .. } => Ok(()),
+            Self::Fetch { path, resume, .. } => {
+                if path.is_empty() || path.contains('\0') {
+                    return Err(config_invalid("fetch path must be nonempty and NUL-free"));
+                }
+                if let Some(sum) = resume {
+                    sum.validate()?;
+                }
+                Ok(())
+            }
+            Self::Store {
+                path, name, mode, ..
+            } => {
+                if path.is_empty() || path.contains('\0') {
+                    return Err(config_invalid("store path must be nonempty and NUL-free"));
+                }
+                if name.is_empty() || name.contains('\0') {
+                    return Err(config_invalid("store name must be nonempty and NUL-free"));
+                }
+                if *mode > 0o777 {
+                    return Err(config_invalid("store mode must be in 0..=0o777"));
+                }
+                Ok(())
+            }
+        }
+    }
+}
+
+/// Control frame exchanged over `kleya/node/1` bidirectional control streams.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "kebab-case", deny_unknown_fields)]
+pub enum NodeFrame {
+    /// Controller requests readiness evaluation.
+    Check,
+    /// Node answers readiness probe result.
+    Ready {
+        /// `true` when the Node is ready to serve operations.
+        ready: bool,
+    },
+    /// Controller starts one operation identified by a unique 64-hex op-ID.
+    Start {
+        /// 64-character lowercase hex operation ID.
+        id: String,
+        /// Operation payload.
+        request: NodeRequest,
+    },
+    /// Node announces the 1-based step index of a running `RemoteJob`.
+    Step {
+        /// 1-based step number.
+        step: u16,
+    },
+    /// Node indicates the current job step's output streams have completed.
+    StepDone,
+    /// Operation exited with status code `status`.
+    Finished {
+        /// Exit status code (`0` for success).
+        status: i32,
+    },
+    /// Remote terminal adapter returned a validated session reference.
+    Created {
+        /// Nonempty control-free session reference.
+        reference: String,
+    },
+    /// Operation input was rejected before/during validation.
+    Invalid {
+        /// Sanitized failure reason free of secrets or payload contents.
+        reason: String,
+    },
+    /// Operation failed during execution.
+    Failed {
+        /// Sanitized failure reason free of secrets or payload contents.
+        reason: String,
+    },
+    /// Controller notifies Node of a PTY resize event.
+    Resize {
+        /// Updated terminal dimensions.
+        size: TerminalSize,
+    },
+    /// Controller requests cancellation of the active operation.
+    Cancel,
+    /// Controller confirms it has drained all output for the preceding job step.
+    Drained,
+    /// File transfer header; data stream starts at uncompressed `offset`.
+    File {
+        /// Source file size in uncompressed bytes (0 for upload acknowledgement).
+        size: u64,
+        /// Permission bits masked to `0o777`.
+        mode: u32,
+        /// Starting byte offset in uncompressed stream.
+        offset: u64,
+    },
+    /// Sender announces final uncompressed byte count and BLAKE3 digest.
+    Sent {
+        /// Whole-file byte count and BLAKE3 digest.
+        sum: Sum,
+    },
+}
+
+impl NodeFrame {
+    /// Validate invariants of a [`NodeFrame`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`kleya_core::Error::ConfigInvalid`] if any field violates schema bounds.
+    pub fn validate(&self) -> Result<()> {
+        match self {
+            Self::Check | Self::Ready { .. } | Self::Step { .. } | Self::StepDone
+            | Self::Finished { .. } | Self::Cancel | Self::Drained => Ok(()),
+            Self::Start { id, request } => {
+                if !is_lower_hex_64(id) {
+                    return Err(config_invalid("start id must be 64 lowercase hex chars"));
+                }
+                request.validate()
+            }
+            Self::Created { reference } => {
+                if reference.is_empty() {
+                    return Err(config_invalid("created reference must be nonempty"));
+                }
+                Ok(())
+            }
+            Self::Invalid { reason } | Self::Failed { reason } => {
+                if reason.is_empty() {
+                    return Err(config_invalid("error reason must be nonempty"));
+                }
+                Ok(())
+            }
+            Self::Resize { size } => size.validate(),
+            Self::File { mode, .. } => {
+                if *mode > 0o777 {
+                    return Err(config_invalid("file mode must be in 0..=0o777"));
+                }
+                Ok(())
+            }
+            Self::Sent { sum } => sum.validate(),
+        }
+    }
+
+    /// Encode this frame into a JSON byte vector capped at [`FRAME_MAX`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`kleya_core::Error::ConfigInvalid`] if validation fails or the
+    /// serialized JSON exceeds [`FRAME_MAX`].
+    pub fn to_json_bytes(&self) -> Result<Vec<u8>> {
+        self.validate()?;
+        let bytes = serde_json::to_vec(self).map_err(|_| config_invalid("failed to encode frame"))?;
+        if bytes.len() > FRAME_MAX {
+            return Err(config_invalid("encoded NodeFrame exceeds FRAME_MAX"));
+        }
+        Ok(bytes)
+    }
+
+    /// Decode and validate a JSON [`NodeFrame`] slice capped at [`FRAME_MAX`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`kleya_core::Error::ConfigInvalid`] if `bytes` exceeds [`FRAME_MAX`],
+    /// is invalid JSON, or fails validation.
+    pub fn from_json_bytes(bytes: &[u8]) -> Result<Self> {
+        if bytes.len() > FRAME_MAX {
+            return Err(config_invalid("NodeFrame exceeds FRAME_MAX"));
+        }
+        let frame: Self = serde_json::from_slice(bytes)
+            .map_err(|_| config_invalid("invalid NodeFrame JSON"))?;
+        frame.validate()?;
+        Ok(frame)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn stream_role_roundtrips() {
+        for role in [
+            StreamRole::Input,
+            StreamRole::Output,
+            StreamRole::Stderr,
+            StreamRole::Machine,
+            StreamRole::Job,
+            StreamRole::Script,
+            StreamRole::Fetch,
+            StreamRole::Store,
+        ] {
+            assert_eq!(StreamRole::from_u8(role.as_u8()), Some(role));
+        }
+        assert_eq!(StreamRole::from_u8(0), None);
+        assert_eq!(StreamRole::from_u8(9), None);
+    }
+
+    #[test]
+    fn node_daemon_config_variants() {
+        let cloud: NodeDaemonConfig = NodeDaemonConfig::parse(
+            br#"{"readiness":{"kind":"cloud-init"},"state_dir":"/var/lib/kleya"}"#,
+        )
+        .unwrap();
+        assert_eq!(cloud.readiness, NodeReadinessProbe::CloudInit);
+        assert!(cloud.kleyad_socket.is_none());
+
+        let cmd: NodeDaemonConfig = NodeDaemonConfig::parse(
+            br#"{"readiness":{"kind":"command","argv":["/bin/true"]},"state_dir":"/tmp/s","kleyad_socket":"/run/kleya/kleyad.sock"}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            cmd.readiness,
+            NodeReadinessProbe::Command {
+                argv: RemoteArgv::new(vec!["/bin/true".into()]).unwrap()
+            }
+        );
+        assert_eq!(cmd.kleyad_socket.as_deref(), Some("/run/kleya/kleyad.sock"));
+
+        assert!(NodeDaemonConfig::parse(
+            br#"{"readiness":{"kind":"immediate"},"state_dir":""}"#
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn node_frame_json_matches_schema_tags() {
+        let digest = "a".repeat(64);
+        let frames = vec![
+            NodeFrame::Check,
+            NodeFrame::Ready { ready: true },
+            NodeFrame::Start {
+                id: digest.clone(),
+                request: NodeRequest::Run {
+                    argv: RemoteArgv::new(vec!["echo".into(), "hi".into()]).unwrap(),
+                    pty: Some(TerminalSize { rows: 24, cols: 80 }),
+                    term: Some("xterm-256color".into()),
+                    zstd: false,
+                },
+            },
+            NodeFrame::Start {
+                id: digest.clone(),
+                request: NodeRequest::Configure {
+                    document: Payload::from_bytes(br#"{"version":1}"#).unwrap(),
+                },
+            },
+            NodeFrame::Start {
+                id: digest.clone(),
+                request: NodeRequest::Store {
+                    path: "out.txt".into(),
+                    name: "out.txt".into(),
+                    mode: 0o644,
+                    force: true,
+                    zstd: true,
+                },
+            },
+            NodeFrame::Step { step: 1 },
+            NodeFrame::StepDone,
+            NodeFrame::Finished { status: 0 },
+            NodeFrame::Created {
+                reference: "sess:1".into(),
+            },
+            NodeFrame::Invalid {
+                reason: "bad".into(),
+            },
+            NodeFrame::Failed {
+                reason: "boom".into(),
+            },
+            NodeFrame::Resize {
+                size: TerminalSize {
+                    rows: 40,
+                    cols: 120,
+                },
+            },
+            NodeFrame::Cancel,
+            NodeFrame::Drained,
+            NodeFrame::File {
+                size: 1024,
+                mode: 0o600,
+                offset: 512,
+            },
+            NodeFrame::Sent {
+                sum: Sum {
+                    size: 1024,
+                    blake3: digest,
+                },
+            },
+        ];
+
+        for frame in frames {
+            let encoded = frame.to_json_bytes().unwrap();
+            let decoded = NodeFrame::from_json_bytes(&encoded).unwrap();
+            assert_eq!(decoded, frame);
+        }
+
+        // Verify exact kebab-case discriminator for StepDone.
+        let step_done = String::from_utf8(NodeFrame::StepDone.to_json_bytes().unwrap()).unwrap();
+        assert_eq!(step_done, r#"{"kind":"step-done"}"#);
+    }
+
+    #[test]
+    fn node_frame_rejects_invalid_mode_and_size() {
+        let bad_mode = NodeFrame::File {
+            size: 0,
+            mode: 0o1000,
+            offset: 0,
+        };
+        assert!(bad_mode.validate().is_err());
+
+        let bad_size = NodeFrame::Resize {
+            size: TerminalSize { rows: 0, cols: 80 },
+        };
+        assert!(bad_size.validate().is_err());
+    }
+}

@@ -1,0 +1,127 @@
+//! Optional Floci integration tests exercising `kleya-node-aws` EC2 lifecycle.
+//!
+//! Run with `KLEYA_TEST_FLOCI=1` (and optional `KLEYA_TEST_FLOCI_ENDPOINT=http://localhost:4566`).
+
+#![allow(missing_docs, clippy::unwrap_used, clippy::expect_used)]
+
+use kleya_core::{model::market::MarketKind, remote::Enrollment};
+use kleya_node_aws::{
+    client::load_sdk_config,
+    config::{ArchArtifacts, ArtifactPin, AwsProviderConfig, ReleaseArtifacts},
+    ec2::{AwsEc2Provider, LaunchOutcome},
+};
+use node_core::{NodeLaunchSpec, ProviderNodeState};
+use serde_json::json;
+
+const FLOCI_ENABLE_ENV: &str = "KLEYA_TEST_FLOCI";
+const FLOCI_ENDPOINT_ENV: &str = "KLEYA_TEST_FLOCI_ENDPOINT";
+
+fn floci_endpoint() -> Option<String> {
+    if std::env::var(FLOCI_ENABLE_ENV).is_err() {
+        return None;
+    }
+    Some(
+        std::env::var(FLOCI_ENDPOINT_ENV)
+            .unwrap_or_else(|_| "http://localhost:4566".into()),
+    )
+}
+
+fn pin(name: &str) -> ArtifactPin {
+    ArtifactPin {
+        url: format!("https://releases.kleya.dev/test/{name}"),
+        sha256: "a".repeat(64),
+    }
+}
+
+#[tokio::test]
+#[ignore = "requires KLEYA_TEST_FLOCI=1 and a running floci endpoint"]
+async fn floci_node_launch_describe_find_by_nonce_and_terminate() {
+    let Some(endpoint) = floci_endpoint() else {
+        return;
+    };
+    let sdk = load_sdk_config("eu-west-1", Some(&endpoint), None).await;
+    let ec2 = aws_sdk_ec2::Client::new(&sdk);
+    let ssm = aws_sdk_ssm::Client::new(&sdk);
+
+    let provider = AwsEc2Provider {
+        ec2: ec2.clone(),
+        ssm,
+        region: "eu-west-1".into(),
+        scope: "000000000000/eu-west-1".into(),
+    };
+
+    let cfg = AwsProviderConfig {
+        region: "eu-west-1".into(),
+        endpoint_url: Some(endpoint),
+        ami_id: Some("ami-00000000000000001".into()),
+        instance_type: "t3.micro".into(),
+        market: MarketKind::OnDemand,
+        install_ghostty_terminfo: false,
+        artifacts: ReleaseArtifacts {
+            arm64: Some(ArchArtifacts {
+                kleyad: pin("kleyad"),
+                kleya_noded: pin("kleya-noded"),
+                kleya: pin("kleya"),
+                kleya_enroll_aws: None,
+                kleya_spaced: None,
+            }),
+            x86_64: Some(ArchArtifacts {
+                kleyad: pin("kleyad"),
+                kleya_noded: pin("kleya-noded"),
+                kleya: pin("kleya"),
+                kleya_enroll_aws: None,
+                kleya_spaced: None,
+            }),
+        },
+        ..AwsProviderConfig::default()
+    };
+
+    let nonce = "1".repeat(64);
+    let spec = NodeLaunchSpec {
+        name: "floci-node-test".into(),
+        launch_nonce: nonce.clone(),
+        controller: "2".repeat(64),
+        enrollment: Enrollment::Fingerprint,
+        delivery_key: None,
+        instance_type: None,
+        market: Some(MarketKind::OnDemand),
+        enabled_capabilities: vec!["nodes".into()],
+        dry_run: false,
+        provider_config: json!({}),
+    };
+
+    let LaunchOutcome::Created(node) = provider.launch(&spec, &cfg).await.expect("launch node")
+    else {
+        panic!("expected live node creation");
+    };
+    assert_eq!(node.name.as_deref(), Some("floci-node-test"));
+    assert!(node.managed);
+
+    let described = provider.describe(&node.node_id).await.expect("describe");
+    assert_eq!(described.node_id, node.node_id);
+
+    let listed = provider
+        .list(Some("floci-node-test"))
+        .await
+        .expect("list");
+    assert!(listed.iter().any(|n| n.node_id == node.node_id));
+
+    let recovered = provider
+        .find_by_nonce(&nonce)
+        .await
+        .expect("find_by_nonce");
+    assert!(recovered.iter().any(|n| n.node_id == node.node_id));
+
+    provider
+        .terminate(&node.node_id)
+        .await
+        .expect("terminate");
+    let after = provider.describe(&node.node_id).await;
+    assert!(
+        after.is_err()
+            || matches!(
+                after.unwrap().state,
+                ProviderNodeState::Stopping | ProviderNodeState::Terminated
+            )
+    );
+}
