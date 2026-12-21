@@ -385,7 +385,7 @@ mod tests {
     #[allow(clippy::too_many_lines)]
     async fn capability_control_forwards_opaque_bytes_verbatim_without_parsing() -> Result<()> {
         let tmp = tempfile::tempdir_in("/tmp")?;
-        let cap_sock = tmp.path().join("space-demo.sock");
+        let cap_sock = tmp.path().join("run").join("space-demo.sock");
         let cap_listener = PrivateUnixListener::bind(cap_sock.clone())?;
 
         // Mock capability socket echoing opaque non-JSON binary bytes with a prefix

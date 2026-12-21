@@ -184,7 +184,7 @@ mod tests {
     #[tokio::test]
     async fn claim_token_bridges_bi_stream_and_rejects_replay() -> Result<()> {
         let tmp = tempfile::tempdir_in("/tmp")?;
-        let sock = tmp.path().join("kleyad-streams.sock");
+        let sock = tmp.path().join("run").join("kleyad-streams.sock");
         let listener = Arc::new(PrivateUnixListener::bind(sock.clone())?);
         let bridge = Arc::new(StreamBridge::new());
         let cancel = CancellationToken::new();

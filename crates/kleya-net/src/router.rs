@@ -999,9 +999,9 @@ mod tests {
         let tmp_a = tempfile::tempdir_in("/tmp")?;
         let tmp_b = tempfile::tempdir_in("/tmp")?;
         let (router_a, sock_a, streams_a, addrs_a, cancel_a, h_a) =
-            spawn_test_bus(tmp_a.path()).await?;
+            spawn_test_bus(&tmp_a.path().join("run")).await?;
         let (router_b, sock_b, streams_b, _addrs_b, cancel_b, h_b) =
-            spawn_test_bus(tmp_b.path()).await?;
+            spawn_test_bus(&tmp_b.path().join("run")).await?;
 
         let rk_alpha = Blake3Digest::from_bytes(&blake3::derive_key("test-route", b"alpha"));
         let rk_beta = Blake3Digest::from_bytes(&blake3::derive_key("test-route", b"beta"));
@@ -1093,9 +1093,9 @@ mod tests {
         let tmp_a = tempfile::tempdir_in("/tmp")?;
         let tmp_b = tempfile::tempdir_in("/tmp")?;
         let (router_a, sock_a, _streams_a, addrs_a, cancel_a, h_a) =
-            spawn_test_bus(tmp_a.path()).await?;
+            spawn_test_bus(&tmp_a.path().join("run")).await?;
         let (router_b, sock_b, _streams_b, _addrs_b, cancel_b, h_b) =
-            spawn_test_bus(tmp_b.path()).await?;
+            spawn_test_bus(&tmp_b.path().join("run")).await?;
 
         let hello_cap = BusHello {
             ipc_version: IpcVersion::V1,
