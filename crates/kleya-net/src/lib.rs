@@ -1,0 +1,41 @@
+//! Cloud-SDK-free transport, post-quantum host identity, `kleya/core/1` handshake,
+//! held-dial fairness, per-ALPN QUIC router, `route_key` multiplexing, and
+//! `kleyad-streams.sock` 1:1 claim-token stream bridging.
+//!
+//! `kleya-net` is the sole workspace crate depending on `iroh` and links zero cloud SDKs.
+
+#![allow(
+    clippy::missing_errors_doc,
+    clippy::missing_panics_doc,
+    clippy::module_name_repetitions
+)]
+
+pub mod dials;
+pub mod enroll_helper;
+pub mod handshake;
+pub mod identity;
+pub mod revision;
+pub mod router;
+pub mod storage;
+pub mod streams;
+pub mod transport;
+
+pub use enroll_helper::{ControllerSealer, EnrollOpener, ProcessEnrollOpener, SealContext};
+pub use handshake::{
+    controller_handshake, derive_handshake_keys, node_handshake, transcript, ControllerAdmission,
+    CoreControl, Greeted, HandshakeKeys, TranscriptInput, CORE_MANUAL_XOF_CONTEXT,
+    CORE_REKEY_XOF_CONTEXT, CORE_SECRET_XOF_CONTEXT, HANDSHAKE_WINDOW, TRANSCRIPT_BYTES,
+    TRANSCRIPT_DOMAIN,
+};
+pub use identity::{
+    host_fingerprint, load_host_binding, pqc_digest, pqc_generate, pqc_sign, pqc_verify, random_32,
+    save_host_binding, HostIdentity, FINGERPRINT_CONTEXT, ML_DSA_65_PUB_BYTES, ML_DSA_65_SIG_BYTES,
+    ML_KEM_768_CT_BYTES, ML_KEM_768_EK_BYTES, ML_KEM_768_SS_BYTES,
+};
+pub use router::{BusRouter, BusServer, CoreSessionHandler};
+pub use streams::{BridgedStream, StreamBridge};
+pub use transport::{
+    bind_endpoint, build_endpoint_addr, close_endpoint, dial_alpn, export_channel_binding,
+    heartbeat, CHANNEL_BINDING_LABEL, CLOSE_DRAIN_TIMEOUT, CONNECTION_RECEIVE_WINDOW, SEND_WINDOW,
+    STREAM_RECEIVE_WINDOW,
+};

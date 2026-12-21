@@ -2,6 +2,10 @@
 resolver = "2"
 members = [
     "crates/kleya-core",
+    "crates/kleya-ipc",
+    "crates/kleya-net",
+    "crates/kleya-daemon",
+    "crates/kleya-enroll-aws",
     "crates/kleya-aws",
     "crates/kleya-cli",
     "crates/kleya-bootstrap-assets",

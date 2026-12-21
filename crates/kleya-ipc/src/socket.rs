@@ -1,0 +1,190 @@
+//! Safe-Rust owner-only `0600` Unix domain socket binding, peer-UID verification
+//! (`SO_PEERCRED` on Linux, `LOCAL_PEERCRED` on macOS), and inherited-fd cleanup.
+
+use crate::paths::{ensure_private_dir, socket_path_fits};
+use crate::protocol::StreamClaimToken;
+use kleya_core::{Error, Result};
+use std::{
+    fs, io,
+    os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt},
+    path::{Path, PathBuf},
+};
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
+    net::{UnixListener, UnixStream},
+};
+
+/// Upper fallback bound when `/dev/fd` cannot be read during startup descriptor cleanup.
+const FD_SCAN_MAX: i32 = 4096;
+
+fn io_err(msg: &str) -> Error {
+    Error::Io(io::Error::other(msg))
+}
+
+/// Close every file descriptor above stderr (`fd > 2`) inherited from a parent process.
+/// Call before creating any async runtime or opening daemon sockets.
+pub fn close_inherited_fds() {
+    let listed = fs::read_dir("/dev/fd").ok().map(|dir| {
+        dir.filter_map(|entry| entry.ok()?.file_name().to_str()?.parse().ok())
+            .collect::<Vec<i32>>()
+    });
+    for fd in listed.unwrap_or_else(|| (0..FD_SCAN_MAX).collect()) {
+        if fd > 2 {
+            let _ = nix::unistd::close(fd);
+        }
+    }
+}
+
+/// Verify that the connected Unix socket peer has the same effective UID as this process.
+pub fn verify_peer_uid(stream: &UnixStream) -> Result<u32> {
+    let cred = stream.peer_cred()?;
+    let expected = rustix::process::geteuid().as_raw();
+    let actual = cred.uid();
+    if actual != expected {
+        return Err(io_err("unexpected local socket peer UID"));
+    }
+    debug_assert_eq!(actual, expected);
+    Ok(actual)
+}
+
+/// Owner-only (`0600`) Unix socket listener that enforces same-UID peer credentials
+/// on every accepted connection and removes the socket path on drop.
+pub struct PrivateUnixListener {
+    listener: UnixListener,
+    path: PathBuf,
+}
+
+impl PrivateUnixListener {
+    /// Bind a new `0600` Unix socket at `path`, ensuring the parent directory is `0700`
+    /// and owned by this user, and refusing to remove non-socket or foreign-owned files.
+    pub fn bind(path: PathBuf) -> Result<Self> {
+        if !socket_path_fits(&path) {
+            return Err(io_err("unix socket path exceeds platform SUN_LEN"));
+        }
+        let parent = path
+            .parent()
+            .ok_or_else(|| io_err("unix socket path missing parent directory"))?;
+        ensure_private_dir(parent)?;
+
+        let uid = rustix::process::geteuid().as_raw();
+        match path.symlink_metadata() {
+            Ok(meta)
+                if !meta.is_symlink()
+                    && meta.file_type().is_socket()
+                    && meta.uid() == uid =>
+            {
+                fs::remove_file(&path)?;
+            }
+            Ok(_) => {
+                return Err(io_err(
+                    "refusing to replace non-socket, symlink, or foreign file at socket path",
+                ));
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => (),
+            Err(e) => return Err(e.into()),
+        }
+
+        let listener = UnixListener::bind(&path)?;
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600))?;
+        let bound_meta = path.symlink_metadata()?;
+        assert!(bound_meta.file_type().is_socket());
+        assert_eq!(bound_meta.mode() & 0o077, 0);
+        Ok(Self { listener, path })
+    }
+
+    /// Borrow the bound socket path.
+    #[must_use]
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    /// Accept the next same-UID peer connection, silently dropping peers that disconnect
+    /// before credentials are read or that fail UID verification.
+    pub async fn accept(&self) -> Result<UnixStream> {
+        loop {
+            let (stream, _) = self.listener.accept().await?;
+            if verify_peer_uid(&stream).is_ok() {
+                return Ok(stream);
+            }
+        }
+    }
+}
+
+impl Drop for PrivateUnixListener {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.path);
+    }
+}
+
+/// Connect to an owner-only Unix socket and verify both socket metadata and peer UID.
+pub async fn connect_verified(path: &Path) -> Result<UnixStream> {
+    let meta = path.symlink_metadata()?;
+    let uid = rustix::process::geteuid().as_raw();
+    if meta.is_symlink() || !meta.file_type().is_socket() || meta.uid() != uid {
+        return Err(io_err("refusing to connect to untrusted unix socket"));
+    }
+    let stream = UnixStream::connect(path).await?;
+    verify_peer_uid(&stream)?;
+    Ok(stream)
+}
+
+/// Claim a single bridged QUIC stream on `kleyad-streams.sock` using its single-use
+/// 32-byte [`StreamClaimToken`].
+pub async fn claim_stream(streams_sock: &Path, token: &StreamClaimToken) -> Result<UnixStream> {
+    let raw = token.to_bytes()?;
+    let mut stream = connect_verified(streams_sock).await?;
+    stream.write_all(&raw).await?;
+    let ack = stream.read_u8().await?;
+    if ack != 0 {
+        return Err(io_err("stream claim token rejected or expired"));
+    }
+    Ok(stream)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    #[tokio::test]
+    async fn private_listener_enforces_0600_and_peer_uid() -> Result<()> {
+        let tmp = tempfile::tempdir_in("/tmp")?;
+        let dir = tmp.path().join("run");
+        let sock_path = dir.join("kleyad.sock");
+        let listener = PrivateUnixListener::bind(sock_path.clone())?;
+
+        let meta = sock_path.symlink_metadata()?;
+        assert_eq!(meta.mode() & 0o777, 0o600);
+
+        let server = async {
+            let mut s = listener.accept().await?;
+            let mut buf = [0u8; 4];
+            s.read_exact(&mut buf).await?;
+            s.write_all(&buf).await?;
+            Ok::<_, Error>(())
+        };
+        let client = async {
+            let mut c = connect_verified(&sock_path).await?;
+            c.write_all(b"ping").await?;
+            let mut buf = [0u8; 4];
+            c.read_exact(&mut buf).await?;
+            assert_eq!(&buf, b"ping");
+            Ok::<_, Error>(())
+        };
+        tokio::try_join!(server, client)?;
+        drop(listener);
+        assert!(!sock_path.exists());
+        Ok(())
+    }
+
+    #[test]
+    fn bind_refuses_regular_file_at_socket_path() -> Result<()> {
+        let tmp = tempfile::tempdir_in("/tmp")?;
+        let dir = tmp.path().join("run");
+        ensure_private_dir(&dir)?;
+        let regular = dir.join("kleyad.sock");
+        fs::write(&regular, b"not a socket")?;
+        assert!(PrivateUnixListener::bind(regular).is_err());
+        Ok(())
+    }
+}

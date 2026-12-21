@@ -1,0 +1,35 @@
+//! Versioned owner-only `0600` Unix-socket capability bus (`ipc_version = 1`),
+//! shared Core wire frames (`kleya/core/1`), `enroll-provider/v1` helper contracts,
+//! and trusted executable verification.
+//!
+//! This crate is 100% safe Rust (`unsafe_code = "forbid"`) and links zero `iroh`
+//! or cloud SDK crates.
+
+#![allow(
+    clippy::missing_errors_doc,
+    clippy::missing_panics_doc,
+    clippy::module_name_repetitions,
+    clippy::non_std_lazy_statics
+)]
+
+pub mod frame;
+pub mod paths;
+pub mod protocol;
+pub mod socket;
+pub mod trust;
+
+pub use frame::{read_frame, read_frame_after, write_frame, BusClient, FRAME_MAX};
+pub use paths::{
+    capability_socket_path, ensure_private_dir, resolve_runtime_dir, socket_path_fits,
+    CAP_SOCKETS_SUBDIR, KLEYAD_SOCKET_NAME, KLEYAD_STREAMS_SOCKET_NAME, SUN_PATH_MAX,
+};
+pub use protocol::{
+    validate_instance_id, BusClientKind, BusErrorCode, BusHello, BusRequest, BusResponse,
+    CapabilityAuthPolicy, CapabilityDescriptor, CoreErrorCode, CoreFrame, CoreProofMode,
+    EnrollOpenRequest, EnrollOpenResponse, HostBinding, HostBindingState, NodeKind, RestartMode,
+    StreamClaimToken, StreamDirection, ENROLL_PROVIDER_PROTOCOL_V1,
+};
+pub use socket::{
+    claim_stream, close_inherited_fds, connect_verified, verify_peer_uid, PrivateUnixListener,
+};
+pub use trust::verify_trusted_executable;

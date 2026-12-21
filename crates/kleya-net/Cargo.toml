@@ -1,0 +1,33 @@
+[package]
+name = "kleya-net"
+version = "0.1.0-rc.7"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+async-trait = { workspace = true }
+aws-lc-rs = { version = "1", default-features = false, features = ["alloc", "aws-lc-sys", "prebuilt-nasm"] }
+base64 = { workspace = true }
+blake3 = "1"
+hex = "0.4"
+iroh = "1.7"
+kleya-core = { path = "../kleya-core" }
+kleya-ipc = { path = "../kleya-ipc" }
+nix = { version = "0.31", features = ["fs"] }
+rustix = { version = "1", features = ["process"] }
+serde = { workspace = true }
+serde_json = { workspace = true }
+tempfile = "3"
+tokio = { workspace = true, features = ["io-util", "macros", "net", "process", "rt", "sync", "time"] }
+tokio-util = { workspace = true }
+tracing = { workspace = true }
+zeroize = "1"
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["macros", "rt-multi-thread", "test-util"] }

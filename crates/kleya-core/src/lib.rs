@@ -26,7 +26,10 @@ pub mod sources;
 pub mod test_support;
 pub mod util;
 
-pub use config::Config;
+pub use config::{CapabilitiesCfg, Config};
 pub use error::{Error, Result};
 pub use json_envelope::JsonList;
+pub use model::primitives::{
+    AlpnName, Blake3Digest, CapabilityName, IpcVersion, IrohEndpointId, PluginName,
+};
 pub use parsed_config::{ParsedConfig, ParsedTemplate, Provider};
