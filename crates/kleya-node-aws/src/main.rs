@@ -21,9 +21,20 @@ async fn main() -> std::process::ExitCode {
     let shutdown = CancellationToken::new();
     let sig_cancel = shutdown.clone();
     tokio::spawn(async move {
-        if tokio::signal::ctrl_c().await.is_ok() {
-            sig_cancel.cancel();
+        let ctrl_c = tokio::signal::ctrl_c();
+        let mut term =
+            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).ok();
+        tokio::select! {
+            _ = ctrl_c => {}
+            () = async {
+                if let Some(ref mut s) = term {
+                    s.recv().await;
+                } else {
+                    std::future::pending::<()>().await;
+                }
+            } => {}
         }
+        sig_cancel.cancel();
     });
 
     let backend = Arc::new(AwsBackend);

@@ -3,7 +3,9 @@
 
 use crate::{
     failure,
-    session::{serve_session, ControlChannel, SessionContext, SessionStreams},
+    session::{
+        close_session_on_bus, serve_session, ControlChannel, SessionContext, SessionStreams,
+    },
     storage::private_dir,
     LOCAL_REVISION,
 };
@@ -33,6 +35,9 @@ pub const RECONNECT_MIN: Duration = Duration::from_millis(200);
 pub const RECONNECT_MAX: Duration = Duration::from_secs(2);
 const CAPABILITY_NAME: &str = "nodes";
 const CAPABILITY_INSTANCE: &str = "default";
+const UNI_STREAM_QUEUE_MAX: usize = 16;
+const BI_STREAM_WAIT_TIMEOUT: Duration = Duration::from_secs(15);
+const LOCAL_CONTROL_TIMEOUT: Duration = Duration::from_secs(10);
 
 const _: () = assert!(RECONNECT_MIN.as_millis() == 200);
 const _: () = assert!(RECONNECT_MAX.as_millis() == 2000);
@@ -120,7 +125,7 @@ async fn serve_control_socket(listener: PrivateUnixListener, cancel: Cancellatio
             },
         };
         tokio::spawn(async move {
-            let _ = handle_local_control(stream).await;
+            let _ = tokio::time::timeout(LOCAL_CONTROL_TIMEOUT, handle_local_control(stream)).await;
         });
     }
 }
@@ -209,7 +214,7 @@ pub async fn run_node_daemon(opts: NodeDaemonOptions, cancel: CancellationToken)
 
 struct SessionChannels {
     bi_tx: Option<tokio::sync::oneshot::Sender<UnixStream>>,
-    uni_tx: mpsc::UnboundedSender<(StreamRole, UnixStream)>,
+    uni_tx: mpsc::Sender<(StreamRole, UnixStream)>,
 }
 
 async fn register_on_bus(kleyad_sock: &Path, control_sock: &Path) -> Result<BusClient> {
@@ -271,9 +276,15 @@ fn dispatch_stream_ready(
             let ss = streams_sock.to_path_buf();
             tokio::spawn(async move {
                 if let Ok(mut stream) = claim_stream(&ss, &claim_token).await {
-                    if let Ok(byte) = stream.read_u8().await {
+                    if let Ok(Ok(byte)) =
+                        tokio::time::timeout(Duration::from_secs(5), stream.read_u8()).await
+                    {
                         if let Some(role) = StreamRole::from_u8(byte) {
-                            let _ = uni_tx.send((role, stream));
+                            let _ = tokio::time::timeout(
+                                Duration::from_secs(5),
+                                uni_tx.send((role, stream)),
+                            )
+                            .await;
                         }
                     }
                 }
@@ -301,11 +312,11 @@ async fn connect_and_serve(
                 Err(_) => return Ok(true),
             },
         };
+        sessions.retain(|_, ch| !ch.uni_tx.is_closed());
         match event {
             BusResponse::SessionOpened { session_id, .. } => {
-                sessions.retain(|_, ch| !ch.uni_tx.is_closed());
                 let (bi_tx, bi_rx) = tokio::sync::oneshot::channel();
-                let (uni_tx, uni_rx) = mpsc::unbounded_channel();
+                let (uni_tx, uni_rx) = mpsc::channel(UNI_STREAM_QUEUE_MAX);
                 sessions.insert(
                     session_id.clone(),
                     SessionChannels {
@@ -318,13 +329,17 @@ async fn connect_and_serve(
                 let ks = kleyad_sock.to_path_buf();
                 let ss = streams_sock.to_path_buf();
                 tokio::spawn(async move {
-                    let Ok(ctrl_stream) = bi_rx.await else {
+                    let Ok(Ok(ctrl_stream)) =
+                        tokio::time::timeout(BI_STREAM_WAIT_TIMEOUT, bi_rx).await
+                    else {
+                        close_session_on_bus(&ks, &sid).await;
                         return;
                     };
                     let control = ControlChannel::new(ctrl_stream);
-                    let streams = SessionStreams::new(sid.clone(), ks, ss, uni_rx);
+                    let streams = SessionStreams::new(sid.clone(), ks.clone(), ss, uni_rx);
                     if let Err(err) = serve_session(session_ctx, control, streams).await {
                         tracing::debug!(session_id = %sid, error = %err, "node session ended");
+                        close_session_on_bus(&ks, &sid).await;
                     }
                 });
             }

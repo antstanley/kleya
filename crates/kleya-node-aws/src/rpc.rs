@@ -23,6 +23,7 @@ use tokio::{
     sync::mpsc,
 };
 use tokio_util::sync::CancellationToken;
+use zeroize::Zeroize as _;
 
 /// Borrowed arguments for [`NodeProviderBackend::enrollment_seal`].
 pub struct EnrollmentSealParams<'a> {
@@ -410,20 +411,24 @@ async fn execute_request(
             nonce,
             controller,
             node_endpoint,
-            secret_b64,
+            mut secret_b64,
             provider_config,
             ..
         } => {
-            let params = EnrollmentSealParams {
-                delivery_key: &delivery_key,
-                host_id: &host_id,
-                nonce: &nonce,
-                controller: &controller,
-                node_endpoint: &node_endpoint,
-                secret_b64: &secret_b64,
-                provider_config: &provider_config,
+            let outcome = {
+                let params = EnrollmentSealParams {
+                    delivery_key: &delivery_key,
+                    host_id: &host_id,
+                    nonce: &nonce,
+                    controller: &controller,
+                    node_endpoint: &node_endpoint,
+                    secret_b64: &secret_b64,
+                    provider_config: &provider_config,
+                };
+                backend.enrollment_seal(&params).await
             };
-            match backend.enrollment_seal(&params).await {
+            secret_b64.zeroize();
+            match outcome {
                 Ok(envelope_b64) => NodeProviderResponse::Sealed { id, envelope_b64 },
                 Err(err) => error_response(id, &err),
             }
@@ -598,8 +603,10 @@ where
                 write_frame_error(&mut writer, "request line is not valid UTF-8").await?;
             }
             Some(LineRead::Line(line)) if line.trim().is_empty() => {}
-            Some(LineRead::Line(line)) => {
-                match parse_and_check_request(&line, &mut state.last_id) {
+            Some(LineRead::Line(mut line)) => {
+                let parsed = parse_and_check_request(&line, &mut state.last_id);
+                line.zeroize();
+                match parsed {
                     Ok(NodeProviderRequest::Cancel { id, .. }) => {
                         write_response(&mut writer, &NodeProviderResponse::Ok { id }).await?;
                     }

@@ -216,7 +216,7 @@ async fn full_loopback_kleyad_plus_noded_lifecycle() {
             }
         );
 
-        // 4c. Duplicate op-ID (op_id(1)) MUST be rejected by replay ring!
+        // 4c. Duplicate op-ID (op_id(1)) MUST be rejected by replay ring AND close session on kleyad!
         write_frame(
             &mut tx,
             &NodeFrame::Start {
@@ -229,6 +229,17 @@ async fn full_loopback_kleyad_plus_noded_lifecycle() {
         .await
         .unwrap();
         assert!(read_frame::<_, NodeFrame>(&mut rx).await.is_err());
+        for _ in 0..40 {
+            if node_router.active_session_count() == 0 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        assert_eq!(
+            node_router.active_session_count(),
+            0,
+            "duplicate op-ID must close the session on kleyad"
+        );
         conn.close(0u32.into(), b"done");
     }
 

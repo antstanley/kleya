@@ -320,9 +320,20 @@ impl NodeRequest {
                 }
                 Ok(())
             }
-            Self::Run { pty, term, .. } => {
+            Self::Run {
+                argv,
+                pty,
+                term,
+                zstd,
+            } => {
+                crate::validate_argv(argv.as_slice())?;
                 if let Some(size) = pty {
                     size.validate()?;
+                    if *zstd {
+                        return Err(config_invalid(
+                            "PTY sessions must not enable zstd compression",
+                        ));
+                    }
                 }
                 if term.as_deref().is_some_and(|t| t.contains('\0')) {
                     return Err(config_invalid("TERM value must not contain NUL"));
@@ -336,7 +347,7 @@ impl NodeRequest {
                 }
                 Ok(())
             }
-            Self::Terminal { .. } => Ok(()),
+            Self::Terminal { argv } => crate::validate_argv(argv.as_slice()),
             Self::Fetch { path, resume, .. } => {
                 if path.is_empty() || path.contains('\0') {
                     return Err(config_invalid("fetch path must be nonempty and NUL-free"));
@@ -456,8 +467,10 @@ impl NodeFrame {
                 request.validate()
             }
             Self::Created { reference } => {
-                if reference.is_empty() {
-                    return Err(config_invalid("created reference must be nonempty"));
+                if reference.trim().is_empty() || reference.chars().any(char::is_control) {
+                    return Err(config_invalid(
+                        "created reference must be nonempty and free of control chars",
+                    ));
                 }
                 Ok(())
             }
@@ -648,5 +661,18 @@ mod tests {
             size: TerminalSize { rows: 0, cols: 80 },
         };
         assert!(bad_size.validate().is_err());
+
+        let pty_with_zstd = NodeRequest::Run {
+            argv: RemoteArgv::new(vec!["sh".into()]).unwrap(),
+            pty: Some(TerminalSize { rows: 24, cols: 80 }),
+            term: None,
+            zstd: true,
+        };
+        assert!(pty_with_zstd.validate().is_err());
+
+        let ctrl_ref = NodeFrame::Created {
+            reference: "sess\n1".into(),
+        };
+        assert!(ctrl_ref.validate().is_err());
     }
 }

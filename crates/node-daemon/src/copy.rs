@@ -9,7 +9,7 @@ use crate::{
 };
 use blake3::Hasher;
 use kleya_core::{Error, Result};
-use nix::libc::{O_NOCTTY, O_NOFOLLOW};
+use nix::libc::O_NOCTTY;
 use node_core::{NodeFrame, Sum};
 use std::{
     fs::{self, File, OpenOptions, Permissions},
@@ -447,12 +447,6 @@ where
         .join()
         .await??;
     Ok(NodeFrame::Finished { status: 0 })
-}
-
-/// Ensure a regular file path does not follow a symlink when verified locally.
-#[allow(dead_code)]
-fn _no_follow_flag() -> i32 {
-    O_NOFOLLOW
 }
 
 #[cfg(test)]

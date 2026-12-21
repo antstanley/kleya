@@ -103,6 +103,35 @@ async fn floci_node_launch_describe_find_by_nonce_and_terminate() {
     let recovered = provider.find_by_nonce(&nonce).await.expect("find_by_nonce");
     assert!(recovered.iter().any(|n| n.node_id == node.node_id));
 
+    // Unmanaged EC2 instances must NOT be terminated by `AwsEc2Provider::terminate`!
+    let unmanaged_out = ec2
+        .run_instances()
+        .min_count(1)
+        .max_count(1)
+        .image_id("ami-00000000000000001")
+        .instance_type(aws_sdk_ec2::types::InstanceType::T3Micro)
+        .send()
+        .await
+        .expect("launch unmanaged instance");
+    let unmanaged_raw_id = unmanaged_out.instances()[0]
+        .instance_id()
+        .expect("unmanaged instance id")
+        .to_owned();
+    let unmanaged_id = node_core::ProviderNodeId::new(&unmanaged_raw_id).unwrap();
+    let unmanaged_err = provider
+        .terminate(&unmanaged_id)
+        .await
+        .expect_err("unmanaged instance termination must be refused");
+    assert_eq!(
+        unmanaged_err.code(),
+        node_core::ProviderErrorCode::Unmanaged
+    );
+    let _ = ec2
+        .terminate_instances()
+        .instance_ids(&unmanaged_raw_id)
+        .send()
+        .await;
+
     provider.terminate(&node.node_id).await.expect("terminate");
     let after = provider.describe(&node.node_id).await;
     assert!(

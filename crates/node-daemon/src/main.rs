@@ -173,12 +173,25 @@ fn main() -> std::process::ExitCode {
     let cancel = CancellationToken::new();
     let sig_cancel = cancel.clone();
     rt.spawn(async move {
-        if tokio::signal::ctrl_c().await.is_ok() {
-            sig_cancel.cancel();
+        let ctrl_c = tokio::signal::ctrl_c();
+        let mut term =
+            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).ok();
+        tokio::select! {
+            _ = ctrl_c => {}
+            () = async {
+                if let Some(ref mut s) = term {
+                    s.recv().await;
+                } else {
+                    std::future::pending::<()>().await;
+                }
+            } => {}
         }
+        sig_cancel.cancel();
     });
 
-    match rt.block_on(run_node_daemon(opts, cancel)) {
+    let outcome = rt.block_on(run_node_daemon(opts, cancel));
+    let _ = node_daemon::process::settle(std::time::Duration::from_secs(6));
+    match outcome {
         Ok(()) => std::process::ExitCode::SUCCESS,
         Err(err) => {
             tracing::error!(error = %err, "kleya-noded exited with error");

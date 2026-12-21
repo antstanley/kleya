@@ -126,9 +126,11 @@ Wants=network-online.target
 [Service]
 User=ec2-user
 WorkingDirectory=/home/ec2-user
+RuntimeDirectory=kleya
+RuntimeDirectoryMode=0700
 ExecStartPre=+/usr/local/libexec/kleya-check-ssh
 ExecStartPre=/usr/local/libexec/kleyad-restore
-ExecStart=/opt/kleya/bin/kleyad serve --config /etc/kleya/kleyad.json
+ExecStart=/opt/kleya/bin/kleyad serve --system-node
 ExecStopPost=/usr/local/libexec/kleyad-unconfirmed
 Restart=on-failure
 RestartSec=5s
@@ -147,7 +149,7 @@ Wants=kleyad.service
 [Service]
 User=ec2-user
 WorkingDirectory=/home/ec2-user
-ExecStart=/opt/kleya/bin/kleya-noded serve --config /etc/kleya/noded.json
+ExecStart=/opt/kleya/bin/kleya-noded serve --system-node --config /etc/kleya/noded.json
 Restart=on-failure
 RestartSec=5s
 TimeoutStopSec=10s
@@ -188,6 +190,38 @@ systemctl start --no-block kleyad.service kleya-noded.service
     );
 }
 
+fn append_initial_binding_seed(out: &mut String) {
+    out.push_str(
+        r#"if [ ! -e /var/lib/kleya/binding.json ]; then
+    imds_token=$(curl -fsSL --max-time 10 -X PUT http://169.254.169.254/latest/api/token \
+        -H 'X-aws-ec2-metadata-token-ttl-seconds: 60')
+    curl -fsSL --max-time 10 -H "X-aws-ec2-metadata-token: $imds_token" \
+        http://169.254.169.254/latest/dynamic/instance-identity/document >"$work/imds.json"
+    python3 - "$work/imds.json" /etc/kleya/kleyad.json "$work/binding.json" <<'SEED_BINDING'
+import json, pathlib, sys
+imds = json.loads(pathlib.Path(sys.argv[1]).read_text())
+cfg = json.loads(pathlib.Path(sys.argv[2]).read_text())
+doc = {
+    "node_kind": cfg["node_kind"],
+    "provider": cfg["provider"],
+    "scope": f"{imds['accountId']}/{imds['region']}",
+    "host_id": imds["instanceId"],
+    "nonce": cfg["nonce"],
+    "controller": cfg["controller"],
+    "node_endpoint": None,
+    "enrollment": cfg["enrollment"],
+    "state": "pending",
+}
+if cfg.get("delivery_key") is not None:
+    doc["delivery_key"] = cfg["delivery_key"]
+pathlib.Path(sys.argv[3]).write_text(json.dumps(doc))
+SEED_BINDING
+    install -m 0600 -o ec2-user -g ec2-user "$work/binding.json" /var/lib/kleya/binding.json
+fi
+"#,
+    );
+}
+
 fn render_install_section(
     spec: &NodeLaunchSpec,
     cfg: &AwsProviderConfig,
@@ -210,7 +244,7 @@ fn render_install_section(
     let noded_cfg = NodeDaemonConfig {
         readiness: NodeReadinessProbe::CloudInit,
         state_dir: "/var/lib/kleya/nodes".into(),
-        kleyad_socket: None,
+        kleyad_socket: Some("/run/kleya/kleyad.sock".into()),
     };
     noded_cfg.validate()?;
     let noded_json = serde_json::to_string(&noded_cfg).map_err(|e| {
@@ -263,6 +297,8 @@ case "$(uname -m)" in
         out,
         "\ncat >/etc/kleya/noded.json <<'NODED_CONFIG'\n{noded_json}\nNODED_CONFIG\nchmod 0644 /etc/kleya/noded.json\n"
     );
+    append_initial_binding_seed(&mut out);
+    out.push('\n');
     append_systemd_units(&mut out, spaces_enabled);
     Ok(out)
 }
@@ -432,5 +468,38 @@ mod tests {
         let s3_cfg = sample_cfg("s3", false, false);
         let fp_spec = sample_spec(Enrollment::Fingerprint, &["nodes"]);
         assert!(render_node_bootstrap(&fp_spec, &s3_cfg).is_err());
+    }
+
+    #[test]
+    fn first_boot_seeded_binding_json_parses_as_valid_host_binding() {
+        for (enrollment, delivery_key) in [
+            (Enrollment::Fingerprint, None),
+            (
+                Enrollment::Secret,
+                Some("arn:aws:kms:eu-west-1:123456789012:key/1234"),
+            ),
+        ] {
+            let mut doc = serde_json::json!({
+                "node_kind": "aws-ec2",
+                "provider": "aws",
+                "scope": "123456789012/eu-west-1",
+                "host_id": "i-0123456789abcdef0",
+                "nonce": "b".repeat(64),
+                "controller": "c".repeat(64),
+                "node_endpoint": null,
+                "enrollment": enrollment,
+                "state": "pending",
+            });
+            if let Some(key) = delivery_key {
+                doc.as_object_mut()
+                    .unwrap()
+                    .insert("delivery_key".into(), serde_json::Value::String(key.into()));
+            }
+            let raw = serde_json::to_vec(&doc).unwrap();
+            let parsed: kleya_ipc::HostBinding = serde_json::from_slice(&raw).unwrap();
+            parsed.validate().unwrap();
+            assert_eq!(parsed.state, kleya_ipc::HostBindingState::Pending);
+            assert_eq!(parsed.delivery_key.as_deref(), delivery_key);
+        }
     }
 }

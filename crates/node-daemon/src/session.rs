@@ -19,6 +19,7 @@ use node_core::{
 use std::{
     collections::{HashMap, HashSet, VecDeque},
     io::Write,
+    os::unix::fs::OpenOptionsExt as _,
     path::{Path, PathBuf},
     sync::{Arc, Mutex, PoisonError},
     time::Duration,
@@ -30,6 +31,8 @@ use tokio::{
 };
 
 const MAX_STARTS_PER_SESSION: usize = 3;
+const MAX_BUFFERED_UNI_STREAMS: usize = 8;
+const REVISION_TIMEOUT: Duration = Duration::from_secs(15);
 const STREAM_WAIT_TIMEOUT: Duration = Duration::from_secs(30);
 const REVISION_OVERRIDE_ENV: &str = "KLEYA_ALLOW_REVISION_MISMATCH";
 
@@ -52,10 +55,14 @@ impl ControlChannel {
     /// Returns an error if the remote revision is malformed or mismatches [`LOCAL_REVISION`]
     /// without `KLEYA_ALLOW_REVISION_MISMATCH=1`.
     pub async fn verify_revision(&mut self) -> Result<()> {
-        send_revision(&mut self.stream, LOCAL_REVISION).await?;
-        let peer = recv_revision(&mut self.stream).await?;
+        let peer = tokio::time::timeout(REVISION_TIMEOUT, async {
+            send_revision(&mut self.stream, LOCAL_REVISION).await?;
+            recv_revision(&mut self.stream).await
+        })
+        .await
+        .map_err(|_| failure("node revision handshake timed out"))??;
         let allow_mismatch = std::env::var_os(REVISION_OVERRIDE_ENV).is_some_and(|v| v == "1");
-        if peer.as_deref() != Some(LOCAL_REVISION) && !allow_mismatch {
+        if peer != LOCAL_REVISION && !allow_mismatch {
             return Err(failure("node revision mismatch"));
         }
         Ok(())
@@ -98,17 +105,17 @@ async fn send_revision(stream: &mut UnixStream, rev: &str) -> Result<()> {
     Ok(())
 }
 
-async fn recv_revision(stream: &mut UnixStream) -> Result<Option<String>> {
+async fn recv_revision(stream: &mut UnixStream) -> Result<String> {
     let len = usize::from(stream.read_u8().await?);
     if len == 0 || len > 64 {
-        return Ok(None);
+        return Err(protocol());
     }
     let mut bytes = vec![0u8; len];
     stream.read_exact(&mut bytes).await?;
     if !bytes.iter().all(u8::is_ascii_graphic) {
-        return Ok(None);
+        return Err(protocol());
     }
-    Ok(String::from_utf8(bytes).ok())
+    String::from_utf8(bytes).map_err(|_| protocol())
 }
 
 /// Shared execution context passed to every `kleya/node/1` session task.
@@ -155,7 +162,7 @@ pub struct SessionStreams {
     session_id: String,
     kleyad_sock: PathBuf,
     streams_sock: PathBuf,
-    inbound_uni: mpsc::UnboundedReceiver<(StreamRole, UnixStream)>,
+    inbound_uni: mpsc::Receiver<(StreamRole, UnixStream)>,
     buffered: HashMap<StreamRole, VecDeque<UnixStream>>,
 }
 
@@ -166,7 +173,7 @@ impl SessionStreams {
         session_id: String,
         kleyad_sock: PathBuf,
         streams_sock: PathBuf,
-        inbound_uni: mpsc::UnboundedReceiver<(StreamRole, UnixStream)>,
+        inbound_uni: mpsc::Receiver<(StreamRole, UnixStream)>,
     ) -> Self {
         Self {
             session_id,
@@ -225,6 +232,10 @@ impl SessionStreams {
                 if role == expected {
                     return Ok(stream);
                 }
+                let buffered_total: usize = self.buffered.values().map(VecDeque::len).sum();
+                if buffered_total >= MAX_BUFFERED_UNI_STREAMS {
+                    return Err(protocol());
+                }
                 self.buffered.entry(role).or_default().push_back(stream);
             }
             Err(channel_error(()))
@@ -268,18 +279,22 @@ impl SessionStreams {
 
     /// Best-effort close of this session on `kleyad`.
     pub async fn close_session(&self) {
-        let hello = BusHello {
-            ipc_version: kleya_core::IpcVersion::V1,
-            client_kind: BusClientKind::Capability,
-            revision: LOCAL_REVISION.into(),
-        };
-        if let Ok(mut rpc) = BusClient::connect(&self.kleyad_sock, &hello).await {
-            let _ = rpc
-                .request(&BusRequest::CloseSession {
-                    session_id: self.session_id.clone(),
-                })
-                .await;
-        }
+        close_session_on_bus(&self.kleyad_sock, &self.session_id).await;
+    }
+}
+
+pub(crate) async fn close_session_on_bus(kleyad_sock: &Path, session_id: &str) {
+    let hello = BusHello {
+        ipc_version: kleya_core::IpcVersion::V1,
+        client_kind: BusClientKind::Capability,
+        revision: LOCAL_REVISION.into(),
+    };
+    if let Ok(mut rpc) = BusClient::connect(kleyad_sock, &hello).await {
+        let _ = rpc
+            .request(&BusRequest::CloseSession {
+                session_id: session_id.to_owned(),
+            })
+            .await;
     }
 }
 
@@ -380,6 +395,8 @@ async fn with_machine_store<T: Send + 'static>(
             .write(true)
             .create(true)
             .truncate(false)
+            .mode(0o600)
+            .custom_flags(nix::libc::O_NOFOLLOW)
             .open(state.join("machine.lock"))?;
         gate.lock()?;
         f(&MachineStore {

@@ -61,9 +61,36 @@ KLEYAD_CONFIG
 chmod 0644 /etc/kleya/kleyad.json
 
 cat >/etc/kleya/noded.json <<'NODED_CONFIG'
-{"readiness":{"kind":"cloud-init"},"state_dir":"/var/lib/kleya/nodes","kleyad_socket":null}
+{"readiness":{"kind":"cloud-init"},"state_dir":"/var/lib/kleya/nodes","kleyad_socket":"/run/kleya/kleyad.sock"}
 NODED_CONFIG
 chmod 0644 /etc/kleya/noded.json
+
+if [ ! -e /var/lib/kleya/binding.json ]; then
+    imds_token=$(curl -fsSL --max-time 10 -X PUT http://169.254.169.254/latest/api/token \
+        -H 'X-aws-ec2-metadata-token-ttl-seconds: 60')
+    curl -fsSL --max-time 10 -H "X-aws-ec2-metadata-token: $imds_token" \
+        http://169.254.169.254/latest/dynamic/instance-identity/document >"$work/imds.json"
+    python3 - "$work/imds.json" /etc/kleya/kleyad.json "$work/binding.json" <<'SEED_BINDING'
+import json, pathlib, sys
+imds = json.loads(pathlib.Path(sys.argv[1]).read_text())
+cfg = json.loads(pathlib.Path(sys.argv[2]).read_text())
+doc = {
+    "node_kind": cfg["node_kind"],
+    "provider": cfg["provider"],
+    "scope": f"{imds['accountId']}/{imds['region']}",
+    "host_id": imds["instanceId"],
+    "nonce": cfg["nonce"],
+    "controller": cfg["controller"],
+    "node_endpoint": None,
+    "enrollment": cfg["enrollment"],
+    "state": "pending",
+}
+if cfg.get("delivery_key") is not None:
+    doc["delivery_key"] = cfg["delivery_key"]
+pathlib.Path(sys.argv[3]).write_text(json.dumps(doc))
+SEED_BINDING
+    install -m 0600 -o ec2-user -g ec2-user "$work/binding.json" /var/lib/kleya/binding.json
+fi
 
 cat >/etc/systemd/system/kleyad.service <<'KLEYAD_UNIT'
 [Unit]
@@ -74,9 +101,11 @@ Wants=network-online.target
 [Service]
 User=ec2-user
 WorkingDirectory=/home/ec2-user
+RuntimeDirectory=kleya
+RuntimeDirectoryMode=0700
 ExecStartPre=+/usr/local/libexec/kleya-check-ssh
 ExecStartPre=/usr/local/libexec/kleyad-restore
-ExecStart=/opt/kleya/bin/kleyad serve --config /etc/kleya/kleyad.json
+ExecStart=/opt/kleya/bin/kleyad serve --system-node
 ExecStopPost=/usr/local/libexec/kleyad-unconfirmed
 Restart=on-failure
 RestartSec=5s
@@ -95,7 +124,7 @@ Wants=kleyad.service
 [Service]
 User=ec2-user
 WorkingDirectory=/home/ec2-user
-ExecStart=/opt/kleya/bin/kleya-noded serve --config /etc/kleya/noded.json
+ExecStart=/opt/kleya/bin/kleya-noded serve --system-node --config /etc/kleya/noded.json
 Restart=on-failure
 RestartSec=5s
 TimeoutStopSec=10s

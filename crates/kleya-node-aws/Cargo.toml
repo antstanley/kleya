@@ -42,6 +42,7 @@ zeroize = "1"
 
 [dev-dependencies]
 insta = { workspace = true }
+kleya-ipc = { path = "../kleya-ipc" }
 tokio = { workspace = true, features = ["macros", "rt-multi-thread", "time", "io-util"] }
 
 [[test]]

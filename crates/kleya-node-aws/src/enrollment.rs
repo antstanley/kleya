@@ -181,6 +181,15 @@ pub struct SealRequest<'a> {
 /// Returns [`AwsPluginError::ConfigInvalid`] on bad key ARN or secret length, or
 /// [`AwsPluginError::Sdk`] if KMS `Encrypt` fails or returns a mismatched key ARN.
 pub async fn seal(cfg: &SdkConfig, req: &SealRequest<'_>) -> Result<String> {
+    kleya_core::model::instance::InstanceId::new(req.host_id)?;
+    if !node_core::is_lower_hex_64(req.nonce)
+        || !node_core::is_lower_hex_64(req.controller)
+        || !node_core::is_lower_hex_64(req.node_endpoint)
+    {
+        return Err(AwsPluginError::ConfigInvalid(
+            "nonce, controller, and node_endpoint must be 64 lowercase hex chars".into(),
+        ));
+    }
     let raw =
         Zeroizing::new(B64.decode(req.secret_b64).map_err(|_| {
             AwsPluginError::ConfigInvalid("invalid base64 enrollment secret".into())

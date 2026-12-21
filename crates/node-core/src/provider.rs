@@ -435,15 +435,26 @@ impl NodeProviderRequest {
             Self::EnrollmentPreflight {
                 provider_config, ..
             }
-            | Self::List {
-                provider_config, ..
-            }
             | Self::Describe {
                 provider_config, ..
             }
             | Self::Terminate {
                 provider_config, ..
             } => require_object(provider_config),
+            Self::List {
+                name,
+                provider_config,
+                ..
+            } => {
+                if let Some(n) = name {
+                    if n.is_empty() || n.len() > 63 || n.chars().any(char::is_control) {
+                        return Err(config_invalid(
+                            "list name filter must be 1..=63 non-control chars",
+                        ));
+                    }
+                }
+                require_object(provider_config)
+            }
             Self::Launch { spec, .. } => spec.validate(),
             Self::WaitRunning {
                 timeout_seconds,
@@ -626,7 +637,19 @@ impl NodeProviderResponse {
                 }
                 Ok(())
             }
-            Self::Launched { node, .. } => {
+            Self::Launched {
+                dry_run_summary,
+                node,
+                ..
+            } => {
+                if dry_run_summary.is_some() == node.is_some() {
+                    return Err(config_invalid(
+                        "launched response must set exactly one of dry_run_summary or node",
+                    ));
+                }
+                if dry_run_summary.as_deref().is_some_and(str::is_empty) {
+                    return Err(config_invalid("dry_run_summary must be nonempty when set"));
+                }
                 if let Some(node) = node {
                     node.validate()?;
                 }

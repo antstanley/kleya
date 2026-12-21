@@ -20,7 +20,7 @@ pub mod terminal;
 use kleya_core::Error;
 
 /// Build revision advertised on `kleya/node/1` and `kleyad.sock`.
-pub const LOCAL_REVISION: &str = env!("CARGO_PKG_VERSION");
+pub const LOCAL_REVISION: &str = env!("KLEYA_REVISION");
 
 pub(crate) fn failure(msg: &str) -> Error {
     Error::Io(std::io::Error::other(msg))

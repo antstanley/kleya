@@ -233,7 +233,15 @@ impl AwsEc2Provider {
             .image_ids(ami_id.as_str())
             .send()
             .await
-            .map_err(AwsPluginError::sdk)?;
+            .map_err(|err| {
+                if has_code(&err, "InvalidAMIID.NotFound")
+                    || has_code(&err, "InvalidAMIID.Malformed")
+                {
+                    AwsPluginError::NotFound(format!("AMI {ami_id} not found"))
+                } else {
+                    AwsPluginError::sdk(err)
+                }
+            })?;
         let image = out
             .images()
             .first()
@@ -509,7 +517,18 @@ impl AwsEc2Provider {
             .instance_ids(node_id.as_str())
             .send()
             .await
-            .map_err(AwsPluginError::sdk)?;
+            .map_err(|err| {
+                if has_code(&err, "InvalidInstanceID.NotFound")
+                    || has_code(&err, "InvalidInstanceID.Malformed")
+                {
+                    AwsPluginError::NotFound(format!(
+                        "instance {node_id} not found in {}",
+                        self.region
+                    ))
+                } else {
+                    AwsPluginError::sdk(err)
+                }
+            })?;
         let instance = out
             .reservations()
             .first()
@@ -623,12 +642,19 @@ impl AwsEc2Provider {
         }
     }
 
-    /// Authoritatively terminate an EC2 instance by ID.
+    /// Authoritatively terminate a Kleya-managed EC2 instance by ID.
     ///
     /// # Errors
     ///
-    /// Returns AWS SDK errors if termination fails.
+    /// Returns [`AwsPluginError::NotFound`] if the instance does not exist,
+    /// [`AwsPluginError::Unmanaged`] if it lacks `kleya:managed=true`, or SDK errors.
     pub async fn terminate(&self, node_id: &ProviderNodeId) -> Result<()> {
+        let node = self.describe(node_id).await?;
+        if !node.managed {
+            return Err(AwsPluginError::Unmanaged(format!(
+                "instance {node_id} is not managed by kleya"
+            )));
+        }
         self.ec2
             .terminate_instances()
             .instance_ids(node_id.as_str())
