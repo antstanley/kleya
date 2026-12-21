@@ -267,13 +267,13 @@ async fn end_to_end_pqc_enroll_helper_remote_core_request_park_install_and_revok
     let mut cli = BusClient::connect(&ctrl_sock, &cli_hello).await?;
     let cap_reply = cli
         .request(&BusRequest::RemoteCoreRequest {
-            binding: paired_binding.clone(),
+            binding: Box::new(paired_binding.clone()),
             frame: CoreFrame::CapabilityControl {
                 capability: CapabilityName::new("nodes")?,
                 instance: "default".into(),
                 payload_b64: STANDARD.encode(b"opaque-grant-bytes"),
             },
-            options: kleya_ipc::RemoteCoreOptions::default(),
+            options: Box::default(),
         })
         .await?;
     match cap_reply {
@@ -378,9 +378,9 @@ async fn end_to_end_pqc_enroll_helper_remote_core_request_park_install_and_revok
     // all active sessions for that controller on the Node!
     let revoke_reply = cli
         .request(&BusRequest::RemoteCoreRequest {
-            binding: paired_binding,
+            binding: Box::new(paired_binding),
             frame: CoreFrame::Revoke,
-            options: kleya_ipc::RemoteCoreOptions::default(),
+            options: Box::default(),
         })
         .await?;
     assert!(matches!(

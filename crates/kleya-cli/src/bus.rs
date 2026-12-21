@@ -112,16 +112,16 @@ pub fn resolve_runtime_paths() -> Result<RuntimePaths> {
 /// Parse optional `KLEYA_PEER_DIRECT_ADDRS` comma-separated `host:port` hints (for LAN/loopback tests).
 #[must_use]
 pub fn direct_addrs_from_env() -> Vec<String> {
-    std::env::var("KLEYA_PEER_DIRECT_ADDRS")
-        .ok()
-        .map(|raw| {
+    std::env::var("KLEYA_PEER_DIRECT_ADDRS").map_or_else(
+        |_| Vec::new(),
+        |raw| {
             raw.split(',')
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .map(str::to_owned)
                 .collect()
-        })
-        .unwrap_or_default()
+        },
+    )
 }
 
 /// Connected client speaking `BusHello` / `BusRequest` / `BusResponse` over `kleyad.sock`.
@@ -390,8 +390,10 @@ impl KleyadBus {
         binding: HostBinding,
         frame: CoreFrame,
     ) -> Result<CoreFrame> {
-        let mut options = RemoteCoreOptions::default();
-        options.direct_addrs = direct_addrs_from_env();
+        let options = RemoteCoreOptions {
+            direct_addrs: direct_addrs_from_env(),
+            ..RemoteCoreOptions::default()
+        };
         let (_updated, reply) = self
             .remote_core_with_options(binding, frame, options)
             .await?;
@@ -410,13 +412,13 @@ impl KleyadBus {
         }
         match self
             .request(&BusRequest::RemoteCoreRequest {
-                binding,
+                binding: Box::new(binding),
                 frame,
-                options,
+                options: Box::new(options),
             })
             .await?
         {
-            BusResponse::RemoteCoreReply { frame, binding } => Ok((binding, frame)),
+            BusResponse::RemoteCoreReply { frame, binding } => Ok((binding.map(|b| *b), frame)),
             _ => Err(Error::Io(std::io::Error::other(
                 "unexpected reply to RemoteCoreRequest",
             ))),

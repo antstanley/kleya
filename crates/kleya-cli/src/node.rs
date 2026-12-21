@@ -480,8 +480,10 @@ async fn enroll_and_wait_node_ready(
             });
         }
         let mut bus = KleyadBus::connect_or_start(cfg, &paths).await?;
-        let mut opts = RemoteCoreOptions::default();
-        opts.provider_config = Some(pcfg.clone());
+        let opts = RemoteCoreOptions {
+            provider_config: Some(pcfg.clone()),
+            ..RemoteCoreOptions::default()
+        };
         let fut = bus.remote_core_with_options(binding.clone(), CoreFrame::ListCapabilities, opts);
         let attempt = tokio::select! {
             biased;
@@ -598,6 +600,7 @@ pub async fn run_terminate(
 }
 
 /// Dispatch `kleya node <subcommand>`.
+#[allow(clippy::too_many_lines)]
 pub async fn run_node(
     action: NodeCommand,
     cli: &Cli,
@@ -756,9 +759,11 @@ async fn run_node_enroll(
         }
     };
 
-    let mut opts = RemoteCoreOptions::default();
-    opts.fingerprint = Some(fp);
-    opts.target_endpoint = target_endpoint;
+    let opts = RemoteCoreOptions {
+        fingerprint: Some(fp),
+        target_endpoint,
+        ..RemoteCoreOptions::default()
+    };
 
     let fut = bus.remote_core_with_options(pending.clone(), CoreFrame::ListCapabilities, opts);
     let (updated_opt, reply) = tokio::select! {
@@ -857,8 +862,10 @@ async fn run_node_update(
         revision: LOCAL_REVISION.to_owned(),
         restart_mode: RestartMode::RestartUnit,
     };
-    let mut opts = RemoteCoreOptions::default();
-    opts.install_binary_path = Some(canon_path.display().to_string());
+    let opts = RemoteCoreOptions {
+        install_binary_path: Some(canon_path.display().to_string()),
+        ..RemoteCoreOptions::default()
+    };
     let (updated, reply) = tokio::select! {
         biased;
         () = cancel.cancelled() => return Err(Error::UserAborted),
@@ -892,8 +899,7 @@ async fn ensure_paired_for_node_session(
             reason: format!("host binding for '{}' has been revoked", binding.host_id),
         });
     }
-    let mut opts = RemoteCoreOptions::default();
-    if binding.state == HostBindingState::Pending {
+    let provider_config = if binding.state == HostBindingState::Pending {
         if binding.enrollment != Enrollment::Secret {
             return Err(Error::ConfigInvalid {
                 reason: format!(
@@ -903,8 +909,14 @@ async fn ensure_paired_for_node_session(
                 ),
             });
         }
-        opts.provider_config = Some(build_provider_config(cfg, &binding.provider, None, None));
-    }
+        Some(build_provider_config(cfg, &binding.provider, None, None))
+    } else {
+        None
+    };
+    let opts = RemoteCoreOptions {
+        provider_config,
+        ..RemoteCoreOptions::default()
+    };
 
     let (updated, reply) = tokio::select! {
         biased;
@@ -1253,6 +1265,23 @@ async fn run_node_exec(
     pump_interactive_session(&mut bus, &session_id, &mut ctrl, pty, zstd, cancel).await
 }
 
+fn spawn_stdin_pump(input_raw: UnixStream, zstd: bool) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        let mut stdin = tokio::io::stdin();
+        let mut writer = zstd_writer(input_raw, zstd);
+        let mut buf = vec![0u8; PIPE_CHUNK_BYTES];
+        while let Ok(n) = stdin.read(&mut buf).await {
+            if n == 0 {
+                break;
+            }
+            if writer.write_all(&buf[..n]).await.is_err() || writer.flush().await.is_err() {
+                break;
+            }
+        }
+        let _ = writer.shutdown().await;
+    })
+}
+
 async fn pump_interactive_session(
     bus: &mut KleyadBus,
     session_id: &str,
@@ -1280,20 +1309,7 @@ async fn pump_interactive_session(
         )
     };
 
-    let stdin_task = tokio::spawn(async move {
-        let mut stdin = tokio::io::stdin();
-        let mut writer = zstd_writer(input_raw, zstd);
-        let mut buf = vec![0u8; PIPE_CHUNK_BYTES];
-        while let Ok(n) = stdin.read(&mut buf).await {
-            if n == 0 {
-                break;
-            }
-            if writer.write_all(&buf[..n]).await.is_err() || writer.flush().await.is_err() {
-                break;
-            }
-        }
-        let _ = writer.shutdown().await;
-    });
+    let stdin_task = spawn_stdin_pump(input_raw, zstd);
     let stdout_task =
         tokio::spawn(async move { copy_stream_to_std(out_raw, tokio::io::stdout(), zstd).await });
     let stderr_task = err_raw.map(|s| {
@@ -1722,16 +1738,8 @@ async fn download_file(
     Ok(0)
 }
 
-async fn upload_file(
-    cfg: &ParsedConfig,
-    binding: &HostBinding,
-    source: &Path,
-    remote: &str,
-    force: bool,
-    zstd: bool,
-    cancel: &CancellationToken,
-) -> Result<i32> {
-    let mut file = OpenOptions::new()
+fn open_upload_source(source: &Path) -> Result<(File, String, u32)> {
+    let file = OpenOptions::new()
         .read(true)
         .custom_flags(nix::libc::O_NONBLOCK | nix::libc::O_NOCTTY)
         .open(source)
@@ -1752,7 +1760,19 @@ async fn upload_file(
             reason: "source file must have a valid UTF-8 name".into(),
         })?
         .to_owned();
-    let mode = meta.mode() & 0o777;
+    Ok((file, name, meta.mode() & 0o777))
+}
+
+async fn upload_file(
+    cfg: &ParsedConfig,
+    binding: &HostBinding,
+    source: &Path,
+    remote: &str,
+    force: bool,
+    zstd: bool,
+    cancel: &CancellationToken,
+) -> Result<i32> {
+    let (mut file, name, mode) = open_upload_source(source)?;
 
     let (mut bus, session_id, mut ctrl) = open_verified_node_session(cfg, binding, cancel).await?;
     let op_id = random_digest()?;

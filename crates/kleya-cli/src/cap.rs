@@ -331,8 +331,10 @@ async fn enable_remote_capability(
                     revision: crate::bus::LOCAL_REVISION.to_owned(),
                     restart_mode,
                 };
-                let mut opts = RemoteCoreOptions::default();
-                opts.install_binary_path = Some(verified_path.display().to_string());
+                let opts = RemoteCoreOptions {
+                    install_binary_path: Some(verified_path.display().to_string()),
+                    ..RemoteCoreOptions::default()
+                };
                 let fut = bus.remote_core_with_options(binding.clone(), install_frame, opts);
                 let (updated, reply) = tokio::select! {
                     biased;

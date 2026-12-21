@@ -746,6 +746,39 @@ impl DaemonCoreHandler {
             }
         }
     }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn execute_remote_core_with_target(
+        &self,
+        binding: HostBinding,
+        frame: CoreFrame,
+        fingerprint: Option<&str>,
+        target_endpoint: Option<&IrohEndpointId>,
+        sealer: Option<&dyn ControllerSealer>,
+        install_payload: Option<&[u8]>,
+        router: Arc<BusRouter>,
+    ) -> CoreRpcResult<(HostBinding, CoreFrame)> {
+        binding
+            .validate()
+            .and_then(|()| frame.validate())
+            .map_err(|e| (BusErrorCode::Invalid, e.to_string()))?;
+        let _guard = self.runtime.ctrl_lock.lock().await;
+        let bpath = self.binding_path(&binding);
+        let mut session = self
+            .acquire_fresh_controller_session(
+                binding,
+                &bpath,
+                fingerprint,
+                target_endpoint,
+                sealer,
+                &router,
+            )
+            .await?;
+        let reply = send_controller_core_frame(&mut session, &frame, install_payload).await?;
+        let final_binding = session.binding.clone();
+        self.store_parked_session(session).await;
+        Ok((final_binding, reply))
+    }
 }
 
 fn build_parked_session(
@@ -866,7 +899,7 @@ impl CoreSessionHandler for DaemonCoreHandler {
 
     async fn handle_remote_core_request(
         &self,
-        mut binding: HostBinding,
+        binding: HostBinding,
         frame: CoreFrame,
         options: RemoteCoreOptions,
         router: Arc<BusRouter>,
@@ -908,7 +941,7 @@ impl CoreSessionHandler for DaemonCoreHandler {
         if options.target_endpoint.is_some() && binding.node_endpoint.is_none() {
             return self
                 .execute_remote_core_with_target(
-                    &mut binding,
+                    binding,
                     frame,
                     options.fingerprint.as_ref().map(Blake3Digest::as_str),
                     options.target_endpoint.as_ref(),
@@ -927,41 +960,6 @@ impl CoreSessionHandler for DaemonCoreHandler {
             router,
         )
         .await
-    }
-}
-
-impl DaemonCoreHandler {
-    #[allow(clippy::too_many_arguments)]
-    async fn execute_remote_core_with_target(
-        &self,
-        binding: &mut HostBinding,
-        frame: CoreFrame,
-        fingerprint: Option<&str>,
-        target_endpoint: Option<&IrohEndpointId>,
-        sealer: Option<&dyn ControllerSealer>,
-        install_payload: Option<&[u8]>,
-        router: Arc<BusRouter>,
-    ) -> CoreRpcResult<(HostBinding, CoreFrame)> {
-        binding
-            .validate()
-            .and_then(|()| frame.validate())
-            .map_err(|e| (BusErrorCode::Invalid, e.to_string()))?;
-        let _guard = self.runtime.ctrl_lock.lock().await;
-        let bpath = self.binding_path(binding);
-        let mut session = self
-            .acquire_fresh_controller_session(
-                binding.clone(),
-                &bpath,
-                fingerprint,
-                target_endpoint,
-                sealer,
-                &router,
-            )
-            .await?;
-        let reply = send_controller_core_frame(&mut session, &frame, install_payload).await?;
-        let final_binding = session.binding.clone();
-        self.store_parked_session(session).await;
-        Ok((final_binding, reply))
     }
 }
 

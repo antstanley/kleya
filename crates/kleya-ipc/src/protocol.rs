@@ -594,12 +594,12 @@ pub enum BusRequest {
     /// Execute a `kleya/core/1` control frame against a remote `kleyad`.
     RemoteCoreRequest {
         /// Host binding identifying the remote Node.
-        binding: HostBinding,
+        binding: Box<HostBinding>,
         /// Core control frame to send over `kleya/core/1`.
         frame: CoreFrame,
         /// Optional enrollment, address-hint, and binary-stream parameters.
         #[serde(default, skip_serializing_if = "RemoteCoreOptions::is_empty")]
-        options: RemoteCoreOptions,
+        options: Box<RemoteCoreOptions>,
     },
 }
 
@@ -675,7 +675,7 @@ pub enum BusResponse {
         frame: CoreFrame,
         /// Updated `HostBinding` after enrollment, rekey, or revocation.
         #[serde(default, skip_serializing_if = "Option::is_none")]
-        binding: Option<HostBinding>,
+        binding: Option<Box<HostBinding>>,
     },
     /// Error response on the bus.
     Error {

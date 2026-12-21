@@ -1095,21 +1095,31 @@ async fn dispatch_bus_request(
             binding,
             frame,
             options,
-        } => match core_handler {
-            Some(handler) => handler
-                .handle_remote_core_request(binding, frame, options, Arc::clone(router))
-                .await
-                .map_or_else(
-                    |(code, reason)| BusResponse::Error { code, reason },
-                    |(updated_binding, reply_frame)| BusResponse::RemoteCoreReply {
-                        frame: reply_frame,
-                        binding: Some(updated_binding),
-                    },
-                ),
-            None => BusResponse::Error {
-                code: BusErrorCode::NotFound,
-                reason: "remote core request handler unavailable".into(),
-            },
+        } => handle_remote_core_bus_request(*binding, frame, *options, router, core_handler).await,
+    }
+}
+
+async fn handle_remote_core_bus_request(
+    binding: HostBinding,
+    frame: CoreFrame,
+    options: RemoteCoreOptions,
+    router: &Arc<BusRouter>,
+    core_handler: Option<&Arc<dyn CoreSessionHandler>>,
+) -> BusResponse {
+    match core_handler {
+        Some(handler) => handler
+            .handle_remote_core_request(binding, frame, options, Arc::clone(router))
+            .await
+            .map_or_else(
+                |(code, reason)| BusResponse::Error { code, reason },
+                |(updated_binding, reply_frame)| BusResponse::RemoteCoreReply {
+                    frame: reply_frame,
+                    binding: Some(Box::new(updated_binding)),
+                },
+            ),
+        None => BusResponse::Error {
+            code: BusErrorCode::NotFound,
+            reason: "remote core request handler unavailable".into(),
         },
     }
 }
