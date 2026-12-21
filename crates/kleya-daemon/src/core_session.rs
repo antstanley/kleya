@@ -39,9 +39,8 @@ pub async fn serve_core_session<
     binding_path: &Path,
 ) -> Result<()> {
     loop {
-        let frame = match ch.receive().await {
-            Ok(f) => f,
-            Err(_) => return Ok(()),
+        let Ok(frame) = ch.receive().await else {
+            return Ok(());
         };
         let reply = match frame {
             CoreFrame::Park => CoreFrame::Parked,
@@ -383,6 +382,7 @@ mod tests {
     use tokio::sync::mpsc;
 
     #[tokio::test]
+    #[allow(clippy::too_many_lines)]
     async fn capability_control_forwards_opaque_bytes_verbatim_without_parsing() -> Result<()> {
         let tmp = tempfile::tempdir_in("/tmp")?;
         let cap_sock = tmp.path().join("space-demo.sock");

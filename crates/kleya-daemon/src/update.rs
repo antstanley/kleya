@@ -24,11 +24,11 @@ use tokio::process::Command;
 /// Maximum binary size accepted during self-update (256 MiB).
 pub const BINARY_MAX: u64 = 256 * 1024 * 1024;
 /// Probation window after an atomic self-update (2 minutes).
-pub const PROBATION: Duration = Duration::from_secs(120);
+pub const PROBATION: Duration = Duration::from_mins(2);
 /// Extra startup grace beyond probation before watchdog forces exit.
 const STARTUP_GRACE: Duration = Duration::from_secs(30);
-const OFFER_TIMEOUT: Duration = Duration::from_secs(900);
-const BODY_TIMEOUT: Duration = Duration::from_secs(1800);
+const OFFER_TIMEOUT: Duration = Duration::from_mins(15);
+const BODY_TIMEOUT: Duration = Duration::from_mins(30);
 const CHUNK_BYTES: usize = 64 * 1024;
 const TEXT_MAX: usize = 255;
 const ACCEPTED: u8 = 0;
