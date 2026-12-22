@@ -103,7 +103,7 @@ Single function `exit_code::code_for(&Error) -> i32` in [exit_code.rs](../crates
 
 See the [complete status table](07-error-model.md#exit-code-mapping).
 
-Any clap parse error exits 2 via clap's own error path before `code_for` is reached.
+Any clap parse error exits 2 before `code_for` is reached. `kleya` prints clap's help, version and usage errors itself, through [output.rs](../crates/kleya-cli/src/output.rs).
 
 ---
 
@@ -113,6 +113,9 @@ Any clap parse error exits 2 via clap's own error path before `code_for` is reac
 - `--log-format json` changes the formatter only. See [logging filters](architecture-principles.md#logging-shape).
 - Confirmation prompts (`terminate` and `update` without `--yes`) write to **stderr** and read one line from stdin. Only trimmed `y` or `yes`, ignoring ASCII case, confirms. Blank input or EOF declines (`UserAborted`, 10). The second question of `terminate` is asked only when stdin and stderr are both terminals, has a time limit, and discards input typed before it appeared.
 - Errors are rendered via `tracing::error!(error = %e)` and the process exits with `code_for(&e)`.
+- Every result line, prompt and diagnostic is escaped as described in [Text from other hosts](design-guidelines.md#text-from-other-hosts). List columns are separated by single tabs, and a value never contains a raw tab or line feed.
+- Results, diagnostics, help and usage errors carry no color. Redirected and interactive output have the same bytes, except that help wraps at the terminal's width.
+- If a result, prompt, help text or usage error cannot be written, for example because the reader of a pipe has exited, the command returns `Io` (74). The error says that the output was lost. A question that cannot be shown is never taken as answered. A command that changes several things completes them all before it returns that status, and a failure of the action itself takes precedence over it. A log line or progress hint on stderr that cannot be written is dropped and changes nothing else.
 - Foreground `kleya node exec`, `kleya node harness`, and `kleya space exec` reserve stdout for child bytes and return child exit status (or `128 + signal`) directly.
 - All structured `--json` subcommands emit versioned `{ "version": "1", ... }` JSON envelopes (`JsonList` or `JsonData`, matching `CliEnvelope`) on stdout while writing prompts, consent summaries, progress, and `tracing` diagnostics exclusively to stderr. `kleya list --json` emits `ProviderNode` items; `kleya cap list --json`, `kleya node provider list --json`, `kleya space ws list --json`, and `kleya space artifact list --json` emit `CliEnvelope` list items; and `kleya node revoke --json`, `kleya space status --json`, `kleya space verify-commit --json`, and `kleya update --json` emit `CliEnvelope` single-record `data` payloads.
 

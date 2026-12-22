@@ -29,6 +29,7 @@ use std::{
     time::{Duration, Instant},
 };
 
+mod display_text;
 mod terminate;
 
 fn kleya_bin() -> &'static str {
@@ -981,6 +982,20 @@ async fn full_cli_to_kleyad_to_noded_loopback_e2e() {
         assert_eq!(fs::read(&dst_file).unwrap(), payload);
         assert!(!part_file.exists());
 
+        // 9b. What a process on the Node writes arrives as it is.
+        let kleya = |args: &[&str]| {
+            let mut cmd = Command::new(kleya_bin());
+            cmd.env("HOME", &home)
+                .env("KLEYA_RUNTIME_DIR", &ctrl_run)
+                .env("KLEYA_PEER_DIRECT_ADDRS", &direct_addrs_env)
+                .env("KLEYA_ALLOW_REVISION_MISMATCH", "1")
+                .args(["--config", &cfg_str])
+                .args(args)
+                .stdin(Stdio::null());
+            cmd
+        };
+        display_text::streams::check(&kleya, &node_home, &work_dir);
+
         // 10. `kleya node revoke` revokes the binding here and then on the Node. Once the Node
         // has acknowledged, repeating the command tells it nothing.
         let mut lines = String::from("revoked node 'studio' (closed 1 sessions)\n");
@@ -1570,6 +1585,15 @@ fn put_binaries(bin_dir: &Path, kleyad_magic: &[u8]) {
 /// Run `kleya node update` with `kleyad` in `bin_dir` starting with `kleyad_magic`. The local
 /// `kleyad` announces `local` and gives the answers of `script` in turn.
 async fn run_node_update(kleyad_magic: &[u8], local: &str, script: Vec<BusResponse>) -> UpdateRun {
+    run_node_update_into(Stdio::piped(), kleyad_magic, local, script).await
+}
+
+async fn run_node_update_into(
+    stdout: Stdio,
+    kleyad_magic: &[u8],
+    local: &str,
+    script: Vec<BusResponse>,
+) -> UpdateRun {
     let (tmp, bin_dir, run_dir, cfg_path) = setup_env_dir();
     put_binaries(&bin_dir, kleyad_magic);
     let bindings = tmp.path().join("bindings");
@@ -1602,7 +1626,11 @@ async fn run_node_update(kleyad_magic: &[u8], local: &str, script: Vec<BusRespon
         .arg("--config")
         .arg(&cfg_path)
         .args(["node", "update", UPDATED_NODE])
-        .output()
+        .stdout(stdout)
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap()
+        .wait_with_output()
         .await
         .unwrap();
     UpdateRun {

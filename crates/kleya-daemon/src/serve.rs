@@ -71,6 +71,7 @@ pub fn resolve_state_dir(override_dir: Option<&Path>, system_node: bool) -> Resu
 
 /// Print the composite v3 BLAKE3 host fingerprint (`kleya 2026-12-21 host fingerprint v3`)
 /// for an existing durable host identity without silently creating keys.
+#[allow(clippy::print_stdout)] // The fingerprint consists of hexadecimal digits.
 pub fn print_fingerprint(state_dir: Option<&Path>, system_node: bool) -> Result<()> {
     let dir = resolve_state_dir(state_dir, system_node)?;
     let identity = HostIdentity::load_or_create(&dir, false)?;

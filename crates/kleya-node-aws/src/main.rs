@@ -4,22 +4,37 @@
 //! writes all diagnostics exclusively to stderr. Run with the single argument
 //! `--version` it prints its name and version and exits without reading stdin.
 
+use kleya_core::display_text::{escape_panics, EscapedWriter};
 use kleya_node_aws::rpc::{serve_rpc, AwsBackend};
 use std::sync::Arc;
 use tokio::io::BufReader;
 use tokio_util::sync::CancellationToken;
 use tracing_subscriber::EnvFilter;
 
+/// The log on stderr. An event can quote another host, so each is written as one escaped line.
+#[allow(clippy::disallowed_methods)] // The writer escapes what reaches stderr.
+fn log_writer() -> EscapedWriter<std::io::Stderr> {
+    EscapedWriter::new(std::io::stderr())
+}
+
+/// Print the name and version that are part of this program.
+#[allow(clippy::print_stdout)] // They hold nothing that needs an escape.
+fn print_version() {
+    println!("kleya-node-aws {}", env!("CARGO_PKG_VERSION"));
+}
+
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> std::process::ExitCode {
+    escape_panics(log_writer);
     let args: Vec<_> = std::env::args_os().skip(1).take(2).collect();
     if matches!(args.as_slice(), [only] if only == "--version") {
-        println!("kleya-node-aws {}", env!("CARGO_PKG_VERSION"));
+        print_version();
         return std::process::ExitCode::SUCCESS;
     }
     let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("warn"));
     tracing_subscriber::fmt()
-        .with_writer(std::io::stderr)
+        .with_writer(log_writer)
+        .log_internal_errors(false)
         .with_env_filter(filter)
         .json()
         .init();
@@ -45,6 +60,7 @@ async fn main() -> std::process::ExitCode {
 
     let backend = Arc::new(AwsBackend);
     let stdin = BufReader::new(tokio::io::stdin());
+    #[allow(clippy::disallowed_methods)] // The RPC replies, which kleya reads.
     let stdout = tokio::io::stdout();
 
     match serve_rpc(backend, stdin, stdout, shutdown).await {

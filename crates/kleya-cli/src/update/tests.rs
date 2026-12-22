@@ -113,22 +113,18 @@ fn only_a_release_that_is_not_older_or_a_named_one_applies() -> Result<()> {
     Ok(())
 }
 
-#[test]
-fn nothing_is_replaced_without_a_yes_and_never_unasked() {
-    let never = || -> Result<bool> { Err(failed("asked")) };
-    assert!(agree(true, false, never).is_ok());
-    assert!(agree(true, true, never).is_ok());
+#[tokio::test]
+async fn nothing_is_replaced_without_a_yes_and_never_unasked() {
+    let never = || async { Err::<bool, _>(failed("asked")) };
+    assert!(agree(true, false, never()).await.is_ok());
+    assert!(agree(true, true, never()).await.is_ok());
     // No terminal and no flag: refused, and the question is never put.
-    assert!(matches!(
-        agree(false, false, never),
-        Err(Error::ConfigInvalid { .. })
-    ));
-    assert!(agree(false, true, || Ok(true)).is_ok());
-    assert!(matches!(
-        agree(false, true, || Ok(false)),
-        Err(Error::UserAborted)
-    ));
-    assert!(agree(false, true, never).is_err());
+    let refused = agree(false, false, never()).await;
+    assert!(matches!(refused, Err(Error::ConfigInvalid { .. })));
+    assert!(agree(false, true, async { Ok(true) }).await.is_ok());
+    let declined = agree(false, true, async { Ok(false) }).await;
+    assert!(matches!(declined, Err(Error::UserAborted)));
+    assert!(agree(false, true, never()).await.is_err());
 }
 
 #[test]
@@ -425,7 +421,7 @@ async fn each_binary_is_compared_by_its_own_version() -> Result<()> {
     let hits = |all: Vec<String>| all.iter().filter(|p| p.starts_with("/dl/")).count();
     let before = hits(server.hits());
     let done = update_in(&o, &source, TARGET, Some(&exe), dir.path()).await?;
-    assert_eq!(done, None);
+    assert!(done.is_none());
     assert_eq!(hits(server.hits()), before);
     assert_eq!(contents(dir.path())?, after);
     Ok(())

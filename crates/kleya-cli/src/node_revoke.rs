@@ -4,7 +4,7 @@ use crate::{
     bindings::BindingStore,
     bus::{resolve_runtime_paths, KleyadBus},
     envelope::{print_json_data, NodeRevocation},
-    space,
+    output, space,
 };
 use kleya_core::{Error, ParsedConfig, Result};
 use kleya_ipc::{BusErrorCode, CoreFrame, HostBinding, HostBindingState, RemoteCoreOptions};
@@ -27,11 +27,11 @@ pub async fn run(
     let outcome = revoke(cfg, binding, json, cancel).await;
     let never_paired = matches!(outcome, Err(Error::ConfigInvalid { .. }));
     if !never_paired && space::any_space_configured() {
-        eprintln!(
+        output::hint(format_args!(
             "the Space grants of node '{}' stay valid until they expire; \
              kleya node revoke does not end them",
             binding.host_id
-        );
+        ));
     }
     outcome.map(|()| 0)
 }
@@ -49,12 +49,15 @@ async fn revoke(
         Err(e @ Error::ConfigInvalid { .. }) => return Err(e),
         Err(e) => return Err(unconfirmed(&e, marked.err().as_ref())),
     };
-    if !json {
-        println!(
+    // Whether or not anybody reads this, the revocation goes on.
+    let shown = if json {
+        Ok(())
+    } else {
+        output::line(format_args!(
             "revoked node '{}' (closed {closed_sessions} sessions)",
             revoked.host_id
-        );
-    }
+        ))
+    };
     // kleyad can know more than the local binding: a pairing, or an earlier acknowledgement.
     marked
         .and_then(|()| store.revoke_machine(&revoked))
@@ -74,7 +77,8 @@ async fn revoke(
             Err(reason) => Some(reason),
         }
     };
-    report(&revoked, closed_sessions, reason, json)
+    report(&revoked, closed_sessions, reason, json)?;
+    shown
 }
 
 /// The local step in `kleyad`. `ConfigInvalid` means that the Node was never paired, and nothing
@@ -143,7 +147,7 @@ fn report(
             r
         }
     });
-    if json {
+    let shown = if json {
         let node_endpoint = revoked.node_endpoint.clone();
         print_json_data(&NodeRevocation {
             host_id: revoked.host_id.clone(),
@@ -152,12 +156,15 @@ fn report(
             closed_sessions,
             node_acknowledged: reason.is_none(),
             reason: reason.clone(),
-        })?;
+        })
     } else if reason.is_none() {
-        println!("node acknowledged the revocation");
-    }
+        output::line("node acknowledged the revocation")
+    } else {
+        Ok(())
+    };
     let node = revoked.host_id.clone();
-    reason.map_or(Ok(()), |reason| {
+    // That the Node does not know matters more than that nobody reads the result.
+    reason.map_or(shown, |reason| {
         Err(Error::RevokeNotAcknowledged { node, reason })
     })
 }

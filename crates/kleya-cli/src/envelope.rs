@@ -1,5 +1,6 @@
 //! Canonical CLI structured output types and versioned `CliEnvelope` writers.
 
+use crate::output;
 use kleya_core::{
     remote::Enrollment, AlpnName, Blake3Digest, CapabilityName, Error, IrohEndpointId, JsonData,
     JsonList, PluginName, Result,
@@ -80,16 +81,14 @@ pub struct NodeRevocation {
 pub fn print_json_list<T: Serialize>(items: &[T]) -> Result<()> {
     let json = serde_json::to_string_pretty(&JsonList::new(items))
         .map_err(|e| Error::Io(std::io::Error::other(e)))?;
-    println!("{json}");
-    Ok(())
+    output::document(&(json + "\n"))
 }
 
 /// Print a versioned `{ "version": "1", "data": {...} }` JSON envelope to stdout.
 pub fn print_json_data<T: Serialize>(data: &T) -> Result<()> {
     let json = serde_json::to_string_pretty(&JsonData::new(data))
         .map_err(|e| Error::Io(std::io::Error::other(e)))?;
-    println!("{json}");
-    Ok(())
+    output::document(&(json + "\n"))
 }
 
 #[cfg(test)]

@@ -34,6 +34,12 @@ When `kleyad` does not start, `kleya` now reports its exit status and how to see
 
 **Breaking change.** `kleya terminate --yes` no longer terminates a Node whose Spaces did not confirm that their edits are stored. It names them and asks, for at most 60 seconds, and exits with status 10 if there is no terminal. Scripts that accept the loss add `--discard-unflushed`. See [`kleya terminate`](docs/cli-reference.md#kleya-terminate).
 
+**Text from a Node, a plugin or a bucket can no longer control your terminal.** `kleya` shows control characters and bidirectional controls in names, reasons and paths [as escapes such as `\u001b` and `\n`](docs/cli-reference.md#stream----json-output-contract), in results, prompts and logs. Text in any language is unchanged, `--json` still gives the exact values, and the output of `connect`, `node exec`, `node harness`, `node apply` and `space exec` is passed through as before. The daemons and `kleya-node-aws` escape their logs too. Logs, help and usage errors no longer have color.
+
+`kleya` now checks every message it receives and refuses an invalid one with exit status 74, without quoting it. Two exit statuses change for scripts. An invalid reply of a compute or session provider returns 74 instead of 2. Output that cannot be written, for example into a closed pipe, returns 74 instead of 101, or instead of 0 for `--help`.
+
+`node exec`, `node harness` and `connect` no longer lose the end of the output when the program that reads it is slow, such as a pager, and no longer report success if output was lost. They end when the remote program ends, without waiting for a key press or the end of the input.
+
 Releases now carry the [agent skill](README.md#agent-skill-optional) as `using-kleya.skill` and its installer as `install-skill.sh`. No release up to `v0.1.0-rc.6` has them, so the documented `install-skill.sh` URL was not found. The installer now takes the skill from its own release. It used to ask for the latest release that is not a prerelease, and there is none.
 
 The shell installer now installs on Amazon Linux 2023, x86_64 and aarch64. It required glibc 2.35 and refused Amazon Linux 2023's 2.34, although the binaries need no newer than 2.34. It now requires 2.34, and a release fails if a Linux binary would need more.

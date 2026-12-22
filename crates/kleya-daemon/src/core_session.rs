@@ -10,7 +10,10 @@ use crate::{
 };
 use async_trait::async_trait;
 use base64::{engine::general_purpose::STANDARD, Engine as _};
-use kleya_core::{remote::Enrollment, AlpnName, Blake3Digest, Error, IrohEndpointId, Result};
+use kleya_core::{
+    limits::REMOTE_REASON_CHARS_MAX, remote::Enrollment, AlpnName, Blake3Digest, Error,
+    IrohEndpointId, Result,
+};
 use kleya_ipc::{
     BusErrorCode, CoreErrorCode, CoreFrame, HostBinding, HostBindingState, RemoteCoreOptions,
     FRAME_MAX,
@@ -318,7 +321,8 @@ fn sanitize_reason(err: &Error) -> String {
         Error::Io(e) => e.kind().to_string(),
         _ => "internal error".into(),
     };
-    let cleaned: String = text.chars().filter(|c| !c.is_control()).take(200).collect();
+    let visible = text.chars().filter(|c| !c.is_control());
+    let cleaned: String = visible.take(REMOTE_REASON_CHARS_MAX).collect();
     if cleaned.is_empty() {
         "internal error".into()
     } else {
@@ -1071,6 +1075,27 @@ mod tests {
     use kleya_net::{identity::HostIdentity, transport::bind_endpoint};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::sync::mpsc;
+
+    #[test]
+    fn a_reason_for_the_controller_is_always_valid() {
+        let long = "é\n".repeat(REMOTE_REASON_CHARS_MAX + 1);
+        for (reason, sent) in [
+            (long.as_str(), "é".repeat(REMOTE_REASON_CHARS_MAX)),
+            ("", "internal error".to_owned()),
+            ("\u{1b}\n\u{9b}", "internal error".to_owned()),
+            ("disk\u{1b}[2J full", "disk[2J full".to_owned()),
+        ] {
+            let invalid = Error::ConfigInvalid {
+                reason: reason.to_owned(),
+            };
+            for error in [invalid, Error::Io(std::io::Error::other(reason))] {
+                let reason = sanitize_reason(&error);
+                assert_eq!(reason, sent);
+                let code = CoreErrorCode::Io;
+                assert!(CoreFrame::Error { code, reason }.validate().is_ok());
+            }
+        }
+    }
 
     #[test]
     fn binding_path_prevents_traversal_and_separates_scopes() -> Result<()> {

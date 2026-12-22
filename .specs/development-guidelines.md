@@ -82,6 +82,11 @@ Avoid production unwrap, expect, panic, todo, unimplemented and dbg calls.
 Explain any exception, including a statically checked regular expression.
 Keep unsafe operations out of domain code.
 
+In `kleya-cli`, print only through [`output.rs`](../crates/kleya-cli/src/output.rs). Pass each list column to `row` as its own field and never put a tab or line feed in a message.
+Keep received text unchanged in errors and records; it is escaped when printed.
+Clippy denies `print!`, `println!`, `eprint!`, `eprintln!` and the standard streams of `std` and Tokio in every crate ([`Cargo.toml`](../Cargo.toml), [`clippy.toml`](../clippy.toml)).
+Outside `output.rs`, allow one of them only on the smallest function or statement that needs it, and say there why the text is safe: a program's own revision, a reply that another program parses, or text already wrapped in `Escaped` or `EscapedWriter`.
+
 ### Naming
 
 Use UpperCamelCase for types, snake_case for functions and modules, and SCREAMING_SNAKE_CASE for constants.

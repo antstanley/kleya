@@ -364,5 +364,8 @@ Any executable named `kleya-node-<provider>` installed in trusted `bin_dir` (val
   - `enrollment-seal` (`delivery_key`, `host_id`, `nonce`, `controller`, `node_endpoint`, `secret_b64`, `provider_config`) → reply `sealed` (`envelope_b64`).
   - `cancel` → abort any in-flight wait and reply `ok` before exiting cleanly on stdin EOF.
 - **Structured errors:** `{"kind":"error","id":<id>,"code":"<code >","message":"..."}` where `code` is one of `config-invalid` (exit `2`), `not-found` (exit `3`), `timeout` (exit `6`), `unmanaged` (exit `9`), `cancelled` (exit `10`), or `provider` (exit `70`).
+- **Text fields:** Names, scopes, summaries, versions, messages and `dry_run_summary` should be single lines. `kleya` shows control characters in them [as escapes](cli-reference.md#stream----json-output-contract), a line feed as `\n`.
+- **Stderr** goes directly to the operator's terminal. Escape control characters there yourself, above all in text that came from a cloud API.
+- **Invalid replies:** A line that is too long, is not the expected JSON or breaks a rule of the schema exits `74`. The message names the plugin and does not quote the line.
 
 See [`crates/node-core/src/provider.rs`](../crates/node-core/src/provider.rs) and [`crates/kleya-node-aws/`](../crates/kleya-node-aws/) for the complete schema and reference implementation.

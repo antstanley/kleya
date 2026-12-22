@@ -2,20 +2,19 @@
 //!
 //! `kleya` links zero `iroh` crates and delegates all mesh transport to `kleyad`.
 
-use kleya_core::{
-    AlpnName, Blake3Digest, CapabilityName, Error, IpcVersion, IrohEndpointId, ParsedConfig, Result,
-};
+use kleya_core::{AlpnName, Blake3Digest, Error, IpcVersion, IrohEndpointId, ParsedConfig, Result};
 use kleya_ipc::{
-    capability_socket_path, claim_stream, connect_verified, read_frame, resolve_runtime_dir,
-    verify_trusted_bin_dir, verify_trusted_executable, write_frame, BusClientKind, BusErrorCode,
-    BusHello, BusRequest, BusResponse, CapabilityDescriptor, CoreFrame, HostBinding,
-    RemoteCoreOptions, StreamClaimToken, StreamDirection, KLEYAD_SOCKET_NAME,
-    KLEYAD_STREAMS_SOCKET_NAME,
+    claim_stream, connect_verified, read_frame, resolve_runtime_dir, verify_trusted_bin_dir,
+    verify_trusted_executable, write_frame, BusClientKind, BusErrorCode, BusHello, BusRequest,
+    BusResponse, CapabilityDescriptor, CoreFrame, HostBinding, RemoteCoreOptions, StreamClaimToken,
+    StreamDirection, KLEYAD_SOCKET_NAME, KLEYAD_STREAMS_SOCKET_NAME,
 };
 use rustix::process::{kill_process, Pid, Signal};
-use serde::{de::DeserializeOwned, Serialize};
+use serde::de::DeserializeOwned;
+use space_core::model::{SpaceIpcRequest, SpaceIpcResponse};
 use std::{
     collections::{HashMap, VecDeque},
+    io,
     path::{Path, PathBuf},
     process::Stdio,
     time::{Duration, Instant},
@@ -86,6 +85,45 @@ impl From<BusFailure> for Error {
     fn from(failure: BusFailure) -> Self {
         map_bus_error(failure.code, &failure.reason)
     }
+}
+
+/// A frame or reply that `sender` got wrong. The message does not repeat any of it.
+///
+/// What `serde_json` and the validators say can quote the input, so it is left out.
+pub(crate) fn invalid_reply(sender: &str, what: &str) -> Error {
+    let message = format!("{sender} sent an invalid {what}");
+    Error::Io(io::Error::new(io::ErrorKind::InvalidData, message))
+}
+
+/// Whether the error is that of [`invalid_reply`], and not that there is no answer.
+pub(crate) fn is_invalid_reply(error: &Error) -> bool {
+    matches!(error, Error::Io(e) if e.kind() == io::ErrorKind::InvalidData)
+}
+
+/// Read a frame and name its sender if it is too large or not a `what`.
+pub(crate) async fn read_frame_from<T: DeserializeOwned>(
+    stream: &mut UnixStream,
+    sender: &str,
+    what: &str,
+) -> Result<T> {
+    read_frame(stream).await.map_err(|e| {
+        if is_invalid_reply(&e) {
+            invalid_reply(sender, what)
+        } else {
+            e
+        }
+    })
+}
+
+async fn read_response(stream: &mut UnixStream) -> Result<BusResponse> {
+    let response: BusResponse = read_frame_from(stream, "the local kleyad", "BusResponse").await?;
+    if let BusResponse::RemoteCoreReply { frame, .. } = &response {
+        let valid = frame.validate();
+        valid.map_err(|_| invalid_reply("the Node's kleyad", "CoreFrame"))?;
+    }
+    let valid = response.validate();
+    valid.map_err(|_| invalid_reply("the local kleyad", "BusResponse"))?;
+    Ok(response)
 }
 
 /// Outcome of asking a running local `kleyad` to stop.
@@ -238,8 +276,7 @@ impl KleyadBus {
         req.validate()?;
         write_frame(&mut self.stream, req).await?;
         loop {
-            let resp: BusResponse = read_frame(&mut self.stream).await?;
-            match resp {
+            match read_response(&mut self.stream).await? {
                 BusResponse::StreamReady {
                     session_id,
                     stream_id,
@@ -281,7 +318,7 @@ impl KleyadBus {
                 let (sess_id, token) = if let Some(queued) = self.pending_uni_claims.pop_front() {
                     queued
                 } else {
-                    match read_frame::<_, BusResponse>(&mut self.stream).await? {
+                    match read_response(&mut self.stream).await? {
                         BusResponse::StreamReady {
                             session_id,
                             direction: StreamDirection::Uni,
@@ -508,26 +545,18 @@ impl KleyadBus {
     }
 }
 
-/// Send a single framed JSON request to a local capability control socket
-/// (`<runtime_dir>/caps/<capability>/<instance>.sock`) and decode its framed response.
-pub async fn send_capability_ipc<Req: Serialize, Resp: DeserializeOwned>(
-    paths: &RuntimePaths,
-    capability: &CapabilityName,
-    instance: &str,
-    req: &Req,
-) -> Result<Resp> {
-    let sock_path = capability_socket_path(&paths.runtime_dir, capability, instance)?;
-    send_unix_ipc(&sock_path, req).await
-}
-
-/// Send a single framed JSON request to an explicit owner-only `0600` Unix socket.
-pub async fn send_unix_ipc<Req: Serialize, Resp: DeserializeOwned>(
-    sock_path: &Path,
-    req: &Req,
-) -> Result<Resp> {
-    let mut stream = connect_verified(sock_path).await?;
-    write_frame(&mut stream, req).await?;
-    read_frame(&mut stream).await
+/// Send one framed request to the control socket of a Space on this host.
+pub(crate) async fn ask_space(
+    socket: &Path,
+    request: &SpaceIpcRequest,
+) -> Result<SpaceIpcResponse> {
+    let mut stream = connect_verified(socket).await?;
+    write_frame(&mut stream, request).await?;
+    let (sender, what) = ("kleya-spaced", "SpaceIpcResponse");
+    let response: SpaceIpcResponse = read_frame_from(&mut stream, sender, what).await?;
+    let valid = response.validate();
+    valid.map_err(|_| invalid_reply(sender, what))?;
+    Ok(response)
 }
 
 /// Stop the running local `kleyad` daemon cleanly.

@@ -7,7 +7,7 @@ use crate::{
     storage::{JobInput, MachineStore},
     terminal, LOCAL_REVISION,
 };
-use kleya_core::{Error, Result};
+use kleya_core::{limits::REMOTE_REASON_CHARS_MAX, Error, Result};
 use kleya_ipc::{
     claim_stream, read_frame, write_frame, BusClient, BusClientKind, BusHello, BusRequest,
     BusResponse, StreamDirection,
@@ -375,7 +375,8 @@ fn sanitize_reason(error: &Error) -> String {
         Error::Io(e) => e.kind().to_string(),
         _ => "internal error".into(),
     };
-    let cleaned: String = text.chars().filter(|c| !c.is_control()).take(200).collect();
+    let visible = text.chars().filter(|c| !c.is_control());
+    let cleaned: String = visible.take(REMOTE_REASON_CHARS_MAX).collect();
     if cleaned.is_empty() {
         "internal error".into()
     } else {
@@ -634,4 +635,29 @@ async fn execute_job(
         }
     }
     Ok(NodeFrame::Finished { status: 0 })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_reason_for_the_controller_is_always_valid() {
+        let long = "é\n".repeat(REMOTE_REASON_CHARS_MAX + 1);
+        for (reason, sent) in [
+            (long.as_str(), "é".repeat(REMOTE_REASON_CHARS_MAX)),
+            ("", "internal error".to_owned()),
+            ("\u{1b}\n\u{9b}", "internal error".to_owned()),
+            ("disk\u{1b}[2J full", "disk[2J full".to_owned()),
+        ] {
+            let invalid = Error::ConfigInvalid {
+                reason: reason.to_owned(),
+            };
+            for error in [invalid, Error::Io(std::io::Error::other(reason))] {
+                let reason = sanitize_reason(&error);
+                assert_eq!(reason, sent);
+                assert!(NodeFrame::Failed { reason }.validate().is_ok());
+            }
+        }
+    }
 }

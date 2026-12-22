@@ -19,6 +19,7 @@ pub mod logging;
 pub mod node;
 pub mod node_revoke;
 pub mod node_update;
+pub mod output;
 pub mod plugin;
 pub mod session;
 pub mod space;

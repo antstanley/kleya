@@ -7,6 +7,7 @@ use crate::{
     dispatch::{ask_within, confirm_or_cancel, Answer},
     exit_code::code_for,
     node::resolve_provider_node_id,
+    output,
     plugin::{
         build_provider_config, resolve_active_provider, resolve_node_provider_binary,
         NodeProviderClient,
@@ -127,7 +128,7 @@ pub async fn run_within(
     client.terminate(target_id.clone(), pcfg, cancel).await?;
     let _ = client.shutdown().await;
     let _ = store.remove(target_id.as_str())?;
-    println!("terminated {target_id}");
+    output::line(format_args!("terminated {target_id}"))?;
     Ok(0)
 }
 
@@ -150,11 +151,13 @@ fn spaces_on(binding: &HostBinding, discard: bool) -> Result<Vec<SpaceName>> {
     }
     let listed = configured_spaces();
     if let Err(err) = &listed {
-        eprintln!("the Spaces configured on this host cannot be listed: {err}");
+        output::hint(format_args!(
+            "the Spaces configured on this host cannot be listed: {err}"
+        ));
         if discard {
             return Ok(Vec::new());
         }
-        eprintln!("add --discard-unflushed to terminate the Node without unmounting any");
+        output::hint("add --discard-unflushed to terminate the Node without unmounting any");
     }
     listed
 }
@@ -178,7 +181,7 @@ async fn release_spaces(
         return Ok(Ok(()));
     }
     for Unconfirmed { space, reason, .. } in &unconfirmed {
-        eprintln!("space '{space}': {reason}");
+        output::hint(format_args!("space '{space}': {reason}"));
     }
     if !args.discard_unflushed {
         let question = loss_question(&args.handle, &unconfirmed);
@@ -251,7 +254,7 @@ async fn unmount_each(
             }
             RemoteUnmount::Unconfirmed { reason, reachable } => (reason, reachable),
         };
-        let mut reason = printable(&reason);
+        let mut reason = shortened(&reason);
         if !reachable {
             lost.get_or_insert_with(|| "the Node cannot be reached".to_owned());
             reason.push_str("; it may not be attached there");
@@ -279,17 +282,18 @@ async fn force_all(
             .await
             .ok_or(Kept::Interrupted)?;
         if let RemoteUnmount::Unconfirmed { reason, .. } = outcome {
-            let reason = printable(&reason);
-            eprintln!("space '{space}': the unmount could not be forced: {reason}");
+            let reason = shortened(&reason);
+            output::hint(format_args!(
+                "space '{space}': the unmount could not be forced: {reason}"
+            ));
         }
     }
     Ok(())
 }
 
-/// Reasons come from the Node, which must not be able to write to the terminal at will.
-fn printable(reason: &str) -> String {
-    let visible = reason.chars().filter(|c| !c.is_control());
-    visible.take(REASON_CHARS_MAX).collect()
+/// A Space on the Node can send a reason of any length. It is escaped when it is printed.
+fn shortened(reason: &str) -> String {
+    reason.chars().take(REASON_CHARS_MAX).collect()
 }
 
 fn loss_question(handle: &str, unconfirmed: &[Unconfirmed]) -> String {
@@ -315,10 +319,10 @@ fn report_kept(handle: &str, kept: Kept, limits: Limits) -> i32 {
         }
         Kept::Interrupted => "interrupted".to_owned(),
     };
-    eprintln!("node '{handle}' was not terminated: {reason}");
-    eprintln!(
+    output::hint(format_args!("node '{handle}' was not terminated: {reason}"));
+    output::hint(
         "repeat the command once the Spaces can unmount, or add --discard-unflushed to accept \
-         that their edits may be lost"
+         that their edits may be lost",
     );
     let node = handle.to_owned();
     code_for(&match kept {
@@ -350,10 +354,10 @@ mod tests {
     }
 
     #[test]
-    fn reasons_from_a_node_cannot_control_the_terminal() {
-        assert_eq!(printable("busy\u{1b}[2K\r\ngone\u{9b}1A"), "busy[2Kgone1A");
+    fn long_reasons_from_a_node_are_cut_short() {
+        assert_eq!(shortened("busy\u{1b}[2K"), "busy\u{1b}[2K");
         for length in [REASON_CHARS_MAX - 1, REASON_CHARS_MAX, REASON_CHARS_MAX + 1] {
-            let printed = printable(&"ä".repeat(length));
+            let printed = shortened(&"ä".repeat(length));
             assert_eq!(printed.chars().count(), length.min(REASON_CHARS_MAX));
         }
     }

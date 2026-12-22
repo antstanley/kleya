@@ -509,7 +509,7 @@
           "properties": {
             "kind": { "const": "error" },
             "code": { "enum": ["invalid", "unauthorized", "not-found", "io"] },
-            "reason": { "type": "string", "minLength": 1 }
+            "reason": { "$ref": "https://kleya.dev/schemas/canonical-types.schema.json#/$defs/RemoteReason" }
           }
         },
         {

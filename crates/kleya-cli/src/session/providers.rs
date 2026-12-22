@@ -17,13 +17,13 @@ type Fields = BTreeMap<String, String>;
 pub(super) struct Git(Vec<(String, String)>);
 
 impl Git {
-    pub(super) fn approve(self, ask: &mut impl FnMut(&str) -> bool) -> Result<Fields> {
+    pub(super) fn approve(self, ask: &mut impl FnMut(&str) -> Result<bool>) -> Result<Fields> {
         let mut fields = Fields::new();
         if self.0.is_empty() {
             return Ok(fields);
         }
         for (key, value) in self.0 {
-            if ask(&format!("Send {key} = {value:?}")) {
+            if ask(&format!("Send {key} = {value:?}"))? {
                 fields.insert(key, value);
             }
         }
