@@ -7,6 +7,21 @@ workflows:
         - 'actions/checkout@v7.0.1'
         - 'dtolnay/rust-toolchain@v1'
         - 'swatinem/rust-cache@v2.9.3'
+    '.github/workflows/docs-ci.yml':
+        - 'actions/checkout@v7.0.1'
+        - 'actions/setup-node@v7.2.0'
+        - 'github/gh-actions-lock@verify/v0.5.1'
+        - 'pnpm/action-setup@v6.1.1'
+    '.github/workflows/docs-release.yml':
+        - 'actions/checkout@v7.0.1'
+        - 'actions/setup-node@v7.2.0'
+        - 'aws-actions/configure-aws-credentials@v6.3.3'
+        - 'pnpm/action-setup@v6.1.1'
+    '.github/workflows/docs-staging.yml':
+        - 'actions/checkout@v7.0.1'
+        - 'actions/setup-node@v7.2.0'
+        - 'aws-actions/configure-aws-credentials@v6.3.3'
+        - 'pnpm/action-setup@v6.1.1'
     '.github/workflows/downloads-ci.yml':
         - 'actions/checkout@v7.0.1'
         - 'actions/setup-node@v7.2.0'

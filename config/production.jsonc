@@ -1,0 +1,105 @@
+{
+  // Production docs site (apps/website) published at https://kleya.dev via
+  // blogwright 0.7.0 + blogwright-analytics 0.7.0.
+  // Lives in the `kleya-prod` AWS account; staging lives in `kleya-nonprod`
+  // (see config/staging.jsonc).
+  "region": "us-east-1",
+
+  // Stable slug used in derived AWS resource names:
+  // production-kleya-<accountId>, production-kleya-gh, production-kleya-analytics, etc.
+  "siteName": "kleya",
+
+  // Value of the `app` tag applied to every created AWS resource across environments.
+  "app": "kleya",
+
+  // Custom domain. The `kleya.dev` Route 53 hosted zone is provisioned out of band
+  // in `kleya-prod`; with `manageDns: true`, `blogwright bootstrap production`
+  // creates ACM validation CNAMEs and Route 53 A/AAAA alias records automatically.
+  "domain": "kleya.dev",
+  "manageDns": true,
+
+  // Local AWS CLI profile for operator commands (`bootstrap`, `status`, `analytics`).
+  // Automatically ignored in GitHub Actions when OIDC exports temporary credentials.
+  "aws": {
+    "profile": "kleya-prod"
+    // Pin once the `kleya-prod` AWS account is created so commands refuse any other account:
+    // "accountId": "123456789012"
+  },
+
+  // The Astro Starlight site lives in apps/website. Inside the Lambda MicroVM,
+  // blogwright runs `pnpm install --frozen-lockfile --prod=false` and `pnpm run build`
+  // in `paths.app` (which runs `sync-docs.mjs` against repo-root `docs/` via `prebuild`)
+  // and publishes `paths.dist`.
+  "paths": {
+    "app": "apps/website",
+    "dist": "apps/website/dist"
+  },
+
+  // Starlight is prerendered static HTML, not a client-side SPA: 404s map to /404.html.
+  "spa": false,
+
+  // Scopes the `production-kleya-gh` GitHub OIDC deploy role trust policy to
+  // `repo:antstanley/kleya:environment:production`.
+  "githubRepo": "antstanley/kleya",
+
+  // Builder MicroVM sizing and idle lifecycle (2 GB covers pnpm install + Astro build).
+  "microvm": {
+    "memory": 2,
+    "maxDurationSeconds": 1800,
+    "idle": {
+      "autoResumeEnabled": false,
+      "maxIdleDurationSeconds": 1500,
+      "suspendedDurationSeconds": 120
+    }
+  },
+
+  // CloudWatch Logs retention: build logs 1 year, CloudFront access logs 90 days.
+  "retention": {
+    "microvmDays": 365,
+    "cloudfrontDays": 90
+  },
+
+  // Keep the workspace manifests, pnpm-lock.yaml, docs/, and apps/website/ in the
+  // MicroVM source zip while excluding VCS metadata, Rust/CDK build outputs, and caches.
+  "sourceIgnore": [
+    ".git/",
+    ".jj/",
+    "target/",
+    "node_modules/",
+    "dist/",
+    ".astro/",
+    "infra/downloads/cdk.out/"
+  ],
+
+  "defaultRootObject": "index.html",
+
+  // Invalidate only changed CloudFront paths (falls back to `/*` above this threshold).
+  "invalidationMaxPaths": 1000,
+
+  // Production is indexable and generates sitemap.xml.
+  "seo": {
+    "robots": "index",
+    "sitemap": "on"
+  },
+
+  // CloudFront response headers policy attached to every response.
+  "headers": {
+    "security": {
+      "hsts": true,
+      "contentTypeOptions": true,
+      "frameOptions": "deny",
+      "referrerPolicy": "strict-origin-when-cross-origin"
+    }
+  },
+
+  // Managed by `blogwright-analytics` (0.7.0): CloudFront access logs routed through
+  // Firehose into an S3 Tables Iceberg table, queried via `blogwright analytics dashboard`.
+  "analytics": {
+    "namespace": "web",
+    "table": "page_views",
+    "bots": "flag",
+    "dashboard": {
+      "port": 4317
+    }
+  }
+}

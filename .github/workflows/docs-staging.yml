@@ -1,0 +1,77 @@
+name: Deploy docs (staging)
+
+# Publishes the Astro Starlight documentation site to https://staging.kleya.dev
+# (in the `kleya-nonprod` AWS account) on every push to `main` touching docs or
+# site config, or on manual dispatch.
+on:
+  push:
+    branches: [main]
+    paths:
+      - "docs/**"
+      - "apps/website/**"
+      - "config/staging.jsonc"
+      - ".github/workflows/docs-staging.yml"
+      - "package.json"
+      - "pnpm-lock.yaml"
+      - "pnpm-workspace.yaml"
+  workflow_dispatch:
+    inputs:
+      refresh:
+        description: Re-upload all site files even if unchanged (--refresh)
+        type: boolean
+        required: false
+        default: false
+
+# Queue staging deploys instead of cancelling so an in-flight Lambda MicroVM
+# build and environment lock are never left behind.
+concurrency:
+  group: deploy-docs-staging
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+  id-token: write
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    # IMPORTANT: Do NOT set a GitHub `environment:` block on this job.
+    # blogwright's `staging-kleya-gh` OIDC role trust policy matches
+    # `repo:antstanley/kleya:ref:refs/heads/main`; adding `environment: staging`
+    # changes the OIDC `sub` claim to `...:environment:staging` and breaks assume-role.
+    steps:
+      - name: Verify AWS_STAGING_DOCS_ROLE_ARN is configured
+        env:
+          ROLE_ARN: ${{ vars.AWS_STAGING_DOCS_ROLE_ARN }}
+        run: |
+          if [ -z "$ROLE_ARN" ]; then
+            echo "error: repository variable AWS_STAGING_DOCS_ROLE_ARN is not set." >&2
+            echo "Bootstrap staging in kleya-nonprod and configure variables per infra/README.md." >&2
+            exit 1
+          fi
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+      - uses: pnpm/action-setup@v6.1.1
+        with:
+          version: 12.29.0
+      - uses: actions/setup-node@v7.2.0
+        with:
+          node-version: 24
+          cache: pnpm
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+      - name: Assume staging deploy role via OIDC
+        uses: aws-actions/configure-aws-credentials@v6.3.3
+        with:
+          role-to-assume: ${{ vars.AWS_STAGING_DOCS_ROLE_ARN }}
+          aws-region: us-east-1
+      - name: Deploy docs to staging
+        env:
+          REFRESH: ${{ inputs.refresh || false }}
+        run: |
+          if [ "$REFRESH" = "true" ]; then
+            pnpm exec blogwright deploy staging --refresh
+          else
+            pnpm exec blogwright deploy staging
+          fi

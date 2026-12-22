@@ -1,0 +1,36 @@
+---
+import DefaultMarkdownContent from "@astrojs/starlight/components/MarkdownContent.astro";
+---
+
+<DefaultMarkdownContent>
+  <slot />
+</DefaultMarkdownContent>
+
+<script>
+  // Overflowing code blocks and reference tables need a keyboard entry point
+  // so users can scroll off-screen content without a pointer device.
+  function labelScrollableRegions() {
+    document.querySelectorAll<HTMLElement>(".sl-markdown-content pre").forEach((block) => {
+      block.tabIndex = 0;
+      if (!block.hasAttribute("aria-label")) {
+        block.setAttribute("aria-label", "Code example");
+      }
+    });
+    document.querySelectorAll<HTMLTableElement>(".sl-markdown-content table").forEach((table) => {
+      table.tabIndex = 0;
+      if (!table.caption && !table.hasAttribute("aria-label")) {
+        const headers = Array.from(table.querySelectorAll("thead th"), (cell) =>
+          cell.textContent?.trim(),
+        )
+          .filter(Boolean)
+          .join(", ");
+        table.setAttribute(
+          "aria-label",
+          headers ? `Reference table: ${headers}` : "Reference table",
+        );
+      }
+    });
+  }
+  labelScrollableRegions();
+  document.addEventListener("astro:page-load", labelScrollableRegions);
+</script>

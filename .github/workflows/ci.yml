@@ -13,6 +13,8 @@ on:
       - ".specs/**"
       - "skills/**"
       - "scripts/**"
+      - "apps/website/**"
+      - "config/**"
       - "infra/**"
       - "install.sh"
       - "package.json"
@@ -24,6 +26,9 @@ on:
       - ".github/workflows/skill-package.yml"
       - ".github/workflows/windows-session.yml"
       - ".github/workflows/downloads-ci.yml"
+      - ".github/workflows/docs-ci.yml"
+      - ".github/workflows/docs-staging.yml"
+      - ".github/workflows/docs-release.yml"
       - ".github/workflows/actions.lock"
   pull_request:
     branches: [main]
