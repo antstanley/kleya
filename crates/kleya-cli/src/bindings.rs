@@ -1,7 +1,7 @@
 //! Owner-only local `HostBinding` trust store (`~/.config/kleya/bindings/`).
 
 use kleya_core::{remote::FRAME_MAX, Error, Result};
-use kleya_ipc::{ensure_private_dir, validate_host_id, HostBinding};
+use kleya_ipc::{ensure_private_dir, validate_host_id, HostBinding, HostBindingState};
 use nix::libc::{O_NOCTTY, O_NOFOLLOW, O_NONBLOCK};
 use std::{
     collections::BTreeMap,
@@ -13,6 +13,17 @@ use std::{
 use zeroize::Zeroizing;
 
 const ALIASES_FILE: &str = "aliases.json";
+const LOCK_FILE: &str = "lock";
+
+/// Refuse a binding that this host has revoked.
+pub(crate) fn refuse_revoked(binding: &HostBinding) -> Result<()> {
+    if binding.state == HostBindingState::Revoked {
+        return Err(Error::ConfigInvalid {
+            reason: format!("node '{}' has been revoked on this host", binding.host_id),
+        });
+    }
+    Ok(())
+}
 
 /// Private local store for [`HostBinding`] records and handle aliases.
 #[derive(Debug, Clone)]
@@ -51,14 +62,43 @@ impl BindingStore {
         Ok(self.dir.join(format!("{host_id}.json")))
     }
 
-    /// Persist a validated [`HostBinding`] atomically with `0600` permissions,
-    /// optionally recording a human-friendly alias handle.
-    pub fn save(&self, binding: &HostBinding, alias: Option<&str>) -> Result<()> {
+    /// Wait for the exclusive lock on writes to this store. Closing the file releases it.
+    fn lock(&self) -> Result<File> {
+        let file = OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .mode(0o600)
+            .custom_flags(O_NOFOLLOW)
+            .open(self.dir.join(LOCK_FILE))?;
+        file.lock()?;
+        Ok(file)
+    }
+
+    /// Write `binding`, unless that would restore a revoked `nonce`. The caller holds the lock.
+    fn write(&self, binding: &HostBinding) -> Result<()> {
         binding.validate()?;
         let path = self.binding_path(&binding.host_id)?;
-        let raw = serde_json::to_vec_pretty(binding).map_err(std::io::Error::other)?;
-        let bytes = Zeroizing::new(raw);
-        write_private_atomic(&self.dir, &path, &bytes)?;
+        let mut next = binding.clone();
+        let revoked = self
+            .read_by_id(&binding.host_id)?
+            .filter(|old| old.nonce == next.nonce && old.state == HostBindingState::Revoked);
+        if let Some(old) = revoked {
+            if next.state != HostBindingState::Revoked {
+                return refuse_revoked(&old);
+            }
+            next.revoke_acknowledged |= old.revoke_acknowledged;
+        }
+        let raw = serde_json::to_vec_pretty(&next).map_err(std::io::Error::other)?;
+        write_private_atomic(&self.dir, &path, &Zeroizing::new(raw))
+    }
+
+    /// Persist a validated [`HostBinding`] atomically with `0600` permissions,
+    /// optionally recording a human-friendly alias handle. A `revoked` binding is never replaced
+    /// with another state under the same `nonce`.
+    pub fn save(&self, binding: &HostBinding, alias: Option<&str>) -> Result<()> {
+        let _lock = self.lock()?;
+        self.write(binding)?;
         if let Some(name) = alias {
             if !name.is_empty() && name != binding.host_id {
                 let mut aliases = self.load_aliases()?;
@@ -67,6 +107,51 @@ impl BindingStore {
             }
         }
         Ok(())
+    }
+
+    /// Mark every paired binding of the machine behind `binding` as revoked. Goes on after a
+    /// failure and returns the first one. Changes nothing for a binding that was never paired.
+    pub fn revoke_machine(&self, binding: &HostBinding) -> Result<()> {
+        if binding.node_endpoint.is_none() {
+            return Ok(());
+        }
+        let _lock = self.lock()?;
+        let mut outcome = Ok(());
+        for entry in fs::read_dir(&self.dir)? {
+            let name = entry?.file_name();
+            let host_id = name.to_str().and_then(|name| name.strip_suffix(".json"));
+            let Some(host_id) = host_id.filter(|id| validate_host_id(id).is_ok()) else {
+                continue;
+            };
+            if name == ALIASES_FILE {
+                continue;
+            }
+            let marked = self.read_by_id(host_id).and_then(|found| match found {
+                Some(mut found)
+                    if found.state == HostBindingState::Paired
+                        && found.node_endpoint == binding.node_endpoint =>
+                {
+                    found.state = HostBindingState::Revoked;
+                    self.write(&found)
+                }
+                _ => Ok(()),
+            });
+            outcome = outcome.and(marked);
+        }
+        outcome
+    }
+
+    /// Load a [`HostBinding`] by exact `host_id` or friendly alias for a command that needs this
+    /// host to trust the Node.
+    pub fn resolve_trusted(&self, handle: &str) -> Result<HostBinding> {
+        let binding = self
+            .resolve(handle)?
+            .ok_or_else(|| Error::InstanceNotFound {
+                name: handle.to_owned(),
+                region: "local-bindings".into(),
+            })?;
+        refuse_revoked(&binding)?;
+        Ok(binding)
     }
 
     /// Load a [`HostBinding`] by exact `host_id` or friendly alias.
@@ -101,6 +186,7 @@ impl BindingStore {
     /// Remove a [`HostBinding`] and any aliases pointing to it.
     pub fn remove(&self, host_id: &str) -> Result<bool> {
         let path = self.binding_path(host_id)?;
+        let _lock = self.lock()?;
         let existed = if path.exists() {
             fs::remove_file(&path)?;
             true
@@ -227,26 +313,104 @@ pub(crate) fn write_private_atomic(dir: &Path, dest: &Path, bytes: &[u8]) -> Res
 mod tests {
     use super::*;
     use kleya_core::{remote::Enrollment, Blake3Digest, IrohEndpointId, PluginName};
-    use kleya_ipc::{HostBindingState, NodeKind};
+    use kleya_ipc::NodeKind;
+
+    fn paired(host_id: &str, endpoint: char) -> Result<HostBinding> {
+        Ok(HostBinding {
+            node_kind: NodeKind::BareMetal,
+            provider: PluginName::new("manual")?,
+            scope: "local".into(),
+            host_id: host_id.into(),
+            nonce: Blake3Digest::new("1".repeat(64))?,
+            delivery_key: None,
+            controller: IrohEndpointId::new("a".repeat(64))?,
+            node_endpoint: Some(IrohEndpointId::new(endpoint.to_string().repeat(64))?),
+            node_pqc: Some(Blake3Digest::new("c".repeat(64))?),
+            pairing_key: Some(Blake3Digest::new("d".repeat(64))?),
+            enrollment: Enrollment::Fingerprint,
+            state: HostBindingState::Paired,
+            revoke_acknowledged: false,
+        })
+    }
+
+    #[test]
+    fn save_never_restores_a_revoked_nonce() -> Result<()> {
+        let tmp = tempfile::tempdir_in("/tmp")?;
+        let store = BindingStore::open_at(tmp.path().join("bindings"))?;
+        let before = paired("box-1", 'b')?;
+        store.save(&before, Some("box"))?;
+        assert_eq!(store.resolve_trusted("box")?, before);
+        let mut revoked = before.clone();
+        revoked.state = HostBindingState::Revoked;
+        revoked.revoke_acknowledged = true;
+        store.save(&revoked, None)?;
+
+        let refused = store.save(&before, Some("other"));
+        assert!(matches!(refused, Err(Error::ConfigInvalid { .. })));
+        assert!(store.resolve("other")?.is_none());
+        assert!(matches!(
+            store.resolve_trusted("box"),
+            Err(Error::ConfigInvalid { .. })
+        ));
+        let mut unaware = revoked.clone();
+        unaware.revoke_acknowledged = false;
+        store.save(&unaware, None)?;
+        assert_eq!(store.resolve("box")?, Some(revoked));
+
+        let mut again = before;
+        again.nonce = Blake3Digest::new("2".repeat(64))?;
+        store.save(&again, None)?;
+        assert_eq!(store.resolve_trusted("box")?, again);
+        Ok(())
+    }
+
+    #[test]
+    fn revoking_a_machine_covers_all_its_handles_and_no_other() -> Result<()> {
+        let tmp = tempfile::tempdir_in("/tmp")?;
+        let dir = tmp.path().join("bindings");
+        let store = BindingStore::open_at(dir.clone())?;
+        for (host_id, endpoint) in [("one", 'b'), ("two", 'b'), ("other", 'e')] {
+            store.save(
+                &paired(host_id, endpoint)?,
+                Some(&format!("alias-{host_id}")),
+            )?;
+        }
+        store.revoke_machine(&paired("one", 'b')?)?;
+        let state = |id| Ok::<_, Error>(store.read_by_id(id)?.map(|b| b.state));
+        assert_eq!(state("one")?, Some(HostBindingState::Revoked));
+        assert_eq!(state("two")?, Some(HostBindingState::Revoked));
+        assert_eq!(state("other")?, Some(HostBindingState::Paired));
+
+        // A file that cannot be read is reported, and the others are revoked all the same.
+        fs::write(dir.join("broken.json"), b"{")?;
+        assert!(store.revoke_machine(&paired("other", 'e')?).is_err());
+        assert_eq!(state("other")?, Some(HostBindingState::Revoked));
+        Ok(())
+    }
+
+    #[test]
+    fn writers_wait_for_the_store_lock() -> Result<()> {
+        let tmp = tempfile::tempdir_in("/tmp")?;
+        let store = BindingStore::open_at(tmp.path().join("bindings"))?;
+        let held = store.lock()?;
+        let (sender, saved) = std::sync::mpsc::channel();
+        let (writer, binding) = (store.clone(), paired("one", 'b')?);
+        let thread = std::thread::spawn(move || sender.send(writer.save(&binding, None).is_ok()));
+        let wait = std::time::Duration::from_millis(200);
+        assert!(saved.recv_timeout(wait).is_err());
+        assert!(store.read_by_id("one")?.is_none());
+        drop(held);
+        assert!(saved.recv().unwrap());
+        thread.join().unwrap().unwrap();
+        assert!(store.read_by_id("one")?.is_some());
+        Ok(())
+    }
 
     #[test]
     fn binding_store_roundtrips_and_resolves_alias() -> Result<()> {
         let tmp = tempfile::tempdir_in("/tmp")?;
         let store = BindingStore::open_at(tmp.path().join("bindings"))?;
-        let binding = HostBinding {
-            node_kind: NodeKind::BareMetal,
-            provider: PluginName::new("manual")?,
-            scope: "local".into(),
-            host_id: "mac-studio-1".into(),
-            nonce: Blake3Digest::new("1".repeat(64))?,
-            delivery_key: None,
-            controller: IrohEndpointId::new("a".repeat(64))?,
-            node_endpoint: Some(IrohEndpointId::new("b".repeat(64))?),
-            node_pqc: Some(Blake3Digest::new("c".repeat(64))?),
-            pairing_key: Some(Blake3Digest::new("d".repeat(64))?),
-            enrollment: Enrollment::Fingerprint,
-            state: HostBindingState::Paired,
-        };
+        let binding = paired("mac-studio-1", 'b')?;
         store.save(&binding, Some("studio"))?;
         assert_eq!(store.resolve("mac-studio-1")?, Some(binding.clone()));
         assert_eq!(store.resolve("studio")?, Some(binding));

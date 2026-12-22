@@ -1,6 +1,6 @@
 # Nodes (`kleya-noded` and `node-provider/v1`) — Design Overview
 
-**Status:** Draft · **Date:** 2026-12-21 · **Owner:** Ant Stanley · **Scope:** nodes
+**Status:** Draft · **Date:** 2026-12-22 · **Owner:** Ant Stanley · **Scope:** nodes
 
 **Read first:** [`../../architecture-principles.md`](../../architecture-principles.md) and [`../../core/specs/03-capability-bus-ipc.md`](../../core/specs/03-capability-bus-ipc.md).
 
@@ -54,7 +54,7 @@ kleya CLI ── stdio JSON-RPC (node-provider/v1) ──▶      kleyad (0 clou
 
 - *Separate pluggable `kleya-noded` binary.* **Isolate the ~4,000+ lines of process, PTY, staging, and file-copy logic in `kleya-noded` behind `kleyad`.** Prevents execution bugs or restarts from dropping `kleyad` or active `kleya-spaced` NFSv3 mounts and removes remote-exec handlers entirely from operator laptops.
 - *Out-of-process stdio JSON-RPC compute provider plugins (`node-provider/v1`).* **Move `aws-sdk-ec2`, `aws-sdk-ssm`, `aws-sdk-iam`, and `aws-sdk-kms` out of `kleya-cli` into `kleya-node-aws`.** Keeps `kleya` thin, lets Spaces ignore compute providers completely, preserves `unsafe_code = "forbid"`, and lets first-party or third-party providers plug in without recompiling `kleya`.
-- *`paired-controller-only` bus auth policy.* **Delegate peer authentication to `kleyad`'s post-quantum `HostBinding` check before accepting any `kleya/node/1` session.** Eliminates duplicated cryptographic verification in `kleya-noded`.
+- *`paired-controller-only` bus auth policy.* **Delegate peer authentication to `kleyad`, which admits a `kleya/node/1` session only from this host's own controller.** Eliminates duplicated cryptographic verification in `kleya-noded`. A Node that this host controls is not a controller and is refused.
 
 **Open questions**
 

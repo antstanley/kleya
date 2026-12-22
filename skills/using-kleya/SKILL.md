@@ -1,6 +1,6 @@
 ---
 name: using-kleya
-description: Use whenever the user wants to launch, enroll, connect to, run commands or coding harnesses on, copy files to/from, list, or terminate a Kleya Node, or create, mount, attach, sync credentials into, or manage an encrypted Kleya Space via the `kleya` CLI — including phrasings like "give me a dev box", "launch a sandbox", "spin up an arm64 Node", "claude code on EC2", "kleya launch", "connect to my Node", "mount a Space", "attach my Space to a Node", "terminate my Node", or diagnosing kleya errors (exit codes 2, 3, 4, 6, 8, 9, 70, 74, 75). Prefer this skill over reaching for raw `aws ec2 …` commands whenever `kleya` can do the job.
+description: Use whenever the user wants to launch, enroll, connect to, run commands or coding harnesses on, copy files to/from, list, or terminate a Kleya Node, or create, mount, attach, sync credentials into, or manage an encrypted Kleya Space via the `kleya` CLI — including phrasings like "give me a dev box", "launch a sandbox", "spin up an arm64 Node", "claude code on EC2", "kleya launch", "connect to my Node", "mount a Space", "attach my Space to a Node", "terminate my Node", or diagnosing kleya errors (exit codes 2, 3, 4, 6, 8, 9, 70, 74, 75, 76). Prefer this skill over reaching for raw `aws ec2 …` commands whenever `kleya` can do the job.
 ---
 
 # Using kleya
@@ -214,6 +214,7 @@ Update the workstation first, then each paired Node with `kleya node update`, be
 | `70` | Compute provider plugin or auth adapter error | Inspect stderr for upstream AWS/provider error |
 | `74` | I/O, IPC, unreachable `kleyad.sock`, revision mismatch, failed/partial `kleya update`, or a pushed binary the Node refused or rolled back | Check `kleya daemon status`; run `kleya node update <handle>` on revision mismatch; after a failed update report what stderr names before retrying |
 | `75` | Space workspace `LeaseFenced` | Another host took over or `strict` offline grace (120s) expired; inspect `ws/.quarantine/` before reattaching |
+| `76` | `node revoke`: the Node is no longer trusted here, but it did not acknowledge | Repeat the command to notify it; do not treat it as still paired |
 | `130` | Cancelled (SIGINT / Ctrl-C) | Stop and ask the user before retrying |
 
 ## Quick reference
@@ -236,7 +237,8 @@ kleya launch [--name <n>] [--instance-type <t>] [--market spot|on-demand]
 kleya list [--json]
 kleya connect <handle>
 kleya terminate <handle> [--yes]
-kleya node configure|apply|exec|harness|terminal|copy|enroll|update|revoke <handle> ...
+kleya node configure|apply|exec|harness|terminal|copy|enroll|update <handle> ...
+kleya node revoke <handle> [--json]         # works when the Node is offline
 
 # Spaces
 kleya space init|mount|unmount|status|ws|attach|scratch|artifact|creds|verify-commit|sign-commit|exec|gc|recover|daemon ...

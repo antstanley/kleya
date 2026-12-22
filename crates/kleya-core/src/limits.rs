@@ -52,6 +52,8 @@ pub const CORE_UPDATE_STARTUP_GRACE_SECONDS: u64 = 30;
 pub const CORE_UPDATE_CONFIRM_SECONDS_MAX: u64 = 240;
 /// CLI: pause after each failed attempt to reach an updated Node.
 pub const CORE_UPDATE_POLL_SECONDS: u64 = 2;
+/// Controller: a revocation notice to a Node in all, with the wait for other requests.
+pub const REVOKE_NOTICE_TIMEOUT_SECONDS: u64 = 30;
 
 const _: () = assert!(LAUNCH_POLL_INTERVAL_SECONDS <= LAUNCH_WAIT_SECONDS_MAX);
 const _: () = assert!(SSH_PROBE_INTERVAL_SECONDS <= SSH_PROBE_TIMEOUT_SECONDS);

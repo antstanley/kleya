@@ -16,6 +16,12 @@ Records in a Space's bucket now count only if the object store received them whi
 
 **Breaking change.** The `kleya/core/1` handshake now also covers the QUIC connection it runs on. A Node built before this change cannot complete it and cannot be updated remotely. Relaunch such a Node, or replace `kleyad` on the host.
 
+**`kleya node revoke` now takes effect on your host first.** It stores the revocation, closes every session with the Node and refuses the Node from then on, and only then tells the Node. It therefore works when the Node is offline or does not answer, and exits with the new status `76` in that case. Repeat the command to tell the Node again. `--json` prints the result. Every other command that needs a paired Node refuses a revoked handle with status 2. See [Revoking a Node](docs/nodes.md#revoking-a-node).
+
+A Node that your host controls can no longer open sessions with a `kleya-noded` on your host. Only the controller of a host can.
+
+When `kleyad` does not start, `kleya` now reports its exit status and how to see the reason. `kleyad` does not start if it cannot read one of its trust records, and names the file.
+
 Releases now carry the [agent skill](README.md#agent-skill-optional) as `using-kleya.skill` and its installer as `install-skill.sh`. No release up to `v0.1.0-rc.6` has them, so the documented `install-skill.sh` URL was not found. The installer now takes the skill from its own release. It used to ask for the latest release that is not a prerelease, and there is none.
 
 The shell installer now installs on Amazon Linux 2023, x86_64 and aarch64. It required glibc 2.35 and refused Amazon Linux 2023's 2.34, although the binaries need no newer than 2.34. It now requires 2.34, and a release fails if a Linux binary would need more.

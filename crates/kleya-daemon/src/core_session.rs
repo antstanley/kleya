@@ -19,12 +19,16 @@ use kleya_net::{
     dials::{Held, Places, Plan, Source, WAITING_DIALS_MAX},
     enroll_helper::{ControllerSealer, EnrollOpener, ProcessControllerSealer, ProcessEnrollOpener},
     handshake::{
-        controller_handshake, node_handshake, ControllerAdmission, ControllerSession, CoreControl,
-        HandshakeFailure,
+        controller_handshake, node_handshake, AdmissionPurpose, ControllerAdmission,
+        ControllerSession, CoreControl, HandshakeFailure,
     },
-    identity::{load_host_binding, random_32, revoke_binding},
+    identity::{load_host_binding, random_32},
     parse_endpoint_id,
-    router::{forward_capability_control, BusRouter, CoreSessionHandler, RemoteCoreAnswer},
+    peers::CoreRegistration,
+    records::{TrustRecord, TrustRecords, NODE_RECORDS_DIR},
+    router::{
+        forward_capability_control, BusRouter, CoreSessionHandler, RemoteCoreAnswer, RevokedHost,
+    },
     transport::{build_endpoint_addr, dial_alpn, heartbeat, CLOSE_DRAIN_TIMEOUT},
     Connection, EndpointId,
 };
@@ -73,7 +77,7 @@ pub async fn serve_core_session<
     services: NodeServices<'_>,
     ch: &mut CoreControl<W, R>,
     binding: &mut HostBinding,
-    binding_path: &Path,
+    record: TrustRecord<'_>,
 ) -> Result<()> {
     loop {
         let Ok(frame) = ch.receive().await else {
@@ -90,16 +94,17 @@ pub async fn serve_core_session<
             continue;
         }
         if matches!(frame, CoreFrame::Revoke) {
-            match revoke_binding(binding, binding_path) {
+            match record.revoke(binding) {
                 Ok(()) => {
                     if let Ok(ep) = parse_endpoint_id(&binding.controller) {
-                        services.router.revoke_peer(&ep);
+                        services.router.revoke_controller(&ep, services.conn);
                     }
                     let _ = ch.send(&CoreFrame::Ok).await;
-                    // The end of the session drops the connection, and the reply with it if it
-                    // is still on its way. The controller closes once it has the reply.
+                    // The controller closes once it has the reply. Closing before that could
+                    // drop a reply that is still on its way.
                     if let Some(conn) = services.conn {
                         let _ = within(CLOSE_DRAIN_TIMEOUT, conn.closed()).await;
+                        conn.close(0u32.into(), b"revoked");
                     }
                     return Ok(());
                 }
@@ -319,17 +324,53 @@ fn sanitize_reason(err: &Error) -> String {
     }
 }
 
-struct ParkedSession {
+/// A connection on which the controller side of the handshake is complete. Its peer has no role.
+pub(crate) struct Greeted {
+    pub(crate) conn: Connection,
+    pub(crate) session: ControllerSession,
+}
+
+impl Greeted {
+    pub(crate) fn reject(self) {
+        self.conn.close(REJECTED_CLOSE_CODE.into(), b"rejected");
+    }
+}
+
+/// A session with a Node of this host, in use by a request or parked.
+pub(crate) struct ParkedSession {
     binding: HostBinding,
     node_revision: String,
-    peer_ep: EndpointId,
     conn: Connection,
     ch: CoreControl,
     heartbeat_abort: AbortHandle,
-    router: Arc<BusRouter>,
+    registration: CoreRegistration,
 }
 
 impl ParkedSession {
+    pub(crate) fn new(
+        binding: HostBinding,
+        greeted: Greeted,
+        registration: CoreRegistration,
+    ) -> Self {
+        let Greeted { conn, session } = greeted;
+        let hb_conn = conn.clone();
+        let hb_task = tokio::spawn(async move {
+            let _ = heartbeat(&hb_conn, true).await;
+        });
+        Self {
+            binding,
+            node_revision: session.node_revision,
+            conn,
+            ch: session.control,
+            heartbeat_abort: hb_task.abort_handle(),
+            registration,
+        }
+    }
+
+    pub(crate) fn peer(&self) -> EndpointId {
+        self.conn.remote_id()
+    }
+
     fn matches_binding(&self, want: &HostBinding) -> bool {
         self.binding.provider == want.provider
             && self.binding.scope == want.scope
@@ -354,17 +395,16 @@ impl ParkedSession {
 impl Drop for ParkedSession {
     fn drop(&mut self) {
         self.heartbeat_abort.abort();
-        self.router.unmark_peer_paired(&self.peer_ep);
         self.conn.close(0u32.into(), b"parked session closed");
     }
 }
 
-struct ControllerRuntime {
+pub(crate) struct ControllerRuntime {
     node_lock: tokio::sync::Mutex<()>,
-    ctrl_lock: tokio::sync::Mutex<()>,
+    pub(crate) ctrl_lock: tokio::sync::Mutex<()>,
     held: Mutex<Held<Connection>>,
     held_notify: Notify,
-    parked: tokio::sync::Mutex<VecDeque<ParkedSession>>,
+    pub(crate) parked: tokio::sync::Mutex<VecDeque<ParkedSession>>,
 }
 
 impl Default for ControllerRuntime {
@@ -397,7 +437,9 @@ pub struct DaemonCoreHandler {
     pub revision: String,
     /// Admit Nodes of other revisions for every frame (`KLEYA_ALLOW_REVISION_MISMATCH=1`).
     pub allow_revision_mismatch: bool,
-    runtime: ControllerRuntime,
+    /// Lock on `binding.json` and `bindings/`.
+    pub(crate) records: TrustRecords,
+    pub(crate) runtime: ControllerRuntime,
 }
 
 impl DaemonCoreHandler {
@@ -417,6 +459,7 @@ impl DaemonCoreHandler {
             boot_id,
             revision: LOCAL_REVISION.to_owned(),
             allow_revision_mismatch: kleya_net::revision::mismatch_allowed(),
+            records: TrustRecords::default(),
             runtime: ControllerRuntime::default(),
         }
     }
@@ -432,7 +475,7 @@ impl DaemonCoreHandler {
         }
         let digest = Blake3Digest::from_bytes(hasher.finalize().as_bytes());
         self.state_dir
-            .join("bindings")
+            .join(NODE_RECORDS_DIR)
             .join(binding.provider.as_str())
             .join(format!("{digest}.json"))
     }
@@ -484,13 +527,12 @@ impl DaemonCoreHandler {
         binding_path: &Path,
         boot: &str,
     ) -> Result<()> {
-        let mut ch = self
+        // The registration ends the controller's role however this session ends.
+        let (mut ch, _registration) = self
             .open_node_session(conn, router, binding, binding_path, boot)
             .await
             .inspect_err(|_| conn.close(REJECTED_CLOSE_CODE.into(), b"rejected"))?;
-        if let Some(pqc) = binding.node_pqc.clone() {
-            router.mark_peer_paired(conn.remote_id(), pqc);
-        }
+        let record = self.records.at(binding_path);
         let services = NodeServices {
             conn: Some(conn),
             router,
@@ -501,15 +543,15 @@ impl DaemonCoreHandler {
         let hb = tokio::spawn(async move { heartbeat(&hb_conn, false).await });
         let hb_abort = hb.abort_handle();
         let res = tokio::select! {
-            r = serve_core_session(services, &mut ch, binding, binding_path) => r,
+            r = serve_core_session(services, &mut ch, binding, record) => r,
             hb_res = hb => hb_res.unwrap_or_else(|_| Ok(())),
         };
         hb_abort.abort();
-        router.unmark_peer_paired(&conn.remote_id());
         res
     }
 
-    /// Complete the handshake with this host's controller, which confirms a pushed `kleyad`.
+    /// Complete the handshake with this host's controller, which confirms a pushed `kleyad`, and
+    /// give the controller its role.
     async fn open_node_session(
         &self,
         conn: &Connection,
@@ -517,7 +559,7 @@ impl DaemonCoreHandler {
         binding: &mut HostBinding,
         binding_path: &Path,
         boot: &str,
-    ) -> Result<CoreControl> {
+    ) -> Result<(CoreControl, CoreRegistration)> {
         let restarting = || failure("kleyad is restarting into an update");
         if self.update_ready() {
             return Err(restarting());
@@ -527,7 +569,7 @@ impl DaemonCoreHandler {
             conn,
             router.identity(),
             binding,
-            binding_path,
+            self.records.at(binding_path),
             boot,
             &self.revision,
             opener.as_deref(),
@@ -537,11 +579,12 @@ impl DaemonCoreHandler {
         if self.update_ready() {
             return Err(restarting());
         }
+        let registration = self.admit_controller(conn, binding, binding_path, router)?;
         if let Some(updater) = &self.updater {
             updater.seat().confirm()?;
         }
         assert_eq!(binding.state, HostBindingState::Paired);
-        Ok(ch)
+        Ok((ch, registration))
     }
 
     async fn try_take_parked_session(&self, want: &HostBinding) -> Option<ParkedSession> {
@@ -566,8 +609,12 @@ impl DaemonCoreHandler {
         }
     }
 
-    async fn store_parked_session(&self, session: ParkedSession) {
+    pub(crate) async fn store_parked_session(&self, session: ParkedSession) {
         let mut parked = self.runtime.parked.lock().await;
+        if !session.registration.is_active() {
+            // The Node was revoked during the request.
+            return;
+        }
         parked.push_back(session);
         while parked.len() > MAX_PARKED_SESSIONS {
             parked.pop_front();
@@ -587,6 +634,9 @@ impl DaemonCoreHandler {
             let reason = "kleyad is restarting into an update";
             return Err((BusErrorCode::Io, reason.into()));
         }
+        if call.frame == CoreFrame::Revoke {
+            return self.notify_revoked(&call, &router).await;
+        }
         let setup = self.runtime.ctrl_lock.lock().await;
         let bpath = self.binding_path(&call.binding);
         let mut session = self.controller_session(&call, &bpath, &router).await?;
@@ -602,11 +652,8 @@ impl DaemonCoreHandler {
         }
 
         let reply = push::request(&mut session.ch, &call.frame).await?;
-        let mut answer = session.answer(reply);
-        if call.frame == CoreFrame::Revoke && answer.frame == CoreFrame::Ok {
-            let _ = revoke_binding(&mut answer.binding, &bpath);
-            router.revoke_peer(&session.peer_ep);
-        } else if session.node_revision == self.revision || self.allow_revision_mismatch {
+        let answer = session.answer(reply);
+        if session.node_revision == self.revision || self.allow_revision_mismatch {
             self.store_parked_session(session).await;
         }
         Ok(answer)
@@ -619,36 +666,27 @@ impl DaemonCoreHandler {
         bpath: &Path,
         router: &Arc<BusRouter>,
     ) -> CoreRpcResult<ParkedSession> {
-        let mut binding = call.binding.clone();
-        if call.enrolls_at().is_none() {
-            if let Ok(Some(persisted)) = load_host_binding(bpath) {
-                if persisted.nonce == binding.nonce {
-                    if persisted.state == HostBindingState::Revoked {
-                        return Err((
-                            BusErrorCode::Unauthorized,
-                            "persisted host binding is revoked".into(),
-                        ));
-                    }
-                    if persisted.state == HostBindingState::Paired {
-                        binding = persisted;
-                    }
-                }
-            }
+        let enrolls = call.enrolls_at().is_some();
+        let mut binding = self.unrevoked_binding(&call.binding, bpath, enrolls, router)?;
+        if !enrolls {
             if let Some(reused) = self.try_take_parked_session(&binding).await {
                 return Ok(reused);
             }
         }
-        self.acquire_fresh_controller_session(binding, call, bpath, router)
-            .await
+        let greeted = self
+            .acquire_fresh_controller_session(&mut binding, call, bpath, router)
+            .await?;
+        self.admit_node(greeted, binding, bpath, router)
     }
 
-    async fn acquire_fresh_controller_session(
+    /// Complete a handshake with the Node of `binding` on a new connection.
+    pub(crate) async fn acquire_fresh_controller_session(
         &self,
-        mut binding: HostBinding,
+        binding: &mut HostBinding,
         call: &CoreCall<'_>,
         bpath: &Path,
         router: &Arc<BusRouter>,
-    ) -> CoreRpcResult<ParkedSession> {
+    ) -> CoreRpcResult<Greeted> {
         if let Some(parent) = bpath.parent() {
             kleya_net::storage::private_dir(parent)
                 .map_err(|e| (BusErrorCode::Io, e.to_string()))?;
@@ -656,7 +694,7 @@ impl DaemonCoreHandler {
 
         // 1. Greet matching held dials scheduled fairly via `Places` (`dials.rs`).
         if let Some(session) = self
-            .try_greet_held_dials(&mut binding, call, bpath, router)
+            .try_greet_held_dials(binding, call, bpath, router)
             .await?
         {
             return Ok(session);
@@ -666,7 +704,7 @@ impl DaemonCoreHandler {
         let known = binding.node_endpoint.as_ref().or(call.target_endpoint);
         if let Some(node_ep) = known.cloned() {
             if let Some(conn) = dial_node(&node_ep, router).await? {
-                if let Some(session) = self.greet(conn, &mut binding, call, bpath, router).await? {
+                if let Some(session) = self.greet(conn, binding, call, bpath, router).await? {
                     return Ok(session);
                 }
             }
@@ -681,7 +719,7 @@ impl DaemonCoreHandler {
                 break;
             }
             if let Some(session) = self
-                .try_greet_held_dials(&mut binding, call, bpath, router)
+                .try_greet_held_dials(binding, call, bpath, router)
                 .await?
             {
                 return Ok(session);
@@ -700,7 +738,7 @@ impl DaemonCoreHandler {
         call: &CoreCall<'_>,
         bpath: &Path,
         router: &Arc<BusRouter>,
-    ) -> CoreRpcResult<Option<ParkedSession>> {
+    ) -> CoreRpcResult<Option<Greeted>> {
         let want_ep = binding
             .node_endpoint
             .as_ref()
@@ -746,22 +784,23 @@ impl DaemonCoreHandler {
         call: &CoreCall<'_>,
         bpath: &Path,
         router: &Arc<BusRouter>,
-    ) -> CoreRpcResult<Option<ParkedSession>> {
+    ) -> CoreRpcResult<Option<Greeted>> {
+        let enrolls = binding.state == HostBindingState::Pending;
         let mut admission = ControllerAdmission {
             binding,
-            binding_path: bpath,
+            record: self.records.at(bpath),
+            purpose: call.purpose(),
             fingerprint: call.fingerprint,
             sealer: call.sealer,
             local_revision: &self.revision,
             allow_revision_mismatch: call.allow_revision_mismatch || self.allow_revision_mismatch,
         };
-        match controller_handshake(&conn, &mut admission).await {
-            Ok(Some(session)) => Ok(Some(build_parked_session(
-                binding.clone(),
-                conn,
-                session,
-                router,
-            ))),
+        let outcome = controller_handshake(&conn, &mut admission).await;
+        if enrolls && binding.state == HostBindingState::Paired {
+            self.accept_paired_again(binding, bpath, &conn.remote_id(), router);
+        }
+        match outcome {
+            Ok(Some(session)) => Ok(Some(Greeted { conn, session })),
             Ok(None) => {
                 conn.close(0u32.into(), b"unmatched");
                 Ok(None)
@@ -813,6 +852,14 @@ impl CoreCall<'_> {
             .filter(|_| self.binding.node_endpoint.is_none())
     }
 
+    fn purpose(&self) -> AdmissionPurpose {
+        if self.frame == CoreFrame::Revoke {
+            AdmissionPurpose::RevocationNotice
+        } else {
+            AdmissionPurpose::Session
+        }
+    }
+
     fn validate(&self) -> CoreRpcResult<()> {
         let invalid = |reason: &str| Err((BusErrorCode::Invalid, reason.to_owned()));
         self.binding
@@ -837,7 +884,7 @@ impl CoreCall<'_> {
             (_, Some(_)) => return invalid("the frame carries no binary"),
             (_, None) => {}
         }
-        if self.binding.state == HostBindingState::Revoked {
+        if self.binding.state == HostBindingState::Revoked && self.frame != CoreFrame::Revoke {
             return Err((
                 BusErrorCode::Unauthorized,
                 "host binding has been permanently revoked".into(),
@@ -867,33 +914,6 @@ async fn dial_node(
     let dial = dial_alpn(router.endpoint(), addr, &alpn);
     let dialed = tokio::time::timeout(CORE_CONNECT_TIMEOUT, dial).await;
     Ok(dialed.ok().and_then(Result::ok))
-}
-
-fn build_parked_session(
-    binding: HostBinding,
-    conn: Connection,
-    session: ControllerSession,
-    router: &Arc<BusRouter>,
-) -> ParkedSession {
-    let peer_ep = conn.remote_id();
-    let pqc = binding
-        .node_pqc
-        .clone()
-        .unwrap_or_else(|| Blake3Digest::from_bytes(&[0u8; 32]));
-    router.mark_peer_paired(peer_ep, pqc);
-    let hb_conn = conn.clone();
-    let hb_task = tokio::spawn(async move {
-        let _ = heartbeat(&hb_conn, true).await;
-    });
-    ParkedSession {
-        binding,
-        node_revision: session.node_revision,
-        peer_ep,
-        conn,
-        ch: session.control,
-        heartbeat_abort: hb_task.abort_handle(),
-        router: Arc::clone(router),
-    }
 }
 
 #[async_trait]
@@ -944,6 +964,14 @@ impl CoreSessionHandler for DaemonCoreHandler {
             held.hold(Instant::now(), source, conn);
         }
         self.runtime.held_notify.notify_waiters();
+    }
+
+    async fn handle_revoke_host(
+        &self,
+        binding: HostBinding,
+        router: Arc<BusRouter>,
+    ) -> CoreRpcResult<RevokedHost> {
+        self.revoke_host(&binding, &router).await
     }
 
     async fn handle_remote_core_request(
@@ -1028,6 +1056,7 @@ mod tests {
             pairing_key: None,
             enrollment: Enrollment::Fingerprint,
             state: HostBindingState::Pending,
+            revoke_acknowledged: false,
         };
         let mut b2 = b1.clone();
         b2.scope = "us-east-1".into();
@@ -1099,9 +1128,9 @@ mod tests {
             pairing_key: Some(Blake3Digest::from_bytes(&[0x22; 32])),
             enrollment: Enrollment::Fingerprint,
             state: HostBindingState::Paired,
+            revoke_acknowledged: false,
         };
         let bpath = tmp.path().join("binding.json");
-        router.mark_peer_paired(id.iroh_id(), id.pqc_digest());
 
         let (c_half, n_half) = tokio::io::duplex(64 * 1024);
         let (c_rx, c_tx) = tokio::io::split(c_half);
@@ -1149,7 +1178,7 @@ mod tests {
                 }
             ));
 
-            // Revoke persists Revoked state, unmarks peer, and closes session
+            // Revoke persists the revoked state and ends the session
             ctrl_ch.send(&CoreFrame::Revoke).await?;
             assert_eq!(ctrl_ch.receive().await?, CoreFrame::Ok);
             Ok::<_, Error>(())
@@ -1161,10 +1190,11 @@ mod tests {
             supervisor: None,
             updater: None,
         };
-        let server = serve_core_session(services, &mut node_ch, &mut binding, &bpath);
+        let records = TrustRecords::default();
+        let record = records.at(&bpath);
+        let server = serve_core_session(services, &mut node_ch, &mut binding, record);
         tokio::try_join!(client, server)?;
         assert_eq!(binding.state, HostBindingState::Revoked);
-        assert!(router.verified_paired_pqc(&id.iroh_id()).is_none());
         assert_eq!(
             load_host_binding(&bpath)?.map(|b| b.state),
             Some(HostBindingState::Revoked)

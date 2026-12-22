@@ -11,7 +11,7 @@ use kleya_core::{AlpnName, Error, Result};
 use kleya_ipc::{resolve_runtime_dir, HostBindingState};
 use kleya_net::{
     identity::{load_host_binding, HostIdentity},
-    parse_endpoint_id,
+    parse_endpoint_id, records,
     router::{BusRouter, BusServer},
     storage,
     transport::{bind_endpoint, build_endpoint_addr, close_endpoint, dial_alpn},
@@ -130,6 +130,8 @@ pub async fn run_daemon(opts: ServeOptions, cancel: CancellationToken) -> Result
     push::sweep(&bin_dir);
 
     let identity = Arc::new(load_verified_daemon_identity(&state_dir)?);
+    // Without every record, this kleyad could not tell which endpoints to refuse.
+    let revoked = records::revoked_nodes(&state_dir)?;
     let endpoint = bind_endpoint(
         identity.transport.clone(),
         vec![AlpnName::core_v1().as_bytes().to_vec()],
@@ -142,6 +144,7 @@ pub async fn run_daemon(opts: ServeOptions, cancel: CancellationToken) -> Result
         Arc::clone(&identity),
         LOCAL_REVISION.to_owned(),
     ));
+    router.refuse_nodes(revoked);
     let supervisor = Arc::new(CapabilitySupervisor::new(
         bin_dir.clone(),
         Arc::new(SystemdUnitController {

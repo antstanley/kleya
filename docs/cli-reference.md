@@ -24,7 +24,7 @@ Global flags apply to every `kleya` subcommand and override environment variable
 - **Stderr:** Diagnostics (`tracing`), confirmation prompts (`[y/N]`), session consent prompts, and progress hints.
 - **`--json` envelopes:** Every `--json` subcommand prints a single versioned JSON document on stdout (`"version": "1"`):
   - List commands (`list --json`, `cap list --json`, `node provider list --json`, `space ws list --json`, `space artifact list --json`) emit `{"version": "1", "items": [...]}` (including when empty).
-  - Single-object commands (`space status --json`, `space verify-commit --json`, `update --check --json`) emit `{"version": "1", "data": {...}}`.
+  - Single-object commands (`node revoke --json`, `space status --json`, `space verify-commit --json`, `update --check --json`) emit `{"version": "1", "data": {...}}`.
 
 ---
 
@@ -232,10 +232,25 @@ Pairs a cloud Node launched with `--enrollment fingerprint` (or switches a pendi
 ### `kleya node revoke`
 
 ```text
-kleya node revoke <HANDLE>
+kleya node revoke <HANDLE> [--json]
 ```
 
-Sends `CoreFrame::Revoke` to a live paired Node, revoking this controller's access and marking the local `HostBinding` as `Revoked`.
+Stops this host trusting a Node, then tells the Node. It works when the Node is offline.
+
+1. `kleya` marks every local binding of that machine as revoked.
+2. The local `kleyad` stores the revocation, closes every open session with the Node, and refuses it from then on. `kleya` prints `revoked node '<HOST_ID>' (closed <N> sessions)`.
+3. `kleyad` tells the Node, for at most 30 seconds. If the Node answers, `kleya` prints `node acknowledged the revocation`.
+
+| Exit code | Meaning | What to do |
+|---|---|---|
+| `0` | Revoked here, and the Node acknowledged now or earlier | Nothing |
+| `76` | Revoked here, but the Node did not acknowledge. This host no longer trusts it | Repeat the command when the Node is reachable, if you want it to know |
+| `74` | A binding could not be stored, or `kleyad` did not confirm. stderr names the step | Repeat the command. If `kleyad` did not confirm, `kleya daemon stop` closes open sessions |
+| `2` | The Node was never paired | Nothing |
+
+`--json` emits one `JsonData` for exit codes `0` and `76` (`host_id`, `node_endpoint`, `closed_sessions`, `node_acknowledged`, `reason`) and nothing otherwise. Ctrl-C ends only the wait for the Node and gives exit code `76`.
+
+Other commands refuse a revoked handle with exit code `2`. `kleya terminate` still accepts it. See [Revoking a Node](nodes.md#revoking-a-node) for pairing again and for the Spaces of the Node.
 
 ### `kleya node copy`
 
@@ -531,6 +546,7 @@ Single mapping in `crates/kleya-cli/src/exit_code.rs`:
 | `70` | `Adapter`, `PluginFailed` | Compute provider plugin or auth adapter error |
 | `74` | `Io` | Local I/O, IPC failure, unreachable `kleyad.sock`, revision mismatch, copy/update verification failure, a release that lacks an installed binary, an update that stopped part way, or a pushed binary that the Node refused, rolled back or never confirmed |
 | `75` | `LeaseFenced` | Active Space workspace lease fenced by higher epoch (`HTTP 412`) or exceeded 120s strict offline grace |
+| `76` | `RevokeNotAcknowledged` | The Node is revoked on this host and its sessions are closed, but it did not acknowledge. Repeat `kleya node revoke` to tell it again |
 | `130` | `Cancelled`, `NodeWaitCancelled` | Cancelled via `SIGINT` / Ctrl-C |
 
 Foreground `kleya connect`, `kleya node exec`, `kleya node harness`, `kleya node apply`, and `kleya space exec` pass through the child process's exit code directly.

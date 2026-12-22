@@ -1,8 +1,8 @@
 //! Canonical CLI structured output types and versioned `CliEnvelope` writers.
 
 use kleya_core::{
-    remote::Enrollment, AlpnName, Blake3Digest, CapabilityName, Error, JsonData, JsonList,
-    PluginName, Result,
+    remote::Enrollment, AlpnName, Blake3Digest, CapabilityName, Error, IrohEndpointId, JsonData,
+    JsonList, PluginName, Result,
 };
 use serde::{Deserialize, Serialize};
 
@@ -61,6 +61,19 @@ pub struct UpdatePlan {
     pub current_version: String,
     pub target_version: String,
     pub entries: Vec<BinaryUpdateEntry>,
+}
+
+/// Result of `kleya node revoke --json`, emitted only when the local revocation is complete.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct NodeRevocation {
+    pub host_id: String,
+    pub node_endpoint: IrohEndpointId,
+    /// Connections to the Node that the command closed.
+    pub closed_sessions: u64,
+    pub node_acknowledged: bool,
+    /// Why the Node did not acknowledge. `None` when it did.
+    pub reason: Option<String>,
 }
 
 /// Print a versioned `{ "version": "1", "items": [...] }` JSON envelope to stdout.

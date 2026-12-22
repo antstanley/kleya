@@ -22,6 +22,9 @@ Run any command with `-v` (debug) or `-vv` (trace) â€” or set `RUST_LOG=debug` â
    ```bash
    kleya daemon stop
    ```
+5. If `kleyad serve` reports `cannot read trust record <FILE>`, restore that file from a backup or delete it. `kleyad` does not start without it, because it could not tell which Node to refuse. If the Node of that record had been revoked, run `kleya node revoke` for it again before anything else.
+
+The error also gives the exit status of a `kleyad` that stopped at once.
 
 ### Long `$HOME` paths and automatic `SUN_LEN` fallback
 
@@ -188,6 +191,10 @@ The Space was created by an earlier release, whose manifest this release cannot 
 2. Update `kleya` and `kleya-spaced`.
 3. Run `kleya space init` with a **new name**, and a new prefix or an empty bucket. The old name would replace the old Space's root key, and a prefix that already has a manifest is refused.
 4. Mount the new Space and copy your work in.
+
+## Exit code `76` (`RevokeNotAcknowledged`)
+
+`kleya node revoke` has revoked the Node on this host and closed its sessions, but the Node did not acknowledge. The reason is on stderr. Your host no longer trusts the Node, so nothing is left to do for its safety. To let the Node know, repeat `kleya node revoke <HANDLE>` when it is reachable. A Node that acted on the notice but whose answer was lost stays silent, and the command keeps exiting `76`.
 
 ## `kleya update` issues
 

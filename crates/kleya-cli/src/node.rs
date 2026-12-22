@@ -2,7 +2,7 @@
 //! over `node-provider/v1` stdio plugins and `kleyad.sock` bridged streams (zero `iroh`).
 
 use crate::{
-    bindings::{read_bounded_file, BindingStore},
+    bindings::{read_bounded_file, refuse_revoked, BindingStore},
     bus::{
         direct_addrs_from_env, resolve_bin_dir, resolve_runtime_paths, KleyadBus, LOCAL_REVISION,
     },
@@ -12,6 +12,7 @@ use crate::{
         NodeKindArg, ProviderCommand, TerminateArgs,
     },
     envelope::{print_json_list, ProviderPluginStatus},
+    node_revoke,
     node_update::{self, UpdateFiles},
     plugin::{
         build_provider_config, discover_node_providers, resolve_active_provider,
@@ -363,6 +364,7 @@ pub async fn run_launch(
         pairing_key: None,
         enrollment,
         state: HostBindingState::Pending,
+        revoke_acknowledged: false,
     };
     let store = BindingStore::open_default()?;
     store.save(&pending, launched.name.as_deref().or(Some(&name)))?;
@@ -715,9 +717,9 @@ pub async fn run_node(
             };
             node_update::run(cfg, &binding, files, cancel).await
         }
-        NodeCommand::Revoke { handle } => {
-            let binding = resolve_binding_for_handle(&handle, cli, cfg, cancel).await?;
-            run_node_revoke(cfg, &binding).await
+        NodeCommand::Revoke { handle, json } => {
+            let binding = resolve_known_binding(&handle, cli, cfg, cancel).await?;
+            node_revoke::run(cfg, &binding, json, cancel).await
         }
     }
 }
@@ -735,16 +737,15 @@ async fn run_node_enroll(
         .map(|s| IrohEndpointId::new(s.trim().to_ascii_lowercase()))
         .transpose()?;
     let store = BindingStore::open_default()?;
+    let known = store.resolve(handle)?;
+    if let Some(existing) = &known {
+        refuse_revoked(existing)?;
+    }
     let paths = resolve_runtime_paths()?;
     let mut bus = KleyadBus::connect_or_start(cfg, &paths).await?;
     let host_info = bus.host_info().await?;
 
-    let pending = if let Some(mut existing) = store.resolve(handle)? {
-        if existing.state == HostBindingState::Revoked {
-            return Err(Error::ConfigInvalid {
-                reason: format!("host binding for '{handle}' has been permanently revoked"),
-            });
-        }
+    let pending = if let Some(mut existing) = known {
         if existing.state == HostBindingState::Pending {
             existing.enrollment = Enrollment::Fingerprint;
             existing.delivery_key = None;
@@ -777,6 +778,7 @@ async fn run_node_enroll(
             pairing_key: None,
             enrollment: Enrollment::Fingerprint,
             state: HostBindingState::Pending,
+            revoke_acknowledged: false,
         }
     };
 
@@ -810,41 +812,13 @@ async fn run_node_enroll(
     Ok(0)
 }
 
-async fn run_node_revoke(cfg: &ParsedConfig, binding: &HostBinding) -> Result<i32> {
-    let paths = resolve_runtime_paths()?;
-    let mut bus = KleyadBus::connect_or_start(cfg, &paths).await?;
-    let (updated_opt, reply) = bus
-        .remote_core_with_options(
-            binding.clone(),
-            CoreFrame::Revoke,
-            RemoteCoreOptions::default(),
-        )
-        .await?;
-    if let CoreFrame::Error { code, reason } = reply {
-        return Err(map_core_error(code, &reason));
-    }
-    let revoked = updated_opt.unwrap_or_else(|| {
-        let mut b = binding.clone();
-        b.state = HostBindingState::Revoked;
-        b
-    });
-    let store = BindingStore::open_default()?;
-    store.save(&revoked, None)?;
-    println!("revoked node '{}'", binding.host_id);
-    Ok(0)
-}
-
 async fn ensure_paired_for_node_session(
     cfg: &ParsedConfig,
     binding: &HostBinding,
     bus: &mut KleyadBus,
     cancel: &CancellationToken,
 ) -> Result<HostBinding> {
-    if binding.state == HostBindingState::Revoked {
-        return Err(Error::ConfigInvalid {
-            reason: format!("host binding for '{}' has been revoked", binding.host_id),
-        });
-    }
+    refuse_revoked(binding)?;
     let provider_config = if binding.state == HostBindingState::Pending {
         if binding.enrollment != Enrollment::Secret {
             return Err(Error::ConfigInvalid {
@@ -1822,7 +1796,20 @@ fn verify_expected_account(binding: &HostBinding, cli: &Cli) -> Result<()> {
 
 /// Resolve a handle to a `HostBinding`, checking local paired bindings first
 /// (so bare-metal/macOS Nodes need ZERO cloud provider plugins!) before consulting a provider.
+/// A revoked handle is refused.
 pub async fn resolve_binding_for_handle(
+    handle: &str,
+    cli: &Cli,
+    cfg: &ParsedConfig,
+    cancel: &CancellationToken,
+) -> Result<HostBinding> {
+    let binding = resolve_known_binding(handle, cli, cfg, cancel).await?;
+    refuse_revoked(&binding)?;
+    Ok(binding)
+}
+
+/// Like [`resolve_binding_for_handle`], but accept a revoked handle.
+async fn resolve_known_binding(
     handle: &str,
     cli: &Cli,
     cfg: &ParsedConfig,

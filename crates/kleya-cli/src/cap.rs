@@ -276,13 +276,7 @@ async fn list_remote_capabilities(
     cfg: &ParsedConfig,
     handle: &str,
 ) -> Result<Vec<CapabilityStatus>> {
-    let store = BindingStore::open_default()?;
-    let binding = store
-        .resolve(handle)?
-        .ok_or_else(|| Error::InstanceNotFound {
-            name: handle.to_owned(),
-            region: "local-bindings".into(),
-        })?;
+    let binding = BindingStore::open_default()?.resolve_trusted(handle)?;
     let paths = resolve_runtime_paths()?;
     let mut bus = KleyadBus::connect_or_start(cfg, &paths).await?;
     let reply = bus
@@ -340,15 +334,6 @@ fn local_push(
         .map_err(|reason| format!("cannot push '{}': {reason}", bin_dir.join(&name).display()))
 }
 
-fn paired(store: &BindingStore, handle: &str) -> Result<HostBinding> {
-    store
-        .resolve(handle)?
-        .ok_or_else(|| Error::InstanceNotFound {
-            name: handle.to_owned(),
-            region: "local-bindings".into(),
-        })
-}
-
 /// Enable a capability on a Node, after pushing the local binary if there is
 /// one the Node can run. If there is none, say so on stderr.
 async fn enable_remote_capability(
@@ -358,7 +343,7 @@ async fn enable_remote_capability(
     cancel: &CancellationToken,
 ) -> Result<()> {
     let store = BindingStore::open_default()?;
-    let mut binding = paired(&store, handle)?;
+    let mut binding = store.resolve_trusted(handle)?;
     let push = local_push(&resolve_bin_dir(cfg)?, cap, binding.node_kind);
     if let Err(reason) = &push {
         eprintln!("no binary was pushed to {handle}: {reason}");
@@ -376,7 +361,7 @@ async fn update_remote_capabilities(
     cancel: &CancellationToken,
 ) -> Result<()> {
     let store = BindingStore::open_default()?;
-    let mut binding = paired(&store, handle)?;
+    let mut binding = store.resolve_trusted(handle)?;
     let bin_dir = resolve_bin_dir(cfg)?;
     let mut ready = Vec::with_capacity(caps.len());
     for cap in caps {
@@ -493,13 +478,7 @@ async fn disable_remote_capability(
     handle: &str,
     cap: &CapabilityName,
 ) -> Result<()> {
-    let store = BindingStore::open_default()?;
-    let binding = store
-        .resolve(handle)?
-        .ok_or_else(|| Error::InstanceNotFound {
-            name: handle.to_owned(),
-            region: "local-bindings".into(),
-        })?;
+    let binding = BindingStore::open_default()?.resolve_trusted(handle)?;
     let paths = resolve_runtime_paths()?;
     let mut bus = KleyadBus::connect_or_start(cfg, &paths).await?;
     let reply = bus
