@@ -82,6 +82,23 @@ Every instance launched by `kleya-node-aws` is tagged `kleya:managed=true` and `
    kleya terminate e2e-smoke --yes
    ```
 
+## Manual `kleyad` update and rollback
+
+Restart and rollback of `kleyad` depend on `kleyad.service`, which the automated tests do not run. Check both on a launched Node, with `kleyad` and `kleya-noded` built for it from a newer commit and with `kleya` and the local `kleyad` built from that same commit:
+
+1. Push a build that exits when it starts. It must report the right revision, or the Node refuses it:
+   ```bash
+   revision=$(kleyad revision)
+   printf '#!/bin/sh\n[ "$1" = revision ] && echo %s && exit 0\nexit 1\n' "$revision" > ./broken-kleyad
+   kleya node update e2e-smoke --core-binary ./broken-kleyad --binary ./kleya-noded
+   ```
+   The command exits `74` after four minutes and names the previous revision. On the Node, `journalctl -u kleyad` shows `restored the previous daemon`, `/opt/kleya/bin/kleyad revision` prints the previous revision, and `/opt/kleya/bin/kleyad.pending` does not exist.
+2. Push the good build:
+   ```bash
+   kleya node update e2e-smoke --core-binary ./kleyad --binary ./kleya-noded
+   ```
+   The command prints both `updated` lines. On the Node, `systemctl show -p MainPID kleyad` is unchanged by the update, and `kleyad.pending` does not exist. Three minutes later the new revision still runs.
+
 ## Orphan cleanup
 
 If an interrupted check leaves an EC2 instance behind, inspect Kleya-managed instances in the target region:

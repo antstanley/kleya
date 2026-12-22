@@ -348,11 +348,14 @@ pub enum NodeCommand {
         #[arg(long)]
         resume: bool,
     },
-    /// Push a verified kleya-noded update to a paired Node
+    /// Update kleyad, then kleya-noded, on a paired Node to the revision of this kleya
     Update {
         /// Paired Node name or host ID
         handle: String,
-        /// Push this Linux executable instead of the matching release
+        /// Push this kleyad, built for the Node, instead of the one in bin_dir
+        #[arg(long, value_name = "FILE")]
+        core_binary: Option<PathBuf>,
+        /// Push this kleya-noded, built for the Node, instead of the one in bin_dir
         #[arg(long, value_name = "FILE")]
         binary: Option<PathBuf>,
     },

@@ -42,6 +42,17 @@ const CAPABILITY_CONTROL_TIMEOUT: Duration = Duration::from_secs(30);
 const UNAUTHORIZED_CLOSE_CODE: u32 = 4;
 const UNKNOWN_ROUTE_CLOSE_CODE: u32 = 5;
 
+/// What a remote Node answered to a `BusRequest::RemoteCoreRequest`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RemoteCoreAnswer {
+    /// Binding after the session, with the values an enrollment or recovery committed.
+    pub binding: HostBinding,
+    /// The Node's answer to the frame.
+    pub frame: CoreFrame,
+    /// Build revision the Node's `kleyad` announced on that session, or `unknown`.
+    pub node_revision: String,
+}
+
 /// Hook implemented by `kleyad` (`kleya-daemon`) to handle `kleya/core/1` sessions
 /// and `BusRequest::RemoteCoreRequest` without coupling `kleya-net` to daemon CLI/update logic.
 #[async_trait]
@@ -56,7 +67,7 @@ pub trait CoreSessionHandler: Send + Sync {
         frame: CoreFrame,
         options: RemoteCoreOptions,
         router: Arc<BusRouter>,
-    ) -> std::result::Result<(HostBinding, CoreFrame), (BusErrorCode, String)>;
+    ) -> std::result::Result<RemoteCoreAnswer, (BusErrorCode, String)>;
 }
 
 struct RegisteredCapability {
@@ -1112,9 +1123,10 @@ async fn handle_remote_core_bus_request(
             .await
             .map_or_else(
                 |(code, reason)| BusResponse::Error { code, reason },
-                |(updated_binding, reply_frame)| BusResponse::RemoteCoreReply {
-                    frame: reply_frame,
-                    binding: Some(Box::new(updated_binding)),
+                |answer| BusResponse::RemoteCoreReply {
+                    frame: answer.frame,
+                    node_revision: answer.node_revision,
+                    binding: Some(Box::new(answer.binding)),
                 },
             ),
         None => BusResponse::Error {

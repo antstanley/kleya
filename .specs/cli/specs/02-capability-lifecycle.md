@@ -56,7 +56,16 @@
    - **`--check` and `--json`.** `--check` prints one line per entry and stops. The confirmation names every binary to be replaced and the target version. With `--json`, stdout carries exactly one `UpdatePlan` in a `CliEnvelope`, printed by `--check` at once and otherwise after the last replacement. Every other message goes to stderr.
    - **Prepare, then replace.** Downloads, verifies, unpacks and stages every binary beside its destination, and requires each staged file to answer `--version` with the target version. Only when all have passed are they renamed into place, `kleya` last. An interrupt before the first rename replaces nothing and returns `UserAborted` (10). The renames are not interruptible.
    - **Partial failure.** If a rename fails, the command stops with `Io` (74) and names the binaries it replaced and those it did not. Running it again completes the update, because each binary's own version decides what is left. If only flushing a directory to disk fails after the last rename, the command returns `Io` (74) too, and says that every new binary is in place.
-   - After replacing anything, stops `kleyad` if idle (leaving active `kleya-spaced` mounts running on their mapped inodes), and reminds the operator that paired Nodes can update via `kleya node update` or `kleya cap update --node`.
+   - After replacing anything, stops `kleyad` if idle (leaving active `kleya-spaced` mounts running on their mapped inodes), and tells the operator to run `kleya node update HANDLE` for each paired Node, which must happen before any other command reaches a Node of another revision.
+6. **`kleya node update HANDLE [--core-binary FILE] [--binary FILE]`** brings `kleyad`, then `kleya-noded`, on a paired Node to the revision of this `kleya`. It needs no revision override. A binding that is not `paired` is refused with `ConfigInvalid` (2).
+   - The local `kleyad` must run the revision of `kleya`. Otherwise the command fails with `Io` (74) and names `kleya daemon stop`.
+   - `CoreFrame::Park` with `allow_revision_mismatch` completes the handshake and returns the Node's `node_revision`. `kleyad` is pushed only if that differs.
+   - `--core-binary` or `bin_dir/kleyad`, and `--binary` or `bin_dir/kleya-noded`, name the files. Every file that will be pushed is checked before the first push: 1 to 268,435,456 bytes, in the executable format of the Node's operating system. A file from `bin_dir` must also pass the [trust check](#trusted-plugin-discovery-capabilitiesbin_dir). A missing, untrusted or unsuitable file is `ConfigInvalid` (2), and the message names the flag to pass.
+   - A push that fails with `io`, or that the Node refuses, ends the command with `Io` (74) and the reason. After `InstallCore` is accepted or fails with `stale`, `kleya` repeats the `Park` request `CORE_UPDATE_POLL_SECONDS` (2) after each failed attempt, for at most `CORE_UPDATE_CONFIRM_SECONDS_MAX` (240) in all. A session that announces any other revision counts as a failed attempt. Only `stale` and `io` errors of these attempts are retried, so a connection lost during the handshake does not end the wait. Any other error does and is reported, for example `unauthorized` when the Node is revoked meanwhile. The answer from the new revision ends the Node's probation. If it does not come, the command fails with `Io` (74), names the revision the Node last announced or says that it did not return, and does not push `kleya-noded`.
+   - `kleya-noded` then travels as `CoreFrame::InstallCapability` with `restart-unit`.
+   - Success prints `updated kleyad on <host_id> from <old> to <new>`, or `kleyad on <host_id> already runs <revision>`, then `updated kleya-noded on <host_id>`.
+   - Interrupting the wait returns `UserAborted` (10). The Node restores its previous `kleyad` unless a controller command reaches it before the probation ends. Running the command again is safe.
+   - Restarting `kleyad` ends open sessions on the Node. Mounted Spaces keep running.
 
 ---
 
@@ -75,7 +84,11 @@
 - *Missing binary is an error, not a warning.* **Refuse the whole update.** The binaries speak one protocol revision, so a partly updated workstation does not work, and a warning is lost in scripts. An operator who no longer wants a binary deletes it and runs the command again.
 - *Compare versions, not revisions.* **`<binary> --version` decides.** It is how `kleya` already compares itself with a release. Two source builds of one version count as equal.
 - *`kleya` is replaced last.* **Its version never runs ahead of the others.** After a failure, `kleya --version` still shows the old release.
+- *One command updates both Node daemons.* **`kleya node update` pushes `kleyad` before `kleya-noded`.** A controller admits only an update to a Node of another revision, so `kleya-noded` cannot be pushed first.
+- *Equal revisions are not pushed.* **Compare revisions, not builds.** Two uncommitted builds of one commit share a revision, so replacing one `kleyad` with the other needs a commit.
+- *Files, not downloads.* **`kleya node update` takes files from `bin_dir` or from flags.** The Node does not report its target triple, so `kleya` cannot choose a release archive for it.
 
 **Open questions**
 
 - `capabilities.auto_install` is parsed but nothing reads it. Should `kleya` install missing binaries through this path when it is set, or should the option go?
+- Should `kleya node update` download the release archives for the Node's target when `bin_dir` holds another platform's binaries? It would need the Node to report its target triple after the handshake. Until then a macOS workstation passes both files for a Linux Node.

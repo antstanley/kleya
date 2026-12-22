@@ -1,6 +1,6 @@
 # 03 — Unix-Socket Capability Bus (`v1`)
 
-**Status:** Draft · **Date:** 2026-12-21 · **Owner:** Ant Stanley · **Scope:** core
+**Status:** Draft · **Date:** 2026-12-22 · **Owner:** Ant Stanley · **Scope:** core
 
 `kleya-ipc` defines the versioned local Unix-socket bus (`ipc_version = 1`) connecting `kleya` (CLI), `kleyad` (Core), and pluggable capability daemons (`kleya-noded`, `kleya-spaced`, and future `kleya-<cap>d`). All framing and stream relaying uses 100% safe Rust (`unsafe_code = "forbid"`).
 
@@ -41,7 +41,11 @@ Send 32-byte claim_token ──────────────▶ Bridges U
   - `HostInfo` — returns local `EndpointId`, `mldsa65` public key digest, composite `BLAKE3` fingerprint, and `kleyad` revision.
   - `DialPeer` / `CloseSession` — opens or closes a per-ALPN QUIC connection to a remote `EndpointId` (with optional `route_key`, `relay_url`, and `direct_addrs` hints), delivering `BusResponse::SessionOpened` carrying a 32-byte `channel_binding` derived from the QUIC TLS 1.3 exporter (`EXPORTER-kleya-cap-v1`) so `capability-e2e` capabilities bind their inner handshakes to the outer QUIC channel without importing `iroh`.
   - `OpenStream` — requests a new bidirectional or unidirectional QUIC stream on an active session and receives `BusResponse::StreamReady` carrying a single-use 32-byte hex `claim_token` (`StreamClaimToken`, 10-second expiry, single claim, rejected on replay).
-  - `RemoteCoreRequest` — lets `kleya` CLI invoke Core control operations (`CoreFrame`) against a remote `kleyad` over a paired `kleya/core/1` session (carrying optional `RemoteCoreOptions` for fingerprint enrollment, target endpoint, provider sealing config, capability binary path, and direct address hints) and receive `BusResponse::RemoteCoreReply` (`CoreFrame::Ok`, `Capabilities`, `CapabilityControlReply`, or `Error`, plus any updated `HostBinding`). In particular, `CoreFrame::CapabilityControl { capability, instance, payload_b64 }` instructs the remote `kleyad` to forward an opaque payload (capped at `FRAME_MAX`) verbatim to the registered capability's `0600` control socket (`<run>/caps/<capability>/<instance>.sock`) and return the raw reply in `CoreFrame::CapabilityControlReply` without parsing or decrypting capability data.
+  - `RemoteCoreRequest` — lets `kleya` CLI invoke Core control operations (`CoreFrame`) against a remote `kleyad` over a paired `kleya/core/1` session (carrying optional `RemoteCoreOptions` for fingerprint enrollment, target endpoint, provider sealing config, the path of the binary to push, revision mismatch admission for `Park` and `InstallCore`, and direct address hints) and receive `BusResponse::RemoteCoreReply` (`CoreFrame::Ok`, `Parked`, `Capabilities`, `CapabilityControlReply`, or `Error`, plus `node_revision`, the revision the Node's `kleyad` announced on that session or `unknown`, and any updated `HostBinding`). In particular, `CoreFrame::CapabilityControl { capability, instance, payload_b64 }` instructs the remote `kleyad` to forward an opaque payload (capped at `FRAME_MAX`) verbatim to the registered capability's `0600` control socket (`<run>/caps/<capability>/<instance>.sock`) and return the raw reply in `CoreFrame::CapabilityControlReply` without parsing or decrypting capability data.
+- **Failed remote requests.** When no `RemoteCoreReply` can be given, the error code says what the Node may have done:
+  - `unauthorized` — the binding is revoked, or the handshake was refused: a wrong proof, signature, fingerprint or frame, or nothing to check a new Node against.
+  - `io` — the Node cannot have acted on the request. No session was reached, the connection was lost or a time limit passed during the handshake, the revisions differ, or the frame or the pushed body was not completely handed to the connection.
+  - `stale` — the frame, and for a push the whole body, was handed to the connection, but no answer came. The Node may have acted on it.
 - **Per-stream bridging invariants:** Each QUIC stream bridges 1:1 to a dedicated `UnixStream` on `kleyad-streams.sock` using 256 KiB copy buffers with natural Tokio backpressure. Closing either side propagates FIN/RESET immediately without disturbing sibling streams or the control connection.
 
 ---
@@ -56,6 +60,7 @@ Send 32-byte claim_token ──────────────▶ Bridges U
 
 - *Versioned `ipc_version` negotiation on local sockets.* **Decouple local IPC compatibility from exact Git revision matching.** Upgrading `kleya` CLI or `kleyad` on disk never breaks communication with running `kleya-spaced` mounts; new mounts adopt the updated binary cleanly.
 - *Stream-claim token over `SCM_RIGHTS` FD passing.* **Bridge each QUIC stream to a fresh `UnixStream` claimed by a 32-byte random token.** Preserves `unsafe_code = "forbid"` cleanly across macOS and Linux while leaving `SCM_RIGHTS` / `memfd` negotiable under a future `ipc_version` if a multi-GB/s local-only capability ever requires it.
+- *Three meanings for a failed remote request.* **`io` when the Node cannot have acted, `stale` when it may have, `unauthorized` when it is not the paired Node.** `kleya node update` waits for a restart only if one is possible, and does not abandon a good update because one connection was lost.
 
 **Open questions**
 

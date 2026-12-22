@@ -56,7 +56,7 @@ enum Command {
         #[arg(long)]
         system_node: bool,
     },
-    /// Print this binary's build revision for self-update verification.
+    /// Print this binary's build revision, as checked before an update.
     Revision,
 }
 

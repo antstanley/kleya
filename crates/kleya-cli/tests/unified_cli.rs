@@ -2,10 +2,11 @@
 
 use kleya_cli::envelope::BinaryUpdateAction;
 use kleya_cli::update::{build_update_plan, plan::installed_binaries, release};
-use kleya_core::{AlpnName, CapabilityName, IpcVersion};
+use kleya_core::{AlpnName, Blake3Digest, CapabilityName, IpcVersion, IrohEndpointId};
 use kleya_ipc::{
-    capability_socket_path, read_frame, write_frame, BusHello, BusRequest, BusResponse,
-    CapabilityAuthPolicy, CapabilityDescriptor, PrivateUnixListener, KLEYAD_SOCKET_NAME,
+    capability_socket_path, read_frame, write_frame, BusErrorCode, BusHello, BusRequest,
+    BusResponse, CapabilityAuthPolicy, CapabilityDescriptor, CoreErrorCode, CoreFrame, HostBinding,
+    HostBindingState, PrivateUnixListener, RestartMode, KLEYAD_SOCKET_NAME,
 };
 use space_core::{
     crypto::verify_space_manifest,
@@ -1266,4 +1267,331 @@ fn space_init_refuses_a_directory_bucket() {
     let output = kleya_in(&tmp, &cfg_path, &args).output().unwrap();
     assert_eq!(output.status.code(), Some(2), "{output:?}");
     assert!(!tmp.path().join("spaces/alpha.json").exists());
+}
+
+/// Outcome of one `kleya node update` against a scripted local `kleyad`.
+struct UpdateRun {
+    code: Option<i32>,
+    stdout: String,
+    stderr: String,
+    /// Kinds of the frames sent to the Node, in order.
+    sent: Vec<&'static str>,
+}
+
+const UPDATED_NODE: &str = "box-1";
+
+/// The Node announced `revision` and answered `frame`.
+fn node_answers(frame: CoreFrame, revision: &str) -> BusResponse {
+    BusResponse::RemoteCoreReply {
+        frame,
+        node_revision: revision.to_owned(),
+        binding: None,
+    }
+}
+
+fn own_host_info(revision: &str) -> BusResponse {
+    BusResponse::HostInfo {
+        endpoint_id: IrohEndpointId::new("a".repeat(64)).unwrap(),
+        pqc_digest: Blake3Digest::new("4".repeat(64)).unwrap(),
+        fingerprint: Blake3Digest::new("5".repeat(64)).unwrap(),
+        revision: revision.to_owned(),
+    }
+}
+
+fn node_fails(code: BusErrorCode) -> BusResponse {
+    BusResponse::Error {
+        code,
+        reason: format!("scripted {code:?}"),
+    }
+}
+
+fn save_paired_binding(dir: &Path) {
+    let digest = |c: &str| Blake3Digest::new(c.repeat(64)).unwrap();
+    let endpoint = |c: &str| IrohEndpointId::new(c.repeat(64)).unwrap();
+    let binding = HostBinding {
+        node_kind: kleya_ipc::NodeKind::BareMetal,
+        provider: kleya_core::PluginName::new("manual").unwrap(),
+        scope: "lab".into(),
+        host_id: UPDATED_NODE.into(),
+        nonce: digest("1"),
+        delivery_key: None,
+        controller: endpoint("a"),
+        node_endpoint: Some(endpoint("b")),
+        node_pqc: Some(digest("2")),
+        pairing_key: Some(digest("3")),
+        enrollment: kleya_core::remote::Enrollment::Fingerprint,
+        state: HostBindingState::Paired,
+    };
+    kleya_cli::bindings::BindingStore::open_at(dir.to_path_buf())
+        .unwrap()
+        .save(&binding, None)
+        .unwrap();
+}
+
+/// Check that a request is complete and return its kind.
+fn frame_kind(request: BusRequest, bin_dir: &Path) -> &'static str {
+    let revision = kleya_cli::bus::LOCAL_REVISION;
+    let BusRequest::RemoteCoreRequest { frame, options, .. } = request else {
+        unreachable!("unexpected request {request:?}");
+    };
+    let pushes = |name: &str, size: u64, blake3: &Blake3Digest| {
+        let path = bin_dir.join(name).canonicalize().unwrap();
+        let bytes = fs::read(&path).unwrap();
+        assert_eq!(options.install_binary_path.as_deref(), path.to_str());
+        assert_eq!(size, bytes.len() as u64);
+        let digest = blake3::hash(&bytes).to_hex();
+        assert_eq!(blake3.as_str(), digest.as_str());
+    };
+    match frame {
+        CoreFrame::Park => {
+            assert!(options.allow_revision_mismatch);
+            "park"
+        }
+        CoreFrame::InstallCore {
+            size,
+            blake3,
+            revision: announced,
+        } => {
+            assert!(options.allow_revision_mismatch);
+            assert_eq!(announced, revision);
+            pushes("kleyad", size, &blake3);
+            "install-core"
+        }
+        CoreFrame::InstallCapability {
+            capability,
+            size,
+            blake3,
+            revision: announced,
+            restart_mode,
+        } => {
+            assert!(!options.allow_revision_mismatch);
+            assert_eq!(
+                (capability.as_str(), announced.as_str()),
+                ("nodes", revision)
+            );
+            assert_eq!(restart_mode, RestartMode::RestartUnit);
+            pushes("kleya-noded", size, &blake3);
+            "install-capability"
+        }
+        other => unreachable!("unexpected frame {other:?}"),
+    }
+}
+
+/// Install a `kleyad` that starts with `kleyad_magic` and a `kleya-noded` for Linux.
+fn put_binaries(bin_dir: &Path, kleyad_magic: &[u8]) {
+    for (name, magic) in [("kleyad", kleyad_magic), ("kleya-noded", ELF)] {
+        let path = bin_dir.join(name);
+        fs::write(&path, [magic, b" new ", name.as_bytes()].concat()).unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+}
+
+/// Run `kleya node update` with `kleyad` in `bin_dir` starting with `kleyad_magic`. The local
+/// `kleyad` announces `local` and gives the answers of `script` in turn.
+async fn run_node_update(kleyad_magic: &[u8], local: &str, script: Vec<BusResponse>) -> UpdateRun {
+    let (tmp, bin_dir, run_dir, cfg_path) = setup_env_dir();
+    put_binaries(&bin_dir, kleyad_magic);
+    let bindings = tmp.path().join("bindings");
+    save_paired_binding(&bindings);
+
+    let listener = PrivateUnixListener::bind(run_dir.join(KLEYAD_SOCKET_NAME)).unwrap();
+    let info = own_host_info(local);
+    let served_bin = bin_dir.clone();
+    let server = tokio::spawn(async move {
+        let mut stream = listener.accept().await.unwrap();
+        let _hello: BusHello = read_frame(&mut stream).await.unwrap();
+        let first: BusRequest = read_frame(&mut stream).await.unwrap();
+        assert_eq!(first, BusRequest::HostInfo);
+        write_frame(&mut stream, &info).await.unwrap();
+        let mut script = script.into_iter();
+        let mut sent = Vec::new();
+        while let Ok(request) = read_frame::<_, BusRequest>(&mut stream).await {
+            sent.push(frame_kind(request, &served_bin));
+            let answer = script.next().unwrap();
+            write_frame(&mut stream, &answer).await.unwrap();
+        }
+        assert_eq!(script.next(), None, "answers left after {sent:?}");
+        sent
+    });
+
+    let out = tokio::process::Command::new(kleya_bin())
+        .env("HOME", tmp.path())
+        .env("KLEYA_RUNTIME_DIR", &run_dir)
+        .env("KLEYA_BINDINGS_DIR", &bindings)
+        .arg("--config")
+        .arg(&cfg_path)
+        .args(["node", "update", UPDATED_NODE])
+        .output()
+        .await
+        .unwrap();
+    UpdateRun {
+        code: out.status.code(),
+        stdout: String::from_utf8(out.stdout).unwrap(),
+        stderr: String::from_utf8(out.stderr).unwrap(),
+        sent: server.await.unwrap(),
+    }
+}
+
+const ELF: &[u8] = b"\x7fELF";
+
+#[tokio::test]
+async fn node_update_replaces_kleyad_then_noded_and_outlasts_failed_attempts() {
+    let new = kleya_cli::bus::LOCAL_REVISION;
+    let run = run_node_update(
+        ELF,
+        new,
+        vec![
+            node_answers(CoreFrame::Parked, "old-rev"),
+            node_answers(CoreFrame::Ok, "old-rev"),
+            node_fails(BusErrorCode::Io),
+            node_fails(BusErrorCode::Stale),
+            node_answers(CoreFrame::Parked, new),
+            node_answers(CoreFrame::Ok, new),
+        ],
+    )
+    .await;
+    assert_eq!(run.code, Some(0), "{}", run.stderr);
+    let expected =
+        format!("updated kleyad on box-1 from old-rev to {new}\nupdated kleya-noded on box-1\n");
+    assert_eq!(run.stdout, expected);
+    let kinds = [
+        "park",
+        "install-core",
+        "park",
+        "park",
+        "park",
+        "install-capability",
+    ];
+    assert_eq!(run.sent, kinds);
+
+    // An answer that was lost after the whole binary had been sent is waited for as well.
+    let run = run_node_update(
+        ELF,
+        new,
+        vec![
+            node_answers(CoreFrame::Parked, "old-rev"),
+            node_fails(BusErrorCode::Stale),
+            node_answers(CoreFrame::Parked, new),
+            node_answers(CoreFrame::Ok, new),
+        ],
+    )
+    .await;
+    assert_eq!(run.code, Some(0), "{}", run.stderr);
+    assert_eq!(run.stdout, expected);
+}
+
+#[tokio::test]
+async fn node_update_skips_kleyad_of_equal_revision() {
+    let new = kleya_cli::bus::LOCAL_REVISION;
+    let script = vec![
+        node_answers(CoreFrame::Parked, new),
+        node_answers(CoreFrame::Ok, new),
+    ];
+    // The local kleyad is for another operating system, which does not matter here.
+    let run = run_node_update(b"\xCF\xFA\xED\xFE", new, script).await;
+    assert_eq!(run.code, Some(0), "{}", run.stderr);
+    let expected = format!("kleyad on box-1 already runs {new}\nupdated kleya-noded on box-1\n");
+    assert_eq!(run.stdout, expected);
+    assert_eq!(run.sent, ["park", "install-capability"]);
+}
+
+#[tokio::test]
+async fn node_update_stops_before_noded_when_kleyad_was_not_replaced() {
+    let new = kleya_cli::bus::LOCAL_REVISION;
+    let refusal = CoreFrame::Error {
+        code: CoreErrorCode::Io,
+        reason: "no space left".into(),
+    };
+    let parked = || node_answers(CoreFrame::Parked, "old-rev");
+    for (script, code, reason) in [
+        (vec![node_answers(refusal, "old-rev")], 74, "no space left"),
+        (vec![node_fails(BusErrorCode::Io)], 74, "scripted Io"),
+        (
+            vec![
+                node_answers(CoreFrame::Ok, "old-rev"),
+                node_fails(BusErrorCode::Unauthorized),
+            ],
+            2,
+            "scripted Unauthorized",
+        ),
+    ] {
+        let expected = 1 + script.len();
+        let script = std::iter::once(parked()).chain(script).collect();
+        let run = run_node_update(ELF, new, script).await;
+        assert_eq!(run.code, Some(code), "{}", run.stderr);
+        assert!(run.stderr.contains(reason), "{}", run.stderr);
+        assert_eq!(run.stdout, "");
+        assert_eq!(run.sent.len(), expected);
+        assert!(!run.sent.contains(&"install-capability"));
+    }
+}
+
+#[tokio::test]
+async fn node_update_checks_files_and_the_local_kleyad_first() {
+    let new = kleya_cli::bus::LOCAL_REVISION;
+    let parked = vec![node_answers(CoreFrame::Parked, "old-rev")];
+    let run = run_node_update(b"\xCF\xFA\xED\xFE", new, parked).await;
+    assert_eq!(run.code, Some(2), "{}", run.stderr);
+    assert!(run.stderr.contains("--core-binary FILE"), "{}", run.stderr);
+    assert_eq!(run.sent, ["park"]);
+
+    let run = run_node_update(ELF, "other-rev", vec![]).await;
+    assert_eq!(run.code, Some(74), "{}", run.stderr);
+    assert!(run.stderr.contains("kleya daemon stop"), "{}", run.stderr);
+    assert_eq!(run.sent.len(), 0);
+}
+
+/// Runs in this process, because the wait of four minutes needs a paused clock.
+#[tokio::test(start_paused = true)]
+async fn node_update_gives_up_on_a_node_that_stays_on_its_revision() {
+    let (tmp, bin_dir, run_dir, _cfg_path) = setup_env_dir();
+    put_binaries(&bin_dir, ELF);
+    let bindings = tmp.path().join("bindings");
+    save_paired_binding(&bindings);
+    let store = kleya_cli::bindings::BindingStore::open_at(bindings).unwrap();
+    let binding = store.resolve(UPDATED_NODE).unwrap().unwrap();
+
+    let paths = kleya_cli::bus::RuntimePaths {
+        runtime_dir: run_dir.clone(),
+        kleyad_sock: run_dir.join(KLEYAD_SOCKET_NAME),
+        streams_sock: run_dir.join("unused.sock"),
+    };
+    let listener = PrivateUnixListener::bind(paths.kleyad_sock.clone()).unwrap();
+    let served_bin = bin_dir.clone();
+    let server = tokio::spawn(async move {
+        let mut stream = listener.accept().await.unwrap();
+        let _hello: BusHello = read_frame(&mut stream).await.unwrap();
+        let mut sent = Vec::new();
+        while let Ok(request) = read_frame::<_, BusRequest>(&mut stream).await {
+            let answer = if request == BusRequest::HostInfo {
+                own_host_info(kleya_cli::bus::LOCAL_REVISION)
+            } else {
+                sent.push(frame_kind(request, &served_bin));
+                let installs = sent.last() == Some(&"install-core");
+                let frame = if installs {
+                    CoreFrame::Ok
+                } else {
+                    CoreFrame::Parked
+                };
+                node_answers(frame, "old-rev")
+            };
+            write_frame(&mut stream, &answer).await.unwrap();
+        }
+        sent
+    });
+
+    let bus = kleya_cli::bus::KleyadBus::connect_existing(&paths).await;
+    let started = tokio::time::Instant::now();
+    let files = kleya_cli::node_update::UpdateFiles::default();
+    let bus = bus.unwrap().unwrap();
+    let error = kleya_cli::node_update::run_on(bus, &binding, files, &bin_dir)
+        .await
+        .unwrap_err();
+    assert_eq!(started.elapsed().as_secs(), 240);
+    assert_eq!(kleya_cli::exit_code::code_for(&error), 74);
+    let text = error.to_string();
+    assert!(text.contains("last announced revision old-rev"), "{text}");
+    let sent = server.await.unwrap();
+    assert_eq!(sent[..3], ["park", "install-core", "park"]);
+    assert!(!sent.contains(&"install-capability"));
 }

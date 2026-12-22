@@ -187,7 +187,8 @@ AL2023 ARM (`amazon-linux-2023-arm64`) is the default AMI alias, so pick Gravito
 ```bash
 kleya update --check --json                 # inspect multi-binary UpdatePlan
 kleya update --yes                          # update after user agrees (non-TTY requires --yes)
-kleya node update <handle>                  # push matching kleya-noded to a paired Node
+kleya node update <handle>                  # kleyad, then kleya-noded, on a paired Node
+kleya node update <handle> --core-binary <kleyad> --binary <kleya-noded>  # files built for the Node
 kleya cap update --node <handle>            # update enabled capabilities on a paired Node
 ```
 
@@ -195,21 +196,23 @@ Always ask the user before running `kleya update --yes`.
 
 Read `data.entries[].action` from `kleya update --check --json`: `replace` and `stage-only` binaries would change, `unchanged` ones are current. If none would change, there is nothing to update. If `kleya update` exits `74`, report the binaries it names on stderr and do not say that the update succeeded: either nothing was replaced, or the message lists what was and what was not. Third-party plugins, `kleya-auth-*` among them, are never updated.
 
+Update the workstation first, then each paired Node with `kleya node update`, before any other command to that Node. The files come from `bin_dir` and must be built for the Node, so a macOS workstation needs both flags for a Linux Node. The command waits up to four minutes for the Node to return and ends open sessions on it. If it exits `74`, read the reason: a refused binary changed nothing, and a `kleyad` that did not work has been replaced by the previous one. Running it again is safe.
+
 ## Exit codes & reactions
 
 | Code | Meaning | Action |
 |---|---|---|
 | `0` | Success | — |
 | `1` | Bootstrap user-data exceeds 16 KiB gzipped cap (or unverified commit in `verify-commit`, or failing records in `space recover`) | Trim bootstrap inputs, inspect commit signature, or show the failing records to the user |
-| `2` | Invalid config/flags, missing capability/provider, a plugin or capability Kleya does not publish, `cap update --node` without a suitable local binary, destination exists without `--force`, or non-TTY `update` without `--yes` | Read stderr; run suggested `kleya cap enable` / `kleya node provider enable` or fix config |
+| `2` | Invalid config/flags, missing capability/provider, a plugin or capability Kleya does not publish, `cap update --node` or `node update` without a suitable local binary, destination exists without `--force`, or non-TTY `update` without `--yes` | Read stderr; run suggested `kleya cap enable` / `kleya node provider enable` or fix config |
 | `3` | Node, binding, default VPC, or subnet not found | Check `--region` / `kleya list` / `aws ec2 create-default-vpc` or set `subnet_id` |
 | `4` | Ambiguous handle | Disambiguate with the immutable provider ID (e.g. `i-...`) |
 | `6` | Launch wait timed out (600s) | Often spot capacity; retry, change `--instance-type`, or pass `--market on-demand` |
 | `8` | Bootstrap readiness failed / timed out (15m) | Verify pinned artifact URLs/SHA-256 and outbound access on the Node |
 | `9` | Unmanaged Node | Kleya refuses to operate on resources lacking `kleya:managed=true` |
-| `10` | Confirmation or consent declined, or `update` interrupted before it replaced anything | User aborted; do not retry without asking |
+| `10` | Confirmation or consent declined, `kleya update` interrupted before it replaced anything, or the wait of `kleya node update` interrupted | User aborted; do not retry without asking |
 | `70` | Compute provider plugin or auth adapter error | Inspect stderr for upstream AWS/provider error |
-| `74` | I/O, IPC, unreachable `kleyad.sock`, revision mismatch, or failed/partial `kleya update` | Check `kleya daemon status`, run `kleya node update <handle>` on revision mismatch, or report the binaries `kleya update` names |
+| `74` | I/O, IPC, unreachable `kleyad.sock`, revision mismatch, failed/partial `kleya update`, or a pushed binary the Node refused or rolled back | Check `kleya daemon status`; run `kleya node update <handle>` on revision mismatch; after a failed update report what stderr names before retrying |
 | `75` | Space workspace `LeaseFenced` | Another host took over or `strict` offline grace (120s) expired; inspect `ws/.quarantine/` before reattaching |
 | `130` | Cancelled (SIGINT / Ctrl-C) | Stop and ask the user before retrying |
 

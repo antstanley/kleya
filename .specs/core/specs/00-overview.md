@@ -1,6 +1,6 @@
 # Core (`kleyad`) — Design Overview
 
-**Status:** Draft · **Date:** 2026-12-21 · **Owner:** Ant Stanley · **Scope:** core
+**Status:** Draft · **Date:** 2026-12-22 · **Owner:** Ant Stanley · **Scope:** core
 
 **Read first:** [`../../architecture-principles.md`](../../architecture-principles.md) and [`../../development-guidelines.md`](../../development-guidelines.md).
 
@@ -21,7 +21,7 @@ Multi-capability distributed tooling degrades rapidly when each capability embed
 3. Isolate each capability (`kleya/node/1`, `kleya/space/1`, `kleya/cap/<name>/1`) onto its own QUIC connection over the shared `Endpoint` with zero cross-capability head-of-line blocking and opaque 32-byte `route_key` multi-instance multiplexing inside encrypted 1-RTT streams.
 4. Expose a versioned, owner-only `0600` Unix-socket capability bus (`v1`) written in 100% safe Rust (`unsafe_code = "forbid"`) that relays streams at multi-gigabyte-per-second local socket speeds.
 5. Support both `1:N` controller-paired links (`paired-controller-only`) and `N:N` peer-to-peer mesh dialing (`capability-e2e`) while keeping capability end-to-end secrets outside `kleyad` memory.
-6. Manage capability binary installation, `blake3.sum` verification, independent systemd unit lifecycle, and atomic `kleyad` self-updates with two-minute probation rollback.
+6. Manage capability binary installation, `blake3.sum` verification, independent systemd unit lifecycle, and `kleyad` updates pushed inside an authenticated `kleya/core/1` session, with atomic replacement and two-minute probation rollback.
 
 ## Non-goals
 

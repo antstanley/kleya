@@ -6,12 +6,13 @@ use crate::{
     bus::{
         direct_addrs_from_env, resolve_bin_dir, resolve_runtime_paths, KleyadBus, LOCAL_REVISION,
     },
-    cap::{binary_matches_node_kind, map_core_error},
+    cap::map_core_error,
     clap_args::{
         Cli, ConnectArgs, EnrollmentArg, LaunchArgs, LeaseModeArg, ListArgs, Market, NodeCommand,
         NodeKindArg, ProviderCommand, TerminateArgs,
     },
     envelope::{print_json_list, ProviderPluginStatus},
+    node_update::{self, UpdateFiles},
     plugin::{
         build_provider_config, discover_node_providers, resolve_active_provider,
         resolve_node_provider_binary, NodeProviderClient,
@@ -27,12 +28,11 @@ use aws_lc_rs::rand::{SecureRandom as _, SystemRandom};
 use kleya_core::{
     model::{instance::InstanceId, market::MarketKind},
     remote::{Enrollment, FILE_MAX, FRAME_MAX},
-    AlpnName, Blake3Digest, CapabilityName, Error, IrohEndpointId, ParsedConfig, PluginName,
-    Result,
+    AlpnName, Blake3Digest, Error, IrohEndpointId, ParsedConfig, PluginName, Result,
 };
 use kleya_ipc::{
-    protocol::CAPABILITY_BINARY_BYTES_MAX, read_frame, write_frame, CoreFrame, HostBinding,
-    HostBindingState, NodeKind, RemoteCoreOptions, RestartMode, StreamDirection,
+    read_frame, write_frame, CoreFrame, HostBinding, HostBindingState, NodeKind, RemoteCoreOptions,
+    StreamDirection,
 };
 use nix::sys::termios::{self, SetArg, Termios};
 use node_core::{
@@ -703,9 +703,17 @@ pub async fn run_node(
             let binding = resolve_binding_for_handle(&handle, cli, cfg, cancel).await?;
             run_node_copy(cfg, &binding, &source, &dest, force, resume, cancel).await
         }
-        NodeCommand::Update { handle, binary } => {
+        NodeCommand::Update {
+            handle,
+            core_binary,
+            binary,
+        } => {
             let binding = resolve_binding_for_handle(&handle, cli, cfg, cancel).await?;
-            run_node_update(cfg, &binding, binary.as_deref(), cancel).await
+            let files = UpdateFiles {
+                kleyad: core_binary.as_deref(),
+                noded: binary.as_deref(),
+            };
+            node_update::run(cfg, &binding, files, cancel).await
         }
         NodeCommand::Revoke { handle } => {
             let binding = resolve_binding_for_handle(&handle, cli, cfg, cancel).await?;
@@ -824,78 +832,6 @@ async fn run_node_revoke(cfg: &ParsedConfig, binding: &HostBinding) -> Result<i3
     store.save(&revoked, None)?;
     println!("revoked node '{}'", binding.host_id);
     Ok(0)
-}
-
-async fn run_node_update(
-    cfg: &ParsedConfig,
-    binding: &HostBinding,
-    binary: Option<&Path>,
-    cancel: &CancellationToken,
-) -> Result<i32> {
-    let bin_path = if let Some(p) = binary {
-        p.to_path_buf()
-    } else {
-        let bin_dir = resolve_bin_dir(cfg)?;
-        let candidate = bin_dir.join("kleya-noded");
-        if !candidate.exists() {
-            return Err(Error::ConfigInvalid {
-                reason: "pass --binary <FILE> or install kleya-noded via: kleya cap enable nodes"
-                    .into(),
-            });
-        }
-        candidate
-    };
-    let max_bin = usize::try_from(CAPABILITY_BINARY_BYTES_MAX).unwrap_or(usize::MAX);
-    let bytes = read_bounded_file(&bin_path, max_bin)?;
-    if bytes.is_empty() {
-        return Err(Error::ConfigInvalid {
-            reason: "node update binary is empty".into(),
-        });
-    }
-    if !binary_matches_node_kind(&bytes, binding.node_kind) {
-        return Err(Error::ConfigInvalid {
-            reason: format!(
-                "binary '{}' does not match target node OS ({:?}); pass a matching executable via --binary",
-                bin_path.display(),
-                binding.node_kind
-            ),
-        });
-    }
-    let canon_path = bin_path.canonicalize()?;
-    let digest = Blake3Digest::from_bytes(blake3::hash(&bytes).as_bytes());
-    let paths = resolve_runtime_paths()?;
-    let mut bus = KleyadBus::connect_or_start(cfg, &paths).await?;
-    let frame = CoreFrame::InstallCapability {
-        capability: CapabilityName::new("nodes")?,
-        size: bytes.len() as u64,
-        blake3: digest,
-        revision: LOCAL_REVISION.to_owned(),
-        restart_mode: RestartMode::RestartUnit,
-    };
-    let opts = RemoteCoreOptions {
-        install_binary_path: Some(canon_path.display().to_string()),
-        ..RemoteCoreOptions::default()
-    };
-    let (updated, reply) = tokio::select! {
-        biased;
-        () = cancel.cancelled() => return Err(Error::UserAborted),
-        res = bus.remote_core_with_options(binding.clone(), frame, opts) => res?,
-    };
-    if let Some(b) = updated {
-        if &b != binding {
-            let _ = BindingStore::open_default().and_then(|s| s.save(&b, None));
-        }
-    }
-    match reply {
-        CoreFrame::Ok => {
-            println!("updated kleya-noded on {}", binding.host_id);
-            Ok(0)
-        }
-        CoreFrame::Error { code, reason } => Err(map_core_error(code, &reason)),
-        _ => Err(Error::Io(io::Error::other(
-            "unexpected reply to InstallCapability",
-        ))),
-    }
 }
 
 async fn ensure_paired_for_node_session(

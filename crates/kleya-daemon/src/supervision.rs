@@ -1,29 +1,47 @@
 //! Capability binary installation, atomic swap, 15-second registration probation
 //! rollback, and independent systemd/local unit supervision hooks.
 
+use crate::push::{failure, flush_renamed, within};
 use async_trait::async_trait;
-use kleya_core::{Blake3Digest, CapabilityName, Error, Result};
+use kleya_core::{
+    limits::{
+        BINARY_PUSH_ACCEPT_SECONDS_MAX, BINARY_PUSH_BODY_SECONDS_MAX,
+        BINARY_PUSH_EXCHANGE_SECONDS_MAX, UNIT_COMMAND_SECONDS_MAX,
+    },
+    CapabilityName, Result,
+};
 use kleya_ipc::{validate_revision, verify_trusted_bin_dir, RestartMode};
 use kleya_net::router::BusRouter;
 use std::{
-    fs::{self, File},
-    io::{self, Write as _},
+    fs,
+    future::Future,
+    io,
     os::unix::fs::PermissionsExt,
     path::{Path, PathBuf},
-    process::Stdio,
+    process::{ExitStatus, Stdio},
     sync::Arc,
     time::Duration,
 };
-use tokio::process::Command;
+use tempfile::TempPath;
+use tokio::{
+    process::Command,
+    sync::{Semaphore, SemaphorePermit},
+};
 
 /// Maximum time a restarted capability has to re-register on `kleyad.sock` before rollback.
 pub const CAPABILITY_REGISTRATION_PROBATION: Duration = Duration::from_secs(15);
 
-const STAGED_CAP_PREFIX: &str = ".kleya-cap-stage-";
+const UNIT_COMMAND_LIMIT: Duration = Duration::from_secs(UNIT_COMMAND_SECONDS_MAX);
 
-fn io_err(msg: impl Into<String>) -> Error {
-    Error::Io(io::Error::other(msg.into()))
-}
+// A controller waits longer than an installation can take: the body, the restart of the unit,
+// the registration probation, and the restart of the previous binary.
+const _: () = assert!(
+    BINARY_PUSH_EXCHANGE_SECONDS_MAX
+        > BINARY_PUSH_ACCEPT_SECONDS_MAX
+            + BINARY_PUSH_BODY_SECONDS_MAX
+            + 2 * UNIT_COMMAND_SECONDS_MAX
+            + CAPABILITY_REGISTRATION_PROBATION.as_secs()
+);
 
 /// Binary filename for a Tier 1 capability (`kleya-noded`, `kleya-spaced`, `kleya-<cap>d`).
 #[must_use]
@@ -77,24 +95,25 @@ impl SystemdUnitController {
             }
             cmd.arg("--user");
         }
-        let status = tokio::time::timeout(
-            Duration::from_secs(30),
-            cmd.arg(action)
-                .arg("--")
-                .arg(unit)
-                .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .kill_on_drop(true)
-                .status(),
-        )
-        .await
-        .map_err(|_| io_err("systemctl command timed out"))??;
-        if !status.success() {
-            return Err(io_err(format!("systemctl {action} {unit} failed")));
+        let run = cmd
+            .arg(action)
+            .arg("--")
+            .arg(unit)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .kill_on_drop(true)
+            .status();
+        if !unit_command(run).await?.success() {
+            return Err(failure(format!("systemctl {action} {unit} failed")));
         }
         Ok(())
     }
+}
+
+async fn unit_command(run: impl Future<Output = io::Result<ExitStatus>>) -> Result<ExitStatus> {
+    let ended = within(UNIT_COMMAND_LIMIT, run).await;
+    Ok(ended.ok_or_else(|| failure("systemctl command timed out"))??)
 }
 
 #[async_trait]
@@ -122,6 +141,8 @@ pub struct CapabilitySupervisor {
     bin_dir: PathBuf,
     units: Arc<dyn UnitController>,
     probation: Duration,
+    /// One permit, held from the replacement of a binary until its probation has ended.
+    replacing: Semaphore,
 }
 
 impl CapabilitySupervisor {
@@ -132,6 +153,7 @@ impl CapabilitySupervisor {
             bin_dir,
             units,
             probation: CAPABILITY_REGISTRATION_PROBATION,
+            replacing: Semaphore::new(1),
         }
     }
 
@@ -148,42 +170,40 @@ impl CapabilitySupervisor {
         &self.bin_dir
     }
 
-    /// Verify `bin_dir` trust, digest, and revision, atomically swap `bin_dir/kleya-<cap>d`,
-    /// and apply `restart_mode`:
+    /// Claim the right to replace a binary on this host, or refuse while another replacement can
+    /// still roll back. A second one would take an unproven binary for the previous good one.
+    pub(crate) fn claim_replacement(&self) -> Result<SemaphorePermit<'_>> {
+        self.replacing.try_acquire().map_err(|_| {
+            failure("another pushed binary is still being installed on this host, try again")
+        })
+    }
+
+    /// Atomically swap `bin_dir/kleya-<cap>d` with `staged`, a file that
+    /// [`crate::push::receive_binary`] has received into `bin_dir`, and apply `restart_mode`:
     /// - `StageOnly`: swap on disk without killing active mount-holding units (`kleya-spaced`).
     /// - `RestartUnit`: keep `.previous`, restart unit, and roll back if the capability fails
     ///   to complete a fresh registration matching `expected_revision` on `kleyad.sock`
     ///   within `self.probation` (15 seconds).
+    ///
+    /// Only one installation runs at a time. Do not drop the future before it is done, because
+    /// the rollback would be lost with it.
     pub async fn install_binary(
         &self,
         capability: &CapabilityName,
-        bytes: &[u8],
-        expected_blake3: &Blake3Digest,
+        staged: TempPath,
         expected_revision: &str,
         restart_mode: RestartMode,
         router: &BusRouter,
     ) -> Result<()> {
-        if bytes.is_empty() {
-            return Err(io_err("capability binary cannot be empty"));
-        }
         validate_revision(expected_revision)?;
         verify_trusted_bin_dir(&self.bin_dir)?;
-
-        let actual = Blake3Digest::from_bytes(blake3::hash(bytes).as_bytes());
-        if &actual != expected_blake3 {
-            return Err(io_err("capability binary BLAKE3 digest mismatch"));
-        }
+        assert_eq!(staged.parent(), Some(self.bin_dir.as_path()));
+        let _replacing = self.claim_replacement()?;
 
         let target = self.bin_dir.join(capability_binary_name(capability));
         let previous = beside(&target, ".previous");
         let had_previous = target.try_exists()?;
-
-        let mut staged = tempfile::Builder::new()
-            .prefix(STAGED_CAP_PREFIX)
-            .tempfile_in(&self.bin_dir)?;
-        staged.write_all(bytes)?;
-        staged.as_file().sync_all()?;
-        fs::set_permissions(staged.path(), fs::Permissions::from_mode(0o755))?;
+        fs::set_permissions(&staged, fs::Permissions::from_mode(0o755))?;
 
         let prev_epoch = router
             .find_capability_with_epoch(capability, "default")
@@ -194,7 +214,7 @@ impl CapabilitySupervisor {
             fs::hard_link(&target, &previous)?;
         }
         staged.persist(&target).map_err(|e| e.error)?;
-        File::open(&self.bin_dir)?.sync_all()?;
+        flush_renamed(&self.bin_dir);
 
         if restart_mode == RestartMode::StageOnly {
             return Ok(());
@@ -223,7 +243,7 @@ impl CapabilitySupervisor {
             let _ = restore_previous(&target, &previous);
             let _ = self.units.restart(capability, "default").await;
         }
-        Err(io_err(format!(
+        Err(failure(format!(
             "capability {capability} failed to register within {}s; rolled back",
             self.probation.as_secs()
         )))
@@ -252,7 +272,7 @@ fn restore_previous(target: &Path, previous: &Path) -> Result<()> {
     if previous.try_exists()? {
         fs::rename(previous, target)?;
         if let Some(dir) = target.parent() {
-            File::open(dir)?.sync_all()?;
+            flush_renamed(dir);
         }
     }
     Ok(())
@@ -282,6 +302,25 @@ mod tests {
         }
     }
 
+    /// A file as the shared receiver leaves it in `dir`.
+    fn staged(dir: &Path, bytes: &[u8]) -> Result<TempPath> {
+        let file = crate::push::stage_in(dir)?;
+        fs::write(file.path(), bytes)?;
+        Ok(file.into_temp_path())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn unit_command_limit_is_exclusive() {
+        for (seconds, passes) in [(29, true), (30, false), (31, false)] {
+            let run = async move {
+                tokio::time::sleep(Duration::from_secs(seconds)).await;
+                Ok(ExitStatus::default())
+            };
+            assert_eq!(unit_command(run).await.is_ok(), passes, "{seconds} s");
+        }
+        assert_eq!(UNIT_COMMAND_LIMIT.as_secs(), 30);
+    }
+
     #[tokio::test]
     async fn stage_only_swaps_without_restart_and_restart_unit_rolls_back_on_timeout() -> Result<()>
     {
@@ -304,11 +343,9 @@ mod tests {
         let spaced_path = bin_dir.join("kleya-spaced");
         fs::write(&spaced_path, b"old-spaced")?;
         let new_spaced = b"new-spaced";
-        let digest = Blake3Digest::from_bytes(blake3::hash(new_spaced).as_bytes());
         sup.install_binary(
             &spaces_cap,
-            new_spaced,
-            &digest,
+            staged(&bin_dir, new_spaced)?,
             "rev2",
             RestartMode::StageOnly,
             &router,
@@ -322,12 +359,10 @@ mod tests {
         let noded_path = bin_dir.join("kleya-noded");
         fs::write(&noded_path, b"old-noded")?;
         let new_noded = b"broken-noded";
-        let ndigest = Blake3Digest::from_bytes(blake3::hash(new_noded).as_bytes());
         let err = sup
             .install_binary(
                 &nodes_cap,
-                new_noded,
-                &ndigest,
+                staged(&bin_dir, new_noded)?,
                 "rev2",
                 RestartMode::RestartUnit,
                 &router,
@@ -353,12 +388,11 @@ mod tests {
                 },
                 tx,
             )
-            .map_err(|(_, m)| io_err(m))?;
+            .map_err(|(_, m)| failure(m))?;
         let stale_err = sup
             .install_binary(
                 &nodes_cap,
-                new_noded,
-                &ndigest,
+                staged(&bin_dir, new_noded)?,
                 "rev2",
                 RestartMode::RestartUnit,
                 &router,
@@ -366,6 +400,52 @@ mod tests {
             .await;
         assert!(stale_err.is_err());
         assert_eq!(fs::read(&noded_path)?, b"old-noded");
+        Ok(())
+    }
+
+    /// The unit never registers, so the first installation uses its whole probation.
+    #[tokio::test]
+    async fn second_installation_is_refused_until_the_first_can_no_longer_roll_back() -> Result<()>
+    {
+        let tmp = tempfile::tempdir()?;
+        fs::set_permissions(tmp.path(), fs::Permissions::from_mode(0o700))?;
+        let units = Arc::new(MockUnits {
+            restarts: AtomicUsize::new(0),
+        });
+        let sup = CapabilitySupervisor::new(tmp.path().to_path_buf(), units.clone())
+            .with_probation(Duration::from_millis(200));
+        let id = Arc::new(HostIdentity::generate_ephemeral()?);
+        let ep = bind_endpoint(id.transport.clone(), vec![], true).await?;
+        let router = BusRouter::new(ep, id, "rev1".into());
+        let nodes = CapabilityName::new("nodes")?;
+        let target = tmp.path().join("kleya-noded");
+        fs::write(&target, b"old")?;
+
+        let install = |bytes: &'static [u8]| {
+            let staged = staged(tmp.path(), bytes);
+            let (sup, nodes, router) = (&sup, &nodes, &router);
+            async move {
+                sup.install_binary(nodes, staged?, "rev2", RestartMode::RestartUnit, router)
+                    .await
+            }
+        };
+        let first = install(b"first");
+        let second = async {
+            while units.restarts.load(Ordering::SeqCst) == 0 {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+            let refused = install(b"second").await.unwrap_err().to_string();
+            assert!(refused.contains("still being installed"), "{refused}");
+            assert_eq!(fs::read(&target)?, b"first");
+            assert_eq!(fs::read(tmp.path().join("kleya-noded.previous"))?, b"old");
+            Ok::<_, kleya_core::Error>(())
+        };
+        let (first, second) = tokio::join!(first, second);
+        second?;
+        assert!(first.unwrap_err().to_string().contains("rolled back"));
+        assert_eq!(fs::read(&target)?, b"old");
+        assert_eq!(fs::read_dir(tmp.path())?.count(), 1);
+        assert!(sup.claim_replacement().is_ok());
         Ok(())
     }
 }

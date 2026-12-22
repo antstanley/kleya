@@ -33,15 +33,27 @@ Unix domain socket paths are capped at **103 bytes on macOS** and **107 bytes on
 
 ### Revision mismatch between `kleya` and `kleya-noded` (exit `74`)
 
-`kleya` verifies that the paired `kleya-noded` matches its build revision before running Node operations. After updating or rebuilding `kleya`, push the matching `kleya-noded` binary:
+`kleya` verifies that `kleyad` and `kleya-noded` on the paired Node match its build revision before running Node operations. The error names both revisions. After updating or rebuilding `kleya`, push the matching binaries:
 
 ```bash
 kleya node update <HANDLE>
-# Or with a locally built Linux binary:
-kleya node update <HANDLE> --binary ./target/aarch64-unknown-linux-gnu/release/kleya-noded
+# Or with locally built Linux binaries:
+kleya node update <HANDLE> \
+  --core-binary ./target/aarch64-unknown-linux-gnu/release/kleyad \
+  --binary ./target/aarch64-unknown-linux-gnu/release/kleya-noded
 ```
 
-For temporary development testing against an older Node, you may pass `KLEYA_ALLOW_REVISION_MISMATCH=1`, though mismatched wire revisions may not understand each other.
+| `kleya node update` says | Cause | Fix |
+|---|---|---|
+| `the local kleyad runs revision ...` | The daemon of the previous `kleya` is still running on your workstation | `kleya daemon stop`, then run the update again |
+| `the Node refused the pushed kleyad: ...` | The file is not intact, is built for another architecture or reports another revision. Nothing changed on the Node | Pass a file built for the Node from the same commit as `kleya` |
+| `the Node refused the pushed ...: another pushed binary is still being installed` | An earlier update, perhaps one you interrupted, has not ended on the Node | Wait a minute, then run the update again |
+| `... it last announced revision <OLD>` | The new `kleyad` stopped or was not confirmed, and the Node restored the previous one | Read `journalctl -u kleyad` on the Node, then run the update again |
+| `... it did not return` | The Node is unreachable, or `kleyad` runs there without a supervisor and is stopped | Start `kleyad` on the host. If `kleyad.pending` still exists beside it, first [put `kleyad.previous` back](nodes.md#updating-revoking-and-terminating-nodes) |
+
+A Node too old to complete the handshake of this `kleya` cannot be updated remotely. The command then fails before it pushes anything. Relaunch the Node, or replace `kleyad` on the host.
+
+For temporary development testing against an older Node, you may set `KLEYA_ALLOW_REVISION_MISMATCH=1`, though mismatched wire revisions may not understand each other. The local `kleyad` reads it when it starts, so run `kleya daemon stop` first.
 
 ## Trusted `bin_dir` and plugin permission errors
 

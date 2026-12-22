@@ -17,6 +17,7 @@ use tokio::{
 pub const FRAME_MAX: usize = IPC_FRAME_BYTES_MAX;
 
 const _: () = assert!(FRAME_MAX == 65_536);
+const _: () = assert!(FRAME_MAX < 1 << 24);
 
 fn protocol_err(msg: &str) -> Error {
     Error::Io(io::Error::new(io::ErrorKind::InvalidData, msg))
@@ -54,13 +55,18 @@ where
 }
 
 /// Read a length-prefixed JSON frame when the first length byte has already been read.
-/// Useful on `kleya/core/1` where `0xFF` distinguishes the frozen `FF 4B 55 01` update
-/// magic from a normal frame (whose high length byte is always `0x00` for `<= 65_536`).
+///
+/// `kleya/core/1` reads the first byte of the controller's opening under a shorter limit than
+/// the rest of the frame. That byte is always `0x00`, because a frame holds at most
+/// [`FRAME_MAX`] bytes, so any other opening is refused before more is read.
 pub async fn read_frame_after<R, T>(first: u8, reader: &mut R) -> Result<T>
 where
     R: AsyncRead + Unpin,
     T: DeserializeOwned,
 {
+    if first != 0 {
+        return Err(protocol_err("invalid IPC frame length"));
+    }
     let mut rest = [0u8; 3];
     reader.read_exact(&mut rest).await?;
     let len = u32::from_be_bytes([first, rest[0], rest[1], rest[2]]) as usize;
@@ -167,6 +173,12 @@ mod tests {
         assert_eq!(first, 0);
         let decoded: BusRequest = read_frame_after(first, &mut &buf[1..]).await?;
         assert_eq!(decoded, req);
+
+        // No valid frame starts with another byte, whatever follows it.
+        for bad in [0x01, 0xFF] {
+            let refused = read_frame_after::<_, BusRequest>(bad, &mut &buf[1..]).await;
+            assert!(refused.is_err());
+        }
         Ok(())
     }
 }
