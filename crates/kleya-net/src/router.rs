@@ -160,7 +160,7 @@ impl BusRouter {
             next_reg_epoch: AtomicU64::new(1),
             next_session_seq: AtomicU64::new(1),
         };
-        router.sync_endpoint_alpns();
+        router.sync_endpoint_alpns(&HashMap::new());
         router
     }
 
@@ -426,25 +426,27 @@ impl BusRouter {
                 notify_tx,
             },
         );
+        self.sync_endpoint_alpns(&map);
         drop(map);
         self.touch_activity();
-        self.sync_endpoint_alpns();
         Ok(())
     }
 
     /// Unregister a capability instance, close its active sessions, and refresh `Endpoint::set_alpns`.
     pub fn unregister_capability(&self, capability: &CapabilityName, instance: &str) -> bool {
         let key = (capability.clone(), instance.to_owned());
-        let removed = self
+        let mut map = self
             .capabilities
             .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .remove(&key)
-            .is_some();
+            .unwrap_or_else(PoisonError::into_inner);
+        let removed = map.remove(&key).is_some();
+        if removed {
+            self.sync_endpoint_alpns(&map);
+        }
+        drop(map);
         if removed {
             self.close_sessions_for_capability(&key);
             self.touch_activity();
-            self.sync_endpoint_alpns();
         }
         removed
     }
@@ -465,17 +467,19 @@ impl BusRouter {
         }
     }
 
-    fn sync_endpoint_alpns(&self) {
+    /// Serve `kleya/core/1` and the ALPNs of the capabilities in `registered`. The caller holds the
+    /// lock of the map. Otherwise two changes at once could leave the endpoint with the older set,
+    /// which refuses every dial to a registered capability.
+    fn sync_endpoint_alpns(
+        &self,
+        registered: &HashMap<(CapabilityName, String), RegisteredCapability>,
+    ) {
         let mut alpns: BTreeSet<Vec<u8>> = BTreeSet::new();
         alpns.insert(AlpnName::core_v1().as_bytes().to_vec());
-        let map = self
-            .capabilities
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        for reg in map.values() {
-            alpns.insert(reg.descriptor.alpn.as_bytes().to_vec());
+        for capability in registered.values() {
+            alpns.insert(capability.descriptor.alpn.as_bytes().to_vec());
         }
-        drop(map);
+        assert!(alpns.len() <= registered.len() + 1);
         self.endpoint.set_alpns(alpns.into_iter().collect());
     }
 
@@ -2112,6 +2116,51 @@ mod tests {
             }
         });
         reached.await.unwrap()
+    }
+
+    /// A daemon that registers again does so on a new connection, while `kleyad` still removes the
+    /// registration of the old one.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn registered_alpn_is_served_after_registrations_change_at_the_same_time() -> Result<()> {
+        const ROUNDS: u8 = 200;
+        let host = Host::start().await?;
+        let peer = Host::start().await?;
+        let (spaces, space) = (CapabilityName::new("spaces")?, AlpnName::space_v1());
+        let key = |round: u8| Some(Blake3Digest::from_bytes(&[round; 32]));
+        let mut heard = host.register("spaces", "0", key(0))?;
+        for round in 1..=ROUNDS {
+            let (old, new) = ((round - 1).to_string(), round.to_string());
+            let start = std::sync::Barrier::new(2);
+            heard = std::thread::scope(|scope| {
+                let removing = scope.spawn(|| {
+                    start.wait();
+                    host.router.unregister_capability(&spaces, &old)
+                });
+                start.wait();
+                let registered = host.register("spaces", &new, key(round));
+                assert!(removing.join().unwrap());
+                registered
+            })?;
+            let dialed = peer.dial(&host, &space).await;
+            assert!(dialed.is_ok(), "round {round}: {:?}", dialed.err());
+        }
+        drop(heard);
+        host.stop().await;
+        peer.stop().await;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn failed_dial_names_its_reason() -> Result<()> {
+        let host = Host::start().await?;
+        let peer = Host::start().await?;
+        let refused = peer.dial(&host, &AlpnName::space_v1()).await;
+        let reason = refused.unwrap_err().to_string();
+        assert!(reason.contains("channel interrupted: "), "{reason}");
+        assert!(reason.contains("known protocol"), "{reason}");
+        host.stop().await;
+        peer.stop().await;
+        Ok(())
     }
 
     /// The QUIC library keeps a connection for a while after it has left every queue.

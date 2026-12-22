@@ -41,10 +41,10 @@ const _: () = assert!(SEND_WINDOW == 134_217_728);
 const _: () = assert!(UNAUTHENTICATED_RECEIVE_WINDOW_BYTES < CONNECTION_RECEIVE_WINDOW);
 const _: () = assert!(CLOSE_DRAIN_TIMEOUT.as_secs() == 3);
 
-fn channel_err<T>(_: T) -> Error {
+fn channel_err(reason: impl std::fmt::Display) -> Error {
     std::io::Error::new(
         std::io::ErrorKind::ConnectionAborted,
-        "iroh transport channel interrupted",
+        format!("iroh transport channel interrupted: {reason}"),
     )
     .into()
 }
