@@ -3,10 +3,13 @@
 #![allow(clippy::assertions_on_constants)]
 
 use kleya_core::limits::{
-    ROUTE_KEY_READ_TIMEOUT_SECONDS, SESSION_AUTH_TIMEOUT_SECONDS,
+    ROUTE_KEY_READ_TIMEOUT_SECONDS, SESSION_AUTH_TIMEOUT_SECONDS, SPACE_STOP_TIMEOUT_SECONDS,
     UNAUTHENTICATED_RECEIVE_WINDOW_BYTES,
 };
 use space_core::limits::{CHUNK_MAX_BYTES, CONTROL_FRAME_BYTES_MAX};
+use space_nfs::limits::{
+    NFS_REVOKE_DRAIN_SECONDS, OS_MOUNT_TIMEOUT_SECONDS, OS_UNMOUNT_TIMEOUT_SECONDS,
+};
 use std::time::Duration;
 
 /// Binary revision reported to `kleyad` and peers (printable ASCII, `1..=64` bytes).
@@ -55,6 +58,10 @@ pub const INBOUND_SESSIONS_MAX: usize = 256;
 /// Maximum retained peer control frames for status and diagnostics.
 pub const CONTROL_LOG_MAX: usize = 1_024;
 
+/// Wait for `kleyad` to answer while the Space is suspended or torn down. Its mount and keys must
+/// not outlast the grant because `kleyad` hangs.
+pub const KLEYAD_FAREWELL_TIMEOUT: Duration = Duration::from_secs(2);
+
 /// Maximum concurrent local connections serviced on `<run>/caps/spaces/<space>.sock`.
 pub const IPC_CONNECTIONS_MAX: usize = 64;
 
@@ -96,4 +103,15 @@ const _: () = assert!(HANDSHAKE_FRAME_BYTES_MAX < UNAUTHENTICATED_RECEIVE_WINDOW
 const _: () = assert!(CONTROL_FRAME_BYTES_MAX < WIRE_FRAME_BYTES_MAX);
 const _: () = assert!(SNAPSHOT_STREAM_FRAME_BYTES < WIRE_FRAME_BYTES_MAX);
 const _: () = assert!(2 * SIGNING_STORE_TIMEOUT.as_secs() < IPC_TIMEOUT.as_secs());
+const _: () = assert!(OS_MOUNT_TIMEOUT_SECONDS < IPC_TIMEOUT.as_secs());
+const _: () =
+    assert!(2 * OS_UNMOUNT_TIMEOUT_SECONDS + NFS_REVOKE_DRAIN_SECONDS < IPC_TIMEOUT.as_secs());
+// At least half of the time before systemd kills a stopped daemon is left for the flush, however
+// long the mount and `kleyad` hold up the steps around it.
+const _: () = assert!(
+    2 * OS_UNMOUNT_TIMEOUT_SECONDS
+        + NFS_REVOKE_DRAIN_SECONDS
+        + 2 * KLEYAD_FAREWELL_TIMEOUT.as_secs()
+        <= SPACE_STOP_TIMEOUT_SECONDS / 2
+);
 const _: () = assert!(DAEMON_REVISION.len() <= 64);

@@ -200,7 +200,7 @@ kleya space unmount work
 kleya terminate dev
 ```
 
-`kleya terminate` automatically attempts to flush and release Spaces mounted on the Node before terminating the compute instance.
+`kleya terminate` unmounts the Spaces on the Node first, which stores their edits. If one does not confirm that, it keeps the Node and asks, also with `--yes`.
 
 ## 6. Update Kleya
 

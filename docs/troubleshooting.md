@@ -127,14 +127,35 @@ KLEYA_PEER_DIRECT_ADDRS=192.168.1.50:51820 kleya connect my-box
 
 - **Missing `mount.nfs`:** Install `nfs-utils` (AL2023/RHEL/Fedora: `sudo dnf install -y nfs-utils`; Debian/Ubuntu: `sudo apt-get install -y nfs-common`).
 - **Non-root passwordless sudo:** When running `kleya-spaced` as a non-root user on Linux, `space-nfs` runs `sudo -n mount -t nfs ...` and `sudo -n umount ...`. If `sudo -n` fails with `a password is required`, grant passwordless `mount`/`umount` for your user or run the mount helper with appropriate privileges.
-- **Unresponsive stale mount after a crash:** Force-unmount with `kleya space unmount <NAME> --force` (runs `umount -l` on Linux).
+- **Unresponsive stale mount after a crash:** If `kleya-spaced` was killed, its mount stays without a server, and programs that use it hang. `kleya space mount` then fails with `an earlier mount of space '<NAME>' is still at ...`. Remove it with `sudo umount -f -l ~/space/<NAME>` and mount again.
 
 ### macOS (`mount_nfs`)
 
 - macOS ships `/sbin/mount_nfs` and `/sbin/umount` natively (no FUSE or kernel extension needed).
-- Mounts use `locallocks,nobrowse,vers=3,tcp` so Spotlight and Finder do not index or interfere with sparse workspaces.
-- If a mountpoint is left busy after an abrupt crash, close shells/editors inside `~/space/<NAME>` and run `kleya space unmount <NAME> --force` (runs `/sbin/umount -f`).
+- Mounts use `locallocks,nobrowse,nosuid,nodev,vers=3` over a Unix socket that only you can open, so Spotlight and Finder do not index or interfere with sparse workspaces.
+- If `kleya-spaced` was killed, its mount stays without a server. Close shells and editors inside `~/space/<NAME>`, remove the mount with `umount -f ~/space/<NAME>`, which can take 10 seconds, and mount again.
 - **Offline cold reads:** Reading an uncached file while offline returns `NFS3ERR_JUKEBOX` for up to 5 seconds and then `NFS3ERR_IO` after 15 seconds. Reconnect to S3 or a peer with the chunk and retry.
+
+### `Permission denied` under `sudo` or from a root service
+
+Only the user who mounted a Space can use its files. Root is refused like any other user, so `sudo` commands, backup agents and indexers that run as root fail inside the mount. Run the command as yourself. If a root service needs a file, copy it out of the mount first.
+
+### `the mountpoint is busy`
+
+`kleya space unmount` exits `74` and changes nothing while a program has a file open below the mountpoint or works in it. Find it, end it and repeat the command:
+
+```bash
+lsof +D ~/space/work      # macOS and Linux
+fuser -vm ~/space/work    # Linux
+```
+
+`--force` unmounts anyway. What the system has not written back by then is lost.
+
+### A Space is no longer mounted
+
+Its grant has probably expired. `kleya space status` then shows `mounted=false`, and an unmount says that the grant expired. Run `kleya space mount <NAME>` with the same `--mountpoint` and without `--ws`, or `kleya space attach <NAME> --node <HANDLE>` for a Space on a Node. Edits that were not flushed come back. See [When the grant expires](spaces.md#when-the-grant-expires).
+
+A program that had a file of the Space open may get `Stale file handle`, or hang when it next uses the file. End it with `kill -9`.
 
 ## Exit code `75` (`LeaseFenced`) recovery
 
@@ -225,9 +246,9 @@ A `quarantine/` record whose snapshot is gone cannot be repaired. Delete the obj
 
 ### `flush of workspace '<ws>' is incomplete`
 
-Your edits are not yet safely in the bucket. They are kept on this host, and unmount leaves the Space mounted.
+Your edits are not yet safely in the bucket. They are kept on this host. If the command was an unmount, the Space is no longer mounted but still holds them.
 
-- If the message names a path, its content can no longer be read from this host, a peer or the bucket. Delete the file or put it back from another copy, then retry.
+- If the message names a path, its content can no longer be read from this host, a peer or the bucket. Delete the file or put it back from another copy, then retry. After a failed unmount, run `kleya space mount` first to reach the file.
 - Otherwise the upload took longer than six hours, or an uploaded object could not be found again. Retry.
 
 **Do not unmount with `--force`.** It discards the edits.

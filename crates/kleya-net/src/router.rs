@@ -52,6 +52,10 @@ const SESSION_AUTH_TIMEOUT: Duration = Duration::from_secs(SESSION_AUTH_TIMEOUT_
 const PRUNE_INTERVAL: Duration = Duration::from_secs(UNAUTHENTICATED_PRUNE_INTERVAL_SECONDS);
 const BUS_WRITE_TIMEOUT: Duration = Duration::from_secs(BUS_WRITE_TIMEOUT_SECONDS);
 const CAPABILITY_CONTROL_TIMEOUT: Duration = Duration::from_secs(30);
+// A controller hears of an unmount that failed on its Node before it stops waiting itself.
+const _: () = assert!(
+    kleya_core::limits::TERMINATE_UNMOUNT_TIMEOUT_SECONDS > CAPABILITY_CONTROL_TIMEOUT.as_secs()
+);
 const UNKNOWN_ROUTE_CLOSE_CODE: u32 = 5;
 
 /// What a remote Node answered to a `BusRequest::RemoteCoreRequest`.

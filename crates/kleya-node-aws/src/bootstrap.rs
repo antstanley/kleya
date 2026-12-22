@@ -15,6 +15,7 @@ use kleya_core::{
         encode::encode_user_data,
         render::{render as render_devbox, BootstrapVars},
     },
+    limits::SPACE_STOP_TIMEOUT_SECONDS,
     remote::Enrollment,
 };
 use node_core::{NodeDaemonConfig, NodeKind, NodeLaunchSpec, NodeReadinessProbe};
@@ -162,7 +163,8 @@ NODED_UNIT
 ",
     );
     if spaces_enabled {
-        out.push_str(
+        let _ = write!(
+            out,
             r"
 cat >/etc/systemd/system/kleya-spaced@.service <<'SPACED_UNIT'
 [Unit]
@@ -176,7 +178,7 @@ WorkingDirectory=/home/ec2-user
 ExecStart=/opt/kleya/bin/kleya-spaced serve --space %i
 Restart=on-failure
 RestartSec=5s
-TimeoutStopSec=15s
+TimeoutStopSec={SPACE_STOP_TIMEOUT_SECONDS}s
 
 [Install]
 WantedBy=multi-user.target
@@ -453,6 +455,9 @@ mod tests {
         assert!(script.contains("kleya_fetch 'kleya-spaced'"));
         assert!(script.contains("dnf install -y nfs-utils"));
         assert!(script.contains("kleya-spaced@.service"));
+        let unit = script.split("SPACED_UNIT").nth(1).unwrap();
+        let stop = format!("\nTimeoutStopSec={SPACE_STOP_TIMEOUT_SECONDS}s\n");
+        assert!(unit.contains(&stop), "{unit}");
         assert_eq!(script.matches("\nMemoryMax=50%\n").count(), 1);
         assert!(script.contains("\nRuntimeDirectoryPreserve=restart\n"));
         assert!(render_encoded_user_data(&spec, &cfg).is_ok());

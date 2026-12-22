@@ -22,4 +22,5 @@ pub mod node_update;
 pub mod plugin;
 pub mod session;
 pub mod space;
+pub mod terminate;
 pub mod update;

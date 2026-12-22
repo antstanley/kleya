@@ -29,6 +29,8 @@ use std::{
     time::{Duration, Instant},
 };
 
+mod terminate;
+
 fn kleya_bin() -> &'static str {
     env!("CARGO_BIN_EXE_kleya")
 }

@@ -17,6 +17,7 @@ examine_globs = [
     "crates/space-core/src/model/lease_mark.rs",
     "crates/space-core/src/record_time.rs",
     "crates/space-daemon/src/packlets.rs",
+    "crates/space-nfs/src/peer.rs",
 ]
 
 # Skip generated/snapshot files and obvious noise.

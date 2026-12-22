@@ -5,9 +5,9 @@ use crate::{
     limits::{
         AEAD_NONCE_BYTES, AEAD_SALT_BYTES, CACHE_MAX_GIB_DEFAULT, CACHE_MAX_GIB_MAX,
         CACHE_MAX_GIB_MIN, CHUNK_MAX_BYTES, ED25519_PUB_B64_LEN, ED25519_PUB_BYTES,
-        ED25519_SIG_B64_LEN, ED25519_SIG_BYTES, INLINE_FILE_B64_MAX, INLINE_FILE_BYTES_MAX,
-        ML_DSA_65_PUB_B64_LEN, ML_DSA_65_PUB_BYTES, ML_DSA_65_SIG_B64_LEN, ML_DSA_65_SIG_BYTES,
-        PACKLET_PREFIX_BYTES, STORE_COPIES_MAX, STORE_COPY_WINDOW_SECONDS_MAX,
+        ED25519_SIG_B64_LEN, ED25519_SIG_BYTES, FILE_BYTES_MAX, INLINE_FILE_B64_MAX,
+        INLINE_FILE_BYTES_MAX, ML_DSA_65_PUB_B64_LEN, ML_DSA_65_PUB_BYTES, ML_DSA_65_SIG_B64_LEN,
+        ML_DSA_65_SIG_BYTES, PACKLET_PREFIX_BYTES, STORE_COPIES_MAX, STORE_COPY_WINDOW_SECONDS_MAX,
     },
     model::identifiers::{
         AuthorIdentity, Blake3Digest, CommitVcs, GrantRole, IrohEndpointId, KeyStoreKind,
@@ -684,9 +684,10 @@ pub enum InodePayload {
 pub struct InodeEntry {
     /// Entry filename (non-empty, contains neither `/` nor `\0`).
     pub name: String,
-    /// POSIX mode bits.
+    /// POSIX mode bits. Readers and writers clear setuid and setgid.
     pub mode: u32,
-    /// File byte size (`0` for directories unless tracking metadata size).
+    /// File byte size, at most `FILE_BYTES_MAX` (`0` for directories unless tracking metadata
+    /// size).
     pub size: u64,
     /// Modification timestamp in nanoseconds since Unix epoch.
     pub mtime_ns: u64,
@@ -706,6 +707,13 @@ impl InodeEntry {
             return Err(SpaceError::Validation {
                 reason: "InodeEntry.name must be non-empty, not '.' or '..', without '/' or NUL"
                     .into(),
+            });
+        }
+        if self.size > FILE_BYTES_MAX {
+            return Err(SpaceError::PayloadTooLarge {
+                kind: "file",
+                bytes: usize::try_from(self.size).unwrap_or(usize::MAX),
+                max: usize::try_from(FILE_BYTES_MAX).unwrap_or(usize::MAX),
             });
         }
         match &self.payload {

@@ -84,6 +84,15 @@ pub const BUS_WRITE_TIMEOUT_SECONDS: u64 = 30;
 pub const ACCEPT_RETRY_DELAY_MIN_MS: u64 = 50;
 /// Local sockets: longest pause after a failed `accept`.
 pub const ACCEPT_RETRY_DELAY_MAX_MS: u64 = 1_000;
+/// CLI: wait for one Space to unmount on a Node that is to be terminated.
+pub const TERMINATE_UNMOUNT_TIMEOUT_SECONDS: u64 = 35;
+/// CLI: pause before a Space that a Node does not know is asked for again. It is unknown for up
+/// to 2 s while its daemon registers once more.
+pub const TERMINATE_RECHECK_SECONDS: u64 = 3;
+/// Node: time that systemd gives a Space's daemon to unmount and flush before it kills it.
+pub const SPACE_STOP_TIMEOUT_SECONDS: u64 = 90;
+/// CLI: wait for an answer before a Node is terminated although edits may be lost.
+pub const TERMINATE_PROMPT_TIMEOUT_SECONDS: u64 = 60;
 
 const _: () = assert!(LAUNCH_POLL_INTERVAL_SECONDS <= LAUNCH_WAIT_SECONDS_MAX);
 const _: () = assert!(SSH_PROBE_INTERVAL_SECONDS <= SSH_PROBE_TIMEOUT_SECONDS);
@@ -95,6 +104,7 @@ const _: () = assert!(HEX_DIGEST_BYTES == 64);
 const _: () = assert!(CAPABILITY_NAME_BYTES_MAX == 32 && PLUGIN_NAME_BYTES_MAX == 32);
 const _: () = assert!(IPC_FRAME_BYTES_MAX == 65_536);
 const _: () = assert!(STREAM_COPY_BUF_BYTES == 262_144);
+const _: () = assert!(TERMINATE_PROMPT_TIMEOUT_SECONDS > 0 && TERMINATE_RECHECK_SECONDS > 2);
 const _: () = assert!(STREAM_CLAIM_TTL_SECONDS > 0 && ENROLL_HELPER_TIMEOUT_SECONDS > 0);
 // A controller must outwait the probation, or it could not see a rollback.
 const _: () = assert!(

@@ -9,7 +9,7 @@ use space_core::{
         s3_keys, sign_snapshot_header, verify_snapshot_header, HybridSigningKeyPair,
         SpaceDomainKeys,
     },
-    limits::PACKLET_TARGET_BYTES,
+    limits::{MODE_MASK, PACKLET_TARGET_BYTES},
     merkle::{
         build_file_entry, decode_snapshot, encode_snapshot, hash_directory, hash_manifest,
         SnapshotBundle,
@@ -83,7 +83,7 @@ impl<'a> TreeCollector<'a> {
                     let children_blake3 = self.collect_dir(child_ino, &child_rel, depth + 1)?;
                     let entry = InodeEntry {
                         name,
-                        mode: inode.mode & 0o7777,
+                        mode: inode.mode & MODE_MASK,
                         size: 0,
                         mtime_ns: inode.mtime_ns,
                         payload: InodePayload::Dir { children_blake3 },
@@ -97,7 +97,7 @@ impl<'a> TreeCollector<'a> {
                     };
                     let entry = InodeEntry {
                         name,
-                        mode: inode.mode & 0o7777,
+                        mode: inode.mode & MODE_MASK,
                         size: target.len() as u64,
                         mtime_ns: inode.mtime_ns,
                         payload: InodePayload::Symlink { target },
@@ -131,7 +131,7 @@ impl<'a> TreeCollector<'a> {
                 self.collect_unmodified(path, inode, payload)?;
                 let entry = InodeEntry {
                     name,
-                    mode: inode.mode & 0o7777,
+                    mode: inode.mode & MODE_MASK,
                     size: inode.size,
                     mtime_ns: inode.mtime_ns,
                     payload: payload.clone(),
@@ -150,7 +150,7 @@ impl<'a> TreeCollector<'a> {
             .vfs
             .store()
             .read_upper_range(ino, 0, read_len, inode.size)?;
-        let indexed = build_file_entry(name, inode.mode & 0o7777, inode.mtime_ns, &bytes)?;
+        let indexed = build_file_entry(name, inode.mode & MODE_MASK, inode.mtime_ns, &bytes)?;
         for (digest, chunk) in indexed.chunks {
             self.chunks.entry(digest).or_insert(chunk);
         }

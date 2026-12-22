@@ -1,0 +1,615 @@
+//! Unmount, daemon stop, forced unmount and grant expiry, and attaching again after them.
+//! [`FakeMounts`](super::mounts::FakeMounts) stands in for the kernel.
+
+use super::{build_custom_attach_request, refusal, wait_until, Node, Timed};
+use space_core::{
+    limits::IPC_VERSION_V1,
+    model::{
+        GrantRole, LeaseMode, SpaceIpcErrorCode, SpaceIpcRequest, SpaceIpcResponse, WorkspaceName,
+    },
+    ports::ObjectStore,
+};
+use space_daemon::{ipc::ipc_request, run::RunningDaemon};
+use space_nfs::proto::{nfs_proc, CreateHow3, NfsStat3, SAttr3, NFS_PROGRAM};
+use std::time::Duration;
+use tokio::{
+    io::AsyncWriteExt,
+    net::UnixStream,
+    time::{timeout, Instant},
+};
+
+const PATIENCE: Duration = Duration::from_secs(20);
+
+/// A Space that is mounted on `node`, with `agent-1` attached.
+async fn mounted(seed: u8, node: &Node) -> (Timed, RunningDaemon) {
+    let mut t = Timed::plain(seed);
+    t.mountpoint = Some(node.tmp.path().join("mnt"));
+    let daemon = t.start(node).await;
+    assert_eq!(t.attach_ws(&daemon, false).await, SpaceIpcResponse::Ok);
+    assert!(node.mounts.mounted().is_some());
+    node.mounts.take_log();
+    (t, daemon)
+}
+
+async fn send(daemon: &RunningDaemon, request: &SpaceIpcRequest) -> SpaceIpcResponse {
+    ipc_request(daemon.control_socket(), request).await.unwrap()
+}
+
+async fn unmount(daemon: &RunningDaemon, force: bool, offline: bool) -> SpaceIpcResponse {
+    let request = SpaceIpcRequest::Unmount {
+        ipc_version: IPC_VERSION_V1,
+        force,
+        offline,
+    };
+    send(daemon, &request).await
+}
+
+/// Whether the Space reports itself as mounted, and its leased workspaces.
+async fn status(daemon: &RunningDaemon) -> (bool, Vec<String>) {
+    let request = SpaceIpcRequest::Status {
+        ipc_version: IPC_VERSION_V1,
+    };
+    let answer = send(daemon, &request).await;
+    let SpaceIpcResponse::Status {
+        mounted,
+        mountpoint,
+        leased_workspaces,
+        ..
+    } = answer
+    else {
+        panic!("expected a status, got {answer:?}");
+    };
+    assert!(mountpoint.is_some());
+    let names = leased_workspaces.iter().map(ToString::to_string).collect();
+    (mounted, names)
+}
+
+fn io_failure(response: SpaceIpcResponse) -> String {
+    match response {
+        SpaceIpcResponse::Error {
+            code: SpaceIpcErrorCode::Io,
+            reason,
+        } => reason,
+        other => panic!("expected an I/O failure, got {other:?}"),
+    }
+}
+
+/// Files out of `names` that a new host finds in the stored snapshot of `agent-1`.
+async fn stored_files(t: &Timed, names: &[&str]) -> Vec<String> {
+    let node = Node::new().await;
+    let daemon = t.start(&node).await;
+    assert_eq!(t.attach_ws(&daemon, true).await, SpaceIpcResponse::Ok);
+    let mut found = Vec::new();
+    for name in names {
+        if t.has_file(&daemon, name).await {
+            found.push((*name).to_owned());
+        }
+    }
+    daemon.shutdown().await.unwrap();
+    node.kleyad.stop().await;
+    found
+}
+
+/// Let the grant of `daemon` expire, and give `t` one that is valid from then on.
+async fn expire_grant(t: &mut Timed, daemon: &RunningDaemon) {
+    let end = t.grant.1;
+    t.host.set(end);
+    t.server.set(end);
+    daemon.daemon().evict_expired_grant_if_needed().await;
+    t.grant = (end, end + 10 * 86_400);
+}
+
+/// Attach again, with `workspace` named in the request.
+async fn attach_with(t: &Timed, daemon: &RunningDaemon, name: Option<&str>) -> SpaceIpcResponse {
+    let mut request = t.attach_request(&t.enroll(daemon).await);
+    if let SpaceIpcRequest::AttachGrant { workspace, .. } = &mut request {
+        *workspace = name.map(|name| WorkspaceName::new(name).unwrap());
+    }
+    send(daemon, &request).await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn data_in_the_kernels_cache_is_stored_by_every_teardown() {
+    for (seed, how, busy) in [
+        (0xB0, "unmount", false),
+        (0xB1, "force", true),
+        (0xB2, "stop", false),
+        (0xB3, "stop", true),
+    ] {
+        let node = Node::new().await;
+        let (t, daemon) = mounted(seed, &node).await;
+        t.write(&daemon, "edited.txt", b"1").await;
+        node.mounts.leave_dirty("agent-1", "late.txt", b"2");
+        node.mounts.set_busy(busy);
+        if how == "stop" {
+            daemon.shutdown().await.unwrap();
+        } else {
+            let answer = unmount(&daemon, how == "force", false).await;
+            assert_eq!(answer, SpaceIpcResponse::Ok);
+            daemon.wait().await.unwrap();
+        }
+        let steps = ["write back", "unmount", "force"];
+        assert_eq!(node.mounts.take_log(), steps[..2 + usize::from(busy)]);
+        assert_eq!(t.stored_lease().await.1.holder, None);
+        assert_eq!(t.store.list("peers/").await.unwrap(), Vec::new());
+        let runs = std::fs::read_dir(node.state_dir().join("alpha")).unwrap();
+        let runs = runs.flatten().filter(|entry| entry.path().is_dir());
+        assert_eq!(runs.count(), 0, "local data is left");
+
+        node.mounts.set_busy(false);
+        let files = ["edited.txt", "late.txt"];
+        assert_eq!(stored_files(&t, &files).await, files, "{how}");
+        node.kleyad.stop().await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_busy_mountpoint_stops_an_unmount_with_nothing_changed() {
+    let node = Node::new().await;
+    let (t, daemon) = mounted(0xB4, &node).await;
+    let (mut client, root) = node.mounts.client().await;
+    let before = t.stored_lease().await.0;
+    node.mounts.set_busy(true);
+    for offline in [false, true] {
+        let reason = io_failure(unmount(&daemon, false, offline).await);
+        assert!(reason.ends_with("the mountpoint is busy"), "{reason}");
+        assert_eq!(status(&daemon).await, (true, vec!["agent-1".into()]));
+        assert_eq!(t.stored_lease().await.0, before);
+        assert_eq!(client.fsstat(&root).await, 0);
+        t.write(&daemon, "after.txt", b"still writable").await;
+    }
+    assert_eq!(t.store.list("peers/").await.unwrap().len(), 1);
+
+    node.mounts.set_busy(false);
+    assert_eq!(unmount(&daemon, false, false).await, SpaceIpcResponse::Ok);
+    daemon.wait().await.unwrap();
+    assert_eq!(stored_files(&t, &["after.txt"]).await, ["after.txt"]);
+    node.kleyad.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_failed_flush_leaves_the_space_attached_and_the_unmount_can_be_repeated() {
+    let node = Node::new().await;
+    let (t, daemon) = mounted(0xB5, &node).await;
+    let token = node.mounts.mounted().unwrap().token;
+    let (mut client, _) = node.mounts.client().await;
+    node.mounts.leave_dirty("agent-1", "edit.txt", b"1");
+    let fail_to_store = || async {
+        t.store.inner.set_offline(true);
+        let reason = io_failure(unmount(&daemon, false, false).await);
+        t.store.inner.set_offline(false);
+        assert!(reason.contains("no longer mounted"), "{reason}");
+        assert_eq!(status(&daemon).await, (false, vec!["agent-1".into()]));
+        assert_eq!(daemon.daemon().nfs_address().await, None);
+        assert!(node.mounts.mounted().is_none());
+    };
+    fail_to_store().await;
+    let closed = client.exchange(NFS_PROGRAM, nfs_proc::NULL, &[]).await;
+    assert_eq!(closed, None);
+
+    // The mount command fails, and nothing is lost.
+    node.mounts.refuse_mount(true);
+    io_failure(t.attach_space(&daemon).await);
+    assert_eq!(status(&daemon).await, (false, vec!["agent-1".into()]));
+    node.mounts.refuse_mount(false);
+    assert_eq!(t.attach_space(&daemon).await, SpaceIpcResponse::Ok);
+    assert_eq!(status(&daemon).await, (true, vec!["agent-1".into()]));
+    assert!(t.has_file(&daemon, "edit.txt").await);
+    assert_ne!(node.mounts.mounted().unwrap().token, token);
+
+    fail_to_store().await;
+    node.mounts.take_log();
+    assert_eq!(unmount(&daemon, false, false).await, SpaceIpcResponse::Ok);
+    assert!(
+        node.mounts.take_log().is_empty(),
+        "it was unmounted already"
+    );
+    daemon.wait().await.unwrap();
+    assert_eq!(stored_files(&t, &["edit.txt"]).await, ["edit.txt"]);
+    node.kleyad.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_forced_unmount_answers_stale_until_open_files_have_failed() {
+    let node = Node::new().await;
+    let (_t, daemon) = mounted(0xB6, &node).await;
+    let (mut client, root) = node.mounts.client().await;
+    node.mounts.set_busy(true);
+    let started = Instant::now();
+    let socket = daemon.control_socket().to_path_buf();
+    let forced = tokio::spawn(async move {
+        let request = SpaceIpcRequest::Unmount {
+            ipc_version: IPC_VERSION_V1,
+            force: true,
+            offline: false,
+        };
+        ipc_request(&socket, &request).await.unwrap()
+    });
+    let mut last_stale = None;
+    let mut handle = space_nfs::xdr::XdrWriter::new();
+    handle.write_opaque(&root);
+    let handle = handle.into_bytes();
+    let watch = async {
+        while let Some(reply) = client
+            .exchange(NFS_PROGRAM, nfs_proc::GETATTR, &handle)
+            .await
+        {
+            if reply.ends_with(&(NfsStat3::Stale as u32).to_be_bytes()) {
+                last_stale = Some(started.elapsed());
+            } else {
+                assert_eq!(last_stale, None, "the server served again");
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    };
+    timeout(PATIENCE, watch).await.unwrap();
+    assert!(last_stale.unwrap() >= Duration::from_millis(1_900));
+    assert!(started.elapsed() >= Duration::from_secs(2));
+    assert_eq!(forced.await.unwrap(), SpaceIpcResponse::Ok);
+    daemon.wait().await.unwrap();
+    node.kleyad.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_expired_grant_unmounts_the_space_and_keeps_only_encrypted_edits() {
+    let node = Node::new().await;
+    let (mut t, daemon) = mounted(0xB7, &node).await;
+    let (mut client, _) = node.mounts.client().await;
+    t.write(&daemon, "edit.txt", b"1").await;
+    node.mounts.leave_dirty("agent-1", "late.txt", b"2");
+    let store = daemon.daemon().local_store().await.unwrap();
+    let before = t.enroll(&daemon).await;
+    expire_grant(&mut t, &daemon).await;
+
+    assert_eq!(node.mounts.take_log(), ["write back", "unmount"]);
+    let closed = client.exchange(NFS_PROGRAM, nfs_proc::NULL, &[]).await;
+    assert_eq!(closed, None);
+    assert!(store.is_locked() && store.get_inode(1).is_err());
+    assert!(!daemon.daemon().has_live_subkeys().await);
+    assert!(!daemon.daemon().content().has_active_creds());
+    assert!(daemon.daemon().vfs().await.is_none());
+    assert_eq!(daemon.daemon().nfs_address().await, None);
+    assert_eq!(status(&daemon).await, (false, vec!["agent-1".into()]));
+    assert!(refusal(t.sign(&daemon, b"payload").await).contains("expired"));
+
+    let after = t.enroll(&daemon).await;
+    let keys = |info: &SpaceIpcResponse| match info {
+        SpaceIpcResponse::EnrollInfo {
+            member_public_key,
+            mlkem768_encaps_key_b64,
+            ..
+        } => (member_public_key.clone(), mlkem768_encaps_key_b64.clone()),
+        other => panic!("expected EnrollInfo, got {other:?}"),
+    };
+    assert_eq!(keys(&before).0, keys(&after).0);
+    assert_ne!(keys(&before).1, keys(&after).1);
+    refusal(send(&daemon, &t.attach_request(&before)).await);
+    assert!(store.is_locked(), "a refused grant unlocked the store");
+    assert_eq!(t.enroll(&daemon).await, after);
+
+    let reason = refusal(unmount(&daemon, false, false).await);
+    assert!(reason.contains("grant expired"), "{reason}");
+    assert!(reason.contains("--force"), "{reason}");
+    assert_eq!(status(&daemon).await, (false, vec!["agent-1".into()]));
+
+    // What was discarded on request is gone, and the stored lease still names this host.
+    assert_eq!(unmount(&daemon, false, true).await, SpaceIpcResponse::Ok);
+    daemon.wait().await.unwrap();
+    assert!(t.stored_lease().await.1.holder.is_some());
+    let files = ["edit.txt", "late.txt"];
+    assert_eq!(stored_files(&t, &files).await, Vec::<String>::new());
+    node.kleyad.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_suspended_space_continues_with_its_unflushed_edits() {
+    let node = Node::new().await;
+    let (mut t, daemon) = mounted(0xB8, &node).await;
+    let epoch = t.stored_lease().await.1.epoch;
+    let mut files = Vec::new();
+    for (round, workspace) in [None, Some("agent-1"), Some("agent-2")].iter().enumerate() {
+        let name = format!("edit-{round}.txt");
+        t.write(&daemon, &name, b"1").await;
+        files.push(name);
+        let late = format!("late-{round}.txt");
+        node.mounts.leave_dirty("agent-1", &late, b"2");
+        files.push(late);
+
+        expire_grant(&mut t, &daemon).await;
+        // A plain unmount would lose the edits, so it is refused and changes nothing.
+        let reason = refusal(unmount(&daemon, false, false).await);
+        assert!(reason.contains("grant expired"), "{reason}");
+        assert!(!status(&daemon).await.0);
+        // The previous mountpoint is used if the request names none.
+        let mountpoint = t.mountpoint.take();
+        let answer = attach_with(&t, &daemon, *workspace).await;
+        assert_eq!(answer, SpaceIpcResponse::Ok);
+        t.mountpoint = mountpoint;
+        assert!(status(&daemon).await.0);
+        for name in &files {
+            assert!(
+                t.has_file(&daemon, name).await,
+                "{name} after {workspace:?}"
+            );
+        }
+        // The workspace is writable, whether or not the request named it.
+        t.write(&daemon, "again.txt", b"3").await;
+    }
+    daemon.daemon().flush_workspace(&t.ws).await.unwrap();
+    assert_eq!(t.stored_lease().await.1.epoch, epoch);
+    let both = vec!["agent-1".into(), "agent-2".into()];
+    assert_eq!(status(&daemon).await, (true, both));
+    assert!(matches!(
+        t.sign(&daemon, b"tree 0\n").await,
+        SpaceIpcResponse::CommitSigned { .. }
+    ));
+
+    assert_eq!(unmount(&daemon, false, false).await, SpaceIpcResponse::Ok);
+    daemon.wait().await.unwrap();
+    let names: Vec<&str> = files.iter().map(String::as_str).collect();
+    assert_eq!(stored_files(&t, &names).await, files);
+    node.kleyad.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_expired_space_with_open_files_answers_stale_until_it_is_attached_again() {
+    let node = Node::new().await;
+    let (mut t, daemon) = mounted(0xB9, &node).await;
+    let (mut client, root) = node.mounts.client().await;
+    t.write(&daemon, "edit.txt", b"1").await;
+    node.mounts.set_busy(true);
+    node.mounts.refuse_force(true);
+    let store = daemon.daemon().local_store().await.unwrap();
+    expire_grant(&mut t, &daemon).await;
+    assert_eq!(node.mounts.take_log(), ["write back", "unmount", "force"]);
+    assert!(store.is_locked());
+    assert_eq!(client.fsstat(&root).await, NfsStat3::Stale as u32);
+
+    // The old mount has to go first.
+    io_failure(t.attach_space(&daemon).await);
+    assert!(store.is_locked());
+    assert_eq!(client.fsstat(&root).await, NfsStat3::Stale as u32);
+    node.mounts.refuse_force(false);
+    node.mounts.take_log();
+    assert_eq!(t.attach_space(&daemon).await, SpaceIpcResponse::Ok);
+    assert_eq!(node.mounts.take_log(), ["force", "mount"]);
+    let closed = client.exchange(NFS_PROGRAM, nfs_proc::NULL, &[]).await;
+    assert_eq!(closed, None);
+    let (mut client, new_root) = node.mounts.client().await;
+    assert_eq!(client.fsstat(&new_root).await, 0);
+    assert_eq!(client.fsstat(&root).await, NfsStat3::Stale as u32);
+    assert!(t.has_file(&daemon, "edit.txt").await);
+
+    node.mounts.set_busy(false);
+    daemon.shutdown().await.unwrap();
+    node.kleyad.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_workspace_that_another_host_took_is_quarantined_when_it_is_attached_again() {
+    for (seed, suspended) in [(0xBA, true), (0xBB, false)] {
+        let node = Node::new().await;
+        let (mut t, daemon) = mounted(seed, &node).await;
+        let epoch = t.stored_lease().await.1.epoch;
+        t.write(&daemon, "edit.txt", b"1").await;
+        if suspended {
+            expire_grant(&mut t, &daemon).await;
+        }
+        let other_node = Node::new().await;
+        let other = t.start(&other_node).await;
+        assert_eq!(t.attach_ws(&other, true).await, SpaceIpcResponse::Ok);
+        let taken = t.stored_lease().await.0;
+
+        let answer = attach_with(&t, &daemon, Some("agent-1")).await;
+        let SpaceIpcResponse::Error { code, reason } = answer else {
+            panic!("expected a fence, got {answer:?}");
+        };
+        assert_eq!(code, SpaceIpcErrorCode::Fenced, "{reason}");
+        assert_eq!(t.stored_lease().await.0, taken);
+        assert_eq!(status(&daemon).await, (true, Vec::new()));
+        let vfs = daemon.daemon().vfs().await.unwrap();
+        let kept = format!("ws/.quarantine/agent-1@epoch-{epoch}/edit.txt");
+        assert!(vfs.lookup_rel_path(&kept).unwrap().is_some());
+        assert!(!t.has_file(&daemon, "edit.txt").await);
+        drop(vfs);
+
+        other.shutdown().await.unwrap();
+        daemon.shutdown().await.unwrap();
+        other_node.kleyad.stop().await;
+        node.kleyad.stop().await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn attaching_a_held_workspace_keeps_its_tree_and_records_the_new_mode() {
+    let node = Node::new().await;
+    let (t, daemon) = mounted(0xBC, &node).await;
+    t.write(&daemon, "edit.txt", b"1").await;
+    let (before, lease) = t.stored_lease().await;
+    assert_eq!(lease.mode, LeaseMode::Optimistic);
+    for takeover in [false, true] {
+        let request = SpaceIpcRequest::WsAttach {
+            ipc_version: IPC_VERSION_V1,
+            workspace: t.ws.clone(),
+            mode: LeaseMode::Strict,
+            takeover,
+        };
+        assert_eq!(send(&daemon, &request).await, SpaceIpcResponse::Ok);
+        assert!(t.has_file(&daemon, "edit.txt").await);
+        assert_eq!(t.stored_lease().await.0, before);
+    }
+
+    // A renewed grant that names the workspace without a mode keeps the last one.
+    let token = node.mounts.mounted().unwrap().token;
+    let answer = attach_with(&t, &daemon, Some("agent-1")).await;
+    assert_eq!(answer, SpaceIpcResponse::Ok);
+    assert_eq!(node.mounts.mounted().unwrap().token, token);
+    assert!(
+        node.mounts.take_log().is_empty(),
+        "a renewal does not mount"
+    );
+    assert!(t.has_file(&daemon, "edit.txt").await);
+    daemon.daemon().flush_workspace(&t.ws).await.unwrap();
+    let after = t.stored_lease().await.1;
+    assert_eq!((after.epoch, after.mode), (lease.epoch, LeaseMode::Strict));
+    daemon.shutdown().await.unwrap();
+    node.kleyad.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_workspace_outside_the_new_grant_is_read_only_and_keeps_its_edits() {
+    let node = Node::new().await;
+    let (t, daemon) = mounted(0xBD, &node).await;
+    t.write(&daemon, "edit.txt", b"1").await;
+    let narrow = build_custom_attach_request(
+        &t.auth,
+        &t.enroll(&daemon).await,
+        GrantRole::Writer,
+        vec![WorkspaceName::new("agent-2").unwrap()],
+        t.grant.0,
+        t.grant.1,
+    );
+    assert_eq!(send(&daemon, &narrow).await, SpaceIpcResponse::Ok);
+    assert_eq!(status(&daemon).await, (true, vec!["agent-1".into()]));
+    let vfs = daemon.daemon().vfs().await.unwrap();
+    let dir = vfs.lookup_rel_path("ws/agent-1").unwrap().unwrap();
+    let how = CreateHow3::Unchecked(SAttr3::default());
+    let created = vfs.create(dir, "more.txt", how).await;
+    assert_eq!(created.unwrap_err().0, NfsStat3::RoFs);
+    drop(vfs);
+    refusal(t.sign(&daemon, b"tree 0\n").await);
+    let reason = refusal(unmount(&daemon, false, false).await);
+    assert!(reason.contains("agent-1") && reason.contains("no longer mounted"));
+
+    assert_eq!(t.attach_space(&daemon).await, SpaceIpcResponse::Ok);
+    t.write(&daemon, "more.txt", b"2").await;
+    assert_eq!(unmount(&daemon, false, false).await, SpaceIpcResponse::Ok);
+    daemon.wait().await.unwrap();
+    let files = ["edit.txt", "more.txt"];
+    assert_eq!(stored_files(&t, &files).await, files);
+    node.kleyad.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn edits_survive_a_grant_that_expires_during_the_flush_of_an_unmount() {
+    let node = Node::new().await;
+    let (mut t, daemon) = mounted(0xC2, &node).await;
+    t.write(&daemon, "edit.txt", b"1").await;
+    let paused = t.store.gate.write().await;
+    t.store.clear_puts();
+    let socket = daemon.control_socket().to_path_buf();
+    let unmounting = tokio::spawn(async move {
+        let request = SpaceIpcRequest::Unmount {
+            ipc_version: IPC_VERSION_V1,
+            force: false,
+            offline: false,
+        };
+        ipc_request(&socket, &request).await.unwrap()
+    });
+    wait_until(PATIENCE, || async { !t.store.recorded_puts().is_empty() }).await;
+    let end = t.grant.1;
+    t.host.set(end);
+    t.server.set(end);
+    drop(paused);
+    let answer = unmounting.await.unwrap();
+    assert!(
+        matches!(answer, SpaceIpcResponse::Error { .. }),
+        "{answer:?}"
+    );
+
+    daemon.daemon().evict_expired_grant_if_needed().await;
+    t.grant = (end, end + 10 * 86_400);
+    refusal(unmount(&daemon, false, false).await);
+    assert_eq!(status(&daemon).await, (false, vec!["agent-1".into()]));
+    assert_eq!(t.attach_space(&daemon).await, SpaceIpcResponse::Ok);
+    assert!(t.has_file(&daemon, "edit.txt").await);
+    assert_eq!(unmount(&daemon, false, false).await, SpaceIpcResponse::Ok);
+    daemon.wait().await.unwrap();
+    assert_eq!(stored_files(&t, &["edit.txt"]).await, ["edit.txt"]);
+    node.kleyad.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_daemon_ends_after_an_unmount_whose_client_has_gone() {
+    let node = Node::new().await;
+    let (t, daemon) = mounted(0xBE, &node).await;
+    t.write(&daemon, "edit.txt", b"1").await;
+    let request = SpaceIpcRequest::Unmount {
+        ipc_version: IPC_VERSION_V1,
+        force: false,
+        offline: false,
+    };
+    let request = serde_json::to_vec(&request).unwrap();
+    let paused = t.store.gate.write().await;
+    t.store.clear_puts();
+    let mut client = UnixStream::connect(daemon.control_socket()).await.unwrap();
+    let length = u32::try_from(request.len()).unwrap();
+    client.write_all(&length.to_be_bytes()).await.unwrap();
+    client.write_all(&request).await.unwrap();
+    wait_until(PATIENCE, || async { !t.store.recorded_puts().is_empty() }).await;
+    drop(client);
+    drop(paused);
+    timeout(PATIENCE, daemon.wait()).await.unwrap().unwrap();
+    assert_eq!(stored_files(&t, &["edit.txt"]).await, ["edit.txt"]);
+    node.kleyad.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_attach_that_waited_for_the_last_unmount_mounts_nothing() {
+    let node = Node::new().await;
+    let (t, daemon) = mounted(0xBD, &node).await;
+    let request = t.attach_request(&t.enroll(&daemon).await);
+    let unmounting = node.mounts.unmounting.lock().await;
+    let attach = async {
+        wait_until(PATIENCE, || async { !node.mounts.take_log().is_empty() }).await;
+        let socket = daemon.control_socket().to_path_buf();
+        let attach = tokio::spawn(async move { ipc_request(&socket, &request).await });
+        // Let it come as far as it can while the unmount goes on.
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert!(!attach.is_finished());
+        drop(unmounting);
+        attach.await.unwrap()
+    };
+    let (unmounted, attached) = tokio::join!(unmount(&daemon, false, false), attach);
+    assert_eq!(unmounted, SpaceIpcResponse::Ok);
+    assert!(
+        !matches!(attached, Ok(SpaceIpcResponse::Ok)),
+        "{attached:?}"
+    );
+    timeout(PATIENCE, daemon.wait()).await.unwrap().unwrap();
+    assert!(node.mounts.mounted().is_none());
+    node.kleyad.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_first_attach_that_cannot_be_mounted_leaves_nothing_behind() {
+    let node = Node::new().await;
+    let mut t = Timed::plain(0xBF);
+    t.mountpoint = Some(node.tmp.path().join("mnt"));
+    let daemon = t.spawn(&node);
+    node.mounts.refuse_mount(true);
+    io_failure(t.attach_space(&daemon).await);
+    let runs = || {
+        let entries = std::fs::read_dir(node.state_dir().join("alpha")).unwrap();
+        let dirs = entries.flatten().filter(|entry| entry.path().is_dir());
+        dirs.count()
+    };
+    assert_eq!(runs(), 0);
+    let request = SpaceIpcRequest::Status {
+        ipc_version: IPC_VERSION_V1,
+    };
+    assert!(matches!(
+        send(&daemon, &request).await,
+        SpaceIpcResponse::Error {
+            code: SpaceIpcErrorCode::NotFound,
+            ..
+        }
+    ));
+    assert!(!daemon.daemon().has_live_subkeys().await);
+
+    node.mounts.refuse_mount(false);
+    assert_eq!(t.attach_space(&daemon).await, SpaceIpcResponse::Ok);
+    assert_eq!(runs(), 1);
+    daemon.shutdown().await.unwrap();
+    node.kleyad.stop().await;
+}

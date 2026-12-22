@@ -1,0 +1,489 @@
+//! What tests need to mount a Space with the operating system's own NFS client.
+//!
+//! Linux needs passwordless `sudo` and `mount.nfs`. Without them tests fail in CI, and skip and
+//! say so elsewhere. On macOS nothing may be missing, and nothing is skipped.
+#![allow(clippy::panic, clippy::expect_used)]
+
+use space_nfs::{
+    is_space_mounted,
+    proto::{mount_proc, nfs_proc, MOUNT_PROGRAM, NFS_PROGRAM},
+    rpc::{read_rpc_record, write_rpc_record},
+    unmount_space,
+    xdr::XdrReader,
+    NfsAddress,
+};
+use std::{
+    collections::HashMap,
+    fmt,
+    path::{Path, PathBuf},
+    process::{Output, Stdio},
+    sync::{
+        mpsc::{self, RecvTimeoutError},
+        Arc, Mutex,
+    },
+    time::{Duration, Instant},
+};
+use tokio::{io::split, net::UnixListener, process::Command, sync::watch};
+
+/// Longest time for one command or one blocking step.
+pub const STEP_LIMIT: Duration = Duration::from_secs(60);
+/// Longest time for one test, after which its process is ended.
+const TEST_LIMIT: Duration = Duration::from_secs(240);
+/// Longest time for a forced unmount. Apple's `umount -f` first tries for 10 s to reach a server.
+pub const FORCE_LIMIT: Duration = Duration::from_secs(30);
+/// Time for a failed test to end by itself.
+const FAILED_TEST_LIMIT: Duration = Duration::from_secs(10);
+/// Error of a file whose server says that it is gone.
+#[cfg(target_os = "macos")]
+pub const ESTALE: i32 = 70;
+#[cfg(not(target_os = "macos"))]
+pub const ESTALE: i32 = 116;
+
+/// Whether this runs in CI, where nothing may be skipped.
+fn on_ci() -> bool {
+    std::env::var_os("CI").is_some()
+}
+
+/// Whether this host can mount. Only Linux may say no, and not in CI.
+pub fn can_mount() -> bool {
+    if cfg!(target_os = "macos") {
+        return true;
+    }
+    let sudo = std::process::Command::new("sudo")
+        .args(["-n", "true"])
+        .stderr(Stdio::null())
+        .status();
+    let helpers = ["/sbin/mount.nfs", "/usr/sbin/mount.nfs"];
+    let able = sudo.is_ok_and(|status| status.success())
+        && helpers.iter().any(|helper| Path::new(helper).exists());
+    if !able {
+        assert!(!on_ci(), "CI lacks passwordless sudo or mount.nfs");
+        eprintln!("skipping: no passwordless sudo or mount.nfs");
+    }
+    able
+}
+
+/// Runs a step that waits for the kernel away from the server, and gives up on it at a limit.
+pub async fn blocking<T: Send + 'static>(step: impl FnOnce() -> T + Send + 'static) -> T {
+    let step = tokio::task::spawn_blocking(step);
+    let ended = tokio::time::timeout(STEP_LIMIT, step).await;
+    ended.expect("a step waits for the kernel").unwrap()
+}
+
+/// Run a command within [`STEP_LIMIT`].
+pub async fn run(program: &str, args: &[&str]) -> Output {
+    let mut command = Command::new(program);
+    command
+        .args(args)
+        .env("LC_ALL", "C")
+        .current_dir("/")
+        .stdin(Stdio::null())
+        .kill_on_drop(true);
+    let ended = tokio::time::timeout(STEP_LIMIT, command.output()).await;
+    let Ok(output) = ended else {
+        panic!("{program} {args:?} does not end");
+    };
+    output.unwrap_or_else(|err| panic!("{program} cannot be run: {err}"))
+}
+
+/// Run a command that must succeed, and return its output.
+pub async fn run_ok(program: &str, args: &[&str]) -> String {
+    let output = run(program, args).await;
+    let (stdout, stderr) = (text(&output.stdout), text(&output.stderr));
+    assert!(
+        output.status.success(),
+        "{program} {args:?} failed ({}):\nstdout: {stdout}\nstderr: {stderr}",
+        output.status
+    );
+    stdout
+}
+
+/// Run a shell script with `path` as `$1`, as another user.
+pub async fn run_as(user: &str, script: &str, path: &Path) -> Output {
+    let path = path.to_str().unwrap();
+    let args = ["-n", "-u", user, "bash", "-c", script, "bash", path];
+    run("sudo", &args).await
+}
+
+pub fn text(bytes: &[u8]) -> String {
+    String::from_utf8_lossy(bytes).into_owned()
+}
+
+/// Forces the unmount when a test ends, and ends the process if the test takes too long.
+///
+/// A process that waits for a server which is gone cannot be left to end by itself.
+pub struct MountGuard {
+    mountpoint: PathBuf,
+    /// The watching thread stops once this is dropped.
+    finished: Option<mpsc::Sender<()>>,
+}
+
+impl MountGuard {
+    pub fn new(mountpoint: &Path) -> Self {
+        let (finished, watched) = mpsc::channel::<()>();
+        let watched_mountpoint = mountpoint.to_path_buf();
+        std::thread::spawn(move || {
+            if watched.recv_timeout(TEST_LIMIT) == Err(RecvTimeoutError::Timeout) {
+                eprintln!("the test did not end within {TEST_LIMIT:?}");
+                show_mounts();
+                force_unmount(&watched_mountpoint);
+                std::process::exit(101);
+            }
+        });
+        Self {
+            mountpoint: mountpoint.to_path_buf(),
+            finished: Some(finished),
+        }
+    }
+}
+
+impl Drop for MountGuard {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            show_mounts();
+            std::mem::forget(self.finished.take());
+            let started = Instant::now();
+            force_unmount(&self.mountpoint);
+            eprintln!("the forced unmount took {:?}", started.elapsed());
+            // Threads that the panic left behind may wait for a server that is gone.
+            std::thread::spawn(|| {
+                std::thread::sleep(FAILED_TEST_LIMIT);
+                eprintln!("the failed test does not end by itself");
+                std::process::exit(101);
+            });
+            return;
+        }
+        force_unmount(&self.mountpoint);
+    }
+}
+
+/// Unmount whatever is there, within [`FORCE_LIMIT`].
+fn force_unmount(mountpoint: &Path) {
+    let mut command = if cfg!(target_os = "macos") {
+        let mut command = std::process::Command::new("/sbin/umount");
+        command.arg("-f");
+        command
+    } else {
+        let mut command = std::process::Command::new("sudo");
+        command.args(["-n", "umount", "-f", "-l"]);
+        command
+    };
+    command.arg(mountpoint).stdin(Stdio::null());
+    command.stdout(Stdio::null()).stderr(Stdio::null());
+    let Ok(mut child) = command.spawn() else {
+        return;
+    };
+    let started = Instant::now();
+    while started.elapsed() < FORCE_LIMIT {
+        if !matches!(child.try_wait(), Ok(None)) {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let _ = child.kill();
+}
+
+fn show_mounts() {
+    if let Ok(table) = std::process::Command::new("mount").output() {
+        let table = text(&table.stdout);
+        let rows = table.lines().filter(|row| row.contains("nfs"));
+        eprintln!("NFS mounts: {:#?}", rows.collect::<Vec<_>>());
+    }
+}
+
+/// Unmount without force, which must work.
+pub async fn unmount(mountpoint: &Path) {
+    unmount_space(mountpoint, false, Duration::from_secs(10))
+        .await
+        .unwrap();
+    assert!(!is_space_mounted(mountpoint).await);
+}
+
+/// One thing that the kernel's client did.
+#[derive(Clone, PartialEq, Eq)]
+pub enum Seen {
+    /// Uid of the connecting socket, where the socket itself tells it.
+    Connected(Option<u32>),
+    Closed,
+    Call {
+        prog: u32,
+        proc_num: u32,
+        /// Uid in the `AUTH_SYS` credential.
+        uid: Option<u32>,
+    },
+    Reply {
+        prog: u32,
+        proc_num: u32,
+        /// Uid in the call that is answered.
+        uid: Option<u32>,
+        status: Option<u32>,
+    },
+}
+
+const NFS_PROCEDURES: [&str; 22] = [
+    "NULL",
+    "GETATTR",
+    "SETATTR",
+    "LOOKUP",
+    "ACCESS",
+    "READLINK",
+    "READ",
+    "WRITE",
+    "CREATE",
+    "MKDIR",
+    "SYMLINK",
+    "MKNOD",
+    "REMOVE",
+    "RMDIR",
+    "RENAME",
+    "LINK",
+    "READDIR",
+    "READDIRPLUS",
+    "FSSTAT",
+    "FSINFO",
+    "PATHCONF",
+    "COMMIT",
+];
+
+fn procedure(prog: u32, proc_num: u32) -> String {
+    let known = NFS_PROCEDURES.get(proc_num as usize);
+    match (prog, known) {
+        (NFS_PROGRAM, Some(name)) => (*name).to_owned(),
+        (MOUNT_PROGRAM, _) => format!("mount procedure {proc_num}"),
+        _ => format!("program {prog} procedure {proc_num}"),
+    }
+}
+
+impl fmt::Debug for Seen {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Connected(uid) => write!(f, "connected, socket of uid {uid:?}"),
+            Self::Closed => write!(f, "closed"),
+            Self::Call {
+                prog,
+                proc_num,
+                uid,
+            } => write!(f, "{} by uid {uid:?}", procedure(*prog, *proc_num)),
+            Self::Reply {
+                prog,
+                proc_num,
+                status,
+                ..
+            } => write!(f, "  {} -> {status:?}", procedure(*prog, *proc_num)),
+        }
+    }
+}
+
+/// Most events that a failed test prints.
+const SHOWN_MAX: usize = 400;
+
+type Log = Arc<Mutex<Vec<(Duration, Seen)>>>;
+
+/// Stands between the kernel's client and the server, and records what passes.
+///
+/// It connects to the server as the owner, so it does not show whom the server admits.
+pub struct Tap {
+    pub address: NfsAddress,
+    log: Log,
+    cut: watch::Sender<u32>,
+}
+
+impl Tap {
+    /// Listen on the same kind of endpoint as `server`. A socket is put into `dir`.
+    pub fn start(dir: &Path, server: &NfsAddress) -> Self {
+        let log = Log::default();
+        let (cut, watched) = watch::channel(0);
+        let link = Link {
+            server: server.clone(),
+            log: Arc::clone(&log),
+            cut: watched,
+            started: Instant::now(),
+        };
+        let address = match server {
+            #[cfg(target_os = "linux")]
+            NfsAddress::Tcp(_) => {
+                let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+                listener.set_nonblocking(true).unwrap();
+                let std::net::SocketAddr::V4(address) = listener.local_addr().unwrap() else {
+                    panic!("not an IPv4 address");
+                };
+                let listener = tokio::net::TcpListener::from_std(listener).unwrap();
+                tokio::spawn(async move {
+                    while let Ok((client, _)) = listener.accept().await {
+                        client.set_nodelay(true).unwrap();
+                        tokio::spawn(link.clone().carry(client, None));
+                    }
+                });
+                NfsAddress::Tcp(address)
+            }
+            NfsAddress::Unix(_) => {
+                let path = dir.join("tap.sock");
+                let listener = UnixListener::bind(&path).unwrap();
+                tokio::spawn(async move {
+                    while let Ok((client, _)) = listener.accept().await {
+                        let uid = client.peer_cred().unwrap().uid();
+                        tokio::spawn(link.clone().carry(client, Some(uid)));
+                    }
+                });
+                NfsAddress::Unix(path)
+            }
+        };
+        Self { address, log, cut }
+    }
+
+    /// Everything that was seen so far.
+    pub fn seen(&self) -> Vec<Seen> {
+        let log = self.log.lock().unwrap();
+        log.iter().map(|(_, seen)| seen.clone()).collect()
+    }
+
+    pub fn mnt_calls(&self) -> usize {
+        let is_mnt = |seen: &Seen| match seen {
+            Seen::Call { prog, proc_num, .. } => {
+                *prog == MOUNT_PROGRAM && *proc_num == mount_proc::MNT
+            }
+            _ => false,
+        };
+        self.seen().iter().filter(|seen| is_mnt(seen)).count()
+    }
+
+    /// Uids of the sockets that have connected.
+    pub fn connections(&self) -> Vec<Option<u32>> {
+        let connected = |seen: Seen| match seen {
+            Seen::Connected(uid) => Some(uid),
+            _ => None,
+        };
+        self.seen().into_iter().filter_map(connected).collect()
+    }
+
+    /// Uid and status of every answered `WRITE` and `COMMIT`.
+    pub fn stored(&self) -> Vec<(Option<u32>, Option<u32>)> {
+        let procedures = [nfs_proc::WRITE, nfs_proc::COMMIT];
+        let stored = |seen: Seen| match seen {
+            Seen::Reply {
+                prog: NFS_PROGRAM,
+                proc_num,
+                uid,
+                status,
+            } if procedures.contains(&proc_num) => Some((uid, status)),
+            _ => None,
+        };
+        self.seen().into_iter().filter_map(stored).collect()
+    }
+
+    /// Close every connection.
+    pub fn cut(&self) {
+        self.cut.send_modify(|cuts| *cuts += 1);
+    }
+}
+
+impl Drop for Tap {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            let log = self.log.lock().unwrap();
+            let left_out = log.len().saturating_sub(SHOWN_MAX);
+            eprintln!("what the kernel's client did, without {left_out} earlier events:");
+            for (at, seen) in &log[left_out..] {
+                eprintln!("{:>8.3} s  {seen:?}", at.as_secs_f64());
+            }
+        }
+    }
+}
+
+#[derive(Clone)]
+struct Link {
+    server: NfsAddress,
+    log: Log,
+    cut: watch::Receiver<u32>,
+    started: Instant,
+}
+
+impl Link {
+    fn note(&self, seen: Seen) {
+        let at = self.started.elapsed();
+        self.log.lock().unwrap().push((at, seen));
+    }
+
+    async fn carry(mut self, client: impl super::Stream, uid: Option<u32>) {
+        self.cut.mark_unchanged();
+        self.note(Seen::Connected(uid));
+        let server = super::RpcClient::connect(&self.server).await.stream;
+        let (mut from_client, mut to_client) = split(client);
+        let (mut from_server, mut to_server) = split(server);
+        let calls = Mutex::new(HashMap::new());
+        let up = async {
+            while let Ok(Some(record)) = read_rpc_record(&mut from_client).await {
+                if let Some((xid, call)) = read_call(&record) {
+                    calls.lock().unwrap().insert(xid, call.clone());
+                    self.note(call);
+                }
+                if write_rpc_record(&mut to_server, &record).await.is_err() {
+                    return;
+                }
+            }
+        };
+        let down = async {
+            while let Ok(Some(record)) = read_rpc_record(&mut from_server).await {
+                let xid = record.first_chunk().map(|xid| u32::from_be_bytes(*xid));
+                let call = xid.and_then(|xid| calls.lock().unwrap().remove(&xid));
+                if let Some(Seen::Call {
+                    prog,
+                    proc_num,
+                    uid,
+                }) = call
+                {
+                    self.note(Seen::Reply {
+                        prog,
+                        proc_num,
+                        uid,
+                        status: read_status(&record),
+                    });
+                }
+                if write_rpc_record(&mut to_client, &record).await.is_err() {
+                    return;
+                }
+            }
+        };
+        let mut cut = self.cut.clone();
+        tokio::select! {
+            () = up => {}
+            () = down => {}
+            _ = cut.changed() => {}
+        }
+        self.note(Seen::Closed);
+    }
+}
+
+fn read_call(record: &[u8]) -> Option<(u32, Seen)> {
+    let mut r = XdrReader::new(record);
+    let xid = r.read_u32().ok()?;
+    let (_call, _rpc_version) = (r.read_u32().ok()?, r.read_u32().ok()?);
+    let (prog, _version) = (r.read_u32().ok()?, r.read_u32().ok()?);
+    let proc_num = r.read_u32().ok()?;
+    let flavor = r.read_u32().ok()?;
+    let body = r.read_opaque(400).ok()?;
+    let uid = (flavor == 1).then(|| {
+        let mut r = XdrReader::new(&body);
+        let (_stamp, _host) = (r.read_u32().ok()?, r.read_opaque(255).ok()?);
+        r.read_u32().ok()
+    });
+    let call = Seen::Call {
+        prog,
+        proc_num,
+        uid: uid.flatten(),
+    };
+    Some((xid, call))
+}
+
+/// The status of an accepted call is the first word of its result.
+fn read_status(record: &[u8]) -> Option<u32> {
+    let mut r = XdrReader::new(record);
+    let (_xid, _reply) = (r.read_u32().ok()?, r.read_u32().ok()?);
+    let denied = r.read_u32().ok()?;
+    if denied != 0 {
+        return None;
+    }
+    let (_flavor, _verifier) = (r.read_u32().ok()?, r.read_opaque(400).ok()?);
+    let _accepted = r.read_u32().ok()?;
+    r.read_u32().ok()
+}

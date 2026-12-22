@@ -41,14 +41,15 @@ use space_core::{
 use space_daemon::{
     bus::KleyadSockets,
     ipc::ipc_request,
+    os_mount::OsMounts,
     records::put_sealed,
     run::{start, RunningDaemon},
     service::{DaemonOptions, DEFAULT_SIGN_PROGRAM},
     worker::execute_worker,
 };
 use space_nfs::{
-    rpc::{read_rpc_record, write_rpc_record},
-    xdr::{XdrReader, XdrWriter},
+    proto::{nfs_proc, NFS_PROGRAM},
+    NfsAddress,
 };
 use std::{
     collections::BTreeMap,
@@ -62,10 +63,18 @@ use std::{
     time::Duration,
 };
 use tempfile::TempDir;
-use tokio::{io::AsyncWriteExt, net::TcpStream, process::Command};
+use tokio::{io::AsyncWriteExt, process::Command};
 use tokio_util::sync::CancellationToken;
 
 mod collection;
+mod mounts;
+#[path = "../../space-nfs/tests/support/mod.rs"]
+mod nfs_client;
+mod system_mount;
+mod teardown;
+
+use mounts::FakeMounts;
+use nfs_client::RpcClient;
 
 #[path = "daemon_e2e/inbound_sessions.rs"]
 mod inbound_sessions;
@@ -203,7 +212,7 @@ fn spawn_daemon(
         object_store_override: Some(store),
         cache_max_bytes_override: Some(8 * 1024 * 1024),
         sign_program: DEFAULT_SIGN_PROGRAM.into(),
-        allow_os_mount: false,
+        os_mounts: Arc::new(FakeMounts::default()),
         clock: Arc::new(SystemClock),
     };
     start(opts, CancellationToken::new()).unwrap()
@@ -241,30 +250,11 @@ async fn attach_via_ipc(daemon: &RunningDaemon, auth: &SpaceAuthority, mountpoin
     assert_eq!(resp, SpaceIpcResponse::Ok);
 }
 
-async fn nfs_null_ping(port: u16) {
-    let mut stream = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
-    let mut w = XdrWriter::new();
-    w.write_u32(0x1234_5678); // xid
-    w.write_u32(0); // CALL
-    w.write_u32(2); // RPC version 2
-    w.write_u32(100_003); // NFSv3 program
-    w.write_u32(3); // version 3
-    w.write_u32(0); // NULL procedure
-    w.write_u32(0); // AUTH_NONE cred
-    w.write_u32(0);
-    w.write_u32(0); // AUTH_NONE verf
-    w.write_u32(0);
-    write_rpc_record(&mut stream, &w.into_bytes())
-        .await
-        .unwrap();
-    let reply = read_rpc_record(&mut stream).await.unwrap().unwrap();
-    let mut r = XdrReader::new(&reply);
-    assert_eq!(r.read_u32().unwrap(), 0x1234_5678);
-    assert_eq!(r.read_u32().unwrap(), 1); // REPLY
-    assert_eq!(r.read_u32().unwrap(), 0); // MSG_ACCEPTED
-    let _verf_flavor = r.read_u32().unwrap();
-    let _verf_body = r.read_opaque(400).unwrap();
-    assert_eq!(r.read_u32().unwrap(), 0); // SUCCESS
+/// Check that the server answers, on a new connection.
+async fn nfs_null_ping(address: &NfsAddress) {
+    let mut client = RpcClient::connect(address).await;
+    let answer = client.call(NFS_PROGRAM, nfs_proc::NULL, &[]).await;
+    assert_eq!(answer, Vec::<u8>::new());
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -341,7 +331,9 @@ async fn capability_control_enroll_attach_updates_route_key() {
         }
         other => panic!("unexpected status: {other:?}"),
     }
-    assert!(daemon.daemon().nfs_port().await.is_some());
+    // Nothing is served to the kernel without a mountpoint.
+    assert_eq!(daemon.daemon().nfs_address().await, None);
+    assert!(!run_dir.join("nfs").exists());
 
     daemon.shutdown().await.unwrap();
     kleyad.stop().await;
@@ -509,7 +501,8 @@ async fn kleyad_restart_preserves_loopback_nfsv3_and_reregisters() {
         async move { d.mesh().is_registered() }
     })
     .await;
-    attach_via_ipc(&daemon, &auth, None).await;
+    let mountpoint = tmp.path().join("mnt").display().to_string();
+    attach_via_ipc(&daemon, &auth, Some(mountpoint)).await;
     // Wait for the post-AttachGrant re-registration to settle before simulating restart.
     wait_until(Duration::from_secs(5), || {
         let d = Arc::clone(daemon.daemon());
@@ -517,8 +510,8 @@ async fn kleyad_restart_preserves_loopback_nfsv3_and_reregisters() {
     })
     .await;
 
-    let nfs_port = daemon.daemon().nfs_port().await.unwrap();
-    nfs_null_ping(nfs_port).await;
+    let nfs_address = daemon.daemon().nfs_address().await.unwrap();
+    nfs_null_ping(&nfs_address).await;
 
     let regs_before = daemon.daemon().mesh().registration_count();
 
@@ -537,7 +530,7 @@ async fn kleyad_restart_preserves_loopback_nfsv3_and_reregisters() {
         async move { !d.mesh().is_registered() }
     })
     .await;
-    nfs_null_ping(nfs_port).await;
+    nfs_null_ping(&nfs_address).await;
 
     // Start a fresh kleyad on the same run_dir; daemon must reconnect within jittered backoff.
     let kleyad_2 = TestKleyad::start(run_dir).await;
@@ -558,7 +551,7 @@ async fn kleyad_restart_preserves_loopback_nfsv3_and_reregisters() {
             .and_then(|d| d.route_key),
         Some(expected_rk)
     );
-    nfs_null_ping(nfs_port).await;
+    nfs_null_ping(&nfs_address).await;
 
     daemon.shutdown().await.unwrap();
     kleyad_2.stop().await;
@@ -1176,6 +1169,8 @@ struct OrderedObjectStore {
     slow_packlets: Option<(Arc<FakeClock>, u64)>,
     /// Store the next lease, but report a broken connection.
     lose_lease_reply: AtomicBool,
+    /// Writes wait while a test holds this for writing.
+    gate: tokio::sync::RwLock<()>,
 }
 
 impl OrderedObjectStore {
@@ -1185,6 +1180,7 @@ impl OrderedObjectStore {
             puts: std::sync::Mutex::new(Vec::new()),
             slow_packlets: None,
             lose_lease_reply: AtomicBool::new(false),
+            gate: tokio::sync::RwLock::new(()),
         }
     }
 
@@ -1236,6 +1232,7 @@ impl ObjectStore for OrderedObjectStore {
         condition: PutCondition,
     ) -> space_core::Result<String> {
         self.puts.lock().unwrap().push(key.to_owned());
+        drop(self.gate.read().await);
         if let Some((clock, seconds)) = &self.slow_packlets {
             if key.starts_with("packlets/") {
                 clock.advance(*seconds);
@@ -1265,6 +1262,17 @@ fn spawn_daemon_with_clock(
     store: Arc<dyn ObjectStore>,
     clock: Arc<dyn Clock>,
 ) -> RunningDaemon {
+    let mounts = Arc::new(FakeMounts::default());
+    spawn_daemon_with_mounts(space, (run_dir, state_dir), store, clock, mounts)
+}
+
+fn spawn_daemon_with_mounts(
+    space: &str,
+    (run_dir, state_dir): (&Path, &Path),
+    store: Arc<dyn ObjectStore>,
+    clock: Arc<dyn Clock>,
+    os_mounts: Arc<dyn OsMounts>,
+) -> RunningDaemon {
     let opts = DaemonOptions {
         space: SpaceName::new(space).unwrap(),
         run_dir: run_dir.to_path_buf(),
@@ -1273,7 +1281,7 @@ fn spawn_daemon_with_clock(
         object_store_override: Some(store),
         cache_max_bytes_override: Some(8 * 1024 * 1024),
         sign_program: DEFAULT_SIGN_PROGRAM.into(),
-        allow_os_mount: false,
+        os_mounts,
         clock,
     };
     start(opts, CancellationToken::new()).unwrap()
@@ -1386,25 +1394,13 @@ async fn causal_spack_before_snap_flush_s3_range_hydration_when_kleyad_offline_a
         .map(|i| u8::try_from((i.wrapping_mul(31) ^ (i >> 7)) & 0xFF).unwrap())
         .collect();
     let big_file = vfs_a
-        .create(
-            ws_ino,
-            "large.bin",
-            CreateHow3::Unchecked(default_sattr),
-            0,
-            0,
-        )
+        .create(ws_ino, "large.bin", CreateHow3::Unchecked(default_sattr))
         .await
         .unwrap();
     vfs_a.write(big_file.ino, 0, &big_payload).await.unwrap();
 
     let note_file = vfs_a
-        .create(
-            ws_ino,
-            "note.txt",
-            CreateHow3::Unchecked(default_sattr),
-            0,
-            0,
-        )
+        .create(ws_ino, "note.txt", CreateHow3::Unchecked(default_sattr))
         .await
         .unwrap();
     vfs_a
@@ -1418,8 +1414,6 @@ async fn causal_spack_before_snap_flush_s3_range_hydration_when_kleyad_offline_a
             target_dir_ino,
             "ignored.o",
             CreateHow3::Unchecked(default_sattr),
-            0,
-            0,
         )
         .await
         .unwrap();
@@ -1534,8 +1528,6 @@ async fn causal_spack_before_snap_flush_s3_range_hydration_when_kleyad_offline_a
             alpha_ws_ino,
             "uncommitted.txt",
             CreateHow3::Unchecked(default_sattr),
-            0,
-            0,
         )
         .await
         .unwrap();
@@ -1565,8 +1557,6 @@ async fn causal_spack_before_snap_flush_s3_range_hydration_when_kleyad_offline_a
             beta_ws_ino,
             "winner.txt",
             CreateHow3::Unchecked(default_sattr),
-            0,
-            0,
         )
         .await
         .unwrap();
@@ -1605,8 +1595,6 @@ async fn causal_spack_before_snap_flush_s3_range_hydration_when_kleyad_offline_a
             alpha_ws_ino,
             "blocked.txt",
             CreateHow3::Unchecked(default_sattr),
-            0,
-            0,
         )
         .await;
     assert!(matches!(post_fence_write, Err((NfsStat3::RoFs, _))));
@@ -1883,6 +1871,20 @@ async fn grant_expiry_and_peer_revoke_zeroize_keys_and_enforce_role_authorizatio
     assert!(!daemon_a.daemon().has_live_subkeys().await);
     assert_eq!(daemon_a.daemon().mesh().online_peer_count().await, 0);
 
+    // A grant that is sealed for the key pair of before the expiry does not open.
+    let old_key =
+        build_custom_attach_request(&auth, &enroll_a, GrantRole::Writer, vec![], 2_400, 6_000);
+    let response = ipc_request(daemon_a.control_socket(), &old_key).await;
+    assert!(refusal(response.unwrap()).contains("repeat the command"));
+    let enroll_a = ipc_request(
+        daemon_a.control_socket(),
+        &SpaceIpcRequest::EnrollInfo {
+            ipc_version: IPC_VERSION_V1,
+        },
+    )
+    .await
+    .unwrap();
+
     // Refreshing Host A via a new AttachGrant (expires 6000) restores live subkeys cleanly.
     assert_eq!(
         ipc_request(
@@ -1928,7 +1930,7 @@ async fn duplicate_space_daemon_lock_peer_presence_cleanup_and_reader_gc_rejecte
         object_store_override: Some(Arc::clone(&store) as Arc<dyn ObjectStore>),
         cache_max_bytes_override: Some(8 * 1024 * 1024),
         sign_program: DEFAULT_SIGN_PROGRAM.into(),
-        allow_os_mount: false,
+        os_mounts: Arc::new(FakeMounts::default()),
         clock: Arc::new(SystemClock),
     };
     assert!(start(dup_opts, CancellationToken::new()).is_err());
@@ -2057,13 +2059,22 @@ struct Timed {
 struct Node {
     tmp: TempDir,
     kleyad: TestKleyad,
+    mounts: Arc<FakeMounts>,
+    /// Real mount commands, used in place of `mounts`.
+    system_mounts: Option<Arc<dyn OsMounts>>,
 }
 
 impl Node {
     async fn new() -> Self {
         let tmp = short_tmp();
         let kleyad = TestKleyad::start(tmp.path().join("run")).await;
-        Self { tmp, kleyad }
+        let mounts = Arc::new(FakeMounts::default());
+        Self {
+            tmp,
+            kleyad,
+            mounts,
+            system_mounts: None,
+        }
     }
 
     fn state_dir(&self) -> PathBuf {
@@ -2098,26 +2109,37 @@ impl Timed {
     }
 
     fn spawn(&self, node: &Node) -> RunningDaemon {
-        spawn_daemon_with_clock(
+        spawn_daemon_with_mounts(
             "alpha",
-            &node.kleyad.run_dir,
-            &node.state_dir(),
+            (&node.kleyad.run_dir, &node.state_dir()),
             Arc::clone(&self.store) as Arc<dyn ObjectStore>,
             Arc::clone(&self.host) as Arc<dyn Clock>,
+            node.system_mounts
+                .clone()
+                .unwrap_or_else(|| node.mounts.clone()),
         )
     }
 
-    async fn attach_space(&self, daemon: &RunningDaemon) -> SpaceIpcResponse {
+    async fn enroll(&self, daemon: &RunningDaemon) -> SpaceIpcResponse {
         let ipc_version = IPC_VERSION_V1;
         let enroll = SpaceIpcRequest::EnrollInfo { ipc_version };
-        let enroll = ipc_request(daemon.control_socket(), &enroll).await.unwrap();
+        ipc_request(daemon.control_socket(), &enroll).await.unwrap()
+    }
+
+    /// Attach request for the daemon that gave `enroll`, for every workspace.
+    fn attach_request(&self, enroll: &SpaceIpcResponse) -> SpaceIpcRequest {
         let (issued_at, expires_at) = self.grant;
         let role = GrantRole::Writer;
         let mut request =
-            build_custom_attach_request(&self.auth, &enroll, role, vec![], issued_at, expires_at);
+            build_custom_attach_request(&self.auth, enroll, role, vec![], issued_at, expires_at);
         if let SpaceIpcRequest::AttachGrant { mountpoint, .. } = &mut request {
             *mountpoint = self.mountpoint.as_ref().map(|p| p.display().to_string());
         }
+        request
+    }
+
+    async fn attach_space(&self, daemon: &RunningDaemon) -> SpaceIpcResponse {
+        let request = self.attach_request(&self.enroll(daemon).await);
         ipc_request(daemon.control_socket(), &request)
             .await
             .unwrap()
@@ -2155,7 +2177,7 @@ impl Timed {
             mtime: None,
         };
         let how = CreateHow3::Unchecked(attributes);
-        let file = vfs.create(dir, name, how, 0, 0).await.unwrap();
+        let file = vfs.create(dir, name, how).await.unwrap();
         vfs.write(file.ino, 0, bytes).await.unwrap();
     }
 

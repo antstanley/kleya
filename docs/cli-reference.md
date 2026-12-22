@@ -77,7 +77,7 @@ With `--node`, pushes the binary from `bin_dir` if it is trusted and built for t
 kleya cap disable <CAPABILITY> [--node <HANDLE>] [--force]
 ```
 
-Stops and disables a capability without deleting user data.
+Stops and disables a capability without deleting user data. `spaces` unmounts each local Space first. One that cannot be unmounted, for example because it is busy, stops the command and stays enabled.
 
 | Flag | Default | Description |
 |---|---|---|
@@ -142,10 +142,26 @@ Opens an interactive `kleya/node/1` PTY login shell on a paired Node over `kleya
 ### `kleya terminate`
 
 ```text
-kleya terminate <HANDLE> [--yes]
+kleya terminate <HANDLE> [--provider <NAME>] [--yes] [--discard-unflushed]
 ```
 
-Confirms interactively on stderr unless `--yes` is passed (declining exits `10`). Performs best-effort unmount/release of any reachable Spaces on the Node, invokes `Terminate` on the active compute provider plugin, and removes the local `HostBinding`.
+Asks on stderr, unmounts the Spaces on the Node, terminates it through the compute provider plugin and removes the local `HostBinding`.
+
+| Flag | Default | Description |
+|---|---|---|
+| `--provider <NAME>` | Configured provider | Compute provider plugin to use |
+| `--yes` | Off | Do not ask whether to terminate this Node |
+| `--discard-unflushed` | Off | Terminate even if edits on the Node may not be stored |
+
+If a Space does not confirm within 35 seconds that its edits are stored, `kleya` names it with the reason and asks a second time, also with `--yes`. A Node that is offline or revoked cannot confirm anything, so every Space configured on this host is then named. No answer within 60 seconds means no.
+
+| Exit | When |
+|---|---|
+| `0` | The Node was terminated |
+| `10` | You declined, did not answer in time, interrupted the first question, or there is no terminal to ask on. The Node keeps running |
+| `130` | Interrupted later. The Node keeps running |
+
+After a no, let a long flush finish, or end the programs that use the mount on the Node, and repeat the command. `kleya space attach` attaches a Space again that was already unmounted. Add `--discard-unflushed` only if the edits may be lost.
 
 ---
 
@@ -325,7 +341,7 @@ kleya space init <NAME> --bucket <BUCKET> [--prefix <PREFIX>] [--endpoint-url <U
 kleya space mount <NAME> [--mountpoint <DIR>] [--ws <WS>] [--lease-mode strict|optimistic]
 ```
 
-Auto-starts `kleya-spaced`, mints a 24-hour `SpaceGrant` + `ML-KEM-768` subkey wrap, and mounts the Space over loopback NFSv3.
+Auto-starts `kleya-spaced`, mints a 24-hour `SpaceGrant` + `ML-KEM-768` subkey wrap, and mounts the Space over loopback NFSv3. Only the user who runs the command can use the mount; other users and root are refused. Run it again without `--ws` to resume a Space whose grant has [expired](spaces.md#when-the-grant-expires).
 
 | Flag | Default | Description |
 |---|---|---|
@@ -341,8 +357,10 @@ kleya space unmount <NAME> [--force] [--offline]
 
 | Flag | Default | Description |
 |---|---|---|
-| `--force` | Off | Force unmount even if flush fails |
-| `--offline` | Off | Skip S3 lease release while offline |
+| `--force` | Off | Unmount even if the mountpoint is busy or a flush fails. Discards the edits it cannot flush |
+| `--offline` | Off | Skip the flush and the lease release. Discards all unflushed edits |
+
+Both flags discard the unflushed edits of a Space whose grant has expired. Without them the command refuses such a Space. A busy mountpoint exits `74` and changes nothing. See [Unmounting](spaces.md#garbage-collection-unmounting-and-daemon-lifecycle).
 
 ### `kleya space status`
 
@@ -554,7 +572,7 @@ Single mapping in `crates/kleya-cli/src/exit_code.rs`:
 | `6` | `LaunchWaitTimeout`, `NodeWaitTimeout` | Node did not reach `running` within wait timeout (600s default) |
 | `8` | `CloudInitFailed` | Node enrollment or readiness probe failed or exceeded 15-minute budget |
 | `9` | `UnmanagedInstance`, `UnmanagedNode` | Target Node lacks Kleya management ownership |
-| `10` | `UserAborted` | Confirmation or interactive session consent declined, in-flight RPC aborted, `kleya update` interrupted before it replaced anything, or the wait of `kleya node update` interrupted |
+| `10` | `UserAborted` | Confirmation or interactive session consent declined or not given in time, in-flight RPC aborted, `kleya update` interrupted before it replaced anything, or the wait of `kleya node update` interrupted |
 | `70` | `Adapter`, `PluginFailed` | Compute provider plugin or auth adapter error |
 | `74` | `Io` | Local I/O, IPC failure, unreachable `kleyad.sock`, revision mismatch, copy/update verification failure, a release that lacks an installed binary, an update that stopped part way, a pushed binary that the Node refused, rolled back or never confirmed, or a `space gc` or workspace flush that cannot confirm that data is safe |
 | `75` | `LeaseFenced` | Active Space workspace lease fenced by higher epoch (`HTTP 412`) or exceeded 120s strict offline grace |

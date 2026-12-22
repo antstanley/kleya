@@ -1,148 +1,517 @@
-//! Platform mount/unmount helpers for macOS (`mount_nfs`) and Linux (`mount -t nfs`).
+//! Mounting and unmounting through the operating system's own commands: `mount_nfs` on macOS and
+//! `mount -t nfs` on Linux.
 
+use crate::{
+    limits::{OS_COMMAND_KILL_TIMEOUT_MS, OS_COMMAND_OUTPUT_BYTES_MAX, OS_MOUNT_TIMEOUT_SECONDS},
+    listener::NfsAddress,
+};
 use space_core::{model::SpaceName, Result, SpaceError};
-use std::path::Path;
-use tokio::process::Command;
+use std::{
+    fs, io,
+    path::{Path, PathBuf},
+    process::Stdio,
+    time::Duration,
+};
+use tokio::{
+    io::{AsyncRead, AsyncReadExt},
+    process::Command,
+    time::timeout,
+};
 
-/// Build exact macOS `mount_nfs` arguments from `05-loopback-nfs-and-recovery.md`:
-/// `mount_nfs -o vers=3,tcp,port=<P>,mountport=<P>,locallocks,nobrowse,acregmin=1,acregmax=3,acdirmin=1,acdirmax=3 127.0.0.1:/<space> <mountpoint>`
-#[must_use]
-pub fn macos_mount_args(port: u16, space: &SpaceName, mountpoint: &Path) -> Vec<String> {
-    assert_ne!(port, 0);
-    vec![
-        "-o".to_owned(),
-        format!(
-            "vers=3,tcp,port={port},mountport={port},locallocks,nobrowse,acregmin=1,acregmax=3,acdirmin=1,acdirmax=3"
-        ),
-        format!("127.0.0.1:/{space}"),
-        mountpoint.display().to_string(),
-    ]
+/// Most symbolic links that are followed to find a mountpoint.
+const MOUNTPOINT_LINKS_MAX: usize = 8;
+
+/// Attribute cache limits, which bound how long a change from elsewhere stays unseen.
+const CACHE_OPTIONS: &str = "acregmin=1,acregmax=3,acdirmin=1,acdirmax=3";
+
+/// What to mount, and where.
+#[derive(Debug, Clone, Copy)]
+pub struct MountRequest<'a> {
+    /// Name of the Space, the first part of the export path.
+    pub space: &'a SpaceName,
+    /// Single-use export token, the second part of the export path.
+    pub token: &'a str,
+    /// Directory to mount it at.
+    pub mountpoint: &'a Path,
 }
 
-/// Build exact Linux `mount -t nfs` arguments from `05-loopback-nfs-and-recovery.md`:
-/// `mount -t nfs -o vers=3,tcp,port=<P>,mountport=<P>,nolock,local_lock=all,noresvport,noacl,acregmin=1,acregmax=3,acdirmin=1,acdirmax=3 127.0.0.1:/<space> <mountpoint>`
+impl MountRequest<'_> {
+    fn source(&self, host: &str) -> String {
+        format!("{host}:/{}/{}", self.space, self.token)
+    }
+}
+
+/// Arguments of macOS `mount_nfs` for a server on the Unix socket `socket`.
+///
+/// Fails with `Validation` if the path contains a comma, which `mount_nfs` would take for the end
+/// of the option.
+pub fn macos_mount_args(socket: &Path, request: MountRequest<'_>) -> Result<Vec<String>> {
+    let path = socket.to_str().filter(|path| !path.contains(','));
+    let Some(path) = path else {
+        return Err(SpaceError::Validation {
+            reason: format!(
+                "NFS socket path '{}' contains a comma or is not UTF-8, which mount_nfs cannot use",
+                socket.display()
+            ),
+        });
+    };
+    let options = format!(
+        "vers=3,proto=ticotsord,port={path},mountport={path},locallocks,nobrowse,nosuid,nodev,\
+         {CACHE_OPTIONS}"
+    );
+    assert!(!options.contains(char::is_whitespace) || path.contains(char::is_whitespace));
+    Ok(vec![
+        "-o".to_owned(),
+        options,
+        request.source(""),
+        request.mountpoint.display().to_string(),
+    ])
+}
+
+/// Arguments of Linux `mount` for a server on `127.0.0.1:<port>`.
 #[must_use]
-pub fn linux_mount_args(port: u16, space: &SpaceName, mountpoint: &Path) -> Vec<String> {
+pub fn linux_mount_args(port: u16, request: MountRequest<'_>) -> Vec<String> {
     assert_ne!(port, 0);
+    let options = format!(
+        "vers=3,tcp,port={port},mountport={port},nolock,local_lock=all,noresvport,noacl,nosuid,\
+         nodev,{CACHE_OPTIONS}"
+    );
+    assert!(!options.contains(char::is_whitespace));
     vec![
         "-t".to_owned(),
         "nfs".to_owned(),
         "-o".to_owned(),
-        format!(
-            "vers=3,tcp,port={port},mountport={port},nolock,local_lock=all,noresvport,noacl,acregmin=1,acregmax=3,acdirmin=1,acdirmax=3"
-        ),
-        format!("127.0.0.1:/{space}"),
-        mountpoint.display().to_string(),
+        options,
+        request.source("127.0.0.1"),
+        request.mountpoint.display().to_string(),
     ]
 }
 
 #[cfg(target_os = "linux")]
 fn is_effective_root() -> bool {
     use std::os::unix::fs::MetadataExt;
-    std::fs::metadata("/proc/self").is_ok_and(|m| m.uid() == 0)
+    fs::metadata("/proc/self").is_ok_and(|m| m.uid() == 0)
+}
+
+/// Command that needs root on Linux, through `sudo` unless this process is root.
+#[cfg(target_os = "linux")]
+fn privileged(program: &str) -> Command {
+    if is_effective_root() {
+        return Command::new(program);
+    }
+    let mut cmd = Command::new("sudo");
+    cmd.arg("-n").arg(program);
+    cmd
+}
+
+/// Mount the server at `address` with the operating system's mount command, which is stopped
+/// after `OS_MOUNT_TIMEOUT_SECONDS`.
+pub async fn mount_space(address: &NfsAddress, request: MountRequest<'_>) -> Result<()> {
+    let mountpoint = &prepare_mountpoint(request.space, request.mountpoint).await?;
+    let request = MountRequest {
+        mountpoint,
+        ..request
+    };
+    let mut cmd = mount_command(address, request)?;
+    let limit = Duration::from_secs(OS_MOUNT_TIMEOUT_SECONDS);
+    let Err(failure) = run_command(&mut cmd, limit).await else {
+        return Ok(());
+    };
+    // A command that was stopped may have mounted the server already.
+    if is_mounted(request.mountpoint, Some(request.token)).await {
+        let limit = Duration::from_millis(OS_COMMAND_KILL_TIMEOUT_MS);
+        let _ = run_command(&mut unmount_command(request.mountpoint, true)?, limit).await;
+    }
+    Err(io_error(&format!("NFSv3 mount {failure}")))
+}
+
+/// Create `mountpoint` if it is missing, and return its path without symbolic links, by which the
+/// mount table lists it and by which it can be unmounted.
+///
+/// Fails if a mount of `space` is there already. A daemon that crashed leaves one behind, and
+/// even looking at such a directory would wait for the server that is gone.
+pub async fn prepare_mountpoint(space: &SpaceName, mountpoint: &Path) -> Result<PathBuf> {
+    let table = mount_table().await;
+    let table = table.ok_or_else(|| io_error("the mount table cannot be read"))?;
+    let path = resolve_mountpoint(mountpoint, &table);
+    let export = format!(":/{space}/");
+    if rows_at(&table, &path).any(|row| row.contains(&export)) {
+        let command = if cfg!(target_os = "linux") {
+            "sudo umount -f -l"
+        } else {
+            "umount -f"
+        };
+        let path = path.display();
+        return Err(io_error(&format!(
+            "an earlier mount of space '{space}' is still at '{path}'; remove it with: \
+             {command} '{path}'"
+        )));
+    }
+    fs::create_dir_all(&path)?;
+    let path = fs::canonicalize(path)?;
+    assert!(path.is_absolute());
+    Ok(path)
+}
+
+fn mount_command(address: &NfsAddress, request: MountRequest<'_>) -> Result<Command> {
+    match address {
+        #[cfg(target_os = "linux")]
+        NfsAddress::Tcp(address) => {
+            let mut cmd = privileged("mount");
+            cmd.args(linux_mount_args(address.port(), request));
+            Ok(cmd)
+        }
+        NfsAddress::Unix(socket) if cfg!(target_os = "macos") => {
+            let mut cmd = Command::new("/sbin/mount_nfs");
+            cmd.args(macos_mount_args(socket, request)?);
+            Ok(cmd)
+        }
+        NfsAddress::Unix(_) => Err(SpaceError::Validation {
+            reason: "this operating system cannot mount NFSv3 over a Unix socket".into(),
+        }),
+    }
+}
+
+fn unmount_command(mountpoint: &Path, force: bool) -> Result<Command> {
+    #[cfg(target_os = "linux")]
+    let (mut cmd, force_args) = (privileged("umount"), ["-f", "-l"].as_slice());
+    #[cfg(not(target_os = "linux"))]
+    let (mut cmd, force_args) = (Command::new("/sbin/umount"), ["-f"].as_slice());
+    if !cfg!(any(target_os = "linux", target_os = "macos")) {
+        return Err(SpaceError::Validation {
+            reason: "this operating system cannot unmount a Space".into(),
+        });
+    }
+    if force {
+        cmd.args(force_args);
+    }
+    cmd.arg(mountpoint);
+    Ok(cmd)
+}
+
+/// Unmount `mountpoint` within `limit`, or `force` it although files on it are open.
+///
+/// Succeeds as well if nothing is mounted there any more.
+pub async fn unmount_space(mountpoint: &Path, force: bool, limit: Duration) -> Result<()> {
+    assert!(!limit.is_zero());
+    let Err(failure) = run_command(&mut unmount_command(mountpoint, force)?, limit).await else {
+        return Ok(());
+    };
+    if !is_mounted(mountpoint, None).await {
+        return Ok(());
+    }
+    if failure.is_busy() {
+        let busy = io::Error::new(io::ErrorKind::ResourceBusy, "the mountpoint is busy");
+        return Err(SpaceError::Io(busy));
+    }
+    Err(io_error(&format!("NFSv3 unmount {failure}")))
+}
+
+fn io_error(message: &str) -> SpaceError {
+    SpaceError::Io(io::Error::other(message.to_owned()))
+}
+
+/// Why a mount command did not succeed.
+#[derive(Debug, thiserror::Error)]
+enum CommandFailure {
+    #[error("could not run: {0}")]
+    NotRun(#[from] io::Error),
+    #[error("failed ({status}): {message}")]
+    Failed {
+        status: std::process::ExitStatus,
+        message: String,
+    },
+    #[error("was stopped after {} ms", .0.as_millis())]
+    TimedOut(Duration),
+}
+
+impl CommandFailure {
+    fn is_busy(&self) -> bool {
+        matches!(self, Self::Failed { message, .. } if message.to_lowercase().contains("busy"))
+    }
+}
+
+/// Run a command to its end, or kill and reap it at `limit`.
+///
+/// A command under `sudo` may be out of reach of this process's signals. It is then left to end
+/// by itself, which it does once its server is closed.
+async fn run_command(
+    cmd: &mut Command,
+    limit: Duration,
+) -> std::result::Result<(), CommandFailure> {
+    let kill_limit = Duration::from_millis(OS_COMMAND_KILL_TIMEOUT_MS);
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .env("LC_ALL", "C")
+        .kill_on_drop(true);
+    let mut child = cmd.spawn()?;
+    let mut errors = tokio::spawn(read_start(child.stderr.take()));
+    let Ok(status) = timeout(limit, child.wait()).await else {
+        errors.abort();
+        let _ = child.start_kill();
+        let _ = timeout(kill_limit, child.wait()).await;
+        return Err(CommandFailure::TimedOut(limit));
+    };
+    let status = status?;
+    if status.success() {
+        errors.abort();
+        return Ok(());
+    }
+    // A process that the command left behind can hold its error output open.
+    let message = timeout(kill_limit, &mut errors).await;
+    errors.abort();
+    Err(CommandFailure::Failed {
+        status,
+        message: message.map_or_else(|_| String::new(), std::result::Result::unwrap_or_default),
+    })
+}
+
+/// Read to the end, and keep the first `OS_COMMAND_OUTPUT_BYTES_MAX` bytes.
+async fn read_start(output: Option<impl AsyncRead + Unpin>) -> String {
+    let Some(mut output) = output else {
+        return String::new();
+    };
+    let mut kept = Vec::new();
+    let limit = OS_COMMAND_OUTPUT_BYTES_MAX as u64;
+    let _ = (&mut output).take(limit).read_to_end(&mut kept).await;
+    assert!(kept.len() <= OS_COMMAND_OUTPUT_BYTES_MAX);
+    let _ = tokio::io::copy(&mut output, &mut tokio::io::sink()).await;
+    String::from_utf8_lossy(&kept).trim().to_owned()
+}
+
+/// Whether something is mounted at `mountpoint`. Says yes if the mount table cannot be read.
+pub async fn is_space_mounted(mountpoint: &Path) -> bool {
+    is_mounted(mountpoint, None).await
+}
+
+/// Whether something is mounted at `mountpoint`, and its source contains `token` if one is given.
+/// Says yes if the mount table cannot be read.
+async fn is_mounted(mountpoint: &Path, token: Option<&str>) -> bool {
+    let Some(table) = mount_table().await else {
+        return true;
+    };
+    let path = resolve_mountpoint(mountpoint, &table);
+    let mut rows = rows_at(&table, &path);
+    rows.any(|row| token.is_none_or(|token| row.contains(token)))
+}
+
+/// Rows of the mount table for what is mounted at `path`.
+fn rows_at<'a>(table: &'a str, path: &'a Path) -> impl Iterator<Item = &'a str> {
+    table.lines().filter(move |row| {
+        if cfg!(target_os = "linux") {
+            linux_row_is_at(row, path)
+        } else {
+            row.contains(&format!(" on {} (", path.display()))
+        }
+    })
+}
+
+/// The path as the mount table shows it, without symbolic links.
+///
+/// What is mounted there is never looked at, because that would ask its server.
+fn resolve_mountpoint(mountpoint: &Path, table: &str) -> PathBuf {
+    let mut path = mountpoint.to_path_buf();
+    for _ in 0..MOUNTPOINT_LINKS_MAX {
+        let (Some(parent), Some(name)) = (path.parent(), path.file_name()) else {
+            break;
+        };
+        let parent = if parent.as_os_str().is_empty() {
+            Path::new(".")
+        } else {
+            parent
+        };
+        let Ok(parent) = fs::canonicalize(parent) else {
+            break;
+        };
+        path = parent.join(name);
+        if rows_at(table, &path).next().is_some() {
+            break;
+        }
+        match fs::read_link(&path) {
+            Ok(target) => path = parent.join(target),
+            Err(_) => break,
+        }
+    }
+    path
+}
+
+#[cfg(target_os = "linux")]
+async fn mount_table() -> Option<String> {
+    tokio::fs::read_to_string("/proc/self/mountinfo").await.ok()
 }
 
 #[cfg(not(target_os = "linux"))]
-const fn is_effective_root() -> bool {
-    false
+async fn mount_table() -> Option<String> {
+    let mut cmd = Command::new("/sbin/mount");
+    cmd.stdin(Stdio::null()).kill_on_drop(true);
+    let limit = Duration::from_millis(OS_COMMAND_KILL_TIMEOUT_MS);
+    let output = timeout(limit, cmd.output()).await.ok()?.ok()?;
+    output
+        .status
+        .success()
+        .then(|| String::from_utf8_lossy(&output.stdout).into_owned())
 }
 
-/// Mount a loopback `NFSv3` Space at `mountpoint` using the host OS mount utility.
-pub async fn mount_space(port: u16, space: &SpaceName, mountpoint: &Path) -> Result<()> {
-    if port == 0 {
-        return Err(SpaceError::Validation {
-            reason: "NFSv3 loopback port must be non-zero".into(),
-        });
-    }
-    if !mountpoint.is_dir() {
-        std::fs::create_dir_all(mountpoint)?;
-    }
-    let output = if cfg!(target_os = "macos") {
-        let args = macos_mount_args(port, space, mountpoint);
-        Command::new("/sbin/mount_nfs").args(&args).output().await?
-    } else if cfg!(target_os = "linux") {
-        let args = linux_mount_args(port, space, mountpoint);
-        if is_effective_root() {
-            Command::new("mount").args(&args).output().await?
-        } else {
-            let mut cmd = Command::new("sudo");
-            cmd.arg("-n").arg("mount").args(&args);
-            cmd.output().await?
-        }
-    } else {
-        return Err(SpaceError::Validation {
-            reason: "unsupported OS for loopback NFSv3 mount".into(),
-        });
+/// Whether a row of `/proc/self/mountinfo` is for `path`, in which the kernel writes blanks and
+/// backslashes as octal escapes.
+fn linux_row_is_at(row: &str, path: &Path) -> bool {
+    let Some(field) = row.split(' ').nth(4) else {
+        return false;
     };
-
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        return Err(SpaceError::Io(std::io::Error::other(format!(
-            "NFSv3 mount failed ({}): {}",
-            output.status,
-            stderr.trim()
-        ))));
-    }
-    Ok(())
-}
-
-/// Unmount a loopback `NFSv3` Space mountpoint cleanly (with optional force).
-pub async fn unmount_space(mountpoint: &Path, force: bool) -> Result<()> {
-    let output = if cfg!(target_os = "macos") {
-        let mut cmd = Command::new("/sbin/umount");
-        if force {
-            cmd.arg("-f");
-        }
-        cmd.arg(mountpoint);
-        cmd.output().await?
-    } else if cfg!(target_os = "linux") {
-        let mut cmd = if is_effective_root() {
-            Command::new("umount")
-        } else {
-            let mut c = Command::new("sudo");
-            c.arg("-n").arg("umount");
-            c
-        };
-        if force {
-            cmd.arg("-l");
-        }
-        cmd.arg(mountpoint);
-        cmd.output().await?
-    } else {
-        return Err(SpaceError::Validation {
-            reason: "unsupported OS for loopback NFSv3 unmount".into(),
-        });
-    };
-
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        return Err(SpaceError::Io(std::io::Error::other(format!(
-            "NFSv3 unmount failed ({}): {}",
-            output.status,
-            stderr.trim()
-        ))));
-    }
-    Ok(())
+    let escaped = path
+        .display()
+        .to_string()
+        .replace('\\', "\\134")
+        .replace(' ', "\\040")
+        .replace('\t', "\\011")
+        .replace('\n', "\\012");
+    field == escaped
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    const TOKEN: &str = "000102030405060708090a0b0c0d0e0f";
+
+    fn request<'a>(space: &'a SpaceName, mountpoint: &'a str) -> MountRequest<'a> {
+        MountRequest {
+            space,
+            token: TOKEN,
+            mountpoint: Path::new(mountpoint),
+        }
+    }
+
     #[test]
     fn mount_args_match_spec_for_macos_and_linux() {
         let space = SpaceName::new("alpha").unwrap();
-        let mp = Path::new("/tmp/mnt/alpha");
-        let mac = macos_mount_args(20490, &space, mp);
-        assert!(mac[1].contains("locallocks"));
-        assert!(!mac[1].contains("nolocks"));
-        assert!(mac[1].contains("port=20490,mountport=20490"));
-        assert_eq!(mac[2], "127.0.0.1:/alpha");
+        let request = request(&space, "/tmp/mnt/alpha");
+        let socket = Path::new("/tmp/run/nfs/alpha.sock");
+        let export = format!("/alpha/{TOKEN}");
+        assert_eq!(
+            macos_mount_args(socket, request).unwrap(),
+            [
+                "-o",
+                "vers=3,proto=ticotsord,port=/tmp/run/nfs/alpha.sock,\
+                 mountport=/tmp/run/nfs/alpha.sock,locallocks,nobrowse,nosuid,nodev,\
+                 acregmin=1,acregmax=3,acdirmin=1,acdirmax=3",
+                &format!(":{export}"),
+                "/tmp/mnt/alpha",
+            ]
+        );
+        assert_eq!(
+            linux_mount_args(20490, request),
+            [
+                "-t",
+                "nfs",
+                "-o",
+                "vers=3,tcp,port=20490,mountport=20490,nolock,local_lock=all,noresvport,noacl,\
+                 nosuid,nodev,acregmin=1,acregmax=3,acdirmin=1,acdirmax=3",
+                &format!("127.0.0.1:{export}"),
+                "/tmp/mnt/alpha",
+            ]
+        );
+    }
 
-        let linux = linux_mount_args(20490, &space, mp);
-        assert_eq!(linux[0], "-t");
-        assert_eq!(linux[1], "nfs");
-        assert!(linux[3].contains("nolock,local_lock=all,noresvport,noacl"));
-        assert_eq!(linux[4], "127.0.0.1:/alpha");
+    #[test]
+    fn a_socket_path_with_a_comma_is_refused() {
+        let space = SpaceName::new("alpha").unwrap();
+        let socket = Path::new("/tmp/a,rw/nfs/alpha.sock");
+        let refused = macos_mount_args(socket, request(&space, "/tmp/mnt"));
+        assert!(matches!(refused, Err(SpaceError::Validation { .. })));
+    }
+
+    fn shell(script: &str) -> Command {
+        let mut cmd = Command::new("/bin/sh");
+        cmd.arg("-c").arg(script);
+        cmd
+    }
+
+    #[tokio::test]
+    async fn a_command_has_until_the_limit_and_is_then_killed() {
+        let limit = Duration::from_millis(1_000);
+        run_command(&mut shell("sleep 0.6"), limit).await.unwrap();
+
+        let dir = tempfile::tempdir().unwrap();
+        let mark = dir.path().join("survived");
+        let script = format!("sleep 1.4; touch '{}'", mark.display());
+        let started = std::time::Instant::now();
+        let stopped = run_command(&mut shell(&script), limit).await;
+        assert!(matches!(stopped, Err(CommandFailure::TimedOut(at)) if at == limit));
+        assert!(started.elapsed() >= limit);
+        tokio::time::sleep(Duration::from_millis(800)).await;
+        assert!(!mark.exists(), "the command went on after the limit");
+    }
+
+    #[tokio::test]
+    async fn a_failed_command_says_why() {
+        let limit = Duration::from_secs(20);
+        let failed = run_command(&mut shell("echo target is busy >&2; exit 32"), limit).await;
+        let failure = failed.unwrap_err();
+        assert!(failure.is_busy());
+        assert!(failure.to_string().contains("target is busy"), "{failure}");
+        // More output than is kept neither blocks the command nor grows the message.
+        let script = "head -c 200000 /dev/zero | tr '\\0' x >&2; exit 1";
+        let failure = run_command(&mut shell(script), limit).await.unwrap_err();
+        let CommandFailure::Failed { message, .. } = failure else {
+            panic!("expected a failed command");
+        };
+        assert_eq!(message.len(), OS_COMMAND_OUTPUT_BYTES_MAX);
+        let missing = run_command(&mut Command::new("/nonexistent/mount"), limit).await;
+        assert!(matches!(missing, Err(CommandFailure::NotRun(_))));
+    }
+
+    #[tokio::test]
+    async fn a_directory_that_is_not_mounted_counts_as_unmounted() {
+        let dir = tempfile::tempdir().unwrap();
+        assert!(!is_mounted(dir.path(), None).await);
+        assert!(is_mounted(Path::new("/"), None).await || cfg!(target_os = "macos"));
+        let limit = Duration::from_secs(20);
+        unmount_space(dir.path(), false, limit).await.unwrap();
+    }
+
+    #[test]
+    fn a_mountpoint_is_found_through_symbolic_links() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = fs::canonicalize(dir.path()).unwrap();
+        fs::create_dir(root.join("real")).unwrap();
+        std::os::unix::fs::symlink("real", root.join("link")).unwrap();
+        std::os::unix::fs::symlink(root.join("link"), root.join("second")).unwrap();
+        std::os::unix::fs::symlink("loop", root.join("loop")).unwrap();
+        for name in ["real", "link", "second"] {
+            let found = resolve_mountpoint(&root.join(name), "");
+            assert_eq!(found, root.join("real"), "{name}");
+        }
+        assert_eq!(
+            resolve_mountpoint(&root.join("loop"), ""),
+            root.join("loop")
+        );
+        let missing = root.join("missing");
+        assert_eq!(resolve_mountpoint(&missing, ""), missing);
+    }
+
+    #[tokio::test]
+    async fn a_mountpoint_is_created_and_named_without_symbolic_links() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = fs::canonicalize(dir.path()).unwrap();
+        let space = SpaceName::new("alpha").unwrap();
+        let new = root.join("a/b");
+        assert_eq!(prepare_mountpoint(&space, &new).await.unwrap(), new);
+        std::os::unix::fs::symlink(&new, root.join("link")).unwrap();
+        let linked = prepare_mountpoint(&space, &root.join("link")).await;
+        assert_eq!(linked.unwrap(), new);
+        fs::write(root.join("file"), b"").unwrap();
+        assert!(prepare_mountpoint(&space, &root.join("file"))
+            .await
+            .is_err());
+    }
+
+    #[test]
+    fn a_mount_table_row_is_matched_whole() {
+        let row = "42 30 0:40 / /mnt/my\\040space rw,nosuid,nodev - nfs 127.0.0.1:/a/b rw";
+        assert!(linux_row_is_at(row, Path::new("/mnt/my space")));
+        assert!(!linux_row_is_at(row, Path::new("/mnt/my")));
+        assert!(!linux_row_is_at("", Path::new("/mnt/my space")));
     }
 }

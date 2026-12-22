@@ -58,12 +58,16 @@ What `init` does:
 kleya space mount work --ws main
 
 # Custom mountpoint and optimistic offline lease mode
-kleya space mount work --mountpoint /tmp/work --ws main --lease-mode optimistic
+kleya space mount work --mountpoint ~/work-space --ws main --lease-mode optimistic
 ```
 
 `kleya space mount` auto-starts `kleya-spaced serve --space work` if not already running, mints a 24-hour signed `SpaceGrant`, wraps the derived domain subkeys to the daemon's ephemeral `ML-KEM-768` encapsulation key, zeroizes the root key, and mounts the loopback NFSv3 export:
-- **macOS:** `/sbin/mount_nfs -o vers=3,tcp,port=<P>,mountport=<P>,locallocks,nobrowse,acregmin=1,acregmax=3,acdirmin=1,acdirmax=3 127.0.0.1:/<space> <mountpoint>`
-- **Linux:** `mount -t nfs -o vers=3,tcp,port=<P>,mountport=<P>,nolock,local_lock=all,noresvport,noacl,acregmin=1,acregmax=3,acdirmin=1,acdirmax=3 127.0.0.1:/<space> <mountpoint>` (uses `sudo -n` when non-root)
+- **macOS:** `/sbin/mount_nfs -o vers=3,proto=ticotsord,port=<S>,mountport=<S>,locallocks,nobrowse,nosuid,nodev,acregmin=1,acregmax=3,acdirmin=1,acdirmax=3 :/<space>/<token> <mountpoint>`, where `<S>` is a Unix socket that only you can open
+- **Linux:** `mount -t nfs -o vers=3,tcp,port=<P>,mountport=<P>,nolock,local_lock=all,noresvport,noacl,nosuid,nodev,acregmin=1,acregmax=3,acdirmin=1,acdirmax=3 127.0.0.1:/<space>/<token> <mountpoint>` (uses `sudo -n` when non-root)
+
+`<token>` is a random value that works for this one mount.
+
+**Only you can use the mount.** Its files can be read and changed only by the user who runs `kleya-spaced`. Other local users and root get `Permission denied`, whatever the mode of a file says, so `sudo` commands inside the mount fail as well. Every file belongs to you, and setuid and setgid bits are dropped. A file can be at most 16 GiB.
 
 Check mount, peer, and lease state:
 
@@ -327,6 +331,26 @@ If a stored record or snapshot cannot be read or accepted, `gc` stops with exit 
 
 **Do not add a bucket lifecycle rule that expires objects under the Space's prefix.** Workspaces keep using old objects for as long as their files do not change.
 
-Unmount flushes every workspace first. If it cannot confirm that the edits are stored, it exits `74`, and the Space stays mounted with its leases and your edits. Fix the cause and unmount again. `--force` unmounts anyway and discards the edits.
+`kleya space unmount` and `kleya space daemon stop` first unmount the directory, so that everything your programs wrote is included, and then flush every workspace.
+
+- **The mountpoint is busy.** The command exits `74` and nothing has changed: the Space is mounted and writable. End the programs that use the directory and repeat the command.
+- **The flush fails.** The command exits `74`. The Space is no longer mounted, but keeps its leases and your edits. Fix the cause and repeat the command, or run `kleya space mount` again to reach the files.
+- **Another host has taken a workspace.** The command exits `75`. Your version of the workspace is in quarantine. Run `kleya space mount` again to reach it, as described in [recovery](troubleshooting.md#exit-code-75-leasefenced-recovery).
+
+`--force` unmounts a busy directory, stores what it can and discards the rest. Programs that still use the mount get an error. One that has left a file open can hang when it next uses that file: end it with `kill -9`. `--offline` stores nothing and discards every edit that was not flushed before.
+
+### When the grant expires
+
+A mounted Space is unmounted when its grant expires, after 24 hours unless `--grant-ttl-hours` said otherwise, even if programs are using it. The keys are removed from memory. Edits that were not flushed stay encrypted on the host for as long as its `kleya-spaced` runs.
+
+To go on, mount the Space again with the same `--mountpoint`, but without `--ws`, so that the new grant covers every workspace the Space holds:
+
+```bash
+kleya space mount work
+# or, for a Space on a Node
+kleya space attach work --node dev
+```
+
+Your edits are there again. Do not unmount or stop an expired Space before that: without `--force` or `--offline` the command refuses, and with either it discards the edits. They are also lost if `kleya-spaced` ends in any other way, for example when it is killed, when its service is stopped or when the host restarts.
 
 A mounted Space keeps running the `kleya-spaced` it was mounted with. When you update `kleyad` to a release whose notes ask for it, Spaces that were already mounted keep working locally and through S3, but peers cannot fetch from them until you unmount them and mount them again.

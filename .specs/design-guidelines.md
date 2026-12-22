@@ -1,6 +1,6 @@
 # Terminal design guidelines
 
-**Status:** Draft · **Date:** 2026-12-21 · **Owner:** Ant Stanley · **Scope:** Repo-wide
+**Status:** Draft · **Date:** 2026-12-22 · **Owner:** Ant Stanley · **Scope:** Repo-wide
 
 Kleya serves an operator at a Unix terminal and programs reading the same commands through pipes.
 The shared design unit is one invocation. A reader needs to identify the target, understand the result
@@ -34,7 +34,7 @@ The rules below consolidate terminal conventions. The evidence section distingui
 | Launch | Distinguish a running Node from `kleya/core/1` enrollment and `kleya-noded` readiness. A provider `running` state alone proves neither readiness condition. |
 | Inspect | Keep the column order stable. Zero resources yield zero rows. JSON retains an empty items array. |
 | Automate | Reserve stdout for results and generated scripts. Route diagnostics to stderr. A JSON result must parse as one document. |
-| Confirm | Include verb and exact target before the default-negative prompt. Flush before reading. Only an explicit affirmative or the documented bypass authorizes the command. |
+| Confirm | Include verb and exact target before the default-negative prompt. Flush before reading. Only an explicit affirmative or the documented bypass authorizes the command. A question asked after the command has begun to act states its time limit and lapses to no. |
 | Recover | Identify the failed operation and available handle. Keep private key contents and credentials out of diagnostics. |
 | Attach | Separate non-attaching launch summaries and enrollment hints from interactive PTY sessions (`kleya connect`, `kleya node harness --pty`). Respect the operator's terminal settings and restore raw terminal mode on every exit path. |
 

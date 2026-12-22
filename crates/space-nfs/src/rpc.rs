@@ -37,13 +37,44 @@ pub enum AcceptStat {
     SystemErr = 5,
 }
 
-/// Extracted `AUTH_UNIX` caller identity (falls back to `0/0` for `AUTH_NONE`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub struct CallerCred {
-    /// Effective caller UID.
-    pub uid: u32,
-    /// Effective caller GID.
-    pub gid: u32,
+/// Reply status: message denied (`1`).
+pub const REPLY_MSG_DENIED: u32 = 1;
+/// Reason a message was denied: the credential was refused (`1`).
+pub const REJECT_AUTH_ERROR: u32 = 1;
+/// Credential flavor `AUTH_NONE`.
+pub const AUTH_NONE: u32 = 0;
+/// Credential flavor `AUTH_SYS`, which carries the caller's uid.
+pub const AUTH_SYS: u32 = 1;
+
+/// Largest credential body the protocol allows, in bytes (RFC 5531).
+const AUTH_BODY_BYTES_MAX: usize = 400;
+/// Largest `machinename` in an `AUTH_SYS` credential, in bytes.
+const AUTH_SYS_MACHINE_BYTES_MAX: usize = 255;
+/// Most supplementary groups in an `AUTH_SYS` credential.
+const AUTH_SYS_GROUPS_MAX: u32 = 16;
+
+/// Why a credential was refused.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u32)]
+pub enum AuthStat {
+    /// The credential cannot be read.
+    BadCred = 1,
+    /// The flavor does not identify a user.
+    TooWeak = 5,
+}
+
+/// Who a request says it is from. Nothing that fails to parse has a uid.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Credential {
+    /// Well-formed `AUTH_SYS` credential.
+    Sys {
+        /// Effective uid of the caller.
+        uid: u32,
+    },
+    /// `AUTH_SYS` credential that cannot be read.
+    MalformedSys,
+    /// Any other flavor.
+    Other,
 }
 
 /// Parsed ONC-RPC v2 call header plus remaining procedure argument bytes.
@@ -57,8 +88,8 @@ pub struct RpcCall<'a> {
     pub vers: u32,
     /// Procedure number within the program.
     pub proc_num: u32,
-    /// Parsed caller UID/GID.
-    pub cred: CallerCred,
+    /// Who the request says it is from.
+    pub cred: Credential,
     /// Remaining XDR-encoded procedure arguments.
     pub args: &'a [u8],
 }
@@ -136,18 +167,17 @@ pub fn parse_rpc_call(record: &[u8]) -> Result<RpcCall<'_>> {
     let vers = r.read_u32()?;
     let proc_num = r.read_u32()?;
 
-    // Parse credential flavor (`AUTH_NONE = 0`, `AUTH_UNIX = 1`).
     let cred_flavor = r.read_u32()?;
-    let cred_body = r.read_opaque(400)?;
-    let cred = if cred_flavor == 1 {
-        parse_auth_unix(&cred_body).unwrap_or_default()
-    } else {
-        CallerCred::default()
+    let cred_len = r.read_u32()? as usize;
+    let cred_body = r.read_fixed_opaque(cred_len)?;
+    let cred = match cred_flavor {
+        AUTH_SYS => parse_auth_sys(cred_body),
+        _ => Credential::Other,
     };
 
     // Consume verifier (`flavor`, `opaque`).
     let _verf_flavor = r.read_u32()?;
-    let _verf_body = r.read_opaque(400)?;
+    let _verf_body = r.read_opaque(AUTH_BODY_BYTES_MAX)?;
 
     let consumed = record.len() - r.remaining();
     Ok(RpcCall {
@@ -160,13 +190,47 @@ pub fn parse_rpc_call(record: &[u8]) -> Result<RpcCall<'_>> {
     })
 }
 
-fn parse_auth_unix(body: &[u8]) -> Result<CallerCred> {
+fn parse_auth_sys(body: &[u8]) -> Credential {
+    if body.len() > AUTH_BODY_BYTES_MAX {
+        return Credential::MalformedSys;
+    }
+    read_auth_sys_uid(body).map_or(Credential::MalformedSys, |uid| Credential::Sys { uid })
+}
+
+/// Read an `authsys_parms` structure that fills `body` exactly, and return its uid.
+fn read_auth_sys_uid(body: &[u8]) -> Result<u32> {
     let mut r = XdrReader::new(body);
     let _stamp = r.read_u32()?;
-    let _machinename = r.read_opaque(255)?;
+    let _machinename = r.read_opaque(AUTH_SYS_MACHINE_BYTES_MAX)?;
     let uid = r.read_u32()?;
-    let gid = r.read_u32()?;
-    Ok(CallerCred { uid, gid })
+    let _gid = r.read_u32()?;
+    let groups = r.read_u32()?;
+    if groups > AUTH_SYS_GROUPS_MAX {
+        return Err(SpaceError::Serialization {
+            reason: format!("AUTH_SYS credential lists {groups} groups"),
+        });
+    }
+    for _ in 0..groups {
+        let _gid = r.read_u32()?;
+    }
+    if r.remaining() != 0 {
+        return Err(SpaceError::Serialization {
+            reason: "AUTH_SYS credential has trailing bytes".into(),
+        });
+    }
+    Ok(uid)
+}
+
+/// Build an ONC-RPC v2 `MSG_DENIED` reply that refuses the credential.
+#[must_use]
+pub fn build_auth_error_reply(xid: u32, stat: AuthStat) -> Vec<u8> {
+    let mut w = XdrWriter::with_capacity(20);
+    w.write_u32(xid);
+    w.write_u32(MSG_REPLY);
+    w.write_u32(REPLY_MSG_DENIED);
+    w.write_u32(REJECT_AUTH_ERROR);
+    w.write_u32(stat as u32);
+    w.into_bytes()
 }
 
 /// Build an ONC-RPC v2 `MSG_ACCEPTED` reply envelope wrapping `body`.
@@ -192,4 +256,85 @@ pub fn build_prog_mismatch_reply(xid: u32, low: u32, high: u32) -> Vec<u8> {
     body.write_u32(low);
     body.write_u32(high);
     build_accepted_reply(xid, AcceptStat::ProgMismatch, &body.into_bytes())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn auth_sys(uid: u32, machine: &str, groups: u32) -> Vec<u8> {
+        let mut w = XdrWriter::new();
+        w.write_u32(7);
+        w.write_string(machine);
+        w.write_u32(uid);
+        w.write_u32(uid);
+        w.write_u32(groups);
+        for group in 0..groups {
+            w.write_u32(group);
+        }
+        w.into_bytes()
+    }
+
+    fn credential_of(flavor: u32, body: &[u8]) -> Credential {
+        let mut w = XdrWriter::new();
+        for word in [9, MSG_CALL, RPC_VERSION_2, 100_003, 3, 1, flavor] {
+            w.write_u32(word);
+        }
+        w.write_opaque(body);
+        w.write_u32(AUTH_NONE);
+        w.write_opaque(&[]);
+        w.write_u32(0xfeed);
+        let record = w.into_bytes();
+        let call = parse_rpc_call(&record).unwrap();
+        assert_eq!(call.args, 0xfeed_u32.to_be_bytes());
+        call.cred
+    }
+
+    #[test]
+    fn a_well_formed_auth_sys_credential_names_its_uid() {
+        for uid in [0, 501, u32::MAX] {
+            for groups in [0, 1, 16] {
+                let body = auth_sys(uid, "host", groups);
+                assert_eq!(credential_of(AUTH_SYS, &body), Credential::Sys { uid });
+            }
+        }
+        let longest = auth_sys(5, &"m".repeat(255), 16);
+        assert_eq!(
+            credential_of(AUTH_SYS, &longest),
+            Credential::Sys { uid: 5 }
+        );
+    }
+
+    #[test]
+    fn malformed_and_foreign_credentials_have_no_uid() {
+        let whole = auth_sys(0, "host", 2);
+        for len in (0..whole.len()).step_by(4) {
+            let cut = credential_of(AUTH_SYS, &whole[..len]);
+            assert_eq!(cut, Credential::MalformedSys, "{len}");
+        }
+        let mut trailing = whole.clone();
+        trailing.extend_from_slice(&[0; 4]);
+        for body in [
+            trailing,
+            auth_sys(0, "host", 17),
+            auth_sys(0, &"m".repeat(256), 0),
+            vec![0; AUTH_BODY_BYTES_MAX + 4],
+        ] {
+            assert_eq!(credential_of(AUTH_SYS, &body), Credential::MalformedSys);
+        }
+        for flavor in [AUTH_NONE, 2, 3, 6, u32::MAX] {
+            assert_eq!(credential_of(flavor, &whole), Credential::Other, "{flavor}");
+        }
+    }
+
+    #[test]
+    fn a_denied_reply_has_no_result() {
+        let reply = build_auth_error_reply(9, AuthStat::TooWeak);
+        let words: Vec<u8> = [9_u32, 1, 1, 1, 5]
+            .iter()
+            .flat_map(|word| word.to_be_bytes())
+            .collect();
+        assert_eq!(reply, words);
+        assert_eq!(build_auth_error_reply(9, AuthStat::BadCred)[19], 1);
+    }
 }

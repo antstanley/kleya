@@ -361,7 +361,7 @@
       "properties": {
         "name": { "type": "string", "minLength": 1, "not": { "pattern": "[/\\u0000]" } },
         "mode": { "type": "integer", "minimum": 0 },
-        "size": { "type": "integer", "minimum": 0 },
+        "size": { "type": "integer", "minimum": 0, "maximum": 17179869184 },
         "mtime_ns": { "type": "integer", "minimum": 0 },
         "payload": {
           "oneOf": [

@@ -19,7 +19,7 @@ use space_core::{
         replay_offline_git_refs, FlushOutcome, FlushStart, GitRefLockManager, LeaseState,
         OfflineGitRefTransition, RefReplayOutcome, WorkspaceLeaseManager,
     },
-    limits::{GIT_LOCK_TTL_SECONDS, IPC_VERSION_V1, LEASE_STRICT_GRACE_SECONDS},
+    limits::{FILE_BYTES_MAX, GIT_LOCK_TTL_SECONDS, IPC_VERSION_V1, LEASE_STRICT_GRACE_SECONDS},
     merkle::{build_file_entry, decode_snapshot, encode_snapshot, hash_directory, SnapshotBundle},
     model::{
         AuthorIdentity, Blake3Digest, CommitVcs, ControlFrame, GrantRole, IrohEndpointId,
@@ -456,6 +456,7 @@ async fn own_lease_writes_do_not_fence(
         .release(signer, grant.clone(), ws, endpoint, snap(1))
         .await
         .unwrap();
+    assert!(!mgr.is_taken(signer, &first).await.unwrap());
     let FlushOutcome::OwnRelease { lease } = flush((*first).clone(), 3).await.unwrap() else {
         panic!("expected the daemon's own release");
     };
@@ -523,9 +524,11 @@ async fn writes_by_others_do_fence(
     let rival = seal_record(keys, LEASE_AAD, &rival).unwrap();
     let any = PutCondition::Unconditional;
     store.put(&key, rival, any.clone()).await.unwrap();
+    assert!(!mgr.is_taken(signer, again).await.unwrap());
     let conflict = flush(7).await;
     assert!(matches!(conflict, Err(SpaceError::Conflict { .. })));
     store.put(&key, mine, any).await.unwrap();
+    assert!(!mgr.is_taken(signer, again).await.unwrap());
 
     // Another member releases the workspace after a takeover: no holder, but a fence.
     let mode = LeaseMode::Optimistic;
@@ -542,6 +545,7 @@ async fn writes_by_others_do_fence(
         reattached,
         Err(SpaceError::PreconditionFailed { .. })
     ));
+    assert!(mgr.is_taken(signer, again).await.unwrap());
     let fenced = flush(5).await.unwrap();
     let FlushOutcome::Fenced { winning_lease, .. } = fenced else {
         panic!("expected a fence");
@@ -988,6 +992,21 @@ async fn adversarial_cbor_merkle_authority_traversal_and_grant_expiry_longevity(
         },
     };
     assert!(bad_entry.validate().is_err());
+    let sized = |size: u64| InodeEntry {
+        name: "large.bin".into(),
+        mode: 0o644,
+        size,
+        mtime_ns: 0,
+        payload: InodePayload::Chunked {
+            manifest_blake3: Blake3Digest::from_bytes([1; 32]),
+        },
+    };
+    sized(FILE_BYTES_MAX - 1).validate().unwrap();
+    sized(FILE_BYTES_MAX).validate().unwrap();
+    assert!(matches!(
+        sized(FILE_BYTES_MAX + 1).validate(),
+        Err(SpaceError::PayloadTooLarge { .. })
+    ));
 
     // 4. WorkspaceLease holder impersonation rejected + persisted lease recoverable after grant expiry.
     let kp_a = HybridSigningKeyPair::generate().unwrap();

@@ -25,19 +25,46 @@ async fn run(cli: clap_args::Cli) -> ExitCode {
         cli.verbose,
         matches!(cli.log_format, clap_args::LogFormat::Json),
     );
-    let cancel = CancellationToken::new();
-    let cancel_for_signal = cancel.clone();
-    tokio::spawn(async move {
-        if let Ok(()) = tokio::signal::ctrl_c().await {
-            tracing::warn!("SIGINT received; cancelling outstanding work");
-            cancel_for_signal.cancel();
-        }
-    });
-    match dispatch::run(cli, cancel).await {
+    match dispatch::run(cli, cancelled_by_interrupt()).await {
         Ok(status) => ExitCode::from(u8::try_from(status).unwrap_or(1)),
         Err(e) => {
             tracing::error!(error = %e);
             ExitCode::from(u8::try_from(exit_code::code_for(&e)).unwrap_or(1))
         }
+    }
+}
+
+/// Token that SIGINT cancels from now on.
+///
+/// The signal is caught before this returns. A question can be on the terminal before any task
+/// has run, and an interrupt would then kill the process.
+fn cancelled_by_interrupt() -> CancellationToken {
+    let cancel = CancellationToken::new();
+    let interrupt = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt());
+    let Ok(mut interrupt) = interrupt else {
+        return cancel;
+    };
+    let cancel_for_signal = cancel.clone();
+    tokio::spawn(async move {
+        if interrupt.recv().await.is_some() {
+            tracing::warn!("SIGINT received; cancelling outstanding work");
+            cancel_for_signal.cancel();
+        }
+    });
+    cancel
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use nix::sys::signal::{raise, Signal};
+
+    #[tokio::test]
+    async fn an_interrupt_cancels_before_any_task_has_run() {
+        let cancel = cancelled_by_interrupt();
+        raise(Signal::SIGINT).unwrap();
+        let limit = std::time::Duration::from_secs(10);
+        let cancelled = tokio::time::timeout(limit, cancel.cancelled()).await;
+        assert!(cancelled.is_ok());
     }
 }

@@ -9,7 +9,7 @@ use crate::{
     content::ContentStore,
     limits::{
         BUS_RECONNECT_MAX, BUS_RECONNECT_MIN, FETCH_TIMEOUT, HANDSHAKE_TIMEOUT,
-        INBOUND_SESSIONS_MAX, OUTBOUND_PEERS_MAX,
+        INBOUND_SESSIONS_MAX, KLEYAD_FAREWELL_TIMEOUT, OUTBOUND_PEERS_MAX,
     },
     wire::{
         decode_control, dialer_handshake, encode_control, listener_handshake, request_chunks,
@@ -308,7 +308,13 @@ impl Mesh {
     pub async fn unregister(&self) {
         let _ = self.set_auth(None).await;
         self.registered.store(false, Ordering::SeqCst);
-        let _ = unregister(&self.sockets, &self.space).await;
+        let gone = unregister(&self.sockets, &self.space);
+        if tokio::time::timeout(KLEYAD_FAREWELL_TIMEOUT, gone)
+            .await
+            .is_err()
+        {
+            debug!("kleyad does not answer; it notices the end of this registration by itself");
+        }
     }
 
     /// Number of active inbound sessions whose post-quantum handshake completed and grants remain live.
@@ -336,20 +342,28 @@ impl Mesh {
         u64::try_from(out + self.authenticated_inbound_count()).unwrap_or(u64::MAX)
     }
 
-    /// Close every inbound and outbound peer session.
+    /// Forget every inbound and outbound peer session, and close them on `kleyad`.
+    ///
+    /// Does not wait longer than [`KLEYAD_FAREWELL_TIMEOUT`] for that: `kleyad` also closes them
+    /// when the registration or the connection that they belong to ends.
     pub async fn disconnect_all(&self) {
-        let peers: Vec<Arc<PeerClient>> = {
-            let mut map = self.outbound.lock().await;
-            std::mem::take(&mut *map).into_values().collect()
-        };
-        for p in peers {
-            p.close().await;
-        }
         let inbound = {
             let mut map = self.inbound.lock().unwrap_or_else(PoisonError::into_inner);
             std::mem::take(&mut *map)
         };
-        let _ = close_sessions(&self.sockets, inbound.into_keys().collect()).await;
+        let peers = std::mem::take(&mut *self.outbound.lock().await);
+        let close = async {
+            for peer in peers.into_values() {
+                peer.close().await;
+            }
+            let _ = close_sessions(&self.sockets, inbound.into_keys().collect()).await;
+        };
+        if tokio::time::timeout(KLEYAD_FAREWELL_TIMEOUT, close)
+            .await
+            .is_err()
+        {
+            debug!("kleyad does not answer; peer sessions are left for it to close");
+        }
     }
 
     /// Forget `session` if it is still tracked, and close it on `kleyad`.
@@ -736,5 +750,55 @@ impl Mesh {
             }
         }
         Ok(delivered)
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::*;
+    use kleya_ipc::PrivateUnixListener;
+    use space_core::fakes::FakeClock;
+
+    #[tokio::test]
+    async fn a_kleyad_that_hangs_does_not_hold_up_a_teardown() {
+        let dir = tempfile::tempdir().unwrap();
+        let run_dir = dir.path().join("run");
+        kleya_ipc::ensure_private_dir(&run_dir).unwrap();
+        let sockets = KleyadSockets::in_run_dir(&run_dir);
+        let listener = PrivateUnixListener::bind(sockets.control.clone()).unwrap();
+        let kleyad = tokio::spawn(async move {
+            let mut silent = Vec::new();
+            loop {
+                silent.push(listener.accept().await);
+            }
+        });
+        let mesh = Mesh::new(
+            sockets,
+            SpaceName::new("alpha").unwrap(),
+            dir.path().join("alpha.sock"),
+            Arc::new(ContentStore::new()),
+            Arc::new(FakeClock::new(1)),
+        )
+        .unwrap();
+        let session = InboundSession {
+            peer: IrohEndpointId::from_bytes([1; 32]),
+            channel_binding: [2; 32],
+            local_grant_expires_at: AtomicU64::new(10),
+            crypto: watch::channel(None).0,
+            seen: Mutex::new(StreamReplayWindow::new()),
+            control: tokio::sync::Mutex::new(None),
+        };
+        let inbound = HashMap::from([("session".to_owned(), Arc::new(session))]);
+        *mesh.inbound.lock().unwrap() = inbound;
+        let key = mesh.route_key();
+
+        // One wait for the sessions, and one for the registration.
+        let limit = 2 * KLEYAD_FAREWELL_TIMEOUT + Duration::from_secs(1);
+        let ended = tokio::time::timeout(limit, mesh.unregister()).await;
+        ended.unwrap();
+        assert!(mesh.inbound.lock().unwrap().is_empty());
+        assert_ne!(mesh.route_key(), key, "the old registration has to end");
+        kleyad.abort();
     }
 }

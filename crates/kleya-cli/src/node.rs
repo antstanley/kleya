@@ -9,7 +9,7 @@ use crate::{
     cap::map_core_error,
     clap_args::{
         Cli, ConnectArgs, EnrollmentArg, LaunchArgs, LeaseModeArg, ListArgs, Market, NodeCommand,
-        NodeKindArg, ProviderCommand, TerminateArgs,
+        NodeKindArg, ProviderCommand,
     },
     envelope::{print_json_list, ProviderPluginStatus},
     node_revoke,
@@ -560,58 +560,6 @@ pub async fn run_connect(
 ) -> Result<i32> {
     let binding = resolve_binding_for_handle(&args.handle, cli, cfg, cancel).await?;
     run_node_shell(cfg, &binding, cancel).await
-}
-
-/// Dispatch `kleya terminate HANDLE [--yes]` with graceful Space lease release first.
-pub async fn run_terminate(
-    args: &TerminateArgs,
-    cli: &Cli,
-    cfg: &ParsedConfig,
-    cancel: &CancellationToken,
-) -> Result<i32> {
-    if !args.yes && !crate::dispatch::confirm(&format!("terminate '{}'", args.handle))? {
-        return Err(Error::UserAborted);
-    }
-    let store = BindingStore::open_default()?;
-    let existing_binding = store.resolve(&args.handle)?;
-
-    if let Some(ref binding) = existing_binding {
-        if let Some(expected) = cli.expected_account.as_deref() {
-            if binding.scope != expected {
-                return Err(Error::ConfigInvalid {
-                    reason: format!(
-                        "node scope '{}' does not match expected scope '{expected}'",
-                        binding.scope
-                    ),
-                });
-            }
-        }
-        if binding.state == HostBindingState::Paired {
-            space::release_remote_spaces_best_effort(cfg, binding).await;
-        }
-    }
-
-    let provider = resolve_active_provider(cli.provider.as_deref(), cfg)?;
-    let binary = resolve_node_provider_binary(cfg, &provider)?;
-    let pcfg = build_provider_config(
-        cfg,
-        &provider,
-        cli.region.as_deref(),
-        cli.profile.as_deref(),
-    );
-    let mut client = NodeProviderClient::spawn(provider, &binary)?;
-
-    let target_id = if let Some(ref b) = existing_binding {
-        ProviderNodeId::new(&b.host_id)?
-    } else {
-        resolve_provider_node_id(&mut client, &args.handle, &pcfg, cancel).await?
-    };
-
-    client.terminate(target_id.clone(), pcfg, cancel).await?;
-    let _ = client.shutdown().await;
-    let _ = store.remove(target_id.as_str())?;
-    println!("terminated {target_id}");
-    Ok(0)
 }
 
 /// Dispatch `kleya node <subcommand>`.
@@ -1841,7 +1789,7 @@ async fn resolve_known_binding(
     Ok(binding)
 }
 
-async fn resolve_provider_node_id(
+pub(crate) async fn resolve_provider_node_id(
     client: &mut NodeProviderClient,
     handle: &str,
     pcfg: &serde_json::Value,
