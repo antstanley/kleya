@@ -312,9 +312,11 @@ kleya node copy dev ./config.bin :/tmp/config.bin --force
 ## Updating, revoking, and terminating Nodes
 
 ```bash
-# Push a verified kleya-noded binary to a paired Node (uses bin_dir/kleya-noded or --binary)
+# Bring kleyad, then kleya-noded, on a paired Node to the revision of this kleya
 kleya node update dev
-kleya node update dev --binary ./target/aarch64-unknown-linux-gnu/release/kleya-noded
+kleya node update dev \
+  --core-binary ./target/aarch64-unknown-linux-gnu/release/kleyad \
+  --binary ./target/aarch64-unknown-linux-gnu/release/kleya-noded
 
 # Revoke this controller's HostBinding on a live Node (marks local binding Revoked)
 kleya node revoke dev
@@ -324,7 +326,13 @@ kleya terminate dev
 kleya terminate dev --yes
 ```
 
-`kleya` checks that local `kleya` and remote `kleya-noded` match build revisions. On mismatch, run `kleya node update HANDLE` (or set `KLEYA_ALLOW_REVISION_MISMATCH=1` temporarily during development).
+`kleya` requires that `kleyad` and `kleya-noded` on the Node have its own build revision. After updating or rebuilding `kleya`, run `kleya node update HANDLE` before any other command to that Node. `KLEYA_ALLOW_REVISION_MISMATCH=1` lifts the check during development and is not needed to update.
+
+- **Which files are pushed.** `kleyad` and `kleya-noded` from `bin_dir`, unless `--core-binary` and `--binary` name others. They must be built for the Node: a macOS workstation passes both flags with Linux files to update a Linux Node. In the release of your `kleya` they are in `kleya-daemon-<target>.tar.xz` and `node-daemon-<target>.tar.xz`. Files from `bin_dir` must pass the [trust checks](troubleshooting.md#trusted-bin_dir-and-plugin-permission-errors). `kleyad` is pushed only if the Node's revision differs.
+- **What the Node checks.** It accepts a new `kleyad` only inside an authenticated session with its controller, compares size and `BLAKE3` digest, and runs the file once to check its revision. A binary that fails a check changes nothing.
+- **The wait.** The Node restarts into the new `kleyad`, and `kleya` waits up to four minutes for it to return. A new `kleyad` that its controller does not reach within two and a half minutes is replaced by the previous one, as is one that stops earlier.
+- **Hand-started daemons.** The rollback ends the process and leaves the restart to a supervisor. Run `kleyad` under systemd or launchd before you update a Node on which you started it by hand. Otherwise a failed update leaves it stopped until you start it again. On launched Nodes `kleyad.service` also restores the previous binary when the new one exits before its probation ends. Without such a hook, a `kleyad.pending` file beside `kleyad` marks a new binary that stopped by itself: move `kleyad.previous` back over `kleyad` and delete `kleyad.pending`.
+- **Older Nodes.** A Node whose `kleyad` cannot complete the handshake of this `kleya` cannot be updated remotely. Relaunch it, or replace `kleyad` on the host.
 
 ## Building a custom compute provider plugin (`node-provider/v1`)
 

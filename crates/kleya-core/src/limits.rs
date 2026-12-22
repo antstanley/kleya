@@ -34,6 +34,24 @@ pub const STREAM_CLAIM_TTL_SECONDS: u64 = 10;
 pub const STREAM_COPY_BUF_BYTES: usize = 256 * 1024;
 pub const ENROLL_HELPER_TIMEOUT_SECONDS: u64 = 30;
 pub const ENROLL_HELPER_OUTPUT_BYTES_MAX: usize = 65_536;
+/// Node: wait for the stream that carries a pushed binary.
+pub const BINARY_PUSH_ACCEPT_SECONDS_MAX: u64 = 30;
+/// Node: the whole body of a pushed binary, and the end of its stream.
+pub const BINARY_PUSH_BODY_SECONDS_MAX: u64 = 900;
+/// Controller: a push in all, from its frame to the Node's answer.
+pub const BINARY_PUSH_EXCHANGE_SECONDS_MAX: u64 = 1_020;
+/// Node: one `systemctl` call.
+pub const UNIT_COMMAND_SECONDS_MAX: u64 = 30;
+/// Node: one run of a staged `kleyad` that must print its revision.
+pub const CORE_UPDATE_REVISION_CHECK_SECONDS_MAX: u64 = 20;
+/// Node: time a pushed `kleyad` has to be confirmed by its controller.
+pub const CORE_UPDATE_PROBATION_SECONDS: u64 = 120;
+/// Node: added to the probation for the start of the pushed `kleyad`.
+pub const CORE_UPDATE_STARTUP_GRACE_SECONDS: u64 = 30;
+/// CLI: wait for an updated Node to return on its new revision.
+pub const CORE_UPDATE_CONFIRM_SECONDS_MAX: u64 = 240;
+/// CLI: pause after each failed attempt to reach an updated Node.
+pub const CORE_UPDATE_POLL_SECONDS: u64 = 2;
 
 const _: () = assert!(LAUNCH_POLL_INTERVAL_SECONDS <= LAUNCH_WAIT_SECONDS_MAX);
 const _: () = assert!(SSH_PROBE_INTERVAL_SECONDS <= SSH_PROBE_TIMEOUT_SECONDS);
@@ -46,6 +64,20 @@ const _: () = assert!(CAPABILITY_NAME_BYTES_MAX == 32 && PLUGIN_NAME_BYTES_MAX =
 const _: () = assert!(IPC_FRAME_BYTES_MAX == 65_536);
 const _: () = assert!(STREAM_COPY_BUF_BYTES == 262_144);
 const _: () = assert!(STREAM_CLAIM_TTL_SECONDS > 0 && ENROLL_HELPER_TIMEOUT_SECONDS > 0);
+// A controller must outwait the probation, or it could not see a rollback.
+const _: () = assert!(
+    CORE_UPDATE_CONFIRM_SECONDS_MAX
+        > CORE_UPDATE_PROBATION_SECONDS + CORE_UPDATE_STARTUP_GRACE_SECONDS
+);
+const _: () = assert!(
+    BINARY_PUSH_EXCHANGE_SECONDS_MAX
+        >= BINARY_PUSH_ACCEPT_SECONDS_MAX
+            + BINARY_PUSH_BODY_SECONDS_MAX
+            + CORE_UPDATE_REVISION_CHECK_SECONDS_MAX
+);
+const _: () = assert!(
+    CORE_UPDATE_POLL_SECONDS > 0 && CORE_UPDATE_POLL_SECONDS < CORE_UPDATE_CONFIRM_SECONDS_MAX
+);
 
 #[cfg(test)]
 mod tests {

@@ -37,7 +37,7 @@ Clap handles `-h` / `--help` and top-level `-V` / `--version` before setup. Flag
 | Variable | Scope | Effect |
 |---|---|---|
 | `KLEYA_NO_COMPRESSION` | `kleya node exec`, `harness`, `copy` | When set to `1`, disable zstd level 1 stream compression on pipe-mode process streams and file copy transfers |
-| `KLEYA_ALLOW_REVISION_MISMATCH` | `kleya connect`, `kleya node` | When set to `1`, permit operations against a paired `kleya-noded` announcing a different build revision |
+| `KLEYA_ALLOW_REVISION_MISMATCH` | `kleya connect`, `kleya node`, `kleya cap --node`, and the local `kleyad` that `kleya` starts | When set to `1`, permit operations against a paired `kleyad` or `kleya-noded` announcing a different build revision. `kleya node update` does not need it |
 | `KLEYA_UPDATE_API_URL` | `kleya update`, `kleya cap`, `kleya node provider` | Override the HTTPS GitHub Releases API base URL for release and `blake3.sum` verification |
 
 Provider-specific environment variables (such as AWS KMS enrollment ARNs or initial AL2023 bootstrap URLs) are documented and read exclusively by `kleya-node-aws` (see [`nodes/specs/05-compute-provider-plugins.md`](nodes/specs/05-compute-provider-plugins.md)). `kleya` links zero `iroh` and always routes mesh operations through `kleyad.sock` (auto-starting `kleyad` on demand and falling back to `/tmp/kleya-<uid>/` when `$HOME` paths exceed `SUN_LEN`).
@@ -80,6 +80,7 @@ kleya completions <shell>
 
 - `kleya node provider` manages `kleya-node-<provider>` plugins in `capabilities.bin_dir`.
 - `kleya node <configure|apply|exec|harness|terminal|copy|enroll|update|revoke>` operates on paired Nodes over `kleyad` (`kleya/core/1` and `kleya/node/1`); bare-metal, macOS, and container Nodes enroll via `kleya node enroll HANDLE --endpoint ID --fingerprint HEX` without any cloud provider plugin.
+- `kleya node update HANDLE [--core-binary FILE] [--binary FILE]` updates `kleyad`, waits up to four minutes for the Node to return on the new revision, then updates `kleya-noded`. See [`cli/specs/02-capability-lifecycle.md`](cli/specs/02-capability-lifecycle.md).
 - `kleya space <init|mount|unmount|status|ws|attach|scratch|artifact|creds|verify-commit|sign-commit|exec|gc|recover|daemon>` drives local or remote `kleya-spaced`; see [`spaces/specs/06-ipc-and-daemon.md`](spaces/specs/06-ipc-and-daemon.md).
 
 ### `kleya update` (alias `upgrade`)

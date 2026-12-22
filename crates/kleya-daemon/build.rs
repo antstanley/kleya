@@ -1,4 +1,4 @@
-//! Embed `KLEYA_REVISION` and `KLEYA_TARGET` for `kleyad revision` and self-update checks.
+//! Embed `KLEYA_REVISION` and `KLEYA_TARGET` for `kleyad revision` and update checks.
 
 use std::{
     path::{Path, PathBuf},

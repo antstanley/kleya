@@ -62,6 +62,32 @@ pub struct OpenedSession {
     pub verified_peer_pqc: Option<Blake3Digest>,
 }
 
+/// Answer of a remote `kleyad`, forwarded by the local one.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RemoteAnswer {
+    /// Trust record after the exchange.
+    pub binding: Option<HostBinding>,
+    /// Frame the Node answered with.
+    pub frame: CoreFrame,
+    /// Build revision the Node's `kleyad` announced.
+    pub node_revision: String,
+}
+
+/// Refusal of a request by the local `kleyad`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BusFailure {
+    /// Kind of failure. For a remote request it tells whether the Node may have acted.
+    pub code: BusErrorCode,
+    /// Reason in words.
+    pub reason: String,
+}
+
+impl From<BusFailure> for Error {
+    fn from(failure: BusFailure) -> Self {
+        map_bus_error(failure.code, &failure.reason)
+    }
+}
+
 /// Outcome of asking a running local `kleyad` to stop.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DaemonHalt {
@@ -193,6 +219,15 @@ impl KleyadBus {
     /// Send one `BusRequest` and return the matching `BusResponse`, buffering any asynchronous
     /// inbound unidirectional `StreamReady` notifications emitted by active sessions.
     pub async fn request(&mut self, req: &BusRequest) -> Result<BusResponse> {
+        Ok(self.try_request(req).await??)
+    }
+
+    /// Like [`Self::request`], but keep the code of a refusal by `kleyad`. The outer error means
+    /// that `kleyad` itself could not be asked.
+    async fn try_request(
+        &mut self,
+        req: &BusRequest,
+    ) -> Result<std::result::Result<BusResponse, BusFailure>> {
         req.validate()?;
         write_frame(&mut self.stream, req).await?;
         loop {
@@ -213,9 +248,9 @@ impl KleyadBus {
                     self.pending_uni_claims.push_back((session_id, claim_token));
                 }
                 BusResponse::Error { code, reason } => {
-                    return Err(map_bus_error(code, &reason));
+                    return Ok(Err(BusFailure { code, reason }));
                 }
-                other => return Ok(other),
+                other => return Ok(Ok(other)),
             }
         }
     }
@@ -405,21 +440,40 @@ impl KleyadBus {
         &mut self,
         binding: HostBinding,
         frame: CoreFrame,
-        mut options: RemoteCoreOptions,
+        options: RemoteCoreOptions,
     ) -> Result<(Option<HostBinding>, CoreFrame)> {
+        let answer = self.try_remote_core(binding, frame, options).await??;
+        Ok((answer.binding, answer.frame))
+    }
+
+    /// Send a `kleya/core/1` control frame and return the whole answer, or the failure with the
+    /// code that tells whether the Node may have acted on the frame.
+    pub async fn try_remote_core(
+        &mut self,
+        binding: HostBinding,
+        frame: CoreFrame,
+        mut options: RemoteCoreOptions,
+    ) -> Result<std::result::Result<RemoteAnswer, BusFailure>> {
         if options.direct_addrs.is_empty() {
             options.direct_addrs = direct_addrs_from_env();
         }
-        match self
-            .request(&BusRequest::RemoteCoreRequest {
-                binding: Box::new(binding),
+        let request = BusRequest::RemoteCoreRequest {
+            binding: Box::new(binding),
+            frame,
+            options: Box::new(options),
+        };
+        match self.try_request(&request).await? {
+            Ok(BusResponse::RemoteCoreReply {
                 frame,
-                options: Box::new(options),
-            })
-            .await?
-        {
-            BusResponse::RemoteCoreReply { frame, binding } => Ok((binding.map(|b| *b), frame)),
-            _ => Err(Error::Io(std::io::Error::other(
+                node_revision,
+                binding,
+            }) => Ok(Ok(RemoteAnswer {
+                binding: binding.map(|b| *b),
+                frame,
+                node_revision,
+            })),
+            Err(failure) => Ok(Err(failure)),
+            Ok(_) => Err(Error::Io(std::io::Error::other(
                 "unexpected reply to RemoteCoreRequest",
             ))),
         }

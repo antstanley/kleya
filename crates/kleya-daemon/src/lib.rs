@@ -1,9 +1,9 @@
 //! Headless, cloud-SDK-free Core daemon (`kleyad`).
 //!
 //! Owns one `iroh` 1.7 `Endpoint` via `kleya-net`, exposes the owner-only `0600`
-//! Unix-socket capability bus (`kleya-ipc`), executes `FF 4B 55 01` atomic self-updates
-//! with two-minute probation rollback, forwards `CoreFrame::CapabilityControl` opaquely,
-//! and supervises pluggable capability binaries.
+//! Unix-socket capability bus (`kleya-ipc`), replaces itself with a binary its controller pushes
+//! as `CoreFrame::InstallCore` and rolls back unless that controller returns, forwards
+//! `CoreFrame::CapabilityControl` opaquely, and supervises pluggable capability binaries.
 
 #![allow(
     clippy::missing_errors_doc,
@@ -12,6 +12,7 @@
 )]
 
 pub mod core_session;
+pub mod push;
 pub mod serve;
 pub mod supervision;
 pub mod update;

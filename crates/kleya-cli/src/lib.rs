@@ -17,6 +17,7 @@ pub mod envelope;
 pub mod exit_code;
 pub mod logging;
 pub mod node;
+pub mod node_update;
 pub mod plugin;
 pub mod session;
 pub mod space;

@@ -364,8 +364,8 @@ pub async fn run(o: &Options, cfg: &ParsedConfig, cancel: &CancellationToken) ->
         report(o.json, &format!("updated {names} to {}", done.version));
         report(
             o.json,
-            "Paired remote Nodes can be updated with `kleya node update HANDLE` or \
-             `kleya cap update --node HANDLE`.",
+            "Now run `kleya node update HANDLE` for each paired Node. No other command reaches a \
+             Node of another revision before that.",
         );
     }
     Ok(0)

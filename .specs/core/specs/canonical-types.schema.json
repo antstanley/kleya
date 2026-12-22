@@ -102,6 +102,11 @@
         },
         "provider_config": { "type": ["object", "null"] },
         "install_binary_path": { "type": ["string", "null"], "minLength": 1 },
+        "allow_revision_mismatch": {
+          "type": "boolean",
+          "default": false,
+          "description": "Admit a paired Node of another build revision. Valid only with the frames park and install-core."
+        },
         "direct_addrs": {
           "type": "array",
           "items": { "type": "string", "minLength": 1 }
@@ -333,10 +338,11 @@
         {
           "type": "object",
           "additionalProperties": false,
-          "required": ["kind", "frame"],
+          "required": ["kind", "frame", "node_revision"],
           "properties": {
             "kind": { "const": "remote-core-reply" },
             "frame": { "$ref": "#/$defs/CoreFrame" },
+            "node_revision": { "type": "string", "minLength": 1, "maxLength": 64 },
             "binding": {
               "anyOf": [
                 { "type": "null" },
@@ -476,6 +482,17 @@
             "blake3": { "$ref": "https://kleya.dev/schemas/canonical-types.schema.json#/$defs/Blake3Digest" },
             "revision": { "type": "string", "minLength": 1, "maxLength": 64 },
             "restart_mode": { "enum": ["restart-unit", "stage-only"] }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["kind", "size", "blake3", "revision"],
+          "properties": {
+            "kind": { "const": "install-core" },
+            "size": { "type": "integer", "minimum": 1, "maximum": 268435456 },
+            "blake3": { "$ref": "https://kleya.dev/schemas/canonical-types.schema.json#/$defs/Blake3Digest" },
+            "revision": { "type": "string", "minLength": 1, "maxLength": 64 }
           }
         },
         {

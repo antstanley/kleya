@@ -253,10 +253,27 @@ Copies one regular file between your workstation and a Node, verified end-to-end
 ### `kleya node update`
 
 ```text
-kleya node update <HANDLE> [--binary <FILE>]
+kleya node update <HANDLE> [--core-binary <FILE>] [--binary <FILE>]
 ```
 
-Pushes a verified `kleya-noded` binary (from `bin_dir/kleya-noded` or `--binary <FILE>`) over `kleya/core/1` (`InstallCapability` with `RestartMode::RestartUnit`) after checking the target OS executable format (`ELF` vs `Mach-O`).
+Brings `kleyad`, then `kleya-noded`, on a paired Node to the revision of this `kleya`. It works whatever revision the Node runs and needs no `KLEYA_ALLOW_REVISION_MISMATCH`.
+
+| Flag | Default | Description |
+|---|---|---|
+| `--core-binary <FILE>` | `bin_dir/kleyad` | `kleyad` built for the Node. Needed only when the Node's revision differs |
+| `--binary <FILE>` | `bin_dir/kleya-noded` | `kleya-noded` built for the Node |
+
+1. Every file that will be pushed is checked first: 1 byte to 256 MiB, in the executable format of the Node's operating system (`ELF` or `Mach-O`). One from `bin_dir` must also pass the [trust checks](troubleshooting.md#trusted-bin_dir-and-plugin-permission-errors). A missing, untrusted or unsuitable file exits `2` before anything is pushed.
+2. If the Node's `kleyad` has another revision, the new one is pushed over the authenticated `kleya/core/1` session. The Node checks its `BLAKE3` digest and the revision it reports, swaps it in and restarts into it.
+3. `kleya` waits up to four minutes for the Node to return on the new revision. Its return confirms the new `kleyad`. Unconfirmed, the Node restores the previous one after two and a half minutes.
+4. `kleya-noded` is pushed and its unit restarted.
+
+```text
+updated kleyad on box-1 from 1a2b3c4d5e6f to 6f5e4d3c2b1a
+updated kleya-noded on box-1
+```
+
+If the revisions already match, the first line reads `kleyad on box-1 already runs 6f5e4d3c2b1a`. Exit `74` means that the Node refused a binary, or did not return on the new revision, and `kleya-noded` was then not pushed. Interrupting the wait exits `10`. Running the command again is safe in each case. Restarting `kleyad` ends open sessions on the Node, and mounted Spaces keep running.
 
 ---
 
@@ -504,15 +521,15 @@ Single mapping in `crates/kleya-cli/src/exit_code.rs`:
 |---|---|---|
 | `0` | — | Success |
 | `1` | `UserDataTooLarge` | Bootstrap user-data exceeds AWS 16 KiB gzipped cap (also returned by `space verify-commit` when unverified) |
-| `2` | `ConfigInvalid`, `UserDataNotUtf8`, `BootstrapRender` (or clap parse error) | Invalid config, flags, document, destination exists without `--force`, missing/disabled capability or provider, a binary Kleya does not publish named for install or update, `cap update --node` without a suitable local binary, or non-TTY `update` without `--yes` |
+| `2` | `ConfigInvalid`, `UserDataNotUtf8`, `BootstrapRender` (or clap parse error) | Invalid config, flags, document, destination exists without `--force`, missing/disabled capability or provider, a binary Kleya does not publish named for install or update, `cap update --node` or `node update` without a suitable local binary, or non-TTY `update` without `--yes` |
 | `3` | `InstanceNotFound`, `NoDefaultVpc`, `NoSubnetInDefaultVpc` | Target Node, binding, default VPC, or subnet not found |
 | `4` | `AmbiguousHandle`, `AmbiguousNodeHandle` | Multiple Nodes matched the handle |
 | `6` | `LaunchWaitTimeout`, `NodeWaitTimeout` | Node did not reach `running` within wait timeout (600s default) |
 | `8` | `CloudInitFailed` | Node enrollment or readiness probe failed or exceeded 15-minute budget |
 | `9` | `UnmanagedInstance`, `UnmanagedNode` | Target Node lacks Kleya management ownership |
-| `10` | `UserAborted` | Confirmation or interactive session consent declined, in-flight RPC aborted, or `update` interrupted before it replaced anything |
+| `10` | `UserAborted` | Confirmation or interactive session consent declined, in-flight RPC aborted, `kleya update` interrupted before it replaced anything, or the wait of `kleya node update` interrupted |
 | `70` | `Adapter`, `PluginFailed` | Compute provider plugin or auth adapter error |
-| `74` | `Io` | Local I/O, IPC failure, unreachable `kleyad.sock`, revision mismatch, copy/update verification failure, a release that lacks an installed binary, or an update that stopped part way |
+| `74` | `Io` | Local I/O, IPC failure, unreachable `kleyad.sock`, revision mismatch, copy/update verification failure, a release that lacks an installed binary, an update that stopped part way, or a pushed binary that the Node refused, rolled back or never confirmed |
 | `75` | `LeaseFenced` | Active Space workspace lease fenced by higher epoch (`HTTP 412`) or exceeded 120s strict offline grace |
 | `130` | `Cancelled`, `NodeWaitCancelled` | Cancelled via `SIGINT` / Ctrl-C |
 

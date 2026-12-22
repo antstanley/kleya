@@ -218,13 +218,15 @@ Third-party plugins, `kleya-auth-*` among them, are not updated. The command nam
 
 Active `kleya-spaced` mounts are never killed during an update (`stage-only` on disk until unmounted).
 
-To push updates to a paired remote Node over `kleya/core/1`:
+Then update each paired Node, before you run any other command against it:
 
 ```bash
-kleya node update dev                       # push kleya-noded from bin_dir
-kleya node update dev --binary ./kleya-noded
+kleya node update dev                       # kleyad, then kleya-noded, from bin_dir
+kleya node update dev --core-binary ./kleyad --binary ./kleya-noded
 kleya cap update --node dev                 # update all enabled capabilities on dev
 ```
+
+The files must be built for the Node, so a macOS workstation passes Linux files with both flags. The command waits up to four minutes for the Node to return. If the new `kleyad` does not work, the Node [goes back to the previous one](nodes.md#updating-revoking-and-terminating-nodes).
 
 ## Next steps
 

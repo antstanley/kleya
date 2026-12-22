@@ -24,7 +24,7 @@ pub const INSTANCE_ID_BYTES_MAX: usize = 63;
 /// Maximum revision string length in bytes.
 pub const REVISION_BYTES_MAX: usize = 64;
 
-/// Maximum binary size accepted by `CoreFrame::InstallCapability` (256 MiB).
+/// Maximum binary size of `CoreFrame::InstallCore` and `CoreFrame::InstallCapability` (256 MiB).
 pub const CAPABILITY_BINARY_BYTES_MAX: u64 = 256 * 1024 * 1024;
 
 /// Maximum byte length of a host identifier (`ProviderNodeId` bound).
@@ -490,9 +490,13 @@ pub struct RemoteCoreOptions {
     /// Provider configuration JSON object forwarded to `kleya-node-<provider>` during `secret` sealing.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub provider_config: Option<serde_json::Value>,
-    /// Local binary path to stream on a unidirectional QUIC stream for `CoreFrame::InstallCapability`.
+    /// Local binary path to stream on a unidirectional QUIC stream for `CoreFrame::InstallCore`
+    /// or `CoreFrame::InstallCapability`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub install_binary_path: Option<String>,
+    /// Admit a paired Node of another build revision (`Park` and `InstallCore` only).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub allow_revision_mismatch: bool,
     /// Direct socket address hints (e.g. `127.0.0.1:12345`) for LAN/loopback dialing.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub direct_addrs: Vec<String>,
@@ -506,6 +510,7 @@ impl RemoteCoreOptions {
             && self.target_endpoint.is_none()
             && self.provider_config.is_none()
             && self.install_binary_path.is_none()
+            && !self.allow_revision_mismatch
             && self.direct_addrs.is_empty()
     }
 
@@ -615,7 +620,7 @@ pub enum BusErrorCode {
     Unauthorized,
     /// Capability, session, or claim token not found.
     NotFound,
-    /// Parked session was silent/stale.
+    /// A remote Node had the whole request but did not answer, and may have acted on it.
     Stale,
     /// Transport or local I/O error.
     Io,
@@ -673,6 +678,8 @@ pub enum BusResponse {
     RemoteCoreReply {
         /// Returned `CoreFrame`.
         frame: CoreFrame,
+        /// Revision the Node's `kleyad` announced on that session, or `unknown`.
+        node_revision: String,
         /// Updated `HostBinding` after enrollment, rekey, or revocation.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         binding: Option<Box<HostBinding>>,
@@ -808,6 +815,15 @@ pub enum CoreFrame {
         /// Whether to restart the service unit or stage on disk only.
         restart_mode: RestartMode,
     },
+    /// Replace the Node's `kleyad` with a binary sent over a dedicated unidirectional stream.
+    InstallCore {
+        /// Exact binary byte length (`1..=268_435_456`).
+        size: u64,
+        /// Expected `BLAKE3` digest of the binary.
+        blake3: Blake3Digest,
+        /// Expected output of the binary's `revision` command.
+        revision: String,
+    },
     /// Enable a capability instance unit.
     EnableCapability {
         /// Capability name.
@@ -863,13 +879,40 @@ impl BusRequest {
             } => {
                 binding.validate()?;
                 options.validate()?;
+                if options.allow_revision_mismatch && !frame.admits_revision_mismatch() {
+                    return Err(invalid(
+                        "allow_revision_mismatch is valid only with park and install-core",
+                    ));
+                }
                 frame.validate()
             }
         }
     }
 }
 
+fn validate_binary_size(size: u64) -> Result<()> {
+    if size == 0 || size > CAPABILITY_BINARY_BYTES_MAX {
+        return Err(invalid("pushed binary size out of bounds"));
+    }
+    Ok(())
+}
+
 impl CoreFrame {
+    /// Whether the frame announces a binary that follows on its own stream.
+    #[must_use]
+    pub const fn carries_binary(&self) -> bool {
+        matches!(
+            self,
+            Self::InstallCore { .. } | Self::InstallCapability { .. }
+        )
+    }
+
+    /// Whether a controller may send the frame to a Node of another build revision.
+    #[must_use]
+    pub const fn admits_revision_mismatch(&self) -> bool {
+        matches!(self, Self::Park | Self::InstallCore { .. })
+    }
+
     /// Validate schema constraints on a `kleya/core/1` control frame.
     pub fn validate(&self) -> Result<()> {
         match self {
@@ -924,10 +967,9 @@ impl CoreFrame {
                 }
                 Ok(())
             }
-            Self::InstallCapability { size, revision, .. } => {
-                if *size == 0 || *size > CAPABILITY_BINARY_BYTES_MAX {
-                    return Err(invalid("install-capability size out of bounds"));
-                }
+            Self::InstallCore { size, revision, .. }
+            | Self::InstallCapability { size, revision, .. } => {
+                validate_binary_size(*size)?;
                 validate_revision(revision)
             }
             Self::EnableCapability { instance, .. } | Self::DisableCapability { instance, .. } => {
@@ -1104,5 +1146,92 @@ mod tests {
         }
         .validate()
         .is_err());
+    }
+
+    fn install_core(size: u64, revision: &str) -> CoreFrame {
+        CoreFrame::InstallCore {
+            size,
+            blake3: Blake3Digest::new(hex64('b')).unwrap(),
+            revision: revision.into(),
+        }
+    }
+
+    #[test]
+    fn install_core_bounds_size_and_revision() {
+        for size in [
+            1,
+            CAPABILITY_BINARY_BYTES_MAX - 1,
+            CAPABILITY_BINARY_BYTES_MAX,
+        ] {
+            assert!(install_core(size, "rev1").validate().is_ok(), "{size}");
+        }
+        for size in [0, CAPABILITY_BINARY_BYTES_MAX + 1] {
+            assert!(install_core(size, "rev1").validate().is_err(), "{size}");
+        }
+        for len in [1, REVISION_BYTES_MAX - 1, REVISION_BYTES_MAX] {
+            assert!(install_core(1, &"r".repeat(len)).validate().is_ok());
+        }
+        for len in [0, REVISION_BYTES_MAX + 1] {
+            assert!(install_core(1, &"r".repeat(len)).validate().is_err());
+        }
+        assert_eq!(CAPABILITY_BINARY_BYTES_MAX, 268_435_456);
+        assert_eq!(REVISION_BYTES_MAX, 64);
+
+        let frame = install_core(7, "rev1");
+        let wire = serde_json::to_value(&frame).unwrap();
+        assert_eq!(wire["kind"], "install-core");
+        assert_eq!(serde_json::from_value::<CoreFrame>(wire).unwrap(), frame);
+    }
+
+    #[test]
+    fn revision_mismatch_option_is_limited_to_park_and_install_core() {
+        let binding = HostBinding {
+            node_kind: NodeKind::BareMetal,
+            provider: PluginName::new("manual").unwrap(),
+            scope: "lab".into(),
+            host_id: "box-1".into(),
+            nonce: Blake3Digest::new(hex64('a')).unwrap(),
+            delivery_key: None,
+            controller: IrohEndpointId::new(hex64('1')).unwrap(),
+            node_endpoint: None,
+            node_pqc: None,
+            pairing_key: None,
+            enrollment: Enrollment::Fingerprint,
+            state: HostBindingState::Pending,
+        };
+        let request = |frame, allow_revision_mismatch| BusRequest::RemoteCoreRequest {
+            binding: Box::new(binding.clone()),
+            frame,
+            options: Box::new(RemoteCoreOptions {
+                allow_revision_mismatch,
+                ..RemoteCoreOptions::default()
+            }),
+        };
+        let install_capability = CoreFrame::InstallCapability {
+            capability: CapabilityName::new("nodes").unwrap(),
+            size: 1,
+            blake3: Blake3Digest::new(hex64('b')).unwrap(),
+            revision: "rev1".into(),
+            restart_mode: RestartMode::RestartUnit,
+        };
+        for frame in [CoreFrame::Park, install_core(1, "rev1")] {
+            assert!(request(frame.clone(), true).validate().is_ok());
+            assert!(request(frame, false).validate().is_ok());
+        }
+        for frame in [
+            CoreFrame::ListCapabilities,
+            install_capability,
+            CoreFrame::Revoke,
+        ] {
+            assert!(request(frame.clone(), true).validate().is_err());
+            assert!(request(frame, false).validate().is_ok());
+        }
+
+        // The option survives the wire, and its absence means a refusal of other revisions.
+        let sent = request(CoreFrame::Park, true);
+        let wire = serde_json::to_value(&sent).unwrap();
+        assert_eq!(wire["options"]["allow_revision_mismatch"], true);
+        assert_eq!(serde_json::from_value::<BusRequest>(wire).unwrap(), sent);
+        assert!(!RemoteCoreOptions::default().allow_revision_mismatch);
     }
 }

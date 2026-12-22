@@ -1,25 +1,22 @@
 //! `kleya daemon` and `kleya cap` command implementations.
 
 use crate::{
-    bindings::{read_bounded_file, BindingStore},
+    bindings::BindingStore,
     bus::{
         find_trusted_kleyad, resolve_bin_dir, resolve_runtime_paths, stop_local_kleyad, DaemonHalt,
         KleyadBus,
     },
     clap_args::{CapCommand, DaemonCommand},
     envelope::{print_json_list, CapabilityStatus},
+    node_update::Payload,
     update,
 };
-use kleya_core::{AlpnName, Blake3Digest, CapabilityName, Error, ParsedConfig, Result};
+use kleya_core::{AlpnName, CapabilityName, Error, ParsedConfig, Result};
 use kleya_ipc::{
-    protocol::CAPABILITY_BINARY_BYTES_MAX, verify_trusted_executable, CapabilityDescriptor,
-    CoreErrorCode, CoreFrame, HostBinding, NodeKind, RemoteCoreOptions, RestartMode,
+    verify_trusted_executable, CapabilityDescriptor, CoreErrorCode, CoreFrame, HostBinding,
+    NodeKind, RemoteCoreOptions, RestartMode,
 };
-use std::{
-    collections::BTreeMap,
-    path::{Path, PathBuf},
-    process::Stdio,
-};
+use std::{collections::BTreeMap, path::Path, process::Stdio};
 use tokio::process::Command;
 use tokio_util::sync::CancellationToken;
 
@@ -331,40 +328,16 @@ pub(crate) fn binary_matches_node_kind(bytes: &[u8], kind: NodeKind) -> bool {
     }
 }
 
-/// A trusted local binary a Node can run, read once to size and hash it.
-struct Push {
-    path: PathBuf,
-    size: u64,
-    blake3: Blake3Digest,
-}
-
-/// The binary of `cap` in `bin_dir` that can be pushed to a Node of this
-/// kind, or why there is none.
+/// The trusted binary of `cap` in `bin_dir`, checked for a Node of this kind,
+/// or why it cannot be pushed.
 fn local_push(
     bin_dir: &Path,
     cap: &CapabilityName,
     kind: NodeKind,
-) -> std::result::Result<Push, String> {
+) -> std::result::Result<Payload, String> {
     let name = capability_binary_name(cap);
-    let shown = bin_dir.join(&name);
-    let shown = shown.display();
-    if !update::plan::present(&bin_dir.join(&name)).map_err(|e| e.to_string())? {
-        return Err(format!("{shown} does not exist"));
-    }
-    let path = verify_trusted_executable(bin_dir, &name).map_err(|e| format!("{shown}: {e}"))?;
-    let max = usize::try_from(CAPABILITY_BINARY_BYTES_MAX).unwrap_or(usize::MAX);
-    let bytes = read_bounded_file(&path, max).map_err(|e| e.to_string())?;
-    if !binary_matches_node_kind(&bytes, kind) {
-        return Err(format!(
-            "{shown} is not an executable for the Node's operating system"
-        ));
-    }
-    assert!(!bytes.is_empty() && bytes.len() <= max);
-    Ok(Push {
-        path,
-        size: bytes.len() as u64,
-        blake3: Blake3Digest::from_bytes(blake3::hash(&bytes).as_bytes()),
-    })
+    Payload::installed(bin_dir, &name, kind)
+        .map_err(|reason| format!("cannot push '{}': {reason}", bin_dir.join(&name).display()))
 }
 
 fn paired(store: &BindingStore, handle: &str) -> Result<HostBinding> {
@@ -430,7 +403,7 @@ async fn push_and_enable(
     store: &BindingStore,
     binding: &mut HostBinding,
     cap: &CapabilityName,
-    push: Option<Push>,
+    push: Option<Payload>,
     cancel: &CancellationToken,
 ) -> Result<()> {
     if let Some(push) = push {

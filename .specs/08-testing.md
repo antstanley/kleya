@@ -21,7 +21,7 @@ Use the smallest test that observes the relevant effect. Distinguish pure domain
 ## Per-crate test conventions
 
 - `kleya-cli/tests/`: `cli_smoke.rs`, `config_roundtrip.rs`, `help.rs`, `build_revision.rs`, `release_names.rs` (which reads the manifest named by `KLEYA_DIST_MANIFEST`, and requires it when `CI` is set), and `unified_cli.rs` (including full `kleya` → controller `kleyad` → QUIC `kleya/core/1` + `kleya/node/1` → node `kleyad` → `kleya-noded` loopback E2E).
-- `kleya-net` and `kleya-daemon`: post-quantum `kleya/core/1` enrollment, held-dial fairness, ALPN and `route_key` multiplexing, `kleyad-streams.sock` claim-token bridging, and `kleyad` update probation.
+- `kleya-net` and `kleya-daemon`: post-quantum `kleya/core/1` enrollment, held-dial fairness, ALPN and `route_key` multiplexing, `kleyad-streams.sock` claim-token bridging, handshake channel binding, revision admission, and authenticated `kleyad` update, probation and rollback.
 - `node-daemon`: loopback `kleya/node/1` execution, op-ID replay ring, readiness probes, `.config/` rollback, zstd pipes, PTY resize/cancel, and resumable BLAKE3 file copy.
 - `space-core`, `space-s3`, `space-nfs`, `space-daemon`: hybrid `mldsa65-ed25519` + `ML-KEM-768` + `BLAKE3` crypto, FastCDC + `.spack` `Range` hydration, S3 `412` fencing/quarantine, pure-Rust `NFSv3`/`MOUNTv3` + Linux `mount -t nfs` `git worktree`/`jj workspace`, `route_key` multi-Space isolation, `CapabilityControl` enrollment, and `kleyad` restart survival.
 
@@ -45,6 +45,9 @@ The separate `floci` job in [ci.yml](../.github/workflows/ci.yml) starts Floci a
 - Verify that a writer grant limited to one workspace cannot authorise a `SliceRoot` or a shared-slice `SnapshotHeader`.
 - Verify that a host refuses a lease older than its mark after a restart, both one of a lower epoch and an earlier flush of the same epoch. Check that the command in its message, run as printed on a machine without a mark, ends with a lease that the host accepts, and that `kleya space recover` restores access after a copied bucket and after a lost lease.
 - The `space-s3` loopback tests judge records by the `Date` and `Last-Modified` that an HTTP server sends. `crates/space-s3/tests/store_contract.rs` holds the same checks for a real store. They are `#[ignore]` and take a scratch bucket from `KLEYA_S3_CONTRACT_BUCKET`, with optional `KLEYA_S3_CONTRACT_REGION`, `KLEYA_S3_CONTRACT_ENDPOINT` and `KLEYA_S3_CONTRACT_RENAME_HEADER`.
+- Exercise `CoreFrame::InstallCore` over a real paired loopback session: an accepted push, its reply, the restart signal and confirmation by the next process. Check that the restart follows when the controller closes the connection at once, disconnects before the reply, or never closes. For each refusal (size, digest, revision, short or long body, binary that does not run) check that the reason reaches the controller, that the executable is unchanged and that no `kleyad.pending` or staged file remains.
+- End the session while `kleyad` restarts the unit of a pushed capability, and check that a unit that does not register is still rolled back. Check that another capability or `kleyad` is refused until then, and that nothing is installed after a new `kleyad` is in place.
+- Check that a Node closes a `kleya/core/1` connection that opens with anything but `CoreFrame::Challenge`, and that a handshake passed between two QUIC connections is refused on both ends with neither binding changed.
 
 ## Snapshot tests (`insta`)
 

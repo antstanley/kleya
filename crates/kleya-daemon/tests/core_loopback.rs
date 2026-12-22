@@ -7,23 +7,41 @@ use kleya_core::{
     Result,
 };
 use kleya_daemon::{
-    core_session::DaemonCoreHandler,
+    core_session::{CoreCall, DaemonCoreHandler},
+    push::PushSource,
     serve::{run_daemon, ServeOptions},
     supervision::{CapabilitySupervisor, UnitController},
+    update::{CoreUpdater, Seat},
     LOCAL_REVISION,
 };
 use kleya_ipc::{
-    claim_stream, BusClient, BusClientKind, BusHello, BusRequest, BusResponse,
-    CapabilityAuthPolicy, CapabilityDescriptor, CoreFrame, HostBinding, HostBindingState, NodeKind,
-    PrivateUnixListener, RestartMode, StreamDirection, KLEYAD_SOCKET_NAME,
+    claim_stream, BusClient, BusClientKind, BusErrorCode, BusHello, BusRequest, BusResponse,
+    CapabilityAuthPolicy, CapabilityDescriptor, CoreErrorCode, CoreFrame, HostBinding,
+    HostBindingState, NodeKind, PrivateUnixListener, RemoteCoreOptions, RestartMode,
+    StreamDirection, KLEYAD_SOCKET_NAME,
 };
 use kleya_net::{
     enroll_helper::{ControllerSealer, ProcessEnrollOpener, SealContext},
-    identity::{random_32, save_host_binding, HostIdentity},
-    router::{BusRouter, BusServer},
-    transport::{bind_endpoint, build_endpoint_addr, close_endpoint, dial_alpn},
+    handshake::{controller_handshake, node_handshake, ControllerAdmission, CoreControl},
+    identity::{load_host_binding, random_32, save_host_binding, HostIdentity},
+    revision,
+    router::{BusRouter, BusServer, RemoteCoreAnswer},
+    transport::{
+        bind_endpoint, build_endpoint_addr, close_endpoint, dial_alpn, CLOSE_DRAIN_TIMEOUT,
+    },
+    Connection, EndpointId,
 };
-use std::{net::SocketAddr, os::unix::fs::PermissionsExt, sync::Arc, time::Duration};
+use std::{
+    collections::BTreeMap,
+    net::SocketAddr,
+    os::unix::fs::PermissionsExt,
+    path::{Path, PathBuf},
+    sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc,
+    },
+    time::Duration,
+};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio_util::sync::CancellationToken;
 
@@ -240,21 +258,19 @@ async fn end_to_end_pqc_enroll_helper_remote_core_request_park_install_and_revok
 
     // Controller greets the held dial, executes secret enrollment via `ProcessEnrollOpener`,
     // lists capabilities, and parks the authenticated `kleya/core/1` session!
-    let (paired_binding, list_reply) = ctrl_handler
-        .execute_remote_core_frame(
-            pending_binding,
-            CoreFrame::ListCapabilities,
-            None,
-            Some(&FixedSealer),
-            None,
-            Arc::clone(&ctrl_router),
-        )
+    let mut enroll = CoreCall::new(pending_binding, CoreFrame::ListCapabilities);
+    enroll.sealer = Some(&FixedSealer);
+    let listed = ctrl_handler
+        .execute_remote_core_frame(enroll, Arc::clone(&ctrl_router))
         .await
         .map_err(|(_, m)| Error::Io(std::io::Error::other(m)))?;
+    let paired_binding = listed.binding;
     assert_eq!(paired_binding.state, HostBindingState::Paired);
-    assert!(
-        matches!(list_reply, CoreFrame::Capabilities { ref capabilities } if capabilities.len() == 1)
-    );
+    assert_eq!(listed.node_revision, LOCAL_REVISION);
+    let CoreFrame::Capabilities { capabilities } = listed.frame else {
+        unreachable!("unexpected answer {:?}", listed.frame);
+    };
+    assert_eq!(capabilities.len(), 1);
     assert_eq!(ctrl_handler.parked_session_count().await, 1);
 
     // 2. Now invoke `BusRequest::RemoteCoreRequest` over `kleyad.sock` as a real CLI client!
@@ -292,25 +308,46 @@ async fn end_to_end_pqc_enroll_helper_remote_core_request_park_install_and_revok
     // 3. Push a capability binary (`StageOnly`) over `CoreFrame::InstallCapability` uni stream!
     let staged_bytes = b"#!/bin/sh\necho spaced-v2\n";
     let staged_digest = Blake3Digest::from_bytes(blake3::hash(staged_bytes).as_bytes());
-    let (_, install_reply) = ctrl_handler
-        .execute_remote_core_frame(
-            paired_binding.clone(),
-            CoreFrame::InstallCapability {
-                capability: CapabilityName::new("spaces")?,
-                size: staged_bytes.len() as u64,
-                blake3: staged_digest,
-                revision: "rev-spaced-2".into(),
-                restart_mode: RestartMode::StageOnly,
-            },
-            None,
-            None,
-            Some(staged_bytes),
-            Arc::clone(&ctrl_router),
-        )
+    let staged_source = tmp.path().join("spaced-v2");
+    std::fs::write(&staged_source, staged_bytes)?;
+    let install = CoreFrame::InstallCapability {
+        capability: CapabilityName::new("spaces")?,
+        size: staged_bytes.len() as u64,
+        blake3: staged_digest,
+        revision: "rev-spaced-2".into(),
+        restart_mode: RestartMode::StageOnly,
+    };
+    let mut push = CoreCall::new(paired_binding.clone(), install);
+    push.binary = Some(PushSource::open(&staged_source)?);
+    let installed = ctrl_handler
+        .execute_remote_core_frame(push, Arc::clone(&ctrl_router))
         .await
         .map_err(|(_, m)| Error::Io(std::io::Error::other(m)))?;
-    assert_eq!(install_reply, CoreFrame::Ok);
+    assert_eq!(installed.frame, CoreFrame::Ok);
+    // A session that carried a binary is not used again. The Node is reached at its own address.
+    assert_eq!(ctrl_handler.parked_session_count().await, 0);
     assert_eq!(std::fs::read(bin_dir.join("kleya-spaced"))?, staged_bytes);
+
+    // The next request opens a new session, which keeps the controller paired on the Node.
+    let options = RemoteCoreOptions {
+        direct_addrs: node_addrs.clone(),
+        ..RemoteCoreOptions::default()
+    };
+    let parked = cli
+        .request(&BusRequest::RemoteCoreRequest {
+            binding: Box::new(paired_binding.clone()),
+            frame: CoreFrame::Park,
+            options: Box::new(options),
+        })
+        .await?;
+    assert!(matches!(
+        parked,
+        BusResponse::RemoteCoreReply {
+            frame: CoreFrame::Parked,
+            ..
+        }
+    ));
+    assert_eq!(ctrl_handler.parked_session_count().await, 1);
 
     // 4. Open an active `kleya/node/1` session (`paired-controller-only`) and verify streaming!
     let mut ctrl_cap = BusClient::connect(&ctrl_sock, &cap_hello).await?;
@@ -424,5 +461,936 @@ async fn workstation_daemon_exits_automatically_after_idle_window() -> Result<()
         .await
         .expect("workstation daemon should exit after idle timeout")?;
     assert!(!run_dir.join(KLEYAD_SOCKET_NAME).exists());
+    Ok(())
+}
+
+const OLD_KLEYAD: &[u8] = b"#!/bin/sh\necho rev-old\n";
+const NEW_KLEYAD: &[u8] = b"#!/bin/sh\necho rev-new\n";
+const LAB_LIMIT: Duration = Duration::from_secs(20);
+
+/// One paired controller and Node. The controller runs `rev-new` and the Node `rev-old`.
+struct Lab {
+    tmp: tempfile::TempDir,
+    ctrl_id: Arc<HostIdentity>,
+    node_id: Arc<HostIdentity>,
+    binding: HostBinding,
+}
+
+impl Lab {
+    fn new() -> Result<Self> {
+        let tmp = tempfile::tempdir_in("/tmp")?;
+        let bin = tmp.path().join("bin");
+        std::fs::create_dir(&bin)?;
+        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755))?;
+        std::fs::write(bin.join("kleyad"), OLD_KLEYAD)?;
+        std::fs::set_permissions(bin.join("kleyad"), std::fs::Permissions::from_mode(0o755))?;
+        std::fs::write(tmp.path().join("new-kleyad"), NEW_KLEYAD)?;
+        for host in ["ctrl", "node"] {
+            kleya_net::storage::private_dir(&tmp.path().join(host))?;
+        }
+        let ctrl_id = Arc::new(HostIdentity::generate_ephemeral()?);
+        let node_id = Arc::new(HostIdentity::generate_ephemeral()?);
+        let binding = HostBinding {
+            node_kind: NodeKind::BareMetal,
+            provider: PluginName::new("manual")?,
+            scope: "lab".into(),
+            host_id: "box-1".into(),
+            nonce: Blake3Digest::from_bytes(&random_32()?),
+            delivery_key: None,
+            controller: ctrl_id.endpoint_id(),
+            node_endpoint: Some(node_id.endpoint_id()),
+            node_pqc: Some(node_id.pqc_digest()),
+            pairing_key: Some(Blake3Digest::from_bytes(&random_32()?)),
+            enrollment: Enrollment::Fingerprint,
+            state: HostBindingState::Paired,
+        };
+        save_host_binding(&binding, &tmp.path().join("node/binding.json"))?;
+        Ok(Self {
+            tmp,
+            ctrl_id,
+            node_id,
+            binding,
+        })
+    }
+
+    fn bin(&self) -> PathBuf {
+        self.tmp.path().join("bin")
+    }
+
+    fn node_binding_path(&self) -> PathBuf {
+        self.tmp.path().join("node/binding.json")
+    }
+
+    fn new_kleyad(&self) -> PathBuf {
+        self.tmp.path().join("new-kleyad")
+    }
+
+    /// Name, content and mode of every file beside the Node's `kleyad`.
+    fn bin_listing(&self) -> Result<BTreeMap<String, (Vec<u8>, u32)>> {
+        let mut files = BTreeMap::new();
+        for entry in std::fs::read_dir(self.bin())? {
+            let entry = entry?;
+            let name = entry.file_name().to_string_lossy().into_owned();
+            let mode = entry.metadata()?.permissions().mode();
+            files.insert(name, (std::fs::read(entry.path())?, mode));
+        }
+        Ok(files)
+    }
+
+    async fn controller(&self) -> Result<Daemon> {
+        let handler = DaemonCoreHandler::new(self.tmp.path().join("ctrl"));
+        Daemon::start(&self.ctrl_id, handler, "rev-new", self.tmp.path()).await
+    }
+
+    /// A Node of `revision` that starts now from the executable on disk.
+    async fn node(&self, revision: &str) -> Result<Daemon> {
+        let supervisor = CapabilitySupervisor::new(self.bin(), Arc::new(NoopUnits));
+        self.node_with(revision, supervisor).await
+    }
+
+    async fn node_with(&self, revision: &str, supervisor: CapabilitySupervisor) -> Result<Daemon> {
+        let mut handler = DaemonCoreHandler::new(self.tmp.path().join("node"));
+        let seat = Arc::new(Seat::at(self.bin().join("kleyad"), revision));
+        handler.updater = Some(Arc::new(CoreUpdater::new(seat, CancellationToken::new())));
+        handler.supervisor = Some(Arc::new(supervisor));
+        Daemon::start(&self.node_id, handler, revision, self.tmp.path()).await
+    }
+
+    fn admission<'a>(
+        &self,
+        binding: &'a mut HostBinding,
+        path: &'a Path,
+    ) -> ControllerAdmission<'a> {
+        assert_eq!(binding.controller, self.ctrl_id.endpoint_id());
+        ControllerAdmission {
+            binding,
+            binding_path: path,
+            fingerprint: None,
+            sealer: None,
+            local_revision: "rev-new",
+            allow_revision_mismatch: true,
+        }
+    }
+}
+
+/// A running `kleyad` with its bus, on a loopback endpoint.
+struct Daemon {
+    router: Arc<BusRouter>,
+    handler: Arc<DaemonCoreHandler>,
+    addrs: Vec<String>,
+    socket: PathBuf,
+    cancel: CancellationToken,
+    serving: tokio::task::JoinHandle<Result<()>>,
+}
+
+impl Daemon {
+    async fn start(
+        id: &Arc<HostIdentity>,
+        mut handler: DaemonCoreHandler,
+        revision: &str,
+        dir: &Path,
+    ) -> Result<Self> {
+        handler.revision = revision.to_owned();
+        handler.allow_revision_mismatch = false;
+        let alpns = vec![AlpnName::core_v1().as_bytes().to_vec()];
+        let endpoint = bind_endpoint(id.transport.clone(), alpns, true).await?;
+        let addrs = loopback_addrs(&endpoint.bound_sockets());
+        let router = Arc::new(BusRouter::new(endpoint, Arc::clone(id), revision.into()));
+        let handler = Arc::new(handler);
+        let run = tempfile::tempdir_in(dir)?.keep().join("run");
+        let server = BusServer::bind(&run, Arc::clone(&router), Some(handler.clone()))?;
+        let socket = server.control_socket_path();
+        let cancel = CancellationToken::new();
+        let serving = tokio::spawn(server.run(cancel.clone()));
+        Ok(Self {
+            router,
+            handler,
+            addrs,
+            socket,
+            cancel,
+            serving,
+        })
+    }
+
+    fn updater(&self) -> &CoreUpdater {
+        self.handler.updater.as_deref().unwrap()
+    }
+
+    /// Send one request as `kleya` does, over the bus.
+    async fn ask(
+        &self,
+        node: Option<&Daemon>,
+        binding: &HostBinding,
+        frame: CoreFrame,
+        mut options: RemoteCoreOptions,
+    ) -> std::result::Result<RemoteCoreAnswer, (BusErrorCode, String)> {
+        if let Some(node) = node {
+            options.direct_addrs.clone_from(&node.addrs);
+        }
+        let hello = BusHello {
+            ipc_version: IpcVersion::V1,
+            client_kind: BusClientKind::Cli,
+            revision: LOCAL_REVISION.to_owned(),
+        };
+        let mut client = BusClient::connect(&self.socket, &hello).await.unwrap();
+        let request = BusRequest::RemoteCoreRequest {
+            binding: Box::new(binding.clone()),
+            frame,
+            options: Box::new(options),
+        };
+        match client.request(&request).await.unwrap() {
+            BusResponse::RemoteCoreReply {
+                frame,
+                node_revision,
+                binding: Some(binding),
+            } => Ok(RemoteCoreAnswer {
+                binding: *binding,
+                frame,
+                node_revision,
+            }),
+            BusResponse::Error { code, reason } => Err((code, reason)),
+            other => unreachable!("unexpected answer {other:?}"),
+        }
+    }
+
+    /// Dial `peer` and serve it as this Node's controller, as the outbound loop does.
+    async fn dial_controller(
+        &self,
+        peer: EndpointId,
+        addrs: &[String],
+        state: &Path,
+    ) -> Result<()> {
+        let peer = kleya_core::IrohEndpointId::from_bytes(peer.as_bytes());
+        let addr = build_endpoint_addr(&peer, None, addrs)?;
+        let conn = dial_alpn(self.router.endpoint(), addr, &AlpnName::core_v1()).await?;
+        let mut binding = load_host_binding(state)?.unwrap();
+        self.handler
+            .run_node_core_session(&conn, &self.router, &mut binding, state, "boot")
+            .await
+    }
+
+    async fn stop(self) {
+        self.cancel.cancel();
+        let _ = self.serving.await;
+        close_endpoint(self.router.endpoint()).await;
+    }
+}
+
+fn loopback_addrs(sockets: &[SocketAddr]) -> Vec<String> {
+    let ipv4 = sockets.iter().filter(|s| s.is_ipv4());
+    ipv4.map(|s| format!("127.0.0.1:{}", s.port())).collect()
+}
+
+fn admit_mismatch() -> RemoteCoreOptions {
+    RemoteCoreOptions {
+        allow_revision_mismatch: true,
+        ..RemoteCoreOptions::default()
+    }
+}
+
+fn install_core(body: &[u8], revision: &str) -> CoreFrame {
+    CoreFrame::InstallCore {
+        size: body.len() as u64,
+        blake3: Blake3Digest::from_bytes(blake3::hash(body).as_bytes()),
+        revision: revision.into(),
+    }
+}
+
+fn pushing(path: &Path) -> RemoteCoreOptions {
+    RemoteCoreOptions {
+        install_binary_path: Some(path.display().to_string()),
+        ..admit_mismatch()
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn another_revision_answers_only_the_frames_of_an_update() -> Result<()> {
+    let lab = Lab::new()?;
+    let ctrl = lab.controller().await?;
+    let node = lab.node("rev-old").await?;
+
+    let refused = ctrl
+        .ask(
+            Some(&node),
+            &lab.binding,
+            CoreFrame::ListCapabilities,
+            RemoteCoreOptions::default(),
+        )
+        .await;
+    let (code, reason) = refused.unwrap_err();
+    assert_eq!(code, BusErrorCode::Io);
+    for part in ["rev-old", "rev-new", "kleya node update box-1"] {
+        assert!(reason.contains(part), "{reason}");
+    }
+    let parked = ctrl
+        .ask(Some(&node), &lab.binding, CoreFrame::Park, admit_mismatch())
+        .await
+        .unwrap();
+    assert_eq!(parked.frame, CoreFrame::Parked);
+    assert_eq!(parked.node_revision, "rev-old");
+    assert_eq!(ctrl.handler.parked_session_count().await, 0);
+    let denied = ctrl
+        .ask(
+            Some(&node),
+            &lab.binding,
+            CoreFrame::ListCapabilities,
+            admit_mismatch(),
+        )
+        .await;
+    assert_eq!(denied.unwrap_err().0, BusErrorCode::Invalid);
+    node.stop().await;
+    ctrl.stop().await;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn install_core_replaces_kleyad_and_the_next_process_confirms_it() -> Result<()> {
+    let lab = Lab::new()?;
+    let ctrl = lab.controller().await?;
+    let node = lab.node("rev-old").await?;
+    let installed = ctrl
+        .ask(
+            Some(&node),
+            &lab.binding,
+            install_core(NEW_KLEYAD, "rev-new"),
+            pushing(&lab.new_kleyad()),
+        )
+        .await
+        .unwrap();
+    assert_eq!(installed.frame, CoreFrame::Ok);
+    assert!(node.updater().update_ready());
+    assert_eq!(lab.bin_listing()?.len(), 3);
+
+    // The process that installed the update starts no further session, so it cannot confirm.
+    let again = ctrl
+        .ask(Some(&node), &lab.binding, CoreFrame::Park, admit_mismatch())
+        .await;
+    assert_eq!(again.unwrap_err().0, BusErrorCode::Io);
+    let state = lab.node_binding_path();
+    let dialed = node.dial_controller(lab.ctrl_id.iroh_id(), &ctrl.addrs, &state);
+    let error = dialed.await.unwrap_err().to_string();
+    assert!(error.contains("restarting into an update"), "{error}");
+    assert!(node.updater().seat().pending().exists());
+    node.stop().await;
+
+    let restarted = lab.node("rev-new").await?;
+    assert!(restarted.updater().seat().on_probation());
+    let back = ctrl
+        .ask(
+            Some(&restarted),
+            &lab.binding,
+            CoreFrame::Park,
+            admit_mismatch(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(back.node_revision, "rev-new");
+    assert!(!restarted.updater().seat().on_probation());
+    let files = lab.bin_listing()?;
+    assert_eq!(files["kleyad"].0, NEW_KLEYAD);
+    assert_eq!(files["kleyad.previous"].0, OLD_KLEYAD);
+    assert_eq!(files.len(), 2);
+    // Equal revisions are parked, whether or not the request admitted another one.
+    assert_eq!(ctrl.handler.parked_session_count().await, 1);
+    restarted.stop().await;
+    ctrl.stop().await;
+    Ok(())
+}
+
+/// What the controller does after it has sent the whole binary.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Ending {
+    ReadsAndCloses,
+    DisconnectsUnread,
+    NeverCloses,
+}
+
+/// Which host dials the connection of an update.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Dialer {
+    Controller,
+    Node,
+}
+
+/// Install an update over a connection that `dialer` opened, end it as `ending` says, and return
+/// whether the controller got its answer. Panics if the Node does not restart in time.
+async fn update_and_restart(dialer: Dialer, ending: Ending) -> Result<bool> {
+    let lab = Lab::new()?;
+    let node = lab.node("rev-old").await?;
+    let alpns = vec![AlpnName::core_v1().as_bytes().to_vec()];
+    let endpoint = bind_endpoint(lab.ctrl_id.transport.clone(), alpns, true).await?;
+    let ctrl_addrs = loopback_addrs(&endpoint.bound_sockets());
+
+    let state = lab.node_binding_path();
+    let exchange = async {
+        let conn = match dialer {
+            Dialer::Controller => {
+                let addr = build_endpoint_addr(&lab.node_id.endpoint_id(), None, &node.addrs)?;
+                dial_alpn(&endpoint, addr, &AlpnName::core_v1()).await?
+            }
+            Dialer::Node => endpoint.accept().await.unwrap().await.unwrap(),
+        };
+        let mut binding = lab.binding.clone();
+        let path = lab.tmp.path().join("ctrl/binding.json");
+        let mut admission = lab.admission(&mut binding, &path);
+        let session = controller_handshake(&conn, &mut admission).await?;
+        let mut control = session.unwrap().control;
+        control.send(&install_core(NEW_KLEYAD, "rev-new")).await?;
+        let mut body = conn.open_uni().await.unwrap();
+        body.write_all(NEW_KLEYAD).await.unwrap();
+        body.finish().unwrap();
+        let mut answered = false;
+        if ending == Ending::DisconnectsUnread {
+            while !node.updater().update_ready() {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        } else {
+            answered = control.receive().await? == CoreFrame::Ok;
+        }
+        assert!(node.updater().update_ready());
+        if ending != Ending::NeverCloses {
+            conn.close(0u32.into(), b"done");
+        }
+        let limit = CLOSE_DRAIN_TIMEOUT + Duration::from_secs(1);
+        tokio::time::timeout(limit, node.updater().restarting())
+            .await
+            .unwrap();
+        Ok::<_, Error>(answered)
+    };
+    let served = async {
+        if dialer == Dialer::Node {
+            let peer = lab.ctrl_id.iroh_id();
+            let _ = node.dial_controller(peer, &ctrl_addrs, &state).await;
+        }
+        std::future::pending::<()>().await;
+    };
+    let answered = tokio::select! {
+        done = exchange => done?,
+        () = served => false,
+    };
+    assert_eq!(lab.bin_listing()?["kleyad"].0, NEW_KLEYAD);
+    assert!(node.updater().seat().pending().exists());
+    node.stop().await;
+    close_endpoint(&endpoint).await;
+    Ok(answered)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn committed_restart_follows_however_the_session_ends() -> Result<()> {
+    const RUNS: usize = 20;
+    for dialer in [Dialer::Controller, Dialer::Node] {
+        for ending in [
+            Ending::ReadsAndCloses,
+            Ending::DisconnectsUnread,
+            Ending::NeverCloses,
+        ] {
+            let mut runs = tokio::task::JoinSet::new();
+            for _ in 0..RUNS {
+                runs.spawn(update_and_restart(dialer, ending));
+            }
+            let mut answered = 0;
+            while let Some(run) = runs.join_next().await {
+                answered += usize::from(run.unwrap()?);
+            }
+            let expected = if ending == Ending::DisconnectsUnread {
+                0
+            } else {
+                RUNS
+            };
+            assert_eq!(answered, expected, "{dialer:?} {ending:?}");
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn refused_core_updates_give_their_reason_and_change_nothing() -> Result<()> {
+    let lab = Lab::new()?;
+    let ctrl = lab.controller().await?;
+    let node = lab.node("rev-old").await?;
+    let before = lab.bin_listing()?;
+    let failing = b"#!/bin/sh\nexit 1\n";
+    let failing_path = lab.tmp.path().join("failing");
+    std::fs::write(&failing_path, failing)?;
+    let mut wrong_digest = install_core(NEW_KLEYAD, "rev-new");
+    if let CoreFrame::InstallCore { blake3, .. } = &mut wrong_digest {
+        *blake3 = Blake3Digest::from_bytes(&[7; 32]);
+    }
+    for (frame, path, expected) in [
+        (wrong_digest, lab.new_kleyad(), "BLAKE3"),
+        (
+            install_core(NEW_KLEYAD, "rev-other"),
+            lab.new_kleyad(),
+            "rev-new instead of rev-other",
+        ),
+        (
+            install_core(failing, "rev-new"),
+            failing_path,
+            "does not run",
+        ),
+    ] {
+        let answer = ctrl
+            .ask(Some(&node), &lab.binding, frame, pushing(&path))
+            .await
+            .unwrap();
+        assert_refusal(&answer.frame, expected);
+        assert_eq!(lab.bin_listing()?, before);
+        assert_eq!(ctrl.handler.parked_session_count().await, 0);
+    }
+
+    let bin = std::fs::Permissions::from_mode(0o775);
+    std::fs::set_permissions(lab.bin(), bin)?;
+    let answer = ctrl
+        .ask(
+            Some(&node),
+            &lab.binding,
+            install_core(NEW_KLEYAD, "rev-new"),
+            pushing(&lab.new_kleyad()),
+        )
+        .await
+        .unwrap();
+    assert_refusal(&answer.frame, "trusted bin_dir");
+    assert_eq!(lab.bin_listing()?, before);
+    assert!(!node.updater().update_ready());
+    node.stop().await;
+    ctrl.stop().await;
+    Ok(())
+}
+
+/// The controller does not follow its own announcement.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn body_that_differs_from_its_announcement_changes_nothing() -> Result<()> {
+    let lab = Lab::new()?;
+    let ctrl = lab.controller().await?;
+    let node = lab.node("rev-old").await?;
+    let before = lab.bin_listing()?;
+    let size = NEW_KLEYAD.len() as u64;
+    let longer = [NEW_KLEYAD, b"x"].concat();
+    for (size, body, expected) in [
+        (0, NEW_KLEYAD, "out of bounds"),
+        (268_435_457, NEW_KLEYAD, "out of bounds"),
+        (size, &NEW_KLEYAD[1..], "ended after"),
+        (size, &longer[..], "longer than"),
+    ] {
+        let conn = dial_from(&ctrl, &lab.node_id, &node.addrs).await?;
+        let mut control = lab.greet(&conn).await?;
+        let frame = CoreFrame::InstallCore {
+            size,
+            blake3: Blake3Digest::from_bytes(blake3::hash(NEW_KLEYAD).as_bytes()),
+            revision: "rev-new".into(),
+        };
+        control.send(&frame).await?;
+        let mut stream = conn.open_uni().await.unwrap();
+        // The Node may stop the stream before it has all of it.
+        let _ = stream.write_all(body).await;
+        let _ = stream.finish();
+        assert_refusal(&control.receive().await?, expected);
+        conn.close(0u32.into(), b"done");
+        assert_eq!(lab.bin_listing()?, before);
+    }
+
+    assert!(!node.updater().update_ready());
+    node.stop().await;
+    ctrl.stop().await;
+    Ok(())
+}
+
+fn assert_refusal(frame: &CoreFrame, expected: &str) {
+    let CoreFrame::Error { code, reason } = frame else {
+        unreachable!("expected a refusal with '{expected}', got {frame:?}");
+    };
+    assert_eq!(*code, CoreErrorCode::Io, "{reason}");
+    assert!(reason.contains(expected), "{reason}");
+}
+
+async fn dial_from(from: &Daemon, to: &HostIdentity, addrs: &[String]) -> Result<Connection> {
+    let addr = build_endpoint_addr(&to.endpoint_id(), None, addrs)?;
+    dial_alpn(from.router.endpoint(), addr, &AlpnName::core_v1()).await
+}
+
+impl Lab {
+    /// Complete the controller side of the handshake on `conn`.
+    async fn greet(&self, conn: &Connection) -> Result<CoreControl> {
+        let mut binding = self.binding.clone();
+        let path = self.tmp.path().join("ctrl/binding.json");
+        let mut admission = self.admission(&mut binding, &path);
+        Ok(controller_handshake(conn, &mut admission)
+            .await?
+            .unwrap()
+            .control)
+    }
+
+    /// Accept one connection of the controller as a Node that does what a test scripts.
+    async fn scripted_node(
+        &self,
+        endpoint: &kleya_net::Endpoint,
+    ) -> Result<(Connection, CoreControl)> {
+        let conn = endpoint.accept().await.unwrap().await.unwrap();
+        let mut binding = self.binding.clone();
+        let path = self.tmp.path().join("node/scripted.json");
+        let control = node_handshake(
+            &conn,
+            &self.node_id,
+            &mut binding,
+            &path,
+            "boot",
+            "rev-new",
+            None,
+        )
+        .await?;
+        Ok((conn, control))
+    }
+
+    /// Take one pushed body as `script` says, then wait for the controller.
+    async fn follow(&self, endpoint: &kleya_net::Endpoint, script: Script) -> Result<()> {
+        const PART_BYTES: usize = 1024 * 1024;
+        let (conn, mut control) = self.scripted_node(endpoint).await?;
+        assert!(control.receive().await?.carries_binary());
+        if script != Script::RefuseBeforeStream {
+            let mut body = conn.accept_uni().await.unwrap();
+            if script == Script::CutAfterBody {
+                body.read_to_end(PART_BYTES).await.unwrap();
+            } else {
+                body.read_exact(&mut vec![0u8; PART_BYTES]).await.unwrap();
+            }
+        }
+        if matches!(script, Script::CutInBody | Script::CutAfterBody) {
+            conn.close(0u32.into(), b"cut");
+        } else {
+            let refusal = CoreFrame::Error {
+                code: CoreErrorCode::Io,
+                reason: "no space left".into(),
+            };
+            control.send(&refusal).await?;
+        }
+        conn.closed().await;
+        Ok(())
+    }
+
+    async fn node_endpoint(&self) -> Result<(kleya_net::Endpoint, Vec<String>)> {
+        let alpns = vec![AlpnName::core_v1().as_bytes().to_vec()];
+        let endpoint = bind_endpoint(self.node_id.transport.clone(), alpns, true).await?;
+        let addrs = loopback_addrs(&endpoint.bound_sockets());
+        Ok((endpoint, addrs))
+    }
+}
+
+/// How a scripted Node treats a pushed body.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Script {
+    RefuseBeforeStream,
+    RefuseAfterPart,
+    CutInBody,
+    CutAfterBody,
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn failed_push_tells_whether_the_node_had_the_whole_binary() -> Result<()> {
+    // More than the 64 MiB a receiver buffers, so that the whole body cannot be sent unread.
+    const BODY_BYTES: u64 = 80 * 1024 * 1024;
+    for script in [
+        Script::RefuseBeforeStream,
+        Script::RefuseAfterPart,
+        Script::CutInBody,
+        Script::CutAfterBody,
+    ] {
+        let lab = Lab::new()?;
+        let ctrl = lab.controller().await?;
+        let (endpoint, addrs) = lab.node_endpoint().await?;
+        let (path, size) = match script {
+            Script::CutAfterBody => (lab.new_kleyad(), NEW_KLEYAD.len() as u64),
+            _ => (lab.tmp.path().join("large"), BODY_BYTES),
+        };
+        if size == BODY_BYTES {
+            std::fs::File::create(&path)?.set_len(size)?;
+        }
+        let frame = CoreFrame::InstallCore {
+            size,
+            blake3: Blake3Digest::from_bytes(&[1; 32]),
+            revision: "rev-new".into(),
+        };
+        let options = RemoteCoreOptions {
+            direct_addrs: addrs,
+            ..pushing(&path)
+        };
+        let node = lab.follow(&endpoint, script);
+        let ask = ctrl.ask(None, &lab.binding, frame, options);
+        let both = async { tokio::join!(ask, node) };
+        let (answer, scripted) = tokio::time::timeout(LAB_LIMIT, both).await.unwrap();
+        scripted?;
+        match script {
+            Script::RefuseBeforeStream | Script::RefuseAfterPart => {
+                assert_refusal(&answer.unwrap().frame, "no space left");
+            }
+            Script::CutInBody => assert_eq!(answer.unwrap_err().0, BusErrorCode::Io),
+            Script::CutAfterBody => assert_eq!(answer.unwrap_err().0, BusErrorCode::Stale),
+        }
+        ctrl.stop().await;
+        close_endpoint(&endpoint).await;
+    }
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn failed_handshake_is_io_when_lost_and_unauthorized_when_refused() -> Result<()> {
+    let lab = Lab::new()?;
+    let ctrl = lab.controller().await?;
+
+    // The connection is cut after `Challenge`.
+    let (endpoint, addrs) = lab.node_endpoint().await?;
+    let options = RemoteCoreOptions {
+        direct_addrs: addrs,
+        ..admit_mismatch()
+    };
+    let node = async {
+        let conn = endpoint.accept().await.unwrap().await.unwrap();
+        let mut control = CoreControl::open(&conn).await?;
+        revision::send(&mut control.tx, "rev-new").await?;
+        let hello = CoreFrame::Hello {
+            host_id: lab.binding.host_id.clone(),
+            nonce: lab.binding.nonce.clone(),
+            boot: "boot".into(),
+        };
+        control.send(&hello).await?;
+        revision::receive(&mut control.rx).await?;
+        assert!(matches!(
+            control.receive().await?,
+            CoreFrame::Challenge { .. }
+        ));
+        conn.close(0u32.into(), b"cut");
+        Ok::<_, Error>(())
+    };
+    let ask = ctrl.ask(None, &lab.binding, CoreFrame::Park, options.clone());
+    let (answer, scripted) = tokio::join!(ask, node);
+    scripted?;
+    assert_eq!(answer.unwrap_err().0, BusErrorCode::Io);
+
+    // A Node that holds another pairing key signs correctly but cannot prove the pairing.
+    let node = async {
+        let conn = endpoint.accept().await.unwrap().await.unwrap();
+        let mut other = lab.binding.clone();
+        other.pairing_key = Some(Blake3Digest::from_bytes(&[3; 32]));
+        let path = lab.tmp.path().join("node/other.json");
+        node_handshake(&conn, &lab.node_id, &mut other, &path, "b", "rev-new", None).await
+    };
+    let ask = ctrl.ask(None, &lab.binding, CoreFrame::Park, options.clone());
+    let (answer, proved) = tokio::join!(ask, node);
+    assert!(proved.is_err());
+    assert_eq!(answer.unwrap_err().0, BusErrorCode::Unauthorized);
+
+    let mut revoked = lab.binding.clone();
+    revoked.state = HostBindingState::Revoked;
+    let answer = ctrl.ask(None, &revoked, CoreFrame::Park, options).await;
+    assert_eq!(answer.unwrap_err().0, BusErrorCode::Unauthorized);
+    ctrl.stop().await;
+    close_endpoint(&endpoint).await;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn node_closes_a_connection_that_opens_with_anything_but_a_challenge() -> Result<()> {
+    let lab = Lab::new()?;
+    let ctrl = lab.controller().await?;
+    let node = lab.node("rev-old").await?;
+    let binding = std::fs::read(lab.node_binding_path())?;
+    let files = lab.bin_listing()?;
+    let mut park = Vec::new();
+    kleya_ipc::write_frame(&mut park, &CoreFrame::Park).await?;
+    let mut install = Vec::new();
+    kleya_ipc::write_frame(&mut install, &install_core(NEW_KLEYAD, "rev-new")).await?;
+    let openings: [&[u8]; 4] = [&[0xFF], &[0xFF, 0x4B, 0x55, 0x01], &park, &install];
+    for opening in openings {
+        let conn = dial_from(&ctrl, &lab.node_id, &node.addrs).await?;
+        let mut control = CoreControl::accept(&conn).await?;
+        revision::receive(&mut control.rx).await?;
+        revision::send(&mut control.tx, "rev-new").await?;
+        assert!(matches!(control.receive().await?, CoreFrame::Hello { .. }));
+        control.tx.write_all(opening).await.unwrap();
+        let closed = tokio::time::timeout(LAB_LIMIT, conn.closed()).await;
+        assert!(closed.is_ok(), "still open after {opening:?}");
+        assert_eq!(std::fs::read(lab.node_binding_path())?, binding);
+        assert_eq!(lab.bin_listing()?, files);
+    }
+    node.stop().await;
+    ctrl.stop().await;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn push_does_not_hold_up_requests_to_other_nodes() -> Result<()> {
+    let lab = Lab::new()?;
+    let ctrl = lab.controller().await?;
+    let (stalled, stalled_addrs) = lab.node_endpoint().await?;
+
+    // A second Node of the same controller.
+    let mut other = Lab::new()?;
+    other.ctrl_id = Arc::clone(&lab.ctrl_id);
+    other.binding.controller = lab.ctrl_id.endpoint_id();
+    save_host_binding(&other.binding, &other.node_binding_path())?;
+    let other_node = other.node("rev-new").await?;
+
+    let options = RemoteCoreOptions {
+        direct_addrs: stalled_addrs,
+        ..pushing(&lab.new_kleyad())
+    };
+    let frame = install_core(NEW_KLEYAD, "rev-new");
+    let push = ctrl.ask(None, &lab.binding, frame, options);
+    let node = async {
+        let (_conn, mut control) = lab.scripted_node(&stalled).await?;
+        assert!(matches!(
+            control.receive().await?,
+            CoreFrame::InstallCore { .. }
+        ));
+        // The transfer is under way and stays unanswered.
+        let options = RemoteCoreOptions::default();
+        let parked = ctrl.ask(Some(&other_node), &other.binding, CoreFrame::Park, options);
+        let parked = tokio::time::timeout(LAB_LIMIT, parked).await.unwrap();
+        assert_eq!(parked.unwrap().frame, CoreFrame::Parked);
+        Ok::<_, Error>(())
+    };
+    let (pushed, scripted) = tokio::join!(push, node);
+    scripted?;
+    assert_eq!(pushed.unwrap_err().0, BusErrorCode::Stale);
+    other_node.stop().await;
+    ctrl.stop().await;
+    close_endpoint(&stalled).await;
+    Ok(())
+}
+
+/// Units whose first restart lasts until `release`.
+#[derive(Default)]
+struct HeldUnits {
+    restarts: AtomicUsize,
+    release: tokio::sync::Notify,
+}
+
+#[async_trait]
+impl UnitController for HeldUnits {
+    async fn restart(&self, _cap: &CapabilityName, _inst: &str) -> Result<()> {
+        if self.restarts.fetch_add(1, Ordering::SeqCst) == 0 {
+            self.release.notified().await;
+        }
+        Ok(())
+    }
+    async fn enable(&self, _cap: &CapabilityName, _inst: &str) -> Result<()> {
+        Ok(())
+    }
+    async fn disable(&self, _cap: &CapabilityName, _inst: &str) -> Result<()> {
+        Ok(())
+    }
+}
+
+fn install_noded(body: &[u8]) -> CoreFrame {
+    CoreFrame::InstallCapability {
+        capability: CapabilityName::new("nodes").unwrap(),
+        size: body.len() as u64,
+        blake3: Blake3Digest::from_bytes(blake3::hash(body).as_bytes()),
+        revision: "rev-new".into(),
+        restart_mode: RestartMode::RestartUnit,
+    }
+}
+
+/// Announce and send `body` on a session of its own, as a controller does.
+async fn push_on(conn: &Connection, control: &mut CoreControl, frame: &CoreFrame, body: &[u8]) {
+    control.send(frame).await.unwrap();
+    let mut stream = conn.open_uni().await.unwrap();
+    stream.write_all(body).await.unwrap();
+    stream.finish().unwrap();
+}
+
+async fn eventually(what: &str, mut done: impl FnMut() -> bool) {
+    let waited = tokio::time::timeout(LAB_LIMIT, async {
+        while !done() {
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+    });
+    assert!(waited.await.is_ok(), "{what}");
+}
+
+/// The new `kleya-noded` never registers, so it must be rolled back.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn capability_installation_ends_with_its_rollback_without_the_controller() -> Result<()> {
+    const NEW_NODED: &[u8] = b"new-noded";
+    let lab = Lab::new()?;
+    let noded = lab.bin().join("kleya-noded");
+    std::fs::write(&noded, b"old-noded")?;
+    let before = lab.bin_listing()?;
+    let units = Arc::new(HeldUnits::default());
+    let supervisor = CapabilitySupervisor::new(lab.bin(), units.clone())
+        .with_probation(Duration::from_millis(100));
+    let node = lab.node_with("rev-old", supervisor).await?;
+    let ctrl = lab.controller().await?;
+
+    let conn = dial_from(&ctrl, &lab.node_id, &node.addrs).await?;
+    let mut control = lab.greet(&conn).await?;
+    push_on(&conn, &mut control, &install_noded(NEW_NODED), NEW_NODED).await;
+    let restarts = || units.restarts.load(Ordering::SeqCst);
+    eventually("the unit was not restarted", || restarts() == 1).await;
+    assert_eq!(std::fs::read(&noded)?, NEW_NODED);
+    conn.close(0u32.into(), b"gone");
+
+    // The next session proves that the Node has ended the first one. A new kleyad must wait,
+    // because its restart would end the installation before the rollback.
+    let conn = dial_from(&ctrl, &lab.node_id, &node.addrs).await?;
+    let mut control = lab.greet(&conn).await?;
+    let core = install_core(NEW_KLEYAD, "rev-new");
+    push_on(&conn, &mut control, &core, NEW_KLEYAD).await;
+    assert_refusal(&control.receive().await?, "still being installed");
+    assert!(!node.updater().update_ready());
+    assert_eq!(std::fs::read(&noded)?, NEW_NODED);
+
+    units.release.notify_one();
+    eventually("the binary was not rolled back", || restarts() == 2).await;
+    assert_eq!(lab.bin_listing()?, before);
+
+    // After the rollback the Node takes a new kleyad, and then nothing more.
+    let accepted = async {
+        loop {
+            push_on(&conn, &mut control, &core, NEW_KLEYAD).await;
+            if control.receive().await? == CoreFrame::Ok {
+                return Ok::<_, Error>(());
+            }
+        }
+    };
+    tokio::time::timeout(LAB_LIMIT, accepted).await.unwrap()?;
+    let supervisor = node.handler.supervisor.as_ref().unwrap();
+    let staged = tempfile::NamedTempFile::new_in(lab.bin())?.into_temp_path();
+    let capability = CapabilityName::new("nodes")?;
+    let late = supervisor
+        .install_binary(
+            &capability,
+            staged,
+            "rev-new",
+            RestartMode::StageOnly,
+            &node.router,
+        )
+        .await;
+    assert!(late.unwrap_err().to_string().contains("being installed"));
+    assert_eq!(std::fs::read(&noded)?, b"old-noded");
+    conn.close(0u32.into(), b"done");
+    node.stop().await;
+    ctrl.stop().await;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn revoked_node_delivers_its_answer_before_it_ends_the_session() -> Result<()> {
+    const RUNS: usize = 20;
+    for _ in 0..RUNS {
+        let lab = Lab::new()?;
+        let ctrl = lab.controller().await?;
+        let node = lab.node("rev-new").await?;
+        let options = RemoteCoreOptions::default();
+        let answer = ctrl
+            .ask(Some(&node), &lab.binding, CoreFrame::Revoke, options)
+            .await
+            .unwrap();
+        assert_eq!(answer.frame, CoreFrame::Ok);
+        assert_eq!(answer.binding.state, HostBindingState::Revoked);
+        let kept = load_host_binding(&lab.node_binding_path())?.unwrap();
+        assert_eq!(kept.state, HostBindingState::Revoked);
+        node.stop().await;
+        ctrl.stop().await;
+    }
     Ok(())
 }
