@@ -12,7 +12,7 @@ On Linux Nodes, each component runs as its own unprivileged systemd unit owned b
 
 | Unit | Binary | Restart / failure behavior |
 |---|---|---|
-| `kleyad.service` | `/opt/kleya/bin/kleyad` | Always enabled; `ExecStartPre=/usr/local/libexec/kleyad-restore`, `ExecStopPost=/usr/local/libexec/kleyad-unconfirmed` |
+| `kleyad.service` | `/opt/kleya/bin/kleyad` | Always enabled; `MemoryMax=50%`; `RuntimeDirectoryPreserve=restart`; `ExecStartPre=/usr/local/libexec/kleyad-restore`, `ExecStopPost=/usr/local/libexec/kleyad-unconfirmed` |
 | `kleya-noded.service` | `/opt/kleya/bin/kleya-noded` | Enabled when `nodes` capability is active; restarts independently and re-registers `kleya/node/1` on `kleyad.sock` |
 | `kleya-spaced@<space>.service` | `/opt/kleya/bin/kleya-spaced` | Per-Space template unit enabled per mounted Space; survives `kleyad` and `kleya-noded` restarts and upgrades without dropping its `127.0.0.1` NFSv3 mount |
 

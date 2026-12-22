@@ -30,7 +30,8 @@ use kleya_net::{
     revision,
     router::{BusRouter, BusServer, RemoteCoreAnswer},
     transport::{
-        bind_endpoint, build_endpoint_addr, close_endpoint, dial_alpn, CLOSE_DRAIN_TIMEOUT,
+        bind_endpoint, build_endpoint_addr, close_endpoint, dial_alpn, raise_receive_limits,
+        CLOSE_DRAIN_TIMEOUT,
     },
     Connection, EndpointId,
 };
@@ -48,6 +49,8 @@ use std::{
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio_util::sync::CancellationToken;
 
+#[path = "core_loopback/receive_limits.rs"]
+mod receive_limits;
 #[path = "core_loopback/revocation.rs"]
 mod revocation;
 
@@ -198,7 +201,7 @@ async fn end_to_end_pqc_enroll_helper_remote_core_request_park_install_and_revok
     let cap_ctrl_sock = node_run.join("nodes-default.sock");
     let cap_ctrl_listener = PrivateUnixListener::bind(cap_ctrl_sock.clone())?;
     let cap_ctrl_task = tokio::spawn(async move {
-        let mut s = cap_ctrl_listener.accept().await?;
+        let mut s = cap_ctrl_listener.accept().await;
         let len = s.read_u32().await? as usize;
         let mut buf = vec![0u8; len];
         s.read_exact(&mut buf).await?;
@@ -1049,24 +1052,31 @@ impl Lab {
             .control)
     }
 
+    /// Complete the Node side of the handshake on `conn`.
+    async fn prove(&self, conn: &Connection) -> Result<CoreControl> {
+        let mut binding = self.binding.clone();
+        let path = self.tmp.path().join("node/scripted.json");
+        let record = self.records.at(&path);
+        node_handshake(
+            conn,
+            &self.node_id,
+            &mut binding,
+            record,
+            "boot",
+            "rev-new",
+            None,
+        )
+        .await
+    }
+
     /// Accept one connection of the controller as a Node that does what a test scripts.
     async fn scripted_node(
         &self,
         endpoint: &kleya_net::Endpoint,
     ) -> Result<(Connection, CoreControl)> {
         let conn = endpoint.accept().await.unwrap().await.unwrap();
-        let mut binding = self.binding.clone();
-        let path = self.tmp.path().join("node/scripted.json");
-        let control = node_handshake(
-            &conn,
-            &self.node_id,
-            &mut binding,
-            self.records.at(&path),
-            "boot",
-            "rev-new",
-            None,
-        )
-        .await?;
+        let control = self.prove(&conn).await?;
+        raise_receive_limits(&conn);
         Ok((conn, control))
     }
 

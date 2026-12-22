@@ -287,6 +287,16 @@
             "kind": { "const": "revoke-host" },
             "binding": { "$ref": "#/$defs/HostBinding" }
           }
+        },
+        {
+          "type": "object",
+          "description": "Reports that a capability authenticated the peer of an incoming capability-e2e session.",
+          "additionalProperties": false,
+          "required": ["kind", "session_id"],
+          "properties": {
+            "kind": { "const": "session-authenticated" },
+            "session_id": { "type": "string", "minLength": 1 }
+          }
         }
       ]
     },

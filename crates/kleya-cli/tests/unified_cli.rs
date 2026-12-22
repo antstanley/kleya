@@ -195,7 +195,7 @@ async fn cap_list_and_daemon_status_talk_to_kleyad_sock() {
     };
 
     let server = tokio::spawn(async move {
-        let mut s = listener.accept().await.unwrap();
+        let mut s = listener.accept().await;
         let _hello: BusHello = read_frame(&mut s).await.unwrap();
         let req: BusRequest = read_frame(&mut s).await.unwrap();
         assert_eq!(req, BusRequest::ListCapabilities);
@@ -248,7 +248,7 @@ async fn space_status_sign_commit_and_exit_code_75_on_fenced_lease() {
 
     let server = tokio::spawn(async move {
         // Call 1: Status
-        let mut s1 = listener.accept().await.unwrap();
+        let mut s1 = listener.accept().await;
         let req1: SpaceIpcRequest = read_frame(&mut s1).await.unwrap();
         assert!(matches!(req1, SpaceIpcRequest::Status { .. }));
         write_frame(
@@ -266,7 +266,7 @@ async fn space_status_sign_commit_and_exit_code_75_on_fenced_lease() {
         .unwrap();
 
         // Call 2: SignCommit
-        let mut s2 = listener.accept().await.unwrap();
+        let mut s2 = listener.accept().await;
         let req2: SpaceIpcRequest = read_frame(&mut s2).await.unwrap();
         assert!(matches!(req2, SpaceIpcRequest::SignCommit { .. }));
         write_frame(
@@ -282,7 +282,7 @@ async fn space_status_sign_commit_and_exit_code_75_on_fenced_lease() {
         .unwrap();
 
         // Call 3: WsAttach returns Fenced -> CLI must exit with status 75!
-        let mut s3 = listener.accept().await.unwrap();
+        let mut s3 = listener.accept().await;
         let req3: SpaceIpcRequest = read_frame(&mut s3).await.unwrap();
         assert!(matches!(req3, SpaceIpcRequest::WsAttach { .. }));
         write_frame(
@@ -1577,7 +1577,7 @@ async fn run_node_update(kleyad_magic: &[u8], local: &str, script: Vec<BusRespon
     let info = own_host_info(local);
     let served_bin = bin_dir.clone();
     let server = tokio::spawn(async move {
-        let mut stream = listener.accept().await.unwrap();
+        let mut stream = listener.accept().await;
         let _hello: BusHello = read_frame(&mut stream).await.unwrap();
         let first: BusRequest = read_frame(&mut stream).await.unwrap();
         assert_eq!(first, BusRequest::HostInfo);
@@ -1738,7 +1738,7 @@ async fn node_update_gives_up_on_a_node_that_stays_on_its_revision() {
     let listener = PrivateUnixListener::bind(paths.kleyad_sock.clone()).unwrap();
     let served_bin = bin_dir.clone();
     let server = tokio::spawn(async move {
-        let mut stream = listener.accept().await.unwrap();
+        let mut stream = listener.accept().await;
         let _hello: BusHello = read_frame(&mut stream).await.unwrap();
         let mut sent = Vec::new();
         while let Ok(request) = read_frame::<_, BusRequest>(&mut stream).await {

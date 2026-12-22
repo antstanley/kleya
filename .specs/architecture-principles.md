@@ -161,7 +161,7 @@ Each binary crate (`kleya-cli`, `kleya-daemon`, `node-daemon`, `space-daemon`, `
 
 - **Async runtime.** `kleya` and each daemon construct a bounded Tokio runtime (`kleya` uses `current_thread` for CLI orchestration; daemons close inherited descriptors above standard error before opening sockets). Blocking filesystem or subprocess work stays off hot I/O loops.
 - **Cancellation.** `kleya` shares a cancellation token via `wait_or_cancel` so SIGINT cancels active `node-provider/v1` child RPCs (sending `Cancel` before closing stdin), `kleyad.sock` bus requests, `kleya-spaced` IPC calls, Node operations, and Space `exec` invocations cleanly.
-- **Core daemon (`kleyad`) and capability bus.** One headless, cloud-SDK-free `kleyad` daemon owns the per-host `iroh` 1.7 `Endpoint` on both operator workstations (auto-started on demand by `kleya`) and remote Nodes (run as `kleyad.service` under systemd). `kleyad` closes inherited descriptors above standard error before building its Tokio runtime, retains no ambient operator credentials, defends held dials with source-fairness and QUIC Retry validation, routes per-ALPN QUIC connections to registered capability daemons (`kleya-noded`, `kleya-spaced`) over owner-only `0600` Unix sockets, invokes an optional one-shot `enroll-provider/v1` helper on first boot when `--enrollment secret` is active, and drains closed endpoints within three seconds. Short-lived Tier 2 plugins (`kleya-node-<provider>`, `kleya-auth-<name>`) run as child processes of `kleya` over stdin/stdout JSON-RPC with bounded timeouts and clean cancellation on SIGINT. See [`core/specs/02-transport-and-alpn-router.md`](core/specs/02-transport-and-alpn-router.md) and [`core/specs/03-capability-bus-ipc.md`](core/specs/03-capability-bus-ipc.md).
+- **Core daemon (`kleyad`) and capability bus.** One headless, cloud-SDK-free `kleyad` daemon owns the per-host `iroh` 1.7 `Endpoint` on both operator workstations (auto-started on demand by `kleya`) and remote Nodes (run as `kleyad.service` under systemd). `kleyad` closes inherited descriptors above standard error before building its Tokio runtime, retains no ambient operator credentials, gives unauthenticated peers a 64 KiB receive window and a place in a bounded queue, defends those queues with source-fairness and QUIC Retry validation, routes per-ALPN QUIC connections to registered capability daemons (`kleya-noded`, `kleya-spaced`) over owner-only `0600` Unix sockets, invokes an optional one-shot `enroll-provider/v1` helper on first boot when `--enrollment secret` is active, and drains closed endpoints within three seconds. Short-lived Tier 2 plugins (`kleya-node-<provider>`, `kleya-auth-<name>`) run as child processes of `kleya` over stdin/stdout JSON-RPC with bounded timeouts and clean cancellation on SIGINT. See [`core/specs/02-transport-and-alpn-router.md`](core/specs/02-transport-and-alpn-router.md) and [`core/specs/03-capability-bus-ipc.md`](core/specs/03-capability-bus-ipc.md).
 
 ---
 
@@ -234,6 +234,9 @@ const _: () = assert!(CAPABILITY_NAME_BYTES_MAX == 32 && PLUGIN_NAME_BYTES_MAX =
 const _: () = assert!(IPC_FRAME_BYTES_MAX == 65_536);
 const _: () = assert!(STREAM_COPY_BUF_BYTES == 262_144);
 const _: () = assert!(STREAM_CLAIM_TTL_SECONDS > 0 && ENROLL_HELPER_TIMEOUT_SECONDS > 0);
+const _: () = assert!(UNAUTHENTICATED_RECEIVE_WINDOW_BYTES == 65_536);
+const _: () = assert!(ROUTE_KEY_READ_TIMEOUT_SECONDS < SESSION_AUTH_TIMEOUT_SECONDS);
+const _: () = assert!(ACCEPT_RETRY_DELAY_MIN_MS <= ACCEPT_RETRY_DELAY_MAX_MS);
 ```
 
 Anyone tweaking a limit that breaks these relationships sees a compile error, not a runtime surprise.

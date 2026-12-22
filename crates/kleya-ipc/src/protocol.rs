@@ -594,6 +594,12 @@ pub enum BusRequest {
         /// Session identifier returned by `SessionOpened`.
         session_id: String,
     },
+    /// Report that the capability has authenticated the peer of an incoming `capability-e2e`
+    /// session, so that `kleyad` raises the receive limits of its connection.
+    SessionAuthenticated {
+        /// Session identifier from `SessionOpened`.
+        session_id: String,
+    },
     /// Open a new stream on an active session and receive a [`StreamClaimToken`].
     OpenStream {
         /// Active session identifier.
@@ -887,7 +893,9 @@ impl BusRequest {
                 }
                 Ok(())
             }
-            Self::CloseSession { session_id } | Self::OpenStream { session_id, .. } => {
+            Self::CloseSession { session_id }
+            | Self::SessionAuthenticated { session_id }
+            | Self::OpenStream { session_id, .. } => {
                 if session_id.is_empty() {
                     return Err(invalid("session_id must be non-empty"));
                 }
@@ -1132,6 +1140,26 @@ mod tests {
         assert_eq!(wire["kind"], "host-revoked");
         assert_eq!(wire["closed_sessions"], 2);
         assert_eq!(serde_json::from_value::<BusResponse>(wire).unwrap(), done);
+    }
+
+    #[test]
+    fn session_authenticated_names_a_session() {
+        let request = BusRequest::SessionAuthenticated {
+            session_id: "sess-1".into(),
+        };
+        assert!(request.validate().is_ok());
+        let wire = serde_json::json!({"kind": "session-authenticated", "session_id": "sess-1"});
+        assert_eq!(serde_json::to_value(&request).unwrap(), wire);
+        assert_eq!(serde_json::from_value::<BusRequest>(wire).unwrap(), request);
+
+        let unnamed = BusRequest::SessionAuthenticated {
+            session_id: String::new(),
+        };
+        assert!(unnamed.validate().is_err());
+        let extra = serde_json::json!(
+            {"kind": "session-authenticated", "session_id": "sess-1", "peer": "x"}
+        );
+        assert!(serde_json::from_value::<BusRequest>(extra).is_err());
     }
 
     #[test]

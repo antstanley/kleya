@@ -1,6 +1,7 @@
 //! What each connected peer is to this host: the roles of authenticated `kleya/core/1` sessions,
 //! the open capability sessions, and the endpoints of revoked Nodes.
 
+use crate::dials::{Attempt, Place};
 use iroh::{endpoint::Connection, EndpointId};
 use kleya_core::{Blake3Digest, CapabilityName};
 use kleya_ipc::CapabilityAuthPolicy;
@@ -8,6 +9,7 @@ use std::{
     collections::{HashMap, HashSet},
     sync::{Arc, Mutex, MutexGuard, PoisonError},
 };
+use tokio_util::sync::{CancellationToken, DropGuard};
 
 /// What the peer of one authenticated `kleya/core/1` session is to this host.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -33,6 +35,45 @@ pub(crate) struct ActiveSession {
     pub(crate) next_stream_id: u64,
     pub(crate) owner_capability: Option<(CapabilityName, String)>,
     pub(crate) owner_cli_client_id: Option<u64>,
+    /// Set until the capability reports that it has authenticated the peer. The receive limits
+    /// are raised when this is taken.
+    pub(crate) unauthenticated: Option<Unauthenticated>,
+    /// Ends the relays and the unclaimed tokens of the session's streams when cancelled.
+    pub(crate) relays: CancellationToken,
+}
+
+/// What a session holds while its peer is not authenticated. Dropping it with the session ends
+/// the relays of its streams, however long the capability keeps its end of them.
+pub(crate) struct Unauthenticated {
+    place: Place<Connection>,
+    attempt: Attempt,
+    relays: DropGuard,
+}
+
+impl Unauthenticated {
+    pub(crate) fn new(
+        place: Place<Connection>,
+        attempt: Attempt,
+        relays: &CancellationToken,
+    ) -> Self {
+        assert!(!relays.is_cancelled());
+        Self {
+            place,
+            attempt,
+            relays: relays.clone().drop_guard(),
+        }
+    }
+
+    /// Leave the queue and let the relays outlive the session, so that they deliver what the
+    /// peer sent last. `false` means that the queue has already ended the connection.
+    pub(crate) fn authenticated(self) -> bool {
+        let live = self.place.leave();
+        if live {
+            self.attempt.succeed();
+            self.relays.disarm();
+        }
+        live
+    }
 }
 
 /// State that admission checks and revocation must see as one, behind one mutex.

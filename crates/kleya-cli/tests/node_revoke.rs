@@ -120,7 +120,7 @@ impl User {
 async fn revoke(user: &User, extra: &[&str], script: Vec<BusResponse>) -> Output {
     let listener = PrivateUnixListener::bind(user.path("run").join(KLEYAD_SOCKET_NAME)).unwrap();
     let server = tokio::spawn(async move {
-        let mut stream = listener.accept().await.unwrap();
+        let mut stream = listener.accept().await;
         let _hello: BusHello = read_frame(&mut stream).await.unwrap();
         let mut script = script.into_iter();
         let mut asked = 0;
@@ -323,7 +323,7 @@ async fn interrupt_ends_the_notice_but_not_the_local_step() {
             kill_process(pid, Signal::INT).unwrap();
             tokio::time::sleep(Duration::from_millis(200)).await;
         };
-        let mut stream = listener.accept().await.unwrap();
+        let mut stream = listener.accept().await;
         let _hello: BusHello = read_frame(&mut stream).await.unwrap();
         let first: BusRequest = read_frame(&mut stream).await.unwrap();
         assert!(matches!(first, BusRequest::RevokeHost { .. }));

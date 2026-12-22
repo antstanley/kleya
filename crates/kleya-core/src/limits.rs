@@ -54,6 +54,36 @@ pub const CORE_UPDATE_CONFIRM_SECONDS_MAX: u64 = 240;
 pub const CORE_UPDATE_POLL_SECONDS: u64 = 2;
 /// Controller: a revocation notice to a Node in all, with the wait for other requests.
 pub const REVOKE_NOTICE_TIMEOUT_SECONDS: u64 = 30;
+/// `kleyad`: data that a peer may have in flight on one connection before it is authenticated.
+pub const UNAUTHENTICATED_RECEIVE_WINDOW_BYTES: u32 = 65_536;
+/// `kleyad`: bidirectional streams that a peer may have open before it is authenticated.
+pub const UNAUTHENTICATED_BI_STREAMS_MAX: u32 = 1;
+/// `kleyad`: unidirectional streams that a peer may have open before it is authenticated.
+pub const UNAUTHENTICATED_UNI_STREAMS_MAX: u32 = 0;
+/// `kleyad`: streams of each kind that an authenticated peer may have open.
+pub const AUTHENTICATED_STREAMS_MAX: u32 = 100;
+/// `kleyad`: incoming QUIC handshakes in progress.
+pub const HANDSHAKING_DIALS_MAX: usize = 256;
+/// `kleyad`: incoming `capability-e2e` connections not yet reported as authenticated.
+pub const UNAUTHENTICATED_SESSIONS_MAX: usize = 64;
+/// `kleyad`: wait for the opening stream of a connection and its `route_key`, in all.
+pub const ROUTE_KEY_READ_TIMEOUT_SECONDS: u64 = 5;
+/// `kleyad`: age at which an unauthenticated `capability-e2e` connection is closed.
+pub const SESSION_AUTH_TIMEOUT_SECONDS: u64 = 20;
+/// `kleyad`: pause between two checks for unauthenticated connections past their age limit.
+pub const UNAUTHENTICATED_PRUNE_INTERVAL_SECONDS: u64 = 1;
+/// `kleyad`: dials of one source that may end unauthenticated in one period. Further dials of
+/// the source are ignored until the period is over.
+pub const FAILED_DIALS_PER_SOURCE_MAX: u32 = 1_024;
+/// `kleyad`: period of [`FAILED_DIALS_PER_SOURCE_MAX`]. The QUIC library keeps a closed
+/// connection for up to this long.
+pub const FAILED_DIALS_PERIOD_SECONDS: u64 = 60;
+/// `kleyad`: wait for a local client to take one response or notification before it is dropped.
+pub const BUS_WRITE_TIMEOUT_SECONDS: u64 = 30;
+/// Local sockets: first pause after a failed `accept`. It doubles with each further failure.
+pub const ACCEPT_RETRY_DELAY_MIN_MS: u64 = 50;
+/// Local sockets: longest pause after a failed `accept`.
+pub const ACCEPT_RETRY_DELAY_MAX_MS: u64 = 1_000;
 
 const _: () = assert!(LAUNCH_POLL_INTERVAL_SECONDS <= LAUNCH_WAIT_SECONDS_MAX);
 const _: () = assert!(SSH_PROBE_INTERVAL_SECONDS <= SSH_PROBE_TIMEOUT_SECONDS);
@@ -80,6 +110,19 @@ const _: () = assert!(
 const _: () = assert!(
     CORE_UPDATE_POLL_SECONDS > 0 && CORE_UPDATE_POLL_SECONDS < CORE_UPDATE_CONFIRM_SECONDS_MAX
 );
+const _: () = assert!(UNAUTHENTICATED_RECEIVE_WINDOW_BYTES == 65_536);
+const _: () = assert!(UNAUTHENTICATED_BI_STREAMS_MAX > UNAUTHENTICATED_UNI_STREAMS_MAX);
+const _: () = assert!(UNAUTHENTICATED_BI_STREAMS_MAX < AUTHENTICATED_STREAMS_MAX);
+const _: () = assert!(UNAUTHENTICATED_SESSIONS_MAX > 0);
+const _: () = assert!(UNAUTHENTICATED_SESSIONS_MAX <= HANDSHAKING_DIALS_MAX);
+const _: () = assert!(ROUTE_KEY_READ_TIMEOUT_SECONDS < SESSION_AUTH_TIMEOUT_SECONDS);
+const _: () = assert!(UNAUTHENTICATED_PRUNE_INTERVAL_SECONDS > 0);
+const _: () = assert!(UNAUTHENTICATED_PRUNE_INTERVAL_SECONDS < ROUTE_KEY_READ_TIMEOUT_SECONDS);
+const _: () = assert!(FAILED_DIALS_PER_SOURCE_MAX as usize > HANDSHAKING_DIALS_MAX);
+const _: () = assert!(FAILED_DIALS_PERIOD_SECONDS > SESSION_AUTH_TIMEOUT_SECONDS);
+const _: () = assert!(BUS_WRITE_TIMEOUT_SECONDS > SESSION_AUTH_TIMEOUT_SECONDS);
+const _: () = assert!(ACCEPT_RETRY_DELAY_MIN_MS > 0);
+const _: () = assert!(ACCEPT_RETRY_DELAY_MIN_MS <= ACCEPT_RETRY_DELAY_MAX_MS);
 
 #[cfg(test)]
 mod tests {

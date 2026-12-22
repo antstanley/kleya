@@ -9,7 +9,7 @@ const LOCAL_LIMIT: Duration = Duration::from_secs(5);
 type Refusal = (BusErrorCode, String);
 
 impl Daemon {
-    async fn revoke_host(
+    pub(super) async fn revoke_host(
         &self,
         binding: &HostBinding,
     ) -> std::result::Result<RevokedHost, Refusal> {

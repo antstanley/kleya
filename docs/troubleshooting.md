@@ -26,6 +26,18 @@ Run any command with `-v` (debug) or `-vv` (trace) — or set `RUST_LOG=debug` �
 
 The error also gives the exit status of a `kleyad` that stopped at once.
 
+### `kleyad` on a Node restarted with `oom-kill`
+
+`kleyad.service` may use at most half of the Node's memory. If `journalctl -u kleyad` contains `Failed with result 'oom-kill'`, `kleyad` exceeded that limit, and systemd started it again after five seconds. `systemctl show kleyad -p Result -p NRestarts` shows `Result=oom-kill` only until then, and afterwards the number of restarts. Open connections were lost, and mounted Spaces kept running. Transfers that a slow reader holds up use the most memory, up to 136 MiB for each connection. On a small instance, run fewer of them at once or choose a larger instance type.
+
+### `cannot accept a local client; trying again`
+
+A daemon logs this warning when it cannot accept a connection on one of its local sockets, and tries again within a second. Existing sessions are not affected. If it repeats, the process has most likely run out of file descriptors. Compare `ls /proc/<PID>/fd | wc -l` with `grep 'open files' /proc/<PID>/limits` on Linux, or `lsof -p <PID> | wc -l` with `launchctl limit maxfiles` on macOS. Then raise the limit (`LimitNOFILE=` in a systemd unit, `ulimit -n` in a shell) and restart the daemon.
+
+### `a local client has stopped reading; closing its connection`
+
+`kleyad` logs this warning when a capability daemon or a `kleya` command has taken none of its messages for 30 seconds. A daemon that was only suspended registers again when it continues. If the warning repeats, check whether `kleya-noded` or `kleya-spaced` is stopped or overloaded, for example with `ps -o pid,stat,pcpu,args -C kleya-noded,kleya-spaced`.
+
 ### Long `$HOME` paths and automatic `SUN_LEN` fallback
 
 Unix domain socket paths are capped at **103 bytes on macOS** and **107 bytes on Linux**. If `$HOME/.config/kleya/run/kleyad-streams.sock` (or `$XDG_RUNTIME_DIR/kleya/...`) would exceed that limit, Kleya automatically falls back to `/tmp/kleya-<uid>/` (mode `0700`, owned by your UID, non-symlink).
@@ -240,5 +252,5 @@ The Space was created by an earlier release, whose manifest this release cannot 
 - **`release … does not contain, or lists no digest for: …` (exit `74`):** The release has no archive for a binary installed in `bin_dir`, so nothing was replaced. The named binaries speak one protocol revision with `kleya`, and a partial update would leave them unable to work together. Wait for a complete release or name another with `--version`. If you no longer want the binary, delete it from `bin_dir` and run `kleya update` again.
 - **`Replaced: … Not replaced: …` (exit `74`):** Replacing the binaries stopped part way, for example because a directory is in the place of one. Remove the cause given at the start of the message and run `kleya update` again. It replaces only what is not yet at the new version. `kleya` is replaced last, so `kleya --version` shows the old release until then.
 - **`… cannot be updated: trusted …` (exit `74`):** A binary in `bin_dir`, or the directory itself, fails the [trust checks](#trusted-bin_dir-and-plugin-permission-errors), so it was not run to learn its version, and nothing was replaced. Fix its permissions or delete it.
-- **`kleya-spaced` marked `stage-only`:** Expected behavior whenever Spaces are mounted locally so active NFSv3 mounts are never interrupted. Unmount Spaces and remount to pick up the new binary.
+- **`kleya-spaced` marked `stage-only`:** Expected behavior whenever Spaces are mounted locally so active NFSv3 mounts are never interrupted. Unmount Spaces and remount to pick up the new binary. If the release notes ask for it, peers cannot fetch from a mounted Space until you do, and read from S3 instead.
 - **Active capabilities during daemon retirement:** If `kleyad` has active capabilities running after `kleya update`, it stays alive until you run `kleya daemon stop` when ready.

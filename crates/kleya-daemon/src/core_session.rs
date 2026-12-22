@@ -16,7 +16,7 @@ use kleya_ipc::{
     FRAME_MAX,
 };
 use kleya_net::{
-    dials::{Held, Places, Plan, Source, WAITING_DIALS_MAX},
+    dials::{Held, Places, Plan, Source, STALE_DIAL_TIMEOUT, WAITING_DIALS_MAX},
     enroll_helper::{ControllerSealer, EnrollOpener, ProcessControllerSealer, ProcessEnrollOpener},
     handshake::{
         controller_handshake, node_handshake, AdmissionPurpose, ControllerAdmission,
@@ -29,13 +29,15 @@ use kleya_net::{
     router::{
         forward_capability_control, BusRouter, CoreSessionHandler, RemoteCoreAnswer, RevokedHost,
     },
-    transport::{build_endpoint_addr, dial_alpn, heartbeat, CLOSE_DRAIN_TIMEOUT},
+    transport::{
+        build_endpoint_addr, dial_alpn, dial_alpn_restricted, heartbeat, CLOSE_DRAIN_TIMEOUT,
+    },
     Connection, EndpointId,
 };
 use std::{
     collections::VecDeque,
     path::{Path, PathBuf},
-    sync::{Arc, Mutex, PoisonError},
+    sync::{Arc, Mutex, MutexGuard, PoisonError},
     time::Duration,
 };
 use tokio::{sync::Notify, task::AbortHandle, time::Instant};
@@ -401,6 +403,8 @@ impl Drop for ParkedSession {
 
 pub(crate) struct ControllerRuntime {
     node_lock: tokio::sync::Mutex<()>,
+    /// The connection from this host's controller that waits for `node_lock`.
+    node_waiting: Mutex<Option<Connection>>,
     pub(crate) ctrl_lock: tokio::sync::Mutex<()>,
     held: Mutex<Held<Connection>>,
     held_notify: Notify,
@@ -411,11 +415,41 @@ impl Default for ControllerRuntime {
     fn default() -> Self {
         Self {
             node_lock: tokio::sync::Mutex::new(()),
+            node_waiting: Mutex::new(None),
             ctrl_lock: tokio::sync::Mutex::new(()),
-            held: Mutex::new(Held::default()),
+            held: Mutex::new(Held::new(WAITING_DIALS_MAX, STALE_DIAL_TIMEOUT)),
             held_notify: Notify::new(),
             parked: tokio::sync::Mutex::new(VecDeque::new()),
         }
+    }
+}
+
+impl ControllerRuntime {
+    fn held(&self) -> MutexGuard<'_, Held<Connection>> {
+        self.held.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn node_waiting(&self) -> MutexGuard<'_, Option<Connection>> {
+        let waiting = self.node_waiting.lock();
+        waiting.unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Wait until the previous session with this host's controller has ended. A newer connection
+    /// replaces the one that waits, which is closed. `None` if `conn` was closed meanwhile.
+    async fn node_turn(&self, conn: &Connection) -> Option<tokio::sync::MutexGuard<'_, ()>> {
+        if let Some(older) = self.node_waiting().replace(conn.clone()) {
+            older.close(REJECTED_CLOSE_CODE.into(), b"replaced");
+        }
+        let turn = tokio::select! {
+            turn = self.node_lock.lock() => Some(turn),
+            _ = conn.closed() => None,
+        };
+        let mut waiting = self.node_waiting();
+        let id = conn.stable_id();
+        if waiting.as_ref().is_some_and(|c| c.stable_id() == id) {
+            *waiting = None;
+        }
+        turn.filter(|_| conn.close_reason().is_none())
     }
 }
 
@@ -488,12 +522,8 @@ impl DaemonCoreHandler {
     /// Number of currently held unanswered `kleya/core/1` dials.
     #[must_use]
     pub fn held_dial_count(&self) -> usize {
-        let mut held = self
-            .runtime
-            .held
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        held.prune(Instant::now(), WAITING_DIALS_MAX);
+        let mut held = self.runtime.held();
+        held.prune(Instant::now());
         held.dials.len()
     }
 
@@ -703,7 +733,7 @@ impl DaemonCoreHandler {
         // 2. If `node_endpoint` (or explicit `target_endpoint`) is known, dial the Node directly.
         let known = binding.node_endpoint.as_ref().or(call.target_endpoint);
         if let Some(node_ep) = known.cloned() {
-            if let Some(conn) = dial_node(&node_ep, router).await? {
+            if let Some(conn) = dial_node(&node_ep, call.purpose(), router).await? {
                 if let Some(session) = self.greet(conn, binding, call, bpath, router).await? {
                     return Ok(session);
                 }
@@ -748,12 +778,8 @@ impl DaemonCoreHandler {
         loop {
             let next_conn = {
                 let now = Instant::now();
-                let mut held = self
-                    .runtime
-                    .held
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner);
-                held.prune(now, WAITING_DIALS_MAX);
+                let mut held = self.runtime.held();
+                held.prune(now);
                 places.retain(now, |()| false);
                 match places.plan(&held, want_ep.as_ref(), now) {
                     Plan::Start { dial, wanted, .. } => {
@@ -902,8 +928,11 @@ fn handshake_error_code(failure: &HandshakeFailure) -> BusErrorCode {
     }
 }
 
+/// Dial a Node. The connection of a revocation notice needs one stream, and the Node gets no
+/// role on it, so the Node's receive limits stay those of an unauthenticated peer.
 async fn dial_node(
     node_ep: &IrohEndpointId,
+    purpose: AdmissionPurpose,
     router: &BusRouter,
 ) -> CoreRpcResult<Option<Connection>> {
     let invalid = |e: Error| (BusErrorCode::Invalid, e.to_string());
@@ -911,7 +940,13 @@ async fn dial_node(
     let (relay_hint, addr_hints) = router.peer_addr_hints(&ep).unwrap_or((None, vec![]));
     let addr = build_endpoint_addr(node_ep, relay_hint.as_deref(), &addr_hints).map_err(invalid)?;
     let alpn = AlpnName::core_v1();
-    let dial = dial_alpn(router.endpoint(), addr, &alpn);
+    let endpoint = router.endpoint();
+    let dial = async {
+        match purpose {
+            AdmissionPurpose::Session => dial_alpn(endpoint, addr, &alpn).await,
+            AdmissionPurpose::RevocationNotice => dial_alpn_restricted(endpoint, addr, &alpn).await,
+        }
+    };
     let dialed = tokio::time::timeout(CORE_CONNECT_TIMEOUT, dial).await;
     Ok(dialed.ok().and_then(Result::ok))
 }
@@ -933,7 +968,9 @@ impl CoreSessionHandler for DaemonCoreHandler {
             .is_some_and(|b| b.controller == incoming_peer && b.state != HostBindingState::Revoked);
 
         if matches_node_controller {
-            let _guard = self.runtime.node_lock.lock().await;
+            let Some(_turn) = self.runtime.node_turn(&conn).await else {
+                return;
+            };
             if let Ok(Some(mut binding)) = load_host_binding(&node_binding_path) {
                 if binding.controller == incoming_peer && binding.state != HostBindingState::Revoked
                 {
@@ -955,15 +992,12 @@ impl CoreSessionHandler for DaemonCoreHandler {
         }
 
         // Otherwise, admit into the controller's bounded per-source fair `Held` queue (`WAITING_DIALS_MAX = 256`).
-        {
-            let mut held = self
-                .runtime
-                .held
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner);
-            held.hold(Instant::now(), source, conn);
-        }
+        self.runtime.held().hold(Instant::now(), source, conn);
         self.runtime.held_notify.notify_waiters();
+    }
+
+    fn prune_incoming_core(&self, now: Instant) {
+        self.runtime.held().prune(now);
     }
 
     async fn handle_revoke_host(
@@ -1082,7 +1116,7 @@ mod tests {
 
         // Mock capability socket echoing opaque non-JSON binary bytes with a prefix
         let cap_server = tokio::spawn(async move {
-            let mut s = cap_listener.accept().await?;
+            let mut s = cap_listener.accept().await;
             let len = s.read_u32().await? as usize;
             let mut req = vec![0u8; len];
             s.read_exact(&mut req).await?;

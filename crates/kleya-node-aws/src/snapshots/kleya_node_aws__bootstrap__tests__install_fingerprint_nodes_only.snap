@@ -103,6 +103,7 @@ User=ec2-user
 WorkingDirectory=/home/ec2-user
 RuntimeDirectory=kleya
 RuntimeDirectoryMode=0700
+RuntimeDirectoryPreserve=restart
 ExecStartPre=+/usr/local/libexec/kleya-check-ssh
 ExecStartPre=/usr/local/libexec/kleyad-restore
 ExecStart=/opt/kleya/bin/kleyad serve --system-node
@@ -110,6 +111,7 @@ ExecStopPost=/usr/local/libexec/kleyad-unconfirmed
 Restart=on-failure
 RestartSec=5s
 TimeoutStopSec=10s
+MemoryMax=50%
 
 [Install]
 WantedBy=multi-user.target

@@ -64,7 +64,7 @@ Multi-capability distributed tooling degrades rapidly when each capability embed
 | Area | Implementation | Notes |
 |---|---|---|
 | Platforms | `{x86_64,aarch64}-unknown-linux-gnu`, `aarch64-apple-darwin` | Identical cloud-SDK-free binary on operator laptops and remote Nodes |
-| Transport | `iroh` 1.7 (`presets::N0`), 64 MiB stream / 136 MiB conn / 128 MiB send windows | Single UDP binding shared across all registered ALPNs |
+| Transport | `iroh` 1.7 (`presets::N0`), 64 MiB stream / 136 MiB conn / 128 MiB send windows once authenticated; 64 KiB and one stream before | Single UDP binding shared across all registered ALPNs |
 | Identity & KEX | `Ed25519` + `ML-DSA-65` + `ML-KEM-768` + `BLAKE3-XOF` (`aws-lc-rs`, `blake3`) | Zero `ring`, zero internal `SHA-256`, zero cloud SDKs |
 | Local bus | `AF_UNIX` `SOCK_STREAM` (`0600`, `ipc_version = 1`), `unsafe_code = "forbid"` | `kleyad.sock` (control) + `kleyad-streams.sock` (1:1 stream bridge) |
 | Workload enroll | Optional one-shot stdio JSON-RPC (`enroll-provider/v1`) | Invokes `/opt/kleya/bin/kleya-enroll-<provider>` once on first boot if `--enrollment secret` |

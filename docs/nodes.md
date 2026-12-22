@@ -21,7 +21,7 @@ Every EC2 instance launched by `kleya-node-aws` enforces:
 - **IMDSv2 required:** Sets `HttpTokens = required` and `HttpEndpoint = enabled`.
 - **SSH disabled:** First-boot user-data masks `ssh.service`, `ssh.socket`, `sshd.service`, and `sshd.socket`, verifies zero listeners on TCP port 22 via `/usr/local/libexec/kleya-check-ssh`, and never creates or attaches EC2 key pairs.
 - **Idempotent launches & tagging:** Uses the 64-hex `launch_nonce` as the EC2 `ClientToken` and tags every instance with `Name=<name>`, `kleya:managed=true`, and `kleya:transport=iroh`. `kleya terminate` refuses to terminate unmanaged instances (exit `9`).
-- **Independent systemd units:** Installs binaries to `/opt/kleya/bin/` (symlinked at `/usr/local/bin/kleya`) and enables `kleyad.service`, `kleya-noded.service`, and (when `"spaces"` is enabled) `kleya-spaced@.service` + `nfs-utils`.
+- **Independent systemd units:** Installs binaries to `/opt/kleya/bin/` (symlinked at `/usr/local/bin/kleya`) and enables `kleyad.service`, `kleya-noded.service`, and (when `"spaces"` is enabled) `kleya-spaced@.service` + `nfs-utils`. `kleyad.service` is limited to half of the instance's memory and restarts if it exceeds it.
 
 ### Pinning Linux release artifacts
 

@@ -119,10 +119,7 @@ async fn serve_control_socket(listener: PrivateUnixListener, cancel: Cancellatio
     loop {
         let stream = tokio::select! {
             () = cancel.cancelled() => return,
-            res = listener.accept() => match res {
-                Ok(s) => s,
-                Err(_) => return,
-            },
+            stream = listener.accept() => stream,
         };
         tokio::spawn(async move {
             let _ = tokio::time::timeout(LOCAL_CONTROL_TIMEOUT, handle_local_control(stream)).await;

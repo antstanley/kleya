@@ -2,6 +2,10 @@
 
 #![allow(clippy::assertions_on_constants)]
 
+use kleya_core::limits::{
+    ROUTE_KEY_READ_TIMEOUT_SECONDS, SESSION_AUTH_TIMEOUT_SECONDS,
+    UNAUTHENTICATED_RECEIVE_WINDOW_BYTES,
+};
 use space_core::limits::{CHUNK_MAX_BYTES, CONTROL_FRAME_BYTES_MAX};
 use std::time::Duration;
 
@@ -26,7 +30,8 @@ pub const WIRE_FRAME_BYTES_MAX: usize = CHUNK_MAX_BYTES + 64 * 1024;
 /// Plaintext bytes per `.snap` data frame on `FETCH_SNAPSHOT` streams.
 pub const SNAPSHOT_STREAM_FRAME_BYTES: usize = 64 * 1024;
 
-/// Deadline for the full inner post-quantum handshake.
+/// Deadline for the full inner post-quantum handshake, on the listener with its report to
+/// `kleyad`.
 pub const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Deadline for one `FETCH_CHUNKS` / `FETCH_SNAPSHOT` exchange.
@@ -83,6 +88,11 @@ pub const BYTES_PER_GIB: u64 = 1024 * 1024 * 1024;
 const _: () = assert!(BUS_RECONNECT_MIN.as_millis() == 200);
 const _: () = assert!(BUS_RECONNECT_MAX.as_millis() == 2_000);
 const _: () = assert!(HANDSHAKE_FRAME_BYTES_MAX < WIRE_FRAME_BYTES_MAX);
+// `kleyad` must not close a connection whose peer is still within its own deadlines.
+const _: () = assert!(
+    ROUTE_KEY_READ_TIMEOUT_SECONDS + HANDSHAKE_TIMEOUT.as_secs() < SESSION_AUTH_TIMEOUT_SECONDS
+);
+const _: () = assert!(HANDSHAKE_FRAME_BYTES_MAX < UNAUTHENTICATED_RECEIVE_WINDOW_BYTES as usize);
 const _: () = assert!(CONTROL_FRAME_BYTES_MAX < WIRE_FRAME_BYTES_MAX);
 const _: () = assert!(SNAPSHOT_STREAM_FRAME_BYTES < WIRE_FRAME_BYTES_MAX);
 const _: () = assert!(2 * SIGNING_STORE_TIMEOUT.as_secs() < IPC_TIMEOUT.as_secs());
