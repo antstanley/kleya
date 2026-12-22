@@ -44,7 +44,22 @@ Download the release archives for your target from [GitHub Releases](https://git
 - `aarch64-unknown-linux-gnu`
 - `aarch64-apple-darwin`
 
+Each binary has its own archive, `<package>-<target>.tar.xz`, and its own installer, `<package>-installer.sh`:
+
+| Binary | Package |
+|---|---|
+| `kleya` | `kleya-cli` |
+| `kleyad` | `kleya-daemon` |
+| `kleya-noded` | `node-daemon` |
+| `kleya-spaced` | `space-daemon` |
+| `kleya-node-aws` | `kleya-node-aws` |
+| `kleya-enroll-aws` | `kleya-enroll-aws` |
+
+Releases up to `v0.1.0-rc.7` contain `kleya` alone. With those, build the other binaries from source.
+
 Every release publishes a `blake3.sum` digest manifest alongside `.sha256` files. `kleya update`, `kleya cap enable`, and `kleya node provider enable` verify every downloaded archive against `blake3.sum` over TLS 1.3 (`X25519MLKEM768` preferred).
+
+[`kleya update`](docs/getting-started.md#6-update-kleya) replaces `kleya` and every other one of these binaries in `bin_dir`. It does not cover `kleya-auth-*` or other third-party plugins, and it refuses a release that lacks a binary you have installed.
 
 ### From source
 

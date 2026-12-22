@@ -1,6 +1,6 @@
 # Architecture Principles
 
-**Status:** Draft · **Date:** 2026-12-21 · **Owner:** Ant Stanley · **Scope:** Repo-wide
+**Status:** Draft · **Date:** 2026-12-22 · **Owner:** Ant Stanley · **Scope:** Repo-wide
 
 `kleya` is a multi-crate hexagonal Rust workspace shipping modular core, CLI, capability, and provider binaries (`kleya`, `kleyad`, `kleya-noded`, `kleya-spaced`, `kleya-node-aws`, and `kleya-enroll-aws`). Shared primitives live in `kleya-core`; the versioned local Unix-socket bus contract lives in `kleya-ipc`; transport and post-quantum peer authentication live in `kleya-net` (`kleyad`); lightweight operator AWS SSO/STS auth lives in `kleya-auth-aws` (`kleya`); Nodes domain and `node-provider/v1` types live in `node-core`; Spaces domain types live in `space-core`; and cloud compute provisioning and workload secret decryption live in out-of-process stdio JSON-RPC plugins (`kleya-node-aws`, `kleya-enroll-aws`) with one-way inward dependencies.
 
@@ -76,6 +76,7 @@ kleya/
 │   ├── cli-reference.md             # complete CLI & companion binary reference
 │   ├── troubleshooting.md           # sockets, permissions, KMS, NFSv3, exit 75
 │   └── e2e-aws.md                   # manual live AWS & Floci checks
+├── .github/release-build-setup.yml  # steps dist runs before each release build: Cargo.lock check
 ├── .github/workflows/
 │   ├── ci.yml                       # Rust: fmt, clippy, nextest with llvm-cov, deny, floci
 │   ├── skill-package.yml            # packages the agent skill, tests its installer
@@ -93,7 +94,7 @@ kleya/
 └── CONTRIBUTING.md
 ```
 
-The workspace builds six executables (`kleya`, `kleyad`, `kleya-noded`, `kleya-spaced`, `kleya-node-aws`, `kleya-enroll-aws`). `cargo-dist` packages each across `{x86_64,aarch64}-unknown-linux-gnu` and `aarch64-apple-darwin` under one `blake3.sum` digest manifest. Remote Linux Nodes install `kleyad` plus only the enabled capability binaries (`kleya-noded`, optional `kleya-spaced`) and optional `kleya-enroll-aws` (on AWS EC2 `--enrollment secret` Nodes only); operator workstations install `kleya`, `kleyad`, any locally enabled capabilities (`kleya-spaced`), and any desired compute provider plugins (`kleya-node-aws`) without installing `kleya-noded` or `kleya-enroll-aws`.
+The workspace builds six executables (`kleya`, `kleyad`, `kleya-noded`, `kleya-spaced`, `kleya-node-aws`, `kleya-enroll-aws`). `cargo-dist` packages each across `{x86_64,aarch64}-unknown-linux-gnu` and `aarch64-apple-darwin` under one `blake3.sum` digest manifest, in archives named after the Cargo package. A release that lacks an archive of any of the six is not published. Remote Linux Nodes install `kleyad` plus only the enabled capability binaries (`kleya-noded`, optional `kleya-spaced`) and optional `kleya-enroll-aws` (on AWS EC2 `--enrollment secret` Nodes only); operator workstations install `kleya`, `kleyad`, any locally enabled capabilities (`kleya-spaced`), and any desired compute provider plugins (`kleya-node-aws`) without installing `kleya-noded` or `kleya-enroll-aws`.
 
 ---
 

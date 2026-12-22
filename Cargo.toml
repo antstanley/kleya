@@ -62,23 +62,32 @@ insta = "1"
 # Config for `cargo dist`.
 #
 # NOTE: `dist generate` regenerates `.github/workflows/release.yml` from this
-# config. After every `dist generate`, run `gh actions-lock` so
-# `.github/workflows/actions.lock` stays in sync with our supply-chain policy.
+# config, and drops what it did not generate. CONTRIBUTING.md, "After `dist
+# generate`", lists what to restore before `gh actions-lock` is run.
 [workspace.metadata.dist]
-# Bump in lockstep with the installed `dist` binary.
+# Bump in lockstep with the installed `dist` binary, and with the version in
+# the "List what dist would publish" step of ci.yml.
 cargo-dist-version = "0.34.0"
 ci = "github"
+# Steps for the job that compiles a release, before it installs dist: the
+# check that Cargo.lock is current. dist has no option to build with
+# `--locked`. The path is relative to `.github/workflows/`.
+github-build-setup = "../release-build-setup.yml"
 # The workflow also has two steps dist does not generate; carry both over
 # after every `dist generate`. "Publish BLAKE3 digests" adds `blake3.sum` to
-# a release, and `kleya update` refuses a release without it. "Check glibc
-# requirement" is described at `min-glibc-version` below.
+# a release and fails if an archive is missing from it; `kleya update` refuses
+# a release without it. "Check glibc requirement" is described at
+# `min-glibc-version` below.
 # `gh actions-lock` narrows action refs (e.g. `@v7` -> `@v7.0.1`) in
 # `release.yml`; `allow-dirty = ["ci"]` tells `dist host` not to abort when
-# the on-disk workflow differs from what `dist generate` would produce.
+# the on-disk workflow differs from what `dist generate` would produce. It
+# also makes `dist generate --mode=ci` refuse to run: remove the line for that
+# run and restore it.
 allow-dirty = ["ci"]
 # release.yml runs on tag pushes only, not on pull requests: `dist plan` on
-# every push to a pull request was a second workflow run each time. A broken
-# dist config now shows at the tag push, so run `dist plan` before tagging.
+# every push to a pull request was a second workflow run each time. The `test`
+# job of ci.yml runs `dist manifest`, which fails on a broken dist config, and
+# compares the archives with the ones `kleya` looks for.
 pr-run-mode = "skip"
 # Unix-only — kleya uses std::os::unix::process::CommandExt::exec.
 # x86_64 macOS is deliberately not built.

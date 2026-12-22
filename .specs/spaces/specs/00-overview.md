@@ -1,6 +1,6 @@
 # Spaces (`kleya-spaced`) — Design Overview
 
-**Status:** Draft · **Date:** 2026-12-21 · **Owner:** Ant Stanley · **Scope:** spaces
+**Status:** Draft · **Date:** 2026-12-22 · **Owner:** Ant Stanley · **Scope:** spaces
 
 **Read first:** [`../../architecture-principles.md`](../../architecture-principles.md), [`../../core/specs/03-capability-bus-ipc.md`](../../core/specs/03-capability-bus-ipc.md), and [`../../cli/specs/01-command-tree.md`](../../cli/specs/01-command-tree.md).
 
@@ -89,7 +89,7 @@ Agents also need controlled access to scoped credentials (`GH_TOKEN`, model API 
 | Post-quantum auth & KEX | Hybrid `mldsa65-ed25519` signatures + `ML-KEM-768` + `k_wire_psk` inner tunnel | `SpaceId = BLAKE3(root_pubkeys)`; `kleyad` never sees Space keys or plaintext |
 | Peer transport | Routed through local `kleyad` (`ALPN = b"kleya/space/1"`) | Dedicated QUIC connection per peer, 1:1 `UnixStream` claim-token bridge |
 | VCS support | Jujutsu (`jj workspace`) and Git (`git worktree`) | Headless `repo/` store + leased `ws/<name>/` checkouts + hybrid `mldsa65-ed25519` unattended commit signing |
-| Release | `cargo-dist` in `antstanley/kleya` (`kleya-spaced-<target>.tar.xz`) | Published alongside `kleya`, `kleyad`, `kleya-noded`, and first-party provider plugins under one `blake3.sum` |
+| Release | `cargo-dist` in `antstanley/kleya` (`space-daemon-<target>.tar.xz`) | Published alongside `kleya`, `kleyad`, `kleya-noded`, and first-party provider plugins under one `blake3.sum` |
 
 ---
 

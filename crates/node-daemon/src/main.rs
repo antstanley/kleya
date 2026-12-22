@@ -16,6 +16,7 @@ use tracing_subscriber::EnvFilter;
 #[derive(Debug, Parser)]
 #[command(
     name = "kleya-noded",
+    version,
     about = "Kleya remote compute execution capability daemon"
 )]
 struct Cli {

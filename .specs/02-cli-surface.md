@@ -1,6 +1,6 @@
 # 02 — CLI Surface
 
-**Status:** Draft · **Date:** 2026-12-21 · **Owner:** Ant Stanley · **Scope:** Repo-wide
+**Status:** Draft · **Date:** 2026-12-22 · **Owner:** Ant Stanley · **Scope:** Repo-wide
 
 The CLI is a `clap` derive tree rooted at [`clap_args::Cli`](../crates/kleya-cli/src/clap_args.rs). `main.rs` parses argv, constructs the Tokio runtime, installs the SIGINT handler, and hands a parsed `Cli` to `dispatch::run`. See [`cli/specs/01-command-tree.md`](cli/specs/01-command-tree.md) for the complete per-package command matrix.
 
@@ -38,7 +38,7 @@ Clap handles `-h` / `--help` and top-level `-V` / `--version` before setup. Flag
 |---|---|---|
 | `KLEYA_NO_COMPRESSION` | `kleya node exec`, `harness`, `copy` | When set to `1`, disable zstd level 1 stream compression on pipe-mode process streams and file copy transfers |
 | `KLEYA_ALLOW_REVISION_MISMATCH` | `kleya connect`, `kleya node` | When set to `1`, permit operations against a paired `kleya-noded` announcing a different build revision |
-| `KLEYA_UPDATE_API_URL` | `kleya update`, `kleya cap`, `kleya node update` | Override the HTTPS GitHub Releases API base URL for release and `blake3.sum` verification |
+| `KLEYA_UPDATE_API_URL` | `kleya update`, `kleya cap`, `kleya node provider` | Override the HTTPS GitHub Releases API base URL for release and `blake3.sum` verification |
 
 Provider-specific environment variables (such as AWS KMS enrollment ARNs or initial AL2023 bootstrap URLs) are documented and read exclusively by `kleya-node-aws` (see [`nodes/specs/05-compute-provider-plugins.md`](nodes/specs/05-compute-provider-plugins.md)). `kleya` links zero `iroh` and always routes mesh operations through `kleyad.sock` (auto-starting `kleyad` on demand and falling back to `/tmp/kleya-<uid>/` when `$HOME` paths exceed `SUN_LEN`).
 
@@ -63,7 +63,7 @@ kleya config <show | path>
 kleya completions <shell>
 ```
 
-`kleya node` replaces `kleya remote` as the Nodes capability subcommand namespace, and `kleya node provider` manages out-of-process `kleya-node-<provider>` compute provider plugins locally. `kleya space` manages Spaces locally or across paired Nodes via `kleyad` and `kleya-spaced`. `kleya cap` lists, installs, enables, disables, or updates Tier 1 capability binaries locally or on a paired Node. `kleya update` replaces `kleya`, stages or replaces `kleyad` (when idle), and updates installed local capability and plugin binaries (`kleya-spaced`, `kleya-noded`, `kleya-node-*`, `kleya-auth-*`) verified against the release's `blake3.sum` without killing active `kleya-spaced` mounts. Legacy `--ssh` launch/connect flags and `kleya template` are removed.
+`kleya node` replaces `kleya remote` as the Nodes capability subcommand namespace, and `kleya node provider` manages out-of-process `kleya-node-<provider>` compute provider plugins locally. `kleya space` manages Spaces locally or across paired Nodes via `kleyad` and `kleya-spaced`. `kleya cap` lists, installs, enables, disables, or updates Tier 1 capability binaries locally or on a paired Node. `kleya update` replaces `kleya` and every other installed [release binary](cli/specs/02-capability-lifecycle.md#release-binaries), verified against the release's `blake3.sum`, without killing active `kleya-spaced` mounts. Third-party plugins are left unchanged. Legacy `--ssh` launch/connect flags and `kleya template` are removed.
 
 ### `kleya daemon` and `kleya cap`
 
@@ -84,7 +84,7 @@ kleya completions <shell>
 
 ### `kleya update` (alias `upgrade`)
 
-`kleya update [--check] [--yes|-y] [--version <V>] [--pre] [--json]` builds a multi-binary `UpdatePlan` for `kleya`, `kleyad`, and every locally installed first-party capability/plugin binary, verifying all archives against `blake3.sum` over TLS 1.3 with `X25519MLKEM768` preferred first. Active `kleya-spaced` mounts stay running on their mapped inodes (`stage-only`). See [`cli/specs/02-capability-lifecycle.md`](cli/specs/02-capability-lifecycle.md).
+`kleya update [--check] [--yes|-y] [--version <V>] [--pre] [--json]` builds an `UpdatePlan` for `kleya` and every other installed [release binary](cli/specs/02-capability-lifecycle.md#release-binaries), and verifies all archives against `blake3.sum` over TLS 1.3 with `X25519MLKEM768` preferred first. It replaces nothing until every new binary is verified and has reported the target version. A release that lacks an installed binary is refused with `Io` (74). Active `kleya-spaced` mounts stay running on their mapped inodes (`stage-only`). See [`cli/specs/02-capability-lifecycle.md`](cli/specs/02-capability-lifecycle.md).
 
 ### `kleya config` and `kleya completions`
 

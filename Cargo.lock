@@ -1870,10 +1870,8 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ff2abc00be7fca6ebc474524697ae276ad847ad0a6b3faa4bcb027e9a4614ad0"
 dependencies = [
  "cfg-if",
- "js-sys",
  "libc",
  "wasi",
- "wasm-bindgen",
 ]
 
 [[package]]
@@ -2295,7 +2293,6 @@ checksum = "b67d3d2e287e4b86c10b3f3b641033d1f89b74bdb39d05f34952e2b9a6fe21cd"
 dependencies = [
  "console",
  "once_cell",
- "serde",
  "similar",
  "tempfile",
 ]
@@ -2611,39 +2608,15 @@ dependencies = [
 ]
 
 [[package]]
-name = "kem"
-version = "0.3.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "01737161ba802849cfd486b5bd209d38ba4943494c249a8126005170c7621edd"
-dependencies = [
- "crypto-common 0.2.2",
- "rand_core",
-]
-
-[[package]]
-name = "kleya-aws"
+name = "kleya-auth-aws"
 version = "0.1.0-rc.7"
 dependencies = [
- "async-trait",
  "aws-config",
  "aws-credential-types",
  "aws-runtime",
- "aws-sdk-ec2",
- "aws-sdk-iam",
- "aws-sdk-kms",
- "aws-sdk-ssm",
  "aws-sdk-sts",
- "aws-smithy-runtime-api",
- "aws-smithy-types",
  "aws-types",
  "kleya-core",
- "serde_json",
- "serial_test",
- "thiserror 2.0.21",
- "tokio",
- "tokio-util",
- "tracing",
- "zeroize",
 ]
 
 [[package]]
@@ -2655,24 +2628,21 @@ name = "kleya-cli"
 version = "0.1.0-rc.7"
 dependencies = [
  "async-compression",
- "async-trait",
- "aws-config",
  "aws-lc-rs",
- "aws-sdk-ec2",
- "aws-sdk-ssm",
  "base64 0.23.1",
  "blake3",
  "clap",
  "clap_complete",
  "hex",
- "iroh",
  "jsonc-parser",
- "kleya-aws",
- "kleya-bootstrap-assets",
+ "kleya-auth-aws",
  "kleya-core",
- "md-5",
+ "kleya-daemon",
+ "kleya-ipc",
+ "kleya-net",
  "nix 0.31.4",
- "portable-pty",
+ "node-core",
+ "node-daemon",
  "reqwest",
  "rustix",
  "rustls",
@@ -2682,7 +2652,7 @@ dependencies = [
  "serde-saphyr",
  "serde_json",
  "shellexpand",
- "ssh-key",
+ "space-core",
  "tempfile",
  "time",
  "tokio",
@@ -2701,7 +2671,6 @@ dependencies = [
  "base64 0.23.1",
  "crc32fast",
  "flate2",
- "insta",
  "kleya-bootstrap-assets",
  "minijinja",
  "once_cell",
@@ -2711,7 +2680,6 @@ dependencies = [
  "thiserror 2.0.21",
  "tokio",
  "tokio-util",
- "tracing",
  "zeroize",
 ]
 
@@ -2794,6 +2762,34 @@ dependencies = [
 ]
 
 [[package]]
+name = "kleya-node-aws"
+version = "0.1.0-rc.7"
+dependencies = [
+ "async-trait",
+ "aws-config",
+ "aws-sdk-ec2",
+ "aws-sdk-iam",
+ "aws-sdk-kms",
+ "aws-sdk-ssm",
+ "aws-sdk-sts",
+ "aws-types",
+ "base64 0.23.1",
+ "insta",
+ "kleya-bootstrap-assets",
+ "kleya-core",
+ "kleya-ipc",
+ "node-core",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+ "tokio",
+ "tokio-util",
+ "tracing",
+ "tracing-subscriber",
+ "zeroize",
+]
+
+[[package]]
 name = "lazy_static"
 version = "1.5.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2825,15 +2821,6 @@ name = "litemap"
 version = "0.8.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "47d9d19d1d6efa0109d2f65ff4c85cddd50bd572e5a00127ab10987290bcefae"
-
-[[package]]
-name = "lock_api"
-version = "0.4.14"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "224399e74b87b5f3557511d98dff8b14089b3dadafcab6bb93eab67d3aace965"
-dependencies = [
- "scopeguard",
-]
 
 [[package]]
 name = "log"
@@ -2949,21 +2936,6 @@ dependencies = [
  "pkcs8",
  "shake",
  "signature",
- "zeroize",
-]
-
-[[package]]
-name = "ml-kem"
-version = "0.3.7"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "db23cb70644d33429056b818d723b97a1c4f830086d8240a6650c6e87331f7f1"
-dependencies = [
- "hybrid-array",
- "kem",
- "module-lattice",
- "rand_core",
- "sha3",
- "shake",
  "zeroize",
 ]
 
@@ -3203,6 +3175,41 @@ dependencies = [
 ]
 
 [[package]]
+name = "node-core"
+version = "0.1.0-rc.7"
+dependencies = [
+ "base64 0.23.1",
+ "blake3",
+ "kleya-core",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "node-daemon"
+version = "0.1.0-rc.7"
+dependencies = [
+ "async-compression",
+ "blake3",
+ "clap",
+ "iroh",
+ "kleya-core",
+ "kleya-ipc",
+ "kleya-net",
+ "nix 0.31.4",
+ "node-core",
+ "portable-pty",
+ "rustix",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
+ "tokio-util",
+ "tracing",
+ "tracing-subscriber",
+]
+
+[[package]]
 name = "nohash-hasher"
 version = "0.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3244,10 +3251,8 @@ dependencies = [
  "getrandom 0.4.4",
  "identity-hash",
  "lru-slab",
- "ml-kem",
  "rand",
  "rand_pcg",
- "ring",
  "rustc-hash",
  "rustls",
  "rustls-pki-types",
@@ -3256,7 +3261,6 @@ dependencies = [
  "tinyvec",
  "tracing",
  "web-time",
- "zeroize",
 ]
 
 [[package]]
@@ -3429,29 +3433,6 @@ name = "parking"
 version = "2.2.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f38d5652c16fde515bb1ecef450ab0f6a219d619a7274976324d5e377f7dceba"
-
-[[package]]
-name = "parking_lot"
-version = "0.12.5"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "93857453250e3077bd71ff98b6a65ea6621a19bb0f559a85248955ac12c45a1a"
-dependencies = [
- "lock_api",
- "parking_lot_core",
-]
-
-[[package]]
-name = "parking_lot_core"
-version = "0.9.12"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2621685985a2ebf1c516881c026032ac7deafcda1a2c9b7850dc81e3dfcb64c1"
-dependencies = [
- "cfg-if",
- "libc",
- "redox_syscall",
- "smallvec",
- "windows-link 0.2.1",
-]
 
 [[package]]
 name = "pbkdf2"
@@ -3765,15 +3746,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "redox_syscall"
-version = "0.5.18"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ed2bf2547551a7053d6fdfafda3f938979645c44812fbfcda098faae3f1a362d"
-dependencies = [
- "bitflags 2.13.2",
-]
-
-[[package]]
 name = "redox_users"
 version = "0.5.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3917,7 +3889,6 @@ dependencies = [
  "aws-lc-rs",
  "log",
  "once_cell",
- "ring",
  "rustls-pki-types",
  "rustls-webpki",
  "subtle",
@@ -4180,31 +4151,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "serial_test"
-version = "4.0.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a6df5ed973ad8d834e09f824f9e9f449af6b9a3745f78dec7cc752770bd3bf11"
-dependencies = [
- "futures-executor",
- "futures-util",
- "log",
- "once_cell",
- "parking_lot",
- "serial_test_derive",
-]
-
-[[package]]
-name = "serial_test_derive"
-version = "4.0.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a22144e767da4ddd8416dbf383700542ffd8a5dc493dfecedfe1fe3ad03c98ae"
-dependencies = [
- "proc-macro2",
- "quote",
- "syn 3.0.10",
-]
-
-[[package]]
 name = "sha1"
 version = "0.10.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4252,17 +4198,6 @@ dependencies = [
  "cfg-if",
  "cpufeatures 0.3.2",
  "digest 0.11.3",
-]
-
-[[package]]
-name = "sha3"
-version = "0.12.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "bc9bad02c26382724b2d2692c6f179285e4b54eeecd7968f52a50059c3c11759"
-dependencies = [
- "digest 0.11.3",
- "keccak",
- "sponge-cursor",
 ]
 
 [[package]]
@@ -4887,7 +4822,6 @@ dependencies = [
  "http",
  "httparse",
  "rand",
- "ring",
  "rustls-pki-types",
  "sha1_smol",
  "simdutf8",

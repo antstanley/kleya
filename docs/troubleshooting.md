@@ -53,6 +53,7 @@ Kleya refuses to execute `kleyad`, `kleya-noded`, `kleya-spaced`, `kleya-node-*`
 | `trusted bin_dir must be a non-symlink directory` | `bin_dir` itself is a symlink | Set `capabilities.bin_dir` in `config.toml` to the real canonical directory path |
 | `trusted executable must be a non-symlink regular file` | The binary inside `bin_dir` is a symlink (common with Homebrew/Nix symlinks) | Copy or install the real binary into a dedicated `bin_dir` (e.g. `~/.local/bin`) and configure `capabilities.bin_dir` |
 | `trusted executable must be owned by user or root and not group/world-writable` | Binary mode has `g+w` or `o+w` | `chmod 0755 <bin_dir>/<binary>` |
+| `kleyad binary not found in …` | Core daemon missing from `bin_dir` | Install it from the `kleya-daemon` archive or installer of your `kleya`'s release (see [Install](getting-started.md#2-install-kleya-and-kleyad)) |
 | `compute provider plugin 'kleya-node-aws' is not installed` | Plugin missing from `bin_dir` | Run `kleya node provider enable aws` |
 | `kleya-spaced is not installed` | Spaces daemon missing from `bin_dir` | Run `kleya cap enable spaces` |
 
@@ -144,5 +145,8 @@ When fenced, `kleya-spaced` switches the workspace read-only (`ROFS`) and moves 
 
 - **Exit `2` in non-interactive shells:** `kleya update` refuses to prompt when stdin is not a terminal; pass `kleya update --yes` (or `--check` to inspect only).
 - **Package-managed binary:** `kleya update` refuses to overwrite executables managed by Homebrew, Nix, snap, or read-only system directories like `/usr/bin`. Update via your package manager instead.
+- **`release … does not contain, or lists no digest for: …` (exit `74`):** The release has no archive for a binary installed in `bin_dir`, so nothing was replaced. The named binaries speak one protocol revision with `kleya`, and a partial update would leave them unable to work together. Wait for a complete release or name another with `--version`. If you no longer want the binary, delete it from `bin_dir` and run `kleya update` again.
+- **`Replaced: … Not replaced: …` (exit `74`):** Replacing the binaries stopped part way, for example because a directory is in the place of one. Remove the cause given at the start of the message and run `kleya update` again. It replaces only what is not yet at the new version. `kleya` is replaced last, so `kleya --version` shows the old release until then.
+- **`… cannot be updated: trusted …` (exit `74`):** A binary in `bin_dir`, or the directory itself, fails the [trust checks](#trusted-bin_dir-and-plugin-permission-errors), so it was not run to learn its version, and nothing was replaced. Fix its permissions or delete it.
 - **`kleya-spaced` marked `stage-only`:** Expected behavior whenever Spaces are mounted locally so active NFSv3 mounts are never interrupted. Unmount Spaces and remount to pick up the new binary.
 - **Active capabilities during daemon retirement:** If `kleyad` has active capabilities running after `kleya update`, it stays alive until you run `kleya daemon stop` when ready.

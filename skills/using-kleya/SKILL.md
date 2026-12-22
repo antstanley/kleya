@@ -188,21 +188,23 @@ kleya cap update --node <handle>            # update enabled capabilities on a p
 
 Always ask the user before running `kleya update --yes`.
 
+Read `data.entries[].action` from `kleya update --check --json`: `replace` and `stage-only` binaries would change, `unchanged` ones are current. If none would change, there is nothing to update. If `kleya update` exits `74`, report the binaries it names on stderr and do not say that the update succeeded: either nothing was replaced, or the message lists what was and what was not. Third-party plugins, `kleya-auth-*` among them, are never updated.
+
 ## Exit codes & reactions
 
 | Code | Meaning | Action |
 |---|---|---|
 | `0` | Success | — |
 | `1` | Bootstrap user-data exceeds 16 KiB gzipped cap (or unverified commit in `verify-commit`) | Trim bootstrap inputs or inspect commit signature |
-| `2` | Invalid config/flags, missing capability/provider, destination exists without `--force`, or non-TTY `update` without `--yes` | Read stderr; run suggested `kleya cap enable` / `kleya node provider enable` or fix config |
+| `2` | Invalid config/flags, missing capability/provider, a plugin or capability Kleya does not publish, `cap update --node` without a suitable local binary, destination exists without `--force`, or non-TTY `update` without `--yes` | Read stderr; run suggested `kleya cap enable` / `kleya node provider enable` or fix config |
 | `3` | Node, binding, default VPC, or subnet not found | Check `--region` / `kleya list` / `aws ec2 create-default-vpc` or set `subnet_id` |
 | `4` | Ambiguous handle | Disambiguate with the immutable provider ID (e.g. `i-...`) |
 | `6` | Launch wait timed out (600s) | Often spot capacity; retry, change `--instance-type`, or pass `--market on-demand` |
 | `8` | Bootstrap readiness failed / timed out (15m) | Verify pinned artifact URLs/SHA-256 and outbound access on the Node |
 | `9` | Unmanaged Node | Kleya refuses to operate on resources lacking `kleya:managed=true` |
-| `10` | Confirmation or consent declined | User aborted; do not retry without asking |
+| `10` | Confirmation or consent declined, or `update` interrupted before it replaced anything | User aborted; do not retry without asking |
 | `70` | Compute provider plugin or auth adapter error | Inspect stderr for upstream AWS/provider error |
-| `74` | I/O, IPC, unreachable `kleyad.sock`, or revision mismatch | Check `kleya daemon status` or run `kleya node update <handle>` on revision mismatch |
+| `74` | I/O, IPC, unreachable `kleyad.sock`, revision mismatch, or failed/partial `kleya update` | Check `kleya daemon status`, run `kleya node update <handle>` on revision mismatch, or report the binaries `kleya update` names |
 | `75` | Space workspace `LeaseFenced` | Another host took over or `strict` offline grace (120s) expired; inspect `ws/.quarantine/` before reattaching |
 | `130` | Cancelled (SIGINT / Ctrl-C) | Stop and ask the user before retrying |
 

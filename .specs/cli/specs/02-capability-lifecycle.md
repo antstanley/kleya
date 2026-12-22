@@ -1,6 +1,6 @@
 # 02 — Capability, Plugin Management and Multi-Binary Updates
 
-**Status:** Draft · **Date:** 2026-12-21 · **Owner:** Ant Stanley · **Scope:** cli
+**Status:** Draft · **Date:** 2026-12-22 · **Owner:** Ant Stanley · **Scope:** cli
 
 `kleya cap` and `kleya node provider` give users explicit control over which Tier 1 capabilities (`kleya-noded`, `kleya-spaced`) and Tier 2 plugins (`kleya-node-<provider>`, `kleya-auth-<name>`) are installed and enabled on their workstation or on paired Nodes.
 
@@ -15,20 +15,48 @@
 
 ---
 
+## Release binaries
+
+`RELEASE_BINARIES` in `kleya-cli` lists the binaries a Kleya release publishes. It is the only source of archive names, for updates and for installs.
+
+| Binary | Cargo package | Archive | Path inside the archive |
+|---|---|---|---|
+| `kleya` | `kleya-cli` | `kleya-cli-<target>.tar.xz` | `kleya-cli-<target>/kleya` |
+| `kleyad` | `kleya-daemon` | `kleya-daemon-<target>.tar.xz` | `kleya-daemon-<target>/kleyad` |
+| `kleya-noded` | `node-daemon` | `node-daemon-<target>.tar.xz` | `node-daemon-<target>/kleya-noded` |
+| `kleya-spaced` | `space-daemon` | `space-daemon-<target>.tar.xz` | `space-daemon-<target>/kleya-spaced` |
+| `kleya-node-aws` | `kleya-node-aws` | `kleya-node-aws-<target>.tar.xz` | `kleya-node-aws-<target>/kleya-node-aws` |
+| `kleya-enroll-aws` | `kleya-enroll-aws` | `kleya-enroll-aws-<target>.tar.xz` | `kleya-enroll-aws-<target>/kleya-enroll-aws` |
+
+- `cargo-dist` names an archive after its package. CI fails when this table and the output of `dist manifest` differ in any binary, package or target.
+- Every release binary answers the single argument `--version` with `<binary> <version>` and exits 0. `kleya` uses this to learn the version of an installed binary and to check a downloaded one. An installed binary that answers anything else counts as another version.
+- `kleya` runs an installed binary only after the [trust check](#trusted-plugin-discovery-capabilitiesbin_dir). One that fails it ends the command with `Io` (74), and nothing is downloaded or replaced.
+- Any other `kleya-<cap>d`, `kleya-node-<provider>`, `kleya-enroll-<provider>` or `kleya-auth-<name>` is a third-party binary. `kleya` never downloads or replaces one.
+
+---
+
 ## Local and remote lifecycle operations
 
 1. **`kleya cap list [--node HANDLE] [--json]`** queries `kleyad.sock` (`ListCapabilities`, or `RemoteCoreRequest::ListCapabilities` on `--node`) and prints `CapabilityStatus` records showing capability name, binary path, installed state, running state, revision, ALPN, and control socket.
 2. **`kleya cap enable <cap> [--node HANDLE]`**:
    - Verifies `<cap>` is a known capability (`nodes`, `spaces`, or future registered capability) and resolves the target host's target triple (`x86_64-unknown-linux-gnu`, `aarch64-unknown-linux-gnu`, `aarch64-apple-darwin`).
-   - If `kleya-<cap>d` is absent (or older than `kleya`'s version), downloads `kleya-<cap>d-<target>.tar.xz` over TLS 1.3 with `X25519MLKEM768` preferred first, verifies length and `BLAKE3` digest against the matching release's `blake3.sum`, and installs it in `bin_dir` (locally) or pushes it via `CoreFrame::InstallCapability` (remotely, checking ELF/Mach-O format compatibility with the target `NodeKind`) followed by `CoreFrame::EnableCapability`.
+   - Locally, installs the release binary from the release of `kleya`'s own version if it is absent or reports another version, and prints `installed`, `replaced` or `already at <version>`. The archive is downloaded over TLS 1.3 with `X25519MLKEM768` preferred first and verified by length and `BLAKE3` digest against that release's `blake3.sum`. A present third-party binary is only trust-checked. An absent one is `ConfigInvalid` (2), because Kleya does not publish it. So is a capability whose daemon would have the name of another one's release binary, as `node` would that of `nodes`.
+   - `bin_dir` is created with mode `0700` if it does not exist and must otherwise pass the trusted `bin_dir` check, before anything is downloaded. The new binary is staged in `bin_dir`, must answer `--version` with the expected line, and is then renamed into place. A failed install leaves no file under the binary's name, and an existing binary as it was.
+   - With `--node`, pushes the binary from `bin_dir` via `CoreFrame::InstallCapability` when it is trusted and in the executable format of the Node's operating system, then sends `CoreFrame::EnableCapability`. Otherwise it only enables the capability, and says on stderr that no binary was pushed and why.
+   - **`kleya cap update [<cap>] [--node HANDLE]`** does the same for one capability or for every enabled one. Naming a third-party capability is `ConfigInvalid` (2). Without a name, third-party capabilities are skipped with a note on stderr. With `--node`, a missing, untrusted or unsuitable local binary of any of them is `ConfigInvalid` (2) and nothing is sent.
 3. **`kleya cap disable <cap> [--node HANDLE] [--force]`** stops the capability's service unit or background daemon cleanly (flushing dirty Space leases before stopping `kleya-spaced` unless `--force`), unregisters its ALPN from `kleyad`, and marks it disabled without deleting user data.
 4. **`kleya node provider [list | enable <provider> | disable <provider> | update [<provider>]]`**:
    - `list` scans `bin_dir` for valid `kleya-node-<provider>` binaries, calls `DescribeProvider` (`node-provider/v1`), and prints `ProviderPluginStatus` records (including third-party plugins dropped into `bin_dir`).
-   - `enable <provider>` downloads and verifies `kleya-node-<provider>-<target>.tar.xz` against `blake3.sum` for first-party providers (such as `aws`), or validates an already-present custom plugin binary in `bin_dir`.
+   - `enable <provider>` and `update [<provider>]` treat `kleya-node-<provider>` as `kleya cap enable` and `kleya cap update` treat a local capability binary. `enable` then calls `DescribeProvider`.
    - `disable <provider>` removes it from the enabled provider list without deleting provider cloud state.
 5. **`kleya update [--check] [--yes] [--version V] [--pre] [--json]`**:
-   - Resolves the target release and verifies `blake3.sum` before `--check` exits 0 (emitting the `UpdatePlan` inside a `CliEnvelope` when `--json` is passed).
-   - Builds an `UpdatePlan` of `BinaryUpdateEntry` records listing `kleya`, `kleyad`, and every locally installed first-party capability or plugin binary (`kleya-spaced`, `kleya-noded`, `kleya-node-aws`, `kleya-enroll-aws`), downloads and verifies all archives in the plan against `blake3.sum`, atomically swaps all binaries, stops `kleyad` if idle (leaving active `kleya-spaced` mounts running on their mapped inodes), and reminds the operator that paired Nodes can update via `kleya node update` or `kleya cap update --node`.
+   - **Target.** The release that `--version` names. Without it, the newest eligible release, unless that is older than the running `kleya`. If there is no target, the command says so, compares no other binary and exits 0.
+   - **Plan.** Compares `kleya` and each release binary present in `capabilities.bin_dir` with the target version, wherever `kleya` itself is installed. The `UpdatePlan` has one `BinaryUpdateEntry` for each: `unchanged` if it reports the target version, `stage-only` for `kleya-spaced` while Spaces are mounted, else `replace`. `kleya` being current does not end the command while another binary is not. Third-party binaries are named on stderr as left unchanged.
+   - **Missing binary.** Every binary to be replaced must have its archive among the release's assets and in its `blake3.sum`. If one does not, the command fails with `Io` (74), names the binaries and archives that are missing, and replaces nothing. `--check` applies the same rule.
+   - **`--check` and `--json`.** `--check` prints one line per entry and stops. The confirmation names every binary to be replaced and the target version. With `--json`, stdout carries exactly one `UpdatePlan` in a `CliEnvelope`, printed by `--check` at once and otherwise after the last replacement. Every other message goes to stderr.
+   - **Prepare, then replace.** Downloads, verifies, unpacks and stages every binary beside its destination, and requires each staged file to answer `--version` with the target version. Only when all have passed are they renamed into place, `kleya` last. An interrupt before the first rename replaces nothing and returns `UserAborted` (10). The renames are not interruptible.
+   - **Partial failure.** If a rename fails, the command stops with `Io` (74) and names the binaries it replaced and those it did not. Running it again completes the update, because each binary's own version decides what is left. If only flushing a directory to disk fails after the last rename, the command returns `Io` (74) too, and says that every new binary is in place.
+   - After replacing anything, stops `kleyad` if idle (leaving active `kleya-spaced` mounts running on their mapped inodes), and reminds the operator that paired Nodes can update via `kleya node update` or `kleya cap update --node`.
 
 ---
 
@@ -37,12 +65,17 @@
 **Assumptions**
 
 - First-party binaries (`kleya`, `kleyad`, `kleya-noded`, `kleya-spaced`, `kleya-node-aws`, `kleya-enroll-aws`) publish together in the same GitHub release with one `blake3.sum` asset.
+- Renaming a staged file over its destination in the same directory rarely fails once staging there has succeeded.
 
 **Decisions**
 
 - *Trusted `bin_dir` discovery over arbitrary `PATH` lookup.* **Execute Tier 2 plugins only from `capabilities.bin_dir` after UID/permission checks.** Prevents Trojan binaries placed in a project directory or mutable `PATH` entry from intercepting cloud or auth invocations while still letting operators install third-party plugins explicitly.
 - *Explicit enablement by default (`auto_install = false`).* **Require explicit opt-in before downloading additional capability or provider binaries.** Prevents surprising network fetches during ordinary CLI invocations while allowing power users to set `auto_install = true`.
+- *Table instead of renamed packages.* **Map binary to package in one checked table.** `dist` offers no archive name setting, and renaming four crates would touch every manifest and import for the same result. The check against `dist manifest` catches a renamed, added or dropped binary.
+- *Missing binary is an error, not a warning.* **Refuse the whole update.** The binaries speak one protocol revision, so a partly updated workstation does not work, and a warning is lost in scripts. An operator who no longer wants a binary deletes it and runs the command again.
+- *Compare versions, not revisions.* **`<binary> --version` decides.** It is how `kleya` already compares itself with a release. Two source builds of one version count as equal.
+- *`kleya` is replaced last.* **Its version never runs ahead of the others.** After a failure, `kleya --version` still shows the old release.
 
 **Open questions**
 
-- (None at this stage.)
+- `capabilities.auto_install` is parsed but nothing reads it. Should `kleya` install missing binaries through this path when it is set, or should the option go?

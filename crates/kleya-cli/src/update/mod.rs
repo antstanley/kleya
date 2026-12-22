@@ -1,13 +1,16 @@
 //! `kleya update`: multi-binary release updater verified against `blake3.sum`
 //! over TLS 1.3 (`X25519MLKEM768` preferred).
 //!
-//! Coordinates atomic replacement of `kleya`, `kleyad`, and any locally installed
-//! first-party capability or plugin binaries (`kleya-spaced`, `kleya-noded`,
-//! `kleya-node-*`, `kleya-enroll-*`, `kleya-auth-*`) without killing active
-//! `kleya-spaced` mounts (`stage-only`).
+//! Replaces `kleya` and every other release binary installed in
+//! `capabilities.bin_dir`. All of them are downloaded, verified, staged and
+//! tried before the first one is renamed into place, and `kleya` is renamed
+//! last. Active `kleya-spaced` mounts keep the executable they run
+//! (`stage-only`). `kleya cap` and `kleya node provider` install single release
+//! binaries through the same steps.
 
 pub mod archive;
 pub mod install;
+pub mod plan;
 pub mod release;
 
 use crate::{
@@ -15,31 +18,24 @@ use crate::{
         resolve_bin_dir, resolve_runtime_paths, stop_local_kleyad, DaemonHalt, KleyadBus,
         LOCAL_REVISION,
     },
-    envelope::{print_json_data, BinaryUpdateAction, BinaryUpdateEntry, UpdatePlan},
+    envelope::{print_json_data, BinaryUpdateAction, UpdatePlan},
 };
-use kleya_core::{Blake3Digest, Error, ParsedConfig, Result};
-use kleya_ipc::ensure_private_dir;
-use release::{failed, Release, Source};
+use install::Staged;
+use kleya_core::{Error, ParsedConfig, Result};
+use kleya_ipc::{verify_trusted_bin_dir, verify_trusted_executable};
+pub use plan::build_update_plan;
+use release::{failed, Listed, Release, ReleaseBinary, Source, KLEYA};
 use semver::Version;
 use std::{
-    fs,
+    fmt, fs,
     io::IsTerminal as _,
-    os::unix::fs::PermissionsExt as _,
+    os::unix::fs::DirBuilderExt as _,
     path::{Path, PathBuf},
 };
 use tokio_util::sync::CancellationToken;
 
 /// The target this binary was built for, set by `build.rs`.
 pub const TARGET: &str = env!("KLEYA_TARGET");
-
-/// Candidate first-party companion binaries updated alongside `kleya` when present in `bin_dir`.
-const COMPANION_BINARIES: [&str; 5] = [
-    "kleyad",
-    "kleya-noded",
-    "kleya-spaced",
-    "kleya-node-aws",
-    "kleya-enroll-aws",
-];
 
 #[allow(clippy::struct_excessive_bools)]
 pub struct Options {
@@ -60,25 +56,11 @@ pub fn current() -> Result<Version> {
     release::version(env!("CARGO_PKG_VERSION"))
 }
 
-#[derive(Debug, PartialEq, Eq)]
-pub enum Decision {
-    /// Nothing newer is published. Holds the newest that is, if any.
-    Current(Option<Version>),
-    /// The version the operator named is the one that runs.
-    Installed,
-    Install,
-}
-
-/// Whether `found` replaces `current`.
+/// The release the binaries are moved to: the one the operator named, or the
+/// newest unless it is older than the running `kleya`.
 #[must_use]
-pub fn decide(current: &Version, found: Option<&Release>, named: bool) -> Decision {
-    match found {
-        Some(r) if named && r.version == *current => Decision::Installed,
-        Some(r) if r.version == *current => Decision::Current(Some(r.version.clone())),
-        Some(r) if named || r.version > *current => Decision::Install,
-        Some(r) => Decision::Current(Some(r.version.clone())),
-        None => Decision::Current(None),
-    }
+pub fn applies(current: &Version, found: &Release, named: bool) -> bool {
+    named || found.version >= *current
 }
 
 /// Agree to a change. Without a terminal to ask on, only `--yes` agrees.
@@ -108,148 +90,6 @@ async fn find(source: &Source, o: &Options, current: &Version) -> Result<Option<
     Ok(release::newest(&all, current, o.pre).cloned())
 }
 
-/// Discover locally installed managed companion binaries in `bin_dir`.
-#[must_use]
-pub fn discover_installed_companions(bin_dir: &Path) -> Vec<String> {
-    let mut found = Vec::new();
-    for name in COMPANION_BINARIES {
-        if bin_dir.join(name).is_file() {
-            found.push(name.to_owned());
-        }
-    }
-    if let Ok(entries) = fs::read_dir(bin_dir) {
-        for entry in entries.flatten() {
-            let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
-                continue;
-            };
-            let is_plugin = name.starts_with("kleya-node-")
-                || name.starts_with("kleya-enroll-")
-                || name.starts_with("kleya-auth-");
-            if is_plugin && entry.path().is_file() && !found.contains(&name) {
-                found.push(name);
-            }
-        }
-    }
-    found.sort();
-    found
-}
-
-/// Build a canonical [`UpdatePlan`] covering `kleya` plus all installed companion binaries
-/// published in `found`'s `blake3.sum`.
-pub fn build_update_plan(
-    now: &Version,
-    found: &Release,
-    sums_text: &str,
-    target: &str,
-    bin_dir: Option<&Path>,
-    spaces_mounted: bool,
-) -> Result<UpdatePlan> {
-    let mut entries = Vec::new();
-    let kleya_archive = release::binary_archive("kleya", target);
-    let kleya_digest = release::listed(sums_text, &kleya_archive).ok_or_else(|| {
-        failed(format!(
-            "{} of release {} lists no digest for {kleya_archive}",
-            release::SUMS,
-            found.tag
-        ))
-    })?;
-    entries.push(BinaryUpdateEntry {
-        binary: "kleya".into(),
-        target: target.to_owned(),
-        archive: kleya_archive,
-        blake3: Blake3Digest::new(kleya_digest)?,
-        action: BinaryUpdateAction::Replace,
-    });
-
-    if let Some(dir) = bin_dir {
-        for binary in discover_installed_companions(dir) {
-            let archive_name = release::binary_archive(&binary, target);
-            if let Some(digest) = release::listed(sums_text, &archive_name) {
-                let action = if binary == "kleya-spaced" && spaces_mounted {
-                    BinaryUpdateAction::StageOnly
-                } else {
-                    BinaryUpdateAction::Replace
-                };
-                entries.push(BinaryUpdateEntry {
-                    binary,
-                    target: target.to_owned(),
-                    archive: archive_name,
-                    blake3: Blake3Digest::new(digest)?,
-                    action,
-                });
-            }
-        }
-    }
-
-    Ok(UpdatePlan {
-        current_version: now.to_string(),
-        target_version: found.version.to_string(),
-        entries,
-    })
-}
-
-/// Download, verify, and atomically install one named binary into `bin_dir`
-/// (used by `kleya cap enable` and `kleya node provider enable`).
-pub async fn install_named_binary(
-    binary: &str,
-    bin_dir: &Path,
-    cancel: &CancellationToken,
-) -> Result<PathBuf> {
-    let source = Source::from_env()?;
-    let now = current()?;
-    let found = tokio::select! {
-        biased;
-        () = cancel.cancelled() => return Err(Error::UserAborted),
-        res = source.tagged(&now) => res,
-    }?;
-    release::supported(TARGET)?;
-    ensure_private_dir(bin_dir)?;
-    let work = tempfile::tempdir()?;
-    let archive_name = release::binary_archive(binary, TARGET);
-    let packed = tokio::select! {
-        biased;
-        () = cancel.cancelled() => return Err(Error::UserAborted),
-        res = source.download_named(&found, &archive_name, TARGET, work.path()) => res?,
-    };
-    let extracted = archive::extract_binary(&packed, binary, TARGET, work.path()).await?;
-    let dest = bin_dir.join(binary);
-    if !dest.exists() {
-        fs::write(&dest, b"")?;
-        fs::set_permissions(&dest, fs::Permissions::from_mode(0o755))?;
-    }
-    let dest_clone = dest.clone();
-    tokio::task::spawn_blocking(move || install::replace(&dest_clone, &extracted))
-        .await
-        .map_err(|_| failed("binary install task interrupted"))??;
-    Ok(dest)
-}
-
-/// Download, verify and unpack the release's `kleya` executable, try it beside
-/// `exe`, and put it in the place of `exe`.
-pub async fn install(source: &Source, found: &Release, target: &str, exe: &Path) -> Result<()> {
-    let interrupted = |_| failed("the update was interrupted");
-    let work = tempfile::tempdir()?;
-    let packed = source.download(found, target, work.path()).await?;
-    let new = archive::extract(&packed, target, work.path()).await?;
-    let beside = exe.to_owned();
-    let staged = tokio::task::spawn_blocking(move || install::copy(&beside, &new))
-        .await
-        .map_err(interrupted)??;
-    let wanted = format!("kleya {}", found.version);
-    let said = archive::says(&staged, &["--version"]).await?;
-    if said != wanted {
-        return Err(failed(format!(
-            "the executable in release {} calls itself \"{said}\", not \"{wanted}\". \
-             Nothing was installed",
-            found.tag
-        )));
-    }
-    let exe = exe.to_owned();
-    tokio::task::spawn_blocking(move || install::promote(staged, &exe))
-        .await
-        .map_err(interrupted)?
-}
-
 async fn has_mounted_spaces() -> bool {
     let Ok(paths) = resolve_runtime_paths() else {
         return false;
@@ -262,141 +102,393 @@ async fn has_mounted_spaces() -> bool {
         .is_ok_and(|caps| caps.iter().any(|c| c.capability.as_str() == "spaces"))
 }
 
+/// Where the binaries of one update are.
+struct Place<'a> {
+    target: &'a str,
+    /// The `kleya` to replace, or the running one.
+    exe: Option<&'a Path>,
+    bin_dir: &'a Path,
+}
+
+/// A plan and the verified new binaries that carry it out, `kleya` last.
+struct Prepared {
+    plan: UpdatePlan,
+    staged: Vec<Staged>,
+}
+
+/// What an update replaced.
+#[derive(Debug, PartialEq, Eq)]
+struct Replaced {
+    binaries: Vec<&'static str>,
+    version: String,
+}
+
+/// Print a result for a person. With `--json`, stdout holds the plan alone.
+fn report(json: bool, text: &str) {
+    if json {
+        eprintln!("{text}");
+    } else {
+        println!("{text}");
+    }
+}
+
+/// The plan as the result of the command, without a change made.
+fn show(o: &Options, plan: &UpdatePlan) -> Result<()> {
+    if o.json {
+        return print_json_data(plan);
+    }
+    for line in plan::lines(plan) {
+        println!("{line}");
+    }
+    Ok(())
+}
+
+/// Every binary the plan replaces and where it is, `kleya` last, checked to be
+/// one Kleya may replace.
+fn destinations(
+    plan: &UpdatePlan,
+    place: &Place<'_>,
+) -> Result<Vec<(&'static ReleaseBinary, PathBuf)>> {
+    let mut all = Vec::new();
+    let (kleya, others) = plan
+        .entries
+        .split_first()
+        .ok_or_else(|| failed("the update plan is empty"))?;
+    assert_eq!(kleya.binary, KLEYA);
+    for entry in others.iter().chain([kleya]) {
+        if entry.action == BinaryUpdateAction::Unchanged {
+            continue;
+        }
+        let binary = release::published(&entry.binary)
+            .ok_or_else(|| failed(format!("no release publishes {}", entry.binary)))?;
+        let exe = match place.exe {
+            _ if binary.binary != KLEYA => install::check(&place.bin_dir.join(binary.binary))?,
+            Some(exe) => install::check(exe)?,
+            None => install::target()?,
+        };
+        all.push((binary, exe));
+    }
+    Ok(all)
+}
+
+/// Download, verify and unpack one binary, put it beside `exe`, and require
+/// it to report the version of the release there.
+async fn stage(
+    source: &Source,
+    found: &Release,
+    listed: &Listed,
+    target: &str,
+    exe: &Path,
+) -> Result<Staged> {
+    let binary = listed.binary;
+    let work = tempfile::tempdir()?;
+    let packed = source
+        .download(found, &listed.archive, listed.blake3.as_str(), work.path())
+        .await?;
+    let new = archive::extract(&packed, binary, target, work.path()).await?;
+    let beside = exe.to_owned();
+    let file = tokio::task::spawn_blocking(move || install::copy(&beside, &new))
+        .await
+        .map_err(|_| failed("the update was interrupted"))??;
+    let wanted = plan::version_line(binary.binary, &found.version);
+    let said = archive::says(&file, &["--version"]).await.map_err(|e| {
+        failed(format!(
+            "{}: {e}. Nothing was installed or replaced",
+            listed.archive
+        ))
+    })?;
+    if said != wanted {
+        return Err(failed(format!(
+            "the executable in {} of release {} calls itself \"{said}\", not \"{wanted}\". \
+             Nothing was installed or replaced",
+            listed.archive, found.tag
+        )));
+    }
+    Ok(Staged {
+        binary: binary.binary,
+        exe: exe.to_owned(),
+        file,
+    })
+}
+
+/// Rename the staged binaries into place. This is not cancelled.
+async fn commit(staged: Vec<Staged>) -> Result<()> {
+    tokio::task::spawn_blocking(move || install::commit(staged))
+        .await
+        .map_err(|_| failed("replacing the binaries was interrupted"))?
+}
+
+/// Compare the installed binaries with the target release.
+async fn compare(
+    source: &Source,
+    found: &Release,
+    now: &Version,
+    place: &Place<'_>,
+) -> Result<(UpdatePlan, String)> {
+    let installed = plan::installed_binaries(place.bin_dir, &found.version).await?;
+    let others = plan::third_party_binaries(place.bin_dir);
+    if !others.is_empty() {
+        let others = others.join(", ");
+        eprintln!("left unchanged, because no Kleya release contains them: {others}");
+    }
+    let current = found.version == *now && installed.iter().all(|i| i.current);
+    let sums = if current {
+        String::new()
+    } else {
+        source.fetch_sums(found).await?
+    };
+    let mounted = has_mounted_spaces().await;
+    let plan = build_update_plan(now, found, &sums, place.target, &installed, mounted)?;
+    Ok((plan, sums))
+}
+
+/// Everything before the first change: find the release, compare, ask, and
+/// stage every new binary. Returns nothing if there is nothing to replace.
+/// Dropping the future removes what it staged.
+async fn prepare(o: &Options, source: &Source, place: &Place<'_>) -> Result<Option<Prepared>> {
+    release::supported(place.target)?;
+    let now = current()?;
+    eprintln!("current: {now} (revision {LOCAL_REVISION})");
+    let found = find(source, o, &now).await?;
+    let newest = found
+        .as_ref()
+        .map_or_else(|| "none".to_owned(), |f| f.version.to_string());
+    let Some(found) = found.filter(|f| applies(&now, f, o.version.is_some())) else {
+        let text = format!("newest release: {newest}\nkleya {now} is up to date");
+        report(o.json, &text);
+        if o.json {
+            print_json_data(&plan::no_release(&now, place.target))?;
+        }
+        return Ok(None);
+    };
+    let (plan, sums) = compare(source, &found, &now, place).await?;
+    let changes = plan
+        .entries
+        .iter()
+        .any(|e| e.action != BinaryUpdateAction::Unchanged);
+    if o.check || !changes {
+        show(o, &plan)?;
+        return Ok(None);
+    }
+    let all = destinations(&plan, place)?;
+    let paths: Vec<_> = all.iter().map(|(_, e)| e.display().to_string()).collect();
+    let question = format!(
+        "replace {} with release {}",
+        paths.join(", "),
+        found.version
+    );
+    agree(o.yes, std::io::stdin().is_terminal(), || {
+        crate::dispatch::confirm(&question)
+    })?;
+    let binaries: Vec<_> = all.iter().map(|(binary, _)| *binary).collect();
+    let archives = found.archives(&sums, place.target, &binaries)?;
+    let mut staged = Vec::with_capacity(all.len());
+    for (listed, (_, exe)) in archives.iter().zip(&all) {
+        staged.push(stage(source, &found, listed, place.target, exe).await?);
+    }
+    assert_eq!(staged.len(), all.len());
+    Ok(Some(Prepared { plan, staged }))
+}
+
+/// Carry out the update and say what was replaced, if anything was.
+async fn perform(
+    o: &Options,
+    source: &Source,
+    place: &Place<'_>,
+    cancel: &CancellationToken,
+) -> Result<Option<Replaced>> {
+    let prepared = tokio::select! {
+        biased;
+        () = cancel.cancelled() => return Err(Error::UserAborted),
+        result = prepare(o, source, place) => result?,
+    };
+    let Some(Prepared { plan, staged }) = prepared else {
+        return Ok(None);
+    };
+    // The last chance to stop. The renames run to their end.
+    if cancel.is_cancelled() {
+        return Err(Error::UserAborted);
+    }
+    let binaries = staged.iter().map(|s| s.binary).collect();
+    commit(staged).await?;
+    if o.json {
+        print_json_data(&plan)?;
+    }
+    let stage_only =
+        |e: &&crate::envelope::BinaryUpdateEntry| e.action == BinaryUpdateAction::StageOnly;
+    for entry in plan.entries.iter().filter(stage_only) {
+        eprintln!(
+            "staged {} on disk (active mounts kept running until unmount)",
+            entry.binary
+        );
+    }
+    Ok(Some(Replaced {
+        binaries,
+        version: plan.target_version,
+    }))
+}
+
 /// Stop local `kleyad` if idle so the next command starts the updated version.
-async fn retire_daemon() {
+async fn retire_daemon(json: bool) {
     let Ok(paths) = resolve_runtime_paths() else {
         return;
     };
     match stop_local_kleyad(&paths, true).await {
-        Ok(DaemonHalt::Stopped) => println!("stopped the local kleyad of the previous version"),
-        Ok(DaemonHalt::Absent) | Err(_) => (),
-        Ok(DaemonHalt::Busy) => println!(
+        Ok(DaemonHalt::Stopped) => {
+            report(json, "stopped the local kleyad of the previous version");
+        }
+        Ok(DaemonHalt::Absent) => (),
+        Ok(DaemonHalt::Busy) => report(
+            json,
             "local kleyad has active capabilities running: run `kleya daemon stop` \
-             when ready to switch to the updated daemon"
+             when ready to switch to the updated daemon",
+        ),
+        Err(e) => eprintln!(
+            "the local kleyad of the previous version could not be stopped ({e}): \
+             run `kleya daemon stop`"
         ),
     }
 }
 
-fn after(from: &Version, to: &Version) {
-    println!("updated kleya {from} to {to}");
-    println!(
-        "Paired remote Nodes can be updated with `kleya node update HANDLE` or \
-         `kleya cap update --node HANDLE`."
-    );
-}
-
-/// Execute the update plan, returning the installed version if binaries were replaced.
-async fn perform(
-    o: &Options,
-    source: &Source,
-    target: &str,
-    exe: Option<&Path>,
-) -> Result<Option<Version>> {
-    let now = current()?;
-    let found = find(source, o, &now).await?;
-    if !o.json {
-        println!("current: {now} (revision {LOCAL_REVISION})");
-    }
-    match decide(&now, found.as_ref(), o.version.is_some()) {
-        Decision::Installed => {
-            if !o.json {
-                println!("kleya {now} is already installed");
-            }
-            return Ok(None);
-        }
-        Decision::Current(Some(newest)) if newest == now => {
-            if !o.json {
-                println!("kleya {now} is the newest release");
-            }
-            return Ok(None);
-        }
-        Decision::Current(newest) => {
-            if !o.json {
-                let newest = newest.map_or_else(|| "none".to_owned(), |v| v.to_string());
-                println!("newest release: {newest}\nkleya {now} is up to date");
-            }
-            return Ok(None);
-        }
-        Decision::Install => (),
-    }
-    let found = found.ok_or_else(|| failed("no release was found"))?;
-    release::supported(target)?;
-    found.sums()?;
-
-    if o.check {
-        if o.json {
-            let sums_text = source.fetch_sums(&found).await?;
-            let bin_dir = exe.and_then(Path::parent);
-            let spaces_mounted = has_mounted_spaces().await;
-            let plan =
-                build_update_plan(&now, &found, &sums_text, target, bin_dir, spaces_mounted)?;
-            print_json_data(&plan)?;
-        } else {
-            println!("available: {} ({})", found.version, found.tag);
-            println!("run kleya update to install it");
-        }
-        return Ok(None);
-    }
-
-    let exe = match exe {
-        Some(exe) => install::check(exe)?,
-        None => install::target()?,
-    };
-    let question = format!("replace {} with kleya {}", exe.display(), found.version);
-    agree(o.yes, std::io::stdin().is_terminal(), || {
-        crate::dispatch::confirm(&question)
-    })?;
-
-    let sums_text = source.fetch_sums(&found).await?;
-    let bin_dir = exe.parent();
-    let spaces_mounted = has_mounted_spaces().await;
-    let plan = build_update_plan(&now, &found, &sums_text, target, bin_dir, spaces_mounted)?;
-
-    install(source, &found, target, &exe).await?;
-
-    // Also replace/stage any locally installed companion binaries included in the release plan.
-    if let Some(dir) = exe.parent() {
-        let work = tempfile::tempdir()?;
-        for entry in plan.entries.iter().filter(|e| e.binary != "kleya") {
-            let dest = dir.join(&entry.binary);
-            if !dest.is_file() {
-                continue;
-            }
-            let packed = source
-                .download_named(&found, &entry.archive, target, work.path())
-                .await?;
-            let extracted =
-                archive::extract_binary(&packed, &entry.binary, target, work.path()).await?;
-            let dest_clone = dest.clone();
-            tokio::task::spawn_blocking(move || install::replace(&dest_clone, &extracted))
-                .await
-                .map_err(|_| failed("companion update interrupted"))??;
-            if entry.action == BinaryUpdateAction::StageOnly {
-                eprintln!(
-                    "staged {} on disk (active mounts kept running until unmount)",
-                    entry.binary
-                );
-            }
-        }
-    }
-    Ok(Some(found.version))
-}
-
 pub async fn run(o: &Options, cfg: &ParsedConfig, cancel: &CancellationToken) -> Result<i32> {
-    let _ = resolve_bin_dir(cfg);
+    let bin_dir = resolve_bin_dir(cfg)?;
     let source = Source::from_env()?;
-    let installed = tokio::select! {
-        biased;
-        () = cancel.cancelled() => Err(Error::UserAborted),
-        result = perform(o, &source, TARGET, None) => result,
-    }?;
-    if let Some(to) = installed {
-        retire_daemon().await;
-        if !o.json {
-            after(&current()?, &to);
-        }
+    let place = Place {
+        target: TARGET,
+        exe: None,
+        bin_dir: &bin_dir,
+    };
+    if let Some(done) = perform(o, &source, &place, cancel).await? {
+        retire_daemon(o.json).await;
+        let names = done.binaries.join(", ");
+        report(o.json, &format!("updated {names} to {}", done.version));
+        report(
+            o.json,
+            "Paired remote Nodes can be updated with `kleya node update HANDLE` or \
+             `kleya cap update --node HANDLE`.",
+        );
     }
     Ok(0)
+}
+
+/// What became of the one binary `kleya cap` or `kleya node provider` was
+/// asked for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Outcome {
+    Installed,
+    Replaced,
+    /// It reported the version of this `kleya` already.
+    Current,
+    /// Not a release binary: its trust was checked and nothing else.
+    ThirdParty,
+}
+
+impl fmt::Display for Outcome {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let version = env!("CARGO_PKG_VERSION");
+        match self {
+            Self::Installed => write!(f, "installed {version}"),
+            Self::Replaced => write!(f, "replaced with {version}"),
+            Self::Current => write!(f, "already at {version}"),
+            Self::ThirdParty => f.write_str("third-party binary, left as it is"),
+        }
+    }
+}
+
+/// Create `dir` for its owner alone if it does not exist, and require it to
+/// be a trusted `bin_dir`.
+fn trusted_dir(dir: &Path) -> Result<()> {
+    if dir.is_absolute() && !plan::present(dir)? {
+        fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(dir)?;
+    }
+    verify_trusted_bin_dir(dir)
+}
+
+/// Install the release binary of this `kleya`'s own version in `bin_dir`, in
+/// place of the one there if there is one. A failure leaves `bin_dir` as it
+/// was.
+async fn install_named_binary(
+    source: &Source,
+    target: &str,
+    binary: &'static ReleaseBinary,
+    bin_dir: &Path,
+    cancel: &CancellationToken,
+) -> Result<Outcome> {
+    release::supported(target)?;
+    trusted_dir(bin_dir)?;
+    let exe = bin_dir.join(binary.binary);
+    let replaces = plan::present(&exe)?;
+    if replaces {
+        verify_trusted_executable(bin_dir, binary.binary)?;
+    }
+    install::check_place(&exe)?;
+    let work = async {
+        let found = source.tagged(&current()?).await?;
+        let sums = source.fetch_sums(&found).await?;
+        let archives = found.archives(&sums, target, &[binary])?;
+        stage(source, &found, &archives[0], target, &exe).await
+    };
+    let staged = tokio::select! {
+        biased;
+        () = cancel.cancelled() => return Err(Error::UserAborted),
+        result = work => result?,
+    };
+    commit(vec![staged]).await?;
+    Ok(if replaces {
+        Outcome::Replaced
+    } else {
+        Outcome::Installed
+    })
+}
+
+/// Bring one release binary in `bin_dir` to the version of this `kleya`. A
+/// binary Kleya does not publish is refused.
+pub async fn update_binary(
+    name: &str,
+    bin_dir: &Path,
+    cancel: &CancellationToken,
+) -> Result<Outcome> {
+    let binary = release::published(name).ok_or_else(|| Error::ConfigInvalid {
+        reason: format!("Kleya does not publish {name}, so it cannot install or update it"),
+    })?;
+    if plan::present(&bin_dir.join(name))? {
+        let path = verify_trusted_executable(bin_dir, name)?;
+        let now = current()?;
+        let same = tokio::select! {
+            biased;
+            () = cancel.cancelled() => return Err(Error::UserAborted),
+            same = plan::reports(&path, name, &now) => same,
+        };
+        if same {
+            return Ok(Outcome::Current);
+        }
+    }
+    install_named_binary(&Source::from_env()?, TARGET, binary, bin_dir, cancel).await
+}
+
+/// As [`update_binary`], but a third-party binary that is present is only
+/// checked to be trusted.
+pub async fn enable_binary(
+    name: &str,
+    bin_dir: &Path,
+    cancel: &CancellationToken,
+) -> Result<Outcome> {
+    if release::published(name).is_some() {
+        return update_binary(name, bin_dir, cancel).await;
+    }
+    if !plan::present(&bin_dir.join(name))? {
+        return Err(Error::ConfigInvalid {
+            reason: format!(
+                "{name} is not in {}, and Kleya does not publish it: install it there yourself",
+                bin_dir.display()
+            ),
+        });
+    }
+    verify_trusted_executable(bin_dir, name)?;
+    Ok(Outcome::ThirdParty)
 }
 
 #[cfg(test)]

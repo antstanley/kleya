@@ -92,19 +92,14 @@ pub async fn run_provider(
         ProviderCommand::Enable { provider } => {
             let slug = PluginName::new(provider)?;
             let bin_name = format!("kleya-node-{slug}");
-            let existing = bin_dir.join(&bin_name);
-            let path = if existing.exists() {
-                kleya_ipc::verify_trusted_bin_dir(&bin_dir)?;
-                kleya_ipc::verify_trusted_executable(&bin_dir, &bin_name)?
-            } else {
-                update::install_named_binary(&bin_name, &bin_dir, cancel).await?
-            };
+            let done = update::enable_binary(&bin_name, &bin_dir, cancel).await?;
+            let path = kleya_ipc::verify_trusted_executable(&bin_dir, &bin_name)?;
             let mut client = NodeProviderClient::spawn(slug.clone(), &path)?;
             let info = client.describe_provider(cancel).await?;
             let _ = client.shutdown().await;
             println!(
-                "enabled compute provider '{}' ({} {})",
-                slug, info.protocol, info.version
+                "enabled compute provider '{slug}': {done} ({} {})",
+                info.protocol, info.version
             );
             Ok(0)
         }
@@ -118,21 +113,39 @@ pub async fn run_provider(
             Ok(0)
         }
         ProviderCommand::Update { provider } => {
-            let targets: Vec<PluginName> = match provider {
-                Some(raw) => vec![PluginName::new(raw)?],
-                None => discover_node_providers(&bin_dir)?
-                    .into_iter()
-                    .map(|(p, _)| p)
-                    .collect(),
-            };
-            for slug in targets {
-                let bin_name = format!("kleya-node-{slug}");
-                let path = update::install_named_binary(&bin_name, &bin_dir, cancel).await?;
-                println!("updated compute provider '{slug}' ({})", path.display());
+            for bin_name in provider_update_targets(&bin_dir, provider)? {
+                let done = update::update_binary(&bin_name, &bin_dir, cancel).await?;
+                let path = bin_dir.join(&bin_name);
+                println!("compute provider {bin_name}: {done} ({})", path.display());
             }
             Ok(0)
         }
     }
+}
+
+/// The provider binaries to update: the one named, or every one in `bin_dir`
+/// that Kleya publishes. The third-party ones there are named and skipped.
+fn provider_update_targets(bin_dir: &Path, named: Option<String>) -> Result<Vec<String>> {
+    const PREFIX: &str = "kleya-node-";
+    if let Some(raw) = named {
+        return Ok(vec![format!("{PREFIX}{}", PluginName::new(raw)?)]);
+    }
+    for name in update::plan::third_party_binaries(bin_dir) {
+        if name.starts_with(PREFIX) {
+            eprintln!("skipped {name}: Kleya does not publish it");
+        }
+    }
+    let mut targets = Vec::new();
+    for binary in update::release::RELEASE_BINARIES {
+        let name = binary.binary;
+        if name.starts_with(PREFIX) && update::plan::present(&bin_dir.join(name))? {
+            targets.push(name.to_owned());
+        }
+    }
+    if targets.is_empty() {
+        eprintln!("no compute provider that Kleya publishes is installed");
+    }
+    Ok(targets)
 }
 
 async fn run_provider_list(bin_dir: &Path, json: bool, cancel: &CancellationToken) -> Result<i32> {

@@ -1,6 +1,6 @@
 # 08 — Testing
 
-**Status:** Draft · **Date:** 2026-12-21 · **Owner:** Ant Stanley · **Scope:** Repo-wide
+**Status:** Draft · **Date:** 2026-12-22 · **Owner:** Ant Stanley · **Scope:** Repo-wide
 
 [Workspace CI](../.github/workflows/ci.yml) runs `cargo llvm-cov nextest` across all workspace crates. Default suites use local fixtures and loopback daemons; the [manual AWS procedure](../docs/e2e-aws.md) is separate from automated CI.
 
@@ -14,13 +14,13 @@ Use the smallest test that observes the relevant effect. Distinguish pure domain
 |---|---|---|
 | Unit | Type constructors, limits, config parsing, crypto, chunking, slice routing, framing | Local invariants and failure branches |
 | Component loopback E2E | `kleya-net` router, `node-daemon` (`loopback_e2e`), `space-daemon` (`daemon_e2e`), `space-nfs` (`nfs_protocol`, `linux_mount_vcs`), `space-s3` (mock HTTP S3), `kleya-cli` (`unified_cli`) | Real `kleyad` + `kleya-noded` + `kleya-spaced` + `kleya` over `AF_UNIX` + loopback `iroh` + loopback `NFSv3` |
-| CLI & plugin fixtures | [CLI tests](../crates/kleya-cli/tests/) (`cli_smoke`, `config_roundtrip`, `help`, `build_revision`, `unified_cli`) and [`kleya-node-aws/tests/stdio_binary.rs`](../crates/kleya-node-aws/tests/stdio_binary.rs) | Argument parsing, four-format config round-trip, fake `node-provider/v1` RPC, and stream isolation |
+| CLI & plugin fixtures | [CLI tests](../crates/kleya-cli/tests/) (`cli_smoke`, `config_roundtrip`, `help`, `build_revision`, `release_names`, `unified_cli`) and [`kleya-node-aws/tests/stdio_binary.rs`](../crates/kleya-node-aws/tests/stdio_binary.rs) | Argument parsing, four-format config round-trip, fake `node-provider/v1` RPC, and stream isolation |
 | AWS emulator | [`crates/kleya-node-aws/tests/floci_node_lifecycle.rs`](../crates/kleya-node-aws/tests/floci_node_lifecycle.rs) | Ignored EC2/SSM/IAM/KMS Node lifecycle, encrypted root EBS, and zero-ingress SG cases |
 | Live AWS | [Manual checks](../docs/e2e-aws.md) | Operator-controlled resource lifecycle |
 
 ## Per-crate test conventions
 
-- `kleya-cli/tests/`: `cli_smoke.rs`, `config_roundtrip.rs`, `help.rs`, `build_revision.rs`, and `unified_cli.rs` (including full `kleya` → controller `kleyad` → QUIC `kleya/core/1` + `kleya/node/1` → node `kleyad` → `kleya-noded` loopback E2E).
+- `kleya-cli/tests/`: `cli_smoke.rs`, `config_roundtrip.rs`, `help.rs`, `build_revision.rs`, `release_names.rs` (which reads the manifest named by `KLEYA_DIST_MANIFEST`, and requires it when `CI` is set), and `unified_cli.rs` (including full `kleya` → controller `kleyad` → QUIC `kleya/core/1` + `kleya/node/1` → node `kleyad` → `kleya-noded` loopback E2E).
 - `kleya-net` and `kleya-daemon`: post-quantum `kleya/core/1` enrollment, held-dial fairness, ALPN and `route_key` multiplexing, `kleyad-streams.sock` claim-token bridging, and `kleyad` update probation.
 - `node-daemon`: loopback `kleya/node/1` execution, op-ID replay ring, readiness probes, `.config/` rollback, zstd pipes, PTY resize/cancel, and resumable BLAKE3 file copy.
 - `space-core`, `space-s3`, `space-nfs`, `space-daemon`: hybrid `mldsa65-ed25519` + `ML-KEM-768` + `BLAKE3` crypto, FastCDC + `.spack` `Range` hydration, S3 `412` fencing/quarantine, pure-Rust `NFSv3`/`MOUNTv3` + Linux `mount -t nfs` `git worktree`/`jj workspace`, `route_key` multi-Space isolation, `CapabilityControl` enrollment, and `kleyad` restart survival.
@@ -34,6 +34,7 @@ The separate `floci` job in [ci.yml](../.github/workflows/ci.yml) starts Floci a
 - Exercise bindings and duplicate keys in all four formats (TOML, YAML, JSON, JSONC). Session provider fixtures isolate local tools and check mixed issuance, wrong identities, malformed or expired grants, profile isolation, Git approvals, and composite `mldsa65-ed25519` `kleya-session-v2` issuer signatures. Windows CI invokes [test.ps1](../tools/windows-session/test.ps1) through WSL.
 - Exercise post-quantum `kleya/core/1` pairing (`ML-KEM-768`, `ML-DSA-65`, `BLAKE3-XOF`) across automatic `secret` enrollment, composite `BLAKE3` `fingerprint` enrollment, interrupted-commit recovery, revocation, and parked-session reuse.
 - Release client tests inspect the loopback TLS `ClientHello` to confirm TLS 1.3-only `supported_versions` and an `X25519MLKEM768` key share, and verify `blake3.sum` digest checks with zero SHA-256 fallback.
+- Compare the [release binary table](cli/specs/02-capability-lifecycle.md#release-binaries) with `dist manifest`, and run `kleya update` against a loopback release that uses the package archive names: every installed binary is replaced, and a release that lacks one is refused with every file unchanged.
 - Exercise `kleya-noded` end-to-end over a real loopback `kleyad` capability bus (`kleyad.sock` + `kleyad-streams.sock`), verifying `paired-controller-only` enforcement, 4,096-entry op-ID replay rejection, stream-arrival start semantics, zstd pipe flushing, PTY resize/cleanup, and resumable BLAKE3 file copy.
 - Exercise `node-provider/v1` stdio JSON-RPC dispatch against a deterministic fake plugin binary (covering `DescribeProvider`, `Launch`, `WaitRunning`, `List`, `Describe`, `Terminate`, `FindByNonce`, `EnrollmentPreflight`, `EnrollmentSeal`, SIGINT `Cancel`, oversized-frame rejection, and untrusted-permission plugin refusal) plus Floci integration tests inside `kleya-node-aws` (verifying encrypted root EBS mappings and zero-ingress security group).
 - Exercise `enroll-provider/v1` (`kleya-enroll-aws`) with mock IMDSv2/KMS fixtures confirming zero cloud SDKs in `kleyad` and rejection of mismatched instance IDs or KMS key IDs.
@@ -59,7 +60,7 @@ Bootstrap rendering snapshots in `crates/kleya-node-aws/` cover AL2023 Node boot
 
 | Job | Steps | Blocking? |
 |---|---|---|
-| `test` | `fmt --check`, `clippy --workspace --all-targets --all-features -- -D warnings`, `llvm-cov nextest --workspace --fail-under-lines 50`, `deny check` | Yes |
+| `test` | `cargo metadata --locked`, `fmt --check`, `clippy --workspace --all-targets --all-features -- -D warnings`, `dist manifest`, `llvm-cov nextest --workspace --fail-under-lines 50` (which reads that manifest), `deny check` | Yes |
 | `floci` | Wait for Floci health, run `cargo nextest run -p kleya-node-aws --run-ignored all` against `localhost:4566` | **No** (`continue-on-error: true`) |
 | `windows-session` | Exercise the signed bridge via WSL and publish its archive | Yes |
 | `skill-package` | Package the `using-kleya` skill, verify the `.skill` archive, smoke-test `install-skill.sh` against a fake `$HOME`, check release-installer provenance | Yes |

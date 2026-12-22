@@ -1,6 +1,6 @@
 # 07 — Error Model
 
-**Status:** Draft · **Date:** 2026-12-21 · **Owner:** Ant Stanley · **Scope:** Repo-wide
+**Status:** Draft · **Date:** 2026-12-22 · **Owner:** Ant Stanley · **Scope:** Repo-wide
 
 The [core error enum](../crates/kleya-core/src/error.rs) carries typed causes through workspace services. [Main](../crates/kleya-cli/src/main.rs) records the display string on stderr and converts the error into a stable process exit code via [`exit_code::code_for`](../crates/kleya-cli/src/exit_code.rs).
 
@@ -30,7 +30,9 @@ The [core error enum](../crates/kleya-core/src/error.rs) carries typed causes th
 | 75 | `LeaseFenced` | Active Space workspace lease was superseded by a higher `epoch` (`412 Precondition Failed`) or exceeded `LEASE_STRICT_GRACE_SECONDS`; local edits were quarantined if dirty and the supervised child was stopped |
 | 130 | `Cancelled`, `NodeWaitCancelled` | A cancellable wait observed SIGINT |
 
-Missing or disabled capability or provider binaries (`kleyad`, `kleya-noded`, `kleya-spaced`, `kleya-node-<provider>`) return `ConfigInvalid` (2) with the exact `kleya cap enable <cap>` or `kleya node provider enable <provider>` remediation command.
+Missing or disabled capability or provider binaries (`kleyad`, `kleya-noded`, `kleya-spaced`, `kleya-node-<provider>`) return `ConfigInvalid` (2) with the exact `kleya cap enable <cap>` or `kleya node provider enable <provider>` remediation command, or for `kleyad`, which no command installs, the release archive to take it from.
+
+Updating binaries uses the existing categories. An installed binary that the target release does not contain or that is not trusted, a download that fails verification, a new binary that does not report the target version, and a replacement that stopped part way return `Io` (74). Asking Kleya to install or update a binary it does not publish, and `kleya cap update --node` without a suitable local binary, return `ConfigInvalid` (2). An interrupt before the first replacement returns `UserAborted` (10). No failure is reported with status 0.
 
 Clap handles invalid syntax before dispatch and exits 2. Foreground `kleya node exec`, `kleya node harness`, `kleya connect`, and `kleya space exec` pass through child exit status (or `128 + signal`) separately from `ExitCode`. Invalid source configuration, unsupported platform, missing authorization, expired grants, and identity mismatches return `ConfigInvalid` (2); refused or unavailable interactive consent returns `UserAborted` (10); helper launch, timeout, store transport, verification, and `kleyad` / `kleya-spaced` IPC I/O failures return `Io` (74). Diagnostics omit raw tool output, store contents, private locators, and credential values.
 
