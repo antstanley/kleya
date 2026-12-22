@@ -1,6 +1,6 @@
 # 03 — Process I/O, Compression and Terminal Lifecycle
 
-**Status:** Draft · **Date:** 2026-12-21 · **Owner:** Ant Stanley · **Scope:** nodes
+**Status:** Draft · **Date:** 2026-12-22 · **Owner:** Ant Stanley · **Scope:** nodes
 
 `kleya-noded` supervises foreground `exec`, `harness`, and interactive login shell processes over role-tagged `UnixStream` bridges from `kleyad`.
 
@@ -12,6 +12,8 @@
 - **Compression (`zstd` level 1):** Pipe-mode `exec` and `harness` compress `INPUT`, `OUTPUT`, and `STDERR` as one standard zstd frame each unless `KLEYA_NO_COMPRESSION=1` is set on the controller. Senders flush blocks whenever their source drains so interactive lines never stall; readers reject frames declaring windows above `8 MiB` or truncated frames. PTY sessions, shells, job steps, and uploaded documents are uncompressed.
 - **Pipe vs. PTY lifecycle:** Pipe mode preserves opaque non-UTF-8 bytes, closes only child stdin on `INPUT` FIN, and drains `OUTPUT` and `STDERR` through FIN before sending `Finished(status)`. PTY mode requires a local controller terminal, forwards initial `TerminalSize` (`rows`, `cols`), `TERM`, `Resize` (`TerminalSize`) events, and raw keystrokes (including Ctrl-C), merges stdout/stderr, and restores controller terminal state on every exit path.
 - **Cancellation:** On `Cancel` or session disconnect, `kleya-noded` signals the attached process group (`SIGTERM`), waits up to 5 seconds, then sends `SIGKILL` and reaps remaining group members, cancelling pending job steps.
+- **Raw output:** `kleya` writes `OUTPUT` and `STDERR` bytes to the operator's stdout and stderr unchanged in both modes, including control sequences. Escaping them would corrupt binary output and break terminal programs. Control frames are not part of these streams, and their text is escaped.
+- **End of the output:** After `Finished`, `kleya` passes on everything the Node still sends, however slowly the operator's program reads it. If the end of a stream does not arrive, and nothing else does for `STREAM_DRAIN_TIMEOUT` (10 seconds), or if a byte cannot be written, the output is incomplete: the command returns `Io` (74) instead of `0`. A status of the process other than `0` is kept. `kleya` does not wait for more input once the process has ended.
 
 ---
 

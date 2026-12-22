@@ -19,6 +19,7 @@ use crate::{
         LOCAL_REVISION,
     },
     envelope::{print_json_data, BinaryUpdateAction, UpdatePlan},
+    output,
 };
 use install::Staged;
 use kleya_core::{Error, ParsedConfig, Result};
@@ -28,6 +29,7 @@ use release::{failed, Listed, Release, ReleaseBinary, Source, KLEYA};
 use semver::Version;
 use std::{
     fmt, fs,
+    future::Future,
     io::IsTerminal as _,
     os::unix::fs::DirBuilderExt as _,
     path::{Path, PathBuf},
@@ -64,7 +66,13 @@ pub fn applies(current: &Version, found: &Release, named: bool) -> bool {
 }
 
 /// Agree to a change. Without a terminal to ask on, only `--yes` agrees.
-pub fn agree(yes: bool, terminal: bool, ask: impl FnOnce() -> Result<bool>) -> Result<()> {
+///
+/// `ask` puts the question once it is awaited.
+pub async fn agree(
+    yes: bool,
+    terminal: bool,
+    ask: impl Future<Output = Result<bool>>,
+) -> Result<()> {
     if yes {
         return Ok(());
     }
@@ -75,7 +83,7 @@ pub fn agree(yes: bool, terminal: bool, ask: impl FnOnce() -> Result<bool>) -> R
                 .into(),
         });
     }
-    if ask()? {
+    if ask.await? {
         Ok(())
     } else {
         Err(Error::UserAborted)
@@ -117,18 +125,21 @@ struct Prepared {
 }
 
 /// What an update replaced.
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug)]
 struct Replaced {
     binaries: Vec<&'static str>,
     version: String,
+    /// Whether the plan that `--json` asks for could be printed.
+    shown: Result<()>,
 }
 
 /// Print a result for a person. With `--json`, stdout holds the plan alone.
-fn report(json: bool, text: &str) {
+fn report(json: bool, text: &str) -> Result<()> {
     if json {
-        eprintln!("{text}");
+        output::hint(text);
+        Ok(())
     } else {
-        println!("{text}");
+        output::line(text)
     }
 }
 
@@ -138,7 +149,7 @@ fn show(o: &Options, plan: &UpdatePlan) -> Result<()> {
         return print_json_data(plan);
     }
     for line in plan::lines(plan) {
-        println!("{line}");
+        output::line(&line)?;
     }
     Ok(())
 }
@@ -186,10 +197,8 @@ async fn stage(
         .download(found, &listed.archive, listed.blake3.as_str(), work.path())
         .await?;
     let new = archive::extract(&packed, binary, target, work.path()).await?;
-    let beside = exe.to_owned();
-    let file = tokio::task::spawn_blocking(move || install::copy(&beside, &new))
-        .await
-        .map_err(|_| failed("the update was interrupted"))??;
+    // Not in another thread: an interrupted update would leave it behind, and its file.
+    let file = install::copy(exe, &new)?;
     let wanted = plan::version_line(binary.binary, &found.version);
     let said = archive::says(&file, &["--version"]).await.map_err(|e| {
         failed(format!(
@@ -229,7 +238,9 @@ async fn compare(
     let others = plan::third_party_binaries(place.bin_dir);
     if !others.is_empty() {
         let others = others.join(", ");
-        eprintln!("left unchanged, because no Kleya release contains them: {others}");
+        output::hint(format_args!(
+            "left unchanged, because no Kleya release contains them: {others}"
+        ));
     }
     let current = found.version == *now && installed.iter().all(|i| i.current);
     let sums = if current {
@@ -245,17 +256,22 @@ async fn compare(
 /// Everything before the first change: find the release, compare, ask, and
 /// stage every new binary. Returns nothing if there is nothing to replace.
 /// Dropping the future removes what it staged.
-async fn prepare(o: &Options, source: &Source, place: &Place<'_>) -> Result<Option<Prepared>> {
+async fn prepare(
+    o: &Options,
+    source: &Source,
+    place: &Place<'_>,
+    cancel: &CancellationToken,
+) -> Result<Option<Prepared>> {
     release::supported(place.target)?;
     let now = current()?;
-    eprintln!("current: {now} (revision {LOCAL_REVISION})");
+    output::hint(format_args!("current: {now} (revision {LOCAL_REVISION})"));
     let found = find(source, o, &now).await?;
     let newest = found
         .as_ref()
         .map_or_else(|| "none".to_owned(), |f| f.version.to_string());
     let Some(found) = found.filter(|f| applies(&now, f, o.version.is_some())) else {
-        let text = format!("newest release: {newest}\nkleya {now} is up to date");
-        report(o.json, &text);
+        report(o.json, &format!("newest release: {newest}"))?;
+        report(o.json, &format!("kleya {now} is up to date"))?;
         if o.json {
             print_json_data(&plan::no_release(&now, place.target))?;
         }
@@ -273,13 +289,12 @@ async fn prepare(o: &Options, source: &Source, place: &Place<'_>) -> Result<Opti
     let all = destinations(&plan, place)?;
     let paths: Vec<_> = all.iter().map(|(_, e)| e.display().to_string()).collect();
     let question = format!(
-        "replace {} with release {}",
+        "replace {} with release {}?",
         paths.join(", "),
         found.version
     );
-    agree(o.yes, std::io::stdin().is_terminal(), || {
-        crate::dispatch::confirm(&question)
-    })?;
+    let asked = crate::dispatch::confirm_or_cancel(question, cancel);
+    agree(o.yes, std::io::stdin().is_terminal(), asked).await?;
     let binaries: Vec<_> = all.iter().map(|(binary, _)| *binary).collect();
     let archives = found.archives(&sums, place.target, &binaries)?;
     let mut staged = Vec::with_capacity(all.len());
@@ -300,7 +315,7 @@ async fn perform(
     let prepared = tokio::select! {
         biased;
         () = cancel.cancelled() => return Err(Error::UserAborted),
-        result = prepare(o, source, place) => result?,
+        result = prepare(o, source, place, cancel) => result?,
     };
     let Some(Prepared { plan, staged }) = prepared else {
         return Ok(None);
@@ -311,43 +326,50 @@ async fn perform(
     }
     let binaries = staged.iter().map(|s| s.binary).collect();
     commit(staged).await?;
-    if o.json {
-        print_json_data(&plan)?;
-    }
+    // The local kleyad still has to be replaced, whether or not anybody reads this.
+    let shown = if o.json {
+        print_json_data(&plan)
+    } else {
+        Ok(())
+    };
     let stage_only =
         |e: &&crate::envelope::BinaryUpdateEntry| e.action == BinaryUpdateAction::StageOnly;
     for entry in plan.entries.iter().filter(stage_only) {
-        eprintln!(
+        output::hint(format_args!(
             "staged {} on disk (active mounts kept running until unmount)",
             entry.binary
-        );
+        ));
     }
     Ok(Some(Replaced {
         binaries,
         version: plan.target_version,
+        shown,
     }))
 }
 
 /// Stop local `kleyad` if idle so the next command starts the updated version.
-async fn retire_daemon(json: bool) {
+async fn retire_daemon(json: bool) -> Result<()> {
     let Ok(paths) = resolve_runtime_paths() else {
-        return;
+        return Ok(());
     };
     match stop_local_kleyad(&paths, true).await {
         Ok(DaemonHalt::Stopped) => {
-            report(json, "stopped the local kleyad of the previous version");
+            report(json, "stopped the local kleyad of the previous version")?;
         }
         Ok(DaemonHalt::Absent) => (),
-        Ok(DaemonHalt::Busy) => report(
-            json,
-            "local kleyad has active capabilities running: run `kleya daemon stop` \
+        Ok(DaemonHalt::Busy) => {
+            return report(
+                json,
+                "local kleyad has active capabilities running: run `kleya daemon stop` \
              when ready to switch to the updated daemon",
-        ),
-        Err(e) => eprintln!(
+            )
+        }
+        Err(e) => output::hint(format_args!(
             "the local kleyad of the previous version could not be stopped ({e}): \
              run `kleya daemon stop`"
-        ),
+        )),
     }
+    Ok(())
 }
 
 pub async fn run(o: &Options, cfg: &ParsedConfig, cancel: &CancellationToken) -> Result<i32> {
@@ -359,14 +381,15 @@ pub async fn run(o: &Options, cfg: &ParsedConfig, cancel: &CancellationToken) ->
         bin_dir: &bin_dir,
     };
     if let Some(done) = perform(o, &source, &place, cancel).await? {
-        retire_daemon(o.json).await;
+        let retired = retire_daemon(o.json).await;
+        done.shown.and(retired)?;
         let names = done.binaries.join(", ");
-        report(o.json, &format!("updated {names} to {}", done.version));
+        report(o.json, &format!("updated {names} to {}", done.version))?;
         report(
             o.json,
             "Now run `kleya node update HANDLE` for each paired Node. No other command reaches a \
              Node of another revision before that.",
-        );
+        )?;
     }
     Ok(0)
 }

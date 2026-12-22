@@ -21,6 +21,8 @@ Each accepted `BusResponse::SessionOpened` on `kleya/node/1` comes from a peer t
 | `7` (`FETCH`) | Node → Controller | `copy` regular file bytes from Node |
 | `8` (`STORE`) | Controller → Node | `copy` regular file bytes to Node |
 
+Both ends validate every `NodeFrame` they receive and end the session if one is invalid. A `reason` in `Invalid` or `Failed` is 1 to `REMOTE_REASON_CHARS_MAX` (200) characters with no control characters; `kleya-noded` cleans and shortens its reasons to fit. A `reference` in `Created` is not blank and has no control characters. Validation protects the protocol. It does not make text safe to print: `kleya` also escapes what it shows (see [Text from other hosts](../../design-guidelines.md#text-from-other-hosts)).
+
 ---
 
 ## Replay protection, start semantics and readiness
@@ -42,6 +44,7 @@ Each accepted `BusResponse::SessionOpened` on `kleya/node/1` comes from a peer t
 **Decisions**
 
 - *Pluggable readiness probes.* **Replace hardcoded AL2023 `cloud-init` checks with `NodeReadinessProbe` (`cloud-init`, `immediate`, `command`).** Enables bare-metal Linux servers, macOS machines, and containers to run `kleya-noded` identically to cloud VMs.
+- *Invalid frames.* **Refused, not repaired.** `kleya-noded` already meets the rules, and there is no older version to support.
 
 **Open questions**
 

@@ -9,9 +9,9 @@ use crate::{
     clap_args::{CapCommand, DaemonCommand},
     envelope::{print_json_list, CapabilityStatus},
     node_update::Payload,
-    update,
+    output, update,
 };
-use kleya_core::{AlpnName, CapabilityName, Error, ParsedConfig, Result};
+use kleya_core::{AlpnName, Blake3Digest, CapabilityName, Error, ParsedConfig, Result};
 use kleya_ipc::{
     verify_trusted_executable, CapabilityDescriptor, CoreErrorCode, CoreFrame, HostBinding,
     NodeKind, RemoteCoreOptions, RestartMode,
@@ -45,21 +45,21 @@ pub async fn run_daemon(
             if let Some(mut bus) = KleyadBus::connect_existing(&paths).await? {
                 let info = bus.host_info().await?;
                 let caps = bus.list_capabilities().await?;
-                println!(
+                output::line(format_args!(
                     "running endpoint={} revision={} capabilities={}",
                     info.endpoint_id,
                     info.revision,
                     caps.len()
-                );
+                ))?;
             } else {
-                println!("stopped");
+                output::line("stopped")?;
             }
             Ok(0)
         }
         DaemonCommand::Stop => {
             match stop_local_kleyad(&paths, false).await? {
-                DaemonHalt::Stopped => println!("stopped local kleyad"),
-                DaemonHalt::Absent => println!("local kleyad is not running"),
+                DaemonHalt::Stopped => output::line("stopped local kleyad")?,
+                DaemonHalt::Absent => output::line("local kleyad is not running")?,
                 DaemonHalt::Busy => {
                     return Err(Error::Io(std::io::Error::other(
                         "local kleyad did not exit within 5 seconds",
@@ -71,7 +71,7 @@ pub async fn run_daemon(
         DaemonCommand::Fingerprint => {
             if let Some(mut bus) = KleyadBus::connect_existing(&paths).await? {
                 let info = bus.host_info().await?;
-                println!("{}", info.fingerprint);
+                output::line(info.fingerprint)?;
                 return Ok(0);
             }
             let bin_dir = resolve_bin_dir(cfg)?;
@@ -88,12 +88,23 @@ pub async fn run_daemon(
                     "kleyad fingerprint exited unsuccessfully",
                 )));
             }
-            let text = String::from_utf8(out.stdout)
-                .map_err(|_| Error::Io(std::io::Error::other("non-UTF-8 kleyad fingerprint")))?;
-            print!("{text}");
+            output::line(parse_fingerprint(&out.stdout)?)?;
             Ok(0)
         }
     }
+}
+
+/// The digest that `kleyad fingerprint` prints. The operator compares it by eye, so nothing else
+/// is shown in its place.
+fn parse_fingerprint(stdout: &[u8]) -> Result<Blake3Digest> {
+    std::str::from_utf8(stdout)
+        .ok()
+        .and_then(|text| Blake3Digest::new(text.strip_suffix('\n').unwrap_or(text)).ok())
+        .ok_or_else(|| {
+            Error::Io(std::io::Error::other(
+                "kleyad fingerprint did not print a fingerprint",
+            ))
+        })
 }
 
 /// Dispatch `kleya cap [list | enable | disable | update] [--node HANDLE]`.
@@ -113,15 +124,16 @@ pub async fn run_cap(
                 print_json_list(&items)?;
             } else {
                 for item in items {
-                    println!(
-                        "{}\tinstalled={}\tenabled={}\trunning={}\talpn={}\trevision={}",
-                        item.capability,
-                        item.installed,
-                        item.enabled,
-                        item.running,
-                        item.alpn.as_ref().map_or("-", AlpnName::as_str),
-                        item.revision.as_deref().unwrap_or("-"),
-                    );
+                    let alpn = item.alpn.as_ref().map_or("-", AlpnName::as_str);
+                    let revision = item.revision.as_deref().unwrap_or("-");
+                    output::row(&[
+                        &item.capability,
+                        &format_args!("installed={}", item.installed),
+                        &format_args!("enabled={}", item.enabled),
+                        &format_args!("running={}", item.running),
+                        &format_args!("alpn={alpn}"),
+                        &format_args!("revision={revision}"),
+                    ])?;
                 }
             }
             Ok(0)
@@ -138,10 +150,10 @@ pub async fn run_cap(
             let cap = CapabilityName::new(capability)?;
             if let Some(handle) = node.as_deref() {
                 disable_remote_capability(cfg, handle, &cap).await?;
-                println!("disabled capability '{cap}' on {handle}");
+                output::line(format_args!("disabled capability '{cap}' on {handle}"))?;
             } else {
                 disable_local_capability(&cap, force).await?;
-                println!("disabled capability '{cap}' locally");
+                output::line(format_args!("disabled capability '{cap}' locally"))?;
             }
             Ok(0)
         }
@@ -150,17 +162,31 @@ pub async fn run_cap(
             if let Some(handle) = node.as_deref() {
                 update_remote_capabilities(cfg, handle, &targets, cancel).await?;
             } else {
-                let bin_dir = resolve_bin_dir(cfg)?;
-                for cap in targets {
-                    let name = capability_binary_name(&cap);
-                    let done = update::update_binary(&name, &bin_dir, cancel).await?;
-                    let path = bin_dir.join(name);
-                    println!("capability '{cap}': {done} ({})", path.display());
-                }
+                update_local_capabilities(cfg, &targets, cancel).await?;
             }
             Ok(0)
         }
     }
+}
+
+async fn update_local_capabilities(
+    cfg: &ParsedConfig,
+    caps: &[CapabilityName],
+    cancel: &CancellationToken,
+) -> Result<()> {
+    let bin_dir = resolve_bin_dir(cfg)?;
+    // Every one is updated, whether or not anybody reads this.
+    let mut shown = Ok(());
+    for cap in caps {
+        let name = capability_binary_name(cap);
+        let done = update::update_binary(&name, &bin_dir, cancel).await?;
+        let path = bin_dir.join(name);
+        shown = shown.and(output::line(format_args!(
+            "capability '{cap}': {done} ({})",
+            path.display()
+        )));
+    }
+    shown
 }
 
 /// Enable a capability on the Node `node` names, or on this host.
@@ -174,12 +200,15 @@ async fn enable_capability(
     let name = local_binary_name(&cap)?;
     if let Some(handle) = node {
         enable_remote_capability(cfg, handle, &cap, cancel).await?;
-        println!("enabled capability '{cap}' on {handle}");
+        output::line(format_args!("enabled capability '{cap}' on {handle}"))?;
     } else {
         let bin_dir = resolve_bin_dir(cfg)?;
         let done = update::enable_binary(&name, &bin_dir, cancel).await?;
         let path = bin_dir.join(name);
-        println!("enabled capability '{cap}': {done} ({})", path.display());
+        output::line(format_args!(
+            "enabled capability '{cap}': {done} ({})",
+            path.display()
+        ))?;
     }
     Ok(())
 }
@@ -221,10 +250,12 @@ fn update_targets(cfg: &ParsedConfig, named: Option<String>) -> Result<Vec<Capab
         .cloned()
         .partition(is_first_party);
     for cap in others {
-        eprintln!("skipped capability '{cap}': Kleya does not publish it");
+        output::hint(format_args!(
+            "skipped capability '{cap}': Kleya does not publish it"
+        ));
     }
     if ours.is_empty() {
-        eprintln!("no enabled capability is one Kleya publishes");
+        output::hint("no enabled capability is one Kleya publishes");
     }
     Ok(ours)
 }
@@ -346,7 +377,7 @@ async fn enable_remote_capability(
     let mut binding = store.resolve_trusted(handle)?;
     let push = local_push(&resolve_bin_dir(cfg)?, cap, binding.node_kind);
     if let Err(reason) = &push {
-        eprintln!("no binary was pushed to {handle}: {reason}");
+        output::hint(format_args!("no binary was pushed to {handle}: {reason}"));
     }
     let mut bus = KleyadBus::connect_or_start(cfg, &resolve_runtime_paths()?).await?;
     push_and_enable(&mut bus, &store, &mut binding, cap, push.ok(), cancel).await
@@ -376,11 +407,14 @@ async fn update_remote_capabilities(
         return Ok(());
     }
     let mut bus = KleyadBus::connect_or_start(cfg, &resolve_runtime_paths()?).await?;
+    // Every one is updated, whether or not anybody reads this.
+    let mut shown = Ok(());
     for (cap, push) in ready {
         push_and_enable(&mut bus, &store, &mut binding, cap, Some(push), cancel).await?;
-        println!("updated capability '{cap}' on {handle}");
+        let line = format!("updated capability '{cap}' on {handle}");
+        shown = shown.and(output::line(line));
     }
-    Ok(())
+    shown
 }
 
 async fn push_and_enable(
@@ -457,7 +491,7 @@ async fn disable_local_capability(cap: &CapabilityName, force: bool) -> Result<(
                 force,
                 offline: false,
             };
-            let reply = crate::bus::send_unix_ipc(Path::new(&desc.control_socket), &req).await?;
+            let reply = crate::bus::ask_space(Path::new(&desc.control_socket), &req).await?;
             // A Space that is still mounted has to stay registered.
             crate::space::expect_space_ok(&desc.instance, None, reply)?;
         }

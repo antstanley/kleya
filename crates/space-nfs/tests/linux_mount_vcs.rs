@@ -2,7 +2,7 @@
 //!
 //! Runs automatically on Linux hosts with passwordless `sudo mount.nfs` (e.g. EC2 builders)
 //! and skips when unavailable, except in CI. `kernel_mount.rs` checks who may use a mount.
-#![allow(clippy::unwrap_used, clippy::expect_used)]
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::print_stderr)]
 
 #[cfg(target_os = "linux")]
 mod linux_e2e {

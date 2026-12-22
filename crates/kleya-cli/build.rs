@@ -3,6 +3,8 @@
 //!
 //! It is the commit, with `-dirty` when the sources differ from it, or the
 //! package version where the sources are not this repository's checkout.
+#![allow(clippy::print_stdout)] // Cargo reads what a build script prints.
+
 use std::path::Path;
 
 #[path = "build/checkout.rs"]

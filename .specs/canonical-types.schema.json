@@ -1075,6 +1075,13 @@
           }
         }
       }
+    },
+    "RemoteReason": {
+      "type": "string",
+      "description": "Failure reason sent by a remote kleyad or kleya-noded. 1 to REMOTE_REASON_CHARS_MAX characters, no control characters.",
+      "minLength": 1,
+      "maxLength": 200,
+      "pattern": "^[^\\u0000-\\u001f\\u007f-\\u009f]*$"
     }
   }
 }

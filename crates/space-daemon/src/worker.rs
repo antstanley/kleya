@@ -78,6 +78,7 @@ async fn write_worker_response(resp: &WorkerResponse) -> Result<()> {
         reason: format!("failed to encode WorkerResponse: {e}"),
     })?;
     out.push(b'\n');
+    #[allow(clippy::disallowed_methods)] // The JSON reply, which kleya reads.
     let mut stdout = tokio::io::stdout();
     stdout.write_all(&out).await?;
     stdout.flush().await?;

@@ -5,6 +5,7 @@ use super::{
     find_trusted_spaced, invoke_spaced_worker, load_space_config, map_space_err,
     map_space_ipc_error, mint_worker_authority, parse_ws_name, unlock_key_envelope,
 };
+use crate::output;
 use kleya_core::{Error, ParsedConfig, Result};
 use space_core::{
     crypto::{
@@ -145,35 +146,21 @@ fn into_report(response: WorkerResponse) -> Result<Report> {
     })
 }
 
-/// Escape control characters: anyone who can write to the bucket chooses its keys.
-fn printable(key: &str) -> String {
-    let mut out = String::with_capacity(key.len());
-    for c in key.chars() {
-        if c.is_control() {
-            out.extend(c.escape_unicode());
-        } else {
-            out.push(c);
-        }
-    }
-    debug_assert!(!out.chars().any(char::is_control));
-    out
-}
-
 /// Print every listed failure and the total. Returns the exit code of the check.
-fn print_report(report: &Report) -> i32 {
+fn print_report(report: &Report) -> Result<i32> {
     for failure in &report.failures {
-        println!(
+        output::line(format_args!(
             "failed reason={} key={}",
             failure.reason.as_str(),
-            printable(&failure.key)
-        );
+            failure.key
+        ))?;
     }
     let listed = report.failures.len();
-    println!(
+    output::line(format_args!(
         "recover records_checked={} failures={} listed={listed}",
         report.records_checked, report.failures_total
-    );
-    i32::from(report.failures_total > 0)
+    ))?;
+    Ok(i32::from(report.failures_total > 0))
 }
 
 /// Ask for consent on stderr. Without a terminal the answer is no.
@@ -206,7 +193,7 @@ pub(super) async fn run_recover_check(
     cancel: &CancellationToken,
 ) -> Result<i32> {
     let report = Operator::open(cfg, name, cancel)?.check().await?;
-    Ok(print_report(&report))
+    print_report(&report)
 }
 
 /// `kleya space recover <name> --copied`: accept the storage times of a copied bucket.
@@ -217,7 +204,7 @@ pub(super) async fn run_recover_copied(
 ) -> Result<i32> {
     let operator = Operator::open(cfg, name, cancel)?;
     let report = operator.check().await?;
-    let code = print_report(&report);
+    let code = print_report(&report)?;
     let Some(window) = report.window else {
         return Ok(code);
     };
@@ -225,11 +212,13 @@ pub(super) async fn run_recover_copied(
     let manifest = operator.accept_window(&report, window)?;
     let by_time = |failure: &&RecordFailure| failure.reason == RecordFailureReason::Time;
     let (after, before) = (utc(window.copied_after), utc(window.copied_before));
-    eprintln!(
+    output::hint(format_args!(
         "{} of the listed records fail because of when they were stored.",
         report.failures.iter().filter(by_time).count()
-    );
-    eprintln!("Objects stored from {after} to {before} would be accepted as copies.");
+    ));
+    output::hint(format_args!(
+        "Objects stored from {after} to {before} would be accepted as copies."
+    ));
     let question = format!("accept copied objects in space '{name}'?");
     confirm_repair(question, cancel).await?;
 
@@ -241,11 +230,13 @@ pub(super) async fn run_recover_copied(
     };
     match operator.ask(&request).await? {
         WorkerResponse::Ok => {
-            println!("accepted copied objects in space '{name}' from={after} to={before}");
+            output::line(format_args!(
+                "accepted copied objects in space '{name}' from={after} to={before}"
+            ))?;
             Ok(0)
         }
         still_failing => {
-            print_report(&into_report(still_failing)?);
+            print_report(&into_report(still_failing)?)?;
             Ok(1)
         }
     }
@@ -272,27 +263,31 @@ pub(super) async fn run_recover_lease(
     let workspace = parse_ws_name(ws)?;
     let operator = Operator::open(cfg, name, cancel)?;
     let plan = match operator.ask_about_lease(&workspace, options, None).await? {
-        WorkerResponse::Ok => return Ok(lease_passes(&workspace)),
+        WorkerResponse::Ok => return lease_passes(&workspace),
         WorkerResponse::RecoverPlan(plan) if is_plausible(&plan, &workspace) => plan,
         _ => return Err(unexpected()),
     };
     let findings = describe_findings(&plan);
     if plan.source == PlanSource::None {
-        print!("{findings}");
-        println!("no complete snapshot of workspace '{workspace}' is left; nothing changed");
-        eprintln!(
+        for finding in &findings {
+            output::line(finding)?;
+        }
+        output::line(format_args!(
+            "no complete snapshot of workspace '{workspace}' is left; nothing changed"
+        ))?;
+        output::hint(
             "Copy the lost files from a host that still has the workspace, then add --accept-loss \
-             to restore the rest."
+             to restore the rest.",
         );
         return Ok(1);
     }
-    eprint!("{findings}");
+    findings.iter().for_each(output::hint);
     confirm_repair(describe_question(&plan, name), cancel).await?;
 
     let confirmed = Some(plan.confirmed());
     let answer = operator.ask_about_lease(&workspace, options, confirmed);
     match answer.await? {
-        WorkerResponse::Ok => Ok(lease_passes(&workspace)),
+        WorkerResponse::Ok => lease_passes(&workspace),
         WorkerResponse::LeaseRecovered {
             workspace: recovered,
             epoch,
@@ -300,20 +295,22 @@ pub(super) async fn run_recover_lease(
             source,
             files_left_out,
         } if recovered == workspace => {
-            println!(
+            output::line(format_args!(
                 "recovered workspace '{workspace}' epoch={epoch} root_snapshot={root_snapshot} \
                  source={} files_left_out={files_left_out}",
                 source.as_str()
-            );
+            ))?;
             Ok(0)
         }
         _ => Err(unexpected()),
     }
 }
 
-fn lease_passes(workspace: &WorkspaceName) -> i32 {
-    println!("lease of workspace '{workspace}' passes; nothing changed");
-    0
+fn lease_passes(workspace: &WorkspaceName) -> Result<i32> {
+    output::line(format_args!(
+        "lease of workspace '{workspace}' passes; nothing changed"
+    ))?;
+    Ok(0)
 }
 
 /// Whether `plan` answers the question that was asked and keeps to the limits on its list.
@@ -359,7 +356,7 @@ fn count_files(count: u64) -> String {
 }
 
 /// Why the lease fails, which files are lost, and the newer snapshot that the plan passes over.
-fn describe_findings(plan: &RecoverPlan) -> String {
+fn describe_findings(plan: &RecoverPlan) -> Vec<String> {
     let mut lines = vec![format!(
         "lease of workspace '{}' fails: {}",
         plan.workspace,
@@ -378,7 +375,7 @@ fn describe_findings(plan: &RecoverPlan) -> String {
             epoch.unwrap_or_default()
         ));
         let listed = plan.lost_files.iter();
-        lines.extend(listed.map(|path| format!("  {}", printable(path))));
+        lines.extend(listed.map(|path| format!("  {path}")));
         let unlisted = plan.lost_files_total - plan.lost_files.len() as u64;
         if unlisted > 0 {
             lines.push(format!("  and {unlisted} more"));
@@ -396,8 +393,7 @@ fn describe_findings(plan: &RecoverPlan) -> String {
             newer.mark
         ));
     }
-    lines.push(String::new());
-    lines.join("\n")
+    lines
 }
 
 /// The question to which only a clear yes lets the worker write.
@@ -428,15 +424,6 @@ mod tests {
         Blake3Digest,
     };
 
-    #[test]
-    fn keys_cannot_write_control_characters_to_the_terminal() {
-        assert_eq!(printable("leases/ws-ab.sealed"), "leases/ws-ab.sealed");
-        assert_eq!(
-            printable("a\u{1b}[2J\n\u{9b}é"),
-            "a\\u{1b}[2J\\u{a}\\u{9b}é"
-        );
-    }
-
     fn digest(n: u8) -> Blake3Digest {
         Blake3Digest::from_bytes([n; 32])
     }
@@ -466,10 +453,13 @@ mod tests {
         let mut plan = plan();
         assert_eq!(
             describe_findings(&plan),
-            "lease of workspace 'agent-1' fails: incomplete\n\
-             2 files are lost from its snapshot of 2025-10-09 09:53 UTC (epoch 7):\n\
-             \x20 repo/a.rs\n\
-             \x20 repo/\\u{1b}[2J\n"
+            [
+                "lease of workspace 'agent-1' fails: incomplete",
+                "2 files are lost from its snapshot of 2025-10-09 09:53 UTC (epoch 7):",
+                "  repo/a.rs",
+                // Escaped when it is printed.
+                "  repo/\u{1b}[2J",
+            ]
         );
         assert_eq!(
             describe_question(&plan, "work"),
@@ -490,7 +480,7 @@ mod tests {
             author: IrohEndpointId::from_bytes([0xab; 32]),
             mark,
         });
-        let shown = describe_findings(&plan);
+        let shown = describe_findings(&plan).join("\n") + "\n";
         assert!(shown.contains("\n  and 1 more\n"), "{shown}");
         assert!(shown.contains(&format!("add --mark {mark}\n")), "{shown}");
         assert!(shown.contains("(epoch 7, written by abab…ab)"), "{shown}");

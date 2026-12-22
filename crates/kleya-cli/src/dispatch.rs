@@ -12,7 +12,7 @@ use nix::{
     unistd::read,
 };
 use std::{
-    io::{self, IsTerminal as _, Write as _},
+    io::{self, IsTerminal as _},
     os::fd::AsFd as _,
     time::{Duration, Instant},
 };
@@ -20,7 +20,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::{
     clap_args::{Cli, Cmd, ConfigCmd},
-    config_loader,
+    config_loader, output,
 };
 
 /// Dispatch a parsed CLI invocation.
@@ -31,18 +31,20 @@ use crate::{
 pub async fn run(cli: Cli, cancel: CancellationToken) -> Result<i32> {
     if let Cmd::Completions(args) = &cli.command {
         let mut cmd = Cli::command();
-        clap_complete::generate(args.shell, &mut cmd, "kleya", &mut io::stdout());
+        let mut script = Vec::new();
+        clap_complete::generate(args.shell, &mut cmd, "kleya", &mut script);
+        let script = String::from_utf8(script).map_err(|e| Error::Io(io::Error::other(e)))?;
+        output::raw(&script)?;
         return Ok(0);
     }
     if let Cmd::Config {
         action: ConfigCmd::Path,
     } = &cli.command
     {
-        println!(
-            "{}",
+        output::line(
             config_loader::resolved_path(cli.config.as_deref())
-                .unwrap_or_else(|| "<defaults; no file loaded>".into())
-        );
+                .unwrap_or_else(|| "<defaults; no file loaded>".into()),
+        )?;
         return Ok(0);
     }
 
@@ -53,7 +55,7 @@ pub async fn run(cli: Cli, cancel: CancellationToken) -> Result<i32> {
     } = &cli.command
     {
         let s = toml::to_string_pretty(&cfg.raw).map_err(|e| Error::Io(io::Error::other(e)))?;
-        println!("{s}");
+        output::raw(&(s + "\n"))?;
         return Ok(0);
     }
 
@@ -100,8 +102,7 @@ pub(crate) fn confirm(action: &str) -> Result<bool> {
 
 /// Ask `question`, which defaults to no.
 pub(crate) fn confirm_question(question: &str) -> Result<bool> {
-    eprint!("{question} [y/N] ");
-    io::stderr().flush()?;
+    output::prompt(format_args!("{question} [y/N] "))?;
     let mut buf = String::new();
     io::stdin().read_line(&mut buf)?;
     Ok(is_yes(&buf))
@@ -141,12 +142,14 @@ pub async fn ask_within(
     cancel: &CancellationToken,
 ) -> Result<Answer> {
     assert!(!limit.is_zero(), "nobody could answer");
-    if !(io::stdin().is_terminal() && io::stderr().is_terminal()) {
+    if !(io::stdin().is_terminal() && output::stderr_is_terminal()) {
         return Ok(Answer::NotAsked);
     }
     tcflush(io::stdin(), FlushArg::TCIFLUSH).map_err(io::Error::from)?;
-    eprint!("{question} [y/N] ({} s, then no) ", limit.as_secs());
-    io::stderr().flush()?;
+    output::prompt(format_args!(
+        "{question} [y/N] ({} s, then no) ",
+        limit.as_secs()
+    ))?;
     let deadline = Instant::now() + limit;
     let cancel = cancel.clone();
     let answer = tokio::task::spawn_blocking(move || read_answer(deadline, &cancel))
@@ -154,7 +157,7 @@ pub async fn ask_within(
         .map_err(|err| Error::Io(io::Error::other(err)))??;
     if matches!(answer, Answer::Late | Answer::Cancelled) {
         // The cursor is still behind the question.
-        eprintln!();
+        output::hint("");
     }
     Ok(answer)
 }

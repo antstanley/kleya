@@ -40,6 +40,8 @@ enum Reply {
     Space(SpaceIpcResponse),
     Core(CoreErrorCode),
     Bus(BusErrorCode),
+    /// A frame that breaks the protocol.
+    Invalid,
     /// Never answer.
     Silence,
 }
@@ -214,6 +216,10 @@ fn answer(request: BusRequest, node: &Mutex<Node>) -> Option<BusResponse> {
             reason: "scripted".into(),
         },
         Reply::Bus(code) => return Some(node_fails(code)),
+        Reply::Invalid => CoreFrame::Error {
+            code: CoreErrorCode::Io,
+            reason: "forged\nline".into(),
+        },
         Reply::Silence => return None,
     };
     Some(super::node_answers(frame, kleya_cli::bus::LOCAL_REVISION))
@@ -706,4 +712,52 @@ async fn cap_disable_keeps_a_space_registered_that_refuses_to_unmount() {
             "{said}"
         );
     }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_reason_of_a_space_cannot_change_what_the_question_says() {
+    let hostile = || {
+        Reply::Space(SpaceIpcResponse::Error {
+            code: SpaceIpcErrorCode::Io,
+            reason: super::display_text::hostile(),
+        })
+    };
+    let lab = Lab::new(&[("alpha", &[hostile(), hostile()])]);
+    let mut command = OnTerminal::start(lab.terminate(&["--yes"]), "");
+    command.wait_for(QUESTION).await;
+    command.enter("n\n");
+    let (code, stdout, screen) = command.end().await;
+    assert_eq!((code, stdout.as_str()), (10, ""), "{screen}");
+    // The terminal itself puts a carriage return before each line feed.
+    let screen = screen.replace("\r\n", "\n");
+    super::display_text::assert_escaped(&screen);
+    assert_kept(&lab, &screen);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_invalid_reply_of_a_space_confirms_nothing() {
+    let invalid = || {
+        Reply::Space(SpaceIpcResponse::Error {
+            code: SpaceIpcErrorCode::Io,
+            reason: String::new(),
+        })
+    };
+    let lab = Lab::new(&[("alpha", &[invalid(), invalid()])]);
+    let result = output(lab.terminate(&["--yes"])).await;
+    assert_eq!(result.status.code(), Some(10), "{result:?}");
+    lab.assert_terminated(false);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_invalid_frame_of_a_node_does_not_end_the_unmounting() {
+    let lab = Lab::new(&[("alpha", &[Reply::Invalid]), ("beta", &[])]);
+    let result = output(lab.terminate(&["--yes", "--discard-unflushed"])).await;
+    assert_eq!(result.status.code(), Some(0), "{result:?}");
+    let said = String::from_utf8(result.stderr).unwrap();
+    let named = "space 'alpha': io: the Node's kleyad sent an invalid CoreFrame\n";
+    assert_eq!(said, named);
+    let asked = [("alpha", false), ("beta", false), ("alpha", true)];
+    let asked = asked.map(|(space, forced)| (space.to_owned(), forced));
+    assert_eq!(lab.asked(), asked);
+    lab.assert_terminated(true);
 }

@@ -5,6 +5,7 @@
 //! daemon or its `git` child processes.
 
 use clap::{Parser, Subcommand};
+use kleya_core::display_text::{escape_panics, EscapedWriter};
 use kleya_ipc::{close_inherited_fds, resolve_runtime_dir};
 use space_core::{model::SpaceName, ports::SystemClock, SpaceError};
 use space_daemon::{
@@ -15,7 +16,7 @@ use space_daemon::{
     service::{DaemonOptions, DEFAULT_SIGN_PROGRAM},
     worker::run_stdio_worker,
 };
-use std::{path::PathBuf, process::ExitCode, sync::Arc};
+use std::{io::Write as _, path::PathBuf, process::ExitCode, sync::Arc};
 use tokio_util::sync::CancellationToken;
 use tracing_subscriber::EnvFilter;
 
@@ -52,11 +53,19 @@ enum Command {
     Revision,
 }
 
+/// The log on stderr. An event can quote another host, so each is written as one escaped line.
+#[allow(clippy::disallowed_methods)] // The writer escapes what reaches stderr.
+fn log_writer() -> EscapedWriter<std::io::Stderr> {
+    EscapedWriter::new(std::io::stderr())
+}
+
 fn init_tracing() {
     let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"));
     let _ = tracing_subscriber::fmt()
         .with_env_filter(filter)
-        .with_writer(std::io::stderr)
+        .with_writer(log_writer)
+        .log_internal_errors(false)
+        .with_ansi(false)
         .try_init();
 }
 
@@ -86,11 +95,24 @@ async fn wait_for_shutdown_signal(cancel: CancellationToken) {
     }
 }
 
+/// Print the revision that is part of this program.
+#[allow(clippy::print_stdout)] // It holds nothing that needs an escape.
+fn print_revision() {
+    println!("{DAEMON_REVISION}");
+}
+
+/// Tell whoever runs this program what failed. The text can quote another host.
+fn show_error(text: impl std::fmt::Display) {
+    // The exit status says that something failed, also if this cannot be written.
+    let _ = writeln!(log_writer(), "{text}");
+}
+
 fn main() -> ExitCode {
     close_inherited_fds();
+    escape_panics(log_writer);
     let cli = Cli::parse();
     if matches!(cli.command, Command::Revision) {
-        println!("{DAEMON_REVISION}");
+        print_revision();
         return ExitCode::SUCCESS;
     }
 
@@ -103,7 +125,9 @@ fn main() -> ExitCode {
     {
         Ok(rt) => rt,
         Err(e) => {
-            eprintln!("kleya-spaced: failed to initialize tokio runtime: {e}");
+            show_error(format_args!(
+                "kleya-spaced: failed to initialize tokio runtime: {e}"
+            ));
             return ExitCode::from(u8::try_from(SpaceError::Io(e).exit_code().code()).unwrap_or(1));
         }
     };
@@ -117,13 +141,12 @@ fn main() -> ExitCode {
                 system_node,
                 sign_program,
             } => {
-                let space = SpaceName::new(space)?;
                 let run_dir = resolve_runtime_dir(run_dir.as_deref(), system_node)
                     .map_err(|e| SpaceError::Io(std::io::Error::other(e.to_string())))?;
                 let state_dir = state_dir.unwrap_or_else(|| default_state_dir(system_node));
                 let sockets = KleyadSockets::in_run_dir(&run_dir);
                 let opts = DaemonOptions {
-                    space,
+                    space: SpaceName::new(space)?,
                     run_dir,
                     state_dir,
                     sockets,
@@ -149,7 +172,7 @@ fn main() -> ExitCode {
     match result {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
-            eprintln!("kleya-spaced: {e}");
+            show_error(format_args!("kleya-spaced: {e}"));
             ExitCode::from(u8::try_from(e.exit_code().code()).unwrap_or(1))
         }
     }

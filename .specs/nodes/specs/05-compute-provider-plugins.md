@@ -27,6 +27,8 @@ Compute provisioning for Nodes is implemented by out-of-process Tier 2 plugin bi
 
 On SIGINT, `kleya` writes `cancel`, waits up to 2 seconds for graceful exit, then closes stdin and terminates the child.
 
+`kleya` escapes every string it prints from a plugin reply. Names, scopes, summaries, versions, messages and `dry_run_summary` should be single lines: a line feed in one is shown as `\n`. A plugin's stderr goes directly to the operator's terminal, so the plugin must escape control characters there itself. `kleya-node-aws` does so with `EscapedWriter`. A reply that is not valid is a protocol failure, `Io` (74).
+
 ---
 
 ## Reference AWS provider (`kleya-node-aws`)
@@ -47,9 +49,11 @@ On SIGINT, `kleya` writes `cancel`, waits up to 2 seconds for graceful exit, the
 
 - A 2–5 ms local process spawn for `kleya-node-<provider>` is negligible compared to cloud control-plane API latencies (150 ms to 15 s).
 - Third-party providers (Hetzner, GCP, Proxmox, Docker, Tart) can be implemented in any language speaking line-delimited `node-provider/v1` UTF-8 JSON over stdin/stdout.
+- Installed plugins are programs the operator chose to run with their own privileges. What a plugin writes to stderr is its responsibility.
 
 **Decisions**
 
+- *Child stderr.* **Inherited, not relayed through `kleya`.** First-party children use the same writer. A relay would add buffering and could lose the last lines of a failing plugin.
 - *Stdio JSON-RPC (`node-provider/v1`) over compile-time Cargo features or dynamic `.so` plugins.* **Run compute providers as short-lived out-of-process child binaries discovered in trusted `bin_dir`.** Eliminates cloud compute SDKs from `kleya` CLI, preserves `unsafe_code = "forbid"`, isolates Spaces from compute providers completely, and allows third-party providers without recompiling Kleya.
 - *Keep AWS root volume encryption in `kleya-node-aws`.* **Apply AWS-managed EBS root encryption uniformly on all EC2 launches.** Protects `/tmp`, `/var/tmp`, and Node root volumes regardless of whether Spaces is enabled.
 

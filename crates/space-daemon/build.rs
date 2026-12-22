@@ -1,4 +1,5 @@
 //! Embed `KLEYA_REVISION` and `KLEYA_TARGET` for `kleya-spaced revision` and supervision checks.
+#![allow(clippy::print_stdout)] // Cargo reads what a build script prints.
 
 use std::{
     path::{Path, PathBuf},

@@ -7,6 +7,7 @@ use crate::{
         resolve_bin_dir, resolve_runtime_paths, BusFailure, KleyadBus, RemoteAnswer, LOCAL_REVISION,
     },
     cap::{binary_matches_node_kind, map_core_error},
+    output,
     update::plan::present,
 };
 use kleya_core::{
@@ -205,14 +206,20 @@ impl NodeUpdate {
         let noded = Payload::check(files.noded, bin_dir, names, kind)?;
 
         let host_id = self.binding.host_id.clone();
-        if let Some(kleyad) = kleyad {
+        // Both are updated, whether or not anybody reads this.
+        let shown = if let Some(kleyad) = kleyad {
             self.update_kleyad(&kleyad).await?;
-            println!("updated kleyad on {host_id} from {before} to {LOCAL_REVISION}");
+            output::line(format_args!(
+                "updated kleyad on {host_id} from {before} to {LOCAL_REVISION}"
+            ))
         } else {
-            println!("kleyad on {host_id} already runs {LOCAL_REVISION}");
-        }
+            output::line(format_args!(
+                "kleyad on {host_id} already runs {LOCAL_REVISION}"
+            ))
+        };
         self.update_noded(&noded).await?;
-        println!("updated kleya-noded on {host_id}");
+        shown?;
+        output::line(format_args!("updated kleya-noded on {host_id}"))?;
         Ok(())
     }
 
@@ -266,9 +273,9 @@ impl NodeUpdate {
             revision: LOCAL_REVISION.to_owned(),
         };
         self.push("kleyad", frame, kleyad).await?;
-        eprintln!(
+        output::hint(format_args!(
             "pushed kleyad, waiting for the Node, at most {CORE_UPDATE_CONFIRM_SECONDS_MAX} s"
-        );
+        ));
         await_revision(LOCAL_REVISION, async || match self.park().await? {
             Ok(revision) => Ok(Some(revision)),
             Err(failure) if matches!(failure.code, BusErrorCode::Io | BusErrorCode::Stale) => {

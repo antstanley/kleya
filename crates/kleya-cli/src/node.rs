@@ -4,7 +4,8 @@
 use crate::{
     bindings::{read_bounded_file, refuse_revoked, BindingStore},
     bus::{
-        direct_addrs_from_env, resolve_bin_dir, resolve_runtime_paths, KleyadBus, LOCAL_REVISION,
+        direct_addrs_from_env, invalid_reply, is_invalid_reply, read_frame_from, resolve_bin_dir,
+        resolve_runtime_paths, KleyadBus, LOCAL_REVISION,
     },
     cap::map_core_error,
     clap_args::{
@@ -14,6 +15,7 @@ use crate::{
     envelope::{print_json_list, ProviderPluginStatus},
     node_revoke,
     node_update::{self, UpdateFiles},
+    output,
     plugin::{
         build_provider_config, discover_node_providers, resolve_active_provider,
         resolve_node_provider_binary, NodeProviderClient,
@@ -32,7 +34,7 @@ use kleya_core::{
     AlpnName, Blake3Digest, Error, IrohEndpointId, ParsedConfig, PluginName, Result,
 };
 use kleya_ipc::{
-    read_frame, write_frame, CoreFrame, HostBinding, HostBindingState, NodeKind, RemoteCoreOptions,
+    write_frame, CoreFrame, HostBinding, HostBindingState, NodeKind, RemoteCoreOptions,
     StreamDirection,
 };
 use nix::sys::termios::{self, SetArg, Termios};
@@ -98,28 +100,33 @@ pub async fn run_provider(
             let mut client = NodeProviderClient::spawn(slug.clone(), &path)?;
             let info = client.describe_provider(cancel).await?;
             let _ = client.shutdown().await;
-            println!(
+            output::line(format_args!(
                 "enabled compute provider '{slug}': {done} ({} {})",
                 info.protocol, info.version
-            );
+            ))?;
             Ok(0)
         }
         ProviderCommand::Disable { provider } => {
             let slug = PluginName::new(provider)?;
-            println!(
+            output::line(format_args!(
                 "disabled compute provider '{slug}' (cloud resources are unchanged; \
                  remove {}/kleya-node-{slug} to uninstall)",
                 bin_dir.display()
-            );
+            ))?;
             Ok(0)
         }
         ProviderCommand::Update { provider } => {
+            // Every one is updated, whether or not anybody reads this.
+            let mut shown = Ok(());
             for bin_name in provider_update_targets(&bin_dir, provider)? {
                 let done = update::update_binary(&bin_name, &bin_dir, cancel).await?;
                 let path = bin_dir.join(&bin_name);
-                println!("compute provider {bin_name}: {done} ({})", path.display());
+                shown = shown.and(output::line(format_args!(
+                    "compute provider {bin_name}: {done} ({})",
+                    path.display()
+                )));
             }
-            Ok(0)
+            shown.map(|()| 0)
         }
     }
 }
@@ -133,7 +140,7 @@ fn provider_update_targets(bin_dir: &Path, named: Option<String>) -> Result<Vec<
     }
     for name in update::plan::third_party_binaries(bin_dir) {
         if name.starts_with(PREFIX) {
-            eprintln!("skipped {name}: Kleya does not publish it");
+            output::hint(format_args!("skipped {name}: Kleya does not publish it"));
         }
     }
     let mut targets = Vec::new();
@@ -144,7 +151,7 @@ fn provider_update_targets(bin_dir: &Path, named: Option<String>) -> Result<Vec<
         }
     }
     if targets.is_empty() {
-        eprintln!("no compute provider that Kleya publishes is installed");
+        output::hint("no compute provider that Kleya publishes is installed");
     }
     Ok(targets)
 }
@@ -176,13 +183,12 @@ async fn run_provider_list(bin_dir: &Path, json: bool, cancel: &CancellationToke
                     Enrollment::Fingerprint => "fingerprint",
                 })
                 .collect();
-            println!(
-                "{}\t{}\t{}\t{}",
-                s.provider,
-                s.version.as_deref().unwrap_or("-"),
-                modes.join(","),
-                s.binary_path
-            );
+            output::row(&[
+                &s.provider,
+                &s.version.as_deref().unwrap_or("-"),
+                &modes.join(","),
+                &s.binary_path,
+            ])?;
         }
     }
     Ok(0)
@@ -210,14 +216,13 @@ pub async fn run_list(
         print_json_list(&nodes)?;
     } else {
         for n in nodes {
-            println!(
-                "{}\t{}\t{:?}\t{}\t{}",
-                n.node_id,
-                n.name.as_deref().unwrap_or("-"),
-                n.state,
-                n.scope,
-                n.summary.as_deref().unwrap_or("-"),
-            );
+            output::row(&[
+                &n.node_id,
+                &n.name.as_deref().unwrap_or("-"),
+                &format_args!("{:?}", n.state),
+                &n.scope,
+                &n.summary.as_deref().unwrap_or("-"),
+            ])?;
         }
     }
     Ok(0)
@@ -237,7 +242,9 @@ fn validate_launch_flags(args: &LaunchArgs) -> Result<()> {
                 .into(),
         });
     }
-    if args.connect && !args.dry_run && (!io::stdin().is_terminal() || !io::stdout().is_terminal())
+    if args.connect
+        && !args.dry_run
+        && (!io::stdin().is_terminal() || !output::stdout_is_terminal())
     {
         return Err(Error::ConfigInvalid {
             reason: "a local terminal is required for --connect".into(),
@@ -335,7 +342,7 @@ pub async fn run_launch(
     let (dry_run_summary, node_opt) = client.launch(spec, cancel).await?;
     if let Some(summary) = dry_run_summary {
         let _ = client.shutdown().await;
-        println!("{summary}");
+        output::line(&summary)?;
         return Ok(0);
     }
     let launched = node_opt.ok_or_else(|| {
@@ -343,13 +350,13 @@ pub async fn run_launch(
             "compute provider returned neither dry_run_summary nor node",
         ))
     })?;
-    eprintln!(
+    output::hint(format_args!(
         "launched: id={} name={} provider={} scope={}",
         launched.node_id,
         launched.name.as_deref().unwrap_or(&name),
         launched.provider,
         launched.scope
-    );
+    ));
 
     let pending = HostBinding {
         node_kind: infer_node_kind(&provider),
@@ -383,21 +390,26 @@ pub async fn run_launch(
         .name
         .as_deref()
         .unwrap_or_else(|| running.node_id.as_str());
-    println!("ready: id={} name={handle}", running.node_id);
+    // The Node is set up whether or not anybody reads this.
+    let shown = output::line(format_args!("ready: id={} name={handle}", running.node_id));
 
     if enrollment == Enrollment::Fingerprint {
-        eprintln!(
-            "fingerprint enrollment pending: obtain the Node's fingerprint out-of-band and run:\n  \
-             kleya node enroll {handle} --fingerprint <64-HEX>"
+        output::hint(
+            "fingerprint enrollment pending: obtain the Node's fingerprint out-of-band and run:",
         );
+        output::hint(format_args!(
+            "  kleya node enroll {handle} --fingerprint <64-HEX>"
+        ));
+        shown?;
         return Ok(0);
     }
     if args.no_wait_bootstrap {
-        println!("connect with: kleya connect {handle}");
+        shown?;
+        output::line(format_args!("connect with: kleya connect {handle}"))?;
         return Ok(0);
     }
 
-    finish_launch_bootstrap(
+    let status = finish_launch_bootstrap(
         args,
         cfg,
         &store,
@@ -408,7 +420,11 @@ pub async fn run_launch(
         job_bundle.as_ref(),
         cancel,
     )
-    .await
+    .await?;
+    if status == 0 {
+        shown?;
+    }
+    Ok(status)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -458,7 +474,7 @@ async fn finish_launch_bootstrap(
     if args.connect {
         return run_node_shell(cfg, &binding, cancel).await;
     }
-    println!("connect with: kleya connect {handle}");
+    output::line(format_args!("connect with: kleya connect {handle}"))?;
     Ok(0)
 }
 
@@ -593,7 +609,7 @@ pub async fn run_node(
             let _ = RemoteMachine::parse(&bytes)?;
             let binding = resolve_binding_for_handle(&handle, cli, cfg, cancel).await?;
             run_node_configure(cfg, &binding, &bytes, cancel).await?;
-            println!("configured {handle}");
+            output::line(format_args!("configured {handle}"))?;
             Ok(0)
         }
         NodeCommand::Apply { handle, file } => {
@@ -756,7 +772,10 @@ async fn run_node_enroll(
         });
     }
     store.save(&paired, Some(handle))?;
-    println!("enrolled node '{}' (host_id={})", handle, paired.host_id);
+    output::line(format_args!(
+        "enrolled node '{}' (host_id={})",
+        handle, paired.host_id
+    ))?;
     Ok(0)
 }
 
@@ -903,7 +922,8 @@ async fn open_verified_node_session(
         Ok(other) => {
             let _ = bus.close_session(&session.session_id).await;
             Err(Error::Io(io::Error::other(format!(
-                "unexpected readiness frame from kleya-noded: {other:?}"
+                "unexpected readiness frame from kleya-noded: {}",
+                other.kind()
             ))))
         }
         Err(e) => {
@@ -937,21 +957,88 @@ fn zstd_writer<'a, W: AsyncWrite + Unpin + Send + 'a>(
     }
 }
 
-async fn copy_stream_to_std<W>(stream: UnixStream, mut sink: W, zstd: bool) -> Result<()>
+/// Pass the output of a process on, unchanged, until it ends.
+///
+/// Once `ended` says that the process is over, the rest is on its way and has to arrive without a
+/// pause of [`STREAM_DRAIN_TIMEOUT`]. However slowly `sink` takes it, nothing is left out.
+async fn copy_stream_to_std<W>(
+    stream: UnixStream,
+    mut sink: W,
+    zstd: bool,
+    ended: &CancellationToken,
+) -> Result<()>
 where
     W: AsyncWrite + Unpin,
 {
     let mut reader = zstd_reader(stream, zstd);
     let mut buf = vec![0u8; PIPE_CHUNK_BYTES];
     loop {
-        let n = reader.read(&mut buf).await?;
+        let stalled = async {
+            ended.cancelled().await;
+            tokio::time::sleep(STREAM_DRAIN_TIMEOUT).await;
+        };
+        let n = tokio::select! {
+            biased;
+            read = reader.read(&mut buf) => read?,
+            () = stalled => return Err(Error::Io(io::Error::other(
+                "the end of the output did not arrive from the node",
+            ))),
+        };
         if n == 0 {
-            break;
+            return Ok(());
         }
-        sink.write_all(&buf[..n]).await?;
-        sink.flush().await?;
+        let written = sink.write_all(&buf[..n]).await;
+        written.map_err(|e| output::unwritable(&e))?;
+        sink.flush().await.map_err(|e| output::unwritable(&e))?;
     }
-    Ok(())
+}
+
+/// Pass on both streams of a process. A failure of one does not end the other.
+async fn copy_output(
+    stdout: UnixStream,
+    stderr: Option<UnixStream>,
+    zstd: bool,
+    ended: CancellationToken,
+) -> Result<()> {
+    let errors = async {
+        match stderr {
+            Some(stream) => {
+                copy_stream_to_std(stream, output::process_stderr(), zstd, &ended).await
+            }
+            None => Ok(()),
+        }
+    };
+    let (stdout, stderr) = tokio::join!(
+        copy_stream_to_std(stdout, output::process_stdout(), zstd, &ended),
+        errors
+    );
+    stdout.and(stderr)
+}
+
+/// Wait for the rest of the output of a process that ended with `status`. If the session failed
+/// instead, only stop copying.
+///
+/// Success is not reported if some of the output was lost.
+async fn finish_output(
+    mut copying: tokio::task::JoinHandle<Result<()>>,
+    ended: &CancellationToken,
+    status: Result<i32>,
+    cancel: &CancellationToken,
+) -> Result<i32> {
+    let status = status.inspect_err(|_| copying.abort())?;
+    ended.cancel();
+    let copied = tokio::select! {
+        biased;
+        () = cancel.cancelled() => {
+            copying.abort();
+            return Err(Error::UserAborted);
+        }
+        copied = &mut copying => copied.map_err(|e| Error::Io(io::Error::other(e)))?,
+    };
+    if status == 0 {
+        copied?;
+    }
+    Ok(status)
 }
 
 async fn run_node_configure(
@@ -986,7 +1073,8 @@ async fn run_node_configure(
         NodeFrame::Invalid { reason } => Err(Error::ConfigInvalid { reason }),
         NodeFrame::Failed { reason } => Err(Error::Io(io::Error::other(reason))),
         other => Err(Error::Io(io::Error::other(format!(
-            "unexpected node configure reply: {other:?}"
+            "unexpected node configure reply: {}",
+            other.kind()
         )))),
     }
 }
@@ -1036,7 +1124,7 @@ async fn run_node_apply(
         let frame: NodeFrame = read_frame_cancellable(&mut ctrl, cancel).await?;
         match frame {
             NodeFrame::Step { step } => {
-                eprintln!("step {step}");
+                output::hint(format_args!("step {step}"));
                 let out_stream = bus
                     .accept_uni_stream(&session_id, StreamRole::Output.as_u8())
                     .await?;
@@ -1050,12 +1138,10 @@ async fn run_node_apply(
                         let _ = bus.close_session(&session_id).await;
                         return Err(Error::UserAborted);
                     }
-                    res = async {
-                        tokio::try_join!(
-                            copy_stream_to_std(out_stream, tokio::io::stdout(), false),
-                            copy_stream_to_std(err_stream, tokio::io::stderr(), false),
-                        )
-                    } => {
+                    // The Node ends both streams before it says that the step is done.
+                    res = copy_output(
+                        out_stream, Some(err_stream), false, CancellationToken::new(),
+                    ) => {
                         res?;
                     }
                 }
@@ -1177,11 +1263,8 @@ async fn pump_interactive_session(
     };
 
     let stdin_task = spawn_stdin_pump(input_raw, zstd);
-    let stdout_task =
-        tokio::spawn(async move { copy_stream_to_std(out_raw, tokio::io::stdout(), zstd).await });
-    let stderr_task = err_raw.map(|s| {
-        tokio::spawn(async move { copy_stream_to_std(s, tokio::io::stderr(), zstd).await })
-    });
+    let ended = CancellationToken::new();
+    let copying = tokio::spawn(copy_output(out_raw, err_raw, zstd, ended.clone()));
 
     let mut winch = if pty {
         tokio::signal::unix::signal(tokio::signal::unix::SignalKind::window_change()).ok()
@@ -1206,7 +1289,7 @@ async fn pump_interactive_session(
                     let _ = write_frame(ctrl, &NodeFrame::Resize { size }).await;
                 }
             }
-            frame = read_frame::<_, NodeFrame>(ctrl) => {
+            frame = read_node_frame(ctrl) => {
                 match frame? {
                     NodeFrame::Finished { status } => break Ok(status),
                     NodeFrame::Invalid { reason } => break Err(Error::ConfigInvalid { reason }),
@@ -1218,20 +1301,7 @@ async fn pump_interactive_session(
     };
 
     stdin_task.abort();
-    if status.is_ok() {
-        let _ = tokio::time::timeout(STREAM_DRAIN_TIMEOUT, async {
-            let _ = stdout_task.await;
-            if let Some(t) = stderr_task {
-                let _ = t.await;
-            }
-        })
-        .await;
-    } else {
-        stdout_task.abort();
-        if let Some(t) = stderr_task {
-            t.abort();
-        }
-    }
+    let status = finish_output(copying, &ended, status, cancel).await;
     let _ = bus.close_session(session_id).await;
     status
 }
@@ -1256,13 +1326,14 @@ async fn run_remote_terminal(
     let _ = bus.close_session(&session_id).await;
     match reply {
         NodeFrame::Created { reference } => {
-            println!("{reference}");
+            output::line(&reference)?;
             Ok(0)
         }
         NodeFrame::Invalid { reason } => Err(Error::ConfigInvalid { reason }),
         NodeFrame::Failed { reason } => Err(Error::Io(io::Error::other(reason))),
         other => Err(Error::Io(io::Error::other(format!(
-            "unexpected terminal response: {other:?}"
+            "unexpected terminal response: {}",
+            other.kind()
         )))),
     }
 }
@@ -1285,7 +1356,7 @@ async fn run_local_terminal_adapter(
         .args(["node", "harness", "--pty", &binding.host_id, "--"])
         .args(argv.as_slice());
     let reference = launch_adapter_command(cmd, adapter.result).await?;
-    println!("{reference}");
+    output::line(&reference)?;
     Ok(0)
 }
 
@@ -1521,7 +1592,8 @@ async fn download_file(
         other => {
             let _ = bus.close_session(&session_id).await;
             return Err(Error::Io(io::Error::other(format!(
-                "unexpected node copy header: {other:?}"
+                "unexpected node copy header: {}",
+                other.kind()
             ))));
         }
     };
@@ -1579,8 +1651,11 @@ async fn download_file(
         let _ = bus.close_session(&session_id).await;
         return Err(Error::Io(io::Error::other("missing Sent frame from node")));
     };
-    let _ = read_frame_cancellable(&mut ctrl, cancel).await;
+    let last = read_frame_cancellable(&mut ctrl, cancel).await;
     let _ = bus.close_session(&session_id).await;
+    if let Some(e) = last.err().filter(is_invalid_reply) {
+        return Err(e);
+    }
 
     if actual != expected {
         return Err(Error::Io(io::Error::other(
@@ -1601,7 +1676,10 @@ async fn download_file(
         drop(lock_handle);
     }
     File::open(parent)?.sync_all()?;
-    println!("copied {} bytes blake3={}", actual.size, actual.blake3);
+    output::line(format_args!(
+        "copied {} bytes blake3={}",
+        actual.size, actual.blake3
+    ))?;
     Ok(0)
 }
 
@@ -1671,7 +1749,8 @@ async fn upload_file(
         other => {
             let _ = bus.close_session(&session_id).await;
             return Err(Error::Io(io::Error::other(format!(
-                "remote refused upload: {other:?}"
+                "remote refused upload: {}",
+                other.kind()
             ))));
         }
     }
@@ -1706,15 +1785,29 @@ async fn upload_file(
     let _ = bus.close_session(&session_id).await;
     match reply {
         NodeFrame::Finished { status: 0 } => {
-            println!("copied {} bytes blake3={}", sum.size, sum.blake3);
+            output::line(format_args!(
+                "copied {} bytes blake3={}",
+                sum.size, sum.blake3
+            ))?;
             Ok(0)
         }
         NodeFrame::Invalid { reason } => Err(Error::ConfigInvalid { reason }),
         NodeFrame::Failed { reason } => Err(Error::Io(io::Error::other(reason))),
         other => Err(Error::Io(io::Error::other(format!(
-            "unexpected upload completion frame: {other:?}"
+            "unexpected upload completion frame: {}",
+            other.kind()
         )))),
     }
+}
+
+/// Read and validate one frame of `kleya-noded`.
+async fn read_node_frame(ctrl: &mut UnixStream) -> Result<NodeFrame> {
+    let (sender, what) = ("kleya-noded", "NodeFrame");
+    let frame: NodeFrame = read_frame_from(ctrl, sender, what).await?;
+    if frame.validate().is_err() {
+        return Err(invalid_reply(sender, &format!("'{}' frame", frame.kind())));
+    }
+    Ok(frame)
 }
 
 async fn read_frame_cancellable(
@@ -1724,7 +1817,7 @@ async fn read_frame_cancellable(
     tokio::select! {
         biased;
         () = cancel.cancelled() => Err(Error::UserAborted),
-        frame = read_frame(ctrl) => frame,
+        frame = read_node_frame(ctrl) => frame,
     }
 }
 
@@ -1893,7 +1986,7 @@ impl Drop for RawTerminal {
 }
 
 fn terminal_dimensions() -> Result<TerminalSize> {
-    if !io::stdin().is_terminal() || !io::stdout().is_terminal() {
+    if !io::stdin().is_terminal() || !output::stdout_is_terminal() {
         return Err(Error::ConfigInvalid {
             reason: "a local terminal is required for interactive sessions".into(),
         });
@@ -1911,6 +2004,124 @@ fn terminal_dimensions() -> Result<TerminalSize> {
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
+    use crate::exit_code::code_for;
+
+    /// What `kleya` reads when a Node answers with `json`.
+    async fn answered(json: &str) -> Result<NodeFrame> {
+        let (mut ctrl, mut node) = UnixStream::pair().unwrap();
+        let length = u32::try_from(json.len()).unwrap().to_be_bytes();
+        node.write_all(&length).await.unwrap();
+        node.write_all(json.as_bytes()).await.unwrap();
+        read_frame_cancellable(&mut ctrl, &CancellationToken::new()).await
+    }
+
+    #[tokio::test]
+    async fn an_invalid_frame_of_a_node_is_refused_and_not_quoted() {
+        let long = format!(r#"{{"kind":"failed","reason":"{}"}}"#, "forged".repeat(34));
+        for (json, named) in [
+            (
+                r#"{"kind":"failed","reason":"forged\u001b[2J"}"#,
+                "'failed' frame",
+            ),
+            (
+                r#"{"kind":"invalid","reason":"forged\nline"}"#,
+                "'invalid' frame",
+            ),
+            (
+                r#"{"kind":"created","reference":"forged\u009b"}"#,
+                "'created' frame",
+            ),
+            (r#"{"kind":"created","reference":" "}"#, "'created' frame"),
+            (r#"{"kind":"failed","reason":""}"#, "'failed' frame"),
+            (long.as_str(), "'failed' frame"),
+            (r#"{"kind":"forged"}"#, "NodeFrame"),
+            (r#"{"kind":"step","step":"forged"}"#, "NodeFrame"),
+            ("forged", "NodeFrame"),
+        ] {
+            let refusal = answered(json).await.unwrap_err();
+            assert_eq!(code_for(&refusal), 74, "{json}");
+            let expected = format!("io: kleya-noded sent an invalid {named}");
+            assert_eq!(refusal.to_string(), expected);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_valid_frame_of_a_node_is_read_as_sent() {
+        let reason = "d\u{e9}j\u{e0} vu \u{202e}".to_owned();
+        for frame in [
+            NodeFrame::Invalid {
+                reason: reason.clone(),
+            },
+            NodeFrame::Failed { reason },
+            NodeFrame::Finished { status: 3 },
+        ] {
+            let json = serde_json::to_string(&frame).unwrap();
+            assert_eq!(answered(&json).await.unwrap(), frame);
+        }
+    }
+
+    /// Bytes that a Node still sends after it has said that the process ended.
+    const LATE_BYTES: usize = 300_000;
+
+    #[tokio::test(start_paused = true)]
+    async fn a_slow_reader_gets_the_whole_output() {
+        let (mut node, stream) = UnixStream::pair().unwrap();
+        let (sink, mut reader) = tokio::io::duplex(LATE_BYTES / 10);
+        let ended = CancellationToken::new();
+        let task_ended = ended.clone();
+        let copy = async move { copy_stream_to_std(stream, sink, false, &task_ended).await };
+        let copying = tokio::spawn(copy);
+        let sending = tokio::spawn(async move {
+            node.write_all(&vec![b'x'; LATE_BYTES]).await.unwrap();
+        });
+        let reading = tokio::spawn(async move {
+            let (mut count, mut chunk) = (0, vec![0; LATE_BYTES]);
+            loop {
+                tokio::time::sleep(3 * STREAM_DRAIN_TIMEOUT).await;
+                match reader.read(&mut chunk).await.unwrap() {
+                    0 => return count,
+                    read => count += read,
+                }
+            }
+        });
+        let started = tokio::time::Instant::now();
+        let status = finish_output(copying, &ended, Ok(0), &CancellationToken::new()).await;
+        assert_eq!(status.unwrap(), 0);
+        // Not before the reader has taken all but the last piece.
+        assert!(started.elapsed() > 20 * STREAM_DRAIN_TIMEOUT);
+        sending.await.unwrap();
+        assert_eq!(reading.await.unwrap(), LATE_BYTES);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn output_whose_end_is_missing_is_not_success() {
+        for (status, code) in [(0, 74), (3, 3)] {
+            // The other end stays open and sends nothing.
+            let (_node, stream) = UnixStream::pair().unwrap();
+            let ended = CancellationToken::new();
+            let copying = copy_output(stream, None, false, ended.clone());
+            let copying = tokio::spawn(copying);
+            // While the process runs, silence is no failure.
+            tokio::time::sleep(3 * STREAM_DRAIN_TIMEOUT).await;
+            assert!(!copying.is_finished());
+            let started = tokio::time::Instant::now();
+            let outcome =
+                finish_output(copying, &ended, Ok(status), &CancellationToken::new()).await;
+            assert_eq!(started.elapsed(), STREAM_DRAIN_TIMEOUT);
+            assert_eq!(outcome.unwrap_or_else(|e| code_for(&e)), code);
+        }
+    }
+
+    #[tokio::test]
+    async fn an_interrupt_ends_the_wait_for_output() {
+        let (_node, stream) = UnixStream::pair().unwrap();
+        let ended = CancellationToken::new();
+        let copying = tokio::spawn(copy_output(stream, None, false, ended.clone()));
+        let cancel = CancellationToken::new();
+        cancel.cancel();
+        let outcome = finish_output(copying, &ended, Ok(0), &cancel).await;
+        assert!(matches!(outcome, Err(Error::UserAborted)));
+    }
 
     #[test]
     fn adapter_reference_parses_line_and_rex_json() {

@@ -2,7 +2,12 @@
 //!
 //! The same checks run on Linux and on macOS. See `support/kernel.rs` for what they need.
 #![cfg(any(target_os = "linux", target_os = "macos"))]
-#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    clippy::print_stderr
+)]
 
 mod support;
 

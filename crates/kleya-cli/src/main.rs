@@ -4,20 +4,43 @@ use clap::Parser as _;
 use std::process::ExitCode;
 use tokio_util::sync::CancellationToken;
 
-use kleya_cli::{clap_args, dispatch, exit_code, logging};
+use kleya_cli::{clap_args, dispatch, exit_code, logging, output};
+use kleya_core::display_text;
 
 fn main() -> ExitCode {
-    let cli = clap_args::Cli::parse();
+    display_text::escape_panics(logging::log_writer);
+    let cli = match clap_args::Cli::try_parse() {
+        Ok(cli) => cli,
+        Err(answer) => return show_usage(&answer),
+    };
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build();
     match runtime {
-        Ok(runtime) => runtime.block_on(run(cli)),
+        Ok(runtime) => {
+            let status = runtime.block_on(run(cli));
+            // A read of stdin or a write to a full pipe cannot be cancelled. Do not wait until
+            // somebody presses a key or reads on. No other work is left in a thread of its own.
+            runtime.shutdown_background();
+            status
+        }
         Err(e) => {
-            eprintln!("cannot start the async runtime: {e}");
+            output::hint(format_args!("cannot start the async runtime: {e}"));
             ExitCode::FAILURE
         }
     }
+}
+
+/// Print help, a version or a usage error, and return clap's status for it.
+fn show_usage(answer: &clap::Error) -> ExitCode {
+    let status = match output::usage(answer) {
+        Ok(()) => answer.exit_code(),
+        Err(e) => {
+            output::hint(&e);
+            exit_code::code_for(&e)
+        }
+    };
+    ExitCode::from(u8::try_from(status).unwrap_or(1))
 }
 
 async fn run(cli: clap_args::Cli) -> ExitCode {

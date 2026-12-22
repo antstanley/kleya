@@ -4,8 +4,9 @@
 use crate::paths::socket_path_fits;
 use base64::{engine::general_purpose::STANDARD, Engine as _};
 use kleya_core::{
-    limits::HEX_DIGEST_BYTES, remote::Enrollment, AlpnName, Blake3Digest, CapabilityName, Error,
-    IpcVersion, IrohEndpointId, PluginName, Result,
+    limits::{HEX_DIGEST_BYTES, REMOTE_REASON_CHARS_MAX},
+    remote::Enrollment,
+    AlpnName, Blake3Digest, CapabilityName, Error, IpcVersion, IrohEndpointId, PluginName, Result,
 };
 use once_cell::sync::Lazy;
 use regex::Regex;
@@ -382,6 +383,20 @@ impl CapabilityDescriptor {
         {
             return Err(invalid(
                 "control_socket must be a non-empty NUL-free absolute path fitting SUN_LEN",
+            ));
+        }
+        Ok(())
+    }
+
+    /// Validate a descriptor that describes a capability on another host.
+    ///
+    /// The bound on its socket path belongs to the platform of that host, so it is not checked.
+    fn validate_remote(&self) -> Result<()> {
+        validate_instance_id(&self.instance)?;
+        validate_revision(&self.revision)?;
+        if self.control_socket.is_empty() || self.control_socket.contains('\0') {
+            return Err(invalid(
+                "remote control_socket must be a non-empty NUL-free path",
             ));
         }
         Ok(())
@@ -919,6 +934,47 @@ impl BusRequest {
     }
 }
 
+impl BusResponse {
+    /// Validate schema constraints on a reply of the local `kleyad`, and on the [`CoreFrame`]
+    /// that a remote one wrote.
+    pub fn validate(&self) -> Result<()> {
+        match self {
+            Self::Capabilities { capabilities } => capabilities
+                .iter()
+                .try_for_each(CapabilityDescriptor::validate),
+            Self::HostInfo { revision, .. } => validate_revision(revision),
+            Self::SessionOpened { session_id, .. } | Self::StreamReady { session_id, .. } => {
+                if session_id.is_empty() {
+                    return Err(invalid("session_id must be non-empty"));
+                }
+                Ok(())
+            }
+            Self::RemoteCoreReply {
+                frame,
+                node_revision,
+                binding,
+            } => {
+                frame.validate()?;
+                validate_revision(node_revision)?;
+                binding.as_ref().map_or(Ok(()), |b| b.validate())
+            }
+            Self::HostRevoked { binding, .. } => binding.validate(),
+            // The code of an error says what failed, also without a reason.
+            Self::Ok | Self::Error { .. } => Ok(()),
+        }
+    }
+}
+
+fn validate_remote_reason(reason: &str) -> Result<()> {
+    let chars = reason.chars().count();
+    if chars == 0 || chars > REMOTE_REASON_CHARS_MAX || reason.chars().any(char::is_control) {
+        return Err(invalid(format!(
+            "core error reason must be 1..={REMOTE_REASON_CHARS_MAX} non-control characters"
+        )));
+    }
+    Ok(())
+}
+
 fn validate_binary_size(size: u64) -> Result<()> {
     if size == 0 || size > CAPABILITY_BINARY_BYTES_MAX {
         return Err(invalid("pushed binary size out of bounds"));
@@ -990,12 +1046,10 @@ impl CoreFrame {
                 }
                 Ok(())
             }
-            Self::Error { reason, .. } => {
-                if reason.is_empty() {
-                    return Err(invalid("core error reason must be non-empty"));
-                }
-                Ok(())
-            }
+            Self::Error { reason, .. } => validate_remote_reason(reason),
+            Self::Capabilities { capabilities } => capabilities
+                .iter()
+                .try_for_each(CapabilityDescriptor::validate_remote),
             Self::InstallCore { size, revision, .. }
             | Self::InstallCapability { size, revision, .. } => {
                 validate_binary_size(*size)?;
@@ -1007,7 +1061,6 @@ impl CoreFrame {
             Self::Commit { .. }
             | Self::Paired
             | Self::ListCapabilities
-            | Self::Capabilities { .. }
             | Self::Ok
             | Self::Park
             | Self::Parked
@@ -1341,5 +1394,110 @@ mod tests {
         assert_eq!(wire["options"]["allow_revision_mismatch"], true);
         assert_eq!(serde_json::from_value::<BusRequest>(wire).unwrap(), sent);
         assert!(!RemoteCoreOptions::default().allow_revision_mismatch);
+    }
+
+    fn core_error(reason: &str) -> CoreFrame {
+        CoreFrame::Error {
+            code: CoreErrorCode::Io,
+            reason: reason.to_owned(),
+        }
+    }
+
+    #[test]
+    fn a_core_reason_is_short_and_free_of_control_characters() {
+        for character in ["x", "\u{1f980}"] {
+            for (chars, valid) in [
+                (0, false),
+                (1, true),
+                (199, true),
+                (200, true),
+                (201, false),
+            ] {
+                let frame = core_error(&character.repeat(chars));
+                assert_eq!(frame.validate().is_ok(), valid, "{chars} of {character}");
+            }
+        }
+        for control in [
+            "\0", "\t", "\n", "\r", "\u{1b}", "\u{7f}", "\u{80}", "\u{9f}",
+        ] {
+            let frame = core_error(&format!("a{control}b"));
+            assert!(frame.validate().is_err(), "{control:?}");
+        }
+        // Not a control character. It is escaped where it is printed.
+        assert!(core_error("a\u{202e}b\u{2028}c").validate().is_ok());
+    }
+
+    fn descriptor(control_socket: String, revision: &str) -> CapabilityDescriptor {
+        CapabilityDescriptor {
+            capability: CapabilityName::new("nodes").unwrap(),
+            instance: "default".into(),
+            alpn: AlpnName::new("kleya/node/1").unwrap(),
+            route_key: None,
+            auth_policy: CapabilityAuthPolicy::PairedControllerOnly,
+            control_socket,
+            revision: revision.into(),
+            ipc_version: IpcVersion::V1,
+        }
+    }
+
+    /// The frame of a remote `kleyad`, as the local one passes it on.
+    fn passed_on(frame: CoreFrame) -> BusResponse {
+        BusResponse::RemoteCoreReply {
+            frame,
+            node_revision: "unknown".into(),
+            binding: None,
+        }
+    }
+
+    fn listed_remotely(descriptor: CapabilityDescriptor) -> BusResponse {
+        passed_on(CoreFrame::Capabilities {
+            capabilities: vec![descriptor],
+        })
+    }
+
+    #[test]
+    fn a_remote_descriptor_is_not_held_to_the_local_path_length() {
+        let longest_on_linux = format!("/{}", "s".repeat(106));
+        assert_eq!(longest_on_linux.len(), 107);
+        for (path, valid) in [
+            (longest_on_linux, true),
+            (format!("/{}", "s".repeat(300)), true),
+            (String::new(), false),
+            ("/run/a\0b".to_owned(), false),
+        ] {
+            let response = listed_remotely(descriptor(path, "rev1"));
+            assert_eq!(response.validate().is_ok(), valid, "{response:?}");
+        }
+        let local = BusResponse::Capabilities {
+            capabilities: vec![descriptor(format!("/{}", "s".repeat(300)), "rev1")],
+        };
+        assert!(local.validate().is_err());
+    }
+
+    #[test]
+    fn a_bus_response_is_valid_only_with_all_its_parts() {
+        let malformed = ["", "a b", "a\u{1b}[2J", &"r".repeat(REVISION_BYTES_MAX + 1)];
+        for revision in malformed {
+            let socket = "/run/nodes.sock".to_owned();
+            assert!(listed_remotely(descriptor(socket, revision))
+                .validate()
+                .is_err());
+            let reply = BusResponse::RemoteCoreReply {
+                frame: CoreFrame::Ok,
+                node_revision: revision.into(),
+                binding: None,
+            };
+            assert!(reply.validate().is_err(), "{revision:?}");
+        }
+        assert!(passed_on(CoreFrame::Parked).validate().is_ok());
+        assert!(passed_on(core_error("a\nb")).validate().is_err());
+
+        let refused = |reason: &str| BusResponse::Error {
+            code: BusErrorCode::Io,
+            reason: reason.into(),
+        };
+        assert!(refused("").validate().is_ok());
+        // The local `kleyad` may quote more, and in several lines.
+        assert!(refused(&"a\n".repeat(200)).validate().is_ok());
     }
 }

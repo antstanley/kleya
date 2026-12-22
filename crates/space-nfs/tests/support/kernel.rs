@@ -2,7 +2,7 @@
 //!
 //! Linux needs passwordless `sudo` and `mount.nfs`. Without them tests fail in CI, and skip and
 //! say so elsewhere. On macOS nothing may be missing, and nothing is skipped.
-#![allow(clippy::panic, clippy::expect_used)]
+#![allow(clippy::panic, clippy::expect_used, clippy::print_stderr)]
 
 use space_nfs::{
     is_space_mounted,

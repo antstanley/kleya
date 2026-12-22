@@ -5,14 +5,17 @@
 
 use crate::{
     bindings::{read_bounded_file, read_private_secret_file, write_private_atomic, BindingStore},
-    bus::{resolve_bin_dir, resolve_runtime_paths, send_capability_ipc, KleyadBus},
+    bus::{
+        ask_space, invalid_reply, is_invalid_reply, resolve_bin_dir, resolve_runtime_paths,
+        KleyadBus,
+    },
     cap::map_core_error,
     clap_args::{
         KeyStoreArg, LeaseModeArg, SignCommitArgs, SpaceArtifactCommand, SpaceCommand,
         SpaceCredsCommand, SpaceDaemonCommand, SpaceScratchCommand, SpaceWsCommand, VcsModeArg,
     },
     envelope::{print_json_data, print_json_list},
-    session,
+    output, session,
 };
 use base64::{engine::general_purpose::STANDARD as B64, Engine as _};
 use kleya_core::{
@@ -20,8 +23,8 @@ use kleya_core::{
     CapabilityName, Error, ParsedConfig, Result,
 };
 use kleya_ipc::{
-    ensure_private_dir, verify_trusted_bin_dir, verify_trusted_executable, BusErrorCode,
-    CoreErrorCode, CoreFrame, HostBinding, HostBindingState, RemoteCoreOptions,
+    capability_socket_path, ensure_private_dir, verify_trusted_bin_dir, verify_trusted_executable,
+    BusErrorCode, CoreErrorCode, CoreFrame, HostBinding, HostBindingState, RemoteCoreOptions,
 };
 use space_core::{
     crypto::{
@@ -159,7 +162,9 @@ pub async fn run_space(
                     }
                 }
             }
-            println!("initialized space '{space_name}' (space_id={space_id})");
+            output::line(format_args!(
+                "initialized space '{space_name}' (space_id={space_id})"
+            ))?;
             Ok(0)
         }
         SpaceCommand::Mount {
@@ -176,11 +181,11 @@ pub async fn run_space(
             let ws_name = ws.as_deref().map(parse_ws_name).transpose()?;
             let mode = map_lease_mode(lease_mode);
             mount_local_space(cfg, &space_cfg, &mp, ws_name, mode, cancel).await?;
-            println!(
+            output::line(format_args!(
                 "mounted space '{}' at {}",
                 space_cfg.space_name,
                 mp.display()
-            );
+            ))?;
             Ok(0)
         }
         SpaceCommand::Unmount {
@@ -199,7 +204,7 @@ pub async fn run_space(
             )
             .await?;
             expect_space_ok(space_name.as_str(), None, resp)?;
-            println!("unmounted space '{space_name}'");
+            output::line(format_args!("unmounted space '{space_name}'"))?;
             Ok(0)
         }
         SpaceCommand::Status { name, json } => {
@@ -231,11 +236,12 @@ pub async fn run_space(
                         });
                         print_json_data(&payload)?;
                     } else {
-                        println!(
-                            "space={space_name} id={space_id} mounted={mounted} mountpoint={} peers={online_peers} leased={}",
+                        output::line(format_args!(
+                            "space={space_name} id={space_id} mounted={mounted} \
+                             mountpoint={} peers={online_peers} leased={}",
                             mountpoint.as_deref().unwrap_or("-"),
-                            leased_workspaces.len(),
-                        );
+                            leased_workspaces.len()
+                        ))?;
                     }
                     Ok(0)
                 }
@@ -268,7 +274,7 @@ pub async fn run_space(
                 cancel,
             )
             .await?;
-            println!("attached space '{name}' to node '{node}'");
+            output::line(format_args!("attached space '{name}' to node '{node}'"))?;
             Ok(0)
         }
         SpaceCommand::Scratch { action } => run_space_scratch(action).await,
@@ -306,9 +312,10 @@ pub async fn run_space(
                 .await
                 {
                     Ok(SpaceIpcResponse::Status { mounted, .. }) => {
-                        println!("running mounted={mounted}");
+                        output::line(format_args!("running mounted={mounted}"))?;
                     }
-                    _ => println!("stopped"),
+                    Err(e) if is_invalid_reply(&e) => return Err(e),
+                    _ => output::line("stopped")?,
                 }
                 Ok(0)
             }
@@ -324,7 +331,7 @@ pub async fn run_space(
                 )
                 .await?;
                 expect_space_ok(space_name.as_str(), None, resp)?;
-                println!("stopped kleya-spaced for '{space_name}'");
+                output::line(format_args!("stopped kleya-spaced for '{space_name}'"))?;
                 Ok(0)
             }
         },
@@ -357,6 +364,7 @@ async fn run_verify_commit(
                 "unexpected SpaceIpcResponse to VerifyCommit",
             )));
         }
+        Err(e) if is_invalid_reply(&e) => return Err(e),
         Err(_) => {
             let space_cfg = load_space_config(name)?;
             let spaced = find_trusted_spaced(cfg)?;
@@ -399,10 +407,10 @@ async fn run_verify_commit(
         });
         print_json_data(&payload)?;
     } else {
-        println!(
+        output::line(format_args!(
             "verified={verified} cert_id={cert_id} author={} <{}>",
             author.author_name, author.author_email
-        );
+        ))?;
     }
     Ok(i32::from(!verified))
 }
@@ -447,12 +455,12 @@ async fn run_space_gc(
             retained_recent,
             deleted,
         } => {
-            println!(
+            output::line(format_args!(
                 "gc dry_run={dry_run} unreferenced_snapshots={} unreferenced_packlets={} \
                  retained_recent={retained_recent} deleted={deleted}",
                 unreferenced_snapshots.len(),
-                unreferenced_packlets.len(),
-            );
+                unreferenced_packlets.len()
+            ))?;
             Ok(0)
         }
         WorkerResponse::Error { code, reason } => {
@@ -521,7 +529,9 @@ async fn run_space_ws(action: SpaceWsCommand) -> Result<i32> {
             )
             .await?;
             expect_space_ok(space_name.as_str(), Some(ws_name.as_str()), resp)?;
-            println!("attached workspace '{ws_name}' in space '{space_name}'");
+            output::line(format_args!(
+                "attached workspace '{ws_name}' in space '{space_name}'"
+            ))?;
             Ok(0)
         }
         SpaceWsCommand::Release { name, ws } => {
@@ -536,7 +546,9 @@ async fn run_space_ws(action: SpaceWsCommand) -> Result<i32> {
             )
             .await?;
             expect_space_ok(space_name.as_str(), Some(ws_name.as_str()), resp)?;
-            println!("released workspace '{ws_name}' in space '{space_name}'");
+            output::line(format_args!(
+                "released workspace '{ws_name}' in space '{space_name}'"
+            ))?;
             Ok(0)
         }
         SpaceWsCommand::List { name, json } => {
@@ -560,7 +572,7 @@ async fn run_space_ws(action: SpaceWsCommand) -> Result<i32> {
                         print_json_list(&items)?;
                     } else {
                         for ws in leased_workspaces {
-                            println!("{ws}");
+                            output::line(&ws)?;
                         }
                     }
                     Ok(0)
@@ -593,9 +605,9 @@ async fn run_space_scratch(action: SpaceScratchCommand) -> Result<i32> {
                 }
             }
         }
-        println!("cleaned {}", scratch.display());
+        output::line(format_args!("cleaned {}", scratch.display()))?;
     } else {
-        println!("{}", scratch.display());
+        output::line(scratch.display())?;
     }
     Ok(0)
 }
@@ -620,7 +632,7 @@ async fn run_space_artifact(action: SpaceArtifactCommand) -> Result<i32> {
                 fs::create_dir_all(parent)?;
             }
             fs::copy(&file, &dest)?;
-            println!("published artifacts/{rel}");
+            output::line(format_args!("published artifacts/{rel}"))?;
             Ok(0)
         }
         SpaceArtifactCommand::List { name, json } => {
@@ -644,7 +656,7 @@ async fn run_space_artifact(action: SpaceArtifactCommand) -> Result<i32> {
                 print_json_list(&items)?;
             } else {
                 for e in entries {
-                    println!("{e}");
+                    output::line(&e)?;
                 }
             }
             Ok(0)
@@ -653,7 +665,10 @@ async fn run_space_artifact(action: SpaceArtifactCommand) -> Result<i32> {
             validate_rel_path(&key)?;
             let mp = mounted_space_root(&name).await?;
             fs::copy(mp.join("artifacts").join(&key), &dest)?;
-            println!("fetched artifacts/{key} -> {}", dest.display());
+            output::line(format_args!(
+                "fetched artifacts/{key} -> {}",
+                dest.display()
+            ))?;
             Ok(0)
         }
     }
@@ -705,7 +720,7 @@ async fn run_space_creds(
             };
             let resp = dispatch_space_request(cfg, &name, node.as_deref(), &req, cancel).await?;
             expect_space_ok(&name, None, resp)?;
-            println!("installed credentials for space '{name}'");
+            output::line(format_args!("installed credentials for space '{name}'"))?;
             Ok(0)
         }
         SpaceCredsCommand::Revoke { name, node } => {
@@ -714,7 +729,7 @@ async fn run_space_creds(
             };
             let resp = dispatch_space_request(cfg, &name, node.as_deref(), &req, cancel).await?;
             expect_space_ok(&name, None, resp)?;
-            println!("revoked credentials for space '{name}'");
+            output::line(format_args!("revoked credentials for space '{name}'"))?;
             Ok(0)
         }
     }
@@ -806,7 +821,7 @@ pub async fn run_sign_commit(args: &SignCommitArgs) -> Result<i32> {
                     if let Some(sig_path) = output_file {
                         fs::write(sig_path, &sshsig_pem)?;
                     } else {
-                        print!("{sshsig_pem}");
+                        output::document(&sshsig_pem)?;
                     }
                     Ok(0)
                 }
@@ -867,8 +882,9 @@ async fn mount_local_space(
     let enroll_req = SpaceIpcRequest::EnrollInfo {
         ipc_version: IPC_VERSION_V1,
     };
-    let enroll_resp = if let Ok(r) = send_local_space_ipc(name, &enroll_req).await {
-        r
+    let running = send_local_space_ipc(name, &enroll_req).await;
+    let enroll_resp = if running.as_ref().map_or_else(is_invalid_reply, |_| true) {
+        running?
     } else {
         let spaced = find_trusted_spaced(cfg)?;
         let paths = resolve_runtime_paths()?;
@@ -906,8 +922,9 @@ async fn wait_for_local_space_enroll(
         if cancel.is_cancelled() {
             return Err(Error::UserAborted);
         }
-        if let Ok(resp) = send_local_space_ipc(space_name, &req).await {
-            return Ok(resp);
+        match send_local_space_ipc(space_name, &req).await {
+            Err(e) if !is_invalid_reply(&e) => {}
+            answered => return answered,
         }
         tokio::time::sleep(SPACED_AUTOSTART_POLL).await;
     }
@@ -1088,7 +1105,8 @@ pub(crate) async fn unmount_remote_space(
     let unconfirmed = |reason: String, reachable| RemoteUnmount::Unconfirmed { reason, reachable };
     Some(match answer {
         Ok(Ok(outcome)) => outcome,
-        Ok(Err(err)) => unconfirmed(err.to_string(), false),
+        // An answer that breaks the protocol is one. The next request may be understood.
+        Ok(Err(err)) => unconfirmed(err.to_string(), is_invalid_reply(&err)),
         Err(_) => unconfirmed(format!("no answer within {} s", limit.as_secs()), true),
     })
 }
@@ -1123,14 +1141,11 @@ async fn ask_remote_space(
 /// Node's `kleyad`: `not-found` from the Space itself is about something that its flush misses.
 fn read_unmount_reply(frame: CoreFrame) -> RemoteUnmount {
     let reason = match frame {
-        CoreFrame::CapabilityControlReply { payload_b64 } => {
-            let reply = B64.decode(payload_b64).unwrap_or_default();
-            match serde_json::from_slice(&reply) {
-                Ok(SpaceIpcResponse::Ok) => return RemoteUnmount::Confirmed,
-                Ok(SpaceIpcResponse::Error { reason, .. }) => reason,
-                _ => "the answer cannot be read".to_owned(),
-            }
-        }
+        CoreFrame::CapabilityControlReply { payload_b64 } => match read_space_reply(&payload_b64) {
+            Ok(SpaceIpcResponse::Ok) => return RemoteUnmount::Confirmed,
+            Ok(SpaceIpcResponse::Error { reason, .. }) => reason,
+            _ => "the answer cannot be read".to_owned(),
+        },
         CoreFrame::Error {
             code: CoreErrorCode::NotFound,
             ..
@@ -1142,6 +1157,15 @@ fn read_unmount_reply(frame: CoreFrame) -> RemoteUnmount {
         reason,
         reachable: true,
     }
+}
+
+/// Decode and validate the reply of a Space on a Node.
+fn read_space_reply(payload_b64: &str) -> Result<SpaceIpcResponse> {
+    let invalid = || invalid_reply("the Node's kleya-spaced", "SpaceIpcResponse");
+    let raw = B64.decode(payload_b64).map_err(|_| invalid())?;
+    let reply: SpaceIpcResponse = serde_json::from_slice(&raw).map_err(|_| invalid())?;
+    reply.validate().map_err(|_| invalid())?;
+    Ok(reply)
 }
 
 async fn invoke_spaced_worker(
@@ -1186,7 +1210,7 @@ async fn invoke_spaced_worker(
         )));
     }
     serde_json::from_slice(&out_bytes)
-        .map_err(|e| Error::Io(io::Error::other(format!("invalid worker JSON: {e}"))))
+        .map_err(|_| invalid_reply("kleya-spaced worker", "WorkerResponse"))
 }
 
 async fn dispatch_space_request(
@@ -1211,7 +1235,11 @@ pub(crate) async fn send_local_space_ipc(
     req.validate().map_err(map_space_err)?;
     let paths = resolve_runtime_paths()?;
     let cap = CapabilityName::new("spaces")?;
-    send_capability_ipc(&paths, &cap, space_name, req).await
+    ask_space(
+        &capability_socket_path(&paths.runtime_dir, &cap, space_name)?,
+        req,
+    )
+    .await
 }
 
 async fn send_remote_space_ipc(
@@ -1236,16 +1264,7 @@ async fn send_remote_space_ipc(
         res = bus.remote_core(binding.clone(), frame) => res?,
     };
     match reply {
-        CoreFrame::CapabilityControlReply { payload_b64 } => {
-            let raw = B64.decode(payload_b64).map_err(|_| {
-                Error::Io(io::Error::other("invalid base64 in CapabilityControlReply"))
-            })?;
-            let resp: SpaceIpcResponse = serde_json::from_slice(&raw).map_err(|e| {
-                Error::Io(io::Error::other(format!("invalid SpaceIpcResponse: {e}")))
-            })?;
-            resp.validate().map_err(map_space_err)?;
-            Ok(resp)
-        }
+        CoreFrame::CapabilityControlReply { payload_b64 } => read_space_reply(&payload_b64),
         CoreFrame::Error { code, reason } => Err(map_core_error(code, &reason)),
         _ => Err(Error::Io(io::Error::other(
             "unexpected CoreFrame reply to CapabilityControl",
