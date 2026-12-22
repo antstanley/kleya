@@ -141,6 +141,42 @@ When fenced, `kleya-spaced` switches the workspace read-only (`ROFS`) and moves 
    ```
 4. **Verify commits & clean up:** Commit your recovered changes in the active workspace (`jj status` / `git status`). If you expect frequent brief disconnects while editing alone, mount or attach with `--lease-mode optimistic`.
 
+## Refused Space records (exit `2`, or `74` from `gc`)
+
+### `record '<key>' refused` because of its time
+
+Records in the bucket count only if the store received them while their writer's grant was live. A record is refused if its own time and the store's differ by more than five minutes, if it was uploaded in parts, or if it is dated outside its grant.
+
+1. On a machine with the root key, list every failing record. This changes nothing:
+   ```bash
+   kleya space recover <SPACE>
+   ```
+2. Use the repair that fits:
+   - Many records with `reason=time`, after the bucket was copied or restored: `kleya space recover <SPACE> --copied`. See [Moving a Space to another bucket](spaces.md#moving-a-space-to-another-bucket).
+   - A key under `leases/`: `kleya space recover <SPACE> --ws <WS>`. The key does not show the workspace's name. The command prints the name on stderr if the lease can still be read. It is also the workspace that you were attaching or flushing when the host refused the lease.
+   - Another key: delete the object, once you know what wrote it. For `quarantine/`, rescue the edits first.
+
+### `the stored lease of workspace '<ws>' ...` is missing or older
+
+The bucket has gone back to an earlier lease, or lost it, for example after an old object version was restored. The host that prints this has seen a newer one. It changes nothing in the bucket and keeps your local edits.
+
+Run the command from the message, as printed, on a machine with the root key:
+
+```bash
+kleya space recover <SPACE> --ws <WS> --mark <MARK>
+```
+
+Then attach the workspace again. `kleya space recover <SPACE>` alone can report no failure there, because that machine may never have seen the newer lease.
+
+### `missing field 'store_copies'` when attaching a Space
+
+The Space was created by an earlier release, whose manifest this release cannot read. Replace it with a new Space:
+
+1. With the **earlier** release, mount the Space, copy your files out of the mount, push your commits, and unmount.
+2. Update `kleya` and `kleya-spaced`.
+3. Run `kleya space init` with a **new name**, and a new prefix or an empty bucket. The old name would replace the old Space's root key, and a prefix that already has a manifest is refused.
+4. Mount the new Space and copy your work in.
+
 ## `kleya update` issues
 
 - **Exit `2` in non-interactive shells:** `kleya update` refuses to prompt when stdin is not a terminal; pass `kleya update --yes` (or `--check` to inspect only).

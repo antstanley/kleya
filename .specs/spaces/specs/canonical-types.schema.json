@@ -80,7 +80,11 @@
       "properties": {
         "space_name": { "$ref": "#/$defs/SpaceName" },
         "space_id": { "$ref": "#/$defs/SpaceId" },
-        "bucket": { "type": "string", "minLength": 1 },
+        "bucket": {
+          "type": "string",
+          "minLength": 1,
+          "not": { "pattern": "--xa?-s3$" }
+        },
         "prefix": { "type": "string" },
         "endpoint_url": { "type": ["string", "null"], "format": "uri" },
         "region": { "type": ["string", "null"], "minLength": 1 },
@@ -137,10 +141,31 @@
         "ciphertext_b64": { "type": "string", "minLength": 1 }
       }
     },
+    "StoreCopyWindow": {
+      "type": "object",
+      "description": "Objects stored from copied_after to copied_before (Unix seconds, inclusive) were copied from another bucket. copied_after <= copied_before, and the span is at most 604800 seconds.",
+      "additionalProperties": false,
+      "required": ["copied_after", "copied_before"],
+      "properties": {
+        "copied_after": { "type": "integer", "minimum": 0 },
+        "copied_before": { "type": "integer", "minimum": 0 }
+      }
+    },
     "SpaceManifest": {
       "type": "object",
       "additionalProperties": false,
-      "required": ["version", "space_id", "space_name", "root_public_key", "vcs", "created_at", "key_check_b64", "default_ignore", "signature"],
+      "required": [
+        "version",
+        "space_id",
+        "space_name",
+        "root_public_key",
+        "vcs",
+        "created_at",
+        "key_check_b64",
+        "default_ignore",
+        "store_copies",
+        "signature"
+      ],
       "properties": {
         "version": { "const": 1 },
         "space_id": { "$ref": "#/$defs/SpaceId" },
@@ -152,6 +177,11 @@
         "default_ignore": {
           "type": "array",
           "items": { "type": "string", "minLength": 1 }
+        },
+        "store_copies": {
+          "type": "array",
+          "maxItems": 16,
+          "items": { "$ref": "#/$defs/StoreCopyWindow" }
         },
         "signature": { "$ref": "#/$defs/HybridSignature" }
       }
@@ -238,6 +268,35 @@
       },
       "then": { "properties": { "holder_public_key": { "type": "null" } } },
       "else": { "properties": { "holder_public_key": { "$ref": "#/$defs/HybridSigningPublicKey" } } }
+    },
+    "LeaseMark": {
+      "type": "object",
+      "description": "updated_at is the value of WorkspaceLease.updated_at, in Unix seconds. 'Lease marks' gives the order and the written form.",
+      "additionalProperties": false,
+      "required": ["epoch", "updated_at", "root_snapshot"],
+      "properties": {
+        "epoch": { "type": "integer", "minimum": 1 },
+        "updated_at": { "type": "integer", "minimum": 0 },
+        "root_snapshot": {
+          "$ref": "https://kleya.dev/schemas/canonical-types.schema.json#/$defs/Blake3Digest"
+        }
+      }
+    },
+    "LeaseMarks": {
+      "type": "object",
+      "description": "Host-local lease-marks.json. Keys of marks are <ws_mac> tokens.",
+      "additionalProperties": false,
+      "required": ["version", "space_id", "marks"],
+      "properties": {
+        "version": { "const": 1 },
+        "space_id": { "$ref": "#/$defs/SpaceId" },
+        "marks": {
+          "type": "object",
+          "maxProperties": 4096,
+          "propertyNames": { "pattern": "^[0-9a-f]{64}$" },
+          "additionalProperties": { "$ref": "#/$defs/LeaseMark" }
+        }
+      }
     },
     "SliceRoot": {
       "type": "object",
@@ -783,7 +842,7 @@
     },
     "WorkerLockAuthority": {
       "type": "object",
-      "description": "Short-lived writer authority used by kleya-spaced worker gc to hold refs/git_lock.sealed.",
+      "description": "Short-lived writer authority with which kleya-spaced worker gc and recover hold refs/git_lock.sealed, and with which recover signs a lease.",
       "additionalProperties": false,
       "required": ["member", "workspace", "mldsa65_seed_b64", "ed25519_seed_b64", "grant"],
       "properties": {
@@ -794,8 +853,19 @@
         "grant": { "$ref": "#/$defs/SpaceGrant" }
       }
     },
+    "RecordFailure": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["key", "reason"],
+      "properties": {
+        "key": { "type": "string", "minLength": 1 },
+        "reason": {
+          "enum": ["time", "multipart", "grant", "invalid", "rolled-back"]
+        }
+      }
+    },
     "WorkerRequest": {
-      "description": "One-shot JSON request written to kleya-spaced worker stdin for unmounted init, gc, and verify-commit.",
+      "description": "One-shot JSON request written to kleya-spaced worker stdin for unmounted init, gc, recover, and verify-commit.",
       "oneOf": [
         {
           "type": "object",
@@ -832,6 +902,49 @@
             "subkeys": { "$ref": "#/$defs/AttachSubkeys" },
             "repo_path": { "type": "string", "minLength": 1 },
             "rev": { "type": "string", "minLength": 1, "maxLength": 256 }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["kind", "config", "subkeys"],
+          "properties": {
+            "kind": { "const": "recover-check" },
+            "config": { "$ref": "#/$defs/SpaceConfig" },
+            "subkeys": { "$ref": "#/$defs/AttachSubkeys" }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["kind", "config", "subkeys", "manifest", "if_match"],
+          "properties": {
+            "kind": { "const": "recover-copied" },
+            "config": { "$ref": "#/$defs/SpaceConfig" },
+            "subkeys": { "$ref": "#/$defs/AttachSubkeys" },
+            "manifest": { "$ref": "#/$defs/SpaceManifest" },
+            "if_match": { "type": "string", "minLength": 1 }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["kind", "config", "subkeys", "authority", "mark"],
+          "properties": {
+            "kind": { "const": "recover-lease" },
+            "config": { "$ref": "#/$defs/SpaceConfig" },
+            "subkeys": { "$ref": "#/$defs/AttachSubkeys" },
+            "authority": {
+              "description": "authority.workspace names the workspace to recover.",
+              "$ref": "#/$defs/WorkerLockAuthority"
+            },
+            "mark": {
+              "description": "Value of --mark, or null.",
+              "anyOf": [
+                { "type": "null" },
+                { "$ref": "#/$defs/LeaseMark" }
+              ]
+            }
           }
         }
       ]
@@ -877,6 +990,53 @@
             "kind": { "const": "error" },
             "code": { "enum": ["invalid", "fenced", "unauthorized", "not-found", "io"] },
             "reason": { "type": "string", "minLength": 1 }
+          }
+        },
+        {
+          "type": "object",
+          "description": "Reply to recover-check, and to recover-copied when records still fail and the manifest was not replaced. manifest and manifest_etag are the stored ones. proposed_window is null when no record fails on time alone.",
+          "additionalProperties": false,
+          "required": [
+            "kind",
+            "records_checked",
+            "failures",
+            "failures_total",
+            "proposed_window",
+            "manifest",
+            "manifest_etag"
+          ],
+          "properties": {
+            "kind": { "const": "recover-report" },
+            "records_checked": { "type": "integer", "minimum": 0 },
+            "failures": {
+              "type": "array",
+              "maxItems": 1000,
+              "items": { "$ref": "#/$defs/RecordFailure" }
+            },
+            "failures_total": { "type": "integer", "minimum": 0 },
+            "proposed_window": {
+              "anyOf": [
+                { "type": "null" },
+                { "$ref": "#/$defs/StoreCopyWindow" }
+              ]
+            },
+            "manifest": { "$ref": "#/$defs/SpaceManifest" },
+            "manifest_etag": { "type": "string", "minLength": 1 }
+          }
+        },
+        {
+          "type": "object",
+          "description": "Reply to recover-lease when a lease was written. The reply is ok when the stored lease already passes.",
+          "additionalProperties": false,
+          "required": ["kind", "workspace", "epoch", "root_snapshot", "source"],
+          "properties": {
+            "kind": { "const": "lease-recovered" },
+            "workspace": { "$ref": "#/$defs/WorkspaceName" },
+            "epoch": { "type": "integer", "minimum": 2 },
+            "root_snapshot": {
+              "$ref": "https://kleya.dev/schemas/canonical-types.schema.json#/$defs/Blake3Digest"
+            },
+            "source": { "enum": ["mark", "store"] }
           }
         }
       ]

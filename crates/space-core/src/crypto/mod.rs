@@ -34,9 +34,9 @@ pub use kdf::{
 pub use records::{
     create_key_check_tag, sign_commit_attestation, sign_commit_signing_cert, sign_git_ref_lock,
     sign_op_head_record, sign_peer_presence, sign_quarantine_record, sign_slice_root,
-    sign_snapshot_header, sign_space_grant, sign_space_manifest, sign_workspace_lease,
-    verify_commit_attestation, verify_commit_signing_cert, verify_git_ref_lock,
-    verify_key_check_tag, verify_op_head_record, verify_peer_presence, verify_quarantine_record,
-    verify_slice_root, verify_snapshot_header, verify_space_grant, verify_space_manifest,
-    verify_workspace_lease,
+    sign_snapshot_header, sign_space_grant, sign_space_manifest, sign_space_manifest_with_copy,
+    sign_workspace_lease, verify_commit_attestation, verify_commit_signing_cert,
+    verify_git_ref_lock, verify_git_refs_header, verify_key_check_tag, verify_op_head_record,
+    verify_peer_presence, verify_quarantine_record, verify_slice_root, verify_snapshot_header,
+    verify_space_grant, verify_space_manifest, verify_workspace_lease,
 };

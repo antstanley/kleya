@@ -136,7 +136,12 @@ kleya space verify-commit work HEAD --json
 # Reclaim unreachable S3 objects and cleanly unmount
 kleya space gc work --dry-run
 kleya space unmount work
+
+# Check the signed records in the bucket (changes nothing; exits 1 if any fails)
+kleya space recover work
 ```
+
+**Ask the user before `kleya space recover --copied` or `--ws`.** Both are repairs signed with the root key, and both need a terminal. Pass `--mark` exactly as an error message prints it, and never write one yourself.
 
 ## Configuration (`~/.config/kleya/config.toml`)
 
@@ -195,7 +200,7 @@ Read `data.entries[].action` from `kleya update --check --json`: `replace` and `
 | Code | Meaning | Action |
 |---|---|---|
 | `0` | Success | — |
-| `1` | Bootstrap user-data exceeds 16 KiB gzipped cap (or unverified commit in `verify-commit`) | Trim bootstrap inputs or inspect commit signature |
+| `1` | Bootstrap user-data exceeds 16 KiB gzipped cap (or unverified commit in `verify-commit`, or failing records in `space recover`) | Trim bootstrap inputs, inspect commit signature, or show the failing records to the user |
 | `2` | Invalid config/flags, missing capability/provider, a plugin or capability Kleya does not publish, `cap update --node` without a suitable local binary, destination exists without `--force`, or non-TTY `update` without `--yes` | Read stderr; run suggested `kleya cap enable` / `kleya node provider enable` or fix config |
 | `3` | Node, binding, default VPC, or subnet not found | Check `--region` / `kleya list` / `aws ec2 create-default-vpc` or set `subnet_id` |
 | `4` | Ambiguous handle | Disambiguate with the immutable provider ID (e.g. `i-...`) |
@@ -231,7 +236,7 @@ kleya terminate <handle> [--yes]
 kleya node configure|apply|exec|harness|terminal|copy|enroll|update|revoke <handle> ...
 
 # Spaces
-kleya space init|mount|unmount|status|ws|attach|scratch|artifact|creds|verify-commit|sign-commit|exec|gc|daemon ...
+kleya space init|mount|unmount|status|ws|attach|scratch|artifact|creds|verify-commit|sign-commit|exec|gc|recover|daemon ...
 
 # Config, completions, updates
 kleya config show|path

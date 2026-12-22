@@ -8,7 +8,15 @@ Spaces work with any S3-compatible object store supporting conditional writes (`
 - **AWS S3** (standard `AWS_*` credentials or profile)
 - **Cloudflare R2** (`--endpoint-url https://<account-id>.r2.cloudflarestorage.com --region auto`)
 - **Tigris** (`--endpoint-url https://fly.storage.tigris.dev --region auto`)
-- **MinIO** (`--endpoint-url http://127.0.0.1:9000 --region us-east-1`)
+- **MinIO** (`--endpoint-url http://127.0.0.1:9000 --region us-east-1`). A member with write access may be able to set an object's modification time there, so remove bucket access as soon as a member leaves. A proxy in front of MinIO should drop `X-Minio-Source-*` request headers from members.
+
+Records in the bucket are judged by the time at which the store received them, so the store must:
+- set `Last-Modified` itself when an object is written, and never let members choose it or write replicas;
+- send `Date` with every response.
+
+S3 directory buckets (names ending in `--x-s3` or `--xa-s3`) cannot be used, because renaming an object there keeps its old modification time. `kleya space init` refuses them with exit `2`. On Tigris, use a single-region or multi-region bucket: where reads can be briefly out of date, an operation may fail and succeed when repeated.
+
+Each Node needs to read, write and delete objects under the prefix and to list the bucket. On AWS that is `s3:GetObject`, `s3:PutObject` and `s3:DeleteObject` on `arn:aws:s3:::<bucket>/<prefix>/*`, and `s3:ListBucket` on the bucket, limited to the prefix. Do not allow deleting object versions, writing replicas, or changing bucket settings.
 
 Enable the `spaces` capability on each host that will mount the Space:
 
@@ -164,6 +172,15 @@ You can also attach on demand right before starting a coding harness:
 kleya node harness dev --pty --space work --ws agent-1 -- claude
 ```
 
+## Removing a member
+
+A Node or person has two things that must both end: the `SpaceGrant` and the access to the bucket.
+
+1. Let the grant expire. It lasts 24 hours unless `--grant-ttl-hours` said otherwise. Five minutes after it expires, nothing its holder writes is accepted by other hosts. What they wrote before stays readable.
+2. Remove their bucket credentials or role.
+
+Until the bucket access is gone, the former member can delete or overwrite objects, which can make a workspace unavailable or stop `kleya space gc`. They can also read whatever the keys they received still decrypt. After removing access, run [`kleya space recover`](#checking-and-repairing-stored-records) to see whether anything was damaged.
+
 ## Unattended hybrid commit signing & `verify-commit`
 
 When `commit_signing` is enabled (the default; pass `--no-commit-signing` to `space init` to disable), `kleya-spaced` automatically derives scoped per-`(workspace, epoch)` signing keys and exposes an OpenSSH `ssh-keygen -Y` compatible shim:
@@ -180,6 +197,8 @@ kleya space verify-commit work HEAD --json
 ```
 
 Exits `0` if verified, `1` if verification fails.
+
+Commits can be signed while the store is unreachable. Their attestations wait on the host and must reach the store within five minutes of the signing certificate's expiry, which is at most that of the grant. They are uploaded before the next flush. If the daemon stops first, for example after `kleya space unmount --offline`, they are lost. A commit without a stored attestation is not verified; sign it again under the current lease.
 
 ## Space credentials (`kleya space creds`)
 
@@ -228,6 +247,36 @@ If another host takes over a workspace (`kleya space ws attach <space> <ws> --ta
 
 See [Troubleshooting — Exit code 75 (`LeaseFenced`) recovery](troubleshooting.md#exit-code-75-leasefenced-recovery) for step-by-step recovery commands.
 
+## Checking and repairing stored records
+
+`kleya space recover` checks every signed record in the bucket and repairs what hosts refuse. It uses the root key, so run it on the machine where you ran `kleya space init`. The Space need not be mounted.
+
+```bash
+# Check only. Exits 0 if every record passes, 1 if any fails
+kleya space recover work
+
+# Accept a bucket whose objects were copied from another one
+kleya space recover work --copied
+
+# Replace the lease of one workspace that hosts refuse
+kleya space recover work --ws agent-1
+```
+
+Both repairs ask first and need a terminal. If there is nothing to repair, they change nothing.
+
+Each host remembers the newest lease it has accepted for each workspace. If the bucket later has an older one or none, the host refuses it, keeps your local edits, and prints a command with `--mark`. Copy that command as it stands to the machine with the root key. Run it before the next `kleya space gc`, which may delete the snapshot that is to be restored.
+
+### Moving a Space to another bucket
+
+Copying objects gives them a new modification time, so hosts refuse them until you accept the copy.
+
+1. Stop all writers. Run `kleya space recover work` on the old bucket. Repair each lease it reports with `--ws`, and delete every other object it reports.
+2. Create the new bucket without access for former members, and copy the objects. Outside `snapshots/` and `packlets/`, use single-request copies: an object copied in parts is refused.
+3. Set `bucket`, and `prefix`, `endpoint_url` and `region` if they change, in `~/.config/kleya/spaces/work.json`.
+4. Run `kleya space recover work --copied`, then mount or attach the Space again on each host.
+
+All objects must have been copied within seven days. S3 replication keeps the original times and needs no recovery.
+
 ## Garbage collection, unmounting, and daemon lifecycle
 
 ```bash
@@ -248,3 +297,5 @@ kleya space unmount work --force
 kleya space daemon status work
 kleya space daemon stop work
 ```
+
+If a stored record cannot be accepted, `gc` stops with exit `74` before it deletes anything. Run [`kleya space recover`](#checking-and-repairing-stored-records) to see which records fail.

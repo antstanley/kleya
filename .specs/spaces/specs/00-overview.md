@@ -99,7 +99,8 @@ Agents also need controlled access to scoped credentials (`GH_TOKEN`, model API 
 
 - Target Linux Nodes provide `mount.nfs` (`nfs-utils` on Amazon Linux 2023) and passwordless `sudo` for the development user, while macOS hosts provide `/sbin/mount_nfs`.
 - The selected S3-compatible bucket enforces strong read-after-write consistency and atomic `If-Match` and `If-None-Match` conditional writes.
-- Clocks across participating hosts stay within five minutes for credential and presence expiry checks; lease fencing relies on monotonic integer epochs rather than wall-clock ordering.
+- Clocks across participating hosts stay within five minutes for checks made against the present: grant issue, mesh admission and credential expiry. Records in the object store do not depend on host clocks, because writer and reader both use the store's time. Lease order relies on integer epochs, not time.
+- The object store is trusted to report the time at which it stored an object, and not to let a writer choose it. The provider can still withhold objects, return old ones or report false times. Encryption and signatures limit it to content that members once wrote.
 
 **Decisions**
 

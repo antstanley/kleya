@@ -1,0 +1,442 @@
+//! `lease-marks.json`: the newest lease this host has accepted for each workspace.
+//!
+//! The file lives beside the ephemeral `run-*` directories and survives restarts. Only the
+//! daemon that holds `<state_dir>/<space>/lock` writes it; the worker reads it.
+
+use nix::fcntl::OFlag;
+use serde::{Deserialize, Serialize};
+use space_core::{
+    crypto::SpaceDomainKeys,
+    limits::{LEASE_MARKS_BYTES_MAX, LEASE_MARKS_MAX},
+    model::{LeaseMark, SpaceId, SpaceName, WorkspaceName},
+    ports::LeaseMarkStore,
+    Result, SpaceError,
+};
+use std::{
+    collections::BTreeMap,
+    fs::{self, File, OpenOptions},
+    io::{ErrorKind, Read, Write},
+    os::unix::fs::OpenOptionsExt,
+    path::{Path, PathBuf},
+    sync::{Mutex, MutexGuard, PoisonError},
+};
+
+/// File name inside `<state_dir>/<space>/`.
+pub const LEASE_MARKS_FILE: &str = "lease-marks.json";
+/// Length of a `<ws_mac>` token in characters.
+const WS_MAC_CHARS: usize = 64;
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct MarksDocument {
+    version: u32,
+    space_id: SpaceId,
+    marks: BTreeMap<String, LeaseMark>,
+}
+
+/// Marks of one Space on this host.
+pub struct LeaseMarksFile {
+    path: PathBuf,
+    space_id: SpaceId,
+    keys: SpaceDomainKeys,
+    writable: bool,
+    marks: Mutex<BTreeMap<String, LeaseMark>>,
+}
+
+impl LeaseMarksFile {
+    /// Load the marks for the daemon, which saves new ones.
+    pub fn open(
+        state_dir: &Path,
+        space: &SpaceName,
+        space_id: SpaceId,
+        keys: &SpaceDomainKeys,
+    ) -> Result<Self> {
+        Self::load(state_dir, space, space_id, keys, true)
+    }
+
+    /// Load the marks for the worker. Saving does nothing.
+    pub fn open_read_only(
+        state_dir: &Path,
+        space: &SpaceName,
+        space_id: SpaceId,
+        keys: &SpaceDomainKeys,
+    ) -> Result<Self> {
+        Self::load(state_dir, space, space_id, keys, false)
+    }
+
+    fn load(
+        state_dir: &Path,
+        space: &SpaceName,
+        space_id: SpaceId,
+        keys: &SpaceDomainKeys,
+        writable: bool,
+    ) -> Result<Self> {
+        let path = state_dir.join(space.as_str()).join(LEASE_MARKS_FILE);
+        let marks = read_marks(&path, space_id)?;
+        assert!(marks.len() <= LEASE_MARKS_MAX);
+        Ok(Self {
+            path,
+            space_id,
+            keys: keys.clone(),
+            writable,
+            marks: Mutex::new(marks),
+        })
+    }
+
+    /// Object keys of every lease this host has a mark for.
+    #[must_use]
+    pub fn lease_keys(&self) -> Vec<String> {
+        let marks = self.lock();
+        marks
+            .keys()
+            .map(|mac| format!("leases/ws-{mac}.sealed"))
+            .collect()
+    }
+
+    /// Take over the marks that `previous` holds in memory and that are newer than the ones in the
+    /// file, and save them.
+    ///
+    /// The file is read again when a Space is attached again. It may have been read before the
+    /// last mark was saved, or have been replaced by an older copy since.
+    pub fn keep_newer(&self, previous: &Self) -> Result<()> {
+        if self.space_id != previous.space_id {
+            return Err(SpaceError::Validation {
+                reason: "lease marks of another Space cannot be taken over".into(),
+            });
+        }
+        let held = previous.lock().clone();
+        let mut current = self.lock();
+        let mut marks = current.clone();
+        for (mac, mark) in held {
+            if marks.get(&mac).is_none_or(|old| mark.is_newer_than(old)) {
+                self.check_room(&marks, &mac)?;
+                marks.insert(mac, mark);
+            }
+        }
+        if marks == *current {
+            return Ok(());
+        }
+        *current = self.write(marks)?;
+        Ok(())
+    }
+
+    /// Write `marks` to disk and return them. They count in memory only once they are there.
+    fn write(&self, marks: BTreeMap<String, LeaseMark>) -> Result<BTreeMap<String, LeaseMark>> {
+        assert!(self.writable && marks.len() <= LEASE_MARKS_MAX);
+        let document = MarksDocument {
+            version: 1,
+            space_id: self.space_id,
+            marks,
+        };
+        write_marks(&self.path, &document)?;
+        Ok(document.marks)
+    }
+
+    fn lock(&self) -> MutexGuard<'_, BTreeMap<String, LeaseMark>> {
+        self.marks.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn mac(&self, workspace: &WorkspaceName) -> String {
+        self.keys.anonymize_token(workspace.as_str())
+    }
+
+    fn check_room(&self, marks: &BTreeMap<String, LeaseMark>, mac: &str) -> Result<()> {
+        if marks.len() >= LEASE_MARKS_MAX && !marks.contains_key(mac) {
+            return Err(SpaceError::Validation {
+                reason: format!(
+                    "'{}' already remembers {LEASE_MARKS_MAX} workspaces; \
+                     another workspace cannot be used on this host",
+                    self.path.display()
+                ),
+            });
+        }
+        Ok(())
+    }
+}
+
+impl LeaseMarkStore for LeaseMarksFile {
+    fn mark(&self, workspace: &WorkspaceName) -> Result<Option<LeaseMark>> {
+        Ok(self.lock().get(&self.mac(workspace)).copied())
+    }
+
+    fn ensure_room(&self, workspace: &WorkspaceName) -> Result<()> {
+        self.check_room(&self.lock(), &self.mac(workspace))
+    }
+
+    fn save(&self, workspace: &WorkspaceName, mark: LeaseMark) -> Result<()> {
+        if !self.writable {
+            return Ok(());
+        }
+        let mac = self.mac(workspace);
+        let mut current = self.lock();
+        if current
+            .get(&mac)
+            .is_some_and(|old| !mark.is_newer_than(old))
+        {
+            return Ok(());
+        }
+        self.check_room(&current, &mac)?;
+        let mut marks = current.clone();
+        marks.insert(mac, mark);
+        *current = self.write(marks)?;
+        Ok(())
+    }
+}
+
+fn damaged(path: &Path, reason: &str) -> SpaceError {
+    SpaceError::Validation {
+        reason: format!("lease marks file '{}' {reason}", path.display()),
+    }
+}
+
+/// Read and check the file. A missing file means that this host has no history.
+fn read_marks(path: &Path, space_id: SpaceId) -> Result<BTreeMap<String, LeaseMark>> {
+    // Without `O_NONBLOCK`, opening a named pipe would wait for a writer.
+    let flags = OFlag::O_NOFOLLOW | OFlag::O_NONBLOCK;
+    let file = match OpenOptions::new()
+        .read(true)
+        .custom_flags(flags.bits())
+        .open(path)
+    {
+        Ok(file) => file,
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(BTreeMap::new()),
+        Err(e) => return Err(damaged(path, &format!("cannot be opened: {e}"))),
+    };
+    if !file.metadata()?.is_file() {
+        return Err(damaged(path, "is not a regular file"));
+    }
+    let limit = u64::try_from(LEASE_MARKS_BYTES_MAX + 1).unwrap_or(u64::MAX);
+    let mut raw = Vec::new();
+    file.take(limit).read_to_end(&mut raw)?;
+    if raw.len() > LEASE_MARKS_BYTES_MAX {
+        let reason = format!("is larger than {LEASE_MARKS_BYTES_MAX} bytes");
+        return Err(damaged(path, &reason));
+    }
+    let document: MarksDocument =
+        serde_json::from_slice(&raw).map_err(|e| damaged(path, &format!("is damaged: {e}")))?;
+    if document.version != 1 {
+        return Err(damaged(path, "has an unsupported version"));
+    }
+    if document.space_id != space_id {
+        return Err(damaged(path, "belongs to another Space"));
+    }
+    if document.marks.len() > LEASE_MARKS_MAX {
+        return Err(damaged(path, "has too many entries"));
+    }
+    for (mac, mark) in &document.marks {
+        let hex = mac.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'));
+        if mac.len() != WS_MAC_CHARS || !hex || mark.validate().is_err() {
+            return Err(damaged(path, "is damaged: invalid entry"));
+        }
+    }
+    Ok(document.marks)
+}
+
+/// Replace the file atomically and flush it and its directory to disk.
+fn write_marks(path: &Path, document: &MarksDocument) -> Result<()> {
+    let bytes = serde_json::to_vec(document).map_err(|e| SpaceError::Serialization {
+        reason: format!("failed to encode lease marks: {e}"),
+    })?;
+    assert!(bytes.len() <= LEASE_MARKS_BYTES_MAX);
+    let tmp = path.with_extension("json.tmp");
+    match fs::remove_file(&tmp) {
+        Err(e) if e.kind() != ErrorKind::NotFound => return Err(e.into()),
+        _ => {}
+    }
+    let mut file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&tmp)?;
+    file.write_all(&bytes)?;
+    file.sync_all()?;
+    fs::rename(&tmp, path)?;
+    if let Some(dir) = path.parent() {
+        File::open(dir)?.sync_all()?;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use space_core::{crypto::HybridSigningKeyPair, model::Blake3Digest};
+    use std::os::unix::fs::PermissionsExt;
+
+    struct Host {
+        dir: tempfile::TempDir,
+        space: SpaceName,
+        space_id: SpaceId,
+        keys: SpaceDomainKeys,
+    }
+
+    impl Host {
+        fn new() -> Self {
+            let host = Self {
+                dir: tempfile::tempdir().unwrap(),
+                space: SpaceName::new("alpha").unwrap(),
+                space_id: HybridSigningKeyPair::generate().unwrap().space_id(),
+                keys: SpaceDomainKeys::derive_from_master(&[7; 32]),
+            };
+            fs::create_dir(host.dir.path().join("alpha")).unwrap();
+            host
+        }
+
+        fn path(&self) -> PathBuf {
+            self.dir.path().join("alpha").join(LEASE_MARKS_FILE)
+        }
+
+        fn open(&self) -> Result<LeaseMarksFile> {
+            LeaseMarksFile::open(self.dir.path(), &self.space, self.space_id, &self.keys)
+        }
+
+        /// Write a file with `count` entries of the largest possible size.
+        fn fill(&self, count: usize) {
+            let marks = (0..count).map(|n| (format!("{n:064x}"), mark(u64::MAX - 1)));
+            let document = MarksDocument {
+                version: 1,
+                space_id: self.space_id,
+                marks: marks.collect(),
+            };
+            fs::write(self.path(), serde_json::to_vec(&document).unwrap()).unwrap();
+        }
+
+        fn refusal(&self) -> String {
+            match self.open() {
+                Err(SpaceError::Validation { reason }) => reason,
+                other => panic!("expected a refusal, got {:?}", other.err()),
+            }
+        }
+    }
+
+    fn mark(epoch: u64) -> LeaseMark {
+        LeaseMark {
+            epoch,
+            updated_at: u64::MAX,
+            root_snapshot: Blake3Digest::hash(b"snapshot"),
+        }
+    }
+
+    fn ws(name: &str) -> WorkspaceName {
+        WorkspaceName::new(name).unwrap()
+    }
+
+    #[test]
+    fn marks_survive_a_restart_without_naming_the_workspace() {
+        let host = Host::new();
+        let marks = host.open().unwrap();
+        assert_eq!(marks.mark(&ws("agent-1")).unwrap(), None);
+        marks.save(&ws("agent-1"), mark(4)).unwrap();
+        marks.save(&ws("agent-1"), mark(3)).unwrap();
+
+        let reopened = host.open().unwrap();
+        assert_eq!(reopened.mark(&ws("agent-1")).unwrap(), Some(mark(4)));
+        assert_eq!(reopened.lease_keys().len(), 1);
+        let text = fs::read_to_string(host.path()).unwrap();
+        assert!(!text.contains("agent-1"));
+        let mode = fs::metadata(host.path()).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600);
+
+        let (dir, id) = (host.dir.path(), host.space_id);
+        let worker = LeaseMarksFile::open_read_only(dir, &host.space, id, &host.keys).unwrap();
+        worker.save(&ws("agent-1"), mark(9)).unwrap();
+        assert_eq!(worker.mark(&ws("agent-1")).unwrap(), Some(mark(4)));
+        assert_eq!(fs::read_to_string(host.path()).unwrap(), text);
+    }
+
+    #[test]
+    fn the_file_holds_4096_workspaces_and_refuses_the_next() {
+        let host = Host::new();
+        host.fill(LEASE_MARKS_MAX - 2);
+        let marks = host.open().unwrap();
+        for (name, accepted) in [("at-4095", true), ("at-4096", true), ("at-4097", false)] {
+            assert_eq!(marks.ensure_room(&ws(name)).is_ok(), accepted, "{name}");
+            assert_eq!(marks.save(&ws(name), mark(1)).is_ok(), accepted, "{name}");
+        }
+        // Workspaces that are already remembered still move on.
+        marks.save(&ws("at-4096"), mark(2)).unwrap();
+        let reopened = host.open().unwrap();
+        assert_eq!(reopened.mark(&ws("at-4096")).unwrap(), Some(mark(2)));
+        assert_eq!(reopened.mark(&ws("at-4097")).unwrap(), None);
+        host.fill(LEASE_MARKS_MAX + 1);
+        assert!(host.refusal().contains("too many entries"));
+    }
+
+    #[test]
+    fn the_file_may_have_1048576_bytes_and_no_more() {
+        let host = Host::new();
+        host.fill(1);
+        let mut raw = fs::read(host.path()).unwrap();
+        raw.resize(LEASE_MARKS_BYTES_MAX, b' ');
+        fs::write(host.path(), &raw).unwrap();
+        assert_eq!(host.open().unwrap().lease_keys().len(), 1);
+        raw.push(b' ');
+        fs::write(host.path(), &raw).unwrap();
+        assert!(host.refusal().contains("is larger than 1048576 bytes"));
+    }
+
+    #[test]
+    fn a_damaged_or_foreign_file_is_refused_by_name() {
+        let host = Host::new();
+        host.fill(1);
+        let good = fs::read_to_string(host.path()).unwrap();
+        let other_space = HybridSigningKeyPair::generate().unwrap().space_id();
+        let mac = format!("{:064x}", 0);
+        for bad in [
+            String::new(),
+            good[..good.len() - 1].to_owned(),
+            good.replace("\"version\":1", "\"version\":2"),
+            good.replace("\"version\":1", "\"version\":1,\"extra\":1"),
+            good.replace(&host.space_id.to_string(), &other_space.to_string()),
+            good.replace(&mac, &mac[1..]),
+            good.replace(&mac, &mac.replacen('0', "A", 1)),
+            good.replace(&(u64::MAX - 1).to_string(), "0"),
+        ] {
+            assert_ne!(bad, good);
+            fs::write(host.path(), &bad).unwrap();
+            let named = host.path().display().to_string();
+            assert!(host.refusal().contains(&named), "{bad}");
+        }
+        fs::remove_file(host.path()).unwrap();
+        std::os::unix::fs::symlink("/dev/null", host.path()).unwrap();
+        assert!(host.refusal().contains("cannot be opened"));
+        fs::remove_file(host.path()).unwrap();
+        nix::unistd::mkfifo(&host.path(), nix::sys::stat::Mode::S_IRWXU).unwrap();
+        assert!(host.refusal().contains("is not a regular file"));
+    }
+
+    #[test]
+    fn marks_in_memory_outlive_an_older_file() {
+        let host = Host::new();
+        let marks = host.open().unwrap();
+        marks.save(&ws("moved-on"), mark(1)).unwrap();
+        let older = fs::read(host.path()).unwrap();
+        marks.save(&ws("moved-on"), mark(2)).unwrap();
+        marks.save(&ws("created"), mark(1)).unwrap();
+        fs::write(host.path(), older).unwrap();
+
+        let reread = host.open().unwrap();
+        assert_eq!(reread.mark(&ws("moved-on")).unwrap(), Some(mark(1)));
+        reread.keep_newer(&marks).unwrap();
+        for marks in [reread, host.open().unwrap()] {
+            assert_eq!(marks.mark(&ws("moved-on")).unwrap(), Some(mark(2)));
+            assert_eq!(marks.mark(&ws("created")).unwrap(), Some(mark(1)));
+        }
+
+        // Older marks in memory change nothing, not even the file.
+        let current = host.open().unwrap();
+        fs::remove_file(host.path()).unwrap();
+        current.keep_newer(&marks).unwrap();
+        assert!(!host.path().exists());
+    }
+
+    #[test]
+    fn a_failed_save_is_reported_and_not_remembered() {
+        let host = Host::new();
+        let marks = host.open().unwrap();
+        marks.save(&ws("agent-1"), mark(1)).unwrap();
+        fs::remove_dir_all(host.dir.path().join("alpha")).unwrap();
+        assert!(marks.save(&ws("agent-1"), mark(2)).is_err());
+        assert_eq!(marks.mark(&ws("agent-1")).unwrap(), Some(mark(1)));
+    }
+}

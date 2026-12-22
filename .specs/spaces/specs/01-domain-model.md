@@ -1,6 +1,6 @@
 # 01 — Domain Model
 
-**Status:** Draft · **Date:** 2026-12-21 · **Owner:** Ant Stanley · **Scope:** spaces
+**Status:** Draft · **Date:** 2026-12-22 · **Owner:** Ant Stanley · **Scope:** spaces
 
 **Read first:** [`../../01-domain-model.md`](../../01-domain-model.md) and [`canonical-types.schema.json`](canonical-types.schema.json).
 
@@ -29,12 +29,21 @@
 | `LEASE_HEARTBEAT_SECONDS` | `20` | Background S3 presence and lease refresh cadence |
 | `LEASE_STRICT_GRACE_SECONDS` | `120` | Maximum offline duration in `strict` lease mode before fencing local writes |
 | `GIT_LOCK_TTL_SECONDS` | `15` | Stale recovery ceiling on `refs/git_lock.sealed` |
+| `RECORD_TIME_SKEW_SECONDS` | `300` | Largest accepted difference between a record's timestamp and the store's time for the object |
+| `RECORD_PUT_TIMEOUT_SECONDS` | `60` | Time limit for writing one signed record, including retries |
+| `LEASE_MARKS_MAX` | `4_096` | Workspaces remembered in one host's `lease-marks.json` |
+| `LEASE_MARK_ENTRY_BYTES_MAX` | `256` | Largest encoded entry in `lease-marks.json` |
+| `LEASE_MARKS_BYTES_MAX` | `1_048_576` | Largest `lease-marks.json` a host will read |
+| `STORE_COPIES_MAX` | `16` | Copy windows in one `SpaceManifest` |
+| `STORE_COPY_WINDOW_SECONDS_MAX` | `604_800` | Longest copy window (7 days) |
+| `RECOVER_FAILURES_MAX` | `1_000` | Failing records listed in one `recover-report` |
+| `RECOVER_FAILURE_KEYS_BYTES_MAX` | `131_072` | Total length of the object keys listed in one `recover-report` |
 | `COLD_READ_JUKEBOX_SECONDS` | `5` | Window during which offline cold reads return `NFS3ERR_JUKEBOX` |
 | `COLD_READ_TIMEOUT_SECONDS` | `15` | Hard bound before an unreachable cold chunk returns `NFS3ERR_IO` |
 
-Compile-time assertions in `space-core::limits` verify `INLINE_FILE_BYTES_MAX < CHUNK_MIN_BYTES`, `CHUNK_MIN_BYTES < CHUNK_AVG_BYTES`, `CHUNK_AVG_BYTES == SINGLE_CHUNK_BYTES_MAX`, `CHUNK_AVG_BYTES < CHUNK_MAX_BYTES`, `CHUNK_MAX_BYTES < PACKLET_TARGET_BYTES`, `PACKLET_TARGET_BYTES <= PACKLET_MAX_BYTES`, and `COLD_READ_JUKEBOX_SECONDS < COLD_READ_TIMEOUT_SECONDS`.
+Compile-time assertions in `space-core::limits` verify `INLINE_FILE_BYTES_MAX < CHUNK_MIN_BYTES`, `CHUNK_MIN_BYTES < CHUNK_AVG_BYTES`, `CHUNK_AVG_BYTES == SINGLE_CHUNK_BYTES_MAX`, `CHUNK_AVG_BYTES < CHUNK_MAX_BYTES`, `CHUNK_MAX_BYTES < PACKLET_TARGET_BYTES`, `PACKLET_TARGET_BYTES <= PACKLET_MAX_BYTES`, `COLD_READ_JUKEBOX_SECONDS < COLD_READ_TIMEOUT_SECONDS`, `2 * RECORD_PUT_TIMEOUT_SECONDS < RECORD_TIME_SKEW_SECONDS`, `RECORD_TIME_SKEW_SECONDS < STORE_COPY_WINDOW_SECONDS_MAX`, and `LEASE_MARKS_MAX * LEASE_MARK_ENTRY_BYTES_MAX <= LEASE_MARKS_BYTES_MAX`.
 
-`SpaceId` is computed deterministically as `blake3::hash(b"kleya-space-pubkey-v1\0" || mldsa65_pub_1952b || ed25519_pub_32b)`. Every `HybridSignature` signs and verifies a domain-separated byte transcript `b"kleya-space-sig-v1\0" || <record_tag_ascii> || b"\0" || <canonical_cbor_payload_without_signature>`; verification succeeds only when both the `ML-DSA-65` and `Ed25519` halves pass. For member-signed S3 records (`PeerPresence`, `WorkspaceLease`, `SliceRoot`, `OpHeadRecord`, `SnapshotHeader`, `CommitSigningCert`, `GitRefLock`, `QuarantineRecord`), verifiers require either `grant = null` with `BLAKE3(signer_public_key) == space_id` (root signer) or a root-signed `SpaceGrant` matching `space_id`, `member`, `signer_public_key`, and (for mutating records) `role == "writer"` and allowed `workspaces`. `CommitAttestation` (`record_tag = "commit-attestation"`) is signed with the active `CommitSigningCert.commit_public_key` rather than a root or member key.
+`SpaceId` is computed deterministically as `blake3::hash(b"kleya-space-pubkey-v1\0" || mldsa65_pub_1952b || ed25519_pub_32b)`. Every `HybridSignature` signs and verifies a domain-separated byte transcript `b"kleya-space-sig-v1\0" || <record_tag_ascii> || b"\0" || <canonical_cbor_payload_without_signature>`; verification succeeds only when both the `ML-DSA-65` and `Ed25519` halves pass. For member-signed S3 records (`PeerPresence`, `WorkspaceLease`, `SliceRoot`, `OpHeadRecord`, `SnapshotHeader`, `CommitSigningCert`, `GitRefLock`, `QuarantineRecord`), verifiers require either `grant = null` with `BLAKE3(signer_public_key) == space_id` (root signer) or a root-signed `SpaceGrant` matching `space_id`, `member`, `signer_public_key`, and (for mutating records) `role == "writer"` and allowed `workspaces`. A record that belongs to a shared slice (`SliceRoot`, or a `SnapshotHeader` with `workspace = null`) requires a writer grant whose `workspaces` is empty. The grant must have been live when the store received the record; see ["Authority of stored records"](03-sparse-storage-and-s3.md#authority-of-stored-records). A grant that is live at that time but expired at the time of reading is sufficient. `CommitAttestation` (`record_tag = "commit-attestation"`) is signed with the active `CommitSigningCert.commit_public_key` rather than a root or member key.
 
 ---
 
@@ -42,11 +51,13 @@ Compile-time assertions in `space-core::limits` verify `INLINE_FILE_BYTES_MAX < 
 
 - **`SpaceConfig`** — local per-Space configuration record (`~/.config/kleya/spaces/<space>.json`, overridable via `KLEYA_SPACES_DIR` and written atomically at mode `0600`) holding `space_name`, `space_id`, `bucket`, `prefix`, optional `endpoint_url` and `region`, `key_store`, optional `key_selector` (required when `key_store == "op"`), `cache_max_gib`, `commit_signing` (`bool`, default `true`), `credential_sources` (`SessionSources`), and optional `author_template` (`AuthorIdentity`).
 - **`SealedEnvelope`** — self-contained AEAD wrapper (`version`, 32-byte random `salt_b64`, 12-byte `nonce_b64`, `ciphertext_b64`) used for every S3 control record so no workspace names, peer addresses, or VCS pointers appear in plaintext at rest.
-- **`SpaceManifest`** — root metadata decrypted from `manifest.sealed` in S3: `version` (`1`), `space_id`, `space_name`, `root_public_key` (`HybridSigningPublicKey` whose `BLAKE3` digest equals `space_id`), `vcs` (`VcsMode`), `created_at`, `key_check_b64` (AEAD verification tag), `default_ignore` patterns, and root `signature` (`HybridSignature`). It contains no wrapped private key material.
+- **`SpaceManifest`** — root metadata decrypted from `manifest.sealed` in S3: `version` (`1`), `space_id`, `space_name`, `root_public_key` (`HybridSigningPublicKey` whose `BLAKE3` digest equals `space_id`), `vcs` (`VcsMode`), `created_at`, `key_check_b64` (AEAD verification tag), `default_ignore` patterns, `store_copies` (up to `STORE_COPIES_MAX` `StoreCopyWindow` entries, normally empty), and root `signature` (`HybridSignature`). It contains no wrapped private key material.
 - **`KeyEnvelope`** — local operator keyring record unlocked exclusively by `kleya` CLI binding `space_id` to its 32-byte FIPS 204 `ML-DSA-65` seed (`mldsa65_seed_b64`, reconstructed via `PqdsaKeyPair::from_seed(&ML_DSA_65_SIGNING, &seed)`), 32-byte `Ed25519` seed (`ed25519_seed_b64`), 32-byte master AEAD key (`master_aead_key_b64`), and optional 32-byte local-cache key salt (`local_disk_salt_b64`) inside a native store (`< 400` bytes JSON, within Windows Credential Manager's 2560-byte limit) or `0600` file.
 - **`SpaceGrant`** — root-signed capability (`HybridSignature`) issued to a `member` (`IrohEndpointId` owned by that host's `kleyad`) and binding `member_public_key` (`HybridSigningPublicKey` generated in `kleya-spaced` RAM), authorizing `role` (`writer` or `reader`), allowed `workspaces` (empty on `writer` grants authorizes all workspaces; non-empty restricts mutations to listed workspaces), `issued_at`, and `expires_at`. A `BLAKE3`-derived domain subkey bundle accompanies enrollment only over an encrypted channel.
 - **`PeerPresence`** — per-node S3 record decrypted from `peers/<endpoint_mac>.sealed` carrying `space_id`, `endpoint_id`, `member_public_key`, optional `grant` (`SpaceGrant`), `relay_url`, `direct_addrs`, `leased_workspaces`, `updated_at`, and member `signature`.
 - **`WorkspaceLease`** — persistent S3 CAS record decrypted from `leases/ws-<ws_mac>.sealed` carrying `space_id`, `workspace`, nullable `holder` (`IrohEndpointId`, `null` when released), nullable `holder_public_key` (`HybridSigningPublicKey`), monotonic `epoch` (`u64 >= 1`), `mode` (`optimistic` or `strict`), `root_snapshot` (`Blake3Digest`), `vcs` (`jj`, `git`, or `both`), `updated_at`, `signer_public_key`, optional `grant`, and `signature`.
+- **`LeaseMarks`** — host-local file `<state_dir>/<space>/lease-marks.json` (`0600`) recording the newest lease this host has accepted for each workspace: `epoch`, `updated_at` and `root_snapshot`, keyed by `<ws_mac>` so that it contains no workspace names.
+- **`StoreCopyWindow`** — root-signed statement inside `SpaceManifest` that objects stored between `copied_after` and `copied_before` were copied from another bucket, so their storage time is not their writing time.
 - **`SliceRoot`** — S3 CAS head pointer decrypted from `roots/union_cas.sealed` and `roots/coord.sealed` carrying `space_id`, `slice` (`union-cas` or `coord`), monotonic `seq` (`u64 >= 1`), `root_snapshot` (`Blake3Digest`), `updated_at`, `author_endpoint`, `signer_public_key`, optional `grant`, and `signature` so cold mounts hydrate non-workspace slices when zero peers are online.
 - **`OpHeadRecord`** — signed `jj` operation-head marker decrypted from `refs/op_heads/<op_mac>.sealed` carrying `space_id`, `op_id`, `workspace`, `created_at`, `signer_public_key`, optional `grant`, and `signature`.
 - **`InodeEntry` & `ChunkRef`** — directory Merkle tree nodes mapping relative names to file mode, byte size, `mtime_ns`, and payload descriptor (`Inline`, `SingleChunk`, `Chunked`, `Symlink`, or `Dir`).
@@ -57,7 +68,7 @@ Compile-time assertions in `space-core::limits` verify `INLINE_FILE_BYTES_MAX < 
 - **`GitRefLock` & `QuarantineRecord`** — short-lived lock record for `.git/refs` updates and recovery pointer published when a fenced host preserves orphaned offline edits, both binding `space_id`, `signer_public_key`, optional `grant`, and `signature`.
 - **`ControlFrame`** — encrypted `kleya/space/1` CBOR peer message (`AnnounceSnapshot`, `AnnounceOpHeads`, `AnnounceCredentials`, or `RevokeCredentials`).
 - **`SpaceIpcRequest` & `SpaceIpcResponse`** — versioned local `0600` Unix-socket RPC frames (`caps/spaces/<space>.sock`) exchanged between `kleya space ...` and `kleya-spaced`.
-- **`AttachSubkeys`, `ScopedS3Credentials`, `WorkerLockAuthority`, `WorkerRequest`, & `WorkerResponse`** — derived domain subkey bundle (`SpaceDomainKeys` + `root_public_key` + optional `ScopedS3Credentials`) sealed under `ML-KEM-768` during `AttachGrant` and one-shot `kleya-spaced worker` stdio JSON messages for unmounted `init`, `gc`, and `verify-commit`.
+- **`AttachSubkeys`, `ScopedS3Credentials`, `WorkerLockAuthority`, `WorkerRequest`, & `WorkerResponse`** — derived domain subkey bundle (`SpaceDomainKeys` + `root_public_key` + optional `ScopedS3Credentials`) sealed under `ML-KEM-768` during `AttachGrant` and one-shot `kleya-spaced worker` stdio JSON messages for unmounted `init`, `gc`, `verify-commit`, and `recover`.
 
 ---
 
@@ -105,6 +116,19 @@ Initial workspace creation (`WorkspaceLeaseManager::create_workspace`, invoked o
                                 │ 3. Track winning epoch snapshot
 ```
 
+**Lease marks.** Epochs prevent a stale writer from overwriting a newer lease, but a reader needs its own record to notice that the bucket has gone back to an older one, for example after the newest object version was deleted. Each host therefore keeps `LeaseMarks`. A **mark** is the `epoch`, `updated_at` and `root_snapshot` of one lease.
+
+- **Order.** Of two leases or marks, the newer one has the higher `epoch` or, on the same `epoch`, the later `updated_at`. A lease **passes** a mark if it is newer than the mark or equal to it in all three fields. If only the snapshots differ, neither is newer and the lease does not pass. Honest writers never cause that, because each lease is dated later than the one it replaces (see ["Authority of stored records"](03-sparse-storage-and-s3.md#authority-of-stored-records)). Every comparison of a lease with a mark, or of two marks, follows this rule.
+- **Written form.** `<epoch>:<updated_at>:<root_snapshot>`. The first two are decimal integers without a sign or leading zeros, with `updated_at` in Unix seconds as the lease stores it. The digest is 64 lowercase hexadecimal characters. Messages print marks only in this form and `--mark` accepts no other: anything else is a usage error (exit `2`) before anything is read.
+- A host refuses a stored lease that does not pass its mark. It also refuses to create a workspace, or to treat it as absent, when it holds a mark and the bucket has no lease. The error is `LeaseRolledBack`. Its message prints the mark, inside the command that repairs the workspace from any machine with the root key: `kleya space recover <name> --ws <ws> --mark <mark>`.
+- After accepting a lease, the host saves the mark before it uses the lease. If saving fails, the operation fails. After writing a lease itself, the host saves the mark as well; a failure there is logged, because the write has already happened.
+- The file is replaced atomically and flushed to disk. It is bound to `space_id`. A missing file means that this host has no history. A file that is damaged, too large or bound to another Space stops the operation with `Validation`, which names the file. When a Space is attached again, the daemon reads the file again but keeps every mark in memory that is newer, and saves it.
+- Before a flush uploads anything, the holder reads the stored lease and compares it with the lease it holds. If the stored one is missing, cannot be accepted or is older, the flush fails with `LeaseRolledBack` or the reason for the refusal. A higher `epoch` fences the holder as usual. A newer lease of the same `epoch`, with the same `holder` and `signer_public_key`, is an earlier flush of this host whose reply was lost; the flush replaces that one.
+- At `LEASE_MARKS_MAX` entries, a workspace without a mark is refused. Marks are never discarded to make room.
+- `kleya-spaced worker` reads the marks but never writes them. Only the daemon that holds `<state_dir>/<space>/lock` writes them.
+
+A host without history, such as a new Node, accepts the lease it finds. Marks protect hosts that have seen the workspace before.
+
 ---
 
 ## Required query patterns
@@ -127,9 +151,11 @@ Initial workspace creation (`WorkspaceLeaseManager::create_workspace`, invoked o
 
 **Decisions**
 
+- *Lease marks hold more than the epoch.* **Also store `updated_at` and `root_snapshot`.** One epoch can cover many flushes, so an epoch alone would miss a return to an earlier flush. The snapshot is what `kleya space recover --ws` restores. A mark has all three wherever it is stored, sent or printed, because a machine that is given less cannot tell what the first host refused.
+- *Equal times.* **Date each lease later than the one it replaces, and refuse a lease that differs from a mark only in the snapshot.** The store's time has whole seconds, and two flushes can fall into one. Without the first rule, readers could refuse the later flush. Without the second, they could accept the earlier one.
 - *Monotonic integer epochs over wall-clock leases.* **Fencing compares `u64` epochs advanced via S3 `If-Match`.** Clock skew across hosts cannot allow a stale writer to overwrite a newer lease holder.
 - *Explicit takeover rule.* **Heartbeats report liveness, never trigger automatic takeover.** Prevents transient regional network drops from causing unnecessary split-brain quarantines.
 
 **Open questions**
 
-- (None at this stage.)
+- `SliceRoot.seq` has no mark like the one for leases, because nothing writes slice roots yet. The change that adds the first writer should add it.

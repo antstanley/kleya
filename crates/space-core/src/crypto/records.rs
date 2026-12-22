@@ -4,18 +4,21 @@
 //! `GitRefLock`, `QuarantineRecord`).
 
 use crate::{
+    authority::NamedSnapshot,
     crypto::{
         aead::seal_aead,
         hybrid::{canonical_cbor, verify_hybrid_signature, HybridSigningKeyPair},
-        kdf::SpaceDomainKeys,
+        kdf::{s3_keys, SpaceDomainKeys},
     },
-    error::{Result, SpaceError},
+    error::{RecordTimeReason, Result, SpaceError},
     model::{
-        AuthorIdentity, Blake3Digest, CommitAttestation, CommitSigningCert, CommitVcs, GitRefLock,
-        GrantRole, HybridSigningPublicKey, IrohEndpointId, LeaseMode, OpHeadRecord, OpId,
-        PeerPresence, QuarantineRecord, SliceKind, SliceRoot, SnapshotHeader, SpaceGrant, SpaceId,
-        SpaceManifest, SpaceName, VcsMode, WorkspaceLease, WorkspaceName,
+        records::validate_store_copies, AuthorIdentity, Blake3Digest, CommitAttestation,
+        CommitSigningCert, CommitVcs, GitRefLock, GrantRole, HybridSigningPublicKey,
+        IrohEndpointId, LeaseMode, OpHeadRecord, OpId, PeerPresence, QuarantineRecord, SliceKind,
+        SliceRoot, SnapshotHeader, SpaceGrant, SpaceId, SpaceManifest, SpaceName, StoreCopyWindow,
+        VcsMode, WorkspaceLease, WorkspaceName,
     },
+    record_time::RecordTime,
 };
 use base64::{engine::general_purpose::STANDARD as B64, Engine as _};
 use serde::Serialize;
@@ -53,84 +56,97 @@ pub fn verify_key_check_tag(
     }
 }
 
-/// Verify signer authority for member-signed records per `01-domain-model.md`:
-/// - If `grant` is `None`, `signer_public_key` MUST hash to `space_id` (root signer).
-/// - If `grant` is `Some(g)`, `g` MUST verify under `root_public_key`, match `space_id`,
-///   `signer_public_key`, optional `expected_member`, not be expired at `now_unix`, have
-///   covered `record_timestamp` (`g.issued_at <= ts < g.expires_at`), and satisfy
-///   writer/workspace scope when `require_writer` is `true`.
-#[allow(clippy::too_many_arguments)]
+/// What a member-signed record needs from its writer's grant.
+#[derive(Debug, Clone, Copy)]
+enum RecordScope<'a> {
+    /// Any role; the record changes no Space content.
+    AnyRole,
+    /// A writer grant that allows this workspace.
+    Workspace(&'a WorkspaceName),
+    /// A writer grant that is not limited to particular workspaces.
+    Shared,
+}
+
+/// Signer, grant and content of one member-signed record.
+struct RecordClaim<'a> {
+    /// Object key, or a description where the record has none, used in errors.
+    key: &'a str,
+    signer_public_key: &'a HybridSigningPublicKey,
+    grant: Option<&'a SpaceGrant>,
+    /// Endpoint named by the record, which must be the member of the grant.
+    member: Option<&'a IrohEndpointId>,
+    scope: RecordScope<'a>,
+    /// The record's own timestamp.
+    record_time: u64,
+}
+
+/// Verify the authority behind a member-signed record per `01-domain-model.md`:
+/// - Without a grant, `signer_public_key` MUST hash to `space_id` (root signer).
+/// - With a grant, it MUST verify under `root_public_key`, match `space_id`, the signer and the
+///   endpoint named by the record, satisfy `scope`, and have been live at the record's own
+///   timestamp. The caller has already compared that timestamp with the store's time.
 fn verify_member_authority(
     space_id: &SpaceId,
     root_public_key: &HybridSigningPublicKey,
-    signer_public_key: &HybridSigningPublicKey,
-    grant: Option<&SpaceGrant>,
-    expected_member: Option<&IrohEndpointId>,
-    require_writer: bool,
-    workspace_scope: Option<&WorkspaceName>,
-    record_timestamp: Option<u64>,
-    now_unix: u64,
+    claim: &RecordClaim<'_>,
 ) -> Result<()> {
     if root_public_key.space_id()? != *space_id {
         return Err(SpaceError::Unauthorized {
             reason: "root_public_key does not match space_id".into(),
         });
     }
-    match grant {
-        None => {
-            if signer_public_key.space_id()? != *space_id {
-                return Err(SpaceError::Unauthorized {
-                    reason: "missing SpaceGrant for non-root signer".into(),
-                });
-            }
-            Ok(())
+    let Some(grant) = claim.grant else {
+        if claim.signer_public_key.space_id()? != *space_id {
+            return Err(SpaceError::Unauthorized {
+                reason: "missing SpaceGrant for non-root signer".into(),
+            });
         }
-        Some(g) => {
-            verify_space_grant(g, space_id, root_public_key, now_unix)?;
-            if let Some(ts) = record_timestamp {
-                if ts < g.issued_at {
-                    return Err(SpaceError::Unauthorized {
-                        reason: format!(
-                            "record timestamp {ts} precedes SpaceGrant.issued_at {}",
-                            g.issued_at
-                        ),
-                    });
-                }
-                if ts >= g.expires_at {
-                    return Err(SpaceError::GrantExpired {
-                        expires_at: g.expires_at,
-                        now: ts,
-                    });
-                }
-            }
-            if g.member_public_key != *signer_public_key {
-                return Err(SpaceError::Unauthorized {
-                    reason: "signer_public_key does not match SpaceGrant.member_public_key".into(),
-                });
-            }
-            if let Some(member) = expected_member {
-                if g.member != *member {
-                    return Err(SpaceError::Unauthorized {
-                        reason: "record endpoint does not match SpaceGrant.member".into(),
-                    });
-                }
-            }
-            if require_writer {
-                if g.role != GrantRole::Writer {
-                    return Err(SpaceError::Unauthorized {
-                        reason: "mutating record requires GrantRole::Writer".into(),
-                    });
-                }
-                if let Some(ws) = workspace_scope {
-                    if !g.allows_workspace_write(ws) {
-                        return Err(SpaceError::Unauthorized {
-                            reason: format!("SpaceGrant does not authorize workspace '{ws}'"),
-                        });
-                    }
-                }
-            }
-            Ok(())
+        return Ok(());
+    };
+    verify_grant_identity(grant, space_id, root_public_key)?;
+    if claim.record_time < grant.issued_at || claim.record_time >= grant.expires_at {
+        return Err(SpaceError::RecordTimeRejected {
+            key: claim.key.to_owned(),
+            reason: RecordTimeReason::OutsideValidity {
+                record_time: claim.record_time,
+                issued_at: grant.issued_at,
+                expires_at: grant.expires_at,
+            },
+        });
+    }
+    if grant.member_public_key != *claim.signer_public_key {
+        return Err(SpaceError::Unauthorized {
+            reason: "signer_public_key does not match SpaceGrant.member_public_key".into(),
+        });
+    }
+    if claim.member.is_some_and(|member| grant.member != *member) {
+        return Err(SpaceError::Unauthorized {
+            reason: "record endpoint does not match SpaceGrant.member".into(),
+        });
+    }
+    verify_record_scope(grant, claim.scope)
+}
+
+/// Check the role and the workspaces of `grant` against what the record needs.
+fn verify_record_scope(grant: &SpaceGrant, scope: RecordScope<'_>) -> Result<()> {
+    if matches!(scope, RecordScope::AnyRole) {
+        return Ok(());
+    }
+    if grant.role != GrantRole::Writer {
+        return Err(SpaceError::Unauthorized {
+            reason: "mutating record requires GrantRole::Writer".into(),
+        });
+    }
+    match scope {
+        RecordScope::Workspace(ws) if !grant.allows_workspace_write(ws) => {
+            Err(SpaceError::Unauthorized {
+                reason: format!("SpaceGrant does not authorize workspace '{ws}'"),
+            })
         }
+        RecordScope::Shared if !grant.workspaces.is_empty() => Err(SpaceError::Unauthorized {
+            reason: "a shared slice requires a SpaceGrant that is not limited to workspaces".into(),
+        }),
+        _ => Ok(()),
     }
 }
 
@@ -146,9 +162,10 @@ struct SpaceManifestBody<'a> {
     created_at: u64,
     key_check_b64: &'a str,
     default_ignore: &'a [String],
+    store_copies: &'a [StoreCopyWindow],
 }
 
-/// Sign a new [`SpaceManifest`] with the Space's root keypair.
+/// Sign a new [`SpaceManifest`] with the Space's root keypair. It has no copy windows.
 pub fn sign_space_manifest(
     root_signer: &HybridSigningKeyPair,
     keys: &SpaceDomainKeys,
@@ -160,6 +177,7 @@ pub fn sign_space_manifest(
     let space_id = root_signer.space_id();
     let key_check_b64 = create_key_check_tag(keys, &space_id)?;
     let root_public_key = root_signer.public_key().clone();
+    let store_copies = Vec::new();
     let payload = canonical_cbor(&SpaceManifestBody {
         version: 1,
         space_id: &space_id,
@@ -169,6 +187,7 @@ pub fn sign_space_manifest(
         created_at,
         key_check_b64: &key_check_b64,
         default_ignore: &default_ignore,
+        store_copies: &store_copies,
     })?;
     let signature = root_signer.sign_record("space-manifest", &payload)?;
     Ok(SpaceManifest {
@@ -180,11 +199,48 @@ pub fn sign_space_manifest(
         created_at,
         key_check_b64,
         default_ignore,
+        store_copies,
         signature,
     })
 }
 
-/// Verify [`SpaceManifest`] root identity binding, `key_check_b64`, and hybrid signature.
+/// Sign `manifest` again with `window` added to its `store_copies`.
+///
+/// Refused when the window is too long or the manifest already has `STORE_COPIES_MAX` of them.
+pub fn sign_space_manifest_with_copy(
+    root_signer: &HybridSigningKeyPair,
+    manifest: &SpaceManifest,
+    window: StoreCopyWindow,
+) -> Result<SpaceManifest> {
+    if *root_signer.public_key() != manifest.root_public_key {
+        return Err(SpaceError::Unauthorized {
+            reason: "SpaceManifest was not signed by this root key".into(),
+        });
+    }
+    let mut next = manifest.clone();
+    next.store_copies.push(window);
+    validate_store_copies(&next.store_copies)?;
+    next.signature = root_signer.sign_record("space-manifest", &manifest_payload(&next)?)?;
+    assert_eq!(next.store_copies.len(), manifest.store_copies.len() + 1);
+    Ok(next)
+}
+
+fn manifest_payload(manifest: &SpaceManifest) -> Result<Vec<u8>> {
+    canonical_cbor(&SpaceManifestBody {
+        version: manifest.version,
+        space_id: &manifest.space_id,
+        space_name: &manifest.space_name,
+        root_public_key: &manifest.root_public_key,
+        vcs: manifest.vcs,
+        created_at: manifest.created_at,
+        key_check_b64: &manifest.key_check_b64,
+        default_ignore: &manifest.default_ignore,
+        store_copies: &manifest.store_copies,
+    })
+}
+
+/// Verify [`SpaceManifest`] root identity binding, `key_check_b64`, copy windows, and hybrid
+/// signature.
 pub fn verify_space_manifest(
     manifest: &SpaceManifest,
     expected_space_id: &SpaceId,
@@ -202,21 +258,12 @@ pub fn verify_space_manifest(
             reason: "SpaceManifest root_public_key does not match expected SpaceId".into(),
         });
     }
+    validate_store_copies(&manifest.store_copies)?;
     verify_key_check_tag(keys, &manifest.space_id, &manifest.key_check_b64)?;
-    let payload = canonical_cbor(&SpaceManifestBody {
-        version: manifest.version,
-        space_id: &manifest.space_id,
-        space_name: &manifest.space_name,
-        root_public_key: &manifest.root_public_key,
-        vcs: manifest.vcs,
-        created_at: manifest.created_at,
-        key_check_b64: &manifest.key_check_b64,
-        default_ignore: &manifest.default_ignore,
-    })?;
     verify_hybrid_signature(
         &manifest.root_public_key,
         "space-manifest",
-        &payload,
+        &manifest_payload(manifest)?,
         &manifest.signature,
     )
 }
@@ -278,11 +325,29 @@ pub fn sign_space_grant(
 }
 
 /// Verify a [`SpaceGrant`]'s root signature, `space_id`, and expiry against `now_unix`.
+///
+/// For grants presented now. A stored record is judged by the store's time instead.
 pub fn verify_space_grant(
     grant: &SpaceGrant,
     expected_space_id: &SpaceId,
     root_public_key: &HybridSigningPublicKey,
     now_unix: u64,
+) -> Result<()> {
+    verify_grant_identity(grant, expected_space_id, root_public_key)?;
+    if now_unix >= grant.expires_at {
+        return Err(SpaceError::GrantExpired {
+            expires_at: grant.expires_at,
+            now: now_unix,
+        });
+    }
+    Ok(())
+}
+
+/// Verify everything about a [`SpaceGrant`] that does not depend on time.
+fn verify_grant_identity(
+    grant: &SpaceGrant,
+    expected_space_id: &SpaceId,
+    root_public_key: &HybridSigningPublicKey,
 ) -> Result<()> {
     if grant.version != 1 {
         return Err(SpaceError::Validation {
@@ -298,12 +363,6 @@ pub fn verify_space_grant(
     if grant.space_id != *expected_space_id || root_public_key.space_id()? != *expected_space_id {
         return Err(SpaceError::Unauthorized {
             reason: "SpaceGrant space_id mismatch".into(),
-        });
-    }
-    if now_unix >= grant.expires_at {
-        return Err(SpaceError::GrantExpired {
-            expires_at: grant.expires_at,
-            now: now_unix,
         });
     }
     let payload = canonical_cbor(&SpaceGrantBody {
@@ -375,23 +434,25 @@ pub fn verify_peer_presence(
     record: &PeerPresence,
     expected_space_id: &SpaceId,
     root_public_key: &HybridSigningPublicKey,
-    now_unix: u64,
+    time: &RecordTime,
 ) -> Result<()> {
     if record.space_id != *expected_space_id {
         return Err(SpaceError::Unauthorized {
             reason: "PeerPresence space_id mismatch".into(),
         });
     }
+    time.check_record(record.updated_at)?;
     verify_member_authority(
         expected_space_id,
         root_public_key,
-        &record.member_public_key,
-        record.grant.as_ref(),
-        Some(&record.endpoint_id),
-        false,
-        None,
-        Some(record.updated_at),
-        now_unix,
+        &RecordClaim {
+            key: time.key(),
+            signer_public_key: &record.member_public_key,
+            grant: record.grant.as_ref(),
+            member: Some(&record.endpoint_id),
+            scope: RecordScope::AnyRole,
+            record_time: record.updated_at,
+        },
     )?;
     let payload = canonical_cbor(&PeerPresenceBody {
         space_id: &record.space_id,
@@ -481,7 +542,7 @@ pub fn verify_workspace_lease(
     lease: &WorkspaceLease,
     expected_space_id: &SpaceId,
     root_public_key: &HybridSigningPublicKey,
-    now_unix: u64,
+    time: &RecordTime,
 ) -> Result<()> {
     lease.validate_shape()?;
     if lease.space_id != *expected_space_id {
@@ -500,16 +561,18 @@ pub fn verify_workspace_lease(
             }
         }
     }
+    time.check_record(lease.updated_at)?;
     verify_member_authority(
         expected_space_id,
         root_public_key,
-        &lease.signer_public_key,
-        lease.grant.as_ref(),
-        lease.holder.as_ref(),
-        true,
-        Some(&lease.workspace),
-        Some(lease.updated_at),
-        now_unix,
+        &RecordClaim {
+            key: time.key(),
+            signer_public_key: &lease.signer_public_key,
+            grant: lease.grant.as_ref(),
+            member: lease.holder.as_ref(),
+            scope: RecordScope::Workspace(&lease.workspace),
+            record_time: lease.updated_at,
+        },
     )?;
     let payload = canonical_cbor(&WorkspaceLeaseBody {
         space_id: &lease.space_id,
@@ -590,7 +653,7 @@ pub fn verify_slice_root(
     record: &SliceRoot,
     expected_space_id: &SpaceId,
     root_public_key: &HybridSigningPublicKey,
-    now_unix: u64,
+    time: &RecordTime,
 ) -> Result<()> {
     record.validate_shape()?;
     if record.space_id != *expected_space_id {
@@ -598,16 +661,18 @@ pub fn verify_slice_root(
             reason: "SliceRoot space_id mismatch".into(),
         });
     }
+    time.check_record(record.updated_at)?;
     verify_member_authority(
         expected_space_id,
         root_public_key,
-        &record.signer_public_key,
-        record.grant.as_ref(),
-        Some(&record.author_endpoint),
-        true,
-        None,
-        Some(record.updated_at),
-        now_unix,
+        &RecordClaim {
+            key: time.key(),
+            signer_public_key: &record.signer_public_key,
+            grant: record.grant.as_ref(),
+            member: Some(&record.author_endpoint),
+            scope: RecordScope::Shared,
+            record_time: record.updated_at,
+        },
     )?;
     let payload = canonical_cbor(&SliceRootBody {
         space_id: &record.space_id,
@@ -674,23 +739,25 @@ pub fn verify_op_head_record(
     record: &OpHeadRecord,
     expected_space_id: &SpaceId,
     root_public_key: &HybridSigningPublicKey,
-    now_unix: u64,
+    time: &RecordTime,
 ) -> Result<()> {
     if record.space_id != *expected_space_id {
         return Err(SpaceError::Unauthorized {
             reason: "OpHeadRecord space_id mismatch".into(),
         });
     }
+    time.check_record(record.created_at)?;
     verify_member_authority(
         expected_space_id,
         root_public_key,
-        &record.signer_public_key,
-        record.grant.as_ref(),
-        None,
-        true,
-        Some(&record.workspace),
-        Some(record.created_at),
-        now_unix,
+        &RecordClaim {
+            key: time.key(),
+            signer_public_key: &record.signer_public_key,
+            grant: record.grant.as_ref(),
+            member: None,
+            scope: RecordScope::Workspace(&record.workspace),
+            record_time: record.created_at,
+        },
     )?;
     let payload = canonical_cbor(&OpHeadRecordBody {
         space_id: &record.space_id,
@@ -773,12 +840,43 @@ pub fn sign_snapshot_header(
     Ok(hdr)
 }
 
-/// Verify a [`SnapshotHeader`]'s shape, writer authority, and hybrid signature.
+/// Verify the [`SnapshotHeader`] of the snapshot that `named` was taken from an accepted
+/// record for: signature, a grant that was live at `created_at`, and the same Space, slice and
+/// workspace as the naming record, with an epoch that does not exceed the record's.
+///
+/// The object's own storage time is not considered: authority comes from the naming record.
 pub fn verify_snapshot_header(
+    hdr: &SnapshotHeader,
+    named: &NamedSnapshot,
+    expected_space_id: &SpaceId,
+    root_public_key: &HybridSigningPublicKey,
+) -> Result<()> {
+    named.check_header(hdr)?;
+    let key = s3_keys::snapshot(named.digest());
+    verify_header_authority(hdr, &key, expected_space_id, root_public_key)
+}
+
+/// Verify the [`SnapshotHeader`] of `refs/git_refs.snap`, which is a stored record itself.
+pub fn verify_git_refs_header(
     hdr: &SnapshotHeader,
     expected_space_id: &SpaceId,
     root_public_key: &HybridSigningPublicKey,
-    now_unix: u64,
+    time: &RecordTime,
+) -> Result<()> {
+    if hdr.slice != SliceKind::Coord {
+        return Err(SpaceError::Validation {
+            reason: "refs/git_refs.snap must hold a 'coord' snapshot".into(),
+        });
+    }
+    time.check_record(hdr.created_at)?;
+    verify_header_authority(hdr, time.key(), expected_space_id, root_public_key)
+}
+
+fn verify_header_authority(
+    hdr: &SnapshotHeader,
+    key: &str,
+    expected_space_id: &SpaceId,
+    root_public_key: &HybridSigningPublicKey,
 ) -> Result<()> {
     hdr.validate_shape()?;
     if hdr.space_id != *expected_space_id {
@@ -786,16 +884,21 @@ pub fn verify_snapshot_header(
             reason: "SnapshotHeader space_id mismatch".into(),
         });
     }
+    let scope = hdr
+        .workspace
+        .as_ref()
+        .map_or(RecordScope::Shared, RecordScope::Workspace);
     verify_member_authority(
         expected_space_id,
         root_public_key,
-        &hdr.signer_public_key,
-        hdr.grant.as_ref(),
-        Some(&hdr.author_endpoint),
-        true,
-        hdr.workspace.as_ref(),
-        Some(hdr.created_at),
-        now_unix,
+        &RecordClaim {
+            key,
+            signer_public_key: &hdr.signer_public_key,
+            grant: hdr.grant.as_ref(),
+            member: Some(&hdr.author_endpoint),
+            scope,
+            record_time: hdr.created_at,
+        },
     )?;
     let payload = canonical_cbor(&SnapshotHeaderBody {
         space_id: &hdr.space_id,
@@ -904,11 +1007,14 @@ pub fn sign_commit_signing_cert(
 }
 
 /// Verify a [`CommitSigningCert`]'s authority chain back to `space_id` and `cert_id` binding.
+///
+/// The certificate may have expired since: `verify_commit_attestation` checks that the
+/// attestation lies within its validity.
 pub fn verify_commit_signing_cert(
     cert: &CommitSigningCert,
     expected_space_id: &SpaceId,
     root_public_key: &HybridSigningPublicKey,
-    at_unix: u64,
+    time: &RecordTime,
 ) -> Result<()> {
     if cert.version != 1 || cert.epoch == 0 {
         return Err(SpaceError::Validation {
@@ -939,30 +1045,18 @@ pub fn verify_commit_signing_cert(
             });
         }
     }
-    if at_unix < cert.issued_at {
-        return Err(SpaceError::Unauthorized {
-            reason: format!(
-                "timestamp {at_unix} precedes CommitSigningCert.issued_at {}",
-                cert.issued_at
-            ),
-        });
-    }
-    if at_unix >= cert.expires_at {
-        return Err(SpaceError::GrantExpired {
-            expires_at: cert.expires_at,
-            now: at_unix,
-        });
-    }
+    time.check_record(cert.issued_at)?;
     verify_member_authority(
         expected_space_id,
         root_public_key,
-        &cert.signer_public_key,
-        cert.grant.as_ref(),
-        Some(&cert.holder),
-        true,
-        Some(&cert.workspace),
-        Some(cert.issued_at),
-        at_unix,
+        &RecordClaim {
+            key: time.key(),
+            signer_public_key: &cert.signer_public_key,
+            grant: cert.grant.as_ref(),
+            member: Some(&cert.holder),
+            scope: RecordScope::Workspace(&cert.workspace),
+            record_time: cert.issued_at,
+        },
     )?;
     let payload = canonical_cbor(&CommitSigningCertBody {
         version: cert.version,
@@ -1056,8 +1150,13 @@ pub fn sign_commit_attestation(
     Ok(att)
 }
 
-/// Verify a [`CommitAttestation`] under its bound [`CommitSigningCert::commit_public_key`].
-pub fn verify_commit_attestation(att: &CommitAttestation, cert: &CommitSigningCert) -> Result<()> {
+/// Verify a [`CommitAttestation`] under its bound [`CommitSigningCert::commit_public_key`],
+/// made while the certificate was valid and judged at its own storage time.
+pub fn verify_commit_attestation(
+    att: &CommitAttestation,
+    cert: &CommitSigningCert,
+    time: &RecordTime,
+) -> Result<()> {
     att.validate_shape()?;
     if att.space_id != cert.space_id
         || att.workspace != cert.workspace
@@ -1068,6 +1167,7 @@ pub fn verify_commit_attestation(att: &CommitAttestation, cert: &CommitSigningCe
             reason: "CommitAttestation metadata does not match CommitSigningCert".into(),
         });
     }
+    time.check_attestation(att.created_at, cert.issued_at, cert.expires_at)?;
     let payload = canonical_cbor(&CommitAttestationBody {
         version: att.version,
         space_id: &att.space_id,
@@ -1145,7 +1245,7 @@ pub fn verify_git_ref_lock(
     lock: &GitRefLock,
     expected_space_id: &SpaceId,
     root_public_key: &HybridSigningPublicKey,
-    now_unix: u64,
+    time: &RecordTime,
 ) -> Result<()> {
     if lock.expires_at <= lock.acquired_at {
         return Err(SpaceError::Validation {
@@ -1157,16 +1257,18 @@ pub fn verify_git_ref_lock(
             reason: "GitRefLock space_id mismatch".into(),
         });
     }
+    time.check_record(lock.acquired_at)?;
     verify_member_authority(
         expected_space_id,
         root_public_key,
-        &lock.signer_public_key,
-        lock.grant.as_ref(),
-        Some(&lock.holder),
-        true,
-        Some(&lock.workspace),
-        Some(lock.acquired_at),
-        now_unix,
+        &RecordClaim {
+            key: time.key(),
+            signer_public_key: &lock.signer_public_key,
+            grant: lock.grant.as_ref(),
+            member: Some(&lock.holder),
+            scope: RecordScope::Workspace(&lock.workspace),
+            record_time: lock.acquired_at,
+        },
     )?;
     let payload = canonical_cbor(&GitRefLockBody {
         space_id: &lock.space_id,
@@ -1247,7 +1349,7 @@ pub fn verify_quarantine_record(
     record: &QuarantineRecord,
     expected_space_id: &SpaceId,
     root_public_key: &HybridSigningPublicKey,
-    now_unix: u64,
+    time: &RecordTime,
 ) -> Result<()> {
     record.validate_shape()?;
     if record.space_id != *expected_space_id {
@@ -1255,16 +1357,18 @@ pub fn verify_quarantine_record(
             reason: "QuarantineRecord space_id mismatch".into(),
         });
     }
+    time.check_record(record.created_at)?;
     verify_member_authority(
         expected_space_id,
         root_public_key,
-        &record.signer_public_key,
-        record.grant.as_ref(),
-        Some(&record.holder),
-        true,
-        Some(&record.workspace),
-        Some(record.created_at),
-        now_unix,
+        &RecordClaim {
+            key: time.key(),
+            signer_public_key: &record.signer_public_key,
+            grant: record.grant.as_ref(),
+            member: Some(&record.holder),
+            scope: RecordScope::Workspace(&record.workspace),
+            record_time: record.created_at,
+        },
     )?;
     let payload = canonical_cbor(&QuarantineRecordBody {
         space_id: &record.space_id,

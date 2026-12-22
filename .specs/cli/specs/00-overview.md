@@ -35,7 +35,7 @@
 
 - *One CLI binary over Tier 1 daemons and Tier 2 stdio plugins.* **Expose `kleya node`, `kleya space`, and `kleya cap` through one `kleya` executable while delegating transport to `kleyad`, compute provisioning to `kleya-node-<provider>`, and Spaces storage to `kleya-spaced`.** Gives humans and agents one discoverable CLI and native cross-capability orchestration without bloating `kleya` with cloud compute or networking SDKs.
 - *Keep `kleya-auth-aws` built in and generalize `kleya-auth-<name>` plugins.* **Link only the 120-line SSO/STS verifier in `kleya` alongside `gh`/`gcloud`/`az`/`op`/keychains while allowing custom per-provider `kleya-auth-<name>` binaries.** Preserves out-of-the-box session auth across SSH-free Nodes and Spaces while removing `aws-sdk-ec2`, `aws-sdk-ssm`, `aws-sdk-iam`, and `aws-sdk-kms` from `kleya`.
-- *Route Space S3 commands through `kleya-spaced`.* **Invoke `kleya-spaced` over local IPC (spawning a short-lived worker when unmounted) for `kleya space init`, `gc`, and `verify-commit`.** Keeps `aws-sdk-s3` and `redb` completely out of `kleya-cli`.
+- *Route Space S3 commands through `kleya-spaced`.* **Invoke `kleya-spaced` over local IPC (spawning a short-lived worker when unmounted) for `kleya space init`, `gc`, `recover`, and `verify-commit`.** Keeps `aws-sdk-s3` and `redb` completely out of `kleya-cli`.
 
 **Open questions**
 

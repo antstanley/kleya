@@ -8,6 +8,10 @@
 
 `kleya-noded`, `kleya-node-aws` and `kleya-enroll-aws` answer `--version`, as the other binaries did.
 
+**Breaking change.** Spaces created by an earlier release cannot be attached. Copy your work out with the earlier release first, then [move it to a new Space](docs/troubleshooting.md#missing-field-store_copies-when-attaching-a-space).
+
+Records in a Space's bucket now count only if the object store received them while their writer's grant was live. What was written then stays readable after the grant expires. Shared records need a writer grant that is not limited to workspaces. Each host remembers the newest lease it has accepted for each workspace and refuses an older one. A host's wrong clock no longer affects stored records. S3 directory buckets are refused. [`kleya space recover`](docs/spaces.md#checking-and-repairing-stored-records) checks the records of a Space, accepts a copied bucket and replaces a refused lease. To [remove a member](docs/spaces.md#removing-a-member), let the grant expire and also remove their access to the bucket.
+
 Releases now carry the [agent skill](README.md#agent-skill-optional) as `using-kleya.skill` and its installer as `install-skill.sh`. No release up to `v0.1.0-rc.6` has them, so the documented `install-skill.sh` URL was not found. The installer now takes the skill from its own release. It used to ask for the latest release that is not a prerelease, and there is none.
 
 The shell installer now installs on Amazon Linux 2023, x86_64 and aarch64. It required glibc 2.35 and refused Amazon Linux 2023's 2.34, although the binaries need no newer than 2.34. It now requires 2.34, and a release fails if a Linux binary would need more.

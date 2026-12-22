@@ -11,6 +11,7 @@
     clippy::module_name_repetitions
 )]
 
+pub mod authority;
 pub mod chunker;
 pub mod crypto;
 pub mod error;
@@ -21,7 +22,8 @@ pub mod merkle;
 pub mod model;
 pub mod packlet;
 pub mod ports;
+pub mod record_time;
 pub mod slices;
 pub mod vcs;
 
-pub use error::{Result, SpaceError, SpaceExitCode};
+pub use error::{RecordTimeReason, Result, SpaceError, SpaceExitCode};

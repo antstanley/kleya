@@ -49,9 +49,13 @@ use tokio::{
 use tokio_util::sync::CancellationToken;
 use zeroize::Zeroizing;
 
+mod recover;
+
 const SPACED_AUTOSTART_TIMEOUT: Duration = Duration::from_secs(5);
 const SPACED_AUTOSTART_POLL: Duration = Duration::from_millis(50);
 const WORKER_STDOUT_MAX: u64 = 1024 * 1024;
+/// Lifetime of the grant minted for one `kleya-spaced worker` request.
+const WORKER_GRANT_TTL: Duration = Duration::from_mins(15);
 
 /// Dispatch `kleya space <subcommand>`.
 #[allow(clippy::too_many_lines)]
@@ -280,6 +284,16 @@ pub async fn run_space(
         SpaceCommand::SignCommit(args) => run_sign_commit(&args).await,
         SpaceCommand::Exec { name, ws, argv } => run_space_exec(&name, &ws, &argv).await,
         SpaceCommand::Gc { name, dry_run } => run_space_gc(cfg, &name, dry_run, cancel).await,
+        SpaceCommand::Recover {
+            name,
+            copied,
+            ws,
+            mark,
+        } => match ws {
+            Some(ws) => recover::run_recover_lease(cfg, &name, &ws, mark, cancel).await,
+            None if copied => recover::run_recover_copied(cfg, &name, cancel).await,
+            None => recover::run_recover_check(cfg, &name, cancel).await,
+        },
         SpaceCommand::Daemon { action } => match action {
             SpaceDaemonCommand::Status { name } => {
                 let space_name = parse_space_name(&name)?;
@@ -410,29 +424,12 @@ async fn run_space_gc(
     let lock = if dry_run {
         None
     } else {
-        let now = now_unix()?;
-        let mldsa_seed = Zeroizing::new(random_bytes::<32>().map_err(map_space_err)?);
-        let ed_seed = Zeroizing::new(random_bytes::<32>().map_err(map_space_err)?);
-        let member_kp =
-            HybridSigningKeyPair::from_seeds(*mldsa_seed, *ed_seed).map_err(map_space_err)?;
-        let member = SpaceEndpointId::from_bytes(random_bytes::<32>().map_err(map_space_err)?);
-        let grant = sign_space_grant(
+        let workspace = parse_ws_name("gc")?;
+        Some(Box::new(mint_worker_authority(
             &decoded.signer,
-            member,
-            member_kp.public_key().clone(),
-            GrantRole::Writer,
+            workspace,
             Vec::new(),
-            now,
-            now.saturating_add(900),
-        )
-        .map_err(map_space_err)?;
-        Some(Box::new(WorkerLockAuthority {
-            member,
-            workspace: parse_ws_name("gc")?,
-            mldsa65_seed_b64: B64.encode(mldsa_seed.as_slice()),
-            ed25519_seed_b64: B64.encode(ed_seed.as_slice()),
-            grant,
-        }))
+        )?))
     };
     drop(decoded);
 
@@ -463,6 +460,42 @@ async fn run_space_gc(
             "unexpected worker response to gc",
         ))),
     }
+}
+
+/// Mint a fresh member key with a short writer grant for one worker request.
+///
+/// The worker gets the member's seeds, never those of the root key. An empty `workspaces` does
+/// not limit the grant.
+fn mint_worker_authority(
+    root: &HybridSigningKeyPair,
+    workspace: WorkspaceName,
+    workspaces: Vec<WorkspaceName>,
+) -> Result<WorkerLockAuthority> {
+    let now = now_unix()?;
+    let mldsa_seed = Zeroizing::new(random_bytes::<32>().map_err(map_space_err)?);
+    let ed_seed = Zeroizing::new(random_bytes::<32>().map_err(map_space_err)?);
+    let member_kp =
+        HybridSigningKeyPair::from_seeds(*mldsa_seed, *ed_seed).map_err(map_space_err)?;
+    let member = SpaceEndpointId::from_bytes(random_bytes::<32>().map_err(map_space_err)?);
+    let grant = sign_space_grant(
+        root,
+        member,
+        member_kp.public_key().clone(),
+        GrantRole::Writer,
+        workspaces,
+        now,
+        now.saturating_add(WORKER_GRANT_TTL.as_secs()),
+    )
+    .map_err(map_space_err)?;
+    let authority = WorkerLockAuthority {
+        member,
+        workspace,
+        mldsa65_seed_b64: B64.encode(mldsa_seed.as_slice()),
+        ed25519_seed_b64: B64.encode(ed_seed.as_slice()),
+        grant,
+    };
+    authority.validate().map_err(map_space_err)?;
+    Ok(authority)
 }
 
 async fn run_space_ws(action: SpaceWsCommand) -> Result<i32> {

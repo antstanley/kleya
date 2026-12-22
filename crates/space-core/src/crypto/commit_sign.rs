@@ -11,6 +11,7 @@ use crate::{
         Blake3Digest, CommitAttestation, CommitSigningCert, CommitVcs, HybridSigningPublicKey,
         SpaceId,
     },
+    record_time::RecordTime,
 };
 use ssh_key::{
     private::{Ed25519Keypair, KeypairData},
@@ -160,16 +161,18 @@ pub fn sign_commit_sshsig_and_attest(
 ///    and digest bindings to `unsigned_payload` and `sshsig_pem`.
 /// 3. Verify the embedded OpenSSH `SSHSIG` over `unsigned_payload` under `cert.commit_public_key`'s
 ///    `Ed25519` half.
+///
+/// The certificate and the attestation are each judged at their own storage time.
 pub fn verify_commit_chain(
     space_id: &SpaceId,
     root_public_key: &HybridSigningPublicKey,
-    cert: &CommitSigningCert,
-    attestation: &CommitAttestation,
+    (cert, cert_time): (&CommitSigningCert, &RecordTime),
+    (attestation, attestation_time): (&CommitAttestation, &RecordTime),
     unsigned_payload: &[u8],
     sshsig_pem: &str,
 ) -> Result<()> {
-    // Step 1: Verify cert chain at attestation creation time.
-    verify_commit_signing_cert(cert, space_id, root_public_key, attestation.created_at)?;
+    // Step 1: Verify the certificate chain back to `space_id`.
+    verify_commit_signing_cert(cert, space_id, root_public_key, cert_time)?;
 
     // Step 2: Verify hybrid attestation and digest bindings.
     let expected_payload = Blake3Digest::hash(unsigned_payload);
@@ -186,7 +189,7 @@ pub fn verify_commit_chain(
             actual: attestation.sshsig_blake3.to_hex(),
         });
     }
-    verify_commit_attestation(attestation, cert)?;
+    verify_commit_attestation(attestation, cert, attestation_time)?;
 
     // Step 3: Verify embedded OpenSSH SSHSIG over `unsigned_payload`.
     let parsed_sig = SshSig::from_pem(sshsig_pem).map_err(|e| SpaceError::SignatureInvalid {
