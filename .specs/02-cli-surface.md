@@ -40,7 +40,7 @@ Clap handles `-h` / `--help` and top-level `-V` / `--version` before setup. Flag
 | `KLEYA_ALLOW_REVISION_MISMATCH` | `kleya connect`, `kleya node`, `kleya cap --node`, and the local `kleyad` that `kleya` starts | When set to `1`, permit operations against a paired `kleyad` or `kleya-noded` announcing a different build revision. `kleya node update` does not need it |
 | `KLEYA_UPDATE_API_URL` | `kleya update`, `kleya cap`, `kleya node provider` | Override the HTTPS GitHub Releases API base URL for release and `blake3.sum` verification |
 
-Provider-specific environment variables (such as AWS KMS enrollment ARNs or initial AL2023 bootstrap URLs) are documented and read exclusively by `kleya-node-aws` (see [`nodes/specs/05-compute-provider-plugins.md`](nodes/specs/05-compute-provider-plugins.md)). `kleya` links zero `iroh` and always routes mesh operations through `kleyad.sock` (auto-starting `kleyad` on demand and falling back to `/tmp/kleya-<uid>/` when `$HOME` paths exceed `SUN_LEN`).
+Provider-specific environment variables (such as AWS KMS enrollment ARNs or initial AL2023 bootstrap URLs) are documented and read exclusively by `kleya-node-aws` (see [`nodes/specs/05-compute-provider-plugins.md`](nodes/specs/05-compute-provider-plugins.md)). `kleya` links zero `iroh` and always routes mesh operations through `kleyad.sock` (auto-starting `kleyad` on demand and falling back to `/tmp/kleya-<uid>/` when `$HOME` paths exceed `SUN_LEN`). `kleya` discards the output of a `kleyad` that it starts. If that `kleyad` is not ready within 5 seconds, the command fails with `Io` (74). The error gives the exit status if `kleyad` has exited, and says to run `kleyad serve`, which prints the reason.
 
 ---
 
@@ -56,7 +56,8 @@ kleya list [--provider NAME] [--json]
 kleya connect HANDLE [--provider NAME]
 kleya terminate HANDLE [--provider NAME] [--yes]
 kleya node provider <list [--json] | enable <provider> | disable <provider> | update [<provider>]>
-kleya node <configure|apply|exec|harness|terminal|copy|enroll|update|revoke> HANDLE ...
+kleya node <configure|apply|exec|harness|terminal|copy|enroll|update> HANDLE ...
+kleya node revoke HANDLE [--json]
 kleya space <init|mount|unmount|status|ws|attach|scratch|artifact|creds|verify-commit|sign-commit|exec|gc|recover|daemon> ...
 kleya update [--check] [--yes|-y] [--version <V>] [--pre] [--json]
 kleya config <show | path>
@@ -79,8 +80,9 @@ kleya completions <shell>
 ### `kleya node` and `kleya space`
 
 - `kleya node provider` manages `kleya-node-<provider>` plugins in `capabilities.bin_dir`.
-- `kleya node <configure|apply|exec|harness|terminal|copy|enroll|update|revoke>` operates on paired Nodes over `kleyad` (`kleya/core/1` and `kleya/node/1`); bare-metal, macOS, and container Nodes enroll via `kleya node enroll HANDLE --endpoint ID --fingerprint HEX` without any cloud provider plugin.
+- `kleya node <configure|apply|exec|harness|terminal|copy|enroll|update>` operates on paired Nodes over `kleyad` (`kleya/core/1` and `kleya/node/1`); bare-metal, macOS, and container Nodes enroll via `kleya node enroll HANDLE --endpoint ID --fingerprint HEX` without any cloud provider plugin.
 - `kleya node update HANDLE [--core-binary FILE] [--binary FILE]` updates `kleyad`, waits up to four minutes for the Node to return on the new revision, then updates `kleya-noded`. See [`cli/specs/02-capability-lifecycle.md`](cli/specs/02-capability-lifecycle.md).
+- `kleya node revoke HANDLE [--json]` revokes the Node on this host first and then tells the Node. It works when the Node is offline. See [Node revocation](cli/specs/01-command-tree.md#node-revocation).
 - `kleya space <init|mount|unmount|status|ws|attach|scratch|artifact|creds|verify-commit|sign-commit|exec|gc|recover|daemon>` drives local or remote `kleya-spaced`; see [`spaces/specs/06-ipc-and-daemon.md`](spaces/specs/06-ipc-and-daemon.md).
 
 ### `kleya update` (alias `upgrade`)
@@ -112,7 +114,7 @@ Any clap parse error exits 2 via clap's own error path before `code_for` is reac
 - Confirmation prompts (`terminate` and `update` without `--yes`) write to **stderr** and read one line from stdin. Only trimmed `y` or `yes`, ignoring ASCII case, confirms. Blank input or EOF declines (`UserAborted`, 10).
 - Errors are rendered via `tracing::error!(error = %e)` and the process exits with `code_for(&e)`.
 - Foreground `kleya node exec`, `kleya node harness`, and `kleya space exec` reserve stdout for child bytes and return child exit status (or `128 + signal`) directly.
-- All structured `--json` subcommands emit versioned `{ "version": "1", ... }` JSON envelopes (`JsonList` or `JsonData`, matching `CliEnvelope`) on stdout while writing prompts, consent summaries, progress, and `tracing` diagnostics exclusively to stderr. `kleya list --json` emits `ProviderNode` items; `kleya cap list --json`, `kleya node provider list --json`, `kleya space ws list --json`, and `kleya space artifact list --json` emit `CliEnvelope` list items; and `kleya space status --json`, `kleya space verify-commit --json`, and `kleya update --json` emit `CliEnvelope` single-record `data` payloads.
+- All structured `--json` subcommands emit versioned `{ "version": "1", ... }` JSON envelopes (`JsonList` or `JsonData`, matching `CliEnvelope`) on stdout while writing prompts, consent summaries, progress, and `tracing` diagnostics exclusively to stderr. `kleya list --json` emits `ProviderNode` items; `kleya cap list --json`, `kleya node provider list --json`, `kleya space ws list --json`, and `kleya space artifact list --json` emit `CliEnvelope` list items; and `kleya node revoke --json`, `kleya space status --json`, `kleya space verify-commit --json`, and `kleya update --json` emit `CliEnvelope` single-record `data` payloads.
 
 ---
 
@@ -121,6 +123,8 @@ Any clap parse error exits 2 via clap's own error path before `code_for` is reac
 `main.rs` installs a `tokio::signal::ctrl_c()` listener and routes a single `CancellationToken` into `dispatch::run`.
 
 SIGINT cancels active `node-provider/v1` child RPCs (sending a `cancel` request before closing stdin), `kleyad.sock` bus requests, `kleya-spaced` IPC calls, Node operations, and Space `exec` invocations cleanly without leaving orphaned temporary files or leaked root key material. In raw PTY mode Ctrl-C is forwarded as a keystroke to the remote child; external SIGINT still cancels the invocation.
+
+SIGINT does not interrupt the local step of `kleya node revoke`. During the notice to the Node it ends the wait, and the command exits `76` with the reason `interrupted`.
 
 ---
 

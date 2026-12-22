@@ -1,6 +1,6 @@
 # 01 — Unified Command Tree and Stream Rules
 
-**Status:** Draft · **Date:** 2026-12-21 · **Owner:** Ant Stanley · **Scope:** cli
+**Status:** Draft · **Date:** 2026-12-22 · **Owner:** Ant Stanley · **Scope:** cli
 
 Every operator and agent workflow enters through `kleya` ([`crates/kleya-cli/src/clap_args.rs`](../../../crates/kleya-cli/src/clap_args.rs)). Commands are partitioned by whether they require a compute provider plugin so Spaces-only and bare-metal workflows never fail on absent cloud plugins.
 
@@ -15,7 +15,8 @@ Every operator and agent workflow enters through `kleya` ([`crates/kleya-cli/src
 | **Capabilities (remote)** | `kleya cap ... --node HANDLE` | Only if cloud lookup | Local `kleyad` + remote `kleyad` |
 | **Compute providers** | `kleya node provider list\|enable\|disable\|update` | No | None |
 | **Node lifecycle** | `kleya launch`, `kleya list`, `kleya connect`, `kleya terminate` | Yes (for cloud Nodes) | Local `kleyad` + remote `kleyad` + `kleya-noded` |
-| **Nodes execution** | `kleya node configure\|apply\|exec\|harness\|terminal\|copy\|enroll\|update\|revoke` | Only if cloud lookup | Local `kleyad` + remote `kleyad` + `kleya-noded` |
+| **Nodes execution** | `kleya node configure\|apply\|exec\|harness\|terminal\|copy\|enroll\|update` | Only if cloud lookup | Local `kleyad` + remote `kleyad` + `kleya-noded` |
+| **Node revocation** | `kleya node revoke HANDLE [--json]` | Only if cloud lookup | Local `kleyad`; the Node is told if it can be reached |
 | **Spaces (local)** | `kleya space init\|mount\|unmount\|status\|ws\|scratch\|artifact\|creds\|verify-commit\|sign-commit\|exec\|gc\|recover\|daemon` | No | Local `kleya-spaced` (+ `kleyad` when mounted) |
 | **Spaces (remote attach)** | `kleya space attach SPACE --node HANDLE [--ws WS]` | Only if cloud lookup | Local `kleyad` + remote `kleyad` + `kleya-spaced` |
 | **Self-update** | `kleya update [--check] [--yes] [--version V] [--pre] [--json]` | No | None (stops idle `kleyad`) |
@@ -32,6 +33,29 @@ Every operator and agent workflow enters through `kleya` ([`crates/kleya-cli/src
 
 ---
 
+## Node revocation
+
+`kleya node revoke HANDLE [--json]` stops this host trusting a Node. It needs only the local `kleyad`; the Node may be offline. It also accepts a handle that is already revoked, which is how the notice to the Node is retried. A handle that is still `pending` here is revoked if `kleyad` has already paired it.
+
+1. Mark as `revoked` every `paired` binding in `~/.config/kleya/bindings/` with the same `node_endpoint`.
+2. Send `RevokeHost` to `kleyad`, starting it if needed, and print `revoked node '<host_id>' (closed <N> sessions)`. This happens even if step 1 failed.
+3. Unless `revoke_acknowledged` is already set, send the notice (`CoreFrame::Revoke`). On success, store the updated binding and print `node acknowledged the revocation`.
+
+| Outcome | stdout | Exit |
+|---|---|---|
+| Revoked here, and the Node acknowledged now or earlier | Both lines | `0` |
+| Revoked here, but the Node did not acknowledge | First line only | `76` (`RevokeNotAcknowledged`) |
+| A binding could not be stored, or `kleyad` did not confirm | First line only if `kleyad` confirmed | `74` (`Io`) |
+| The Node was never paired | None | `2` (`ConfigInvalid`) |
+
+If Spaces are configured on this host, stderr also says, for every outcome except `2`, that the Node's Space grants stay valid until they expire. For `76`, stderr gives the reason, says that this host no longer trusts the Node, and names the command to repeat. For `74`, stderr says which step failed. If `kleyad` did not confirm, it also says that sessions may still be open and that `kleya daemon stop` closes them. With `--json`, stdout carries one `NodeRevocation` in a `data` envelope for the first two outcomes and nothing otherwise.
+
+If a binding could not be stored, the notice is not sent. The operator repeats the command, which does what is still missing.
+
+Writes to the binding store take an exclusive lock on `bindings/lock` and never replace a `revoked` binding with another state under the same `nonce`. A command that was running when the Node was revoked cannot restore it.
+
+---
+
 ## Assumptions and open questions
 
 **Assumptions**
@@ -41,6 +65,7 @@ Every operator and agent workflow enters through `kleya` ([`crates/kleya-cli/src
 **Decisions**
 
 - *Rename `kleya remote` to `kleya node` and drop legacy SSH/template verbs.* **Align CLI verbs with the `Nodes` capability name and remove SSH-only surface.** Eliminates duplicate launch/connect paths and keeps CLI help focused on Kleya's post-quantum transport and capabilities.
+- *Separate exit code for an unacknowledged revocation.* **`76`, not `0` or `74`.** A script must be able to tell "this host no longer trusts the Node" from "nothing is certain", and must not read a partial result as complete.
 
 **Open questions**
 

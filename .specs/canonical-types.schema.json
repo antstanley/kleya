@@ -617,6 +617,26 @@
           "additionalProperties": false,
           "required": [
             "kind",
+            "node",
+            "reason"
+          ],
+          "properties": {
+            "kind": {
+              "const": "RevokeNotAcknowledged"
+            },
+            "node": {
+              "type": "string"
+            },
+            "reason": {
+              "type": "string"
+            }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "kind",
             "plugin",
             "code",
             "message"
@@ -690,6 +710,7 @@
         70,
         74,
         75,
+        76,
         130
       ]
     },

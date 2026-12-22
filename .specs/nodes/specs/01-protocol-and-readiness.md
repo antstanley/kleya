@@ -1,6 +1,6 @@
 # 01 — Protocol, Replay Protection and Readiness
 
-**Status:** Draft · **Date:** 2026-12-21 · **Owner:** Ant Stanley · **Scope:** nodes
+**Status:** Draft · **Date:** 2026-12-22 · **Owner:** Ant Stanley · **Scope:** nodes
 
 On startup `kleya-noded` connects to `kleyad.sock`, completes `BusHello { ipc_version: 1, client_kind: "capability", revision }`, and sends `RegisterCapability { capability: "nodes", instance: "default", alpn: "kleya/node/1", route_key: null, auth_policy: "paired-controller-only", control_socket: "<run>/caps/nodes/default.sock", revision, ipc_version: 1 }`. If `kleyad` restarts, `kleya-noded` reconnects with jittered backoff (200 ms to 2 s) and re-registers automatically.
 
@@ -8,7 +8,7 @@ On startup `kleya-noded` connects to `kleyad.sock`, completes `BusHello { ipc_ve
 
 ## Stream roles and control framing (`kleya/node/1`)
 
-Each accepted `BusResponse::SessionOpened` on `kleya/node/1` has already been post-quantum-authenticated by `kleyad` against a `paired` `HostBinding`. The first bidirectional stream (claimed via `BusResponse::StreamReady` on `kleyad-streams.sock`) carries four-byte big-endian length-prefixed UTF-8 JSON `NodeFrame` messages capped at `64 KiB` (carrying `NodeRequest` payloads: `configure`, `apply`, `run`, `shell`, `terminal`, `fetch`, or `store`), preceded by one-byte-length build revision verification (refusing mismatched `kleya` / `kleya-noded` revisions unless `KLEYA_ALLOW_REVISION_MISMATCH=1`). Dedicated unidirectional streams claimed from `kleyad-streams.sock` carry a leading role byte:
+Each accepted `BusResponse::SessionOpened` on `kleya/node/1` comes from a peer that `kleyad` has post-quantum-authenticated as this host's controller, against the `paired` `HostBinding` in `binding.json`. The first bidirectional stream (claimed via `BusResponse::StreamReady` on `kleyad-streams.sock`) carries four-byte big-endian length-prefixed UTF-8 JSON `NodeFrame` messages capped at `64 KiB` (carrying `NodeRequest` payloads: `configure`, `apply`, `run`, `shell`, `terminal`, `fetch`, or `store`), preceded by one-byte-length build revision verification (refusing mismatched `kleya` / `kleya-noded` revisions unless `KLEYA_ALLOW_REVISION_MISMATCH=1`). Dedicated unidirectional streams claimed from `kleyad-streams.sock` carry a leading role byte:
 
 | Role | Direction | Purpose |
 |---|---|---|

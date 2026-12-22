@@ -1,6 +1,6 @@
 # 06 — Launch and Connect
 
-**Status:** Draft · **Date:** 2026-12-21 · **Owner:** Ant Stanley · **Scope:** Repo-wide
+**Status:** Draft · **Date:** 2026-12-22 · **Owner:** Ant Stanley · **Scope:** Repo-wide
 
 This page describes the runtime orchestration that turns `kleya launch`, `kleya connect`, and `kleya terminate` into authenticated `kleya/core/1` + `kleya/node/1` sessions across pluggable compute providers. See [`cli/specs/03-provisioning-and-orchestration.md`](cli/specs/03-provisioning-and-orchestration.md) and [`nodes/specs/05-compute-provider-plugins.md`](nodes/specs/05-compute-provider-plugins.md) for full cross-capability and plugin RPC flows.
 
@@ -40,6 +40,7 @@ Machine settings, jobs, `--space`, `--wait-bootstrap`, and `--connect` on a Node
   - 0 matches → `Error::InstanceNotFound` (3)
   - 1 match → verify `managed == true` (else `Error::UnmanagedNode`, 9) and match its local `HostBinding`
   - >1 matches → `Error::AmbiguousNodeHandle` (4)
+- A handle whose `HostBinding` is `revoked` is refused with `ConfigInvalid` (2), before `kleyad` or a plugin is contacted, by every command that needs a paired Node, including `kleya cap --node` and `kleya space --node`. `kleya node revoke` and `kleya terminate` still accept it.
 
 ---
 

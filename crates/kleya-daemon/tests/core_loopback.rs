@@ -22,8 +22,11 @@ use kleya_ipc::{
 };
 use kleya_net::{
     enroll_helper::{ControllerSealer, ProcessEnrollOpener, SealContext},
-    handshake::{controller_handshake, node_handshake, ControllerAdmission, CoreControl},
+    handshake::{
+        controller_handshake, node_handshake, AdmissionPurpose, ControllerAdmission, CoreControl,
+    },
     identity::{load_host_binding, random_32, save_host_binding, HostIdentity},
+    records::TrustRecords,
     revision,
     router::{BusRouter, BusServer, RemoteCoreAnswer},
     transport::{
@@ -44,6 +47,9 @@ use std::{
 };
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio_util::sync::CancellationToken;
+
+#[path = "core_loopback/revocation.rs"]
+mod revocation;
 
 struct FixedSealer;
 
@@ -149,6 +155,7 @@ async fn end_to_end_pqc_enroll_helper_remote_core_request_park_install_and_revok
         pairing_key: None,
         enrollment: Enrollment::Secret,
         state: HostBindingState::Pending,
+        revoke_acknowledged: false,
     };
     let node_bpath = node_state.join("binding.json");
     save_host_binding(&pending_binding, &node_bpath)?;
@@ -379,7 +386,8 @@ async fn end_to_end_pqc_enroll_helper_remote_core_request_park_install_and_revok
         panic!("expected noded SessionOpened");
     };
     assert_eq!(controller_cb, node_cb);
-    assert!(verified_peer_pqc.is_some());
+    // A binding holds no digest of the controller.
+    assert_eq!(verified_peer_pqc, None);
     assert_eq!(node_router.active_session_count(), 1);
 
     let BusResponse::StreamReady {
@@ -411,11 +419,27 @@ async fn end_to_end_pqc_enroll_helper_remote_core_request_park_install_and_revok
     n_stream.read_to_end(&mut buf).await?;
     assert_eq!(buf, b"node-exec-payload");
 
-    // 5. `CoreFrame::Revoke` via `RemoteCoreRequest` persists Revoked AND immediately closes
-    // all active sessions for that controller on the Node!
+    // 5. `RevokeHost` closes the capability session and the parked one. `CoreFrame::Revoke` then
+    // persists the revocation on the Node, which closes all sessions with that controller.
+    let revoked = cli
+        .request(&BusRequest::RevokeHost {
+            binding: Box::new(paired_binding.clone()),
+        })
+        .await?;
+    let BusResponse::HostRevoked {
+        binding: revoked_binding,
+        closed_sessions,
+    } = revoked
+    else {
+        panic!("unexpected answer to RevokeHost: {revoked:?}");
+    };
+    assert_eq!(revoked_binding.state, HostBindingState::Revoked);
+    assert_eq!(closed_sessions, 2);
+    assert_eq!(ctrl_router.active_session_count(), 0);
+    assert_eq!(ctrl_handler.parked_session_count().await, 0);
     let revoke_reply = cli
         .request(&BusRequest::RemoteCoreRequest {
-            binding: Box::new(paired_binding),
+            binding: revoked_binding,
             frame: CoreFrame::Revoke,
             options: Box::default(),
         })
@@ -428,9 +452,9 @@ async fn end_to_end_pqc_enroll_helper_remote_core_request_park_install_and_revok
         }
     ));
     assert_eq!(node_router.active_session_count(), 0);
-    assert!(node_router
-        .verified_paired_pqc(&ctrl_id.iroh_id())
-        .is_none());
+    assert!(!node_router.is_controller(&ctrl_id.iroh_id()));
+    let node_record = load_host_binding(&node_bpath)?.unwrap();
+    assert_eq!(node_record.state, HostBindingState::Revoked);
 
     let _ = tokio::time::timeout(Duration::from_secs(5), node_session_task).await;
     let _ = cap_ctrl_task.await;
@@ -474,6 +498,8 @@ struct Lab {
     ctrl_id: Arc<HostIdentity>,
     node_id: Arc<HostIdentity>,
     binding: HostBinding,
+    /// For the hosts that a test plays itself.
+    records: TrustRecords,
 }
 
 impl Lab {
@@ -503,6 +529,7 @@ impl Lab {
             pairing_key: Some(Blake3Digest::from_bytes(&random_32()?)),
             enrollment: Enrollment::Fingerprint,
             state: HostBindingState::Paired,
+            revoke_acknowledged: false,
         };
         save_host_binding(&binding, &tmp.path().join("node/binding.json"))?;
         Ok(Self {
@@ -510,6 +537,7 @@ impl Lab {
             ctrl_id,
             node_id,
             binding,
+            records: TrustRecords::default(),
         })
     }
 
@@ -557,14 +585,15 @@ impl Lab {
     }
 
     fn admission<'a>(
-        &self,
+        &'a self,
         binding: &'a mut HostBinding,
         path: &'a Path,
     ) -> ControllerAdmission<'a> {
         assert_eq!(binding.controller, self.ctrl_id.endpoint_id());
         ControllerAdmission {
             binding,
-            binding_path: path,
+            record: self.records.at(path),
+            purpose: AdmissionPurpose::Session,
             fingerprint: None,
             sealer: None,
             local_revision: "rev-new",
@@ -1032,7 +1061,7 @@ impl Lab {
             &conn,
             &self.node_id,
             &mut binding,
-            &path,
+            self.records.at(&path),
             "boot",
             "rev-new",
             None,
@@ -1171,7 +1200,17 @@ async fn failed_handshake_is_io_when_lost_and_unauthorized_when_refused() -> Res
         let mut other = lab.binding.clone();
         other.pairing_key = Some(Blake3Digest::from_bytes(&[3; 32]));
         let path = lab.tmp.path().join("node/other.json");
-        node_handshake(&conn, &lab.node_id, &mut other, &path, "b", "rev-new", None).await
+        let record = lab.records.at(&path);
+        node_handshake(
+            &conn,
+            &lab.node_id,
+            &mut other,
+            record,
+            "b",
+            "rev-new",
+            None,
+        )
+        .await
     };
     let ask = ctrl.ask(None, &lab.binding, CoreFrame::Park, options.clone());
     let (answer, proved) = tokio::join!(ask, node);
@@ -1370,27 +1409,5 @@ async fn capability_installation_ends_with_its_rollback_without_the_controller()
     conn.close(0u32.into(), b"done");
     node.stop().await;
     ctrl.stop().await;
-    Ok(())
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn revoked_node_delivers_its_answer_before_it_ends_the_session() -> Result<()> {
-    const RUNS: usize = 20;
-    for _ in 0..RUNS {
-        let lab = Lab::new()?;
-        let ctrl = lab.controller().await?;
-        let node = lab.node("rev-new").await?;
-        let options = RemoteCoreOptions::default();
-        let answer = ctrl
-            .ask(Some(&node), &lab.binding, CoreFrame::Revoke, options)
-            .await
-            .unwrap();
-        assert_eq!(answer.frame, CoreFrame::Ok);
-        assert_eq!(answer.binding.state, HostBindingState::Revoked);
-        let kept = load_host_binding(&lab.node_binding_path())?.unwrap();
-        assert_eq!(kept.state, HostBindingState::Revoked);
-        node.stop().await;
-        ctrl.stop().await;
-    }
     Ok(())
 }

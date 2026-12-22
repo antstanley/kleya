@@ -28,6 +28,7 @@ The [core error enum](../crates/kleya-core/src/error.rs) carries typed causes th
 | 70 | `Adapter`, `PluginFailed` | Compute or auth provider plugin returned a provider error |
 | 74 | `Io` | Local I/O, IPC version mismatch, unreachable `kleyad.sock`, plugin spawn/protocol failure, a `kleyad` or `kleya-noded` revision mismatch, or a pushed binary that the Node refused, rolled back or never confirmed |
 | 75 | `LeaseFenced` | Active Space workspace lease was superseded by a higher `epoch` (`412 Precondition Failed`) or exceeded `LEASE_STRICT_GRACE_SECONDS`; local edits were quarantined if dirty and the supervised child was stopped |
+| 76 | `RevokeNotAcknowledged` | The Node is revoked on this host and its sessions are closed, but it did not acknowledge the notice |
 | 130 | `Cancelled`, `NodeWaitCancelled` | A cancellable wait observed SIGINT |
 
 Missing or disabled capability or provider binaries (`kleyad`, `kleya-noded`, `kleya-spaced`, `kleya-node-<provider>`) return `ConfigInvalid` (2) with the exact `kleya cap enable <cap>` or `kleya node provider enable <provider>` remediation command, or for `kleyad`, which no command installs, the release archive to take it from.
@@ -54,6 +55,7 @@ The logging call records `error = %e` on stderr. The schema's `Error` definition
 
 - *Classification.* **Group related causes under stable numeric exit codes and remove retired SSH-only codes (`5`, `7`).** Scripts and coding agents rely on stable categories without parsing error text.
 - *Dedicated exit code `75` (`LeaseFenced`).* **Distinguish Space workspace epoch fencing from generic I/O failures.** Lets agent supervisors detect split-brain takeover and inspect `ws/.quarantine/` cleanly.
+- *Dedicated exit code `76` (`RevokeNotAcknowledged`).* **Distinguish a revocation the Node does not know about from one that may not have happened.** See [Node revocation](cli/specs/01-command-tree.md#node-revocation).
 
 **Open questions**
 

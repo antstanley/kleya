@@ -328,10 +328,13 @@ pub enum NodeCommand {
         #[arg(long, value_enum, default_value_t = NodeKindArg::BareMetal)]
         node_kind: NodeKindArg,
     },
-    /// Revoke this controller's HostBinding on a paired Node
+    /// Stop trusting a Node on this host, then tell the Node (which may be offline)
     Revoke {
-        /// Paired Node name or host ID
+        /// Paired or already revoked Node name or host ID
         handle: String,
+        /// Print one JSON object
+        #[arg(long)]
+        json: bool,
     },
     /// Copy one regular file between local host and Node, verified by BLAKE3
     Copy {

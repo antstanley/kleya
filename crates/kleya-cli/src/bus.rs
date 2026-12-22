@@ -22,7 +22,7 @@ use std::{
 };
 use tokio::io::AsyncReadExt as _;
 use tokio::net::UnixStream;
-use tokio::process::Command;
+use tokio::process::{Child, Command};
 
 /// Build revision compiled into this `kleya` executable.
 pub const LOCAL_REVISION: &str = env!("KLEYA_REVISION");
@@ -189,8 +189,10 @@ impl KleyadBus {
         }
         let bin_dir = resolve_bin_dir(cfg)?;
         let kleyad = find_trusted_kleyad(&bin_dir)?;
-        spawn_detached_kleyad(&kleyad, &paths.runtime_dir, &bin_dir)?;
+        let mut child = spawn_detached_kleyad(&kleyad, &paths.runtime_dir, &bin_dir)?;
 
+        // An early exit does not end the wait: another `kleya` may have started the `kleyad`
+        // that made this one exit.
         let deadline = Instant::now() + AUTOSTART_TIMEOUT;
         while Instant::now() < deadline {
             if let Some(bus) = Self::connect_existing(paths).await? {
@@ -198,8 +200,13 @@ impl KleyadBus {
             }
             tokio::time::sleep(AUTOSTART_POLL).await;
         }
+        let exited = match child.try_wait() {
+            Ok(Some(status)) => format!(" (it exited with {status})"),
+            Ok(None) | Err(_) => String::new(),
+        };
         Err(Error::Io(std::io::Error::other(format!(
-            "local kleyad did not become ready at {} within {}s",
+            "local kleyad did not become ready at {} within {}s{exited}; \
+             to see the reason, run: kleyad serve",
             paths.kleyad_sock.display(),
             AUTOSTART_TIMEOUT.as_secs()
         ))))
@@ -419,6 +426,27 @@ impl KleyadBus {
         Ok(())
     }
 
+    /// Revoke a Node in the local `kleyad`, which does not contact the Node. Return the stored
+    /// binding and the number of connections closed, or the refusal.
+    pub async fn revoke_host(
+        &mut self,
+        binding: HostBinding,
+    ) -> Result<std::result::Result<(HostBinding, u64), BusFailure>> {
+        let request = BusRequest::RevokeHost {
+            binding: Box::new(binding),
+        };
+        match self.try_request(&request).await? {
+            Ok(BusResponse::HostRevoked {
+                binding,
+                closed_sessions,
+            }) => Ok(Ok((*binding, closed_sessions))),
+            Err(failure) => Ok(Err(failure)),
+            Ok(_) => Err(Error::Io(std::io::Error::other(
+                "unexpected reply to RevokeHost",
+            ))),
+        }
+    }
+
     /// Send a `kleya/core/1` control frame to a remote `kleyad` via local `kleyad`.
     pub async fn remote_core(
         &mut self,
@@ -554,7 +582,7 @@ pub fn find_trusted_kleyad(bin_dir: &Path) -> Result<PathBuf> {
     verify_trusted_executable(bin_dir, "kleyad")
 }
 
-fn spawn_detached_kleyad(kleyad: &Path, run_dir: &Path, bin_dir: &Path) -> Result<()> {
+fn spawn_detached_kleyad(kleyad: &Path, run_dir: &Path, bin_dir: &Path) -> Result<Child> {
     let mut cmd = Command::new(kleyad);
     cmd.arg("serve")
         .arg("--run-dir")
@@ -565,13 +593,12 @@ fn spawn_detached_kleyad(kleyad: &Path, run_dir: &Path, bin_dir: &Path) -> Resul
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .process_group(0);
-    let _child = cmd.spawn().map_err(|e| {
+    cmd.spawn().map_err(|e| {
         Error::Io(std::io::Error::other(format!(
             "failed to auto-start {}: {e}",
             kleyad.display()
         )))
-    })?;
-    Ok(())
+    })
 }
 
 fn map_bus_error(code: BusErrorCode, reason: &str) -> Error {

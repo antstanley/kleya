@@ -318,7 +318,7 @@ kleya node update dev \
   --core-binary ./target/aarch64-unknown-linux-gnu/release/kleyad \
   --binary ./target/aarch64-unknown-linux-gnu/release/kleya-noded
 
-# Revoke this controller's HostBinding on a live Node (marks local binding Revoked)
+# Stop trusting a Node on this host, then tell the Node, which may be offline
 kleya node revoke dev
 
 # Gracefully release reachable Spaces, terminate via compute provider, and remove local binding
@@ -333,6 +333,14 @@ kleya terminate dev --yes
 - **The wait.** The Node restarts into the new `kleyad`, and `kleya` waits up to four minutes for it to return. A new `kleyad` that its controller does not reach within two and a half minutes is replaced by the previous one, as is one that stops earlier.
 - **Hand-started daemons.** The rollback ends the process and leaves the restart to a supervisor. Run `kleyad` under systemd or launchd before you update a Node on which you started it by hand. Otherwise a failed update leaves it stopped until you start it again. On launched Nodes `kleyad.service` also restores the previous binary when the new one exits before its probation ends. Without such a hook, a `kleyad.pending` file beside `kleyad` marks a new binary that stopped by itself: move `kleyad.previous` back over `kleyad` and delete `kleyad.pending`.
 - **Older Nodes.** A Node whose `kleyad` cannot complete the handshake of this `kleya` cannot be updated remotely. Relaunch it, or replace `kleyad` on the host.
+
+### Revoking a Node
+
+`kleya node revoke HANDLE` takes effect on your host first. It closes every open session with the Node, and your `kleyad` refuses the Node from then on, also after a restart. `kleya` then tells the Node, which drops its own binding. If the Node is offline or does not answer, the command exits `76`. The revocation still holds, and you can repeat the command later to tell the Node.
+
+- **All handles of a machine.** Revoking one handle revokes every handle that belongs to the same machine.
+- **Pairing again.** A revoked pairing never comes back. Terminate a cloud Node and launch another. Give a manual Node a new handle, with a new `binding.json` on the Node for that handle, and enroll it again.
+- **Spaces on the Node.** Revoking does not unmount Spaces on the Node, end the Space grants it holds, or remove its access to the bucket. A grant is valid until it expires (`--grant-ttl-hours`), and until then other members of the Space admit the Node. Remove its bucket access with your storage provider. See [Removing a member](spaces.md#removing-a-member). If the Node still cooperates, run `kleya space creds revoke SPACE --node HANDLE` before `kleya node revoke`.
 
 ## Building a custom compute provider plugin (`node-provider/v1`)
 

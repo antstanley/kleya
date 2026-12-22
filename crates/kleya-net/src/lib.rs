@@ -14,6 +14,8 @@ pub mod dials;
 pub mod enroll_helper;
 pub mod handshake;
 pub mod identity;
+pub mod peers;
+pub mod records;
 pub mod revision;
 pub mod router;
 pub mod storage;
@@ -23,9 +25,9 @@ pub mod transport;
 pub use enroll_helper::{ControllerSealer, EnrollOpener, ProcessEnrollOpener, SealContext};
 pub use handshake::{
     controller_handshake, derive_handshake_keys, node_handshake, transcript, verify_fingerprint,
-    ControllerAdmission, ControllerSession, CoreControl, HandshakeFailure, HandshakeKeys,
-    TranscriptInput, CORE_MANUAL_XOF_CONTEXT, CORE_REKEY_XOF_CONTEXT, CORE_SECRET_XOF_CONTEXT,
-    HANDSHAKE_WINDOW, HELLO_TIMEOUT, TRANSCRIPT_BYTES, TRANSCRIPT_DOMAIN,
+    AdmissionPurpose, ControllerAdmission, ControllerSession, CoreControl, HandshakeFailure,
+    HandshakeKeys, TranscriptInput, CORE_MANUAL_XOF_CONTEXT, CORE_REKEY_XOF_CONTEXT,
+    CORE_SECRET_XOF_CONTEXT, HANDSHAKE_WINDOW, HELLO_TIMEOUT, TRANSCRIPT_BYTES, TRANSCRIPT_DOMAIN,
 };
 pub use identity::{
     host_fingerprint, load_host_binding, pqc_digest, pqc_generate, pqc_sign, pqc_verify, random_32,
@@ -33,7 +35,9 @@ pub use identity::{
     ML_KEM_768_CT_BYTES, ML_KEM_768_EK_BYTES, ML_KEM_768_SS_BYTES,
 };
 pub use iroh::{endpoint::Connection, Endpoint, EndpointId};
-pub use router::{BusRouter, BusServer, CoreSessionHandler, RemoteCoreAnswer};
+pub use peers::{CoreRegistration, PeerRole};
+pub use records::{TrustRecord, TrustRecords};
+pub use router::{BusRouter, BusServer, CoreSessionHandler, RemoteCoreAnswer, RevokedHost};
 pub use streams::{BridgedStream, StreamBridge};
 pub use transport::{
     bind_endpoint, build_endpoint_addr, close_endpoint, dial_alpn, export_channel_binding,

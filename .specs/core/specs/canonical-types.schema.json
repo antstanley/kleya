@@ -43,7 +43,11 @@
         "node_pqc": { "$ref": "https://kleya.dev/schemas/canonical-types.schema.json#/$defs/Blake3Digest" },
         "pairing_key": { "$ref": "https://kleya.dev/schemas/canonical-types.schema.json#/$defs/Blake3Digest" },
         "enrollment": { "enum": ["secret", "fingerprint"] },
-        "state": { "enum": ["pending", "paired", "revoked"] }
+        "state": { "enum": ["pending", "paired", "revoked"] },
+        "revoke_acknowledged": {
+          "type": "boolean",
+          "description": "Controller record only. True once the Node answered CoreFrame::Revoke with ok. Absent means false."
+        }
       },
       "dependentRequired": {
         "node_pqc": ["pairing_key"],
@@ -80,6 +84,10 @@
             }
           },
           "then": { "required": ["delivery_key"] }
+        },
+        {
+          "if": { "required": ["revoke_acknowledged"], "properties": { "revoke_acknowledged": { "const": true } } },
+          "then": { "properties": { "state": { "const": "revoked" } } }
         }
       ]
     },
@@ -270,6 +278,15 @@
             "frame": { "$ref": "#/$defs/CoreFrame" },
             "options": { "$ref": "#/$defs/RemoteCoreOptions" }
           }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["kind", "binding"],
+          "properties": {
+            "kind": { "const": "revoke-host" },
+            "binding": { "$ref": "#/$defs/HostBinding" }
+          }
         }
       ]
     },
@@ -348,6 +365,20 @@
                 { "type": "null" },
                 { "$ref": "#/$defs/HostBinding" }
               ]
+            }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["kind", "binding", "closed_sessions"],
+          "properties": {
+            "kind": { "const": "host-revoked" },
+            "binding": { "$ref": "#/$defs/HostBinding" },
+            "closed_sessions": {
+              "type": "integer",
+              "minimum": 0,
+              "description": "Connections to the revoked endpoint that this request closed."
             }
           }
         },

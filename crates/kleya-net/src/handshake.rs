@@ -5,10 +5,11 @@
 use crate::{
     enroll_helper::{ControllerSealer, EnrollOpener, SealContext},
     identity::{
-        self, commit_binding_pqc, host_fingerprint, pairing_key_bytes, pqc_digest, pqc_sign,
-        pqc_verify, random_32, switch_binding_to_manual, HostIdentity, ML_DSA_65_PUB_BYTES,
-        ML_DSA_65_SIG_BYTES, ML_KEM_768_CT_BYTES, ML_KEM_768_EK_BYTES, ML_KEM_768_SS_BYTES,
+        self, host_fingerprint, pairing_key_bytes, pqc_digest, pqc_sign, pqc_verify, random_32,
+        HostIdentity, ML_DSA_65_PUB_BYTES, ML_DSA_65_SIG_BYTES, ML_KEM_768_CT_BYTES,
+        ML_KEM_768_EK_BYTES, ML_KEM_768_SS_BYTES,
     },
+    records::TrustRecord,
     revision::{self, Verdict},
     storage::failure,
     transport::{export_channel_binding, CLOSE_DRAIN_TIMEOUT},
@@ -24,7 +25,7 @@ use kleya_ipc::{
     read_frame, read_frame_after, write_frame, CoreErrorCode, CoreFrame, CoreProofMode,
     EnrollOpenRequest, HostBinding, HostBindingState, ENROLL_PROVIDER_PROTOCOL_V1,
 };
-use std::{fmt, io, path::Path, time::Duration};
+use std::{fmt, io, time::Duration};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite};
 use zeroize::Zeroizing;
 
@@ -287,12 +288,24 @@ fn decapsulate_kem(
     Ok((ct_raw, Zeroizing::new(ss_bytes)))
 }
 
+/// What a controller wants to do with an authenticated Node.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AdmissionPurpose {
+    /// Open a session with a pending or paired Node.
+    Session,
+    /// Tell a Node that it is revoked. The peer must prove the pairing that was revoked, and may
+    /// run any build revision, because it can no longer be updated.
+    RevocationNotice,
+}
+
 /// Controller-side admission parameters for a `kleya/core/1` handshake.
 pub struct ControllerAdmission<'a> {
     /// Mutable binding persisted atomically on enrollment or lost-commit recovery.
     pub binding: &'a mut HostBinding,
-    /// On-disk path for atomic persistence of [`Self::binding`].
-    pub binding_path: &'a Path,
+    /// Where [`Self::binding`] is persisted.
+    pub record: TrustRecord<'a>,
+    /// What the session is for.
+    pub purpose: AdmissionPurpose,
     /// Expected composite host fingerprint (required for pending `fingerprint` enrollment).
     pub fingerprint: Option<&'a str>,
     /// Optional compute provider sealer (required for pending `secret` enrollment).
@@ -301,6 +314,14 @@ pub struct ControllerAdmission<'a> {
     pub local_revision: &'a str,
     /// Whether mismatched remote revisions are explicitly allowed.
     pub allow_revision_mismatch: bool,
+}
+
+impl ControllerAdmission<'_> {
+    /// A revoked Node is greeted only to be told so, and no other Node is greeted for that.
+    fn admits_state(&self) -> bool {
+        let revoked = self.binding.state == HostBindingState::Revoked;
+        revoked == (self.purpose == AdmissionPurpose::RevocationNotice)
+    }
 }
 
 /// Why a controller did not complete a `kleya/core/1` handshake with a matching Node.
@@ -410,7 +431,7 @@ pub async fn controller_handshake(
 ) -> std::result::Result<Option<ControllerSession>, HandshakeFailure> {
     let peer = conn.remote_id();
     let peer_id = IrohEndpointId::from_bytes(peer.as_bytes());
-    if admission.binding.state == HostBindingState::Revoked {
+    if !admission.admits_state() {
         return Err(rejected().into());
     }
     if admission
@@ -439,12 +460,14 @@ pub async fn controller_handshake(
         .ok()
         .and_then(|g| matching_boot(g, admission.binding));
     let matched = boot.is_some();
+    let any_revision = admission.allow_revision_mismatch
+        || admission.purpose == AdmissionPurpose::RevocationNotice;
     match revision::verdict(
         theirs.as_deref(),
         admission.local_revision,
         known,
         matched,
-        admission.allow_revision_mismatch,
+        any_revision,
     ) {
         Verdict::Proceed | Verdict::Allowed => (),
         Verdict::Ignore => return Ok(None),
@@ -587,7 +610,8 @@ fn verify_and_commit_controller_proof(
             };
             (keys, true)
         }
-        (HostBindingState::Paired, Some(pk), CoreProofMode::Paired) => {
+        // A revoked record gets here only for a notice, which needs the same proof as a session.
+        (HostBindingState::Paired | HostBindingState::Revoked, Some(pk), CoreProofMode::Paired) => {
             if admission.binding.node_pqc.as_ref() != Some(&pqc_hash) {
                 return Err(rejected());
             }
@@ -610,15 +634,11 @@ fn verify_and_commit_controller_proof(
 
     verify_tag(&keys.node_proof, &data, &proof.tag)?;
     if persist {
-        commit_binding_pqc(
-            admission.binding,
-            admission.binding_path,
-            peer,
-            &pqc_hash,
-            &keys.pairing,
-        )?;
+        let record = admission.record;
+        record.commit(admission.binding, peer, &pqc_hash, &keys.pairing)?;
     }
-    assert_eq!(admission.binding.state, HostBindingState::Paired);
+    assert_ne!(admission.binding.state, HostBindingState::Pending);
+    assert!(admission.admits_state());
     Ok(proof_tag(&keys.controller_ack, &data))
 }
 
@@ -631,7 +651,7 @@ pub async fn controller_verify_channel<W: AsyncWrite + Unpin, R: AsyncRead + Unp
     admission: &mut ControllerAdmission<'_>,
 ) -> std::result::Result<(), HandshakeFailure> {
     let peer_id = IrohEndpointId::from_bytes(peer.as_bytes());
-    if admission.binding.state == HostBindingState::Revoked
+    if !admission.admits_state()
         || admission
             .binding
             .node_endpoint
@@ -679,7 +699,7 @@ pub async fn node_handshake(
     conn: &Connection,
     local: &HostIdentity,
     binding: &mut HostBinding,
-    binding_path: &Path,
+    record: TrustRecord<'_>,
     boot: &str,
     local_revision: &str,
     opener: Option<&dyn EnrollOpener>,
@@ -724,7 +744,7 @@ pub async fn node_handshake(
         frame,
         channel_binding,
     };
-    node_finish_handshake(ch, first, local, binding, binding_path, opener).await
+    node_finish_handshake(ch, first, local, binding, record, opener).await
 }
 
 /// The controller's first frame and the exporter value of the connection it arrived on.
@@ -807,7 +827,7 @@ async fn node_finish_handshake<W: AsyncWrite + Unpin, R: AsyncRead + Unpin>(
     first: NodeOpening,
     local: &HostIdentity,
     binding: &mut HostBinding,
-    binding_path: &Path,
+    record: TrustRecord<'_>,
     opener: Option<&dyn EnrollOpener>,
 ) -> Result<CoreControl<W, R>> {
     let CoreFrame::Challenge {
@@ -869,16 +889,10 @@ async fn node_finish_handshake<W: AsyncWrite + Unpin, R: AsyncRead + Unpin>(
         if method != Enrollment::Fingerprint {
             return Err(rejected());
         }
-        switch_binding_to_manual(binding, binding_path)?;
+        record.switch_to_manual(binding)?;
     }
     if mode == CoreProofMode::Pending {
-        commit_binding_pqc(
-            binding,
-            binding_path,
-            local.iroh_id(),
-            &local.pqc_digest(),
-            &keys.pairing,
-        )?;
+        record.commit(binding, local.iroh_id(), &local.pqc_digest(), &keys.pairing)?;
     }
     assert_eq!(binding.state, HostBindingState::Paired);
     tokio::time::timeout(HANDSHAKE_WINDOW, ch.send(&CoreFrame::Paired))
@@ -896,6 +910,7 @@ pub fn pqc_public_digest(pqc_pub: &[u8]) -> Blake3Digest {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::records::TrustRecords;
     use crate::transport::{bind_endpoint, dial_alpn};
     use async_trait::async_trait;
     use kleya_core::{AlpnName, PluginName};
@@ -962,6 +977,7 @@ mod tests {
     #[tokio::test]
     async fn secret_enrollment_and_paired_rekey_roundtrip() -> Result<()> {
         let tmp = tempfile::tempdir()?;
+        let records = TrustRecords::default();
         let ctrl_id = HostIdentity::generate_ephemeral()?;
         let node_id = HostIdentity::generate_ephemeral()?;
         let nonce = Blake3Digest::from_bytes(&random_32()?);
@@ -979,6 +995,7 @@ mod tests {
             pairing_key: None,
             enrollment: Enrollment::Secret,
             state: HostBindingState::Pending,
+            revoke_acknowledged: false,
         };
         let mut node_binding = ctrl_binding.clone();
         let ctrl_path = tmp.path().join("ctrl-binding.json");
@@ -989,7 +1006,8 @@ mod tests {
         let (_s1, _c1, ctrl_conn, node_conn) = loopback_pair(&ctrl_id, &node_id).await?;
         let mut admission = ControllerAdmission {
             binding: &mut ctrl_binding,
-            binding_path: &ctrl_path,
+            record: records.at(&ctrl_path),
+            purpose: AdmissionPurpose::Session,
             fingerprint: None,
             sealer: Some(&mock),
             local_revision: "rev123456789",
@@ -1001,7 +1019,7 @@ mod tests {
                 &node_conn,
                 &node_id,
                 &mut node_binding,
-                &node_path,
+                records.at(&node_path),
                 "boot-1",
                 "rev123456789",
                 Some(&mock),
@@ -1017,7 +1035,8 @@ mod tests {
         let (_s2, _c2, ctrl_conn2, node_conn2) = loopback_pair(&ctrl_id, &node_id).await?;
         let mut admission2 = ControllerAdmission {
             binding: &mut ctrl_binding,
-            binding_path: &ctrl_path,
+            record: records.at(&ctrl_path),
+            purpose: AdmissionPurpose::Session,
             fingerprint: None,
             sealer: None,
             local_revision: "rev123456789",
@@ -1029,7 +1048,7 @@ mod tests {
                 &node_conn2,
                 &node_id,
                 &mut node_binding,
-                &node_path,
+                records.at(&node_path),
                 "boot-2",
                 "rev123456789",
                 None,
@@ -1043,6 +1062,7 @@ mod tests {
     async fn fingerprint_enrollment_rejects_wrong_fingerprint_and_accepts_right_one() -> Result<()>
     {
         let tmp = tempfile::tempdir()?;
+        let records = TrustRecords::default();
         let ctrl_id = HostIdentity::generate_ephemeral()?;
         let node_id = HostIdentity::generate_ephemeral()?;
         let nonce = Blake3Digest::from_bytes(&random_32()?);
@@ -1060,6 +1080,7 @@ mod tests {
             pairing_key: None,
             enrollment: Enrollment::Fingerprint,
             state: HostBindingState::Pending,
+            revoke_acknowledged: false,
         };
 
         // Wrong fingerprint rejected
@@ -1071,7 +1092,8 @@ mod tests {
         let bad_n_path = tmp.path().join("bad-n.json");
         let mut bad_adm = ControllerAdmission {
             binding: &mut cb,
-            binding_path: &bad_c_path,
+            record: records.at(&bad_c_path),
+            purpose: AdmissionPurpose::Session,
             fingerprint: Some(&wrong_fp),
             sealer: None,
             local_revision: "rev1",
@@ -1083,7 +1105,7 @@ mod tests {
                 &node_conn,
                 &node_id,
                 &mut nb,
-                &bad_n_path,
+                records.at(&bad_n_path),
                 "boot-1",
                 "rev1",
                 None,
@@ -1100,7 +1122,8 @@ mod tests {
         let good_n_path = tmp.path().join("good-n.json");
         let mut good_adm = ControllerAdmission {
             binding: &mut cb2,
-            binding_path: &good_c_path,
+            record: records.at(&good_c_path),
+            purpose: AdmissionPurpose::Session,
             fingerprint: Some(right_fp.as_str()),
             sealer: None,
             local_revision: "rev1",
@@ -1112,7 +1135,7 @@ mod tests {
                 &node_conn2,
                 &node_id,
                 &mut nb2,
-                &good_n_path,
+                records.at(&good_n_path),
                 "boot-1",
                 "rev1",
                 None,
@@ -1126,6 +1149,7 @@ mod tests {
     #[tokio::test]
     async fn lost_commit_recovery_rotates_pairing_key_only_for_matching_pqc_pin() -> Result<()> {
         let tmp = tempfile::tempdir()?;
+        let records = TrustRecords::default();
         let ctrl_id = HostIdentity::generate_ephemeral()?;
         let node_id = HostIdentity::generate_ephemeral()?;
         let nonce = Blake3Digest::from_bytes(&random_32()?);
@@ -1145,6 +1169,7 @@ mod tests {
             pairing_key: Some(old_pk.clone()),
             enrollment: Enrollment::Fingerprint,
             state: HostBindingState::Paired,
+            revoke_acknowledged: false,
         };
         let mut node_binding = HostBinding {
             node_kind: NodeKind::BareMetal,
@@ -1159,6 +1184,7 @@ mod tests {
             pairing_key: None,
             enrollment: Enrollment::Fingerprint,
             state: HostBindingState::Pending,
+            revoke_acknowledged: false,
         };
 
         let (_s, _c, ctrl_conn, node_conn) = loopback_pair(&ctrl_id, &node_id).await?;
@@ -1166,7 +1192,8 @@ mod tests {
         let node_rec_path = tmp.path().join("node-recover.json");
         let mut admission = ControllerAdmission {
             binding: &mut ctrl_binding,
-            binding_path: &ctrl_rec_path,
+            record: records.at(&ctrl_rec_path),
+            purpose: AdmissionPurpose::Session,
             fingerprint: None,
             sealer: None,
             local_revision: "rev1",
@@ -1178,7 +1205,7 @@ mod tests {
                 &node_conn,
                 &node_id,
                 &mut node_binding,
-                &node_rec_path,
+                records.at(&node_rec_path),
                 "boot-rec",
                 "rev1",
                 None,
@@ -1208,6 +1235,7 @@ mod tests {
             pairing_key: Some(Blake3Digest::from_bytes(&random_32()?)),
             enrollment: Enrollment::Fingerprint,
             state: HostBindingState::Paired,
+            revoke_acknowledged: false,
         })
     }
 
@@ -1223,12 +1251,13 @@ mod tests {
 
     fn admission<'a>(
         binding: &'a mut HostBinding,
-        binding_path: &'a Path,
+        record: TrustRecord<'a>,
         fingerprint: Option<&'a str>,
     ) -> ControllerAdmission<'a> {
         ControllerAdmission {
             binding,
-            binding_path,
+            record,
+            purpose: AdmissionPurpose::Session,
             fingerprint,
             sealer: None,
             local_revision: REV,
@@ -1263,6 +1292,7 @@ mod tests {
     #[tokio::test]
     async fn node_refuses_every_opening_but_a_challenge() -> Result<()> {
         let tmp = tempfile::tempdir()?;
+        let records = TrustRecords::default();
         let ctrl_id = HostIdentity::generate_ephemeral()?;
         let node_id = HostIdentity::generate_ephemeral()?;
         let path = tmp.path().join("binding.json");
@@ -1287,7 +1317,7 @@ mod tests {
                 &node_conn,
                 &node_id,
                 &mut binding,
-                &path,
+                records.at(&path),
                 "boot-1",
                 REV,
                 None,
@@ -1320,6 +1350,7 @@ mod tests {
     #[tokio::test]
     async fn handshake_passed_between_two_connections_fails_on_both_ends() -> Result<()> {
         let tmp = tempfile::tempdir()?;
+        let records = TrustRecords::default();
         let ctrl_id = HostIdentity::generate_ephemeral()?;
         let node_id = HostIdentity::generate_ephemeral()?;
         let paired = paired_bindings(&ctrl_id, &node_id)?;
@@ -1334,13 +1365,21 @@ mod tests {
             let (_s1, _c1, middle_node, node_conn) = loopback_pair(&ctrl_id, &node_id).await?;
             let (_s2, _c2, ctrl_conn, middle_ctrl) = loopback_pair(&ctrl_id, &node_id).await?;
             let middle = tokio::spawn(pass_between(middle_node, middle_ctrl));
-            let mut adm = admission(&mut cb, &ctrl_path, Some(&fingerprint));
+            let mut adm = admission(&mut cb, records.at(&ctrl_path), Some(&fingerprint));
             let controller = async {
                 let result = controller_handshake(&ctrl_conn, &mut adm).await;
                 ctrl_conn.close(0u32.into(), b"over");
                 result
             };
-            let node = node_handshake(&node_conn, &node_id, &mut nb, &node_path, "b", REV, None);
+            let node = node_handshake(
+                &node_conn,
+                &node_id,
+                &mut nb,
+                records.at(&node_path),
+                "b",
+                REV,
+                None,
+            );
             let (c_res, n_res) = tokio::join!(controller, node);
             assert!(matches!(c_res, Err(HandshakeFailure::Refused(_))), "{name}");
             assert!(n_res.is_err(), "{name}");
@@ -1350,10 +1389,18 @@ mod tests {
 
             // The same records complete the handshake on one connection.
             let (_s, _c, ctrl_conn, node_conn) = loopback_pair(&ctrl_id, &node_id).await?;
-            let mut adm = admission(&mut cb, &ctrl_path, Some(&fingerprint));
+            let mut adm = admission(&mut cb, records.at(&ctrl_path), Some(&fingerprint));
             let (c_ok, _) = tokio::try_join!(
                 admit(&ctrl_conn, &mut adm),
-                node_handshake(&node_conn, &node_id, &mut nb, &node_path, "b", REV, None),
+                node_handshake(
+                    &node_conn,
+                    &node_id,
+                    &mut nb,
+                    records.at(&node_path),
+                    "b",
+                    REV,
+                    None
+                ),
             )?;
             assert_eq!(c_ok.map(|s| s.node_revision).as_deref(), Some(REV));
             assert_eq!(cb.pairing_key, nb.pairing_key);
@@ -1364,6 +1411,7 @@ mod tests {
     #[tokio::test]
     async fn another_revision_is_refused_by_name_and_admitted_on_request() -> Result<()> {
         let tmp = tempfile::tempdir()?;
+        let records = TrustRecords::default();
         let ctrl_id = HostIdentity::generate_ephemeral()?;
         let node_id = HostIdentity::generate_ephemeral()?;
         let path = tmp.path().join("binding.json");
@@ -1371,11 +1419,19 @@ mod tests {
             let mut cb = paired_bindings(&ctrl_id, &node_id)?;
             let mut nb = cb.clone();
             let (_s, _c, ctrl_conn, node_conn) = loopback_pair(&ctrl_id, &node_id).await?;
-            let mut adm = admission(&mut cb, &path, None);
+            let mut adm = admission(&mut cb, records.at(&path), None);
             adm.allow_revision_mismatch = allow;
             let (c_res, n_res) = tokio::join!(
                 controller_handshake(&ctrl_conn, &mut adm),
-                node_handshake(&node_conn, &node_id, &mut nb, &path, "b", "rev0", None),
+                node_handshake(
+                    &node_conn,
+                    &node_id,
+                    &mut nb,
+                    records.at(&path),
+                    "b",
+                    "rev0",
+                    None
+                ),
             );
             assert_eq!(n_res.is_ok(), allow);
             match c_res {
@@ -1394,6 +1450,7 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn silence_is_a_lost_connection_and_a_wrong_proof_is_refused() -> Result<()> {
         let tmp = tempfile::tempdir()?;
+        let records = TrustRecords::default();
         let ctrl_id = HostIdentity::generate_ephemeral()?;
         let node_id = HostIdentity::generate_ephemeral()?;
         let path = tmp.path().join("binding.json");
@@ -1425,7 +1482,7 @@ mod tests {
                 }
                 Ok::<_, Error>(peer)
             };
-            let mut adm = admission(&mut binding, &path, None);
+            let mut adm = admission(&mut binding, records.at(&path), None);
             let controller =
                 controller_verify_channel(node_id.iroh_id(), &[5; 32], &mut ch, &mut adm);
             let (result, _peer) = tokio::join!(controller, node);
@@ -1443,6 +1500,7 @@ mod tests {
     #[tokio::test]
     async fn closed_stream_after_the_challenge_is_a_lost_connection() -> Result<()> {
         let tmp = tempfile::tempdir()?;
+        let records = TrustRecords::default();
         let ctrl_id = HostIdentity::generate_ephemeral()?;
         let node_id = HostIdentity::generate_ephemeral()?;
         let path = tmp.path().join("binding.json");
@@ -1462,7 +1520,7 @@ mod tests {
             node_conn.close(0u32.into(), b"cut");
             Ok::<_, Error>(())
         };
-        let mut adm = admission(&mut binding, &path, None);
+        let mut adm = admission(&mut binding, records.at(&path), None);
         let (result, sent) = tokio::join!(controller_handshake(&ctrl_conn, &mut adm), node);
         sent?;
         assert!(matches!(result, Err(HandshakeFailure::Lost(_))));
@@ -1482,6 +1540,7 @@ mod tests {
     async fn refused_enrollment_secret_reaches_the_controller_as_a_refusal() -> Result<()> {
         const RUNS: usize = 20;
         let tmp = tempfile::tempdir()?;
+        let records = TrustRecords::default();
         let ctrl_id = HostIdentity::generate_ephemeral()?;
         let node_id = HostIdentity::generate_ephemeral()?;
         let path = tmp.path().join("binding.json");
@@ -1492,7 +1551,7 @@ mod tests {
             let (mut cb, mut nb) = (binding.clone(), binding.clone());
             let (_s, _c, ctrl_conn, node_conn) = loopback_pair(&ctrl_id, &node_id).await?;
             let sealer = MockSealerOpener { xor_mask: 1 };
-            let mut adm = admission(&mut cb, &path, None);
+            let mut adm = admission(&mut cb, records.at(&path), None);
             adm.sealer = Some(&sealer);
             let controller = async {
                 let result = controller_handshake(&ctrl_conn, &mut adm).await;
@@ -1501,8 +1560,16 @@ mod tests {
             };
             let opener: Option<&dyn EnrollOpener> = Some(&FailingOpener);
             let node = async {
-                let result =
-                    node_handshake(&node_conn, &node_id, &mut nb, &path, "b", REV, opener).await;
+                let result = node_handshake(
+                    &node_conn,
+                    &node_id,
+                    &mut nb,
+                    records.at(&path),
+                    "b",
+                    REV,
+                    opener,
+                )
+                .await;
                 node_conn.close(0u32.into(), b"rejected");
                 result
             };
@@ -1510,6 +1577,86 @@ mod tests {
             assert!(matches!(c_res, Err(HandshakeFailure::Refused(_))));
             assert!(n_res.is_err());
         }
+        Ok(())
+    }
+
+    /// Greet a Node that holds `node` with the controller's record `ctrl` for a notice, and
+    /// return whether the Node was admitted, with the state of the record afterwards.
+    async fn give_notice(
+        ctrl: &HostBinding,
+        node: &HostBinding,
+        node_revision: &str,
+        ids: (&HostIdentity, &HostIdentity),
+    ) -> Result<(bool, HostBindingState)> {
+        let tmp = tempfile::tempdir()?;
+        let records = TrustRecords::default();
+        let (ctrl_path, node_path) = (tmp.path().join("ctrl"), tmp.path().join("node"));
+        let (mut ctrl, mut node) = (ctrl.clone(), node.clone());
+        let fingerprint = ids.1.fingerprint();
+        let (_s, _c, ctrl_conn, node_conn) = loopback_pair(ids.0, ids.1).await?;
+        let mut admission = admission(
+            &mut ctrl,
+            records.at(&ctrl_path),
+            Some(fingerprint.as_str()),
+        );
+        admission.purpose = AdmissionPurpose::RevocationNotice;
+        let record = records.at(&node_path);
+        let greeting = async {
+            let greeted = admit(&ctrl_conn, &mut admission).await;
+            if !matches!(greeted, Ok(Some(_))) {
+                ctrl_conn.close(1u32.into(), b"rejected");
+            }
+            greeted
+        };
+        let proof = node_handshake(
+            &node_conn,
+            ids.1,
+            &mut node,
+            record,
+            "b",
+            node_revision,
+            None,
+        );
+        let (greeted, _) = tokio::join!(greeting, proof);
+        assert!(!ctrl_path.exists(), "a notice must not write the record");
+        Ok((matches!(greeted, Ok(Some(_))), ctrl.state))
+    }
+
+    #[tokio::test]
+    async fn notice_needs_a_revoked_record_and_the_pairing_that_was_revoked() -> Result<()> {
+        let ctrl_id = HostIdentity::generate_ephemeral()?;
+        let node_id = HostIdentity::generate_ephemeral()?;
+        let ids = (&ctrl_id, &node_id);
+        let paired = paired_bindings(&ctrl_id, &node_id)?;
+        let mut revoked = paired.clone();
+        revoked.state = HostBindingState::Revoked;
+        let mut other_key = paired.clone();
+        other_key.pairing_key = Some(Blake3Digest::from_bytes(&[9; 32]));
+
+        for (ctrl, node, revision, admitted) in [
+            (&revoked, &paired, REV, true),
+            // A revoked Node cannot be updated, so its revision does not matter.
+            (&revoked, &paired, "rev-other", true),
+            (&revoked, &pending(&paired), REV, false),
+            (&revoked, &other_key, REV, false),
+            (&paired, &paired, REV, false),
+        ] {
+            let outcome = give_notice(ctrl, node, revision, ids).await?;
+            assert_eq!(
+                outcome,
+                (admitted, ctrl.state),
+                "{:?} {revision}",
+                node.state
+            );
+        }
+
+        // A session is never opened with a revoked record, whatever the Node proves.
+        let tmp = tempfile::tempdir()?;
+        let records = TrustRecords::default();
+        let path = tmp.path().join("ctrl");
+        let (_s, _c, ctrl_conn, _node_conn) = loopback_pair(&ctrl_id, &node_id).await?;
+        let mut session = admission(&mut revoked, records.at(&path), None);
+        assert!(admit(&ctrl_conn, &mut session).await.is_err());
         Ok(())
     }
 }

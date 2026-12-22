@@ -196,6 +196,9 @@ pub struct HostBinding {
     pub enrollment: Enrollment,
     /// Current binding lifecycle state.
     pub state: HostBindingState,
+    /// Controller record only: the Node answered `CoreFrame::Revoke` with `Ok`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub revoke_acknowledged: bool,
 }
 
 impl HostBinding {
@@ -215,6 +218,11 @@ impl HostBinding {
         if self.node_pqc.is_some() != self.pairing_key.is_some() {
             return Err(invalid(
                 "host binding node_pqc and pairing_key must appear together",
+            ));
+        }
+        if self.revoke_acknowledged && self.state != HostBindingState::Revoked {
+            return Err(invalid(
+                "only a revoked host binding can be marked as acknowledged",
             ));
         }
         match self.state {
@@ -606,6 +614,11 @@ pub enum BusRequest {
         #[serde(default, skip_serializing_if = "RemoteCoreOptions::is_empty")]
         options: Box<RemoteCoreOptions>,
     },
+    /// Revoke a Node on this host and close every session with it, without contacting it.
+    RevokeHost {
+        /// Host binding identifying the Node.
+        binding: Box<HostBinding>,
+    },
 }
 
 /// Structured error code returned on the local capability bus.
@@ -656,7 +669,7 @@ pub enum BusResponse {
         peer: IrohEndpointId,
         /// 32-byte TLS 1.3 exporter value (`EXPORTER-kleya-cap-v1`).
         channel_binding: Blake3Digest,
-        /// Pinned peer ML-DSA-65 digest when authenticated via `kleya/core/1`.
+        /// Pinned `node_pqc` of a peer that is this host's Node, else null.
         #[serde(default)]
         verified_peer_pqc: Option<Blake3Digest>,
     },
@@ -683,6 +696,13 @@ pub enum BusResponse {
         /// Updated `HostBinding` after enrollment, rekey, or revocation.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         binding: Option<Box<HostBinding>>,
+    },
+    /// The Node of a [`BusRequest::RevokeHost`] is revoked on this host.
+    HostRevoked {
+        /// The binding as stored, in the state `revoked`.
+        binding: Box<HostBinding>,
+        /// Connections to the Node that the request closed.
+        closed_sessions: u64,
     },
     /// Error response on the bus.
     Error {
@@ -853,6 +873,7 @@ impl BusRequest {
             Self::RegisterCapability { descriptor } => descriptor.validate(),
             Self::UnregisterCapability { instance, .. } => validate_instance_id(instance),
             Self::ListCapabilities | Self::HostInfo => Ok(()),
+            Self::RevokeHost { binding } => binding.validate(),
             Self::DialPeer {
                 relay_url,
                 direct_addrs,
@@ -1016,6 +1037,7 @@ mod tests {
             pairing_key: None,
             enrollment: Enrollment::Fingerprint,
             state: HostBindingState::Pending,
+            revoke_acknowledged: false,
         };
         assert!(pending_fp.validate().is_ok());
         let json = serde_json::to_string(&pending_fp).unwrap();
@@ -1053,6 +1075,63 @@ mod tests {
             "state": "pending"
         });
         assert!(serde_json::from_value::<HostBinding>(explicit_null).is_err());
+    }
+
+    /// Only a revoked record can be acknowledged, and the flag is written only when set.
+    #[test]
+    fn revocation_messages_and_the_acknowledged_flag() {
+        let paired = HostBinding {
+            node_kind: NodeKind::BareMetal,
+            provider: PluginName::new("manual").unwrap(),
+            scope: "lab".into(),
+            host_id: "box-1".into(),
+            nonce: Blake3Digest::new(hex64('a')).unwrap(),
+            delivery_key: None,
+            controller: IrohEndpointId::new(hex64('1')).unwrap(),
+            node_endpoint: Some(IrohEndpointId::new(hex64('2')).unwrap()),
+            node_pqc: Some(Blake3Digest::new(hex64('b')).unwrap()),
+            pairing_key: Some(Blake3Digest::new(hex64('c')).unwrap()),
+            enrollment: Enrollment::Fingerprint,
+            state: HostBindingState::Paired,
+            revoke_acknowledged: false,
+        };
+        let pending = HostBinding {
+            node_endpoint: None,
+            node_pqc: None,
+            pairing_key: None,
+            state: HostBindingState::Pending,
+            ..paired.clone()
+        };
+        let mut revoked = paired.clone();
+        revoked.state = HostBindingState::Revoked;
+        for (record, valid) in [(&pending, false), (&paired, false), (&revoked, true)] {
+            let mut acknowledged = record.clone();
+            acknowledged.revoke_acknowledged = true;
+            assert_eq!(acknowledged.validate().is_ok(), valid, "{:?}", record.state);
+            let wire = serde_json::to_value(&acknowledged).unwrap();
+            assert_eq!(wire["revoke_acknowledged"], true);
+            let wire = serde_json::to_value(record).unwrap();
+            assert!(wire.get("revoke_acknowledged").is_none());
+            assert_eq!(
+                &serde_json::from_value::<HostBinding>(wire).unwrap(),
+                record
+            );
+        }
+        let request = BusRequest::RevokeHost {
+            binding: Box::new(paired.clone()),
+        };
+        assert!(request.validate().is_ok());
+        let wire = serde_json::to_value(&request).unwrap();
+        assert_eq!(wire["kind"], "revoke-host");
+        assert_eq!(serde_json::from_value::<BusRequest>(wire).unwrap(), request);
+        let done = BusResponse::HostRevoked {
+            binding: Box::new(revoked),
+            closed_sessions: 2,
+        };
+        let wire = serde_json::to_value(&done).unwrap();
+        assert_eq!(wire["kind"], "host-revoked");
+        assert_eq!(wire["closed_sessions"], 2);
+        assert_eq!(serde_json::from_value::<BusResponse>(wire).unwrap(), done);
     }
 
     #[test]
@@ -1198,6 +1277,7 @@ mod tests {
             pairing_key: None,
             enrollment: Enrollment::Fingerprint,
             state: HostBindingState::Pending,
+            revoke_acknowledged: false,
         };
         let request = |frame, allow_revision_mismatch| BusRequest::RemoteCoreRequest {
             binding: Box::new(binding.clone()),

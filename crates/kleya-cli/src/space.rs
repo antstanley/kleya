@@ -254,13 +254,7 @@ pub async fn run_space(
             lease_mode,
             grant_ttl_hours,
         } => {
-            let store = BindingStore::open_default()?;
-            let binding = store
-                .resolve(&node)?
-                .ok_or_else(|| Error::InstanceNotFound {
-                    name: node.clone(),
-                    region: "local-bindings".into(),
-                })?;
+            let binding = BindingStore::open_default()?.resolve_trusted(&node)?;
             attach_remote_space(
                 cfg,
                 &name,
@@ -1110,13 +1104,7 @@ async fn dispatch_space_request(
     cancel: &CancellationToken,
 ) -> Result<SpaceIpcResponse> {
     if let Some(handle) = node {
-        let store = BindingStore::open_default()?;
-        let binding = store
-            .resolve(handle)?
-            .ok_or_else(|| Error::InstanceNotFound {
-                name: handle.to_owned(),
-                region: "local-bindings".into(),
-            })?;
+        let binding = BindingStore::open_default()?.resolve_trusted(handle)?;
         send_remote_space_ipc(cfg, &binding, space_name, req, cancel).await
     } else {
         send_local_space_ipc(space_name, req).await
@@ -1230,6 +1218,16 @@ fn spaces_config_dir() -> Result<PathBuf> {
     };
     ensure_private_dir(&dir)?;
     Ok(dir)
+}
+
+/// Whether this user has configured a Space, as far as the directory can be read.
+pub(crate) fn any_space_configured() -> bool {
+    let entries = spaces_config_dir().and_then(|dir| Ok(fs::read_dir(dir)?));
+    entries.is_ok_and(|mut entries| {
+        entries.any(|entry| {
+            entry.is_ok_and(|e| e.path().extension().is_some_and(|kind| kind == "json"))
+        })
+    })
 }
 
 fn default_mountpoint(name: &SpaceName) -> Result<PathBuf> {

@@ -13,6 +13,7 @@
 
 pub mod core_session;
 pub mod push;
+pub mod revocation;
 pub mod serve;
 pub mod supervision;
 pub mod update;

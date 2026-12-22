@@ -694,6 +694,7 @@ async fn full_cli_to_kleyad_to_noded_loopback_e2e() {
         pairing_key: None,
         enrollment: Enrollment::Fingerprint,
         state: HostBindingState::Pending,
+        revoke_acknowledged: false,
     };
     save_host_binding(&pending_node_binding, &node_state.join("binding.json")).unwrap();
 
@@ -975,19 +976,28 @@ async fn full_cli_to_kleyad_to_noded_loopback_e2e() {
         assert_eq!(fs::read(&dst_file).unwrap(), payload);
         assert!(!part_file.exists());
 
-        // 10. `kleya node revoke` permanently revokes the binding on both sides.
-        let rev = run_cli(&[], &["node", "revoke", "studio"], None);
-        assert!(
-            rev.status.success(),
-            "revoke stderr={}",
-            String::from_utf8_lossy(&rev.stderr)
-        );
-        let after_rev = run_cli(
-            &[],
+        // 10. `kleya node revoke` revokes the binding here and then on the Node. Once the Node
+        // has acknowledged, repeating the command tells it nothing.
+        let mut lines = String::from("revoked node 'studio' (closed 1 sessions)\n");
+        for _ in 0..2 {
+            let rev = run_cli(&[], &["node", "revoke", "studio"], None);
+            let said = String::from_utf8_lossy(&rev.stderr);
+            assert_eq!(rev.status.code(), Some(0), "revoke stderr={said}");
+            assert!(!said.contains("Space grants"), "{said}");
+            lines.push_str("node acknowledged the revocation\n");
+            assert_eq!(String::from_utf8_lossy(&rev.stdout), lines);
+            lines = "revoked node 'studio' (closed 0 sessions)\n".into();
+        }
+        let blocked: [&[&str]; 2] = [
             &["node", "exec", "studio", "--", "/bin/echo", "blocked"],
-            None,
-        );
-        assert!(!after_rev.status.success());
+            &["space", "attach", "demo", "--node", "studio"],
+        ];
+        for args in blocked {
+            let after_rev = run_cli(&[], args, None);
+            let said = String::from_utf8_lossy(&after_rev.stderr);
+            assert_eq!(after_rev.status.code(), Some(2), "{said}");
+            assert!(said.contains("revoked on this host"), "{said}");
+        }
     })
     .await
     .unwrap();
@@ -1321,6 +1331,7 @@ fn save_paired_binding(dir: &Path) {
         pairing_key: Some(digest("3")),
         enrollment: kleya_core::remote::Enrollment::Fingerprint,
         state: HostBindingState::Paired,
+        revoke_acknowledged: false,
     };
     kleya_cli::bindings::BindingStore::open_at(dir.to_path_buf())
         .unwrap()
