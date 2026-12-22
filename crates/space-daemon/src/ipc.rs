@@ -168,20 +168,26 @@ async fn serve_connection(
                 false,
             ),
         };
-        let encoded = encode_response(&resp)?;
-        tokio::time::timeout(IPC_TIMEOUT, write_raw_frame(&mut stream, &encoded))
-            .await
-            .map_err(|_| {
-                SpaceError::Io(std::io::Error::new(
-                    std::io::ErrorKind::TimedOut,
-                    "IPC write timed out",
-                ))
-            })??;
+        let written = write_response(&mut stream, &resp).await;
         if should_exit {
+            // The Space is gone, whether or not the client waited for the answer.
             shutdown.cancel();
-            return Ok(());
+            return written;
         }
+        written?;
     }
+}
+
+async fn write_response(stream: &mut UnixStream, resp: &SpaceIpcResponse) -> Result<()> {
+    let encoded = encode_response(resp)?;
+    tokio::time::timeout(IPC_TIMEOUT, write_raw_frame(stream, &encoded))
+        .await
+        .map_err(|_| {
+            SpaceError::Io(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                "IPC write timed out",
+            ))
+        })?
 }
 
 /// Send one [`SpaceIpcRequest`] to a local `kleya-spaced` control socket and read its reply.

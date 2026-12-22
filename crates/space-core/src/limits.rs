@@ -70,6 +70,12 @@ pub const CHUNK_AVG_BYTES: usize = 65_536;
 pub const CHUNK_MAX_BYTES: usize = 262_144;
 /// Fixed plaintext slice size per AEAD-sealed extent block in the local upper store (64 KiB).
 pub const LOCAL_EXTENT_BYTES: usize = 65_536;
+/// Largest file in a Space in bytes (16 GiB).
+///
+/// At the average chunk size its manifest has 262,144 entries, which fit into one snapshot.
+pub const FILE_BYTES_MAX: u64 = 17_179_869_184;
+/// Mode bits a file or directory in a Space can have. Setuid and setgid are not among them.
+pub const MODE_MASK: u32 = 0o1777;
 /// Bundled `.spack` size threshold in bytes (8 MiB).
 pub const PACKLET_TARGET_BYTES: usize = 8_388_608;
 /// Bundled `.spack` hard size ceiling in bytes (16 MiB).
@@ -173,6 +179,8 @@ const _: () = assert!(3 * GIT_LOCK_RENEW_SECONDS <= GIT_LOCK_TTL_SECONDS);
 const _: () = assert!(4 * FLUSH_COMMIT_SECONDS_MAX <= GC_RETENTION_SECONDS);
 const _: () = assert!(LEASE_MARKS_MAX * LEASE_MARK_ENTRY_BYTES_MAX <= LEASE_MARKS_BYTES_MAX);
 const _: () = assert!(LOCAL_EXTENT_BYTES == SINGLE_CHUNK_BYTES_MAX);
+const _: () = assert!(FILE_BYTES_MAX.is_multiple_of(LOCAL_EXTENT_BYTES as u64));
+const _: () = assert!(MODE_MASK & 0o6000 == 0);
 const _: () = assert!(PACKLET_PREFIX_BYTES == 4 + 4 + AEAD_SALT_BYTES);
 const _: () = assert!(ML_DSA_65_PUB_BYTES == 1_952 && ML_DSA_65_SIG_BYTES == 3_309);
 const _: () = assert!(ED25519_PUB_BYTES == 32 && ED25519_SIG_BYTES == 64);

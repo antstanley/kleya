@@ -1,0 +1,561 @@
+//! Attaching a Space: for the first time, with a renewed grant, or after it was unmounted or
+//! suspended.
+
+use super::state::{AttachedSpace, DaemonState, LocalState, SpaceState, SuspendedSpace};
+use super::teardown::remove_local_data;
+use super::{build_object_store, hex_bytes, ActiveLease, SpaceDaemon};
+use crate::{
+    hydrate::S3Fallback,
+    lease_marks::LeaseMarksFile,
+    limits::BYTES_PER_GIB,
+    records::read_manifest,
+    snapshot_sync::{empty_workspace_digest, hydrate_snapshot_into_vfs},
+    store_time::SampledStore,
+    wire::PeerAuth,
+};
+use space_core::{
+    crypto::{open_attach_subkeys, random_bytes, verify_space_grant, AttachSubkeys},
+    model::{
+        IrohEndpointId, LeaseMode, SpaceConfig, SpaceGrant, SpaceIpcResponse, SpaceName,
+        StoreCopyWindow, VcsMode, WorkspaceName,
+    },
+    ports::ObjectStore,
+    slices::SpaceIgnore,
+    Result, SpaceError,
+};
+use space_nfs::{
+    limits::OS_UNMOUNT_TIMEOUT_SECONDS, ChunkHydrator, ColdReadPolicy, EncryptedLocalStore,
+    MountRequest, NfsServer, SpaceVfs,
+};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    io,
+    path::{Path, PathBuf},
+    sync::Arc,
+    time::Duration,
+};
+use tracing::{info, warn};
+
+/// Content of an `AttachGrant` request.
+pub(super) struct AttachRequest {
+    pub(super) config: SpaceConfig,
+    pub(super) grant: SpaceGrant,
+    pub(super) mlkem768_ciphertext_b64: String,
+    pub(super) sealed_subkeys_b64: String,
+    pub(super) mountpoint: Option<PathBuf>,
+    pub(super) workspace: Option<WorkspaceName>,
+    pub(super) lease_mode: Option<LeaseMode>,
+}
+
+/// What a verified grant gives access to.
+struct Access {
+    config: SpaceConfig,
+    grant: SpaceGrant,
+    subkeys: AttachSubkeys,
+    settings: SpaceSettings,
+    store: Arc<dyn ObjectStore>,
+    host_endpoint: IrohEndpointId,
+}
+
+/// What `manifest.sealed` and this host's marks contribute to an attach.
+struct SpaceSettings {
+    default_vcs: VcsMode,
+    ignore: SpaceIgnore,
+    store_copies: Vec<StoreCopyWindow>,
+    marks: LeaseMarksFile,
+}
+
+/// The mount belongs to whoever owns the local files, which has to be the user of this daemon.
+/// Some network and mapped file systems give new files to another user.
+fn check_owner(owner_uid: u32, daemon_uid: u32) -> Result<()> {
+    if owner_uid == daemon_uid {
+        return Ok(());
+    }
+    Err(SpaceError::Validation {
+        reason: format!(
+            "files in the state directory belong to uid {owner_uid} and not to uid {daemon_uid}, \
+             which runs kleya-spaced; move the directory to another file system"
+        ),
+    })
+}
+
+impl SpaceDaemon {
+    pub(super) async fn handle_attach_grant(
+        &self,
+        request: AttachRequest,
+    ) -> Result<SpaceIpcResponse> {
+        let (mountpoint, workspace) = (request.mountpoint.clone(), request.workspace.clone());
+        let lease_mode = request.lease_mode;
+        let access = self.open_access(request).await?;
+        let now = self.options.clock.now_unix();
+        let mut guard = self.state.lock().await;
+        let state = &mut *guard;
+        self.enter(state, access, mountpoint.as_deref()).await?;
+        let attached = state.attached_mut(&self.options.space, now)?;
+        self.join_mesh(attached).await?;
+        apply_grant_to_leases(attached)?;
+        // Commits signed before the previous grant expired may still be in time.
+        if let Err(err) = self.upload_attestations(attached).await {
+            warn!(error = %err, "journaled commit attestations not stored yet");
+        }
+        let target = mountpoint.or_else(|| attached.mountpoint.clone());
+        if let Some(target) = target.filter(|_| attached.nfs.is_none()) {
+            self.mount_attached(attached, &target).await?;
+        }
+        if let Some(workspace) = workspace {
+            self.attach_workspace_locked(attached, workspace, lease_mode, false)
+                .await?;
+        }
+        self.publish_peer_presence(attached).await;
+        Ok(SpaceIpcResponse::Ok)
+    }
+
+    /// Check a request and open what it is sealed around. This changes nothing.
+    async fn open_access(&self, request: AttachRequest) -> Result<Access> {
+        let AttachRequest { config, grant, .. } = request;
+        let host_endpoint = self.resolve_host_endpoint().await?;
+        self.check_addressee(&config, &grant, &host_endpoint)?;
+        let subkeys = self
+            .with_encapsulation_key(|kem| {
+                let ciphertext = &request.mlkem768_ciphertext_b64;
+                open_attach_subkeys(kem, &grant, ciphertext, &request.sealed_subkeys_b64)
+            })?
+            .map_err(|err| match err {
+                SpaceError::Crypto { .. } => SpaceError::Unauthorized {
+                    reason: "the AttachGrant is not sealed for this daemon's current key; repeat \
+                             the command"
+                        .into(),
+                },
+                other => other,
+            })?;
+        if subkeys.root_public_key.space_id()? != config.space_id {
+            return Err(SpaceError::Unauthorized {
+                reason: "AttachSubkeys.root_public_key does not match SpaceId".into(),
+            });
+        }
+        let now = self.options.clock.now_unix();
+        verify_space_grant(&grant, &config.space_id, &subkeys.root_public_key, now)?;
+
+        let override_store = self.options.object_store_override.as_ref();
+        let store = build_object_store(&config, &subkeys, override_store).await?;
+        let store: Arc<dyn ObjectStore> =
+            Arc::new(SampledStore::new(store, Arc::clone(&self.store_clock)));
+        let settings = self
+            .load_settings(&config, &subkeys, store.as_ref())
+            .await?;
+        Ok(Access {
+            config,
+            grant,
+            subkeys,
+            settings,
+            store,
+            host_endpoint,
+        })
+    }
+
+    fn check_addressee(
+        &self,
+        config: &SpaceConfig,
+        grant: &SpaceGrant,
+        host_endpoint: &IrohEndpointId,
+    ) -> Result<()> {
+        if config.space_name != self.options.space {
+            return Err(SpaceError::Validation {
+                reason: format!(
+                    "config space '{}' does not match daemon space '{}'",
+                    config.space_name, self.options.space
+                ),
+            });
+        }
+        if config.space_id != grant.space_id {
+            return Err(SpaceError::Validation {
+                reason: "config.space_id does not match grant.space_id".into(),
+            });
+        }
+        if grant.member != *host_endpoint {
+            return Err(SpaceError::Unauthorized {
+                reason: "SpaceGrant.member does not match this host's endpoint_id".into(),
+            });
+        }
+        if grant.member_public_key != *self.member_signer.public_key() {
+            return Err(SpaceError::Unauthorized {
+                reason: "SpaceGrant.member_public_key does not match this daemon".into(),
+            });
+        }
+        Ok(())
+    }
+
+    /// Read what the bucket and this host say about the Space before anything else is read.
+    async fn load_settings(
+        &self,
+        config: &SpaceConfig,
+        subkeys: &AttachSubkeys,
+        store: &dyn ObjectStore,
+    ) -> Result<SpaceSettings> {
+        let keys = &subkeys.domain_keys;
+        let marks = LeaseMarksFile::open(
+            &self.options.state_dir,
+            &self.options.space,
+            config.space_id,
+            keys,
+        )?;
+        let mut settings = SpaceSettings {
+            default_vcs: VcsMode::Git,
+            ignore: SpaceIgnore::with_defaults(),
+            store_copies: Vec::new(),
+            marks,
+        };
+        if let Some(stored) = read_manifest(store, keys, &config.space_id).await? {
+            settings.default_vcs = stored.manifest.vcs;
+            settings.store_copies = stored.manifest.store_copies;
+            if !stored.manifest.default_ignore.is_empty() {
+                settings.ignore = SpaceIgnore::from_patterns(stored.manifest.default_ignore);
+            }
+        }
+        Ok(settings)
+    }
+
+    /// Make `access` the current one, whatever this daemon holds of the Space.
+    ///
+    /// A first attach is mounted here, because it leaves nothing behind if that fails.
+    async fn enter(
+        &self,
+        state: &mut DaemonState,
+        access: Access,
+        mountpoint: Option<&Path>,
+    ) -> Result<()> {
+        if state.ended {
+            return Err(SpaceError::Io(io::Error::other(
+                "kleya-spaced is stopping; repeat the command",
+            )));
+        }
+        let other_space = SpaceError::Validation {
+            reason: "cannot re-attach daemon to a different SpaceId".into(),
+        };
+        let attached = match &mut state.space {
+            SpaceState::Attached(existing) => {
+                if existing.config.space_id != access.config.space_id {
+                    return Err(other_space);
+                }
+                return renew(existing, access);
+            }
+            SpaceState::Suspended(suspended) => {
+                if suspended.config.space_id != access.config.space_id {
+                    return Err(other_space);
+                }
+                self.resume(suspended, access).await?
+            }
+            SpaceState::Detached => {
+                let mut attached = self.create_attached(access)?;
+                if let Some(mountpoint) = mountpoint {
+                    if let Err(err) = self.mount_attached(&mut attached, mountpoint).await {
+                        remove_local_data(&attached.local.dir);
+                        return Err(err);
+                    }
+                }
+                attached
+            }
+        };
+        state.space = SpaceState::Attached(Box::new(attached));
+        Ok(())
+    }
+
+    /// Attach for the first time, with an empty local store.
+    fn create_attached(&self, access: Access) -> Result<AttachedSpace> {
+        let salt: [u8; 32] = random_bytes()?;
+        let k_local = access.subkeys.domain_keys.derive_local_key(&salt);
+        let dir = self.new_run_dir(&access.config.space_name)?;
+        let cache_max_bytes = self.options.cache_max_bytes_override.unwrap_or_else(|| {
+            u64::from(access.config.cache_max_gib).saturating_mul(BYTES_PER_GIB)
+        });
+        let store = Arc::new(EncryptedLocalStore::open(&dir, *k_local, cache_max_bytes)?);
+        if let Err(err) = check_owner(store.owner_uid(), nix::unistd::geteuid().as_raw()) {
+            remove_local_data(&dir);
+            return Err(err);
+        }
+        let vfs = self.new_vfs(&access.config.space_name, &store)?;
+        let local = LocalState { dir, salt, store };
+        Ok(new_attached(access, vfs, local))
+    }
+
+    /// Continue a suspended Space with its local edits and leases.
+    ///
+    /// On failure it stays suspended, and its local store stays locked.
+    async fn resume(
+        &self,
+        suspended: &mut SuspendedSpace,
+        access: Access,
+    ) -> Result<AttachedSpace> {
+        let local = suspended.local.clone();
+        let k_local = access.subkeys.domain_keys.derive_local_key(&local.salt);
+        local.store.unlock(k_local)?;
+        let vfs = match self.reopen_local_data(suspended).await {
+            Ok(vfs) => vfs,
+            Err(err) => {
+                local.store.lock();
+                return Err(err);
+            }
+        };
+        let mut attached = new_attached(access, vfs, local);
+        attached.mountpoint = suspended.mountpoint.take();
+        attached.leases = std::mem::take(&mut suspended.leases);
+        info!(
+            space = %attached.config.space_name,
+            workspaces = attached.leases.len(),
+            "resumed the suspended Space"
+        );
+        Ok(attached)
+    }
+
+    /// Clear away what is left of the last mount, and read the unlocked local store.
+    async fn reopen_local_data(&self, suspended: &mut SuspendedSpace) -> Result<Arc<SpaceVfs>> {
+        if let Some(mountpoint) = suspended.mountpoint.as_ref() {
+            if suspended.still_mounted {
+                self.force_unmount(mountpoint).await?;
+                suspended.still_mounted = false;
+            }
+        }
+        let vfs = self.new_vfs(&suspended.config.space_name, &suspended.local.store)?;
+        if let Some(server) = suspended.nfs.take() {
+            server.shutdown().await;
+        }
+        assert!(suspended.nfs.is_none() && !suspended.still_mounted);
+        Ok(vfs)
+    }
+
+    fn new_vfs(
+        &self,
+        space: &SpaceName,
+        store: &Arc<EncryptedLocalStore>,
+    ) -> Result<Arc<SpaceVfs>> {
+        let hydrator: Arc<dyn ChunkHydrator> = Arc::clone(&self.hydrator) as Arc<dyn ChunkHydrator>;
+        let policy = ColdReadPolicy::default();
+        let vfs = SpaceVfs::new(space.clone(), Arc::clone(store), hydrator, policy)?;
+        Ok(Arc::new(vfs))
+    }
+
+    /// Path of a fresh `run-*` directory for one attachment.
+    fn new_run_dir(&self, space: &SpaceName) -> Result<PathBuf> {
+        let run_tag: [u8; 8] = random_bytes()?;
+        let space_dir = self.options.state_dir.join(space.as_str());
+        Ok(space_dir.join(format!("run-{}", hex_bytes(&run_tag))))
+    }
+
+    /// Serve the attached Space and mount it. On failure it stays unmounted.
+    async fn mount_attached(&self, attached: &mut AttachedSpace, mountpoint: &Path) -> Result<()> {
+        assert!(attached.nfs.is_none());
+        let os_mounts = &self.options.os_mounts;
+        let mountpoint = &os_mounts.prepare(&self.options.space, mountpoint).await?;
+        let endpoint = os_mounts.endpoint(&self.options.run_dir, &self.options.space)?;
+        let server = NfsServer::bind(endpoint, Arc::clone(&attached.vfs)).await?;
+        let path = mountpoint.display().to_string();
+        attached.vfs.set_mount_root(Some(path));
+        let request = MountRequest {
+            space: &attached.config.space_name,
+            token: server.export_token(),
+            mountpoint,
+        };
+        if let Err(err) = os_mounts.mount(server.address(), request).await {
+            server.shutdown().await;
+            return Err(err);
+        }
+        if let Err(err) = server.activate().await {
+            // The command reported success without mounting this server.
+            let limit = Duration::from_secs(OS_UNMOUNT_TIMEOUT_SECONDS);
+            let _ = os_mounts.unmount(mountpoint, true, limit).await;
+            server.shutdown().await;
+            return Err(err);
+        }
+        info!(
+            space = %attached.config.space_name,
+            mountpoint = %mountpoint.display(),
+            "mounted the Space for its owner"
+        );
+        attached.nfs = Some(server);
+        attached.mountpoint = Some(mountpoint.clone());
+        Ok(())
+    }
+
+    /// Give the mesh, the hydrator and the content store the keys and data of this attachment.
+    async fn join_mesh(&self, attached: &AttachedSpace) -> Result<()> {
+        let keys = Arc::new(attached.subkeys.domain_keys.clone());
+        let peer_auth = PeerAuth {
+            space_id: attached.config.space_id,
+            root_public_key: attached.subkeys.root_public_key.clone(),
+            grant: attached.grant.clone(),
+            signer: Arc::clone(&self.member_signer),
+            keys: Arc::clone(&keys),
+        };
+        self.content
+            .set_local(Some(Arc::clone(&attached.local.store)));
+        self.hydrator.set_s3(Some(S3Fallback {
+            store: Arc::clone(&attached.store),
+            keys,
+        }));
+        self.mesh.set_auth(Some(Arc::new(peer_auth))).await
+    }
+
+    /// Attach a workspace, or go on with one that is already held.
+    ///
+    /// `mode` defaults to that of the held lease, or to `strict` for a new one.
+    pub(super) async fn attach_workspace_locked(
+        &self,
+        attached: &mut AttachedSpace,
+        workspace: WorkspaceName,
+        mode: Option<LeaseMode>,
+        takeover: bool,
+    ) -> Result<()> {
+        if !attached.grant.allows_workspace_write(&workspace) {
+            return Err(SpaceError::Unauthorized {
+                reason: format!("SpaceGrant does not permit writing workspace '{workspace}'"),
+            });
+        }
+        let now = self.options.clock.now_unix();
+        let subkeys = attached.require_live_subkeys(now)?.clone();
+        let space_id = attached.config.space_id;
+        verify_space_grant(&attached.grant, &space_id, &subkeys.root_public_key, now)?;
+        if attached.leases.contains_key(&workspace) {
+            return self
+                .keep_held_workspace(attached, &subkeys, &workspace, mode)
+                .await;
+        }
+        let mode = mode.unwrap_or(LeaseMode::Strict);
+        let lease = self
+            .take_lease(attached, &subkeys, &workspace, mode, takeover)
+            .await?;
+        attached.vfs.activate_workspace_lease(&workspace)?;
+        let mut carry = BTreeSet::new();
+        if lease.lease().root_snapshot != empty_workspace_digest() {
+            carry = hydrate_snapshot_into_vfs(
+                &attached.vfs,
+                &self.mesh,
+                attached.store.as_ref(),
+                &attached.authority(&subkeys),
+                &lease,
+                &format!("ws/{workspace}"),
+            )
+            .await?;
+        }
+        let commit_signer = if attached.config.commit_signing {
+            let epoch = lease.lease().epoch;
+            let signer = self
+                .mint_commit_signer(attached, &subkeys, &workspace, epoch)
+                .await?;
+            Some(signer)
+        } else {
+            None
+        };
+        let active = ActiveLease {
+            confirmed: lease.lease().root_snapshot,
+            held: lease,
+            mode,
+            seq: 0,
+            carry,
+            commit_signer,
+        };
+        attached.leases.insert(workspace, active);
+        Ok(())
+    }
+
+    /// Go on with a workspace that this daemon holds already. Its local tree is never replaced
+    /// by a stored one, unless another host has taken the workspace. It is then quarantined.
+    async fn keep_held_workspace(
+        &self,
+        attached: &mut AttachedSpace,
+        subkeys: &AttachSubkeys,
+        workspace: &WorkspaceName,
+        mode: Option<LeaseMode>,
+    ) -> Result<()> {
+        let held = attached.active_lease(workspace)?.held.clone();
+        let manager = attached.lease_manager(subkeys);
+        if manager.is_taken(&self.member_signer, &held).await? {
+            // The flush finds that out as well, fences the workspace and fails.
+            self.flush_workspace_locked(attached, workspace).await?;
+        }
+        attached.vfs.activate_workspace_lease(workspace)?;
+        let signs_commits = attached.config.commit_signing;
+        let active = attached.active_lease_mut(workspace)?;
+        active.mode = mode.unwrap_or(active.mode);
+        if signs_commits && active.commit_signer.is_none() {
+            let epoch = active.held.lease().epoch;
+            let signer = self
+                .mint_commit_signer(attached, subkeys, workspace, epoch)
+                .await?;
+            attached.active_lease_mut(workspace)?.commit_signer = Some(signer);
+        }
+        Ok(())
+    }
+}
+
+/// Replace the grant of an attached Space, and what is read with its keys.
+fn renew(existing: &mut AttachedSpace, access: Access) -> Result<()> {
+    let settings = access.settings;
+    // The file was read before the lock was taken, and marks may have been saved since.
+    settings.marks.keep_newer(&existing.marks)?;
+    existing.config = access.config;
+    existing.grant = access.grant;
+    existing.subkeys = access.subkeys;
+    existing.default_vcs = settings.default_vcs;
+    existing.ignore = settings.ignore;
+    existing.store_copies = settings.store_copies;
+    existing.marks = settings.marks;
+    existing.store = access.store;
+    Ok(())
+}
+
+fn new_attached(access: Access, vfs: Arc<SpaceVfs>, local: LocalState) -> AttachedSpace {
+    AttachedSpace {
+        config: access.config,
+        grant: access.grant,
+        subkeys: access.subkeys,
+        default_vcs: access.settings.default_vcs,
+        ignore: access.settings.ignore,
+        store_copies: access.settings.store_copies,
+        marks: access.settings.marks,
+        store: access.store,
+        host_endpoint: access.host_endpoint,
+        nfs: None,
+        vfs,
+        local,
+        mountpoint: None,
+        leases: BTreeMap::new(),
+        certs_by_id: BTreeMap::new(),
+        attestations_by_payload: BTreeMap::new(),
+        presence_updated_at: None,
+    }
+}
+
+/// Make every held workspace writable that the grant permits, and the others read-only.
+///
+/// The others stay in the lease list, because their edits may not be flushed.
+fn apply_grant_to_leases(attached: &mut AttachedSpace) -> Result<()> {
+    for (workspace, lease) in &mut attached.leases {
+        let permitted = attached.grant.allows_workspace_write(workspace);
+        if permitted {
+            attached.vfs.activate_workspace_lease(workspace)?;
+        } else {
+            attached.vfs.release_workspace_lease(workspace);
+        }
+        if !permitted || !attached.config.commit_signing {
+            lease.commit_signer = None;
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_mount_can_only_belong_to_the_user_of_the_daemon() {
+        for uid in [0, 1_000] {
+            check_owner(uid, uid).unwrap();
+            for other in [uid + 1, 65_534] {
+                let refused = check_owner(other, uid).unwrap_err().to_string();
+                assert!(refused.contains(&format!("uid {other} and not to uid {uid}")));
+            }
+        }
+    }
+}

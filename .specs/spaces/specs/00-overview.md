@@ -4,7 +4,7 @@
 
 **Read first:** [`../../architecture-principles.md`](../../architecture-principles.md), [`../../core/specs/03-capability-bus-ipc.md`](../../core/specs/03-capability-bus-ipc.md), and [`../../cli/specs/01-command-tree.md`](../../cli/specs/01-command-tree.md).
 
-`kleya-spaced` is the pluggable headless daemon that mounts one logical, geo-distributed sparse project disk across an operator workstation and multiple Kleya Nodes. It serves a pure-Rust loopback NFSv3 mount (`127.0.0.1`), transfers hot chunks peer-to-peer through local `kleyad` (`ALPN kleya/space/1`), and persists encrypted snapshots, chunk packlets, and lease records in an S3-compatible bucket with zero always-on servers. All human and agent commands enter through the unified `kleya space` CLI.
+`kleya-spaced` is the pluggable headless daemon that mounts one logical, geo-distributed sparse project disk across an operator workstation and multiple Kleya Nodes. It serves a pure-Rust loopback NFSv3 mount readable only by the user who mounted it, transfers hot chunks peer-to-peer through local `kleyad` (`ALPN kleya/space/1`), and persists encrypted snapshots, chunk packlets, and lease records in an S3-compatible bucket with zero always-on servers. All human and agent commands enter through the unified `kleya space` CLI.
 
 ---
 
@@ -27,6 +27,7 @@ Agents also need controlled access to scoped credentials (`GH_TOKEN`, model API 
 7. Authenticate root manifests, grants, leases, and peer sessions with hybrid post-quantum `ML-DSA-65 + Ed25519` signatures and an end-to-end `ML-KEM-768` + `k_wire_psk` tunnel inside `kleya/space/1` streams bridged from `kleyad`, keeping Space encryption keys completely out of `kleyad` memory.
 8. Attach expiring credentials, per-workspace VCS identities, and operator-attested per-workspace hybrid `mldsa65-ed25519` commit-signing subkeys without exposing secret files inside the mount.
 9. Recover deterministically from network partitions, `kleyad` / `kleya-noded` restarts, and spot terminations via S3 epoch fencing, quarantine snapshots, and divergent-ref preservation.
+10. Restrict each mount to the operating-system user running `kleya-spaced`, including on hosts shared with other users.
 
 ## Non-goals
 
@@ -57,8 +58,8 @@ Agents also need controlled access to scoped credentials (`GH_TOKEN`, model API 
                ▼                       ▼                          ▼
 ┌─────────────────────┐ ┌─────────────────────────┐ ┌───────────────────────┐
 │      space-nfs      │ │       kleya-ipc         │ │       space-s3        │
-│ 127.0.0.1 MOUNTv3 + │ │ kleyad.sock +           │ │ S3-compatible store   │
-│ NFSv3 loopback srv  │ │ kleyad-streams.sock     │ │ If-Match + Range GET  │
+│ MOUNTv3 + NFSv3 srv │ │ kleyad.sock +           │ │ S3-compatible store   │
+│ for the owner only  │ │ kleyad-streams.sock     │ │ If-Match + Range GET  │
 └──────────┬──────────┘ │ (ALPN kleya/space/1)    │ └───────────┬───────────┘
            │            └─────────────────────────┘             │
            └───────────────────────────┬────────────────────────┘
@@ -72,7 +73,7 @@ Agents also need controlled access to scoped credentials (`GH_TOKEN`, model API 
 ```
 
 - **`space-core`** owns validated types, slice routing, FastCDC chunking, BLAKE3 Merkle trees, `.spack` codecs, `ChaCha20-Poly1305` envelope crypto, lease state machines, and deterministic multi-geo partition fakes. It imports only `kleya-core` (for `SessionSources`) and zero S3, `iroh`, or OS mount crates.
-- **`space-nfs`** implements an asynchronous pure-Rust ONC-RPC, `MOUNTv3`, and `NFSv3` server bound to `127.0.0.1` plus platform mount helpers (`mount_nfs` on macOS, `mount.nfs` on Linux).
+- **`space-nfs`** implements an asynchronous pure-Rust ONC-RPC, `MOUNTv3`, and `NFSv3` server on an owner-only local endpoint (`127.0.0.1` on Linux, a Unix socket on macOS) plus platform mount helpers (`mount_nfs` on macOS, `mount.nfs` on Linux).
 - **`space-s3`** implements the `ObjectStore` port against any S3-compatible endpoint using conditional `PUT` (`If-Match` / `If-None-Match`) and HTTP `Range` reads.
 - **`space-daemon` (`kleya-spaced`)** wires `space-core`, `space-nfs`, `space-s3`, and `kleya-ipc` into the headless per-Space daemon, keeping `iroh`, EC2 provisioning, and interactive CLI UX strictly outside the binary.
 
@@ -83,7 +84,7 @@ Agents also need controlled access to scoped credentials (`GH_TOKEN`, model API 
 | Area | Implementation | Notes |
 |---|---|---|
 | Platforms | `aarch64-apple-darwin`, `{x86_64,aarch64}-unknown-linux-gnu` | Same target matrix and glibc 2.34 floor as `kleya` |
-| OS mount | Loopback `NFSv3` + `MOUNTv3` on `127.0.0.1` | Zero FUSE, zero kexts, `unsafe_code = "forbid"` across workspace |
+| OS mount | Loopback `NFSv3` + `MOUNTv3` over `127.0.0.1` (Linux) or a Unix socket (macOS) | Owner-only access, zero FUSE, zero kexts, `unsafe_code = "forbid"` across workspace |
 | Cloud storage | Any S3-compatible bucket (`If-Match`, `If-None-Match`, `Range`) | AWS S3, Cloudflare R2, Tigris, MinIO; direct from `kleya-spaced` |
 | Encryption & KDF | `aws-lc-rs` `ChaCha20-Poly1305` + `blake3` (`derive_key`, `keyed_hash`, `BLAKE3-XOF`) | Zero internal `SHA-256`; covers S3 payloads/keys and local NVMe cache, `redb` values, and upper extents |
 | Post-quantum auth & KEX | Hybrid `mldsa65-ed25519` signatures + `ML-KEM-768` + `k_wire_psk` inner tunnel | `SpaceId = BLAKE3(root_pubkeys)`; `kleyad` never sees Space keys or plaintext |

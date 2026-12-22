@@ -301,7 +301,7 @@ impl World {
 
     async fn attach(&mut self, host: usize) {
         let in_time = self.lab.lease_is_in_time().await;
-        let attached = self.hosts[host].attach(&self.lab.ws, true).await;
+        let attached = self.hosts[host].attach_again(true).await;
         self.log.push(format!("attach {host}"));
         self.holds[host] = attached == SpaceIpcResponse::Ok;
         if !self.holds[host] {

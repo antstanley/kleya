@@ -13,7 +13,7 @@ Use the smallest test that observes the relevant effect. Distinguish pure domain
 | Tier | Subject | Evidence boundary |
 |---|---|---|
 | Unit | Type constructors, limits, config parsing, crypto, chunking, slice routing, framing | Local invariants and failure branches |
-| Component loopback E2E | `kleya-net` router, `node-daemon` (`loopback_e2e`), `space-daemon` (`daemon_e2e`), `space-nfs` (`nfs_protocol`, `linux_mount_vcs`), `space-s3` (mock HTTP S3), `kleya-cli` (`unified_cli`) | Real `kleyad` + `kleya-noded` + `kleya-spaced` + `kleya` over `AF_UNIX` + loopback `iroh` + loopback `NFSv3` |
+| Component loopback E2E | `kleya-net` router, `node-daemon` (`loopback_e2e`), `space-daemon` (`daemon_e2e`), `space-nfs` (`nfs_protocol`, `nfs_access`, `kernel_mount`, `linux_mount_vcs`), `space-s3` (mock HTTP S3), `kleya-cli` (`unified_cli`) | Real `kleyad` + `kleya-noded` + `kleya-spaced` + `kleya` over `AF_UNIX` + loopback `iroh` + loopback `NFSv3` |
 | CLI & plugin fixtures | [CLI tests](../crates/kleya-cli/tests/) (`cli_smoke`, `config_roundtrip`, `help`, `build_revision`, `release_names`, `unified_cli`) and [`kleya-node-aws/tests/stdio_binary.rs`](../crates/kleya-node-aws/tests/stdio_binary.rs) | Argument parsing, four-format config round-trip, fake `node-provider/v1` RPC, and stream isolation |
 | AWS emulator | [`crates/kleya-node-aws/tests/floci_node_lifecycle.rs`](../crates/kleya-node-aws/tests/floci_node_lifecycle.rs) | Ignored EC2/SSM/IAM/KMS Node lifecycle, encrypted root EBS, and zero-ingress SG cases |
 | Live AWS | [Manual checks](../docs/e2e-aws.md) | Operator-controlled resource lifecycle |
@@ -23,7 +23,7 @@ Use the smallest test that observes the relevant effect. Distinguish pure domain
 - `kleya-cli/tests/`: `cli_smoke.rs`, `config_roundtrip.rs`, `help.rs`, `build_revision.rs`, `release_names.rs` (which reads the manifest named by `KLEYA_DIST_MANIFEST`, and requires it when `CI` is set), `node_revoke.rs` (every outcome of `kleya node revoke` against a scripted and a real local `kleyad`), and `unified_cli.rs` (including full `kleya` → controller `kleyad` → QUIC `kleya/core/1` + `kleya/node/1` → node `kleyad` → `kleya-noded` loopback E2E).
 - `kleya-net` and `kleya-daemon`: post-quantum `kleya/core/1` enrollment, held-dial fairness, ALPN and `route_key` multiplexing, `kleyad-streams.sock` claim-token bridging, handshake channel binding, revision admission, peer roles, revocation, and authenticated `kleyad` update, probation and rollback.
 - `node-daemon`: loopback `kleya/node/1` execution, op-ID replay ring, readiness probes, `.config/` rollback, zstd pipes, PTY resize/cancel, and resumable BLAKE3 file copy.
-- `space-core`, `space-s3`, `space-nfs`, `space-daemon`: hybrid `mldsa65-ed25519` + `ML-KEM-768` + `BLAKE3` crypto, FastCDC + `.spack` `Range` hydration, S3 `412` fencing/quarantine, pure-Rust `NFSv3`/`MOUNTv3` + Linux `mount -t nfs` `git worktree`/`jj workspace`, `route_key` multi-Space isolation, `CapabilityControl` enrollment, and `kleyad` restart survival.
+- `space-core`, `space-s3`, `space-nfs`, `space-daemon`: hybrid `mldsa65-ed25519` + `ML-KEM-768` + `BLAKE3` crypto, FastCDC + `.spack` `Range` hydration, S3 `412` fencing/quarantine, pure-Rust `NFSv3`/`MOUNTv3` + Linux `mount -t nfs` `git worktree`/`jj workspace`, owner-only access and teardown through the kernel clients of Linux and macOS, `route_key` multi-Space isolation, `CapabilityControl` enrollment, and `kleyad` restart survival.
 
 ### Floci
 
@@ -43,6 +43,9 @@ The separate `floci` job in [ci.yml](../.github/workflows/ci.yml) starts Floci a
 - Verify failure-domain isolation: killing or restarting `kleyad` or `kleya-noded` leaves active `kleya-spaced` loopback `NFSv3` mounts operational, and capability daemons re-register automatically with jittered backoff upon `kleyad` restart.
 - Exercise `NodeReadinessProbe` across `cloud-init`, `immediate` (bare-metal/macOS/container), and failing custom probe configurations.
 - Verify Spaces causal `.spack` → `.snap` → `WorkspaceLease` flushes, HTTP `412` fencing/quarantine (`ROFS` + `ws/.quarantine/`), live `SpaceGrant` expiry + peer `RevokeCredentials` zeroization, reader-role control-frame rejection, and cold S3 `Range GET` packlet discovery.
+- Verify that a Space mount serves only its owner: connection-owner lookup, single-use export tokens, the activation gate, refusal of other uids, root and malformed credentials, ownership and mode masking, and `FILE_BYTES_MAX` at each mutating procedure. `kernel_mount` repeats the owner, other-user and root checks through the real kernel clients of Linux and macOS, and records what they send.
+- Verify that unmount, daemon stop, forced unmount and grant expiry run the same teardown steps in the same order, close every NFS connection and zeroize `k_local`; that data still in the kernel's cache when a teardown starts reaches the snapshot or the suspended store; that a busy mountpoint changes nothing; that attaching a held workspace, with or without `--ws`, keeps its unflushed edits; and that an accept error does not end the server.
+- Verify that `kleya terminate` keeps the Node when a Space on it does not confirm its unmount and the answer is no, late, interrupted or impossible to give, and that only `--discard-unflushed` skips that question.
 - Verify that stored Space records are judged by the store's time: a lease written under a grant that has since expired stays readable, and a record stored after expiry is refused whatever timestamp it carries, on attach, flush, `verify-commit` and `gc`. Check that a refused record, whatever its timestamp, can be replaced, and that a commit signed offline verifies after its attestation is uploaded in time. Check the skew, copy-window and lease-mark limits at `limit - 1`, `limit` and `limit + 1`, refusal of multipart objects, and that a refused record stops `gc` with nothing deleted.
 - Verify that a writer grant limited to one workspace cannot authorise a `SliceRoot` or a shared-slice `SnapshotHeader`.
 - Verify that a host refuses a lease older than its mark after a restart, both one of a lower epoch and an earlier flush of the same epoch. Check that the command in its message, run as printed on a machine without a mark, ends with a lease that the host accepts, and that `kleya space recover` restores access after a copied bucket and after a lost lease.
@@ -71,11 +74,12 @@ Bootstrap rendering snapshots in `crates/kleya-node-aws/` cover AL2023 Node boot
 
 ## CI matrix
 
-[ci.yml](../.github/workflows/ci.yml) has `test` and `floci`, [skill-package.yml](../.github/workflows/skill-package.yml) has `skill-package`, and [windows-session.yml](../.github/workflows/windows-session.yml) has `windows-session`. Documentation-only changes skip Rust CI.
+[ci.yml](../.github/workflows/ci.yml) has `test`, `macos` and `floci`, [skill-package.yml](../.github/workflows/skill-package.yml) has `skill-package`, and [windows-session.yml](../.github/workflows/windows-session.yml) has `windows-session`. Documentation-only changes skip Rust CI.
 
 | Job | Steps | Blocking? |
 |---|---|---|
 | `test` | `cargo metadata --locked`, `fmt --check`, `clippy --workspace --all-targets --all-features -- -D warnings`, `dist manifest`, `llvm-cov nextest --workspace --fail-under-lines 50` (which reads that manifest), `deny check` | Yes |
+| `macos` | On `macos-15`, `macos-26` and `xcode-27` (macOS 27), arm64: `nextest` for `space-nfs`, `space-daemon` and the `terminate` tests of `kleya-cli`, which mount with Apple's NFS client and ask on a pseudo-terminal. Nothing is skipped there. On Linux, tests that mount skip themselves without `sudo`, `mount.nfs`, `jj` or `python3`, but fail if `CI` is set | Yes |
 | `floci` | Wait for Floci health, run `cargo nextest run -p kleya-node-aws --run-ignored all` against `localhost:4566` | **No** (`continue-on-error: true`) |
 | `windows-session` | Exercise the signed bridge via WSL and publish its archive | Yes |
 | `skill-package` | Package the `using-kleya` skill, verify the `.skill` archive, smoke-test `install-skill.sh` against a fake `$HOME`, check release-installer provenance | Yes |

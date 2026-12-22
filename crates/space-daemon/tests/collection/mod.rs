@@ -665,8 +665,10 @@ impl Host {
         Box::pin(self.daemon().daemon().handle_ipc(request)).await.0
     }
 
-    /// End the daemon without flushing or releasing anything.
+    /// End the daemon without anything reaching the bucket.
     async fn crash(&mut self) {
+        // A daemon that is stopped tries to flush, which a crashed one cannot.
+        self.line.before_each(|_| async { Act::Fail });
         self.daemon.take().unwrap().shutdown().await.unwrap();
         self.line.clear();
     }
@@ -696,9 +698,23 @@ impl Host {
         .await
     }
 
+    /// Attach the workspace of the lab. If this host still lists it, but another one has taken
+    /// it, the first request only quarantines the local tree, and the second takes it back.
+    async fn attach_again(&self, takeover: bool) -> SpaceIpcResponse {
+        let listed = self.leased().await.contains(&self.lab.ws);
+        let attached = self.attach(&self.lab.ws, takeover).await;
+        let code = SpaceIpcErrorCode::Fenced;
+        let fenced = matches!(&attached, SpaceIpcResponse::Error { code: c, .. } if *c == code);
+        if !(listed && fenced) {
+            return attached;
+        }
+        assert!(!self.leased().await.contains(&self.lab.ws));
+        self.attach(&self.lab.ws, takeover).await
+    }
+
     /// Attach the workspace of the lab, which must succeed.
     async fn hold(&self, takeover: bool) {
-        let attached = self.attach(&self.lab.ws, takeover).await;
+        let attached = self.attach_again(takeover).await;
         assert_eq!(attached, SpaceIpcResponse::Ok);
     }
 
@@ -744,7 +760,7 @@ impl Host {
             mode: Some(0o755),
             ..SAttr3::default()
         };
-        let made = vfs.mkdir(parent, new, attributes, 0, 0).unwrap();
+        let made = vfs.mkdir(parent, new, attributes).unwrap();
         (made.ino, name)
     }
 
@@ -756,7 +772,7 @@ impl Host {
             size: Some(0),
             ..SAttr3::default()
         });
-        let file = vfs.create(directory, name, how, 0, 0).await.unwrap();
+        let file = vfs.create(directory, name, how).await.unwrap();
         vfs.write(file.ino, 0, bytes).await.unwrap();
     }
 

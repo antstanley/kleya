@@ -53,7 +53,7 @@ impl RunningDaemon {
         self.finish().await
     }
 
-    /// Trigger shutdown immediately, drain tasks, unmount/close `NFSv3`, and zeroize keys.
+    /// Trigger shutdown immediately, drain tasks, tear down the Space, and zeroize keys.
     pub async fn shutdown(self) -> Result<()> {
         self.shutdown.cancel();
         self.finish().await
@@ -170,7 +170,7 @@ pub fn start(options: DaemonOptions, shutdown: CancellationToken) -> Result<Runn
 
     let control_socket = ensure_control_socket_path(&options.run_dir, options.space.as_str())?;
     let listener = bind_control_listener(control_socket.clone())?;
-    let daemon = SpaceDaemon::new(options, control_socket.clone(), shutdown.clone())?;
+    let daemon = SpaceDaemon::new(options, control_socket.clone())?;
     let registration_task = daemon.mesh().spawn_registration(shutdown.clone());
     let ipc_task = spawn_ipc_server(listener, Arc::clone(&daemon), shutdown.clone());
     let expiry_task = spawn_grant_expiry_watcher(Arc::clone(&daemon), shutdown.clone());

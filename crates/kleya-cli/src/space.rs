@@ -20,7 +20,8 @@ use kleya_core::{
     CapabilityName, Error, ParsedConfig, Result,
 };
 use kleya_ipc::{
-    ensure_private_dir, verify_trusted_bin_dir, verify_trusted_executable, CoreFrame, HostBinding,
+    ensure_private_dir, verify_trusted_bin_dir, verify_trusted_executable, BusErrorCode,
+    CoreErrorCode, CoreFrame, HostBinding, HostBindingState, RemoteCoreOptions,
 };
 use space_core::{
     crypto::{
@@ -859,7 +860,9 @@ async fn mount_local_space(
     lease_mode: LeaseMode,
     cancel: &CancellationToken,
 ) -> Result<()> {
-    fs::create_dir_all(mountpoint)?;
+    // The daemon has another working directory. It creates the mountpoint itself, because only it
+    // can tell whether an earlier mount there still has a server.
+    let mountpoint = std::path::absolute(mountpoint)?;
     let name = space_cfg.space_name.as_str();
     let enroll_req = SpaceIpcRequest::EnrollInfo {
         ipc_version: IPC_VERSION_V1,
@@ -1028,33 +1031,116 @@ pub(crate) fn build_attach_grant_request_in(
     Ok(req)
 }
 
-/// Best-effort graceful unmount/lease release on a remote Node before `kleya terminate`.
-pub async fn release_remote_spaces_best_effort(cfg: &ParsedConfig, binding: &HostBinding) {
-    let Ok(dir) = spaces_config_dir() else {
-        return;
-    };
-    let Ok(entries) = fs::read_dir(dir) else {
-        return;
-    };
-    let cancel = CancellationToken::new();
-    for entry in entries.flatten() {
-        let path = entry.path();
-        if path.extension().and_then(|e| e.to_str()) != Some("json") {
+/// What is known of a Space on a Node after it was asked to unmount there.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum RemoteUnmount {
+    /// Its edits are stored and its leases released.
+    Confirmed,
+    /// The Node does not run this Space.
+    NotAttached,
+    /// Its edits may not be stored.
+    Unconfirmed {
+        reason: String,
+        /// Whether the Node answers at all.
+        reachable: bool,
+    },
+}
+
+/// Names of the Spaces that are configured on this host, in order.
+pub(crate) fn configured_spaces() -> Result<Vec<SpaceName>> {
+    let mut names = Vec::new();
+    for entry in fs::read_dir(spaces_config_dir()?)? {
+        let path = entry?.path();
+        if path.extension().is_none_or(|kind| kind != "json") {
             continue;
         }
-        let Some(name) = path.file_stem().and_then(|s| s.to_str()) else {
-            continue;
-        };
-        let req = SpaceIpcRequest::Unmount {
-            ipc_version: IPC_VERSION_V1,
-            force: false,
-            offline: false,
-        };
-        let _ = tokio::time::timeout(
-            Duration::from_secs(5),
-            send_remote_space_ipc(cfg, binding, name, &req, &cancel),
-        )
-        .await;
+        let stem = path.file_stem().and_then(|stem| stem.to_str());
+        // Only a file with the name of a Space can belong to one.
+        names.extend(stem.and_then(|stem| SpaceName::new(stem).ok()));
+    }
+    names.sort();
+    Ok(names)
+}
+
+/// Ask a Space on a Node to unmount, and wait for `limit`. Returns nothing if the command is
+/// cancelled.
+pub(crate) async fn unmount_remote_space(
+    cfg: &ParsedConfig,
+    binding: &HostBinding,
+    space: &SpaceName,
+    force: bool,
+    limit: Duration,
+    cancel: &CancellationToken,
+) -> Option<RemoteUnmount> {
+    assert_eq!(binding.state, HostBindingState::Paired);
+    let request = SpaceIpcRequest::Unmount {
+        ipc_version: IPC_VERSION_V1,
+        force,
+        offline: false,
+    };
+    let answer = tokio::select! {
+        biased;
+        () = cancel.cancelled() => return None,
+        answer = tokio::time::timeout(limit, ask_remote_space(cfg, binding, space, &request)) => {
+            answer
+        }
+    };
+    let unconfirmed = |reason: String, reachable| RemoteUnmount::Unconfirmed { reason, reachable };
+    Some(match answer {
+        Ok(Ok(outcome)) => outcome,
+        Ok(Err(err)) => unconfirmed(err.to_string(), false),
+        Err(_) => unconfirmed(format!("no answer within {} s", limit.as_secs()), true),
+    })
+}
+
+/// Send one request to a Space on a Node. Fails if the local `kleyad` cannot be used.
+async fn ask_remote_space(
+    cfg: &ParsedConfig,
+    binding: &HostBinding,
+    space: &SpaceName,
+    request: &SpaceIpcRequest,
+) -> Result<RemoteUnmount> {
+    let payload = serde_json::to_vec(request).map_err(|e| Error::Io(io::Error::other(e)))?;
+    let frame = CoreFrame::CapabilityControl {
+        capability: CapabilityName::new("spaces")?,
+        instance: space.to_string(),
+        payload_b64: B64.encode(payload),
+    };
+    let mut bus = KleyadBus::connect_or_start(cfg, &resolve_runtime_paths()?).await?;
+    let options = RemoteCoreOptions::default();
+    let answer = bus.try_remote_core(binding.clone(), frame, options).await?;
+    Ok(match answer {
+        Ok(answer) => read_unmount_reply(answer.frame),
+        Err(failure) => RemoteUnmount::Unconfirmed {
+            // The Node had the request, or another command is in the way. The next one may pass.
+            reachable: matches!(failure.code, BusErrorCode::Stale | BusErrorCode::Busy),
+            reason: failure.reason,
+        },
+    })
+}
+
+/// Only an `ok` from the Space confirms anything. That a Space is not attached is said by the
+/// Node's `kleyad`: `not-found` from the Space itself is about something that its flush misses.
+fn read_unmount_reply(frame: CoreFrame) -> RemoteUnmount {
+    let reason = match frame {
+        CoreFrame::CapabilityControlReply { payload_b64 } => {
+            let reply = B64.decode(payload_b64).unwrap_or_default();
+            match serde_json::from_slice(&reply) {
+                Ok(SpaceIpcResponse::Ok) => return RemoteUnmount::Confirmed,
+                Ok(SpaceIpcResponse::Error { reason, .. }) => reason,
+                _ => "the answer cannot be read".to_owned(),
+            }
+        }
+        CoreFrame::Error {
+            code: CoreErrorCode::NotFound,
+            ..
+        } => return RemoteUnmount::NotAttached,
+        CoreFrame::Error { reason, .. } => reason,
+        _ => "the answer cannot be read".to_owned(),
+    };
+    RemoteUnmount::Unconfirmed {
+        reason,
+        reachable: true,
     }
 }
 
@@ -1454,7 +1540,11 @@ fn map_space_ipc_error(
     }
 }
 
-fn expect_space_ok(space: &str, workspace: Option<&str>, resp: SpaceIpcResponse) -> Result<()> {
+pub(crate) fn expect_space_ok(
+    space: &str,
+    workspace: Option<&str>,
+    resp: SpaceIpcResponse,
+) -> Result<()> {
     match resp {
         SpaceIpcResponse::Ok => Ok(()),
         SpaceIpcResponse::Error { code, reason } => {
@@ -1483,6 +1573,43 @@ fn validate_rel_path(rel: &str) -> Result<()> {
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_the_answer_ok_confirms_an_unmount() {
+        let reply = |response: &SpaceIpcResponse| CoreFrame::CapabilityControlReply {
+            payload_b64: B64.encode(serde_json::to_vec(response).unwrap()),
+        };
+        let failed = |code| SpaceIpcResponse::Error {
+            code,
+            reason: "why".into(),
+        };
+        let refused = |code| CoreFrame::Error {
+            code,
+            reason: "why".into(),
+        };
+        let unconfirmed = |reason: &str| RemoteUnmount::Unconfirmed {
+            reason: reason.into(),
+            reachable: true,
+        };
+        let confirmed = read_unmount_reply(reply(&SpaceIpcResponse::Ok));
+        assert_eq!(confirmed, RemoteUnmount::Confirmed);
+        let missing = read_unmount_reply(refused(CoreErrorCode::NotFound));
+        assert_eq!(missing, RemoteUnmount::NotAttached);
+        // An object that the flush did not find is no sign that the Space is not attached.
+        for code in [SpaceIpcErrorCode::NotFound, SpaceIpcErrorCode::Io] {
+            let failed = read_unmount_reply(reply(&failed(code)));
+            assert_eq!(failed, unconfirmed("why"));
+        }
+        let refused = read_unmount_reply(refused(CoreErrorCode::Io));
+        assert_eq!(refused, unconfirmed("why"));
+        let unreadable = CoreFrame::CapabilityControlReply {
+            payload_b64: "%".into(),
+        };
+        for frame in [unreadable, CoreFrame::Ok] {
+            let outcome = read_unmount_reply(frame);
+            assert_eq!(outcome, unconfirmed("the answer cannot be read"));
+        }
+    }
 
     #[test]
     fn worker_and_ipc_io_errors_exit_74_and_keep_their_message() {

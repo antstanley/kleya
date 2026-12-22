@@ -10,8 +10,8 @@ use base64::{engine::general_purpose::STANDARD as B64, Engine as _};
 use space_core::{
     crypto::format_allowed_signers,
     limits::{
-        COLD_READ_JUKEBOX_SECONDS, COLD_READ_TIMEOUT_SECONDS, PREFETCH_MAX_BYTES,
-        PREFETCH_MAX_FILES,
+        COLD_READ_JUKEBOX_SECONDS, COLD_READ_TIMEOUT_SECONDS, FILE_BYTES_MAX, MODE_MASK,
+        PREFETCH_MAX_BYTES, PREFETCH_MAX_FILES,
     },
     merkle::chunks_for_range,
     model::{Blake3Digest, ChunkRef, CommitSigningCert, InodePayload, SpaceName, WorkspaceName},
@@ -84,6 +84,12 @@ fn validate_entry_name(name: &str) -> std::result::Result<(), NfsStat3> {
     Ok(())
 }
 
+/// The size as a stored one, or `NFS3ERR_FBIG` if no file in a Space can be that large.
+fn checked_file_size(size: Option<u64>) -> std::result::Result<u64, NfsStat3> {
+    size.filter(|size| *size <= FILE_BYTES_MAX)
+        .ok_or(NfsStat3::FBig)
+}
+
 /// Directory listing entry returned by [`SpaceVfs::readdir`].
 #[derive(Debug, Clone)]
 pub struct DirEntryItem {
@@ -91,7 +97,8 @@ pub struct DirEntryItem {
     pub ino: u64,
     /// Entry name (including `"."` and `".."`).
     pub name: String,
-    /// Strictly increasing opaque directory cookie (`1..=N`).
+    /// Place in the listing. It depends on the name alone, so that a program that removes files
+    /// while it lists them misses none.
     pub cookie: u64,
     /// Full attributes for `READDIRPLUS`.
     pub attr: FAttr3,
@@ -137,6 +144,20 @@ pub struct ReadDirResult {
     pub entries: Vec<DirEntryItem>,
     /// `true` when end of directory was reached.
     pub eof: bool,
+}
+
+/// First cookie of an entry with a name of its own. Those below are for `.`, `..` and
+/// `allowed_signers`.
+const NAME_COOKIE_MIN: u64 = 4;
+
+/// Cookie of a directory entry. It is below 2^63, because clients keep it as a signed offset.
+fn name_cookie(name: &str) -> u64 {
+    let mut start = [0; 8];
+    blake3::Hasher::new()
+        .update(name.as_bytes())
+        .finalize_xof()
+        .fill(&mut start);
+    (u64::from_be_bytes(start) >> 1).max(NAME_COOKIE_MIN)
 }
 
 /// Core `NFSv3` virtual filesystem backed by [`EncryptedLocalStore`].
@@ -288,7 +309,7 @@ impl SpaceVfs {
         let inode = StoredInode {
             ino,
             ftype: FType3::Reg,
-            mode: mode & 0o7777,
+            mode: mode & MODE_MASK,
             nlink: 1,
             uid: self.store.owner_uid(),
             gid: self.store.owner_gid(),
@@ -322,7 +343,7 @@ impl SpaceVfs {
             .lock()
             .map_err(|_| SpaceError::Io(std::io::Error::other("meta_lock poisoned")))?;
         if let Some(mut dir) = self.store.get_inode(dir_ino)? {
-            dir.mode = mode & 0o7777;
+            dir.mode = mode & MODE_MASK;
             self.store.put_inode(&dir)?;
         }
         Ok(dir_ino)
@@ -347,7 +368,7 @@ impl SpaceVfs {
         let inode = StoredInode {
             ino,
             ftype: FType3::Lnk,
-            mode: mode & 0o7777,
+            mode: mode & MODE_MASK,
             nlink: 1,
             uid: self.store.owner_uid(),
             gid: self.store.owner_gid(),
@@ -1104,6 +1125,8 @@ impl SpaceVfs {
         if let Err(stat) = self.check_write_allowed(&rel, WriteKind::ModifyInPlace) {
             return Err((stat, err_wcc));
         }
+        let end = checked_file_size(offset.checked_add(data.len() as u64));
+        end.map_err(|stat| (stat, err_wcc))?;
         if let Err(stat) = self.materialize_remote_if_needed(&mut inode).await {
             return Err((stat, err_wcc));
         }
@@ -1120,16 +1143,15 @@ impl SpaceVfs {
         let pre_wcc = current.to_fattr3().to_wcc_attr();
 
         if payload.len() != data.len() && offset == 0 {
-            let _ = self
-                .store
-                .truncate_upper_extents(ino, current.size, payload.len() as u64);
+            let _ = self.store.truncate_upper_extents(ino, payload.len() as u64);
             current.size = payload.len() as u64;
         }
         self.store
             .write_upper_range(ino, offset, &payload)
             .map_err(|_| (NfsStat3::Io, err_wcc))?;
         let end_off = offset.saturating_add(written_len as u64);
-        if end_off > current.size {
+        assert!(end_off <= FILE_BYTES_MAX);
+        if written_len > 0 && end_off > current.size {
             current.size = end_off;
         }
         current.has_upper_extents = true;
@@ -1150,6 +1172,9 @@ impl SpaceVfs {
     }
 
     /// `NFSPROC3_SETATTR`
+    ///
+    /// Everything belongs to the owner of the mount, so a request that names another uid or gid
+    /// is refused and changes nothing.
     pub async fn setattr(
         &self,
         ino: u64,
@@ -1195,6 +1220,14 @@ impl SpaceVfs {
         if let Err(stat) = self.check_write_allowed(&rel, WriteKind::ModifyInPlace) {
             return Err((stat, err_wcc));
         }
+        let keeps_owner = sattr.uid.is_none_or(|uid| uid == inode.uid)
+            && sattr.gid.is_none_or(|gid| gid == inode.gid);
+        if !keeps_owner {
+            return Err((NfsStat3::Perm, err_wcc));
+        }
+        if let Some(size) = sattr.size {
+            checked_file_size(Some(size)).map_err(|stat| (stat, err_wcc))?;
+        }
         if sattr.size.is_some_and(|sz| sz > 0) {
             if let Err(stat) = self.materialize_remote_if_needed(&mut inode).await {
                 return Err((stat, err_wcc));
@@ -1210,13 +1243,7 @@ impl SpaceVfs {
         let now = self.store.next_monotonic_ns();
 
         if let Some(mode) = sattr.mode {
-            current.mode = mode & 0o7777;
-        }
-        if let Some(uid) = sattr.uid {
-            current.uid = uid;
-        }
-        if let Some(gid) = sattr.gid {
-            current.gid = gid;
+            current.mode = mode & MODE_MASK;
         }
         if let Some(new_size) = sattr.size {
             if current.ftype != FType3::Reg {
@@ -1224,7 +1251,7 @@ impl SpaceVfs {
             }
             if new_size < current.size {
                 self.store
-                    .truncate_upper_extents(ino, current.size, new_size)
+                    .truncate_upper_extents(ino, new_size)
                     .map_err(|_| (NfsStat3::Io, err_wcc))?;
             }
             current.size = new_size;
@@ -1254,8 +1281,6 @@ impl SpaceVfs {
         dir_ino: u64,
         name: &str,
         how: CreateHow3,
-        uid: u32,
-        gid: u32,
     ) -> std::result::Result<CreatedEntry, (NfsStat3, WccData)> {
         if let Err(stat) = validate_entry_name(name) {
             return Err((
@@ -1265,6 +1290,17 @@ impl SpaceVfs {
                     after: None,
                 },
             ));
+        }
+        let asked_size = match how {
+            CreateHow3::Unchecked(sattr) | CreateHow3::Guarded(sattr) => sattr.size,
+            CreateHow3::Exclusive(_) => None,
+        };
+        if let Err(stat) = checked_file_size(Some(asked_size.unwrap_or(0))) {
+            let none = WccData {
+                before: None,
+                after: None,
+            };
+            return Err((stat, none));
         }
         if let CreateHow3::Unchecked(sattr) = how {
             if sattr.size.is_some_and(|sz| sz > 0) {
@@ -1342,17 +1378,13 @@ impl SpaceVfs {
                     let now = self.store.next_monotonic_ns();
                     if let Some(new_sz) = sattr.size {
                         if new_sz < existing.size {
-                            let _ = self.store.truncate_upper_extents(
-                                existing_ino,
-                                existing.size,
-                                new_sz,
-                            );
+                            let _ = self.store.truncate_upper_extents(existing_ino, new_sz);
                         }
                         existing.size = new_sz;
                         existing.has_upper_extents = true;
                     }
                     if let Some(m) = sattr.mode {
-                        existing.mode = m & 0o7777;
+                        existing.mode = m & MODE_MASK;
                     }
                     existing.mtime_ns = now;
                     existing.ctime_ns = now;
@@ -1380,11 +1412,11 @@ impl SpaceVfs {
         let new_inode = StoredInode {
             ino: new_ino,
             ftype: FType3::Reg,
-            mode: mode & 0o7777,
+            mode: mode & MODE_MASK,
             nlink: 1,
-            uid,
-            gid,
-            size: 0,
+            uid: self.store.owner_uid(),
+            gid: self.store.owner_gid(),
+            size: asked_size.unwrap_or(0),
             atime_ns: now,
             mtime_ns: now,
             ctime_ns: now,
@@ -1427,8 +1459,6 @@ impl SpaceVfs {
         dir_ino: u64,
         name: &str,
         sattr: SAttr3,
-        uid: u32,
-        gid: u32,
     ) -> std::result::Result<CreatedEntry, (NfsStat3, WccData)> {
         if let Err(stat) = validate_entry_name(name) {
             return Err((
@@ -1476,10 +1506,10 @@ impl SpaceVfs {
         let new_dir = StoredInode {
             ino: new_ino,
             ftype: FType3::Dir,
-            mode: sattr.mode.unwrap_or(0o755) & 0o7777,
+            mode: sattr.mode.unwrap_or(0o755) & MODE_MASK,
             nlink: 2,
-            uid,
-            gid,
+            uid: self.store.owner_uid(),
+            gid: self.store.owner_gid(),
             size: 4096,
             atime_ns: now,
             mtime_ns: now,
@@ -1528,8 +1558,6 @@ impl SpaceVfs {
         name: &str,
         target: &str,
         sattr: SAttr3,
-        uid: u32,
-        gid: u32,
     ) -> std::result::Result<CreatedEntry, (NfsStat3, WccData)> {
         if let Err(stat) = validate_entry_name(name) {
             return Err((
@@ -1586,10 +1614,10 @@ impl SpaceVfs {
         let lnk = StoredInode {
             ino: new_ino,
             ftype: FType3::Lnk,
-            mode: sattr.mode.unwrap_or(0o777) & 0o7777,
+            mode: sattr.mode.unwrap_or(0o777) & MODE_MASK,
             nlink: 1,
-            uid,
-            gid,
+            uid: self.store.owner_uid(),
+            gid: self.store.owner_gid(),
             size: target.len() as u64,
             atime_ns: now,
             mtime_ns: now,
@@ -1688,7 +1716,7 @@ impl SpaceVfs {
         let now = self.store.next_monotonic_ns();
         child.nlink = child.nlink.saturating_sub(1);
         if child.nlink == 0 {
-            let _ = self.store.delete_all_upper_extents(child_ino, child.size);
+            let _ = self.store.delete_all_upper_extents(child_ino);
             let _ = self.store.delete_inode(child_ino);
             self.unlink_parent_ref(child_ino, dir_ino, name, true);
         } else {
@@ -1902,9 +1930,7 @@ impl SpaceVfs {
                         }
                         existing.nlink = existing.nlink.saturating_sub(1);
                         if existing.nlink == 0 {
-                            let _ = self
-                                .store
-                                .delete_all_upper_extents(existing_ino, existing.size);
+                            let _ = self.store.delete_all_upper_extents(existing_ino);
                             let _ = self.store.delete_inode(existing_ino);
                             self.unlink_parent_ref(existing_ino, to_dir_ino, to_name, true);
                         } else {
@@ -2123,15 +2149,13 @@ impl SpaceVfs {
             attr: parent_attr,
         });
 
-        let mut next_cookie = 3u64;
         if self.is_kleya_space_dir(dir_ino) {
             all.push(DirEntryItem {
                 ino: VIRTUAL_ALLOWED_SIGNERS_INO,
                 name: "allowed_signers".to_owned(),
-                cookie: next_cookie,
+                cookie: 3,
                 attr: self.virtual_allowed_signers_attr(),
             });
-            next_cookie += 1;
         }
 
         let entries = self
@@ -2142,21 +2166,18 @@ impl SpaceVfs {
             if let Ok(attr) = self.getattr(child_ino) {
                 all.push(DirEntryItem {
                     ino: child_ino,
+                    cookie: name_cookie(&name),
                     name,
-                    cookie: next_cookie,
                     attr,
                 });
-                next_cookie += 1;
             }
         }
 
-        let filtered: Vec<DirEntryItem> = all
-            .into_iter()
-            .filter(|item| item.cookie > cookie)
-            .collect();
+        all.retain(|item| item.cookie > cookie);
+        all.sort_unstable_by_key(|item| item.cookie);
         Ok(ReadDirResult {
             dir_attr,
-            entries: filtered,
+            entries: all,
             eof: true,
         })
     }

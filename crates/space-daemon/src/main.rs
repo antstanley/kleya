@@ -10,6 +10,7 @@ use space_core::{model::SpaceName, ports::SystemClock, SpaceError};
 use space_daemon::{
     bus::KleyadSockets,
     limits::DAEMON_REVISION,
+    os_mount::SystemMounts,
     run::{default_state_dir, run},
     service::{DaemonOptions, DEFAULT_SIGN_PROGRAM},
     worker::run_stdio_worker,
@@ -27,7 +28,7 @@ struct Cli {
 
 #[derive(Debug, Subcommand)]
 enum Command {
-    /// Serve one Space over loopback `NFSv3`, kleyad capability routing, and local IPC.
+    /// Serve one Space over an owner-only `NFSv3` mount, kleyad capability routing, and local IPC.
     Serve {
         /// Space handle (`^[a-z0-9][a-z0-9-]{0,31}$`).
         #[arg(long)]
@@ -129,7 +130,7 @@ fn main() -> ExitCode {
                     object_store_override: None,
                     cache_max_bytes_override: None,
                     sign_program,
-                    allow_os_mount: true,
+                    os_mounts: Arc::new(SystemMounts),
                     clock: Arc::new(SystemClock),
                 };
                 let shutdown = CancellationToken::new();
@@ -142,6 +143,8 @@ fn main() -> ExitCode {
             Command::Revision => Ok(()),
         }
     });
+    // A thread that writes back to a mount or runs a mount command can be stuck in the kernel.
+    runtime.shutdown_background();
 
     match result {
         Ok(()) => ExitCode::SUCCESS,

@@ -36,7 +36,7 @@ kleya/
 ├── tools/
 │   └── windows-session/            # signed WSL PowerShell bridge for Windows Credential Manager
 ├── .github/workflows/
-│   ├── ci.yml                      # Rust: fmt, clippy, nextest with llvm-cov, deny, floci
+│   ├── ci.yml                      # Rust: fmt, clippy, nextest with llvm-cov, deny, macOS mounts, floci
 │   ├── skill-package.yml           # packages the agent skill, tests its installer
 │   ├── windows-session.yml         # exercises the Windows session bridge
 │   ├── release.yml                 # cargo-dist; tag-triggered
@@ -196,7 +196,7 @@ Three workflows run on pushes to `main` and on PRs, each only when a file it dep
 
 | Workflow | Jobs | Runs when the change touches |
 |---|---|---|
-| `ci.yml` | `test`, `floci` | anything except `**.md`, `docs/`, `.specs/`, `skills/`, `scripts/` and the other workflow files |
+| `ci.yml` | `test`, `macos`, `floci` | anything except `**.md`, `docs/`, `.specs/`, `skills/`, `scripts/` and the other workflow files |
 | `skill-package.yml` | `skill-package` | `skills/`, `scripts/package_skill.py`, `scripts/install-skill.sh`, `release-skill.yml`, or the workflow itself |
 | `windows-session.yml` | `windows-session` | `tools/windows-session/`, or the workflow itself |
 
@@ -212,6 +212,7 @@ Three workflows run on pushes to `main` and on PRs, each only when a file it dep
 | `dist manifest` (lists what a release would publish; fails on a broken `[workspace.metadata.dist]`) | Yes |
 | `cargo llvm-cov nextest --workspace --fail-under-lines 50` (the tests, run once, with coverage) | Yes |
 | `cargo deny check` | Yes |
+| Mount and terminal tests on macOS 15, 26 and 27 (`macos` job) | Yes |
 | Floci integration test (`floci` job) | **No** (continue-on-error; see above) |
 
 Commit `Cargo.lock` with every change to a manifest. If the first step fails, run `cargo update --workspace`, review any third-party version that changed, and commit the file.

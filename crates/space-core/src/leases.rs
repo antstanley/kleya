@@ -166,6 +166,8 @@ pub struct WorkspaceLeaseManager<'a> {
     authority: RecordAuthority<'a>,
     store: &'a dyn ObjectStore,
     marks: &'a dyn LeaseMarkStore,
+    /// Mode that flushes record in place of the held lease's own.
+    flush_mode: Option<LeaseMode>,
 }
 
 /// Contents of a lease that is about to be signed; its time is chosen by the manager.
@@ -210,7 +212,15 @@ impl<'a> WorkspaceLeaseManager<'a> {
             authority,
             store,
             marks,
+            flush_mode: None,
         }
+    }
+
+    /// Record `mode` in the leases that flushes write from now on.
+    #[must_use]
+    pub const fn recording_mode(mut self, mode: LeaseMode) -> Self {
+        self.flush_mode = Some(mode);
+        self
     }
 
     /// Fetch the current [`WorkspaceLease`], judge it by its storage time and this host's mark,
@@ -255,6 +265,22 @@ impl<'a> WorkspaceLeaseManager<'a> {
             StoredLease::Held | StoredLease::OwnRelease(_) | StoredLease::Other(_) => {
                 Ok(held.clone())
             }
+        }
+    }
+
+    /// Whether another host has taken the workspace of `held` since this daemon stored or read
+    /// that lease. An update or a release by this daemon itself does not count.
+    pub async fn is_taken(
+        &self,
+        signer: &HybridSigningKeyPair,
+        held: &AcceptedLease,
+    ) -> Result<bool> {
+        match self.compare_with_held(signer, held).await? {
+            StoredLease::Other(other) => {
+                assert_eq!(other.lease().workspace, held.lease().workspace);
+                Ok(other.lease().epoch > held.lease().epoch)
+            }
+            StoredLease::Held | StoredLease::OwnUpdate(_) | StoredLease::OwnRelease(_) => Ok(false),
         }
     }
 
@@ -635,7 +661,7 @@ impl<'a> WorkspaceLeaseManager<'a> {
             workspace,
             holder: Some(holder),
             epoch: current.epoch,
-            mode: current.mode,
+            mode: self.flush_mode.unwrap_or(current.mode),
             vcs: current.vcs,
             root_snapshot: dirty_snapshot,
         };

@@ -251,9 +251,12 @@ pub struct ConnectArgs {
 pub struct TerminateArgs {
     /// Managed Node name or provider ID
     pub handle: String,
-    /// Skip confirmation and terminate immediately
+    /// Skip the confirmation. Does not accept the loss of edits in Spaces
     #[arg(long)]
     pub yes: bool,
+    /// Terminate although edits in Spaces on the Node may not be stored
+    #[arg(long)]
+    pub discard_unflushed: bool,
 }
 
 #[derive(Subcommand, Debug)]

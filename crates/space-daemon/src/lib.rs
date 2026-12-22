@@ -8,8 +8,8 @@
 //! - runs a post-quantum (`ML-KEM-768`) inner tunnel over `kleyad` byte streams,
 //!   bound to the outer session's channel binding, and mutually verifies
 //!   `SpaceGrant`s before any chunk, snapshot, or control frame flows;
-//! - serves the Space through a loopback `NFSv3` server whose lifetime is
-//!   independent of the `kleyad` connection;
+//! - serves the mounted Space to the user who runs it, through an `NFSv3` server
+//!   whose lifetime is independent of the `kleyad` connection;
 //! - answers the owner-only capability control socket
 //!   (`<run>/caps/spaces/<space>.sock`) and `CapabilityControl` frames
 //!   forwarded by `kleyad`;
@@ -36,6 +36,7 @@ pub mod ipc;
 pub mod lease_marks;
 pub mod limits;
 pub mod mesh;
+pub mod os_mount;
 mod packlets;
 pub mod records;
 pub mod recover;
