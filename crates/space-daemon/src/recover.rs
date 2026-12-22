@@ -1,26 +1,23 @@
 //! Worker side of `kleya space recover`.
 //!
-//! Checks every stored record against the rules for stored records, accepts copied buckets, and
-//! publishes a lease for a workspace whose stored lease is refused or missing.
+//! Checks every stored record against the rules for stored records, and the snapshots they name
+//! for completeness, and accepts copied buckets. `repair` replaces a lease that fails.
 
 use crate::{
+    complete::{missing_chunks, read_snapshot_object},
     lease_marks::LeaseMarksFile,
     records::{put_sealed, StoredManifest, MANIFEST_AAD},
     snapshot_sync::{empty_workspace_digest, open_named_snapshot},
-    worker::{list_records, lock_signer},
+    worker::list_records,
 };
 use space_core::{
     authority::{open_record, Accepted, NamedSnapshot, RecordAuthority, COMMIT_SIG_AAD, LEASE_AAD},
     crypto::{s3_keys, verify_space_manifest},
-    leases::{GitRefLockManager, RecoveredLease, WorkspaceLeaseManager},
     limits::{RECOVER_FAILURES_MAX, RECOVER_FAILURE_KEYS_BYTES_MAX},
     model::{
-        worker::{
-            RecordFailure, RecordFailureReason, RecoveredSource, WorkerLockAuthority,
-            WorkerResponse,
-        },
-        Blake3Digest, CommitAttestation, CommitSigningCert, LeaseMark, LeaseMode, SpaceManifest,
-        StoreCopyWindow, VcsMode, WorkspaceLease, WorkspaceName,
+        worker::{LeaseFailureReason, RecordFailure, RecordFailureReason, WorkerResponse},
+        Blake3Digest, CommitAttestation, CommitSigningCert, LeaseMark, SpaceManifest,
+        StoreCopyWindow, WorkspaceLease, WorkspaceName,
     },
     ports::{LeaseMarkStore, ObjectStore, PutCondition, StoredRecord},
     RecordTimeReason, Result, SpaceError,
@@ -97,6 +94,16 @@ struct Findings {
     listed_key_bytes: usize,
     failures_total: u64,
     window: Option<StoreCopyWindow>,
+    /// Snapshots named by the records that passed.
+    named: Vec<NamedBy>,
+}
+
+/// Snapshot named by an accepted record, for the check that it is complete.
+#[derive(Debug)]
+struct NamedBy {
+    kind: Kind,
+    key: String,
+    snapshot: NamedSnapshot,
 }
 
 impl Findings {
@@ -212,7 +219,10 @@ impl Checker<'_> {
         findings.records_checked += 1;
         let outcome = match (kind, read) {
             (_, Err(failure)) => Err(failure),
-            (Kind::Attestation, Ok(stored)) => self.check_attestation(key, &stored, certs).await?,
+            (Kind::Attestation, Ok(stored)) => {
+                let checked = self.check_attestation(key, &stored, certs).await?;
+                checked.map(|()| None)
+            }
             (_, Ok(stored)) => {
                 let judged = self.judge(&stored, |authority| {
                     self.accept(authority, kind, key, &stored)
@@ -223,10 +233,50 @@ impl Checker<'_> {
                 judged
             }
         };
-        if let Err(failure) = outcome {
-            findings.add(key, failure);
+        match outcome {
+            Ok(Some(snapshot)) => findings.named.push(NamedBy {
+                kind,
+                key: key.to_owned(),
+                snapshot,
+            }),
+            Ok(None) => {}
+            Err(failure) => findings.add(key, failure),
         }
         Ok(true)
+    }
+
+    /// Check that the snapshot of every record that passed is completely stored. Of a
+    /// quarantine record only the `.snap` has to be there.
+    async fn check_completeness(&self, findings: &mut Findings) -> Result<()> {
+        let mut opened = Vec::new();
+        let mut wanted = BTreeSet::new();
+        for named in std::mem::take(&mut findings.named) {
+            let digest = named.snapshot.digest();
+            if *digest == empty_workspace_digest() {
+                continue;
+            }
+            let bytes = read_snapshot_object(self.store, digest).await?;
+            if bytes.is_some() && named.kind == Kind::Quarantine {
+                continue;
+            }
+            let bundle = bytes.and_then(|bytes| {
+                open_named_snapshot(&self.authority, &named.snapshot, &bytes).ok()
+            });
+            let Some(bundle) = bundle else {
+                add_incomplete(findings, &named);
+                continue;
+            };
+            let chunks = bundle.chunk_digests();
+            wanted.extend(chunks.iter().copied());
+            opened.push((named, chunks));
+        }
+        let missing = missing_chunks(self.store, self.authority.keys, wanted).await?;
+        for (named, chunks) in &opened {
+            if !chunks.is_disjoint(&missing) {
+                add_incomplete(findings, named);
+            }
+        }
+        Ok(())
     }
 
     /// Say on stderr which workspace a refused lease is for: its key holds only a keyed hash.
@@ -266,21 +316,26 @@ impl Checker<'_> {
         kind: Kind,
         key: &str,
         stored: &StoredRecord,
-    ) -> Result<()> {
+    ) -> Result<Option<NamedSnapshot>> {
         match kind {
             Kind::Lease => {
                 let found = authority.lease(key, stored)?;
                 let workspace = found.record().workspace.clone();
                 let mark = self.marks.mark(&workspace)?;
-                authority
-                    .check_mark(&workspace, Some(found), mark)
-                    .map(drop)
+                let lease = authority.check_mark(&workspace, Some(found), mark)?;
+                Ok(lease.map(|lease| lease.snapshot()))
             }
-            Kind::Quarantine => authority.quarantine(key, stored).map(drop),
-            Kind::OpHead => authority.op_head(key, stored).map(drop),
-            Kind::SliceRoot => authority.slice_root(key, stored).map(drop),
-            Kind::CommitCert => authority.commit_cert(key, stored).map(drop),
-            Kind::PeerPresence => authority.peer_presence(key, stored).map(drop),
+            Kind::Quarantine => {
+                let record = authority.quarantine(key, stored)?;
+                Ok(Some(NamedSnapshot::from(&record)))
+            }
+            Kind::SliceRoot => {
+                let root = authority.slice_root(key, stored)?;
+                Ok(Some(NamedSnapshot::from(&root)))
+            }
+            Kind::OpHead => authority.op_head(key, stored).map(|_| None),
+            Kind::CommitCert => authority.commit_cert(key, stored).map(|_| None),
+            Kind::PeerPresence => authority.peer_presence(key, stored).map(|_| None),
             Kind::Attestation => Err(SpaceError::Validation {
                 reason: "an attestation is judged with its certificate".into(),
             }),
@@ -352,7 +407,16 @@ impl Checker<'_> {
     }
 }
 
-/// Check every record under the stored manifest. Changes nothing.
+/// Report a record whose snapshot is not complete, and say on stderr which workspace it is for.
+fn add_incomplete(findings: &mut Findings, named: &NamedBy) {
+    if let Some(workspace) = named.snapshot.workspace() {
+        tracing::warn!(%workspace, key = %named.key, "snapshot is not complete");
+    }
+    findings.add(&named.key, Failure::of(RecordFailureReason::Incomplete));
+}
+
+/// Check every record under the stored manifest, and that the snapshots they name are complete.
+/// Changes nothing.
 pub async fn recover_check(context: &RecoverContext<'_>) -> Result<WorkerResponse> {
     let stored = context.require_manifest()?;
     let checker = Checker {
@@ -360,11 +424,14 @@ pub async fn recover_check(context: &RecoverContext<'_>) -> Result<WorkerRespons
         authority: context.authority,
         marks: &context.marks,
     };
-    Ok(checker.check_all().await?.into_report(stored))
+    let mut findings = checker.check_all().await?;
+    checker.check_completeness(&mut findings).await?;
+    Ok(findings.into_report(stored))
 }
 
 /// Replace the manifest with `manifest`, which has a copy window added, if every record passes
-/// under it. Otherwise report what fails and change nothing.
+/// under it. Otherwise report what fails and change nothing. Whether snapshots are complete is
+/// not checked, so that a damaged one does not hold up the rest of the bucket.
 pub async fn recover_copied(
     context: &RecoverContext<'_>,
     manifest: &SpaceManifest,
@@ -404,58 +471,11 @@ pub async fn recover_copied(
     }
 }
 
-/// Publish a lease for the workspace of `lock` if the stored one is missing, cannot be verified,
-/// or does not pass the marks.
-///
-/// # Panics
-///
-/// If the published lease does not pass the marks it was made from, which is a bug.
-pub async fn recover_lease(
-    context: &RecoverContext<'_>,
-    lock: &WorkerLockAuthority,
-    given: Option<LeaseMark>,
-) -> Result<WorkerResponse> {
-    let signer = lock_signer(lock)?;
-    let locks = GitRefLockManager::new(context.authority, context.store);
-    let grant = Some(lock.grant.clone());
-    locks
-        .acquire(&signer, grant.clone(), lock.member, &lock.workspace)
-        .await?;
-    let outcome = async {
-        let host = context.marks.mark(&lock.workspace)?;
-        let mark = newer_mark(host, given);
-        let Some(repair) = plan_repair(context, &lock.workspace, mark).await? else {
-            return Ok(WorkerResponse::Ok);
-        };
-        let leases = WorkspaceLeaseManager::new(context.authority, context.store, &context.marks);
-        let recovered = RecoveredLease {
-            workspace: &lock.workspace,
-            epoch: repair.epoch,
-            mode: repair
-                .replaced
-                .as_ref()
-                .map_or(LeaseMode::Strict, |l| l.mode),
-            vcs: repair.vcs,
-            root_snapshot: repair.root_snapshot,
-            replaced: repair.replaced.as_ref(),
-            condition: repair.condition,
-        };
-        let written = leases.publish_recovered(&signer, grant, recovered).await?;
-        assert!(mark.is_some_and(|mark| written.mark().passes(&mark)));
-        Ok(WorkerResponse::LeaseRecovered {
-            workspace: lock.workspace.clone(),
-            epoch: written.lease().epoch,
-            root_snapshot: written.lease().root_snapshot,
-            source: repair.source,
-        })
-    }
-    .await;
-    let _ = locks.release().await;
-    outcome
-}
-
 /// The newer mark, or the given one if neither is newer.
-const fn newer_mark(host: Option<LeaseMark>, given: Option<LeaseMark>) -> Option<LeaseMark> {
+pub(crate) const fn newer_mark(
+    host: Option<LeaseMark>,
+    given: Option<LeaseMark>,
+) -> Option<LeaseMark> {
     match (host, given) {
         (Some(host), Some(given)) if host.is_newer_than(&given) => Some(host),
         (_, Some(given)) => Some(given),
@@ -463,109 +483,53 @@ const fn newer_mark(host: Option<LeaseMark>, given: Option<LeaseMark>) -> Option
     }
 }
 
-struct Repair {
-    epoch: u64,
-    root_snapshot: Blake3Digest,
-    source: RecoveredSource,
-    vcs: VcsMode,
-    replaced: Option<WorkspaceLease>,
-    condition: PutCondition,
+/// The stored lease of a workspace, judged by every rule except the marks and completeness.
+pub(crate) struct ExaminedLease {
+    /// The lease, or why it is refused.
+    pub(crate) found: std::result::Result<Accepted<WorkspaceLease>, LeaseFailureReason>,
+    /// `ETag` of the object that was examined, if there is one.
+    pub(crate) etag: Option<String>,
 }
 
-/// Decide what to publish, or `None` if the stored lease already passes.
-async fn plan_repair(
-    context: &RecoverContext<'_>,
-    workspace: &WorkspaceName,
-    mark: Option<LeaseMark>,
-) -> Result<Option<Repair>> {
-    let authority = &context.authority;
-    let (found, condition) = examine_lease(context, workspace).await?;
-    if found.is_some() {
-        let checked = authority.check_mark(workspace, found.clone(), mark);
-        if checked.is_ok() {
-            return Ok(None);
-        }
+impl ExaminedLease {
+    /// Condition that ties a replacement to exactly the object that was examined.
+    pub(crate) fn condition(&self) -> PutCondition {
+        let etag = self.etag.clone();
+        etag.map_or(PutCondition::IfNoneMatchStar, PutCondition::IfMatch)
     }
-    let mark = mark.ok_or_else(|| SpaceError::Validation {
-        reason: format!(
-            "this host has no lease mark for workspace '{workspace}'; pass the mark from the \
-             message of the host that refused the lease with --mark"
-        ),
-    })?;
-    let from_mark = NamedSnapshot::from_mark(workspace, &mark);
-    let from_store = found.as_ref().map(NamedSnapshot::from);
-    let (snapshot, source) = if snapshot_verifies(context, &from_mark).await? {
-        (mark.root_snapshot, RecoveredSource::Mark)
-    } else {
-        match from_store {
-            Some(named) if snapshot_verifies(context, &named).await? => {
-                (*named.digest(), RecoveredSource::Store)
-            }
-            _ => {
-                return Err(SpaceError::Validation {
-                    reason: format!(
-                        "no usable snapshot for workspace '{workspace}': neither the one of the \
-                         mark nor one of an acceptable stored lease can be read and verified"
-                    ),
-                });
-            }
-        }
-    };
-    let epoch = mark
-        .epoch
-        .checked_add(1)
-        .ok_or_else(|| SpaceError::Validation {
-            reason: "workspace lease epoch overflow".into(),
-        })?;
-    let replaced = found.map(Accepted::into_record);
-    let manifest_vcs = context.manifest.map(|stored| stored.manifest.vcs);
-    let stored_vcs = replaced.as_ref().map(|lease| lease.vcs);
-    Ok(Some(Repair {
-        epoch,
-        root_snapshot: snapshot,
-        source,
-        vcs: stored_vcs.or(manifest_vcs).unwrap_or(VcsMode::Git),
-        replaced,
-        condition,
-    }))
 }
 
-/// Read the stored lease. Returns it if it passes the rules for stored records, marks aside, and
-/// the condition that ties a replacement to exactly the object that was examined.
-async fn examine_lease(
-    context: &RecoverContext<'_>,
+/// Read and judge the stored lease of `workspace`.
+pub(crate) async fn examine_lease(
+    store: &dyn ObjectStore,
+    authority: &RecordAuthority<'_>,
     workspace: &WorkspaceName,
-) -> Result<(Option<Accepted<WorkspaceLease>>, PutCondition)> {
-    let key = s3_keys::workspace_lease(context.authority.keys, workspace);
+) -> Result<ExaminedLease> {
+    let key = s3_keys::workspace_lease(authority.keys, workspace);
     // Read first, so that an object written after this never matches the ETag taken from it.
-    let object = context.store.get(&key).await?;
-    match context.store.get_record(&key).await {
-        Ok(Some(stored)) => {
-            let found = context.authority.lease(&key, &stored).ok();
-            Ok((found, PutCondition::IfMatch(stored.etag)))
-        }
-        Ok(None) => Ok((None, PutCondition::IfNoneMatchStar)),
+    let object = store.get(&key).await?;
+    let examined = match store.get_record(&key).await {
+        Ok(Some(stored)) => ExaminedLease {
+            found: authority
+                .lease(&key, &stored)
+                .map_err(|e| reason_of(&e).into()),
+            etag: Some(stored.etag),
+        },
+        Ok(None) => ExaminedLease {
+            found: Err(LeaseFailureReason::Missing),
+            etag: None,
+        },
         // The object is no record at all, but its ETag still protects a concurrent write.
-        Err(SpaceError::RecordTimeRejected { .. } | SpaceError::Serialization { .. }) => {
-            let condition = object.map_or(PutCondition::IfNoneMatchStar, |object| {
-                PutCondition::IfMatch(object.etag)
-            });
-            Ok((None, condition))
+        Err(e @ (SpaceError::RecordTimeRejected { .. } | SpaceError::Serialization { .. })) => {
+            ExaminedLease {
+                found: Err(reason_of(&e).into()),
+                etag: object.map(|object| object.etag),
+            }
         }
-        Err(e) => Err(e),
-    }
-}
-
-/// Whether the named snapshot can be loaded. The empty workspace has no object to check.
-async fn snapshot_verifies(context: &RecoverContext<'_>, named: &NamedSnapshot) -> Result<bool> {
-    if *named.digest() == empty_workspace_digest() {
-        return Ok(true);
-    }
-    let key = s3_keys::snapshot(named.digest());
-    let Some(object) = context.store.get(&key).await? else {
-        return Ok(false);
+        Err(e) => return Err(e),
     };
-    Ok(open_named_snapshot(&context.authority, named, &object.bytes).is_ok())
+    assert!(examined.found.is_err() || examined.etag.is_some());
+    Ok(examined)
 }
 
 #[cfg(test)]

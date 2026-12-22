@@ -8,6 +8,7 @@ use aws_sdk_s3::{
     error::SdkError,
     operation::get_object::{GetObjectError, GetObjectOutput},
     primitives::{ByteStream, DateTime},
+    types::Object,
     Client,
 };
 use space_core::{
@@ -120,6 +121,26 @@ impl S3ObjectStore {
         } else {
             Ok(format!("{}/{trimmed}", self.prefix))
         }
+    }
+
+    /// Convert one entry of a listing. An entry that lacks a field makes the listing unusable.
+    fn listed(&self, object: &Object) -> Result<Option<ObjectMeta>> {
+        let raw_key = object
+            .key()
+            .ok_or_else(|| bad_response("S3 listing has an object without a key".into()))?;
+        let Some(key) = self.strip_prefix(raw_key) else {
+            return Ok(None);
+        };
+        let size = object.size().and_then(|size| u64::try_from(size).ok());
+        let size =
+            size.ok_or_else(|| bad_response(format!("S3 listing has no size for '{key}'")))?;
+        let stored_at_unix = store_time_unix(object.last_modified(), "LastModified", &key)?;
+        Ok(Some(ObjectMeta {
+            etag: object.e_tag().unwrap_or_default().to_owned(),
+            size,
+            stored_at_unix,
+            key,
+        }))
     }
 
     fn strip_prefix(&self, full_key: &str) -> Option<String> {
@@ -400,31 +421,16 @@ impl ObjectStore for S3ObjectStore {
                 .await
                 .map_err(|e| SpaceError::storage(S3_PROVIDER, e))?;
             for obj in resp.contents() {
-                let Some(raw_key) = obj.key() else {
-                    continue;
-                };
-                let Some(rel_key) = self.strip_prefix(raw_key) else {
-                    continue;
-                };
-                let etag = obj.e_tag().unwrap_or_default().to_owned();
-                let size = u64::try_from(obj.size().unwrap_or(0)).unwrap_or(0);
-                let stored_at_unix =
-                    store_time_unix(obj.last_modified(), "LastModified", &rel_key)?;
-                out.push(ObjectMeta {
-                    key: rel_key,
-                    etag,
-                    size,
-                    stored_at_unix,
-                });
+                out.extend(self.listed(obj)?);
             }
-            if resp.is_truncated() == Some(true) {
-                continuation = resp.next_continuation_token().map(ToOwned::to_owned);
-                if continuation.is_none() {
-                    break;
-                }
-            } else {
+            if resp.is_truncated() != Some(true) {
                 break;
             }
+            // Without the rest, a caller would take every object on it for missing.
+            let next = resp.next_continuation_token().map(ToOwned::to_owned);
+            continuation = Some(next.ok_or_else(|| {
+                bad_response(format!("S3 listing of '{prefix}' stops before its end"))
+            })?);
         }
         out.sort_by(|a, b| a.key.cmp(&b.key));
         Ok(out)

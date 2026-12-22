@@ -27,7 +27,7 @@ use space_core::{
         random_bytes, seal_attach_subkeys, seal_credentials, sign_space_grant, sign_space_manifest,
         AttachSubkeys, DecodedKeyEnvelope, HybridSigningKeyPair, SpaceDomainKeys,
     },
-    limits::IPC_VERSION_V1,
+    limits::{GC_GRANT_TTL_SECONDS, IPC_VERSION_V1, RECOVER_LOST_BYTES_MAX},
     model::{
         worker::{WorkerLockAuthority, WorkerRequest, WorkerResponse},
         AuthorIdentity, CommitVcs, GrantRole, IrohEndpointId as SpaceEndpointId, KeyEnvelope,
@@ -53,9 +53,10 @@ mod recover;
 
 const SPACED_AUTOSTART_TIMEOUT: Duration = Duration::from_secs(5);
 const SPACED_AUTOSTART_POLL: Duration = Duration::from_millis(50);
-const WORKER_STDOUT_MAX: u64 = 1024 * 1024;
-/// Lifetime of the grant minted for one `kleya-spaced worker` request.
-const WORKER_GRANT_TTL: Duration = Duration::from_mins(15);
+/// Longest `kleya-spaced worker` response in bytes (16 MiB). A plan of `recover --ws` can list
+/// `RECOVER_LOST_BYTES_MAX` of paths.
+const WORKER_STDOUT_MAX: u64 = 16 * 1024 * 1024;
+const _: () = assert!(WORKER_STDOUT_MAX >= 2 * RECOVER_LOST_BYTES_MAX as u64);
 
 /// Dispatch `kleya space <subcommand>`.
 #[allow(clippy::too_many_lines)]
@@ -283,8 +284,12 @@ pub async fn run_space(
             copied,
             ws,
             mark,
+            accept_loss,
         } => match ws {
-            Some(ws) => recover::run_recover_lease(cfg, &name, &ws, mark, cancel).await,
+            Some(ws) => {
+                let options = recover::LeaseOptions { mark, accept_loss };
+                recover::run_recover_lease(cfg, &name, &ws, options, cancel).await
+            }
             None if copied => recover::run_recover_copied(cfg, &name, cancel).await,
             None => recover::run_recover_check(cfg, &name, cancel).await,
         },
@@ -438,10 +443,12 @@ async fn run_space_gc(
             dry_run,
             unreferenced_snapshots,
             unreferenced_packlets,
+            retained_recent,
             deleted,
         } => {
             println!(
-                "gc dry_run={dry_run} unreferenced_snapshots={} unreferenced_packlets={} deleted={deleted}",
+                "gc dry_run={dry_run} unreferenced_snapshots={} unreferenced_packlets={} \
+                 retained_recent={retained_recent} deleted={deleted}",
                 unreferenced_snapshots.len(),
                 unreferenced_packlets.len(),
             );
@@ -478,7 +485,7 @@ fn mint_worker_authority(
         GrantRole::Writer,
         workspaces,
         now,
-        now.saturating_add(WORKER_GRANT_TTL.as_secs()),
+        now.saturating_add(GC_GRANT_TTL_SECONDS),
     )
     .map_err(map_space_err)?;
     let authority = WorkerLockAuthority {
@@ -1089,7 +1096,7 @@ async fn invoke_spaced_worker(
     let _status = child.wait().await?;
     if out_bytes.len() as u64 > WORKER_STDOUT_MAX {
         return Err(Error::Io(io::Error::other(
-            "kleya-spaced worker response exceeded 1 MiB",
+            "kleya-spaced worker response exceeded 16 MiB",
         )));
     }
     serde_json::from_slice(&out_bytes)
@@ -1476,6 +1483,19 @@ fn validate_rel_path(rel: &str) -> Result<()> {
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn worker_and_ipc_io_errors_exit_74_and_keep_their_message() {
+        for reason in [
+            "garbage collection stopped after deleting 2 objects: at 'leases/ws-ab.sealed'",
+            "flush of workspace 'agent-1' is incomplete: chunk ab of 'ws/agent-1/in.bin'",
+        ] {
+            let code = SpaceIpcErrorCode::Io;
+            let err = map_space_ipc_error(code, "demo", Some("agent-1"), reason.into());
+            assert!(err.to_string().contains(reason), "{err}");
+            assert_eq!(crate::exit_code::code_for(&err), 74);
+        }
+    }
     use kleya_core::sources::SessionSources;
     use space_core::crypto::{open_attach_subkeys, MlKem768KeyPair};
 

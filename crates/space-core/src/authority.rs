@@ -134,6 +134,12 @@ impl NamedSnapshot {
         &self.digest
     }
 
+    /// Workspace of the naming record (`None` for a shared slice).
+    #[must_use]
+    pub const fn workspace(&self) -> Option<&WorkspaceName> {
+        self.workspace.as_ref()
+    }
+
     /// Check that `hdr` belongs to the slice and workspace of the naming record and that its
     /// epoch does not exceed the record's.
     pub fn check_header(&self, hdr: &SnapshotHeader) -> Result<()> {

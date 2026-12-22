@@ -133,7 +133,7 @@ pub enum WorkerRequest {
         /// `ETag` of the stored manifest that `manifest` was made from.
         if_match: String,
     },
-    /// Publish a lease for `authority.workspace` when the stored one is refused or missing.
+    /// Plan, or carry out, a new lease for `authority.workspace` when the stored one fails.
     RecoverLease {
         /// Public Space configuration.
         config: Box<SpaceConfig>,
@@ -142,8 +142,33 @@ pub enum WorkerRequest {
         /// Writer authority limited to the workspace to recover.
         authority: Box<WorkerLockAuthority>,
         /// Mark given by the operator, in addition to this host's.
+        #[serde(deserialize_with = "Option::deserialize")]
         mark: Option<LeaseMark>,
+        /// Take the first snapshot that can be read, without the files it has lost.
+        accept_loss: bool,
+        /// `None` to make a plan and change nothing, else the plan the operator confirmed.
+        #[serde(deserialize_with = "Option::deserialize")]
+        apply: Option<ConfirmedPlan>,
     },
+}
+
+/// What the operator has confirmed. The worker writes only if the plan it makes again, while it
+/// holds the lock, has the same values.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ConfirmedPlan {
+    /// `base_snapshot` of the plan.
+    #[serde(deserialize_with = "Option::deserialize")]
+    pub base_snapshot: Option<Blake3Digest>,
+    /// Snapshot of `newer` in the plan.
+    #[serde(deserialize_with = "Option::deserialize")]
+    pub newer_snapshot: Option<Blake3Digest>,
+    /// `lease_etag` of the plan.
+    #[serde(deserialize_with = "Option::deserialize")]
+    pub lease_etag: Option<String>,
+    /// `lost_digest` of the plan.
+    #[serde(deserialize_with = "Option::deserialize")]
+    pub lost_digest: Option<Blake3Digest>,
 }
 
 impl WorkerRequest {
@@ -203,6 +228,7 @@ impl WorkerRequest {
                 config,
                 authority,
                 mark,
+                apply,
                 ..
             } => {
                 config.validate()?;
@@ -213,6 +239,12 @@ impl WorkerRequest {
                     });
                 }
                 mark.as_ref().map_or(Ok(()), LeaseMark::validate)?;
+                let etag = apply.as_ref().and_then(|plan| plan.lease_etag.as_deref());
+                if etag.is_some_and(str::is_empty) {
+                    return Err(SpaceError::Validation {
+                        reason: "recover-lease requires a lease ETag that is not empty".into(),
+                    });
+                }
             }
         }
         Ok(())
@@ -268,6 +300,8 @@ pub enum RecordFailureReason {
     Invalid,
     /// The lease is missing or does not pass this host's mark.
     RolledBack,
+    /// The record is acceptable, but the snapshot it names is not completely stored.
+    Incomplete,
 }
 
 impl RecordFailureReason {
@@ -280,6 +314,56 @@ impl RecordFailureReason {
             Self::Grant => "grant",
             Self::Invalid => "invalid",
             Self::RolledBack => "rolled-back",
+            Self::Incomplete => "incomplete",
+        }
+    }
+}
+
+/// Why the stored lease of a workspace fails.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum LeaseFailureReason {
+    /// No lease is stored.
+    Missing,
+    /// Only the storage time disagrees with the lease's own time.
+    Time,
+    /// The object was written by a multipart upload.
+    Multipart,
+    /// The grant was not live at the lease's time, or does not permit the lease.
+    Grant,
+    /// The object cannot be opened or verified.
+    Invalid,
+    /// The lease does not pass a mark.
+    RolledBack,
+    /// The snapshot that the lease names is not completely stored.
+    Incomplete,
+}
+
+impl LeaseFailureReason {
+    /// Written form used in messages and on the wire.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Missing => "missing",
+            Self::Time => RecordFailureReason::Time.as_str(),
+            Self::Multipart => RecordFailureReason::Multipart.as_str(),
+            Self::Grant => RecordFailureReason::Grant.as_str(),
+            Self::Invalid => RecordFailureReason::Invalid.as_str(),
+            Self::RolledBack => RecordFailureReason::RolledBack.as_str(),
+            Self::Incomplete => RecordFailureReason::Incomplete.as_str(),
+        }
+    }
+}
+
+impl From<RecordFailureReason> for LeaseFailureReason {
+    fn from(reason: RecordFailureReason) -> Self {
+        match reason {
+            RecordFailureReason::Time => Self::Time,
+            RecordFailureReason::Multipart => Self::Multipart,
+            RecordFailureReason::Grant => Self::Grant,
+            RecordFailureReason::Invalid => Self::Invalid,
+            RecordFailureReason::RolledBack => Self::RolledBack,
+            RecordFailureReason::Incomplete => Self::Incomplete,
         }
     }
 }
@@ -302,6 +386,114 @@ pub enum RecoveredSource {
     Mark,
     /// The stored lease, which passes every rule except the marks.
     Store,
+    /// Another stored snapshot of the workspace, which no accepted lease vouches for.
+    Other,
+    /// Nothing could be read, and the workspace starts empty.
+    Empty,
+}
+
+impl RecoveredSource {
+    /// Written form used in messages and on the wire.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Mark => "mark",
+            Self::Store => "store",
+            Self::Other => "other",
+            Self::Empty => "empty",
+        }
+    }
+}
+
+/// Where the snapshot of a planned lease comes from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum PlanSource {
+    /// See [`RecoveredSource::Mark`].
+    Mark,
+    /// See [`RecoveredSource::Store`].
+    Store,
+    /// See [`RecoveredSource::Other`].
+    Other,
+    /// See [`RecoveredSource::Empty`].
+    Empty,
+    /// No snapshot is complete, so nothing can be restored without accepting a loss.
+    None,
+}
+
+/// Complete snapshot that is newer than the one a plan restores.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct NewerSnapshot {
+    /// Digest of the `.snap` object.
+    pub snapshot: Blake3Digest,
+    /// Epoch in its header.
+    pub epoch: u64,
+    /// Creation time in its header.
+    pub created_at: u64,
+    /// Host that wrote it.
+    pub author: IrohEndpointId,
+    /// Value of `--mark` that selects it.
+    pub mark: LeaseMark,
+}
+
+/// Reply to `recover-lease` without `apply`: what the command would do.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RecoverPlan {
+    /// Workspace to repair.
+    pub workspace: WorkspaceName,
+    /// Why its stored lease fails.
+    pub reason: LeaseFailureReason,
+    /// Where `base_snapshot` comes from.
+    pub source: PlanSource,
+    /// Snapshot to restore. `None` if there is none, or if the workspace would start empty.
+    #[serde(deserialize_with = "Option::deserialize")]
+    pub base_snapshot: Option<Blake3Digest>,
+    /// Epoch in the header of `base_snapshot`. The empty workspace has no header.
+    #[serde(deserialize_with = "Option::deserialize")]
+    pub base_epoch: Option<u64>,
+    /// Creation time in the same header.
+    #[serde(deserialize_with = "Option::deserialize")]
+    pub base_created_at: Option<u64>,
+    /// Host that wrote `base_snapshot`.
+    #[serde(deserialize_with = "Option::deserialize")]
+    pub base_author: Option<IrohEndpointId>,
+    /// Newest complete snapshot, if it is newer than `base_snapshot`.
+    #[serde(deserialize_with = "Option::deserialize")]
+    pub newer: Option<NewerSnapshot>,
+    /// Snapshot that has lost files.
+    #[serde(deserialize_with = "Option::deserialize")]
+    pub lost_from: Option<Blake3Digest>,
+    /// Epoch in the header of `lost_from`.
+    #[serde(deserialize_with = "Option::deserialize")]
+    pub lost_epoch: Option<u64>,
+    /// Creation time in the same header.
+    #[serde(deserialize_with = "Option::deserialize")]
+    pub lost_created_at: Option<u64>,
+    /// Files lost from it, up to `RECOVER_LOST_FILES_MAX` and `RECOVER_LOST_BYTES_MAX`.
+    pub lost_files: Vec<String>,
+    /// Number of lost files, including those not listed.
+    pub lost_files_total: u64,
+    /// Digest over the paths of all lost files.
+    #[serde(deserialize_with = "Option::deserialize")]
+    pub lost_digest: Option<Blake3Digest>,
+    /// `ETag` of the stored lease.
+    #[serde(deserialize_with = "Option::deserialize")]
+    pub lease_etag: Option<String>,
+}
+
+impl RecoverPlan {
+    /// The part of the plan that the worker compares before it writes.
+    #[must_use]
+    pub fn confirmed(&self) -> ConfirmedPlan {
+        ConfirmedPlan {
+            base_snapshot: self.base_snapshot,
+            newer_snapshot: self.newer.as_ref().map(|newer| newer.snapshot),
+            lease_etag: self.lease_etag.clone(),
+            lost_digest: self.lost_digest,
+        }
+    }
 }
 
 /// One-shot response written to `kleya-spaced worker` stdout.
@@ -314,10 +506,12 @@ pub enum WorkerResponse {
     GcReport {
         /// Whether the run only reported candidates.
         dry_run: bool,
-        /// Snapshot digests unreachable from every slice root, lease, and quarantine record.
+        /// Snapshots at least `GC_RETENTION_SECONDS` old that nothing references.
         unreferenced_snapshots: Vec<Blake3Digest>,
-        /// Packlet digests containing zero reachable chunks.
+        /// Packlets at least `GC_RETENTION_SECONDS` old that hold no referenced chunk.
         unreferenced_packlets: Vec<Blake3Digest>,
+        /// Snapshots and packlets younger than `GC_RETENTION_SECONDS`, which were not considered.
+        retained_recent: u64,
         /// Number of objects deleted (always `0` when `dry_run`).
         deleted: u64,
     },
@@ -345,7 +539,9 @@ pub enum WorkerResponse {
         /// `ETag` of the manifest now in the store.
         manifest_etag: String,
     },
-    /// Reply to `recover-lease` when a lease was written.
+    /// Reply to `recover-lease` without `apply`.
+    RecoverPlan(Box<RecoverPlan>),
+    /// Reply to `recover-lease` once a lease was written and its snapshot found complete.
     LeaseRecovered {
         /// Repaired workspace.
         workspace: WorkspaceName,
@@ -355,6 +551,8 @@ pub enum WorkerResponse {
         root_snapshot: Blake3Digest,
         /// Where that snapshot came from.
         source: RecoveredSource,
+        /// Lost files that the new lease leaves out.
+        files_left_out: u64,
     },
     /// Structured failure.
     Error {
@@ -368,6 +566,42 @@ pub enum WorkerResponse {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_plan_and_its_confirmation_have_every_field_on_the_wire() {
+        let plan = RecoverPlan {
+            workspace: WorkspaceName::new("agent-1").unwrap(),
+            reason: LeaseFailureReason::RolledBack,
+            source: PlanSource::None,
+            base_snapshot: None,
+            base_epoch: None,
+            base_created_at: None,
+            base_author: None,
+            newer: None,
+            lost_from: None,
+            lost_epoch: None,
+            lost_created_at: None,
+            lost_files: Vec::new(),
+            lost_files_total: 0,
+            lost_digest: None,
+            lease_etag: None,
+        };
+        let response = WorkerResponse::RecoverPlan(Box::new(plan.clone()));
+        let mut json = serde_json::to_value(&response).unwrap();
+        assert_eq!(json["kind"], "recover-plan");
+        assert_eq!(json["reason"], "rolled-back");
+        assert_eq!(json["source"], "none");
+        assert_eq!(json.as_object().unwrap().len(), 16);
+        let read: WorkerResponse = serde_json::from_value(json.clone()).unwrap();
+        assert_eq!(read, response);
+        // A value that is unknown is null, never left out.
+        json.as_object_mut().unwrap().remove("lease_etag").unwrap();
+        assert!(serde_json::from_value::<WorkerResponse>(json).is_err());
+        let mut confirmed = serde_json::to_value(plan.confirmed()).unwrap();
+        assert_eq!(confirmed.as_object().unwrap().len(), 4);
+        confirmed.as_object_mut().unwrap().remove("newer_snapshot");
+        assert!(serde_json::from_value::<ConfirmedPlan>(confirmed).is_err());
+    }
 
     #[test]
     fn rev_validation_rejects_option_injection_and_whitespace() {

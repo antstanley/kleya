@@ -133,15 +133,15 @@ kleya space creds revoke work --node dev
 # Verify unattended hybrid PQ commit signatures
 kleya space verify-commit work HEAD --json
 
-# Reclaim unreachable S3 objects and cleanly unmount
+# Reclaim S3 objects that nothing has referenced for 24 hours, and cleanly unmount
 kleya space gc work --dry-run
 kleya space unmount work
 
-# Check the signed records in the bucket (changes nothing; exits 1 if any fails)
+# Check the signed records in the bucket and the data they name (changes nothing; exits 1 if any fails)
 kleya space recover work
 ```
 
-**Ask the user before `kleya space recover --copied` or `--ws`.** Both are repairs signed with the root key, and both need a terminal. Pass `--mark` exactly as an error message prints it, and never write one yourself.
+**Ask the user before `kleya space recover --copied` or `--ws`.** Both are repairs signed with the root key, and both need a terminal. Pass `--mark` exactly as a message prints it, and never write one yourself. If the question names a newer complete snapshot, show it to the user and let them choose. Never pass `--accept-loss` unless the user has seen the list of lost files and asked for it.
 
 ## Configuration (`~/.config/kleya/config.toml`)
 
@@ -203,7 +203,7 @@ Update the workstation first, then each paired Node with `kleya node update`, be
 | Code | Meaning | Action |
 |---|---|---|
 | `0` | Success | — |
-| `1` | Bootstrap user-data exceeds 16 KiB gzipped cap (or unverified commit in `verify-commit`, or failing records in `space recover`) | Trim bootstrap inputs, inspect commit signature, or show the failing records to the user |
+| `1` | Bootstrap user-data exceeds 16 KiB gzipped cap (or unverified commit in `verify-commit`, or failing records or no complete snapshot in `space recover`) | Trim bootstrap inputs, inspect commit signature, or show the failing records or lost files to the user |
 | `2` | Invalid config/flags, missing capability/provider, a plugin or capability Kleya does not publish, `cap update --node` or `node update` without a suitable local binary, destination exists without `--force`, or non-TTY `update` without `--yes` | Read stderr; run suggested `kleya cap enable` / `kleya node provider enable` or fix config |
 | `3` | Node, binding, default VPC, or subnet not found | Check `--region` / `kleya list` / `aws ec2 create-default-vpc` or set `subnet_id` |
 | `4` | Ambiguous handle | Disambiguate with the immutable provider ID (e.g. `i-...`) |
@@ -212,7 +212,7 @@ Update the workstation first, then each paired Node with `kleya node update`, be
 | `9` | Unmanaged Node | Kleya refuses to operate on resources lacking `kleya:managed=true` |
 | `10` | Confirmation or consent declined, `kleya update` interrupted before it replaced anything, or the wait of `kleya node update` interrupted | User aborted; do not retry without asking |
 | `70` | Compute provider plugin or auth adapter error | Inspect stderr for upstream AWS/provider error |
-| `74` | I/O, IPC, unreachable `kleyad.sock`, revision mismatch, failed/partial `kleya update`, or a pushed binary the Node refused or rolled back | Check `kleya daemon status`; run `kleya node update <handle>` on revision mismatch; after a failed update report what stderr names before retrying |
+| `74` | I/O, IPC, unreachable `kleyad.sock`, revision mismatch, failed/partial `kleya update`, a pushed binary the Node refused or rolled back, `garbage collection stopped`, or `flush of workspace ... is incomplete` | Check `kleya daemon status`; run `kleya node update <handle>` on revision mismatch; after a failed update report what stderr names before retrying. For the two Space messages, report the object or path they name; edits are kept, so retry, and never answer with `space unmount --force` |
 | `75` | Space workspace `LeaseFenced` | Another host took over or `strict` offline grace (120s) expired; inspect `ws/.quarantine/` before reattaching |
 | `76` | `node revoke`: the Node is no longer trusted here, but it did not acknowledge | Repeat the command to notify it; do not treat it as still paired |
 | `130` | Cancelled (SIGINT / Ctrl-C) | Stop and ask the user before retrying |

@@ -860,7 +860,7 @@
       "properties": {
         "key": { "type": "string", "minLength": 1 },
         "reason": {
-          "enum": ["time", "multipart", "grant", "invalid", "rolled-back"]
+          "enum": ["time", "multipart", "grant", "invalid", "rolled-back", "incomplete"]
         }
       }
     },
@@ -929,7 +929,7 @@
         {
           "type": "object",
           "additionalProperties": false,
-          "required": ["kind", "config", "subkeys", "authority", "mark"],
+          "required": ["kind", "config", "subkeys", "authority", "mark", "accept_loss", "apply"],
           "properties": {
             "kind": { "const": "recover-lease" },
             "config": { "$ref": "#/$defs/SpaceConfig" },
@@ -944,6 +944,45 @@
                 { "type": "null" },
                 { "$ref": "#/$defs/LeaseMark" }
               ]
+            },
+            "accept_loss": { "type": "boolean" },
+            "apply": {
+              "description": "Null to make a plan. Otherwise the plan the operator confirmed: base_snapshot, lease_etag and lost_digest of the recover-plan reply, and in newer_snapshot the digest from newer, or null. The worker writes only if the plan it makes under the lock has the same four values.",
+              "anyOf": [
+                { "type": "null" },
+                {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": ["base_snapshot", "newer_snapshot", "lease_etag", "lost_digest"],
+                  "properties": {
+                    "newer_snapshot": {
+                      "anyOf": [
+                        { "type": "null" },
+                        {
+                          "$ref": "https://kleya.dev/schemas/canonical-types.schema.json#/$defs/Blake3Digest"
+                        }
+                      ]
+                    },
+                    "base_snapshot": {
+                      "anyOf": [
+                        { "type": "null" },
+                        {
+                          "$ref": "https://kleya.dev/schemas/canonical-types.schema.json#/$defs/Blake3Digest"
+                        }
+                      ]
+                    },
+                    "lease_etag": { "type": ["string", "null"], "minLength": 1 },
+                    "lost_digest": {
+                      "anyOf": [
+                        { "type": "null" },
+                        {
+                          "$ref": "https://kleya.dev/schemas/canonical-types.schema.json#/$defs/Blake3Digest"
+                        }
+                      ]
+                    }
+                  }
+                }
+              ]
             }
           }
         }
@@ -956,17 +995,24 @@
         {
           "type": "object",
           "additionalProperties": false,
-          "required": ["kind", "dry_run", "unreferenced_snapshots", "unreferenced_packlets", "deleted"],
+          "required": ["kind", "dry_run", "unreferenced_snapshots", "unreferenced_packlets", "retained_recent", "deleted"],
           "properties": {
             "kind": { "const": "gc-report" },
             "dry_run": { "type": "boolean" },
             "unreferenced_snapshots": {
               "type": "array",
+              "description": "Snapshots that nothing references and that are at least GC_RETENTION_SECONDS old.",
               "items": { "$ref": "https://kleya.dev/schemas/canonical-types.schema.json#/$defs/Blake3Digest" }
             },
             "unreferenced_packlets": {
               "type": "array",
+              "description": "Packlets that hold no referenced chunk and that are at least GC_RETENTION_SECONDS old.",
               "items": { "$ref": "https://kleya.dev/schemas/canonical-types.schema.json#/$defs/Blake3Digest" }
+            },
+            "retained_recent": {
+              "type": "integer",
+              "minimum": 0,
+              "description": "Snapshots and packlets younger than GC_RETENTION_SECONDS, which this run did not consider for deletion."
             },
             "deleted": { "type": "integer", "minimum": 0 }
           }
@@ -1026,9 +1072,74 @@
         },
         {
           "type": "object",
-          "description": "Reply to recover-lease when a lease was written. The reply is ok when the stored lease already passes.",
+          "description": "Reply to recover-lease with apply null. base_snapshot is the snapshot to restore, or null when none can be restored under the request, or when source is empty. base_epoch, base_created_at and base_author are null when base_snapshot is null or the empty-workspace digest. lost_files belong to lost_from, whose header has lost_epoch and lost_created_at; all three are null when nothing is lost. lost_digest is the BLAKE3 digest of the canonical CBOR array of all lost paths in byte order, including those over the limit of lost_files, or null when nothing is lost. newer is the first complete snapshot that comes before base_snapshot in the order of epoch, created_at and digest, and null if there is none; the question must show it, with mark as the --mark value that selects it. lease_etag is null when no lease is stored.",
           "additionalProperties": false,
-          "required": ["kind", "workspace", "epoch", "root_snapshot", "source"],
+          "required": ["kind", "workspace", "reason", "source", "base_snapshot", "base_epoch", "base_created_at", "base_author", "newer", "lost_from", "lost_epoch", "lost_created_at", "lost_files", "lost_files_total", "lost_digest", "lease_etag"],
+          "properties": {
+            "kind": { "const": "recover-plan" },
+            "workspace": { "$ref": "#/$defs/WorkspaceName" },
+            "reason": { "enum": ["missing", "time", "multipart", "grant", "invalid", "rolled-back", "incomplete"] },
+            "source": { "enum": ["mark", "store", "other", "empty", "none"] },
+            "base_snapshot": {
+              "anyOf": [
+                { "type": "null" },
+                { "$ref": "https://kleya.dev/schemas/canonical-types.schema.json#/$defs/Blake3Digest" }
+              ]
+            },
+            "base_epoch": { "type": ["integer", "null"], "minimum": 1 },
+            "base_created_at": { "type": ["integer", "null"], "minimum": 0 },
+            "base_author": {
+              "anyOf": [
+                { "type": "null" },
+                { "$ref": "https://kleya.dev/schemas/canonical-types.schema.json#/$defs/IrohEndpointId" }
+              ]
+            },
+            "newer": {
+              "anyOf": [
+                { "type": "null" },
+                {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": ["snapshot", "epoch", "created_at", "author", "mark"],
+                  "properties": {
+                    "snapshot": { "$ref": "https://kleya.dev/schemas/canonical-types.schema.json#/$defs/Blake3Digest" },
+                    "epoch": { "type": "integer", "minimum": 1 },
+                    "created_at": { "type": "integer", "minimum": 0 },
+                    "author": { "$ref": "https://kleya.dev/schemas/canonical-types.schema.json#/$defs/IrohEndpointId" },
+                    "mark": { "$ref": "#/$defs/LeaseMark" }
+                  }
+                }
+              ]
+            },
+            "lost_from": {
+              "anyOf": [
+                { "type": "null" },
+                { "$ref": "https://kleya.dev/schemas/canonical-types.schema.json#/$defs/Blake3Digest" }
+              ]
+            },
+            "lost_epoch": { "type": ["integer", "null"], "minimum": 1 },
+            "lost_created_at": { "type": ["integer", "null"], "minimum": 0 },
+            "lost_files": {
+              "type": "array",
+              "maxItems": 10000,
+              "description": "Paths relative to the workspace, at most 8388608 bytes in total as JSON strings.",
+              "items": { "type": "string", "minLength": 1 }
+            },
+            "lost_files_total": { "type": "integer", "minimum": 0 },
+            "lost_digest": {
+              "anyOf": [
+                { "type": "null" },
+                { "$ref": "https://kleya.dev/schemas/canonical-types.schema.json#/$defs/Blake3Digest" }
+              ]
+            },
+            "lease_etag": { "type": ["string", "null"], "minLength": 1 }
+          }
+        },
+        {
+          "type": "object",
+          "description": "Reply to recover-lease with a confirmed plan, once a lease was written and its snapshot was found complete after the write.",
+          "additionalProperties": false,
+          "required": ["kind", "workspace", "epoch", "root_snapshot", "source", "files_left_out"],
           "properties": {
             "kind": { "const": "lease-recovered" },
             "workspace": { "$ref": "#/$defs/WorkspaceName" },
@@ -1036,7 +1147,8 @@
             "root_snapshot": {
               "$ref": "https://kleya.dev/schemas/canonical-types.schema.json#/$defs/Blake3Digest"
             },
-            "source": { "enum": ["mark", "store"] }
+            "source": { "enum": ["mark", "store", "other", "empty"] },
+            "files_left_out": { "type": "integer", "minimum": 0 }
           }
         }
       ]

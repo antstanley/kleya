@@ -22,6 +22,8 @@ A Node that your host controls can no longer open sessions with a `kleya-noded` 
 
 When `kleyad` does not start, `kleya` now reports its exit status and how to see the reason. `kleyad` does not start if it cannot read one of its trust records, and names the file.
 
+[`kleya space gc`](docs/spaces.md#garbage-collection-unmounting-and-daemon-lifecycle) keeps every object for at least 24 hours and is safe to run while workspaces are in use. A flush now checks that everything it uploaded is stored before it counts as done. `gc` and `unmount` exit with status 74 when they cannot confirm that data is safe, and unmount then keeps the Space mounted with its edits. `kleya space recover` also finds workspaces whose stored data is incomplete, and `--ws` [restores a complete snapshot](docs/spaces.md#repairing-one-workspace). It lists the files that are lost, and `--accept-loss` keeps the damaged snapshot without them.
+
 Releases now carry the [agent skill](README.md#agent-skill-optional) as `using-kleya.skill` and its installer as `install-skill.sh`. No release up to `v0.1.0-rc.6` has them, so the documented `install-skill.sh` URL was not found. The installer now takes the skill from its own release. It used to ask for the latest release that is not a prerelease, and there is none.
 
 The shell installer now installs on Amazon Linux 2023, x86_64 and aarch64. It required glibc 2.35 and refused Amazon Linux 2023's 2.34, although the binaries need no newer than 2.34. It now requires 2.34, and a release fails if a Linux binary would need more.

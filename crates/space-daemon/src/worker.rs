@@ -5,38 +5,30 @@
 //! JSON document to stdout so the `kleya` CLI never links `aws-sdk-s3` or `redb`.
 
 use crate::{
+    gc::run_gc,
     lease_marks::LeaseMarksFile,
     records::{
         put_sealed, read_commit_object, read_manifest, verify_commit_object, S3CommitRecords,
         MANIFEST_AAD,
     },
-    recover::{recover_check, recover_copied, recover_lease, RecoverContext},
+    recover::{recover_check, recover_copied, RecoverContext},
+    repair::{plan_lease_repair, repair_lease, RepairRequest},
     run::default_state_dir,
     service::{build_object_store, error_code},
-    snapshot_sync::{empty_workspace_digest, open_named_snapshot},
 };
 use base64::{engine::general_purpose::STANDARD as B64, Engine as _};
 use space_core::{
-    authority::{NamedSnapshot, RecordAuthority},
-    crypto::{
-        s3_keys, verify_space_manifest, AttachSubkeys, HybridSigningKeyPair, SpaceDomainKeys,
-    },
-    leases::GitRefLockManager,
-    limits::{ED25519_SEED_BYTES, ML_DSA_65_SEED_BYTES, PACKLET_PREFIX_BYTES},
-    merkle::SnapshotBundle,
+    authority::RecordAuthority,
+    crypto::{s3_keys, verify_space_manifest, AttachSubkeys, HybridSigningKeyPair},
+    limits::{ED25519_SEED_BYTES, ML_DSA_65_SEED_BYTES},
     model::{
         worker::{WorkerLockAuthority, WorkerRequest, WorkerResponse, WORKER_REQUEST_BYTES_MAX},
-        Blake3Digest, GrantRole, InodePayload, SpaceConfig, SpaceManifest, StoreCopyWindow,
+        SpaceConfig, SpaceManifest, StoreCopyWindow,
     },
-    packlet::{decode_header, parse_prefix},
-    ports::{LeaseMarkStore, ObjectStore, PutCondition, StoredRecord},
+    ports::{ObjectStore, PutCondition},
     Result, SpaceError,
 };
-use std::{
-    collections::{BTreeMap, BTreeSet},
-    path::Path,
-    sync::Arc,
-};
+use std::{path::Path, sync::Arc};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use zeroize::Zeroizing;
 
@@ -121,7 +113,9 @@ pub async fn execute_worker(
             lock,
         } => {
             let opened = OpenedSpace::open(&config, &subkeys, store).await?;
-            run_gc(&opened, dry_run, lock.as_deref(), state_dir).await
+            let marks = opened.marks(state_dir)?;
+            let (store, authority) = (opened.store.as_ref(), opened.authority());
+            run_gc(store, authority, &marks, dry_run, lock.as_deref()).await
         }
         WorkerRequest::VerifyCommit {
             config,
@@ -151,9 +145,20 @@ pub async fn execute_worker(
             subkeys,
             authority,
             mark,
+            accept_loss,
+            apply,
         } => {
             let opened = OpenedSpace::open(&config, &subkeys, store).await?;
-            recover_lease(&opened.recover_context(state_dir)?, &authority, mark).await
+            let context = opened.recover_context(state_dir)?;
+            let request = RepairRequest {
+                workspace: &authority.workspace,
+                given: mark,
+                accept_loss,
+            };
+            match apply {
+                None => plan_lease_repair(&context, &request).await,
+                Some(plan) => repair_lease(&context, &request, &authority, &plan).await,
+            }
         }
     }
 }
@@ -278,76 +283,10 @@ async fn run_verify_commit(
     })
 }
 
-async fn run_gc(
-    opened: &OpenedSpace<'_>,
-    dry_run: bool,
-    lock: Option<&WorkerLockAuthority>,
-    state_dir: &Path,
-) -> Result<WorkerResponse> {
-    let store = opened.store.as_ref();
-    let authority = opened.authority();
-    let marks = opened.marks(state_dir)?;
-
-    if dry_run {
-        let (unreferenced_snapshots, unreferenced_packlets) =
-            find_unreferenced_objects(store, &authority, &marks).await?;
-        return Ok(WorkerResponse::GcReport {
-            dry_run: true,
-            unreferenced_snapshots,
-            unreferenced_packlets,
-            deleted: 0,
-        });
-    }
-
-    let lock = lock.ok_or_else(|| SpaceError::Validation {
-        reason: "gc without --dry-run requires WorkerLockAuthority".into(),
-    })?;
-    if lock.grant.role != GrantRole::Writer || !lock.grant.workspaces.is_empty() {
-        return Err(SpaceError::Unauthorized {
-            reason: "gc requires an unscoped writer SpaceGrant".into(),
-        });
-    }
-    let signer = lock_signer(lock)?;
-    let lock_mgr = GitRefLockManager::new(authority, store);
-    // Acquire `refs/git_lock.sealed` BEFORE scanning references and listing candidates
-    // so concurrent Git/GC writers cannot race between mark and sweep.
-    let grant = Some(lock.grant.clone());
-    let _ = lock_mgr
-        .acquire(&signer, grant, lock.member, &lock.workspace)
-        .await?;
-
-    let gc_outcome = async {
-        // Every record is judged before the first object is deleted.
-        let (unreferenced_snapshots, unreferenced_packlets) =
-            find_unreferenced_objects(store, &authority, &marks).await?;
-        let deleted =
-            sweep_unreferenced(store, &unreferenced_snapshots, &unreferenced_packlets).await?;
-        Ok::<_, SpaceError>(WorkerResponse::GcReport {
-            dry_run: false,
-            unreferenced_snapshots,
-            unreferenced_packlets,
-            deleted,
-        })
-    }
-    .await;
-    let _ = lock_mgr.release().await;
-    gc_outcome
-}
-
-/// Error for a record that `gc` cannot accept: the data it names must not be deleted.
-///
-/// Anyone who can write to the bucket chooses its keys, so control characters are escaped.
-fn gc_stopped(authority: &RecordAuthority<'_>, key: &str, err: &SpaceError) -> SpaceError {
-    let message = format!(
-        "gc stopped and deleted nothing: '{key}' cannot be accepted: {err}. \
-         Check the Space with `kleya space recover {}`",
-        authority.space_name
-    );
-    SpaceError::Io(std::io::Error::other(escape_control(&message)))
-}
-
 /// `text` with its control characters written as escapes.
-fn escape_control(text: &str) -> String {
+///
+/// Anyone who can write to the bucket chooses its keys, and messages with them reach a terminal.
+pub(crate) fn escape_control(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     for c in text.chars() {
         if c.is_control() {
@@ -361,205 +300,11 @@ fn escape_control(text: &str) -> String {
     out
 }
 
-async fn find_unreferenced_objects(
-    store: &dyn ObjectStore,
-    authority: &RecordAuthority<'_>,
-    marks: &LeaseMarksFile,
-) -> Result<(Vec<Blake3Digest>, Vec<Blake3Digest>)> {
-    let named_snapshots = collect_named_snapshots(store, authority, marks).await?;
-    let reachable_chunks = collect_reachable_chunks(store, authority, &named_snapshots).await?;
-
-    let mut unreferenced_snapshots = Vec::new();
-    for obj in store.list("snapshots/").await? {
-        if let Some(digest) = parse_digest_key(&obj.key, "snapshots/", ".snap") {
-            if !named_snapshots.contains_key(&digest) {
-                unreferenced_snapshots.push(digest);
-            }
-        }
-    }
-
-    let mut unreferenced_packlets = Vec::new();
-    for obj in store.list("packlets/").await? {
-        let Some(digest) = parse_digest_key(&obj.key, "packlets/", ".spack") else {
-            continue;
-        };
-        let chunks = read_packlet_chunk_digests(store, authority.keys, &obj.key, &digest).await?;
-        if !chunks.iter().any(|c| reachable_chunks.contains(c)) {
-            unreferenced_packlets.push(digest);
-        }
-    }
-    Ok((unreferenced_snapshots, unreferenced_packlets))
-}
-
-/// Snapshots named by accepted records, each with everything the records say about it.
-type NamedSnapshots = BTreeMap<Blake3Digest, Vec<NamedSnapshot>>;
-
-async fn collect_named_snapshots(
-    store: &dyn ObjectStore,
-    authority: &RecordAuthority<'_>,
-    marks: &LeaseMarksFile,
-) -> Result<NamedSnapshots> {
-    let mut named = Vec::new();
-    let accept_lease = |key: &str, stored: &StoredRecord| {
-        let found = authority.lease(key, stored)?;
-        let workspace = found.record().workspace.clone();
-        let mark = marks.mark(&workspace)?;
-        let lease = authority.check_mark(&workspace, Some(found), mark)?;
-        Ok(lease.map(|lease| lease.snapshot()))
-    };
-    let mut missing: BTreeSet<String> = marks.lease_keys().into_iter().collect();
-    for key in list_records(store, "leases/").await? {
-        named.extend(read_named(store, authority, &key, accept_lease).await?);
-        missing.remove(&key);
-    }
-    if let Some(key) = missing.first() {
-        let err = SpaceError::NotFound { key: key.clone() };
-        return Err(gc_stopped(authority, key, &err));
-    }
-    for key in list_records(store, "roots/").await? {
-        let accept = |key: &str, stored: &StoredRecord| {
-            let root = authority.slice_root(key, stored)?;
-            Ok(Some(NamedSnapshot::from(&root)))
-        };
-        named.extend(read_named(store, authority, &key, accept).await?);
-    }
-    for key in list_records(store, "quarantine/").await? {
-        let accept = |key: &str, stored: &StoredRecord| {
-            let record = authority.quarantine(key, stored)?;
-            Ok(Some(NamedSnapshot::from(&record)))
-        };
-        named.extend(read_named(store, authority, &key, accept).await?);
-    }
-    let mut by_digest = NamedSnapshots::new();
-    for snapshot in named {
-        let digest = *snapshot.digest();
-        by_digest.entry(digest).or_default().push(snapshot);
-    }
-    Ok(by_digest)
-}
-
 /// Keys of the sealed records below `prefix`.
 pub(crate) async fn list_records(store: &dyn ObjectStore, prefix: &str) -> Result<Vec<String>> {
     let listed = store.list(prefix).await?;
     let keys = listed.into_iter().map(|meta| meta.key);
     Ok(keys.filter(|key| key.ends_with(".sealed")).collect())
-}
-
-/// Read the record at `key`, which was just listed, and return the snapshot it names.
-async fn read_named(
-    store: &dyn ObjectStore,
-    authority: &RecordAuthority<'_>,
-    key: &str,
-    accept: impl Fn(&str, &StoredRecord) -> Result<Option<NamedSnapshot>>,
-) -> Result<Option<NamedSnapshot>> {
-    let missing = || SpaceError::NotFound {
-        key: key.to_owned(),
-    };
-    let accepted = match store.get_record(key).await {
-        Ok(stored) => stored
-            .ok_or_else(missing)
-            .and_then(|stored| accept(key, &stored)),
-        Err(e @ SpaceError::Storage { .. }) => return Err(e),
-        Err(e) => Err(e),
-    };
-    accepted.map_err(|e| gc_stopped(authority, key, &e))
-}
-
-async fn collect_reachable_chunks(
-    store: &dyn ObjectStore,
-    authority: &RecordAuthority<'_>,
-    named_snapshots: &NamedSnapshots,
-) -> Result<BTreeSet<Blake3Digest>> {
-    let mut chunks = BTreeSet::new();
-    for (digest, named_by) in named_snapshots {
-        // The empty workspace has a digest but no object.
-        if *digest == empty_workspace_digest() {
-            continue;
-        }
-        let key = s3_keys::snapshot(digest);
-        let Some(obj) = store.get(&key).await? else {
-            continue;
-        };
-        for named in named_by {
-            let bundle = open_named_snapshot(authority, named, &obj.bytes)
-                .map_err(|e| gc_stopped(authority, &key, &e))?;
-            add_chunks(&bundle, &mut chunks);
-        }
-    }
-    let git_refs = s3_keys::git_refs_snap();
-    let stored = match store.get_record(git_refs).await {
-        Err(e @ SpaceError::Storage { .. }) => return Err(e),
-        other => other.map_err(|e| gc_stopped(authority, git_refs, &e))?,
-    };
-    if let Some(stored) = stored {
-        let bundle = authority
-            .git_refs(&stored)
-            .map_err(|e| gc_stopped(authority, git_refs, &e))?;
-        add_chunks(&bundle, &mut chunks);
-    }
-    Ok(chunks)
-}
-
-fn add_chunks(bundle: &SnapshotBundle, chunks: &mut BTreeSet<Blake3Digest>) {
-    for entry in bundle.directories.values().flatten() {
-        if let InodePayload::SingleChunk { blake3 } = entry.payload {
-            chunks.insert(blake3);
-        }
-    }
-    for chunk_ref in bundle.manifests.values().flatten() {
-        chunks.insert(chunk_ref.blake3);
-    }
-}
-
-async fn read_packlet_chunk_digests(
-    store: &dyn ObjectStore,
-    keys: &SpaceDomainKeys,
-    key: &str,
-    expected_packlet: &Blake3Digest,
-) -> Result<Vec<Blake3Digest>> {
-    let last_prefix = u64::try_from(PACKLET_PREFIX_BYTES - 1).unwrap_or(39);
-    let prefix =
-        store
-            .get_range(key, 0, last_prefix)
-            .await?
-            .ok_or_else(|| SpaceError::NotFound {
-                key: key.to_owned(),
-            })?;
-    let (header_len, salt) = parse_prefix(&prefix)?;
-    let start = u64::try_from(PACKLET_PREFIX_BYTES).unwrap_or(40);
-    let end = start + u64::from(header_len) - 1;
-    let header_bytes =
-        store
-            .get_range(key, start, end)
-            .await?
-            .ok_or_else(|| SpaceError::NotFound {
-                key: key.to_owned(),
-            })?;
-    let header = decode_header(keys, &salt, &header_bytes)?;
-    if header.packlet_blake3 != *expected_packlet {
-        return Err(SpaceError::IntegrityMismatch {
-            expected: expected_packlet.to_hex(),
-            actual: header.packlet_blake3.to_hex(),
-        });
-    }
-    Ok(header.entries.into_iter().map(|e| e.chunk).collect())
-}
-
-async fn sweep_unreferenced(
-    store: &dyn ObjectStore,
-    snapshots: &[Blake3Digest],
-    packlets: &[Blake3Digest],
-) -> Result<u64> {
-    let mut deleted = 0u64;
-    for snap in snapshots {
-        store.delete(&s3_keys::snapshot(snap)).await?;
-        deleted += 1;
-    }
-    for packlet in packlets {
-        store.delete(&s3_keys::packlet(packlet)).await?;
-        deleted += 1;
-    }
-    Ok(deleted)
 }
 
 /// Rebuild the member key of `authority` and check that its grant is for this key.
@@ -597,9 +342,4 @@ pub(crate) fn lock_signer(authority: &WorkerLockAuthority) -> Result<HybridSigni
         });
     }
     Ok(signer)
-}
-
-fn parse_digest_key(key: &str, prefix: &str, suffix: &str) -> Option<Blake3Digest> {
-    let hex = key.strip_prefix(prefix)?.strip_suffix(suffix)?;
-    Blake3Digest::from_hex(hex).ok()
 }

@@ -18,7 +18,7 @@ use crate::{
     },
     snapshot_sync::{
         build_and_upload_workspace_snapshot, empty_workspace_digest, hydrate_snapshot_into_vfs,
-        materialize_bundle_into_vfs, WorkspaceFlushParams,
+        materialize_bundle_into_vfs, UploadedSnapshot, WorkspaceFlushParams,
     },
     store_time::{SampledStore, SigningTime, StoreClock},
     wire::PeerAuth,
@@ -32,7 +32,8 @@ use space_core::{
         s3_keys, sign_commit_signing_cert, sign_commit_sshsig_and_attest, sign_peer_presence,
         verify_space_grant, AttachSubkeys, HybridSigningKeyPair, MlKem768KeyPair,
     },
-    leases::{FlushOutcome, WorkspaceLeaseManager},
+    leases::{FlushOutcome, FlushStart, WorkspaceLeaseManager},
+    limits::FLUSH_COMMIT_ATTEMPTS_MAX,
     model::{
         worker::validate_rev, AuthorIdentity, Blake3Digest, CommitAttestation, CommitSigningCert,
         CommitVcs, ControlFrame, IrohEndpointId, LeaseMode, SealedCredentials, SliceKind,
@@ -49,7 +50,11 @@ use space_nfs::{
     NfsServerHandle, SpaceVfs,
 };
 use space_s3::{S3ObjectStore, S3StoreConfig, StaticS3Credentials};
-use std::{collections::BTreeMap, path::PathBuf, sync::Arc};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    path::PathBuf,
+    sync::Arc,
+};
 use tokio::sync::Mutex;
 use tokio_util::sync::CancellationToken;
 use tracing::{info, warn};
@@ -99,6 +104,8 @@ pub const fn error_code(err: &SpaceError) -> SpaceIpcErrorCode {
         | SpaceError::Serialization { .. }
         | SpaceError::Compression { .. }
         | SpaceError::IntegrityMismatch { .. }
+        | SpaceError::FlushIncomplete { .. }
+        | SpaceError::GcStopped { .. }
         | SpaceError::Io(_) => SpaceIpcErrorCode::Io,
     }
 }
@@ -181,6 +188,12 @@ struct ActiveLease {
     /// Lease this host stored last, which the next flush replaces.
     held: AcceptedLease,
     seq: u64,
+    /// Chunks that the next flush may name without uploading them. Every one of them is in the
+    /// snapshot that `held` names, so garbage collection keeps them for as long as `held` counts.
+    carry: BTreeSet<Blake3Digest>,
+    /// Snapshot last known to be complete. The next one names it as its parent, which keeps it
+    /// stored for hosts that are still working from it.
+    confirmed: Blake3Digest,
     commit_signer: Option<CommitSigner>,
 }
 
@@ -239,6 +252,18 @@ impl AttachedSpace {
         WorkspaceLeaseManager::new(self.authority(subkeys), self.store.as_ref(), &self.marks)
     }
 
+    fn active_lease(&self, workspace: &WorkspaceName) -> Result<&ActiveLease> {
+        self.leases
+            .get(workspace)
+            .ok_or_else(|| no_active_lease(workspace))
+    }
+
+    fn active_lease_mut(&mut self, workspace: &WorkspaceName) -> Result<&mut ActiveLease> {
+        self.leases
+            .get_mut(workspace)
+            .ok_or_else(|| no_active_lease(workspace))
+    }
+
     fn require_live_subkeys(&self, now: u64) -> Result<&AttachSubkeys> {
         if now >= self.grant.expires_at {
             return Err(SpaceError::GrantExpired {
@@ -250,6 +275,21 @@ impl AttachedSpace {
             expires_at: self.grant.expires_at,
             now,
         })
+    }
+}
+
+/// Result of one attempt to flush a workspace.
+enum FlushAttempt {
+    /// The snapshot is committed, and nothing it needs can be collected.
+    Confirmed(Blake3Digest),
+    /// The commit is not certain to last, or did not take place, for the given reason. The next
+    /// attempt starts with new objects.
+    Repeat(String),
+}
+
+fn no_active_lease(workspace: &WorkspaceName) -> SpaceError {
+    SpaceError::NotFound {
+        key: format!("active lease '{workspace}'"),
     }
 }
 
@@ -986,19 +1026,15 @@ impl SpaceDaemon {
         Ok(())
     }
 
+    /// Commit the current tree of `workspace` and confirm the commit, as "Flush" in
+    /// `03-sparse-storage-and-s3.md` specifies.
     async fn flush_workspace_locked(
         &self,
         attached: &mut AttachedSpace,
         workspace: &WorkspaceName,
     ) -> Result<Blake3Digest> {
         let now = self.options.clock.now_unix();
-        let active = attached
-            .leases
-            .get(workspace)
-            .ok_or_else(|| SpaceError::NotFound {
-                key: format!("active lease '{workspace}'"),
-            })?;
-        let (held, next_seq) = (active.held.clone(), active.seq.saturating_add(1));
+        let held = attached.active_lease(workspace)?.held.clone();
         let subkeys = attached.require_live_subkeys(now)?.clone();
         verify_space_grant(
             &attached.grant,
@@ -1007,72 +1043,176 @@ impl SpaceDaemon {
             now,
         )?;
         // Nothing is uploaded over a bucket that has gone back to an older lease.
-        let held = attached.lease_manager(&subkeys).check_held(&held).await?;
-        let held_snapshot = held.lease().root_snapshot;
-        let parent_snapshot = (held_snapshot != empty_workspace_digest()).then_some(held_snapshot);
+        let current = attached
+            .lease_manager(&subkeys)
+            .check_held(&self.member_signer, &held)
+            .await?;
+        attached.active_lease_mut(workspace)?.held = current;
         // Commits must be verifiable by the time others see them.
         self.upload_attestations(attached).await?;
 
-        let (snap_digest, bundle) = build_and_upload_workspace_snapshot(WorkspaceFlushParams {
-            vfs: &attached.vfs,
-            store: attached.store.as_ref(),
-            packlet_index: &self.packlet_index,
-            content: &self.content,
-            signer: &self.member_signer,
-            grant: &attached.grant,
-            keys: &subkeys.domain_keys,
-            space_id: attached.config.space_id,
-            held: &held,
-            seq: next_seq,
-            parent_snapshot,
-            host_endpoint: attached.host_endpoint,
-            ignore: attached.ignore.clone(),
+        let mut last_reason = String::new();
+        for attempt in 1..=FLUSH_COMMIT_ATTEMPTS_MAX {
+            match self.try_flush(attached, &subkeys, workspace).await? {
+                FlushAttempt::Confirmed(snapshot) => return Ok(snapshot),
+                FlushAttempt::Repeat(reason) => {
+                    warn!(%workspace, attempt, %reason, "flush has to be repeated");
+                    last_reason = reason;
+                }
+            }
+        }
+        Err(SpaceError::FlushIncomplete {
+            workspace: workspace.clone(),
+            reason: format!("not confirmed in {FLUSH_COMMIT_ATTEMPTS_MAX} attempts: {last_reason}"),
         })
-        .await?;
+    }
+
+    /// Build, upload and commit one snapshot with new objects, and confirm that it will last.
+    async fn try_flush(
+        &self,
+        attached: &mut AttachedSpace,
+        subkeys: &AttachSubkeys,
+        workspace: &WorkspaceName,
+    ) -> Result<FlushAttempt> {
+        let start = FlushStart::sample(attached.store.as_ref(), workspace).await?;
+        let active = attached.active_lease_mut(workspace)?;
+        active.seq = active.seq.saturating_add(1);
+        let held = active.held.clone();
+        let new = self
+            .upload_snapshot(attached, subkeys, workspace, &held)
+            .await?;
+        let named = new.bundle.chunk_digests();
+        // Whether or not the update takes effect, the snapshot that is then current holds these.
+        let active = attached.active_lease_mut(workspace)?;
+        active.carry.retain(|digest| named.contains(digest));
 
         let grant = Some(attached.grant.clone());
         let outcome = attached
-            .lease_manager(&subkeys)
-            .flush_or_fence(&self.member_signer, grant, &held, snap_digest)
+            .lease_manager(subkeys)
+            .flush_or_fence(&self.member_signer, grant, &held, new.digest, &start)
             .await?;
         match outcome {
             FlushOutcome::Flushed { lease } => {
-                self.record_flushed_snapshot(attached, *lease, next_seq)
-                    .await;
-                Ok(snap_digest)
+                attached.active_lease_mut(workspace)?.held = (*lease).clone();
+                let manager = attached.lease_manager(subkeys);
+                let updated_at = lease.lease().updated_at;
+                if let Err(err) = manager.confirm(&start, updated_at, &new.objects).await {
+                    return Ok(FlushAttempt::Repeat(err.to_string()));
+                }
+                manager.save_mark(&lease);
+                self.record_confirmed_snapshot(attached, &lease, named)
+                    .await?;
+                Ok(FlushAttempt::Confirmed(new.digest))
+            }
+            FlushOutcome::OwnUpdate { lease } => {
+                attached.active_lease_mut(workspace)?.held = *lease;
+                Ok(FlushAttempt::Repeat(
+                    "an earlier update of the lease had taken effect".into(),
+                ))
+            }
+            FlushOutcome::OwnRelease { lease } => {
+                self.undo_own_release(attached, subkeys, &held, &lease)
+                    .await?;
+                Ok(FlushAttempt::Repeat(
+                    "an earlier release of the lease had taken effect".into(),
+                ))
             }
             FlushOutcome::Fenced {
                 quarantine,
                 winning_lease,
                 ..
             } => {
+                let manager = attached.lease_manager(subkeys);
+                let created_at = quarantine.created_at;
+                if let Err(err) = manager.confirm(&start, created_at, &new.objects).await {
+                    return Ok(FlushAttempt::Repeat(err.to_string()));
+                }
                 let epoch = quarantine.fenced_epoch;
-                self.apply_fenced_quarantine(attached, &subkeys, &bundle, epoch, &winning_lease)
+                self.apply_fenced_quarantine(attached, subkeys, &new.bundle, epoch, &winning_lease)
                     .await
+                    .map(FlushAttempt::Confirmed)
             }
         }
     }
 
-    async fn record_flushed_snapshot(
+    async fn upload_snapshot(
+        &self,
+        attached: &AttachedSpace,
+        subkeys: &AttachSubkeys,
+        workspace: &WorkspaceName,
+        held: &AcceptedLease,
+    ) -> Result<UploadedSnapshot> {
+        let active = attached.active_lease(workspace)?;
+        let confirmed = active.confirmed;
+        build_and_upload_workspace_snapshot(WorkspaceFlushParams {
+            vfs: &attached.vfs,
+            store: attached.store.as_ref(),
+            packlet_index: &self.packlet_index,
+            hydrator: self.hydrator.as_ref(),
+            carry: &active.carry,
+            content: &self.content,
+            signer: &self.member_signer,
+            grant: &attached.grant,
+            keys: &subkeys.domain_keys,
+            space_id: attached.config.space_id,
+            held,
+            seq: active.seq,
+            parent_snapshot: (confirmed != empty_workspace_digest()).then_some(confirmed),
+            host_endpoint: attached.host_endpoint,
+            ignore: attached.ignore.clone(),
+        })
+        .await
+    }
+
+    /// Attach a workspace again whose release took effect although it was reported as failed.
+    ///
+    /// The release kept the snapshot, so the local tree and the carry set still apply.
+    async fn undo_own_release(
         &self,
         attached: &mut AttachedSpace,
-        flushed: AcceptedLease,
-        seq: u64,
-    ) {
+        subkeys: &AttachSubkeys,
+        held: &AcceptedLease,
+        released: &AcceptedLease,
+    ) -> Result<()> {
+        let workspace = &held.lease().workspace;
+        let grant = Some(attached.grant.clone());
+        let again = attached
+            .lease_manager(subkeys)
+            .reattach(&self.member_signer, grant, released, held)
+            .await?;
+        let epoch = again.lease().epoch;
+        attached.active_lease_mut(workspace)?.held = again;
+        if attached.config.commit_signing {
+            let signer = self
+                .mint_commit_signer(attached, subkeys, workspace, epoch)
+                .await?;
+            attached.active_lease_mut(workspace)?.commit_signer = Some(signer);
+        }
+        Ok(())
+    }
+
+    /// Note a confirmed commit, and announce it to peers.
+    async fn record_confirmed_snapshot(
+        &self,
+        attached: &mut AttachedSpace,
+        flushed: &AcceptedLease,
+        named: BTreeSet<Blake3Digest>,
+    ) -> Result<()> {
         let lease = flushed.lease();
+        let active = attached.active_lease_mut(&lease.workspace)?;
+        assert_eq!(active.held, *flushed);
+        active.carry = named;
+        active.confirmed = lease.root_snapshot;
         let announcement = ControlFrame::AnnounceSnapshot {
             slice: SliceKind::LeasedWorkspace,
             workspace: Some(lease.workspace.clone()),
             epoch: lease.epoch,
-            seq,
+            seq: active.seq,
             snapshot_b3: lease.root_snapshot,
             inline_small_tree: None,
         };
-        if let Some(slot) = attached.leases.get_mut(&lease.workspace) {
-            slot.held = flushed;
-            slot.seq = seq;
-        }
         let _ = self.mesh.announce(&announcement).await;
+        Ok(())
     }
 
     async fn apply_fenced_quarantine(
@@ -1181,9 +1321,10 @@ impl SpaceDaemon {
             .take_lease(attached, &subkeys, &workspace, mode, takeover)
             .await?;
         attached.vfs.activate_workspace_lease(&workspace)?;
+        let mut carry = BTreeSet::new();
         if lease.lease().root_snapshot != empty_workspace_digest() {
             let ws_rel = format!("ws/{workspace}");
-            hydrate_snapshot_into_vfs(
+            carry = hydrate_snapshot_into_vfs(
                 &attached.vfs,
                 &self.mesh,
                 attached.store.as_ref(),
@@ -1206,8 +1347,10 @@ impl SpaceDaemon {
         attached.leases.insert(
             workspace,
             ActiveLease {
+                confirmed: lease.lease().root_snapshot,
                 held: lease,
                 seq: 0,
+                carry,
                 commit_signer,
             },
         );

@@ -18,21 +18,21 @@ use kleya_net::{
     HostIdentity,
 };
 use space_core::{
-    authority::{open_record, COMMIT_SIG_AAD, LEASE_AAD},
+    authority::{open_record, COMMIT_SIG_AAD, GIT_LOCK_AAD, LEASE_AAD},
     crypto::{
         derive_route_key, s3_keys, seal_attach_subkeys, seal_credentials, sign_snapshot_header,
         sign_space_grant, sign_space_manifest, sign_workspace_lease, AttachSubkeys,
         HybridSigningKeyPair, SpaceDomainKeys,
     },
     fakes::{FakeClock, InMemoryObjectStore},
-    limits::IPC_VERSION_V1,
+    limits::{GC_RETENTION_SECONDS, IPC_VERSION_V1},
     merkle::{encode_snapshot, hash_directory, SnapshotBundle},
     model::{
         worker::{RecoveredSource, WorkerLockAuthority, WorkerRequest, WorkerResponse},
-        AuthorIdentity, Blake3Digest, CommitAttestation, CommitVcs, ControlFrame, GrantRole,
-        InodeEntry, InodePayload, IrohEndpointId, KeyStoreKind, LeaseMode, OpId, SliceKind,
-        SpaceConfig, SpaceIpcErrorCode, SpaceIpcRequest, SpaceIpcResponse, SpaceName, VcsMode,
-        WorkspaceLease, WorkspaceName,
+        AuthorIdentity, Blake3Digest, CommitAttestation, CommitVcs, ControlFrame, GitRefLock,
+        GrantRole, InodeEntry, InodePayload, IrohEndpointId, KeyStoreKind, LeaseMode, OpId,
+        SliceKind, SpaceConfig, SpaceIpcErrorCode, SpaceIpcRequest, SpaceIpcResponse, SpaceName,
+        VcsMode, WorkspaceLease, WorkspaceName,
     },
     packlet::PackletBuilder,
     ports::{Clock, ObjectStore, PutCondition, SystemClock},
@@ -64,6 +64,8 @@ use std::{
 use tempfile::TempDir;
 use tokio::{io::AsyncWriteExt, net::TcpStream, process::Command};
 use tokio_util::sync::CancellationToken;
+
+mod collection;
 
 struct TestKleyad {
     run_dir: PathBuf,
@@ -1059,6 +1061,16 @@ async fn worker_init_and_gc_mark_and_sweep() {
     .await
     .unwrap();
 
+    // The dead objects have reached the retention age, the live ones are new.
+    for key in [
+        s3_keys::snapshot(&dead_snap_digest),
+        s3_keys::packlet(&dead_packlet.packlet_blake3),
+    ] {
+        store
+            .set_stored_at(&key, now - GC_RETENTION_SECONDS)
+            .unwrap();
+    }
+
     // Dry-run GC reports dead snapshot + dead packlet without deleting.
     let dry = execute_worker(
         WorkerRequest::Gc {
@@ -1078,6 +1090,7 @@ async fn worker_init_and_gc_mark_and_sweep() {
             dry_run: true,
             unreferenced_snapshots: vec![dead_snap_digest],
             unreferenced_packlets: vec![dead_packlet.packlet_blake3],
+            retained_recent: 2,
             deleted: 0,
         }
     );
@@ -1121,6 +1134,7 @@ async fn worker_init_and_gc_mark_and_sweep() {
             dry_run: false,
             unreferenced_snapshots: vec![dead_snap_digest],
             unreferenced_packlets: vec![dead_packlet.packlet_blake3],
+            retained_recent: 2,
             deleted: 2,
         }
     );
@@ -1144,7 +1158,11 @@ async fn worker_init_and_gc_mark_and_sweep() {
         .await
         .unwrap()
         .is_none());
-    assert!(store.get(s3_keys::git_lock()).await.unwrap().is_none());
+    // The lock was released by ending it, not by deleting it.
+    let lock_key = s3_keys::git_lock();
+    let sealed = store.get(lock_key).await.unwrap().unwrap().bytes;
+    let ended: GitRefLock = open_record(&auth.keys, lock_key, GIT_LOCK_AAD, &sealed).unwrap();
+    assert_eq!(ended.expires_at, ended.acquired_at + 1);
 }
 
 /// Store that records every write, and whose clock can jump while packlets are uploaded.
@@ -2332,15 +2350,21 @@ async fn an_older_or_missing_lease_is_refused_after_a_restart_and_can_be_recover
 
     // The command, run on a machine without marks, restores the second flush.
     let mark = expected.rsplit(' ').next().unwrap().parse().unwrap();
-    let recovered = t
-        .worker(WorkerRequest::RecoverLease {
+    let ask = |apply| {
+        t.worker(WorkerRequest::RecoverLease {
             config: Box::new(t.auth.config.clone()),
             subkeys: Box::new(t.subkeys()),
             authority: Box::new(t.lease_authority()),
             mark: Some(mark),
+            accept_loss: false,
+            apply,
         })
-        .await
-        .unwrap();
+    };
+    let WorkerResponse::RecoverPlan(plan) = ask(None).await.unwrap() else {
+        panic!("expected a recover-plan");
+    };
+    assert_eq!(plan.newer, None);
+    let recovered = ask(Some(plan.confirmed())).await.unwrap();
     assert_eq!(
         recovered,
         WorkerResponse::LeaseRecovered {
@@ -2348,6 +2372,7 @@ async fn an_older_or_missing_lease_is_refused_after_a_restart_and_can_be_recover
             epoch: second_lease.epoch + 1,
             root_snapshot: second_lease.root_snapshot,
             source: RecoveredSource::Mark,
+            files_left_out: 0,
         }
     );
     assert_eq!(t.attach_ws(&daemon, false).await, SpaceIpcResponse::Ok);

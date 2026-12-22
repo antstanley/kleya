@@ -1,7 +1,7 @@
 //! Unified CLI command dispatcher with zero-provider bypass guarantees.
 
 use clap::CommandFactory as _;
-use kleya_core::Result;
+use kleya_core::{Error, Result};
 use tokio_util::sync::CancellationToken;
 
 use crate::{
@@ -82,11 +82,33 @@ pub async fn run(cli: Cli, cancel: CancellationToken) -> Result<i32> {
 }
 
 pub(crate) fn confirm(action: &str) -> Result<bool> {
+    confirm_question(&format!("{action}?"))
+}
+
+/// Ask `question`, which defaults to no.
+pub(crate) fn confirm_question(question: &str) -> Result<bool> {
     use std::io::Write as _;
-    eprint!("{action}? [y/N] ");
+    eprint!("{question} [y/N] ");
     std::io::stderr().flush()?;
     let mut buf = String::new();
     std::io::stdin().read_line(&mut buf)?;
     let answer = buf.trim().to_ascii_lowercase();
     Ok(answer == "y" || answer == "yes")
+}
+
+/// Ask `question` like [`confirm_question`], but stop waiting as soon as the user interrupts.
+pub(crate) async fn confirm_or_cancel(
+    question: String,
+    cancel: &CancellationToken,
+) -> Result<bool> {
+    let (sender, answer) = tokio::sync::oneshot::channel();
+    // Not a task of the runtime, which would wait for the answer before it shuts down.
+    std::thread::spawn(move || {
+        let _ = sender.send(confirm_question(&question));
+    });
+    tokio::select! {
+        biased;
+        () = cancel.cancelled() => Err(Error::UserAborted),
+        answer = answer => answer.unwrap_or(Err(Error::UserAborted)),
+    }
 }

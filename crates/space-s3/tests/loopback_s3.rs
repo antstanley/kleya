@@ -6,7 +6,7 @@ use space_core::{
     authority::RecordAuthority,
     crypto::{s3_keys, sign_space_grant, HybridSigningKeyPair, SpaceDomainKeys},
     fakes::InMemoryLeaseMarks,
-    leases::{FlushOutcome, GitRefLockManager, WorkspaceLeaseManager},
+    leases::{FlushOutcome, FlushStart, GitRefLockManager, WorkspaceLeaseManager},
     limits::GIT_LOCK_TTL_SECONDS,
     model::{
         Blake3Digest, GrantRole, IrohEndpointId, LeaseMode, SpaceName, VcsMode, WorkspaceName,
@@ -35,6 +35,7 @@ struct RequestLog {
     method: String,
     target: String,
     range: Option<String>,
+    if_match: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -69,6 +70,19 @@ impl Times {
     }
 }
 
+/// How the server answers a listing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+enum Listings {
+    #[default]
+    OnePage,
+    /// One object per page.
+    Paged,
+    /// The first page says that there are more, but not how to ask for them.
+    CutOff,
+    /// Objects have no size.
+    NoSize,
+}
+
 const START: u64 = 1_760_000_000;
 
 #[derive(Default)]
@@ -76,6 +90,7 @@ struct MockS3State {
     /// The server's clock in seconds after `START`; it has nothing to do with this host's.
     elapsed: AtomicU64,
     times: RwLock<Times>,
+    listings: RwLock<Listings>,
     objects: RwLock<BTreeMap<String, MockObj>>,
     etag_seq: AtomicU64,
     requests: RwLock<Vec<RequestLog>>,
@@ -270,6 +285,7 @@ async fn handle_conn(mut stream: TcpStream, state: Arc<MockS3State>) -> std::io:
             method: method.clone(),
             target: target.clone(),
             range: headers.get("range").cloned(),
+            if_match: headers.get("if-match").cloned(),
         });
 
         let resp = dispatch_s3(&state, &method, &target, &headers, body);
@@ -350,35 +366,45 @@ fn dispatch_s3(
     // ListObjectsV2: GET /<bucket>?list-type=2...
     if method == "GET" && raw_query.contains("list-type=2") {
         let bucket = path.trim_end_matches('/');
-        let mut prefix = String::new();
-        for pair in raw_query.split('&') {
-            if let Some((k, v)) = pair.split_once('=') {
-                if k == "prefix" {
-                    prefix = percent_decode(v);
-                }
-            }
-        }
+        let query = |name: &str| {
+            let mut pairs = raw_query.split('&').filter_map(|pair| pair.split_once('='));
+            pairs
+                .find(|(k, _)| *k == name)
+                .map(|(_, v)| percent_decode(v))
+        };
+        let prefix = query("prefix").unwrap_or_default();
+        let after = query("continuation-token").unwrap_or_default();
+        let listings = *state.listings.read().unwrap();
         let guard = state.objects.read().unwrap();
-        let mut xml = format!(
-            "<?xml version=\"1.0\" encoding=\"UTF-8\"?><ListBucketResult xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\"><Name>{bucket}</Name><Prefix>{prefix}</Prefix><IsTruncated>false</IsTruncated>"
-        );
         let full_bucket_prefix = format!("{bucket}/");
-        for (full_key, obj) in guard.iter() {
-            if let Some(key_in_bucket) = full_key.strip_prefix(&full_bucket_prefix) {
-                if key_in_bucket.starts_with(&prefix) {
-                    let times = *state.times.read().unwrap();
-                    let modified = times
-                        .render(obj.stored_at, Format::DateTime)
-                        .map_or_else(String::new, |t| format!("<LastModified>{t}</LastModified>"));
-                    let _ = write!(
-                        xml,
-                        "<Contents><Key>{key_in_bucket}</Key>{modified}<ETag>{}</ETag>\
-                         <Size>{}</Size></Contents>",
-                        obj.etag,
-                        obj.bytes.len()
-                    );
-                }
-            }
+        let matching = guard.iter().filter_map(|(full_key, obj)| {
+            let key = full_key.strip_prefix(&full_bucket_prefix)?;
+            (key.starts_with(&prefix) && *key > *after).then_some((key, obj))
+        });
+        let matching: Vec<_> = matching.collect();
+        let paged = matches!(listings, Listings::Paged | Listings::CutOff);
+        let page = &matching[..matching.len().min(if paged { 1 } else { usize::MAX })];
+        let truncated = page.len() < matching.len();
+        let mut xml = format!(
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?><ListBucketResult xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\"><Name>{bucket}</Name><Prefix>{prefix}</Prefix><IsTruncated>{truncated}</IsTruncated>"
+        );
+        if let (true, Listings::Paged, Some((last, _))) = (truncated, listings, page.last()) {
+            let _ = write!(xml, "<NextContinuationToken>{last}</NextContinuationToken>");
+        }
+        for (key_in_bucket, obj) in page {
+            let times = *state.times.read().unwrap();
+            let modified = times
+                .render(obj.stored_at, Format::DateTime)
+                .map_or_else(String::new, |t| format!("<LastModified>{t}</LastModified>"));
+            let size = match listings {
+                Listings::NoSize => String::new(),
+                _ => format!("<Size>{}</Size>", obj.bytes.len()),
+            };
+            let _ = write!(
+                xml,
+                "<Contents><Key>{key_in_bucket}</Key>{modified}<ETag>{}</ETag>{size}</Contents>",
+                obj.etag,
+            );
         }
         xml.push_str("</ListBucketResult>");
         return http_response(
@@ -574,12 +600,14 @@ async fn s3_conditional_writes_lease_fencing_and_anonymized_paths() {
         .unwrap();
     assert_eq!(l3.lease().epoch, 3);
 
+    let start = FlushStart::sample(&store, &ws).await.unwrap();
     let outcome = mgr
         .flush_or_fence(
             &kp_a,
             Some(grant_a),
             &held_by_a,
             Blake3Digest::hash(b"orphan"),
+            &start,
         )
         .await
         .unwrap();
@@ -596,7 +624,7 @@ async fn s3_conditional_writes_lease_fencing_and_anonymized_paths() {
             let accepted = authority.quarantine(&quarantine_key, &stored).unwrap();
             assert_eq!(*accepted.record(), *quarantine);
         }
-        FlushOutcome::Flushed { .. } => panic!("expected 412 fencing"),
+        other => panic!("expected 412 fencing, got {other:?}"),
     }
 
     // An hour later the grants have expired; the lease is still accepted by its storage time.
@@ -644,11 +672,22 @@ async fn s3_git_lock_contention_and_stale_ttl_recovery() {
 
     // After GIT_LOCK_TTL_SECONDS, stale lock is atomically replaced via If-Match.
     srv.advance(1);
-    let (new_lock, _) = locks.acquire(&root, None, ep_b, &ws).await.unwrap();
-    assert_eq!(new_lock.acquired_at, START + GIT_LOCK_TTL_SECONDS);
-    assert_eq!(new_lock.holder, ep_b);
-    locks.release().await.unwrap();
-    assert!(store.get(s3_keys::git_lock()).await.unwrap().is_none());
+    let held = locks.acquire(&root, None, ep_b, &ws).await.unwrap();
+    assert_eq!(held.lock().acquired_at, START + GIT_LOCK_TTL_SECONDS);
+    assert_eq!(held.lock().holder, ep_b);
+
+    // Renewal and release replace the object they know, and delete nothing.
+    let before = srv.logged_requests().len();
+    let renewed = locks.renew(&root, None, &held).await.unwrap();
+    locks.release(&root, None, &renewed).await.unwrap();
+    let requests = srv.logged_requests().split_off(before);
+    let puts: Vec<_> = requests.iter().filter(|r| r.method == "PUT").collect();
+    let conditions: Vec<_> = puts.iter().map(|r| r.if_match.as_deref()).collect();
+    assert_eq!(conditions, [Some(held.etag()), Some(renewed.etag())]);
+    assert!(requests.iter().all(|r| r.method != "DELETE"));
+    let stored = store.get_record(s3_keys::git_lock()).await.unwrap();
+    let ended = authority.git_lock(&stored.unwrap()).unwrap().into_record();
+    assert_eq!(ended.expires_at, ended.acquired_at + 1);
 }
 
 #[tokio::test]
@@ -759,6 +798,34 @@ async fn s3_prefix_scoping_list_delete_and_not_found() {
     store.delete("peers/aaa.sealed").await.unwrap();
     store.delete("peers/aaa.sealed").await.unwrap(); // idempotent
     assert_eq!(store.list("peers/").await.unwrap().len(), 1);
+}
+
+/// Whoever deletes what a listing does not name must never see a part of it as the whole.
+#[tokio::test]
+async fn s3_listings_are_complete_or_fail() {
+    let srv = MockS3Server::start().await;
+    let store = srv.store("test-bucket", "space").await;
+    let keys = ["leases/a.sealed", "leases/b.sealed", "leases/c.sealed"];
+    for key in keys {
+        let any = PutCondition::Unconditional;
+        store.put(key, b"lease".to_vec(), any).await.unwrap();
+    }
+    for (listings, complete) in [
+        (Listings::OnePage, true),
+        (Listings::Paged, true),
+        (Listings::CutOff, false),
+        (Listings::NoSize, false),
+    ] {
+        *srv.state.listings.write().unwrap() = listings;
+        let listed = store.list("leases/").await;
+        if complete {
+            let listed: Vec<String> = listed.unwrap().into_iter().map(|m| m.key).collect();
+            assert_eq!(listed, keys, "{listings:?}");
+        } else {
+            let err = listed.unwrap_err();
+            assert!(matches!(err, SpaceError::Storage { .. }), "{err}");
+        }
+    }
 }
 
 #[tokio::test]

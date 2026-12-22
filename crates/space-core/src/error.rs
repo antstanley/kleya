@@ -250,6 +250,26 @@ pub enum SpaceError {
         source: BoxError,
     },
 
+    /// A flush could not commit a snapshot whose content is certain to be stored.
+    ///
+    /// Local data is kept and the next flush uploads it again.
+    #[error("flush of workspace '{workspace}' is incomplete, local edits are kept: {reason}")]
+    FlushIncomplete {
+        /// Workspace handle.
+        workspace: WorkspaceName,
+        /// What could not be read, stored or confirmed.
+        reason: String,
+    },
+
+    /// Garbage collection stopped because it could not tell what is still referenced.
+    #[error("garbage collection stopped after deleting {deleted} objects: {reason}")]
+    GcStopped {
+        /// Objects this run had already deleted.
+        deleted: u64,
+        /// Why it stopped, naming the object key.
+        reason: String,
+    },
+
     /// Local filesystem or transport I/O error.
     #[error("io error: {0}")]
     Io(#[from] std::io::Error),
@@ -296,6 +316,8 @@ impl SpaceError {
             Self::Serialization { .. }
             | Self::Compression { .. }
             | Self::IntegrityMismatch { .. }
+            | Self::FlushIncomplete { .. }
+            | Self::GcStopped { .. }
             | Self::Io(_) => SpaceExitCode::Io,
         }
     }
@@ -350,6 +372,23 @@ mod tests {
             70
         );
     }
+
+    #[test]
+    fn an_incomplete_flush_and_a_stopped_collection_exit_74() {
+        let flush = SpaceError::FlushIncomplete {
+            workspace: WorkspaceName::new("agent-1").unwrap(),
+            reason: "'data/input.bin' cannot be read".into(),
+        };
+        assert_eq!(flush.exit_code().code(), 74);
+        assert!(flush.to_string().contains("data/input.bin"));
+        let gc = SpaceError::GcStopped {
+            deleted: 3,
+            reason: "'leases/ws-00.sealed' cannot be verified".into(),
+        };
+        assert_eq!(gc.exit_code().code(), 74);
+        assert!(gc.to_string().contains("after deleting 3 objects"));
+    }
+
     #[test]
     fn record_refusals_exit_2_and_name_the_repair() {
         let time = SpaceError::RecordTimeRejected {

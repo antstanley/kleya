@@ -1,21 +1,25 @@
 //! Cold-chunk hydration for `space-nfs`: authenticated mesh peers first, then a single
 //! S3 `Range GET` per chunk against cached `.spack` packlet headers.
 
-use crate::mesh::Mesh;
+use crate::{
+    mesh::Mesh,
+    packlets::{is_damage, parse_digest_key, read_packlet_header},
+};
 use async_trait::async_trait;
 use space_core::{
     crypto::{s3_keys, SpaceDomainKeys},
-    limits::{AEAD_SALT_BYTES, PACKLET_PREFIX_BYTES},
+    limits::AEAD_SALT_BYTES,
     model::{Blake3Digest, PackletIndexEntry},
-    packlet::{decode_chunk_frame, decode_header, parse_prefix},
-    ports::ObjectStore,
+    packlet::decode_chunk_frame,
+    ports::{ObjectMeta, ObjectStore},
     Result, SpaceError,
 };
 use space_nfs::ChunkHydrator;
 use std::{
     collections::{BTreeMap, BTreeSet},
-    sync::{Arc, Mutex, PoisonError, RwLock},
+    sync::{Arc, Mutex, MutexGuard, PoisonError, RwLock},
 };
+use tracing::warn;
 
 /// Maximum chunk locations retained in the in-memory packlet index.
 pub const PACKLET_INDEX_ENTRIES_MAX: usize = 1_000_000;
@@ -28,11 +32,42 @@ struct ChunkLocation {
     entry: PackletIndexEntry,
 }
 
+/// Result of reading one chunk at the location the index has for it.
+enum Lookup {
+    /// Verified chunk bytes.
+    Found(Vec<u8>),
+    /// No indexed packlet holds the chunk.
+    NotIndexed,
+    /// The packlet at this key held the chunk and no longer exists.
+    PackletGone(String),
+}
+
+/// What has been learned from packlet headers. One lock guards both parts, so that a packlet
+/// never counts as read while its chunks are not in the index.
+#[derive(Default)]
+struct Known {
+    chunks: BTreeMap<Blake3Digest, ChunkLocation>,
+    packlets: BTreeSet<Blake3Digest>,
+}
+
+impl Known {
+    /// Forget the packlet at `gone` and all that are not in `listed`, and have every other header
+    /// read again: a chunk has one location here, so what else holds it is not known.
+    fn start_again(&mut self, gone: &str, listed: &[ObjectMeta]) {
+        let stored = listed.iter().map(|meta| meta.key.as_str());
+        let stored: BTreeSet<&str> = stored.filter(|key| *key != gone).collect();
+        self.chunks.retain(|_, at| stored.contains(at.key.as_str()));
+        self.packlets.clear();
+    }
+}
+
 /// Chunk → `.spack` frame location index populated from decrypted packlet headers.
 #[derive(Default)]
 pub struct PackletIndex {
-    entries: Mutex<BTreeMap<Blake3Digest, ChunkLocation>>,
-    known_packlets: Mutex<BTreeSet<Blake3Digest>>,
+    known: Mutex<Known>,
+    /// Held while the listing is read and indexed. Without it, one read could forget what another
+    /// has just indexed, which would then report a stored chunk as missing.
+    discovery: tokio::sync::Mutex<()>,
 }
 
 impl PackletIndex {
@@ -42,25 +77,19 @@ impl PackletIndex {
         Self::default()
     }
 
+    fn known(&self) -> MutexGuard<'_, Known> {
+        self.known.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
     /// Clear all indexed chunk and packlet locations (called on unmount / grant expiry).
     pub fn clear(&self) {
-        self.entries
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .clear();
-        self.known_packlets
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .clear();
+        *self.known() = Known::default();
     }
 
     /// Number of indexed chunks.
     #[must_use]
     pub fn len(&self) -> usize {
-        self.entries
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .len()
+        self.known().chunks.len()
     }
 
     /// Whether the index is empty.
@@ -77,58 +106,30 @@ impl PackletIndex {
         packlet: &Blake3Digest,
     ) -> Result<usize> {
         let key = s3_keys::packlet(packlet);
-        let last_prefix = u64::try_from(PACKLET_PREFIX_BYTES - 1).unwrap_or(39);
-        let prefix = store
-            .get_range(&key, 0, last_prefix)
-            .await?
-            .ok_or_else(|| SpaceError::NotFound { key: key.clone() })?;
-        let (header_len, salt) = parse_prefix(&prefix)?;
-        if header_len == 0 {
-            return Err(SpaceError::Validation {
-                reason: "packlet header_len must be non-zero".into(),
-            });
-        }
-        let start = u64::try_from(PACKLET_PREFIX_BYTES).unwrap_or(40);
-        let end = start
-            .checked_add(u64::from(header_len) - 1)
-            .ok_or_else(|| SpaceError::Validation {
-                reason: "packlet header range overflow".into(),
-            })?;
-        let header_bytes = store
-            .get_range(&key, start, end)
-            .await?
-            .ok_or_else(|| SpaceError::NotFound { key: key.clone() })?;
-        let header = decode_header(keys, &salt, &header_bytes)?;
-        if header.packlet_blake3 != *packlet {
-            return Err(SpaceError::IntegrityMismatch {
-                expected: packlet.to_hex(),
-                actual: header.packlet_blake3.to_hex(),
-            });
-        }
-        let mut map = self.entries.lock().unwrap_or_else(PoisonError::into_inner);
-        if map.len() + header.entries.len() > PACKLET_INDEX_ENTRIES_MAX {
+        let read = read_packlet_header(store, keys, &key, packlet, None).await?;
+        let (salt, header) = (read.salt, read.header);
+        let mut known = self.known();
+        let new = header.entries.iter();
+        let new = new.filter(|entry| !known.chunks.contains_key(&entry.chunk));
+        let bytes = known.chunks.len() + new.count();
+        if bytes > PACKLET_INDEX_ENTRIES_MAX {
             return Err(SpaceError::PayloadTooLarge {
                 kind: "packlet index",
-                bytes: map.len() + header.entries.len(),
+                bytes,
                 max: PACKLET_INDEX_ENTRIES_MAX,
             });
         }
         for (index, entry) in header.entries.iter().enumerate() {
-            map.insert(
-                entry.chunk,
-                ChunkLocation {
-                    key: key.clone(),
-                    salt,
-                    index,
-                    entry: entry.clone(),
-                },
-            );
+            let location = ChunkLocation {
+                key: key.clone(),
+                salt,
+                index,
+                entry: entry.clone(),
+            };
+            known.chunks.insert(entry.chunk, location);
         }
-        drop(map);
-        self.known_packlets
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .insert(*packlet);
+        known.packlets.insert(*packlet);
+        debug_assert!(known.chunks.len() <= PACKLET_INDEX_ENTRIES_MAX);
         Ok(header.entries.len())
     }
 
@@ -139,14 +140,21 @@ impl PackletIndex {
         keys: &SpaceDomainKeys,
         digest: &Blake3Digest,
     ) -> Result<Option<Vec<u8>>> {
-        let loc = self
-            .entries
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .get(digest)
-            .cloned();
+        Ok(match self.lookup(store, keys, digest).await? {
+            Lookup::Found(bytes) => Some(bytes),
+            Lookup::NotIndexed | Lookup::PackletGone(_) => None,
+        })
+    }
+
+    async fn lookup(
+        &self,
+        store: &dyn ObjectStore,
+        keys: &SpaceDomainKeys,
+        digest: &Blake3Digest,
+    ) -> Result<Lookup> {
+        let loc = self.known().chunks.get(digest).cloned();
         let Some(loc) = loc else {
-            return Ok(None);
+            return Ok(Lookup::NotIndexed);
         };
         if loc.entry.frame_len == 0 {
             return Err(SpaceError::Validation {
@@ -164,40 +172,52 @@ impl PackletIndex {
             .get_range(&loc.key, loc.entry.frame_offset, end)
             .await?
         else {
-            return Ok(None);
+            return Ok(Lookup::PackletGone(loc.key));
         };
-        decode_chunk_frame(keys, &loc.salt, loc.index, &loc.entry, &frame).map(Some)
+        decode_chunk_frame(keys, &loc.salt, loc.index, &loc.entry, &frame).map(Lookup::Found)
     }
 
     /// Hydrate `digest` via a single `Range GET`, lazily indexing any newly uploaded
     /// `packlets/*.spack` headers via `Range GET` if `digest` is not yet indexed.
+    ///
+    /// If the indexed packlet no longer exists, the index is rebuilt from the current listing
+    /// and the chunk looked up once more, because another packlet may still hold it.
     pub async fn fetch_or_discover(
         &self,
         store: &dyn ObjectStore,
         keys: &SpaceDomainKeys,
         digest: &Blake3Digest,
     ) -> Result<Option<Vec<u8>>> {
-        if let Some(found) = self.fetch(store, keys, digest).await? {
-            return Ok(Some(found));
+        if let Lookup::Found(bytes) = self.lookup(store, keys, digest).await? {
+            return Ok(Some(bytes));
         }
-        for obj in store.list("packlets/").await? {
-            let Some(hex) = obj
-                .key
-                .strip_prefix("packlets/")
-                .and_then(|s| s.strip_suffix(".spack"))
-            else {
+        let _discovery = self.discovery.lock().await;
+        // Whoever held the lock before may have indexed the chunk.
+        let gone = match self.lookup(store, keys, digest).await? {
+            Lookup::Found(bytes) => return Ok(Some(bytes)),
+            Lookup::NotIndexed => None,
+            Lookup::PackletGone(key) => Some(key),
+        };
+        let listed = store.list("packlets/").await?;
+        if let Some(gone) = gone {
+            self.known().start_again(&gone, &listed);
+        }
+        for obj in listed {
+            let Some(packlet_digest) = parse_digest_key(&obj.key, "packlets/", ".spack") else {
                 continue;
             };
-            let Ok(packlet_digest) = Blake3Digest::from_hex(hex) else {
+            if self.known().packlets.contains(&packlet_digest) {
                 continue;
-            };
-            let already_known = self
-                .known_packlets
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .contains(&packlet_digest);
-            if !already_known {
-                let _ = self.index_packlet(store, keys, &packlet_digest).await?;
+            }
+            match self.index_packlet(store, keys, &packlet_digest).await {
+                Ok(_) => {}
+                // Collected since it was listed, or damaged: other packlets still count.
+                // A full index is neither, and must not be mistaken for a missing chunk.
+                Err(err @ SpaceError::PayloadTooLarge { .. }) => return Err(err),
+                Err(err) if matches!(err, SpaceError::NotFound { .. }) || is_damage(&err) => {
+                    warn!(key = %obj.key, error = %err, "packlet skipped");
+                }
+                Err(err) => return Err(err),
             }
         }
         self.fetch(store, keys, digest).await
@@ -271,8 +291,108 @@ mod tests {
     use space_core::{
         fakes::InMemoryObjectStore,
         packlet::PackletBuilder,
-        ports::{PutCondition, SystemClock},
+        ports::{ObjectData, PutCondition, StoredRecord, SystemClock},
     };
+    use std::{
+        sync::atomic::{AtomicU32, Ordering},
+        time::Duration,
+    };
+
+    /// Store whose first listing arrives after 2 s, and whose range requests for the packlet with
+    /// the last key take 4 s.
+    struct Slow {
+        inner: InMemoryObjectStore,
+        listings: AtomicU32,
+    }
+
+    #[async_trait]
+    impl ObjectStore for Slow {
+        async fn get(&self, key: &str) -> Result<Option<ObjectData>> {
+            self.inner.get(key).await
+        }
+
+        async fn get_record(&self, key: &str) -> Result<Option<StoredRecord>> {
+            self.inner.get_record(key).await
+        }
+
+        async fn server_time_unix(&self) -> Result<u64> {
+            self.inner.server_time_unix().await
+        }
+
+        async fn get_range(&self, key: &str, start: u64, end: u64) -> Result<Option<Vec<u8>>> {
+            let listed = self.inner.list("packlets/").await?;
+            if listed.last().is_some_and(|last| last.key == key) {
+                tokio::time::sleep(Duration::from_secs(4)).await;
+            }
+            self.inner.get_range(key, start, end).await
+        }
+
+        async fn put(&self, key: &str, body: Vec<u8>, condition: PutCondition) -> Result<String> {
+            self.inner.put(key, body, condition).await
+        }
+
+        async fn delete(&self, key: &str) -> Result<()> {
+            self.inner.delete(key).await
+        }
+
+        async fn list(&self, prefix: &str) -> Result<Vec<ObjectMeta>> {
+            let listed = self.inner.list(prefix).await;
+            if self.listings.fetch_add(1, Ordering::SeqCst) == 0 {
+                tokio::time::sleep(Duration::from_secs(2)).await;
+            }
+            listed
+        }
+    }
+
+    /// Store `chunk` in a packlet of its own and return the packlet's digest.
+    async fn put_packlet(
+        store: &InMemoryObjectStore,
+        keys: &SpaceDomainKeys,
+        chunk: &[u8],
+    ) -> Blake3Digest {
+        let mut builder = PackletBuilder::new();
+        let digest = Blake3Digest::hash(chunk);
+        builder.push_chunk(digest, chunk.to_vec()).unwrap();
+        let packlet = builder.finish(keys).unwrap();
+        let key = s3_keys::packlet(&packlet.packlet_blake3);
+        let any = PutCondition::Unconditional;
+        store.put(&key, packlet.bytes, any).await.unwrap();
+        packlet.packlet_blake3
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_read_that_starts_again_does_not_make_another_miss_its_chunk() {
+        let keys = SpaceDomainKeys::derive_from_master(&[2; 32]);
+        let inner = InMemoryObjectStore::new(Arc::new(SystemClock));
+        let index = PackletIndex::new();
+        let gone = put_packlet(&inner, &keys, &[1; 9_000]).await;
+        index.index_packlet(&inner, &keys, &gone).await.unwrap();
+        inner.delete(&s3_keys::packlet(&gone)).await.unwrap();
+        let store = Slow {
+            inner,
+            listings: AtomicU32::new(0),
+        };
+
+        let gone = Blake3Digest::hash(&[1; 9_000]);
+        let starts_again = index.fetch_or_discover(&store, &keys, &gone);
+        // The other read is of a packlet that is stored after the listing was made, and before
+        // it arrives.
+        let discovers = async {
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            let mut stored = Vec::new();
+            for chunk in [vec![2; 9_000], vec![3; 9_000]] {
+                stored.push((put_packlet(&store.inner, &keys, &chunk).await, chunk));
+            }
+            stored.sort();
+            let digest = Blake3Digest::hash(&stored[0].1);
+            let found = index.fetch_or_discover(&store, &keys, &digest).await;
+            assert_eq!(found.unwrap().as_ref(), Some(&stored[0].1));
+        };
+        let (missing, ()) = tokio::join!(starts_again, discovers);
+        assert_eq!(missing.unwrap(), None);
+        // Afterwards the index knows both packlets that are left, and nothing else.
+        assert_eq!(index.len(), 2);
+    }
 
     #[tokio::test]
     async fn packlet_index_hydrates_single_chunk_with_range_reads() {
@@ -325,5 +445,39 @@ mod tests {
             .index_packlet(&store, &other, &packlet.packlet_blake3)
             .await
             .is_err());
+    }
+
+    #[tokio::test]
+    async fn a_chunk_survives_the_loss_of_one_of_two_packlets_that_hold_it() {
+        let keys = SpaceDomainKeys::derive_from_master(&[2; 32]);
+        let store = InMemoryObjectStore::new(Arc::new(SystemClock));
+        let shared = b"in both packlets ".repeat(500);
+        let shared_digest = Blake3Digest::hash(&shared);
+        let index = PackletIndex::new();
+        let mut packlets = Vec::new();
+        for other in [b"first ".repeat(900), b"second ".repeat(900)] {
+            let mut builder = PackletBuilder::new();
+            for chunk in [shared.clone(), other] {
+                builder
+                    .push_chunk(Blake3Digest::hash(&chunk), chunk)
+                    .unwrap();
+            }
+            let packlet = builder.finish(&keys).unwrap();
+            let digest = packlet.packlet_blake3;
+            let any = PutCondition::Unconditional;
+            let key = s3_keys::packlet(&digest);
+            store.put(&key, packlet.bytes, any).await.unwrap();
+            index.index_packlet(&store, &keys, &digest).await.unwrap();
+            packlets.push(key);
+        }
+
+        // The index points to the packlet that was read last.
+        store.delete(&packlets[1]).await.unwrap();
+        let found = index.fetch_or_discover(&store, &keys, &shared_digest);
+        assert_eq!(found.await.unwrap(), Some(shared));
+        store.delete(&packlets[0]).await.unwrap();
+        let found = index.fetch_or_discover(&store, &keys, &shared_digest);
+        assert_eq!(found.await.unwrap(), None);
+        assert!(index.is_empty());
     }
 }
