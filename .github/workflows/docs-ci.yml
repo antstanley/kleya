@@ -69,12 +69,18 @@ jobs:
             apps/website/dist/reference/e2e-aws/index.html \
             apps/website/dist/llms.txt \
             apps/website/dist/getting-started.md \
-            apps/website/dist/assets/architecture.svg; do
+            apps/website/dist/assets/architecture.svg \
+            apps/website/dist/fonts/NordwandMono-Regular.woff2 \
+            apps/website/dist/fonts/NordwandMono-SemiBold.woff2 \
+            apps/website/dist/fonts/NordwandMono-Bold.woff2 \
+            apps/website/dist/fonts/NordwandMono-LICENSE.txt; do
             if [ ! -s "$f" ]; then
               echo "error: expected non-empty build artifact missing: $f" >&2
               exit 1
             fi
           done
+      - name: Run headless Chrome UI tests
+        run: pnpm --dir apps/website test:ui
 
   actions-lock:
     name: Actions lockfile

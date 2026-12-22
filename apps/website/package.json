@@ -12,6 +12,7 @@
     "preview": "astro preview",
     "typecheck": "node scripts/sync-docs.mjs && astro sync && tsc --noEmit",
     "test": "node --test scripts/sync-docs.test.mjs",
+    "test:ui": "node --test scripts/ui.test.mjs",
     "lint": "oxlint --deny-warnings",
     "format": "oxfmt",
     "format:check": "oxfmt --check"

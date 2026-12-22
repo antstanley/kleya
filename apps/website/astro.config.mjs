@@ -16,11 +16,6 @@ export default defineConfig({
       components: {
         MarkdownContent: "./src/components/MarkdownContent.astro",
       },
-      logo: {
-        light: "./src/assets/logo-light.svg",
-        dark: "./src/assets/logo-dark.svg",
-        alt: "",
-      },
       customCss: ["./src/styles/custom.css"],
       expressiveCode: {
         shiki: {

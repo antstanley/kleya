@@ -8,6 +8,7 @@
     "docs:dev": "pnpm --dir apps/website dev",
     "docs:build": "pnpm --dir apps/website build",
     "docs:check": "pnpm --dir apps/website test && pnpm --dir apps/website lint && pnpm --dir apps/website format:check && pnpm --dir apps/website typecheck && pnpm --dir apps/website build",
+    "docs:test:ui": "pnpm --dir apps/website test:ui",
     "blogwright:check": "node scripts/check-blogwright-config.mjs && pnpm exec blogwright plugin list"
   },
   "devDependencies": {

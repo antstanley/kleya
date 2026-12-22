@@ -1,137 +1,83 @@
 ---
-title: Post-quantum Nodes & Spaces
+title: kleya
 description: Modular, post-quantum-secured remote development Nodes and encrypted, sparse S3-backed Spaces over outbound iroh QUIC tunnels — with zero SSH and zero FUSE.
 template: splash
 editUrl: false
 hero:
-  title: Post-quantum Nodes & Spaces
-  tagline: Launch and control remote development Nodes and mount encrypted, sparse S3-backed Spaces over outbound iroh QUIC tunnels — zero SSH, zero inbound ports, zero FUSE.
-  actions:
-    - text: Get started
-      link: /getting-started/
-      icon: right-arrow
-      variant: primary
-    - text: CLI Reference
-      link: /reference/cli/
-      variant: secondary
+  title: kleya
+  tagline: Unleash your agents.
 ---
 
-<section class="kleya-band kleya-install-panel" aria-labelledby="install-heading">
-  <div class="kleya-install-header">
-    <h2 id="install-heading">Install Kleya</h2>
-    <p class="kleya-install-release">Current prerelease: <code>v0.1.0-rc.7</code> · installs <code>kleya</code> and <code>kleyad</code> from <code>dl.kleya.dev</code></p>
-  </div>
+<section class="kleya-band kleya-install-panel" aria-label="Install Kleya">
 
-```bash
+```bash frame="none"
 curl --proto '=https' --tlsv1.2 -LsSf https://dl.kleya.dev/install.sh | bash -s -- --pre
 ```
 
-  <p class="kleya-install-meta">
-    Supports Linux (<code>x86_64</code>, <code>aarch64</code>, glibc &ge; 2.34) and Apple Silicon macOS (<code>aarch64</code>).
-    Every release ships a <code>blake3.sum</code> digest manifest and Sigstore Cosign signatures for independent
-    verification with <code>b3sum</code> and <code>cosign</code>; <code>kleya update</code> enforces TLS 1.3
-    (<code>X25519MLKEM768</code> preferred) and BLAKE3 verification with zero SHA-256 fallback.
-    See <a href="/getting-started/">Getting Started</a> for capabilities, AWS Nodes, bare-metal enrollment, and Spaces.
-  </p>
-</section>
-
-<section class="kleya-band" aria-labelledby="pillars-heading">
-  <h2 id="pillars-heading">Four isolated subsystems</h2>
-  <div class="kleya-pillar-grid">
-    <article class="kleya-pillar-card">
-      <p class="kleya-pillar-label">Core · <code>kleyad</code></p>
-      <h3>Zero-cloud networking &amp; capability bus</h3>
+  <div class="kleya-feature-grid">
+    <a class="kleya-feature-card" href="/guides/nodes/">
+      <h3>Nodes</h3>
       <p>
-        Single headless daemon owning the host's <code>Ed25519</code> + <code>ML-DSA-65</code> identity and sole
-        <code>iroh</code> QUIC endpoint. Multiplexes <code>kleya/core/1</code>, <code>kleya/node/1</code>, and
-        <code>kleya/space/1</code> over owner-only <code>0600</code> Unix domain sockets with zero cloud SDK dependencies.
+        {"Launch on-demand cloud dev boxes or connect your own Linux and Mac machines over a private, encrypted mesh with no SSH, no open ports, and no VPNs to maintain. Give yourself and your coding agents fast, isolated compute wherever you work."}
       </p>
-      <a class="kleya-pillar-link" href="/architecture/">Read Architecture &rarr;</a>
-    </article>
+      <span class="kleya-feature-link">Read the Nodes guide &rarr;</span>
+    </a>
 
-    <article class="kleya-pillar-card">
-      <p class="kleya-pillar-label">Nodes · <code>kleya-noded</code> &amp; <code>kleya-node-aws</code></p>
-      <h3>Cloud EC2 &amp; bare-metal execution</h3>
+    <a class="kleya-feature-card" href="/guides/spaces/">
+      <h3>Spaces</h3>
       <p>
-        Provision Amazon Linux 2023 EC2 Nodes with encrypted root EBS, zero-ingress security groups, masked SSH, and
-        KMS secret enrollment — or enroll bare-metal Linux, macOS, and container hosts. Run atomic machine configs,
-        snapshotted jobs, PTY coding harnesses, and resumable BLAKE3 file copies.
+        {"Mount an encrypted, S3-backed workspace on your laptop and every remote Node like a normal local folder — no FUSE or kernel extensions required. Your code stays in sync everywhere while heavy build folders stay local and fast, letting agents work in parallel without conflicts."}
       </p>
-      <a class="kleya-pillar-link" href="/guides/nodes/">Read Nodes Guide &rarr;</a>
-    </article>
-
-    <article class="kleya-pillar-card">
-      <p class="kleya-pillar-label">Spaces · <code>kleya-spaced</code></p>
-      <h3>Encrypted S3 workspaces over loopback NFSv3</h3>
-      <p>
-        Mount client-side-encrypted, sparse S3-compatible workspaces (AWS S3, Cloudflare R2, Tigris, MinIO) via
-        pure-Rust loopback NFSv3 — no FUSE or kernel extensions. Coordinates exclusive <code>jj</code>/<code>git</code>
-        workspace leases, <code>.spaceignore</code> local scratch, immutable artifacts, and unattended hybrid commit signing.
-      </p>
-      <a class="kleya-pillar-link" href="/guides/spaces/">Read Spaces Guide &rarr;</a>
-    </article>
-
-    <article class="kleya-pillar-card">
-      <p class="kleya-pillar-label">Security · PQC &amp; BLAKE3</p>
-      <h3>Defense-in-depth post-quantum cryptography</h3>
-      <p>
-        Hybrid <code>Ed25519 + ML-DSA-65</code> signatures on host identities, Space manifests, grants, and
-        <code>kleya-session-v2</code> credential pins; <code>ML-KEM-768</code> + <code>BLAKE3-XOF</code> pairing and
-        subkey delivery; <code>ChaCha20-Poly1305</code> storage encryption; and isolated credential boundaries.
-      </p>
-      <a class="kleya-pillar-link" href="/guides/credentials/">Read Credentials Guide &rarr;</a>
-    </article>
+      <span class="kleya-feature-link">Read the Spaces guide &rarr;</span>
+    </a>
 
   </div>
-</section>
 
-<section class="kleya-band" aria-labelledby="topology-heading">
-  <h2 id="topology-heading">System architecture</h2>
-  <figure class="kleya-arch-figure">
-    <div class="kleya-arch-canvas">
-      <img
-        src="/assets/architecture.svg"
-        alt="Kleya modular architecture showing workstation CLI, kleyad Core daemon, kleya-spaced, Tier 2 plugins, outbound iroh QUIC mesh, remote Node daemons, cloud APIs, and S3-backed loopback NFSv3 mounts."
-        width="1600"
-        height="960"
-        loading="lazy"
-      />
-    </div>
-    <figcaption>
-      Each Tier 1 capability (<code>kleya-noded</code>, <code>kleya-spaced</code>) runs in its own
-      OS process over peer-credential-verified <code>AF_UNIX</code> sockets, while Tier 2 plugins (
-      <code>kleya-node-aws</code>, <code>kleya-enroll-aws</code>, <code>kleya-auth-*</code>) isolate
-      cloud SDKs and secret access into short-lived subprocesses.{" "}
-      <a href="/architecture/">Explore the full architecture &rarr;</a>
-    </figcaption>
-  </figure>
-</section>
+<table class="kleya-spec-table" aria-label="Kleya release and platform details">
+  <tbody>
+    <tr>
+      <th scope="row">Release</th>
+      <td>
+        <code>v0.1.0-rc.7</code> (prerelease) · <code>dl.kleya.dev</code>
+      </td>
+      <th scope="row">Binaries</th>
+      <td>
+        <code>kleya</code>, <code>kleyad</code> (<code>{"--with spaces,nodes,aws,enroll-aws"}</code>
+        )
+      </td>
+    </tr>
+    <tr>
+      <th scope="row">Platforms</th>
+      <td>
+        Linux (<code>x86_64</code>, <code>aarch64</code>, glibc &ge; 2.34) · macOS (
+        <code>aarch64</code>)
+      </td>
+      <th scope="row">Transport</th>
+      <td>
+        Outbound <code>iroh</code> QUIC · zero SSH · zero FUSE
+      </td>
+    </tr>
+    <tr>
+      <th scope="row">Verification</th>
+      <td>
+        <code>blake3.sum</code> (<code>b3sum</code>) + Sigstore (<code>cosign</code>) · no SHA-256
+        fallback
+      </td>
+      <th scope="row">Updates</th>
+      <td>
+        <code>kleya update</code> over TLS 1.3 (<code>X25519MLKEM768</code>)
+      </td>
+    </tr>
+  </tbody>
+</table>
 
-<section class="kleya-band kleya-agent-panel" aria-labelledby="agents-heading">
-  <div class="kleya-agent-col">
-    <h2 id="agents-heading">Built for coding agents</h2>
-    <p>
-      Every page in this documentation is published as clean Markdown by appending <code>.md</code> to its URL path
-      (for example, <a href="/getting-started.md"><code>/getting-started.md</code></a>,
-      <a href="/guides/nodes.md"><code>/guides/nodes.md</code></a>, or
-      <a href="/reference/cli.md"><code>/reference/cli.md</code></a>). Start from the complete index at
-      <a href="/llms.txt"><code>/llms.txt</code></a>.
-    </p>
-    <p>
-      All <code>kleya</code> list and status commands emit versioned <code>--json</code> envelopes on stdout while
-      routing diagnostics and prompts strictly to stderr.
-    </p>
-  </div>
-  <div class="kleya-agent-col">
-    <h2>Install the companion skill</h2>
-    <p>
-      Install the packaged <code>using-kleya</code> skill for Claude Code, Cursor, OpenCode, and Codex so coding
-      agents drive Kleya Nodes and Spaces natively:
-    </p>
-
-```bash
-curl --proto '=https' --tlsv1.2 -fsSL https://dl.kleya.dev/install-skill.sh | sh
-```
-
-  </div>
+  <nav class="kleya-docs-links" aria-label="Documentation">
+    <a href="/getting-started/">Getting Started</a> ·
+    <a href="/architecture/">Architecture</a> ·
+    <a href="/guides/nodes/">Nodes</a> ·
+    <a href="/guides/spaces/">Spaces</a> ·
+    <a href="/guides/credentials/">Credentials</a> ·
+    <a href="/reference/cli/">CLI Reference</a> ·
+    <a href="/llms.txt"><code>/llms.txt</code></a>
+  </nav>
 </section>
