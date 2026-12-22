@@ -1,6 +1,57 @@
 # Spaces Guide
 
-A **Space** is a client-side-encrypted, sparse S3-backed distributed workspace mounted locally via loopback **NFSv3** (zero FUSE, zero kernel extensions). Multiple hosts — your laptop and any number of remote Nodes — share one Git/Jujutsu repository, publish content-addressed artifacts, and work concurrently in isolated, exclusively leased workspaces while keeping heavy build outputs (`target/`, `node_modules/`) strictly local.
+Use **Spaces** when you want the same Git or Jujutsu repository available across your laptop and every remote Node like an ordinary local folder — without slow rsync loops, fragile FUSE kernel extensions, network-attached filesystem bills, or coding agents colliding in the same working tree. Spaces back your repository with client-side-encrypted S3-compatible object storage, keep heavy build directories (`target/`, `node_modules/`, `.venv/`) local and fast on NVMe, isolate each human or agent in its own leased workspace, and deliver short-lived credentials strictly in memory.
+
+Under the hood, a **Space** is a client-side-encrypted, sparse S3-backed distributed workspace mounted locally via loopback **NFSv3** (`127.0.0.1`) by `kleya-spaced` and synchronized peer-to-peer over `kleya/space/1` through `kleyad`.
+
+## Typical topologies
+
+### 1. Laptop + ephemeral cloud Nodes sharing one repository
+
+Edit code in your local editor on macOS or Linux while delegating heavy builds, test suites, or interactive agents to disposable AWS EC2 [Nodes](nodes.md). Metadata and source edits sync between peers over `kleya/space/1` and persist to encrypted S3 `.spack` packlets, while each host compiles into its own Slice 4 local scratch directory (`target/`, `node_modules/`).
+
+```text
+  Laptop (~/space/work)                      Remote EC2 Node (/home/ec2-user/space/work)
+  ┌──────────────────────────────┐           ┌──────────────────────────────────────────┐
+  │ Editor / CLI                 │           │ Coding agent / cargo / pnpm              │
+  │   └─ loopback NFSv3 (ws/main)│           │   └─ loopback NFSv3 (ws/agent-1)         │
+  │ kleya-spaced (redb + NVMe)   │◀═space/1═▶│ kleya-spaced (redb + NVMe local target/) │
+  └──────────────┬───────────────┘           └────────────────────┬─────────────────────┘
+                 │ encrypted .spack / .snap / leases              │
+                 └──────────────────▶ S3 / R2 / Tigris ◀──────────┘
+```
+
+### 2. Multi-agent parallel swarm on one Space
+
+Run multiple coding agents concurrently against the same repository without branch fights or worktree stomping. Each agent attaches its own leased workspace (`ws/agent-1`, `ws/agent-2`, `ws/agent-3`) backed by a monotonic `WorkspaceLease` epoch, signs its own commits via memory-only per-workspace hybrid keys, and publishes build or test outputs into immutable `artifacts/`.
+
+```text
+                          ┌── ws/agent-1 (epoch 1, Node A) ──┐
+  Shared Space (repo/) ───┼── ws/agent-2 (epoch 1, Node B) ──┼──▶ artifacts/ & shared/
+                          └── ws/main    (epoch 4, Laptop) ──┘
+```
+
+### 3. Multi-workstation personal sync across any S3-compatible store
+
+Mount the same Space across your personal MacBook, Linux desktop, and lab server using AWS S3, Cloudflare R2, Tigris, or self-hosted MinIO. Because every snapshot, `.spack` packlet, control record, and S3 object key is encrypted and anonymized client-side with `ChaCha20-Poly1305` and `BLAKE3`, the storage provider never sees plaintext source code, workspace names, or peer topology.
+
+### 4. Offline-tolerant travel and intermittent links
+
+Continue reading cached files and editing your leased workspace while offline using `kleya-spaced`'s `k_local`-encrypted `redb` metadata store and local NVMe upper extents. Use `--lease-mode strict` (default, fences after 120s without S3) when preventing divergence matters most, or `--lease-mode optimistic` to keep editing offline with safe `ws/.quarantine/` preservation if another host takes over your workspace.
+
+## Available plugins, storage backends, and adapters
+
+Spaces are decoupled from compute providers (Spaces crates never depend on `node-core` or cloud compute SDKs) and compose cleanly across four pluggable layers:
+
+| Layer | Component / plugin | Available options | Role |
+|---|---|---|---|
+| **Tier 1 daemon** | `kleya-spaced` (`kleya/space/1`) | Shipped (`spaces` capability) | One process per mounted Space; registers on `kleyad.sock` with `auth_policy = "capability-e2e"` and an opaque 32-byte `route_key`, serves loopback `MOUNTv3`/`NFSv3`, and runs the S3 + peer sync engine. |
+| **Object store backend** | `space-s3` (`ObjectStore`) | AWS S3, Cloudflare R2, Tigris, MinIO, Ceph RGW | Any S3-compatible store supporting `If-Match`, `If-None-Match: "*"`, and HTTP `Range` GETs. Configured via `--bucket`, `--region`, `--endpoint-url`, and `--prefix`. |
+| **Root key store** | `--key-store` | `file` (`0600`), `macos-keychain`, `op` (1Password CLI), `windows-credential-manager` *(reserved)* | Holds the `< 400`-byte root `KeyEnvelope` strictly on the operator workstation; unlocked only by `kleya` CLI to mint time-bounded `SpaceGrant`s. |
+| **Session credential plugins & adapters** | Built-in + `kleya-auth-<preset>` | Built-in: `aws-sso` (`kleya-auth-aws`), `credsd`, `gh`, `gcloud`, `az`, `ssh-agent`, `op`, `macos-keychain`, `windows-credential-manager` (WSL bridge). Custom: `kleya-auth-<preset>` in trusted `bin_dir` or `KLEYA_SESSION_PROVIDER`. | Supplies verified, interactively approved, expiring credentials (`aws`, `github`, `agent`, `gcp`, `azure`, `cloudflare`, `git`) directly into `kleya-spaced` RAM — never written inside the NFS mount. |
+| **VCS engine** | `--vcs` | `both` *(default)*, `jj`, `git` | Manages isolated `ws/<ws>/` checkouts plus unattended per-`(workspace, epoch)` `mldsa65-ed25519` + OpenSSH `SSHSIG` commit signing. |
+
+See [Capabilities](capabilities.md) for how `kleya-spaced` integrates with `kleyad`'s Unix-socket bus and how to write custom `kleya-auth-<preset>` plugins, [Credentials Guide](credentials.md) for session preset rules, and [Networking & Encryption](networking.md) for the `kleya/space/1` post-quantum tunnel and S3 cryptographic hierarchy.
 
 ## Prerequisites & S3-compatible storage setup
 

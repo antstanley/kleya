@@ -1,8 +1,76 @@
 # Nodes Guide
 
-A **Node** is any machine running `kleyad` (Core) and `kleya-noded` (Nodes execution capability) paired with your controller workstation over post-quantum `kleya/core/1` and `kleya/node/1`.
+Use **Nodes** when you want fast, isolated remote compute for builds, tests, or coding agents without the operational burden of SSH keys, bastion hosts, open firewall ports, or VPNs. Every Node connects over outbound post-quantum-authenticated QUIC so ephemeral AWS EC2 spot instances, persistent homelab servers, Mac workstations, and containers all behave identically from one CLI — while your local credentials and keychains stay off the remote machine.
 
-Nodes work identically whether they are ephemeral **AWS EC2** instances provisioned by `kleya-node-aws` or persistent **bare-metal Linux, macOS, or container** hosts enrolled manually over iroh.
+Under the hood, a **Node** is any machine running `kleyad` (Core) and `kleya-noded` (Nodes execution capability) paired with your controller workstation over post-quantum `kleya/core/1` and `kleya/node/1`.
+
+## Typical topologies
+
+Because `kleyad` uses outbound-only QUIC with NAT traversal and relay fallback, Nodes fit a wide range of setups without changing your commands or network firewalls.
+
+### 1. Workstation + ephemeral AWS EC2 burst Nodes
+
+Spin up heavy ARM64 or x86_64 spot instances on demand for large compiles, integration tests, or agent runs, then terminate them when finished. `kleya-node-aws` creates a zero-ingress security group, masks SSH completely, and pairs automatically via IMDSv2 + KMS (`--enrollment secret`).
+
+```text
+  Laptop / Workstation                   AWS VPC (zero inbound ports, SSH masked)
+  ┌─────────────────────────┐            ┌───────────────────────────────────────┐
+  │ kleya CLI               │  EC2/KMS   │ EC2 Node (m8g.xlarge / c7g.4xlarge)   │
+  │  ├─ kleya-node-aws ─────┼───────────▶│  ├─ kleyad.service (iroh QUIC)        │
+  │  └─ kleyad ◀════════════╪════════════╪══╡  ├─ kleya-enroll-aws (boot once)   │
+  │                         │ kleya/core │  └─ kleya-noded.service (exec/PTY)    │
+  └─────────────────────────┘ kleya/node └───────────────────────────────────────┘
+```
+
+### 2. Persistent homelab, Mac mini, or bare-metal fleet
+
+Pair Linux servers, Mac Studios, or office desktops sitting behind residential NAT or corporate firewalls. No cloud provider plugin is required — enroll once with the host's 64-hex composite BLAKE3 fingerprint (`--enrollment fingerprint`) and connect from anywhere.
+
+```text
+  Laptop (anywhere)                      Home / Office NAT (no port forwarding)
+  ┌───────────────────┐                  ┌─────────────────────────────────────┐
+  │ kleya + kleyad    │◀══ direct UDP ══▶│ Mac Studio (kleyad + kleya-noded)   │
+  │                   │    or iroh relay │ Linux workstation (kleyad + noded)  │
+  └───────────────────┘                  └─────────────────────────────────────┘
+```
+
+### 3. Multi-agent parallel fleet with a shared Space
+
+Drive several remote Nodes concurrently from one workstation while every Node mounts the same encrypted [Space](spaces.md) on its own exclusively leased workspace (`ws/agent-1`, `ws/agent-2`, ...). Each agent runs in an isolated OS environment with local NVMe build caches and zero branch collisions.
+
+```text
+                       ┌── kleya/node/1 ──▶ Node A (kleya-noded + kleya-spaced: ws/agent-1)
+  Workstation (kleya) ─┼── kleya/node/1 ──▶ Node B (kleya-noded + kleya-spaced: ws/agent-2)
+                       └── kleya/node/1 ──▶ Node C (kleya-noded + kleya-spaced: ws/agent-3)
+                                               ▲            ▲            ▲
+                                               └──── kleya/space/1 + S3 ─┘
+```
+
+### 4. Headless container or CI runner Nodes
+
+Drop `kleyad` and `kleya-noded` into an unprivileged container or ephemeral runner using `--readiness immediate` (or a custom `command` readiness probe) to get interactive PTY debugging, structured `RemoteJob` execution, and resumable BLAKE3 artifact download without installing an SSH server inside the image.
+
+## Available plugins and extensibility
+
+Nodes are built on Kleya's two-tier plugin architecture so compute provisioning, workload attestation, readiness checks, and terminal multiplexers can be swapped without modifying Core (`kleyad`) or `kleya-cli`:
+
+| Extension point | Binary / interface | Built-in / shipped | Purpose |
+|---|---|---|---|
+| **Tier 1 execution daemon** | `kleya-noded` (`kleya/node/1`) | Shipped (`nodes` capability) | Runs on the remote host under `paired-controller-only` policy; handles `RemoteMachine`, `RemoteJob`, PTY/pipe `exec` & `harness`, `TerminalAdapter`, and resumable BLAKE3 `copy`. |
+| **Tier 2 compute provider** | `kleya-node-<provider>` (`node-provider/v1`) | **`kleya-node-aws`** (EC2/SSM/IAM/KMS/STS) | Runs short-lived on your workstation to launch, list, describe, seal enrollment secrets, and terminate cloud VMs. Drop any custom `kleya-node-<provider>` binary (Hetzner, GCP, Fly, Proxmox, Tart, Docker, internal cloud) into trusted `bin_dir`. |
+| **Tier 2 enrollment helper** | `kleya-enroll-<provider>` (`enroll-provider/v1`) | **`kleya-enroll-aws`** (IMDSv2 + KMS `Decrypt`) | Runs once on a cloud Node during `--enrollment secret` boot to attest instance identity and decrypt the 32-byte pairing secret without linking any cloud SDK into `kleyad`. |
+| **Readiness probe** | `NodeDaemonConfig.readiness` | `cloud-init`, `immediate`, `command` | Controls when `kleya-noded` answers `Ready(true)` — AL2023 `cloud-init` + zero-SSH check on EC2, instant readiness on bare-metal/macOS/containers, or any custom argv probe (5s timeout). |
+| **Terminal adapter** | `TerminalAdapter` JSON | Remote (`RemoteMachine.terminal`, e.g. `rex`) & local (`--local-adapter`) | Integrates persistent detached terminal multiplexers or desktop terminal launchers with `kleya node terminal`. |
+
+Inspect installed compute provider plugins and manage capabilities from the CLI:
+
+```bash
+kleya node provider list
+kleya node provider enable aws
+kleya cap list --node dev
+```
+
+For the full capability bus specification and instructions on building new capabilities or plugins, see the [Capabilities](capabilities.md) reference. For details on how `kleya/core/1` enrollment and `kleya/node/1` encryption work on the wire, see [Networking & Encryption](networking.md).
 
 ## AWS EC2 provisioning (`kleya-node-aws`)
 
@@ -349,4 +417,4 @@ Any executable named `kleya-node-<provider>` installed in trusted `bin_dir` (val
   - `cancel` → abort any in-flight wait and reply `ok` before exiting cleanly on stdin EOF.
 - **Structured errors:** `{"kind":"error","id":<id>,"code":"<code >","message":"..."}` where `code` is one of `config-invalid` (exit `2`), `not-found` (exit `3`), `timeout` (exit `6`), `unmanaged` (exit `9`), `cancelled` (exit `10`), or `provider` (exit `70`).
 
-See [`crates/node-core/src/provider.rs`](../crates/node-core/src/provider.rs) and [`crates/kleya-node-aws/`](../crates/kleya-node-aws/) for the complete schema and reference implementation.
+See [`crates/node-core/src/provider.rs`](../crates/node-core/src/provider.rs), [`crates/kleya-node-aws/`](../crates/kleya-node-aws/), and the [Capabilities](capabilities.md) reference for the complete schema, `enroll-provider/v1` helper contract, and reference implementation.

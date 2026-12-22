@@ -1,5 +1,7 @@
 # Getting Started
 
+Kleya gives you and your coding agents fast, isolated remote compute (**Nodes**) and encrypted, shared workspaces (**Spaces**) without SSH, open inbound ports, VPNs, or FUSE kernel extensions. Launch disposable cloud dev boxes, connect your own Mac or Linux machines behind any NAT, and keep repositories synced across every host while heavy build folders stay local and fast — all protected end-to-end with post-quantum cryptography.
+
 This guide walks through installing Kleya, enabling capabilities and compute providers, launching or enrolling your first **Node**, creating and mounting your first **Space**, and keeping binaries up to date.
 
 ## 1. Prerequisites
@@ -312,5 +314,7 @@ kleya cap update --node dev                 # update all enabled capabilities on
 ## Next steps
 
 - Learn how the components fit together in [Architecture](architecture.md).
+- Understand how Tier 1 daemons and Tier 2 plugins extend Core — and how to build your own — in [Capabilities](capabilities.md).
+- Read the full transport, NAT traversal, handshake, and encryption design in [Networking & Encryption](networking.md).
 - Configure providers, capabilities, and credentials in [Configuration](configuration.md).
 - Dive deeper into [Nodes](nodes.md), [Spaces](spaces.md), [Credentials](credentials.md), or the complete [CLI Reference](cli-reference.md).

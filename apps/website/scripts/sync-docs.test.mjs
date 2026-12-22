@@ -125,7 +125,7 @@ describe("renderSyncedDoc", () => {
     assert.match(rendered, /^---\n/);
     assert.match(rendered, /\ntitle: "Nodes Guide"\n/);
     assert.match(rendered, /\ndescription: "[^"]+"\n/);
-    assert.match(rendered, /\nsidebar:\n  order: 2\n/);
+    assert.match(rendered, /\nsidebar:\n  order: 1\n/);
     assert.match(
       rendered,
       /\neditUrl: "https:\/\/github\.com\/antstanley\/kleya\/edit\/main\/docs\/nodes\.md"\n---\n/,
@@ -149,7 +149,7 @@ describe("syncDocs against real repository docs/", () => {
         `docs/${file} is neither in DOC_MAP nor EXCLUDED_DOCS`,
       );
     }
-    assert.equal(Object.keys(DOC_MAP).length, 9);
+    assert.equal(Object.keys(DOC_MAP).length, 11);
   });
 
   it("syncs all canonical guides with zero unrewritten .md links and copies architecture.svg", async () => {
@@ -157,7 +157,7 @@ describe("syncDocs against real repository docs/", () => {
     try {
       const result = await syncDocs({ docsDir: repoDocsDir, websiteDir: tempWebsite });
 
-      assert.equal(result.syncedDocs.length, 9);
+      assert.equal(result.syncedDocs.length, 11);
       assert.deepEqual(result.copiedAssets, ["public/assets/architecture.svg"]);
 
       for (const [sourceFile, entry] of Object.entries(DOC_MAP)) {
