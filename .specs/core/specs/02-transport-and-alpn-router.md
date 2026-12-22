@@ -9,7 +9,7 @@
 ## Responsibilities
 
 1. Bind one `iroh` 1.7 `Endpoint` (`presets::N0` relay-only discovery) with a three-second endpoint close drain bound. Authenticated connections have a `64 MiB` stream receive window, a `136 MiB` connection receive window and a `128 MiB` send window. Incoming connections start with the limits in [Receive limits before authentication](#receive-limits-before-authentication).
-2. Accept all registered capability ALPNs (`kleya/core/1`, `kleya/node/1`, `kleya/space/1`, `kleya/cap/<name>/1`), refusing unregistered ALPNs in the QUIC handshake before any stream opens.
+2. Accept all registered capability ALPNs (`kleya/core/1`, `kleya/node/1`, `kleya/space/1`, `kleya/cap/<name>/1`), refusing unregistered ALPNs in the QUIC handshake before any stream opens. A registration and the ALPNs that the endpoint accepts change together, so a dial to a listed capability is not refused for its ALPN.
 3. Maintain separate QUIC connections per `(peer, alpn)` pair so bulk Space chunk transfers never starve interactive Node PTYs or Core heartbeats.
 4. Defend incoming dials with small receive limits, bounded queues that are fair to each source, and QUIC Retry validation, and maintain up to 16 parked controller sessions with 10-second heartbeats and 30-second silence timeouts.
 
