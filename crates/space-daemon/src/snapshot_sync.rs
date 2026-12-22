@@ -4,6 +4,7 @@ use crate::{
     content::ContentStore, hydrate::PackletIndex, limits::SNAPSHOT_TREE_DEPTH_MAX, mesh::Mesh,
 };
 use space_core::{
+    authority::{AcceptedLease, NamedSnapshot, RecordAuthority},
     crypto::{
         s3_keys, sign_snapshot_header, verify_snapshot_header, HybridSigningKeyPair,
         SpaceDomainKeys,
@@ -14,25 +15,19 @@ use space_core::{
         SnapshotBundle,
     },
     model::{
-        Blake3Digest, ChunkRef, HybridSigningPublicKey, InodeEntry, InodePayload, IrohEndpointId,
-        SliceKind, SpaceGrant, SpaceId, WorkspaceName,
+        Blake3Digest, ChunkRef, InodeEntry, InodePayload, IrohEndpointId, SliceKind, SpaceGrant,
+        SpaceId,
     },
     packlet::PackletBuilder,
     ports::{ObjectStore, PutCondition},
+    record_time::StoreTime,
     slices::{route_path, SliceRoute, SpaceIgnore},
     Result, SpaceError,
 };
 use space_nfs::{proto::FType3, SpaceVfs};
 use std::collections::BTreeMap;
 
-/// Sentinel seed hashed for newly created workspaces before their first snapshot flush.
-pub const EMPTY_WORKSPACE_SEED: &[u8] = b"kleya-space-empty-workspace-v1";
-
-/// Sentinel digest representing an unmaterialized empty initial workspace.
-#[must_use]
-pub fn empty_workspace_digest() -> Blake3Digest {
-    Blake3Digest::hash(EMPTY_WORKSPACE_SEED)
-}
+pub use space_core::merkle::{empty_workspace_digest, EMPTY_WORKSPACE_SEED};
 
 struct TreeCollector<'a> {
     vfs: &'a SpaceVfs,
@@ -191,18 +186,14 @@ pub struct WorkspaceFlushParams<'a> {
     pub keys: &'a SpaceDomainKeys,
     /// Space cryptographic identity.
     pub space_id: SpaceId,
-    /// Workspace being flushed.
-    pub workspace: &'a WorkspaceName,
-    /// Local lease epoch.
-    pub epoch: u64,
+    /// Lease this host holds, which the flush is about to replace.
+    pub held: &'a AcceptedLease,
     /// Monotonic snapshot sequence number within `epoch`.
     pub seq: u64,
     /// Previous snapshot digest (`None` if first flush).
     pub parent_snapshot: Option<Blake3Digest>,
     /// Local `iroh` endpoint ID.
     pub host_endpoint: IrohEndpointId,
-    /// Current Unix timestamp.
-    pub now_unix: u64,
     /// Active `.spaceignore` rules.
     pub ignore: SpaceIgnore,
 }
@@ -213,8 +204,9 @@ pub struct WorkspaceFlushParams<'a> {
 pub async fn build_and_upload_workspace_snapshot(
     params: WorkspaceFlushParams<'_>,
 ) -> Result<(Blake3Digest, SnapshotBundle)> {
-    let ws_rel = format!("ws/{}", params.workspace);
-    let mut collector = TreeCollector::new(params.vfs, params.ignore);
+    let held = params.held.lease();
+    let ws_rel = format!("ws/{}", held.workspace);
+    let mut collector = TreeCollector::new(params.vfs, params.ignore.clone());
     let root_tree = if let Some(dir_ino) = params.vfs.lookup_rel_path(&ws_rel)? {
         collector.collect_dir(dir_ino, &ws_rel, 0)?
     } else {
@@ -224,50 +216,26 @@ pub async fn build_and_upload_workspace_snapshot(
     };
 
     // Causal Step 1: seal and upload all `.spack` packlets BEFORE uploading `.snap`.
-    if !collector.chunks.is_empty() {
-        let mut builder = PackletBuilder::new();
-        for (digest, chunk_bytes) in collector.chunks {
-            params.vfs.store().put_cached_chunk(&digest, &chunk_bytes)?;
-            if !builder.is_empty()
-                && builder.approx_bytes().saturating_add(chunk_bytes.len()) > PACKLET_TARGET_BYTES
-            {
-                let finished = std::mem::take(&mut builder).finish(params.keys)?;
-                upload_and_index_packlet(
-                    params.store,
-                    params.keys,
-                    params.packlet_index,
-                    finished.packlet_blake3,
-                    finished.bytes,
-                )
-                .await?;
-            }
-            builder.push_chunk(digest, chunk_bytes)?;
-        }
-        if !builder.is_empty() {
-            let finished = builder.finish(params.keys)?;
-            upload_and_index_packlet(
-                params.store,
-                params.keys,
-                params.packlet_index,
-                finished.packlet_blake3,
-                finished.bytes,
-            )
-            .await?;
-        }
-    }
+    upload_chunks(&params, collector.chunks).await?;
 
     // Causal Step 2: sign, seal, and upload `.snap` BEFORE updating `WorkspaceLease`.
-    let signed_at = params.now_unix.max(params.grant.issued_at);
+    // The header is dated only now, after uploads that may have taken a long time.
+    let after_held = held.updated_at.saturating_add(1);
+    let created_at = StoreTime::sample(params.store).await?.date_record(
+        "snapshots/",
+        Some(params.grant),
+        Some(after_held),
+    )?;
     let header = sign_snapshot_header(
         params.signer,
         params.space_id,
         SliceKind::LeasedWorkspace,
-        Some(params.workspace.clone()),
-        params.epoch,
+        Some(held.workspace.clone()),
+        held.epoch,
         params.seq,
         params.parent_snapshot,
         root_tree,
-        signed_at,
+        created_at,
         params.host_endpoint,
         Some(params.grant.clone()),
     )?;
@@ -288,6 +256,43 @@ pub async fn build_and_upload_workspace_snapshot(
         .await?;
     let _ = params.content.publish_snapshot(snap_bytes);
     Ok((snap_digest, bundle))
+}
+
+/// Bundle `chunks` into packlets, and upload and index each of them.
+async fn upload_chunks(
+    params: &WorkspaceFlushParams<'_>,
+    chunks: BTreeMap<Blake3Digest, Vec<u8>>,
+) -> Result<()> {
+    let mut builder = PackletBuilder::new();
+    for (digest, chunk_bytes) in chunks {
+        params.vfs.store().put_cached_chunk(&digest, &chunk_bytes)?;
+        if !builder.is_empty()
+            && builder.approx_bytes().saturating_add(chunk_bytes.len()) > PACKLET_TARGET_BYTES
+        {
+            let finished = std::mem::take(&mut builder).finish(params.keys)?;
+            upload_and_index_packlet(
+                params.store,
+                params.keys,
+                params.packlet_index,
+                finished.packlet_blake3,
+                finished.bytes,
+            )
+            .await?;
+        }
+        builder.push_chunk(digest, chunk_bytes)?;
+    }
+    if !builder.is_empty() {
+        let finished = builder.finish(params.keys)?;
+        upload_and_index_packlet(
+            params.store,
+            params.keys,
+            params.packlet_index,
+            finished.packlet_blake3,
+            finished.bytes,
+        )
+        .await?;
+    }
+    Ok(())
 }
 
 async fn upload_and_index_packlet(
@@ -383,19 +388,22 @@ fn populate_dir(
     Ok(())
 }
 
-/// Fetch, decrypt, verify, and sparsely materialize `snap_digest` into `SpaceVfs` at `rel_root`.
-#[allow(clippy::too_many_arguments)]
+/// Fetch, decrypt, verify, and sparsely materialize the snapshot of `lease` into `SpaceVfs` at
+/// `rel_root`.
+///
+/// Peers and the store are equal sources of the bytes: what counts is that they have the digest
+/// named by an accepted lease and that the header matches that lease.
 pub async fn hydrate_snapshot_into_vfs(
     vfs: &SpaceVfs,
     mesh: &Mesh,
     store: &dyn ObjectStore,
-    keys: &SpaceDomainKeys,
-    space_id: SpaceId,
-    root_public_key: &HybridSigningPublicKey,
-    snap_digest: &Blake3Digest,
+    authority: &RecordAuthority<'_>,
+    lease: &AcceptedLease,
     rel_root: &str,
 ) -> Result<()> {
     let _ = vfs.seed_remote_dir(rel_root, 0o755)?;
+    let named = lease.snapshot();
+    let snap_digest = named.digest();
     if *snap_digest == empty_workspace_digest() {
         return vfs.clear_dir_contents(rel_root);
     }
@@ -416,19 +424,29 @@ pub async fn hydrate_snapshot_into_vfs(
             key: s3_keys::snapshot(snap_digest),
         });
     };
-    let actual = Blake3Digest::hash(&bytes);
-    if actual != *snap_digest {
+    let bundle = open_named_snapshot(authority, &named, &bytes)?;
+    materialize_bundle_into_vfs(vfs, &bundle, rel_root)
+}
+
+/// Decode a snapshot after checking its digest and its header against the record that names it.
+pub fn open_named_snapshot(
+    authority: &RecordAuthority<'_>,
+    named: &NamedSnapshot,
+    bytes: &[u8],
+) -> Result<SnapshotBundle> {
+    let actual = Blake3Digest::hash(bytes);
+    if actual != *named.digest() {
         return Err(SpaceError::IntegrityMismatch {
-            expected: snap_digest.to_hex(),
+            expected: named.digest().to_hex(),
             actual: actual.to_hex(),
         });
     }
-    let bundle = decode_snapshot(keys, &bytes)?;
+    let bundle = decode_snapshot(authority.keys, bytes)?;
     verify_snapshot_header(
         &bundle.header,
-        &space_id,
-        root_public_key,
-        bundle.header.created_at,
+        named,
+        &authority.space_id,
+        authority.root_public_key,
     )?;
-    materialize_bundle_into_vfs(vfs, &bundle, rel_root)
+    Ok(bundle)
 }

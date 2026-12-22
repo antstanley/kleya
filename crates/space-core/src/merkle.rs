@@ -21,6 +21,15 @@ use std::{collections::BTreeMap, io::Read as _};
 const SNAP_AAD: &[u8] = b"kleya-space-snap-v1";
 const SNAP_ZSTD_LEVEL: i32 = 3;
 
+/// Sentinel seed hashed for newly created workspaces before their first snapshot flush.
+pub const EMPTY_WORKSPACE_SEED: &[u8] = b"kleya-space-empty-workspace-v1";
+
+/// Sentinel digest of an empty workspace. It names no object.
+#[must_use]
+pub fn empty_workspace_digest() -> Blake3Digest {
+    Blake3Digest::hash(EMPTY_WORKSPACE_SEED)
+}
+
 /// Complete serializable `.snap` bundle combining header, directory tables, and chunk manifests.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]

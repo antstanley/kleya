@@ -1,6 +1,6 @@
 # 03 — Sparse Storage Engine and S3 Protocol
 
-**Status:** Draft · **Date:** 2026-12-21 · **Owner:** Ant Stanley · **Scope:** spaces
+**Status:** Draft · **Date:** 2026-12-22 · **Owner:** Ant Stanley · **Scope:** spaces
 
 `kleya-spaced` separates eager, lightweight metadata replication from lazy, sub-file data hydration for the Merkle entities defined in [`01-domain-model.md`](01-domain-model.md). Every participating host caches the full namespace metadata tree in an embedded `redb` database while fetching file payload chunks on demand from online peers via `kleyad` or encrypted `.spack` packlets directly from S3-compatible object storage.
 
@@ -68,6 +68,52 @@ s3://<bucket>/<prefix>/
 
 ---
 
+## Authority of stored records
+
+The domain keys that seal control records are shared by every grantee, so decrypting a record proves nothing about who may write it. Authority comes from the signature, the grant, and the time at which the store received the object (`Last-Modified`).
+
+**Reading.** For each signed record, `kleya-spaced` takes `stored_at` from the same `GET` response that carried the bytes and accepts the record only if all of these hold:
+
+1. The object was written with a single `PUT`. A multipart object is refused, because its `Last-Modified` is the time the upload was started. The reader asks for `partNumber=1` and refuses the object if the response has a parts count or its ETag ends in `-<number>`. Only signed records are read this way; `.snap` objects under `snapshots/` and `.spack` objects are checked by digest and may be multipart.
+2. `|stored_at - record_time| <= RECORD_TIME_SKEW_SECONDS`, where `record_time` is the timestamp in the table below. This also applies to records signed by the root key, so that old bytes cannot be stored again as new.
+3. For a record with a grant, `issued_at <= record_time < expires_at`, and the grant's role and `workspaces` permit the record.
+4. The object is at the key derived from the record's own fields.
+
+| Record | `record_time` | Grant required, and further rules |
+|---|---|---|
+| `WorkspaceLease` | `updated_at` | Writer for `workspace`. Must also pass the host's mark (see [**Lease marks**](01-domain-model.md#lifecycle-workspace-lease-and-partition-fencing)) |
+| `QuarantineRecord` | `created_at` | Writer for `workspace` |
+| `OpHeadRecord` | `created_at` | Writer for `workspace` |
+| `SliceRoot` | `updated_at` | Writer with empty `workspaces` |
+| `refs/git_refs.snap` header | `created_at` | Writer with empty `workspaces`; `slice = "coord"`, `workspace = null` |
+| `CommitSigningCert` | `issued_at` | Writer for `workspace`; `expires_at` no later than the grant's |
+| `PeerPresence` | `updated_at` | Any role. To connect to the peer, the grant must also be live now |
+| `CommitAttestation` | `created_at` | Signed by the certificate's key. `created_at` lies within the certificate's validity. In place of rule 2: `created_at - RECORD_TIME_SKEW_SECONDS <= stored_at <= expires_at + RECORD_TIME_SKEW_SECONDS`, because an attestation may wait in the offline journal |
+
+Three objects are not judged by storage time. `SpaceManifest` is signed by the root key and does not expire. `SealedCredentials` is signed by the root key and checked against the present. `GitRefLock` blocks other writers by its age alone (see [`02-namespace-and-vcs.md`](02-namespace-and-vcs.md#git-git-worktree-mechanics)).
+
+**Snapshots.** An object under `snapshots/` is named by its digest and gets its authority from the accepted record that names it, not from its own storage time. After the digest matches, the `SnapshotHeader` must have a valid signature, a grant that was live at `created_at`, and the same Space, slice and workspace as the naming record. Its `epoch` must not exceed the lease's `epoch`, or the `fenced_epoch` of a `QuarantineRecord`. It may be lower, because attaching or releasing a workspace raises the epoch and keeps the snapshot. The empty-workspace digest names no object and needs no header.
+
+**Peers.** Nothing received over `kleya/space/1` carries authority. A host accepts a snapshot or chunk from a peer only by a digest reached from a record it accepted from the store. `AnnounceSnapshot` is a hint to read the store.
+
+**Writing.** Immediately before signing a record, after all uploads it depends on, the writer asks the store for its time (the `Date` header of a `HEAD` for `manifest.sealed`; a `404` response also has one). `record_time` is the latest of the store's time, the grant's `issued_at`, and the timestamp of the record being replaced, if that record passed rules 1 to 4. The timestamp of a refused record is ignored, so no stored object can prevent its own replacement. A `WorkspaceLease` is dated at least one second after the lease it replaces, so that two leases of one epoch never have the same `updated_at`. The `created_at` of a `SnapshotHeader` is set in the same way, from the lease that the flush is about to replace. The writer refuses to sign if `record_time` is more than `RECORD_TIME_SKEW_SECONDS` ahead of the store's time, or if the grant has expired by the store's time. The `PUT`, with its retries, is limited to `RECORD_PUT_TIMEOUT_SECONDS`. After a timeout the writer reads the record back and treats the write as done only if the stored signature is the one it sent. A store response without a usable `Date` or `Last-Modified` is a storage error; the host's wall clock is never used instead.
+
+**Signing commits offline.** `git` and `jj` need a signature at once, so a `CommitAttestation` is the only record that may be signed while the store cannot be reached. Its `created_at` is then the last time this daemon sampled from the store plus the monotonic time elapsed since. A sample always exists, because the daemon took one to sign the certificate. Time the host spent asleep may be missing from the estimate, which only makes `created_at` earlier. Signing is refused once the estimate reaches the certificate's `expires_at`. The attestation waits in the encrypted journal, which holds up to 4,096 of them, and is stored unchanged when the store can be reached again: before the next flush, when the workspace is attached again, or on unmount. The journal belongs to one run of the daemon, like edits that have not been flushed. If the daemon stops without reaching the store, the waiting attestations are lost, with a warning on `unmount --offline`, and those commits must be signed again. A store that does not answer within 5 seconds counts as one that cannot be reached, so that `git` and `jj` do not wait longer. If the store's time is then more than `RECORD_TIME_SKEW_SECONDS` past the certificate's `expires_at`, it is discarded with a warning instead, because it could never verify.
+
+**Garbage collection.** A record that fails these rules stops `kleya space gc` before anything is deleted, and the command exits `74`. It is never treated as absent. `gc` checks lease marks where the host has them, and checks the header of every snapshot it follows.
+
+**Copied buckets.** Copying objects gives them a new storage time. A reader verifies `manifest.sealed` before any other record. If `stored_at` lies within a `StoreCopyWindow` of that manifest, rule 2 becomes `record_time <= stored_at + RECORD_TIME_SKEW_SECONDS`, and the upper bound for an attestation is not applied. All other rules stay. See ["Recovery"](06-ipc-and-daemon.md#recovery).
+
+**What this does not prevent.**
+
+- For up to `RECORD_TIME_SKEW_SECONDS` after a grant expires, its holder can still write a record dated just before expiry.
+- Someone with write access to the bucket can delete or overwrite objects. They cannot make other hosts accept new content, but they can make a workspace unavailable or stop `gc`.
+- Someone who can delete object versions, or the provider itself, can bring back an older valid lease. Hosts with a mark refuse it; new hosts accept it. Once a new host has gone on from it and written a lease that is newer than a mark, the hosts with that mark accept that lease too.
+
+Ending someone's access therefore means removing their bucket access as well as letting the grant expire.
+
+---
+
 ## Hydration and locality prefetch flow
 
 ```text
@@ -91,13 +137,23 @@ NFSPROC3_READ(inode, offset, count)
 **Assumptions**
 
 - S3 `Range` requests return HTTP `206 Partial Content` with deterministic byte offsets across AWS S3, Cloudflare R2, Tigris, and MinIO.
+- The store sets `Last-Modified` itself on an ordinary `PUT`, returns it in whole seconds on `GET` and `LIST`, returns `Date` on every response, and uses closely matching clocks for both. AWS documents that only S3 can set `Last-Modified`. S3 directory buckets are refused at configuration (names ending in `--x-s3` or `--xa-s3`), because `RenameObject` moves an object to a new key and keeps its old modification time.
+- A store or bucket that lets a client supply the modification time, or receive replicas with their original time, gives that client the power to backdate records. Space members must not have that permission.
+- Stores have not all been measured. Cloudflare documents part numbers, conditional writes and the multipart ETag suffix for R2, but not `Last-Modified` for multipart uploads, and no Tigris documentation of `Last-Modified` was found. The ETag check does not depend on either. MinIO's published source shows that an ordinary `PUT` can take a modification time from a request header, and that in its non-strict compatibility mode single `PUT` ETags end in `-1`, so that every record would be refused. The ignored contract tests in `crates/space-s3/tests/store_contract.rs` check these properties against a real bucket and should be run for each store before a release.
 
 **Decisions**
 
 - *Direct S3 access from `kleya-spaced`.* **Let `kleya-spaced` talk directly to S3 without proxying object bytes through `kleyad`.** Keeps `aws-sdk-s3` out of `kleyad` and `kleya` while letting cold reads continue transparently even if `kleyad` restarts.
 - *Independent AEAD sealing per chunk frame inside `.spack`.* **Authenticate each chunk frame individually with `BLAKE3`-derived per-object subkeys and counter nonces rather than encrypting the 16 MiB packlet as one stream.** Enables random-access `Range` decryption of a single 64 KiB chunk without downloading the enclosing 16 MiB object while eliminating `HKDF-SHA256` and `HMAC-SHA256`.
 - *Encrypt local cache, `redb` values, and upper extents under `k_local`.* **Keep all `kleya-spaced` local persistence encrypted at rest using an in-memory key.** Protects workspace and cache data on stopped or unencrypted host volumes without FUSE or kernel drivers.
+- *Store time instead of present time.* **Require the grant to have been live when the store received the record.** Checking against the present would make a workspace unreadable when its last writer's grant lapses. Checking the record's own timestamp lets the writer choose the answer.
+- *Writers use the store's clock.* **Sample it for each signed record.** A host with a wrong clock would otherwise write a lease that nobody accepts, and find out only when the workspace is next opened.
+- *A 300-second tolerance after expiry.* **Compare the grant with the record's timestamp, not with the storage time.** Checking the storage time directly would close the last five minutes, but an honest record signed seconds before expiry and stored just after it would make the workspace unreadable.
+- *Offline commit signing.* **Estimate the store's time from the last sample instead of refusing.** An agent in `optimistic` mode must be able to commit while cut off. The certificate and the upload deadline still bound what the estimate can claim.
+- *Copy windows are signed by the root key and kept in the manifest.* **Do not offer a local option to skip the check.** Every host then applies the same exception, limited to one period.
+- *A failing record stops `gc`.* **Do not skip it.** Ignoring a record would delete the data it names.
+- *S3 directory buckets are refused.* **Reject them at configuration.** Renaming keeps the old time, so a record prepared while a grant was live could be put in place after it expired.
 
 **Open questions**
 
-- (None at this stage.)
+- Does any supported store other than S3 directory buckets offer a rename that keeps the modification time? The contract tests check it with the store's own rename request where one is given.

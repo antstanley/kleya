@@ -1,6 +1,9 @@
 //! Hexagonal ports owned by `space-core` and implemented by storage/runtime adapters.
 
-use crate::error::Result;
+use crate::{
+    error::Result,
+    model::{LeaseMark, WorkspaceName},
+};
 use async_trait::async_trait;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -24,6 +27,18 @@ pub struct ObjectData {
     pub etag: String,
 }
 
+/// Signed record and the time at which the store received it, both taken from the same
+/// response of [`ObjectStore::get_record`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StoredRecord {
+    /// Raw object bytes.
+    pub bytes: Vec<u8>,
+    /// Opaque `ETag` string used for subsequent `If-Match` conditional writes.
+    pub etag: String,
+    /// The store's modification time (`Last-Modified`) in Unix seconds.
+    pub stored_at_unix: u64,
+}
+
 /// Summary metadata returned by [`ObjectStore::list`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ObjectMeta {
@@ -33,6 +48,8 @@ pub struct ObjectMeta {
     pub etag: String,
     /// Object length in bytes.
     pub size: u64,
+    /// The store's modification time (`Last-Modified`) in Unix seconds.
+    pub stored_at_unix: u64,
 }
 
 /// Port abstracting an S3-compatible object store with conditional writes and byte-range reads.
@@ -40,6 +57,21 @@ pub struct ObjectMeta {
 pub trait ObjectStore: Send + Sync {
     /// Fetch a complete object and its `ETag`, returning `Ok(None)` when absent.
     async fn get(&self, key: &str) -> Result<Option<ObjectData>>;
+
+    /// Fetch a signed record with the time at which the store received it, returning
+    /// `Ok(None)` when absent.
+    ///
+    /// - An object that was not written with a single `PUT` MUST be refused with
+    ///   `SpaceError::RecordTimeRejected`, because its modification time is the time the
+    ///   upload was started.
+    /// - A response without a usable modification time MUST be `SpaceError::Storage`.
+    async fn get_record(&self, key: &str) -> Result<Option<StoredRecord>>;
+
+    /// Return the store's current time in Unix seconds.
+    ///
+    /// The host's clock MUST NOT be used instead: a response without a usable time is
+    /// `SpaceError::Storage`.
+    async fn server_time_unix(&self) -> Result<u64>;
 
     /// Fetch an inclusive byte range `[start, end_inclusive]` (`HTTP Range: bytes=start-end`).
     ///
@@ -60,6 +92,20 @@ pub trait ObjectStore: Send + Sync {
 
     /// List all objects whose keys begin with `prefix` in lexicographical order.
     async fn list(&self, prefix: &str) -> Result<Vec<ObjectMeta>>;
+}
+
+/// Port for the newest lease this host has accepted for each workspace.
+///
+/// Implementations compare marks only through [`LeaseMark`], never field by field.
+pub trait LeaseMarkStore: Send + Sync {
+    /// Return the mark for `workspace`, or `None` when this host has no history of it.
+    fn mark(&self, workspace: &WorkspaceName) -> Result<Option<LeaseMark>>;
+
+    /// Fail unless a mark for `workspace` exists or there is room to add one.
+    fn ensure_room(&self, workspace: &WorkspaceName) -> Result<()>;
+
+    /// Durably save `mark` for `workspace` if it is newer than the saved one.
+    fn save(&self, workspace: &WorkspaceName, mark: LeaseMark) -> Result<()>;
 }
 
 /// Wall-clock port returning Unix epoch seconds for deterministic expiry testing.

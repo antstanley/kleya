@@ -1,6 +1,6 @@
 //! Configuration and scoped credentials for [`crate::S3ObjectStore`].
 
-use space_core::{Result, SpaceError};
+use space_core::{model::records::validate_bucket_name, Result, SpaceError};
 use zeroize::{Zeroize, ZeroizeOnDrop};
 
 /// Scoped temporary or static S3 credentials (e.g. STS/R2 token delivered via `AttachGrant`).
@@ -46,11 +46,12 @@ pub struct S3StoreConfig {
 }
 
 impl S3StoreConfig {
-    /// Validate required bucket and prefix invariants.
+    /// Validate required bucket and prefix invariants. S3 directory buckets are refused.
     pub fn validate(&self) -> Result<()> {
-        if self.bucket.is_empty() || self.bucket.contains('/') {
+        validate_bucket_name(&self.bucket)?;
+        if self.bucket.contains('/') {
             return Err(SpaceError::Validation {
-                reason: "S3 bucket name must be non-empty and contain no '/'".into(),
+                reason: "S3 bucket name must contain no '/'".into(),
             });
         }
         if self.prefix.split('/').any(|seg| seg == "..")

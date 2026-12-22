@@ -2,6 +2,7 @@
 
 use base64::{engine::general_purpose::STANDARD as B64, Engine as _};
 use space_core::{
+    authority::{NamedSnapshot, RecordAuthority},
     crypto::{
         format_allowed_signers, open_credentials, open_envelope, open_local_blob, random_bytes,
         s3_keys, seal_credentials, seal_envelope, seal_local_blob, sign_commit_signing_cert,
@@ -11,7 +12,7 @@ use space_core::{
         verify_snapshot_header, verify_space_grant, verify_space_manifest, HybridSigningKeyPair,
         MlKem768KeyPair, SpaceDomainKeys,
     },
-    fakes::{FakeClock, InMemoryObjectStore, SimulatedGeoMesh},
+    fakes::{FakeClock, InMemoryLeaseMarks, InMemoryObjectStore, SimulatedGeoMesh},
     leases::{
         replay_offline_git_refs, FlushOutcome, GitRefLockManager, LeaseState,
         OfflineGitRefTransition, RefReplayOutcome, WorkspaceLeaseManager,
@@ -20,15 +21,26 @@ use space_core::{
     merkle::{build_file_entry, decode_snapshot, encode_snapshot, hash_directory, SnapshotBundle},
     model::{
         AuthorIdentity, Blake3Digest, CommitVcs, ControlFrame, GrantRole, IrohEndpointId,
-        KeyStoreKind, LeaseMode, OpId, SealedEnvelope, SliceKind, SpaceConfig, SpaceIpcRequest,
-        SpaceIpcResponse, SpaceName, VcsMode, WorkspaceName,
+        KeyStoreKind, LeaseMark, LeaseMode, OpId, SealedEnvelope, SliceKind, SpaceConfig,
+        SpaceIpcRequest, SpaceIpcResponse, SpaceName, VcsMode, WorkspaceName,
     },
     packlet::{decode_chunk_frame, decode_header, parse_prefix, PackletBuilder},
-    ports::{Clock, ObjectStore, PutCondition},
+    ports::{Clock, ObjectStore, PutCondition, StoredRecord},
+    record_time::RecordTime,
     slices::DEFAULT_SPACEIGNORE_PATTERNS,
     SpaceError,
 };
-use std::collections::BTreeMap;
+use std::{collections::BTreeMap, sync::Arc};
+
+/// Time of a record that the store received at `stored_at_unix`.
+fn stored_at(stored_at_unix: u64) -> RecordTime {
+    let record = StoredRecord {
+        bytes: Vec::new(),
+        etag: "\"etag\"".into(),
+        stored_at_unix,
+    };
+    RecordTime::stored("record", &record, &[])
+}
 
 #[test]
 fn identifier_and_config_bounds() {
@@ -71,6 +83,18 @@ fn identifier_and_config_bounds() {
     assert!(cfg.validate().is_ok());
     cfg.cache_max_gib = 0;
     assert!(cfg.validate().is_err());
+
+    cfg.cache_max_gib = 20;
+    for (bucket, accepted) in [
+        ("team--x-s3-data", true),
+        ("--x-s3-", true),
+        ("team--usw2-az1--x-s3", false),
+        ("team--usw2-az1--xa-s3", false),
+        ("", false),
+    ] {
+        cfg.bucket = bucket.into();
+        assert_eq!(cfg.validate().is_ok(), accepted, "{bucket}");
+    }
 }
 
 #[test]
@@ -171,7 +195,13 @@ fn grants_credentials_kem_and_ipc_roundtrip() {
         1_500,
     )
     .unwrap();
-    verify_peer_presence(&presence, &root.space_id(), root.public_key(), 1_500).unwrap();
+    verify_peer_presence(
+        &presence,
+        &root.space_id(),
+        root.public_key(),
+        &stored_at(1_500),
+    )
+    .unwrap();
 
     let op_id = OpId::new("a".repeat(64)).unwrap();
     let ok_op = sign_op_head_record(
@@ -183,7 +213,13 @@ fn grants_credentials_kem_and_ipc_roundtrip() {
         Some(writer_grant.clone()),
     )
     .unwrap();
-    verify_op_head_record(&ok_op, &root.space_id(), root.public_key(), 1_500).unwrap();
+    verify_op_head_record(
+        &ok_op,
+        &root.space_id(),
+        root.public_key(),
+        &stored_at(1_500),
+    )
+    .unwrap();
 
     let forbidden_op = sign_op_head_record(
         &member_signer,
@@ -195,7 +231,12 @@ fn grants_credentials_kem_and_ipc_roundtrip() {
     )
     .unwrap();
     assert!(matches!(
-        verify_op_head_record(&forbidden_op, &root.space_id(), root.public_key(), 1_500),
+        verify_op_head_record(
+            &forbidden_op,
+            &root.space_id(),
+            root.public_key(),
+            &stored_at(1_500)
+        ),
         Err(SpaceError::Unauthorized { .. })
     ));
 
@@ -221,7 +262,12 @@ fn grants_credentials_kem_and_ipc_roundtrip() {
     )
     .unwrap();
     assert!(matches!(
-        verify_slice_root(&bad_root, &root.space_id(), root.public_key(), 1_500),
+        verify_slice_root(
+            &bad_root,
+            &root.space_id(),
+            root.public_key(),
+            &stored_at(1_500)
+        ),
         Err(SpaceError::Unauthorized { .. })
     ));
 
@@ -355,8 +401,8 @@ fn unattended_commit_signing_and_allowed_signers_chain() {
     verify_commit_chain(
         &root.space_id(),
         root.public_key(),
-        &cert,
-        &signed.attestation,
+        (&cert, &stored_at(1_700_000_100)),
+        (&signed.attestation, &stored_at(1_700_000_200)),
         unsigned_commit,
         &signed.sshsig_pem,
     )
@@ -366,8 +412,8 @@ fn unattended_commit_signing_and_allowed_signers_chain() {
     assert!(verify_commit_chain(
         &root.space_id(),
         root.public_key(),
-        &cert,
-        &signed.attestation,
+        (&cert, &stored_at(1_700_000_100)),
+        (&signed.attestation, &stored_at(1_700_000_200)),
         b"tampered commit payload",
         &signed.sshsig_pem,
     )
@@ -379,8 +425,17 @@ fn unattended_commit_signing_and_allowed_signers_chain() {
 async fn multi_geo_split_brain_fencing_quarantine_packlets_and_git_locks() {
     let root = HybridSigningKeyPair::generate().unwrap();
     let keys = SpaceDomainKeys::derive_from_master(&[0x33; 32]);
-    let clock = FakeClock::new(1_760_000_000);
-    let store = InMemoryObjectStore::new();
+    let clock = Arc::new(FakeClock::new(1_760_000_000));
+    let store = InMemoryObjectStore::new(Arc::clone(&clock) as Arc<dyn Clock>);
+    let marks = InMemoryLeaseMarks::new();
+    let space_name = SpaceName::new("kleya-demo").unwrap();
+    let authority = RecordAuthority {
+        space_id: root.space_id(),
+        space_name: &space_name,
+        root_public_key: root.public_key(),
+        keys: &keys,
+        store_copies: &[],
+    };
 
     let node_eu = IrohEndpointId::from_bytes([0xAA; 32]);
     let node_us = IrohEndpointId::from_bytes([0xBB; 32]);
@@ -470,13 +525,6 @@ async fn multi_geo_split_brain_fencing_quarantine_packlets_and_git_locks() {
         Some(grant_eu.clone()),
     )
     .unwrap();
-    verify_snapshot_header(
-        &snap_hdr,
-        &root.space_id(),
-        root.public_key(),
-        clock.now_unix(),
-    )
-    .unwrap();
     let mut dirs = BTreeMap::new();
     dirs.insert(root_tree, dir_entries);
     let mut manifests = BTreeMap::new();
@@ -493,27 +541,38 @@ async fn multi_geo_split_brain_fencing_quarantine_packlets_and_git_locks() {
     )
     .unwrap();
     let snap_b3 = Blake3Digest::hash(&snap_bytes);
+    let named_by = LeaseMark {
+        epoch: 1,
+        updated_at: clock.now_unix(),
+        root_snapshot: snap_b3,
+    };
     let decoded_snap = decode_snapshot(&keys, &snap_bytes).unwrap();
     assert_eq!(decoded_snap.header.root_tree, root_tree);
+    verify_snapshot_header(
+        &decoded_snap.header,
+        &NamedSnapshot::from_mark(&ws, &named_by),
+        &root.space_id(),
+        root.public_key(),
+    )
+    .unwrap();
 
     // 2. Lease lifecycle: create (epoch 1) -> EU attaches (epoch 2) -> partition -> US takeover (epoch 3).
-    let lease_mgr = WorkspaceLeaseManager::new(root.space_id(), root.public_key(), &keys, &store);
-    let (l1, _) = lease_mgr
+    let lease_mgr = WorkspaceLeaseManager::new(authority, &store, &marks);
+    let l1 = lease_mgr
         .create_initial(
             &root,
             None,
-            ws.clone(),
+            &ws,
             None,
             LeaseMode::Optimistic,
             VcsMode::Both,
             snap_b3,
-            clock.now_unix(),
         )
         .await
         .unwrap();
-    assert_eq!(l1.epoch, 1);
+    assert_eq!(l1.lease().epoch, 1);
 
-    let (l2, etag_eu) = lease_mgr
+    let held_by_eu = lease_mgr
         .attach(
             &kp_eu,
             Some(grant_eu.clone()),
@@ -521,11 +580,10 @@ async fn multi_geo_split_brain_fencing_quarantine_packlets_and_git_locks() {
             node_eu,
             LeaseMode::Optimistic,
             false,
-            clock.now_unix(),
         )
         .await
         .unwrap();
-    assert_eq!(l2.epoch, 2);
+    assert_eq!(held_by_eu.lease().epoch, 2);
 
     // Non-takeover attach by US fails with Conflict.
     assert!(matches!(
@@ -537,7 +595,6 @@ async fn multi_geo_split_brain_fencing_quarantine_packlets_and_git_locks() {
                 node_us,
                 LeaseMode::Optimistic,
                 false,
-                clock.now_unix(),
             )
             .await,
         Err(SpaceError::Conflict { .. })
@@ -552,7 +609,7 @@ async fn multi_geo_split_brain_fencing_quarantine_packlets_and_git_locks() {
         0
     );
 
-    let (l3, _) = lease_mgr
+    let l3 = lease_mgr
         .attach(
             &kp_us,
             Some(grant_us.clone()),
@@ -560,29 +617,17 @@ async fn multi_geo_split_brain_fencing_quarantine_packlets_and_git_locks() {
             node_us,
             LeaseMode::Optimistic,
             true,
-            clock.now_unix(),
         )
         .await
         .unwrap();
-    assert_eq!(l3.epoch, 3);
-    assert_eq!(l3.holder, Some(node_us));
+    assert_eq!(l3.lease().epoch, 3);
+    assert_eq!(l3.lease().holder, Some(node_us));
 
     // EU reconnects and attempts flush with stale ETag -> 412 -> QuarantineRecord published!
     mesh.heal_all();
     let orphaned_snap = Blake3Digest::hash(b"orphaned-eu-edits");
     let outcome = lease_mgr
-        .flush_or_fence(
-            &kp_eu,
-            Some(grant_eu.clone()),
-            &ws,
-            node_eu,
-            2,
-            etag_eu,
-            LeaseMode::Optimistic,
-            VcsMode::Both,
-            orphaned_snap,
-            clock.now_unix(),
-        )
+        .flush_or_fence(&kp_eu, Some(grant_eu.clone()), &held_by_eu, orphaned_snap)
         .await
         .unwrap();
     match outcome {
@@ -594,7 +639,7 @@ async fn multi_geo_split_brain_fencing_quarantine_packlets_and_git_locks() {
             assert_eq!(quarantine.fenced_epoch, 2);
             assert_eq!(quarantine.winning_epoch, 3);
             assert_eq!(quarantine.orphaned_snapshot, orphaned_snap);
-            assert_eq!(winning_lease.epoch, 3);
+            assert_eq!(winning_lease.lease().epoch, 3);
             // Quarantine S3 key must NOT leak plaintext workspace name or epoch!
             assert!(!quarantine_key.contains("feature-x"));
             let stored_q = store.get(&quarantine_key).await.unwrap().unwrap();
@@ -604,7 +649,7 @@ async fn multi_geo_split_brain_fencing_quarantine_packlets_and_git_locks() {
                 &q_dec,
                 &root.space_id(),
                 root.public_key(),
-                clock.now_unix(),
+                &stored_at(clock.now_unix()),
             )
             .unwrap();
         }
@@ -635,32 +680,20 @@ async fn multi_geo_split_brain_fencing_quarantine_packlets_and_git_locks() {
     ));
 
     // Git ref lock contention, stale recovery after GIT_LOCK_TTL_SECONDS, and diverged replay.
-    let lock_mgr = GitRefLockManager::new(root.space_id(), root.public_key(), &keys, &store);
+    let lock_mgr = GitRefLockManager::new(authority, &store);
     lock_mgr
-        .acquire(
-            &kp_eu,
-            Some(grant_eu),
-            node_eu,
-            ws.clone(),
-            clock.now_unix(),
-        )
+        .acquire(&kp_eu, Some(grant_eu), node_eu, &ws)
         .await
         .unwrap();
     assert!(matches!(
         lock_mgr
-            .acquire(
-                &kp_us,
-                Some(grant_us.clone()),
-                node_us,
-                ws.clone(),
-                clock.now_unix()
-            )
+            .acquire(&kp_us, Some(grant_us.clone()), node_us, &ws,)
             .await,
         Err(SpaceError::Conflict { .. })
     ));
     clock.advance(GIT_LOCK_TTL_SECONDS);
     lock_mgr
-        .acquire(&kp_us, Some(grant_us), node_us, ws, clock.now_unix())
+        .acquire(&kp_us, Some(grant_us), node_us, &ws)
         .await
         .unwrap();
     lock_mgr.release().await.unwrap();
@@ -825,29 +858,44 @@ async fn adversarial_cbor_merkle_authority_traversal_and_grant_expiry_longevity(
     )
     .unwrap();
     assert!(matches!(
-        verify_workspace_lease(&impersonated, &root.space_id(), root.public_key(), 1_500),
+        verify_workspace_lease(
+            &impersonated,
+            &root.space_id(),
+            root.public_key(),
+            &stored_at(1_500)
+        ),
         Err(SpaceError::Unauthorized { .. })
     ));
 
     // Persist lease by A at t=1500, then advance past A's grant expiry (t=5000 > 2000).
-    let store = InMemoryObjectStore::new();
-    let mgr = WorkspaceLeaseManager::new(root.space_id(), root.public_key(), &keys, &store);
+    let clock = Arc::new(FakeClock::new(1_500));
+    let store = InMemoryObjectStore::new(Arc::clone(&clock) as Arc<dyn Clock>);
+    let marks = InMemoryLeaseMarks::new();
+    let space_name = SpaceName::new("kleya-demo").unwrap();
+    let authority = RecordAuthority {
+        space_id: root.space_id(),
+        space_name: &space_name,
+        root_public_key: root.public_key(),
+        keys: &keys,
+        store_copies: &[],
+    };
+    let mgr = WorkspaceLeaseManager::new(authority, &store, &marks);
     mgr.create_initial(
         &kp_a,
         Some(grant_a.clone()),
-        ws.clone(),
+        &ws,
         Some(ep_a),
         LeaseMode::Optimistic,
         VcsMode::Git,
         root_tree,
-        1_500,
     )
     .await
     .unwrap();
 
     // Expired grant_a cannot act at t=5000...
+    clock.set(5_000);
     assert!(matches!(
-        mgr.release(&kp_a, Some(grant_a), &ws, ep_a, root_tree, 5_000)
+        mgr.release(&kp_a, Some(grant_a), &ws, ep_a, root_tree)
             .await,
         Err(SpaceError::GrantExpired { .. })
     ));
@@ -862,7 +910,7 @@ async fn adversarial_cbor_merkle_authority_traversal_and_grant_expiry_longevity(
         9_000,
     )
     .unwrap();
-    let (taken, _) = mgr
+    let taken = mgr
         .attach(
             &kp_b,
             Some(grant_b.clone()),
@@ -870,12 +918,11 @@ async fn adversarial_cbor_merkle_authority_traversal_and_grant_expiry_longevity(
             ep_b,
             LeaseMode::Optimistic,
             true,
-            5_000,
         )
         .await
         .unwrap();
-    assert_eq!(taken.epoch, 2);
-    assert_eq!(taken.holder, Some(ep_b));
+    assert_eq!(taken.lease().epoch, 2);
+    assert_eq!(taken.lease().holder, Some(ep_b));
 
     // 5. CommitSigningCert rejects backdated attestations & malformed commit_id.
     let commit_kp = HybridSigningKeyPair::generate().unwrap();
@@ -927,9 +974,9 @@ async fn adversarial_cbor_merkle_authority_traversal_and_grant_expiry_longevity(
         5_500,
     )
     .unwrap();
-    verify_commit_attestation(&valid_att, &cert).unwrap();
+    verify_commit_attestation(&valid_att, &cert, &stored_at(5_500)).unwrap();
     valid_att.commit_id = Some("Z".repeat(40));
-    assert!(verify_commit_attestation(&valid_att, &cert).is_err());
+    assert!(verify_commit_attestation(&valid_att, &cert, &stored_at(5_500)).is_err());
 
     // 6. ControlFrame validation, `..` traversal normalization, virtual dir protection, & INI config.
     let bad_cf = ControlFrame::AnnounceSnapshot {

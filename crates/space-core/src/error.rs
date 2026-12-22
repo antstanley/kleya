@@ -1,5 +1,9 @@
 //! Typed error enum and exit-code mapping for `kleya-space`.
 
+use crate::{
+    limits::RECORD_TIME_SKEW_SECONDS,
+    model::{LeaseMark, SpaceName, WorkspaceName},
+};
 use serde::{Deserialize, Serialize};
 
 /// Boxed error cause retained across adapter boundaries.
@@ -42,6 +46,48 @@ impl SpaceExitCode {
     pub const fn code(self) -> i32 {
         self as i32
     }
+}
+
+/// Why the time of a signed record was refused.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub enum RecordTimeReason {
+    /// The object was not written with a single `PUT`.
+    #[error("it was stored by a multipart upload, whose storage time is not its writing time")]
+    Multipart,
+    /// The record's own timestamp and the store's time for the object disagree.
+    #[error(
+        "its record time {record_time} and the store's time {store_time} differ by more than \
+         {RECORD_TIME_SKEW_SECONDS} s"
+    )]
+    Skew {
+        /// Timestamp inside the record.
+        record_time: u64,
+        /// The store's time for the object.
+        store_time: u64,
+    },
+    /// The record's timestamp is outside the validity of the grant or certificate behind it.
+    #[error(
+        "its record time {record_time} is outside its authority, valid {issued_at}..{expires_at}"
+    )]
+    OutsideValidity {
+        /// Timestamp inside the record.
+        record_time: u64,
+        /// First second of the validity period.
+        issued_at: u64,
+        /// End of the validity period (exclusive).
+        expires_at: u64,
+    },
+    /// An attestation reached the store too long after its certificate expired.
+    #[error(
+        "it was stored at {store_time}, more than {RECORD_TIME_SKEW_SECONDS} s after its \
+         certificate expired at {expires_at}"
+    )]
+    StoredTooLate {
+        /// The store's time for the object.
+        store_time: u64,
+        /// Expiry of the certificate.
+        expires_at: u64,
+    },
 }
 
 /// Domain and storage error enumeration for `space-core` and its adapters.
@@ -102,6 +148,32 @@ pub enum SpaceError {
         expires_at: u64,
         /// Current Unix timestamp.
         now: u64,
+    },
+
+    /// A signed record was refused because of the time at which it was made or stored.
+    #[error("record '{key}' refused: {reason}; check the Space with `kleya space recover`")]
+    RecordTimeRejected {
+        /// Object key.
+        key: String,
+        /// Why the time was refused.
+        reason: RecordTimeReason,
+    },
+
+    /// The stored lease is missing, or older than one this host has already accepted.
+    #[error(
+        "the stored lease of workspace '{workspace}' {}; on a machine with the root key, run \
+         `kleya space recover {space} --ws {workspace} --mark {mark}`",
+        describe_rollback(.found.as_deref())
+    )]
+    LeaseRolledBack {
+        /// Space handle, needed to print a command that can be run as it stands.
+        space: SpaceName,
+        /// Workspace handle.
+        workspace: WorkspaceName,
+        /// Mark of the stored lease (`None` when there is no lease).
+        found: Option<Box<LeaseMark>>,
+        /// Newest lease this host has accepted.
+        mark: Box<LeaseMark>,
     },
 
     /// Active workspace lease was fenced by a higher epoch or strict offline grace.
@@ -183,6 +255,13 @@ pub enum SpaceError {
     Io(#[from] std::io::Error),
 }
 
+fn describe_rollback(found: Option<&LeaseMark>) -> String {
+    found.map_or_else(
+        || "is missing, although this host has accepted one".to_owned(),
+        |found| format!("({found}) does not follow the newest one this host has accepted"),
+    )
+}
+
 impl SpaceError {
     /// Wrap a storage adapter error while preserving its underlying cause.
     #[must_use]
@@ -204,7 +283,9 @@ impl SpaceError {
             Self::InvalidIdentifier { .. }
             | Self::Validation { .. }
             | Self::Unauthorized { .. }
-            | Self::GrantExpired { .. } => SpaceExitCode::ConfigInvalid,
+            | Self::GrantExpired { .. }
+            | Self::RecordTimeRejected { .. }
+            | Self::LeaseRolledBack { .. } => SpaceExitCode::ConfigInvalid,
             Self::NotFound { .. } => SpaceExitCode::NotFound,
             Self::Crypto { .. } | Self::SignatureInvalid { .. } => SpaceExitCode::KeyOrSignature,
             Self::LeaseFenced { .. } => SpaceExitCode::LeaseFenced,
@@ -268,5 +349,35 @@ mod tests {
                 .code(),
             70
         );
+    }
+    #[test]
+    fn record_refusals_exit_2_and_name_the_repair() {
+        let time = SpaceError::RecordTimeRejected {
+            key: "leases/ws-00.sealed".into(),
+            reason: RecordTimeReason::Multipart,
+        };
+        assert_eq!(time.exit_code().code(), 2);
+        assert!(time.to_string().contains("`kleya space recover`"));
+
+        let mark = LeaseMark {
+            epoch: 4,
+            updated_at: 1_700_000_000,
+            root_snapshot: crate::model::Blake3Digest::from_bytes([0xab; 32]),
+        };
+        let older = LeaseMark { epoch: 3, ..mark };
+        for found in [None, Some(Box::new(older))] {
+            let err = SpaceError::LeaseRolledBack {
+                space: SpaceName::new("team").unwrap(),
+                workspace: WorkspaceName::new("agent-1").unwrap(),
+                found,
+                mark: Box::new(mark),
+            };
+            assert_eq!(err.exit_code().code(), 2);
+            let command = format!(
+                "`kleya space recover team --ws agent-1 --mark 4:1700000000:{}`",
+                "ab".repeat(32)
+            );
+            assert!(err.to_string().contains(&command), "{err}");
+        }
     }
 }

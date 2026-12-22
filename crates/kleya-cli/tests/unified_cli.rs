@@ -1,4 +1,4 @@
-#![allow(missing_docs, clippy::unwrap_used)]
+#![allow(missing_docs, clippy::unwrap_used, clippy::panic)]
 
 use kleya_cli::envelope::BinaryUpdateAction;
 use kleya_cli::update::{build_update_plan, plan::installed_binaries, release};
@@ -7,9 +7,15 @@ use kleya_ipc::{
     capability_socket_path, read_frame, write_frame, BusHello, BusRequest, BusResponse,
     CapabilityAuthPolicy, CapabilityDescriptor, PrivateUnixListener, KLEYAD_SOCKET_NAME,
 };
-use space_core::model::{
-    Blake3Digest as SpaceDigest, SpaceId, SpaceIpcErrorCode, SpaceIpcRequest, SpaceIpcResponse,
-    SpaceName, WorkspaceName,
+use space_core::{
+    crypto::verify_space_manifest,
+    model::{
+        worker::{
+            RecordFailure, RecordFailureReason, RecoveredSource, WorkerRequest, WorkerResponse,
+        },
+        Blake3Digest as SpaceDigest, SpaceId, SpaceIpcErrorCode, SpaceIpcRequest, SpaceIpcResponse,
+        SpaceManifest, SpaceName, StoreCopyWindow, WorkspaceName,
+    },
 };
 use std::{
     fs,
@@ -991,4 +997,273 @@ async fn full_cli_to_kleyad_to_noded_loopback_e2e() {
     let _ = node_srv_task.await;
     close_endpoint(&ctrl_ep).await;
     close_endpoint(&node_ep).await;
+}
+
+/// One Space whose `kleya-spaced worker` is a script that logs requests and gives set replies.
+struct RecoverHost {
+    tmp: tempfile::TempDir,
+    cfg_path: PathBuf,
+    manifest: SpaceManifest,
+}
+
+const MARK: &str = "7:1760000000:abababababababababababababababababababababababababababababababab";
+
+impl RecoverHost {
+    fn new() -> Self {
+        let (tmp, bin_dir, _run_dir, cfg_path) = setup_env_dir();
+        let dir = tmp.path().display().to_string();
+        write_exec(
+            &bin_dir.join("kleya-spaced"),
+            &format!(
+                r#"request=$(cat)
+printf '%s\n' "$request" >> '{dir}/requests'
+case "$request" in
+  '{{"kind":"init"'*) echo '{{"kind":"ok"}}' ;;
+  '{{"kind":"recover-check"'*) cat '{dir}/check' ;;
+  '{{"kind":"recover-copied"'*) cat '{dir}/copied' ;;
+  '{{"kind":"recover-lease"'*) cat '{dir}/lease' ;;
+esac"#
+            ),
+        );
+        let output = kleya_in(
+            &tmp,
+            &cfg_path,
+            &["init", "alpha", "--bucket", "test-bucket"],
+        )
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        let mut requests = requests_in(&tmp);
+        let Some(WorkerRequest::Init { manifest, .. }) = requests.pop() else {
+            panic!("expected one init request");
+        };
+        fs::remove_file(tmp.path().join("requests")).unwrap();
+        Self {
+            tmp,
+            cfg_path,
+            manifest: *manifest,
+        }
+    }
+
+    fn reply(&self, file: &str, response: &WorkerResponse) {
+        let encoded = serde_json::to_vec(response).unwrap();
+        fs::write(self.tmp.path().join(file), encoded).unwrap();
+    }
+
+    fn report(
+        &self,
+        failures: &[(&str, RecordFailureReason)],
+        window: Option<StoreCopyWindow>,
+    ) -> WorkerResponse {
+        let failure = |(key, reason): &(&str, RecordFailureReason)| RecordFailure {
+            key: (*key).to_owned(),
+            reason: *reason,
+        };
+        WorkerResponse::RecoverReport {
+            records_checked: 5,
+            failures: failures.iter().map(failure).collect(),
+            failures_total: failures.len() as u64,
+            proposed_window: window,
+            manifest: Box::new(self.manifest.clone()),
+            manifest_etag: "\"etag-1\"".into(),
+        }
+    }
+
+    /// Run `kleya space recover alpha <args>`, answering on a terminal if there is an answer.
+    /// Returns the exit code, stdout, stderr and the requests that reached the worker.
+    fn recover(
+        &self,
+        args: &[&str],
+        answer: Option<&str>,
+    ) -> (i32, String, String, Vec<WorkerRequest>) {
+        let args = [&["recover", "alpha"], args].concat();
+        let mut command = kleya_in(&self.tmp, &self.cfg_path, &args);
+        let mut terminal = None;
+        command.stdin(Stdio::null());
+        if let Some(answer) = answer {
+            let pty = nix::pty::openpty(None, None).unwrap();
+            command.stdin(Stdio::from(pty.slave));
+            let mut master = fs::File::from(pty.master);
+            master.write_all(answer.as_bytes()).unwrap();
+            terminal = Some(master);
+        }
+        let output = command.output().unwrap();
+        drop(terminal);
+        let requests = requests_in(&self.tmp);
+        let _ = fs::remove_file(self.tmp.path().join("requests"));
+        (
+            output.status.code().unwrap(),
+            String::from_utf8(output.stdout).unwrap(),
+            String::from_utf8(output.stderr).unwrap(),
+            requests,
+        )
+    }
+}
+
+fn kleya_in(tmp: &tempfile::TempDir, cfg_path: &Path, args: &[&str]) -> Command {
+    let mut command = Command::new(kleya_bin());
+    command
+        .env("HOME", tmp.path())
+        .env("KLEYA_RUNTIME_DIR", tmp.path().join("run"))
+        .env("KLEYA_SPACES_DIR", tmp.path().join("spaces"))
+        .args(["--config", cfg_path.to_str().unwrap(), "space"])
+        .args(args);
+    command
+}
+
+fn requests_in(tmp: &tempfile::TempDir) -> Vec<WorkerRequest> {
+    let Ok(text) = fs::read_to_string(tmp.path().join("requests")) else {
+        return Vec::new();
+    };
+    let lines = text.lines();
+    lines.map(|l| serde_json::from_str(l).unwrap()).collect()
+}
+
+const COPIED: StoreCopyWindow = StoreCopyWindow {
+    copied_after: 1_760_000_000,
+    copied_before: 1_760_000_600,
+};
+
+#[test]
+fn space_recover_checks_records_and_exits_1_if_any_fails() {
+    let host = RecoverHost::new();
+    host.reply("check", &host.report(&[], None));
+    let (code, out, _, requests) = host.recover(&[], None);
+    assert_eq!(code, 0);
+    assert!(out.contains("records_checked=5 failures=0"), "{out}");
+    assert!(matches!(requests[..], [WorkerRequest::RecoverCheck { .. }]));
+
+    let failures = [("leases/ws-ab.sealed", RecordFailureReason::RolledBack)];
+    host.reply("check", &host.report(&failures, None));
+    let (code, out, _, _) = host.recover(&[], None);
+    assert_eq!(code, 1);
+    assert!(
+        out.contains("reason=rolled-back key=leases/ws-ab.sealed"),
+        "{out}"
+    );
+
+    let refused = WorkerResponse::Error {
+        code: SpaceIpcErrorCode::Invalid,
+        reason: "Space 'alpha' has no manifest.sealed".into(),
+    };
+    host.reply("check", &refused);
+    assert_eq!(host.recover(&[], None).0, 2);
+}
+
+#[test]
+fn space_recover_copied_signs_a_window_only_after_consent() {
+    let host = RecoverHost::new();
+    // Nothing fails because of time: no question, and the exit code of the plain check.
+    host.reply("check", &host.report(&[], None));
+    let (code, _, err, requests) = host.recover(&["--copied"], None);
+    assert_eq!((code, requests.len()), (0, 1), "{err}");
+    assert!(!err.contains("[y/N]"), "{err}");
+    let grant = ("peers/ab.sealed", RecordFailureReason::Grant);
+    host.reply("check", &host.report(&[grant], None));
+    let (code, _, _, requests) = host.recover(&["--copied"], None);
+    assert_eq!((code, requests.len()), (1, 1));
+
+    let time = ("roots/coord.sealed", RecordFailureReason::Time);
+    host.reply("check", &host.report(&[time], Some(COPIED)));
+    host.reply("copied", &WorkerResponse::Ok);
+    for answer in [None, Some("n\n"), Some("\n")] {
+        let (code, _, _, requests) = host.recover(&["--copied"], answer);
+        assert_eq!((code, requests.len()), (10, 1), "{answer:?}");
+    }
+    let (code, out, err, mut requests) = host.recover(&["--copied"], Some("y\n"));
+    assert_eq!((code, requests.len()), (0, 2), "{err}");
+    assert!(out.contains("from=2025-10-09T08:53:20Z"), "{out}");
+    assert!(err.contains("1 of the listed records"), "{err}");
+    let Some(WorkerRequest::RecoverCopied {
+        config,
+        subkeys,
+        manifest,
+        if_match,
+    }) = requests.pop()
+    else {
+        panic!("expected recover-copied");
+    };
+    assert_eq!(if_match, "\"etag-1\"");
+    assert_eq!(manifest.store_copies, [COPIED]);
+    verify_space_manifest(&manifest, &config.space_id, &subkeys.domain_keys).unwrap();
+
+    host.reply("copied", &host.report(&[grant], None));
+    let (code, out, _, _) = host.recover(&["--copied"], Some("y\n"));
+    assert_eq!(code, 1);
+    assert!(out.contains("reason=grant key=peers/ab.sealed"), "{out}");
+}
+
+#[test]
+fn space_recover_ws_passes_a_limited_grant_and_the_mark_to_the_worker() {
+    let host = RecoverHost::new();
+    host.reply("lease", &WorkerResponse::Ok);
+    let args = ["--ws", "agent-1", "--mark", MARK];
+    for answer in [None, Some("no\n")] {
+        let (code, _, _, requests) = host.recover(&args, answer);
+        assert_eq!((code, requests.len()), (10, 0), "{answer:?}");
+    }
+    let (code, out, err, mut requests) = host.recover(&args, Some("yes\n"));
+    assert_eq!((code, requests.len()), (0, 1), "{err}");
+    assert!(out.contains("nothing changed"), "{out}");
+    assert!(
+        err.contains("workspace 'agent-1' in space 'alpha'"),
+        "{err}"
+    );
+    let Some(WorkerRequest::RecoverLease {
+        authority, mark, ..
+    }) = requests.pop()
+    else {
+        panic!("expected recover-lease");
+    };
+    assert_eq!(mark.unwrap().to_string(), MARK);
+    assert_eq!(authority.workspace.as_str(), "agent-1");
+    let limited_to: Vec<_> = authority
+        .grant
+        .workspaces
+        .iter()
+        .map(WorkspaceName::as_str)
+        .collect();
+    assert_eq!(limited_to, ["agent-1"]);
+
+    let recovered = WorkerResponse::LeaseRecovered {
+        workspace: WorkspaceName::new("agent-1").unwrap(),
+        epoch: 8,
+        root_snapshot: SpaceDigest::hash(b"snapshot"),
+        source: RecoveredSource::Store,
+    };
+    host.reply("lease", &recovered);
+    let (code, out, _, _) = host.recover(&["--ws", "agent-1"], Some("y\n"));
+    assert_eq!(code, 0);
+    assert!(
+        out.contains("epoch=8") && out.contains("source=store"),
+        "{out}"
+    );
+}
+
+#[test]
+fn space_recover_refuses_bad_arguments_without_starting_the_worker() {
+    let host = RecoverHost::new();
+    let upper = MARK.to_uppercase();
+    for args in [
+        &["--copied", "--ws", "agent-1"][..],
+        &["--mark", MARK][..],
+        &["--copied", "--mark", MARK][..],
+        &["--ws", "agent-1", "--mark", "7:1760000000"][..],
+        &["--ws", "agent-1", "--mark", &MARK[..MARK.len() - 1]][..],
+        &["--ws", "agent-1", "--mark", &upper][..],
+        &["--ws", "Not A Name"][..],
+    ] {
+        let (code, _, err, requests) = host.recover(args, Some("y\n"));
+        assert_eq!((code, requests.len()), (2, 0), "{args:?}: {err}");
+    }
+}
+
+#[test]
+fn space_init_refuses_a_directory_bucket() {
+    let (tmp, _, _, cfg_path) = setup_env_dir();
+    let args = ["init", "alpha", "--bucket", "data--use1-az4--x-s3"];
+    let output = kleya_in(&tmp, &cfg_path, &args).output().unwrap();
+    assert_eq!(output.status.code(), Some(2), "{output:?}");
+    assert!(!tmp.path().join("spaces/alpha.json").exists());
 }

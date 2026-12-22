@@ -420,7 +420,29 @@ Fetches the leased workspace's scoped credential and commit-signing environment 
 kleya space gc <NAME> [--dry-run]
 ```
 
-Scans S3 via `kleya-spaced worker` to report (`--dry-run`) or delete unreachable snapshots and `.spack` packlets.
+Scans S3 via `kleya-spaced worker` to report (`--dry-run`) or delete unreachable snapshots and `.spack` packlets. If a stored record cannot be accepted, it stops with exit `74` and deletes nothing.
+
+### `kleya space recover`
+
+```text
+kleya space recover <NAME> [--copied | --ws <WS> [--mark <EPOCH:UPDATED_AT:ROOT_SNAPSHOT>]]
+```
+
+Checks every signed record in the bucket via `kleya-spaced worker` and repairs what hosts refuse. Needs the root key; the Space need not be mounted. See [Checking and repairing stored records](spaces.md#checking-and-repairing-stored-records).
+
+| Flag | Description |
+|---|---|
+| *(none)* | Check only. Prints the object key and reason (`time`, `multipart`, `grant`, `invalid` or `rolled-back`) of each failing record, up to 1,000, and the total |
+| `--copied` | Accept the storage times of a bucket whose objects were copied from another one |
+| `--ws <WS>` | Publish a new lease for a workspace whose stored lease is missing or refused |
+| `--mark <MARK>` | Newest lease known to the host that refused the stored one. Copy it from that host's message. The form is `<epoch>:<updated_at>:<root_snapshot>`: two decimal numbers and 64 lowercase hexadecimal characters. Requires `--ws` |
+
+| Exit code | Meaning |
+|---|---|
+| `0` | Every record passes, the repair was made, or there was nothing to repair |
+| `1` | Failing records remain (without a flag, or with `--copied`) |
+| `2` | Invalid arguments, no manifest in the bucket, or no snapshot to restore |
+| `10` | A repair was declined, or there is no terminal to ask on |
 
 ### `kleya space daemon`
 
@@ -536,7 +558,7 @@ kleya-spaced revision
 ```
 
 - `serve`: Serves one Space over loopback `NFSv3`, `kleyad` capability routing (`kleya/space/1`), and local `<run_dir>/caps/spaces/<space>.sock`. Default `state_dir`: `/var/lib/kleya/spaces` (`--system-node`), `$XDG_STATE_HOME/kleya/spaces`, or `$HOME/.config/kleya/spaces`. `--sign-program` overrides the Git `gpg.ssh.program` invoked inside `kleya space exec`.
-- `worker`: Executes one unmounted S3 operation (`init`, `gc`, or `verify-commit`) over stdin/stdout JSON.
+- `worker`: Executes one unmounted S3 operation (`init`, `gc`, `recover`, or `verify-commit`) over stdin/stdout JSON.
 - `revision`: Prints the daemon build revision.
 
 ### `kleya-node-aws` (AWS EC2 compute provider plugin)

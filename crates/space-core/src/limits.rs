@@ -87,6 +87,27 @@ pub const LEASE_HEARTBEAT_SECONDS: u64 = 20;
 pub const LEASE_STRICT_GRACE_SECONDS: u64 = 120;
 /// Stale recovery ceiling on `refs/git_lock.sealed` in seconds.
 pub const GIT_LOCK_TTL_SECONDS: u64 = 15;
+/// Largest accepted difference between a record's timestamp and the store's time, in seconds.
+pub const RECORD_TIME_SKEW_SECONDS: u64 = 300;
+/// Time limit for writing one signed record, including retries, in seconds.
+pub const RECORD_PUT_TIMEOUT_SECONDS: u64 = 60;
+/// Maximum number of workspaces remembered in one host's `lease-marks.json`.
+pub const LEASE_MARKS_MAX: usize = 4_096;
+/// Largest encoded entry in `lease-marks.json` in bytes.
+pub const LEASE_MARK_ENTRY_BYTES_MAX: usize = 256;
+/// Largest `lease-marks.json` a host will read, in bytes (1 MiB).
+pub const LEASE_MARKS_BYTES_MAX: usize = 1_048_576;
+/// Maximum number of copy windows in one `SpaceManifest`.
+pub const STORE_COPIES_MAX: usize = 16;
+/// Longest copy window in seconds (7 days).
+pub const STORE_COPY_WINDOW_SECONDS_MAX: u64 = 604_800;
+/// Maximum number of failing records listed in one `recover-report`.
+pub const RECOVER_FAILURES_MAX: usize = 1_000;
+/// Maximum total length of the object keys listed in one `recover-report`, in bytes (128 KiB).
+///
+/// A listing can hold keys that no Space record would use, so the count alone does not keep
+/// the report below the worker's response limit.
+pub const RECOVER_FAILURE_KEYS_BYTES_MAX: usize = 131_072;
 /// Window during which offline cold reads return `NFS3ERR_JUKEBOX`.
 pub const COLD_READ_JUKEBOX_SECONDS: u64 = 5;
 /// Hard bound before an unreachable cold chunk returns `NFS3ERR_IO`.
@@ -127,6 +148,9 @@ const _: () = assert!(CHUNK_AVG_BYTES < CHUNK_MAX_BYTES);
 const _: () = assert!(CHUNK_MAX_BYTES < PACKLET_TARGET_BYTES);
 const _: () = assert!(PACKLET_TARGET_BYTES <= PACKLET_MAX_BYTES);
 const _: () = assert!(COLD_READ_JUKEBOX_SECONDS < COLD_READ_TIMEOUT_SECONDS);
+const _: () = assert!(2 * RECORD_PUT_TIMEOUT_SECONDS < RECORD_TIME_SKEW_SECONDS);
+const _: () = assert!(RECORD_TIME_SKEW_SECONDS < STORE_COPY_WINDOW_SECONDS_MAX);
+const _: () = assert!(LEASE_MARKS_MAX * LEASE_MARK_ENTRY_BYTES_MAX <= LEASE_MARKS_BYTES_MAX);
 const _: () = assert!(LOCAL_EXTENT_BYTES == SINGLE_CHUNK_BYTES_MAX);
 const _: () = assert!(PACKLET_PREFIX_BYTES == 4 + 4 + AEAD_SALT_BYTES);
 const _: () = assert!(ML_DSA_65_PUB_BYTES == 1_952 && ML_DSA_65_SIG_BYTES == 3_309);
@@ -154,5 +178,26 @@ mod tests {
         assert_eq!(b64_len(ML_KEM_768_EK_BYTES), ML_KEM_768_EK_B64_LEN);
         assert_eq!(b64_len(ML_KEM_768_CT_BYTES), ML_KEM_768_CT_B64_LEN);
         assert_eq!(b64_len(INLINE_FILE_BYTES_MAX), INLINE_FILE_B64_MAX);
+    }
+
+    #[test]
+    fn manifest_copy_windows_are_bounded_in_number_and_length() {
+        use crate::model::{records::validate_store_copies, StoreCopyWindow};
+        let window = |span: u64| StoreCopyWindow {
+            copied_after: 1_000,
+            copied_before: 1_000 + span,
+        };
+        for (count, accepted) in [(15, true), (16, true), (17, false)] {
+            let windows = vec![window(1); count];
+            assert_eq!(validate_store_copies(&windows).is_ok(), accepted, "{count}");
+        }
+        for (span, accepted) in [(604_799, true), (604_800, true), (604_801, false)] {
+            assert_eq!(window(span).validate().is_ok(), accepted, "{span}");
+        }
+        let reversed = StoreCopyWindow {
+            copied_after: 2,
+            copied_before: 1,
+        };
+        assert!(reversed.validate().is_err());
     }
 }

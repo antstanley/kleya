@@ -52,7 +52,7 @@ kleya/
 │       ├── src/bindings.rs          # paired host binding store helpers
 │       ├── src/plugin.rs            # trusted bin_dir discovery + stdio JSON-RPC clients
 │       ├── src/node.rs              # node / launch / list / connect / terminate flows
-│       ├── src/space.rs             # space init / attach / mount / unmount / status / ws / scratch / artifact / creds / verify-commit / sign-commit / exec / gc / daemon flows
+│       ├── src/space.rs             # space init / attach / mount / unmount / status / ws / scratch / artifact / creds / verify-commit / sign-commit / exec / gc / recover / daemon flows
 │       ├── src/cap.rs               # cap enable / disable / list / status / update flows
 │       ├── src/session.rs           # session consent, kleya-auth-aws + kleya-auth-<name> plugins
 │       ├── src/envelope.rs          # versioned CLI JSON envelopes

@@ -16,7 +16,7 @@ Every operator and agent workflow enters through `kleya` ([`crates/kleya-cli/src
 | **Compute providers** | `kleya node provider list\|enable\|disable\|update` | No | None |
 | **Node lifecycle** | `kleya launch`, `kleya list`, `kleya connect`, `kleya terminate` | Yes (for cloud Nodes) | Local `kleyad` + remote `kleyad` + `kleya-noded` |
 | **Nodes execution** | `kleya node configure\|apply\|exec\|harness\|terminal\|copy\|enroll\|update\|revoke` | Only if cloud lookup | Local `kleyad` + remote `kleyad` + `kleya-noded` |
-| **Spaces (local)** | `kleya space init\|mount\|unmount\|status\|ws\|scratch\|artifact\|creds\|verify-commit\|sign-commit\|exec\|gc\|daemon` | No | Local `kleya-spaced` (+ `kleyad` when mounted) |
+| **Spaces (local)** | `kleya space init\|mount\|unmount\|status\|ws\|scratch\|artifact\|creds\|verify-commit\|sign-commit\|exec\|gc\|recover\|daemon` | No | Local `kleya-spaced` (+ `kleyad` when mounted) |
 | **Spaces (remote attach)** | `kleya space attach SPACE --node HANDLE [--ws WS]` | Only if cloud lookup | Local `kleyad` + remote `kleyad` + `kleya-spaced` |
 | **Self-update** | `kleya update [--check] [--yes] [--version V] [--pre] [--json]` | No | None (stops idle `kleyad`) |
 | **Local helpers** | `kleya config show\|path`, `kleya completions <shell>` | No | None |

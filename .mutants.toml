@@ -13,6 +13,8 @@ examine_globs = [
     "crates/kleya-core/src/config.rs",
     "crates/kleya-core/src/commands/connect.rs",
     "crates/kleya-core/src/bootstrap/encode.rs",
+    "crates/space-core/src/model/lease_mark.rs",
+    "crates/space-core/src/record_time.rs",
 ]
 
 # Skip generated/snapshot files and obvious noise.

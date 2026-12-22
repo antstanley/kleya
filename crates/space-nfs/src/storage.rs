@@ -26,6 +26,8 @@ const INODES_TABLE: TableDefinition<u64, &[u8]> = TableDefinition::new("inodes")
 const DIRENTS_TABLE: TableDefinition<u64, &[u8]> = TableDefinition::new("dirents");
 const META_TABLE: TableDefinition<&str, &[u8]> = TableDefinition::new("meta");
 const LRU_TABLE: TableDefinition<&[u8], &[u8]> = TableDefinition::new("chunk_lru");
+/// Records waiting to be stored in the bucket, by object key.
+const JOURNAL_TABLE: TableDefinition<&str, &[u8]> = TableDefinition::new("journal");
 
 /// Root inode number of a mounted Space.
 pub const ROOT_INO: u64 = 1;
@@ -145,6 +147,17 @@ fn atomic_write(path: &Path, bytes: &[u8], tmp_id: u64) -> Result<()> {
     Ok(())
 }
 
+/// Ensure that all tables exist, in one write transaction.
+fn create_tables(db: &Database) -> Result<()> {
+    let tx = db.begin_write().map_err(map_redb)?;
+    let _ = tx.open_table(INODES_TABLE).map_err(map_redb)?;
+    let _ = tx.open_table(DIRENTS_TABLE).map_err(map_redb)?;
+    let _ = tx.open_table(META_TABLE).map_err(map_redb)?;
+    let _ = tx.open_table(LRU_TABLE).map_err(map_redb)?;
+    let _ = tx.open_table(JOURNAL_TABLE).map_err(map_redb)?;
+    tx.commit().map_err(map_redb)
+}
+
 impl EncryptedLocalStore {
     /// Open or initialize an encrypted local store at `state_dir` under memory-only `k_local`.
     pub fn open(
@@ -183,15 +196,7 @@ impl EncryptedLocalStore {
             fs::set_permissions(&db_path, fs::Permissions::from_mode(0o600))?;
         }
 
-        // Ensure all tables exist in one initial write transaction.
-        {
-            let tx = db.begin_write().map_err(map_redb)?;
-            let _ = tx.open_table(INODES_TABLE).map_err(map_redb)?;
-            let _ = tx.open_table(DIRENTS_TABLE).map_err(map_redb)?;
-            let _ = tx.open_table(META_TABLE).map_err(map_redb)?;
-            let _ = tx.open_table(LRU_TABLE).map_err(map_redb)?;
-            tx.commit().map_err(map_redb)?;
-        }
+        create_tables(&db)?;
 
         let store = Self {
             db,
@@ -281,6 +286,54 @@ impl EncryptedLocalStore {
         let aad = format!("redb:meta:{key}");
         let plain = open_local_blob(&self.k_local, aad.as_bytes(), guard.value())?;
         Ok(Some(plain))
+    }
+
+    /// Durably store an AEAD-sealed record that waits to be uploaded to `key`.
+    pub fn put_journal(&self, key: &str, value: &[u8]) -> Result<()> {
+        assert_ne!(key, "");
+        let aad = format!("redb:journal:{key}");
+        let sealed = seal_local_blob(&self.k_local, aad.as_bytes(), value)?;
+        let tx = self.db.begin_write().map_err(map_redb)?;
+        {
+            let mut tbl = tx.open_table(JOURNAL_TABLE).map_err(map_redb)?;
+            tbl.insert(key, sealed.as_slice()).map_err(map_redb)?;
+        }
+        tx.commit().map_err(map_redb)?;
+        Ok(())
+    }
+
+    /// List the object keys of all journaled records.
+    pub fn journal_keys(&self) -> Result<Vec<String>> {
+        let tx = self.db.begin_read().map_err(map_redb)?;
+        let tbl = tx.open_table(JOURNAL_TABLE).map_err(map_redb)?;
+        let mut keys = Vec::new();
+        for item in tbl.iter().map_err(map_redb)? {
+            let (key, _) = item.map_err(map_redb)?;
+            keys.push(key.value().to_owned());
+        }
+        Ok(keys)
+    }
+
+    /// Read and decrypt the record journaled for `key`.
+    pub fn get_journal(&self, key: &str) -> Result<Option<Vec<u8>>> {
+        let tx = self.db.begin_read().map_err(map_redb)?;
+        let tbl = tx.open_table(JOURNAL_TABLE).map_err(map_redb)?;
+        let Some(guard) = tbl.get(key).map_err(map_redb)? else {
+            return Ok(None);
+        };
+        let aad = format!("redb:journal:{key}");
+        open_local_blob(&self.k_local, aad.as_bytes(), guard.value()).map(Some)
+    }
+
+    /// Remove the record journaled for `key`, if any.
+    pub fn remove_journal(&self, key: &str) -> Result<()> {
+        let tx = self.db.begin_write().map_err(map_redb)?;
+        {
+            let mut tbl = tx.open_table(JOURNAL_TABLE).map_err(map_redb)?;
+            let _ = tbl.remove(key).map_err(map_redb)?;
+        }
+        tx.commit().map_err(map_redb)?;
+        Ok(())
     }
 
     /// Persist an AEAD-sealed [`StoredInode`] into `redb`.

@@ -68,6 +68,15 @@ pub const GRANT_EXPIRY_POLL_INTERVAL: Duration = Duration::from_secs(1);
 /// Default commit-signing certificate lifetime when the grant allows longer (24 h).
 pub const COMMIT_CERT_TTL_SECONDS: u64 = 24 * 60 * 60;
 
+/// Deadline for each store request made while `git` or `jj` waits for a signature.
+///
+/// After it, the daemon signs with its estimate of the store's time and keeps the attestation in
+/// the journal. The whole exchange must fit into [`IPC_TIMEOUT`].
+pub const SIGNING_STORE_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Maximum number of commit attestations waiting in the journal.
+pub const ATTESTATION_JOURNAL_MAX: usize = 4_096;
+
 /// Bytes per GiB used to convert `SpaceConfig.cache_max_gib`.
 pub const BYTES_PER_GIB: u64 = 1024 * 1024 * 1024;
 
@@ -76,4 +85,5 @@ const _: () = assert!(BUS_RECONNECT_MAX.as_millis() == 2_000);
 const _: () = assert!(HANDSHAKE_FRAME_BYTES_MAX < WIRE_FRAME_BYTES_MAX);
 const _: () = assert!(CONTROL_FRAME_BYTES_MAX < WIRE_FRAME_BYTES_MAX);
 const _: () = assert!(SNAPSHOT_STREAM_FRAME_BYTES < WIRE_FRAME_BYTES_MAX);
+const _: () = assert!(2 * SIGNING_STORE_TIMEOUT.as_secs() < IPC_TIMEOUT.as_secs());
 const _: () = assert!(DAEMON_REVISION.len() <= 64);

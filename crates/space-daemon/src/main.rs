@@ -10,7 +10,7 @@ use space_core::{model::SpaceName, ports::SystemClock, SpaceError};
 use space_daemon::{
     bus::KleyadSockets,
     limits::DAEMON_REVISION,
-    run::run,
+    run::{default_state_dir, run},
     service::{DaemonOptions, DEFAULT_SIGN_PROGRAM},
     worker::run_stdio_worker,
 };
@@ -45,30 +45,10 @@ enum Command {
         #[arg(long, default_value = DEFAULT_SIGN_PROGRAM)]
         sign_program: String,
     },
-    /// Execute one unmounted S3 operation (`init`, `gc`, `verify-commit`) over stdio JSON.
+    /// Execute one unmounted S3 operation (`init`, `gc`, `recover`, `verify-commit`) over JSON.
     Worker,
     /// Print the daemon revision string and exit.
     Revision,
-}
-
-fn default_state_dir(system_node: bool) -> PathBuf {
-    if system_node {
-        return PathBuf::from("/var/lib/kleya/spaces");
-    }
-    if let Ok(xdg) = std::env::var("XDG_STATE_HOME") {
-        if !xdg.is_empty() {
-            return PathBuf::from(xdg).join("kleya").join("spaces");
-        }
-    }
-    if let Ok(home) = std::env::var("HOME") {
-        if !home.is_empty() {
-            return PathBuf::from(home)
-                .join(".config")
-                .join("kleya")
-                .join("spaces");
-        }
-    }
-    PathBuf::from("/tmp/kleya-spaces")
 }
 
 fn init_tracing() {

@@ -1,19 +1,19 @@
 //! Loopback HTTP/1.1 mock S3 integration tests for `space-s3`.
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
+use aws_smithy_types::{date_time::Format, DateTime};
 use space_core::{
-    crypto::{
-        open_envelope, s3_keys, sign_space_grant, verify_quarantine_record, HybridSigningKeyPair,
-        SpaceDomainKeys,
-    },
+    authority::RecordAuthority,
+    crypto::{s3_keys, sign_space_grant, HybridSigningKeyPair, SpaceDomainKeys},
+    fakes::InMemoryLeaseMarks,
     leases::{FlushOutcome, GitRefLockManager, WorkspaceLeaseManager},
     limits::GIT_LOCK_TTL_SECONDS,
     model::{
-        Blake3Digest, GrantRole, IrohEndpointId, LeaseMode, SealedEnvelope, VcsMode, WorkspaceName,
+        Blake3Digest, GrantRole, IrohEndpointId, LeaseMode, SpaceName, VcsMode, WorkspaceName,
     },
     packlet::{decode_chunk_frame, decode_header, parse_prefix, PackletBuilder},
     ports::{ObjectStore, PutCondition},
-    SpaceError,
+    RecordTimeReason, SpaceError,
 };
 use space_s3::{S3ObjectStore, S3StoreConfig, StaticS3Credentials};
 use std::{
@@ -41,10 +41,41 @@ struct RequestLog {
 struct MockObj {
     bytes: Vec<u8>,
     etag: String,
+    stored_at: u64,
+    /// Number of parts of a multipart upload, reported only when a part is requested.
+    parts: Option<usize>,
 }
+
+/// What the server sends in place of a time.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+enum Times {
+    #[default]
+    Correct,
+    Missing,
+    Malformed,
+}
+
+impl Times {
+    /// Render `unix` for a header or a listing, or `None` to leave the time out.
+    fn render(self, unix: u64, format: Format) -> Option<String> {
+        match self {
+            Self::Correct => {
+                let time = DateTime::from_secs(i64::try_from(unix).unwrap());
+                Some(time.fmt(format).unwrap())
+            }
+            Self::Missing => None,
+            Self::Malformed => Some("yesterday".to_owned()),
+        }
+    }
+}
+
+const START: u64 = 1_760_000_000;
 
 #[derive(Default)]
 struct MockS3State {
+    /// The server's clock in seconds after `START`; it has nothing to do with this host's.
+    elapsed: AtomicU64,
+    times: RwLock<Times>,
     objects: RwLock<BTreeMap<String, MockObj>>,
     etag_seq: AtomicU64,
     requests: RwLock<Vec<RequestLog>>,
@@ -53,7 +84,16 @@ struct MockS3State {
 impl MockS3State {
     fn next_etag(&self) -> String {
         let n = self.etag_seq.fetch_add(1, Ordering::SeqCst) + 1;
-        format!("\"s3etag-{n:016x}\"")
+        format!("\"{n:032x}\"")
+    }
+
+    fn now(&self) -> u64 {
+        START + self.elapsed.load(Ordering::SeqCst)
+    }
+
+    fn time_header(&self, name: &'static str, unix: u64) -> Option<(&'static str, String)> {
+        let times = *self.times.read().unwrap();
+        Some((name, times.render(unix, Format::HttpDate)?))
     }
 }
 
@@ -99,6 +139,18 @@ impl MockS3Server {
         })
         .await
         .unwrap()
+    }
+
+    fn advance(&self, seconds: u64) {
+        self.state.elapsed.fetch_add(seconds, Ordering::SeqCst);
+    }
+
+    fn set_times(&self, times: Times) {
+        *self.state.times.write().unwrap() = times;
+    }
+
+    fn update(&self, path: &str, change: impl FnOnce(&mut MockObj)) {
+        change(self.state.objects.write().unwrap().get_mut(path).unwrap());
     }
 
     fn logged_requests(&self) -> Vec<RequestLog> {
@@ -221,6 +273,7 @@ async fn handle_conn(mut stream: TcpStream, state: Arc<MockS3State>) -> std::io:
         });
 
         let resp = dispatch_s3(&state, &method, &target, &headers, body);
+        let resp = with_date(&state, resp);
         stream.write_all(&resp).await?;
         stream.flush().await?;
     }
@@ -258,6 +311,18 @@ fn http_response(status: &str, extra_headers: &[(&str, String)], body: &[u8]) ->
     let mut bytes = resp.into_bytes();
     bytes.extend_from_slice(body);
     bytes
+}
+
+/// Add the server's time, which S3 sends with every response including errors.
+fn with_date(state: &MockS3State, resp: Vec<u8>) -> Vec<u8> {
+    let Some((name, value)) = state.time_header("Date", state.now()) else {
+        return resp;
+    };
+    let line_end = resp.windows(2).position(|w| w == b"\r\n").unwrap() + 2;
+    let mut out = resp[..line_end].to_vec();
+    out.extend_from_slice(format!("{name}: {value}\r\n").as_bytes());
+    out.extend_from_slice(&resp[line_end..]);
+    out
 }
 
 fn xml_error(status: &str, code: &str, msg: &str) -> Vec<u8> {
@@ -301,9 +366,14 @@ fn dispatch_s3(
         for (full_key, obj) in guard.iter() {
             if let Some(key_in_bucket) = full_key.strip_prefix(&full_bucket_prefix) {
                 if key_in_bucket.starts_with(&prefix) {
+                    let times = *state.times.read().unwrap();
+                    let modified = times
+                        .render(obj.stored_at, Format::DateTime)
+                        .map_or_else(String::new, |t| format!("<LastModified>{t}</LastModified>"));
                     let _ = write!(
                         xml,
-                        "<Contents><Key>{key_in_bucket}</Key><ETag>{}</ETag><Size>{}</Size></Contents>",
+                        "<Contents><Key>{key_in_bucket}</Key>{modified}<ETag>{}</ETag>\
+                         <Size>{}</Size></Contents>",
                         obj.etag,
                         obj.bytes.len()
                     );
@@ -346,9 +416,17 @@ fn dispatch_s3(
                 MockObj {
                     bytes: body,
                     etag: etag.clone(),
+                    stored_at: state.now(),
+                    parts: None,
                 },
             );
             http_response("200 OK", &[("ETag", etag)], b"")
+        }
+        "HEAD" => {
+            // A HEAD response never has a body, so an error carries no code either.
+            let found = state.objects.read().unwrap().contains_key(&path);
+            let status = if found { "200 OK" } else { "404 Not Found" };
+            http_response(status, &[], b"")
         }
         "GET" => {
             let guard = state.objects.read().unwrap();
@@ -384,7 +462,15 @@ fn dispatch_s3(
                     }
                 }
             }
-            http_response("200 OK", &[("ETag", obj.etag.clone())], &obj.bytes)
+            let mut resp_headers = vec![("ETag", obj.etag.clone())];
+            resp_headers.extend(state.time_header("Last-Modified", obj.stored_at));
+            let part_requested = raw_query.split('&').any(|pair| pair == "partNumber=1");
+            if let Some(parts) = obj.parts.filter(|_| part_requested) {
+                resp_headers.push(("x-amz-mp-parts-count", parts.to_string()));
+                let first_part = &obj.bytes[..obj.bytes.len().div_ceil(parts)];
+                return http_response("206 Partial Content", &resp_headers, first_part);
+            }
+            http_response("200 OK", &resp_headers, &obj.bytes)
         }
         "DELETE" => {
             state.objects.write().unwrap().remove(&path);
@@ -407,7 +493,7 @@ async fn s3_conditional_writes_lease_fencing_and_anonymized_paths() {
     let ep_a = IrohEndpointId::from_bytes([0x1A; 32]);
     let ep_b = IrohEndpointId::from_bytes([0x2B; 32]);
     let ws = WorkspaceName::new("secret-ws").unwrap();
-    let now = 1_760_000_000u64;
+    let now = START;
 
     let grant_a = sign_space_grant(
         &root,
@@ -430,41 +516,48 @@ async fn s3_conditional_writes_lease_fencing_and_anonymized_paths() {
     )
     .unwrap();
 
-    let mgr = WorkspaceLeaseManager::new(root.space_id(), root.public_key(), &keys, &store);
+    let name = SpaceName::new("alpha").unwrap();
+    let authority = RecordAuthority {
+        space_id: root.space_id(),
+        space_name: &name,
+        root_public_key: root.public_key(),
+        keys: &keys,
+        store_copies: &[],
+    };
+    let marks = InMemoryLeaseMarks::new();
+    let mgr = WorkspaceLeaseManager::new(authority, &store, &marks);
     let initial_snap = Blake3Digest::hash(b"snap-0");
-    let (l1, _) = mgr
+    let l1 = mgr
         .create_initial(
             &root,
             None,
-            ws.clone(),
+            &ws,
             None,
             LeaseMode::Optimistic,
             VcsMode::Both,
             initial_snap,
-            now,
         )
         .await
         .unwrap();
-    assert_eq!(l1.epoch, 1);
+    assert_eq!(l1.lease().epoch, 1);
 
     // Duplicate create rejected by S3 If-None-Match: "*" -> AlreadyExists.
     assert!(matches!(
         mgr.create_initial(
             &root,
             None,
-            ws.clone(),
+            &ws,
             None,
             LeaseMode::Optimistic,
             VcsMode::Both,
             initial_snap,
-            now,
         )
         .await,
         Err(SpaceError::AlreadyExists { .. })
     ));
 
     // A attaches -> epoch 2; B takes over -> epoch 3; A flushes with stale ETag -> 412 -> Quarantine!
-    let (_, etag_a) = mgr
+    let held_by_a = mgr
         .attach(
             &kp_a,
             Some(grant_a.clone()),
@@ -472,36 +565,21 @@ async fn s3_conditional_writes_lease_fencing_and_anonymized_paths() {
             ep_a,
             LeaseMode::Optimistic,
             false,
-            now,
         )
         .await
         .unwrap();
-    let (l3, _) = mgr
-        .attach(
-            &kp_b,
-            Some(grant_b),
-            &ws,
-            ep_b,
-            LeaseMode::Optimistic,
-            true,
-            now,
-        )
+    let l3 = mgr
+        .attach(&kp_b, Some(grant_b), &ws, ep_b, LeaseMode::Optimistic, true)
         .await
         .unwrap();
-    assert_eq!(l3.epoch, 3);
+    assert_eq!(l3.lease().epoch, 3);
 
     let outcome = mgr
         .flush_or_fence(
             &kp_a,
             Some(grant_a),
-            &ws,
-            ep_a,
-            2,
-            etag_a,
-            LeaseMode::Optimistic,
-            VcsMode::Both,
+            &held_by_a,
             Blake3Digest::hash(b"orphan"),
-            now,
         )
         .await
         .unwrap();
@@ -512,14 +590,19 @@ async fn s3_conditional_writes_lease_fencing_and_anonymized_paths() {
             winning_lease,
         } => {
             assert_eq!(quarantine.fenced_epoch, 2);
-            assert_eq!(winning_lease.epoch, 3);
-            let stored = store.get(&quarantine_key).await.unwrap().unwrap();
-            let env: SealedEnvelope = serde_json::from_slice(&stored.bytes).unwrap();
-            let rec = open_envelope(&keys, b"kleya-space-quarantine-v1", &env).unwrap();
-            verify_quarantine_record(&rec, &root.space_id(), root.public_key(), now).unwrap();
+            assert_eq!(winning_lease.lease().epoch, 3);
+            let stored = store.get_record(&quarantine_key).await.unwrap().unwrap();
+            assert_eq!(stored.stored_at_unix, START);
+            let accepted = authority.quarantine(&quarantine_key, &stored).unwrap();
+            assert_eq!(*accepted.record(), *quarantine);
         }
         FlushOutcome::Flushed { .. } => panic!("expected 412 fencing"),
     }
+
+    // An hour later the grants have expired; the lease is still accepted by its storage time.
+    srv.advance(7_200);
+    let read = mgr.fetch(&ws).await.unwrap().unwrap();
+    assert_eq!(read, l3);
 
     // Verify NO HTTP path leaked plaintext workspace name ("secret-ws").
     for req in srv.logged_requests() {
@@ -540,33 +623,29 @@ async fn s3_git_lock_contention_and_stale_ttl_recovery() {
     let ep_a = IrohEndpointId::from_bytes([0x01; 32]);
     let ep_b = IrohEndpointId::from_bytes([0x02; 32]);
     let ws = WorkspaceName::new("git-ws").unwrap();
-    let now = 1_760_000_000u64;
 
-    let locks = GitRefLockManager::new(root.space_id(), root.public_key(), &keys, &store);
-    locks
-        .acquire(&root, None, ep_a, ws.clone(), now)
-        .await
-        .unwrap();
+    let name = SpaceName::new("alpha").unwrap();
+    let authority = RecordAuthority {
+        space_id: root.space_id(),
+        space_name: &name,
+        root_public_key: root.public_key(),
+        keys: &keys,
+        store_copies: &[],
+    };
+    let locks = GitRefLockManager::new(authority, &store);
+    locks.acquire(&root, None, ep_a, &ws).await.unwrap();
 
     // Contending acquire before TTL fails with Conflict.
+    srv.advance(GIT_LOCK_TTL_SECONDS - 1);
     assert!(matches!(
-        locks
-            .acquire(
-                &root,
-                None,
-                ep_b,
-                ws.clone(),
-                now + GIT_LOCK_TTL_SECONDS - 1
-            )
-            .await,
+        locks.acquire(&root, None, ep_b, &ws).await,
         Err(SpaceError::Conflict { .. })
     ));
 
     // After GIT_LOCK_TTL_SECONDS, stale lock is atomically replaced via If-Match.
-    let (new_lock, _) = locks
-        .acquire(&root, None, ep_b, ws, now + GIT_LOCK_TTL_SECONDS)
-        .await
-        .unwrap();
+    srv.advance(1);
+    let (new_lock, _) = locks.acquire(&root, None, ep_b, &ws).await.unwrap();
+    assert_eq!(new_lock.acquired_at, START + GIT_LOCK_TTL_SECONDS);
     assert_eq!(new_lock.holder, ep_b);
     locks.release().await.unwrap();
     assert!(store.get(s3_keys::git_lock()).await.unwrap().is_none());
@@ -680,4 +759,105 @@ async fn s3_prefix_scoping_list_delete_and_not_found() {
     store.delete("peers/aaa.sealed").await.unwrap();
     store.delete("peers/aaa.sealed").await.unwrap(); // idempotent
     assert_eq!(store.list("peers/").await.unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn s3_records_carry_the_stores_time_and_never_this_hosts() {
+    let srv = MockS3Server::start().await;
+    let store = srv.store("test-bucket", "timed").await;
+    let any = PutCondition::Unconditional;
+
+    // `404` for the missing manifest has a time as well, and so has `200`.
+    assert_eq!(store.server_time_unix().await.unwrap(), START);
+    let manifest = s3_keys::manifest();
+    store
+        .put(manifest, b"m".to_vec(), any.clone())
+        .await
+        .unwrap();
+    srv.advance(40);
+    assert_eq!(store.server_time_unix().await.unwrap(), START + 40);
+    let heads = srv.logged_requests();
+    assert_eq!(heads.iter().filter(|r| r.method == "HEAD").count(), 2);
+
+    let etag = store
+        .put("peers/a.sealed", b"a".to_vec(), any)
+        .await
+        .unwrap();
+    srv.advance(5);
+    let record = store.get_record("peers/a.sealed").await.unwrap().unwrap();
+    assert_eq!(record.bytes, b"a");
+    assert_eq!(record.etag, etag);
+    assert_eq!(record.stored_at_unix, START + 40);
+    let listed = store.list("peers/").await.unwrap();
+    assert_eq!(listed[0].stored_at_unix, START + 40);
+    assert!(store.get_record("peers/b.sealed").await.unwrap().is_none());
+
+    for times in [Times::Missing, Times::Malformed] {
+        srv.set_times(times);
+        for err in [
+            store.server_time_unix().await.unwrap_err(),
+            store.get_record("peers/a.sealed").await.unwrap_err(),
+            store.list("peers/").await.unwrap_err(),
+        ] {
+            assert!(
+                matches!(err, SpaceError::Storage { .. }),
+                "{times:?}: {err}"
+            );
+        }
+    }
+    // Objects that are checked by their digest do not need a time.
+    srv.set_times(Times::Missing);
+    assert!(store.get("peers/a.sealed").await.unwrap().is_some());
+}
+
+#[tokio::test]
+async fn s3_multipart_objects_are_not_records() {
+    let srv = MockS3Server::start().await;
+    let store = srv.store("test-bucket", "mp").await;
+    let key = "peers/a.sealed";
+    let path = "test-bucket/mp/peers/a.sealed";
+    let body = b"first half|second half".to_vec();
+    let refuse = |result: space_core::Result<_>| {
+        matches!(
+            result,
+            Err(SpaceError::RecordTimeRejected {
+                reason: RecordTimeReason::Multipart,
+                ..
+            })
+        )
+    };
+    for (parts, etag) in [
+        (Some(2), "\"0123\""),
+        (Some(1), "\"0123\""),
+        (None, "\"0123-1\""),
+        (None, "\"0123-2\""),
+    ] {
+        store
+            .put(key, body.clone(), PutCondition::Unconditional)
+            .await
+            .unwrap();
+        assert!(store.get_record(key).await.unwrap().is_some());
+        srv.update(path, |obj| {
+            obj.parts = parts;
+            obj.etag = etag.to_owned();
+        });
+        assert!(refuse(store.get_record(key).await), "{parts:?} {etag}");
+        assert_eq!(store.get(key).await.unwrap().unwrap().bytes, body);
+    }
+}
+
+#[tokio::test]
+async fn s3_directory_buckets_are_refused() {
+    for bucket in ["team--usw2-az1--x-s3", "team--usw2-az1--xa-s3"] {
+        let config = S3StoreConfig {
+            bucket: bucket.to_owned(),
+            prefix: String::new(),
+            endpoint_url: None,
+            region: None,
+            force_path_style: None,
+            static_credentials: None,
+        };
+        let refused = S3ObjectStore::from_config(&config).await;
+        assert!(matches!(refused, Err(SpaceError::Validation { .. })));
+    }
 }

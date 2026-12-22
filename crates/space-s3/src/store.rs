@@ -1,17 +1,19 @@
 //! `aws-sdk-s3` implementation of [`space_core::ports::ObjectStore`].
 
-use crate::config::S3StoreConfig;
+use crate::{config::S3StoreConfig, server_time::DateCapture};
 use async_trait::async_trait;
 use aws_credential_types::Credentials;
 use aws_sdk_s3::{
     config::{BehaviorVersion, Region},
     error::SdkError,
-    primitives::ByteStream,
+    operation::get_object::{GetObjectError, GetObjectOutput},
+    primitives::{ByteStream, DateTime},
     Client,
 };
 use space_core::{
-    ports::{ObjectData, ObjectMeta, ObjectStore, PutCondition},
-    Result, SpaceError,
+    crypto::s3_keys,
+    ports::{ObjectData, ObjectMeta, ObjectStore, PutCondition, StoredRecord},
+    RecordTimeReason, Result, SpaceError,
 };
 
 const S3_PROVIDER: &str = "s3";
@@ -94,7 +96,7 @@ impl S3ObjectStore {
             || trimmed.chars().any(char::is_control)
         {
             return Err(SpaceError::Validation {
-                reason: format!("invalid S3 object key '{rel_key}'"),
+                reason: format!("invalid S3 object key '{}'", rel_key.escape_debug()),
             });
         }
         if self.prefix.is_empty() {
@@ -130,6 +132,50 @@ impl S3ObjectStore {
     }
 }
 
+/// Storage error for a response that lacks something every S3 response must have.
+fn bad_response(message: String) -> SpaceError {
+    SpaceError::storage(S3_PROVIDER, std::io::Error::other(message))
+}
+
+/// Convert a time reported by the store, which is never replaced by the host's own.
+fn store_time_unix(time: Option<&DateTime>, what: &str, key: &str) -> Result<u64> {
+    time.and_then(|t| u64::try_from(t.secs()).ok())
+        .ok_or_else(|| bad_response(format!("S3 response for '{key}' has no usable {what}")))
+}
+
+/// Whether `etag` has the `-<number>` suffix of an object written by a multipart upload.
+fn is_multipart_etag(etag: &str) -> bool {
+    let bare = etag.trim_matches('"');
+    bare.rsplit_once('-')
+        .is_some_and(|(_, n)| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+}
+
+type GetFailure = SdkError<GetObjectError, aws_smithy_runtime_api::http::Response>;
+
+/// Map a failed `GetObject` onto `Ok(None)` for a missing object, or a storage error.
+fn found(
+    sent: std::result::Result<GetObjectOutput, GetFailure>,
+) -> Result<Option<GetObjectOutput>> {
+    match sent {
+        Ok(resp) => Ok(Some(resp)),
+        Err(err)
+            if http_status(&err) == Some(404)
+                || matches!(service_error_code(&err), Some("NoSuchKey" | "NotFound")) =>
+        {
+            Ok(None)
+        }
+        Err(err) => Err(SpaceError::storage(S3_PROVIDER, err)),
+    }
+}
+
+async fn read_body(body: ByteStream) -> Result<Vec<u8>> {
+    let collected = body
+        .collect()
+        .await
+        .map_err(|e| SpaceError::storage(S3_PROVIDER, e))?;
+    Ok(collected.into_bytes().to_vec())
+}
+
 fn http_status<E>(err: &SdkError<E, aws_smithy_runtime_api::http::Response>) -> Option<u16> {
     match err {
         SdkError::ServiceError(se) => Some(se.raw().status().as_u16()),
@@ -150,40 +196,75 @@ fn service_error_code<E: aws_smithy_types::error::metadata::ProvideErrorMetadata
 impl ObjectStore for S3ObjectStore {
     async fn get(&self, key: &str) -> Result<Option<ObjectData>> {
         let full_key = self.full_key(key)?;
-        let resp = match self
+        let request = self.client.get_object().bucket(&self.bucket).key(&full_key);
+        let Some(resp) = found(request.send().await)? else {
+            return Ok(None);
+        };
+        let etag = resp
+            .e_tag()
+            .ok_or_else(|| bad_response(format!("S3 GET '{key}' response missing ETag")))?
+            .to_owned();
+        let bytes = read_body(resp.body).await?;
+        Ok(Some(ObjectData { bytes, etag }))
+    }
+
+    async fn get_record(&self, key: &str) -> Result<Option<StoredRecord>> {
+        let full_key = self.full_key(key)?;
+        // Asking for part 1 makes the store say how many parts the object was uploaded in.
+        let request = self
             .client
             .get_object()
             .bucket(&self.bucket)
             .key(&full_key)
+            .part_number(1);
+        let sent = request.send().await;
+        if sent.as_ref().err().and_then(http_status) == Some(416) {
+            return Err(SpaceError::Serialization {
+                reason: format!("record '{key}' is empty"),
+            });
+        }
+        let Some(resp) = found(sent)? else {
+            return Ok(None);
+        };
+        let etag = resp
+            .e_tag()
+            .ok_or_else(|| bad_response(format!("S3 GET '{key}' response missing ETag")))?
+            .to_owned();
+        if resp.parts_count().is_some() || is_multipart_etag(&etag) {
+            return Err(SpaceError::RecordTimeRejected {
+                key: key.to_owned(),
+                reason: RecordTimeReason::Multipart,
+            });
+        }
+        let stored_at_unix = store_time_unix(resp.last_modified(), "Last-Modified", key)?;
+        let bytes = read_body(resp.body).await?;
+        Ok(Some(StoredRecord {
+            bytes,
+            etag,
+            stored_at_unix,
+        }))
+    }
+
+    async fn server_time_unix(&self) -> Result<u64> {
+        let key = s3_keys::manifest();
+        let full_key = self.full_key(key)?;
+        let date = DateCapture::default();
+        let sent = self
+            .client
+            .head_object()
+            .bucket(&self.bucket)
+            .key(&full_key)
+            .customize()
+            .interceptor(date.clone())
             .send()
-            .await
-        {
-            Ok(resp) => resp,
-            Err(err) => {
-                if http_status(&err) == Some(404)
-                    || matches!(service_error_code(&err), Some("NoSuchKey" | "NotFound"))
-                {
-                    return Ok(None);
-                }
+            .await;
+        // A missing manifest is answered with a time as well. Any other failure says nothing.
+        if let Err(err) = sent {
+            if http_status(&err) != Some(404) {
                 return Err(SpaceError::storage(S3_PROVIDER, err));
             }
-        };
-        let etag = resp.e_tag().ok_or_else(|| {
-            SpaceError::storage(
-                S3_PROVIDER,
-                std::io::Error::other(format!("S3 GET '{key}' response missing ETag")),
-            )
-        })?;
-        let etag = etag.to_owned();
-        let collected = resp
-            .body
-            .collect()
-            .await
-            .map_err(|e| SpaceError::storage(S3_PROVIDER, e))?;
-        Ok(Some(ObjectData {
-            bytes: collected.into_bytes().to_vec(),
-            etag,
-        }))
+        }
+        store_time_unix(date.last().as_ref(), "Date", key)
     }
 
     async fn get_range(
@@ -199,31 +280,11 @@ impl ObjectStore for S3ObjectStore {
         }
         let full_key = self.full_key(key)?;
         let range_hdr = format!("bytes={start}-{end_inclusive}");
-        let resp = match self
-            .client
-            .get_object()
-            .bucket(&self.bucket)
-            .key(&full_key)
-            .range(range_hdr)
-            .send()
-            .await
-        {
-            Ok(resp) => resp,
-            Err(err) => {
-                if http_status(&err) == Some(404)
-                    || matches!(service_error_code(&err), Some("NoSuchKey" | "NotFound"))
-                {
-                    return Ok(None);
-                }
-                return Err(SpaceError::storage(S3_PROVIDER, err));
-            }
+        let request = self.client.get_object().bucket(&self.bucket).key(&full_key);
+        let Some(resp) = found(request.range(range_hdr).send().await)? else {
+            return Ok(None);
         };
-        let collected = resp
-            .body
-            .collect()
-            .await
-            .map_err(|e| SpaceError::storage(S3_PROVIDER, e))?;
-        let bytes = collected.into_bytes().to_vec();
+        let bytes = read_body(resp.body).await?;
         let max_expected = (end_inclusive - start).saturating_add(1);
         if (bytes.len() as u64) > max_expected {
             return Err(SpaceError::storage(
@@ -347,10 +408,13 @@ impl ObjectStore for S3ObjectStore {
                 };
                 let etag = obj.e_tag().unwrap_or_default().to_owned();
                 let size = u64::try_from(obj.size().unwrap_or(0)).unwrap_or(0);
+                let stored_at_unix =
+                    store_time_unix(obj.last_modified(), "LastModified", &rel_key)?;
                 out.push(ObjectMeta {
                     key: rel_key,
                     etag,
                     size,
+                    stored_at_unix,
                 });
             }
             if resp.is_truncated() == Some(true) {
@@ -364,5 +428,20 @@ impl ObjectStore for S3ObjectStore {
         }
         out.sort_by(|a, b| a.key.cmp(&b.key));
         Ok(out)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn multipart_etags_are_recognised_by_their_part_count() {
+        for multipart in ["\"0123456789abcdef-1\"", "\"0123-10000\"", "abc-2"] {
+            assert!(is_multipart_etag(multipart), "{multipart}");
+        }
+        for single in ["\"0123456789abcdef\"", "\"abc-\"", "\"abc-1f\"", "", "\"\""] {
+            assert!(!is_multipart_etag(single), "{single}");
+        }
     }
 }

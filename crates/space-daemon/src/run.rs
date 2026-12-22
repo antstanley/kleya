@@ -69,6 +69,30 @@ impl RunningDaemon {
     }
 }
 
+/// Default base directory for local Space state, one subdirectory per Space.
+///
+/// The daemon and the one-shot worker share it: the worker reads the lease marks there.
+#[must_use]
+pub fn default_state_dir(system_node: bool) -> PathBuf {
+    if system_node {
+        return PathBuf::from("/var/lib/kleya/spaces");
+    }
+    if let Ok(xdg) = std::env::var("XDG_STATE_HOME") {
+        if !xdg.is_empty() {
+            return PathBuf::from(xdg).join("kleya").join("spaces");
+        }
+    }
+    if let Ok(home) = std::env::var("HOME") {
+        if !home.is_empty() {
+            return PathBuf::from(home)
+                .join(".config")
+                .join("kleya")
+                .join("spaces");
+        }
+    }
+    PathBuf::from("/tmp/kleya-spaces")
+}
+
 fn acquire_space_lock(space_state_dir: &Path, space: &str) -> Result<Flock<File>> {
     ensure_private_dir(space_state_dir)
         .map_err(|e| SpaceError::Io(std::io::Error::other(e.to_string())))?;

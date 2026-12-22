@@ -3,7 +3,8 @@
 #![allow(clippy::doc_markdown)]
 
 use clap::{Args, Parser, Subcommand, ValueEnum};
-use std::path::PathBuf;
+use space_core::model::LeaseMark;
+use std::{path::PathBuf, str::FromStr as _};
 
 #[derive(Parser, Debug)]
 #[command(
@@ -526,6 +527,26 @@ pub enum SpaceCommand {
         /// Report reclaimable objects without deleting them
         #[arg(long)]
         dry_run: bool,
+    },
+    /// Check stored Space records, and repair a copied bucket or a refused lease
+    Recover {
+        /// Space handle
+        name: String,
+        /// Accept a bucket whose objects were copied from another bucket
+        #[arg(long, conflicts_with = "ws")]
+        copied: bool,
+        /// Publish a new lease for this workspace if the stored one is refused
+        #[arg(long)]
+        ws: Option<String>,
+        /// Lease mark, copied from the message of the host that refused the lease
+        #[arg(
+            long,
+            requires = "ws",
+            conflicts_with = "copied",
+            value_name = "EPOCH:UPDATED_AT:ROOT_SNAPSHOT",
+            value_parser = LeaseMark::from_str
+        )]
+        mark: Option<LeaseMark>,
     },
     /// Inspect or stop a Space's local kleya-spaced daemon
     Daemon {

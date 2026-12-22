@@ -14,7 +14,7 @@
 //!   (`<run>/caps/spaces/<space>.sock`) and `CapabilityControl` frames
 //!   forwarded by `kleyad`;
 //! - offers a one-shot, unmounted `worker` mode (`init`, `gc`,
-//!   `verify-commit`) so the CLI never links the S3 or metadata stacks.
+//!   `recover`, `verify-commit`) so the CLI never links the S3 or metadata stacks.
 //!
 //! The crate intentionally links no peer-to-peer transport and no compute
 //! provider SDK: every network byte goes through `kleyad`.
@@ -25,15 +25,19 @@
 // Module-qualified names (`mesh::MeshConfig`) read better than shortened ones.
 #![allow(clippy::module_name_repetitions)]
 
+pub mod attestations;
 pub mod bus;
 pub mod content;
 pub mod hydrate;
 pub mod ipc;
+pub mod lease_marks;
 pub mod limits;
 pub mod mesh;
 pub mod records;
+pub mod recover;
 pub mod run;
 pub mod service;
 pub mod snapshot_sync;
+pub mod store_time;
 pub mod wire;
 pub mod worker;

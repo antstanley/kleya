@@ -1,6 +1,6 @@
 # 04 — End-to-End Peer Tunnel over `kleyad`, Key Management and Attached Credentials
 
-**Status:** Draft · **Date:** 2026-12-21 · **Owner:** Ant Stanley · **Scope:** spaces
+**Status:** Draft · **Date:** 2026-12-22 · **Owner:** Ant Stanley · **Scope:** spaces
 
 **Read first:** [`../../11-credentials-and-sso.md`](../../11-credentials-and-sso.md) and [`../../core/specs/03-capability-bus-ipc.md`](../../core/specs/03-capability-bus-ipc.md).
 
@@ -26,7 +26,7 @@ Neither `kleyad` nor any `kleya-spaced` daemon ever retains the root signing pri
 - Each `kleya-spaced` instance generates an ephemeral daemon-scoped `HybridSigningPublicKey` pair and `ML-KEM-768` encapsulation keypair in `Zeroizing` RAM, and queries local `kleyad` (`BusRequest::HostInfo`) for the host's `IrohEndpointId`.
 - On the operator workstation, `kleya space mount` unlocks `KeyEnvelope` once in `kleya`, queries `SpaceIpcRequest::EnrollInfo` from local `kleya-spaced` over `caps/spaces/<space>.sock`, mints a root-signed `SpaceGrant` binding `(host_endpoint_id, member_public_key)`, encapsulates the derived domain subkeys under `mlkem768_encaps_key`, sends `SpaceIpcRequest::AttachGrant` over `caps/spaces/<space>.sock`, and zeroizes the root keys before exiting.
 - On a remote Node, `kleya space attach <space> --node <handle> [--ws <ws>] [--grant-ttl-hours <hours>]` (or `kleya launch --space <space> [--ws <ws>]`) ensures `kleya-spaced` is installed and enabled via `kleyad` (`kleya/core/1`), forwards `SpaceIpcRequest::EnrollInfo` inside `CoreFrame::CapabilityControl` over the paired `kleya/core/1` session to obtain `(IrohEndpointId, HybridSigningPublicKey, mlkem768_encaps_key)`, signs a bounded `SpaceGrant` (`expires_at` default 24 hours, scoped to `<ws>` when provided), encapsulates `AttachSubkeys` (`SpaceDomainKeys` + `root_public_key` + optional `ScopedS3Credentials`) inside `sealed_subkeys_b64` under `aws_lc_rs::kem::ML_KEM_768`, and forwards `SpaceIpcRequest::AttachGrant` (carrying `SpaceConfig`, `SpaceGrant`, `mlkem768_ciphertext_b64`, and `sealed_subkeys_b64`) directly to remote `kleya-spaced` via `CoreFrame::CapabilityControl`. `kleyad` forwards the payload verbatim without decrypting Space keys or S3 credentials.
-- Remote `kleya-spaced` holds decrypted subkeys in `Zeroizing` memory. If `kleya-spaced` restarts or the Node reboots, the operator re-attaches or refreshes the grant; terminating a Node or letting `SpaceGrant.expires_at` pass revokes peer mesh admission automatically.
+- Remote `kleya-spaced` holds decrypted subkeys in `Zeroizing` memory. If `kleya-spaced` restarts or the Node reboots, the operator re-attaches or refreshes the grant; letting `SpaceGrant.expires_at` pass ends mesh admission, and the store-time rule ends the grant's authority to write records within `RECORD_TIME_SKEW_SECONDS`. Expiry does not remove access to the bucket. To remove a member, also remove its bucket credentials or role: until then it can delete and overwrite objects, and it can read whatever the domain keys it received still decrypt.
 
 ---
 
@@ -48,6 +48,8 @@ Neither `kleyad` nor any `kleya-spaced` daemon ever retains the root signing pri
    - `0x01 FETCH_CHUNKS` / `0x02 CHUNK_DATA`: requester sends up to 1,024 `Blake3Digest` entries; responder streams length-framed zstd-compressed chunks.
    - `0x03 FETCH_SNAPSHOT`: streams `.snap` bytes directly from the lease-holder before S3 packlet flush completes.
 
+Admission to the tunnel does not make a peer's data authoritative. Announcements are hints, and every snapshot or chunk is accepted only by a digest reached from a record accepted from the store.
+
 ---
 
 ## Space-attached credentials and identities
@@ -66,7 +68,7 @@ Space configuration declares public identity bindings (`SessionSources` from [`.
 
 **Assumptions**
 
-- S3 access from remote Nodes uses either temporary STS/R2 credentials supplied during `kleya space attach` or an instance role scoped strictly to `s3://<bucket>/<prefix>/*` (never a Space KMS decrypt role).
+- S3 access from remote Nodes uses either temporary STS/R2 credentials supplied during `kleya space attach` or an instance role scoped strictly to `s3://<bucket>/<prefix>/*` (never a Space KMS decrypt role). It allows reading, writing, deleting and listing objects under the prefix. It does not allow deleting object versions, writing replicas, or changing bucket settings.
 
 **Decisions**
 

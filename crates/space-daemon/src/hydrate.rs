@@ -268,12 +268,16 @@ impl ChunkHydrator for MeshHydrator {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use space_core::{fakes::InMemoryObjectStore, packlet::PackletBuilder, ports::PutCondition};
+    use space_core::{
+        fakes::InMemoryObjectStore,
+        packlet::PackletBuilder,
+        ports::{PutCondition, SystemClock},
+    };
 
     #[tokio::test]
     async fn packlet_index_hydrates_single_chunk_with_range_reads() {
         let keys = SpaceDomainKeys::derive_from_master(&[2; 32]);
-        let store = InMemoryObjectStore::new();
+        let store = InMemoryObjectStore::new(Arc::new(SystemClock));
         let a = b"alpha chunk ".repeat(700);
         let b = b"beta chunk ".repeat(900);
         let mut builder = PackletBuilder::new();
