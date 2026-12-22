@@ -59,57 +59,7 @@ once_cell = "1"
 ssh-key = { version = "0.7", features = ["ed25519", "encryption", "getrandom"] }
 insta = "1"
 
-# Config for `cargo dist`.
-#
-# NOTE: `dist generate` regenerates `.github/workflows/release.yml` from this
-# config. After every `dist generate`, run `gh actions-lock` so
-# `.github/workflows/actions.lock` stays in sync with our supply-chain policy.
-[workspace.metadata.dist]
-# Bump in lockstep with the installed `dist` binary.
-cargo-dist-version = "0.34.0"
-ci = "github"
-# The workflow also has two steps dist does not generate; carry both over
-# after every `dist generate`. "Publish BLAKE3 digests" adds `blake3.sum` to
-# a release, and `kleya update` refuses a release without it. "Check glibc
-# requirement" is described at `min-glibc-version` below.
-# `gh actions-lock` narrows action refs (e.g. `@v7` -> `@v7.0.1`) in
-# `release.yml`; `allow-dirty = ["ci"]` tells `dist host` not to abort when
-# the on-disk workflow differs from what `dist generate` would produce.
-allow-dirty = ["ci"]
-# release.yml runs on tag pushes only, not on pull requests: `dist plan` on
-# every push to a pull request was a second workflow run each time. A broken
-# dist config now shows at the tag push, so run `dist plan` before tagging.
-pr-run-mode = "skip"
-# Unix-only — kleya uses std::os::unix::process::CommandExt::exec.
-# x86_64 macOS is deliberately not built.
-targets = [
-    "x86_64-unknown-linux-gnu",
-    "aarch64-unknown-linux-gnu",
-    "aarch64-apple-darwin",
-]
-# `curl -fsSL <release-url>/kleya-cli-installer.sh | sh`
-installers = ["shell"]
-# `dist generate` adds a `custom-release-skill` job that calls
-# `.github/workflows/release-skill.yml` to package the agent skill and its
-# installer. `host` attaches them to the release with the dist artifacts.
-global-artifacts-jobs = ["./release-skill"]
-# That job only reads the repository. Without this it would get the
-# workflow's `contents: write`. GitHub refuses to start release.yml if a job
-# in release-skill.yml asks for more than this; CI's `skill-package` job
-# checks that none does.
-github-custom-job-permissions = { "release-skill" = { contents = "read" } }
-
-# The oldest glibc the shell installer accepts. Without this, dist declares
-# the glibc of the runner that built the binary (2.35 on ubuntu-22.04), so
-# the installer refused Amazon Linux 2023 (glibc 2.34), which the binaries
-# run on: they need at most GLIBC_2.34. The "Check glibc requirement" step
-# in release.yml, another step dist does not generate, fails a release whose
-# Linux binary needs a newer glibc than the installer declares.
-[workspace.metadata.dist.min-glibc-version]
-x86_64-unknown-linux-gnu = "2.34"
-aarch64-unknown-linux-gnu = "2.34"
-
-# Profile that `dist` builds release artifacts with.
+# Release build profile used by `.github/workflows/release.yml`.
 [profile.dist]
 inherits = "release"
 lto = "thin"

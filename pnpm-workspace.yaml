@@ -1,0 +1,5 @@
+packages:
+  - "infra/*"
+linkWorkspacePackages: true
+allowBuilds:
+  esbuild: true

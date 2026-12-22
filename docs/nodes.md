@@ -37,14 +37,16 @@ market = "spot"
 ami_alias = "amazon-linux-2023-arm64"
 
 [providers.aws.artifacts.arm64]
-kleyad = { url = "https://releases.example.com/kleyad-aarch64", sha256 = "<64-hex>" }
-kleya-noded = { url = "https://releases.example.com/kleya-noded-aarch64", sha256 = "<64-hex>" }
-kleya = { url = "https://releases.example.com/kleya-aarch64", sha256 = "<64-hex>" }
+kleyad = { url = "https://dl.kleya.dev/releases/v0.1.0-rc.7/kleyad-aarch64-unknown-linux-gnu", sha256 = "<64-hex>" }
+kleya-noded = { url = "https://dl.kleya.dev/releases/v0.1.0-rc.7/kleya-noded-aarch64-unknown-linux-gnu", sha256 = "<64-hex>" }
+kleya = { url = "https://dl.kleya.dev/releases/v0.1.0-rc.7/kleya-aarch64-unknown-linux-gnu", sha256 = "<64-hex>" }
 # Required for `--enrollment secret`:
-kleya-enroll-aws = { url = "https://releases.example.com/kleya-enroll-aws-aarch64", sha256 = "<64-hex>" }
+kleya-enroll-aws = { url = "https://dl.kleya.dev/releases/v0.1.0-rc.7/kleya-enroll-aws-aarch64-unknown-linux-gnu", sha256 = "<64-hex>" }
 # Required when "spaces" is enabled:
-kleya-spaced = { url = "https://releases.example.com/kleya-spaced-aarch64", sha256 = "<64-hex>" }
+kleya-spaced = { url = "https://dl.kleya.dev/releases/v0.1.0-rc.7/kleya-spaced-aarch64-unknown-linux-gnu", sha256 = "<64-hex>" }
 ```
+
+SHA-256 digests for all raw Linux executables (`<bin>-{aarch64,x86_64}-unknown-linux-gnu`) are published in `https://dl.kleya.dev/releases/v0.1.0-rc.7/SHA256SUMS` (signed with `SHA256SUMS.sigstore.bundle`).
 
 - `https://` URLs are allowed in both enrollment modes.
 - `s3://` URLs are allowed only with `--enrollment secret` (using the instance profile's `s3:GetObject` permission).

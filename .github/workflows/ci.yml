@@ -13,11 +13,18 @@ on:
       - ".specs/**"
       - "skills/**"
       - "scripts/**"
+      - "infra/**"
+      - "install.sh"
+      - "package.json"
+      - "pnpm-lock.yaml"
+      - "pnpm-workspace.yaml"
       - ".github/workflows/release.yml"
       - ".github/workflows/release-skill.yml"
       - ".github/workflows/release-skill-backfill.yml"
       - ".github/workflows/skill-package.yml"
       - ".github/workflows/windows-session.yml"
+      - ".github/workflows/downloads-ci.yml"
+      - ".github/workflows/actions.lock"
   pull_request:
     branches: [main]
     paths-ignore: *not-rust

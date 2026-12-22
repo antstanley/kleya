@@ -3,3 +3,7 @@
 .private/
 .envrc
 .DS_Store
+node_modules/
+infra/downloads/cdk.out/
+.astro/
+apps/website/dist/

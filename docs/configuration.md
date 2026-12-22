@@ -75,21 +75,21 @@ python_version = "3.12"               # Python version installed in bootstrap; d
 
 # Pinned Linux release binaries fetched by EC2 instances on first boot.
 # URLs must use `https://` (or `s3://` when using `--enrollment secret`).
-# Each `sha256` is a 64-character hex SHA-256 digest of the raw Linux binary.
+# Each `sha256` is a 64-character hex SHA-256 digest from `https://dl.kleya.dev/releases/v0.1.0-rc.7/SHA256SUMS`.
 [providers.aws.artifacts.arm64]
-kleyad = { url = "https://releases.example.com/v0.1.0-rc.7/kleyad-aarch64", sha256 = "<64-hex>" }
-kleya-noded = { url = "https://releases.example.com/v0.1.0-rc.7/kleya-noded-aarch64", sha256 = "<64-hex>" }
-kleya = { url = "https://releases.example.com/v0.1.0-rc.7/kleya-aarch64", sha256 = "<64-hex>" }
+kleyad = { url = "https://dl.kleya.dev/releases/v0.1.0-rc.7/kleyad-aarch64-unknown-linux-gnu", sha256 = "<64-hex>" }
+kleya-noded = { url = "https://dl.kleya.dev/releases/v0.1.0-rc.7/kleya-noded-aarch64-unknown-linux-gnu", sha256 = "<64-hex>" }
+kleya = { url = "https://dl.kleya.dev/releases/v0.1.0-rc.7/kleya-aarch64-unknown-linux-gnu", sha256 = "<64-hex>" }
 # Required when launching with `--enrollment secret`:
-kleya-enroll-aws = { url = "https://releases.example.com/v0.1.0-rc.7/kleya-enroll-aws-aarch64", sha256 = "<64-hex>" }
+kleya-enroll-aws = { url = "https://dl.kleya.dev/releases/v0.1.0-rc.7/kleya-enroll-aws-aarch64-unknown-linux-gnu", sha256 = "<64-hex>" }
 # Required when "spaces" is enabled (via `capabilities.enabled` or `kleya launch --space`):
-kleya-spaced = { url = "https://releases.example.com/v0.1.0-rc.7/kleya-spaced-aarch64", sha256 = "<64-hex>" }
+kleya-spaced = { url = "https://dl.kleya.dev/releases/v0.1.0-rc.7/kleya-spaced-aarch64-unknown-linux-gnu", sha256 = "<64-hex>" }
 
 # Optional x86_64 pins when launching x86_64 AMIs / instance types:
 # [providers.aws.artifacts.x86_64]
-# kleyad = { url = "...", sha256 = "<64-hex>" }
-# kleya-noded = { url = "...", sha256 = "<64-hex>" }
-# kleya = { url = "...", sha256 = "<64-hex>" }
+# kleyad = { url = "https://dl.kleya.dev/releases/v0.1.0-rc.7/kleyad-x86_64-unknown-linux-gnu", sha256 = "<64-hex>" }
+# kleya-noded = { url = "https://dl.kleya.dev/releases/v0.1.0-rc.7/kleya-noded-x86_64-unknown-linux-gnu", sha256 = "<64-hex>" }
+# kleya = { url = "https://dl.kleya.dev/releases/v0.1.0-rc.7/kleya-x86_64-unknown-linux-gnu", sha256 = "<64-hex>" }
 ```
 
 ### Runtime override precedence

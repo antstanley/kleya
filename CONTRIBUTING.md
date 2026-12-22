@@ -6,7 +6,10 @@ This guide is written for both humans and coding agents. It covers the repo layo
 
 ```text
 kleya/
-├── Cargo.toml                      # workspace (15 crates) + dependency catalog + cargo-dist config
+├── Cargo.toml                      # workspace (15 crates) + dependency catalog + [profile.dist]
+├── package.json                    # root pnpm workspace manifest (infra/downloads checks)
+├── pnpm-workspace.yaml             # pnpm workspace packages (infra/*)
+├── install.sh                      # hardened https://dl.kleya.dev installer (BLAKE3 + Sigstore)
 ├── rust-toolchain.toml             # pinned to 1.100.1
 ├── clippy.toml
 ├── deny.toml                       # cargo-deny config (licenses + advisories)
@@ -30,16 +33,19 @@ kleya/
 │   └── kleya-cli/                  # `kleya` binary: unified CLI over kleya-ipc + Tier 2 stdio plugins
 ├── .specs/                         # canonical contracts, schemas, and merged change specs
 ├── docs/                           # user-facing guides, CLI reference, troubleshooting, live AWS checks
+├── infra/
+│   └── downloads/                  # AWS CDK stack for https://dl.kleya.dev (S3 + CloudFront + OIDC)
 ├── skills/
 │   └── using-kleya/                # companion coding-agent skill (SKILL.md + dev evals/)
-├── scripts/                        # skill packaging/installer, glibc release checker, wire benchmark
+├── scripts/                        # skill packaging/installer, glibc release checker, installer tests
 ├── tools/
 │   └── windows-session/            # signed WSL PowerShell bridge for Windows Credential Manager
 ├── .github/workflows/
 │   ├── ci.yml                      # Rust: fmt, clippy, nextest with llvm-cov, deny, floci
+│   ├── downloads-ci.yml            # CDK lint/format/typecheck/test/synth, install.sh tests, actions-lock
 │   ├── skill-package.yml           # packages the agent skill, tests its installer
 │   ├── windows-session.yml         # exercises the Windows session bridge
-│   ├── release.yml                 # cargo-dist; tag-triggered
+│   ├── release.yml                 # multi-binary build, BLAKE3+Sigstore signing, dl.kleya.dev + GitHub Release
 │   ├── release-skill.yml           # packages the agent skill; called by release.yml
 │   └── release-skill-backfill.yml  # manual; adds the skill to an existing release
 ├── ONBOARDING.md                   # agent handoff and setup
@@ -56,11 +62,12 @@ rustup show active-toolchain   # 1.100.1 (pinned by rust-toolchain.toml)
 cargo nextest --version        # cargo install cargo-nextest --locked
 cargo llvm-cov --version       # cargo install cargo-llvm-cov --locked
 cargo deny --version           # cargo install cargo-deny --locked
-dist --version                 # cargo install cargo-dist --locked (only for releases)
+node --version                 # >= 22 (for infra/downloads CDK stack)
+pnpm --version                 # 12.29.0 (for infra/downloads CDK stack)
 jj --version                   # https://github.com/jj-vcs/jj  — preferred VCS
 lefthook version               # brew install lefthook   — pre-push hook runner
 docker --version               # optional; required only for local Floci tests
-gh --version                   # for pushing tags + interacting with releases
+gh --version                   # for releases + `gh actions-lock`
 ```
 
 `jj` is preferred but optional — the repo is a colocated jj-on-git checkout, so plain git works too. Agents should use `jj`.
@@ -190,11 +197,12 @@ Body should explain the "why" — the "what" is in the diff.
 
 ## CI pipeline
 
-Three workflows run on pushes to `main` and on PRs, each only when a file it depends on has changed. A change to documentation alone starts none of them. In each, a new push to a PR cancels the run for the push before it; runs on `main` are never cancelled.
+Four workflows run on pushes to `main` and on PRs, each only when a file it depends on has changed. A change to documentation alone starts none of them. In each, a new push to a PR cancels the run for the push before it; runs on `main` are never cancelled.
 
 | Workflow | Jobs | Runs when the change touches |
 |---|---|---|
-| `ci.yml` | `test`, `floci` | anything except `**.md`, `docs/`, `.specs/`, `skills/`, `scripts/` and the other workflow files |
+| `ci.yml` | `test`, `floci` | anything except `**.md`, `docs/`, `.specs/`, `skills/`, `scripts/`, `infra/`, `install.sh`, root pnpm manifests, and the other workflow files |
+| `downloads-ci.yml` | `downloads-infra`, `installer-tests`, `actions-lock` | `infra/downloads/`, `install.sh`, `scripts/check-release-glibc.sh`, `scripts/__tests__/`, `release.yml`, `downloads-ci.yml`, `actions.lock`, or root pnpm manifests |
 | `skill-package.yml` | `skill-package` | `skills/`, `scripts/package_skill.py`, `scripts/install-skill.sh`, `release-skill.yml`, or the workflow itself |
 | `windows-session.yml` | `windows-session` | `tools/windows-session/`, or the workflow itself |
 
@@ -212,24 +220,43 @@ Three workflows run on pushes to `main` and on PRs, each only when a file it dep
 
 All third-party GitHub Actions are locked in `.github/workflows/actions.lock` via `gh actions-lock` (`github/gh-actions-lock`). After adding or bumping an action ref in any workflow, run `gh actions-lock` to narrow tags and update the lockfile, and `gh actions-lock --verify` to validate.
 
-## Release process (cargo-dist)
+## Release process
 
-Releases are driven by tag pushes. The workflow is in `.github/workflows/release.yml`, generated by `dist generate --mode=ci`.
+Releases are driven by semver tag pushes (`v*.*.*`) via [`.github/workflows/release.yml`](.github/workflows/release.yml). It builds all 6 workspace binaries (`kleya`, `kleyad`, `kleya-noded`, `kleya-spaced`, `kleya-node-aws`, `kleya-enroll-aws`) across `x86_64-unknown-linux-gnu` (`ubuntu-22.04`), `aarch64-unknown-linux-gnu` (`ubuntu-22.04-arm`), and `aarch64-apple-darwin` (`macos-15`), verifies the Linux glibc 2.34 floor, generates `blake3.sum` and `SHA256SUMS`, signs every artifact with keyless Sigstore (`cosign`), publishes immutably to [`https://dl.kleya.dev`](https://dl.kleya.dev), updates `latest.json` / `latest-prerelease.json` monotonically, and creates the GitHub Release.
 
-`release.yml` does not run on pull requests (`pr-run-mode = "skip"`), so run `dist plan` before tagging to catch `[workspace.metadata.dist]` or version mismatches early.
+### One-time `kleya-prod` downloads infrastructure setup
+
+The `dl.kleya.dev` CloudFront + S3 + OIDC upload role stack lives in [`infra/downloads/`](infra/downloads/README.md). Deploy it once to the `kleya-prod` AWS account in `us-east-1`:
+
+```bash
+pnpm install --frozen-lockfile
+pnpm infra:downloads:check
+pnpm --dir infra/downloads exec cdk bootstrap aws://<ACCOUNT_ID>/us-east-1
+pnpm --dir infra/downloads exec cdk deploy \
+  -c account=<ACCOUNT_ID> \
+  -c hostedZoneId=<ROUTE53-HOSTED-ZONE-ID>
+```
+
+Then configure the GitHub **`downloads`** environment variables (`AWS_DOWNLOADS_ROLE_ARN` and `AWS_DOWNLOADS_BUCKET`) from the stack outputs as documented in [`infra/downloads/README.md`](infra/downloads/README.md).
 
 ### Cutting a release
 
-Keep versions in lockstep across `crates/*/Cargo.toml`, `Cargo.lock`, `README.md`, and `docs/getting-started.md`:
+Keep versions in lockstep across all 15 `crates/*/Cargo.toml`, `Cargo.lock`, `README.md`, `docs/getting-started.md`, `docs/configuration.md`, `docs/nodes.md`, and `skills/using-kleya/SKILL.md`:
 
 ```bash
 # 1. Bump versions across the workspace (OLD -> NEW, e.g. 0.1.0-rc.7 -> 0.1.0-rc.8)
 OLD=0.1.0-rc.7; NEW=0.1.0-rc.8
-sed -i "s/$OLD/$NEW/g" crates/*/Cargo.toml README.md docs/getting-started.md   # macOS: sed -i ''
+sed -i "s/$OLD/$NEW/g" crates/*/Cargo.toml README.md docs/getting-started.md docs/configuration.md docs/nodes.md skills/using-kleya/SKILL.md   # macOS: sed -i ''
 cargo update --workspace            # refresh Cargo.lock's workspace entries
 
-# 2. Verify dist is happy
-dist plan                           # prints the artifact matrix
+# 2. Verify local gates (Rust + downloads infra + installer tests + actions-lock)
+cargo fmt --all -- --check
+cargo clippy --workspace --all-targets --all-features -- -D warnings
+cargo nextest run --workspace --no-fail-fast
+cargo deny check
+pnpm infra:downloads:check
+bash scripts/__tests__/installer-verify.test.sh
+gh actions-lock --verify
 
 # 3. Commit + push the bump
 jj describe -m "release: v$NEW"     # @ holds the bump
@@ -241,21 +268,25 @@ jj git push --bookmark main         # CI runs
 jj tag set v$NEW -r main            # or: git tag -a v$NEW main -m "v$NEW"
 git push origin v$NEW               # triggers release.yml
 
-# 5. Wait for the release workflow (~30 min — macOS LTO dominates).
-#    It publishes archives for {x86_64,aarch64}-unknown-linux-gnu and
-#    aarch64-apple-darwin, kleya-cli-installer.sh, sha256.sum, blake3.sum,
-#    using-kleya.skill, and install-skill.sh.
+# 5. Wait for release.yml (~30 min — macOS LTO dominates):
+#    - validate: checks tag matches all 15 crates + Cargo.lock
+#    - build-binaries: builds & smoke-tests all 6 binaries x 3 targets, packages
+#      .tar.xz archives, checks glibc <= 2.34 on Linux, stages raw Linux binaries,
+#      and attaches SLSA build provenance attestations
+#    - release-skill: packages using-kleya.skill + tag-pinned install-skill.sh
+#    - sign-artifacts: generates blake3.sum + *.blake3 + SHA256SUMS and signs &
+#      verifies all 35 release files with Sigstore keyless cosign
+#    - publish-downloads: uploads immutably (--if-none-match '*') to s3://<bucket>/releases/v<NEW>/
+#    - publish-latest: verifies dl.kleya.dev serves blake3.sum, then monotonically
+#      updates latest-prerelease.json (or latest.json + root installers on stable)
+#    - create-release: creates the GitHub Release attaching all signed artifacts
 ```
-
-### After `dist generate`
-
-If you ever re-run `dist generate --mode=ci` (e.g. when bumping `cargo-dist-version`), run `gh actions-lock` afterward so `.github/workflows/actions.lock` stays in sync with `release.yml`. The `allow-dirty = ["ci"]` setting in `[workspace.metadata.dist]` lets dist tolerate narrowed action refs in `release.yml`. Carry over the two steps dist does not generate: "Publish BLAKE3 digests" in `host` and "Check glibc requirement" in `build-global-artifacts`.
 
 ### Agent skill files
 
-`release-skill.yml` packages `skills/using-kleya/` as `using-kleya.skill` and writes `install-skill.sh` with the release tag in place of `__VERSION__`, so the installer takes the skill from its own release. On a tag push `release.yml` calls it as a `global-artifacts-jobs` custom job, and `host` attaches both files to the release and lists them in `blake3.sum`.
+`release-skill.yml` packages `skills/using-kleya/` as `using-kleya.skill` and writes `install-skill.sh` with the release tag in place of `__VERSION__`, so the installer fetches the skill from `https://dl.kleya.dev/releases/<tag>/using-kleya.skill`. On a tag push `release.yml` calls `release-skill.yml`, and `sign-artifacts` includes both files in `blake3.sum`, `SHA256SUMS`, and Sigstore signing.
 
-Keep every job in `release-skill.yml` at `contents: read`. CI's `skill-package` job fails if the file asks for a write permission. To backfill skill assets onto an existing release:
+Keep every job in `release-skill.yml` at `contents: read`. CI's `skill-package` job fails if the file asks for a write permission. To backfill skill assets onto an existing GitHub release:
 
 ```bash
 gh workflow run release-skill-backfill.yml -f tag=v0.1.0-rc.7
@@ -263,7 +294,7 @@ gh workflow run release-skill-backfill.yml -f tag=v0.1.0-rc.7
 
 ### Linux glibc floor
 
-The shell installer enforces `min-glibc-version = "2.34"` in `[workspace.metadata.dist]` so Amazon Linux 2023 installs cleanly. The "Check glibc requirement" step runs [`scripts/check-release-glibc.sh`](scripts/check-release-glibc.sh) on built Linux archives and fails the release if a binary requires a newer non-`WEAK` `GLIBC_x.y` symbol version. To check manually: `sh scripts/check-release-glibc.sh DIR`.
+`install.sh` enforces glibc >= 2.34 on Linux so Amazon Linux 2023 installs cleanly. The "Check Linux glibc floor (2.34)" step in `release.yml` runs [`scripts/check-release-glibc.sh`](scripts/check-release-glibc.sh) on every Linux target's built archives, verifying all 6 binaries are present and require at most non-`WEAK` `GLIBC_2.34` symbols. To check manually: `sh scripts/check-release-glibc.sh DIR 2.34`.
 
 ## Pointers
 

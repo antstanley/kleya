@@ -1,0 +1,68 @@
+name: downloads-ci
+
+on:
+  push:
+    branches: [main]
+    paths: &inputs
+      - "infra/downloads/**"
+      - "install.sh"
+      - "scripts/check-release-glibc.sh"
+      - "scripts/__tests__/**"
+      - ".github/workflows/release.yml"
+      - ".github/workflows/downloads-ci.yml"
+      - ".github/workflows/actions.lock"
+      - "package.json"
+      - "pnpm-lock.yaml"
+      - "pnpm-workspace.yaml"
+  pull_request:
+    paths: *inputs
+
+concurrency:
+  group: downloads-ci-${{ github.event.pull_request.number || github.sha }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
+
+jobs:
+  downloads-infra:
+    name: Downloads CDK (lint, format, typecheck, test, synth)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v7.2.0
+        with:
+          node-version: "24"
+      - name: Activate pnpm 12.29.0
+        uses: pnpm/action-setup@v6.1.1
+        with:
+          version: 12.29.0
+      - name: Install workspace dependencies
+        run: pnpm install --frozen-lockfile
+      - name: Lint, format check, typecheck, and test
+        working-directory: infra/downloads
+        run: pnpm lint && pnpm format:check && pnpm typecheck && pnpm test
+      - name: Synthesize CloudFormation template
+        working-directory: infra/downloads
+        run: pnpm exec cdk synth -c account=111111111111 -c hostedZoneId=Z0000000000CI --quiet --no-version-reporting
+
+  installer-tests:
+    name: Installer verification tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+      - name: Run install.sh offline test suite
+        run: bash scripts/__tests__/installer-verify.test.sh
+
+  actions-lock:
+    name: Actions lockfile
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+      - uses: github/gh-actions-lock@verify/v0.5.1

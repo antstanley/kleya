@@ -1,19 +1,13 @@
 #!/bin/sh
-# check-release-glibc.sh — fail if a Linux binary of a release needs a newer
-# glibc than the shell installer declares for it.
-#
-# The installer refuses a system whose glibc is older than the minimum it
-# declares, which is `min-glibc-version` in the root Cargo.toml. That minimum
-# is written by hand, so this checks it against the glibc symbol versions the
-# built binaries actually require. The release workflow runs it on the
-# artifacts it is about to publish.
+# check-release-glibc.sh — fail if any Linux release binary requires a newer
+# non-WEAK GLIBC symbol version than MIN_GLIBC (default 2.34, the Amazon Linux
+# 2023 floor), or if any of the 6 first-party binaries is missing for a target.
 #
 # Usage:
-#   check-release-glibc.sh DIR
+#   check-release-glibc.sh DIR [MIN_GLIBC]
 #
-# DIR holds kleya-cli-installer.sh and the kleya-cli-*-linux-gnu.tar.xz
-# archives (target/distrib in the release workflow). Needs readelf, tar
-# and xz.
+# DIR holds *-linux-gnu.tar.xz release archives (e.g. dist-out in release.yml).
+# Needs readelf, tar, and xz.
 
 set -eu
 
@@ -30,18 +24,6 @@ newer() {
     }'
 }
 
-# declared NAME: the minimum glibc the installer declares for archive NAME,
-# from the first `check_glibc "2" "34"` after `_archive="NAME"`.
-declared() {
-    awk -v want="_archive=\"$1\"" '
-        index($0, want) { found = 1; next }
-        found && /check_glibc "[0-9]+" "[0-9]+"/ {
-            split($0, f, "\""); print f[2] "." f[4]; exit
-        }
-        found && /_archive="/ { exit }
-    ' "$installer"
-}
-
 # required BIN: the newest GLIBC_x.y version BIN needs. Only the version
 # needs the loader enforces count: one whose every reference is weak (Rust's
 # std probes newer functions that way) is flagged WEAK, and the loader runs
@@ -55,37 +37,92 @@ required() {
         tail -n 1
 }
 
+# bin_for_pkg PKG: executable filename inside PKG-<target>.tar.xz
+bin_for_pkg() {
+    if [ "$1" = "kleya-cli" ]; then
+        echo "kleya"
+    else
+        echo "$1"
+    fi
+}
+
 dir=${1:-}
-[ -n "$dir" ] || die "usage: check-release-glibc.sh DIR"
-installer="$dir/kleya-cli-installer.sh"
-[ -f "$installer" ] || die "$installer not found"
+want=${2:-2.34}
+[ -n "$dir" ] || die "usage: check-release-glibc.sh DIR [MIN_GLIBC]"
+[ -d "$dir" ] || die "directory not found: $dir"
+case "$want" in
+    *[!0-9.]*|""|.*|*.) die "invalid MIN_GLIBC version '$want' (expected X.Y, e.g. 2.34)" ;;
+esac
+if ! printf '%s\n' "$want" | grep -Eq '^[0-9]+\.[0-9]+$'; then
+    die "invalid MIN_GLIBC version '$want' (expected X.Y, e.g. 2.34)"
+fi
 
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 
+EXPECTED_PKGS="kleya-cli kleyad kleya-noded kleya-spaced kleya-node-aws kleya-enroll-aws"
+
+# Collect every unique Linux target present in DIR and check every *-linux-gnu.tar.xz archive.
+targets=""
 checked=0
 failed=0
-for archive in "$dir"/kleya-cli-*-linux-gnu.tar.xz; do
+
+for archive in "$dir"/*-linux-gnu.tar.xz; do
     [ -f "$archive" ] || continue
     name=$(basename "$archive")
-    want=$(declared "$name")
-    [ -n "$want" ] || die "the installer declares no minimum glibc for $name"
-    mkdir "$work/$name"
-    tar -xJf "$archive" -C "$work/$name"
-    bin=$(find "$work/$name" -type f -name kleya | head -n 1)
-    [ -n "$bin" ] || die "$name has no kleya executable"
+    stem=${name%.tar.xz}
+
+    # Extract target triple (<arch>-unknown-linux-gnu) from archive stem.
+    target=""
+    pkg=""
+    for candidate_target in x86_64-unknown-linux-gnu aarch64-unknown-linux-gnu; do
+        case "$stem" in
+            *-"$candidate_target")
+                target="$candidate_target"
+                pkg=${stem%-"$candidate_target"}
+                break
+                ;;
+        esac
+    done
+    [ -n "$target" ] || die "unrecognized Linux target in archive name: $name"
+    [ -n "$pkg" ] || die "missing package prefix in archive name: $name"
+
+    case " $targets " in
+        *" $target "*) ;;
+        *) targets="${targets:+$targets }$target" ;;
+    esac
+
+    bin_name=$(bin_for_pkg "$pkg")
+    member="${pkg}-${target}/${bin_name}"
+    mkdir -p "$work/$name"
+    tar -xJf "$archive" -C "$work/$name" "$member" || die "$name does not contain $member"
+    bin="$work/$name/$member"
+    [ -f "$bin" ] || die "$name has no $bin_name executable at $member"
+
     need=$(required "$bin")
-    [ -n "$need" ] || die "found no GLIBC symbol versions in $name"
+    [ -n "$need" ] || die "found no GLIBC symbol versions in $name ($bin_name)"
     if newer "$need" "$want"; then
-        echo "FAIL $name needs GLIBC_$need; the installer declares $want" >&2
+        echo "FAIL $name ($bin_name) needs GLIBC_$need; maximum allowed is $want" >&2
         failed=1
     else
-        echo "ok   $name needs GLIBC_$need; the installer declares $want"
+        echo "ok   $name ($bin_name) needs GLIBC_$need (<= $want)"
     fi
     checked=$((checked + 1))
 done
 
-[ "$checked" -gt 0 ] || die "no kleya-cli-*-linux-gnu.tar.xz archives in $dir"
+[ "$checked" -gt 0 ] || die "no *-linux-gnu.tar.xz archives found in $dir"
+
+# Ensure all 6 first-party binary archives are present for every Linux target found.
+for target in $targets; do
+    for pkg in $EXPECTED_PKGS; do
+        expected_archive="${pkg}-${target}.tar.xz"
+        if [ ! -f "$dir/$expected_archive" ]; then
+            echo "FAIL missing expected release archive: $expected_archive" >&2
+            failed=1
+        fi
+    done
+done
+
 if [ "$failed" -ne 0 ]; then
-    die "raise min-glibc-version in Cargo.toml to what the binaries need, or build them against an older glibc"
+    die "glibc check failed: ensure all 6 Linux binaries exist and require at most GLIBC_$want"
 fi

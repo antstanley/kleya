@@ -1,0 +1,9 @@
+{
+  "name": "kleya-workspace",
+  "private": true,
+  "type": "module",
+  "packageManager": "pnpm@12.29.0",
+  "scripts": {
+    "infra:downloads:check": "pnpm --dir infra/downloads lint && pnpm --dir infra/downloads format:check && pnpm --dir infra/downloads typecheck && pnpm --dir infra/downloads test && pnpm --dir infra/downloads exec cdk synth -c account=111111111111 -c hostedZoneId=Z0000000000CI --quiet --no-version-reporting"
+  }
+}
