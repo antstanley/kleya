@@ -150,7 +150,7 @@ async fn an_expired_grant_ends_open_files_and_the_next_grant_brings_their_data_b
     let end = t.grant.1;
     t.host.set(end);
     t.server.set(end);
-    let expiry = daemon.daemon().evict_expired_grant_if_needed();
+    let expiry = daemon.daemon().evict_ended_grant_if_needed();
     tokio::time::timeout(STEP_LIMIT, expiry).await.unwrap();
     t.grant = (end, end + 86_400);
     let late = blocking(move || {

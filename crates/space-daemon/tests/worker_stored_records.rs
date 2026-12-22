@@ -13,21 +13,22 @@ use space_core::{
         s3_keys, sign_commit_signing_cert, sign_commit_sshsig_and_attest, sign_op_head_record,
         sign_peer_presence, sign_quarantine_record, sign_slice_root, sign_snapshot_header,
         sign_space_grant, sign_space_manifest, sign_space_manifest_with_copy, sign_workspace_lease,
-        AttachSubkeys, HybridSigningKeyPair, SpaceDomainKeys,
+        AttachSubkeys, HybridSigningKeyPair, MlKem768KeyPair, SpaceDomainKeys,
     },
-    fakes::{FakeClock, InMemoryObjectStore},
+    fakes::{first_access, FakeClock, InMemoryObjectStore},
     merkle::{empty_workspace_digest, encode_snapshot, hash_directory, SnapshotBundle},
     model::{
         worker::{
             ConfirmedPlan, PlanSource, RecordFailureReason, RecoverPlan, RecoveredSource,
             WorkerLockAuthority, WorkerRequest, WorkerResponse,
         },
-        AuthorIdentity, Blake3Digest, CommitVcs, GrantRole, IrohEndpointId, KeyStoreKind,
+        AuthorIdentity, Blake3Digest, CommitVcs, GrantRole, IrohEndpointId, KeyId, KeyStoreKind,
         LeaseMark, LeaseMode, OpId, SliceKind, SpaceConfig, SpaceGrant, SpaceManifest, SpaceName,
         StoreCopyWindow, VcsMode, WorkspaceLease, WorkspaceName,
     },
     ports::{
-        Clock, LeaseMarkStore, ObjectData, ObjectMeta, ObjectStore, PutCondition, StoredRecord,
+        Clock, Conditional, LeaseMarkStore, ObjectData, ObjectMeta, ObjectStore, PutCondition,
+        StoredRecord,
     },
     Result, SpaceError,
 };
@@ -80,8 +81,8 @@ impl ObjectStore for Bucket {
         self.inner.get_record(key).await
     }
 
-    async fn server_time_unix(&self) -> Result<u64> {
-        self.inner.server_time_unix().await
+    async fn get_if_changed(&self, key: &str, etag: Option<&str>) -> Result<Conditional> {
+        self.inner.get_if_changed(key, etag).await
     }
 
     async fn get_range(&self, key: &str, start: u64, end: u64) -> Result<Option<Vec<u8>>> {
@@ -147,7 +148,7 @@ impl Fixture {
             root,
             member: HybridSigningKeyPair::generate().unwrap(),
             endpoint: IrohEndpointId::from_bytes([0x5A; 32]),
-            keys: SpaceDomainKeys::derive_from_master(&[0x77; 32]),
+            keys: SpaceDomainKeys::derive_from_master(&[0x77; 32], KeyId::FIRST),
             config,
             ws: WorkspaceName::new("agent-1").unwrap(),
         }
@@ -194,6 +195,7 @@ impl Fixture {
         let role = GrantRole::Writer;
         sign_space_grant(
             &self.root,
+            &first_access(&self.keys),
             self.endpoint,
             member_key,
             role,
@@ -239,9 +241,19 @@ impl Fixture {
 
     async fn put_presence(&self, grant: SpaceGrant, updated_at: u64) {
         let (id, ep) = (self.root.space_id(), self.endpoint);
-        let some = Some(grant);
-        let presence =
-            sign_peer_presence(&self.member, id, ep, some, None, vec![], vec![], updated_at);
+        let encaps_key = MlKem768KeyPair::generate().unwrap().encapsulation_key_b64();
+        let presence = sign_peer_presence(
+            &self.member,
+            id,
+            ep,
+            Some(grant),
+            None,
+            vec![],
+            vec![],
+            KeyId::FIRST,
+            encaps_key,
+            updated_at,
+        );
         let key = s3_keys::peer_presence(&self.keys, &ep);
         self.put(&key, PEER_PRESENCE_AAD, &presence.unwrap()).await;
     }
@@ -331,6 +343,7 @@ impl Fixture {
         let role = GrantRole::Writer;
         let grant = sign_space_grant(
             &self.root,
+            &first_access(&self.keys),
             member,
             member_key,
             role,

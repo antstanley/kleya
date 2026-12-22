@@ -18,19 +18,20 @@ use kleya_net::{
     HostIdentity,
 };
 use space_core::{
+    access::AccessState,
     authority::{open_record, COMMIT_SIG_AAD, GIT_LOCK_AAD, LEASE_AAD},
     crypto::{
         derive_route_key, s3_keys, seal_attach_subkeys, seal_credentials, sign_snapshot_header,
         sign_space_grant, sign_space_manifest, sign_workspace_lease, AttachSubkeys,
         HybridSigningKeyPair, SpaceDomainKeys,
     },
-    fakes::{FakeClock, InMemoryObjectStore},
+    fakes::{first_access, FakeClock, InMemoryObjectStore},
     limits::{GC_RETENTION_SECONDS, IPC_VERSION_V1},
     merkle::{encode_snapshot, hash_directory, SnapshotBundle},
     model::{
         worker::{RecoveredSource, WorkerLockAuthority, WorkerRequest, WorkerResponse},
         AuthorIdentity, Blake3Digest, CommitAttestation, CommitVcs, ControlFrame, GitRefLock,
-        GrantRole, InodeEntry, InodePayload, IrohEndpointId, KeyStoreKind, LeaseMode, OpId,
+        GrantRole, InodeEntry, InodePayload, IrohEndpointId, KeyId, KeyStoreKind, LeaseMode, OpId,
         SliceKind, SpaceConfig, SpaceIpcErrorCode, SpaceIpcRequest, SpaceIpcResponse, SpaceName,
         VcsMode, WorkspaceLease, WorkspaceName,
     },
@@ -125,13 +126,14 @@ impl TestKleyad {
 struct SpaceAuthority {
     root: HybridSigningKeyPair,
     keys: SpaceDomainKeys,
+    access: AccessState,
     config: SpaceConfig,
 }
 
 impl SpaceAuthority {
     fn new(name: &str, seed_byte: u8) -> Self {
         let root = HybridSigningKeyPair::generate().unwrap();
-        let keys = SpaceDomainKeys::derive_from_master(&[seed_byte; 32]);
+        let keys = SpaceDomainKeys::derive_from_master(&[seed_byte; 32], KeyId::FIRST);
         let config = SpaceConfig {
             space_name: SpaceName::new(name).unwrap(),
             space_id: root.space_id(),
@@ -148,7 +150,13 @@ impl SpaceAuthority {
                 AuthorIdentity::new("Agent {workspace}", "{workspace}@kleya.test").unwrap(),
             ),
         };
-        Self { root, keys, config }
+        let access = first_access(&keys);
+        Self {
+            root,
+            keys,
+            access,
+            config,
+        }
     }
 
     fn build_attach_request(
@@ -167,6 +175,7 @@ impl SpaceAuthority {
         let now = SystemClock.now_unix();
         let grant = sign_space_grant(
             &self.root,
+            &self.access,
             *endpoint_id,
             member_public_key.clone(),
             GrantRole::Writer,
@@ -1098,6 +1107,7 @@ async fn worker_init_and_gc_mark_and_sweep() {
     let worker_kp = HybridSigningKeyPair::from_seeds(ml_seed, ed_seed).unwrap();
     let worker_grant = sign_space_grant(
         &auth.root,
+        &auth.access,
         author_ep,
         worker_kp.public_key().clone(),
         GrantRole::Writer,
@@ -1212,8 +1222,12 @@ impl ObjectStore for OrderedObjectStore {
         self.inner.get_record(key).await
     }
 
-    async fn server_time_unix(&self) -> space_core::Result<u64> {
-        self.inner.server_time_unix().await
+    async fn get_if_changed(
+        &self,
+        key: &str,
+        etag: Option<&str>,
+    ) -> space_core::Result<space_core::ports::Conditional> {
+        self.inner.get_if_changed(key, etag).await
     }
 
     async fn get_range(
@@ -1295,6 +1309,22 @@ fn build_custom_attach_request(
     issued_at: u64,
     expires_at: u64,
 ) -> SpaceIpcRequest {
+    let current = (&auth.access, &auth.keys);
+    build_attach_request_of(
+        auth, current, enroll, role, workspaces, issued_at, expires_at,
+    )
+}
+
+/// Request with a grant and keys of the generation that `current` stands for.
+fn build_attach_request_of(
+    auth: &SpaceAuthority,
+    (access, keys): (&AccessState, &SpaceDomainKeys),
+    enroll: &SpaceIpcResponse,
+    role: GrantRole,
+    workspaces: Vec<WorkspaceName>,
+    issued_at: u64,
+    expires_at: u64,
+) -> SpaceIpcRequest {
     let SpaceIpcResponse::EnrollInfo {
         endpoint_id,
         member_public_key,
@@ -1305,6 +1335,7 @@ fn build_custom_attach_request(
     };
     let grant = sign_space_grant(
         &auth.root,
+        access,
         *endpoint_id,
         member_public_key.clone(),
         role,
@@ -1314,7 +1345,7 @@ fn build_custom_attach_request(
     )
     .unwrap();
     let subkeys = AttachSubkeys {
-        domain_keys: auth.keys.clone(),
+        domain_keys: keys.clone(),
         root_public_key: auth.root.public_key().clone(),
         s3_credentials: None,
     };
@@ -1990,6 +2021,7 @@ async fn duplicate_space_daemon_lock_peer_presence_cleanup_and_reader_gc_rejecte
     let ep = IrohEndpointId::from_bytes([0xBB; 32]);
     let reader_grant = sign_space_grant(
         &auth.root,
+        &auth.access,
         ep,
         reader_kp.public_key().clone(),
         GrantRole::Reader,
@@ -2221,6 +2253,7 @@ impl Timed {
         let now = self.server.now_unix();
         let grant = sign_space_grant(
             &self.auth.root,
+            &self.auth.access,
             member,
             key.public_key().clone(),
             GrantRole::Writer,

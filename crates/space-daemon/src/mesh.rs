@@ -80,13 +80,7 @@ impl InboundSession {
 
     fn ensure_live(&self, crypto: &SessionCrypto, now_unix: u64) -> Result<()> {
         let local_exp = self.local_grant_expires_at.load(Ordering::SeqCst);
-        if !crypto.is_valid_at(local_exp, now_unix) {
-            return Err(SpaceError::GrantExpired {
-                expires_at: local_exp.min(crypto.peer_grant.expires_at),
-                now: now_unix,
-            });
-        }
-        Ok(())
+        crypto.check_valid_at(local_exp, now_unix)
     }
 }
 
@@ -126,7 +120,7 @@ impl PeerClient {
         self.crypto.peer()
     }
 
-    /// Whether the peer's control stream is still active and neither `SpaceGrant` has expired.
+    /// Whether the peer's control stream is still active and it is still admitted.
     #[must_use]
     pub fn is_alive(&self) -> bool {
         !self.reader.is_finished()
@@ -137,16 +131,8 @@ impl PeerClient {
 
     fn ensure_grants_live(&self) -> Result<()> {
         let now = self.clock.now_unix();
-        if !self.crypto.is_valid_at(self.local_grant_expires_at, now) {
-            self.reader.abort();
-            return Err(SpaceError::GrantExpired {
-                expires_at: self
-                    .local_grant_expires_at
-                    .min(self.crypto.peer_grant.expires_at),
-                now,
-            });
-        }
-        Ok(())
+        let valid = self.crypto.check_valid_at(self.local_grant_expires_at, now);
+        valid.inspect_err(|_| self.reader.abort())
     }
 
     fn next_id(&self) -> u64 {
@@ -275,6 +261,9 @@ impl Mesh {
     }
 
     /// Install (or clear) the Space authority, re-registering with the matching `route_key`.
+    ///
+    /// Closes every session when the authority is cleared, and otherwise those whose peer is not
+    /// admitted any more.
     pub async fn set_auth(&self, auth: Option<Arc<PeerAuth>>) -> Result<()> {
         let key = match &auth {
             Some(a) => derive_route_key(&a.space_id),
@@ -295,6 +284,7 @@ impl Mesh {
                 s.local_grant_expires_at
                     .store(new_expires, Ordering::SeqCst);
             }
+            self.close_refused(self.clock.now_unix()).await;
         }
         self.route_key.send_if_modified(|current| {
             let changed = *current != key;
@@ -395,6 +385,33 @@ impl Mesh {
         });
     }
 
+    /// Forget the sessions whose peer is not admitted any more, and close them on `kleyad`: a
+    /// grant has expired or was revoked, or this host has moved on to another key generation.
+    ///
+    /// Does not wait for `kleyad`. The caller holds the Space, and may be about to store edits.
+    async fn close_refused(&self, now: u64) {
+        let refused: Vec<Arc<PeerClient>> = {
+            let mut map = self.outbound.lock().await;
+            let refused = map.extract_if(.., |_, peer| !peer.is_alive());
+            refused.map(|(_, peer)| peer).collect()
+        };
+        for peer in refused {
+            peer.reader.abort();
+            tokio::spawn(async move {
+                let _ = tokio::time::timeout(KLEYAD_FAREWELL_TIMEOUT, peer.close()).await;
+            });
+        }
+        self.close_on_kleyad(self.take_ended_inbound(now));
+    }
+
+    /// Forget the authenticated inbound sessions whose peer is not admitted any more. The caller
+    /// closes them on `kleyad`.
+    fn take_ended_inbound(&self, now: u64) -> Vec<String> {
+        let mut map = self.inbound.lock().unwrap_or_else(PoisonError::into_inner);
+        let ended = map.extract_if(|_, s| s.crypto.borrow().is_some() && !s.is_live(now));
+        ended.map(|(id, _)| id).collect()
+    }
+
     /// Spawn the `kleyad.sock` registration loop with jittered `200 ms`–`2 s` reconnect backoff.
     pub fn spawn_registration(self: &Arc<Self>, cancel: CancellationToken) -> JoinHandle<()> {
         let mesh = Arc::clone(self);
@@ -481,9 +498,8 @@ impl Mesh {
                 };
                 let now = self.clock.now_unix();
                 let local_exp = self.auth().map_or(0, |a| a.grant.expires_at);
+                let mut dropped = self.take_ended_inbound(now);
                 let mut map = self.inbound.lock().unwrap_or_else(PoisonError::into_inner);
-                let expired = map.extract_if(|_, s| s.crypto.borrow().is_some() && !s.is_live(now));
-                let mut dropped: Vec<String> = expired.map(|(id, _)| id).collect();
                 if map.len() >= INBOUND_SESSIONS_MAX {
                     dropped.push(session_id);
                     self.close_on_kleyad(dropped);
@@ -618,6 +634,8 @@ impl Mesh {
         let (rd, wr) = stream.into_split();
         *session.control.lock().await = Some(crypto.sealer(wr, ROLE_CONTROL, 0));
         session.crypto.send_replace(Some(Arc::clone(&crypto)));
+        // A record that ends the peer's grant may have come in since the greeting was checked.
+        session.ensure_live(&crypto, self.clock.now_unix())?;
         let mut opener = crypto.opener(rd, ROLE_CONTROL, 0);
         while let Some(bytes) = opener.recv(CONTROL_FRAME_BYTES_MAX).await? {
             session.ensure_live(&crypto, self.clock.now_unix())?;

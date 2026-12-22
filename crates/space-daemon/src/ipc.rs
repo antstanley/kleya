@@ -159,7 +159,7 @@ async fn serve_connection(
         };
 
         let (resp, should_exit) = match serde_json::from_slice::<SpaceIpcRequest>(&raw) {
-            Ok(req) => daemon.handle_ipc(req).await,
+            Ok(req) => Box::pin(daemon.handle_ipc(req)).await,
             Err(e) => (
                 SpaceIpcResponse::Error {
                     code: SpaceIpcErrorCode::Invalid,

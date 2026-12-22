@@ -24,7 +24,7 @@ const NODE: &str = "box-1";
 const REVOKED_LINE: &str = "revoked node 'box-1' (closed 2 sessions)\n";
 const BOTH_LINES: &str =
     "revoked node 'box-1' (closed 2 sessions)\nnode acknowledged the revocation\n";
-const HINT: &str = "Space grants of node 'box-1' stay valid";
+const HINT: &str = "for each Space, run: kleya space revoke <space> --node box-1";
 
 fn digest(c: char) -> Blake3Digest {
     Blake3Digest::new(c.to_string().repeat(64)).unwrap()

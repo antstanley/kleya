@@ -6,14 +6,14 @@
 use nix::fcntl::OFlag;
 use serde::{Deserialize, Serialize};
 use space_core::{
-    crypto::SpaceDomainKeys,
+    crypto::{s3_keys, SpaceDomainKeys},
     limits::{LEASE_MARKS_BYTES_MAX, LEASE_MARKS_MAX},
-    model::{LeaseMark, SpaceId, SpaceName, WorkspaceName},
+    model::{AccessLease, LeaseMark, SpaceId, SpaceName, WorkspaceName},
     ports::LeaseMarkStore,
     Result, SpaceError,
 };
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     fs::{self, File, OpenOptions},
     io::{ErrorKind, Read, Write},
     os::unix::fs::OpenOptionsExt,
@@ -183,6 +183,83 @@ impl LeaseMarkStore for LeaseMarksFile {
     }
 }
 
+/// The marks of this host and the last good leases that the access record keeps.
+///
+/// Of two marks for one workspace the newer one counts, and this host's if neither is newer.
+/// Only the worker uses this, so nothing is ever saved.
+pub struct JointMarks {
+    host: LeaseMarksFile,
+    kept: BTreeMap<WorkspaceName, LeaseMark>,
+}
+
+impl JointMarks {
+    /// Join the marks of `host` with the `kept` ones.
+    #[must_use]
+    pub fn new(host: LeaseMarksFile, kept: Vec<AccessLease>) -> Self {
+        let kept = kept.into_iter().map(|lease| (lease.workspace, lease.mark));
+        Self {
+            host,
+            kept: kept.collect(),
+        }
+    }
+
+    /// Object keys of every lease that one of the marks is for.
+    #[must_use]
+    pub fn lease_keys(&self) -> BTreeSet<String> {
+        let kept = self.kept.keys();
+        let mut keys: BTreeSet<String> = kept.map(|workspace| self.lease_key(workspace)).collect();
+        keys.extend(self.host.lease_keys());
+        keys
+    }
+
+    /// Object key of the lease of `workspace`.
+    #[must_use]
+    pub fn lease_key(&self, workspace: &WorkspaceName) -> String {
+        s3_keys::workspace_lease(&self.host.keys, workspace)
+    }
+
+    /// The marks that the access record keeps.
+    #[must_use]
+    pub const fn kept(&self) -> &BTreeMap<WorkspaceName, LeaseMark> {
+        &self.kept
+    }
+
+    /// Both marks of `workspace`: this host's and the kept one.
+    pub fn both(&self, workspace: &WorkspaceName) -> Result<[Option<LeaseMark>; 2]> {
+        Ok([
+            self.host.mark(workspace)?,
+            self.kept.get(workspace).copied(),
+        ])
+    }
+}
+
+impl LeaseMarkStore for JointMarks {
+    fn mark(&self, workspace: &WorkspaceName) -> Result<Option<LeaseMark>> {
+        let [host, kept] = self.both(workspace)?;
+        Ok(newer_mark(kept, host))
+    }
+
+    fn ensure_room(&self, _workspace: &WorkspaceName) -> Result<()> {
+        Ok(())
+    }
+
+    fn save(&self, _workspace: &WorkspaceName, _mark: LeaseMark) -> Result<()> {
+        Ok(())
+    }
+}
+
+/// The newer of two marks, or the `preferred` one if neither is newer.
+pub(crate) const fn newer_mark(
+    other: Option<LeaseMark>,
+    preferred: Option<LeaseMark>,
+) -> Option<LeaseMark> {
+    match (other, preferred) {
+        (Some(other), Some(preferred)) if other.is_newer_than(&preferred) => Some(other),
+        (_, Some(preferred)) => Some(preferred),
+        (other, None) => other,
+    }
+}
+
 fn damaged(path: &Path, reason: &str) -> SpaceError {
     SpaceError::Validation {
         reason: format!("lease marks file '{}' {reason}", path.display()),
@@ -232,13 +309,20 @@ fn read_marks(path: &Path, space_id: SpaceId) -> Result<BTreeMap<String, LeaseMa
     Ok(document.marks)
 }
 
-/// Replace the file atomically and flush it and its directory to disk.
 fn write_marks(path: &Path, document: &MarksDocument) -> Result<()> {
     let bytes = serde_json::to_vec(document).map_err(|e| SpaceError::Serialization {
         reason: format!("failed to encode lease marks: {e}"),
     })?;
     assert!(bytes.len() <= LEASE_MARKS_BYTES_MAX);
-    let tmp = path.with_extension("json.tmp");
+    replace_file(path, &bytes)
+}
+
+/// Replace the file at `path` atomically and flush it and its directory to disk.
+pub(crate) fn replace_file(path: &Path, bytes: &[u8]) -> Result<()> {
+    let mut tmp = path.as_os_str().to_owned();
+    tmp.push(".tmp");
+    let tmp = PathBuf::from(tmp);
+    assert_ne!(tmp, path);
     match fs::remove_file(&tmp) {
         Err(e) if e.kind() != ErrorKind::NotFound => return Err(e.into()),
         _ => {}
@@ -248,7 +332,7 @@ fn write_marks(path: &Path, document: &MarksDocument) -> Result<()> {
         .create_new(true)
         .mode(0o600)
         .open(&tmp)?;
-    file.write_all(&bytes)?;
+    file.write_all(bytes)?;
     file.sync_all()?;
     fs::rename(&tmp, path)?;
     if let Some(dir) = path.parent() {
@@ -260,7 +344,10 @@ fn write_marks(path: &Path, document: &MarksDocument) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use space_core::{crypto::HybridSigningKeyPair, model::Blake3Digest};
+    use space_core::{
+        crypto::HybridSigningKeyPair,
+        model::{Blake3Digest, KeyId},
+    };
     use std::os::unix::fs::PermissionsExt;
 
     struct Host {
@@ -276,7 +363,7 @@ mod tests {
                 dir: tempfile::tempdir().unwrap(),
                 space: SpaceName::new("alpha").unwrap(),
                 space_id: HybridSigningKeyPair::generate().unwrap().space_id(),
-                keys: SpaceDomainKeys::derive_from_master(&[7; 32]),
+                keys: SpaceDomainKeys::derive_from_master(&[7; 32], KeyId::FIRST),
             };
             fs::create_dir(host.dir.path().join("alpha")).unwrap();
             host

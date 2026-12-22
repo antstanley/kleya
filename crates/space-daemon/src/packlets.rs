@@ -2,9 +2,9 @@
 
 use space_core::{
     crypto::SpaceDomainKeys,
-    limits::{AEAD_SALT_BYTES, PACKLET_PREFIX_BYTES},
+    limits::PACKLET_PREFIX_BYTES,
     model::{Blake3Digest, PackletHeader},
-    packlet::{decode_header, parse_prefix},
+    packlet::{decode_header, parse_prefix, SealedUnder},
     ports::ObjectStore,
     Result, SpaceError,
 };
@@ -17,8 +17,8 @@ use std::{
 
 /// Decrypted header of one stored packlet.
 pub struct StoredPacklet {
-    /// Salt that the frames are sealed under.
-    pub salt: [u8; AEAD_SALT_BYTES],
+    /// Salt and key generation that the frames are sealed under.
+    pub sealed_under: SealedUnder,
     /// Chunk index of the packlet.
     pub header: PackletHeader,
     /// Object size that the header implies.
@@ -44,13 +44,13 @@ pub async fn read_packlet_header(
 ) -> Result<StoredPacklet> {
     let prefix_len = u64::try_from(PACKLET_PREFIX_BYTES).unwrap_or(u64::MAX);
     let prefix = read_range(store, key, 0, prefix_len, size).await?;
-    let (header_len, salt) = parse_prefix(&prefix)?;
+    let (header_len, sealed_under) = parse_prefix(&prefix)?;
     if header_len == 0 {
         return Err(damaged(key, "has an empty header"));
     }
     let header_len = u64::from(header_len);
     let header_bytes = read_range(store, key, prefix_len, header_len, size).await?;
-    let header = decode_header(keys, &salt, &header_bytes)?;
+    let header = decode_header(keys, &sealed_under, &header_bytes)?;
     if header.packlet_blake3 != *expected {
         return Err(SpaceError::IntegrityMismatch {
             expected: expected.to_hex(),
@@ -65,7 +65,11 @@ pub async fn read_packlet_header(
     });
     let size = end.ok_or_else(|| damaged(key, "holds no chunk"))?;
     assert!(size >= prefix_len + header_len);
-    Ok(StoredPacklet { salt, header, size })
+    Ok(StoredPacklet {
+        sealed_under,
+        header,
+        size,
+    })
 }
 
 async fn read_range(
@@ -100,6 +104,7 @@ pub(crate) const fn is_damage(err: &SpaceError) -> bool {
             | SpaceError::SignatureInvalid { .. }
             | SpaceError::Unauthorized { .. }
             | SpaceError::RecordTimeRejected { .. }
+            | SpaceError::UnknownKeyId { .. }
             | SpaceError::Compression { .. }
             | SpaceError::Serialization { .. }
             | SpaceError::IntegrityMismatch { .. }

@@ -495,8 +495,14 @@ async fn recover_changes_nothing_on_store_errors() {
     let lease = lab.stored_lease().await;
     for number in 0..planning {
         fail_at(number);
-        let err = lab.ask_over(&line, state, options, None).await;
-        worker_io(&err.unwrap_err());
+        let answer = lab.ask_over(&line, state, options, None).await;
+        if number + 1 == planning {
+            // The last look for a newer access record. The plan stands without it.
+            assert!(line.requests()[number].is(Op::Access, s3_keys::access()));
+            into_plan(answer.unwrap());
+        } else {
+            worker_io(&answer.unwrap_err());
+        }
         assert_eq!(line.count(Op::Put, ""), 0);
     }
 

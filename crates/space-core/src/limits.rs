@@ -80,8 +80,11 @@ pub const MODE_MASK: u32 = 0o1777;
 pub const PACKLET_TARGET_BYTES: usize = 8_388_608;
 /// Bundled `.spack` hard size ceiling in bytes (16 MiB).
 pub const PACKLET_MAX_BYTES: usize = 16_777_216;
-/// Unencrypted `.spack` framing prefix length (`SPK\x01` + 4-byte BE header len + 32-byte salt).
-pub const PACKLET_PREFIX_BYTES: usize = 40;
+/// Raw byte length of a key generation's `KeyId`.
+pub const KEY_ID_BYTES: usize = 16;
+/// Unencrypted `.spack` framing prefix length (`SPK\x01` + 4-byte BE header len + 32-byte salt
+/// + 16-byte key ID).
+pub const PACKLET_PREFIX_BYTES: usize = 56;
 /// 4-byte magic + version prefix for `.spack` objects.
 pub const PACKLET_MAGIC: [u8; 4] = *b"SPK\x01";
 
@@ -131,6 +134,25 @@ pub const RECOVER_FAILURES_MAX: usize = 1_000;
 /// A listing can hold keys that no Space record would use, so the count alone does not keep
 /// the report below the worker's response limit.
 pub const RECOVER_FAILURE_KEYS_BYTES_MAX: usize = 131_072;
+/// Key generations of one Space: the number of revocations and rotations plus one.
+pub const KEY_GENERATIONS_MAX: usize = 256;
+/// Conflicting access records that one new record replaces.
+pub const ACCESS_BRANCHES_MAX: usize = 8;
+/// Objects under `access-held/` that one command looks at.
+pub const ACCESS_HELD_MAX: usize = 256;
+/// Members to whom one access record carries new keys.
+pub const ACCESS_MEMBERS_MAX: usize = 256;
+/// Last good leases kept in one access record for repair.
+pub const ACCESS_LEASES_MAX: usize = 256;
+/// Largest `access.signed` that is read, in bytes (768 KiB).
+pub const ACCESS_RECORD_BYTES_MAX: usize = 786_432;
+/// Time between two reads of `access.signed` by an attached host, in seconds.
+pub const ACCESS_POLL_SECONDS: u64 = 60;
+/// Attempts to publish an access record, to attach, or to run a request with the current keys,
+/// when another change comes first.
+pub const ACCESS_ATTEMPTS_MAX: u32 = 3;
+/// Time limit for telling hosts about a new access record, in seconds.
+pub const ACCESS_NOTICE_TIMEOUT_SECONDS: u64 = 10;
 /// Window during which offline cold reads return `NFS3ERR_JUKEBOX`.
 pub const COLD_READ_JUKEBOX_SECONDS: u64 = 5;
 /// Hard bound before an unreachable cold chunk returns `NFS3ERR_IO`.
@@ -181,7 +203,10 @@ const _: () = assert!(LEASE_MARKS_MAX * LEASE_MARK_ENTRY_BYTES_MAX <= LEASE_MARK
 const _: () = assert!(LOCAL_EXTENT_BYTES == SINGLE_CHUNK_BYTES_MAX);
 const _: () = assert!(FILE_BYTES_MAX.is_multiple_of(LOCAL_EXTENT_BYTES as u64));
 const _: () = assert!(MODE_MASK & 0o6000 == 0);
-const _: () = assert!(PACKLET_PREFIX_BYTES == 4 + 4 + AEAD_SALT_BYTES);
+const _: () = assert!(PACKLET_PREFIX_BYTES == 4 + 4 + AEAD_SALT_BYTES + KEY_ID_BYTES);
+// A host that polls notices a change before a record it could have signed meanwhile is too old.
+const _: () = assert!(ACCESS_POLL_SECONDS < RECORD_TIME_SKEW_SECONDS);
+const _: () = assert!(ACCESS_BRANCHES_MAX < KEY_GENERATIONS_MAX);
 const _: () = assert!(ML_DSA_65_PUB_BYTES == 1_952 && ML_DSA_65_SIG_BYTES == 3_309);
 const _: () = assert!(ED25519_PUB_BYTES == 32 && ED25519_SIG_BYTES == 64);
 const _: () = assert!(

@@ -5,14 +5,15 @@ use aws_smithy_types::{date_time::Format, DateTime};
 use space_core::{
     authority::RecordAuthority,
     crypto::{s3_keys, sign_space_grant, HybridSigningKeyPair, SpaceDomainKeys},
-    fakes::InMemoryLeaseMarks,
+    fakes::{first_access, InMemoryLeaseMarks},
     leases::{FlushOutcome, FlushStart, GitRefLockManager, WorkspaceLeaseManager},
-    limits::GIT_LOCK_TTL_SECONDS,
+    limits::{ACCESS_RECORD_BYTES_MAX, GIT_LOCK_TTL_SECONDS, PACKLET_PREFIX_BYTES},
     model::{
-        Blake3Digest, GrantRole, IrohEndpointId, LeaseMode, SpaceName, VcsMode, WorkspaceName,
+        Blake3Digest, GrantRole, IrohEndpointId, KeyId, LeaseMode, SpaceName, VcsMode,
+        WorkspaceName,
     },
     packlet::{decode_chunk_frame, decode_header, parse_prefix, PackletBuilder},
-    ports::{ObjectStore, PutCondition},
+    ports::{ConditionalObject, ObjectData, ObjectStore, PutCondition},
     RecordTimeReason, SpaceError,
 };
 use space_s3::{S3ObjectStore, S3StoreConfig, StaticS3Credentials};
@@ -83,6 +84,17 @@ enum Listings {
     NoSize,
 }
 
+/// How the server treats `If-None-Match` in a `GET`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+enum ReadConditions {
+    #[default]
+    Honored,
+    /// The object is always sent.
+    Ignored,
+    /// The object is never sent, whether the request has a condition or not.
+    AlwaysUnmodified,
+}
+
 const START: u64 = 1_760_000_000;
 
 #[derive(Default)]
@@ -91,6 +103,7 @@ struct MockS3State {
     elapsed: AtomicU64,
     times: RwLock<Times>,
     listings: RwLock<Listings>,
+    conditions: RwLock<ReadConditions>,
     objects: RwLock<BTreeMap<String, MockObj>>,
     etag_seq: AtomicU64,
     requests: RwLock<Vec<RequestLog>>,
@@ -463,6 +476,13 @@ fn dispatch_s3(
                     "The specified key does not exist",
                 );
             };
+            let conditions = *state.conditions.read().unwrap();
+            let known = headers.get("if-none-match") == Some(&obj.etag);
+            if conditions == ReadConditions::AlwaysUnmodified
+                || (known && conditions == ReadConditions::Honored)
+            {
+                return http_response("304 Not Modified", &[("ETag", obj.etag.clone())], b"");
+            }
             if let Some(range) = headers.get("range") {
                 if let Some(spec) = range.strip_prefix("bytes=") {
                     if let Some((s_str, e_str)) = spec.split_once('-') {
@@ -513,7 +533,9 @@ async fn s3_conditional_writes_lease_fencing_and_anonymized_paths() {
     let store = srv.store("test-bucket", "spaces/alpha").await;
 
     let root = HybridSigningKeyPair::generate().unwrap();
-    let keys = SpaceDomainKeys::derive_from_master(&[0x77; 32]);
+    let keys = SpaceDomainKeys::derive_from_master(&[0x77; 32], KeyId::FIRST);
+    let access = first_access(&keys);
+    let known = access.known(None);
     let kp_a = HybridSigningKeyPair::generate().unwrap();
     let kp_b = HybridSigningKeyPair::generate().unwrap();
     let ep_a = IrohEndpointId::from_bytes([0x1A; 32]);
@@ -523,6 +545,7 @@ async fn s3_conditional_writes_lease_fencing_and_anonymized_paths() {
 
     let grant_a = sign_space_grant(
         &root,
+        &access,
         ep_a,
         kp_a.public_key().clone(),
         GrantRole::Writer,
@@ -533,6 +556,7 @@ async fn s3_conditional_writes_lease_fencing_and_anonymized_paths() {
     .unwrap();
     let grant_b = sign_space_grant(
         &root,
+        &access,
         ep_b,
         kp_b.public_key().clone(),
         GrantRole::Writer,
@@ -549,6 +573,7 @@ async fn s3_conditional_writes_lease_fencing_and_anonymized_paths() {
         root_public_key: root.public_key(),
         keys: &keys,
         store_copies: &[],
+        access: &known,
     };
     let marks = InMemoryLeaseMarks::new();
     let mgr = WorkspaceLeaseManager::new(authority, &store, &marks);
@@ -600,7 +625,7 @@ async fn s3_conditional_writes_lease_fencing_and_anonymized_paths() {
         .unwrap();
     assert_eq!(l3.lease().epoch, 3);
 
-    let start = FlushStart::sample(&store, &ws).await.unwrap();
+    let start = FlushStart::sample(&store, &known, &ws).await.unwrap();
     let outcome = mgr
         .flush_or_fence(
             &kp_a,
@@ -647,7 +672,9 @@ async fn s3_git_lock_contention_and_stale_ttl_recovery() {
     let srv = MockS3Server::start().await;
     let store = srv.store("test-bucket", "p1").await;
     let root = HybridSigningKeyPair::generate().unwrap();
-    let keys = SpaceDomainKeys::derive_from_master(&[0x44; 32]);
+    let keys = SpaceDomainKeys::derive_from_master(&[0x44; 32], KeyId::FIRST);
+    let access = first_access(&keys);
+    let known = access.known(None);
     let ep_a = IrohEndpointId::from_bytes([0x01; 32]);
     let ep_b = IrohEndpointId::from_bytes([0x02; 32]);
     let ws = WorkspaceName::new("git-ws").unwrap();
@@ -659,6 +686,7 @@ async fn s3_git_lock_contention_and_stale_ttl_recovery() {
         root_public_key: root.public_key(),
         keys: &keys,
         store_copies: &[],
+        access: &known,
     };
     let locks = GitRefLockManager::new(authority, &store);
     locks.acquire(&root, None, ep_a, &ws).await.unwrap();
@@ -694,7 +722,7 @@ async fn s3_git_lock_contention_and_stale_ttl_recovery() {
 async fn s3_single_chunk_spack_range_hydration() {
     let srv = MockS3Server::start().await;
     let store = srv.store("test-bucket", "pack-prefix").await;
-    let keys = SpaceDomainKeys::derive_from_master(&[0x99; 32]);
+    let keys = SpaceDomainKeys::derive_from_master(&[0x99; 32], KeyId::FIRST);
 
     let c0 = b"chunk-zero-payload-".repeat(1_000);
     let c1 = b"chunk-one-target-payload-".repeat(1_200);
@@ -716,10 +744,12 @@ async fn s3_single_chunk_spack_range_hydration() {
         .unwrap();
 
     // Hydrate ONLY `d1` using HTTP Range requests.
-    let prefix = store.get_range(&key, 0, 39).await.unwrap().unwrap();
+    let header_at = PACKLET_PREFIX_BYTES as u64;
+    let prefix = store.get_range(&key, 0, header_at - 1).await;
+    let prefix = prefix.unwrap().unwrap();
     let (hdr_len, salt) = parse_prefix(&prefix).unwrap();
     let hdr_raw = store
-        .get_range(&key, 40, 40 + u64::from(hdr_len) - 1)
+        .get_range(&key, header_at, header_at + u64::from(hdr_len) - 1)
         .await
         .unwrap()
         .unwrap();
@@ -834,26 +864,35 @@ async fn s3_records_carry_the_stores_time_and_never_this_hosts() {
     let store = srv.store("test-bucket", "timed").await;
     let any = PutCondition::Unconditional;
 
-    // `404` for the missing manifest has a time as well, and so has `200`.
-    assert_eq!(store.server_time_unix().await.unwrap(), START);
-    let manifest = s3_keys::manifest();
-    store
-        .put(manifest, b"m".to_vec(), any.clone())
-        .await
-        .unwrap();
+    // `404` for a missing access record has a time as well, and so have `200` and `304`.
+    let access = s3_keys::access();
+    let absent = store.get_if_changed(access, None).await.unwrap();
+    assert_eq!(absent.store_time_unix, START);
+    assert_eq!(absent.object, ConditionalObject::Absent);
+    let etag = store.put(access, b"m".to_vec(), any.clone()).await.unwrap();
     srv.advance(40);
-    assert_eq!(store.server_time_unix().await.unwrap(), START + 40);
-    let heads = srv.logged_requests();
-    assert_eq!(heads.iter().filter(|r| r.method == "HEAD").count(), 2);
+    let found = ConditionalObject::Found(ObjectData {
+        bytes: b"m".to_vec(),
+        etag: etag.clone(),
+    });
+    for (known, object) in [
+        (None, &found),
+        (Some("\"other\""), &found),
+        (Some(etag.as_str()), &ConditionalObject::Unchanged),
+    ] {
+        let reply = store.get_if_changed(access, known).await.unwrap();
+        assert_eq!(reply.store_time_unix, START + 40);
+        assert_eq!(reply.object, *object, "{known:?}");
+    }
 
-    let etag = store
+    let peer_etag = store
         .put("peers/a.sealed", b"a".to_vec(), any)
         .await
         .unwrap();
     srv.advance(5);
     let record = store.get_record("peers/a.sealed").await.unwrap().unwrap();
     assert_eq!(record.bytes, b"a");
-    assert_eq!(record.etag, etag);
+    assert_eq!(record.etag, peer_etag);
     assert_eq!(record.stored_at_unix, START + 40);
     let listed = store.list("peers/").await.unwrap();
     assert_eq!(listed[0].stored_at_unix, START + 40);
@@ -862,7 +901,9 @@ async fn s3_records_carry_the_stores_time_and_never_this_hosts() {
     for times in [Times::Missing, Times::Malformed] {
         srv.set_times(times);
         for err in [
-            store.server_time_unix().await.unwrap_err(),
+            store.get_if_changed(access, None).await.unwrap_err(),
+            store.get_if_changed(access, Some(&etag)).await.unwrap_err(),
+            store.get_if_changed("none", None).await.unwrap_err(),
             store.get_record("peers/a.sealed").await.unwrap_err(),
             store.list("peers/").await.unwrap_err(),
         ] {
@@ -875,6 +916,34 @@ async fn s3_records_carry_the_stores_time_and_never_this_hosts() {
     // Objects that are checked by their digest do not need a time.
     srv.set_times(Times::Missing);
     assert!(store.get("peers/a.sealed").await.unwrap().is_some());
+}
+
+#[tokio::test]
+async fn s3_conditional_reads_are_bounded_and_distrust_the_store() {
+    let srv = MockS3Server::start().await;
+    let store = srv.store("test-bucket", "access").await;
+    let key = s3_keys::access();
+    let any = PutCondition::Unconditional;
+    for (size, read) in [
+        (ACCESS_RECORD_BYTES_MAX, ACCESS_RECORD_BYTES_MAX),
+        (ACCESS_RECORD_BYTES_MAX + 1, ACCESS_RECORD_BYTES_MAX + 1),
+        (2 * ACCESS_RECORD_BYTES_MAX, ACCESS_RECORD_BYTES_MAX + 1),
+    ] {
+        store.put(key, vec![7; size], any.clone()).await.unwrap();
+        let reply = store.get_if_changed(key, None).await.unwrap();
+        let ConditionalObject::Found(found) = reply.object else {
+            panic!("{size}: {:?}", reply.object);
+        };
+        assert_eq!(found.bytes.len(), read, "{size}");
+    }
+
+    let etag = store.put(key, b"new".to_vec(), any).await.unwrap();
+    *srv.state.conditions.write().unwrap() = ReadConditions::Ignored;
+    let reply = store.get_if_changed(key, Some(&etag)).await.unwrap();
+    assert_eq!(reply.object, ConditionalObject::Unchanged);
+    *srv.state.conditions.write().unwrap() = ReadConditions::AlwaysUnmodified;
+    let err = store.get_if_changed(key, None).await.unwrap_err();
+    assert!(matches!(err, SpaceError::Storage { .. }), "{err}");
 }
 
 #[tokio::test]

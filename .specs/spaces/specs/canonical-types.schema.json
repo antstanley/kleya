@@ -133,12 +133,13 @@
     "SealedEnvelope": {
       "type": "object",
       "additionalProperties": false,
-      "required": ["version", "salt_b64", "nonce_b64", "ciphertext_b64"],
+      "required": ["version", "salt_b64", "nonce_b64", "ciphertext_b64", "key_id"],
       "properties": {
         "version": { "const": 1 },
         "salt_b64": { "type": "string", "minLength": 44, "maxLength": 44 },
         "nonce_b64": { "type": "string", "minLength": 16, "maxLength": 16 },
-        "ciphertext_b64": { "type": "string", "minLength": 1 }
+        "ciphertext_b64": { "type": "string", "minLength": 1 },
+        "key_id": { "$ref": "#/$defs/KeyId" }
       }
     },
     "StoreCopyWindow": {
@@ -189,7 +190,7 @@
     "SpaceGrant": {
       "type": "object",
       "additionalProperties": false,
-      "required": ["version", "space_id", "member", "member_public_key", "role", "workspaces", "issued_at", "expires_at", "signature"],
+      "required": ["version", "space_id", "member", "member_public_key", "role", "workspaces", "issued_at", "expires_at", "signature", "key_id", "revocations"],
       "properties": {
         "version": { "const": 1 },
         "space_id": { "$ref": "#/$defs/SpaceId" },
@@ -204,13 +205,169 @@
         },
         "issued_at": { "type": "integer", "minimum": 0 },
         "expires_at": { "type": "integer", "minimum": 0 },
+        "signature": { "$ref": "#/$defs/HybridSignature" },
+        "key_id": { "$ref": "#/$defs/KeyId" },
+        "revocations": {
+          "description": "key_id of each MemberRevocation of member in the access record that key_id names. Every other one ends the grant.",
+          "type": "array",
+          "maxItems": 255,
+          "uniqueItems": true,
+          "items": { "$ref": "#/$defs/KeyId" }
+        }
+      }
+    },
+    "KeyId": {
+      "description": "Names one key generation. 32 zeros for the first, otherwise random. IDs have no order; SpaceAccess.replaces gives it.",
+      "type": "string",
+      "pattern": "^[0-9a-f]{32}$"
+    },
+    "BranchKey": {
+      "type": "object",
+      "description": "k_obj_root of one generation, for a worker request.",
+      "additionalProperties": false,
+      "required": ["key_id", "k_obj_root_b64"],
+      "properties": {
+        "key_id": { "$ref": "#/$defs/KeyId" },
+        "k_obj_root_b64": { "type": "string", "minLength": 44, "maxLength": 44 }
+      }
+    },
+    "EndpointToken": {
+      "type": "string",
+      "description": "<endpoint_mac>: keyed hash of an IrohEndpointId under k_name.",
+      "pattern": "^[0-9a-f]{64}$"
+    },
+    "MemberRevocation": {
+      "type": "object",
+      "description": "Ends every SpaceGrant of member that does not list key_id in revocations. key_id is that of the record that added the entry; no record adds more than one.",
+      "additionalProperties": false,
+      "required": ["member", "key_id", "revoked_at"],
+      "properties": {
+        "member": { "$ref": "#/$defs/EndpointToken" },
+        "key_id": { "$ref": "#/$defs/KeyId" },
+        "revoked_at": { "type": "integer", "minimum": 0 }
+      }
+    },
+    "KeyDelivery": {
+      "type": "object",
+      "description": "k_obj_root || k_wire_psk of SpaceAccess.key_id, encapsulated for one member. 'Access record and key generations' gives the associated data.",
+      "additionalProperties": false,
+      "required": ["member", "member_keys_digest", "mlkem768_ciphertext_b64", "sealed_keys_b64"],
+      "properties": {
+        "member": { "$ref": "#/$defs/EndpointToken" },
+        "member_keys_digest": {
+          "description": "BLAKE3 of the canonical CBOR array of the member's HybridSigningPublicKey and its ML-KEM-768 key.",
+          "$ref": "https://kleya.dev/schemas/canonical-types.schema.json#/$defs/Blake3Digest"
+        },
+        "mlkem768_ciphertext_b64": { "type": "string", "minLength": 1452, "maxLength": 1452 },
+        "sealed_keys_b64": {
+          "description": "12-byte nonce, 64 bytes of ciphertext and 16-byte tag.",
+          "type": "string",
+          "minLength": 124,
+          "maxLength": 124
+        }
+      }
+    },
+    "AccessLease": {
+      "type": "object",
+      "description": "Mark of the last good lease of a workspace that a revoked member held.",
+      "additionalProperties": false,
+      "required": ["workspace", "mark"],
+      "properties": {
+        "workspace": { "$ref": "#/$defs/WorkspaceName" },
+        "mark": { "$ref": "#/$defs/LeaseMark" }
+      }
+    },
+    "AccessDetails": {
+      "type": "object",
+      "description": "Plaintext of SpaceAccess.details.",
+      "additionalProperties": false,
+      "required": ["older_keys_b64", "leases"],
+      "properties": {
+        "older_keys_b64": {
+          "description": "k_obj_root of each generation in SpaceAccess.replaces, 32 bytes each, in the same order and number.",
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 255,
+          "items": { "type": "string", "minLength": 44, "maxLength": 44 }
+        },
+        "leases": {
+          "description": "At most one entry for each workspace.",
+          "type": "array",
+          "maxItems": 256,
+          "items": { "$ref": "#/$defs/AccessLease" }
+        }
+      }
+    },
+    "SpaceAccess": {
+      "type": "object",
+      "description": "Root-signed access.signed, record tag space-access. Generation 1 has no record.",
+      "additionalProperties": false,
+      "required": ["version", "space_id", "key_id", "replaces", "issued_at", "revocations", "deliveries", "details", "signature"],
+      "properties": {
+        "version": { "const": 1 },
+        "space_id": { "$ref": "#/$defs/SpaceId" },
+        "key_id": { "description": "Never the ID of the first generation.", "$ref": "#/$defs/KeyId" },
+        "replaces": {
+          "description": "IDs of all generations before this one, each after those that its own record replaces. The first item is the ID of the first generation.",
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 255,
+          "uniqueItems": true,
+          "items": { "$ref": "#/$defs/KeyId" }
+        },
+        "issued_at": { "type": "integer", "minimum": 0 },
+        "revocations": {
+          "type": "array",
+          "description": "Every entry of every record in replaces, then the new one, if any. Entries are never removed.",
+          "maxItems": 255,
+          "items": { "$ref": "#/$defs/MemberRevocation" }
+        },
+        "deliveries": {
+          "type": "array",
+          "maxItems": 256,
+          "items": { "$ref": "#/$defs/KeyDelivery" }
+        },
+        "details": {
+          "description": "AccessDetails, sealed under key_id of this record.",
+          "$ref": "#/$defs/SealedEnvelope"
+        },
         "signature": { "$ref": "#/$defs/HybridSignature" }
+      }
+    },
+    "UndeliveredMember": {
+      "type": "object",
+      "description": "A live member without a delivery, or a record that may belong to one. key is the object key of the presence or lease. endpoint_id is null when the record could not be read.",
+      "additionalProperties": false,
+      "required": ["key", "endpoint_id", "reason"],
+      "properties": {
+        "key": { "type": "string", "minLength": 1 },
+        "endpoint_id": {
+          "anyOf": [
+            { "type": "null" },
+            { "$ref": "https://kleya.dev/schemas/canonical-types.schema.json#/$defs/IrohEndpointId" }
+          ]
+        },
+        "reason": { "enum": ["unreadable", "unknown-key", "no-presence", "over-limit", "not-in-record"] }
+      }
+    },
+    "SpaceMember": {
+      "type": "object",
+      "description": "One live member, as listed by kleya space members --json. node is the host ID of this host's binding for the endpoint, or null.",
+      "additionalProperties": false,
+      "required": ["endpoint_id", "node", "role", "workspaces", "expires_at", "current_keys"],
+      "properties": {
+        "endpoint_id": { "$ref": "https://kleya.dev/schemas/canonical-types.schema.json#/$defs/IrohEndpointId" },
+        "node": { "type": ["string", "null"], "minLength": 1 },
+        "role": { "enum": ["writer", "reader"] },
+        "workspaces": { "type": "array", "items": { "$ref": "#/$defs/WorkspaceName" } },
+        "expires_at": { "type": "integer", "minimum": 0 },
+        "current_keys": { "type": "boolean" }
       }
     },
     "PeerPresence": {
       "type": "object",
       "additionalProperties": false,
-      "required": ["space_id", "endpoint_id", "member_public_key", "leased_workspaces", "updated_at", "signature"],
+      "required": ["space_id", "endpoint_id", "member_public_key", "leased_workspaces", "updated_at", "signature", "key_id", "mlkem768_encaps_key_b64"],
       "properties": {
         "space_id": { "$ref": "#/$defs/SpaceId" },
         "endpoint_id": {
@@ -230,7 +387,9 @@
           "items": { "$ref": "#/$defs/WorkspaceName" }
         },
         "updated_at": { "type": "integer", "minimum": 0 },
-        "signature": { "$ref": "#/$defs/HybridSignature" }
+        "signature": { "$ref": "#/$defs/HybridSignature" },
+        "key_id": { "$ref": "#/$defs/KeyId" },
+        "mlkem768_encaps_key_b64": { "type": "string", "minLength": 1580, "maxLength": 1580 }
       }
     },
     "WorkspaceLease": {
@@ -480,7 +639,7 @@
         "chunk": {
           "$ref": "https://kleya.dev/schemas/canonical-types.schema.json#/$defs/Blake3Digest"
         },
-        "frame_offset": { "type": "integer", "minimum": 40 },
+        "frame_offset": { "type": "integer", "minimum": 56 },
         "frame_len": { "type": "integer", "minimum": 17 },
         "uncompressed_len": { "type": "integer", "minimum": 1, "maximum": 262144 }
       }
@@ -504,7 +663,7 @@
     "SealedCredentials": {
       "type": "object",
       "additionalProperties": false,
-      "required": ["version", "space_id", "generation", "expires", "salt_b64", "nonce_b64", "ciphertext_b64", "signature"],
+      "required": ["version", "space_id", "generation", "expires", "salt_b64", "nonce_b64", "ciphertext_b64", "signature", "key_id"],
       "properties": {
         "version": { "const": 1 },
         "space_id": { "$ref": "#/$defs/SpaceId" },
@@ -515,7 +674,8 @@
         "salt_b64": { "type": "string", "minLength": 44, "maxLength": 44 },
         "nonce_b64": { "type": "string", "minLength": 16, "maxLength": 16 },
         "ciphertext_b64": { "type": "string", "minLength": 1 },
-        "signature": { "$ref": "#/$defs/HybridSignature" }
+        "signature": { "$ref": "#/$defs/HybridSignature" },
+        "key_id": { "$ref": "#/$defs/KeyId" }
       }
     },
     "CommitSigningCert": {
@@ -755,7 +915,17 @@
         { "type": "object", "additionalProperties": false, "required": ["ipc_version", "kind", "workspace", "vcs", "payload_b64"], "properties": { "ipc_version": { "$ref": "https://kleya.dev/schemas/canonical-types.schema.json#/$defs/IpcVersion" }, "kind": { "const": "sign-commit" }, "workspace": { "$ref": "#/$defs/WorkspaceName" }, "vcs": { "enum": ["jj", "git"] }, "payload_b64": { "type": "string", "minLength": 1 } } },
         { "type": "object", "additionalProperties": false, "required": ["ipc_version", "kind", "rev"], "properties": { "ipc_version": { "$ref": "https://kleya.dev/schemas/canonical-types.schema.json#/$defs/IpcVersion" }, "kind": { "const": "verify-commit" }, "rev": { "type": "string", "minLength": 1 } } },
         { "type": "object", "additionalProperties": false, "required": ["ipc_version", "kind", "sealed", "persist_s3"], "properties": { "ipc_version": { "$ref": "https://kleya.dev/schemas/canonical-types.schema.json#/$defs/IpcVersion" }, "kind": { "const": "install-creds" }, "sealed": { "$ref": "#/$defs/SealedCredentials" }, "persist_s3": { "type": "boolean" } } },
-        { "type": "object", "additionalProperties": false, "required": ["ipc_version", "kind"], "properties": { "ipc_version": { "$ref": "https://kleya.dev/schemas/canonical-types.schema.json#/$defs/IpcVersion" }, "kind": { "const": "revoke-creds" } } }
+        { "type": "object", "additionalProperties": false, "required": ["ipc_version", "kind"], "properties": { "ipc_version": { "$ref": "https://kleya.dev/schemas/canonical-types.schema.json#/$defs/IpcVersion" }, "kind": { "const": "revoke-creds" } } },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["ipc_version", "kind", "key_id"],
+          "properties": {
+            "ipc_version": { "$ref": "https://kleya.dev/schemas/canonical-types.schema.json#/$defs/IpcVersion" },
+            "kind": { "const": "refresh-access" },
+            "key_id": { "$ref": "#/$defs/KeyId" }
+          }
+        }
       ]
     },
     "SpaceIpcResponse": {
@@ -807,12 +977,13 @@
       "type": "object",
       "description": "Disjoint 256-bit domain subkeys derived from the Space Master Key via blake3::derive_key.",
       "additionalProperties": false,
-      "required": ["k_obj_root", "k_name", "k_local_root", "k_wire_psk"],
+      "required": ["k_obj_root", "k_name", "k_local_root", "k_wire_psk", "key_id"],
       "properties": {
         "k_obj_root": { "type": "array", "minItems": 32, "maxItems": 32, "items": { "type": "integer", "minimum": 0, "maximum": 255 } },
         "k_name": { "type": "array", "minItems": 32, "maxItems": 32, "items": { "type": "integer", "minimum": 0, "maximum": 255 } },
         "k_local_root": { "type": "array", "minItems": 32, "maxItems": 32, "items": { "type": "integer", "minimum": 0, "maximum": 255 } },
-        "k_wire_psk": { "type": "array", "minItems": 32, "maxItems": 32, "items": { "type": "integer", "minimum": 0, "maximum": 255 } }
+        "k_wire_psk": { "type": "array", "minItems": 32, "maxItems": 32, "items": { "type": "integer", "minimum": 0, "maximum": 255 } },
+        "key_id": { "$ref": "#/$defs/KeyId" }
       }
     },
     "ScopedS3Credentials": {
@@ -842,7 +1013,7 @@
     },
     "WorkerLockAuthority": {
       "type": "object",
-      "description": "Short-lived writer authority with which kleya-spaced worker gc and recover hold refs/git_lock.sealed, and with which recover signs a lease.",
+      "description": "Short-lived writer authority with which kleya-spaced worker gc and recover hold refs/git_lock.sealed, and with which recover and access-replace sign leases.",
       "additionalProperties": false,
       "required": ["member", "workspace", "mldsa65_seed_b64", "ed25519_seed_b64", "grant"],
       "properties": {
@@ -860,7 +1031,7 @@
       "properties": {
         "key": { "type": "string", "minLength": 1 },
         "reason": {
-          "enum": ["time", "multipart", "grant", "invalid", "rolled-back", "incomplete"]
+          "enum": ["time", "multipart", "grant", "invalid", "rolled-back", "incomplete", "revoked"]
         }
       }
     },
@@ -985,6 +1156,70 @@
               ]
             }
           }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["kind", "config", "subkeys", "branches", "copy", "with_members", "revoked"],
+          "properties": {
+            "kind": { "const": "access-read" },
+            "config": { "$ref": "#/$defs/SpaceConfig" },
+            "subkeys": {
+              "description": "Keys of the generation in copy, or of the first one.",
+              "$ref": "#/$defs/AttachSubkeys"
+            },
+            "branches": {
+              "description": "Keys of every record that is current or in conflict, at most ACCESS_BRANCHES_MAX. Empty for the first generation. Held in zeroizing memory and never given to a daemon.",
+              "type": "array",
+              "maxItems": 8,
+              "items": { "$ref": "#/$defs/BranchKey" }
+            },
+            "copy": {
+              "description": "The copy saved by this machine, never a record whose write is not confirmed. The worker stores it again if the store has an older record or none, and under access-held/ if the store has one in conflict with it.",
+              "anyOf": [{ "type": "null" }, { "$ref": "#/$defs/SpaceAccess" }]
+            },
+            "with_members": { "type": "boolean" },
+            "revoked": {
+              "description": "The member about to be revoked, or null. It is left out of members and undelivered, and the leases it holds are reported.",
+              "anyOf": [
+                { "type": "null" },
+                { "$ref": "https://kleya.dev/schemas/canonical-types.schema.json#/$defs/IrohEndpointId" }
+              ]
+            }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["kind", "config", "subkeys", "branches", "record", "if_match", "authority", "allow_undelivered"],
+          "properties": {
+            "kind": { "const": "access-replace" },
+            "config": { "$ref": "#/$defs/SpaceConfig" },
+            "subkeys": {
+              "description": "Keys of the generation in record. branches has those of the records that it ends in replaces with.",
+              "$ref": "#/$defs/AttachSubkeys"
+            },
+            "branches": {
+              "description": "Keys of every record that is current or in conflict, at most ACCESS_BRANCHES_MAX. Empty for the first generation. Held in zeroizing memory and never given to a daemon.",
+              "type": "array",
+              "maxItems": 8,
+              "items": { "$ref": "#/$defs/BranchKey" }
+            },
+            "record": { "$ref": "#/$defs/SpaceAccess" },
+            "if_match": {
+              "description": "ETag from access-state, or null to create the first record.",
+              "type": ["string", "null"],
+              "minLength": 1
+            },
+            "authority": {
+              "description": "Writer authority of the new generation for all workspaces, valid for GC_GRANT_TTL_SECONDS, with which the worker releases leases. Its workspace is the label access.",
+              "$ref": "#/$defs/WorkerLockAuthority"
+            },
+            "allow_undelivered": {
+              "description": "False: write nothing if any live member has no delivery. True: accept members that cannot get keys, but write nothing if one that can has no delivery and the record has room for it.",
+              "type": "boolean"
+            }
+          }
         }
       ]
     },
@@ -1078,7 +1313,7 @@
           "properties": {
             "kind": { "const": "recover-plan" },
             "workspace": { "$ref": "#/$defs/WorkspaceName" },
-            "reason": { "enum": ["missing", "time", "multipart", "grant", "invalid", "rolled-back", "incomplete"] },
+            "reason": { "enum": ["missing", "time", "multipart", "grant", "invalid", "rolled-back", "incomplete", "revoked"] },
             "source": { "enum": ["mark", "store", "other", "empty", "none"] },
             "base_snapshot": {
               "anyOf": [
@@ -1149,6 +1384,114 @@
             },
             "source": { "enum": ["mark", "store", "other", "empty"] },
             "files_left_out": { "type": "integer", "minimum": 0 }
+          }
+        },
+        {
+          "type": "object",
+          "description": "Reply to access-read when branches covers exactly the records that are left. records has one item, or several in conflict, or none in the first generation. etag is that of access.signed. members, undelivered and leases are empty unless with_members is true; the most recently updated members come first.",
+          "additionalProperties": false,
+          "required": ["kind", "records", "etag", "store_time", "members", "members_total", "undelivered", "undelivered_total", "leases"],
+          "properties": {
+            "kind": { "const": "access-state" },
+            "records": {
+              "type": "array",
+              "maxItems": 8,
+              "items": { "$ref": "#/$defs/SpaceAccess" }
+            },
+            "etag": { "type": ["string", "null"], "minLength": 1 },
+            "store_time": { "type": "integer", "minimum": 0 },
+            "members": {
+              "type": "array",
+              "maxItems": 256,
+              "items": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["endpoint_id", "member_keys_digest", "mlkem768_encaps_key_b64", "role", "workspaces", "expires_at", "key_id"],
+                "properties": {
+                  "endpoint_id": { "$ref": "https://kleya.dev/schemas/canonical-types.schema.json#/$defs/IrohEndpointId" },
+                  "member_keys_digest": {
+                    "description": "Null for a member that is known only from a lease.",
+                    "anyOf": [
+                      { "type": "null" },
+                      { "$ref": "https://kleya.dev/schemas/canonical-types.schema.json#/$defs/Blake3Digest" }
+                    ]
+                  },
+                  "mlkem768_encaps_key_b64": {
+                    "description": "Null for a member that is known only from a lease.",
+                    "type": ["string", "null"],
+                    "minLength": 1580,
+                    "maxLength": 1580
+                  },
+                  "role": { "enum": ["writer", "reader"] },
+                  "workspaces": { "type": "array", "items": { "$ref": "#/$defs/WorkspaceName" } },
+                  "expires_at": { "type": "integer", "minimum": 0 },
+                  "key_id": { "$ref": "#/$defs/KeyId" }
+                }
+              }
+            },
+            "members_total": { "type": "integer", "minimum": 0 },
+            "undelivered": {
+              "type": "array",
+              "maxItems": 256,
+              "items": { "$ref": "#/$defs/UndeliveredMember" }
+            },
+            "undelivered_total": { "type": "integer", "minimum": 0 },
+            "leases": {
+              "type": "array",
+              "description": "Entries for details of the next record: first those of the current record whose workspace still has no lease that passes the rules and the marks, then the mark of each lease that passes and names the member in revoked or a holder whose grant the record ends.",
+              "items": { "$ref": "#/$defs/AccessLease" }
+            }
+          }
+        },
+        {
+          "type": "object",
+          "description": "The record is in force. unreleased lists the workspaces whose lease names a holder that the record ends and could not be released, and those in details whose lease does not pass; reason is null when the store failed, or when the lease or the access record changed meanwhile. key is the object key of the lease. marked says whether details has a last good lease for the workspace. undelivered lists the live members without a delivery that the check before the write or the look after it found, or is null if that look failed.",
+          "additionalProperties": false,
+          "required": ["kind", "released", "unreleased", "undelivered", "undelivered_total"],
+          "properties": {
+            "kind": { "const": "access-replaced" },
+            "released": { "type": "array", "items": { "$ref": "#/$defs/WorkspaceName" } },
+            "unreleased": {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["workspace", "key", "marked", "reason"],
+                "properties": {
+                  "key": { "type": "string", "minLength": 1 },
+                  "marked": { "type": "boolean" },
+                  "workspace": { "$ref": "#/$defs/WorkspaceName" },
+                  "reason": {
+                    "enum": [null, "missing", "time", "multipart", "grant", "invalid", "rolled-back", "revoked"]
+                  }
+                }
+              }
+            },
+            "undelivered": {
+              "anyOf": [
+                { "type": "null" },
+                {
+                  "type": "array",
+                  "maxItems": 256,
+                  "items": { "$ref": "#/$defs/UndeliveredMember" }
+                }
+              ]
+            },
+            "undelivered_total": { "type": ["integer", "null"], "minimum": 0 }
+          }
+        },
+        {
+          "type": "object",
+          "description": "Reply to any request except init. Nothing was stored or deleted, except that a known access record may have been put back. records has the records that are left, and none in the first generation. Either they are not those whose keys the request has, or, for access-replace, the stored record is not the one named by if_match, or a live member has no delivery that allow_undelivered does not accept.",
+          "additionalProperties": false,
+          "required": ["kind", "records"],
+          "properties": {
+            "kind": { "const": "access-changed" },
+            "records": {
+              "type": "array",
+              "maxItems": 8,
+              "items": { "$ref": "#/$defs/SpaceAccess" }
+            }
           }
         }
       ]

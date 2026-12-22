@@ -1,29 +1,26 @@
-//! One-shot, unmounted `kleya-spaced worker` operations (`init`, `gc`, `recover`,
-//! `verify-commit`).
+//! One-shot, unmounted `kleya-spaced worker` operations (`init`, `gc`, `recover`, `members`,
+//! `revoke`, `rotate-keys`, `verify-commit`).
 //!
 //! Reads one [`WorkerRequest`] JSON document from stdin and writes one [`WorkerResponse`]
 //! JSON document to stdout so the `kleya` CLI never links `aws-sdk-s3` or `redb`.
 
 use crate::{
     gc::run_gc,
-    lease_marks::LeaseMarksFile,
     records::{
-        put_sealed, read_commit_object, read_manifest, verify_commit_object, S3CommitRecords,
-        MANIFEST_AAD,
+        put_sealed, read_commit_object, verify_commit_object, S3CommitRecords, MANIFEST_AAD,
     },
-    recover::{recover_check, recover_copied, RecoverContext},
+    recover::{recover_check, recover_copied},
     repair::{plan_lease_repair, repair_lease, RepairRequest},
     run::default_state_dir,
     service::{build_object_store, error_code},
 };
 use base64::{engine::general_purpose::STANDARD as B64, Engine as _};
 use space_core::{
-    authority::RecordAuthority,
     crypto::{s3_keys, verify_space_manifest, AttachSubkeys, HybridSigningKeyPair},
     limits::{ED25519_SEED_BYTES, ML_DSA_65_SEED_BYTES},
     model::{
         worker::{WorkerLockAuthority, WorkerRequest, WorkerResponse, WORKER_REQUEST_BYTES_MAX},
-        SpaceConfig, SpaceManifest, StoreCopyWindow,
+        SpaceConfig, SpaceManifest,
     },
     ports::{ObjectStore, PutCondition},
     Result, SpaceError,
@@ -31,6 +28,13 @@ use space_core::{
 use std::{path::Path, sync::Arc};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use zeroize::Zeroizing;
+
+mod access;
+mod open;
+mod survey;
+
+use access::{access_read, access_replace, AccessContext, Replacement};
+use open::{check_root_key, OpenedSpace};
 
 /// Execute one [`WorkerRequest`] from stdin, writing a single [`WorkerResponse`] JSON line
 /// to stdout and returning an error if execution failed.
@@ -107,129 +111,97 @@ pub async fn execute_worker(
             manifest,
             subkeys,
         } => run_init(&config, &manifest, &subkeys, store).await,
-        WorkerRequest::Gc {
+        WorkerRequest::AccessRead {
             config,
             subkeys,
-            dry_run,
-            lock,
+            branches,
+            copy,
+            with_members,
+            revoked,
         } => {
-            let opened = OpenedSpace::open(&config, &subkeys, store).await?;
-            let marks = opened.marks(state_dir)?;
-            let (store, authority) = (opened.store.as_ref(), opened.authority());
-            run_gc(store, authority, &marks, dry_run, lock.as_deref()).await
+            let context = AccessContext::open(&config, &subkeys, &branches, store, state_dir);
+            let copy = copy.map(|copy| *copy);
+            access_read(&context.await?, copy, with_members, revoked).await
         }
-        WorkerRequest::VerifyCommit {
+        WorkerRequest::AccessReplace {
             config,
             subkeys,
-            repo_path,
-            rev,
-        } => {
-            let opened = OpenedSpace::open(&config, &subkeys, store).await?;
-            run_verify_commit(&opened, Path::new(&repo_path), &rev).await
-        }
-        WorkerRequest::RecoverCheck { config, subkeys } => {
-            let opened = OpenedSpace::open(&config, &subkeys, store).await?;
-            recover_check(&opened.recover_context(state_dir)?).await
-        }
-        WorkerRequest::RecoverCopied {
-            config,
-            subkeys,
-            manifest,
+            branches,
+            record,
             if_match,
-        } => {
-            let opened = OpenedSpace::open(&config, &subkeys, store).await?;
-            let context = opened.recover_context(state_dir)?;
-            recover_copied(&context, &manifest, &if_match).await
-        }
-        WorkerRequest::RecoverLease {
-            config,
-            subkeys,
             authority,
-            mark,
-            accept_loss,
-            apply,
+            allow_undelivered,
         } => {
-            let opened = OpenedSpace::open(&config, &subkeys, store).await?;
-            let context = opened.recover_context(state_dir)?;
-            let request = RepairRequest {
-                workspace: &authority.workspace,
-                given: mark,
-                accept_loss,
+            let context = AccessContext::open(&config, &subkeys, &branches, store, state_dir);
+            let replacement = Replacement {
+                record: *record,
+                if_match,
+                authority: *authority,
+                allow_undelivered,
             };
-            match apply {
-                None => plan_lease_repair(&context, &request).await,
-                Some(plan) => repair_lease(&context, &request, &authority, &plan).await,
+            access_replace(&context.await?, replacement).await
+        }
+        other => {
+            let (config, subkeys) = other.space();
+            match OpenedSpace::open(config, subkeys, store).await? {
+                Err(access_changed) => Ok(access_changed),
+                Ok(opened) => {
+                    let outcome = run_opened(&opened, &other, state_dir).await;
+                    opened.explain(outcome).await
+                }
             }
         }
     }
 }
 
-/// Object store of one Space and its verified manifest, which is read before anything else.
-struct OpenedSpace<'a> {
-    config: &'a SpaceConfig,
-    subkeys: &'a AttachSubkeys,
-    store: Arc<dyn ObjectStore>,
-    manifest: Option<crate::records::StoredManifest>,
-}
-
-impl<'a> OpenedSpace<'a> {
-    async fn open(
-        config: &'a SpaceConfig,
-        subkeys: &'a AttachSubkeys,
-        store_override: Option<&Arc<dyn ObjectStore>>,
-    ) -> Result<Self> {
-        check_root_key(config, subkeys)?;
-        let store = build_object_store(config, subkeys, store_override).await?;
-        let keys = &subkeys.domain_keys;
-        let manifest = read_manifest(store.as_ref(), keys, &config.space_id).await?;
-        Ok(Self {
-            config,
-            subkeys,
-            store,
-            manifest,
-        })
-    }
-
-    fn authority(&self) -> RecordAuthority<'_> {
-        let store_copies: &[StoreCopyWindow] = self
-            .manifest
-            .as_ref()
-            .map_or(&[], |stored| &stored.manifest.store_copies);
-        RecordAuthority {
-            space_id: self.config.space_id,
-            space_name: &self.config.space_name,
-            root_public_key: &self.subkeys.root_public_key,
-            keys: &self.subkeys.domain_keys,
-            store_copies,
+/// Execute a request that works with the records of an opened Space.
+async fn run_opened(
+    opened: &OpenedSpace<'_>,
+    req: &WorkerRequest,
+    state_dir: &Path,
+) -> Result<WorkerResponse> {
+    match req {
+        WorkerRequest::Gc { dry_run, lock, .. } => {
+            let marks = opened.marks(state_dir)?;
+            let (store, authority) = (&opened.store, opened.authority());
+            run_gc(store, authority, &marks, *dry_run, lock.as_deref()).await
         }
+        WorkerRequest::VerifyCommit { repo_path, rev, .. } => {
+            run_verify_commit(opened, Path::new(repo_path), rev).await
+        }
+        WorkerRequest::RecoverCheck { .. } => {
+            recover_check(&opened.recover_context(state_dir)?).await
+        }
+        WorkerRequest::RecoverCopied {
+            manifest, if_match, ..
+        } => {
+            let context = opened.recover_context(state_dir)?;
+            recover_copied(&context, manifest, if_match).await
+        }
+        WorkerRequest::RecoverLease {
+            authority,
+            mark,
+            accept_loss,
+            apply,
+            ..
+        } => {
+            let context = opened.recover_context(state_dir)?;
+            let request = RepairRequest {
+                workspace: &authority.workspace,
+                given: *mark,
+                accept_loss: *accept_loss,
+            };
+            match apply {
+                None => plan_lease_repair(&context, &request).await,
+                Some(plan) => repair_lease(&context, &request, authority, plan).await,
+            }
+        }
+        WorkerRequest::Init { .. }
+        | WorkerRequest::AccessRead { .. }
+        | WorkerRequest::AccessReplace { .. } => Err(SpaceError::Validation {
+            reason: "this request does not start from the current access record".into(),
+        }),
     }
-
-    fn marks(&self, state_dir: &Path) -> Result<LeaseMarksFile> {
-        LeaseMarksFile::open_read_only(
-            state_dir,
-            &self.config.space_name,
-            self.config.space_id,
-            &self.subkeys.domain_keys,
-        )
-    }
-
-    fn recover_context(&self, state_dir: &Path) -> Result<RecoverContext<'_>> {
-        Ok(RecoverContext {
-            store: self.store.as_ref(),
-            authority: self.authority(),
-            marks: self.marks(state_dir)?,
-            manifest: self.manifest.as_ref(),
-        })
-    }
-}
-
-fn check_root_key(config: &SpaceConfig, subkeys: &AttachSubkeys) -> Result<()> {
-    if subkeys.root_public_key.space_id()? != config.space_id {
-        return Err(SpaceError::Unauthorized {
-            reason: "AttachSubkeys.root_public_key does not match config.space_id".into(),
-        });
-    }
-    Ok(())
 }
 
 async fn run_init(
@@ -267,13 +239,14 @@ async fn run_verify_commit(
     let raw = read_commit_object(repo_path, rev).await?;
     let authority = opened.authority();
     let records = S3CommitRecords {
-        store: opened.store.as_ref(),
+        store: &opened.store,
         authority,
     };
     let (cert_id, author) = verify_commit_object(
         &raw,
         &authority.space_id,
         authority.root_public_key,
+        authority.revocations(),
         &records,
     )
     .await?;

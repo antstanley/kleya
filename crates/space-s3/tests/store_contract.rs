@@ -23,7 +23,7 @@ use aws_sdk_s3::{
 };
 use space_core::{
     limits::RECORD_TIME_SKEW_SECONDS,
-    ports::{ObjectStore, PutCondition},
+    ports::{ConditionalObject, ObjectStore, PutCondition},
     RecordTimeReason, SpaceError,
 };
 use space_s3::S3ObjectStore;
@@ -101,6 +101,12 @@ impl Contract {
             .unwrap();
     }
 
+    /// The store's time, as every write asks for it.
+    async fn now(&self) -> u64 {
+        let reply = self.store.get_if_changed("access.signed", None).await;
+        reply.unwrap().store_time_unix
+    }
+
     async fn clean_up(&self) {
         for meta in self.store.list("").await.unwrap() {
             self.store.delete(&meta.key).await.unwrap();
@@ -112,9 +118,9 @@ impl Contract {
 #[ignore = "needs an S3-compatible store; set KLEYA_S3_CONTRACT_BUCKET"]
 async fn a_single_put_is_timed_by_the_store_in_every_response() {
     let t = Contract::connect("times").await;
-    let before = t.store.server_time_unix().await.unwrap();
+    let before = t.now().await;
     let etag = t.put("a.sealed", b"one").await;
-    let after = t.store.server_time_unix().await.unwrap();
+    let after = t.now().await;
     let record = t.store.get_record("a.sealed").await.unwrap().unwrap();
     assert_eq!(
         (record.bytes.as_slice(), &record.etag),
@@ -132,9 +138,15 @@ async fn a_single_put_is_timed_by_the_store_in_every_response() {
     let listed = t.store.list("").await.unwrap();
     assert_eq!(listed[0].stored_at_unix, record.stored_at_unix);
 
-    // A manifest answers `HEAD` with `200` instead of `404`.
-    t.put("manifest.sealed", b"m").await;
-    assert!(t.store.server_time_unix().await.unwrap() >= after);
+    // A stored access record is answered with `200` or `304` instead of `404`.
+    let access = t.put("access.signed", b"m").await;
+    assert!(t.now().await >= after);
+    for (known, unchanged) in [(access.as_str(), true), (etag.as_str(), false)] {
+        let reply = t.store.get_if_changed("access.signed", Some(known)).await;
+        let reply = reply.unwrap();
+        assert!(reply.store_time_unix >= after);
+        assert_eq!(reply.object == ConditionalObject::Unchanged, unchanged);
+    }
 
     // Replacing the object renews its time, and conditions are enforced.
     tokio::time::sleep(TICK).await;
@@ -187,7 +199,7 @@ async fn multipart_objects_are_recognised() {
 #[ignore = "needs an S3-compatible store; set KLEYA_S3_CONTRACT_BUCKET"]
 async fn a_client_cannot_choose_the_modification_time() {
     let t = Contract::connect("mtime").await;
-    let now = t.store.server_time_unix().await.unwrap();
+    let now = t.now().await;
     let request = t.client.put_object().bucket(&t.bucket);
     let request = request.key(t.path("a.sealed"));
     let request = request.body(ByteStream::from_static(b"old"));

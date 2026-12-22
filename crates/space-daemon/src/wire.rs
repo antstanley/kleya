@@ -4,10 +4,12 @@
 //! module writes is opaque ciphertext to `kleyad`.
 //!
 //! Handshake (on the first bidirectional stream, `stream_id = 0`):
-//! 1. Dialer → listener: [`WireHello`] `(revision, nonce_a, mlkem768_encaps_key_a, SpaceGrant_a)`.
-//! 2. Listener verifies `SpaceGrant_a` against the root key, `SpaceId`, expiry, and the
-//!    `kleyad`-reported peer `EndpointId`, encapsulates `(ct_b, ss_pq)`, and replies with
-//!    [`WireHelloReply`] `(revision, nonce_b, ct_b, SpaceGrant_b)`.
+//! 1. Dialer → listener: [`WireHello`]
+//!    `(revision, nonce_a, mlkem768_encaps_key_a, SpaceGrant_a, key_id_a)`.
+//! 2. Listener verifies `SpaceGrant_a` against the root key, `SpaceId`, revocations, expiry, and
+//!    the `kleyad`-reported peer `EndpointId`, encapsulates `(ct_b, ss_pq)`, and replies with
+//!    [`WireHelloReply`] `(revision, nonce_b, ct_b, SpaceGrant_b, key_id_b)`. Both sides stop here
+//!    and read the access record if they hold different key generations.
 //! 3. Both sides hash a length-prefixed transcript that includes the 32-byte TLS exporter
 //!    `channel_binding` and expand 128 bytes of `BLAKE3-XOF` keyed by `k_wire_psk`
 //!    over `(ss_pq, transcript)` into `(k_a2b, k_b2a, k_confirm_a, k_confirm_b)`.
@@ -18,9 +20,12 @@
 //! `blake3::keyed_hash(k_dir, stream_id_le)` with 12-byte big-endian counter nonces and a
 //! trailing authenticated empty frame, so truncated streams fail closed.
 
-use crate::limits::{
-    HANDSHAKE_FRAME_BYTES_MAX, SNAPSHOT_STREAM_FRAME_BYTES, STREAM_REPLAY_WINDOW_MAX,
-    WIRE_FRAME_BYTES_MAX, WIRE_REVISION,
+use crate::{
+    access::CurrentAccess,
+    limits::{
+        HANDSHAKE_FRAME_BYTES_MAX, SNAPSHOT_STREAM_FRAME_BYTES, STREAM_REPLAY_WINDOW_MAX,
+        WIRE_FRAME_BYTES_MAX, WIRE_REVISION,
+    },
 };
 use base64::{engine::general_purpose::STANDARD as B64, Engine as _};
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
@@ -35,7 +40,7 @@ use space_core::{
         CONTROL_FRAME_BYTES_MAX, FETCH_CHUNKS_MAX_BATCH, SNAPSHOT_DECOMPRESSED_BYTES_MAX,
     },
     model::{
-        Blake3Digest, ControlFrame, HybridSignature, HybridSigningPublicKey, IrohEndpointId,
+        Blake3Digest, ControlFrame, HybridSignature, HybridSigningPublicKey, IrohEndpointId, KeyId,
         SpaceGrant, SpaceId,
     },
     Result, SpaceError,
@@ -76,6 +81,8 @@ pub struct WireHello {
     pub encaps_key_b64: String,
     /// Root-signed grant naming the dialer's endpoint and member key.
     pub grant: SpaceGrant,
+    /// Key generation that the dialer holds.
+    pub key_id: KeyId,
 }
 
 /// Listener reply carried in plaintext CBOR on the first bridged stream.
@@ -90,6 +97,8 @@ pub struct WireHelloReply {
     pub ciphertext_b64: String,
     /// Root-signed grant naming the listener's endpoint and member key.
     pub grant: SpaceGrant,
+    /// Key generation that the listener holds.
+    pub key_id: KeyId,
 }
 
 /// Key-confirmation message proving possession of the derived keys and the member key.
@@ -114,6 +123,8 @@ pub struct PeerAuth {
     pub signer: Arc<HybridSigningKeyPair>,
     /// Derived domain subkeys (supplies `k_wire_psk`).
     pub keys: Arc<SpaceDomainKeys>,
+    /// Revocations and generation as they are now, also after this authority was made.
+    pub access: Arc<CurrentAccess>,
 }
 
 /// Directional session keys and the authenticated peer grant after a successful handshake.
@@ -122,6 +133,9 @@ pub struct SessionCrypto {
     recv_root: Zeroizing<[u8; AEAD_KEY_BYTES]>,
     /// Verified peer grant.
     pub peer_grant: SpaceGrant,
+    /// Key generation that both sides held when the session was opened.
+    key_id: KeyId,
+    access: Arc<CurrentAccess>,
 }
 
 impl SessionCrypto {
@@ -155,10 +169,24 @@ impl SessionCrypto {
         )
     }
 
-    /// Check whether both the local and peer `SpaceGrant`s remain unexpired at `now_unix`.
+    /// Fail unless both grants are unexpired at `now_unix`, no revocation ends the peer's, and
+    /// this host still holds the generation with which the session was opened.
+    pub fn check_valid_at(&self, local_grant_expires_at: u64, now_unix: u64) -> Result<()> {
+        let expires_at = local_grant_expires_at.min(self.peer_grant.expires_at);
+        if now_unix >= expires_at {
+            return Err(SpaceError::GrantExpired {
+                expires_at,
+                now: now_unix,
+            });
+        }
+        self.access.check_peer(&self.peer_grant, &self.key_id)
+    }
+
+    /// Whether [`SessionCrypto::check_valid_at`] passes.
     #[must_use]
-    pub const fn is_valid_at(&self, local_grant_expires_at: u64, now_unix: u64) -> bool {
-        now_unix < local_grant_expires_at && now_unix < self.peer_grant.expires_at
+    pub fn is_valid_at(&self, local_grant_expires_at: u64, now_unix: u64) -> bool {
+        self.check_valid_at(local_grant_expires_at, now_unix)
+            .is_ok()
     }
 
     /// Authenticated peer endpoint (`peer_grant.member`).
@@ -376,6 +404,8 @@ fn transcript(
         &grant_a,
         &grant_b,
         channel_binding,
+        hello.key_id.as_bytes(),
+        reply.key_id.as_bytes(),
     ] {
         push_field(&mut bytes, field)?;
     }
@@ -401,14 +431,16 @@ fn check_revision(revision: &str) -> Result<()> {
     Ok(())
 }
 
-/// Verify a peer grant: root signature, `SpaceId`, expiry, and the `kleyad`-reported endpoint.
+/// Verify a peer grant: root signature, `SpaceId`, revocations, expiry, and the
+/// `kleyad`-reported endpoint.
 pub fn check_peer_grant(
     auth: &PeerAuth,
     grant: &SpaceGrant,
     expected_peer: &IrohEndpointId,
     now_unix: u64,
 ) -> Result<()> {
-    verify_space_grant(grant, &auth.space_id, &auth.root_public_key, now_unix)?;
+    let (id, root) = (&auth.space_id, &auth.root_public_key);
+    verify_space_grant(grant, id, root, &auth.access.revocations()?, now_unix)?;
     if grant.member != *expected_peer {
         return Err(SpaceError::Unauthorized {
             reason: "peer SpaceGrant.member does not match the authenticated transport endpoint"
@@ -416,6 +448,15 @@ pub fn check_peer_grant(
         });
     }
     Ok(())
+}
+
+/// Fail unless the peer holds the same key generation. If it does not, either side may have
+/// missed an access record, so this one reads it at once.
+fn check_generation(auth: &PeerAuth, theirs: &KeyId) -> Result<()> {
+    if auth.keys.key_id != *theirs {
+        auth.access.suggest_read();
+    }
+    auth.access.check_peer(&auth.grant, theirs)
 }
 
 fn confirm(
@@ -462,11 +503,13 @@ pub async fn dialer_handshake<S: AsyncRead + AsyncWrite + Unpin>(
         nonce: Blake3Digest::from_bytes(random_bytes()?),
         encaps_key_b64: kem.encapsulation_key_b64(),
         grant: auth.grant.clone(),
+        key_id: auth.keys.key_id,
     };
     write_cbor(stream, &hello).await?;
     let reply: WireHelloReply = read_cbor(stream).await?;
     check_revision(&reply.revision)?;
     check_peer_grant(auth, &reply.grant, expected_peer, now_unix)?;
+    check_generation(auth, &reply.key_id)?;
     let ct = B64
         .decode(&reply.ciphertext_b64)
         .map_err(|_| wire_err("invalid ML-KEM-768 ciphertext encoding"))?;
@@ -498,6 +541,8 @@ pub async fn dialer_handshake<S: AsyncRead + AsyncWrite + Unpin>(
         send_root: Zeroizing::new(*keys.k_a2b_aead),
         recv_root: Zeroizing::new(*keys.k_b2a_aead),
         peer_grant: reply.grant,
+        key_id: auth.keys.key_id,
+        access: Arc::clone(&auth.access),
     })
 }
 
@@ -523,8 +568,11 @@ pub async fn listener_handshake<S: AsyncRead + AsyncWrite + Unpin>(
         nonce: Blake3Digest::from_bytes(random_bytes()?),
         ciphertext_b64: B64.encode(&ct),
         grant: auth.grant.clone(),
+        key_id: auth.keys.key_id,
     };
+    // Sent before the generations are compared, so that the dialer learns of a difference too.
     write_cbor(stream, &reply).await?;
+    check_generation(auth, &hello.key_id)?;
     let th = transcript(&auth.space_id, &hello, &reply, &ek, &ct, channel_binding)?;
     let keys = auth.keys.derive_wire_session_keys(&ss, &th);
 
@@ -545,6 +593,8 @@ pub async fn listener_handshake<S: AsyncRead + AsyncWrite + Unpin>(
         send_root: Zeroizing::new(*keys.k_b2a_aead),
         recv_root: Zeroizing::new(*keys.k_a2b_aead),
         peer_grant: hello.grant,
+        key_id: auth.keys.key_id,
+        access: Arc::clone(&auth.access),
     })
 }
 
@@ -858,7 +908,10 @@ async fn serve_snapshot<W: AsyncWrite + Unpin>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use space_core::{crypto::sign_space_grant, model::GrantRole};
+    use space_core::{
+        crypto::sign_space_grant, fakes::first_access, limits::KEY_GENERATIONS_MAX,
+        model::GrantRole,
+    };
     use std::collections::BTreeMap;
 
     struct Peer {
@@ -876,6 +929,7 @@ mod tests {
         let endpoint = IrohEndpointId::from_bytes([ep; 32]);
         let grant = sign_space_grant(
             root,
+            &first_access(keys),
             endpoint,
             signer.public_key().clone(),
             GrantRole::Writer,
@@ -892,8 +946,16 @@ mod tests {
                 grant,
                 signer,
                 keys: Arc::clone(keys),
+                access: current_access(keys),
             },
         }
+    }
+
+    /// What a host judges peers by that has seen no access record.
+    fn current_access(keys: &SpaceDomainKeys) -> Arc<CurrentAccess> {
+        let access = Arc::new(CurrentAccess::default());
+        access.set(keys.key_id, || first_access(keys).revocations().clone());
+        access
     }
 
     struct MapContent(BTreeMap<Blake3Digest, Vec<u8>>);
@@ -923,9 +985,35 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_greeting_has_room_for_a_grant_that_lists_every_revocation() {
+        let root = HybridSigningKeyPair::generate().unwrap();
+        let keys = Arc::new(SpaceDomainKeys::derive_from_master(&[3; 32], KeyId::FIRST));
+        let mut grant = peer(&root, &keys, 0xA1, u64::MAX).auth.grant;
+        grant.revocations = vec![KeyId::from_bytes([0xEE; 16]); KEY_GENERATIONS_MAX - 1];
+        let hello = WireHello {
+            revision: WIRE_REVISION.to_owned(),
+            nonce: Blake3Digest::hash(b"nonce"),
+            encaps_key_b64: "k".repeat(1_580),
+            grant: grant.clone(),
+            key_id: keys.key_id,
+        };
+        let reply = WireHelloReply {
+            revision: WIRE_REVISION.to_owned(),
+            nonce: Blake3Digest::hash(b"nonce"),
+            ciphertext_b64: "c".repeat(1_452),
+            grant,
+            key_id: keys.key_id,
+        };
+        let (mut sent, mut answered) = (Vec::new(), Vec::new());
+        write_cbor(&mut sent, &hello).await.unwrap();
+        write_cbor(&mut answered, &reply).await.unwrap();
+        assert!(sent.len() > 9_000 && answered.len() > 9_000);
+    }
+
+    #[tokio::test]
     async fn handshake_derives_matching_keys_and_transfers_chunks_and_snapshots() {
         let root = HybridSigningKeyPair::generate().unwrap();
-        let keys = Arc::new(SpaceDomainKeys::derive_from_master(&[3; 32]));
+        let keys = Arc::new(SpaceDomainKeys::derive_from_master(&[3; 32], KeyId::FIRST));
         let a = peer(&root, &keys, 0xA1, 9_999);
         let b = peer(&root, &keys, 0xB2, 9_999);
         let (ra, rb) = handshake_pair(&a, &b, [5; 32], [5; 32], 2_000).await;
@@ -973,7 +1061,7 @@ mod tests {
     #[tokio::test]
     async fn handshake_rejects_wrong_endpoint_expired_grant_psk_and_channel_binding() {
         let root = HybridSigningKeyPair::generate().unwrap();
-        let keys = Arc::new(SpaceDomainKeys::derive_from_master(&[3; 32]));
+        let keys = Arc::new(SpaceDomainKeys::derive_from_master(&[3; 32], KeyId::FIRST));
         let a = peer(&root, &keys, 0xA1, 9_999);
         let b = peer(&root, &keys, 0xB2, 9_999);
 
@@ -998,7 +1086,7 @@ mod tests {
         assert!(rb.is_err());
 
         // Mismatched k_wire_psk (different master key) fails key confirmation.
-        let other_keys = Arc::new(SpaceDomainKeys::derive_from_master(&[4; 32]));
+        let other_keys = Arc::new(SpaceDomainKeys::derive_from_master(&[4; 32], KeyId::FIRST));
         let b_other = peer(&root, &other_keys, 0xB2, 9_999);
         let (ra, rb) = handshake_pair(&a, &b_other, [5; 32], [5; 32], 2_000).await;
         assert!(ra.is_err() || rb.is_err());

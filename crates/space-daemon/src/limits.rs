@@ -6,7 +6,7 @@ use kleya_core::limits::{
     ROUTE_KEY_READ_TIMEOUT_SECONDS, SESSION_AUTH_TIMEOUT_SECONDS, SPACE_STOP_TIMEOUT_SECONDS,
     UNAUTHENTICATED_RECEIVE_WINDOW_BYTES,
 };
-use space_core::limits::{CHUNK_MAX_BYTES, CONTROL_FRAME_BYTES_MAX};
+use space_core::limits::{ACCESS_POLL_SECONDS, CHUNK_MAX_BYTES, CONTROL_FRAME_BYTES_MAX};
 use space_nfs::limits::{
     NFS_REVOKE_DRAIN_SECONDS, OS_MOUNT_TIMEOUT_SECONDS, OS_UNMOUNT_TIMEOUT_SECONDS,
 };
@@ -86,6 +86,11 @@ pub const COMMIT_CERT_TTL_SECONDS: u64 = 24 * 60 * 60;
 /// the journal. The whole exchange must fit into [`IPC_TIMEOUT`].
 pub const SIGNING_STORE_TIMEOUT: Duration = Duration::from_secs(5);
 
+/// Limit on each request with which a host reads the access record.
+///
+/// All of a host's reads wait for each other, so one that is never answered must not last.
+pub const ACCESS_READ_TIMEOUT: Duration = Duration::from_secs(30);
+
 /// Maximum number of commit attestations waiting in the journal.
 pub const ATTESTATION_JOURNAL_MAX: usize = 4_096;
 
@@ -103,6 +108,7 @@ const _: () = assert!(HANDSHAKE_FRAME_BYTES_MAX < UNAUTHENTICATED_RECEIVE_WINDOW
 const _: () = assert!(CONTROL_FRAME_BYTES_MAX < WIRE_FRAME_BYTES_MAX);
 const _: () = assert!(SNAPSHOT_STREAM_FRAME_BYTES < WIRE_FRAME_BYTES_MAX);
 const _: () = assert!(2 * SIGNING_STORE_TIMEOUT.as_secs() < IPC_TIMEOUT.as_secs());
+const _: () = assert!(ACCESS_READ_TIMEOUT.as_secs() < ACCESS_POLL_SECONDS);
 const _: () = assert!(OS_MOUNT_TIMEOUT_SECONDS < IPC_TIMEOUT.as_secs());
 const _: () =
     assert!(2 * OS_UNMOUNT_TIMEOUT_SECONDS + NFS_REVOKE_DRAIN_SECONDS < IPC_TIMEOUT.as_secs());

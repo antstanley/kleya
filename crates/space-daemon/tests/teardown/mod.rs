@@ -3,6 +3,7 @@
 
 use super::{build_custom_attach_request, refusal, wait_until, Node, Timed};
 use space_core::{
+    crypto::s3_keys,
     limits::IPC_VERSION_V1,
     model::{
         GrantRole, LeaseMode, SpaceIpcErrorCode, SpaceIpcRequest, SpaceIpcResponse, WorkspaceName,
@@ -95,7 +96,7 @@ async fn expire_grant(t: &mut Timed, daemon: &RunningDaemon) {
     let end = t.grant.1;
     t.host.set(end);
     t.server.set(end);
-    daemon.daemon().evict_expired_grant_if_needed().await;
+    daemon.daemon().evict_ended_grant_if_needed().await;
     t.grant = (end, end + 10 * 86_400);
 }
 
@@ -517,7 +518,7 @@ async fn edits_survive_a_grant_that_expires_during_the_flush_of_an_unmount() {
         "{answer:?}"
     );
 
-    daemon.daemon().evict_expired_grant_if_needed().await;
+    daemon.daemon().evict_ended_grant_if_needed().await;
     t.grant = (end, end + 10 * 86_400);
     refusal(unmount(&daemon, false, false).await);
     assert_eq!(status(&daemon).await, (false, vec!["agent-1".into()]));
@@ -578,6 +579,8 @@ async fn an_attach_that_waited_for_the_last_unmount_mounts_nothing() {
     );
     timeout(PATIENCE, daemon.wait()).await.unwrap().unwrap();
     assert!(node.mounts.mounted().is_none());
+    // Nor does it leave this host in the list of members.
+    assert_eq!(t.store.list(s3_keys::PEERS_PREFIX).await.unwrap(), []);
     node.kleyad.stop().await;
 }
 

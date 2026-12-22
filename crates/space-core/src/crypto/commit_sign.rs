@@ -2,6 +2,7 @@
 //! and deterministic virtual `repo/.git/kleya-space/allowed_signers` rendering.
 
 use crate::{
+    access::Revocations,
     crypto::{
         hybrid::HybridSigningKeyPair,
         records::{sign_commit_attestation, verify_commit_attestation, verify_commit_signing_cert},
@@ -68,7 +69,9 @@ fn format_allowed_signers_utc(unix_secs: u64) -> String {
 
 /// Deterministically synthesize the virtual read-only `repo/.git/kleya-space/allowed_signers`
 /// file ordered by `cert_id`.
-pub fn format_allowed_signers(certs: &[CommitSigningCert]) -> Result<String> {
+///
+/// A key whose grant was revoked is valid only until then.
+pub fn format_allowed_signers(certs: &[CommitSigningCert], access: &Revocations) -> Result<String> {
     let mut sorted: Vec<&CommitSigningCert> = certs.iter().collect();
     sorted.sort_by_key(|c| c.cert_id);
     let mut out = String::new();
@@ -76,7 +79,9 @@ pub fn format_allowed_signers(certs: &[CommitSigningCert]) -> Result<String> {
         cert.author.validate()?;
         let pub_line = format_openssh_ed25519_pubkey(&cert.commit_public_key)?;
         let valid_after = format_allowed_signers_utc(cert.issued_at);
-        let valid_before = format_allowed_signers_utc(cert.expires_at);
+        let ended_at = cert.grant.as_ref().and_then(|g| access.ended_at(g));
+        let ends_at = ended_at.map_or(cert.expires_at, |at| at.min(cert.expires_at));
+        let valid_before = format_allowed_signers_utc(ends_at);
         let _ = writeln!(
             out,
             "{} namespaces=\"{}\",valid-after=\"{}\",valid-before=\"{}\" {}",
@@ -166,13 +171,14 @@ pub fn sign_commit_sshsig_and_attest(
 pub fn verify_commit_chain(
     space_id: &SpaceId,
     root_public_key: &HybridSigningPublicKey,
+    access: &Revocations,
     (cert, cert_time): (&CommitSigningCert, &RecordTime),
     (attestation, attestation_time): (&CommitAttestation, &RecordTime),
     unsigned_payload: &[u8],
     sshsig_pem: &str,
 ) -> Result<()> {
     // Step 1: Verify the certificate chain back to `space_id`.
-    verify_commit_signing_cert(cert, space_id, root_public_key, cert_time)?;
+    verify_commit_signing_cert(cert, space_id, root_public_key, access, cert_time)?;
 
     // Step 2: Verify hybrid attestation and digest bindings.
     let expected_payload = Blake3Digest::hash(unsigned_payload);
@@ -189,7 +195,7 @@ pub fn verify_commit_chain(
             actual: attestation.sshsig_blake3.to_hex(),
         });
     }
-    verify_commit_attestation(attestation, cert, attestation_time)?;
+    verify_commit_attestation(attestation, cert, access, attestation_time)?;
 
     // Step 3: Verify embedded OpenSSH SSHSIG over `unsigned_payload`.
     let parsed_sig = SshSig::from_pem(sshsig_pem).map_err(|e| SpaceError::SignatureInvalid {

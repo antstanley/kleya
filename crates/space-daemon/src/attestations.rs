@@ -7,9 +7,10 @@
 use crate::{limits::ATTESTATION_JOURNAL_MAX, records::put_sealed};
 use serde::{Deserialize, Serialize};
 use space_core::{
+    access::KnownAccess,
     authority::COMMIT_SIG_AAD,
     crypto::{s3_keys, SpaceDomainKeys},
-    model::{Blake3Digest, CommitAttestation},
+    model::{Blake3Digest, CommitAttestation, IrohEndpointId, KeyId},
     ports::{ObjectStore, PutCondition},
     record_time::{attestation_too_late, StoreTime},
     Result, SpaceError,
@@ -25,6 +26,10 @@ pub struct PendingAttestation {
     pub attestation: CommitAttestation,
     /// `expires_at` of its certificate, after which the store stops accepting it.
     pub cert_expires_at: u64,
+    /// Member whose grant is in the certificate.
+    pub member: IrohEndpointId,
+    /// `revocations` of that grant. Any other revocation of the member ends it.
+    pub revocations: Vec<KeyId>,
 }
 
 impl PendingAttestation {
@@ -65,6 +70,7 @@ pub fn journal(
 pub async fn upload_journal(
     store: &dyn ObjectStore,
     keys: &SpaceDomainKeys,
+    access: &KnownAccess,
     local: &EncryptedLocalStore,
     mut discard: impl FnMut(&Blake3Digest) + Send,
 ) -> Result<()> {
@@ -76,14 +82,24 @@ pub async fn upload_journal(
             serde_json::from_slice(&raw).map_err(|e| SpaceError::Serialization {
                 reason: format!("failed to decode journaled attestation: {e}"),
             })?;
-        let now = StoreTime::sample(store).await?.unix();
+        let now = StoreTime::sample(store, access).await?.unix();
         let payload = pending.attestation.payload_blake3;
+        let (member, listed) = (&pending.member, &pending.revocations);
+        let revoked_at = access.revocations().ended_at_for(member, listed);
         if attestation_too_late(now, pending.cert_expires_at) {
             warn!(
                 payload_blake3 = %payload,
                 cert_expires_at = pending.cert_expires_at,
                 "discarding a commit attestation whose certificate expired before it could be \
                  stored; sign the commit again"
+            );
+            discard(&payload);
+        } else if let Some(revoked_at) = revoked_at.filter(|revoked_at| now > *revoked_at) {
+            warn!(
+                payload_blake3 = %payload,
+                revoked_at,
+                "discarding a commit attestation that was not stored before access to the Space \
+                 was revoked; sign the commit again"
             );
             discard(&payload);
         } else {
@@ -107,7 +123,7 @@ mod tests {
     use super::*;
     use space_core::{
         crypto::{sign_commit_attestation, HybridSigningKeyPair},
-        fakes::{FakeClock, InMemoryObjectStore},
+        fakes::{first_access, FakeClock, InMemoryObjectStore},
         model::{CommitVcs, WorkspaceName},
     };
     use std::sync::Arc;
@@ -131,6 +147,8 @@ mod tests {
         PendingAttestation {
             attestation: attestation.unwrap(),
             cert_expires_at: EXPIRED,
+            member: IrohEndpointId::from_bytes([3; 32]),
+            revocations: Vec::new(),
         }
     }
 
@@ -138,13 +156,14 @@ mod tests {
     async fn a_discarded_attestation_is_reported_even_if_the_store_fails_after_it() {
         let dir = tempfile::tempdir().unwrap();
         let local = EncryptedLocalStore::open(dir.path(), [1; 32], 1024 * 1024).unwrap();
-        let keys = SpaceDomainKeys::derive_from_master(&[7; 32]);
+        let keys = SpaceDomainKeys::derive_from_master(&[7; 32], KeyId::FIRST);
         let store = InMemoryObjectStore::new(Arc::new(FakeClock::new(EXPIRED + 301)));
         for payload in [b"one", b"two"] {
             journal(&local, &keys, &pending(payload)).unwrap();
         }
         let mut discarded = Vec::new();
-        let result = upload_journal(&store, &keys, &local, |payload| {
+        let access = first_access(&keys).known(None);
+        let result = upload_journal(&store, &keys, &access, &local, |payload| {
             discarded.push(*payload);
             store.set_offline(true);
         });

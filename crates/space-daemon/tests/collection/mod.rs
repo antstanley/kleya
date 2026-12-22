@@ -5,10 +5,11 @@
 use super::{build_custom_attach_request, spawn_daemon_with_clock, Node, SpaceAuthority, T0};
 use base64::{engine::general_purpose::STANDARD as B64, Engine as _};
 use space_core::{
+    access::AccessState,
     authority::{open_record, LEASE_AAD},
     crypto::{
         s3_keys, sign_snapshot_header, sign_space_grant, sign_space_manifest, AttachSubkeys,
-        HybridSigningKeyPair,
+        HybridSigningKeyPair, SpaceDomainKeys,
     },
     fakes::{FakeClock, InMemoryObjectStore},
     limits::{GC_GRANT_TTL_SECONDS, IPC_VERSION_V1, RECORD_TIME_SKEW_SECONDS},
@@ -20,12 +21,12 @@ use space_core::{
             ConfirmedPlan, RecordFailureReason, RecoverPlan, RecoveredSource, WorkerLockAuthority,
             WorkerRequest, WorkerResponse,
         },
-        Blake3Digest, GrantRole, InodeEntry, InodePayload, IrohEndpointId, LeaseMark, LeaseMode,
-        SliceKind, SpaceIpcErrorCode, SpaceIpcRequest, SpaceIpcResponse, VcsMode, WorkspaceLease,
-        WorkspaceName,
+        Blake3Digest, GrantRole, InodeEntry, InodePayload, IrohEndpointId, KeyId, LeaseMark,
+        LeaseMode, SliceKind, SpaceIpcErrorCode, SpaceIpcRequest, SpaceIpcResponse, VcsMode,
+        WorkspaceLease, WorkspaceName,
     },
     packlet::{decode_full_packlet, PackletBuilder},
-    ports::{Clock, ObjectData, ObjectMeta, ObjectStore, PutCondition, StoredRecord},
+    ports::{Clock, Conditional, ObjectData, ObjectMeta, ObjectStore, PutCondition, StoredRecord},
     Result, SpaceError,
 };
 use space_daemon::{records::put_sealed, run::RunningDaemon, worker::execute_worker};
@@ -39,6 +40,7 @@ use std::{
 };
 use tempfile::TempDir;
 
+mod access;
 mod flush;
 mod gc;
 mod orders;
@@ -53,7 +55,8 @@ type Files = BTreeMap<String, Vec<u8>>;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Op {
     Get,
-    Time,
+    /// Read of the access record if it has changed, which also gives the store's time.
+    Access,
     Range,
     Put,
     Delete,
@@ -178,8 +181,9 @@ impl ObjectStore for Line {
         self.pass(Op::Get, key, self.disk.get_record(key)).await
     }
 
-    async fn server_time_unix(&self) -> Result<u64> {
-        self.pass(Op::Time, "", self.disk.server_time_unix()).await
+    async fn get_if_changed(&self, key: &str, etag: Option<&str>) -> Result<Conditional> {
+        let request = self.disk.get_if_changed(key, etag);
+        self.pass(Op::Access, key, request).await
     }
 
     async fn get_range(&self, key: &str, start: u64, end: u64) -> Result<Option<Vec<u8>>> {
@@ -227,16 +231,26 @@ struct Lab {
     auth: SpaceAuthority,
     ws: WorkspaceName,
     operator: TempDir,
+    /// Master Key of the Space.
+    master: [u8; 32],
+    /// Keys of every generation that a test has seen, to look into the bucket.
+    seen: Mutex<SpaceDomainKeys>,
+    /// Those generations, the newest last.
+    generations: Mutex<Vec<KeyId>>,
 }
 
 impl Lab {
     async fn new(seed: u8) -> Arc<Self> {
         let clock = Arc::new(FakeClock::new(T0));
         let disk = InMemoryObjectStore::new(Arc::clone(&clock) as Arc<dyn Clock>);
+        let auth = SpaceAuthority::new("alpha", seed);
         let lab = Self {
             clock,
             disk: Arc::new(disk),
-            auth: SpaceAuthority::new("alpha", seed),
+            master: [seed; 32],
+            seen: Mutex::new(auth.keys.clone()),
+            generations: Mutex::new(vec![KeyId::FIRST]),
+            auth,
             ws: WorkspaceName::new("agent-1").unwrap(),
             operator: super::short_tmp(),
         };
@@ -260,14 +274,23 @@ impl Lab {
     }
 
     async fn host(self: &Arc<Self>) -> Host {
-        let mut host = Host {
+        let mut host = self.idle_host().await;
+        Box::pin(host.start()).await;
+        host
+    }
+
+    /// A host whose daemon does not run yet.
+    async fn idle_host(self: &Arc<Self>) -> Host {
+        Host {
             lab: Arc::clone(self),
             node: Box::pin(Node::new()).await,
             line: self.line(),
             daemon: None,
-        };
-        Box::pin(host.start()).await;
-        host
+        }
+    }
+
+    fn seen(&self) -> SpaceDomainKeys {
+        self.seen.lock().unwrap().clone()
     }
 
     fn lease_key(&self, ws: &WorkspaceName) -> String {
@@ -277,7 +300,7 @@ impl Lab {
     async fn stored_lease(&self) -> Option<WorkspaceLease> {
         let key = self.lease_key(&self.ws);
         let stored = self.disk.get(&key).await.unwrap()?;
-        open_record(&self.auth.keys, &key, LEASE_AAD, &stored.bytes).ok()
+        open_record(&self.seen(), &key, LEASE_AAD, &stored.bytes).ok()
     }
 
     async fn keys(&self, prefix: &str) -> Vec<String> {
@@ -298,7 +321,7 @@ impl Lab {
         let key = s3_keys::snapshot(digest);
         let object = self.disk.get(&key).await.unwrap();
         let bytes = object.ok_or_else(|| format!("{key} is gone"))?.bytes;
-        let bundle = decode_snapshot(&self.auth.keys, &bytes).map_err(|e| e.to_string())?;
+        let bundle = decode_snapshot(&self.seen(), &bytes).map_err(|e| e.to_string())?;
         read_files(&bundle, &self.chunks().await)
     }
 
@@ -307,7 +330,7 @@ impl Lab {
         let mut chunks = BTreeMap::new();
         for key in self.keys("packlets/").await {
             let bytes = self.disk.get(&key).await.unwrap().unwrap().bytes;
-            if let Ok(packlet) = decode_full_packlet(&self.auth.keys, &bytes) {
+            if let Ok(packlet) = decode_full_packlet(&self.seen(), &bytes) {
                 chunks.extend(packlet.chunks);
             }
         }
@@ -343,7 +366,7 @@ impl Lab {
         let chunk = Blake3Digest::hash(content);
         for key in self.keys("packlets/").await {
             let bytes = self.disk.get(&key).await.unwrap().unwrap().bytes;
-            let packlet = decode_full_packlet(&self.auth.keys, &bytes).unwrap();
+            let packlet = decode_full_packlet(&self.seen(), &bytes).unwrap();
             if packlet.chunks.iter().any(|(digest, _)| *digest == chunk) {
                 return key;
             }
@@ -377,10 +400,12 @@ impl Lab {
         let root_tree = hash_directory(&entries).unwrap();
         let signer = HybridSigningKeyPair::from_seeds([0x41; 32], [0x42; 32]).unwrap();
         let author = IrohEndpointId::from_bytes([0x43; 32]);
-        let (root, public) = (&self.auth.root, signer.public_key().clone());
+        let (root, access) = (&self.auth.root, &self.auth.access);
+        let public = signer.public_key().clone();
         let (from, until) = (T0 - 10, draft.grant_until);
         let role = GrantRole::Writer;
-        let grant = sign_space_grant(root, author, public, role, vec![], from, until).unwrap();
+        let grant =
+            sign_space_grant(root, access, author, public, role, vec![], from, until).unwrap();
         let header = sign_snapshot_header(
             &signer,
             self.auth.config.space_id,
@@ -426,15 +451,23 @@ impl Lab {
         })
     }
 
-    /// Authority of the kind that `kleya` mints for one run of the worker.
     fn lock(&self, workspaces: Vec<WorkspaceName>) -> Box<WorkerLockAuthority> {
+        self.lock_of(&self.auth.access, workspaces)
+    }
+
+    /// Authority of the kind that `kleya` mints for one run of the worker.
+    fn lock_of(
+        &self,
+        access: &AccessState,
+        workspaces: Vec<WorkspaceName>,
+    ) -> Box<WorkerLockAuthority> {
         let (ml_seed, ed_seed) = ([0x31; 32], [0x32; 32]);
         let key = HybridSigningKeyPair::from_seeds(ml_seed, ed_seed).unwrap();
         let member = IrohEndpointId::from_bytes([0x33; 32]);
         let (root, public) = (&self.auth.root, key.public_key().clone());
         let (now, role) = (self.clock.now_unix(), GrantRole::Writer);
         let until = now + GC_GRANT_TTL_SECONDS;
-        let grant = sign_space_grant(root, member, public, role, workspaces, now, until);
+        let grant = sign_space_grant(root, access, member, public, role, workspaces, now, until);
         Box::new(WorkerLockAuthority {
             member,
             workspace: self.ws.clone(),
@@ -645,13 +678,18 @@ impl Host {
         self.daemon.as_ref().unwrap()
     }
 
-    /// Start the daemon and attach the Space.
-    async fn start(&mut self) {
+    /// Start the daemon without attaching the Space.
+    fn spawn(&mut self) {
         let store = Arc::clone(&self.line) as Arc<dyn ObjectStore>;
         let clock = Arc::clone(&self.lab.clock) as Arc<dyn Clock>;
         let (run_dir, state) = (&self.node.kleyad.run_dir, self.node.state_dir());
         let daemon = spawn_daemon_with_clock("alpha", run_dir, &state, store, clock);
         self.daemon = Some(daemon);
+    }
+
+    /// Start the daemon and attach the Space with a grant of the first generation.
+    async fn start(&mut self) {
+        self.spawn();
         let ipc_version = IPC_VERSION_V1;
         let enroll = self.ipc(SpaceIpcRequest::EnrollInfo { ipc_version }).await;
         let now = self.lab.clock.now_unix();
@@ -777,8 +815,8 @@ impl Host {
     }
 
     async fn read(&self, path: &str) -> Option<Vec<u8>> {
-        let vfs = self.daemon().daemon().vfs().await.unwrap();
-        let inode = self.find(path).await?;
+        let vfs = self.daemon().daemon().vfs().await?;
+        let inode = vfs.lookup_rel_path(&format!("ws/{path}")).unwrap()?;
         let read = vfs.read(inode, 0, 1 << 20).await.ok()?;
         assert!(read.eof);
         Some(read.data)

@@ -120,6 +120,13 @@ github-custom-job-permissions = { "release-skill" = { contents = "read" } }
 x86_64-unknown-linux-gnu = "2.34"
 aarch64-unknown-linux-gnu = "2.34"
 
+# Hashing, compressing and storing chunks take most of the time of the Spaces tests if these are not
+# optimised: one of them then needs minutes on a runner with a few cores.
+[profile.dev.package]
+blake3.opt-level = 3
+redb.opt-level = 2
+zstd-sys.opt-level = 3
+
 # Profile that `dist` builds release artifacts with.
 [profile.dist]
 inherits = "release"

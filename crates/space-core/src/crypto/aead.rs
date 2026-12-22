@@ -11,7 +11,7 @@ use crate::{
         AEAD_KEY_BYTES, AEAD_NONCE_BYTES, AEAD_SALT_BYTES, AEAD_TAG_BYTES, ML_KEM_768_CT_BYTES,
         ML_KEM_768_EK_BYTES, ML_KEM_768_SS_BYTES, SESSION_PACKET_BYTES_MAX,
     },
-    model::{HybridSigningPublicKey, SealedCredentials, SealedEnvelope, SpaceId},
+    model::{HybridSigningPublicKey, KeyId, SealedCredentials, SealedEnvelope, SpaceId},
 };
 use aws_lc_rs::{
     aead::{Aad, LessSafeKey, Nonce, UnboundKey, CHACHA20_POLY1305},
@@ -99,10 +99,11 @@ pub fn seal_envelope<T: Serialize>(
     let plaintext = canonical_cbor(value)?;
     let salt: [u8; AEAD_SALT_BYTES] = random_bytes()?;
     let nonce: [u8; AEAD_NONCE_BYTES] = random_bytes()?;
-    let k_obj = keys.derive_object_key(&salt);
+    let k_obj = keys.derive_object_key(&keys.key_id, &salt)?;
     let ciphertext = seal_aead(&k_obj, &nonce, aad, &plaintext)?;
     let env = SealedEnvelope {
         version: 1,
+        key_id: keys.key_id,
         salt_b64: B64.encode(salt),
         nonce_b64: B64.encode(nonce),
         ciphertext_b64: B64.encode(ciphertext),
@@ -119,8 +120,8 @@ pub fn open_envelope<T: DeserializeOwned>(
     envelope: &SealedEnvelope,
 ) -> Result<T> {
     let (salt, nonce, ciphertext) = envelope.decode_parts()?;
-    let k_obj = keys.derive_object_key(&salt);
-    let plaintext = open_aead(&k_obj, &nonce, aad, &ciphertext)?;
+    let k_obj = keys.derive_object_key(&envelope.key_id, &salt)?;
+    let plaintext = Zeroizing::new(open_aead(&k_obj, &nonce, aad, &ciphertext)?);
     ciborium::from_reader(plaintext.as_slice()).map_err(|e| SpaceError::Serialization {
         reason: format!("failed to decode SealedEnvelope payload: {e}"),
     })
@@ -180,6 +181,7 @@ struct SealedCredentialsBody<'a> {
     version: u32,
     space_id: &'a SpaceId,
     generation: u64,
+    key_id: &'a KeyId,
     expires: u64,
     salt_b64: &'a str,
     nonce_b64: &'a str,
@@ -209,7 +211,7 @@ pub fn seal_credentials(
     }
     let salt: [u8; AEAD_SALT_BYTES] = random_bytes()?;
     let nonce: [u8; AEAD_NONCE_BYTES] = random_bytes()?;
-    let k_creds = keys.derive_object_key(&salt);
+    let k_creds = keys.derive_object_key(&keys.key_id, &salt)?;
     let aad = credentials_aad(&space_id, generation, expires);
     let ciphertext = seal_aead(&k_creds, &nonce, &aad, session_packet_bytes)?;
     let salt_b64 = B64.encode(salt);
@@ -219,6 +221,7 @@ pub fn seal_credentials(
         version: 1,
         space_id: &space_id,
         generation,
+        key_id: &keys.key_id,
         expires,
         salt_b64: &salt_b64,
         nonce_b64: &nonce_b64,
@@ -230,6 +233,7 @@ pub fn seal_credentials(
         version: 1,
         space_id,
         generation,
+        key_id: keys.key_id,
         expires,
         salt_b64,
         nonce_b64,
@@ -266,6 +270,7 @@ pub fn open_credentials(
         version: sealed.version,
         space_id: &sealed.space_id,
         generation: sealed.generation,
+        key_id: &sealed.key_id,
         expires: sealed.expires,
         salt_b64: &sealed.salt_b64,
         nonce_b64: &sealed.nonce_b64,
@@ -300,13 +305,30 @@ pub fn open_credentials(
     let nonce: [u8; AEAD_NONCE_BYTES] = nonce_vec.try_into().map_err(|_| SpaceError::Crypto {
         reason: "SealedCredentials nonce must be 12 bytes".into(),
     })?;
-    let k_creds = keys.derive_object_key(&salt);
+    let k_creds = keys.derive_object_key(&sealed.key_id, &salt)?;
     let aad = credentials_aad(&sealed.space_id, sealed.generation, sealed.expires);
     let plaintext = open_aead(&k_creds, &nonce, &aad, &ciphertext)?;
     Ok(Zeroizing::new(plaintext))
 }
 
 const SUBKEY_WRAP_CTX: &str = "kleya-space 2026-12 v1 mlkem768-subkey-wrap";
+
+/// Key that wraps a bundle or delivery encapsulated with `shared_secret`.
+pub(crate) fn subkey_wrap_key(shared_secret: &[u8]) -> Zeroizing<[u8; AEAD_KEY_BYTES]> {
+    Zeroizing::new(blake3::derive_key(SUBKEY_WRAP_CTX, shared_secret))
+}
+
+/// Check that keys can be encapsulated under a base64 `ML-KEM-768` encapsulation key, and return
+/// its raw bytes.
+pub fn check_encapsulation_key(encaps_key_b64: &str) -> Result<Vec<u8>> {
+    let raw = B64.decode(encaps_key_b64).map_err(|_| SpaceError::Crypto {
+        reason: "invalid base64 mlkem768_encaps_key_b64".into(),
+    })?;
+    // Encapsulating is the only complete check of a key.
+    mlkem768_encapsulate(&raw)?;
+    assert_eq!(raw.len(), ML_KEM_768_EK_BYTES);
+    Ok(raw)
+}
 
 /// Output of `ML-KEM-768` subkey encapsulation for `SpaceIpcRequest::AttachGrant`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -402,7 +424,7 @@ impl MlKem768KeyPair {
         })?;
         assert_eq!(ct.as_ref().len(), ML_KEM_768_CT_BYTES);
         assert_eq!(ss.as_ref().len(), ML_KEM_768_SS_BYTES);
-        let wrap_key = Zeroizing::new(blake3::derive_key(SUBKEY_WRAP_CTX, ss.as_ref()));
+        let wrap_key = subkey_wrap_key(ss.as_ref());
         let sealed = seal_local_blob(&wrap_key, aad, plaintext)?;
         Ok(SealedSubkeyBundle {
             mlkem768_ciphertext_b64: B64.encode(ct.as_ref()),
@@ -458,7 +480,7 @@ impl MlKem768KeyPair {
             .map_err(|_| SpaceError::Crypto {
                 reason: "ML-KEM-768 decapsulation failed".into(),
             })?;
-        let wrap_key = Zeroizing::new(blake3::derive_key(SUBKEY_WRAP_CTX, ss.as_ref()));
+        let wrap_key = subkey_wrap_key(ss.as_ref());
         let plaintext = open_local_blob(&wrap_key, aad, &sealed)?;
         Ok(Zeroizing::new(plaintext))
     }

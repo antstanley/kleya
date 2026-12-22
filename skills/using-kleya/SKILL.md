@@ -146,9 +146,24 @@ kleya space unmount work
 
 # Check the signed records in the bucket and the data they name (changes nothing; exits 1 if any fails)
 kleya space recover work
+
+# List the hosts that have access to the Space
+kleya space members work --json
+
+# End a host's access, or change the keys only (both ask first; ask the user before running them)
+kleya space revoke work --node dev
+kleya space rotate-keys work
 ```
 
 **Ask the user before `kleya space recover --copied` or `--ws`.** Both are repairs signed with the root key, and both need a terminal. Pass `--mark` exactly as a message prints it, and never write one yourself. If the question names a newer complete snapshot, show it to the user and let them choose. Never pass `--accept-loss` unless the user has seen the list of lost files and asked for it.
+
+**Ask the user before `kleya space revoke` or `kleya space rotate-keys`, and add `--yes` only after they agreed in this turn.** `revoke` ends a host's work in that Space: edits it has not stored are lost to others. You may run `kleya space members` at any time.
+
+- `revoke` does not remove the host's bucket credentials. Tell the user to remove them too. `kleya node revoke` does not end Space access, and `kleya space creds revoke` ends session credentials only.
+- If a command says that access records are in conflict, show the message to the user before you run `rotate-keys`: a host may have had access that it should not have.
+- If a command names hosts that cannot get the new keys, show them to the user. Never add `--allow-undelivered` unless the user has seen which hosts get no keys.
+- Never delete `~/.config/kleya/spaces/<name>.access`. If a message says that it cannot be used, show it to the user.
+- Exit `1` from either command means that the change is in force and a step named on stderr is left. Repeat the command, which is safe.
 
 ## Configuration (`~/.config/kleya/config.toml`)
 
@@ -210,8 +225,8 @@ Update the workstation first, then each paired Node with `kleya node update`, be
 | Code | Meaning | Action |
 |---|---|---|
 | `0` | Success | — |
-| `1` | Bootstrap user-data exceeds 16 KiB gzipped cap (or unverified commit in `verify-commit`, or failing records or no complete snapshot in `space recover`) | Trim bootstrap inputs, inspect commit signature, or show the failing records or lost files to the user |
-| `2` | Invalid config/flags, missing capability/provider, a plugin or capability Kleya does not publish, `cap update --node` or `node update` without a suitable local binary, destination exists without `--force`, or non-TTY `update` without `--yes` | Read stderr; run suggested `kleya cap enable` / `kleya node provider enable` or fix config |
+| `1` | Bootstrap user-data exceeds 16 KiB gzipped cap (or unverified commit in `verify-commit`, failing records or no complete snapshot in `space recover`, a step left after `space revoke` or `space rotate-keys`, or an unreadable record in `space members`) | Trim bootstrap inputs, inspect commit signature, show the failing records or lost files to the user, or repeat `space revoke` / `rotate-keys` |
+| `2` | Invalid config/flags, missing capability/provider, a plugin or capability Kleya does not publish, `cap update --node` or `node update` without a suitable local binary, destination exists without `--force`, a Space grant that was revoked or has expired, Space access records in conflict, or non-TTY `update` without `--yes` | Read stderr; run suggested `kleya cap enable` / `kleya node provider enable` or fix config |
 | `3` | Node, binding, default VPC, or subnet not found | Check `--region` / `kleya list` / `aws ec2 create-default-vpc` or set `subnet_id` |
 | `4` | Ambiguous handle | Disambiguate with the immutable provider ID (e.g. `i-...`) |
 | `6` | Launch wait timed out (600s) | Often spot capacity; retry, change `--instance-type`, or pass `--market on-demand` |
@@ -248,7 +263,7 @@ kleya node configure|apply|exec|harness|terminal|copy|enroll|update <handle> ...
 kleya node revoke <handle> [--json]         # works when the Node is offline
 
 # Spaces
-kleya space init|mount|unmount|status|ws|attach|scratch|artifact|creds|verify-commit|sign-commit|exec|gc|recover|daemon ...
+kleya space init|mount|unmount|status|ws|attach|scratch|artifact|creds|verify-commit|sign-commit|exec|gc|recover|members|revoke|rotate-keys|daemon ...
 
 # Config, completions, updates
 kleya config show|path

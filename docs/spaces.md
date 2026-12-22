@@ -157,7 +157,7 @@ Files under `<mountpoint>/shared/` use Slice 2 coordinated semantics for small c
 kleya space attach work --node dev --mountpoint /home/ec2-user/space/work --ws agent-1 --grant-ttl-hours 24
 ```
 
-`kleya` fetches the remote `kleya-spaced`'s `EnrollInfo` over `kleyad` (`CoreFrame::CapabilityControl`), unlocks your local root `KeyEnvelope`, mints a bounded `SpaceGrant` (clamped to `1..=720` hours, default `24`), wraps `AttachSubkeys` under the daemon's `ML-KEM-768` encapsulation key, sends `AttachGrant`, and zeroizes the root key immediately. The remote Node never receives your root key.
+`kleya` fetches the remote `kleya-spaced`'s `EnrollInfo` over `kleyad` (`CoreFrame::CapabilityControl`), unlocks your local root `KeyEnvelope`, reads the current access record from the bucket through your local `kleya-spaced`, mints a bounded `SpaceGrant` (clamped to `1..=720` hours, default `24`), wraps `AttachSubkeys` under the daemon's `ML-KEM-768` encapsulation key, sends `AttachGrant`, and zeroizes the root key immediately. The remote Node never receives your root key. Your own machine therefore needs `kleya-spaced` (`kleya cap enable spaces`) and access to the bucket.
 
 Optional overrides:
 - `--mountpoint <PATH>`: target directory on the remote Node where `kleya-spaced` performs the OS loopback NFSv3 mount (if omitted, `kleya-spaced` attaches the Space VFS, `kleya/space/1` mesh, and workspace lease without mounting into the remote OS directory tree)
@@ -178,12 +178,57 @@ kleya node harness dev --pty --space work --ws agent-1 -- claude
 
 ## Removing a member
 
-A Node or person has two things that must both end: the `SpaceGrant` and the access to the bucket.
+A Node or person has two things that must both end: the right to take part in the Space, and the access to the bucket.
 
-1. Let the grant expire. It lasts 24 hours unless `--grant-ttl-hours` said otherwise. Five minutes after it expires, nothing its holder writes is accepted by other hosts. What they wrote before stays readable.
-2. Remove their bucket credentials or role.
+1. If the host still cooperates, run `kleya space unmount work` there first, so that its edits are stored. Edits that it has not stored by the revocation are not accepted any more.
+2. End its access to the Space, on a machine with the root key. The host need not be reachable:
+   ```bash
+   # A Node by its name, also one that you have already revoked with `kleya node revoke`
+   kleya space revoke work --node dev
 
-Until the bucket access is gone, the former member can delete or overwrite objects, which can make a workspace unavailable or stop `kleya space gc`. They can also read whatever the keys they received still decrypt. After removing access, run [`kleya space recover`](#checking-and-repairing-stored-records) to see whether anything was damaged.
+   # Any other host by the endpoint ID that `kleya space members` shows
+   kleya space revoke work --member <ENDPOINT_ID>
+   ```
+3. Remove its bucket credentials or role with your storage provider. Steps 2 and 3 can be done in either order. Do not wait for one before you do the other.
+4. Replace session credentials that it received through `kleya space creds`, at whoever issued them.
+5. Run [`kleya space recover work`](#checking-and-repairing-stored-records) to see whether anything was damaged.
+6. Run `kleya space members work` on every other machine that has the root key. Each then remembers the revocation. Otherwise it could be shown an older state of the bucket and, without noticing, give the former member access again or accept what the member stores. `kleya space gc` could then delete files that others still need. If you have only one such machine, write down whom you revoke: if its copy is damaged, there may be no other record of it.
+
+`kleya space revoke` asks first. It releases the workspaces that the member held, gives all other hosts new keys, and tells the hosts that it can reach. The rest notice within about a minute. What the member had stored before stays readable and valid.
+
+A grant also ends by itself, after 24 hours unless `--grant-ttl-hours` said otherwise. Its keys stay valid then, so run `kleya space rotate-keys work` if the former member might still read the bucket.
+
+**What a former member can still do.** It keeps what it has copied. Until its bucket access is gone, it can also read everything that was stored before the revocation, and delete or overwrite objects, which can make a workspace unavailable or stop `kleya space gc`. What hosts store with the new keys it cannot read. An upload that a host began before it noticed the change, which takes up to about a minute, still has the old keys. Files that nobody has changed since keep them too. It can still recognise the names of hosts and workspaces that it knows in the bucket. Nothing that it stores after the revocation is accepted by a host or machine that knows of the revocation.
+
+**Give access again** with `kleya space mount` or `kleya space attach`, as for a new host. The command says that the host was revoked before.
+
+### Who has access
+
+```bash
+kleya space members work
+kleya space members work --json
+```
+
+This lists each host whose grant is still good, with its Node name if you have paired it, its role and workspaces, when its grant expires, and whether it has the current keys. A host that has unmounted the Space is not listed, even if its grant has not expired. If a record cannot be read that may belong to such a host, the command names it and exits `1`.
+
+### Changing the keys
+
+`kleya space rotate-keys work` gives the Space new keys without removing anybody. Files stored before are not encrypted again, so whoever has the old keys and access to the bucket can still read those. If a master key has leaked, a rotation does not help: create a new Space and copy your files.
+
+Both `revoke` and `rotate-keys` first make sure that every host with access can receive the new keys. If one cannot, they name it, change nothing and exit `2`. [Troubleshooting](troubleshooting.md#a-host-cannot-get-the-new-keys) says what to do for each reason. For an urgent revocation, add `--allow-undelivered`, and attach the hosts that were named again afterwards.
+
+If a command is interrupted or exits `1` or `74`, run it again. That is always safe.
+
+### A damaged local copy
+
+Each machine with the root key keeps the newest access record that it has seen in `~/.config/kleya/spaces/<name>.access`. If that file is damaged, every command that uses the root key exits `2` and names it. Once the file is deleted, the machine believes what the bucket shows. So first let everyone who may have a newer record put it back:
+
+1. On every other machine with the root key, run `kleya space members <name>`.
+2. Leave the Space attached on every host that has it, with access to the bucket, and wait two minutes.
+3. Delete the file and run `kleya space members <name>`. If it reports a conflict, run `kleya space rotate-keys <name>` and then `members` again. If it reports an object as `unknown-key`, a newer record existed and nobody has put it back. What was stored under its keys cannot be opened any more.
+4. Run `kleya space revoke <name> --member <ENDPOINT_ID>` for each host that is listed and should have no access. If there was no other machine in step 1 and no attached host in step 2, or step 3 has shown that a record is missing, do this for every host that you ever revoked and did not attach again, whether it is listed or not. If `revoke` stops because of an `unknown-key`, add `--allow-undelivered` and attach the hosts that it names again.
+
+These steps cannot show that a revocation is missing. If you are not sure that one of the other machines or hosts had seen the last one, go by your own notes. Revoking a host twice does no harm.
 
 ## Unattended hybrid commit signing & `verify-commit`
 
@@ -225,6 +270,8 @@ kleya space exec work --ws agent-1 -- gh pr status
 kleya space creds revoke work
 kleya space creds revoke work --node dev
 ```
+
+`creds revoke` ends the session credentials and not the host's access to the Space. For that, see [Removing a member](#removing-a-member).
 
 See the [Credentials Guide](credentials.md) for preset allowlists, provider bindings, and issuer signature setup.
 
@@ -269,6 +316,8 @@ kleya space recover work --ws agent-1
 ```
 
 Both repairs ask first and need a terminal. If there is nothing to repair, they change nothing.
+
+Use `--copied` only for a bucket that you have copied or restored. For the time of the copy it relies on the time that each record gives for itself, which a former member who can still write to the bucket could choose.
 
 Each host remembers the newest lease it has accepted for each workspace. If the bucket later has an older one or none, the host refuses it, keeps your local edits, and prints a command with `--mark`. Copy that command as it stands to the machine with the root key. Run it before the next `kleya space gc`, which may delete the snapshot that is to be restored.
 
@@ -354,3 +403,5 @@ kleya space attach work --node dev
 Your edits are there again. Do not unmount or stop an expired Space before that: without `--force` or `--offline` the command refuses, and with either it discards the edits. They are also lost if `kleya-spaced` ends in any other way, for example when it is killed, when its service is stopped or when the host restarts.
 
 A mounted Space keeps running the `kleya-spaced` it was mounted with. When you update `kleyad` to a release whose notes ask for it, Spaces that were already mounted keep working locally and through S3, but peers cannot fetch from them until you unmount them and mount them again.
+
+The same happens when the owner [revokes the host](#removing-a-member). Only a new grant from the owner helps then. The workspaces have been released meanwhile, so when the Space is mounted again, edits that were not flushed go to [quarantine](#epoch-fencing-exitcode75--wsquarantine).

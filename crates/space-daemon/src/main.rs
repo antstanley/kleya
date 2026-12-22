@@ -47,7 +47,8 @@ enum Command {
         #[arg(long, default_value = DEFAULT_SIGN_PROGRAM)]
         sign_program: String,
     },
-    /// Execute one unmounted S3 operation (`init`, `gc`, `recover`, `verify-commit`) over JSON.
+    /// Execute one unmounted S3 operation (`init`, `gc`, `recover`, `members`, `revoke`,
+    /// `rotate-keys`, `verify-commit`) over JSON.
     Worker,
     /// Print the daemon revision string and exit.
     Revision,

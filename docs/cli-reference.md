@@ -23,7 +23,7 @@ Global flags apply to every `kleya` subcommand and override environment variable
 - **Stdout:** Result payloads only (tables, lines, child stdout, or versioned JSON envelopes).
 - **Stderr:** Diagnostics (`tracing`), confirmation prompts (`[y/N]`), session consent prompts, and progress hints.
 - **`--json` envelopes:** Every `--json` subcommand prints a single versioned JSON document on stdout (`"version": "1"`):
-  - List commands (`list --json`, `cap list --json`, `node provider list --json`, `space ws list --json`, `space artifact list --json`) emit `{"version": "1", "items": [...]}` (including when empty).
+  - List commands (`list --json`, `cap list --json`, `node provider list --json`, `space ws list --json`, `space artifact list --json`, `space members --json`) emit `{"version": "1", "items": [...]}` (including when empty).
   - Single-object commands (`node revoke --json`, `space status --json`, `space verify-commit --json`, `update --check --json`) emit `{"version": "1", "data": {...}}`.
 - **Control characters are shown, not sent to your terminal.** Names, reasons and paths can come from a Node, a plugin or a bucket. In everything `kleya` prints, a line feed, carriage return or tab in such a value appears as `\n`, `\r` or `\t`, and other control characters and bidirectional controls as `\u001b` and the like. A list row therefore always has the same number of columns. Text in any language is printed as it is.
 - **Use `--json` for exact values.** Text output is for reading. JSON output escapes the same characters, and a parser restores them.
@@ -271,7 +271,7 @@ Stops this host trusting a Node, then tells the Node. It works when the Node is 
 
 `--json` emits one `JsonData` for exit codes `0` and `76` (`host_id`, `node_endpoint`, `closed_sessions`, `node_acknowledged`, `reason`) and nothing otherwise. Ctrl-C ends only the wait for the Node and gives exit code `76`.
 
-Other commands refuse a revoked handle with exit code `2`. `kleya terminate` still accepts it. See [Revoking a Node](nodes.md#revoking-a-node) for pairing again and for the Spaces of the Node.
+Other commands refuse a revoked handle with exit code `2`. `kleya terminate` and `kleya space revoke --node` still accept it. See [Revoking a Node](nodes.md#revoking-a-node) for pairing again and for the Spaces of the Node.
 
 ### `kleya node copy`
 
@@ -346,7 +346,7 @@ kleya space init <NAME> --bucket <BUCKET> [--prefix <PREFIX>] [--endpoint-url <U
 kleya space mount <NAME> [--mountpoint <DIR>] [--ws <WS>] [--lease-mode strict|optimistic]
 ```
 
-Auto-starts `kleya-spaced`, mints a 24-hour `SpaceGrant` + `ML-KEM-768` subkey wrap, and mounts the Space over loopback NFSv3. Only the user who runs the command can use the mount; other users and root are refused. Run it again without `--ws` to resume a Space whose grant has [expired](spaces.md#when-the-grant-expires).
+Auto-starts `kleya-spaced`, reads the current access record from the bucket, mints a 24-hour `SpaceGrant` + `ML-KEM-768` subkey wrap, and mounts the Space over loopback NFSv3. Only the user who runs the command can use the mount; other users and root are refused. Run it again without `--ws` to resume a Space whose grant has [expired](spaces.md#when-the-grant-expires).
 
 | Flag | Default | Description |
 |---|---|---|
@@ -394,7 +394,7 @@ kleya space attach <NAME> --node <NODE> [--ws <WS>] [--mountpoint <PATH>]
                    [--lease-mode strict|optimistic] [--grant-ttl-hours <HOURS>]
 ```
 
-Mints a bounded `SpaceGrant` + `ML-KEM-768` encapsulated subkey bundle and delivers it to a paired remote Node over `kleyad`.
+Mints a bounded `SpaceGrant` + `ML-KEM-768` encapsulated subkey bundle and delivers it to a paired remote Node over `kleyad`. It first reads the [access record](spaces.md#removing-a-member) from the bucket, so the machine you run it on needs the root key, `kleya-spaced` and access to the bucket.
 
 | Flag | Default | Description |
 |---|---|---|
@@ -431,7 +431,7 @@ kleya space creds revoke <NAME> [--node <NODE>]
 ```
 
 - `sync`: interactively authorizes one or more repeatable `--preset` values (`aws`, `github`, `agent`, `gcp`, `azure`, `cloudflare`, `git`), seals a root-signed `SealedCredentials` packet, and installs it in `kleya-spaced` memory locally or on `--node <NODE>`. Pass `--persist-s3` to also persist `grants/current.sealed` to S3.
-- `revoke`: immediately zeroizes cached credentials locally or on `--node <NODE>`.
+- `revoke`: immediately zeroizes cached credentials locally or on `--node <NODE>`. The host stays a member of the Space; [`kleya space revoke`](#kleya-space-revoke) ends that.
 
 ### `kleya space verify-commit`
 
@@ -495,7 +495,7 @@ Checks every signed record in the bucket via `kleya-spaced worker` and that the 
 
 | Flag | Description |
 |---|---|
-| *(none)* | Check only. Prints the object key and reason (`time`, `multipart`, `grant`, `invalid`, `rolled-back` or `incomplete`) of each failing record, up to 1,000, and the total |
+| *(none)* | Check only. Prints the object key and reason (`time`, `multipart`, `grant`, `invalid`, `rolled-back`, `incomplete` or `revoked`) of each failing record, up to 1,000, and the total |
 | `--copied` | Accept the storage times of a bucket whose objects were copied from another one |
 | `--ws <WS>` | Publish a new lease for a workspace whose stored lease is missing or refused, or names a snapshot that is incomplete. Restores a complete snapshot, and says so if a newer complete one exists |
 | `--mark <MARK>` | Newest lease known to the host that refused the stored one. Copy it from that host's message. The form is `<epoch>:<updated_at>:<root_snapshot>`: two decimal numbers and 64 lowercase hexadecimal characters. The question also prints one for a newer complete snapshot; answer no and add it as printed to use that snapshot. Requires `--ws` |
@@ -510,6 +510,70 @@ Checks every signed record in the bucket via `kleya-spaced worker` and that the 
 | `74` | The store failed, or the bucket changed while the question was open. Run the command again |
 
 The check reads two small ranges of every packlet and no file content: about 262,000 requests for 1 TiB. `--ws` does this up to three times. The next `kleya space gc` may delete the snapshot that a repair replaced.
+
+### `kleya space members`
+
+```text
+kleya space members <NAME> [--json]
+```
+
+Lists the hosts that have access to a Space: endpoint ID, Node name if this machine has paired the host, role, workspaces, expiry of the grant, and whether the host has the current keys. Needs the root key; the Space need not be mounted. At most 256 hosts are listed, then the total. `--json` emits `JsonList`.
+
+```text
+member=3f9c0a…e1 node=dev role=writer workspaces=all expires=2026-12-23T14:02:11Z current_keys=true
+members=1 listed=1
+```
+
+| Exit code | Meaning |
+|---|---|
+| `0` | Every record that may belong to a member could be read |
+| `1` | At least one could not. stderr names its object key and the reason |
+| `2` | Access records are in conflict, or this machine's copy of the access record cannot be used |
+| `74` | The store failed |
+
+### `kleya space revoke`
+
+```text
+kleya space revoke <NAME> (--node <NODE> | --member <ENDPOINT_ID>) [--allow-undelivered] [--yes]
+```
+
+Ends a host's access to a Space before its grant expires, and gives the Space new keys. Needs the root key. The host need not be reachable. It releases the workspaces that the host held. It does not remove the host's credentials for the bucket. See [Removing a member](spaces.md#removing-a-member).
+
+| Flag | Description |
+|---|---|
+| `--node <NODE>` | Node name or host ID, also of a Node that was revoked with `kleya node revoke` |
+| `--member <ENDPOINT_ID>` | Endpoint ID, as `kleya space members` shows it. It need not be listed there |
+| `--allow-undelivered` | Go on although some hosts with access cannot get the new keys. They fail their writes until you attach the Space there again, and the command exits `1` |
+| `--yes` | Do not ask. Without a terminal the command needs this |
+
+Without `--allow-undelivered`, the command changes nothing if a host with access could not get the new keys, and names each with a reason:
+
+| Reason | Meaning |
+|---|---|
+| `unreadable` | A record of the host is damaged or was refused |
+| `unknown-key` | A record was stored under keys that no known access record has |
+| `no-presence` | The host holds a workspace but has published no record of itself |
+| `over-limit` | More than 256 hosts have access |
+| `not-in-record` | The host attached while the change was made |
+
+[Troubleshooting](troubleshooting.md#a-host-cannot-get-the-new-keys) says what to do for each.
+
+| Exit code | Meaning |
+|---|---|
+| `0` | The change is in force and nothing is left to do |
+| `1` | The change is in force, and stderr names what is left: a workspace that was not released or needs repair, a host without keys, a host that does not follow the change, a local copy that could not be saved, or steps that were interrupted. Run the command again |
+| `2` | Nothing was changed: unknown Space or Node, invalid endpoint ID, no root key, a host that could not get keys, a local copy that cannot be used, too many held records, or all 256 key generations of the Space used. In the last case, copy your files to a new Space |
+| `10` | Declined, or there is no terminal and no `--yes` |
+| `74` | The store failed, another machine's changes came first three times, or it is not known whether the change is in force. The message says which. Run the command again |
+| `130` | Interrupted before anything was changed. Ctrl-C while the change is being stored does not stop it; the command then exits `1` |
+
+### `kleya space rotate-keys`
+
+```text
+kleya space rotate-keys <NAME> [--allow-undelivered] [--yes]
+```
+
+Gives the Space new keys without ending anyone's access. It also ends a conflict between access records, which makes every other command with the root key exit `2`. Flags and exit codes are those of [`kleya space revoke`](#kleya-space-revoke). Content stored before is not encrypted again. See [Changing the keys](spaces.md#changing-the-keys).
 
 ### `kleya space daemon`
 
@@ -570,8 +634,8 @@ Single mapping in `crates/kleya-cli/src/exit_code.rs`:
 | Code | `kleya_core::Error` variant(s) | Meaning |
 |---|---|---|
 | `0` | — | Success |
-| `1` | `UserDataTooLarge` | Bootstrap user-data exceeds AWS 16 KiB gzipped cap (also returned by `space verify-commit` when unverified, and by `space recover` when records fail or no complete snapshot is left) |
-| `2` | `ConfigInvalid`, `UserDataNotUtf8`, `BootstrapRender` (or clap parse error) | Invalid config, flags, document, destination exists without `--force`, missing/disabled capability or provider, a binary Kleya does not publish named for install or update, `cap update --node` or `node update` without a suitable local binary, or non-TTY `update` without `--yes` |
+| `1` | `UserDataTooLarge` | Bootstrap user-data exceeds AWS 16 KiB gzipped cap (also returned by `space verify-commit` when unverified, by `space recover` when records fail or no complete snapshot is left, by `space revoke` and `space rotate-keys` when the change is in force and a step is left, and by `space members` when it could not read a record that may belong to a member) |
+| `2` | `ConfigInvalid`, `UserDataNotUtf8`, `BootstrapRender` (or clap parse error) | Invalid config, flags, document, destination exists without `--force`, missing/disabled capability or provider, a binary Kleya does not publish named for install or update, `cap update --node` or `node update` without a suitable local binary, a Space grant that has expired or was revoked, a Space whose access records are in conflict, or non-TTY `update` without `--yes` |
 | `3` | `InstanceNotFound`, `NoDefaultVpc`, `NoSubnetInDefaultVpc` | Target Node, binding, default VPC, or subnet not found |
 | `4` | `AmbiguousHandle`, `AmbiguousNodeHandle` | Multiple Nodes matched the handle |
 | `6` | `LaunchWaitTimeout`, `NodeWaitTimeout` | Node did not reach `running` within wait timeout (600s default) |
@@ -626,7 +690,7 @@ kleya-spaced revision
 ```
 
 - `serve`: Serves one Space over loopback `NFSv3`, `kleyad` capability routing (`kleya/space/1`), and local `<run_dir>/caps/spaces/<space>.sock`. Default `state_dir`: `/var/lib/kleya/spaces` (`--system-node`), `$XDG_STATE_HOME/kleya/spaces`, or `$HOME/.config/kleya/spaces`. `--sign-program` overrides the Git `gpg.ssh.program` invoked inside `kleya space exec`.
-- `worker`: Executes one unmounted S3 operation (`init`, `gc`, `recover`, or `verify-commit`) over stdin/stdout JSON.
+- `worker`: Executes one unmounted S3 operation (`init`, `gc`, `recover`, `verify-commit`, or what `members`, `revoke` and `rotate-keys` need: `access-read` and `access-replace`) over stdin/stdout JSON.
 - `revision`: Prints the daemon build revision.
 
 ### `kleya-node-aws` (AWS EC2 compute provider plugin)

@@ -1,13 +1,17 @@
 //! What a daemon holds of its Space: nothing, everything, or only the encrypted local data.
 
 use super::{ActiveLease, OwnRecord};
-use crate::lease_marks::LeaseMarksFile;
+use crate::{
+    access::{AccessSource, Followed},
+    lease_marks::LeaseMarksFile,
+};
 use space_core::{
+    access::KnownAccess,
     authority::RecordAuthority,
-    crypto::AttachSubkeys,
+    crypto::{verify_space_grant, AttachSubkeys},
     leases::WorkspaceLeaseManager,
     model::{
-        Blake3Digest, CommitAttestation, CommitSigningCert, IrohEndpointId, SpaceConfig,
+        Blake3Digest, CommitAttestation, CommitSigningCert, IrohEndpointId, KeyId, SpaceConfig,
         SpaceGrant, SpaceName, StoreCopyWindow, VcsMode, WorkspaceName,
     },
     ports::ObjectStore,
@@ -16,6 +20,7 @@ use space_core::{
 };
 use space_nfs::{EncryptedLocalStore, NfsServerHandle, SpaceVfs};
 use std::{collections::BTreeMap, path::PathBuf, sync::Arc};
+use tokio::time::Instant;
 
 #[derive(Default)]
 pub(super) struct DaemonState {
@@ -78,7 +83,14 @@ pub(super) struct LocalState {
 pub(super) struct AttachedSpace {
     pub(super) config: SpaceConfig,
     pub(super) grant: SpaceGrant,
+    /// Keys of the newest generation that this host has received, and of all before it.
     pub(super) subkeys: AttachSubkeys,
+    /// The access record that has taken effect here.
+    pub(super) followed: Arc<Followed>,
+    /// Its revocations, by which stored records are judged.
+    pub(super) known: KnownAccess,
+    /// Where the access record is read.
+    pub(super) source: Arc<AccessSource>,
     pub(super) default_vcs: VcsMode,
     pub(super) ignore: SpaceIgnore,
     /// Copy windows of the manifest that was verified at the last attach.
@@ -97,14 +109,34 @@ pub(super) struct AttachedSpace {
     pub(super) attestations_by_payload: BTreeMap<Blake3Digest, OwnRecord<CommitAttestation>>,
     /// `updated_at` of the presence record this run stored last.
     pub(super) presence_updated_at: Option<u64>,
+    /// Key generation in that record.
+    pub(super) presence_key_id: KeyId,
+    /// When storing a presence with a new generation was tried last.
+    pub(super) presence_tried_at: Option<Instant>,
+}
+
+/// Why a grant gives no access any more.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum GrantEnd {
+    Expired { expires_at: u64 },
+    Revoked { revoked_at: u64 },
+}
+
+impl GrantEnd {
+    pub(super) const fn refusal(self, now: u64) -> SpaceError {
+        match self {
+            Self::Expired { expires_at } => SpaceError::GrantExpired { expires_at, now },
+            Self::Revoked { revoked_at } => SpaceError::GrantRevoked { revoked_at },
+        }
+    }
 }
 
 /// All that is kept of a Space whose grant has ended. No key is among it, except for a moment
 /// that of the local store, which is locked once the mount is gone.
 pub(super) struct SuspendedSpace {
     pub(super) config: SpaceConfig,
-    /// When the last grant ended.
-    pub(super) expires_at: u64,
+    /// How the last grant ended.
+    pub(super) ended: GrantEnd,
     pub(super) mountpoint: Option<PathBuf>,
     pub(super) local: LocalState,
     /// Leases without their commit-signing keys. The next flush continues from them.
@@ -118,10 +150,7 @@ pub(super) struct SuspendedSpace {
 impl SuspendedSpace {
     /// Why nothing can be done with the Space until it is attached again.
     pub(super) const fn refusal(&self, now: u64) -> SpaceError {
-        SpaceError::GrantExpired {
-            expires_at: self.expires_at,
-            now,
-        }
+        self.ended.refusal(now)
     }
 }
 
@@ -134,6 +163,7 @@ impl AttachedSpace {
             root_public_key: &subkeys.root_public_key,
             keys: &subkeys.domain_keys,
             store_copies: &self.store_copies,
+            access: &self.known,
         }
     }
 
@@ -159,14 +189,55 @@ impl AttachedSpace {
             .ok_or_else(|| no_active_lease(workspace))
     }
 
+    /// How the grant has ended at `now`, if it has.
+    pub(super) fn grant_end(&self, now: u64) -> Option<GrantEnd> {
+        let expires_at = self.grant.expires_at;
+        let revoked_at = self.known.revocations().ended_at(&self.grant);
+        revoked_at
+            .map(|revoked_at| GrantEnd::Revoked { revoked_at })
+            .or_else(|| (now >= expires_at).then_some(GrantEnd::Expired { expires_at }))
+    }
+
+    /// Fail with `GrantRevoked` if the access record ends the grant.
+    pub(super) fn check_not_revoked(&self) -> Result<()> {
+        self.known.revocations().check_grant(&self.grant)
+    }
+
+    /// Check the whole grant again at `now`.
+    pub(super) fn verify_grant(&self, now: u64) -> Result<()> {
+        let (id, root) = (&self.config.space_id, &self.subkeys.root_public_key);
+        verify_space_grant(&self.grant, id, root, self.known.revocations(), now)
+    }
+
+    /// Tell Git which of the certificates of this daemon to trust.
+    pub(super) fn publish_allowed_signers(&self) -> Result<()> {
+        let certs = self.certs_by_id.values().map(|own| own.record.clone());
+        let certs: Vec<CommitSigningCert> = certs.collect();
+        let revocations = self.known.revocations();
+        self.vfs.update_allowed_signers(&certs, revocations)
+    }
+
+    /// Keys of a live grant. They may be of an older generation than the current one.
     pub(super) fn require_live_subkeys(&self, now: u64) -> Result<&AttachSubkeys> {
-        if now >= self.grant.expires_at {
-            return Err(SpaceError::GrantExpired {
-                expires_at: self.grant.expires_at,
-                now,
-            });
+        self.grant_end(now)
+            .map_or(Ok(&self.subkeys), |ended| Err(ended.refusal(now)))
+    }
+
+    /// Fail while access records are in conflict or this host lacks the current keys.
+    pub(super) fn check_writable(&self) -> Result<()> {
+        self.followed.check_no_conflict()?;
+        let key_id = self.followed.state().key_id();
+        if self.subkeys.domain_keys.key_id != key_id {
+            return Err(SpaceError::KeysNotDelivered { key_id });
         }
-        Ok(&self.subkeys)
+        Ok(())
+    }
+
+    /// Keys of a live grant with which something may be stored now.
+    pub(super) fn current_subkeys(&self, now: u64) -> Result<&AttachSubkeys> {
+        let subkeys = self.require_live_subkeys(now)?;
+        self.check_writable()?;
+        Ok(subkeys)
     }
 
     /// Whether the Space is where it was asked to be. One without a mountpoint always is.

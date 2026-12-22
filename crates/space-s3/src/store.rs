@@ -12,8 +12,11 @@ use aws_sdk_s3::{
     Client,
 };
 use space_core::{
-    crypto::s3_keys,
-    ports::{ObjectData, ObjectMeta, ObjectStore, PutCondition, StoredRecord},
+    limits::ACCESS_RECORD_BYTES_MAX,
+    ports::{
+        Conditional, ConditionalObject, ObjectData, ObjectMeta, ObjectStore, PutCondition,
+        StoredRecord,
+    },
     RecordTimeReason, Result, SpaceError,
 };
 
@@ -197,6 +200,20 @@ async fn read_body(body: ByteStream) -> Result<Vec<u8>> {
     Ok(collected.into_bytes().to_vec())
 }
 
+/// Read a body up to the first byte beyond `ACCESS_RECORD_BYTES_MAX`.
+async fn read_bounded_body(mut body: ByteStream) -> Result<Vec<u8>> {
+    let mut bytes = Vec::new();
+    while let Some(chunk) = body.next().await {
+        bytes.extend_from_slice(&chunk.map_err(|e| SpaceError::storage(S3_PROVIDER, e))?);
+        if bytes.len() > ACCESS_RECORD_BYTES_MAX {
+            bytes.truncate(ACCESS_RECORD_BYTES_MAX + 1);
+            break;
+        }
+    }
+    assert!(bytes.len() <= ACCESS_RECORD_BYTES_MAX + 1);
+    Ok(bytes)
+}
+
 fn http_status<E>(err: &SdkError<E, aws_smithy_runtime_api::http::Response>) -> Option<u16> {
     match err {
         SdkError::ServiceError(se) => Some(se.raw().status().as_u16()),
@@ -266,26 +283,43 @@ impl ObjectStore for S3ObjectStore {
         }))
     }
 
-    async fn server_time_unix(&self) -> Result<u64> {
-        let key = s3_keys::manifest();
+    async fn get_if_changed(&self, key: &str, etag: Option<&str>) -> Result<Conditional> {
         let full_key = self.full_key(key)?;
         let date = DateCapture::default();
-        let sent = self
-            .client
-            .head_object()
-            .bucket(&self.bucket)
-            .key(&full_key)
-            .customize()
-            .interceptor(date.clone())
-            .send()
-            .await;
-        // A missing manifest is answered with a time as well. Any other failure says nothing.
-        if let Err(err) = sent {
-            if http_status(&err) != Some(404) {
-                return Err(SpaceError::storage(S3_PROVIDER, err));
-            }
+        let request = self.client.get_object().bucket(&self.bucket).key(&full_key);
+        let request = request.set_if_none_match(etag.map(str::to_owned));
+        let sent = request.customize().interceptor(date.clone()).send().await;
+        // "Not modified" and a missing object are answered with a time as well.
+        let unchanged = sent.as_ref().err().and_then(http_status) == Some(304);
+        if unchanged && etag.is_none() {
+            return Err(bad_response(format!(
+                "S3 answered '{key}' with 304 unasked"
+            )));
         }
-        store_time_unix(date.last().as_ref(), "Date", key)
+        let found = if unchanged { None } else { found(sent)? };
+        let store_time_unix = store_time_unix(date.last().as_ref(), "Date", key)?;
+        let object = match found {
+            _ if unchanged => ConditionalObject::Unchanged,
+            None => ConditionalObject::Absent,
+            Some(resp) => {
+                let missing = || bad_response(format!("S3 GET '{key}' response missing ETag"));
+                let found_etag = resp.e_tag().ok_or_else(missing)?.to_owned();
+                let bytes = read_bounded_body(resp.body).await?;
+                // A store that ignores the condition sends the same object again.
+                if etag == Some(found_etag.as_str()) {
+                    ConditionalObject::Unchanged
+                } else {
+                    ConditionalObject::Found(ObjectData {
+                        bytes,
+                        etag: found_etag,
+                    })
+                }
+            }
+        };
+        Ok(Conditional {
+            store_time_unix,
+            object,
+        })
     }
 
     async fn get_range(

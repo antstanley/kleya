@@ -28,8 +28,9 @@ pub async fn run(
     let never_paired = matches!(outcome, Err(Error::ConfigInvalid { .. }));
     if !never_paired && space::any_space_configured() {
         output::hint(format_args!(
-            "the Space grants of node '{}' stay valid until they expire; \
-             kleya node revoke does not end them",
+            "kleya node revoke does not end the Space grants of node '{0}', which are valid until \
+             they expire unless revoked separately; for each Space, run: \
+             kleya space revoke <space> --node {0}",
             binding.host_id
         ));
     }

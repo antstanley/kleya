@@ -1,6 +1,7 @@
 //! Monotonic epoch workspace lease fencing, quarantine publication, and Git ref lock/journal.
 
 use crate::{
+    access::KnownAccess,
     authority::{open_record, put_record, seal_record, AcceptedLease, RecordAuthority},
     crypto::{
         hybrid::HybridSigningKeyPair,
@@ -118,10 +119,16 @@ pub struct FlushStart {
 
 impl FlushStart {
     /// Begin an attempt. Call this before the first upload.
-    pub async fn sample(store: &dyn ObjectStore, workspace: &WorkspaceName) -> Result<Self> {
+    ///
+    /// Fails with `AccessChanged` if `access` is no longer what the store has.
+    pub async fn sample(
+        store: &dyn ObjectStore,
+        access: &KnownAccess,
+        workspace: &WorkspaceName,
+    ) -> Result<Self> {
         Ok(Self {
             workspace: workspace.clone(),
-            at: StoreTime::sample(store).await?,
+            at: StoreTime::sample(store, access).await?,
         })
     }
 
@@ -345,7 +352,7 @@ impl<'a> WorkspaceLeaseManager<'a> {
         let signed_at = StoreTime::of_own_record(lease.updated_at).record_time(key);
         let authority = &self.authority;
         let (id, root) = (&authority.space_id, authority.root_public_key);
-        verify_workspace_lease(&lease, id, root, &signed_at).ok()?;
+        verify_workspace_lease(&lease, id, root, authority.revocations(), &signed_at).ok()?;
         let updated = lease.epoch == current.epoch && lease.holder == current.holder;
         let released = lease.holder.is_none()
             && lease.epoch.checked_sub(1) == Some(current.epoch)
@@ -386,7 +393,7 @@ impl<'a> WorkspaceLeaseManager<'a> {
         replaced: Option<&WorkspaceLease>,
         condition: PutCondition,
     ) -> Result<AcceptedLease> {
-        let time = StoreTime::sample(self.store).await?;
+        let time = StoreTime::sample(self.store, self.authority.access).await?;
         let written = self.publish_at(time, draft, replaced, condition).await?;
         self.save_mark(&written);
         Ok(written)
@@ -420,6 +427,7 @@ impl<'a> WorkspaceLeaseManager<'a> {
             &lease,
             &self.authority.space_id,
             self.authority.root_public_key,
+            self.authority.revocations(),
             &time.record_time(&key),
         )?;
         assert!(replaced.is_none_or(|old| lease.updated_at > old.updated_at));
@@ -666,7 +674,7 @@ impl<'a> WorkspaceLeaseManager<'a> {
             root_snapshot: dirty_snapshot,
         };
         let condition = PutCondition::IfMatch(held.etag().to_owned());
-        let time = StoreTime::sample(self.store).await?;
+        let time = StoreTime::sample(self.store, self.authority.access).await?;
         start.check(time)?;
         let written = self.publish_at(time, draft, Some(current), condition);
         match written.await {
@@ -726,7 +734,7 @@ impl<'a> WorkspaceLeaseManager<'a> {
             reason: format!("workspace '{workspace}' has no lease holder to quarantine for"),
         })?;
         let key = s3_keys::quarantine(self.authority.keys, workspace, fenced.epoch, &holder);
-        let time = StoreTime::sample(self.store).await?;
+        let time = StoreTime::sample(self.store, self.authority.access).await?;
         start.check(time)?;
         let created_at = time.date_record(&key, grant.as_ref(), None)?;
         let quarantine = sign_quarantine_record(
@@ -744,6 +752,7 @@ impl<'a> WorkspaceLeaseManager<'a> {
             &quarantine,
             &self.authority.space_id,
             self.authority.root_public_key,
+            self.authority.revocations(),
             &time.record_time(&key),
         )?;
         let body = seal_record(self.authority.keys, QUARANTINE_AAD, &quarantine)?;
@@ -764,7 +773,7 @@ impl<'a> WorkspaceLeaseManager<'a> {
         uploaded: &[String],
     ) -> Result<()> {
         assert_ne!(uploaded, [""; 0], "a flush uploads at least its `.snap`");
-        let now = StoreTime::sample(self.store).await?;
+        let now = StoreTime::sample(self.store, self.authority.access).await?;
         start.check(now)?;
         let key = s3_keys::workspace_lease(self.authority.keys, &start.workspace);
         now.record_time(&key).check_record(record_time)?;
@@ -862,14 +871,20 @@ impl<'a> GitRefLockManager<'a> {
             self.sign(signer, grant, holder, workspace, time, not_before, ttl)
         };
         let key = s3_keys::git_lock();
-        let (lock, body) = sign(StoreTime::sample(self.store).await?, None)?;
+        let (lock, body) = sign(
+            StoreTime::sample(self.store, self.authority.access).await?,
+            None,
+        )?;
         match put_record(self.store, key, body, PutCondition::IfNoneMatchStar).await {
             Ok(etag) => return Ok(HeldGitLock { lock, etag }),
             Err(SpaceError::AlreadyExists { .. } | SpaceError::PreconditionFailed { .. }) => {}
             Err(e) => return Err(e),
         }
         let old = self.replaceable_lock().await?;
-        let (lock, body) = sign(StoreTime::sample(self.store).await?, old.acquired_at)?;
+        let (lock, body) = sign(
+            StoreTime::sample(self.store, self.authority.access).await?,
+            old.acquired_at,
+        )?;
         let etag = put_record(self.store, key, body, PutCondition::IfMatch(old.etag)).await?;
         assert_eq!(lock.expires_at - lock.acquired_at, GIT_LOCK_TTL_SECONDS);
         Ok(HeldGitLock { lock, etag })
@@ -882,20 +897,25 @@ impl<'a> GitRefLockManager<'a> {
         grant: Option<SpaceGrant>,
         held: &HeldGitLock,
     ) -> Result<HeldGitLock> {
-        self.replace_held(signer, grant, held, GIT_LOCK_TTL_SECONDS)
+        let time = StoreTime::sample(self.store, self.authority.access).await?;
+        self.replace_held(signer, grant, held, time, GIT_LOCK_TTL_SECONDS)
             .await
     }
 
     /// End the lock by storing a record that expires after one second. Fails, and leaves the
     /// successor's lock alone, if it has been taken over.
+    ///
+    /// A newer access record does not prevent this. The operation that finds one starts again
+    /// at once, and would otherwise wait for its own lock.
     pub async fn release(
         &self,
         signer: &HybridSigningKeyPair,
         grant: Option<SpaceGrant>,
         held: &HeldGitLock,
     ) -> Result<()> {
+        let time = StoreTime::sample_only(self.store, self.authority.access.etag()).await?;
         let released = self
-            .replace_held(signer, grant, held, GIT_LOCK_RELEASED_TTL_SECONDS)
+            .replace_held(signer, grant, held, time, GIT_LOCK_RELEASED_TTL_SECONDS)
             .await?;
         assert_eq!(released.lock.expires_at, released.lock.acquired_at + 1);
         Ok(())
@@ -906,10 +926,10 @@ impl<'a> GitRefLockManager<'a> {
         signer: &HybridSigningKeyPair,
         grant: Option<SpaceGrant>,
         held: &HeldGitLock,
+        time: StoreTime,
         ttl_seconds: u64,
     ) -> Result<HeldGitLock> {
         let old = &held.lock;
-        let time = StoreTime::sample(self.store).await?;
         let (holder, not_before) = (old.holder, Some(old.acquired_at));
         let (lock, body) = self.sign(
             signer,
@@ -956,6 +976,7 @@ impl<'a> GitRefLockManager<'a> {
             &lock,
             &self.authority.space_id,
             self.authority.root_public_key,
+            self.authority.revocations(),
             &time.record_time(key),
         )?;
         let body = seal_record(self.authority.keys, GIT_LOCK_AAD, &lock)?;
@@ -988,7 +1009,9 @@ impl<'a> GitRefLockManager<'a> {
             }
             Err(e) => return Err(e),
         };
-        let now = StoreTime::sample(self.store).await?.unix();
+        let now = StoreTime::sample(self.store, self.authority.access)
+            .await?
+            .unix();
         let age = now.saturating_sub(stored_at_unix);
         let lock = lock.map(crate::authority::Accepted::into_record);
         let ended = lock.as_ref().is_some_and(|lock| now >= lock.expires_at);

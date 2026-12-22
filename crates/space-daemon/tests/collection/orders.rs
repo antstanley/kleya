@@ -15,10 +15,10 @@ use std::{
 use tokio::{sync::Semaphore, task::JoinHandle};
 
 /// `SplitMix64`, so that a failing seed can be run again.
-struct Random(u64);
+pub(super) struct Random(pub(super) u64);
 
 impl Random {
-    fn below(&mut self, bound: u64) -> u64 {
+    pub(super) fn below(&mut self, bound: u64) -> u64 {
         self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
         let mut z = self.0;
         z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
@@ -26,21 +26,21 @@ impl Random {
         (z ^ (z >> 31)) % bound
     }
 
-    fn pick<T: Copy>(&mut self, from: &[T]) -> T {
+    pub(super) fn pick<T: Copy>(&mut self, from: &[T]) -> T {
         from[usize::try_from(self.below(from.len() as u64)).unwrap()]
     }
 }
 
 /// Lets a line do only as many requests as it was given.
-struct Gate {
+pub(super) struct Gate {
     permits: Semaphore,
     waiting: AtomicUsize,
     passed: AtomicUsize,
-    cut: AtomicBool,
+    pub(super) cut: AtomicBool,
 }
 
 impl Gate {
-    fn new() -> Arc<Self> {
+    pub(super) fn new() -> Arc<Self> {
         Arc::new(Self {
             permits: Semaphore::new(0),
             waiting: AtomicUsize::new(0),
@@ -49,7 +49,7 @@ impl Gate {
         })
     }
 
-    async fn pass(&self) -> Act {
+    pub(super) async fn pass(&self) -> Act {
         self.waiting.fetch_add(1, Ordering::SeqCst);
         self.permits.acquire().await.unwrap().forget();
         self.waiting.fetch_sub(1, Ordering::SeqCst);
@@ -63,14 +63,14 @@ impl Gate {
 }
 
 /// Something that goes on in the background, one request at a time.
-struct Paused<T> {
-    gate: Arc<Gate>,
-    task: JoinHandle<T>,
+pub(super) struct Paused<T> {
+    pub(super) gate: Arc<Gate>,
+    pub(super) task: JoinHandle<T>,
 }
 
 impl<T> Paused<T> {
     /// Allow `count` requests and wait until the next one is held back or the task has ended.
-    async fn advance(&self, count: usize) {
+    pub(super) async fn advance(&self, count: usize) {
         let target = self.gate.passed.load(Ordering::SeqCst) + count;
         self.gate.permits.add_permits(count);
         let held = || {
@@ -82,7 +82,7 @@ impl<T> Paused<T> {
         }
     }
 
-    async fn finish(self) -> T {
+    pub(super) async fn finish(self) -> T {
         self.gate.permits.add_permits(1 << 20);
         self.task.await.unwrap()
     }
@@ -242,7 +242,7 @@ impl World {
         self.hosts[host].line.clear();
         self.log.push(format!("flush {host} ended {result:?}"));
         if crash {
-            self.restart(host).await;
+            Box::pin(self.restart(host)).await;
             return;
         }
         match result {
@@ -255,8 +255,8 @@ impl World {
                 }
                 // After hydrating again its files are unmodified ones, which it carries.
                 if self.random.below(2) == 0 {
-                    self.restart(host).await;
-                    self.attach(host).await;
+                    Box::pin(self.restart(host)).await;
+                    Box::pin(self.attach(host)).await;
                 }
             }
             Err(SpaceError::LeaseFenced { .. }) => {
@@ -471,9 +471,9 @@ impl World {
 const WORLDS: u64 = 24;
 const STEPS: usize = 60;
 
-fn seeds() -> std::ops::Range<u64> {
+pub(super) fn seeds(default: std::ops::Range<u64>) -> std::ops::Range<u64> {
     let Ok(given) = std::env::var("KLEYA_TEST_ORDERS") else {
-        return 0..WORLDS;
+        return default;
     };
     let (first, end) = given.split_once("..").unwrap();
     first.parse().unwrap()..end.parse().unwrap()
@@ -483,7 +483,7 @@ fn seeds() -> std::ops::Range<u64> {
 async fn no_order_of_flush_gc_takeover_and_crash_breaks_a_committed_snapshot() {
     let mut running = Vec::new();
     let at_once = Arc::new(Semaphore::new(24));
-    for seed in seeds() {
+    for seed in seeds(0..WORLDS) {
         let turn = Arc::clone(&at_once).acquire_owned().await.unwrap();
         running.push(tokio::spawn(async move {
             let _turn = turn;

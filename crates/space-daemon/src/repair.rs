@@ -8,8 +8,9 @@
 use crate::{
     complete::{missing_chunks, read_snapshot_object},
     git_lock::LockedStore,
+    lease_marks::newer_mark,
     packlets::parse_digest_key,
-    recover::{examine_lease, newer_mark, ExaminedLease, RecoverContext},
+    recover::{examine_lease, ExaminedLease, RecoverContext},
     snapshot_sync::{empty_workspace_digest, open_named_snapshot},
     worker::{escape_control, lock_signer},
 };
@@ -33,7 +34,7 @@ use space_core::{
         WorkspaceLease, WorkspaceName,
     },
     ports::{LeaseMarkStore, ObjectMeta, ObjectStore, PutCondition},
-    record_time::StoreTime,
+    record_time::{RecordTime, StoreTime},
     Result, SpaceError,
 };
 use std::collections::{BTreeMap, BTreeSet};
@@ -175,9 +176,12 @@ impl Candidate {
 /// What the store and the marks say about the workspace.
 struct Evidence {
     lease: ExaminedLease,
-    host: Option<LeaseMark>,
-    given: Option<LeaseMark>,
-    /// The newer of the two marks.
+    /// Marks of this host, of the access record, and the given one.
+    marks: [Option<LeaseMark>; 3],
+    /// Mark whose snapshot is tried first: the operator's choice counts, also if there is a
+    /// newer one.
+    first: Option<LeaseMark>,
+    /// The newest of the marks.
     mark: Option<LeaseMark>,
     /// Whether the lease passes every rule except completeness.
     passes_marks: bool,
@@ -197,6 +201,21 @@ impl Evidence {
         found.map(space_core::authority::Accepted::record)
     }
 
+    /// Marks whose snapshots are tried before the one of the stored lease.
+    ///
+    /// The snapshot of the first can be gone, or come from a member that stored it after its
+    /// grant was revoked. The next one that is not older than an acceptable lease then counts.
+    fn marks_to_try(&self) -> Vec<LeaseMark> {
+        let lease = self.accepted().map(LeaseMark::of);
+        let is_newer = |mark: &LeaseMark| lease.is_none_or(|lease| mark.is_newer_than(&lease));
+        let mut rest: Vec<LeaseMark> = self.marks.into_iter().flatten().collect();
+        rest.retain(|mark| Some(*mark) != self.first && is_newer(mark));
+        rest.sort_by_key(|mark| std::cmp::Reverse((mark.epoch, mark.updated_at)));
+        let marks: Vec<LeaseMark> = self.first.into_iter().chain(rest).collect();
+        assert!(marks.len() <= self.marks.len());
+        marks
+    }
+
     /// One above every epoch the workspace is known to have reached.
     fn next_epoch(&self, snapshots: [Option<u64>; 2]) -> Result<u64> {
         let mark = self.mark.map(|mark| mark.epoch);
@@ -213,7 +232,7 @@ impl Evidence {
 
     /// One second after every mark and acceptable lease.
     fn after_all_updates(&self) -> u64 {
-        let marks = [self.host, self.given].into_iter().flatten();
+        let marks = self.marks.into_iter().flatten();
         let lease = self.accepted().map(LeaseMark::of);
         let latest = marks.chain(lease).map(|mark| mark.updated_at).max();
         latest.unwrap_or_default().saturating_add(1)
@@ -288,9 +307,10 @@ impl Planner<'_> {
         let workspace = self.request.workspace;
         let authority = &self.context.authority;
         let lease = examine_lease(self.store, authority, workspace).await?;
-        let host = self.context.marks.mark(workspace)?;
+        let [host, kept] = self.context.marks.both(workspace)?;
+        let known = self.context.marks.mark(workspace)?;
         let given = self.request.given;
-        let mark = newer_mark(host, given);
+        let mark = newer_mark(known, given);
         if mark.is_none() && lease.found.is_err() {
             return Err(SpaceError::Validation {
                 reason: format!(
@@ -305,8 +325,8 @@ impl Planner<'_> {
         });
         Ok(Evidence {
             lease,
-            host,
-            given,
+            marks: [host, kept, given],
+            first: given.or(known),
             mark,
             passes_marks,
         })
@@ -319,13 +339,13 @@ impl Planner<'_> {
         chunks: &mut ChunkTable,
     ) -> Result<Vec<Candidate>> {
         let mut candidates = Vec::new();
-        // The operator's choice counts, also if this host has a newer mark. If the lease passes
-        // both, an old mark must not lead back past newer work.
-        let marked = evidence.given.or(evidence.host);
-        if let Some(mark) = marked.filter(|_| !evidence.passes_marks) {
-            let named = NamedSnapshot::from_mark(self.request.workspace, &mark);
-            let marked = self.open_named(&named, RecoveredSource::Mark, chunks);
-            candidates.extend(marked.await?);
+        // If the lease passes all of them, an old mark must not lead back past newer work.
+        if !evidence.passes_marks {
+            for mark in evidence.marks_to_try() {
+                let named = NamedSnapshot::from_mark(self.request.workspace, &mark);
+                let marked = self.open_named(&named, RecoveredSource::Mark, chunks);
+                candidates.extend(marked.await?);
+            }
         }
         if let Ok(found) = &evidence.lease.found {
             let named = NamedSnapshot::from(found);
@@ -360,10 +380,24 @@ impl Planner<'_> {
         let Some(bytes) = read_snapshot_object(self.store, &digest).await? else {
             return Ok(None);
         };
-        let opened = open_named_snapshot(&self.context.authority, named, &bytes);
+        let time = self.snapshot_time(named).await?;
+        let opened = open_named_snapshot(&self.context.authority, named, time.as_ref(), &bytes);
         let bundle = opened.ok();
         let found = bundle.map(|bundle| candidate(digest, source, &bundle, chunks));
         found.transpose()
+    }
+
+    /// The store's time for a snapshot that only a mark names. An accepted record vouches for
+    /// the others.
+    async fn snapshot_time(&self, named: &NamedSnapshot) -> Result<Option<RecordTime>> {
+        if named.has_record() {
+            return Ok(None);
+        }
+        let key = s3_keys::snapshot(named.digest());
+        let listed = self.store.list(&key).await?;
+        let object = listed.into_iter().find(|meta| meta.key == key);
+        let windows = self.context.authority.store_copies;
+        Ok(object.map(|object| RecordTime::listed(&object, windows)))
     }
 
     /// Open a listed snapshot that no accepted lease or mark vouches for. It counts if its
@@ -389,9 +423,10 @@ impl Planner<'_> {
             root_snapshot: digest,
         };
         let named = NamedSnapshot::from_mark(self.request.workspace, &any_epoch);
-        let opened = open_named_snapshot(&self.context.authority, &named, &bytes);
+        let windows = self.context.authority.store_copies;
+        let time = RecordTime::listed(meta, windows);
+        let opened = open_named_snapshot(&self.context.authority, &named, Some(&time), &bytes);
         let in_time = |bundle: &SnapshotBundle| {
-            let windows = self.context.authority.store_copies;
             let copied = windows.iter().any(|w| w.covers(meta.stored_at_unix));
             stored_by_a_flush(bundle.header.created_at, meta.stored_at_unix, copied)
         };
@@ -522,11 +557,8 @@ impl Planner<'_> {
     ) -> Result<Blake3Digest> {
         let authority = &self.context.authority;
         let tree = self.read_bundle(base).await?.tree_without(&plan.missing)?;
-        let created_at = StoreTime::sample(self.store).await?.date_record(
-            "snapshots/",
-            Some(&lock.grant),
-            None,
-        )?;
+        let time = StoreTime::sample(self.store, authority.access).await?;
+        let created_at = time.date_record("snapshots/", Some(&lock.grant), None)?;
         let header = sign_snapshot_header(
             signer,
             authority.space_id,

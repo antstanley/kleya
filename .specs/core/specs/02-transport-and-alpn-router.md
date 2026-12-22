@@ -100,7 +100,7 @@ The last two rows stand for a flood from many sources, which the limit for each 
 - *A push ends its session.* **Do not park it.** A refused push can leave a body stream open that the next push on that session would mistake for its own.
 - *Mismatch admission limited to two frames.* **`Park` and `InstallCore` only.** The CLI needs the Node's revision and the ability to change it. Other requests keep the revision check.
 - *Role per session, not per peer.* **Store the role with each authenticated connection.** Two hosts can control each other, and a count per peer cannot say which relationship a session proves.
-- *Refuse revoked Nodes on `capability-e2e` too.* **Check the endpoint before the capability's own authentication.** A revoked Node may hold a `SpaceGrant` that has not expired, and would otherwise reopen a session as soon as it was closed.
+- *Refuse revoked Nodes on `capability-e2e` too.* **Check the endpoint before the capability's own authentication.** A revoked Node may hold a `SpaceGrant` that has neither expired nor been revoked, and would otherwise reopen a session as soon as it was closed.
 - *One restricted default, raised later.* **Restrict every incoming connection and raise its limits after authentication.** The ALPN and the source are not proof of identity, so neither can select larger limits at the start.
 - *Dialed connections keep the full limits.* **Restrict only incoming connections and revocation notices.** A Node opens its output streams to the controller that dialed it, and could not do so on a restricted connection.
 - *Evict instead of refusing when a queue is full.* **Drop the oldest entry of the largest source.** Refusing new dials would let a flood lock out the host's own controller.

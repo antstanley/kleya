@@ -4,6 +4,7 @@ use crate::{
     content::ContentStore, hydrate::PackletIndex, limits::SNAPSHOT_TREE_DEPTH_MAX, mesh::Mesh,
 };
 use space_core::{
+    access::KnownAccess,
     authority::{AcceptedLease, NamedSnapshot, RecordAuthority},
     crypto::{
         s3_keys, sign_snapshot_header, verify_snapshot_header, HybridSigningKeyPair,
@@ -20,7 +21,7 @@ use space_core::{
     },
     packlet::PackletBuilder,
     ports::{ObjectStore, PutCondition},
-    record_time::StoreTime,
+    record_time::{RecordTime, StoreTime},
     slices::{route_path, SliceRoute, SpaceIgnore},
     Result, SpaceError,
 };
@@ -216,6 +217,8 @@ pub struct WorkspaceFlushParams<'a> {
     pub signer: &'a HybridSigningKeyPair,
     /// Active writer grant.
     pub grant: &'a SpaceGrant,
+    /// Access record that the flush began with.
+    pub access: &'a KnownAccess,
     /// Derived Space domain subkeys.
     pub keys: &'a SpaceDomainKeys,
     /// Space cryptographic identity.
@@ -277,11 +280,8 @@ pub async fn build_and_upload_workspace_snapshot(
     // Causal Step 2: sign, seal, and upload `.snap` BEFORE updating `WorkspaceLease`.
     // The header is dated only now, after uploads that may have taken a long time.
     let after_held = held.updated_at.saturating_add(1);
-    let created_at = StoreTime::sample(params.store).await?.date_record(
-        "snapshots/",
-        Some(params.grant),
-        Some(after_held),
-    )?;
+    let time = StoreTime::sample(params.store, params.access).await?;
+    let created_at = time.date_record("snapshots/", Some(params.grant), Some(after_held))?;
     let header = sign_snapshot_header(
         params.signer,
         params.space_id,
@@ -506,15 +506,18 @@ pub async fn hydrate_snapshot_into_vfs(
             key: s3_keys::snapshot(snap_digest),
         });
     };
-    let bundle = open_named_snapshot(authority, &named, &bytes)?;
+    let bundle = open_named_snapshot(authority, &named, None, &bytes)?;
     materialize_bundle_into_vfs(vfs, &bundle, rel_root)?;
     Ok(bundle.chunk_digests())
 }
 
 /// Decode a snapshot after checking its digest and its header against the record that names it.
+///
+/// `stored` is the store's time for the snapshot itself, which counts if no record names it.
 pub fn open_named_snapshot(
     authority: &RecordAuthority<'_>,
     named: &NamedSnapshot,
+    stored: Option<&RecordTime>,
     bytes: &[u8],
 ) -> Result<SnapshotBundle> {
     let actual = Blake3Digest::hash(bytes);
@@ -530,6 +533,7 @@ pub fn open_named_snapshot(
         named,
         &authority.space_id,
         authority.root_public_key,
+        stored.map(|time| (authority.revocations(), time)),
     )?;
     Ok(bundle)
 }

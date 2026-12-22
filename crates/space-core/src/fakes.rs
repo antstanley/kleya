@@ -1,10 +1,13 @@
 //! Deterministic in-memory S3 store and multi-geo partition mesh fakes for testing.
 
 use crate::{
+    access::{AccessState, StoredAccess},
+    crypto::SpaceDomainKeys,
     error::{Result, SpaceError},
     model::{ControlFrame, IrohEndpointId, LeaseMark, WorkspaceName},
     ports::{
-        Clock, LeaseMarkStore, ObjectData, ObjectMeta, ObjectStore, PutCondition, StoredRecord,
+        Clock, Conditional, ConditionalObject, LeaseMarkStore, ObjectData, ObjectMeta, ObjectStore,
+        PutCondition, StoredRecord,
     },
     RecordTimeReason,
 };
@@ -16,6 +19,12 @@ use std::{
         Arc, RwLock, RwLockReadGuard, RwLockWriteGuard,
     },
 };
+
+/// Access state of a Space without an access record.
+#[must_use]
+pub fn first_access(keys: &SpaceDomainKeys) -> AccessState {
+    AccessState::accept(None, &StoredAccess::Absent, None, keys).state
+}
 
 /// Deterministic manual clock for testing expiry and strict lease grace windows.
 #[derive(Debug)]
@@ -167,9 +176,21 @@ impl ObjectStore for InMemoryObjectStore {
         }))
     }
 
-    async fn server_time_unix(&self) -> Result<u64> {
+    async fn get_if_changed(&self, key: &str, etag: Option<&str>) -> Result<Conditional> {
         self.check_online()?;
-        Ok(self.clock.now_unix())
+        let guard = self.read_objects()?;
+        let object = match guard.get(key) {
+            None => ConditionalObject::Absent,
+            Some(obj) if etag == Some(obj.etag.as_str()) => ConditionalObject::Unchanged,
+            Some(obj) => ConditionalObject::Found(ObjectData {
+                bytes: obj.bytes.clone(),
+                etag: obj.etag.clone(),
+            }),
+        };
+        Ok(Conditional {
+            store_time_unix: self.clock.now_unix(),
+            object,
+        })
     }
 
     async fn get_range(

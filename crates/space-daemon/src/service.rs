@@ -3,6 +3,7 @@
 //! split-brain fencing/quarantine, memory-only commit signing, and session credentials.
 
 use crate::{
+    access::{saved_access_path, AccessFollower},
     attestations::{journal, upload_journal, PendingAttestation},
     bus::{query_host_endpoint, KleyadSockets},
     content::ContentStore,
@@ -22,18 +23,19 @@ use crate::{
 use base64::{engine::general_purpose::STANDARD as B64, Engine as _};
 use serde::Deserialize;
 use space_core::{
+    access::Revocations,
     authority::{AcceptedLease, COMMIT_CERT_AAD, PEER_PRESENCE_AAD},
     crypto::{
         format_openssh_ed25519_pubkey, open_credentials, s3_keys, sign_commit_signing_cert,
-        sign_commit_sshsig_and_attest, sign_peer_presence, verify_space_grant, AttachSubkeys,
-        HybridSigningKeyPair, MlKem768KeyPair,
+        sign_commit_sshsig_and_attest, sign_peer_presence, AttachSubkeys, HybridSigningKeyPair,
+        MlKem768KeyPair, SpaceDomainKeys,
     },
     leases::{FlushOutcome, FlushStart},
     limits::FLUSH_COMMIT_ATTEMPTS_MAX,
     model::{
         worker::validate_rev, AuthorIdentity, Blake3Digest, CommitAttestation, CommitSigningCert,
-        CommitVcs, ControlFrame, IrohEndpointId, LeaseMode, SealedCredentials, SliceKind,
-        SpaceConfig, SpaceIpcErrorCode, SpaceIpcRequest, SpaceIpcResponse, SpaceName,
+        CommitVcs, ControlFrame, IrohEndpointId, KeyId, LeaseMode, SealedCredentials, SliceKind,
+        SpaceConfig, SpaceGrant, SpaceIpcErrorCode, SpaceIpcRequest, SpaceIpcResponse, SpaceName,
         WorkspaceName,
     },
     ports::{Clock, ObjectStore, PutCondition},
@@ -80,6 +82,9 @@ pub const fn error_code(err: &SpaceError) -> SpaceIpcErrorCode {
         SpaceError::LeaseFenced { .. } => SpaceIpcErrorCode::Fenced,
         SpaceError::Unauthorized { .. }
         | SpaceError::GrantExpired { .. }
+        | SpaceError::GrantRevoked { .. }
+        | SpaceError::AccessRecordRejected { .. }
+        | SpaceError::KeysNotDelivered { .. }
         | SpaceError::SignatureInvalid { .. }
         | SpaceError::RecordTimeRejected { .. }
         | SpaceError::LeaseRolledBack { .. } => SpaceIpcErrorCode::Unauthorized,
@@ -97,6 +102,8 @@ pub const fn error_code(err: &SpaceError) -> SpaceIpcErrorCode {
         | SpaceError::IntegrityMismatch { .. }
         | SpaceError::FlushIncomplete { .. }
         | SpaceError::GcStopped { .. }
+        | SpaceError::UnknownKeyId { .. }
+        | SpaceError::AccessChanged
         | SpaceError::Io(_) => SpaceIpcErrorCode::Io,
     }
 }
@@ -130,10 +137,12 @@ pub(crate) async fn build_object_store(
     Ok(Arc::new(store))
 }
 
+mod access;
 mod attach;
 mod state;
 mod teardown;
 
+use access::AccessAttempts;
 use attach::AttachRequest;
 use state::{not_attached, AttachedSpace, DaemonState, SpaceState};
 
@@ -182,6 +191,16 @@ struct CommitSigner {
     cert: CommitSigningCert,
 }
 
+impl CommitSigner {
+    /// Whether what it signs at `now` can be verified. A member that was revoked and attached
+    /// again may still have a certificate with its former grant.
+    fn is_valid(&self, now: u64, revocations: &Revocations) -> bool {
+        let grant = self.cert.grant.as_ref();
+        let has_ended = grant.is_some_and(|grant| revocations.ended_at(grant).is_some());
+        now < self.cert.expires_at && !has_ended
+    }
+}
+
 struct ActiveLease {
     /// Lease this host stored last, which the next flush replaces.
     held: AcceptedLease,
@@ -201,6 +220,14 @@ struct ActiveLease {
 struct OwnRecord<T> {
     record: T,
     time: RecordTime,
+}
+
+/// What this host's presence record is made from.
+struct PresenceOf<'a> {
+    store: &'a dyn ObjectStore,
+    keys: &'a SpaceDomainKeys,
+    grant: &'a SpaceGrant,
+    leased_workspaces: Vec<WorkspaceName>,
 }
 
 /// Result of one attempt to flush a workspace.
@@ -268,6 +295,8 @@ pub struct SpaceDaemon {
     content: Arc<ContentStore>,
     packlet_index: Arc<PackletIndex>,
     hydrator: Arc<MeshHydrator>,
+    /// The access record as this host follows it. Survives re-attachment.
+    access: AccessFollower,
     /// Survives re-attachment, so that commit signing always has a sample to estimate from.
     store_clock: Arc<StoreClock>,
     state: Mutex<DaemonState>,
@@ -291,6 +320,7 @@ impl SpaceDaemon {
             Arc::clone(&mesh),
             Arc::clone(&packlet_index),
         ));
+        let access = AccessFollower::new(saved_access_path(&options.state_dir, &options.space));
         Ok(Arc::new(Self {
             options,
             member_signer,
@@ -299,6 +329,7 @@ impl SpaceDaemon {
             content,
             packlet_index,
             hydrator,
+            access,
             store_clock: Arc::new(StoreClock::default()),
             state: Mutex::new(DaemonState::default()),
         }))
@@ -375,7 +406,7 @@ impl SpaceDaemon {
     /// fencing and quarantining orphaned local edits to `ws/.quarantine/<ws>@epoch-<old>/`
     /// if S3 returns HTTP `412 Precondition Failed`.
     pub async fn flush_workspace(&self, workspace: &WorkspaceName) -> Result<Blake3Digest> {
-        self.evict_expired_grant_if_needed().await;
+        self.evict_ended_grant_if_needed().await;
         let mut guard = self.state.lock().await;
         let attached = guard.attached_mut(&self.options.space, self.options.clock.now_unix())?;
         self.flush_workspace_locked(attached, workspace).await
@@ -398,7 +429,7 @@ impl SpaceDaemon {
         relay_url: Option<String>,
         direct_addrs: Vec<String>,
     ) -> Result<Arc<PeerClient>> {
-        self.evict_expired_grant_if_needed().await;
+        self.evict_ended_grant_if_needed().await;
         self.mesh.connect_peer(peer, relay_url, direct_addrs).await
     }
 
@@ -435,7 +466,10 @@ impl SpaceDaemon {
     }
 
     async fn dispatch_ipc(&self, req: SpaceIpcRequest) -> Result<SpaceIpcResponse> {
-        self.evict_expired_grant_if_needed().await;
+        // A refresh reads before it waits for the state, and then suspends the Space itself.
+        if !matches!(req, SpaceIpcRequest::RefreshAccess { .. }) {
+            self.evict_ended_grant_if_needed().await;
+        }
         match req {
             SpaceIpcRequest::EnrollInfo { .. } => self.handle_enroll_info().await,
             SpaceIpcRequest::AttachGrant {
@@ -448,7 +482,7 @@ impl SpaceDaemon {
                 lease_mode,
                 ..
             } => {
-                self.handle_attach_grant(AttachRequest {
+                Box::pin(self.handle_attach_grant(AttachRequest {
                     config: *config,
                     grant: *grant,
                     mlkem768_ciphertext_b64,
@@ -456,7 +490,7 @@ impl SpaceDaemon {
                     mountpoint: mountpoint.map(PathBuf::from),
                     workspace,
                     lease_mode,
-                })
+                }))
                 .await
             }
             SpaceIpcRequest::Status { .. } => self.handle_status().await,
@@ -482,6 +516,9 @@ impl SpaceDaemon {
                 sealed, persist_s3, ..
             } => self.handle_install_creds(sealed, persist_s3).await,
             SpaceIpcRequest::RevokeCreds { .. } => self.handle_revoke_creds().await,
+            SpaceIpcRequest::RefreshAccess { key_id, .. } => {
+                self.handle_refresh_access(key_id).await
+            }
         }
     }
 
@@ -506,57 +543,88 @@ impl SpaceDaemon {
 
     /// Publish this host's presence. It only helps peers to connect, so a failure is logged.
     async fn publish_peer_presence(&self, attached: &mut AttachedSpace) {
-        let now = self.options.clock.now_unix();
-        let Ok(subkeys) = attached.require_live_subkeys(now) else {
-            return;
+        let mut attempts = AccessAttempts::default();
+        let published = loop {
+            match self.store_peer_presence(attached).await {
+                Err(err) if attempts.may_repeat(&err) => {}
+                done => break done,
+            }
+            if let Err(err) = self.prepare_write(attached).await {
+                break Err(err);
+            }
         };
-        match self.store_peer_presence(attached, subkeys).await {
-            Ok(updated_at) => attached.presence_updated_at = Some(updated_at),
+        match published {
+            Ok((key_id, updated_at)) => {
+                attached.presence_updated_at = Some(updated_at);
+                attached.presence_key_id = key_id;
+            }
             Err(err) => warn!(error = %err, "peer presence not published"),
         }
     }
 
-    async fn store_peer_presence(
-        &self,
-        attached: &AttachedSpace,
-        subkeys: &AttachSubkeys,
-    ) -> Result<u64> {
-        let key = s3_keys::peer_presence(&subkeys.domain_keys, &attached.host_endpoint);
-        let updated_at = StoreTime::sample(attached.store.as_ref())
-            .await?
-            .date_record(&key, Some(&attached.grant), attached.presence_updated_at)?;
-        let presence = sign_peer_presence(
-            &self.member_signer,
-            attached.config.space_id,
-            attached.host_endpoint,
-            Some(attached.grant.clone()),
-            None,
-            Vec::new(),
-            attached
-                .leases
-                .keys()
-                .filter(|workspace| attached.grant.allows_workspace_write(workspace))
+    async fn store_peer_presence(&self, attached: &AttachedSpace) -> Result<(KeyId, u64)> {
+        let keys = &attached
+            .current_subkeys(self.options.clock.now_unix())?
+            .domain_keys;
+        let grant = &attached.grant;
+        let writable = attached.leases.keys();
+        let presence = PresenceOf {
+            store: attached.store.as_ref(),
+            keys,
+            grant,
+            leased_workspaces: writable
+                .filter(|workspace| grant.allows_workspace_write(workspace))
                 .cloned()
                 .collect(),
+        };
+        let time = StoreTime::sample(presence.store, &attached.known).await?;
+        let before = attached.presence_updated_at;
+        let updated_at = self.put_presence(presence, time, before).await?;
+        Ok((keys.key_id, updated_at))
+    }
+
+    /// Sign this host's presence at `time`, after the one from `before`, and store it.
+    async fn put_presence(
+        &self,
+        presence: PresenceOf<'_>,
+        time: StoreTime,
+        before: Option<u64>,
+    ) -> Result<u64> {
+        let (store, keys, grant) = (presence.store, presence.keys, presence.grant);
+        let key = s3_keys::peer_presence(keys, &grant.member);
+        let updated_at = time.date_record(&key, Some(grant), before)?;
+        let signed = sign_peer_presence(
+            &self.member_signer,
+            grant.space_id,
+            grant.member,
+            Some(grant.clone()),
+            None,
+            Vec::new(),
+            presence.leased_workspaces,
+            keys.key_id,
+            self.with_encapsulation_key(MlKem768KeyPair::encapsulation_key_b64)?,
             updated_at,
         )?;
-        put_sealed(
-            attached.store.as_ref(),
-            &subkeys.domain_keys,
-            &key,
-            PEER_PRESENCE_AAD,
-            &presence,
-            PutCondition::Unconditional,
-        )
-        .await?;
+        let any = PutCondition::Unconditional;
+        put_sealed(store, keys, &key, PEER_PRESENCE_AAD, &signed, any).await?;
         Ok(updated_at)
     }
 
     /// Store the commit attestations that wait in the journal, dropping the ones that are too
     /// late to verify.
     async fn upload_attestations(&self, attached: &mut AttachedSpace) -> Result<()> {
+        let mut attempts = AccessAttempts::default();
+        loop {
+            match self.try_upload_attestations(attached).await {
+                Err(err) if attempts.may_repeat(&err) => self.prepare_write(attached).await?,
+                done => return done,
+            }
+        }
+    }
+
+    async fn try_upload_attestations(&self, attached: &mut AttachedSpace) -> Result<()> {
         let now = self.options.clock.now_unix();
-        let keys = attached.require_live_subkeys(now)?.domain_keys.clone();
+        let keys = attached.current_subkeys(now)?.domain_keys.clone();
         let own = &mut attached.attestations_by_payload;
         let discard = |payload: &Blake3Digest| {
             own.remove(payload);
@@ -564,6 +632,7 @@ impl SpaceDaemon {
         upload_journal(
             attached.store.as_ref(),
             &keys,
+            &attached.known,
             &attached.local.store,
             discard,
         )
@@ -603,9 +672,8 @@ impl SpaceDaemon {
         attached: &mut AttachedSpace,
         workspace: &WorkspaceName,
     ) -> Result<Blake3Digest> {
-        let now = self.options.clock.now_unix();
-        let held = attached.active_lease(workspace)?.held.clone();
-        let subkeys = attached.require_live_subkeys(now)?.clone();
+        attached.active_lease(workspace)?;
+        self.prepare_write(attached).await?;
         if !attached.grant.allows_workspace_write(workspace) {
             return Err(SpaceError::Unauthorized {
                 reason: format!(
@@ -614,16 +682,12 @@ impl SpaceDaemon {
                 ),
             });
         }
-        verify_space_grant(
-            &attached.grant,
-            &attached.config.space_id,
-            &subkeys.root_public_key,
-            now,
-        )?;
+        attached.verify_grant(self.options.clock.now_unix())?;
         // Nothing is uploaded over a bucket that has gone back to an older lease.
+        let held = &attached.active_lease(workspace)?.held;
         let current = attached
-            .lease_manager(&subkeys)
-            .check_held(&self.member_signer, &held)
+            .lease_manager(&attached.subkeys)
+            .check_held(&self.member_signer, held)
             .await?;
         attached.active_lease_mut(workspace)?.held = current;
         // Commits must be verifiable by the time others see them.
@@ -631,13 +695,21 @@ impl SpaceDaemon {
 
         let mut last_reason = String::new();
         for attempt in 1..=FLUSH_COMMIT_ATTEMPTS_MAX {
-            match self.try_flush(attached, &subkeys, workspace).await? {
-                FlushAttempt::Confirmed(snapshot) => return Ok(snapshot),
-                FlushAttempt::Repeat(reason) => {
-                    warn!(%workspace, attempt, %reason, "flush has to be repeated");
-                    last_reason = reason;
+            // Each attempt uses the keys and revocations that are current when it starts.
+            self.prepare_write(attached).await?;
+            let now = self.options.clock.now_unix();
+            let subkeys = attached.current_subkeys(now)?.clone();
+            let reason = match self.try_flush(attached, &subkeys, workspace).await {
+                Ok(FlushAttempt::Confirmed(snapshot)) => return Ok(snapshot),
+                Ok(FlushAttempt::Repeat(reason)) => reason,
+                // The keys of an object may have come with a record that is not read yet.
+                Err(err @ (SpaceError::AccessChanged | SpaceError::UnknownKeyId { .. })) => {
+                    err.to_string()
                 }
-            }
+                Err(err) => return Err(err),
+            };
+            warn!(%workspace, attempt, %reason, "flush has to be repeated");
+            last_reason = reason;
         }
         Err(SpaceError::FlushIncomplete {
             workspace: workspace.clone(),
@@ -652,7 +724,7 @@ impl SpaceDaemon {
         subkeys: &AttachSubkeys,
         workspace: &WorkspaceName,
     ) -> Result<FlushAttempt> {
-        let start = FlushStart::sample(attached.store.as_ref(), workspace).await?;
+        let start = FlushStart::sample(attached.store.as_ref(), &attached.known, workspace).await?;
         let active = attached.active_lease_mut(workspace)?;
         active.seq = active.seq.saturating_add(1);
         let held = active.held.clone();
@@ -676,7 +748,8 @@ impl SpaceDaemon {
                 attached.active_lease_mut(workspace)?.held = (*lease).clone();
                 let manager = attached.lease_manager(subkeys);
                 let updated_at = lease.lease().updated_at;
-                if let Err(err) = manager.confirm(&start, updated_at, &new.objects).await {
+                let confirmed = manager.confirm(&start, updated_at, &new.objects).await;
+                if let Err(err) = confirmed.and_then(|()| self.check_same_access(attached)) {
                     return Ok(FlushAttempt::Repeat(err.to_string()));
                 }
                 manager.save_mark(&lease);
@@ -704,7 +777,8 @@ impl SpaceDaemon {
             } => {
                 let manager = attached.lease_manager(subkeys);
                 let created_at = quarantine.created_at;
-                if let Err(err) = manager.confirm(&start, created_at, &new.objects).await {
+                let confirmed = manager.confirm(&start, created_at, &new.objects).await;
+                if let Err(err) = confirmed.and_then(|()| self.check_same_access(attached)) {
                     return Ok(FlushAttempt::Repeat(err.to_string()));
                 }
                 let epoch = quarantine.fenced_epoch;
@@ -733,6 +807,7 @@ impl SpaceDaemon {
             content: &self.content,
             signer: &self.member_signer,
             grant: &attached.grant,
+            access: &attached.known,
             keys: &subkeys.domain_keys,
             space_id: attached.config.space_id,
             held,
@@ -763,9 +838,7 @@ impl SpaceDaemon {
         let epoch = again.lease().epoch;
         attached.active_lease_mut(workspace)?.held = again;
         if attached.config.commit_signing {
-            let signer = self
-                .mint_commit_signer(attached, subkeys, workspace, epoch)
-                .await?;
+            let signer = self.mint_commit_signer(attached, workspace, epoch).await?;
             attached.active_lease_mut(workspace)?.commit_signer = Some(signer);
         }
         Ok(())
@@ -843,18 +916,18 @@ impl SpaceDaemon {
         workspace: &WorkspaceName,
         final_snapshot: Blake3Digest,
     ) -> Result<()> {
-        let now = self.options.clock.now_unix();
-        let subkeys = attached.require_live_subkeys(now)?;
-        attached
-            .lease_manager(subkeys)
-            .release(
-                &self.member_signer,
-                Some(attached.grant.clone()),
-                workspace,
-                attached.host_endpoint,
-                final_snapshot,
-            )
-            .await?;
+        let (mut attempts, signer) = (AccessAttempts::default(), &self.member_signer);
+        loop {
+            let now = self.options.clock.now_unix();
+            let manager = attached.lease_manager(attached.current_subkeys(now)?);
+            let (grant, holder) = (Some(attached.grant.clone()), attached.host_endpoint);
+            let released = manager.release(signer, grant, workspace, holder, final_snapshot);
+            match released.await {
+                Err(err) if attempts.may_repeat(&err) => self.prepare_write(attached).await?,
+                Err(err) => return Err(err),
+                Ok(_) => break,
+            }
+        }
         attached.vfs.release_workspace_lease(workspace);
         // Removing ActiveLease drops and zeroizes its memory-only commit-signing key.
         attached.leases.remove(workspace);
@@ -878,13 +951,30 @@ impl SpaceDaemon {
     /// Create the workspace if the bucket has none, else attach to its stored lease.
     async fn take_lease(
         &self,
-        attached: &AttachedSpace,
-        subkeys: &AttachSubkeys,
+        attached: &mut AttachedSpace,
         workspace: &WorkspaceName,
         mode: LeaseMode,
         takeover: bool,
     ) -> Result<AcceptedLease> {
-        let mgr = attached.lease_manager(subkeys);
+        let mut attempts = AccessAttempts::default();
+        loop {
+            let taken = self.try_take_lease(attached, workspace, mode, takeover);
+            match taken.await {
+                Err(err) if attempts.may_repeat(&err) => self.prepare_write(attached).await?,
+                done => return done,
+            }
+        }
+    }
+
+    async fn try_take_lease(
+        &self,
+        attached: &AttachedSpace,
+        workspace: &WorkspaceName,
+        mode: LeaseMode,
+        takeover: bool,
+    ) -> Result<AcceptedLease> {
+        let now = self.options.clock.now_unix();
+        let mgr = attached.lease_manager(attached.current_subkeys(now)?);
         let grant = Some(attached.grant.clone());
         let holder = attached.host_endpoint;
         let signer = &self.member_signer;
@@ -910,15 +1000,31 @@ impl SpaceDaemon {
     async fn mint_commit_signer(
         &self,
         attached: &mut AttachedSpace,
-        subkeys: &AttachSubkeys,
         workspace: &WorkspaceName,
         epoch: u64,
     ) -> Result<CommitSigner> {
+        let mut attempts = AccessAttempts::default();
+        loop {
+            match self.try_mint_signer(attached, workspace, epoch).await {
+                Err(err) if attempts.may_repeat(&err) => self.prepare_write(attached).await?,
+                done => return done,
+            }
+        }
+    }
+
+    async fn try_mint_signer(
+        &self,
+        attached: &mut AttachedSpace,
+        workspace: &WorkspaceName,
+        epoch: u64,
+    ) -> Result<CommitSigner> {
+        let now = self.options.clock.now_unix();
+        let keys = attached.current_subkeys(now)?.domain_keys.clone();
         let key = HybridSigningKeyPair::generate()?;
         let author = resolve_author(&attached.config, workspace)?;
         let cert_id = key.public_key().commit_cert_id()?;
-        let cert_key = s3_keys::commit_cert(&subkeys.domain_keys, &cert_id);
-        let sampled = StoreTime::sample(attached.store.as_ref()).await?;
+        let cert_key = s3_keys::commit_cert(&keys, &cert_id);
+        let sampled = StoreTime::sample(attached.store.as_ref(), &attached.known).await?;
         let issued_at = sampled.date_record(&cert_key, Some(&attached.grant), None)?;
         let expires_at = attached
             .grant
@@ -939,7 +1045,7 @@ impl SpaceDaemon {
         assert_eq!(cert.cert_id, cert_id);
         put_sealed(
             attached.store.as_ref(),
-            &subkeys.domain_keys,
+            &keys,
             &cert_key,
             COMMIT_CERT_AAD,
             &cert,
@@ -951,17 +1057,13 @@ impl SpaceDaemon {
             time: sampled.record_time(&cert_key),
         };
         attached.certs_by_id.insert(cert_id, own);
-        let all_certs: Vec<CommitSigningCert> = attached
-            .certs_by_id
-            .values()
-            .map(|own| own.record.clone())
-            .collect();
-        attached.vfs.update_allowed_signers(&all_certs)?;
+        attached.publish_allowed_signers()?;
         Ok(CommitSigner { key, cert })
     }
 
     /// Return the time at which `workspace` signs now, after replacing a certificate that has
-    /// expired by then. While the store cannot be reached, an expired one ends signing.
+    /// expired by then or whose grant was revoked. While the store cannot be reached, such a
+    /// certificate ends signing.
     async fn ensure_fresh_commit_signer(
         &self,
         attached: &mut AttachedSpace,
@@ -975,29 +1077,43 @@ impl SpaceDaemon {
             return Ok(None);
         }
         let epoch = active.held.lease().epoch;
-        let expires_at = active.commit_signer.as_ref().map(|cs| cs.cert.expires_at);
         let now = self.options.clock.now_unix();
-        let subkeys = attached.require_live_subkeys(now)?.clone();
-        let store = attached.store.as_ref();
-        let time = self.store_clock.signing_time(store).await?;
-        if expires_at.is_some_and(|expires_at| time.unix() < expires_at) {
+        attached.require_live_subkeys(now)?;
+        let time = self.signing_time(attached).await?;
+        let active = attached.active_lease(workspace)?;
+        let signer = active.commit_signer.as_ref();
+        let revocations = attached.known.revocations();
+        if signer.is_some_and(|signer| signer.is_valid(time.unix(), revocations)) {
             return Ok(Some(time));
         }
         if matches!(time, SigningTime::Estimated(_)) {
             return Err(SpaceError::Unauthorized {
                 reason: format!(
-                    "the commit-signing certificate of workspace '{workspace}' has expired and \
-                     the object store cannot be reached to issue a new one"
+                    "the commit-signing certificate of workspace '{workspace}' has expired, \
+                     or its grant was revoked, and the object store cannot be reached to issue a \
+                     new one"
                 ),
             });
         }
-        let fresh = self
-            .mint_commit_signer(attached, &subkeys, workspace, epoch)
-            .await?;
+        let fresh = self.mint_commit_signer(attached, workspace, epoch).await?;
         if let Some(lease) = attached.leases.get_mut(workspace) {
             lease.commit_signer = Some(fresh);
         }
         Ok(Some(time))
+    }
+
+    /// The time at which something is signed now, estimated if the store does not answer soon.
+    ///
+    /// Fails with `GrantRevoked` if the store answers and has a record that ends the grant.
+    async fn signing_time(&self, attached: &mut AttachedSpace) -> Result<SigningTime> {
+        let mut attempts = AccessAttempts::default();
+        loop {
+            let (store, access) = (attached.store.as_ref(), &attached.known);
+            match self.store_clock.signing_time(store, access).await {
+                Err(err) if attempts.may_repeat(&err) => self.refresh_access(attached).await?,
+                done => return done,
+            }
+        }
     }
 
     async fn handle_ws_release(&self, workspace: WorkspaceName) -> Result<SpaceIpcResponse> {
@@ -1071,18 +1187,7 @@ impl SpaceDaemon {
         vcs: CommitVcs,
         payload_b64: &str,
     ) -> Result<SpaceIpcResponse> {
-        let payload = B64
-            .decode(payload_b64)
-            .map_err(|_| SpaceError::Validation {
-                reason: "SignCommit.payload_b64 is not valid base64".into(),
-            })?;
-        if payload.len() > COMMIT_OBJECT_BYTES_MAX {
-            return Err(SpaceError::PayloadTooLarge {
-                kind: "commit payload",
-                bytes: payload.len(),
-                max: COMMIT_OBJECT_BYTES_MAX,
-            });
-        }
+        let payload = decode_commit_payload(payload_b64)?;
         let now = self.options.clock.now_unix();
         let mut guard = self.state.lock().await;
         let attached = guard.attached_mut(&self.options.space, self.options.clock.now_unix())?;
@@ -1109,9 +1214,13 @@ impl SpaceDaemon {
             sign_commit_sshsig_and_attest(&cs.key, &cs.cert, vcs, &payload, None, created_at)?;
         let cert_id = cs.cert.cert_id;
         let payload_blake3 = signed.attestation.payload_blake3;
+        // What ends the grant in the certificate also ends the attestation.
+        let grant = cs.cert.grant.as_ref().unwrap_or(&attached.grant);
         let pending = PendingAttestation {
             attestation: signed.attestation,
             cert_expires_at: cs.cert.expires_at,
+            member: grant.member,
+            revocations: grant.revocations.clone(),
         };
         // The journal comes first: a signature that was handed out must not lose its attestation.
         journal(&attached.local.store, &domain_keys, &pending)?;
@@ -1138,8 +1247,9 @@ impl SpaceDaemon {
     async fn handle_verify_commit(&self, rev: &str) -> Result<SpaceIpcResponse> {
         validate_rev(rev)?;
         let now = self.options.clock.now_unix();
-        let guard = self.state.lock().await;
-        let attached = guard.attached(&self.options.space, self.options.clock.now_unix())?;
+        let mut guard = self.state.lock().await;
+        let attached = guard.attached_mut(&self.options.space, self.options.clock.now_unix())?;
+        self.refresh_access_if_reachable(attached).await?;
         let subkeys = attached.require_live_subkeys(now)?;
         let mountpoint = attached
             .mountpoint
@@ -1163,6 +1273,7 @@ impl SpaceDaemon {
             &raw,
             &attached.config.space_id,
             &subkeys.root_public_key,
+            attached.known.revocations(),
             &records,
         )
         .await?;
@@ -1181,6 +1292,7 @@ impl SpaceDaemon {
         let now = self.options.clock.now_unix();
         let mut guard = self.state.lock().await;
         let attached = guard.attached_mut(&self.options.space, self.options.clock.now_unix())?;
+        self.refresh_access_if_reachable(attached).await?;
         let subkeys = attached.require_live_subkeys(now)?;
         if sealed.space_id != attached.config.space_id {
             return Err(SpaceError::Unauthorized {
@@ -1305,6 +1417,23 @@ fn hex_bytes(bytes: &[u8]) -> String {
         let _ = write!(out, "{b:02x}");
     }
     out
+}
+
+/// Decode the commit in a `SignCommit` request.
+fn decode_commit_payload(payload_b64: &str) -> Result<Vec<u8>> {
+    let payload = B64
+        .decode(payload_b64)
+        .map_err(|_| SpaceError::Validation {
+            reason: "SignCommit.payload_b64 is not valid base64".into(),
+        })?;
+    if payload.len() > COMMIT_OBJECT_BYTES_MAX {
+        return Err(SpaceError::PayloadTooLarge {
+            kind: "commit payload",
+            bytes: payload.len(),
+            max: COMMIT_OBJECT_BYTES_MAX,
+        });
+    }
+    Ok(payload)
 }
 
 #[cfg(test)]

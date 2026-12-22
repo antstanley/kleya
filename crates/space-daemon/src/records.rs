@@ -4,6 +4,7 @@
 use crate::limits::{COMMIT_OBJECT_BYTES_MAX, GIT_TIMEOUT};
 use serde::Serialize;
 use space_core::{
+    access::Revocations,
     authority::{open_record, put_record, seal_record, RecordAuthority, COMMIT_SIG_AAD},
     crypto::{s3_keys, verify_commit_chain, verify_space_manifest, SpaceDomainKeys},
     model::{
@@ -224,6 +225,7 @@ pub async fn verify_commit_object(
     raw: &[u8],
     space_id: &SpaceId,
     root_public_key: &HybridSigningPublicKey,
+    access: &Revocations,
     records: &dyn CommitRecords,
 ) -> Result<(Blake3Digest, AuthorIdentity)> {
     let (payload, sshsig) = split_signed_commit(raw)?;
@@ -248,7 +250,16 @@ pub async fn verify_commit_object(
     let mut last_err = None;
     for armor in &candidates {
         let (cert, att) = ((&cert, &cert_time), (&att, &att_time));
-        match verify_commit_chain(space_id, root_public_key, cert, att, &payload, armor) {
+        let chain = verify_commit_chain(
+            space_id,
+            root_public_key,
+            access,
+            cert,
+            att,
+            &payload,
+            armor,
+        );
+        match chain {
             Ok(()) => return Ok((cert.0.cert_id, cert.0.author.clone())),
             Err(e) => last_err = Some(e),
         }

@@ -1,14 +1,19 @@
 //! Validated domain identifiers, records, wire frames, and IPC envelopes for `kleya-space`.
 
+pub mod access;
 pub mod identifiers;
 pub mod ipc;
 pub mod lease_mark;
 pub mod records;
 pub mod worker;
 
+pub use access::{
+    AccessDetails, AccessLease, AccessMember, BranchKey, KeyDelivery, MemberRevocation,
+    SpaceAccess, SpaceMember, UndeliveredMember, UndeliveredReason,
+};
 pub use identifiers::{
-    AuthorIdentity, Blake3Digest, CommitVcs, GrantRole, IrohEndpointId, KeyStoreKind, LeaseMode,
-    OpId, SliceKind, SpaceId, SpaceName, VcsMode, WorkspaceName,
+    AuthorIdentity, Blake3Digest, CommitVcs, EndpointToken, GrantRole, IrohEndpointId, KeyId,
+    KeyStoreKind, LeaseMode, OpId, SliceKind, SpaceId, SpaceName, VcsMode, WorkspaceName,
 };
 pub use ipc::{SpaceIpcErrorCode, SpaceIpcRequest, SpaceIpcResponse};
 pub use lease_mark::LeaseMark;

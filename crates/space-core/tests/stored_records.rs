@@ -3,28 +3,35 @@
 
 #![allow(clippy::unwrap_used, clippy::panic)]
 
+mod access_support;
+
+use access_support::{heads, next, reading};
 use async_trait::async_trait;
 use space_core::{
+    access::{read_lease, read_presence, AccessState, KnownAccess, MemberFinding},
     authority::{
         seal_record, Accepted, NamedSnapshot, RecordAuthority, COMMIT_CERT_AAD, COMMIT_SIG_AAD,
         GIT_LOCK_AAD, LEASE_AAD, OP_HEAD_AAD, PEER_PRESENCE_AAD, QUARANTINE_AAD, SLICE_ROOT_AAD,
     },
     crypto::{
-        s3_keys, sign_commit_attestation, sign_commit_signing_cert, sign_git_ref_lock,
-        sign_op_head_record, sign_peer_presence, sign_quarantine_record, sign_slice_root,
-        sign_snapshot_header, sign_space_grant, sign_workspace_lease, verify_git_refs_header,
-        verify_snapshot_header, HybridSigningKeyPair, SpaceDomainKeys,
+        open_credentials, s3_keys, seal_credentials, sign_commit_attestation,
+        sign_commit_signing_cert, sign_git_ref_lock, sign_op_head_record, sign_peer_presence,
+        sign_quarantine_record, sign_slice_root, sign_snapshot_header, sign_space_grant,
+        sign_workspace_lease, verify_git_refs_header, verify_snapshot_header, HybridSigningKeyPair,
+        MlKem768KeyPair, SpaceDomainKeys,
     },
-    fakes::{FakeClock, InMemoryLeaseMarks, InMemoryObjectStore},
+    fakes::{first_access, FakeClock, InMemoryLeaseMarks, InMemoryObjectStore},
     leases::{FlushOutcome, FlushStart, GitRefLockManager, WorkspaceLeaseManager},
     merkle::{encode_snapshot, hash_directory, SnapshotBundle},
     model::{
         AuthorIdentity, Blake3Digest, CommitSigningCert, CommitVcs, GrantRole, IrohEndpointId,
-        LeaseMark, LeaseMode, OpId, SliceKind, SnapshotHeader, SpaceGrant, SpaceName,
-        StoreCopyWindow, VcsMode, WorkspaceLease, WorkspaceName,
+        KeyId, LeaseMark, LeaseMode, OpId, PeerPresence, SealedCredentials, SliceKind,
+        SnapshotHeader, SpaceGrant, SpaceName, StoreCopyWindow, UndeliveredReason, VcsMode,
+        WorkspaceLease, WorkspaceName,
     },
     ports::{
-        Clock, LeaseMarkStore, ObjectData, ObjectMeta, ObjectStore, PutCondition, StoredRecord,
+        Clock, Conditional, LeaseMarkStore, ObjectData, ObjectMeta, ObjectStore, PutCondition,
+        StoredRecord,
     },
     record_time::RecordTime,
     RecordTimeReason, Result, SpaceError,
@@ -41,17 +48,20 @@ struct Fixture {
     member: HybridSigningKeyPair,
     endpoint: IrohEndpointId,
     keys: SpaceDomainKeys,
+    known: KnownAccess,
     name: SpaceName,
     ws: WorkspaceName,
 }
 
 impl Fixture {
     fn new() -> Self {
+        let keys = SpaceDomainKeys::derive_from_master(&[0x77; 32], KeyId::FIRST);
         Self {
             root: HybridSigningKeyPair::generate().unwrap(),
             member: HybridSigningKeyPair::generate().unwrap(),
             endpoint: IrohEndpointId::from_bytes([0x5A; 32]),
-            keys: SpaceDomainKeys::derive_from_master(&[0x77; 32]),
+            known: first_access(&keys).known(None),
+            keys,
             name: SpaceName::new("team").unwrap(),
             ws: WorkspaceName::new("agent-1").unwrap(),
         }
@@ -64,12 +74,14 @@ impl Fixture {
             root_public_key: self.root.public_key(),
             keys: &self.keys,
             store_copies,
+            access: &self.known,
         }
     }
 
     fn grant(&self, role: GrantRole, workspaces: &[&WorkspaceName]) -> SpaceGrant {
         sign_space_grant(
             &self.root,
+            &first_access(&self.keys),
             self.endpoint,
             self.member.public_key().clone(),
             role,
@@ -156,6 +168,23 @@ fn stored(bytes: Vec<u8>, stored_at_unix: u64) -> StoredRecord {
 type Judge = Box<dyn Fn(&RecordAuthority<'_>, &StoredRecord) -> Result<()>>;
 
 /// Every record type that is judged by its own timestamp, made at `at` under `grant`.
+fn presence(f: &Fixture, at: u64, grant: Option<SpaceGrant>) -> PeerPresence {
+    let kem = MlKem768KeyPair::generate().unwrap().encapsulation_key_b64();
+    sign_peer_presence(
+        &f.member,
+        f.root.space_id(),
+        f.endpoint,
+        grant,
+        None,
+        vec![],
+        vec![],
+        KeyId::FIRST,
+        kem,
+        at,
+    )
+    .unwrap()
+}
+
 fn sealed_records(f: &Fixture, at: u64, grant: &SpaceGrant) -> Vec<(&'static str, Vec<u8>, Judge)> {
     let (id, keys, some) = (f.root.space_id(), &f.keys, Some(grant.clone()));
     let (digest, coord) = (Blake3Digest::hash(b"snapshot"), SliceKind::Coord);
@@ -187,7 +216,7 @@ fn sealed_records(f: &Fixture, at: u64, grant: &SpaceGrant) -> Vec<(&'static str
         f.endpoint,
         some.clone(),
     );
-    let peer = sign_peer_presence(&f.member, id, f.endpoint, some, None, vec![], vec![], at);
+    let peer = presence(f, at, some);
     let mut out: Vec<(&'static str, Vec<u8>, Judge)> = vec![
         (
             "lease",
@@ -211,7 +240,7 @@ fn sealed_records(f: &Fixture, at: u64, grant: &SpaceGrant) -> Vec<(&'static str
         ),
         (
             "peer-presence",
-            seal_record(keys, PEER_PRESENCE_AAD, &peer.unwrap()).unwrap(),
+            seal_record(keys, PEER_PRESENCE_AAD, &peer).unwrap(),
             Box::new(move |a, r| a.peer_presence(&peer_key, r).map(drop)),
         ),
         (
@@ -287,6 +316,232 @@ fn records_are_judged_by_the_time_at_which_the_store_received_them() {
             }
         }
     }
+}
+
+impl Fixture {
+    /// Revoke the member at `at`, and at the second time too if it is given. Returns the state
+    /// of the Space after each.
+    fn revoke(&mut self, times: &[u64]) -> Vec<AccessState> {
+        let mut states = Vec::new();
+        let mut records = Vec::new();
+        for at in times {
+            let before = heads(&records);
+            let found = reading(&before, *at, &[]);
+            let record = next(&self.root, &before, &found, Some(&self.endpoint)).unwrap();
+            records = vec![record];
+            states.push(heads(&records).single(&self.keys).unwrap());
+        }
+        self.known = states.last().unwrap().known(None);
+        states
+    }
+
+    fn grant_after(&self, access: &AccessState) -> SpaceGrant {
+        let (member, key) = (self.endpoint, self.member.public_key().clone());
+        let (role, root) = (GrantRole::Writer, &self.root);
+        sign_space_grant(root, access, member, key, role, vec![], ISSUED, EXPIRES).unwrap()
+    }
+}
+
+/// What the presence under `key` and the lease of a member with `grant` say at `now`: nothing,
+/// that it can get keys or holds a lease (`Ok`), or why it cannot get keys.
+fn said_of(
+    f: &Fixture,
+    key: &str,
+    grant: Option<&SpaceGrant>,
+    now: u64,
+) -> [Option<std::result::Result<(), UndeliveredReason>>; 2] {
+    let (none, authority) = (heads(&[]), f.authority(&[]));
+    let told = |finding: Option<MemberFinding>| {
+        finding.map(|finding| match finding {
+            MemberFinding::Presence { .. } | MemberFinding::Lease { .. } => Ok(()),
+            MemberFinding::Unusable(member) => Err(member.reason),
+        })
+    };
+    let sealed = seal_record(
+        &f.keys,
+        PEER_PRESENCE_AAD,
+        &presence(f, MID, grant.cloned()),
+    );
+    let presence = stored(sealed.unwrap(), MID);
+    let lease = seal_record(&f.keys, LEASE_AAD, &f.lease(1, MID, grant.cloned()));
+    let (lease, lease_key) = (
+        stored(lease.unwrap(), MID),
+        s3_keys::workspace_lease(&f.keys, &f.ws),
+    );
+    [
+        told(read_presence(&authority, &none, key, &presence, now)),
+        told(read_lease(&authority, &none, &lease_key, &lease, now).member),
+    ]
+}
+
+#[test]
+fn only_a_genuine_grant_can_show_that_a_member_needs_no_keys() {
+    let f = Fixture::new();
+    let key = s3_keys::peer_presence(&f.keys, &f.endpoint);
+    let good = f.grant(GrantRole::Writer, &[]);
+    let live = Some(Ok(()));
+    assert_eq!(said_of(&f, &key, Some(&good), EXPIRES - 1), [live, live]);
+    assert_eq!(said_of(&f, &key, Some(&good), EXPIRES), [None, None]);
+
+    // Whoever can write to the bucket could hide a live member behind one of these.
+    let unreadable = Some(Err(UndeliveredReason::Unreadable));
+    let mut forged = good.clone();
+    forged.expires_at = MID;
+    let said = said_of(&f, &key, Some(&forged), MID);
+    assert_eq!(said, [unreadable, unreadable]);
+    let other = s3_keys::peer_presence(&f.keys, &IrohEndpointId::from_bytes([0x5B; 32]));
+    let copied = said_of(&f, &other, Some(&good), EXPIRES);
+    assert_eq!(copied, [unreadable, None]);
+    // Without a grant nothing says how long the holder is a member.
+    assert_eq!(said_of(&f, &key, None, MID), [unreadable, unreadable]);
+}
+
+#[test]
+fn a_grant_made_after_an_unknown_access_record_is_reported_as_such() {
+    let f = Fixture::new();
+    let key = s3_keys::peer_presence(&f.keys, &f.endpoint);
+    let none = heads(&[]);
+    let hidden = next(&f.root, &none, &reading(&none, ISSUED, &[]), None).unwrap();
+    let hidden = heads(&[hidden]).single(&f.keys).unwrap();
+    let unknown = Some(Err(UndeliveredReason::UnknownKey));
+    let grant = f.grant_after(&hidden);
+    assert_eq!(grant.revocations, []);
+    assert_eq!(said_of(&f, &key, Some(&grant), MID), [unknown, unknown]);
+}
+
+#[test]
+fn a_record_counts_only_if_the_store_had_it_when_its_grant_was_revoked() {
+    let mut f = Fixture::new();
+    let before = f.grant(GrantRole::Writer, &[]);
+    let states = f.revoke(&[MID, MID + 50]);
+    let between = f.grant_after(&states[0]);
+    let after = f.grant_after(&states[1]);
+    assert_eq!((between.revocations.len(), after.revocations.len()), (1, 2));
+    let authority = f.authority(&[]);
+    for (grant, revoked_at) in [
+        (&before, Some(MID)),
+        (&between, Some(MID + 50)),
+        (&after, None),
+    ] {
+        // Every timestamp is earlier than both revocations.
+        let records = sealed_records(&f, MID - 10, grant);
+        assert_eq!(records.len(), 7);
+        for (kind, bytes, judge) in records {
+            for at in [MID - 1, MID, MID + 1, MID + 49, MID + 50, MID + 51] {
+                let result = judge(&authority, &stored(bytes.clone(), at));
+                let accepted = revoked_at.is_none_or(|revoked_at| at <= revoked_at);
+                assert_eq!(result.is_ok(), accepted, "{kind} at {at}: {result:?}");
+                if let Err(err) = result {
+                    let SpaceError::RecordTimeRejected { reason, .. } = err else {
+                        panic!("{kind}: {err}");
+                    };
+                    let revoked_at = revoked_at.unwrap();
+                    let expected = RecordTimeReason::Revoked {
+                        time: at,
+                        revoked_at,
+                    };
+                    assert_eq!(reason, expected, "{kind}");
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn in_a_copied_bucket_the_records_own_time_is_compared_with_the_revocation() {
+    let mut f = Fixture::new();
+    let grant = f.grant(GrantRole::Writer, &[]);
+    f.revoke(&[MID]);
+    let window = [StoreCopyWindow {
+        copied_after: MID + DAY,
+        copied_before: MID + DAY + 100,
+    }];
+    let authority = f.authority(&window);
+    for (dated, accepted) in [(MID - 1, true), (MID, true), (MID + 1, false)] {
+        for (kind, bytes, judge) in sealed_records(&f, dated, &grant) {
+            let result = judge(&authority, &stored(bytes, MID + DAY + 50));
+            assert_eq!(result.is_ok(), accepted, "{kind} dated {dated}: {result:?}");
+        }
+    }
+}
+
+#[test]
+fn an_attestation_must_be_stored_by_the_time_of_the_revocation() {
+    let mut f = Fixture::new();
+    let (key, cert) = f.cert(MID - 100, f.grant(GrantRole::Writer, &[&f.ws]));
+    f.revoke(&[MID]);
+    let authority = f.authority(&[]);
+    let cert_key = s3_keys::commit_cert(&f.keys, &cert.cert_id);
+    let bytes = seal_record(&f.keys, COMMIT_CERT_AAD, &cert).unwrap();
+    let late = authority.commit_cert(&cert_key, &stored(bytes.clone(), MID + 1));
+    assert!(late.is_err());
+    let cert = authority.commit_cert(&cert_key, &stored(bytes, MID - 100));
+    let cert = cert.unwrap();
+    let payload = Blake3Digest::hash(b"payload");
+    let att_key = s3_keys::commit_sig(&f.keys, &payload);
+    for (at, accepted) in [(MID - 1, true), (MID, true), (MID + 1, false)] {
+        let att = sign_commit_attestation(
+            &key,
+            f.root.space_id(),
+            f.ws.clone(),
+            1,
+            cert.record().cert_id,
+            CommitVcs::Git,
+            payload,
+            Blake3Digest::hash(b"sig"),
+            None,
+            MID - 50,
+        );
+        let bytes = seal_record(&f.keys, COMMIT_SIG_AAD, &att.unwrap()).unwrap();
+        let result = authority.attestation(&att_key, &stored(bytes, at), &cert);
+        assert_eq!(result.is_ok(), accepted, "stored at {at}: {result:?}");
+    }
+}
+
+#[test]
+fn a_change_to_the_new_fields_of_presences_and_credentials_breaks_their_signature() {
+    let f = Fixture::new();
+    let kem = || MlKem768KeyPair::generate().unwrap().encapsulation_key_b64();
+    let presence = sign_peer_presence(
+        &f.member,
+        f.root.space_id(),
+        f.endpoint,
+        Some(f.grant(GrantRole::Writer, &[])),
+        None,
+        vec![],
+        vec![],
+        KeyId::FIRST,
+        kem(),
+        MID,
+    );
+    let presence = presence.unwrap();
+    let key = s3_keys::peer_presence(&f.keys, &f.endpoint);
+    let judge = |presence: &PeerPresence| {
+        let bytes = seal_record(&f.keys, PEER_PRESENCE_AAD, presence).unwrap();
+        let judged = f.authority(&[]).peer_presence(&key, &stored(bytes, MID));
+        judged.is_ok()
+    };
+    assert!(judge(&presence));
+    let mut changed = presence.clone();
+    changed.key_id = KeyId::from_bytes([1; 16]);
+    assert!(!judge(&changed));
+    let mut changed = presence;
+    changed.mlkem768_encaps_key_b64 = kem();
+    assert!(!judge(&changed));
+
+    let (root, id) = (&f.root, f.root.space_id());
+    let mut sealed = seal_credentials(&f.keys, root, id, 1, EXPIRES, b"packet").unwrap();
+    assert_eq!(sealed.key_id, KeyId::FIRST);
+    let open =
+        |sealed: &SealedCredentials| open_credentials(&f.keys, root.public_key(), sealed, MID);
+    assert_eq!(open(&sealed).unwrap().as_slice(), b"packet");
+    sealed.key_id = KeyId::from_bytes([1; 16]);
+    // The signature is checked before the key is looked for.
+    let refused = open(&sealed).unwrap_err();
+    assert!(
+        matches!(refused, SpaceError::SignatureInvalid { .. }),
+        "{refused}"
+    );
 }
 
 #[test]
@@ -385,16 +640,18 @@ fn shared_slices_need_a_writer_grant_without_workspaces() {
             .slice_root("roots/union_cas.sealed", &stored(root_bytes, MID))
             .unwrap();
         let named = NamedSnapshot::from(&root);
-        let result = verify_snapshot_header(&header, &named, &id, root_pk);
+        let result = verify_snapshot_header(&header, &named, &id, root_pk, None);
         assert_eq!(result.is_ok(), accepted, "{result:?}");
         // The snapshot of one slice cannot stand in for that of another.
         let coord = f.header(SliceKind::Coord, None, 0, MID, writer.clone());
-        assert!(verify_snapshot_header(&coord, &named, &id, root_pk).is_err());
+        assert!(verify_snapshot_header(&coord, &named, &id, root_pk, None).is_err());
     }
     let record = stored(Vec::new(), MID);
     let time = RecordTime::stored("refs/git_refs.snap", &record, &[]);
     let not_coord = f.header(SliceKind::UnionCas, None, 0, MID, writer);
-    assert!(verify_git_refs_header(&not_coord, &id, root_pk, &time).is_err());
+    assert!(
+        verify_git_refs_header(&not_coord, &id, root_pk, f.known.revocations(), &time).is_err()
+    );
 }
 
 #[test]
@@ -412,7 +669,11 @@ fn a_snapshot_header_must_match_the_record_that_names_it() {
     let leased = SliceKind::LeasedWorkspace;
     let check = |slice, ws: Option<&WorkspaceName>, epoch, at| {
         let header = f.header(slice, ws, epoch, at, grant.clone());
-        verify_snapshot_header(&header, &named, &id, root_pk)
+        let record = stored(Vec::new(), at);
+        let time = RecordTime::stored("snapshots/x.snap", &record, &[]);
+        let judged = Some((f.known.revocations(), &time));
+        assert!(verify_snapshot_header(&header, &named, &id, root_pk, None).is_err());
+        verify_snapshot_header(&header, &named, &id, root_pk, judged)
     };
     assert!(check(leased, Some(&f.ws), 5, MID).is_ok());
     assert!(check(leased, Some(&f.ws), 1, MID).is_ok());
@@ -450,7 +711,9 @@ impl Leases {
     }
 
     async fn start(&self) -> FlushStart {
-        FlushStart::sample(&self.store, &self.f.ws).await.unwrap()
+        FlushStart::sample(&self.store, &self.f.known, &self.f.ws)
+            .await
+            .unwrap()
     }
 }
 
@@ -699,8 +962,8 @@ impl ObjectStore for UnclearPut {
     async fn get_record(&self, key: &str) -> Result<Option<StoredRecord>> {
         self.inner.get_record(key).await
     }
-    async fn server_time_unix(&self) -> Result<u64> {
-        self.inner.server_time_unix().await
+    async fn get_if_changed(&self, key: &str, etag: Option<&str>) -> Result<Conditional> {
+        self.inner.get_if_changed(key, etag).await
     }
     async fn get_range(&self, key: &str, start: u64, end: u64) -> Result<Option<Vec<u8>>> {
         self.inner.get_range(key, start, end).await
@@ -768,8 +1031,8 @@ impl ObjectStore for RacingRead<'_> {
         self.marks.save(self.ws, self.newer)?;
         read
     }
-    async fn server_time_unix(&self) -> Result<u64> {
-        self.inner.server_time_unix().await
+    async fn get_if_changed(&self, key: &str, etag: Option<&str>) -> Result<Conditional> {
+        self.inner.get_if_changed(key, etag).await
     }
     async fn get_range(&self, key: &str, start: u64, end: u64) -> Result<Option<Vec<u8>>> {
         self.inner.get_range(key, start, end).await
@@ -826,7 +1089,9 @@ async fn a_flush_goes_on_from_this_hosts_own_newer_lease_and_from_no_other() {
         .unwrap();
     assert_eq!(mgr.check_held(root, &held).await.unwrap(), held);
 
-    let start = FlushStart::sample(&t.store, &t.f.ws).await.unwrap();
+    let start = FlushStart::sample(&t.store, &t.f.known, &t.f.ws)
+        .await
+        .unwrap();
     let flushed = mgr
         .flush_or_fence(root, None, &held, digest(2), &start)
         .await;

@@ -7,7 +7,7 @@ use space_core::{
     leases::{GitRefLockManager, HeldGitLock},
     limits::GIT_LOCK_RENEW_SECONDS,
     model::{worker::WorkerLockAuthority, SpaceGrant},
-    ports::{ObjectData, ObjectMeta, ObjectStore, PutCondition, StoredRecord},
+    ports::{Conditional, ObjectData, ObjectMeta, ObjectStore, PutCondition, StoredRecord},
     Result, SpaceError,
 };
 use std::{
@@ -120,7 +120,7 @@ impl<'a> LockedStore<'a> {
 /// damage to it.
 fn not_renewed(err: SpaceError) -> SpaceError {
     match err {
-        SpaceError::Storage { .. } | SpaceError::Conflict { .. } => err,
+        SpaceError::Storage { .. } | SpaceError::Conflict { .. } | SpaceError::AccessChanged => err,
         other => SpaceError::Conflict {
             reason: format!("refs/git_lock.sealed cannot be renewed: {other}"),
         },
@@ -137,8 +137,8 @@ impl ObjectStore for LockedStore<'_> {
         self.renewing(self.inner.get_record(key)).await
     }
 
-    async fn server_time_unix(&self) -> Result<u64> {
-        self.renewing(self.inner.server_time_unix()).await
+    async fn get_if_changed(&self, key: &str, etag: Option<&str>) -> Result<Conditional> {
+        self.renewing(self.inner.get_if_changed(key, etag)).await
     }
 
     async fn get_range(
@@ -199,5 +199,9 @@ mod tests {
         // An error of the store stays one, so that the command can be repeated.
         let cut = SpaceError::storage("renew", std::io::Error::other("cut"));
         assert!(matches!(not_renewed(cut), SpaceError::Storage { .. }));
+        // And a newer access record is what the command has to deal with.
+        let changed = not_renewed(SpaceError::AccessChanged);
+        assert!(matches!(changed, SpaceError::AccessChanged));
+        assert!(!is_damage(&changed));
     }
 }

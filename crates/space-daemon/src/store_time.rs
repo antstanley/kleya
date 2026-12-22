@@ -6,7 +6,8 @@
 use crate::limits::SIGNING_STORE_TIMEOUT;
 use async_trait::async_trait;
 use space_core::{
-    ports::{ObjectData, ObjectMeta, ObjectStore, PutCondition, StoredRecord},
+    access::KnownAccess,
+    ports::{Conditional, ObjectData, ObjectMeta, ObjectStore, PutCondition, StoredRecord},
     record_time::{RecordTime, StoreTime},
     Result, SpaceError,
 };
@@ -36,11 +37,18 @@ impl StoreClock {
 
     /// Time at which to sign a commit: sampled if the store answers in time, else estimated.
     ///
-    /// `store` must be a [`SampledStore`] of this clock.
-    pub async fn signing_time(&self, store: &dyn ObjectStore) -> Result<SigningTime> {
-        let sampled = tokio::time::timeout(SIGNING_STORE_TIMEOUT, StoreTime::sample(store)).await;
+    /// `store` must be a [`SampledStore`] of this clock. Fails with `AccessChanged` if the store
+    /// answers and no longer has the access record in `access`.
+    pub async fn signing_time(
+        &self,
+        store: &dyn ObjectStore,
+        access: &KnownAccess,
+    ) -> Result<SigningTime> {
+        let sample = StoreTime::sample(store, access);
+        let sampled = tokio::time::timeout(SIGNING_STORE_TIMEOUT, sample).await;
         let err = match sampled {
             Ok(Ok(time)) => return Ok(SigningTime::Sampled(time)),
+            Ok(Err(err @ SpaceError::AccessChanged)) => return Err(err),
             Ok(Err(err)) => err,
             Err(_) => SpaceError::storage(
                 "object-store",
@@ -104,10 +112,10 @@ impl ObjectStore for SampledStore {
         self.inner.get_record(key).await
     }
 
-    async fn server_time_unix(&self) -> Result<u64> {
-        let at_unix = self.inner.server_time_unix().await?;
-        self.clock.record(at_unix);
-        Ok(at_unix)
+    async fn get_if_changed(&self, key: &str, etag: Option<&str>) -> Result<Conditional> {
+        let reply = self.inner.get_if_changed(key, etag).await?;
+        self.clock.record(reply.store_time_unix);
+        Ok(reply)
     }
 
     async fn get_range(
@@ -135,7 +143,11 @@ impl ObjectStore for SampledStore {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use space_core::fakes::{FakeClock, InMemoryObjectStore};
+    use space_core::{
+        crypto::{s3_keys, SpaceDomainKeys},
+        fakes::{first_access, FakeClock, InMemoryObjectStore},
+        model::KeyId,
+    };
     use std::time::Duration;
 
     #[tokio::test(start_paused = true)]
@@ -144,13 +156,15 @@ mod tests {
         let inner = Arc::new(InMemoryObjectStore::new(server.clone()));
         let clock = Arc::new(StoreClock::default());
         let store = SampledStore::new(inner.clone(), Arc::clone(&clock));
+        let keys = SpaceDomainKeys::derive_from_master(&[1; 32], KeyId::FIRST);
+        let access = first_access(&keys).known(None);
 
         inner.set_offline(true);
         assert_eq!(clock.estimate(), None);
-        assert!(clock.signing_time(&store).await.is_err());
+        assert!(clock.signing_time(&store, &access).await.is_err());
 
         inner.set_offline(false);
-        let sampled = clock.signing_time(&store).await.unwrap();
+        let sampled = clock.signing_time(&store, &access).await.unwrap();
         assert!(matches!(sampled, SigningTime::Sampled(_)));
         assert_eq!(sampled.unix(), 1_000);
 
@@ -158,7 +172,15 @@ mod tests {
         inner.set_offline(true);
         server.set(9_000);
         tokio::time::advance(Duration::from_secs(70)).await;
-        let estimated = clock.signing_time(&store).await.unwrap();
+        let estimated = clock.signing_time(&store, &access).await.unwrap();
         assert_eq!(estimated, SigningTime::Estimated(1_070));
+
+        // A store that answers with another access record is not one that cannot be reached.
+        inner.set_offline(false);
+        let any = PutCondition::Unconditional;
+        let put = inner.put(s3_keys::access(), b"record".to_vec(), any);
+        put.await.unwrap();
+        let refused = clock.signing_time(&store, &access).await;
+        assert!(matches!(refused, Err(SpaceError::AccessChanged)));
     }
 }

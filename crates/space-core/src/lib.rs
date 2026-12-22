@@ -11,6 +11,7 @@
     clippy::module_name_repetitions
 )]
 
+pub mod access;
 pub mod authority;
 pub mod chunker;
 pub mod crypto;

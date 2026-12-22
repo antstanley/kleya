@@ -224,6 +224,75 @@ kleya space recover <SPACE> --ws <WS> --mark <MARK>
 
 Then attach the workspace again. `kleya space recover <SPACE>` alone can report no failure there, because that machine may never have seen the newer lease.
 
+## Revoked Space grants and changed keys (exit `2`)
+
+### `this grant was revoked`
+
+The owner of the Space has ended this host's access. The Space is unmounted here. Ask the owner whether you should have access again; they give it with `kleya space mount` or `kleya space attach`.
+
+Edits that were not flushed stay encrypted on this host for as long as its `kleya-spaced` runs. Do not stop or unmount the Space if you need them. After a new grant they go to quarantine, because the workspace has been released meanwhile. See [recovery](#recovery-steps).
+
+### `this host has not received the keys of generation ...`
+
+The keys of the Space were changed and this host was left out, for example because its record in the bucket was damaged or it was attached at the same moment. It can still read what it could read before, and keeps your edits, but cannot store them. On a machine with the root key, attach the Space again, which changes nothing else:
+
+```bash
+kleya space attach <SPACE> --node <NODE>
+# or, if this is that machine
+kleya space mount <SPACE>
+```
+
+### A host cannot get the new keys
+
+`kleya space revoke` and `kleya space rotate-keys` change nothing if a host with access could not get the new keys. The message gives the object key, the Node if this machine knows it, and one of these reasons:
+
+- **`unreadable`:** attach the Space on that host again. If no host uses it any more, delete the object.
+- **`unknown-key`:** an access record is missing. Wait two minutes and repeat the command: a host that has the record puts it back in that time. Otherwise do as for `unreadable`.
+- **`no-presence`:** attach the Space on that host again, or unmount it there.
+- **`over-limit`:** unmount the Space on hosts that no longer need it.
+- **`not-in-record`:** the host attached while the keys were changed. The change is in force. Attach the Space there again.
+
+If the revocation is urgent, repeat the command with `--allow-undelivered` and attach the Space on those hosts again afterwards.
+
+### Access records in conflict
+
+Two machines with the root key have changed the access record without knowing of each other. This happens only if an older record was put back into the bucket, or a newer one was withheld from one of them. Each record may lack a revocation that the other has, so a host that only one of them revokes may have had access until now.
+
+On a machine with the root key, run:
+
+```bash
+kleya space rotate-keys <SPACE>
+```
+
+The new record has the revocations of all the others. A host that the message names, and that should have access, must be attached again. Then run `kleya space members <SPACE>` and check that only the right hosts are listed.
+
+### `the store holds an older record than the one the grant was made from`
+
+The bucket showed the host an older access record than the one that your machine knows. Somebody with access to the bucket may have put the older one back. Run the `kleya space mount` or `kleya space attach` command again: it first stores the newest record that your machine has. If this happens repeatedly, check who can write to the bucket. See [Removing a member](spaces.md#removing-a-member).
+
+### `<name>.access` or `access.signed` cannot be used
+
+A saved access record is damaged, too large or of another Space. The message names the file.
+
+- **`<name>.access`**, on a machine with the root key: do not delete it at once. Follow [A damaged local copy](spaces.md#a-damaged-local-copy).
+- **`access.signed`**, in the state directory of a host's `kleya-spaced`: delete it and attach the Space on that host again. The host then accepts the record in the bucket.
+
+### `no last good lease is known`
+
+A revoked host has replaced the lease of a workspace after it was revoked, and the access record does not say which lease was the last good one.
+
+- If another host has used the workspace, run `kleya space recover <SPACE>` there or read its error message, and run the command from the message with the `--mark` that it prints.
+- If the revoked host had created the workspace, delete the object that the message names. The name is then free, and nothing that others stored is lost.
+
+### `412 Precondition Failed without epoch advance`
+
+A lease of the workspace reached the bucket more than five minutes late, and `kleya space recover --ws` has replaced it meanwhile. This host cannot store its edits, but keeps them.
+
+1. On another host, run `kleya space ws attach <SPACE> <WS> --takeover`.
+2. Wait until this host has moved its edits to quarantine, then take the workspace back here with the same command and follow the [recovery steps](#recovery-steps).
+
+If you have no other host, attach a new workspace on this one and copy your files into it.
+
 ## Incomplete or uncertain Space data (exit `74`)
 
 ### `garbage collection stopped`
@@ -261,9 +330,9 @@ Your edits are not yet safely in the bucket. They are kept on this host. If the 
 
 **Do not unmount with `--force`.** It discards the edits.
 
-### `missing field 'store_copies'` when attaching a Space
+### `missing field 'key_id'` when attaching a Space
 
-The Space was created by an earlier release, whose manifest this release cannot read. Replace it with a new Space:
+The Space was created by an earlier release, whose records this release cannot read. The message can also name `store_copies`. Replace it with a new Space:
 
 1. With the **earlier** release, mount the Space, copy your files out of the mount, push your commits, and unmount.
 2. Update `kleya` and `kleya-spaced`.

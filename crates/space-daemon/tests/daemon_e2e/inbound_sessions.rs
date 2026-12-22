@@ -2,17 +2,26 @@
 //! refuses and ends.
 
 use super::*;
-use space_core::Result;
+use space_core::{
+    access::{AccessChange, AccessHeads, AccessReading, NextAccess},
+    limits::CONTROL_FRAME_BYTES_MAX,
+    Result,
+};
 use space_daemon::{
+    access::CurrentAccess,
     bus::{close_sessions, report_authenticated, DialedSession},
     limits::{HANDSHAKE_TIMEOUT, INBOUND_SESSIONS_MAX},
     wire::{dialer_handshake, PeerAuth, SessionCrypto, ROLE_CONTROL},
 };
-use tokio::{io::AsyncReadExt, net::UnixStream};
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
+    net::UnixStream,
+};
 
 /// Shorter than any deadline of the handshake, after which a session would end by itself.
 const PROMPT: Duration = Duration::from_secs(5);
 const DIALS_MAX: usize = 3;
+const SEED: u8 = 0x51;
 const _: () = assert!(PROMPT.as_secs() < HANDSHAKE_TIMEOUT.as_secs());
 
 /// A Space that one host serves, and a second host whose `kleyad` the test uses itself.
@@ -22,6 +31,7 @@ struct Pair {
     dialing: TestKleyad,
     authority: SpaceAuthority,
     daemon: RunningDaemon,
+    store: Arc<InMemoryObjectStore>,
     clock: Arc<FakeClock>,
 }
 
@@ -30,15 +40,15 @@ impl Pair {
         let tmp = [short_tmp(), short_tmp()];
         let serving = TestKleyad::start(tmp[0].path().join("run")).await;
         let dialing = TestKleyad::start(tmp[1].path().join("run")).await;
-        let authority = SpaceAuthority::new("alpha", 0x51);
+        let authority = SpaceAuthority::new("alpha", SEED);
         let clock = Arc::new(FakeClock::new(SystemClock.now_unix()));
+        let store = InMemoryObjectStore::new(Arc::clone(&clock) as Arc<dyn Clock>);
+        let store = Arc::new(store);
         let daemon = spawn_daemon_with_clock(
             "alpha",
             &serving.run_dir,
             &tmp[0].path().join("state"),
-            Arc::new(InMemoryObjectStore::new(
-                Arc::clone(&clock) as Arc<dyn Clock>
-            )),
+            Arc::clone(&store) as Arc<dyn ObjectStore>,
             Arc::clone(&clock) as Arc<dyn Clock>,
         );
         attach_via_ipc(&daemon, &authority, None).await;
@@ -57,6 +67,7 @@ impl Pair {
             dialing,
             authority,
             daemon,
+            store,
             clock,
         }
     }
@@ -71,6 +82,7 @@ impl Pair {
         let now = self.clock.now_unix();
         let grant = sign_space_grant(
             &self.authority.root,
+            &self.authority.access,
             self.dialing.endpoint_id,
             signer.public_key().clone(),
             GrantRole::Reader,
@@ -79,13 +91,51 @@ impl Pair {
             now + seconds,
         )
         .unwrap();
+        let access = Arc::new(CurrentAccess::default());
+        let revocations = self.authority.access.revocations().clone();
+        access.set(self.authority.keys.key_id, || revocations);
         PeerAuth {
             space_id: self.authority.config.space_id,
             root_public_key: self.authority.root.public_key().clone(),
             grant,
             signer: Arc::new(signer),
             keys: Arc::new(self.authority.keys.clone()),
+            access,
         }
+    }
+
+    /// Store an access record that revokes the member at the dialing host, and let the serving
+    /// host read it.
+    async fn revoke_member(&self) {
+        let SpaceAuthority {
+            root, keys, config, ..
+        } = &self.authority;
+        let heads = AccessHeads::join(None, None, &[], keys);
+        let reading = AccessReading {
+            records: vec![],
+            etag: None,
+            store_time: self.clock.now_unix(),
+            members: vec![],
+            members_total: 0,
+            undelivered: vec![],
+            undelivered_total: 0,
+            leases: vec![],
+        };
+        let change = AccessChange {
+            revoked: Some(&self.dialing.endpoint_id),
+            allow_undelivered: false,
+        };
+        let master = [SEED; 32];
+        let next = NextAccess::prepare(config.space_id, &master, &heads, &reading, change);
+        let record = next.unwrap().sign(root).unwrap().encode().unwrap();
+        let new = PutCondition::IfNoneMatchStar;
+        self.store
+            .put(s3_keys::access(), record, new)
+            .await
+            .unwrap();
+        let daemon = self.daemon.daemon();
+        assert!(daemon.poll_access(true).await);
+        daemon.evict_ended_grant_if_needed().await;
     }
 
     /// Open a session with the Space and its control stream.
@@ -169,7 +219,7 @@ async fn failed_handshake_closes_the_connection_on_kleyad() {
 
     // A member of another Space that knows the route key is refused as well.
     let mut stranger = pair.member(600);
-    stranger.keys = Arc::new(SpaceDomainKeys::derive_from_master(&[9; 32]));
+    stranger.keys = Arc::new(SpaceDomainKeys::derive_from_master(&[9; 32], KeyId::FIRST));
     let refused = tokio::time::timeout(PROMPT, pair.join(&stranger)).await;
     assert!(refused.unwrap().is_err());
     pair.sessions(0).await;
@@ -213,6 +263,62 @@ async fn expired_and_unmounted_sessions_are_closed_on_kleyad() {
     pair.daemon.daemon().mesh().disconnect_all().await;
     pair.sessions(0).await;
     assert!(ends(&mut staying).await);
+    pair.stop().await;
+}
+
+/// The control stream stays silent, so nothing but the access record can end the session.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn sessions_of_a_revoked_member_are_closed_on_kleyad() {
+    let pair = Pair::start().await;
+    let member = pair.member(600);
+    let (_session, mut stream, _crypto) = pair.join(&member).await.unwrap();
+    pair.authenticated(1).await;
+    pair.sessions(1).await;
+
+    pair.revoke_member().await;
+    assert_eq!(pair.daemon.daemon().mesh().authenticated_inbound_count(), 0);
+    pair.sessions(0).await;
+    assert!(ends(&mut stream).await);
+    assert!(pair.join_answered(&member).await.is_err());
+    pair.sessions(0).await;
+    pair.stop().await;
+}
+
+/// The grant in the greeting was good, and the access record ends it before the handshake does.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_session_of_a_member_revoked_during_the_handshake_is_closed_on_kleyad() {
+    let pair = Pair::start().await;
+    let member = pair.member(600);
+    let (session, mut stream) = pair.dial().await.unwrap();
+    let (mut ours, mut theirs) = tokio::io::duplex(CONTROL_FRAME_BYTES_MAX);
+    let relay = async {
+        let mut greeting = vec![0; CONTROL_FRAME_BYTES_MAX];
+        let mut reply = greeting.clone();
+        let count = loop {
+            tokio::select! {
+                sent = theirs.read(&mut greeting) => {
+                    stream.write_all(&greeting[..sent.unwrap()]).await.unwrap();
+                }
+                count = stream.read(&mut reply) => break count.unwrap(),
+            }
+        };
+        assert!(count > 0, "the greeting was accepted");
+        pair.revoke_member().await;
+        theirs.write_all(&reply[..count]).await.unwrap();
+        let _ = tokio::io::copy_bidirectional(&mut stream, &mut theirs).await;
+        std::future::pending::<()>().await;
+    };
+    let (peer, now) = (pair.serving.endpoint_id, pair.clock.now_unix());
+    let dialer = async {
+        let binding = &session.channel_binding;
+        let _ = dialer_handshake(&mut ours, &member, &peer, binding, now).await;
+        pair.sessions(0).await;
+    };
+    tokio::select! {
+        () = dialer => {}
+        () = relay => {}
+    }
+    assert_eq!(pair.daemon.daemon().mesh().authenticated_inbound_count(), 0);
     pair.stop().await;
 }
 

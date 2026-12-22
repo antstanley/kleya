@@ -4,6 +4,7 @@
 //! All primitives rely exclusively on `aws-lc-rs` and `blake3` (zero `ring`, zero internal
 //! `SHA-256`, `HMAC-SHA256`, or `HKDF-SHA256`).
 
+pub mod access;
 pub mod aead;
 pub mod attach;
 pub mod commit_sign;
@@ -11,14 +12,17 @@ pub mod hybrid;
 pub mod kdf;
 pub mod records;
 
+pub use access::{
+    member_keys_digest, open_access_details, ACCESS_DETAILS_AAD_PREFIX, REKEY_AAD_PREFIX,
+};
 pub use aead::{
-    mlkem768_encapsulate, open_aead, open_credentials, open_envelope, open_local_blob,
-    random_bytes, seal_aead, seal_credentials, seal_envelope, seal_local_blob, MlKem768KeyPair,
-    SealedSubkeyBundle,
+    check_encapsulation_key, mlkem768_encapsulate, open_aead, open_credentials, open_envelope,
+    open_local_blob, random_bytes, seal_aead, seal_credentials, seal_envelope, seal_local_blob,
+    MlKem768KeyPair, SealedSubkeyBundle,
 };
 pub use attach::{
     attach_aad, open_attach_subkeys, seal_attach_subkeys, AttachSubkeys, ScopedS3Credentials,
-    ATTACH_SUBKEYS_BYTES_MAX,
+    ATTACH_AAD_PREFIX, ATTACH_SUBKEYS_BYTES_MAX,
 };
 pub use commit_sign::{
     format_allowed_signers, format_openssh_ed25519_pubkey, sign_commit_sshsig_and_attest,
@@ -28,8 +32,8 @@ pub use hybrid::{
     canonical_cbor, verify_hybrid_signature, DecodedKeyEnvelope, HybridSigningKeyPair,
 };
 pub use kdf::{
-    derive_route_key, derive_stream_key, frame_nonce, s3_keys, SpaceDomainKeys, WireSessionKeys,
-    K_LOCAL_ROOT_CTX, K_NAME_CTX, K_OBJ_ROOT_CTX, K_WIRE_PSK_CTX, SPACE_ROUTE_CTX,
+    derive_route_key, derive_stream_key, frame_nonce, s3_keys, GenerationKeys, SpaceDomainKeys,
+    WireSessionKeys, K_LOCAL_ROOT_CTX, K_NAME_CTX, K_OBJ_ROOT_CTX, K_WIRE_PSK_CTX, SPACE_ROUTE_CTX,
 };
 pub use records::{
     create_key_check_tag, sign_commit_attestation, sign_commit_signing_cert, sign_git_ref_lock,

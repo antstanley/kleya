@@ -27,25 +27,27 @@ use kleya_ipc::{
     BusErrorCode, CoreErrorCode, CoreFrame, HostBinding, HostBindingState, RemoteCoreOptions,
 };
 use space_core::{
+    access::AccessState,
     crypto::{
         random_bytes, seal_attach_subkeys, seal_credentials, sign_space_grant, sign_space_manifest,
         AttachSubkeys, DecodedKeyEnvelope, HybridSigningKeyPair, SpaceDomainKeys,
     },
-    limits::{GC_GRANT_TTL_SECONDS, IPC_VERSION_V1, RECOVER_LOST_BYTES_MAX},
+    limits::{ACCESS_ATTEMPTS_MAX, GC_GRANT_TTL_SECONDS, IPC_VERSION_V1, RECOVER_LOST_BYTES_MAX},
     model::{
         worker::{WorkerLockAuthority, WorkerRequest, WorkerResponse},
         AuthorIdentity, CommitVcs, GrantRole, IrohEndpointId as SpaceEndpointId, KeyEnvelope,
-        KeyStoreKind, LeaseMode, SpaceConfig, SpaceIpcErrorCode, SpaceIpcRequest, SpaceIpcResponse,
-        SpaceName, VcsMode, WorkspaceName,
+        KeyId, KeyStoreKind, LeaseMode, SpaceConfig, SpaceGrant, SpaceIpcErrorCode,
+        SpaceIpcRequest, SpaceIpcResponse, SpaceName, VcsMode, WorkspaceName,
     },
 };
 use std::{
     fs,
-    io::{self, Read as _},
+    io::{self, IsTerminal as _, Read as _},
     path::{Path, PathBuf},
     process::Stdio,
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
+use time::OffsetDateTime;
 use tokio::{
     io::{AsyncReadExt as _, AsyncWriteExt as _},
     process::Command,
@@ -53,13 +55,19 @@ use tokio::{
 use tokio_util::sync::CancellationToken;
 use zeroize::Zeroizing;
 
+mod access;
+mod owner;
 mod recover;
+
+use owner::{overtaken, CurrentAccess, Owner};
 
 const SPACED_AUTOSTART_TIMEOUT: Duration = Duration::from_secs(5);
 const SPACED_AUTOSTART_POLL: Duration = Duration::from_millis(50);
 /// Longest `kleya-spaced worker` response in bytes (16 MiB). A plan of `recover --ws` can list
 /// `RECOVER_LOST_BYTES_MAX` of paths.
 const WORKER_STDOUT_MAX: u64 = 16 * 1024 * 1024;
+/// Time in which this process learns of a Ctrl-C that has already ended its worker.
+const INTERRUPT_NOTICE_TIMEOUT: Duration = Duration::from_secs(1);
 const _: () = assert!(WORKER_STDOUT_MAX >= 2 * RECOVER_LOST_BYTES_MAX as u64);
 
 /// Dispatch `kleya space <subcommand>`.
@@ -130,7 +138,7 @@ pub async fn run_space(
                     VcsModeArg::Jj => VcsMode::Jj,
                     VcsModeArg::Both => VcsMode::Both,
                 };
-                let domain_keys = SpaceDomainKeys::derive_from_master(&master_key);
+                let domain_keys = SpaceDomainKeys::derive_from_master(&master_key, KeyId::FIRST);
                 let manifest = sign_space_manifest(
                     &signer,
                     &domain_keys,
@@ -150,7 +158,7 @@ pub async fn run_space(
                     manifest: Box::new(manifest),
                     subkeys: Box::new(subkeys),
                 };
-                match invoke_spaced_worker(&spaced, &req, cancel).await? {
+                match invoke_spaced_worker(&spaced, &req, Some(cancel)).await? {
                     WorkerResponse::Ok => {}
                     WorkerResponse::Error { code, reason } => {
                         return Err(map_space_ipc_error(code, space_name.as_str(), None, reason));
@@ -180,7 +188,7 @@ pub async fn run_space(
             };
             let ws_name = ws.as_deref().map(parse_ws_name).transpose()?;
             let mode = map_lease_mode(lease_mode);
-            mount_local_space(cfg, &space_cfg, &mp, ws_name, mode, cancel).await?;
+            mount_local_space(cfg, &name, &mp, ws_name, mode, cancel).await?;
             output::line(format_args!(
                 "mounted space '{}' at {}",
                 space_cfg.space_name,
@@ -300,6 +308,22 @@ pub async fn run_space(
             None if copied => recover::run_recover_copied(cfg, &name, cancel).await,
             None => recover::run_recover_check(cfg, &name, cancel).await,
         },
+        SpaceCommand::Members { name, json } => access::run_members(cfg, &name, json, cancel).await,
+        SpaceCommand::Revoke {
+            name,
+            node,
+            member,
+            publish,
+        } => {
+            let target = match (&node, &member) {
+                (Some(node), _) => access::Target::Node(node),
+                (None, member) => access::Target::Member(member.as_deref().unwrap_or_default()),
+            };
+            access::run_revoke(cfg, &name, target, publish.into(), cancel).await
+        }
+        SpaceCommand::RotateKeys { name, publish } => {
+            access::run_rotate_keys(cfg, &name, publish.into(), cancel).await
+        }
         SpaceCommand::Daemon { action } => match action {
             SpaceDaemonCommand::Status { name } => {
                 let space_name = parse_space_name(&name)?;
@@ -366,31 +390,21 @@ async fn run_verify_commit(
         }
         Err(e) if is_invalid_reply(&e) => return Err(e),
         Err(_) => {
-            let space_cfg = load_space_config(name)?;
-            let spaced = find_trusted_spaced(cfg)?;
-            let decoded = unlock_key_envelope(&space_cfg)?;
-            let subkeys = AttachSubkeys {
-                domain_keys: SpaceDomainKeys::derive_from_master(&decoded.master_key),
-                root_public_key: decoded.signer.public_key().clone(),
-                s3_credentials: None,
-            };
-            drop(decoded);
             let repo_path = std::env::current_dir()?.display().to_string();
-            let worker_req = WorkerRequest::VerifyCommit {
-                config: Box::new(space_cfg),
-                subkeys: Box::new(subkeys),
-                repo_path,
-                rev: rev.to_owned(),
+            let request = |owner: &Owner, current: CurrentAccess| {
+                Ok(WorkerRequest::VerifyCommit {
+                    config: Box::new(owner.config.clone()),
+                    subkeys: Box::new(current.subkeys),
+                    repo_path: repo_path.clone(),
+                    rev: rev.to_owned(),
+                })
             };
-            match invoke_spaced_worker(&spaced, &worker_req, cancel).await? {
+            match Owner::open(cfg, name)?.ask(request, cancel).await? {
                 WorkerResponse::CommitVerified {
                     verified,
                     cert_id,
                     author,
                 } => (verified, cert_id, author),
-                WorkerResponse::Error { code, reason } => {
-                    return Err(map_space_ipc_error(code, space_name.as_str(), None, reason));
-                }
                 _ => {
                     return Err(Error::Io(io::Error::other(
                         "unexpected worker response to verify-commit",
@@ -421,33 +435,20 @@ async fn run_space_gc(
     dry_run: bool,
     cancel: &CancellationToken,
 ) -> Result<i32> {
-    let space_cfg = load_space_config(name)?;
-    let spaced = find_trusted_spaced(cfg)?;
-    let decoded = unlock_key_envelope(&space_cfg)?;
-    let subkeys = AttachSubkeys {
-        domain_keys: SpaceDomainKeys::derive_from_master(&decoded.master_key),
-        root_public_key: decoded.signer.public_key().clone(),
-        s3_credentials: None,
+    let request = |owner: &Owner, current: CurrentAccess| {
+        let mint = || {
+            let workspace = parse_ws_name("gc")?;
+            mint_worker_authority(&owner.root.signer, &current.state, workspace, Vec::new())
+        };
+        let lock = if dry_run { None } else { Some(mint()?) };
+        Ok(WorkerRequest::Gc {
+            config: Box::new(owner.config.clone()),
+            subkeys: Box::new(current.subkeys),
+            dry_run,
+            lock: lock.map(Box::new),
+        })
     };
-    let lock = if dry_run {
-        None
-    } else {
-        let workspace = parse_ws_name("gc")?;
-        Some(Box::new(mint_worker_authority(
-            &decoded.signer,
-            workspace,
-            Vec::new(),
-        )?))
-    };
-    drop(decoded);
-
-    let req = WorkerRequest::Gc {
-        config: Box::new(space_cfg),
-        subkeys: Box::new(subkeys),
-        dry_run,
-        lock,
-    };
-    match invoke_spaced_worker(&spaced, &req, cancel).await? {
+    match Owner::open(cfg, name)?.ask(request, cancel).await? {
         WorkerResponse::GcReport {
             dry_run,
             unreferenced_snapshots,
@@ -463,9 +464,6 @@ async fn run_space_gc(
             ))?;
             Ok(0)
         }
-        WorkerResponse::Error { code, reason } => {
-            Err(map_space_ipc_error(code, name, None, reason))
-        }
         _ => Err(Error::Io(io::Error::other(
             "unexpected worker response to gc",
         ))),
@@ -478,6 +476,7 @@ async fn run_space_gc(
 /// not limit the grant.
 fn mint_worker_authority(
     root: &HybridSigningKeyPair,
+    access: &AccessState,
     workspace: WorkspaceName,
     workspaces: Vec<WorkspaceName>,
 ) -> Result<WorkerLockAuthority> {
@@ -489,6 +488,7 @@ fn mint_worker_authority(
     let member = SpaceEndpointId::from_bytes(random_bytes::<32>().map_err(map_space_err)?);
     let grant = sign_space_grant(
         root,
+        access,
         member,
         member_kp.public_key().clone(),
         GrantRole::Writer,
@@ -686,12 +686,10 @@ async fn run_space_creds(
             persist_s3,
             node,
         } => {
-            let space_cfg = load_space_config(&name)?;
-            let decoded = unlock_key_envelope(&space_cfg)?;
-            let domain_keys = SpaceDomainKeys::derive_from_master(&decoded.master_key);
+            let mut owner = Owner::open(cfg, &name)?;
             let preset_refs: Vec<&str> = presets.iter().map(String::as_str).collect();
             let mut sources = cfg.credentials.clone();
-            sources.extend(space_cfg.credential_sources.clone());
+            sources.extend(owner.config.credential_sources.clone());
             let bin_dir = resolve_bin_dir(cfg).ok();
             let (packet, bytes) = session::authorize_presets(
                 &preset_refs,
@@ -700,17 +698,19 @@ async fn run_space_creds(
                 &format!("space:{name}"),
                 &mut session::consent,
             )?;
+            // Last, because consent and the login of a source can take long.
+            let current = owner.current(cancel).await?;
             let sealed = seal_credentials(
-                &domain_keys,
-                &decoded.signer,
-                space_cfg.space_id,
+                &current.subkeys.domain_keys,
+                &owner.root.signer,
+                owner.config.space_id,
                 packet.generation,
                 packet.expires,
                 &bytes,
             )
             .map_err(map_space_err)?;
-            drop(decoded);
-            drop(domain_keys);
+            drop(owner);
+            drop(current);
             drop(bytes);
 
             let req = SpaceIpcRequest::InstallCreds {
@@ -864,50 +864,126 @@ pub async fn run_sign_commit(args: &SignCommitArgs) -> Result<i32> {
     }
 }
 
-/// Mount a Space locally by spawning `kleya-spaced` from trusted `bin_dir` if needed,
-/// performing `EnrollInfo` -> `SpaceGrant` + `ML-KEM-768` subkey wrap -> `AttachGrant`,
-/// and zeroizing root keys before returning.
+/// Where a Space is attached.
+#[derive(Clone, Copy)]
+enum AttachHost<'a> {
+    Local,
+    Node(&'a HostBinding),
+}
+
+/// What the operator wants to be attached there.
+struct AttachOptions {
+    mountpoint: Option<String>,
+    workspace: Option<WorkspaceName>,
+    lease_mode: LeaseMode,
+    grant_ttl_hours: u64,
+}
+
+/// Mount a Space on this host, for which `kleya-spaced` is started if it does not run.
 async fn mount_local_space(
     cfg: &ParsedConfig,
-    space_cfg: &SpaceConfig,
+    name: &str,
     mountpoint: &Path,
     workspace: Option<WorkspaceName>,
     lease_mode: LeaseMode,
     cancel: &CancellationToken,
 ) -> Result<()> {
+    let owner = Owner::open(cfg, name)?;
     // The daemon has another working directory. It creates the mountpoint itself, because only it
     // can tell whether an earlier mount there still has a server.
     let mountpoint = std::path::absolute(mountpoint)?;
-    let name = space_cfg.space_name.as_str();
-    let enroll_req = SpaceIpcRequest::EnrollInfo {
+    let options = AttachOptions {
+        mountpoint: Some(mountpoint.display().to_string()),
+        workspace,
+        lease_mode,
+        grant_ttl_hours: 24,
+    };
+    attach_space(cfg, owner, AttachHost::Local, &options, cancel).await
+}
+
+/// Read the access record, sign a grant that takes account of it, and send grant and keys.
+///
+/// The daemon refuses them if the access record has changed since. They are then made again,
+/// unless the new record ends the grant: someone has just revoked this member.
+async fn attach_space(
+    cfg: &ParsedConfig,
+    mut owner: Owner,
+    host: AttachHost<'_>,
+    options: &AttachOptions,
+    cancel: &CancellationToken,
+) -> Result<()> {
+    let name = owner.config.space_name.clone();
+    let workspace = options.workspace.as_ref().map(WorkspaceName::as_str);
+    let mut current = owner.current(cancel).await?;
+    let mut has_warned = false;
+    for _ in 0..ACCESS_ATTEMPTS_MAX {
+        let enrolled = match host {
+            AttachHost::Local => enroll_local_space(cfg, name.as_str(), cancel).await?,
+            AttachHost::Node(binding) => {
+                let request = SpaceIpcRequest::EnrollInfo {
+                    ipc_version: IPC_VERSION_V1,
+                };
+                send_remote_space_ipc(cfg, binding, name.as_str(), &request, cancel).await?
+            }
+        };
+        let (grant, request) = build_attach_grant_request(&owner, &current, enrolled, options)?;
+        if !grant.revocations.is_empty() && !has_warned {
+            let member = &grant.member;
+            output::hint(format_args!(
+                "{member} was revoked from Space '{name}'; this gives it access again"
+            ));
+            has_warned = true;
+        }
+        let reply = match host {
+            AttachHost::Local => send_local_space_ipc(name.as_str(), &request).await?,
+            AttachHost::Node(binding) => {
+                send_remote_space_ipc(cfg, binding, name.as_str(), &request, cancel).await?
+            }
+        };
+        let refused = matches!(
+            reply,
+            SpaceIpcResponse::Error {
+                code: SpaceIpcErrorCode::Unauthorized,
+                ..
+            }
+        );
+        if !refused {
+            return expect_space_ok(name.as_str(), workspace, reply);
+        }
+        let now = owner.current(cancel).await?;
+        let is_same = now.state.key_id() == current.state.key_id();
+        if is_same || now.state.revocations().ended_at(&grant).is_some() {
+            return expect_space_ok(name.as_str(), workspace, reply);
+        }
+        current = now;
+    }
+    Err(overtaken())
+}
+
+/// Ask the local daemon of a Space for its keys, and start it if it does not answer.
+async fn enroll_local_space(
+    cfg: &ParsedConfig,
+    name: &str,
+    cancel: &CancellationToken,
+) -> Result<SpaceIpcResponse> {
+    let request = SpaceIpcRequest::EnrollInfo {
         ipc_version: IPC_VERSION_V1,
     };
-    let running = send_local_space_ipc(name, &enroll_req).await;
-    let enroll_resp = if running.as_ref().map_or_else(is_invalid_reply, |_| true) {
-        running?
-    } else {
-        let spaced = find_trusted_spaced(cfg)?;
-        let paths = resolve_runtime_paths()?;
-        let _ = KleyadBus::connect_or_start(cfg, &paths).await?;
-        let _child = Command::new(&spaced)
-            .args(["serve", "--space", name])
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .process_group(0)
-            .spawn()?;
-        wait_for_local_space_enroll(name, cancel).await?
-    };
-    let attach_req = build_attach_grant_request(
-        space_cfg,
-        enroll_resp,
-        Some(mountpoint.display().to_string()),
-        workspace,
-        Some(lease_mode),
-        24,
-    )?;
-    let reply = send_local_space_ipc(name, &attach_req).await?;
-    expect_space_ok(name, None, reply)
+    let running = send_local_space_ipc(name, &request).await;
+    if running.as_ref().map_or_else(is_invalid_reply, |_| true) {
+        return running;
+    }
+    let spaced = find_trusted_spaced(cfg)?;
+    let paths = resolve_runtime_paths()?;
+    let _ = KleyadBus::connect_or_start(cfg, &paths).await?;
+    let _child = Command::new(&spaced)
+        .args(["serve", "--space", name])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .process_group(0)
+        .spawn()?;
+    wait_for_local_space_enroll(name, cancel).await
 }
 
 async fn wait_for_local_space_enroll(
@@ -947,105 +1023,64 @@ pub async fn attach_remote_space(
     grant_ttl_hours: u64,
     cancel: &CancellationToken,
 ) -> Result<()> {
-    let space_cfg = load_space_config(space_name)?;
-    let ws_name = workspace.map(parse_ws_name).transpose()?;
-    let enroll_req = SpaceIpcRequest::EnrollInfo {
-        ipc_version: IPC_VERSION_V1,
-    };
-    let enroll_resp = send_remote_space_ipc(cfg, binding, space_name, &enroll_req, cancel).await?;
-    let attach_req = build_attach_grant_request(
-        &space_cfg,
-        enroll_resp,
-        mountpoint.map(str::to_owned),
-        ws_name,
-        Some(lease_mode),
-        grant_ttl_hours,
-    )?;
-    let reply = send_remote_space_ipc(cfg, binding, space_name, &attach_req, cancel).await?;
-    expect_space_ok(space_name, workspace, reply)
-}
-
-/// Unlock root `KeyEnvelope`, mint a signed `SpaceGrant`, wrap [`AttachSubkeys`] under the
-/// daemon's `ML-KEM-768` encapsulation key bound to `grant`, and zeroize root secrets.
-pub(crate) fn build_attach_grant_request(
-    space_cfg: &SpaceConfig,
-    enroll_resp: SpaceIpcResponse,
-    mountpoint: Option<String>,
-    workspace: Option<WorkspaceName>,
-    lease_mode: Option<LeaseMode>,
-    grant_ttl_hours: u64,
-) -> Result<SpaceIpcRequest> {
-    let spaces_dir = spaces_config_dir()?;
-    build_attach_grant_request_in(
-        &spaces_dir,
-        space_cfg,
-        enroll_resp,
-        mountpoint,
-        workspace,
+    let options = AttachOptions {
+        mountpoint: mountpoint.map(str::to_owned),
+        workspace: workspace.map(parse_ws_name).transpose()?,
         lease_mode,
         grant_ttl_hours,
-    )
+    };
+    let owner = Owner::open(cfg, space_name)?;
+    attach_space(cfg, owner, AttachHost::Node(binding), &options, cancel).await
 }
 
-pub(crate) fn build_attach_grant_request_in(
-    spaces_dir: &Path,
-    space_cfg: &SpaceConfig,
-    enroll_resp: SpaceIpcResponse,
-    mountpoint: Option<String>,
-    workspace: Option<WorkspaceName>,
-    lease_mode: Option<LeaseMode>,
-    grant_ttl_hours: u64,
-) -> Result<SpaceIpcRequest> {
+/// Mint a signed `SpaceGrant` and wrap the current keys under the daemon's `ML-KEM-768`
+/// encapsulation key bound to it.
+fn build_attach_grant_request(
+    owner: &Owner,
+    current: &CurrentAccess,
+    enrolled: SpaceIpcResponse,
+    options: &AttachOptions,
+) -> Result<(SpaceGrant, SpaceIpcRequest)> {
     let SpaceIpcResponse::EnrollInfo {
         endpoint_id,
         member_public_key,
         mlkem768_encaps_key_b64,
-    } = enroll_resp
+    } = enrolled
     else {
         return Err(Error::Io(io::Error::other(
             "expected EnrollInfo response from kleya-spaced",
         )));
     };
-    let decoded = unlock_key_envelope_in(spaces_dir, space_cfg)?;
     let now = now_unix()?;
-    let ttl_secs = grant_ttl_hours.clamp(1, 24 * 30).saturating_mul(3600);
-    let expires_at = now.saturating_add(ttl_secs);
-    let workspaces = workspace.iter().cloned().collect();
+    let ttl_secs = options
+        .grant_ttl_hours
+        .clamp(1, 24 * 30)
+        .saturating_mul(3600);
     let grant = sign_space_grant(
-        &decoded.signer,
+        &owner.root.signer,
+        &current.state,
         endpoint_id,
         member_public_key,
         GrantRole::Writer,
-        workspaces,
+        options.workspace.iter().cloned().collect(),
         now,
-        expires_at,
+        now.saturating_add(ttl_secs),
     )
     .map_err(map_space_err)?;
-
-    let subkeys = AttachSubkeys {
-        domain_keys: SpaceDomainKeys::derive_from_master(&decoded.master_key),
-        root_public_key: decoded.signer.public_key().clone(),
-        s3_credentials: None,
-    };
-    let wrapped =
-        seal_attach_subkeys(&mlkem768_encaps_key_b64, &grant, &subkeys).map_err(map_space_err)?;
-
-    // Root keys and raw domain subkeys drop and zeroize here before returning.
-    drop(subkeys);
-    drop(decoded);
-
-    let req = SpaceIpcRequest::AttachGrant {
+    let wrapped = seal_attach_subkeys(&mlkem768_encaps_key_b64, &grant, &current.subkeys)
+        .map_err(map_space_err)?;
+    let request = SpaceIpcRequest::AttachGrant {
         ipc_version: IPC_VERSION_V1,
-        config: Box::new(space_cfg.clone()),
-        grant: Box::new(grant),
+        config: Box::new(owner.config.clone()),
+        grant: Box::new(grant.clone()),
         mlkem768_ciphertext_b64: wrapped.mlkem768_ciphertext_b64,
         sealed_subkeys_b64: wrapped.sealed_subkeys_b64,
-        mountpoint,
-        workspace,
-        lease_mode,
+        mountpoint: options.mountpoint.clone(),
+        workspace: options.workspace.clone(),
+        lease_mode: Some(options.lease_mode),
     };
-    req.validate().map_err(map_space_err)?;
-    Ok(req)
+    request.validate().map_err(map_space_err)?;
+    Ok((grant, request))
 }
 
 /// What is known of a Space on a Node after it was asked to unmount there.
@@ -1098,26 +1133,40 @@ pub(crate) async fn unmount_remote_space(
     let answer = tokio::select! {
         biased;
         () = cancel.cancelled() => return None,
-        answer = tokio::time::timeout(limit, ask_remote_space(cfg, binding, space, &request)) => {
+        answer = tokio::time::timeout(limit, ask_space_on_node(cfg, binding, space, &request)) => {
             answer
         }
     };
     let unconfirmed = |reason: String, reachable| RemoteUnmount::Unconfirmed { reason, reachable };
     Some(match answer {
-        Ok(Ok(outcome)) => outcome,
+        Ok(Ok(answer)) => read_unmount_answer(answer),
         // An answer that breaks the protocol is one. The next request may be understood.
         Ok(Err(err)) => unconfirmed(err.to_string(), is_invalid_reply(&err)),
         Err(_) => unconfirmed(format!("no answer within {} s", limit.as_secs()), true),
     })
 }
 
+/// What a Node said to a request for one of its Spaces.
+#[derive(Debug, Clone, PartialEq)]
+enum NodeAnswer {
+    /// The Space itself answered.
+    Space(SpaceIpcResponse),
+    /// The Node does not run this Space.
+    NotAttached,
+    Failed {
+        reason: String,
+        /// Whether the Node answers at all.
+        reachable: bool,
+    },
+}
+
 /// Send one request to a Space on a Node. Fails if the local `kleyad` cannot be used.
-async fn ask_remote_space(
+async fn ask_space_on_node(
     cfg: &ParsedConfig,
     binding: &HostBinding,
     space: &SpaceName,
     request: &SpaceIpcRequest,
-) -> Result<RemoteUnmount> {
+) -> Result<NodeAnswer> {
     let payload = serde_json::to_vec(request).map_err(|e| Error::Io(io::Error::other(e)))?;
     let frame = CoreFrame::CapabilityControl {
         capability: CapabilityName::new("spaces")?,
@@ -1128,8 +1177,8 @@ async fn ask_remote_space(
     let options = RemoteCoreOptions::default();
     let answer = bus.try_remote_core(binding.clone(), frame, options).await?;
     Ok(match answer {
-        Ok(answer) => read_unmount_reply(answer.frame),
-        Err(failure) => RemoteUnmount::Unconfirmed {
+        Ok(answer) => read_node_answer(answer.frame),
+        Err(failure) => NodeAnswer::Failed {
             // The Node had the request, or another command is in the way. The next one may pass.
             reachable: matches!(failure.code, BusErrorCode::Stale | BusErrorCode::Busy),
             reason: failure.reason,
@@ -1137,21 +1186,37 @@ async fn ask_remote_space(
     })
 }
 
-/// Only an `ok` from the Space confirms anything. That a Space is not attached is said by the
-/// Node's `kleyad`: `not-found` from the Space itself is about something that its flush misses.
-fn read_unmount_reply(frame: CoreFrame) -> RemoteUnmount {
+/// That a Space is not attached is said by the Node's `kleyad`: `not-found` from the Space itself
+/// is about something else that is missing.
+fn read_node_answer(frame: CoreFrame) -> NodeAnswer {
     let reason = match frame {
         CoreFrame::CapabilityControlReply { payload_b64 } => match read_space_reply(&payload_b64) {
-            Ok(SpaceIpcResponse::Ok) => return RemoteUnmount::Confirmed,
-            Ok(SpaceIpcResponse::Error { reason, .. }) => reason,
-            _ => "the answer cannot be read".to_owned(),
+            Ok(answer) => return NodeAnswer::Space(answer),
+            Err(_) => "the answer cannot be read".to_owned(),
         },
         CoreFrame::Error {
             code: CoreErrorCode::NotFound,
             ..
-        } => return RemoteUnmount::NotAttached,
+        } => return NodeAnswer::NotAttached,
         CoreFrame::Error { reason, .. } => reason,
         _ => "the answer cannot be read".to_owned(),
+    };
+    NodeAnswer::Failed {
+        reason,
+        reachable: true,
+    }
+}
+
+/// Only an `ok` from the Space confirms anything.
+fn read_unmount_answer(answer: NodeAnswer) -> RemoteUnmount {
+    let reason = match answer {
+        NodeAnswer::Space(SpaceIpcResponse::Ok) => return RemoteUnmount::Confirmed,
+        NodeAnswer::NotAttached => return RemoteUnmount::NotAttached,
+        NodeAnswer::Failed { reason, reachable } => {
+            return RemoteUnmount::Unconfirmed { reason, reachable };
+        }
+        NodeAnswer::Space(SpaceIpcResponse::Error { reason, .. }) => reason,
+        NodeAnswer::Space(_) => "the answer cannot be read".to_owned(),
     };
     RemoteUnmount::Unconfirmed {
         reason,
@@ -1168,34 +1233,61 @@ fn read_space_reply(payload_b64: &str) -> Result<SpaceIpcResponse> {
     Ok(reply)
 }
 
+/// Whether SIGINT ended a process.
+fn was_interrupted(status: std::process::ExitStatus) -> bool {
+    use std::os::unix::process::ExitStatusExt as _;
+    status.signal() == Some(nix::sys::signal::Signal::SIGINT as i32)
+}
+
+/// Run the worker for one request.
+///
+/// Without `cancel` nothing interrupts it: it gets its own process group, so that SIGINT from the
+/// terminal does not reach it, and it goes on if this process ends.
 async fn invoke_spaced_worker(
     spaced: &Path,
     req: &WorkerRequest,
-    cancel: &CancellationToken,
+    cancel: Option<&CancellationToken>,
 ) -> Result<WorkerResponse> {
     req.validate().map_err(map_space_err)?;
     let encoded =
         Zeroizing::new(serde_json::to_vec(req).map_err(|e| Error::Io(io::Error::other(e)))?);
-    let mut child = Command::new(spaced)
+    let mut command = Command::new(spaced);
+    command
         .arg("worker")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::inherit())
-        .kill_on_drop(true)
-        .spawn()?;
-    if let Some(mut stdin) = child.stdin.take() {
-        stdin.write_all(&encoded).await?;
-        stdin.shutdown().await?;
+        .kill_on_drop(cancel.is_some());
+    if cancel.is_none() {
+        command.process_group(0);
     }
+    let mut child = command.spawn()?;
+    let mut stdin = child.stdin.take();
+    let sent = async {
+        let Some(stdin) = stdin.as_mut() else {
+            return Ok(());
+        };
+        stdin.write_all(&encoded).await?;
+        stdin.shutdown().await
+    };
+    // Looked at when the worker has ended, which can be the reason for a failure.
+    let sent = sent.await;
+    drop(stdin);
     let mut stdout = child
         .stdout
         .take()
         .ok_or_else(|| Error::Io(io::Error::other("kleya-spaced worker stdout unavailable")))?
         .take(WORKER_STDOUT_MAX + 1);
     let mut out_bytes = Vec::new();
+    let cancelled = async {
+        match cancel {
+            Some(cancel) => cancel.cancelled().await,
+            None => std::future::pending().await,
+        }
+    };
     tokio::select! {
         biased;
-        () = cancel.cancelled() => {
+        () = cancelled => {
             let _ = child.kill().await;
             return Err(Error::UserAborted);
         }
@@ -1203,7 +1295,17 @@ async fn invoke_spaced_worker(
             res?;
         }
     }
-    let _status = child.wait().await?;
+    let status = child.wait().await?;
+    if let Some(cancel) = cancel.filter(|_| was_interrupted(status)) {
+        // Ctrl-C reaches the worker too, and can end it before this process sees its own signal.
+        if tokio::time::timeout(INTERRUPT_NOTICE_TIMEOUT, cancel.cancelled())
+            .await
+            .is_ok()
+        {
+            return Err(Error::UserAborted);
+        }
+    }
+    sent?;
     if out_bytes.len() as u64 > WORKER_STDOUT_MAX {
         return Err(Error::Io(io::Error::other(
             "kleya-spaced worker response exceeded 16 MiB",
@@ -1433,11 +1535,6 @@ fn save_key_envelope_in(dir: &Path, cfg: &SpaceConfig, env: &KeyEnvelope) -> Res
     }
 }
 
-fn unlock_key_envelope(cfg: &SpaceConfig) -> Result<DecodedKeyEnvelope> {
-    let dir = spaces_config_dir()?;
-    unlock_key_envelope_in(&dir, cfg)
-}
-
 fn unlock_key_envelope_in(dir: &Path, cfg: &SpaceConfig) -> Result<DecodedKeyEnvelope> {
     let raw: Zeroizing<Vec<u8>> = match cfg.key_store {
         KeyStoreKind::File => {
@@ -1575,6 +1672,29 @@ pub(crate) fn expect_space_ok(
     }
 }
 
+/// Ask for consent on stderr. Without a terminal the answer is no.
+async fn confirm_repair(question: String, cancel: &CancellationToken) -> Result<()> {
+    let asks = io::stdin().is_terminal();
+    if asks && crate::dispatch::confirm_or_cancel(question, cancel).await? {
+        return Ok(());
+    }
+    Err(Error::UserAborted)
+}
+
+fn utc(unix: u64) -> String {
+    let time = i64::try_from(unix)
+        .ok()
+        .and_then(|seconds| OffsetDateTime::from_unix_timestamp(seconds).ok());
+    time.map_or_else(
+        || unix.to_string(),
+        |t| {
+            let (year, month, day) = (t.year(), u8::from(t.month()), t.day());
+            let (hour, minute, second) = (t.hour(), t.minute(), t.second());
+            format!("{year:04}-{month:02}-{day:02}T{hour:02}:{minute:02}:{second:02}Z")
+        },
+    )
+}
+
 fn validate_rel_path(rel: &str) -> Result<()> {
     if rel.is_empty()
         || rel.contains('\0')
@@ -1610,6 +1730,7 @@ mod tests {
             reason: reason.into(),
             reachable: true,
         };
+        let read_unmount_reply = |frame| read_unmount_answer(read_node_answer(frame));
         let confirmed = read_unmount_reply(reply(&SpaceIpcResponse::Ok));
         assert_eq!(confirmed, RemoteUnmount::Confirmed);
         let missing = read_unmount_reply(refused(CoreErrorCode::NotFound));
@@ -1643,6 +1764,7 @@ mod tests {
         }
     }
     use kleya_core::sources::SessionSources;
+    use space_core::access::AccessHeads;
     use space_core::crypto::{open_attach_subkeys, MlKem768KeyPair};
 
     #[test]
@@ -1680,17 +1802,17 @@ mod tests {
             mlkem768_encaps_key_b64: kem.encapsulation_key_b64(),
         };
 
-        let req = build_attach_grant_request_in(
-            &spaces_dir,
-            &space_cfg,
-            enroll_resp,
-            Some("/home/dev/space/demo".into()),
-            Some(WorkspaceName::new("main").unwrap()),
-            Some(LeaseMode::Strict),
-            12,
-        )?;
+        let owner = Owner::open_in(spaces_dir, "demo", || Ok(PathBuf::new()))?;
+        let first = SpaceDomainKeys::derive_from_master(&master, KeyId::FIRST);
+        let current = owner.current_of(&AccessHeads::join(None, None, &[], &first))?;
+        let options = AttachOptions {
+            mountpoint: Some("/home/dev/space/demo".into()),
+            workspace: Some(WorkspaceName::new("main").unwrap()),
+            lease_mode: LeaseMode::Strict,
+            grant_ttl_hours: 12,
+        };
+        let (grant, req) = build_attach_grant_request(&owner, &current, enroll_resp, &options)?;
         let SpaceIpcRequest::AttachGrant {
-            grant,
             mlkem768_ciphertext_b64,
             sealed_subkeys_b64,
             ..
@@ -1702,7 +1824,7 @@ mod tests {
         let recovered =
             open_attach_subkeys(&kem, &grant, &mlkem768_ciphertext_b64, &sealed_subkeys_b64)
                 .unwrap();
-        let expected = SpaceDomainKeys::derive_from_master(&master);
+        let expected = SpaceDomainKeys::derive_from_master(&master, KeyId::FIRST);
         assert_eq!(recovered.domain_keys.k_obj_root, expected.k_obj_root);
         assert_eq!(recovered.domain_keys.k_wire_psk, expected.k_wire_psk);
         assert_eq!(recovered.root_public_key, *root.public_key());
