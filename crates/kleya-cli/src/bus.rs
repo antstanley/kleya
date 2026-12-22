@@ -491,7 +491,8 @@ pub fn find_trusted_kleyad(bin_dir: &Path) -> Result<PathBuf> {
     if !candidate.exists() {
         return Err(Error::ConfigInvalid {
             reason: format!(
-                "kleyad binary not found in {}; install kleyad alongside kleya or run: kleya update",
+                "kleyad binary not found in {}; install it there from the kleya-daemon archive \
+                 of the release kleya came from",
                 bin_dir.display()
             ),
         });

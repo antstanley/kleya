@@ -1984,3 +1984,15 @@ async fn duplicate_space_daemon_lock_peer_presence_cleanup_and_reader_gc_rejecte
 
     kleyad.stop().await;
 }
+
+#[test]
+fn kleya_spaced_answers_version_with_its_name_and_package_version() {
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_kleya-spaced"))
+        .arg("--version")
+        .stdin(std::process::Stdio::null())
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    let line = format!("kleya-spaced {}\n", env!("CARGO_PKG_VERSION"));
+    assert_eq!(String::from_utf8(out.stdout).unwrap(), line);
+}

@@ -1,5 +1,13 @@
 # Unreleased
 
+**`kleya update` now updates every Kleya binary you have installed.** It looked for `kleyad`, `kleya-noded` and `kleya-spaced` under archive names that releases do not use, left them unchanged and reported success. It now finds them, compares each by its own version, and replaces them even if `kleya` itself is current. All new binaries are verified and tried before the first is replaced, `kleya` last. A release that lacks an installed binary is refused with exit status 74, and nothing is replaced. **A `kleya` from an earlier release cannot find these archives, so run `kleya update` a second time after updating from it.**
+
+`kleya update` takes the binaries from `capabilities.bin_dir`, wherever `kleya` itself is. `--check` prints one line for each binary. `--json` also works without `--check`, prints one plan and sends all messages to stderr, and `blake3` is null for a binary that is unchanged.
+
+`kleya cap enable`, `kleya cap update`, `kleya node provider enable` and `kleya node provider update` replace a binary of another version, and say whether they installed it, replaced it or found it current. They used to report `updated` without having replaced anything. They also install into an ordinary `0755` directory. Asking them for a binary Kleya does not publish exits with status 2. `kleya cap update --node` exits with status 2 and sends nothing if there is no local binary the Node can run, and `kleya cap enable --node` says when it pushed none.
+
+`kleya-noded`, `kleya-node-aws` and `kleya-enroll-aws` answer `--version`, as the other binaries did.
+
 Releases now carry the [agent skill](README.md#agent-skill-optional) as `using-kleya.skill` and its installer as `install-skill.sh`. No release up to `v0.1.0-rc.6` has them, so the documented `install-skill.sh` URL was not found. The installer now takes the skill from its own release. It used to ask for the latest release that is not a prerelease, and there is none.
 
 The shell installer now installs on Amazon Linux 2023, x86_64 and aarch64. It required glibc 2.35 and refused Amazon Linux 2023's 2.34, although the binaries need no newer than 2.34. It now requires 2.34, and a release fails if a Linux binary would need more.

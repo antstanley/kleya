@@ -67,7 +67,9 @@ kleya cap list [--node <HANDLE>] [--json]
 kleya cap enable <CAPABILITY> [--node <HANDLE>]
 ```
 
-Locally: verifies an existing binary in `bin_dir` or downloads and BLAKE3-verifies it from the matching release. With `--node`: pushes a matching local OS binary (if present in `bin_dir`) and enables the capability unit on the remote Node (`RestartUnit` for `nodes`, `StageOnly` for `spaces`).
+Locally, installs the capability's daemon from the release of `kleya`'s own version, unless the one in `bin_dir` reports that version already. The output says `installed`, `replaced` or `already at <version>`. The archive is verified against `blake3.sum`, and the new binary must report its version before it is put in place. A missing `bin_dir` is created with mode `0700`. A third-party `kleya-<cap>d` is only trust-checked if it is present, and exits `2` if it is not, because Kleya does not publish it.
+
+With `--node`, pushes the binary from `bin_dir` if it is trusted and built for the Node's operating system, and enables the capability unit on the remote Node (`RestartUnit` for `nodes`, `StageOnly` for `spaces`). Otherwise it only enables the capability, and says on stderr that no binary was pushed and why.
 
 ### `kleya cap disable`
 
@@ -88,7 +90,7 @@ Stops and disables a capability without deleting user data.
 kleya cap update [<CAPABILITY>] [--node <HANDLE>]
 ```
 
-Updates one capability (or all capabilities in `capabilities.enabled` when `<CAPABILITY>` is omitted) locally or on `--node <HANDLE>`.
+Does the same as `kleya cap enable` for one capability, or for all in `capabilities.enabled` when `<CAPABILITY>` is omitted, locally or on `--node <HANDLE>`. It reports an update only for a binary it replaced or pushed. Naming a third-party capability exits `2`; without a name, third-party ones are skipped with a note on stderr. With `--node`, a missing, untrusted or unsuitable local binary exits `2` and nothing is sent.
 
 ---
 
@@ -163,9 +165,9 @@ kleya node provider update [<PROVIDER>]
 ```
 
 - `list --json` emits `JsonList<ProviderPluginStatus>` (`provider`, `binary_path`, `protocol`, `version`, `enrollment_modes`).
-- `enable` downloads and verifies `kleya-node-<provider>` if absent, or verifies permissions if present, then calls `describe-provider`.
+- `enable` treats `kleya-node-<provider>` as [`kleya cap enable`](#kleya-cap-enable) treats a local capability daemon, then calls `describe-provider`. Only `aws` is published by Kleya. Any other provider must be in `bin_dir` already, or the command exits `2`.
 - `disable` prints removal instructions without modifying cloud resources.
-- `update` updates one provider or every discovered `kleya-node-*` plugin in `bin_dir` if `<PROVIDER>` is omitted.
+- `update` brings `kleya-node-aws` to the version of `kleya`. Naming a third-party provider exits `2`. Without `<PROVIDER>`, third-party plugins are skipped with a note on stderr.
 
 ### `kleya node configure`
 
@@ -454,15 +456,21 @@ Prints a shell completion script to stdout.
 kleya update [--check] [-y|--yes] [--pre] [--version <VERSION>] [--json]
 ```
 
-Builds and executes a multi-binary `UpdatePlan` for `kleya` and any locally installed first-party companion binaries in the same directory (`kleyad`, `kleya-noded`, `kleya-spaced`, `kleya-node-*`, `kleya-enroll-*`, `kleya-auth-*` published in the release's `blake3.sum`; third-party plugins are left untouched), verified against `blake3.sum` over TLS 1.3 (`X25519MLKEM768` preferred).
+Moves `kleya` and every other Kleya release binary in `capabilities.bin_dir` (`kleyad`, `kleya-noded`, `kleya-spaced`, `kleya-node-aws`, `kleya-enroll-aws`) to one release. Archives are verified against its `blake3.sum` over TLS 1.3 (`X25519MLKEM768` preferred). Third-party binaries, including every `kleya-auth-*`, are left unchanged and named on stderr.
+
+- The target is the release named by `--version`, or else the newest one, unless that is older than the running `kleya`. If there is none, the command says so and exits `0`.
+- Each binary is asked for its `--version`. Those that do not report the target version are replaced, even if `kleya` itself is current.
+- If the release lacks the archive of a binary to be replaced, the command exits `74`, names it, and replaces nothing. So does an installed binary that fails the [trust checks](troubleshooting.md#trusted-bin_dir-and-plugin-permission-errors). `--check` reports both too.
+- Every new binary is downloaded, verified and tried before the first is replaced. `kleya` is replaced last. Interrupted before that, the command replaces nothing and exits `10`.
+- If replacing a binary fails part way, the command exits `74` and names what was replaced and what was not. Run it again to complete the update.
 
 | Flag | Default | Description |
 |---|---|---|
-| `--check` | Off (conflicts with `--yes`) | Report available version / `UpdatePlan` without downloading or replacing files |
+| `--check` | Off (conflicts with `--yes`) | Print one line per binary with what would be done to it, without downloading an archive or replacing a file |
 | `-y`, `--yes` | Off | Skip interactive confirmation (required when stdin is not a terminal) |
 | `--pre` | Off (conflicts with `--version`) | Consider prereleases even from a stable build (prerelease builds automatically consider prereleases) |
 | `--version <VERSION>` | Latest | Install a specific release version (e.g. `0.1.0` or `v0.1.0-rc.7`), including downgrades |
-| `--json` | Off | With `--check`, emit `JsonData<UpdatePlan>` (`current_version`, `target_version`, `entries[]` with `binary`, `target`, `archive`, `blake3`, `action`: `replace` \| `stage-only` \| `unchanged`) |
+| `--json` | Off | Emit one `JsonData<UpdatePlan>` on stdout (`current_version`, `target_version`, `entries[]` with `binary`, `target`, `archive`, `blake3`, `action`: `replace` \| `stage-only` \| `unchanged`), at once with `--check` and otherwise after the last replacement. `blake3` is `null` for an `unchanged` binary. All messages go to stderr |
 
 ---
 
@@ -474,15 +482,15 @@ Single mapping in `crates/kleya-cli/src/exit_code.rs`:
 |---|---|---|
 | `0` | — | Success |
 | `1` | `UserDataTooLarge` | Bootstrap user-data exceeds AWS 16 KiB gzipped cap (also returned by `space verify-commit` when unverified) |
-| `2` | `ConfigInvalid`, `UserDataNotUtf8`, `BootstrapRender` (or clap parse error) | Invalid config, flags, document, destination exists without `--force`, missing/disabled capability or provider, or non-TTY `update` without `--yes` |
+| `2` | `ConfigInvalid`, `UserDataNotUtf8`, `BootstrapRender` (or clap parse error) | Invalid config, flags, document, destination exists without `--force`, missing/disabled capability or provider, a binary Kleya does not publish named for install or update, `cap update --node` without a suitable local binary, or non-TTY `update` without `--yes` |
 | `3` | `InstanceNotFound`, `NoDefaultVpc`, `NoSubnetInDefaultVpc` | Target Node, binding, default VPC, or subnet not found |
 | `4` | `AmbiguousHandle`, `AmbiguousNodeHandle` | Multiple Nodes matched the handle |
 | `6` | `LaunchWaitTimeout`, `NodeWaitTimeout` | Node did not reach `running` within wait timeout (600s default) |
 | `8` | `CloudInitFailed` | Node enrollment or readiness probe failed or exceeded 15-minute budget |
 | `9` | `UnmanagedInstance`, `UnmanagedNode` | Target Node lacks Kleya management ownership |
-| `10` | `UserAborted` | Confirmation or interactive session consent declined (or in-flight RPC aborted) |
+| `10` | `UserAborted` | Confirmation or interactive session consent declined, in-flight RPC aborted, or `update` interrupted before it replaced anything |
 | `70` | `Adapter`, `PluginFailed` | Compute provider plugin or auth adapter error |
-| `74` | `Io` | Local I/O, IPC failure, unreachable `kleyad.sock`, revision mismatch, copy/update verification failure |
+| `74` | `Io` | Local I/O, IPC failure, unreachable `kleyad.sock`, revision mismatch, copy/update verification failure, a release that lacks an installed binary, or an update that stopped part way |
 | `75` | `LeaseFenced` | Active Space workspace lease fenced by higher epoch (`HTTP 412`) or exceeded 120s strict offline grace |
 | `130` | `Cancelled`, `NodeWaitCancelled` | Cancelled via `SIGINT` / Ctrl-C |
 
@@ -491,6 +499,8 @@ Foreground `kleya connect`, `kleya node exec`, `kleya node harness`, `kleya node
 ---
 
 ## Companion daemon and helper binaries
+
+Each of these answers the single argument `--version` with its name and version, such as `kleyad 0.1.0-rc.7`, and exits `0`. `kleya update` relies on it.
 
 ### `kleyad` (Core networking & capability bus daemon)
 

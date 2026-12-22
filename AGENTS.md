@@ -125,6 +125,7 @@ See [`.specs/08-testing.md`](.specs/08-testing.md) and [`CONTRIBUTING.md`](CONTR
 Pre-push hooks ([`lefthook.yml`](lefthook.yml)) and [`.github/workflows/ci.yml`](.github/workflows/ci.yml) run:
 
 ```bash
+cargo metadata --locked --format-version 1 > /dev/null   # CI only, first: Cargo.lock is current
 cargo fmt --all -- --check
 cargo clippy --workspace --all-targets --all-features -- -D warnings
 cargo nextest run --workspace --no-fail-fast

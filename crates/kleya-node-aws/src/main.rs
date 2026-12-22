@@ -1,7 +1,8 @@
 //! `kleya-node-aws` binary entry point.
 //!
 //! Speaks line-delimited UTF-8 JSON-RPC (`node-provider/v1`) over stdin/stdout;
-//! writes all diagnostics exclusively to stderr.
+//! writes all diagnostics exclusively to stderr. Run with the single argument
+//! `--version` it prints its name and version and exits without reading stdin.
 
 use kleya_node_aws::rpc::{serve_rpc, AwsBackend};
 use std::sync::Arc;
@@ -11,6 +12,11 @@ use tracing_subscriber::EnvFilter;
 
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> std::process::ExitCode {
+    let args: Vec<_> = std::env::args_os().skip(1).take(2).collect();
+    if matches!(args.as_slice(), [only] if only == "--version") {
+        println!("kleya-node-aws {}", env!("CARGO_PKG_VERSION"));
+        return std::process::ExitCode::SUCCESS;
+    }
     let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("warn"));
     tracing_subscriber::fmt()
         .with_writer(std::io::stderr)

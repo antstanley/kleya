@@ -1,0 +1,10 @@
+# Steps `dist generate` copies into the `build-local-artifacts` job of
+# release.yml, before it installs dist. Set by `github-build-setup` in
+# Cargo.toml.
+#
+# dist cannot build with `--locked`, and an unlocked Cargo repairs a stale
+# Cargo.lock without a word. After this check it has nothing to repair, so a
+# release is built from the versions that were committed and reviewed.
+- name: Check Cargo.lock
+  shell: bash
+  run: cargo metadata --locked --format-version 1 > /dev/null

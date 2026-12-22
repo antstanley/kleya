@@ -640,3 +640,15 @@ async fn noded_reregisters_automatically_after_kleyad_restart() {
     close_endpoint(&ctrl_ep).await;
     close_endpoint(&node_ep2).await;
 }
+
+#[test]
+fn kleya_noded_answers_version_with_its_name_and_package_version() {
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_kleya-noded"))
+        .arg("--version")
+        .stdin(std::process::Stdio::null())
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    let line = format!("kleya-noded {}\n", env!("CARGO_PKG_VERSION"));
+    assert_eq!(String::from_utf8(out.stdout).unwrap(), line);
+}

@@ -46,14 +46,26 @@
       "required": ["binary", "target", "archive", "blake3", "action"],
       "properties": {
         "binary": {
-          "type": "string",
-          "pattern": "^kleya(|d|-noded|-spaced|-node-[a-z][a-z0-9-]{0,31}|-enroll-[a-z][a-z0-9-]{0,31}|-auth-[a-z][a-z0-9-]{0,31})$"
+          "enum": ["kleya", "kleyad", "kleya-noded", "kleya-spaced", "kleya-node-aws", "kleya-enroll-aws"]
         },
         "target": { "enum": ["x86_64-unknown-linux-gnu", "aarch64-unknown-linux-gnu", "aarch64-apple-darwin"] },
-        "archive": { "type": "string", "minLength": 1 },
-        "blake3": { "$ref": "https://kleya.dev/schemas/canonical-types.schema.json#/$defs/Blake3Digest" },
+        "archive": {
+          "type": "string",
+          "description": "Release archive, named after the Cargo package that builds the binary.",
+          "pattern": "^(kleya-cli|kleya-daemon|node-daemon|space-daemon|kleya-node-aws|kleya-enroll-aws)-(x86_64-unknown-linux-gnu|aarch64-unknown-linux-gnu|aarch64-apple-darwin)\\.tar\\.xz$"
+        },
+        "blake3": {
+          "description": "Digest that blake3.sum lists for the archive, or null when action is unchanged.",
+          "anyOf": [
+            { "type": "null" },
+            { "$ref": "https://kleya.dev/schemas/canonical-types.schema.json#/$defs/Blake3Digest" }
+          ]
+        },
         "action": { "enum": ["replace", "stage-only", "unchanged"] }
-      }
+      },
+      "if": { "properties": { "action": { "const": "unchanged" } } },
+      "then": { "properties": { "blake3": { "type": "null" } } },
+      "else": { "properties": { "blake3": { "type": "string" } } }
     },
     "UpdatePlan": {
       "type": "object",

@@ -1,6 +1,6 @@
 # 04 — Capability Supervision and Atomic Updates
 
-**Status:** Draft · **Date:** 2026-12-21 · **Owner:** Ant Stanley · **Scope:** core
+**Status:** Draft · **Date:** 2026-12-22 · **Owner:** Ant Stanley · **Scope:** core
 
 `kleyad` owns binary verification, atomic replacement, probation rollback for itself, and lifecycle supervision for pluggable capability binaries installed alongside it in `/opt/kleya/bin/` (Linux Nodes) or `~/.local/bin/` / beside `kleya` (workstations).
 
@@ -24,7 +24,7 @@ On Linux Nodes, each component runs as its own unprivileged systemd unit owned b
 - **Pushing and updating capabilities (`CoreFrame::InstallCapability` / `EnableCapability` / `DisableCapability`).** Over an authenticated `kleya/core/1` session, `kleya` CLI may push a `blake3.sum`-verified capability binary (for example `kleya-noded` or `kleya-spaced`, streaming the binary bytes on a dedicated unidirectional stream following `CoreFrame::InstallCapability` so `FRAME_MAX = 65_536` is never exceeded) or instruct `kleyad` to enable, disable, or stage an update for `/opt/kleya/bin/kleya-<cap>d`:
   - For stateless/reconnectable capabilities (`kleya-noded`), `kleyad` atomically swaps the binary and restarts `kleya-noded.service` (keeping `kleya-noded.previous` and rolling back if it fails to register on `kleyad.sock` within 15 seconds).
   - For stateful mount-holding capabilities (`kleya-spaced`), `kleyad` atomically swaps `/opt/kleya/bin/kleya-spaced` on disk without killing active `kleya-spaced@<space>.service` units; active mounts stay on the running inode until unmounted or explicitly restarted, while new mounts start on the updated binary.
-- **Release verification:** All release archive downloads (`kleya-cli-<target>.tar.xz`, `kleyad-<target>.tar.xz`, `kleya-noded-<target>.tar.xz`, `kleya-spaced-<target>.tar.xz`, `kleya-node-<provider>-<target>.tar.xz`, `kleya-enroll-<provider>-<target>.tar.xz`) verify length and `BLAKE3` digest against `blake3.sum` over HTTPS enforcing TLS 1.3 minimum with `X25519MLKEM768` preferred first on `aws-lc-rs`.
+- **Release verification:** All release archive downloads (`kleya-cli-<target>.tar.xz`, `kleya-daemon-<target>.tar.xz`, `node-daemon-<target>.tar.xz`, `space-daemon-<target>.tar.xz`, `kleya-node-aws-<target>.tar.xz`, `kleya-enroll-aws-<target>.tar.xz`) verify length and `BLAKE3` digest against `blake3.sum` over HTTPS enforcing TLS 1.3 minimum with `X25519MLKEM768` preferred first on `aws-lc-rs`.
 
 ---
 

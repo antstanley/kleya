@@ -100,3 +100,16 @@ async fn binary_speaks_node_provider_v1_on_stdio() {
     let status = child.wait().await.unwrap();
     assert!(status.success(), "expected clean exit, got {status}");
 }
+
+#[tokio::test]
+async fn version_is_printed_without_reading_a_request() {
+    let out = Command::new(env!("CARGO_BIN_EXE_kleya-node-aws"))
+        .arg("--version")
+        .stdin(Stdio::null())
+        .output()
+        .await
+        .unwrap();
+    assert!(out.status.success());
+    let line = format!("kleya-node-aws {}\n", env!("CARGO_PKG_VERSION"));
+    assert_eq!(String::from_utf8(out.stdout).unwrap(), line);
+}

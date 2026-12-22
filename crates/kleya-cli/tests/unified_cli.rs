@@ -1,8 +1,8 @@
 #![allow(missing_docs, clippy::unwrap_used)]
 
 use kleya_cli::envelope::BinaryUpdateAction;
-use kleya_cli::update::{build_update_plan, release};
-use kleya_core::{AlpnName, Blake3Digest, CapabilityName, IpcVersion, IrohEndpointId};
+use kleya_cli::update::{build_update_plan, plan::installed_binaries, release};
+use kleya_core::{AlpnName, CapabilityName, IpcVersion};
 use kleya_ipc::{
     capability_socket_path, read_frame, write_frame, BusHello, BusRequest, BusResponse,
     CapabilityAuthPolicy, CapabilityDescriptor, PrivateUnixListener, KLEYAD_SOCKET_NAME,
@@ -351,42 +351,173 @@ async fn space_status_sign_commit_and_exit_code_75_on_fenced_lease() {
     assert_eq!(fenced_out.status.code(), Some(75));
 }
 
-#[test]
-fn multi_binary_update_plan_stages_mounted_spaced() {
-    let tmp = tempfile::tempdir_in("/tmp").unwrap();
-    let bin_dir = tmp.path().join("bin");
-    fs::create_dir(&bin_dir).unwrap();
-    for name in ["kleya", "kleyad", "kleya-spaced", "kleya-node-aws"] {
-        fs::write(bin_dir.join(name), b"stub").unwrap();
+#[tokio::test]
+async fn multi_binary_update_plan_stages_mounted_spaced() {
+    let (_tmp, bin_dir, _run_dir, _cfg_path) = setup_env_dir();
+    let old = ["kleya", "kleyad", "kleya-spaced"];
+    for name in old {
+        write_exec(&bin_dir.join(name), &format!("echo {name} 0.1.0"));
     }
+    write_exec(&bin_dir.join("kleya-node-aws"), "echo kleya-node-aws 0.2.0");
     let target = "aarch64-apple-darwin";
     let digest = "a".repeat(64);
-    let sums = format!(
-        "{digest}  kleya-cli-{target}.tar.xz\n\
-         {digest}  kleyad-{target}.tar.xz\n\
-         {digest}  kleya-spaced-{target}.tar.xz\n\
-         {digest}  kleya-node-aws-{target}.tar.xz\n"
-    );
+    let archives = [
+        "kleya-cli-aarch64-apple-darwin.tar.xz",
+        "kleya-daemon-aarch64-apple-darwin.tar.xz",
+        "space-daemon-aarch64-apple-darwin.tar.xz",
+    ];
+    let sums = archives.map(|name| format!("{digest}  {name}\n")).concat();
+    let asset = |name: &str| release::Asset {
+        name: name.into(),
+        url: "https://host/x".into(),
+        size: 1,
+    };
     let rel = release::Release {
         tag: "v0.2.0".into(),
         version: release::version("0.2.0").unwrap(),
         prerelease: false,
-        assets: Vec::new(),
+        assets: archives.map(asset).to_vec(),
     };
     let now = release::version("0.1.0").unwrap();
-    let plan = build_update_plan(&now, &rel, &sums, target, Some(&bin_dir), true).unwrap();
-    assert_eq!(plan.entries.len(), 4);
-    let spaced = plan
+    let installed = installed_binaries(&bin_dir, &rel.version).await.unwrap();
+    let plan = build_update_plan(&now, &rel, &sums, target, &installed, true).unwrap();
+    let entries: Vec<_> = plan
         .entries
         .iter()
-        .find(|e| e.binary == "kleya-spaced")
+        .map(|e| (e.binary.as_str(), e.action, e.blake3.is_some()))
+        .collect();
+    assert_eq!(
+        entries,
+        [
+            ("kleya", BinaryUpdateAction::Replace, true),
+            ("kleyad", BinaryUpdateAction::Replace, true),
+            ("kleya-spaced", BinaryUpdateAction::StageOnly, true),
+            // Current already, so its archive need not be in the release.
+            ("kleya-node-aws", BinaryUpdateAction::Unchanged, false),
+        ]
+    );
+    let named: Vec<_> = plan.entries.iter().map(|e| e.archive.as_str()).collect();
+    assert_eq!(named[..3], archives);
+}
+
+/// Run `kleya` with a release server that cannot be reached.
+fn offline(run_dir: &Path, cfg_path: &Path, args: &[&str]) -> (Option<i32>, String, String) {
+    let out = Command::new(kleya_bin())
+        .env("HOME", run_dir.parent().unwrap())
+        .env("KLEYA_RUNTIME_DIR", run_dir)
+        .env("KLEYA_UPDATE_API_URL", "https://127.0.0.1:1")
+        .args(["--config", cfg_path.to_str().unwrap()])
+        .args(args)
+        .stdin(Stdio::null())
+        .output()
         .unwrap();
-    assert_eq!(spaced.action, BinaryUpdateAction::StageOnly);
-    let kleyad = plan.entries.iter().find(|e| e.binary == "kleyad").unwrap();
-    assert_eq!(kleyad.action, BinaryUpdateAction::Replace);
-    let _ = (
-        Blake3Digest::new(digest).unwrap(),
-        IrohEndpointId::new("b".repeat(64)).unwrap(),
+    let text = |bytes: Vec<u8>| String::from_utf8(bytes).unwrap();
+    (out.status.code(), text(out.stdout), text(out.stderr))
+}
+
+#[test]
+fn an_update_is_reported_only_for_a_binary_that_was_replaced() {
+    let (_tmp, bin_dir, run_dir, cfg_path) = setup_env_dir();
+    let run = |args: &[&str]| offline(&run_dir, &cfg_path, args);
+    let now = env!("CARGO_PKG_VERSION");
+    for (binary, update, enable) in [
+        (
+            "kleya-spaced",
+            &["cap", "update", "spaces"][..],
+            Some(&["cap", "enable", "spaces"][..]),
+        ),
+        (
+            "kleya-node-aws",
+            &["node", "provider", "update", "aws"][..],
+            None,
+        ),
+    ] {
+        let path = bin_dir.join(binary);
+        write_exec(&path, &format!("echo {binary} {now}"));
+        for args in std::iter::once(update).chain(enable) {
+            let (code, out, err) = run(args);
+            assert_eq!(code, Some(0), "{args:?} {err}");
+            assert!(out.contains(&format!("already at {now}")), "{out}");
+        }
+        // Another version has to be fetched, and that fails.
+        write_exec(&path, &format!("echo {binary} 0.0.1"));
+        let before = fs::read(&path).unwrap();
+        for args in std::iter::once(update).chain(enable) {
+            let (code, out, err) = run(args);
+            assert_eq!(code, Some(74), "{args:?} {err}");
+            assert_eq!(out, "", "{args:?}");
+            assert!(!err.contains("updated"), "{err}");
+        }
+        assert_eq!(fs::read(&path).unwrap(), before);
+        fs::remove_file(&path).unwrap();
+    }
+    assert_eq!(fs::read_dir(&bin_dir).unwrap().count(), 0);
+}
+
+#[test]
+fn a_binary_kleya_does_not_publish_is_never_installed_or_updated() {
+    let (_tmp, bin_dir, run_dir, cfg_path) = setup_env_dir();
+    let run = |args: &[&str]| offline(&run_dir, &cfg_path, args);
+    for args in [
+        &["cap", "update", "other"][..],
+        &["cap", "enable", "other"],
+        &["cap", "update", "other", "--node", "studio"],
+        // `kleya-noded` is the daemon of `nodes`.
+        &["cap", "enable", "node"],
+        &["cap", "update", "node"],
+        &["node", "provider", "update", "other"],
+        &["node", "provider", "enable", "other"],
+    ] {
+        let (code, out, err) = run(args);
+        assert_eq!(code, Some(2), "{args:?} {err}");
+        assert_eq!(out, "", "{args:?}");
+    }
+    // One that is present is trust-checked by `enable` and left as it is.
+    let other = bin_dir.join("kleya-otherd");
+    write_exec(&other, "exit 1");
+    let (code, out, err) = run(&["cap", "enable", "other"]);
+    assert_eq!(code, Some(0), "{err}");
+    assert!(out.contains("third-party"), "{out}");
+    assert_eq!(run(&["cap", "update", "other"]).0, Some(2));
+    fs::set_permissions(&other, fs::Permissions::from_mode(0o777)).unwrap();
+    assert_eq!(run(&["cap", "enable", "other"]).0, Some(74));
+    // Without a name, it is skipped with a note.
+    write_exec(&bin_dir.join("kleya-node-other"), "exit 1");
+    let (code, out, err) = run(&["node", "provider", "update"]);
+    assert_eq!((code, out.as_str()), (Some(0), ""), "{err}");
+    assert!(err.contains("skipped kleya-node-other"), "{err}");
+    fs::write(
+        &cfg_path,
+        format!(
+            "[capabilities]\nenabled = [\"other\"]\nbin_dir = \"{}\"\n",
+            bin_dir.display()
+        ),
+    )
+    .unwrap();
+    let (code, out, err) = run(&["cap", "update"]);
+    assert_eq!((code, out.as_str()), (Some(0), ""), "{err}");
+    assert!(err.contains("skipped capability 'other'"), "{err}");
+}
+
+#[test]
+fn cap_list_does_not_show_the_binary_of_nodes_as_that_of_node() {
+    let (_tmp, bin_dir, run_dir, cfg_path) = setup_env_dir();
+    write_exec(&bin_dir.join("kleya-noded"), "exit 1");
+    let config = fs::read_to_string(&cfg_path).unwrap();
+    fs::write(&cfg_path, config.replace("\"spaces\"", "\"node\"")).unwrap();
+    let (code, out, err) = offline(&run_dir, &cfg_path, &["cap", "list", "--json"]);
+    assert_eq!(code, Some(0), "{err}");
+    let listed: serde_json::Value = serde_json::from_str(&out).unwrap();
+    let installed: Vec<_> = listed["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|item| (item["capability"].as_str().unwrap(), &item["installed"]))
+        .map(|(cap, installed)| (cap, installed.as_bool().unwrap()))
+        .collect();
+    assert_eq!(
+        installed,
+        [("node", false), ("nodes", true), ("spaces", false)]
     );
 }
 
@@ -494,7 +625,8 @@ async fn full_cli_to_kleyad_to_noded_loopback_e2e() {
     use std::{net::SocketAddr, sync::Arc, time::Duration};
     use tokio_util::sync::CancellationToken;
 
-    let (tmp, _bin_dir, ctrl_run, cfg_path) = setup_env_dir();
+    let (tmp, bin_dir, ctrl_run, cfg_path) = setup_env_dir();
+    let local_noded = bin_dir.join("kleya-noded");
     let ctrl_state = tmp.path().join("ctrl-state");
     let node_state = tmp.path().join("node-state");
     let node_run = tmp.path().join("node-run");
@@ -674,6 +806,25 @@ async fn full_cli_to_kleyad_to_noded_loopback_e2e() {
         let caps_json: serde_json::Value = serde_json::from_slice(&caps.stdout).unwrap();
         assert_eq!(caps_json["items"][0]["capability"], "nodes");
         assert_eq!(caps_json["items"][0]["alpn"], "kleya/node/1");
+
+        // 4b. Without a local binary, `cap update --node` sends nothing and `cap enable --node`
+        // says that none was pushed. Neither reports an update.
+        let update = run_cli(&[], &["cap", "update", "nodes", "--node", "studio"], None);
+        let said = String::from_utf8_lossy(&update.stderr);
+        assert_eq!(update.status.code(), Some(2), "{said}");
+        assert!(said.contains("nothing was sent to studio"), "{said}");
+        assert_eq!(update.stdout, b"");
+        let enable = run_cli(&[], &["cap", "enable", "nodes", "--node", "studio"], None);
+        let said = String::from_utf8_lossy(&enable.stderr);
+        assert!(said.contains("no binary was pushed to studio"), "{said}");
+        // Nor is one that the Node could not run.
+        write_exec(&local_noded, "exit 0");
+        fs::write(&local_noded, b"not an executable").unwrap();
+        let update = run_cli(&[], &["cap", "update", "nodes", "--node", "studio"], None);
+        let said = String::from_utf8_lossy(&update.stderr);
+        assert_eq!(update.status.code(), Some(2), "{said}");
+        assert!(said.contains("operating system"), "{said}");
+        fs::remove_file(&local_noded).unwrap();
 
         // 5. `--expected-account` scope pinning rejects mismatched scope with exit code 2.
         let bad_scope = run_cli(

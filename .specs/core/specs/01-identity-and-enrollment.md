@@ -1,6 +1,6 @@
 # 01 — Host Identity and Post-Quantum Enrollment
 
-**Status:** Draft · **Date:** 2026-12-21 · **Owner:** Ant Stanley · **Scope:** core
+**Status:** Draft · **Date:** 2026-12-22 · **Owner:** Ant Stanley · **Scope:** core
 
 Every machine running `kleyad` maintains one durable composite host identity (`Ed25519` + `ML-DSA-65`) and authenticates controller-to-Node trust relationships over ALPN `kleya/core/1` before routing any `paired-controller-only` capability traffic. See [`canonical-types.schema.json`](canonical-types.schema.json) for `HostBinding`, `NodeKind`, `CoreFrame`, `EnrollOpenRequest`, and `EnrollOpenResponse`.
 
@@ -30,7 +30,7 @@ On every fresh `kleya/core/1` control stream after revision announcements and `C
 ## One-shot workload enrollment helper (`enroll-provider/v1`)
 
 - **Invocation:** `kleyad` spawns `/opt/kleya/bin/kleya-enroll-<provider>` with no secret argv or environment variables, writes one UTF-8 JSON line (`EnrollOpenRequest { protocol: "enroll-provider/v1", delivery_key, host_id, nonce, controller, node_endpoint, envelope_b64 }`) to stdin, closes stdin, and reads one UTF-8 JSON line (`EnrollOpenResponse`) from stdout within 30 seconds (`<= 64 KiB`).
-- **AWS reference helper (`kleya-enroll-aws`):** Links only `aws-config` (IMDSv2) and `aws-sdk-kms` (`Decrypt`), reconstructs the instance ARN exclusively from local IMDSv2 metadata (`WorkloadIdentity`), verifies `WorkloadIdentity.instance == host_id`, verifies `response.key_id == delivery_key`, and zeroes plaintext buffers before exiting.
+- **AWS reference helper (`kleya-enroll-aws`):** Links only `aws-config` (IMDSv2) and `aws-sdk-kms` (`Decrypt`), reconstructs the instance ARN exclusively from local IMDSv2 metadata (`WorkloadIdentity`), verifies `WorkloadIdentity.instance == host_id`, verifies `response.key_id == delivery_key`, and zeroes plaintext buffers before exiting. Run with the single argument `--version` it prints its name and version and exits without reading stdin.
 
 ---
 

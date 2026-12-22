@@ -17,7 +17,7 @@ curl --proto '=https' --tlsv1.2 -LsSf \
   https://github.com/antstanley/kleya/releases/download/v0.1.0-rc.7/kleya-cli-installer.sh | sh
 ```
 
-The installer places `kleya` into `~/.cargo/bin/` or `~/.local/bin/`. Ensure `kleyad` is installed alongside `kleya` in the same trusted `bin_dir` (from the [releases page](https://github.com/antstanley/kleya/releases) or built from source below).
+The installer places `kleya` into `~/.cargo/bin/` or `~/.local/bin/`. `kleyad` has an installer of its own, `kleya-daemon-installer.sh`, in the same release. Run it too, so that `kleyad` is in the same trusted `bin_dir` as `kleya`, or build both from source as below. To install by hand, take `kleyad` from `kleya-daemon-<target>.tar.xz` on the [releases page](https://github.com/antstanley/kleya/releases). The [README](../README.md#manual-download) lists the archive of each binary. Releases up to `v0.1.0-rc.7` contain `kleya` alone: with those, build `kleyad` from source.
 
 ### Build from source
 
@@ -65,7 +65,7 @@ kleya node provider enable aws
 kleya node provider list
 ```
 
-If a binary is already present in `bin_dir`, `enable` verifies its ownership and permissions (and queries `describe-provider` for compute plugins). If absent, it downloads the matching release archive over TLS 1.3 (`X25519MLKEM768` preferred) and checks its BLAKE3 digest against `blake3.sum`.
+`enable` installs the binary from the release of your `kleya`'s version. It downloads the archive over TLS 1.3 (`X25519MLKEM768` preferred), checks its BLAKE3 digest against `blake3.sum`, and has the new binary report its version before it is put in place. The command says whether it `installed` the binary, `replaced` one of another version, or found it `already at` this version. `bin_dir` is created if it does not exist. A third-party plugin that you put in `bin_dir` yourself is only checked for ownership and permissions. Compute plugins are also queried with `describe-provider`.
 
 ## 4. Launch or enroll your first Node
 
@@ -204,13 +204,17 @@ kleya terminate dev
 
 ## 6. Update Kleya
 
-Update `kleya` and any locally installed first-party companion binaries in the same directory (`kleyad`, `kleya-noded`, `kleya-spaced`, `kleya-node-*`, `kleya-enroll-*`, `kleya-auth-*` listed in the release's `blake3.sum`; third-party plugins are left untouched):
+Update `kleya` and every other Kleya release binary installed in `bin_dir` (`kleyad`, `kleya-noded`, `kleya-spaced`, `kleya-node-aws`, `kleya-enroll-aws`):
 
 ```bash
 kleya update --check   # preview the UpdatePlan without changing anything
 kleya update           # confirm interactively and replace binaries
 kleya update --yes     # non-interactive (for scripts)
 ```
+
+Each binary is compared by its own version, so a command that was interrupted or a binary that was left behind is caught up by running `kleya update` again. Every new binary is downloaded, verified and tried before the first one is replaced, and `kleya` itself is replaced last. If the release lacks a binary you have installed, nothing is replaced and the command fails. Delete a binary you no longer want, and run it again.
+
+Third-party plugins, `kleya-auth-*` among them, are not updated. The command names those it found.
 
 Active `kleya-spaced` mounts are never killed during an update (`stage-only` on disk until unmounted).
 

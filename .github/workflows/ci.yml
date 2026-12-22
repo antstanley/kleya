@@ -36,15 +36,27 @@ jobs:
         with:
           toolchain: 1.100.1
           components: rustfmt, clippy
+      # First, because any unlocked Cargo command repairs a stale file.
+      - name: Check Cargo.lock
+        run: cargo metadata --locked --format-version 1 > /dev/null
       - uses: Swatinem/rust-cache@v2.9.3
       - run: cargo install cargo-nextest --locked
       - run: cargo install cargo-deny --locked
       - run: cargo install cargo-llvm-cov --locked
       - run: cargo fmt --all -- --check
       - run: cargo clippy --workspace --all-targets --all-features -- -D warnings
+      # The version is `cargo-dist-version` in Cargo.toml. The tests compare
+      # the archives listed here with the ones `kleya update` looks for.
+      - name: List what dist would publish
+        shell: bash
+        run: |
+          curl --proto '=https' --tlsv1.2 -LsSf https://github.com/axodotdev/cargo-dist/releases/download/v0.34.0/cargo-dist-installer.sh | sh
+          dist manifest --artifacts=all --no-local-paths --output-format=json > "$RUNNER_TEMP/dist-manifest.json"
       # One run of the suite, under nextest and its .config/nextest.toml,
       # that also measures coverage.
       - run: cargo llvm-cov nextest --workspace --fail-under-lines 50
+        env:
+          KLEYA_DIST_MANIFEST: ${{ runner.temp }}/dist-manifest.json
       - run: cargo deny check
 
   # Keep emulator coverage advisory. Exercises the kleya-node-aws plugin
