@@ -645,7 +645,7 @@ mod tests {
         let fp_srv = fp.clone();
 
         let server = tokio::spawn(async move {
-            let mut s = listener.accept().await?;
+            let mut s = listener.accept().await;
             let hello: BusHello = read_frame(&mut s).await?;
             assert_eq!(hello.ipc_version, IpcVersion::V1);
             assert_eq!(hello.client_kind, BusClientKind::Cli);

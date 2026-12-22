@@ -20,6 +20,7 @@ rustix = { version = "1", features = ["process"] }
 serde = { workspace = true }
 serde_json = { workspace = true }
 tokio = { workspace = true, features = ["io-util", "net", "time"] }
+tracing = { workspace = true }
 zeroize = "1"
 
 [dev-dependencies]

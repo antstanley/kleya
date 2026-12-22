@@ -67,6 +67,9 @@ use tokio_util::sync::CancellationToken;
 
 mod collection;
 
+#[path = "daemon_e2e/inbound_sessions.rs"]
+mod inbound_sessions;
+
 struct TestKleyad {
     run_dir: PathBuf,
     router: Arc<BusRouter>,
@@ -409,8 +412,9 @@ async fn route_key_isolation_and_pq_peer_chunk_snapshot_transfer() {
     })
     .await;
 
-    // Publish a chunk and sealed snapshot on Host X's beta daemon.
-    let chunk_bytes = b"verified peer chunk payload ".repeat(1_024);
+    // Publish a chunk and sealed snapshot on Host X's beta daemon, each larger than what an
+    // unauthenticated peer may have in flight.
+    let chunk_bytes = b"verified peer chunk payload ".repeat(4_096);
     let snap_bytes = b"sealed snapshot object payload ".repeat(4_096);
     let chunk_digest = beta.daemon().publish_chunk(&chunk_bytes).unwrap();
     let snap_digest = beta.daemon().publish_snapshot(snap_bytes.clone()).unwrap();

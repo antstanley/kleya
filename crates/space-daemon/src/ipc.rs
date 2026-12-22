@@ -63,14 +63,7 @@ pub fn spawn_ipc_server(
             };
             let stream = tokio::select! {
                 () = shutdown.cancelled() => return,
-                accepted = listener.accept() => match accepted {
-                    Ok(s) => s,
-                    Err(e) => {
-                        debug!(error = %e, "control socket accept error");
-                        drop(permit);
-                        continue;
-                    }
-                },
+                stream = listener.accept() => stream,
             };
             let daemon = Arc::clone(&daemon);
             let shutdown = shutdown.clone();

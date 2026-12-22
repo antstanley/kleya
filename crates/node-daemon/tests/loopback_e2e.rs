@@ -601,10 +601,7 @@ async fn noded_reregisters_automatically_after_kleyad_restart() {
         loop {
             let mut client = tokio::select! {
                 () = proxy_cancel_task.cancelled() => break,
-                res = proxy_listener.accept() => match res {
-                    Ok(s) => s,
-                    Err(_) => break,
-                },
+                client = proxy_listener.accept() => client,
             };
             let mut upstream = tokio::net::UnixStream::connect(&bus1_sock).await.unwrap();
             let c = proxy_cancel_task.clone();

@@ -1,19 +1,26 @@
-//! Single `iroh` 1.7 `Endpoint` configuration, TLS 1.3 `EXPORTER-kleya-cap-v1`
-//! channel binding, `EndpointAddr` hint construction, and heartbeats.
+//! Single `iroh` 1.7 `Endpoint` configuration, receive limits before and after authentication,
+//! TLS 1.3 `EXPORTER-kleya-cap-v1` channel binding, `EndpointAddr` hint construction, and
+//! heartbeats.
 
 use crate::storage::failure;
 use iroh::{
-    endpoint::{presets, Connection, QuicTransportConfig, VarInt},
+    endpoint::{presets, ConnectOptions, Connection, QuicTransportConfig, VarInt},
     Endpoint, EndpointAddr, EndpointId, RelayUrl, SecretKey,
 };
-use kleya_core::{AlpnName, Blake3Digest, Error, IrohEndpointId, Result};
+use kleya_core::{
+    limits::{
+        AUTHENTICATED_STREAMS_MAX, UNAUTHENTICATED_BI_STREAMS_MAX,
+        UNAUTHENTICATED_RECEIVE_WINDOW_BYTES, UNAUTHENTICATED_UNI_STREAMS_MAX,
+    },
+    AlpnName, Blake3Digest, Error, IrohEndpointId, Result,
+};
 use std::{net::SocketAddr, time::Duration};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 /// Per-stream QUIC receive window (64 MiB).
 pub const STREAM_RECEIVE_WINDOW: u32 = 64 * 1024 * 1024;
 
-/// Whole-connection QUIC receive window (136 MiB = 2 * 64 MiB + 8 MiB headroom).
+/// QUIC receive window of an authenticated connection (136 MiB = 2 * 64 MiB + 8 MiB headroom).
 pub const CONNECTION_RECEIVE_WINDOW: u32 = STREAM_RECEIVE_WINDOW * 2 + (STREAM_RECEIVE_WINDOW / 8);
 
 /// Whole-connection QUIC send window (128 MiB).
@@ -31,6 +38,7 @@ const HEARTBEAT_SILENCE: Duration = Duration::from_secs(30);
 const _: () = assert!(STREAM_RECEIVE_WINDOW == 67_108_864);
 const _: () = assert!(CONNECTION_RECEIVE_WINDOW == 142_606_336);
 const _: () = assert!(SEND_WINDOW == 134_217_728);
+const _: () = assert!(UNAUTHENTICATED_RECEIVE_WINDOW_BYTES < CONNECTION_RECEIVE_WINDOW);
 const _: () = assert!(CLOSE_DRAIN_TIMEOUT.as_secs() == 3);
 
 fn channel_err<T>(_: T) -> Error {
@@ -41,17 +49,51 @@ fn channel_err<T>(_: T) -> Error {
     .into()
 }
 
-/// Build the canonical Kleya `QuicTransportConfig` (64 MiB stream / 136 MiB conn / 128 MiB send).
-#[must_use]
-pub fn transport_config() -> QuicTransportConfig {
+fn limited_config(window_bytes: u32, bi_streams: u32, uni_streams: u32) -> QuicTransportConfig {
+    assert!(window_bytes > 0);
+    assert!(bi_streams > 0);
     QuicTransportConfig::builder()
         .stream_receive_window(VarInt::from_u32(STREAM_RECEIVE_WINDOW))
-        .receive_window(VarInt::from_u32(CONNECTION_RECEIVE_WINDOW))
+        .receive_window(VarInt::from_u32(window_bytes))
         .send_window(SEND_WINDOW)
+        .max_concurrent_bidi_streams(VarInt::from_u32(bi_streams))
+        .max_concurrent_uni_streams(VarInt::from_u32(uni_streams))
+        .datagram_receive_buffer_size(None)
         .build()
 }
 
-/// Bind a single `iroh` 1.7 `Endpoint` with Kleya's transport windows and accepted ALPNs.
+/// `QuicTransportConfig` of an authenticated peer (64 MiB stream / 136 MiB conn / 128 MiB send).
+#[must_use]
+pub fn transport_config() -> QuicTransportConfig {
+    limited_config(
+        CONNECTION_RECEIVE_WINDOW,
+        AUTHENTICATED_STREAMS_MAX,
+        AUTHENTICATED_STREAMS_MAX,
+    )
+}
+
+/// `QuicTransportConfig` of a peer that is not authenticated (64 KiB conn, one stream). The
+/// stream window cannot be changed later, so it is already that of [`transport_config`].
+#[must_use]
+pub fn restricted_transport_config() -> QuicTransportConfig {
+    limited_config(
+        UNAUTHENTICATED_RECEIVE_WINDOW_BYTES,
+        UNAUTHENTICATED_BI_STREAMS_MAX,
+        UNAUTHENTICATED_UNI_STREAMS_MAX,
+    )
+}
+
+/// Give the peer of an open connection the receive limits of [`transport_config`]. Call it only
+/// once the peer is authenticated. Repeating it changes nothing.
+pub fn raise_receive_limits(conn: &Connection) {
+    let streams = VarInt::from_u32(AUTHENTICATED_STREAMS_MAX);
+    conn.set_receive_window(VarInt::from_u32(CONNECTION_RECEIVE_WINDOW));
+    conn.set_max_concurrent_bi_streams(streams);
+    conn.set_max_concurrent_uni_streams(streams);
+}
+
+/// Bind a single `iroh` 1.7 `Endpoint` with Kleya's accepted ALPNs. Every connection starts with
+/// [`restricted_transport_config`], except those that [`dial_alpn`] opens.
 ///
 /// When `loopback_only` is `false`, uses `presets::N0` (relay-only discovery).
 /// When `loopback_only` is `true` (tests), uses `presets::Minimal` with zero external relays.
@@ -66,7 +108,7 @@ pub async fn bind_endpoint(
         Endpoint::builder(presets::N0)
     }
     .secret_key(key)
-    .transport_config(transport_config());
+    .transport_config(restricted_transport_config());
     if !alpns.is_empty() {
         builder = builder.alpns(alpns);
     }
@@ -100,8 +142,23 @@ pub fn build_endpoint_addr(
     Ok(addr)
 }
 
-/// Dial a dedicated per-ALPN QUIC connection on the shared `Endpoint`.
+/// Dial a dedicated per-ALPN QUIC connection on the shared `Endpoint`. TLS proves that the peer
+/// holds the dialed `EndpointId`, so it has the limits of [`transport_config`] from the start.
 pub async fn dial_alpn(
+    endpoint: &Endpoint,
+    addr: impl Into<EndpointAddr>,
+    alpn: &AlpnName,
+) -> Result<Connection> {
+    let options = ConnectOptions::new().with_transport_config(transport_config());
+    let connecting = endpoint
+        .connect_with_opts(addr, alpn.as_bytes(), options)
+        .await
+        .map_err(channel_err)?;
+    connecting.await.map_err(channel_err)
+}
+
+/// Dial like [`dial_alpn`], but leave the peer with [`restricted_transport_config`].
+pub async fn dial_alpn_restricted(
     endpoint: &Endpoint,
     addr: impl Into<EndpointAddr>,
     alpn: &AlpnName,
@@ -164,6 +221,85 @@ pub async fn heartbeat(conn: &Connection, controller: bool) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::future::Future;
+
+    /// Long enough for a loopback round trip, so that what has not happened by then waits.
+    const SILENCE: Duration = Duration::from_millis(300);
+    const ANSWER_LIMIT: Duration = Duration::from_secs(5);
+
+    async fn waits(action: impl Future) -> bool {
+        tokio::time::timeout(SILENCE, action).await.is_err()
+    }
+
+    async fn proceeds<T, E>(action: impl Future<Output = std::result::Result<T, E>>) -> bool {
+        matches!(tokio::time::timeout(ANSWER_LIMIT, action).await, Ok(Ok(_)))
+    }
+
+    /// Two endpoints with one connection from the second to the first: `(dialed, accepted)`.
+    async fn connected(restricted: bool) -> Result<([Endpoint; 2], Connection, Connection)> {
+        let alpn = AlpnName::space_v1();
+        let a = bind_endpoint(SecretKey::generate(), vec![alpn.as_bytes().to_vec()], true).await?;
+        let b = bind_endpoint(SecretKey::generate(), vec![], true).await?;
+        let dial = async {
+            if restricted {
+                dial_alpn_restricted(&b, a.addr(), &alpn).await
+            } else {
+                dial_alpn(&b, a.addr(), &alpn).await
+            }
+        };
+        let (dialed, accepted) = tokio::try_join!(dial, async {
+            let incoming = a.accept().await.ok_or_else(|| failure("closed"))?;
+            incoming.await.map_err(channel_err)
+        })?;
+        Ok(([a, b], dialed, accepted))
+    }
+
+    #[tokio::test]
+    async fn unauthenticated_peer_may_have_64_kib_and_one_stream_in_flight() -> Result<()> {
+        const WINDOW: usize = UNAUTHENTICATED_RECEIVE_WINDOW_BYTES as usize;
+        let (endpoints, peer, accepted) = connected(false).await?;
+        assert_eq!(peer.max_datagram_size(), None);
+        let data = vec![1; 2 * WINDOW];
+        let (mut tx, _rx) = peer.open_bi().await.map_err(channel_err)?;
+        assert!(proceeds(tx.write_all(&data[..WINDOW - 1])).await);
+        assert!(proceeds(tx.write_all(&[1])).await);
+        assert!(waits(tx.write_all(&[1])).await);
+        assert!(waits(peer.open_bi()).await);
+        assert!(waits(peer.open_uni()).await);
+
+        raise_receive_limits(&accepted);
+        raise_receive_limits(&accepted);
+        assert!(proceeds(tx.write_all(&data)).await);
+        assert_eq!(peer.max_datagram_size(), None);
+        let mut open = Vec::new();
+        for _ in 1..AUTHENTICATED_STREAMS_MAX {
+            open.push(tokio::time::timeout(ANSWER_LIMIT, peer.open_bi()).await);
+        }
+        assert!(open.iter().all(|opened| matches!(opened, Ok(Ok(_)))));
+        assert!(waits(peer.open_bi()).await);
+        assert!(proceeds(peer.open_uni()).await);
+        for endpoint in &endpoints {
+            close_endpoint(endpoint).await;
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn dialed_peer_is_restricted_only_for_a_restricted_dial() -> Result<()> {
+        for restricted in [false, true] {
+            let (endpoints, dialed, peer) = connected(restricted).await?;
+            assert_eq!(peer.max_datagram_size(), None);
+            // The peer learns of the dialer's limits with the end of the handshake.
+            assert_eq!(waits(peer.open_uni()).await, restricted);
+            let _first = peer.open_bi().await.map_err(channel_err)?;
+            assert_eq!(waits(peer.open_bi()).await, restricted);
+            assert!(dialed.close_reason().is_none());
+            for endpoint in &endpoints {
+                close_endpoint(endpoint).await;
+            }
+        }
+        Ok(())
+    }
 
     #[tokio::test]
     async fn channel_binding_matches_on_both_ends_and_differs_across_connections() -> Result<()> {

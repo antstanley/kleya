@@ -328,3 +328,5 @@ If a stored record or snapshot cannot be read or accepted, `gc` stops with exit 
 **Do not add a bucket lifecycle rule that expires objects under the Space's prefix.** Workspaces keep using old objects for as long as their files do not change.
 
 Unmount flushes every workspace first. If it cannot confirm that the edits are stored, it exits `74`, and the Space stays mounted with its leases and your edits. Fix the cause and unmount again. `--force` unmounts anyway and discards the edits.
+
+A mounted Space keeps running the `kleya-spaced` it was mounted with. When you update `kleyad` to a release whose notes ask for it, Spaces that were already mounted keep working locally and through S3, but peers cannot fetch from them until you unmount them and mount them again.

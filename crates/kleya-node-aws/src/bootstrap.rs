@@ -128,6 +128,7 @@ User=ec2-user
 WorkingDirectory=/home/ec2-user
 RuntimeDirectory=kleya
 RuntimeDirectoryMode=0700
+RuntimeDirectoryPreserve=restart
 ExecStartPre=+/usr/local/libexec/kleya-check-ssh
 ExecStartPre=/usr/local/libexec/kleyad-restore
 ExecStart=/opt/kleya/bin/kleyad serve --system-node
@@ -135,6 +136,7 @@ ExecStopPost=/usr/local/libexec/kleyad-unconfirmed
 Restart=on-failure
 RestartSec=5s
 TimeoutStopSec=10s
+MemoryMax=50%
 
 [Install]
 WantedBy=multi-user.target
@@ -426,6 +428,8 @@ mod tests {
         assert!(!script.contains("AcceptEnv"));
         assert!(script.contains("ExecStart=/opt/kleya/bin/kleyad serve"));
         assert!(script.contains("ExecStart=/opt/kleya/bin/kleya-noded serve"));
+        assert_eq!(script.matches("\nMemoryMax=50%\n").count(), 1);
+        assert!(script.contains("\nRuntimeDirectoryPreserve=restart\n"));
         assert!(script.contains("systemctl start --no-block kleyad.service kleya-noded.service"));
 
         // Verify it fits within AWS 16 KiB gzipped user-data limit even with ghostty enabled.
@@ -449,6 +453,8 @@ mod tests {
         assert!(script.contains("kleya_fetch 'kleya-spaced'"));
         assert!(script.contains("dnf install -y nfs-utils"));
         assert!(script.contains("kleya-spaced@.service"));
+        assert_eq!(script.matches("\nMemoryMax=50%\n").count(), 1);
+        assert!(script.contains("\nRuntimeDirectoryPreserve=restart\n"));
         assert!(render_encoded_user_data(&spec, &cfg).is_ok());
 
         let install_only = render_install_section(&spec, &cfg, true, true).unwrap();
