@@ -245,11 +245,13 @@ If another host takes over a workspace (`kleya space ws attach <space> <ws> --ta
    ```
 3. To recover, inspect your quarantined files, copy or diff what you want into a freshly attached workspace, and clean up once reconciled.
 
+The quarantine always has every file you modified. Files you had not modified are only references to the snapshot you were working from. They are certain to be readable only if your host published its quarantine record within 17 hours of that snapshot being replaced, because [garbage collection](#garbage-collection-unmounting-and-daemon-lifecycle) may remove them later.
+
 See [Troubleshooting — Exit code 75 (`LeaseFenced`) recovery](troubleshooting.md#exit-code-75-leasefenced-recovery) for step-by-step recovery commands.
 
 ## Checking and repairing stored records
 
-`kleya space recover` checks every signed record in the bucket and repairs what hosts refuse. It uses the root key, so run it on the machine where you ran `kleya space init`. The Space need not be mounted.
+`kleya space recover` checks every signed record in the bucket, and that the data each one names is still there. It repairs what hosts refuse and workspaces that have lost data. It uses the root key, so run it on the machine where you ran `kleya space init`. The Space need not be mounted.
 
 ```bash
 # Check only. Exits 0 if every record passes, 1 if any fails
@@ -258,13 +260,34 @@ kleya space recover work
 # Accept a bucket whose objects were copied from another one
 kleya space recover work --copied
 
-# Replace the lease of one workspace that hosts refuse
+# Repair one workspace whose lease hosts refuse or whose stored files are incomplete
 kleya space recover work --ws agent-1
 ```
 
 Both repairs ask first and need a terminal. If there is nothing to repair, they change nothing.
 
 Each host remembers the newest lease it has accepted for each workspace. If the bucket later has an older one or none, the host refuses it, keeps your local edits, and prints a command with `--mark`. Copy that command as it stands to the machine with the root key. Run it before the next `kleya space gc`, which may delete the snapshot that is to be restored.
+
+### Repairing one workspace
+
+`kleya space recover work --ws agent-1` changes nothing if the workspace is in order. Otherwise it says what is wrong, which snapshot it would restore and who wrote it, and asks:
+
+```text
+lease of workspace 'agent-1' fails: incomplete
+2 files are lost from its snapshot of 2026-12-20 14:02 UTC (epoch 7):
+  repo/src/main.rs
+  repo/data/input.bin
+recover workspace 'agent-1' in Space 'work' from the snapshot of 2026-12-20 09:15 UTC (epoch 6, written by 3f9c…e1)? Later changes are not kept. [y/N]
+```
+
+- **It restores only a snapshot whose data is all there.** Changes made after that snapshot are lost, so first copy what you still need from any host that has the workspace mounted, then unmount it there.
+- **If the question names a newer complete snapshot**, a later flush was stored but never became current, or the mark is out of date. To use it, answer no and run the command again with the `--mark` that is printed, exactly as printed.
+- **If no complete snapshot is left**, the command lists the lost files, changes nothing and exits `1`. With `--accept-loss` it takes the marked or current snapshot if that can be read, otherwise the newest one that can, and restores it without the lost files. It still asks first. Use this too if the newer changes matter more to you than the lost files.
+- **If the bucket changes while the question is open**, the repair is not made and the command exits `74`. Run it again.
+
+The next `kleya space gc` may delete the snapshot that was replaced. Copy out what you still want before you run it.
+
+The check downloads no file content, but reads the header of every packlet: about 262,000 requests for 1 TiB, and three times that for a repair.
 
 ### Moving a Space to another bucket
 
@@ -283,7 +306,7 @@ All objects must have been copied within seven days. S3 replication keeps the or
 # Preview unreachable S3 snapshots and .spack packlets without deleting anything
 kleya space gc work --dry-run
 
-# Reclaim unreachable S3 objects (acquires a short-lived writer lock)
+# Reclaim S3 objects that nothing has referenced for 24 hours
 kleya space gc work
 
 # Flush dirty snapshots, release S3 leases, and unmount
@@ -298,4 +321,10 @@ kleya space daemon status work
 kleya space daemon stop work
 ```
 
-If a stored record cannot be accepted, `gc` stops with exit `74` before it deletes anything. Run [`kleya space recover`](#checking-and-repairing-stored-records) to see which records fail.
+You can run `gc` while workspaces are in use. It keeps every object that is less than 24 hours old, so space is not freed at once; `retained_recent` in its output counts them. One run may take up to four hours.
+
+If a stored record or snapshot cannot be read or accepted, `gc` stops with exit `74` and deletes nothing more. So does `--dry-run`. Run [`kleya space recover`](#checking-and-repairing-stored-records) to see what fails.
+
+**Do not add a bucket lifecycle rule that expires objects under the Space's prefix.** Workspaces keep using old objects for as long as their files do not change.
+
+Unmount flushes every workspace first. If it cannot confirm that the edits are stored, it exits `74`, and the Space stays mounted with its leases and your edits. Fix the cause and unmount again. `--force` unmounts anyway and discards the edits.

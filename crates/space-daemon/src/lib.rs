@@ -27,14 +27,19 @@
 
 pub mod attestations;
 pub mod bus;
+mod complete;
 pub mod content;
+mod gc;
+mod git_lock;
 pub mod hydrate;
 pub mod ipc;
 pub mod lease_marks;
 pub mod limits;
 pub mod mesh;
+mod packlets;
 pub mod records;
 pub mod recover;
+mod repair;
 pub mod run;
 pub mod service;
 pub mod snapshot_sync;

@@ -183,6 +183,43 @@ kleya space recover <SPACE> --ws <WS> --mark <MARK>
 
 Then attach the workspace again. `kleya space recover <SPACE>` alone can report no failure there, because that machine may never have seen the newer lease.
 
+## Incomplete or uncertain Space data (exit `74`)
+
+### `garbage collection stopped`
+
+`kleya space gc` could not tell what is still in use, so it deleted nothing further. The message names the object and how many objects had been deleted before; those were not in use.
+
+1. If the object is a record or a snapshot, list what fails with `kleya space recover <SPACE>` and repair it as described [above](#refused-space-records-exit-2-or-74-from-gc) or [below](#a-workspace-has-lost-files-incomplete).
+2. If the store could not be reached or the lock was lost, wait a minute.
+3. Run `kleya space gc <SPACE>` again.
+
+### A workspace has lost files (`incomplete`)
+
+Objects are gone from the bucket, for example because of a lifecycle rule or a manual deletion.
+
+1. Find the damage. This changes nothing:
+   ```bash
+   kleya space recover <SPACE>
+   ```
+2. On every host that has the workspace mounted, copy out what can still be read, then unmount it there.
+3. Restore a complete snapshot. The command shows it, lists the lost files and asks:
+   ```bash
+   kleya space recover <SPACE> --ws <WS>
+   ```
+4. Add `--accept-loss` only if no complete snapshot is left, or if the newer changes matter more to you than the lost files.
+5. Attach the workspace again and copy the rescued files back.
+
+A `quarantine/` record whose snapshot is gone cannot be repaired. Delete the object from the bucket.
+
+### `flush of workspace '<ws>' is incomplete`
+
+Your edits are not yet safely in the bucket. They are kept on this host, and unmount leaves the Space mounted.
+
+- If the message names a path, its content can no longer be read from this host, a peer or the bucket. Delete the file or put it back from another copy, then retry.
+- Otherwise the upload took longer than six hours, or an uploaded object could not be found again. Retry.
+
+**Do not unmount with `--force`.** It discards the edits.
+
 ### `missing field 'store_copies'` when attaching a Space
 
 The Space was created by an earlier release, whose manifest this release cannot read. Replace it with a new Space:

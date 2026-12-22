@@ -24,8 +24,8 @@ use space_core::{
     slices::{route_path, SliceRoute, SpaceIgnore},
     Result, SpaceError,
 };
-use space_nfs::{proto::FType3, SpaceVfs};
-use std::collections::BTreeMap;
+use space_nfs::{proto::FType3, storage::StoredInode, ChunkHydrator, SpaceVfs};
+use std::collections::{BTreeMap, BTreeSet};
 
 pub use space_core::merkle::{empty_workspace_digest, EMPTY_WORKSPACE_SEED};
 
@@ -34,14 +34,21 @@ struct TreeCollector<'a> {
     ignore: SpaceIgnore,
     directories: BTreeMap<Blake3Digest, Vec<InodeEntry>>,
     manifests: BTreeMap<Blake3Digest, Vec<ChunkRef>>,
+    /// Content of modified files, which is always uploaded.
     chunks: BTreeMap<Blake3Digest, Vec<u8>>,
+    /// Digests that may be named without uploading them.
+    carry: &'a BTreeSet<Blake3Digest>,
+    /// Chunks of unmodified files outside the carry set, with one path that needs each.
+    outside: BTreeMap<Blake3Digest, String>,
 }
 
 impl<'a> TreeCollector<'a> {
-    fn new(vfs: &'a SpaceVfs, ignore: SpaceIgnore) -> Self {
+    fn new(vfs: &'a SpaceVfs, ignore: SpaceIgnore, carry: &'a BTreeSet<Blake3Digest>) -> Self {
         Self {
             vfs,
             ignore,
+            carry,
+            outside: BTreeMap::new(),
             directories: BTreeMap::new(),
             manifests: BTreeMap::new(),
             chunks: BTreeMap::new(),
@@ -99,7 +106,7 @@ impl<'a> TreeCollector<'a> {
                     entries.push(entry);
                 }
                 FType3::Reg => {
-                    let entry = self.collect_regular_file(name, child_ino, &inode)?;
+                    let entry = self.collect_regular_file(name, &child_rel, child_ino, &inode)?;
                     entries.push(entry);
                 }
             }
@@ -113,29 +120,15 @@ impl<'a> TreeCollector<'a> {
     fn collect_regular_file(
         &mut self,
         name: String,
+        path: &str,
         ino: u64,
-        inode: &space_nfs::storage::StoredInode,
+        inode: &StoredInode,
     ) -> Result<InodeEntry> {
-        // Unmodified sparse remote files preserve their Merkle payload without cold downloads.
+        // Unmodified sparse remote files preserve their Merkle payload. Only chunks that the
+        // replaced snapshot does not hold are read and uploaded again.
         if !inode.has_upper_extents {
             if let Some(payload) = &inode.remote_payload {
-                if let InodePayload::Chunked { manifest_blake3 } = payload {
-                    let manifest =
-                        inode
-                            .remote_manifest
-                            .clone()
-                            .ok_or_else(|| SpaceError::Validation {
-                                reason: "sparse chunked inode missing remote_manifest".into(),
-                            })?;
-                    let computed = hash_manifest(&manifest)?;
-                    if computed != *manifest_blake3 {
-                        return Err(SpaceError::IntegrityMismatch {
-                            expected: manifest_blake3.to_hex(),
-                            actual: computed.to_hex(),
-                        });
-                    }
-                    self.manifests.insert(*manifest_blake3, manifest);
-                }
+                self.collect_unmodified(path, inode, payload)?;
                 let entry = InodeEntry {
                     name,
                     mode: inode.mode & 0o7777,
@@ -166,6 +159,43 @@ impl<'a> TreeCollector<'a> {
         }
         Ok(indexed.entry)
     }
+
+    /// Record the manifest of an unmodified file and which of its chunks must be uploaded again.
+    fn collect_unmodified(
+        &mut self,
+        path: &str,
+        inode: &StoredInode,
+        payload: &InodePayload,
+    ) -> Result<()> {
+        let digests = match payload {
+            InodePayload::SingleChunk { blake3 } => vec![*blake3],
+            InodePayload::Chunked { manifest_blake3 } => {
+                let missing = || SpaceError::Validation {
+                    reason: "sparse chunked inode missing remote_manifest".into(),
+                };
+                let manifest = inode.remote_manifest.clone().ok_or_else(missing)?;
+                let computed = hash_manifest(&manifest)?;
+                if computed != *manifest_blake3 {
+                    return Err(SpaceError::IntegrityMismatch {
+                        expected: manifest_blake3.to_hex(),
+                        actual: computed.to_hex(),
+                    });
+                }
+                let digests = manifest.iter().map(|chunk| chunk.blake3).collect();
+                self.manifests.insert(*manifest_blake3, manifest);
+                digests
+            }
+            _ => Vec::new(),
+        };
+        for digest in digests {
+            if !self.carry.contains(&digest) {
+                self.outside
+                    .entry(digest)
+                    .or_insert_with(|| path.to_owned());
+            }
+        }
+        Ok(())
+    }
 }
 
 /// Parameters for building and causally uploading a workspace snapshot.
@@ -176,6 +206,10 @@ pub struct WorkspaceFlushParams<'a> {
     pub store: &'a dyn ObjectStore,
     /// Local packlet header index.
     pub packlet_index: &'a PackletIndex,
+    /// Source of chunks that are not in the local cache.
+    pub hydrator: &'a dyn ChunkHydrator,
+    /// Carry set of the workspace: digests the snapshot may name without uploading them.
+    pub carry: &'a BTreeSet<Blake3Digest>,
     /// Local peer content store.
     pub content: &'a ContentStore,
     /// Daemon ephemeral member signing keypair.
@@ -198,15 +232,26 @@ pub struct WorkspaceFlushParams<'a> {
     pub ignore: SpaceIgnore,
 }
 
+/// Snapshot whose objects have been uploaded but that no record names yet.
+pub struct UploadedSnapshot {
+    /// `BLAKE3` digest of the `.snap` object.
+    pub digest: Blake3Digest,
+    /// Its content.
+    pub bundle: SnapshotBundle,
+    /// Keys of the packlets and of the `.snap` that this flush uploaded.
+    pub objects: Vec<String>,
+}
+
 /// Snapshot `ws/<workspace>` from `SpaceVfs` and upload `.spack` packlets BEFORE `.snap`.
 ///
-/// Returns `(snapshot_blake3, bundle)` ready for the final `WorkspaceLease` `If-Match` update.
+/// Fails with `FlushIncomplete` if an unmodified file has a chunk outside the carry set that
+/// cannot be read. The result is ready for the final `WorkspaceLease` `If-Match` update.
 pub async fn build_and_upload_workspace_snapshot(
     params: WorkspaceFlushParams<'_>,
-) -> Result<(Blake3Digest, SnapshotBundle)> {
+) -> Result<UploadedSnapshot> {
     let held = params.held.lease();
     let ws_rel = format!("ws/{}", held.workspace);
-    let mut collector = TreeCollector::new(params.vfs, params.ignore.clone());
+    let mut collector = TreeCollector::new(params.vfs, params.ignore.clone(), params.carry);
     let root_tree = if let Some(dir_ino) = params.vfs.lookup_rel_path(&ws_rel)? {
         collector.collect_dir(dir_ino, &ws_rel, 0)?
     } else {
@@ -216,7 +261,18 @@ pub async fn build_and_upload_workspace_snapshot(
     };
 
     // Causal Step 1: seal and upload all `.spack` packlets BEFORE uploading `.snap`.
-    upload_chunks(&params, collector.chunks).await?;
+    let mut uploads = PackletUploads::new(&params);
+    for (digest, path) in &collector.outside {
+        if !collector.chunks.contains_key(digest) {
+            let bytes = read_outside_carry_set(&params, digest, path).await?;
+            uploads.push(*digest, bytes).await?;
+        }
+    }
+    for (digest, bytes) in collector.chunks {
+        params.vfs.store().put_cached_chunk(&digest, &bytes)?;
+        uploads.push(digest, bytes).await?;
+    }
+    let mut objects = uploads.finish().await?;
 
     // Causal Step 2: sign, seal, and upload `.snap` BEFORE updating `WorkspaceLease`.
     // The header is dated only now, after uploads that may have taken a long time.
@@ -245,74 +301,96 @@ pub async fn build_and_upload_workspace_snapshot(
         manifests: collector.manifests,
     };
     let snap_bytes = encode_snapshot(params.keys, &bundle)?;
-    let snap_digest = Blake3Digest::hash(&snap_bytes);
-    params
-        .store
-        .put(
-            &s3_keys::snapshot(&snap_digest),
-            snap_bytes.clone(),
-            PutCondition::Unconditional,
-        )
-        .await?;
+    let digest = Blake3Digest::hash(&snap_bytes);
+    let key = s3_keys::snapshot(&digest);
+    let any = PutCondition::Unconditional;
+    params.store.put(&key, snap_bytes.clone(), any).await?;
+    objects.push(key);
     let _ = params.content.publish_snapshot(snap_bytes);
-    Ok((snap_digest, bundle))
+    Ok(UploadedSnapshot {
+        digest,
+        bundle,
+        objects,
+    })
 }
 
-/// Bundle `chunks` into packlets, and upload and index each of them.
-async fn upload_chunks(
+/// Read a chunk that the replaced snapshot does not hold: from the local cache, else a peer or S3.
+async fn read_outside_carry_set(
     params: &WorkspaceFlushParams<'_>,
-    chunks: BTreeMap<Blake3Digest, Vec<u8>>,
-) -> Result<()> {
-    let mut builder = PackletBuilder::new();
-    for (digest, chunk_bytes) in chunks {
-        params.vfs.store().put_cached_chunk(&digest, &chunk_bytes)?;
-        if !builder.is_empty()
-            && builder.approx_bytes().saturating_add(chunk_bytes.len()) > PACKLET_TARGET_BYTES
-        {
-            let finished = std::mem::take(&mut builder).finish(params.keys)?;
-            upload_and_index_packlet(
-                params.store,
-                params.keys,
-                params.packlet_index,
-                finished.packlet_blake3,
-                finished.bytes,
-            )
-            .await?;
-        }
-        builder.push_chunk(digest, chunk_bytes)?;
+    digest: &Blake3Digest,
+    path: &str,
+) -> Result<Vec<u8>> {
+    // A damaged cache entry is no reason to fail while the chunk can be read elsewhere.
+    if let Ok(Some(bytes)) = params.vfs.store().get_cached_chunk(digest) {
+        return Ok(bytes);
     }
-    if !builder.is_empty() {
-        let finished = builder.finish(params.keys)?;
-        upload_and_index_packlet(
-            params.store,
-            params.keys,
-            params.packlet_index,
-            finished.packlet_blake3,
-            finished.bytes,
-        )
-        .await?;
-    }
-    Ok(())
+    let cause = match params.hydrator.fetch_chunk(digest).await {
+        Ok(Some(bytes)) if Blake3Digest::hash(&bytes) == *digest => return Ok(bytes),
+        Ok(Some(_)) => "its content does not match its digest".to_owned(),
+        Ok(None) => "it is no longer stored".to_owned(),
+        Err(err) => err.to_string(),
+    };
+    Err(SpaceError::FlushIncomplete {
+        workspace: params.held.lease().workspace.clone(),
+        reason: format!("chunk {digest} of '{path}' cannot be read: {cause}"),
+    })
 }
 
-async fn upload_and_index_packlet(
-    store: &dyn ObjectStore,
-    keys: &SpaceDomainKeys,
-    packlet_index: &PackletIndex,
-    packlet_blake3: Blake3Digest,
-    bytes: Vec<u8>,
-) -> Result<()> {
-    store
-        .put(
-            &s3_keys::packlet(&packlet_blake3),
-            bytes,
-            PutCondition::Unconditional,
-        )
-        .await?;
-    let _ = packlet_index
-        .index_packlet(store, keys, &packlet_blake3)
-        .await?;
-    Ok(())
+/// Bundles chunks into packlets, and uploads and indexes each packlet once it is full.
+struct PackletUploads<'a> {
+    params: &'a WorkspaceFlushParams<'a>,
+    builder: PackletBuilder,
+    /// Keys of the packlets uploaded so far.
+    objects: Vec<String>,
+}
+
+impl<'a> PackletUploads<'a> {
+    fn new(params: &'a WorkspaceFlushParams<'a>) -> Self {
+        Self {
+            params,
+            builder: PackletBuilder::new(),
+            objects: Vec::new(),
+        }
+    }
+
+    async fn push(&mut self, digest: Blake3Digest, bytes: Vec<u8>) -> Result<()> {
+        let size = self.builder.approx_bytes().saturating_add(bytes.len());
+        if !self.builder.is_empty() && size > PACKLET_TARGET_BYTES {
+            self.upload().await?;
+        }
+        self.builder.push_chunk(digest, bytes)
+    }
+
+    async fn upload(&mut self) -> Result<()> {
+        assert!(!self.builder.is_empty());
+        let Self { params, .. } = self;
+        let packlet = std::mem::take(&mut self.builder).finish(params.keys)?;
+        let digest = packlet.packlet_blake3;
+        let key = s3_keys::packlet(&digest);
+        let any = PutCondition::Unconditional;
+        params.store.put(&key, packlet.bytes, any).await?;
+        self.objects.push(key);
+        let index = params.packlet_index;
+        let indexed = index.index_packlet(params.store, params.keys, &digest);
+        match indexed.await {
+            // If the packlet is gone already, confirming the commit finds that out and the
+            // flush is repeated.
+            Err(SpaceError::NotFound { key }) => {
+                tracing::warn!(%key, "packlet disappeared after its upload");
+                Ok(())
+            }
+            other => other.map(drop),
+        }
+    }
+
+    /// Upload what is left, and return the keys of all packlets.
+    async fn finish(mut self) -> Result<Vec<String>> {
+        if !self.builder.is_empty() {
+            self.upload().await?;
+        }
+        assert!(self.builder.is_empty());
+        Ok(self.objects)
+    }
 }
 
 /// Materialize an already-decoded [`SnapshotBundle`] into `SpaceVfs` under `rel_root`
@@ -393,6 +471,9 @@ fn populate_dir(
 ///
 /// Peers and the store are equal sources of the bytes: what counts is that they have the digest
 /// named by an accepted lease and that the header matches that lease.
+///
+/// Returns the digests of all chunks the snapshot names, which are the carry set of a workspace
+/// that has just been attached.
 pub async fn hydrate_snapshot_into_vfs(
     vfs: &SpaceVfs,
     mesh: &Mesh,
@@ -400,12 +481,13 @@ pub async fn hydrate_snapshot_into_vfs(
     authority: &RecordAuthority<'_>,
     lease: &AcceptedLease,
     rel_root: &str,
-) -> Result<()> {
+) -> Result<BTreeSet<Blake3Digest>> {
     let _ = vfs.seed_remote_dir(rel_root, 0o755)?;
     let named = lease.snapshot();
     let snap_digest = named.digest();
     if *snap_digest == empty_workspace_digest() {
-        return vfs.clear_dir_contents(rel_root);
+        vfs.clear_dir_contents(rel_root)?;
+        return Ok(BTreeSet::new());
     }
 
     let mut snap_bytes = None;
@@ -425,7 +507,8 @@ pub async fn hydrate_snapshot_into_vfs(
         });
     };
     let bundle = open_named_snapshot(authority, &named, &bytes)?;
-    materialize_bundle_into_vfs(vfs, &bundle, rel_root)
+    materialize_bundle_into_vfs(vfs, &bundle, rel_root)?;
+    Ok(bundle.chunk_digests())
 }
 
 /// Decode a snapshot after checking its digest and its header against the record that names it.

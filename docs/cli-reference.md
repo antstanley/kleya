@@ -452,29 +452,41 @@ Fetches the leased workspace's scoped credential and commit-signing environment 
 kleya space gc <NAME> [--dry-run]
 ```
 
-Scans S3 via `kleya-spaced worker` to report (`--dry-run`) or delete unreachable snapshots and `.spack` packlets. If a stored record cannot be accepted, it stops with exit `74` and deletes nothing.
+Scans S3 via `kleya-spaced worker` to report (`--dry-run`) or delete snapshots and `.spack` packlets that nothing references and that the store has held for at least 24 hours. It is safe while workspaces are in use. Prints one line:
+
+```text
+gc dry_run=false unreferenced_snapshots=3 unreferenced_packlets=5 retained_recent=12 deleted=8
+```
+
+`retained_recent` counts the snapshots and packlets that are too young to be considered. One run is limited to four hours.
+
+If a stored record, snapshot or packlet header cannot be read or accepted, `gc` stops with exit `74`, names the object and says how many it had deleted. `--dry-run` stops for the same reasons. See [Troubleshooting](troubleshooting.md#garbage-collection-stopped).
 
 ### `kleya space recover`
 
 ```text
-kleya space recover <NAME> [--copied | --ws <WS> [--mark <EPOCH:UPDATED_AT:ROOT_SNAPSHOT>]]
+kleya space recover <NAME> [--copied | --ws <WS> [--mark <EPOCH:UPDATED_AT:ROOT_SNAPSHOT>] [--accept-loss]]
 ```
 
-Checks every signed record in the bucket via `kleya-spaced worker` and repairs what hosts refuse. Needs the root key; the Space need not be mounted. See [Checking and repairing stored records](spaces.md#checking-and-repairing-stored-records).
+Checks every signed record in the bucket via `kleya-spaced worker` and that the snapshot each one names is stored with all its chunks, and repairs what fails. Needs the root key; the Space need not be mounted. See [Checking and repairing stored records](spaces.md#checking-and-repairing-stored-records).
 
 | Flag | Description |
 |---|---|
-| *(none)* | Check only. Prints the object key and reason (`time`, `multipart`, `grant`, `invalid` or `rolled-back`) of each failing record, up to 1,000, and the total |
+| *(none)* | Check only. Prints the object key and reason (`time`, `multipart`, `grant`, `invalid`, `rolled-back` or `incomplete`) of each failing record, up to 1,000, and the total |
 | `--copied` | Accept the storage times of a bucket whose objects were copied from another one |
-| `--ws <WS>` | Publish a new lease for a workspace whose stored lease is missing or refused |
-| `--mark <MARK>` | Newest lease known to the host that refused the stored one. Copy it from that host's message. The form is `<epoch>:<updated_at>:<root_snapshot>`: two decimal numbers and 64 lowercase hexadecimal characters. Requires `--ws` |
+| `--ws <WS>` | Publish a new lease for a workspace whose stored lease is missing or refused, or names a snapshot that is incomplete. Restores a complete snapshot, and says so if a newer complete one exists |
+| `--mark <MARK>` | Newest lease known to the host that refused the stored one. Copy it from that host's message. The form is `<epoch>:<updated_at>:<root_snapshot>`: two decimal numbers and 64 lowercase hexadecimal characters. The question also prints one for a newer complete snapshot; answer no and add it as printed to use that snapshot. Requires `--ws` |
+| `--accept-loss` | Restore the marked or current snapshot, or else the newest that can be read, without the files it has lost. If none can be read, the workspace becomes empty. Still asks first. Requires `--ws` |
 
 | Exit code | Meaning |
 |---|---|
 | `0` | Every record passes, the repair was made, or there was nothing to repair |
-| `1` | Failing records remain (without a flag, or with `--copied`) |
-| `2` | Invalid arguments, no manifest in the bucket, or no snapshot to restore |
+| `1` | Failing records remain (without a flag, or with `--copied`), or no complete snapshot of the workspace is left (`--ws`) |
+| `2` | Invalid arguments, no manifest in the bucket, or neither a mark nor an acceptable lease for the workspace |
 | `10` | A repair was declined, or there is no terminal to ask on |
+| `74` | The store failed, or the bucket changed while the question was open. Run the command again |
+
+The check reads two small ranges of every packlet and no file content: about 262,000 requests for 1 TiB. `--ws` does this up to three times. The next `kleya space gc` may delete the snapshot that a repair replaced.
 
 ### `kleya space daemon`
 
@@ -535,7 +547,7 @@ Single mapping in `crates/kleya-cli/src/exit_code.rs`:
 | Code | `kleya_core::Error` variant(s) | Meaning |
 |---|---|---|
 | `0` | — | Success |
-| `1` | `UserDataTooLarge` | Bootstrap user-data exceeds AWS 16 KiB gzipped cap (also returned by `space verify-commit` when unverified) |
+| `1` | `UserDataTooLarge` | Bootstrap user-data exceeds AWS 16 KiB gzipped cap (also returned by `space verify-commit` when unverified, and by `space recover` when records fail or no complete snapshot is left) |
 | `2` | `ConfigInvalid`, `UserDataNotUtf8`, `BootstrapRender` (or clap parse error) | Invalid config, flags, document, destination exists without `--force`, missing/disabled capability or provider, a binary Kleya does not publish named for install or update, `cap update --node` or `node update` without a suitable local binary, or non-TTY `update` without `--yes` |
 | `3` | `InstanceNotFound`, `NoDefaultVpc`, `NoSubnetInDefaultVpc` | Target Node, binding, default VPC, or subnet not found |
 | `4` | `AmbiguousHandle`, `AmbiguousNodeHandle` | Multiple Nodes matched the handle |
@@ -544,7 +556,7 @@ Single mapping in `crates/kleya-cli/src/exit_code.rs`:
 | `9` | `UnmanagedInstance`, `UnmanagedNode` | Target Node lacks Kleya management ownership |
 | `10` | `UserAborted` | Confirmation or interactive session consent declined, in-flight RPC aborted, `kleya update` interrupted before it replaced anything, or the wait of `kleya node update` interrupted |
 | `70` | `Adapter`, `PluginFailed` | Compute provider plugin or auth adapter error |
-| `74` | `Io` | Local I/O, IPC failure, unreachable `kleyad.sock`, revision mismatch, copy/update verification failure, a release that lacks an installed binary, an update that stopped part way, or a pushed binary that the Node refused, rolled back or never confirmed |
+| `74` | `Io` | Local I/O, IPC failure, unreachable `kleyad.sock`, revision mismatch, copy/update verification failure, a release that lacks an installed binary, an update that stopped part way, a pushed binary that the Node refused, rolled back or never confirmed, or a `space gc` or workspace flush that cannot confirm that data is safe |
 | `75` | `LeaseFenced` | Active Space workspace lease fenced by higher epoch (`HTTP 412`) or exceeded 120s strict offline grace |
 | `76` | `RevokeNotAcknowledged` | The Node is revoked on this host and its sessions are closed, but it did not acknowledge. Repeat `kleya node revoke` to tell it again |
 | `130` | `Cancelled`, `NodeWaitCancelled` | Cancelled via `SIGINT` / Ctrl-C |

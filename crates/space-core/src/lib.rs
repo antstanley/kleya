@@ -18,6 +18,7 @@ pub mod error;
 pub mod fakes;
 pub mod leases;
 pub mod limits;
+pub mod lost_files;
 pub mod merkle;
 pub mod model;
 pub mod packlet;

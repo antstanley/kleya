@@ -1,20 +1,22 @@
 //! End-to-end unit & integration suite for `space-core`.
 
+#![allow(clippy::unwrap_used, clippy::panic)]
+
 use base64::{engine::general_purpose::STANDARD as B64, Engine as _};
 use space_core::{
-    authority::{NamedSnapshot, RecordAuthority},
+    authority::{seal_record, AcceptedLease, NamedSnapshot, RecordAuthority, LEASE_AAD},
     crypto::{
         format_allowed_signers, open_credentials, open_envelope, open_local_blob, random_bytes,
         s3_keys, seal_credentials, seal_envelope, seal_local_blob, sign_commit_signing_cert,
         sign_commit_sshsig_and_attest, sign_op_head_record, sign_peer_presence, sign_slice_root,
-        sign_snapshot_header, sign_space_grant, sign_space_manifest, verify_commit_chain,
-        verify_op_head_record, verify_peer_presence, verify_quarantine_record, verify_slice_root,
-        verify_snapshot_header, verify_space_grant, verify_space_manifest, HybridSigningKeyPair,
-        MlKem768KeyPair, SpaceDomainKeys,
+        sign_snapshot_header, sign_space_grant, sign_space_manifest, sign_workspace_lease,
+        verify_commit_chain, verify_op_head_record, verify_peer_presence, verify_quarantine_record,
+        verify_slice_root, verify_snapshot_header, verify_space_grant, verify_space_manifest,
+        HybridSigningKeyPair, MlKem768KeyPair, SpaceDomainKeys,
     },
     fakes::{FakeClock, InMemoryLeaseMarks, InMemoryObjectStore, SimulatedGeoMesh},
     leases::{
-        replay_offline_git_refs, FlushOutcome, GitRefLockManager, LeaseState,
+        replay_offline_git_refs, FlushOutcome, FlushStart, GitRefLockManager, LeaseState,
         OfflineGitRefTransition, RefReplayOutcome, WorkspaceLeaseManager,
     },
     limits::{GIT_LOCK_TTL_SECONDS, IPC_VERSION_V1, LEASE_STRICT_GRACE_SECONDS},
@@ -22,7 +24,7 @@ use space_core::{
     model::{
         AuthorIdentity, Blake3Digest, CommitVcs, ControlFrame, GrantRole, IrohEndpointId,
         KeyStoreKind, LeaseMark, LeaseMode, OpId, SealedEnvelope, SliceKind, SpaceConfig,
-        SpaceIpcRequest, SpaceIpcResponse, SpaceName, VcsMode, WorkspaceName,
+        SpaceGrant, SpaceIpcRequest, SpaceIpcResponse, SpaceName, VcsMode, WorkspaceName,
     },
     packlet::{decode_chunk_frame, decode_header, parse_prefix, PackletBuilder},
     ports::{Clock, ObjectStore, PutCondition, StoredRecord},
@@ -420,6 +422,133 @@ fn unattended_commit_signing_and_allowed_signers_chain() {
     .is_err());
 }
 
+/// Leave `held` behind the stored lease by an update and a release whose results were lost.
+async fn own_lease_writes_do_not_fence(
+    mgr: &WorkspaceLeaseManager<'_>,
+    (store, keys): (&InMemoryObjectStore, &SpaceDomainKeys),
+    held: &AcceptedLease,
+    (signer, grant): (&HybridSigningKeyPair, &Option<SpaceGrant>),
+    (other_signer, other_grant): (&HybridSigningKeyPair, &Option<SpaceGrant>),
+) {
+    let ws = &held.lease().workspace;
+    let start = FlushStart::sample(store, ws).await.unwrap();
+    let snap = |n: u8| Blake3Digest::from_bytes([n; 32]);
+    let flush = |from: AcceptedLease, n: u8| {
+        let (grant, start) = (grant.clone(), start.clone());
+        async move {
+            mgr.flush_or_fence(signer, grant, &from, snap(n), &start)
+                .await
+        }
+    };
+    let FlushOutcome::Flushed { lease: first } = flush(held.clone(), 1).await.unwrap() else {
+        panic!("expected a flush");
+    };
+    let FlushOutcome::OwnUpdate { lease } = flush(held.clone(), 2).await.unwrap() else {
+        panic!("expected the daemon's own update");
+    };
+    assert_eq!(lease, first);
+    // The same snapshot again is the commit whose answer was lost.
+    let same = flush(held.clone(), 1).await.unwrap();
+    assert!(matches!(same, FlushOutcome::Flushed { lease } if lease == first));
+
+    let endpoint = first.lease().holder.unwrap();
+    let released = mgr
+        .release(signer, grant.clone(), ws, endpoint, snap(1))
+        .await
+        .unwrap();
+    let FlushOutcome::OwnRelease { lease } = flush((*first).clone(), 3).await.unwrap() else {
+        panic!("expected the daemon's own release");
+    };
+    assert_eq!(*lease, released);
+    let again = mgr
+        .reattach(signer, grant.clone(), &lease, &first)
+        .await
+        .unwrap();
+    assert_eq!(again.lease().epoch, first.lease().epoch + 2);
+    assert_eq!(again.lease().holder, Some(endpoint));
+
+    let late = LateWriter {
+        first: *first,
+        released: *lease,
+        held: again,
+    };
+    writes_by_others_do_fence(
+        mgr,
+        (store, keys),
+        late,
+        (signer, grant),
+        (other_signer, other_grant),
+    )
+    .await;
+}
+
+/// Leases that one daemon wrote one after another, the last of which it holds.
+struct LateWriter {
+    first: AcceptedLease,
+    released: AcceptedLease,
+    held: AcceptedLease,
+}
+
+async fn writes_by_others_do_fence(
+    mgr: &WorkspaceLeaseManager<'_>,
+    (store, keys): (&InMemoryObjectStore, &SpaceDomainKeys),
+    late: LateWriter,
+    (signer, grant): (&HybridSigningKeyPair, &Option<SpaceGrant>),
+    (other_signer, other_grant): (&HybridSigningKeyPair, &Option<SpaceGrant>),
+) {
+    let again = &late.held;
+    let ws = &again.lease().workspace;
+    let start = FlushStart::sample(store, ws).await.unwrap();
+    let snap = |n: u8| Blake3Digest::from_bytes([n; 32]);
+    let flush = |n: u8| mgr.flush_or_fence(signer, grant.clone(), again, snap(n), &start);
+
+    // The same epoch under another key is a conflict, not a fence.
+    let theirs = IrohEndpointId::from_bytes([0xAA; 32]);
+    let key = s3_keys::workspace_lease(keys, ws);
+    let mine = store.get(&key).await.unwrap().unwrap().bytes;
+    let rival = sign_workspace_lease(
+        other_signer,
+        again.lease().space_id,
+        ws.clone(),
+        Some(theirs),
+        Some(other_signer.public_key().clone()),
+        again.lease().epoch,
+        again.lease().mode,
+        again.lease().vcs,
+        snap(6),
+        again.lease().updated_at + 1,
+        other_grant.clone(),
+    )
+    .unwrap();
+    let rival = seal_record(keys, LEASE_AAD, &rival).unwrap();
+    let any = PutCondition::Unconditional;
+    store.put(&key, rival, any.clone()).await.unwrap();
+    let conflict = flush(7).await;
+    assert!(matches!(conflict, Err(SpaceError::Conflict { .. })));
+    store.put(&key, mine, any).await.unwrap();
+
+    // Another member releases the workspace after a takeover: no holder, but a fence.
+    let mode = LeaseMode::Optimistic;
+    mgr.attach(other_signer, other_grant.clone(), ws, theirs, mode, true)
+        .await
+        .unwrap();
+    mgr.release(other_signer, other_grant.clone(), ws, theirs, snap(4))
+        .await
+        .unwrap();
+    let reattached = mgr
+        .reattach(signer, grant.clone(), &late.released, &late.first)
+        .await;
+    assert!(matches!(
+        reattached,
+        Err(SpaceError::PreconditionFailed { .. })
+    ));
+    let fenced = flush(5).await.unwrap();
+    let FlushOutcome::Fenced { winning_lease, .. } = fenced else {
+        panic!("expected a fence");
+    };
+    assert!(winning_lease.lease().holder.is_none());
+}
+
 #[tokio::test]
 #[allow(clippy::too_many_lines)]
 async fn multi_geo_split_brain_fencing_quarantine_packlets_and_git_locks() {
@@ -626,8 +755,15 @@ async fn multi_geo_split_brain_fencing_quarantine_packlets_and_git_locks() {
     // EU reconnects and attempts flush with stale ETag -> 412 -> QuarantineRecord published!
     mesh.heal_all();
     let orphaned_snap = Blake3Digest::hash(b"orphaned-eu-edits");
+    let start = FlushStart::sample(&store, &ws).await.unwrap();
     let outcome = lease_mgr
-        .flush_or_fence(&kp_eu, Some(grant_eu.clone()), &held_by_eu, orphaned_snap)
+        .flush_or_fence(
+            &kp_eu,
+            Some(grant_eu.clone()),
+            &held_by_eu,
+            orphaned_snap,
+            &start,
+        )
         .await
         .unwrap();
     match outcome {
@@ -653,7 +789,7 @@ async fn multi_geo_split_brain_fencing_quarantine_packlets_and_git_locks() {
             )
             .unwrap();
         }
-        FlushOutcome::Flushed { .. } => panic!("expected epoch fencing"),
+        other => panic!("expected epoch fencing, got {other:?}"),
     }
 
     // Strict grace fencing check at 120s.
@@ -681,22 +817,48 @@ async fn multi_geo_split_brain_fencing_quarantine_packlets_and_git_locks() {
 
     // Git ref lock contention, stale recovery after GIT_LOCK_TTL_SECONDS, and diverged replay.
     let lock_mgr = GitRefLockManager::new(authority, &store);
-    lock_mgr
-        .acquire(&kp_eu, Some(grant_eu), node_eu, &ws)
+    let (for_eu, for_us) = (Some(grant_eu), Some(grant_us));
+    let take_eu = || lock_mgr.acquire(&kp_eu, for_eu.clone(), node_eu, &ws);
+    let take_us = || lock_mgr.acquire(&kp_us, for_us.clone(), node_us, &ws);
+    let contended = |taken| matches!(taken, Err(SpaceError::Conflict { .. }));
+    let first = take_eu().await.unwrap();
+    assert!(contended(take_us().await));
+    // A renewed lock blocks others past the end of its first validity.
+    clock.advance(GIT_LOCK_TTL_SECONDS - 1);
+    let renewed = lock_mgr
+        .renew(&kp_eu, for_eu.clone(), &first)
         .await
         .unwrap();
-    assert!(matches!(
-        lock_mgr
-            .acquire(&kp_us, Some(grant_us.clone()), node_us, &ws,)
-            .await,
-        Err(SpaceError::Conflict { .. })
-    ));
-    clock.advance(GIT_LOCK_TTL_SECONDS);
+    clock.advance(GIT_LOCK_TTL_SECONDS - 1);
+    assert!(contended(take_us().await));
+    // The holder that lost it can neither renew nor end the successor's lock.
+    clock.advance(1);
+    let by_us = take_us().await.unwrap();
+    let lost = lock_mgr.renew(&kp_eu, for_eu.clone(), &renewed).await;
+    assert!(contended(lost));
+    let lost = lock_mgr.release(&kp_eu, for_eu.clone(), &renewed).await;
+    assert!(matches!(lost, Err(SpaceError::Conflict { .. })));
+    let stored = store.get(s3_keys::git_lock()).await.unwrap().unwrap();
+    assert_eq!(stored.etag, by_us.etag());
+    // A released lock is free after one second.
     lock_mgr
-        .acquire(&kp_us, Some(grant_us), node_us, &ws)
+        .release(&kp_us, for_us.clone(), &by_us)
         .await
         .unwrap();
-    lock_mgr.release().await.unwrap();
+    assert!(contended(take_eu().await));
+    clock.advance(1);
+    let again = take_eu().await.unwrap();
+    assert_eq!(again.lock().holder, node_eu);
+
+    // What this daemon wrote itself is no fence; anyone else's higher epoch is.
+    own_lease_writes_do_not_fence(
+        &lease_mgr,
+        (&store, &keys),
+        &l3,
+        (&kp_us, &for_us),
+        (&kp_eu, &for_eu),
+    )
+    .await;
 
     let mut remote_refs = BTreeMap::new();
     remote_refs.insert("refs/heads/main".into(), "2222".repeat(10));

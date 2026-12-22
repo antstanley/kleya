@@ -2,7 +2,7 @@
 //!
 //! A [`RecordTime`] can be built only from a [`StoredRecord`], from a [`StoreTime`] that a
 //! writer has just sampled, or, for a `CommitAttestation` only, from the daemon's estimate of
-//! the store's time.
+//! the store's time. A writer that finds a lease it signed itself also knows when it did so.
 
 use crate::{
     error::{RecordTimeReason, Result, SpaceError},
@@ -141,6 +141,14 @@ impl StoreTime {
     pub async fn sample(store: &dyn ObjectStore) -> Result<Self> {
         let at_unix = store.server_time_unix().await?;
         Ok(Self { at_unix })
+    }
+
+    /// The time at which this process sampled the store before it signed a record that it has
+    /// recognised by its own signing key.
+    pub(crate) const fn of_own_record(record_time: u64) -> Self {
+        Self {
+            at_unix: record_time,
+        }
     }
 
     /// Unix seconds.

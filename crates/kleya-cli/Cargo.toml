@@ -29,7 +29,7 @@ zeroize = "1"
 nix = { version = "0.31", features = ["term", "signal", "fs"] }
 clap = { workspace = true, features = ["wrap_help"] }
 clap_complete = "4"
-tokio = { workspace = true, features = ["io-std", "io-util", "macros", "net", "process", "rt", "signal", "time"] }
+tokio = { workspace = true, features = ["io-std", "io-util", "macros", "net", "process", "rt", "signal", "sync", "time"] }
 tokio-util = { workspace = true }
 tracing = { workspace = true }
 tracing-subscriber = { workspace = true }

@@ -40,6 +40,8 @@
 | `artifacts/` publish | Stages locally in outbox | Upload chunks; commit canonical path if absent or identical `Blake3Digest`, else rename to `<name>.conflict-<node>` |
 | `shared/` `CREATE3 EXCLUSIVE` or cross-agent `RENAME3` | Fail closed with `NFS3ERR_IO` when S3 CAS is unreachable | Normal atomic S3-backed coordination resumes |
 
+A quarantine tree always contains every file the fenced host modified, because modified files are uploaded in full. Files it had not modified are stored as references to the snapshot it was working from. They stay readable if the host publishes its `QuarantineRecord` within 17 hours of that snapshot being replaced. After that, a garbage collection may have removed unmodified content that the winning holder no longer uses.
+
 ---
 
 ## Assumptions and open questions

@@ -553,6 +553,10 @@ pub enum SpaceCommand {
             value_parser = LeaseMark::from_str
         )]
         mark: Option<LeaseMark>,
+        /// Restore the first readable snapshot without the files it has lost, or an empty
+        /// workspace if none can be read
+        #[arg(long, requires = "ws", conflicts_with = "copied")]
+        accept_loss: bool,
     },
     /// Inspect or stop a Space's local kleya-spaced daemon
     Daemon {

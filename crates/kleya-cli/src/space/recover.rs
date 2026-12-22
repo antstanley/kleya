@@ -1,5 +1,5 @@
 //! `kleya space recover`: check the stored records of a Space, accept a copied bucket, and
-//! replace a lease that hosts refuse.
+//! replace a lease that fails.
 
 use super::{
     find_trusted_spaced, invoke_spaced_worker, load_space_config, map_space_err,
@@ -11,12 +11,13 @@ use space_core::{
         sign_space_manifest_with_copy, verify_space_manifest, AttachSubkeys, DecodedKeyEnvelope,
         SpaceDomainKeys,
     },
-    limits::RECOVER_FAILURES_MAX,
+    limits::{RECOVER_FAILURES_MAX, RECOVER_LOST_FILES_MAX},
     model::{
         worker::{
-            RecordFailure, RecordFailureReason, RecoveredSource, WorkerRequest, WorkerResponse,
+            ConfirmedPlan, PlanSource, RecordFailure, RecordFailureReason, RecoverPlan,
+            WorkerRequest, WorkerResponse,
         },
-        LeaseMark, SpaceConfig, SpaceManifest, StoreCopyWindow,
+        IrohEndpointId, LeaseMark, SpaceConfig, SpaceManifest, StoreCopyWindow, WorkspaceName,
     },
 };
 use std::{
@@ -81,6 +82,27 @@ impl<'a> Operator<'a> {
             subkeys: Box::new(self.subkeys.clone()),
         };
         into_report(self.ask(&request).await?)
+    }
+
+    /// Ask for a plan, or with `apply` for the repair that the operator confirmed.
+    async fn ask_about_lease(
+        &self,
+        workspace: &WorkspaceName,
+        options: LeaseOptions,
+        apply: Option<ConfirmedPlan>,
+    ) -> Result<WorkerResponse> {
+        // A new grant for each run: the operator may take longer to answer than one lasts.
+        let limited_to = vec![workspace.clone()];
+        let authority = mint_worker_authority(&self.root.signer, workspace.clone(), limited_to)?;
+        let request = WorkerRequest::RecoverLease {
+            config: Box::new(self.config.clone()),
+            subkeys: Box::new(self.subkeys.clone()),
+            authority: Box::new(authority),
+            mark: options.mark,
+            accept_loss: options.accept_loss,
+            apply,
+        };
+        self.ask(&request).await
     }
 
     /// Sign the stored manifest again with `window` added. Nothing but the window changes.
@@ -155,8 +177,9 @@ fn print_report(report: &Report) -> i32 {
 }
 
 /// Ask for consent on stderr. Without a terminal the answer is no.
-fn confirm_repair(action: &str) -> Result<()> {
-    if io::stdin().is_terminal() && crate::dispatch::confirm(action)? {
+async fn confirm_repair(question: String, cancel: &CancellationToken) -> Result<()> {
+    let asks = io::stdin().is_terminal();
+    if asks && crate::dispatch::confirm_or_cancel(question, cancel).await? {
         return Ok(());
     }
     Err(Error::UserAborted)
@@ -207,8 +230,8 @@ pub(super) async fn run_recover_copied(
         report.failures.iter().filter(by_time).count()
     );
     eprintln!("Objects stored from {after} to {before} would be accepted as copies.");
-    let action = format!("accept copied objects in space '{name}'");
-    confirm_repair(&action)?;
+    let question = format!("accept copied objects in space '{name}'?");
+    confirm_repair(question, cancel).await?;
 
     let request = WorkerRequest::RecoverCopied {
         config: Box::new(operator.config.clone()),
@@ -228,46 +251,59 @@ pub(super) async fn run_recover_copied(
     }
 }
 
-/// `kleya space recover <name> --ws <ws>`: replace a lease that hosts refuse.
+/// Options of `kleya space recover <name> --ws <ws>`.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct LeaseOptions {
+    pub(super) mark: Option<LeaseMark>,
+    pub(super) accept_loss: bool,
+}
+
+/// `kleya space recover <name> --ws <ws>`: replace a lease that fails.
+///
+/// The worker first makes a plan. Only what the operator has seen is carried out: the worker
+/// makes the plan again and compares the two.
 pub(super) async fn run_recover_lease(
     cfg: &ParsedConfig,
     name: &str,
     ws: &str,
-    mark: Option<LeaseMark>,
+    options: LeaseOptions,
     cancel: &CancellationToken,
 ) -> Result<i32> {
     let workspace = parse_ws_name(ws)?;
-    let from = mark.map_or_else(String::new, |mark| format!(" from mark {mark}"));
-    confirm_repair(&format!(
-        "recover the lease of workspace '{workspace}' in space '{name}'{from}"
-    ))?;
     let operator = Operator::open(cfg, name, cancel)?;
-    let limited_to = vec![workspace.clone()];
-    let authority = mint_worker_authority(&operator.root.signer, workspace.clone(), limited_to)?;
-    let request = WorkerRequest::RecoverLease {
-        config: Box::new(operator.config.clone()),
-        subkeys: Box::new(operator.subkeys.clone()),
-        authority: Box::new(authority),
-        mark,
+    let plan = match operator.ask_about_lease(&workspace, options, None).await? {
+        WorkerResponse::Ok => return Ok(lease_passes(&workspace)),
+        WorkerResponse::RecoverPlan(plan) if is_plausible(&plan, &workspace) => plan,
+        _ => return Err(unexpected()),
     };
-    match operator.ask(&request).await? {
-        WorkerResponse::Ok => {
-            println!("lease of workspace '{workspace}' passes; nothing changed");
-            Ok(0)
-        }
+    let findings = describe_findings(&plan);
+    if plan.source == PlanSource::None {
+        print!("{findings}");
+        println!("no complete snapshot of workspace '{workspace}' is left; nothing changed");
+        eprintln!(
+            "Copy the lost files from a host that still has the workspace, then add --accept-loss \
+             to restore the rest."
+        );
+        return Ok(1);
+    }
+    eprint!("{findings}");
+    confirm_repair(describe_question(&plan, name), cancel).await?;
+
+    let confirmed = Some(plan.confirmed());
+    let answer = operator.ask_about_lease(&workspace, options, confirmed);
+    match answer.await? {
+        WorkerResponse::Ok => Ok(lease_passes(&workspace)),
         WorkerResponse::LeaseRecovered {
             workspace: recovered,
             epoch,
             root_snapshot,
             source,
+            files_left_out,
         } if recovered == workspace => {
-            let source = match source {
-                RecoveredSource::Mark => "mark",
-                RecoveredSource::Store => "store",
-            };
             println!(
                 "recovered workspace '{workspace}' epoch={epoch} root_snapshot={root_snapshot} \
-                 source={source}"
+                 source={} files_left_out={files_left_out}",
+                source.as_str()
             );
             Ok(0)
         }
@@ -275,9 +311,122 @@ pub(super) async fn run_recover_lease(
     }
 }
 
+fn lease_passes(workspace: &WorkspaceName) -> i32 {
+    println!("lease of workspace '{workspace}' passes; nothing changed");
+    0
+}
+
+/// Whether `plan` answers the question that was asked and keeps to the limits on its list.
+fn is_plausible(plan: &RecoverPlan, workspace: &WorkspaceName) -> bool {
+    let listed = plan.lost_files.len();
+    let counted = u64::try_from(listed).is_ok_and(|listed| listed <= plan.lost_files_total);
+    let restores = matches!(
+        plan.source,
+        PlanSource::Mark | PlanSource::Store | PlanSource::Other
+    );
+    plan.workspace == *workspace
+        && listed <= RECOVER_LOST_FILES_MAX
+        && counted
+        && restores == plan.base_snapshot.is_some()
+}
+
+/// Date and time in UTC to the minute, for sentences.
+fn utc_minute(unix: Option<u64>) -> String {
+    let Some(unix) = unix else {
+        return "unknown time".into();
+    };
+    // `YYYY-MM-DDTHH:MM:SSZ`, or a plain number if no calendar has the time.
+    let exact = utc(unix);
+    match (exact.split_once('T'), exact.rsplit_once(':')) {
+        (Some((date, time)), Some(_)) => {
+            let minute = time.rsplit_once(':').map_or(time, |(minute, _)| minute);
+            format!("{date} {minute} UTC")
+        }
+        _ => exact,
+    }
+}
+
+/// First four and last two characters of an endpoint identifier.
+fn short_endpoint(endpoint: &IrohEndpointId) -> String {
+    let hex = endpoint.to_hex();
+    let (head, tail) = (hex.get(..4), hex.get(hex.len().saturating_sub(2)..));
+    format!("{}…{}", head.unwrap_or_default(), tail.unwrap_or_default())
+}
+
+fn count_files(count: u64) -> String {
+    let noun = if count == 1 { "file" } else { "files" };
+    format!("{count} {noun}")
+}
+
+/// Why the lease fails, which files are lost, and the newer snapshot that the plan passes over.
+fn describe_findings(plan: &RecoverPlan) -> String {
+    let mut lines = vec![format!(
+        "lease of workspace '{}' fails: {}",
+        plan.workspace,
+        plan.reason.as_str()
+    )];
+    if plan.lost_files_total > 0 {
+        let count = count_files(plan.lost_files_total);
+        let verb = if plan.lost_files_total == 1 {
+            "is"
+        } else {
+            "are"
+        };
+        let (at, epoch) = (utc_minute(plan.lost_created_at), plan.lost_epoch);
+        lines.push(format!(
+            "{count} {verb} lost from its snapshot of {at} (epoch {}):",
+            epoch.unwrap_or_default()
+        ));
+        let listed = plan.lost_files.iter();
+        lines.extend(listed.map(|path| format!("  {}", printable(path))));
+        let unlisted = plan.lost_files_total - plan.lost_files.len() as u64;
+        if unlisted > 0 {
+            lines.push(format!("  and {unlisted} more"));
+        }
+    }
+    if let Some(newer) = &plan.newer {
+        lines.push(format!(
+            "a newer complete snapshot exists: {} (epoch {}, written by {})",
+            utc_minute(Some(newer.created_at)),
+            newer.epoch,
+            short_endpoint(&newer.author)
+        ));
+        lines.push(format!(
+            "  to use it, answer no and add --mark {}",
+            newer.mark
+        ));
+    }
+    lines.push(String::new());
+    lines.join("\n")
+}
+
+/// The question to which only a clear yes lets the worker write.
+fn describe_question(plan: &RecoverPlan, space: &str) -> String {
+    let target = format!("recover workspace '{}' in Space '{space}'", plan.workspace);
+    let (Some(epoch), Some(author)) = (plan.base_epoch, &plan.base_author) else {
+        return format!("{target}? The workspace will be empty.");
+    };
+    let at = utc_minute(plan.base_created_at);
+    let author = short_endpoint(author);
+    let loses = plan.lost_from.is_some() && plan.lost_from == plan.base_snapshot;
+    let without = if loses {
+        format!(" without {}", count_files(plan.lost_files_total))
+    } else {
+        String::new()
+    };
+    format!(
+        "{target} from the snapshot of {at} (epoch {epoch}, written by {author}){without}? \
+         Later changes are not kept."
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use space_core::model::{
+        worker::{LeaseFailureReason, NewerSnapshot},
+        Blake3Digest,
+    };
 
     #[test]
     fn keys_cannot_write_control_characters_to_the_terminal() {
@@ -288,10 +437,102 @@ mod tests {
         );
     }
 
+    fn digest(n: u8) -> Blake3Digest {
+        Blake3Digest::from_bytes([n; 32])
+    }
+
+    fn plan() -> RecoverPlan {
+        RecoverPlan {
+            workspace: WorkspaceName::new("agent-1").unwrap(),
+            reason: LeaseFailureReason::Incomplete,
+            source: PlanSource::Other,
+            base_snapshot: Some(digest(1)),
+            base_epoch: Some(6),
+            base_created_at: Some(1_760_000_000),
+            base_author: Some(IrohEndpointId::from_bytes([0x3f; 32])),
+            newer: None,
+            lost_from: Some(digest(2)),
+            lost_epoch: Some(7),
+            lost_created_at: Some(1_760_003_600),
+            lost_files: vec!["repo/a.rs".into(), "repo/\u{1b}[2J".into()],
+            lost_files_total: 2,
+            lost_digest: Some(digest(9)),
+            lease_etag: Some("\"e\"".into()),
+        }
+    }
+
+    #[test]
+    fn a_plan_is_shown_in_full_before_the_question() {
+        let mut plan = plan();
+        assert_eq!(
+            describe_findings(&plan),
+            "lease of workspace 'agent-1' fails: incomplete\n\
+             2 files are lost from its snapshot of 2025-10-09 09:53 UTC (epoch 7):\n\
+             \x20 repo/a.rs\n\
+             \x20 repo/\\u{1b}[2J\n"
+        );
+        assert_eq!(
+            describe_question(&plan, "work"),
+            "recover workspace 'agent-1' in Space 'work' from the snapshot of \
+             2025-10-09 08:53 UTC (epoch 6, written by 3f3f…3f)? Later changes are not kept."
+        );
+
+        plan.lost_files_total = 3;
+        let mark = LeaseMark {
+            epoch: 7,
+            updated_at: 1_760_000_001,
+            root_snapshot: digest(3),
+        };
+        plan.newer = Some(NewerSnapshot {
+            snapshot: digest(3),
+            epoch: 7,
+            created_at: 1_760_000_000,
+            author: IrohEndpointId::from_bytes([0xab; 32]),
+            mark,
+        });
+        let shown = describe_findings(&plan);
+        assert!(shown.contains("\n  and 1 more\n"), "{shown}");
+        assert!(shown.contains(&format!("add --mark {mark}\n")), "{shown}");
+        assert!(shown.contains("(epoch 7, written by abab…ab)"), "{shown}");
+    }
+
+    #[test]
+    fn the_question_says_what_is_left_out() {
+        let mut plan = plan();
+        plan.lost_from = plan.base_snapshot;
+        let question = describe_question(&plan, "work");
+        assert!(question.contains(" without 2 files?"), "{question}");
+        // Neither the empty-workspace digest nor an empty plan has an epoch.
+        (plan.base_epoch, plan.base_created_at, plan.base_author) = (None, None, None);
+        let question = describe_question(&plan, "work");
+        assert!(
+            question.ends_with("The workspace will be empty."),
+            "{question}"
+        );
+    }
+
+    #[test]
+    fn an_implausible_plan_is_not_shown() {
+        let ws = WorkspaceName::new("agent-1").unwrap();
+        assert!(is_plausible(&plan(), &ws));
+        assert!(!is_plausible(
+            &plan(),
+            &WorkspaceName::new("other").unwrap()
+        ));
+        let mut uncounted = plan();
+        uncounted.lost_files_total = 1;
+        assert!(!is_plausible(&uncounted, &ws));
+        let mut baseless = plan();
+        baseless.base_snapshot = None;
+        assert!(!is_plausible(&baseless, &ws));
+    }
+
     #[test]
     fn times_are_shown_in_utc() {
         assert_eq!(utc(0), "1970-01-01T00:00:00Z");
         assert_eq!(utc(1_760_000_000), "2025-10-09T08:53:20Z");
         assert_eq!(utc(u64::MAX), u64::MAX.to_string());
+        assert_eq!(utc_minute(Some(1_760_000_000)), "2025-10-09 08:53 UTC");
+        assert_eq!(utc_minute(Some(u64::MAX)), u64::MAX.to_string());
     }
 }

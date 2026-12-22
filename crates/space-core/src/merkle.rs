@@ -16,7 +16,10 @@ use crate::{
 };
 use base64::{engine::general_purpose::STANDARD as B64, Engine as _};
 use serde::{Deserialize, Serialize};
-use std::{collections::BTreeMap, io::Read as _};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    io::Read as _,
+};
 
 const SNAP_AAD: &[u8] = b"kleya-space-snap-v1";
 const SNAP_ZSTD_LEVEL: i32 = 3;
@@ -43,6 +46,18 @@ pub struct SnapshotBundle {
 }
 
 impl SnapshotBundle {
+    /// Digests of every chunk that this snapshot names, in `SingleChunk` files and in manifests.
+    #[must_use]
+    pub fn chunk_digests(&self) -> BTreeSet<Blake3Digest> {
+        let entries = self.directories.values().flatten();
+        let single = entries.filter_map(|entry| match &entry.payload {
+            InodePayload::SingleChunk { blake3 } => Some(*blake3),
+            _ => None,
+        });
+        let chunked = self.manifests.values().flatten().map(|chunk| chunk.blake3);
+        single.chain(chunked).collect()
+    }
+
     /// Verify full Merkle integrity of header, directory tables, and chunk manifests.
     pub fn validate_merkle(&self) -> Result<()> {
         self.header.validate_shape()?;

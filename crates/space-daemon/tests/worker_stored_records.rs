@@ -1,5 +1,5 @@
 //! `kleya-spaced worker` against stored records that do not count: `gc` stops before it deletes
-//! anything, and the `recover` requests repair copied buckets and lost leases.
+//! anything, and the `recover` requests repair copied buckets and leases that fail.
 
 #![allow(clippy::unwrap_used, clippy::panic)]
 
@@ -19,8 +19,8 @@ use space_core::{
     merkle::{empty_workspace_digest, encode_snapshot, hash_directory, SnapshotBundle},
     model::{
         worker::{
-            RecordFailureReason, RecoveredSource, WorkerLockAuthority, WorkerRequest,
-            WorkerResponse,
+            ConfirmedPlan, PlanSource, RecordFailureReason, RecoverPlan, RecoveredSource,
+            WorkerLockAuthority, WorkerRequest, WorkerResponse,
         },
         AuthorIdentity, Blake3Digest, CommitVcs, GrantRole, IrohEndpointId, KeyStoreKind,
         LeaseMark, LeaseMode, OpId, SliceKind, SpaceConfig, SpaceGrant, SpaceManifest, SpaceName,
@@ -214,7 +214,13 @@ impl Fixture {
 
     async fn run(&self, request: WorkerRequest) -> Result<WorkerResponse> {
         let store = Arc::clone(&self.bucket) as Arc<dyn ObjectStore>;
-        execute_worker(request, Some(store), self.state.path()).await
+        let response = execute_worker(request, Some(store), self.state.path()).await;
+        // A lock that the worker released can be taken again once it has aged.
+        let lock = s3_keys::git_lock();
+        if self.bucket.inner.get(lock).await?.is_some() {
+            self.bucket.inner.set_stored_at(lock, T0 - DAY)?;
+        }
+        response
     }
 
     async fn put<T: serde::Serialize + Sync>(&self, key: &str, aad: &[u8], record: &T) {
@@ -383,14 +389,37 @@ impl Fixture {
         .await
     }
 
-    async fn recover_lease(&self, mark: Option<LeaseMark>) -> Result<WorkerResponse> {
+    async fn ask_about_lease(
+        &self,
+        mark: Option<LeaseMark>,
+        apply: Option<ConfirmedPlan>,
+    ) -> Result<WorkerResponse> {
         self.run(WorkerRequest::RecoverLease {
             config: Box::new(self.config.clone()),
             subkeys: Box::new(self.subkeys()),
             authority: self.lock(vec![self.ws.clone()]),
             mark,
+            accept_loss: false,
+            apply,
         })
         .await
+    }
+
+    async fn plan(&self, mark: Option<LeaseMark>) -> RecoverPlan {
+        match self.ask_about_lease(mark, None).await.unwrap() {
+            WorkerResponse::RecoverPlan(plan) => *plan,
+            other => panic!("expected recover-plan, got {other:?}"),
+        }
+    }
+
+    /// Ask for a plan and confirm it, as an operator who answers yes.
+    async fn recover_lease(&self, mark: Option<LeaseMark>) -> Result<WorkerResponse> {
+        match self.ask_about_lease(mark, None).await? {
+            WorkerResponse::RecoverPlan(plan) => {
+                self.ask_about_lease(mark, Some(plan.confirmed())).await
+            }
+            response => Ok(response),
+        }
     }
 
     /// Give every object a new storage time, as copying a bucket does.
@@ -448,6 +477,7 @@ async fn one_refused_record_of_any_kind_stops_gc_before_it_deletes_anything() {
     let garbage = f
         .put_snapshot(SliceKind::LeasedWorkspace, 1, "garbage")
         .await;
+    f.clock.advance(2 * DAY);
     let any = PutCondition::Unconditional;
     let quarantine = f.bucket.list("quarantine/").await.unwrap()[0].key.clone();
     f.bucket.take_changes();
@@ -473,6 +503,7 @@ async fn one_refused_record_of_any_kind_stops_gc_before_it_deletes_anything() {
             .put(key, original, any.clone())
             .await
             .unwrap();
+        f.bucket.inner.set_stored_at(key, T0).unwrap();
     }
 
     // Once every record is as it was, only the garbage goes.
@@ -793,7 +824,7 @@ async fn a_refused_lease_is_replaced_from_the_mark() {
 }
 
 #[tokio::test]
-async fn the_snapshot_comes_from_the_newer_mark_or_else_from_the_stored_lease() {
+async fn the_snapshot_comes_from_the_given_mark_or_else_from_the_stored_lease() {
     let f = Fixture::filled().await;
     let live = f.stored_lease().await.root_snapshot;
     let other = f.put_snapshot(SliceKind::LeasedWorkspace, 2, "other").await;
@@ -814,7 +845,7 @@ async fn the_snapshot_comes_from_the_newer_mark_or_else_from_the_stored_lease() 
         (
             (4, T0, live),
             Some((3, T0 + 9, other)),
-            (5, live, from_mark),
+            (5, other, from_mark),
         ),
         ((4, T0, lost), None, (5, live, from_store)),
     ] {
@@ -831,6 +862,13 @@ async fn the_snapshot_comes_from_the_newer_mark_or_else_from_the_stored_lease() 
         );
         assert_eq!(lease.updated_at, T0 + 1);
     }
+
+    // Of two marks for the same epoch the given one counts, and the epoch is above both.
+    f.put_lease(2, T0, live).await;
+    f.forget_marks();
+    f.save_mark(&f.ws, mark(4, T0, live));
+    let given = Some(mark(4, T0, other));
+    assert_eq!(f.plan(given).await.base_snapshot, Some(other));
 }
 
 #[tokio::test]
@@ -839,14 +877,16 @@ async fn a_lease_is_not_invented_without_a_mark_or_a_snapshot() {
     let lost = Blake3Digest::hash(b"an object that is gone");
     f.bucket.inner.delete(&f.lease_key()).await.unwrap();
     f.bucket.take_changes();
-    for given in [
-        None,
-        Some(mark(4, T0, lost)),
-        Some(mark(u64::MAX, T0, lost)),
-    ] {
+    for given in [None, Some(mark(u64::MAX, T0, lost))] {
         let err = f.recover_lease(given).await.unwrap_err();
         assert_eq!(err.exit_code().code(), 2, "{err}");
     }
+    for meta in f.bucket.list("snapshots/").await.unwrap() {
+        f.bucket.inner.delete(&meta.key).await.unwrap();
+    }
+    let nothing_left = f.plan(Some(mark(4, T0, lost))).await;
+    assert_eq!(nothing_left.source, PlanSource::None);
+    assert_eq!(nothing_left.base_snapshot, None);
     let no_next_epoch = Some(mark(u64::MAX, T0, empty_workspace_digest()));
     assert_eq!(
         f.recover_lease(no_next_epoch)

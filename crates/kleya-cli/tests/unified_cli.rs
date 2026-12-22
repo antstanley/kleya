@@ -12,18 +12,21 @@ use space_core::{
     crypto::verify_space_manifest,
     model::{
         worker::{
-            RecordFailure, RecordFailureReason, RecoveredSource, WorkerRequest, WorkerResponse,
+            LeaseFailureReason, NewerSnapshot, PlanSource, RecordFailure, RecordFailureReason,
+            RecoverPlan, RecoveredSource, WorkerRequest, WorkerResponse,
         },
-        Blake3Digest as SpaceDigest, SpaceId, SpaceIpcErrorCode, SpaceIpcRequest, SpaceIpcResponse,
-        SpaceManifest, SpaceName, StoreCopyWindow, WorkspaceName,
+        Blake3Digest as SpaceDigest, IrohEndpointId as SpaceEndpoint, SpaceId, SpaceIpcErrorCode,
+        SpaceIpcRequest, SpaceIpcResponse, SpaceManifest, SpaceName, StoreCopyWindow,
+        WorkspaceName,
     },
 };
 use std::{
     fs,
-    io::Write as _,
+    io::{Read as _, Write as _},
     os::unix::fs::PermissionsExt as _,
     path::{Path, PathBuf},
     process::{Command, Stdio},
+    time::{Duration, Instant},
 };
 
 fn kleya_bin() -> &'static str {
@@ -1032,6 +1035,7 @@ case "$request" in
   '{{"kind":"init"'*) echo '{{"kind":"ok"}}' ;;
   '{{"kind":"recover-check"'*) cat '{dir}/check' ;;
   '{{"kind":"recover-copied"'*) cat '{dir}/copied' ;;
+  '{{"kind":"recover-lease"'*'"apply":null}}') cat '{dir}/plan' ;;
   '{{"kind":"recover-lease"'*) cat '{dir}/lease' ;;
 esac"#
             ),
@@ -1205,51 +1209,213 @@ fn space_recover_copied_signs_a_window_only_after_consent() {
     assert!(out.contains("reason=grant key=peers/ab.sealed"), "{out}");
 }
 
-#[test]
-fn space_recover_ws_passes_a_limited_grant_and_the_mark_to_the_worker() {
-    let host = RecoverHost::new();
-    host.reply("lease", &WorkerResponse::Ok);
-    let args = ["--ws", "agent-1", "--mark", MARK];
-    for answer in [None, Some("no\n")] {
-        let (code, _, _, requests) = host.recover(&args, answer);
-        assert_eq!((code, requests.len()), (10, 0), "{answer:?}");
+fn lease_plan(source: PlanSource) -> RecoverPlan {
+    let restores = !matches!(source, PlanSource::Empty | PlanSource::None);
+    let author = SpaceEndpoint::from_bytes([0x3f; 32]);
+    RecoverPlan {
+        workspace: WorkspaceName::new("agent-1").unwrap(),
+        reason: LeaseFailureReason::Incomplete,
+        source,
+        base_snapshot: restores.then(|| SpaceDigest::hash(b"snapshot")),
+        base_epoch: restores.then_some(6),
+        base_created_at: restores.then_some(1_760_000_000),
+        base_author: restores.then_some(author),
+        newer: None,
+        lost_from: Some(SpaceDigest::hash(b"damaged")),
+        lost_epoch: Some(7),
+        lost_created_at: Some(1_760_003_600),
+        lost_files: vec!["repo/src/main.rs".into()],
+        lost_files_total: 2,
+        lost_digest: Some(SpaceDigest::hash(b"paths")),
+        lease_etag: Some("\"etag-7\"".into()),
     }
-    let (code, out, err, mut requests) = host.recover(&args, Some("yes\n"));
-    assert_eq!((code, requests.len()), (0, 1), "{err}");
-    assert!(out.contains("nothing changed"), "{out}");
-    assert!(
-        err.contains("workspace 'agent-1' in space 'alpha'"),
-        "{err}"
-    );
-    let Some(WorkerRequest::RecoverLease {
-        authority, mark, ..
-    }) = requests.pop()
-    else {
-        panic!("expected recover-lease");
-    };
-    assert_eq!(mark.unwrap().to_string(), MARK);
-    assert_eq!(authority.workspace.as_str(), "agent-1");
-    let limited_to: Vec<_> = authority
-        .grant
-        .workspaces
-        .iter()
-        .map(WorkspaceName::as_str)
-        .collect();
-    assert_eq!(limited_to, ["agent-1"]);
+}
 
+fn plan_reply(plan: &RecoverPlan) -> WorkerResponse {
+    WorkerResponse::RecoverPlan(Box::new(plan.clone()))
+}
+
+#[test]
+fn space_recover_ws_carries_out_only_the_plan_that_was_confirmed() {
+    let host = RecoverHost::new();
+    let plan = lease_plan(PlanSource::Store);
+    host.reply("plan", &plan_reply(&plan));
     let recovered = WorkerResponse::LeaseRecovered {
         workspace: WorkspaceName::new("agent-1").unwrap(),
         epoch: 8,
         root_snapshot: SpaceDigest::hash(b"snapshot"),
         source: RecoveredSource::Store,
+        files_left_out: 0,
     };
     host.reply("lease", &recovered);
-    let (code, out, _, _) = host.recover(&["--ws", "agent-1"], Some("y\n"));
-    assert_eq!(code, 0);
+    let args = ["--ws", "agent-1", "--mark", MARK];
+    let loss = ["--ws", "agent-1", "--accept-loss"];
+    for (args, answer) in [
+        (&args[..], None),
+        (&args[..], Some("no\n")),
+        (&loss[..], None),
+        (&loss[..], Some("\n")),
+    ] {
+        let (code, _, err, requests) = host.recover(args, answer);
+        assert_eq!((code, requests.len()), (10, 1), "{args:?}: {err}");
+        assert!(err.contains("fails: incomplete"), "{err}");
+    }
+
+    let (code, out, err, requests) = host.recover(&args, Some("yes\n"));
+    assert_eq!(code, 0, "{err}");
     assert!(
-        out.contains("epoch=8") && out.contains("source=store"),
+        out.contains("epoch=8") && out.contains("source=store files_left_out=0"),
         "{out}"
     );
+    assert!(err.contains("  repo/src/main.rs\n  and 1 more\n"), "{err}");
+    assert!(err.contains("(epoch 6, written by 3f3f…3f)?"), "{err}");
+    assert!(err.contains("[y/N]"), "{err}");
+    let mut confirmed = Vec::new();
+    let mut signers = Vec::new();
+    for request in requests {
+        let WorkerRequest::RecoverLease {
+            authority,
+            mark,
+            accept_loss,
+            apply,
+            ..
+        } = request
+        else {
+            panic!("expected recover-lease");
+        };
+        assert_eq!(
+            (mark.unwrap().to_string().as_str(), accept_loss),
+            (MARK, false)
+        );
+        assert_eq!(authority.workspace.as_str(), "agent-1");
+        let grant = &authority.grant;
+        let limited_to = grant.workspaces.iter().map(WorkspaceName::as_str);
+        assert_eq!(limited_to.collect::<Vec<_>>(), ["agent-1"]);
+        assert_eq!(grant.expires_at - grant.issued_at, 14_400);
+        signers.push(grant.member_public_key.clone());
+        confirmed.push(apply);
+    }
+    assert_eq!(confirmed, [None, Some(plan.confirmed())]);
+    // The operator may take longer to answer than a grant lasts, so each run has its own.
+    assert_ne!(signers[0], signers[1]);
+}
+
+#[test]
+fn space_recover_ws_exits_0_if_the_lease_passes_and_74_if_nothing_can_be_decided() {
+    let host = RecoverHost::new();
+    host.reply("plan", &WorkerResponse::Ok);
+    let (code, out, err, requests) = host.recover(&["--ws", "agent-1"], None);
+    assert_eq!((code, requests.len()), (0, 1), "{err}");
+    assert!(out.contains("nothing changed"), "{out}");
+    assert!(!err.contains("[y/N]"), "{err}");
+
+    let failed = |reason: &str| WorkerResponse::Error {
+        code: SpaceIpcErrorCode::Io,
+        reason: reason.into(),
+    };
+    host.reply("plan", &failed("listing of 'packlets/' timed out"));
+    let (code, _, err, requests) = host.recover(&["--ws", "agent-1"], Some("y\n"));
+    assert_eq!((code, requests.len()), (74, 1), "{err}");
+    assert!(err.contains("'packlets/' timed out"), "{err}");
+
+    // The bucket changes while the question is open.
+    host.reply("plan", &plan_reply(&lease_plan(PlanSource::Other)));
+    host.reply("lease", &failed("nothing was changed: the stored lease"));
+    let (code, _, err, requests) = host.recover(&["--ws", "agent-1"], Some("y\n"));
+    assert_eq!((code, requests.len()), (74, 2), "{err}");
+    assert!(err.contains("nothing was changed"), "{err}");
+}
+
+/// The question may stay open for hours, so it must be possible to leave it with Ctrl-C.
+#[test]
+fn space_recover_questions_end_with_an_interrupt() {
+    let host = RecoverHost::new();
+    host.reply("plan", &plan_reply(&lease_plan(PlanSource::Other)));
+    let time = ("roots/coord.sealed", RecordFailureReason::Time);
+    host.reply("check", &host.report(&[time], Some(COPIED)));
+    for args in [&["--ws", "agent-1"][..], &["--copied"][..]] {
+        let args = [&["recover", "alpha"], args].concat();
+        let pty = nix::pty::openpty(None, None).unwrap();
+        let mut command = kleya_in(&host.tmp, &host.cfg_path, &args);
+        command.stdin(Stdio::from(pty.slave));
+        command.stdout(Stdio::null()).stderr(Stdio::piped());
+        let mut child = command.spawn().unwrap();
+        let mut stderr = child.stderr.take().unwrap();
+        let (mut shown, mut byte) = (String::new(), [0]);
+        while !shown.ends_with("[y/N] ") {
+            assert_eq!(stderr.read(&mut byte).unwrap(), 1, "{shown}");
+            shown.push(char::from(byte[0]));
+        }
+        let pid = nix::unistd::Pid::from_raw(i32::try_from(child.id()).unwrap());
+        nix::sys::signal::kill(pid, nix::sys::signal::Signal::SIGINT).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(20);
+        let status = loop {
+            if let Some(status) = child.try_wait().unwrap() {
+                break status;
+            }
+            if Instant::now() > deadline {
+                child.kill().unwrap();
+                child.wait().unwrap();
+                panic!("{args:?} still waits for an answer");
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        };
+        assert_eq!(status.code(), Some(10), "{args:?}");
+        assert_eq!(requests_in(&host.tmp).len(), 1, "{args:?}");
+        fs::remove_file(host.tmp.path().join("requests")).unwrap();
+        drop(pty.master);
+    }
+}
+
+#[test]
+fn space_recover_ws_exits_1_if_no_complete_snapshot_is_left() {
+    let host = RecoverHost::new();
+    host.reply("plan", &plan_reply(&lease_plan(PlanSource::None)));
+    let (code, out, err, requests) = host.recover(&["--ws", "agent-1"], Some("y\n"));
+    assert_eq!((code, requests.len()), (1, 1), "{err}");
+    assert!(out.contains("  repo/src/main.rs\n  and 1 more\n"), "{out}");
+    assert!(!err.contains("[y/N]"), "{err}");
+
+    host.reply("plan", &plan_reply(&lease_plan(PlanSource::Empty)));
+    let args = ["--ws", "agent-1", "--accept-loss"];
+    let (code, _, err, requests) = host.recover(&args, Some("n\n"));
+    assert_eq!((code, requests.len()), (10, 1), "{err}");
+    assert!(err.contains("The workspace will be empty."), "{err}");
+    let asked_for_loss = |request: &WorkerRequest| {
+        matches!(
+            request,
+            WorkerRequest::RecoverLease {
+                accept_loss: true,
+                ..
+            }
+        )
+    };
+    assert!(requests.iter().all(asked_for_loss));
+}
+
+#[test]
+fn space_recover_ws_prints_a_mark_that_can_be_used_as_printed() {
+    let host = RecoverHost::new();
+    let mut plan = lease_plan(PlanSource::Mark);
+    plan.newer = Some(NewerSnapshot {
+        snapshot: SpaceDigest::from_bytes([0xab; 32]),
+        epoch: 7,
+        created_at: 1_760_000_000,
+        author: SpaceEndpoint::from_bytes([0x3f; 32]),
+        mark: MARK.parse().unwrap(),
+    });
+    host.reply("plan", &plan_reply(&plan));
+    let (code, _, err, _) = host.recover(&["--ws", "agent-1"], Some("n\n"));
+    assert_eq!(code, 10, "{err}");
+    assert!(err.contains("a newer complete snapshot exists"), "{err}");
+    let (_, rest) = err.split_once("answer no and add --mark ").unwrap();
+    let printed = rest.split_whitespace().next().unwrap();
+    let args = ["--ws", "agent-1", "--mark", printed];
+    let (_, _, _, mut requests) = host.recover(&args, None);
+    let Some(WorkerRequest::RecoverLease { mark, .. }) = requests.pop() else {
+        panic!("expected recover-lease");
+    };
+    assert_eq!(mark, plan.newer.map(|newer| newer.mark));
 }
 
 #[test]
@@ -1260,6 +1426,8 @@ fn space_recover_refuses_bad_arguments_without_starting_the_worker() {
         &["--copied", "--ws", "agent-1"][..],
         &["--mark", MARK][..],
         &["--copied", "--mark", MARK][..],
+        &["--accept-loss"][..],
+        &["--copied", "--accept-loss"][..],
         &["--ws", "agent-1", "--mark", "7:1760000000"][..],
         &["--ws", "agent-1", "--mark", &MARK[..MARK.len() - 1]][..],
         &["--ws", "agent-1", "--mark", &upper][..],
