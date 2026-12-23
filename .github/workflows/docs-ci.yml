@@ -1,0 +1,86 @@
+name: docs-ci
+
+on:
+  push:
+    branches: [main]
+    paths: &docs-paths
+      - "docs/**"
+      - "apps/website/**"
+      - "config/**"
+      - "scripts/check-blogwright-config.mjs"
+      - ".github/workflows/docs-*.yml"
+      - ".github/workflows/actions.lock"
+      - "package.json"
+      - "pnpm-lock.yaml"
+      - "pnpm-workspace.yaml"
+  pull_request:
+    paths: *docs-paths
+
+concurrency:
+  group: docs-ci-${{ github.event.pull_request.number || github.sha }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
+
+jobs:
+  docs:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+      - uses: pnpm/action-setup@v6.1.1
+        with:
+          version: 12.29.0
+      - uses: actions/setup-node@v7.2.0
+        with:
+          node-version: 24
+          cache: pnpm
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+      - name: Validate blogwright configs and analytics plugin
+        run: |
+          node scripts/check-blogwright-config.mjs
+          pnpm exec blogwright plugin list | grep -q analytics
+      - name: Test docs sync script
+        run: pnpm --dir apps/website test
+      - name: Lint website
+        run: pnpm --dir apps/website lint
+      - name: Check formatting
+        run: pnpm --dir apps/website format:check
+      - name: Typecheck website
+        run: pnpm --dir apps/website typecheck
+      - name: Build Astro Starlight site
+        run: pnpm --dir apps/website build
+      - name: Verify expected static outputs exist
+        run: |
+          set -eu
+          for f in \
+            apps/website/dist/index.html \
+            apps/website/dist/getting-started/index.html \
+            apps/website/dist/architecture/index.html \
+            apps/website/dist/guides/configuration/index.html \
+            apps/website/dist/guides/nodes/index.html \
+            apps/website/dist/guides/spaces/index.html \
+            apps/website/dist/guides/credentials/index.html \
+            apps/website/dist/reference/cli/index.html \
+            apps/website/dist/reference/troubleshooting/index.html \
+            apps/website/dist/reference/e2e-aws/index.html \
+            apps/website/dist/llms.txt \
+            apps/website/dist/getting-started.md \
+            apps/website/dist/assets/architecture.svg; do
+            if [ ! -s "$f" ]; then
+              echo "error: expected non-empty build artifact missing: $f" >&2
+              exit 1
+            fi
+          done
+
+  actions-lock:
+    name: Actions lockfile
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+      - uses: github/gh-actions-lock@verify/v0.5.1

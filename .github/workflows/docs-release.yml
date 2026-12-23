@@ -1,0 +1,80 @@
+name: Release docs (production)
+
+# Dedicated production documentation release pipeline publishing to https://kleya.dev
+# (in the `kleya-prod` AWS account) via blogwright. Runs on GitHub releases, `docs-v*`
+# tags, manual dispatch, or reusable `workflow_call`.
+on:
+  workflow_dispatch:
+    inputs:
+      refresh:
+        description: Re-upload all site files even if unchanged (--refresh)
+        type: boolean
+        required: false
+        default: false
+  push:
+    tags:
+      - "docs-v*"
+  release:
+    types: [published]
+  workflow_call:
+    inputs:
+      refresh:
+        description: Re-upload all site files even if unchanged (--refresh)
+        type: boolean
+        required: false
+        default: false
+
+# Queue production deploys instead of cancelling so an in-flight Lambda MicroVM
+# build and environment lock are never left behind.
+concurrency:
+  group: deploy-docs-production
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+  id-token: write
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    # Scopes the GitHub OIDC `sub` claim to `repo:antstanley/kleya:environment:production`,
+    # matching blogwright's `production-kleya-gh` role trust policy.
+    environment:
+      name: production
+      url: https://kleya.dev
+    steps:
+      - name: Verify AWS_PROD_DOCS_ROLE_ARN is configured
+        env:
+          ROLE_ARN: ${{ vars.AWS_PROD_DOCS_ROLE_ARN }}
+        run: |
+          if [ -z "$ROLE_ARN" ]; then
+            echo "error: variable AWS_PROD_DOCS_ROLE_ARN is not set." >&2
+            echo "Bootstrap production in kleya-prod and configure variables per infra/README.md." >&2
+            exit 1
+          fi
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+      - uses: pnpm/action-setup@v6.1.1
+        with:
+          version: 12.29.0
+      - uses: actions/setup-node@v7.2.0
+        with:
+          node-version: 24
+          cache: pnpm
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+      - name: Assume production deploy role via OIDC
+        uses: aws-actions/configure-aws-credentials@v6.3.3
+        with:
+          role-to-assume: ${{ vars.AWS_PROD_DOCS_ROLE_ARN }}
+          aws-region: us-east-1
+      - name: Deploy docs to production
+        env:
+          REFRESH: ${{ inputs.refresh || false }}
+        run: |
+          if [ "$REFRESH" = "true" ]; then
+            pnpm exec blogwright deploy production --refresh
+          else
+            pnpm exec blogwright deploy production
+          fi

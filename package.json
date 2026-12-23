@@ -4,6 +4,14 @@
   "type": "module",
   "packageManager": "pnpm@12.29.0",
   "scripts": {
-    "infra:downloads:check": "pnpm --dir infra/downloads lint && pnpm --dir infra/downloads format:check && pnpm --dir infra/downloads typecheck && pnpm --dir infra/downloads test && pnpm --dir infra/downloads exec cdk synth -c account=111111111111 -c hostedZoneId=Z0000000000CI --quiet --no-version-reporting"
+    "infra:downloads:check": "pnpm --dir infra/downloads lint && pnpm --dir infra/downloads format:check && pnpm --dir infra/downloads typecheck && pnpm --dir infra/downloads test && pnpm --dir infra/downloads exec cdk synth -c account=111111111111 -c hostedZoneId=Z0000000000CI --quiet --no-version-reporting",
+    "docs:dev": "pnpm --dir apps/website dev",
+    "docs:build": "pnpm --dir apps/website build",
+    "docs:check": "pnpm --dir apps/website test && pnpm --dir apps/website lint && pnpm --dir apps/website format:check && pnpm --dir apps/website typecheck && pnpm --dir apps/website build",
+    "blogwright:check": "node scripts/check-blogwright-config.mjs && pnpm exec blogwright plugin list"
+  },
+  "devDependencies": {
+    "blogwright": "0.7.0",
+    "blogwright-analytics": "0.7.0"
   }
 }

@@ -199,14 +199,17 @@ Body should explain the "why" — the "what" is in the diff.
 
 ## CI pipeline
 
-Four workflows run on pushes to `main` and on PRs, each only when a file it depends on has changed. A change to documentation alone starts none of them. In each, a new push to a PR cancels the run for the push before it; runs on `main` are never cancelled.
+Five CI workflows run on pushes to `main` and on PRs, each only when a file it depends on has changed. A change to documentation alone runs `docs-ci.yml` and skips Rust CI. In each, a new push to a PR cancels the run for the push before it; runs on `main` are never cancelled.
 
 | Workflow | Jobs | Runs when the change touches |
 |---|---|---|
-| `ci.yml` | `test`, `macos`, `floci` | anything except `**.md`, `docs/`, `.specs/`, `skills/`, `scripts/`, `infra/`, `install.sh`, root pnpm manifests, and the other workflow files |
+| `ci.yml` | `test`, `macos`, `floci` | anything except `**.md`, `docs/`, `.specs/`, `skills/`, `scripts/`, `apps/website/`, `config/`, `infra/`, `install.sh`, root pnpm manifests, and the other workflow files |
+| `docs-ci.yml` | `docs`, `actions-lock` | `docs/`, `apps/website/`, `config/`, `scripts/check-blogwright-config.mjs`, `.github/workflows/docs-*.yml`, `actions.lock`, or root pnpm manifests |
 | `downloads-ci.yml` | `downloads-infra`, `installer-tests`, `actions-lock` | `infra/downloads/`, `install.sh`, `scripts/check-release-glibc.sh`, `scripts/__tests__/`, `release.yml`, `downloads-ci.yml`, `actions.lock`, or root pnpm manifests |
 | `skill-package.yml` | `skill-package` | `skills/`, `scripts/package_skill.py`, `scripts/install-skill.sh`, `release-skill.yml`, or the workflow itself |
 | `windows-session.yml` | `windows-session` | `tools/windows-session/`, or the workflow itself |
+
+Docs publishing runs via [`.github/workflows/docs-staging.yml`](.github/workflows/docs-staging.yml) (`https://staging.kleya.dev` in `kleya-nonprod` on pushes to `main`) and the dedicated production release pipeline [`.github/workflows/docs-release.yml`](.github/workflows/docs-release.yml) (`https://kleya.dev` in `kleya-prod` on `docs-v*` tags, published releases, or manual dispatch), backed by `blogwright` + `blogwright-analytics`. See [`infra/README.md`](infra/README.md) for the two-account AWS bootstrap runbook.
 
 `ci.yml` lists what it ignores, so a new kind of file runs the Rust jobs until someone says otherwise. Before adding a path to that list, check that no Rust code, test, build script or `cargo deny` reads it. `tools/windows-session/` is not on it: `kleya-cli` embeds the bridge script and its signature. On a PR the paths are those of the whole PR, not of the last push.
 

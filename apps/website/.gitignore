@@ -1,0 +1,11 @@
+# Build output and Astro cache
+dist/
+.astro/
+node_modules/
+
+# Generated from repo-root docs/ by scripts/sync-docs.mjs (docs/ is the single source of truth)
+src/content/docs/getting-started.md
+src/content/docs/architecture.md
+src/content/docs/guides/
+src/content/docs/reference/
+public/assets/architecture.svg

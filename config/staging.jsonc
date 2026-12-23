@@ -1,0 +1,101 @@
+{
+  // Staging docs site (apps/website) published at https://staging.kleya.dev via
+  // blogwright 0.7.0 + blogwright-analytics 0.7.0.
+  // Lives in the `kleya-nonprod` AWS account; production lives in `kleya-prod`
+  // (see config/production.jsonc).
+  "region": "us-east-1",
+
+  // Stable slug used in derived AWS resource names:
+  // staging-kleya-<accountId>, staging-kleya-gh, staging-kleya-analytics, etc.
+  "siteName": "kleya",
+
+  // Value of the `app` tag applied to every created AWS resource across environments.
+  "app": "kleya",
+
+  // Custom domain. The `staging.kleya.dev` Route 53 hosted zone is provisioned out of
+  // band in `kleya-nonprod`; with `manageDns: true`, `blogwright bootstrap staging`
+  // creates ACM validation CNAMEs and Route 53 A/AAAA alias records automatically.
+  "domain": "staging.kleya.dev",
+  "manageDns": true,
+
+  // Local AWS CLI profile for operator commands (`bootstrap`, `status`, `analytics`).
+  // Automatically ignored in GitHub Actions when OIDC exports temporary credentials.
+  "aws": {
+    "profile": "kleya-nonprod"
+    // Pin once the `kleya-nonprod` AWS account is created so commands refuse any other account:
+    // "accountId": "123456789012"
+  },
+
+  // The Astro Starlight site lives in apps/website (see config/production.jsonc).
+  "paths": {
+    "app": "apps/website",
+    "dist": "apps/website/dist"
+  },
+
+  // Starlight is prerendered static HTML, not a client-side SPA: 404s map to /404.html.
+  "spa": false,
+
+  // Scopes the `staging-kleya-gh` GitHub OIDC deploy role trust policy to
+  // `repo:antstanley/kleya:ref:refs/heads/main` (no GitHub environment on docs-staging.yml).
+  "githubRepo": "antstanley/kleya",
+
+  // Builder MicroVM sizing and idle lifecycle (2 GB covers pnpm install + Astro build).
+  "microvm": {
+    "memory": 2,
+    "maxDurationSeconds": 1800,
+    "idle": {
+      "autoResumeEnabled": false,
+      "maxIdleDurationSeconds": 1500,
+      "suspendedDurationSeconds": 120
+    }
+  },
+
+  // CloudWatch Logs retention: build logs 1 year, CloudFront access logs 90 days.
+  "retention": {
+    "microvmDays": 365,
+    "cloudfrontDays": 90
+  },
+
+  // Exclude VCS metadata, Rust/CDK build outputs, and caches from the MicroVM source zip.
+  "sourceIgnore": [
+    ".git/",
+    ".jj/",
+    "target/",
+    "node_modules/",
+    "dist/",
+    ".astro/",
+    "infra/downloads/cdk.out/"
+  ],
+
+  "defaultRootObject": "index.html",
+
+  // Invalidate only changed CloudFront paths (falls back to `/*` above this threshold).
+  "invalidationMaxPaths": 1000,
+
+  // Staging is non-production: block crawlers and skip sitemap generation.
+  "seo": {
+    "robots": "noindex",
+    "sitemap": "off"
+  },
+
+  // CloudFront response headers policy attached to every response.
+  "headers": {
+    "security": {
+      "hsts": true,
+      "contentTypeOptions": true,
+      "frameOptions": "deny",
+      "referrerPolicy": "strict-origin-when-cross-origin"
+    }
+  },
+
+  // Managed by `blogwright-analytics` (0.7.0). Each environment derives its own
+  // isolated table bucket (`staging-kleya-analytics`) and salt secret (`kleya/staging/analytics-salt`).
+  "analytics": {
+    "namespace": "web",
+    "table": "page_views",
+    "bots": "flag",
+    "dashboard": {
+      "port": 4317
+    }
+  }
+}
