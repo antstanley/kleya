@@ -98,6 +98,8 @@ struct World {
     hosts: [Arc<Host>; HOSTS],
     machines: [Option<Machine>; 2],
     lanes: [Option<Running>; LANES],
+    /// Gate of the lane that ended last.
+    last_gate: Arc<Gate>,
     /// Grant that each host last attached the Space with.
     grants: [Option<SpaceGrant>; HOSTS],
     /// What each host has written since it attached the workspace.
@@ -154,6 +156,7 @@ impl World {
             hosts: hosts.try_into().unwrap_or_else(|_| unreachable!()),
             machines: [Some(owner), Some(keeper)],
             lanes: [const { None }; LANES],
+            last_gate: Gate::new(),
             grants,
             written: Default::default(),
             is_lost: false,
@@ -583,6 +586,7 @@ impl World {
     async fn end(&mut self, lane: usize) {
         let running = self.lanes[lane].take().unwrap();
         let (what, knew, began) = (running.what, running.knew, running.began);
+        self.last_gate = Arc::clone(&running.paused.gate);
         let (machine, done) = running.paused.finish().await;
         if let Some(machine) = machine {
             machine.line.clear();
@@ -648,6 +652,7 @@ impl World {
                 | SpaceError::LeaseFenced { .. }
                 | SpaceError::FlushIncomplete { .. }
         );
+        let may = may || self.last_gate.outlasted(err);
         assert!(may, "{err:?} after {}", self.history());
     }
 

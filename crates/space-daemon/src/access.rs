@@ -91,7 +91,7 @@ pub async fn hold_aside(store: &dyn ObjectStore, record: &VerifiedAccess) -> Res
 }
 
 /// Give up on a request after [`ACCESS_READ_TIMEOUT`], as if the store could not be reached.
-async fn in_time<T>(request: impl std::future::Future<Output = Result<T>>) -> Result<T> {
+pub(crate) async fn in_time<T>(request: impl std::future::Future<Output = Result<T>>) -> Result<T> {
     let answer = tokio::time::timeout(ACCESS_READ_TIMEOUT, request).await;
     answer.unwrap_or_else(|_| {
         let late = std::io::Error::from(std::io::ErrorKind::TimedOut);
