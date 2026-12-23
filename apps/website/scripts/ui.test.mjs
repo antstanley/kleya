@@ -57,6 +57,31 @@ const DIAGRAM_LABEL_CHARS_MIN = 40;
 const EXPECTED_INSTALL_CMD =
   "curl --proto '=https' --tlsv1.2 -LsSf https://dl.kleya.dev/install.sh | bash -s -- --pre";
 
+const CHROME_STARTUP_TIMEOUT_MS = 20_000;
+const CHROME_STOP_TIMEOUT_MS = 3_000;
+
+/** Newest chrome-headless-shell in the Puppeteer cache, or null when none is installed. */
+function findCachedHeadlessShell() {
+  const cacheRoot =
+    process.env.PUPPETEER_CACHE_DIR || path.join(os.homedir(), ".cache", "puppeteer");
+  const shellRoot = path.join(cacheRoot, "chrome-headless-shell");
+  if (!fs.existsSync(shellRoot)) return null;
+
+  // Layout: <platform>-<version>/chrome-headless-shell-<platform>/chrome-headless-shell
+  const builds = fs
+    .readdirSync(shellRoot)
+    .sort((a, b) => b.localeCompare(a, "en", { numeric: true }));
+  for (const build of builds) {
+    const buildDir = path.join(shellRoot, build);
+    if (!fs.statSync(buildDir).isDirectory()) continue;
+    for (const inner of fs.readdirSync(buildDir)) {
+      const candidate = path.join(buildDir, inner, "chrome-headless-shell");
+      if (fs.existsSync(candidate)) return candidate;
+    }
+  }
+  return null;
+}
+
 function resolveChromeBin() {
   if (process.env.CHROME_BIN) {
     assert(
@@ -65,6 +90,11 @@ function resolveChromeBin() {
     );
     return process.env.CHROME_BIN;
   }
+
+  // Prefer a test build. On macOS, branded Chrome starts GoogleUpdater about 20s after
+  // launch whatever flags it gets, and the updater crashes inside agent sandboxes.
+  const headlessShell = findCachedHeadlessShell();
+  if (headlessShell) return headlessShell;
 
   const fixedCandidates = [
     "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
@@ -207,8 +237,59 @@ class CDPClient {
   }
 }
 
+/** Stop Chrome, escalating to SIGKILL so no run can leave a browser behind. */
+async function stopChrome(proc) {
+  if (proc.pid === undefined || proc.exitCode !== null || proc.signalCode !== null) return;
+  const exited = new Promise((resolve) => proc.once("exit", resolve));
+  const killTimer = setTimeout(() => proc.kill("SIGKILL"), CHROME_STOP_TIMEOUT_MS);
+  proc.kill("SIGTERM");
+  await exited;
+  clearTimeout(killTimer);
+}
+
+function waitForDevTools(proc) {
+  return new Promise((resolve, reject) => {
+    let stderr = "";
+    const timer = setTimeout(
+      () => reject(new Error(`Chrome startup timed out: ${stderr}`)),
+      CHROME_STARTUP_TIMEOUT_MS,
+    );
+    proc.stderr.on("data", (chunk) => {
+      stderr += chunk.toString();
+      const match = stderr.match(/DevTools listening on (ws:\/\/[^\s]+)/);
+      if (match) {
+        clearTimeout(timer);
+        resolve(match[1]);
+      }
+    });
+    proc.once("error", (error) => {
+      clearTimeout(timer);
+      reject(error);
+    });
+    proc.once("exit", (code, signal) => {
+      clearTimeout(timer);
+      reject(new Error(`Chrome exited early (${code ?? signal}): ${stderr}`));
+    });
+  });
+}
+
+async function connectToPage(wsUrl) {
+  const { port } = new URL(wsUrl);
+  const targets = await (await fetch(`http://127.0.0.1:${port}/json/list`)).json();
+  const pageTarget = targets.find((t) => t.type === "page");
+  assert(pageTarget, "No page target found in headless Chrome");
+
+  const client = new CDPClient(pageTarget.webSocketDebuggerUrl);
+  await client.connect();
+  await client.send("Page.enable");
+  await client.send("Runtime.enable");
+  await client.send("Network.enable");
+  return client;
+}
+
 async function launchChrome(chromeBin) {
   const userDataDir = fs.mkdtempSync(path.join(os.tmpdir(), "kleya-ui-chrome-"));
+  const startedAt = performance.now();
   const proc = spawn(
     chromeBin,
     [
@@ -221,51 +302,40 @@ async function launchChrome(chromeBin) {
       "--window-size=1440,900",
       "about:blank",
     ],
-    { stdio: ["ignore", "pipe", "pipe"] },
+    { stdio: ["ignore", "ignore", "pipe"] },
   );
 
-  const wsUrl = await new Promise((resolve, reject) => {
-    let stderr = "";
-    const timer = setTimeout(() => reject(new Error(`Chrome startup timed out: ${stderr}`)), 20000);
-    proc.stderr.on("data", (chunk) => {
-      stderr += chunk.toString();
-      const match = stderr.match(/DevTools listening on (ws:\/\/[^\s]+)/);
-      if (match) {
-        clearTimeout(timer);
-        resolve(match[1]);
-      }
-    });
-    proc.on("exit", (code) => {
-      clearTimeout(timer);
-      reject(new Error(`Chrome exited early (${code}): ${stderr}`));
-    });
-  });
+  // `after` hooks do not run when the test process is interrupted, so kill Chrome here too.
+  const killOnExit = () => proc.kill("SIGKILL");
+  const exitOnSignal = () => process.exit(1);
+  process.once("exit", killOnExit);
+  for (const signal of ["SIGINT", "SIGTERM", "SIGHUP"]) process.once(signal, exitOnSignal);
 
-  const { port } = new URL(wsUrl);
-  const targets = await (await fetch(`http://127.0.0.1:${port}/json/list`)).json();
-  const pageTarget = targets.find((t) => t.type === "page");
-  assert(pageTarget, "No page target found in headless Chrome");
-
-  const client = new CDPClient(pageTarget.webSocketDebuggerUrl);
-  await client.connect();
-  await client.send("Page.enable");
-  await client.send("Runtime.enable");
-  await client.send("Network.enable");
-
-  return {
-    client,
-    cleanup: async () => {
-      client.close();
-      const exited = new Promise((resolve) => proc.once("exit", resolve));
-      proc.kill("SIGTERM");
-      await Promise.race([exited, new Promise((resolve) => setTimeout(resolve, 3000))]);
-      try {
-        fs.rmSync(userDataDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
-      } catch {
-        // Ignore transient OS locks on temp profile cleanup.
-      }
-    },
+  const stop = async () => {
+    await stopChrome(proc);
+    process.off("exit", killOnExit);
+    for (const signal of ["SIGINT", "SIGTERM", "SIGHUP"]) process.off(signal, exitOnSignal);
+    try {
+      fs.rmSync(userDataDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+    } catch {
+      // Ignore transient OS locks on temp profile cleanup.
+    }
   };
+
+  try {
+    const client = await connectToPage(await waitForDevTools(proc));
+    console.log(`Chrome ready in ${Math.round(performance.now() - startedAt)}ms: ${chromeBin}`);
+    return {
+      client,
+      cleanup: async () => {
+        client.close();
+        await stop();
+      },
+    };
+  } catch (error) {
+    await stop();
+    throw error;
+  }
 }
 
 describe("Kleya docs website UI", () => {
