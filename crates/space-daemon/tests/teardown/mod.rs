@@ -1,18 +1,18 @@
 //! Unmount, daemon stop, forced unmount and grant expiry, and attaching again after them.
 //! [`FakeMounts`](super::mounts::FakeMounts) stands in for the kernel.
 
-use super::{build_custom_attach_request, refusal, wait_until, Node, Timed};
+use super::{build_custom_attach_request, nfs_client::RpcClient, refusal, wait_until, Node, Timed};
 use space_core::{
     crypto::s3_keys,
     limits::IPC_VERSION_V1,
     model::{
         GrantRole, LeaseMode, SpaceIpcErrorCode, SpaceIpcRequest, SpaceIpcResponse, WorkspaceName,
     },
-    ports::ObjectStore,
+    ports::{ObjectStore, PutCondition},
 };
 use space_daemon::{ipc::ipc_request, run::RunningDaemon};
 use space_nfs::proto::{nfs_proc, CreateHow3, NfsStat3, SAttr3, NFS_PROGRAM};
-use std::time::Duration;
+use std::{sync::atomic::Ordering, time::Duration};
 use tokio::{
     io::AsyncWriteExt,
     net::UnixStream,
@@ -615,4 +615,165 @@ async fn a_first_attach_that_cannot_be_mounted_leaves_nothing_behind() {
     assert_eq!(runs(), 1);
     daemon.shutdown().await.unwrap();
     node.kleyad.stop().await;
+}
+
+/// Handle of `ws`, and whether `agent-1` is in it.
+async fn look_for_workspace(node: &Node) -> (RpcClient, Vec<u8>, Option<Vec<u8>>) {
+    let (mut client, root) = node.mounts.client().await;
+    let workspaces = client.lookup(&root, "ws").await.1.unwrap();
+    let found = client.lookup(&workspaces, "agent-1").await.1;
+    (client, workspaces, found)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_workspace_is_not_served_before_it_is_loaded() {
+    let node = Node::new().await;
+    let (t, daemon) = mounted(0xBE, &node).await;
+    t.write(&daemon, "stored.txt", b"1").await;
+    daemon.shutdown().await.unwrap();
+
+    let daemon = t.start(&node).await;
+    let reads = t.store.snapshot_gate.write().await;
+    let begun = || t.store.snapshot_reads.load(Ordering::SeqCst);
+    let before = begun();
+    let attach = t.attach_ws(&daemon, true);
+    let look = async {
+        wait_until(PATIENCE, || async { begun() > before }).await;
+        let (mut client, workspaces, found) = look_for_workspace(&node).await;
+        assert!(found.is_none(), "an edit made in here would be lost");
+        let (refused, _) = client.mkdir(&workspaces, "agent-1").await;
+        assert_eq!(refused, NfsStat3::RoFs as u32);
+        drop(reads);
+    };
+    let (attached, ()) = tokio::join!(attach, look);
+    assert_eq!(attached, SpaceIpcResponse::Ok);
+    let (mut client, _, found) = look_for_workspace(&node).await;
+    let workspace = found.unwrap();
+    assert_eq!(client.lookup(&workspace, "stored.txt").await.0, 0);
+    assert_eq!(client.create_unchecked(&workspace, "new.txt").await.0, 0);
+    daemon.shutdown().await.unwrap();
+    let files = ["stored.txt", "new.txt"];
+    assert_eq!(stored_files(&t, &files).await, files);
+    node.kleyad.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_workspace_that_cannot_be_loaded_takes_no_edits() {
+    let node = Node::new().await;
+    let (t, daemon) = mounted(0xBF, &node).await;
+    t.write(&daemon, "stored.txt", b"1").await;
+    daemon.shutdown().await.unwrap();
+    let key = s3_keys::snapshot(&t.stored_lease().await.1.root_snapshot);
+    let snapshot = t.store.get(&key).await.unwrap().unwrap().bytes;
+    t.store.delete(&key).await.unwrap();
+
+    let daemon = t.start(&node).await;
+    let failed = t.attach_ws(&daemon, true).await;
+    assert!(
+        matches!(failed, SpaceIpcResponse::Error { .. }),
+        "{failed:?}"
+    );
+    let (mut client, workspaces, found) = look_for_workspace(&node).await;
+    assert!(found.is_none(), "no flush would store an edit made in here");
+    let (refused, _) = client.mkdir(&workspaces, "agent-1").await;
+    assert_eq!(refused, NfsStat3::RoFs as u32);
+    // Another host can have the workspace without taking it over.
+    assert_eq!(t.stored_lease().await.1.holder, None);
+
+    let any = PutCondition::Unconditional;
+    t.store.put(&key, snapshot, any).await.unwrap();
+    assert_eq!(t.attach_ws(&daemon, true).await, SpaceIpcResponse::Ok);
+    assert!(t.has_file(&daemon, "stored.txt").await);
+    daemon.shutdown().await.unwrap();
+    node.kleyad.stop().await;
+}
+
+async fn release(t: &Timed, daemon: &RunningDaemon) -> SpaceIpcResponse {
+    let request = SpaceIpcRequest::WsRelease {
+        ipc_version: IPC_VERSION_V1,
+        workspace: t.ws.clone(),
+    };
+    send(daemon, &request).await
+}
+
+/// Wait until a flush has read the local tree and stores what it has found.
+async fn flush_has_read_the_tree(t: &Timed) {
+    let stores = || t.store.recorded_puts();
+    let is_snapshot = |key: &String| key.starts_with("snapshots/");
+    wait_until(PATIENCE, || async { stores().iter().any(is_snapshot) }).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_release_accepts_no_edit_that_it_does_not_store() {
+    let node = Node::new().await;
+    let (t, daemon) = mounted(0xC4, &node).await;
+    t.write(&daemon, "stored.txt", b"1").await;
+    node.mounts.leave_dirty("agent-1", "late.txt", b"2");
+    let (mut client, _, found) = look_for_workspace(&node).await;
+    let workspace = found.unwrap();
+    t.store.clear_puts();
+    let writes = t.store.gate.write().await;
+    let edit = async {
+        flush_has_read_the_tree(&t).await;
+        let (refused, _) = client.create_unchecked(&workspace, "missed.txt").await;
+        assert_eq!(refused, NfsStat3::RoFs as u32);
+        drop(writes);
+    };
+    let (released, ()) = tokio::join!(release(&t, &daemon), edit);
+    assert_eq!(released, SpaceIpcResponse::Ok);
+    assert_eq!(node.mounts.take_log(), ["write back"]);
+    let files = ["stored.txt", "late.txt"];
+    assert_eq!(stored_files(&t, &files).await, files);
+    daemon.shutdown().await.unwrap();
+    node.kleyad.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_failed_release_leaves_the_workspace_writable() {
+    let node = Node::new().await;
+    let (t, daemon) = mounted(0xC5, &node).await;
+    let key = t.lease_key();
+    let lease = t.store.get(&key).await.unwrap().unwrap().bytes;
+    t.store.delete(&key).await.unwrap();
+    refusal(release(&t, &daemon).await);
+    t.write(&daemon, "kept.txt", b"1").await;
+    let any = PutCondition::Unconditional;
+    t.store.put(&key, lease, any).await.unwrap();
+    assert_eq!(release(&t, &daemon).await, SpaceIpcResponse::Ok);
+    assert_eq!(stored_files(&t, &["kept.txt"]).await, ["kept.txt"]);
+    daemon.shutdown().await.unwrap();
+    node.kleyad.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_edit_made_while_a_flush_finds_another_holder_is_in_quarantine() {
+    let (node, other) = (Node::new().await, Node::new().await);
+    let (t, daemon) = mounted(0xC6, &node).await;
+    t.write(&daemon, "early.txt", b"1").await;
+    let epoch = t.stored_lease().await.1.epoch;
+    let winner = t.start(&other).await;
+    assert_eq!(t.attach_ws(&winner, true).await, SpaceIpcResponse::Ok);
+    let (mut client, _, found) = look_for_workspace(&node).await;
+    let workspace = found.unwrap();
+
+    t.store.clear_puts();
+    let writes = t.store.gate.write().await;
+    let edit = async {
+        flush_has_read_the_tree(&t).await;
+        let created = client.create_unchecked(&workspace, "late.txt").await;
+        assert_eq!(created.0, 0);
+        drop(writes);
+    };
+    let (flushed, ()) = tokio::join!(daemon.daemon().flush_workspace(&t.ws), edit);
+    assert!(flushed.is_err());
+    let vfs = daemon.daemon().vfs().await.unwrap();
+    for name in ["early.txt", "late.txt"] {
+        let path = format!("ws/.quarantine/{}@epoch-{epoch}/{name}", t.ws);
+        assert!(vfs.lookup_rel_path(&path).unwrap().is_some(), "{path}");
+        assert!(!t.has_file(&daemon, name).await);
+    }
+    winner.shutdown().await.unwrap();
+    daemon.shutdown().await.unwrap();
+    node.kleyad.stop().await;
+    other.kleyad.stop().await;
 }

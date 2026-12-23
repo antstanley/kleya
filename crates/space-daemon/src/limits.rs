@@ -92,6 +92,10 @@ pub const COMMIT_CERT_TTL_SECONDS: u64 = 24 * 60 * 60;
 /// the journal. The whole exchange must fit into [`IPC_TIMEOUT`].
 pub const SIGNING_STORE_TIMEOUT: Duration = Duration::from_secs(5);
 
+/// Limit on releasing the lease of a workspace that could not be loaded. The reason has to reach
+/// the client within [`IPC_TIMEOUT`].
+pub const HAND_BACK_TIMEOUT: Duration = Duration::from_secs(5);
+
 /// Limit on each request with which a host reads the access record.
 ///
 /// All of a host's reads wait for each other, so one that is never answered must not last.
@@ -114,6 +118,7 @@ const _: () = assert!(HANDSHAKE_FRAME_BYTES_MAX < UNAUTHENTICATED_RECEIVE_WINDOW
 const _: () = assert!(CONTROL_FRAME_BYTES_MAX < WIRE_FRAME_BYTES_MAX);
 const _: () = assert!(SNAPSHOT_STREAM_FRAME_BYTES < WIRE_FRAME_BYTES_MAX);
 const _: () = assert!(2 * SIGNING_STORE_TIMEOUT.as_secs() < IPC_TIMEOUT.as_secs());
+const _: () = assert!(2 * HAND_BACK_TIMEOUT.as_secs() < IPC_TIMEOUT.as_secs());
 const _: () = assert!(ACCESS_READ_TIMEOUT.as_secs() < ACCESS_POLL_SECONDS);
 const _: () = assert!(OS_MOUNT_TIMEOUT_SECONDS < IPC_TIMEOUT.as_secs());
 const _: () =

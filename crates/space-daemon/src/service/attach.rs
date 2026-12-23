@@ -8,13 +8,14 @@ use crate::{
     access::{AccessSource, Followed},
     hydrate::S3Fallback,
     lease_marks::LeaseMarksFile,
-    limits::BYTES_PER_GIB,
+    limits::{BYTES_PER_GIB, HAND_BACK_TIMEOUT},
     records::read_manifest,
-    snapshot_sync::{empty_workspace_digest, hydrate_snapshot_into_vfs},
+    snapshot_sync::load_snapshot,
     store_time::SampledStore,
     wire::PeerAuth,
 };
 use space_core::{
+    authority::AcceptedLease,
     crypto::{open_attach_subkeys, random_bytes, s3_keys, verify_space_grant, AttachSubkeys},
     model::{
         IrohEndpointId, LeaseMode, SpaceConfig, SpaceGrant, SpaceIpcResponse, SpaceName,
@@ -30,12 +31,13 @@ use space_nfs::{
     MountRequest, NfsServer, SpaceVfs,
 };
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::BTreeMap,
     io,
     path::{Path, PathBuf},
     sync::Arc,
     time::Duration,
 };
+use tokio::time::timeout;
 use tracing::{info, warn};
 
 /// Content of an `AttachGrant` request.
@@ -539,35 +541,52 @@ impl SpaceDaemon {
         let lease = self
             .take_lease(attached, &workspace, mode, takeover)
             .await?;
-        attached.vfs.activate_workspace_lease(&workspace)?;
-        let mut carry = BTreeSet::new();
-        if lease.lease().root_snapshot != empty_workspace_digest() {
-            carry = hydrate_snapshot_into_vfs(
-                &attached.vfs,
-                &self.mesh,
-                attached.store.as_ref(),
-                &attached.authority(&attached.subkeys),
-                &lease,
-                &format!("ws/{workspace}"),
-            )
-            .await?;
-        }
-        let commit_signer = if attached.config.commit_signing {
-            let epoch = lease.lease().epoch;
-            let signer = self.mint_commit_signer(attached, &workspace, epoch).await?;
-            Some(signer)
-        } else {
-            None
+        let snapshot = lease.lease().root_snapshot;
+        let served = self.serve_workspace(attached, &workspace, mode, lease);
+        let Err(err) = served.await else {
+            return Ok(());
         };
+        assert!(!attached.leases.contains_key(&workspace));
+        // No teardown releases a lease that is not in the list, and other hosts would have to
+        // take the workspace over.
+        let released = self.release_flushed(attached, &workspace, snapshot);
+        match timeout(HAND_BACK_TIMEOUT, released).await {
+            Ok(Ok(())) => {}
+            Ok(Err(err)) => warn!(%workspace, error = %err, "the lease still names this host"),
+            Err(_) => warn!(%workspace, "the lease may still name this host: no answer in time"),
+        }
+        Err(err)
+    }
+
+    /// Load the workspace of a new `lease`, and let programs use it.
+    ///
+    /// Whatever can fail comes before the workspace is served. A program that writes to a
+    /// workspace without its content, or outside the lease list, would lose its edits.
+    async fn serve_workspace(
+        &self,
+        attached: &mut AttachedSpace,
+        workspace: &WorkspaceName,
+        mode: LeaseMode,
+        lease: AcceptedLease,
+    ) -> Result<()> {
+        let mut commit_signer = None;
+        if attached.config.commit_signing {
+            let epoch = lease.lease().epoch;
+            commit_signer = Some(self.mint_commit_signer(attached, workspace, epoch).await?);
+        }
+        let authority = attached.authority(&attached.subkeys);
+        let loaded = load_snapshot(&self.mesh, attached.store.as_ref(), &authority, &lease);
+        let loaded = loaded.await?;
+        attached.vfs.publish_workspace(loaded.tree, workspace)?;
         let active = ActiveLease {
             confirmed: lease.lease().root_snapshot,
             held: lease,
             mode,
             seq: 0,
-            carry,
+            carry: loaded.chunks,
             commit_signer,
         };
-        attached.leases.insert(workspace, active);
+        attached.leases.insert(workspace.clone(), active);
         Ok(())
     }
 

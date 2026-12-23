@@ -382,7 +382,7 @@ kleya space unmount <NAME> [--force] [--offline]
 
 | Flag | Default | Description |
 |---|---|---|
-| `--force` | Off | Unmount even if the mountpoint is busy or a flush fails. Discards the edits it cannot flush |
+| `--force` | Off | Unmount even if the mountpoint is busy or a flush fails. Discards the edits it cannot flush, without saying so |
 | `--offline` | Off | Skip the flush and the lease release. Discards all unflushed edits |
 
 Both flags discard the unflushed edits of a Space whose grant has expired. Without them the command refuses such a Space. A busy mountpoint exits `74` and changes nothing. See [Unmounting](spaces.md#garbage-collection-unmounting-and-daemon-lifecycle).
@@ -404,7 +404,7 @@ kleya space ws list <NAME> [--json]
 ```
 
 - `attach`: creates or leases `<WS>` (`--lease-mode` defaults to `strict`; pass `--takeover` to bump epoch and fence a dead/stale holder).
-- `release`: flushes dirty snapshots and releases the S3 lease.
+- `release`: makes the workspace read-only, flushes its edits and releases the S3 lease. If it fails, the workspace is writable again and still held.
 - `list --json`: emits `JsonList` of `{"workspace": "<ws>"}`.
 
 ### `kleya space attach`

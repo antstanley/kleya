@@ -29,6 +29,10 @@ use std::{
     time::{Duration, Instant},
 };
 
+mod staging;
+
+pub use staging::Staged;
+
 /// Asynchronous cold-chunk hydration source (implemented by `space-s3` + `space-daemon` mesh).
 #[async_trait]
 pub trait ChunkHydrator: Send + Sync {
@@ -83,6 +87,15 @@ fn validate_entry_name(name: &str) -> std::result::Result<(), NfsStat3> {
         return Err(NfsStat3::Inval);
     }
     Ok(())
+}
+
+/// Refuse anything but a directory at `ws/<name>`. A flush would find no files in it, and store
+/// the workspace as empty.
+fn check_not_workspace_root(rel_path: &str) -> std::result::Result<(), NfsStat3> {
+    match rel_path.strip_prefix("ws/") {
+        Some(name) if !name.contains('/') => Err(NfsStat3::Acces),
+        _ => Ok(()),
+    }
 }
 
 /// The size as a stored one, or `NFS3ERR_FBIG` if no file in a Space can be that large.
@@ -150,6 +163,9 @@ pub struct ReadDirResult {
 /// First cookie of an entry with a name of its own. Those below are for `.`, `..` and
 /// `allowed_signers`.
 const NAME_COOKIE_MIN: u64 = 4;
+
+/// Directories that a path is followed through. Deeper ones are read-only.
+const PATH_DEPTH_MAX: usize = 128;
 
 /// Cookie of a directory entry. It is below 2^63, because clients keep it as a signed offset.
 fn name_cookie(name: &str) -> u64 {
@@ -232,20 +248,38 @@ impl SpaceVfs {
     }
 
     /// Mark a workspace as actively leased read-write on this host (and clear any prior fence).
+    ///
+    /// Its content has to be in place. [`SpaceVfs::publish_workspace`] does both for a workspace
+    /// that is loaded from a snapshot.
     pub fn activate_workspace_lease(&self, workspace: &WorkspaceName) -> Result<()> {
+        self.allow_writes(workspace);
+        // Ensure `ws/<workspace>` directory exists.
+        self.ensure_dir_path(&["ws", workspace.as_str()])?;
+        Ok(())
+    }
+
+    /// Let programs write to a workspace, whose content has to be in place unless the caller holds
+    /// the metadata lock.
+    fn allow_writes(&self, workspace: &WorkspaceName) {
         if let Ok(mut fenced) = self.fenced_workspaces.write() {
             fenced.remove(workspace);
         }
         if let Ok(mut leases) = self.active_leases.write() {
             leases.insert(workspace.clone());
         }
-        // Ensure `ws/<workspace>` directory exists.
-        self.ensure_dir_path(&["ws", workspace.as_str()])?;
-        Ok(())
+    }
+
+    fn forbid_writes(&self, workspace: &WorkspaceName) {
+        if let Ok(mut leases) = self.active_leases.write() {
+            leases.remove(workspace);
+        }
     }
 
     /// Fence a workspace read-only (e.g. after HTTP `412` takeover or strict grace timeout).
+    ///
+    /// Changes in progress have ended when this returns, and later ones are refused.
     pub fn fence_workspace(&self, workspace: &WorkspaceName) {
+        let _guard = self.lock_metadata();
         if let Ok(mut leases) = self.active_leases.write() {
             leases.remove(workspace);
         }
@@ -255,10 +289,11 @@ impl SpaceVfs {
     }
 
     /// Release a workspace lease locally (becomes read-only to POSIX writers).
+    ///
+    /// Changes in progress have ended when this returns, and later ones are refused.
     pub fn release_workspace_lease(&self, workspace: &WorkspaceName) {
-        if let Ok(mut leases) = self.active_leases.write() {
-            leases.remove(workspace);
-        }
+        let _guard = self.lock_metadata();
+        self.forbid_writes(workspace);
     }
 
     /// Toggle simulated or real online connectivity (controls `/shared/` fail-closed claims).
@@ -333,10 +368,26 @@ impl SpaceVfs {
         let mut entries = self.store.get_dirents(parent_ino)?;
         entries.insert(name.to_owned(), ino);
         self.store.put_dirents(parent_ino, &entries)?;
+        self.touch_directory(parent_ino, |_| {})?;
         if let Ok(mut pm) = self.parent_map.write() {
             pm.insert(ino, (parent_ino, name.to_owned()));
         }
         Ok(ino)
+    }
+
+    /// Change a directory, and say so in its times. Needs the metadata lock, and its entries have
+    /// to be stored before.
+    fn touch_directory(&self, ino: u64, change: impl FnOnce(&mut StoredInode)) -> Result<()> {
+        if let Some(mut dir) = self.store.get_inode(ino)? {
+            assert_eq!(dir.ftype, FType3::Dir);
+            change(&mut dir);
+            let now = self.store.next_monotonic_ns();
+            let now = now.max(dir.ctime_ns.saturating_add(1));
+            dir.mtime_ns = now;
+            dir.ctime_ns = now;
+            self.store.put_inode(&dir)?;
+        }
+        Ok(())
     }
 
     /// Ensure a Space-relative directory path exists and update its mode bits.
@@ -347,55 +398,8 @@ impl SpaceVfs {
             .meta_lock
             .lock()
             .map_err(|_| SpaceError::Io(std::io::Error::other("meta_lock poisoned")))?;
-        if let Some(mut dir) = self.store.get_inode(dir_ino)? {
-            dir.mode = mode & MODE_MASK;
-            self.store.put_inode(&dir)?;
-        }
+        self.touch_directory(dir_ino, |dir| dir.mode = mode & MODE_MASK)?;
         Ok(dir_ino)
-    }
-
-    /// Seed a symlink at a Space-relative path.
-    pub fn seed_remote_symlink(&self, rel_path: &str, mode: u32, target: &str) -> Result<u64> {
-        let segs: Vec<&str> = rel_path.split('/').filter(|s| !s.is_empty()).collect();
-        if segs.is_empty() || target.is_empty() {
-            return Err(SpaceError::Validation {
-                reason: "seed_remote_symlink requires non-empty path and target".into(),
-            });
-        }
-        let parent_ino = self.ensure_dir_path(&segs[..segs.len() - 1])?;
-        let name = segs[segs.len() - 1];
-        let _guard = self
-            .meta_lock
-            .lock()
-            .map_err(|_| SpaceError::Io(std::io::Error::other("meta_lock poisoned")))?;
-        let now_ns = self.store.next_monotonic_ns();
-        let ino = self.store.alloc_ino()?;
-        let inode = StoredInode {
-            ino,
-            ftype: FType3::Lnk,
-            mode: mode & MODE_MASK,
-            nlink: 1,
-            uid: self.store.owner_uid(),
-            gid: self.store.owner_gid(),
-            size: target.len() as u64,
-            atime_ns: now_ns,
-            mtime_ns: now_ns,
-            ctime_ns: now_ns,
-            createverf: None,
-            symlink_target: Some(target.to_owned()),
-            remote_payload: None,
-            remote_manifest: None,
-            has_upper_extents: false,
-            artifact_published: false,
-        };
-        self.store.put_inode(&inode)?;
-        let mut entries = self.store.get_dirents(parent_ino)?;
-        entries.insert(name.to_owned(), ino);
-        self.store.put_dirents(parent_ino, &entries)?;
-        if let Ok(mut pm) = self.parent_map.write() {
-            pm.insert(ino, (parent_ino, name.to_owned()));
-        }
-        Ok(ino)
     }
 
     /// Resolve a Space-relative path to its inode number if present.
@@ -410,29 +414,6 @@ impl SpaceVfs {
             cur = next;
         }
         Ok(Some(cur))
-    }
-
-    /// Clear all directory entries inside an existing Space-relative directory path
-    /// (used when replacing a fenced workspace tree with the winning remote epoch snapshot).
-    pub fn clear_dir_contents(&self, rel_path: &str) -> Result<()> {
-        let Some(dir_ino) = self.lookup_rel_path(rel_path)? else {
-            return Ok(());
-        };
-        {
-            let _guard = self
-                .meta_lock
-                .lock()
-                .map_err(|_| SpaceError::Io(std::io::Error::other("meta_lock poisoned")))?;
-            self.store.put_dirents(dir_ino, &BTreeMap::new())?;
-            if let Some(mut dir) = self.store.get_inode(dir_ino)? {
-                let now = self.store.next_monotonic_ns();
-                dir.nlink = 2;
-                dir.mtime_ns = now;
-                dir.ctime_ns = now;
-                self.store.put_inode(&dir)?;
-            }
-        }
-        self.rebuild_parent_map()
     }
 
     fn ensure_skeleton(&self) -> Result<()> {
@@ -604,7 +585,7 @@ impl SpaceVfs {
         };
         let mut cur = candidate_dir_ino;
         let mut depth = 0usize;
-        while cur != ROOT_INO && depth < 128 {
+        while cur != ROOT_INO && depth < PATH_DEPTH_MAX {
             if cur == ancestor_ino {
                 return true;
             }
@@ -618,6 +599,7 @@ impl SpaceVfs {
         cur == ancestor_ino
     }
 
+    /// Path of an object, or of `leaf` in it. Empty, which is read-only, if the object has none.
     fn rel_path_for(&self, ino: u64, leaf: Option<&str>) -> String {
         if ino == VIRTUAL_ALLOWED_SIGNERS_INO {
             return space_core::slices::VIRTUAL_ALLOWED_SIGNERS_PATH.to_owned();
@@ -629,14 +611,15 @@ impl SpaceVfs {
         if let Ok(pm) = self.parent_map.read() {
             let mut cur = ino;
             let mut depth = 0usize;
-            while cur != ROOT_INO && depth < 128 {
-                if let Some((parent, seg)) = pm.get(&cur) {
-                    parts.push(seg.clone());
-                    cur = *parent;
-                    depth += 1;
-                } else {
-                    break;
-                }
+            while cur != ROOT_INO {
+                // An object without a path would seem to be at the root, where some names can be
+                // written to. Its changes would never be stored.
+                let Some((parent, seg)) = pm.get(&cur).filter(|_| depth < PATH_DEPTH_MAX) else {
+                    return String::new();
+                };
+                parts.push(seg.clone());
+                cur = *parent;
+                depth += 1;
             }
         }
         parts.reverse();
@@ -1049,17 +1032,37 @@ impl SpaceVfs {
         }
     }
 
-    async fn materialize_remote_if_needed(
+    /// Read the whole content of a file that has not been changed on this host. `None` if it has.
+    ///
+    /// This can take long, so it is done without the metadata lock. [`Self::keep_cold_content`]
+    /// then stores what was read.
+    async fn read_cold_content(
+        &self,
+        inode: &StoredInode,
+    ) -> std::result::Result<Option<Vec<u8>>, NfsStat3> {
+        if inode.has_upper_extents || inode.remote_payload.is_none() {
+            return Ok(None);
+        }
+        let full_len = usize::try_from(inode.size).map_err(|_| NfsStat3::FBig)?;
+        self.read_remote_payload(inode, 0, full_len).await.map(Some)
+    }
+
+    /// Make a file that has not been changed on this host ready for a change. Needs the metadata
+    /// lock, under which the caller has read `inode`, and stores `inode` afterwards.
+    ///
+    /// If another request has changed the file since `cold` was read, that change stays.
+    fn keep_cold_content(
         &self,
         inode: &mut StoredInode,
+        cold: Option<&[u8]>,
     ) -> std::result::Result<(), NfsStat3> {
         if inode.has_upper_extents || inode.remote_payload.is_none() {
             return Ok(());
         }
-        let full_len = usize::try_from(inode.size).map_err(|_| NfsStat3::FBig)?;
-        let existing = self.read_remote_payload(inode, 0, full_len).await?;
+        // The payload of a file never changes, so a request that found it has read it.
+        let cold = cold.ok_or(NfsStat3::Jukebox)?;
         self.store
-            .write_upper_range(inode.ino, 0, &existing)
+            .write_upper_range(inode.ino, 0, cold)
             .map_err(|_| NfsStat3::Io)?;
         inode.has_upper_extents = true;
         Ok(())
@@ -1097,6 +1100,21 @@ impl SpaceVfs {
         data.to_vec()
     }
 
+    /// Read an inode that is about to be changed, and its path. Needs the metadata lock.
+    ///
+    /// The lease can have ended since the request began, for example while it waited for cold
+    /// content. A change made after that would not be in any snapshot.
+    fn inode_to_change(&self, ino: u64) -> std::result::Result<(StoredInode, String), NfsStat3> {
+        let inode = self.store.get_inode(ino).map_err(|_| NfsStat3::Io)?;
+        let inode = inode.ok_or(NfsStat3::Stale)?;
+        let rel = self.rel_path_for(ino, None);
+        self.check_write_allowed(&rel, WriteKind::ModifyInPlace)?;
+        if inode.artifact_published {
+            return Err(NfsStat3::RoFs);
+        }
+        Ok((inode, rel))
+    }
+
     /// `NFSPROC3_WRITE`
     pub async fn write(
         &self,
@@ -1114,7 +1132,7 @@ impl SpaceVfs {
                 },
             ));
         }
-        let mut inode = self.load_inode_or_wcc(ino)?;
+        let inode = self.load_inode_or_wcc(ino)?;
         let pre = inode.to_fattr3();
         let err_wcc = WccData {
             before: Some(pre.to_wcc_attr()),
@@ -1132,20 +1150,17 @@ impl SpaceVfs {
         }
         let end = checked_file_size(offset.checked_add(data.len() as u64));
         end.map_err(|stat| (stat, err_wcc))?;
-        if let Err(stat) = self.materialize_remote_if_needed(&mut inode).await {
-            return Err((stat, err_wcc));
-        }
-        let payload = self.maybe_normalize_git_worktree_bytes(&rel, offset, data);
-        let written_len = payload.len();
+        let cold = self.read_cold_content(&inode).await;
+        let cold = cold.map_err(|stat| (stat, err_wcc))?;
         let reported_len = u32::try_from(data.len()).unwrap_or(u32::MAX);
 
         let _guard = self.meta_lock.lock().map_err(|_| (NfsStat3::Io, err_wcc))?;
-        let mut current = self
-            .store
-            .get_inode(ino)
-            .map_err(|_| (NfsStat3::Io, err_wcc))?
-            .ok_or((NfsStat3::Stale, err_wcc))?;
+        let (mut current, rel) = self.inode_to_change(ino).map_err(|stat| (stat, err_wcc))?;
+        let payload = self.maybe_normalize_git_worktree_bytes(&rel, offset, data);
+        let written_len = payload.len();
         let pre_wcc = current.to_fattr3().to_wcc_attr();
+        self.keep_cold_content(&mut current, cold.as_deref())
+            .map_err(|stat| (stat, err_wcc))?;
 
         if payload.len() != data.len() && offset == 0 {
             let _ = self.store.truncate_upper_extents(ino, payload.len() as u64);
@@ -1196,7 +1211,7 @@ impl SpaceVfs {
                 },
             ));
         }
-        let mut inode = self.load_inode_or_wcc(ino)?;
+        let inode = self.load_inode_or_wcc(ino)?;
         let pre_attr = inode.to_fattr3();
         let err_wcc = WccData {
             before: Some(pre_attr.to_wcc_attr()),
@@ -1233,17 +1248,15 @@ impl SpaceVfs {
         if let Some(size) = sattr.size {
             checked_file_size(Some(size)).map_err(|stat| (stat, err_wcc))?;
         }
-        if sattr.size.is_some_and(|sz| sz > 0) {
-            if let Err(stat) = self.materialize_remote_if_needed(&mut inode).await {
-                return Err((stat, err_wcc));
-            }
+        // A file that is cut to nothing does not need its old content.
+        let keeps_content = sattr.size.is_some_and(|size| size > 0);
+        let mut cold = None;
+        if keeps_content {
+            let read = self.read_cold_content(&inode).await;
+            cold = read.map_err(|stat| (stat, err_wcc))?;
         }
         let _guard = self.meta_lock.lock().map_err(|_| (NfsStat3::Io, err_wcc))?;
-        let mut current = self
-            .store
-            .get_inode(ino)
-            .map_err(|_| (NfsStat3::Io, err_wcc))?
-            .ok_or((NfsStat3::Stale, err_wcc))?;
+        let (mut current, _) = self.inode_to_change(ino).map_err(|stat| (stat, err_wcc))?;
         let pre_wcc = current.to_fattr3().to_wcc_attr();
         let now = self.store.next_monotonic_ns();
 
@@ -1253,6 +1266,10 @@ impl SpaceVfs {
         if let Some(new_size) = sattr.size {
             if current.ftype != FType3::Reg {
                 return Err((NfsStat3::Inval, err_wcc));
+            }
+            if keeps_content {
+                self.keep_cold_content(&mut current, cold.as_deref())
+                    .map_err(|stat| (stat, err_wcc))?;
             }
             if new_size < current.size {
                 self.store
@@ -1277,6 +1294,16 @@ impl SpaceVfs {
             before: Some(pre_wcc),
             after: Some(current.to_fattr3()),
         })
+    }
+
+    /// The file that `CREATE` with a size finds at `name`, if it may be changed.
+    fn file_to_overwrite(&self, dir_ino: u64, name: &str) -> Option<StoredInode> {
+        let rel = self.rel_path_for(dir_ino, Some(name));
+        self.check_write_allowed(&rel, WriteKind::CreateOrMutate)
+            .ok()?;
+        let entries = self.store.get_dirents(dir_ino).ok()?;
+        let existing = self.store.get_inode(*entries.get(name)?).ok()??;
+        (existing.ftype == FType3::Reg && !existing.artifact_published).then_some(existing)
     }
 
     /// `NFSPROC3_CREATE` with idempotent `CREATE3 EXCLUSIVE` (`createverf3`) support.
@@ -1307,17 +1334,11 @@ impl SpaceVfs {
             };
             return Err((stat, none));
         }
-        if let CreateHow3::Unchecked(sattr) = how {
-            if sattr.size.is_some_and(|sz| sz > 0) {
-                if let Ok(entries) = self.store.get_dirents(dir_ino) {
-                    if let Some(&existing_ino) = entries.get(name) {
-                        if let Ok(Some(mut existing)) = self.store.get_inode(existing_ino) {
-                            if existing.ftype == FType3::Reg && !existing.artifact_published {
-                                let _ = self.materialize_remote_if_needed(&mut existing).await;
-                            }
-                        }
-                    }
-                }
+        let keeps_content = asked_size.is_some_and(|size| size > 0);
+        let mut cold = Ok(None);
+        if keeps_content {
+            if let Some(existing) = self.file_to_overwrite(dir_ino, name) {
+                cold = self.read_cold_content(&existing).await;
             }
         }
         let _guard = self.meta_lock.lock().map_err(|_| {
@@ -1382,8 +1403,16 @@ impl SpaceVfs {
                     }
                     let now = self.store.next_monotonic_ns();
                     if let Some(new_sz) = sattr.size {
+                        if keeps_content {
+                            cold.and_then(|cold| {
+                                self.keep_cold_content(&mut existing, cold.as_deref())
+                            })
+                            .map_err(|stat| (stat, err_wcc))?;
+                        }
                         if new_sz < existing.size {
-                            let _ = self.store.truncate_upper_extents(existing_ino, new_sz);
+                            self.store
+                                .truncate_upper_extents(existing_ino, new_sz)
+                                .map_err(|_| (NfsStat3::Io, err_wcc))?;
                         }
                         existing.size = new_sz;
                         existing.has_upper_extents = true;
@@ -1405,6 +1434,7 @@ impl SpaceVfs {
             }
         }
 
+        check_not_workspace_root(&target_rel).map_err(|stat| (stat, err_wcc))?;
         let now = self.store.next_monotonic_ns();
         let new_ino = self
             .store
@@ -1611,6 +1641,7 @@ impl SpaceVfs {
         if entries.contains_key(name) {
             return Err((NfsStat3::Exist, err_wcc));
         }
+        check_not_workspace_root(&target_rel).map_err(|stat| (stat, err_wcc))?;
         let now = self.store.next_monotonic_ns();
         let new_ino = self
             .store
@@ -1899,6 +1930,9 @@ impl SpaceVfs {
         if from_dir_ino == to_dir_ino && from_name == to_name {
             return Ok((err_from, err_to));
         }
+        if moved_inode.ftype != FType3::Dir {
+            check_not_workspace_root(&to_rel).map_err(|stat| (stat, err_from, err_to))?;
+        }
 
         let mut to_entries = if from_dir_ino == to_dir_ino {
             from_entries.clone()
@@ -2084,6 +2118,8 @@ impl SpaceVfs {
         if entries.contains_key(name) {
             return Err((NfsStat3::Exist, Some(target.to_fattr3()), err_wcc));
         }
+        check_not_workspace_root(&dest_rel)
+            .map_err(|stat| (stat, Some(target.to_fattr3()), err_wcc))?;
         let now = self.store.next_monotonic_ns();
         target.nlink = target.nlink.saturating_add(1);
         target.ctime_ns = now;
