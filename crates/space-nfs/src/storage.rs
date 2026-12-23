@@ -1,8 +1,13 @@
 //! `k_local`-encrypted `redb` metadata store, `64 KiB` AEAD-sealed local upper extents,
 //! and encrypted `NVMe` chunk LRU cache.
 
-use crate::proto::{FAttr3, FType3, NfsTime3, VERF3_LEN};
-use redb::{Database, ReadableTable, TableDefinition};
+use crate::{
+    cache::{CacheStats, ChunkCache, ChunkOrigin},
+    limits::CACHE_EVICT_RETRY_BYTES,
+    proto::{FAttr3, FType3, NfsTime3, VERF3_LEN},
+    volume::{is_out_of_space, measure_volume_of, VolumeSpace},
+};
+use redb::{Database, ReadableTable, TableDefinition, WriteTransaction};
 use serde::{Deserialize, Serialize};
 use space_core::{
     crypto::{canonical_cbor, open_local_blob, seal_local_blob},
@@ -17,7 +22,7 @@ use std::{
     path::{Path, PathBuf},
     sync::{
         atomic::{AtomicU64, Ordering},
-        Mutex, PoisonError, RwLock, RwLockReadGuard,
+        Arc, Mutex, PoisonError, RwLock, RwLockReadGuard, TryLockError,
     },
     time::{SystemTime, UNIX_EPOCH},
 };
@@ -26,7 +31,6 @@ use zeroize::{Zeroize, Zeroizing};
 const INODES_TABLE: TableDefinition<u64, &[u8]> = TableDefinition::new("inodes");
 const DIRENTS_TABLE: TableDefinition<u64, &[u8]> = TableDefinition::new("dirents");
 const META_TABLE: TableDefinition<&str, &[u8]> = TableDefinition::new("meta");
-const LRU_TABLE: TableDefinition<&[u8], &[u8]> = TableDefinition::new("chunk_lru");
 /// Records waiting to be stored in the bucket, by object key.
 const JOURNAL_TABLE: TableDefinition<&str, &[u8]> = TableDefinition::new("journal");
 
@@ -120,36 +124,70 @@ pub struct ObjectChanges {
     pub removed: Vec<u64>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-struct LruRecord {
-    last_access_seq: u64,
-    byte_len: u32,
+/// `k_local`, which is gone while the store is locked.
+pub(crate) struct LocalKey {
+    pub(crate) bytes: Zeroizing<[u8; AEAD_KEY_BYTES]>,
+    present: bool,
 }
 
-/// `k_local`, which is gone while the store is locked.
-struct LocalKey {
-    bytes: Zeroizing<[u8; AEAD_KEY_BYTES]>,
-    present: bool,
+impl LocalKey {
+    pub(crate) const fn new(bytes: Zeroizing<[u8; AEAD_KEY_BYTES]>) -> Self {
+        Self {
+            bytes,
+            present: true,
+        }
+    }
+
+    pub(crate) fn erase(&mut self) {
+        self.present = false;
+        self.bytes.zeroize();
+        assert_eq!(*self.bytes, [0; AEAD_KEY_BYTES]);
+    }
+}
+
+/// Borrow the key for one operation. Fails while the store is locked.
+pub(crate) fn borrow_key(key: &RwLock<LocalKey>) -> Result<RwLockReadGuard<'_, LocalKey>> {
+    let key = key.read().unwrap_or_else(PoisonError::into_inner);
+    if !key.present {
+        return Err(SpaceError::Validation {
+            reason: "the local store is locked until the Space is attached again".into(),
+        });
+    }
+    Ok(key)
+}
+
+/// Borrow the key unless the store is locked or somebody waits to lock it.
+pub(crate) fn try_borrow_key(key: &RwLock<LocalKey>) -> Option<RwLockReadGuard<'_, LocalKey>> {
+    let key = match key.try_read() {
+        Ok(key) => key,
+        Err(TryLockError::Poisoned(key)) => key.into_inner(),
+        Err(TryLockError::WouldBlock) => return None,
+    };
+    key.present.then_some(key)
 }
 
 /// Encrypted local persistence engine backed by `redb` + `64 KiB` AEAD extents + chunk LRU cache.
 pub struct EncryptedLocalStore {
     db: Database,
     upper_dir: PathBuf,
-    cache_dir: PathBuf,
-    k_local: RwLock<LocalKey>,
-    cache_max_bytes: u64,
+    cache: ChunkCache,
+    k_local: Arc<RwLock<LocalKey>>,
     owner_uid: u32,
     owner_gid: u32,
     next_ino: AtomicU64,
     last_ns: AtomicU64,
-    lru_seq: AtomicU64,
     tmp_seq: AtomicU64,
     io_lock: Mutex<()>,
 }
 
-fn map_redb<E: std::fmt::Display>(err: E) -> SpaceError {
-    SpaceError::Io(std::io::Error::other(format!("redb error: {err}")))
+/// Keeps the kind of an I/O error, by which a full disk is recognised.
+pub(crate) fn map_redb<E: Into<redb::Error>>(err: E) -> SpaceError {
+    let err = err.into();
+    let kind = match &err {
+        redb::Error::Io(err) => err.kind(),
+        _ => std::io::ErrorKind::Other,
+    };
+    SpaceError::Io(std::io::Error::new(kind, format!("redb error: {err}")))
 }
 
 fn wall_nanos() -> u64 {
@@ -160,9 +198,13 @@ fn wall_nanos() -> u64 {
         })
 }
 
-fn atomic_write(path: &Path, bytes: &[u8], tmp_id: u64) -> Result<()> {
+pub(crate) fn atomic_write(path: &Path, bytes: &[u8], tmp_id: u64) -> Result<()> {
     let tmp = path.with_extension(format!("tmp.{tmp_id}"));
-    fs::write(&tmp, bytes)?;
+    if let Err(err) = fs::write(&tmp, bytes) {
+        // A part of it may take the last free space.
+        let _ = fs::remove_file(&tmp);
+        return Err(SpaceError::Io(err));
+    }
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -191,10 +233,20 @@ fn create_tables(db: &Database) -> Result<()> {
     let _ = tx.open_table(INODES_TABLE).map_err(map_redb)?;
     let _ = tx.open_table(DIRENTS_TABLE).map_err(map_redb)?;
     let _ = tx.open_table(META_TABLE).map_err(map_redb)?;
-    let _ = tx.open_table(LRU_TABLE).map_err(map_redb)?;
     let _ = tx.open_table(JOURNAL_TABLE).map_err(map_redb)?;
     let _ = tx.open_table(EXTENTS_TABLE).map_err(map_redb)?;
     tx.commit().map_err(map_redb)
+}
+
+/// Read and decrypt a metadata value.
+fn read_meta(db: &Database, k_local: &[u8; AEAD_KEY_BYTES], key: &str) -> Result<Option<Vec<u8>>> {
+    let tx = db.begin_read().map_err(map_redb)?;
+    let tbl = tx.open_table(META_TABLE).map_err(map_redb)?;
+    let Some(guard) = tbl.get(key).map_err(map_redb)? else {
+        return Ok(None);
+    };
+    let aad = format!("redb:meta:{key}");
+    open_local_blob(k_local, aad.as_bytes(), guard.value()).map(Some)
 }
 
 impl EncryptedLocalStore {
@@ -237,55 +289,43 @@ impl EncryptedLocalStore {
 
         create_tables(&db)?;
 
-        let store = Self {
+        // Restore persisted inode counter if reopening an existing store. This also fails with
+        // another key, before the cache takes its files for damaged ones.
+        let next_ino = read_meta(&db, &k_local, "next_ino")?
+            .and_then(|raw| raw.try_into().ok())
+            .map_or(FIRST_DYNAMIC_INO, u64::from_be_bytes);
+        let k_local = Arc::new(RwLock::new(LocalKey::new(Zeroizing::new(k_local))));
+        let measure = measure_volume_of(state_dir.to_path_buf());
+        let cache = ChunkCache::open(cache_dir, Arc::clone(&k_local), cache_max_bytes, measure)?;
+        Ok(Self {
             db,
             upper_dir,
-            cache_dir,
-            k_local: RwLock::new(LocalKey {
-                bytes: Zeroizing::new(k_local),
-                present: true,
-            }),
-            cache_max_bytes,
+            cache,
+            k_local,
             owner_uid,
             owner_gid: group_id,
-            next_ino: AtomicU64::new(FIRST_DYNAMIC_INO),
+            next_ino: AtomicU64::new(next_ino.max(FIRST_DYNAMIC_INO)),
             last_ns: AtomicU64::new(wall_nanos()),
-            lru_seq: AtomicU64::new(1),
             tmp_seq: AtomicU64::new(1),
             io_lock: Mutex::new(()),
-        };
-
-        // Restore persisted inode counter if reopening an existing store.
-        if let Some(raw) = store.get_meta("next_ino")? {
-            if raw.len() == 8 {
-                let saved = u64::from_be_bytes([
-                    raw[0], raw[1], raw[2], raw[3], raw[4], raw[5], raw[6], raw[7],
-                ]);
-                store
-                    .next_ino
-                    .store(saved.max(FIRST_DYNAMIC_INO), Ordering::SeqCst);
-            }
-        }
-        Ok(store)
+        })
     }
 
     /// Borrow the key for one operation. [`EncryptedLocalStore::lock`] waits until it is returned.
     fn key(&self) -> Result<RwLockReadGuard<'_, LocalKey>> {
-        let key = self.k_local.read().unwrap_or_else(PoisonError::into_inner);
-        if !key.present {
-            return Err(SpaceError::Validation {
-                reason: "the local store is locked until the Space is attached again".into(),
-            });
-        }
-        Ok(key)
+        borrow_key(&self.k_local)
+    }
+
+    /// Start a change of the database, if the volume has room for it.
+    fn begin_write(&self) -> Result<WriteTransaction> {
+        self.cache.make_room_for_records()?;
+        self.db.begin_write().map_err(map_redb)
     }
 
     /// Zeroize `k_local`. Every operation fails until [`EncryptedLocalStore::unlock`].
     pub fn lock(&self) {
         let mut key = self.k_local.write().unwrap_or_else(PoisonError::into_inner);
-        key.present = false;
-        key.bytes.zeroize();
-        assert_eq!(*key.bytes, [0; AEAD_KEY_BYTES]);
+        key.erase();
     }
 
     /// Whether `k_local` has been zeroized.
@@ -311,10 +351,7 @@ impl EncryptedLocalStore {
             });
         }
         let mut key = self.k_local.write().unwrap_or_else(PoisonError::into_inner);
-        *key = LocalKey {
-            bytes: k_local,
-            present: true,
-        };
+        *key = LocalKey::new(k_local);
         Ok(())
     }
 
@@ -364,7 +401,7 @@ impl EncryptedLocalStore {
     /// Store and delete `changes` in one transaction. If it fails, nothing has changed.
     pub fn apply(&self, changes: &ObjectChanges) -> Result<()> {
         let key = self.key()?;
-        let tx = self.db.begin_write().map_err(map_redb)?;
+        let tx = self.begin_write()?;
         {
             let mut inodes = tx.open_table(INODES_TABLE).map_err(map_redb)?;
             let mut dirents = tx.open_table(DIRENTS_TABLE).map_err(map_redb)?;
@@ -392,7 +429,7 @@ impl EncryptedLocalStore {
         let local = self.key()?;
         let aad = format!("redb:meta:{key}");
         let sealed = seal_local_blob(&local.bytes, aad.as_bytes(), value)?;
-        let tx = self.db.begin_write().map_err(map_redb)?;
+        let tx = self.begin_write()?;
         {
             let mut tbl = tx.open_table(META_TABLE).map_err(map_redb)?;
             tbl.insert(key, sealed.as_slice()).map_err(map_redb)?;
@@ -403,15 +440,7 @@ impl EncryptedLocalStore {
 
     /// Read and decrypt a metadata value from `redb`.
     pub fn get_meta(&self, key: &str) -> Result<Option<Vec<u8>>> {
-        let local = self.key()?;
-        let tx = self.db.begin_read().map_err(map_redb)?;
-        let tbl = tx.open_table(META_TABLE).map_err(map_redb)?;
-        let Some(guard) = tbl.get(key).map_err(map_redb)? else {
-            return Ok(None);
-        };
-        let aad = format!("redb:meta:{key}");
-        let plain = open_local_blob(&local.bytes, aad.as_bytes(), guard.value())?;
-        Ok(Some(plain))
+        read_meta(&self.db, &self.key()?.bytes, key)
     }
 
     /// Durably store an AEAD-sealed record that waits to be uploaded to `key`.
@@ -420,7 +449,7 @@ impl EncryptedLocalStore {
         assert_ne!(key, "");
         let aad = format!("redb:journal:{key}");
         let sealed = seal_local_blob(&local.bytes, aad.as_bytes(), value)?;
-        let tx = self.db.begin_write().map_err(map_redb)?;
+        let tx = self.begin_write()?;
         {
             let mut tbl = tx.open_table(JOURNAL_TABLE).map_err(map_redb)?;
             tbl.insert(key, sealed.as_slice()).map_err(map_redb)?;
@@ -455,7 +484,7 @@ impl EncryptedLocalStore {
 
     /// Remove the record journaled for `key`, if any.
     pub fn remove_journal(&self, key: &str) -> Result<()> {
-        let tx = self.db.begin_write().map_err(map_redb)?;
+        let tx = self.begin_write()?;
         {
             let mut tbl = tx.open_table(JOURNAL_TABLE).map_err(map_redb)?;
             let _ = tbl.remove(key).map_err(map_redb)?;
@@ -468,7 +497,7 @@ impl EncryptedLocalStore {
     pub fn put_inode(&self, inode: &StoredInode) -> Result<()> {
         let key = self.key()?;
         let sealed = seal_inode(&key, inode)?;
-        let tx = self.db.begin_write().map_err(map_redb)?;
+        let tx = self.begin_write()?;
         {
             let mut tbl = tx.open_table(INODES_TABLE).map_err(map_redb)?;
             tbl.insert(inode.ino, sealed.as_slice()).map_err(map_redb)?;
@@ -496,7 +525,7 @@ impl EncryptedLocalStore {
 
     /// Remove an inode entry from `redb`.
     pub fn delete_inode(&self, ino: u64) -> Result<()> {
-        let tx = self.db.begin_write().map_err(map_redb)?;
+        let tx = self.begin_write()?;
         {
             let mut tbl = tx.open_table(INODES_TABLE).map_err(map_redb)?;
             let _ = tbl.remove(ino).map_err(map_redb)?;
@@ -526,7 +555,7 @@ impl EncryptedLocalStore {
     pub fn put_dirents(&self, parent_ino: u64, entries: &BTreeMap<String, u64>) -> Result<()> {
         let key = self.key()?;
         let sealed = seal_dirents(&key, parent_ino, entries)?;
-        let tx = self.db.begin_write().map_err(map_redb)?;
+        let tx = self.begin_write()?;
         {
             let mut tbl = tx.open_table(DIRENTS_TABLE).map_err(map_redb)?;
             tbl.insert(parent_ino, sealed.as_slice())
@@ -538,7 +567,7 @@ impl EncryptedLocalStore {
 
     /// Delete the directory table entry for a removed directory inode.
     pub fn delete_dirents(&self, dir_ino: u64) -> Result<()> {
-        let tx = self.db.begin_write().map_err(map_redb)?;
+        let tx = self.begin_write()?;
         {
             let mut tbl = tx.open_table(DIRENTS_TABLE).map_err(map_redb)?;
             let _ = tbl.remove(dir_ino).map_err(map_redb)?;
@@ -575,8 +604,15 @@ impl EncryptedLocalStore {
         assert!(plain.len() <= LOCAL_EXTENT_BYTES);
         let aad = Self::extent_aad(ino, idx);
         let sealed = seal_local_blob(&key.bytes, aad.as_bytes(), plain)?;
-        let tmp_id = self.tmp_seq.fetch_add(1, Ordering::SeqCst);
-        atomic_write(&self.extent_path(key, ino, idx), &sealed, tmp_id)
+        let path = self.extent_path(key, ino, idx);
+        let write = || atomic_write(&path, &sealed, self.tmp_seq.fetch_add(1, Ordering::SeqCst));
+        match write() {
+            Err(err) if is_out_of_space(&err) => {
+                self.cache.evict(CACHE_EVICT_RETRY_BYTES);
+                write()
+            }
+            written => written,
+        }
     }
 
     /// Record the extents `first..=last` of an inode in the index, before they are written.
@@ -587,7 +623,7 @@ impl EncryptedLocalStore {
         if absent.is_empty() {
             return Ok(());
         }
-        let tx = self.db.begin_write().map_err(map_redb)?;
+        let tx = self.begin_write()?;
         {
             let mut tbl = tx.open_table(EXTENTS_TABLE).map_err(map_redb)?;
             for idx in absent {
@@ -629,6 +665,7 @@ impl EncryptedLocalStore {
         let last_byte = last_byte.ok_or_else(|| SpaceError::Validation {
             reason: format!("a write at {offset} would pass the largest file size"),
         })?;
+        self.cache.make_room(data.len() as u64)?;
         self.index_extents(ino, offset / ext_size, last_byte / ext_size)?;
         let mut cursor = offset;
         let mut remaining = data;
@@ -735,7 +772,7 @@ impl EncryptedLocalStore {
         if extents.is_empty() {
             return Ok(());
         }
-        let tx = self.db.begin_write().map_err(map_redb)?;
+        let tx = self.begin_write()?;
         {
             let mut tbl = tx.open_table(EXTENTS_TABLE).map_err(map_redb)?;
             for idx in extents {
@@ -750,122 +787,41 @@ impl EncryptedLocalStore {
         self.truncate_upper_extents(ino, 0)
     }
 
-    fn cache_path(&self, key: &LocalKey, digest: &Blake3Digest) -> PathBuf {
-        let mac = blake3::keyed_hash(&key.bytes, digest.as_bytes()).to_hex();
-        self.cache_dir.join(format!("{mac}.chk"))
-    }
-
-    /// Look up and decrypt a chunk in the local `NVMe` LRU cache, verifying its `BLAKE3` digest.
+    /// Look up and decrypt a chunk in the local `NVMe` LRU cache, verifying its `BLAKE3` digest,
+    /// and note its use. A damaged chunk is removed and counts as absent.
     pub fn get_cached_chunk(&self, digest: &Blake3Digest) -> Result<Option<Vec<u8>>> {
-        let key = self.key()?;
-        let path = self.cache_path(&key, digest);
-        let sealed = match fs::read(&path) {
-            Ok(b) => b,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-            Err(e) => return Err(SpaceError::Io(e)),
-        };
-        let aad = format!("cache:chunk:{digest}");
-        let plain = open_local_blob(&key.bytes, aad.as_bytes(), &sealed)?;
-        let actual = Blake3Digest::hash(&plain);
-        if actual != *digest {
-            return Err(SpaceError::IntegrityMismatch {
-                expected: digest.to_hex(),
-                actual: actual.to_hex(),
-            });
-        }
-        // Touch LRU timestamp in `redb`.
-        let seq = self.lru_seq.fetch_add(1, Ordering::SeqCst);
-        let byte_len = u32::try_from(plain.len()).unwrap_or(u32::MAX);
-        self.record_lru(&key, digest, seq, byte_len)?;
-        Ok(Some(plain))
+        self.cache.get(digest)
     }
 
-    /// Verify, AEAD-seal under `k_local`, and store a chunk into the `NVMe` LRU cache,
-    /// evicting the least-recently-used chunks when exceeding `cache_max_bytes`.
-    pub fn put_cached_chunk(&self, digest: &Blake3Digest, plaintext: &[u8]) -> Result<()> {
-        let key = self.key()?;
-        let actual = Blake3Digest::hash(plaintext);
-        if actual != *digest {
-            return Err(SpaceError::IntegrityMismatch {
-                expected: digest.to_hex(),
-                actual: actual.to_hex(),
-            });
-        }
-        let aad = format!("cache:chunk:{digest}");
-        let sealed = seal_local_blob(&key.bytes, aad.as_bytes(), plaintext)?;
-        let tmp_id = self.tmp_seq.fetch_add(1, Ordering::SeqCst);
-        atomic_write(&self.cache_path(&key, digest), &sealed, tmp_id)?;
-        let seq = self.lru_seq.fetch_add(1, Ordering::SeqCst);
-        let byte_len = u32::try_from(plaintext.len()).unwrap_or(u32::MAX);
-        self.record_lru(&key, digest, seq, byte_len)?;
-        self.evict_lru_if_needed(&key)?;
-        Ok(())
+    /// Whether a chunk is in the cache. This does not count as a use.
+    #[must_use]
+    pub fn has_cached_chunk(&self, digest: &Blake3Digest) -> bool {
+        self.cache.contains(digest)
     }
 
-    fn record_lru(
+    /// Verify, AEAD-seal under `k_local`, and store a chunk into the `NVMe` LRU cache.
+    ///
+    /// Succeeds as well if the chunk is right but cannot be stored, which is logged and counted.
+    /// Fails if it does not match `digest`, or if the store is locked.
+    pub fn put_cached_chunk(
         &self,
-        key: &LocalKey,
         digest: &Blake3Digest,
-        seq: u64,
-        byte_len: u32,
+        plaintext: &[u8],
+        origin: ChunkOrigin,
     ) -> Result<()> {
-        let rec = LruRecord {
-            last_access_seq: seq,
-            byte_len,
-        };
-        let cbor = canonical_cbor(&rec)?;
-        let sealed = seal_local_blob(&key.bytes, b"redb:lru", &cbor)?;
-        let tx = self.db.begin_write().map_err(map_redb)?;
-        {
-            let mut tbl = tx.open_table(LRU_TABLE).map_err(map_redb)?;
-            tbl.insert(digest.as_bytes().as_slice(), sealed.as_slice())
-                .map_err(map_redb)?;
-        }
-        tx.commit().map_err(map_redb)?;
-        Ok(())
+        self.cache.put(digest, plaintext, origin)
     }
 
-    fn evict_lru_if_needed(&self, key: &LocalKey) -> Result<()> {
-        let mut entries: Vec<(Blake3Digest, u64, u64)> = Vec::new();
-        let mut total: u64 = 0;
-        {
-            let tx = self.db.begin_read().map_err(map_redb)?;
-            let tbl = tx.open_table(LRU_TABLE).map_err(map_redb)?;
-            for item in tbl.iter().map_err(map_redb)? {
-                let (k, v) = item.map_err(map_redb)?;
-                let raw_k: [u8; 32] = match k.value().try_into() {
-                    Ok(a) => a,
-                    Err(_) => continue,
-                };
-                let digest = Blake3Digest::from_bytes(raw_k);
-                let cbor = open_local_blob(&key.bytes, b"redb:lru", v.value())?;
-                let rec: LruRecord = ciborium::from_reader(cbor.as_slice()).map_err(|e| {
-                    SpaceError::Serialization {
-                        reason: format!("failed to decode LruRecord: {e}"),
-                    }
-                })?;
-                total = total.saturating_add(u64::from(rec.byte_len));
-                entries.push((digest, rec.last_access_seq, u64::from(rec.byte_len)));
-            }
-        }
-        if total <= self.cache_max_bytes {
-            return Ok(());
-        }
-        entries.sort_by_key(|(_, seq, _)| *seq);
-        let tx = self.db.begin_write().map_err(map_redb)?;
-        {
-            let mut tbl = tx.open_table(LRU_TABLE).map_err(map_redb)?;
-            for (digest, _, bytes) in entries {
-                if total <= self.cache_max_bytes {
-                    break;
-                }
-                let _ = tbl.remove(digest.as_bytes().as_slice()).map_err(map_redb)?;
-                let _ = fs::remove_file(self.cache_path(key, &digest));
-                total = total.saturating_sub(bytes);
-            }
-        }
-        tx.commit().map_err(map_redb)?;
-        Ok(())
+    /// Size, limit and history of the chunk cache.
+    #[must_use]
+    pub fn cache_stats(&self) -> CacheStats {
+        self.cache.stats()
+    }
+
+    /// Space of the volume that holds the store, as files in the Space can use it. Cached chunks
+    /// count as free, because they are evicted for a file that needs the space.
+    pub fn volume_space(&self) -> Result<VolumeSpace> {
+        self.cache.space_for_files()
     }
 
     /// Return the directory containing AEAD-sealed `64 KiB` upper extents (useful for auditing).
@@ -877,7 +833,7 @@ impl EncryptedLocalStore {
     /// Return the directory containing AEAD-sealed `NVMe` chunk cache files.
     #[must_use]
     pub fn cache_dir(&self) -> &Path {
-        &self.cache_dir
+        self.cache.dir()
     }
 }
 

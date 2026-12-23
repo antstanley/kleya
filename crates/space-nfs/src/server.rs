@@ -826,17 +826,21 @@ async fn handle_nfs(
             let Ok(fh_res) = ctx.handles.decode(&mut r) else {
                 return build_accepted_reply(call.xid, AcceptStat::GarbageArgs, &[]);
             };
-            match fh_res.and_then(|ino| vfs.getattr(ino)) {
-                Ok(attr) => {
+            let found = fh_res.and_then(|ino| {
+                let attr = vfs.getattr(ino)?;
+                let space = vfs.store().volume_space().map_err(|_| NfsStat3::Io)?;
+                Ok((attr, space))
+            });
+            match found {
+                Ok((attr, space)) => {
                     w.write_u32(NfsStat3::Ok as u32);
                     encode_post_op_attr(&mut w, Some(&attr));
-                    let total_bytes: u64 = 1_099_511_627_776; // 1 TiB logical sparse space
-                    w.write_u64(total_bytes);
-                    w.write_u64(total_bytes / 2);
-                    w.write_u64(total_bytes / 2);
-                    w.write_u64(10_000_000);
-                    w.write_u64(9_000_000);
-                    w.write_u64(9_000_000);
+                    w.write_u64(space.total_bytes);
+                    w.write_u64(space.free_bytes);
+                    w.write_u64(space.available_bytes);
+                    w.write_u64(space.total_files);
+                    w.write_u64(space.free_files);
+                    w.write_u64(space.available_files);
                     w.write_u32(0); // invarsec
                 }
                 Err(stat) => {

@@ -353,7 +353,13 @@ See the [Credentials Guide](credentials.md) for preset allowlists, provider bind
 
 - **`strict` mode *(default)*:** If S3 is unreachable for more than **120 seconds** (`LEASE_STRICT_GRACE_SECONDS`), local writes to the leased workspace are fenced to prevent split-brain divergence.
 - **`optimistic` mode:** Allows continued local writes while offline and reconciles upon reconnect; if another host took over the workspace in the meantime, your stale epoch is fenced on sync.
-- **Cold reads while offline:** Return `NFS3ERR_JUKEBOX` for up to 5 seconds (`COLD_READ_JUKEBOX_SECONDS`) and fail with `NFS3ERR_IO` after 15 seconds (`COLD_READ_TIMEOUT_SECONDS`).
+- **Cold reads while offline:** Wait for a source and fail with an I/O error after 15 seconds (`COLD_READ_TIMEOUT_SECONDS`). Files that are cached or changed locally stay readable meanwhile.
+
+### Chunk cache and disk space
+
+Each Space caches the file content it has fetched, encrypted, up to `cache_max_gib` (20 GiB by default). When the cache is full, the content that was not used for the longest time makes room. The cache also leaves 5 % of its disk free, or 10 GiB if that is less, and shrinks below its limit if other programs need the space.
+
+`df` shows the disk that holds the Space's local store and counts the cache as free. If the disk fills up, writes fail with [`No space left on device`](troubleshooting.md#no-space-left-on-device-inside-a-space), and files can still be read.
 
 ### Epoch fencing (`ExitCode::75`) & `ws/.quarantine/`
 

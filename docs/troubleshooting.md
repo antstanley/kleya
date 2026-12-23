@@ -147,11 +147,17 @@ KLEYA_PEER_DIRECT_ADDRS=192.168.1.50:51820 kleya connect my-box
 - macOS ships `/sbin/mount_nfs` and `/sbin/umount` natively (no FUSE or kernel extension needed).
 - Mounts use `locallocks,nobrowse,nosuid,nodev,vers=3` over a Unix socket that only you can open, so Spotlight and Finder do not index or interfere with sparse workspaces.
 - If `kleya-spaced` was killed, its mount stays without a server. Close shells and editors inside `~/space/<NAME>`, remove the mount with `umount -f ~/space/<NAME>`, which can take 10 seconds, and mount again.
-- **Offline cold reads:** Reading an uncached file while offline returns `NFS3ERR_JUKEBOX` for up to 5 seconds and then `NFS3ERR_IO` after 15 seconds. Reconnect to S3 or a peer with the chunk and retry.
+- **Offline cold reads:** Reading an uncached file while offline waits, and fails with an I/O error after 15 seconds. Reconnect to S3 or a peer with the chunk and retry.
 
 ### `Permission denied` under `sudo` or from a root service
 
 Only the user who mounted a Space can use its files. Root is refused like any other user, so `sudo` commands, backup agents and indexers that run as root fail inside the mount. Run the command as yourself. If a root service needs a file, copy it out of the mount first.
+
+### `No space left on device` inside a Space
+
+The disk that holds the Space's local store is full, even without the [chunk cache](spaces.md#chunk-cache-and-disk-space), which makes room by itself. Edits that are not flushed yet need this space, and so do files that you changed. Nothing that was written before is lost, and remote files can still be read.
+
+Remove files in the Space, or free space elsewhere on the disk. If another program has filled the disk completely, free some space there first, because removing files in the Space needs a little room too. The Space goes on without being mounted again.
 
 ### `the mountpoint is busy`
 

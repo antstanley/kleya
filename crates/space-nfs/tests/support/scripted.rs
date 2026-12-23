@@ -5,7 +5,7 @@
 #![allow(clippy::panic)]
 
 use super::{
-    kernel::{blocking, can_mount, MountGuard},
+    kernel::{can_mount, MountGuard},
     private_dir, space, RpcClient,
 };
 use space_core::model::WorkspaceName;
@@ -327,6 +327,9 @@ pub fn percentile(times: &mut [Duration], percent: usize) -> Duration {
     times[(times.len() * percent).div_ceil(100).max(1) - 1]
 }
 
+/// Longest time for operations that a script puts off or holds.
+const OPERATIONS_LIMIT: Duration = Duration::from_secs(150);
+
 /// Run `step` for each number below `count`, each in a thread of its own.
 pub async fn in_threads<T: Send + 'static>(
     count: usize,
@@ -338,5 +341,7 @@ pub async fn in_threads<T: Send + 'static>(
         std::thread::spawn(move || step(index))
     });
     let threads: Vec<_> = threads.collect();
-    blocking(move || threads.into_iter().map(|t| t.join().unwrap()).collect()).await
+    let ended = move || threads.into_iter().map(|t| t.join().unwrap()).collect();
+    let ended = tokio::time::timeout(OPERATIONS_LIMIT, tokio::task::spawn_blocking(ended)).await;
+    ended.expect("the operations do not end").unwrap()
 }

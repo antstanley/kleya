@@ -8,7 +8,7 @@ use space_core::{
     vcs::OpHeadsReconciler,
     Result, SpaceError,
 };
-use space_nfs::EncryptedLocalStore;
+use space_nfs::{ChunkOrigin, EncryptedLocalStore};
 use std::{
     collections::{BTreeMap, BTreeSet, VecDeque},
     sync::{Arc, Mutex, PoisonError, RwLock},
@@ -71,7 +71,7 @@ impl ContentStore {
             reason: "space is not attached; no local chunk store".into(),
         })?;
         let digest = Blake3Digest::hash(bytes);
-        local.put_cached_chunk(&digest, bytes)?;
+        local.put_cached_chunk(&digest, bytes, ChunkOrigin::Read)?;
         Ok(digest)
     }
 

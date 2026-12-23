@@ -25,7 +25,9 @@ use space_core::{
     slices::{route_path, SliceRoute, SpaceIgnore},
     Result, SpaceError,
 };
-use space_nfs::{proto::FType3, storage::StoredInode, ChunkHydrator, SpaceVfs, Staged};
+use space_nfs::{
+    proto::FType3, storage::StoredInode, ChunkHydrator, ChunkOrigin, SpaceVfs, Staged,
+};
 use std::collections::{BTreeMap, BTreeSet};
 
 pub use space_core::merkle::{empty_workspace_digest, EMPTY_WORKSPACE_SEED};
@@ -275,7 +277,8 @@ pub async fn build_and_upload_workspace_snapshot(
         }
     }
     for (digest, bytes) in collector.chunks {
-        params.vfs.store().put_cached_chunk(&digest, &bytes)?;
+        let store = params.vfs.store();
+        store.put_cached_chunk(&digest, &bytes, ChunkOrigin::Read)?;
         uploads.push(digest, bytes).await?;
     }
     let mut objects = uploads.finish().await?;

@@ -15,6 +15,7 @@
 
 mod support;
 
+use space_core::limits::COLD_READ_TIMEOUT_SECONDS;
 use space_nfs::proto::nfs_proc;
 use std::{
     collections::HashMap,
@@ -276,7 +277,7 @@ impl Arrivals {
 /// have succeeded.
 async fn put_off(
     what: &str,
-    window: Duration,
+    (window, is_repeated): (Duration, bool),
     inos: Vec<u64>,
     arrivals: &Arrivals,
     operation: impl Fn(usize) + Send + Sync + 'static,
@@ -289,18 +290,29 @@ async fn put_off(
     let (mut after, mut intervals) = (Vec::new(), Vec::new());
     for (ino, end) in inos.into_iter().zip(ends) {
         let times = arrivals.of(ino);
-        assert!(times.len() > 1, "{what} was not put off");
-        after.push(end - (times[0] + window));
+        assert!(
+            times.len() > usize::from(is_repeated),
+            "{what} was not put off"
+        );
+        after.push(end.saturating_duration_since(times[0] + window));
         intervals.extend(times.windows(2).map(|pair| pair[1] - pair[0]));
     }
-    let what = format!("{what} put off for {window:?}");
-    show(&format!("{what}, between repetitions"), &mut intervals);
+    let how = if is_repeated { "put off" } else { "held" };
+    let what = format!("{what} {how} for {window:?}");
+    if !intervals.is_empty() {
+        show(&format!("{what}, between repetitions"), &mut intervals);
+    }
     show(&format!("{what}, until it ends"), &mut after)
 }
 
-/// Have `count` operations of each kind put off for `window`. None may fail.
-async fn operations_put_off(space: &Scripted, count: usize, window: Duration) -> Duration {
-    let label = window.as_millis();
+/// Have `count` operations of each kind wait for `window`: by a reply that has them repeated if
+/// `is_repeated`, or else by a reply that comes only then. None may fail.
+async fn operations_wait(
+    space: &Scripted,
+    count: usize,
+    (window, is_repeated): (Duration, bool),
+) -> Duration {
+    let label = format!("{}-{is_repeated}", window.as_millis());
     let (mut to_read, mut to_write, mut to_create) = (Vec::new(), Vec::new(), Vec::new());
     for index in 0..count {
         let name = format!("read-{label}-{index}");
@@ -314,31 +326,34 @@ async fn operations_put_off(space: &Scripted, count: usize, window: Duration) ->
     let seen = Arc::clone(&arrivals);
     let kinds = [nfs_proc::READ, nfs_proc::WRITE, nfs_proc::CREATE];
     space.play(move |call| {
-        if kinds.contains(&call.proc_num) {
-            seen.put_off(call.ino, window)
-        } else {
-            Action::After(Duration::ZERO)
+        if !kinds.contains(&call.proc_num) {
+            return Action::After(Duration::ZERO);
+        }
+        match seen.put_off(call.ino, window) {
+            Action::Jukebox if !is_repeated => Action::After(window),
+            action => action,
         }
     });
+    let wait = (window, is_repeated);
     let path = |kind: &'static str| {
-        let dir = space.workspace.clone();
+        let (dir, label) = (space.workspace.clone(), label.clone());
         move |index: usize| dir.join(format!("{kind}-{label}-{index}"))
     };
     let (source, target, parent) = (path("read"), path("write"), path("create"));
     let connections = space.counts().connections;
     let (reads, writes, creates) = tokio::join!(
-        put_off("READ", window, to_read, &arrivals, move |index| {
+        put_off("READ", wait, to_read, &arrivals, move |index| {
             let mut found = vec![0; BLOCK_BYTES];
             let file = File::open(source(index)).unwrap();
             file.read_exact_at(&mut found, 0).unwrap();
             assert!(found == block(index, 0), "wrong data in file {index}");
         }),
-        put_off("WRITE", window, to_write, &arrivals, move |index| {
+        put_off("WRITE", wait, to_write, &arrivals, move |index| {
             let mut file = OpenOptions::new().write(true).open(target(index)).unwrap();
             file.write_all(b"new").unwrap();
             file.sync_all().unwrap();
         }),
-        put_off("CREATE", window, to_create, &arrivals, move |index| {
+        put_off("CREATE", wait, to_create, &arrivals, move |index| {
             File::create_new(parent(index).join("lock")).unwrap();
         }),
     );
@@ -358,8 +373,21 @@ async fn the_client_repeats_what_is_put_off() {
         return;
     };
     for seconds in [5, 15] {
-        operations_put_off(&space, 8, Duration::from_secs(seconds)).await;
+        operations_wait(&space, 8, (Duration::from_secs(seconds), true)).await;
     }
+    space.finish().await;
+}
+
+/// A reply may take as long as the server ever waits for a chunk.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_client_waits_for_replies_that_are_held() {
+    let Some(space) = Scripted::mounted().await else {
+        return;
+    };
+    let window = Duration::from_secs(COLD_READ_TIMEOUT_SECONDS);
+    let late = operations_wait(&space, 8, (window, false)).await;
+    // Far more than a reply needs, and less than any interval of repetition would add.
+    assert!(late <= Duration::from_secs(10), "{late:?}");
     space.finish().await;
 }
 
@@ -370,8 +398,11 @@ async fn the_client_repeats_three_hundred_operations_of_each_kind() {
         return;
     };
     for seconds in [5, 15] {
-        let late = operations_put_off(&space, 300, Duration::from_secs(seconds)).await;
-        assert!(late <= Duration::from_secs(10), "{late:?}");
+        let late = operations_wait(&space, 300, (Duration::from_secs(seconds), true)).await;
+        // Apple's client doubles its interval with each repetition, which is why the server
+        // holds the replies to it instead.
+        let is_prompt = late <= Duration::from_secs(10);
+        assert!(is_prompt || cfg!(target_os = "macos"), "{late:?}");
     }
     space.finish().await;
 }

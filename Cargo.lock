@@ -4400,6 +4400,7 @@ dependencies = [
  "base64 0.23.1",
  "blake3",
  "ciborium",
+ "nix 0.31.4",
  "redb",
  "serde",
  "space-core",

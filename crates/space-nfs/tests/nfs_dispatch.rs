@@ -5,14 +5,15 @@ mod support;
 
 use async_trait::async_trait;
 use space_core::{
-    model::{Blake3Digest, InodePayload, WorkspaceName},
+    model::{Blake3Digest, InodePayload, SpaceName, WorkspaceName},
     Result,
 };
 use space_nfs::{
     limits::NFS_COLD_RPCS_MAX,
     proto::{nfs_proc, NfsStat3, NFS_PROGRAM},
     xdr::{XdrReader, XdrWriter},
-    ChunkHydrator, NfsEndpoint, NfsServer, NfsServerHandle, SpaceVfs,
+    ChunkHydrator, ColdReadPolicy, EncryptedLocalStore, NfsEndpoint, NfsServer, NfsServerHandle,
+    SpaceVfs,
 };
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -66,6 +67,59 @@ impl Gate {
         let waited = timeout(LIMIT, reached).await;
         assert!(waited.is_ok(), "{} and not {count} fetches", fetching());
     }
+}
+
+/// Source that has nothing at first, and has everything after `failures` fetches.
+struct Late {
+    chunk: Vec<u8>,
+    failures: usize,
+    fetches: AtomicUsize,
+}
+
+#[async_trait]
+impl ChunkHydrator for Late {
+    async fn fetch_chunk(&self, digest: &Blake3Digest) -> Result<Option<Vec<u8>>> {
+        assert_eq!(*digest, Blake3Digest::hash(&self.chunk));
+        let fetch = self.fetches.fetch_add(1, Ordering::SeqCst);
+        Ok((fetch >= self.failures).then(|| self.chunk.clone()))
+    }
+}
+
+/// Without a window for `NFS3ERR_JUKEBOX`, as on macOS, the reply waits until a source has the
+/// chunk. Within such a window, the client is told to repeat the call.
+#[tokio::test]
+async fn a_cold_read_is_held_or_repeated_until_a_source_has_the_chunk() {
+    for (window, expected) in [(Duration::ZERO, NfsStat3::Ok), (LIMIT, NfsStat3::Jukebox)] {
+        let dir = private_dir();
+        let source = Arc::new(Late {
+            chunk: cold_content(0),
+            failures: 3,
+            fetches: AtomicUsize::new(0),
+        });
+        let store = EncryptedLocalStore::open(dir.path(), [1; 32], 1 << 20).unwrap();
+        let policy = ColdReadPolicy {
+            jukebox_window: window,
+            timeout_window: LIMIT,
+        };
+        let name = SpaceName::new("alpha").unwrap();
+        let hydrator = Arc::clone(&source) as _;
+        let vfs = Arc::new(SpaceVfs::new(name, Arc::new(store), hydrator, policy).unwrap());
+        seed_cold(&vfs, "cold", &source.chunk);
+        let ino = vfs.lookup_rel_path("cold").unwrap().unwrap();
+        let read = timeout(2 * LIMIT, vfs.read(ino, 0, 65_536)).await.unwrap();
+        let fetches = source.fetches.load(Ordering::SeqCst);
+        match read {
+            Ok(read) => assert!(read.data == source.chunk && fetches == 4, "{fetches}"),
+            Err((status, _)) => assert_eq!((status, fetches), (expected, 1)),
+        }
+    }
+}
+
+#[test]
+fn only_apples_client_is_never_told_to_repeat_a_cold_read() {
+    let policy = ColdReadPolicy::default();
+    assert_eq!(policy.jukebox_window.is_zero(), cfg!(target_os = "macos"));
+    assert_eq!(policy.timeout_window, Duration::from_secs(15));
 }
 
 fn cold_content(index: usize) -> Vec<u8> {

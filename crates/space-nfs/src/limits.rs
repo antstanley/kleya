@@ -36,6 +36,21 @@ pub const NFS_REVOKE_DRAIN_SECONDS: u64 = 2;
 /// another file while it waited. After the last one the request returns `NFS3ERR_JUKEBOX`.
 pub const CREATE_ATTEMPTS_MAX: usize = 8;
 
+/// Free space that a write to a file leaves on the volume of the local store, in bytes (64 MiB).
+/// Files can then still be removed, and edits be flushed, which takes new records.
+pub const STORE_RESERVE_BYTES: u64 = 64 * 1024 * 1024;
+/// Free space without which the store's database is not written at all, in bytes (16 MiB). A
+/// write that fails for want of space would make the database unusable until it is opened again.
+pub const STORE_RECORDS_BYTES: u64 = 16 * 1024 * 1024;
+/// Memory for pages of the database that holds the cache's records, in bytes (4 MiB).
+pub const CACHE_RECORDS_MEMORY_BYTES: usize = 4 * 1024 * 1024;
+/// Chunks that one step of an eviction removes. The key is not held for longer than a step.
+pub const CACHE_EVICT_STEP_CHUNKS: usize = 64;
+/// Least free space that is made for a file which the volume had no room for, in bytes (1 MiB).
+pub const CACHE_EVICT_RETRY_BYTES: u64 = 1024 * 1024;
+/// Time that a volume has to report the space of removed files as free, in milliseconds.
+pub const CACHE_SPACE_SETTLE_MS: u64 = 1_000;
+
 const _: () = assert!(CREATE_ATTEMPTS_MAX >= 2);
 const _: () = assert!(EXPORT_TOKEN_BYTES >= 16);
 const _: () = assert!(2 * EXPORT_TOKEN_BYTES < EXPORT_PATH_BYTES_MAX);
@@ -44,3 +59,8 @@ const _: () = assert!(NFS_CONNECTIONS_MAX >= 2);
 const _: () = assert!(NFS_COLD_RPCS_MAX < NFS_INFLIGHT_RPCS_MAX);
 const _: () = assert!(NFS_ACCEPT_RETRY_DELAY_MS < PEER_LOOKUP_TIMEOUT_MS);
 const _: () = assert!(PEER_LOOKUP_ATTEMPTS_MAX > 0);
+const _: () = assert!(4 * STORE_RECORDS_BYTES <= STORE_RESERVE_BYTES);
+const _: () = assert!(CACHE_EVICT_STEP_CHUNKS > 0);
+const _: () = assert!(CACHE_EVICT_RETRY_BYTES >= space_core::limits::CHUNK_MAX_BYTES as u64);
+const _: () =
+    assert!(CACHE_SPACE_SETTLE_MS < 1_000 * space_core::limits::CACHE_RECENCY_PERSIST_SECONDS);
