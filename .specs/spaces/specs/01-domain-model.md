@@ -1,6 +1,6 @@
 # 01 — Domain Model
 
-**Status:** Draft · **Date:** 2026-12-22 · **Owner:** Ant Stanley · **Scope:** spaces
+**Status:** Draft · **Date:** 2026-12-23 · **Owner:** Ant Stanley · **Scope:** spaces
 
 **Read first:** [`../../01-domain-model.md`](../../01-domain-model.md) and [`canonical-types.schema.json`](canonical-types.schema.json).
 
@@ -51,6 +51,7 @@
 | `FILE_BYTES_MAX` | `17_179_869_184` | Largest file in a Space (16 GiB) |
 | `EXPORT_TOKEN_BYTES` | `16` | Random bytes in a single-use export token (32 hex characters) |
 | `NFS_CONNECTIONS_MAX` | `16` | Concurrent NFS connections served per mount |
+| `CREATE_ATTEMPTS_MAX` | `8` | Attempts of one size-setting `CREATE3`, each of which fails if the name has come to stand for another file while it waited |
 | `NFS_ACCEPT_RETRY_DELAY_MS` | `100` | Pause after a failed accept |
 | `PEER_LOOKUP_TIMEOUT_MS` | `1_000` | Limit on identifying a connecting socket's owner on Linux |
 | `OS_MOUNT_TIMEOUT_SECONDS` | `20` | Limit on the operating system's mount command |

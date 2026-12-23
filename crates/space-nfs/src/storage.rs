@@ -79,6 +79,12 @@ pub struct StoredInode {
 }
 
 impl StoredInode {
+    /// Whether the content is that of the remote payload and not of local extents.
+    #[must_use]
+    pub const fn is_remote(&self) -> bool {
+        self.remote_payload.is_some() && !self.has_upper_extents
+    }
+
     /// Convert persisted metadata into wire [`FAttr3`].
     #[must_use]
     pub fn to_fattr3(&self) -> FAttr3 {

@@ -87,7 +87,7 @@ impl Cred {
     }
 }
 
-/// ONC-RPC client that sends one request at a time.
+/// ONC-RPC client. Except with `send` and `receive`, it has one request outstanding at a time.
 pub struct RpcClient {
     pub stream: Box<dyn Stream>,
     pub cred: Cred,
@@ -115,8 +115,9 @@ impl RpcClient {
         }
     }
 
-    /// Send a call and return the reply after its xid, or `None` if the connection is closed.
-    pub async fn exchange(&mut self, prog: u32, proc_num: u32, args: &[u8]) -> Option<Vec<u8>> {
+    /// Send a call without waiting for its reply, and return its xid, or `None` if the
+    /// connection is closed.
+    pub async fn send(&mut self, prog: u32, proc_num: u32, args: &[u8]) -> Option<u32> {
         let xid = self.xid.fetch_add(1, Ordering::SeqCst);
         let (flavor, body) = self.cred.encode();
         let mut w = XdrWriter::with_capacity(40 + args.len());
@@ -133,22 +134,28 @@ impl RpcClient {
         let mut pkt = w.into_bytes();
         pkt.extend_from_slice(args);
         write_rpc_record(&mut self.stream, &pkt).await.ok()?;
+        Some(xid)
+    }
+
+    /// Next reply, whichever call it answers: its xid and what follows it.
+    pub async fn receive(&mut self) -> Option<(u32, Vec<u8>)> {
         let reply = read_rpc_record(&mut self.stream).await.ok()??;
-        assert_eq!(reply[..4], xid.to_be_bytes());
-        Some(reply[4..].to_vec())
+        let xid = XdrReader::new(&reply).read_u32().unwrap();
+        Some((xid, reply[4..].to_vec()))
+    }
+
+    /// Send a call and return the reply after its xid, or `None` if the connection is closed.
+    pub async fn exchange(&mut self, prog: u32, proc_num: u32, args: &[u8]) -> Option<Vec<u8>> {
+        let sent = self.send(prog, proc_num, args).await?;
+        let (xid, reply) = self.receive().await?;
+        assert_eq!(xid, sent);
+        Some(reply)
     }
 
     /// Send a call that is accepted, and return its result.
     pub async fn call(&mut self, prog: u32, proc_num: u32, args: &[u8]) -> Vec<u8> {
         let reply = self.exchange(prog, proc_num, args).await.unwrap();
-        let mut r = XdrReader::new(&reply);
-        assert_eq!(r.read_u32().unwrap(), 1); // REPLY
-        assert_eq!(r.read_u32().unwrap(), 0); // MSG_ACCEPTED
-        let _vf = r.read_u32().unwrap();
-        let _vb = r.read_opaque(400).unwrap();
-        assert_eq!(r.read_u32().unwrap(), 0); // SUCCESS
-        let consumed = reply.len() - r.remaining();
-        reply[consumed..].to_vec()
+        accepted(&reply)
     }
 
     /// Send a call whose credential is refused, and return the reason.
@@ -309,24 +316,8 @@ impl RpcClient {
     }
 
     pub async fn read_file(&mut self, fh: &[u8], offset: u64, count: u32) -> (u32, Vec<u8>) {
-        let mut w = XdrWriter::new();
-        w.write_opaque(fh);
-        w.write_u64(offset);
-        w.write_u32(count);
-        let body = self
-            .call(NFS_PROGRAM, nfs_proc::READ, &w.into_bytes())
-            .await;
-        let mut r = XdrReader::new(&body);
-        let stat = r.read_u32().unwrap();
-        skip_post_op_attr(&mut r);
-        if stat == 0 {
-            let _count = r.read_u32().unwrap();
-            let _eof = r.read_bool().unwrap();
-            let data = r.read_opaque(1_048_576).unwrap();
-            (0, data)
-        } else {
-            (stat, Vec::new())
-        }
+        let args = read_args(fh, offset, count);
+        parse_read_reply(&self.call(NFS_PROGRAM, nfs_proc::READ, &args).await)
     }
 
     pub async fn rename(
@@ -404,6 +395,40 @@ impl RpcClient {
             .await;
         XdrReader::new(&body).read_u32().unwrap()
     }
+}
+
+/// Result in the reply of a call that was accepted, given what follows the xid.
+pub fn accepted(reply: &[u8]) -> Vec<u8> {
+    let mut r = XdrReader::new(reply);
+    assert_eq!(r.read_u32().unwrap(), 1); // REPLY
+    assert_eq!(r.read_u32().unwrap(), 0); // MSG_ACCEPTED
+    let _vf = r.read_u32().unwrap();
+    let _vb = r.read_opaque(400).unwrap();
+    assert_eq!(r.read_u32().unwrap(), 0); // SUCCESS
+    let consumed = reply.len() - r.remaining();
+    reply[consumed..].to_vec()
+}
+
+/// Arguments of `READ3`.
+pub fn read_args(fh: &[u8], offset: u64, count: u32) -> Vec<u8> {
+    let mut w = XdrWriter::new();
+    w.write_opaque(fh);
+    w.write_u64(offset);
+    w.write_u32(count);
+    w.into_bytes()
+}
+
+/// Status and data in the result of `READ3`.
+pub fn parse_read_reply(body: &[u8]) -> (u32, Vec<u8>) {
+    let mut r = XdrReader::new(body);
+    let stat = r.read_u32().unwrap();
+    skip_post_op_attr(&mut r);
+    if stat != 0 {
+        return (stat, Vec::new());
+    }
+    let _count = r.read_u32().unwrap();
+    let _eof = r.read_bool().unwrap();
+    (0, r.read_opaque(1_048_576).unwrap())
 }
 
 #[derive(Debug, Clone, Copy)]

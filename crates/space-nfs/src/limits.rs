@@ -28,7 +28,11 @@ pub const OS_COMMAND_OUTPUT_BYTES_MAX: usize = 4_096;
 /// Shortest time a revoked server answers `NFS3ERR_STALE` before a forced teardown closes it, in
 /// seconds.
 pub const NFS_REVOKE_DRAIN_SECONDS: u64 = 2;
+/// Attempts of one `CREATE3` that sets a size. An attempt fails if the name has come to stand for
+/// another file while it waited. After the last one the request returns `NFS3ERR_JUKEBOX`.
+pub const CREATE_ATTEMPTS_MAX: usize = 8;
 
+const _: () = assert!(CREATE_ATTEMPTS_MAX >= 2);
 const _: () = assert!(EXPORT_TOKEN_BYTES >= 16);
 const _: () = assert!(2 * EXPORT_TOKEN_BYTES < EXPORT_PATH_BYTES_MAX);
 const _: () = assert!(NFS_CONNECTIONS_MAX >= 2);

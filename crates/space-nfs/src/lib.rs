@@ -11,6 +11,7 @@
 )]
 
 pub mod access;
+pub mod inode_locks;
 pub mod limits;
 mod listener;
 pub mod mount;
@@ -22,6 +23,7 @@ pub mod storage;
 pub mod vfs;
 pub mod xdr;
 
+pub use inode_locks::{ExclusiveInodeLock, InodeLocks, SharedInodeLock};
 pub use listener::{NfsAddress, NfsEndpoint};
 pub use mount::{
     is_space_mounted, linux_mount_args, macos_mount_args, mount_space, prepare_mountpoint,

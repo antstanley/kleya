@@ -376,8 +376,9 @@ async fn handle_authorized_nfs(ctx: &ServerCtx, call: &RpcCall<'_>) -> Vec<u8> {
     let Some(vfs) = &served.vfs else {
         return refused(NfsStat3::Stale);
     };
-    // A request waits only while it reads a chunk from elsewhere, before it changes anything. So
-    // dropping one that waits cancels a cold read and never interrupts a change.
+    // A request waits only while it reads a chunk from elsewhere, or for the lock of an inode that
+    // another request holds while it does so, and before it changes anything. So dropping one that
+    // waits cancels a cold read and never interrupts a change.
     tokio::select! {
         biased;
         reply = handle_nfs(ctx, vfs, call, access) => reply,
