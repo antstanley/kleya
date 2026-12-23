@@ -162,7 +162,7 @@ impl SpaceDaemon {
         self.check_same_space(&config).await?;
         let source = self.open_source(&config, &subkeys).await?;
         self.access.load(&source).await?;
-        self.verify_new_grant(&grant, &source)?;
+        self.verify_new_grant(&grant, &source).await?;
         let presence_updated_at = self.announce_grant(&grant, &source).await?;
         let followed = self.access.refresh(&source).await?;
         let subkeys = self.current_keys(&grant, subkeys, &followed)?;
@@ -217,12 +217,25 @@ impl SpaceDaemon {
     }
 
     /// Check a grant by the copy of the access record that this host has.
-    fn verify_new_grant(&self, grant: &SpaceGrant, source: &AccessSource) -> Result<()> {
+    ///
+    /// If the copy ends the grant, the owner may not know that record. Then it is put where the
+    /// owner's machines find it, and the refusal says what to do.
+    async fn verify_new_grant(&self, grant: &SpaceGrant, source: &AccessSource) -> Result<()> {
         let now = self.options.clock.now_unix();
         let (id, root) = (&source.space_id, &source.root_public_key);
+        let verify = |followed: &Followed| {
+            verify_space_grant(grant, id, root, followed.state().revocations(), now)
+        };
         let followed = self.access.followed();
         let followed = followed.ok_or_else(|| not_attached(&self.options.space))?;
-        verify_space_grant(grant, id, root, followed.state().revocations(), now)
+        match verify(&followed) {
+            Err(SpaceError::GrantRevoked { .. }) => {
+                let followed = self.access.refresh(source).await?;
+                followed.check_no_conflict()?;
+                verify(&followed)
+            }
+            verified => verified,
+        }
     }
 
     /// Store this host's presence with `grant`. The attach fails if that fails.

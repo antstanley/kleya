@@ -3,8 +3,27 @@
 #![allow(clippy::doc_markdown)]
 
 use clap::{Args, Parser, Subcommand, ValueEnum};
-use space_core::model::LeaseMark;
+use space_core::model::{IrohEndpointId, LeaseMark, RemovedMember};
 use std::{path::PathBuf, str::FromStr as _};
+use time::{format_description::well_known::Rfc3339, OffsetDateTime};
+
+/// Parse `ENDPOINT_ID@TIME`, with the time in Unix seconds or as in `2026-12-23T08:00:00Z`.
+fn parse_removed(raw: &str) -> Result<RemovedMember, String> {
+    let (endpoint, time) = raw
+        .split_once('@')
+        .ok_or("expected ENDPOINT_ID@TIME, for example <64 hex digits>@2026-12-23T08:00:00Z")?;
+    let endpoint_id = IrohEndpointId::from_hex(endpoint).map_err(|e| e.to_string())?;
+    let written = || {
+        let time = OffsetDateTime::parse(time, &Rfc3339).ok()?;
+        u64::try_from(time.unix_timestamp()).ok()
+    };
+    let revoked_at = time.parse().ok().or_else(written);
+    let revoked_at = revoked_at.ok_or("the time is neither Unix seconds nor RFC 3339")?;
+    Ok(RemovedMember {
+        endpoint_id,
+        revoked_at,
+    })
+}
 
 #[derive(Parser, Debug)]
 #[command(
@@ -546,7 +565,7 @@ pub enum SpaceCommand {
         /// Space handle
         name: String,
         /// Accept a bucket whose objects were copied from another bucket
-        #[arg(long, conflicts_with = "ws")]
+        #[arg(long, conflicts_with_all = ["ws", "lost_record"])]
         copied: bool,
         /// Publish a new lease for this workspace if the stored one is refused
         #[arg(long)]
@@ -564,6 +583,31 @@ pub enum SpaceCommand {
         /// workspace if none can be read
         #[arg(long, requires = "ws", conflicts_with = "copied")]
         accept_loss: bool,
+        /// Replace an access record that the bucket and every machine and host have lost. Ends
+        /// the access of every host
+        #[arg(long, conflicts_with = "ws")]
+        lost_record: bool,
+        /// Report what is lost without changing anything
+        #[arg(long, requires = "lost_record")]
+        dry_run: bool,
+        /// Member that had lost access before, and when. What it stored later does not count.
+        /// Repeat for each one
+        #[arg(
+            long,
+            requires = "lost_record",
+            value_name = "ENDPOINT_ID@TIME",
+            value_parser = parse_removed
+        )]
+        revoked: Vec<RemovedMember>,
+        /// Host that had access whenever it stored something, so that all of it counts. Repeat
+        /// for each one that the command asks about
+        #[arg(
+            long,
+            requires = "lost_record",
+            value_name = "ENDPOINT_ID",
+            value_parser = |raw: &str| IrohEndpointId::from_hex(raw).map_err(|e| e.to_string())
+        )]
+        keep: Vec<IrohEndpointId>,
     },
     /// List the hosts that have access to a Space now
     Members {

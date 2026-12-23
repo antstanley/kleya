@@ -172,11 +172,13 @@ impl SpaceDaemon {
         // record as soon as it has been read.
         let followed = self.access.refresh(&source).await?;
         self.evict_ended_grant_if_needed().await;
+        // Also if that has just ended this host's own grant: the operator must learn of a record
+        // that the machine with the root key has not seen.
+        followed.check_no_conflict()?;
         let state = self.state.lock().await;
         let SpaceState::Attached(attached) = &state.space else {
             return Ok(SpaceIpcResponse::Ok);
         };
-        followed.check_no_conflict()?;
         if !followed.state().includes(&key_id) {
             return Err(SpaceError::AccessRecordRejected {
                 reason: format!("the store shows no access record of the generation {key_id}"),

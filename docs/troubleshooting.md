@@ -252,7 +252,7 @@ kleya space mount <SPACE>
 `kleya space revoke` and `kleya space rotate-keys` change nothing if a host with access could not get the new keys. The message gives the object key, the Node if this machine knows it, and one of these reasons:
 
 - **`unreadable`:** attach the Space on that host again. If no host uses it any more, delete the object.
-- **`unknown-key`:** an access record is missing. Wait two minutes and repeat the command: a host that has the record puts it back in that time. Otherwise do as for `unreadable`.
+- **`unknown-key`:** an access record is missing. Wait two minutes and repeat the command: a host that has the record puts it back in that time. If no host and no other machine with the root key has it any more, [replace the lost record](spaces.md#a-lost-access-record). That removes every host from the Space until you attach it again.
 - **`no-presence`:** attach the Space on that host again, or unmount it there.
 - **`over-limit`:** unmount the Space on hosts that no longer need it.
 - **`not-in-record`:** the host attached while the keys were changed. The change is in force. Attach the Space there again.
@@ -354,7 +354,7 @@ The Node's access to your Spaces is separate, and `76` says nothing about it. Re
 
 The Node is revoked, but you agreed to end its access to your Spaces and that is not complete. stderr names each Space with the reason and the command:
 
-- **`whether node … has access is not known`:** the root key could not be unlocked, the store did not answer in time, or a record could not be read. Fix the cause, for example unlock the key store, and run the command.
+- **`whether node … has access is not known`:** the root key could not be unlocked, the store did not answer in time, or a record could not be read. Fix the cause, for example unlock the key store, and run the command. If the reason is `unknown-key`, an access record is missing: see [A host cannot get the new keys](#a-host-cannot-get-the-new-keys).
 - **`was not revoked`:** nothing was changed. If [hosts cannot get the new keys](#a-host-cannot-get-the-new-keys), decide about them first.
 - **`whether node … has lost its access is not known`:** the change was sent to the bucket and nothing said whether it arrived. Run the command, which is safe if it did.
 - **`has no access any more, but the steps named above are left`:** run the command to finish them.

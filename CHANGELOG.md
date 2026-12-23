@@ -50,6 +50,10 @@ When `kleyad` does not start, `kleya` now reports its exit status and how to see
 
 Commands for a Space now refuse a configuration file `~/.config/kleya/spaces/<name>.json` that is a copy of another Space's. They used to act on the Space named inside it.
 
+**A Space can be read again after its access record is lost everywhere.** If the bucket, your machines and all hosts have lost the record, [`kleya space recover --lost-record`](docs/spaces.md#a-lost-access-record) finds the keys that stored files need and writes a new record. Nothing shows any more whom you had revoked, so it ends the access of every host, including those that are offline, and you attach again those that should have it. `--dry-run` shows what is lost and who last wrote each workspace. If nothing shows that a host still had access when it stored something, the command changes nothing until you have decided about it: `--keep` if it had access, or `--revoked` with the time when you had revoked it, so that what it stored afterwards does not count.
+
+`kleya space attach --node` refuses a host that names another endpoint than the one it was paired with.
+
 `kleya space mount`, `kleya space attach` and `kleya space creds sync` now read the bucket before they issue anything, so the machine with the root key needs `kleya-spaced` and access to the bucket for them too. Hosts check once a minute whether their access has ended.
 
 Releases now carry the [agent skill](README.md#agent-skill-optional) as `using-kleya.skill` and its installer as `install-skill.sh`. No release up to `v0.1.0-rc.6` has them, so the documented `install-skill.sh` URL was not found. The installer now takes the skill from its own release. It used to ask for the latest release that is not a prerelease, and there is none.

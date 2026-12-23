@@ -96,6 +96,8 @@ pub struct Acceptance {
 }
 
 /// The access record that a host or machine follows, or none in the first generation.
+///
+/// While the stored record is in conflict with it, the revocations of both count.
 #[derive(Debug, Clone)]
 pub struct AccessState {
     record: Option<VerifiedAccess>,
@@ -147,7 +149,15 @@ impl AccessState {
                 }
             }
         };
-        let state = Self::following(record, keys);
+        let state = match &step {
+            // Neither record knows the revocations of the other, so whoever one of them ends is
+            // ended at once, and not only when a new record has replaced both.
+            AccessStep::HoldAside => Self {
+                revocations: Revocations::of_all(record.iter().chain(stored.record()), keys),
+                record,
+            },
+            _ => Self::following(record, keys),
+        };
         let refusal = if step == AccessStep::HoldAside {
             Some(conflict())
         } else {
@@ -196,7 +206,7 @@ impl AccessState {
         *key_id == KeyId::FIRST || self.record.as_ref().is_some_and(|r| r.includes(key_id))
     }
 
-    /// The revocations of the record.
+    /// The revocations of the record, and of the stored one if the two are in conflict.
     #[must_use]
     pub const fn revocations(&self) -> &Revocations {
         &self.revocations

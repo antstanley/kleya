@@ -283,7 +283,16 @@ pub fn open_credentials(
         &payload,
         &sealed.signature,
     )?;
+    decrypt_credentials(keys, sealed)
+}
 
+/// Decrypt the packet with the key of the generation that it names.
+///
+/// This proves the generation and nothing else: neither the signature nor the expiry is checked.
+pub fn decrypt_credentials(
+    keys: &SpaceDomainKeys,
+    sealed: &SealedCredentials,
+) -> Result<Zeroizing<Vec<u8>>> {
     let salt_vec = B64
         .decode(&sealed.salt_b64)
         .map_err(|_| SpaceError::Crypto {

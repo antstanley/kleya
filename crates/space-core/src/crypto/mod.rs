@@ -16,9 +16,9 @@ pub use access::{
     member_keys_digest, open_access_details, ACCESS_DETAILS_AAD_PREFIX, REKEY_AAD_PREFIX,
 };
 pub use aead::{
-    check_encapsulation_key, mlkem768_encapsulate, open_aead, open_credentials, open_envelope,
-    open_local_blob, random_bytes, seal_aead, seal_credentials, seal_envelope, seal_local_blob,
-    MlKem768KeyPair, SealedSubkeyBundle,
+    check_encapsulation_key, decrypt_credentials, mlkem768_encapsulate, open_aead,
+    open_credentials, open_envelope, open_local_blob, random_bytes, seal_aead, seal_credentials,
+    seal_envelope, seal_local_blob, MlKem768KeyPair, SealedSubkeyBundle,
 };
 pub use attach::{
     attach_aad, open_attach_subkeys, seal_attach_subkeys, AttachSubkeys, ScopedS3Credentials,

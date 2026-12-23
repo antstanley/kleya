@@ -1,11 +1,13 @@
-//! `kleya space members`, `revoke` and `rotate-keys` with the real worker: exit codes, what is
-//! left after an interruption at any request, and what a repeated command makes of it.
+//! `kleya space members`, `revoke`, `rotate-keys` and `recover --lost-record` with the real
+//! worker: exit codes, what is left after an interruption at any request, and what a repeated
+//! command makes of it.
 
 #![allow(missing_docs, clippy::unwrap_used, clippy::panic)]
 
 mod bench;
 mod hosts;
 mod interrupted;
+mod lost;
 mod node_revoke;
 #[path = "../on_terminal/mod.rs"]
 mod on_terminal;
@@ -191,6 +193,7 @@ fn root_key_commands(machine: &Machine) -> Vec<Vec<String>> {
         "gc alpha",
         "recover alpha",
         "recover alpha --copied",
+        "recover alpha --lost-record --dry-run",
         "recover alpha --ws agent-1",
         "creds sync alpha --preset aws",
     ];

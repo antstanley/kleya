@@ -508,7 +508,8 @@ If a stored record, snapshot or packlet header cannot be read or accepted, `gc` 
 ### `kleya space recover`
 
 ```text
-kleya space recover <NAME> [--copied | --ws <WS> [--mark <EPOCH:UPDATED_AT:ROOT_SNAPSHOT>] [--accept-loss]]
+kleya space recover <NAME> [--copied | --ws <WS> [--mark <EPOCH:UPDATED_AT:ROOT_SNAPSHOT>] [--accept-loss]
+                           | --lost-record [--dry-run] [--revoked <ENDPOINT_ID>@<TIME>]... [--keep <ENDPOINT_ID>]...]
 ```
 
 Checks every signed record in the bucket via `kleya-spaced worker` and that the snapshot each one names is stored with all its chunks, and repairs what fails. Needs the root key; the Space need not be mounted. See [Checking and repairing stored records](spaces.md#checking-and-repairing-stored-records).
@@ -520,14 +521,19 @@ Checks every signed record in the bucket via `kleya-spaced worker` and that the 
 | `--ws <WS>` | Publish a new lease for a workspace whose stored lease is missing or refused, or names a snapshot that is incomplete. Restores a complete snapshot, and says so if a newer complete one exists |
 | `--mark <MARK>` | Newest lease known to the host that refused the stored one. Copy it from that host's message. The form is `<epoch>:<updated_at>:<root_snapshot>`: two decimal numbers and 64 lowercase hexadecimal characters. The question also prints one for a newer complete snapshot; answer no and add it as printed to use that snapshot. Requires `--ws` |
 | `--accept-loss` | Restore the marked or current snapshot, or else the newest that can be read, without the files it has lost. If none can be read, the workspace becomes empty. Still asks first. Requires `--ws` |
+| `--lost-record` | Replace an access record that the bucket and every machine and host have lost. **Ends the access of every host** until you attach it again. Asks first and has no `--yes`. See [A lost access record](spaces.md#a-lost-access-record) |
+| `--dry-run` | Only show what is lost, who wrote each workspace last, and which hosts you have to decide about. Requires `--lost-record` |
+| `--revoked <ENDPOINT_ID>@<TIME>` | A host that you had revoked, and when, in Unix seconds or as `2026-12-23T08:00:00Z`. What it stored later does not count. Repeat it for each host, up to 63. Requires `--lost-record` |
+| `--keep <ENDPOINT_ID>` | A host that had access whenever it stored something, so that all of it counts. It gets no access by this. Repeat it for each such host that the command asks about. Requires `--lost-record` |
 
 | Exit code | Meaning |
 |---|---|
 | `0` | Every record passes, the repair was made, or there was nothing to repair |
-| `1` | Failing records remain (without a flag, or with `--copied`), or no complete snapshot of the workspace is left (`--ws`) |
-| `2` | Invalid arguments, no manifest in the bucket, or neither a mark nor an acceptable lease for the workspace |
+| `1` | Failing records remain (without a flag, or with `--copied`), or no complete snapshot of the workspace is left (`--ws`). With `--lost-record`: a record is lost (`--dry-run`), only objects with unknown keys were found, or the new record is in force and stderr names what is left |
+| `2` | Invalid arguments, no manifest in the bucket, or neither a mark nor an acceptable lease for the workspace. With `--lost-record`: also a host that you have not decided about, a time that is not before the search, or more than 1,024 unknown keys. For those, delete the objects on the `unopened` lines and repeat the command |
 | `10` | A repair was declined, or there is no terminal to ask on |
-| `74` | The store failed, or the bucket changed while the question was open. Run the command again |
+| `74` | The store failed, or the bucket changed while the question was open. With `--lost-record`: also if it is not known whether the new record is in force, which the message says. Run the command again |
+| `130` | `--lost-record` was interrupted before anything was changed. Ctrl-C while the new record is being stored does not stop that; the command then exits `1`, or `74` if the result is not known |
 
 The check reads two small ranges of every packlet and no file content: about 262,000 requests for 1 TiB. `--ws` does this up to three times. The next `kleya space gc` may delete the snapshot that a repair replaced.
 
@@ -571,7 +577,7 @@ Without `--allow-undelivered`, the command changes nothing if a host with access
 | Reason | Meaning |
 |---|---|
 | `unreadable` | A record of the host is damaged or was refused |
-| `unknown-key` | A record was stored under keys that no known access record has |
+| `unknown-key` | A record was stored under keys that no known access record has, so one is missing |
 | `no-presence` | The host holds a workspace but has published no record of itself |
 | `over-limit` | More than 256 hosts have access |
 | `not-in-record` | The host attached while the change was made |
@@ -585,7 +591,7 @@ Without `--allow-undelivered`, the command changes nothing if a host with access
 | `2` | Nothing was changed: unknown Space or Node, invalid endpoint ID, no root key, a host that could not get keys, a local copy that cannot be used, too many held records, or all 256 key generations of the Space used. In the last case, copy your files to a new Space |
 | `10` | Declined, or there is no terminal and no `--yes` |
 | `74` | The store failed, another machine's changes came first three times, or it is not known whether the change is in force. The message says which. Run the command again |
-| `130` | Interrupted before anything was changed. Ctrl-C while the change is being stored does not stop it; the command then exits `1` |
+| `130` | Interrupted before anything was changed. Ctrl-C while the change is being stored does not stop it; the command then exits `1`, or `74` if the result is not known |
 
 ### `kleya space rotate-keys`
 
@@ -654,7 +660,7 @@ Single mapping in `crates/kleya-cli/src/exit_code.rs`:
 | Code | `kleya_core::Error` variant(s) | Meaning |
 |---|---|---|
 | `0` | — | Success |
-| `1` | `UserDataTooLarge` | Bootstrap user-data exceeds AWS 16 KiB gzipped cap (also returned by `space verify-commit` when unverified, by `space recover` when records fail or no complete snapshot is left, by `space revoke` and `space rotate-keys` when the change is in force and a step is left, by `node revoke` when the Node was to lose its access to a Space and that is not complete, and by `space members` when it could not read a record that may belong to a member) |
+| `1` | `UserDataTooLarge` | Bootstrap user-data exceeds AWS 16 KiB gzipped cap (also returned by `space verify-commit` when unverified, by `space recover` when records fail, no complete snapshot is left, an access record is lost or a step is left after it was replaced, by `space revoke` and `space rotate-keys` when the change is in force and a step is left, by `node revoke` when the Node was to lose its access to a Space and that is not complete, and by `space members` when it could not read a record that may belong to a member) |
 | `2` | `ConfigInvalid`, `UserDataNotUtf8`, `BootstrapRender` (or clap parse error) | Invalid config, flags, document, destination exists without `--force`, missing/disabled capability or provider, a binary Kleya does not publish named for install or update, `cap update --node` or `node update` without a suitable local binary, a Space grant that has expired or was revoked, a Space whose access records are in conflict, or non-TTY `update` without `--yes` |
 | `3` | `InstanceNotFound`, `NoDefaultVpc`, `NoSubnetInDefaultVpc` | Target Node, binding, default VPC, or subnet not found |
 | `4` | `AmbiguousHandle`, `AmbiguousNodeHandle` | Multiple Nodes matched the handle |
@@ -710,7 +716,7 @@ kleya-spaced revision
 ```
 
 - `serve`: Serves one Space over loopback `NFSv3`, `kleyad` capability routing (`kleya/space/1`), and local `<run_dir>/caps/spaces/<space>.sock`. Default `state_dir`: `/var/lib/kleya/spaces` (`--system-node`), `$XDG_STATE_HOME/kleya/spaces`, or `$HOME/.config/kleya/spaces`. `--sign-program` overrides the Git `gpg.ssh.program` invoked inside `kleya space exec`.
-- `worker`: Executes one unmounted S3 operation (`init`, `gc`, `recover`, `verify-commit`, or what `members`, `revoke` and `rotate-keys` need: `access-read` and `access-replace`) over stdin/stdout JSON.
+- `worker`: Executes one unmounted S3 operation (`init`, `gc`, `recover`, `verify-commit`, or what `members`, `revoke`, `rotate-keys` and `recover --lost-record` need: `access-read`, `access-search` and `access-replace`) over stdin/stdout JSON.
 - `revision`: Prints the daemon build revision.
 
 ### `kleya-node-aws` (AWS EC2 compute provider plugin)

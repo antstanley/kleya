@@ -142,6 +142,17 @@ pub const ACCESS_BRANCHES_MAX: usize = 8;
 pub const ACCESS_HELD_MAX: usize = 256;
 /// Members to whom one access record carries new keys.
 pub const ACCESS_MEMBERS_MAX: usize = 256;
+/// Revocations in one access record. A record that ends the loss of others adds several.
+pub const ACCESS_REVOCATIONS_MAX: usize = 512;
+/// Lost revocations that one `kleya space recover --lost-record` restates.
+pub const ACCESS_REMOVED_MAX: usize = 63;
+/// Unlisted key generations that one search tests, those with the oldest objects first.
+pub const ACCESS_UNLISTED_MAX: usize = 1_024;
+/// Leases and shared roots that one search describes, and hosts that it asks about.
+pub const ACCESS_WRITINGS_MAX: usize = 4_096;
+/// Maximum total length of the keys that one search lists for objects of unopened generations, in
+/// bytes (512 KiB).
+pub const ACCESS_UNOPENED_KEYS_BYTES_MAX: usize = 524_288;
 /// Last good leases kept in one access record for repair.
 pub const ACCESS_LEASES_MAX: usize = 256;
 /// Largest `access.signed` that is read, in bytes (768 KiB).
@@ -207,6 +218,10 @@ const _: () = assert!(PACKLET_PREFIX_BYTES == 4 + 4 + AEAD_SALT_BYTES + KEY_ID_B
 // A host that polls notices a change before a record it could have signed meanwhile is too old.
 const _: () = assert!(ACCESS_POLL_SECONDS < RECORD_TIME_SKEW_SECONDS);
 const _: () = assert!(ACCESS_BRANCHES_MAX < KEY_GENERATIONS_MAX);
+// Each generation can have its entry, and there is room for several recoveries.
+const _: () = assert!(KEY_GENERATIONS_MAX + 4 * (ACCESS_REMOVED_MAX + 1) <= ACCESS_REVOCATIONS_MAX);
+// A few objects with invented generations do not hide the real ones.
+const _: () = assert!(4 * KEY_GENERATIONS_MAX <= ACCESS_UNLISTED_MAX);
 const _: () = assert!(ML_DSA_65_PUB_BYTES == 1_952 && ML_DSA_65_SIG_BYTES == 3_309);
 const _: () = assert!(ED25519_PUB_BYTES == 32 && ED25519_SIG_BYTES == 64);
 const _: () = assert!(

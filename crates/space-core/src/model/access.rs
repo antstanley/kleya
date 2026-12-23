@@ -5,8 +5,8 @@
 use crate::{
     error::{Result, SpaceError},
     limits::{
-        ACCESS_LEASES_MAX, ACCESS_MEMBERS_MAX, AEAD_KEY_BYTES, AEAD_NONCE_BYTES, AEAD_TAG_BYTES,
-        KEY_GENERATIONS_MAX, ML_KEM_768_CT_B64_LEN,
+        ACCESS_LEASES_MAX, ACCESS_MEMBERS_MAX, ACCESS_REVOCATIONS_MAX, AEAD_KEY_BYTES,
+        AEAD_NONCE_BYTES, AEAD_TAG_BYTES, KEY_GENERATIONS_MAX, ML_KEM_768_CT_B64_LEN,
     },
     model::{
         Blake3Digest, EndpointToken, GrantRole, HybridSignature, IrohEndpointId, KeyId, LeaseMark,
@@ -29,15 +29,27 @@ const _: () = assert!(
 const _: () = assert!(AEAD_KEY_BYTES.div_ceil(3) * 4 == KEY_B64_LEN);
 
 /// Ends every grant of `member` that does not list `key_id` in its `revocations`.
+///
+/// Without a `member` it ends such grants of everybody. So a record can end every grant that was
+/// given before it, also those of members that nobody knows of.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct MemberRevocation {
-    /// Token of the member.
-    pub member: EndpointToken,
+    /// Token of the member, or `None` for every member.
+    #[serde(deserialize_with = "Option::deserialize")]
+    pub member: Option<EndpointToken>,
     /// ID of the record that added the entry.
     pub key_id: KeyId,
-    /// End of the member's grants by the store's time.
+    /// End of the grants by the store's time.
     pub revoked_at: u64,
+}
+
+impl MemberRevocation {
+    /// Whether the entry is about the member with `token`.
+    #[must_use]
+    pub fn concerns(&self, token: &EndpointToken) -> bool {
+        self.member.is_none_or(|member| member == *token)
+    }
 }
 
 /// `k_obj_root || k_wire_psk` of the record's generation, encapsulated for one member.
@@ -129,7 +141,7 @@ pub struct SpaceAccess {
     pub replaces: Vec<KeyId>,
     /// The store's time when the record was made.
     pub issued_at: u64,
-    /// Every entry of every replaced record, then the new one, if any.
+    /// Every entry of every replaced record that was known, then the new ones, if any.
     pub revocations: Vec<MemberRevocation>,
     /// Keys of this generation for the live members.
     pub deliveries: Vec<KeyDelivery>,
@@ -166,15 +178,7 @@ impl SpaceAccess {
         if self.replaces.len() > OLDER_MAX || !all_different(self.replaces.iter()) {
             return Err(invalid("replaces is too long or lists a generation twice"));
         }
-        if self.revocations.len() > OLDER_MAX
-            || !all_different(self.revocations.iter().map(|entry| entry.key_id))
-        {
-            return Err(invalid("too many revocations, or two of one record"));
-        }
-        let known = |id: &KeyId| *id == self.key_id || self.replaces.contains(id);
-        if self.revocations.iter().any(|entry| !known(&entry.key_id)) {
-            return Err(invalid("a revocation names a record that is not replaced"));
-        }
+        self.validate_revocations()?;
         if self.deliveries.len() > ACCESS_MEMBERS_MAX
             || !all_different(self.deliveries.iter().map(|delivery| delivery.member))
         {
@@ -186,6 +190,31 @@ impl SpaceAccess {
         };
         if !self.deliveries.iter().all(sized) || self.details.key_id != self.key_id {
             return Err(invalid("a delivery or the details are malformed"));
+        }
+        Ok(())
+    }
+
+    /// A record adds one entry, or one for every member and further ones for single members.
+    fn validate_revocations(&self) -> Result<()> {
+        let entries = &self.revocations;
+        if entries.len() > ACCESS_REVOCATIONS_MAX
+            || !all_different(entries.iter().map(|entry| (entry.key_id, entry.member)))
+        {
+            return Err(invalid("too many revocations, or the same one twice"));
+        }
+        // The first generation has no record.
+        let known =
+            |id: &KeyId| *id != KeyId::FIRST && (*id == self.key_id || self.replaces.contains(id));
+        if entries.iter().any(|entry| !known(&entry.key_id)) {
+            return Err(invalid("a revocation names a record that is not replaced"));
+        }
+        let of_everyone = entries.iter().filter(|entry| entry.member.is_none());
+        let of_everyone: HashSet<KeyId> = of_everyone.map(|entry| entry.key_id).collect();
+        let single = entries.iter().map(|entry| entry.key_id);
+        if !all_different(single.filter(|id| !of_everyone.contains(id))) {
+            return Err(invalid(
+                "a record that revokes one member has two revocations",
+            ));
         }
         Ok(())
     }

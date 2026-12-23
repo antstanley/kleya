@@ -1,13 +1,16 @@
 //! The record that replaces every access record a machine with the root key knows.
 
-use super::{AccessHeads, VerifiedAccess};
+use super::{AccessHeads, AccessRecovery, VerifiedAccess};
 use crate::{
     crypto::{
         access::{seal_delivery, seal_details, SpaceAccessBody},
         HybridSigningKeyPair, SpaceDomainKeys,
     },
     error::{Result, SpaceError},
-    limits::{ACCESS_LEASES_MAX, ACCESS_MEMBERS_MAX, AEAD_KEY_BYTES, KEY_GENERATIONS_MAX},
+    limits::{
+        ACCESS_LEASES_MAX, ACCESS_MEMBERS_MAX, ACCESS_REVOCATIONS_MAX, AEAD_KEY_BYTES,
+        KEY_GENERATIONS_MAX,
+    },
     model::{
         AccessDetails, AccessLease, AccessMember, IrohEndpointId, KeyDelivery, KeyId,
         MemberRevocation, SpaceAccess, SpaceId, UndeliveredMember,
@@ -25,7 +28,7 @@ pub struct AccessReading {
     /// `ETag` of `access.signed`.
     #[serde(deserialize_with = "Option::deserialize")]
     pub etag: Option<String>,
-    /// The store's time, read last.
+    /// The store's time, read last. In a search, the last second before anything was read.
     pub store_time: u64,
     /// Live members, at most `ACCESS_MEMBERS_MAX`.
     pub members: Vec<AccessMember>,
@@ -52,6 +55,15 @@ pub struct AccessChange<'a> {
 pub struct NextAccess {
     body: SpaceAccessBody,
     leases_left_out: Vec<AccessLease>,
+}
+
+/// What makes one kind of record differ from another.
+struct Additions {
+    /// Every generation that the record replaces.
+    replaces: Vec<KeyId>,
+    /// Its own revocations.
+    entries: Vec<MemberRevocation>,
+    deliveries: Vec<KeyDelivery>,
 }
 
 impl NextAccess {
@@ -84,10 +96,6 @@ impl NextAccess {
         reading: &AccessReading,
         change: AccessChange<'_>,
     ) -> Result<Self> {
-        let read: Vec<KeyId> = reading.records.iter().map(|r| r.key_id).collect();
-        if !heads.are_exactly(&read) {
-            return Err(SpaceError::AccessChanged);
-        }
         if reading.undelivered_total > 0 && !change.allow_undelivered {
             return Err(SpaceError::Validation {
                 reason: format!(
@@ -97,13 +105,86 @@ impl NextAccess {
             });
         }
         let keys = SpaceDomainKeys::derive_from_master(master_key, key_id);
-        let replaces = join_replaced(heads)?;
+        let entry = change.revoked.map(|member| MemberRevocation {
+            member: Some(keys.endpoint_token(member)),
+            key_id,
+            revoked_at: reading.store_time,
+        });
+        let additions = Additions {
+            replaces: join_replaced(heads, &[])?,
+            entries: entry.into_iter().collect(),
+            deliveries: deliver(&keys, &space_id, &reading.members, change.revoked)?,
+        };
+        Self::assemble(&keys, space_id, master_key, (heads, reading), additions)
+    }
+
+    /// Put together the record that carries out `recovery` after `heads`, based on what
+    /// `reading` found for them. It ends every grant, so it delivers its keys to nobody.
+    ///
+    /// The grants end at `reading.store_time`, which must be before the search began to read:
+    /// what is stored later was not shown to the owner and does not count.
+    ///
+    /// Fails when the Space has had `KEY_GENERATIONS_MAX` generations with those that were
+    /// found, and while more records are in conflict than one can replace: one of those that are
+    /// left out could be taken for lost.
+    pub fn prepare_recovery(
+        space_id: SpaceId,
+        master_key: &[u8; AEAD_KEY_BYTES],
+        heads: &AccessHeads,
+        reading: &AccessReading,
+        recovery: AccessRecovery<'_>,
+    ) -> Result<Self> {
+        let key_id = KeyId::random()?;
+        Self::recovery_with_id(key_id, space_id, master_key, heads, reading, recovery)
+    }
+
+    pub(super) fn recovery_with_id(
+        key_id: KeyId,
+        space_id: SpaceId,
+        master_key: &[u8; AEAD_KEY_BYTES],
+        heads: &AccessHeads,
+        reading: &AccessReading,
+        recovery: AccessRecovery<'_>,
+    ) -> Result<Self> {
+        if heads.left_out() > 0 {
+            return Err(SpaceError::Validation {
+                reason: "too many access records are in conflict; run `kleya space rotate-keys` \
+                         until there is no conflict"
+                    .into(),
+            });
+        }
+        recovery.check_removed(reading.store_time)?;
+        let keys = SpaceDomainKeys::derive_from_master(master_key, key_id);
+        let replaces = join_replaced(heads, recovery.found)?;
+        recovery.check_room(replaces.len(), join_revocations(heads).len())?;
+        let additions = Additions {
+            replaces,
+            entries: recovery.entries(&keys, key_id, reading.store_time),
+            deliveries: Vec::new(),
+        };
+        Self::assemble(&keys, space_id, master_key, (heads, reading), additions)
+    }
+
+    fn assemble(
+        keys: &SpaceDomainKeys,
+        space_id: SpaceId,
+        master_key: &[u8; AEAD_KEY_BYTES],
+        (heads, reading): (&AccessHeads, &AccessReading),
+        additions: Additions,
+    ) -> Result<Self> {
+        let read: Vec<KeyId> = reading.records.iter().map(|r| r.key_id).collect();
+        if !heads.are_exactly(&read) {
+            return Err(SpaceError::AccessChanged);
+        }
+        let replaces = additions.replaces;
         let mut revocations = join_revocations(heads);
-        if let Some(member) = change.revoked {
-            revocations.push(MemberRevocation {
-                member: keys.endpoint_token(member),
-                key_id,
-                revoked_at: reading.store_time,
+        revocations.extend(additions.entries);
+        if revocations.len() > ACCESS_REVOCATIONS_MAX {
+            return Err(SpaceError::Validation {
+                reason: format!(
+                    "the access records together have more than {ACCESS_REVOCATIONS_MAX} \
+                     revocations; copy the files of this Space to a new one"
+                ),
             });
         }
         let mut leases = reading.leases.clone();
@@ -120,14 +201,18 @@ impl NextAccess {
         let body = SpaceAccessBody {
             version: 1,
             space_id,
-            key_id,
+            key_id: keys.key_id,
             issued_at: reading.store_time,
             revocations,
-            deliveries: deliver(&keys, &space_id, &reading.members, change.revoked)?,
-            details: seal_details(&keys, &space_id, &details)?,
+            deliveries: additions.deliveries,
+            details: seal_details(keys, &space_id, &details)?,
             replaces,
         };
-        assert!(body.revocations.len() <= body.replaces.len());
+        assert!(!body.replaces.contains(&body.key_id));
+        assert!(body
+            .revocations
+            .iter()
+            .all(|entry| { entry.key_id == body.key_id || body.replaces.contains(&entry.key_id) }));
         Ok(Self {
             body,
             leases_left_out,
@@ -158,23 +243,28 @@ impl NextAccess {
     }
 }
 
-/// What each of `heads` lists, each ID once, and then `heads` themselves.
-///
-/// Every list has an ID after those that its record replaces, so the joined one has too.
-fn join_replaced(heads: &AccessHeads) -> Result<Vec<KeyId>> {
-    let mut replaces = vec![KeyId::FIRST];
-    let listed = heads.records().iter().flat_map(|r| &r.record().replaces);
-    for key_id in listed {
-        if !replaces.contains(key_id) {
-            replaces.push(*key_id);
+/// The generations of `heads`, and then those that were `found` without a record. No known record
+/// was made from one of these, or it would list it.
+fn join_replaced(heads: &AccessHeads, found: &[KeyId]) -> Result<Vec<KeyId>> {
+    let mut replaces = heads.generations();
+    for key_id in found {
+        if replaces.contains(key_id) {
+            return Err(SpaceError::Validation {
+                reason: format!("generation {key_id} is not lost, or was named twice"),
+            });
         }
+        replaces.push(*key_id);
     }
-    replaces.extend(heads.records().iter().map(VerifiedAccess::key_id));
     if replaces.len() >= KEY_GENERATIONS_MAX {
+        let lost = if found.is_empty() {
+            ""
+        } else {
+            ", and what was stored under the lost ones cannot be opened again"
+        };
         return Err(SpaceError::Validation {
             reason: format!(
-                "this Space has had {KEY_GENERATIONS_MAX} key generations; copy its files to a \
-                 new Space"
+                "this Space has had {KEY_GENERATIONS_MAX} key generations{lost}; copy its files \
+                 to a new Space"
             ),
         });
     }

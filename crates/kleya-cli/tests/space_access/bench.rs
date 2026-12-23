@@ -165,6 +165,7 @@ fn kind_of(request: &WorkerRequest) -> &'static str {
     match request {
         WorkerRequest::AccessRead { .. } => "access-read",
         WorkerRequest::AccessReplace { .. } => "access-replace",
+        WorkerRequest::AccessSearch { .. } => "access-search",
         WorkerRequest::Init { .. } => "init",
         _ => "other",
     }
@@ -379,6 +380,23 @@ impl Machine {
             .await
     }
 
+    /// The same on a terminal on which `answer` has been typed.
+    pub async fn stop_with(
+        &self,
+        args: &[&str],
+        answer: &str,
+        signal: Signal,
+        reached: impl Future,
+    ) -> Out {
+        let pty = nix::pty::openpty(None, None).unwrap();
+        let mut command = self.command(args);
+        command.stdin(Stdio::from(pty.slave));
+        let mut terminal = fs::File::from(pty.master);
+        terminal.write_all(answer.as_bytes()).unwrap();
+        let send = |group| kill_group(group, signal);
+        Self::stop_child(command, reached, send).await
+    }
+
     /// Interrupt what `kleya space <args>` has started as soon as `reached` returns, and `kleya`
     /// itself a little later.
     pub async fn interrupt_worker_first(&self, args: &[&str], reached: impl Future) -> Out {
@@ -391,7 +409,15 @@ impl Machine {
     }
 
     async fn stop_by(&self, args: &[&str], reached: impl Future, send: impl FnOnce(u32)) -> Out {
-        let child = self.command(args).spawn().unwrap();
+        Self::stop_child(self.command(args), reached, send).await
+    }
+
+    async fn stop_child(
+        mut command: tokio::process::Command,
+        reached: impl Future,
+        send: impl FnOnce(u32),
+    ) -> Out {
+        let child = command.spawn().unwrap();
         let group = child.id().unwrap();
         let mut output = Box::pin(finish(child));
         // A connection that `reached` gives stays open, so that only the signal ends the wait.
@@ -635,6 +661,22 @@ impl Bench {
 
     pub async fn delete(&self, key: &str) {
         self.disk.delete(key).await.unwrap();
+    }
+
+    /// The bucket loses its access record. Machines keep their copies.
+    pub async fn lose_record(&self) {
+        self.delete(s3_keys::access()).await;
+        assert!(self.record().await.is_none());
+    }
+
+    /// Keys, times and contents of all objects.
+    pub async fn objects(&self) -> Vec<(String, u64, Vec<u8>)> {
+        let mut objects = Vec::new();
+        for meta in self.disk.list("").await.unwrap() {
+            let object = self.disk.get(&meta.key).await.unwrap().unwrap();
+            objects.push((meta.key, meta.stored_at_unix, object.bytes));
+        }
+        objects
     }
 
     /// Attach the Space on a new host.

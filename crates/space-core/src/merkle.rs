@@ -23,7 +23,7 @@ use std::{
 
 const SNAP_AAD: &[u8] = b"kleya-space-snap-v1";
 /// Unencrypted prefix of a `.snap` object: `object_salt || key_id`.
-const SNAP_PREFIX_BYTES: usize = AEAD_SALT_BYTES + KEY_ID_BYTES;
+pub const SNAP_PREFIX_BYTES: usize = AEAD_SALT_BYTES + KEY_ID_BYTES;
 const SNAP_ZSTD_LEVEL: i32 = 3;
 
 /// Sentinel seed hashed for newly created workspaces before their first snapshot flush.
@@ -357,6 +357,18 @@ pub fn encode_snapshot(keys: &SpaceDomainKeys, bundle: &SnapshotBundle) -> Resul
     out.extend_from_slice(&ciphertext);
     assert_eq!(out.len(), SNAP_PREFIX_BYTES + ciphertext.len());
     Ok(out)
+}
+
+/// Key generation that the first `SNAP_PREFIX_BYTES` bytes of a `.snap` object name.
+pub fn snapshot_key_id(prefix: &[u8]) -> Result<KeyId> {
+    let named = prefix
+        .get(AEAD_SALT_BYTES..SNAP_PREFIX_BYTES)
+        .and_then(|bytes| <[u8; KEY_ID_BYTES]>::try_from(bytes).ok());
+    named
+        .map(KeyId::from_bytes)
+        .ok_or_else(|| SpaceError::Crypto {
+            reason: format!("snapshot payload is shorter than its {SNAP_PREFIX_BYTES}-byte prefix"),
+        })
 }
 
 /// Decrypt, decompress, and verify a `.snap` object into a [`SnapshotBundle`].

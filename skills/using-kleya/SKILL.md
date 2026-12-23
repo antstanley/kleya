@@ -164,8 +164,9 @@ kleya space rotate-keys work
 - `revoke` does not remove the host's bucket credentials. Tell the user to remove them too. `kleya node revoke` ends Space access only with `--spaces` or after a yes, and `kleya space creds revoke` ends session credentials only.
 - If a command says that access records are in conflict, show the message to the user before you run `rotate-keys`: a host may have had access that it should not have.
 - If a command names hosts that cannot get the new keys, show them to the user. Never add `--allow-undelivered` unless the user has seen which hosts get no keys.
+- If a command reports `unknown-key` again after two minutes, an access record may be lost. You may run `kleya space recover work --lost-record --dry-run`, which at most puts back a record that a host or this machine still has. Show its output to the user, above all the `undecided` lines. Never choose `--keep` or `--revoked` for a host yourself, and never run the command without `--dry-run` yourself: it removes every host from the Space, and only the user knows whom they had revoked.
 - Never delete `~/.config/kleya/spaces/<name>.access`. If a message says that it cannot be used, show it to the user.
-- Exit `1` from either command means that the change is in force and a step named on stderr is left. Repeat the command, which is safe.
+- Exit `1` from `kleya space revoke` or `kleya space rotate-keys` means that the change is in force and a step named on stderr is left. Repeat the command, which is safe. Exit `1` from `recover --lost-record --dry-run` means that something is lost or cannot be opened, and nothing was changed.
 - `kleya node revoke --spaces --json` lists each Space under `spaces` with an `outcome`. Report every one that is not `revoked`, with its reason; a `not-listed` Node can still hold a grant. With exit `74` stdout is empty and stderr says the same. Do not run the `kleya space revoke` commands that it prints without asking.
 
 ## Configuration (`~/.config/kleya/config.toml`)
@@ -228,7 +229,7 @@ Update the workstation first, then each paired Node with `kleya node update`, be
 | Code | Meaning | Action |
 |---|---|---|
 | `0` | Success | — |
-| `1` | Bootstrap user-data exceeds 16 KiB gzipped cap (or unverified commit in `verify-commit`, failing records or no complete snapshot in `space recover`, a step left after `space revoke` or `space rotate-keys`, a Space left after `node revoke --spaces`, or an unreadable record in `space members`) | Trim bootstrap inputs, inspect commit signature, show the failing records or lost files to the user, or repeat `space revoke` / `rotate-keys`. After `node revoke`, show the Spaces that stderr names, and ask before running a command for them |
+| `1` | Bootstrap user-data exceeds 16 KiB gzipped cap (or unverified commit in `verify-commit`, failing records, no complete snapshot or a lost access record in `space recover`, a step left after `space revoke` or `space rotate-keys`, a Space left after `node revoke --spaces`, or an unreadable record in `space members`) | Trim bootstrap inputs, inspect commit signature, show the failing records or lost files to the user, or repeat `space revoke` / `rotate-keys`. After `node revoke`, show the Spaces that stderr names, and ask before running a command for them |
 | `2` | Invalid config/flags, missing capability/provider, a plugin or capability Kleya does not publish, `cap update --node` or `node update` without a suitable local binary, destination exists without `--force`, a Space grant that was revoked or has expired, Space access records in conflict, or non-TTY `update` without `--yes` | Read stderr; run suggested `kleya cap enable` / `kleya node provider enable` or fix config |
 | `3` | Node, binding, default VPC, or subnet not found | Check `--region` / `kleya list` / `aws ec2 create-default-vpc` or set `subnet_id` |
 | `4` | Ambiguous handle | Disambiguate with the immutable provider ID (e.g. `i-...`) |

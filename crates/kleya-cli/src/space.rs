@@ -56,6 +56,7 @@ use tokio_util::sync::CancellationToken;
 use zeroize::Zeroizing;
 
 mod access;
+mod lost_record;
 mod node_access;
 mod owner;
 mod recover;
@@ -303,12 +304,24 @@ pub async fn run_space(
             ws,
             mark,
             accept_loss,
+            lost_record,
+            dry_run,
+            revoked,
+            keep,
         } => match ws {
             Some(ws) => {
                 let options = recover::LeaseOptions { mark, accept_loss };
                 recover::run_recover_lease(cfg, &name, &ws, options, cancel).await
             }
             None if copied => recover::run_recover_copied(cfg, &name, cancel).await,
+            None if lost_record => {
+                let options = lost_record::Options {
+                    dry_run,
+                    removed: revoked,
+                    keep,
+                };
+                lost_record::run_lost_record(cfg, &name, options, cancel).await
+            }
             None => recover::run_recover_check(cfg, &name, cancel).await,
         },
         SpaceCommand::Members { name, json } => access::run_members(cfg, &name, json, cancel).await,
@@ -488,7 +501,7 @@ fn mint_worker_authority(
     let ed_seed = Zeroizing::new(random_bytes::<32>().map_err(map_space_err)?);
     let member_kp =
         HybridSigningKeyPair::from_seeds(*mldsa_seed, *ed_seed).map_err(map_space_err)?;
-    let member = SpaceEndpointId::from_bytes(random_bytes::<32>().map_err(map_space_err)?);
+    let member = SpaceEndpointId::of_command(random_bytes::<16>().map_err(map_space_err)?);
     let grant = sign_space_grant(
         root,
         access,
@@ -929,8 +942,13 @@ async fn attach_space(
                 send_remote_space_ipc(cfg, binding, name.as_str(), &request, cancel).await?
             }
         };
+        let paired = match host {
+            AttachHost::Local => None,
+            AttachHost::Node(binding) => binding.node_endpoint.as_ref(),
+        };
+        check_enrolled(paired.map(kleya_core::IrohEndpointId::as_str), &enrolled)?;
         let (grant, request) = build_attach_grant_request(&owner, &current, enrolled, options)?;
-        if !grant.revocations.is_empty() && !has_warned {
+        if current.state.revocations().names(&grant.member) && !has_warned {
             let member = &grant.member;
             output::hint(format_args!(
                 "{member} was revoked from Space '{name}'; this gives it access again"
@@ -961,6 +979,21 @@ async fn attach_space(
         current = now;
     }
     Err(overtaken())
+}
+
+/// Refuse a host that names another endpoint than the one it was `paired` with. Its grant would
+/// be shown as that of someone else, and `kleya space revoke --node` would not end it.
+fn check_enrolled(paired: Option<&str>, enrolled: &SpaceIpcResponse) -> Result<()> {
+    let SpaceIpcResponse::EnrollInfo { endpoint_id, .. } = enrolled else {
+        return Ok(());
+    };
+    let is_other = paired.is_some_and(|paired| paired != endpoint_id.to_hex());
+    if is_other || endpoint_id.is_command() {
+        return Err(Error::Io(io::Error::other(format!(
+            "the host calls itself {endpoint_id}, which is not its endpoint; it was not attached"
+        ))));
+    }
+    Ok(())
 }
 
 /// Ask the local daemon of a Space for its keys, and start it if it does not answer.
@@ -1843,6 +1876,25 @@ mod tests {
         assert_eq!(recovered.domain_keys.k_wire_psk, expected.k_wire_psk);
         assert_eq!(recovered.root_public_key, *root.public_key());
         Ok(())
+    }
+
+    #[test]
+    fn a_host_is_attached_only_under_its_own_endpoint() {
+        let member = HybridSigningKeyPair::generate().unwrap();
+        let enrolled = |endpoint_id| SpaceIpcResponse::EnrollInfo {
+            endpoint_id,
+            member_public_key: member.public_key().clone(),
+            mlkem768_encaps_key_b64: String::new(),
+        };
+        let own = enrolled(SpaceEndpointId::from_bytes([0xBB; 32]));
+        let other = enrolled(SpaceEndpointId::from_bytes([0xBC; 32]));
+        let paired = "bb".repeat(32);
+        assert!(check_enrolled(Some(&paired), &own).is_ok());
+        let err = check_enrolled(Some(&paired), &other).unwrap_err();
+        assert_eq!(crate::exit_code::code_for(&err), 74);
+        assert!(check_enrolled(None, &other).is_ok());
+        let command = enrolled(SpaceEndpointId::of_command([1; 16]));
+        assert!(check_enrolled(None, &command).is_err());
     }
 
     #[test]
