@@ -10,8 +10,9 @@ use async_trait::async_trait;
 use space_core::{
     access::{read_lease, read_presence, AccessState, KnownAccess, MemberFinding},
     authority::{
-        seal_record, Accepted, NamedSnapshot, RecordAuthority, COMMIT_CERT_AAD, COMMIT_SIG_AAD,
-        GIT_LOCK_AAD, LEASE_AAD, OP_HEAD_AAD, PEER_PRESENCE_AAD, QUARANTINE_AAD, SLICE_ROOT_AAD,
+        put_record, seal_record, Accepted, NamedSnapshot, RecordAuthority, COMMIT_CERT_AAD,
+        COMMIT_SIG_AAD, GIT_LOCK_AAD, LEASE_AAD, OP_HEAD_AAD, PEER_PRESENCE_AAD, QUARANTINE_AAD,
+        SLICE_ROOT_AAD,
     },
     crypto::{
         open_credentials, s3_keys, seal_credentials, sign_commit_attestation,
@@ -36,7 +37,13 @@ use space_core::{
     record_time::RecordTime,
     RecordTimeReason, Result, SpaceError,
 };
-use std::{collections::BTreeMap, sync::Arc};
+use std::{
+    collections::BTreeMap,
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc,
+    },
+};
 
 const DAY: u64 = 86_400;
 const ISSUED: u64 = 1_760_000_000;
@@ -947,11 +954,33 @@ async fn a_verified_git_lock_can_end_early_and_an_expired_grant_cannot_take_one(
     assert_eq!(stored.etag, taken.etag());
 }
 
+/// What becomes of a read after a `PUT`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ReadBack {
+    Works,
+    Fails,
+    Hangs,
+}
+
 /// Store whose `PUT` never answers, or reports a conflict with its own first attempt.
 struct UnclearPut {
     inner: InMemoryObjectStore,
     stores: bool,
     answers: bool,
+    read_back: ReadBack,
+    was_put: AtomicBool,
+}
+
+impl UnclearPut {
+    fn new(stores: bool, answers: bool, read_back: ReadBack) -> Self {
+        Self {
+            inner: InMemoryObjectStore::new(Arc::new(FakeClock::new(MID))),
+            stores,
+            answers,
+            read_back,
+            was_put: AtomicBool::new(false),
+        }
+    }
 }
 
 #[async_trait]
@@ -960,6 +989,12 @@ impl ObjectStore for UnclearPut {
         self.inner.get(key).await
     }
     async fn get_record(&self, key: &str) -> Result<Option<StoredRecord>> {
+        match self.read_back {
+            _ if !self.was_put.load(Ordering::SeqCst) => {}
+            ReadBack::Works => {}
+            ReadBack::Fails => return Err(SpaceError::storage("test", "connection cut")),
+            ReadBack::Hangs => std::future::pending().await,
+        }
         self.inner.get_record(key).await
     }
     async fn get_if_changed(&self, key: &str, etag: Option<&str>) -> Result<Conditional> {
@@ -969,6 +1004,7 @@ impl ObjectStore for UnclearPut {
         self.inner.get_range(key, start, end).await
     }
     async fn put(&self, key: &str, body: Vec<u8>, condition: PutCondition) -> Result<String> {
+        self.was_put.store(true, Ordering::SeqCst);
         if self.stores {
             self.inner.put(key, body, condition).await?;
         }
@@ -993,11 +1029,7 @@ async fn an_unclear_put_counts_only_if_the_store_holds_the_same_record() {
     let digest = Blake3Digest::from_bytes([1; 32]);
     let (mode, vcs) = (LeaseMode::Strict, VcsMode::Git);
     for (stores, answers) in [(true, false), (false, false), (true, true), (false, true)] {
-        let store = UnclearPut {
-            inner: InMemoryObjectStore::new(Arc::new(FakeClock::new(MID))),
-            stores,
-            answers,
-        };
+        let store = UnclearPut::new(stores, answers, ReadBack::Works);
         let marks = InMemoryLeaseMarks::new();
         let mgr = WorkspaceLeaseManager::new(f.authority(&[]), &store, &marks);
         let started = tokio::time::Instant::now();
@@ -1009,6 +1041,64 @@ async fn an_unclear_put_counts_only_if_the_store_holds_the_same_record() {
         assert_eq!(marks.mark(&f.ws).unwrap().is_some(), stores);
         if let Ok(lease) = result {
             assert_eq!(mgr.fetch(&f.ws).await.unwrap().unwrap(), lease);
+        }
+    }
+}
+
+/// `Ok` if the write counts, otherwise whether the error says that something else is stored.
+async fn put_mine(
+    store: &UnclearPut,
+    condition: PutCondition,
+) -> std::result::Result<String, bool> {
+    let result = put_record(store, "key", b"mine".to_vec(), condition).await;
+    result.map_err(|err| match err {
+        SpaceError::PreconditionFailed { .. } => true,
+        SpaceError::Storage { .. } => {
+            assert!(err
+                .to_string()
+                .contains("it is not known whether 'key' was stored"));
+            false
+        }
+        other => panic!("unexpected error {other}"),
+    })
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_refused_put_is_a_refusal_only_if_the_store_shows_why() {
+    let (absent, any) = (PutCondition::IfNoneMatchStar, PutCondition::Unconditional);
+    let old = || PutCondition::IfMatch("old".into());
+
+    // An empty bucket refuses an update, but not a new object: that one may still arrive.
+    let empty = UnclearPut::new(false, true, ReadBack::Works);
+    assert_eq!(put_mine(&empty, old()).await, Err(true));
+    assert_eq!(put_mine(&empty, absent.clone()).await, Err(false));
+
+    let taken = UnclearPut::new(false, true, ReadBack::Works);
+    let theirs = taken.inner.put("key", b"theirs".to_vec(), any.clone());
+    let theirs = PutCondition::IfMatch(theirs.await.unwrap());
+    assert_eq!(put_mine(&taken, absent.clone()).await, Err(true));
+    assert_eq!(put_mine(&taken, old()).await, Err(true));
+    assert_eq!(put_mine(&taken, theirs).await, Err(false));
+    assert_eq!(put_mine(&taken, any.clone()).await, Err(false));
+    // A single request never leaves an object in several parts.
+    taken.inner.set_multipart("key", true).unwrap();
+    assert_eq!(put_mine(&taken, absent.clone()).await, Err(true));
+
+    for read_back in [ReadBack::Works, ReadBack::Fails, ReadBack::Hangs] {
+        for (stores, answers) in [(true, true), (true, false), (false, true), (false, false)] {
+            let store = UnclearPut::new(stores, answers, read_back);
+            if !stores {
+                let theirs = store.inner.put("key", b"theirs".to_vec(), any.clone());
+                theirs.await.unwrap();
+            }
+            let started = tokio::time::Instant::now();
+            let result = put_mine(&store, absent.clone()).await;
+            let context = format!("{stores} {answers} {read_back:?}: {result:?}");
+            let waits = u64::from(!answers) + u64::from(read_back == ReadBack::Hangs);
+            assert_eq!(started.elapsed().as_secs(), 60 * waits, "{context}");
+            let sees = read_back == ReadBack::Works;
+            assert_eq!(result.is_ok(), sees && stores, "{context}");
+            assert_eq!(result == Err(true), sees && answers && !stores, "{context}");
         }
     }
 }
@@ -1134,4 +1224,58 @@ async fn a_flush_goes_on_from_this_hosts_own_newer_lease_and_from_no_other() {
         .unwrap();
     assert_eq!(taken.lease().epoch, 2);
     assert_eq!(mgr.check_held(root, &lease).await.unwrap(), *lease);
+}
+
+/// A daemon goes on from the lease with which it took back a workspace that it had released, and
+/// from no other later lease, even one with its own holder and key.
+#[tokio::test]
+async fn only_a_lease_that_took_the_same_tree_back_is_this_hosts_own_later_one() {
+    let t = Leases::new();
+    let mgr = t.manager(&t.marks);
+    let (mode, vcs) = (LeaseMode::Strict, VcsMode::Git);
+    let digest = |n: u8| Blake3Digest::from_bytes([n; 32]);
+    let (root, ep) = (&t.f.root, t.f.endpoint);
+    let held = mgr
+        .create_initial(root, None, &t.f.ws, Some(ep), mode, vcs, digest(1))
+        .await
+        .unwrap();
+    let first = held.lease().epoch;
+    let other = IrohEndpointId::from_bytes([0xEE; 32]);
+    let cases = [
+        (2, ep, 1, true),
+        (2, ep, 9, false),
+        (2, other, 1, false),
+        (1, ep, 1, false),
+        (3, ep, 1, false),
+    ];
+    for (advanced, holder, tree, is_own) in cases {
+        let later = sign_workspace_lease(
+            root,
+            root.space_id(),
+            t.f.ws.clone(),
+            Some(holder),
+            Some(root.public_key().clone()),
+            first + advanced,
+            mode,
+            vcs,
+            digest(tree),
+            held.lease().updated_at + 1,
+            None,
+        )
+        .unwrap();
+        let bytes = seal_record(&t.f.keys, LEASE_AAD, &later).unwrap();
+        let any = PutCondition::Unconditional;
+        t.store.put(&t.key(), bytes, any).await.unwrap();
+        let context = format!("{advanced} epochs later, tree {tree}, {holder:?}");
+        // Finding the lease of another holder raises the mark, which the next case must not see.
+        let marks = InMemoryLeaseMarks::new();
+        let mgr = t.manager(&marks);
+        let found = mgr.check_held(root, &held).await.unwrap();
+        assert_eq!(found != held, is_own, "{context}");
+        assert_eq!(
+            mgr.is_taken(root, &held).await.unwrap(),
+            !is_own,
+            "{context}"
+        );
+    }
 }

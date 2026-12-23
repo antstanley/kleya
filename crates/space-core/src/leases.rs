@@ -85,7 +85,8 @@ pub enum FlushOutcome {
         lease: Box<AcceptedLease>,
     },
     /// Nothing was written, because an earlier update by this daemon had taken effect without
-    /// its knowledge. The next attempt replaces that lease.
+    /// its knowledge, or an earlier [`WorkspaceLeaseManager::reattach`], whose lease has a newer
+    /// epoch. The next attempt replaces that lease.
     OwnUpdate {
         /// Lease now stored.
         lease: Box<AcceptedLease>,
@@ -156,7 +157,8 @@ impl FlushStart {
 enum StoredLease {
     /// The object this daemon wrote or read last.
     Held,
-    /// This daemon's lease of the same epoch, but another object than the one it knows.
+    /// This daemon's lease of the same epoch, but another object than the one it knows. Or the
+    /// one with which it took the workspace back after its own release of the held lease.
     OwnUpdate(AcceptedLease),
     /// A release of the held lease, signed by this daemon.
     OwnRelease(AcceptedLease),
@@ -256,7 +258,8 @@ impl<'a> WorkspaceLeaseManager<'a> {
     /// or a newer one, and return the lease that the flush is to replace.
     ///
     /// A missing or older lease fails here. An update by this daemon whose answer was lost is
-    /// returned in place of `held`, because its `ETag` is the one to replace. Its mark is not
+    /// returned in place of `held`, because its `ETag` is the one to replace. It has a newer
+    /// epoch if it is the end of an unanswered [`WorkspaceLeaseManager::reattach`]. Its mark is not
     /// saved: nothing has confirmed yet that its snapshot will last. Any other newer lease is
     /// dealt with by the flush, so `held` is returned.
     pub async fn check_held(
@@ -266,7 +269,8 @@ impl<'a> WorkspaceLeaseManager<'a> {
     ) -> Result<AcceptedLease> {
         match self.compare_with_held(signer, held).await? {
             StoredLease::OwnUpdate(own) => {
-                assert_eq!(own.lease().epoch, held.lease().epoch);
+                assert_eq!(own.lease().holder, held.lease().holder);
+                assert!(own.lease().epoch >= held.lease().epoch);
                 Ok(own)
             }
             StoredLease::Held | StoredLease::OwnRelease(_) | StoredLease::Other(_) => {
@@ -353,10 +357,11 @@ impl<'a> WorkspaceLeaseManager<'a> {
         let authority = &self.authority;
         let (id, root) = (&authority.space_id, authority.root_public_key);
         verify_workspace_lease(&lease, id, root, authority.revocations(), &signed_at).ok()?;
-        let updated = lease.epoch == current.epoch && lease.holder == current.holder;
-        let released = lease.holder.is_none()
-            && lease.epoch.checked_sub(1) == Some(current.epoch)
-            && lease.root_snapshot == current.root_snapshot;
+        let advanced = lease.epoch.checked_sub(current.epoch)?;
+        let is_held = lease.holder == current.holder;
+        let same_tree = lease.root_snapshot == current.root_snapshot;
+        let updated = is_held && (advanced == 0 || advanced == REATTACH_EPOCHS && same_tree);
+        let released = lease.holder.is_none() && advanced == 1 && same_tree;
         let own = AcceptedLease::written(lease, stored.etag.clone());
         match (updated, released) {
             (true, _) => Some(StoredLease::OwnUpdate(own)),
@@ -810,6 +815,10 @@ fn next_epoch(current: u64) -> Result<u64> {
             reason: "workspace lease epoch overflow".into(),
         })
 }
+
+/// Epochs between a held lease and the one that takes the workspace back after its release: one
+/// for the release, and one for the new lease.
+const REATTACH_EPOCHS: u64 = 2;
 
 /// Validity of the record that releases `refs/git_lock.sealed`, in seconds. A lock must expire
 /// after it was acquired, so this is the shortest.

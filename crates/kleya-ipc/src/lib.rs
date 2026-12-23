@@ -18,7 +18,7 @@ pub mod protocol;
 pub mod socket;
 pub mod trust;
 
-pub use frame::{read_frame, read_frame_after, write_frame, BusClient, FRAME_MAX};
+pub use frame::{read_frame, read_frame_after, write_frame, BusClient, FrameReader, FRAME_MAX};
 pub use paths::{
     capability_socket_path, ensure_capability_socket_dir, ensure_private_dir, resolve_runtime_dir,
     socket_path_fits, CAP_SOCKETS_SUBDIR, KLEYAD_SOCKET_NAME, KLEYAD_STREAMS_SOCKET_NAME,

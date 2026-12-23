@@ -612,9 +612,10 @@ impl Planner<'_> {
         let grant = Some(lock.grant.clone());
         let written = leases.publish_recovered(signer, grant, recovered).await;
         let written = written.map_err(|err| match err {
-            SpaceError::PreconditionFailed { .. } | SpaceError::AlreadyExists { .. } => {
-                changed(&["the stored lease"])
-            }
+            // Another host may have replaced what a first attempt of this write had stored.
+            SpaceError::PreconditionFailed { .. } | SpaceError::AlreadyExists { .. } => unsettled(
+                "the stored lease has changed since the question was asked. Run the command again",
+            ),
             other => other,
         })?;
         let mark = plan.evidence.mark;

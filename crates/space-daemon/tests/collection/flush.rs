@@ -353,6 +353,51 @@ async fn a_release_whose_answer_was_lost_is_not_a_fence() {
     }
 }
 
+/// The daemon takes a workspace back that it had released, and does not hear that this worked.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_workspace_that_was_taken_back_without_an_answer_is_not_a_fence() {
+    let (lab, host) = flushed_host(0xCA).await;
+    host.write(FILE, &content(2)).await;
+    cut_after_lease(&host.line, 2);
+    let failed = host.unmount().await;
+    assert!(matches!(failed, SpaceIpcResponse::Error { .. }));
+    let released = lab.stored_lease().await.unwrap();
+    assert_eq!(released.holder, None);
+
+    // The flush is refused because of the release. The lease that takes the workspace back
+    // arrives, but the store refuses its repetition and cannot be asked why.
+    let leases = AtomicU32::new(0);
+    host.line.before_each(move |request| {
+        let is_lease = request.is(Op::Put, "leases/");
+        let earlier = leases.fetch_add(u32::from(is_lease), Ordering::SeqCst);
+        async move {
+            match (earlier, is_lease) {
+                (0, _) | (1, false) => Act::Go,
+                (1, true) => Act::RefuseRepetition,
+                _ => Act::Fail,
+            }
+        }
+    });
+    host.write(FILE, &content(3)).await;
+    host.flush().await.unwrap_err();
+    host.line.clear();
+    let own = lab.stored_lease().await.unwrap();
+    assert_eq!(own.holder, Some(host.endpoint()));
+    assert_eq!(own.epoch, released.epoch + 1);
+    assert_eq!(host.leased().await, std::slice::from_ref(&lab.ws));
+
+    // The new epoch gets its own certificate for commits.
+    let certificates = lab.keys("commits/certs/").await.len();
+    host.write(FILE, &content(4)).await;
+    host.flush().await.unwrap();
+    assert_eq!(lab.keys("commits/certs/").await.len(), certificates + 1);
+    assert_eq!(lab.committed_files().await, Ok(only(&content(4))));
+    assert_eq!(lab.stored_lease().await.unwrap().epoch, own.epoch);
+    assert_eq!(host.unmount().await, SpaceIpcResponse::Ok);
+    assert_eq!(lab.keys("quarantine/").await, Vec::<String>::new());
+    host.stop().await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_late_commit_before_a_crash_is_refused_and_can_be_repaired() {
     let (lab, mut host) = flushed_host(0xC9).await;

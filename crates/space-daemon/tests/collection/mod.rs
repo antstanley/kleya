@@ -86,6 +86,8 @@ enum Act {
     Fail,
     /// It takes effect, but its answer is lost.
     LoseAnswer,
+    /// It takes effect, and the store refuses its repetition by the client.
+    RefuseRepetition,
     /// It takes effect at once, and its answer comes after this many seconds.
     AnswerAfter(u64),
 }
@@ -170,6 +172,12 @@ impl Line {
             Act::Go => request.await,
             Act::Fail => Err(cut()),
             Act::LoseAnswer => request.await.and(Err(cut())),
+            Act::RefuseRepetition => {
+                let key = key.to_owned();
+                request
+                    .await
+                    .and(Err(SpaceError::PreconditionFailed { key }))
+            }
             Act::AnswerAfter(seconds) => {
                 let answer = request.await;
                 tokio::time::sleep(Duration::from_secs(seconds)).await;

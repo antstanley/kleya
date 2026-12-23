@@ -6,6 +6,7 @@ use space_core::{
     model::worker::{LeaseFailureReason, PlanSource},
 };
 use space_daemon::service::error_code;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 /// A workspace whose lease names its second snapshot. Each file has its own packlet.
 struct Damaged {
@@ -532,6 +533,41 @@ async fn recover_changes_nothing_on_store_errors() {
         }
     }
 
+    d.host.stop().await;
+}
+
+/// The store took the lease of the repair, another host replaced it at once, and then the store
+/// refused the repetition of the request. The repair must not say that it changed nothing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_repair_whose_lease_was_replaced_at_once_does_not_deny_the_change() {
+    let d = Damaged::new(0xDE).await;
+    let lab = &d.lab;
+    lab.delete(&s3_keys::snapshot(&d.second)).await;
+    let options = Options::default();
+    let confirmed = Some(lab.plan(options).await.confirmed());
+    let line = lab.line();
+    let (disk, stored) = (Arc::clone(&lab.disk), Arc::new(AtomicBool::new(false)));
+    line.before_each(move |request| {
+        let is_lease = request.is(Op::Put, "leases/");
+        let is_next = stored.swap(is_lease, Ordering::SeqCst);
+        let disk = Arc::clone(&disk);
+        async move {
+            if is_lease {
+                return Act::RefuseRepetition;
+            }
+            if is_next {
+                let key = disk.list("leases/").await.unwrap()[0].key.clone();
+                let any = PutCondition::Unconditional;
+                disk.put(&key, b"another".to_vec(), any).await.unwrap();
+            }
+            Act::Go
+        }
+    });
+    let applied = lab.ask_over(&line, lab.operator.path(), options, confirmed);
+    let reason = worker_io(&applied.await.unwrap_err());
+    assert!(reason.contains("the stored lease has changed"), "{reason}");
+    assert!(!reason.contains("nothing was changed"), "{reason}");
+    assert_eq!(line.count(Op::Put, "leases/"), 1);
     d.host.stop().await;
 }
 

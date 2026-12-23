@@ -6,7 +6,9 @@
 //! dial uses its own bus connection on which the remote listener never opens streams back.
 //! This keeps request replies and asynchronous notifications unambiguous on every socket.
 
-use crate::limits::{DAEMON_REVISION, UNSOLICITED_BUS_FRAMES_MAX};
+use crate::limits::{
+    DAEMON_REVISION, KLEYAD_FAREWELL_TIMEOUT, STREAM_OPEN_TIMEOUT, UNSOLICITED_BUS_FRAMES_MAX,
+};
 use kleya_core::{AlpnName, CapabilityName, IpcVersion};
 use kleya_ipc::{
     claim_stream, BusClient, BusClientKind, BusHello, BusRequest, BusResponse,
@@ -17,8 +19,11 @@ use space_core::{
     model::{Blake3Digest, IrohEndpointId, SpaceName},
     Result, SpaceError,
 };
-use std::path::{Path, PathBuf};
-use tokio::net::UnixStream;
+use std::{
+    path::{Path, PathBuf},
+    sync::Arc,
+};
+use tokio::{net::UnixStream, sync::Mutex};
 
 /// Paths to the local `kleyad` control and stream-bridge sockets.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -172,7 +177,7 @@ pub async fn report_authenticated(sockets: &KleyadSockets, session_id: &str) -> 
     }
 }
 
-/// Close inbound sessions on `kleyad`. Those that it has closed already are skipped.
+/// Close sessions on `kleyad`. Those that it has closed already are skipped.
 pub async fn close_sessions(sockets: &KleyadSockets, session_ids: Vec<String>) -> Result<()> {
     if session_ids.is_empty() {
         return Ok(());
@@ -190,7 +195,10 @@ pub async fn close_sessions(sockets: &KleyadSockets, session_ids: Vec<String>) -
 /// Outbound `kleya/space/1` QUIC session owned by a dedicated bus connection.
 pub struct DialedSession {
     client: BusClient,
-    streams_socket: PathBuf,
+    sockets: KleyadSockets,
+    /// Whether an answer to an earlier request may still arrive on `client`, where the next
+    /// request would take it for its own. Such a session opens no more streams.
+    out_of_step: bool,
     /// `kleyad` session handle.
     pub session_id: String,
     /// Authenticated remote transport endpoint (untrusted until the inner handshake).
@@ -238,7 +246,8 @@ impl DialedSession {
         }
         Ok(Self {
             client,
-            streams_socket: sockets.streams.clone(),
+            sockets: sockets.clone(),
+            out_of_step: false,
             session_id,
             peer: opened,
             channel_binding: from_bus_digest(&channel_binding)?,
@@ -247,15 +256,38 @@ impl DialedSession {
 
     /// Open a new role-tagged bidirectional stream and claim it on `kleyad-streams.sock`,
     /// ignoring any unsolicited inbound stream notifications sent by a misbehaving peer.
+    ///
+    /// A peer that lets this host open no more streams holds up the answer of `kleyad`. After
+    /// `STREAM_OPEN_TIMEOUT` the session is closed, because the answer could still come.
     pub async fn open_bi(&mut self, role: u8) -> Result<UnixStream> {
-        self.client
-            .send(&BusRequest::OpenStream {
-                session_id: self.session_id.clone(),
-                direction: StreamDirection::Bi,
-                role: Some(role),
-            })
-            .await
-            .map_err(|e| bus_err(&e))?;
+        if self.out_of_step {
+            return Err(SpaceError::Io(std::io::Error::other(
+                "the peer session was given up, because a stream did not open",
+            )));
+        }
+        let opening = tokio::time::timeout(STREAM_OPEN_TIMEOUT, self.exchange_and_claim(role));
+        let opened = opening.await.unwrap_or_else(|_| {
+            let late = "a stream to the peer did not open in time";
+            let late = std::io::Error::new(std::io::ErrorKind::TimedOut, late);
+            Err(SpaceError::Io(late))
+        });
+        if self.out_of_step {
+            self.close().await;
+        }
+        opened
+    }
+
+    /// Ask for a stream and claim it. Dropped or failed before the answer, this leaves the
+    /// session out of step.
+    async fn exchange_and_claim(&mut self, role: u8) -> Result<UnixStream> {
+        assert!(!self.out_of_step);
+        self.out_of_step = true;
+        let request = BusRequest::OpenStream {
+            session_id: self.session_id.clone(),
+            direction: StreamDirection::Bi,
+            role: Some(role),
+        };
+        self.client.send(&request).await.map_err(|e| bus_err(&e))?;
         for _ in 0..UNSOLICITED_BUS_FRAMES_MAX {
             let resp = self.client.recv().await.map_err(|e| bus_err(&e))?;
             match resp {
@@ -266,14 +298,18 @@ impl DialedSession {
                     claim_token,
                     ..
                 } if session_id == self.session_id && got_role == role => {
-                    return claim_stream(&self.streams_socket, &claim_token)
+                    self.out_of_step = false;
+                    return claim_stream(&self.sockets.streams, &claim_token)
                         .await
                         .map_err(|e| bus_err(&e));
                 }
                 BusResponse::StreamReady { role: None, .. } => {
                     // Discard unsolicited inbound stream notification on an outbound dial socket.
                 }
-                other => return Err(unexpected(&other)),
+                other => {
+                    self.out_of_step = !matches!(other, BusResponse::Error { .. });
+                    return Err(unexpected(&other));
+                }
             }
         }
         Err(SpaceError::Io(std::io::Error::other(
@@ -282,13 +318,49 @@ impl DialedSession {
     }
 
     /// Close the QUIC session on `kleyad` (best effort).
-    pub async fn close(&mut self) {
-        let _ = self
-            .client
-            .request(&BusRequest::CloseSession {
-                session_id: self.session_id.clone(),
-            })
-            .await;
+    ///
+    /// That takes a connection of its own: `kleyad` reads no further request on the one of the
+    /// session while a stream does not open, which this ends.
+    pub async fn close(&self) {
+        let closing = close_sessions(&self.sockets, vec![self.session_id.clone()]);
+        let _ = tokio::time::timeout(KLEYAD_FAREWELL_TIMEOUT, closing).await;
+    }
+}
+
+/// A [`DialedSession`] on which several tasks open streams, one after another.
+///
+/// All of them use its one connection to `kleyad`. Each exchange runs to its end or its time
+/// limit even if the task that wants the stream is dropped, or the next one would read the rest
+/// of its answer.
+pub struct SharedSession {
+    session: Arc<Mutex<DialedSession>>,
+    session_id: String,
+}
+
+impl SharedSession {
+    /// Share `session`.
+    #[must_use]
+    pub fn new(session: DialedSession) -> Self {
+        Self {
+            session_id: session.session_id.clone(),
+            session: Arc::new(Mutex::new(session)),
+        }
+    }
+
+    /// `kleyad` session handle, with which [`close_sessions`] ends the session at any time, also
+    /// while a stream does not open.
+    #[must_use]
+    pub fn session_id(&self) -> &str {
+        &self.session_id
+    }
+
+    /// [`DialedSession::open_bi`], as soon as the streams asked for earlier are open.
+    pub async fn open_bi(&self, role: u8) -> Result<UnixStream> {
+        let mut session = Arc::clone(&self.session).lock_owned().await;
+        let opening = tokio::spawn(async move { session.open_bi(role).await });
+        opening
+            .await
+            .map_err(|e| SpaceError::Io(std::io::Error::other(e)))?
     }
 }
 
@@ -298,4 +370,159 @@ pub fn descriptor_route_key(desc: &CapabilityDescriptor) -> Result<Option<Blake3
         .as_ref()
         .map(|rk| from_bus_digest(rk).map(Blake3Digest::from_bytes))
         .transpose()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use kleya_ipc::{read_frame, write_frame, PrivateUnixListener, StreamClaimToken};
+    use std::time::Duration;
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+    /// Read a request for a stream, and encode the answer that names the token `number`.
+    async fn answer_to_next(kleyad: &mut UnixStream, number: u8) -> Vec<u8> {
+        let asked: BusRequest = read_frame(kleyad).await.unwrap();
+        assert!(matches!(asked, BusRequest::OpenStream { .. }), "{asked:?}");
+        let ready = BusResponse::StreamReady {
+            session_id: "session".into(),
+            stream_id: u64::from(number),
+            direction: StreamDirection::Bi,
+            role: Some(1),
+            claim_token: StreamClaimToken::from_bytes(&[number; 32]),
+        };
+        let mut answer = Vec::new();
+        write_frame(&mut answer, &ready).await.unwrap();
+        answer
+    }
+
+    /// `kleyad` with one session, whose own connection the test answers itself.
+    struct Kleyad {
+        _dir: tempfile::TempDir,
+        sockets: KleyadSockets,
+        session: DialedSession,
+        connection: UnixStream,
+    }
+
+    impl Kleyad {
+        fn new() -> Self {
+            let dir = tempfile::tempdir().unwrap();
+            let run_dir = dir.path().join("run");
+            kleya_ipc::ensure_private_dir(&run_dir).unwrap();
+            let sockets = KleyadSockets::in_run_dir(&run_dir);
+            let (near, connection) = UnixStream::pair().unwrap();
+            let session = DialedSession {
+                client: BusClient::from_stream(near),
+                sockets: sockets.clone(),
+                out_of_step: false,
+                session_id: "session".into(),
+                peer: IrohEndpointId::from_bytes([1; 32]),
+                channel_binding: [2; 32],
+            };
+            Self {
+                _dir: dir,
+                sockets,
+                session,
+                connection,
+            }
+        }
+    }
+
+    /// Accept a connection that asks to close the session, and confirm that.
+    async fn close_request(control: &PrivateUnixListener) {
+        let mut stream = control.accept().await;
+        let _: BusHello = read_frame(&mut stream).await.unwrap();
+        let asked: BusRequest = read_frame(&mut stream).await.unwrap();
+        let session_id = "session".to_owned();
+        assert_eq!(asked, BusRequest::CloseSession { session_id });
+        write_frame(&mut stream, &BusResponse::Ok).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_dropped_request_for_a_stream_does_not_spoil_the_next_one() {
+        let mut kleyad = Kleyad::new();
+        let listener = PrivateUnixListener::bind(kleyad.sockets.streams.clone()).unwrap();
+        // Each stream begins with the number of the token that claimed it.
+        let bridge = tokio::spawn(async move {
+            loop {
+                let mut stream = listener.accept().await;
+                let mut token = [0; 32];
+                stream.read_exact(&mut token).await.unwrap();
+                // Nobody may be left to read it.
+                let _ = stream.write_all(&[0, token[0]]).await;
+            }
+        });
+        let session = SharedSession::new(kleyad.session);
+        let kleyad = &mut kleyad.connection;
+
+        for cut in [0, 2, 4, 9] {
+            let answer = tokio::select! {
+                _ = session.open_bi(1) => panic!("there was no whole answer"),
+                answer = async {
+                    let answer = answer_to_next(kleyad, 1).await;
+                    kleyad.write_all(&answer[..cut]).await.unwrap();
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                    answer
+                } => answer,
+            };
+            kleyad.write_all(&answer[cut..]).await.unwrap();
+            let second = async {
+                let answer = answer_to_next(kleyad, 2).await;
+                kleyad.write_all(&answer).await.unwrap();
+            };
+            let both = async { tokio::join!(session.open_bi(1), second).0 };
+            let opened = tokio::time::timeout(Duration::from_secs(10), both).await;
+            let mut stream = opened.unwrap().unwrap();
+            assert_eq!(stream.read_u8().await.unwrap(), 2, "{cut}");
+        }
+        bridge.abort();
+    }
+
+    /// The peer lets this host open no more streams, so `kleyad` does not answer.
+    #[tokio::test(start_paused = true)]
+    async fn a_stream_that_never_opens_ends_the_session_and_holds_nobody_up() {
+        let mut kleyad = Kleyad::new();
+        let control = PrivateUnixListener::bind(kleyad.sockets.control.clone()).unwrap();
+        let session = SharedSession::new(kleyad.session);
+        let started = tokio::time::Instant::now();
+        // The first is dropped at once, and its exchange goes on. Two more wait for that.
+        let dropped = tokio::time::timeout(Duration::from_secs(1), session.open_bi(1)).await;
+        assert!(dropped.is_err());
+        let closed = close_request(&control);
+        let (first, second, ()) = tokio::join!(session.open_bi(1), session.open_bi(1), closed);
+        assert!(first.is_err() && second.is_err());
+        let waited = started.elapsed();
+        assert!(waited >= STREAM_OPEN_TIMEOUT, "{waited:?}");
+        assert!(waited < STREAM_OPEN_TIMEOUT + KLEYAD_FAREWELL_TIMEOUT);
+
+        // The answer that comes after all is not taken for the one to a later request.
+        let answer = answer_to_next(&mut kleyad.connection, 1).await;
+        kleyad.connection.write_all(&answer).await.unwrap();
+        let refused = session.open_bi(1).await.unwrap_err();
+        assert!(refused.to_string().contains("given up"), "{refused}");
+    }
+
+    #[tokio::test]
+    async fn a_refused_stream_does_not_end_the_session_but_a_wrong_answer_does() {
+        let refused = BusResponse::Error {
+            code: kleya_ipc::BusErrorCode::Io,
+            reason: "refused".into(),
+        };
+        for (answer, ends) in [(refused, false), (BusResponse::Ok, true)] {
+            let Kleyad {
+                _dir,
+                sockets,
+                mut session,
+                mut connection,
+            } = Kleyad::new();
+            let control = PrivateUnixListener::bind(sockets.control).unwrap();
+            write_frame(&mut connection, &answer).await.unwrap();
+            if ends {
+                let (opened, ()) = tokio::join!(session.open_bi(1), close_request(&control));
+                opened.unwrap_err();
+            } else {
+                session.open_bi(1).await.unwrap_err();
+            }
+            assert_eq!(session.out_of_step, ends);
+        }
+    }
 }

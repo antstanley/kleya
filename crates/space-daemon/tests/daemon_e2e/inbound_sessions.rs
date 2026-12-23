@@ -9,9 +9,9 @@ use space_core::{
 };
 use space_daemon::{
     access::CurrentAccess,
-    bus::{close_sessions, report_authenticated, DialedSession},
+    bus::{close_sessions, report_authenticated, DialedSession, SharedSession},
     limits::{HANDSHAKE_TIMEOUT, INBOUND_SESSIONS_MAX},
-    wire::{dialer_handshake, PeerAuth, SessionCrypto, ROLE_CONTROL},
+    wire::{dialer_handshake, PeerAuth, SessionCrypto, ROLE_CONTROL, ROLE_FETCH_CHUNKS},
 };
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
@@ -226,6 +226,26 @@ async fn failed_handshake_closes_the_connection_on_kleyad() {
     pair.stop().await;
 }
 
+/// A peer lets a host that is not authenticated open one stream, so the second one stays open in
+/// `kleyad`, which reads no other request on that connection meanwhile.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_session_whose_stream_does_not_open_can_be_closed() {
+    let pair = Pair::start().await;
+    let (session, _stream) = pair.dial().await.unwrap();
+    pair.sessions(1).await;
+    let session = SharedSession::new(session);
+    let id = session.session_id().to_owned();
+    let mut opening = std::pin::pin!(session.open_bi(ROLE_FETCH_CHUNKS));
+    let limit = Duration::from_millis(500);
+    assert!(tokio::time::timeout(limit, &mut opening).await.is_err());
+
+    close_sessions(&pair.sockets(), vec![id]).await.unwrap();
+    let ended = tokio::time::timeout(PROMPT, opening).await;
+    assert!(ended.unwrap().is_err());
+    pair.sessions(0).await;
+    pair.stop().await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn session_beyond_a_full_table_is_closed_on_kleyad() {
     let pair = Pair::start().await;
@@ -241,7 +261,7 @@ async fn session_beyond_a_full_table_is_closed_on_kleyad() {
     pair.sessions(INBOUND_SESSIONS_MAX).await;
 
     // The place of a session that ends is free again.
-    let (mut session, _stream, _crypto) = open.pop().unwrap();
+    let (session, _stream, _crypto) = open.pop().unwrap();
     session.close().await;
     pair.authenticated(INBOUND_SESSIONS_MAX - 1).await;
     assert!(pair.join_answered(&member).await.is_ok());

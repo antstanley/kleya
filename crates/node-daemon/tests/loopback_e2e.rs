@@ -122,6 +122,58 @@ async fn open_ready_session(
     (conn, tx, rx)
 }
 
+/// Start `script` on a terminal, and return its input and output.
+async fn start_on_terminal(
+    conn: &iroh::endpoint::Connection,
+    tx: &mut iroh::endpoint::SendStream,
+    (id, script): (u64, &str),
+) -> (iroh::endpoint::SendStream, iroh::endpoint::RecvStream) {
+    let argv = ["/bin/sh", "-c", script].map(str::to_owned).to_vec();
+    let request = NodeRequest::Run {
+        argv: RemoteArgv::new(argv).unwrap(),
+        pty: Some(TerminalSize { rows: 24, cols: 80 }),
+        term: None,
+        zstd: false,
+    };
+    let start = NodeFrame::Start {
+        id: op_id(id),
+        request,
+    };
+    write_frame(tx, &start).await.unwrap();
+    let input = open_role_uni(conn, StreamRole::Input).await;
+    (input, accept_role_uni(conn, StreamRole::Output).await)
+}
+
+/// The controller does not know yet that the process has ended when its terminal changes size.
+/// That must not end the session, which still has to take the next request.
+async fn resize_around_the_end_of_a_process(ctrl: &iroh::Endpoint, node: iroh::EndpointAddr) {
+    let (conn, mut tx, mut rx) = open_ready_session(ctrl, node).await;
+    let (mut input, mut output) = start_on_terminal(&conn, &mut tx, (60, "read line")).await;
+    let size = TerminalSize {
+        rows: 40,
+        cols: 120,
+    };
+    let mut resize = Vec::new();
+    write_frame(&mut resize, &NodeFrame::Resize { size })
+        .await
+        .unwrap();
+    let (first, second) = resize.split_at(7);
+    tx.write_all(first).await.unwrap();
+    // The node has to be waiting for the rest when the process ends.
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    input.write_all(b"\n").await.unwrap();
+    output.read_to_end(1024 * 1024).await.unwrap();
+    let finished = NodeFrame::Finished { status: 0 };
+    assert_eq!(read_frame::<_, NodeFrame>(&mut rx).await.unwrap(), finished);
+
+    tx.write_all(second).await.unwrap();
+    let (_input, mut output) = start_on_terminal(&conn, &mut tx, (61, "echo again")).await;
+    let printed = output.read_to_end(1024 * 1024).await.unwrap();
+    assert!(String::from_utf8_lossy(&printed).contains("again"));
+    assert_eq!(read_frame::<_, NodeFrame>(&mut rx).await.unwrap(), finished);
+    conn.close(0u32.into(), b"done");
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn full_loopback_kleyad_plus_noded_lifecycle() {
     let tmp = tempfile::tempdir_in("/tmp").unwrap();
@@ -461,6 +513,9 @@ async fn full_loopback_kleyad_plus_noded_lifecycle() {
         );
         conn.close(0u32.into(), b"done");
     }
+
+    // 4f2. A Resize that arrives in two parts, before and after the end of the process
+    resize_around_the_end_of_a_process(&ctrl_ep, node_addr.clone()).await;
 
     // 4g. Store + Fetch with --resume prefix verification
     {

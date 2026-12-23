@@ -140,6 +140,27 @@ impl<'a> AccessContext<'a> {
         Ok(record.filter(|record| record.key_id() == named))
     }
 
+    /// Fail unless `record`, whose write was refused, has never been in force.
+    ///
+    /// The store's client repeats a write whose answer is lost. If the first attempt arrived and
+    /// another machine has replaced the record since, the repetition is refused as well.
+    async fn check_not_stored(&self, record: &VerifiedAccess) -> Result<()> {
+        let unclear = |why: String| {
+            let reason = format!("the new access record may have been in force: {why}");
+            SpaceError::storage("object-store", std::io::Error::other(reason))
+        };
+        let read = self.read_records(None).await;
+        let stored = read.map_err(|err| unclear(err.to_string()))?;
+        if stored.access.record().is_none() {
+            return Err(unclear("the store has no valid one now".into()));
+        }
+        let heads = AccessHeads::join(None, stored.access.record(), &stored.held, &self.keys);
+        if heads.includes(&record.key_id()) {
+            return Err(unclear("the stored one follows it".into()));
+        }
+        Ok(())
+    }
+
     /// Bring the store in line with `heads`: put the only record back if the store lacks it, or
     /// keep this machine's own copy under `access-held/` while there is a conflict.
     ///
@@ -427,6 +448,7 @@ pub(super) async fn access_replace(
             Ok(publisher.finish(etag, missing, &signer, lock).await)
         }
         Err(SpaceError::PreconditionFailed { .. } | SpaceError::AlreadyExists { .. }) => {
+            context.check_not_stored(&record).await?;
             Ok(access_changed(&current))
         }
         Err(err) => Err(err),

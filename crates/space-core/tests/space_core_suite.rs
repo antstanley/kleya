@@ -487,6 +487,14 @@ async fn own_lease_writes_do_not_fence(
         .unwrap();
     assert_eq!(again.lease().epoch, first.lease().epoch + 2);
     assert_eq!(again.lease().holder, Some(endpoint));
+    // Without its answer, the daemon still knows only the lease that it had released.
+    let FlushOutcome::OwnUpdate { lease: taken_back } = flush((*first).clone(), 3).await.unwrap()
+    else {
+        panic!("expected the lease that took the workspace back");
+    };
+    assert_eq!(*taken_back, again);
+    assert_eq!(mgr.check_held(signer, &first).await.unwrap(), again);
+    assert!(!mgr.is_taken(signer, &first).await.unwrap());
 
     let late = LateWriter {
         first: *first,
