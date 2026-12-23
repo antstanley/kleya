@@ -81,7 +81,7 @@ kleya space init work \
 ```
 
 What `init` does:
-1. Generates a hybrid `ML-DSA-65 + Ed25519` root signing keypair (`space_id = BLAKE3(root_public_key)`), a 32-byte Space Master AEAD key, and a local cache salt.
+1. Generates a hybrid `ML-DSA-65 + Ed25519` root signing keypair (`space_id = BLAKE3(root_public_key)`) and a 32-byte Space Master AEAD key.
 2. Saves `~/.config/kleya/spaces/work.json` (`0600`) and stores the root `KeyEnvelope` (`< 400` bytes JSON) in the selected `--key-store`:
    - `file` *(default)*: written directly by `space init` to `~/.config/kleya/spaces/<name>.key` (`0600` in a `0700` directory)
    - `macos-keychain` *(macOS only)*: written directly by `space init` as a generic password under service `dev.kleya.space.<name>`, account `<space_id>`
@@ -317,7 +317,7 @@ kleya space verify-commit work HEAD --json
 
 Exits `0` if verified, `1` if verification fails.
 
-Commits can be signed while the store is unreachable. Their attestations wait on the host and must reach the store within five minutes of the signing certificate's expiry, which is at most that of the grant. They are uploaded before the next flush. If the daemon stops first, for example after `kleya space unmount --offline`, they are lost. A commit without a stored attestation is not verified; sign it again under the current lease.
+Commits can be signed while the store is unreachable. Their attestations wait on the host and must reach the store within five minutes of the signing certificate's expiry, which is at most that of the grant. They are uploaded before the next flush. If the daemon stops first, they stay in the [local store](#what-stays-on-a-host) until the Space is mounted again, which can be too late for them to count. A commit without a stored attestation is not verified; sign it again under the current lease.
 
 ## Space credentials (`kleya space creds`)
 
@@ -365,12 +365,12 @@ Each Space caches the file content it has fetched, encrypted, up to `cache_max_g
 
 If another host takes over a workspace (`kleya space ws attach <space> <ws> --takeover`), S3 conditional writes (`If-Match`) reject the old holder's stale epoch with `HTTP 412 Precondition Failed`:
 
-1. `kleya-spaced` fences the workspace immediately, switches it read-only (`ROFS`), and surfaces `Error::LeaseFenced` (**exit code `75`**) to `kleya`.
+1. `kleya-spaced` stores what open files still have in the kernel's cache, switches the workspace read-only (`ROFS`), and surfaces `Error::LeaseFenced` (**exit code `75`**) to `kleya`.
 2. Any unflushed dirty local edits are preserved safely under the read-only recovery tree:
    ```text
    <mountpoint>/ws/.quarantine/<ws>@epoch-<N>/
    ```
-   Edits made in the moment in which `kleya-spaced` finds the other host are only on this host. Copy them before you unmount the Space.
+   This includes edits made while `kleya-spaced` finds the other host. They are stored in the bucket before the other host's version appears in `ws/<ws>/`.
 3. To recover, inspect your quarantined files, copy or diff what you want into a freshly attached workspace, and clean up once reconciled.
 
 The quarantine always has every file you modified. Files you had not modified are only references to the snapshot you were working from. They are certain to be readable only if your host published its quarantine record within 17 hours of that snapshot being replaced, because [garbage collection](#garbage-collection-unmounting-and-daemon-lifecycle) may remove them later.
@@ -442,9 +442,15 @@ kleya space gc work
 # Flush dirty snapshots, release S3 leases, and unmount
 kleya space unmount work
 
-# Unmount while offline (skips S3 lease release) or force-unmount
+# Unmount without a connection, or although programs use the directory; unstored edits are kept
 kleya space unmount work --offline
 kleya space unmount work --force
+
+# See what is stored on this host only, also when nothing is mounted
+kleya space status work
+
+# Delete the local store, with edits that are stored nowhere else (asks first)
+kleya space unmount work --discard
 
 # Inspect or stop the per-Space kleya-spaced daemon directly
 kleya space daemon status work
@@ -463,11 +469,25 @@ If a stored record or snapshot cannot be read or accepted, `gc` stops with exit 
 - **The flush fails.** The command exits `74`. The Space is no longer mounted, but keeps its leases and your edits. Fix the cause and repeat the command, or run `kleya space mount` again to reach the files.
 - **Another host has taken a workspace.** The command exits `75`. Your version of the workspace is in quarantine. Run `kleya space mount` again to reach it, as described in [recovery](troubleshooting.md#exit-code-75-leasefenced-recovery).
 
-`--force` unmounts a busy directory, stores what it can and discards the rest. **It reports success even if it could not store a workspace.** Edits are stored only when you release a workspace or unmount the Space, so that can lose everything you wrote since you attached it. The same happens if `kleya-spaced` is ended by a signal, such as at shutdown, while the bucket cannot be reached. Use `--force` only after the plain command has failed. Programs that still use the mount get an error. One that has left a file open can hang when it next uses that file: end it with `kill -9`. `--offline` stores nothing and discards every edit that was not flushed before.
+`--force` unmounts a busy directory and stores what it can. Use it only after the plain command has failed: programs that still use the mount get an error, and what they wrote in the last moment can be lost. One that has left a file open can hang when it next uses that file: end it with `kill -9`. `--offline` stores nothing in the bucket.
+
+### What stays on a host
+
+Edits are stored in the bucket only when you release a workspace or unmount the Space. Until then they are in an encrypted **local store** on the host. Kleya deletes that store when everything in it is in the bucket, and keeps it otherwise: after `--force` or `--offline`, when `kleya-spaced` is stopped or killed, and when the host restarts. `kleya space unmount` then says on stderr what is kept.
+
+**Mount the Space again to go on**, with the same command as before. Your edits are there again, and each workspace continues where it was. If another host has taken a workspace meanwhile, your edits go to [quarantine](#epoch-fencing-exitcode75--wsquarantine). On a launched Node, use `kleya space attach work --node dev`.
+
+`kleya space status work` shows each workspace as `clean`, `pending`, `failing`, `fenced` or `suspended`, with the number and size of files that are not stored. Without a running daemon it says whether a store is kept and whether that may have edits that are stored nowhere else.
+
+**`repo/`, `artifacts/` and `shared/` are never uploaded.** Only the files of workspaces are. Commits therefore exist only on the host where you made them until you push them to a Git remote. If you have written to one of these directories, the local store is kept after every unmount, `status` lists them as `unpublished`, and `ws release` warns about `repo/`. `kleya terminate` names them, because they are lost with the Node.
+
+**To delete a store**, run `kleya space unmount work --discard`. It stores what it can, says what would be lost and asks. Apart from terminating a Node, nothing else deletes edits that are stored nowhere else.
+
+A power failure can lose what was written in the seconds before it.
 
 ### When the grant expires
 
-A mounted Space is unmounted when its grant expires, after 24 hours unless `--grant-ttl-hours` said otherwise, even if programs are using it. The keys are removed from memory. Edits that were not flushed stay encrypted on the host for as long as its `kleya-spaced` runs.
+A mounted Space is unmounted when its grant expires, after 24 hours unless `--grant-ttl-hours` said otherwise, even if programs are using it. The keys are removed from memory. Edits that were not flushed stay encrypted on the host.
 
 To go on, mount the Space again with the same `--mountpoint`, but without `--ws`, so that the new grant covers every workspace the Space holds:
 
@@ -477,7 +497,7 @@ kleya space mount work
 kleya space attach work --node dev
 ```
 
-Your edits are there again. Do not unmount or stop an expired Space before that: without `--force` or `--offline` the command refuses, and with either it discards the edits. They are also lost if `kleya-spaced` ends in any other way, for example when it is killed, when its service is stopped or when the host restarts.
+Your edits are there again, also if `kleya-spaced` was stopped or the host restarted meanwhile. Without a grant they cannot be stored, so `kleya space unmount` refuses such a Space while it may have any. With `--force` or `--offline` it ends the daemon and [keeps the edits](#what-stays-on-a-host).
 
 A mounted Space keeps running the `kleya-spaced` it was mounted with. When you update `kleyad` to a release whose notes ask for it, Spaces that were already mounted keep working locally and through S3, but peers cannot fetch from them until you unmount them and mount them again.
 

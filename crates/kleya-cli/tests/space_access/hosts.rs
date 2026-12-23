@@ -207,3 +207,69 @@ async fn a_grant_is_made_again_only_if_a_newer_record_does_not_end_it() {
     assert_eq!((grants.len(), grants[1].revocations.len()), (2, 1));
     assert!(!bench.is_ended(&bob).await);
 }
+
+/// Attach on a Node whose `kleyad` answers `started` to the request to start the daemon. Returns
+/// what the Node was asked, in order.
+async fn attach_on_node(started: CoreFrame) -> (Out, Vec<&'static str>) {
+    let bench = Bench::new().await;
+    let (machine, member) = (&bench.machine, bench.member().await);
+    machine.bind("box-1", &member, HostBindingState::Paired);
+    let listener = PrivateUnixListener::bind(machine.path("run").join(KLEYAD_SOCKET_NAME));
+    let listener = listener.unwrap();
+    let mut asked = Vec::new();
+    let kleyad = async {
+        loop {
+            let mut stream = listener.accept().await;
+            let _hello: BusHello = read_frame(&mut stream).await.unwrap();
+            while let Ok(request) = read_frame::<_, BusRequest>(&mut stream).await {
+                let BusRequest::RemoteCoreRequest { frame, .. } = request else {
+                    panic!("unexpected request {request:?}");
+                };
+                let answer = match frame {
+                    CoreFrame::EnableCapability { instance, .. } => {
+                        assert_eq!(instance, "alpha");
+                        asked.push("start");
+                        reply(started.clone())
+                    }
+                    CoreFrame::CapabilityControl { payload_b64, .. } => {
+                        let payload = B64.decode(payload_b64).unwrap();
+                        match serde_json::from_slice(&payload).unwrap() {
+                            SpaceIpcRequest::EnrollInfo { .. } => {
+                                asked.push("enroll");
+                                said(&member.enroll_info())
+                            }
+                            SpaceIpcRequest::AttachGrant { .. } => {
+                                asked.push("attach");
+                                said(&SpaceIpcResponse::Ok)
+                            }
+                            other => panic!("unexpected request {other:?}"),
+                        }
+                    }
+                    other => panic!("unexpected frame {other:?}"),
+                };
+                write_frame(&mut stream, &answer).await.unwrap();
+            }
+        }
+    };
+    let out = tokio::select! {
+        out = machine.run(&["attach", "alpha", "--node", "box-1"]) => out,
+        () = kleyad => unreachable!(),
+    };
+    (out, asked)
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_node_starts_the_daemon_before_it_gets_a_grant() {
+    let (out, asked) = attach_on_node(CoreFrame::Ok).await;
+    out.exits(0);
+    assert_eq!(asked, ["start", "enroll", "attach"]);
+
+    let failed = CoreFrame::Error {
+        code: CoreErrorCode::Io,
+        reason: "cannot restart kleya-spaced@alpha.service: a reason".into(),
+    };
+    let (out, asked) = attach_on_node(failed).await;
+    let out = out.exits(74);
+    assert!(out.stderr.contains("kleya-spaced@alpha.service: a reason"));
+    assert_eq!(asked, ["start"]);
+}

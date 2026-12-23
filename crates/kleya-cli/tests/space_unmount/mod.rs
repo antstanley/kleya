@@ -1,0 +1,384 @@
+//! `kleya space unmount`, `status` and `ws release` with a scripted `kleya-spaced`.
+
+use super::{
+    kleya_bin,
+    on_terminal::{OnTerminal, PATIENCE},
+    setup_env_dir, write_exec,
+};
+use kleya_core::CapabilityName;
+use kleya_ipc::{
+    capability_socket_path, read_frame, write_frame, BusHello, BusRequest, BusResponse,
+    PrivateUnixListener, KLEYAD_SOCKET_NAME,
+};
+use space_core::model::{
+    DurabilityStatus, LocalStoreRecord, SpaceId, SpaceIpcErrorCode, SpaceIpcRequest,
+    SpaceIpcResponse, SpaceName, UnpublishedArea, WorkspaceDurability, WorkspaceFlushState,
+    WorkspaceName, LOCAL_STORE_RECORD_FILE,
+};
+use std::{
+    fs,
+    path::{Path, PathBuf},
+    process::{Command, Output, Stdio},
+    sync::{Arc, Mutex},
+    time::Instant,
+};
+
+const EDITS: &str = "edits of 'main' (2 files, 70 bytes)";
+
+fn edited() -> DurabilityStatus {
+    DurabilityStatus {
+        workspaces: vec![WorkspaceDurability {
+            workspace: WorkspaceName::new("main").unwrap(),
+            state: WorkspaceFlushState::Pending,
+            unflushed_files: 2,
+            unflushed_bytes: 70,
+            last_flush_at: Some(1_760_000_000),
+            last_error: None,
+        }],
+        unpublished_areas: vec![UnpublishedArea::Repo],
+    }
+}
+
+fn space_id() -> SpaceId {
+    SpaceId::from_raw_pubkeys(&[1; 1952], &[2; 32])
+}
+
+fn status(store_retained: bool, durability: Option<DurabilityStatus>) -> SpaceIpcResponse {
+    SpaceIpcResponse::Status {
+        space_name: SpaceName::new("demo").unwrap(),
+        space_id: space_id(),
+        mounted: !store_retained,
+        mountpoint: None,
+        leased_workspaces: Vec::new(),
+        online_peers: 0,
+        store_retained,
+        durability,
+    }
+}
+
+fn unmounted(store_retained: bool, durability: Option<DurabilityStatus>) -> SpaceIpcResponse {
+    SpaceIpcResponse::Unmounted {
+        store_retained,
+        durability,
+    }
+}
+
+/// How often `unmount` was asked for, and with which flags: force, offline, discard.
+type Asked = Vec<(bool, bool, bool)>;
+
+struct Host {
+    tmp: tempfile::TempDir,
+    bin: PathBuf,
+    run: PathBuf,
+    config: PathBuf,
+    asked: Arc<Mutex<Asked>>,
+}
+
+impl Host {
+    fn new() -> Self {
+        let (tmp, bin, run, config) = setup_env_dir();
+        Self {
+            tmp,
+            bin,
+            run,
+            config,
+            asked: Arc::default(),
+        }
+    }
+
+    /// Answer as the daemon of `demo`: `status` to every question for it, `last` to an unmount.
+    fn serve(&self, status: SpaceIpcResponse, last: SpaceIpcResponse) {
+        let spaces = CapabilityName::new("spaces").unwrap();
+        let socket = capability_socket_path(&self.run, &spaces, "demo").unwrap();
+        let listener = PrivateUnixListener::bind(socket).unwrap();
+        let asked = Arc::clone(&self.asked);
+        tokio::spawn(async move {
+            loop {
+                let mut stream = listener.accept().await;
+                let Ok(request) = read_frame::<_, SpaceIpcRequest>(&mut stream).await else {
+                    continue;
+                };
+                let answer = match request {
+                    SpaceIpcRequest::Status { .. } => &status,
+                    SpaceIpcRequest::WsRelease { .. } => &SpaceIpcResponse::Ok,
+                    SpaceIpcRequest::Unmount {
+                        force,
+                        offline,
+                        discard,
+                        ..
+                    } => {
+                        asked.lock().unwrap().push((force, offline, discard));
+                        &last
+                    }
+                    other => unreachable!("unexpected request {other:?}"),
+                };
+                write_frame(&mut stream, answer).await.unwrap();
+            }
+        });
+    }
+
+    fn state(&self) -> PathBuf {
+        self.tmp.path().join("state")
+    }
+
+    /// Leave the record of a local store, as an earlier run does.
+    fn leave_store(&self, flushed: bool) {
+        let base = self.state().join("kleya/spaces");
+        let store = LocalStoreRecord::store_dir(&base, &SpaceName::new("demo").unwrap());
+        fs::create_dir_all(&store).unwrap();
+        let mut record = LocalStoreRecord::new(space_id()).unwrap();
+        record.flushed = flushed;
+        let raw = serde_json::to_vec(&record).unwrap();
+        fs::write(store.join(LOCAL_STORE_RECORD_FILE), raw).unwrap();
+    }
+
+    fn space(&self, args: &[&str]) -> Command {
+        let mut command = Command::new(kleya_bin());
+        command
+            .env("HOME", self.tmp.path())
+            .env("XDG_STATE_HOME", self.state())
+            .env("KLEYA_RUNTIME_DIR", &self.run)
+            .arg("--config")
+            .arg(&self.config)
+            .arg("space")
+            .args(args)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        command
+    }
+
+    /// Run a command without a terminal. Returns its exit code, stdout and stderr.
+    async fn run(&self, args: &[&str]) -> (i32, String, String) {
+        let mut command = self.space(args);
+        let ended = tokio::task::spawn_blocking(move || command.output().unwrap());
+        let Output {
+            status,
+            stdout,
+            stderr,
+        } = ended.await.unwrap();
+        let text = |bytes| String::from_utf8(bytes).unwrap();
+        (status.code().unwrap(), text(stdout), text(stderr))
+    }
+
+    fn asked(&self) -> Asked {
+        self.asked.lock().unwrap().clone()
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_kept_store_is_named_on_stderr_and_is_no_failure() {
+    for (args, asked) in [
+        (&["unmount", "demo", "--force"][..], (true, false, false)),
+        (&["unmount", "demo", "--offline"], (false, true, false)),
+        (&["daemon", "stop", "demo"], (false, false, false)),
+    ] {
+        let host = Host::new();
+        host.serve(status(false, None), unmounted(true, Some(edited())));
+        let (code, stdout, stderr) = host.run(args).await;
+        assert_eq!((code, stdout.lines().count()), (0, 1), "{stderr}");
+        let kept = "the local store of space 'demo' is kept: it has";
+        assert!(stderr.contains(kept) && !stdout.contains("kept"));
+        assert!(stderr.contains(EDITS), "{stderr}");
+        assert!(stderr.contains("local changes in repo/"), "{stderr}");
+        assert!(stderr.contains("--discard"), "{stderr}");
+        assert_eq!(host.asked(), [asked]);
+    }
+
+    let host = Host::new();
+    let nothing = Some(DurabilityStatus::default());
+    host.serve(status(false, None), unmounted(false, nothing));
+    let (code, stdout, stderr) = host.run(&["unmount", "demo"]).await;
+    assert_eq!((code, stdout.as_str()), (0, "unmounted space 'demo'\n"));
+    assert_eq!(stderr, "");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_unmount_that_is_refused_fails() {
+    let host = Host::new();
+    let refused = SpaceIpcResponse::Error {
+        code: SpaceIpcErrorCode::Io,
+        reason: "flush of workspace 'main' is incomplete".into(),
+    };
+    host.serve(status(false, None), refused);
+    let (code, stdout, stderr) = host.run(&["unmount", "demo"]).await;
+    assert_eq!((code, stdout.as_str()), (74, ""));
+    assert!(stderr.contains("'main' is incomplete"), "{stderr}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn discard_without_consent_changes_nothing() {
+    let host = Host::new();
+    host.serve(status(false, Some(edited())), unmounted(false, None));
+    let (code, stdout, stderr) = host.run(&["unmount", "demo", "--discard"]).await;
+    assert_eq!((code, stdout.as_str()), (10, ""), "{stderr}");
+
+    for (entered, code) in [("n\n", 10), ("\n", 10), ("y\n", 0)] {
+        let before = host.asked().len();
+        let mut on = OnTerminal::start(host.space(&["unmount", "demo", "--discard"]), "");
+        on.wait_for("[y/N]").await;
+        let screen = on.screen();
+        for named in ["space 'demo'", EDITS, "local changes in repo/"] {
+            assert!(screen.contains(named), "{screen}");
+        }
+        assert_eq!(host.asked().len(), before);
+        on.enter(entered);
+        let ended = ended(&mut on).await;
+        assert_eq!(ended, code, "{}", on.screen());
+        assert_eq!(host.asked().len(), before + usize::from(code == 0));
+    }
+    assert_eq!(host.asked(), [(false, false, true)]);
+}
+
+async fn ended(on: &mut OnTerminal) -> i32 {
+    let started = Instant::now();
+    loop {
+        if let Some(status) = on.child.try_wait().unwrap() {
+            return status.code().unwrap();
+        }
+        assert!(started.elapsed() < PATIENCE, "{}", on.screen());
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn discard_with_yes_asks_nothing_and_must_delete_the_store() {
+    let host = Host::new();
+    host.serve(status(true, None), unmounted(false, None));
+    let args = ["unmount", "demo", "--discard", "--yes", "--offline"];
+    let (code, stdout, stderr) = host.run(&args).await;
+    let done = "unmounted space 'demo' and deleted its local store\n";
+    assert_eq!((code, stdout.as_str()), (0, done), "{stderr}");
+    assert!(!stderr.contains("[y/N]"), "{stderr}");
+    assert_eq!(host.asked(), [(false, true, true)]);
+
+    let host = Host::new();
+    host.serve(status(true, None), unmounted(true, Some(edited())));
+    let (code, _, stderr) = host.run(&args).await;
+    assert_eq!(code, 74, "{stderr}");
+    assert!(stderr.contains("was not deleted"), "{stderr}");
+
+    // The consent belongs to one option, so it is refused without that.
+    let (code, _, _) = host.run(&["unmount", "demo", "--yes"]).await;
+    assert_eq!(code, 2);
+    assert_eq!(host.asked().len(), 1);
+}
+
+/// Answer as an idle `kleyad`.
+fn serve_kleyad(run: &Path) {
+    let listener = PrivateUnixListener::bind(run.join(KLEYAD_SOCKET_NAME)).unwrap();
+    tokio::spawn(async move {
+        loop {
+            let mut stream = listener.accept().await;
+            let _hello: BusHello = read_frame(&mut stream).await.unwrap();
+            while read_frame::<_, BusRequest>(&mut stream).await.is_ok() {
+                write_frame(&mut stream, &BusResponse::Ok).await.unwrap();
+            }
+        }
+    });
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn discard_starts_the_daemon_for_a_store_of_an_earlier_run() {
+    let host = Host::new();
+    let started = host.tmp.path().join("started");
+    let script = format!("echo \"$@\" > '{}'", started.display());
+    write_exec(&host.bin.join("kleya-spaced"), &script);
+    serve_kleyad(&host.run);
+
+    let discard = ["unmount", "demo", "--discard", "--yes"];
+    let (code, _, stderr) = host.run(&discard).await;
+    assert_ne!(code, 0);
+    assert!(stderr.contains("local store of space 'demo'"), "{stderr}");
+    assert!(!started.exists(), "there is nothing to delete");
+
+    host.leave_store(false);
+    let (code, _, _) = host.run(&["unmount", "demo", "--discard"]).await;
+    assert_eq!(code, 10);
+    assert!(!started.exists(), "nobody has agreed");
+
+    let wait_and_serve = async {
+        let since = Instant::now();
+        while !started.exists() {
+            assert!(since.elapsed() < PATIENCE, "the daemon was not started");
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        host.serve(status(true, None), unmounted(false, None));
+    };
+    let ((code, stdout, stderr), ()) = tokio::join!(host.run(&discard), wait_and_serve);
+    assert_eq!(code, 0, "{stderr}");
+    assert!(stdout.contains("deleted its local store"), "{stdout}");
+    assert_eq!(host.asked(), [(false, false, true)]);
+    let args = fs::read_to_string(&started).unwrap();
+    assert_eq!(args, "serve --space demo\n");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn status_tells_what_exists_here_only() {
+    let host = Host::new();
+    host.serve(status(false, Some(edited())), unmounted(false, None));
+    let (code, stdout, _) = host.run(&["status", "demo"]).await;
+    assert_eq!(code, 0);
+    let lines: Vec<&str> = stdout.lines().skip(1).collect();
+    let workspace = "workspace=main state=pending unflushed_files=2 unflushed_bytes=70 \
+                     last_flush=2025-10-09T08:53:20Z";
+    assert_eq!(lines, [workspace, "unpublished=repo/"]);
+    let (_, stdout, _) = host.run(&["status", "demo", "--json"]).await;
+    let json: serde_json::Value = serde_json::from_str(&stdout).unwrap();
+    let durability = &json["data"]["durability"];
+    assert_eq!(durability["workspaces"][0]["state"], "pending");
+    assert_eq!(durability["unpublished_areas"][0], "repo");
+    assert_eq!(json["data"]["store_retained"], false);
+    assert_eq!(json["data"]["store_flushed"], serde_json::Value::Null);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn status_reports_a_kept_store_without_a_daemon() {
+    let host = Host::new();
+    let (code, _, _) = host.run(&["status", "demo"]).await;
+    assert_ne!(code, 0, "there is neither a daemon nor a store");
+
+    for (flushed, says) in [(false, "possible"), (true, "none")] {
+        host.leave_store(flushed);
+        let (code, stdout, stderr) = host.run(&["status", "demo"]).await;
+        assert_eq!(code, 0, "{stderr}");
+        let end = format!(
+            "mounted=false mountpoint=- peers=0 leased=0 store=retained unflushed_edits={says}\n"
+        );
+        assert!(stdout.ends_with(&end), "{stdout}");
+        let (_, stdout, _) = host.run(&["status", "demo", "--json"]).await;
+        let json: serde_json::Value = serde_json::from_str(&stdout).unwrap();
+        assert_eq!(json["data"]["store_retained"], true);
+        assert_eq!(json["data"]["store_flushed"], flushed);
+        assert_eq!(json["data"]["daemon_running"], false);
+    }
+
+    let record = host.state().join("kleya/spaces/demo/store/store.json");
+    fs::write(&record, "{").unwrap();
+    let (code, _, stderr) = host.run(&["status", "demo"]).await;
+    assert_ne!(code, 0);
+    let store = record.parent().unwrap().display().to_string();
+    assert!(
+        stderr.contains(&store) && stderr.contains("damaged"),
+        "{stderr}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_release_warns_of_commits_that_stay_here() {
+    for (areas, warns) in [(vec![UnpublishedArea::Repo], true), (Vec::new(), false)] {
+        let host = Host::new();
+        let durability = DurabilityStatus {
+            workspaces: Vec::new(),
+            unpublished_areas: areas,
+        };
+        host.serve(status(false, Some(durability)), unmounted(false, None));
+        let (code, _, stderr) = host.run(&["ws", "release", "demo", "main"]).await;
+        assert_eq!(code, 0, "{stderr}");
+        assert_eq!(
+            stderr.contains("will not have the commits"),
+            warns,
+            "{stderr}"
+        );
+    }
+}

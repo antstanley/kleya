@@ -6,7 +6,7 @@ use space_core::{
     authority::RecordAuthority,
     crypto::{s3_keys, sign_space_grant, HybridSigningKeyPair, SpaceDomainKeys},
     fakes::{first_access, InMemoryLeaseMarks},
-    leases::{FlushOutcome, FlushStart, GitRefLockManager, WorkspaceLeaseManager},
+    leases::{FlushOutcome, FlushStart, GitRefLockManager, HeldLease, WorkspaceLeaseManager},
     limits::{ACCESS_RECORD_BYTES_MAX, GIT_LOCK_TTL_SECONDS, PACKLET_PREFIX_BYTES},
     model::{
         Blake3Digest, GrantRole, IrohEndpointId, KeyId, LeaseMode, SpaceName, VcsMode,
@@ -626,31 +626,27 @@ async fn s3_conditional_writes_lease_fencing_and_anonymized_paths() {
     assert_eq!(l3.lease().epoch, 3);
 
     let start = FlushStart::sample(&store, &known, &ws).await.unwrap();
+    let orphan = Blake3Digest::hash(b"orphan");
+    let held = HeldLease::new(held_by_a);
     let outcome = mgr
-        .flush_or_fence(
-            &kp_a,
-            Some(grant_a),
-            &held_by_a,
-            Blake3Digest::hash(b"orphan"),
-            &start,
-        )
+        .flush(&kp_a, Some(grant_a.clone()), &held, orphan, &start)
         .await
         .unwrap();
-    match outcome {
-        FlushOutcome::Fenced {
-            quarantine,
-            quarantine_key,
-            winning_lease,
-        } => {
-            assert_eq!(quarantine.fenced_epoch, 2);
-            assert_eq!(winning_lease.lease().epoch, 3);
-            let stored = store.get_record(&quarantine_key).await.unwrap().unwrap();
-            assert_eq!(stored.stored_at_unix, START);
-            let accepted = authority.quarantine(&quarantine_key, &stored).unwrap();
-            assert_eq!(*accepted.record(), *quarantine);
-        }
-        other => panic!("expected 412 fencing, got {other:?}"),
-    }
+    let FlushOutcome::Taken { winning_lease } = outcome else {
+        panic!("expected 412 fencing, got {outcome:?}");
+    };
+    assert_eq!(winning_lease.lease().epoch, 3);
+    let (fenced, some) = (held.lease(), Some(grant_a));
+    let quarantine = mgr
+        .publish_quarantine(&kp_a, some, fenced, &winning_lease, orphan, &start)
+        .await
+        .unwrap();
+    assert_eq!(quarantine.fenced_epoch, 2);
+    let key = s3_keys::quarantine(&keys, &ws, 2, &ep_a);
+    let stored = store.get_record(&key).await.unwrap().unwrap();
+    assert_eq!(stored.stored_at_unix, START);
+    let accepted = authority.quarantine(&key, &stored).unwrap();
+    assert_eq!(*accepted.record(), quarantine);
 
     // An hour later the grants have expired; the lease is still accepted by its storage time.
     srv.advance(7_200);

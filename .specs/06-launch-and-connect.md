@@ -1,6 +1,6 @@
 # 06 — Launch and Connect
 
-**Status:** Draft · **Date:** 2026-12-22 · **Owner:** Ant Stanley · **Scope:** Repo-wide
+**Status:** Draft · **Date:** 2026-12-23 · **Owner:** Ant Stanley · **Scope:** Repo-wide
 
 This page describes the runtime orchestration that turns `kleya launch`, `kleya connect`, and `kleya terminate` into authenticated `kleya/core/1` + `kleya/node/1` sessions across pluggable compute providers. See [`cli/specs/03-provisioning-and-orchestration.md`](cli/specs/03-provisioning-and-orchestration.md) and [`nodes/specs/05-compute-provider-plugins.md`](nodes/specs/05-compute-provider-plugins.md) for full cross-capability and plugin RPC flows.
 
@@ -62,7 +62,7 @@ Cancellation does not roll back provisioning already accepted by the cloud provi
 `kleya terminate <handle> [--provider NAME] [--yes] [--discard-unflushed]` ends a cloud Node in four steps:
 
 1. **Confirm the Node.** `kleya` asks on stderr unless `--yes` is given. SIGINT at this question declines it (`10`). A handle without a local `HostBinding` is resolved by the provider, and the binding of the Node that it names is then used.
-2. **Unmount its Spaces.** If the `HostBinding` is `paired`, `kleya` asks each Space configured on this host to unmount on the Node, through `kleyad` and without `--force`, and waits up to `TERMINATE_UNMOUNT_TIMEOUT_SECONDS` (35) for each. A Space that is not attached there, which the `kleyad` of the Node says with `not-found`, has nothing to confirm. That is asked twice, `TERMINATE_RECHECK_SECONDS` (3) apart, because a Space is unknown there while its daemon registers again, for example after a restart of `kleyad`. A completed unmount confirms that the Space's edits are stored and its leases released. Any other answer, or none, leaves the Space **unconfirmed**. Once the Node cannot be reached, the Spaces not yet asked are unconfirmed as well. A `revoked` Node is not contacted, so every Space configured on this host is unconfirmed. A Node that was never paired holds no Space from this host. If the configured Spaces cannot be listed, the command fails, unless `--discard-unflushed` is given.
+2. **Unmount its Spaces.** If the `HostBinding` is `paired`, `kleya` asks each Space configured on this host to unmount on the Node, through `kleyad` and without `--force`, and waits up to `TERMINATE_UNMOUNT_TIMEOUT_SECONDS` (35) for each. A Space that is not attached there, which the `kleyad` of the Node says with `not-found`, has nothing to confirm. That is asked twice, `TERMINATE_RECHECK_SECONDS` (3) apart, because a Space is unknown there while its daemon registers again, for example after a restart of `kleyad`. A completed unmount confirms that the Space's edits are stored and, if its grant was live, its leases released. A Space without a live grant that may hold unflushed edits, for example after a crash or a restart of the Node, refuses this unmount and is unconfirmed until it is attached again and flushed. If its daemon does not run although it has left a local store, `kleyad` answers `io` and not `not-found`, and the Space is unconfirmed too. An unmount that leaves only unpublished `repo/`, `artifacts/` or `shared/` data confirms the Space. `kleya` names that data on stderr before it goes on, since it is lost with the Node. If the daemon has no key and cannot list it, `kleya` says that there may be some. Any other answer, or none, leaves the Space **unconfirmed**. Once the Node cannot be reached, the Spaces not yet asked are unconfirmed as well. A `revoked` Node is not contacted, so every Space configured on this host is unconfirmed. A Node that was never paired holds no Space from this host. If the configured Spaces cannot be listed, the command fails, unless `--discard-unflushed` is given.
 3. **Ask about unconfirmed Spaces.** `kleya` prints each one with the reason and asks on stderr:
 
    ```text
@@ -72,7 +72,7 @@ Cancellation does not roll back provisioning already accepted by the cloud provi
    ```
 
    The question waits `TERMINATE_PROMPT_TIMEOUT_SECONDS` (60) for an answer. With `--discard-unflushed` it is not asked. `--yes` does not answer it.
-4. **Terminate.** Each unconfirmed Space that can still be reached first gets an unmount with `--force`, which stores what it can within the same limit. Failures are printed and do not stop the command. `kleya` then invokes `Terminate` on the active `kleya-node-<provider>` plugin (`node-provider/v1`) and removes the local `HostBinding` only after the plugin confirms the termination.
+4. **Terminate.** Each unconfirmed Space that can still be reached first gets an unmount with `--force`, which stores what it can within the same limit. Failures, and edits that could not be stored, are printed and do not stop the command. `kleya` then invokes `Terminate` on the active `kleya-node-<provider>` plugin (`node-provider/v1`) and removes the local `HostBinding` only after the plugin confirms the termination.
 
 | Answer in step 3 | Node | Exit |
 |---|---|---|
@@ -96,7 +96,7 @@ The command has no `--json` output; stdout carries only `terminated <id>`. When 
 
 - *Provider lookup authoritative for cloud Nodes, `HostBinding` authoritative for trust.* **Never adopt an unknown Node by name alone.**
 - *15-minute readiness budget.* **Allow 900 seconds after `Running` for `cloud-init`, `kleya/core/1` enrollment, and `kleya-noded` readiness.**
-- *Unmount Spaces before termination.* **Unmount each Space without force first, and ask if one does not confirm.** A forced unmount would discard edits before the operator has decided. The first attempt also avoids `--takeover` quarantines for a healthy Node.
+- *Unmount Spaces before termination.* **Unmount each Space without force first, and ask if one does not confirm.** A forced unmount would cut off programs that use the mount before the operator has decided. The first attempt also avoids `--takeover` quarantines for a healthy Node.
 - *A separate flag for losing edits.* **`--discard-unflushed`, not `--yes`.** `--yes` says that the right Node was named, and scripts pass it by habit. That edits would be lost is known only after the Spaces have answered.
 - *Silence means no.* **After 60 seconds the Node is kept.** An unattended terminal must not hold the command for ever, and a Node that runs a little longer can still be terminated, while lost edits cannot be recovered.
 

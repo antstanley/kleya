@@ -37,6 +37,7 @@ pub mod hydrate;
 pub mod ipc;
 pub mod lease_marks;
 pub mod limits;
+mod local_store;
 pub mod mesh;
 pub mod os_mount;
 mod packlets;

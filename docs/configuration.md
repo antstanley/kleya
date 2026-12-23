@@ -147,7 +147,8 @@ When `key_store` is `"file"`, the root `KeyEnvelope` is stored at `~/.config/kle
 | `~/.config/kleya/daemon/` | `0700` | `kleyad` (workstation) | Durable `identity`, `pqc_identity`, `lock`, and `bindings/`, the paired and revoked Nodes |
 | `/var/lib/kleya/` | `0700` | `kleyad --system-node` | Remote Node `identity`, `pqc_identity`, `lock`, `binding.json` |
 | `~/.config/kleya/bindings/` | `0700` | `kleya` | Paired and revoked `<host_id>.json` (`0600`) records, `aliases.json`, and `lock` |
-| `~/.config/kleya/spaces/` | `0700` | `kleya` / `kleya-spaced` | `<space>.json`, `<space>.key` (`0600`), and default local Space state |
+| `~/.config/kleya/spaces/` | `0700` | `kleya` / `kleya-spaced` | `<space>.json`, `<space>.key` (`0600`), and default local Space state. `<space>/store/` is the encrypted [local store](spaces.md#what-stays-on-a-host), which can have edits that are stored nowhere else. `kleya space unmount <space> --discard` deletes it |
+| `/var/lib/kleya/spaces/` | `0700` | `kleya-spaced --system-node` | Local Space state on a Node |
 | `~/.config/kleya/session/` | `0700` | `kleya` | Dedicated session issuer pins (`<preset>.pub`, `<preset>.sig`) and WSL bridge files |
 | `~/.config/kleya/run/` (or `$XDG_RUNTIME_DIR/kleya`, `/run/kleya`, or `/tmp/kleya-<uid>`) | `0700` | `kleyad` | `kleyad.sock`, `kleyad-streams.sock`, and `caps/<cap>/<instance>.sock` (`0600`) |
 | `~/space/<name>` | — | `kleya space mount` | Default local Space mountpoint |
@@ -192,7 +193,7 @@ When `key_store` is `"file"`, the root `KeyEnvelope` is stored at `~/.config/kle
 |---|---|---|
 | `HOME` | All binaries | Base directory for config, daemon state, bindings, Spaces, and default mountpoints |
 | `XDG_RUNTIME_DIR` | `kleya`, `kleyad`, `kleya-noded`, `kleya-spaced` | Preferred base for `<run_dir>` (`$XDG_RUNTIME_DIR/kleya`) when absolute, non-symlink, owned by you, and mode `0700` |
-| `XDG_STATE_HOME` | `kleya-spaced` | Preferred user-mode Space state directory (`$XDG_STATE_HOME/kleya/spaces`) |
+| `XDG_STATE_HOME` | `kleya`, `kleya-spaced` | Preferred user-mode Space state directory (`$XDG_STATE_HOME/kleya/spaces`) |
 | `XDG_CONFIG_HOME` | `kleya` (`gh` adapter) | Fallback location for GitHub CLI `hosts.yml` (`$XDG_CONFIG_HOME/gh/hosts.yml`) |
 | `GH_CONFIG_DIR` | `kleya` (`gh` adapter) | Explicit GitHub CLI config directory |
 | `SSH_AUTH_SOCK` | `kleya` (`ssh-agent` adapter) | SSH agent socket for `git` session preset |

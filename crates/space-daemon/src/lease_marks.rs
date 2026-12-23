@@ -1,6 +1,6 @@
 //! `lease-marks.json`: the newest lease this host has accepted for each workspace.
 //!
-//! The file lives beside the ephemeral `run-*` directories and survives restarts. Only the
+//! The file lives beside the local store, and stays when that is deleted. Only the
 //! daemon that holds `<state_dir>/<space>/lock` writes it; the worker reads it.
 
 use nix::fcntl::OFlag;

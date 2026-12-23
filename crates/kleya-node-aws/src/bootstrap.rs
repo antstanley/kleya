@@ -176,7 +176,7 @@ Wants=network-online.target
 [Service]
 User=ec2-user
 WorkingDirectory=/home/ec2-user
-ExecStart=/opt/kleya/bin/kleya-spaced serve --space %i
+ExecStart=/opt/kleya/bin/kleya-spaced serve --system-node --space %i
 Restart=on-failure
 RestartSec=5s
 TimeoutStopSec={SPACE_STOP_TIMEOUT_SECONDS}s

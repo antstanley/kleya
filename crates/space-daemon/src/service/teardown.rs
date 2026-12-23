@@ -1,11 +1,13 @@
 //! The end of an attachment: unmount, daemon stop, termination signal, and the end of the
 //! grant, as "Teardown and grant expiry" in `05-loopback-nfs-and-recovery.md` specifies.
 
+use super::durable::Durability;
 use super::state::{AttachedSpace, DaemonState, GrantEnd, SpaceState, SuspendedSpace};
 use super::SpaceDaemon;
+use crate::local_store::LocalStore;
 use space_core::{
     crypto::s3_keys,
-    model::{Blake3Digest, SpaceIpcResponse, WorkspaceName},
+    model::{Blake3Digest, DurabilityStatus, SpaceIpcResponse, WorkspaceFlushState, WorkspaceName},
     Result, SpaceError,
 };
 use space_nfs::{
@@ -21,11 +23,20 @@ const REVOKE_DRAIN: Duration = Duration::from_secs(NFS_REVOKE_DRAIN_SECONDS);
 
 /// How a teardown that was asked for differs from the plain one.
 #[derive(Debug, Clone, Copy)]
-struct Teardown {
+pub(super) struct Teardown {
     /// Go on after a step has failed.
-    force: bool,
+    pub(super) force: bool,
     /// Store nothing and release nothing.
-    offline: bool,
+    pub(super) offline: bool,
+    /// Delete the local store, whatever is in it.
+    pub(super) discard: bool,
+}
+
+impl Teardown {
+    /// Whether the Space ends although some of its edits are in the local store only.
+    const fn accepts_unflushed(self) -> bool {
+        self.force || self.offline || self.discard
+    }
 }
 
 /// Server of a mount that had to be forced.
@@ -57,7 +68,7 @@ impl SpaceDaemon {
             );
         }
         if let SpaceState::Suspended(suspended) = &mut state.space {
-            if !suspended.local.store.is_locked() {
+            if !suspended.local.store().is_locked() {
                 self.finish_suspension(suspended).await;
             }
         }
@@ -82,6 +93,9 @@ impl SpaceDaemon {
             local,
             mountpoint,
             mut leases,
+            fenced,
+            ignore,
+            vfs,
             ..
         } = *attached;
         for lease in leases.values_mut() {
@@ -93,6 +107,10 @@ impl SpaceDaemon {
             mountpoint,
             local,
             leases,
+            fenced,
+            ignore,
+            vfs: Some(vfs),
+            durability: None,
             nfs,
             still_mounted: false,
         }));
@@ -120,7 +138,14 @@ impl SpaceDaemon {
                 }
             }
         }
-        suspended.local.store.lock();
+        if let Some(vfs) = suspended.vfs.take() {
+            let waiting = Some(WorkspaceFlushState::Suspended);
+            let (leases, fenced) = (&suspended.leases, &suspended.fenced);
+            suspended.durability = logged(Durability::read(&vfs, leases, fenced, waiting));
+        }
+        if let Err(err) = suspended.local.seal() {
+            warn!(error = %err, "the local store stays marked as having unflushed edits");
+        }
         info!(
             space = %suspended.config.space_name,
             workspaces = suspended.leases.len(),
@@ -128,15 +153,13 @@ impl SpaceDaemon {
         );
     }
 
-    pub(super) async fn handle_unmount(
-        &self,
-        force: bool,
-        offline: bool,
-    ) -> Result<SpaceIpcResponse> {
+    pub(super) async fn handle_unmount(&self, teardown: Teardown) -> Result<SpaceIpcResponse> {
         let mut state = self.state.lock().await;
-        self.tear_down(&mut state, Teardown { force, offline })
-            .await?;
-        Ok(SpaceIpcResponse::Ok)
+        let durability = self.tear_down(&mut state, teardown).await?;
+        Ok(SpaceIpcResponse::Unmounted {
+            store_retained: self.store_dir.has_store(),
+            durability,
+        })
     }
 
     /// Tear down what is left when the daemon ends, like a forced unmount.
@@ -145,50 +168,104 @@ impl SpaceDaemon {
         let teardown = Teardown {
             force: true,
             offline: false,
+            discard: false,
         };
-        self.tear_down(&mut state, teardown).await
+        self.tear_down(&mut state, teardown).await.map(drop)
     }
 
-    async fn tear_down(&self, state: &mut DaemonState, teardown: Teardown) -> Result<()> {
-        match &mut state.space {
-            SpaceState::Detached => {}
+    /// End the Space on this host. Returns what then exists here only, if this daemon can tell.
+    async fn tear_down(
+        &self,
+        state: &mut DaemonState,
+        teardown: Teardown,
+    ) -> Result<Option<DurabilityStatus>> {
+        let durability = match &mut state.space {
+            SpaceState::Detached => {
+                self.leave_store(teardown)?;
+                None
+            }
             SpaceState::Attached(attached) => self.close_attached(attached, teardown).await?,
-            SpaceState::Suspended(suspended) => self.discard(suspended, teardown).await?,
-        }
+            SpaceState::Suspended(suspended) => self.close_suspended(suspended, teardown).await?,
+        };
         self.forget_shared_keys();
         self.mesh.unregister().await;
         state.space = SpaceState::Detached;
         state.ended = true;
-        Ok(())
+        Ok(durability.map(|durability| durability.status))
+    }
+
+    /// End without having had a key for the local store that an earlier run may have left.
+    fn leave_store(&self, teardown: Teardown) -> Result<()> {
+        if teardown.discard {
+            return self.store_dir.delete();
+        }
+        match self.store_dir.record() {
+            _ if teardown.accepts_unflushed() => Ok(()),
+            Ok(Some(record)) if !record.flushed => {
+                let now = self.options.clock.now_unix();
+                Err(SpaceError::GrantExpired {
+                    expires_at: now,
+                    now,
+                })
+            }
+            other => other.map(drop),
+        }
     }
 
     /// The five steps for a Space with a live grant.
-    async fn close_attached(&self, attached: &mut AttachedSpace, teardown: Teardown) -> Result<()> {
+    async fn close_attached(
+        &self,
+        attached: &mut AttachedSpace,
+        teardown: Teardown,
+    ) -> Result<Option<Durability>> {
         let revoked = self.stop_serving(attached, teardown.force).await?;
         assert!(attached.nfs.is_none());
+        let goes_on = teardown.force || teardown.discard;
         if !teardown.offline {
-            if let Err(err) = self.store_and_release(attached, teardown.force).await {
-                if !teardown.force {
+            if let Err(err) = self.store_and_release(attached, goes_on).await {
+                if !goes_on {
                     return Err(err);
                 }
-                warn!(error = %err, "the forced teardown goes on without storing every edit");
+                warn!(error = %err, "the teardown goes on without storing every edit");
             }
         }
-        match attached.local.store.journal_keys() {
-            Ok(waiting) if waiting.is_empty() => {}
-            Ok(waiting) => warn!(
-                waiting = waiting.len(),
-                "unmounting drops commit attestations that were never stored"
-            ),
-            Err(err) => warn!(error = %err, "journal of commit attestations not readable"),
+        let durability = match attached.durability() {
+            Err(err) if !teardown.accepts_unflushed() => return Err(err),
+            read => logged(read),
+        };
+        if let Err(err) = attached.local.seal() {
+            warn!(error = %err, "the local store stays marked as having unflushed edits");
         }
-        attached.local.store.lock();
         if let Some(RevokedServer { server, since }) = revoked {
             tokio::time::sleep_until(since + REVOKE_DRAIN).await;
             server.shutdown().await;
         }
-        remove_local_data(&attached.local.dir);
-        Ok(())
+        self.keep_or_delete(&attached.local, durability.as_ref(), teardown);
+        Ok(durability)
+    }
+
+    /// Delete the locked store if nothing in it exists on this host only, or if that was asked
+    /// for. Keep it otherwise, also if what is in it could not be read.
+    ///
+    /// The Space has ended by then, and cannot go on if the deletion fails. The answer to the
+    /// teardown then says that there is still a store.
+    fn keep_or_delete(
+        &self,
+        local: &LocalStore,
+        durability: Option<&Durability>,
+        teardown: Teardown,
+    ) {
+        assert!(local.store().is_locked());
+        let must_retain = durability.is_none_or(|durability| durability.must_retain);
+        let path = self.store_dir.path().display();
+        if teardown.discard || !must_retain {
+            if let Err(err) = local.delete() {
+                warn!(store = %path, error = %err, "the local store was not deleted");
+            }
+            return;
+        }
+        local.retain();
+        warn!(store = %path, "the local store is kept; mount the Space again to go on with it");
     }
 
     /// Steps 1 and 2: unmount, and close the server. Without `force`, a failure changes nothing.
@@ -238,6 +315,14 @@ impl SpaceDaemon {
         })?
     }
 
+    /// Have the kernel send what it has cached for the mount, if there is one.
+    pub(super) async fn write_back_mounted(&self, attached: &AttachedSpace) -> Result<()> {
+        match &attached.mountpoint {
+            Some(mountpoint) if attached.nfs.is_some() => self.write_back(mountpoint).await,
+            _ => Ok(()),
+        }
+    }
+
     /// Force the unmount, and log if even that fails.
     pub(super) async fn force_unmount(&self, mountpoint: &Path) -> Result<()> {
         let os_mounts = &self.options.os_mounts;
@@ -251,8 +336,9 @@ impl SpaceDaemon {
 
     /// Steps 3 and 4: flush every leased workspace, then release what is confirmed.
     ///
-    /// Returns the first error. Without `force`, an error in step 3 leaves out step 4.
-    async fn store_and_release(&self, attached: &mut AttachedSpace, force: bool) -> Result<()> {
+    /// Returns the first error. Unless the teardown `goes_on`, an error in step 3 leaves out
+    /// step 4.
+    async fn store_and_release(&self, attached: &mut AttachedSpace, goes_on: bool) -> Result<()> {
         let mut first_error = self.upload_attestations(attached).await.err();
         let workspaces: Vec<WorkspaceName> = attached.leases.keys().cloned().collect();
         let mut confirmed: Vec<(WorkspaceName, Blake3Digest)> = Vec::new();
@@ -265,7 +351,7 @@ impl SpaceDaemon {
                 }
             }
         }
-        if let Some(err) = first_error.take_if(|_| !force) {
+        if let Some(err) = first_error.take_if(|_| !goes_on) {
             return Err(err);
         }
         for (workspace, snapshot) in confirmed {
@@ -283,14 +369,17 @@ impl SpaceDaemon {
         first_error.map_or(Ok(()), Err)
     }
 
-    /// End a suspended Space. Edits that were never flushed are lost, which has to be asked for.
-    async fn discard(&self, suspended: &mut SuspendedSpace, teardown: Teardown) -> Result<()> {
-        let accepted = teardown.force || teardown.offline;
-        if !accepted && !suspended.leases.is_empty() {
+    /// End a suspended Space. Without a grant nothing of it can be stored, so its edits stay in
+    /// the local store, which has to be asked for if there are any.
+    async fn close_suspended(
+        &self,
+        suspended: &mut SuspendedSpace,
+        teardown: Teardown,
+    ) -> Result<Option<Durability>> {
+        let record = self.store_dir.record();
+        let is_flushed = matches!(record, Ok(Some(record)) if record.flushed);
+        if !is_flushed && !teardown.accepts_unflushed() {
             return Err(suspended.refusal(self.options.clock.now_unix()));
-        }
-        for workspace in suspended.leases.keys() {
-            warn!(%workspace, "discarding edits that were not flushed before the grant ended");
         }
         if let Some(mountpoint) = suspended.mountpoint.as_ref() {
             if suspended.still_mounted {
@@ -300,16 +389,17 @@ impl SpaceDaemon {
         if let Some(server) = suspended.nfs.take() {
             server.shutdown().await;
         }
-        suspended.local.store.lock();
-        remove_local_data(&suspended.local.dir);
-        Ok(())
+        suspended.local.store().lock();
+        let durability = suspended.durability.clone();
+        self.keep_or_delete(&suspended.local, durability.as_ref(), teardown);
+        Ok(durability)
     }
 }
 
-pub(super) fn remove_local_data(dir: &Path) {
-    if let Err(err) = std::fs::remove_dir_all(dir) {
-        warn!(dir = %dir.display(), error = %err, "encrypted local data not removed");
-    }
+/// What was read, or `None` with a warning.
+fn logged(read: Result<Durability>) -> Option<Durability> {
+    read.inspect_err(|err| warn!(error = %err, "what exists on this host only is not known"))
+        .ok()
 }
 
 fn unmount_timed_out() -> SpaceError {

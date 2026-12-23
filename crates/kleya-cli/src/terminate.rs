@@ -247,7 +247,15 @@ async fn unmount_each(
                 .ok_or(Kept::Interrupted)?,
         };
         let (reason, reachable) = match outcome {
-            RemoteUnmount::Confirmed => continue,
+            RemoteUnmount::Confirmed { left } => {
+                if let Some(left) = left {
+                    let left = shortened(&left);
+                    output::hint(format_args!(
+                        "space '{space}': {left}; that is lost with the Node"
+                    ));
+                }
+                continue;
+            }
             RemoteUnmount::NotAttached => {
                 absent.push(space.clone());
                 continue;
@@ -284,7 +292,7 @@ async fn force_all(
         if let RemoteUnmount::Unconfirmed { reason, .. } = outcome {
             let reason = shortened(&reason);
             output::hint(format_args!(
-                "space '{space}': the unmount could not be forced: {reason}"
+                "space '{space}' after a forced unmount: {reason}"
             ));
         }
     }

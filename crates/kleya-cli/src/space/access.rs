@@ -3,7 +3,7 @@
 //! "Revoking access and rotating keys" in `06-ipc-and-daemon.md` specifies the steps and exits.
 
 use super::{
-    ask_space_on_node, confirm_repair, map_space_err, mint_worker_authority,
+    ask_space_on_node, confirm_on_terminal, map_space_err, mint_worker_authority,
     owner::{overtaken, unexpected, Owner, Query},
     parse_ws_name, send_local_space_ipc, utc, NodeAnswer,
 };
@@ -267,7 +267,7 @@ pub(super) async fn confirm(
     if options.yes {
         return Ok(true);
     }
-    match confirm_repair(question, cancel).await {
+    match confirm_on_terminal(question, cancel).await {
         Err(_) if cancel.is_cancelled() => Ok(false),
         answer => answer.map(|()| true),
     }

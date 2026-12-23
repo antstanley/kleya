@@ -1,6 +1,6 @@
 # 02 — Logical Namespace and Version Control Semantics
 
-**Status:** Draft · **Date:** 2026-12-22 · **Owner:** Ant Stanley · **Scope:** spaces
+**Status:** Draft · **Date:** 2026-12-23 · **Owner:** Ant Stanley · **Scope:** spaces
 
 Every host mounts a Space as a single directory tree divided into the four consistency slices defined in [`01-domain-model.md`](01-domain-model.md) (see [`00-overview.md`](00-overview.md) for system shape). Slice rules align filesystem operations with Jujutsu (`jj`) and Git (`git`) on-disk invariants so concurrent multi-geo agents avoid lock contention and repository corruption.
 
@@ -43,6 +43,8 @@ Every host mounts a Space as a single directory tree divided into the four consi
 ```
 
 Direct working-tree file creation at `repo/` outside `.git/` and `.jj/` returns `NFS3ERR_ACCES`. All checkouts reside under `ws/<ws>/`.
+
+**What is published.** `kleya-spaced` publishes `ws/<ws>/` except `LocalScratch` paths. Files written under `repo/` (including `repo/.git/worktrees/<ws>/`), `artifacts/` and `shared/` stay on the host that wrote them. What this page and the [outage matrix](05-loopback-nfs-and-recovery.md#partition-degradation-and-recovery-matrix) say about replicating these areas takes effect only once something publishes them. The first client write to one of these areas marks it **unpublished** in the local store, which is then [retained](05-loopback-nfs-and-recovery.md#retained-local-store) when the Space is unmounted. `kleya space status`, `unmount` and `kleya terminate` name the unpublished areas, and `ws release` warns if `repo/` is one. Git commits reach other hosts by pushing to a Git remote.
 
 ---
 

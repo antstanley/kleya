@@ -160,13 +160,14 @@ async fn a_busy_mount_is_noticed_through_a_symbolic_link() {
         ipc_version: IPC_VERSION_V1,
         force: false,
         offline: false,
+        discard: false,
     };
     let busy = ipc_request(daemon.control_socket(), &request).await;
     let busy = format!("{:?}", busy.unwrap());
     assert!(busy.contains("the mountpoint is busy"), "{busy}");
     blocking(move || drop(file)).await;
     let done = ipc_request(daemon.control_socket(), &request).await;
-    assert_eq!(done.unwrap(), SpaceIpcResponse::Ok);
+    assert_eq!(done.unwrap(), super::unmounted_clean());
     tokio::time::timeout(STEP_LIMIT, daemon.wait())
         .await
         .unwrap()

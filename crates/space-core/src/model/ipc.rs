@@ -4,6 +4,7 @@ use crate::{
     error::{Result, SpaceError},
     limits::{IPC_VERSION_V1, ML_KEM_768_CT_B64_LEN, ML_KEM_768_EK_B64_LEN},
     model::{
+        durability::DurabilityStatus,
         identifiers::{
             AuthorIdentity, Blake3Digest, CommitVcs, IrohEndpointId, KeyId, LeaseMode, SpaceId,
             SpaceName, WorkspaceName,
@@ -67,14 +68,17 @@ pub enum SpaceIpcRequest {
         /// Protocol version (`1`).
         ipc_version: u32,
     },
-    /// Flush dirty snapshots, release leases (unless `offline`), and stop the daemon.
+    /// Flush dirty snapshots, release leases (unless `offline`), and stop the daemon. Answered
+    /// with `unmounted`.
     Unmount {
         /// Protocol version (`1`).
         ipc_version: u32,
-        /// Force unmount even if flush fails.
+        /// Go on although the mountpoint is busy or a flush fails.
         force: bool,
-        /// Skip S3 lease release while disconnected.
+        /// Store and release nothing.
         offline: bool,
+        /// Delete the local store, also if something in it is stored nowhere else.
+        discard: bool,
     },
     /// Attach or take over a workspace lease.
     WsAttach {
@@ -244,6 +248,19 @@ pub enum SpaceIpcResponse {
         leased_workspaces: Vec<WorkspaceName>,
         /// Number of online authenticated peers.
         online_peers: u64,
+        /// Whether the Space is not attached while its local store is kept.
+        store_retained: bool,
+        /// What exists on this host only. Absent if the daemon has had no key for the store.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        durability: Option<DurabilityStatus>,
+    },
+    /// The Space is unmounted, and the daemon ends.
+    Unmounted {
+        /// Whether the local store is kept.
+        store_retained: bool,
+        /// What exists on this host only. Absent if the daemon has had no key for the store.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        durability: Option<DurabilityStatus>,
     },
     /// Result of signing a VCS commit buffer.
     CommitSigned {
@@ -301,6 +318,14 @@ impl SpaceIpcResponse {
                 });
             }
             Self::CommitVerified { author, .. } => author.validate()?,
+            Self::Status {
+                durability: Some(durability),
+                ..
+            }
+            | Self::Unmounted {
+                durability: Some(durability),
+                ..
+            } => durability.validate()?,
             Self::Error { reason, .. } if reason.is_empty() => {
                 return Err(SpaceError::Validation {
                     reason: "error reason must not be empty".into(),

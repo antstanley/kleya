@@ -60,10 +60,13 @@ mod lost_record;
 mod node_access;
 mod owner;
 mod recover;
+mod status;
+mod unmount;
 
 pub(crate) use access::Change;
 pub(crate) use node_access::{find_node, NodeAccess, NodeMember};
 use owner::{overtaken, CurrentAccess, Owner};
+pub(crate) use unmount::unmount_at;
 
 const SPACED_AUTOSTART_TIMEOUT: Duration = Duration::from_secs(5);
 const SPACED_AUTOSTART_POLL: Duration = Duration::from_millis(50);
@@ -99,8 +102,7 @@ pub async fn run_space(
             let space_name = parse_space_name(&name)?;
             let signer = HybridSigningKeyPair::generate().map_err(map_space_err)?;
             let master_key = Zeroizing::new(random_bytes::<32>().map_err(map_space_err)?);
-            let local_salt = Zeroizing::new(random_bytes::<32>().map_err(map_space_err)?);
-            let envelope = signer.to_key_envelope(&master_key, Some(&local_salt));
+            let envelope = signer.to_key_envelope(&master_key);
             let space_id = signer.space_id();
             let author_template = match (author_name, author_email) {
                 (Some(n), Some(e)) => {
@@ -204,66 +206,19 @@ pub async fn run_space(
             name,
             force,
             offline,
+            discard,
+            yes,
         } => {
-            let space_name = parse_space_name(&name)?;
-            let resp = send_local_space_ipc(
-                space_name.as_str(),
-                &SpaceIpcRequest::Unmount {
-                    ipc_version: IPC_VERSION_V1,
-                    force,
-                    offline,
-                },
-            )
-            .await?;
-            expect_space_ok(space_name.as_str(), None, resp)?;
-            output::line(format_args!("unmounted space '{space_name}'"))?;
-            Ok(0)
+            let space = parse_space_name(&name)?;
+            let options = unmount::Options { force, offline };
+            if discard {
+                unmount::run_discard(cfg, &space, options, yes, cancel).await
+            } else {
+                unmount::run_unmount(&space, options).await
+            }
         }
         SpaceCommand::Status { name, json } => {
-            let space_name = parse_space_name(&name)?;
-            let resp = send_local_space_ipc(
-                space_name.as_str(),
-                &SpaceIpcRequest::Status {
-                    ipc_version: IPC_VERSION_V1,
-                },
-            )
-            .await?;
-            match resp {
-                SpaceIpcResponse::Status {
-                    space_name,
-                    space_id,
-                    mounted,
-                    mountpoint,
-                    leased_workspaces,
-                    online_peers,
-                } => {
-                    if json {
-                        let payload = serde_json::json!({
-                            "space_name": space_name,
-                            "space_id": space_id,
-                            "mounted": mounted,
-                            "mountpoint": mountpoint,
-                            "leased_workspaces": leased_workspaces,
-                            "online_peers": online_peers,
-                        });
-                        print_json_data(&payload)?;
-                    } else {
-                        output::line(format_args!(
-                            "space={space_name} id={space_id} mounted={mounted} \
-                             mountpoint={} peers={online_peers} leased={}",
-                            mountpoint.as_deref().unwrap_or("-"),
-                            leased_workspaces.len()
-                        ))?;
-                    }
-                    Ok(0)
-                }
-                SpaceIpcResponse::Error { code, reason } => {
-                    Err(map_space_ipc_error(code, space_name.as_str(), None, reason))
-                }
-                _ => Err(Error::Io(io::Error::other(
-                    "unexpected SpaceIpcResponse to Status",
-                ))),
-            }
+            status::run_status(&parse_space_name(&name)?, json).await
         }
         SpaceCommand::Ws { action } => run_space_ws(action).await,
         SpaceCommand::Attach {
@@ -361,16 +316,9 @@ pub async fn run_space(
             }
             SpaceDaemonCommand::Stop { name, force } => {
                 let space_name = parse_space_name(&name)?;
-                let resp = send_local_space_ipc(
-                    space_name.as_str(),
-                    &SpaceIpcRequest::Unmount {
-                        ipc_version: IPC_VERSION_V1,
-                        force,
-                        offline: false,
-                    },
-                )
-                .await?;
-                expect_space_ok(space_name.as_str(), None, resp)?;
+                let offline = false;
+                let options = unmount::Options { force, offline };
+                unmount::unmount(&space_name, options).await?;
                 output::line(format_args!("stopped kleya-spaced for '{space_name}'"))?;
                 Ok(0)
             }
@@ -565,6 +513,7 @@ async fn run_space_ws(action: SpaceWsCommand) -> Result<i32> {
             output::line(format_args!(
                 "released workspace '{ws_name}' in space '{space_name}'"
             ))?;
+            status::warn_of_local_commits(&space_name, &ws_name).await;
             Ok(0)
         }
         SpaceWsCommand::List { name, json } => {
@@ -931,6 +880,9 @@ async fn attach_space(
     let name = owner.config.space_name.clone();
     let workspace = options.workspace.as_ref().map(WorkspaceName::as_str);
     let mut current = owner.current(cancel).await?;
+    if let AttachHost::Node(binding) = host {
+        start_remote_space(cfg, binding, &name, cancel).await?;
+    }
     let mut has_warned = false;
     for _ in 0..ACCESS_ATTEMPTS_MAX {
         let enrolled = match host {
@@ -981,6 +933,41 @@ async fn attach_space(
     Err(overtaken())
 }
 
+/// Send one frame to the `kleyad` of a Node, and return its answer.
+async fn ask_node(
+    cfg: &ParsedConfig,
+    binding: &HostBinding,
+    frame: CoreFrame,
+    cancel: &CancellationToken,
+) -> Result<CoreFrame> {
+    let mut bus = KleyadBus::connect_or_start(cfg, &resolve_runtime_paths()?).await?;
+    tokio::select! {
+        biased;
+        () = cancel.cancelled() => Err(Error::UserAborted),
+        reply = bus.remote_core(binding.clone(), frame) => reply,
+    }
+}
+
+/// Have a Node start the daemon of a Space, unless it runs.
+async fn start_remote_space(
+    cfg: &ParsedConfig,
+    binding: &HostBinding,
+    space: &SpaceName,
+    cancel: &CancellationToken,
+) -> Result<()> {
+    let frame = CoreFrame::EnableCapability {
+        capability: CapabilityName::new("spaces")?,
+        instance: space.to_string(),
+    };
+    match ask_node(cfg, binding, frame, cancel).await? {
+        CoreFrame::Ok => Ok(()),
+        CoreFrame::Error { code, reason } => Err(map_core_error(code, &reason)),
+        _ => Err(Error::Io(io::Error::other(
+            "unexpected CoreFrame reply to EnableCapability",
+        ))),
+    }
+}
+
 /// Refuse a host that names another endpoint than the one it was `paired` with. Its grant would
 /// be shown as that of someone else, and `kleya space revoke --node` would not end it.
 fn check_enrolled(paired: Option<&str>, enrolled: &SpaceIpcResponse) -> Result<()> {
@@ -1009,6 +996,16 @@ async fn enroll_local_space(
     if running.as_ref().map_or_else(is_invalid_reply, |_| true) {
         return running;
     }
+    start_local_space(cfg, name, &request, cancel).await
+}
+
+/// Start the daemon of a Space, and return its first answer to `request`.
+async fn start_local_space(
+    cfg: &ParsedConfig,
+    name: &str,
+    request: &SpaceIpcRequest,
+    cancel: &CancellationToken,
+) -> Result<SpaceIpcResponse> {
     let spaced = find_trusted_spaced(cfg)?;
     let paths = resolve_runtime_paths()?;
     let _ = KleyadBus::connect_or_start(cfg, &paths).await?;
@@ -1019,29 +1016,19 @@ async fn enroll_local_space(
         .stderr(Stdio::null())
         .process_group(0)
         .spawn()?;
-    wait_for_local_space_enroll(name, cancel).await
-}
-
-async fn wait_for_local_space_enroll(
-    space_name: &str,
-    cancel: &CancellationToken,
-) -> Result<SpaceIpcResponse> {
-    let req = SpaceIpcRequest::EnrollInfo {
-        ipc_version: IPC_VERSION_V1,
-    };
     let deadline = std::time::Instant::now() + SPACED_AUTOSTART_TIMEOUT;
     while std::time::Instant::now() < deadline {
         if cancel.is_cancelled() {
             return Err(Error::UserAborted);
         }
-        match send_local_space_ipc(space_name, &req).await {
+        match send_local_space_ipc(name, request).await {
             Err(e) if !is_invalid_reply(&e) => {}
             answered => return answered,
         }
         tokio::time::sleep(SPACED_AUTOSTART_POLL).await;
     }
     Err(Error::Io(io::Error::other(format!(
-        "kleya-spaced for '{space_name}' did not start within {}s",
+        "kleya-spaced for '{name}' did not start within {}s",
         SPACED_AUTOSTART_TIMEOUT.as_secs()
     ))))
 }
@@ -1122,8 +1109,8 @@ fn build_attach_grant_request(
 /// What is known of a Space on a Node after it was asked to unmount there.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum RemoteUnmount {
-    /// Its edits are stored and its leases released.
-    Confirmed,
+    /// Its edits are stored. What else is lost with the Node, if anything.
+    Confirmed { left: Option<String> },
     /// The Node does not run this Space.
     NotAttached,
     /// Its edits may not be stored.
@@ -1165,6 +1152,7 @@ pub(crate) async fn unmount_remote_space(
         ipc_version: IPC_VERSION_V1,
         force,
         offline: false,
+        discard: false,
     };
     let answer = tokio::select! {
         biased;
@@ -1243,10 +1231,20 @@ fn read_node_answer(frame: CoreFrame) -> NodeAnswer {
     }
 }
 
-/// Only an `ok` from the Space confirms anything.
+/// Only `unmounted` from the Space, without unflushed edits, confirms anything.
 fn read_unmount_answer(answer: NodeAnswer) -> RemoteUnmount {
     let reason = match answer {
-        NodeAnswer::Space(SpaceIpcResponse::Ok) => return RemoteUnmount::Confirmed,
+        NodeAnswer::Space(SpaceIpcResponse::Unmounted {
+            store_retained,
+            durability,
+        }) => match unmount::Kept::new(store_retained, durability) {
+            None => return RemoteUnmount::Confirmed { left: None },
+            Some(kept) if kept.has_every_edit_stored() => {
+                let left = Some(kept.to_string());
+                return RemoteUnmount::Confirmed { left };
+            }
+            Some(kept) => kept.to_string(),
+        },
         NodeAnswer::NotAttached => return RemoteUnmount::NotAttached,
         NodeAnswer::Failed { reason, reachable } => {
             return RemoteUnmount::Unconfirmed { reason, reachable };
@@ -1389,19 +1387,12 @@ async fn send_remote_space_ipc(
 ) -> Result<SpaceIpcResponse> {
     req.validate().map_err(map_space_err)?;
     let payload = serde_json::to_vec(req).map_err(|e| Error::Io(io::Error::other(e)))?;
-    let paths = resolve_runtime_paths()?;
-    let mut bus = KleyadBus::connect_or_start(cfg, &paths).await?;
     let frame = CoreFrame::CapabilityControl {
         capability: CapabilityName::new("spaces")?,
         instance: space_name.to_owned(),
         payload_b64: B64.encode(payload),
     };
-    let reply = tokio::select! {
-        biased;
-        () = cancel.cancelled() => return Err(Error::UserAborted),
-        res = bus.remote_core(binding.clone(), frame) => res?,
-    };
-    match reply {
+    match ask_node(cfg, binding, frame, cancel).await? {
         CoreFrame::CapabilityControlReply { payload_b64 } => read_space_reply(&payload_b64),
         CoreFrame::Error { code, reason } => Err(map_core_error(code, &reason)),
         _ => Err(Error::Io(io::Error::other(
@@ -1720,7 +1711,7 @@ pub(crate) fn expect_space_ok(
 }
 
 /// Ask for consent on stderr. Without a terminal the answer is no.
-async fn confirm_repair(question: String, cancel: &CancellationToken) -> Result<()> {
+async fn confirm_on_terminal(question: String, cancel: &CancellationToken) -> Result<()> {
     let asks = io::stdin().is_terminal();
     if asks && crate::dispatch::confirm_or_cancel(question, cancel).await? {
         return Ok(());
@@ -1759,9 +1750,67 @@ fn validate_rel_path(rel: &str) -> Result<()> {
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
+    use space_core::model::{
+        DurabilityStatus, UnpublishedArea, WorkspaceDurability, WorkspaceFlushState,
+    };
+
+    fn unmounted(store_retained: bool, status: Option<DurabilityStatus>) -> SpaceIpcResponse {
+        SpaceIpcResponse::Unmounted {
+            store_retained,
+            durability: status,
+        }
+    }
+
+    fn with_edits(state: WorkspaceFlushState) -> DurabilityStatus {
+        let workspace = WorkspaceDurability {
+            workspace: WorkspaceName::new("main").unwrap(),
+            state,
+            unflushed_files: 1,
+            unflushed_bytes: 5,
+            last_flush_at: None,
+            last_error: None,
+        };
+        DurabilityStatus {
+            workspaces: vec![workspace],
+            unpublished_areas: vec![UnpublishedArea::Repo],
+        }
+    }
 
     #[test]
-    fn only_the_answer_ok_confirms_an_unmount() {
+    fn an_unmount_is_confirmed_only_if_every_edit_is_stored() {
+        let read = |answer| read_unmount_answer(NodeAnswer::Space(answer));
+        let all = read(unmounted(false, Some(DurabilityStatus::default())));
+        assert_eq!(all, RemoteUnmount::Confirmed { left: None });
+
+        let fenced = with_edits(WorkspaceFlushState::Fenced);
+        let RemoteUnmount::Confirmed { left: Some(left) } = read(unmounted(true, Some(fenced)))
+        else {
+            panic!("the edits of a fenced workspace are in quarantine");
+        };
+        assert!(left.contains("local changes in repo/"), "{left}");
+        let RemoteUnmount::Confirmed { left: Some(left) } = read(unmounted(true, None)) else {
+            panic!("a daemon without a key refuses if there may be edits");
+        };
+        assert!(left.contains("may have data"), "{left}");
+
+        for state in [
+            WorkspaceFlushState::Pending,
+            WorkspaceFlushState::Failing,
+            WorkspaceFlushState::Suspended,
+        ] {
+            let outcome = read(unmounted(true, Some(with_edits(state))));
+            let RemoteUnmount::Unconfirmed { reason, reachable } = outcome else {
+                panic!("edits that are {state} are not stored");
+            };
+            assert!(reachable && reason.contains("edits of 'main'"), "{reason}");
+        }
+        // Something is kept that has no name.
+        let unnamed = read(unmounted(true, Some(DurabilityStatus::default())));
+        assert!(matches!(unnamed, RemoteUnmount::Unconfirmed { .. }));
+    }
+
+    #[test]
+    fn no_other_answer_confirms_an_unmount() {
         let reply = |response: &SpaceIpcResponse| CoreFrame::CapabilityControlReply {
             payload_b64: B64.encode(serde_json::to_vec(response).unwrap()),
         };
@@ -1778,8 +1827,6 @@ mod tests {
             reachable: true,
         };
         let read_unmount_reply = |frame| read_unmount_answer(read_node_answer(frame));
-        let confirmed = read_unmount_reply(reply(&SpaceIpcResponse::Ok));
-        assert_eq!(confirmed, RemoteUnmount::Confirmed);
         let missing = read_unmount_reply(refused(CoreErrorCode::NotFound));
         assert_eq!(missing, RemoteUnmount::NotAttached);
         // An object that the flush did not find is no sign that the Space is not attached.
@@ -1792,7 +1839,7 @@ mod tests {
         let unreadable = CoreFrame::CapabilityControlReply {
             payload_b64: "%".into(),
         };
-        for frame in [unreadable, CoreFrame::Ok] {
+        for frame in [unreadable, CoreFrame::Ok, reply(&SpaceIpcResponse::Ok)] {
             let outcome = read_unmount_reply(frame);
             assert_eq!(outcome, unconfirmed("the answer cannot be read"));
         }
@@ -1821,7 +1868,7 @@ mod tests {
 
         let root = HybridSigningKeyPair::generate().unwrap();
         let master = [0x42u8; 32];
-        let env = root.to_key_envelope(&master, None);
+        let env = root.to_key_envelope(&master);
         let space_cfg = SpaceConfig {
             space_name: SpaceName::new("demo").unwrap(),
             space_id: root.space_id(),

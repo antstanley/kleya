@@ -2,7 +2,7 @@
 //! replace a lease that fails.
 
 use super::{
-    confirm_repair, map_space_err, mint_worker_authority,
+    confirm_on_terminal, map_space_err, mint_worker_authority,
     owner::{overtaken, unexpected, CurrentAccess, Owner},
     parse_ws_name, utc,
 };
@@ -168,7 +168,7 @@ async fn accept_copied(
         "Objects stored from {after} to {before} would be accepted as copies."
     ));
     let question = format!("accept copied objects in space '{name}'?");
-    confirm_repair(question, cancel).await?;
+    confirm_on_terminal(question, cancel).await?;
 
     let request = WorkerRequest::RecoverCopied {
         config: Box::new(owner.config.clone()),
@@ -250,7 +250,7 @@ async fn repair_lease(
         return Ok(Some(1));
     }
     findings.iter().for_each(output::hint);
-    confirm_repair(describe_question(&plan, name), cancel).await?;
+    confirm_on_terminal(describe_question(&plan, name), cancel).await?;
 
     let current = owner.current(cancel).await?;
     let confirmed = Some(plan.confirmed());

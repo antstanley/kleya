@@ -8,7 +8,10 @@ use space_nfs::{MountRequest, NfsAddress, NfsEndpoint};
 use std::{
     io,
     path::Path,
-    sync::{Mutex, MutexGuard},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Mutex, MutexGuard,
+    },
     time::Duration,
 };
 
@@ -42,6 +45,8 @@ struct Host {
 #[derive(Default)]
 pub struct FakeMounts {
     host: Mutex<Host>,
+    /// Whether a daemon that ended without unmounting has left its mount.
+    left: AtomicBool,
     /// Held by a test to keep an unmount from ending.
     pub unmounting: tokio::sync::Mutex<()>,
 }
@@ -77,6 +82,10 @@ impl FakeMounts {
         self.host().refuse_force = refuse;
     }
 
+    pub fn leave_mount(&self) {
+        self.left.store(true, Ordering::SeqCst);
+    }
+
     /// Commands run since the last call.
     pub fn take_log(&self) -> Vec<&'static str> {
         std::mem::take(&mut self.host().log)
@@ -97,6 +106,10 @@ fn failure(message: &str) -> SpaceError {
 impl OsMounts for FakeMounts {
     fn endpoint(&self, run_dir: &Path, space: &SpaceName) -> Result<NfsEndpoint> {
         SystemMounts.endpoint(run_dir, space)
+    }
+
+    async fn is_left_mounted(&self, _space: &SpaceName, _mountpoint: &Path) -> bool {
+        self.left.load(Ordering::SeqCst)
     }
 
     async fn mount(&self, address: &NfsAddress, request: MountRequest<'_>) -> Result<()> {
@@ -152,6 +165,7 @@ impl OsMounts for FakeMounts {
             return Err(SpaceError::Io(busy));
         }
         host.mounted = None;
+        self.left.store(false, Ordering::SeqCst);
         Ok(())
     }
 }

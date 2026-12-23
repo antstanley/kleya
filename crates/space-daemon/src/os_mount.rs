@@ -3,8 +3,8 @@
 use async_trait::async_trait;
 use space_core::{model::SpaceName, Result, SpaceError};
 use space_nfs::{
-    is_space_mounted, mount_space, prepare_mountpoint, unmount_space, MountRequest, NfsAddress,
-    NfsEndpoint,
+    is_space_left_mounted, is_space_mounted, mount_space, prepare_mountpoint, unmount_space,
+    MountRequest, NfsAddress, NfsEndpoint,
 };
 use std::{
     fs::File,
@@ -24,6 +24,12 @@ pub trait OsMounts: Send + Sync {
     async fn prepare(&self, space: &SpaceName, mountpoint: &Path) -> Result<PathBuf> {
         let _ = space;
         Ok(mountpoint.to_path_buf())
+    }
+
+    /// Whether a mount of `space` is still at `mountpoint`, although its daemon has ended.
+    async fn is_left_mounted(&self, space: &SpaceName, mountpoint: &Path) -> bool {
+        let _ = (space, mountpoint);
+        false
     }
 
     /// Mount the server at `address`.
@@ -59,6 +65,10 @@ impl OsMounts for SystemMounts {
     /// The path has no symbolic links, so that a changed link cannot hide a mount.
     async fn prepare(&self, space: &SpaceName, mountpoint: &Path) -> Result<PathBuf> {
         prepare_mountpoint(space, mountpoint).await
+    }
+
+    async fn is_left_mounted(&self, space: &SpaceName, mountpoint: &Path) -> bool {
+        is_space_left_mounted(space, mountpoint).await
     }
 
     async fn mount(&self, address: &NfsAddress, request: MountRequest<'_>) -> Result<()> {

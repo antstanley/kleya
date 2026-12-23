@@ -1,8 +1,8 @@
 //! Journal of commit attestations that have not reached the object store yet.
 //!
 //! An attestation is journaled before its signature is handed out, and removed once it is
-//! stored. The journal is part of the encrypted database of the current run, like edits that
-//! have not been flushed.
+//! stored. The journal is part of the encrypted local store, which is kept while anything waits
+//! in it, like edits that have not been flushed.
 
 use crate::{limits::ATTESTATION_JOURNAL_MAX, records::put_sealed};
 use serde::{Deserialize, Serialize};

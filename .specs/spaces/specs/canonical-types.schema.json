@@ -126,8 +126,7 @@
           "maxLength": 44
         },
         "ed25519_seed_b64": { "type": "string", "minLength": 44, "maxLength": 44 },
-        "master_aead_key_b64": { "type": "string", "minLength": 44, "maxLength": 44 },
-        "local_disk_salt_b64": { "type": ["string", "null"], "minLength": 44, "maxLength": 44 }
+        "master_aead_key_b64": { "type": "string", "minLength": 44, "maxLength": 44 }
       }
     },
     "SealedEnvelope": {
@@ -981,7 +980,7 @@
           }
         },
         { "type": "object", "additionalProperties": false, "required": ["ipc_version", "kind"], "properties": { "ipc_version": { "$ref": "https://kleya.dev/schemas/canonical-types.schema.json#/$defs/IpcVersion" }, "kind": { "const": "status" } } },
-        { "type": "object", "additionalProperties": false, "required": ["ipc_version", "kind", "force", "offline"], "properties": { "ipc_version": { "$ref": "https://kleya.dev/schemas/canonical-types.schema.json#/$defs/IpcVersion" }, "kind": { "const": "unmount" }, "force": { "type": "boolean" }, "offline": { "type": "boolean" } } },
+        { "type": "object", "additionalProperties": false, "required": ["ipc_version", "kind", "force", "offline", "discard"], "properties": { "ipc_version": { "$ref": "https://kleya.dev/schemas/canonical-types.schema.json#/$defs/IpcVersion" }, "kind": { "const": "unmount" }, "force": { "type": "boolean" }, "offline": { "type": "boolean" }, "discard": { "type": "boolean" } } },
         { "type": "object", "additionalProperties": false, "required": ["ipc_version", "kind", "workspace", "mode"], "properties": { "ipc_version": { "$ref": "https://kleya.dev/schemas/canonical-types.schema.json#/$defs/IpcVersion" }, "kind": { "const": "ws-attach" }, "workspace": { "$ref": "#/$defs/WorkspaceName" }, "mode": { "$ref": "#/$defs/LeaseMode" }, "takeover": { "type": "boolean", "default": false } } },
         { "type": "object", "additionalProperties": false, "required": ["ipc_version", "kind", "workspace"], "properties": { "ipc_version": { "$ref": "https://kleya.dev/schemas/canonical-types.schema.json#/$defs/IpcVersion" }, "kind": { "const": "ws-release" }, "workspace": { "$ref": "#/$defs/WorkspaceName" } } },
         { "type": "object", "additionalProperties": false, "required": ["ipc_version", "kind", "workspace"], "properties": { "ipc_version": { "$ref": "https://kleya.dev/schemas/canonical-types.schema.json#/$defs/IpcVersion" }, "kind": { "const": "exec-env" }, "workspace": { "$ref": "#/$defs/WorkspaceName" } } },
@@ -1001,6 +1000,55 @@
         }
       ]
     },
+    "LocalStoreRecord": {
+      "description": "Plaintext store.json of the local store of a Space on one host.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["version", "space_id", "local_disk_salt_b64", "flushed"],
+      "properties": {
+        "version": { "const": 1 },
+        "space_id": { "$ref": "#/$defs/SpaceId" },
+        "local_disk_salt_b64": { "type": "string", "minLength": 44, "maxLength": 44 },
+        "flushed": {
+          "type": "boolean",
+          "description": "Whether every workspace edit and commit attestation in the store is in the bucket too. True only while the store is closed or locked."
+        }
+      }
+    },
+    "UnpublishedArea": { "enum": ["repo", "artifacts", "shared"] },
+    "WorkspaceDurability": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["workspace", "state", "unflushed_files", "unflushed_bytes"],
+      "properties": {
+        "workspace": { "$ref": "#/$defs/WorkspaceName" },
+        "state": {
+          "enum": ["clean", "pending", "flushing", "failing", "paused", "fenced", "suspended"]
+        },
+        "unflushed_files": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "Files whose content is in no confirmed snapshot. Deletions, renames and changed metadata do not count."
+        },
+        "unflushed_bytes": { "type": "integer", "minimum": 0 },
+        "last_flush_at": { "type": "integer", "minimum": 0 },
+        "last_error": { "type": "string", "minLength": 1 }
+      }
+    },
+    "DurabilityStatus": {
+      "description": "What of a Space exists on one host only.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["workspaces", "unpublished_areas"],
+      "properties": {
+        "workspaces": { "type": "array", "items": { "$ref": "#/$defs/WorkspaceDurability" } },
+        "unpublished_areas": {
+          "type": "array",
+          "uniqueItems": true,
+          "items": { "$ref": "#/$defs/UnpublishedArea" }
+        }
+      }
+    },
     "SpaceIpcResponse": {
       "description": "Local 0600 Unix-socket control responses from kleya-spaced to kleya CLI.",
       "oneOf": [
@@ -1019,7 +1067,7 @@
         {
           "type": "object",
           "additionalProperties": false,
-          "required": ["kind", "space_name", "space_id", "mounted", "leased_workspaces", "online_peers"],
+          "required": ["kind", "space_name", "space_id", "mounted", "leased_workspaces", "online_peers", "store_retained"],
           "properties": {
             "kind": { "const": "status" },
             "space_name": { "$ref": "#/$defs/SpaceName" },
@@ -1027,7 +1075,29 @@
             "mounted": { "type": "boolean" },
             "mountpoint": { "type": ["string", "null"] },
             "leased_workspaces": { "type": "array", "items": { "$ref": "#/$defs/WorkspaceName" } },
-            "online_peers": { "type": "integer", "minimum": 0 }
+            "online_peers": { "type": "integer", "minimum": 0 },
+            "store_retained": {
+              "type": "boolean",
+              "description": "Whether the Space is not attached and its local store is kept."
+            },
+            "durability": {
+              "$ref": "#/$defs/DurabilityStatus",
+              "description": "Absent if the daemon has had no key for the local store since it started."
+            }
+          }
+        },
+        {
+          "type": "object",
+          "description": "Answer to unmount.",
+          "additionalProperties": false,
+          "required": ["kind", "store_retained"],
+          "properties": {
+            "kind": { "const": "unmounted" },
+            "store_retained": { "type": "boolean" },
+            "durability": {
+              "$ref": "#/$defs/DurabilityStatus",
+              "description": "What the local store had when it was closed. Absent if the daemon never had a key for it, or could not read it."
+            }
           }
         },
         { "type": "object", "additionalProperties": false, "required": ["kind", "sshsig_pem", "cert_id", "payload_blake3"], "properties": { "kind": { "const": "commit-signed" }, "sshsig_pem": { "type": "string", "minLength": 1 }, "cert_id": { "$ref": "https://kleya.dev/schemas/canonical-types.schema.json#/$defs/Blake3Digest" }, "payload_blake3": { "$ref": "https://kleya.dev/schemas/canonical-types.schema.json#/$defs/Blake3Digest" } } },

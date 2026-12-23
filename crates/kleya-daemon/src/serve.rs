@@ -8,7 +8,7 @@ use crate::{
     LOCAL_REVISION,
 };
 use kleya_core::{AlpnName, Error, Result};
-use kleya_ipc::{resolve_runtime_dir, HostBindingState};
+use kleya_ipc::{resolve_runtime_dir, spaces_state_dir, HostBindingState};
 use kleya_net::{
     identity::{load_host_binding, HostIdentity},
     parse_endpoint_id, records,
@@ -17,6 +17,7 @@ use kleya_net::{
     transport::{bind_endpoint, build_endpoint_addr, close_endpoint, dial_alpn},
 };
 use std::{
+    future::Future,
     path::{Path, PathBuf},
     sync::Arc,
     time::Duration,
@@ -114,6 +115,21 @@ fn resolve_bin_dir(override_dir: Option<PathBuf>, state_dir: &Path, system_node:
     })
 }
 
+/// Serve, and meanwhile start the daemons of the Spaces that have a local store on this Node.
+async fn serve_with_kept_spaces(
+    serving: impl Future<Output = Result<()>>,
+    supervisor: Option<Arc<CapabilitySupervisor>>,
+) -> Result<()> {
+    let starting = supervisor.map(|supervisor| {
+        tokio::spawn(async move { supervisor.start_spaces_with_a_store().await })
+    });
+    let result = serving.await;
+    if let Some(starting) = starting {
+        starting.abort();
+    }
+    result
+}
+
 /// Run the `kleyad` server loop until `cancel` is triggered (or workstation idle timeout elapses).
 pub async fn run_daemon(opts: ServeOptions, cancel: CancellationToken) -> Result<()> {
     let state_dir = resolve_state_dir(opts.state_dir.as_deref(), opts.system_node)?;
@@ -146,16 +162,15 @@ pub async fn run_daemon(opts: ServeOptions, cancel: CancellationToken) -> Result
         LOCAL_REVISION.to_owned(),
     ));
     router.refuse_nodes(revoked);
-    let supervisor = Arc::new(CapabilitySupervisor::new(
-        bin_dir.clone(),
-        Arc::new(SystemdUnitController {
-            user_scope: !opts.system_node,
-        }),
-    ));
+    let units = Arc::new(SystemdUnitController {
+        user_scope: !opts.system_node,
+    });
+    let supervisor = CapabilitySupervisor::new(bin_dir.clone(), units);
+    let supervisor = Arc::new(supervisor.with_spaces_dir(spaces_state_dir(opts.system_node)));
     let updater = seat.map(|s| Arc::new(CoreUpdater::new(s, cancel.clone())));
     let mut handler = DaemonCoreHandler::new(state_dir.clone());
     handler.bin_dir = Some(bin_dir);
-    handler.supervisor = Some(supervisor);
+    handler.supervisor = Some(Arc::clone(&supervisor));
     handler.updater.clone_from(&updater);
     let core_handler = Arc::new(handler);
 
@@ -189,7 +204,11 @@ pub async fn run_daemon(opts: ServeOptions, cancel: CancellationToken) -> Result
         "kleyad listening"
     );
 
-    let result = server.run(cancel.clone()).await;
+    let result = {
+        let serving = server.run(cancel.clone());
+        // On a workstation `kleya` starts the daemon of a Space.
+        serve_with_kept_spaces(serving, opts.system_node.then_some(supervisor)).await
+    };
     cancel.cancel();
     if let Some(t) = node_task {
         let _ = t.await;

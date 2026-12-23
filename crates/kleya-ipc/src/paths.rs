@@ -62,6 +62,64 @@ pub fn ensure_private_dir(dir: &Path) -> Result<()> {
     Ok(())
 }
 
+/// Default base directory for local Space state, one subdirectory per Space.
+///
+/// `kleya-spaced`, its one-shot worker and `kleya` share it: the worker reads the lease marks
+/// there, and `kleya` finds a local store without a running daemon.
+#[must_use]
+pub fn spaces_state_dir(system_node: bool) -> PathBuf {
+    if system_node {
+        return PathBuf::from("/var/lib/kleya/spaces");
+    }
+    if let Ok(xdg) = std::env::var("XDG_STATE_HOME") {
+        if !xdg.is_empty() {
+            return PathBuf::from(xdg).join("kleya").join("spaces");
+        }
+    }
+    if let Ok(home) = std::env::var("HOME") {
+        if !home.is_empty() {
+            return PathBuf::from(home)
+                .join(".config")
+                .join("kleya")
+                .join("spaces");
+        }
+    }
+    PathBuf::from("/tmp/kleya-spaces")
+}
+
+/// Where a Space with a local store has the record of it, below its directory for Space state.
+const LOCAL_STORE_RECORD: &str = "store/store.json";
+
+/// Whether the host keeps a local store of `space`, which may have edits that exist nowhere else.
+/// `true` also if that cannot be found out.
+#[must_use]
+pub fn has_local_store(state_dir: &Path, space: &str) -> bool {
+    let record = state_dir.join(space).join(LOCAL_STORE_RECORD);
+    let looked = fs::symlink_metadata(record);
+    !looked.is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+}
+
+/// Names of the Spaces of which the host keeps a local store, in order.
+pub fn spaces_with_local_store(state_dir: &Path) -> Result<Vec<String>> {
+    let entries = match fs::read_dir(state_dir) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        entries => entries?,
+    };
+    let mut spaces = Vec::new();
+    for entry in entries {
+        let entry = entry?;
+        let Ok(name) = entry.file_name().into_string() else {
+            continue;
+        };
+        let is_space = entry.file_type()?.is_dir() && validate_instance_id(&name).is_ok();
+        if is_space && has_local_store(state_dir, &name) {
+            spaces.push(name);
+        }
+    }
+    spaces.sort();
+    Ok(spaces)
+}
+
 /// Resolve the runtime directory for `kleyad` sockets with automatic `SUN_LEN` fallback
 /// to `/tmp/kleya-<uid>/`.
 ///
@@ -156,6 +214,34 @@ pub fn ensure_capability_socket_dir(
 mod tests {
     use super::*;
     use std::os::unix::fs::{symlink, PermissionsExt};
+
+    #[test]
+    fn only_spaces_with_a_record_have_a_store() {
+        let tmp = tempfile::tempdir().unwrap();
+        let state = tmp.path().join("spaces");
+        assert_eq!(spaces_with_local_store(&state).unwrap(), [""; 0]);
+        // Of these, one is attached to nothing, one was deleted halfway, and one is no Space.
+        for (dir, has_record) in [
+            ("work/store", true),
+            ("docs/store", true),
+            ("idle/marks", false),
+            ("gone/store", false),
+            ("Not_A.Space/store", true),
+        ] {
+            fs::create_dir_all(state.join(dir)).unwrap();
+            if has_record {
+                fs::write(state.join(dir).join("store.json"), "{}").unwrap();
+            }
+        }
+        fs::write(state.join("file"), "").unwrap();
+        assert_eq!(spaces_with_local_store(&state).unwrap(), ["docs", "work"]);
+        assert!(has_local_store(&state, "work"));
+        for none in ["idle", "gone", "other"] {
+            assert!(!has_local_store(&state, none), "{none}");
+        }
+        // A record that cannot be read may still belong to edits.
+        assert!(has_local_store(&state, "file"));
+    }
 
     #[test]
     fn ensure_private_dir_rejects_symlinks_and_group_writable_dirs() -> Result<()> {

@@ -111,8 +111,6 @@ pub struct DecodedKeyEnvelope {
     pub signer: HybridSigningKeyPair,
     /// 32-byte Space Master AEAD key.
     pub master_key: Zeroizing<[u8; 32]>,
-    /// Optional 32-byte persistent local-disk salt.
-    pub local_disk_salt: Option<Zeroizing<[u8; 32]>>,
 }
 
 impl HybridSigningKeyPair {
@@ -176,39 +174,25 @@ impl HybridSigningKeyPair {
         let mldsa_seed = decode_32(&envelope.mldsa65_seed_b64, "mldsa65_seed_b64")?;
         let ed_seed = decode_32(&envelope.ed25519_seed_b64, "ed25519_seed_b64")?;
         let master_key = decode_32(&envelope.master_aead_key_b64, "master_aead_key_b64")?;
-        let local_salt = envelope
-            .local_disk_salt_b64
-            .as_deref()
-            .map(|s| decode_32(s, "local_disk_salt_b64"))
-            .transpose()?;
         let signer = Self::from_seeds(*mldsa_seed, *ed_seed)?;
         if signer.space_id != envelope.space_id {
             return Err(SpaceError::Crypto {
                 reason: "KeyEnvelope space_id does not match reconstructed root public key".into(),
             });
         }
-        Ok(DecodedKeyEnvelope {
-            signer,
-            master_key,
-            local_disk_salt: local_salt,
-        })
+        Ok(DecodedKeyEnvelope { signer, master_key })
     }
 
-    /// Export this keypair plus `master_aead_key` and optional `local_disk_salt` into a
-    /// compact [`KeyEnvelope`] (`< 400` bytes JSON).
+    /// Export this keypair plus `master_aead_key` into a compact [`KeyEnvelope`] (`< 400` bytes
+    /// JSON).
     #[must_use]
-    pub fn to_key_envelope(
-        &self,
-        master_aead_key: &[u8; 32],
-        local_disk_salt: Option<&[u8; 32]>,
-    ) -> KeyEnvelope {
+    pub fn to_key_envelope(&self, master_aead_key: &[u8; 32]) -> KeyEnvelope {
         KeyEnvelope {
             version: 1,
             space_id: self.space_id,
             mldsa65_seed_b64: B64.encode(self.mldsa65_seed.as_slice()),
             ed25519_seed_b64: B64.encode(self.ed25519_seed.as_slice()),
             master_aead_key_b64: B64.encode(master_aead_key),
-            local_disk_salt_b64: local_disk_salt.map(|s| B64.encode(s)),
         }
     }
 

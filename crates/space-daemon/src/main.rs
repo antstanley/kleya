@@ -6,13 +6,13 @@
 
 use clap::{Parser, Subcommand};
 use kleya_core::display_text::{escape_panics, EscapedWriter};
-use kleya_ipc::{close_inherited_fds, resolve_runtime_dir};
+use kleya_ipc::{close_inherited_fds, resolve_runtime_dir, spaces_state_dir};
 use space_core::{model::SpaceName, ports::SystemClock, SpaceError};
 use space_daemon::{
     bus::KleyadSockets,
     limits::DAEMON_REVISION,
     os_mount::SystemMounts,
-    run::{default_state_dir, run},
+    run::run,
     service::{DaemonOptions, DEFAULT_SIGN_PROGRAM},
     worker::run_stdio_worker,
 };
@@ -144,9 +144,9 @@ fn main() -> ExitCode {
             } => {
                 let run_dir = resolve_runtime_dir(run_dir.as_deref(), system_node)
                     .map_err(|e| SpaceError::Io(std::io::Error::other(e.to_string())))?;
-                let state_dir = state_dir.unwrap_or_else(|| default_state_dir(system_node));
+                let state_dir = state_dir.unwrap_or_else(|| spaces_state_dir(system_node));
                 let sockets = KleyadSockets::in_run_dir(&run_dir);
-                let opts = DaemonOptions {
+                serve(DaemonOptions {
                     space: SpaceName::new(space)?,
                     run_dir,
                     state_dir,
@@ -156,22 +156,42 @@ fn main() -> ExitCode {
                     sign_program,
                     os_mounts: Arc::new(SystemMounts),
                     clock: Arc::new(SystemClock),
-                };
-                let shutdown = CancellationToken::new();
-                let sig_task = tokio::spawn(wait_for_shutdown_signal(shutdown.clone()));
-                let res = run(opts, shutdown).await;
-                sig_task.abort();
-                res
+                })
+                .await
             }
-            Command::Worker => run_stdio_worker().await,
-            Command::Revision => Ok(()),
+            Command::Worker => run_stdio_worker().await.map(|()| None),
+            Command::Revision => Ok(None),
         }
     });
     // A thread that writes back to a mount or runs a mount command can be stuck in the kernel.
     runtime.shutdown_background();
 
-    match result {
-        Ok(()) => ExitCode::SUCCESS,
+    exit_code(result)
+}
+
+/// Run the daemon until it ends or is told to. Returns the path of the local store if it is kept.
+async fn serve(opts: DaemonOptions) -> Result<Option<PathBuf>, SpaceError> {
+    let shutdown = CancellationToken::new();
+    let sig_task = tokio::spawn(wait_for_shutdown_signal(shutdown.clone()));
+    let ended = run(opts, shutdown).await;
+    sig_task.abort();
+    ended
+}
+
+/// Say on stderr how the daemon ended, unless there is nothing left to do.
+fn exit_code(ended: Result<Option<PathBuf>, SpaceError>) -> ExitCode {
+    match ended {
+        Ok(None) => ExitCode::SUCCESS,
+        // On a Node, systemd then starts the daemon again, so that it can still be asked about
+        // the store.
+        Ok(Some(store)) => {
+            let store = store.display();
+            show_error(format_args!(
+                "kleya-spaced: the local store at '{store}' is kept; mount the Space again to go \
+                 on with it"
+            ));
+            ExitCode::FAILURE
+        }
         Err(e) => {
             show_error(format_args!("kleya-spaced: {e}"));
             ExitCode::from(u8::try_from(e.exit_code().code()).unwrap_or(1))

@@ -24,7 +24,7 @@ use std::{
     time::Duration,
 };
 use tempfile::TempPath;
-use tokio::sync::{Semaphore, SemaphorePermit};
+use tokio::sync::{Mutex, Semaphore, SemaphorePermit};
 
 /// Maximum time a restarted capability has to re-register on `kleyad.sock` before rollback.
 pub const CAPABILITY_REGISTRATION_PROBATION: Duration = Duration::from_secs(15);
@@ -48,6 +48,8 @@ const _: () = assert!(
             + UNIT_STATE_SECONDS_MAX
 );
 
+mod spaces;
+
 const REGISTRATION_POLL: Duration = Duration::from_millis(50);
 
 /// Capability installation and rollback supervisor owned by `kleyad`.
@@ -57,6 +59,10 @@ pub struct CapabilitySupervisor {
     probation: Duration,
     /// One permit, held from the replacement of a binary until its probation has ended.
     replacing: Semaphore,
+    /// Base directory of the state of Spaces, where one may have left a local store.
+    spaces_dir: Option<PathBuf>,
+    /// Held while the unit of a Space is started, so that a second start does not restart it.
+    starting: Mutex<()>,
 }
 
 impl CapabilitySupervisor {
@@ -68,6 +74,8 @@ impl CapabilitySupervisor {
             units,
             probation: CAPABILITY_REGISTRATION_PROBATION,
             replacing: Semaphore::new(1),
+            spaces_dir: None,
+            starting: Mutex::new(()),
         }
     }
 
@@ -134,7 +142,14 @@ impl CapabilitySupervisor {
         let started = match self.units.restart(capability, "default").await {
             Ok(()) => {
                 let wanted = Some(expected_revision);
-                registered(router, capability, wanted, prev_epoch, self.probation).await
+                registered(
+                    router,
+                    (capability, "default"),
+                    wanted,
+                    prev_epoch,
+                    self.probation,
+                )
+                .await
             }
             Err(e) => Err(e),
         };
@@ -182,7 +197,7 @@ impl CapabilitySupervisor {
             } else {
                 // systemd also reports success for a program that ends as soon as it has started.
                 let settle = CAPABILITY_ROLLBACK_SETTLE.min(self.probation);
-                let _ = registered(router, capability, None, epoch, settle).await;
+                let _ = registered(router, (capability, "default"), None, epoch, settle).await;
             }
         }
         let state = match self.units.is_running(capability, "default").await {
@@ -231,7 +246,7 @@ fn registration_epoch(router: &BusRouter, capability: &CapabilityName) -> u64 {
 /// is given.
 async fn registered(
     router: &BusRouter,
-    capability: &CapabilityName,
+    (capability, instance): (&CapabilityName, &str),
     revision: Option<&str>,
     epoch: u64,
     limit: Duration,
@@ -240,7 +255,7 @@ async fn registered(
     assert!(!limit.is_zero());
     let deadline = tokio::time::Instant::now() + limit;
     while tokio::time::Instant::now() < deadline {
-        if let Some((found, desc)) = router.find_capability_with_epoch(capability, "default") {
+        if let Some((found, desc)) = router.find_capability_with_epoch(capability, instance) {
             if found > epoch && revision.is_none_or(|revision| desc.revision == revision) {
                 return Ok(());
             }
@@ -248,7 +263,7 @@ async fn registered(
         tokio::time::sleep(REGISTRATION_POLL).await;
     }
     Err(failure(format!(
-        "capability {capability} failed to register within {}s",
+        "capability {capability}/{instance} failed to register within {}s",
         limit.as_secs()
     )))
 }

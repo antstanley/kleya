@@ -104,6 +104,8 @@ struct World {
     grants: [Option<SpaceGrant>; HOSTS],
     /// What each host has written since it attached the workspace.
     written: [Files; HOSTS],
+    /// What of that was in the last snapshot that the host has confirmed.
+    stored: [Files; HOSTS],
     /// Whether the access record was lost everywhere.
     is_lost: bool,
     rogue: Option<Rogue>,
@@ -159,6 +161,7 @@ impl World {
             last_gate: Gate::new(),
             grants,
             written: Default::default(),
+            stored: Default::default(),
             is_lost: false,
             rogue: None,
             rogues: 0,
@@ -387,7 +390,6 @@ impl World {
                 .lose_record()
                 .await;
             (self.grants[host], self.saved[host]) = (None, None);
-            self.written[host].clear();
         }
         self.lab.lose_records().await;
         for machine in self.machines.iter_mut().flatten() {
@@ -614,7 +616,7 @@ impl World {
                 let knows = self.knows_truth(self.saved[lane].as_ref());
                 self.assert_only_members_are_active(lane, knows).await;
             }
-            Done::Published(result) => self.end_change(what, result),
+            Done::Published(result) => self.end_change(what, result, running.was_hidden),
             Done::Delivered(result) => self.end_delivery(what, result).await,
             Done::Collected(Ok(collected)) => {
                 assert!(!blocked, "{}", self.history());
@@ -679,6 +681,7 @@ impl World {
                 for (name, bytes) in &self.written[host] {
                     assert_eq!(files.get(name), Some(bytes), "{}", self.history());
                 }
+                self.stored[host] = self.written[host].clone();
             }
             Err(SpaceError::GrantRevoked { .. }) => {
                 assert!(!self.has_access(host), "{}", self.history());
@@ -687,7 +690,7 @@ impl World {
             Err(SpaceError::KeysNotDelivered { .. }) => {
                 assert!(self.truth.is_some(), "{}", self.history());
             }
-            Err(SpaceError::LeaseFenced { .. }) => self.written[host].clear(),
+            Err(SpaceError::LeaseFenced { .. }) => {}
             // Someone hides the record of that generation, and this host has never seen it.
             Err(SpaceError::UnknownKeyId { .. }) => {
                 let knows = self.knows_truth(self.saved[host].as_ref());
@@ -698,26 +701,42 @@ impl World {
         self.assert_edits_are_kept(host).await;
     }
 
-    /// While a host has the workspace, it can read all that it wrote.
+    /// A host can read all that it wrote in the workspace. If it had to give way, what it had not
+    /// stored is in quarantine. While it has no grant, nobody can look.
     async fn assert_edits_are_kept(&mut self, host: usize) {
         let on = &self.hosts[host];
-        if !on.is_active().await || !on.leased().await.contains(&self.lab.ws) {
-            self.written[host].clear();
+        if !on.is_active().await {
             return;
         }
-        let holder = self.leases.last().and_then(|seen| seen.lease.holder);
-        if holder != Some(on.endpoint()) {
+        let shown = self.shown_on(host).await;
+        let quarantined = on.quarantined_files().await;
+        let holds = on.holds().await;
+        if !on.is_active().await {
+            // It was suspended just now, and some of the content could not be read.
             return;
         }
-        for (name, bytes) in &self.written[host] {
-            let read = on.read(&format!("agent-1/{name}")).await;
-            if !on.is_active().await {
-                // It was suspended just now, and will quarantine what was not stored.
-                break;
-            }
-            let history = self.history();
-            assert_eq!(read.as_ref(), Some(bytes), "{host} lost {name}: {history}");
+        let written = &self.written[host];
+        let holds_all = |tree: &Files| written.iter().all(|(name, b)| tree.get(name) == Some(b));
+        if holds && holds_all(&shown) {
+            return;
         }
+        assert!(
+            *written == self.stored[host] || quarantined.iter().any(holds_all),
+            "{host} lost {:?} (holds: {holds}): {}",
+            written.keys(),
+            self.history()
+        );
+        self.written[host].clear();
+        self.stored[host].clear();
+    }
+
+    async fn shown_on(&self, host: usize) -> Files {
+        let mut files = Files::new();
+        for name in NAMES {
+            let read = self.hosts[host].read(&format!("agent-1/{name}")).await;
+            files.extend(read.map(|bytes| (name.to_owned(), bytes)));
+        }
+        files
     }
 
     async fn end_answer(
@@ -730,12 +749,18 @@ impl World {
         if *answer == SpaceIpcResponse::Ok && what == What::Take {
             assert!(!blocked, "{}", self.history());
         }
+        if *answer == SpaceIpcResponse::Ok && what == What::Release {
+            self.stored[host] = self.written[host].clone();
+        }
         self.assert_edits_are_kept(host).await;
     }
 
-    fn end_change(&mut self, what: What, result: Result<Ending>) {
+    fn end_change(&mut self, what: What, result: Result<Ending>, was_hidden: bool) {
         let ending = match result {
             Ok(ending) => ending,
+            // Its write was refused, and what the store has now does not tell whether an earlier
+            // attempt took effect. That needs someone who removes or replaces the newest record.
+            Err(err) if was_hidden && err.to_string().contains("may have been in force") => return,
             Err(err) => return self.assert_may_stop(&err),
         };
         let Ending::InForce(record, report) = ending else {
@@ -794,9 +819,7 @@ impl World {
             Err(SpaceError::AccessRecordRejected { .. }) if self.is_lost => {}
             Err(err) => self.assert_may_stop(&err),
         }
-        if !self.hosts[host].is_active().await {
-            self.written[host].clear();
-        }
+        self.assert_edits_are_kept(host).await;
     }
 
     /// Someone with access to the bucket puts an older object back, or removes the newest.
@@ -897,7 +920,6 @@ impl World {
     async fn restart(&mut self, host: usize) {
         Arc::get_mut(&mut self.hosts[host]).unwrap().respawn().await;
         self.grants[host] = None;
-        self.written[host].clear();
         self.log.push(format!("{host} restarts"));
     }
 
@@ -909,6 +931,10 @@ impl World {
             "{host} has no workspace: {}",
             self.history()
         );
+        if self.hosts[host].is_read_only().await {
+            // Its quarantine was interrupted. Until that is repeated, nothing can be edited.
+            return;
+        }
         self.next_content += 1;
         let bytes = content(self.next_content);
         self.hosts[host]

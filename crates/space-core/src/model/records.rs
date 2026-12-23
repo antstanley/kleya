@@ -299,9 +299,6 @@ pub struct KeyEnvelope {
     pub ed25519_seed_b64: String,
     /// Base64 of the 32-byte Space Master AEAD key.
     pub master_aead_key_b64: String,
-    /// Optional base64 of the 32-byte persistent local-disk cache salt.
-    #[serde(default)]
-    pub local_disk_salt_b64: Option<String>,
 }
 
 impl std::fmt::Debug for KeyEnvelope {
@@ -312,10 +309,6 @@ impl std::fmt::Debug for KeyEnvelope {
             .field("mldsa65_seed_b64", &"<redacted>")
             .field("ed25519_seed_b64", &"<redacted>")
             .field("master_aead_key_b64", &"<redacted>")
-            .field(
-                "local_disk_salt_b64",
-                &self.local_disk_salt_b64.as_ref().map(|_| "<redacted>"),
-            )
             .finish()
     }
 }

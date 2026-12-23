@@ -1,6 +1,6 @@
 # Architecture Principles
 
-**Status:** Draft · **Date:** 2026-12-22 · **Owner:** Ant Stanley · **Scope:** Repo-wide
+**Status:** Draft · **Date:** 2026-12-23 · **Owner:** Ant Stanley · **Scope:** Repo-wide
 
 `kleya` is a multi-crate hexagonal Rust workspace shipping modular core, CLI, capability, and provider binaries (`kleya`, `kleyad`, `kleya-noded`, `kleya-spaced`, `kleya-node-aws`, and `kleya-enroll-aws`). Shared primitives live in `kleya-core`; the versioned local Unix-socket bus contract lives in `kleya-ipc`; transport and post-quantum peer authentication live in `kleya-net` (`kleyad`); lightweight operator AWS SSO/STS auth lives in `kleya-auth-aws` (`kleya`); Nodes domain and `node-provider/v1` types live in `node-core`; Spaces domain types live in `space-core`; and cloud compute provisioning and workload secret decryption live in out-of-process stdio JSON-RPC plugins (`kleya-node-aws`, `kleya-enroll-aws`) with one-way inward dependencies.
 
@@ -202,7 +202,7 @@ Each binary crate (`kleya-cli`, `kleya-daemon`, `node-daemon`, `space-daemon`, `
 
 | Module | Role |
 |---|---|
-| `build.rs` | Embeds `KLEYA_REVISION` (commit or dirty digest) and `KLEYA_TARGET` at compile time |
+| `build.rs`, `build/` | Embed `KLEYA_REVISION` (commit or dirty digest) and `KLEYA_TARGET` at compile time. The build scripts of the daemons use `build/revision.rs` too, so that all binaries of a checkout have the same revision |
 | `main.rs` | Argv parse, Tokio runtime builder, tracing init, SIGINT handler, dispatch entry, exit-code translation |
 | `clap_args.rs` | `clap::Parser` / `clap::Subcommand` derive types only — no logic |
 | `config_loader.rs` | Multi-format config load + path resolution |

@@ -1,0 +1,219 @@
+//! Starts the daemon of a Space on a Node, and finds Spaces whose daemon should run.
+//!
+//! A Space that is unmounted for good leaves no local store, and its daemon ends. Every other one
+//! has to run, also after the Node has restarted: only its daemon can say what was not stored.
+//! So the store itself says which daemons to start, and no unit has to be enabled for that.
+
+use super::{registered, CapabilitySupervisor, CAPABILITY_REGISTRATION_PROBATION};
+use crate::push::{failure, CORE_RPC_TIMEOUT};
+use kleya_core::{
+    limits::{SPACE_START_SECONDS_MAX, UNIT_COMMAND_SECONDS_MAX, UNIT_STATE_SECONDS_MAX},
+    CapabilityName, Result,
+};
+use kleya_ipc::{has_local_store, spaces_with_local_store, validate_instance_id};
+use kleya_net::router::BusRouter;
+use std::{path::PathBuf, time::Duration};
+
+const START_LIMIT: Duration = Duration::from_secs(SPACE_START_SECONDS_MAX);
+
+// A controller still waits when a start has reached its limit, and one start fits into it.
+const _: () = assert!(SPACE_START_SECONDS_MAX < CORE_RPC_TIMEOUT.as_secs());
+const _: () = assert!(
+    SPACE_START_SECONDS_MAX
+        >= UNIT_STATE_SECONDS_MAX
+            + UNIT_COMMAND_SECONDS_MAX
+            + CAPABILITY_REGISTRATION_PROBATION.as_secs()
+);
+
+impl CapabilitySupervisor {
+    /// Look for the local stores of Spaces below `spaces_dir`.
+    #[must_use]
+    pub fn with_spaces_dir(mut self, spaces_dir: PathBuf) -> Self {
+        self.spaces_dir = Some(spaces_dir);
+        self
+    }
+
+    /// Whether this host may have edits of `space` that are stored nowhere else.
+    pub(crate) fn has_store_of(&self, space: &str) -> bool {
+        let dir = self.spaces_dir.as_deref();
+        dir.is_some_and(|dir| has_local_store(dir, space))
+    }
+
+    /// Start the daemon of `space` unless it is registered, and wait until it is.
+    pub(crate) async fn start_space(&self, space: &str, router: &BusRouter) -> Result<()> {
+        validate_instance_id(space)?;
+        let spaces = CapabilityName::new("spaces")?;
+        if router.find_capability(&spaces, space).is_some() {
+            return Ok(());
+        }
+        let start = async {
+            self.run_unit_of(&spaces, space).await?;
+            registered(router, (&spaces, space), None, 0, self.probation).await
+        };
+        let late = || {
+            failure(format!(
+                "the daemon of space '{space}' did not start within {} s",
+                START_LIMIT.as_secs()
+            ))
+        };
+        let started = tokio::time::timeout(START_LIMIT, start).await;
+        started.map_err(|_| late())?
+    }
+
+    /// Start the unit of a Space. One that runs is left alone, because it may have a mount.
+    async fn run_unit_of(&self, spaces: &CapabilityName, space: &str) -> Result<()> {
+        let _one = self.starting.lock().await;
+        if self.units.is_running(spaces, space).await? {
+            return Ok(());
+        }
+        // A restart starts a stopped unit, and it is the one right that `kleyad` has.
+        self.units.restart(spaces, space).await
+    }
+
+    /// Start the daemon of every Space that has left a local store here. Called once, when
+    /// `kleyad` starts.
+    pub(crate) async fn start_spaces_with_a_store(&self) {
+        let Some(dir) = &self.spaces_dir else {
+            return;
+        };
+        let (kept, spaces) = match (spaces_with_local_store(dir), CapabilityName::new("spaces")) {
+            (Ok(kept), Ok(spaces)) => (kept, spaces),
+            (Err(err), _) | (_, Err(err)) => {
+                tracing::warn!(dir = %dir.display(), error = %err, "cannot look for local stores");
+                return;
+            }
+        };
+        for space in kept {
+            match self.run_unit_of(&spaces, &space).await {
+                Ok(()) => tracing::info!(space, "the daemon of a Space with a local store runs"),
+                Err(err) => {
+                    tracing::warn!(space, error = %err, "a Space with a local store has no daemon");
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use async_trait::async_trait;
+    use kleya_core::{AlpnName, Blake3Digest, IpcVersion};
+    use kleya_ipc::{CapabilityAuthPolicy, CapabilityDescriptor};
+    use kleya_net::{identity::HostIdentity, transport::bind_endpoint};
+    use std::{
+        collections::BTreeSet,
+        fs,
+        path::Path,
+        sync::{Arc, Mutex},
+    };
+
+    /// Units of Spaces. One that is started registers, unless it is `broken`.
+    struct Units {
+        running: Mutex<BTreeSet<String>>,
+        started: Mutex<Vec<String>>,
+        router: Arc<BusRouter>,
+    }
+
+    fn register(router: &BusRouter, space: &str) {
+        let descriptor = CapabilityDescriptor {
+            capability: CapabilityName::new("spaces").unwrap(),
+            instance: space.into(),
+            alpn: AlpnName::space_v1(),
+            route_key: Some(Blake3Digest::from_bytes(
+                blake3::hash(space.as_bytes()).as_bytes(),
+            )),
+            auth_policy: CapabilityAuthPolicy::CapabilityE2e,
+            control_socket: "/tmp/kleya-space-test.sock".into(),
+            revision: "rev1".into(),
+            ipc_version: IpcVersion::V1,
+        };
+        let (events, _) = tokio::sync::mpsc::unbounded_channel();
+        router.register_capability(descriptor, events).unwrap();
+    }
+
+    #[async_trait]
+    impl crate::units::UnitController for Units {
+        async fn restart(&self, capability: &CapabilityName, space: &str) -> Result<()> {
+            assert_eq!(capability.as_str(), "spaces");
+            self.started.lock().unwrap().push(space.into());
+            if space == "absent" {
+                return Err(failure("there is no such unit"));
+            }
+            self.running.lock().unwrap().insert(space.into());
+            if space != "broken" {
+                register(&self.router, space);
+            }
+            Ok(())
+        }
+        async fn is_running(&self, _: &CapabilityName, space: &str) -> Result<bool> {
+            Ok(self.running.lock().unwrap().contains(space))
+        }
+        async fn enable(&self, _: &CapabilityName, _: &str) -> Result<()> {
+            unreachable!("enabling a unit takes a right that kleyad does not have")
+        }
+        async fn disable(&self, _: &CapabilityName, _: &str) -> Result<()> {
+            unreachable!("no Space is disabled")
+        }
+    }
+
+    async fn lab(spaces_dir: &Path) -> (CapabilitySupervisor, Arc<Units>) {
+        let id = Arc::new(HostIdentity::generate_ephemeral().unwrap());
+        let endpoint = bind_endpoint(id.transport.clone(), vec![], true).await;
+        let router = Arc::new(BusRouter::new(endpoint.unwrap(), id, "rev1".into()));
+        let units = Arc::new(Units {
+            running: Mutex::default(),
+            started: Mutex::default(),
+            router,
+        });
+        let supervisor = CapabilitySupervisor::new(spaces_dir.join("bin"), units.clone())
+            .with_probation(Duration::from_millis(100))
+            .with_spaces_dir(spaces_dir.to_path_buf());
+        (supervisor, units)
+    }
+
+    #[tokio::test]
+    async fn a_space_is_started_once_and_never_restarted() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (supervisor, units) = lab(tmp.path()).await;
+        for _ in 0..2 {
+            supervisor.start_space("work", &units.router).await.unwrap();
+        }
+        // One that somebody has started by hand has no unit, and needs none.
+        register(&units.router, "by-hand");
+        let by_hand = supervisor.start_space("by-hand", &units.router).await;
+        assert!(by_hand.is_ok());
+        assert_eq!(*units.started.lock().unwrap(), ["work"]);
+
+        for _ in 0..2 {
+            let failed = supervisor.start_space("broken", &units.router).await;
+            let said = failed.unwrap_err().to_string();
+            assert!(said.contains("spaces/broken failed to register"), "{said}");
+        }
+        let absent = supervisor.start_space("absent", &units.router).await;
+        assert!(absent.unwrap_err().to_string().contains("no such unit"));
+        // It runs without having registered, and may have a mount.
+        assert_eq!(*units.started.lock().unwrap(), ["work", "broken", "absent"]);
+        let invalid = supervisor.start_space("../x", &units.router).await;
+        assert!(invalid.is_err());
+    }
+
+    #[tokio::test]
+    async fn every_space_with_a_store_is_started_with_the_node() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (supervisor, units) = lab(tmp.path()).await;
+        supervisor.start_spaces_with_a_store().await;
+        assert_eq!(units.started.lock().unwrap().len(), 0);
+        for space in ["absent", "docs", "runs", "work"] {
+            let store = tmp.path().join(space).join("store");
+            fs::create_dir_all(&store).unwrap();
+            fs::write(store.join("store.json"), "{}").unwrap();
+        }
+        fs::create_dir_all(tmp.path().join("unmounted")).unwrap();
+        units.running.lock().unwrap().insert("runs".into());
+        supervisor.start_spaces_with_a_store().await;
+        // That one cannot be started does not keep the others from it.
+        assert_eq!(*units.started.lock().unwrap(), ["absent", "docs", "work"]);
+        assert!(supervisor.has_store_of("work") && !supervisor.has_store_of("unmounted"));
+    }
+}

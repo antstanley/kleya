@@ -1,22 +1,24 @@
 //! Attaching a Space: for the first time, with a renewed grant, or after it was unmounted or
 //! suspended.
 
-use super::state::{AttachedSpace, DaemonState, LocalState, SpaceState, SuspendedSpace};
-use super::teardown::remove_local_data;
-use super::{build_object_store, hex_bytes, not_attached, ActiveLease, PresenceOf, SpaceDaemon};
+use super::durable::{put_carry, restore};
+use super::state::{AttachedSpace, DaemonState, GrantEnd, SpaceState, SuspendedSpace};
+use super::{build_object_store, not_attached, ActiveLease, CommitSigner, PresenceOf, SpaceDaemon};
 use crate::{
     access::{AccessSource, Followed},
     hydrate::S3Fallback,
     lease_marks::LeaseMarksFile,
     limits::{BYTES_PER_GIB, HAND_BACK_TIMEOUT},
+    local_store::LocalStore,
     records::read_manifest,
-    snapshot_sync::load_snapshot,
+    snapshot_sync::{load_snapshot, LoadedSnapshot},
     store_time::SampledStore,
     wire::PeerAuth,
 };
 use space_core::{
     authority::AcceptedLease,
-    crypto::{open_attach_subkeys, random_bytes, s3_keys, verify_space_grant, AttachSubkeys},
+    crypto::{open_attach_subkeys, s3_keys, verify_space_grant, AttachSubkeys},
+    leases::{CurrentLease, HeldLease},
     model::{
         IrohEndpointId, LeaseMode, SpaceConfig, SpaceGrant, SpaceIpcResponse, SpaceName,
         StoreCopyWindow, VcsMode, WorkspaceName,
@@ -27,8 +29,8 @@ use space_core::{
     Result, SpaceError,
 };
 use space_nfs::{
-    limits::OS_UNMOUNT_TIMEOUT_SECONDS, ChunkHydrator, ColdReadPolicy, EncryptedLocalStore,
-    MountRequest, NfsServer, SpaceVfs,
+    crash_point, limits::OS_UNMOUNT_TIMEOUT_SECONDS, ChunkHydrator, ColdReadPolicy,
+    EncryptedLocalStore, MountRequest, NfsServer, SpaceVfs,
 };
 use std::{
     collections::BTreeMap,
@@ -111,6 +113,8 @@ impl SpaceDaemon {
         }
         self.join_mesh(attached).await?;
         attached.check_writable()?;
+        // Before the mount, so that nobody works in a tree that is about to be replaced.
+        self.settle_workspaces(attached).await;
         apply_grant_to_leases(attached)?;
         // Commits signed before the previous grant expired may still be in time.
         if let Err(err) = self.upload_attestations(attached).await {
@@ -193,7 +197,7 @@ impl SpaceDaemon {
         let held = match &state.space {
             SpaceState::Attached(attached) => attached.config.space_id,
             SpaceState::Suspended(suspended) => suspended.config.space_id,
-            SpaceState::Detached => return Ok(()),
+            SpaceState::Detached => return self.store_dir.check_space(&config.space_id),
         };
         if held == config.space_id {
             Ok(())
@@ -343,7 +347,7 @@ impl SpaceDaemon {
         Ok(settings)
     }
 
-    /// Make `access` the current one, whatever this daemon holds of the Space.
+    /// Make `access` the current one, whatever this daemon or an earlier one holds of the Space.
     ///
     /// A first attach is mounted here, because it leaves nothing behind if that fails.
     async fn enter(
@@ -365,37 +369,88 @@ impl SpaceDaemon {
                 }
                 self.resume(suspended, access).await?
             }
-            SpaceState::Detached => {
-                let mut attached = self.create_attached(access)?;
-                if let Some(mountpoint) = mountpoint {
-                    if let Err(err) = self.mount_attached(&mut attached, mountpoint).await {
-                        remove_local_data(&attached.local.dir);
-                        return Err(err);
-                    }
-                }
-                attached
-            }
+            SpaceState::Detached => self.attach_store(access, mountpoint).await?,
         };
         state.space = SpaceState::Attached(Box::new(attached));
         Ok(())
     }
 
-    /// Attach for the first time, with an empty local store.
-    fn create_attached(&self, access: Access) -> Result<AttachedSpace> {
-        let salt: [u8; 32] = random_bytes()?;
-        let k_local = access.subkeys.domain_keys.derive_local_key(&salt);
-        let dir = self.new_run_dir(&access.config.space_name)?;
+    /// Open the local store that an earlier run has left, or attach with an empty one.
+    async fn attach_store(
+        &self,
+        access: Access,
+        mountpoint: Option<&Path>,
+    ) -> Result<AttachedSpace> {
         let cache_max_bytes = self.options.cache_max_bytes_override.unwrap_or_else(|| {
             u64::from(access.config.cache_max_gib).saturating_mul(BYTES_PER_GIB)
         });
-        let store = Arc::new(EncryptedLocalStore::open(&dir, *k_local, cache_max_bytes)?);
-        if let Err(err) = check_owner(store.owner_uid(), nix::unistd::geteuid().as_raw()) {
-            remove_local_data(&dir);
-            return Err(err);
+        let keys = &access.subkeys.domain_keys;
+        let space_id = access.config.space_id;
+        let opened = self.store_dir.open(space_id, keys, cache_max_bytes)?;
+        let local = opened.local;
+        let owner = check_owner(local.store().owner_uid(), nix::unistd::geteuid().as_raw());
+        if !opened.is_new {
+            owner?;
+            let mut suspended = self.restore_suspended(local, &access).await?;
+            return self.resume(&mut suspended, access).await;
         }
-        let vfs = self.new_vfs(&access.config.space_name, &store)?;
-        let local = LocalState { dir, salt, store };
-        Ok(new_attached(access, vfs, local))
+        let created = match owner {
+            Ok(()) => self.create_attached(access, local, mountpoint).await,
+            Err(err) => Err(err),
+        };
+        if created.is_err() {
+            if let Err(err) = self.store_dir.delete() {
+                warn!(error = %err, "the new local store was not removed");
+            }
+        }
+        created
+    }
+
+    /// Attach for the first time, with an empty local store.
+    async fn create_attached(
+        &self,
+        access: Access,
+        local: LocalStore,
+        mountpoint: Option<&Path>,
+    ) -> Result<AttachedSpace> {
+        let vfs = self.new_vfs(&access.config.space_name, local.store())?;
+        local.begin_use()?;
+        let ignore = access.settings.ignore.clone();
+        let mut attached = new_attached(access, vfs, local, ignore);
+        attached.save(|_| Ok(()))?;
+        if let Some(mountpoint) = mountpoint {
+            self.mount_attached(&mut attached, mountpoint).await?;
+        }
+        Ok(attached)
+    }
+
+    /// Read what an earlier run has left, which is then like a Space that this one suspended.
+    async fn restore_suspended(
+        &self,
+        local: LocalStore,
+        access: &Access,
+    ) -> Result<SuspendedSpace> {
+        let restored = restore(local.store());
+        let restored = restored.map_err(|err| self.store_dir.unusable(&err.to_string()))?;
+        let mut still_mounted = false;
+        if let Some(mountpoint) = &restored.mountpoint {
+            let (os_mounts, space) = (&self.options.os_mounts, &self.options.space);
+            still_mounted = os_mounts.is_left_mounted(space, mountpoint).await;
+        }
+        let expires_at = access.grant.expires_at;
+        Ok(SuspendedSpace {
+            config: access.config.clone(),
+            ended: GrantEnd::Expired { expires_at },
+            mountpoint: restored.mountpoint,
+            local,
+            leases: restored.leases,
+            fenced: restored.fenced,
+            ignore: restored.ignore,
+            vfs: None,
+            durability: None,
+            nfs: None,
+            still_mounted,
+        })
     }
 
     /// Continue a suspended Space with its local edits and leases.
@@ -407,18 +462,27 @@ impl SpaceDaemon {
         access: Access,
     ) -> Result<AttachedSpace> {
         let local = suspended.local.clone();
-        let k_local = access.subkeys.domain_keys.derive_local_key(&local.salt);
-        local.store.unlock(k_local)?;
-        let vfs = match self.reopen_local_data(suspended).await {
+        local.unlock(&access.subkeys.domain_keys)?;
+        let reopened = self.reopen_local_data(suspended).await;
+        let vfs = match reopened.and_then(|vfs| local.begin_use().map(|()| vfs)) {
             Ok(vfs) => vfs,
             Err(err) => {
-                local.store.lock();
+                local.store().lock();
                 return Err(err);
             }
         };
-        let mut attached = new_attached(access, vfs, local);
+        let ignore = access.settings.ignore.clone();
+        let mut attached = new_attached(access, vfs, local, suspended.ignore.clone());
         attached.mountpoint = suspended.mountpoint.take();
         attached.leases = std::mem::take(&mut suspended.leases);
+        attached.fenced = std::mem::take(&mut suspended.fenced);
+        if let Err(err) = attached.use_ignore(ignore) {
+            suspended.mountpoint = attached.mountpoint;
+            suspended.leases = attached.leases;
+            suspended.fenced = attached.fenced;
+            attached.local.store().lock();
+            return Err(err);
+        }
         info!(
             space = %attached.config.space_name,
             workspaces = attached.leases.len(),
@@ -435,7 +499,7 @@ impl SpaceDaemon {
                 suspended.still_mounted = false;
             }
         }
-        let vfs = self.new_vfs(&suspended.config.space_name, &suspended.local.store)?;
+        let vfs = self.new_vfs(&suspended.config.space_name, suspended.local.store())?;
         if let Some(server) = suspended.nfs.take() {
             server.shutdown().await;
         }
@@ -454,13 +518,6 @@ impl SpaceDaemon {
         Ok(Arc::new(vfs))
     }
 
-    /// Path of a fresh `run-*` directory for one attachment.
-    fn new_run_dir(&self, space: &SpaceName) -> Result<PathBuf> {
-        let run_tag: [u8; 8] = random_bytes()?;
-        let space_dir = self.options.state_dir.join(space.as_str());
-        Ok(space_dir.join(format!("run-{}", hex_bytes(&run_tag))))
-    }
-
     /// Serve the attached Space and mount it. On failure it stays unmounted.
     async fn mount_attached(&self, attached: &mut AttachedSpace, mountpoint: &Path) -> Result<()> {
         assert!(attached.nfs.is_none());
@@ -470,6 +527,8 @@ impl SpaceDaemon {
         let server = NfsServer::bind(endpoint, Arc::clone(&attached.vfs)).await?;
         let path = mountpoint.display().to_string();
         attached.vfs.set_mount_root(Some(path));
+        // Noted first, so that a mount which outlives this process can be found and removed.
+        attached.save_with_mountpoint(Some(mountpoint.clone()), |_| Ok(()))?;
         let request = MountRequest {
             space: &attached.config.space_name,
             token: server.export_token(),
@@ -509,7 +568,7 @@ impl SpaceDaemon {
         };
         self.access.admit_peers(keys.key_id, &attached.followed);
         self.content
-            .set_local(Some(Arc::clone(&attached.local.store)));
+            .set_local(Some(Arc::clone(attached.local.store())));
         self.hydrator.set_s3(Some(S3Fallback {
             store: Arc::clone(&attached.store),
             keys,
@@ -536,6 +595,14 @@ impl SpaceDaemon {
         attached.verify_grant(self.options.clock.now_unix())?;
         if attached.leases.contains_key(&workspace) {
             return self.keep_held_workspace(attached, &workspace, mode).await;
+        }
+        if attached.local.store().edits()?.is_unflushed(&workspace) {
+            return Err(SpaceError::Conflict {
+                reason: format!(
+                    "workspace '{workspace}' has unflushed edits on this host but no lease; its \
+                     tree is not replaced"
+                ),
+            });
         }
         let mode = mode.unwrap_or(LeaseMode::Strict);
         let lease = self
@@ -577,16 +644,8 @@ impl SpaceDaemon {
         let authority = attached.authority(&attached.subkeys);
         let loaded = load_snapshot(&self.mesh, attached.store.as_ref(), &authority, &lease);
         let loaded = loaded.await?;
-        attached.vfs.publish_workspace(loaded.tree, workspace)?;
-        let active = ActiveLease {
-            confirmed: lease.lease().root_snapshot,
-            held: lease,
-            mode,
-            seq: 0,
-            carry: loaded.chunks,
-            commit_signer,
-        };
-        attached.leases.insert(workspace.clone(), active);
+        attached.hold_workspace(lease, mode, loaded, commit_signer)?;
+        crash_point();
         Ok(())
     }
 
@@ -600,11 +659,11 @@ impl SpaceDaemon {
     ) -> Result<()> {
         let held = &attached.active_lease(workspace)?.held;
         let manager = attached.lease_manager(&attached.subkeys);
-        if manager.is_taken(&self.member_signer, held).await? {
+        if matches!(manager.current(held).await?, CurrentLease::Taken(_)) {
             // The flush finds that out as well, fences the workspace and fails.
             self.flush_workspace_locked(attached, workspace).await?;
         }
-        attached.vfs.activate_workspace_lease(workspace)?;
+        attached.let_edit(workspace)?;
         let signs_commits = attached.config.commit_signing;
         let active = attached.active_lease_mut(workspace)?;
         active.mode = mode.unwrap_or(active.mode);
@@ -614,6 +673,48 @@ impl SpaceDaemon {
             attached.active_lease_mut(workspace)?.commit_signer = Some(signer);
         }
         Ok(())
+    }
+}
+
+impl AttachedSpace {
+    /// Show the tree that was loaded for a new `lease`, and let programs edit it. That it is held
+    /// is noted in the same step.
+    fn hold_workspace(
+        &mut self,
+        lease: AcceptedLease,
+        mode: LeaseMode,
+        loaded: LoadedSnapshot,
+        commit_signer: Option<CommitSigner>,
+    ) -> Result<()> {
+        let workspace = &lease.lease().workspace.clone();
+        let active = ActiveLease {
+            confirmed: lease.lease().root_snapshot,
+            held: HeldLease::new(lease),
+            mode,
+            seq: 0,
+            carry: loaded.chunks,
+            last_flush_at: None,
+            last_error: None,
+            is_superseded: false,
+            commit_signer,
+        };
+        let fence = self.fenced.remove(workspace);
+        let replaced = self.leases.insert(workspace.clone(), active);
+        assert!(replaced.is_none());
+        let shown = self.record().and_then(|record| {
+            let carry = &self.active_lease(workspace)?.carry;
+            self.vfs.publish_workspace(loaded.tree, workspace, |tx| {
+                put_carry(tx, workspace, carry)?;
+                tx.update_edits(|edits| edits.forget(workspace))?;
+                record.put(tx)
+            })
+        });
+        if shown.is_err() {
+            self.leases.remove(workspace);
+            self.fenced
+                .extend(fence.map(|fence| (workspace.clone(), fence)));
+        }
+        shown
     }
 }
 
@@ -651,14 +752,20 @@ fn renew(existing: &mut AttachedSpace, access: Access) -> Result<()> {
     existing.presence_updated_at = Some(access.presence_updated_at);
     existing.presence_key_id = existing.grant.key_id;
     existing.default_vcs = settings.default_vcs;
-    existing.ignore = settings.ignore;
     existing.store_copies = settings.store_copies;
     existing.marks = settings.marks;
     existing.store = access.store;
-    Ok(())
+    existing.use_ignore(settings.ignore)
 }
 
-fn new_attached(access: Access, vfs: Arc<SpaceVfs>, local: LocalState) -> AttachedSpace {
+/// `ignore` holds the patterns by which edits in `local` were noted so far.
+fn new_attached(
+    access: Access,
+    vfs: Arc<SpaceVfs>,
+    local: LocalStore,
+    ignore: SpaceIgnore,
+) -> AttachedSpace {
+    vfs.set_ignore(ignore.clone());
     AttachedSpace {
         config: access.config,
         presence_key_id: access.grant.key_id,
@@ -670,7 +777,7 @@ fn new_attached(access: Access, vfs: Arc<SpaceVfs>, local: LocalState) -> Attach
         source: access.source,
         subkeys: access.subkeys,
         default_vcs: access.settings.default_vcs,
-        ignore: access.settings.ignore,
+        ignore,
         store_copies: access.settings.store_copies,
         marks: access.settings.marks,
         store: access.store,
@@ -680,6 +787,7 @@ fn new_attached(access: Access, vfs: Arc<SpaceVfs>, local: LocalState) -> Attach
         local,
         mountpoint: None,
         leases: BTreeMap::new(),
+        fenced: BTreeMap::new(),
         certs_by_id: BTreeMap::new(),
         attestations_by_payload: BTreeMap::new(),
     }
@@ -689,15 +797,16 @@ fn new_attached(access: Access, vfs: Arc<SpaceVfs>, local: LocalState) -> Attach
 ///
 /// The others stay in the lease list, because their edits may not be flushed.
 fn apply_grant_to_leases(attached: &mut AttachedSpace) -> Result<()> {
-    for (workspace, lease) in &mut attached.leases {
+    let held: Vec<WorkspaceName> = attached.leases.keys().cloned().collect();
+    for workspace in &held {
         let permitted = attached.grant.allows_workspace_write(workspace);
         if permitted {
-            attached.vfs.activate_workspace_lease(workspace)?;
+            attached.let_edit(workspace)?;
         } else {
             attached.vfs.release_workspace_lease(workspace);
         }
         if !permitted || !attached.config.commit_signing {
-            lease.commit_signer = None;
+            attached.active_lease_mut(workspace)?.commit_signer = None;
         }
     }
     Ok(())

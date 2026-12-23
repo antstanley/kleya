@@ -12,6 +12,7 @@ mod tests;
 pub use self::index::ChunkOrigin;
 use self::{index::CacheIndex, records::CacheRecords};
 use crate::{
+    crash_point,
     limits::{
         CACHE_EVICT_STEP_CHUNKS, CACHE_FILE_LOCKS, CACHE_SPACE_POLL_MS, CACHE_SPACE_SETTLE_MS,
         STORE_RECORDS_BYTES, STORE_RESERVE_BYTES,
@@ -162,6 +163,11 @@ impl ChunkCache {
 
     pub(crate) fn space_for_files(&self) -> Result<VolumeSpace> {
         self.shared.space_for_files()
+    }
+
+    /// Stop caching, and delete every chunk and the reserved space.
+    pub(crate) fn close(&self) -> Result<()> {
+        self.shared.close()
     }
 
     pub(crate) fn stats(&self) -> CacheStats {
@@ -380,6 +386,27 @@ impl Shared {
         }
         self.state().crowded = true;
         self.changed.notify_all();
+    }
+
+    /// The key must be gone, so that nothing is stored any more.
+    fn close(&self) -> Result<()> {
+        assert!(self.key().is_err());
+        let index = CacheIndex::with_capacity(0);
+        {
+            let mut state = self.state();
+            state.stop = true;
+            state.index = index;
+            state.gone.clear();
+        }
+        self.changed.notify_all();
+        // The thread writes it no more: it looks at `stop` before each part of the file.
+        self.reserve.release();
+        self.records.clear()?;
+        for id in chunk_files(&self.dir)? {
+            fs::remove_file(chunk_path(&self.dir, &id))?;
+            crash_point();
+        }
+        Ok(())
     }
 
     /// Free bytes that the owner may use, or `u64::MAX` if they are unknown.

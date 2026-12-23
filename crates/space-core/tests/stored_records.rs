@@ -22,7 +22,9 @@ use space_core::{
         MlKem768KeyPair, SpaceDomainKeys,
     },
     fakes::{first_access, FakeClock, InMemoryLeaseMarks, InMemoryObjectStore},
-    leases::{FlushOutcome, FlushStart, GitRefLockManager, WorkspaceLeaseManager},
+    leases::{
+        CurrentLease, FlushOutcome, FlushStart, GitRefLockManager, HeldLease, WorkspaceLeaseManager,
+    },
     merkle::{encode_snapshot, hash_directory, SnapshotBundle},
     model::{
         AuthorIdentity, Blake3Digest, CommitSigningCert, CommitVcs, GrantRole, IrohEndpointId,
@@ -747,20 +749,18 @@ async fn a_lease_survives_its_writers_grant_and_flushes_in_one_second_stay_order
 
     let reader_marks = InMemoryLeaseMarks::new();
     let reader = t.manager(&reader_marks);
-    let mut held = first.clone();
+    let mut held = HeldLease::new(first.clone());
     for n in 2..4 {
         let some = Some(grant.clone());
         let start = t.start().await;
-        let flushed = mgr
-            .flush_or_fence(&t.f.member, some, &held, digest(n), &start)
-            .await;
+        let flushed = mgr.flush(&t.f.member, some, &held, digest(n), &start).await;
         let FlushOutcome::Flushed { lease } = flushed.unwrap() else {
             panic!("flush was fenced");
         };
         assert_eq!(lease.lease().updated_at, held.lease().updated_at + 1);
         // A reader that saved the previous lease accepts this one.
         assert_eq!(reader.fetch(&t.f.ws).await.unwrap().unwrap(), *lease);
-        held = *lease;
+        held.go_on_from(*lease);
     }
 
     // A year later the grant has long expired; the lease is still readable, the grant is not.
@@ -769,7 +769,7 @@ async fn a_lease_survives_its_writers_grant_and_flushes_in_one_second_stay_order
     assert_eq!(read.lease().root_snapshot, digest(3));
     let start = t.start().await;
     let late = mgr
-        .flush_or_fence(&t.f.member, Some(grant), &held, digest(4), &start)
+        .flush(&t.f.member, Some(grant), &held, digest(4), &start)
         .await;
     assert!(matches!(late, Err(SpaceError::GrantExpired { .. })));
 }
@@ -788,7 +788,13 @@ async fn an_older_or_missing_lease_is_refused_and_nothing_is_written() {
     let old = t.store.get(&t.key()).await.unwrap().unwrap().bytes;
     let start = t.start().await;
     let flushed = mgr
-        .flush_or_fence(root, None, &first, digest(2), &start)
+        .flush(
+            root,
+            None,
+            &HeldLease::new(first.clone()),
+            digest(2),
+            &start,
+        )
         .await
         .unwrap();
     let FlushOutcome::Flushed { lease: held } = flushed else {
@@ -797,20 +803,17 @@ async fn an_older_or_missing_lease_is_refused_and_nothing_is_written() {
     // The mark waits for the confirmation.
     assert_eq!(t.marks.mark(&t.f.ws).unwrap(), Some(first.mark()));
     mgr.save_mark(&held);
+    let mark = held.mark();
+    let held = HeldLease::new(*held);
 
     // The first flush of the same epoch is put back.
     let any = PutCondition::Unconditional;
     t.store.put(&t.key(), old, any).await.unwrap();
     let before = t.store.list("").await.unwrap();
     let refused = mgr.fetch(&t.f.ws).await.unwrap_err();
-    let command = format!(
-        "`kleya space recover team --ws agent-1 --mark {}`",
-        held.mark()
-    );
+    let command = format!("`kleya space recover team --ws agent-1 --mark {mark}`");
     assert!(refused.to_string().contains(&command), "{refused}");
-    let flush = mgr
-        .flush_or_fence(root, None, &held, digest(3), &start)
-        .await;
+    let flush = mgr.flush(root, None, &held, digest(3), &start).await;
     assert!(matches!(flush, Err(SpaceError::LeaseRolledBack { .. })));
     let attach = mgr.attach(root, None, &t.f.ws, ep, mode, true).await;
     assert!(matches!(attach, Err(SpaceError::LeaseRolledBack { .. })));
@@ -818,9 +821,7 @@ async fn an_older_or_missing_lease_is_refused_and_nothing_is_written() {
 
     // The lease is gone altogether.
     t.store.delete(&t.key()).await.unwrap();
-    let flush = mgr
-        .flush_or_fence(root, None, &held, digest(3), &start)
-        .await;
+    let flush = mgr.flush(root, None, &held, digest(3), &start).await;
     assert!(matches!(
         flush,
         Err(SpaceError::LeaseRolledBack { found: None, .. })
@@ -1177,28 +1178,28 @@ async fn a_flush_goes_on_from_this_hosts_own_newer_lease_and_from_no_other() {
         .create_initial(root, None, &t.f.ws, Some(ep), mode, vcs, digest(1))
         .await
         .unwrap();
-    assert_eq!(mgr.check_held(root, &held).await.unwrap(), held);
+    let held = HeldLease::new(held);
+    assert_eq!(mgr.check_held(&held).await.unwrap(), *held.accepted());
 
     let start = FlushStart::sample(&t.store, &t.f.known, &t.f.ws)
         .await
         .unwrap();
-    let flushed = mgr
-        .flush_or_fence(root, None, &held, digest(2), &start)
-        .await;
+    let flushed = mgr.flush(root, None, &held, digest(2), &start).await;
     let FlushOutcome::Flushed { lease } = flushed.unwrap() else {
         panic!("flush was fenced");
     };
     // The mark is saved once the flush is confirmed, and not by finding the lease.
-    assert_eq!(mgr.check_held(root, &held).await.unwrap(), *lease);
-    assert_eq!(t.marks.mark(&t.f.ws).unwrap(), Some(held.mark()));
+    assert_eq!(mgr.check_held(&held).await.unwrap(), *lease);
+    assert_eq!(t.marks.mark(&t.f.ws).unwrap(), Some(held.accepted().mark()));
 
+    let (first, held) = (held, HeldLease::new((*lease).clone()));
     // The same epoch written with another key is not this host's flush.
     let grant = t.f.grant(GrantRole::Writer, &[&t.f.ws]);
     let foreign = t.f.lease(1, MID + 9, Some(grant));
     let bytes = seal_record(&t.f.keys, LEASE_AAD, &foreign).unwrap();
     let any = PutCondition::Unconditional;
     t.store.put(&t.key(), bytes, any).await.unwrap();
-    assert_eq!(mgr.check_held(root, &lease).await.unwrap(), *lease);
+    assert_eq!(mgr.check_held(&held).await.unwrap(), *lease);
 
     // An own update that was put back after this host had accepted a newer one does not count.
     let newer = LeaseMark {
@@ -1210,7 +1211,7 @@ async fn a_flush_goes_on_from_this_hosts_own_newer_lease_and_from_no_other() {
     let put_back = seal_record(&t.f.keys, LEASE_AAD, lease.lease()).unwrap();
     let any = PutCondition::Unconditional;
     t.store.put(&t.key(), put_back, any).await.unwrap();
-    let refused = t.manager(&marks).check_held(root, &held).await;
+    let refused = t.manager(&marks).check_held(&first).await;
     let refused = refused.unwrap_err();
     assert!(
         matches!(refused, SpaceError::LeaseRolledBack { .. }),
@@ -1223,7 +1224,7 @@ async fn a_flush_goes_on_from_this_hosts_own_newer_lease_and_from_no_other() {
         .await
         .unwrap();
     assert_eq!(taken.lease().epoch, 2);
-    assert_eq!(mgr.check_held(root, &lease).await.unwrap(), *lease);
+    assert_eq!(mgr.check_held(&held).await.unwrap(), *lease);
 }
 
 /// A daemon goes on from the lease with which it took back a workspace that it had released, and
@@ -1239,7 +1240,10 @@ async fn only_a_lease_that_took_the_same_tree_back_is_this_hosts_own_later_one()
         .create_initial(root, None, &t.f.ws, Some(ep), mode, vcs, digest(1))
         .await
         .unwrap();
+    let mut held = HeldLease::new(held);
     let first = held.lease().epoch;
+    // It is about to take the workspace back from its release, two epochs later.
+    held.note(first + 2, root.public_key());
     let other = IrohEndpointId::from_bytes([0xEE; 32]);
     let cases = [
         (2, ep, 1, true),
@@ -1270,12 +1274,10 @@ async fn only_a_lease_that_took_the_same_tree_back_is_this_hosts_own_later_one()
         // Finding the lease of another holder raises the mark, which the next case must not see.
         let marks = InMemoryLeaseMarks::new();
         let mgr = t.manager(&marks);
-        let found = mgr.check_held(root, &held).await.unwrap();
-        assert_eq!(found != held, is_own, "{context}");
-        assert_eq!(
-            mgr.is_taken(root, &held).await.unwrap(),
-            !is_own,
-            "{context}"
-        );
+        let found = mgr.check_held(&held).await.unwrap();
+        assert_eq!(found != *held.accepted(), is_own, "{context}");
+        let current = mgr.current(&held).await.unwrap();
+        let expected = matches!(current, CurrentLease::Own(own) if own == found);
+        assert_eq!(expected, is_own, "{context}");
     }
 }

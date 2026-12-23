@@ -1,6 +1,7 @@
 //! Commits that arrive late, whose answer is lost, or whose objects do not last.
 
 use super::*;
+use crate::unmounted_clean;
 use space_core::limits::{FLUSH_COMMIT_ATTEMPTS_MAX, FLUSH_COMMIT_SECONDS_MAX};
 use std::sync::atomic::{AtomicU32, Ordering};
 
@@ -85,10 +86,11 @@ async fn a_chunk_that_is_gone_everywhere_is_named_and_nothing_is_committed() {
     let (lab, mut host) = flushed_host(0xC2).await;
     host.rehydrate().await;
     // The content was never read here, so this host has no copy.
+    let packlet = lab.packlet_with(&content(1)).await;
+    lab.disk.delete(&packlet).await.unwrap();
+    // A file that no snapshot is to have holds nothing up.
     host.rename(FILE, "agent-1/target/file.bin").await;
     host.flush().await.unwrap();
-    lab.clock.advance(2 * DAY);
-    lab.gc().await.unwrap();
     host.rename("agent-1/target/file.bin", "agent-1/sub/file.bin")
         .await;
     host.write("agent-1/edit.bin", &content(3)).await;
@@ -103,6 +105,49 @@ async fn a_chunk_that_is_gone_everywhere_is_named_and_nothing_is_committed() {
     let expected = files(&[("edit.bin", &content(3))]);
     assert_eq!(lab.committed_files().await, Ok(expected));
     host.stop().await;
+}
+
+/// The collector may have deleted what an old quarantine record names. Until one is confirmed, the
+/// only copy of the edits is the workspace.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_quarantine_that_is_stored_too_late_moves_nothing() {
+    let (lab, host) = flushed_host(0xCB).await;
+    host.write(FILE, &content(2)).await;
+    let other = lab.host().await;
+    other.hold(true).await;
+    let clock = Arc::clone(&lab.clock);
+    before_first(&host.line, 1, (Op::Put, "quarantine/"), move |_| {
+        clock.advance(FLUSH_COMMIT_SECONDS_MAX + 1);
+        async { Act::Fail }
+    });
+    let failed = host.flush().await.unwrap_err();
+    assert!(
+        !matches!(failed, SpaceError::LeaseFenced { .. }),
+        "{failed}"
+    );
+    assert_eq!(host.read(FILE).await, Some(content(2)));
+    // It is not reported as fenced, which would say that the edits are safe.
+    assert_eq!(host.state().await, Some(WorkspaceFlushState::Failing));
+    assert!(host.is_read_only().await && host.holds().await);
+    assert_eq!(host.quarantined_files().await, Vec::<Files>::new());
+
+    // A record that arrives too late does not count, and is stored again.
+    let (clock, records) = (Arc::clone(&lab.clock), Arc::new(AtomicU32::new(0)));
+    let seen = Arc::clone(&records);
+    host.line.before_each(move |request| {
+        if request.op == Op::Put && request.key.starts_with("quarantine/") {
+            let is_first = seen.fetch_add(1, Ordering::SeqCst) == 0;
+            clock.advance(u64::from(is_first) * (FLUSH_COMMIT_SECONDS_MAX + 1));
+        }
+        std::future::ready(Act::Go)
+    });
+    let fenced = host.flush().await.unwrap_err();
+    assert!(matches!(fenced, SpaceError::LeaseFenced { .. }), "{fenced}");
+    assert_eq!(records.load(Ordering::SeqCst), 2);
+    assert_eq!(host.quarantined_files().await, [only(&content(2))]);
+    assert_eq!(host.read(FILE).await, Some(content(1)));
+    host.stop().await;
+    other.stop().await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -257,7 +302,7 @@ async fn an_unconfirmed_flush_keeps_the_space_attached_with_its_edits() {
     // The mark still names the last snapshot that is sure to last.
     assert_eq!(std::fs::read(host.node.marks_path()).unwrap(), marked);
 
-    assert_eq!(host.unmount().await, SpaceIpcResponse::Ok);
+    assert_eq!(host.unmount().await, unmounted_clean());
     assert_eq!(lab.committed_files().await, Ok(only(&content(2))));
     assert_eq!(lab.stored_lease().await.unwrap().holder, None);
     host.stop().await;
@@ -346,7 +391,7 @@ async fn a_release_whose_answer_was_lost_is_not_a_fence() {
             assert_eq!(lab.committed_files().await, Ok(only(&last)));
             assert!(lab.stored_lease().await.unwrap().holder.is_some());
         }
-        assert_eq!(host.unmount().await, SpaceIpcResponse::Ok);
+        assert_eq!(host.unmount().await, unmounted_clean());
         assert_eq!(lab.committed_files().await, Ok(only(&last)));
         assert_eq!(lab.keys("quarantine/").await, Vec::<String>::new());
         host.stop().await;
@@ -393,18 +438,15 @@ async fn a_workspace_that_was_taken_back_without_an_answer_is_not_a_fence() {
     assert_eq!(lab.keys("commits/certs/").await.len(), certificates + 1);
     assert_eq!(lab.committed_files().await, Ok(only(&content(4))));
     assert_eq!(lab.stored_lease().await.unwrap().epoch, own.epoch);
-    assert_eq!(host.unmount().await, SpaceIpcResponse::Ok);
+    assert_eq!(host.unmount().await, unmounted_clean());
     assert_eq!(lab.keys("quarantine/").await, Vec::<String>::new());
     host.stop().await;
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_late_commit_before_a_crash_is_refused_and_can_be_repaired() {
-    let (lab, mut host) = flushed_host(0xC9).await;
-    host.write(FILE, &content(2)).await;
-    // The host sleeps for 30 hours between dating the lease and sending it. In the meantime a
-    // collection removes what it uploaded.
-    let collecting = Arc::clone(&lab);
+/// Flush once. The host sleeps for 30 hours between dating the lease and sending it. In the
+/// meantime a collection removes what it uploaded. After that its connection is lost.
+async fn commit_too_late(lab: &Arc<Lab>, host: &Host) {
+    let collecting = Arc::clone(lab);
     let sent = AtomicU32::new(0);
     host.line.before_each(move |request| {
         let is_lease = request.is(Op::Put, "leases/");
@@ -422,7 +464,53 @@ async fn a_late_commit_before_a_crash_is_refused_and_can_be_repaired() {
         }
     });
     host.flush().await.unwrap_err();
+}
+
+/// The new lease of the next run must not make other hosts accept what is gone.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_late_commit_before_a_crash_is_replaced_by_a_new_snapshot() {
+    let (lab, mut host) = flushed_host(0xCA).await;
+    let first = lab.stored_lease().await.unwrap();
+    host.write(FILE, &content(2)).await;
+    commit_too_late(&lab, &host).await;
     host.crash().await;
+    let late = lab.stored_lease().await.unwrap();
+    assert_ne!(late.root_snapshot, first.root_snapshot);
+    assert!(lab.committed_files().await.unwrap_err().contains("is gone"));
+
+    // Also a run that ends before its flush is confirmed leaves nothing that others take.
+    host.line.before_each(|request| async move {
+        if request.is(Op::Put, "leases/") {
+            return Act::Fail;
+        }
+        Act::Go
+    });
+    host.start().await;
+    assert_eq!(host.state().await, Some(WorkspaceFlushState::Failing));
+    host.crash().await;
+    assert_eq!(lab.stored_lease().await.unwrap(), late);
+
+    host.start().await;
+    host.hold(false).await;
+    assert!(lab.lease_is_in_time().await);
+    assert_eq!(lab.committed_files().await, Ok(only(&content(2))));
+    assert_eq!(host.read(FILE).await, Some(content(2)));
+    assert_eq!(lab.keys("quarantine/").await, Vec::<String>::new());
+    lab.clock.advance(1);
+    lab.gc().await.unwrap();
+    assert_eq!(lab.committed_files().await, Ok(only(&content(2))));
+    host.write(FILE, &content(3)).await;
+    host.flush().await.unwrap();
+    assert_eq!(lab.committed_files().await, Ok(only(&content(3))));
+    host.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_late_commit_before_a_crash_is_refused_and_can_be_repaired() {
+    let (lab, mut host) = flushed_host(0xC9).await;
+    host.write(FILE, &content(2)).await;
+    commit_too_late(&lab, &host).await;
+    host.crash_and_lose_the_store().await;
     let gone = lab.committed_files().await.unwrap_err();
     assert!(gone.contains("is gone"), "{gone}");
 

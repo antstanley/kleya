@@ -125,6 +125,11 @@ pub const LEASE_MARK_ENTRY_BYTES_MAX: usize = 256;
 pub const LEASE_MARKS_BYTES_MAX: usize = 1_048_576;
 /// Maximum number of copy windows in one `SpaceManifest`.
 pub const STORE_COPIES_MAX: usize = 16;
+/// Epochs and keys that a host remembers for one lease it holds. Each restart that does not get
+/// as far as storing a lease adds one.
+pub const SIGNED_EPOCHS_MAX: usize = 32;
+/// Largest `store.json` of a local store, in bytes.
+pub const LOCAL_STORE_RECORD_BYTES_MAX: usize = 1_024;
 /// Longest copy window in seconds (7 days).
 pub const STORE_COPY_WINDOW_SECONDS_MAX: u64 = 604_800;
 /// Maximum number of failing records listed in one `recover-report`.

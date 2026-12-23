@@ -80,6 +80,16 @@ impl CacheRecords {
         Ok((chunks, unreadable))
     }
 
+    /// Remove all records, for which no key is needed.
+    pub(super) fn clear(&self) -> Result<()> {
+        let tx = self.db.begin_write().map_err(map_redb)?;
+        {
+            let mut table = tx.open_table(CHUNKS).map_err(map_redb)?;
+            table.retain(|_, _| false).map_err(map_redb)?;
+        }
+        tx.commit().map_err(map_redb)
+    }
+
     /// Remove the records of `gone` and then write those of `changed`, in one transaction.
     ///
     /// It is not forced to the disk. What a power failure takes back are chunks that can be

@@ -1,6 +1,6 @@
 # 02 — Capability, Plugin Management and Multi-Binary Updates
 
-**Status:** Draft · **Date:** 2026-12-22 · **Owner:** Ant Stanley · **Scope:** cli
+**Status:** Draft · **Date:** 2026-12-23 · **Owner:** Ant Stanley · **Scope:** cli
 
 `kleya cap` and `kleya node provider` give users explicit control over which Tier 1 capabilities (`kleya-noded`, `kleya-spaced`) and Tier 2 plugins (`kleya-node-<provider>`, `kleya-auth-<name>`) are installed and enabled on their workstation or on paired Nodes.
 
@@ -44,7 +44,7 @@
    - `bin_dir` is created with mode `0700` if it does not exist and must otherwise pass the trusted `bin_dir` check, before anything is downloaded. The new binary is staged in `bin_dir`, must answer `--version` with the expected line, and is then renamed into place. A failed install leaves no file under the binary's name, and an existing binary as it was.
    - With `--node`, pushes the binary from `bin_dir` via `CoreFrame::InstallCapability` when it is trusted and in the executable format of the Node's operating system, then sends `CoreFrame::EnableCapability`. Otherwise it only enables the capability, and says on stderr that no binary was pushed and why. The Node enables a unit only as far as [its rights](../../core/specs/04-supervision-and-updates.md#rights-to-control-units) go. On a launched Node that suffices for `nodes`, whose unit is enabled at launch, and for `spaces`, which needs only its binary there.
    - **`kleya cap update [<cap>] [--node HANDLE]`** does the same for one capability or for every enabled one. Naming a third-party capability is `ConfigInvalid` (2). Without a name, third-party capabilities are skipped with a note on stderr. With `--node`, a missing, untrusted or unsuitable local binary of any of them is `ConfigInvalid` (2) and nothing is sent.
-3. **`kleya cap disable <cap> [--node HANDLE] [--force]`** stops the capability's service unit or background daemon cleanly (unmounting each local Space, with `--force` if given, and stopping with the error of the first that fails), unregisters its ALPN from `kleyad`, and marks it disabled without deleting user data. A launched Node refuses this with `Io` (74), and the message names the command to run on the Node, or for `spaces` the units of its Spaces.
+3. **`kleya cap disable <cap> [--node HANDLE] [--force]`** stops the capability's service unit or background daemon cleanly (unmounting each local Space, with `--force` if given, naming each local store that is kept, and stopping with the error of the first that fails), unregisters its ALPN from `kleyad`, and marks it disabled without deleting user data. A launched Node refuses this with `Io` (74), and the message names the command to run on the Node, or for `spaces` the units of its Spaces.
 4. **`kleya node provider [list | enable <provider> | disable <provider> | update [<provider>]]`**:
    - `list` scans `bin_dir` for valid `kleya-node-<provider>` binaries, calls `DescribeProvider` (`node-provider/v1`), and prints `ProviderPluginStatus` records (including third-party plugins dropped into `bin_dir`).
    - `enable <provider>` and `update [<provider>]` treat `kleya-node-<provider>` as `kleya cap enable` and `kleya cap update` treat a local capability binary. `enable` then calls `DescribeProvider`.
