@@ -22,6 +22,8 @@ The last row includes Git objects: a commit made in a workspace and not pushed t
 
 Edited files also never return their local space while mounted, and every flush uploads all of them again. [`03-sparse-storage-and-s3.md`](../spaces/specs/03-sparse-storage-and-s3.md#assumptions-and-open-questions) already asks whether a flushed, untouched file should become a carried file. This change does that.
 
+Background uploads also need smaller snapshots. A `.snap` lists the whole workspace and contains every file of up to 4 KiB in base64. For 100,000 files from public Rust packages, half of which are that small, it is 113 MiB before compression. `SNAPSHOT_DECOMPRESSED_BYTES_MAX` is 64 MiB, so such a workspace cannot be flushed at all today, and one half that size uploads its small files again with every flush.
+
 The lease protections are incomplete. `LEASE_HEARTBEAT_SECONDS` has no user, so a host learns that its workspace was taken over only when it next flushes. `check_strict_grace` is called only in tests, so `strict` mode, the default, behaves like `optimistic`. `kleya space exec` never stops its child when a workspace is fenced.
 
 ---
@@ -30,9 +32,9 @@ The lease protections are incomplete. `LEASE_HEARTBEAT_SECONDS` has no user, so 
 
 | Canonical page | Nature of change |
 |---|---|
-| [`01-domain-model.md`](../spaces/specs/01-domain-model.md) | Add flush and `exec` limits; redefine `LEASE_HEARTBEAT_SECONDS` and `LEASE_STRICT_GRACE_SECONDS`; add `LocalStoreRecord` and `DurabilityStatus`; remove the salt from `KeyEnvelope` |
+| [`01-domain-model.md`](../spaces/specs/01-domain-model.md) | Add flush and `exec` limits; lower `INLINE_FILE_BYTES_MAX`; redefine `LEASE_HEARTBEAT_SECONDS` and `LEASE_STRICT_GRACE_SECONDS`; add `LocalStoreRecord` and `DurabilityStatus`; remove the salt from `KeyEnvelope` |
 | [`02-namespace-and-vcs.md`](../spaces/specs/02-namespace-and-vcs.md) | State which slices are published |
-| [`03-sparse-storage-and-s3.md`](../spaces/specs/03-sparse-storage-and-s3.md) | Schedule flushes; carry chunks of modified files; add extent reclamation; keep offline attestations; replace the `k_local` salt rule |
+| [`03-sparse-storage-and-s3.md`](../spaces/specs/03-sparse-storage-and-s3.md) | Keep small files out of snapshots; schedule flushes; carry chunks of modified files; add extent reclamation; keep offline attestations; replace the `k_local` salt rule |
 | [`05-loopback-nfs-and-recovery.md`](../spaces/specs/05-loopback-nfs-and-recovery.md) | Keep the local store across daemon runs; add stable-storage rules, heartbeats and the `strict` pause; close an edit-loss window in fencing |
 | [`06-ipc-and-daemon.md`](../spaces/specs/06-ipc-and-daemon.md) | Add `ws flush` and `unmount --discard`; redefine `--offline` and `--force`; set the lease mode default for each command; stop `exec` children; extend `Status` |
 | [`06-launch-and-connect.md`](../06-launch-and-connect.md) | Treat a retained store as unconfirmed; name unpublished data when terminating a Node |
@@ -50,9 +52,12 @@ User documentation changes in the same delivery: [`docs/spaces.md`](../../docs/s
 
 > | Newtype / Constant | Rule / Value | Purpose |
 > |---|---|---|
+> | `INLINE_FILE_BYTES_MAX` | `512` | Files at or below 512 bytes ride inline in `InodeEntry` |
 > | `LEASE_HEARTBEAT_SECONDS` | `20` | Interval at which a holder checks each of its stored leases, and limit on one check |
 > | `LEASE_STRICT_GRACE_SECONDS` | `120` | Longest time without a successful lease check before a `strict` workspace is paused |
 > | `FLUSH_INTERVAL_MIN_SECONDS` | `10` | Minimum gap between the starts of two background flushes of one workspace |
+> | `FLUSH_SNAPSHOT_GAP_FACTOR` | `4` | The gap is at least this many times the upload time of the last `.snap` |
+> | `FLUSH_INTERVAL_MAX_SECONDS` | `300` | Largest gap that a slow `.snap` upload can cause |
 > | `FLUSH_DELAY_MAX_SECONDS` | `30` | Age of the oldest unflushed edit that starts a flush under constant writes |
 > | `FLUSH_RETRY_MAX_SECONDS` | `60` | Backoff ceiling after a failed background flush (starts at 1 s) |
 > | `RECLAIM_QUIET_SECONDS` | `600` | Time without a change after which the extents of a flushed file are reclaimed |
@@ -61,7 +66,7 @@ User documentation changes in the same delivery: [`docs/spaces.md`](../../docs/s
 
 Append to the compile-time assertion list:
 
-> `SNAPSHOT_DEBOUNCE_MS < FLUSH_INTERVAL_MIN_SECONDS * 1_000`, `FLUSH_INTERVAL_MIN_SECONDS < FLUSH_DELAY_MAX_SECONDS`, `FLUSH_DELAY_MAX_SECONDS < FLUSH_COMMIT_SECONDS_MAX` and `3 * LEASE_HEARTBEAT_SECONDS <= LEASE_STRICT_GRACE_SECONDS`.
+> `SNAPSHOT_DEBOUNCE_MS < FLUSH_INTERVAL_MIN_SECONDS * 1_000`, `FLUSH_INTERVAL_MIN_SECONDS < FLUSH_DELAY_MAX_SECONDS`, `FLUSH_DELAY_MAX_SECONDS < FLUSH_INTERVAL_MAX_SECONDS`, `FLUSH_INTERVAL_MAX_SECONDS < FLUSH_COMMIT_SECONDS_MAX` and `3 * LEASE_HEARTBEAT_SECONDS <= LEASE_STRICT_GRACE_SECONDS`.
 
 ### `01-domain-model.md` → Entities (Add)
 
@@ -82,6 +87,15 @@ In the decision *Explicit takeover rule*, replace "Heartbeats report liveness, n
 
 ### `03-sparse-storage-and-s3.md` → Chunking, Packlets and at-rest encryption (Modify)
 
+Replace the first two rows of the table with:
+
+> | File size | Representation in `InodeEntry` | Hydration cost |
+> |---|---|---|
+> | `0..=512` bytes | `Inline { data_b64 }` inside `.snap` | 0 additional fetches after snapshot load |
+> | `513..=65_536` bytes | `SingleChunk { blake3 }` | 1 chunk lookup |
+
+In the description of the local `redb` database in item 4, replace "inline `<= 4 KiB` file contents" with "inline file contents".
+
 In item 4, replace the parenthetical describing `local_disk_salt_32b` with:
 
 > (`local_disk_salt_32b` is random per local store and kept in its `LocalStoreRecord`. A stopped store is unreadable without the Space's `k_local_root`, which reaches a daemon only through `AttachGrant` and is never written to disk. A new store always gets a new salt.)
@@ -92,7 +106,9 @@ Insert before the numbered steps:
 
 > **Edits.** An edit is any change to a name, to metadata or to content in the part of `ws/<ws>/` that a snapshot contains. Each NFS operation commits all its changes to names and inodes, and the mark that the workspace has edits, in one `redb` transaction. An edit is **unflushed** until a confirmed commit contains it.
 >
-> **When.** Each leased workspace with unflushed edits flushes when it has been quiet for `SNAPSHOT_DEBOUNCE_MS` and at least `FLUSH_INTERVAL_MIN_SECONDS`, or the length of its last flush if that was longer, have passed since that flush began. Under constant writes it flushes once the oldest unflushed edit reaches `FLUSH_DELAY_MAX_SECONDS` and the same gap has passed. One flush runs per workspace at a time. A background flush that fails is repeated with backoff up to `FLUSH_RETRY_MAX_SECONDS`, and the edits stay local. A flush whose tree equals the last confirmed one still checks the lease, but uploads nothing, and commits only if a new lease mode has to be recorded.
+> **When.** Each leased workspace with unflushed edits flushes when it has been quiet for `SNAPSHOT_DEBOUNCE_MS` and the gap has passed since its last flush began. Under constant writes it flushes once the oldest unflushed edit reaches `FLUSH_DELAY_MAX_SECONDS` and the gap has passed. One flush runs per workspace at a time. A background flush that fails is repeated with backoff up to `FLUSH_RETRY_MAX_SECONDS`, and the edits stay local. A flush whose tree equals the last confirmed one still checks the lease, but uploads nothing, and commits only if a new lease mode has to be recorded.
+>
+> **Gap.** The gap is the longest of `FLUSH_INTERVAL_MIN_SECONDS`, the length of the last flush, and `FLUSH_SNAPSHOT_GAP_FACTOR` times the time that uploading its `.snap` took, where the last counts for at most `FLUSH_INTERVAL_MAX_SECONDS`. A larger workspace or a slower connection therefore flushes less often, and listings take about a quarter of the connection at most, unless that limit applies. The gap does not delay `unmount` or `ws release`.
 >
 > **What it reads.** Names and metadata come from one `redb` read transaction. A file without unflushed content then is stored by the digests it had, without a lock, so a flush never waits for a write that is still hydrating its file. The other files are read afterwards, one at a time. Under the shared inode lock a file is read and chunked, and its new chunks are written, sealed, to a spool in the local store. The lock is released before they are uploaded, so a slow upload does not hold up a writer. Spooled chunks are deleted as soon as they are uploaded. If the volume has no room for the spool, the chunks are uploaded under the lock instead, because a flush is what frees the space that edits take. A file modified since the transaction contributes its newer content, size and times, and stays unflushed. If a file that the flush still has to read is unlinked or replaced meanwhile, its extents are deleted only after the flush ends.
 >
@@ -236,20 +252,79 @@ In the paragraph on mount and unmount commands, replace "Unmounting a suspended 
 
 ### `08-testing.md` → Regression coverage (Add)
 
-> - Verify Spaces durability: edits survive `SIGKILL`, `unmount --offline`, a forced unmount with a failing flush, and a stop while suspended; a resumed workspace continues when its lease is its own and is quarantined when it was taken; edits made during a flush or a fence are not lost; reclaimed files read back identically; a flushed file is reclaimed after `RECLAIM_QUIET_SECONDS` and not one second before, a change starts the wait again, and a full disk ends it; a file whose chunks are not indexed keeps its extents; a flush on a full volume completes; a crash at every step of a flush, a rename, an adoption, a re-attach, and the creation or deletion of a store leaves a store that resumes and an intact quarantine; a grant that ends during a flush leaves no key behind; synced data survives a file layer that drops unsynced writes; `repo/` survives a clean unmount and remount on the same host; and `kleya terminate` treats a Node whose daemon crashed or restarted with unflushed edits as unconfirmed.
+> - Verify Spaces durability: edits survive `SIGKILL`, `unmount --offline`, a forced unmount with a failing flush, and a stop while suspended; a resumed workspace continues when its lease is its own and is quarantined when it was taken; edits made during a flush or a fence are not lost; reclaimed files read back identically; a flushed file is reclaimed after `RECLAIM_QUIET_SECONDS` and not one second before, a change starts the wait again, and a full disk ends it; files of 512 bytes are inline and files of 513 bytes are not, a packlet full of the latter can be read back, and a workspace of 100,000 files flushes; the gap grows with the upload time of the `.snap` up to its limit, and `ws release` does not wait for it; a file whose chunks are not indexed keeps its extents; a flush on a full volume completes; a crash at every step of a flush, a rename, an adoption, a re-attach, and the creation or deletion of a store leaves a store that resumes and an intact quarantine; a grant that ends during a flush leaves no key behind; synced data survives a file layer that drops unsynced writes; `repo/` survives a clean unmount and remount on the same host; and `kleya terminate` treats a Node whose daemon crashed or restarted with unflushed edits as unconfirmed.
 > - Verify lease heartbeats: an idle host is fenced after a takeover; a heartbeat during a long flush does not repeat it; `strict` pauses at the limit and not one second before, resumes when the lease is unchanged, and counts time asleep; `optimistic` never pauses; a paused or fenced workspace stops its `exec` child with exit code `75`; and each command applies its own default lease mode.
 
 ---
 
 ## Type changes
 
-Existing variants of `SpaceIpcRequest` and `SpaceIpcResponse` not shown are unchanged. `KeyEnvelope` loses `local_disk_salt_b64`. In the `ws-attach` request, `mode` is no longer required. In the `status` response, `store_retained` is required and is true whenever the Space is not attached. A daemon that has a retained store and has had no grant since it started answers with `mounted = false`, an empty `leased_workspaces`, `online_peers = 0`, and neither `durability` nor the `hydration` of the [hydration change](2026-12-23-spaces_hydration.md). In every other state both are present. In `unmounted`, `durability` is absent only if the daemon never had a key for the store.
+Existing variants of `SpaceIpcRequest` and `SpaceIpcResponse` not shown are unchanged. `KeyEnvelope` loses `local_disk_salt_b64`. An inline payload of `InodeEntry` holds at most 684 base64 characters; the other properties of `InodeEntry` are unchanged and omitted here. In the `ws-attach` request, `mode` is no longer required. In the `status` response, `store_retained` is required and is true whenever the Space is not attached. A daemon that has a retained store and has had no grant since it started answers with `mounted = false`, an empty `leased_workspaces`, `online_peers = 0`, and neither `durability` nor the `hydration` of the [hydration change](2026-12-23-spaces_hydration.md). In every other state both are present. In `unmounted`, `durability` is absent only if the daemon never had a key for the store.
 
 ```json
 {
   "$comment": "Fragment for 2026-12-23-spaces_durability. Folds into spaces canonical-types.schema.json on merge.",
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$defs": {
+    "InodeEntry": {
+      "properties": {
+        "payload": {
+          "oneOf": [
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["kind", "data_b64"],
+              "properties": {
+                "kind": { "const": "inline" },
+                "data_b64": { "type": "string", "maxLength": 684 }
+              }
+            },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["kind", "blake3"],
+              "properties": {
+                "kind": { "const": "single-chunk" },
+                "blake3": {
+                  "$ref": "https://kleya.dev/schemas/canonical-types.schema.json#/$defs/Blake3Digest"
+                }
+              }
+            },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["kind", "manifest_blake3"],
+              "properties": {
+                "kind": { "const": "chunked" },
+                "manifest_blake3": {
+                  "$ref": "https://kleya.dev/schemas/canonical-types.schema.json#/$defs/Blake3Digest"
+                }
+              }
+            },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["kind", "target"],
+              "properties": {
+                "kind": { "const": "symlink" },
+                "target": { "type": "string", "minLength": 1 }
+              }
+            },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["kind", "children_blake3"],
+              "properties": {
+                "kind": { "const": "dir" },
+                "children_blake3": {
+                  "$ref": "https://kleya.dev/schemas/canonical-types.schema.json#/$defs/Blake3Digest"
+                }
+              }
+            }
+          ]
+        }
+      }
+    },
     "LocalStoreRecord": {
       "type": "object",
       "additionalProperties": false,
@@ -340,12 +415,12 @@ Existing variants of `SpaceIpcRequest` and `SpaceIpcResponse` not shown are unch
 
 ## Implementation notes
 
-Step 1 of [Parallel, adaptive and configurable Spaces hydration](2026-12-23-spaces_hydration.md#implementation-notes) comes first: flushing and reclamation need the per-inode lock, with shared and exclusive modes. The rest of that change can land before or after this one. Then deliver in this order.
+Step 1 of [Parallel, adaptive and configurable Spaces hydration](2026-12-23-spaces_hydration.md#implementation-notes) comes first: flushing and reclamation need the per-inode lock, with shared and exclusive modes. The lower inline limit in step 4 also needs its step 4, parallel chunks. The rest of that change can land before or after this one. Then deliver in this order.
 
 1. **Keep the store.** This is the urgent step and does not depend on the rest. Write the salt of `create_attached` (`crates/space-daemon/src/service/attach.rs:369`) to `store.json` and use one `store/` directory. Make `close_attached` and `discard` (`service/teardown.rs`) follow the retention rule, and remove `cleanup_stale_run_dirs` (`run.rs:126`). Clear `flushed` durably before the store is opened. Mark edits and unpublished areas in `redb`, which first needs one transaction per NFS operation: `rename` (`crates/space-nfs/src/vfs.rs:1828`) removes the old name and adds the new one in separate transactions, so a crash between them loses the file. Seed `ctime` from the newest stored value, because `next_monotonic_ns` starts from the wall clock (`storage.rs:224`). Add `--discard` and the `unmounted` response, and accept it wherever `ok` answers an unmount today: `cap.rs:496`, `space.rs:214` and `:357`, and `read_unmount_answer` (`space.rs:1211`) in `crates/kleya-cli/src/`. `explain_failed_unmount` (`service.rs:450`) must no longer advise `--force` to discard edits. Until step 7, edits survive a process crash but not a power failure.
 2. **Resume it after a restart.** Store the fields of `SuspendedSpace` (`service/state.rs`) that `resume` (`service/attach.rs:389`) needs, and let the daemon start in that state. `check_held` and `is_taken` (`crates/space-core/src/leases.rs:262` and `:280`) identify the daemon's own lease by its current signing key; give them the recorded public keys too. `reattach` (`leases.rs:518`) already attaches without hydrating, but asserts that the lease was released; extend it to one that still names this host. No code enables `kleya-spaced@<space>.service`, although [`04-supervision-and-updates.md`](../core/specs/04-supervision-and-updates.md) says that it is enabled for each mounted Space: `kleya cap enable` sends only the instance `default` (`cap.rs:448`). Enable it from `attach_remote_space` (`space.rs:1016`). Otherwise a Node that restarts does not start the daemon, its `kleyad` answers `not-found`, and `kleya terminate` takes that for a Space with nothing to lose.
 3. **Fence first.** `apply_fenced_quarantine` (`service.rs:871`) makes the workspace read-only only after the captured tree has been uploaded, then replaces the local tree. Edits written in between while mounted are lost. It also ignores a failure to adopt the winning snapshot, and `clear_dir_contents` (`vfs.rs:417`) leaves the old inodes and extents behind. Note the confirmed quarantine in the store. Ship this step together with step 2, because a resumed adoption could otherwise overwrite a quarantine.
-4. **Background flush.** Split `try_flush` (`service.rs:721`) into capture, upload and commit so that the state lock is not held during uploads, and make it cancellable. Stream chunks in `build_and_upload_workspace_snapshot` (`snapshot_sync.rs:252`), which holds the content of every edited file in memory. Index a new packlet from the header already in hand instead of reading it back, and do not fail a flush because the packlet index is full (`PACKLET_INDEX_ENTRIES_MAX`); step 5 then keeps the extents. `ContentStore::publish_snapshot` (`content.rs:79`) stops accepting snapshots after 64 MiB in total; keep the newest per workspace instead.
+4. **Background flush.** Split `try_flush` (`service.rs:721`) into capture, upload and commit so that the state lock is not held during uploads, and make it cancellable. Stream chunks in `build_and_upload_workspace_snapshot` (`snapshot_sync.rs:252`), which holds the content of every edited file in memory. Index a new packlet from the header already in hand instead of reading it back, and do not fail a flush because the packlet index is full (`PACKLET_INDEX_ENTRIES_MAX`); step 5 then keeps the extents. `ContentStore::publish_snapshot` (`content.rs:79`) stops accepting snapshots after 64 MiB in total; keep the newest per workspace instead. Lower `INLINE_FILE_BYTES_MAX` and `INLINE_FILE_B64_MAX` (`crates/space-core/src/limits.rs:60`) only once chunks are fetched in parallel, because small files then need a fetch when first read. Snapshots with larger inline files are refused afterwards, so ship it in a release that requires Spaces to be created again, like the salt. Until then, a workspace whose listing exceeds 64 MiB still cannot be flushed.
 5. **Carry and reclaim.** Skip carried chunks of modified files, record the payload of confirmed files, and convert them back to remote payloads once they have been quiet. `ctime_ns` is strictly monotonic, across restarts since step 1, so it serves as the change marker. Extend the order-exploring tests in `crates/space-daemon/tests/collection/` with background flushes, reclamation and restarts.
 6. **Heartbeats and strict mode.** Use `ObjectStore::get_if_changed`, and call `set_online` (`crates/space-nfs/src/vfs.rs:265`) from the result. Track the pause separately from `fence_workspace` (`vfs.rs:248`), so that a paused workspace can resume but a superseded one cannot, and keep the `fenced` state after the lease has left the list. `run_space_exec` (`crates/kleya-cli/src/space.rs:738`) only waits for its child; add the state check. Change the default of `Mount` in `clap_args.rs`, and make the mode of `WsAttach` optional so that the daemon can apply the Space's own. `kleya node harness` passes `strict` today (`crates/kleya-cli/src/node.rs:641`); let it send no mode in `AttachGrant`, which already means this. This step needs step 3 and can otherwise ship before steps 4 and 5.
 7. **Stable storage.** The server ignores the requested stability and always answers `FILE_SYNC` (`crates/space-nfs/src/server.rs:588`), `COMMIT` syncs nothing (`server.rs:920`), and `atomic_write` (`storage.rs:145`) never syncs.
@@ -363,12 +438,12 @@ Latencies are judged at the 99th percentile, from at least 1,000 samples. Succes
 ### D1. Cost of whole-tree snapshots
 
 - **Before:** step 4.
-- **Premise:** Flushing every 10 to 30 seconds with a `.snap` that holds the whole tree is affordable while `gc` keeps everything for 24 hours.
-- **Objective:** In 8 hours of recorded agent work, in workspaces of 10,000 and of 100,000 files, flushes have a 99th percentile of at most 10 seconds at 20 Mbit/s upstream, and snapshots take at most 25 % of the upstream in 99 % of all periods of 10 minutes.
-- **Basis:** Choice: a flush should end before the next may start (`FLUSH_INTERVAL_MIN_SECONDS`), and background work should leave three quarters of the upstream to the user. Storage is not the limit, because it costs little for 24 hours. An estimate (2026-12-23) gives compressed snapshots of about 3 MB for 10,000 files and 28 MB for 100,000, mostly because files of up to 4 KiB are stored inside them. The larger workspace takes 11 seconds to upload at 20 Mbit/s, so this objective is **expected to fail** there.
-- **Method:** Replay the recorded writes against a local store with shaped bandwidth. Then replay constant writes, the worst case. Count objects, bytes and flushes, and report the bytes kept for 24 hours.
-- **Achieved:** Keep the intervals.
-- **Not achieved:** Keep small files out of the listing and let the interval grow with the size of the snapshot, up to 5 minutes, and repeat. If that still misses the objective, store directory listings as separate objects, so that only changed ones upload, and propose that as its own change before step 4 ships. If only the larger workspace fails, the smaller one can ship first with its limit documented.
+- **Premise:** With small files outside the listing and a gap that follows its upload time, a `.snap` that holds the whole tree is affordable, while `gc` keeps everything for 24 hours.
+- **Objective:** In 8 hours of recorded agent work at 20 Mbit/s upstream, in workspaces of 10,000 and of 100,000 files, flushes have a 99th percentile of at most 10 seconds, and the oldest edit in a flush is at most 45 seconds old when it is confirmed, also at the 99th percentile.
+- **Basis:** Measurement (2026-12-23): the listing of 100,000 files from public Rust packages is 19 MiB, or 7 MB compressed, with a limit of 512 bytes. With 4 KiB it was 113 MiB and 23 MB. 7 MB take 3 seconds to upload, so the gap is about 12 seconds. Calculation for the age: 30 seconds under constant writes, 10 for the flush and 5 in reserve.
+- **Method:** Replay the recorded writes against a local store with shaped bandwidth. Then replay constant writes, the worst case. Count objects, bytes and flushes, and report the bytes kept for 24 hours. Assert that listings take at most a quarter of the connection; that is a test of the code, not of the design.
+- **Achieved:** Keep the limits.
+- **Not achieved:** Store directory listings as separate objects, so that only changed ones upload, and propose that as its own change before step 4 ships. If only the larger workspace fails, the smaller one can ship first with its limit documented.
 
 ### D2. Length of the quiet period
 
@@ -430,6 +505,16 @@ Latencies are judged at the 99th percentile, from at least 1,000 samples. Succes
 - **Achieved:** Leave `kleya node harness` as it is. Document the difference from `kleya space exec`, and that this was seen in 40 runs and is not guaranteed.
 - **Not achieved:** Let `kleya node harness --space` run its child under `kleya space exec` on the Node, which stops it with exit code `75`.
 
+### D8. Reading small files that are no longer inline
+
+- **Before:** the lower inline limit in step 4.
+- **Premise:** With parallel fetches and directory prefetch, fetching files of 513 to 4,096 bytes instead of finding them in the `.snap` hardly slows down work in a cold workspace.
+- **Objective:** With an empty cache, a round trip of 50 ms and 100 Mbit/s, first reads of such files have a 99th percentile of at most 250 ms, and a clean `cargo build` and `npm install` each take at most 1.1 times as long as with a limit of 4,096, comparing the slowest of 10 runs.
+- **Basis:** Choice: 250 ms is the objective for first writes in [H8](2026-12-23-spaces_hydration.md#h8-first-write-to-a-remote-file), and a tenth is a delay that few would notice. Measurement (2026-12-23): 23 % of the files in this repository and 36 % in public Rust packages have such a size. Reading every file once then needs 1.3 to 1.7 times as many fetches.
+- **Method:** Run both limits against a local store with shaped latency and bandwidth. Report the time to read the whole tree as well, without a threshold.
+- **Achieved:** Keep 512 bytes.
+- **Not achieved:** Fetch neighboring chunks of one packlet with a single range request, since files flushed together are stored together, and repeat. If that still misses the objective, raise the limit to 1,024 bytes, which makes the listing of D1 26 MiB.
+
 ---
 
 ## Merge plan
@@ -460,7 +545,9 @@ Latencies are judged at the 99th percentile, from at least 1,000 samples. Succes
 - *A flag outside the encryption.* **Keep `flushed` in `store.json`.** Without it, a daemon without keys could not tell stored edits from lost ones, and every restarted Node would hold up `kleya terminate`. It reveals only whether work is waiting.
 - *Salt on disk.* **Store the salt beside the data.** Otherwise nothing can be recovered after a crash. The cost is that a stopped host's disk can be read by someone who also has `k_local_root`, including a former member, because a rotation does not change it.
 - *One salt per store.* **Remove the unused salt from `KeyEnvelope`.** Two places for one value invite use of the wrong one. Envelopes that still contain it are refused, so this removal ships with a release that already requires Spaces to be created again.
-- *Seconds, not milliseconds, between flushes.* **Keep the 350 ms quiet period but flush at most every 10 s.** Each flush costs at least three writes and a check of what it stored, and `.snap` contains the whole tree. On a healthy connection, losing a host then costs roughly the last 30 seconds of edits plus upload time.
+- *Seconds, not milliseconds, between flushes.* **Keep the 350 ms quiet period but flush at most every 10 s.** Each flush costs at least three writes and a check of what it stored, and `.snap` lists the whole tree. On a healthy connection, losing a host then costs roughly the last 30 seconds of edits plus upload time.
+- *Small files leave the listing.* **Inline only files of up to 512 bytes.** Every flush uploads the listing again, but a chunk only once. A digest and its framing take about 100 bytes, so tiny files are still cheaper inline, and a packlet filled with files just over the limit keeps its header within `PACKLET_HEADER_DECOMPRESSED_BYTES_MAX`. The cost is one fetch when such a file is first read. The listing takes about 200 bytes for each file, so a workspace of more than about 300,000 files still cannot be flushed.
+- *Pace flushes by upload time.* **Wait four times as long as the last `.snap` took to upload.** That follows both the size of the workspace and the speed of the connection, which a limit on size alone would not. The cost is that edits in a large workspace on a slow connection are stored up to 5 minutes later. Several busy workspaces on one host each take their own quarter.
 - *Heartbeats read.* **Check the lease instead of rewriting it.** A rewrite changes the ETag that a long flush depends on, which would make the flush repeat, and moves the lease mark every 20 seconds. The cost is that other hosts cannot see when an idle holder was last alive.
 - *Pause rather than fence at the strict limit.* **Resume by itself if nobody took over.** The limit bounds how long two hosts can diverge; it does not mean that the lease was lost.
 - *Default by command, not by detection.* **`mount` is `optimistic`; Nodes are `strict`.** Who runs the command says whether a machine may be offline more reliably than a guess from its hardware or network. The cost is that a laptop which works offline while another host takes over its workspace diverges for longer. Its edits then go to quarantine and are not lost.

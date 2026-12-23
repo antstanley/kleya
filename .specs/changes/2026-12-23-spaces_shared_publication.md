@@ -635,7 +635,7 @@ Latencies are judged at the 99th percentile, from at least 1,000 samples. Succes
 - **Before:** step 3.
 - **Premise:** A snapshot that lists every shared file stays small enough to be written again for each update.
 - **Objective:** For a repository with 100,000 files and 50,000 commits, after 10,000 further commits, half by `git` and half by `jj`, the `union-cas` and `coord` snapshots each stay below 16 MiB uncompressed, and publications have a 99th percentile of at most 10 seconds at 20 Mbit/s upstream.
-- **Basis:** Calculation: 16 MiB is a quarter of the limit for a snapshot. Choice: 10 seconds, as in D1. Loose objects and `jj` operations of up to 4 KiB are stored inside the listing, so 10,000 commits with four small objects each can add more than 16 MiB. This objective is **expected to fail** without packing.
+- **Basis:** Calculation: 16 MiB is a quarter of the limit for a snapshot. Choice: 10 seconds, as in D1. An entry takes about 200 bytes, and an object of up to 512 bytes up to 684 more, so 10,000 commits with four small objects each add between 8 and 35 MB. Without packing, this objective **may fail**.
 - **Method:** Generate the commits with the merge logic of step 1 and a local store. Record the size after every 1,000 commits.
 - **Achieved:** Keep one listing for each slice, and warn in status at 32 MiB.
 - **Not achieved:** Let the daemon of a host with an unlimited grant pack loose objects, and repeat. If that misses the objective, split listings by directory, together with the change that D1 may require, before step 3 ships.
