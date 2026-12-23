@@ -68,6 +68,8 @@ pub(crate) use node_access::{find_node, NodeAccess, NodeMember};
 use owner::{overtaken, CurrentAccess, Owner};
 pub(crate) use unmount::unmount_at;
 
+/// Instance by which a Node knows a capability that has no instances of its own.
+const CAPABILITY_INSTANCE: &str = "default";
 const SPACED_AUTOSTART_TIMEOUT: Duration = Duration::from_secs(5);
 const SPACED_AUTOSTART_POLL: Duration = Duration::from_millis(50);
 /// Longest `kleya-spaced worker` response in bytes (16 MiB). A plan of `recover --ws` can list
@@ -881,6 +883,7 @@ async fn attach_space(
     let workspace = options.workspace.as_ref().map(WorkspaceName::as_str);
     let mut current = owner.current(cancel).await?;
     if let AttachHost::Node(binding) = host {
+        check_can_run_on_node(name.as_str())?;
         start_remote_space(cfg, binding, &name, cancel).await?;
     }
     let mut has_warned = false;
@@ -946,6 +949,19 @@ async fn ask_node(
         () = cancel.cancelled() => Err(Error::UserAborted),
         reply = bus.remote_core(binding.clone(), frame) => reply,
     }
+}
+
+/// Refuse a Space whose name stands for something else when a Node is asked to start it.
+pub(crate) fn check_can_run_on_node(space: &str) -> Result<()> {
+    if space == CAPABILITY_INSTANCE {
+        return Err(Error::ConfigInvalid {
+            reason: format!(
+                "a Space named '{space}' cannot run on a Node, because that name stands for the \
+                 capability itself there; it can only be mounted on this machine"
+            ),
+        });
+    }
+    Ok(())
 }
 
 /// Have a Node start the daemon of a Space, unless it runs.
@@ -1807,6 +1823,18 @@ mod tests {
         // Something is kept that has no name.
         let unnamed = read(unmounted(true, Some(DurabilityStatus::default())));
         assert!(matches!(unnamed, RemoteUnmount::Unconfirmed { .. }));
+    }
+
+    #[test]
+    fn a_space_named_like_the_capability_is_refused_on_a_node() {
+        let refused = check_can_run_on_node("default").unwrap_err();
+        assert_eq!(crate::exit_code::code_for(&refused), 2);
+        assert!(refused
+            .to_string()
+            .contains("'default' cannot run on a Node"));
+        for name in ["defaults", "work"] {
+            check_can_run_on_node(name).unwrap();
+        }
     }
 
     #[test]
