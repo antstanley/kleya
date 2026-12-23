@@ -3,6 +3,7 @@
 //! Closes inherited descriptors above stderr before constructing the Tokio runtime.
 
 use clap::{Parser, Subcommand, ValueEnum};
+use kleya_core::display_text::{escape_panics, EscapedWriter};
 use node_core::{NodeDaemonConfig, NodeReadinessProbe};
 use node_daemon::{
     bus::{run_node_daemon, NodeDaemonOptions},
@@ -16,6 +17,7 @@ use tracing_subscriber::EnvFilter;
 #[derive(Debug, Parser)]
 #[command(
     name = "kleya-noded",
+    version,
     about = "Kleya remote compute execution capability daemon"
 )]
 struct Cli {
@@ -112,10 +114,23 @@ fn build_options(args: ServeArgs) -> kleya_core::Result<NodeDaemonOptions> {
     })
 }
 
+/// The log on stderr. An event can quote another host, so each is written as one escaped line.
+#[allow(clippy::disallowed_methods)] // The writer escapes what reaches stderr.
+fn log_writer() -> EscapedWriter<std::io::Stderr> {
+    EscapedWriter::new(std::io::stderr())
+}
+
+/// Print the revision that is part of this program.
+#[allow(clippy::print_stdout)] // It holds nothing that needs an escape.
+fn print_revision() {
+    println!("{LOCAL_REVISION}");
+}
+
 fn main() -> std::process::ExitCode {
+    escape_panics(log_writer);
     let cli = Cli::parse();
     if matches!(cli.command, Command::Revision) {
-        println!("{LOCAL_REVISION}");
+        print_revision();
         return std::process::ExitCode::SUCCESS;
     }
 
@@ -124,7 +139,8 @@ fn main() -> std::process::ExitCode {
 
     let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"));
     tracing_subscriber::fmt()
-        .with_writer(std::io::stderr)
+        .with_writer(log_writer)
+        .log_internal_errors(false)
         .with_env_filter(filter)
         .json()
         .init();

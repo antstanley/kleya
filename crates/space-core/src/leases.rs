@@ -1,33 +1,32 @@
 //! Monotonic epoch workspace lease fencing, quarantine publication, and Git ref lock/journal.
 
 use crate::{
+    access::KnownAccess,
+    authority::{open_record, put_record, seal_record, AcceptedLease, RecordAuthority},
     crypto::{
-        aead::{open_envelope, seal_envelope},
         hybrid::HybridSigningKeyPair,
-        kdf::{s3_keys, SpaceDomainKeys},
+        kdf::s3_keys,
         records::{
             sign_git_ref_lock, sign_quarantine_record, sign_workspace_lease, verify_git_ref_lock,
-            verify_space_grant, verify_workspace_lease,
+            verify_quarantine_record, verify_workspace_lease,
         },
     },
-    error::{Result, SpaceError},
-    limits::{GIT_LOCK_TTL_SECONDS, LEASE_STRICT_GRACE_SECONDS},
-    model::{
-        Blake3Digest, GitRefLock, HybridSigningPublicKey, IrohEndpointId, LeaseMode,
-        QuarantineRecord, SealedEnvelope, SpaceGrant, SpaceId, VcsMode, WorkspaceLease,
-        WorkspaceName,
+    error::{RecordTimeReason, Result, SpaceError},
+    limits::{
+        FLUSH_COMMIT_SECONDS_MAX, GC_RETENTION_SECONDS, GIT_LOCK_TTL_SECONDS,
+        LEASE_STRICT_GRACE_SECONDS,
     },
-    ports::{ObjectStore, PutCondition},
+    model::{
+        Blake3Digest, GitRefLock, IrohEndpointId, LeaseMark, LeaseMode, QuarantineRecord,
+        SpaceGrant, VcsMode, WorkspaceLease, WorkspaceName,
+    },
+    ports::{LeaseMarkStore, ObjectStore, PutCondition, StoredRecord},
+    record_time::StoreTime,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
-/// AEAD associated data for `leases/ws-<ws_mac>.sealed` envelopes.
-pub const LEASE_AAD: &[u8] = b"kleya-space-lease-v1";
-/// AEAD associated data for `quarantine/<quarantine_mac>.sealed` envelopes.
-pub const QUARANTINE_AAD: &[u8] = b"kleya-space-quarantine-v1";
-/// AEAD associated data for `refs/git_lock.sealed` envelopes.
-pub const GIT_LOCK_AAD: &[u8] = b"kleya-space-git-lock-v1";
+pub use crate::authority::{GIT_LOCK_AAD, LEASE_AAD, QUARANTINE_AAD};
 
 /// Local lifecycle state of a workspace lease on a participating host.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -79,10 +78,23 @@ pub enum LeaseState {
 /// Result of calling [`WorkspaceLeaseManager::flush_or_fence`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum FlushOutcome {
-    /// S3 lease updated cleanly at the current epoch; returns new `ETag`.
+    /// The stored lease names the new snapshot. The caller confirms the commit, and saves the
+    /// mark only then.
     Flushed {
-        /// New S3 `ETag` after `If-Match` update.
-        new_etag: String,
+        /// Lease now stored, which the next flush replaces.
+        lease: Box<AcceptedLease>,
+    },
+    /// Nothing was written, because an earlier update by this daemon had taken effect without
+    /// its knowledge. The next attempt replaces that lease.
+    OwnUpdate {
+        /// Lease now stored.
+        lease: Box<AcceptedLease>,
+    },
+    /// Nothing was written, because an earlier release by this daemon had taken effect without
+    /// its knowledge. The next attempt needs [`WorkspaceLeaseManager::reattach`] first.
+    OwnRelease {
+        /// Lease now stored, without a holder.
+        lease: Box<AcceptedLease>,
     },
     /// Remote epoch superseded ours; local edits were quarantined and lease is now read-only.
     Fenced {
@@ -90,133 +102,378 @@ pub enum FlushOutcome {
         quarantine: Box<QuarantineRecord>,
         /// Anonymized S3 key of the quarantine record.
         quarantine_key: String,
-        /// Winning remote lease record.
-        winning_lease: Box<WorkspaceLease>,
+        /// Winning remote lease.
+        winning_lease: Box<AcceptedLease>,
     },
 }
 
-fn encode_sealed_json(env: &SealedEnvelope) -> Result<Vec<u8>> {
-    serde_json::to_vec(env).map_err(|e| SpaceError::Serialization {
-        reason: format!("failed to serialize SealedEnvelope: {e}"),
-    })
+/// When one attempt to flush a workspace began, by the store's time.
+///
+/// Everything the attempt uploads is stored after this moment. As long as the lease names it
+/// within `FLUSH_COMMIT_SECONDS_MAX`, garbage collection still counts it as recent.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FlushStart {
+    workspace: WorkspaceName,
+    at: StoreTime,
 }
 
-fn decode_sealed_json(bytes: &[u8]) -> Result<SealedEnvelope> {
-    serde_json::from_slice(bytes).map_err(|e| SpaceError::Serialization {
-        reason: format!("failed to deserialize SealedEnvelope: {e}"),
-    })
-}
-
-/// Coordinates S3 CAS lease creation, attachment, release, strict-grace enforcement,
-/// and HTTP `412` split-brain quarantine publication.
-pub struct WorkspaceLeaseManager<'a> {
-    space_id: SpaceId,
-    root_public_key: &'a HybridSigningPublicKey,
-    keys: &'a SpaceDomainKeys,
-    store: &'a dyn ObjectStore,
-}
-
-impl<'a> WorkspaceLeaseManager<'a> {
-    /// Construct a lease manager bound to a Space's cryptographic context and [`ObjectStore`].
-    #[must_use]
-    pub const fn new(
-        space_id: SpaceId,
-        root_public_key: &'a HybridSigningPublicKey,
-        keys: &'a SpaceDomainKeys,
-        store: &'a dyn ObjectStore,
-    ) -> Self {
-        Self {
-            space_id,
-            root_public_key,
-            keys,
-            store,
-        }
-    }
-
-    /// Fetch and verify the current [`WorkspaceLease`] and its S3 `ETag`.
+impl FlushStart {
+    /// Begin an attempt. Call this before the first upload.
     ///
-    /// Persisted S3 leases are verified against the timestamp at which they were signed
-    /// (`lease.updated_at`), so workspaces remain recoverable via `attach` / `--takeover`
-    /// even after a prior node's 24-hour `SpaceGrant` has expired.
-    pub async fn fetch(
-        &self,
+    /// Fails with `AccessChanged` if `access` is no longer what the store has.
+    pub async fn sample(
+        store: &dyn ObjectStore,
+        access: &KnownAccess,
         workspace: &WorkspaceName,
-        _now_unix: u64,
-    ) -> Result<Option<(WorkspaceLease, String)>> {
-        let key = s3_keys::workspace_lease(self.keys, workspace);
-        let Some(obj) = self.store.get(&key).await? else {
-            return Ok(None);
-        };
-        let env = decode_sealed_json(&obj.bytes)?;
-        let lease: WorkspaceLease = open_envelope(self.keys, LEASE_AAD, &env)?;
-        verify_workspace_lease(
-            &lease,
-            &self.space_id,
-            self.root_public_key,
-            lease.updated_at,
-        )?;
-        if lease.workspace != *workspace {
-            return Err(SpaceError::Unauthorized {
-                reason: "decrypted WorkspaceLease workspace name mismatch".into(),
-            });
-        }
-        Ok(Some((lease, obj.etag)))
+    ) -> Result<Self> {
+        Ok(Self {
+            workspace: workspace.clone(),
+            at: StoreTime::sample(store, access).await?,
+        })
     }
 
-    fn verify_acting_grant(&self, grant: Option<&SpaceGrant>, now_unix: u64) -> Result<()> {
-        if let Some(g) = grant {
-            verify_space_grant(g, &self.space_id, self.root_public_key, now_unix)?;
+    /// Fail with `FlushIncomplete` if too much time has passed at `now` to commit.
+    fn check(&self, now: StoreTime) -> Result<()> {
+        let elapsed = now.unix().saturating_sub(self.at.unix());
+        const { assert!(FLUSH_COMMIT_SECONDS_MAX < GC_RETENTION_SECONDS) };
+        if elapsed > FLUSH_COMMIT_SECONDS_MAX {
+            return Err(self.incomplete(format!(
+                "it took {elapsed} s, longer than {FLUSH_COMMIT_SECONDS_MAX} s"
+            )));
         }
         Ok(())
     }
 
+    fn incomplete(&self, reason: String) -> SpaceError {
+        SpaceError::FlushIncomplete {
+            workspace: self.workspace.clone(),
+            reason,
+        }
+    }
+}
+
+/// How the stored lease relates to the one this daemon holds.
+enum StoredLease {
+    /// The object this daemon wrote or read last.
+    Held,
+    /// This daemon's lease of the same epoch, but another object than the one it knows.
+    OwnUpdate(AcceptedLease),
+    /// A release of the held lease, signed by this daemon.
+    OwnRelease(AcceptedLease),
+    /// Any other acceptable lease that is newer than the held one.
+    Other(AcceptedLease),
+}
+
+/// Coordinates S3 CAS lease creation, attachment, release, strict-grace enforcement,
+/// and HTTP `412` split-brain quarantine publication.
+///
+/// Every lease is dated by the store's time, sampled immediately before it is signed, and every
+/// lease that is read must pass this host's mark.
+pub struct WorkspaceLeaseManager<'a> {
+    authority: RecordAuthority<'a>,
+    store: &'a dyn ObjectStore,
+    marks: &'a dyn LeaseMarkStore,
+    /// Mode that flushes record in place of the held lease's own.
+    flush_mode: Option<LeaseMode>,
+}
+
+/// Contents of a lease that is about to be signed; its time is chosen by the manager.
+struct LeaseDraft<'d> {
+    signer: &'d HybridSigningKeyPair,
+    grant: Option<SpaceGrant>,
+    workspace: &'d WorkspaceName,
+    holder: Option<IrohEndpointId>,
+    epoch: u64,
+    mode: LeaseMode,
+    vcs: VcsMode,
+    root_snapshot: Blake3Digest,
+}
+
+/// Lease without a holder that an operator publishes to repair a workspace.
+pub struct RecoveredLease<'d> {
+    /// Workspace to repair.
+    pub workspace: &'d WorkspaceName,
+    /// Epoch above every known mark.
+    pub epoch: u64,
+    /// Offline policy to record.
+    pub mode: LeaseMode,
+    /// VCS mode to record.
+    pub vcs: VcsMode,
+    /// Snapshot to restore.
+    pub root_snapshot: Blake3Digest,
+    /// Stored lease being replaced, if it passed the rules for stored records.
+    pub replaced: Option<&'d WorkspaceLease>,
+    /// Condition that ties the write to the object that was examined.
+    pub condition: PutCondition,
+}
+
+impl<'a> WorkspaceLeaseManager<'a> {
+    /// Construct a lease manager from what judges stored records, the store, and the marks.
+    #[must_use]
+    pub const fn new(
+        authority: RecordAuthority<'a>,
+        store: &'a dyn ObjectStore,
+        marks: &'a dyn LeaseMarkStore,
+    ) -> Self {
+        Self {
+            authority,
+            store,
+            marks,
+            flush_mode: None,
+        }
+    }
+
+    /// Record `mode` in the leases that flushes write from now on.
+    #[must_use]
+    pub const fn recording_mode(mut self, mode: LeaseMode) -> Self {
+        self.flush_mode = Some(mode);
+        self
+    }
+
+    /// Fetch the current [`WorkspaceLease`], judge it by its storage time and this host's mark,
+    /// and save its mark before returning it.
+    ///
+    /// The holder's grant may have expired since the lease was stored, so workspaces remain
+    /// recoverable via `attach` / `--takeover` after a prior node's `SpaceGrant` has lapsed.
+    pub async fn fetch(&self, workspace: &WorkspaceName) -> Result<Option<AcceptedLease>> {
+        let key = s3_keys::workspace_lease(self.authority.keys, workspace);
+        // Read the mark first: a lease that is stored and marked while this read is under way
+        // must not make the one that was current when it began look like an older one.
+        let mark = self.marks.mark(workspace)?;
+        let found = match self.store.get_record(&key).await? {
+            Some(stored) => Some(self.authority.lease(&key, &stored)?),
+            None => None,
+        };
+        let accepted = self.authority.check_mark(workspace, found, mark)?;
+        if let Some(lease) = &accepted {
+            assert_eq!(lease.lease().workspace, *workspace);
+            self.marks.save(workspace, lease.mark())?;
+        }
+        Ok(accepted)
+    }
+
+    /// Check, before a flush uploads anything, that the stored lease is acceptable and is `held`
+    /// or a newer one, and return the lease that the flush is to replace.
+    ///
+    /// A missing or older lease fails here. An update by this daemon whose answer was lost is
+    /// returned in place of `held`, because its `ETag` is the one to replace. Its mark is not
+    /// saved: nothing has confirmed yet that its snapshot will last. Any other newer lease is
+    /// dealt with by the flush, so `held` is returned.
+    pub async fn check_held(
+        &self,
+        signer: &HybridSigningKeyPair,
+        held: &AcceptedLease,
+    ) -> Result<AcceptedLease> {
+        match self.compare_with_held(signer, held).await? {
+            StoredLease::OwnUpdate(own) => {
+                assert_eq!(own.lease().epoch, held.lease().epoch);
+                Ok(own)
+            }
+            StoredLease::Held | StoredLease::OwnRelease(_) | StoredLease::Other(_) => {
+                Ok(held.clone())
+            }
+        }
+    }
+
+    /// Whether another host has taken the workspace of `held` since this daemon stored or read
+    /// that lease. An update or a release by this daemon itself does not count.
+    pub async fn is_taken(
+        &self,
+        signer: &HybridSigningKeyPair,
+        held: &AcceptedLease,
+    ) -> Result<bool> {
+        match self.compare_with_held(signer, held).await? {
+            StoredLease::Other(other) => {
+                assert_eq!(other.lease().workspace, held.lease().workspace);
+                Ok(other.lease().epoch > held.lease().epoch)
+            }
+            StoredLease::Held | StoredLease::OwnUpdate(_) | StoredLease::OwnRelease(_) => Ok(false),
+        }
+    }
+
+    /// Read the stored lease and compare it with `held`.
+    ///
+    /// Only this daemon has the key of `signer`, so a lease it signed is recognised by the key
+    /// and not judged by its storage time: an update that reached the store too late for other
+    /// readers is still the one the next flush must replace.
+    async fn compare_with_held(
+        &self,
+        signer: &HybridSigningKeyPair,
+        held: &AcceptedLease,
+    ) -> Result<StoredLease> {
+        let workspace = &held.lease().workspace;
+        let key = s3_keys::workspace_lease(self.authority.keys, workspace);
+        // Read the mark first, as `fetch` does.
+        let known = self.marks.mark(workspace)?;
+        let newest = newest_mark(known, held.mark());
+        let stored = self.store.get_record(&key).await?;
+        if let Some(stored) = &stored {
+            if stored.etag == held.etag() {
+                return Ok(StoredLease::Held);
+            }
+            if let Some(own) = self.own_lease(&key, stored, signer, held, &newest) {
+                return Ok(own);
+            }
+        }
+        let found = match &stored {
+            Some(stored) => Some(self.authority.lease(&key, stored)?),
+            None => None,
+        };
+        let accepted = self.authority.check_mark(workspace, found, Some(newest))?;
+        let other = accepted.ok_or_else(|| SpaceError::NotFound { key })?;
+        // A lease of the same epoch is a conflict, which must not raise this host's mark.
+        if other.lease().epoch > held.lease().epoch {
+            self.marks.save(workspace, other.mark())?;
+        }
+        Ok(StoredLease::Other(other))
+    }
+
+    /// Recognise a lease that this daemon stored without learning that it had succeeded.
+    ///
+    /// It must follow `newest`, or else it was put back after this host had accepted a newer one.
+    fn own_lease(
+        &self,
+        key: &str,
+        stored: &StoredRecord,
+        signer: &HybridSigningKeyPair,
+        held: &AcceptedLease,
+        newest: &LeaseMark,
+    ) -> Option<StoredLease> {
+        let lease: WorkspaceLease =
+            open_record(self.authority.keys, key, LEASE_AAD, &stored.bytes).ok()?;
+        let current = held.lease();
+        let follows = LeaseMark::of(&lease).passes(newest);
+        if lease.signer_public_key != *signer.public_key()
+            || lease.workspace != current.workspace
+            || !follows
+        {
+            return None;
+        }
+        let signed_at = StoreTime::of_own_record(lease.updated_at).record_time(key);
+        let authority = &self.authority;
+        let (id, root) = (&authority.space_id, authority.root_public_key);
+        verify_workspace_lease(&lease, id, root, authority.revocations(), &signed_at).ok()?;
+        let updated = lease.epoch == current.epoch && lease.holder == current.holder;
+        let released = lease.holder.is_none()
+            && lease.epoch.checked_sub(1) == Some(current.epoch)
+            && lease.root_snapshot == current.root_snapshot;
+        let own = AcceptedLease::written(lease, stored.etag.clone());
+        match (updated, released) {
+            (true, _) => Some(StoredLease::OwnUpdate(own)),
+            (_, true) => Some(StoredLease::OwnRelease(own)),
+            _ => None,
+        }
+    }
+
+    /// Save the mark of a lease this host has just stored.
+    ///
+    /// Creating, attaching and releasing do this themselves. After a flush the caller does it
+    /// once [`WorkspaceLeaseManager::confirm`] has succeeded, so that the mark never names a
+    /// snapshot that might not last.
+    pub fn save_mark(&self, written: &AcceptedLease) {
+        let workspace = &written.lease().workspace;
+        if let Err(err) = self.marks.save(workspace, written.mark()) {
+            // The lease is stored, so failing now would misreport it. The next read saves it.
+            tracing::warn!(error = %err, workspace = %workspace, "lease mark not saved");
+        }
+    }
+
+    async fn fetch_existing(&self, workspace: &WorkspaceName) -> Result<AcceptedLease> {
+        self.fetch(workspace)
+            .await?
+            .ok_or_else(|| SpaceError::NotFound {
+                key: workspace.to_string(),
+            })
+    }
+
+    /// Date, sign and store a lease that replaces `replaced`, then save its mark.
+    async fn publish(
+        &self,
+        draft: LeaseDraft<'_>,
+        replaced: Option<&WorkspaceLease>,
+        condition: PutCondition,
+    ) -> Result<AcceptedLease> {
+        let time = StoreTime::sample(self.store, self.authority.access).await?;
+        let written = self.publish_at(time, draft, replaced, condition).await?;
+        self.save_mark(&written);
+        Ok(written)
+    }
+
+    /// Sign and store a lease dated by `time`, which was sampled just before.
+    async fn publish_at(
+        &self,
+        time: StoreTime,
+        draft: LeaseDraft<'_>,
+        replaced: Option<&WorkspaceLease>,
+        condition: PutCondition,
+    ) -> Result<AcceptedLease> {
+        let key = s3_keys::workspace_lease(self.authority.keys, draft.workspace);
+        let after_replaced = replaced.map(|lease| lease.updated_at.saturating_add(1));
+        let updated_at = time.date_record(&key, draft.grant.as_ref(), after_replaced)?;
+        let lease = sign_workspace_lease(
+            draft.signer,
+            self.authority.space_id,
+            draft.workspace.clone(),
+            draft.holder,
+            draft.holder.map(|_| draft.signer.public_key().clone()),
+            draft.epoch,
+            draft.mode,
+            draft.vcs,
+            draft.root_snapshot,
+            updated_at,
+            draft.grant,
+        )?;
+        verify_workspace_lease(
+            &lease,
+            &self.authority.space_id,
+            self.authority.root_public_key,
+            self.authority.revocations(),
+            &time.record_time(&key),
+        )?;
+        assert!(replaced.is_none_or(|old| lease.updated_at > old.updated_at));
+        let body = seal_record(self.authority.keys, LEASE_AAD, &lease)?;
+        let etag = put_record(self.store, &key, body, condition).await?;
+        Ok(AcceptedLease::written(lease, etag))
+    }
+
     /// Create the initial lease record at `epoch = 1` using `If-None-Match: "*"`.
-    #[allow(clippy::too_many_arguments)]
+    #[allow(clippy::too_many_arguments)] // One argument per field of the new lease.
     pub async fn create_initial(
         &self,
         signer: &HybridSigningKeyPair,
         grant: Option<SpaceGrant>,
-        workspace: WorkspaceName,
+        workspace: &WorkspaceName,
         holder: Option<IrohEndpointId>,
         mode: LeaseMode,
         vcs: VcsMode,
         initial_snapshot: Blake3Digest,
-        now_unix: u64,
-    ) -> Result<(WorkspaceLease, String)> {
-        self.verify_acting_grant(grant.as_ref(), now_unix)?;
-        let holder_pk = holder.as_ref().map(|_| signer.public_key().clone());
-        let lease = sign_workspace_lease(
+    ) -> Result<AcceptedLease> {
+        if self.fetch(workspace).await?.is_some() {
+            return Err(SpaceError::AlreadyExists {
+                key: s3_keys::workspace_lease(self.authority.keys, workspace),
+            });
+        }
+        self.marks.ensure_room(workspace)?;
+        let draft = LeaseDraft {
             signer,
-            self.space_id,
-            workspace.clone(),
+            grant,
+            workspace,
             holder,
-            holder_pk,
-            1,
+            epoch: 1,
             mode,
             vcs,
-            initial_snapshot,
-            now_unix,
-            grant,
-        )?;
-        verify_workspace_lease(&lease, &self.space_id, self.root_public_key, now_unix)?;
-        let key = s3_keys::workspace_lease(self.keys, &workspace);
-        let env = seal_envelope(self.keys, LEASE_AAD, &lease)?;
-        let etag = self
-            .store
-            .put(
-                &key,
-                encode_sealed_json(&env)?,
-                PutCondition::IfNoneMatchStar,
-            )
+            root_snapshot: initial_snapshot,
+        };
+        let created = self
+            .publish(draft, None, PutCondition::IfNoneMatchStar)
             .await?;
-        assert_eq!(lease.epoch, 1);
-        Ok((lease, etag))
+        assert_eq!(created.lease().epoch, 1);
+        Ok(created)
     }
 
     /// Attach to an existing workspace via `If-Match`, incrementing `epoch` by 1.
     ///
     /// Refuses attachment when currently held by another endpoint unless `takeover` is `true`.
-    #[allow(clippy::too_many_arguments)]
     pub async fn attach(
         &self,
         signer: &HybridSigningKeyPair,
@@ -225,58 +482,67 @@ impl<'a> WorkspaceLeaseManager<'a> {
         holder: IrohEndpointId,
         mode: LeaseMode,
         takeover: bool,
-        now_unix: u64,
-    ) -> Result<(WorkspaceLease, String)> {
-        self.verify_acting_grant(grant.as_ref(), now_unix)?;
-        let (current, etag) =
-            self.fetch(workspace, now_unix)
-                .await?
-                .ok_or_else(|| SpaceError::NotFound {
-                    key: workspace.to_string(),
-                })?;
+    ) -> Result<AcceptedLease> {
+        let accepted = self.fetch_existing(workspace).await?;
+        let current = accepted.lease();
         if let Some(existing_holder) = current.holder {
             if existing_holder != holder && !takeover {
                 return Err(SpaceError::Conflict {
                     reason: format!(
-                        "workspace '{workspace}' is held by {existing_holder} at epoch {}; pass --takeover to fence",
+                        "workspace '{workspace}' is held by {existing_holder} at epoch {}; \
+                         pass --takeover to fence",
                         current.epoch
                     ),
                 });
             }
         }
-        let next_epoch = current
-            .epoch
-            .checked_add(1)
-            .ok_or_else(|| SpaceError::Validation {
-                reason: "workspace lease epoch overflow".into(),
-            })?;
-        let next = sign_workspace_lease(
+        let draft = LeaseDraft {
             signer,
-            self.space_id,
-            workspace.clone(),
-            Some(holder),
-            Some(signer.public_key().clone()),
-            next_epoch,
-            mode,
-            current.vcs,
-            current.root_snapshot,
-            now_unix,
             grant,
-        )?;
-        verify_workspace_lease(&next, &self.space_id, self.root_public_key, now_unix)?;
-        let key = s3_keys::workspace_lease(self.keys, workspace);
-        let env = seal_envelope(self.keys, LEASE_AAD, &next)?;
-        let new_etag = self
-            .store
-            .put(&key, encode_sealed_json(&env)?, PutCondition::IfMatch(etag))
-            .await?;
-        assert_eq!(next.epoch, current.epoch + 1);
-        Ok((next, new_etag))
+            workspace,
+            holder: Some(holder),
+            epoch: next_epoch(current.epoch)?,
+            mode,
+            vcs: current.vcs,
+            root_snapshot: current.root_snapshot,
+        };
+        let condition = PutCondition::IfMatch(accepted.etag().to_owned());
+        let next = self.publish(draft, Some(current), condition).await?;
+        assert_eq!(next.lease().epoch, current.epoch + 1);
+        Ok(next)
+    }
+
+    /// Take a workspace back after [`FlushOutcome::OwnRelease`], keeping what `held` recorded.
+    ///
+    /// Fails if anyone has replaced the released lease in the meantime.
+    pub async fn reattach(
+        &self,
+        signer: &HybridSigningKeyPair,
+        grant: Option<SpaceGrant>,
+        released: &AcceptedLease,
+        held: &AcceptedLease,
+    ) -> Result<AcceptedLease> {
+        let current = released.lease();
+        assert!(current.holder.is_none());
+        assert_eq!(current.root_snapshot, held.lease().root_snapshot);
+        let draft = LeaseDraft {
+            signer,
+            grant,
+            workspace: &current.workspace,
+            holder: held.lease().holder,
+            epoch: next_epoch(current.epoch)?,
+            mode: current.mode,
+            vcs: current.vcs,
+            root_snapshot: current.root_snapshot,
+        };
+        let condition = PutCondition::IfMatch(released.etag().to_owned());
+        let next = self.publish(draft, Some(current), condition).await?;
+        assert!(next.lease().holder.is_some());
+        Ok(next)
     }
 
     /// Release an active workspace lease via `If-Match`, incrementing `epoch` and preserving
     /// `root_snapshot` with `holder = None` (never deleting the lease object).
-    #[allow(clippy::too_many_arguments)]
     pub async fn release(
         &self,
         signer: &HybridSigningKeyPair,
@@ -284,15 +550,9 @@ impl<'a> WorkspaceLeaseManager<'a> {
         workspace: &WorkspaceName,
         expected_holder: IrohEndpointId,
         final_snapshot: Blake3Digest,
-        now_unix: u64,
-    ) -> Result<(WorkspaceLease, String)> {
-        self.verify_acting_grant(grant.as_ref(), now_unix)?;
-        let (current, etag) =
-            self.fetch(workspace, now_unix)
-                .await?
-                .ok_or_else(|| SpaceError::NotFound {
-                    key: workspace.to_string(),
-                })?;
+    ) -> Result<AcceptedLease> {
+        let accepted = self.fetch_existing(workspace).await?;
+        let current = accepted.lease();
         if current.holder != Some(expected_holder) {
             return Err(SpaceError::LeaseFenced {
                 workspace: workspace.to_string(),
@@ -300,35 +560,49 @@ impl<'a> WorkspaceLeaseManager<'a> {
                 remote_epoch: current.epoch,
             });
         }
-        let next_epoch = current
-            .epoch
-            .checked_add(1)
-            .ok_or_else(|| SpaceError::Validation {
-                reason: "workspace lease epoch overflow".into(),
-            })?;
-        let released = sign_workspace_lease(
+        let draft = LeaseDraft {
             signer,
-            self.space_id,
-            workspace.clone(),
-            None,
-            None,
-            next_epoch,
-            current.mode,
-            current.vcs,
-            final_snapshot,
-            now_unix,
             grant,
-        )?;
-        verify_workspace_lease(&released, &self.space_id, self.root_public_key, now_unix)?;
-        let key = s3_keys::workspace_lease(self.keys, workspace);
-        let env = seal_envelope(self.keys, LEASE_AAD, &released)?;
-        let new_etag = self
-            .store
-            .put(&key, encode_sealed_json(&env)?, PutCondition::IfMatch(etag))
+            workspace,
+            holder: None,
+            epoch: next_epoch(current.epoch)?,
+            mode: current.mode,
+            vcs: current.vcs,
+            root_snapshot: final_snapshot,
+        };
+        let condition = PutCondition::IfMatch(accepted.etag().to_owned());
+        let released = self.publish(draft, Some(current), condition).await?;
+        assert!(released.lease().holder.is_none());
+        assert_eq!(released.lease().epoch, current.epoch + 1);
+        Ok(released)
+    }
+
+    /// Publish a lease without a holder for a workspace whose stored lease was refused or lost.
+    ///
+    /// The caller has examined the stored object and the marks; see "Recovery" in
+    /// `06-ipc-and-daemon.md`.
+    pub async fn publish_recovered(
+        &self,
+        signer: &HybridSigningKeyPair,
+        grant: Option<SpaceGrant>,
+        recovered: RecoveredLease<'_>,
+    ) -> Result<AcceptedLease> {
+        let draft = LeaseDraft {
+            signer,
+            grant,
+            workspace: recovered.workspace,
+            holder: None,
+            epoch: recovered.epoch,
+            mode: recovered.mode,
+            vcs: recovered.vcs,
+            root_snapshot: recovered.root_snapshot,
+        };
+        let written = self
+            .publish(draft, recovered.replaced, recovered.condition)
             .await?;
-        assert!(released.holder.is_none());
-        assert_eq!(released.epoch, current.epoch + 1);
-        Ok((released, new_etag))
+        assert!(written.lease().holder.is_none());
+        assert_eq!(written.lease().epoch, recovered.epoch);
+        Ok(written)
     }
 
     /// Enforce `LEASE_STRICT_GRACE_SECONDS` while offline in `LeaseMode::Strict`.
@@ -364,196 +638,403 @@ impl<'a> WorkspaceLeaseManager<'a> {
         Ok(())
     }
 
-    /// Attempt to flush a dirty workspace snapshot via `If-Match`.
+    /// Replace `held`, the lease this host holds, with one that names `dirty_snapshot`.
     ///
-    /// If S3 returns `PreconditionFailed` (`HTTP 412`), reads the winning remote lease,
-    /// publishes a signed [`QuarantineRecord`] preserving `dirty_snapshot` under
-    /// `quarantine/<quarantine_mac>.sealed`, and returns [`FlushOutcome::Fenced`].
-    #[allow(clippy::too_many_arguments)]
+    /// Fails with `FlushIncomplete` and writes nothing if the attempt has taken longer than
+    /// `FLUSH_COMMIT_SECONDS_MAX` since `start`.
+    ///
+    /// If S3 returns `PreconditionFailed` (`HTTP 412`), reads the stored lease. One that this
+    /// daemon wrote itself is reported and does not fence. For any other lease with a higher
+    /// epoch, publishes a signed [`QuarantineRecord`] preserving `dirty_snapshot` under
+    /// `quarantine/<quarantine_mac>.sealed`, and returns [`FlushOutcome::Fenced`]. If the stored
+    /// lease is missing, refused, or does not pass this host's mark, no newer lease has won: the
+    /// flush fails and writes nothing.
     pub async fn flush_or_fence(
         &self,
         signer: &HybridSigningKeyPair,
         grant: Option<SpaceGrant>,
-        workspace: &WorkspaceName,
-        holder: IrohEndpointId,
-        local_epoch: u64,
-        expected_etag: String,
-        mode: LeaseMode,
-        vcs: VcsMode,
+        held: &AcceptedLease,
         dirty_snapshot: Blake3Digest,
-        now_unix: u64,
+        start: &FlushStart,
     ) -> Result<FlushOutcome> {
-        self.verify_acting_grant(grant.as_ref(), now_unix)?;
-        let updated = sign_workspace_lease(
+        let current = held.lease();
+        assert_eq!(start.workspace, current.workspace);
+        let workspace = &current.workspace;
+        let holder = current.holder.ok_or_else(|| SpaceError::Validation {
+            reason: format!("workspace '{workspace}' has no lease holder to flush for"),
+        })?;
+        let draft = LeaseDraft {
             signer,
-            self.space_id,
-            workspace.clone(),
-            Some(holder),
-            Some(signer.public_key().clone()),
-            local_epoch,
-            mode,
-            vcs,
-            dirty_snapshot,
-            now_unix,
-            grant.clone(),
-        )?;
-        verify_workspace_lease(&updated, &self.space_id, self.root_public_key, now_unix)?;
-        let key = s3_keys::workspace_lease(self.keys, workspace);
-        let env = seal_envelope(self.keys, LEASE_AAD, &updated)?;
-        match self
-            .store
-            .put(
-                &key,
-                encode_sealed_json(&env)?,
-                PutCondition::IfMatch(expected_etag),
-            )
-            .await
-        {
-            Ok(new_etag) => Ok(FlushOutcome::Flushed { new_etag }),
-            Err(SpaceError::PreconditionFailed { .. }) => {
-                let (winning_lease, _) =
-                    self.fetch(workspace, now_unix)
-                        .await?
-                        .ok_or_else(|| SpaceError::NotFound {
-                            key: workspace.to_string(),
-                        })?;
-                if winning_lease.epoch <= local_epoch {
-                    return Err(SpaceError::Conflict {
-                        reason: format!(
-                            "412 Precondition Failed without epoch advance (local={local_epoch}, remote={})",
-                            winning_lease.epoch
-                        ),
-                    });
-                }
-                let quarantine = sign_quarantine_record(
-                    signer,
-                    self.space_id,
-                    workspace.clone(),
-                    local_epoch,
-                    winning_lease.epoch,
-                    holder,
-                    dirty_snapshot,
-                    now_unix,
-                    grant,
-                )?;
-                let q_key = s3_keys::quarantine(self.keys, workspace, local_epoch, &holder);
-                let q_env = seal_envelope(self.keys, QUARANTINE_AAD, &quarantine)?;
-                let _ = self
-                    .store
-                    .put(
-                        &q_key,
-                        encode_sealed_json(&q_env)?,
-                        PutCondition::Unconditional,
-                    )
-                    .await?;
-                Ok(FlushOutcome::Fenced {
-                    quarantine: Box::new(quarantine),
-                    quarantine_key: q_key,
-                    winning_lease: Box::new(winning_lease),
-                })
+            grant: grant.clone(),
+            workspace,
+            holder: Some(holder),
+            epoch: current.epoch,
+            mode: self.flush_mode.unwrap_or(current.mode),
+            vcs: current.vcs,
+            root_snapshot: dirty_snapshot,
+        };
+        let condition = PutCondition::IfMatch(held.etag().to_owned());
+        let time = StoreTime::sample(self.store, self.authority.access).await?;
+        start.check(time)?;
+        let written = self.publish_at(time, draft, Some(current), condition);
+        match written.await {
+            Ok(lease) => {
+                assert_eq!(lease.lease().epoch, current.epoch);
+                return Ok(FlushOutcome::Flushed {
+                    lease: Box::new(lease),
+                });
             }
-            Err(e) => Err(e),
+            Err(SpaceError::PreconditionFailed { .. }) => {}
+            Err(e) => return Err(e),
         }
+        let winning = match self.compare_with_held(signer, held).await? {
+            StoredLease::OwnUpdate(own) => return Ok(own_update(own, dirty_snapshot)),
+            StoredLease::OwnRelease(own) => {
+                return Ok(FlushOutcome::OwnRelease {
+                    lease: Box::new(own),
+                });
+            }
+            StoredLease::Held => {
+                return Err(SpaceError::PreconditionFailed {
+                    key: s3_keys::workspace_lease(self.authority.keys, workspace),
+                });
+            }
+            StoredLease::Other(other) => other,
+        };
+        if winning.lease().epoch <= current.epoch {
+            return Err(SpaceError::Conflict {
+                reason: format!(
+                    "412 Precondition Failed without epoch advance (local={}, remote={})",
+                    current.epoch,
+                    winning.lease().epoch
+                ),
+            });
+        }
+        let (quarantine, quarantine_key) = self
+            .publish_quarantine(signer, grant, current, &winning, dirty_snapshot, start)
+            .await?;
+        Ok(FlushOutcome::Fenced {
+            quarantine: Box::new(quarantine),
+            quarantine_key,
+            winning_lease: Box::new(winning),
+        })
+    }
+
+    async fn publish_quarantine(
+        &self,
+        signer: &HybridSigningKeyPair,
+        grant: Option<SpaceGrant>,
+        fenced: &WorkspaceLease,
+        winning: &AcceptedLease,
+        orphaned_snapshot: Blake3Digest,
+        start: &FlushStart,
+    ) -> Result<(QuarantineRecord, String)> {
+        let workspace = &fenced.workspace;
+        let holder = fenced.holder.ok_or_else(|| SpaceError::Validation {
+            reason: format!("workspace '{workspace}' has no lease holder to quarantine for"),
+        })?;
+        let key = s3_keys::quarantine(self.authority.keys, workspace, fenced.epoch, &holder);
+        let time = StoreTime::sample(self.store, self.authority.access).await?;
+        start.check(time)?;
+        let created_at = time.date_record(&key, grant.as_ref(), None)?;
+        let quarantine = sign_quarantine_record(
+            signer,
+            self.authority.space_id,
+            workspace.clone(),
+            fenced.epoch,
+            winning.lease().epoch,
+            holder,
+            orphaned_snapshot,
+            created_at,
+            grant,
+        )?;
+        verify_quarantine_record(
+            &quarantine,
+            &self.authority.space_id,
+            self.authority.root_public_key,
+            self.authority.revocations(),
+            &time.record_time(&key),
+        )?;
+        let body = seal_record(self.authority.keys, QUARANTINE_AAD, &quarantine)?;
+        put_record(self.store, &key, body, PutCondition::Unconditional).await?;
+        assert!(quarantine.winning_epoch > quarantine.fenced_epoch);
+        Ok((quarantine, key))
+    }
+
+    /// Check that a record dated `record_time`, just stored to name the snapshot of the attempt
+    /// that began at `start`, will keep that snapshot: the store received it in time, and every
+    /// object in `uploaded` still exists.
+    ///
+    /// A failure, whatever its cause, means that the attempt has to be repeated.
+    pub async fn confirm(
+        &self,
+        start: &FlushStart,
+        record_time: u64,
+        uploaded: &[String],
+    ) -> Result<()> {
+        assert_ne!(uploaded, [""; 0], "a flush uploads at least its `.snap`");
+        let now = StoreTime::sample(self.store, self.authority.access).await?;
+        start.check(now)?;
+        let key = s3_keys::workspace_lease(self.authority.keys, &start.workspace);
+        now.record_time(&key).check_record(record_time)?;
+        for object in uploaded {
+            let first_byte = self.store.get_range(object, 0, 0).await?;
+            if first_byte.is_none_or(|bytes| bytes.is_empty()) {
+                return Err(start.incomplete(format!("'{object}' is gone from the store")));
+            }
+        }
+        Ok(())
     }
 }
 
+/// Outcome of finding an earlier update by this daemon in place of the held lease.
+fn own_update(own: AcceptedLease, dirty_snapshot: Blake3Digest) -> FlushOutcome {
+    let lease = Box::new(own);
+    if lease.lease().root_snapshot == dirty_snapshot {
+        FlushOutcome::Flushed { lease }
+    } else {
+        FlushOutcome::OwnUpdate { lease }
+    }
+}
+
+fn newest_mark(saved: Option<LeaseMark>, held: LeaseMark) -> LeaseMark {
+    saved
+        .filter(|saved| saved.is_newer_than(&held))
+        .unwrap_or(held)
+}
+
+fn next_epoch(current: u64) -> Result<u64> {
+    current
+        .checked_add(1)
+        .ok_or_else(|| SpaceError::Validation {
+            reason: "workspace lease epoch overflow".into(),
+        })
+}
+
+/// Validity of the record that releases `refs/git_lock.sealed`, in seconds. A lock must expire
+/// after it was acquired, so this is the shortest.
+const GIT_LOCK_RELEASED_TTL_SECONDS: u64 = 1;
+
 /// Manager for short-lived `refs/git_lock.sealed` locks with stale TTL recovery (`15 s`).
 pub struct GitRefLockManager<'a> {
-    space_id: SpaceId,
-    root_public_key: &'a HybridSigningPublicKey,
-    keys: &'a SpaceDomainKeys,
+    authority: RecordAuthority<'a>,
     store: &'a dyn ObjectStore,
+}
+
+/// `refs/git_lock.sealed` as its holder stored it last.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HeldGitLock {
+    lock: GitRefLock,
+    etag: String,
+}
+
+impl HeldGitLock {
+    /// Borrow the lock record.
+    #[must_use]
+    pub const fn lock(&self) -> &GitRefLock {
+        &self.lock
+    }
+
+    /// `ETag` that the next renewal or the release must match.
+    #[must_use]
+    pub fn etag(&self) -> &str {
+        &self.etag
+    }
+}
+
+/// A lock object that may be replaced now.
+struct ReplaceableLock {
+    etag: String,
+    /// `acquired_at` of the old lock, if it passed the rules for stored records.
+    acquired_at: Option<u64>,
 }
 
 impl<'a> GitRefLockManager<'a> {
     /// Construct a Git ref lock manager.
     #[must_use]
-    pub const fn new(
-        space_id: SpaceId,
-        root_public_key: &'a HybridSigningPublicKey,
-        keys: &'a SpaceDomainKeys,
-        store: &'a dyn ObjectStore,
-    ) -> Self {
-        Self {
-            space_id,
-            root_public_key,
-            keys,
-            store,
-        }
+    pub const fn new(authority: RecordAuthority<'a>, store: &'a dyn ObjectStore) -> Self {
+        Self { authority, store }
     }
 
-    /// Acquire `refs/git_lock.sealed` via `If-None-Match: "*"`, breaking an expired lock
-    /// via `If-Match` when `now_unix >= existing.expires_at`.
+    /// Acquire `refs/git_lock.sealed` via `If-None-Match: "*"`, or replace a lock that has aged
+    /// `GIT_LOCK_TTL_SECONDS` in the store, or that says it has ended, via `If-Match`.
     pub async fn acquire(
         &self,
         signer: &HybridSigningKeyPair,
         grant: Option<SpaceGrant>,
         holder: IrohEndpointId,
-        workspace: WorkspaceName,
-        now_unix: u64,
-    ) -> Result<(GitRefLock, String)> {
-        if let Some(g) = grant.as_ref() {
-            verify_space_grant(g, &self.space_id, self.root_public_key, now_unix)?;
-        }
-        let expires_at = now_unix.saturating_add(GIT_LOCK_TTL_SECONDS);
-        let lock = sign_git_ref_lock(
-            signer,
-            self.space_id,
-            holder,
-            workspace,
-            now_unix,
-            expires_at,
-            grant,
-        )?;
-        verify_git_ref_lock(&lock, &self.space_id, self.root_public_key, now_unix)?;
-        let env = seal_envelope(self.keys, GIT_LOCK_AAD, &lock)?;
-        let body = encode_sealed_json(&env)?;
+        workspace: &WorkspaceName,
+    ) -> Result<HeldGitLock> {
+        let sign = |time: StoreTime, not_before: Option<u64>| {
+            let grant = grant.clone();
+            let ttl = GIT_LOCK_TTL_SECONDS;
+            self.sign(signer, grant, holder, workspace, time, not_before, ttl)
+        };
         let key = s3_keys::git_lock();
+        let (lock, body) = sign(
+            StoreTime::sample(self.store, self.authority.access).await?,
+            None,
+        )?;
+        match put_record(self.store, key, body, PutCondition::IfNoneMatchStar).await {
+            Ok(etag) => return Ok(HeldGitLock { lock, etag }),
+            Err(SpaceError::AlreadyExists { .. } | SpaceError::PreconditionFailed { .. }) => {}
+            Err(e) => return Err(e),
+        }
+        let old = self.replaceable_lock().await?;
+        let (lock, body) = sign(
+            StoreTime::sample(self.store, self.authority.access).await?,
+            old.acquired_at,
+        )?;
+        let etag = put_record(self.store, key, body, PutCondition::IfMatch(old.etag)).await?;
+        assert_eq!(lock.expires_at - lock.acquired_at, GIT_LOCK_TTL_SECONDS);
+        Ok(HeldGitLock { lock, etag })
+    }
 
-        match self
-            .store
-            .put(key, body.clone(), PutCondition::IfNoneMatchStar)
+    /// Hold the lock for another `GIT_LOCK_TTL_SECONDS`. Fails if it has been taken over.
+    pub async fn renew(
+        &self,
+        signer: &HybridSigningKeyPair,
+        grant: Option<SpaceGrant>,
+        held: &HeldGitLock,
+    ) -> Result<HeldGitLock> {
+        let time = StoreTime::sample(self.store, self.authority.access).await?;
+        self.replace_held(signer, grant, held, time, GIT_LOCK_TTL_SECONDS)
             .await
-        {
-            Ok(etag) => Ok((lock, etag)),
-            Err(SpaceError::AlreadyExists { .. } | SpaceError::PreconditionFailed { .. }) => {
-                // Check whether the existing lock is stale past GIT_LOCK_TTL_SECONDS.
-                let Some(existing_obj) = self.store.get(key).await? else {
-                    return Err(SpaceError::Conflict {
-                        reason: "refs/git_lock.sealed contended".into(),
-                    });
-                };
-                let existing_env = decode_sealed_json(&existing_obj.bytes)?;
-                let existing: GitRefLock = open_envelope(self.keys, GIT_LOCK_AAD, &existing_env)?;
-                // Stale lock recovery verifies signature authority at `existing.acquired_at`
-                // while rejecting forged/unauthorized locks.
-                verify_git_ref_lock(
-                    &existing,
-                    &self.space_id,
-                    self.root_public_key,
-                    existing.acquired_at,
-                )?;
-                if now_unix < existing.expires_at {
-                    return Err(SpaceError::Conflict {
-                        reason: format!(
-                            "refs/git_lock.sealed held by {} until {}",
-                            existing.holder, existing.expires_at
-                        ),
-                    });
-                }
-                let etag = self
-                    .store
-                    .put(key, body, PutCondition::IfMatch(existing_obj.etag))
-                    .await?;
-                Ok((lock, etag))
-            }
+    }
+
+    /// End the lock by storing a record that expires after one second. Fails, and leaves the
+    /// successor's lock alone, if it has been taken over.
+    ///
+    /// A newer access record does not prevent this. The operation that finds one starts again
+    /// at once, and would otherwise wait for its own lock.
+    pub async fn release(
+        &self,
+        signer: &HybridSigningKeyPair,
+        grant: Option<SpaceGrant>,
+        held: &HeldGitLock,
+    ) -> Result<()> {
+        let time = StoreTime::sample_only(self.store, self.authority.access.etag()).await?;
+        let released = self
+            .replace_held(signer, grant, held, time, GIT_LOCK_RELEASED_TTL_SECONDS)
+            .await?;
+        assert_eq!(released.lock.expires_at, released.lock.acquired_at + 1);
+        Ok(())
+    }
+
+    async fn replace_held(
+        &self,
+        signer: &HybridSigningKeyPair,
+        grant: Option<SpaceGrant>,
+        held: &HeldGitLock,
+        time: StoreTime,
+        ttl_seconds: u64,
+    ) -> Result<HeldGitLock> {
+        let old = &held.lock;
+        let (holder, not_before) = (old.holder, Some(old.acquired_at));
+        let (lock, body) = self.sign(
+            signer,
+            grant,
+            holder,
+            &old.workspace,
+            time,
+            not_before,
+            ttl_seconds,
+        )?;
+        let condition = PutCondition::IfMatch(held.etag.clone());
+        match put_record(self.store, s3_keys::git_lock(), body, condition).await {
+            Ok(etag) => Ok(HeldGitLock { lock, etag }),
+            Err(SpaceError::PreconditionFailed { .. }) => Err(SpaceError::Conflict {
+                reason: "refs/git_lock.sealed was lost to another holder".into(),
+            }),
             Err(e) => Err(e),
         }
     }
 
-    /// Release `refs/git_lock.sealed`.
-    pub async fn release(&self) -> Result<()> {
-        self.store.delete(s3_keys::git_lock()).await
+    #[allow(clippy::too_many_arguments)] // One argument per field of the new lock.
+    fn sign(
+        &self,
+        signer: &HybridSigningKeyPair,
+        grant: Option<SpaceGrant>,
+        holder: IrohEndpointId,
+        workspace: &WorkspaceName,
+        time: StoreTime,
+        not_before: Option<u64>,
+        ttl_seconds: u64,
+    ) -> Result<(GitRefLock, Vec<u8>)> {
+        let key = s3_keys::git_lock();
+        let acquired_at = time.date_record(key, grant.as_ref(), not_before)?;
+        let lock = sign_git_ref_lock(
+            signer,
+            self.authority.space_id,
+            holder,
+            workspace.clone(),
+            acquired_at,
+            acquired_at.saturating_add(ttl_seconds),
+            grant,
+        )?;
+        verify_git_ref_lock(
+            &lock,
+            &self.authority.space_id,
+            self.authority.root_public_key,
+            self.authority.revocations(),
+            &time.record_time(key),
+        )?;
+        let body = seal_record(self.authority.keys, GIT_LOCK_AAD, &lock)?;
+        Ok((lock, body))
+    }
+
+    /// Read the existing lock and fail with `Conflict` while it still blocks.
+    ///
+    /// Age is the store's time minus the store's modification time. Nothing inside the lock can
+    /// extend it, and a lock that cannot be opened or verified ages in the same way.
+    async fn replaceable_lock(&self) -> Result<ReplaceableLock> {
+        let key = s3_keys::git_lock();
+        let contended = || SpaceError::Conflict {
+            reason: "refs/git_lock.sealed contended".into(),
+        };
+        let (etag, stored_at_unix, lock) = match self.store.get_record(key).await {
+            Ok(Some(stored)) => {
+                let lock = self.authority.git_lock(&stored).ok();
+                (stored.etag, stored.stored_at_unix, lock)
+            }
+            Ok(None) => return Err(contended()),
+            Err(SpaceError::RecordTimeRejected {
+                reason: RecordTimeReason::Multipart,
+                ..
+            }) => {
+                let listed = self.store.list(key).await?;
+                let meta = listed.into_iter().find(|meta| meta.key == key);
+                let meta = meta.ok_or_else(contended)?;
+                (meta.etag, meta.stored_at_unix, None)
+            }
+            Err(e) => return Err(e),
+        };
+        let now = StoreTime::sample(self.store, self.authority.access)
+            .await?
+            .unix();
+        let age = now.saturating_sub(stored_at_unix);
+        let lock = lock.map(crate::authority::Accepted::into_record);
+        let ended = lock.as_ref().is_some_and(|lock| now >= lock.expires_at);
+        if age < GIT_LOCK_TTL_SECONDS && !ended {
+            let by_age = GIT_LOCK_TTL_SECONDS - age;
+            // A lock that was just released ends sooner.
+            let ends_in = lock.as_ref().map_or(by_age, |lock| {
+                let remaining = lock.expires_at.saturating_sub(now);
+                remaining.min(by_age)
+            });
+            assert!(ends_in > 0);
+            let holder = lock.map_or_else(|| "an unverified holder".into(), |l| l.holder.to_hex());
+            return Err(SpaceError::Conflict {
+                reason: format!(
+                    "refs/git_lock.sealed held by {holder} for {age} s; it can be replaced in \
+                     {ends_in} s"
+                ),
+            });
+        }
+        Ok(ReplaceableLock {
+            etag,
+            acquired_at: lock.map(|lock| lock.acquired_at),
+        })
     }
 }
 

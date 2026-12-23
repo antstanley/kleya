@@ -9,17 +9,31 @@ use crate::{
     },
     error::{Result, SpaceError},
     limits::{
-        AEAD_SALT_BYTES, INLINE_FILE_BYTES_MAX, SINGLE_CHUNK_BYTES_MAX,
+        AEAD_SALT_BYTES, INLINE_FILE_BYTES_MAX, KEY_ID_BYTES, SINGLE_CHUNK_BYTES_MAX,
         SNAPSHOT_DECOMPRESSED_BYTES_MAX,
     },
-    model::{Blake3Digest, ChunkRef, InodeEntry, InodePayload, SnapshotHeader},
+    model::{Blake3Digest, ChunkRef, InodeEntry, InodePayload, KeyId, SnapshotHeader},
 };
 use base64::{engine::general_purpose::STANDARD as B64, Engine as _};
 use serde::{Deserialize, Serialize};
-use std::{collections::BTreeMap, io::Read as _};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    io::Read as _,
+};
 
 const SNAP_AAD: &[u8] = b"kleya-space-snap-v1";
+/// Unencrypted prefix of a `.snap` object: `object_salt || key_id`.
+const SNAP_PREFIX_BYTES: usize = AEAD_SALT_BYTES + KEY_ID_BYTES;
 const SNAP_ZSTD_LEVEL: i32 = 3;
+
+/// Sentinel seed hashed for newly created workspaces before their first snapshot flush.
+pub const EMPTY_WORKSPACE_SEED: &[u8] = b"kleya-space-empty-workspace-v1";
+
+/// Sentinel digest of an empty workspace. It names no object.
+#[must_use]
+pub fn empty_workspace_digest() -> Blake3Digest {
+    Blake3Digest::hash(EMPTY_WORKSPACE_SEED)
+}
 
 /// Complete serializable `.snap` bundle combining header, directory tables, and chunk manifests.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -34,6 +48,18 @@ pub struct SnapshotBundle {
 }
 
 impl SnapshotBundle {
+    /// Digests of every chunk that this snapshot names, in `SingleChunk` files and in manifests.
+    #[must_use]
+    pub fn chunk_digests(&self) -> BTreeSet<Blake3Digest> {
+        let entries = self.directories.values().flatten();
+        let single = entries.filter_map(|entry| match &entry.payload {
+            InodePayload::SingleChunk { blake3 } => Some(*blake3),
+            _ => None,
+        });
+        let chunked = self.manifests.values().flatten().map(|chunk| chunk.blake3);
+        single.chain(chunked).collect()
+    }
+
     /// Verify full Merkle integrity of header, directory tables, and chunk manifests.
     pub fn validate_merkle(&self) -> Result<()> {
         self.header.validate_shape()?;
@@ -303,7 +329,8 @@ pub fn chunks_for_range(chunks: &[ChunkRef], offset: u64, count: u64) -> Vec<Chu
 }
 
 /// Encode a [`SnapshotBundle`] into an encrypted `.snap` object:
-/// `object_salt (32 B) || ChaCha20-Poly1305(k_obj, nonce=0, aad="kleya-space-snap-v1", zstd(cbor))`.
+/// `object_salt (32 B) || key_id (16 B) || ChaCha20-Poly1305(k_obj, nonce=0, aad, zstd(cbor))`,
+/// where `aad` is `"kleya-space-snap-v1"`.
 pub fn encode_snapshot(keys: &SpaceDomainKeys, bundle: &SnapshotBundle) -> Result<Vec<u8>> {
     bundle.validate_merkle()?;
     let cbor = canonical_cbor(bundle)?;
@@ -319,33 +346,36 @@ pub fn encode_snapshot(keys: &SpaceDomainKeys, bundle: &SnapshotBundle) -> Resul
             reason: format!("snapshot zstd compression failed: {e}"),
         })?;
     let salt: [u8; AEAD_SALT_BYTES] = random_bytes()?;
-    let k_obj = keys.derive_object_key(&salt);
+    let k_obj = keys.derive_object_key(&keys.key_id, &salt)?;
     let nonce = frame_nonce(0);
     let ciphertext = seal_aead(&k_obj, &nonce, SNAP_AAD, &compressed)?;
 
-    let mut out = Vec::with_capacity(AEAD_SALT_BYTES + ciphertext.len());
+    let mut out = Vec::with_capacity(SNAP_PREFIX_BYTES + ciphertext.len());
     out.extend_from_slice(&salt);
+    out.extend_from_slice(keys.key_id.as_bytes());
+    assert_eq!(out.len(), SNAP_PREFIX_BYTES);
     out.extend_from_slice(&ciphertext);
-    assert_eq!(out.len(), AEAD_SALT_BYTES + ciphertext.len());
+    assert_eq!(out.len(), SNAP_PREFIX_BYTES + ciphertext.len());
     Ok(out)
 }
 
 /// Decrypt, decompress, and verify a `.snap` object into a [`SnapshotBundle`].
 pub fn decode_snapshot(keys: &SpaceDomainKeys, bytes: &[u8]) -> Result<SnapshotBundle> {
-    if bytes.len() <= AEAD_SALT_BYTES {
-        return Err(SpaceError::Crypto {
-            reason: "snapshot payload shorter than 32-byte object_salt".into(),
-        });
+    let too_short = || SpaceError::Crypto {
+        reason: format!("snapshot payload is not longer than its {SNAP_PREFIX_BYTES}-byte prefix"),
+    };
+    let (salt, rest) = bytes
+        .split_first_chunk::<AEAD_SALT_BYTES>()
+        .ok_or_else(too_short)?;
+    let (key_id, ciphertext) = rest
+        .split_first_chunk::<KEY_ID_BYTES>()
+        .ok_or_else(too_short)?;
+    if ciphertext.is_empty() {
+        return Err(too_short());
     }
-    let salt: [u8; AEAD_SALT_BYTES] =
-        bytes[..AEAD_SALT_BYTES]
-            .try_into()
-            .map_err(|_| SpaceError::Crypto {
-                reason: "invalid snapshot salt slice".into(),
-            })?;
-    let k_obj = keys.derive_object_key(&salt);
+    let k_obj = keys.derive_object_key(&KeyId::from_bytes(*key_id), salt)?;
     let nonce = frame_nonce(0);
-    let compressed = open_aead(&k_obj, &nonce, SNAP_AAD, &bytes[AEAD_SALT_BYTES..])?;
+    let compressed = open_aead(&k_obj, &nonce, SNAP_AAD, ciphertext)?;
     let cbor = decompress_zstd_bounded(&compressed, SNAPSHOT_DECOMPRESSED_BYTES_MAX, "snapshot")?;
     let bundle: SnapshotBundle =
         ciborium::from_reader(cbor.as_slice()).map_err(|e| SpaceError::Serialization {

@@ -1,8 +1,9 @@
 //! Canonical CLI structured output types and versioned `CliEnvelope` writers.
 
+use crate::output;
 use kleya_core::{
-    remote::Enrollment, AlpnName, Blake3Digest, CapabilityName, Error, JsonData, JsonList,
-    PluginName, Result,
+    remote::Enrollment, AlpnName, Blake3Digest, CapabilityName, Error, IrohEndpointId, JsonData,
+    JsonList, PluginName, Result,
 };
 use serde::{Deserialize, Serialize};
 
@@ -46,12 +47,15 @@ pub enum BinaryUpdateAction {
 pub struct BinaryUpdateEntry {
     pub binary: String,
     pub target: String,
+    /// Release archive, named after the Cargo package that builds the binary.
     pub archive: String,
-    pub blake3: Blake3Digest,
+    /// The digest `blake3.sum` lists for the archive. `None` for an unchanged
+    /// binary, whose archive is not looked up.
+    pub blake3: Option<Blake3Digest>,
     pub action: BinaryUpdateAction,
 }
 
-/// Multi-binary self-update plan covering `kleya`, `kleyad`, and installed plugins/daemons.
+/// Multi-binary update plan: `kleya` first, then every other installed release binary.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct UpdatePlan {
@@ -60,20 +64,31 @@ pub struct UpdatePlan {
     pub entries: Vec<BinaryUpdateEntry>,
 }
 
+/// Result of `kleya node revoke --json`, emitted only when the local revocation is complete.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct NodeRevocation {
+    pub host_id: String,
+    pub node_endpoint: IrohEndpointId,
+    /// Connections to the Node that the command closed.
+    pub closed_sessions: u64,
+    pub node_acknowledged: bool,
+    /// Why the Node did not acknowledge. `None` when it did.
+    pub reason: Option<String>,
+}
+
 /// Print a versioned `{ "version": "1", "items": [...] }` JSON envelope to stdout.
 pub fn print_json_list<T: Serialize>(items: &[T]) -> Result<()> {
     let json = serde_json::to_string_pretty(&JsonList::new(items))
         .map_err(|e| Error::Io(std::io::Error::other(e)))?;
-    println!("{json}");
-    Ok(())
+    output::document(&(json + "\n"))
 }
 
 /// Print a versioned `{ "version": "1", "data": {...} }` JSON envelope to stdout.
 pub fn print_json_data<T: Serialize>(data: &T) -> Result<()> {
     let json = serde_json::to_string_pretty(&JsonData::new(data))
         .map_err(|e| Error::Io(std::io::Error::other(e)))?;
-    println!("{json}");
-    Ok(())
+    output::document(&(json + "\n"))
 }
 
 #[cfg(test)]
@@ -114,12 +129,31 @@ mod tests {
             entries: vec![BinaryUpdateEntry {
                 binary: "kleya-spaced".into(),
                 target: "aarch64-apple-darwin".into(),
-                archive: "kleya-spaced-aarch64-apple-darwin.tar.xz".into(),
-                blake3: Blake3Digest::new("a".repeat(64)).unwrap(),
+                archive: "space-daemon-aarch64-apple-darwin.tar.xz".into(),
+                blake3: Some(Blake3Digest::new("a".repeat(64)).unwrap()),
                 action: BinaryUpdateAction::StageOnly,
             }],
         };
         let plan_val = serde_json::to_value(&plan).unwrap();
         assert_eq!(plan_val["entries"][0]["action"], "stage-only");
+        assert_eq!(plan_val["entries"][0]["blake3"], "a".repeat(64));
+    }
+
+    #[test]
+    fn an_unchanged_binary_has_a_null_digest() {
+        let entry = BinaryUpdateEntry {
+            binary: "kleyad".into(),
+            target: "aarch64-apple-darwin".into(),
+            archive: "kleya-daemon-aarch64-apple-darwin.tar.xz".into(),
+            blake3: None,
+            action: BinaryUpdateAction::Unchanged,
+        };
+        let value = serde_json::to_value(&entry).unwrap();
+        assert_eq!(value["action"], "unchanged");
+        // Present and null, not left out: the schema requires the field.
+        assert!(value.as_object().unwrap().contains_key("blake3"));
+        assert!(value["blake3"].is_null());
+        let back: BinaryUpdateEntry = serde_json::from_value(value).unwrap();
+        assert_eq!(back, entry);
     }
 }

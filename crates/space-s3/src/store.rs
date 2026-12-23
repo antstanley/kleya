@@ -1,17 +1,23 @@
 //! `aws-sdk-s3` implementation of [`space_core::ports::ObjectStore`].
 
-use crate::config::S3StoreConfig;
+use crate::{config::S3StoreConfig, server_time::DateCapture};
 use async_trait::async_trait;
 use aws_credential_types::Credentials;
 use aws_sdk_s3::{
     config::{BehaviorVersion, Region},
     error::SdkError,
-    primitives::ByteStream,
+    operation::get_object::{GetObjectError, GetObjectOutput},
+    primitives::{ByteStream, DateTime},
+    types::Object,
     Client,
 };
 use space_core::{
-    ports::{ObjectData, ObjectMeta, ObjectStore, PutCondition},
-    Result, SpaceError,
+    limits::ACCESS_RECORD_BYTES_MAX,
+    ports::{
+        Conditional, ConditionalObject, ObjectData, ObjectMeta, ObjectStore, PutCondition,
+        StoredRecord,
+    },
+    RecordTimeReason, Result, SpaceError,
 };
 
 const S3_PROVIDER: &str = "s3";
@@ -94,7 +100,7 @@ impl S3ObjectStore {
             || trimmed.chars().any(char::is_control)
         {
             return Err(SpaceError::Validation {
-                reason: format!("invalid S3 object key '{rel_key}'"),
+                reason: format!("invalid S3 object key '{}'", rel_key.escape_debug()),
             });
         }
         if self.prefix.is_empty() {
@@ -120,6 +126,26 @@ impl S3ObjectStore {
         }
     }
 
+    /// Convert one entry of a listing. An entry that lacks a field makes the listing unusable.
+    fn listed(&self, object: &Object) -> Result<Option<ObjectMeta>> {
+        let raw_key = object
+            .key()
+            .ok_or_else(|| bad_response("S3 listing has an object without a key".into()))?;
+        let Some(key) = self.strip_prefix(raw_key) else {
+            return Ok(None);
+        };
+        let size = object.size().and_then(|size| u64::try_from(size).ok());
+        let size =
+            size.ok_or_else(|| bad_response(format!("S3 listing has no size for '{key}'")))?;
+        let stored_at_unix = store_time_unix(object.last_modified(), "LastModified", &key)?;
+        Ok(Some(ObjectMeta {
+            etag: object.e_tag().unwrap_or_default().to_owned(),
+            size,
+            stored_at_unix,
+            key,
+        }))
+    }
+
     fn strip_prefix(&self, full_key: &str) -> Option<String> {
         if self.prefix.is_empty() {
             Some(full_key.to_owned())
@@ -128,6 +154,64 @@ impl S3ObjectStore {
             full_key.strip_prefix(&expected).map(ToOwned::to_owned)
         }
     }
+}
+
+/// Storage error for a response that lacks something every S3 response must have.
+fn bad_response(message: String) -> SpaceError {
+    SpaceError::storage(S3_PROVIDER, std::io::Error::other(message))
+}
+
+/// Convert a time reported by the store, which is never replaced by the host's own.
+fn store_time_unix(time: Option<&DateTime>, what: &str, key: &str) -> Result<u64> {
+    time.and_then(|t| u64::try_from(t.secs()).ok())
+        .ok_or_else(|| bad_response(format!("S3 response for '{key}' has no usable {what}")))
+}
+
+/// Whether `etag` has the `-<number>` suffix of an object written by a multipart upload.
+fn is_multipart_etag(etag: &str) -> bool {
+    let bare = etag.trim_matches('"');
+    bare.rsplit_once('-')
+        .is_some_and(|(_, n)| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+}
+
+type GetFailure = SdkError<GetObjectError, aws_smithy_runtime_api::http::Response>;
+
+/// Map a failed `GetObject` onto `Ok(None)` for a missing object, or a storage error.
+fn found(
+    sent: std::result::Result<GetObjectOutput, GetFailure>,
+) -> Result<Option<GetObjectOutput>> {
+    match sent {
+        Ok(resp) => Ok(Some(resp)),
+        Err(err)
+            if http_status(&err) == Some(404)
+                || matches!(service_error_code(&err), Some("NoSuchKey" | "NotFound")) =>
+        {
+            Ok(None)
+        }
+        Err(err) => Err(SpaceError::storage(S3_PROVIDER, err)),
+    }
+}
+
+async fn read_body(body: ByteStream) -> Result<Vec<u8>> {
+    let collected = body
+        .collect()
+        .await
+        .map_err(|e| SpaceError::storage(S3_PROVIDER, e))?;
+    Ok(collected.into_bytes().to_vec())
+}
+
+/// Read a body up to the first byte beyond `ACCESS_RECORD_BYTES_MAX`.
+async fn read_bounded_body(mut body: ByteStream) -> Result<Vec<u8>> {
+    let mut bytes = Vec::new();
+    while let Some(chunk) = body.next().await {
+        bytes.extend_from_slice(&chunk.map_err(|e| SpaceError::storage(S3_PROVIDER, e))?);
+        if bytes.len() > ACCESS_RECORD_BYTES_MAX {
+            bytes.truncate(ACCESS_RECORD_BYTES_MAX + 1);
+            break;
+        }
+    }
+    assert!(bytes.len() <= ACCESS_RECORD_BYTES_MAX + 1);
+    Ok(bytes)
 }
 
 fn http_status<E>(err: &SdkError<E, aws_smithy_runtime_api::http::Response>) -> Option<u16> {
@@ -150,40 +234,92 @@ fn service_error_code<E: aws_smithy_types::error::metadata::ProvideErrorMetadata
 impl ObjectStore for S3ObjectStore {
     async fn get(&self, key: &str) -> Result<Option<ObjectData>> {
         let full_key = self.full_key(key)?;
-        let resp = match self
+        let request = self.client.get_object().bucket(&self.bucket).key(&full_key);
+        let Some(resp) = found(request.send().await)? else {
+            return Ok(None);
+        };
+        let etag = resp
+            .e_tag()
+            .ok_or_else(|| bad_response(format!("S3 GET '{key}' response missing ETag")))?
+            .to_owned();
+        let bytes = read_body(resp.body).await?;
+        Ok(Some(ObjectData { bytes, etag }))
+    }
+
+    async fn get_record(&self, key: &str) -> Result<Option<StoredRecord>> {
+        let full_key = self.full_key(key)?;
+        // Asking for part 1 makes the store say how many parts the object was uploaded in.
+        let request = self
             .client
             .get_object()
             .bucket(&self.bucket)
             .key(&full_key)
-            .send()
-            .await
-        {
-            Ok(resp) => resp,
-            Err(err) => {
-                if http_status(&err) == Some(404)
-                    || matches!(service_error_code(&err), Some("NoSuchKey" | "NotFound"))
-                {
-                    return Ok(None);
+            .part_number(1);
+        let sent = request.send().await;
+        if sent.as_ref().err().and_then(http_status) == Some(416) {
+            return Err(SpaceError::Serialization {
+                reason: format!("record '{key}' is empty"),
+            });
+        }
+        let Some(resp) = found(sent)? else {
+            return Ok(None);
+        };
+        let etag = resp
+            .e_tag()
+            .ok_or_else(|| bad_response(format!("S3 GET '{key}' response missing ETag")))?
+            .to_owned();
+        if resp.parts_count().is_some() || is_multipart_etag(&etag) {
+            return Err(SpaceError::RecordTimeRejected {
+                key: key.to_owned(),
+                reason: RecordTimeReason::Multipart,
+            });
+        }
+        let stored_at_unix = store_time_unix(resp.last_modified(), "Last-Modified", key)?;
+        let bytes = read_body(resp.body).await?;
+        Ok(Some(StoredRecord {
+            bytes,
+            etag,
+            stored_at_unix,
+        }))
+    }
+
+    async fn get_if_changed(&self, key: &str, etag: Option<&str>) -> Result<Conditional> {
+        let full_key = self.full_key(key)?;
+        let date = DateCapture::default();
+        let request = self.client.get_object().bucket(&self.bucket).key(&full_key);
+        let request = request.set_if_none_match(etag.map(str::to_owned));
+        let sent = request.customize().interceptor(date.clone()).send().await;
+        // "Not modified" and a missing object are answered with a time as well.
+        let unchanged = sent.as_ref().err().and_then(http_status) == Some(304);
+        if unchanged && etag.is_none() {
+            return Err(bad_response(format!(
+                "S3 answered '{key}' with 304 unasked"
+            )));
+        }
+        let found = if unchanged { None } else { found(sent)? };
+        let store_time_unix = store_time_unix(date.last().as_ref(), "Date", key)?;
+        let object = match found {
+            _ if unchanged => ConditionalObject::Unchanged,
+            None => ConditionalObject::Absent,
+            Some(resp) => {
+                let missing = || bad_response(format!("S3 GET '{key}' response missing ETag"));
+                let found_etag = resp.e_tag().ok_or_else(missing)?.to_owned();
+                let bytes = read_bounded_body(resp.body).await?;
+                // A store that ignores the condition sends the same object again.
+                if etag == Some(found_etag.as_str()) {
+                    ConditionalObject::Unchanged
+                } else {
+                    ConditionalObject::Found(ObjectData {
+                        bytes,
+                        etag: found_etag,
+                    })
                 }
-                return Err(SpaceError::storage(S3_PROVIDER, err));
             }
         };
-        let etag = resp.e_tag().ok_or_else(|| {
-            SpaceError::storage(
-                S3_PROVIDER,
-                std::io::Error::other(format!("S3 GET '{key}' response missing ETag")),
-            )
-        })?;
-        let etag = etag.to_owned();
-        let collected = resp
-            .body
-            .collect()
-            .await
-            .map_err(|e| SpaceError::storage(S3_PROVIDER, e))?;
-        Ok(Some(ObjectData {
-            bytes: collected.into_bytes().to_vec(),
-            etag,
-        }))
+        Ok(Conditional {
+            store_time_unix,
+            object,
+        })
     }
 
     async fn get_range(
@@ -199,31 +335,11 @@ impl ObjectStore for S3ObjectStore {
         }
         let full_key = self.full_key(key)?;
         let range_hdr = format!("bytes={start}-{end_inclusive}");
-        let resp = match self
-            .client
-            .get_object()
-            .bucket(&self.bucket)
-            .key(&full_key)
-            .range(range_hdr)
-            .send()
-            .await
-        {
-            Ok(resp) => resp,
-            Err(err) => {
-                if http_status(&err) == Some(404)
-                    || matches!(service_error_code(&err), Some("NoSuchKey" | "NotFound"))
-                {
-                    return Ok(None);
-                }
-                return Err(SpaceError::storage(S3_PROVIDER, err));
-            }
+        let request = self.client.get_object().bucket(&self.bucket).key(&full_key);
+        let Some(resp) = found(request.range(range_hdr).send().await)? else {
+            return Ok(None);
         };
-        let collected = resp
-            .body
-            .collect()
-            .await
-            .map_err(|e| SpaceError::storage(S3_PROVIDER, e))?;
-        let bytes = collected.into_bytes().to_vec();
+        let bytes = read_body(resp.body).await?;
         let max_expected = (end_inclusive - start).saturating_add(1);
         if (bytes.len() as u64) > max_expected {
             return Err(SpaceError::storage(
@@ -339,30 +455,33 @@ impl ObjectStore for S3ObjectStore {
                 .await
                 .map_err(|e| SpaceError::storage(S3_PROVIDER, e))?;
             for obj in resp.contents() {
-                let Some(raw_key) = obj.key() else {
-                    continue;
-                };
-                let Some(rel_key) = self.strip_prefix(raw_key) else {
-                    continue;
-                };
-                let etag = obj.e_tag().unwrap_or_default().to_owned();
-                let size = u64::try_from(obj.size().unwrap_or(0)).unwrap_or(0);
-                out.push(ObjectMeta {
-                    key: rel_key,
-                    etag,
-                    size,
-                });
+                out.extend(self.listed(obj)?);
             }
-            if resp.is_truncated() == Some(true) {
-                continuation = resp.next_continuation_token().map(ToOwned::to_owned);
-                if continuation.is_none() {
-                    break;
-                }
-            } else {
+            if resp.is_truncated() != Some(true) {
                 break;
             }
+            // Without the rest, a caller would take every object on it for missing.
+            let next = resp.next_continuation_token().map(ToOwned::to_owned);
+            continuation = Some(next.ok_or_else(|| {
+                bad_response(format!("S3 listing of '{prefix}' stops before its end"))
+            })?);
         }
         out.sort_by(|a, b| a.key.cmp(&b.key));
         Ok(out)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn multipart_etags_are_recognised_by_their_part_count() {
+        for multipart in ["\"0123456789abcdef-1\"", "\"0123-10000\"", "abc-2"] {
+            assert!(is_multipart_etag(multipart), "{multipart}");
+        }
+        for single in ["\"0123456789abcdef\"", "\"abc-\"", "\"abc-1f\"", "", "\"\""] {
+            assert!(!is_multipart_etag(single), "{single}");
+        }
     }
 }

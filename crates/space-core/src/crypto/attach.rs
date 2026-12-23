@@ -22,7 +22,8 @@ use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 /// Maximum encoded [`AttachSubkeys`] plaintext size in bytes (16 KiB).
 pub const ATTACH_SUBKEYS_BYTES_MAX: usize = 16 * 1024;
 
-const ATTACH_AAD_PREFIX: &[u8] = b"kleya-space-attach-v1\0";
+/// Prefix of the associated data of an attach bundle.
+pub const ATTACH_AAD_PREFIX: &[u8] = b"kleya-space-attach-v1\0";
 
 /// Scoped, expiring S3 credentials delivered to a remote `kleya-spaced` (e.g. STS or R2 tokens).
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize, Zeroize, ZeroizeOnDrop)]
@@ -151,7 +152,8 @@ mod tests {
     use super::*;
     use crate::{
         crypto::{hybrid::HybridSigningKeyPair, records::sign_space_grant},
-        model::{GrantRole, IrohEndpointId},
+        fakes::first_access,
+        model::{GrantRole, IrohEndpointId, KeyId},
     };
 
     #[test]
@@ -159,8 +161,11 @@ mod tests {
         let root = HybridSigningKeyPair::generate().unwrap();
         let member = HybridSigningKeyPair::generate().unwrap();
         let kem = MlKem768KeyPair::generate().unwrap();
+        let domain_keys = SpaceDomainKeys::derive_from_master(&[9; 32], KeyId::FIRST);
+        let access = first_access(&domain_keys);
         let grant = sign_space_grant(
             &root,
+            &access,
             IrohEndpointId::from_bytes([7; 32]),
             member.public_key().clone(),
             GrantRole::Writer,
@@ -170,7 +175,7 @@ mod tests {
         )
         .unwrap();
         let subkeys = AttachSubkeys {
-            domain_keys: SpaceDomainKeys::derive_from_master(&[9; 32]),
+            domain_keys,
             root_public_key: root.public_key().clone(),
             s3_credentials: Some(ScopedS3Credentials {
                 access_key_id: "AKIA".into(),
@@ -196,6 +201,7 @@ mod tests {
         // Same bundle presented with a different grant (other member) must fail AEAD.
         let other_grant = sign_space_grant(
             &root,
+            &access,
             IrohEndpointId::from_bytes([8; 32]),
             member.public_key().clone(),
             GrantRole::Writer,
@@ -214,7 +220,7 @@ mod tests {
 
         // Root key from another Space cannot be bundled under this grant.
         let foreign = AttachSubkeys {
-            domain_keys: SpaceDomainKeys::derive_from_master(&[1; 32]),
+            domain_keys: SpaceDomainKeys::derive_from_master(&[1; 32], KeyId::FIRST),
             root_public_key: member.public_key().clone(),
             s3_credentials: None,
         };

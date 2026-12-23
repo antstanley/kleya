@@ -26,10 +26,10 @@ space-core = { path = "../space-core" }
 async-compression = { version = "0.4", default-features = false, features = ["tokio", "zstd"] }
 tempfile = "3"
 zeroize = "1"
-nix = { version = "0.31", features = ["term", "signal", "fs"] }
+nix = { version = "0.31", features = ["term", "signal", "fs", "poll"] }
 clap = { workspace = true, features = ["wrap_help"] }
 clap_complete = "4"
-tokio = { workspace = true, features = ["io-std", "io-util", "macros", "net", "process", "rt", "signal", "time"] }
+tokio = { workspace = true, features = ["io-std", "io-util", "macros", "net", "process", "rt", "signal", "sync", "time"] }
 tokio-util = { workspace = true }
 tracing = { workspace = true }
 tracing-subscriber = { workspace = true }
@@ -59,7 +59,9 @@ features = ["parsing", "macros"]
 security-framework = "3.7"
 
 [dev-dependencies]
+async-trait = { workspace = true }
 kleya-daemon = { path = "../kleya-daemon" }
 kleya-net = { path = "../kleya-net" }
 node-daemon = { path = "../node-daemon" }
+space-daemon = { path = "../space-daemon" }
 tokio = { workspace = true, features = ["macros", "rt-multi-thread", "test-util"] }

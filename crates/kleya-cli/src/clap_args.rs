@@ -3,7 +3,8 @@
 #![allow(clippy::doc_markdown)]
 
 use clap::{Args, Parser, Subcommand, ValueEnum};
-use std::path::PathBuf;
+use space_core::model::LeaseMark;
+use std::{path::PathBuf, str::FromStr as _};
 
 #[derive(Parser, Debug)]
 #[command(
@@ -250,9 +251,12 @@ pub struct ConnectArgs {
 pub struct TerminateArgs {
     /// Managed Node name or provider ID
     pub handle: String,
-    /// Skip confirmation and terminate immediately
+    /// Skip the confirmation. Does not accept the loss of edits in Spaces
     #[arg(long)]
     pub yes: bool,
+    /// Terminate although edits in Spaces on the Node may not be stored
+    #[arg(long)]
+    pub discard_unflushed: bool,
 }
 
 #[derive(Subcommand, Debug)]
@@ -327,10 +331,13 @@ pub enum NodeCommand {
         #[arg(long, value_enum, default_value_t = NodeKindArg::BareMetal)]
         node_kind: NodeKindArg,
     },
-    /// Revoke this controller's HostBinding on a paired Node
+    /// Stop trusting a Node on this host, then tell the Node (which may be offline)
     Revoke {
-        /// Paired Node name or host ID
+        /// Paired or already revoked Node name or host ID
         handle: String,
+        /// Print one JSON object
+        #[arg(long)]
+        json: bool,
     },
     /// Copy one regular file between local host and Node, verified by BLAKE3
     Copy {
@@ -347,11 +354,14 @@ pub enum NodeCommand {
         #[arg(long)]
         resume: bool,
     },
-    /// Push a verified kleya-noded update to a paired Node
+    /// Update kleyad, then kleya-noded, on a paired Node to the revision of this kleya
     Update {
         /// Paired Node name or host ID
         handle: String,
-        /// Push this Linux executable instead of the matching release
+        /// Push this kleyad, built for the Node, instead of the one in bin_dir
+        #[arg(long, value_name = "FILE")]
+        core_binary: Option<PathBuf>,
+        /// Push this kleya-noded, built for the Node, instead of the one in bin_dir
         #[arg(long, value_name = "FILE")]
         binary: Option<PathBuf>,
     },
@@ -527,11 +537,79 @@ pub enum SpaceCommand {
         #[arg(long)]
         dry_run: bool,
     },
+    /// Check stored Space records, and repair a copied bucket or a refused lease
+    Recover {
+        /// Space handle
+        name: String,
+        /// Accept a bucket whose objects were copied from another bucket
+        #[arg(long, conflicts_with = "ws")]
+        copied: bool,
+        /// Publish a new lease for this workspace if the stored one is refused
+        #[arg(long)]
+        ws: Option<String>,
+        /// Lease mark, copied from the message of the host that refused the lease
+        #[arg(
+            long,
+            requires = "ws",
+            conflicts_with = "copied",
+            value_name = "EPOCH:UPDATED_AT:ROOT_SNAPSHOT",
+            value_parser = LeaseMark::from_str
+        )]
+        mark: Option<LeaseMark>,
+        /// Restore the first readable snapshot without the files it has lost, or an empty
+        /// workspace if none can be read
+        #[arg(long, requires = "ws", conflicts_with = "copied")]
+        accept_loss: bool,
+    },
+    /// List the hosts that have access to a Space now
+    Members {
+        /// Space handle
+        name: String,
+        /// Print a versioned JSON envelope instead of text
+        #[arg(long)]
+        json: bool,
+    },
+    /// End a host's access to a Space and change the Space's keys
+    #[command(
+        group = clap::ArgGroup::new("target").required(true),
+        override_usage = "kleya space revoke [OPTIONS] <NAME>\n       \
+                          --node <NODE> | --member <ENDPOINT_ID>"
+    )]
+    Revoke {
+        /// Space handle
+        name: String,
+        /// Node name or host ID, also of a Node that was revoked
+        #[arg(long, group = "target")]
+        node: Option<String>,
+        /// Endpoint ID, as listed by `kleya space members`
+        #[arg(long, group = "target", value_name = "ENDPOINT_ID")]
+        member: Option<String>,
+        #[command(flatten)]
+        publish: SpacePublishArgs,
+    },
+    /// Change the keys of a Space without revoking a host
+    RotateKeys {
+        /// Space handle
+        name: String,
+        #[command(flatten)]
+        publish: SpacePublishArgs,
+    },
     /// Inspect or stop a Space's local kleya-spaced daemon
     Daemon {
         #[command(subcommand)]
         action: SpaceDaemonCommand,
     },
+}
+
+/// Options of the commands that change the keys of a Space.
+#[derive(Args, Debug, Clone, Copy)]
+pub struct SpacePublishArgs {
+    /// Go on although some hosts with access cannot get the new keys. They must be attached again
+    #[arg(long)]
+    pub allow_undelivered: bool,
+    /// Do not ask for confirmation
+    #[arg(long)]
+    pub yes: bool,
 }
 
 #[derive(Subcommand, Debug)]

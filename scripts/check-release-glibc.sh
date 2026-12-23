@@ -38,12 +38,17 @@ required() {
 }
 
 # bin_for_pkg PKG: executable filename inside PKG-<target>.tar.xz
+# (matches RELEASE_BINARIES in crates/kleya-cli/src/update/release.rs).
 bin_for_pkg() {
-    if [ "$1" = "kleya-cli" ]; then
-        echo "kleya"
-    else
-        echo "$1"
-    fi
+    case "$1" in
+        kleya-cli)        echo "kleya" ;;
+        kleya-daemon)     echo "kleyad" ;;
+        node-daemon)      echo "kleya-noded" ;;
+        space-daemon)     echo "kleya-spaced" ;;
+        kleya-node-aws)   echo "kleya-node-aws" ;;
+        kleya-enroll-aws) echo "kleya-enroll-aws" ;;
+        *)                echo "$1" ;;
+    esac
 }
 
 dir=${1:-}
@@ -60,7 +65,7 @@ fi
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 
-EXPECTED_PKGS="kleya-cli kleyad kleya-noded kleya-spaced kleya-node-aws kleya-enroll-aws"
+EXPECTED_PKGS="kleya-cli kleya-daemon node-daemon space-daemon kleya-node-aws kleya-enroll-aws"
 
 # Collect every unique Linux target present in DIR and check every *-linux-gnu.tar.xz archive.
 targets=""

@@ -1,0 +1,521 @@
+//! Acceptance of signed records read from the object store.
+//!
+//! The domain keys that seal control records are shared by every grantee, so opening a record
+//! proves nothing about who may write it. [`RecordAuthority`] applies the rules of
+//! "Authority of stored records" and is the only source of [`Accepted`] records; only an
+//! accepted record can name the snapshot that is loaded next.
+
+use crate::{
+    access::{KnownAccess, Revocations},
+    crypto::{
+        open_envelope, s3_keys, seal_envelope, verify_commit_attestation,
+        verify_commit_signing_cert, verify_git_ref_lock, verify_git_refs_header,
+        verify_op_head_record, verify_peer_presence, verify_quarantine_record, verify_slice_root,
+        verify_workspace_lease, SpaceDomainKeys,
+    },
+    error::{Result, SpaceError},
+    limits::RECORD_PUT_TIMEOUT_SECONDS,
+    merkle::decode_snapshot,
+    model::{
+        Blake3Digest, CommitAttestation, CommitSigningCert, GitRefLock, HybridSigningPublicKey,
+        LeaseMark, OpHeadRecord, PeerPresence, QuarantineRecord, SealedEnvelope, SliceKind,
+        SliceRoot, SnapshotHeader, SpaceId, SpaceName, StoreCopyWindow, WorkspaceLease,
+        WorkspaceName,
+    },
+    ports::{ObjectStore, PutCondition, StoredRecord},
+    record_time::RecordTime,
+};
+use serde::{de::DeserializeOwned, Serialize};
+use std::time::Duration;
+
+/// AEAD associated data for `leases/ws-<ws_mac>.sealed` envelopes.
+pub const LEASE_AAD: &[u8] = b"kleya-space-lease-v1";
+/// AEAD associated data for `quarantine/<quarantine_mac>.sealed` envelopes.
+pub const QUARANTINE_AAD: &[u8] = b"kleya-space-quarantine-v1";
+/// AEAD associated data for `refs/git_lock.sealed` envelopes.
+pub const GIT_LOCK_AAD: &[u8] = b"kleya-space-git-lock-v1";
+/// AEAD associated data for `refs/op_heads/<op_mac>.sealed` envelopes.
+pub const OP_HEAD_AAD: &[u8] = b"kleya-space-op-head-v1";
+/// AEAD associated data for `roots/{union_cas,coord}.sealed` envelopes.
+pub const SLICE_ROOT_AAD: &[u8] = b"kleya-space-slice-root-v1";
+/// AEAD associated data for `commits/certs/<cert_mac>.sealed` envelopes.
+pub const COMMIT_CERT_AAD: &[u8] = b"kleya-space-commit-cert-v1";
+/// AEAD associated data for `commits/sigs/<payload_mac>.sealed` envelopes.
+pub const COMMIT_SIG_AAD: &[u8] = b"kleya-space-commit-sig-v1";
+/// AEAD associated data for `peers/<endpoint_mac>.sealed` envelopes.
+pub const PEER_PRESENCE_AAD: &[u8] = b"kleya-space-peer-presence-v1";
+
+/// A signed record that passed the rules for stored records, with the `ETag` it was read at.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Accepted<T> {
+    record: T,
+    etag: String,
+}
+
+impl<T> Accepted<T> {
+    /// Borrow the record.
+    pub const fn record(&self) -> &T {
+        &self.record
+    }
+
+    /// `ETag` of the object the record was read from.
+    pub fn etag(&self) -> &str {
+        &self.etag
+    }
+
+    /// Return the record.
+    pub fn into_record(self) -> T {
+        self.record
+    }
+}
+
+/// A [`WorkspaceLease`] that passed the rules for stored records and every mark it was compared
+/// with, or that this host has just written. A workspace can be loaded only from this type.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AcceptedLease(Accepted<WorkspaceLease>);
+
+impl AcceptedLease {
+    /// The lease this host has just stored at `etag`.
+    pub(crate) const fn written(lease: WorkspaceLease, etag: String) -> Self {
+        Self(Accepted {
+            record: lease,
+            etag,
+        })
+    }
+
+    /// Borrow the lease record.
+    #[must_use]
+    pub const fn lease(&self) -> &WorkspaceLease {
+        &self.0.record
+    }
+
+    /// `ETag` of the stored lease.
+    #[must_use]
+    pub fn etag(&self) -> &str {
+        &self.0.etag
+    }
+
+    /// Mark of this lease.
+    #[must_use]
+    pub const fn mark(&self) -> LeaseMark {
+        LeaseMark::of(&self.0.record)
+    }
+
+    /// Snapshot named by this lease.
+    #[must_use]
+    pub fn snapshot(&self) -> NamedSnapshot {
+        NamedSnapshot::from(&self.0)
+    }
+}
+
+/// Digest of a snapshot together with what the record that names it says about the header.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NamedSnapshot {
+    digest: Blake3Digest,
+    slice: SliceKind,
+    workspace: Option<WorkspaceName>,
+    epoch_max: u64,
+    /// Whether an accepted record names it, and not only a mark.
+    has_record: bool,
+}
+
+impl NamedSnapshot {
+    /// Snapshot named only by a mark of `workspace`, or found without a record.
+    #[must_use]
+    pub fn from_mark(workspace: &WorkspaceName, mark: &LeaseMark) -> Self {
+        Self {
+            digest: mark.root_snapshot,
+            slice: SliceKind::LeasedWorkspace,
+            workspace: Some(workspace.clone()),
+            epoch_max: mark.epoch,
+            has_record: false,
+        }
+    }
+
+    /// Whether an accepted record names the snapshot.
+    #[must_use]
+    pub const fn has_record(&self) -> bool {
+        self.has_record
+    }
+
+    /// `BLAKE3` digest of the `.snap` object.
+    #[must_use]
+    pub const fn digest(&self) -> &Blake3Digest {
+        &self.digest
+    }
+
+    /// Workspace of the naming record (`None` for a shared slice).
+    #[must_use]
+    pub const fn workspace(&self) -> Option<&WorkspaceName> {
+        self.workspace.as_ref()
+    }
+
+    /// Check that `hdr` belongs to the slice and workspace of the naming record and that its
+    /// epoch does not exceed the record's.
+    pub fn check_header(&self, hdr: &SnapshotHeader) -> Result<()> {
+        if hdr.slice != self.slice || hdr.workspace != self.workspace {
+            return Err(SpaceError::Validation {
+                reason: format!(
+                    "snapshot {} belongs to another slice or workspace than the record naming it",
+                    self.digest
+                ),
+            });
+        }
+        if hdr.epoch > self.epoch_max {
+            return Err(SpaceError::Validation {
+                reason: format!(
+                    "snapshot {} has epoch {}, above epoch {} of the record naming it",
+                    self.digest, hdr.epoch, self.epoch_max
+                ),
+            });
+        }
+        Ok(())
+    }
+}
+
+impl From<&Accepted<WorkspaceLease>> for NamedSnapshot {
+    fn from(accepted: &Accepted<WorkspaceLease>) -> Self {
+        let mark = LeaseMark::of(&accepted.record);
+        Self {
+            has_record: true,
+            ..Self::from_mark(&accepted.record.workspace, &mark)
+        }
+    }
+}
+
+impl From<&Accepted<QuarantineRecord>> for NamedSnapshot {
+    fn from(accepted: &Accepted<QuarantineRecord>) -> Self {
+        Self {
+            digest: accepted.record.orphaned_snapshot,
+            slice: SliceKind::LeasedWorkspace,
+            workspace: Some(accepted.record.workspace.clone()),
+            epoch_max: accepted.record.fenced_epoch,
+            has_record: true,
+        }
+    }
+}
+
+impl From<&Accepted<SliceRoot>> for NamedSnapshot {
+    fn from(accepted: &Accepted<SliceRoot>) -> Self {
+        // Headers of shared slices always have epoch 0.
+        Self {
+            digest: accepted.record.root_snapshot,
+            slice: accepted.record.slice,
+            workspace: None,
+            epoch_max: 0,
+            has_record: true,
+        }
+    }
+}
+
+/// Space, root key, revocations and storage time by which one record is judged.
+type Judged<'j> = (
+    SpaceId,
+    &'j HybridSigningPublicKey,
+    &'j Revocations,
+    &'j RecordTime,
+);
+
+/// Everything needed to decide whether a stored record of one Space counts.
+#[derive(Clone, Copy)]
+pub struct RecordAuthority<'a> {
+    /// Space identity.
+    pub space_id: SpaceId,
+    /// Space handle, used in messages that name a repair command.
+    pub space_name: &'a SpaceName,
+    /// Root verifying key.
+    pub root_public_key: &'a HybridSigningPublicKey,
+    /// Domain subkeys that open the records and derive their object keys.
+    pub keys: &'a SpaceDomainKeys,
+    /// Copy windows of the verified manifest (empty without a manifest).
+    pub store_copies: &'a [StoreCopyWindow],
+    /// The access record that was read for this operation.
+    pub access: &'a KnownAccess,
+}
+
+impl<'a> RecordAuthority<'a> {
+    /// The same Space judged with other copy windows.
+    #[must_use]
+    pub const fn with_store_copies<'b>(
+        &self,
+        store_copies: &'b [StoreCopyWindow],
+    ) -> RecordAuthority<'b>
+    where
+        'a: 'b,
+    {
+        RecordAuthority {
+            space_id: self.space_id,
+            space_name: self.space_name,
+            root_public_key: self.root_public_key,
+            keys: self.keys,
+            store_copies,
+            access: self.access,
+        }
+    }
+
+    /// The same Space judged by another reading of the access record.
+    #[must_use]
+    pub const fn with_access<'b>(&self, access: &'b KnownAccess) -> RecordAuthority<'b>
+    where
+        'a: 'b,
+    {
+        RecordAuthority {
+            space_id: self.space_id,
+            space_name: self.space_name,
+            root_public_key: self.root_public_key,
+            keys: self.keys,
+            store_copies: self.store_copies,
+            access,
+        }
+    }
+
+    /// The revocations by which records are judged.
+    #[must_use]
+    pub const fn revocations(&self) -> &'a Revocations {
+        self.access.revocations()
+    }
+
+    /// Open `stored`, run `verify`, and require that the object is at `expected_key`.
+    fn accept<T: DeserializeOwned>(
+        &self,
+        key: &str,
+        aad: &[u8],
+        stored: &StoredRecord,
+        verify: impl FnOnce(&T, &Judged<'_>) -> Result<()>,
+        expected_key: impl FnOnce(&T) -> Option<String>,
+    ) -> Result<Accepted<T>> {
+        let record: T = open_record(self.keys, key, aad, &stored.bytes)?;
+        let time = RecordTime::stored(key, stored, self.store_copies);
+        let judged = (
+            self.space_id,
+            self.root_public_key,
+            self.revocations(),
+            &time,
+        );
+        verify(&record, &judged).map_err(|e| name_refused_record(key, e))?;
+        if expected_key(&record).as_deref() != Some(key) {
+            return Err(SpaceError::Validation {
+                reason: format!("record '{key}' does not belong at this object key"),
+            });
+        }
+        Ok(Accepted {
+            record,
+            etag: stored.etag.clone(),
+        })
+    }
+
+    /// Accept a workspace lease, before any mark is considered.
+    pub fn lease(&self, key: &str, stored: &StoredRecord) -> Result<Accepted<WorkspaceLease>> {
+        self.accept(
+            key,
+            LEASE_AAD,
+            stored,
+            |r, (id, root, access, time)| verify_workspace_lease(r, id, root, access, time),
+            |r| Some(s3_keys::workspace_lease(self.keys, &r.workspace)),
+        )
+    }
+
+    /// Compare the stored lease of `workspace` with `mark`.
+    ///
+    /// A lease that does not pass the mark, and a missing one where a mark exists, are refused.
+    pub fn check_mark(
+        &self,
+        workspace: &WorkspaceName,
+        found: Option<Accepted<WorkspaceLease>>,
+        mark: Option<LeaseMark>,
+    ) -> Result<Option<AcceptedLease>> {
+        let found_mark = found.as_ref().map(|lease| LeaseMark::of(&lease.record));
+        if let Some(mark) = mark {
+            if !found_mark.is_some_and(|found| found.passes(&mark)) {
+                return Err(SpaceError::LeaseRolledBack {
+                    space: self.space_name.clone(),
+                    workspace: workspace.clone(),
+                    found: found_mark.map(Box::new),
+                    mark: Box::new(mark),
+                });
+            }
+        }
+        Ok(found.map(AcceptedLease))
+    }
+
+    /// Accept a quarantine record.
+    pub fn quarantine(
+        &self,
+        key: &str,
+        stored: &StoredRecord,
+    ) -> Result<Accepted<QuarantineRecord>> {
+        self.accept(
+            key,
+            QUARANTINE_AAD,
+            stored,
+            |r, (id, root, access, time)| verify_quarantine_record(r, id, root, access, time),
+            |r| {
+                let keys = self.keys;
+                Some(s3_keys::quarantine(
+                    keys,
+                    &r.workspace,
+                    r.fenced_epoch,
+                    &r.holder,
+                ))
+            },
+        )
+    }
+
+    /// Accept an operation-head marker.
+    pub fn op_head(&self, key: &str, stored: &StoredRecord) -> Result<Accepted<OpHeadRecord>> {
+        self.accept(
+            key,
+            OP_HEAD_AAD,
+            stored,
+            |r, (id, root, access, time)| verify_op_head_record(r, id, root, access, time),
+            |r| Some(s3_keys::op_head(self.keys, &r.op_id)),
+        )
+    }
+
+    /// Accept the root of a shared slice.
+    pub fn slice_root(&self, key: &str, stored: &StoredRecord) -> Result<Accepted<SliceRoot>> {
+        self.accept(
+            key,
+            SLICE_ROOT_AAD,
+            stored,
+            |r, (id, root, access, time)| verify_slice_root(r, id, root, access, time),
+            |r| s3_keys::slice_root(r.slice).map(str::to_owned),
+        )
+    }
+
+    /// Accept a commit-signing certificate.
+    pub fn commit_cert(
+        &self,
+        key: &str,
+        stored: &StoredRecord,
+    ) -> Result<Accepted<CommitSigningCert>> {
+        self.accept(
+            key,
+            COMMIT_CERT_AAD,
+            stored,
+            |r, (id, root, access, time)| verify_commit_signing_cert(r, id, root, access, time),
+            |r| Some(s3_keys::commit_cert(self.keys, &r.cert_id)),
+        )
+    }
+
+    /// Accept a commit attestation made under `cert`, which must have been accepted itself.
+    pub fn attestation(
+        &self,
+        key: &str,
+        stored: &StoredRecord,
+        cert: &Accepted<CommitSigningCert>,
+    ) -> Result<Accepted<CommitAttestation>> {
+        self.accept(
+            key,
+            COMMIT_SIG_AAD,
+            stored,
+            |r, (_, _, access, time)| verify_commit_attestation(r, &cert.record, access, time),
+            |r| Some(s3_keys::commit_sig(self.keys, &r.payload_blake3)),
+        )
+    }
+
+    /// Accept a peer presence record. To connect to the peer, its grant must also be live now.
+    pub fn peer_presence(
+        &self,
+        key: &str,
+        stored: &StoredRecord,
+    ) -> Result<Accepted<PeerPresence>> {
+        self.accept(
+            key,
+            PEER_PRESENCE_AAD,
+            stored,
+            |r, (id, root, access, time)| verify_peer_presence(r, id, root, access, time),
+            |r| Some(s3_keys::peer_presence(self.keys, &r.endpoint_id)),
+        )
+    }
+
+    /// Accept a Git ref lock. A lock that is refused still blocks until it has aged.
+    pub fn git_lock(&self, stored: &StoredRecord) -> Result<Accepted<GitRefLock>> {
+        self.accept(
+            s3_keys::git_lock(),
+            GIT_LOCK_AAD,
+            stored,
+            |r, (id, root, access, time)| verify_git_ref_lock(r, id, root, access, time),
+            |_| Some(s3_keys::git_lock().to_owned()),
+        )
+    }
+
+    /// Accept `refs/git_refs.snap`, returning its decoded bundle.
+    pub fn git_refs(&self, stored: &StoredRecord) -> Result<crate::merkle::SnapshotBundle> {
+        let key = s3_keys::git_refs_snap();
+        let bundle = decode_snapshot(self.keys, &stored.bytes)?;
+        let time = RecordTime::stored(key, stored, self.store_copies);
+        let (root, access) = (self.root_public_key, self.revocations());
+        verify_git_refs_header(&bundle.header, &self.space_id, root, access, &time)
+            .map_err(|e| name_refused_record(key, e))?;
+        Ok(bundle)
+    }
+}
+
+/// Add the object key and the repair command to a refusal that has neither.
+fn name_refused_record(key: &str, err: SpaceError) -> SpaceError {
+    match err {
+        SpaceError::Unauthorized { reason } => SpaceError::Unauthorized {
+            reason: format!(
+                "record '{key}' refused: {reason}; check the Space with `kleya space recover`"
+            ),
+        },
+        other => other,
+    }
+}
+
+/// Decrypt and decode the sealed record at `key` without judging it.
+pub fn open_record<T: DeserializeOwned>(
+    keys: &SpaceDomainKeys,
+    key: &str,
+    aad: &[u8],
+    bytes: &[u8],
+) -> Result<T> {
+    let env: SealedEnvelope =
+        serde_json::from_slice(bytes).map_err(|e| SpaceError::Serialization {
+            reason: format!("failed to decode SealedEnvelope at '{key}': {e}"),
+        })?;
+    open_envelope(keys, aad, &env)
+}
+
+/// Seal `value` into a fresh-salt envelope ready to be stored.
+pub fn seal_record<T: Serialize>(keys: &SpaceDomainKeys, aad: &[u8], value: &T) -> Result<Vec<u8>> {
+    let env = seal_envelope(keys, aad, value)?;
+    serde_json::to_vec(&env).map_err(|e| SpaceError::Serialization {
+        reason: format!("failed to encode SealedEnvelope: {e}"),
+    })
+}
+
+/// Store one sealed record, limited to `RECORD_PUT_TIMEOUT_SECONDS` including retries.
+///
+/// When the outcome is unclear, because the request timed out or a repeated request found its
+/// own first attempt, the record is read back. The write counts as done only if the store holds
+/// exactly the bytes that were sent; every envelope has a fresh salt, so equal bytes carry the
+/// same signature and could not have come from another write.
+pub async fn put_record(
+    store: &dyn ObjectStore,
+    key: &str,
+    body: Vec<u8>,
+    condition: PutCondition,
+) -> Result<String> {
+    assert_ne!(key, "");
+    let limit = Duration::from_secs(RECORD_PUT_TIMEOUT_SECONDS);
+    let sent = body.clone();
+    let err = match tokio::time::timeout(limit, store.put(key, body, condition)).await {
+        Ok(Err(e @ (SpaceError::PreconditionFailed { .. } | SpaceError::AlreadyExists { .. }))) => {
+            e
+        }
+        Ok(done) => return done,
+        Err(_) => SpaceError::storage(
+            "object-store",
+            std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                format!("writing '{key}' took longer than {RECORD_PUT_TIMEOUT_SECONDS} s"),
+            ),
+        ),
+    };
+    match tokio::time::timeout(limit, store.get_record(key)).await {
+        Ok(Ok(Some(stored))) if stored.bytes == sent => Ok(stored.etag),
+        _ => Err(err),
+    }
+}

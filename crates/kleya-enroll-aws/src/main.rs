@@ -1,4 +1,7 @@
 //! `kleya-enroll-aws` one-shot `enroll-provider/v1` binary entry point.
+//!
+//! Run with the single argument `--version` it prints its name and version and
+//! exits without reading stdin.
 
 use kleya_enroll_aws::{
     handle_json_line, EnrollOpenResponse, LiveAwsWorkloadBackend, REQUEST_BYTES_MAX,
@@ -7,7 +10,13 @@ use std::process::ExitCode;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use zeroize::Zeroizing;
 
+#[allow(clippy::print_stdout, clippy::print_stderr)] // Own version, and an operating system error.
 fn main() -> ExitCode {
+    let args: Vec<_> = std::env::args_os().skip(1).take(2).collect();
+    if matches!(args.as_slice(), [only] if only == "--version") {
+        println!("kleya-enroll-aws {}", env!("CARGO_PKG_VERSION"));
+        return ExitCode::SUCCESS;
+    }
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build();
@@ -54,6 +63,7 @@ async fn run() -> ExitCode {
     ExitCode::SUCCESS
 }
 
+#[allow(clippy::disallowed_methods)] // The reply, which kleyad reads.
 async fn write_response(response: &EnrollOpenResponse) -> std::io::Result<()> {
     let mut encoded = Zeroizing::new(
         serde_json::to_vec(response)

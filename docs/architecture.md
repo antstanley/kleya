@@ -14,7 +14,7 @@ Kleya is built around strict process and dependency isolation. Instead of shippi
 - **Single `iroh` Endpoint:** `kleya-net` is the sole crate in the workspace that links `iroh`. Every capability shares one UDP socket, NAT traversal path, and relay connection per host.
 - **Durable host identity:** Stored under `~/.config/kleya/daemon/` on workstations or `/var/lib/kleya/` on `--system-node` hosts (`identity`, `pqc_identity`, `lock`, and `binding.json` on Nodes).
 - **ALPN & `route_key` multiplexing:** Routes incoming QUIC connections by ALPN (`kleya/core/1` handled internally; `kleya/node/1` routed to `kleya-noded`; `kleya/space/1` multiplexed per-Space using an opaque `route_key`).
-- **Held-dial fairness & DoS defense:** Protects inbound dialing with source fairness and QUIC Retry validation.
+- **Held-dial fairness & DoS defense:** Protects inbound dialing with source fairness and QUIC Retry validation. Until a peer is authenticated, it can send at most 64 KiB ahead, open one stream and occupy one place in a bounded queue, which it loses after 6 seconds (20 seconds for a Space peer). A source whose dials keep failing is ignored for up to a minute.
 - **Workstation auto-start & idle exit:** `kleya` auto-starts `kleyad` from trusted `bin_dir` on demand. On workstations (without `--system-node`), `kleyad` exits automatically after 15 minutes with no active sessions or registered capabilities.
 - **FD hygiene:** Before building its Tokio runtime, `kleyad` closes every inherited file descriptor above stderr (`fd > 2`) so no stray handles leak into daemon sockets.
 
@@ -45,6 +45,8 @@ Each Tier 1 capability runs in its own OS process (and its own systemd unit on L
 
 - Restarting or updating `kleyad` or `kleya-noded` leaves active `kleya-spaced` loopback NFSv3 mounts running and serving local reads/writes.
 - Capability daemons re-register with `kleyad` automatically with backoff when `kleyad` restarts.
+- On launched Nodes, `kleyad.service` may use at most half of the host's memory. Beyond that the kernel ends it and systemd starts it again, so the Node stays up.
+- `kleya update` downloads, verifies and tries every new binary before it replaces any, and replaces `kleya` last. The binaries on a workstation speak one protocol revision, so it refuses a release that lacks one of them.
 - `kleya update` marks `kleya-spaced` as `stage-only` while Spaces are mounted so active filesystems are never abruptly unmounted.
 
 ## Tier 2 plugins (stdio JSON-RPC)
@@ -70,7 +72,7 @@ Kleya uses defense-in-depth post-quantum hybrids paired with classical primitive
 | Surface | Primitives | Details |
 |---|---|---|
 | **Host identity (`kleyad`)** | `Ed25519` + `ML-DSA-65` (FIPS 204), `BLAKE3` | Each host holds an `Ed25519` transport key (`iroh::EndpointId`) and an `ML-DSA-65` identity key. The out-of-band host fingerprint is a 64-hex composite `BLAKE3` digest (`kleya 2026-12-21 host fingerprint v3`) over both public keys. |
-| **Node enrollment (`kleya/core/1`)** | `ML-KEM-768` (FIPS 203) + `ML-DSA-65` + `BLAKE3-XOF` | Pairing derives a shared pairing key via `ML-KEM-768` bound to both endpoints, the launch nonce, and either a KMS-sealed 32-byte secret (`--enrollment secret`) or the operator-verified composite BLAKE3 fingerprint (`--enrollment fingerprint`). |
+| **Node enrollment (`kleya/core/1`)** | `ML-KEM-768` (FIPS 203) + `ML-DSA-65` + `BLAKE3-XOF` | Pairing derives a shared pairing key via `ML-KEM-768` bound to both endpoints, the QUIC connection that carries the handshake, the launch nonce, and either a KMS-sealed 32-byte secret (`--enrollment secret`) or the operator-verified composite BLAKE3 fingerprint (`--enrollment fingerprint`). |
 | **Spaces root & member keys** | `ML-DSA-65` + `Ed25519` (`mldsa65-ed25519`) | Root `KeyEnvelope` stores 32-byte FIPS 204 `ML-DSA-65` and `Ed25519` seeds plus a 32-byte Space Master AEAD key (`< 400` bytes JSON). All manifests, grants, leases, and commit certificates carry dual signatures — both halves must verify. |
 | **Spaces subkey delivery** | `ML-KEM-768` + `ChaCha20-Poly1305` | `kleya` never sends root keys to `kleya-spaced`. It mints a time-bounded `SpaceGrant` and wraps derived domain subkeys (`AttachSubkeys`) to the daemon's ephemeral `ML-KEM-768` encapsulation key, then zeroizes root keys before returning. |
 | **Spaces storage & wire framing** | `ChaCha20-Poly1305` + `BLAKE3` | Every S3 control object (`SealedEnvelope`), `.spack` chunk packlet, local disk cache extent, and `kleya/space/1` control frame is AEAD-encrypted with unique salts/nonces and authenticated with `BLAKE3`. |

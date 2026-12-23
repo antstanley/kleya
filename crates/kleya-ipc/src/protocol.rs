@@ -4,8 +4,9 @@
 use crate::paths::socket_path_fits;
 use base64::{engine::general_purpose::STANDARD, Engine as _};
 use kleya_core::{
-    limits::HEX_DIGEST_BYTES, remote::Enrollment, AlpnName, Blake3Digest, CapabilityName, Error,
-    IpcVersion, IrohEndpointId, PluginName, Result,
+    limits::{HEX_DIGEST_BYTES, REMOTE_REASON_CHARS_MAX},
+    remote::Enrollment,
+    AlpnName, Blake3Digest, CapabilityName, Error, IpcVersion, IrohEndpointId, PluginName, Result,
 };
 use once_cell::sync::Lazy;
 use regex::Regex;
@@ -24,7 +25,7 @@ pub const INSTANCE_ID_BYTES_MAX: usize = 63;
 /// Maximum revision string length in bytes.
 pub const REVISION_BYTES_MAX: usize = 64;
 
-/// Maximum binary size accepted by `CoreFrame::InstallCapability` (256 MiB).
+/// Maximum binary size of `CoreFrame::InstallCore` and `CoreFrame::InstallCapability` (256 MiB).
 pub const CAPABILITY_BINARY_BYTES_MAX: u64 = 256 * 1024 * 1024;
 
 /// Maximum byte length of a host identifier (`ProviderNodeId` bound).
@@ -196,6 +197,9 @@ pub struct HostBinding {
     pub enrollment: Enrollment,
     /// Current binding lifecycle state.
     pub state: HostBindingState,
+    /// Controller record only: the Node answered `CoreFrame::Revoke` with `Ok`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub revoke_acknowledged: bool,
 }
 
 impl HostBinding {
@@ -215,6 +219,11 @@ impl HostBinding {
         if self.node_pqc.is_some() != self.pairing_key.is_some() {
             return Err(invalid(
                 "host binding node_pqc and pairing_key must appear together",
+            ));
+        }
+        if self.revoke_acknowledged && self.state != HostBindingState::Revoked {
+            return Err(invalid(
+                "only a revoked host binding can be marked as acknowledged",
             ));
         }
         match self.state {
@@ -378,6 +387,20 @@ impl CapabilityDescriptor {
         }
         Ok(())
     }
+
+    /// Validate a descriptor that describes a capability on another host.
+    ///
+    /// The bound on its socket path belongs to the platform of that host, so it is not checked.
+    fn validate_remote(&self) -> Result<()> {
+        validate_instance_id(&self.instance)?;
+        validate_revision(&self.revision)?;
+        if self.control_socket.is_empty() || self.control_socket.contains('\0') {
+            return Err(invalid(
+                "remote control_socket must be a non-empty NUL-free path",
+            ));
+        }
+        Ok(())
+    }
 }
 
 /// Single-use 32-byte random hex token claiming one bridged QUIC stream on `kleyad-streams.sock`.
@@ -490,9 +513,13 @@ pub struct RemoteCoreOptions {
     /// Provider configuration JSON object forwarded to `kleya-node-<provider>` during `secret` sealing.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub provider_config: Option<serde_json::Value>,
-    /// Local binary path to stream on a unidirectional QUIC stream for `CoreFrame::InstallCapability`.
+    /// Local binary path to stream on a unidirectional QUIC stream for `CoreFrame::InstallCore`
+    /// or `CoreFrame::InstallCapability`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub install_binary_path: Option<String>,
+    /// Admit a paired Node of another build revision (`Park` and `InstallCore` only).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub allow_revision_mismatch: bool,
     /// Direct socket address hints (e.g. `127.0.0.1:12345`) for LAN/loopback dialing.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub direct_addrs: Vec<String>,
@@ -506,6 +533,7 @@ impl RemoteCoreOptions {
             && self.target_endpoint.is_none()
             && self.provider_config.is_none()
             && self.install_binary_path.is_none()
+            && !self.allow_revision_mismatch
             && self.direct_addrs.is_empty()
     }
 
@@ -581,6 +609,12 @@ pub enum BusRequest {
         /// Session identifier returned by `SessionOpened`.
         session_id: String,
     },
+    /// Report that the capability has authenticated the peer of an incoming `capability-e2e`
+    /// session, so that `kleyad` raises the receive limits of its connection.
+    SessionAuthenticated {
+        /// Session identifier from `SessionOpened`.
+        session_id: String,
+    },
     /// Open a new stream on an active session and receive a [`StreamClaimToken`].
     OpenStream {
         /// Active session identifier.
@@ -601,6 +635,11 @@ pub enum BusRequest {
         #[serde(default, skip_serializing_if = "RemoteCoreOptions::is_empty")]
         options: Box<RemoteCoreOptions>,
     },
+    /// Revoke a Node on this host and close every session with it, without contacting it.
+    RevokeHost {
+        /// Host binding identifying the Node.
+        binding: Box<HostBinding>,
+    },
 }
 
 /// Structured error code returned on the local capability bus.
@@ -615,7 +654,7 @@ pub enum BusErrorCode {
     Unauthorized,
     /// Capability, session, or claim token not found.
     NotFound,
-    /// Parked session was silent/stale.
+    /// A remote Node had the whole request but did not answer, and may have acted on it.
     Stale,
     /// Transport or local I/O error.
     Io,
@@ -651,7 +690,7 @@ pub enum BusResponse {
         peer: IrohEndpointId,
         /// 32-byte TLS 1.3 exporter value (`EXPORTER-kleya-cap-v1`).
         channel_binding: Blake3Digest,
-        /// Pinned peer ML-DSA-65 digest when authenticated via `kleya/core/1`.
+        /// Pinned `node_pqc` of a peer that is this host's Node, else null.
         #[serde(default)]
         verified_peer_pqc: Option<Blake3Digest>,
     },
@@ -673,9 +712,18 @@ pub enum BusResponse {
     RemoteCoreReply {
         /// Returned `CoreFrame`.
         frame: CoreFrame,
+        /// Revision the Node's `kleyad` announced on that session, or `unknown`.
+        node_revision: String,
         /// Updated `HostBinding` after enrollment, rekey, or revocation.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         binding: Option<Box<HostBinding>>,
+    },
+    /// The Node of a [`BusRequest::RevokeHost`] is revoked on this host.
+    HostRevoked {
+        /// The binding as stored, in the state `revoked`.
+        binding: Box<HostBinding>,
+        /// Connections to the Node that the request closed.
+        closed_sessions: u64,
     },
     /// Error response on the bus.
     Error {
@@ -808,6 +856,15 @@ pub enum CoreFrame {
         /// Whether to restart the service unit or stage on disk only.
         restart_mode: RestartMode,
     },
+    /// Replace the Node's `kleyad` with a binary sent over a dedicated unidirectional stream.
+    InstallCore {
+        /// Exact binary byte length (`1..=268_435_456`).
+        size: u64,
+        /// Expected `BLAKE3` digest of the binary.
+        blake3: Blake3Digest,
+        /// Expected output of the binary's `revision` command.
+        revision: String,
+    },
     /// Enable a capability instance unit.
     EnableCapability {
         /// Capability name.
@@ -837,6 +894,7 @@ impl BusRequest {
             Self::RegisterCapability { descriptor } => descriptor.validate(),
             Self::UnregisterCapability { instance, .. } => validate_instance_id(instance),
             Self::ListCapabilities | Self::HostInfo => Ok(()),
+            Self::RevokeHost { binding } => binding.validate(),
             Self::DialPeer {
                 relay_url,
                 direct_addrs,
@@ -850,7 +908,9 @@ impl BusRequest {
                 }
                 Ok(())
             }
-            Self::CloseSession { session_id } | Self::OpenStream { session_id, .. } => {
+            Self::CloseSession { session_id }
+            | Self::SessionAuthenticated { session_id }
+            | Self::OpenStream { session_id, .. } => {
                 if session_id.is_empty() {
                     return Err(invalid("session_id must be non-empty"));
                 }
@@ -863,13 +923,81 @@ impl BusRequest {
             } => {
                 binding.validate()?;
                 options.validate()?;
+                if options.allow_revision_mismatch && !frame.admits_revision_mismatch() {
+                    return Err(invalid(
+                        "allow_revision_mismatch is valid only with park and install-core",
+                    ));
+                }
                 frame.validate()
             }
         }
     }
 }
 
+impl BusResponse {
+    /// Validate schema constraints on a reply of the local `kleyad`, and on the [`CoreFrame`]
+    /// that a remote one wrote.
+    pub fn validate(&self) -> Result<()> {
+        match self {
+            Self::Capabilities { capabilities } => capabilities
+                .iter()
+                .try_for_each(CapabilityDescriptor::validate),
+            Self::HostInfo { revision, .. } => validate_revision(revision),
+            Self::SessionOpened { session_id, .. } | Self::StreamReady { session_id, .. } => {
+                if session_id.is_empty() {
+                    return Err(invalid("session_id must be non-empty"));
+                }
+                Ok(())
+            }
+            Self::RemoteCoreReply {
+                frame,
+                node_revision,
+                binding,
+            } => {
+                frame.validate()?;
+                validate_revision(node_revision)?;
+                binding.as_ref().map_or(Ok(()), |b| b.validate())
+            }
+            Self::HostRevoked { binding, .. } => binding.validate(),
+            // The code of an error says what failed, also without a reason.
+            Self::Ok | Self::Error { .. } => Ok(()),
+        }
+    }
+}
+
+fn validate_remote_reason(reason: &str) -> Result<()> {
+    let chars = reason.chars().count();
+    if chars == 0 || chars > REMOTE_REASON_CHARS_MAX || reason.chars().any(char::is_control) {
+        return Err(invalid(format!(
+            "core error reason must be 1..={REMOTE_REASON_CHARS_MAX} non-control characters"
+        )));
+    }
+    Ok(())
+}
+
+fn validate_binary_size(size: u64) -> Result<()> {
+    if size == 0 || size > CAPABILITY_BINARY_BYTES_MAX {
+        return Err(invalid("pushed binary size out of bounds"));
+    }
+    Ok(())
+}
+
 impl CoreFrame {
+    /// Whether the frame announces a binary that follows on its own stream.
+    #[must_use]
+    pub const fn carries_binary(&self) -> bool {
+        matches!(
+            self,
+            Self::InstallCore { .. } | Self::InstallCapability { .. }
+        )
+    }
+
+    /// Whether a controller may send the frame to a Node of another build revision.
+    #[must_use]
+    pub const fn admits_revision_mismatch(&self) -> bool {
+        matches!(self, Self::Park | Self::InstallCore { .. })
+    }
+
     /// Validate schema constraints on a `kleya/core/1` control frame.
     pub fn validate(&self) -> Result<()> {
         match self {
@@ -918,16 +1046,13 @@ impl CoreFrame {
                 }
                 Ok(())
             }
-            Self::Error { reason, .. } => {
-                if reason.is_empty() {
-                    return Err(invalid("core error reason must be non-empty"));
-                }
-                Ok(())
-            }
-            Self::InstallCapability { size, revision, .. } => {
-                if *size == 0 || *size > CAPABILITY_BINARY_BYTES_MAX {
-                    return Err(invalid("install-capability size out of bounds"));
-                }
+            Self::Error { reason, .. } => validate_remote_reason(reason),
+            Self::Capabilities { capabilities } => capabilities
+                .iter()
+                .try_for_each(CapabilityDescriptor::validate_remote),
+            Self::InstallCore { size, revision, .. }
+            | Self::InstallCapability { size, revision, .. } => {
+                validate_binary_size(*size)?;
                 validate_revision(revision)
             }
             Self::EnableCapability { instance, .. } | Self::DisableCapability { instance, .. } => {
@@ -936,7 +1061,6 @@ impl CoreFrame {
             Self::Commit { .. }
             | Self::Paired
             | Self::ListCapabilities
-            | Self::Capabilities { .. }
             | Self::Ok
             | Self::Park
             | Self::Parked
@@ -974,6 +1098,7 @@ mod tests {
             pairing_key: None,
             enrollment: Enrollment::Fingerprint,
             state: HostBindingState::Pending,
+            revoke_acknowledged: false,
         };
         assert!(pending_fp.validate().is_ok());
         let json = serde_json::to_string(&pending_fp).unwrap();
@@ -1011,6 +1136,83 @@ mod tests {
             "state": "pending"
         });
         assert!(serde_json::from_value::<HostBinding>(explicit_null).is_err());
+    }
+
+    /// Only a revoked record can be acknowledged, and the flag is written only when set.
+    #[test]
+    fn revocation_messages_and_the_acknowledged_flag() {
+        let paired = HostBinding {
+            node_kind: NodeKind::BareMetal,
+            provider: PluginName::new("manual").unwrap(),
+            scope: "lab".into(),
+            host_id: "box-1".into(),
+            nonce: Blake3Digest::new(hex64('a')).unwrap(),
+            delivery_key: None,
+            controller: IrohEndpointId::new(hex64('1')).unwrap(),
+            node_endpoint: Some(IrohEndpointId::new(hex64('2')).unwrap()),
+            node_pqc: Some(Blake3Digest::new(hex64('b')).unwrap()),
+            pairing_key: Some(Blake3Digest::new(hex64('c')).unwrap()),
+            enrollment: Enrollment::Fingerprint,
+            state: HostBindingState::Paired,
+            revoke_acknowledged: false,
+        };
+        let pending = HostBinding {
+            node_endpoint: None,
+            node_pqc: None,
+            pairing_key: None,
+            state: HostBindingState::Pending,
+            ..paired.clone()
+        };
+        let mut revoked = paired.clone();
+        revoked.state = HostBindingState::Revoked;
+        for (record, valid) in [(&pending, false), (&paired, false), (&revoked, true)] {
+            let mut acknowledged = record.clone();
+            acknowledged.revoke_acknowledged = true;
+            assert_eq!(acknowledged.validate().is_ok(), valid, "{:?}", record.state);
+            let wire = serde_json::to_value(&acknowledged).unwrap();
+            assert_eq!(wire["revoke_acknowledged"], true);
+            let wire = serde_json::to_value(record).unwrap();
+            assert!(wire.get("revoke_acknowledged").is_none());
+            assert_eq!(
+                &serde_json::from_value::<HostBinding>(wire).unwrap(),
+                record
+            );
+        }
+        let request = BusRequest::RevokeHost {
+            binding: Box::new(paired.clone()),
+        };
+        assert!(request.validate().is_ok());
+        let wire = serde_json::to_value(&request).unwrap();
+        assert_eq!(wire["kind"], "revoke-host");
+        assert_eq!(serde_json::from_value::<BusRequest>(wire).unwrap(), request);
+        let done = BusResponse::HostRevoked {
+            binding: Box::new(revoked),
+            closed_sessions: 2,
+        };
+        let wire = serde_json::to_value(&done).unwrap();
+        assert_eq!(wire["kind"], "host-revoked");
+        assert_eq!(wire["closed_sessions"], 2);
+        assert_eq!(serde_json::from_value::<BusResponse>(wire).unwrap(), done);
+    }
+
+    #[test]
+    fn session_authenticated_names_a_session() {
+        let request = BusRequest::SessionAuthenticated {
+            session_id: "sess-1".into(),
+        };
+        assert!(request.validate().is_ok());
+        let wire = serde_json::json!({"kind": "session-authenticated", "session_id": "sess-1"});
+        assert_eq!(serde_json::to_value(&request).unwrap(), wire);
+        assert_eq!(serde_json::from_value::<BusRequest>(wire).unwrap(), request);
+
+        let unnamed = BusRequest::SessionAuthenticated {
+            session_id: String::new(),
+        };
+        assert!(unnamed.validate().is_err());
+        let extra = serde_json::json!(
+            {"kind": "session-authenticated", "session_id": "sess-1", "peer": "x"}
+        );
+        assert!(serde_json::from_value::<BusRequest>(extra).is_err());
     }
 
     #[test]
@@ -1104,5 +1306,198 @@ mod tests {
         }
         .validate()
         .is_err());
+    }
+
+    fn install_core(size: u64, revision: &str) -> CoreFrame {
+        CoreFrame::InstallCore {
+            size,
+            blake3: Blake3Digest::new(hex64('b')).unwrap(),
+            revision: revision.into(),
+        }
+    }
+
+    #[test]
+    fn install_core_bounds_size_and_revision() {
+        for size in [
+            1,
+            CAPABILITY_BINARY_BYTES_MAX - 1,
+            CAPABILITY_BINARY_BYTES_MAX,
+        ] {
+            assert!(install_core(size, "rev1").validate().is_ok(), "{size}");
+        }
+        for size in [0, CAPABILITY_BINARY_BYTES_MAX + 1] {
+            assert!(install_core(size, "rev1").validate().is_err(), "{size}");
+        }
+        for len in [1, REVISION_BYTES_MAX - 1, REVISION_BYTES_MAX] {
+            assert!(install_core(1, &"r".repeat(len)).validate().is_ok());
+        }
+        for len in [0, REVISION_BYTES_MAX + 1] {
+            assert!(install_core(1, &"r".repeat(len)).validate().is_err());
+        }
+        assert_eq!(CAPABILITY_BINARY_BYTES_MAX, 268_435_456);
+        assert_eq!(REVISION_BYTES_MAX, 64);
+
+        let frame = install_core(7, "rev1");
+        let wire = serde_json::to_value(&frame).unwrap();
+        assert_eq!(wire["kind"], "install-core");
+        assert_eq!(serde_json::from_value::<CoreFrame>(wire).unwrap(), frame);
+    }
+
+    #[test]
+    fn revision_mismatch_option_is_limited_to_park_and_install_core() {
+        let binding = HostBinding {
+            node_kind: NodeKind::BareMetal,
+            provider: PluginName::new("manual").unwrap(),
+            scope: "lab".into(),
+            host_id: "box-1".into(),
+            nonce: Blake3Digest::new(hex64('a')).unwrap(),
+            delivery_key: None,
+            controller: IrohEndpointId::new(hex64('1')).unwrap(),
+            node_endpoint: None,
+            node_pqc: None,
+            pairing_key: None,
+            enrollment: Enrollment::Fingerprint,
+            state: HostBindingState::Pending,
+            revoke_acknowledged: false,
+        };
+        let request = |frame, allow_revision_mismatch| BusRequest::RemoteCoreRequest {
+            binding: Box::new(binding.clone()),
+            frame,
+            options: Box::new(RemoteCoreOptions {
+                allow_revision_mismatch,
+                ..RemoteCoreOptions::default()
+            }),
+        };
+        let install_capability = CoreFrame::InstallCapability {
+            capability: CapabilityName::new("nodes").unwrap(),
+            size: 1,
+            blake3: Blake3Digest::new(hex64('b')).unwrap(),
+            revision: "rev1".into(),
+            restart_mode: RestartMode::RestartUnit,
+        };
+        for frame in [CoreFrame::Park, install_core(1, "rev1")] {
+            assert!(request(frame.clone(), true).validate().is_ok());
+            assert!(request(frame, false).validate().is_ok());
+        }
+        for frame in [
+            CoreFrame::ListCapabilities,
+            install_capability,
+            CoreFrame::Revoke,
+        ] {
+            assert!(request(frame.clone(), true).validate().is_err());
+            assert!(request(frame, false).validate().is_ok());
+        }
+
+        // The option survives the wire, and its absence means a refusal of other revisions.
+        let sent = request(CoreFrame::Park, true);
+        let wire = serde_json::to_value(&sent).unwrap();
+        assert_eq!(wire["options"]["allow_revision_mismatch"], true);
+        assert_eq!(serde_json::from_value::<BusRequest>(wire).unwrap(), sent);
+        assert!(!RemoteCoreOptions::default().allow_revision_mismatch);
+    }
+
+    fn core_error(reason: &str) -> CoreFrame {
+        CoreFrame::Error {
+            code: CoreErrorCode::Io,
+            reason: reason.to_owned(),
+        }
+    }
+
+    #[test]
+    fn a_core_reason_is_short_and_free_of_control_characters() {
+        for character in ["x", "\u{1f980}"] {
+            for (chars, valid) in [
+                (0, false),
+                (1, true),
+                (199, true),
+                (200, true),
+                (201, false),
+            ] {
+                let frame = core_error(&character.repeat(chars));
+                assert_eq!(frame.validate().is_ok(), valid, "{chars} of {character}");
+            }
+        }
+        for control in [
+            "\0", "\t", "\n", "\r", "\u{1b}", "\u{7f}", "\u{80}", "\u{9f}",
+        ] {
+            let frame = core_error(&format!("a{control}b"));
+            assert!(frame.validate().is_err(), "{control:?}");
+        }
+        // Not a control character. It is escaped where it is printed.
+        assert!(core_error("a\u{202e}b\u{2028}c").validate().is_ok());
+    }
+
+    fn descriptor(control_socket: String, revision: &str) -> CapabilityDescriptor {
+        CapabilityDescriptor {
+            capability: CapabilityName::new("nodes").unwrap(),
+            instance: "default".into(),
+            alpn: AlpnName::new("kleya/node/1").unwrap(),
+            route_key: None,
+            auth_policy: CapabilityAuthPolicy::PairedControllerOnly,
+            control_socket,
+            revision: revision.into(),
+            ipc_version: IpcVersion::V1,
+        }
+    }
+
+    /// The frame of a remote `kleyad`, as the local one passes it on.
+    fn passed_on(frame: CoreFrame) -> BusResponse {
+        BusResponse::RemoteCoreReply {
+            frame,
+            node_revision: "unknown".into(),
+            binding: None,
+        }
+    }
+
+    fn listed_remotely(descriptor: CapabilityDescriptor) -> BusResponse {
+        passed_on(CoreFrame::Capabilities {
+            capabilities: vec![descriptor],
+        })
+    }
+
+    #[test]
+    fn a_remote_descriptor_is_not_held_to_the_local_path_length() {
+        let longest_on_linux = format!("/{}", "s".repeat(106));
+        assert_eq!(longest_on_linux.len(), 107);
+        for (path, valid) in [
+            (longest_on_linux, true),
+            (format!("/{}", "s".repeat(300)), true),
+            (String::new(), false),
+            ("/run/a\0b".to_owned(), false),
+        ] {
+            let response = listed_remotely(descriptor(path, "rev1"));
+            assert_eq!(response.validate().is_ok(), valid, "{response:?}");
+        }
+        let local = BusResponse::Capabilities {
+            capabilities: vec![descriptor(format!("/{}", "s".repeat(300)), "rev1")],
+        };
+        assert!(local.validate().is_err());
+    }
+
+    #[test]
+    fn a_bus_response_is_valid_only_with_all_its_parts() {
+        let malformed = ["", "a b", "a\u{1b}[2J", &"r".repeat(REVISION_BYTES_MAX + 1)];
+        for revision in malformed {
+            let socket = "/run/nodes.sock".to_owned();
+            assert!(listed_remotely(descriptor(socket, revision))
+                .validate()
+                .is_err());
+            let reply = BusResponse::RemoteCoreReply {
+                frame: CoreFrame::Ok,
+                node_revision: revision.into(),
+                binding: None,
+            };
+            assert!(reply.validate().is_err(), "{revision:?}");
+        }
+        assert!(passed_on(CoreFrame::Parked).validate().is_ok());
+        assert!(passed_on(core_error("a\nb")).validate().is_err());
+
+        let refused = |reason: &str| BusResponse::Error {
+            code: BusErrorCode::Io,
+            reason: reason.into(),
+        };
+        assert!(refused("").validate().is_ok());
+        // The local `kleyad` may quote more, and in several lines.
+        assert!(refused(&"a\n".repeat(200)).validate().is_ok());
     }
 }

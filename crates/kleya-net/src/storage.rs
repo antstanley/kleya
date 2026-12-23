@@ -54,16 +54,22 @@ pub fn lock(dir: &Path) -> Result<File> {
     Ok(file)
 }
 
-/// Read at most `max` bytes from a regular non-symlink file.
-pub fn read_bounded(path: &Path, max: usize) -> Result<Vec<u8>> {
+/// Open a regular non-symlink file of at most `max` bytes and return it with its length.
+pub fn open_bounded(path: &Path, max: u64) -> Result<(File, u64)> {
     let file = OpenOptions::new()
         .read(true)
         .custom_flags(O_NOFOLLOW | O_NONBLOCK)
         .open(path)?;
     let meta = file.metadata()?;
-    if !meta.is_file() || meta.len() > max as u64 {
+    if !meta.is_file() || meta.len() > max {
         return Err(invalid("expected a bounded regular file"));
     }
+    Ok((file, meta.len()))
+}
+
+/// Read at most `max` bytes from a regular non-symlink file.
+pub fn read_bounded(path: &Path, max: usize) -> Result<Vec<u8>> {
+    let (file, _) = open_bounded(path, max as u64)?;
     let mut bytes = Vec::new();
     file.take(max as u64 + 1).read_to_end(&mut bytes)?;
     if bytes.len() > max {

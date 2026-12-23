@@ -2,7 +2,14 @@
 
 #![allow(clippy::assertions_on_constants)]
 
-use space_core::limits::{CHUNK_MAX_BYTES, CONTROL_FRAME_BYTES_MAX};
+use kleya_core::limits::{
+    ROUTE_KEY_READ_TIMEOUT_SECONDS, SESSION_AUTH_TIMEOUT_SECONDS, SPACE_STOP_TIMEOUT_SECONDS,
+    UNAUTHENTICATED_RECEIVE_WINDOW_BYTES,
+};
+use space_core::limits::{ACCESS_POLL_SECONDS, CHUNK_MAX_BYTES, CONTROL_FRAME_BYTES_MAX};
+use space_nfs::limits::{
+    NFS_REVOKE_DRAIN_SECONDS, OS_MOUNT_TIMEOUT_SECONDS, OS_UNMOUNT_TIMEOUT_SECONDS,
+};
 use std::time::Duration;
 
 /// Binary revision reported to `kleyad` and peers (printable ASCII, `1..=64` bytes).
@@ -26,7 +33,8 @@ pub const WIRE_FRAME_BYTES_MAX: usize = CHUNK_MAX_BYTES + 64 * 1024;
 /// Plaintext bytes per `.snap` data frame on `FETCH_SNAPSHOT` streams.
 pub const SNAPSHOT_STREAM_FRAME_BYTES: usize = 64 * 1024;
 
-/// Deadline for the full inner post-quantum handshake.
+/// Deadline for the full inner post-quantum handshake, on the listener with its report to
+/// `kleyad`.
 pub const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Deadline for one `FETCH_CHUNKS` / `FETCH_SNAPSHOT` exchange.
@@ -50,6 +58,10 @@ pub const INBOUND_SESSIONS_MAX: usize = 256;
 /// Maximum retained peer control frames for status and diagnostics.
 pub const CONTROL_LOG_MAX: usize = 1_024;
 
+/// Wait for `kleyad` to answer while the Space is suspended or torn down. Its mount and keys must
+/// not outlast the grant because `kleyad` hangs.
+pub const KLEYAD_FAREWELL_TIMEOUT: Duration = Duration::from_secs(2);
+
 /// Maximum concurrent local connections serviced on `<run>/caps/spaces/<space>.sock`.
 pub const IPC_CONNECTIONS_MAX: usize = 64;
 
@@ -68,12 +80,44 @@ pub const GRANT_EXPIRY_POLL_INTERVAL: Duration = Duration::from_secs(1);
 /// Default commit-signing certificate lifetime when the grant allows longer (24 h).
 pub const COMMIT_CERT_TTL_SECONDS: u64 = 24 * 60 * 60;
 
+/// Deadline for each store request made while `git` or `jj` waits for a signature.
+///
+/// After it, the daemon signs with its estimate of the store's time and keeps the attestation in
+/// the journal. The whole exchange must fit into [`IPC_TIMEOUT`].
+pub const SIGNING_STORE_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Limit on each request with which a host reads the access record.
+///
+/// All of a host's reads wait for each other, so one that is never answered must not last.
+pub const ACCESS_READ_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Maximum number of commit attestations waiting in the journal.
+pub const ATTESTATION_JOURNAL_MAX: usize = 4_096;
+
 /// Bytes per GiB used to convert `SpaceConfig.cache_max_gib`.
 pub const BYTES_PER_GIB: u64 = 1024 * 1024 * 1024;
 
 const _: () = assert!(BUS_RECONNECT_MIN.as_millis() == 200);
 const _: () = assert!(BUS_RECONNECT_MAX.as_millis() == 2_000);
 const _: () = assert!(HANDSHAKE_FRAME_BYTES_MAX < WIRE_FRAME_BYTES_MAX);
+// `kleyad` must not close a connection whose peer is still within its own deadlines.
+const _: () = assert!(
+    ROUTE_KEY_READ_TIMEOUT_SECONDS + HANDSHAKE_TIMEOUT.as_secs() < SESSION_AUTH_TIMEOUT_SECONDS
+);
+const _: () = assert!(HANDSHAKE_FRAME_BYTES_MAX < UNAUTHENTICATED_RECEIVE_WINDOW_BYTES as usize);
 const _: () = assert!(CONTROL_FRAME_BYTES_MAX < WIRE_FRAME_BYTES_MAX);
 const _: () = assert!(SNAPSHOT_STREAM_FRAME_BYTES < WIRE_FRAME_BYTES_MAX);
+const _: () = assert!(2 * SIGNING_STORE_TIMEOUT.as_secs() < IPC_TIMEOUT.as_secs());
+const _: () = assert!(ACCESS_READ_TIMEOUT.as_secs() < ACCESS_POLL_SECONDS);
+const _: () = assert!(OS_MOUNT_TIMEOUT_SECONDS < IPC_TIMEOUT.as_secs());
+const _: () =
+    assert!(2 * OS_UNMOUNT_TIMEOUT_SECONDS + NFS_REVOKE_DRAIN_SECONDS < IPC_TIMEOUT.as_secs());
+// At least half of the time before systemd kills a stopped daemon is left for the flush, however
+// long the mount and `kleyad` hold up the steps around it.
+const _: () = assert!(
+    2 * OS_UNMOUNT_TIMEOUT_SECONDS
+        + NFS_REVOKE_DRAIN_SECONDS
+        + 2 * KLEYAD_FAREWELL_TIMEOUT.as_secs()
+        <= SPACE_STOP_TIMEOUT_SECONDS / 2
+);
 const _: () = assert!(DAEMON_REVISION.len() <= 64);

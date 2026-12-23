@@ -3,7 +3,7 @@
 //! The archive is unpacked by the system's `tar`, as the release's own
 //! installer script does, so no decompressor is built into Kleya. Only the
 //! one member is taken, into a directory nobody else can write to.
-use super::release::failed;
+use super::release::{failed, ReleaseBinary};
 use kleya_core::Result;
 use std::{
     path::{Path, PathBuf},
@@ -12,36 +12,15 @@ use std::{
 };
 use tokio::process::Command;
 
-/// The executable inside the archive `dist` builds for `target`.
-#[must_use]
-pub fn member(target: &str) -> String {
-    binary_member("kleya", target)
-}
-
-/// The executable member path inside a first-party binary archive.
-#[must_use]
-pub fn binary_member(binary: &str, target: &str) -> String {
-    let pkg = if binary == "kleya" {
-        "kleya-cli"
-    } else {
-        binary
-    };
-    format!("{pkg}-{target}/{binary}")
-}
-
-/// Unpack the `kleya` executable from `archive` into `dir` and return its path.
-pub async fn extract(archive: &Path, target: &str, dir: &Path) -> Result<PathBuf> {
-    extract_binary(archive, "kleya", target, dir).await
-}
-
-/// Unpack a named executable from `archive` into `dir` and return its path.
-pub async fn extract_binary(
+/// Unpack the executable of `binary` from `archive` into `dir` and return its
+/// path.
+pub async fn extract(
     archive: &Path,
-    binary: &str,
+    binary: &ReleaseBinary,
     target: &str,
     dir: &Path,
 ) -> Result<PathBuf> {
-    let member = binary_member(binary, target);
+    let member = binary.member(target);
     let run = Command::new("tar")
         .arg("-xJf")
         .arg(archive)
@@ -67,7 +46,8 @@ pub async fn extract_binary(
     let path = dir.join(member);
     if !path.symlink_metadata()?.is_file() {
         return Err(failed(format!(
-            "the release archive holds no {binary} executable"
+            "the release archive holds no {} executable",
+            binary.binary
         )));
     }
     Ok(path)
@@ -99,9 +79,12 @@ async fn run(exe: &Path, args: &[&str]) -> std::io::Result<std::process::Output>
     }
 }
 
+/// How long an executable may take to answer.
+const ANSWER_TIMEOUT: Duration = Duration::from_secs(20);
+
 /// What an executable prints for `args`, if it runs at all on this machine.
 pub async fn says(exe: &Path, args: &[&str]) -> Result<String> {
-    let out = tokio::time::timeout(Duration::from_secs(20), run(exe, args))
+    let out = tokio::time::timeout(ANSWER_TIMEOUT, run(exe, args))
         .await
         .map_err(|_| failed("the new executable did not answer"))?
         .map_err(|e| failed(format!("the new executable does not run here: {e}")))?;
@@ -119,28 +102,39 @@ pub async fn says(exe: &Path, args: &[&str]) -> Result<String> {
 
 #[cfg(test)]
 pub(crate) mod tests {
+    use super::super::release::published;
     use super::*;
     use std::{fs, os::unix::fs::PermissionsExt};
 
-    /// An archive laid out as a release's, holding `script` as the executable.
-    pub(crate) fn packed(dir: &Path, target: &str, script: &str) -> Result<PathBuf> {
-        let root = dir.join(format!("kleya-cli-{target}"));
+    /// An archive laid out as a release's, holding `script` as the executable
+    /// of `binary`.
+    pub(crate) fn packed(
+        dir: &Path,
+        binary: &ReleaseBinary,
+        target: &str,
+        script: &str,
+    ) -> Result<PathBuf> {
+        let exe = dir.join(binary.member(target));
+        let root = dir.join(format!("{}-{target}", binary.package));
         fs::create_dir_all(&root)?;
         fs::write(root.join("README.md"), "read me")?;
-        let exe = root.join("kleya");
         fs::write(&exe, script)?;
         fs::set_permissions(&exe, fs::Permissions::from_mode(0o755))?;
-        let archive = dir.join(super::super::release::archive(target));
+        let archive = dir.join(binary.archive(target));
         let status = std::process::Command::new("tar")
             .arg("-cJf")
             .arg(&archive)
             .arg("-C")
             .arg(dir)
-            .arg(format!("kleya-cli-{target}"))
+            .arg(format!("{}-{target}", binary.package))
             .status()?;
         assert!(status.success());
         fs::remove_dir_all(root)?;
         Ok(archive)
+    }
+
+    fn named(binary: &str) -> Result<&'static ReleaseBinary> {
+        published(binary).ok_or_else(|| failed(format!("{binary} is not in the table")))
     }
 
     #[tokio::test]
@@ -148,14 +142,22 @@ pub(crate) mod tests {
         let from = tempfile::tempdir()?;
         let to = tempfile::tempdir()?;
         let target = "aarch64-unknown-linux-gnu";
-        let archive = packed(from.path(), target, "#!/bin/sh\necho kleya 9.9.9\n")?;
-        let exe = extract(&archive, target, to.path()).await?;
-        assert_eq!(exe, to.path().join(member(target)));
-        assert!(!to
-            .path()
-            .join("kleya-cli-aarch64-unknown-linux-gnu/README.md")
-            .exists());
-        assert_eq!(says(&exe, &["--version"]).await?, "kleya 9.9.9");
+        // The archive is named after the package, the executable is not.
+        for (name, member) in [
+            ("kleya", "kleya-cli-aarch64-unknown-linux-gnu/kleya"),
+            (
+                "kleya-noded",
+                "node-daemon-aarch64-unknown-linux-gnu/kleya-noded",
+            ),
+        ] {
+            let binary = named(name)?;
+            let script = format!("#!/bin/sh\necho {name} 9.9.9\n");
+            let archive = packed(from.path(), binary, target, &script)?;
+            let exe = extract(&archive, binary, target, to.path()).await?;
+            assert_eq!(exe, to.path().join(member));
+            assert!(!exe.with_file_name("README.md").exists());
+            assert_eq!(says(&exe, &["--version"]).await?, format!("{name} 9.9.9"));
+        }
         Ok(())
     }
 
@@ -163,13 +165,18 @@ pub(crate) mod tests {
     async fn an_archive_without_the_executable_or_that_is_no_archive_is_refused() -> Result<()> {
         let from = tempfile::tempdir()?;
         let to = tempfile::tempdir()?;
-        let archive = packed(from.path(), "x86_64-unknown-linux-gnu", "x")?;
+        let kleya = named("kleya")?;
+        let archive = packed(from.path(), kleya, "x86_64-unknown-linux-gnu", "x")?;
         // Built for another target, so the member has another name.
-        let wrong = extract(&archive, "aarch64-unknown-linux-gnu", to.path()).await;
+        let wrong = extract(&archive, kleya, "aarch64-unknown-linux-gnu", to.path()).await;
         assert!(wrong.is_err());
+        // Built for the same target, from another package.
+        let kleyad = named("kleyad")?;
+        let other = extract(&archive, kleyad, "x86_64-unknown-linux-gnu", to.path()).await;
+        assert!(other.is_err());
         let junk = from.path().join("junk.tar.xz");
         fs::write(&junk, b"not an archive")?;
-        let text = extract(&junk, "x86_64-unknown-linux-gnu", to.path())
+        let text = extract(&junk, kleya, "x86_64-unknown-linux-gnu", to.path())
             .await
             .err()
             .map_or_default(|e| e.to_string());

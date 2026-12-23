@@ -103,7 +103,7 @@ async fn exchange(
         let mut data = Vec::new();
         stdout.read_to_end(&mut data).await.map_err(|_| failure())?;
         if data.len() as u64 > LIMIT {
-            return Err(invalid("oversized provider output"));
+            return Err(io("oversized provider output"));
         }
         let status = child.wait().await.map_err(|_| failure())?;
         if bridge && status.code() == Some(74) {
