@@ -37,7 +37,7 @@ const READER_VARIABLE: &str = "KLEYA_TEST_READER";
 /// Content of a file that no other place of any other file has.
 fn block(file: usize, index: usize) -> Vec<u8> {
     let words = BLOCK_BYTES / 8;
-    let start = (file << 40 | index * words) as u64;
+    let start = ((file << 40) | (index * words)) as u64;
     let word = |at: usize| (start + at as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15);
     (0..words).flat_map(|at| word(at).to_be_bytes()).collect()
 }
@@ -324,22 +324,22 @@ async fn operations_put_off(space: &Scripted, count: usize, window: Duration) ->
         let dir = space.workspace.clone();
         move |index: usize| dir.join(format!("{kind}-{label}-{index}"))
     };
-    let (read, written, created) = (path("read"), path("write"), path("create"));
+    let (source, target, parent) = (path("read"), path("write"), path("create"));
     let connections = space.counts().connections;
     let (reads, writes, creates) = tokio::join!(
         put_off("READ", window, to_read, &arrivals, move |index| {
             let mut found = vec![0; BLOCK_BYTES];
-            let file = File::open(read(index)).unwrap();
+            let file = File::open(source(index)).unwrap();
             file.read_exact_at(&mut found, 0).unwrap();
             assert!(found == block(index, 0), "wrong data in file {index}");
         }),
         put_off("WRITE", window, to_write, &arrivals, move |index| {
-            let mut file = OpenOptions::new().write(true).open(written(index)).unwrap();
+            let mut file = OpenOptions::new().write(true).open(target(index)).unwrap();
             file.write_all(b"new").unwrap();
             file.sync_all().unwrap();
         }),
         put_off("CREATE", window, to_create, &arrivals, move |index| {
-            File::create_new(created(index).join("lock")).unwrap();
+            File::create_new(parent(index).join("lock")).unwrap();
         }),
     );
     assert_eq!(space.counts().connections, connections, "a reconnect");

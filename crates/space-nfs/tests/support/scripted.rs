@@ -2,6 +2,7 @@
 //!
 //! The scripted server stands between the kernel's client and a real server. It can hold a reply,
 //! put replies in another order, or answer `NFS3ERR_JUKEBOX` itself.
+#![allow(clippy::panic)]
 
 use super::{
     kernel::{blocking, can_mount, MountGuard},

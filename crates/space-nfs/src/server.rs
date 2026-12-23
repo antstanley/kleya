@@ -5,6 +5,7 @@
 
 use crate::{
     access::{authorize, authorize_mount, settle_claim, Access, Phase},
+    dispatch::{serve_connection, Connection},
     limits::{
         EXPORT_PATH_BYTES_MAX, EXPORT_TOKEN_BYTES, NFS_ACCEPT_RETRY_DELAY_MS, NFS_CONNECTIONS_MAX,
     },
@@ -16,8 +17,8 @@ use crate::{
         FSF3_SYMLINK, MOUNT_PROGRAM, MOUNT_V3, NFS_PROGRAM, NFS_V3, VERF3_LEN,
     },
     rpc::{
-        build_accepted_reply, build_auth_error_reply, build_prog_mismatch_reply, parse_rpc_call,
-        read_rpc_record, write_rpc_record, AcceptStat, RpcCall, AUTH_SYS,
+        build_accepted_reply, build_auth_error_reply, build_prog_mismatch_reply, AcceptStat,
+        RpcCall, AUTH_SYS,
     },
     storage::ROOT_INO,
     vfs::SpaceVfs,
@@ -33,11 +34,11 @@ use tracing::{debug, warn};
 
 /// What a server that is being stopped gives up.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-enum Stop {
+pub(crate) enum Stop {
     Nothing,
-    /// Requests that wait for a chunk from a peer or the bucket.
+    /// Requests that wait for the store, a peer or an inode lock.
     ColdReads,
-    /// The listener and every connection, once its request in progress has ended.
+    /// The listener and every connection, once its requests in progress have ended.
     Connections,
 }
 
@@ -80,7 +81,7 @@ impl NfsServerHandle {
 
     /// Answer `NFS3ERR_STALE` to everything from now on, and let go of the stored data.
     ///
-    /// Cancels cold reads and returns once every other request in progress has ended.
+    /// Gives up requests that wait, and returns once every other request in progress has ended.
     pub async fn revoke(&self) {
         self.ctx.stop(Stop::ColdReads);
         let mut served = self.ctx.served.write().await;
@@ -89,7 +90,7 @@ impl NfsServerHandle {
         served.vfs = None;
     }
 
-    /// Cancel cold reads, let other requests in progress finish, and close the listener and every
+    /// Give up requests that wait, let the others in progress finish, and close the listener and every
     /// connection.
     pub async fn shutdown(mut self) {
         self.ctx.stop(Stop::Connections);
@@ -156,7 +157,7 @@ struct Served {
     vfs: Option<Arc<SpaceVfs>>,
 }
 
-struct ServerCtx {
+pub(crate) struct ServerCtx {
     served: RwLock<Served>,
     stop: watch::Sender<Stop>,
     handles: FileHandles,
@@ -176,7 +177,7 @@ impl ServerCtx {
     }
 
     /// Wait until `stage` is given up.
-    async fn stopped(&self, stage: Stop) {
+    pub(crate) async fn stopped(&self, stage: Stop) {
         // The sender is part of `self`, so this ends only with the stage.
         let _ = self.stop.subscribe().wait_for(|at| *at >= stage).await;
     }
@@ -235,34 +236,12 @@ async fn admit(incoming: &mut dyn Incoming, owner_uid: u32) -> Option<Box<dyn St
     }
 }
 
-async fn serve_connection(mut stream: Box<dyn Stream>, ctx: &ServerCtx) -> Result<()> {
-    loop {
-        let record = tokio::select! {
-            biased;
-            () = ctx.stopped(Stop::Connections) => return Ok(()),
-            record = read_rpc_record(&mut stream) => record?,
-        };
-        let Some(record) = record else {
-            return Ok(());
-        };
-        let call = match parse_rpc_call(&record) {
-            Ok(c) => c,
-            Err(err) => {
-                debug!(error = %err, "malformed ONC-RPC call");
-                return Ok(());
-            }
-        };
-        let reply = dispatch_rpc(ctx, &call).await;
-        tokio::select! {
-            biased;
-            written = write_rpc_record(&mut stream, &reply) => written?,
-            // The client does not read its replies, so it cannot hold up the shutdown.
-            () = ctx.stopped(Stop::Connections) => return Ok(()),
-        }
-    }
-}
-
-async fn dispatch_rpc(ctx: &ServerCtx, call: &RpcCall<'_>) -> Vec<u8> {
+/// Answer one call.
+pub(crate) async fn dispatch_rpc(
+    ctx: &ServerCtx,
+    connection: &Connection,
+    call: &RpcCall<'_>,
+) -> Vec<u8> {
     match call.prog {
         MOUNT_PROGRAM => {
             if call.vers != MOUNT_V3 {
@@ -274,7 +253,7 @@ async fn dispatch_rpc(ctx: &ServerCtx, call: &RpcCall<'_>) -> Vec<u8> {
             if call.vers != NFS_V3 {
                 return build_prog_mismatch_reply(call.xid, NFS_V3, NFS_V3);
             }
-            handle_authorized_nfs(ctx, call).await
+            handle_authorized_nfs(ctx, connection, call).await
         }
         _ => build_accepted_reply(call.xid, AcceptStat::ProgUnavail, &[]),
     }
@@ -352,7 +331,11 @@ impl ServerCtx {
 }
 
 /// Answer an `NFSv3` call if the stage of the server and the credential allow it.
-async fn handle_authorized_nfs(ctx: &ServerCtx, call: &RpcCall<'_>) -> Vec<u8> {
+async fn handle_authorized_nfs(
+    ctx: &ServerCtx,
+    connection: &Connection,
+    call: &RpcCall<'_>,
+) -> Vec<u8> {
     if call.proc_num > nfs_proc::COMMIT {
         return build_accepted_reply(call.xid, AcceptStat::ProcUnavail, &[]);
     }
@@ -376,14 +359,8 @@ async fn handle_authorized_nfs(ctx: &ServerCtx, call: &RpcCall<'_>) -> Vec<u8> {
     let Some(vfs) = &served.vfs else {
         return refused(NfsStat3::Stale);
     };
-    // A request waits only while it reads a chunk from elsewhere, or for the lock of an inode that
-    // another request holds while it does so, and before it changes anything. So dropping one that
-    // waits cancels a cold read and never interrupts a change.
-    tokio::select! {
-        biased;
-        reply = handle_nfs(ctx, vfs, call, access) => reply,
-        () = ctx.stopped(Stop::ColdReads) => refused(NfsStat3::Stale),
-    }
+    let procedure = handle_nfs(ctx, vfs, call, access);
+    connection.run(ctx, procedure).await.unwrap_or_else(refused)
 }
 
 /// Whether the first argument of a call is the handle of the mount's root directory.
@@ -1017,14 +994,16 @@ fn handle_readdir(
 mod tests {
     use super::*;
     use crate::{
+        limits::NFS_INFLIGHT_RPCS_MAX,
         listener::{Accepted, PeerSocket},
+        rpc::{read_rpc_record, write_rpc_record},
         ColdReadPolicy, EncryptedLocalStore, OfflineChunkHydrator,
     };
     use async_trait::async_trait;
     use space_core::model::SpaceName;
     use std::{
         collections::VecDeque,
-        pin::Pin,
+        pin::{pin, Pin},
         task::{Context, Poll},
     };
     use tokio::io::{duplex, AsyncRead, AsyncReadExt, AsyncWrite, DuplexStream, ReadBuf};
@@ -1199,6 +1178,37 @@ mod tests {
         ctx.stop(Stop::Connections);
         let limit = Duration::from_secs(20);
         tokio::time::timeout(limit, task).await.unwrap().unwrap();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn no_more_calls_are_read_than_may_be_unanswered() {
+        const NULL_CALL: [u32; 10] = [7, 0, 2, NFS_PROGRAM, NFS_V3, nfs_proc::NULL, 0, 0, 0, 0];
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = context(dir.path());
+        // Too small for a reply, so that the first one keeps the others waiting.
+        let (client, stream) = duplex(8);
+        let serving = tokio::spawn(async move { serve_connection(Box::new(stream), &ctx).await });
+        let (mut reader, mut writer) = tokio::io::split(client);
+        let call: Vec<u8> = NULL_CALL.iter().flat_map(|w| w.to_be_bytes()).collect();
+        for _ in 0..NFS_INFLIGHT_RPCS_MAX {
+            let taken = write_rpc_record(&mut writer, &call);
+            tokio::time::timeout(Duration::from_secs(1), taken)
+                .await
+                .expect("a call below the limit is not read")
+                .unwrap();
+        }
+        {
+            let mut surplus = pin!(write_rpc_record(&mut writer, &call));
+            let waited = tokio::time::timeout(Duration::from_secs(60), &mut surplus).await;
+            assert!(waited.is_err(), "a call above the limit was read");
+            assert!(read_rpc_record(&mut reader).await.unwrap().is_some());
+            surplus.await.unwrap();
+        }
+        for _ in 0..NFS_INFLIGHT_RPCS_MAX {
+            assert!(read_rpc_record(&mut reader).await.unwrap().is_some());
+        }
+        drop((reader, writer));
+        serving.await.unwrap().unwrap();
     }
 
     #[test]

@@ -9,6 +9,10 @@ pub const EXPORT_TOKEN_BYTES: usize = 16;
 pub const EXPORT_PATH_BYTES_MAX: usize = 1_024;
 /// Concurrent NFS connections served per mount.
 pub const NFS_CONNECTIONS_MAX: usize = 16;
+/// Concurrent RPCs per NFS connection. At the limit the server stops reading from the socket.
+pub const NFS_INFLIGHT_RPCS_MAX: usize = 128;
+/// Portion of those RPCs that may wait for the store, a peer or an inode lock.
+pub const NFS_COLD_RPCS_MAX: usize = 96;
 /// Pause after a failed accept, in milliseconds.
 pub const NFS_ACCEPT_RETRY_DELAY_MS: u64 = 100;
 /// Limit on identifying a connecting socket's owner on Linux, in milliseconds.
@@ -36,5 +40,7 @@ const _: () = assert!(CREATE_ATTEMPTS_MAX >= 2);
 const _: () = assert!(EXPORT_TOKEN_BYTES >= 16);
 const _: () = assert!(2 * EXPORT_TOKEN_BYTES < EXPORT_PATH_BYTES_MAX);
 const _: () = assert!(NFS_CONNECTIONS_MAX >= 2);
+// Warm reads and metadata calls always find a place beside the calls that wait.
+const _: () = assert!(NFS_COLD_RPCS_MAX < NFS_INFLIGHT_RPCS_MAX);
 const _: () = assert!(NFS_ACCEPT_RETRY_DELAY_MS < PEER_LOOKUP_TIMEOUT_MS);
 const _: () = assert!(PEER_LOOKUP_ATTEMPTS_MAX > 0);

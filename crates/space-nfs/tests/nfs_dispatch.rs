@@ -1,0 +1,313 @@
+//! Calls of one NFS connection are served at the same time, within bounds.
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
+mod support;
+
+use async_trait::async_trait;
+use space_core::{
+    model::{Blake3Digest, InodePayload, WorkspaceName},
+    Result,
+};
+use space_nfs::{
+    limits::NFS_COLD_RPCS_MAX,
+    proto::{nfs_proc, NfsStat3, NFS_PROGRAM},
+    xdr::{XdrReader, XdrWriter},
+    ChunkHydrator, NfsEndpoint, NfsServer, NfsServerHandle, SpaceVfs,
+};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc,
+    },
+    time::Duration,
+};
+use support::{accepted, endpoints, private_dir, read_args, space, RpcClient};
+use tokio::{sync::watch, time::timeout};
+
+/// Far longer than anything here takes, so that only a hang reaches it.
+const LIMIT: Duration = Duration::from_secs(30);
+
+/// Source of chunks that answers nothing until it is opened.
+struct Gate {
+    chunks: BTreeMap<Blake3Digest, Vec<u8>>,
+    open: watch::Sender<bool>,
+    fetching: AtomicUsize,
+}
+
+/// Counts a fetch until it ends or is given up.
+struct Fetching<'a>(&'a AtomicUsize);
+
+impl Drop for Fetching<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+#[async_trait]
+impl ChunkHydrator for Gate {
+    async fn fetch_chunk(&self, digest: &Blake3Digest) -> Result<Option<Vec<u8>>> {
+        self.fetching.fetch_add(1, Ordering::SeqCst);
+        let _fetching = Fetching(&self.fetching);
+        let _ = self.open.subscribe().wait_for(|open| *open).await;
+        let chunk = self.chunks.get(digest).cloned();
+        Ok(Some(chunk.expect("the source fails")))
+    }
+}
+
+impl Gate {
+    async fn wait_for_fetches(&self, count: usize) {
+        let reached = async {
+            while self.fetching.load(Ordering::SeqCst) != count {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        };
+        let fetching = || self.fetching.load(Ordering::SeqCst);
+        let waited = timeout(LIMIT, reached).await;
+        assert!(waited.is_ok(), "{} and not {count} fetches", fetching());
+    }
+}
+
+fn cold_content(index: usize) -> Vec<u8> {
+    format!("cold file {index} ").repeat(400).into_bytes()
+}
+
+/// A mounted Space with `ws/dev/warm`, and with files `ws/dev/cold-<n>` whose content is remote.
+struct Mounted {
+    gate: Arc<Gate>,
+    vfs: Arc<SpaceVfs>,
+    server: NfsServerHandle,
+    client: RpcClient,
+    /// Handle of `ws/dev`.
+    dev: Vec<u8>,
+    warm: Vec<u8>,
+    cold: Vec<Vec<u8>>,
+    _dir: tempfile::TempDir,
+}
+
+impl Mounted {
+    async fn new(endpoint: NfsEndpoint, cold_files: usize) -> Self {
+        let dir = private_dir();
+        let contents = (0..cold_files).map(cold_content);
+        let gate = Arc::new(Gate {
+            chunks: contents.map(|c| (Blake3Digest::hash(&c), c)).collect(),
+            open: watch::channel(false).0,
+            fetching: AtomicUsize::new(0),
+        });
+        let vfs = space(dir.path(), "alpha", Arc::clone(&gate) as _);
+        let dev = WorkspaceName::new("dev").unwrap();
+        vfs.activate_workspace_lease(&dev).unwrap();
+        for index in 0..cold_files {
+            seed_cold(&vfs, &format!("ws/dev/cold-{index}"), &cold_content(index));
+        }
+        let server = NfsServer::bind(endpoint, Arc::clone(&vfs)).await.unwrap();
+        let mut client = RpcClient::connect(server.address()).await;
+        let mut at = client.mount("alpha", &server).await;
+        for name in ["ws", "dev"] {
+            at = client.lookup(&at, name).await.1.unwrap();
+        }
+        let warm = client.create_unchecked(&at, "warm").await.1.unwrap();
+        assert_eq!(client.write_file(&warm, 0, b"warm").await.0, 0);
+        let mut cold = Vec::new();
+        for index in 0..cold_files {
+            let found = client.lookup(&at, &format!("cold-{index}")).await;
+            cold.push(found.1.unwrap());
+        }
+        Self {
+            gate,
+            vfs,
+            server,
+            client,
+            dev: at,
+            warm,
+            cold,
+            _dir: dir,
+        }
+    }
+
+    /// Ask for the start of a cold file without waiting for the reply.
+    async fn send_cold_read(&mut self, index: usize) -> u32 {
+        let args = read_args(&self.cold[index], 0, 65_536);
+        let sent = self.client.send(NFS_PROGRAM, nfs_proc::READ, &args);
+        sent.await.unwrap()
+    }
+
+    async fn receive(&mut self) -> (u32, Vec<u8>) {
+        let (xid, reply) = timeout(LIMIT, self.client.receive())
+            .await
+            .unwrap()
+            .unwrap();
+        (xid, accepted(&reply))
+    }
+
+    async fn read_warm(&mut self) {
+        let read = self.client.read_file(&self.warm, 0, 100);
+        assert_eq!(timeout(LIMIT, read).await.unwrap(), (0, b"warm".to_vec()));
+    }
+}
+
+fn seed_cold(vfs: &SpaceVfs, path: &str, content: &[u8]) {
+    let blake3 = Blake3Digest::hash(content);
+    let payload = InodePayload::SingleChunk { blake3 };
+    let size = content.len() as u64;
+    vfs.seed_remote_file(path, 0o644, size, payload, None, false)
+        .unwrap();
+}
+
+fn status(result: &[u8]) -> u32 {
+    XdrReader::new(result).read_u32().unwrap()
+}
+
+/// The data in the result of a `READ3` that succeeded.
+fn data(result: &[u8]) -> Vec<u8> {
+    assert_eq!(status(result), 0);
+    // Status, attributes with the word that announces them, count and end of file.
+    let mut r = XdrReader::new(&result[4 + 4 + 84 + 4 + 4..]);
+    r.read_opaque(65_536).unwrap()
+}
+
+#[tokio::test]
+async fn a_stalled_cold_read_does_not_delay_a_warm_one() {
+    let sockets = private_dir();
+    for endpoint in endpoints(sockets.path()) {
+        let mut space = Mounted::new(endpoint, 1).await;
+        let cold = space.send_cold_read(0).await;
+        space.gate.wait_for_fetches(1).await;
+        // `read_file` checks that the next reply is its own.
+        space.read_warm().await;
+        space.gate.open.send_replace(true);
+        let (xid, result) = space.receive().await;
+        assert_eq!(xid, cold);
+        assert_eq!(data(&result), cold_content(0));
+        space.server.shutdown().await;
+    }
+}
+
+#[tokio::test]
+async fn warm_reads_go_on_while_as_many_cold_ones_wait_as_may() {
+    let sockets = private_dir();
+    for endpoint in endpoints(sockets.path()) {
+        let mut space = Mounted::new(endpoint, NFS_COLD_RPCS_MAX + 1).await;
+        let mut waiting = BTreeMap::new();
+        for count in [NFS_COLD_RPCS_MAX - 1, NFS_COLD_RPCS_MAX] {
+            for index in waiting.len()..count {
+                waiting.insert(space.send_cold_read(index).await, index);
+            }
+            space.gate.wait_for_fetches(count).await;
+            space.read_warm().await;
+        }
+        // One more is put off at once, a read as well as a change.
+        let late = space.cold[NFS_COLD_RPCS_MAX].clone();
+        let read = space.client.read_file(&late, 0, 10).await;
+        assert_eq!(read, (NfsStat3::Jukebox as u32, Vec::new()));
+        let before = space.client.getattr(&late).await;
+        let written = space.client.write_file(&late, 0, b"changed").await;
+        assert_eq!(written.0, NfsStat3::Jukebox as u32);
+        assert_eq!(space.client.getattr(&late).await, before);
+        space.gate.wait_for_fetches(NFS_COLD_RPCS_MAX).await;
+
+        space.gate.open.send_replace(true);
+        while !waiting.is_empty() {
+            let (xid, result) = space.receive().await;
+            let index = waiting.remove(&xid).unwrap();
+            assert_eq!(data(&result), cold_content(index));
+        }
+        let read = space.client.read_file(&late, 0, 9).await;
+        assert_eq!(read, (0, b"cold file".to_vec()));
+        space.server.shutdown().await;
+    }
+}
+
+#[tokio::test]
+async fn a_client_that_leaves_takes_its_waiting_calls_along() {
+    let sockets = private_dir();
+    for endpoint in endpoints(sockets.path()) {
+        let mut space = Mounted::new(endpoint, 2).await;
+        space.send_cold_read(0).await;
+        let mut w = XdrWriter::new();
+        w.write_opaque(&space.cold[1]);
+        w.write_u64(0);
+        w.write_u32(7);
+        w.write_u32(2);
+        w.write_opaque(b"changed");
+        let write = w.into_bytes();
+        let sent = space.client.send(NFS_PROGRAM, nfs_proc::WRITE, &write);
+        sent.await.unwrap();
+        space.gate.wait_for_fetches(2).await;
+        space.client = RpcClient::connect(space.server.address()).await;
+        space.gate.wait_for_fetches(0).await;
+        space.gate.open.send_replace(true);
+        let read = space.client.read_file(&space.cold[1], 0, 9).await;
+        assert_eq!(read, (0, b"cold file".to_vec()), "a dropped call wrote");
+        space.server.shutdown().await;
+    }
+}
+
+#[tokio::test]
+async fn a_shutdown_gives_up_only_what_waits() {
+    let sockets = private_dir();
+    for endpoint in endpoints(sockets.path()) {
+        let mut space = Mounted::new(endpoint, 1).await;
+        let cold = space.send_cold_read(0).await;
+        space.gate.wait_for_fetches(1).await;
+        let ino = space.vfs.lookup_rel_path("ws/dev/warm").unwrap().unwrap();
+        timeout(LIMIT, space.server.shutdown()).await.unwrap();
+        space.gate.wait_for_fetches(0).await;
+        // The reply may still arrive before the connection is closed.
+        if let Some((xid, reply)) = space.client.receive().await {
+            assert_eq!(xid, cold);
+            assert_eq!(status(&accepted(&reply)), NfsStat3::Stale as u32);
+        }
+        assert!(space.client.receive().await.is_none());
+        assert_eq!(space.vfs.read(ino, 0, 10).await.unwrap().data, b"warm");
+    }
+}
+
+/// The client then repeats what is unanswered on a new connection, and is not left to wait.
+#[tokio::test]
+async fn a_call_that_cannot_be_answered_closes_the_connection() {
+    let sockets = private_dir();
+    for endpoint in endpoints(sockets.path()) {
+        let mut space = Mounted::new(endpoint, 0).await;
+        // The gate panics when it is asked for a chunk that it does not have.
+        seed_cold(&space.vfs, "ws/dev/broken", b"has no source");
+        space.gate.open.send_replace(true);
+        let broken = space.client.lookup(&space.dev, "broken").await;
+        let args = read_args(&broken.1.unwrap(), 0, 10);
+        let sent = space.client.send(NFS_PROGRAM, nfs_proc::READ, &args);
+        sent.await.unwrap();
+        let closed = timeout(LIMIT, space.client.receive()).await.unwrap();
+        assert!(closed.is_none(), "{closed:?}");
+        space.client = RpcClient::connect(space.server.address()).await;
+        space.read_warm().await;
+        space.server.shutdown().await;
+    }
+}
+
+/// Large and small replies that are ready together are not mixed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn every_reply_is_written_as_a_whole() {
+    const ROUNDS: usize = 20;
+    let sockets = private_dir();
+    for endpoint in endpoints(sockets.path()) {
+        let mut space = Mounted::new(endpoint, 0).await;
+        let large = vec![7; 1024 * 1024];
+        let warm = space.warm.clone();
+        assert_eq!(space.client.write_file(&warm, 0, &large).await.0, 0);
+        let mut expected = BTreeSet::new();
+        for round in 0..ROUNDS * 2 {
+            let count = if round % 2 == 0 { 65_536 } else { 5 };
+            let args = read_args(&warm, 0, count);
+            let sent = space.client.send(NFS_PROGRAM, nfs_proc::READ, &args);
+            expected.insert((sent.await.unwrap(), count as usize));
+        }
+        for _ in 0..ROUNDS * 2 {
+            let (xid, result) = space.receive().await;
+            let data = data(&result);
+            assert!(data.iter().all(|byte| *byte == 7));
+            assert!(expected.remove(&(xid, data.len())));
+        }
+        assert!(expected.is_empty());
+        space.server.shutdown().await;
+    }
+}
