@@ -1,11 +1,11 @@
-//! Releases as GitHub publishes them, and the one artifact of a release
-//! that a binary of a given target is replaced from.
+//! Releases as GitHub publishes them, the binaries they contain, and the one
+//! artifact that a binary of a given target is replaced from.
 //!
 //! Everything is fetched over HTTPS, and a redirect to any other scheme is
 //! refused. An artifact is accepted only if its BLAKE3 digest is the one the
 //! release publishes in `blake3.sum`. A release without that file is refused:
 //! nothing falls back to another digest or to no check.
-use kleya_core::{Error, Result};
+use kleya_core::{Blake3Digest, Error, Result};
 use semver::Version;
 use serde::Deserialize;
 use std::{
@@ -27,6 +27,34 @@ pub const TARGETS: [&str; 3] = [
     "aarch64-unknown-linux-gnu",
     "aarch64-apple-darwin",
 ];
+
+/// One executable a Kleya release publishes, and the Cargo package that
+/// builds it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ReleaseBinary {
+    /// File name of the executable, in the archive and where it is installed.
+    pub binary: &'static str,
+    /// Cargo package. `dist` names the archive and its top directory after it.
+    pub package: &'static str,
+}
+
+const fn built_by(package: &'static str, binary: &'static str) -> ReleaseBinary {
+    ReleaseBinary { binary, package }
+}
+
+/// Every binary a release publishes, `kleya` first. This is the only source
+/// of archive names. CI compares it with what `dist` would publish. Any other
+/// `kleya-*` executable is third-party and is never downloaded or replaced.
+pub const RELEASE_BINARIES: [ReleaseBinary; 6] = [
+    built_by("kleya-cli", KLEYA),
+    built_by("kleya-daemon", "kleyad"),
+    built_by("node-daemon", "kleya-noded"),
+    built_by("space-daemon", "kleya-spaced"),
+    built_by("kleya-node-aws", "kleya-node-aws"),
+    built_by("kleya-enroll-aws", "kleya-enroll-aws"),
+];
+/// The binary that runs the update and is replaced last.
+pub const KLEYA: &str = "kleya";
 const API: &str = "https://api.github.com";
 const JSON_MAX: u64 = 4 * 1024 * 1024;
 const SUMS_MAX: u64 = 64 * 1024;
@@ -52,21 +80,31 @@ fn transport(e: &reqwest::Error) -> Error {
     failed(format!("the release server request {kind}"))
 }
 
-/// The archive `dist` builds for `kleya` on a target.
+/// The table entry of a binary, or nothing for one Kleya does not publish.
 #[must_use]
-pub fn archive(target: &str) -> String {
-    binary_archive("kleya", target)
+pub fn published(binary: &str) -> Option<&'static ReleaseBinary> {
+    RELEASE_BINARIES.iter().find(|b| b.binary == binary)
 }
 
-/// The archive name published for a first-party binary (`kleya`, `kleyad`, `kleya-noded`, etc.).
+impl ReleaseBinary {
+    /// The archive a release publishes for this binary on `target`.
+    #[must_use]
+    pub fn archive(&self, target: &str) -> String {
+        format!("{}-{target}.tar.xz", self.package)
+    }
+
+    /// The path of the executable inside that archive.
+    #[must_use]
+    pub fn member(&self, target: &str) -> String {
+        format!("{}-{target}/{}", self.package, self.binary)
+    }
+}
+
+/// The archive a release publishes for a binary on `target`, or nothing for a
+/// binary Kleya does not publish.
 #[must_use]
-pub fn binary_archive(binary: &str, target: &str) -> String {
-    let pkg = if binary == "kleya" {
-        "kleya-cli"
-    } else {
-        binary
-    };
-    format!("{pkg}-{target}.tar.xz")
+pub fn binary_archive(binary: &str, target: &str) -> Option<String> {
+    published(binary).map(|b| b.archive(target))
 }
 
 /// Refuse a target no release is built for, before anything is fetched.
@@ -129,7 +167,9 @@ impl Release {
         })
     }
 
-    fn asset(&self, name: &str) -> Option<&Asset> {
+    /// The asset of this name.
+    #[must_use]
+    pub fn asset(&self, name: &str) -> Option<&Asset> {
         self.assets.iter().find(|a| a.name == name)
     }
 
@@ -144,6 +184,52 @@ impl Release {
                 self.tag
             ))
         })
+    }
+}
+
+/// The archive a release lists for one binary, with the digest it must have.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Listed {
+    pub binary: &'static ReleaseBinary,
+    pub archive: String,
+    pub blake3: Blake3Digest,
+}
+
+impl Release {
+    /// The archives of `binaries` for `target`, in the same order. Each must
+    /// be an asset of this release and be listed in `sums`, the text of its
+    /// `blake3.sum`. One error names every binary that is not.
+    pub fn archives(
+        &self,
+        sums: &str,
+        target: &str,
+        binaries: &[&'static ReleaseBinary],
+    ) -> Result<Vec<Listed>> {
+        supported(target)?;
+        let mut found = Vec::with_capacity(binaries.len());
+        let mut missing = Vec::new();
+        for &binary in binaries {
+            let archive = binary.archive(target);
+            let digest = self.asset(&archive).and_then(|_| listed(sums, &archive));
+            match digest {
+                Some(digest) => found.push(Listed {
+                    binary,
+                    blake3: Blake3Digest::new(digest)?,
+                    archive,
+                }),
+                None => missing.push(format!("{} ({archive})", binary.binary)),
+            }
+        }
+        if !missing.is_empty() {
+            return Err(failed(format!(
+                "release {} does not contain, or lists no digest for: {}. \
+                 Nothing was installed or replaced",
+                self.tag,
+                missing.join(", ")
+            )));
+        }
+        assert_eq!(found.len(), binaries.len());
+        Ok(found)
     }
 }
 
@@ -332,32 +418,16 @@ impl Source {
         String::from_utf8(body).map_err(|_| failed(format!("{what} is not text")))
     }
 
-    /// The digest the release publishes for one of its assets.
-    async fn digest(&self, release: &Release, name: &str) -> Result<String> {
-        let tag = &release.tag;
-        let text = self.fetch_sums(release).await?;
-        listed(&text, name).ok_or_else(|| {
-            failed(format!(
-                "{SUMS} of release {tag} lists no digest for {name}"
-            ))
-        })
-    }
-
-    /// Download the archive for `kleya` on `target` into `dir` and verify it.
-    pub async fn download(&self, release: &Release, target: &str, dir: &Path) -> Result<PathBuf> {
-        self.download_named(release, &archive(target), target, dir)
-            .await
-    }
-
-    /// Download a named release archive for `target` into `dir` and verify its `blake3.sum` digest.
-    pub async fn download_named(
+    /// Download an archive of `release` into `dir` and keep it only if its
+    /// length is the asset's and its BLAKE3 digest is `expected`, which the
+    /// caller has read from the release's `blake3.sum`.
+    pub async fn download(
         &self,
         release: &Release,
         name: &str,
-        target: &str,
+        expected: &str,
         dir: &Path,
     ) -> Result<PathBuf> {
-        supported(target)?;
         let tag = &release.tag;
         let asset = release
             .asset(name)
@@ -367,10 +437,9 @@ impl Source {
                 "{name} of release {tag} has an unusable size"
             )));
         }
-        let expected = self.digest(release, name).await?;
         let what = format!("{name} of release {tag}");
         let path = dir.join(name);
-        let fetched = self.fetch(asset, &what, &expected, &path).await;
+        let fetched = self.fetch(asset, &what, expected, &path).await;
         if fetched.is_err() {
             let _ = std::fs::remove_file(&path);
         }

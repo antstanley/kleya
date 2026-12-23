@@ -5,8 +5,8 @@ use crate::{
     limits::{IPC_VERSION_V1, ML_KEM_768_CT_B64_LEN, ML_KEM_768_EK_B64_LEN},
     model::{
         identifiers::{
-            AuthorIdentity, Blake3Digest, CommitVcs, IrohEndpointId, LeaseMode, SpaceId, SpaceName,
-            WorkspaceName,
+            AuthorIdentity, Blake3Digest, CommitVcs, IrohEndpointId, KeyId, LeaseMode, SpaceId,
+            SpaceName, WorkspaceName,
         },
         records::{HybridSigningPublicKey, SealedCredentials, SpaceConfig, SpaceGrant},
     },
@@ -134,6 +134,14 @@ pub enum SpaceIpcRequest {
         /// Protocol version (`1`).
         ipc_version: u32,
     },
+    /// Read the access record now. Answered with `ok` once the record `key_id`, or one that
+    /// replaces it, is followed and its keys are held, or the Space is suspended.
+    RefreshAccess {
+        /// Protocol version (`1`).
+        ipc_version: u32,
+        /// Generation of the record that was just stored.
+        key_id: KeyId,
+    },
 }
 
 impl SpaceIpcRequest {
@@ -151,7 +159,8 @@ impl SpaceIpcRequest {
             | Self::SignCommit { ipc_version, .. }
             | Self::VerifyCommit { ipc_version, .. }
             | Self::InstallCreds { ipc_version, .. }
-            | Self::RevokeCreds { ipc_version } => *ipc_version,
+            | Self::RevokeCreds { ipc_version }
+            | Self::RefreshAccess { ipc_version, .. } => *ipc_version,
         }
     }
 

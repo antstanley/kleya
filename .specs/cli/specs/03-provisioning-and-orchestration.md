@@ -1,6 +1,6 @@
 # 03 — Pluggable Provider Provisioning and Cross-Capability Orchestration
 
-**Status:** Draft · **Date:** 2026-12-21 · **Owner:** Ant Stanley · **Scope:** cli
+**Status:** Draft · **Date:** 2026-12-22 · **Owner:** Ant Stanley · **Scope:** cli
 
 `kleya` orchestrates compute provisioning through out-of-process `node-provider/v1` plugins, Core host enrollment through `kleyad`, and cross-capability Space attachment through `kleya-spaced` in one transactional UX without coupling Spaces to compute providers.
 
@@ -15,7 +15,7 @@
   4. Queries the remote `kleya-spaced`'s `(IrohEndpointId, HybridSigningPublicKey, mlkem768_encaps_key)` over `kleyad`'s paired `kleya/core/1` session (`CoreFrame::CapabilityControl` carrying `SpaceIpcRequest::EnrollInfo`), mints a bounded `SpaceGrant` + `ML-KEM-768`-encapsulated subkey bundle, delivers it via `CoreFrame::CapabilityControl` carrying `SpaceIpcRequest::AttachGrant` to mount `~/space/<space>` and attach `ws/<ws>`, and zeroizes root keys in `kleya` memory.
   5. Applies `RemoteMachine`, runs `RemoteJob`, and opens the shell or harness inside `~/space/<space>/ws/<ws>` when `--connect` is requested, then closes the `kleya-node-<p>` plugin cleanly.
 - **Attaching a Space to an existing Node (`kleya space attach <space> --node <handle> --ws <ws>`):** Performs steps 3–4 directly over the paired `kleya/core/1` session via `kleyad.sock` — zero compute provider plugin invocation when `<handle>` matches a paired `HostBinding`.
-- **Graceful Space lease release on termination (`kleya terminate <handle>`):** Before invoking `kleya-node-<p>` `Terminate`, checks whether the Node holds active Space leases in local Space configs; if reachable, requests graceful flush and `ws release` over `kleyad`, invokes `Terminate` on `kleya-node-<p>`, removes `HostBinding` upon authoritative termination confirmation, and records provider-confirmed termination so another host can safely take over any remaining lease.
+- **Graceful Space lease release on termination (`kleya terminate <handle>`):** Before invoking `kleya-node-<p>` `Terminate`, unmounts each Space on the Node over `kleyad`, asks about any that does not confirm it (see [Terminate](../../06-launch-and-connect.md#terminate)), and only then invokes `Terminate` on `kleya-node-<p>`, removes `HostBinding` upon authoritative termination confirmation, and records provider-confirmed termination so another host can safely take over any remaining lease.
 - **Non-cloud Nodes (`bare-metal`, `macos`, `container`):** `kleya node enroll <name> --endpoint <endpoint-id> --fingerprint <hex>` creates and pairs a `HostBinding` directly via `kleyad` without spawning any `kleya-node-<p>` plugin.
 
 ---

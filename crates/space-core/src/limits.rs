@@ -70,12 +70,21 @@ pub const CHUNK_AVG_BYTES: usize = 65_536;
 pub const CHUNK_MAX_BYTES: usize = 262_144;
 /// Fixed plaintext slice size per AEAD-sealed extent block in the local upper store (64 KiB).
 pub const LOCAL_EXTENT_BYTES: usize = 65_536;
+/// Largest file in a Space in bytes (16 GiB).
+///
+/// At the average chunk size its manifest has 262,144 entries, which fit into one snapshot.
+pub const FILE_BYTES_MAX: u64 = 17_179_869_184;
+/// Mode bits a file or directory in a Space can have. Setuid and setgid are not among them.
+pub const MODE_MASK: u32 = 0o1777;
 /// Bundled `.spack` size threshold in bytes (8 MiB).
 pub const PACKLET_TARGET_BYTES: usize = 8_388_608;
 /// Bundled `.spack` hard size ceiling in bytes (16 MiB).
 pub const PACKLET_MAX_BYTES: usize = 16_777_216;
-/// Unencrypted `.spack` framing prefix length (`SPK\x01` + 4-byte BE header len + 32-byte salt).
-pub const PACKLET_PREFIX_BYTES: usize = 40;
+/// Raw byte length of a key generation's `KeyId`.
+pub const KEY_ID_BYTES: usize = 16;
+/// Unencrypted `.spack` framing prefix length (`SPK\x01` + 4-byte BE header len + 32-byte salt
+/// + 16-byte key ID).
+pub const PACKLET_PREFIX_BYTES: usize = 56;
 /// 4-byte magic + version prefix for `.spack` objects.
 pub const PACKLET_MAGIC: [u8; 4] = *b"SPK\x01";
 
@@ -87,6 +96,63 @@ pub const LEASE_HEARTBEAT_SECONDS: u64 = 20;
 pub const LEASE_STRICT_GRACE_SECONDS: u64 = 120;
 /// Stale recovery ceiling on `refs/git_lock.sealed` in seconds.
 pub const GIT_LOCK_TTL_SECONDS: u64 = 15;
+/// Age of the last renewal at which a holder renews `refs/git_lock.sealed`, in seconds.
+pub const GIT_LOCK_RENEW_SECONDS: u64 = 5;
+/// Longest time from the start of a flush to its lease update, in seconds (6 h).
+pub const FLUSH_COMMIT_SECONDS_MAX: u64 = 21_600;
+/// Attempts to commit and confirm one flush.
+pub const FLUSH_COMMIT_ATTEMPTS_MAX: u32 = 3;
+/// Age at which an unreferenced object may be deleted, in seconds (24 h).
+pub const GC_RETENTION_SECONDS: u64 = 86_400;
+/// Lifetime of the `SpaceGrant` minted for one run of `gc` or of a `recover --ws` repair, which
+/// bounds the run, in seconds (4 h).
+pub const GC_GRANT_TTL_SECONDS: u64 = 14_400;
+/// Packlet headers that `kleya space gc` or `kleya space recover` reads at the same time.
+pub const RECOVER_READS_MAX: usize = 32;
+/// Maximum number of lost files listed by one `kleya space recover --ws`.
+pub const RECOVER_LOST_FILES_MAX: usize = 10_000;
+/// Maximum total length of the paths in that list, in bytes (8 MiB).
+pub const RECOVER_LOST_BYTES_MAX: usize = 8_388_608;
+/// Largest accepted difference between a record's timestamp and the store's time, in seconds.
+pub const RECORD_TIME_SKEW_SECONDS: u64 = 300;
+/// Time limit for writing one signed record, including retries, in seconds.
+pub const RECORD_PUT_TIMEOUT_SECONDS: u64 = 60;
+/// Maximum number of workspaces remembered in one host's `lease-marks.json`.
+pub const LEASE_MARKS_MAX: usize = 4_096;
+/// Largest encoded entry in `lease-marks.json` in bytes.
+pub const LEASE_MARK_ENTRY_BYTES_MAX: usize = 256;
+/// Largest `lease-marks.json` a host will read, in bytes (1 MiB).
+pub const LEASE_MARKS_BYTES_MAX: usize = 1_048_576;
+/// Maximum number of copy windows in one `SpaceManifest`.
+pub const STORE_COPIES_MAX: usize = 16;
+/// Longest copy window in seconds (7 days).
+pub const STORE_COPY_WINDOW_SECONDS_MAX: u64 = 604_800;
+/// Maximum number of failing records listed in one `recover-report`.
+pub const RECOVER_FAILURES_MAX: usize = 1_000;
+/// Maximum total length of the object keys listed in one `recover-report`, in bytes (128 KiB).
+///
+/// A listing can hold keys that no Space record would use, so the count alone does not keep
+/// the report below the worker's response limit.
+pub const RECOVER_FAILURE_KEYS_BYTES_MAX: usize = 131_072;
+/// Key generations of one Space: the number of revocations and rotations plus one.
+pub const KEY_GENERATIONS_MAX: usize = 256;
+/// Conflicting access records that one new record replaces.
+pub const ACCESS_BRANCHES_MAX: usize = 8;
+/// Objects under `access-held/` that one command looks at.
+pub const ACCESS_HELD_MAX: usize = 256;
+/// Members to whom one access record carries new keys.
+pub const ACCESS_MEMBERS_MAX: usize = 256;
+/// Last good leases kept in one access record for repair.
+pub const ACCESS_LEASES_MAX: usize = 256;
+/// Largest `access.signed` that is read, in bytes (768 KiB).
+pub const ACCESS_RECORD_BYTES_MAX: usize = 786_432;
+/// Time between two reads of `access.signed` by an attached host, in seconds.
+pub const ACCESS_POLL_SECONDS: u64 = 60;
+/// Attempts to publish an access record, to attach, or to run a request with the current keys,
+/// when another change comes first.
+pub const ACCESS_ATTEMPTS_MAX: u32 = 3;
+/// Time limit for telling hosts about a new access record, in seconds.
+pub const ACCESS_NOTICE_TIMEOUT_SECONDS: u64 = 10;
 /// Window during which offline cold reads return `NFS3ERR_JUKEBOX`.
 pub const COLD_READ_JUKEBOX_SECONDS: u64 = 5;
 /// Hard bound before an unreachable cold chunk returns `NFS3ERR_IO`.
@@ -127,8 +193,20 @@ const _: () = assert!(CHUNK_AVG_BYTES < CHUNK_MAX_BYTES);
 const _: () = assert!(CHUNK_MAX_BYTES < PACKLET_TARGET_BYTES);
 const _: () = assert!(PACKLET_TARGET_BYTES <= PACKLET_MAX_BYTES);
 const _: () = assert!(COLD_READ_JUKEBOX_SECONDS < COLD_READ_TIMEOUT_SECONDS);
+const _: () = assert!(2 * RECORD_PUT_TIMEOUT_SECONDS < RECORD_TIME_SKEW_SECONDS);
+const _: () = assert!(RECORD_TIME_SKEW_SECONDS < STORE_COPY_WINDOW_SECONDS_MAX);
+// Two renewals can fail before the lock may be taken by someone else.
+const _: () = assert!(3 * GIT_LOCK_RENEW_SECONDS <= GIT_LOCK_TTL_SECONDS);
+// What a flush has uploaded is still recent long after its lease names it.
+const _: () = assert!(4 * FLUSH_COMMIT_SECONDS_MAX <= GC_RETENTION_SECONDS);
+const _: () = assert!(LEASE_MARKS_MAX * LEASE_MARK_ENTRY_BYTES_MAX <= LEASE_MARKS_BYTES_MAX);
 const _: () = assert!(LOCAL_EXTENT_BYTES == SINGLE_CHUNK_BYTES_MAX);
-const _: () = assert!(PACKLET_PREFIX_BYTES == 4 + 4 + AEAD_SALT_BYTES);
+const _: () = assert!(FILE_BYTES_MAX.is_multiple_of(LOCAL_EXTENT_BYTES as u64));
+const _: () = assert!(MODE_MASK & 0o6000 == 0);
+const _: () = assert!(PACKLET_PREFIX_BYTES == 4 + 4 + AEAD_SALT_BYTES + KEY_ID_BYTES);
+// A host that polls notices a change before a record it could have signed meanwhile is too old.
+const _: () = assert!(ACCESS_POLL_SECONDS < RECORD_TIME_SKEW_SECONDS);
+const _: () = assert!(ACCESS_BRANCHES_MAX < KEY_GENERATIONS_MAX);
 const _: () = assert!(ML_DSA_65_PUB_BYTES == 1_952 && ML_DSA_65_SIG_BYTES == 3_309);
 const _: () = assert!(ED25519_PUB_BYTES == 32 && ED25519_SIG_BYTES == 64);
 const _: () = assert!(
@@ -154,5 +232,37 @@ mod tests {
         assert_eq!(b64_len(ML_KEM_768_EK_BYTES), ML_KEM_768_EK_B64_LEN);
         assert_eq!(b64_len(ML_KEM_768_CT_BYTES), ML_KEM_768_CT_B64_LEN);
         assert_eq!(b64_len(INLINE_FILE_BYTES_MAX), INLINE_FILE_B64_MAX);
+    }
+
+    #[test]
+    fn lock_renewal_and_flush_time_leave_their_margins() {
+        let renewals = GIT_LOCK_TTL_SECONDS / GIT_LOCK_RENEW_SECONDS;
+        assert!(renewals >= 3, "{renewals}");
+        let flushes = GC_RETENTION_SECONDS / FLUSH_COMMIT_SECONDS_MAX;
+        assert!(flushes >= 4, "{flushes}");
+        // The documentation promises 17 hours for a host that is fenced late.
+        let margin = GC_RETENTION_SECONDS - FLUSH_COMMIT_SECONDS_MAX - RECORD_TIME_SKEW_SECONDS;
+        assert!(margin > 17 * 3_600, "{margin}");
+    }
+
+    #[test]
+    fn manifest_copy_windows_are_bounded_in_number_and_length() {
+        use crate::model::{records::validate_store_copies, StoreCopyWindow};
+        let window = |span: u64| StoreCopyWindow {
+            copied_after: 1_000,
+            copied_before: 1_000 + span,
+        };
+        for (count, accepted) in [(15, true), (16, true), (17, false)] {
+            let windows = vec![window(1); count];
+            assert_eq!(validate_store_copies(&windows).is_ok(), accepted, "{count}");
+        }
+        for (span, accepted) in [(604_799, true), (604_800, true), (604_801, false)] {
+            assert_eq!(window(span).validate().is_ok(), accepted, "{span}");
+        }
+        let reversed = StoreCopyWindow {
+            copied_after: 2,
+            copied_before: 1,
+        };
+        assert!(reversed.validate().is_err());
     }
 }

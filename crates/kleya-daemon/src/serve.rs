@@ -2,25 +2,23 @@
 
 use crate::{
     core_session::DaemonCoreHandler,
+    push,
     supervision::{CapabilitySupervisor, SystemdUnitController},
-    update::Seat,
+    update::{CoreUpdater, Seat},
     LOCAL_REVISION,
 };
 use kleya_core::{AlpnName, Error, Result};
 use kleya_ipc::{resolve_runtime_dir, HostBindingState};
 use kleya_net::{
     identity::{load_host_binding, HostIdentity},
-    parse_endpoint_id,
+    parse_endpoint_id, records,
     router::{BusRouter, BusServer},
     storage,
     transport::{bind_endpoint, build_endpoint_addr, close_endpoint, dial_alpn},
 };
 use std::{
     path::{Path, PathBuf},
-    sync::{
-        atomic::{AtomicBool, Ordering},
-        Arc,
-    },
+    sync::Arc,
     time::Duration,
 };
 use tokio_util::sync::CancellationToken;
@@ -47,7 +45,7 @@ pub struct ServeOptions {
     pub loopback_only: bool,
     /// Optional workstation inactivity timeout override (`None` uses 15m on workstations, disabled on `system_node`).
     pub idle_timeout_override: Option<Duration>,
-    /// Arguments passed to `Seat::restart` (`exec`) after an `FF 4B 55 01` self-update.
+    /// Arguments of the `kleyad` that an `InstallCore` update starts in place of this one.
     pub restart_args: Vec<String>,
 }
 
@@ -73,6 +71,7 @@ pub fn resolve_state_dir(override_dir: Option<&Path>, system_node: bool) -> Resu
 
 /// Print the composite v3 BLAKE3 host fingerprint (`kleya 2026-12-21 host fingerprint v3`)
 /// for an existing durable host identity without silently creating keys.
+#[allow(clippy::print_stdout)] // The fingerprint consists of hexadecimal digits.
 pub fn print_fingerprint(state_dir: Option<&Path>, system_node: bool) -> Result<()> {
     let dir = resolve_state_dir(state_dir, system_node)?;
     let identity = HostIdentity::load_or_create(&dir, false)?;
@@ -123,14 +122,17 @@ pub async fn run_daemon(opts: ServeOptions, cancel: CancellationToken) -> Result
 
     let seat = Seat::current().ok().map(Arc::new);
     if let Some(s) = &seat {
-        s.watch();
+        s.watch()?;
     }
     let lock_guard = storage::lock(&state_dir)?;
     if let Some(s) = &seat {
         s.sweep();
     }
+    push::sweep(&bin_dir);
 
     let identity = Arc::new(load_verified_daemon_identity(&state_dir)?);
+    // Without every record, this kleyad could not tell which endpoints to refuse.
+    let revoked = records::revoked_nodes(&state_dir)?;
     let endpoint = bind_endpoint(
         identity.transport.clone(),
         vec![AlpnName::core_v1().as_bytes().to_vec()],
@@ -143,19 +145,18 @@ pub async fn run_daemon(opts: ServeOptions, cancel: CancellationToken) -> Result
         Arc::clone(&identity),
         LOCAL_REVISION.to_owned(),
     ));
+    router.refuse_nodes(revoked);
     let supervisor = Arc::new(CapabilitySupervisor::new(
         bin_dir.clone(),
         Arc::new(SystemdUnitController {
             user_scope: !opts.system_node,
         }),
     ));
-    let update_ready = Arc::new(AtomicBool::new(false));
+    let updater = seat.map(|s| Arc::new(CoreUpdater::new(s, cancel.clone())));
     let mut handler = DaemonCoreHandler::new(state_dir.clone());
     handler.bin_dir = Some(bin_dir);
     handler.supervisor = Some(supervisor);
-    handler.seat = seat.clone();
-    handler.update_ready = Some(Arc::clone(&update_ready));
-    handler.cancel_on_update = Some(cancel.clone());
+    handler.updater.clone_from(&updater);
     let core_handler = Arc::new(handler);
 
     let has_node_binding = state_dir.join("binding.json").try_exists().unwrap_or(false);
@@ -164,7 +165,6 @@ pub async fn run_daemon(opts: ServeOptions, cancel: CancellationToken) -> Result
             state_dir.join("binding.json"),
             Arc::clone(&router),
             Arc::clone(&core_handler),
-            Arc::clone(&update_ready),
             cancel.clone(),
         )
     });
@@ -200,25 +200,24 @@ pub async fn run_daemon(opts: ServeOptions, cancel: CancellationToken) -> Result
     close_endpoint(&endpoint).await;
     drop(lock_guard);
 
-    if update_ready.load(Ordering::SeqCst) && !opts.restart_args.is_empty() {
-        if let Some(s) = &seat {
-            return Err(s.restart(&opts.restart_args));
+    match updater {
+        Some(u) if u.update_ready() && !opts.restart_args.is_empty() => {
+            Err(u.seat().restart(&opts.restart_args))
         }
+        _ => result,
     }
-    result
 }
 
 fn spawn_node_outbound_loop(
     binding_path: PathBuf,
     router: Arc<BusRouter>,
     handler: Arc<DaemonCoreHandler>,
-    update_ready: Arc<AtomicBool>,
     cancel: CancellationToken,
 ) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         let mut backoff = NODE_RECONNECT_BASE;
         loop {
-            if cancel.is_cancelled() {
+            if cancel.is_cancelled() || handler.update_ready() {
                 return;
             }
             let Ok(Some(mut binding)) = load_host_binding(&binding_path) else {
@@ -247,7 +246,7 @@ fn spawn_node_outbound_loop(
             };
             if let Ok(conn) = dialed {
                 backoff = NODE_RECONNECT_BASE;
-                let outcome = tokio::select! {
+                let ended = tokio::select! {
                     () = cancel.cancelled() => return,
                     res = handler.run_node_core_session(
                         &conn,
@@ -257,10 +256,8 @@ fn spawn_node_outbound_loop(
                         &handler.boot_id,
                     ) => res,
                 };
-                if matches!(outcome, Ok(true)) {
-                    update_ready.store(true, Ordering::SeqCst);
-                    cancel.cancel();
-                    return;
+                if let Err(error) = ended {
+                    tracing::debug!(%error, "kleya/core/1 session with the controller ended");
                 }
             }
 

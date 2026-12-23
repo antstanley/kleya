@@ -73,3 +73,15 @@ fn kleyad_revision_prints_non_empty_ascii() {
     assert!(!rev.is_empty() && rev.len() <= 64);
     assert!(rev.bytes().all(|b| b.is_ascii_graphic()));
 }
+
+#[test]
+fn kleyad_answers_version_with_its_name_and_package_version() {
+    let out = Command::new(env!("CARGO_BIN_EXE_kleyad"))
+        .arg("--version")
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    let line = format!("kleyad {}\n", env!("CARGO_PKG_VERSION"));
+    assert_eq!(String::from_utf8(out.stdout).unwrap(), line);
+}

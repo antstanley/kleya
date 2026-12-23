@@ -1,25 +1,22 @@
 //! `kleya daemon` and `kleya cap` command implementations.
 
 use crate::{
-    bindings::{read_bounded_file, BindingStore},
+    bindings::BindingStore,
     bus::{
         find_trusted_kleyad, resolve_bin_dir, resolve_runtime_paths, stop_local_kleyad, DaemonHalt,
         KleyadBus,
     },
     clap_args::{CapCommand, DaemonCommand},
     envelope::{print_json_list, CapabilityStatus},
-    update,
+    node_update::Payload,
+    output, update,
 };
 use kleya_core::{AlpnName, Blake3Digest, CapabilityName, Error, ParsedConfig, Result};
 use kleya_ipc::{
-    protocol::CAPABILITY_BINARY_BYTES_MAX, verify_trusted_bin_dir, verify_trusted_executable,
-    CapabilityDescriptor, CoreErrorCode, CoreFrame, NodeKind, RemoteCoreOptions, RestartMode,
+    verify_trusted_executable, CapabilityDescriptor, CoreErrorCode, CoreFrame, HostBinding,
+    NodeKind, RemoteCoreOptions, RestartMode,
 };
-use std::{
-    collections::BTreeMap,
-    path::{Path, PathBuf},
-    process::Stdio,
-};
+use std::{collections::BTreeMap, path::Path, process::Stdio};
 use tokio::process::Command;
 use tokio_util::sync::CancellationToken;
 
@@ -48,21 +45,21 @@ pub async fn run_daemon(
             if let Some(mut bus) = KleyadBus::connect_existing(&paths).await? {
                 let info = bus.host_info().await?;
                 let caps = bus.list_capabilities().await?;
-                println!(
+                output::line(format_args!(
                     "running endpoint={} revision={} capabilities={}",
                     info.endpoint_id,
                     info.revision,
                     caps.len()
-                );
+                ))?;
             } else {
-                println!("stopped");
+                output::line("stopped")?;
             }
             Ok(0)
         }
         DaemonCommand::Stop => {
             match stop_local_kleyad(&paths, false).await? {
-                DaemonHalt::Stopped => println!("stopped local kleyad"),
-                DaemonHalt::Absent => println!("local kleyad is not running"),
+                DaemonHalt::Stopped => output::line("stopped local kleyad")?,
+                DaemonHalt::Absent => output::line("local kleyad is not running")?,
                 DaemonHalt::Busy => {
                     return Err(Error::Io(std::io::Error::other(
                         "local kleyad did not exit within 5 seconds",
@@ -74,7 +71,7 @@ pub async fn run_daemon(
         DaemonCommand::Fingerprint => {
             if let Some(mut bus) = KleyadBus::connect_existing(&paths).await? {
                 let info = bus.host_info().await?;
-                println!("{}", info.fingerprint);
+                output::line(info.fingerprint)?;
                 return Ok(0);
             }
             let bin_dir = resolve_bin_dir(cfg)?;
@@ -91,12 +88,23 @@ pub async fn run_daemon(
                     "kleyad fingerprint exited unsuccessfully",
                 )));
             }
-            let text = String::from_utf8(out.stdout)
-                .map_err(|_| Error::Io(std::io::Error::other("non-UTF-8 kleyad fingerprint")))?;
-            print!("{text}");
+            output::line(parse_fingerprint(&out.stdout)?)?;
             Ok(0)
         }
     }
+}
+
+/// The digest that `kleyad fingerprint` prints. The operator compares it by eye, so nothing else
+/// is shown in its place.
+fn parse_fingerprint(stdout: &[u8]) -> Result<Blake3Digest> {
+    std::str::from_utf8(stdout)
+        .ok()
+        .and_then(|text| Blake3Digest::new(text.strip_suffix('\n').unwrap_or(text)).ok())
+        .ok_or_else(|| {
+            Error::Io(std::io::Error::other(
+                "kleyad fingerprint did not print a fingerprint",
+            ))
+        })
 }
 
 /// Dispatch `kleya cap [list | enable | disable | update] [--node HANDLE]`.
@@ -116,28 +124,22 @@ pub async fn run_cap(
                 print_json_list(&items)?;
             } else {
                 for item in items {
-                    println!(
-                        "{}\tinstalled={}\tenabled={}\trunning={}\talpn={}\trevision={}",
-                        item.capability,
-                        item.installed,
-                        item.enabled,
-                        item.running,
-                        item.alpn.as_ref().map_or("-", AlpnName::as_str),
-                        item.revision.as_deref().unwrap_or("-"),
-                    );
+                    let alpn = item.alpn.as_ref().map_or("-", AlpnName::as_str);
+                    let revision = item.revision.as_deref().unwrap_or("-");
+                    output::row(&[
+                        &item.capability,
+                        &format_args!("installed={}", item.installed),
+                        &format_args!("enabled={}", item.enabled),
+                        &format_args!("running={}", item.running),
+                        &format_args!("alpn={alpn}"),
+                        &format_args!("revision={revision}"),
+                    ])?;
                 }
             }
             Ok(0)
         }
         CapCommand::Enable { capability, node } => {
-            let cap = CapabilityName::new(capability)?;
-            if let Some(handle) = node.as_deref() {
-                enable_remote_capability(cfg, handle, &cap, cancel).await?;
-                println!("enabled capability '{cap}' on {handle}");
-            } else {
-                let path = install_local_capability(cfg, &cap, cancel).await?;
-                println!("enabled capability '{cap}' ({})", path.display());
-            }
+            enable_capability(cfg, capability, node.as_deref(), cancel).await?;
             Ok(0)
         }
         CapCommand::Disable {
@@ -148,30 +150,114 @@ pub async fn run_cap(
             let cap = CapabilityName::new(capability)?;
             if let Some(handle) = node.as_deref() {
                 disable_remote_capability(cfg, handle, &cap).await?;
-                println!("disabled capability '{cap}' on {handle}");
+                output::line(format_args!("disabled capability '{cap}' on {handle}"))?;
             } else {
                 disable_local_capability(&cap, force).await?;
-                println!("disabled capability '{cap}' locally");
+                output::line(format_args!("disabled capability '{cap}' locally"))?;
             }
             Ok(0)
         }
         CapCommand::Update { capability, node } => {
-            let targets: Vec<CapabilityName> = match capability {
-                Some(raw) => vec![CapabilityName::new(raw)?],
-                None => cfg.enabled_capabilities.clone(),
-            };
-            for cap in targets {
-                if let Some(handle) = node.as_deref() {
-                    enable_remote_capability(cfg, handle, &cap, cancel).await?;
-                    println!("updated capability '{cap}' on {handle}");
-                } else {
-                    let path = install_local_capability(cfg, &cap, cancel).await?;
-                    println!("updated capability '{cap}' ({})", path.display());
-                }
+            let targets = update_targets(cfg, capability)?;
+            if let Some(handle) = node.as_deref() {
+                update_remote_capabilities(cfg, handle, &targets, cancel).await?;
+            } else {
+                update_local_capabilities(cfg, &targets, cancel).await?;
             }
             Ok(0)
         }
     }
+}
+
+async fn update_local_capabilities(
+    cfg: &ParsedConfig,
+    caps: &[CapabilityName],
+    cancel: &CancellationToken,
+) -> Result<()> {
+    let bin_dir = resolve_bin_dir(cfg)?;
+    // Every one is updated, whether or not anybody reads this.
+    let mut shown = Ok(());
+    for cap in caps {
+        let name = capability_binary_name(cap);
+        let done = update::update_binary(&name, &bin_dir, cancel).await?;
+        let path = bin_dir.join(name);
+        shown = shown.and(output::line(format_args!(
+            "capability '{cap}': {done} ({})",
+            path.display()
+        )));
+    }
+    shown
+}
+
+/// Enable a capability on the Node `node` names, or on this host.
+async fn enable_capability(
+    cfg: &ParsedConfig,
+    capability: String,
+    node: Option<&str>,
+    cancel: &CancellationToken,
+) -> Result<()> {
+    let cap = CapabilityName::new(capability)?;
+    let name = local_binary_name(&cap)?;
+    if let Some(handle) = node {
+        enable_remote_capability(cfg, handle, &cap, cancel).await?;
+        output::line(format_args!("enabled capability '{cap}' on {handle}"))?;
+    } else {
+        let bin_dir = resolve_bin_dir(cfg)?;
+        let done = update::enable_binary(&name, &bin_dir, cancel).await?;
+        let path = bin_dir.join(name);
+        output::line(format_args!(
+            "enabled capability '{cap}': {done} ({})",
+            path.display()
+        ))?;
+    }
+    Ok(())
+}
+
+/// Whether Kleya releases contain the daemon of this capability.
+fn is_first_party(cap: &CapabilityName) -> bool {
+    KNOWN_CAPABILITIES.contains(&cap.as_str())
+}
+
+/// The name of the capability's daemon. A capability Kleya does not know may
+/// not take the name of a release binary, as `node` would that of `nodes`.
+fn local_binary_name(cap: &CapabilityName) -> Result<String> {
+    let name = capability_binary_name(cap);
+    if !is_first_party(cap) && update::release::published(&name).is_some() {
+        return Err(Error::ConfigInvalid {
+            reason: format!("there is no capability '{cap}': {name} belongs to another one"),
+        });
+    }
+    Ok(name)
+}
+
+/// The capabilities to update: the one named, which must be one Kleya
+/// publishes, or every enabled one. A third-party one among those is skipped.
+fn update_targets(cfg: &ParsedConfig, named: Option<String>) -> Result<Vec<CapabilityName>> {
+    if let Some(raw) = named {
+        let cap = CapabilityName::new(raw)?;
+        if !is_first_party(&cap) {
+            return Err(Error::ConfigInvalid {
+                reason: format!(
+                    "Kleya does not publish capability '{cap}', so it cannot update it"
+                ),
+            });
+        }
+        return Ok(vec![cap]);
+    }
+    let (ours, others): (Vec<_>, Vec<_>) = cfg
+        .enabled_capabilities
+        .iter()
+        .cloned()
+        .partition(is_first_party);
+    for cap in others {
+        output::hint(format_args!(
+            "skipped capability '{cap}': Kleya does not publish it"
+        ));
+    }
+    if ours.is_empty() {
+        output::hint("no enabled capability is one Kleya publishes");
+    }
+    Ok(ours)
 }
 
 /// Build local `CapabilityStatus` inventory by merging `kleyad` registrations and `bin_dir`.
@@ -198,15 +284,10 @@ pub async fn list_local_capabilities(cfg: &ParsedConfig) -> Result<Vec<Capabilit
 
     let mut out = Vec::with_capacity(by_cap.len());
     for (cap, running_desc) in by_cap {
-        let bin_name = capability_binary_name(&cap);
-        let candidate = bin_dir.join(&bin_name);
-        let verified = if bin_dir.exists() && candidate.exists() {
-            verify_trusted_bin_dir(&bin_dir)
-                .and_then(|()| verify_trusted_executable(&bin_dir, &bin_name))
-                .ok()
-        } else {
-            None
-        };
+        // One that has the name of another capability's binary is not installed.
+        let verified = local_binary_name(&cap)
+            .and_then(|name| verify_trusted_executable(&bin_dir, &name))
+            .ok();
         let enabled = cfg.enabled_capabilities.contains(&cap) || running_desc.is_some();
         out.push(CapabilityStatus {
             capability: cap,
@@ -226,13 +307,7 @@ async fn list_remote_capabilities(
     cfg: &ParsedConfig,
     handle: &str,
 ) -> Result<Vec<CapabilityStatus>> {
-    let store = BindingStore::open_default()?;
-    let binding = store
-        .resolve(handle)?
-        .ok_or_else(|| Error::InstanceNotFound {
-            name: handle.to_owned(),
-            region: "local-bindings".into(),
-        })?;
+    let binding = BindingStore::open_default()?.resolve_trusted(handle)?;
     let paths = resolve_runtime_paths()?;
     let mut bus = KleyadBus::connect_or_start(cfg, &paths).await?;
     let reply = bus
@@ -259,21 +334,6 @@ async fn list_remote_capabilities(
     }
 }
 
-async fn install_local_capability(
-    cfg: &ParsedConfig,
-    cap: &CapabilityName,
-    cancel: &CancellationToken,
-) -> Result<PathBuf> {
-    let bin_dir = resolve_bin_dir(cfg)?;
-    let bin_name = capability_binary_name(cap);
-    let dest = bin_dir.join(&bin_name);
-    if dest.exists() {
-        verify_trusted_bin_dir(&bin_dir)?;
-        return verify_trusted_executable(&bin_dir, &bin_name);
-    }
-    update::install_named_binary(&bin_name, &bin_dir, cancel).await
-}
-
 /// Check whether an executable payload matches the target Node OS (`ELF` for Linux,
 /// `Mach-O` for macOS, or `#!` interpreter scripts in cross-platform tests).
 #[must_use]
@@ -293,6 +353,20 @@ pub(crate) fn binary_matches_node_kind(bytes: &[u8], kind: NodeKind) -> bool {
     }
 }
 
+/// The trusted binary of `cap` in `bin_dir`, checked for a Node of this kind,
+/// or why it cannot be pushed.
+fn local_push(
+    bin_dir: &Path,
+    cap: &CapabilityName,
+    kind: NodeKind,
+) -> std::result::Result<Payload, String> {
+    let name = capability_binary_name(cap);
+    Payload::installed(bin_dir, &name, kind)
+        .map_err(|reason| format!("cannot push '{}': {reason}", bin_dir.join(&name).display()))
+}
+
+/// Enable a capability on a Node, after pushing the local binary if there is
+/// one the Node can run. If there is none, say so on stderr.
 async fn enable_remote_capability(
     cfg: &ParsedConfig,
     handle: &str,
@@ -300,83 +374,106 @@ async fn enable_remote_capability(
     cancel: &CancellationToken,
 ) -> Result<()> {
     let store = BindingStore::open_default()?;
-    let mut binding = store
-        .resolve(handle)?
-        .ok_or_else(|| Error::InstanceNotFound {
-            name: handle.to_owned(),
-            region: "local-bindings".into(),
-        })?;
-    let paths = resolve_runtime_paths()?;
-    let mut bus = KleyadBus::connect_or_start(cfg, &paths).await?;
-
-    // Push the local capability binary only when it is verified and matches the target Node OS.
-    let bin_dir = resolve_bin_dir(cfg)?;
-    let bin_name = capability_binary_name(cap);
-    let local_bin = bin_dir.join(&bin_name);
-    let max_bin = usize::try_from(CAPABILITY_BINARY_BYTES_MAX).unwrap_or(usize::MAX);
-    if local_bin.exists() {
-        if let Ok(verified_path) = verify_trusted_executable(&bin_dir, &bin_name) {
-            let bytes = read_bounded_file(&verified_path, max_bin)?;
-            if !bytes.is_empty() && binary_matches_node_kind(&bytes, binding.node_kind) {
-                let digest = Blake3Digest::from_bytes(blake3::hash(&bytes).as_bytes());
-                let restart_mode = if cap.as_str() == "spaces" {
-                    RestartMode::StageOnly
-                } else {
-                    RestartMode::RestartUnit
-                };
-                let install_frame = CoreFrame::InstallCapability {
-                    capability: cap.clone(),
-                    size: bytes.len() as u64,
-                    blake3: digest,
-                    revision: crate::bus::LOCAL_REVISION.to_owned(),
-                    restart_mode,
-                };
-                let opts = RemoteCoreOptions {
-                    install_binary_path: Some(verified_path.display().to_string()),
-                    ..RemoteCoreOptions::default()
-                };
-                let fut = bus.remote_core_with_options(binding.clone(), install_frame, opts);
-                let (updated, reply) = tokio::select! {
-                    biased;
-                    () = cancel.cancelled() => return Err(Error::UserAborted),
-                    res = fut => res?,
-                };
-                if let Some(b) = updated {
-                    if b != binding {
-                        store.save(&b, None)?;
-                        binding = b;
-                    }
-                }
-                if let CoreFrame::Error { code, reason } = reply {
-                    return Err(map_core_error(code, &reason));
-                }
-            }
-        }
+    let mut binding = store.resolve_trusted(handle)?;
+    let push = local_push(&resolve_bin_dir(cfg)?, cap, binding.node_kind);
+    if let Err(reason) = &push {
+        output::hint(format_args!("no binary was pushed to {handle}: {reason}"));
     }
+    let mut bus = KleyadBus::connect_or_start(cfg, &resolve_runtime_paths()?).await?;
+    push_and_enable(&mut bus, &store, &mut binding, cap, push.ok(), cancel).await
+}
 
-    let enable_frame = CoreFrame::EnableCapability {
+/// Push the local binary of every capability to a Node and enable it. Nothing
+/// is sent unless there is a binary the Node can run for each of them.
+async fn update_remote_capabilities(
+    cfg: &ParsedConfig,
+    handle: &str,
+    caps: &[CapabilityName],
+    cancel: &CancellationToken,
+) -> Result<()> {
+    let store = BindingStore::open_default()?;
+    let mut binding = store.resolve_trusted(handle)?;
+    let bin_dir = resolve_bin_dir(cfg)?;
+    let mut ready = Vec::with_capacity(caps.len());
+    for cap in caps {
+        let push = local_push(&bin_dir, cap, binding.node_kind).map_err(|reason| {
+            Error::ConfigInvalid {
+                reason: format!("nothing was sent to {handle}: {reason}"),
+            }
+        })?;
+        ready.push((cap, push));
+    }
+    if ready.is_empty() {
+        return Ok(());
+    }
+    let mut bus = KleyadBus::connect_or_start(cfg, &resolve_runtime_paths()?).await?;
+    // Every one is updated, whether or not anybody reads this.
+    let mut shown = Ok(());
+    for (cap, push) in ready {
+        push_and_enable(&mut bus, &store, &mut binding, cap, Some(push), cancel).await?;
+        let line = format!("updated capability '{cap}' on {handle}");
+        shown = shown.and(output::line(line));
+    }
+    shown
+}
+
+async fn push_and_enable(
+    bus: &mut KleyadBus,
+    store: &BindingStore,
+    binding: &mut HostBinding,
+    cap: &CapabilityName,
+    push: Option<Payload>,
+    cancel: &CancellationToken,
+) -> Result<()> {
+    if let Some(push) = push {
+        let install = CoreFrame::InstallCapability {
+            capability: cap.clone(),
+            size: push.size,
+            blake3: push.blake3,
+            revision: crate::bus::LOCAL_REVISION.to_owned(),
+            restart_mode: if cap.as_str() == "spaces" {
+                RestartMode::StageOnly
+            } else {
+                RestartMode::RestartUnit
+            },
+        };
+        let options = RemoteCoreOptions {
+            install_binary_path: Some(push.path.display().to_string()),
+            ..RemoteCoreOptions::default()
+        };
+        remote_change(bus, store, binding, install, options, cancel).await?;
+    }
+    let enable = CoreFrame::EnableCapability {
         capability: cap.clone(),
         instance: "default".into(),
     };
+    let options = RemoteCoreOptions::default();
+    remote_change(bus, store, binding, enable, options, cancel).await
+}
+
+/// Send one frame that changes a Node, and keep the binding if it changed.
+async fn remote_change(
+    bus: &mut KleyadBus,
+    store: &BindingStore,
+    binding: &mut HostBinding,
+    frame: CoreFrame,
+    options: RemoteCoreOptions,
+    cancel: &CancellationToken,
+) -> Result<()> {
     let (updated, reply) = tokio::select! {
         biased;
         () = cancel.cancelled() => return Err(Error::UserAborted),
-        res = bus.remote_core_with_options(
-            binding.clone(),
-            enable_frame,
-            RemoteCoreOptions::default(),
-        ) => res?,
+        res = bus.remote_core_with_options(binding.clone(), frame, options) => res?,
     };
-    if let Some(b) = updated {
-        if b != binding {
-            store.save(&b, None)?;
-        }
+    if let Some(updated) = updated.filter(|updated| updated != binding) {
+        store.save(&updated, None)?;
+        *binding = updated;
     }
     match reply {
         CoreFrame::Ok => Ok(()),
         CoreFrame::Error { code, reason } => Err(map_core_error(code, &reason)),
         _ => Err(Error::Io(std::io::Error::other(
-            "unexpected CoreFrame reply to EnableCapability",
+            "unexpected CoreFrame reply to a capability change",
         ))),
     }
 }
@@ -394,11 +491,9 @@ async fn disable_local_capability(cap: &CapabilityName, force: bool) -> Result<(
                 force,
                 offline: false,
             };
-            let _ = crate::bus::send_unix_ipc::<_, space_core::model::SpaceIpcResponse>(
-                Path::new(&desc.control_socket),
-                &req,
-            )
-            .await;
+            let reply = crate::bus::ask_space(Path::new(&desc.control_socket), &req).await?;
+            // A Space that is still mounted has to stay registered.
+            crate::space::expect_space_ok(&desc.instance, None, reply)?;
         }
         let _ = bus
             .request(&kleya_ipc::BusRequest::UnregisterCapability {
@@ -415,13 +510,7 @@ async fn disable_remote_capability(
     handle: &str,
     cap: &CapabilityName,
 ) -> Result<()> {
-    let store = BindingStore::open_default()?;
-    let binding = store
-        .resolve(handle)?
-        .ok_or_else(|| Error::InstanceNotFound {
-            name: handle.to_owned(),
-            region: "local-bindings".into(),
-        })?;
+    let binding = BindingStore::open_default()?.resolve_trusted(handle)?;
     let paths = resolve_runtime_paths()?;
     let mut bus = KleyadBus::connect_or_start(cfg, &paths).await?;
     let reply = bus

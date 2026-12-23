@@ -43,7 +43,11 @@
         "node_pqc": { "$ref": "https://kleya.dev/schemas/canonical-types.schema.json#/$defs/Blake3Digest" },
         "pairing_key": { "$ref": "https://kleya.dev/schemas/canonical-types.schema.json#/$defs/Blake3Digest" },
         "enrollment": { "enum": ["secret", "fingerprint"] },
-        "state": { "enum": ["pending", "paired", "revoked"] }
+        "state": { "enum": ["pending", "paired", "revoked"] },
+        "revoke_acknowledged": {
+          "type": "boolean",
+          "description": "Controller record only. True once the Node answered CoreFrame::Revoke with ok. Absent means false."
+        }
       },
       "dependentRequired": {
         "node_pqc": ["pairing_key"],
@@ -80,6 +84,10 @@
             }
           },
           "then": { "required": ["delivery_key"] }
+        },
+        {
+          "if": { "required": ["revoke_acknowledged"], "properties": { "revoke_acknowledged": { "const": true } } },
+          "then": { "properties": { "state": { "const": "revoked" } } }
         }
       ]
     },
@@ -102,6 +110,11 @@
         },
         "provider_config": { "type": ["object", "null"] },
         "install_binary_path": { "type": ["string", "null"], "minLength": 1 },
+        "allow_revision_mismatch": {
+          "type": "boolean",
+          "default": false,
+          "description": "Admit a paired Node of another build revision. Valid only with the frames park and install-core."
+        },
         "direct_addrs": {
           "type": "array",
           "items": { "type": "string", "minLength": 1 }
@@ -265,6 +278,25 @@
             "frame": { "$ref": "#/$defs/CoreFrame" },
             "options": { "$ref": "#/$defs/RemoteCoreOptions" }
           }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["kind", "binding"],
+          "properties": {
+            "kind": { "const": "revoke-host" },
+            "binding": { "$ref": "#/$defs/HostBinding" }
+          }
+        },
+        {
+          "type": "object",
+          "description": "Reports that a capability authenticated the peer of an incoming capability-e2e session.",
+          "additionalProperties": false,
+          "required": ["kind", "session_id"],
+          "properties": {
+            "kind": { "const": "session-authenticated" },
+            "session_id": { "type": "string", "minLength": 1 }
+          }
         }
       ]
     },
@@ -333,15 +365,30 @@
         {
           "type": "object",
           "additionalProperties": false,
-          "required": ["kind", "frame"],
+          "required": ["kind", "frame", "node_revision"],
           "properties": {
             "kind": { "const": "remote-core-reply" },
             "frame": { "$ref": "#/$defs/CoreFrame" },
+            "node_revision": { "type": "string", "minLength": 1, "maxLength": 64 },
             "binding": {
               "anyOf": [
                 { "type": "null" },
                 { "$ref": "#/$defs/HostBinding" }
               ]
+            }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["kind", "binding", "closed_sessions"],
+          "properties": {
+            "kind": { "const": "host-revoked" },
+            "binding": { "$ref": "#/$defs/HostBinding" },
+            "closed_sessions": {
+              "type": "integer",
+              "minimum": 0,
+              "description": "Connections to the revoked endpoint that this request closed."
             }
           }
         },
@@ -462,7 +509,7 @@
           "properties": {
             "kind": { "const": "error" },
             "code": { "enum": ["invalid", "unauthorized", "not-found", "io"] },
-            "reason": { "type": "string", "minLength": 1 }
+            "reason": { "$ref": "https://kleya.dev/schemas/canonical-types.schema.json#/$defs/RemoteReason" }
           }
         },
         {
@@ -476,6 +523,17 @@
             "blake3": { "$ref": "https://kleya.dev/schemas/canonical-types.schema.json#/$defs/Blake3Digest" },
             "revision": { "type": "string", "minLength": 1, "maxLength": 64 },
             "restart_mode": { "enum": ["restart-unit", "stage-only"] }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["kind", "size", "blake3", "revision"],
+          "properties": {
+            "kind": { "const": "install-core" },
+            "size": { "type": "integer", "minimum": 1, "maximum": 268435456 },
+            "blake3": { "$ref": "https://kleya.dev/schemas/canonical-types.schema.json#/$defs/Blake3Digest" },
+            "revision": { "type": "string", "minLength": 1, "maxLength": 64 }
           }
         },
         {

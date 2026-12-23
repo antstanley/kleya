@@ -8,13 +8,14 @@
 //! - runs a post-quantum (`ML-KEM-768`) inner tunnel over `kleyad` byte streams,
 //!   bound to the outer session's channel binding, and mutually verifies
 //!   `SpaceGrant`s before any chunk, snapshot, or control frame flows;
-//! - serves the Space through a loopback `NFSv3` server whose lifetime is
-//!   independent of the `kleyad` connection;
+//! - serves the mounted Space to the user who runs it, through an `NFSv3` server
+//!   whose lifetime is independent of the `kleyad` connection;
 //! - answers the owner-only capability control socket
 //!   (`<run>/caps/spaces/<space>.sock`) and `CapabilityControl` frames
 //!   forwarded by `kleyad`;
 //! - offers a one-shot, unmounted `worker` mode (`init`, `gc`,
-//!   `verify-commit`) so the CLI never links the S3 or metadata stacks.
+//!   `recover`, `members`, `revoke`, `rotate-keys`, `verify-commit`) so the CLI never
+//!   links the S3 or metadata stacks.
 //!
 //! The crate intentionally links no peer-to-peer transport and no compute
 //! provider SDK: every network byte goes through `kleyad`.
@@ -25,15 +26,26 @@
 // Module-qualified names (`mesh::MeshConfig`) read better than shortened ones.
 #![allow(clippy::module_name_repetitions)]
 
+pub mod access;
+pub mod attestations;
 pub mod bus;
+mod complete;
 pub mod content;
+mod gc;
+mod git_lock;
 pub mod hydrate;
 pub mod ipc;
+pub mod lease_marks;
 pub mod limits;
 pub mod mesh;
+pub mod os_mount;
+mod packlets;
 pub mod records;
+pub mod recover;
+mod repair;
 pub mod run;
 pub mod service;
 pub mod snapshot_sync;
+pub mod store_time;
 pub mod wire;
 pub mod worker;

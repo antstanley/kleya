@@ -1,20 +1,22 @@
 //! Real Linux kernel `mount -t nfs` + `git worktree` + `jj workspace` integration test.
 //!
 //! Runs automatically on Linux hosts with passwordless `sudo mount.nfs` (e.g. EC2 builders)
-//! and skips cleanly when unavailable.
-#![allow(clippy::unwrap_used, clippy::expect_used)]
+//! and skips when unavailable, except in CI. `kernel_mount.rs` checks who may use a mount.
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::print_stderr)]
 
 #[cfg(target_os = "linux")]
 mod linux_e2e {
     use space_core::{
         crypto::{
             random_bytes, sign_commit_signing_cert, sign_commit_sshsig_and_attest,
-            HybridSigningKeyPair,
+            HybridSigningKeyPair, SpaceDomainKeys,
         },
-        model::{AuthorIdentity, CommitVcs, IrohEndpointId, SpaceName, WorkspaceName},
+        fakes::first_access,
+        model::{AuthorIdentity, CommitVcs, IrohEndpointId, KeyId, SpaceName, WorkspaceName},
     };
     use space_nfs::{
-        mount_space, unmount_space, ColdReadPolicy, EncryptedLocalStore, NfsServer,
+        limits::OS_UNMOUNT_TIMEOUT_SECONDS, mount_space, unmount_space, ColdReadPolicy,
+        EncryptedLocalStore, MountRequest, NfsEndpoint, NfsServer, NfsServerHandle,
         OfflineChunkHydrator, SpaceVfs,
     };
     use std::{
@@ -22,7 +24,10 @@ mod linux_e2e {
         path::{Path, PathBuf},
         process::Command,
         sync::Arc,
+        time::Duration,
     };
+
+    const UNMOUNT_LIMIT: Duration = Duration::from_secs(OS_UNMOUNT_TIMEOUT_SECONDS);
 
     struct MountGuard {
         mountpoint: PathBuf,
@@ -31,7 +36,7 @@ mod linux_e2e {
     impl Drop for MountGuard {
         fn drop(&mut self) {
             let _ = Command::new("sudo")
-                .args(["-n", "umount", "-l"])
+                .args(["-n", "umount", "-f", "-l"])
                 .arg(&self.mountpoint)
                 .status();
         }
@@ -79,10 +84,26 @@ mod linux_e2e {
         false
     }
 
+    /// Serve `vfs`, and mount it with the kernel's client as the daemon does.
+    async fn mount(vfs: &Arc<SpaceVfs>, mountpoint: &Path) -> (NfsServerHandle, MountGuard) {
+        let server = NfsServer::bind(NfsEndpoint::LoopbackTcp, Arc::clone(vfs)).await;
+        let server = server.unwrap();
+        let request = MountRequest {
+            space: vfs.space_name(),
+            token: server.export_token(),
+            mountpoint,
+        };
+        mount_space(server.address(), request).await.unwrap();
+        server.activate().await.unwrap();
+        let mountpoint = mountpoint.to_path_buf();
+        (server, MountGuard { mountpoint })
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     #[allow(clippy::too_many_lines)]
     async fn linux_nfs_mount_posix_git_worktree_and_jj_workspace() {
         if !can_mount_nfs() {
+            assert!(std::env::var_os("CI").is_none(), "CI must be able to mount");
             eprintln!("skipping linux_nfs_mount test (no passwordless sudo or mount.nfs)");
             return;
         }
@@ -128,16 +149,12 @@ mod linux_e2e {
             None,
         )
         .unwrap();
-        vfs.update_allowed_signers(std::slice::from_ref(&cert))
+        let keys = SpaceDomainKeys::derive_from_master(&[1; 32], KeyId::FIRST);
+        let access = first_access(&keys);
+        vfs.update_allowed_signers(std::slice::from_ref(&cert), access.revocations())
             .unwrap();
 
-        let server = NfsServer::bind_loopback(Arc::clone(&vfs)).await.unwrap();
-        mount_space(server.port(), &space_name, &mountpoint)
-            .await
-            .unwrap();
-        let _guard = MountGuard {
-            mountpoint: mountpoint.clone(),
-        };
+        let (server, _guard) = mount(&vfs, &mountpoint).await;
 
         // Run all blocking kernel-NFS POSIX / git / jj calls on a dedicated blocking thread
         // so the Tokio NFSv3 server tasks always make forward progress.
@@ -262,11 +279,12 @@ mod linux_e2e {
             assert!(log_out.contains("initial commit over loopback NFSv3"));
 
             // 5. Real `jj` colocated repo & `jj workspace add` if `jj` is installed on host!
-            if Command::new("jj")
+            let jj_works = Command::new("jj")
                 .arg("--version")
                 .status()
-                .is_ok_and(|s| s.success())
-            {
+                .is_ok_and(|s| s.success());
+            assert!(jj_works || std::env::var_os("CI").is_none(), "CI needs jj");
+            if jj_works {
                 let jj_ws_root = mp_for_test.join("ws/dev-jj");
                 let jj_primary = jj_ws_root.join("primary");
                 let jj_secondary = jj_ws_root.join("secondary");
@@ -329,7 +347,9 @@ mod linux_e2e {
         .await
         .unwrap();
 
-        unmount_space(&mountpoint, false).await.unwrap();
+        unmount_space(&mountpoint, false, UNMOUNT_LIMIT)
+            .await
+            .unwrap();
         server.shutdown().await;
     }
 }

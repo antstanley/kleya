@@ -157,6 +157,36 @@ pub async fn unregister(sockets: &KleyadSockets, space: &SpaceName) -> Result<()
     }
 }
 
+/// Tell `kleyad` that the peer of an inbound session is authenticated, so that it raises the
+/// receive limits of the connection. Fails if `kleyad` has closed the session meanwhile.
+pub async fn report_authenticated(sockets: &KleyadSockets, session_id: &str) -> Result<()> {
+    let mut client = BusClient::connect(&sockets.control, &capability_hello())
+        .await
+        .map_err(|e| bus_err(&e))?;
+    let request = BusRequest::SessionAuthenticated {
+        session_id: session_id.to_owned(),
+    };
+    match client.request(&request).await.map_err(|e| bus_err(&e))? {
+        BusResponse::Ok => Ok(()),
+        other => Err(unexpected(&other)),
+    }
+}
+
+/// Close inbound sessions on `kleyad`. Those that it has closed already are skipped.
+pub async fn close_sessions(sockets: &KleyadSockets, session_ids: Vec<String>) -> Result<()> {
+    if session_ids.is_empty() {
+        return Ok(());
+    }
+    let mut client = BusClient::connect(&sockets.control, &capability_hello())
+        .await
+        .map_err(|e| bus_err(&e))?;
+    for session_id in session_ids {
+        let request = BusRequest::CloseSession { session_id };
+        client.request(&request).await.map_err(|e| bus_err(&e))?;
+    }
+    Ok(())
+}
+
 /// Outbound `kleya/space/1` QUIC session owned by a dedicated bus connection.
 pub struct DialedSession {
     client: BusClient,

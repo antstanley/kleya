@@ -1,6 +1,6 @@
 # 12 — Remote service
 
-**Status:** Deprecated · **Date:** 2026-12-21 · **Owner:** Ant Stanley · **Scope:** Repo-wide
+**Status:** Deprecated · **Date:** 2026-12-22 · **Owner:** Ant Stanley · **Scope:** Repo-wide
 
 This monolithic single-binary service specification is superseded by [`core/README.md`](core/README.md) (`kleyad` networking, post-quantum `kleya/core/1` enrollment, ALPN capability bus, and updates) and [`nodes/README.md`](nodes/README.md) (`kleya-noded` machine settings, jobs, process I/O, terminals, file copy, and `node-provider/v1` compute plugins). Retained for historical reference only.
 
@@ -16,7 +16,7 @@ Prior to the modular capability refactor (`2026-12-21`), `kleya-cli` bundled bot
 
 ### Updating the service
 
-Remote `kleyad` self-update probation (`FF 4B 55 01`) and `CoreFrame::InstallCapability` capability binary updates now live in [`core/specs/04-supervision-and-updates.md`](core/specs/04-supervision-and-updates.md) and [`cli/specs/02-capability-lifecycle.md`](cli/specs/02-capability-lifecycle.md).
+Remote `kleyad` updates (`CoreFrame::InstallCore`) with probation rollback and `CoreFrame::InstallCapability` capability binary updates now live in [`core/specs/04-supervision-and-updates.md`](core/specs/04-supervision-and-updates.md) and [`cli/specs/02-capability-lifecycle.md`](cli/specs/02-capability-lifecycle.md).
 
 ---
 

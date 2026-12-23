@@ -1,8 +1,8 @@
 # 05 — Bootstrap Rendering
 
-**Status:** Draft · **Date:** 2026-12-21 · **Owner:** Ant Stanley · **Scope:** Repo-wide
+**Status:** Draft · **Date:** 2026-12-22 · **Owner:** Ant Stanley · **Scope:** Repo-wide
 
-Cloud Node bootstrap rendering produces the user-data script executed via `cloud-init` on first boot. Shared script assets (`setup_devbox.sh.j2`, `ghostty.terminfo`, `service.sh`, `install_service.sh`) are embedded via `include_str!` in [`crates/kleya-bootstrap-assets/`](../crates/kleya-bootstrap-assets/), pure template rendering and gzip/base64 encoding live in [`crates/kleya-core/src/bootstrap/`](../crates/kleya-core/src/bootstrap/), and AWS EC2 Amazon Linux 2023 bootstrap assembly lives inside [`crates/kleya-node-aws/src/bootstrap.rs`](../crates/kleya-node-aws/src/bootstrap.rs).
+Cloud Node bootstrap rendering produces the user-data script executed via `cloud-init` on first boot. Shared script assets (`setup_devbox.sh.j2`, `ghostty.terminfo`, `service.sh`, `install_service.sh`, `restart_rule.sh`) are embedded via `include_str!` in [`crates/kleya-bootstrap-assets/`](../crates/kleya-bootstrap-assets/), pure template rendering and gzip/base64 encoding live in [`crates/kleya-core/src/bootstrap/`](../crates/kleya-core/src/bootstrap/), and AWS EC2 Amazon Linux 2023 bootstrap assembly lives inside [`crates/kleya-node-aws/src/bootstrap.rs`](../crates/kleya-node-aws/src/bootstrap.rs).
 
 ---
 
@@ -17,15 +17,31 @@ Cloud Node bootstrap rendering produces the user-data script executed via `cloud
 
 ## Embedded assets
 
-[`crates/kleya-bootstrap-assets/src/lib.rs`](../crates/kleya-bootstrap-assets/src/lib.rs) embeds `SETUP_TEMPLATE` (`setup_devbox.sh.j2`), `GHOSTTY_TERMINFO` (`ghostty.terminfo`), `SERVICE_GUARD` (`service.sh`), and `SERVICE_INSTALL` (`install_service.sh`) via `include_str!`. A non-empty assertion test guards the embedded constants.
+[`crates/kleya-bootstrap-assets/src/lib.rs`](../crates/kleya-bootstrap-assets/src/lib.rs) embeds `SETUP_TEMPLATE` (`setup_devbox.sh.j2`), `GHOSTTY_TERMINFO` (`ghostty.terminfo`), `SERVICE_GUARD` (`service.sh`), `SERVICE_INSTALL` (`install_service.sh`), and `RESTART_RULE_INSTALL` (`restart_rule.sh`) via `include_str!`. A non-empty assertion test guards the embedded constants.
 
 ---
 
 ## Template body
 
-Bootstrap rendering is owned by each compute provider plugin (for AWS EC2, `kleya-node-aws` rendering Amazon Linux 2023 user data) embedding a shared Node installation snippet from `kleya-bootstrap-assets`. The Node install step creates `/opt/kleya/bin` owned by the development user (`ec2-user` on AL2023), installs the verified `kleyad`, `kleya-noded`, and `kleya` binaries there (plus `kleya-enroll-aws` when `--enrollment secret` is selected, and `kleya-spaced` + `nfs-utils` when Spaces is enabled), links `/usr/local/bin/kleya` to `/opt/kleya/bin/kleya`, writes `/usr/local/libexec/kleyad-restore` and `/usr/local/libexec/kleyad-unconfirmed`, and enables two independent systemd units: `kleyad.service` (`ExecStart=/opt/kleya/bin/kleyad serve --system-node`) and `kleya-noded.service` (`ExecStart=/opt/kleya/bin/kleya-noded serve --system-node`), plus `kleya-spaced@.service` template support when Spaces is enabled. Neither restore hook runs as root. **Ownership.** Keeping `/opt/kleya/bin` writable by `ec2-user` introduces no new privilege boundary only because `ec2-user` has passwordless `sudo` on AL2023 boxes; if passwordless `sudo` is ever removed, installation must move to a root-owned verified installer helper.
+Bootstrap rendering is owned by each compute provider plugin (for AWS EC2, `kleya-node-aws` rendering Amazon Linux 2023 user data) embedding a shared Node installation snippet from `kleya-bootstrap-assets`. The Node install step creates `/opt/kleya/bin` owned by the development user (`ec2-user` on AL2023), installs the verified `kleyad`, `kleya-noded`, and `kleya` binaries there (plus `kleya-enroll-aws` when `--enrollment secret` is selected, and `kleya-spaced` + `nfs-utils` when Spaces is enabled), links `/usr/local/bin/kleya` to `/opt/kleya/bin/kleya`, writes `/usr/local/libexec/kleyad-restore` and `/usr/local/libexec/kleyad-unconfirmed`, installs the [restart rule](#restart-rule), and enables two independent systemd units: `kleyad.service` (`ExecStart=/opt/kleya/bin/kleyad serve --system-node`) and `kleya-noded.service` (`ExecStart=/opt/kleya/bin/kleya-noded serve --system-node`), plus `kleya-spaced@.service` template support when Spaces is enabled. Neither restore hook runs as root. **Ownership.** Keeping `/opt/kleya/bin` writable by `ec2-user` introduces no new privilege boundary only because `ec2-user` has passwordless `sudo` on AL2023 boxes; if passwordless `sudo` is ever removed, installation must move to a root-owned verified installer helper. The restart rule adds nothing to this, because it runs only `/usr/bin/systemctl` as root and the units it restarts run as `ec2-user`.
 
 The [embedded template](../crates/kleya-bootstrap-assets/assets/setup_devbox.sh.j2) installs zsh, GitHub CLI, tmux, Rust, Node, jj, Python, uv, Claude Code, and optionally `xterm-ghostty` terminfo via `tic`.
+
+### Restart rule
+
+`kleyad` runs as `ec2-user`, and systemd does not let that account restart a system unit. Amazon Linux 2023 has `sudo` and no polkit, so the script installs a sudo rule, `/etc/sudoers.d/90-kleya-restart`, owned by root with mode `0440`, before it starts the units:
+
+```text
+ec2-user ALL=(root) NOPASSWD: /usr/bin/systemctl ^restart -- kleya-[a-z][a-z0-9-]{0,31}d(@[a-z0-9][a-z0-9-]{0,62})?[.]service$
+```
+
+- **What it allows.** `systemctl restart -- UNIT` as root, for one unit named `kleya-<cap>d.service` or `kleya-<cap>d@<instance>.service`. `<cap>` has the grammar of `CapabilityName` and `<instance>` that of `SpaceName`. A restart starts a stopped unit. A unit that does not exist cannot be started, and creating one takes root. An instance of an installed template, such as `kleya-spaced@.service`, can be started under any valid name, and runs as `ec2-user`.
+- **What it does not allow.** Every other action (`start`, `stop`, `enable`, `disable`, `mask`, `reload`, `edit`), option and argument, `kleyad.service`, more than one unit, and any name with a space, slash or glob character. sudo compares the whole argument list with the anchored expression, and resets the environment.
+- **Whom it allows.** The account, not the program. sudo cannot tell `kleyad` from another process of `ec2-user`, so a job that runs as `ec2-user` can restart the same units. It could already end those daemons, which run under its own account.
+- **What else the account may do.** The stock image also gives `ec2-user` passwordless sudo for everything (`/etc/sudoers.d/90-cloud-init-users`). The rule does not restrict that. It keeps restarts working where that right is removed, and it documents the only one that `kleyad` uses. Mounting a Space needs `mount` and `umount` through sudo in addition.
+- **Check.** `visudo -cqf` accepts the file before it is installed. If it does not, the bootstrap fails, because a broken file could disable sudo.
+
+[`04-supervision-and-updates.md`](core/specs/04-supervision-and-updates.md#rights-to-control-units) describes how `kleyad` uses the rule.
 
 ---
 
@@ -45,7 +61,7 @@ Empty inputs fail with `ConfigInvalid`; oversized scripts fail with `Error::User
 
 ## Override semantics
 
-Legacy SSH template rendering and passthrough overrides are removed. For cloud Node launches, the active `kleya-node-<provider>` plugin renders per-instance bootstrap user data retaining the 16 KiB gzip wire cap (`USER_DATA_GZIP_BYTES_MAX`) where applicable. Pass only public inputs: controller public `EndpointId`, enrollment mode, public delivery key identifier (for `secret` mode), enabled capability list, and unique public launch nonce. `kleya-node-aws` installs the matching Linux binaries (`kleyad`, `kleya-noded`, `kleya`, optional `kleya-enroll-aws`, optional `kleya-spaced`) from pinned `https://` or `s3://` URLs (`s3://` requires `--enrollment secret`), verifies them on first boot with Amazon Linux's built-in `sha256sum -c` against pinned digests (all post-boot updates and `kleya cap` installs verify `blake3.sum` via `kleyad`), masks OpenSSH daemon/socket units, and enables `kleyad.service` and `kleya-noded.service` without blocking `cloud-final`. Fail closed on missing artifacts or failed verification. Never embed machine files, job contents, grants, or private keys.
+Legacy SSH template rendering and passthrough overrides are removed. For cloud Node launches, the active `kleya-node-<provider>` plugin renders per-instance bootstrap user data retaining the 16 KiB gzip wire cap (`USER_DATA_GZIP_BYTES_MAX`) where applicable. Pass only public inputs: controller public `EndpointId`, enrollment mode, public delivery key identifier (for `secret` mode), enabled capability list, and unique public launch nonce. `kleya-node-aws` installs the matching Linux binaries (`kleyad`, `kleya-noded`, `kleya`, optional `kleya-enroll-aws`, optional `kleya-spaced`) from pinned `https://` or `s3://` URLs (`s3://` requires `--enrollment secret`), verifies them on first boot with Amazon Linux's built-in `sha256sum -c` against pinned digests (all post-boot updates and `kleya cap` installs verify `blake3.sum` via `kleyad`), masks OpenSSH daemon/socket units, and enables `kleyad.service` and `kleya-noded.service` without blocking `cloud-final`. Fail closed on missing artifacts or failed verification. Never embed machine files, job contents, grants, or private keys. `kleyad.service` sets `MemoryMax=50%`, so a fault that exhausts memory restarts `kleyad` and does not take down the Node. It also sets `RuntimeDirectoryPreserve=restart`, because `/run/kleya` holds the control sockets of the other daemons, which do not restart with `kleyad`.
 
 ---
 
@@ -72,7 +88,7 @@ NodeLaunchSpec + [providers.aws] ─▶ kleya-node-aws Launch RPC
 
 **Assumptions**
 
-- For `kleya-node-aws`, the target OS is Amazon Linux 2023 with `dnf`, `sudo`, `sha256sum`, `systemd`, and `tic` from `ncurses`.
+- For `kleya-node-aws`, the target OS is Amazon Linux 2023 with `dnf`, `sudo` 1.9.10 or later (which introduced regular expressions in rules), `sha256sum`, `systemd`, and `tic` from `ncurses`.
 - Cloud-init executes user data once on first boot; post-boot software updates travel through `kleyad` (`kleya/core/1`).
 
 **Decisions**
@@ -80,6 +96,10 @@ NodeLaunchSpec + [providers.aws] ─▶ kleya-node-aws Launch RPC
 - *Embed user-data and terminfo assets in `kleya-bootstrap-assets`.* **Share pure template assets across compute provider plugins without network fetches during rendering.**
 - *Maximum gzip compression (level 9).* **The 16 KiB EC2 compressed cap is the binding constraint.**
 - *Snapshot rendered bootstrap scripts with `insta`.* **Any unintended change to the first-boot shell script fails CI immediately.**
+
+- *sudo rule instead of polkit.* **Use what the image has.** polkit could compare the unit, the action and even the calling service, but it is not on the image, and a package would be one more thing to install and update on every Node. Naming the calling service would not add a boundary either, because the account that runs `kleyad` can replace the `kleyad` binary.
+- *Regular expression instead of a wildcard.* **Anchor the whole argument list.** A `*` in a sudo rule also matches spaces and slashes, so it would admit further units and options.
+- *All capability services in one rule.* **Do not list the units.** Every `kleya-<cap>d` service follows one naming scheme, and a capability added later needs no change on existing Nodes.
 
 **Open questions**
 

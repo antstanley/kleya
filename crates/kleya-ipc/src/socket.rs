@@ -3,11 +3,17 @@
 
 use crate::paths::{ensure_private_dir, socket_path_fits};
 use crate::protocol::StreamClaimToken;
-use kleya_core::{Error, Result};
+use kleya_core::{
+    limits::{ACCEPT_RETRY_DELAY_MAX_MS, ACCEPT_RETRY_DELAY_MIN_MS},
+    Error, Result,
+};
 use std::{
-    fs, io,
+    fs,
+    future::Future,
+    io,
     os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt},
     path::{Path, PathBuf},
+    time::Duration,
 };
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
@@ -16,6 +22,8 @@ use tokio::{
 
 /// Upper fallback bound when `/dev/fd` cannot be read during startup descriptor cleanup.
 const FD_SCAN_MAX: i32 = 4096;
+const ACCEPT_RETRY_DELAY_MIN: Duration = Duration::from_millis(ACCEPT_RETRY_DELAY_MIN_MS);
+const ACCEPT_RETRY_DELAY_MAX: Duration = Duration::from_millis(ACCEPT_RETRY_DELAY_MAX_MS);
 
 fn io_err(msg: &str) -> Error {
     Error::Io(io::Error::other(msg))
@@ -99,13 +107,34 @@ impl PrivateUnixListener {
 
     /// Accept the next same-UID peer connection, silently dropping peers that disconnect
     /// before credentials are read or that fail UID verification.
-    pub async fn accept(&self) -> Result<UnixStream> {
-        loop {
-            let (stream, _) = self.listener.accept().await?;
-            if verify_peer_uid(&stream).is_ok() {
-                return Ok(stream);
+    ///
+    /// A failed `accept` is logged and tried again after a pause, so a caller has no error to
+    /// handle. Cancelling this future loses no client.
+    pub async fn accept(&self) -> UnixStream {
+        let accept = || async { Ok(self.listener.accept().await?.0) };
+        accept_trusted(accept, |stream| verify_peer_uid(stream).is_ok()).await
+    }
+}
+
+/// Call `accept` until it yields a stream that is `trusted`. Pauses after an error, twice as long
+/// after each further one, up to [`ACCEPT_RETRY_DELAY_MAX`].
+async fn accept_trusted<S, F: Future<Output = io::Result<S>>>(
+    mut accept: impl FnMut() -> F,
+    trusted: impl Fn(&S) -> bool,
+) -> S {
+    let mut pause = ACCEPT_RETRY_DELAY_MIN;
+    loop {
+        match accept().await {
+            Ok(stream) if trusted(&stream) => return stream,
+            Ok(_) => pause = ACCEPT_RETRY_DELAY_MIN,
+            Err(error) => {
+                let retry_ms = pause.as_millis();
+                tracing::warn!(%error, retry_ms, "cannot accept a local client; trying again");
+                tokio::time::sleep(pause).await;
+                pause = (pause * 2).min(ACCEPT_RETRY_DELAY_MAX);
             }
         }
+        debug_assert!(pause >= ACCEPT_RETRY_DELAY_MIN && pause <= ACCEPT_RETRY_DELAY_MAX);
     }
 }
 
@@ -160,7 +189,7 @@ mod tests {
         assert_eq!(meta.mode() & 0o777, 0o600);
 
         let server = async {
-            let mut s = listener.accept().await?;
+            let mut s = listener.accept().await;
             let mut buf = [0u8; 4];
             s.read_exact(&mut buf).await?;
             s.write_all(&buf).await?;
@@ -199,6 +228,45 @@ mod tests {
         let _listener = PrivateUnixListener::bind(sock_path.clone())?;
         fs::set_permissions(&sock_path, fs::Permissions::from_mode(0o660))?;
         assert!(connect_verified(&sock_path).await.is_err());
+        Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn failed_accepts_are_retried_after_growing_pauses() {
+        // `None` is a failure, `Some(false)` a client of another user.
+        let script = |failures: usize| {
+            let failed = std::iter::repeat_n(None, failures);
+            failed.chain([Some(false), None, Some(true)])
+        };
+        for (failures, waited_ms) in [(0, 50), (1, 100), (5, 1_600), (6, 2_600), (8, 4_600)] {
+            let mut results = script(failures);
+            let started = tokio::time::Instant::now();
+            let accept = || {
+                let next = results.next().unwrap();
+                std::future::ready(next.ok_or_else(|| io::Error::other("no descriptors left")))
+            };
+            assert!(accept_trusted(accept, |own_user| *own_user).await);
+            assert_eq!(
+                started.elapsed().as_millis(),
+                waited_ms,
+                "{failures} failures"
+            );
+            assert_eq!(results.next(), None);
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn accept_can_be_cancelled_during_the_pause_without_losing_a_client() -> Result<()> {
+        let tmp = tempfile::tempdir_in("/tmp")?;
+        let path = tmp.path().join("run").join("kleyad.sock");
+        let listener = PrivateUnixListener::bind(path.clone())?;
+        let _client = UnixStream::connect(&path).await?;
+        let failing = || async { Err::<UnixStream, _>(io::Error::other("no descriptors left")) };
+        let paused = accept_trusted(failing, |_| true);
+        let cut = tokio::time::timeout(ACCEPT_RETRY_DELAY_MIN / 2, paused).await;
+        assert!(cut.is_err());
+        let accepted = tokio::time::timeout(ACCEPT_RETRY_DELAY_MIN, listener.accept()).await;
+        assert!(accepted.is_ok());
         Ok(())
     }
 }

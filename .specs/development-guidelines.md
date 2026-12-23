@@ -1,6 +1,6 @@
 # Development guidelines
 
-**Status:** Draft · **Date:** 2026-12-21 · **Owner:** Ant Stanley · **Scope:** Repo-wide
+**Status:** Draft · **Date:** 2026-12-22 · **Owner:** Ant Stanley · **Scope:** Repo-wide
 
 Rust contributions follow Tiger Style. These rules apply across all workspace crates.
 [Architecture](architecture-principles.md) defines ownership. [Testing](08-testing.md) records actual coverage mechanisms.
@@ -82,6 +82,11 @@ Avoid production unwrap, expect, panic, todo, unimplemented and dbg calls.
 Explain any exception, including a statically checked regular expression.
 Keep unsafe operations out of domain code.
 
+In `kleya-cli`, print only through [`output.rs`](../crates/kleya-cli/src/output.rs). Pass each list column to `row` as its own field and never put a tab or line feed in a message.
+Keep received text unchanged in errors and records; it is escaped when printed.
+Clippy denies `print!`, `println!`, `eprint!`, `eprintln!` and the standard streams of `std` and Tokio in every crate ([`Cargo.toml`](../Cargo.toml), [`clippy.toml`](../clippy.toml)).
+Outside `output.rs`, allow one of them only on the smallest function or statement that needs it, and say there why the text is safe: a program's own revision, a reply that another program parses, or text already wrapped in `Escaped` or `EscapedWriter`.
+
 ### Naming
 
 Use UpperCamelCase for types, snake_case for functions and modules, and SCREAMING_SNAKE_CASE for constants.
@@ -101,8 +106,12 @@ Explain invariants, side effects and errors on public APIs. Update contracts, ex
 
 ## Repository hygiene
 
-Keep Cargo.lock aligned with dependency changes. Exclude credentials, private keys, build artifacts
-and local config. Never log secrets, private key material, or unredacted session grant values.
+Commit `Cargo.lock` with every change to a manifest, including adding or removing a workspace crate.
+The CI `test` job and every release job that compiles run `cargo metadata --locked` before any other Cargo
+or `dist` command and fail if the file is stale. The order matters, because an unlocked command repairs the file silently.
+`cargo update --workspace` refreshes the workspace entries. Review any third-party version it changes.
+
+Exclude credentials, private keys, build artifacts and local config. Never log secrets, private key material, or unredacted session grant values.
 
 Keep every specification under [`.specs/`](README.md). Put proposals in [changes/](changes/).
 When a proposal lands, fold the outcome into the relevant pages. For withdrawals, record
@@ -121,7 +130,8 @@ Report exact checks run, gaps and residual state. Never suppress a failing check
 - The configured pre-push checks are `cargo fmt --all -- --check`,
   `cargo clippy --workspace --all-targets --all-features -- -D warnings` and
   `cargo nextest run --workspace --no-fail-fast`.
-- [CI](../.github/workflows/ci.yml) runs workspace tests, formatting and Clippy,
+- [CI](../.github/workflows/ci.yml) checks that `Cargo.lock` is current and that the release binary table
+  matches `dist manifest`, and runs workspace tests, formatting and Clippy,
   `cargo deny check` and `cargo llvm-cov nextest --workspace --fail-under-lines 50`.
   Skill packaging and the Windows session bridge have workflows of their own, run when their inputs change. Floci is non-blocking.
 - Review affected terminal journeys and document any verification gaps. For documentation changes,
@@ -138,7 +148,11 @@ Report exact checks run, gaps and residual state. Never suppress a failing check
 - *Style.* **Retained Tiger Style.** Resource creation and partial failure require explicit control flow.
 - *Scope.* **Kept Rust as the language standard and jj as the preferred workflow.** This matches the workspace and contributor direction.
 - *Enforcement.* **Separated review from automation.** Lefthook defines only pre-push checks.
+- *Lockfile check.* **One `cargo metadata --locked` first, instead of `--locked` on every command.** Once it has passed, no later command in the job has a reason to change the file. The pre-push hook does not repeat it, because by then an unlocked command has usually repaired the working copy that the hook would read.
+- *Lockfile check in a release.* **Run it through `github-build-setup`, not `plan-jobs`.** In the workflow `dist` generates, `host` neither waits for plan jobs nor looks at their result, and it accepts skipped builds, so a failed plan job would not stop a release.
+- *Archive names.* **Checked in CI and again in the release.** CI stops a wrong table before it is tagged. The release step stops a release that lost an archive, whatever the reason.
 
 **Open questions**
 
+- Should `scripts/check-release-glibc.sh` cover all six Linux archives? It reads only `kleya-cli`, although every binary promises the glibc 2.34 floor. A binary that needs more would fail its `--version` check and block updates on Amazon Linux 2023.
 - Should automation check commit subjects, paired assertions or the 70-line convention? None has a dedicated repository gate.

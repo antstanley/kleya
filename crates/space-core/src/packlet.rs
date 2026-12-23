@@ -4,7 +4,8 @@
 //! - Bytes `0..4`: magic/version `b"SPK\x01"`
 //! - Bytes `4..8`: big-endian `u32` `header_frame_len`
 //! - Bytes `8..40`: 32-byte random `object_salt`
-//! - Bytes `40..(40 + header_frame_len)`: AEAD-sealed zstd-compressed CBOR [`PackletHeader`]
+//! - Bytes `40..56`: 16-byte `key_id` of the generation whose `k_obj_root` sealed the object
+//! - Bytes `56..(56 + header_frame_len)`: AEAD-sealed zstd-compressed CBOR [`PackletHeader`]
 //!   (nonce = 12-byte BE counter `0`)
 //! - Subsequent frames: independently AEAD-sealed zstd-compressed chunk frames (`entries[i]`
 //!   at `frame_offset..(frame_offset + frame_len)` using nonce = 12-byte BE counter `i + 1`).
@@ -17,11 +18,12 @@ use crate::{
     },
     error::{Result, SpaceError},
     limits::{
-        AEAD_SALT_BYTES, AEAD_TAG_BYTES, CHUNK_MAX_BYTES, PACKLET_HEADER_DECOMPRESSED_BYTES_MAX,
-        PACKLET_MAGIC, PACKLET_MAX_BYTES, PACKLET_PREFIX_BYTES,
+        AEAD_SALT_BYTES, AEAD_TAG_BYTES, CHUNK_MAX_BYTES, KEY_ID_BYTES,
+        PACKLET_HEADER_DECOMPRESSED_BYTES_MAX, PACKLET_MAGIC, PACKLET_MAX_BYTES,
+        PACKLET_PREFIX_BYTES,
     },
     merkle::decompress_zstd_bounded,
-    model::{Blake3Digest, PackletHeader, PackletIndexEntry},
+    model::{Blake3Digest, KeyId, PackletHeader, PackletIndexEntry},
 };
 use std::collections::BTreeMap;
 
@@ -57,13 +59,22 @@ pub fn compute_packlet_blake3(
     Blake3Digest::from_bytes(*hasher.finalize().as_bytes())
 }
 
+/// What selects the key of one packlet: its random salt and its key generation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SealedUnder {
+    /// Random salt of the object, which is also part of the associated data.
+    pub salt: [u8; AEAD_SALT_BYTES],
+    /// Key generation. It is not part of any associated data: a changed one selects another key.
+    pub key_id: KeyId,
+}
+
 /// Encoded `.spack` artifact ready for S3 upload at `packlets/<packlet_blake3>.spack`.
 #[derive(Debug, Clone)]
 pub struct EncodedPacklet {
     /// Deterministic packlet identity.
     pub packlet_blake3: Blake3Digest,
-    /// Per-packlet random salt stored in bytes `8..40`.
-    pub object_salt: [u8; AEAD_SALT_BYTES],
+    /// Salt and key generation stored in bytes `8..56`.
+    pub sealed_under: SealedUnder,
     /// Decrypted header table suitable for caching in local `redb`.
     pub header: PackletHeader,
     /// Complete `.spack` object bytes.
@@ -140,7 +151,7 @@ impl PackletBuilder {
             });
         }
         let object_salt: [u8; AEAD_SALT_BYTES] = random_bytes()?;
-        let k_obj = keys.derive_object_key(&object_salt);
+        let k_obj = keys.derive_object_key(&keys.key_id, &object_salt)?;
         let digests: Vec<Blake3Digest> = self.chunks.keys().copied().collect();
         let packlet_blake3 = compute_packlet_blake3(&object_salt, &digests);
 
@@ -168,6 +179,7 @@ impl PackletBuilder {
         bytes.extend_from_slice(&PACKLET_MAGIC);
         bytes.extend_from_slice(&header_frame_len.to_be_bytes());
         bytes.extend_from_slice(&object_salt);
+        bytes.extend_from_slice(keys.key_id.as_bytes());
         assert_eq!(bytes.len(), PACKLET_PREFIX_BYTES);
         bytes.extend_from_slice(&sealed_header);
         for (idx, (_, _, frame)) in sealed_frames.into_iter().enumerate() {
@@ -177,7 +189,10 @@ impl PackletBuilder {
         assert_eq!(bytes.len(), total_len);
         Ok(EncodedPacklet {
             packlet_blake3,
-            object_salt,
+            sealed_under: SealedUnder {
+                salt: object_salt,
+                key_id: keys.key_id,
+            },
             header,
             bytes,
         })
@@ -281,11 +296,12 @@ fn solve_packlet_header(
     })
 }
 
-/// Parse the 40-byte unencrypted `.spack` prefix (`magic`, `header_frame_len`, `object_salt`).
-pub fn parse_prefix(prefix: &[u8]) -> Result<(u32, [u8; AEAD_SALT_BYTES])> {
+/// Parse the 56-byte unencrypted `.spack` prefix (`magic`, `header_frame_len`, `object_salt`,
+/// `key_id`).
+pub fn parse_prefix(prefix: &[u8]) -> Result<(u32, SealedUnder)> {
     if prefix.len() < PACKLET_PREFIX_BYTES {
         return Err(SpaceError::Crypto {
-            reason: "packlet prefix shorter than 40 bytes".into(),
+            reason: format!("packlet prefix shorter than {PACKLET_PREFIX_BYTES} bytes"),
         });
     }
     if prefix[0..4] != PACKLET_MAGIC {
@@ -299,22 +315,26 @@ pub fn parse_prefix(prefix: &[u8]) -> Result<(u32, [u8; AEAD_SALT_BYTES])> {
             reason: "invalid .spack header_frame_len".into(),
         });
     }
-    let mut object_salt = [0u8; AEAD_SALT_BYTES];
-    object_salt.copy_from_slice(&prefix[8..PACKLET_PREFIX_BYTES]);
-    Ok((header_frame_len, object_salt))
+    let mut salt = [0u8; AEAD_SALT_BYTES];
+    let mut key_id = [0u8; KEY_ID_BYTES];
+    let (salt_bytes, id_bytes) = prefix[8..PACKLET_PREFIX_BYTES].split_at(AEAD_SALT_BYTES);
+    salt.copy_from_slice(salt_bytes);
+    key_id.copy_from_slice(id_bytes);
+    let key_id = KeyId::from_bytes(key_id);
+    Ok((header_frame_len, SealedUnder { salt, key_id }))
 }
 
-/// Decrypt, decompress, and validate the [`PackletHeader`] from bytes `40..(40 + header_frame_len)`.
+/// Decrypt, decompress, and validate the [`PackletHeader`] from bytes `56..(56 + header_frame_len)`.
 pub fn decode_header(
     keys: &SpaceDomainKeys,
-    object_salt: &[u8; AEAD_SALT_BYTES],
+    sealed_under: &SealedUnder,
     header_frame_bytes: &[u8],
 ) -> Result<PackletHeader> {
-    let k_obj = keys.derive_object_key(object_salt);
+    let k_obj = keys.derive_object_key(&sealed_under.key_id, &sealed_under.salt)?;
     let compressed = open_aead(
         &k_obj,
         &frame_nonce(0),
-        &header_aad(object_salt),
+        &header_aad(&sealed_under.salt),
         header_frame_bytes,
     )?;
     let cbor = decompress_zstd_bounded(
@@ -366,7 +386,7 @@ pub fn decode_header(
             max: PACKLET_MAX_BYTES,
         });
     }
-    let expected_packlet_b3 = compute_packlet_blake3(object_salt, &digests);
+    let expected_packlet_b3 = compute_packlet_blake3(&sealed_under.salt, &digests);
     if expected_packlet_b3 != header.packlet_blake3 {
         return Err(SpaceError::IntegrityMismatch {
             expected: expected_packlet_b3.to_hex(),
@@ -382,7 +402,7 @@ pub fn decode_header(
 /// and that `blake3(plaintext) == expected_entry.chunk`.
 pub fn decode_chunk_frame(
     keys: &SpaceDomainKeys,
-    object_salt: &[u8; AEAD_SALT_BYTES],
+    sealed_under: &SealedUnder,
     entry_index: usize,
     expected_entry: &PackletIndexEntry,
     frame_bytes: &[u8],
@@ -397,9 +417,9 @@ pub fn decode_chunk_frame(
             ),
         });
     }
-    let k_obj = keys.derive_object_key(object_salt);
+    let k_obj = keys.derive_object_key(&sealed_under.key_id, &sealed_under.salt)?;
     let nonce = frame_nonce((entry_index as u64) + 1);
-    let aad = chunk_aad(object_salt, &expected_entry.chunk);
+    let aad = chunk_aad(&sealed_under.salt, &expected_entry.chunk);
     let compressed = open_aead(&k_obj, &nonce, &aad, frame_bytes)?;
     let plaintext = zstd::bulk::decompress(&compressed, expected_entry.uncompressed_len as usize)
         .map_err(|e| SpaceError::Compression {
@@ -432,14 +452,14 @@ pub struct DecodedPacklet {
 
 /// Decode an entire `.spack` object into its header and verified `(digest, plaintext)` pairs.
 pub fn decode_full_packlet(keys: &SpaceDomainKeys, bytes: &[u8]) -> Result<DecodedPacklet> {
-    let (header_frame_len, object_salt) = parse_prefix(bytes)?;
+    let (header_frame_len, sealed_under) = parse_prefix(bytes)?;
     let hdr_end = PACKLET_PREFIX_BYTES + (header_frame_len as usize);
     if bytes.len() < hdr_end {
         return Err(SpaceError::Crypto {
             reason: "packlet truncated inside header frame".into(),
         });
     }
-    let header = decode_header(keys, &object_salt, &bytes[PACKLET_PREFIX_BYTES..hdr_end])?;
+    let header = decode_header(keys, &sealed_under, &bytes[PACKLET_PREFIX_BYTES..hdr_end])?;
     let mut chunks = Vec::with_capacity(header.entries.len());
     for (idx, entry) in header.entries.iter().enumerate() {
         let start = usize::try_from(entry.frame_offset).map_err(|_| SpaceError::Validation {
@@ -456,7 +476,7 @@ pub fn decode_full_packlet(keys: &SpaceDomainKeys, bytes: &[u8]) -> Result<Decod
                 reason: "packlet truncated inside chunk frame".into(),
             });
         }
-        let plain = decode_chunk_frame(keys, &object_salt, idx, entry, &bytes[start..end])?;
+        let plain = decode_chunk_frame(keys, &sealed_under, idx, entry, &bytes[start..end])?;
         chunks.push((entry.chunk, plain));
     }
     Ok(DecodedPacklet { header, chunks })
@@ -468,7 +488,7 @@ mod tests {
 
     #[test]
     fn packlet_supports_single_chunk_range_decryption_and_rejects_tampering() {
-        let keys = SpaceDomainKeys::derive_from_master(&[0x5A; 32]);
+        let keys = SpaceDomainKeys::derive_from_master(&[0x5A; 32], KeyId::FIRST);
         let c1 = b"first chunk payload for range test".repeat(200);
         let c2 = b"second chunk payload with distinct bytes".repeat(300);
         let c3 = b"third chunk payload".repeat(150);
@@ -494,18 +514,18 @@ mod tests {
         let end = start + (entry.frame_len as usize);
         let range_bytes = &encoded.bytes[start..end];
         let hydrated =
-            decode_chunk_frame(&keys, &encoded.object_salt, idx, entry, range_bytes).unwrap();
+            decode_chunk_frame(&keys, &encoded.sealed_under, idx, entry, range_bytes).unwrap();
         assert_eq!(hydrated, c2);
 
         // Wrong frame counter nonce must fail AEAD authentication.
         assert!(
-            decode_chunk_frame(&keys, &encoded.object_salt, idx + 1, entry, range_bytes).is_err()
+            decode_chunk_frame(&keys, &encoded.sealed_under, idx + 1, entry, range_bytes).is_err()
         );
 
         // Bit-flip tampering must fail AEAD authentication.
         let mut tampered = range_bytes.to_vec();
         tampered[0] ^= 0x01;
-        assert!(decode_chunk_frame(&keys, &encoded.object_salt, idx, entry, &tampered).is_err());
+        assert!(decode_chunk_frame(&keys, &encoded.sealed_under, idx, entry, &tampered).is_err());
 
         // Full decode also succeeds.
         let decoded = decode_full_packlet(&keys, &encoded.bytes).unwrap();

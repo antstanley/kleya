@@ -43,16 +43,80 @@ jobs:
         with:
           toolchain: 1.100.1
           components: rustfmt, clippy
+      # First, because any unlocked Cargo command repairs a stale file.
+      - name: Check Cargo.lock
+        run: cargo metadata --locked --format-version 1 > /dev/null
       - uses: Swatinem/rust-cache@v2.9.3
       - run: cargo install cargo-nextest --locked
       - run: cargo install cargo-deny --locked
       - run: cargo install cargo-llvm-cov --locked
+      # Tests that mount a Space through the kernel fail in CI if one of the two is missing.
+      - run: cargo install jj-cli --locked --bin jj
+      - name: Install the NFS client
+        run: |
+          sudo apt-get update
+          sudo apt-get install --yes --no-install-recommends nfs-common
       - run: cargo fmt --all -- --check
       - run: cargo clippy --workspace --all-targets --all-features -- -D warnings
+      # The version is `cargo-dist-version` in Cargo.toml. The tests compare
+      # the archives listed here with the ones `kleya update` looks for.
+      - name: List what dist would publish
+        shell: bash
+        run: |
+          curl --proto '=https' --tlsv1.2 -LsSf https://github.com/axodotdev/cargo-dist/releases/download/v0.34.0/cargo-dist-installer.sh | sh
+          dist manifest --artifacts=all --no-local-paths --output-format=json > "$RUNNER_TEMP/dist-manifest.json"
       # One run of the suite, under nextest and its .config/nextest.toml,
       # that also measures coverage.
       - run: cargo llvm-cov nextest --workspace --fail-under-lines 50
+        env:
+          KLEYA_DIST_MANIFEST: ${{ runner.temp }}/dist-manifest.json
       - run: cargo deny check
+
+  # Apple's NFS client and terminals differ from those of Linux, so what depends
+  # on them runs on every supported macOS release that has an arm64 image. The
+  # image `xcode-27` runs macOS 27. No test skips anything on macOS.
+  macos:
+    strategy:
+      fail-fast: false
+      matrix:
+        image: [macos-15, macos-26, xcode-27]
+    runs-on: ${{ matrix.image }}
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v7.0.1
+      - uses: dtolnay/rust-toolchain@v1
+        with: { toolchain: 1.100.1 }
+      - uses: Swatinem/rust-cache@v2.9.3
+      # Building nextest takes six minutes here. The digest is that of the release.
+      - name: Install nextest
+        env:
+          ARCHIVE: cargo-nextest-0.9.154-universal-apple-darwin.tar.gz
+          SHA256: 0418664e66de28e13d9e2cf8c3e0db947b2f59c6d5133c593538aef4e23f4ca8
+        run: |
+          curl --proto '=https' --tlsv1.2 -LsSf -o "$RUNNER_TEMP/$ARCHIVE" \
+            "https://github.com/nextest-rs/nextest/releases/download/cargo-nextest-0.9.154/$ARCHIVE"
+          echo "$SHA256  $RUNNER_TEMP/$ARCHIVE" | shasum -a 256 -c -
+          bin="${CARGO_HOME:-$HOME/.cargo}/bin"
+          mkdir -p "$bin"
+          tar -xzf "$RUNNER_TEMP/$ARCHIVE" -C "$bin" cargo-nextest
+          cargo nextest --version
+      - name: Install jj
+        run: HOMEBREW_NO_AUTO_UPDATE=1 brew install jj
+      - name: Show the system
+        run: sw_vers && uname -a && id && git --version && jj --version
+      # The output of the mount tests is kept if they pass, too: it tells what
+      # Apple's client sends.
+      - name: Test mounts, their server and terminal prompts
+        run: |
+          cargo nextest run --locked --no-fail-fast --success-output final \
+            -p space-nfs -p space-daemon -p kleya-cli \
+            -E 'package(space-nfs) | package(space-daemon) | test(/^terminate::/)'
+      - name: Show what the system says about its mounts
+        if: failure()
+        run: |
+          mount
+          nfsstat -m || true
+          sudo dmesg | grep -i nfs | tail -n 100 || true
 
   # Keep emulator coverage advisory. Exercises the kleya-node-aws plugin
   # against Floci without requiring live AWS credentials.

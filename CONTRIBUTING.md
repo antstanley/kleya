@@ -6,7 +6,7 @@ This guide is written for both humans and coding agents. It covers the repo layo
 
 ```text
 kleya/
-├── Cargo.toml                      # workspace (15 crates) + dependency catalog + [profile.dist]
+├── Cargo.toml                      # workspace (15 crates) + dependency catalog + [workspace.metadata.dist] + [profile.dist]
 ├── package.json                    # root pnpm workspace manifest (infra/downloads checks)
 ├── pnpm-workspace.yaml             # pnpm workspace packages (infra/*)
 ├── install.sh                      # hardened https://dl.kleya.dev installer (BLAKE3 + Sigstore)
@@ -41,7 +41,7 @@ kleya/
 ├── tools/
 │   └── windows-session/            # signed WSL PowerShell bridge for Windows Credential Manager
 ├── .github/workflows/
-│   ├── ci.yml                      # Rust: fmt, clippy, nextest with llvm-cov, deny, floci
+│   ├── ci.yml                      # Rust: fmt, clippy, nextest with llvm-cov, deny, macOS mounts, floci
 │   ├── downloads-ci.yml            # CDK lint/format/typecheck/test/synth, install.sh tests, actions-lock
 │   ├── skill-package.yml           # packages the agent skill, tests its installer
 │   ├── windows-session.yml         # exercises the Windows session bridge
@@ -98,7 +98,9 @@ cargo build --workspace
 cargo nextest run --workspace
 
 # Full gate (what CI runs). The llvm-cov line runs the same tests under
-# nextest, once, and measures coverage.
+# nextest, once, and measures coverage. Cargo.lock is checked first, because
+# any unlocked Cargo command repairs a stale file without a word.
+cargo metadata --locked --format-version 1 > /dev/null
 cargo fmt --all -- --check
 cargo clippy --workspace --all-targets --all-features -- -D warnings
 cargo llvm-cov nextest --workspace --fail-under-lines 50
@@ -201,7 +203,7 @@ Four workflows run on pushes to `main` and on PRs, each only when a file it depe
 
 | Workflow | Jobs | Runs when the change touches |
 |---|---|---|
-| `ci.yml` | `test`, `floci` | anything except `**.md`, `docs/`, `.specs/`, `skills/`, `scripts/`, `infra/`, `install.sh`, root pnpm manifests, and the other workflow files |
+| `ci.yml` | `test`, `macos`, `floci` | anything except `**.md`, `docs/`, `.specs/`, `skills/`, `scripts/`, `infra/`, `install.sh`, root pnpm manifests, and the other workflow files |
 | `downloads-ci.yml` | `downloads-infra`, `installer-tests`, `actions-lock` | `infra/downloads/`, `install.sh`, `scripts/check-release-glibc.sh`, `scripts/__tests__/`, `release.yml`, `downloads-ci.yml`, `actions.lock`, or root pnpm manifests |
 | `skill-package.yml` | `skill-package` | `skills/`, `scripts/package_skill.py`, `scripts/install-skill.sh`, `release-skill.yml`, or the workflow itself |
 | `windows-session.yml` | `windows-session` | `tools/windows-session/`, or the workflow itself |
@@ -212,17 +214,31 @@ Four workflows run on pushes to `main` and on PRs, each only when a file it depe
 
 | Step | Blocks merge? |
 |---|---|
+| `cargo metadata --locked` (`Cargo.lock` is current; first, because an unlocked command repairs it) | Yes |
 | `cargo fmt --check` | Yes |
 | `cargo clippy --workspace --all-targets --all-features -- -D warnings` | Yes |
+| `dist manifest` (lists what a release would publish; fails on a broken `[workspace.metadata.dist]`) | Yes |
 | `cargo llvm-cov nextest --workspace --fail-under-lines 50` (the tests, run once, with coverage) | Yes |
 | `cargo deny check` | Yes |
+| Mount and terminal tests on macOS 15, 26 and 27 (`macos` job) | Yes |
 | Floci integration test (`floci` job) | **No** (continue-on-error; see above) |
+
+Commit `Cargo.lock` with every change to a manifest. If the first step fails, run `cargo update --workspace`, review any third-party version that changed, and commit the file.
+
+The `release_names` test compares `RELEASE_BINARIES` in `crates/kleya-cli/src/update/release.rs`, from which `kleya update` takes its archive names, with that manifest. If you add, rename or drop a binary, a package or a target, change both. Without `KLEYA_DIST_MANIFEST` the test passes outside CI without comparing. To run it in full:
+
+```bash
+dist manifest --artifacts=all --no-local-paths --output-format=json > /tmp/dist-manifest.json
+KLEYA_DIST_MANIFEST=/tmp/dist-manifest.json cargo nextest run -p kleya-cli --test release_names
+```
 
 All third-party GitHub Actions are locked in `.github/workflows/actions.lock` via `gh actions-lock` (`github/gh-actions-lock`). After adding or bumping an action ref in any workflow, run `gh actions-lock` to narrow tags and update the lockfile, and `gh actions-lock --verify` to validate.
 
 ## Release process
 
-Releases are driven by semver tag pushes (`v*.*.*`) via [`.github/workflows/release.yml`](.github/workflows/release.yml). It builds all 6 workspace binaries (`kleya`, `kleyad`, `kleya-noded`, `kleya-spaced`, `kleya-node-aws`, `kleya-enroll-aws`) across `x86_64-unknown-linux-gnu` (`ubuntu-22.04`), `aarch64-unknown-linux-gnu` (`ubuntu-22.04-arm`), and `aarch64-apple-darwin` (`macos-15`), verifies the Linux glibc 2.34 floor, generates `blake3.sum` and `SHA256SUMS`, signs every artifact with keyless Sigstore (`cosign`), publishes immutably to [`https://dl.kleya.dev`](https://dl.kleya.dev), updates `latest.json` / `latest-prerelease.json` monotonically, and creates the GitHub Release.
+Releases are driven by semver tag pushes (`v*.*.*`) via [`.github/workflows/release.yml`](.github/workflows/release.yml). It validates `Cargo.lock` and crate versions, builds all 6 workspace binaries (`kleya`, `kleyad`, `kleya-noded`, `kleya-spaced`, `kleya-node-aws`, `kleya-enroll-aws`) across `x86_64-unknown-linux-gnu` (`ubuntu-22.04`), `aarch64-unknown-linux-gnu` (`ubuntu-22.04-arm`), and `aarch64-apple-darwin` (`macos-15`), verifies the Linux glibc 2.34 floor, generates `blake3.sum` (checking every expected archive is listed) and `SHA256SUMS`, signs every artifact with keyless Sigstore (`cosign`), publishes immutably to [`https://dl.kleya.dev`](https://dl.kleya.dev), updates `latest.json` / `latest-prerelease.json` monotonically, and creates the GitHub Release.
+
+`[workspace.metadata.dist]` in `Cargo.toml` is kept in lockstep with `release.yml` so `ci.yml`'s `dist manifest` step and the `release_names` test catch package, binary, or target drift against `crates/kleya-cli/src/update/release.rs` before a tag is pushed.
 
 ### One-time `kleya-prod` downloads infrastructure setup
 
@@ -247,7 +263,7 @@ Keep versions in lockstep across all 15 `crates/*/Cargo.toml`, `Cargo.lock`, `RE
 # 1. Bump versions across the workspace (OLD -> NEW, e.g. 0.1.0-rc.7 -> 0.1.0-rc.8)
 OLD=0.1.0-rc.7; NEW=0.1.0-rc.8
 sed -i "s/$OLD/$NEW/g" crates/*/Cargo.toml README.md docs/getting-started.md docs/configuration.md docs/nodes.md skills/using-kleya/SKILL.md   # macOS: sed -i ''
-cargo update --workspace            # refresh Cargo.lock's workspace entries
+cargo update --workspace            # refresh Cargo.lock's workspace entries; commit it with the bump
 
 # 2. Verify local gates (Rust + downloads infra + installer tests + actions-lock)
 cargo fmt --all -- --check
@@ -270,9 +286,9 @@ git push origin v$NEW               # triggers release.yml
 
 # 5. Wait for release.yml (~30 min — macOS LTO dominates):
 #    - validate: checks tag matches all 15 crates + Cargo.lock
-#    - build-binaries: builds & smoke-tests all 6 binaries x 3 targets, packages
-#      .tar.xz archives, checks glibc <= 2.34 on Linux, stages raw Linux binaries,
-#      and attaches SLSA build provenance attestations
+#    - build-binaries: checks Cargo.lock, builds & smoke-tests all 6 binaries x 3 targets,
+#      packages `<package>-<target>.tar.xz` archives, checks glibc <= 2.34 on Linux, stages
+#      raw Linux binaries, and attaches SLSA build provenance attestations
 #    - release-skill: packages using-kleya.skill + tag-pinned install-skill.sh
 #    - sign-artifacts: generates blake3.sum + *.blake3 + SHA256SUMS and signs &
 #      verifies all 35 release files with Sigstore keyless cosign

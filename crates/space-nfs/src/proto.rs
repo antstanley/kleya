@@ -1,7 +1,8 @@
 //! RFC 1813 `NFSv3` and `MOUNTv3` wire constants, types, and XDR encoders.
 
 use crate::xdr::{XdrReader, XdrWriter};
-use space_core::{Result, SpaceError};
+use space_core::{crypto::random_bytes, limits::MODE_MASK, Result, SpaceError};
+use zeroize::Zeroizing;
 
 /// ONC-RPC program number for NFS.
 pub const NFS_PROGRAM: u32 = 100_003;
@@ -12,8 +13,12 @@ pub const MOUNT_PROGRAM: u32 = 100_005;
 /// MOUNT protocol version 3.
 pub const MOUNT_V3: u32 = 3;
 
-/// Fixed filehandle byte length (`8-byte mount_id || 8-byte inode_id`).
-pub const FH3_LEN: usize = 16;
+/// Fixed filehandle byte length: the inode number, then a keyed `BLAKE3` tag.
+pub const FH3_LEN: usize = 32;
+/// Length of the inode number at the start of a filehandle.
+const FH3_INO_LEN: usize = 8;
+/// Longest `nfs_fh3` the protocol allows (`NFS3_FHSIZE`).
+const FH3_WIRE_BYTES_MAX: usize = 64;
 /// Fixed verifier byte length (`createverf3`, `writeverf3`, `cookieverf3`).
 pub const VERF3_LEN: usize = 8;
 
@@ -87,7 +92,7 @@ pub mod nfs_proc {
 pub enum NfsStat3 {
     /// Call completed successfully.
     Ok = 0,
-    /// Not owner.
+    /// Not owner (a change of ownership).
     Perm = 1,
     /// No such file or directory.
     NoEnt = 2,
@@ -217,7 +222,7 @@ impl NfsTime3 {
 pub struct FAttr3 {
     /// File type (`Reg`, `Dir`, `Lnk`).
     pub ftype: FType3,
-    /// POSIX mode permission bits (`0o7777`).
+    /// POSIX mode permission bits (`0o1777`).
     pub mode: u32,
     /// Hard link count.
     pub nlink: u32,
@@ -243,7 +248,7 @@ impl FAttr3 {
     /// Encode `fattr3` into XDR.
     pub fn encode(&self, w: &mut XdrWriter) {
         w.write_u32(self.ftype as u32);
-        w.write_u32(self.mode & 0o7777);
+        w.write_u32(self.mode & MODE_MASK);
         w.write_u32(self.nlink);
         w.write_u32(self.uid);
         w.write_u32(self.gid);
@@ -325,45 +330,64 @@ pub fn encode_post_op_attr(w: &mut XdrWriter, attr: Option<&FAttr3>) {
     }
 }
 
-/// Encode a 16-byte `nfs_fh3` from `(mount_id, inode_id)`.
-#[must_use]
-pub fn encode_fh(mount_id: u64, ino: u64) -> [u8; FH3_LEN] {
-    let mut fh = [0u8; FH3_LEN];
-    fh[..8].copy_from_slice(&mount_id.to_be_bytes());
-    fh[8..16].copy_from_slice(&ino.to_be_bytes());
-    fh
+/// Makes and checks the filehandles of one server instance.
+///
+/// A handle cannot be forged without the key, but it is no secret: operating systems show a
+/// mount's root handle to other local users. Possession of a handle grants nothing.
+pub struct FileHandles {
+    key: Zeroizing<[u8; blake3::KEY_LEN]>,
 }
 
-/// Decode a `nfs_fh3` verifying `mount_id` and returning the inode number.
-pub fn decode_fh(r: &mut XdrReader<'_>, expected_mount_id: u64) -> Result<Result<u64, NfsStat3>> {
-    let raw = r.read_opaque(64)?;
-    if raw.len() != FH3_LEN {
-        return Ok(Err(NfsStat3::BadHandle));
+impl FileHandles {
+    /// Choose a random key, so that handles of any other instance are stale.
+    pub fn new() -> Result<Self> {
+        Ok(Self {
+            key: Zeroizing::new(random_bytes()?),
+        })
     }
-    let mount_id = u64::from_be_bytes([
-        raw[0], raw[1], raw[2], raw[3], raw[4], raw[5], raw[6], raw[7],
-    ]);
-    if mount_id != expected_mount_id {
-        return Ok(Err(NfsStat3::Stale));
-    }
-    let ino = u64::from_be_bytes([
-        raw[8], raw[9], raw[10], raw[11], raw[12], raw[13], raw[14], raw[15],
-    ]);
-    if ino == 0 {
-        return Ok(Err(NfsStat3::Stale));
-    }
-    Ok(Ok(ino))
-}
 
-/// Encode `post_op_fh3` (`bool` + optional `nfs_fh3`).
-pub fn encode_post_op_fh(w: &mut XdrWriter, mount_id: u64, ino: Option<u64>) {
-    match ino {
-        Some(id) => {
-            w.write_bool(true);
-            w.write_opaque(&encode_fh(mount_id, id));
+    /// Encode the 32-byte `nfs_fh3` of an inode.
+    #[must_use]
+    pub fn encode(&self, ino: u64) -> [u8; FH3_LEN] {
+        assert_ne!(ino, 0);
+        let mut fh = [0u8; FH3_LEN];
+        let (number, tag) = fh.split_at_mut(FH3_INO_LEN);
+        number.copy_from_slice(&ino.to_be_bytes());
+        let mac = blake3::keyed_hash(&self.key, number);
+        tag.copy_from_slice(&mac.as_bytes()[..FH3_LEN - FH3_INO_LEN]);
+        fh
+    }
+
+    /// Read a `nfs_fh3` and return its inode number.
+    ///
+    /// The inner error is the status for a handle this instance did not make.
+    pub fn decode(&self, r: &mut XdrReader<'_>) -> Result<Result<u64, NfsStat3>> {
+        let raw = r.read_opaque(FH3_WIRE_BYTES_MAX)?;
+        let Ok(raw) = <[u8; FH3_LEN]>::try_from(raw) else {
+            return Ok(Err(NfsStat3::BadHandle));
+        };
+        let ino = raw
+            .iter()
+            .take(FH3_INO_LEN)
+            .fold(0, |ino, byte| (ino << 8) | u64::from(*byte));
+        if ino == 0 || !self.same_bytes(&raw, &self.encode(ino)) {
+            return Ok(Err(NfsStat3::Stale));
         }
-        None => w.write_bool(false),
+        Ok(Ok(ino))
     }
+
+    /// Compare without revealing by the time taken where the two differ.
+    #[must_use]
+    pub fn same_bytes(&self, a: &[u8], b: &[u8]) -> bool {
+        // `blake3::Hash` compares in constant time.
+        blake3::keyed_hash(&self.key, a) == blake3::keyed_hash(&self.key, b)
+    }
+}
+
+/// Encode `post_op_fh3` (`bool` + `nfs_fh3`) for an inode.
+pub fn encode_post_op_fh(w: &mut XdrWriter, handles: &FileHandles, ino: u64) {
+    w.write_bool(true);
+    w.write_opaque(&handles.encode(ino));
 }
 
 /// Decoded `sattr3` attribute change request.
@@ -466,5 +490,45 @@ impl CreateHow3 {
                 reason: format!("invalid createhow3 mode {other}"),
             }),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn decode(handles: &FileHandles, raw: &[u8]) -> Result<u64, NfsStat3> {
+        let mut w = XdrWriter::new();
+        w.write_opaque(raw);
+        let bytes = w.into_bytes();
+        handles.decode(&mut XdrReader::new(&bytes)).unwrap()
+    }
+
+    #[test]
+    fn a_handle_names_its_inode_and_cannot_be_changed() {
+        let handles = FileHandles::new().unwrap();
+        for ino in [1, 2, 16, u64::MAX] {
+            let handle = handles.encode(ino);
+            assert_eq!(decode(&handles, &handle), Ok(ino));
+            for index in 0..FH3_LEN {
+                let mut changed = handle;
+                changed[index] ^= 0x01;
+                assert_eq!(decode(&handles, &changed), Err(NfsStat3::Stale), "{index}");
+            }
+        }
+        assert_eq!(decode(&handles, &[0; FH3_LEN]), Err(NfsStat3::Stale));
+    }
+
+    #[test]
+    fn handles_of_another_server_or_length_are_refused() {
+        let handles = FileHandles::new().unwrap();
+        let foreign = FileHandles::new().unwrap().encode(1);
+        assert_eq!(decode(&handles, &foreign), Err(NfsStat3::Stale));
+        let mut long = handles.encode(1).to_vec();
+        for len in [0, 16, FH3_LEN - 1] {
+            assert_eq!(decode(&handles, &long[..len]), Err(NfsStat3::BadHandle));
+        }
+        long.push(0);
+        assert_eq!(decode(&handles, &long), Err(NfsStat3::BadHandle));
     }
 }
