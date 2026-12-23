@@ -43,18 +43,34 @@ jobs:
           FAKE=$(mktemp -d)
           mkdir -p "$FAKE/.claude" "$FAKE/.codex" "$FAKE/.cursor" \
                    "$FAKE/.config/opencode" "$FAKE/.agents" "$FAKE/bin"
-          # Stub `curl` so the installer pulls the freshly-built archive
-          # without hitting the network.
+          # Stub `curl` so the installer resolves latest.json / latest-prerelease.json
+          # and pulls the freshly-built archive without hitting the network.
           cat >"$FAKE/bin/curl" <<EOF
           #!/bin/sh
+          out=""
+          url=""
           while [ \$# -gt 0 ]; do
             case "\$1" in
               -o) out="\$2"; shift 2 ;;
+              --proto) shift 2 ;;
               -*) shift ;;
-              *)  shift ;;
+              *)  url="\$1"; shift ;;
             esac
           done
-          cp "$PWD/target/skill-dist/using-kleya.skill" "\$out"
+          case "\$url" in
+            https://dl.kleya.dev/latest.json)
+              printf '{"version":"0.1.0","publishedAt":"2026-12-22T00:00:00Z"}\n'
+              ;;
+            https://dl.kleya.dev/latest-prerelease.json)
+              printf '{"version":"0.1.0-ci.1","publishedAt":"2026-12-22T00:00:00Z"}\n'
+              ;;
+            https://dl.kleya.dev/releases/*/using-kleya.skill)
+              cp "$PWD/target/skill-dist/using-kleya.skill" "\$out"
+              ;;
+            *)
+              exit 22
+              ;;
+          esac
           EOF
           chmod +x "$FAKE/bin/curl"
           PATH="$FAKE/bin:$PATH" HOME="$FAKE" sh scripts/install-skill.sh
@@ -66,7 +82,7 @@ jobs:
           grep -q 'using-kleya skill' "$FAKE/.codex/AGENTS.md"
           # Re-run and confirm AGENTS.md stays byte-identical (idempotent).
           before=$(sha256sum "$FAKE/.codex/AGENTS.md" | cut -d' ' -f1)
-          PATH="$FAKE/bin:$PATH" HOME="$FAKE" sh scripts/install-skill.sh
+          PATH="$FAKE/bin:$PATH" HOME="$FAKE" sh scripts/install-skill.sh --pre
           after=$(sha256sum "$FAKE/.codex/AGENTS.md" | cut -d' ' -f1)
           [ "$before" = "$after" ] || { echo "AGENTS.md install is not idempotent" >&2; exit 1; }
       - name: Check a release's installer fetches the skill from its own release
@@ -77,8 +93,8 @@ jobs:
           out=$(HOME="$RUNNER_TEMP" sh "$RUNNER_TEMP/install-skill.sh" --dry-run --target=claude 2>&1)
           echo "$out"
           case "$out" in
-            *"/releases/download/v0.0.0-ci.1/using-kleya.skill"*) ;;
-            *) echo "error: the release installer does not fetch its own release's skill" >&2; exit 1 ;;
+            *"https://dl.kleya.dev/releases/v0.0.0-ci.1/using-kleya.skill"*) ;;
+            *) echo "error: the release installer does not fetch its own release's skill from dl.kleya.dev" >&2; exit 1 ;;
           esac
 
       - name: Check release-skill.yml asks for no write permission

@@ -3,12 +3,10 @@
 #
 # Two callers:
 #
-# - release.yml, on a tag push. `global-artifacts-jobs` in
-#   [workspace.metadata.dist] in Cargo.toml makes `dist generate` add a
-#   `custom-release-skill` job that calls this workflow. The `host` job
-#   collects the artifact with the dist artifacts (`artifacts-*`) and
-#   attaches the files when it creates the GitHub Release. They are also
-#   listed in `blake3.sum`.
+# - release.yml, on a tag push. The `release-skill` job calls this workflow,
+#   and `sign-artifacts` collects `artifacts-release-skill`, adds the files
+#   to `blake3.sum` and `SHA256SUMS`, signs them with Sigstore, publishes them
+#   to https://dl.kleya.dev, and attaches them to the GitHub Release.
 # - release-skill-backfill.yml, by hand, with the tag of a release that was
 #   published without the files.
 #
@@ -16,16 +14,12 @@
 # no more, and GitHub checks that when it loads release.yml, before any `if:`.
 # A job asking for more would stop a release from starting at the tag push.
 # CI's `skill-package` job fails if this file asks for a write permission.
-#
-# This workflow used to run on `release: published`. It never ran: release.yml
-# creates the release with the GITHUB_TOKEN, and events caused by that token
-# do not start workflow runs.
 name: release-skill
 
 on:
   workflow_call:
     inputs:
-      # Passed by every dist custom job; unused here.
+      # Retained for caller compatibility; unused here.
       plan:
         required: false
         type: string
@@ -49,9 +43,8 @@ jobs:
     steps:
       - name: Check the tag
         run: |
-          # Accepts what release.yml's trigger does, a tag with x.y.z in it
-          # (v0.1.0, 0.1.0, kleya-cli/0.1.0-rc.1), less any tag that is not
-          # safe in the sed expression and URL below or as a command argument.
+          # Accepts release tags carrying x.y.z (e.g. v0.1.0, v0.1.0-rc.7),
+          # rejecting characters unsafe in sed expressions, URLs, or argv.
           case "$TAG" in
             -*|*[!A-Za-z0-9._+/-]*)
               echo "error: '$TAG' has a character a release tag here may not have" >&2; exit 1 ;;
@@ -68,8 +61,8 @@ jobs:
       - name: Prepare versioned installer
         run: |
           # Substitute the release tag into the installer so `curl ... | sh`
-          # pulls the .skill from the same release rather than "latest",
-          # which is never a prerelease.
+          # pulls the .skill from the same release on dl.kleya.dev rather than
+          # resolving latest.json, which never points at a prerelease.
           sed "s|^VERSION_DEFAULT=\"__VERSION__\"\$|VERSION_DEFAULT=\"${TAG}\"|" \
             scripts/install-skill.sh > target/skill-dist/install-skill.sh
           chmod +x target/skill-dist/install-skill.sh
@@ -77,13 +70,12 @@ jobs:
           out=$(HOME="$RUNNER_TEMP" sh target/skill-dist/install-skill.sh --dry-run --target=claude 2>&1)
           echo "$out"
           case "$out" in
-            *"/releases/download/${TAG}/using-kleya.skill"*) ;;
-            *) echo "error: the installer does not fetch the skill from ${TAG}" >&2; exit 1 ;;
+            *"https://dl.kleya.dev/releases/${TAG}/using-kleya.skill"*) ;;
+            *) echo "error: the installer does not fetch the skill from https://dl.kleya.dev/releases/${TAG}/" >&2; exit 1 ;;
           esac
       - name: Upload skill files
         uses: actions/upload-artifact@v7.0.2
         with:
-          # release.yml's `host` job attaches every `artifacts-*` file.
           name: artifacts-release-skill
           if-no-files-found: error
           path: |

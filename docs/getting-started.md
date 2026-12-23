@@ -12,12 +12,99 @@ This guide walks through installing Kleya, enabling capabilities and compute pro
 
 ### Release installer (recommended)
 
+Install verified binaries directly from [`https://dl.kleya.dev`](https://dl.kleya.dev):
+
 ```bash
-curl --proto '=https' --tlsv1.2 -LsSf \
-  https://github.com/antstanley/kleya/releases/download/v0.1.0-rc.7/kleya-cli-installer.sh | sh
+# Latest stable release (installs `kleya` and `kleyad`)
+curl -fsSL https://dl.kleya.dev/install.sh | bash
+
+# Latest prerelease (e.g. during v0.1.0-rc.x)
+curl -fsSL https://dl.kleya.dev/install.sh | bash -s -- --pre
+
+# Pin an exact version and include optional companion binaries
+curl -fsSL https://dl.kleya.dev/install.sh | bash -s -- \
+  --version v0.1.0-rc.7 \
+  --with spaces,aws
 ```
 
-The installer places `kleya` into `~/.cargo/bin/` or `~/.local/bin/`. `kleyad` has an installer of its own, `kleya-daemon-installer.sh`, in the same release. Run it too, so that `kleyad` is in the same trusted `bin_dir` as `kleya`, or build both from source as below. To install by hand, take `kleyad` from `kleya-daemon-<target>.tar.xz` on the [releases page](https://github.com/antstanley/kleya/releases). The [README](../README.md#manual-download) lists the archive of each binary. Releases up to `v0.1.0-rc.7` contain `kleya` alone: with those, build `kleyad` from source.
+Supported flags:
+
+- `--version <tag>` — install an explicit release tag (e.g. `v0.1.0-rc.7` or `0.1.0`).
+- `--pre` — resolve the newest prerelease from `https://dl.kleya.dev/latest-prerelease.json` instead of `latest.json`.
+- `--with <list>` — comma-separated companion binaries to install alongside `kleya` and `kleyad`: `spaces` (`kleya-spaced`), `nodes` (`kleya-noded`), `aws` (`kleya-node-aws`), `enroll-aws` (`kleya-enroll-aws`), or `all`.
+- `--bin-dir <dir>` — override the destination directory (defaults to `/usr/local/bin` as root, otherwise `~/.local/bin`).
+- `--dry-run` — resolve target, glibc floor, and release URLs without downloading archives or writing files.
+
+`install.sh` contacts **only** `https://dl.kleya.dev` (zero GitHub fallback), enforces glibc >= 2.34 on Linux (Amazon Linux 2023 floor), installs regular `0755` files atomically into a non-group/world-writable `bin_dir`, and requires `b3sum` and/or `cosign` on `PATH` (no SHA-256 fallback):
+
+```bash
+# Install both verifiers (recommended)
+brew install b3sum cosign       # macOS / Homebrew
+# or: cargo install b3sum --locked
+```
+
+When `cosign` is installed, `install.sh` verifies Sigstore signatures for both `blake3.sum` and every downloaded archive against `.github/workflows/release.yml@refs/tags/<version>`. If only `b3sum` is installed, it verifies BLAKE3 integrity and prints a warning that checksums alone do not authenticate the release.
+
+> Releases up to `v0.1.0-rc.7` contain `kleya` alone on GitHub Releases: with those, build `kleyad` and any companion binaries from source below.
+
+#### Verify `install.sh` before running it
+
+```bash
+VERSION=v0.1.0-rc.7
+curl -fsSLO "https://dl.kleya.dev/releases/${VERSION}/install.sh"
+curl -fsSLO "https://dl.kleya.dev/releases/${VERSION}/install.sh.sigstore.bundle"
+cosign verify-blob \
+  --bundle install.sh.sigstore.bundle \
+  --certificate-identity "https://github.com/antstanley/kleya/.github/workflows/release.yml@refs/tags/${VERSION}" \
+  --certificate-oidc-issuer "https://token.actions.githubusercontent.com" \
+  install.sh
+bash install.sh --version "${VERSION}" --with spaces,aws
+```
+
+### Manual download & verification (BLAKE3 + Sigstore)
+
+Every release publishes signed archives and manifests under `https://dl.kleya.dev/releases/v<version>/` (also mirrored on [GitHub Releases](https://github.com/antstanley/kleya/releases)) for three targets (`x86_64-unknown-linux-gnu`, `aarch64-unknown-linux-gnu`, `aarch64-apple-darwin`):
+
+| Artifact pattern | Contents / Purpose |
+|---|---|
+| `kleya-cli-<target>.tar.xz` | `kleya` unified CLI (`kleya-cli-<target>/kleya`) |
+| `kleya-daemon-<target>.tar.xz` | `kleyad` headless Core daemon (`kleya-daemon-<target>/kleyad`) |
+| `space-daemon-<target>.tar.xz` | `kleya-spaced` Spaces capability daemon (`space-daemon-<target>/kleya-spaced`) |
+| `node-daemon-<target>.tar.xz` | `kleya-noded` remote Node daemon (`node-daemon-<target>/kleya-noded`) |
+| `kleya-node-aws-<target>.tar.xz` | `kleya-node-aws` AWS EC2 provider plugin (`kleya-node-aws-<target>/kleya-node-aws`) |
+| `kleya-enroll-aws-<target>.tar.xz` | `kleya-enroll-aws` EC2 KMS enrollment helper (`kleya-enroll-aws-<target>/kleya-enroll-aws`) |
+| `<bin>-{x86_64,aarch64}-unknown-linux-gnu` | Raw Linux executables for EC2 AL2023 `[providers.aws.artifacts.*]` bootstrap pins |
+| `blake3.sum` (+ `<file>.blake3`) | Authoritative BLAKE3 digest manifest (used by `install.sh` and `kleya update`) |
+| `SHA256SUMS` | SHA-256 digests for AL2023 EC2 bootstrap pins (`[providers.aws.artifacts.*]`) |
+| `<file>.sigstore.bundle` | Keyless Sigstore bundle for every archive, raw Linux binary, script, and checksum manifest |
+| `using-kleya.skill`, `install-skill.sh` | Companion coding-agent skill archive and installer |
+
+Verify a manually downloaded archive with both `b3sum` and `cosign`:
+
+```bash
+VERSION=v0.1.0-rc.7
+TARGET=aarch64-apple-darwin
+BASE="https://dl.kleya.dev/releases/${VERSION}"
+
+curl -fsSLO "${BASE}/blake3.sum"
+curl -fsSLO "${BASE}/blake3.sum.sigstore.bundle"
+cosign verify-blob \
+  --bundle blake3.sum.sigstore.bundle \
+  --certificate-identity "https://github.com/antstanley/kleya/.github/workflows/release.yml@refs/tags/${VERSION}" \
+  --certificate-oidc-issuer "https://token.actions.githubusercontent.com" \
+  blake3.sum
+
+for archive in "kleya-cli-${TARGET}.tar.xz" "kleya-daemon-${TARGET}.tar.xz"; do
+  curl -fsSLO "${BASE}/${archive}"
+  curl -fsSLO "${BASE}/${archive}.sigstore.bundle"
+  cosign verify-blob \
+    --bundle "${archive}.sigstore.bundle" \
+    --certificate-identity "https://github.com/antstanley/kleya/.github/workflows/release.yml@refs/tags/${VERSION}" \
+    --certificate-oidc-issuer "https://token.actions.githubusercontent.com" \
+    "${archive}"
+done
+b3sum -c --ignore-missing blake3.sum
+```
 
 ### Build from source
 
@@ -86,10 +173,12 @@ market = "spot"
 ami_alias = "amazon-linux-2023-arm64"
 
 [providers.aws.artifacts.arm64]
-kleyad = { url = "https://releases.example.com/kleyad-aarch64", sha256 = "<64-hex-sha256>" }
-kleya-noded = { url = "https://releases.example.com/kleya-noded-aarch64", sha256 = "<64-hex-sha256>" }
-kleya = { url = "https://releases.example.com/kleya-aarch64", sha256 = "<64-hex-sha256>" }
+kleyad = { url = "https://dl.kleya.dev/releases/v0.1.0-rc.7/kleyad-aarch64-unknown-linux-gnu", sha256 = "<64-hex-sha256>" }
+kleya-noded = { url = "https://dl.kleya.dev/releases/v0.1.0-rc.7/kleya-noded-aarch64-unknown-linux-gnu", sha256 = "<64-hex-sha256>" }
+kleya = { url = "https://dl.kleya.dev/releases/v0.1.0-rc.7/kleya-aarch64-unknown-linux-gnu", sha256 = "<64-hex-sha256>" }
 ```
+
+Copy the matching 64-hex SHA-256 digests from `https://dl.kleya.dev/releases/v0.1.0-rc.7/SHA256SUMS` (verify `SHA256SUMS.sigstore.bundle` with `cosign` first).
 
 For quick setup without IAM/KMS configuration, use **fingerprint enrollment**:
 

@@ -29,22 +29,27 @@ See [Architecture](docs/architecture.md) for the complete trust-boundary and cry
 
 ### Shell installer (recommended)
 
+Install verified `kleya` and `kleyad` binaries directly from [`https://dl.kleya.dev`](https://dl.kleya.dev):
+
 ```bash
-curl --proto '=https' --tlsv1.2 -LsSf \
-  https://github.com/antstanley/kleya/releases/download/v0.1.0-rc.7/kleya-cli-installer.sh | sh
+# Latest stable release
+curl -fsSL https://dl.kleya.dev/install.sh | bash
+
+# Latest prerelease (or include optional companions: spaces, nodes, aws, enroll-aws, all)
+curl -fsSL https://dl.kleya.dev/install.sh | bash -s -- --pre --with spaces,aws
 ```
 
-Installs `kleya` to `~/.cargo/bin/` or `~/.local/bin/`. On Linux, the release binaries require glibc 2.34 or newer (compatible with Amazon Linux 2023).
+Installs into `~/.local/bin` (or `/usr/local/bin` as root; override with `--bin-dir`). `install.sh` contacts **only** `https://dl.kleya.dev`, requires `b3sum` and/or `cosign` (no SHA-256 fallback), verifies BLAKE3 digests against `blake3.sum` and Sigstore signatures when `cosign` is installed, and enforces glibc >= 2.34 on Linux (Amazon Linux 2023 floor).
 
 ### Manual download
 
-Download the release archives for your target from [GitHub Releases](https://github.com/antstanley/kleya/releases):
+Download signed archives and manifests from `https://dl.kleya.dev/releases/v<version>/` (also mirrored on [GitHub Releases](https://github.com/antstanley/kleya/releases)):
 
 - `x86_64-unknown-linux-gnu`
 - `aarch64-unknown-linux-gnu`
 - `aarch64-apple-darwin`
 
-Each binary has its own archive, `<package>-<target>.tar.xz`, and its own installer, `<package>-installer.sh`:
+Each binary has its own archive, `<package>-<target>.tar.xz`:
 
 | Binary | Package |
 |---|---|
@@ -57,7 +62,7 @@ Each binary has its own archive, `<package>-<target>.tar.xz`, and its own instal
 
 Releases up to `v0.1.0-rc.7` contain `kleya` alone. With those, build the other binaries from source.
 
-Every release publishes a `blake3.sum` digest manifest alongside `.sha256` files. `kleya update`, `kleya cap enable`, and `kleya node provider enable` verify every downloaded archive against `blake3.sum` over TLS 1.3 (`X25519MLKEM768` preferred).
+Every release publishes `blake3.sum`, `SHA256SUMS` (for EC2 AL2023 raw-binary pins), and keyless Sigstore `.sigstore.bundle` signatures for every artifact. `kleya update`, `kleya cap enable`, and `kleya node provider enable` verify every downloaded archive against `blake3.sum` over TLS 1.3 (`X25519MLKEM768` preferred). See the full [Getting Started](docs/getting-started.md#2-install-kleya-and-kleyad) guide (or [`https://kleya.dev`](https://kleya.dev)) for manual `b3sum` + `cosign` verification instructions.
 
 [`kleya update`](docs/getting-started.md#6-update-kleya) replaces `kleya` and every other one of these binaries in `bin_dir`. It does not cover `kleya-auth-*` or other third-party plugins, and it refuses a release that lacks a binary you have installed.
 
@@ -105,6 +110,8 @@ For full setup instructions (including zero-setup `--enrollment fingerprint` and
 
 ## Documentation
 
+Browse the online documentation at [`https://kleya.dev`](https://kleya.dev) or read the guides directly in this repository:
+
 | Guide | What it covers |
 |---|---|
 | [Getting Started](docs/getting-started.md) | Installing binaries, enabling capabilities & compute providers, launching your first AWS or bare-metal Node, creating & mounting your first Space, and updating |
@@ -122,11 +129,12 @@ For full setup instructions (including zero-setup `--enrollment fingerprint` and
 If you drive `kleya` from a coding agent (Claude Code, Cursor, OpenCode, Codex), install the companion `using-kleya` skill so the agent uses `kleya` workflows natively instead of raw cloud CLIs:
 
 ```bash
-curl --proto '=https' --tlsv1.2 -fsSL \
-  https://github.com/antstanley/kleya/releases/download/v0.1.0-rc.7/install-skill.sh | sh
+curl -fsSL https://dl.kleya.dev/install-skill.sh | sh
+# Or track the latest prerelease explicitly:
+curl -fsSL https://dl.kleya.dev/install-skill.sh | sh -s -- --pre
 ```
 
-The installer detects `~/.claude/`, `~/.cursor/`, `~/.config/opencode/`, `~/.agents/`, and `~/.codex/`. Pass `--target=claude,opencode` or `--target=all` after `sh -s --` to override, and `--version=<tag>` to select a specific release. Restart your agent after installing.
+The installer downloads from `https://dl.kleya.dev`, verifies the archive's BLAKE3 digest when `b3sum` is installed, and detects `~/.claude/`, `~/.cursor/`, `~/.config/opencode/`, `~/.agents/`, and `~/.codex/`. Pass `--target=claude,opencode` or `--target=all` after `sh -s --` to override, and `--version=<tag>` to select a specific release. Restart your agent after installing.
 
 ## Design specifications & contributing
 
