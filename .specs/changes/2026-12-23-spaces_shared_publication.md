@@ -51,6 +51,12 @@ User documentation changes in the same delivery: [`docs/spaces.md`](../../docs/s
 > | `ClaimName` | `^[A-Za-z0-9_][A-Za-z0-9._-]{0,127}$` | File name in `shared/claims/` |
 > | `CLAIM_BYTES_MAX` | `4_096` | Content of one claim |
 > | `CLAIMS_PER_WORKSPACE_MAX` | `64` | Claims that a daemon holds at once for one workspace |
+> | `CLAIM_RETENTION_SECONDS` | `2_592_000` | Age (30 days) at which garbage collection deletes a claim that no longer counts |
+> | `CLAIM_REUSE_LOCK_SECONDS` | `2_505_600` | Age (29 days) from which replacing a claim record needs the Git lock |
+
+Append to the compile-time assertion list:
+
+> `CLAIM_TIMEOUT_SECONDS < GIT_LOCK_TTL_SECONDS` and `CLAIM_REUSE_LOCK_SECONDS + GC_RETENTION_SECONDS <= CLAIM_RETENTION_SECONDS`.
 
 ### `01-domain-model.md` → Entities (Add)
 
@@ -62,7 +68,7 @@ Append to the `SnapshotHeader` entry:
 
 > A `leased-workspace` snapshot may carry `linked_tree`, the digest of a directory that belongs to the workspace but lies outside `ws/<ws>/`. Its `worktree/` holds `repo/.git/worktrees/<ws>/`, so the workspace's branch, index and per-worktree refs move with its files. Its `repo/` and `artifacts/` hold the **contribution** of a writer whose grant is limited to workspaces.
 
-In the `GitRefLock` entry, replace "held during `.git/refs` updates and garbage collection" with "held during garbage collection and repair".
+In the `GitRefLock` entry, replace "held during `.git/refs` updates and garbage collection" with "held during garbage collection and repair, and while an old claim record is replaced".
 
 ### `01-domain-model.md` → Lifecycle: workspace lease and partition fencing (Add)
 
@@ -151,6 +157,7 @@ The rest of invariant 4 continues to describe `refs/git_lock.sealed`, which garb
 > - **Create.** The record is written with `If-None-Match: "*"`, or with `If-Match` over one that no longer counts, before the call returns. One host wins and the others get `NFS3ERR_EXIST`. Creation fails with `NFS3ERR_IO` while the store cannot be reached, and with `NFS3ERR_DQUOT` at `CLAIMS_PER_WORKSPACE_MAX`.
 > - **Change and release.** Writes replace the content with `If-Match`. Removing the file writes `state = "released"`. A limited writer can do either only to a claim of a workspace in its grant, and otherwise gets `NFS3ERR_ACCES`. A writer with an unlimited grant can do so to any claim, for example after an agent has failed.
 > - **Lapse.** A claim counts while it is `held` and its grant is live and not revoked, by the store's time. The daemon signs its claims again when it receives a new grant. Work that outlasts a grant needs a new one before the old expires, or the task can be claimed by another agent.
+> - **Expiry.** A claim that no longer counts disappears from the directory at once. `kleya space gc` deletes its record after `CLAIM_RETENTION_SECONDS`, and the name stays available throughout. A write over a record that is `CLAIM_REUSE_LOCK_SECONDS` old or older first takes `refs/git_lock.sealed`, so that a collection cannot delete the new claim in place of the old one. While a collection holds the lock, that write returns `NFS3ERR_JUKEBOX` and the client repeats it.
 > - **Replacement by another workspace.** The signature of a limited writer is valid for its own workspace even on a record that overwrites another's claim. A host that has seen a claim which still counts therefore refuses such a replacement, keeps showing the first holder and logs the author. A host that never saw the first claim cannot tell.
 
 ### `03-sparse-storage-and-s3.md` → Authority of stored records (Modify)
@@ -182,7 +189,13 @@ Insert after Extent reclamation:
 
 ### `03-sparse-storage-and-s3.md` → S3 prefix layout (Modify)
 
-Add `refs/claims/<claim_mac>.sealed`, a `SealedEnvelope<ClaimRecord>` written with `If-None-Match "*"`, then `If-Match`. Its `<claim_mac>` is `blake3::keyed_hash(&k_name, b"claim\0" || name)` in hex. Add it to the control records that are sealed at rest. Garbage collection does not delete claims.
+Add `refs/claims/<claim_mac>.sealed`, a `SealedEnvelope<ClaimRecord>` written with `If-None-Match "*"`, then `If-Match`. Its `<claim_mac>` is `blake3::keyed_hash(&k_name, b"claim\0" || name)` in hex. Add it to the control records that are sealed at rest.
+
+### `03-sparse-storage-and-s3.md` → Garbage collection (Modify)
+
+Append a step:
+
+> 7. List `refs/claims/`. Delete each record whose age at the GC start time has reached `CLAIM_RETENTION_SECONDS`, unless it is a claim that still counts. Age is the store's modification time, as for other objects. A record that cannot be read or verified is deleted by age alone and does not stop the collection, because a claim names no other object.
 
 ### `03-sparse-storage-and-s3.md` → S3 prefix layout (Remove)
 
@@ -233,7 +246,7 @@ In the `kleya launch` synopsis, add `[--shared-write]` to the Space group. Witho
 
 > - Verify shared publication with two daemons on one Space: a Git commit and a `jj` commit on one host are readable on the other; a workspace moved between hosts keeps its branch and staged changes; concurrent updates to one branch preserve both commits; a checked-out branch never moves under its workspace; concurrent `jj` operations merge; exactly one host succeeds in each atomic operation in `shared/`; and an interruption after every publication step leaves no published ref pointing to a missing object.
 > - Verify contributions: commits by a writer limited to a workspace are readable on every host at `space/<ws>/<branch>`; work without a branch or bookmark is readable at `space/<ws>/head`; a branch and a workspace of the same name coexist; no sequence of its writes moves a shared Git ref or `jj` bookmark or replaces a shared artifact; and garbage collection keeps contributed objects while the lease names them.
-> - Verify claims and access: one of many concurrent claimants wins; a claim lapses with its grant and after a revocation; a host refuses a limited writer's replacement of a claim that it has seen; a limited writer cannot release another workspace's claim; an unlimited one can; an `OpHeadRecord` with a limited grant is refused; and `attach` without `--ws` or `--shared-write` signs nothing.
+> - Verify claims and access: one of many concurrent claimants wins; a claim lapses with its grant and after a revocation; a host refuses a limited writer's replacement of a claim that it has seen; a limited writer cannot release another workspace's claim; an unlimited one can; `gc` deletes released, lapsed and unverifiable claims at 30 days and not one second before, keeps one that still counts, and never deletes a claim made over an old record while it runs; an `OpHeadRecord` with a limited grant is refused; and `attach` without `--ws` or `--shared-write` signs nothing.
 
 ---
 
@@ -358,6 +371,8 @@ Steps 1 and 2 fix the lost-commit problem and can ship alone; until step 3, a ho
 - *Claims have their own records.* **One object for each claim instead of a change to the `coord` root.** Limited agents can then take part without being able to sign shared data, and claims do not contend for one object.
 - *Claims coordinate; they do not protect.* **They keep cooperating agents from doing the same work twice.** An agent with bucket access can delete a claim, or mislead a host that has not seen the first holder. An irreversible action needs its own safeguard.
 - *Claims lapse with the grant.* **No separate expiry or heartbeat.** An agent whose Node is gone frees its tasks without an operator, at the latest when its grant ends.
+- *Delete old claims in `gc`.* **Keep dead claims for 30 days and use the existing lock for reused names.** Grants last at most 30 days, so an older record is dead unless its holder has signed it again, which makes it new. The delay leaves a month in which to see who held a task. Conditional deletes would be simpler, but not every S3-compatible store has them, and a bucket lifecycle rule would delete a reused name without checking.
+- *The operator renews full access.* **A merging Node stops when its grant expires, after at most 30 days.** Automatic renewal would need the root key on a machine that is always online.
 - *Contributions travel in the workspace snapshot.* **No new record type.** The lease already gives them a single writer, authority, confirmation and protection from garbage collection.
 - *No global ref lock.* **Update refs locally and merge when publishing, instead of taking `refs/git_lock.sealed`.** The lock would add several store requests to every commit and still need the merge path for offline work. One path behaves the same in both cases. The cost is that two hosts can both move a branch and learn of it seconds later.
 - *Never move a checked-out branch.* **Show the stored value as `space-shared/<branch>`.** Moving it would make the next commit silently undo the other host's work.
@@ -367,7 +382,5 @@ Steps 1 and 2 fix the lost-commit problem and can ship alone; until step 3, a ho
 
 **Open questions**
 
-- Released and lapsed claims stay in the bucket, at roughly 15 KB each, because deleting one could race with a host that is claiming the same name. Should garbage collection delete them where the store supports a conditional delete?
-- An unattended merging Node stops when its grant expires. Is renewal by the operator, at most every 30 days, enough?
 - Each root update rewrites a listing of every shared file, and a snapshot is limited to 64 MiB uncompressed. Loose objects and `jj`'s per-commit refs will grow it. Should the daemon pack objects itself, or should listings be split so that only changed directories upload? Measure with a large repository before step 3 ships.
 - With `--vcs both`, a branch conflict can appear both as a conflicted `jj` bookmark and as a `space-diverged` ref. Should `jj`-managed branches skip the ref copy?
