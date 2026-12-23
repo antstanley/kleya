@@ -1,9 +1,22 @@
 ---
 import DefaultMarkdownContent from "@astrojs/starlight/components/MarkdownContent.astro";
+import { inlineDiagramSvgs } from "../lib/inline-diagrams.mjs";
+
+const svgModules = import.meta.glob<string>("../../../../docs/assets/*.svg", {
+  query: "?raw",
+  import: "default",
+  eager: true,
+});
+const svgSources = Object.fromEntries(
+  Object.entries(svgModules).map(([path, source]) => [path.split("/").at(-1), source]),
+);
+
+const renderedHtml = await Astro.slots.render("default");
+const htmlWithInlineDiagrams = inlineDiagramSvgs(renderedHtml, svgSources);
 ---
 
 <DefaultMarkdownContent>
-  <slot />
+  <Fragment set:html={htmlWithInlineDiagrams} />
 </DefaultMarkdownContent>
 
 <script>

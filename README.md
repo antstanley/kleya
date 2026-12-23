@@ -8,7 +8,7 @@ All peer networking runs over outbound **iroh** QUIC tunnels managed by a single
 
 ## Architecture at a glance
 
-![Kleya modular architecture](docs/assets/architecture.svg)
+![System architecture diagram showing an operator workstation running kleya CLI, kleyad Core, optional kleya-spaced with a local loopback NFSv3 mount, and short-lived Tier 2 plugins connecting over three outbound iroh QUIC tunnels (kleya/core/1, kleya/node/1, and kleya/space/1) to a remote Node running kleyad, kleya-noded, optional kleya-spaced, and boot-once kleya-enroll-aws, backed by Cloud APIs and encrypted S3 storage.](docs/assets/architecture.svg)
 
 Kleya splits responsibilities cleanly across six focused binaries:
 

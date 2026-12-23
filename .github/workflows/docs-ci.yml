@@ -84,6 +84,19 @@ jobs:
               exit 1
             fi
           done
+      - name: Install pinned chrome-headless-shell
+        env:
+          # Update the version and checksum together.
+          SHELL_VERSION: 152.0.7977.75
+          SHELL_SHA256: 66ffefd34dc6af6c7d8e6933546c40ed5278fa3d495c3e836895241ba3a3a19f
+        run: |
+          set -euo pipefail
+          archive="$RUNNER_TEMP/chrome-headless-shell.zip"
+          curl --proto '=https' --tlsv1.2 -fsSL --retry 3 -o "$archive" \
+            "https://storage.googleapis.com/chrome-for-testing-public/${SHELL_VERSION}/linux64/chrome-headless-shell-linux64.zip"
+          echo "${SHELL_SHA256}  ${archive}" | sha256sum -c -
+          unzip -q "$archive" -d "$RUNNER_TEMP/chrome"
+          echo "CHROME_BIN=$RUNNER_TEMP/chrome/chrome-headless-shell-linux64/chrome-headless-shell" >> "$GITHUB_ENV"
       - name: Run headless Chrome UI tests
         run: pnpm --dir apps/website test:ui
 

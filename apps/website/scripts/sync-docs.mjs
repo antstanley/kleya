@@ -114,10 +114,12 @@ export function stripLeadingH1(markdown) {
   return stripped.replace(/^\n+/, "");
 }
 
+const SAFE_SVG_ASSET = /^assets\/([a-z0-9][a-z0-9-]*\.svg)$/;
+
 /**
  * Rewrite a single Markdown link destination outside code blocks and inline code.
  */
-function rewriteDestination(rawDestination, sourceFile) {
+function rewriteDestination(rawDestination, sourceFile, availableAssets) {
   // Split optional link title: `target "title"` or `<target> "title"`.
   const match = rawDestination.match(/^(\s*)(<[^>]+>|[^\s]+)(\s+[\s\S]*)?$/);
   if (!match) {
@@ -138,8 +140,15 @@ function rewriteDestination(rawDestination, sourceFile) {
   const cleanedPath = pathPart.replace(/^\.\//, "");
 
   let rewritten;
-  if (cleanedPath === "assets/architecture.svg") {
-    rewritten = `/assets/architecture.svg${fragment}`;
+  const assetMatch = cleanedPath.match(SAFE_SVG_ASSET);
+  if (assetMatch) {
+    const assetName = assetMatch[1];
+    if (availableAssets && !availableAssets.has(assetName)) {
+      throw new Error(
+        `sync-docs: missing SVG asset "docs/${cleanedPath}" referenced in docs/${sourceFile}`,
+      );
+    }
+    rewritten = `/assets/${assetName}${fragment}`;
   } else if (cleanedPath.startsWith("../")) {
     const repoPath = cleanedPath.slice(3);
     if (!repoPath || repoPath.startsWith("../") || repoPath.includes("/../")) {
@@ -169,7 +178,7 @@ function rewriteDestination(rawDestination, sourceFile) {
 /**
  * Rewrite Markdown links in a single non-fenced line while skipping inline backtick code spans.
  */
-function rewriteLineLinks(line, sourceFile) {
+function rewriteLineLinks(line, sourceFile, availableAssets) {
   let out = "";
   let i = 0;
 
@@ -239,7 +248,7 @@ function rewriteLineLinks(line, sourceFile) {
         if (parenDepth === 0) {
           const labelPart = line.slice(start, cursor);
           const rawDest = line.slice(cursor + 1, destEnd - 1);
-          const rewrittenDest = rewriteDestination(rawDest, sourceFile);
+          const rewrittenDest = rewriteDestination(rawDest, sourceFile, availableAssets);
           out += `${labelPart}(${rewrittenDest})`;
           i = destEnd;
           continue;
@@ -258,7 +267,7 @@ function rewriteLineLinks(line, sourceFile) {
  * Rewrite relative Markdown links and asset paths in prose while leaving fenced
  * code blocks (` ``` ` and `~~~`) and inline code spans untouched.
  */
-export function rewriteMarkdownLinks(markdown, sourceFile) {
+export function rewriteMarkdownLinks(markdown, sourceFile, availableAssets) {
   const lines = markdown.split("\n");
   let activeFenceChar = null;
   let activeFenceLen = 0;
@@ -271,7 +280,7 @@ export function rewriteMarkdownLinks(markdown, sourceFile) {
         activeFenceLen = openMatch[1].length;
         return line;
       }
-      return rewriteLineLinks(line, sourceFile);
+      return rewriteLineLinks(line, sourceFile, availableAssets);
     }
 
     const closePattern = new RegExp(`^[ ]{0,3}${activeFenceChar}{${activeFenceLen},}[ \\t]*$`);
@@ -288,14 +297,14 @@ export function rewriteMarkdownLinks(markdown, sourceFile) {
 /**
  * Render one canonical `docs/<sourceFile>` document into a Starlight content page.
  */
-export function renderSyncedDoc(sourceFile, rawMarkdown) {
+export function renderSyncedDoc(sourceFile, rawMarkdown, availableAssets) {
   const entry = DOC_MAP[sourceFile];
   if (!entry) {
     throw new Error(`sync-docs: no DOC_MAP entry for "${sourceFile}"`);
   }
 
   const bodyWithoutH1 = stripLeadingH1(rawMarkdown);
-  const rewrittenBody = rewriteMarkdownLinks(bodyWithoutH1, sourceFile).trimEnd();
+  const rewrittenBody = rewriteMarkdownLinks(bodyWithoutH1, sourceFile, availableAssets).trimEnd();
   const editUrl = `${REPO_EDIT_BASE}${sourceFile}`;
 
   const frontmatter = [
@@ -346,28 +355,41 @@ export async function syncDocs({ docsDir, websiteDir }) {
   await rm(join(contentRoot, "guides"), { recursive: true, force: true });
   await rm(join(contentRoot, "reference"), { recursive: true, force: true });
 
+  // Discover all SVG diagrams in docs/assets/ before rewriting links so missing assets fail fast.
+  const assetsSrcDir = join(docsDir, "assets");
+  const assetEntries = await readdir(assetsSrcDir, { withFileTypes: true });
+  const svgAssets = assetEntries
+    .filter((entry) => entry.isFile() && /^[a-z0-9][a-z0-9-]*\.svg$/.test(entry.name))
+    .map((entry) => entry.name)
+    .sort();
+  const availableAssets = new Set(svgAssets);
+
   const writtenFiles = [];
   for (const sourceFile of expectedFiles) {
     const entry = DOC_MAP[sourceFile];
     const sourcePath = join(docsDir, sourceFile);
     const destPath = join(contentRoot, entry.dest);
     const rawMarkdown = await readFile(sourcePath, "utf8");
-    const rendered = renderSyncedDoc(sourceFile, rawMarkdown);
+    const rendered = renderSyncedDoc(sourceFile, rawMarkdown, availableAssets);
 
     await mkdir(dirname(destPath), { recursive: true });
     await writeFile(destPath, rendered, "utf8");
     writtenFiles.push(entry.dest);
   }
 
-  // Copy architecture diagram into public/assets/ so both / and /architecture/ resolve it.
-  const archSource = join(docsDir, "assets", "architecture.svg");
-  const archDest = join(websiteDir, "public", "assets", "architecture.svg");
-  await mkdir(dirname(archDest), { recursive: true });
-  await copyFile(archSource, archDest);
+  // Copy all docs/assets/*.svg into public/assets/ cleanly so stale diagrams never linger.
+  const assetsDestDir = join(websiteDir, "public", "assets");
+  await rm(assetsDestDir, { recursive: true, force: true });
+  await mkdir(assetsDestDir, { recursive: true });
+  const copiedAssets = [];
+  for (const assetName of svgAssets) {
+    await copyFile(join(assetsSrcDir, assetName), join(assetsDestDir, assetName));
+    copiedAssets.push(`public/assets/${assetName}`);
+  }
 
   return {
     syncedDocs: writtenFiles,
-    copiedAssets: ["public/assets/architecture.svg"],
+    copiedAssets,
   };
 }
 

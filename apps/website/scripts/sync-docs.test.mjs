@@ -13,10 +13,25 @@ import {
   stripLeadingH1,
   syncDocs,
 } from "./sync-docs.mjs";
+import { inlineDiagramSvgs } from "../src/lib/inline-diagrams.mjs";
 
 const scriptDir = dirname(fileURLToPath(import.meta.url));
 const websiteDir = resolve(scriptDir, "..");
 const repoDocsDir = resolve(websiteDir, "..", "..", "docs");
+
+const EXPECTED_SVG_ASSETS = [
+  "architecture.svg",
+  "capabilities-stream-claim.svg",
+  "capabilities-tiers.svg",
+  "icon.svg",
+  "networking-enrollment.svg",
+  "networking-transport.svg",
+  "nodes-topology-aws.svg",
+  "nodes-topology-fleet.svg",
+  "nodes-topology-homelab.svg",
+  "spaces-topology-hybrid.svg",
+  "spaces-topology-swarm.svg",
+];
 
 /** Extract non-fenced lines from Markdown so assertions inspect prose only. */
 function proseLines(markdown) {
@@ -116,6 +131,18 @@ describe("rewriteMarkdownLinks", () => {
       /unmapped relative doc link/,
     );
   });
+
+  it("rewrites known SVG assets and throws on missing ones", () => {
+    const available = new Set(["nodes-topology-aws.svg"]);
+    assert.equal(
+      rewriteMarkdownLinks("![AWS](assets/nodes-topology-aws.svg)", "nodes.md", available),
+      "![AWS](/assets/nodes-topology-aws.svg)",
+    );
+    assert.throws(
+      () => rewriteMarkdownLinks("![Gone](assets/gone.svg)", "nodes.md", available),
+      /missing SVG asset "docs\/assets\/gone\.svg" referenced in docs\/nodes\.md/,
+    );
+  });
 });
 
 describe("renderSyncedDoc", () => {
@@ -132,6 +159,60 @@ describe("renderSyncedDoc", () => {
     );
     assert.doesNotMatch(rendered, /\n# Nodes Guide\n/);
     assert.match(rendered, /See \[Spaces\]\(\/guides\/spaces\/\)\./);
+  });
+});
+
+describe("inlineDiagramSvgs", () => {
+  const img = (attrs) => `<p><img ${attrs}></p>`;
+  const svgSources = {
+    "architecture.svg": [
+      '<?xml version="1.0"?>',
+      "<!-- comment -->",
+      '<svg viewBox="0 0 10 10" role="img" aria-label="Old label">',
+      "<style>.a { fill: red }</style><text>kleya</text></svg>",
+    ].join("\n"),
+    "icon.svg": '<svg viewBox="0 0 1 1"><path d="M0 0"/></svg>',
+  };
+
+  it("replaces a standalone diagram image with a frameless labelled inline SVG", () => {
+    const html = `<p>Before</p>${img('src="/assets/architecture.svg" alt="How Kleya fits"')}<p>After</p>`;
+    const actual = inlineDiagramSvgs(html, svgSources);
+
+    assert.match(actual, /^<p>Before<\/p><figure class="kleya-diagram not-content"><svg\b/);
+    assert.match(actual, /<\/svg><\/figure><p>After<\/p>$/);
+    const openTag = actual.match(/<svg\b[^>]*>/)[0];
+    assert.match(openTag, /\brole="img"/);
+    assert.match(openTag, /\bclass="[^"]*\bkleya-svg\b[^"]*"/);
+    assert.equal(openTag.match(/\baria-label="/g).length, 1);
+    assert.match(openTag, /\baria-label="How Kleya fits"/);
+    assert.doesNotMatch(actual, /<img\b|<style\b|<\?xml|<!--/);
+  });
+
+  it("accepts > inside quoted attributes and escapes angle brackets in aria-label", () => {
+    const actual = inlineDiagramSvgs(
+      img('alt="CLI -> kleya-node-<p> &#x26; more" src="/assets/icon.svg"'),
+      svgSources,
+    );
+    assert.match(actual, /aria-label="CLI -&gt; kleya-node-&lt;p&gt; &#x26; more"/);
+    assert.doesNotMatch(actual, /<img\b/);
+  });
+
+  it("leaves non-diagram HTML untouched", () => {
+    for (const html of [
+      "<p>No images here.</p>",
+      img('src="/images/photo.png" alt="Photo"'),
+      img('src="https://example.com/assets/architecture.svg" alt="Remote"'),
+      '<p>Inline <img src="/assets/icon.svg" alt="icon"> in a sentence.</p>',
+    ]) {
+      assert.equal(inlineDiagramSvgs(html, svgSources), html);
+    }
+  });
+
+  it("throws when the referenced diagram does not exist", () => {
+    assert.throws(
+      () => inlineDiagramSvgs(img('src="/assets/no-such-diagram.svg" alt="Missing"'), svgSources),
+      /no SVG source for "\/assets\/no-such-diagram\.svg"/,
+    );
   });
 });
 
@@ -152,13 +233,16 @@ describe("syncDocs against real repository docs/", () => {
     assert.equal(Object.keys(DOC_MAP).length, 11);
   });
 
-  it("syncs all canonical guides with zero unrewritten .md links and copies architecture.svg", async () => {
+  it("syncs all canonical guides with zero unrewritten links or ASCII diagrams and copies every SVG", async () => {
     const tempWebsite = await mkdtemp(join(tmpdir(), "kleya-sync-docs-"));
     try {
       const result = await syncDocs({ docsDir: repoDocsDir, websiteDir: tempWebsite });
 
       assert.equal(result.syncedDocs.length, 11);
-      assert.deepEqual(result.copiedAssets, ["public/assets/architecture.svg"]);
+      assert.deepEqual(
+        result.copiedAssets,
+        EXPECTED_SVG_ASSETS.map((name) => `public/assets/${name}`),
+      );
 
       for (const [sourceFile, entry] of Object.entries(DOC_MAP)) {
         const destPath = join(tempWebsite, "src", "content", "docs", entry.dest);
@@ -186,17 +270,24 @@ describe("syncDocs against real repository docs/", () => {
         );
         assert.doesNotMatch(
           prose,
-          /\]\(assets\/architecture\.svg\)/,
-          `${entry.dest} still contains a relative assets/architecture.svg path`,
+          /\]\((?:\.\/)?assets\/[^)]*\.svg/,
+          `${entry.dest} still contains a relative assets/*.svg path`,
+        );
+        // Checked across the whole body: ASCII diagrams normally live inside code fences.
+        assert.doesNotMatch(
+          body,
+          /[\u2500-\u257f\u25b6\u25c0]/,
+          `${entry.dest} still contains an ASCII box-drawing diagram`,
         );
       }
 
-      const copiedSvg = await readFile(
-        join(tempWebsite, "public", "assets", "architecture.svg"),
-        "utf8",
-      );
-      const sourceSvg = await readFile(join(repoDocsDir, "assets", "architecture.svg"), "utf8");
-      assert.equal(copiedSvg, sourceSvg);
+      const assetsDir = join(tempWebsite, "public", "assets");
+      assert.deepEqual((await readdir(assetsDir)).sort(), EXPECTED_SVG_ASSETS);
+      for (const name of EXPECTED_SVG_ASSETS) {
+        const copied = await readFile(join(assetsDir, name), "utf8");
+        const source = await readFile(join(repoDocsDir, "assets", name), "utf8");
+        assert.equal(copied, source, `${name} must match docs/assets/${name}`);
+      }
     } finally {
       await rm(tempWebsite, { recursive: true, force: true });
     }
@@ -218,6 +309,25 @@ describe("syncDocs against real repository docs/", () => {
       await assert.rejects(
         () => syncDocs({ docsDir: fakeDocs, websiteDir: fakeWebsite }),
         /unmapped documentation file\(s\) in docs\/: brand-new-guide\.md/,
+      );
+    } finally {
+      await rm(tempRoot, { recursive: true, force: true });
+    }
+  });
+
+  it("throws when a guide references an SVG missing from docs/assets/", async () => {
+    const tempRoot = await mkdtemp(join(tmpdir(), "kleya-sync-missing-svg-"));
+    const fakeDocs = join(tempRoot, "docs");
+    try {
+      await mkdir(join(fakeDocs, "assets"), { recursive: true });
+      for (const file of Object.keys(DOC_MAP)) {
+        await writeFile(join(fakeDocs, file), `# ${file}\n\nBody.\n`, "utf8");
+      }
+      await writeFile(join(fakeDocs, "nodes.md"), "# Nodes\n\n![Gone](assets/gone.svg)\n", "utf8");
+
+      await assert.rejects(
+        () => syncDocs({ docsDir: fakeDocs, websiteDir: join(tempRoot, "website") }),
+        /missing SVG asset "docs\/assets\/gone\.svg" referenced in docs\/nodes\.md/,
       );
     } finally {
       await rm(tempRoot, { recursive: true, force: true });

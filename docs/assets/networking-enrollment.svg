@@ -1,0 +1,120 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 860 442" width="860" height="442" class="kleya-svg" role="img" aria-label="Post-quantum enrollment and pairing handshake on kleya/core/1 between Controller kleyad and Node kleyad: controller dials kleya/core/1; Node replies with revision and Hello; controller generates an ephemeral ML-KEM-768 keypair and 32-byte challenge (optionally sealing a 32-byte secret via its kleya-node provider plugin) and sends Challenge; Node optionally decrypts the secret via its kleya-enroll helper, encapsulates ML-KEM-768, signs the 4,403-byte transcript with ML-DSA-65, derives keys via BLAKE3-XOF, and replies Proof; controller verifies signature, fingerprint or secret, and tag, persists HostBinding, and sends Commit; Node verifies Commit, persists HostBinding, and replies Paired.">
+  <defs>
+    <style>
+      .kleya-svg {
+        --kd-bg: #ffffff;
+        --kd-surface: #ffffff;
+        --kd-ink: #0f172a;
+        --kd-muted: #475569;
+        --kd-line: #64748b;
+        --kd-stroke: #94a3b8;
+        --kd-hairline: #d5ddd9;
+        --kd-core-stroke: #ea580c;
+        --kd-core-fill: rgba(234, 88, 12, 0.08);
+        --kd-core-text: #c2410c;
+      }
+      @media (prefers-color-scheme: dark) {
+        .kleya-svg {
+          --kd-bg: #0b0f12;
+          --kd-surface: #131a21;
+          --kd-ink: #eef3f7;
+          --kd-muted: #94a3b8;
+          --kd-line: #5b6d7c;
+          --kd-stroke: #3c4c59;
+          --kd-hairline: #232f39;
+          --kd-core-stroke: #fb923c;
+          --kd-core-fill: rgba(249, 115, 22, 0.11);
+          --kd-core-text: #fdba74;
+        }
+      }
+      .k-mono { font-family: ui-monospace, 'SFMono-Regular', Menlo, Consolas, monospace; }
+      .k-sans { font-family: system-ui, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif; }
+      .k-ink { fill: var(--kd-ink); }
+      .k-muted { fill: var(--kd-muted); }
+      .k-core-text { fill: var(--kd-core-text); }
+      .k-surface { fill: var(--kd-surface); stroke: var(--kd-stroke); }
+      .k-core { fill: var(--kd-core-fill); stroke: var(--kd-core-stroke); }
+      .k-line { fill: none; stroke: var(--kd-line); }
+      .k-line-core { fill: none; stroke: var(--kd-core-stroke); }
+      .k-hairline { fill: none; stroke: var(--kd-hairline); }
+      .k-halo { paint-order: stroke; stroke: var(--kd-bg); stroke-width: 5px; stroke-linejoin: round; }
+      .k-arrow-line { fill: var(--kd-line); }
+      .k-arrow-core { fill: var(--kd-core-stroke); }
+    </style>
+
+    <marker id="ne-arr-end" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto">
+      <path d="M 1 1.5 L 8.5 5 L 1 8.5 Z" class="k-arrow-line"/>
+    </marker>
+    <marker id="ne-core-end" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto">
+      <path d="M 1 1.5 L 8.5 5 L 1 8.5 Z" class="k-arrow-core"/>
+    </marker>
+  </defs>
+
+  <!-- Lifelines -->
+  <line x1="156" y1="68" x2="156" y2="430" class="k-hairline" stroke-width="1.3" stroke-dasharray="4 4"/>
+  <line x1="704" y1="68" x2="704" y2="430" class="k-hairline" stroke-width="1.3" stroke-dasharray="4 4"/>
+
+  <!-- Actor headers: Core octagons -->
+  <polygon points="78,12 234,12 244,22 244,58 234,68 78,68 68,58 68,22"
+           class="k-core" stroke-width="1.6" stroke-linejoin="round"/>
+  <text x="156" y="38" text-anchor="middle" class="k-mono k-core-text" font-size="13.5" font-weight="700">Controller kleyad</text>
+  <text x="156" y="55" text-anchor="middle" class="k-sans k-muted" font-size="10">Workstation</text>
+
+  <polygon points="626,12 782,12 792,22 792,58 782,68 626,68 616,58 616,22"
+           class="k-core" stroke-width="1.6" stroke-linejoin="round"/>
+  <text x="704" y="38" text-anchor="middle" class="k-mono k-core-text" font-size="13.5" font-weight="700">Node kleyad</text>
+  <text x="704" y="55" text-anchor="middle" class="k-sans k-muted" font-size="10">Remote host</text>
+
+  <!-- Step 1: Dial ALPN -->
+  <circle cx="156" cy="96" r="9" class="k-surface" stroke-width="1.3"/>
+  <text x="156" y="100" text-anchor="middle" class="k-mono k-ink" font-size="10" font-weight="700">1</text>
+  <line x1="168" y1="96" x2="698" y2="96" class="k-line" stroke-width="1.5" marker-end="url(#ne-arr-end)"/>
+  <text x="430" y="89" text-anchor="middle" class="k-mono k-ink k-halo" font-size="10.5">dial QUIC ALPN "kleya/core/1"</text>
+
+  <!-- Step 2: Hello -->
+  <circle cx="704" cy="134" r="9" class="k-surface" stroke-width="1.3"/>
+  <text x="704" y="138" text-anchor="middle" class="k-mono k-ink" font-size="10" font-weight="700">2</text>
+  <line x1="692" y1="134" x2="162" y2="134" class="k-line" stroke-width="1.5" marker-end="url(#ne-arr-end)"/>
+  <text x="430" y="127" text-anchor="middle" class="k-mono k-ink k-halo" font-size="10.5">revision + Hello { host_id, nonce, boot }</text>
+
+  <!-- Controller local work (clean accent bar, no box) -->
+  <line x1="170" y1="154" x2="170" y2="184" class="k-line-core" stroke-width="2"/>
+  <text x="180" y="166" class="k-sans k-ink" font-size="10.5">Generate ephemeral <tspan class="k-mono k-core-text">ML-KEM-768</tspan> keypair (1,184 B) + 32 B challenge</text>
+  <text x="180" y="181" class="k-sans k-muted" font-size="10">Secret mode: seal 32 B secret via <tspan class="k-mono">kleya-node-&lt;p&gt;</tspan></text>
+
+  <!-- Step 3: Challenge -->
+  <circle cx="156" cy="208" r="9" class="k-core" stroke-width="1.3"/>
+  <text x="156" y="212" text-anchor="middle" class="k-mono k-core-text" font-size="10" font-weight="700">3</text>
+  <line x1="168" y1="208" x2="698" y2="208" class="k-line-core" stroke-width="1.7" marker-end="url(#ne-core-end)"/>
+  <text x="430" y="201" text-anchor="middle" class="k-mono k-core-text k-halo" font-size="10.5" font-weight="600">Challenge { kem_pub, envelope?, challenge }</text>
+
+  <!-- Node local work (clean accent bar, right-aligned beside Node lifeline) -->
+  <line x1="690" y1="228" x2="690" y2="276" class="k-line-core" stroke-width="2"/>
+  <text x="680" y="241" text-anchor="end" class="k-sans k-muted" font-size="10">Secret mode: spawn <tspan class="k-mono">kleya-enroll-&lt;p&gt;</tspan> (IMDSv2 + KMS decrypt)</text>
+  <text x="680" y="257" text-anchor="end" class="k-sans k-ink" font-size="10.5">Encapsulate <tspan class="k-mono k-core-text">ML-KEM-768</tspan> · sign 4,403 B transcript (<tspan class="k-mono k-core-text">ML-DSA-65</tspan>)</text>
+  <text x="680" y="273" text-anchor="end" class="k-sans k-muted" font-size="10">Derive <tspan class="k-mono">pairing_key</tspan>, <tspan class="k-mono">node_proof_key</tspan>, <tspan class="k-mono">ack_key</tspan> via <tspan class="k-mono">BLAKE3-XOF</tspan></text>
+
+  <!-- Step 4: Proof -->
+  <circle cx="704" cy="300" r="9" class="k-core" stroke-width="1.3"/>
+  <text x="704" y="304" text-anchor="middle" class="k-mono k-core-text" font-size="10" font-weight="700">4</text>
+  <line x1="692" y1="300" x2="162" y2="300" class="k-line-core" stroke-width="1.7" marker-end="url(#ne-core-end)"/>
+  <text x="430" y="293" text-anchor="middle" class="k-mono k-core-text k-halo" font-size="10.5" font-weight="600">Proof { kem_ct, pqc_pub, pqc_sig, mode, tag }</text>
+
+  <!-- Controller verification & persistence -->
+  <line x1="170" y1="319" x2="170" y2="349" class="k-line-core" stroke-width="2"/>
+  <text x="180" y="331" class="k-sans k-ink" font-size="10.5">Verify <tspan class="k-mono k-core-text">ML-DSA-65</tspan> signature, fingerprint / secret &amp; proof tag</text>
+  <text x="180" y="346" class="k-sans k-muted" font-size="10">Atomically persist <tspan class="k-mono">HostBinding</tspan> (<tspan class="k-mono">state = "paired"</tspan>)</text>
+
+  <!-- Step 5: Commit -->
+  <circle cx="156" cy="374" r="9" class="k-core" stroke-width="1.3"/>
+  <text x="156" y="378" text-anchor="middle" class="k-mono k-core-text" font-size="10" font-weight="700">5</text>
+  <line x1="168" y1="374" x2="698" y2="374" class="k-line-core" stroke-width="1.7" marker-end="url(#ne-core-end)"/>
+  <text x="430" y="367" text-anchor="middle" class="k-mono k-core-text k-halo" font-size="10.5" font-weight="600">Commit { method, tag = keyed_hash(ack_key, transcript) }</text>
+
+  <!-- Step 6: Paired -->
+  <circle cx="704" cy="416" r="9" class="k-core" stroke-width="1.3"/>
+  <text x="704" y="420" text-anchor="middle" class="k-mono k-core-text" font-size="10" font-weight="700">6</text>
+  <line x1="692" y1="416" x2="162" y2="416" class="k-line-core" stroke-width="1.7" marker-end="url(#ne-core-end)"/>
+  <text x="430" y="409" text-anchor="middle" class="k-mono k-core-text k-halo" font-size="11" font-weight="700">Paired</text>
+  <text x="680" y="402" text-anchor="end" class="k-sans k-muted" font-size="9.5">verify tag · persist HostBinding</text>
+</svg>

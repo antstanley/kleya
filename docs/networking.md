@@ -4,19 +4,9 @@ Kleya replaces SSH, bastion hosts, inbound firewall rules, and overlay VPNs with
 
 ## 1. Transport layer (`iroh` 1.7 QUIC)
 
-Every workstation and remote Node runs a single `kleyad` process backed by `crates/kleya-net` — the **only** crate in the entire workspace that depends on `iroh`. All capabilities (`kleya-noded`, `kleya-spaced`, and custom `kleya-<cap>d` daemons) share that single UDP socket and NAT mapping instead of binding separate ports or maintaining separate relay connections.
+Every workstation and remote Node runs a single `kleyad` process backed by `crates/kleya-net` — the **only** crate in the entire workspace that depends on `iroh`. All capabilities (`kleya-noded`, `kleya-spaced`, and custom `kleya-<cap>d` daemons) attach locally through `kleyad.sock` and `kleyad-streams.sock` and share that single UDP socket and NAT mapping, while `kleyad` maintains three separate QUIC connections (`kleya/core/1`, `kleya/node/1`, and `kleya/space/1`) over direct UDP hole-punching or an encrypted `iroh` relay so bulk Space transfers never starve interactive Node PTYs or Core heartbeats.
 
-```text
-  Workstation (kleyad)                             Remote Node (kleyad)
-  ┌──────────────────────────┐                     ┌──────────────────────────┐
-  │ Single iroh 1.7 Endpoint │                     │ Single iroh 1.7 Endpoint │
-  │  ├─ QUIC conn: core/1 ◀══╪═══ direct UDP ═════▶│  ├─ kleya/core/1 (Core)  │
-  │  ├─ QUIC conn: node/1 ◀══╪═══ hole-punched ═══▶│  ├─ kleya/node/1 (noded) │
-  │  └─ QUIC conn: space/1◀══╪═══ or iroh relay ══▶│  └─ kleya/space/1(spaced)│
-  └──────────────────────────┘                     └──────────────────────────┘
-        ▲               ▲                                ▲               ▲
-   kleyad.sock   kleyad-streams.sock                kleyad.sock   kleyad-streams.sock
-```
+![Transport layer diagram showing a workstation kleyad on the left and a remote Node kleyad on the right, each binding a single iroh 1.7 Endpoint on one UDP socket backed by local kleyad.sock and kleyad-streams.sock Unix sockets. Between the two endpoints, three separate bidirectional QUIC connections carry traffic over direct UDP hole-punching or an encrypted iroh relay with an independent 136 MiB receive window per ALPN: kleya/core/1 in orange for pairing and control, kleya/node/1 in blue for interactive PTYs and exec, and kleya/space/1 in green for bulk Space chunk sync.](assets/networking-transport.svg)
 
 ### NAT traversal, relays, and zero-SSH posture
 
@@ -92,31 +82,9 @@ Verifying this single 64-hex string during `--enrollment fingerprint` pins both 
 
 ## 4. Post-quantum enrollment & reconnect (`kleya/core/1`)
 
-Before `kleyad` will route any `paired-controller-only` capability (such as `kleya/node/1`) or execute remote Core commands, controller and Node complete a mutually authenticated post-quantum handshake over `kleya/core/1`.
+Before `kleyad` will route any `paired-controller-only` capability (such as `kleya/node/1`) or execute remote Core commands, controller and Node complete a six-step mutually authenticated post-quantum handshake over `kleya/core/1`. The controller dials the Node, receives `Hello`, generates an ephemeral `ML-KEM-768` keypair and 32-byte challenge (plus a KMS-sealed secret envelope in `secret` mode), verifies the Node's `ML-DSA-65`-signed and `BLAKE3-XOF`-authenticated `Proof` before persisting `HostBinding`, and finishes with a keyed `Commit` that the Node validates and acknowledges with `Paired`.
 
-```text
-  Controller kleyad                                          Node kleyad
-  ─────────────────                                          ───────────
-  (dial QUIC ALPN "kleya/core/1") ──────────────────────────▶
-  ◀──────────────────────── revision + Hello { host_id, nonce, boot }
-  Generate fresh ML-KEM-768 keypair (1,184 B ek)
-  + 32 B random challenge
-  [if secret mode: seal 32 B secret via provider plugin]
-  Challenge { kem_pub, envelope?, challenge } ──────────────▶
-                                                             [if secret mode: spawn
-                                                              kleya-enroll-<p> to decrypt
-                                                              32 B secret via IMDSv2 + KMS]
-                                                             Encapsulate ML-KEM-768 (1,088 B ct)
-                                                             Sign 4,403 B transcript with ML-DSA-65
-                                                             Derive (pairing_key, node_proof_key,
-                                                              controller_ack_key) via BLAKE3-XOF
-  ◀──────────── Proof { kem_ct, pqc_pub, pqc_sig, mode, tag }
-  Verify lengths, ML-DSA-65 sig, fingerprint/secret & tag
-  Atomically persist HostBinding (state="paired")
-  Commit { method, tag = keyed_hash(ack_key, transcript) } ─▶
-                                                             Verify tag, persist HostBinding
-  ◀────────────────────────────────────────────────── Paired
-```
+![Six-step sequence diagram of the post-quantum enrollment handshake on kleya/core/1 between Controller kleyad and Node kleyad: step 1, controller dials QUIC ALPN kleya/core/1; step 2, Node sends revision and Hello with host_id, nonce, and boot; controller generates an ephemeral ML-KEM-768 keypair and 32-byte challenge (sealing a 32-byte secret via its kleya-node provider plugin in secret mode); step 3, controller sends Challenge; Node decrypts the secret via its kleya-enroll helper if in secret mode, encapsulates ML-KEM-768, signs the 4,403-byte transcript with ML-DSA-65, and derives pairing_key, node_proof_key, and ack_key via BLAKE3-XOF; step 4, Node returns Proof; controller verifies signature, fingerprint or secret, and tag, then atomically persists HostBinding; step 5, controller sends Commit with keyed_hash(ack_key, transcript); step 6, Node verifies the tag, persists HostBinding, and confirms Paired.](assets/networking-enrollment.svg)
 
 ### Canonical 4,403-byte transcript
 
