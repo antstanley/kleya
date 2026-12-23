@@ -22,7 +22,9 @@ examine_globs = [
     "crates/space-daemon/src/packlets.rs",
     "crates/space-daemon/src/worker/generations.rs",
     "crates/space-daemon/src/worker/writers.rs",
+    "crates/space-nfs/src/cache/index.rs",
     "crates/space-nfs/src/peer.rs",
+    "crates/space-nfs/src/volume.rs",
 ]
 
 # Skip generated/snapshot files and obvious noise.

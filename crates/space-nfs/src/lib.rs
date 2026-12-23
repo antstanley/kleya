@@ -11,18 +11,23 @@
 )]
 
 pub mod access;
+mod cache;
+mod dispatch;
 pub mod inode_locks;
 pub mod limits;
 mod listener;
 pub mod mount;
 pub mod peer;
 pub mod proto;
+mod reserve;
 pub mod rpc;
 pub mod server;
 pub mod storage;
 pub mod vfs;
+mod volume;
 pub mod xdr;
 
+pub use cache::{CacheStats, ChunkOrigin};
 pub use inode_locks::{ExclusiveInodeLock, InodeLocks, SharedInodeLock};
 pub use listener::{NfsAddress, NfsEndpoint};
 pub use mount::{
@@ -32,3 +37,4 @@ pub use mount::{
 pub use server::{NfsServer, NfsServerHandle};
 pub use storage::EncryptedLocalStore;
 pub use vfs::{ChunkHydrator, ColdReadPolicy, OfflineChunkHydrator, SpaceVfs, Staged};
+pub use volume::VolumeSpace;

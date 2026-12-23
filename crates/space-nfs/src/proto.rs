@@ -112,6 +112,8 @@ pub enum NfsStat3 {
     Inval = 22,
     /// File too large.
     FBig = 27,
+    /// No space left on the volume of the local store.
+    NoSpc = 28,
     /// Read-only filesystem (non-leased workspace, published artifact, `allowed_signers`).
     RoFs = 30,
     /// Filename too long.

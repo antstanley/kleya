@@ -192,6 +192,16 @@ pub const CACHE_MAX_GIB_MIN: u32 = 1;
 pub const CACHE_MAX_GIB_MAX: u32 = 16_384;
 /// Default local `NVMe` chunk cache budget in GiB.
 pub const CACHE_MAX_GIB_DEFAULT: u32 = 20;
+/// Share of `cache_max_gib` that eviction reduces the cache to.
+pub const CACHE_LOW_WATER_PERCENT: u64 = 90;
+/// Maximum age of an unpersisted access order of the cache, in seconds.
+pub const CACHE_RECENCY_PERSIST_SECONDS: u64 = 10;
+/// Time an unread prefetched chunk is protected from early eviction, in seconds.
+pub const PREFETCH_PROTECT_SECONDS: u64 = 60;
+/// Share of its volume that the cache leaves free, unless `DISK_RESERVE_BYTES_MAX` is less.
+pub const DISK_RESERVE_PERCENT: u64 = 5;
+/// Most free space that the cache leaves on its volume, in bytes (10 GiB).
+pub const DISK_RESERVE_BYTES_MAX: u64 = 10_737_418_240;
 
 /// Current Space local IPC protocol version.
 pub const IPC_VERSION_V1: u32 = 1;
@@ -229,6 +239,10 @@ const _: () = assert!(
 );
 const _: () = assert!(CACHE_MAX_GIB_MIN <= CACHE_MAX_GIB_DEFAULT);
 const _: () = assert!(CACHE_MAX_GIB_DEFAULT <= CACHE_MAX_GIB_MAX);
+const _: () = assert!(CACHE_LOW_WATER_PERCENT < 100);
+const _: () = assert!(DISK_RESERVE_PERCENT < 100);
+// A crash loses the records of chunks that are still protected, not of older ones.
+const _: () = assert!(CACHE_RECENCY_PERSIST_SECONDS < PREFETCH_PROTECT_SECONDS);
 const _: () = assert!(INLINE_FILE_B64_MAX == 5_464);
 const _: () = assert!(PACKLET_HEADER_DECOMPRESSED_BYTES_MAX < PACKLET_MAX_BYTES);
 const _: () = assert!(PACKLET_HEADER_DECOMPRESSED_BYTES_MAX < SNAPSHOT_DECOMPRESSED_BYTES_MAX);

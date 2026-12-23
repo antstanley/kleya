@@ -224,6 +224,8 @@ Read `data.entries[].action` from `kleya update --check --json`: `replace` and `
 
 Update the workstation first, then each paired Node with `kleya node update`, before any other command to that Node. The files come from `bin_dir` and must be built for the Node, so a macOS workstation needs both flags for a Linux Node. The command waits up to four minutes for the Node to return and ends open sessions on it. If it exits `74`, read the reason: a refused binary changed nothing, and a `kleyad` that did not work has been replaced by the previous one. Running it again is safe.
 
+If a program in a Space fails with `No space left on device`, the disk that holds the Space's local store is full; the chunk cache has already made room. Free disk space and repeat the program. Do not unmount with `--force` or `--offline` to gain space: that discards edits that are not flushed.
+
 ## Exit codes & reactions
 
 | Code | Meaning | Action |

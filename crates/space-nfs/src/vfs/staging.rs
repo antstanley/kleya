@@ -8,7 +8,7 @@
 use super::SpaceVfs;
 use crate::{
     proto::FType3,
-    storage::{ObjectChanges, StoredInode, ROOT_INO},
+    storage::{ObjectChanges, Room, StoredInode, ROOT_INO},
 };
 use space_core::{
     limits::{FILE_BYTES_MAX, MODE_MASK},
@@ -382,7 +382,7 @@ impl SpaceVfs {
         if let Ok(mut parents) = self.parent_map.write() {
             parents.extend(places);
         }
-        if let Err(err) = self.store.apply(&objects) {
+        if let Err(err) = self.store.apply(&objects, Room::Free) {
             if let Ok(mut parents) = self.parent_map.write() {
                 parents.retain(|ino, _| added.binary_search(ino).is_err());
             }
@@ -456,7 +456,7 @@ mod tests {
     };
     use base64::{engine::general_purpose::STANDARD as B64, Engine as _};
     use space_core::model::{Blake3Digest, SpaceName};
-    use std::sync::Arc;
+    use std::{sync::Arc, time::Duration};
     use tokio::sync::Semaphore;
     use zeroize::Zeroizing;
 
@@ -473,7 +473,11 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let store = EncryptedLocalStore::open(dir.path(), KEY, 1024 * 1024).unwrap();
         let space = SpaceName::new("alpha").unwrap();
-        let policy = ColdReadPolicy::default();
+        // The same on every system, so that no test waits until the timeout.
+        let policy = ColdReadPolicy {
+            jukebox_window: Duration::from_secs(5),
+            ..ColdReadPolicy::default()
+        };
         let vfs = SpaceVfs::new(space, Arc::new(store), hydrator, policy).unwrap();
         (dir, vfs, WorkspaceName::new("dev").unwrap())
     }
@@ -657,7 +661,7 @@ mod tests {
         let mut dir = vfs.store().get_inode(ino).unwrap().unwrap();
         dir.ctime_ns += HOUR_NS;
         dir.mtime_ns = dir.ctime_ns;
-        vfs.store().put_inode(&dir).unwrap();
+        vfs.store().put_inode(&dir, Room::Free).unwrap();
         for step in 0..3 {
             let before = vfs.store().get_inode(ino).unwrap().unwrap();
             if step == 1 {

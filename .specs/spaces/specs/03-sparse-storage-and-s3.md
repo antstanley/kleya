@@ -1,6 +1,6 @@
 # 03 — Sparse Storage Engine and S3 Protocol
 
-**Status:** Draft · **Date:** 2026-12-22 · **Owner:** Ant Stanley · **Scope:** spaces
+**Status:** Draft · **Date:** 2026-12-23 · **Owner:** Ant Stanley · **Scope:** spaces
 
 `kleya-spaced` separates eager, lightweight metadata replication from lazy, sub-file data hydration for the Merkle entities defined in [`01-domain-model.md`](01-domain-model.md). Every participating host caches the full namespace metadata tree in an embedded `redb` database while fetching file payload chunks on demand from online peers via `kleyad` or encrypted `.spack` packlets directly from S3-compatible object storage.
 
@@ -8,7 +8,7 @@
 
 ## Responsibilities
 
-1. Maintain local transactional tables for slice roots, inodes, chunk manifests, packlet offset directories, and LRU cache accounting.
+1. Maintain local transactional tables for slice roots, inodes, chunk manifests, and packlet offset directories, and account for the local chunk cache.
 2. Split files larger than `65_536` bytes with FastCDC and address every chunk by its 32-byte `BLAKE3` digest.
 3. Bundle dirty chunks into encrypted `4–16 MiB` `.spack` objects so small-file trees never incur per-file S3 request amplification.
 4. Enforce causal upload ordering: all `.spack` objects referenced by a snapshot or VCS pointer reach S3 (or peer memory for peer-only announcements) before the pointer object is written.
@@ -41,7 +41,7 @@
    - **Generation of an object.** Every object names the generation whose `k_obj_root` sealed it. New objects always use the current one. Readers accept the current one and every one that it replaces. The ID is not part of any associated data: a changed one selects another key, and decryption fails. The associated data and nonces of all these objects stay as they are.
 3. **Remote S3 object-key anonymization (`k_name`).** `blake3::keyed_hash(&k_name, token.as_bytes())` maps `<workspace>`, `<endpoint_id>`, `<op_id>`, `<cert_id>`, `<payload_blake3>`, and `<workspace>:<fenced_epoch>:<holder>` to 64-char lowercase hex tokens in S3 paths (`leases/ws-<ws_mac>.sealed`, `peers/<endpoint_mac>.sealed`, `refs/op_heads/<op_mac>.sealed`, `commits/certs/<cert_mac>.sealed`, `commits/sigs/<payload_mac>.sealed`, `quarantine/<quarantine_mac>.sealed`), preventing bucket listings from leaking project structure, epoch numbers, certificate digests, or topology.
 4. **Local host disk at-rest encryption (`k_local`).** On mount, `kleya-spaced` computes `k_local = blake3::keyed_hash(&k_local_root, &local_disk_salt_32b)` held only in `Zeroizing` RAM (on remote Nodes `local_disk_salt_32b` is ephemeral per daemon run; on operator workstations `local_disk_salt_32b` lives inside `KeyEnvelope` in the native credential store so encrypted warm caches survive restarts without placing keys on the filesystem):
-   - **Local chunk LRU cache (`cache/`):** Stores cached chunks AEAD-sealed on NVMe and decrypts into memory during `NFSPROC3_READ`.
+   - **Local chunk LRU cache (`cache/`):** Stores cached chunks AEAD-sealed on NVMe and decrypts into memory during `NFSPROC3_READ`. A chunk's file is named by a keyed `BLAKE3` hash of its digest. Size, access order and digest of each chunk are recorded in `cache/index.redb`, a database of its own, with values sealed under `k_local`. Removing `cache/` loses nothing but cached chunks.
    - **Local `redb` database:** Seals all table value blobs (inodes, directory maps, inline `<= 4 KiB` file contents, cached `PackletHeader` directories, `createverf3` tokens, and offline ref/op journals) under `k_local` before `redb` transaction commit. The index of materialised upper extents is a table keyed by `(inode, extent index)` with empty values; like inode numbers, these keys are not encrypted.
    - **Local workspace upper store (`upper/`):** Persists dirty Slice 3 workspace writes and in-place Slice 4 scratch files as `LOCAL_EXTENT_BYTES` (`65_536`-byte) AEAD-sealed extent blocks rather than plaintext host files. Stopping `kleya-spaced` or rebooting a remote Node leaves all local cache, metadata, and upper blocks cryptographically unreadable on disk. Grant expiry has the same effect until the Space is re-attached, because `k_local` is zeroized while the Space is suspended.
 
@@ -276,6 +276,20 @@ When an indexed packlet no longer exists, `kleya-spaced` drops it from the packl
 
 ---
 
+## Local cache reclamation
+
+The cache holds only chunks that can be fetched again, so any cached chunk may be evicted at any time. It is bounded per Space by `cache_max_gib` and has no age limit.
+
+**Eviction.** When the cache exceeds its limit, one background thread evicts to `CACHE_LOW_WATER_PERCENT` of it. The same thread runs when free space falls below the reserve. Unread prefetched chunks older than `PREFETCH_PROTECT_SECONDS` go first, oldest first, then all other chunks in least-recently-used order. A foreground read moves a prefetched chunk into the normal order. Serving a chunk to a peer counts as use.
+
+**Accounting.** Sizes and access order are held in memory with a running total, so hits and inserts neither scan nor commit. Access order is persisted in one transaction at least every `CACHE_RECENCY_PERSIST_SECONDS` while it is changing, and when a store that is not locked is closed. When an existing store is opened, cache files without a record and records without a file are deleted. A database of records that cannot be read costs the cached chunks and nothing else. A cached chunk whose file is missing or damaged is dropped with a warning and fetched again.
+
+**Free space.** The cache keeps the smaller of `DISK_RESERVE_PERCENT` of its volume and `DISK_RESERVE_BYTES_MAX` free, evicting below its own limit when necessary. If the reserve cannot be met even with an empty cache, new chunks are returned without being stored. The cache also leaves room for the [file that the store keeps for removing files](05-loopback-nfs-and-recovery.md#nfsv3-correctness-and-mount-parameters) until that is written. The reserve is measured on the volume, so it also holds when several Spaces share a disk.
+
+**Failure.** Caching is best effort. A verified chunk is returned to its readers, and a flush goes on, even when the chunk cannot be stored; the failure is logged and counted.
+
+---
+
 ## Assumptions and open questions
 
 **Assumptions**
@@ -289,6 +303,7 @@ When an indexed packlet no longer exists, `kleya-spaced` drops it from the packl
 - `refs/git_refs.snap` and `roots/*.sealed` have no writer yet. The rules for a flush bind the first change that adds one.
 - `Date` and `Last-Modified` come from closely matching clocks. A difference of a few seconds could refuse an honest record that a member stored just before its revocation, or accept one stored just after it. The first is reported and can be repaired.
 - Supported stores answer a conditional `GET` with `304` and a `Date` header. The contract tests check it for each store. If one does not, reading the access record costs a full `GET`.
+- The in-memory cache index takes about 120 bytes for each chunk. Measured with 330,000 chunks, about the default `cache_max_gib` of 20, it adds 41 MB, and the store opens within 0.8 s in 99 of 100 cases.
 
 **Decisions**
 
@@ -309,6 +324,8 @@ When an indexed packlet no longer exists, `kleya-spaced` drops it from the packl
 - *Retention and flush limits.* **24 hours and 6 hours.** A grant lasts 24 hours by default, so a longer flush would outlive it. The four-to-one ratio leaves room for stale reads and for hosts that are fenced late. The cost is up to a day of extra stored objects.
 - *Fixed retention.* **No flag or setting shortens it.** A shorter value would remove the guarantee for every host, not only for the operator who set it.
 - *Release the lock by overwriting it.* **Use `If-Match` on a record that expires at once.** Spaces already requires conditional writes from every store. Conditional deletes would be a new requirement.
+- *Free-space reserve instead of a host-wide cache budget.* **Keep `cache_max_gib` per Space and let every daemon respect the same volume reserve.** Each Space runs its own daemon, so a shared budget would need coordination between processes.
+- *A database for the cache alone.* **Keep the records of cached chunks out of the database that holds edits.** Evicting must work on a full disk, where a failed write makes a `redb` database unusable until it is opened again.
 - *A grant of four hours for GC.* **Longer than other short-lived grants.** GC reads the header of every old packlet, and renewal fails once the grant expires. The grant's key exists only in the worker's memory.
 - *Derive each generation from the Master Key.* **Keep one Master Key and add the key ID to the derivation.** The operator's `KeyEnvelope` never changes, so a rotation works with read-only key stores, needs no second secret to be saved safely, and gives every machine that holds the envelope the same keys.
 - *One number for both changes.* **Every revocation is also a rotation.** One conditional write then ends the member's authority and its view of new content together, and no state exists in which only one of them has happened.

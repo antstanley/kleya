@@ -5,7 +5,8 @@ use space_core::{
     access::VerifiedAccess,
     authority::{seal_record, OP_HEAD_AAD},
     crypto::{sign_op_head_record, sign_space_manifest_with_copy, sign_workspace_lease},
-    limits::{ACCESS_UNLISTED_MAX, RECORD_PUT_TIMEOUT_SECONDS},
+    limits::{ACCESS_UNLISTED_MAX, PACKLET_PREFIX_BYTES, RECORD_PUT_TIMEOUT_SECONDS},
+    merkle::SNAP_PREFIX_BYTES,
     model::{worker::LeaseFailureReason, OpId, StoreCopyWindow},
 };
 
@@ -276,8 +277,16 @@ async fn planted_objects_add_no_generation_and_hide_none() {
         if let Some(text) = text.filter(|text| text.contains(&from)) {
             bytes = text.replace(&from, &to).into_bytes();
         } else {
-            let at = bytes.windows(16).position(|part| part == own.as_bytes());
-            bytes[at.unwrap()..][..16].copy_from_slice(made_up(number).as_bytes());
+            // Not where the bytes are found first: the ID of the first generation is all zeros,
+            // and the random salt before it can end with a zero.
+            let end = if *prefix == "packlets/" {
+                PACKLET_PREFIX_BYTES
+            } else {
+                SNAP_PREFIX_BYTES
+            };
+            let id = &mut bytes[end - 16..end];
+            assert_eq!(id, own.as_bytes());
+            id.copy_from_slice(made_up(number).as_bytes());
         }
         let end = key.rsplit_once('.').unwrap().1;
         let name = format!("{prefix}{}.{end}", "ab".repeat(32));

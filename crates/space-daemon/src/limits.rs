@@ -8,7 +8,8 @@ use kleya_core::limits::{
 };
 use space_core::limits::{ACCESS_POLL_SECONDS, CHUNK_MAX_BYTES, CONTROL_FRAME_BYTES_MAX};
 use space_nfs::limits::{
-    NFS_REVOKE_DRAIN_SECONDS, OS_MOUNT_TIMEOUT_SECONDS, OS_UNMOUNT_TIMEOUT_SECONDS,
+    NFS_REVOKE_DRAIN_SECONDS, OS_MOUNT_PREPARE_TIMEOUT_SECONDS, OS_MOUNT_TABLE_TIMEOUT_SECONDS,
+    OS_MOUNT_TIMEOUT_SECONDS, OS_UNMOUNT_TIMEOUT_SECONDS,
 };
 use std::time::Duration;
 
@@ -120,13 +121,16 @@ const _: () = assert!(SNAPSHOT_STREAM_FRAME_BYTES < WIRE_FRAME_BYTES_MAX);
 const _: () = assert!(2 * SIGNING_STORE_TIMEOUT.as_secs() < IPC_TIMEOUT.as_secs());
 const _: () = assert!(2 * HAND_BACK_TIMEOUT.as_secs() < IPC_TIMEOUT.as_secs());
 const _: () = assert!(ACCESS_READ_TIMEOUT.as_secs() < ACCESS_POLL_SECONDS);
-const _: () = assert!(OS_MOUNT_TIMEOUT_SECONDS < IPC_TIMEOUT.as_secs());
 const _: () =
-    assert!(2 * OS_UNMOUNT_TIMEOUT_SECONDS + NFS_REVOKE_DRAIN_SECONDS < IPC_TIMEOUT.as_secs());
+    assert!(OS_MOUNT_PREPARE_TIMEOUT_SECONDS + OS_MOUNT_TIMEOUT_SECONDS < IPC_TIMEOUT.as_secs());
+const _: () = assert!(
+    2 * (OS_UNMOUNT_TIMEOUT_SECONDS + OS_MOUNT_TABLE_TIMEOUT_SECONDS) + NFS_REVOKE_DRAIN_SECONDS
+        < IPC_TIMEOUT.as_secs()
+);
 // At least half of the time before systemd kills a stopped daemon is left for the flush, however
 // long the mount and `kleyad` hold up the steps around it.
 const _: () = assert!(
-    2 * OS_UNMOUNT_TIMEOUT_SECONDS
+    2 * (OS_UNMOUNT_TIMEOUT_SECONDS + OS_MOUNT_TABLE_TIMEOUT_SECONDS)
         + NFS_REVOKE_DRAIN_SECONDS
         + 2 * KLEYAD_FAREWELL_TIMEOUT.as_secs()
         <= SPACE_STOP_TIMEOUT_SECONDS / 2

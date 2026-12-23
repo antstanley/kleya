@@ -196,7 +196,12 @@ pub async fn unmount(mountpoint: &Path) {
     unmount_space(mountpoint, false, Duration::from_secs(10))
         .await
         .unwrap();
-    assert!(!is_space_mounted(mountpoint).await);
+    // It also says yes if a busy machine takes too long to list its mounts.
+    let started = Instant::now();
+    while is_space_mounted(mountpoint).await {
+        assert!(started.elapsed() < Duration::from_secs(60), "still mounted");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
 }
 
 /// One thing that the kernel's client did.
