@@ -2,7 +2,7 @@
 
 **Status:** Proposed · **Date:** 2026-12-23 · **Owner:** Ant Stanley · **Target:** spaces
 
-`kleya-spaced` will upload workspace edits in the background while a Space is mounted, return uploaded files to the evictable cache, and keep its encrypted local store when it stops with data that is not in the bucket. The next mount continues from that store. It will also run the lease heartbeats and `strict` offline limit that the specification already promises.
+`kleya-spaced` will upload workspace edits in the background while a Space is mounted, return uploaded files to the evictable cache, and keep its encrypted local store when it stops with data that is not in the bucket. The next mount continues from that store. It will also run the lease heartbeats and `strict` offline limit that the specification already promises, and `kleya space mount` will default to `optimistic`, because an operator's own machine is often offline.
 
 ---
 
@@ -34,7 +34,7 @@ The lease protections are incomplete. `LEASE_HEARTBEAT_SECONDS` has no user, so 
 | [`02-namespace-and-vcs.md`](../spaces/specs/02-namespace-and-vcs.md) | State which slices are published |
 | [`03-sparse-storage-and-s3.md`](../spaces/specs/03-sparse-storage-and-s3.md) | Schedule flushes; carry chunks of modified files; add extent reclamation; replace the `k_local` salt rule |
 | [`05-loopback-nfs-and-recovery.md`](../spaces/specs/05-loopback-nfs-and-recovery.md) | Keep the local store across daemon runs; add stable-storage rules, heartbeats and the `strict` pause; close an edit-loss window in fencing |
-| [`06-ipc-and-daemon.md`](../spaces/specs/06-ipc-and-daemon.md) | Add `ws flush` and `unmount --discard`; redefine `--offline` and `--force`; stop `exec` children; extend `Status` |
+| [`06-ipc-and-daemon.md`](../spaces/specs/06-ipc-and-daemon.md) | Add `ws flush` and `unmount --discard`; redefine `--offline` and `--force`; set the lease mode default for each command; stop `exec` children; extend `Status` |
 | [`06-launch-and-connect.md`](../06-launch-and-connect.md) | Name unpublished data when terminating a Node |
 | [`08-testing.md`](../08-testing.md) | Add durability and heartbeat coverage |
 | [`canonical-types.schema.json`](../spaces/specs/canonical-types.schema.json) | Add and extend the `$defs` under [Type changes](#type-changes) |
@@ -131,11 +131,11 @@ Insert before the degradation matrix:
 
 ### `05-loopback-nfs-and-recovery.md` → Partition degradation and recovery matrix (Modify)
 
-In the first row, remove "default" from the `optimistic` label, since `strict` is the default, and replace the recovery text for an advanced epoch with:
+In the first row, change the label to "`optimistic` mode, the default of `kleya space mount`", and replace the recovery text for an advanced epoch with:
 
 > If `epoch` advanced, make local `ws/<ws>/` read-only, capture the tree again if anything changed since the last capture, upload it and publish its `QuarantineRecord` at `ws/.quarantine/<ws>@epoch-<old>/`, and only then adopt the winning epoch snapshot
 
-In the `strict` row, replace the recovery text with:
+In the `strict` row, change the label to "`strict` mode, the default on Nodes", and replace the recovery text with:
 
 > Same epoch check as `optimistic`; if the lease is unchanged, the workspace resumes by itself and flushes
 
@@ -151,6 +151,8 @@ Add a row:
 > ```
 >
 > `ws flush` returns once every edit made before the call is stored and confirmed.
+>
+> **Default lease mode.** `kleya space mount` defaults to `optimistic`: it runs on an operator's own machine, which may sleep or lose its network, and it keeps its workspace writable while offline. `kleya space attach --node` and `kleya launch --space` default to `strict`, because a Node that loses its network is usually about to be replaced. `kleya space ws attach` without `--lease-mode` uses the mode with which the Space was last mounted or attached on that host. `--lease-mode` overrides each default, for example `optimistic` for a Node with an unreliable connection.
 >
 > `--offline` and `--force` change how a Space is unmounted, never whether edits are kept. When a store is retained, `unmount` says so on stderr, names the unflushed workspaces and unpublished areas, and exits `0`. A plain `unmount` still fails, and changes nothing more, when a flush cannot be confirmed.
 >
@@ -173,13 +175,13 @@ Append to step 2:
 ### `08-testing.md` → Regression coverage (Add)
 
 > - Verify Spaces durability: edits survive `SIGKILL`, `unmount --offline`, a forced unmount with a failing flush, and a stop while suspended; a resumed workspace continues when its lease is its own and is quarantined when it was taken; edits made during a flush or a fence are not lost; reclaimed files read back identically; a crash at every step of a flush leaves a store that resumes; and `repo/` survives a clean unmount and remount on the same host.
-> - Verify lease heartbeats: an idle host is fenced after a takeover; a heartbeat during a long flush does not repeat it; `strict` pauses at the limit and not one second before, resumes when the lease is unchanged, and counts time asleep; `optimistic` never pauses; and a paused or fenced workspace stops its `exec` child with exit code `75`.
+> - Verify lease heartbeats: an idle host is fenced after a takeover; a heartbeat during a long flush does not repeat it; `strict` pauses at the limit and not one second before, resumes when the lease is unchanged, and counts time asleep; `optimistic` never pauses; a paused or fenced workspace stops its `exec` child with exit code `75`; and each command applies its own default lease mode.
 
 ---
 
 ## Type changes
 
-Existing variants of `SpaceIpcRequest` and `SpaceIpcResponse` not shown are unchanged. `KeyEnvelope` loses `local_disk_salt_b64`.
+Existing variants of `SpaceIpcRequest` and `SpaceIpcResponse` not shown are unchanged. `KeyEnvelope` loses `local_disk_salt_b64`. In the `ws-attach` request, `mode` is no longer required.
 
 ```json
 {
@@ -282,7 +284,7 @@ Step 1 of [Parallel, adaptive and configurable Spaces hydration](2026-12-23-spac
 3. **Fence first.** `apply_fenced_quarantine` (`service.rs:871`) makes the workspace read-only only after the captured tree has been uploaded, then replaces the local tree. Edits written in between while mounted are lost.
 4. **Background flush.** Split `try_flush` (`service.rs:721`) into capture, upload and commit so that the state lock is not held during uploads. Stream chunks in `build_and_upload_workspace_snapshot` (`snapshot_sync.rs:252`), which holds the content of every edited file in memory. Index a new packlet from the header already in hand instead of reading it back, and do not fail a flush because the packlet index is full. `ContentStore::publish_snapshot` (`content.rs:79`) stops accepting snapshots after 64 MiB in total; keep the newest per workspace instead.
 5. **Carry and reclaim.** Skip carried chunks of modified files, then convert confirmed inodes back to remote payloads. `ctime_ns` is already strictly monotonic, so it serves as the change marker. Extend the order-exploring tests in `crates/space-daemon/tests/collection/` with background flushes, reclamation and restarts.
-6. **Heartbeats and strict mode.** Use `ObjectStore::get_if_changed`, and call `set_online` (`crates/space-nfs/src/vfs.rs:265`) from the result. Track the pause separately from `fence_workspace` (`vfs.rs:248`), so that a paused workspace can resume but a superseded one cannot. `run_space_exec` (`crates/kleya-cli/src/space.rs:738`) only waits for its child; add the state check. This step needs step 3 and can otherwise ship before steps 4 and 5.
+6. **Heartbeats and strict mode.** Use `ObjectStore::get_if_changed`, and call `set_online` (`crates/space-nfs/src/vfs.rs:265`) from the result. Track the pause separately from `fence_workspace` (`vfs.rs:248`), so that a paused workspace can resume but a superseded one cannot. `run_space_exec` (`crates/kleya-cli/src/space.rs:738`) only waits for its child; add the state check. Change the default of `Mount` in `clap_args.rs`, and make the mode of `WsAttach` optional so that the daemon can apply the Space's own. This step needs step 3 and can otherwise ship before steps 4 and 5.
 7. **Stable storage.** The server ignores the requested stability and always answers `FILE_SYNC` (`crates/space-nfs/src/server.rs:588`), `COMMIT` syncs nothing (`server.rs:920`), and `atomic_write` (`storage.rs:145`) never syncs.
 
 Test crash paths with a real child process and `SIGKILL`, not a dropped future. Add boundary tests for each new limit.
@@ -317,10 +319,10 @@ Test crash paths with a real child process and `SIGKILL`, not a dropped future. 
 - *Seconds, not milliseconds, between flushes.* **Keep the 350 ms quiet period but flush at most every 10 s.** Each flush costs at least three writes and a check of what it stored, and `.snap` contains the whole tree. On a healthy connection, losing a host then costs roughly the last 30 seconds of edits plus upload time.
 - *Heartbeats read.* **Check the lease instead of rewriting it.** A rewrite changes the ETag that a long flush depends on, which would make the flush repeat, and moves the lease mark every 20 seconds. The cost is that other hosts cannot see when an idle holder was last alive.
 - *Pause rather than fence at the strict limit.* **Resume by itself if nobody took over.** The limit bounds how long two hosts can diverge; it does not mean that the lease was lost.
+- *Default by command, not by detection.* **`mount` is `optimistic`; Nodes are `strict`.** Who runs the command says whether a machine may be offline more reliably than a guess from its hardware or network. The cost is that a laptop which works offline while another host takes over its workspace diverges for longer. Its edits then go to quarantine and are not lost.
 - *Report shared slices, do not publish them here.* **Keep `repo/`, `artifacts/` and `shared/` local and visible.** They have several concurrent writers and need merge rules that a single-writer flush does not. `kleya terminate` names them without another question, because almost every Node has them and scripts would stop.
 
 **Open questions**
 
 - `gc` is manual and keeps everything for 24 hours, and each `.snap` holds the whole tree. A workspace with a 1 MiB snapshot that is written to all day would add about 8 GB of snapshots a day. Should the interval grow with the size of the snapshot, or should directory listings be stored separately so that only changed ones upload?
-- Should `kleya space mount` on an operator's own machine default to `optimistic`? `strict` has been the default without being enforced. Once it is, a laptop that is offline for two minutes becomes read-only in its workspace.
 - `kleya node harness --space` starts its child through `kleya-noded`, not `kleya space exec`. Should it stop that child on fencing too?
