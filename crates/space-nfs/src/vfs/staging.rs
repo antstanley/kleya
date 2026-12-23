@@ -456,7 +456,7 @@ mod tests {
     };
     use base64::{engine::general_purpose::STANDARD as B64, Engine as _};
     use space_core::model::{Blake3Digest, SpaceName};
-    use std::sync::Arc;
+    use std::{sync::Arc, time::Duration};
     use tokio::sync::Semaphore;
     use zeroize::Zeroizing;
 
@@ -473,7 +473,11 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let store = EncryptedLocalStore::open(dir.path(), KEY, 1024 * 1024).unwrap();
         let space = SpaceName::new("alpha").unwrap();
-        let policy = ColdReadPolicy::default();
+        // The same on every system, so that no test waits until the timeout.
+        let policy = ColdReadPolicy {
+            jukebox_window: Duration::from_secs(5),
+            ..ColdReadPolicy::default()
+        };
         let vfs = SpaceVfs::new(space, Arc::new(store), hydrator, policy).unwrap();
         (dir, vfs, WorkspaceName::new("dev").unwrap())
     }
