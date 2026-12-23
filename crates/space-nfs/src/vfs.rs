@@ -2,6 +2,8 @@
 //! idempotency, exact `wcc_data`, virtual `allowed_signers`, and cold-chunk hydration.
 
 use crate::{
+    inode_locks::{ExclusiveInodeLock, InodeLocks},
+    limits::CREATE_ATTEMPTS_MAX,
     proto::{access3, CreateHow3, FAttr3, FType3, NfsStat3, SAttr3, WccData},
     storage::{EncryptedLocalStore, StoredInode, ROOT_INO, VIRTUAL_ALLOWED_SIGNERS_INO},
 };
@@ -29,8 +31,10 @@ use std::{
     time::{Duration, Instant},
 };
 
+mod local_copy;
 mod staging;
 
+use local_copy::LocalCopy;
 pub use staging::Staged;
 
 /// Asynchronous cold-chunk hydration source (implemented by `space-s3` + `space-daemon` mesh).
@@ -102,6 +106,23 @@ fn check_not_workspace_root(rel_path: &str) -> std::result::Result<(), NfsStat3>
 fn checked_file_size(size: Option<u64>) -> std::result::Result<u64, NfsStat3> {
     size.filter(|size| *size <= FILE_BYTES_MAX)
         .ok_or(NfsStat3::FBig)
+}
+
+/// Attributes that go with an error, for an object that the request has left as it was.
+fn unchanged(inode: &StoredInode) -> WccData {
+    let attr = inode.to_fattr3();
+    WccData {
+        before: Some(attr.to_wcc_attr()),
+        after: Some(attr),
+    }
+}
+
+/// What a `CREATE3` acts on.
+struct CreateTarget {
+    dir: StoredInode,
+    entries: BTreeMap<String, u64>,
+    /// The file that has the name already.
+    existing: Option<StoredInode>,
 }
 
 /// Directory listing entry returned by [`SpaceVfs::readdir`].
@@ -193,7 +214,10 @@ pub struct SpaceVfs {
     cold_read_started: Mutex<BTreeMap<Blake3Digest, Instant>>,
     cold_policy: ColdReadPolicy,
     mount_root: RwLock<Option<String>>,
-    /// Serializes metadata mutations so `wcc_data` pre/post snapshots are exact.
+    /// Orders the changes of one file, some of which wait for its remote content.
+    inode_locks: InodeLocks,
+    /// Serializes metadata mutations so `wcc_data` pre/post snapshots are exact. It is taken after
+    /// the lock of an inode and never held across an await.
     meta_lock: Mutex<()>,
 }
 
@@ -221,6 +245,7 @@ impl SpaceVfs {
             cold_read_started: Mutex::new(BTreeMap::new()),
             cold_policy,
             mount_root: RwLock::new(None),
+            inode_locks: InodeLocks::default(),
             meta_lock: Mutex::new(()),
         };
         vfs.ensure_skeleton()?;
@@ -238,6 +263,15 @@ impl SpaceVfs {
     #[must_use]
     pub const fn store(&self) -> &Arc<EncryptedLocalStore> {
         &self.store
+    }
+
+    /// Locks of the inodes. Whoever shares the lock of a file sees no change of its content.
+    ///
+    /// The removal of a file does not wait for its lock. The inode is deleted before the extents,
+    /// so a holder that still finds the inode after it has read extents has read all of them.
+    #[must_use]
+    pub const fn inode_locks(&self) -> &InodeLocks {
+        &self.inode_locks
     }
 
     /// Set the host mountpoint path so Git worktree absolute paths are normalized to relative form.
@@ -1032,40 +1066,28 @@ impl SpaceVfs {
         }
     }
 
-    /// Read the whole content of a file that has not been changed on this host. `None` if it has.
+    /// Copy the content of a remote file into its local extents, for a change that needs all of it.
+    /// Returns `None` if the content is local already.
     ///
-    /// This can take long, so it is done without the metadata lock. [`Self::keep_cold_content`]
-    /// then stores what was read.
-    async fn read_cold_content(
+    /// Until the caller has committed its change, the file stays remote. Only this method waits
+    /// while the inode is locked, and nothing has been changed by then.
+    async fn copy_remote_content(
         &self,
-        inode: &StoredInode,
-    ) -> std::result::Result<Option<Vec<u8>>, NfsStat3> {
-        if inode.has_upper_extents || inode.remote_payload.is_none() {
+        lock: &ExclusiveInodeLock,
+    ) -> std::result::Result<Option<LocalCopy<'_>>, NfsStat3> {
+        let inode = self.store.get_inode(lock.ino());
+        let inode = inode.map_err(|_| NfsStat3::Io)?.ok_or(NfsStat3::Stale)?;
+        assert_eq!(inode.ino, lock.ino());
+        if !inode.is_remote() {
             return Ok(None);
         }
         let full_len = usize::try_from(inode.size).map_err(|_| NfsStat3::FBig)?;
-        self.read_remote_payload(inode, 0, full_len).await.map(Some)
-    }
-
-    /// Make a file that has not been changed on this host ready for a change. Needs the metadata
-    /// lock, under which the caller has read `inode`, and stores `inode` afterwards.
-    ///
-    /// If another request has changed the file since `cold` was read, that change stays.
-    fn keep_cold_content(
-        &self,
-        inode: &mut StoredInode,
-        cold: Option<&[u8]>,
-    ) -> std::result::Result<(), NfsStat3> {
-        if inode.has_upper_extents || inode.remote_payload.is_none() {
-            return Ok(());
+        let content = self.read_remote_payload(&inode, 0, full_len).await?;
+        if content.len() != full_len {
+            return Err(NfsStat3::Io);
         }
-        // The payload of a file never changes, so a request that found it has read it.
-        let cold = cold.ok_or(NfsStat3::Jukebox)?;
-        self.store
-            .write_upper_range(inode.ino, 0, cold)
-            .map_err(|_| NfsStat3::Io)?;
-        inode.has_upper_extents = true;
-        Ok(())
+        let copy = LocalCopy::write(&self.store, inode.ino, &content);
+        copy.map(Some).map_err(|_| NfsStat3::Io)
     }
 
     fn maybe_normalize_git_worktree_bytes(
@@ -1100,19 +1122,48 @@ impl SpaceVfs {
         data.to_vec()
     }
 
-    /// Read an inode that is about to be changed, and its path. Needs the metadata lock.
+    /// Delete what the extents of `inode` hold beyond its size or beyond `new_size`, before the
+    /// file gets that size.
     ///
-    /// The lease can have ended since the request began, for example while it waited for cold
-    /// content. A change made after that would not be in any snapshot.
-    fn inode_to_change(&self, ino: u64) -> std::result::Result<(StoredInode, String), NfsStat3> {
-        let inode = self.store.get_inode(ino).map_err(|_| NfsStat3::Io)?;
-        let inode = inode.ok_or(NfsStat3::Stale)?;
-        let rel = self.rel_path_for(ino, None);
-        self.check_write_allowed(&rel, WriteKind::ModifyInPlace)?;
-        if inode.artifact_published {
-            return Err(NfsStat3::RoFs);
+    /// A change that failed when its inode was to be stored can have left bytes beyond the end of
+    /// the file. If the file then grows, they must read as zeros.
+    fn cut_extents(&self, inode: &StoredInode, new_size: u64) -> std::result::Result<(), NfsStat3> {
+        assert_eq!(inode.ftype, FType3::Reg);
+        let end = new_size.min(inode.size);
+        let cut = self.store.truncate_upper_extents(inode.ino, end);
+        cut.map(drop).map_err(|_| NfsStat3::Io)
+    }
+
+    /// Delete a file that has no name left. The inode goes first, see [`Self::inode_locks`].
+    fn delete_file(&self, ino: u64) {
+        assert!(ino != ROOT_INO && ino != VIRTUAL_ALLOWED_SIGNERS_INO);
+        let _ = self.store.delete_inode(ino);
+        let _ = self.store.delete_all_upper_extents(ino);
+    }
+
+    /// Whether a write of `len` bytes may change the file now. Returns the inode, its path, and
+    /// the attributes for an error.
+    ///
+    /// A request that waits asks again afterwards, under `meta_lock`, before it changes anything.
+    fn check_write(
+        &self,
+        ino: u64,
+        offset: u64,
+        len: usize,
+    ) -> std::result::Result<(StoredInode, String, WccData), (NfsStat3, WccData)> {
+        let inode = self.load_inode_or_wcc(ino)?;
+        let err_wcc = unchanged(&inode);
+        if inode.ftype != FType3::Reg {
+            return Err((NfsStat3::IsDir, err_wcc));
         }
-        Ok((inode, rel))
+        if inode.artifact_published {
+            return Err((NfsStat3::RoFs, err_wcc));
+        }
+        let rel = self.rel_path_for(ino, None);
+        self.check_write_allowed(&rel, WriteKind::ModifyInPlace)
+            .map_err(|stat| (stat, err_wcc))?;
+        checked_file_size(offset.checked_add(len as u64)).map_err(|stat| (stat, err_wcc))?;
+        Ok((inode, rel, err_wcc))
     }
 
     /// `NFSPROC3_WRITE`
@@ -1132,39 +1183,26 @@ impl SpaceVfs {
                 },
             ));
         }
-        let inode = self.load_inode_or_wcc(ino)?;
-        let pre = inode.to_fattr3();
-        let err_wcc = WccData {
-            before: Some(pre.to_wcc_attr()),
-            after: Some(pre),
-        };
-        if inode.ftype != FType3::Reg {
-            return Err((NfsStat3::IsDir, err_wcc));
-        }
-        if inode.artifact_published {
-            return Err((NfsStat3::RoFs, err_wcc));
-        }
-        let rel = self.rel_path_for(ino, None);
-        if let Err(stat) = self.check_write_allowed(&rel, WriteKind::ModifyInPlace) {
-            return Err((stat, err_wcc));
-        }
-        let end = checked_file_size(offset.checked_add(data.len() as u64));
-        end.map_err(|stat| (stat, err_wcc))?;
-        let cold = self.read_cold_content(&inode).await;
-        let cold = cold.map_err(|stat| (stat, err_wcc))?;
-        let reported_len = u32::try_from(data.len()).unwrap_or(u32::MAX);
+        let lock = self.inode_locks.exclusive(ino).await;
+        let (_, _, err_wcc) = self.check_write(ino, offset, data.len())?;
+        let copy = self.copy_remote_content(&lock).await;
+        let copy = copy.map_err(|stat| (stat, err_wcc))?;
 
         let _guard = self.meta_lock.lock().map_err(|_| (NfsStat3::Io, err_wcc))?;
-        let (mut current, rel) = self.inode_to_change(ino).map_err(|stat| (stat, err_wcc))?;
+        let (mut current, rel, err_wcc) = self.check_write(ino, offset, data.len())?;
+        assert!(copy.is_some() || !current.is_remote());
         let payload = self.maybe_normalize_git_worktree_bytes(&rel, offset, data);
         let written_len = payload.len();
+        let reported_len = u32::try_from(data.len()).unwrap_or(u32::MAX);
         let pre_wcc = current.to_fattr3().to_wcc_attr();
-        self.keep_cold_content(&mut current, cold.as_deref())
-            .map_err(|stat| (stat, err_wcc))?;
 
         if payload.len() != data.len() && offset == 0 {
             let _ = self.store.truncate_upper_extents(ino, payload.len() as u64);
             current.size = payload.len() as u64;
+        }
+        if offset > current.size {
+            self.cut_extents(&current, offset)
+                .map_err(|stat| (stat, err_wcc))?;
         }
         self.store
             .write_upper_range(ino, offset, &payload)
@@ -1178,6 +1216,9 @@ impl SpaceVfs {
         let now = self.store.next_monotonic_ns();
         current.mtime_ns = now;
         current.ctime_ns = now;
+        if let Some(copy) = copy {
+            copy.keep();
+        }
         self.store
             .put_inode(&current)
             .map_err(|_| (NfsStat3::Io, err_wcc))?;
@@ -1189,6 +1230,44 @@ impl SpaceVfs {
             },
             count: reported_len,
         })
+    }
+
+    /// Whether the attributes of `ino` may be set now. Returns the inode, and the attributes for
+    /// an error. As with `check_write`, a request that waits asks again afterwards.
+    fn check_setattr(
+        &self,
+        ino: u64,
+        sattr: &SAttr3,
+        guard_ctime: Option<crate::proto::NfsTime3>,
+    ) -> std::result::Result<(StoredInode, WccData), (NfsStat3, WccData)> {
+        let inode = self.load_inode_or_wcc(ino)?;
+        let err_wcc = unchanged(&inode);
+        let refused = |stat| (stat, err_wcc);
+        if guard_ctime.is_some_and(|expected| inode.to_fattr3().ctime != expected) {
+            return Err(refused(NfsStat3::NotSync));
+        }
+        if inode.artifact_published {
+            return Err(refused(NfsStat3::RoFs));
+        }
+        let times = [sattr.atime.flatten(), sattr.mtime.flatten()];
+        if times.iter().flatten().any(|t| t.nseconds >= 1_000_000_000) {
+            return Err(refused(NfsStat3::Inval));
+        }
+        let rel = self.rel_path_for(ino, None);
+        self.check_write_allowed(&rel, WriteKind::ModifyInPlace)
+            .map_err(refused)?;
+        let keeps_owner = sattr.uid.is_none_or(|uid| uid == inode.uid)
+            && sattr.gid.is_none_or(|gid| gid == inode.gid);
+        if !keeps_owner {
+            return Err(refused(NfsStat3::Perm));
+        }
+        if let Some(size) = sattr.size {
+            checked_file_size(Some(size)).map_err(refused)?;
+            if inode.ftype != FType3::Reg {
+                return Err(refused(NfsStat3::Inval));
+            }
+        }
+        Ok((inode, err_wcc))
     }
 
     /// `NFSPROC3_SETATTR`
@@ -1211,52 +1290,17 @@ impl SpaceVfs {
                 },
             ));
         }
-        let inode = self.load_inode_or_wcc(ino)?;
-        let pre_attr = inode.to_fattr3();
-        let err_wcc = WccData {
-            before: Some(pre_attr.to_wcc_attr()),
-            after: Some(pre_attr),
+        let lock = self.inode_locks.exclusive(ino).await;
+        let (_, err_wcc) = self.check_setattr(ino, &sattr, guard_ctime)?;
+        let copy = if sattr.size.is_some_and(|size| size > 0) {
+            let copy = self.copy_remote_content(&lock).await;
+            copy.map_err(|stat| (stat, err_wcc))?
+        } else {
+            None
         };
-        if let Some(expected_ct) = guard_ctime {
-            if pre_attr.ctime != expected_ct {
-                return Err((NfsStat3::NotSync, err_wcc));
-            }
-        }
-        if inode.artifact_published {
-            return Err((NfsStat3::RoFs, err_wcc));
-        }
-        if sattr
-            .atime
-            .flatten()
-            .is_some_and(|t| t.nseconds >= 1_000_000_000)
-            || sattr
-                .mtime
-                .flatten()
-                .is_some_and(|t| t.nseconds >= 1_000_000_000)
-        {
-            return Err((NfsStat3::Inval, err_wcc));
-        }
-        let rel = self.rel_path_for(ino, None);
-        if let Err(stat) = self.check_write_allowed(&rel, WriteKind::ModifyInPlace) {
-            return Err((stat, err_wcc));
-        }
-        let keeps_owner = sattr.uid.is_none_or(|uid| uid == inode.uid)
-            && sattr.gid.is_none_or(|gid| gid == inode.gid);
-        if !keeps_owner {
-            return Err((NfsStat3::Perm, err_wcc));
-        }
-        if let Some(size) = sattr.size {
-            checked_file_size(Some(size)).map_err(|stat| (stat, err_wcc))?;
-        }
-        // A file that is cut to nothing does not need its old content.
-        let keeps_content = sattr.size.is_some_and(|size| size > 0);
-        let mut cold = None;
-        if keeps_content {
-            let read = self.read_cold_content(&inode).await;
-            cold = read.map_err(|stat| (stat, err_wcc))?;
-        }
         let _guard = self.meta_lock.lock().map_err(|_| (NfsStat3::Io, err_wcc))?;
-        let (mut current, _) = self.inode_to_change(ino).map_err(|stat| (stat, err_wcc))?;
+        let (mut current, err_wcc) = self.check_setattr(ino, &sattr, guard_ctime)?;
+        assert!(copy.is_some() || !current.is_remote() || sattr.size.is_none_or(|size| size == 0));
         let pre_wcc = current.to_fattr3().to_wcc_attr();
         let now = self.store.next_monotonic_ns();
 
@@ -1264,18 +1308,8 @@ impl SpaceVfs {
             current.mode = mode & MODE_MASK;
         }
         if let Some(new_size) = sattr.size {
-            if current.ftype != FType3::Reg {
-                return Err((NfsStat3::Inval, err_wcc));
-            }
-            if keeps_content {
-                self.keep_cold_content(&mut current, cold.as_deref())
-                    .map_err(|stat| (stat, err_wcc))?;
-            }
-            if new_size < current.size {
-                self.store
-                    .truncate_upper_extents(ino, new_size)
-                    .map_err(|_| (NfsStat3::Io, err_wcc))?;
-            }
+            self.cut_extents(&current, new_size)
+                .map_err(|stat| (stat, err_wcc))?;
             current.size = new_size;
             current.has_upper_extents = true;
             current.mtime_ns = now;
@@ -1287,6 +1321,9 @@ impl SpaceVfs {
             current.mtime_ns = mt.map_or(now, crate::proto::NfsTime3::to_nanos);
         }
         current.ctime_ns = now;
+        if let Some(copy) = copy {
+            copy.keep();
+        }
         self.store
             .put_inode(&current)
             .map_err(|_| (NfsStat3::Io, err_wcc))?;
@@ -1296,153 +1333,206 @@ impl SpaceVfs {
         })
     }
 
-    /// The file that `CREATE` with a size finds at `name`, if it may be changed.
-    fn file_to_overwrite(&self, dir_ino: u64, name: &str) -> Option<StoredInode> {
-        let rel = self.rel_path_for(dir_ino, Some(name));
-        self.check_write_allowed(&rel, WriteKind::CreateOrMutate)
-            .ok()?;
-        let entries = self.store.get_dirents(dir_ino).ok()?;
-        let existing = self.store.get_inode(*entries.get(name)?).ok()??;
-        (existing.ftype == FType3::Reg && !existing.artifact_published).then_some(existing)
-    }
-
-    /// `NFSPROC3_CREATE` with idempotent `CREATE3 EXCLUSIVE` (`createverf3`) support.
-    #[allow(clippy::too_many_lines)]
-    pub async fn create(
+    /// Look up what a `CREATE3` acts on, and whether it may do so now.
+    fn check_create(
         &self,
         dir_ino: u64,
         name: &str,
         how: CreateHow3,
-    ) -> std::result::Result<CreatedEntry, (NfsStat3, WccData)> {
-        if let Err(stat) = validate_entry_name(name) {
-            return Err((
-                stat,
-                WccData {
-                    before: None,
-                    after: None,
-                },
-            ));
-        }
-        let asked_size = match how {
-            CreateHow3::Unchecked(sattr) | CreateHow3::Guarded(sattr) => sattr.size,
-            CreateHow3::Exclusive(_) => None,
-        };
-        if let Err(stat) = checked_file_size(Some(asked_size.unwrap_or(0))) {
-            let none = WccData {
-                before: None,
-                after: None,
-            };
-            return Err((stat, none));
-        }
-        let keeps_content = asked_size.is_some_and(|size| size > 0);
-        let mut cold = Ok(None);
-        if keeps_content {
-            if let Some(existing) = self.file_to_overwrite(dir_ino, name) {
-                cold = self.read_cold_content(&existing).await;
-            }
-        }
-        let _guard = self.meta_lock.lock().map_err(|_| {
-            (
-                NfsStat3::Io,
-                WccData {
-                    before: None,
-                    after: None,
-                },
-            )
-        })?;
-        let mut dir = self.load_inode_or_wcc(dir_ino)?;
-        let pre_dir = dir.to_fattr3();
-        let err_wcc = WccData {
-            before: Some(pre_dir.to_wcc_attr()),
-            after: Some(pre_dir),
-        };
+    ) -> std::result::Result<CreateTarget, (NfsStat3, WccData)> {
+        let dir = self.load_inode_or_wcc(dir_ino)?;
+        let err_wcc = unchanged(&dir);
+        let refused = |stat| (stat, err_wcc);
         if dir.ftype != FType3::Dir {
-            return Err((NfsStat3::NotDir, err_wcc));
+            return Err(refused(NfsStat3::NotDir));
         }
-
         let target_rel = self.rel_path_for(dir_ino, Some(name));
         let wkind = if matches!(how, CreateHow3::Exclusive(_)) {
             WriteKind::ExclusiveOrRename
         } else {
             WriteKind::CreateOrMutate
         };
-        if let Err(stat) = self.check_write_allowed(&target_rel, wkind) {
-            return Err((stat, err_wcc));
-        }
-
-        let mut entries = self
-            .store
-            .get_dirents(dir_ino)
-            .map_err(|_| (NfsStat3::Io, err_wcc))?;
-
+        self.check_write_allowed(&target_rel, wkind)
+            .map_err(refused)?;
+        let entries = self.store.get_dirents(dir_ino);
+        let entries = entries.map_err(|_| refused(NfsStat3::Io))?;
+        let mut existing = None;
         if let Some(&existing_ino) = entries.get(name) {
-            let mut existing = self
-                .store
-                .get_inode(existing_ino)
-                .map_err(|_| (NfsStat3::Io, err_wcc))?
-                .ok_or((NfsStat3::Io, err_wcc))?;
+            let inode = self.store.get_inode(existing_ino).ok().flatten();
+            let inode = inode.ok_or(refused(NfsStat3::Io))?;
             match how {
-                CreateHow3::Guarded(_) => return Err((NfsStat3::Exist, err_wcc)),
-                CreateHow3::Exclusive(verf) => {
-                    if existing.createverf == Some(verf) {
-                        // Idempotent retry with matching `createverf3` succeeds!
-                        return Ok(CreatedEntry {
-                            ino: existing_ino,
-                            attr: existing.to_fattr3(),
-                            dir_wcc: err_wcc,
-                        });
-                    }
-                    return Err((NfsStat3::Exist, err_wcc));
+                // Idempotent retry with matching `createverf3` succeeds!
+                CreateHow3::Exclusive(verf) if inode.createverf == Some(verf) => {}
+                CreateHow3::Guarded(_) | CreateHow3::Exclusive(_) => {
+                    return Err(refused(NfsStat3::Exist));
                 }
-                CreateHow3::Unchecked(sattr) => {
-                    if existing.ftype != FType3::Reg {
-                        return Err((NfsStat3::IsDir, err_wcc));
-                    }
-                    if existing.artifact_published {
-                        return Err((NfsStat3::RoFs, err_wcc));
-                    }
-                    let now = self.store.next_monotonic_ns();
-                    if let Some(new_sz) = sattr.size {
-                        if keeps_content {
-                            cold.and_then(|cold| {
-                                self.keep_cold_content(&mut existing, cold.as_deref())
-                            })
-                            .map_err(|stat| (stat, err_wcc))?;
-                        }
-                        if new_sz < existing.size {
-                            self.store
-                                .truncate_upper_extents(existing_ino, new_sz)
-                                .map_err(|_| (NfsStat3::Io, err_wcc))?;
-                        }
-                        existing.size = new_sz;
-                        existing.has_upper_extents = true;
-                    }
-                    if let Some(m) = sattr.mode {
-                        existing.mode = m & MODE_MASK;
-                    }
-                    existing.mtime_ns = now;
-                    existing.ctime_ns = now;
-                    self.store
-                        .put_inode(&existing)
-                        .map_err(|_| (NfsStat3::Io, err_wcc))?;
-                    return Ok(CreatedEntry {
-                        ino: existing_ino,
-                        attr: existing.to_fattr3(),
-                        dir_wcc: err_wcc,
-                    });
+                CreateHow3::Unchecked(_) if inode.ftype != FType3::Reg => {
+                    return Err(refused(NfsStat3::IsDir));
                 }
+                CreateHow3::Unchecked(_) if inode.artifact_published => {
+                    return Err(refused(NfsStat3::RoFs));
+                }
+                CreateHow3::Unchecked(_) => {}
             }
+            existing = Some(inode);
+        } else {
+            check_not_workspace_root(&target_rel).map_err(refused)?;
         }
+        Ok(CreateTarget {
+            dir,
+            entries,
+            existing,
+        })
+    }
 
-        check_not_workspace_root(&target_rel).map_err(|stat| (stat, err_wcc))?;
+    /// `NFSPROC3_CREATE` with idempotent `CREATE3 EXCLUSIVE` (`createverf3`) support.
+    pub async fn create(
+        &self,
+        dir_ino: u64,
+        name: &str,
+        how: CreateHow3,
+    ) -> std::result::Result<CreatedEntry, (NfsStat3, WccData)> {
+        let none = WccData {
+            before: None,
+            after: None,
+        };
+        validate_entry_name(name).map_err(|stat| (stat, none))?;
+        let asked_size = match how {
+            CreateHow3::Unchecked(sattr) | CreateHow3::Guarded(sattr) => sattr.size,
+            CreateHow3::Exclusive(_) => None,
+        };
+        checked_file_size(Some(asked_size.unwrap_or(0))).map_err(|stat| (stat, none))?;
+        if let (CreateHow3::Unchecked(sattr), Some(size)) = (how, asked_size) {
+            return self.create_with_size(dir_ino, name, sattr, size).await;
+        }
+        let _guard = self.meta_lock.lock().map_err(|_| (NfsStat3::Io, none))?;
+        let target = self.check_create(dir_ino, name, how)?;
+        self.commit_create(target, name, how, None)
+    }
+
+    /// `UNCHECKED` `CREATE3` with a size, which changes the content of a file that exists.
+    async fn create_with_size(
+        &self,
+        dir_ino: u64,
+        name: &str,
+        sattr: SAttr3,
+        size: u64,
+    ) -> std::result::Result<CreatedEntry, (NfsStat3, WccData)> {
+        let how = CreateHow3::Unchecked(sattr);
+        let none = WccData {
+            before: None,
+            after: None,
+        };
+        assert!(size <= FILE_BYTES_MAX && sattr.size == Some(size));
+        for _ in 0..CREATE_ATTEMPTS_MAX {
+            let (existing_ino, err_wcc) = {
+                let _guard = self.meta_lock.lock().map_err(|_| (NfsStat3::Io, none))?;
+                let target = self.check_create(dir_ino, name, how)?;
+                match &target.existing {
+                    Some(existing) => (existing.ino, unchanged(&target.dir)),
+                    None => return self.commit_create(target, name, how, None),
+                }
+            };
+            let lock = self.inode_locks.exclusive(existing_ino).await;
+            let copy = if size > 0 {
+                match self.copy_remote_content(&lock).await {
+                    Ok(copy) => copy,
+                    Err(NfsStat3::Stale) => continue,
+                    Err(stat) => return Err((stat, err_wcc)),
+                }
+            } else {
+                None
+            };
+            let _guard = self.meta_lock.lock().map_err(|_| (NfsStat3::Io, none))?;
+            let target = self.check_create(dir_ino, name, how)?;
+            if target.existing.as_ref().map(|inode| inode.ino) == Some(lock.ino()) {
+                return self.commit_create(target, name, how, copy);
+            }
+            // The name stands for another file, or for none. That one is what the caller wants.
+        }
+        Err((NfsStat3::Jukebox, none))
+    }
+
+    /// Carry out a `CREATE3` that has been checked, under the same `meta_lock`. An existing file
+    /// that gets a size is locked, and `copy` holds its content if that was remote.
+    fn commit_create(
+        &self,
+        target: CreateTarget,
+        name: &str,
+        how: CreateHow3,
+        copy: Option<LocalCopy<'_>>,
+    ) -> std::result::Result<CreatedEntry, (NfsStat3, WccData)> {
+        let dir_wcc = unchanged(&target.dir);
+        match (target.existing, how) {
+            (Some(existing), CreateHow3::Unchecked(sattr)) => self
+                .update_existing(existing, &sattr, copy)
+                .map_err(|stat| (stat, dir_wcc))
+                .map(|existing| CreatedEntry {
+                    ino: existing.ino,
+                    attr: existing.to_fattr3(),
+                    dir_wcc,
+                }),
+            (Some(existing), _) => {
+                assert!(existing.createverf.is_some());
+                Ok(CreatedEntry {
+                    ino: existing.ino,
+                    attr: existing.to_fattr3(),
+                    dir_wcc,
+                })
+            }
+            (None, _) => self.insert_new_file(target.dir, target.entries, name, how),
+        }
+    }
+
+    /// Apply an `UNCHECKED` `CREATE3` to a file that exists.
+    fn update_existing(
+        &self,
+        mut existing: StoredInode,
+        sattr: &SAttr3,
+        copy: Option<LocalCopy<'_>>,
+    ) -> std::result::Result<StoredInode, NfsStat3> {
+        assert_eq!(existing.ftype, FType3::Reg);
+        let now = self.store.next_monotonic_ns();
+        if let Some(new_size) = sattr.size {
+            assert!(copy.is_some() || !existing.is_remote() || new_size == 0);
+            self.cut_extents(&existing, new_size)?;
+            existing.size = new_size;
+            existing.has_upper_extents = true;
+        }
+        if let Some(mode) = sattr.mode {
+            existing.mode = mode & MODE_MASK;
+        }
+        existing.mtime_ns = now;
+        existing.ctime_ns = now;
+        if let Some(copy) = copy {
+            copy.keep();
+        }
+        self.store.put_inode(&existing).map_err(|_| NfsStat3::Io)?;
+        Ok(existing)
+    }
+
+    /// Create an empty file, or one of zeros if a size is asked for, under a name that is free.
+    fn insert_new_file(
+        &self,
+        mut dir: StoredInode,
+        mut entries: BTreeMap<String, u64>,
+        name: &str,
+        how: CreateHow3,
+    ) -> std::result::Result<CreatedEntry, (NfsStat3, WccData)> {
+        assert_eq!(dir.ftype, FType3::Dir);
+        assert!(!entries.contains_key(name));
+        let pre_dir = dir.to_fattr3();
+        let err_wcc = unchanged(&dir);
         let now = self.store.next_monotonic_ns();
         let new_ino = self
             .store
             .alloc_ino()
             .map_err(|_| (NfsStat3::Io, err_wcc))?;
-        let (mode, verf) = match how {
-            CreateHow3::Unchecked(s) | CreateHow3::Guarded(s) => (s.mode.unwrap_or(0o644), None),
-            CreateHow3::Exclusive(v) => (0o644, Some(v)),
+        let (mode, size, verf) = match how {
+            CreateHow3::Unchecked(s) | CreateHow3::Guarded(s) => {
+                (s.mode.unwrap_or(0o644), s.size.unwrap_or(0), None)
+            }
+            CreateHow3::Exclusive(v) => (0o644, 0, Some(v)),
         };
         let new_inode = StoredInode {
             ino: new_ino,
@@ -1451,7 +1541,7 @@ impl SpaceVfs {
             nlink: 1,
             uid: self.store.owner_uid(),
             gid: self.store.owner_gid(),
-            size: asked_size.unwrap_or(0),
+            size,
             atime_ns: now,
             mtime_ns: now,
             ctime_ns: now,
@@ -1467,7 +1557,7 @@ impl SpaceVfs {
             .map_err(|_| (NfsStat3::Io, err_wcc))?;
         entries.insert(name.to_owned(), new_ino);
         self.store
-            .put_dirents(dir_ino, &entries)
+            .put_dirents(dir.ino, &entries)
             .map_err(|_| (NfsStat3::Io, err_wcc))?;
         dir.mtime_ns = now;
         dir.ctime_ns = now;
@@ -1475,7 +1565,7 @@ impl SpaceVfs {
             .put_inode(&dir)
             .map_err(|_| (NfsStat3::Io, err_wcc))?;
         if let Ok(mut pm) = self.parent_map.write() {
-            pm.insert(new_ino, (dir_ino, name.to_owned()));
+            pm.insert(new_ino, (dir.ino, name.to_owned()));
         }
         Ok(CreatedEntry {
             ino: new_ino,
@@ -1752,8 +1842,7 @@ impl SpaceVfs {
         let now = self.store.next_monotonic_ns();
         child.nlink = child.nlink.saturating_sub(1);
         if child.nlink == 0 {
-            let _ = self.store.delete_all_upper_extents(child_ino);
-            let _ = self.store.delete_inode(child_ino);
+            self.delete_file(child_ino);
             self.unlink_parent_ref(child_ino, dir_ino, name, true);
         } else {
             child.ctime_ns = now;
@@ -1969,8 +2058,7 @@ impl SpaceVfs {
                         }
                         existing.nlink = existing.nlink.saturating_sub(1);
                         if existing.nlink == 0 {
-                            let _ = self.store.delete_all_upper_extents(existing_ino);
-                            let _ = self.store.delete_inode(existing_ino);
+                            self.delete_file(existing_ino);
                             self.unlink_parent_ref(existing_ino, to_dir_ino, to_name, true);
                         } else {
                             let _ = self.store.put_inode(&existing);

@@ -456,7 +456,7 @@ mod tests {
     };
     use base64::{engine::general_purpose::STANDARD as B64, Engine as _};
     use space_core::model::{Blake3Digest, SpaceName};
-    use std::{sync::Arc, time::Duration};
+    use std::sync::Arc;
     use tokio::sync::Semaphore;
     use zeroize::Zeroizing;
 
@@ -707,6 +707,14 @@ mod tests {
         (dir, Arc::new(vfs), gated, file)
     }
 
+    /// Wait until one change of `file` waits for its content, and another one for the first.
+    async fn two_changes_wait(vfs: &SpaceVfs, gated: &Gated, file: u64) {
+        gated.asked.acquire().await.unwrap().forget();
+        while vfs.inode_locks().users(file) < 2 {
+            tokio::task::yield_now().await;
+        }
+    }
+
     #[tokio::test]
     async fn a_change_that_waited_for_content_is_refused_after_the_release() {
         let (_dir, vfs, gated, file) = cold_file();
@@ -718,7 +726,7 @@ mod tests {
             ..SAttr3::default()
         };
         let cut = tokio::spawn(async move { cutter.setattr(file, shorter, None).await });
-        gated.asked.acquire_many(2).await.unwrap().forget();
+        two_changes_wait(&vfs, &gated, file).await;
         vfs.release_workspace_lease(&WorkspaceName::new("dev").unwrap());
         gated.permits.add_permits(3);
         assert_eq!(write.await.unwrap().unwrap_err().0, NfsStat3::RoFs);
@@ -733,10 +741,8 @@ mod tests {
             let vfs = vfs.clone();
             tokio::spawn(async move { vfs.write(file, offset, data).await })
         });
-        gated.asked.acquire_many(2).await.unwrap().forget();
+        two_changes_wait(&vfs, &gated, file).await;
         // The one that asked first ends first, and the other must not undo it.
-        gated.permits.add_permits(1);
-        tokio::time::sleep(Duration::from_millis(20)).await;
         gated.permits.add_permits(1);
         for write in writes {
             write.await.unwrap().unwrap();
