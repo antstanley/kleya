@@ -488,10 +488,14 @@ pub fn seal_record<T: Serialize>(keys: &SpaceDomainKeys, aad: &[u8], value: &T) 
 
 /// Store one sealed record, limited to `RECORD_PUT_TIMEOUT_SECONDS` including retries.
 ///
-/// When the outcome is unclear, because the request timed out or a repeated request found its
-/// own first attempt, the record is read back. The write counts as done only if the store holds
-/// exactly the bytes that were sent; every envelope has a fresh salt, so equal bytes carry the
-/// same signature and could not have come from another write.
+/// When the outcome is unclear, because the request timed out or a repeated request may have
+/// found its own first attempt, the record is read back. The write counts as done only if the
+/// store holds exactly the bytes that were sent; every envelope has a fresh salt, so equal bytes
+/// carry the same signature and could not have come from another write.
+///
+/// `PreconditionFailed` and `AlreadyExists` mean that the store holds something else, which
+/// `condition` rules out. If that cannot be seen, the result is `Storage`: the record may be
+/// stored, or may still arrive.
 pub async fn put_record(
     store: &dyn ObjectStore,
     key: &str,
@@ -501,21 +505,50 @@ pub async fn put_record(
     assert_ne!(key, "");
     let limit = Duration::from_secs(RECORD_PUT_TIMEOUT_SECONDS);
     let sent = body.clone();
-    let err = match tokio::time::timeout(limit, store.put(key, body, condition)).await {
+    let put = store.put(key, body, condition.clone());
+    let refusal = match tokio::time::timeout(limit, put).await {
         Ok(Err(e @ (SpaceError::PreconditionFailed { .. } | SpaceError::AlreadyExists { .. }))) => {
-            e
+            Some(e)
         }
         Ok(done) => return done,
-        Err(_) => SpaceError::storage(
-            "object-store",
-            std::io::Error::new(
-                std::io::ErrorKind::TimedOut,
-                format!("writing '{key}' took longer than {RECORD_PUT_TIMEOUT_SECONDS} s"),
-            ),
-        ),
+        Err(_) => None,
     };
-    match tokio::time::timeout(limit, store.get_record(key)).await {
-        Ok(Ok(Some(stored))) if stored.bytes == sent => Ok(stored.etag),
-        _ => Err(err),
+    let found = match tokio::time::timeout(limit, store.get_record(key)).await {
+        Ok(Ok(Some(stored))) if stored.bytes == sent => return Ok(stored.etag),
+        Ok(found) => found,
+        Err(_) => Err(late("reading it back")),
+    };
+    let Some(refusal) = refusal else {
+        return Err(unclear(key, &late("writing it")));
+    };
+    match found {
+        Ok(stored) if explains_refusal(&condition, stored.as_ref()) => Err(refusal),
+        Ok(_) => Err(unclear(key, &refusal)),
+        // An object that is empty or came in several parts is not the one that was sent.
+        Err(SpaceError::RecordTimeRejected { .. } | SpaceError::Serialization { .. }) => {
+            Err(refusal)
+        }
+        Err(err) => Err(unclear(key, &err)),
     }
+}
+
+/// Whether a store that holds `found` has to refuse a write under `condition`.
+fn explains_refusal(condition: &PutCondition, found: Option<&StoredRecord>) -> bool {
+    match condition {
+        PutCondition::Unconditional => false,
+        PutCondition::IfNoneMatchStar => found.is_some(),
+        PutCondition::IfMatch(etag) => found.is_none_or(|stored| stored.etag != *etag),
+    }
+}
+
+fn late(what: &str) -> SpaceError {
+    let reason = format!("{what} took longer than {RECORD_PUT_TIMEOUT_SECONDS} s");
+    let late = std::io::Error::new(std::io::ErrorKind::TimedOut, reason);
+    SpaceError::storage("object-store", late)
+}
+
+/// The error of a write that may have taken effect or may still do so.
+fn unclear(key: &str, why: &SpaceError) -> SpaceError {
+    let reason = format!("it is not known whether '{key}' was stored: {why}");
+    SpaceError::storage("object-store", std::io::Error::other(reason))
 }

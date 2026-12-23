@@ -4,8 +4,8 @@
 use crate::{
     bindings::{read_bounded_file, refuse_revoked, BindingStore},
     bus::{
-        direct_addrs_from_env, invalid_reply, is_invalid_reply, read_frame_from, resolve_bin_dir,
-        resolve_runtime_paths, KleyadBus, LOCAL_REVISION,
+        direct_addrs_from_env, invalid_reply, is_invalid_reply, read_next_frame_from,
+        resolve_bin_dir, resolve_runtime_paths, KleyadBus, LOCAL_REVISION,
     },
     cap::map_core_error,
     clap_args::{
@@ -34,8 +34,8 @@ use kleya_core::{
     AlpnName, Blake3Digest, Error, IrohEndpointId, ParsedConfig, PluginName, Result,
 };
 use kleya_ipc::{
-    write_frame, CoreFrame, HostBinding, HostBindingState, NodeKind, RemoteCoreOptions,
-    StreamDirection,
+    write_frame, CoreFrame, FrameReader, HostBinding, HostBindingState, NodeKind,
+    RemoteCoreOptions, StreamDirection,
 };
 use nix::sys::termios::{self, SetArg, Termios};
 use node_core::{
@@ -1270,22 +1270,37 @@ async fn pump_interactive_session(
     let ended = CancellationToken::new();
     let copying = tokio::spawn(copy_output(out_raw, err_raw, zstd, ended.clone()));
 
-    let mut winch = if pty {
+    let resized = if pty {
         tokio::signal::unix::signal(tokio::signal::unix::SignalKind::window_change()).ok()
     } else {
         None
     };
+    let status = follow_process(ctrl, resized, cancel).await;
 
-    let status = loop {
+    stdin_task.abort();
+    let status = finish_output(copying, &ended, status, cancel).await;
+    let _ = bus.close_session(session_id).await;
+    status
+}
+
+/// Wait for the end of a remote process, and pass on each new size of the terminal until then.
+async fn follow_process(
+    ctrl: &mut UnixStream,
+    mut resized: Option<tokio::signal::unix::Signal>,
+    cancel: &CancellationToken,
+) -> Result<i32> {
+    // A new size drops the read below, which may have taken a part of a frame.
+    let mut frames = FrameReader::default();
+    loop {
         tokio::select! {
             biased;
             () = cancel.cancelled() => {
                 let _ = write_frame(ctrl, &NodeFrame::Cancel).await;
-                break Err(Error::UserAborted);
+                return Err(Error::UserAborted);
             }
             Some(()) = async {
-                match winch.as_mut() {
-                    Some(sig) => sig.recv().await,
+                match resized.as_mut() {
+                    Some(signal) => signal.recv().await,
                     None => std::future::pending().await,
                 }
             } => {
@@ -1293,21 +1308,14 @@ async fn pump_interactive_session(
                     let _ = write_frame(ctrl, &NodeFrame::Resize { size }).await;
                 }
             }
-            frame = read_node_frame(ctrl) => {
-                match frame? {
-                    NodeFrame::Finished { status } => break Ok(status),
-                    NodeFrame::Invalid { reason } => break Err(Error::ConfigInvalid { reason }),
-                    NodeFrame::Failed { reason } => break Err(Error::Io(io::Error::other(reason))),
-                    _ => {}
-                }
+            frame = read_next_node_frame(&mut frames, ctrl) => match frame? {
+                NodeFrame::Finished { status } => return Ok(status),
+                NodeFrame::Invalid { reason } => return Err(Error::ConfigInvalid { reason }),
+                NodeFrame::Failed { reason } => return Err(Error::Io(io::Error::other(reason))),
+                _ => {}
             }
         }
-    };
-
-    stdin_task.abort();
-    let status = finish_output(copying, &ended, status, cancel).await;
-    let _ = bus.close_session(session_id).await;
-    status
+    }
 }
 
 async fn run_remote_terminal(
@@ -1806,8 +1814,16 @@ async fn upload_file(
 
 /// Read and validate one frame of `kleya-noded`.
 async fn read_node_frame(ctrl: &mut UnixStream) -> Result<NodeFrame> {
+    read_next_node_frame(&mut FrameReader::default(), ctrl).await
+}
+
+/// The same for a read that may be dropped before its end and is then repeated with `frames`.
+async fn read_next_node_frame(
+    frames: &mut FrameReader,
+    ctrl: &mut UnixStream,
+) -> Result<NodeFrame> {
     let (sender, what) = ("kleya-noded", "NodeFrame");
-    let frame: NodeFrame = read_frame_from(ctrl, sender, what).await?;
+    let frame: NodeFrame = read_next_frame_from(frames, ctrl, sender, what).await?;
     if frame.validate().is_err() {
         return Err(invalid_reply(sender, &format!("'{}' frame", frame.kind())));
     }
@@ -2009,6 +2025,7 @@ fn terminal_dimensions() -> Result<TerminalSize> {
 mod tests {
     use super::*;
     use crate::exit_code::code_for;
+    use rustix::process::{getpid, kill_process, Signal};
 
     /// What `kleya` reads when a Node answers with `json`.
     async fn answered(json: &str) -> Result<NodeFrame> {
@@ -2061,6 +2078,32 @@ mod tests {
         ] {
             let json = serde_json::to_string(&frame).unwrap();
             assert_eq!(answered(&json).await.unwrap(), frame);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_resize_while_a_frame_arrives_does_not_break_the_session() {
+        let kind = tokio::signal::unix::SignalKind::window_change();
+        let json = serde_json::to_vec(&NodeFrame::Finished { status: 3 }).unwrap();
+        let length = u32::try_from(json.len()).unwrap().to_be_bytes();
+        let sent = [&length[..], &json].concat();
+        for cut in 1..sent.len() {
+            let (mut ctrl, mut node) = UnixStream::pair().unwrap();
+            let resized = tokio::signal::unix::signal(kind).unwrap();
+            let mut seen = tokio::signal::unix::signal(kind).unwrap();
+            let cancel = CancellationToken::new();
+            let follow = follow_process(&mut ctrl, Some(resized), &cancel);
+            let resize = async {
+                node.write_all(&sent[..cut]).await.unwrap();
+                tokio::time::sleep(Duration::from_millis(5)).await;
+                kill_process(getpid(), Signal::WINCH).unwrap();
+                seen.recv().await.unwrap();
+                tokio::time::sleep(Duration::from_millis(5)).await;
+                node.write_all(&sent[cut..]).await.unwrap();
+            };
+            let both = async { tokio::join!(follow, resize).0 };
+            let status = tokio::time::timeout(Duration::from_secs(10), both).await;
+            assert_eq!(status.unwrap().unwrap(), 3, "{cut}");
         }
     }
 

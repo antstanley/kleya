@@ -689,7 +689,7 @@ impl SpaceDaemon {
             .lease_manager(&attached.subkeys)
             .check_held(&self.member_signer, held)
             .await?;
-        attached.active_lease_mut(workspace)?.held = current;
+        self.go_on_from(attached, workspace, current).await?;
         // Commits must be verifiable by the time others see them.
         self.upload_attestations(attached).await?;
 
@@ -758,7 +758,7 @@ impl SpaceDaemon {
                 Ok(FlushAttempt::Confirmed(new.digest))
             }
             FlushOutcome::OwnUpdate { lease } => {
-                attached.active_lease_mut(workspace)?.held = *lease;
+                self.go_on_from(attached, workspace, *lease).await?;
                 Ok(FlushAttempt::Repeat(
                     "an earlier update of the lease had taken effect".into(),
                 ))
@@ -835,12 +835,28 @@ impl SpaceDaemon {
             .lease_manager(subkeys)
             .reattach(&self.member_signer, grant, released, held)
             .await?;
-        let epoch = again.lease().epoch;
-        attached.active_lease_mut(workspace)?.held = again;
-        if attached.config.commit_signing {
-            let signer = self.mint_commit_signer(attached, workspace, epoch).await?;
-            attached.active_lease_mut(workspace)?.commit_signer = Some(signer);
+        self.go_on_from(attached, workspace, again).await
+    }
+
+    /// Hold `lease`, which this daemon has stored itself. A new epoch needs a new certificate.
+    async fn go_on_from(
+        &self,
+        attached: &mut AttachedSpace,
+        workspace: &WorkspaceName,
+        lease: AcceptedLease,
+    ) -> Result<()> {
+        assert_eq!(lease.lease().workspace, *workspace);
+        let epoch = lease.lease().epoch;
+        let active = attached.active_lease_mut(workspace)?;
+        let before = std::mem::replace(&mut active.held, lease);
+        assert!(epoch >= before.lease().epoch);
+        if epoch == before.lease().epoch || !attached.config.commit_signing {
+            return Ok(());
         }
+        // Without one, the next commit asks for it.
+        attached.active_lease_mut(workspace)?.commit_signer = None;
+        let signer = self.mint_commit_signer(attached, workspace, epoch).await?;
+        attached.active_lease_mut(workspace)?.commit_signer = Some(signer);
         Ok(())
     }
 

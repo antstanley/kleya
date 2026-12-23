@@ -560,6 +560,24 @@ async fn an_interrupt_and_a_lost_answer_do_not_hide_that_the_record_is_in_force(
     scene.agree().await.exits(0);
 }
 
+/// The store has the new record, but the worker is told that something else came first.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_recovery_that_the_store_does_not_confirm_is_not_called_void() {
+    for (can_look, code) in [(true, 1), (false, 74)] {
+        let scene = Scene::lost().await;
+        scene.bench.leave_unconfirmed(can_look);
+        let out = scene.agree().await.exits(code);
+        let record = scene.bench.record().await.unwrap();
+        assert!(scene.lost.iter().all(|key_id| record.includes(key_id)));
+        assert!(!out.stderr.contains("nothing was changed"), "{out:#?}");
+        let unknown = "it is not known whether the change is in force";
+        assert_eq!(out.stderr.contains(unknown), !can_look, "{out:#?}");
+        scene.bench.clear();
+        scene.machine.run(&ROTATE).await.exits(0);
+        assert!(scene.is_recovered().await);
+    }
+}
+
 /// A key that no record has stops a change, and the message says how to go on.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_change_that_needs_a_lost_record_names_the_command() {

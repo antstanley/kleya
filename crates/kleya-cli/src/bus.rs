@@ -4,10 +4,10 @@
 
 use kleya_core::{AlpnName, Blake3Digest, Error, IpcVersion, IrohEndpointId, ParsedConfig, Result};
 use kleya_ipc::{
-    claim_stream, connect_verified, read_frame, resolve_runtime_dir, verify_trusted_bin_dir,
+    claim_stream, connect_verified, resolve_runtime_dir, verify_trusted_bin_dir,
     verify_trusted_executable, write_frame, BusClientKind, BusErrorCode, BusHello, BusRequest,
-    BusResponse, CapabilityDescriptor, CoreFrame, HostBinding, RemoteCoreOptions, StreamClaimToken,
-    StreamDirection, KLEYAD_SOCKET_NAME, KLEYAD_STREAMS_SOCKET_NAME,
+    BusResponse, CapabilityDescriptor, CoreFrame, FrameReader, HostBinding, RemoteCoreOptions,
+    StreamClaimToken, StreamDirection, KLEYAD_SOCKET_NAME, KLEYAD_STREAMS_SOCKET_NAME,
 };
 use rustix::process::{kill_process, Pid, Signal};
 use serde::de::DeserializeOwned;
@@ -106,7 +106,18 @@ pub(crate) async fn read_frame_from<T: DeserializeOwned>(
     sender: &str,
     what: &str,
 ) -> Result<T> {
-    read_frame(stream).await.map_err(|e| {
+    read_next_frame_from(&mut FrameReader::default(), stream, sender, what).await
+}
+
+/// [`read_frame_from`] for a read that may be dropped before its end. `frames` keeps the part of
+/// the frame that has arrived for the next read.
+pub(crate) async fn read_next_frame_from<T: DeserializeOwned>(
+    frames: &mut FrameReader,
+    stream: &mut UnixStream,
+    sender: &str,
+    what: &str,
+) -> Result<T> {
+    frames.read(stream).await.map_err(|e| {
         if is_invalid_reply(&e) {
             invalid_reply(sender, what)
         } else {
@@ -651,6 +662,7 @@ fn map_bus_error(code: BusErrorCode, reason: &str) -> Error {
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
+    use kleya_ipc::read_frame;
     use kleya_ipc::PrivateUnixListener;
 
     #[tokio::test]

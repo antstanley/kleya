@@ -23,6 +23,8 @@
 
 Control connections on `kleyad.sock` exchange four-byte big-endian length-prefixed UTF-8 JSON frames (`FRAME_MAX = 65_536` bytes). Every connection opens with `BusHello { ipc_version: 1, client_kind, revision }`. Unlike `kleya/core/1` over WAN, `kleyad` accepts any peer speaking a supported `ipc_version` (starting at `1`), so `kleya` and `kleyad` can be updated without unmounting Spaces.
 
+A read of a frame that is given up, for example because a terminal changes size or a process ends, must not lose the bytes it has taken. Whoever reads the stream again keeps them in a `FrameReader`, which goes on from there. A connection that several tasks share finishes each request and its reply even if the task that asked is gone. `kleyad` answers `OpenStream` only when the peer lets it open one more stream, and reads no further request on that connection until then. `kleya-spaced` therefore waits at most 30 seconds (`STREAM_OPEN_TIMEOUT`). Then it closes the session, because a late reply could be taken for the one to the next request. It sends `CloseSession` on a connection of its own, which also ends an `OpenStream` that is still waiting.
+
 ```text
 Capability (kleya-spaced)               kleyad                          Remote Peer (iroh)
 ─────────────────────────               ──────                          ──────────────────

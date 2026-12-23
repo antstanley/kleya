@@ -26,7 +26,7 @@ use space_core::{
         Clock as _, Conditional, ObjectData, ObjectMeta, ObjectStore, PutCondition, StoredRecord,
         SystemClock,
     },
-    Result,
+    Result, SpaceError,
 };
 use space_daemon::{records::put_sealed, service::error_code, worker::execute_worker};
 use std::{
@@ -61,6 +61,11 @@ pub enum Fate {
     LoseAnswer,
     /// It ends at its store request with this number, before or after that takes effect.
     EndAt(usize, When),
+    /// The access record that it writes takes effect, but the store refuses the client's
+    /// repetition of the write. Then this many requests fail.
+    RefuseRepetition(usize),
+    /// Every request fails.
+    Offline,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -85,16 +90,26 @@ type Hook = Arc<dyn Fn(Turn) -> Step + Send + Sync>;
 /// The bucket as one worker reaches it.
 struct Line {
     disk: Arc<InMemoryObjectStore>,
-    end: Option<(usize, When)>,
+    fate: Fate,
     count: AtomicUsize,
+    /// Requests that are still to fail.
+    failing: AtomicUsize,
     ended: Notify,
 }
 
 impl Line {
     async fn pass<T>(&self, request: impl Future<Output = Result<T>> + Send) -> Result<T> {
         let number = self.count.fetch_add(1, Ordering::SeqCst);
-        match self.end {
-            Some((end, when)) if number == end => {
+        let fail = |left: usize| left.checked_sub(1);
+        let is_cut = self
+            .failing
+            .try_update(Ordering::SeqCst, Ordering::SeqCst, fail);
+        if is_cut.is_ok() {
+            let cut = std::io::Error::other("connection cut");
+            return Err(SpaceError::storage("test", cut));
+        }
+        match self.fate {
+            Fate::EndAt(end, when) if number == end => {
                 if when == When::After {
                     let _ = request.await;
                 }
@@ -125,7 +140,15 @@ impl ObjectStore for Line {
     }
 
     async fn put(&self, key: &str, body: Vec<u8>, condition: PutCondition) -> Result<String> {
-        self.pass(self.disk.put(key, body, condition)).await
+        let etag = self.pass(self.disk.put(key, body, condition)).await?;
+        match self.fate {
+            Fate::RefuseRepetition(failing) if key == s3_keys::access() => {
+                self.failing.store(failing, Ordering::SeqCst);
+                let key = key.to_owned();
+                Err(SpaceError::PreconditionFailed { key })
+            }
+            _ => Ok(etag),
+        }
     }
 
     async fn delete(&self, key: &str) -> Result<()> {
@@ -203,14 +226,12 @@ impl Workers {
             Some(hook) => hook(turn).await,
             None => Fate::Answer,
         };
-        let end = match fate {
-            Fate::EndAt(number, when) => Some((number, when)),
-            _ => None,
-        };
+        let failing = if fate == Fate::Offline { usize::MAX } else { 0 };
         let line = Arc::new(Line {
             disk,
-            end,
+            fate,
             count: AtomicUsize::new(0),
+            failing: AtomicUsize::new(failing),
             ended: Notify::new(),
         });
         let store = Arc::clone(&line) as Arc<dyn ObjectStore>;
@@ -619,6 +640,21 @@ impl Bench {
                     Fate::Answer
                 }
             }
+        });
+    }
+
+    /// Let the first worker that changes the access record do so without learning it. `kleya` can
+    /// look for the record afterwards, or no worker reaches the store any more.
+    pub fn leave_unconfirmed(&self, can_look: bool) {
+        let was_written = Arc::new(AtomicBool::new(false));
+        self.before_each(move |turn| {
+            let writes = turn.kind == "access-replace";
+            let fate = match was_written.fetch_or(writes, Ordering::SeqCst) {
+                false if writes => Fate::RefuseRepetition(1),
+                true if !can_look => Fate::Offline,
+                _ => Fate::Answer,
+            };
+            async move { fate }
         });
     }
 

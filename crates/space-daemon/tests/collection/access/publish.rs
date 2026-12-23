@@ -1,6 +1,9 @@
 //! The steps of `revoke` and `rotate-keys` while others attach, publish or damage records.
 
 use super::*;
+use space_core::model::SpaceIpcErrorCode;
+use space_daemon::service::error_code;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 /// What happens before one request of the worker.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -219,6 +222,79 @@ async fn access_replace_leaves_no_member_behind() {
     }
     let ends = running.join_all().await;
     assert!(ends.iter().all(|end| *end > 10), "{ends:?}");
+}
+
+/// The record was in force until another operator replaced it, and only then does its writer hear
+/// from the store, which refuses the repetition of the write.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_record_that_another_one_followed_at_once_is_not_called_void() {
+    for can_look in [true, false] {
+        let lab = Lab::new(0xEB).await;
+        let host = lab.host().await;
+        let (mut machine, other) = (Machine::new(&lab), Machine::new(&lab));
+        let other = Arc::new(Mutex::new(Some(other)));
+        let stored = Arc::new(AtomicBool::new(false));
+        machine.line.before_each(move |request| {
+            if request.is(Op::Put, s3_keys::access()) {
+                stored.store(true, Ordering::SeqCst);
+                return Box::pin(async { Act::RefuseRepetition }) as Step;
+            }
+            if !stored.load(Ordering::SeqCst) {
+                return Box::pin(async { Act::Go });
+            }
+            let next = other.lock().unwrap().take();
+            Box::pin(async move {
+                let Some(mut next) = next else {
+                    return if can_look { Act::Go } else { Act::Fail };
+                };
+                let ending = Box::pin(next.publish(None, true)).await.unwrap();
+                assert!(matches!(ending, Ending::InForce(..)), "{ending:?}");
+                Act::Go
+            })
+        });
+        let revoked = host.endpoint();
+        let result = Box::pin(machine.publish(Some(revoked), false)).await;
+        let err = result.unwrap_err();
+        assert_eq!(error_code(&err), SpaceIpcErrorCode::Io, "{err}");
+        assert!(err.to_string().contains("may have been in force"), "{err}");
+        // The first record revoked the member, and the one that followed it still does.
+        let record = lab.access().await.unwrap();
+        assert_eq!(record.record().replaces.len(), 2);
+        assert_eq!(record.record().revocations.len(), 1);
+        host.stop().await;
+    }
+}
+
+/// The record that was in force is deleted or damaged before its writer hears from the store. A
+/// store without a valid record does not show that another one came first.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_record_that_is_lost_at_once_is_not_called_void() {
+    for damaged in [true, false] {
+        let lab = Lab::new(0xEC).await;
+        let mut machine = Machine::new(&lab);
+        let stored = Arc::new(AtomicBool::new(false));
+        let (disk, was_stored) = (Arc::clone(&lab.disk), Arc::clone(&stored));
+        machine.line.before_each(move |request| {
+            if request.is(Op::Put, s3_keys::access()) {
+                was_stored.store(true, Ordering::SeqCst);
+                return Box::pin(async { Act::RefuseRepetition }) as Step;
+            }
+            let is_next = was_stored.swap(false, Ordering::SeqCst);
+            let disk = Arc::clone(&disk);
+            Box::pin(async move {
+                if is_next && damaged {
+                    let any = PutCondition::Unconditional;
+                    let put = disk.put(s3_keys::access(), b"damaged".to_vec(), any);
+                    put.await.unwrap();
+                } else if is_next {
+                    disk.delete(s3_keys::access()).await.unwrap();
+                }
+                Act::Go
+            })
+        });
+        let err = Box::pin(machine.publish(None, false)).await.unwrap_err();
+        assert_eq!(error_code(&err), SpaceIpcErrorCode::Io, "{err}");
+    }
 }
 
 /// The other way round: a whole revocation or rotation comes before each request of an attach.

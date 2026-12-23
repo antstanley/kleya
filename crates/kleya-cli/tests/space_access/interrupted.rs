@@ -124,6 +124,39 @@ async fn a_lost_answer_is_looked_up_in_the_store() {
     scene.repeat(true, "lost answer").await;
 }
 
+/// The store has the new record, but the worker is told that something else came first.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_change_that_the_store_does_not_confirm_is_not_called_void() {
+    for revokes in [true, false] {
+        for can_look in [true, false] {
+            let scene = Scene::new().await;
+            let (bench, revoke) = (&scene.bench, revoke(&scene.hex));
+            let args = if revokes { &revoke[..] } else { &ROTATE };
+            bench.leave_unconfirmed(can_look);
+            let out = bench.machine.run(args).await;
+            let record = bench.record().await.unwrap().record().clone();
+            assert_eq!(record.replaces, [KeyId::FIRST], "{out:#?}");
+            assert_eq!(bench.is_ended(&scene.bob).await, revokes);
+            assert!(!out.stderr.contains("nothing was changed"), "{out:#?}");
+            if can_look {
+                let out = out.exits(1);
+                let done = if revokes {
+                    "revoked "
+                } else {
+                    "changed the keys "
+                };
+                assert!(out.stdout.starts_with(done), "{out:#?}");
+            } else {
+                let out = out.exits(74);
+                assert_eq!(out.stdout, "");
+                let unknown = "it is not known whether the change is in force";
+                assert!(out.stderr.contains(unknown), "{out:#?}");
+            }
+            scene.repeat(can_look, "unconfirmed").await;
+        }
+    }
+}
+
 /// Stop `kleya` when the worker of `kind` starts, and let the worker go on a little later.
 async fn stop_at(scene: &Scene, kind: &'static str, signal: Signal) -> Out {
     let reached = Arc::new(Notify::new());

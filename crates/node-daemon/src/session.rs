@@ -9,8 +9,8 @@ use crate::{
 };
 use kleya_core::{limits::REMOTE_REASON_CHARS_MAX, Error, Result};
 use kleya_ipc::{
-    claim_stream, read_frame, write_frame, BusClient, BusClientKind, BusHello, BusRequest,
-    BusResponse, StreamDirection,
+    claim_stream, write_frame, BusClient, BusClientKind, BusHello, BusRequest, BusResponse,
+    FrameReader, StreamDirection,
 };
 use node_core::{
     blake3_hex, validate_argv, NodeFrame, NodeReadinessProbe, NodeRequest, OpReplayRing, Payload,
@@ -39,13 +39,17 @@ const REVISION_OVERRIDE_ENV: &str = "KLEYA_ALLOW_REVISION_MISMATCH";
 /// Framed bidirectional control stream (`kleya/node/1` `NodeFrame`s).
 pub struct ControlChannel {
     stream: UnixStream,
+    frames: FrameReader,
 }
 
 impl ControlChannel {
     /// Wrap a claimed bidirectional control `UnixStream`.
     #[must_use]
     pub fn new(stream: UnixStream) -> Self {
-        Self { stream }
+        Self {
+            stream,
+            frames: FrameReader::default(),
+        }
     }
 
     /// Exchange and verify the 1-byte length-prefixed ASCII build revision.
@@ -80,11 +84,14 @@ impl ControlChannel {
 
     /// Receive and validate the next [`NodeFrame`].
     ///
+    /// A process that ends drops the read that waits for the controller beside it. What had
+    /// arrived of a frame by then is kept for the next call.
+    ///
     /// # Errors
     ///
     /// Returns framing, validation, or EOF errors.
     pub async fn receive(&mut self) -> Result<NodeFrame> {
-        let frame: NodeFrame = read_frame(&mut self.stream).await?;
+        let frame: NodeFrame = self.frames.read(&mut self.stream).await?;
         frame.validate()?;
         Ok(frame)
     }
@@ -313,6 +320,7 @@ pub async fn serve_session(
     let mut seen: HashSet<String> = HashSet::new();
     let mut starts: usize = 0;
     let mut refused_upload = false;
+    let mut had_terminal = false;
 
     loop {
         let frame = match control.receive().await {
@@ -325,6 +333,8 @@ pub async fn serve_session(
         let late = std::mem::take(&mut refused_upload);
         match frame {
             NodeFrame::Sent { .. } if late => {}
+            // Sent before the controller knew that the process on the terminal had ended.
+            NodeFrame::Resize { .. } if had_terminal => {}
             NodeFrame::Check if !ready => {
                 ready = readiness::evaluate(&ctx.readiness).await;
                 control.send(&NodeFrame::Ready { ready }).await?;
@@ -344,6 +354,7 @@ pub async fn serve_session(
                     return Err(protocol());
                 }
                 let is_upload = matches!(request, NodeRequest::Store { .. });
+                had_terminal = runs_on_terminal(&request);
                 let response = match execute(&ctx, &mut control, &mut streams, request, &id).await {
                     Ok(resp) => resp,
                     Err(e @ Error::ConfigInvalid { .. }) => NodeFrame::Invalid {
@@ -366,6 +377,14 @@ pub async fn serve_session(
             _ => return Err(protocol()),
         }
     }
+}
+
+/// Whether the process of `request` has a terminal, whose size the controller may change.
+const fn runs_on_terminal(request: &NodeRequest) -> bool {
+    matches!(
+        request,
+        NodeRequest::Shell { .. } | NodeRequest::Run { pty: Some(_), .. }
+    )
 }
 
 fn sanitize_reason(error: &Error) -> String {

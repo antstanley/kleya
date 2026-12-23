@@ -40,6 +40,12 @@ pub const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 /// Deadline for one `FETCH_CHUNKS` / `FETCH_SNAPSHOT` exchange.
 pub const FETCH_TIMEOUT: Duration = Duration::from_secs(30);
 
+/// Deadline for `kleyad` to open a stream to a peer.
+///
+/// A peer limits how many streams are open at once. All but the control stream last at most
+/// [`FETCH_TIMEOUT`], so a peer that lets this host open none for that long will not do so.
+pub const STREAM_OPEN_TIMEOUT: Duration = FETCH_TIMEOUT;
+
 /// Deadline for one local control-socket request/response exchange.
 pub const IPC_TIMEOUT: Duration = Duration::from_secs(30);
 

@@ -4,7 +4,7 @@
 use crate::{
     bus::{
         close_sessions, from_bus_digest, from_bus_endpoint, register, report_authenticated,
-        space_descriptor, unregister, DialedSession, KleyadSockets,
+        space_descriptor, unregister, DialedSession, KleyadSockets, SharedSession,
     },
     content::ContentStore,
     limits::{
@@ -98,7 +98,7 @@ impl Drop for InboundCleanupGuard<'_> {
 
 /// Authenticated outbound `kleya/space/1` peer client.
 pub struct PeerClient {
-    session: tokio::sync::Mutex<DialedSession>,
+    session: SharedSession,
     crypto: Arc<SessionCrypto>,
     local_grant_expires_at: u64,
     clock: Arc<dyn Clock>,
@@ -141,7 +141,7 @@ impl PeerClient {
 
     async fn open(&self, role: u8) -> Result<UnixStream> {
         self.ensure_grants_live()?;
-        self.session.lock().await.open_bi(role).await
+        self.session.open_bi(role).await
     }
 
     /// Fetch up to 1,024 chunks; returns only verified chunks the peer held.
@@ -176,9 +176,10 @@ impl PeerClient {
         self.control.lock().await.send(encoded).await
     }
 
-    async fn close(&self) {
+    /// Stop using the session. The caller closes the one with the returned handle on `kleyad`.
+    fn give_up(&self) -> String {
         self.reader.abort();
-        self.session.lock().await.close().await;
+        self.session.session_id().to_owned()
     }
 }
 
@@ -342,12 +343,8 @@ impl Mesh {
             std::mem::take(&mut *map)
         };
         let peers = std::mem::take(&mut *self.outbound.lock().await);
-        let close = async {
-            for peer in peers.into_values() {
-                peer.close().await;
-            }
-            let _ = close_sessions(&self.sockets, inbound.into_keys().collect()).await;
-        };
+        let outbound = peers.values().map(|peer| peer.give_up());
+        let close = close_sessions(&self.sockets, outbound.chain(inbound.into_keys()).collect());
         if tokio::time::timeout(KLEYAD_FAREWELL_TIMEOUT, close)
             .await
             .is_err()
@@ -380,7 +377,7 @@ impl Mesh {
         let sockets = self.sockets.clone();
         runtime.spawn(async move {
             if let Err(e) = close_sessions(&sockets, session_ids).await {
-                debug!(error = %e, "cannot close inbound kleya/space/1 sessions");
+                debug!(error = %e, "cannot close kleya/space/1 sessions");
             }
         });
     }
@@ -390,18 +387,13 @@ impl Mesh {
     ///
     /// Does not wait for `kleyad`. The caller holds the Space, and may be about to store edits.
     async fn close_refused(&self, now: u64) {
-        let refused: Vec<Arc<PeerClient>> = {
+        let mut ended: Vec<String> = {
             let mut map = self.outbound.lock().await;
             let refused = map.extract_if(.., |_, peer| !peer.is_alive());
-            refused.map(|(_, peer)| peer).collect()
+            refused.map(|(_, peer)| peer.give_up()).collect()
         };
-        for peer in refused {
-            peer.reader.abort();
-            tokio::spawn(async move {
-                let _ = tokio::time::timeout(KLEYAD_FAREWELL_TIMEOUT, peer.close()).await;
-            });
-        }
-        self.close_on_kleyad(self.take_ended_inbound(now));
+        ended.extend(self.take_ended_inbound(now));
+        self.close_on_kleyad(ended);
     }
 
     /// Forget the authenticated inbound sessions whose peer is not admitted any more. The caller
@@ -655,10 +647,10 @@ impl Mesh {
         let auth = self.auth().ok_or_else(|| SpaceError::Validation {
             reason: "space not attached; cannot dial peers".into(),
         })?;
+        self.close_refused(self.clock.now_unix()).await;
         {
-            let mut map = self.outbound.lock().await;
-            map.retain(|_, p| p.is_alive());
-            if let Some(existing) = map.get(&peer) {
+            let map = self.outbound.lock().await;
+            if let Some(existing) = map.get(&peer).filter(|peer| peer.is_alive()) {
                 return Ok(Arc::clone(existing));
             }
             if map.len() >= OUTBOUND_PEERS_MAX {
@@ -679,7 +671,7 @@ impl Mesh {
         };
         let (crypto, writer, reader) = client;
         let peer_client = Arc::new(PeerClient {
-            session: tokio::sync::Mutex::new(session),
+            session: SharedSession::new(session),
             crypto,
             local_grant_expires_at: auth.grant.expires_at,
             clock: Arc::clone(&self.clock),
@@ -687,10 +679,12 @@ impl Mesh {
             control: tokio::sync::Mutex::new(writer),
             reader,
         });
-        self.outbound
-            .lock()
-            .await
-            .insert(peer, Arc::clone(&peer_client));
+        let mut map = self.outbound.lock().await;
+        // Another dial of the same peer may have ended first.
+        if let Some(replaced) = map.insert(peer, Arc::clone(&peer_client)) {
+            self.close_on_kleyad(vec![replaced.give_up()]);
+        }
+        drop(map);
         Ok(peer_client)
     }
 
