@@ -144,9 +144,9 @@ When `key_store` is `"file"`, the root `KeyEnvelope` is stored at `~/.config/kle
 | Path | Mode | Owner | Purpose |
 |---|---|---|---|
 | `~/.config/kleya/config.{toml,yaml,yml,json,jsonc}` | — | `kleya` | Operator configuration file |
-| `~/.config/kleya/daemon/` | `0700` | `kleyad` (workstation) | Durable `identity`, `pqc_identity`, `lock` |
+| `~/.config/kleya/daemon/` | `0700` | `kleyad` (workstation) | Durable `identity`, `pqc_identity`, `lock`, and `bindings/`, the paired and revoked Nodes |
 | `/var/lib/kleya/` | `0700` | `kleyad --system-node` | Remote Node `identity`, `pqc_identity`, `lock`, `binding.json` |
-| `~/.config/kleya/bindings/` | `0700` | `kleya` | Paired `<host_id>.json` (`0600`) records and `aliases.json` |
+| `~/.config/kleya/bindings/` | `0700` | `kleya` | Paired and revoked `<host_id>.json` (`0600`) records, `aliases.json`, and `lock` |
 | `~/.config/kleya/spaces/` | `0700` | `kleya` / `kleya-spaced` | `<space>.json`, `<space>.key` (`0600`), and default local Space state |
 | `~/.config/kleya/session/` | `0700` | `kleya` | Dedicated session issuer pins (`<preset>.pub`, `<preset>.sig`) and WSL bridge files |
 | `~/.config/kleya/run/` (or `$XDG_RUNTIME_DIR/kleya`, `/run/kleya`, or `/tmp/kleya-<uid>`) | `0700` | `kleyad` | `kleyad.sock`, `kleyad-streams.sock`, and `caps/<cap>/<instance>.sock` (`0600`) |
@@ -172,7 +172,7 @@ When `key_store` is `"file"`, the root `KeyEnvelope` is stored at `~/.config/kle
 | `KLEYA_SPACES_DIR` | — | `~/.config/kleya/spaces` | Override per-Space config and key envelope directory |
 | `KLEYA_PEER_DIRECT_ADDRS` | — | Unset | Comma-separated `host:port` direct address hints passed to `kleyad` when dialing peers (useful on LAN/loopback) |
 | `KLEYA_NO_COMPRESSION` | — | Unset | Set to `1` to disable zstd compression on pipe-mode `node exec` / `harness` and `node copy` |
-| `KLEYA_ALLOW_REVISION_MISMATCH` | — | Unset | Set to `1` to allow `kleya`, `kleyad`, and `kleya-noded` to connect across differing build revisions (for development only) |
+| `KLEYA_ALLOW_REVISION_MISMATCH` | — | Unset | Set to `1` to allow `kleya`, `kleyad`, and `kleya-noded` to connect across differing build revisions (for development only). The local `kleyad` reads it when it starts, so run `kleya daemon stop` after changing it. `kleya node update` does not need it |
 | `KLEYA_UPDATE_API_URL` | — | `https://api.github.com` | HTTPS mirror endpoint implementing GitHub's Releases API for `kleya update`, `cap enable/update`, and `node provider enable/update` |
 | `KLEYA_SESSION_PROVIDER` | — | Unset | Absolute path to an external session credential provider executable overriding all `[credentials]` bindings and `kleya-auth-*` plugins |
 | `RUST_LOG` | — | `kleya=info,warn` | Standard `tracing-subscriber` filter override (also honored by `kleyad`, `kleya-noded`, `kleya-spaced`, and `kleya-node-aws`) |

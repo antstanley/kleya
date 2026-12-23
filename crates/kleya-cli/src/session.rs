@@ -148,7 +148,9 @@ fn source<T: serde::de::DeserializeOwned>(
 ) -> Result<T> {
     let mut cmd = Command::new(provider);
     cmd.args([action, preset]);
-    parse(&tool::capture(cmd, &[])?)
+    let reply = tool::capture(cmd, &[])?;
+    // The provider does not follow the protocol. A refusal would be `ConfigInvalid`.
+    serde_json::from_slice(&reply).map_err(|_| io("invalid provider response"))
 }
 
 fn parse<T: serde::de::DeserializeOwned>(data: &[u8]) -> Result<T> {
@@ -184,7 +186,7 @@ pub fn authorize_presets(
     sources: &SessionSources,
     bin_dir: Option<&Path>,
     target: &str,
-    ask: &mut impl FnMut(&str) -> bool,
+    ask: &mut impl FnMut(&str) -> Result<bool>,
 ) -> Result<(SessionPacket, Zeroizing<Vec<u8>>)> {
     if presets.is_empty() {
         return Err(invalid("at least one credential preset is required"));
@@ -206,7 +208,7 @@ pub(crate) fn authorize_with_provider(
     bin_dir: Option<&Path>,
     external_override: Option<&Path>,
     target: &str,
-    ask: &mut impl FnMut(&str) -> bool,
+    ask: &mut impl FnMut(&str) -> Result<bool>,
 ) -> Result<(SessionPacket, Zeroizing<Vec<u8>>)> {
     let mut resolved = Vec::new();
     for &preset in presets {
@@ -229,7 +231,7 @@ pub(crate) fn authorize_with_provider(
             "Authorize {label} {} via {} for {target}",
             public.identity,
             choice.name()
-        )) {
+        ))? {
             return Err(Error::UserAborted);
         }
         let consent_time = now()?.as_secs();
@@ -281,11 +283,9 @@ pub(crate) fn authorize_with_provider(
 }
 
 /// Interactive terminal consent callback writing prompts to stderr only.
-#[must_use]
-pub fn consent(prompt: &str) -> bool {
-    std::io::stdin().is_terminal()
-        && std::io::stderr().is_terminal()
-        && crate::dispatch::confirm(prompt).unwrap_or(false)
+pub fn consent(prompt: &str) -> Result<bool> {
+    let asks = std::io::stdin().is_terminal() && crate::output::stderr_is_terminal();
+    Ok(asks && crate::dispatch::confirm(prompt)?)
 }
 
 #[cfg(test)]
@@ -323,7 +323,7 @@ fi"#;
             &mut |prompt| {
                 assert!(prompt.contains("alice"));
                 assert!(!prompt.contains("synthetic-secret"));
-                true
+                Ok(true)
             },
         )
         .unwrap();
@@ -345,7 +345,7 @@ fi"#;
             None,
             Some(&provider),
             "space:demo",
-            &mut |_| false,
+            &mut |_| Ok(false),
         );
         assert!(matches!(aborted, Err(Error::UserAborted)));
 
@@ -365,10 +365,86 @@ fi"#;
                 None,
                 Some(&provider),
                 "space:demo",
-                &mut |_| true,
+                &mut |_| Ok(true),
             )
             .unwrap_err();
             assert!(!err.to_string().contains("synthetic-secret"));
         }
+    }
+
+    /// The error of an authorization in which `provider` runs `body`.
+    fn refusal_of(provider: &Path, body: &str) -> Error {
+        write_script(provider, body);
+        authorize_with_provider(
+            &["github"],
+            &SessionSources::new(),
+            None,
+            Some(provider),
+            "space:demo",
+            &mut |_| Ok(true),
+        )
+        .unwrap_err()
+    }
+
+    #[test]
+    fn a_reply_outside_the_protocol_is_an_io_error_that_does_not_quote_it() {
+        let tmp = tempfile::tempdir_in("/tmp").unwrap();
+        let provider = tmp.path().join("kleya-auth-github");
+        for broken in [
+            "echo not-json-synthetic-secret",
+            "printf '\\377'",
+            r#"echo '{"identity":"alice","verified":true,"expires":1,"note":"synthetic-secret"}'"#,
+            "head -c 131073 /dev/zero | tr '\\0' x",
+        ] {
+            let describe =
+                format!("if [ \"$1\" = describe ]; then {broken}; exit; fi\n{MOCK_AUTH}");
+            let issue = format!("if [ \"$1\" = issue ]; then {broken}; exit; fi\n{MOCK_AUTH}");
+            for body in [describe, issue] {
+                let refusal = refusal_of(&provider, &body);
+                assert!(matches!(refusal, Error::Io(_)), "{body}: {refusal}");
+                let text = refusal.to_string();
+                assert!(
+                    !text.contains("synthetic") && !text.contains("note"),
+                    "{text}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_well_formed_grant_that_is_refused_is_a_config_error() {
+        let tmp = tempfile::tempdir_in("/tmp").unwrap();
+        let provider = tmp.path().join("kleya-auth-github");
+        let identity = r#"alice","verified":true,"expires"#;
+        for body in [
+            MOCK_AUTH.replace(identity, r#"bob","verified":true,"expires"#),
+            MOCK_AUTH.replace(identity, r#"alice","verified":false,"expires"#),
+            MOCK_AUTH.replace(r#""verified":true}"#, r#""verified":false}"#),
+            MOCK_AUTH.replace("4102444800", "1"),
+            MOCK_AUTH.replace("GH_TOKEN", "UNEXPECTED"),
+        ] {
+            assert_ne!(body, MOCK_AUTH);
+            let refusal = refusal_of(&provider, &body);
+            assert!(
+                matches!(refusal, Error::ConfigInvalid { .. }),
+                "{body}: {refusal}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_question_that_cannot_be_printed_ends_the_authorization() {
+        let tmp = tempfile::tempdir_in("/tmp").unwrap();
+        let provider = tmp.path().join("kleya-auth-github");
+        write_script(&provider, MOCK_AUTH);
+        let outcome = authorize_with_provider(
+            &["github"],
+            &SessionSources::new(),
+            None,
+            Some(&provider),
+            "space:demo",
+            &mut |_| Err(io("closed")),
+        );
+        assert!(matches!(outcome, Err(Error::Io(_))));
     }
 }

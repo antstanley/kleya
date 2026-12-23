@@ -4,8 +4,9 @@
 //! the `current_thread` Tokio runtime when entering `serve`.
 
 use clap::{Parser, Subcommand};
+use kleya_core::display_text::{escape_panics, EscapedWriter};
 use kleya_daemon::{serve, LOCAL_REVISION};
-use std::{path::PathBuf, process::ExitCode};
+use std::{io::Write as _, path::PathBuf, process::ExitCode};
 use tokio_util::sync::CancellationToken;
 
 #[derive(Debug, Parser)]
@@ -56,14 +57,27 @@ enum Command {
         #[arg(long)]
         system_node: bool,
     },
-    /// Print this binary's build revision for self-update verification.
+    /// Print this binary's build revision, as checked before an update.
     Revision,
 }
 
+/// Print the revision that is part of this program.
+#[allow(clippy::print_stdout)] // It holds nothing that needs an escape.
+fn print_revision() {
+    println!("{LOCAL_REVISION}");
+}
+
+/// Tell whoever runs this program what failed. The text can quote another host.
+fn show_error(text: impl std::fmt::Display) {
+    // The exit status says that something failed, also if this cannot be written.
+    let _ = writeln!(log_writer(), "{text}");
+}
+
 fn main() -> ExitCode {
+    escape_panics(log_writer);
     let cli = Cli::parse();
     if matches!(cli.command, Command::Revision) {
-        println!("{LOCAL_REVISION}");
+        print_revision();
         return ExitCode::SUCCESS;
     }
     if matches!(cli.command, Command::Serve { .. }) {
@@ -76,10 +90,16 @@ fn main() -> ExitCode {
     match runtime {
         Ok(rt) => rt.block_on(run(cli)),
         Err(e) => {
-            eprintln!("cannot start async runtime: {e}");
+            show_error(format_args!("cannot start async runtime: {e}"));
             ExitCode::FAILURE
         }
     }
+}
+
+/// The log on stderr. An event can quote another host, so each is written as one escaped line.
+#[allow(clippy::disallowed_methods)] // The writer escapes what reaches stderr.
+fn log_writer() -> EscapedWriter<std::io::Stderr> {
+    EscapedWriter::new(std::io::stderr())
 }
 
 fn init_logging(verbose: u8, json: bool) {
@@ -92,7 +112,9 @@ fn init_logging(verbose: u8, json: bool) {
         .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new(default_filter));
     let builder = tracing_subscriber::fmt()
         .with_env_filter(filter)
-        .with_writer(std::io::stderr)
+        .with_writer(log_writer)
+        .log_internal_errors(false)
+        .with_ansi(false)
         .with_target(false);
     if json {
         let _ = builder.json().try_init();
@@ -111,7 +133,7 @@ async fn run(cli: Cli) -> ExitCode {
         } => match serve::print_fingerprint(state_dir.as_deref(), system_node) {
             Ok(()) => ExitCode::SUCCESS,
             Err(e) => {
-                eprintln!("fingerprint error: {e}");
+                show_error(format_args!("fingerprint error: {e}"));
                 ExitCode::FAILURE
             }
         },

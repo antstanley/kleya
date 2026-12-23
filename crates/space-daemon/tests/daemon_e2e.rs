@@ -18,46 +18,67 @@ use kleya_net::{
     HostIdentity,
 };
 use space_core::{
+    access::AccessState,
+    authority::{open_record, COMMIT_SIG_AAD, GIT_LOCK_AAD, LEASE_AAD},
     crypto::{
         derive_route_key, s3_keys, seal_attach_subkeys, seal_credentials, sign_snapshot_header,
         sign_space_grant, sign_space_manifest, sign_workspace_lease, AttachSubkeys,
         HybridSigningKeyPair, SpaceDomainKeys,
     },
-    fakes::InMemoryObjectStore,
-    limits::IPC_VERSION_V1,
+    fakes::{first_access, FakeClock, InMemoryObjectStore},
+    limits::{GC_RETENTION_SECONDS, IPC_VERSION_V1},
     merkle::{encode_snapshot, hash_directory, SnapshotBundle},
     model::{
-        worker::{WorkerLockAuthority, WorkerRequest, WorkerResponse},
-        AuthorIdentity, Blake3Digest, CommitVcs, ControlFrame, GrantRole, InodeEntry, InodePayload,
-        IrohEndpointId, KeyStoreKind, LeaseMode, OpId, SliceKind, SpaceConfig, SpaceIpcErrorCode,
-        SpaceIpcRequest, SpaceIpcResponse, SpaceName, VcsMode, WorkspaceName,
+        worker::{RecoveredSource, WorkerLockAuthority, WorkerRequest, WorkerResponse},
+        AuthorIdentity, Blake3Digest, CommitAttestation, CommitVcs, ControlFrame, GitRefLock,
+        GrantRole, InodeEntry, InodePayload, IrohEndpointId, KeyId, KeyStoreKind, LeaseMode, OpId,
+        SliceKind, SpaceConfig, SpaceIpcErrorCode, SpaceIpcRequest, SpaceIpcResponse, SpaceName,
+        VcsMode, WorkspaceLease, WorkspaceName,
     },
     packlet::PackletBuilder,
     ports::{Clock, ObjectStore, PutCondition, SystemClock},
+    SpaceError,
 };
 use space_daemon::{
     bus::KleyadSockets,
     ipc::ipc_request,
-    records::{put_sealed, LEASE_AAD},
+    os_mount::OsMounts,
+    records::put_sealed,
     run::{start, RunningDaemon},
     service::{DaemonOptions, DEFAULT_SIGN_PROGRAM},
     worker::execute_worker,
 };
 use space_nfs::{
-    rpc::{read_rpc_record, write_rpc_record},
-    xdr::{XdrReader, XdrWriter},
+    proto::{nfs_proc, NFS_PROGRAM},
+    NfsAddress,
 };
 use std::{
     collections::BTreeMap,
     net::SocketAddr,
     path::{Path, PathBuf},
     process::Stdio,
-    sync::Arc,
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc,
+    },
     time::Duration,
 };
 use tempfile::TempDir;
-use tokio::{io::AsyncWriteExt, net::TcpStream, process::Command};
+use tokio::{io::AsyncWriteExt, process::Command};
 use tokio_util::sync::CancellationToken;
+
+mod collection;
+mod mounts;
+#[path = "../../space-nfs/tests/support/mod.rs"]
+mod nfs_client;
+mod system_mount;
+mod teardown;
+
+use mounts::FakeMounts;
+use nfs_client::RpcClient;
+
+#[path = "daemon_e2e/inbound_sessions.rs"]
+mod inbound_sessions;
 
 struct TestKleyad {
     run_dir: PathBuf,
@@ -105,13 +126,14 @@ impl TestKleyad {
 struct SpaceAuthority {
     root: HybridSigningKeyPair,
     keys: SpaceDomainKeys,
+    access: AccessState,
     config: SpaceConfig,
 }
 
 impl SpaceAuthority {
     fn new(name: &str, seed_byte: u8) -> Self {
         let root = HybridSigningKeyPair::generate().unwrap();
-        let keys = SpaceDomainKeys::derive_from_master(&[seed_byte; 32]);
+        let keys = SpaceDomainKeys::derive_from_master(&[seed_byte; 32], KeyId::FIRST);
         let config = SpaceConfig {
             space_name: SpaceName::new(name).unwrap(),
             space_id: root.space_id(),
@@ -128,7 +150,13 @@ impl SpaceAuthority {
                 AuthorIdentity::new("Agent {workspace}", "{workspace}@kleya.test").unwrap(),
             ),
         };
-        Self { root, keys, config }
+        let access = first_access(&keys);
+        Self {
+            root,
+            keys,
+            access,
+            config,
+        }
     }
 
     fn build_attach_request(
@@ -147,6 +175,7 @@ impl SpaceAuthority {
         let now = SystemClock.now_unix();
         let grant = sign_space_grant(
             &self.root,
+            &self.access,
             *endpoint_id,
             member_public_key.clone(),
             GrantRole::Writer,
@@ -192,7 +221,7 @@ fn spawn_daemon(
         object_store_override: Some(store),
         cache_max_bytes_override: Some(8 * 1024 * 1024),
         sign_program: DEFAULT_SIGN_PROGRAM.into(),
-        allow_os_mount: false,
+        os_mounts: Arc::new(FakeMounts::default()),
         clock: Arc::new(SystemClock),
     };
     start(opts, CancellationToken::new()).unwrap()
@@ -230,30 +259,11 @@ async fn attach_via_ipc(daemon: &RunningDaemon, auth: &SpaceAuthority, mountpoin
     assert_eq!(resp, SpaceIpcResponse::Ok);
 }
 
-async fn nfs_null_ping(port: u16) {
-    let mut stream = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
-    let mut w = XdrWriter::new();
-    w.write_u32(0x1234_5678); // xid
-    w.write_u32(0); // CALL
-    w.write_u32(2); // RPC version 2
-    w.write_u32(100_003); // NFSv3 program
-    w.write_u32(3); // version 3
-    w.write_u32(0); // NULL procedure
-    w.write_u32(0); // AUTH_NONE cred
-    w.write_u32(0);
-    w.write_u32(0); // AUTH_NONE verf
-    w.write_u32(0);
-    write_rpc_record(&mut stream, &w.into_bytes())
-        .await
-        .unwrap();
-    let reply = read_rpc_record(&mut stream).await.unwrap().unwrap();
-    let mut r = XdrReader::new(&reply);
-    assert_eq!(r.read_u32().unwrap(), 0x1234_5678);
-    assert_eq!(r.read_u32().unwrap(), 1); // REPLY
-    assert_eq!(r.read_u32().unwrap(), 0); // MSG_ACCEPTED
-    let _verf_flavor = r.read_u32().unwrap();
-    let _verf_body = r.read_opaque(400).unwrap();
-    assert_eq!(r.read_u32().unwrap(), 0); // SUCCESS
+/// Check that the server answers, on a new connection.
+async fn nfs_null_ping(address: &NfsAddress) {
+    let mut client = RpcClient::connect(address).await;
+    let answer = client.call(NFS_PROGRAM, nfs_proc::NULL, &[]).await;
+    assert_eq!(answer, Vec::<u8>::new());
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -262,7 +272,7 @@ async fn capability_control_enroll_attach_updates_route_key() {
     let run_dir = tmp.path().join("run");
     let state_dir = tmp.path().join("state");
     let kleyad = TestKleyad::start(run_dir.clone()).await;
-    let store = Arc::new(InMemoryObjectStore::new());
+    let store = Arc::new(InMemoryObjectStore::new(Arc::new(SystemClock)));
     let daemon = spawn_daemon("alpha", &run_dir, &state_dir, store);
 
     wait_until(Duration::from_secs(5), || {
@@ -330,7 +340,9 @@ async fn capability_control_enroll_attach_updates_route_key() {
         }
         other => panic!("unexpected status: {other:?}"),
     }
-    assert!(daemon.daemon().nfs_port().await.is_some());
+    // Nothing is served to the kernel without a mountpoint.
+    assert_eq!(daemon.daemon().nfs_address().await, None);
+    assert!(!run_dir.join("nfs").exists());
 
     daemon.shutdown().await.unwrap();
     kleyad.stop().await;
@@ -352,26 +364,26 @@ async fn route_key_isolation_and_pq_peer_chunk_snapshot_transfer() {
         "alpha",
         &kleyad_x.run_dir,
         &tmp_x.path().join("state-a"),
-        Arc::new(InMemoryObjectStore::new()),
+        Arc::new(InMemoryObjectStore::new(Arc::new(SystemClock))),
     );
     let beta = spawn_daemon(
         "beta",
         &kleyad_x.run_dir,
         &tmp_x.path().join("state-b"),
-        Arc::new(InMemoryObjectStore::new()),
+        Arc::new(InMemoryObjectStore::new(Arc::new(SystemClock))),
     );
     // Host Y runs beta (Space B) and rogue (Space C).
     let gamma = spawn_daemon(
         "beta",
         &kleyad_y.run_dir,
         &tmp_y.path().join("state-g"),
-        Arc::new(InMemoryObjectStore::new()),
+        Arc::new(InMemoryObjectStore::new(Arc::new(SystemClock))),
     );
     let rogue = spawn_daemon(
         "rogue",
         &kleyad_y.run_dir,
         &tmp_y.path().join("state-r"),
-        Arc::new(InMemoryObjectStore::new()),
+        Arc::new(InMemoryObjectStore::new(Arc::new(SystemClock))),
     );
 
     attach_via_ipc(&alpha, &auth_a, None).await;
@@ -401,8 +413,9 @@ async fn route_key_isolation_and_pq_peer_chunk_snapshot_transfer() {
     })
     .await;
 
-    // Publish a chunk and sealed snapshot on Host X's beta daemon.
-    let chunk_bytes = b"verified peer chunk payload ".repeat(1_024);
+    // Publish a chunk and sealed snapshot on Host X's beta daemon, each larger than what an
+    // unauthenticated peer may have in flight.
+    let chunk_bytes = b"verified peer chunk payload ".repeat(4_096);
     let snap_bytes = b"sealed snapshot object payload ".repeat(4_096);
     let chunk_digest = beta.daemon().publish_chunk(&chunk_bytes).unwrap();
     let snap_digest = beta.daemon().publish_snapshot(snap_bytes.clone()).unwrap();
@@ -488,7 +501,7 @@ async fn kleyad_restart_preserves_loopback_nfsv3_and_reregisters() {
     .await
     .unwrap();
 
-    let store = Arc::new(InMemoryObjectStore::new());
+    let store = Arc::new(InMemoryObjectStore::new(Arc::new(SystemClock)));
     let daemon = spawn_daemon("alpha", &run_dir, &state_dir, store);
     let auth = SpaceAuthority::new("alpha", 0x31);
 
@@ -497,7 +510,8 @@ async fn kleyad_restart_preserves_loopback_nfsv3_and_reregisters() {
         async move { d.mesh().is_registered() }
     })
     .await;
-    attach_via_ipc(&daemon, &auth, None).await;
+    let mountpoint = tmp.path().join("mnt").display().to_string();
+    attach_via_ipc(&daemon, &auth, Some(mountpoint)).await;
     // Wait for the post-AttachGrant re-registration to settle before simulating restart.
     wait_until(Duration::from_secs(5), || {
         let d = Arc::clone(daemon.daemon());
@@ -505,8 +519,8 @@ async fn kleyad_restart_preserves_loopback_nfsv3_and_reregisters() {
     })
     .await;
 
-    let nfs_port = daemon.daemon().nfs_port().await.unwrap();
-    nfs_null_ping(nfs_port).await;
+    let nfs_address = daemon.daemon().nfs_address().await.unwrap();
+    nfs_null_ping(&nfs_address).await;
 
     let regs_before = daemon.daemon().mesh().registration_count();
 
@@ -525,7 +539,7 @@ async fn kleyad_restart_preserves_loopback_nfsv3_and_reregisters() {
         async move { !d.mesh().is_registered() }
     })
     .await;
-    nfs_null_ping(nfs_port).await;
+    nfs_null_ping(&nfs_address).await;
 
     // Start a fresh kleyad on the same run_dir; daemon must reconnect within jittered backoff.
     let kleyad_2 = TestKleyad::start(run_dir).await;
@@ -546,7 +560,7 @@ async fn kleyad_restart_preserves_loopback_nfsv3_and_reregisters() {
             .and_then(|d| d.route_key),
         Some(expected_rk)
     );
-    nfs_null_ping(nfs_port).await;
+    nfs_null_ping(&nfs_address).await;
 
     daemon.shutdown().await.unwrap();
     kleyad_2.stop().await;
@@ -605,7 +619,7 @@ async fn ipc_workspace_leases_exec_env_creds_commit_signing_and_unmount() {
     std::fs::create_dir_all(&repo_dir).unwrap();
 
     let kleyad = TestKleyad::start(run_dir.clone()).await;
-    let store = Arc::new(InMemoryObjectStore::new());
+    let store = Arc::new(InMemoryObjectStore::new(Arc::new(SystemClock)));
     let daemon = spawn_daemon("alpha", &run_dir, &state_dir, Arc::clone(&store));
     let auth = SpaceAuthority::new("alpha", 0x41);
     attach_via_ipc(&daemon, &auth, Some(mount_dir.display().to_string())).await;
@@ -831,7 +845,7 @@ async fn ipc_workspace_leases_exec_env_creds_commit_signing_and_unmount() {
             rev: "refs/heads/main".into(),
         },
         Some(Arc::clone(&store) as Arc<dyn ObjectStore>),
-        &SystemClock,
+        &state_dir,
     )
     .await
     .unwrap();
@@ -899,8 +913,9 @@ async fn ipc_workspace_leases_exec_env_creds_commit_signing_and_unmount() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn worker_init_and_gc_mark_and_sweep() {
+    let state = short_tmp();
     let auth = SpaceAuthority::new("alpha", 0x51);
-    let store = Arc::new(InMemoryObjectStore::new());
+    let store = Arc::new(InMemoryObjectStore::new(Arc::new(SystemClock)));
     let now = SystemClock.now_unix();
     let subkeys = AttachSubkeys {
         domain_keys: auth.keys.clone(),
@@ -927,7 +942,7 @@ async fn worker_init_and_gc_mark_and_sweep() {
         execute_worker(
             init_req.clone(),
             Some(Arc::clone(&store) as Arc<dyn ObjectStore>),
-            &SystemClock
+            state.path()
         )
         .await
         .unwrap(),
@@ -936,7 +951,7 @@ async fn worker_init_and_gc_mark_and_sweep() {
     assert!(execute_worker(
         init_req,
         Some(Arc::clone(&store) as Arc<dyn ObjectStore>),
-        &SystemClock
+        state.path()
     )
     .await
     .is_err());
@@ -1052,6 +1067,16 @@ async fn worker_init_and_gc_mark_and_sweep() {
     .await
     .unwrap();
 
+    // The dead objects have reached the retention age, the live ones are new.
+    for key in [
+        s3_keys::snapshot(&dead_snap_digest),
+        s3_keys::packlet(&dead_packlet.packlet_blake3),
+    ] {
+        store
+            .set_stored_at(&key, now - GC_RETENTION_SECONDS)
+            .unwrap();
+    }
+
     // Dry-run GC reports dead snapshot + dead packlet without deleting.
     let dry = execute_worker(
         WorkerRequest::Gc {
@@ -1061,7 +1086,7 @@ async fn worker_init_and_gc_mark_and_sweep() {
             lock: None,
         },
         Some(Arc::clone(&store) as Arc<dyn ObjectStore>),
-        &SystemClock,
+        state.path(),
     )
     .await
     .unwrap();
@@ -1071,6 +1096,7 @@ async fn worker_init_and_gc_mark_and_sweep() {
             dry_run: true,
             unreferenced_snapshots: vec![dead_snap_digest],
             unreferenced_packlets: vec![dead_packlet.packlet_blake3],
+            retained_recent: 2,
             deleted: 0,
         }
     );
@@ -1081,6 +1107,7 @@ async fn worker_init_and_gc_mark_and_sweep() {
     let worker_kp = HybridSigningKeyPair::from_seeds(ml_seed, ed_seed).unwrap();
     let worker_grant = sign_space_grant(
         &auth.root,
+        &auth.access,
         author_ep,
         worker_kp.public_key().clone(),
         GrantRole::Writer,
@@ -1104,7 +1131,7 @@ async fn worker_init_and_gc_mark_and_sweep() {
             lock: Some(Box::new(lock)),
         },
         Some(Arc::clone(&store) as Arc<dyn ObjectStore>),
-        &SystemClock,
+        state.path(),
     )
     .await
     .unwrap();
@@ -1114,6 +1141,7 @@ async fn worker_init_and_gc_mark_and_sweep() {
             dry_run: false,
             unreferenced_snapshots: vec![dead_snap_digest],
             unreferenced_packlets: vec![dead_packlet.packlet_blake3],
+            retained_recent: 2,
             deleted: 2,
         }
     );
@@ -1137,39 +1165,39 @@ async fn worker_init_and_gc_mark_and_sweep() {
         .await
         .unwrap()
         .is_none());
-    assert!(store.get(s3_keys::git_lock()).await.unwrap().is_none());
+    // The lock was released by ending it, not by deleting it.
+    let lock_key = s3_keys::git_lock();
+    let sealed = store.get(lock_key).await.unwrap().unwrap().bytes;
+    let ended: GitRefLock = open_record(&auth.keys, lock_key, GIT_LOCK_AAD, &sealed).unwrap();
+    assert_eq!(ended.expires_at, ended.acquired_at + 1);
 }
 
-#[derive(Default)]
-struct ManualClock(std::sync::atomic::AtomicU64);
-
-impl ManualClock {
-    fn new(now: u64) -> Self {
-        Self(std::sync::atomic::AtomicU64::new(now))
-    }
-
-    fn set(&self, now: u64) {
-        self.0.store(now, std::sync::atomic::Ordering::SeqCst);
-    }
-}
-
-impl Clock for ManualClock {
-    fn now_unix(&self) -> u64 {
-        self.0.load(std::sync::atomic::Ordering::SeqCst)
-    }
-}
-
+/// Store that records every write, and whose clock can jump while packlets are uploaded.
 struct OrderedObjectStore {
     inner: InMemoryObjectStore,
     puts: std::sync::Mutex<Vec<String>>,
+    slow_packlets: Option<(Arc<FakeClock>, u64)>,
+    /// Store the next lease, but report a broken connection.
+    lose_lease_reply: AtomicBool,
+    /// Writes wait while a test holds this for writing.
+    gate: tokio::sync::RwLock<()>,
 }
 
 impl OrderedObjectStore {
-    fn new() -> Self {
+    fn new(clock: Arc<dyn Clock>) -> Self {
         Self {
-            inner: InMemoryObjectStore::new(),
+            inner: InMemoryObjectStore::new(clock),
             puts: std::sync::Mutex::new(Vec::new()),
+            slow_packlets: None,
+            lose_lease_reply: AtomicBool::new(false),
+            gate: tokio::sync::RwLock::new(()),
         }
+    }
+
+    fn with_slow_packlets(clock: &Arc<FakeClock>, seconds: u64) -> Self {
+        let mut store = Self::new(Arc::clone(clock) as Arc<dyn Clock>);
+        store.slow_packlets = Some((Arc::clone(clock), seconds));
+        store
     }
 
     fn clear_puts(&self) {
@@ -1185,6 +1213,21 @@ impl OrderedObjectStore {
 impl ObjectStore for OrderedObjectStore {
     async fn get(&self, key: &str) -> space_core::Result<Option<space_core::ports::ObjectData>> {
         self.inner.get(key).await
+    }
+
+    async fn get_record(
+        &self,
+        key: &str,
+    ) -> space_core::Result<Option<space_core::ports::StoredRecord>> {
+        self.inner.get_record(key).await
+    }
+
+    async fn get_if_changed(
+        &self,
+        key: &str,
+        etag: Option<&str>,
+    ) -> space_core::Result<space_core::ports::Conditional> {
+        self.inner.get_if_changed(key, etag).await
     }
 
     async fn get_range(
@@ -1203,7 +1246,18 @@ impl ObjectStore for OrderedObjectStore {
         condition: PutCondition,
     ) -> space_core::Result<String> {
         self.puts.lock().unwrap().push(key.to_owned());
-        self.inner.put(key, bytes, condition).await
+        drop(self.gate.read().await);
+        if let Some((clock, seconds)) = &self.slow_packlets {
+            if key.starts_with("packlets/") {
+                clock.advance(*seconds);
+            }
+        }
+        let etag = self.inner.put(key, bytes, condition).await?;
+        if key.starts_with("leases/") && self.lose_lease_reply.swap(false, Ordering::SeqCst) {
+            let broken = std::io::Error::from(std::io::ErrorKind::ConnectionReset);
+            return Err(SpaceError::storage("test-store", broken));
+        }
+        Ok(etag)
     }
 
     async fn delete(&self, key: &str) -> space_core::Result<()> {
@@ -1222,6 +1276,17 @@ fn spawn_daemon_with_clock(
     store: Arc<dyn ObjectStore>,
     clock: Arc<dyn Clock>,
 ) -> RunningDaemon {
+    let mounts = Arc::new(FakeMounts::default());
+    spawn_daemon_with_mounts(space, (run_dir, state_dir), store, clock, mounts)
+}
+
+fn spawn_daemon_with_mounts(
+    space: &str,
+    (run_dir, state_dir): (&Path, &Path),
+    store: Arc<dyn ObjectStore>,
+    clock: Arc<dyn Clock>,
+    os_mounts: Arc<dyn OsMounts>,
+) -> RunningDaemon {
     let opts = DaemonOptions {
         space: SpaceName::new(space).unwrap(),
         run_dir: run_dir.to_path_buf(),
@@ -1230,7 +1295,7 @@ fn spawn_daemon_with_clock(
         object_store_override: Some(store),
         cache_max_bytes_override: Some(8 * 1024 * 1024),
         sign_program: DEFAULT_SIGN_PROGRAM.into(),
-        allow_os_mount: false,
+        os_mounts,
         clock,
     };
     start(opts, CancellationToken::new()).unwrap()
@@ -1238,6 +1303,22 @@ fn spawn_daemon_with_clock(
 
 fn build_custom_attach_request(
     auth: &SpaceAuthority,
+    enroll: &SpaceIpcResponse,
+    role: GrantRole,
+    workspaces: Vec<WorkspaceName>,
+    issued_at: u64,
+    expires_at: u64,
+) -> SpaceIpcRequest {
+    let current = (&auth.access, &auth.keys);
+    build_attach_request_of(
+        auth, current, enroll, role, workspaces, issued_at, expires_at,
+    )
+}
+
+/// Request with a grant and keys of the generation that `current` stands for.
+fn build_attach_request_of(
+    auth: &SpaceAuthority,
+    (access, keys): (&AccessState, &SpaceDomainKeys),
     enroll: &SpaceIpcResponse,
     role: GrantRole,
     workspaces: Vec<WorkspaceName>,
@@ -1254,6 +1335,7 @@ fn build_custom_attach_request(
     };
     let grant = sign_space_grant(
         &auth.root,
+        access,
         *endpoint_id,
         member_public_key.clone(),
         role,
@@ -1263,7 +1345,7 @@ fn build_custom_attach_request(
     )
     .unwrap();
     let subkeys = AttachSubkeys {
-        domain_keys: auth.keys.clone(),
+        domain_keys: keys.clone(),
         root_public_key: auth.root.public_key().clone(),
         s3_credentials: None,
     };
@@ -1290,7 +1372,7 @@ async fn causal_spack_before_snap_flush_s3_range_hydration_when_kleyad_offline_a
     let kleyad_a = TestKleyad::start(tmp_a.path().join("run")).await;
     let kleyad_b = TestKleyad::start(tmp_b.path().join("run")).await;
 
-    let store = Arc::new(OrderedObjectStore::new());
+    let store = Arc::new(OrderedObjectStore::new(Arc::new(SystemClock)));
     let auth = SpaceAuthority::new("alpha", 0x71);
     let clock = Arc::new(SystemClock);
 
@@ -1343,25 +1425,13 @@ async fn causal_spack_before_snap_flush_s3_range_hydration_when_kleyad_offline_a
         .map(|i| u8::try_from((i.wrapping_mul(31) ^ (i >> 7)) & 0xFF).unwrap())
         .collect();
     let big_file = vfs_a
-        .create(
-            ws_ino,
-            "large.bin",
-            CreateHow3::Unchecked(default_sattr),
-            0,
-            0,
-        )
+        .create(ws_ino, "large.bin", CreateHow3::Unchecked(default_sattr))
         .await
         .unwrap();
     vfs_a.write(big_file.ino, 0, &big_payload).await.unwrap();
 
     let note_file = vfs_a
-        .create(
-            ws_ino,
-            "note.txt",
-            CreateHow3::Unchecked(default_sattr),
-            0,
-            0,
-        )
+        .create(ws_ino, "note.txt", CreateHow3::Unchecked(default_sattr))
         .await
         .unwrap();
     vfs_a
@@ -1375,8 +1445,6 @@ async fn causal_spack_before_snap_flush_s3_range_hydration_when_kleyad_offline_a
             target_dir_ino,
             "ignored.o",
             CreateHow3::Unchecked(default_sattr),
-            0,
-            0,
         )
         .await
         .unwrap();
@@ -1491,8 +1559,6 @@ async fn causal_spack_before_snap_flush_s3_range_hydration_when_kleyad_offline_a
             alpha_ws_ino,
             "uncommitted.txt",
             CreateHow3::Unchecked(default_sattr),
-            0,
-            0,
         )
         .await
         .unwrap();
@@ -1522,8 +1588,6 @@ async fn causal_spack_before_snap_flush_s3_range_hydration_when_kleyad_offline_a
             beta_ws_ino,
             "winner.txt",
             CreateHow3::Unchecked(default_sattr),
-            0,
-            0,
         )
         .await
         .unwrap();
@@ -1562,8 +1626,6 @@ async fn causal_spack_before_snap_flush_s3_range_hydration_when_kleyad_offline_a
             alpha_ws_ino,
             "blocked.txt",
             CreateHow3::Unchecked(default_sattr),
-            0,
-            0,
         )
         .await;
     assert!(matches!(post_fence_write, Err((NfsStat3::RoFs, _))));
@@ -1615,8 +1677,10 @@ async fn grant_expiry_and_peer_revoke_zeroize_keys_and_enforce_role_authorizatio
     let kleyad_b = TestKleyad::start(tmp_b.path().join("run")).await;
     let kleyad_c = TestKleyad::start(tmp_c.path().join("run")).await;
 
-    let clock = Arc::new(ManualClock::new(1_000));
-    let store = Arc::new(InMemoryObjectStore::new());
+    let clock = Arc::new(FakeClock::new(1_000));
+    let store = Arc::new(InMemoryObjectStore::new(
+        Arc::clone(&clock) as Arc<dyn Clock>
+    ));
     let auth = SpaceAuthority::new("alpha", 0x81);
 
     let daemon_a = spawn_daemon_with_clock(
@@ -1838,6 +1902,20 @@ async fn grant_expiry_and_peer_revoke_zeroize_keys_and_enforce_role_authorizatio
     assert!(!daemon_a.daemon().has_live_subkeys().await);
     assert_eq!(daemon_a.daemon().mesh().online_peer_count().await, 0);
 
+    // A grant that is sealed for the key pair of before the expiry does not open.
+    let old_key =
+        build_custom_attach_request(&auth, &enroll_a, GrantRole::Writer, vec![], 2_400, 6_000);
+    let response = ipc_request(daemon_a.control_socket(), &old_key).await;
+    assert!(refusal(response.unwrap()).contains("repeat the command"));
+    let enroll_a = ipc_request(
+        daemon_a.control_socket(),
+        &SpaceIpcRequest::EnrollInfo {
+            ipc_version: IPC_VERSION_V1,
+        },
+    )
+    .await
+    .unwrap();
+
     // Refreshing Host A via a new AttachGrant (expires 6000) restores live subkeys cleanly.
     assert_eq!(
         ipc_request(
@@ -1864,7 +1942,7 @@ async fn duplicate_space_daemon_lock_peer_presence_cleanup_and_reader_gc_rejecte
     let run_dir = tmp.path().join("run");
     let state_dir = tmp.path().join("state");
     let kleyad = TestKleyad::start(run_dir.clone()).await;
-    let store = Arc::new(InMemoryObjectStore::new());
+    let store = Arc::new(InMemoryObjectStore::new(Arc::new(SystemClock)));
     let auth = SpaceAuthority::new("alpha", 0x91);
 
     let daemon = spawn_daemon("alpha", &run_dir, &state_dir, Arc::clone(&store));
@@ -1883,7 +1961,7 @@ async fn duplicate_space_daemon_lock_peer_presence_cleanup_and_reader_gc_rejecte
         object_store_override: Some(Arc::clone(&store) as Arc<dyn ObjectStore>),
         cache_max_bytes_override: Some(8 * 1024 * 1024),
         sign_program: DEFAULT_SIGN_PROGRAM.into(),
-        allow_os_mount: false,
+        os_mounts: Arc::new(FakeMounts::default()),
         clock: Arc::new(SystemClock),
     };
     assert!(start(dup_opts, CancellationToken::new()).is_err());
@@ -1943,6 +2021,7 @@ async fn duplicate_space_daemon_lock_peer_presence_cleanup_and_reader_gc_rejecte
     let ep = IrohEndpointId::from_bytes([0xBB; 32]);
     let reader_grant = sign_space_grant(
         &auth.root,
+        &auth.access,
         ep,
         reader_kp.public_key().clone(),
         GrantRole::Reader,
@@ -1969,7 +2048,7 @@ async fn duplicate_space_daemon_lock_peer_presence_cleanup_and_reader_gc_rejecte
             })),
         },
         Some(Arc::clone(&store) as Arc<dyn ObjectStore>),
-        &SystemClock,
+        &state_dir,
     )
     .await;
     assert!(reader_gc.is_err(), "Reader grant must not execute live GC");
@@ -1983,4 +2062,569 @@ async fn duplicate_space_daemon_lock_peer_presence_cleanup_and_reader_gc_rejecte
     );
 
     kleyad.stop().await;
+}
+
+#[test]
+fn kleya_spaced_answers_version_with_its_name_and_package_version() {
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_kleya-spaced"))
+        .arg("--version")
+        .stdin(std::process::Stdio::null())
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    let line = format!("kleya-spaced {}\n", env!("CARGO_PKG_VERSION"));
+    assert_eq!(String::from_utf8(out.stdout).unwrap(), line);
+}
+
+/// One Space with a bucket whose clock is separate from the hosts' clock.
+struct Timed {
+    server: Arc<FakeClock>,
+    host: Arc<FakeClock>,
+    store: Arc<OrderedObjectStore>,
+    auth: SpaceAuthority,
+    ws: WorkspaceName,
+    grant: (u64, u64),
+    mountpoint: Option<PathBuf>,
+}
+
+/// One Node with its `kleyad`, run directory and state directory.
+struct Node {
+    tmp: TempDir,
+    kleyad: TestKleyad,
+    mounts: Arc<FakeMounts>,
+    /// Real mount commands, used in place of `mounts`.
+    system_mounts: Option<Arc<dyn OsMounts>>,
+}
+
+impl Node {
+    async fn new() -> Self {
+        let tmp = short_tmp();
+        let kleyad = TestKleyad::start(tmp.path().join("run")).await;
+        let mounts = Arc::new(FakeMounts::default());
+        Self {
+            tmp,
+            kleyad,
+            mounts,
+            system_mounts: None,
+        }
+    }
+
+    fn state_dir(&self) -> PathBuf {
+        self.tmp.path().join("state")
+    }
+
+    fn marks_path(&self) -> PathBuf {
+        self.state_dir().join("alpha/lease-marks.json")
+    }
+}
+
+const T0: u64 = 1_760_000_000;
+
+impl Timed {
+    fn new(seed: u8, store: impl FnOnce(&Arc<FakeClock>) -> OrderedObjectStore) -> Self {
+        let server = Arc::new(FakeClock::new(T0));
+        Self {
+            host: Arc::new(FakeClock::new(T0)),
+            store: Arc::new(store(&server)),
+            server,
+            auth: SpaceAuthority::new("alpha", seed),
+            ws: WorkspaceName::new("agent-1").unwrap(),
+            grant: (T0 - 10, T0 + 10 * 86_400),
+            mountpoint: None,
+        }
+    }
+
+    fn plain(seed: u8) -> Self {
+        Self::new(seed, |server| {
+            OrderedObjectStore::new(Arc::clone(server) as Arc<dyn Clock>)
+        })
+    }
+
+    fn spawn(&self, node: &Node) -> RunningDaemon {
+        spawn_daemon_with_mounts(
+            "alpha",
+            (&node.kleyad.run_dir, &node.state_dir()),
+            Arc::clone(&self.store) as Arc<dyn ObjectStore>,
+            Arc::clone(&self.host) as Arc<dyn Clock>,
+            node.system_mounts
+                .clone()
+                .unwrap_or_else(|| node.mounts.clone()),
+        )
+    }
+
+    async fn enroll(&self, daemon: &RunningDaemon) -> SpaceIpcResponse {
+        let ipc_version = IPC_VERSION_V1;
+        let enroll = SpaceIpcRequest::EnrollInfo { ipc_version };
+        ipc_request(daemon.control_socket(), &enroll).await.unwrap()
+    }
+
+    /// Attach request for the daemon that gave `enroll`, for every workspace.
+    fn attach_request(&self, enroll: &SpaceIpcResponse) -> SpaceIpcRequest {
+        let (issued_at, expires_at) = self.grant;
+        let role = GrantRole::Writer;
+        let mut request =
+            build_custom_attach_request(&self.auth, enroll, role, vec![], issued_at, expires_at);
+        if let SpaceIpcRequest::AttachGrant { mountpoint, .. } = &mut request {
+            *mountpoint = self.mountpoint.as_ref().map(|p| p.display().to_string());
+        }
+        request
+    }
+
+    async fn attach_space(&self, daemon: &RunningDaemon) -> SpaceIpcResponse {
+        let request = self.attach_request(&self.enroll(daemon).await);
+        ipc_request(daemon.control_socket(), &request)
+            .await
+            .unwrap()
+    }
+
+    async fn attach_ws(&self, daemon: &RunningDaemon, takeover: bool) -> SpaceIpcResponse {
+        let request = SpaceIpcRequest::WsAttach {
+            ipc_version: IPC_VERSION_V1,
+            workspace: self.ws.clone(),
+            mode: LeaseMode::Optimistic,
+            takeover,
+        };
+        ipc_request(daemon.control_socket(), &request)
+            .await
+            .unwrap()
+    }
+
+    async fn start(&self, node: &Node) -> RunningDaemon {
+        let daemon = self.spawn(node);
+        assert_eq!(self.attach_space(&daemon).await, SpaceIpcResponse::Ok);
+        daemon
+    }
+
+    async fn write(&self, daemon: &RunningDaemon, name: &str, bytes: &[u8]) {
+        use space_nfs::proto::{CreateHow3, SAttr3};
+        let vfs = daemon.daemon().vfs().await.unwrap();
+        let dir = format!("ws/{}", self.ws);
+        let dir = vfs.lookup_rel_path(&dir).unwrap().unwrap();
+        let attributes = SAttr3 {
+            mode: Some(0o644),
+            uid: None,
+            gid: None,
+            size: None,
+            atime: None,
+            mtime: None,
+        };
+        let how = CreateHow3::Unchecked(attributes);
+        let file = vfs.create(dir, name, how).await.unwrap();
+        vfs.write(file.ino, 0, bytes).await.unwrap();
+    }
+
+    async fn has_file(&self, daemon: &RunningDaemon, name: &str) -> bool {
+        let vfs = daemon.daemon().vfs().await.unwrap();
+        let path = format!("ws/{}/{name}", self.ws);
+        vfs.lookup_rel_path(&path).unwrap().is_some()
+    }
+
+    fn lease_key(&self) -> String {
+        s3_keys::workspace_lease(&self.auth.keys, &self.ws)
+    }
+
+    async fn stored_lease(&self) -> (Vec<u8>, WorkspaceLease) {
+        let key = self.lease_key();
+        let bytes = self.store.get(&key).await.unwrap().unwrap().bytes;
+        let lease = open_record(&self.auth.keys, &key, LEASE_AAD, &bytes).unwrap();
+        (bytes, lease)
+    }
+
+    fn subkeys(&self) -> AttachSubkeys {
+        AttachSubkeys {
+            domain_keys: self.auth.keys.clone(),
+            root_public_key: self.auth.root.public_key().clone(),
+            s3_credentials: None,
+        }
+    }
+
+    /// Run `kleya-spaced worker` on a machine that has the root key but no marks.
+    async fn worker(&self, request: WorkerRequest) -> space_core::Result<WorkerResponse> {
+        let operator = short_tmp();
+        let store = Arc::clone(&self.store) as Arc<dyn ObjectStore>;
+        execute_worker(request, Some(store), operator.path()).await
+    }
+
+    /// Authority that `kleya space recover --ws` mints for one workspace.
+    fn lease_authority(&self) -> WorkerLockAuthority {
+        let (ml_seed, ed_seed) = ([0x31; 32], [0x32; 32]);
+        let key = HybridSigningKeyPair::from_seeds(ml_seed, ed_seed).unwrap();
+        let member = IrohEndpointId::from_bytes([0x33; 32]);
+        let now = self.server.now_unix();
+        let grant = sign_space_grant(
+            &self.auth.root,
+            &self.auth.access,
+            member,
+            key.public_key().clone(),
+            GrantRole::Writer,
+            vec![self.ws.clone()],
+            now,
+            now + 600,
+        )
+        .unwrap();
+        WorkerLockAuthority {
+            member,
+            workspace: self.ws.clone(),
+            mldsa65_seed_b64: B64.encode(ml_seed),
+            ed25519_seed_b64: B64.encode(ed_seed),
+            grant,
+        }
+    }
+
+    async fn sign(&self, daemon: &RunningDaemon, payload: &[u8]) -> SpaceIpcResponse {
+        let request = SpaceIpcRequest::SignCommit {
+            ipc_version: IPC_VERSION_V1,
+            workspace: self.ws.clone(),
+            vcs: CommitVcs::Git,
+            payload_b64: B64.encode(payload),
+        };
+        ipc_request(daemon.control_socket(), &request)
+            .await
+            .unwrap()
+    }
+
+    /// Sign a commit through the daemon and write it into `repo`, returning its object ID.
+    async fn commit(&self, daemon: &RunningDaemon, repo: &Path, message: &str) -> (String, String) {
+        let tree = run_git(repo, &["mktree"], Some(b"")).await;
+        let tree = String::from_utf8(tree).unwrap();
+        let who = "Agent <agent@kleya.test> 1760000000 +0000";
+        let payload = format!(
+            "tree {}\nauthor {who}\ncommitter {who}\n\n{message}\n",
+            tree.trim()
+        );
+        let signed = self.sign(daemon, payload.as_bytes()).await;
+        let SpaceIpcResponse::CommitSigned {
+            sshsig_pem,
+            payload_blake3,
+            ..
+        } = signed
+        else {
+            panic!("expected CommitSigned, got {signed:?}");
+        };
+        let object = splice_gpgsig(payload.as_bytes(), &sshsig_pem);
+        let args = ["hash-object", "-t", "commit", "-w", "--stdin"];
+        let oid = String::from_utf8(run_git(repo, &args, Some(&object)).await).unwrap();
+        let sig_key = s3_keys::commit_sig(&self.auth.keys, &payload_blake3);
+        (oid.trim().to_owned(), sig_key)
+    }
+
+    async fn verify(&self, repo: &Path, rev: &str) -> space_core::Result<WorkerResponse> {
+        self.worker(WorkerRequest::VerifyCommit {
+            config: Box::new(self.auth.config.clone()),
+            subkeys: Box::new(self.subkeys()),
+            repo_path: repo.display().to_string(),
+            rev: rev.to_owned(),
+        })
+        .await
+    }
+}
+
+/// Assert that `response` is a refusal and return its message.
+fn refusal(response: SpaceIpcResponse) -> String {
+    match response {
+        SpaceIpcResponse::Error {
+            code: SpaceIpcErrorCode::Unauthorized,
+            reason,
+        } => reason,
+        other => panic!("expected a refusal, got {other:?}"),
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_lease_is_dated_after_an_hour_of_uploads_whatever_the_host_clock_says() {
+    let mut t = Timed::new(0xA1, |server| {
+        OrderedObjectStore::with_slow_packlets(server, 3_600)
+    });
+    // The hosts are two hours behind the store; only the grant is checked against them.
+    t.host.set(T0 - 7_200);
+    t.grant.0 = T0 - 7_300;
+    let (node_a, node_b) = (Node::new().await, Node::new().await);
+    let a = t.start(&node_a).await;
+    assert_eq!(t.attach_ws(&a, false).await, SpaceIpcResponse::Ok);
+    let payload: Vec<u8> = (0..140_000u32)
+        .flat_map(|n| n.wrapping_mul(2_654_435_761).to_le_bytes())
+        .take(140_000)
+        .collect();
+    t.write(&a, "large.bin", &payload).await;
+    a.daemon().flush_workspace(&t.ws).await.unwrap();
+
+    let flushed_at = t.server.now_unix();
+    assert!(flushed_at >= T0 + 3_600);
+    let (_, lease) = t.stored_lease().await;
+    assert_eq!(lease.updated_at, flushed_at);
+
+    let b = t.start(&node_b).await;
+    assert_eq!(t.attach_ws(&b, true).await, SpaceIpcResponse::Ok);
+    assert!(t.has_file(&b, "large.bin").await);
+
+    a.shutdown().await.unwrap();
+    b.shutdown().await.unwrap();
+    node_a.kleyad.stop().await;
+    node_b.kleyad.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_older_or_missing_lease_is_refused_after_a_restart_and_can_be_recovered() {
+    let t = Timed::plain(0xA2);
+    let node = Node::new().await;
+    let daemon = t.start(&node).await;
+    assert_eq!(t.attach_ws(&daemon, false).await, SpaceIpcResponse::Ok);
+    t.write(&daemon, "first.txt", b"1").await;
+    daemon.daemon().flush_workspace(&t.ws).await.unwrap();
+    let (first, first_lease) = t.stored_lease().await;
+    t.write(&daemon, "second.txt", b"2").await;
+    daemon.daemon().flush_workspace(&t.ws).await.unwrap();
+    let (_, second_lease) = t.stored_lease().await;
+    // Both flushes happened in one second of store time and under one epoch.
+    assert_eq!(first_lease.epoch, second_lease.epoch);
+    assert_eq!(second_lease.updated_at, first_lease.updated_at + 1);
+
+    // The bucket goes back to the first flush. The daemon refuses to flush over it, changes
+    // nothing in the bucket, and keeps its edits.
+    let key = t.lease_key();
+    let any = PutCondition::Unconditional;
+    t.store.inner.put(&key, first, any).await.unwrap();
+    t.write(&daemon, "unsaved.txt", b"3").await;
+    t.store.clear_puts();
+    let err = daemon.daemon().flush_workspace(&t.ws).await.unwrap_err();
+    assert!(matches!(err, SpaceError::LeaseRolledBack { .. }), "{err}");
+    assert_eq!(t.store.recorded_puts(), Vec::<String>::new());
+    assert_eq!(t.store.list("quarantine/").await.unwrap(), Vec::new());
+    assert!(t.has_file(&daemon, "unsaved.txt").await);
+    daemon.shutdown().await.unwrap();
+
+    // A restarted daemon still knows better, also if the lease is gone altogether.
+    let daemon = t.start(&node).await;
+    t.store.clear_puts();
+    let older = refusal(t.attach_ws(&daemon, true).await);
+    t.store.delete(&key).await.unwrap();
+    let missing = refusal(t.attach_ws(&daemon, true).await);
+    let expected = format!(
+        "kleya space recover alpha --ws agent-1 --mark {}:{}:{}",
+        second_lease.epoch, second_lease.updated_at, second_lease.root_snapshot
+    );
+    assert!(older.contains(&expected), "{older}");
+    assert!(missing.contains(&expected), "{missing}");
+    assert!(t.store.recorded_puts().iter().all(|k| *k != key));
+
+    // The command, run on a machine without marks, restores the second flush.
+    let mark = expected.rsplit(' ').next().unwrap().parse().unwrap();
+    let ask = |apply| {
+        t.worker(WorkerRequest::RecoverLease {
+            config: Box::new(t.auth.config.clone()),
+            subkeys: Box::new(t.subkeys()),
+            authority: Box::new(t.lease_authority()),
+            mark: Some(mark),
+            accept_loss: false,
+            apply,
+        })
+    };
+    let WorkerResponse::RecoverPlan(plan) = ask(None).await.unwrap() else {
+        panic!("expected a recover-plan");
+    };
+    assert_eq!(plan.newer, None);
+    let recovered = ask(Some(plan.confirmed())).await.unwrap();
+    assert_eq!(
+        recovered,
+        WorkerResponse::LeaseRecovered {
+            workspace: t.ws.clone(),
+            epoch: second_lease.epoch + 1,
+            root_snapshot: second_lease.root_snapshot,
+            source: RecoveredSource::Mark,
+            files_left_out: 0,
+        }
+    );
+    assert_eq!(t.attach_ws(&daemon, false).await, SpaceIpcResponse::Ok);
+    assert!(t.has_file(&daemon, "second.txt").await);
+    daemon.shutdown().await.unwrap();
+    node.kleyad.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn marks_that_cannot_be_saved_or_read_stop_the_attach() {
+    let t = Timed::plain(0xA3);
+    let (node_a, node_b) = (Node::new().await, Node::new().await);
+    let a = t.start(&node_a).await;
+    assert_eq!(t.attach_ws(&a, false).await, SpaceIpcResponse::Ok);
+    let (before, _) = t.stored_lease().await;
+
+    let b = t.start(&node_b).await;
+    let blocker = node_b.marks_path().with_extension("json.tmp");
+    std::fs::create_dir(&blocker).unwrap();
+    let refused = t.attach_ws(&b, true).await;
+    assert!(
+        matches!(refused, SpaceIpcResponse::Error { .. }),
+        "{refused:?}"
+    );
+    assert_eq!(t.stored_lease().await.0, before);
+    std::fs::remove_dir(&blocker).unwrap();
+    assert_eq!(t.attach_ws(&b, true).await, SpaceIpcResponse::Ok);
+    b.shutdown().await.unwrap();
+
+    std::fs::write(node_b.marks_path(), b"{").unwrap();
+    let b = t.spawn(&node_b);
+    let SpaceIpcResponse::Error { code, reason } = t.attach_space(&b).await else {
+        panic!("a damaged marks file was accepted");
+    };
+    assert_eq!(code, SpaceIpcErrorCode::Invalid);
+    assert!(reason.contains("lease-marks.json"), "{reason}");
+    a.shutdown().await.unwrap();
+    b.shutdown().await.unwrap();
+    node_a.kleyad.stop().await;
+    node_b.kleyad.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn commits_signed_offline_verify_once_their_attestation_is_stored_in_time() {
+    let mut t = Timed::plain(0xA4);
+    t.host.set(T0 + 3_600);
+    t.grant.1 = T0 + 10 * 86_400;
+    let node = Node::new().await;
+    let repo = node.tmp.path().join("clone");
+    std::fs::create_dir(&repo).unwrap();
+    run_git(&repo, &["init", "--quiet"], None).await;
+    let daemon = t.start(&node).await;
+    assert_eq!(t.attach_ws(&daemon, false).await, SpaceIpcResponse::Ok);
+
+    // Without the store, the time is the last sample plus what has elapsed on this host.
+    t.store.inner.set_offline(true);
+    tokio::time::sleep(Duration::from_millis(1_100)).await;
+    let (in_time, in_time_key) = t.commit(&daemon, &repo, "in time").await;
+    t.store.inner.set_offline(false);
+    assert!(t.store.get(&in_time_key).await.unwrap().is_none());
+    assert!(t.verify(&repo, &in_time).await.is_err());
+
+    // The certificate lasts 24 hours. An attestation is accepted until 300 s after it expires.
+    let cert_expires_at = T0 + 86_400;
+    t.server.set(cert_expires_at + 300);
+    daemon.daemon().flush_workspace(&t.ws).await.unwrap();
+    let stored = t.store.get(&in_time_key).await.unwrap().unwrap();
+    let attestation: CommitAttestation =
+        open_record(&t.auth.keys, &in_time_key, COMMIT_SIG_AAD, &stored.bytes).unwrap();
+    assert!((T0 + 1..T0 + 60).contains(&attestation.created_at));
+    let verified = t.verify(&repo, &in_time).await.unwrap();
+    assert!(matches!(
+        verified,
+        WorkerResponse::CommitVerified { verified: true, .. }
+    ));
+
+    // One second later it is discarded: nothing would show that it was signed in time.
+    let (_, fresh_key) = t.commit(&daemon, &repo, "renews the certificate").await;
+    assert!(t.store.get(&fresh_key).await.unwrap().is_some());
+    let renewed_at = t.server.now_unix();
+    t.store.inner.set_offline(true);
+    let (late, late_key) = t.commit(&daemon, &repo, "too late").await;
+    t.store.inner.set_offline(false);
+    t.server.set(renewed_at + 86_400 + 301);
+    daemon.daemon().flush_workspace(&t.ws).await.unwrap();
+    assert!(t.store.get(&late_key).await.unwrap().is_none());
+    assert!(t.verify(&repo, &late).await.is_err());
+
+    daemon.shutdown().await.unwrap();
+    node.kleyad.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn offline_signing_ends_when_the_estimated_time_reaches_the_certificates_end() {
+    let mut t = Timed::plain(0xA5);
+    // The host's clock is an hour behind, so it would still allow signing.
+    t.host.set(T0 - 3_600);
+    t.grant = (T0 - 3_700, T0 + 6);
+    let node = Node::new().await;
+    let daemon = t.start(&node).await;
+    assert_eq!(t.attach_ws(&daemon, false).await, SpaceIpcResponse::Ok);
+    t.store.inner.set_offline(true);
+    let signed = t.sign(&daemon, b"tree 0000\n\nnow\n").await;
+    assert!(matches!(signed, SpaceIpcResponse::CommitSigned { .. }));
+    tokio::time::sleep(Duration::from_millis(6_100)).await;
+    let reason = refusal(t.sign(&daemon, b"tree 0000\n\nlater\n").await);
+    assert!(reason.contains("expired"), "{reason}");
+    daemon.shutdown().await.unwrap();
+    node.kleyad.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_flush_whose_reply_was_lost_does_not_block_the_next_one() {
+    let t = Timed::plain(0xA6);
+    let node = Node::new().await;
+    let daemon = t.start(&node).await;
+    assert_eq!(t.attach_ws(&daemon, false).await, SpaceIpcResponse::Ok);
+    let epoch = t.stored_lease().await.1.epoch;
+    t.write(&daemon, "first.txt", b"1").await;
+    t.store.lose_lease_reply.store(true, Ordering::SeqCst);
+    let lost = daemon.daemon().flush_workspace(&t.ws).await;
+    assert!(matches!(lost, Err(SpaceError::Storage { .. })), "{lost:?}");
+
+    // The lease was stored under an ETag that the daemon never heard of.
+    t.write(&daemon, "second.txt", b"2").await;
+    let digest = daemon.daemon().flush_workspace(&t.ws).await.unwrap();
+    let (_, lease) = t.stored_lease().await;
+    assert_eq!((lease.epoch, lease.root_snapshot), (epoch, digest));
+    assert_eq!(t.store.list("quarantine/").await.unwrap(), Vec::new());
+    assert!(t.has_file(&daemon, "second.txt").await);
+    daemon.shutdown().await.unwrap();
+    node.kleyad.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn attaching_again_keeps_marks_that_are_newer_than_the_file() {
+    let t = Timed::plain(0xA7);
+    let node = Node::new().await;
+    let daemon = t.start(&node).await;
+    assert_eq!(t.attach_ws(&daemon, false).await, SpaceIpcResponse::Ok);
+    let older_marks = std::fs::read(node.marks_path()).unwrap();
+    let (older_lease, _) = t.stored_lease().await;
+    t.write(&daemon, "first.txt", b"1").await;
+    daemon.daemon().flush_workspace(&t.ws).await.unwrap();
+
+    // The state directory is restored from a backup while the daemon runs.
+    std::fs::write(node.marks_path(), &older_marks).unwrap();
+    assert_eq!(t.attach_space(&daemon).await, SpaceIpcResponse::Ok);
+    assert_ne!(std::fs::read(node.marks_path()).unwrap(), older_marks);
+    daemon.shutdown().await.unwrap();
+
+    let any = PutCondition::Unconditional;
+    let key = t.lease_key();
+    t.store.inner.put(&key, older_lease, any).await.unwrap();
+    let daemon = t.start(&node).await;
+    let reason = refusal(t.attach_ws(&daemon, true).await);
+    assert!(reason.contains("--mark"), "{reason}");
+    daemon.shutdown().await.unwrap();
+    node.kleyad.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_commit_whose_attestation_missed_its_deadline_is_not_verified_by_its_own_daemon() {
+    let mut t = Timed::plain(0xA8);
+    let node = Node::new().await;
+    let mountpoint = node.tmp.path().join("mnt");
+    let repo = mountpoint.join("repo");
+    std::fs::create_dir_all(&repo).unwrap();
+    t.mountpoint = Some(mountpoint);
+    run_git(&repo, &["init", "--quiet"], None).await;
+    let daemon = t.start(&node).await;
+    assert_eq!(t.attach_ws(&daemon, false).await, SpaceIpcResponse::Ok);
+    t.store.inner.set_offline(true);
+    let (rev, _) = t.commit(&daemon, &repo, "signed offline").await;
+    t.store.inner.set_offline(false);
+
+    let verify = SpaceIpcRequest::VerifyCommit {
+        ipc_version: IPC_VERSION_V1,
+        rev,
+    };
+    let exec_env = SpaceIpcRequest::ExecEnv {
+        ipc_version: IPC_VERSION_V1,
+        workspace: t.ws.clone(),
+    };
+    for (past_expiry, verifies) in [(200, true), (301, false)] {
+        t.server.set(T0 + 86_400 + past_expiry);
+        // Samples the store's time without storing what waits in the journal.
+        let env = ipc_request(daemon.control_socket(), &exec_env).await;
+        assert!(matches!(env.unwrap(), SpaceIpcResponse::ExecEnv { .. }));
+        let answer = ipc_request(daemon.control_socket(), &verify).await.unwrap();
+        let verified = matches!(answer, SpaceIpcResponse::CommitVerified { .. });
+        assert_eq!(verified, verifies, "{past_expiry} s late: {answer:?}");
+    }
+    daemon.shutdown().await.unwrap();
+    node.kleyad.stop().await;
 }

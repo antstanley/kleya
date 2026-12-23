@@ -111,6 +111,7 @@ Follow [`.specs/development-guidelines.md`](.specs/development-guidelines.md) an
   - Propagate cancellation cleanly via `wait_or_cancel` (SIGINT cancels `node-provider/v1` child RPCs, bus requests, and active operations).
 - **Terminal UX ([`.specs/design-guidelines.md`](.specs/design-guidelines.md)):**
   - Reserve **stdout** strictly for command results, single-document `--json` envelopes (`JsonList`/`JsonData`), and completion scripts. Route all `tracing` diagnostics to **stderr**.
+  - In `kleya-cli`, print only through [`output.rs`](crates/kleya-cli/src/output.rs), which escapes control characters in text from other hosts. Clippy denies the print macros and standard streams in every crate; an exception is narrow and says why its text is safe.
   - Confirmations default negative, name the verb and exact target, and flush before reading.
   - Convey meaning without color or cursor animation; restore raw TTY mode on every exit path.
 
@@ -125,6 +126,7 @@ See [`.specs/08-testing.md`](.specs/08-testing.md) and [`CONTRIBUTING.md`](CONTR
 Pre-push hooks ([`lefthook.yml`](lefthook.yml)) and [`.github/workflows/ci.yml`](.github/workflows/ci.yml) run:
 
 ```bash
+cargo metadata --locked --format-version 1 > /dev/null   # CI only, first: Cargo.lock is current
 cargo fmt --all -- --check
 cargo clippy --workspace --all-targets --all-features -- -D warnings
 cargo nextest run --workspace --no-fail-fast

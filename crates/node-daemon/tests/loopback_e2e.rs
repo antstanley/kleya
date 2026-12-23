@@ -13,6 +13,7 @@ use kleya_core::{AlpnName, CapabilityName};
 use kleya_ipc::{read_frame, write_frame};
 use kleya_net::{
     identity::HostIdentity,
+    peers::{CoreRegistration, PeerRole},
     router::{forward_capability_control, BusRouter, BusServer},
     transport::{bind_endpoint, close_endpoint, dial_alpn},
 };
@@ -74,6 +75,30 @@ async fn wait_for_nodes_registered(router: &BusRouter, stage: &str) {
         tokio::time::sleep(Duration::from_millis(25)).await;
     }
     panic!("kleya-noded did not register with kleyad within 4s ({stage})");
+}
+
+/// Bind the endpoint of another host, which accepts `kleya/core/1`.
+async fn bind_peer(id: &HostIdentity) -> iroh::Endpoint {
+    let alpns = vec![AlpnName::core_v1().as_bytes().to_vec()];
+    bind_endpoint(id.transport.clone(), alpns, true)
+        .await
+        .unwrap()
+}
+
+/// Open a `kleya/core/1` connection to `peer` and give the peer `role` on this host, as `kleyad`
+/// does after the handshake. The role lasts as long as both returned values.
+async fn hold_role(
+    router: &BusRouter,
+    peer: &iroh::Endpoint,
+    role: PeerRole,
+) -> (CoreRegistration, iroh::endpoint::Connection) {
+    let core = AlpnName::core_v1();
+    let (dialed, accepted) =
+        tokio::join!(dial_alpn(router.endpoint(), peer.addr(), &core), async {
+            peer.accept().await.unwrap().await.unwrap()
+        });
+    let registration = router.register_core_session(&dialed.unwrap(), role);
+    (registration.unwrap(), accepted)
 }
 
 async fn open_ready_session(
@@ -164,12 +189,24 @@ async fn full_loopback_kleyad_plus_noded_lifecycle() {
     }
     close_endpoint(&stranger_ep).await;
 
-    // 4. Mark controller as paired on kleyad router and exercise all kleya/node/1 operations
+    // 3b. A Node that this host controls is authenticated, but must not run programs here
+    let controlled_id = HostIdentity::generate_ephemeral().unwrap();
+    let controlled_ep = bind_peer(&controlled_id).await;
+    let role = PeerRole::Node {
+        pqc: controlled_id.pqc_digest(),
+    };
+    let controlled = hold_role(&node_router, &controlled_ep, role).await;
+    if let Ok(conn) = dial_alpn(&controlled_ep, node_addr.clone(), &AlpnName::node_v1()).await {
+        let closed = tokio::time::timeout(Duration::from_secs(2), conn.closed()).await;
+        assert!(closed.is_ok(), "a controlled Node must be disconnected");
+    }
+    assert!(controlled.0.is_active());
+    assert_eq!(node_router.active_session_count(), 0);
+
+    // 4. Pair the controller of this host and exercise all kleya/node/1 operations
     let ctrl_id = HostIdentity::generate_ephemeral().unwrap();
-    let ctrl_ep = bind_endpoint(ctrl_id.transport.clone(), vec![], true)
-        .await
-        .unwrap();
-    node_router.mark_peer_paired(ctrl_id.iroh_id(), ctrl_id.pqc_digest());
+    let ctrl_ep = bind_peer(&ctrl_id).await;
+    let _paired = hold_role(&node_router, &ctrl_ep, PeerRole::Controller).await;
 
     // 4a. Configure RemoteMachine (.config/app/conf + terminal adapter)
     {
@@ -564,10 +601,7 @@ async fn noded_reregisters_automatically_after_kleyad_restart() {
         loop {
             let mut client = tokio::select! {
                 () = proxy_cancel_task.cancelled() => break,
-                res = proxy_listener.accept() => match res {
-                    Ok(s) => s,
-                    Err(_) => break,
-                },
+                client = proxy_listener.accept() => client,
             };
             let mut upstream = tokio::net::UnixStream::connect(&bus1_sock).await.unwrap();
             let c = proxy_cancel_task.clone();
@@ -626,10 +660,8 @@ async fn noded_reregisters_automatically_after_kleyad_restart() {
     wait_for_nodes_registered(&node_router2, "post").await;
 
     let ctrl_id = HostIdentity::generate_ephemeral().unwrap();
-    let ctrl_ep = bind_endpoint(ctrl_id.transport.clone(), vec![], true)
-        .await
-        .unwrap();
-    node_router2.mark_peer_paired(ctrl_id.iroh_id(), ctrl_id.pqc_digest());
+    let ctrl_ep = bind_peer(&ctrl_id).await;
+    let _paired = hold_role(&node_router2, &ctrl_ep, PeerRole::Controller).await;
     let (conn, _tx, _rx) = open_ready_session(&ctrl_ep, node_ep2.addr()).await;
     conn.close(0u32.into(), b"done");
 
@@ -639,4 +671,16 @@ async fn noded_reregisters_automatically_after_kleyad_restart() {
     let _ = bus2_task.await;
     close_endpoint(&ctrl_ep).await;
     close_endpoint(&node_ep2).await;
+}
+
+#[test]
+fn kleya_noded_answers_version_with_its_name_and_package_version() {
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_kleya-noded"))
+        .arg("--version")
+        .stdin(std::process::Stdio::null())
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    let line = format!("kleya-noded {}\n", env!("CARGO_PKG_VERSION"));
+    assert_eq!(String::from_utf8(out.stdout).unwrap(), line);
 }

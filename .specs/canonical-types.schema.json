@@ -617,6 +617,26 @@
           "additionalProperties": false,
           "required": [
             "kind",
+            "node",
+            "reason"
+          ],
+          "properties": {
+            "kind": {
+              "const": "RevokeNotAcknowledged"
+            },
+            "node": {
+              "type": "string"
+            },
+            "reason": {
+              "type": "string"
+            }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "kind",
             "plugin",
             "code",
             "message"
@@ -690,6 +710,7 @@
         70,
         74,
         75,
+        76,
         130
       ]
     },
@@ -1054,6 +1075,13 @@
           }
         }
       }
+    },
+    "RemoteReason": {
+      "type": "string",
+      "description": "Failure reason sent by a remote kleyad or kleya-noded. 1 to REMOTE_REASON_CHARS_MAX characters, no control characters.",
+      "minLength": 1,
+      "maxLength": 200,
+      "pattern": "^[^\\u0000-\\u001f\\u007f-\\u009f]*$"
     }
   }
 }

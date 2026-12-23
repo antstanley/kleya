@@ -3,16 +3,18 @@
 //! The new file is written next to the old one, flushed to disk and renamed
 //! over it, so the path names a whole executable at every moment: the old
 //! one, then the new one. The process that is running keeps the old file
-//! open and is not disturbed.
-use super::release::failed;
+//! open and is not disturbed. Several binaries are staged first and renamed
+//! together, the running `kleya` last.
+use super::release::{failed, KLEYA};
 use kleya_core::Result;
 use std::{
+    collections::BTreeSet,
     fs::{self, File},
     io,
     os::unix::fs::PermissionsExt,
     path::{Path, PathBuf},
 };
-use tempfile::NamedTempFile;
+use tempfile::{NamedTempFile, TempPath};
 
 /// Where package managers keep what they install. An executable there is
 /// replaced by its package manager and not by Kleya, which would leave the
@@ -51,6 +53,8 @@ fn parent(exe: &Path) -> Result<&Path> {
 
 /// What every staged file's name begins with.
 pub const STAGED: &str = ".kleya-update-";
+/// The mode of a binary that is installed where there was none.
+const NEW_MODE: u32 = 0o755;
 
 /// A file in the directory of `exe`, to be renamed over it.
 pub fn stage(exe: &Path) -> Result<NamedTempFile> {
@@ -84,56 +88,128 @@ pub fn check(exe: &Path) -> Result<PathBuf> {
     if !exe.symlink_metadata()?.is_file() {
         return Err(failed(format!("{} is not a regular file", exe.display())));
     }
+    check_place(exe)?;
+    Ok(exe.to_owned())
+}
+
+/// Check that Kleya may put a binary at `exe`, whether or not one is there.
+/// Found out now, before anything is downloaded or asked.
+pub fn check_place(exe: &Path) -> Result<()> {
     if let Some(name) = manager(exe) {
         return Err(failed(format!(
             "{} was installed by {name}: update it with {name}",
             exe.display()
         )));
     }
-    // Found out now, before anything is downloaded or asked.
     drop(stage(exe)?);
-    Ok(exe.to_owned())
-}
-
-/// Give a staged file the mode of the executable it replaces, flush it and
-/// rename it into place. The directory is flushed so the rename is kept.
-pub fn promote(staged: tempfile::TempPath, exe: &Path) -> Result<()> {
-    let mode = fs::metadata(exe)?.permissions().mode() & 0o7777;
-    fs::set_permissions(&staged, fs::Permissions::from_mode(mode))?;
-    File::open(&staged)?.sync_all()?;
-    staged.persist(exe).map_err(|e| e.error)?;
-    File::open(parent(exe)?)?.sync_all()?;
     Ok(())
 }
 
-/// Let a staged file be run before it is promoted: the mode of the
-/// executable it replaces, and its owner may execute it.
-pub fn runnable(staged: &Path, exe: &Path) -> Result<()> {
-    let mode = fs::metadata(exe)?.permissions().mode() & 0o7777;
-    fs::set_permissions(staged, fs::Permissions::from_mode(mode | 0o100))?;
-    Ok(())
+/// The mode a binary put at `exe` gets: that of the one it replaces.
+fn mode(exe: &Path) -> io::Result<u32> {
+    match fs::metadata(exe) {
+        Ok(old) => Ok(old.permissions().mode() & 0o7777),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(NEW_MODE),
+        Err(e) => Err(e),
+    }
 }
 
-/// A copy of `new` beside `exe`, closed and runnable, to be tried there and
-/// then promoted. It is tried where it will be installed because that is a
-/// place executables run from, which the directory a download is unpacked
-/// in need not be: a temporary directory is often mounted `noexec`.
-pub fn copy(exe: &Path, new: &Path) -> Result<tempfile::TempPath> {
+/// A copy of `new` beside `exe`, flushed, closed and runnable by its owner,
+/// to be tried there and then renamed over `exe`. It is tried where it will
+/// be installed because that is a place executables run from, which the
+/// directory a download is unpacked in need not be: a temporary directory is
+/// often mounted `noexec`.
+pub fn copy(exe: &Path, new: &Path) -> Result<TempPath> {
     let mut staged = stage(exe)?;
     io::copy(&mut File::open(new)?, staged.as_file_mut())?;
-    let staged = staged.into_temp_path();
-    runnable(&staged, exe)?;
-    Ok(staged)
+    let runnable = fs::Permissions::from_mode(mode(exe)? | 0o100);
+    staged.as_file().set_permissions(runnable)?;
+    staged.as_file().sync_all()?;
+    Ok(staged.into_temp_path())
 }
 
-/// Replace `exe` with a copy of `new`, atomically, keeping its mode.
-pub fn replace(exe: &Path, new: &Path) -> Result<()> {
-    promote(copy(exe, new)?, exe)
+/// One verified new binary, beside the place it will be renamed to. Dropped
+/// before that, it removes its file.
+#[derive(Debug)]
+pub struct Staged {
+    pub binary: &'static str,
+    pub exe: PathBuf,
+    pub file: TempPath,
+}
+
+impl Staged {
+    /// Give the file the mode of the binary it replaces and rename it.
+    fn rename(self) -> io::Result<()> {
+        let mode = fs::Permissions::from_mode(mode(&self.exe)?);
+        fs::set_permissions(&self.file, mode)?;
+        self.file.persist(&self.exe).map_err(|e| e.error)
+    }
+}
+
+/// Rename every staged binary into place, in order. The first failure stops
+/// it, and the error names what was replaced and what was not. The staged
+/// files that were not renamed are removed. The directories are flushed so
+/// that the renames are kept.
+pub fn commit(staged: Vec<Staged>) -> Result<()> {
+    let names: Vec<&str> = staged.iter().map(|s| s.binary).collect();
+    // `kleya` never runs ahead of the others.
+    assert!(!names.iter().rev().skip(1).any(|name| *name == KLEYA));
+    let mut dirs = BTreeSet::new();
+    let mut done = 0;
+    let mut failure = None;
+    for file in staged {
+        let exe = file.exe.clone();
+        dirs.insert(parent(&exe)?.to_owned());
+        if let Err(e) = file.rename() {
+            failure = Some(format!("cannot replace {}: {e}", exe.display()));
+            break;
+        }
+        done += 1;
+    }
+    for dir in dirs {
+        let flushed = File::open(&dir).and_then(|dir| dir.sync_all());
+        if let (Err(e), None) = (flushed, &failure) {
+            failure = Some(format!("cannot flush {} to disk: {e}", dir.display()));
+        }
+    }
+    let Some(reason) = failure else {
+        assert_eq!(done, names.len());
+        return Ok(());
+    };
+    // Only the flush failed, so another run would find nothing to do.
+    if done == names.len() {
+        return Err(failed(format!(
+            "{reason}. Replaced: {}. All new binaries are in place, but a crash of this \
+             machine could still undo that",
+            names.join(", ")
+        )));
+    }
+    let list = |names: &[&str]| match names {
+        [] => "none".to_owned(),
+        names => names.join(", "),
+    };
+    Err(failed(format!(
+        "{reason}. Replaced: {}. Not replaced: {}. Run the command again to complete it",
+        list(&names[..done]),
+        list(&names[done..])
+    )))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn staged(binary: &'static str, exe: &Path, new: &Path) -> Result<Staged> {
+        Ok(Staged {
+            binary,
+            exe: exe.to_owned(),
+            file: copy(exe, new)?,
+        })
+    }
+
+    fn replace(exe: &Path, new: &Path) -> Result<()> {
+        commit(vec![staged(KLEYA, exe, new)?])
+    }
 
     #[test]
     fn a_path_under_a_package_manager_is_left_to_it() {
@@ -212,6 +288,71 @@ mod tests {
         fs::write(&exe, b"old")?;
         assert!(replace(&exe, &dir.path().join("missing")).is_err());
         assert_eq!(fs::read(&exe)?, b"old");
+        Ok(())
+    }
+
+    #[test]
+    fn a_failed_flush_is_reported_and_does_not_ask_for_another_run() -> Result<()> {
+        if rustix::process::geteuid().is_root() {
+            return Ok(());
+        }
+        let home = tempfile::tempdir()?;
+        let dir = home.path().join("bin");
+        fs::create_dir(&dir)?;
+        let new = home.path().join("new");
+        fs::write(&new, b"new")?;
+        let exe = dir.join(KLEYA);
+        fs::write(&exe, b"old")?;
+        let all = vec![staged(KLEYA, &exe, &new)?];
+        // Files can be renamed in it, but it cannot be opened to be flushed.
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o300))?;
+        let result = commit(all);
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o700))?;
+        let text = result.err().map_or_default(|e| e.to_string());
+        assert!(text.contains("cannot flush"), "{text}");
+        assert!(text.contains("Replaced: kleya. All new"), "{text}");
+        assert!(!text.contains("again"), "{text}");
+        assert_eq!(fs::read(&exe)?, b"new");
+        Ok(())
+    }
+
+    #[test]
+    fn a_rename_that_fails_names_what_was_replaced_and_what_was_not() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let new = dir.path().join("new");
+        fs::write(&new, b"new")?;
+        let path = |name: &str| dir.path().join(name);
+        for name in ["kleyad", "kleya-noded", "kleya"] {
+            fs::write(path(name), b"old")?;
+        }
+        let all = || -> Result<Vec<Staged>> {
+            ["kleyad", "kleya-noded", "kleya"]
+                .into_iter()
+                .map(|name| staged(name, &path(name), &new))
+                .collect()
+        };
+        // A file cannot be renamed over a directory.
+        let first = all()?;
+        fs::remove_file(path("kleya-noded"))?;
+        fs::create_dir(path("kleya-noded"))?;
+        let text = commit(first).err().map_or_default(|e| e.to_string());
+        assert!(text.contains("Replaced: kleyad. "), "{text}");
+        assert!(
+            text.contains("Not replaced: kleya-noded, kleya. "),
+            "{text}"
+        );
+        assert_eq!(fs::read(path("kleyad"))?, b"new");
+        assert_eq!(fs::read(path("kleya"))?, b"old");
+        assert_eq!(fs::read_dir(dir.path())?.count(), 4);
+        // Once the obstacle is gone, a second run completes.
+        fs::remove_dir(path("kleya-noded"))?;
+        commit(all()?)?;
+        for name in ["kleyad", "kleya-noded", "kleya"] {
+            assert_eq!(fs::read(path(name))?, b"new", "{name}");
+        }
+        let mode = fs::metadata(path("kleya-noded"))?.permissions().mode();
+        assert_eq!(mode & 0o7777, NEW_MODE);
+        assert_eq!(fs::read_dir(dir.path())?.count(), 4);
         Ok(())
     }
 }

@@ -172,12 +172,18 @@ if [[ -n "$WITH_LIST" ]]; then
     done
 fi
 
+# Maps executable name to Cargo package archive prefix (matches RELEASE_BINARIES
+# in crates/kleya-cli/src/update/release.rs).
 archive_pkg_for_bin() {
-    if [[ "$1" == "kleya" ]]; then
-        printf 'kleya-cli\n'
-    else
-        printf '%s\n' "$1"
-    fi
+    case "$1" in
+        kleya)            printf 'kleya-cli\n' ;;
+        kleyad)           printf 'kleya-daemon\n' ;;
+        kleya-noded)      printf 'node-daemon\n' ;;
+        kleya-spaced)     printf 'space-daemon\n' ;;
+        kleya-node-aws)   printf 'kleya-node-aws\n' ;;
+        kleya-enroll-aws) printf 'kleya-enroll-aws\n' ;;
+        *)                die "Unknown binary '$1'" ;;
+    esac
 }
 
 # Detect OS and architecture (strictly the 3 supported release targets).

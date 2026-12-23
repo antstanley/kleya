@@ -108,6 +108,8 @@ kleya space creds revoke work
 kleya space creds revoke work --node dev
 ```
 
+This removes the credentials from memory. The host stays a member of the Space, and credentials that it has already used or copied stay valid until they expire at their issuer. To end its membership, run [`kleya space revoke`](spaces.md#removing-a-member).
+
 Declining any prompt (or running without a TTY) exits with code `10` (`UserAborted`).
 
 ## Building custom `kleya-auth-<name>` plugins
@@ -135,3 +137,5 @@ To integrate a custom credential broker or internal STS, install an executable n
    ```
 
 `kleya` rejects unknown JSON fields, duplicate keys in `values`, unverified grants, identity mismatches between `describe` and `issue`, expired timestamps (`expires <= now`), or variables outside the preset's allowlist — and never echoes raw plugin stdout or error text into diagnostics.
+
+The exit code tells a broken plugin from a refused grant. A reply that is too long or is not the documented JSON record exits `74`. A well-formed reply that is not accepted, for example because the identity changed or the grant has expired, exits `2`.

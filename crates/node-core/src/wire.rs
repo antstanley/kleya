@@ -1,7 +1,7 @@
 //! `kleya/node/1` wire protocol types, stream roles, and `NodeDaemonConfig`.
 
 use crate::{blake3_hex, config_invalid, is_lower_hex_64, RemoteArgv, FILE_MAX, FRAME_MAX};
-use kleya_core::Result;
+use kleya_core::{limits::REMOTE_REASON_CHARS_MAX, Result};
 use serde::{Deserialize, Serialize};
 
 /// ALPN registered by `kleya-noded` with local `kleyad`.
@@ -446,6 +446,29 @@ pub enum NodeFrame {
 }
 
 impl NodeFrame {
+    /// Name of the variant, which is also the `kind` of its JSON form.
+    ///
+    /// For messages about a frame that must not repeat what the other side put in it.
+    #[must_use]
+    pub const fn kind(&self) -> &'static str {
+        match self {
+            Self::Check => "check",
+            Self::Ready { .. } => "ready",
+            Self::Start { .. } => "start",
+            Self::Step { .. } => "step",
+            Self::StepDone => "step-done",
+            Self::Finished { .. } => "finished",
+            Self::Created { .. } => "created",
+            Self::Invalid { .. } => "invalid",
+            Self::Failed { .. } => "failed",
+            Self::Resize { .. } => "resize",
+            Self::Cancel => "cancel",
+            Self::Drained => "drained",
+            Self::File { .. } => "file",
+            Self::Sent { .. } => "sent",
+        }
+    }
+
     /// Validate invariants of a [`NodeFrame`].
     ///
     /// # Errors
@@ -475,8 +498,14 @@ impl NodeFrame {
                 Ok(())
             }
             Self::Invalid { reason } | Self::Failed { reason } => {
-                if reason.is_empty() {
-                    return Err(config_invalid("error reason must be nonempty"));
+                let chars = reason.chars().count();
+                if chars == 0
+                    || chars > REMOTE_REASON_CHARS_MAX
+                    || reason.chars().any(char::is_control)
+                {
+                    return Err(config_invalid(
+                        "error reason must be nonempty, at most 200 chars and control-free",
+                    ));
                 }
                 Ok(())
             }
@@ -639,6 +668,8 @@ mod tests {
 
         for frame in frames {
             let encoded = frame.to_json_bytes().unwrap();
+            let json: serde_json::Value = serde_json::from_slice(&encoded).unwrap();
+            assert_eq!(json["kind"], frame.kind());
             let decoded = NodeFrame::from_json_bytes(&encoded).unwrap();
             assert_eq!(decoded, frame);
         }
@@ -646,6 +677,57 @@ mod tests {
         // Verify exact kebab-case discriminator for StepDone.
         let step_done = String::from_utf8(NodeFrame::StepDone.to_json_bytes().unwrap()).unwrap();
         assert_eq!(step_done, r#"{"kind":"step-done"}"#);
+    }
+
+    fn is_valid_reason(reason: &str) -> bool {
+        let reason = reason.to_owned();
+        let failed = NodeFrame::Failed {
+            reason: reason.clone(),
+        };
+        let valid = failed.validate().is_ok();
+        assert_eq!(NodeFrame::Invalid { reason }.validate().is_ok(), valid);
+        valid
+    }
+
+    #[test]
+    fn a_reason_is_short_and_free_of_control_characters() {
+        assert_eq!(REMOTE_REASON_CHARS_MAX, 200);
+        for character in ["x", "\u{1f980}"] {
+            for (chars, valid) in [
+                (0, false),
+                (1, true),
+                (199, true),
+                (200, true),
+                (201, false),
+            ] {
+                let reason = character.repeat(chars);
+                assert_eq!(is_valid_reason(&reason), valid, "{chars} of {character}");
+            }
+        }
+        for control in [
+            "\0", "\t", "\n", "\r", "\u{1b}", "\u{7f}", "\u{80}", "\u{9f}",
+        ] {
+            assert!(!is_valid_reason(&format!("a{control}b")), "{control:?}");
+        }
+        // Not a control character. It is escaped where it is printed.
+        assert!(is_valid_reason("a\u{202e}b\u{2028}c"));
+    }
+
+    #[test]
+    fn a_session_reference_is_not_blank_and_has_no_control_character() {
+        for (reference, valid) in [
+            ("sess:1", true),
+            (" sess 1 ", true),
+            ("", false),
+            ("  ", false),
+            ("\u{2003}", false),
+            ("sess\u{1b}[2J", false),
+            ("sess\u{9b}", false),
+        ] {
+            let reference = reference.to_owned();
+            let created = NodeFrame::Created { reference };
+            assert_eq!(created.validate().is_ok(), valid, "{created:?}");
+        }
     }
 
     #[test]

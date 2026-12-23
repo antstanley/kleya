@@ -38,12 +38,13 @@ Rather than multiplexing unrelated workloads inside a single QUIC connection, `k
 | Heartbeat / silence | `10 s` / `30 s` | Detects half-open paths cleanly across network transitions. |
 | Parked controller sessions | Up to `16` (`3 s` `Park`/`Parked` probe) | Reuses authenticated sessions across rapid CLI calls; idle workstation `kleyad` exits after 15 minutes when no capability is registered. |
 
-### Inbound DoS defense and held-dial fairness
+### Inbound DoS defense, pre-auth limits, and held-dial fairness
 
-Because `kleyad` accepts unsolicited QUIC dials over the internet before authentication completes, `kleya-net` defends inbound admission at two layers:
+Because `kleyad` accepts unsolicited QUIC dials over the internet before authentication completes, `kleya-net` bounds what any unauthenticated peer or source can make `kleyad` hold:
 
-- **Held-dial admission:** While no waiter claims incoming dials, `kleyad` retains at most **256** unanswered dials (dropping any past a **6-second** dial bound). Dials are bucketed by unauthenticated source — relay-vouched `EndpointId`, direct IPv4 address **after QUIC Retry validation**, or direct IPv6 `/48` prefix **after QUIC Retry validation**. When full, `kleyad` evicts the oldest dial from the source holding the most slots so a single flooder cannot starve legitimate controllers.
-- **Greeting concurrency & pacing:** Simultaneous pre-auth greetings are capped at **64** (with a **10-second** `HELLO_TIMEOUT`, an initial burst of **256**, and steady-state pacing of **1 per 16 ms**), prioritizing paired relayed dials and non-stalled sources holding fewer than 16 active greetings. Unregistered ALPNs are rejected during the QUIC handshake before any stream opens.
+- **Pre-authentication receive caps:** Every incoming connection starts restricted to a **64 KiB** connection receive window, **1 bidirectional** stream, and **0 unidirectional** streams (QUIC datagrams disabled). `kleyad` raises a connection to the full authenticated limits (`136 MiB` receive window, `100` bidirectional + `100` unidirectional streams) only once the peer authenticates — after `kleya/core/1` completes, on controller admission for `paired-controller-only`, or when a `capability-e2e` daemon sends `SessionAuthenticated`.
+- **Bounded, source-fair queues:** Each unauthenticated incoming connection occupies one slot in a bounded queue — **256** QUIC handshakes in progress (`6 s`), **256** held `kleya/core/1` connections (`6 s`), or **64** `capability-e2e` connections awaiting `SessionAuthenticated` (`20 s`, with the opening stream and `route_key` required within `5 s`). Sources are classified by relay-vouched `EndpointId`, direct IPv4 address **after QUIC Retry validation**, or direct IPv6 `/48` prefix **after QUIC Retry validation**. When full, `kleyad` evicts the oldest entry from the source holding the most slots so a single flooder cannot starve legitimate peers.
+- **Failed-dial throttling & greeting pacing:** After **1,024** unauthenticated or failed incoming dials from one source within 60 seconds, `kleyad` ignores further dials from that source until the 60-second window expires. Simultaneous pre-auth greetings are capped at **64** (`10 s` `HELLO_TIMEOUT`, 256 burst then 1 per 16 ms), prioritizing paired relayed dials. Unregistered ALPNs are rejected during the QUIC handshake before any stream opens, and on launched Linux Nodes `kleyad.service` sets `MemoryMax=50%` as a kernel safety floor.
 
 ---
 
@@ -146,17 +147,17 @@ The Node signs `transcript` with its durable `ML-DSA-65` key (`3,309`-byte signa
 
 - **One-active-challenge window:** Each Node enforces a single active challenge with a **60-second** monotonic `HANDSHAKE_WINDOW` deadline (10-second `HELLO_TIMEOUT` for initial greeting).
 - **Lost-commit recovery:** If the network drops after the controller persists `HostBinding` but before `CoreFrame::Commit` reaches the Node, the controller accepts a `mode = "pending"` proof under `core-manual xof v1` **only** when both `node_endpoint` and `node_pqc` match its pinned record, then commits a rotated `pairing_key`.
-- **Revocation:** `kleya node revoke HANDLE` sends `CoreFrame::Revoke`. The Node atomically persists `state = "revoked"` before acknowledging and immediately closes all active sessions for that controller.
+- **Local-first revocation:** `kleya node revoke HANDLE` takes effect locally first — closing every open session with that Node and persisting `state = "revoked"` so `kleyad` refuses the Node on every capability ALPN (including `capability-e2e`), even across restarts. `kleya` then sends `CoreFrame::Revoke` so the Node drops its own binding; if the Node is offline or does not acknowledge, `kleya` exits `76` while local revocation remains in force and the notice can be repeated later.
 
 ---
 
 ## 5. ALPN routing, `route_key` multiplexing, and the local stream bridge
 
-Once `kleyad` accepts a QUIC connection, routing depends on the capability's registered `CapabilityDescriptor`:
+Once `kleyad` accepts a QUIC connection, routing depends on the capability's registered `CapabilityDescriptor` (updated atomically with the endpoint's accepted ALPNs so dials to a newly listed capability are never refused):
 
-1. **`kleya/core/1`** is handled internally by `kleyad` (enrollment, capability listing, binary installation, and opaque `CapabilityControl` forwarding).
-2. **`paired-controller-only` capabilities** (such as `kleya/node/1` → `kleya-noded`): `kleyad` checks that the dialing `EndpointId` currently holds a live, PQ-authenticated `kleya/core/1` session for a `paired` `HostBinding`. Unauthorized peers are dropped before the capability daemon is notified.
-3. **`capability-e2e` capabilities** (such as `kleya/space/1` → `kleya-spaced`): `kleyad` allows `N:N` dialing via `BusRequest::DialPeer` and delivers a **32-byte TLS 1.3 channel binding** extracted via RFC 5705 exporter `EXPORTER-kleya-cap-v1` inside `BusResponse::SessionOpened`.
+1. **`kleya/core/1`** is handled internally by `kleyad` (enrollment, capability listing, binary installation, and opaque `CapabilityControl` forwarding), recording each authenticated session's peer role (`controller` vs `node`).
+2. **`paired-controller-only` capabilities** (such as `kleya/node/1` → `kleya-noded`): `kleyad` admits an incoming peer only while it holds the `controller` role on an active, PQ-authenticated `kleya/core/1` session for a `paired` `HostBinding` (blocking both unauthenticated peers and Nodes that this host controls).
+3. **`capability-e2e` capabilities** (such as `kleya/space/1` → `kleya-spaced`): `kleyad` allows `N:N` dialing via `BusRequest::DialPeer`, refuses revoked Nodes before the capability's own handshake runs, and delivers a **32-byte TLS 1.3 channel binding** extracted via RFC 5705 exporter `EXPORTER-kleya-cap-v1` inside `BusResponse::SessionOpened`. Once the capability completes its inner handshake, it sends `SessionAuthenticated` to raise the connection's pre-auth receive limits.
 
 ### Hiding instance identity with encrypted `route_key` routing
 
@@ -207,7 +208,7 @@ From the 256-bit Space Master Key, `space-core` derives four disjoint domain roo
 | `k_local_root` | `"kleya-space 2026-12 v1 local-disk-prf"` | Combined with `local_disk_salt_32b` to derive memory-only `k_local` encrypting local `redb` values, cached NVMe chunks, and 64 KiB local workspace/scratch upper extents. Stopping `kleya-spaced` leaves all local state unreadable on disk. |
 | `k_wire_psk` | `"kleya-space 2026-12 v1 wire-psk"` | Symmetric pre-shared key mixed into the `kleya/space/1` `BLAKE3-XOF` tunnel schedule. |
 
-Inside `.spack` chunk bundles (4–16 MiB), a 40-byte framing prefix (`b"SPK\x01" || u32_be(header_len) || object_salt_32b`) precedes an AEAD-sealed zstd `PackletHeader` (nonce `0`) and independently AEAD-sealed zstd chunk frames (nonce `i + 1`). That lets any host hydrate a single 64 KiB FastCDC chunk via one S3 HTTP `Range` request, decrypt it independently, and verify `blake3(plaintext)` against the expected Merkle digest.
+Inside `.spack` chunk bundles (4–16 MiB), a 40-byte framing prefix (`b"SPK\x01" || u32_be(header_len) || object_salt_32b`) precedes an AEAD-sealed zstd `PackletHeader` (nonce `0`) and independently AEAD-sealed zstd chunk frames (nonce `i + 1`). That lets any host hydrate a single 64 KiB FastCDC chunk via one S3 HTTP `Range` request, decrypt it independently, and verify `blake3(plaintext)` against the expected Merkle digest. Removing a member (`kleya space revoke`) or rotating keys (`kleya space rotate-keys`) rotates Space encryption keys for subsequent uploads while revoking the member's access record (see [Spaces Guide — Removing a member](spaces.md#removing-a-member)). On local hosts, loopback NFSv3 mounts restrict access strictly to the owner UID using a random per-mount `<token>` and, on macOS, an owner-only Unix domain socket (`proto=ticotsord`).
 
 ### Nodes data plane (`kleya/node/1`)
 
@@ -220,8 +221,8 @@ Inside `.spack` chunk bundles (4–16 MiB), a 40-byte framing prefix (`b"SPK\x01
 ### Session grants and release updates
 
 - **Dedicated session store items (`kleya-session-v2`):** Items stored in macOS Keychain, Windows Credential Manager, 1Password, or Azure Key Vault require a detached **3,373-byte** hybrid signature (`3,309`-byte `ML-DSA-65` + `64`-byte `Ed25519`) verified against a pinned **1,984-byte** issuer public key in `~/.config/kleya/session/<preset>.pub` over the canonical compact JSON tuple `["kleya-session-v2", preset, provider, selector, grant]`.
-- **Release & binary updates:** `kleya update`, `kleya cap enable`, and `kleya node provider enable` fetch from `https://dl.kleya.dev` enforcing **TLS 1.3 minimum with `X25519MLKEM768` preferred first** on `aws-lc-rs`, verifying exact size and `BLAKE3` digest against `blake3.sum` with **zero SHA-256 fallback** (and `install.sh` additionally verifies Sigstore `cosign` bundles against `.github/workflows/release.yml@refs/tags/<version>`).
-- **Remote `kleyad` self-update (`FF 4B 55 01`):** Streams up to 256 MiB over `kleya/core/1`, verifies `BLAKE3` digest and `kleyad revision`, preserves `kleyad.previous`, atomically swaps and `exec`s in place, and rolls back automatically via `kleyad-restore` / `kleyad-unconfirmed` if no paired handshake confirms the new binary within **2 minutes**.
+- **Release & binary updates:** `install.sh` fetches exclusively from `https://dl.kleya.dev` verifying `blake3.sum` and Sigstore `cosign` bundles against `.github/workflows/release.yml@refs/tags/<version>`. `kleya update`, `kleya cap enable`, and `kleya node provider enable` fetch release archives from GitHub Releases (`https://api.github.com` or `KLEYA_UPDATE_API_URL`) enforcing **TLS 1.3 minimum with `X25519MLKEM768` preferred first** on `aws-lc-rs`, verifying exact size and `BLAKE3` digest against `blake3.sum` with **zero SHA-256 fallback**.
+- **Remote `kleyad` self-update (`CoreFrame::InstallCore`):** Accepted only inside a completed, mutually authenticated `kleya/core/1` session with the Node's controller. Streams up to 256 MiB on a unidirectional stream, checks `BLAKE3` digest and runs `kleyad revision`, preserves `kleyad.previous`, writes `kleyad.pending`, atomically swaps and `exec`s in place, and rolls back automatically (via probation or `kleyad-restore` / `kleyad-unconfirmed`) if no paired handshake confirms the new binary within **2.5 minutes** (`120 s` probation + `30 s` startup grace; `kleya node update` waits up to 4 minutes).
 
 ## Related guides
 

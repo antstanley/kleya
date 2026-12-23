@@ -45,7 +45,7 @@ Kleya separates extensions into two tiers based on lifetime and security boundar
 
 - **Failure-domain isolation:** Each Tier 1 capability runs in its own OS process (and on Linux Nodes, its own unprivileged systemd unit: `kleyad.service`, `kleya-noded.service`, `kleya-spaced@<space>.service`). Restarting `kleyad` or `kleya-noded` leaves active `kleya-spaced` loopback NFSv3 mounts running and serving local I/O.
 - **Zero-downtime capability updates:** `CoreFrame::InstallCapability` supports two restart modes:
-  - `restart-unit` (used by `kleya-noded`): atomically swaps the binary while preserving `<bin>.previous`, restarts the unit, and rolls back automatically if the capability fails to re-register on `kleyad.sock` within **15 seconds**.
+  - `restart-unit` (used by `kleya-noded`): atomically swaps the binary while preserving `<bin>.previous`, restarts the unit (on launched Linux Nodes via `/etc/sudoers.d/90-kleya-restart`; see [Nodes Guide — Letting `kleyad` restart services](nodes.md#letting-kleyad-restart-services)), and rolls back automatically — restoring `<bin>.previous`, restarting again, and reporting unit state — if the capability fails to re-register on `kleyad.sock` within **15 seconds**.
   - `stage-only` (used by `kleya-spaced`): atomically replaces the executable on disk without killing active processes. Running mounts continue executing cleanly from their mapped inode until unmounted, while new mounts adopt the updated binary immediately.
 - **Versioned local IPC (`ipc_version = 1`):** Unlike WAN `kleya/node/1` sessions, `kleyad.sock` negotiates `ipc_version` rather than exact Git build revisions so upgrading `kleya` or `kleyad` on disk never breaks communication with running capability daemons.
 - **Zero dependency bleed:** `kleyad` links zero cloud SDKs, zero NFS/FUSE crates, and zero database crates. `kleya-net` is the only crate in the workspace that links `iroh`.
@@ -74,7 +74,7 @@ kleya node provider disable aws
 kleya node provider update
 ```
 
-When a first-party binary is missing from `capabilities.bin_dir`, `enable` downloads `<bin>-<target>.tar.xz` over HTTPS enforcing TLS 1.3 with `X25519MLKEM768` preferred first and verifies its `BLAKE3` digest against `blake3.sum` (zero SHA-256 fallback). On remote Nodes (`--node`), `kleya` verifies target architecture compatibility and streams the binary over `kleya/core/1` (`CoreFrame::InstallCapability`).
+When a first-party binary is missing from `capabilities.bin_dir`, `enable` downloads `<package>-<target>.tar.xz` (for example `space-daemon-<target>.tar.xz` or `kleya-node-aws-<target>.tar.xz`) over HTTPS enforcing TLS 1.3 with `X25519MLKEM768` preferred first and verifies its `BLAKE3` digest against `blake3.sum` (zero SHA-256 fallback). On remote Nodes (`--node`), `kleya` verifies target architecture compatibility and streams the binary over `kleya/core/1` (`CoreFrame::InstallCapability`).
 
 ### Trusted `bin_dir` security policy
 
@@ -109,8 +109,8 @@ Custom third-party capabilities must use the `kleya/cap/<name>/<version>` ALPN n
 
 | Field | Value | When to use |
 |---|---|---|
-| `auth_policy` | `"paired-controller-only"` | Remote-admin / execution services (like `kleya-noded`). `kleyad` rejects any incoming peer that does not hold an active, post-quantum-authenticated `kleya/core/1` session for a `paired` `HostBinding` before notifying your daemon. |
-| `auth_policy` | `"capability-e2e"` | Peer-to-peer `N:N` services (like `kleya-spaced`). Your daemon may dial arbitrary `EndpointId`s via `dial-peer` and performs its own end-to-end authentication bound to `kleyad`'s 32-byte TLS 1.3 `channel_binding` (`EXPORTER-kleya-cap-v1`). |
+| `auth_policy` | `"paired-controller-only"` | Remote-admin / execution services (like `kleya-noded`). `kleyad` admits an incoming peer only while it holds the `controller` role on an active, post-quantum-authenticated `kleya/core/1` session for a `paired` `HostBinding` (and never a revoked Node or a Node this host controls). |
+| `auth_policy` | `"capability-e2e"` | Peer-to-peer `N:N` services (like `kleya-spaced`). Your daemon may dial arbitrary non-revoked `EndpointId`s via `dial-peer`, performs its own end-to-end authentication bound to `kleyad`'s 32-byte TLS 1.3 `channel_binding` (`EXPORTER-kleya-cap-v1`), and then sends `session-authenticated` so `kleyad` raises the connection's pre-auth receive limits. |
 | `route_key` | `null` | At most one daemon instance handles the ALPN on a host (zero extra wire bytes on incoming streams). |
 | `route_key` | 64-hex `Blake3Digest` | Multiple daemon instances on the same host share one ALPN (such as multiple mounted Spaces). `kleyad` writes/reads the 32-byte `route_key` prefix inside the encrypted QUIC 1-RTT control stream so instance identity is never exposed in plaintext ALPN. |
 
@@ -163,7 +163,7 @@ Send a `register-capability` `BusRequest` and wait for `{"kind":"ok"}`:
 }
 ```
 
-Keep this registration connection open for the lifetime of your daemon. `kleyad` registers your ALPN on its `iroh::Endpoint` immediately and automatically unregisters your capability on kernel EOF if your process exits or crashes. If `kleyad` restarts and closes the socket, reconnect with jittered backoff (for example 200 ms to 2 s) and re-register.
+Keep this registration connection open for the lifetime of your daemon. `kleyad` updates its registration table and the `iroh::Endpoint`'s accepted ALPNs atomically so a dial to a listed capability is never refused for its ALPN, and automatically unregisters your capability on kernel EOF if your process exits or crashes. If `kleyad` restarts and closes the socket, reconnect with jittered backoff (for example 200 ms to 2 s) and re-register.
 
 #### Complete `BusRequest` / `BusResponse` reference
 
@@ -175,8 +175,10 @@ Keep this registration connection open for the lifetime of your daemon. `kleyad`
 | `host-info` | *(none)* | `host-info { endpoint_id, pqc_digest, fingerprint, revision }` |
 | `dial-peer` | `peer`, `alpn`, `route_key`, `relay_url`, `direct_addrs` | `session-opened { session_id, peer, channel_binding, verified_peer_pqc }` |
 | `close-session` | `session_id` | `ok` |
+| `session-authenticated` | `session_id` (`capability-e2e` daemons) | `ok` (raises incoming connection receive limits from 64 KiB / 1 stream to 136 MiB / 100 streams) |
 | `open-stream` | `session_id`, `direction: "bi" \| "uni"`, `role: u8 \| null` | `stream-ready { session_id, stream_id, direction, role, claim_token }` |
 | `remote-core-request` | `binding`, `frame`, `options` *(CLI only)* | `remote-core-reply { frame, binding }` |
+| `revoke-host` | `binding` *(CLI only)* | `ok` (revokes Node locally and closes all sessions with it) |
 
 Error responses use `{"kind":"error","code":"invalid|busy|unauthorized|not-found|stale|io","reason":"..."}`.
 
@@ -225,7 +227,7 @@ Capability daemon                       kleyad                           Remote 
   ◀══════════ raw application bytes ═══▶ kleyad relays ◀════ QUIC stream ════▶
 ```
 
-If your capability uses `auth_policy = "capability-e2e"`, include the 32-byte `channel_binding` from `session-opened` in your inner handshake transcript so an attacker cannot splice your inner protocol across distinct outer QUIC sessions.
+If your capability uses `auth_policy = "capability-e2e"`, include the 32-byte `channel_binding` from `session-opened` in your inner handshake transcript so an attacker cannot splice your inner protocol across distinct outer QUIC sessions. Once the peer authenticates (within the 20-second unauthenticated queue window), send `{"kind":"session-authenticated","session_id":"..."}` on `kleyad.sock` so `kleyad` raises the incoming connection from its pre-auth receive cap (64 KiB, 1 bidirectional stream) to the full authenticated limits (136 MiB, 100 bidirectional and 100 unidirectional streams).
 
 ### 6. Local and remote control via `CapabilityControl`
 

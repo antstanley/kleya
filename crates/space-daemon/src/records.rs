@@ -2,33 +2,27 @@
 //! commit verification chain shared by the daemon and the one-shot worker.
 
 use crate::limits::{COMMIT_OBJECT_BYTES_MAX, GIT_TIMEOUT};
-use serde::{de::DeserializeOwned, Serialize};
+use serde::Serialize;
 use space_core::{
-    crypto::{open_envelope, s3_keys, seal_envelope, verify_commit_chain, SpaceDomainKeys},
+    access::Revocations,
+    authority::{open_record, put_record, seal_record, RecordAuthority, COMMIT_SIG_AAD},
+    crypto::{s3_keys, verify_commit_chain, verify_space_manifest, SpaceDomainKeys},
     model::{
         worker::validate_rev, AuthorIdentity, Blake3Digest, CommitAttestation, CommitSigningCert,
-        HybridSigningPublicKey, SealedEnvelope, SpaceId,
+        HybridSigningPublicKey, SpaceId, SpaceManifest,
     },
     ports::{ObjectStore, PutCondition},
+    record_time::RecordTime,
     Result, SpaceError,
 };
 use std::{path::Path, process::Stdio};
 use tokio::{io::AsyncReadExt, process::Command};
 
-pub use space_core::leases::{GIT_LOCK_AAD, LEASE_AAD, QUARANTINE_AAD};
-
 /// AEAD associated data for `manifest.sealed`.
 pub const MANIFEST_AAD: &[u8] = b"kleya-space-manifest-v1";
-/// AEAD associated data for `roots/{union_cas,coord}.sealed`.
-pub const SLICE_ROOT_AAD: &[u8] = b"kleya-space-slice-root-v1";
-/// AEAD associated data for `commits/certs/<cert_mac>.sealed`.
-pub const COMMIT_CERT_AAD: &[u8] = b"kleya-space-commit-cert-v1";
-/// AEAD associated data for `commits/sigs/<payload_mac>.sealed`.
-pub const COMMIT_SIG_AAD: &[u8] = b"kleya-space-commit-sig-v1";
-/// AEAD associated data for `peers/<endpoint_mac>.sealed`.
-pub const PEER_PRESENCE_AAD: &[u8] = b"kleya-space-peer-presence-v1";
 
-/// Seal `value` into a fresh-salt [`SealedEnvelope`] JSON object and store it at `key`.
+/// Seal `value` into a fresh-salt `SealedEnvelope` JSON object and store it at `key`, within the
+/// time limit for records.
 pub async fn put_sealed<T: Serialize + Sync>(
     store: &dyn ObjectStore,
     keys: &SpaceDomainKeys,
@@ -37,28 +31,36 @@ pub async fn put_sealed<T: Serialize + Sync>(
     value: &T,
     condition: PutCondition,
 ) -> Result<String> {
-    let env = seal_envelope(keys, aad, value)?;
-    let body = serde_json::to_vec(&env).map_err(|e| SpaceError::Serialization {
-        reason: format!("failed to encode SealedEnvelope: {e}"),
-    })?;
-    store.put(key, body, condition).await
+    let body = seal_record(keys, aad, value)?;
+    put_record(store, key, body, condition).await
 }
 
-/// Fetch and open a [`SealedEnvelope`] JSON object, returning `Ok(None)` when absent.
-pub async fn get_sealed<T: DeserializeOwned>(
+/// Verified `manifest.sealed` and the `ETag` it was read at.
+#[derive(Debug, Clone)]
+pub struct StoredManifest {
+    /// Manifest whose root signature, identity and key check were verified.
+    pub manifest: SpaceManifest,
+    /// `ETag` for a conditional replacement.
+    pub etag: String,
+}
+
+/// Read and verify `manifest.sealed`, returning `Ok(None)` when absent.
+///
+/// Every reader does this before it reads any other record, because the manifest's
+/// `store_copies` decide how storage times are judged.
+pub async fn read_manifest(
     store: &dyn ObjectStore,
     keys: &SpaceDomainKeys,
-    key: &str,
-    aad: &[u8],
-) -> Result<Option<T>> {
+    space_id: &SpaceId,
+) -> Result<Option<StoredManifest>> {
+    let key = s3_keys::manifest();
     let Some(obj) = store.get(key).await? else {
         return Ok(None);
     };
-    let env: SealedEnvelope =
-        serde_json::from_slice(&obj.bytes).map_err(|e| SpaceError::Serialization {
-            reason: format!("failed to decode SealedEnvelope at '{key}': {e}"),
-        })?;
-    open_envelope(keys, aad, &env).map(Some)
+    let manifest: SpaceManifest = open_record(keys, key, MANIFEST_AAD, &obj.bytes)?;
+    verify_space_manifest(&manifest, space_id, keys)?;
+    let etag = obj.etag;
+    Ok(Some(StoredManifest { manifest, etag }))
 }
 
 /// Split a raw Git commit object into `(unsigned payload P, SSHSIG armor)`.
@@ -164,22 +166,26 @@ pub async fn read_commit_object(repo: &Path, rev: &str) -> Result<Vec<u8>> {
     })?
 }
 
-/// Source of published commit attestations and certificates.
+/// Source of published commit attestations and certificates, each with the time at which it is
+/// to be judged.
 #[async_trait::async_trait]
 pub trait CommitRecords: Send + Sync {
     /// Look up the attestation for an unsigned payload digest.
-    async fn attestation(&self, payload_blake3: &Blake3Digest)
-        -> Result<Option<CommitAttestation>>;
+    async fn attestation(
+        &self,
+        payload_blake3: &Blake3Digest,
+    ) -> Result<Option<(CommitAttestation, RecordTime)>>;
     /// Look up a commit-signing certificate by `cert_id`.
-    async fn cert(&self, cert_id: &Blake3Digest) -> Result<Option<CommitSigningCert>>;
+    async fn cert(&self, cert_id: &Blake3Digest)
+        -> Result<Option<(CommitSigningCert, RecordTime)>>;
 }
 
 /// [`CommitRecords`] backed by sealed `commits/{certs,sigs}/*.sealed` objects.
 pub struct S3CommitRecords<'a> {
     /// Object store adapter.
     pub store: &'a dyn ObjectStore,
-    /// Derived domain subkeys.
-    pub keys: &'a SpaceDomainKeys,
+    /// Rules, keys and copy windows of the Space.
+    pub authority: RecordAuthority<'a>,
 }
 
 #[async_trait::async_trait]
@@ -187,46 +193,74 @@ impl CommitRecords for S3CommitRecords<'_> {
     async fn attestation(
         &self,
         payload_blake3: &Blake3Digest,
-    ) -> Result<Option<CommitAttestation>> {
-        let key = s3_keys::commit_sig(self.keys, payload_blake3);
-        get_sealed(self.store, self.keys, &key, COMMIT_SIG_AAD).await
+    ) -> Result<Option<(CommitAttestation, RecordTime)>> {
+        let key = s3_keys::commit_sig(self.authority.keys, payload_blake3);
+        let Some(stored) = self.store.get_record(&key).await? else {
+            return Ok(None);
+        };
+        // Judged by `verify_commit_object`, which also requires that it is for this payload.
+        let att = open_record(self.authority.keys, &key, COMMIT_SIG_AAD, &stored.bytes)?;
+        let time = RecordTime::stored(&key, &stored, self.authority.store_copies);
+        Ok(Some((att, time)))
     }
 
-    async fn cert(&self, cert_id: &Blake3Digest) -> Result<Option<CommitSigningCert>> {
-        let key = s3_keys::commit_cert(self.keys, cert_id);
-        get_sealed(self.store, self.keys, &key, COMMIT_CERT_AAD).await
+    async fn cert(
+        &self,
+        cert_id: &Blake3Digest,
+    ) -> Result<Option<(CommitSigningCert, RecordTime)>> {
+        let key = s3_keys::commit_cert(self.authority.keys, cert_id);
+        let Some(stored) = self.store.get_record(&key).await? else {
+            return Ok(None);
+        };
+        let cert = self.authority.commit_cert(&key, &stored)?.into_record();
+        let time = RecordTime::stored(&key, &stored, self.authority.store_copies);
+        Ok(Some((cert, time)))
     }
 }
 
 /// Verify a signed commit object end to end: `CommitSigningCert` chain to the `SpaceId`,
 /// `CommitAttestation` under the commit key, and the embedded `SSHSIG` over payload `P`.
+/// The certificate and the attestation are each judged at their own time.
 pub async fn verify_commit_object(
     raw: &[u8],
     space_id: &SpaceId,
     root_public_key: &HybridSigningPublicKey,
+    access: &Revocations,
     records: &dyn CommitRecords,
 ) -> Result<(Blake3Digest, AuthorIdentity)> {
     let (payload, sshsig) = split_signed_commit(raw)?;
     let payload_blake3 = Blake3Digest::hash(&payload);
-    let att = records
-        .attestation(&payload_blake3)
-        .await?
-        .ok_or_else(|| SpaceError::NotFound {
-            key: format!("commit attestation {payload_blake3}"),
-        })?;
-    let cert = records
-        .cert(&att.cert_id)
-        .await?
-        .ok_or_else(|| SpaceError::NotFound {
-            key: format!("commit signing cert {}", att.cert_id),
-        })?;
+    let (att, att_time) =
+        records
+            .attestation(&payload_blake3)
+            .await?
+            .ok_or_else(|| SpaceError::NotFound {
+                key: format!("commit attestation {payload_blake3}"),
+            })?;
+    let (cert, cert_time) =
+        records
+            .cert(&att.cert_id)
+            .await?
+            .ok_or_else(|| SpaceError::NotFound {
+                key: format!("commit signing cert {}", att.cert_id),
+            })?;
     // Git strips the trailing newline of the signature buffer on some versions.
     let trimmed = sshsig.trim_end_matches('\n').to_owned();
     let candidates = [sshsig.clone(), trimmed];
     let mut last_err = None;
     for armor in &candidates {
-        match verify_commit_chain(space_id, root_public_key, &cert, &att, &payload, armor) {
-            Ok(()) => return Ok((cert.cert_id, cert.author.clone())),
+        let (cert, att) = ((&cert, &cert_time), (&att, &att_time));
+        let chain = verify_commit_chain(
+            space_id,
+            root_public_key,
+            access,
+            cert,
+            att,
+            &payload,
+            armor,
+        );
+        match chain {
+            Ok(()) => return Ok((cert.0.cert_id, cert.0.author.clone())),
             Err(e) => last_err = Some(e),
         }
     }

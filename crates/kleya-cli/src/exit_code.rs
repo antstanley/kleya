@@ -19,6 +19,7 @@ pub fn code_for(err: &Error) -> i32 {
         Error::Adapter { .. } | Error::PluginFailed { .. } => 70,
         Error::Io(_) => 74,
         Error::LeaseFenced { .. } => 75,
+        Error::RevokeNotAcknowledged { .. } => 76,
         Error::Cancelled { .. } | Error::NodeWaitCancelled { .. } => 130,
     }
 }
@@ -57,6 +58,15 @@ mod tests {
             instance: kleya_core::model::instance::InstanceId::new("i-cafef00d").unwrap(),
         };
         assert_eq!(code_for(&e), 9);
+    }
+
+    #[test]
+    fn revoke_not_acknowledged_maps_to_76() {
+        let e = Error::RevokeNotAcknowledged {
+            node: "box-1".into(),
+            reason: "offline".into(),
+        };
+        assert_eq!(code_for(&e), 76);
     }
 
     #[test]

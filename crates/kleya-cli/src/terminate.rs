@@ -1,0 +1,374 @@
+//! `kleya terminate`: unmount the Spaces of a Node, ask if that may have lost edits, and
+//! terminate the Node. `06-launch-and-connect.md` specifies the steps.
+
+use crate::{
+    bindings::BindingStore,
+    clap_args::{Cli, TerminateArgs},
+    dispatch::{ask_within, confirm_or_cancel, Answer},
+    exit_code::code_for,
+    node::resolve_provider_node_id,
+    output,
+    plugin::{
+        build_provider_config, resolve_active_provider, resolve_node_provider_binary,
+        NodeProviderClient,
+    },
+    space::{configured_spaces, unmount_remote_space, RemoteUnmount},
+};
+use kleya_core::{
+    limits::{
+        TERMINATE_PROMPT_TIMEOUT_SECONDS, TERMINATE_RECHECK_SECONDS,
+        TERMINATE_UNMOUNT_TIMEOUT_SECONDS,
+    },
+    Error, ParsedConfig, Result,
+};
+use kleya_ipc::{HostBinding, HostBindingState};
+use node_core::ProviderNodeId;
+use space_core::model::SpaceName;
+use std::time::Duration;
+use tokio_util::sync::CancellationToken;
+
+/// Longest reason that is printed for one Space, in characters.
+const REASON_CHARS_MAX: usize = 300;
+
+/// Time limits of one `kleya terminate`.
+#[derive(Debug, Clone, Copy)]
+pub struct Limits {
+    /// For each Space to unmount, and again to force that.
+    pub unmount: Duration,
+    /// Before a Space that the Node does not know is asked for once more.
+    pub recheck: Duration,
+    /// For an answer to the question whether edits may be lost.
+    pub answer: Duration,
+}
+
+impl Default for Limits {
+    fn default() -> Self {
+        Self {
+            unmount: Duration::from_secs(TERMINATE_UNMOUNT_TIMEOUT_SECONDS),
+            recheck: Duration::from_secs(TERMINATE_RECHECK_SECONDS),
+            answer: Duration::from_secs(TERMINATE_PROMPT_TIMEOUT_SECONDS),
+        }
+    }
+}
+
+/// A Space whose edits may not be stored.
+struct Unconfirmed {
+    space: SpaceName,
+    reason: String,
+    /// Whether a forced unmount can be tried.
+    reachable: bool,
+}
+
+/// Why the Node is kept.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Kept {
+    Declined,
+    NoAnswer,
+    NotAsked,
+    Interrupted,
+}
+
+/// Dispatch `kleya terminate HANDLE [--yes] [--discard-unflushed]`.
+pub async fn run(
+    args: &TerminateArgs,
+    cli: &Cli,
+    cfg: &ParsedConfig,
+    cancel: &CancellationToken,
+) -> Result<i32> {
+    run_within(args, cli, cfg, cancel, Limits::default()).await
+}
+
+/// [`run`] with other time limits.
+pub async fn run_within(
+    args: &TerminateArgs,
+    cli: &Cli,
+    cfg: &ParsedConfig,
+    cancel: &CancellationToken,
+    limits: Limits,
+) -> Result<i32> {
+    if !args.yes {
+        let question = format!("terminate '{}'?", args.handle);
+        if !confirm_or_cancel(question, cancel).await? {
+            return Err(Error::UserAborted);
+        }
+    }
+    let store = BindingStore::open_default()?;
+    let mut binding = store.resolve(&args.handle)?;
+    if let Some(binding) = &binding {
+        check_scope(binding, cli)?;
+    }
+
+    // A plugin or Node that is missing is found before any Space is unmounted.
+    let provider = resolve_active_provider(cli.provider.as_deref(), cfg)?;
+    let binary = resolve_node_provider_binary(cfg, &provider)?;
+    let (region, profile) = (cli.region.as_deref(), cli.profile.as_deref());
+    let pcfg = build_provider_config(cfg, &provider, region, profile);
+    let mut client = NodeProviderClient::spawn(provider, &binary)?;
+    let target_id = match &binding {
+        Some(binding) => ProviderNodeId::new(&binding.host_id)?,
+        None => resolve_provider_node_id(&mut client, &args.handle, &pcfg, cancel).await?,
+    };
+    if binding.is_none() {
+        // The provider can know a paired Node by a name that is no alias on this host.
+        binding = store.resolve(target_id.as_str())?;
+        if let Some(binding) = &binding {
+            check_scope(binding, cli)?;
+        }
+    }
+
+    if let Some(binding) = &binding {
+        let spaces = spaces_on(binding, args.discard_unflushed)?;
+        let ready = release_spaces(args, cfg, binding, &spaces, limits, cancel).await?;
+        if let Err(kept) = ready {
+            let _ = client.shutdown().await;
+            return Ok(report_kept(&args.handle, kept, limits));
+        }
+    }
+
+    client.terminate(target_id.clone(), pcfg, cancel).await?;
+    let _ = client.shutdown().await;
+    let _ = store.remove(target_id.as_str())?;
+    output::line(format_args!("terminated {target_id}"))?;
+    Ok(0)
+}
+
+fn check_scope(binding: &HostBinding, cli: &Cli) -> Result<()> {
+    match cli.expected_account.as_deref() {
+        Some(expected) if binding.scope != expected => Err(Error::ConfigInvalid {
+            reason: format!(
+                "node scope '{}' does not match expected scope '{expected}'",
+                binding.scope
+            ),
+        }),
+        _ => Ok(()),
+    }
+}
+
+/// Spaces that this host may have attached on the Node.
+fn spaces_on(binding: &HostBinding, discard: bool) -> Result<Vec<SpaceName>> {
+    if binding.state == HostBindingState::Pending {
+        return Ok(Vec::new());
+    }
+    let listed = configured_spaces();
+    if let Err(err) = &listed {
+        output::hint(format_args!(
+            "the Spaces configured on this host cannot be listed: {err}"
+        ));
+        if discard {
+            return Ok(Vec::new());
+        }
+        output::hint("add --discard-unflushed to terminate the Node without unmounting any");
+    }
+    listed
+}
+
+/// Unmount every Space, and settle whether the Node may go although some did not confirm it.
+async fn release_spaces(
+    args: &TerminateArgs,
+    cfg: &ParsedConfig,
+    binding: &HostBinding,
+    spaces: &[SpaceName],
+    limits: Limits,
+    cancel: &CancellationToken,
+) -> Result<std::result::Result<(), Kept>> {
+    let asked = unmount_all(cfg, binding, spaces, limits, cancel).await;
+    let unconfirmed = match asked {
+        Ok(unconfirmed) => unconfirmed,
+        Err(kept) => return Ok(Err(kept)),
+    };
+    assert!(unconfirmed.len() <= spaces.len());
+    if unconfirmed.is_empty() {
+        return Ok(Ok(()));
+    }
+    for Unconfirmed { space, reason, .. } in &unconfirmed {
+        output::hint(format_args!("space '{space}': {reason}"));
+    }
+    if !args.discard_unflushed {
+        let question = loss_question(&args.handle, &unconfirmed);
+        let kept = match ask_within(&question, limits.answer, cancel).await? {
+            Answer::Yes => None,
+            Answer::No => Some(Kept::Declined),
+            Answer::Late => Some(Kept::NoAnswer),
+            Answer::NotAsked => Some(Kept::NotAsked),
+            Answer::Cancelled => Some(Kept::Interrupted),
+        };
+        if let Some(kept) = kept {
+            return Ok(Err(kept));
+        }
+    }
+    Ok(force_all(cfg, binding, &unconfirmed, limits.unmount, cancel).await)
+}
+
+/// Ask every Space to unmount. Returns those that did not confirm it.
+///
+/// The Node does not know a Space while its daemon registers again, for example after a restart
+/// of `kleyad`. So a Space counts as not attached only if that is said twice.
+async fn unmount_all(
+    cfg: &ParsedConfig,
+    binding: &HostBinding,
+    spaces: &[SpaceName],
+    limits: Limits,
+    cancel: &CancellationToken,
+) -> std::result::Result<Vec<Unconfirmed>, Kept> {
+    let limit = limits.unmount;
+    let (mut unconfirmed, absent) = unmount_each(cfg, binding, spaces, limit, cancel).await?;
+    if !absent.is_empty() {
+        tokio::select! {
+            biased;
+            () = cancel.cancelled() => return Err(Kept::Interrupted),
+            () = tokio::time::sleep(limits.recheck) => {}
+        }
+        let (late, _) = unmount_each(cfg, binding, &absent, limit, cancel).await?;
+        unconfirmed.extend(late);
+    }
+    Ok(unconfirmed)
+}
+
+/// Ask Spaces to unmount, one after another. Returns those that did not confirm it, and those
+/// that the Node does not know.
+async fn unmount_each(
+    cfg: &ParsedConfig,
+    binding: &HostBinding,
+    spaces: &[SpaceName],
+    limit: Duration,
+    cancel: &CancellationToken,
+) -> std::result::Result<(Vec<Unconfirmed>, Vec<SpaceName>), Kept> {
+    let (mut unconfirmed, mut absent) = (Vec::new(), Vec::new());
+    let mut lost = (binding.state == HostBindingState::Revoked)
+        .then(|| "the Node was revoked and is not contacted".to_owned());
+    for space in spaces {
+        let outcome = match &lost {
+            Some(reason) => RemoteUnmount::Unconfirmed {
+                reason: reason.clone(),
+                reachable: false,
+            },
+            None => unmount_remote_space(cfg, binding, space, false, limit, cancel)
+                .await
+                .ok_or(Kept::Interrupted)?,
+        };
+        let (reason, reachable) = match outcome {
+            RemoteUnmount::Confirmed => continue,
+            RemoteUnmount::NotAttached => {
+                absent.push(space.clone());
+                continue;
+            }
+            RemoteUnmount::Unconfirmed { reason, reachable } => (reason, reachable),
+        };
+        let mut reason = shortened(&reason);
+        if !reachable {
+            lost.get_or_insert_with(|| "the Node cannot be reached".to_owned());
+            reason.push_str("; it may not be attached there");
+        }
+        unconfirmed.push(Unconfirmed {
+            space: space.clone(),
+            reason,
+            reachable,
+        });
+    }
+    assert!(unconfirmed.len() + absent.len() <= spaces.len());
+    Ok((unconfirmed, absent))
+}
+
+/// Force the unmount of each Space that can still be reached. That stores what it can.
+async fn force_all(
+    cfg: &ParsedConfig,
+    binding: &HostBinding,
+    unconfirmed: &[Unconfirmed],
+    limit: Duration,
+    cancel: &CancellationToken,
+) -> std::result::Result<(), Kept> {
+    for Unconfirmed { space, .. } in unconfirmed.iter().filter(|space| space.reachable) {
+        let outcome = unmount_remote_space(cfg, binding, space, true, limit, cancel)
+            .await
+            .ok_or(Kept::Interrupted)?;
+        if let RemoteUnmount::Unconfirmed { reason, .. } = outcome {
+            let reason = shortened(&reason);
+            output::hint(format_args!(
+                "space '{space}': the unmount could not be forced: {reason}"
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// A Space on the Node can send a reason of any length. It is escaped when it is printed.
+fn shortened(reason: &str) -> String {
+    reason.chars().take(REASON_CHARS_MAX).collect()
+}
+
+fn loss_question(handle: &str, unconfirmed: &[Unconfirmed]) -> String {
+    assert!(!unconfirmed.is_empty());
+    let names: Vec<String> = unconfirmed
+        .iter()
+        .map(|space| format!("'{}'", space.space))
+        .collect();
+    let kind = if names.len() == 1 { "Space" } else { "Spaces" };
+    let names = names.join(", ");
+    format!(
+        "terminate '{handle}' although edits in {kind} {names} may not be stored and would be lost?"
+    )
+}
+
+/// Say that the Node was not terminated, why, and what can be done. Returns the exit code.
+fn report_kept(handle: &str, kept: Kept, limits: Limits) -> i32 {
+    let reason = match kept {
+        Kept::Declined => "the loss of edits was not accepted".to_owned(),
+        Kept::NoAnswer => format!("no answer within {} s", limits.answer.as_secs()),
+        Kept::NotAsked => {
+            "stdin or stderr is not a terminal, so nobody could be asked about lost edits".into()
+        }
+        Kept::Interrupted => "interrupted".to_owned(),
+    };
+    output::hint(format_args!("node '{handle}' was not terminated: {reason}"));
+    output::hint(
+        "repeat the command once the Spaces can unmount, or add --discard-unflushed to accept \
+         that their edits may be lost",
+    );
+    let node = handle.to_owned();
+    code_for(&match kept {
+        Kept::Interrupted => Error::NodeWaitCancelled { node },
+        Kept::Declined | Kept::NoAnswer | Kept::NotAsked => Error::UserAborted,
+    })
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::*;
+
+    fn unconfirmed(names: &[&str]) -> Vec<Unconfirmed> {
+        let space = |name: &&str| Unconfirmed {
+            space: SpaceName::new(*name).unwrap(),
+            reason: String::new(),
+            reachable: true,
+        };
+        names.iter().map(space).collect()
+    }
+
+    #[test]
+    fn the_question_names_the_node_and_every_space() {
+        let one = loss_question("dev", &unconfirmed(&["docs"]));
+        assert!(one.contains("terminate 'dev'") && one.contains("in Space 'docs' may"));
+        let two = loss_question("dev", &unconfirmed(&["docs", "work"]));
+        assert!(two.contains("in Spaces 'docs', 'work' may"), "{two}");
+    }
+
+    #[test]
+    fn long_reasons_from_a_node_are_cut_short() {
+        assert_eq!(shortened("busy\u{1b}[2K"), "busy\u{1b}[2K");
+        for length in [REASON_CHARS_MAX - 1, REASON_CHARS_MAX, REASON_CHARS_MAX + 1] {
+            let printed = shortened(&"ä".repeat(length));
+            assert_eq!(printed.chars().count(), length.min(REASON_CHARS_MAX));
+        }
+    }
+
+    #[test]
+    fn a_kept_node_exits_with_10_or_130() {
+        let limits = Limits::default();
+        assert!(limits.unmount > Duration::from_secs(30));
+        for kept in [Kept::Declined, Kept::NoAnswer, Kept::NotAsked] {
+            assert_eq!(report_kept("dev", kept, limits), 10);
+        }
+        assert_eq!(report_kept("dev", Kept::Interrupted, limits), 130);
+    }
+}

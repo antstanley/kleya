@@ -1,23 +1,37 @@
-#![allow(missing_docs, clippy::unwrap_used)]
+#![allow(missing_docs, clippy::unwrap_used, clippy::panic)]
 
 use kleya_cli::envelope::BinaryUpdateAction;
-use kleya_cli::update::{build_update_plan, release};
+use kleya_cli::update::{build_update_plan, plan::installed_binaries, release};
 use kleya_core::{AlpnName, Blake3Digest, CapabilityName, IpcVersion, IrohEndpointId};
 use kleya_ipc::{
-    capability_socket_path, read_frame, write_frame, BusHello, BusRequest, BusResponse,
-    CapabilityAuthPolicy, CapabilityDescriptor, PrivateUnixListener, KLEYAD_SOCKET_NAME,
+    capability_socket_path, read_frame, write_frame, BusErrorCode, BusHello, BusRequest,
+    BusResponse, CapabilityAuthPolicy, CapabilityDescriptor, CoreErrorCode, CoreFrame, HostBinding,
+    HostBindingState, PrivateUnixListener, RestartMode, KLEYAD_SOCKET_NAME,
 };
-use space_core::model::{
-    Blake3Digest as SpaceDigest, SpaceId, SpaceIpcErrorCode, SpaceIpcRequest, SpaceIpcResponse,
-    SpaceName, WorkspaceName,
+use space_core::{
+    access::AccessReading,
+    crypto::verify_space_manifest,
+    model::{
+        worker::{
+            LeaseFailureReason, NewerSnapshot, PlanSource, RecordFailure, RecordFailureReason,
+            RecoverPlan, RecoveredSource, WorkerRequest, WorkerResponse,
+        },
+        Blake3Digest as SpaceDigest, IrohEndpointId as SpaceEndpoint, SpaceId, SpaceIpcErrorCode,
+        SpaceIpcRequest, SpaceIpcResponse, SpaceManifest, SpaceName, StoreCopyWindow,
+        WorkspaceName,
+    },
 };
 use std::{
     fs,
-    io::Write as _,
+    io::{Read as _, Write as _},
     os::unix::fs::PermissionsExt as _,
     path::{Path, PathBuf},
     process::{Command, Stdio},
+    time::{Duration, Instant},
 };
+
+mod display_text;
+mod terminate;
 
 fn kleya_bin() -> &'static str {
     env!("CARGO_BIN_EXE_kleya")
@@ -185,7 +199,7 @@ async fn cap_list_and_daemon_status_talk_to_kleyad_sock() {
     };
 
     let server = tokio::spawn(async move {
-        let mut s = listener.accept().await.unwrap();
+        let mut s = listener.accept().await;
         let _hello: BusHello = read_frame(&mut s).await.unwrap();
         let req: BusRequest = read_frame(&mut s).await.unwrap();
         assert_eq!(req, BusRequest::ListCapabilities);
@@ -238,7 +252,7 @@ async fn space_status_sign_commit_and_exit_code_75_on_fenced_lease() {
 
     let server = tokio::spawn(async move {
         // Call 1: Status
-        let mut s1 = listener.accept().await.unwrap();
+        let mut s1 = listener.accept().await;
         let req1: SpaceIpcRequest = read_frame(&mut s1).await.unwrap();
         assert!(matches!(req1, SpaceIpcRequest::Status { .. }));
         write_frame(
@@ -256,7 +270,7 @@ async fn space_status_sign_commit_and_exit_code_75_on_fenced_lease() {
         .unwrap();
 
         // Call 2: SignCommit
-        let mut s2 = listener.accept().await.unwrap();
+        let mut s2 = listener.accept().await;
         let req2: SpaceIpcRequest = read_frame(&mut s2).await.unwrap();
         assert!(matches!(req2, SpaceIpcRequest::SignCommit { .. }));
         write_frame(
@@ -272,7 +286,7 @@ async fn space_status_sign_commit_and_exit_code_75_on_fenced_lease() {
         .unwrap();
 
         // Call 3: WsAttach returns Fenced -> CLI must exit with status 75!
-        let mut s3 = listener.accept().await.unwrap();
+        let mut s3 = listener.accept().await;
         let req3: SpaceIpcRequest = read_frame(&mut s3).await.unwrap();
         assert!(matches!(req3, SpaceIpcRequest::WsAttach { .. }));
         write_frame(
@@ -351,42 +365,173 @@ async fn space_status_sign_commit_and_exit_code_75_on_fenced_lease() {
     assert_eq!(fenced_out.status.code(), Some(75));
 }
 
-#[test]
-fn multi_binary_update_plan_stages_mounted_spaced() {
-    let tmp = tempfile::tempdir_in("/tmp").unwrap();
-    let bin_dir = tmp.path().join("bin");
-    fs::create_dir(&bin_dir).unwrap();
-    for name in ["kleya", "kleyad", "kleya-spaced", "kleya-node-aws"] {
-        fs::write(bin_dir.join(name), b"stub").unwrap();
+#[tokio::test]
+async fn multi_binary_update_plan_stages_mounted_spaced() {
+    let (_tmp, bin_dir, _run_dir, _cfg_path) = setup_env_dir();
+    let old = ["kleya", "kleyad", "kleya-spaced"];
+    for name in old {
+        write_exec(&bin_dir.join(name), &format!("echo {name} 0.1.0"));
     }
+    write_exec(&bin_dir.join("kleya-node-aws"), "echo kleya-node-aws 0.2.0");
     let target = "aarch64-apple-darwin";
     let digest = "a".repeat(64);
-    let sums = format!(
-        "{digest}  kleya-cli-{target}.tar.xz\n\
-         {digest}  kleyad-{target}.tar.xz\n\
-         {digest}  kleya-spaced-{target}.tar.xz\n\
-         {digest}  kleya-node-aws-{target}.tar.xz\n"
-    );
+    let archives = [
+        "kleya-cli-aarch64-apple-darwin.tar.xz",
+        "kleya-daemon-aarch64-apple-darwin.tar.xz",
+        "space-daemon-aarch64-apple-darwin.tar.xz",
+    ];
+    let sums = archives.map(|name| format!("{digest}  {name}\n")).concat();
+    let asset = |name: &str| release::Asset {
+        name: name.into(),
+        url: "https://host/x".into(),
+        size: 1,
+    };
     let rel = release::Release {
         tag: "v0.2.0".into(),
         version: release::version("0.2.0").unwrap(),
         prerelease: false,
-        assets: Vec::new(),
+        assets: archives.map(asset).to_vec(),
     };
     let now = release::version("0.1.0").unwrap();
-    let plan = build_update_plan(&now, &rel, &sums, target, Some(&bin_dir), true).unwrap();
-    assert_eq!(plan.entries.len(), 4);
-    let spaced = plan
+    let installed = installed_binaries(&bin_dir, &rel.version).await.unwrap();
+    let plan = build_update_plan(&now, &rel, &sums, target, &installed, true).unwrap();
+    let entries: Vec<_> = plan
         .entries
         .iter()
-        .find(|e| e.binary == "kleya-spaced")
+        .map(|e| (e.binary.as_str(), e.action, e.blake3.is_some()))
+        .collect();
+    assert_eq!(
+        entries,
+        [
+            ("kleya", BinaryUpdateAction::Replace, true),
+            ("kleyad", BinaryUpdateAction::Replace, true),
+            ("kleya-spaced", BinaryUpdateAction::StageOnly, true),
+            // Current already, so its archive need not be in the release.
+            ("kleya-node-aws", BinaryUpdateAction::Unchanged, false),
+        ]
+    );
+    let named: Vec<_> = plan.entries.iter().map(|e| e.archive.as_str()).collect();
+    assert_eq!(named[..3], archives);
+}
+
+/// Run `kleya` with a release server that cannot be reached.
+fn offline(run_dir: &Path, cfg_path: &Path, args: &[&str]) -> (Option<i32>, String, String) {
+    let out = Command::new(kleya_bin())
+        .env("HOME", run_dir.parent().unwrap())
+        .env("KLEYA_RUNTIME_DIR", run_dir)
+        .env("KLEYA_UPDATE_API_URL", "https://127.0.0.1:1")
+        .args(["--config", cfg_path.to_str().unwrap()])
+        .args(args)
+        .stdin(Stdio::null())
+        .output()
         .unwrap();
-    assert_eq!(spaced.action, BinaryUpdateAction::StageOnly);
-    let kleyad = plan.entries.iter().find(|e| e.binary == "kleyad").unwrap();
-    assert_eq!(kleyad.action, BinaryUpdateAction::Replace);
-    let _ = (
-        Blake3Digest::new(digest).unwrap(),
-        IrohEndpointId::new("b".repeat(64)).unwrap(),
+    let text = |bytes: Vec<u8>| String::from_utf8(bytes).unwrap();
+    (out.status.code(), text(out.stdout), text(out.stderr))
+}
+
+#[test]
+fn an_update_is_reported_only_for_a_binary_that_was_replaced() {
+    let (_tmp, bin_dir, run_dir, cfg_path) = setup_env_dir();
+    let run = |args: &[&str]| offline(&run_dir, &cfg_path, args);
+    let now = env!("CARGO_PKG_VERSION");
+    for (binary, update, enable) in [
+        (
+            "kleya-spaced",
+            &["cap", "update", "spaces"][..],
+            Some(&["cap", "enable", "spaces"][..]),
+        ),
+        (
+            "kleya-node-aws",
+            &["node", "provider", "update", "aws"][..],
+            None,
+        ),
+    ] {
+        let path = bin_dir.join(binary);
+        write_exec(&path, &format!("echo {binary} {now}"));
+        for args in std::iter::once(update).chain(enable) {
+            let (code, out, err) = run(args);
+            assert_eq!(code, Some(0), "{args:?} {err}");
+            assert!(out.contains(&format!("already at {now}")), "{out}");
+        }
+        // Another version has to be fetched, and that fails.
+        write_exec(&path, &format!("echo {binary} 0.0.1"));
+        let before = fs::read(&path).unwrap();
+        for args in std::iter::once(update).chain(enable) {
+            let (code, out, err) = run(args);
+            assert_eq!(code, Some(74), "{args:?} {err}");
+            assert_eq!(out, "", "{args:?}");
+            assert!(!err.contains("updated"), "{err}");
+        }
+        assert_eq!(fs::read(&path).unwrap(), before);
+        fs::remove_file(&path).unwrap();
+    }
+    assert_eq!(fs::read_dir(&bin_dir).unwrap().count(), 0);
+}
+
+#[test]
+fn a_binary_kleya_does_not_publish_is_never_installed_or_updated() {
+    let (_tmp, bin_dir, run_dir, cfg_path) = setup_env_dir();
+    let run = |args: &[&str]| offline(&run_dir, &cfg_path, args);
+    for args in [
+        &["cap", "update", "other"][..],
+        &["cap", "enable", "other"],
+        &["cap", "update", "other", "--node", "studio"],
+        // `kleya-noded` is the daemon of `nodes`.
+        &["cap", "enable", "node"],
+        &["cap", "update", "node"],
+        &["node", "provider", "update", "other"],
+        &["node", "provider", "enable", "other"],
+    ] {
+        let (code, out, err) = run(args);
+        assert_eq!(code, Some(2), "{args:?} {err}");
+        assert_eq!(out, "", "{args:?}");
+    }
+    // One that is present is trust-checked by `enable` and left as it is.
+    let other = bin_dir.join("kleya-otherd");
+    write_exec(&other, "exit 1");
+    let (code, out, err) = run(&["cap", "enable", "other"]);
+    assert_eq!(code, Some(0), "{err}");
+    assert!(out.contains("third-party"), "{out}");
+    assert_eq!(run(&["cap", "update", "other"]).0, Some(2));
+    fs::set_permissions(&other, fs::Permissions::from_mode(0o777)).unwrap();
+    assert_eq!(run(&["cap", "enable", "other"]).0, Some(74));
+    // Without a name, it is skipped with a note.
+    write_exec(&bin_dir.join("kleya-node-other"), "exit 1");
+    let (code, out, err) = run(&["node", "provider", "update"]);
+    assert_eq!((code, out.as_str()), (Some(0), ""), "{err}");
+    assert!(err.contains("skipped kleya-node-other"), "{err}");
+    fs::write(
+        &cfg_path,
+        format!(
+            "[capabilities]\nenabled = [\"other\"]\nbin_dir = \"{}\"\n",
+            bin_dir.display()
+        ),
+    )
+    .unwrap();
+    let (code, out, err) = run(&["cap", "update"]);
+    assert_eq!((code, out.as_str()), (Some(0), ""), "{err}");
+    assert!(err.contains("skipped capability 'other'"), "{err}");
+}
+
+#[test]
+fn cap_list_does_not_show_the_binary_of_nodes_as_that_of_node() {
+    let (_tmp, bin_dir, run_dir, cfg_path) = setup_env_dir();
+    write_exec(&bin_dir.join("kleya-noded"), "exit 1");
+    let config = fs::read_to_string(&cfg_path).unwrap();
+    fs::write(&cfg_path, config.replace("\"spaces\"", "\"node\"")).unwrap();
+    let (code, out, err) = offline(&run_dir, &cfg_path, &["cap", "list", "--json"]);
+    assert_eq!(code, Some(0), "{err}");
+    let listed: serde_json::Value = serde_json::from_str(&out).unwrap();
+    let installed: Vec<_> = listed["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|item| (item["capability"].as_str().unwrap(), &item["installed"]))
+        .map(|(cap, installed)| (cap, installed.as_bool().unwrap()))
+        .collect();
+    assert_eq!(
+        installed,
+        [("node", false), ("nodes", true), ("spaces", false)]
     );
 }
 
@@ -477,12 +622,31 @@ done
     );
 }
 
+/// The units of a Node whose `kleyad` may change none of them.
+struct NoUnits;
+
+#[async_trait::async_trait]
+impl kleya_daemon::supervision::UnitController for NoUnits {
+    async fn restart(&self, _: &CapabilityName, _: &str) -> kleya_core::Result<()> {
+        Err(std::io::Error::other("no unit may be restarted").into())
+    }
+    async fn is_running(&self, _: &CapabilityName, _: &str) -> kleya_core::Result<bool> {
+        Ok(false)
+    }
+    async fn enable(&self, _: &CapabilityName, _: &str) -> kleya_core::Result<()> {
+        Err(std::io::Error::other("no unit may be enabled").into())
+    }
+    async fn disable(&self, _: &CapabilityName, _: &str) -> kleya_core::Result<()> {
+        Err(std::io::Error::other("no unit may be disabled").into())
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[allow(clippy::too_many_lines)]
 async fn full_cli_to_kleyad_to_noded_loopback_e2e() {
     use kleya_cli::node::manual_enroll_nonce;
     use kleya_core::{remote::Enrollment, PluginName};
-    use kleya_daemon::core_session::DaemonCoreHandler;
+    use kleya_daemon::{core_session::DaemonCoreHandler, supervision::CapabilitySupervisor};
     use kleya_ipc::{HostBinding, HostBindingState, NodeKind};
     use kleya_net::{
         identity::{save_host_binding, HostIdentity},
@@ -494,7 +658,8 @@ async fn full_cli_to_kleyad_to_noded_loopback_e2e() {
     use std::{net::SocketAddr, sync::Arc, time::Duration};
     use tokio_util::sync::CancellationToken;
 
-    let (tmp, _bin_dir, ctrl_run, cfg_path) = setup_env_dir();
+    let (tmp, bin_dir, ctrl_run, cfg_path) = setup_env_dir();
+    let local_noded = bin_dir.join("kleya-noded");
     let ctrl_state = tmp.path().join("ctrl-state");
     let node_state = tmp.path().join("node-state");
     let node_run = tmp.path().join("node-run");
@@ -555,11 +720,17 @@ async fn full_cli_to_kleyad_to_noded_loopback_e2e() {
         pairing_key: None,
         enrollment: Enrollment::Fingerprint,
         state: HostBindingState::Pending,
+        revoke_acknowledged: false,
     };
     save_host_binding(&pending_node_binding, &node_state.join("binding.json")).unwrap();
 
     let ctrl_handler = Arc::new(DaemonCoreHandler::new(ctrl_state));
-    let node_handler = Arc::new(DaemonCoreHandler::new(node_state));
+    let mut node_handler = DaemonCoreHandler::new(node_state);
+    let node_bin = tmp.path().join("node-bin");
+    kleya_net::storage::private_dir(&node_bin).unwrap();
+    let supervisor = CapabilitySupervisor::new(node_bin.clone(), Arc::new(NoUnits));
+    node_handler.supervisor = Some(Arc::new(supervisor));
+    let node_handler = Arc::new(node_handler);
 
     let ctrl_server =
         BusServer::bind(&ctrl_run, Arc::clone(&ctrl_router), Some(ctrl_handler)).unwrap();
@@ -674,6 +845,50 @@ async fn full_cli_to_kleyad_to_noded_loopback_e2e() {
         let caps_json: serde_json::Value = serde_json::from_slice(&caps.stdout).unwrap();
         assert_eq!(caps_json["items"][0]["capability"], "nodes");
         assert_eq!(caps_json["items"][0]["alpn"], "kleya/node/1");
+
+        // 4b. Without a local binary, `cap update --node` sends nothing and `cap enable --node`
+        // says that none was pushed. Neither reports an update.
+        let update = run_cli(&[], &["cap", "update", "nodes", "--node", "studio"], None);
+        let said = String::from_utf8_lossy(&update.stderr);
+        assert_eq!(update.status.code(), Some(2), "{said}");
+        assert!(said.contains("nothing was sent to studio"), "{said}");
+        assert_eq!(update.stdout, b"");
+        let enable = run_cli(&[], &["cap", "enable", "nodes", "--node", "studio"], None);
+        let said = String::from_utf8_lossy(&enable.stderr);
+        assert!(said.contains("no binary was pushed to studio"), "{said}");
+        // Nor is one that the Node could not run.
+        write_exec(&local_noded, "exit 0");
+        fs::write(&local_noded, b"not an executable").unwrap();
+        let update = run_cli(&[], &["cap", "update", "nodes", "--node", "studio"], None);
+        let said = String::from_utf8_lossy(&update.stderr);
+        assert_eq!(update.status.code(), Some(2), "{said}");
+        assert!(said.contains("operating system"), "{said}");
+        fs::remove_file(&local_noded).unwrap();
+
+        // 4c. A new `kleya-spaced` is only put in place. No unit has to be enabled for it.
+        let enable_spaces = ["cap", "enable", "spaces", "--node", "studio"];
+        let enable = run_cli(&[], &enable_spaces, None);
+        let said = String::from_utf8_lossy(&enable.stderr);
+        assert_eq!(enable.status.code(), Some(74), "{said}");
+        assert!(said.contains("kleya-spaced is not installed on that host"), "{said}");
+        let (ours, theirs) = (bin_dir.join("kleya-spaced"), node_bin.join("kleya-spaced"));
+        for (action, version, done) in [
+            ("enable", "exit 1", "enabled capability 'spaces' on studio\n"),
+            ("update", "exit 2", "updated capability 'spaces' on studio\n"),
+        ] {
+            write_exec(&ours, version);
+            let out = run_cli(&[], &["cap", action, "spaces", "--node", "studio"], None);
+            let said = String::from_utf8_lossy(&out.stderr);
+            assert_eq!(out.status.code(), Some(0), "{action}: {said}");
+            assert_eq!(String::from_utf8_lossy(&out.stdout), done);
+            assert_eq!(fs::read(&theirs).unwrap(), fs::read(&ours).unwrap());
+        }
+        fs::remove_file(&ours).unwrap();
+        // It stays enabled without another push.
+        let enable = run_cli(&[], &enable_spaces, None);
+        let said = String::from_utf8_lossy(&enable.stderr);
+        assert_eq!(enable.status.code(), Some(0), "{said}");
+        assert!(said.contains("no binary was pushed to studio"), "{said}");
 
         // 5. `--expected-account` scope pinning rejects mismatched scope with exit code 2.
         let bad_scope = run_cli(
@@ -817,19 +1032,42 @@ async fn full_cli_to_kleyad_to_noded_loopback_e2e() {
         assert_eq!(fs::read(&dst_file).unwrap(), payload);
         assert!(!part_file.exists());
 
-        // 10. `kleya node revoke` permanently revokes the binding on both sides.
-        let rev = run_cli(&[], &["node", "revoke", "studio"], None);
-        assert!(
-            rev.status.success(),
-            "revoke stderr={}",
-            String::from_utf8_lossy(&rev.stderr)
-        );
-        let after_rev = run_cli(
-            &[],
+        // 9b. What a process on the Node writes arrives as it is.
+        let kleya = |args: &[&str]| {
+            let mut cmd = Command::new(kleya_bin());
+            cmd.env("HOME", &home)
+                .env("KLEYA_RUNTIME_DIR", &ctrl_run)
+                .env("KLEYA_PEER_DIRECT_ADDRS", &direct_addrs_env)
+                .env("KLEYA_ALLOW_REVISION_MISMATCH", "1")
+                .args(["--config", &cfg_str])
+                .args(args)
+                .stdin(Stdio::null());
+            cmd
+        };
+        display_text::streams::check(&kleya, &node_home, &work_dir);
+
+        // 10. `kleya node revoke` revokes the binding here and then on the Node. Once the Node
+        // has acknowledged, repeating the command tells it nothing.
+        let mut lines = String::from("revoked node 'studio' (closed 1 sessions)\n");
+        for _ in 0..2 {
+            let rev = run_cli(&[], &["node", "revoke", "studio"], None);
+            let said = String::from_utf8_lossy(&rev.stderr);
+            assert_eq!(rev.status.code(), Some(0), "revoke stderr={said}");
+            assert!(!said.contains("Space grants"), "{said}");
+            lines.push_str("node acknowledged the revocation\n");
+            assert_eq!(String::from_utf8_lossy(&rev.stdout), lines);
+            lines = "revoked node 'studio' (closed 0 sessions)\n".into();
+        }
+        let blocked: [&[&str]; 2] = [
             &["node", "exec", "studio", "--", "/bin/echo", "blocked"],
-            None,
-        );
-        assert!(!after_rev.status.success());
+            &["space", "attach", "demo", "--node", "studio"],
+        ];
+        for args in blocked {
+            let after_rev = run_cli(&[], args, None);
+            let said = String::from_utf8_lossy(&after_rev.stderr);
+            assert_eq!(after_rev.status.code(), Some(2), "{said}");
+            assert!(said.contains("revoked on this host"), "{said}");
+        }
     })
     .await
     .unwrap();
@@ -840,4 +1078,798 @@ async fn full_cli_to_kleyad_to_noded_loopback_e2e() {
     let _ = node_srv_task.await;
     close_endpoint(&ctrl_ep).await;
     close_endpoint(&node_ep).await;
+}
+
+/// One Space whose `kleya-spaced worker` is a script that logs requests and gives set replies.
+struct RecoverHost {
+    tmp: tempfile::TempDir,
+    cfg_path: PathBuf,
+    manifest: SpaceManifest,
+}
+
+const MARK: &str = "7:1760000000:abababababababababababababababababababababababababababababababab";
+
+impl RecoverHost {
+    fn new() -> Self {
+        let (tmp, bin_dir, _run_dir, cfg_path) = setup_env_dir();
+        let dir = tmp.path().display().to_string();
+        write_exec(
+            &bin_dir.join("kleya-spaced"),
+            &format!(
+                r#"request=$(cat)
+case "$request" in
+  '{{"kind":"access-read"'*) cat '{dir}/access'; exit ;;
+esac
+printf '%s\n' "$request" >> '{dir}/requests'
+case "$request" in
+  '{{"kind":"init"'*) echo '{{"kind":"ok"}}' ;;
+  '{{"kind":"recover-check"'*) cat '{dir}/check' ;;
+  '{{"kind":"recover-copied"'*) cat '{dir}/copied' ;;
+  '{{"kind":"recover-lease"'*'"apply":null}}') cat '{dir}/plan' ;;
+  '{{"kind":"recover-lease"'*) cat '{dir}/lease' ;;
+esac"#
+            ),
+        );
+        let output = kleya_in(
+            &tmp,
+            &cfg_path,
+            &["init", "alpha", "--bucket", "test-bucket"],
+        )
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        let mut requests = requests_in(&tmp);
+        let Some(WorkerRequest::Init { manifest, .. }) = requests.pop() else {
+            panic!("expected one init request");
+        };
+        fs::remove_file(tmp.path().join("requests")).unwrap();
+        let host = Self {
+            tmp,
+            cfg_path,
+            manifest: *manifest,
+        };
+        host.reply("access", &first_generation());
+        host
+    }
+
+    fn reply(&self, file: &str, response: &WorkerResponse) {
+        let encoded = serde_json::to_vec(response).unwrap();
+        fs::write(self.tmp.path().join(file), encoded).unwrap();
+    }
+
+    fn report(
+        &self,
+        failures: &[(&str, RecordFailureReason)],
+        window: Option<StoreCopyWindow>,
+    ) -> WorkerResponse {
+        let failure = |(key, reason): &(&str, RecordFailureReason)| RecordFailure {
+            key: (*key).to_owned(),
+            reason: *reason,
+        };
+        WorkerResponse::RecoverReport {
+            records_checked: 5,
+            failures: failures.iter().map(failure).collect(),
+            failures_total: failures.len() as u64,
+            proposed_window: window,
+            manifest: Box::new(self.manifest.clone()),
+            manifest_etag: "\"etag-1\"".into(),
+        }
+    }
+
+    /// Run `kleya space recover alpha <args>`, answering on a terminal if there is an answer.
+    /// Returns the exit code, stdout, stderr and the requests that reached the worker.
+    fn recover(
+        &self,
+        args: &[&str],
+        answer: Option<&str>,
+    ) -> (i32, String, String, Vec<WorkerRequest>) {
+        let args = [&["recover", "alpha"], args].concat();
+        let mut command = kleya_in(&self.tmp, &self.cfg_path, &args);
+        let mut terminal = None;
+        command.stdin(Stdio::null());
+        if let Some(answer) = answer {
+            let pty = nix::pty::openpty(None, None).unwrap();
+            command.stdin(Stdio::from(pty.slave));
+            let mut master = fs::File::from(pty.master);
+            master.write_all(answer.as_bytes()).unwrap();
+            terminal = Some(master);
+        }
+        let output = command.output().unwrap();
+        drop(terminal);
+        let requests = requests_in(&self.tmp);
+        let _ = fs::remove_file(self.tmp.path().join("requests"));
+        (
+            output.status.code().unwrap(),
+            String::from_utf8(output.stdout).unwrap(),
+            String::from_utf8(output.stderr).unwrap(),
+            requests,
+        )
+    }
+}
+
+/// Answer to `access-read` for a Space without an access record.
+fn first_generation() -> WorkerResponse {
+    WorkerResponse::AccessState(Box::new(AccessReading {
+        records: vec![],
+        etag: None,
+        store_time: 1_760_000_000,
+        members: vec![],
+        members_total: 0,
+        undelivered: vec![],
+        undelivered_total: 0,
+        leases: vec![],
+    }))
+}
+
+fn kleya_in(tmp: &tempfile::TempDir, cfg_path: &Path, args: &[&str]) -> Command {
+    let mut command = Command::new(kleya_bin());
+    command
+        .env("HOME", tmp.path())
+        .env("KLEYA_RUNTIME_DIR", tmp.path().join("run"))
+        .env("KLEYA_SPACES_DIR", tmp.path().join("spaces"))
+        .args(["--config", cfg_path.to_str().unwrap(), "space"])
+        .args(args);
+    command
+}
+
+fn requests_in(tmp: &tempfile::TempDir) -> Vec<WorkerRequest> {
+    let Ok(text) = fs::read_to_string(tmp.path().join("requests")) else {
+        return Vec::new();
+    };
+    let lines = text.lines();
+    lines.map(|l| serde_json::from_str(l).unwrap()).collect()
+}
+
+const COPIED: StoreCopyWindow = StoreCopyWindow {
+    copied_after: 1_760_000_000,
+    copied_before: 1_760_000_600,
+};
+
+#[test]
+fn space_recover_checks_records_and_exits_1_if_any_fails() {
+    let host = RecoverHost::new();
+    host.reply("check", &host.report(&[], None));
+    let (code, out, _, requests) = host.recover(&[], None);
+    assert_eq!(code, 0);
+    assert!(out.contains("records_checked=5 failures=0"), "{out}");
+    assert!(matches!(requests[..], [WorkerRequest::RecoverCheck { .. }]));
+
+    let failures = [("leases/ws-ab.sealed", RecordFailureReason::RolledBack)];
+    host.reply("check", &host.report(&failures, None));
+    let (code, out, _, _) = host.recover(&[], None);
+    assert_eq!(code, 1);
+    assert!(
+        out.contains("reason=rolled-back key=leases/ws-ab.sealed"),
+        "{out}"
+    );
+
+    let refused = WorkerResponse::Error {
+        code: SpaceIpcErrorCode::Invalid,
+        reason: "Space 'alpha' has no manifest.sealed".into(),
+    };
+    host.reply("check", &refused);
+    assert_eq!(host.recover(&[], None).0, 2);
+}
+
+#[test]
+fn space_recover_copied_signs_a_window_only_after_consent() {
+    let host = RecoverHost::new();
+    // Nothing fails because of time: no question, and the exit code of the plain check.
+    host.reply("check", &host.report(&[], None));
+    let (code, _, err, requests) = host.recover(&["--copied"], None);
+    assert_eq!((code, requests.len()), (0, 1), "{err}");
+    assert!(!err.contains("[y/N]"), "{err}");
+    let grant = ("peers/ab.sealed", RecordFailureReason::Grant);
+    host.reply("check", &host.report(&[grant], None));
+    let (code, _, _, requests) = host.recover(&["--copied"], None);
+    assert_eq!((code, requests.len()), (1, 1));
+
+    let time = ("roots/coord.sealed", RecordFailureReason::Time);
+    host.reply("check", &host.report(&[time], Some(COPIED)));
+    host.reply("copied", &WorkerResponse::Ok);
+    for answer in [None, Some("n\n"), Some("\n")] {
+        let (code, _, _, requests) = host.recover(&["--copied"], answer);
+        assert_eq!((code, requests.len()), (10, 1), "{answer:?}");
+    }
+    let (code, out, err, mut requests) = host.recover(&["--copied"], Some("y\n"));
+    assert_eq!((code, requests.len()), (0, 2), "{err}");
+    assert!(out.contains("from=2025-10-09T08:53:20Z"), "{out}");
+    assert!(err.contains("1 of the listed records"), "{err}");
+    let Some(WorkerRequest::RecoverCopied {
+        config,
+        subkeys,
+        manifest,
+        if_match,
+    }) = requests.pop()
+    else {
+        panic!("expected recover-copied");
+    };
+    assert_eq!(if_match, "\"etag-1\"");
+    assert_eq!(manifest.store_copies, [COPIED]);
+    verify_space_manifest(&manifest, &config.space_id, &subkeys.domain_keys).unwrap();
+
+    host.reply("copied", &host.report(&[grant], None));
+    let (code, out, _, _) = host.recover(&["--copied"], Some("y\n"));
+    assert_eq!(code, 1);
+    assert!(out.contains("reason=grant key=peers/ab.sealed"), "{out}");
+}
+
+fn lease_plan(source: PlanSource) -> RecoverPlan {
+    let restores = !matches!(source, PlanSource::Empty | PlanSource::None);
+    let author = SpaceEndpoint::from_bytes([0x3f; 32]);
+    RecoverPlan {
+        workspace: WorkspaceName::new("agent-1").unwrap(),
+        reason: LeaseFailureReason::Incomplete,
+        source,
+        base_snapshot: restores.then(|| SpaceDigest::hash(b"snapshot")),
+        base_epoch: restores.then_some(6),
+        base_created_at: restores.then_some(1_760_000_000),
+        base_author: restores.then_some(author),
+        newer: None,
+        lost_from: Some(SpaceDigest::hash(b"damaged")),
+        lost_epoch: Some(7),
+        lost_created_at: Some(1_760_003_600),
+        lost_files: vec!["repo/src/main.rs".into()],
+        lost_files_total: 2,
+        lost_digest: Some(SpaceDigest::hash(b"paths")),
+        lease_etag: Some("\"etag-7\"".into()),
+    }
+}
+
+fn plan_reply(plan: &RecoverPlan) -> WorkerResponse {
+    WorkerResponse::RecoverPlan(Box::new(plan.clone()))
+}
+
+#[test]
+fn space_recover_ws_carries_out_only_the_plan_that_was_confirmed() {
+    let host = RecoverHost::new();
+    let plan = lease_plan(PlanSource::Store);
+    host.reply("plan", &plan_reply(&plan));
+    let recovered = WorkerResponse::LeaseRecovered {
+        workspace: WorkspaceName::new("agent-1").unwrap(),
+        epoch: 8,
+        root_snapshot: SpaceDigest::hash(b"snapshot"),
+        source: RecoveredSource::Store,
+        files_left_out: 0,
+    };
+    host.reply("lease", &recovered);
+    let args = ["--ws", "agent-1", "--mark", MARK];
+    let loss = ["--ws", "agent-1", "--accept-loss"];
+    for (args, answer) in [
+        (&args[..], None),
+        (&args[..], Some("no\n")),
+        (&loss[..], None),
+        (&loss[..], Some("\n")),
+    ] {
+        let (code, _, err, requests) = host.recover(args, answer);
+        assert_eq!((code, requests.len()), (10, 1), "{args:?}: {err}");
+        assert!(err.contains("fails: incomplete"), "{err}");
+    }
+
+    let (code, out, err, requests) = host.recover(&args, Some("yes\n"));
+    assert_eq!(code, 0, "{err}");
+    assert!(
+        out.contains("epoch=8") && out.contains("source=store files_left_out=0"),
+        "{out}"
+    );
+    assert!(err.contains("  repo/src/main.rs\n  and 1 more\n"), "{err}");
+    assert!(err.contains("(epoch 6, written by 3f3f…3f)?"), "{err}");
+    assert!(err.contains("[y/N]"), "{err}");
+    let mut confirmed = Vec::new();
+    let mut signers = Vec::new();
+    for request in requests {
+        let WorkerRequest::RecoverLease {
+            authority,
+            mark,
+            accept_loss,
+            apply,
+            ..
+        } = request
+        else {
+            panic!("expected recover-lease");
+        };
+        assert_eq!(
+            (mark.unwrap().to_string().as_str(), accept_loss),
+            (MARK, false)
+        );
+        assert_eq!(authority.workspace.as_str(), "agent-1");
+        let grant = &authority.grant;
+        let limited_to = grant.workspaces.iter().map(WorkspaceName::as_str);
+        assert_eq!(limited_to.collect::<Vec<_>>(), ["agent-1"]);
+        assert_eq!(grant.expires_at - grant.issued_at, 14_400);
+        signers.push(grant.member_public_key.clone());
+        confirmed.push(apply);
+    }
+    assert_eq!(confirmed, [None, Some(plan.confirmed())]);
+    // The operator may take longer to answer than a grant lasts, so each run has its own.
+    assert_ne!(signers[0], signers[1]);
+}
+
+#[test]
+fn space_recover_ws_exits_0_if_the_lease_passes_and_74_if_nothing_can_be_decided() {
+    let host = RecoverHost::new();
+    host.reply("plan", &WorkerResponse::Ok);
+    let (code, out, err, requests) = host.recover(&["--ws", "agent-1"], None);
+    assert_eq!((code, requests.len()), (0, 1), "{err}");
+    assert!(out.contains("nothing changed"), "{out}");
+    assert!(!err.contains("[y/N]"), "{err}");
+
+    let failed = |reason: &str| WorkerResponse::Error {
+        code: SpaceIpcErrorCode::Io,
+        reason: reason.into(),
+    };
+    host.reply("plan", &failed("listing of 'packlets/' timed out"));
+    let (code, _, err, requests) = host.recover(&["--ws", "agent-1"], Some("y\n"));
+    assert_eq!((code, requests.len()), (74, 1), "{err}");
+    assert!(err.contains("'packlets/' timed out"), "{err}");
+
+    // The bucket changes while the question is open.
+    host.reply("plan", &plan_reply(&lease_plan(PlanSource::Other)));
+    host.reply("lease", &failed("nothing was changed: the stored lease"));
+    let (code, _, err, requests) = host.recover(&["--ws", "agent-1"], Some("y\n"));
+    assert_eq!((code, requests.len()), (74, 2), "{err}");
+    assert!(err.contains("nothing was changed"), "{err}");
+}
+
+/// The question may stay open for hours, so it must be possible to leave it with Ctrl-C.
+#[test]
+fn space_recover_questions_end_with_an_interrupt() {
+    let host = RecoverHost::new();
+    host.reply("plan", &plan_reply(&lease_plan(PlanSource::Other)));
+    let time = ("roots/coord.sealed", RecordFailureReason::Time);
+    host.reply("check", &host.report(&[time], Some(COPIED)));
+    for args in [&["--ws", "agent-1"][..], &["--copied"][..]] {
+        let args = [&["recover", "alpha"], args].concat();
+        let pty = nix::pty::openpty(None, None).unwrap();
+        let mut command = kleya_in(&host.tmp, &host.cfg_path, &args);
+        command.stdin(Stdio::from(pty.slave));
+        command.stdout(Stdio::null()).stderr(Stdio::piped());
+        let mut child = command.spawn().unwrap();
+        let mut stderr = child.stderr.take().unwrap();
+        let (mut shown, mut byte) = (String::new(), [0]);
+        while !shown.ends_with("[y/N] ") {
+            assert_eq!(stderr.read(&mut byte).unwrap(), 1, "{shown}");
+            shown.push(char::from(byte[0]));
+        }
+        let pid = nix::unistd::Pid::from_raw(i32::try_from(child.id()).unwrap());
+        nix::sys::signal::kill(pid, nix::sys::signal::Signal::SIGINT).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(20);
+        let status = loop {
+            if let Some(status) = child.try_wait().unwrap() {
+                break status;
+            }
+            if Instant::now() > deadline {
+                child.kill().unwrap();
+                child.wait().unwrap();
+                panic!("{args:?} still waits for an answer");
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        };
+        assert_eq!(status.code(), Some(10), "{args:?}");
+        assert_eq!(requests_in(&host.tmp).len(), 1, "{args:?}");
+        fs::remove_file(host.tmp.path().join("requests")).unwrap();
+        drop(pty.master);
+    }
+}
+
+#[test]
+fn space_recover_ws_exits_1_if_no_complete_snapshot_is_left() {
+    let host = RecoverHost::new();
+    host.reply("plan", &plan_reply(&lease_plan(PlanSource::None)));
+    let (code, out, err, requests) = host.recover(&["--ws", "agent-1"], Some("y\n"));
+    assert_eq!((code, requests.len()), (1, 1), "{err}");
+    assert!(out.contains("  repo/src/main.rs\n  and 1 more\n"), "{out}");
+    assert!(!err.contains("[y/N]"), "{err}");
+
+    host.reply("plan", &plan_reply(&lease_plan(PlanSource::Empty)));
+    let args = ["--ws", "agent-1", "--accept-loss"];
+    let (code, _, err, requests) = host.recover(&args, Some("n\n"));
+    assert_eq!((code, requests.len()), (10, 1), "{err}");
+    assert!(err.contains("The workspace will be empty."), "{err}");
+    let asked_for_loss = |request: &WorkerRequest| {
+        matches!(
+            request,
+            WorkerRequest::RecoverLease {
+                accept_loss: true,
+                ..
+            }
+        )
+    };
+    assert!(requests.iter().all(asked_for_loss));
+}
+
+#[test]
+fn space_recover_ws_prints_a_mark_that_can_be_used_as_printed() {
+    let host = RecoverHost::new();
+    let mut plan = lease_plan(PlanSource::Mark);
+    plan.newer = Some(NewerSnapshot {
+        snapshot: SpaceDigest::from_bytes([0xab; 32]),
+        epoch: 7,
+        created_at: 1_760_000_000,
+        author: SpaceEndpoint::from_bytes([0x3f; 32]),
+        mark: MARK.parse().unwrap(),
+    });
+    host.reply("plan", &plan_reply(&plan));
+    let (code, _, err, _) = host.recover(&["--ws", "agent-1"], Some("n\n"));
+    assert_eq!(code, 10, "{err}");
+    assert!(err.contains("a newer complete snapshot exists"), "{err}");
+    let (_, rest) = err.split_once("answer no and add --mark ").unwrap();
+    let printed = rest.split_whitespace().next().unwrap();
+    let args = ["--ws", "agent-1", "--mark", printed];
+    let (_, _, _, mut requests) = host.recover(&args, None);
+    let Some(WorkerRequest::RecoverLease { mark, .. }) = requests.pop() else {
+        panic!("expected recover-lease");
+    };
+    assert_eq!(mark, plan.newer.map(|newer| newer.mark));
+}
+
+#[test]
+fn space_recover_refuses_bad_arguments_without_starting_the_worker() {
+    let host = RecoverHost::new();
+    let upper = MARK.to_uppercase();
+    for args in [
+        &["--copied", "--ws", "agent-1"][..],
+        &["--mark", MARK][..],
+        &["--copied", "--mark", MARK][..],
+        &["--accept-loss"][..],
+        &["--copied", "--accept-loss"][..],
+        &["--ws", "agent-1", "--mark", "7:1760000000"][..],
+        &["--ws", "agent-1", "--mark", &MARK[..MARK.len() - 1]][..],
+        &["--ws", "agent-1", "--mark", &upper][..],
+        &["--ws", "Not A Name"][..],
+    ] {
+        let (code, _, err, requests) = host.recover(args, Some("y\n"));
+        assert_eq!((code, requests.len()), (2, 0), "{args:?}: {err}");
+    }
+}
+
+#[test]
+fn space_init_refuses_a_directory_bucket() {
+    let (tmp, _, _, cfg_path) = setup_env_dir();
+    let args = ["init", "alpha", "--bucket", "data--use1-az4--x-s3"];
+    let output = kleya_in(&tmp, &cfg_path, &args).output().unwrap();
+    assert_eq!(output.status.code(), Some(2), "{output:?}");
+    assert!(!tmp.path().join("spaces/alpha.json").exists());
+}
+
+/// Outcome of one `kleya node update` against a scripted local `kleyad`.
+struct UpdateRun {
+    code: Option<i32>,
+    stdout: String,
+    stderr: String,
+    /// Kinds of the frames sent to the Node, in order.
+    sent: Vec<&'static str>,
+}
+
+const UPDATED_NODE: &str = "box-1";
+
+/// The Node announced `revision` and answered `frame`.
+fn node_answers(frame: CoreFrame, revision: &str) -> BusResponse {
+    BusResponse::RemoteCoreReply {
+        frame,
+        node_revision: revision.to_owned(),
+        binding: None,
+    }
+}
+
+fn own_host_info(revision: &str) -> BusResponse {
+    BusResponse::HostInfo {
+        endpoint_id: IrohEndpointId::new("a".repeat(64)).unwrap(),
+        pqc_digest: Blake3Digest::new("4".repeat(64)).unwrap(),
+        fingerprint: Blake3Digest::new("5".repeat(64)).unwrap(),
+        revision: revision.to_owned(),
+    }
+}
+
+fn node_fails(code: BusErrorCode) -> BusResponse {
+    BusResponse::Error {
+        code,
+        reason: format!("scripted {code:?}"),
+    }
+}
+
+fn save_paired_binding(dir: &Path) {
+    let digest = |c: &str| Blake3Digest::new(c.repeat(64)).unwrap();
+    let endpoint = |c: &str| IrohEndpointId::new(c.repeat(64)).unwrap();
+    let binding = HostBinding {
+        node_kind: kleya_ipc::NodeKind::BareMetal,
+        provider: kleya_core::PluginName::new("manual").unwrap(),
+        scope: "lab".into(),
+        host_id: UPDATED_NODE.into(),
+        nonce: digest("1"),
+        delivery_key: None,
+        controller: endpoint("a"),
+        node_endpoint: Some(endpoint("b")),
+        node_pqc: Some(digest("2")),
+        pairing_key: Some(digest("3")),
+        enrollment: kleya_core::remote::Enrollment::Fingerprint,
+        state: HostBindingState::Paired,
+        revoke_acknowledged: false,
+    };
+    kleya_cli::bindings::BindingStore::open_at(dir.to_path_buf())
+        .unwrap()
+        .save(&binding, None)
+        .unwrap();
+}
+
+/// Check that a request is complete and return its kind.
+fn frame_kind(request: BusRequest, bin_dir: &Path) -> &'static str {
+    let revision = kleya_cli::bus::LOCAL_REVISION;
+    let BusRequest::RemoteCoreRequest { frame, options, .. } = request else {
+        unreachable!("unexpected request {request:?}");
+    };
+    let pushes = |name: &str, size: u64, blake3: &Blake3Digest| {
+        let path = bin_dir.join(name).canonicalize().unwrap();
+        let bytes = fs::read(&path).unwrap();
+        assert_eq!(options.install_binary_path.as_deref(), path.to_str());
+        assert_eq!(size, bytes.len() as u64);
+        let digest = blake3::hash(&bytes).to_hex();
+        assert_eq!(blake3.as_str(), digest.as_str());
+    };
+    match frame {
+        CoreFrame::Park => {
+            assert!(options.allow_revision_mismatch);
+            "park"
+        }
+        CoreFrame::InstallCore {
+            size,
+            blake3,
+            revision: announced,
+        } => {
+            assert!(options.allow_revision_mismatch);
+            assert_eq!(announced, revision);
+            pushes("kleyad", size, &blake3);
+            "install-core"
+        }
+        CoreFrame::InstallCapability {
+            capability,
+            size,
+            blake3,
+            revision: announced,
+            restart_mode,
+        } => {
+            assert!(!options.allow_revision_mismatch);
+            assert_eq!(
+                (capability.as_str(), announced.as_str()),
+                ("nodes", revision)
+            );
+            assert_eq!(restart_mode, RestartMode::RestartUnit);
+            pushes("kleya-noded", size, &blake3);
+            "install-capability"
+        }
+        other => unreachable!("unexpected frame {other:?}"),
+    }
+}
+
+/// Install a `kleyad` that starts with `kleyad_magic` and a `kleya-noded` for Linux.
+fn put_binaries(bin_dir: &Path, kleyad_magic: &[u8]) {
+    for (name, magic) in [("kleyad", kleyad_magic), ("kleya-noded", ELF)] {
+        let path = bin_dir.join(name);
+        fs::write(&path, [magic, b" new ", name.as_bytes()].concat()).unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+}
+
+/// Run `kleya node update` with `kleyad` in `bin_dir` starting with `kleyad_magic`. The local
+/// `kleyad` announces `local` and gives the answers of `script` in turn.
+async fn run_node_update(kleyad_magic: &[u8], local: &str, script: Vec<BusResponse>) -> UpdateRun {
+    run_node_update_into(Stdio::piped(), kleyad_magic, local, script).await
+}
+
+async fn run_node_update_into(
+    stdout: Stdio,
+    kleyad_magic: &[u8],
+    local: &str,
+    script: Vec<BusResponse>,
+) -> UpdateRun {
+    let (tmp, bin_dir, run_dir, cfg_path) = setup_env_dir();
+    put_binaries(&bin_dir, kleyad_magic);
+    let bindings = tmp.path().join("bindings");
+    save_paired_binding(&bindings);
+
+    let listener = PrivateUnixListener::bind(run_dir.join(KLEYAD_SOCKET_NAME)).unwrap();
+    let info = own_host_info(local);
+    let served_bin = bin_dir.clone();
+    let server = tokio::spawn(async move {
+        let mut stream = listener.accept().await;
+        let _hello: BusHello = read_frame(&mut stream).await.unwrap();
+        let first: BusRequest = read_frame(&mut stream).await.unwrap();
+        assert_eq!(first, BusRequest::HostInfo);
+        write_frame(&mut stream, &info).await.unwrap();
+        let mut script = script.into_iter();
+        let mut sent = Vec::new();
+        while let Ok(request) = read_frame::<_, BusRequest>(&mut stream).await {
+            sent.push(frame_kind(request, &served_bin));
+            let answer = script.next().unwrap();
+            write_frame(&mut stream, &answer).await.unwrap();
+        }
+        assert_eq!(script.next(), None, "answers left after {sent:?}");
+        sent
+    });
+
+    let out = tokio::process::Command::new(kleya_bin())
+        .env("HOME", tmp.path())
+        .env("KLEYA_RUNTIME_DIR", &run_dir)
+        .env("KLEYA_BINDINGS_DIR", &bindings)
+        .arg("--config")
+        .arg(&cfg_path)
+        .args(["node", "update", UPDATED_NODE])
+        .stdout(stdout)
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap()
+        .wait_with_output()
+        .await
+        .unwrap();
+    UpdateRun {
+        code: out.status.code(),
+        stdout: String::from_utf8(out.stdout).unwrap(),
+        stderr: String::from_utf8(out.stderr).unwrap(),
+        sent: server.await.unwrap(),
+    }
+}
+
+const ELF: &[u8] = b"\x7fELF";
+
+#[tokio::test]
+async fn node_update_replaces_kleyad_then_noded_and_outlasts_failed_attempts() {
+    let new = kleya_cli::bus::LOCAL_REVISION;
+    let run = run_node_update(
+        ELF,
+        new,
+        vec![
+            node_answers(CoreFrame::Parked, "old-rev"),
+            node_answers(CoreFrame::Ok, "old-rev"),
+            node_fails(BusErrorCode::Io),
+            node_fails(BusErrorCode::Stale),
+            node_answers(CoreFrame::Parked, new),
+            node_answers(CoreFrame::Ok, new),
+        ],
+    )
+    .await;
+    assert_eq!(run.code, Some(0), "{}", run.stderr);
+    let expected =
+        format!("updated kleyad on box-1 from old-rev to {new}\nupdated kleya-noded on box-1\n");
+    assert_eq!(run.stdout, expected);
+    let kinds = [
+        "park",
+        "install-core",
+        "park",
+        "park",
+        "park",
+        "install-capability",
+    ];
+    assert_eq!(run.sent, kinds);
+
+    // An answer that was lost after the whole binary had been sent is waited for as well.
+    let run = run_node_update(
+        ELF,
+        new,
+        vec![
+            node_answers(CoreFrame::Parked, "old-rev"),
+            node_fails(BusErrorCode::Stale),
+            node_answers(CoreFrame::Parked, new),
+            node_answers(CoreFrame::Ok, new),
+        ],
+    )
+    .await;
+    assert_eq!(run.code, Some(0), "{}", run.stderr);
+    assert_eq!(run.stdout, expected);
+}
+
+#[tokio::test]
+async fn node_update_skips_kleyad_of_equal_revision() {
+    let new = kleya_cli::bus::LOCAL_REVISION;
+    let script = vec![
+        node_answers(CoreFrame::Parked, new),
+        node_answers(CoreFrame::Ok, new),
+    ];
+    // The local kleyad is for another operating system, which does not matter here.
+    let run = run_node_update(b"\xCF\xFA\xED\xFE", new, script).await;
+    assert_eq!(run.code, Some(0), "{}", run.stderr);
+    let expected = format!("kleyad on box-1 already runs {new}\nupdated kleya-noded on box-1\n");
+    assert_eq!(run.stdout, expected);
+    assert_eq!(run.sent, ["park", "install-capability"]);
+}
+
+#[tokio::test]
+async fn node_update_stops_before_noded_when_kleyad_was_not_replaced() {
+    let new = kleya_cli::bus::LOCAL_REVISION;
+    let refusal = CoreFrame::Error {
+        code: CoreErrorCode::Io,
+        reason: "no space left".into(),
+    };
+    let parked = || node_answers(CoreFrame::Parked, "old-rev");
+    for (script, code, reason) in [
+        (vec![node_answers(refusal, "old-rev")], 74, "no space left"),
+        (vec![node_fails(BusErrorCode::Io)], 74, "scripted Io"),
+        (
+            vec![
+                node_answers(CoreFrame::Ok, "old-rev"),
+                node_fails(BusErrorCode::Unauthorized),
+            ],
+            2,
+            "scripted Unauthorized",
+        ),
+    ] {
+        let expected = 1 + script.len();
+        let script = std::iter::once(parked()).chain(script).collect();
+        let run = run_node_update(ELF, new, script).await;
+        assert_eq!(run.code, Some(code), "{}", run.stderr);
+        assert!(run.stderr.contains(reason), "{}", run.stderr);
+        assert_eq!(run.stdout, "");
+        assert_eq!(run.sent.len(), expected);
+        assert!(!run.sent.contains(&"install-capability"));
+    }
+}
+
+#[tokio::test]
+async fn node_update_checks_files_and_the_local_kleyad_first() {
+    let new = kleya_cli::bus::LOCAL_REVISION;
+    let parked = vec![node_answers(CoreFrame::Parked, "old-rev")];
+    let run = run_node_update(b"\xCF\xFA\xED\xFE", new, parked).await;
+    assert_eq!(run.code, Some(2), "{}", run.stderr);
+    assert!(run.stderr.contains("--core-binary FILE"), "{}", run.stderr);
+    assert_eq!(run.sent, ["park"]);
+
+    let run = run_node_update(ELF, "other-rev", vec![]).await;
+    assert_eq!(run.code, Some(74), "{}", run.stderr);
+    assert!(run.stderr.contains("kleya daemon stop"), "{}", run.stderr);
+    assert_eq!(run.sent.len(), 0);
+}
+
+/// Runs in this process, because the wait of four minutes needs a paused clock.
+#[tokio::test(start_paused = true)]
+async fn node_update_gives_up_on_a_node_that_stays_on_its_revision() {
+    let (tmp, bin_dir, run_dir, _cfg_path) = setup_env_dir();
+    put_binaries(&bin_dir, ELF);
+    let bindings = tmp.path().join("bindings");
+    save_paired_binding(&bindings);
+    let store = kleya_cli::bindings::BindingStore::open_at(bindings).unwrap();
+    let binding = store.resolve(UPDATED_NODE).unwrap().unwrap();
+
+    let paths = kleya_cli::bus::RuntimePaths {
+        runtime_dir: run_dir.clone(),
+        kleyad_sock: run_dir.join(KLEYAD_SOCKET_NAME),
+        streams_sock: run_dir.join("unused.sock"),
+    };
+    let listener = PrivateUnixListener::bind(paths.kleyad_sock.clone()).unwrap();
+    let served_bin = bin_dir.clone();
+    let server = tokio::spawn(async move {
+        let mut stream = listener.accept().await;
+        let _hello: BusHello = read_frame(&mut stream).await.unwrap();
+        let mut sent = Vec::new();
+        while let Ok(request) = read_frame::<_, BusRequest>(&mut stream).await {
+            let answer = if request == BusRequest::HostInfo {
+                own_host_info(kleya_cli::bus::LOCAL_REVISION)
+            } else {
+                sent.push(frame_kind(request, &served_bin));
+                let installs = sent.last() == Some(&"install-core");
+                let frame = if installs {
+                    CoreFrame::Ok
+                } else {
+                    CoreFrame::Parked
+                };
+                node_answers(frame, "old-rev")
+            };
+            write_frame(&mut stream, &answer).await.unwrap();
+        }
+        sent
+    });
+
+    let bus = kleya_cli::bus::KleyadBus::connect_existing(&paths).await;
+    let started = tokio::time::Instant::now();
+    let files = kleya_cli::node_update::UpdateFiles::default();
+    let bus = bus.unwrap().unwrap();
+    let error = kleya_cli::node_update::run_on(bus, &binding, files, &bin_dir)
+        .await
+        .unwrap_err();
+    assert_eq!(started.elapsed().as_secs(), 240);
+    assert_eq!(kleya_cli::exit_code::code_for(&error), 74);
+    let text = error.to_string();
+    assert!(text.contains("last announced revision old-rev"), "{text}");
+    let sent = server.await.unwrap();
+    assert_eq!(sent[..3], ["park", "install-core", "park"]);
+    assert!(!sent.contains(&"install-capability"));
 }

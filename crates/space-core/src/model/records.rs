@@ -5,12 +5,12 @@ use crate::{
     limits::{
         AEAD_NONCE_BYTES, AEAD_SALT_BYTES, CACHE_MAX_GIB_DEFAULT, CACHE_MAX_GIB_MAX,
         CACHE_MAX_GIB_MIN, CHUNK_MAX_BYTES, ED25519_PUB_B64_LEN, ED25519_PUB_BYTES,
-        ED25519_SIG_B64_LEN, ED25519_SIG_BYTES, INLINE_FILE_B64_MAX, INLINE_FILE_BYTES_MAX,
-        ML_DSA_65_PUB_B64_LEN, ML_DSA_65_PUB_BYTES, ML_DSA_65_SIG_B64_LEN, ML_DSA_65_SIG_BYTES,
-        PACKLET_PREFIX_BYTES,
+        ED25519_SIG_B64_LEN, ED25519_SIG_BYTES, FILE_BYTES_MAX, INLINE_FILE_B64_MAX,
+        INLINE_FILE_BYTES_MAX, ML_DSA_65_PUB_B64_LEN, ML_DSA_65_PUB_BYTES, ML_DSA_65_SIG_B64_LEN,
+        ML_DSA_65_SIG_BYTES, PACKLET_PREFIX_BYTES, STORE_COPIES_MAX, STORE_COPY_WINDOW_SECONDS_MAX,
     },
     model::identifiers::{
-        AuthorIdentity, Blake3Digest, CommitVcs, GrantRole, IrohEndpointId, KeyStoreKind,
+        AuthorIdentity, Blake3Digest, CommitVcs, GrantRole, IrohEndpointId, KeyId, KeyStoreKind,
         LeaseMode, OpId, SliceKind, SpaceId, SpaceName, VcsMode, WorkspaceName,
     },
 };
@@ -228,14 +228,28 @@ pub struct SpaceConfig {
     pub author_template: Option<AuthorIdentity>,
 }
 
+/// Refuse S3 directory buckets, where a rename keeps the old modification time of an object.
+pub fn validate_bucket_name(bucket: &str) -> Result<()> {
+    if bucket.is_empty() {
+        return Err(SpaceError::Validation {
+            reason: "bucket must not be empty".into(),
+        });
+    }
+    if bucket.ends_with("--x-s3") || bucket.ends_with("--xa-s3") {
+        return Err(SpaceError::Validation {
+            reason: format!(
+                "bucket '{bucket}' is an S3 directory bucket, which cannot hold a Space \
+                 because renamed objects keep their old storage time"
+            ),
+        });
+    }
+    Ok(())
+}
+
 impl SpaceConfig {
     /// Validate configuration invariants required by the canonical schema.
     pub fn validate(&self) -> Result<()> {
-        if self.bucket.is_empty() {
-            return Err(SpaceError::Validation {
-                reason: "bucket must not be empty".into(),
-            });
-        }
+        validate_bucket_name(&self.bucket)?;
         if !(CACHE_MAX_GIB_MIN..=CACHE_MAX_GIB_MAX).contains(&self.cache_max_gib) {
             return Err(SpaceError::Validation {
                 reason: format!(
@@ -312,6 +326,8 @@ impl std::fmt::Debug for KeyEnvelope {
 pub struct SealedEnvelope {
     /// Envelope version (`1`).
     pub version: u32,
+    /// Key generation whose `k_obj_root` sealed the envelope.
+    pub key_id: KeyId,
     /// Base64 of the 32-byte random per-object salt (44 chars).
     pub salt_b64: String,
     /// Base64 of the 12-byte random nonce (16 chars).
@@ -357,6 +373,56 @@ impl SealedEnvelope {
     }
 }
 
+/// Root-signed statement that objects stored in one period were copied from another bucket, so
+/// their storage time is not their writing time.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct StoreCopyWindow {
+    /// First storage time covered, in Unix seconds (inclusive).
+    pub copied_after: u64,
+    /// Last storage time covered, in Unix seconds (inclusive).
+    pub copied_before: u64,
+}
+
+impl StoreCopyWindow {
+    /// Validate the order of the bounds and the length of the window.
+    pub fn validate(&self) -> Result<()> {
+        let span = self
+            .copied_before
+            .checked_sub(self.copied_after)
+            .ok_or_else(|| SpaceError::Validation {
+                reason: "StoreCopyWindow.copied_after must not exceed copied_before".into(),
+            })?;
+        if span > STORE_COPY_WINDOW_SECONDS_MAX {
+            return Err(SpaceError::Validation {
+                reason: format!(
+                    "StoreCopyWindow spans {span} s, more than {STORE_COPY_WINDOW_SECONDS_MAX} s"
+                ),
+            });
+        }
+        Ok(())
+    }
+
+    /// Whether `stored_at_unix` lies within the window.
+    #[must_use]
+    pub const fn covers(&self, stored_at_unix: u64) -> bool {
+        self.copied_after <= stored_at_unix && stored_at_unix <= self.copied_before
+    }
+}
+
+/// Validate the number and the bounds of `SpaceManifest.store_copies`.
+pub fn validate_store_copies(windows: &[StoreCopyWindow]) -> Result<()> {
+    if windows.len() > STORE_COPIES_MAX {
+        return Err(SpaceError::Validation {
+            reason: format!(
+                "SpaceManifest has {} copy windows, more than {STORE_COPIES_MAX}",
+                windows.len()
+            ),
+        });
+    }
+    windows.iter().try_for_each(StoreCopyWindow::validate)
+}
+
 /// Root Space metadata decrypted from `manifest.sealed`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -377,6 +443,8 @@ pub struct SpaceManifest {
     pub key_check_b64: String,
     /// Default `.spaceignore` patterns.
     pub default_ignore: Vec<String>,
+    /// Periods in which objects were copied into this bucket (normally empty).
+    pub store_copies: Vec<StoreCopyWindow>,
     /// Root hybrid signature over the canonical CBOR payload.
     pub signature: HybridSignature,
 }
@@ -401,6 +469,11 @@ pub struct SpaceGrant {
     pub issued_at: u64,
     /// Unix expiration timestamp.
     pub expires_at: u64,
+    /// Key generation that was current when the grant was signed.
+    pub key_id: KeyId,
+    /// `key_id` of each revocation of `member` in the access record of that generation. Every
+    /// other revocation of the member ends this grant.
+    pub revocations: Vec<KeyId>,
     /// Root hybrid signature.
     pub signature: HybridSignature,
 }
@@ -435,6 +508,11 @@ pub struct PeerPresence {
     pub direct_addrs: Vec<String>,
     /// Workspaces currently leased by this peer.
     pub leased_workspaces: Vec<WorkspaceName>,
+    /// Key generation that this host holds.
+    pub key_id: KeyId,
+    /// Base64 of the daemon's `ML-KEM-768` encapsulation key, for receiving new keys (1,580
+    /// chars).
+    pub mlkem768_encaps_key_b64: String,
     /// Unix update timestamp.
     pub updated_at: u64,
     /// Member hybrid signature.
@@ -618,9 +696,10 @@ pub enum InodePayload {
 pub struct InodeEntry {
     /// Entry filename (non-empty, contains neither `/` nor `\0`).
     pub name: String,
-    /// POSIX mode bits.
+    /// POSIX mode bits. Readers and writers clear setuid and setgid.
     pub mode: u32,
-    /// File byte size (`0` for directories unless tracking metadata size).
+    /// File byte size, at most `FILE_BYTES_MAX` (`0` for directories unless tracking metadata
+    /// size).
     pub size: u64,
     /// Modification timestamp in nanoseconds since Unix epoch.
     pub mtime_ns: u64,
@@ -640,6 +719,13 @@ impl InodeEntry {
             return Err(SpaceError::Validation {
                 reason: "InodeEntry.name must be non-empty, not '.' or '..', without '/' or NUL"
                     .into(),
+            });
+        }
+        if self.size > FILE_BYTES_MAX {
+            return Err(SpaceError::PayloadTooLarge {
+                kind: "file",
+                bytes: usize::try_from(self.size).unwrap_or(usize::MAX),
+                max: usize::try_from(FILE_BYTES_MAX).unwrap_or(usize::MAX),
             });
         }
         match &self.payload {
@@ -752,7 +838,7 @@ impl SnapshotHeader {
 pub struct PackletIndexEntry {
     /// Expected `BLAKE3` digest of the uncompressed chunk plaintext.
     pub chunk: Blake3Digest,
-    /// Byte offset of the AEAD-sealed chunk frame within the `.spack` object (`>= 40`).
+    /// Byte offset of the AEAD-sealed chunk frame within the `.spack` object (`>= 56`).
     pub frame_offset: u64,
     /// Byte length of the AEAD-sealed chunk frame (`>= 17`, i.e. >= 1 byte + 16-byte tag).
     pub frame_len: u32,
@@ -765,7 +851,7 @@ impl PackletIndexEntry {
     pub fn validate(&self) -> Result<()> {
         if self.frame_offset < PACKLET_PREFIX_BYTES as u64 {
             return Err(SpaceError::Validation {
-                reason: "PackletIndexEntry.frame_offset must be >= 40".into(),
+                reason: format!("PackletIndexEntry.frame_offset must be >= {PACKLET_PREFIX_BYTES}"),
             });
         }
         if self.frame_len < 17 {
@@ -785,7 +871,7 @@ impl PackletIndexEntry {
     }
 }
 
-/// Encrypted header table at byte offset 40 of every `.spack` packlet object.
+/// Encrypted header table at byte offset 56 of every `.spack` packlet object.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PackletHeader {
@@ -808,6 +894,8 @@ pub struct SealedCredentials {
     pub space_id: SpaceId,
     /// Monotonic credential generation identifier.
     pub generation: u64,
+    /// Key generation whose `k_obj_root` sealed the packet.
+    pub key_id: KeyId,
     /// Unix expiration timestamp.
     pub expires: u64,
     /// Base64 of 32-byte salt used to derive `k_creds = blake3::keyed_hash(&k_obj_root, &salt)`.

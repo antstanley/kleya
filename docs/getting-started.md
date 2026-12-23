@@ -47,6 +47,8 @@ brew install b3sum cosign       # macOS / Homebrew
 
 When `cosign` is installed, `install.sh` verifies Sigstore signatures for both `blake3.sum` and every downloaded archive against `.github/workflows/release.yml@refs/tags/<version>`. If only `b3sum` is installed, it verifies BLAKE3 integrity and prints a warning that checksums alone do not authenticate the release.
 
+> Releases up to `v0.1.0-rc.7` contain `kleya` alone on GitHub Releases: with those, build `kleyad` and any companion binaries from source below.
+
 #### Verify `install.sh` before running it
 
 ```bash
@@ -63,14 +65,14 @@ bash install.sh --version "${VERSION}" --with spaces,aws
 
 ### Manual download & verification (BLAKE3 + Sigstore)
 
-Every release publishes signed archives and manifests under `https://dl.kleya.dev/releases/v<version>/` for three targets (`x86_64-unknown-linux-gnu`, `aarch64-unknown-linux-gnu`, `aarch64-apple-darwin`):
+Every release publishes signed archives and manifests under `https://dl.kleya.dev/releases/v<version>/` (also mirrored on [GitHub Releases](https://github.com/antstanley/kleya/releases)) for three targets (`x86_64-unknown-linux-gnu`, `aarch64-unknown-linux-gnu`, `aarch64-apple-darwin`):
 
 | Artifact pattern | Contents / Purpose |
 |---|---|
 | `kleya-cli-<target>.tar.xz` | `kleya` unified CLI (`kleya-cli-<target>/kleya`) |
-| `kleyad-<target>.tar.xz` | `kleyad` headless Core daemon (`kleyad-<target>/kleyad`) |
-| `kleya-spaced-<target>.tar.xz` | `kleya-spaced` Spaces capability daemon (`kleya-spaced-<target>/kleya-spaced`) |
-| `kleya-noded-<target>.tar.xz` | `kleya-noded` remote Node daemon (`kleya-noded-<target>/kleya-noded`) |
+| `kleya-daemon-<target>.tar.xz` | `kleyad` headless Core daemon (`kleya-daemon-<target>/kleyad`) |
+| `space-daemon-<target>.tar.xz` | `kleya-spaced` Spaces capability daemon (`space-daemon-<target>/kleya-spaced`) |
+| `node-daemon-<target>.tar.xz` | `kleya-noded` remote Node daemon (`node-daemon-<target>/kleya-noded`) |
 | `kleya-node-aws-<target>.tar.xz` | `kleya-node-aws` AWS EC2 provider plugin (`kleya-node-aws-<target>/kleya-node-aws`) |
 | `kleya-enroll-aws-<target>.tar.xz` | `kleya-enroll-aws` EC2 KMS enrollment helper (`kleya-enroll-aws-<target>/kleya-enroll-aws`) |
 | `<bin>-{x86_64,aarch64}-unknown-linux-gnu` | Raw Linux executables for EC2 AL2023 `[providers.aws.artifacts.*]` bootstrap pins |
@@ -94,7 +96,7 @@ cosign verify-blob \
   --certificate-oidc-issuer "https://token.actions.githubusercontent.com" \
   blake3.sum
 
-for archive in "kleya-cli-${TARGET}.tar.xz" "kleyad-${TARGET}.tar.xz"; do
+for archive in "kleya-cli-${TARGET}.tar.xz" "kleya-daemon-${TARGET}.tar.xz"; do
   curl -fsSLO "${BASE}/${archive}"
   curl -fsSLO "${BASE}/${archive}.sigstore.bundle"
   cosign verify-blob \
@@ -152,7 +154,7 @@ kleya node provider enable aws
 kleya node provider list
 ```
 
-If a binary is already present in `bin_dir`, `enable` verifies its ownership and permissions (and queries `describe-provider` for compute plugins). If absent, it downloads the matching release archive over TLS 1.3 (`X25519MLKEM768` preferred) and checks its BLAKE3 digest against `blake3.sum`.
+`enable` installs the binary from the release of your `kleya`'s version. It downloads the archive over TLS 1.3 (`X25519MLKEM768` preferred), checks its BLAKE3 digest against `blake3.sum`, and has the new binary report its version before it is put in place. The command says whether it `installed` the binary, `replaced` one of another version, or found it `already at` this version. `bin_dir` is created if it does not exist. A third-party plugin that you put in `bin_dir` yourself is only checked for ownership and permissions. Compute plugins are also queried with `describe-provider`.
 
 ## 4. Launch or enroll your first Node
 
@@ -289,11 +291,11 @@ kleya space unmount work
 kleya terminate dev
 ```
 
-`kleya terminate` automatically attempts to flush and release Spaces mounted on the Node before terminating the compute instance.
+`kleya terminate` unmounts the Spaces on the Node first, which stores their edits. If one does not confirm that, it keeps the Node and asks, also with `--yes`.
 
 ## 6. Update Kleya
 
-Update `kleya` and any locally installed first-party companion binaries in the same directory (`kleyad`, `kleya-noded`, `kleya-spaced`, `kleya-node-*`, `kleya-enroll-*`, `kleya-auth-*` listed in the release's `blake3.sum`; third-party plugins are left untouched):
+Update `kleya` and every other Kleya release binary installed in `bin_dir` (`kleyad`, `kleya-noded`, `kleya-spaced`, `kleya-node-aws`, `kleya-enroll-aws`):
 
 ```bash
 kleya update --check   # preview the UpdatePlan without changing anything
@@ -301,15 +303,21 @@ kleya update           # confirm interactively and replace binaries
 kleya update --yes     # non-interactive (for scripts)
 ```
 
+Each binary is compared by its own version, so a command that was interrupted or a binary that was left behind is caught up by running `kleya update` again. Every new binary is downloaded, verified and tried before the first one is replaced, and `kleya` itself is replaced last. If the release lacks a binary you have installed, nothing is replaced and the command fails. Delete a binary you no longer want, and run it again.
+
+Third-party plugins, `kleya-auth-*` among them, are not updated. The command names those it found.
+
 Active `kleya-spaced` mounts are never killed during an update (`stage-only` on disk until unmounted).
 
-To push updates to a paired remote Node over `kleya/core/1`:
+Then update each paired Node, before you run any other command against it:
 
 ```bash
-kleya node update dev                       # push kleya-noded from bin_dir
-kleya node update dev --binary ./kleya-noded
+kleya node update dev                       # kleyad, then kleya-noded, from bin_dir
+kleya node update dev --core-binary ./kleyad --binary ./kleya-noded
 kleya cap update --node dev                 # update all enabled capabilities on dev
 ```
+
+The files must be built for the Node, so a macOS workstation passes Linux files with both flags. The command waits up to four minutes for the Node to return. If the new `kleyad` does not work, the Node [goes back to the previous one](nodes.md#updating-revoking-and-terminating-nodes).
 
 ## Next steps
 

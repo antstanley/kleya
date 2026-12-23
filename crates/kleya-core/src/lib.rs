@@ -11,6 +11,7 @@
 
 pub mod bootstrap;
 pub mod config;
+pub mod display_text;
 pub mod error;
 pub mod json_envelope;
 pub mod limits;

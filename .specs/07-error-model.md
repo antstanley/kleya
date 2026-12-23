@@ -1,6 +1,6 @@
 # 07 — Error Model
 
-**Status:** Draft · **Date:** 2026-12-21 · **Owner:** Ant Stanley · **Scope:** Repo-wide
+**Status:** Draft · **Date:** 2026-12-22 · **Owner:** Ant Stanley · **Scope:** Repo-wide
 
 The [core error enum](../crates/kleya-core/src/error.rs) carries typed causes through workspace services. [Main](../crates/kleya-cli/src/main.rs) records the display string on stderr and converts the error into a stable process exit code via [`exit_code::code_for`](../crates/kleya-cli/src/exit_code.rs).
 
@@ -24,15 +24,24 @@ The [core error enum](../crates/kleya-core/src/error.rs) carries typed causes th
 | 6 | `LaunchWaitTimeout`, `NodeWaitTimeout` | Node did not reach `Running` within the wait budget |
 | 8 | `CloudInitFailed` | Node readiness check failed or exceeded its 900-second budget |
 | 9 | `UnmanagedInstance`, `UnmanagedNode` | Target Node lacks required Kleya management ownership |
-| 10 | `UserAborted` | Confirmation or interactive consent declined |
+| 10 | `UserAborted` | Confirmation or interactive consent declined, or not given in time |
 | 70 | `Adapter`, `PluginFailed` | Compute or auth provider plugin returned a provider error |
-| 74 | `Io` | Local I/O, IPC version mismatch, unreachable `kleyad.sock`, or plugin spawn/protocol failure |
+| 74 | `Io` | Local I/O, IPC version mismatch, unreachable `kleyad.sock`, plugin spawn/protocol failure, a `kleyad` or `kleya-noded` revision mismatch, or a pushed binary that the Node refused, rolled back or never confirmed |
 | 75 | `LeaseFenced` | Active Space workspace lease was superseded by a higher `epoch` (`412 Precondition Failed`) or exceeded `LEASE_STRICT_GRACE_SECONDS`; local edits were quarantined if dirty and the supervised child was stopped |
+| 76 | `RevokeNotAcknowledged` | The Node is revoked on this host and its sessions are closed, but it did not acknowledge the notice |
 | 130 | `Cancelled`, `NodeWaitCancelled` | A cancellable wait observed SIGINT |
 
-Missing or disabled capability or provider binaries (`kleyad`, `kleya-noded`, `kleya-spaced`, `kleya-node-<provider>`) return `ConfigInvalid` (2) with the exact `kleya cap enable <cap>` or `kleya node provider enable <provider>` remediation command.
+Missing or disabled capability or provider binaries (`kleyad`, `kleya-noded`, `kleya-spaced`, `kleya-node-<provider>`) return `ConfigInvalid` (2) with the exact `kleya cap enable <cap>` or `kleya node provider enable <provider>` remediation command, or for `kleyad`, which no command installs, the release archive to take it from.
 
-Clap handles invalid syntax before dispatch and exits 2. Foreground `kleya node exec`, `kleya node harness`, `kleya connect`, and `kleya space exec` pass through child exit status (or `128 + signal`) separately from `ExitCode`. Invalid source configuration, unsupported platform, missing authorization, expired grants, and identity mismatches return `ConfigInvalid` (2); refused or unavailable interactive consent returns `UserAborted` (10); helper launch, timeout, store transport, verification, and `kleyad` / `kleya-spaced` IPC I/O failures return `Io` (74). Diagnostics omit raw tool output, store contents, private locators, and credential values.
+A Space flush that cannot commit a complete snapshot (`FlushIncomplete`) and a garbage collection, or its dry run, that stops because it cannot tell what is referenced (`GcStopped`) return `Io` (74). During garbage collection this includes a record that fails its time or grant check. `space-core` maps both to `SpaceExitCode::Io`, and `kleya-spaced` reports them with the IPC and worker error code `io`. Neither discards local data. Diagnostics name the workspace path or the object key and never include record contents.
+
+Updating binaries uses the existing categories. An installed binary that the target release does not contain or that is not trusted, a download that fails verification, a new binary that does not report the target version, and a replacement that stopped part way return `Io` (74). Asking Kleya to install or update a binary it does not publish, and `kleya cap update --node` or `kleya node update` without a suitable local binary, return `ConfigInvalid` (2). An interrupt of `kleya update` before the first replacement, or of `kleya node update` while it waits for the Node, returns `UserAborted` (10). No failure is reported with status 0.
+
+Clap handles invalid syntax before dispatch and exits 2. Foreground `kleya node exec`, `kleya node harness`, `kleya connect`, and `kleya space exec` pass through child exit status (or `128 + signal`) separately from `ExitCode`. Invalid source configuration, unsupported platform, missing authorization, expired grants, and identity mismatches return `ConfigInvalid` (2); refused or unavailable interactive consent returns `UserAborted` (10); helper launch, timeout, store transport, verification, and `kleyad` / `kleya-spaced` IPC I/O failures return `Io` (74). A stored Space record that fails its time or grant check, and a workspace lease that is missing or does not pass this host's mark, return `ConfigInvalid` (2); the message names `kleya space recover`. During `kleya space gc` the same failures stop the collection with `Io` (74). An object store that reports no usable time returns `Io` (74). `kleya space recover` exits `1` when failing records remain or, with `--ws`, when no complete snapshot of the workspace is left, as `kleya space verify-commit` does for a commit that does not verify. A revoked Space grant (`GrantRevoked`), an access record that is older than the host's grant or conflicts with one already accepted (`AccessRecordRejected`), and a host that has not received the current keys (`KeysNotDelivered`) return `ConfigInvalid` (2). The message for the last names the `kleya space mount` or `kleya space attach` command that delivers them. A saved access record that is damaged, too large or of another Space returns the same code and names the file. `kleya space revoke` and `kleya space rotate-keys` return `ConfigInvalid` (2) with nothing changed when a live member could not get the new keys, and exit `1` when the change is in force and a listed step remains. Every other Space command that uses the root key returns `ConfigInvalid` (2) while access records are in conflict, and its message names `kleya space rotate-keys`. `kleya space members` exits `1` when it could not read a record that may belong to a live member. Diagnostics omit raw tool output, store contents, private locators, and credential values.
+
+A Space mount or unmount command that fails, times out or finds the mountpoint busy returns `Io` (74). Unmounting a suspended Space that still holds leases, or using one before it is re-attached, returns `ConfigInvalid` (2) with the `kleya space mount <name>` remediation command. An unmount whose flush or release fails returns that failure, for example `Io` (74) or `LeaseFenced` (75), and says that the Space is no longer mounted but still holds its local data. `kleya terminate` returns `UserAborted` (10) when edits on the Node may not be stored and nobody accepted their loss in time.
+
+A frame or plugin reply that is too large, is not the expected JSON, or fails validation when `kleya` receives it returns `Io` (74). This covers `kleya-node-<provider>`, `kleya-auth-<name>` and the program named by `KLEYA_SESSION_PROVIDER`. The message names the sender and does not quote the contents. The operator's input was not at fault, so `ConfigInvalid` (2) does not apply. A well-formed session reply that `kleya` does not accept is a refused authorization and stays `ConfigInvalid` (2): the identity is malformed, unverified or changed, or the grant has expired or holds a variable or value that the preset does not allow. A result, prompt, help text or usage error that cannot be written also returns `Io` (74).
 
 ## Adapter boundary
 
@@ -40,7 +49,7 @@ Out-of-process `node-provider/v1` plugins return structured `NodeProviderRespons
 
 ## Logging the error
 
-The logging call records `error = %e` on stderr. The schema's `Error` definition is a documentation projection using a variant discriminator and fields. See [terminal design](design-guidelines.md) for stream rules and verification.
+The logging call records `error = %e` on stderr. The error may quote a Node, plugin or daemon, so `Error` values hold the text as received and the log writer escapes it (see [Text from other hosts](design-guidelines.md#text-from-other-hosts)). The schema's `Error` definition is a documentation projection using a variant discriminator and fields. See [terminal design](design-guidelines.md) for stream rules and verification.
 
 ## Assumptions and open questions
 
@@ -51,7 +60,10 @@ The logging call records `error = %e` on stderr. The schema's `Error` definition
 **Decisions**
 
 - *Classification.* **Group related causes under stable numeric exit codes and remove retired SSH-only codes (`5`, `7`).** Scripts and coding agents rely on stable categories without parsing error text.
+- *Received text in errors.* **`Error` and the received types keep the original text.** `--json` and later processing need the real value, and escaping twice would garble it.
+- *Session provider replies.* **A broken reply is 74, a refused grant is 2.** A plugin that does not follow the protocol needs repair. A refused grant needs another sign-in or configuration.
 - *Dedicated exit code `75` (`LeaseFenced`).* **Distinguish Space workspace epoch fencing from generic I/O failures.** Lets agent supervisors detect split-brain takeover and inspect `ws/.quarantine/` cleanly.
+- *Dedicated exit code `76` (`RevokeNotAcknowledged`).* **Distinguish a revocation the Node does not know about from one that may not have happened.** See [Node revocation](cli/specs/01-command-tree.md#node-revocation).
 
 **Open questions**
 

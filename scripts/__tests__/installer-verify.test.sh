@@ -30,9 +30,16 @@ build_fixtures_for_target() {
     local out="$FIXTURES/files-$target"
     mkdir -p "$stage" "$out"
 
-    local bin pkg archive
-    for bin in kleya kleyad kleya-spaced kleya-noded kleya-node-aws kleya-enroll-aws; do
-        if [ "$bin" = "kleya" ]; then pkg="kleya-cli"; else pkg="$bin"; fi
+    local pair pkg bin archive
+    for pair in \
+        kleya-cli:kleya \
+        kleya-daemon:kleyad \
+        space-daemon:kleya-spaced \
+        node-daemon:kleya-noded \
+        kleya-node-aws:kleya-node-aws \
+        kleya-enroll-aws:kleya-enroll-aws; do
+        pkg="${pair%%:*}"
+        bin="${pair#*:}"
         mkdir -p "$stage/${pkg}-${target}"
         printf '#!/bin/sh\necho %s fixture\n' "$bin" > "$stage/${pkg}-${target}/${bin}"
         chmod 0755 "$stage/${pkg}-${target}/${bin}"
@@ -145,7 +152,7 @@ case "$url" in
         ;;
     */blake3.sum)
         if [ "$DL" = missing-sum ]; then
-            grep -v 'kleyad-' "$FIXTURE_DIR/blake3.sum" > "$out"
+            grep -v 'kleya-daemon-' "$FIXTURE_DIR/blake3.sum" > "$out"
         else
             cp "$FIXTURE_DIR/blake3.sum" "$out"
         fi
@@ -236,7 +243,7 @@ EOS
             grep -Fq -- '--certificate-identity https://github.com/antstanley/kleya/.github/workflows/release.yml@refs/tags/v1.2.3 --certificate-oidc-issuer https://token.actions.githubusercontent.com' "$log"
             grep -Fq 'releases/v1.2.3/blake3.sum.sigstore.bundle' "$log"
             grep -Fq 'releases/v1.2.3/kleya-cli-x86_64-unknown-linux-gnu.tar.xz.sigstore.bundle' "$log"
-            grep -Fq 'releases/v1.2.3/kleyad-x86_64-unknown-linux-gnu.tar.xz.sigstore.bundle' "$log"
+            grep -Fq 'releases/v1.2.3/kleya-daemon-x86_64-unknown-linux-gnu.tar.xz.sigstore.bundle' "$log"
             grep -Fq 'b3sum ' "$log"
             absent 'do not authenticate' "$sandbox/err"
             absent -E '^curl .*(github\.com|api\.github\.com)' "$log"
@@ -293,7 +300,7 @@ EOS
             test -f "$home/.local/bin/kleya-node-aws"
             test ! -e "$home/.local/bin/kleya-noded"
             test ! -e "$home/.local/bin/kleya-enroll-aws"
-            grep -Fq 'releases/v0.1.0-rc.7/kleya-spaced-aarch64-apple-darwin.tar.xz' "$log"
+            grep -Fq 'releases/v0.1.0-rc.7/space-daemon-aarch64-apple-darwin.tar.xz' "$log"
             grep -Fq 'releases/v0.1.0-rc.7/kleya-node-aws-aarch64-apple-darwin.tar.xz' "$log"
             ;;
         with-all)
@@ -316,7 +323,7 @@ EOS
         dry-run)
             test ! -e "$home/.local/bin/kleya"
             absent '^curl ' "$log"
-            grep -Fq 'kleya-spaced-x86_64-unknown-linux-gnu.tar.xz' "$sandbox/out"
+            grep -Fq 'space-daemon-x86_64-unknown-linux-gnu.tar.xz' "$sandbox/out"
             ;;
     esac
 

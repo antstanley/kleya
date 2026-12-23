@@ -22,6 +22,21 @@ Run any command with `-v` (debug) or `-vv` (trace) — or set `RUST_LOG=debug` �
    ```bash
    kleya daemon stop
    ```
+5. If `kleyad serve` reports `cannot read trust record <FILE>`, restore that file from a backup or delete it. `kleyad` does not start without it, because it could not tell which Node to refuse. If the Node of that record had been revoked, run `kleya node revoke` for it again before anything else.
+
+The error also gives the exit status of a `kleyad` that stopped at once.
+
+### `kleyad` on a Node restarted with `oom-kill`
+
+`kleyad.service` may use at most half of the Node's memory. If `journalctl -u kleyad` contains `Failed with result 'oom-kill'`, `kleyad` exceeded that limit, and systemd started it again after five seconds. `systemctl show kleyad -p Result -p NRestarts` shows `Result=oom-kill` only until then, and afterwards the number of restarts. Open connections were lost, and mounted Spaces kept running. Transfers that a slow reader holds up use the most memory, up to 136 MiB for each connection. On a small instance, run fewer of them at once or choose a larger instance type.
+
+### `cannot accept a local client; trying again`
+
+A daemon logs this warning when it cannot accept a connection on one of its local sockets, and tries again within a second. Existing sessions are not affected. If it repeats, the process has most likely run out of file descriptors. Compare `ls /proc/<PID>/fd | wc -l` with `grep 'open files' /proc/<PID>/limits` on Linux, or `lsof -p <PID> | wc -l` with `launchctl limit maxfiles` on macOS. Then raise the limit (`LimitNOFILE=` in a systemd unit, `ulimit -n` in a shell) and restart the daemon.
+
+### `a local client has stopped reading; closing its connection`
+
+`kleyad` logs this warning when a capability daemon or a `kleya` command has taken none of its messages for 30 seconds. A daemon that was only suspended registers again when it continues. If the warning repeats, check whether `kleya-noded` or `kleya-spaced` is stopped or overloaded, for example with `ps -o pid,stat,pcpu,args -C kleya-noded,kleya-spaced`.
 
 ### Long `$HOME` paths and automatic `SUN_LEN` fallback
 
@@ -33,15 +48,32 @@ Unix domain socket paths are capped at **103 bytes on macOS** and **107 bytes on
 
 ### Revision mismatch between `kleya` and `kleya-noded` (exit `74`)
 
-`kleya` verifies that the paired `kleya-noded` matches its build revision before running Node operations. After updating or rebuilding `kleya`, push the matching `kleya-noded` binary:
+`kleya` verifies that `kleyad` and `kleya-noded` on the paired Node match its build revision before running Node operations. The error names both revisions. After updating or rebuilding `kleya`, push the matching binaries:
 
 ```bash
 kleya node update <HANDLE>
-# Or with a locally built Linux binary:
-kleya node update <HANDLE> --binary ./target/aarch64-unknown-linux-gnu/release/kleya-noded
+# Or with locally built Linux binaries:
+kleya node update <HANDLE> \
+  --core-binary ./target/aarch64-unknown-linux-gnu/release/kleyad \
+  --binary ./target/aarch64-unknown-linux-gnu/release/kleya-noded
 ```
 
-For temporary development testing against an older Node, you may pass `KLEYA_ALLOW_REVISION_MISMATCH=1`, though mismatched wire revisions may not understand each other.
+| `kleya node update` says | Cause | Fix |
+|---|---|---|
+| `the local kleyad runs revision ...` | The daemon of the previous `kleya` is still running on your workstation | `kleya daemon stop`, then run the update again |
+| `the Node refused the pushed kleyad: ...` | The file is not intact, is built for another architecture or reports another revision. Nothing changed on the Node | Pass a file built for the Node from the same commit as `kleya` |
+| `the Node refused the pushed ...: another pushed binary is still being installed` | An earlier update, perhaps one you interrupted, has not ended on the Node | Wait two minutes, then run the update again |
+| `the Node refused the pushed kleya-noded: ... rolled back` | The new `kleya-noded` did not start or register. The previous one runs again | Read `journalctl -u kleya-noded` on the Node, then run the update again |
+| `... is running but was not restarted ...: sudo: a password is required` | `kleyad` may not restart the service. The previous binary is back in place, and `kleyad` itself is updated | [Add the sudo rule](nodes.md#letting-kleyad-restart-services) on the Node, then run the update again |
+| `kleya-noded.service is NOT running, start it on that host ...` or `... may not be running ...` | The service could not be started again. The message also says which binary is in place | Run the update again with a working `kleya-noded`, which also starts the service. If that fails too, run `sudo systemctl restart kleya-noded` on the Node and read `journalctl -u kleya-noded`. `kleya` cannot open a shell there while the service is stopped, so use your provider's console |
+| `... it last announced revision <OLD>` | The new `kleyad` stopped or was not confirmed, and the Node restored the previous one | Read `journalctl -u kleyad` on the Node, then run the update again |
+| `... it did not return` | The Node is unreachable, or `kleyad` runs there without a supervisor and is stopped | Start `kleyad` on the host. If `kleyad.pending` still exists beside it, first [put `kleyad.previous` back](nodes.md#updating-revoking-and-terminating-nodes) |
+
+A Node too old to complete the handshake of this `kleya` cannot be updated remotely. The command then fails before it pushes anything. Relaunch the Node, or replace `kleyad` on the host.
+
+`kleya cap enable` and `kleya cap disable` with `--node` fail with `cannot enable ...` or `cannot stop ...; run on that host: sudo systemctl ...` if `kleyad` may not make that change. On a launched Node it may only restart services. Run the command that the message names on the Node. `kleya-spaced is not installed on that host` means that no binary was pushed for `spaces`. stderr says why.
+
+For temporary development testing against an older Node, you may set `KLEYA_ALLOW_REVISION_MISMATCH=1`, though mismatched wire revisions may not understand each other. The local `kleyad` reads it when it starts, so run `kleya daemon stop` first.
 
 ## Trusted `bin_dir` and plugin permission errors
 
@@ -53,8 +85,17 @@ Kleya refuses to execute `kleyad`, `kleya-noded`, `kleya-spaced`, `kleya-node-*`
 | `trusted bin_dir must be a non-symlink directory` | `bin_dir` itself is a symlink | Set `capabilities.bin_dir` in `config.toml` to the real canonical directory path |
 | `trusted executable must be a non-symlink regular file` | The binary inside `bin_dir` is a symlink (common with Homebrew/Nix symlinks) | Copy or install the real binary into a dedicated `bin_dir` (e.g. `~/.local/bin`) and configure `capabilities.bin_dir` |
 | `trusted executable must be owned by user or root and not group/world-writable` | Binary mode has `g+w` or `o+w` | `chmod 0755 <bin_dir>/<binary>` |
+| `kleyad binary not found in …` | Core daemon missing from `bin_dir` | Install it from the `kleya-daemon` archive or installer of your `kleya`'s release (see [Install](getting-started.md#2-install-kleya-and-kleyad)) |
 | `compute provider plugin 'kleya-node-aws' is not installed` | Plugin missing from `bin_dir` | Run `kleya node provider enable aws` |
 | `kleya-spaced is not installed` | Spaces daemon missing from `bin_dir` | Run `kleya cap enable spaces` |
+
+## `\u001b`, `\n` or similar in output
+
+The value contains a control character or a bidirectional control, and `kleya` shows it instead of sending it to your terminal. Most often a tool put a line feed or a color code into a name or message. `--json` gives the exact value to a program.
+
+If the text came from a Node, treat it as a warning sign. `kleyad` and `kleya-noded` remove control characters from their messages, so look at what else that Node does before you trust it.
+
+An `invalid NodeFrame`, `CoreFrame` or `SpaceIpcResponse` (exit `74`) means that the other side broke the protocol. The message names it: update the local binary with `kleya update`, or a Node with [`kleya node update`](nodes.md#updating-revoking-and-terminating-nodes). If a current Node still sends one, do not trust it.
 
 ## AWS EC2 & KMS enrollment errors
 
@@ -99,14 +140,35 @@ KLEYA_PEER_DIRECT_ADDRS=192.168.1.50:51820 kleya connect my-box
 
 - **Missing `mount.nfs`:** Install `nfs-utils` (AL2023/RHEL/Fedora: `sudo dnf install -y nfs-utils`; Debian/Ubuntu: `sudo apt-get install -y nfs-common`).
 - **Non-root passwordless sudo:** When running `kleya-spaced` as a non-root user on Linux, `space-nfs` runs `sudo -n mount -t nfs ...` and `sudo -n umount ...`. If `sudo -n` fails with `a password is required`, grant passwordless `mount`/`umount` for your user or run the mount helper with appropriate privileges.
-- **Unresponsive stale mount after a crash:** Force-unmount with `kleya space unmount <NAME> --force` (runs `umount -l` on Linux).
+- **Unresponsive stale mount after a crash:** If `kleya-spaced` was killed, its mount stays without a server, and programs that use it hang. `kleya space mount` then fails with `an earlier mount of space '<NAME>' is still at ...`. Remove it with `sudo umount -f -l ~/space/<NAME>` and mount again.
 
 ### macOS (`mount_nfs`)
 
 - macOS ships `/sbin/mount_nfs` and `/sbin/umount` natively (no FUSE or kernel extension needed).
-- Mounts use `locallocks,nobrowse,vers=3,tcp` so Spotlight and Finder do not index or interfere with sparse workspaces.
-- If a mountpoint is left busy after an abrupt crash, close shells/editors inside `~/space/<NAME>` and run `kleya space unmount <NAME> --force` (runs `/sbin/umount -f`).
+- Mounts use `locallocks,nobrowse,nosuid,nodev,vers=3` over a Unix socket that only you can open, so Spotlight and Finder do not index or interfere with sparse workspaces.
+- If `kleya-spaced` was killed, its mount stays without a server. Close shells and editors inside `~/space/<NAME>`, remove the mount with `umount -f ~/space/<NAME>`, which can take 10 seconds, and mount again.
 - **Offline cold reads:** Reading an uncached file while offline returns `NFS3ERR_JUKEBOX` for up to 5 seconds and then `NFS3ERR_IO` after 15 seconds. Reconnect to S3 or a peer with the chunk and retry.
+
+### `Permission denied` under `sudo` or from a root service
+
+Only the user who mounted a Space can use its files. Root is refused like any other user, so `sudo` commands, backup agents and indexers that run as root fail inside the mount. Run the command as yourself. If a root service needs a file, copy it out of the mount first.
+
+### `the mountpoint is busy`
+
+`kleya space unmount` exits `74` and changes nothing while a program has a file open below the mountpoint or works in it. Find it, end it and repeat the command:
+
+```bash
+lsof +D ~/space/work      # macOS and Linux
+fuser -vm ~/space/work    # Linux
+```
+
+`--force` unmounts anyway. What the system has not written back by then is lost.
+
+### A Space is no longer mounted
+
+Its grant has probably expired. `kleya space status` then shows `mounted=false`, and an unmount says that the grant expired. Run `kleya space mount <NAME>` with the same `--mountpoint` and without `--ws`, or `kleya space attach <NAME> --node <HANDLE>` for a Space on a Node. Edits that were not flushed come back. See [When the grant expires](spaces.md#when-the-grant-expires).
+
+A program that had a file of the Space open may get `Stale file handle`, or hang when it next uses the file. End it with `kill -9`.
 
 ## Exit code `75` (`LeaseFenced`) recovery
 
@@ -140,9 +202,158 @@ When fenced, `kleya-spaced` switches the workspace read-only (`ROFS`) and moves 
    ```
 4. **Verify commits & clean up:** Commit your recovered changes in the active workspace (`jj status` / `git status`). If you expect frequent brief disconnects while editing alone, mount or attach with `--lease-mode optimistic`.
 
+## Refused Space records (exit `2`, or `74` from `gc`)
+
+### `record '<key>' refused` because of its time
+
+Records in the bucket count only if the store received them while their writer's grant was live. A record is refused if its own time and the store's differ by more than five minutes, if it was uploaded in parts, or if it is dated outside its grant.
+
+1. On a machine with the root key, list every failing record. This changes nothing:
+   ```bash
+   kleya space recover <SPACE>
+   ```
+2. Use the repair that fits:
+   - Many records with `reason=time`, after the bucket was copied or restored: `kleya space recover <SPACE> --copied`. See [Moving a Space to another bucket](spaces.md#moving-a-space-to-another-bucket).
+   - A key under `leases/`: `kleya space recover <SPACE> --ws <WS>`. The key does not show the workspace's name. The command prints the name on stderr if the lease can still be read. It is also the workspace that you were attaching or flushing when the host refused the lease.
+   - Another key: delete the object, once you know what wrote it. For `quarantine/`, rescue the edits first.
+
+### `the stored lease of workspace '<ws>' ...` is missing or older
+
+The bucket has gone back to an earlier lease, or lost it, for example after an old object version was restored. The host that prints this has seen a newer one. It changes nothing in the bucket and keeps your local edits.
+
+Run the command from the message, as printed, on a machine with the root key:
+
+```bash
+kleya space recover <SPACE> --ws <WS> --mark <MARK>
+```
+
+Then attach the workspace again. `kleya space recover <SPACE>` alone can report no failure there, because that machine may never have seen the newer lease.
+
+## Revoked Space grants and changed keys (exit `2`)
+
+### `this grant was revoked`
+
+The owner of the Space has ended this host's access. The Space is unmounted here. Ask the owner whether you should have access again; they give it with `kleya space mount` or `kleya space attach`.
+
+Edits that were not flushed stay encrypted on this host for as long as its `kleya-spaced` runs. Do not stop or unmount the Space if you need them. After a new grant they go to quarantine, because the workspace has been released meanwhile. See [recovery](#recovery-steps).
+
+### `this host has not received the keys of generation ...`
+
+The keys of the Space were changed and this host was left out, for example because its record in the bucket was damaged or it was attached at the same moment. It can still read what it could read before, and keeps your edits, but cannot store them. On a machine with the root key, attach the Space again, which changes nothing else:
+
+```bash
+kleya space attach <SPACE> --node <NODE>
+# or, if this is that machine
+kleya space mount <SPACE>
+```
+
+### A host cannot get the new keys
+
+`kleya space revoke` and `kleya space rotate-keys` change nothing if a host with access could not get the new keys. The message gives the object key, the Node if this machine knows it, and one of these reasons:
+
+- **`unreadable`:** attach the Space on that host again. If no host uses it any more, delete the object.
+- **`unknown-key`:** an access record is missing. Wait two minutes and repeat the command: a host that has the record puts it back in that time. Otherwise do as for `unreadable`.
+- **`no-presence`:** attach the Space on that host again, or unmount it there.
+- **`over-limit`:** unmount the Space on hosts that no longer need it.
+- **`not-in-record`:** the host attached while the keys were changed. The change is in force. Attach the Space there again.
+
+If the revocation is urgent, repeat the command with `--allow-undelivered` and attach the Space on those hosts again afterwards.
+
+### Access records in conflict
+
+Two machines with the root key have changed the access record without knowing of each other. This happens only if an older record was put back into the bucket, or a newer one was withheld from one of them. Each record may lack a revocation that the other has, so a host that only one of them revokes may have had access until now.
+
+On a machine with the root key, run:
+
+```bash
+kleya space rotate-keys <SPACE>
+```
+
+The new record has the revocations of all the others. A host that the message names, and that should have access, must be attached again. Then run `kleya space members <SPACE>` and check that only the right hosts are listed.
+
+### `the store holds an older record than the one the grant was made from`
+
+The bucket showed the host an older access record than the one that your machine knows. Somebody with access to the bucket may have put the older one back. Run the `kleya space mount` or `kleya space attach` command again: it first stores the newest record that your machine has. If this happens repeatedly, check who can write to the bucket. See [Removing a member](spaces.md#removing-a-member).
+
+### `<name>.access` or `access.signed` cannot be used
+
+A saved access record is damaged, too large or of another Space. The message names the file.
+
+- **`<name>.access`**, on a machine with the root key: do not delete it at once. Follow [A damaged local copy](spaces.md#a-damaged-local-copy).
+- **`access.signed`**, in the state directory of a host's `kleya-spaced`: delete it and attach the Space on that host again. The host then accepts the record in the bucket.
+
+### `no last good lease is known`
+
+A revoked host has replaced the lease of a workspace after it was revoked, and the access record does not say which lease was the last good one.
+
+- If another host has used the workspace, run `kleya space recover <SPACE>` there or read its error message, and run the command from the message with the `--mark` that it prints.
+- If the revoked host had created the workspace, delete the object that the message names. The name is then free, and nothing that others stored is lost.
+
+### `412 Precondition Failed without epoch advance`
+
+A lease of the workspace reached the bucket more than five minutes late, and `kleya space recover --ws` has replaced it meanwhile. This host cannot store its edits, but keeps them.
+
+1. On another host, run `kleya space ws attach <SPACE> <WS> --takeover`.
+2. Wait until this host has moved its edits to quarantine, then take the workspace back here with the same command and follow the [recovery steps](#recovery-steps).
+
+If you have no other host, attach a new workspace on this one and copy your files into it.
+
+## Incomplete or uncertain Space data (exit `74`)
+
+### `garbage collection stopped`
+
+`kleya space gc` could not tell what is still in use, so it deleted nothing further. The message names the object and how many objects had been deleted before; those were not in use.
+
+1. If the object is a record or a snapshot, list what fails with `kleya space recover <SPACE>` and repair it as described [above](#refused-space-records-exit-2-or-74-from-gc) or [below](#a-workspace-has-lost-files-incomplete).
+2. If the store could not be reached or the lock was lost, wait a minute.
+3. Run `kleya space gc <SPACE>` again.
+
+### A workspace has lost files (`incomplete`)
+
+Objects are gone from the bucket, for example because of a lifecycle rule or a manual deletion.
+
+1. Find the damage. This changes nothing:
+   ```bash
+   kleya space recover <SPACE>
+   ```
+2. On every host that has the workspace mounted, copy out what can still be read, then unmount it there.
+3. Restore a complete snapshot. The command shows it, lists the lost files and asks:
+   ```bash
+   kleya space recover <SPACE> --ws <WS>
+   ```
+4. Add `--accept-loss` only if no complete snapshot is left, or if the newer changes matter more to you than the lost files.
+5. Attach the workspace again and copy the rescued files back.
+
+A `quarantine/` record whose snapshot is gone cannot be repaired. Delete the object from the bucket.
+
+### `flush of workspace '<ws>' is incomplete`
+
+Your edits are not yet safely in the bucket. They are kept on this host. If the command was an unmount, the Space is no longer mounted but still holds them.
+
+- If the message names a path, its content can no longer be read from this host, a peer or the bucket. Delete the file or put it back from another copy, then retry. After a failed unmount, run `kleya space mount` first to reach the file.
+- Otherwise the upload took longer than six hours, or an uploaded object could not be found again. Retry.
+
+**Do not unmount with `--force`.** It discards the edits.
+
+### `missing field 'key_id'` when attaching a Space
+
+The Space was created by an earlier release, whose records this release cannot read. The message can also name `store_copies`. Replace it with a new Space:
+
+1. With the **earlier** release, mount the Space, copy your files out of the mount, push your commits, and unmount.
+2. Update `kleya` and `kleya-spaced`.
+3. Run `kleya space init` with a **new name**, and a new prefix or an empty bucket. The old name would replace the old Space's root key, and a prefix that already has a manifest is refused.
+4. Mount the new Space and copy your work in.
+
+## Exit code `76` (`RevokeNotAcknowledged`)
+
+`kleya node revoke` has revoked the Node on this host and closed its sessions, but the Node did not acknowledge. The reason is on stderr. Your host no longer trusts the Node, so nothing is left to do for its safety. To let the Node know, repeat `kleya node revoke <HANDLE>` when it is reachable. A Node that acted on the notice but whose answer was lost stays silent, and the command keeps exiting `76`.
+
 ## `kleya update` issues
 
 - **Exit `2` in non-interactive shells:** `kleya update` refuses to prompt when stdin is not a terminal; pass `kleya update --yes` (or `--check` to inspect only).
 - **Package-managed binary:** `kleya update` refuses to overwrite executables managed by Homebrew, Nix, snap, or read-only system directories like `/usr/bin`. Update via your package manager instead.
-- **`kleya-spaced` marked `stage-only`:** Expected behavior whenever Spaces are mounted locally so active NFSv3 mounts are never interrupted. Unmount Spaces and remount to pick up the new binary.
+- **`release … does not contain, or lists no digest for: …` (exit `74`):** The release has no archive for a binary installed in `bin_dir`, so nothing was replaced. The named binaries speak one protocol revision with `kleya`, and a partial update would leave them unable to work together. Wait for a complete release or name another with `--version`. If you no longer want the binary, delete it from `bin_dir` and run `kleya update` again.
+- **`Replaced: … Not replaced: …` (exit `74`):** Replacing the binaries stopped part way, for example because a directory is in the place of one. Remove the cause given at the start of the message and run `kleya update` again. It replaces only what is not yet at the new version. `kleya` is replaced last, so `kleya --version` shows the old release until then.
+- **`… cannot be updated: trusted …` (exit `74`):** A binary in `bin_dir`, or the directory itself, fails the [trust checks](#trusted-bin_dir-and-plugin-permission-errors), so it was not run to learn its version, and nothing was replaced. Fix its permissions or delete it.
+- **`kleya-spaced` marked `stage-only`:** Expected behavior whenever Spaces are mounted locally so active NFSv3 mounts are never interrupted. Unmount Spaces and remount to pick up the new binary. If the release notes ask for it, peers cannot fetch from a mounted Space until you do, and read from S3 instead.
 - **Active capabilities during daemon retirement:** If `kleyad` has active capabilities running after `kleya update`, it stays alive until you run `kleya daemon stop` when ready.

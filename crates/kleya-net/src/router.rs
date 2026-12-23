@@ -2,19 +2,28 @@
 //! `paired-controller-only` enforcement, `DialPeer`, and `kleyad.sock` bus server.
 
 use crate::{
-    dials::{admit_or_retry, Source, STALE_DIAL_TIMEOUT},
+    dials::{
+        admit_or_retry, Attempt, Attempts, Place, Queue, Source, STALE_DIAL_TIMEOUT,
+        UNAUTHORIZED_CLOSE_CODE,
+    },
     identity::{random_32, HostIdentity},
+    peers::{ActiveSession, CoreRegistration, PeerRole, Peers, Unauthenticated},
     storage::failure,
     streams::{serve_streams, BridgedStream, StreamBridge},
-    transport::{build_endpoint_addr, dial_alpn, export_channel_binding},
+    transport::{build_endpoint_addr, dial_alpn, export_channel_binding, raise_receive_limits},
 };
 use async_trait::async_trait;
 use iroh::{
-    endpoint::{Connection, Incoming},
+    endpoint::{Connection, Incoming, RecvStream, SendStream},
     Endpoint, EndpointId,
 };
 use kleya_core::{
-    AlpnName, Blake3Digest, CapabilityName, Error, IpcVersion, IrohEndpointId, Result,
+    limits::{
+        BUS_WRITE_TIMEOUT_SECONDS, HANDSHAKING_DIALS_MAX, ROUTE_KEY_READ_TIMEOUT_SECONDS,
+        SESSION_AUTH_TIMEOUT_SECONDS, UNAUTHENTICATED_PRUNE_INTERVAL_SECONDS,
+        UNAUTHENTICATED_SESSIONS_MAX,
+    },
+    AlpnName, Blake3Digest, CapabilityName, IpcVersion, IrohEndpointId, Result,
 };
 use kleya_ipc::{
     read_frame, write_frame, BusClientKind, BusErrorCode, BusHello, BusRequest, BusResponse,
@@ -23,6 +32,7 @@ use kleya_ipc::{
 };
 use std::{
     collections::{BTreeSet, HashMap},
+    future::IntoFuture,
     path::PathBuf,
     sync::{
         atomic::{AtomicU64, AtomicUsize, Ordering},
@@ -37,10 +47,36 @@ use tokio::{
 };
 use tokio_util::sync::CancellationToken;
 
-const ROUTE_KEY_READ_TIMEOUT: Duration = Duration::from_secs(5);
+const ROUTE_KEY_READ_TIMEOUT: Duration = Duration::from_secs(ROUTE_KEY_READ_TIMEOUT_SECONDS);
+const SESSION_AUTH_TIMEOUT: Duration = Duration::from_secs(SESSION_AUTH_TIMEOUT_SECONDS);
+const PRUNE_INTERVAL: Duration = Duration::from_secs(UNAUTHENTICATED_PRUNE_INTERVAL_SECONDS);
+const BUS_WRITE_TIMEOUT: Duration = Duration::from_secs(BUS_WRITE_TIMEOUT_SECONDS);
 const CAPABILITY_CONTROL_TIMEOUT: Duration = Duration::from_secs(30);
-const UNAUTHORIZED_CLOSE_CODE: u32 = 4;
+// A controller hears of an unmount that failed on its Node before it stops waiting itself.
+const _: () = assert!(
+    kleya_core::limits::TERMINATE_UNMOUNT_TIMEOUT_SECONDS > CAPABILITY_CONTROL_TIMEOUT.as_secs()
+);
 const UNKNOWN_ROUTE_CLOSE_CODE: u32 = 5;
+
+/// What a remote Node answered to a `BusRequest::RemoteCoreRequest`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RemoteCoreAnswer {
+    /// Binding after the session, with the values an enrollment or recovery committed.
+    pub binding: HostBinding,
+    /// The Node's answer to the frame.
+    pub frame: CoreFrame,
+    /// Build revision the Node's `kleyad` announced on that session, or `unknown`.
+    pub node_revision: String,
+}
+
+/// Result of a `BusRequest::RevokeHost`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RevokedHost {
+    /// The revoked binding as stored.
+    pub binding: HostBinding,
+    /// Connections to the Node that were closed.
+    pub closed_sessions: u64,
+}
 
 /// Hook implemented by `kleyad` (`kleya-daemon`) to handle `kleya/core/1` sessions
 /// and `BusRequest::RemoteCoreRequest` without coupling `kleya-net` to daemon CLI/update logic.
@@ -49,6 +85,17 @@ pub trait CoreSessionHandler: Send + Sync {
     /// Handle an incoming QUIC connection on ALPN `kleya/core/1` with its classified [`Source`].
     async fn handle_incoming_core(&self, source: Source, conn: Connection, router: Arc<BusRouter>);
 
+    /// Close the unauthenticated `kleya/core/1` connections that are past their age limit at
+    /// `now`. [`BusServer::run`] calls it every second.
+    fn prune_incoming_core(&self, now: tokio::time::Instant);
+
+    /// Execute a `BusRequest::RevokeHost`: revoke a Node on this host without contacting it.
+    async fn handle_revoke_host(
+        &self,
+        binding: HostBinding,
+        router: Arc<BusRouter>,
+    ) -> std::result::Result<RevokedHost, (BusErrorCode, String)>;
+
     /// Execute a `BusRequest::RemoteCoreRequest` from the local CLI against a remote Node.
     async fn handle_remote_core_request(
         &self,
@@ -56,7 +103,7 @@ pub trait CoreSessionHandler: Send + Sync {
         frame: CoreFrame,
         options: RemoteCoreOptions,
         router: Arc<BusRouter>,
-    ) -> std::result::Result<(HostBinding, CoreFrame), (BusErrorCode, String)>;
+    ) -> std::result::Result<RemoteCoreAnswer, (BusErrorCode, String)>;
 }
 
 struct RegisteredCapability {
@@ -64,14 +111,6 @@ struct RegisteredCapability {
     descriptor: CapabilityDescriptor,
     route_key: Option<[u8; 32]>,
     notify_tx: mpsc::UnboundedSender<BusResponse>,
-}
-
-struct ActiveSession {
-    conn: Connection,
-    pending_outbound_route_key: Option<[u8; 32]>,
-    next_stream_id: u64,
-    owner_capability: Option<(CapabilityName, String)>,
-    owner_cli_client_id: Option<u64>,
 }
 
 /// Cached `(relay_url, direct_addrs)` connection hints for a remote peer.
@@ -83,10 +122,15 @@ pub struct BusRouter {
     identity: Arc<HostIdentity>,
     revision: String,
     stream_bridge: Arc<StreamBridge>,
+    /// Dials of each source that ended unauthenticated.
+    attempts: Attempts,
+    /// QUIC handshakes in progress.
+    handshaking: Queue<CancellationToken>,
+    /// Incoming `capability-e2e` connections not yet reported as authenticated.
+    unauthenticated: Queue<Connection>,
     capabilities: Mutex<HashMap<(CapabilityName, String), RegisteredCapability>>,
-    /// Peers currently authenticated on one or more active paired `kleya/core/1` sessions -> `(refcount, peer PQC digest)`.
-    paired_peers: Mutex<HashMap<EndpointId, (usize, Blake3Digest)>>,
-    sessions: Mutex<HashMap<String, ActiveSession>>,
+    /// Peer roles, capability sessions, and revoked Nodes.
+    peers: Peers,
     peer_hints: Mutex<HashMap<EndpointId, PeerAddrHints>>,
     last_activity: Mutex<Instant>,
     active_bus_clients: AtomicUsize,
@@ -104,9 +148,11 @@ impl BusRouter {
             identity,
             revision,
             stream_bridge: Arc::new(StreamBridge::new()),
+            attempts: Attempts::default(),
+            handshaking: Queue::new(HANDSHAKING_DIALS_MAX, STALE_DIAL_TIMEOUT),
+            unauthenticated: Queue::new(UNAUTHENTICATED_SESSIONS_MAX, SESSION_AUTH_TIMEOUT),
             capabilities: Mutex::new(HashMap::new()),
-            paired_peers: Mutex::new(HashMap::new()),
-            sessions: Mutex::new(HashMap::new()),
+            peers: Peers::default(),
             peer_hints: Mutex::new(HashMap::new()),
             last_activity: Mutex::new(Instant::now()),
             active_bus_clients: AtomicUsize::new(0),
@@ -114,7 +160,7 @@ impl BusRouter {
             next_reg_epoch: AtomicU64::new(1),
             next_session_seq: AtomicU64::new(1),
         };
-        router.sync_endpoint_alpns();
+        router.sync_endpoint_alpns(&HashMap::new());
         router
     }
 
@@ -172,10 +218,13 @@ impl BusRouter {
     /// Number of active routed capability sessions.
     #[must_use]
     pub fn active_session_count(&self) -> usize {
-        self.sessions
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .len()
+        self.peers.lock().sessions.len()
+    }
+
+    /// Number of registered `kleya/core/1` sessions.
+    #[must_use]
+    pub fn core_session_count(&self) -> usize {
+        self.peers.lock().core_session_count()
     }
 
     /// Number of active local connections on `kleyad.sock`.
@@ -209,74 +258,67 @@ impl BusRouter {
             .cloned()
     }
 
-    /// Mark a remote peer as actively authenticated on a paired `kleya/core/1` session (refcounted).
-    pub fn mark_peer_paired(&self, peer: EndpointId, peer_pqc: Blake3Digest) {
-        let mut map = self
-            .paired_peers
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        match map.get_mut(&peer) {
-            Some((count, existing_pqc)) => {
-                *count += 1;
-                *existing_pqc = peer_pqc;
-            }
-            None => {
-                map.insert(peer, (1, peer_pqc));
-            }
-        }
-    }
-
-    /// Decrement the active paired `kleya/core/1` session count for `peer`, removing when zero.
-    pub fn unmark_peer_paired(&self, peer: &EndpointId) {
-        let mut map = self
-            .paired_peers
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        let remove = match map.get_mut(peer) {
-            Some((count, _)) if *count > 1 => {
-                *count -= 1;
-                false
-            }
-            Some(_) => true,
-            None => false,
-        };
-        if remove {
-            map.remove(peer);
-        }
-    }
-
-    /// Immediately revoke `peer` regardless of refcount and close all active capability sessions
-    /// associated with `peer` (`01-identity-and-enrollment.md` revocation contract).
-    pub fn revoke_peer(&self, peer: &EndpointId) {
-        self.paired_peers
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .remove(peer);
-        let mut to_close = Vec::new();
-        {
-            let mut sessions = self.sessions.lock().unwrap_or_else(PoisonError::into_inner);
-            sessions.retain(|_, session| {
-                if &session.conn.remote_id() == peer {
-                    to_close.push(session.conn.clone());
-                    false
-                } else {
-                    true
-                }
-            });
-        }
-        for conn in to_close {
-            conn.close(UNAUTHORIZED_CLOSE_CODE.into(), b"revoked");
-        }
-    }
-
-    /// Check whether `peer` currently holds an active post-quantum-authenticated `kleya/core/1` session.
+    /// Give the peer of an authenticated `kleya/core/1` session its role until the returned
+    /// registration is dropped or the peer is revoked, and raise the receive limits of the
+    /// connection. `None` for a Node that is revoked.
     #[must_use]
-    pub fn verified_paired_pqc(&self, peer: &EndpointId) -> Option<Blake3Digest> {
-        self.paired_peers
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .get(peer)
-            .map(|(_, pqc)| pqc.clone())
+    pub fn register_core_session(
+        &self,
+        conn: &Connection,
+        role: PeerRole,
+    ) -> Option<CoreRegistration> {
+        let registration = self.peers.register(conn.clone(), role)?;
+        raise_receive_limits(conn);
+        Some(registration)
+    }
+
+    /// Close unauthenticated connections that are past the age limit of their queue at `now`.
+    fn prune_unauthenticated(&self, now: tokio::time::Instant) {
+        self.attempts.prune(now);
+        self.handshaking.prune(now);
+        self.unauthenticated.prune(now);
+        self.stream_bridge.prune();
+    }
+
+    /// Whether `peer` holds the role `controller` now.
+    #[must_use]
+    pub fn is_controller(&self, peer: &EndpointId) -> bool {
+        self.peers.lock().holds_controller(*peer)
+    }
+
+    /// Whether `peer` is a revoked Node, whatever other role it holds.
+    #[must_use]
+    pub fn is_revoked_node(&self, peer: &EndpointId) -> bool {
+        self.peers.lock().revoked.contains(peer)
+    }
+
+    /// Refuse Nodes that were revoked before this process started.
+    pub fn refuse_nodes(&self, revoked: impl IntoIterator<Item = EndpointId>) {
+        self.peers.lock().revoked.extend(revoked);
+    }
+
+    /// Stop refusing a Node that has been paired again.
+    pub fn accept_node(&self, peer: &EndpointId) {
+        self.peers.lock().revoked.remove(peer);
+    }
+
+    /// Refuse `peer` from now on, close every session with it, whichever side opened it, and
+    /// return the number of connections closed.
+    pub fn revoke_node(&self, peer: &EndpointId) -> usize {
+        let conns = {
+            let mut peers = self.peers.lock();
+            peers.revoked.insert(*peer);
+            peers.take_peer(*peer)
+        };
+        close_revoked(conns)
+    }
+
+    /// End the role of this host's controller and close every session with it, except the
+    /// connection `keep`, which the caller still needs for its answer.
+    pub fn revoke_controller(&self, peer: &EndpointId, keep: Option<&Connection>) -> usize {
+        let mut conns = self.peers.lock().take_peer(*peer);
+        conns.retain(|conn| keep.is_none_or(|kept| kept.stable_id() != conn.stable_id()));
+        close_revoked(conns)
     }
 
     /// Return all currently registered [`CapabilityDescriptor`]s.
@@ -384,76 +426,60 @@ impl BusRouter {
                 notify_tx,
             },
         );
+        self.sync_endpoint_alpns(&map);
         drop(map);
         self.touch_activity();
-        self.sync_endpoint_alpns();
         Ok(())
     }
 
     /// Unregister a capability instance, close its active sessions, and refresh `Endpoint::set_alpns`.
     pub fn unregister_capability(&self, capability: &CapabilityName, instance: &str) -> bool {
         let key = (capability.clone(), instance.to_owned());
-        let removed = self
+        let mut map = self
             .capabilities
             .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .remove(&key)
-            .is_some();
+            .unwrap_or_else(PoisonError::into_inner);
+        let removed = map.remove(&key).is_some();
+        if removed {
+            self.sync_endpoint_alpns(&map);
+        }
+        drop(map);
         if removed {
             self.close_sessions_for_capability(&key);
             self.touch_activity();
-            self.sync_endpoint_alpns();
         }
         removed
     }
 
     fn close_sessions_for_capability(&self, cap_key: &(CapabilityName, String)) {
-        let mut to_close = Vec::new();
-        {
-            let mut sessions = self.sessions.lock().unwrap_or_else(PoisonError::into_inner);
-            sessions.retain(|_, s| {
-                if s.owner_capability.as_ref() == Some(cap_key) {
-                    to_close.push(s.conn.clone());
-                    false
-                } else {
-                    true
-                }
-            });
-        }
-        for conn in to_close {
+        let owned = |s: &ActiveSession| s.owner_capability.as_ref() == Some(cap_key);
+        let conns = self.peers.lock().take_sessions(owned);
+        for conn in conns {
             conn.close(0u32.into(), b"capability unregistered");
         }
     }
 
     fn close_sessions_for_cli_client(&self, client_id: u64) {
-        let mut to_close = Vec::new();
-        {
-            let mut sessions = self.sessions.lock().unwrap_or_else(PoisonError::into_inner);
-            sessions.retain(|_, s| {
-                if s.owner_cli_client_id == Some(client_id) {
-                    to_close.push(s.conn.clone());
-                    false
-                } else {
-                    true
-                }
-            });
-        }
-        for conn in to_close {
+        let owned = |s: &ActiveSession| s.owner_cli_client_id == Some(client_id);
+        let conns = self.peers.lock().take_sessions(owned);
+        for conn in conns {
             conn.close(0u32.into(), b"cli disconnected");
         }
     }
 
-    fn sync_endpoint_alpns(&self) {
+    /// Serve `kleya/core/1` and the ALPNs of the capabilities in `registered`. The caller holds the
+    /// lock of the map. Otherwise two changes at once could leave the endpoint with the older set,
+    /// which refuses every dial to a registered capability.
+    fn sync_endpoint_alpns(
+        &self,
+        registered: &HashMap<(CapabilityName, String), RegisteredCapability>,
+    ) {
         let mut alpns: BTreeSet<Vec<u8>> = BTreeSet::new();
         alpns.insert(AlpnName::core_v1().as_bytes().to_vec());
-        let map = self
-            .capabilities
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        for reg in map.values() {
-            alpns.insert(reg.descriptor.alpn.as_bytes().to_vec());
+        for capability in registered.values() {
+            alpns.insert(capability.descriptor.alpn.as_bytes().to_vec());
         }
-        drop(map);
+        assert!(alpns.len() <= registered.len() + 1);
         self.endpoint.set_alpns(alpns.into_iter().collect());
     }
 
@@ -497,31 +523,37 @@ impl BusRouter {
         };
         let addr = build_endpoint_addr(&peer, relay_url.as_deref(), &direct_addrs)
             .map_err(|e| (BusErrorCode::Invalid, e.to_string()))?;
+        if self.peers.lock().refuses(addr.id) {
+            return Err(revoked_node());
+        }
         self.set_peer_addr_hints(addr.id, relay_url, direct_addrs);
         let conn = dial_alpn(&self.endpoint, addr, &alpn)
             .await
             .map_err(|e| (BusErrorCode::Io, e.to_string()))?;
         let channel_binding =
             export_channel_binding(&conn).map_err(|e| (BusErrorCode::Io, e.to_string()))?;
-        let verified_peer_pqc = self.verified_paired_pqc(&conn.remote_id());
         let session_id = self.allocate_session_id();
         self.touch_activity();
+        let session = ActiveSession {
+            conn: conn.clone(),
+            pending_outbound_route_key: rk_bytes,
+            next_stream_id: 1,
+            owner_capability,
+            owner_cli_client_id,
+            unauthenticated: None,
+            relays: CancellationToken::new(),
+        };
+        let relays = session.relays.clone();
+        // The Node may have been revoked during the dial. This host accepts only the outcome of
+        // its own dial here, so the policy of the capability is that of the remote host.
+        let Ok(verified_peer_pqc) =
+            self.admit_session(&session_id, session, CapabilityAuthPolicy::CapabilityE2e)
+        else {
+            conn.close(UNAUTHORIZED_CLOSE_CODE.into(), b"revoked");
+            return Err(revoked_node());
+        };
 
-        self.sessions
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .insert(
-                session_id.clone(),
-                ActiveSession {
-                    conn: conn.clone(),
-                    pending_outbound_route_key: rk_bytes,
-                    next_stream_id: 1,
-                    owner_capability,
-                    owner_cli_client_id,
-                },
-            );
-
-        self.spawn_inbound_stream_acceptors(session_id.clone(), conn, owner_notify);
+        self.spawn_inbound_stream_acceptors(session_id.clone(), conn, relays, owner_notify);
 
         Ok(BusResponse::SessionOpened {
             session_id,
@@ -529,6 +561,24 @@ impl BusRouter {
             channel_binding,
             verified_peer_pqc,
         })
+    }
+
+    /// Insert a capability session if its peer is admitted, and return the digest pinned for a
+    /// peer that is this host's Node. The check and the insertion happen under one lock.
+    fn admit_session(
+        &self,
+        session_id: &str,
+        session: ActiveSession,
+        policy: CapabilityAuthPolicy,
+    ) -> std::result::Result<Option<Blake3Digest>, NotAdmitted> {
+        let peer = session.conn.remote_id();
+        let mut peers = self.peers.lock();
+        if !peers.admits(peer, policy) {
+            return Err(NotAdmitted);
+        }
+        let replaced = peers.sessions.insert(session_id.to_owned(), session);
+        assert!(replaced.is_none());
+        Ok(peers.node_pqc(peer))
     }
 
     /// Open a new bidirectional or unidirectional stream on an active session and return
@@ -539,9 +589,9 @@ impl BusRouter {
         direction: StreamDirection,
         role: Option<u8>,
     ) -> std::result::Result<BusResponse, (BusErrorCode, String)> {
-        let (conn, stream_id, route_key_prefix) = {
-            let mut sessions = self.sessions.lock().unwrap_or_else(PoisonError::into_inner);
-            let Some(session) = sessions.get_mut(session_id) else {
+        let (conn, stream_id, route_key_prefix, relays) = {
+            let mut peers = self.peers.lock();
+            let Some(session) = peers.sessions.get_mut(session_id) else {
                 return Err((
                     BusErrorCode::NotFound,
                     format!("unknown session {session_id}"),
@@ -554,7 +604,7 @@ impl BusRouter {
             } else {
                 None
             };
-            (session.conn.clone(), id, rk)
+            (session.conn.clone(), id, rk, session.relays.clone())
         };
 
         let bridged = match direction {
@@ -586,7 +636,7 @@ impl BusRouter {
 
         let claim_token = self
             .stream_bridge
-            .register(bridged)
+            .register(bridged, relays)
             .map_err(|e| (BusErrorCode::Io, e.to_string()))?;
 
         Ok(BusResponse::StreamReady {
@@ -600,17 +650,37 @@ impl BusRouter {
 
     /// Close an active session by ID.
     pub fn close_session(&self, session_id: &str) -> bool {
-        let removed = self
-            .sessions
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .remove(session_id);
+        let removed = self.peers.lock().sessions.remove(session_id);
         if let Some(session) = removed {
             session.conn.close(0u32.into(), b"closed");
             true
         } else {
             false
         }
+    }
+
+    /// Raise the receive limits of a session whose peer the capability has authenticated.
+    /// Repeating it, or calling it for a session with raised limits, changes nothing.
+    fn authenticate_session(
+        &self,
+        session_id: &str,
+    ) -> std::result::Result<(), (BusErrorCode, String)> {
+        let mut peers = self.peers.lock();
+        let session = peers.sessions.get_mut(session_id);
+        let live = session.filter(|s| s.conn.close_reason().is_none());
+        let unknown = || {
+            let reason = format!("unknown session {session_id}");
+            (BusErrorCode::NotFound, reason)
+        };
+        let session = live.ok_or_else(unknown)?;
+        if let Some(unauthenticated) = session.unauthenticated.take() {
+            if !unauthenticated.authenticated() {
+                return Err(unknown());
+            }
+            raise_receive_limits(&session.conn);
+        }
+        assert!(session.unauthenticated.is_none());
+        Ok(())
     }
 
     fn allocate_session_id(&self) -> String {
@@ -620,8 +690,9 @@ impl BusRouter {
         format!("sess-{seq}-{rand_suffix}")
     }
 
-    /// Handle one newly accepted QUIC connection by ALPN, auth policy, and optional `route_key`.
-    pub async fn dispatch_incoming_connection(
+    /// Decide on one incoming dial without waiting: ask for address validation, or complete the
+    /// QUIC handshake and route the connection in a task of its own.
+    fn accept_dial(
         self: &Arc<Self>,
         incoming: Incoming,
         core_handler: Option<Arc<dyn CoreSessionHandler>>,
@@ -629,193 +700,203 @@ impl BusRouter {
         let Some((source, admitted)) = admit_or_retry(incoming) else {
             return;
         };
-        let Ok(Ok(conn)) = tokio::time::timeout(STALE_DIAL_TIMEOUT, admitted).await else {
-            return;
-        };
-        let alpn = conn.alpn().to_vec();
-        if alpn == AlpnName::core_v1().as_bytes() {
-            if let Some(handler) = core_handler {
-                handler
-                    .handle_incoming_core(source, conn, Arc::clone(self))
-                    .await;
-            }
+        if !self.attempts.admits(&source, tokio::time::Instant::now()) {
+            admitted.ignore();
             return;
         }
-        self.route_capability_connection(conn, &alpn).await;
+        let attempt = self.attempts.begin(source.clone());
+        let stop = CancellationToken::new();
+        let place = self.handshaking.enter(source.clone(), stop.clone());
+        let router = Arc::clone(self);
+        tokio::spawn(async move {
+            let connected = tokio::select! {
+                biased;
+                connected = admitted.into_future() => connected,
+                () = stop.cancelled() => return,
+            };
+            let Ok(conn) = connected else {
+                return;
+            };
+            if place.leave() {
+                router
+                    .route_connection(source, attempt, conn, core_handler)
+                    .await;
+            } else {
+                conn.close(UNAUTHORIZED_CLOSE_CODE.into(), b"dropped");
+            }
+        });
     }
 
-    #[allow(clippy::type_complexity)]
-    async fn resolve_multiplexed_target(
-        &self,
-        conn: &Connection,
-        alpn: &[u8],
-        all_paired_only: bool,
-    ) -> Option<(
-        (CapabilityName, String),
-        CapabilityAuthPolicy,
-        mpsc::UnboundedSender<BusResponse>,
-        Option<(iroh::endpoint::SendStream, iroh::endpoint::RecvStream)>,
-    )> {
-        if all_paired_only && self.verified_paired_pqc(&conn.remote_id()).is_none() {
-            conn.close(
-                UNAUTHORIZED_CLOSE_CODE.into(),
-                b"paired controller required",
-            );
-            return None;
+    /// Route one new QUIC connection by ALPN, auth policy, and optional `route_key`.
+    async fn route_connection(
+        self: &Arc<Self>,
+        source: Source,
+        attempt: Attempt,
+        conn: Connection,
+        core_handler: Option<Arc<dyn CoreSessionHandler>>,
+    ) {
+        let alpn = conn.alpn().to_vec();
+        if alpn != AlpnName::core_v1().as_bytes() {
+            self.route_capability_connection(source, attempt, conn, &alpn)
+                .await;
+        } else if let Some(handler) = core_handler {
+            // Parked and held sessions make these few, so every one of them counts.
+            drop(attempt);
+            handler
+                .handle_incoming_core(source, conn, Arc::clone(self))
+                .await;
         }
-        let first_bi = tokio::time::timeout(ROUTE_KEY_READ_TIMEOUT, conn.accept_bi()).await;
-        let Ok(Ok((tx, mut rx))) = first_bi else {
-            conn.close(UNKNOWN_ROUTE_CLOSE_CODE.into(), b"missing route_key stream");
+    }
+
+    /// Read the `route_key` that opens the first stream of `conn` and find its registrant.
+    async fn resolve_multiplexed_target(&self, conn: &Connection, alpn: &[u8]) -> Option<Target> {
+        let mut route_key = [0u8; 32];
+        let opening = tokio::time::timeout(ROUTE_KEY_READ_TIMEOUT, async {
+            let (tx, mut rx) = conn.accept_bi().await.ok()?;
+            rx.read_exact(&mut route_key).await.ok()?;
+            Some((tx, rx))
+        });
+        let Ok(Some(opening)) = opening.await else {
+            conn.close(UNKNOWN_ROUTE_CLOSE_CODE.into(), b"missing route_key");
             return None;
         };
-        let mut rk = [0u8; 32];
-        let read = tokio::time::timeout(ROUTE_KEY_READ_TIMEOUT, rx.read_exact(&mut rk)).await;
-        if !matches!(read, Ok(Ok(()))) {
-            conn.close(UNKNOWN_ROUTE_CLOSE_CODE.into(), b"invalid route_key prefix");
-            return None;
-        }
-        let found = {
+        let target = {
             let map = self
                 .capabilities
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner);
             map.iter()
-                .find(|(_, r)| r.descriptor.alpn.as_bytes() == alpn && r.route_key == Some(rk))
-                .map(|(k, r)| (k.clone(), r.descriptor.auth_policy, r.notify_tx.clone()))
+                .find(|(_, r)| {
+                    r.descriptor.alpn.as_bytes() == alpn && r.route_key == Some(route_key)
+                })
+                .map(|(key, r)| Target::new(key, r, Some(opening)))
         };
-        let Some((cap_key, policy, notify_tx)) = found else {
+        if target.is_none() {
             conn.close(UNKNOWN_ROUTE_CLOSE_CODE.into(), b"unknown route_key");
-            return None;
-        };
-        Some((cap_key, policy, notify_tx, Some((tx, rx))))
+        }
+        target
     }
 
-    #[allow(clippy::type_complexity)]
+    /// Find the capability that an incoming connection is for. A connection whose peer the
+    /// capability must authenticate has a place in the queue for as long as it is `Target::place`.
     async fn resolve_capability_target(
         &self,
+        source: Source,
         conn: &Connection,
         alpn: &[u8],
-    ) -> Option<(
-        (CapabilityName, String),
-        CapabilityAuthPolicy,
-        mpsc::UnboundedSender<BusResponse>,
-        Option<(iroh::endpoint::SendStream, iroh::endpoint::RecvStream)>,
-    )> {
-        enum Lookup {
-            None,
-            Single {
-                cap_key: (CapabilityName, String),
-                policy: CapabilityAuthPolicy,
-                notify_tx: mpsc::UnboundedSender<BusResponse>,
-            },
-            Multiplexed {
-                all_paired_only: bool,
-            },
-        }
-
-        let lookup = {
+    ) -> Option<Target> {
+        let (single, all_paired_only) = {
             let map = self
                 .capabilities
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner);
-            let mut matched = Lookup::None;
-            let mut all_paired_only = true;
-            for (cap_key, reg) in map.iter() {
-                if reg.descriptor.alpn.as_bytes() == alpn {
-                    if reg.descriptor.auth_policy != CapabilityAuthPolicy::PairedControllerOnly {
-                        all_paired_only = false;
-                    }
-                    if reg.route_key.is_none() {
-                        matched = Lookup::Single {
-                            cap_key: cap_key.clone(),
-                            policy: reg.descriptor.auth_policy,
-                            notify_tx: reg.notify_tx.clone(),
-                        };
-                        break;
-                    }
-                    matched = Lookup::Multiplexed { all_paired_only };
-                }
-            }
-            if let Lookup::Multiplexed { .. } = matched {
-                matched = Lookup::Multiplexed { all_paired_only };
-            }
-            matched
-        };
-
-        match lookup {
-            Lookup::None => {
+            let on_alpn = || {
+                map.iter()
+                    .filter(|(_, r)| r.descriptor.alpn.as_bytes() == alpn)
+            };
+            if on_alpn().next().is_none() {
                 conn.close(UNKNOWN_ROUTE_CLOSE_CODE.into(), b"unregistered alpn");
-                None
+                return None;
             }
-            Lookup::Single {
-                cap_key,
-                policy,
-                notify_tx,
-            } => Some((cap_key, policy, notify_tx, None)),
-            Lookup::Multiplexed { all_paired_only } => {
-                self.resolve_multiplexed_target(conn, alpn, all_paired_only)
-                    .await
-            }
-        }
-    }
-
-    async fn route_capability_connection(self: &Arc<Self>, conn: Connection, alpn: &[u8]) {
-        let Some((cap_key, policy, notify_tx, initial_bi)) =
-            self.resolve_capability_target(&conn, alpn).await
-        else {
-            return;
+            let paired = CapabilityAuthPolicy::PairedControllerOnly;
+            let single = on_alpn().find(|(_, r)| r.route_key.is_none());
+            (
+                single.map(|(key, r)| Target::new(key, r, None)),
+                on_alpn().all(|(_, r)| r.descriptor.auth_policy == paired),
+            )
         };
-
-        // Enforce paired-controller-only BEFORE notifying the capability!
-        let peer_ep = conn.remote_id();
-        let verified_peer_pqc = self.verified_paired_pqc(&peer_ep);
-        if policy == CapabilityAuthPolicy::PairedControllerOnly && verified_peer_pqc.is_none() {
+        if all_paired_only && !self.is_controller(&conn.remote_id()) {
             conn.close(
                 UNAUTHORIZED_CLOSE_CODE.into(),
                 b"paired controller required",
             );
+            return None;
+        }
+        let place = (!all_paired_only).then(|| self.unauthenticated.enter(source, conn.clone()));
+        let target = match single {
+            Some(target) => target,
+            None => self.resolve_multiplexed_target(conn, alpn).await?,
+        };
+        Some(Target { place, ..target })
+    }
+
+    async fn route_capability_connection(
+        self: &Arc<Self>,
+        source: Source,
+        attempt: Attempt,
+        conn: Connection,
+        alpn: &[u8],
+    ) {
+        if self.peers.lock().refuses(conn.remote_id()) {
+            conn.close(UNAUTHORIZED_CLOSE_CODE.into(), b"revoked");
             return;
         }
-
+        let Some(target) = self.resolve_capability_target(source, &conn, alpn).await else {
+            return;
+        };
         let Ok(channel_binding) = export_channel_binding(&conn) else {
             conn.close(1u32.into(), b"channel binding failed");
             return;
         };
         let session_id = self.allocate_session_id();
-        let peer = IrohEndpointId::from_bytes(peer_ep.as_bytes());
         self.touch_activity();
+        let by_capability = target.policy == CapabilityAuthPolicy::CapabilityE2e;
+        assert!(!by_capability || target.place.is_some());
+        let relays = CancellationToken::new();
+        let (unauthenticated, attempt) = match target.place.filter(|_| by_capability) {
+            Some(place) => (Some(Unauthenticated::new(place, attempt, &relays)), None),
+            None => (None, Some(attempt)),
+        };
+        let session = ActiveSession {
+            conn: conn.clone(),
+            pending_outbound_route_key: None,
+            next_stream_id: 1,
+            owner_capability: Some(target.cap_key),
+            owner_cli_client_id: None,
+            unauthenticated,
+            relays: relays.clone(),
+        };
+        // Enforce the policy and any revocation BEFORE notifying the capability!
+        let Ok(verified_peer_pqc) = self.admit_session(&session_id, session, target.policy) else {
+            let reason: &[u8] = match target.policy {
+                CapabilityAuthPolicy::PairedControllerOnly => b"paired controller required",
+                CapabilityAuthPolicy::CapabilityE2e => b"revoked",
+            };
+            conn.close(UNAUTHORIZED_CLOSE_CODE.into(), reason);
+            return;
+        };
+        if let Some(attempt) = attempt {
+            attempt.succeed();
+            raise_receive_limits(&conn);
+        }
+        let opened = BusResponse::SessionOpened {
+            session_id: session_id.clone(),
+            peer: IrohEndpointId::from_bytes(conn.remote_id().as_bytes()),
+            channel_binding,
+            verified_peer_pqc,
+        };
+        let stream = target.opening.map(|(tx, rx)| BridgedStream::Bi(tx, rx));
+        self.announce_session(session_id, conn, opened, stream, relays, target.notify_tx);
+    }
 
-        self.sessions
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .insert(
-                session_id.clone(),
-                ActiveSession {
-                    conn: conn.clone(),
-                    pending_outbound_route_key: None,
-                    next_stream_id: 1,
-                    owner_capability: Some(cap_key),
-                    owner_cli_client_id: None,
-                },
-            );
-
-        if notify_tx
-            .send(BusResponse::SessionOpened {
-                session_id: session_id.clone(),
-                peer,
-                channel_binding,
-                verified_peer_pqc,
-            })
-            .is_err()
-        {
+    /// Tell a capability about a new session and, from then on, about each stream of its peer.
+    fn announce_session(
+        self: &Arc<Self>,
+        session_id: String,
+        conn: Connection,
+        opened: BusResponse,
+        opening: Option<BridgedStream>,
+        relays: CancellationToken,
+        notify_tx: mpsc::UnboundedSender<BusResponse>,
+    ) {
+        if notify_tx.send(opened).is_err() {
             self.close_session(&session_id);
             return;
         }
-
         // If a route_key prefix was consumed from the first bi stream, deliver it immediately
         // as stream_id 0 without leaking the 32-byte route_key into the capability stream.
-        if let Some((tx, rx)) = initial_bi {
-            if let Ok(claim_token) = self.stream_bridge.register(BridgedStream::Bi(tx, rx)) {
+        if let Some(stream) = opening {
+            if let Ok(claim_token) = self.stream_bridge.register(stream, relays.clone()) {
                 let _ = notify_tx.send(BusResponse::StreamReady {
                     session_id: session_id.clone(),
                     stream_id: 0,
@@ -825,24 +906,26 @@ impl BusRouter {
                 });
             }
         }
-
-        self.spawn_inbound_stream_acceptors(session_id, conn, notify_tx);
+        self.spawn_inbound_stream_acceptors(session_id, conn, relays, notify_tx);
     }
 
     fn spawn_inbound_stream_acceptors(
         self: &Arc<Self>,
         session_id: String,
         conn: Connection,
+        relays: CancellationToken,
         notify_tx: mpsc::UnboundedSender<BusResponse>,
     ) {
         let router = Arc::clone(self);
+        let bi_relays = relays.clone();
         let bi_conn = conn.clone();
         let bi_sess = session_id.clone();
         let bi_tx = notify_tx.clone();
         tokio::spawn(async move {
             let mut stream_seq: u64 = 1;
             while let Ok((tx, rx)) = bi_conn.accept_bi().await {
-                let Ok(claim_token) = router.stream_bridge.register(BridgedStream::Bi(tx, rx))
+                let stream = BridgedStream::Bi(tx, rx);
+                let Ok(claim_token) = router.stream_bridge.register(stream, bi_relays.clone())
                 else {
                     break;
                 };
@@ -869,7 +952,7 @@ impl BusRouter {
             while let Ok(rx) = conn.accept_uni().await {
                 let Ok(claim_token) = router_uni
                     .stream_bridge
-                    .register(BridgedStream::UniRecv(rx))
+                    .register(BridgedStream::UniRecv(rx), relays.clone())
                 else {
                     break;
                 };
@@ -889,6 +972,56 @@ impl BusRouter {
             }
         });
     }
+}
+
+/// The capability that an incoming connection is for.
+struct Target {
+    cap_key: (CapabilityName, String),
+    policy: CapabilityAuthPolicy,
+    notify_tx: mpsc::UnboundedSender<BusResponse>,
+    /// First stream of the connection, if its `route_key` has been read from it.
+    opening: Option<(SendStream, RecvStream)>,
+    /// Place in the queue of unauthenticated connections.
+    place: Option<Place<Connection>>,
+}
+
+impl Target {
+    fn new(
+        key: &(CapabilityName, String),
+        registered: &RegisteredCapability,
+        opening: Option<(SendStream, RecvStream)>,
+    ) -> Self {
+        Self {
+            cap_key: key.clone(),
+            policy: registered.descriptor.auth_policy,
+            notify_tx: registered.notify_tx.clone(),
+            opening,
+            place: None,
+        }
+    }
+}
+
+/// The peer of a new capability session may not have it.
+#[derive(Debug)]
+struct NotAdmitted;
+
+/// Close the connections of a revoked peer and count those that were still open.
+fn close_revoked(conns: Vec<Connection>) -> usize {
+    let total = conns.len();
+    let mut closed = 0;
+    for conn in conns {
+        if conn.close_reason().is_none() {
+            conn.close(UNAUTHORIZED_CLOSE_CODE.into(), b"revoked");
+            closed += 1;
+        }
+    }
+    assert!(closed <= total);
+    closed
+}
+
+fn revoked_node() -> (BusErrorCode, String) {
+    let reason = "the Node has been revoked on this host";
+    (BusErrorCode::Unauthorized, reason.into())
 }
 
 /// Complete local Unix-socket bus server (`kleyad.sock` + `kleyad-streams.sock`) + `iroh` accept loop.
@@ -938,54 +1071,63 @@ impl BusServer {
     }
 
     /// Serve `kleyad.sock`, `kleyad-streams.sock`, and incoming `iroh` QUIC connections
-    /// until `cancel` is triggered.
+    /// until `cancel` is triggered. The endpoint must stay open until then.
     pub async fn run(self, cancel: CancellationToken) -> Result<()> {
         let streams_task = serve_streams(
             Arc::clone(&self.streams_listener),
             Arc::clone(self.router.stream_bridge()),
             cancel.clone(),
         );
-
-        let iroh_router = Arc::clone(&self.router);
-        let iroh_handler = self.core_handler.clone();
-        let iroh_cancel = cancel.clone();
-        let iroh_task = async move {
-            loop {
-                let incoming = tokio::select! {
-                    () = iroh_cancel.cancelled() => return Ok::<_, Error>(()),
-                    next = iroh_router.endpoint().accept() => next,
-                };
-                let Some(incoming) = incoming else {
-                    return Ok(());
-                };
-                let r = Arc::clone(&iroh_router);
-                let h = iroh_handler.clone();
-                tokio::spawn(async move {
-                    r.dispatch_incoming_connection(incoming, h).await;
-                });
-            }
-        };
-
-        let control_router = Arc::clone(&self.router);
-        let control_handler = self.core_handler.clone();
-        let control_cancel = cancel.clone();
-        let control_listener = Arc::clone(&self.control_listener);
-        let control_task = async move {
-            loop {
-                let stream = tokio::select! {
-                    () = control_cancel.cancelled() => return Ok::<_, Error>(()),
-                    accepted = control_listener.accept() => accepted?,
-                };
-                let r = Arc::clone(&control_router);
-                let h = control_handler.clone();
-                tokio::spawn(async move {
-                    handle_bus_client(stream, r, h).await;
-                });
-            }
-        };
-
-        tokio::try_join!(streams_task, iroh_task, control_task)?;
+        tokio::try_join!(
+            streams_task,
+            self.serve_dials(&cancel),
+            self.serve_clients(&cancel),
+            self.prune_unauthenticated(&cancel),
+        )?;
         Ok(())
+    }
+
+    async fn serve_dials(&self, cancel: &CancellationToken) -> Result<()> {
+        loop {
+            let incoming = tokio::select! {
+                () = cancel.cancelled() => return Ok(()),
+                next = self.router.endpoint().accept() => next,
+            };
+            let Some(incoming) = incoming else {
+                if cancel.is_cancelled() {
+                    return Ok(());
+                }
+                // Without its endpoint this process would look healthy but be unreachable.
+                return Err(failure("the network endpoint closed unexpectedly"));
+            };
+            self.router.accept_dial(incoming, self.core_handler.clone());
+        }
+    }
+
+    async fn serve_clients(&self, cancel: &CancellationToken) -> Result<()> {
+        loop {
+            let stream = tokio::select! {
+                () = cancel.cancelled() => return Ok(()),
+                stream = self.control_listener.accept() => stream,
+            };
+            let router = Arc::clone(&self.router);
+            tokio::spawn(handle_bus_client(stream, router, self.core_handler.clone()));
+        }
+    }
+
+    /// Close unauthenticated connections at their age limit, also when no other dial arrives.
+    async fn prune_unauthenticated(&self, cancel: &CancellationToken) -> Result<()> {
+        loop {
+            tokio::select! {
+                () = cancel.cancelled() => return Ok(()),
+                () = tokio::time::sleep(PRUNE_INTERVAL) => {}
+            }
+            let now = tokio::time::Instant::now();
+            self.router.prune_unauthenticated(now);
+            if let Some(handler) = &self.core_handler {
+                handler.prune_incoming_core(now);
+            }
+        }
     }
 }
 
@@ -1083,6 +1225,9 @@ async fn dispatch_bus_request(
                 }
             }
         }
+        BusRequest::SessionAuthenticated { session_id } => {
+            handle_session_authenticated(&session_id, client_kind, router)
+        }
         BusRequest::OpenStream {
             session_id,
             direction,
@@ -1096,7 +1241,50 @@ async fn dispatch_bus_request(
             frame,
             options,
         } => handle_remote_core_bus_request(*binding, frame, *options, router, core_handler).await,
+        BusRequest::RevokeHost { binding } => {
+            handle_revoke_host_bus_request(*binding, router, core_handler).await
+        }
     }
+}
+
+fn handle_session_authenticated(
+    session_id: &str,
+    client_kind: BusClientKind,
+    router: &BusRouter,
+) -> BusResponse {
+    if client_kind != BusClientKind::Capability {
+        return BusResponse::Error {
+            code: BusErrorCode::Unauthorized,
+            reason: "only capability clients may report a session as authenticated".into(),
+        };
+    }
+    router.authenticate_session(session_id).map_or_else(
+        |(code, reason)| BusResponse::Error { code, reason },
+        |()| BusResponse::Ok,
+    )
+}
+
+async fn handle_revoke_host_bus_request(
+    binding: HostBinding,
+    router: &Arc<BusRouter>,
+    core_handler: Option<&Arc<dyn CoreSessionHandler>>,
+) -> BusResponse {
+    let Some(handler) = core_handler else {
+        return BusResponse::Error {
+            code: BusErrorCode::NotFound,
+            reason: "revocation handler unavailable".into(),
+        };
+    };
+    handler
+        .handle_revoke_host(binding, Arc::clone(router))
+        .await
+        .map_or_else(
+            |(code, reason)| BusResponse::Error { code, reason },
+            |revoked| BusResponse::HostRevoked {
+                binding: Box::new(revoked.binding),
+                closed_sessions: revoked.closed_sessions,
+            },
+        )
 }
 
 async fn handle_remote_core_bus_request(
@@ -1112,15 +1300,37 @@ async fn handle_remote_core_bus_request(
             .await
             .map_or_else(
                 |(code, reason)| BusResponse::Error { code, reason },
-                |(updated_binding, reply_frame)| BusResponse::RemoteCoreReply {
-                    frame: reply_frame,
-                    binding: Some(Box::new(updated_binding)),
+                |answer| BusResponse::RemoteCoreReply {
+                    frame: answer.frame,
+                    node_revision: answer.node_revision,
+                    binding: Some(Box::new(answer.binding)),
                 },
             ),
         None => BusResponse::Error {
             code: BusErrorCode::NotFound,
             reason: "remote core request handler unavailable".into(),
         },
+    }
+}
+
+/// Write what `kleyad` has to say to a client until the client leaves or stops reading.
+///
+/// Each dial of a stranger can add notifications, so the backlog of a client that does not read
+/// must end: the caller ends the client once `outbox` is dropped.
+async fn write_responses(
+    mut writer: tokio::net::unix::OwnedWriteHalf,
+    mut outbox: mpsc::UnboundedReceiver<BusResponse>,
+) {
+    while let Some(response) = outbox.recv().await {
+        let write = write_frame(&mut writer, &response);
+        match tokio::time::timeout(BUS_WRITE_TIMEOUT, write).await {
+            Ok(Ok(())) => {}
+            Ok(Err(_)) => return,
+            Err(_) => {
+                tracing::warn!("a local client has stopped reading; closing its connection");
+                return;
+            }
+        }
     }
 }
 
@@ -1151,17 +1361,18 @@ async fn handle_bus_client(
         return;
     }
 
-    let (notify_tx, mut notify_rx) = mpsc::unbounded_channel::<BusResponse>();
-    let writer_task = tokio::spawn(async move {
-        while let Some(resp) = notify_rx.recv().await {
-            if write_frame(&mut writer, &resp).await.is_err() {
-                break;
-            }
-        }
-    });
+    let (notify_tx, notify_rx) = mpsc::unbounded_channel::<BusResponse>();
+    let writer_task = tokio::spawn(write_responses(writer, notify_rx));
 
     let mut owned_caps: Vec<(CapabilityName, String)> = Vec::new();
-    while let Ok(req) = read_frame::<_, BusRequest>(&mut reader).await {
+    loop {
+        let req = tokio::select! {
+            req = read_frame::<_, BusRequest>(&mut reader) => req,
+            () = notify_tx.closed() => break,
+        };
+        let Ok(req) = req else {
+            break;
+        };
         let reply = dispatch_bus_request(
             req,
             client_id,
@@ -1222,6 +1433,7 @@ pub async fn forward_capability_control(
 mod tests {
     use super::*;
     use crate::transport::{bind_endpoint, close_endpoint};
+    use kleya_core::Error;
     use kleya_ipc::{claim_stream, BusClient};
     use std::net::SocketAddr;
 
@@ -1378,89 +1590,774 @@ mod tests {
         Ok(())
     }
 
-    #[tokio::test]
-    async fn paired_controller_only_rejects_unpaired_peer_and_admits_paired_peer() -> Result<()> {
-        let tmp_a = tempfile::tempdir_in("/tmp")?;
-        let tmp_b = tempfile::tempdir_in("/tmp")?;
-        let (router_a, sock_a, _streams_a, addrs_a, cancel_a, h_a) =
-            spawn_test_bus(&tmp_a.path().join("run")).await?;
-        let (router_b, sock_b, _streams_b, _addrs_b, cancel_b, h_b) =
-            spawn_test_bus(&tmp_b.path().join("run")).await?;
+    /// Hands every incoming `kleya/core/1` connection to a test.
+    struct CoreConns(mpsc::UnboundedSender<Connection>);
 
-        let hello_cap = BusHello {
-            ipc_version: IpcVersion::V1,
-            client_kind: BusClientKind::Capability,
-            revision: "testrev".into(),
-        };
-        let mut noded = BusClient::connect(&sock_a, &hello_cap).await?;
-        assert_eq!(
-            noded
-                .request(&BusRequest::RegisterCapability {
-                    descriptor: CapabilityDescriptor {
-                        capability: CapabilityName::new("nodes")?,
-                        instance: "default".into(),
-                        alpn: AlpnName::node_v1(),
-                        route_key: None,
-                        auth_policy: CapabilityAuthPolicy::PairedControllerOnly,
-                        control_socket: "/tmp/nodes.sock".into(),
-                        revision: "testrev".into(),
-                        ipc_version: IpcVersion::V1,
-                    },
-                })
-                .await?,
-            BusResponse::Ok
-        );
-
-        // Unpaired peer B dials kleya/node/1 -> must NOT notify noded
-        let mut dialer = BusClient::connect(&sock_b, &hello_cap).await?;
-        let _ = dialer
-            .request(&BusRequest::DialPeer {
-                peer: router_a.identity().endpoint_id(),
-                alpn: AlpnName::node_v1(),
-                route_key: None,
-                relay_url: None,
-                direct_addrs: addrs_a.clone(),
-            })
-            .await?;
-        assert!(
-            tokio::time::timeout(Duration::from_millis(200), noded.recv())
-                .await
-                .is_err(),
-            "unpaired peer must never reach paired-controller-only capability"
-        );
-
-        // Mark peer B as paired via kleya/core/1 -> now noded receives SessionOpened with verified_peer_pqc!
-        let peer_pqc = router_b.identity().pqc_digest();
-        router_a.mark_peer_paired(router_b.identity().iroh_id(), peer_pqc.clone());
-        let _ = dialer
-            .request(&BusRequest::DialPeer {
-                peer: router_a.identity().endpoint_id(),
-                alpn: AlpnName::node_v1(),
-                route_key: None,
-                relay_url: None,
-                direct_addrs: addrs_a,
-            })
-            .await?;
-        let resp = tokio::time::timeout(Duration::from_secs(5), noded.recv())
-            .await
-            .map_err(|_| failure("timed out waiting for SessionOpened"))??;
-        match resp {
-            BusResponse::SessionOpened {
-                verified_peer_pqc, ..
-            } => assert_eq!(verified_peer_pqc, Some(peer_pqc)),
-            other => {
-                return Err(Error::Io(std::io::Error::other(format!(
-                    "unexpected response: {other:?}"
-                ))));
-            }
+    #[async_trait]
+    impl CoreSessionHandler for CoreConns {
+        async fn handle_incoming_core(&self, _: Source, conn: Connection, _: Arc<BusRouter>) {
+            let _ = self.0.send(conn);
         }
 
-        cancel_a.cancel();
-        cancel_b.cancel();
-        let _ = h_a.await;
-        let _ = h_b.await;
-        close_endpoint(router_a.endpoint()).await;
-        close_endpoint(router_b.endpoint()).await;
+        fn prune_incoming_core(&self, _: tokio::time::Instant) {}
+
+        async fn handle_revoke_host(
+            &self,
+            _: HostBinding,
+            _: Arc<BusRouter>,
+        ) -> std::result::Result<RevokedHost, (BusErrorCode, String)> {
+            Err((BusErrorCode::Invalid, "not under test".into()))
+        }
+
+        async fn handle_remote_core_request(
+            &self,
+            _: HostBinding,
+            _: CoreFrame,
+            _: RemoteCoreOptions,
+            _: Arc<BusRouter>,
+        ) -> std::result::Result<RemoteCoreAnswer, (BusErrorCode, String)> {
+            Err((BusErrorCode::Invalid, "not under test".into()))
+        }
+    }
+
+    const ANSWER_LIMIT: Duration = Duration::from_secs(5);
+    const SILENCE: Duration = Duration::from_millis(200);
+
+    /// One host with a bus, whose incoming `kleya/core/1` connections go to the test.
+    struct Host {
+        router: Arc<BusRouter>,
+        incoming: mpsc::UnboundedReceiver<Connection>,
+        cancel: CancellationToken,
+        serving: tokio::task::JoinHandle<Result<()>>,
+        run: tempfile::TempDir,
+    }
+
+    impl Host {
+        async fn start() -> Result<Self> {
+            let run = tempfile::tempdir_in("/tmp")?;
+            let id = Arc::new(HostIdentity::generate_ephemeral()?);
+            let alpns = vec![AlpnName::core_v1().as_bytes().to_vec()];
+            let ep = bind_endpoint(id.transport.clone(), alpns, true).await?;
+            let router = Arc::new(BusRouter::new(ep, id, "testrev".into()));
+            let (sender, incoming) = mpsc::unbounded_channel();
+            let handler: Arc<dyn CoreSessionHandler> = Arc::new(CoreConns(sender));
+            let server =
+                BusServer::bind(&run.path().join("run"), Arc::clone(&router), Some(handler))?;
+            let cancel = CancellationToken::new();
+            let serving = tokio::spawn(server.run(cancel.clone()));
+            Ok(Self {
+                router,
+                incoming,
+                cancel,
+                serving,
+                run,
+            })
+        }
+
+        fn peer(&self) -> EndpointId {
+            self.router.identity().iroh_id()
+        }
+
+        /// Register a capability and return what the router tells it.
+        fn register(
+            &self,
+            name: &str,
+            instance: &str,
+            route_key: Option<Blake3Digest>,
+        ) -> Result<mpsc::UnboundedReceiver<BusResponse>> {
+            let nodes = name == "nodes";
+            let descriptor = CapabilityDescriptor {
+                capability: CapabilityName::new(name)?,
+                instance: instance.into(),
+                alpn: if nodes {
+                    AlpnName::node_v1()
+                } else {
+                    AlpnName::space_v1()
+                },
+                route_key,
+                auth_policy: if nodes {
+                    CapabilityAuthPolicy::PairedControllerOnly
+                } else {
+                    CapabilityAuthPolicy::CapabilityE2e
+                },
+                control_socket: format!("/tmp/{instance}.sock"),
+                revision: "testrev".into(),
+                ipc_version: IpcVersion::V1,
+            };
+            let (sender, heard) = mpsc::unbounded_channel();
+            let registered = self.router.register_capability(descriptor, sender);
+            registered.map_err(|(_, reason)| Error::Io(std::io::Error::other(reason)))?;
+            Ok(heard)
+        }
+
+        async fn dial(&self, to: &Host, alpn: &AlpnName) -> Result<Connection> {
+            let addr = to.router.endpoint().addr();
+            crate::transport::dial_alpn(self.router.endpoint(), addr, alpn).await
+        }
+
+        /// Open a `kleya/core/1` connection to `to` and return both ends.
+        async fn core_pair(&self, to: &mut Host) -> Result<(Connection, Connection)> {
+            let dialed = self.dial(to, &AlpnName::core_v1()).await?;
+            let accepted = tokio::time::timeout(ANSWER_LIMIT, to.incoming.recv()).await;
+            Ok((dialed, accepted.unwrap().unwrap()))
+        }
+
+        async fn dial_peer(
+            &self,
+            to: &Host,
+            alpn: AlpnName,
+        ) -> std::result::Result<BusResponse, BusErrorCode> {
+            let (notify, _) = mpsc::unbounded_channel();
+            let sockets = to.router.endpoint().bound_sockets();
+            let ipv4 = sockets.iter().filter(|s| s.is_ipv4());
+            let addrs = ipv4.map(|s| format!("127.0.0.1:{}", s.port())).collect();
+            let id = to.router.identity().endpoint_id();
+            let dialed = self
+                .router
+                .dial_peer(id, alpn, None, None, addrs, notify, None, None);
+            dialed.await.map_err(|(code, _)| code)
+        }
+
+        async fn stop(self) {
+            self.cancel.cancel();
+            let _ = self.serving.await;
+            close_endpoint(self.router.endpoint()).await;
+        }
+    }
+
+    /// Whether `peer` is admitted to the capability behind `heard`. A refusal must close the
+    /// connection with code 4 and tell the capability nothing.
+    async fn admitted(
+        peer: &Host,
+        host: &Host,
+        alpn: &AlpnName,
+        route_key: Option<&Blake3Digest>,
+        heard: &mut mpsc::UnboundedReceiver<BusResponse>,
+    ) -> Result<bool> {
+        let conn = peer.dial(host, alpn).await?;
+        let mut opening = None;
+        if let Some(key) = route_key {
+            if let Ok((mut tx, rx)) = conn.open_bi().await {
+                let _ = tx.write_all(&key.to_bytes()?).await;
+                opening = Some((tx, rx));
+            }
+        }
+        let outcome = tokio::select! {
+            told = heard.recv() => Ok(told.unwrap()),
+            closed = conn.closed() => Err(closed),
+            () = tokio::time::sleep(ANSWER_LIMIT) => unreachable!("neither admitted nor refused"),
+        };
+        drop(opening);
+        match outcome {
+            Ok(BusResponse::SessionOpened {
+                verified_peer_pqc, ..
+            }) => {
+                let pinned = host.router.peers.lock().node_pqc(peer.peer());
+                assert_eq!(verified_peer_pqc, pinned);
+                conn.close(0u32.into(), b"done");
+                // Skip what else the capability hears about this session.
+                while tokio::time::timeout(SILENCE, heard.recv()).await.is_ok() {}
+                Ok(true)
+            }
+            Ok(other) => unreachable!("unexpected message {other:?}"),
+            Err(iroh::endpoint::ConnectionError::ApplicationClosed(close)) => {
+                assert_eq!(close.error_code, UNAUTHORIZED_CLOSE_CODE.into());
+                let told = tokio::time::timeout(SILENCE, heard.recv()).await;
+                assert!(told.is_err(), "the capability heard {told:?}");
+                Ok(false)
+            }
+            Err(other) => unreachable!("unexpected close {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn paired_controller_only_rejects_unpaired_peer_and_admits_only_a_controller(
+    ) -> Result<()> {
+        let keys = [1, 2].map(|k| Blake3Digest::from_bytes(&[k; 32]));
+        for route_key in [None, Some(&keys[0])] {
+            let mut host = Host::start().await?;
+            let peer = Host::start().await?;
+            let node = AlpnName::node_v1();
+            let mut heard = host.register("nodes", "default", route_key.cloned())?;
+            // With a second instance the router cannot tell which one is meant from the ALPN.
+            let _second = route_key
+                .map(|_| host.register("nodes", "second", Some(keys[1].clone())))
+                .transpose()?;
+            assert!(!admitted(&peer, &host, &node, route_key, &mut heard).await?);
+
+            // The role of a Node that this host controls is not enough.
+            let (_far, conn) = peer.core_pair(&mut host).await?;
+            let pqc = peer.router.identity().pqc_digest();
+            let as_node = host
+                .router
+                .register_core_session(&conn, PeerRole::Node { pqc })
+                .unwrap();
+            assert!(!admitted(&peer, &host, &node, route_key, &mut heard).await?);
+
+            // With both roles, access lasts as long as the controller session.
+            let (_far, conn) = peer.core_pair(&mut host).await?;
+            let role = host
+                .router
+                .register_core_session(&conn, PeerRole::Controller)
+                .unwrap();
+            assert!(admitted(&peer, &host, &node, route_key, &mut heard).await?);
+            drop(role);
+            assert!(!admitted(&peer, &host, &node, route_key, &mut heard).await?);
+            assert!(as_node.is_active());
+
+            // A registered session whose connection has closed grants nothing.
+            let role = host
+                .router
+                .register_core_session(&conn, PeerRole::Controller)
+                .unwrap();
+            conn.close(0u32.into(), b"gone");
+            assert!(role.is_active());
+            assert!(!admitted(&peer, &host, &node, route_key, &mut heard).await?);
+            host.stop().await;
+            peer.stop().await;
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn controller_is_admitted_with_and_without_a_route_key() -> Result<()> {
+        let keys = [1, 2].map(|k| Blake3Digest::from_bytes(&[k; 32]));
+        for route_key in [None, Some(&keys[0])] {
+            let mut host = Host::start().await?;
+            let peer = Host::start().await?;
+            let mut heard = host.register("nodes", "default", route_key.cloned())?;
+            let _second = route_key
+                .map(|_| host.register("nodes", "second", Some(keys[1].clone())))
+                .transpose()?;
+            let (_far, first) = peer.core_pair(&mut host).await?;
+            let (_far, second) = peer.core_pair(&mut host).await?;
+            let router = &host.router;
+            let kept = router.register_core_session(&first, PeerRole::Controller);
+            let ended = router.register_core_session(&second, PeerRole::Controller);
+            // The end of one session leaves the role of the other.
+            drop(ended);
+            assert!(kept.is_some());
+            let node = AlpnName::node_v1();
+            assert!(admitted(&peer, &host, &node, route_key, &mut heard).await?);
+            host.stop().await;
+            peer.stop().await;
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn revoked_node_is_refused_everywhere_unless_it_is_the_controller() -> Result<()> {
+        let mut host = Host::start().await?;
+        let peer = Host::start().await?;
+        let other = Host::start().await?;
+        let space = AlpnName::space_v1();
+        let mut heard = host.register("spaces", "demo", None)?;
+        let _far = peer.register("spaces", "demo", None)?;
+        assert!(admitted(&peer, &host, &space, None, &mut heard).await?);
+
+        host.router.refuse_nodes([peer.peer()]);
+        assert!(host.router.is_revoked_node(&peer.peer()));
+        assert!(!admitted(&peer, &host, &space, None, &mut heard).await?);
+        let refused = host.dial_peer(&peer, space.clone()).await;
+        assert_eq!(refused.unwrap_err(), BusErrorCode::Unauthorized);
+        assert!(admitted(&other, &host, &space, None, &mut heard).await?);
+
+        let (_far, conn) = peer.core_pair(&mut host).await?;
+        let pqc = peer.router.identity().pqc_digest();
+        let as_node = PeerRole::Node { pqc };
+        assert!(host.router.register_core_session(&conn, as_node).is_none());
+        let role = host
+            .router
+            .register_core_session(&conn, PeerRole::Controller);
+        assert!(role.is_some());
+        assert!(admitted(&peer, &host, &space, None, &mut heard).await?);
+        assert!(host.dial_peer(&peer, space.clone()).await.is_ok());
+        drop(role);
+        assert!(!admitted(&peer, &host, &space, None, &mut heard).await?);
+
+        host.router.accept_node(&peer.peer());
+        assert!(admitted(&peer, &host, &space, None, &mut heard).await?);
+        for stopped in [host, peer, other] {
+            stopped.stop().await;
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn revoking_a_node_closes_every_kind_of_session_with_it_and_no_other() -> Result<()> {
+        let mut host = Host::start().await?;
+        let peer = Host::start().await?;
+        let other = Host::start().await?;
+        let space = AlpnName::space_v1();
+        let mut heard = host.register("spaces", "demo", None)?;
+        let _peer_hears = peer.register("spaces", "demo", None)?;
+
+        let mut conns = Vec::new();
+        for from in [&peer, &other] {
+            conns.push(from.dial(&host, &space).await?);
+            assert!(matches!(
+                heard.recv().await,
+                Some(BusResponse::SessionOpened { .. })
+            ));
+        }
+        let mut roles = Vec::new();
+        for (from, controls) in [(&peer, false), (&peer, true), (&other, false)] {
+            let (far, conn) = from.core_pair(&mut host).await?;
+            let pqc = from.router.identity().pqc_digest();
+            let role = if controls {
+                PeerRole::Controller
+            } else {
+                PeerRole::Node { pqc }
+            };
+            roles.push(host.router.register_core_session(&conn, role).unwrap());
+            conns.push(far);
+        }
+        // A session this host opened reports the digest it pinned for its Node.
+        let opened = host.dial_peer(&peer, space.clone()).await.unwrap();
+        let BusResponse::SessionOpened {
+            verified_peer_pqc, ..
+        } = opened
+        else {
+            unreachable!("unexpected answer {opened:?}");
+        };
+        let pqc = peer.router.identity().pqc_digest();
+        assert_eq!(verified_peer_pqc, Some(pqc));
+        assert_eq!(host.router.active_session_count(), 3);
+        assert_eq!(host.router.core_session_count(), 3);
+
+        assert_eq!(host.router.revoke_node(&peer.peer()), 4);
+        assert_eq!(host.router.active_session_count(), 1);
+        assert_eq!(host.router.core_session_count(), 1);
+        let active: Vec<bool> = roles.iter().map(CoreRegistration::is_active).collect();
+        assert_eq!(active, [false, false, true]);
+        for (conn, closes) in conns.iter().zip([true, false, true, true, false]) {
+            let limit = if closes { ANSWER_LIMIT } else { SILENCE };
+            let closed = tokio::time::timeout(limit, conn.closed()).await;
+            assert_eq!(closed.is_ok(), closes);
+        }
+        assert_eq!(host.router.revoke_node(&peer.peer()), 0);
+        for stopped in [host, peer, other] {
+            stopped.stop().await;
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn revoked_during_the_dial_is_refused_at_insertion() -> Result<()> {
+        let mut host = Host::start().await?;
+        let peer = Host::start().await?;
+        let (_far, conn) = peer.core_pair(&mut host).await?;
+        let session = |conn: &Connection| ActiveSession {
+            conn: conn.clone(),
+            pending_outbound_route_key: None,
+            next_stream_id: 1,
+            owner_capability: None,
+            owner_cli_client_id: None,
+            unauthenticated: None,
+            relays: CancellationToken::new(),
+        };
+        let e2e = CapabilityAuthPolicy::CapabilityE2e;
+        let router = &host.router;
+        assert!(router.admit_session("one", session(&conn), e2e).is_ok());
+        assert_eq!(router.revoke_node(&peer.peer()), 1);
+        let (_far, late) = peer.core_pair(&mut host).await?;
+        let router = &host.router;
+        assert!(router.admit_session("two", session(&late), e2e).is_err());
+        assert_eq!(router.active_session_count(), 0);
+        host.stop().await;
+        peer.stop().await;
+        Ok(())
+    }
+
+    /// Whether the receive limits of an authenticated peer apply to the peer behind `conn`, on
+    /// which it has one bidirectional stream open.
+    async fn raised(conn: &Connection) -> bool {
+        let limit = tokio::time::timeout(SILENCE, conn.open_uni()).await;
+        let other = tokio::time::timeout(SILENCE, conn.open_bi()).await;
+        assert_eq!(limit.is_ok(), other.is_ok());
+        limit.is_ok_and(|opened| opened.is_ok())
+    }
+
+    async fn next_session(heard: &mut mpsc::UnboundedReceiver<BusResponse>) -> String {
+        loop {
+            let told = tokio::time::timeout(ANSWER_LIMIT, heard.recv()).await;
+            if let BusResponse::SessionOpened { session_id, .. } = told.unwrap().unwrap() {
+                return session_id;
+            }
+        }
+    }
+
+    fn error_code(answer: &BusResponse) -> Option<BusErrorCode> {
+        match answer {
+            BusResponse::Error { code, .. } => Some(*code),
+            _ => None,
+        }
+    }
+
+    #[tokio::test]
+    async fn capability_report_raises_the_limits_of_its_session() -> Result<()> {
+        let keys = [1, 2].map(|k| Blake3Digest::from_bytes(&[k; 32]));
+        for route_key in [None, Some(&keys[0])] {
+            let host = Host::start().await?;
+            let peer = Host::start().await?;
+            let mut heard = host.register("spaces", "demo", route_key.cloned())?;
+            let conn = peer.dial(&host, &AlpnName::space_v1()).await?;
+            let (mut tx, _rx) = conn.open_bi().await.unwrap();
+            if let Some(key) = route_key {
+                tx.write_all(&key.to_bytes()?).await.unwrap();
+            }
+            let session_id = next_session(&mut heard).await;
+            assert_eq!(host.router.unauthenticated.len(), 1);
+
+            let socket = host.run.path().join("run").join(KLEYAD_SOCKET_NAME);
+            let mut clients = Vec::new();
+            for client_kind in [BusClientKind::Cli, BusClientKind::Capability] {
+                let hello = BusHello {
+                    ipc_version: IpcVersion::V1,
+                    client_kind,
+                    revision: "testrev".into(),
+                };
+                clients.push(BusClient::connect(&socket, &hello).await?);
+            }
+            let report = |id: &str| BusRequest::SessionAuthenticated {
+                session_id: id.into(),
+            };
+            let refused = clients[0].request(&report(&session_id)).await?;
+            assert_eq!(error_code(&refused), Some(BusErrorCode::Unauthorized));
+            let unknown = clients[1].request(&report("sess-none")).await?;
+            assert_eq!(error_code(&unknown), Some(BusErrorCode::NotFound));
+            assert!(!raised(&conn).await);
+            assert_eq!(host.router.unauthenticated.len(), 1);
+
+            for _ in 0..2 {
+                let done = clients[1].request(&report(&session_id)).await?;
+                assert_eq!(done, BusResponse::Ok);
+                assert_eq!(host.router.unauthenticated.len(), 0);
+            }
+            assert!(raised(&conn).await);
+            assert!(host.router.close_session(&session_id));
+            let closed = clients[1].request(&report(&session_id)).await?;
+            assert_eq!(error_code(&closed), Some(BusErrorCode::NotFound));
+            host.stop().await;
+            peer.stop().await;
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn session_that_is_never_reported_is_closed_at_its_age_limit() -> Result<()> {
+        let host = Host::start().await?;
+        let peer = Host::start().await?;
+        let mut heard = host.register("spaces", "demo", None)?;
+        let space = AlpnName::space_v1();
+        let before = tokio::time::Instant::now();
+        let reported = peer.dial(&host, &space).await?;
+        let session_id = next_session(&mut heard).await;
+        assert!(host.router.authenticate_session(&session_id).is_ok());
+        let silent = peer.dial(&host, &space).await?;
+        let session_id = next_session(&mut heard).await;
+        let after = tokio::time::Instant::now();
+
+        let router = &host.router;
+        router.prune_unauthenticated(before + SESSION_AUTH_TIMEOUT);
+        assert_eq!(router.unauthenticated.len(), 1);
+        router.prune_unauthenticated(after + SESSION_AUTH_TIMEOUT);
+        assert_eq!(router.unauthenticated.len(), 0);
+        let refused = router.authenticate_session(&session_id);
+        assert_eq!(refused.unwrap_err().0, BusErrorCode::NotFound);
+        let closed = tokio::time::timeout(ANSWER_LIMIT, silent.closed()).await;
+        let Ok(iroh::endpoint::ConnectionError::ApplicationClosed(close)) = closed else {
+            unreachable!("not closed by the host: {closed:?}");
+        };
+        assert_eq!(close.error_code, UNAUTHORIZED_CLOSE_CODE.into());
+        assert!(raised(&reported).await);
+
+        // A connection that has just closed is not authenticated, although its session is listed.
+        let _brief = peer.dial(&host, &space).await?;
+        let session_id = next_session(&mut heard).await;
+        let router = &host.router;
+        router.peers.lock().sessions[&session_id]
+            .conn
+            .close(0u32.into(), b"gone");
+        let refused = router.authenticate_session(&session_id);
+        assert_eq!(refused.unwrap_err().0, BusErrorCode::NotFound);
+        host.stop().await;
+        peer.stop().await;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn running_server_ends_overdue_handshakes_without_another_dial() -> Result<()> {
+        let host = Host::start().await?;
+        tokio::time::pause();
+        let began = tokio::time::Instant::now();
+        let handshake = CancellationToken::new();
+        let queue = &host.router.handshaking;
+        let _place = queue.enter(Source::Other, handshake.clone());
+        assert_eq!(queue.len(), 1);
+        let ended = tokio::time::timeout(2 * STALE_DIAL_TIMEOUT, handshake.cancelled()).await;
+        assert!(ended.is_ok());
+        assert!(began.elapsed() >= STALE_DIAL_TIMEOUT);
+        assert!(began.elapsed() <= STALE_DIAL_TIMEOUT + 2 * PRUNE_INTERVAL);
+        assert_eq!(queue.len(), 0);
+        tokio::time::resume();
+        host.stop().await;
+        Ok(())
+    }
+
+    async fn failed_dials(host: &Host, want: u32) -> Vec<(Source, u32)> {
+        let reached = tokio::time::timeout(ANSWER_LIMIT, async {
+            loop {
+                let failed = host.router.attempts.failed();
+                if failed.iter().map(|(_, count)| count).sum::<u32>() == want {
+                    return failed;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        });
+        reached.await.unwrap()
+    }
+
+    /// A daemon that registers again does so on a new connection, while `kleyad` still removes the
+    /// registration of the old one.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn registered_alpn_is_served_after_registrations_change_at_the_same_time() -> Result<()> {
+        const ROUNDS: u8 = 200;
+        let host = Host::start().await?;
+        let peer = Host::start().await?;
+        let (spaces, space) = (CapabilityName::new("spaces")?, AlpnName::space_v1());
+        let key = |round: u8| Some(Blake3Digest::from_bytes(&[round; 32]));
+        let mut heard = host.register("spaces", "0", key(0))?;
+        for round in 1..=ROUNDS {
+            let (old, new) = ((round - 1).to_string(), round.to_string());
+            let start = std::sync::Barrier::new(2);
+            heard = std::thread::scope(|scope| {
+                let removing = scope.spawn(|| {
+                    start.wait();
+                    host.router.unregister_capability(&spaces, &old)
+                });
+                start.wait();
+                let registered = host.register("spaces", &new, key(round));
+                assert!(removing.join().unwrap());
+                registered
+            })?;
+            let dialed = peer.dial(&host, &space).await;
+            assert!(dialed.is_ok(), "round {round}: {:?}", dialed.err());
+        }
+        drop(heard);
+        host.stop().await;
+        peer.stop().await;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn failed_dial_names_its_reason() -> Result<()> {
+        let host = Host::start().await?;
+        let peer = Host::start().await?;
+        let refused = peer.dial(&host, &AlpnName::space_v1()).await;
+        let reason = refused.unwrap_err().to_string();
+        assert!(reason.contains("channel interrupted: "), "{reason}");
+        assert!(reason.contains("known protocol"), "{reason}");
+        host.stop().await;
+        peer.stop().await;
+        Ok(())
+    }
+
+    /// The QUIC library keeps a connection for a while after it has left every queue.
+    #[tokio::test]
+    async fn source_is_ignored_once_too_many_of_its_dials_ended_unauthenticated() -> Result<()> {
+        let mut host = Host::start().await?;
+        let peer = Host::start().await?;
+        let (space, node) = (AlpnName::space_v1(), AlpnName::node_v1());
+        assert!(peer.dial(&host, &space).await.is_err());
+        assert_eq!(failed_dials(&host, 1).await.len(), 1);
+
+        let mut heard = host.register("spaces", "demo", None)?;
+        let mut told = host.register("nodes", "default", None)?;
+        let reported = peer.dial(&host, &space).await?;
+        let session_id = next_session(&mut heard).await;
+        assert!(host.router.authenticate_session(&session_id).is_ok());
+        let silent = peer.dial(&host, &space).await?;
+        let _session = next_session(&mut heard).await;
+        failed_dials(&host, 1).await;
+        silent.close(0u32.into(), b"gone");
+        failed_dials(&host, 2).await;
+        assert!(!admitted(&peer, &host, &node, None, &mut told).await?);
+        failed_dials(&host, 3).await;
+        let (_far, conn) = peer.core_pair(&mut host).await?;
+        failed_dials(&host, 4).await;
+        let role = host
+            .router
+            .register_core_session(&conn, PeerRole::Controller);
+        assert!(role.is_some());
+        assert!(admitted(&peer, &host, &node, None, &mut told).await?);
+        reported.close(0u32.into(), b"done");
+        tokio::time::sleep(SILENCE).await;
+        let (source, count) = failed_dials(&host, 4).await.remove(0);
+
+        for _ in count..kleya_core::limits::FAILED_DIALS_PER_SOURCE_MAX {
+            drop(host.router.attempts.begin(source.clone()));
+        }
+        let ignored = tokio::time::timeout(5 * SILENCE, peer.dial(&host, &space)).await;
+        assert!(ignored.is_err());
+        let later = Duration::from_secs(kleya_core::limits::FAILED_DIALS_PERIOD_SECONDS);
+        host.router
+            .prune_unauthenticated(tokio::time::Instant::now() + later);
+        assert!(peer.dial(&host, &space).await.is_ok());
+        host.stop().await;
+        peer.stop().await;
+        Ok(())
+    }
+
+    /// The notifications for a capability must not pile up while it reads nothing.
+    #[tokio::test]
+    async fn capability_that_stops_reading_is_dropped() -> Result<()> {
+        const NOTICES: usize = 4_096;
+        let host = Host::start().await?;
+        let socket = host.run.path().join("run").join(KLEYAD_SOCKET_NAME);
+        let mut deaf =
+            register_space_instance(&socket, "deaf", Blake3Digest::from_bytes(&[1; 32])).await?;
+        let key = (CapabilityName::new("spaces")?, "deaf".to_owned());
+        let outbox = {
+            let map = host.router.capabilities.lock().unwrap();
+            map[&key].notify_tx.clone()
+        };
+        let notice = BusResponse::Error {
+            code: BusErrorCode::Io,
+            reason: "x".repeat(1_024),
+        };
+        for _ in 0..NOTICES {
+            assert!(outbox.send(notice.clone()).is_ok());
+        }
+        tokio::time::sleep(SILENCE).await;
+        assert!(!outbox.is_closed());
+        assert_eq!(host.router.registered_capability_count(), 1);
+        tokio::time::pause();
+        let dropped = tokio::time::timeout(2 * BUS_WRITE_TIMEOUT, outbox.closed()).await;
+        tokio::time::resume();
+        assert!(dropped.is_ok());
+        let unregistered = tokio::time::timeout(ANSWER_LIMIT, async {
+            while host.router.registered_capability_count() > 0 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        });
+        assert!(unregistered.await.is_ok());
+        // The client reads what was written and then learns that it was dropped.
+        let mut read = 0;
+        while deaf.recv().await.is_ok() {
+            read += 1;
+        }
+        assert!(read > 0 && read < NOTICES);
+        host.stop().await;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn closed_sessions_leave_the_queue_of_unauthenticated_connections() -> Result<()> {
+        let host = Host::start().await?;
+        let peer = Host::start().await?;
+        let mut heard = host.register("spaces", "demo", None)?;
+        let space = AlpnName::space_v1();
+        let conn = peer.dial(&host, &space).await?;
+        let _session = next_session(&mut heard).await;
+        assert_eq!(host.router.unauthenticated.len(), 1);
+        conn.close(0u32.into(), b"gone");
+        let left = tokio::time::timeout(ANSWER_LIMIT, async {
+            while host.router.unauthenticated.len() > 0 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        });
+        assert!(left.await.is_ok());
+        host.stop().await;
+        peer.stop().await;
+        Ok(())
+    }
+
+    /// A capability that keeps its end of a stream must not keep the buffers of the relay.
+    #[tokio::test]
+    async fn relays_outlive_only_authenticated_sessions() -> Result<()> {
+        let keys = [1, 2].map(|k| Blake3Digest::from_bytes(&[k; 32]));
+        for (reported, route_key) in [(false, None), (false, Some(&keys[0])), (true, None)] {
+            let host = Host::start().await?;
+            let peer = Host::start().await?;
+            let mut heard = host.register("spaces", "demo", route_key.cloned())?;
+            let conn = peer.dial(&host, &AlpnName::space_v1()).await?;
+            let (mut tx, _rx) = conn.open_bi().await.unwrap();
+            let key = route_key.map(Blake3Digest::to_bytes).transpose()?;
+            tx.write_all(&key.unwrap_or([7; 32])).await.unwrap();
+            let session_id = next_session(&mut heard).await;
+            let ready = tokio::time::timeout(ANSWER_LIMIT, heard.recv()).await;
+            assert!(matches!(ready, Ok(Some(BusResponse::StreamReady { .. }))));
+            let bridge = host.router.stream_bridge();
+            assert_eq!(bridge.pending_count(), 1);
+            if reported {
+                assert!(host.router.authenticate_session(&session_id).is_ok());
+            }
+
+            conn.close(0u32.into(), b"gone");
+            let ended = tokio::time::timeout(ANSWER_LIMIT, async {
+                while host.router.active_session_count() > 0 {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            });
+            assert!(ended.await.is_ok());
+            // The timer drops what an ended session held, without another stream.
+            host.router
+                .prune_unauthenticated(tokio::time::Instant::now());
+            assert_eq!(bridge.held_count(), usize::from(reported));
+            host.stop().await;
+            peer.stop().await;
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn authenticated_core_peer_gets_full_limits_on_core_and_node_alpns() -> Result<()> {
+        let mut host = Host::start().await?;
+        let peer = Host::start().await?;
+        let mut heard = host.register("nodes", "default", None)?;
+        let (far, conn) = peer.core_pair(&mut host).await?;
+        let _control = far.open_bi().await.unwrap();
+        assert!(!raised(&far).await);
+        let role = host
+            .router
+            .register_core_session(&conn, PeerRole::Controller);
+        assert!(role.is_some());
+        assert!(raised(&far).await);
+
+        let node = peer.dial(&host, &AlpnName::node_v1()).await?;
+        let _session = next_session(&mut heard).await;
+        let _stream = node.open_bi().await.unwrap();
+        assert!(raised(&node).await);
+        assert_eq!(host.router.unauthenticated.len(), 0);
+
+        // A revoked Node gets neither the role nor the limits.
+        host.router.refuse_nodes([peer.peer()]);
+        let (far, conn) = peer.core_pair(&mut host).await?;
+        let _control = far.open_bi().await.unwrap();
+        let pqc = peer.router.identity().pqc_digest();
+        let refused = host
+            .router
+            .register_core_session(&conn, PeerRole::Node { pqc });
+        assert!(refused.is_none());
+        assert!(!raised(&far).await);
+        host.stop().await;
+        peer.stop().await;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn lost_endpoint_is_an_error_unless_a_shutdown_was_requested() -> Result<()> {
+        let host = Host::start().await?;
+        close_endpoint(host.router.endpoint()).await;
+        let served = tokio::time::timeout(ANSWER_LIMIT, host.serving).await;
+        assert!(served.unwrap().unwrap().is_err());
+
+        let host = Host::start().await?;
+        host.cancel.cancel();
+        close_endpoint(host.router.endpoint()).await;
+        let served = tokio::time::timeout(ANSWER_LIMIT, host.serving).await;
+        assert!(served.unwrap().unwrap().is_ok());
         Ok(())
     }
 }

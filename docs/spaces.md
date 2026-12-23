@@ -2,7 +2,7 @@
 
 Use **Spaces** when you want the same Git or Jujutsu repository available across your laptop and every remote Node like an ordinary local folder — without slow rsync loops, fragile FUSE kernel extensions, network-attached filesystem bills, or coding agents colliding in the same working tree. Spaces back your repository with client-side-encrypted S3-compatible object storage, keep heavy build directories (`target/`, `node_modules/`, `.venv/`) local and fast on NVMe, isolate each human or agent in its own leased workspace, and deliver short-lived credentials strictly in memory.
 
-Under the hood, a **Space** is a client-side-encrypted, sparse S3-backed distributed workspace mounted locally via loopback **NFSv3** (`127.0.0.1`) by `kleya-spaced` and synchronized peer-to-peer over `kleya/space/1` through `kleyad`.
+Under the hood, a **Space** is a client-side-encrypted, sparse S3-backed distributed workspace mounted locally via loopback **NFSv3** (an owner-only Unix socket on macOS or `127.0.0.1` on Linux) by `kleya-spaced` and synchronized peer-to-peer over `kleya/space/1` through `kleyad`.
 
 ## Typical topologies
 
@@ -59,7 +59,15 @@ Spaces work with any S3-compatible object store supporting conditional writes (`
 - **AWS S3** (standard `AWS_*` credentials or profile)
 - **Cloudflare R2** (`--endpoint-url https://<account-id>.r2.cloudflarestorage.com --region auto`)
 - **Tigris** (`--endpoint-url https://fly.storage.tigris.dev --region auto`)
-- **MinIO** (`--endpoint-url http://127.0.0.1:9000 --region us-east-1`)
+- **MinIO** (`--endpoint-url http://127.0.0.1:9000 --region us-east-1`). A member with write access may be able to set an object's modification time there, so remove bucket access as soon as a member leaves. A proxy in front of MinIO should drop `X-Minio-Source-*` request headers from members.
+
+Records in the bucket are judged by the time at which the store received them, so the store must:
+- set `Last-Modified` itself when an object is written, and never let members choose it or write replicas;
+- send `Date` with every response.
+
+S3 directory buckets (names ending in `--x-s3` or `--xa-s3`) cannot be used, because renaming an object there keeps its old modification time. `kleya space init` refuses them with exit `2`. On Tigris, use a single-region or multi-region bucket: where reads can be briefly out of date, an operation may fail and succeed when repeated.
+
+Each Node needs to read, write and delete objects under the prefix and to list the bucket. On AWS that is `s3:GetObject`, `s3:PutObject` and `s3:DeleteObject` on `arn:aws:s3:::<bucket>/<prefix>/*`, and `s3:ListBucket` on the bucket, limited to the prefix. Do not allow deleting object versions, writing replicas, or changing bucket settings.
 
 Enable the `spaces` capability on each host that will mount the Space:
 
@@ -101,12 +109,16 @@ What `init` does:
 kleya space mount work --ws main
 
 # Custom mountpoint and optimistic offline lease mode
-kleya space mount work --mountpoint /tmp/work --ws main --lease-mode optimistic
+kleya space mount work --mountpoint ~/work-space --ws main --lease-mode optimistic
 ```
 
 `kleya space mount` auto-starts `kleya-spaced serve --space work` if not already running, mints a 24-hour signed `SpaceGrant`, wraps the derived domain subkeys to the daemon's ephemeral `ML-KEM-768` encapsulation key, zeroizes the root key, and mounts the loopback NFSv3 export:
-- **macOS:** `/sbin/mount_nfs -o vers=3,tcp,port=<P>,mountport=<P>,locallocks,nobrowse,acregmin=1,acregmax=3,acdirmin=1,acdirmax=3 127.0.0.1:/<space> <mountpoint>`
-- **Linux:** `mount -t nfs -o vers=3,tcp,port=<P>,mountport=<P>,nolock,local_lock=all,noresvport,noacl,acregmin=1,acregmax=3,acdirmin=1,acdirmax=3 127.0.0.1:/<space> <mountpoint>` (uses `sudo -n` when non-root)
+- **macOS:** `/sbin/mount_nfs -o vers=3,proto=ticotsord,port=<S>,mountport=<S>,locallocks,nobrowse,nosuid,nodev,acregmin=1,acregmax=3,acdirmin=1,acdirmax=3 :/<space>/<token> <mountpoint>`, where `<S>` is a Unix socket that only you can open
+- **Linux:** `mount -t nfs -o vers=3,tcp,port=<P>,mountport=<P>,nolock,local_lock=all,noresvport,noacl,nosuid,nodev,acregmin=1,acregmax=3,acdirmin=1,acdirmax=3 127.0.0.1:/<space>/<token> <mountpoint>` (uses `sudo -n` when non-root)
+
+`<token>` is a random value that works for this one mount.
+
+**Only you can use the mount.** Its files can be read and changed only by the user who runs `kleya-spaced`. Other local users and root get `Permission denied`, whatever the mode of a file says, so `sudo` commands inside the mount fail as well. Every file belongs to you, and setuid and setgid bits are dropped. A file can be at most 16 GiB.
 
 Check mount, peer, and lease state:
 
@@ -196,7 +208,7 @@ Files under `<mountpoint>/shared/` use Slice 2 coordinated semantics for small c
 kleya space attach work --node dev --mountpoint /home/ec2-user/space/work --ws agent-1 --grant-ttl-hours 24
 ```
 
-`kleya` fetches the remote `kleya-spaced`'s `EnrollInfo` over `kleyad` (`CoreFrame::CapabilityControl`), unlocks your local root `KeyEnvelope`, mints a bounded `SpaceGrant` (clamped to `1..=720` hours, default `24`), wraps `AttachSubkeys` under the daemon's `ML-KEM-768` encapsulation key, sends `AttachGrant`, and zeroizes the root key immediately. The remote Node never receives your root key.
+`kleya` fetches the remote `kleya-spaced`'s `EnrollInfo` over `kleyad` (`CoreFrame::CapabilityControl`), unlocks your local root `KeyEnvelope`, reads the current access record from the bucket through your local `kleya-spaced`, mints a bounded `SpaceGrant` (clamped to `1..=720` hours, default `24`), wraps `AttachSubkeys` under the daemon's `ML-KEM-768` encapsulation key, sends `AttachGrant`, and zeroizes the root key immediately. The remote Node never receives your root key. Your own machine therefore needs `kleya-spaced` (`kleya cap enable spaces`) and access to the bucket.
 
 Optional overrides:
 - `--mountpoint <PATH>`: target directory on the remote Node where `kleya-spaced` performs the OS loopback NFSv3 mount (if omitted, `kleya-spaced` attaches the Space VFS, `kleya/space/1` mesh, and workspace lease without mounting into the remote OS directory tree)
@@ -215,6 +227,60 @@ You can also attach on demand right before starting a coding harness:
 kleya node harness dev --pty --space work --ws agent-1 -- claude
 ```
 
+## Removing a member
+
+A Node or person has two things that must both end: the right to take part in the Space, and the access to the bucket.
+
+1. If the host still cooperates, run `kleya space unmount work` there first, so that its edits are stored. Edits that it has not stored by the revocation are not accepted any more.
+2. End its access to the Space, on a machine with the root key. The host need not be reachable:
+   ```bash
+   # A Node by its name, also one that you have already revoked with `kleya node revoke`
+   kleya space revoke work --node dev
+
+   # Any other host by the endpoint ID that `kleya space members` shows
+   kleya space revoke work --member <ENDPOINT_ID>
+   ```
+3. Remove its bucket credentials or role with your storage provider. Steps 2 and 3 can be done in either order. Do not wait for one before you do the other.
+4. Replace session credentials that it received through `kleya space creds`, at whoever issued them.
+5. Run [`kleya space recover work`](#checking-and-repairing-stored-records) to see whether anything was damaged.
+6. Run `kleya space members work` on every other machine that has the root key. Each then remembers the revocation. Otherwise it could be shown an older state of the bucket and, without noticing, give the former member access again or accept what the member stores. `kleya space gc` could then delete files that others still need. If you have only one such machine, write down whom you revoke: if its copy is damaged, there may be no other record of it.
+
+`kleya space revoke` asks first. It releases the workspaces that the member held, gives all other hosts new keys, and tells the hosts that it can reach. The rest notice within about a minute. What the member had stored before stays readable and valid.
+
+A grant also ends by itself, after 24 hours unless `--grant-ttl-hours` said otherwise. Its keys stay valid then, so run `kleya space rotate-keys work` if the former member might still read the bucket.
+
+**What a former member can still do.** It keeps what it has copied. Until its bucket access is gone, it can also read everything that was stored before the revocation, and delete or overwrite objects, which can make a workspace unavailable or stop `kleya space gc`. What hosts store with the new keys it cannot read. An upload that a host began before it noticed the change, which takes up to about a minute, still has the old keys. Files that nobody has changed since keep them too. It can still recognise the names of hosts and workspaces that it knows in the bucket. Nothing that it stores after the revocation is accepted by a host or machine that knows of the revocation.
+
+**Give access again** with `kleya space mount` or `kleya space attach`, as for a new host. The command says that the host was revoked before.
+
+### Who has access
+
+```bash
+kleya space members work
+kleya space members work --json
+```
+
+This lists each host whose grant is still good, with its Node name if you have paired it, its role and workspaces, when its grant expires, and whether it has the current keys. A host that has unmounted the Space is not listed, even if its grant has not expired. If a record cannot be read that may belong to such a host, the command names it and exits `1`.
+
+### Changing the keys
+
+`kleya space rotate-keys work` gives the Space new keys without removing anybody. Files stored before are not encrypted again, so whoever has the old keys and access to the bucket can still read those. If a master key has leaked, a rotation does not help: create a new Space and copy your files.
+
+Both `revoke` and `rotate-keys` first make sure that every host with access can receive the new keys. If one cannot, they name it, change nothing and exit `2`. [Troubleshooting](troubleshooting.md#a-host-cannot-get-the-new-keys) says what to do for each reason. For an urgent revocation, add `--allow-undelivered`, and attach the hosts that were named again afterwards.
+
+If a command is interrupted or exits `1` or `74`, run it again. That is always safe.
+
+### A damaged local copy
+
+Each machine with the root key keeps the newest access record that it has seen in `~/.config/kleya/spaces/<name>.access`. If that file is damaged, every command that uses the root key exits `2` and names it. Once the file is deleted, the machine believes what the bucket shows. So first let everyone who may have a newer record put it back:
+
+1. On every other machine with the root key, run `kleya space members <name>`.
+2. Leave the Space attached on every host that has it, with access to the bucket, and wait two minutes.
+3. Delete the file and run `kleya space members <name>`. If it reports a conflict, run `kleya space rotate-keys <name>` and then `members` again. If it reports an object as `unknown-key`, a newer record existed and nobody has put it back. What was stored under its keys cannot be opened any more.
+4. Run `kleya space revoke <name> --member <ENDPOINT_ID>` for each host that is listed and should have no access. If there was no other machine in step 1 and no attached host in step 2, or step 3 has shown that a record is missing, do this for every host that you ever revoked and did not attach again, whether it is listed or not. If `revoke` stops because of an `unknown-key`, add `--allow-undelivered` and attach the hosts that it names again.
+
+These steps cannot show that a revocation is missing. If you are not sure that one of the other machines or hosts had seen the last one, go by your own notes. Revoking a host twice does no harm.
+
 ## Unattended hybrid commit signing & `verify-commit`
 
 When `commit_signing` is enabled (the default; pass `--no-commit-signing` to `space init` to disable), `kleya-spaced` automatically derives scoped per-`(workspace, epoch)` signing keys and exposes an OpenSSH `ssh-keygen -Y` compatible shim:
@@ -231,6 +297,8 @@ kleya space verify-commit work HEAD --json
 ```
 
 Exits `0` if verified, `1` if verification fails.
+
+Commits can be signed while the store is unreachable. Their attestations wait on the host and must reach the store within five minutes of the signing certificate's expiry, which is at most that of the grant. They are uploaded before the next flush. If the daemon stops first, for example after `kleya space unmount --offline`, they are lost. A commit without a stored attestation is not verified; sign it again under the current lease.
 
 ## Space credentials (`kleya space creds`)
 
@@ -253,6 +321,8 @@ kleya space exec work --ws agent-1 -- gh pr status
 kleya space creds revoke work
 kleya space creds revoke work --node dev
 ```
+
+`creds revoke` ends the session credentials and not the host's access to the Space. For that, see [Removing a member](#removing-a-member).
 
 See the [Credentials Guide](credentials.md) for preset allowlists, provider bindings, and issuer signature setup.
 
@@ -277,7 +347,62 @@ If another host takes over a workspace (`kleya space ws attach <space> <ws> --ta
    ```
 3. To recover, inspect your quarantined files, copy or diff what you want into a freshly attached workspace, and clean up once reconciled.
 
+The quarantine always has every file you modified. Files you had not modified are only references to the snapshot you were working from. They are certain to be readable only if your host published its quarantine record within 17 hours of that snapshot being replaced, because [garbage collection](#garbage-collection-unmounting-and-daemon-lifecycle) may remove them later.
+
 See [Troubleshooting — Exit code 75 (`LeaseFenced`) recovery](troubleshooting.md#exit-code-75-leasefenced-recovery) for step-by-step recovery commands.
+
+## Checking and repairing stored records
+
+`kleya space recover` checks every signed record in the bucket, and that the data each one names is still there. It repairs what hosts refuse and workspaces that have lost data. It uses the root key, so run it on the machine where you ran `kleya space init`. The Space need not be mounted.
+
+```bash
+# Check only. Exits 0 if every record passes, 1 if any fails
+kleya space recover work
+
+# Accept a bucket whose objects were copied from another one
+kleya space recover work --copied
+
+# Repair one workspace whose lease hosts refuse or whose stored files are incomplete
+kleya space recover work --ws agent-1
+```
+
+Both repairs ask first and need a terminal. If there is nothing to repair, they change nothing.
+
+Use `--copied` only for a bucket that you have copied or restored. For the time of the copy it relies on the time that each record gives for itself, which a former member who can still write to the bucket could choose.
+
+Each host remembers the newest lease it has accepted for each workspace. If the bucket later has an older one or none, the host refuses it, keeps your local edits, and prints a command with `--mark`. Copy that command as it stands to the machine with the root key. Run it before the next `kleya space gc`, which may delete the snapshot that is to be restored.
+
+### Repairing one workspace
+
+`kleya space recover work --ws agent-1` changes nothing if the workspace is in order. Otherwise it says what is wrong, which snapshot it would restore and who wrote it, and asks:
+
+```text
+lease of workspace 'agent-1' fails: incomplete
+2 files are lost from its snapshot of 2026-12-20 14:02 UTC (epoch 7):
+  repo/src/main.rs
+  repo/data/input.bin
+recover workspace 'agent-1' in Space 'work' from the snapshot of 2026-12-20 09:15 UTC (epoch 6, written by 3f9c…e1)? Later changes are not kept. [y/N]
+```
+
+- **It restores only a snapshot whose data is all there.** Changes made after that snapshot are lost, so first copy what you still need from any host that has the workspace mounted, then unmount it there.
+- **If the question names a newer complete snapshot**, a later flush was stored but never became current, or the mark is out of date. To use it, answer no and run the command again with the `--mark` that is printed, exactly as printed.
+- **If no complete snapshot is left**, the command lists the lost files, changes nothing and exits `1`. With `--accept-loss` it takes the marked or current snapshot if that can be read, otherwise the newest one that can, and restores it without the lost files. It still asks first. Use this too if the newer changes matter more to you than the lost files.
+- **If the bucket changes while the question is open**, the repair is not made and the command exits `74`. Run it again.
+
+The next `kleya space gc` may delete the snapshot that was replaced. Copy out what you still want before you run it.
+
+The check downloads no file content, but reads the header of every packlet: about 262,000 requests for 1 TiB, and three times that for a repair.
+
+### Moving a Space to another bucket
+
+Copying objects gives them a new modification time, so hosts refuse them until you accept the copy.
+
+1. Stop all writers. Run `kleya space recover work` on the old bucket. Repair each lease it reports with `--ws`, and delete every other object it reports.
+2. Create the new bucket without access for former members, and copy the objects. Outside `snapshots/` and `packlets/`, use single-request copies: an object copied in parts is refused.
+3. Set `bucket`, and `prefix`, `endpoint_url` and `region` if they change, in `~/.config/kleya/spaces/work.json`.
+4. Run `kleya space recover work --copied`, then mount or attach the Space again on each host.
+
+All objects must have been copied within seven days. S3 replication keeps the original times and needs no recovery.
 
 ## Garbage collection, unmounting, and daemon lifecycle
 
@@ -285,7 +410,7 @@ See [Troubleshooting — Exit code 75 (`LeaseFenced`) recovery](troubleshooting.
 # Preview unreachable S3 snapshots and .spack packlets without deleting anything
 kleya space gc work --dry-run
 
-# Reclaim unreachable S3 objects (acquires a short-lived writer lock)
+# Reclaim S3 objects that nothing has referenced for 24 hours
 kleya space gc work
 
 # Flush dirty snapshots, release S3 leases, and unmount
@@ -299,3 +424,35 @@ kleya space unmount work --force
 kleya space daemon status work
 kleya space daemon stop work
 ```
+
+You can run `gc` while workspaces are in use. It keeps every object that is less than 24 hours old, so space is not freed at once; `retained_recent` in its output counts them. One run may take up to four hours.
+
+If a stored record or snapshot cannot be read or accepted, `gc` stops with exit `74` and deletes nothing more. So does `--dry-run`. Run [`kleya space recover`](#checking-and-repairing-stored-records) to see what fails.
+
+**Do not add a bucket lifecycle rule that expires objects under the Space's prefix.** Workspaces keep using old objects for as long as their files do not change.
+
+`kleya space unmount` and `kleya space daemon stop` first unmount the directory, so that everything your programs wrote is included, and then flush every workspace.
+
+- **The mountpoint is busy.** The command exits `74` and nothing has changed: the Space is mounted and writable. End the programs that use the directory and repeat the command.
+- **The flush fails.** The command exits `74`. The Space is no longer mounted, but keeps its leases and your edits. Fix the cause and repeat the command, or run `kleya space mount` again to reach the files.
+- **Another host has taken a workspace.** The command exits `75`. Your version of the workspace is in quarantine. Run `kleya space mount` again to reach it, as described in [recovery](troubleshooting.md#exit-code-75-leasefenced-recovery).
+
+`--force` unmounts a busy directory, stores what it can and discards the rest. Programs that still use the mount get an error. One that has left a file open can hang when it next uses that file: end it with `kill -9`. `--offline` stores nothing and discards every edit that was not flushed before.
+
+### When the grant expires
+
+A mounted Space is unmounted when its grant expires, after 24 hours unless `--grant-ttl-hours` said otherwise, even if programs are using it. The keys are removed from memory. Edits that were not flushed stay encrypted on the host for as long as its `kleya-spaced` runs.
+
+To go on, mount the Space again with the same `--mountpoint`, but without `--ws`, so that the new grant covers every workspace the Space holds:
+
+```bash
+kleya space mount work
+# or, for a Space on a Node
+kleya space attach work --node dev
+```
+
+Your edits are there again. Do not unmount or stop an expired Space before that: without `--force` or `--offline` the command refuses, and with either it discards the edits. They are also lost if `kleya-spaced` ends in any other way, for example when it is killed, when its service is stopped or when the host restarts.
+
+A mounted Space keeps running the `kleya-spaced` it was mounted with. When you update `kleyad` to a release whose notes ask for it, Spaces that were already mounted keep working locally and through S3, but peers cannot fetch from them until you unmount them and mount them again.
+
+The same happens when the owner [revokes the host](#removing-a-member). Only a new grant from the owner helps then. The workspaces have been released meanwhile, so when the Space is mounted again, edits that were not flushed go to [quarantine](#epoch-fencing-exitcode75--wsquarantine).

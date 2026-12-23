@@ -1,7 +1,8 @@
 #![allow(missing_docs, clippy::unwrap_used)]
 use clap::CommandFactory as _;
 use kleya_cli::clap_args::Cli;
-use std::process::Command;
+use kleya_core::display_text::is_unsafe;
+use std::process::{Command, Output};
 
 fn check(cmd: &clap::Command, path: &mut Vec<String>) {
     assert!(cmd.get_about().is_some(), "{path:?}");
@@ -82,4 +83,54 @@ fn plain_widths() {
         root.build();
         check_width(&mut root, width);
     }
+}
+
+/// Run `kleya` where clap would colour its output even in a pipe.
+fn coloured(args: &[&str]) -> Output {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_kleya"));
+    command.env("CLICOLOR_FORCE", "1").args(args);
+    command.output().unwrap()
+}
+
+#[track_caller]
+fn assert_plain(text: &[u8]) -> &str {
+    let text = std::str::from_utf8(text).unwrap();
+    let found = text.chars().find(|c| is_unsafe(*c) && *c != '\n');
+    assert_eq!(found, None, "{text:?}");
+    text
+}
+
+#[test]
+fn help_and_usage_errors_have_no_colour() {
+    for (args, line) in [
+        (&["--help"][..], "Usage: kleya"),
+        (&["node", "exec", "--help"], "Usage: kleya node exec"),
+        (&["help", "space"], "Usage: kleya space"),
+        (&["--version"], "kleya "),
+    ] {
+        let output = coloured(args);
+        assert_eq!(output.status.code(), Some(0), "{args:?}");
+        assert_eq!(output.stderr, b"", "{args:?}");
+        let text = assert_plain(&output.stdout);
+        assert!(text.contains(line) && text.ends_with('\n'), "{text}");
+    }
+    for args in [&["launch", "--bad-flag"][..], &["node", "exec"], &["nope"]] {
+        let output = coloured(args);
+        assert_eq!(output.status.code(), Some(2), "{args:?}");
+        assert_eq!(output.stdout, b"", "{args:?}");
+        let text = assert_plain(&output.stderr);
+        assert!(
+            text.starts_with("error: ") && text.contains("--help"),
+            "{text}"
+        );
+    }
+}
+
+#[test]
+fn a_refused_argument_is_shown_escaped() {
+    let output = coloured(&["launch", "--שלום\u{9b}2J\u{202e}\u{2028}\r\tend"]);
+    assert_eq!(output.status.code(), Some(2));
+    let text = assert_plain(&output.stderr);
+    let shown = "'--שלום\\u009b2J\\u202e\\u2028\\r\\tend'";
+    assert!(text.contains(shown), "{text}");
 }

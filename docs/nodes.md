@@ -89,7 +89,8 @@ Every EC2 instance launched by `kleya-node-aws` enforces:
 - **IMDSv2 required:** Sets `HttpTokens = required` and `HttpEndpoint = enabled`.
 - **SSH disabled:** First-boot user-data masks `ssh.service`, `ssh.socket`, `sshd.service`, and `sshd.socket`, verifies zero listeners on TCP port 22 via `/usr/local/libexec/kleya-check-ssh`, and never creates or attaches EC2 key pairs.
 - **Idempotent launches & tagging:** Uses the 64-hex `launch_nonce` as the EC2 `ClientToken` and tags every instance with `Name=<name>`, `kleya:managed=true`, and `kleya:transport=iroh`. `kleya terminate` refuses to terminate unmanaged instances (exit `9`).
-- **Independent systemd units:** Installs binaries to `/opt/kleya/bin/` (symlinked at `/usr/local/bin/kleya`) and enables `kleyad.service`, `kleya-noded.service`, and (when `"spaces"` is enabled) `kleya-spaced@.service` + `nfs-utils`.
+- **Independent systemd units:** Installs binaries to `/opt/kleya/bin/` (symlinked at `/usr/local/bin/kleya`) and enables `kleyad.service`, `kleya-noded.service`, and (when `"spaces"` is enabled) `kleya-spaced@.service` + `nfs-utils`. `kleyad.service` is limited to half of the instance's memory and restarts if it exceeds it.
+- **Restart rule:** Installs `/etc/sudoers.d/90-kleya-restart`, which lets `kleyad` restart capability services after an update and [nothing else](#letting-kleyad-restart-services).
 
 ### Pinning Linux release artifacts
 
@@ -308,6 +309,7 @@ kleya connect dev
 
 - Foreground `connect`, `node exec`, and `node harness` return the remote child's exit code directly.
 - Pipe-mode `exec` and `harness` compress stdin, stdout, and stderr with zstd (fastest level, max 8 MiB decoder window). On multi-gigabit links or incompressible binary streams, set `KLEYA_NO_COMPRESSION=1` to bypass zstd.
+- Pipe mode carries stdout and stderr apart. If you send both to one file or terminal, lines of one may appear earlier or later among those of the other than the program wrote them. To keep the order, join them on the Node (`sh -c 'make 2>&1'`) or use `--pty`.
 - PTY sessions and interactive shells are not compressed and require a local TTY. Disconnecting stops attached foreground programs.
 
 ## External terminals (`TerminalAdapter`)
@@ -382,19 +384,68 @@ kleya node copy dev ./config.bin :/tmp/config.bin --force
 ## Updating, revoking, and terminating Nodes
 
 ```bash
-# Push a verified kleya-noded binary to a paired Node (uses bin_dir/kleya-noded or --binary)
+# Bring kleyad, then kleya-noded, on a paired Node to the revision of this kleya
 kleya node update dev
-kleya node update dev --binary ./target/aarch64-unknown-linux-gnu/release/kleya-noded
+kleya node update dev \
+  --core-binary ./target/aarch64-unknown-linux-gnu/release/kleyad \
+  --binary ./target/aarch64-unknown-linux-gnu/release/kleya-noded
 
-# Revoke this controller's HostBinding on a live Node (marks local binding Revoked)
+# Stop trusting a Node on this host, then tell the Node, which may be offline
 kleya node revoke dev
 
-# Gracefully release reachable Spaces, terminate via compute provider, and remove local binding
+# Unmount the Spaces on the Node, terminate it via its compute provider, and remove the local binding
 kleya terminate dev
 kleya terminate dev --yes
 ```
 
-`kleya` checks that local `kleya` and remote `kleya-noded` match build revisions. On mismatch, run `kleya node update HANDLE` (or set `KLEYA_ALLOW_REVISION_MISMATCH=1` temporarily during development).
+If a Space on the Node does not confirm that its edits are stored, `kleya terminate` keeps the Node and asks, also with `--yes`. See [`kleya terminate`](cli-reference.md#kleya-terminate).
+
+`kleya` requires that `kleyad` and `kleya-noded` on the Node have its own build revision. After updating or rebuilding `kleya`, run `kleya node update HANDLE` before any other command to that Node. `KLEYA_ALLOW_REVISION_MISMATCH=1` lifts the check during development and is not needed to update.
+
+- **Which files are pushed.** `kleyad` and `kleya-noded` from `bin_dir`, unless `--core-binary` and `--binary` name others. They must be built for the Node: a macOS workstation passes both flags with Linux files to update a Linux Node. In the release of your `kleya` they are in `kleya-daemon-<target>.tar.xz` and `node-daemon-<target>.tar.xz`. Files from `bin_dir` must pass the [trust checks](troubleshooting.md#trusted-bin_dir-and-plugin-permission-errors). `kleyad` is pushed only if the Node's revision differs.
+- **What the Node checks.** It accepts a new `kleyad` only inside an authenticated session with its controller, compares size and `BLAKE3` digest, and runs the file once to check its revision. A binary that fails a check changes nothing.
+- **The wait.** The Node restarts into the new `kleyad`, and `kleya` waits up to four minutes for it to return. A new `kleyad` that its controller does not reach within two and a half minutes is replaced by the previous one, as is one that stops earlier.
+- **Hand-started daemons.** The rollback ends the process and leaves the restart to a supervisor. Run `kleyad` under systemd or launchd before you update a Node on which you started it by hand. Otherwise a failed update leaves it stopped until you start it again. On launched Nodes `kleyad.service` also restores the previous binary when the new one exits before its probation ends. Without such a hook, a `kleyad.pending` file beside `kleyad` marks a new binary that stopped by itself: move `kleyad.previous` back over `kleyad` and delete `kleyad.pending`.
+- **Older Nodes.** A Node whose `kleyad` cannot complete the handshake of this `kleya` cannot be updated remotely. Relaunch it, or replace `kleyad` on the host.
+
+### Letting `kleyad` restart services
+
+`kleyad` does not run as root. After it has replaced a capability's binary on a Linux Node, it restarts the service with `sudo -n -- /usr/bin/systemctl restart -- kleya-noded.service`. Nodes that you launch have a sudo rule for this. It allows `ec2-user` to restart services named `kleya-<capability>d` or `kleya-<capability>d@<instance>`. It does not allow `kleyad.service`, any other service, or any other action. sudo tells accounts apart and not programs, so your jobs on the Node, which run as the same account, can restart these services too.
+
+If the restart fails, `kleyad` puts the previous binary back, restarts the service with it, and reports whether the service runs.
+
+You need to act only on these hosts:
+
+- **A Node launched before this rule existed.** On the stock Amazon Linux 2023 image `ec2-user` may use sudo without a password, which is enough, and `kleya node update` works as soon as it has brought the new `kleyad`. If you have removed that right, launch the Node again or add the rule.
+- **A Linux host that you set up yourself**, with `kleyad` as a system service under an account without passwordless sudo. Add the rule.
+
+To add it, run this on the host as a user with sudo rights. It needs sudo 1.9.10 or later (`sudo -V`):
+
+```bash
+account=ec2-user   # the account that runs kleyad
+rule=$(mktemp)
+printf '%s ALL=(root) NOPASSWD: /usr/bin/systemctl %s\n' "$account" \
+  '^restart -- kleya-[a-z][a-z0-9-]{0,31}d(@[a-z0-9][a-z0-9-]{0,62})?[.]service$' >"$rule"
+sudo visudo -cf "$rule" &&
+  sudo install -m 0440 -o root -g root "$rule" /etc/sudoers.d/90-kleya-restart
+rm -f "$rule"
+```
+
+Check it as the account that runs `kleyad`. This restarts nothing, and prints the command if it is allowed:
+
+```bash
+sudo -n -l /usr/bin/systemctl restart -- kleya-noded.service
+```
+
+`kleyad` cannot enable or disable services on a launched Node. `kleya cap enable nodes --node HANDLE` works because `kleya-noded.service` is enabled at launch, and `spaces` needs only its binary on the Node. `kleya cap disable --node` fails with exit `74` and names the command to run on the Node, or for `spaces` the units of its Spaces.
+
+### Revoking a Node
+
+`kleya node revoke HANDLE` takes effect on your host first. It closes every open session with the Node, and your `kleyad` refuses the Node from then on, also after a restart. `kleya` then tells the Node, which drops its own binding. If the Node is offline or does not answer, the command exits `76`. The revocation still holds, and you can repeat the command later to tell the Node.
+
+- **All handles of a machine.** Revoking one handle revokes every handle that belongs to the same machine.
+- **Pairing again.** A revoked pairing never comes back. Terminate a cloud Node and launch another. Give a manual Node a new handle, with a new `binding.json` on the Node for that handle, and enroll it again.
+- **Spaces on the Node.** Revoking does not unmount Spaces on the Node, end the Space grants it holds, or remove its access to the bucket. For each Space, also run `kleya space revoke SPACE --node HANDLE`, before or after `kleya node revoke`. Otherwise other members admit the Node until its grant expires (`--grant-ttl-hours`). Remove its bucket access with your storage provider. See [Removing a member](spaces.md#removing-a-member). If the Node still cooperates, run `kleya space creds revoke SPACE --node HANDLE` before `kleya node revoke`.
 
 ## Building a custom compute provider plugin (`node-provider/v1`)
 
@@ -416,5 +467,8 @@ Any executable named `kleya-node-<provider>` installed in trusted `bin_dir` (val
   - `enrollment-seal` (`delivery_key`, `host_id`, `nonce`, `controller`, `node_endpoint`, `secret_b64`, `provider_config`) → reply `sealed` (`envelope_b64`).
   - `cancel` → abort any in-flight wait and reply `ok` before exiting cleanly on stdin EOF.
 - **Structured errors:** `{"kind":"error","id":<id>,"code":"<code >","message":"..."}` where `code` is one of `config-invalid` (exit `2`), `not-found` (exit `3`), `timeout` (exit `6`), `unmanaged` (exit `9`), `cancelled` (exit `10`), or `provider` (exit `70`).
+- **Text fields:** Names, scopes, summaries, versions, messages and `dry_run_summary` should be single lines. `kleya` shows control characters in them [as escapes](cli-reference.md#stream----json-output-contract), a line feed as `\n`.
+- **Stderr** goes directly to the operator's terminal. Escape control characters there yourself, above all in text that came from a cloud API.
+- **Invalid replies:** A line that is too long, is not the expected JSON or breaks a rule of the schema exits `74`. The message names the plugin and does not quote the line.
 
 See [`crates/node-core/src/provider.rs`](../crates/node-core/src/provider.rs), [`crates/kleya-node-aws/`](../crates/kleya-node-aws/), and the [Capabilities](capabilities.md) reference for the complete schema, `enroll-provider/v1` helper contract, and reference implementation.

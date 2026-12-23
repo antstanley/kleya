@@ -2,10 +2,16 @@
 //! anonymized S3 object-key builders.
 
 use crate::{
-    limits::{AEAD_KEY_BYTES, AEAD_NONCE_BYTES, AEAD_SALT_BYTES, ML_KEM_768_SS_BYTES},
-    model::{Blake3Digest, IrohEndpointId, OpId, SliceKind, SpaceId, WorkspaceName},
+    error::{Result, SpaceError},
+    limits::{
+        AEAD_KEY_BYTES, AEAD_NONCE_BYTES, AEAD_SALT_BYTES, KEY_ID_BYTES, ML_KEM_768_SS_BYTES,
+    },
+    model::{
+        Blake3Digest, EndpointToken, IrohEndpointId, KeyId, OpId, SliceKind, SpaceId, WorkspaceName,
+    },
 };
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
 /// `blake3::derive_key` context for remote S3 object encryption PRF root.
@@ -19,12 +25,21 @@ pub const K_WIRE_PSK_CTX: &str = "kleya-space 2026-12 v1 wire-psk";
 /// `blake3::derive_key` context for `kleyad` opaque 32-byte `route_key`.
 pub const SPACE_ROUTE_CTX: &str = "kleya/space-route/1";
 
+/// `k_obj_root` of key generations, by their ID.
+pub type GenerationKeys = HashMap<KeyId, Zeroizing<[u8; AEAD_KEY_BYTES]>>;
+
 /// Disjoint 256-bit domain subkeys derived from the Space Master Key.
+///
+/// `k_obj_root` and `k_wire_psk` belong to the key generation `key_id`; the other two are the
+/// same in every generation.
 ///
 /// Remote `kleya-spaced` daemons hold only these derived subkeys in `Zeroizing` memory
 /// and never retain the raw Master Key or root signing private keys.
 #[derive(Clone, Serialize, Deserialize, Zeroize, ZeroizeOnDrop)]
 pub struct SpaceDomainKeys {
+    /// Generation of `k_obj_root` and `k_wire_psk`.
+    #[zeroize(skip)]
+    pub key_id: KeyId,
     /// PRF root key for per-object S3 AEAD encryption keys.
     pub k_obj_root: [u8; AEAD_KEY_BYTES],
     /// Keyed-hash secret for anonymizing S3 object key tokens.
@@ -33,41 +48,98 @@ pub struct SpaceDomainKeys {
     pub k_local_root: [u8; AEAD_KEY_BYTES],
     /// Symmetric PSK mixed into the `kleya/space/1` post-quantum wire handshake.
     pub k_wire_psk: [u8; AEAD_KEY_BYTES],
+    /// `k_obj_root` of other generations, for reading. Held in memory only.
+    #[serde(skip)]
+    #[zeroize(skip)] // Every value zeroizes itself.
+    others: GenerationKeys,
 }
 
 impl std::fmt::Debug for SpaceDomainKeys {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("SpaceDomainKeys")
+            .field("key_id", &self.key_id)
             .field("k_obj_root", &"<redacted>")
             .field("k_name", &"<redacted>")
             .field("k_local_root", &"<redacted>")
             .field("k_wire_psk", &"<redacted>")
-            .finish()
+            .finish_non_exhaustive()
     }
 }
 
 impl SpaceDomainKeys {
-    /// Derive all four disjoint 256-bit domain subkeys from a 32-byte Space Master Key.
+    /// Derive the four disjoint 256-bit domain subkeys of one generation from a 32-byte Space
+    /// Master Key.
     #[must_use]
-    pub fn derive_from_master(master_key: &[u8; AEAD_KEY_BYTES]) -> Self {
+    pub fn derive_from_master(master_key: &[u8; AEAD_KEY_BYTES], key_id: KeyId) -> Self {
+        let mut generation = Zeroizing::new([0u8; AEAD_KEY_BYTES + KEY_ID_BYTES]);
+        generation[..AEAD_KEY_BYTES].copy_from_slice(master_key);
+        generation[AEAD_KEY_BYTES..].copy_from_slice(key_id.as_bytes());
         let keys = Self {
-            k_obj_root: blake3::derive_key(K_OBJ_ROOT_CTX, master_key),
+            key_id,
+            k_obj_root: blake3::derive_key(K_OBJ_ROOT_CTX, &*generation),
             k_name: blake3::derive_key(K_NAME_CTX, master_key),
             k_local_root: blake3::derive_key(K_LOCAL_ROOT_CTX, master_key),
-            k_wire_psk: blake3::derive_key(K_WIRE_PSK_CTX, master_key),
+            k_wire_psk: blake3::derive_key(K_WIRE_PSK_CTX, &*generation),
+            others: GenerationKeys::new(),
         };
         assert_ne!(keys.k_obj_root, keys.k_name);
         assert_ne!(keys.k_local_root, keys.k_wire_psk);
         keys
     }
 
-    /// Derive a per-object 256-bit AEAD key `k_obj = blake3::keyed_hash(&k_obj_root, salt)`.
+    /// The keys of this Space in another generation. `others` are kept for reading.
     #[must_use]
+    pub fn in_generation(
+        &self,
+        key_id: KeyId,
+        k_obj_root: &[u8; AEAD_KEY_BYTES],
+        k_wire_psk: &[u8; AEAD_KEY_BYTES],
+        others: GenerationKeys,
+    ) -> Self {
+        Self {
+            key_id,
+            k_obj_root: *k_obj_root,
+            k_name: self.k_name,
+            k_local_root: self.k_local_root,
+            k_wire_psk: *k_wire_psk,
+            others,
+        }
+    }
+
+    /// Keep `others` for reading, beside the ones held already.
+    pub fn add_generations(&mut self, others: GenerationKeys) {
+        self.others.extend(others);
+        self.others.remove(&self.key_id);
+        assert!(!self.others.contains_key(&self.key_id));
+    }
+
+    /// Whether objects of the generation `key_id` can be opened.
+    #[must_use]
+    pub fn holds(&self, key_id: &KeyId) -> bool {
+        *key_id == self.key_id || self.others.contains_key(key_id)
+    }
+
+    /// Derive a per-object 256-bit AEAD key `k_obj = blake3::keyed_hash(&k_obj_root, salt)`.
+    ///
+    /// Fails with `UnknownKeyId` for a generation whose key is not held.
     pub fn derive_object_key(
         &self,
+        key_id: &KeyId,
         salt: &[u8; AEAD_SALT_BYTES],
-    ) -> Zeroizing<[u8; AEAD_KEY_BYTES]> {
-        Zeroizing::new(*blake3::keyed_hash(&self.k_obj_root, salt).as_bytes())
+    ) -> Result<Zeroizing<[u8; AEAD_KEY_BYTES]>> {
+        let root = if *key_id == self.key_id {
+            &self.k_obj_root
+        } else {
+            let other = self.others.get(key_id);
+            other.ok_or(SpaceError::UnknownKeyId { key_id: *key_id })?
+        };
+        Ok(Zeroizing::new(*blake3::keyed_hash(root, salt).as_bytes()))
+    }
+
+    /// `<endpoint_mac>` of `endpoint`, the same in every generation.
+    #[must_use]
+    pub fn endpoint_token(&self, endpoint: &IrohEndpointId) -> EndpointToken {
+        endpoint_token(&self.k_name, endpoint)
     }
 
     /// Derive a host-local disk encryption key `k_local = blake3::keyed_hash(&k_local_root, salt)`.
@@ -121,6 +193,15 @@ impl SpaceDomainKeys {
     }
 }
 
+/// `<endpoint_mac>` of `endpoint` under `k_name`.
+pub(crate) fn endpoint_token(
+    k_name: &[u8; AEAD_KEY_BYTES],
+    endpoint: &IrohEndpointId,
+) -> EndpointToken {
+    let mac = blake3::keyed_hash(k_name, endpoint.to_hex().as_bytes());
+    EndpointToken::from_bytes(*mac.as_bytes())
+}
+
 /// 128-byte `BLAKE3-XOF` key schedule output for a `kleya/space/1` peer session.
 pub struct WireSessionKeys {
     /// Dialer-to-listener AEAD key.
@@ -159,7 +240,36 @@ pub fn frame_nonce(counter: u64) -> [u8; AEAD_NONCE_BYTES] {
 
 /// Canonical S3 object-key builders applying `k_name` anonymization to all identifying tokens.
 pub mod s3_keys {
-    use super::{Blake3Digest, IrohEndpointId, OpId, SliceKind, SpaceDomainKeys, WorkspaceName};
+    use super::{
+        Blake3Digest, IrohEndpointId, KeyId, OpId, SliceKind, SpaceDomainKeys, WorkspaceName,
+    };
+
+    /// Prefix of the presence records.
+    pub const PEERS_PREFIX: &str = "peers/";
+
+    /// Prefix of the access records that `access.signed` neither equals nor replaces.
+    pub const ACCESS_HELD_PREFIX: &str = "access-held/";
+
+    /// `access.signed`
+    #[must_use]
+    pub const fn access() -> &'static str {
+        "access.signed"
+    }
+
+    /// `access-held/<key_id>.signed`
+    #[must_use]
+    pub fn access_held(key_id: &KeyId) -> String {
+        format!("{ACCESS_HELD_PREFIX}{key_id}.signed")
+    }
+
+    /// Key ID in an object key made by [`access_held`].
+    #[must_use]
+    pub fn parse_access_held(key: &str) -> Option<KeyId> {
+        let hex = key
+            .strip_prefix(ACCESS_HELD_PREFIX)?
+            .strip_suffix(".signed")?;
+        KeyId::from_hex(hex).ok()
+    }
 
     /// `manifest.sealed`
     #[must_use]

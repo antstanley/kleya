@@ -46,14 +46,26 @@
       "required": ["binary", "target", "archive", "blake3", "action"],
       "properties": {
         "binary": {
-          "type": "string",
-          "pattern": "^kleya(|d|-noded|-spaced|-node-[a-z][a-z0-9-]{0,31}|-enroll-[a-z][a-z0-9-]{0,31}|-auth-[a-z][a-z0-9-]{0,31})$"
+          "enum": ["kleya", "kleyad", "kleya-noded", "kleya-spaced", "kleya-node-aws", "kleya-enroll-aws"]
         },
         "target": { "enum": ["x86_64-unknown-linux-gnu", "aarch64-unknown-linux-gnu", "aarch64-apple-darwin"] },
-        "archive": { "type": "string", "minLength": 1 },
-        "blake3": { "$ref": "https://kleya.dev/schemas/canonical-types.schema.json#/$defs/Blake3Digest" },
+        "archive": {
+          "type": "string",
+          "description": "Release archive, named after the Cargo package that builds the binary.",
+          "pattern": "^(kleya-cli|kleya-daemon|node-daemon|space-daemon|kleya-node-aws|kleya-enroll-aws)-(x86_64-unknown-linux-gnu|aarch64-unknown-linux-gnu|aarch64-apple-darwin)\\.tar\\.xz$"
+        },
+        "blake3": {
+          "description": "Digest that blake3.sum lists for the archive, or null when action is unchanged.",
+          "anyOf": [
+            { "type": "null" },
+            { "$ref": "https://kleya.dev/schemas/canonical-types.schema.json#/$defs/Blake3Digest" }
+          ]
+        },
         "action": { "enum": ["replace", "stage-only", "unchanged"] }
-      }
+      },
+      "if": { "properties": { "action": { "const": "unchanged" } } },
+      "then": { "properties": { "blake3": { "type": "null" } } },
+      "else": { "properties": { "blake3": { "type": "string" } } }
     },
     "UpdatePlan": {
       "type": "object",
@@ -68,6 +80,26 @@
           "items": { "$ref": "#/$defs/BinaryUpdateEntry" }
         }
       }
+    },
+    "NodeRevocation": {
+      "type": "object",
+      "description": "Result of kleya node revoke --json. Emitted only when the local revocation is complete.",
+      "additionalProperties": false,
+      "required": ["host_id", "node_endpoint", "closed_sessions", "node_acknowledged", "reason"],
+      "properties": {
+        "host_id": { "type": "string", "minLength": 1 },
+        "node_endpoint": { "$ref": "https://kleya.dev/schemas/canonical-types.schema.json#/$defs/IrohEndpointId" },
+        "closed_sessions": { "type": "integer", "minimum": 0 },
+        "node_acknowledged": { "type": "boolean" },
+        "reason": {
+          "type": ["string", "null"],
+          "minLength": 1,
+          "description": "Why the Node did not acknowledge; null when it did."
+        }
+      },
+      "if": { "properties": { "node_acknowledged": { "const": true } } },
+      "then": { "properties": { "reason": { "type": "null" } } },
+      "else": { "properties": { "reason": { "type": "string" } } }
     },
     "CliEnvelope": {
       "description": "Versioned structured JSON output envelope for capability, plugin, and Space CLI commands.",

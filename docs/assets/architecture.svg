@@ -261,18 +261,18 @@
              fill="none" stroke="#a78bfa" stroke-width="1.2" stroke-linejoin="round"/>
     <text x="344" y="553" class="sans node-tag" fill="#6d28d9">TIER 1 · SPACES DAEMON (OPT. LOCAL)</text>
     <text x="344" y="574" class="mono" font-size="15" font-weight="700" fill="#4c1d95">kleya-spaced</text>
-    <text x="344" y="593" class="sans node-body">127.0.0.1 NFSv3 (0 FUSE) · FastCDC</text>
+    <text x="344" y="593" class="sans node-body">Owner-only NFSv3 (0 FUSE) · FastCDC</text>
     <text x="344" y="610" class="sans node-body"><tspan class="mono" font-size="9.8" fill="#5b21b6">redb</tspan> metadata · S3 <tspan class="mono" font-size="9.8" fill="#5b21b6">.spack</tspan> packlets</text>
     <text x="344" y="627" class="sans node-body">e2e PQC (<tspan class="mono" font-size="9.5" fill="#5b21b6">ML-KEM-768 + ChaCha20</tspan>)</text>
     <text x="344" y="644" class="sans" font-size="9.2" fill="#6d28d9">Exclusive workspace leases · PQ commit sign</text>
   </g>
 
-  <!-- OS Interface (Workstation): Loopback 127.0.0.1 NFSv3 Pill -->
+  <!-- OS Interface (Workstation): Owner-only loopback NFSv3 Pill -->
   <g filter="url(#shadow-sm)">
     <rect x="306" y="720" width="280" height="64" rx="32" fill="#f1f5f9" stroke="#6d28d9" stroke-width="1.8"/>
     <circle cx="332" cy="752" r="9" fill="#ede9fe" stroke="#7c3aed" stroke-width="1.5"/>
     <circle cx="332" cy="752" r="3.5" fill="#7c3aed"/>
-    <text x="352" y="746" class="sans" font-size="11.5" font-weight="700" fill="#1e293b">Loopback 127.0.0.1 NFSv3</text>
+    <text x="352" y="746" class="sans" font-size="11.5" font-weight="700" fill="#1e293b">Owner-only loopback NFSv3</text>
     <text x="352" y="764" class="mono" font-size="9.8" fill="#475569">~/space/&lt;name&gt; · jj / git / agents</text>
   </g>
 
@@ -340,18 +340,18 @@
              fill="none" stroke="#a78bfa" stroke-width="1.2" stroke-linejoin="round"/>
     <text x="1032" y="553" class="sans node-tag" fill="#6d28d9">TIER 1 · SPACES DAEMON (OPT.)</text>
     <text x="1032" y="574" class="mono" font-size="15" font-weight="700" fill="#4c1d95">kleya-spaced</text>
-    <text x="1032" y="593" class="sans node-body">127.0.0.1 NFSv3 (0 FUSE) · FastCDC</text>
+    <text x="1032" y="593" class="sans node-body">Owner-only NFSv3 (0 FUSE) · FastCDC</text>
     <text x="1032" y="610" class="sans node-body"><tspan class="mono" font-size="9.8" fill="#5b21b6">redb</tspan> metadata · S3 <tspan class="mono" font-size="9.8" fill="#5b21b6">.spack</tspan> packlets</text>
     <text x="1032" y="627" class="sans node-body">e2e PQC (<tspan class="mono" font-size="9.5" fill="#5b21b6">ML-KEM-768 + ChaCha20</tspan>)</text>
     <text x="1032" y="644" class="sans" font-size="9.2" fill="#6d28d9">kleya-spaced@.service · survives kleyad restart</text>
   </g>
 
-  <!-- OS Interface (Remote): Loopback 127.0.0.1 NFSv3 Pill -->
+  <!-- OS Interface (Remote): Owner-only loopback NFSv3 Pill -->
   <g filter="url(#shadow-sm)">
     <rect x="1014" y="720" width="286" height="64" rx="32" fill="#f1f5f9" stroke="#6d28d9" stroke-width="1.8"/>
     <circle cx="1040" cy="752" r="9" fill="#ede9fe" stroke="#7c3aed" stroke-width="1.5"/>
     <circle cx="1040" cy="752" r="3.5" fill="#7c3aed"/>
-    <text x="1060" y="746" class="sans" font-size="11.5" font-weight="700" fill="#1e293b">Loopback 127.0.0.1 NFSv3</text>
+    <text x="1060" y="746" class="sans" font-size="11.5" font-weight="700" fill="#1e293b">Owner-only loopback NFSv3</text>
     <text x="1060" y="764" class="mono" font-size="9.5" fill="#475569">/home/ec2-user/space/&lt;name&gt;</text>
   </g>
 
@@ -396,7 +396,7 @@
   <!-- 7. Workstation: kleya-spaced <-> Loopback NFSv3 -->
   <line x1="456" y1="664" x2="456" y2="718" stroke="#6d28d9" stroke-width="1.8" marker-start="url(#arr-violet-start)" marker-end="url(#arr-violet-end)"/>
   <rect x="364" y="680" width="184" height="22" rx="11" fill="#f5f3ff" stroke="#c4b5fd" stroke-width="1"/>
-  <text x="456" y="694.5" text-anchor="middle" class="mono edge-mono" fill="#5b21b6">127.0.0.1 MOUNTv3 + NFSv3</text>
+  <text x="456" y="694.5" text-anchor="middle" class="mono edge-mono" fill="#5b21b6">Owner-only MOUNTv3 + NFSv3</text>
 
   <!-- 8. WAN QUIC Mesh: 3 ALPN channels between Workstation kleyad & Remote kleyad -->
   <!-- ALPN 1: kleya/core/1 -->
@@ -440,7 +440,7 @@
   <!-- 13. Remote: kleya-spaced <-> Loopback NFSv3 -->
   <line x1="1144" y1="664" x2="1144" y2="718" stroke="#6d28d9" stroke-width="1.8" marker-start="url(#arr-violet-start)" marker-end="url(#arr-violet-end)"/>
   <rect x="1052" y="680" width="184" height="22" rx="11" fill="#f5f3ff" stroke="#c4b5fd" stroke-width="1"/>
-  <text x="1144" y="694.5" text-anchor="middle" class="mono edge-mono" fill="#5b21b6">127.0.0.1 MOUNTv3 + NFSv3</text>
+  <text x="1144" y="694.5" text-anchor="middle" class="mono edge-mono" fill="#5b21b6">Owner-only MOUNTv3 + NFSv3</text>
 
   <!-- 14. Remote: kleya-noded -> Loopback NFSv3 (agents/shells access mounted Space) -->
   <path d="M 1442 464 L 1442 752 L 1302 752" fill="none" stroke="#047857" stroke-width="1.6" stroke-dasharray="5 3" stroke-linejoin="round" marker-end="url(#arr-emerald-end)"/>
@@ -526,7 +526,7 @@
       <circle cx="9" cy="10" r="2.5" fill="#7c3aed"/>
       <rect x="0" y="22" width="44" height="16" rx="5" fill="#f0fdfa" stroke="#0d9488" stroke-width="1.4" stroke-dasharray="4 2.5"/>
       <text x="54" y="16" class="sans legend-head">OS Mount &amp; WAN Mesh</text>
-      <text x="54" y="31" class="sans legend-sub">Pill: Loopback 127.0.0.1 NFSv3</text>
+      <text x="54" y="31" class="sans legend-sub">Pill: Owner-only loopback NFSv3</text>
       <text x="54" y="43" class="sans legend-sub">Dashed band: iroh QUIC Mesh</text>
     </g>
   </g>
