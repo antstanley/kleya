@@ -5,6 +5,34 @@
  * background pair meets WCAG AA (4.5:1+) across both themes.
  */
 
+@font-face {
+  font-family: "Nordwand Mono";
+  src: url("/fonts/NordwandMono-Regular.woff2") format("woff2");
+  font-weight: 400;
+  font-style: normal;
+  font-display: swap;
+}
+
+@font-face {
+  font-family: "Nordwand Mono";
+  src: url("/fonts/NordwandMono-SemiBold.woff2") format("woff2");
+  font-weight: 600;
+  font-style: normal;
+  font-display: swap;
+}
+
+@font-face {
+  font-family: "Nordwand Mono";
+  src: url("/fonts/NordwandMono-Bold.woff2") format("woff2");
+  font-weight: 700;
+  font-style: normal;
+  font-display: swap;
+}
+
+:root {
+  --kleya-font-title: "Nordwand Mono", var(--__sl-font-mono);
+}
+
 /* Dark theme (default) */
 :root {
   --sl-color-accent-low: #0c2f2a;
@@ -61,10 +89,22 @@
 /* Typography & wordmark polish */
 .site-title {
   gap: 0.6rem;
-  font-family: var(--__sl-font-mono);
+  font-family: var(--kleya-font-title);
   font-weight: 700;
   letter-spacing: -0.025em;
+  text-transform: lowercase;
   color: var(--sl-color-white);
+}
+
+h1,
+h2,
+h3,
+h4 {
+  font-family: var(--kleya-font-title);
+}
+
+:is(h1, h2, h3, h4) code {
+  font-family: inherit;
 }
 
 .sl-markdown-content p {
@@ -84,24 +124,58 @@
   outline-offset: 3px;
 }
 
+/* Drop the top navbar and its reserved space on the splash home page */
+html[data-has-hero] {
+  --sl-nav-height: 0px;
+}
+
+html[data-has-hero] .header {
+  display: none;
+}
+
+html[data-has-hero] .main-frame {
+  padding-top: 0;
+}
+
 /* Splash hero tuning */
 .hero {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  text-align: center;
   padding-block: clamp(2.5rem, 6vw, 4.5rem) clamp(1.75rem, 4vw, 2.75rem);
-  border-bottom: 1px solid var(--kleya-border);
+}
+
+.hero .stack {
+  align-items: center;
+  text-align: center;
+  width: 100%;
+}
+
+.hero .copy {
+  align-items: center;
+  text-align: center;
 }
 
 .hero h1 {
+  font-family: var(--kleya-font-title);
   font-weight: 700;
   letter-spacing: -0.03em;
   line-height: 1.08;
-  max-width: 18ch;
+  margin-inline: auto;
 }
 
 .hero .tagline {
   max-width: 58ch;
+  margin-top: 100px;
+  margin-inline: auto;
   color: var(--sl-color-gray-2);
   font-size: clamp(1.05rem, 1.4vw, 1.2rem);
   line-height: 1.6;
+}
+
+.hero .actions {
+  justify-content: center;
 }
 
 .hero .sl-link-button.primary {
@@ -149,162 +223,263 @@
 }
 
 .kleya-install-panel {
-  padding: clamp(1.25rem, 2.5vw, 1.75rem);
-  border: 1px solid var(--kleya-border);
-  border-radius: 0.5rem;
-  background: var(--kleya-surface);
   overflow-x: clip;
 }
 
-.kleya-install-header {
+.kleya-install-panel .expressive-code {
+  --ec-brdRad: 9999px;
+  --ec-codePadBlk: 0.65rem;
+  --ec-codePadInl: 1.5rem;
+  --ec-codeFontSize: 0.85rem;
+  width: 100%;
+  max-width: 100%;
+  margin-inline: auto;
+}
+
+.kleya-install-panel .expressive-code .header {
+  display: none;
+}
+
+.kleya-install-panel .expressive-code .frame {
   display: flex;
-  flex-wrap: wrap;
-  align-items: baseline;
-  justify-content: space-between;
-  gap: 0.4rem 1rem;
-  margin-bottom: 0.75rem;
+  align-items: center;
+  justify-content: center;
+  gap: 0.65rem;
+  width: 100%;
+  max-width: 100%;
+  border: 0;
+  border-radius: 0;
+  background: transparent;
+  box-shadow: none;
 }
 
-.kleya-install-panel h2 {
-  margin: 0;
-  font-size: 1.25rem;
-  letter-spacing: -0.015em;
-}
-
-.kleya-install-release {
-  margin: 0;
-  color: var(--sl-color-gray-2);
-  font-size: 0.88rem;
-}
-
-.kleya-install-meta {
-  margin-top: 0.85rem;
-  margin-bottom: 0;
-  color: var(--sl-color-gray-2);
-  font-size: 0.92rem;
-  line-height: 1.6;
-}
-
-/* Architecture diagram frame — preserves crisp light-canvas legibility in both themes */
-.kleya-arch-figure {
-  margin: 1rem 0 0;
+.kleya-install-panel .expressive-code pre {
+  flex: 0 1 auto;
+  width: fit-content;
+  min-width: 0;
+  max-width: 100%;
   border: 1px solid var(--kleya-border);
-  border-radius: 0.5rem;
+  border-radius: 9999px;
   overflow: hidden;
-  background: var(--kleya-surface);
 }
 
-.kleya-arch-canvas {
-  padding: clamp(0.75rem, 2vw, 1.5rem);
-  background: var(--kleya-diagram-bg);
+.kleya-install-panel .expressive-code pre > code {
+  flex: 0 1 auto;
+  min-width: 0;
+  max-width: 100%;
+  overflow-x: auto;
+  scrollbar-width: none;
+}
+
+.kleya-install-panel .expressive-code pre::-webkit-scrollbar,
+.kleya-install-panel .expressive-code pre > code::-webkit-scrollbar {
+  display: none;
+}
+
+.kleya-install-panel .expressive-code .ec-line .code {
+  padding-inline: var(--ec-codePadInl);
+}
+
+.kleya-install-panel .expressive-code .copy {
+  position: relative;
+  inset: auto;
+  flex: none;
+  align-items: center;
+  transform: none;
+}
+
+.kleya-install-panel .expressive-code .copy button {
+  opacity: 0.7;
+  width: 2.25rem;
+  height: 2.25rem;
+  border: 0;
+  border-radius: 9999px;
+  background: transparent;
+}
+
+.kleya-install-panel .expressive-code .copy button::before {
+  display: none;
+}
+
+.kleya-install-panel .expressive-code .copy button div {
+  opacity: 0;
+}
+
+.kleya-install-panel .expressive-code .copy button::after {
+  background-color: var(--sl-color-gray-2);
+}
+
+.kleya-install-panel .expressive-code .copy button:hover,
+.kleya-install-panel .expressive-code .copy button:focus-visible {
+  opacity: 1;
+}
+
+.kleya-install-panel .expressive-code .copy button:hover div,
+.kleya-install-panel .expressive-code .copy button:focus-visible div {
+  opacity: 0.14;
+}
+
+.kleya-install-panel .expressive-code .copy button:hover::after,
+.kleya-install-panel .expressive-code .copy button:focus-visible::after {
+  background-color: var(--sl-color-white);
+}
+
+.kleya-install-panel .expressive-code .copy .feedback {
+  position: absolute;
+  inset-block-end: calc(100% + 0.45rem);
+  inset-inline-start: 50%;
+  margin: 0;
+  white-space: nowrap;
+  transform: translateX(-50%);
+}
+
+.kleya-install-panel .expressive-code .copy .feedback::after {
+  display: none;
+}
+
+.kleya-spec-table {
+  width: 100%;
+  margin-top: 100px;
+  border-collapse: collapse;
+  font-size: 0.78rem;
+  line-height: 1.5;
+  display: table;
+}
+
+.kleya-spec-table tr {
+  border-top: 1px solid var(--kleya-border);
+}
+
+.kleya-spec-table tr:last-child {
   border-bottom: 1px solid var(--kleya-border);
 }
 
-.kleya-arch-canvas img {
-  display: block;
-  width: 100%;
-  height: auto;
-  margin: 0 auto;
+.kleya-spec-table th,
+.kleya-spec-table td {
+  padding: 0.5rem 0.65rem;
+  text-align: left;
+  vertical-align: top;
+  border: 0;
+  background: transparent;
 }
 
-.kleya-arch-figure figcaption {
-  padding: 0.85rem 1.25rem;
+.kleya-spec-table th {
+  width: 7rem;
+  padding-inline: 0 0.65rem;
+  font-family: var(--__sl-font-mono);
+  font-size: 0.75rem;
+  font-weight: 600;
+  color: var(--sl-color-gray-3);
+  white-space: nowrap;
+}
+
+.kleya-spec-table code {
+  font-size: 0.75rem;
+}
+
+.kleya-spec-table td + th {
+  padding-inline-start: 1.5rem;
+  border-left: 1px solid var(--kleya-border);
+}
+
+.kleya-spec-table td {
+  padding-inline: 0 1.25rem;
   color: var(--sl-color-gray-2);
-  font-size: 0.9rem;
-  line-height: 1.5;
 }
 
-/* Balanced 2x2 subsystem grid on desktop, single column on mobile */
-.kleya-pillar-grid {
-  display: grid;
-  grid-template-columns: minmax(0, 1fr);
-  gap: 1rem;
-  margin-top: 1rem;
+.kleya-spec-table td:last-child {
+  padding-inline-end: 0;
 }
 
-@media (min-width: 48rem) {
-  .kleya-pillar-grid {
-    grid-template-columns: repeat(2, minmax(0, 1fr));
+@media (max-width: 48rem) {
+  .kleya-spec-table {
+    display: block;
+    overflow-x: auto;
   }
 }
 
-.kleya-pillar-card {
-  display: flex;
-  flex-direction: column;
-  gap: 0.55rem;
-  min-width: 0;
-  padding: 1.25rem 1.35rem;
-  border: 1px solid var(--kleya-border);
-  border-radius: 0.5rem;
-  background: var(--kleya-surface);
+.kleya-docs-links {
+  margin-top: 20px;
+  border: 0;
+  text-align: center;
+  font-size: 0.85rem;
+  color: var(--sl-color-gray-3);
 }
 
-.kleya-pillar-label {
-  margin: 0;
-  color: var(--sl-color-accent-high);
-  font-size: 0.86rem;
-  font-weight: 600;
-}
-
-.kleya-pillar-card h3 {
-  margin: 0;
-  font-size: 1.12rem;
-  letter-spacing: -0.015em;
-  color: var(--sl-color-white);
-}
-
-.kleya-pillar-card p {
-  margin: 0;
-  color: var(--sl-color-gray-2);
-  font-size: 0.94rem;
-  line-height: 1.6;
-}
-
-.kleya-pillar-link {
-  margin-top: auto;
-  padding-top: 0.45rem;
-  font-size: 0.9rem;
-  font-weight: 600;
+.kleya-docs-links a {
   color: var(--sl-color-accent-high);
   text-decoration: none;
 }
 
-.kleya-pillar-link:hover {
+.kleya-docs-links a:hover {
   text-decoration: underline;
 }
 
-/* Coding agent & machine-readable docs callout */
-.kleya-agent-panel {
-  display: grid;
-  grid-template-columns: minmax(0, 1fr);
-  gap: 1.5rem;
-  padding: clamp(1.25rem, 2.5vw, 1.75rem);
-  border: 1px solid var(--kleya-border);
-  border-radius: 0.5rem;
-  background: var(--kleya-surface-elevated);
-  overflow-x: clip;
+/* Two-card Nodes & Spaces row */
+.kleya-feature-grid {
+  display: flex;
+  flex-direction: column;
+  gap: 2rem;
+  margin-top: 100px;
 }
 
-@media (min-width: 50rem) {
-  .kleya-agent-panel {
-    grid-template-columns: repeat(2, minmax(0, 1fr));
+@media (min-width: 44rem) {
+  .kleya-feature-grid {
+    flex-direction: row;
+    justify-content: space-around;
+    align-items: stretch;
   }
 }
 
-.kleya-agent-col {
+.kleya-feature-card {
+  display: flex;
+  flex-direction: column;
+  gap: 0.75rem;
   min-width: 0;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: inherit;
+  text-decoration: none;
 }
 
-.kleya-agent-panel h2 {
-  margin-top: 0;
+@media (min-width: 44rem) {
+  .kleya-feature-card {
+    flex: 0 1 40%;
+  }
+}
+
+.kleya-feature-card:focus-visible {
+  outline: 2px solid var(--sl-color-accent-high);
+  outline-offset: 4px;
+}
+
+.kleya-feature-card h3 {
+  margin: 0;
+  font-family: var(--kleya-font-title);
   font-size: 1.25rem;
-  letter-spacing: -0.015em;
+  font-weight: 700;
+  letter-spacing: -0.02em;
+  color: var(--sl-color-white);
 }
 
-.kleya-agent-panel p {
+.kleya-feature-card p {
+  margin: 0;
   color: var(--sl-color-gray-2);
   font-size: 0.94rem;
   line-height: 1.6;
+}
+
+.kleya-feature-link {
+  margin-top: auto;
+  padding-top: 0.35rem;
+  font-size: 0.88rem;
+  font-weight: 600;
+  color: var(--sl-color-accent-high);
+}
+
+.kleya-feature-card:hover .kleya-feature-link {
+  text-decoration: underline;
 }
 
 /* Keep diagrams legible inside documentation articles on dark theme */
