@@ -84,6 +84,13 @@ pub enum Error {
         reason: String,
     },
 
+    /// The Node is revoked on this host, but nothing shows that it knows.
+    #[error(
+        "node {node} is revoked: this host no longer trusts it, but it did not acknowledge \
+         ({reason}); to tell it again, run: kleya node revoke {node}"
+    )]
+    RevokeNotAcknowledged { node: String, reason: String },
+
     /// Out-of-process provider or capability plugin returned a structured failure.
     #[error("plugin {plugin} failed ({code}): {message}")]
     PluginFailed {
@@ -173,6 +180,15 @@ mod tests {
         };
         let s = format!("{fenced}");
         assert!(s.contains("demo") && s.contains("main") && s.contains("epoch 4"));
+
+        let silent = Error::RevokeNotAcknowledged {
+            node: "box-1".into(),
+            reason: "timed out".into(),
+        };
+        let s = format!("{silent}");
+        for part in ["no longer trusts", "timed out", "kleya node revoke box-1"] {
+            assert!(s.contains(part), "{s}");
+        }
 
         let plugin = Error::PluginFailed {
             plugin: "aws".into(),

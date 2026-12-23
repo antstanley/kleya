@@ -1,3 +1,12 @@
 allow-unwrap-in-tests = true
 allow-expect-in-tests = true
 allow-panic-in-tests = true
+allow-print-in-tests = true
+# Text reaches a terminal only through `kleya-cli/src/output.rs` or a log writer that escapes it.
+# With the lints on the print macros in Cargo.toml, this finds every other place.
+disallowed-methods = [
+    { path = "std::io::stdout", reason = "print through kleya-cli's output.rs, or allow it with a reason" },
+    { path = "std::io::stderr", reason = "print through kleya-cli's output.rs or an EscapedWriter" },
+    { path = "tokio::io::stdout", reason = "use output::process_stdout for the bytes of a process" },
+    { path = "tokio::io::stderr", reason = "use output::process_stderr for the bytes of a process" },
+]

@@ -1,341 +1,29 @@
-//! Pure loopback ONC-RPC `MOUNTv3` + `NFSv3` protocol integration tests for `space-nfs`.
+//! `MOUNTv3` + `NFSv3` protocol tests of `space-nfs`, over every kind of endpoint.
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
-use async_trait::async_trait;
+mod support;
+
 use space_core::{
-    crypto::{random_bytes, sign_commit_signing_cert, HybridSigningKeyPair},
+    crypto::{random_bytes, sign_commit_signing_cert, HybridSigningKeyPair, SpaceDomainKeys},
+    fakes::first_access,
     merkle::build_file_entry,
-    model::{AuthorIdentity, Blake3Digest, InodePayload, IrohEndpointId, SpaceName, WorkspaceName},
-    Result,
+    model::{
+        AuthorIdentity, Blake3Digest, InodePayload, IrohEndpointId, KeyId, SpaceName, WorkspaceName,
+    },
 };
 use space_nfs::{
-    proto::{
-        mount_proc, nfs_proc, NfsStat3, MOUNT_PROGRAM, MOUNT_V3, NFS_PROGRAM, NFS_V3, VERF3_LEN,
-    },
-    rpc::{read_rpc_record, write_rpc_record, MSG_CALL, RPC_VERSION_2},
-    xdr::{XdrReader, XdrWriter},
-    ChunkHydrator, ColdReadPolicy, EncryptedLocalStore, NfsServer, OfflineChunkHydrator, SpaceVfs,
+    proto::{CreateHow3, NfsStat3, SAttr3},
+    ChunkHydrator, ColdReadPolicy, EncryptedLocalStore, NfsEndpoint, NfsServer,
+    OfflineChunkHydrator, SpaceVfs,
 };
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     fs,
-    net::SocketAddr,
     path::Path,
-    sync::{
-        atomic::{AtomicU32, Ordering},
-        Arc, RwLock,
-    },
+    sync::Arc,
     time::Duration,
 };
-use tokio::net::TcpStream;
-
-struct RpcClient {
-    stream: TcpStream,
-    xid: AtomicU32,
-}
-
-impl RpcClient {
-    async fn connect(addr: SocketAddr) -> Self {
-        let stream = TcpStream::connect(addr).await.unwrap();
-        Self {
-            stream,
-            xid: AtomicU32::new(1),
-        }
-    }
-
-    async fn call(&mut self, prog: u32, vers: u32, proc_num: u32, args: &[u8]) -> Vec<u8> {
-        let xid = self.xid.fetch_add(1, Ordering::SeqCst);
-        let mut w = XdrWriter::with_capacity(40 + args.len());
-        w.write_u32(xid);
-        w.write_u32(MSG_CALL);
-        w.write_u32(RPC_VERSION_2);
-        w.write_u32(prog);
-        w.write_u32(vers);
-        w.write_u32(proc_num);
-        // AUTH_NONE cred + verf
-        w.write_u32(0);
-        w.write_u32(0);
-        w.write_u32(0);
-        w.write_u32(0);
-        let mut pkt = w.into_bytes();
-        pkt.extend_from_slice(args);
-
-        write_rpc_record(&mut self.stream, &pkt).await.unwrap();
-        let reply = read_rpc_record(&mut self.stream).await.unwrap().unwrap();
-        let mut r = XdrReader::new(&reply);
-        assert_eq!(r.read_u32().unwrap(), xid);
-        assert_eq!(r.read_u32().unwrap(), 1); // REPLY
-        assert_eq!(r.read_u32().unwrap(), 0); // MSG_ACCEPTED
-        let _vf = r.read_u32().unwrap();
-        let _vb = r.read_opaque(400).unwrap();
-        assert_eq!(r.read_u32().unwrap(), 0); // SUCCESS
-        let consumed = reply.len() - r.remaining();
-        reply[consumed..].to_vec()
-    }
-
-    async fn mount(&mut self, export: &str) -> Vec<u8> {
-        let mut w = XdrWriter::new();
-        w.write_string(export);
-        let body = self
-            .call(MOUNT_PROGRAM, MOUNT_V3, mount_proc::MNT, &w.into_bytes())
-            .await;
-        let mut r = XdrReader::new(&body);
-        assert_eq!(r.read_u32().unwrap(), 0);
-        r.read_opaque(64).unwrap()
-    }
-
-    async fn lookup(&mut self, dir_fh: &[u8], name: &str) -> (u32, Option<Vec<u8>>) {
-        let mut w = XdrWriter::new();
-        w.write_opaque(dir_fh);
-        w.write_string(name);
-        let body = self
-            .call(NFS_PROGRAM, NFS_V3, nfs_proc::LOOKUP, &w.into_bytes())
-            .await;
-        let mut r = XdrReader::new(&body);
-        let stat = r.read_u32().unwrap();
-        if stat == 0 {
-            let fh = r.read_opaque(64).unwrap();
-            (0, Some(fh))
-        } else {
-            (stat, None)
-        }
-    }
-
-    async fn create_exclusive(
-        &mut self,
-        dir_fh: &[u8],
-        name: &str,
-        verf: [u8; VERF3_LEN],
-    ) -> (u32, Option<Vec<u8>>, Option<WccTimes>) {
-        let mut w = XdrWriter::new();
-        w.write_opaque(dir_fh);
-        w.write_string(name);
-        w.write_u32(2); // EXCLUSIVE
-        w.write_fixed_opaque(&verf);
-        let body = self
-            .call(NFS_PROGRAM, NFS_V3, nfs_proc::CREATE, &w.into_bytes())
-            .await;
-        parse_create_reply(&body)
-    }
-
-    async fn create_unchecked(&mut self, dir_fh: &[u8], name: &str) -> (u32, Option<Vec<u8>>) {
-        let mut w = XdrWriter::new();
-        w.write_opaque(dir_fh);
-        w.write_string(name);
-        w.write_u32(0); // UNCHECKED
-                        // empty sattr3 (6 false/0 fields)
-        for _ in 0..6 {
-            w.write_u32(0);
-        }
-        let body = self
-            .call(NFS_PROGRAM, NFS_V3, nfs_proc::CREATE, &w.into_bytes())
-            .await;
-        let (stat, fh, _) = parse_create_reply(&body);
-        (stat, fh)
-    }
-
-    async fn write_file(&mut self, fh: &[u8], offset: u64, data: &[u8]) -> (u32, Option<WccTimes>) {
-        let mut w = XdrWriter::new();
-        w.write_opaque(fh);
-        w.write_u64(offset);
-        w.write_u32(u32::try_from(data.len()).unwrap());
-        w.write_u32(2); // FILE_SYNC
-        w.write_opaque(data);
-        let body = self
-            .call(NFS_PROGRAM, NFS_V3, nfs_proc::WRITE, &w.into_bytes())
-            .await;
-        let mut r = XdrReader::new(&body);
-        let stat = r.read_u32().unwrap();
-        let wcc = parse_wcc(&mut r);
-        (stat, wcc)
-    }
-
-    async fn read_file(&mut self, fh: &[u8], offset: u64, count: u32) -> (u32, Vec<u8>) {
-        let mut w = XdrWriter::new();
-        w.write_opaque(fh);
-        w.write_u64(offset);
-        w.write_u32(count);
-        let body = self
-            .call(NFS_PROGRAM, NFS_V3, nfs_proc::READ, &w.into_bytes())
-            .await;
-        let mut r = XdrReader::new(&body);
-        let stat = r.read_u32().unwrap();
-        skip_post_op_attr(&mut r);
-        if stat == 0 {
-            let _count = r.read_u32().unwrap();
-            let _eof = r.read_bool().unwrap();
-            let data = r.read_opaque(1_048_576).unwrap();
-            (0, data)
-        } else {
-            (stat, Vec::new())
-        }
-    }
-
-    async fn rename(
-        &mut self,
-        from_dir: &[u8],
-        from_name: &str,
-        to_dir: &[u8],
-        to_name: &str,
-    ) -> (u32, Option<WccTimes>, Option<WccTimes>) {
-        let mut w = XdrWriter::new();
-        w.write_opaque(from_dir);
-        w.write_string(from_name);
-        w.write_opaque(to_dir);
-        w.write_string(to_name);
-        let body = self
-            .call(NFS_PROGRAM, NFS_V3, nfs_proc::RENAME, &w.into_bytes())
-            .await;
-        let mut r = XdrReader::new(&body);
-        let stat = r.read_u32().unwrap();
-        let from_wcc = parse_wcc(&mut r);
-        let to_wcc = parse_wcc(&mut r);
-        (stat, from_wcc, to_wcc)
-    }
-
-    async fn mkdir(&mut self, dir_fh: &[u8], name: &str) -> (u32, Option<Vec<u8>>) {
-        let mut w = XdrWriter::new();
-        w.write_opaque(dir_fh);
-        w.write_string(name);
-        for _ in 0..6 {
-            w.write_u32(0);
-        }
-        let body = self
-            .call(NFS_PROGRAM, NFS_V3, nfs_proc::MKDIR, &w.into_bytes())
-            .await;
-        let (stat, fh, _) = parse_create_reply(&body);
-        (stat, fh)
-    }
-
-    async fn remove(&mut self, dir_fh: &[u8], name: &str) -> u32 {
-        let mut w = XdrWriter::new();
-        w.write_opaque(dir_fh);
-        w.write_string(name);
-        let body = self
-            .call(NFS_PROGRAM, NFS_V3, nfs_proc::REMOVE, &w.into_bytes())
-            .await;
-        XdrReader::new(&body).read_u32().unwrap()
-    }
-
-    async fn rmdir(&mut self, dir_fh: &[u8], name: &str) -> u32 {
-        let mut w = XdrWriter::new();
-        w.write_opaque(dir_fh);
-        w.write_string(name);
-        let body = self
-            .call(NFS_PROGRAM, NFS_V3, nfs_proc::RMDIR, &w.into_bytes())
-            .await;
-        XdrReader::new(&body).read_u32().unwrap()
-    }
-
-    async fn link(&mut self, file_fh: &[u8], dir_fh: &[u8], name: &str) -> u32 {
-        let mut w = XdrWriter::new();
-        w.write_opaque(file_fh);
-        w.write_opaque(dir_fh);
-        w.write_string(name);
-        let body = self
-            .call(NFS_PROGRAM, NFS_V3, nfs_proc::LINK, &w.into_bytes())
-            .await;
-        XdrReader::new(&body).read_u32().unwrap()
-    }
-
-    async fn fsstat(&mut self, fh: &[u8]) -> u32 {
-        let mut w = XdrWriter::new();
-        w.write_opaque(fh);
-        let body = self
-            .call(NFS_PROGRAM, NFS_V3, nfs_proc::FSSTAT, &w.into_bytes())
-            .await;
-        XdrReader::new(&body).read_u32().unwrap()
-    }
-}
-
-#[derive(Debug, Clone, Copy)]
-struct WccTimes {
-    pre_ctime: (u32, u32),
-    post_ctime: (u32, u32),
-}
-
-fn skip_fattr3(r: &mut XdrReader<'_>) -> (u32, u32) {
-    let _ftype = r.read_u32().unwrap();
-    let _mode = r.read_u32().unwrap();
-    let _nlink = r.read_u32().unwrap();
-    let _uid = r.read_u32().unwrap();
-    let _gid = r.read_u32().unwrap();
-    let _size = r.read_u64().unwrap();
-    let _used = r.read_u64().unwrap();
-    let _rdev_maj = r.read_u32().unwrap();
-    let _rdev_min = r.read_u32().unwrap();
-    let _fsid = r.read_u64().unwrap();
-    let _fileid = r.read_u64().unwrap();
-    let _atime = (r.read_u32().unwrap(), r.read_u32().unwrap());
-    let _mtime = (r.read_u32().unwrap(), r.read_u32().unwrap());
-    (r.read_u32().unwrap(), r.read_u32().unwrap())
-}
-
-fn skip_post_op_attr(r: &mut XdrReader<'_>) -> Option<(u32, u32)> {
-    if r.read_bool().unwrap() {
-        Some(skip_fattr3(r))
-    } else {
-        None
-    }
-}
-
-fn parse_wcc(r: &mut XdrReader<'_>) -> Option<WccTimes> {
-    let pre = if r.read_bool().unwrap() {
-        let _sz = r.read_u64().unwrap();
-        let _mt = (r.read_u32().unwrap(), r.read_u32().unwrap());
-        Some((r.read_u32().unwrap(), r.read_u32().unwrap()))
-    } else {
-        None
-    };
-    let post = skip_post_op_attr(r);
-    match (pre, post) {
-        (Some(pre_ctime), Some(post_ctime)) => Some(WccTimes {
-            pre_ctime,
-            post_ctime,
-        }),
-        _ => None,
-    }
-}
-
-fn parse_create_reply(body: &[u8]) -> (u32, Option<Vec<u8>>, Option<WccTimes>) {
-    let mut r = XdrReader::new(body);
-    let stat = r.read_u32().unwrap();
-    if stat == 0 {
-        let fh = if r.read_bool().unwrap() {
-            Some(r.read_opaque(64).unwrap())
-        } else {
-            None
-        };
-        let _ = skip_post_op_attr(&mut r);
-        let wcc = parse_wcc(&mut r);
-        (0, fh, wcc)
-    } else {
-        let wcc = parse_wcc(&mut r);
-        (stat, None, wcc)
-    }
-}
-
-struct MapHydrator {
-    chunks: RwLock<BTreeMap<Blake3Digest, Vec<u8>>>,
-    fetched: RwLock<Vec<Blake3Digest>>,
-}
-
-impl MapHydrator {
-    fn new(chunks: BTreeMap<Blake3Digest, Vec<u8>>) -> Self {
-        Self {
-            chunks: RwLock::new(chunks),
-            fetched: RwLock::new(Vec::new()),
-        }
-    }
-}
-
-#[async_trait]
-impl ChunkHydrator for MapHydrator {
-    async fn fetch_chunk(&self, digest: &Blake3Digest) -> Result<Option<Vec<u8>>> {
-        self.fetched.write().unwrap().push(*digest);
-        Ok(self.chunks.read().unwrap().get(digest).cloned())
-    }
-}
+use support::{endpoints, private_dir, MapHydrator, RpcClient};
 
 fn scan_dir_contains(dir: &Path, needle: &[u8]) -> bool {
     let Ok(rd) = fs::read_dir(dir) else {
@@ -357,8 +45,18 @@ fn scan_dir_contains(dir: &Path, needle: &[u8]) -> bool {
 }
 
 #[tokio::test]
-#[allow(clippy::too_many_lines)]
 async fn nfsv3_create_exclusive_wcc_slices_allowed_signers_and_encryption_at_rest() {
+    let dir = private_dir();
+    for endpoint in endpoints(dir.path()) {
+        nfsv3_create_exclusive_wcc_slices_allowed_signers_and_encryption_at_rest_over(endpoint)
+            .await;
+    }
+}
+
+#[allow(clippy::too_many_lines)]
+async fn nfsv3_create_exclusive_wcc_slices_allowed_signers_and_encryption_at_rest_over(
+    endpoint: NfsEndpoint,
+) {
     let tmp = tempfile::tempdir().unwrap();
     let k_local: [u8; 32] = random_bytes().unwrap();
     let store = Arc::new(EncryptedLocalStore::open(tmp.path(), k_local, 1024 * 1024).unwrap());
@@ -395,12 +93,16 @@ async fn nfsv3_create_exclusive_wcc_slices_allowed_signers_and_encryption_at_res
         None,
     )
     .unwrap();
-    vfs.update_allowed_signers(std::slice::from_ref(&cert))
+    let keys = SpaceDomainKeys::derive_from_master(&[1; 32], KeyId::FIRST);
+    let access = first_access(&keys);
+    vfs.update_allowed_signers(std::slice::from_ref(&cert), access.revocations())
         .unwrap();
 
-    let server = NfsServer::bind_loopback(Arc::clone(&vfs)).await.unwrap();
-    let mut cli = RpcClient::connect(server.addr()).await;
-    let root_fh = cli.mount("/demo-space").await;
+    let server = NfsServer::bind(endpoint.clone(), Arc::clone(&vfs))
+        .await
+        .unwrap();
+    let mut cli = RpcClient::connect(server.address()).await;
+    let root_fh = cli.mount("demo-space", &server).await;
 
     // 1. Direct file creation inside `repo/` outside `.git`/`.jj` returns NFS3ERR_ACCES (13).
     let (s, repo_fh) = cli.lookup(&root_fh, "repo").await;
@@ -518,6 +220,13 @@ async fn nfsv3_create_exclusive_wcc_slices_allowed_signers_and_encryption_at_res
 
 #[tokio::test]
 async fn nfsv3_cold_read_jukebox_timeout_and_sparse_lru_hydration() {
+    let dir = private_dir();
+    for endpoint in endpoints(dir.path()) {
+        nfsv3_cold_read_jukebox_timeout_and_sparse_lru_hydration_over(endpoint).await;
+    }
+}
+
+async fn nfsv3_cold_read_jukebox_timeout_and_sparse_lru_hydration_over(endpoint: NfsEndpoint) {
     let tmp = tempfile::tempdir().unwrap();
     let k_local: [u8; 32] = random_bytes().unwrap();
     // Small cache budget (150 KiB) so LRU eviction is exercised on chunked reads.
@@ -550,9 +259,11 @@ async fn nfsv3_cold_read_jukebox_timeout_and_sparse_lru_hydration() {
         )
         .unwrap();
 
-    let server_off = NfsServer::bind_loopback(vfs_offline).await.unwrap();
-    let mut cli_off = RpcClient::connect(server_off.addr()).await;
-    let root_fh = cli_off.mount("/cold-space").await;
+    let server_off = NfsServer::bind(endpoint.clone(), vfs_offline)
+        .await
+        .unwrap();
+    let mut cli_off = RpcClient::connect(server_off.address()).await;
+    let root_fh = cli_off.mount("cold-space", &server_off).await;
     let (_, art_fh) = cli_off.lookup(&root_fh, "artifacts").await;
     let (_, cold_fh) = cli_off.lookup(&art_fh.unwrap(), "cold.bin").await;
     let cold_fh = cold_fh.unwrap();
@@ -596,9 +307,9 @@ async fn nfsv3_cold_read_jukebox_timeout_and_sparse_lru_hydration() {
         )
         .unwrap();
 
-    let server_on = NfsServer::bind_loopback(vfs_online).await.unwrap();
-    let mut cli_on = RpcClient::connect(server_on.addr()).await;
-    let root_fh = cli_on.mount("/warm-space").await;
+    let server_on = NfsServer::bind(endpoint.clone(), vfs_online).await.unwrap();
+    let mut cli_on = RpcClient::connect(server_on.address()).await;
+    let root_fh = cli_on.mount("warm-space", &server_on).await;
     let (_, art_fh) = cli_on.lookup(&root_fh, "artifacts").await;
     let (_, ds_fh) = cli_on.lookup(&art_fh.unwrap(), "dataset.bin").await;
     let ds_fh = ds_fh.unwrap();
@@ -619,8 +330,15 @@ async fn nfsv3_cold_read_jukebox_timeout_and_sparse_lru_hydration() {
 }
 
 #[tokio::test]
-#[allow(clippy::too_many_lines)]
 async fn nfsv3_adversarial_hardlinks_cycles_stale_handles_and_prefetch() {
+    let dir = private_dir();
+    for endpoint in endpoints(dir.path()) {
+        nfsv3_adversarial_hardlinks_cycles_stale_handles_and_prefetch_over(endpoint).await;
+    }
+}
+
+#[allow(clippy::too_many_lines)]
+async fn nfsv3_adversarial_hardlinks_cycles_stale_handles_and_prefetch_over(endpoint: NfsEndpoint) {
     let tmp = tempfile::tempdir().unwrap();
     let k_local: [u8; 32] = random_bytes().unwrap();
     let store = Arc::new(EncryptedLocalStore::open(tmp.path(), k_local, 8 * 1024 * 1024).unwrap());
@@ -667,12 +385,14 @@ async fn nfsv3_adversarial_hardlinks_cycles_stale_handles_and_prefetch() {
     )
     .unwrap();
 
-    let server = NfsServer::bind_loopback(Arc::clone(&vfs)).await.unwrap();
-    let mut cli = RpcClient::connect(server.addr()).await;
-    let root_fh = cli.mount("/adv-space").await;
+    let server = NfsServer::bind(endpoint.clone(), Arc::clone(&vfs))
+        .await
+        .unwrap();
+    let mut cli = RpcClient::connect(server.address()).await;
+    let root_fh = cli.mount("adv-space", &server).await;
 
     // 1. FSSTAT3 on stale/wrong-mount filehandle returns NFS3ERR_STALE (70).
-    let stale_fh = [0xFFu8; 16];
+    let stale_fh = [0xFFu8; 32];
     assert_eq!(cli.fsstat(&stale_fh).await, NfsStat3::Stale as u32);
 
     // 2. Virtual `repo/.git/kleya-space` directory cannot be removed or modified (`ROFS`).
@@ -732,12 +452,13 @@ async fn nfsv3_adversarial_hardlinks_cycles_stale_handles_and_prefetch() {
     let fa_fh = fa_fh.unwrap();
 
     // Fire 6 concurrent cold READ3 requests on `file_a.bin` to verify race-free atomic cache writes.
-    let addr = server.addr();
+    let addr = server.address().clone();
     let mut tasks = Vec::new();
     for _ in 0..6 {
         let fh_clone = fa_fh.clone();
+        let addr = addr.clone();
         tasks.push(tokio::spawn(async move {
-            let mut c = RpcClient::connect(addr).await;
+            let mut c = RpcClient::connect(&addr).await;
             c.read_file(&fh_clone, 0, 16_384).await
         }));
     }
@@ -761,4 +482,39 @@ async fn nfsv3_adversarial_hardlinks_cycles_stale_handles_and_prefetch() {
     );
 
     server.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_listing_misses_nothing_when_entries_go_while_it_is_read() {
+    const FILES: usize = 40;
+    let dir = tempfile::tempdir().unwrap();
+    let vfs = support::space(dir.path(), "alpha", Arc::new(OfflineChunkHydrator));
+    let dev = WorkspaceName::new("dev").unwrap();
+    vfs.activate_workspace_lease(&dev).unwrap();
+    let ws = vfs.lookup_rel_path("ws/dev").unwrap().unwrap();
+    let how = || CreateHow3::Unchecked(SAttr3::default());
+    for index in 0..FILES {
+        vfs.create(ws, &format!("file-{index}"), how())
+            .await
+            .unwrap();
+    }
+    let (mut seen, mut cookie) = (BTreeSet::new(), 0);
+    loop {
+        let listed = vfs.readdir(ws, cookie).unwrap().entries;
+        let page: Vec<_> = listed.into_iter().take(7).collect();
+        let Some(last) = page.last() else {
+            break;
+        };
+        assert!(last.cookie > cookie && last.cookie < 1 << 63);
+        cookie = last.cookie;
+        for entry in page {
+            assert!(seen.insert(entry.name.clone()), "{} came twice", entry.name);
+            if !entry.name.starts_with('.') {
+                vfs.remove(ws, &entry.name).unwrap();
+            }
+        }
+    }
+    assert_eq!(seen.len(), FILES + 2);
+    let left: Vec<_> = vfs.readdir(ws, 0).unwrap().entries;
+    assert_eq!(left.len(), 2);
 }

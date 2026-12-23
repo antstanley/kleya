@@ -2,27 +2,26 @@
 //!
 //! `kleya` links zero `iroh` crates and delegates all mesh transport to `kleyad`.
 
-use kleya_core::{
-    AlpnName, Blake3Digest, CapabilityName, Error, IpcVersion, IrohEndpointId, ParsedConfig, Result,
-};
+use kleya_core::{AlpnName, Blake3Digest, Error, IpcVersion, IrohEndpointId, ParsedConfig, Result};
 use kleya_ipc::{
-    capability_socket_path, claim_stream, connect_verified, read_frame, resolve_runtime_dir,
-    verify_trusted_bin_dir, verify_trusted_executable, write_frame, BusClientKind, BusErrorCode,
-    BusHello, BusRequest, BusResponse, CapabilityDescriptor, CoreFrame, HostBinding,
-    RemoteCoreOptions, StreamClaimToken, StreamDirection, KLEYAD_SOCKET_NAME,
-    KLEYAD_STREAMS_SOCKET_NAME,
+    claim_stream, connect_verified, read_frame, resolve_runtime_dir, verify_trusted_bin_dir,
+    verify_trusted_executable, write_frame, BusClientKind, BusErrorCode, BusHello, BusRequest,
+    BusResponse, CapabilityDescriptor, CoreFrame, HostBinding, RemoteCoreOptions, StreamClaimToken,
+    StreamDirection, KLEYAD_SOCKET_NAME, KLEYAD_STREAMS_SOCKET_NAME,
 };
 use rustix::process::{kill_process, Pid, Signal};
-use serde::{de::DeserializeOwned, Serialize};
+use serde::de::DeserializeOwned;
+use space_core::model::{SpaceIpcRequest, SpaceIpcResponse};
 use std::{
     collections::{HashMap, VecDeque},
+    io,
     path::{Path, PathBuf},
     process::Stdio,
     time::{Duration, Instant},
 };
 use tokio::io::AsyncReadExt as _;
 use tokio::net::UnixStream;
-use tokio::process::Command;
+use tokio::process::{Child, Command};
 
 /// Build revision compiled into this `kleya` executable.
 pub const LOCAL_REVISION: &str = env!("KLEYA_REVISION");
@@ -60,6 +59,71 @@ pub struct OpenedSession {
     pub peer: IrohEndpointId,
     pub channel_binding: Blake3Digest,
     pub verified_peer_pqc: Option<Blake3Digest>,
+}
+
+/// Answer of a remote `kleyad`, forwarded by the local one.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RemoteAnswer {
+    /// Trust record after the exchange.
+    pub binding: Option<HostBinding>,
+    /// Frame the Node answered with.
+    pub frame: CoreFrame,
+    /// Build revision the Node's `kleyad` announced.
+    pub node_revision: String,
+}
+
+/// Refusal of a request by the local `kleyad`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BusFailure {
+    /// Kind of failure. For a remote request it tells whether the Node may have acted.
+    pub code: BusErrorCode,
+    /// Reason in words.
+    pub reason: String,
+}
+
+impl From<BusFailure> for Error {
+    fn from(failure: BusFailure) -> Self {
+        map_bus_error(failure.code, &failure.reason)
+    }
+}
+
+/// A frame or reply that `sender` got wrong. The message does not repeat any of it.
+///
+/// What `serde_json` and the validators say can quote the input, so it is left out.
+pub(crate) fn invalid_reply(sender: &str, what: &str) -> Error {
+    let message = format!("{sender} sent an invalid {what}");
+    Error::Io(io::Error::new(io::ErrorKind::InvalidData, message))
+}
+
+/// Whether the error is that of [`invalid_reply`], and not that there is no answer.
+pub(crate) fn is_invalid_reply(error: &Error) -> bool {
+    matches!(error, Error::Io(e) if e.kind() == io::ErrorKind::InvalidData)
+}
+
+/// Read a frame and name its sender if it is too large or not a `what`.
+pub(crate) async fn read_frame_from<T: DeserializeOwned>(
+    stream: &mut UnixStream,
+    sender: &str,
+    what: &str,
+) -> Result<T> {
+    read_frame(stream).await.map_err(|e| {
+        if is_invalid_reply(&e) {
+            invalid_reply(sender, what)
+        } else {
+            e
+        }
+    })
+}
+
+async fn read_response(stream: &mut UnixStream) -> Result<BusResponse> {
+    let response: BusResponse = read_frame_from(stream, "the local kleyad", "BusResponse").await?;
+    if let BusResponse::RemoteCoreReply { frame, .. } = &response {
+        let valid = frame.validate();
+        valid.map_err(|_| invalid_reply("the Node's kleyad", "CoreFrame"))?;
+    }
+    let valid = response.validate();
+    valid.map_err(|_| invalid_reply("the local kleyad", "BusResponse"))?;
+    Ok(response)
 }
 
 /// Outcome of asking a running local `kleyad` to stop.
@@ -163,8 +227,10 @@ impl KleyadBus {
         }
         let bin_dir = resolve_bin_dir(cfg)?;
         let kleyad = find_trusted_kleyad(&bin_dir)?;
-        spawn_detached_kleyad(&kleyad, &paths.runtime_dir, &bin_dir)?;
+        let mut child = spawn_detached_kleyad(&kleyad, &paths.runtime_dir, &bin_dir)?;
 
+        // An early exit does not end the wait: another `kleya` may have started the `kleyad`
+        // that made this one exit.
         let deadline = Instant::now() + AUTOSTART_TIMEOUT;
         while Instant::now() < deadline {
             if let Some(bus) = Self::connect_existing(paths).await? {
@@ -172,8 +238,13 @@ impl KleyadBus {
             }
             tokio::time::sleep(AUTOSTART_POLL).await;
         }
+        let exited = match child.try_wait() {
+            Ok(Some(status)) => format!(" (it exited with {status})"),
+            Ok(None) | Err(_) => String::new(),
+        };
         Err(Error::Io(std::io::Error::other(format!(
-            "local kleyad did not become ready at {} within {}s",
+            "local kleyad did not become ready at {} within {}s{exited}; \
+             to see the reason, run: kleyad serve",
             paths.kleyad_sock.display(),
             AUTOSTART_TIMEOUT.as_secs()
         ))))
@@ -193,11 +264,19 @@ impl KleyadBus {
     /// Send one `BusRequest` and return the matching `BusResponse`, buffering any asynchronous
     /// inbound unidirectional `StreamReady` notifications emitted by active sessions.
     pub async fn request(&mut self, req: &BusRequest) -> Result<BusResponse> {
+        Ok(self.try_request(req).await??)
+    }
+
+    /// Like [`Self::request`], but keep the code of a refusal by `kleyad`. The outer error means
+    /// that `kleyad` itself could not be asked.
+    async fn try_request(
+        &mut self,
+        req: &BusRequest,
+    ) -> Result<std::result::Result<BusResponse, BusFailure>> {
         req.validate()?;
         write_frame(&mut self.stream, req).await?;
         loop {
-            let resp: BusResponse = read_frame(&mut self.stream).await?;
-            match resp {
+            match read_response(&mut self.stream).await? {
                 BusResponse::StreamReady {
                     session_id,
                     stream_id,
@@ -213,9 +292,9 @@ impl KleyadBus {
                     self.pending_uni_claims.push_back((session_id, claim_token));
                 }
                 BusResponse::Error { code, reason } => {
-                    return Err(map_bus_error(code, &reason));
+                    return Ok(Err(BusFailure { code, reason }));
                 }
-                other => return Ok(other),
+                other => return Ok(Ok(other)),
             }
         }
     }
@@ -239,7 +318,7 @@ impl KleyadBus {
                 let (sess_id, token) = if let Some(queued) = self.pending_uni_claims.pop_front() {
                     queued
                 } else {
-                    match read_frame::<_, BusResponse>(&mut self.stream).await? {
+                    match read_response(&mut self.stream).await? {
                         BusResponse::StreamReady {
                             session_id,
                             direction: StreamDirection::Uni,
@@ -384,6 +463,27 @@ impl KleyadBus {
         Ok(())
     }
 
+    /// Revoke a Node in the local `kleyad`, which does not contact the Node. Return the stored
+    /// binding and the number of connections closed, or the refusal.
+    pub async fn revoke_host(
+        &mut self,
+        binding: HostBinding,
+    ) -> Result<std::result::Result<(HostBinding, u64), BusFailure>> {
+        let request = BusRequest::RevokeHost {
+            binding: Box::new(binding),
+        };
+        match self.try_request(&request).await? {
+            Ok(BusResponse::HostRevoked {
+                binding,
+                closed_sessions,
+            }) => Ok(Ok((*binding, closed_sessions))),
+            Err(failure) => Ok(Err(failure)),
+            Ok(_) => Err(Error::Io(std::io::Error::other(
+                "unexpected reply to RevokeHost",
+            ))),
+        }
+    }
+
     /// Send a `kleya/core/1` control frame to a remote `kleyad` via local `kleyad`.
     pub async fn remote_core(
         &mut self,
@@ -405,47 +505,58 @@ impl KleyadBus {
         &mut self,
         binding: HostBinding,
         frame: CoreFrame,
-        mut options: RemoteCoreOptions,
+        options: RemoteCoreOptions,
     ) -> Result<(Option<HostBinding>, CoreFrame)> {
+        let answer = self.try_remote_core(binding, frame, options).await??;
+        Ok((answer.binding, answer.frame))
+    }
+
+    /// Send a `kleya/core/1` control frame and return the whole answer, or the failure with the
+    /// code that tells whether the Node may have acted on the frame.
+    pub async fn try_remote_core(
+        &mut self,
+        binding: HostBinding,
+        frame: CoreFrame,
+        mut options: RemoteCoreOptions,
+    ) -> Result<std::result::Result<RemoteAnswer, BusFailure>> {
         if options.direct_addrs.is_empty() {
             options.direct_addrs = direct_addrs_from_env();
         }
-        match self
-            .request(&BusRequest::RemoteCoreRequest {
-                binding: Box::new(binding),
+        let request = BusRequest::RemoteCoreRequest {
+            binding: Box::new(binding),
+            frame,
+            options: Box::new(options),
+        };
+        match self.try_request(&request).await? {
+            Ok(BusResponse::RemoteCoreReply {
                 frame,
-                options: Box::new(options),
-            })
-            .await?
-        {
-            BusResponse::RemoteCoreReply { frame, binding } => Ok((binding.map(|b| *b), frame)),
-            _ => Err(Error::Io(std::io::Error::other(
+                node_revision,
+                binding,
+            }) => Ok(Ok(RemoteAnswer {
+                binding: binding.map(|b| *b),
+                frame,
+                node_revision,
+            })),
+            Err(failure) => Ok(Err(failure)),
+            Ok(_) => Err(Error::Io(std::io::Error::other(
                 "unexpected reply to RemoteCoreRequest",
             ))),
         }
     }
 }
 
-/// Send a single framed JSON request to a local capability control socket
-/// (`<runtime_dir>/caps/<capability>/<instance>.sock`) and decode its framed response.
-pub async fn send_capability_ipc<Req: Serialize, Resp: DeserializeOwned>(
-    paths: &RuntimePaths,
-    capability: &CapabilityName,
-    instance: &str,
-    req: &Req,
-) -> Result<Resp> {
-    let sock_path = capability_socket_path(&paths.runtime_dir, capability, instance)?;
-    send_unix_ipc(&sock_path, req).await
-}
-
-/// Send a single framed JSON request to an explicit owner-only `0600` Unix socket.
-pub async fn send_unix_ipc<Req: Serialize, Resp: DeserializeOwned>(
-    sock_path: &Path,
-    req: &Req,
-) -> Result<Resp> {
-    let mut stream = connect_verified(sock_path).await?;
-    write_frame(&mut stream, req).await?;
-    read_frame(&mut stream).await
+/// Send one framed request to the control socket of a Space on this host.
+pub(crate) async fn ask_space(
+    socket: &Path,
+    request: &SpaceIpcRequest,
+) -> Result<SpaceIpcResponse> {
+    let mut stream = connect_verified(socket).await?;
+    write_frame(&mut stream, request).await?;
+    let (sender, what) = ("kleya-spaced", "SpaceIpcResponse");
+    let response: SpaceIpcResponse = read_frame_from(&mut stream, sender, what).await?;
+    let valid = response.validate();
+    valid.map_err(|_| invalid_reply(sender, what))?;
+    Ok(response)
 }
 
 /// Stop the running local `kleyad` daemon cleanly.
@@ -491,7 +602,8 @@ pub fn find_trusted_kleyad(bin_dir: &Path) -> Result<PathBuf> {
     if !candidate.exists() {
         return Err(Error::ConfigInvalid {
             reason: format!(
-                "kleyad binary not found in {}; install kleyad alongside kleya or run: kleya update",
+                "kleyad binary not found in {}; install it there from the kleya-daemon archive \
+                 of the release kleya came from",
                 bin_dir.display()
             ),
         });
@@ -499,7 +611,7 @@ pub fn find_trusted_kleyad(bin_dir: &Path) -> Result<PathBuf> {
     verify_trusted_executable(bin_dir, "kleyad")
 }
 
-fn spawn_detached_kleyad(kleyad: &Path, run_dir: &Path, bin_dir: &Path) -> Result<()> {
+fn spawn_detached_kleyad(kleyad: &Path, run_dir: &Path, bin_dir: &Path) -> Result<Child> {
     let mut cmd = Command::new(kleyad);
     cmd.arg("serve")
         .arg("--run-dir")
@@ -510,13 +622,12 @@ fn spawn_detached_kleyad(kleyad: &Path, run_dir: &Path, bin_dir: &Path) -> Resul
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .process_group(0);
-    let _child = cmd.spawn().map_err(|e| {
+    cmd.spawn().map_err(|e| {
         Error::Io(std::io::Error::other(format!(
             "failed to auto-start {}: {e}",
             kleyad.display()
         )))
-    })?;
-    Ok(())
+    })
 }
 
 fn map_bus_error(code: BusErrorCode, reason: &str) -> Error {
@@ -563,7 +674,7 @@ mod tests {
         let fp_srv = fp.clone();
 
         let server = tokio::spawn(async move {
-            let mut s = listener.accept().await?;
+            let mut s = listener.accept().await;
             let hello: BusHello = read_frame(&mut s).await?;
             assert_eq!(hello.ipc_version, IpcVersion::V1);
             assert_eq!(hello.client_kind, BusClientKind::Cli);

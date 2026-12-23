@@ -1,3 +1,8 @@
+# A test that hangs is ended after six minutes, so that the others still report. Tests that mount
+# a Space give up after four minutes by themselves and unmount it.
+[profile.default]
+slow-timeout = { period = "60s", terminate-after = 6 }
+
 # The daemon's tests time real handshakes against its two-second grace, and
 # its policy tests are long simulations. Run together on every processor they
 # slow one another past those bounds, so only a few run at once.

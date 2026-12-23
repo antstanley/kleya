@@ -1,6 +1,6 @@
 # 11 — Credentials and SSO
 
-**Status:** Draft · **Date:** 2026-12-21 · **Owner:** Ant Stanley · **Scope:** Repo-wide
+**Status:** Draft · **Date:** 2026-12-22 · **Owner:** Ant Stanley · **Scope:** Repo-wide
 
 Kleya separates interactive operator session grants from cloud compute provisioning credentials. Authentication, browser login, and account selection remain outside Kleya in the operator's external tooling.
 
@@ -71,7 +71,7 @@ Authentication stays outside Kleya for AWS and all future providers (on 2026-05-
 
 ## Failure surface
 
-Failed auth or provisioning provider calls surface as [Adapter or PluginFailed](07-error-model.md) (status 70), invalid selectors or mismatched identities as `ConfigInvalid` (2), refused consent as `UserAborted` (10), and helper spawn/timeout/I/O failures as `Io` (74).
+Failed auth or provisioning provider calls surface as [Adapter or PluginFailed](07-error-model.md) (status 70), invalid selectors or mismatched identities as `ConfigInvalid` (2), refused consent as `UserAborted` (10), and helper spawn/timeout/I/O failures, helper output over the 128 KiB limit, and an external provider's reply that is not the expected JSON record as `Io` (74).
 
 ## Assumptions and open questions
 

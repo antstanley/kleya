@@ -1,6 +1,6 @@
 //! Trusted `bin_dir` plugin discovery and `node-provider/v1` stdio JSON-RPC client.
 
-use crate::bus::resolve_bin_dir;
+use crate::bus::{invalid_reply, resolve_bin_dir};
 use kleya_core::{
     model::instance::InstanceId, remote::FRAME_MAX, Error, ParsedConfig, PluginName, Result,
 };
@@ -160,6 +160,11 @@ impl NodeProviderClient {
         })
     }
 
+    fn invalid_response(&self) -> Error {
+        let sender = format!("compute provider plugin kleya-node-{}", self.provider);
+        invalid_reply(&sender, "NodeProviderResponse")
+    }
+
     fn alloc_id(&mut self) -> u64 {
         let id = self.next_id;
         self.next_id = self.next_id.saturating_add(1);
@@ -199,8 +204,9 @@ impl NodeProviderClient {
             self.send_cancel_and_teardown().await;
             return Err(Error::UserAborted);
         };
-        let resp: NodeProviderResponse = decode_rpc_line(&raw_line)?;
-        resp.validate()?;
+        let resp: NodeProviderResponse = decode_rpc_line(&raw_line)
+            .and_then(|resp: NodeProviderResponse| resp.validate().map(|()| resp))
+            .map_err(|_| self.invalid_response())?;
         if resp.id() != expected_id && resp.id() != 0 {
             return Err(Error::Io(std::io::Error::other(format!(
                 "provider '{}' returned mismatched RPC id {} (expected {expected_id})",
@@ -298,21 +304,32 @@ impl NodeProviderClient {
         cancel: &CancellationToken,
     ) -> Result<(Option<String>, Option<ProviderNode>)> {
         let id = self.alloc_id();
+        let dry_run = spec.dry_run;
         let req = NodeProviderRequest::Launch {
             id,
             protocol: NODE_PROVIDER_PROTOCOL.into(),
             spec,
         };
-        match self.call(&req, cancel).await? {
-            NodeProviderResponse::Launched {
+        let launched = match self.call(&req, cancel).await {
+            Ok(NodeProviderResponse::Launched {
                 dry_run_summary,
                 node,
                 ..
-            } => Ok((dry_run_summary, node)),
-            _ => Err(Error::Io(std::io::Error::other(
+            }) => Ok((dry_run_summary, node)),
+            Ok(_) => Err(Error::Io(std::io::Error::other(
                 "unexpected provider response to launch",
             ))),
-        }
+            Err(e) => Err(e),
+        };
+        launched.map_err(|e| {
+            let outcome = "a Node may have been launched all the same: look for it with \
+                           `kleya list`, and terminate it if it is not wanted";
+            if dry_run {
+                e
+            } else {
+                unsettled(e, outcome)
+            }
+        })
     }
 
     pub async fn wait_running(
@@ -433,12 +450,18 @@ impl NodeProviderClient {
             node_id,
             provider_config,
         };
-        match self.call(&req, cancel).await? {
-            NodeProviderResponse::Ok { .. } => Ok(()),
-            _ => Err(Error::Io(std::io::Error::other(
+        let terminated = match self.call(&req, cancel).await {
+            Ok(NodeProviderResponse::Ok { .. }) => Ok(()),
+            Ok(_) => Err(Error::Io(std::io::Error::other(
                 "unexpected provider response to terminate",
             ))),
-        }
+            Err(e) => Err(e),
+        };
+        terminated.map_err(|e| {
+            let outcome = "the Node may be gone all the same: look for it with `kleya list`, \
+                           and repeat the command if it is still there";
+            unsettled(e, outcome)
+        })
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -471,6 +494,19 @@ impl NodeProviderClient {
                 "unexpected provider response to enrollment-seal",
             ))),
         }
+    }
+}
+
+/// Add to an I/O error that the provider may have done what it was asked for.
+///
+/// The request was sent, and only its answer is missing or cannot be used.
+fn unsettled(error: Error, outcome: &str) -> Error {
+    match error {
+        Error::Io(e) => {
+            let message = format!("{e}; {outcome}");
+            Error::Io(std::io::Error::new(e.kind(), message))
+        }
+        refused => refused,
     }
 }
 

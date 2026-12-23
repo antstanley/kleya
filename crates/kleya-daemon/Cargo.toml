@@ -22,10 +22,10 @@ async-trait = { workspace = true }
 base64 = { workspace = true }
 blake3 = "1"
 clap = { workspace = true }
-hex = "0.4"
 kleya-core = { path = "../kleya-core" }
 kleya-ipc = { path = "../kleya-ipc" }
 kleya-net = { path = "../kleya-net" }
+rustix = { version = "1", features = ["process"] }
 serde = { workspace = true }
 serde_json = { workspace = true }
 tempfile = "3"
@@ -35,5 +35,7 @@ tracing = { workspace = true }
 tracing-subscriber = { workspace = true }
 
 [dev-dependencies]
+kleya-bootstrap-assets = { path = "../kleya-bootstrap-assets" }
 nix = { version = "0.31", features = ["fs"] }
+regex = { workspace = true }
 tokio = { workspace = true, features = ["macros", "rt-multi-thread", "test-util"] }

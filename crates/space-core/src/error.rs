@@ -1,5 +1,9 @@
 //! Typed error enum and exit-code mapping for `kleya-space`.
 
+use crate::{
+    limits::RECORD_TIME_SKEW_SECONDS,
+    model::{KeyId, LeaseMark, SpaceName, WorkspaceName},
+};
 use serde::{Deserialize, Serialize};
 
 /// Boxed error cause retained across adapter boundaries.
@@ -42,6 +46,56 @@ impl SpaceExitCode {
     pub const fn code(self) -> i32 {
         self as i32
     }
+}
+
+/// Why the time of a signed record was refused.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub enum RecordTimeReason {
+    /// The object was not written with a single `PUT`.
+    #[error("it was stored by a multipart upload, whose storage time is not its writing time")]
+    Multipart,
+    /// The record's own timestamp and the store's time for the object disagree.
+    #[error(
+        "its record time {record_time} and the store's time {store_time} differ by more than \
+         {RECORD_TIME_SKEW_SECONDS} s"
+    )]
+    Skew {
+        /// Timestamp inside the record.
+        record_time: u64,
+        /// The store's time for the object.
+        store_time: u64,
+    },
+    /// The record's timestamp is outside the validity of the grant or certificate behind it.
+    #[error(
+        "its record time {record_time} is outside its authority, valid {issued_at}..{expires_at}"
+    )]
+    OutsideValidity {
+        /// Timestamp inside the record.
+        record_time: u64,
+        /// First second of the validity period.
+        issued_at: u64,
+        /// End of the validity period (exclusive).
+        expires_at: u64,
+    },
+    /// An attestation reached the store too long after its certificate expired.
+    #[error(
+        "it was stored at {store_time}, more than {RECORD_TIME_SKEW_SECONDS} s after its \
+         certificate expired at {expires_at}"
+    )]
+    StoredTooLate {
+        /// The store's time for the object.
+        store_time: u64,
+        /// Expiry of the certificate.
+        expires_at: u64,
+    },
+    /// The access record ended the grant behind the record before the store received it.
+    #[error("its time {time} is later than {revoked_at}, when its writer's access was revoked")]
+    Revoked {
+        /// The store's time for the object, or the record's own inside a copy window.
+        time: u64,
+        /// End of the grant.
+        revoked_at: u64,
+    },
 }
 
 /// Domain and storage error enumeration for `space-core` and its adapters.
@@ -102,6 +156,70 @@ pub enum SpaceError {
         expires_at: u64,
         /// Current Unix timestamp.
         now: u64,
+    },
+
+    /// The access record of the Space ends this grant.
+    #[error("this grant was revoked at {revoked_at}; ask the owner of the Space for a new one")]
+    GrantRevoked {
+        /// End of the grant by the store's time.
+        revoked_at: u64,
+    },
+
+    /// The stored access record cannot be followed: it is older than the grant or conflicts with
+    /// one that was accepted already.
+    #[error("access record refused: {reason}")]
+    AccessRecordRejected {
+        /// What is wrong and how it is resolved.
+        reason: String,
+    },
+
+    /// The current access record carries no keys for this host.
+    #[error(
+        "this host has not received the keys of generation {key_id}; on a machine with the root \
+         key, attach the Space again with `kleya space attach` for a Node or `kleya space mount` \
+         for that machine itself"
+    )]
+    KeysNotDelivered {
+        /// Generation whose keys are missing.
+        key_id: KeyId,
+    },
+
+    /// An object names a key generation whose keys are not held.
+    #[error("no key is known for generation {key_id}")]
+    UnknownKeyId {
+        /// Generation named by the object.
+        key_id: KeyId,
+    },
+
+    /// `access.signed` was replaced since the operation read it. The operation has to be
+    /// repeated with the record that is stored now.
+    #[error("the access record was replaced during the operation; run the command again")]
+    AccessChanged,
+
+    /// A signed record was refused because of the time at which it was made or stored.
+    #[error("record '{key}' refused: {reason}; check the Space with `kleya space recover`")]
+    RecordTimeRejected {
+        /// Object key.
+        key: String,
+        /// Why the time was refused.
+        reason: RecordTimeReason,
+    },
+
+    /// The stored lease is missing, or older than one this host has already accepted.
+    #[error(
+        "the stored lease of workspace '{workspace}' {}; on a machine with the root key, run \
+         `kleya space recover {space} --ws {workspace} --mark {mark}`",
+        describe_rollback(.found.as_deref())
+    )]
+    LeaseRolledBack {
+        /// Space handle, needed to print a command that can be run as it stands.
+        space: SpaceName,
+        /// Workspace handle.
+        workspace: WorkspaceName,
+        /// Mark of the stored lease (`None` when there is no lease).
+        found: Option<Box<LeaseMark>>,
+        /// Newest lease this host has accepted.
+        mark: Box<LeaseMark>,
     },
 
     /// Active workspace lease was fenced by a higher epoch or strict offline grace.
@@ -178,9 +296,36 @@ pub enum SpaceError {
         source: BoxError,
     },
 
+    /// A flush could not commit a snapshot whose content is certain to be stored.
+    ///
+    /// Local data is kept and the next flush uploads it again.
+    #[error("flush of workspace '{workspace}' is incomplete, local edits are kept: {reason}")]
+    FlushIncomplete {
+        /// Workspace handle.
+        workspace: WorkspaceName,
+        /// What could not be read, stored or confirmed.
+        reason: String,
+    },
+
+    /// Garbage collection stopped because it could not tell what is still referenced.
+    #[error("garbage collection stopped after deleting {deleted} objects: {reason}")]
+    GcStopped {
+        /// Objects this run had already deleted.
+        deleted: u64,
+        /// Why it stopped, naming the object key.
+        reason: String,
+    },
+
     /// Local filesystem or transport I/O error.
     #[error("io error: {0}")]
     Io(#[from] std::io::Error),
+}
+
+fn describe_rollback(found: Option<&LeaseMark>) -> String {
+    found.map_or_else(
+        || "is missing, although this host has accepted one".to_owned(),
+        |found| format!("({found}) does not follow the newest one this host has accepted"),
+    )
 }
 
 impl SpaceError {
@@ -204,9 +349,16 @@ impl SpaceError {
             Self::InvalidIdentifier { .. }
             | Self::Validation { .. }
             | Self::Unauthorized { .. }
-            | Self::GrantExpired { .. } => SpaceExitCode::ConfigInvalid,
+            | Self::GrantExpired { .. }
+            | Self::GrantRevoked { .. }
+            | Self::AccessRecordRejected { .. }
+            | Self::KeysNotDelivered { .. }
+            | Self::RecordTimeRejected { .. }
+            | Self::LeaseRolledBack { .. } => SpaceExitCode::ConfigInvalid,
             Self::NotFound { .. } => SpaceExitCode::NotFound,
-            Self::Crypto { .. } | Self::SignatureInvalid { .. } => SpaceExitCode::KeyOrSignature,
+            Self::Crypto { .. } | Self::SignatureInvalid { .. } | Self::UnknownKeyId { .. } => {
+                SpaceExitCode::KeyOrSignature
+            }
             Self::LeaseFenced { .. } => SpaceExitCode::LeaseFenced,
             Self::Storage { .. }
             | Self::PreconditionFailed { .. }
@@ -215,6 +367,9 @@ impl SpaceError {
             Self::Serialization { .. }
             | Self::Compression { .. }
             | Self::IntegrityMismatch { .. }
+            | Self::FlushIncomplete { .. }
+            | Self::GcStopped { .. }
+            | Self::AccessChanged
             | Self::Io(_) => SpaceExitCode::Io,
         }
     }
@@ -268,5 +423,70 @@ mod tests {
                 .code(),
             70
         );
+    }
+
+    #[test]
+    fn an_incomplete_flush_and_a_stopped_collection_exit_74() {
+        let flush = SpaceError::FlushIncomplete {
+            workspace: WorkspaceName::new("agent-1").unwrap(),
+            reason: "'data/input.bin' cannot be read".into(),
+        };
+        assert_eq!(flush.exit_code().code(), 74);
+        assert!(flush.to_string().contains("data/input.bin"));
+        let gc = SpaceError::GcStopped {
+            deleted: 3,
+            reason: "'leases/ws-00.sealed' cannot be verified".into(),
+        };
+        assert_eq!(gc.exit_code().code(), 74);
+        assert!(gc.to_string().contains("after deleting 3 objects"));
+    }
+
+    #[test]
+    fn an_ended_grant_and_a_refused_access_record_exit_2() {
+        let key_id = KeyId::from_bytes([0xab; 16]);
+        let revoked = SpaceError::GrantRevoked { revoked_at: 7 };
+        assert!(revoked.to_string().contains("revoked at 7"));
+        let missing = SpaceError::KeysNotDelivered { key_id };
+        let text = missing.to_string();
+        assert!(text.contains(&key_id.to_hex()) && text.contains("`kleya space attach`"));
+        let refused = SpaceError::AccessRecordRejected {
+            reason: "conflict".into(),
+        };
+        for err in [revoked, missing, refused] {
+            assert_eq!(err.exit_code().code(), 2, "{err}");
+        }
+        assert_eq!(SpaceError::UnknownKeyId { key_id }.exit_code().code(), 7);
+        assert_eq!(SpaceError::AccessChanged.exit_code().code(), 74);
+    }
+
+    #[test]
+    fn record_refusals_exit_2_and_name_the_repair() {
+        let time = SpaceError::RecordTimeRejected {
+            key: "leases/ws-00.sealed".into(),
+            reason: RecordTimeReason::Multipart,
+        };
+        assert_eq!(time.exit_code().code(), 2);
+        assert!(time.to_string().contains("`kleya space recover`"));
+
+        let mark = LeaseMark {
+            epoch: 4,
+            updated_at: 1_700_000_000,
+            root_snapshot: crate::model::Blake3Digest::from_bytes([0xab; 32]),
+        };
+        let older = LeaseMark { epoch: 3, ..mark };
+        for found in [None, Some(Box::new(older))] {
+            let err = SpaceError::LeaseRolledBack {
+                space: SpaceName::new("team").unwrap(),
+                workspace: WorkspaceName::new("agent-1").unwrap(),
+                found,
+                mark: Box::new(mark),
+            };
+            assert_eq!(err.exit_code().code(), 2);
+            let command = format!(
+                "`kleya space recover team --ws agent-1 --mark 4:1700000000:{}`",
+                "ab".repeat(32)
+            );
+            assert!(err.to_string().contains(&command), "{err}");
+        }
     }
 }

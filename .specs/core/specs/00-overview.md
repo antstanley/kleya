@@ -1,6 +1,6 @@
 # Core (`kleyad`) — Design Overview
 
-**Status:** Draft · **Date:** 2026-12-21 · **Owner:** Ant Stanley · **Scope:** core
+**Status:** Draft · **Date:** 2026-12-22 · **Owner:** Ant Stanley · **Scope:** core
 
 **Read first:** [`../../architecture-principles.md`](../../architecture-principles.md) and [`../../development-guidelines.md`](../../development-guidelines.md).
 
@@ -21,7 +21,7 @@ Multi-capability distributed tooling degrades rapidly when each capability embed
 3. Isolate each capability (`kleya/node/1`, `kleya/space/1`, `kleya/cap/<name>/1`) onto its own QUIC connection over the shared `Endpoint` with zero cross-capability head-of-line blocking and opaque 32-byte `route_key` multi-instance multiplexing inside encrypted 1-RTT streams.
 4. Expose a versioned, owner-only `0600` Unix-socket capability bus (`v1`) written in 100% safe Rust (`unsafe_code = "forbid"`) that relays streams at multi-gigabyte-per-second local socket speeds.
 5. Support both `1:N` controller-paired links (`paired-controller-only`) and `N:N` peer-to-peer mesh dialing (`capability-e2e`) while keeping capability end-to-end secrets outside `kleyad` memory.
-6. Manage capability binary installation, `blake3.sum` verification, independent systemd unit lifecycle, and atomic `kleyad` self-updates with two-minute probation rollback.
+6. Manage capability binary installation, `blake3.sum` verification, independent systemd unit lifecycle, and `kleyad` updates pushed inside an authenticated `kleya/core/1` session, with atomic replacement and two-minute probation rollback.
 
 ## Non-goals
 
@@ -64,7 +64,7 @@ Multi-capability distributed tooling degrades rapidly when each capability embed
 | Area | Implementation | Notes |
 |---|---|---|
 | Platforms | `{x86_64,aarch64}-unknown-linux-gnu`, `aarch64-apple-darwin` | Identical cloud-SDK-free binary on operator laptops and remote Nodes |
-| Transport | `iroh` 1.7 (`presets::N0`), 64 MiB stream / 136 MiB conn / 128 MiB send windows | Single UDP binding shared across all registered ALPNs |
+| Transport | `iroh` 1.7 (`presets::N0`), 64 MiB stream / 136 MiB conn / 128 MiB send windows once authenticated; 64 KiB and one stream before | Single UDP binding shared across all registered ALPNs |
 | Identity & KEX | `Ed25519` + `ML-DSA-65` + `ML-KEM-768` + `BLAKE3-XOF` (`aws-lc-rs`, `blake3`) | Zero `ring`, zero internal `SHA-256`, zero cloud SDKs |
 | Local bus | `AF_UNIX` `SOCK_STREAM` (`0600`, `ipc_version = 1`), `unsafe_code = "forbid"` | `kleyad.sock` (control) + `kleyad-streams.sock` (1:1 stream bridge) |
 | Workload enroll | Optional one-shot stdio JSON-RPC (`enroll-provider/v1`) | Invokes `/opt/kleya/bin/kleya-enroll-<provider>` once on first boot if `--enrollment secret` |

@@ -7,8 +7,8 @@ use aws_lc_rs::{
     signature::{KeyPair as _, PqdsaKeyPair, UnparsedPublicKey, ML_DSA_65, ML_DSA_65_SIGNING},
 };
 use iroh::{EndpointId, SecretKey};
-use kleya_core::{remote::Enrollment, Blake3Digest, IrohEndpointId, Result};
-use kleya_ipc::{HostBinding, HostBindingState, FRAME_MAX};
+use kleya_core::{Blake3Digest, IrohEndpointId, Result};
+use kleya_ipc::{HostBinding, FRAME_MAX};
 use std::path::Path;
 use zeroize::Zeroizing;
 
@@ -208,7 +208,8 @@ pub fn load_host_binding(path: &Path) -> Result<Option<HostBinding>> {
     Ok(Some(binding))
 }
 
-/// Validate and atomically persist a [`HostBinding`] at `path` with mode `0600`.
+/// Validate and atomically persist a [`HostBinding`] at `path` with mode `0600`. A running `kleyad`
+/// writes through [`crate::records::TrustRecords`], which keeps revoked records.
 pub fn save_host_binding(binding: &HostBinding, path: &Path) -> Result<()> {
     binding.validate()?;
     let bytes =
@@ -223,67 +224,6 @@ pub fn pairing_key_bytes(binding: &HostBinding) -> Result<Option<Zeroizing<[u8; 
     };
     let raw = encoded.to_bytes()?;
     Ok(Some(Zeroizing::new(raw)))
-}
-
-/// Switch a pending [`HostBinding`] to manual fingerprint enrollment and persist it.
-pub fn switch_binding_to_manual(binding: &mut HostBinding, path: &Path) -> Result<()> {
-    if binding.state != HostBindingState::Pending {
-        return Err(failure("manual enrollment requires a pending binding"));
-    }
-    binding.enrollment = Enrollment::Fingerprint;
-    binding.delivery_key = None;
-    save_host_binding(binding, path)
-}
-
-/// Atomically pin a verified `node_endpoint`, `node_pqc`, and 32-byte `pairing_key`.
-pub fn commit_binding_pqc(
-    binding: &mut HostBinding,
-    path: &Path,
-    node_endpoint: EndpointId,
-    node_pqc: &Blake3Digest,
-    pairing_key: &[u8; 32],
-) -> Result<()> {
-    let endpoint_id = IrohEndpointId::from_bytes(node_endpoint.as_bytes());
-    if binding.state == HostBindingState::Revoked
-        || binding
-            .node_endpoint
-            .as_ref()
-            .is_some_and(|pinned| pinned != &endpoint_id)
-        || binding
-            .node_pqc
-            .as_ref()
-            .is_some_and(|pinned| pinned != node_pqc)
-    {
-        return Err(failure("host endpoint identity mismatch or revoked"));
-    }
-    let pk_digest = Blake3Digest::from_bytes(pairing_key);
-    if binding.state == HostBindingState::Paired
-        && binding.node_endpoint.as_ref() == Some(&endpoint_id)
-        && binding.node_pqc.as_ref() == Some(node_pqc)
-        && binding.pairing_key.as_ref() == Some(&pk_digest)
-    {
-        return Ok(());
-    }
-    let mut next = binding.clone();
-    next.node_endpoint = Some(endpoint_id);
-    next.node_pqc = Some(node_pqc.clone());
-    next.pairing_key = Some(pk_digest);
-    next.state = HostBindingState::Paired;
-    next.delivery_key = None;
-    save_host_binding(&next, path)?;
-    assert_eq!(next.state, HostBindingState::Paired);
-    assert!(next.node_pqc.is_some() && next.pairing_key.is_some());
-    *binding = next;
-    Ok(())
-}
-
-/// Permanently revoke a paired [`HostBinding`] and persist it atomically.
-pub fn revoke_binding(binding: &mut HostBinding, path: &Path) -> Result<()> {
-    if binding.state != HostBindingState::Paired {
-        return Err(failure("revocation requires a paired host binding"));
-    }
-    binding.state = HostBindingState::Revoked;
-    save_host_binding(binding, path)
 }
 
 #[cfg(test)]

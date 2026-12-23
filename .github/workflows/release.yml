@@ -110,6 +110,9 @@ jobs:
         with:
           toolchain: 1.100.1
           targets: ${{ matrix.target }}
+      - name: Check Cargo.lock
+        shell: bash
+        run: cargo metadata --locked --format-version 1 > /dev/null
       - uses: Swatinem/rust-cache@v2.9.3
       - name: Build all 6 release binaries
         shell: bash
@@ -119,7 +122,7 @@ jobs:
         run: |
           set -euo pipefail
           BIN_DIR="target/${TARGET}/dist"
-          for bin in kleya kleyad kleya-spaced; do
+          for bin in kleya kleyad kleya-noded kleya-spaced kleya-node-aws kleya-enroll-aws; do
             out="$("${BIN_DIR}/${bin}" --version)"
             echo "${bin}: ${out}"
             [[ "$out" == *"${VERSION}"* ]] || { echo "::error::${bin} --version did not match ${VERSION}: ${out}"; exit 1; }
@@ -146,9 +149,16 @@ jobs:
           rm -rf dist-out "$STAGE"
           mkdir -p dist-out "$STAGE"
 
-          # Layout matches crates/kleya-cli/src/update/archive.rs (`<pkg>-<target>/<bin>`).
-          for bin in kleya kleyad kleya-noded kleya-spaced kleya-node-aws kleya-enroll-aws; do
-            if [ "$bin" = "kleya" ]; then pkg="kleya-cli"; else pkg="$bin"; fi
+          # Layout matches crates/kleya-cli/src/update/release.rs (`RELEASE_BINARIES`: `<pkg>-<target>/<bin>`).
+          for pair in \
+            kleya-cli:kleya \
+            kleya-daemon:kleyad \
+            node-daemon:kleya-noded \
+            space-daemon:kleya-spaced \
+            kleya-node-aws:kleya-node-aws \
+            kleya-enroll-aws:kleya-enroll-aws; do
+            pkg="${pair%%:*}"
+            bin="${pair#*:}"
             dir="${pkg}-${TARGET}"
             mkdir -p "${STAGE}/${dir}"
             cp "${BIN_DIR}/${bin}" "${STAGE}/${dir}/${bin}"
@@ -241,7 +251,7 @@ jobs:
         run: |
           set -euo pipefail
           for target in x86_64-unknown-linux-gnu aarch64-unknown-linux-gnu aarch64-apple-darwin; do
-            for pkg in kleya-cli kleyad kleya-noded kleya-spaced kleya-node-aws kleya-enroll-aws; do
+            for pkg in kleya-cli kleya-daemon node-daemon space-daemon kleya-node-aws kleya-enroll-aws; do
               test -f "${pkg}-${target}.tar.xz" || { echo "::error::missing ${pkg}-${target}.tar.xz"; exit 1; }
             done
           done
@@ -260,6 +270,7 @@ jobs:
         run: cargo install b3sum --version 1.8.2 --locked
       - name: Generate and verify blake3.sum, per-file .blake3, and SHA256SUMS
         working-directory: release-artifacts
+        shell: bash
         run: |
           set -euo pipefail
           mapfile -t PAYLOADS < <(LC_ALL=C ls -1 | grep -Ev '^(blake3\.sum|SHA256SUMS)$' | grep -Ev '\.(blake3|sigstore\.bundle)$' | LC_ALL=C sort)
@@ -279,6 +290,15 @@ jobs:
           sha256sum -c SHA256SUMS
           echo "--- blake3.sum ---"
           cat blake3.sum
+          # Verify every expected package archive is present in blake3.sum.
+          for target in x86_64-unknown-linux-gnu aarch64-unknown-linux-gnu aarch64-apple-darwin; do
+            for pkg in kleya-cli kleya-daemon node-daemon space-daemon kleya-node-aws kleya-enroll-aws; do
+              grep -Fq "  ${pkg}-${target}.tar.xz" blake3.sum || {
+                echo "::error::blake3.sum missing ${pkg}-${target}.tar.xz"
+                exit 1
+              }
+            done
+          done
       - name: Install cosign
         uses: sigstore/cosign-installer@v4.1.4
         with:

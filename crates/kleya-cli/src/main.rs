@@ -4,20 +4,43 @@ use clap::Parser as _;
 use std::process::ExitCode;
 use tokio_util::sync::CancellationToken;
 
-use kleya_cli::{clap_args, dispatch, exit_code, logging};
+use kleya_cli::{clap_args, dispatch, exit_code, logging, output};
+use kleya_core::display_text;
 
 fn main() -> ExitCode {
-    let cli = clap_args::Cli::parse();
+    display_text::escape_panics(logging::log_writer);
+    let cli = match clap_args::Cli::try_parse() {
+        Ok(cli) => cli,
+        Err(answer) => return show_usage(&answer),
+    };
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build();
     match runtime {
-        Ok(runtime) => runtime.block_on(run(cli)),
+        Ok(runtime) => {
+            let status = runtime.block_on(run(cli));
+            // A read of stdin or a write to a full pipe cannot be cancelled. Do not wait until
+            // somebody presses a key or reads on. No other work is left in a thread of its own.
+            runtime.shutdown_background();
+            status
+        }
         Err(e) => {
-            eprintln!("cannot start the async runtime: {e}");
+            output::hint(format_args!("cannot start the async runtime: {e}"));
             ExitCode::FAILURE
         }
     }
+}
+
+/// Print help, a version or a usage error, and return clap's status for it.
+fn show_usage(answer: &clap::Error) -> ExitCode {
+    let status = match output::usage(answer) {
+        Ok(()) => answer.exit_code(),
+        Err(e) => {
+            output::hint(&e);
+            exit_code::code_for(&e)
+        }
+    };
+    ExitCode::from(u8::try_from(status).unwrap_or(1))
 }
 
 async fn run(cli: clap_args::Cli) -> ExitCode {
@@ -25,19 +48,46 @@ async fn run(cli: clap_args::Cli) -> ExitCode {
         cli.verbose,
         matches!(cli.log_format, clap_args::LogFormat::Json),
     );
-    let cancel = CancellationToken::new();
-    let cancel_for_signal = cancel.clone();
-    tokio::spawn(async move {
-        if let Ok(()) = tokio::signal::ctrl_c().await {
-            tracing::warn!("SIGINT received; cancelling outstanding work");
-            cancel_for_signal.cancel();
-        }
-    });
-    match dispatch::run(cli, cancel).await {
+    match dispatch::run(cli, cancelled_by_interrupt()).await {
         Ok(status) => ExitCode::from(u8::try_from(status).unwrap_or(1)),
         Err(e) => {
             tracing::error!(error = %e);
             ExitCode::from(u8::try_from(exit_code::code_for(&e)).unwrap_or(1))
         }
+    }
+}
+
+/// Token that SIGINT cancels from now on.
+///
+/// The signal is caught before this returns. A question can be on the terminal before any task
+/// has run, and an interrupt would then kill the process.
+fn cancelled_by_interrupt() -> CancellationToken {
+    let cancel = CancellationToken::new();
+    let interrupt = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt());
+    let Ok(mut interrupt) = interrupt else {
+        return cancel;
+    };
+    let cancel_for_signal = cancel.clone();
+    tokio::spawn(async move {
+        if interrupt.recv().await.is_some() {
+            tracing::warn!("SIGINT received; cancelling outstanding work");
+            cancel_for_signal.cancel();
+        }
+    });
+    cancel
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use nix::sys::signal::{raise, Signal};
+
+    #[tokio::test]
+    async fn an_interrupt_cancels_before_any_task_has_run() {
+        let cancel = cancelled_by_interrupt();
+        raise(Signal::SIGINT).unwrap();
+        let limit = std::time::Duration::from_secs(10);
+        let cancelled = tokio::time::timeout(limit, cancel.cancelled()).await;
+        assert!(cancelled.is_ok());
     }
 }
