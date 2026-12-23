@@ -2,7 +2,8 @@
 
 use super::{
     state::{conflict, open_older},
-    AccessOrder, AccessState, KnownAccess, Revocations, StoredAccess, VerifiedAccess,
+    AccessOrder, AccessRecovery, AccessState, KnownAccess, Revocations, StoredAccess,
+    VerifiedAccess,
 };
 use crate::{
     crypto::SpaceDomainKeys,
@@ -94,6 +95,20 @@ impl AccessHeads {
         *key_id == KeyId::FIRST || self.records.iter().any(|r| r.includes(key_id))
     }
 
+    /// Every generation that the records start or replace, each once and after those that its own
+    /// record replaces.
+    #[must_use]
+    pub fn generations(&self) -> Vec<KeyId> {
+        let mut listed = vec![KeyId::FIRST];
+        for key_id in self.records.iter().flat_map(|r| &r.record().replaces) {
+            if !listed.contains(key_id) {
+                listed.push(*key_id);
+            }
+        }
+        listed.extend(self.records.iter().map(VerifiedAccess::key_id));
+        listed
+    }
+
     /// The revocations of all the records together.
     #[must_use]
     pub const fn revocations(&self) -> &Revocations {
@@ -104,6 +119,27 @@ impl AccessHeads {
     #[must_use]
     pub fn known(&self, etag: Option<String>) -> KnownAccess {
         KnownAccess::new(self.revocations.clone(), etag)
+    }
+
+    /// The same records, judged as if one that carries out `recovery` had replaced them: every
+    /// grant that exists has ended, and what was stored until `ended_at` counts.
+    ///
+    /// `key_id` is an ID that no grant can list.
+    #[must_use]
+    pub fn after(
+        &self,
+        recovery: &AccessRecovery<'_>,
+        key_id: KeyId,
+        ended_at: u64,
+        keys: &SpaceDomainKeys,
+    ) -> Self {
+        assert!(!self.includes(&key_id));
+        let entries = recovery.entries(keys, key_id, ended_at);
+        Self {
+            records: self.records.clone(),
+            left_out: self.left_out,
+            revocations: self.revocations.with(entries),
+        }
     }
 
     /// The only record, as the state to follow. Fails while records are in conflict.

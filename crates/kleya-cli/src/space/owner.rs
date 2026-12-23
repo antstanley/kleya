@@ -17,7 +17,8 @@ use space_core::{
     limits::ACCESS_ATTEMPTS_MAX,
     model::{
         worker::{WorkerRequest, WorkerResponse},
-        BranchKey, IrohEndpointId, KeyId, SpaceAccess, SpaceConfig, SpaceIpcErrorCode,
+        BranchKey, IrohEndpointId, KeyId, RemovedMember, SpaceAccess, SpaceConfig,
+        SpaceIpcErrorCode,
     },
 };
 use std::{io, path::PathBuf};
@@ -101,12 +102,35 @@ impl Owner {
 
     /// `k_obj_root` of each record in `heads`.
     pub(super) fn branches(&self, heads: &AccessHeads) -> Vec<BranchKey> {
-        let ids = heads.records().iter().map(VerifiedAccess::key_id);
-        ids.map(|key_id| BranchKey {
+        self.object_keys(heads.records().iter().map(VerifiedAccess::key_id))
+    }
+
+    /// `k_obj_root` of each of `generations`.
+    fn object_keys(&self, generations: impl IntoIterator<Item = KeyId>) -> Vec<BranchKey> {
+        let keys = generations.into_iter().map(|key_id| BranchKey {
             key_id,
             k_obj_root_b64: B64.encode(self.keys(key_id).k_obj_root),
-        })
-        .collect()
+        });
+        keys.collect()
+    }
+
+    /// Ask the worker for generations that `heads` lack. It tests those in `candidates`.
+    pub(super) fn search_request(
+        &self,
+        heads: &AccessHeads,
+        candidates: &[KeyId],
+        removed: &[RemovedMember],
+    ) -> WorkerRequest {
+        let copy = self.copy.as_ref();
+        let copy_id = copy.map_or(KeyId::FIRST, VerifiedAccess::key_id);
+        WorkerRequest::AccessSearch {
+            config: Box::new(self.config.clone()),
+            subkeys: Box::new(self.subkeys(copy_id)),
+            branches: self.branches(heads),
+            copy: copy.map(|copy| Box::new(copy.record().clone())),
+            candidates: self.object_keys(candidates.iter().copied()),
+            removed: removed.to_vec(),
+        }
     }
 
     /// Join records from the worker, the stored one first, with this machine's copy.

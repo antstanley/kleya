@@ -185,7 +185,11 @@ pub enum SpaceError {
     },
 
     /// An object names a key generation whose keys are not held.
-    #[error("no key is known for generation {key_id}")]
+    #[error(
+        "no key is known for generation {key_id}; if waiting for the hosts and the other machines \
+         with the root key to put its access record back does not help, the machine with the root \
+         key can replace it with `kleya space recover <SPACE> --lost-record`"
+    )]
     UnknownKeyId {
         /// Generation named by the object.
         key_id: KeyId,

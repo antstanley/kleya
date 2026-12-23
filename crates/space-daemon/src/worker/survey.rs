@@ -22,12 +22,12 @@ use std::sync::{Mutex, PoisonError};
 use tracing::warn;
 
 /// A record as it was read, or why the store's reply is not one.
-type ReadRecord = (String, Result<StoredRecord>);
+pub(super) type ReadRecord = (String, Result<StoredRecord>);
 
-/// One stored lease and the `ETag` by which it can be replaced.
+/// One stored lease, and the object that it was read from.
 pub(super) struct SurveyedLease {
     pub(super) found: FoundLease,
-    pub(super) etag: Option<String>,
+    pub(super) stored: Option<StoredRecord>,
 }
 
 /// Everything that a new access record depends on.
@@ -61,10 +61,10 @@ pub(super) async fn survey(
     }
     let mut surveyed = Vec::with_capacity(leases.len());
     for (key, read) in leases {
-        let (found, etag) = match read {
+        let (found, stored) = match read {
             Ok(stored) => {
                 let found = read_lease(authority, heads, &key, &stored, now);
-                (found, Some(stored.etag))
+                (found, Some(stored))
             }
             Err(err) => {
                 let member = Some(unreadable(&key));
@@ -78,7 +78,7 @@ pub(super) async fn survey(
             }
         };
         findings.extend(found.member.clone());
-        surveyed.push(SurveyedLease { found, etag });
+        surveyed.push(SurveyedLease { found, stored });
     }
     if heads.in_conflict() {
         name_ended_by_conflict(authority, heads, &presences, now);
@@ -137,7 +137,7 @@ fn name_ended_by_conflict(
 ///
 /// A record that the store has but that cannot be one is returned with the reason. Every other
 /// failure ends the read, because a member could be missed.
-async fn read_all(store: &dyn ObjectStore, prefix: &str) -> Result<Vec<ReadRecord>> {
+pub(super) async fn read_all(store: &dyn ObjectStore, prefix: &str) -> Result<Vec<ReadRecord>> {
     let unread = Mutex::new(list_records(store, prefix).await?);
     let read = Mutex::new(Vec::new());
     let read_next = || async {
@@ -146,18 +146,9 @@ async fn read_all(store: &dyn ObjectStore, prefix: &str) -> Result<Vec<ReadRecor
             let Some(key) = next else {
                 return Ok(());
             };
-            let record = match store.get_record(&key).await {
-                Ok(None) => continue,
-                Ok(Some(stored)) => Ok(stored),
-                Err(
-                    err @ (SpaceError::RecordTimeRejected { .. }
-                    | SpaceError::Serialization { .. }
-                    | SpaceError::PayloadTooLarge { .. }
-                    | SpaceError::Validation { .. }),
-                ) => Err(err),
-                Err(err) => return Err(err),
-            };
-            lock(&read).push((key, record));
+            if let Some(record) = read_one(store, &key).await? {
+                lock(&read).push((key, record));
+            }
         }
     };
     let readers = (0..RECOVER_READS_MAX).map(|_| -> Reader<'_> { Box::pin(read_next()) });
@@ -166,6 +157,23 @@ async fn read_all(store: &dyn ObjectStore, prefix: &str) -> Result<Vec<ReadRecor
     let mut read = read.into_inner().unwrap_or_else(PoisonError::into_inner);
     read.sort_by(|a, b| a.0.cmp(&b.0));
     Ok(read)
+}
+
+/// Read one record. `None` if it is gone, and the reason if the object cannot be one.
+pub(super) async fn read_one(
+    store: &dyn ObjectStore,
+    key: &str,
+) -> Result<Option<Result<StoredRecord>>> {
+    match store.get_record(key).await {
+        Ok(stored) => Ok(stored.map(Ok)),
+        Err(
+            err @ (SpaceError::RecordTimeRejected { .. }
+            | SpaceError::Serialization { .. }
+            | SpaceError::PayloadTooLarge { .. }
+            | SpaceError::Validation { .. }),
+        ) => Ok(Some(Err(err))),
+        Err(err) => Err(err),
+    }
 }
 
 /// `ETag` of `access.signed`, as the store returned it.

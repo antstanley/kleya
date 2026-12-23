@@ -197,12 +197,36 @@ impl Revocations {
         endpoint_token(&self.k_name, member)
     }
 
-    /// `key_id` of each revocation of `member`, which a new grant for it lists.
+    /// `key_id` of each revocation of `member` or of everybody, each once. A new grant for
+    /// `member` lists them.
     #[must_use]
     pub fn of_member(&self, member: &IrohEndpointId) -> Vec<KeyId> {
         let token = self.token(member);
-        let of_member = self.entries.iter().filter(|entry| entry.member == token);
-        of_member.map(|entry| entry.key_id).collect()
+        let mut listed: Vec<KeyId> = Vec::new();
+        for entry in self.entries.iter().filter(|entry| entry.concerns(&token)) {
+            if !listed.contains(&entry.key_id) {
+                listed.push(entry.key_id);
+            }
+        }
+        listed
+    }
+
+    /// Whether a revocation is of `member` alone, and not of everybody.
+    #[must_use]
+    pub fn names(&self, member: &IrohEndpointId) -> bool {
+        let token = Some(self.token(member));
+        self.entries.iter().any(|entry| entry.member == token)
+    }
+
+    /// The same revocations with `more` added.
+    pub(super) fn with(&self, more: impl IntoIterator<Item = MemberRevocation>) -> Self {
+        let mut entries = self.entries.to_vec();
+        entries.extend(more);
+        assert!(entries.len() >= self.entries.len());
+        Self {
+            entries: entries.into(),
+            k_name: self.k_name.clone(),
+        }
     }
 
     /// The store's time at which `grant` ended, or `None` if no revocation ends it.
@@ -220,7 +244,7 @@ impl Revocations {
         let token = self.token(member);
         self.entries
             .iter()
-            .filter(|entry| entry.member == token && !revocations.contains(&entry.key_id))
+            .filter(|entry| entry.concerns(&token) && !revocations.contains(&entry.key_id))
             .map(|entry| entry.revoked_at)
             .min()
     }

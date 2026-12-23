@@ -226,10 +226,41 @@ Each machine with the root key keeps the newest access record that it has seen i
 
 1. On every other machine with the root key, run `kleya space members <name>`.
 2. Leave the Space attached on every host that has it, with access to the bucket, and wait two minutes.
-3. Delete the file and run `kleya space members <name>`. If it reports a conflict, run `kleya space rotate-keys <name>` and then `members` again. If it reports an object as `unknown-key`, a newer record existed and nobody has put it back. What was stored under its keys cannot be opened any more.
-4. Run `kleya space revoke <name> --member <ENDPOINT_ID>` for each host that is listed and should have no access. If there was no other machine in step 1 and no attached host in step 2, or step 3 has shown that a record is missing, do this for every host that you ever revoked and did not attach again, whether it is listed or not. If `revoke` stops because of an `unknown-key`, add `--allow-undelivered` and attach the hosts that it names again.
+3. Delete the file and run `kleya space members <name>`. If it reports a conflict, run `kleya space rotate-keys <name>` and then `members` again. If it reports an object as `unknown-key`, a newer record existed and nobody has put it back. Go on with [A lost access record](#a-lost-access-record) then, instead of step 4.
+4. Run `kleya space revoke <name> --member <ENDPOINT_ID>` for each host that is listed and should have no access. If there was no other machine in step 1 and no attached host in step 2, do this for every host that you ever revoked and did not attach again, whether it is listed or not.
 
 These steps cannot show that a revocation is missing. If you are not sure that one of the other machines or hosts had seen the last one, go by your own notes. Revoking a host twice does no harm.
+
+### A lost access record
+
+The access record lists who was revoked and which keys the Space has used. The bucket has it, and so do every machine with the root key and every attached host. If all of them have lost it, files stored under its keys do not open, although your root key can still derive those keys. `kleya space recover --lost-record` finds the keys by looking at what is stored, and writes a new access record.
+
+**It removes every host from the Space.** Whom you had revoked is lost with the record, so nobody keeps access. You attach again the hosts that should have it.
+
+1. Let everyone who may still have the record put it back: leave the Space attached on each host for two minutes, and run `kleya space members <name>` on your other machines with the root key.
+2. See what is lost. If one of your hosts or this machine still has a record that the bucket lacks, that is put back. Nothing else changes:
+   ```bash
+   kleya space recover work --lost-record --dry-run
+   ```
+3. Decide about each host on an `undecided` line. It has stored something, and nothing shows whether it still had access then. **If you had revoked it, what it stored afterwards would be accepted again**, so the command changes nothing until you have given one option for each of these hosts:
+   ```bash
+   # It had access whenever it stored something: all of it counts.
+   kleya space recover work --lost-record --dry-run --keep <ENDPOINT_ID>
+   # You had revoked it: what it stored after that time does not count.
+   kleya space recover work --lost-record --dry-run --revoked <ENDPOINT_ID>@2026-12-20T09:15:00Z
+   ```
+   Go by your own notes, and not by whether you know the host. If you are not sure when you revoked it, give an earlier time. `--keep` does not give the host access. Also give `--revoked` for every other host that you remember having revoked: the command cannot ask about a revocation after which nothing was stored. The `lease` lines name the host that last wrote each workspace, the time and the snapshot; `writer=owner` was one of your own commands.
+4. Run `kleya space unmount work` on every host, so that its edits are stored. Edits that are not stored by then are not accepted from it later.
+5. Run the command without `--dry-run`, with the same `--keep` and `--revoked`. It asks first and needs a terminal. Everything that hosts have stored so far counts, except what those given with `--revoked` stored after their time.
+6. Run each `kleya space recover work --ws <WS>` that it prints, and then [attach](#attaching-spaces-to-remote-nodes) the hosts that should have access. It lists those that seemed to have it, but a host that had unmounted is not among them.
+
+`unopened` lines are objects with keys that your Space never had, or damaged ones. They are left alone. If someone else can write to your bucket, take that access away.
+
+If there are more than 1,024 unknown keys, the command stops with exit `2` and changes nothing, because a real one may be hidden among them. Take away the access of whoever stored the objects first. Then delete the objects whose keys are on the `unopened` lines, which open with no key of your Space, and repeat the command until the message is gone.
+
+If it finds nothing lost, that does not prove that no revocation is missing: a record leaves no trace if nothing was stored after it. Run `kleya space revoke work --member <ENDPOINT_ID>` for each host that you remember having revoked.
+
+If the command is interrupted, run it again. If it then finds nothing lost, but a workspace is still held, it tells you to run `kleya space rotate-keys`.
 
 ## Unattended hybrid commit signing & `verify-commit`
 

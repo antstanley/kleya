@@ -10,9 +10,10 @@ use crate::{
     access::AccessReading,
     crypto::AttachSubkeys,
     error::{Result, SpaceError},
-    limits::{ACCESS_BRANCHES_MAX, ED25519_SEED_BYTES, ML_DSA_65_SEED_BYTES},
+    limits::{ACCESS_BRANCHES_MAX, ACCESS_UNLISTED_MAX, ED25519_SEED_BYTES, ML_DSA_65_SEED_BYTES},
     model::{
         access::{BranchKey, SpaceAccess, UndeliveredMember},
+        access_search::{AccessFound, RemovedMember},
         identifiers::{AuthorIdentity, Blake3Digest, IrohEndpointId, WorkspaceName},
         ipc::SpaceIpcErrorCode,
         lease_mark::LeaseMark,
@@ -171,6 +172,23 @@ pub enum WorkerRequest {
         #[serde(deserialize_with = "Option::deserialize")]
         revoked: Option<IrohEndpointId>,
     },
+    /// Look through every stored object for generations that no known access record lists, and
+    /// for what a record that replaces them depends on. Changes nothing.
+    AccessSearch {
+        /// Public Space configuration.
+        config: Box<SpaceConfig>,
+        /// Keys of the generation in `copy`, or of the first one.
+        subkeys: Box<AttachSubkeys>,
+        /// Keys of every record that is current or in conflict.
+        branches: Vec<BranchKey>,
+        /// Copy saved by this machine.
+        #[serde(deserialize_with = "Option::deserialize")]
+        copy: Option<Box<SpaceAccess>>,
+        /// Keys of unlisted generations that an earlier reply named, to be tested.
+        candidates: Vec<BranchKey>,
+        /// Lost revocations by which the leases are judged.
+        removed: Vec<RemovedMember>,
+    },
     /// Store the next access record and release the workspaces of the members it ends.
     AccessReplace {
         /// Public Space configuration.
@@ -232,6 +250,9 @@ impl WorkerRequest {
                 config, subkeys, ..
             }
             | Self::AccessRead {
+                config, subkeys, ..
+            }
+            | Self::AccessSearch {
                 config, subkeys, ..
             }
             | Self::AccessReplace {
@@ -300,6 +321,18 @@ impl WorkerRequest {
                 config.validate()?;
                 validate_branches(branches)?;
             }
+            Self::AccessSearch {
+                config,
+                branches,
+                candidates,
+                removed,
+                ..
+            } => {
+                config.validate()?;
+                validate_branches(branches)?;
+                validate_candidates(candidates)?;
+                RemovedMember::validate_all(removed)?;
+            }
             Self::AccessReplace {
                 config,
                 branches,
@@ -345,6 +378,15 @@ fn validate_branches(branches: &[BranchKey]) -> Result<()> {
     if branches.len() > ACCESS_BRANCHES_MAX {
         return Err(SpaceError::Validation {
             reason: format!("a request carries the keys of at most {ACCESS_BRANCHES_MAX} records"),
+        });
+    }
+    Ok(())
+}
+
+fn validate_candidates(candidates: &[BranchKey]) -> Result<()> {
+    if candidates.len() > ACCESS_UNLISTED_MAX {
+        return Err(SpaceError::Validation {
+            reason: format!("access-search tests at most {ACCESS_UNLISTED_MAX} generations"),
         });
     }
     Ok(())
@@ -697,6 +739,8 @@ pub enum WorkerResponse {
     },
     /// Reply to `access-read` when the keys cover exactly the records that are left.
     AccessState(Box<AccessReading>),
+    /// Reply to `access-search`.
+    AccessFound(Box<AccessFound>),
     /// Reply to `access-replace`: the record is in force.
     AccessReplaced {
         /// Workspaces whose leases were released.

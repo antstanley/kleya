@@ -4,7 +4,7 @@
 use super::*;
 
 /// Generation under which an object that starts with its own framing was sealed.
-fn sealed_under(lab: &Lab, bytes: &[u8]) -> Option<KeyId> {
+pub(super) fn sealed_under(lab: &Lab, bytes: &[u8]) -> Option<KeyId> {
     let keys = lab.seen();
     let known = lab.generations.lock().unwrap().clone();
     let holds = |id: &KeyId| bytes.windows(16).take(64).any(|part| part == id.as_bytes());

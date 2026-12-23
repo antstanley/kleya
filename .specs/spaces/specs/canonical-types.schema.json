@@ -208,7 +208,7 @@
         "signature": { "$ref": "#/$defs/HybridSignature" },
         "key_id": { "$ref": "#/$defs/KeyId" },
         "revocations": {
-          "description": "key_id of each MemberRevocation of member in the access record that key_id names. Every other one ends the grant.",
+          "description": "key_id of each MemberRevocation of member or of everybody in the access record that key_id names. Every other one ends the grant.",
           "type": "array",
           "maxItems": 255,
           "uniqueItems": true,
@@ -238,11 +238,11 @@
     },
     "MemberRevocation": {
       "type": "object",
-      "description": "Ends every SpaceGrant of member that does not list key_id in revocations. key_id is that of the record that added the entry; no record adds more than one.",
+      "description": "Ends every SpaceGrant of member, or of everybody if member is null, that does not list key_id in revocations. key_id is that of the record that added the entry. Each pair of key_id and member occurs once, and a key_id more than once only if one of its entries is for everybody.",
       "additionalProperties": false,
       "required": ["member", "key_id", "revoked_at"],
       "properties": {
-        "member": { "$ref": "#/$defs/EndpointToken" },
+        "member": { "anyOf": [{ "type": "null" }, { "$ref": "#/$defs/EndpointToken" }] },
         "key_id": { "$ref": "#/$defs/KeyId" },
         "revoked_at": { "type": "integer", "minimum": 0 }
       }
@@ -318,8 +318,8 @@
         "issued_at": { "type": "integer", "minimum": 0 },
         "revocations": {
           "type": "array",
-          "description": "Every entry of every record in replaces, then the new one, if any. Entries are never removed.",
-          "maxItems": 255,
+          "description": "Every entry of every known record in replaces, then the new ones, if any. Entries are never removed. At most ACCESS_REVOCATIONS_MAX.",
+          "maxItems": 512,
           "items": { "$ref": "#/$defs/MemberRevocation" }
         },
         "deliveries": {
@@ -332,6 +332,79 @@
           "$ref": "#/$defs/SealedEnvelope"
         },
         "signature": { "$ref": "#/$defs/HybridSignature" }
+      }
+    },
+    "RemovedMember": {
+      "type": "object",
+      "description": "A lost revocation that the owner restates with kleya space recover --lost-record --revoked.",
+      "additionalProperties": false,
+      "required": ["endpoint_id", "revoked_at"],
+      "properties": {
+        "endpoint_id": { "$ref": "https://kleya.dev/schemas/canonical-types.schema.json#/$defs/IrohEndpointId" },
+        "revoked_at": { "description": "Not later than the store's time.", "type": "integer", "minimum": 0 }
+      }
+    },
+    "UnlistedGeneration": {
+      "type": "object",
+      "description": "A generation that stored objects name and no known access record lists. Only proof = opens shows that it was in use. example is the key of the object that opened, or of the oldest one.",
+      "additionalProperties": false,
+      "required": ["key_id", "proof", "objects", "first_stored_at", "last_stored_at", "example"],
+      "properties": {
+        "key_id": { "$ref": "#/$defs/KeyId" },
+        "proof": { "enum": ["untested", "opens", "fails"] },
+        "objects": { "type": "integer", "minimum": 1 },
+        "first_stored_at": { "type": "integer", "minimum": 0 },
+        "last_stored_at": { "type": "integer", "minimum": 0 },
+        "example": { "type": "string", "minLength": 1 }
+      }
+    },
+    "StoredWriting": {
+      "type": "object",
+      "description": "A stored lease or shared root, judged as it will be once every earlier grant has ended. All but key are null as far as they cannot be read or verified; workspace is null for a shared root, and epoch is its seq.",
+      "additionalProperties": false,
+      "required": ["key", "workspace", "writer", "by_owner", "stored_at", "epoch", "snapshot", "reason", "overtaken"],
+      "properties": {
+        "key": { "type": "string", "minLength": 1 },
+        "workspace": { "anyOf": [{ "type": "null" }, { "$ref": "#/$defs/WorkspaceName" }] },
+        "writer": { "anyOf": [{ "type": "null" }, { "$ref": "https://kleya.dev/schemas/canonical-types.schema.json#/$defs/IrohEndpointId" }] },
+        "by_owner": {
+          "description": "Whether a command on a machine with the root key wrote it. writer is null then.",
+          "type": "boolean"
+        },
+        "stored_at": { "type": ["integer", "null"], "minimum": 0 },
+        "epoch": { "type": ["integer", "null"], "minimum": 0 },
+        "snapshot": { "anyOf": [{ "type": "null" }, { "$ref": "https://kleya.dev/schemas/canonical-types.schema.json#/$defs/Blake3Digest" }] },
+        "reason": {
+          "description": "Null if it will count.",
+          "enum": [null, "missing", "time", "multipart", "grant", "invalid", "rolled-back", "revoked"]
+        },
+        "overtaken": {
+          "description": "The newest generation that was in use when the object was stored, if the object is of an older one, and the store's time of its first object.",
+          "anyOf": [
+            { "type": "null" },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["key_id", "since"],
+              "properties": {
+                "key_id": { "$ref": "#/$defs/KeyId" },
+                "since": { "type": "integer", "minimum": 0 }
+              }
+            }
+          ]
+        }
+      }
+    },
+    "UnprovenWriter": {
+      "type": "object",
+      "description": "A host whose stored records will count although nothing shows that it had access when it stored them. objects is their number, and example is the key of the newest.",
+      "additionalProperties": false,
+      "required": ["endpoint_id", "objects", "last_stored_at", "example"],
+      "properties": {
+        "endpoint_id": { "$ref": "https://kleya.dev/schemas/canonical-types.schema.json#/$defs/IrohEndpointId" },
+        "objects": { "type": "integer", "minimum": 1 },
+        "last_stored_at": { "type": "integer", "minimum": 0 },
+        "example": { "type": "string", "minLength": 1 }
       }
     },
     "UndeliveredMember": {
@@ -1190,6 +1263,42 @@
         },
         {
           "type": "object",
+          "description": "Look for generations that stored objects name and that no known access record lists. Changes nothing.",
+          "additionalProperties": false,
+          "required": ["kind", "config", "subkeys", "branches", "copy", "candidates", "removed"],
+          "properties": {
+            "kind": { "const": "access-search" },
+            "config": { "$ref": "#/$defs/SpaceConfig" },
+            "subkeys": {
+              "description": "Keys of the generation in copy, or of the first one.",
+              "$ref": "#/$defs/AttachSubkeys"
+            },
+            "branches": {
+              "description": "Keys of every record that is current or in conflict, at most ACCESS_BRANCHES_MAX. Empty for the first generation. Held in zeroizing memory and never given to a daemon.",
+              "type": "array",
+              "maxItems": 8,
+              "items": { "$ref": "#/$defs/BranchKey" }
+            },
+            "copy": {
+              "description": "The copy saved by this machine.",
+              "anyOf": [{ "type": "null" }, { "$ref": "#/$defs/SpaceAccess" }]
+            },
+            "candidates": {
+              "description": "Keys of the unlisted generations that an earlier reply named, to be tested. At most ACCESS_UNLISTED_MAX. Held in zeroizing memory.",
+              "type": "array",
+              "maxItems": 1024,
+              "items": { "$ref": "#/$defs/BranchKey" }
+            },
+            "removed": {
+              "description": "Lost revocations by which the leases are judged, at most ACCESS_REMOVED_MAX and one for each member.",
+              "type": "array",
+              "maxItems": 63,
+              "items": { "$ref": "#/$defs/RemovedMember" }
+            }
+          }
+        },
+        {
+          "type": "object",
           "additionalProperties": false,
           "required": ["kind", "config", "subkeys", "branches", "record", "if_match", "authority", "allow_undelivered"],
           "properties": {
@@ -1440,6 +1549,70 @@
               "type": "array",
               "description": "Entries for details of the next record: first those of the current record whose workspace still has no lease that passes the rules and the marks, then the mark of each lease that passes and names the member in revoked or a holder whose grant the record ends.",
               "items": { "$ref": "#/$defs/AccessLease" }
+            }
+          }
+        },
+        {
+          "type": "object",
+          "description": "Reply to access-search. Nothing was changed. reading is what the next record is based on.",
+          "additionalProperties": false,
+          "required": ["kind", "reading", "unlisted", "unlisted_total", "unreadable", "unreadable_total", "writings", "writings_total", "hosts"],
+          "properties": {
+            "kind": { "const": "access-found" },
+            "reading": {
+              "description": "As in access-state, without members, because the next record ends every grant. store_time is the last second before the search began, when the grants will end.",
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["records", "etag", "store_time", "members", "members_total", "undelivered", "undelivered_total", "leases"],
+              "properties": {
+                "records": { "type": "array", "maxItems": 8, "items": { "$ref": "#/$defs/SpaceAccess" } },
+                "etag": { "type": ["string", "null"], "minLength": 1 },
+                "store_time": { "type": "integer", "minimum": 0 },
+                "members": { "type": "array", "maxItems": 0 },
+                "members_total": { "const": 0 },
+                "undelivered": { "type": "array", "maxItems": 0 },
+                "undelivered_total": { "const": 0 },
+                "leases": { "type": "array", "items": { "$ref": "#/$defs/AccessLease" } }
+              }
+            },
+            "unlisted": {
+              "description": "Those with the oldest objects first, at most ACCESS_UNLISTED_MAX.",
+              "type": "array",
+              "maxItems": 1024,
+              "items": { "$ref": "#/$defs/UnlistedGeneration" }
+            },
+            "unlisted_total": { "type": "integer", "minimum": 0 },
+            "unopened": {
+              "description": "Keys of the objects of those generations of which nothing opens, at most ACCESS_UNOPENED_KEYS_BYTES_MAX bytes of them.",
+              "type": "array",
+              "items": { "type": "string", "minLength": 1 }
+            },
+            "unopened_total": { "type": "integer", "minimum": 0 },
+            "unreadable": {
+              "description": "Keys of objects that should name a generation and do not, at most RECOVER_FAILURES_MAX and RECOVER_FAILURE_KEYS_BYTES_MAX bytes.",
+              "type": "array",
+              "maxItems": 1000,
+              "items": { "type": "string", "minLength": 1 }
+            },
+            "unreadable_total": { "type": "integer", "minimum": 0 },
+            "writings": {
+              "description": "Every lease and shared root, at most ACCESS_WRITINGS_MAX. Those that cannot be read come last, at most RECOVER_FAILURE_KEYS_BYTES_MAX bytes of keys.",
+              "type": "array",
+              "maxItems": 4096,
+              "items": { "$ref": "#/$defs/StoredWriting" }
+            },
+            "writings_total": { "type": "integer", "minimum": 0 },
+            "unproven": {
+              "description": "Every host about whose records the owner has to decide, at most ACCESS_WRITINGS_MAX. Empty if no generation is lost.",
+              "type": "array",
+              "maxItems": 4096,
+              "items": { "$ref": "#/$defs/UnprovenWriter" }
+            },
+            "hosts": {
+              "description": "Endpoints that have access now, or may have it, as far as the bucket shows.",
+              "type": "array",
+              "maxItems": 4096,
+              "items": { "$ref": "https://kleya.dev/schemas/canonical-types.schema.json#/$defs/IrohEndpointId" }
             }
           }
         },

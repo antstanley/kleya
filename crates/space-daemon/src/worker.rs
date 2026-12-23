@@ -30,11 +30,15 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use zeroize::Zeroizing;
 
 mod access;
+mod generations;
 mod open;
+mod search;
 mod survey;
+mod writers;
 
-use access::{access_read, access_replace, AccessContext, Replacement};
+use access::{access_read, access_replace, decode_branches, AccessContext, Replacement};
 use open::{check_root_key, OpenedSpace};
+use search::{access_search, SearchRequest};
 
 /// Execute one [`WorkerRequest`] from stdin, writing a single [`WorkerResponse`] JSON line
 /// to stdout and returning an error if execution failed.
@@ -123,6 +127,22 @@ pub async fn execute_worker(
             let copy = copy.map(|copy| *copy);
             access_read(&context.await?, copy, with_members, revoked).await
         }
+        WorkerRequest::AccessSearch {
+            config,
+            subkeys,
+            branches,
+            copy,
+            candidates,
+            removed,
+        } => {
+            let context = AccessContext::open(&config, &subkeys, &branches, store, state_dir);
+            let request = SearchRequest {
+                copy: copy.map(|copy| *copy),
+                candidates: decode_branches(&candidates)?,
+                removed: &removed,
+            };
+            Box::pin(access_search(&context.await?, request)).await
+        }
         WorkerRequest::AccessReplace {
             config,
             subkeys,
@@ -198,6 +218,7 @@ async fn run_opened(
         }
         WorkerRequest::Init { .. }
         | WorkerRequest::AccessRead { .. }
+        | WorkerRequest::AccessSearch { .. }
         | WorkerRequest::AccessReplace { .. } => Err(SpaceError::Validation {
             reason: "this request does not start from the current access record".into(),
         }),

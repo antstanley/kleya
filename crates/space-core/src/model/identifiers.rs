@@ -204,6 +204,9 @@ impl fmt::Debug for EndpointToken {
     }
 }
 
+/// First half of the member ID in a grant that the owner's own command uses.
+const COMMAND_MEMBER_TAG: &[u8; 16] = b"kleya-root-cmd-1";
+
 /// Untrusted 32-byte `iroh` overlay routing address encoded as 64 lowercase hex chars.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct IrohEndpointId([u8; 32]);
@@ -218,6 +221,26 @@ impl IrohEndpointId {
     /// Parse a 64-character lowercase hex endpoint identifier.
     pub fn from_hex(s: &str) -> Result<Self> {
         Ok(Self(decode_hex_32(s, "IrohEndpointId")?))
+    }
+
+    /// The member that a command on a machine with the root key names in the grant that it signs
+    /// for itself. It is no endpoint of a host. `random` tells the commands apart.
+    #[must_use]
+    pub fn of_command(random: [u8; 16]) -> Self {
+        let mut bytes = [0; 32];
+        bytes[..16].copy_from_slice(COMMAND_MEMBER_TAG);
+        bytes[16..].copy_from_slice(&random);
+        let member = Self(bytes);
+        assert!(member.is_command());
+        member
+    }
+
+    /// Whether [`IrohEndpointId::of_command`] made this ID.
+    ///
+    /// In a grant with a valid root signature this shows that the owner's own command used it.
+    #[must_use]
+    pub fn is_command(&self) -> bool {
+        self.0.starts_with(COMMAND_MEMBER_TAG)
     }
 
     /// Return the raw 32 bytes.

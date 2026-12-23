@@ -22,7 +22,7 @@ use space_core::{
         ACCESS_ATTEMPTS_MAX, ACCESS_BRANCHES_MAX, ACCESS_NOTICE_TIMEOUT_SECONDS, IPC_VERSION_V1,
     },
     model::{
-        worker::{UnreleasedLease, WorkerRequest, WorkerResponse},
+        worker::{LeaseFailureReason, UnreleasedLease, WorkerRequest, WorkerResponse},
         AccessMember, IrohEndpointId, KeyId, SpaceIpcErrorCode, SpaceIpcRequest, SpaceIpcResponse,
         SpaceMember, UndeliveredMember, UndeliveredReason, WorkspaceName,
     },
@@ -43,7 +43,7 @@ impl Nodes {
     }
 
     /// Host ID of the Node at `endpoint`, preferably of a binding that is still trusted.
-    fn name(&self, endpoint: &IrohEndpointId) -> Option<&str> {
+    pub(super) fn name(&self, endpoint: &IrohEndpointId) -> Option<&str> {
         let hex = endpoint.to_hex();
         let has_it = |binding: &&HostBinding| {
             let node = binding.node_endpoint.as_ref();
@@ -58,9 +58,9 @@ impl Nodes {
     }
 
     /// One trusted binding for each endpoint.
-    fn paired(self) -> Vec<HostBinding> {
+    fn paired(&self) -> Vec<HostBinding> {
         let mut seen = BTreeSet::new();
-        let mut paired = self.0;
+        let mut paired = self.0.clone();
         paired.retain(|binding| {
             binding.state == HostBindingState::Paired
                 && binding
@@ -71,7 +71,7 @@ impl Nodes {
         paired
     }
 
-    fn describe(&self, endpoint: &IrohEndpointId) -> String {
+    pub(super) fn describe(&self, endpoint: &IrohEndpointId) -> String {
         match self.name(endpoint) {
             Some(node) => format!("{endpoint} (node '{node}')"),
             None => endpoint.to_string(),
@@ -161,7 +161,8 @@ fn report_undelivered(left: &UndeliveredMember, nodes: &Nodes) {
         }
         UndeliveredReason::UnknownKey => {
             "an access record is missing; repeat after two minutes, in which a host that has it \
-             puts it back, or else attach that host again"
+             puts it back. If no host and no other machine with the root key has it any more, run \
+             `kleya space recover <SPACE> --lost-record`, which ends the access of every host"
         }
         UndeliveredReason::NoPresence => "attach that host again, or unmount the Space there",
         UndeliveredReason::OverLimit => "unmount the Space on hosts that no longer need it",
@@ -258,7 +259,7 @@ pub(super) async fn run_rotate_keys(
 }
 
 /// Get the operator's yes. Returns whether to go on: `false` if the operator interrupted.
-async fn confirm(
+pub(super) async fn confirm(
     question: String,
     options: PublishOptions,
     cancel: &CancellationToken,
@@ -273,7 +274,7 @@ async fn confirm(
 }
 
 /// What became of the record that one attempt has signed.
-enum Attempt {
+pub(super) enum Attempt {
     InForce(Published),
     /// Something else came first. Nothing has changed.
     Overtaken,
@@ -284,7 +285,7 @@ enum Attempt {
 }
 
 /// A record in force, and the worker's report if it lived to give one.
-struct Published {
+pub(super) struct Published {
     record: VerifiedAccess,
     report: Option<Report>,
     /// Whether more records were in conflict than one can replace.
@@ -314,7 +315,7 @@ pub(crate) enum Change {
 }
 
 impl Change {
-    fn exit_code(self) -> Result<i32> {
+    pub(super) fn exit_code(self) -> Result<i32> {
         match self {
             // That a step is left matters more than that nobody reads the result.
             Self::InForce { left: true, .. } => Ok(1),
@@ -335,12 +336,24 @@ enum Stage {
     InForce,
 }
 
-/// One run of `revoke` or `rotate-keys` after the operator's yes.
+/// What `kleya space recover --lost-record` has to say after its record is in force.
+pub(super) struct Recovered {
+    /// Number of generations that are readable again.
+    pub(super) generations: usize,
+    /// Hosts that had access, as far as the bucket showed.
+    pub(super) hosts: Vec<IrohEndpointId>,
+    /// Workspaces whose lease does not count, and why.
+    pub(super) failing: Vec<(WorkspaceName, LeaseFailureReason)>,
+}
+
+/// One run of a command that publishes an access record, after the operator's yes.
 pub(super) struct Command<'a> {
     cfg: &'a ParsedConfig,
-    owner: Owner,
-    nodes: Nodes,
+    pub(super) owner: Owner,
+    pub(super) nodes: Nodes,
     revoked: Option<IrohEndpointId>,
+    /// Set by a recovery only.
+    recovered: Option<Recovered>,
     allow_undelivered: bool,
     pub(super) results: Results,
     stage: Stage,
@@ -362,12 +375,26 @@ impl<'a> Command<'a> {
             owner,
             nodes,
             revoked,
+            recovered: None,
             allow_undelivered: false,
             results: Results::Stdout,
             stage: Stage::Reading,
             left: false,
             shown: Ok(()),
         }
+    }
+
+    /// A command that replaces lost records. It delivers its keys to nobody.
+    pub(super) fn recovery(cfg: &'a ParsedConfig, owner: Owner, nodes: Nodes) -> Self {
+        let mut command = Self::new(cfg, owner, nodes, None);
+        command.allow_undelivered = true;
+        command
+    }
+
+    /// Say what the recovery that is about to be published is for.
+    pub(super) fn recovers(&mut self, recovered: Recovered) {
+        assert!(self.revoked.is_none() && recovered.generations > 0);
+        self.recovered = Some(recovered);
     }
 
     /// [`Self::run`] for at most `limit`. If that is over, the result says what is known by then.
@@ -439,6 +466,17 @@ impl<'a> Command<'a> {
         let (id, master) = (self.owner.config.space_id, &self.owner.root.master_key);
         let next = NextAccess::prepare(id, master, &heads, &reading, change);
         let next = next.map_err(map_space_err)?;
+        self.store(&heads, &reading, next, cancel).await
+    }
+
+    /// Steps 2 to 4: sign `next`, store it, and release what the ended members held.
+    pub(super) async fn store(
+        &mut self,
+        heads: &AccessHeads,
+        reading: &AccessReading,
+        next: NextAccess,
+        cancel: &CancellationToken,
+    ) -> Result<Attempt> {
         let left_out = next.leases_left_out();
         for lease in left_out {
             let (workspace, mark) = (&lease.workspace, lease.mark);
@@ -451,7 +489,7 @@ impl<'a> Command<'a> {
         if cancel.is_cancelled() {
             return Ok(Attempt::Interrupted);
         }
-        let request = self.replacement(&heads, &reading, &record)?;
+        let request = self.replacement(heads, reading, &record)?;
         self.stage = Stage::Storing;
         // From here on the worker is not interrupted, because the write may already be on its way.
         let answer = self.owner.invoke(&request, None).await;
@@ -554,7 +592,11 @@ impl<'a> Command<'a> {
     }
 
     /// Steps 5 and 6, and the report of everything that is left.
-    async fn finish(&mut self, published: Published, cancel: &CancellationToken) -> Change {
+    pub(super) async fn finish(
+        &mut self,
+        published: Published,
+        cancel: &CancellationToken,
+    ) -> Change {
         assert_eq!(self.stage, Stage::Storing);
         self.stage = Stage::InForce;
         let Published {
@@ -569,9 +611,14 @@ impl<'a> Command<'a> {
             }
         }
         self.announce(&record);
-        match report {
-            Some(report) => self.report(&report, &record),
-            None => self.remains("the worker ended early; repeat the command for the steps left"),
+        if let Some(report) = report {
+            self.report(&report, &record);
+        } else {
+            let (name, again) = (self.owner.name().to_owned(), self.again());
+            self.remains(&format!(
+                "the worker ended early; {again} for the steps left"
+            ));
+            self.report_failing(&[], &name);
         }
         if may_conflict {
             self.look_for_conflict().await;
@@ -583,6 +630,15 @@ impl<'a> Command<'a> {
         }
         self.advise();
         self.in_force()
+    }
+
+    /// What finishes the steps that are left. A second recovery finds nothing to recover.
+    const fn again(&self) -> &'static str {
+        if self.recovered.is_some() {
+            "run `kleya space rotate-keys`"
+        } else {
+            "repeat the command"
+        }
     }
 
     fn remains(&mut self, what: &str) {
@@ -601,9 +657,18 @@ impl<'a> Command<'a> {
 
     fn announce(&mut self, record: &VerifiedAccess) {
         let (name, generation) = (self.owner.name(), record.generation());
-        let done = match &self.revoked {
-            Some(member) => format!("revoked {member} from Space '{name}'"),
-            None => format!("changed the keys of Space '{name}'"),
+        let done = match (&self.revoked, &self.recovered) {
+            (Some(member), _) => format!("revoked {member} from Space '{name}'"),
+            (None, Some(recovered)) => {
+                let count = recovered.generations;
+                let noun = if count == 1 {
+                    "generation"
+                } else {
+                    "generations"
+                };
+                format!("recovered {count} lost key {noun} of Space '{name}'")
+            }
+            (None, None) => format!("changed the keys of Space '{name}'"),
         };
         self.show(format_args!("{done} (key generation {generation})"));
     }
@@ -612,20 +677,45 @@ impl<'a> Command<'a> {
         for workspace in &report.released {
             self.show(format_args!("released workspace '{workspace}'"));
         }
-        let count = record.record().deliveries.len();
-        let noun = if count == 1 { "member" } else { "members" };
-        self.show(format_args!("new keys for {count} {noun}"));
-        let name = self.owner.name().to_owned();
-        for lease in &report.unreleased {
-            self.remains(&describe_unreleased(lease, &name));
+        if self.recovered.is_none() {
+            let count = record.record().deliveries.len();
+            let noun = if count == 1 { "member" } else { "members" };
+            self.show(format_args!("new keys for {count} {noun}"));
         }
+        let (name, again) = (self.owner.name().to_owned(), self.again());
+        for lease in &report.unreleased {
+            self.remains(&describe_unreleased(lease, &name, again));
+        }
+        self.report_failing(&report.unreleased, &name);
         let Some(undelivered) = &report.undelivered else {
-            self.remains("the look after the change failed; repeat the command");
+            self.remains(&format!("the look after the change failed; {again}"));
             return;
         };
+        if self.recovered.is_some() {
+            // Nobody has access until it is attached again, which is said in the end.
+            return;
+        }
         for left in undelivered {
             report_undelivered(left, &self.nodes);
             self.left = true;
+        }
+    }
+
+    /// Name the workspaces that a recovery leaves without a lease that counts, apart from those
+    /// in `reported`. Nobody may hold them, so the worker does not look at them.
+    fn report_failing(&mut self, reported: &[UnreleasedLease], space: &str) {
+        let failing = self
+            .recovered
+            .as_mut()
+            .map(|r| std::mem::take(&mut r.failing));
+        for (workspace, reason) in failing.unwrap_or_default() {
+            if reported.iter().all(|lease| lease.workspace != workspace) {
+                self.remains(&format!(
+                    "the lease of workspace '{workspace}' fails: {}; run: kleya space recover \
+                     {space} --ws {workspace}",
+                    reason.as_str()
+                ));
+            }
         }
     }
 
@@ -644,30 +734,7 @@ impl<'a> Command<'a> {
 
     /// Ask the local daemon and every trusted Node to read the record now.
     async fn tell_hosts(&mut self, key_id: KeyId, cancel: &CancellationToken) {
-        let nodes = std::mem::replace(&mut self.nodes, Nodes(Vec::new()));
-        let mut notices = JoinSet::new();
-        let name = self.owner.config.space_name.clone();
-        let request = SpaceIpcRequest::RefreshAccess {
-            ipc_version: IPC_VERSION_V1,
-            key_id,
-        };
-        let limit = Duration::from_secs(ACCESS_NOTICE_TIMEOUT_SECONDS);
-        if has_local_daemon(name.as_str()) {
-            let (name, request) = (name.clone(), request.clone());
-            notices.spawn(async move {
-                let told = send_local_space_ipc(name.as_str(), &request);
-                let told = tokio::time::timeout(limit, told).await;
-                ("this host".to_owned(), Notice::of_local(told))
-            });
-        }
-        for binding in nodes.paired() {
-            let (cfg, name, request) = (self.cfg.clone(), name.clone(), request.clone());
-            notices.spawn(async move {
-                let told = ask_space_on_node(&cfg, &binding, &name, &request);
-                let told = tokio::time::timeout(limit, told).await;
-                (format!("node '{}'", binding.host_id), Notice::of_node(told))
-            });
-        }
+        let mut notices = self.ask_hosts(key_id);
         loop {
             let told = tokio::select! {
                 biased;
@@ -683,6 +750,58 @@ impl<'a> Command<'a> {
                 Some(Err(err)) => output::hint(format_args!("a host could not be told: {err}")),
             }
         }
+    }
+
+    /// Have the local daemon and every trusted Node read the access record, and put back what
+    /// they have if the store lacks it.
+    pub(super) async fn collect_records(&mut self, cancel: &CancellationToken) {
+        let mut notices = self.ask_hosts(KeyId::FIRST);
+        loop {
+            let asked = tokio::select! {
+                biased;
+                () = cancel.cancelled() => return,
+                asked = notices.join_next() => asked,
+            };
+            let (host, reason) = match asked {
+                None => return,
+                Some(Ok((_, Notice::Followed | Notice::NotAttached))) => continue,
+                Some(Ok((host, Notice::NotTold(reason) | Notice::Refused(reason)))) => {
+                    (host, reason)
+                }
+                Some(Err(err)) => ("a host".to_owned(), err.to_string()),
+            };
+            output::hint(format_args!(
+                "whether {host} has an access record that is missing here is not known: {reason}"
+            ));
+        }
+    }
+
+    /// Ask the local daemon and every trusted Node to read the record with `key_id`.
+    fn ask_hosts(&self, key_id: KeyId) -> JoinSet<(String, Notice)> {
+        let mut notices = JoinSet::new();
+        let name = self.owner.config.space_name.clone();
+        let request = SpaceIpcRequest::RefreshAccess {
+            ipc_version: IPC_VERSION_V1,
+            key_id,
+        };
+        let limit = Duration::from_secs(ACCESS_NOTICE_TIMEOUT_SECONDS);
+        if has_local_daemon(name.as_str()) {
+            let (name, request) = (name.clone(), request.clone());
+            notices.spawn(async move {
+                let told = send_local_space_ipc(name.as_str(), &request);
+                let told = tokio::time::timeout(limit, told).await;
+                ("this host".to_owned(), Notice::of_local(told))
+            });
+        }
+        for binding in self.nodes.paired() {
+            let (cfg, name, request) = (self.cfg.clone(), name.clone(), request.clone());
+            notices.spawn(async move {
+                let told = ask_space_on_node(&cfg, &binding, &name, &request);
+                let told = tokio::time::timeout(limit, told).await;
+                (format!("node '{}'", binding.host_id), Notice::of_node(told))
+            });
+        }
+        notices
     }
 
     fn note(&mut self, host: &str, notice: Notice) {
@@ -707,13 +826,22 @@ impl<'a> Command<'a> {
                  replace the session credentials that it received.",
             );
         }
+        if let Some(recovered) = &self.recovered {
+            output::hint(
+                "Every host has lost access. Attach again only those that should have it: nothing \
+                 stored says any more whose access had ended.",
+            );
+            for host in &recovered.hosts {
+                output::hint(format_args!("had access: {}", self.nodes.describe(host)));
+            }
+        }
         if self.left {
             output::hint("The change is in force, but the steps named above are left.");
         }
     }
 }
 
-fn interrupted() -> i32 {
+pub(super) fn interrupted() -> i32 {
     output::hint("interrupted; nothing was changed");
     INTERRUPTED
 }
@@ -786,10 +914,10 @@ fn has_local_daemon(name: &str) -> bool {
 }
 
 /// Why a workspace is not free, and the command or step that frees it.
-fn describe_unreleased(lease: &UnreleasedLease, space: &str) -> String {
+fn describe_unreleased(lease: &UnreleasedLease, space: &str, again: &str) -> String {
     let (workspace, key) = (&lease.workspace, &lease.key);
     let Some(reason) = lease.reason else {
-        return format!("workspace '{workspace}' was not released; repeat the command");
+        return format!("workspace '{workspace}' was not released; {again}");
     };
     let why = format!(
         "the lease of workspace '{workspace}' fails: {}",
@@ -809,7 +937,6 @@ fn describe_unreleased(lease: &UnreleasedLease, space: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use space_core::model::worker::LeaseFailureReason;
 
     fn lease(marked: bool, reason: Option<LeaseFailureReason>) -> String {
         let lease = UnreleasedLease {
@@ -818,7 +945,7 @@ mod tests {
             marked,
             reason,
         };
-        describe_unreleased(&lease, "work")
+        describe_unreleased(&lease, "work", "repeat the command")
     }
 
     #[test]

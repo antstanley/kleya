@@ -88,6 +88,7 @@ struct Tally {
     repaired: u64,
     deleted: u64,
     undone: u64,
+    recovered: u64,
 }
 
 struct World {
@@ -101,6 +102,8 @@ struct World {
     grants: [Option<SpaceGrant>; HOSTS],
     /// What each host has written since it attached the workspace.
     written: [Files; HOSTS],
+    /// Whether the access record was lost everywhere.
+    is_lost: bool,
     rogue: Option<Rogue>,
     rogues: u64,
     truth: Option<VerifiedAccess>,
@@ -153,6 +156,7 @@ impl World {
             lanes: [const { None }; LANES],
             grants,
             written: Default::default(),
+            is_lost: false,
             rogue: None,
             rogues: 0,
             truth: None,
@@ -197,7 +201,7 @@ impl World {
     fn ended_at(&self, grant: &SpaceGrant) -> Option<u64> {
         let token = self.lab.auth.keys.endpoint_token(&grant.member);
         let entries = self.truth.iter().flat_map(|t| &t.record().revocations);
-        let own = entries.filter(|entry| entry.member == token);
+        let own = entries.filter(|entry| entry.concerns(&token));
         let unknown = own.filter(|entry| !grant.revocations.contains(&entry.key_id));
         unknown.map(|entry| entry.revoked_at).min()
     }
@@ -360,6 +364,90 @@ impl World {
                 running.what,
                 self.history()
             );
+        }
+    }
+
+    /// Every copy of the access record is lost, except perhaps that of one host, which nobody can
+    /// reach until the owner has recovered. The owner remembers who had no access any more.
+    async fn lose_and_recover(&mut self) {
+        for lane in 0..LANES {
+            self.finish(lane).await;
+        }
+        if self.truth.is_none() {
+            return;
+        }
+        let removed = self.former_members();
+        let spared = usize::try_from(self.random.below(2 * HOSTS as u64)).unwrap();
+        for host in (0..HOSTS).filter(|host| *host != spared) {
+            Arc::get_mut(&mut self.hosts[host])
+                .unwrap()
+                .lose_record()
+                .await;
+            (self.grants[host], self.saved[host]) = (None, None);
+            self.written[host].clear();
+        }
+        self.lab.lose_records().await;
+        for machine in self.machines.iter_mut().flatten() {
+            machine.copy = None;
+        }
+        (self.truth, self.older) = (None, Vec::new());
+        self.is_lost = true;
+        self.log.push(format!("all is lost, except on {spared}"));
+
+        let owner = self.machines[0].as_mut().unwrap();
+        let recovered = owner.recover_record(&removed).await.unwrap();
+        self.tally.recovered += u64::from(recovered.is_some());
+        if recovered.is_none() {
+            // Nothing in the bucket shows the loss, so the owner ends their access again.
+            for member in &removed {
+                let revoked = Some(member.endpoint_id);
+                owner.publish(revoked, true).await.unwrap();
+            }
+        }
+        self.truth = self.lab.access().await;
+        self.judge_again().await;
+        if spared < HOSTS {
+            self.hosts[spared].poll().await;
+            if !self.hosts[spared].is_active().await {
+                self.run(OWNER, What::Deliver(spared)).await;
+            }
+        }
+        // This also joins what the spared host has put aside.
+        let owner = self.machines[0].as_mut().unwrap();
+        owner.publish(None, true).await.unwrap();
+        self.log.push(format!("the owner recovers: {removed:?}"));
+        self.observe().await;
+        if spared < HOSTS {
+            self.run(spared, What::Poll).await;
+        }
+    }
+
+    /// Members whose last grant has ended, and when.
+    fn former_members(&self) -> Vec<RemovedMember> {
+        let rogue = self.rogue.as_ref().map(|rogue| &rogue.grant);
+        let grants = self.grants.iter().flatten().chain(rogue);
+        let ended = grants.filter_map(|grant| Some((grant.member, self.ended_at(grant)?)));
+        let removed = ended.map(|(endpoint_id, revoked_at)| RemovedMember {
+            endpoint_id,
+            revoked_at,
+        });
+        removed.collect()
+    }
+
+    /// Leases of hosts that were attached again after a revocation count once it is forgotten.
+    async fn judge_again(&mut self) {
+        for index in 0..self.leases.len() {
+            let seen = &self.leases[index];
+            let (lease, at) = (&seen.lease, seen.stored_at);
+            let (counts, late) = (self.counts(lease, at), self.came_too_late(lease, at));
+            let snapshot = lease.root_snapshot;
+            let was_refused = seen.refused_since.is_some();
+            let seen = &mut self.leases[index];
+            seen.refused_since = seen.refused_since.filter(|_| !counts);
+            seen.revoked_since = seen.revoked_since.filter(|_| late);
+            if was_refused && counts && self.lab.files_of(&snapshot).await.is_err() {
+                self.collected.push(snapshot);
+            }
         }
     }
 
@@ -697,6 +785,8 @@ impl World {
             }
             Ok(SpaceIpcResponse::Error { .. }) => {}
             Ok(other) => panic!("{other:?} after {}", self.history()),
+            // The host has a lost record that nothing else shows, and has put it aside.
+            Err(SpaceError::AccessRecordRejected { .. }) if self.is_lost => {}
             Err(err) => self.assert_may_stop(&err),
         }
         if !self.hosts[host].is_active().await {
@@ -1101,7 +1191,10 @@ async fn run_histories(part: u64) {
         running.push(tokio::spawn(async move {
             let _turn = turn;
             let mut world = Box::pin(World::new(seed)).await;
-            for _ in 0..STEPS {
+            for step in 0..STEPS {
+                if step == STEPS / 2 && seed % 4 == 3 {
+                    Box::pin(world.lose_and_recover()).await;
+                }
                 Box::pin(world.step()).await;
             }
             Box::pin(world.settle()).await
@@ -1122,6 +1215,7 @@ async fn run_histories(part: u64) {
         total.repaired += tally.repaired;
         total.deleted += tally.deleted;
         total.undone += tally.undone;
+        total.recovered += tally.recovered;
     }
     assert_eq!(failed, 0, "histories failed");
     if worlds >= WORLDS / PARTS {
@@ -1133,6 +1227,7 @@ async fn run_histories(part: u64) {
             total.repaired,
             total.deleted,
             total.undone,
+            total.recovered,
         ];
         assert!(least.iter().all(|count| *count > 0), "{total:?}");
     }

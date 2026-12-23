@@ -33,7 +33,8 @@ kleya space verify-commit <name> <rev> [--json]
 kleya space sign-commit -Y <sign|verify|check-novalidate|find-principals> [ssh-keygen-args...]
 kleya space exec --ws <ws> <name> -- <program> [arg...]
 kleya space gc <name> [--dry-run]
-kleya space recover <name> [--copied | --ws <ws> [--mark <epoch>:<updated_at>:<root_snapshot>] [--accept-loss]]
+kleya space recover <name> [--copied | --ws <ws> [--mark <epoch>:<updated_at>:<root_snapshot>] [--accept-loss]
+                           | --lost-record [--dry-run] [--revoked <endpoint_id>@<time>]... [--keep <endpoint_id>]...]
 kleya space members <name> [--json]
 kleya space revoke <name> (--node <handle> | --member <endpoint_id>) [--allow-undelivered] [--yes]
 kleya space rotate-keys <name> [--allow-undelivered] [--yes]
@@ -56,6 +57,8 @@ kleya space daemon stop <name> [--force]
 ## Recovery
 
 `kleya space recover` repairs what the rules in ["Authority of stored records"](03-sparse-storage-and-s3.md#authority-of-stored-records) refuse. It uses the root key and `kleya-spaced worker`, so the Space need not be mounted. A repair asks for confirmation, which defaults to no; declining, or having no terminal, exits `10`.
+
+**`kleya space recover <name> --lost-record`** is described in [Replacing a lost access record](#replacing-a-lost-access-record).
 
 **`kleya space recover <name>`** checks every record in the table of ["Authority of stored records"](03-sparse-storage-and-s3.md#authority-of-stored-records) against rules 1 to 5, and compares leases with this host's marks and with those that the access record keeps; a workspace that has a mark and no lease fails. It prints the object key and reason for each failure, up to `RECOVER_FAILURES_MAX` of them and `RECOVER_FAILURE_KEYS_BYTES_MAX` bytes of keys, and the total. The key of a lease holds only a keyed hash, so the worker names its workspace on stderr if the lease can still be opened. Whether a grant is still live does not matter here: the `PeerPresence` that a terminated Node left behind passes if it was written while its grant was live, and not after a revocation. For a record that passes, it also checks the snapshot that the record names. A `WorkspaceLease` or `SliceRoot` fails as `incomplete` unless that snapshot is [complete](03-sparse-storage-and-s3.md#snapshot-commit-and-garbage-collection), and a `QuarantineRecord` fails if the `.snap` object is missing. It does not check `refs/git_lock.sealed` or `grants/current.sealed`. It changes nothing. It exits `0` if every record passes and `1` if any fails.
 
@@ -169,7 +172,7 @@ The record that ends a conflict has the revocations of all the records it replac
 
 1. On every other machine with the root key, run `kleya space members <name>`.
 2. Leave the Space attached on every host that has it, with access to the store, and wait two minutes. Each host reads the access record in that time and stores its own again if the store has an older one, or under `access-held/` if the two are in conflict.
-3. Delete the file and run `kleya space members <name>`. If it reports a conflict, run `kleya space rotate-keys <name>` and then `members` again. If it reports an object as `unknown-key`, a newer record existed and nobody has put it back. What was stored under the keys of that record cannot be opened any more.
+3. Delete the file and run `kleya space members <name>`. If it reports a conflict, run `kleya space rotate-keys <name>` and then `members` again. If it reports an object as `unknown-key`, a newer record existed and nobody has put it back. [Replace the lost record](#replacing-a-lost-access-record) then, which also takes the place of step 4.
 4. Run `kleya space revoke <name> --member <endpoint_id>` for each member that is listed and should have no access. If there was no other machine in step 1 and no attached host in step 2, or step 3 has shown that a record is missing, do it for every member that was ever revoked and not attached again since, whether it is listed or not. If `revoke` stops because of an object reported as `unknown-key`, add `--allow-undelivered`, and afterwards attach again each host that it names.
 
 These steps cannot show that a revocation is missing. Each machine and host puts back only what it has seen itself, and a revocation that none of them has seen leaves no trace unless something was stored under the keys of its record. `kleya space members` does not list a member without a presence or lease, although its grant may count again. If the owner is not sure that one of them had seen the last revocation, only their own record of whom they removed can tell. Revoking a member that is already revoked does no harm.
@@ -181,7 +184,7 @@ A held object that does not verify, or whose name is not the `key_id` in it, is 
 | Reason | Meaning | What to do |
 |---|---|---|
 | `unreadable` | A presence or lease cannot be opened or verified, breaks a rule although its grant is live, or has an ML-KEM-768 key that cannot be used | Attach that host again, or delete the object if no host uses it |
-| `unknown-key` | A presence or lease names a `key_id` that no known record has, so an access record is missing | Repeat after two minutes: a host that has the missing record stores it at its next poll. Otherwise as for `unreadable` |
+| `unknown-key` | A presence or lease names a `key_id` that no known record has, so an access record is missing | Repeat after two minutes: a host that has the missing record stores it at its next poll. If nobody has it any more, [replace it](#replacing-a-lost-access-record) |
 | `no-presence` | A lease names a live member that has no presence | Attach that host again, or unmount the Space there |
 | `over-limit` | There are more than `ACCESS_MEMBERS_MAX` live members | Unmount the Space on hosts that no longer need it |
 
@@ -217,11 +220,85 @@ Hosts that could not be told in step 6 are named on stderr and do not change the
 
 **Several machines with the root key.** Each command that signs a grant or uses domain keys first reads the access record and compares it with the local copy. A machine that is behind therefore catches up in step 1, and of two that publish at the same time one gets its write accepted and the other starts again from the new record. A conflict arises only if an older record was put back, or a record was withheld, in between. Until it is ended, a member that only one of the records revokes may hold the keys of the other. What a machine that has seen neither can do is described under [What this does not do](03-sparse-storage-and-s3.md#access-record-and-key-generations).
 
-**Messages.** `SpaceIpcRequest::RefreshAccess` asks a daemon to read the access record now. It answers `ok` once it has accepted the record with the named `key_id`, or one that replaces it, and has its keys, or has suspended the Space because its grant ended. Otherwise it answers `unauthorized`, with `AccessRecordRejected` for a conflict and `KeysNotDelivered` for missing keys. A host on which the Space is not attached is skipped. The worker answers `access-read` with `access-state`, and `access-replace` with `access-replaced`.
+**Messages.** `SpaceIpcRequest::RefreshAccess` asks a daemon to read the access record now. It answers `ok` once it has accepted the record with the named `key_id`, or one that replaces it, and has its keys, or has suspended the Space because its grant ended. Otherwise it answers `unauthorized`, with `AccessRecordRejected` for a conflict and `KeysNotDelivered` for missing keys. A host on which the Space is not attached is skipped. The worker answers `access-read` with `access-state`, `access-search` with `access-found`, and `access-replace` with `access-replaced`.
 
-A worker request carries the keys of one generation, and `access-read` and `access-replace` also `k_obj_root` of each record in conflict. Before anything else, each request except `init` reads `access.signed`. If that record is not the one the keys belong to, the worker opens nothing, changes nothing and answers `access-changed` with it. `access-read` also reads the held records, and answers `access-changed` with all records that are left if the keys do not cover exactly those. `kleya` verifies each record, applies the table above to them and to its copy, derives the keys and sends the request again. If its own copy is the newer one, it sends an `access-read` with that copy first, which puts the copy back. An `access-replace` carries the keys of the record it is to store. It gets the same answer if the stored record is not the one named by `if_match`, or if a live member has no delivery and `--allow-undelivered` does not cover it. After `ACCESS_ATTEMPTS_MAX` such answers a command exits `74`.
+A worker request carries the keys of one generation, and `access-read`, `access-search` and `access-replace` also `k_obj_root` of each record in conflict. `access-search` also carries `k_obj_root` of the generations that it is to test. Before anything else, each request except `init` reads `access.signed`. If that record is not the one the keys belong to, the worker opens nothing, changes nothing and answers `access-changed` with it. `access-read` also reads the held records, and answers `access-changed` with all records that are left if the keys do not cover exactly those. `kleya` verifies each record, applies the table above to them and to its copy, derives the keys and sends the request again. If its own copy is the newer one, it sends an `access-read` with that copy first, which puts the copy back. An `access-replace` carries the keys of the record it is to store. It gets the same answer if the stored record is not the one named by `if_match`, or if a live member has no delivery and `--allow-undelivered` does not cover it. After `ACCESS_ATTEMPTS_MAX` such answers a command exits `74`.
 
 **Nothing is repeated after a change.** `access-changed` means that the request has stored and deleted nothing except to put a known access record back. If a worker meets a newer access record after it has stored or deleted anything else, it stops and says what it has done: `access-replace` with `access-replaced` and the workspaces left under `unreleased`, `gc` with `GcStopped` and the number of deletions, and `recover-lease` with `io`.
+
+---
+
+## Replacing a lost access record
+
+If the bucket, every machine with the root key and every host have lost the newest access record, no known record lists its `key_id`, and what was stored under it does not open. The Master Key derives the keys of every generation from the `key_id` alone, and each object names the one that sealed it. **`kleya space recover <name> --lost-record`** finds those generations and publishes one record that replaces them and everything that is still known. It needs the root key and a terminal. There is no `--yes`.
+
+The revocations in the lost record cannot be found again. **The new record therefore ends every grant that was given before it.** Every host has to be attached again, and only the owner knows which ones should be.
+
+Before it is run, everyone who may still have the record puts it back:
+
+1. Leave the Space attached on every host that has it, with access to the store, and wait two minutes. Run `kleya space members <name>` on every other machine with the root key.
+2. Run the command with `--dry-run`. If it finds nothing lost, a holder has put the record back.
+3. Unmount the Space on every host, so that its edits are stored.
+4. Run the command with a `--keep` or a `--revoked` for each host that it asks about, repair each workspace that it names with `kleya space recover <name> --ws <ws>`, and attach the hosts again.
+
+| Step | If it stops here |
+|---|---|
+| 1. **Ask** the local daemon and every `paired` Node with `RefreshAccess` to read the access record, and to put theirs back. One that gives no answer is named on stderr | Nothing has changed, except that a known record may be back |
+| 2. **Read and join** the known records as every command with the root key does, which also puts back a newer local copy. Records in conflict are joined, unless there are more than `ACCESS_BRANCHES_MAX` | As in step 1 |
+| 3. **Search.** The worker reads which `key_id` each object names, in every kind of object that has one: sealed records, `grants/current.sealed`, `.snap` and `.spack`. For the IDs that no known record lists, `kleya` derives the object keys, and the worker tries the objects of each ID until one opens. Before it reads anything it asks the store for its time; every grant will end at the last second before that | Nothing has changed |
+| 4. **Show** what was found (see below). `--dry-run` ends here. If a host is undecided, the command stops with exit `2`. Otherwise it asks | Nothing has changed |
+| 5. **Search again.** If the known records, the generations that open, the leases or the hosts to decide about are no longer those that were shown, show them again and ask again, up to `ACCESS_ATTEMPTS_MAX` times | Nothing has changed |
+| 6. **Sign, store and release** as in steps 2 to 6 of [Revoking access and rotating keys](#revoking-access-and-rotating-keys), with the same conditions on the write. The record has no deliveries, because no grant is live under it. `replaces` ends with the found generations, the oldest first | As there. A repeated command finds nothing lost, and `kleya space rotate-keys` finishes what is left |
+
+**What counts as a generation.** Only one of which an object opens with the keys that the Master Key gives for it. Whoever can write to the bucket can store objects that name any ID, but cannot make one open. An ID of which nothing opens is shown as `unopened`, is left out of the new record and uses up no generation. Every object of an ID is tried before it is given up, so objects that do not open cannot hide one that does. At most `ACCESS_UNLISTED_MAX` unlisted IDs are tested, the oldest first. If there are more, the command changes nothing and exits `2`, because a real one may be among the others. It lists the key of every object of the tested IDs that do not open, up to `ACCESS_UNOPENED_KEYS_BYTES_MAX` bytes of keys. The way out is to remove the bucket access of whoever stored them, to delete the listed objects and to repeat the command until the message is gone. A snapshot, packlet or record listed there opens with no key of the Space, so nothing that can be read is deleted. Objects are read `RECOVER_READS_MAX` at a time, snapshots one at a time, and each only up to the size limit of its kind.
+
+**What is shown.** On stdout, one line for each generation, object of an unopened generation, unreadable object, lease, shared root, undecided host and host:
+
+```text
+lost generation=5c1e… objects=214 first=2026-12-20T09:15:02Z last=2026-12-22T17:40:11Z key=snapshots/ab….snap
+unopened generation=ffee… objects=1 first=2026-12-22T18:02:40Z last=2026-12-22T18:02:40Z key=quarantine/cd….sealed
+lease workspace=agent-1 writer=3f9c…e1 node=dev stored=2026-12-22T17:40:11Z epoch=7 snapshot=91b5… result=passes key=leases/ws-….sealed
+undecided writer=8a02…7c node=- records=2 last=2026-12-19T08:30:00Z key=commits/certs/….sealed
+host endpoint=3f9c…e1 node=dev
+recover lost=1 unopened=1 unreadable=0 writings=1 hosts=1 undecided=1
+```
+
+`result` is `passes` or the reason why the lease will not count. It is judged as it will be under the new record, by the rules, the marks of this machine and the marks in `details` of the known records. A writer is named only if its signature and grant verify. `writer=owner` is a command on a machine with the root key: the member in the grant that it signs for itself starts with `COMMAND_MEMBER_TAG`, and no host is given a grant for such an ID. Only a lease under the key of its own workspace is described; a copy under another key is listed like one that cannot be read. At most `ACCESS_WRITINGS_MAX` leases and shared roots are listed, and of those that cannot be read, which come last, at most `RECOVER_FAILURE_KEYS_BYTES_MAX` bytes of keys. If more than `ACCESS_WRITINGS_MAX` can be read, the command stops with exit `2`.
+
+**What former members have stored.** A member whose revocation is lost may have stored something after it, and the new record cannot tell that from what a remaining member stored. **The command therefore does nothing until the owner has decided about each host of which that is possible.** The worker reads every lease, shared root, quarantine record, operation head, commit certificate and `refs/git_refs.snap` that will count under the new record. A host that signed one of them is undecided, unless it is shown to have had access until the end: exactly one generation is lost, and the host has stored a record or its presence under the keys of that generation, with a grant that does not name that generation as a revocation. A member that the lost record revoked never had those keys. If several generations are lost, their order cannot be proven, because whoever can write to the bucket can change the store's time of an object by copying it. Then every such host is undecided. The owner gives one of two options for each:
+
+- **`--keep <endpoint_id>`**: the host had access whenever it stored something, so all of it counts. It gives the host no access.
+- **`--revoked <endpoint_id>@<time>`** restates a lost revocation, at most `ACCESS_REMOVED_MAX` times, with the time in Unix seconds or as in `2026-12-22T17:40:11Z`. It adds an entry with that `revoked_at`, so that everything the host stored later fails as `revoked`. A time that is not before the search is refused. It can also be given for a host that the command does not ask about.
+
+The same ID with both options is refused with exit `2`. No option covers all hosts at once. For each undecided host stderr names its newest record and both options. If a lease of that host is of an older generation although a newer one was in use for longer than `RECORD_PUT_TIMEOUT_SECONDS`, stderr says so and proposes the time when the newer one began: a member with access stores under the current keys. A workspace whose lease fails is named after the change, and `kleya space recover <name> --ws <ws>` repairs it as usual.
+
+What is stored after the last search began was not shown to the owner. It fails as `revoked`, whoever stored it.
+
+```text
+replace the lost access records of 1 key generation of Space 'work'? Every host loses access, and its edits that are not stored, until you attach it again. What hosts have stored so far counts, except what those given with --revoked stored after their time. Whom you had revoked is not known any more. Do this only if no host and no other machine with the root key has the records any more. [y/N]
+recovered 1 lost key generation of Space 'work' (key generation 4)
+released workspace 'agent-1'
+```
+
+**A holder that appears later.** A host or machine whose copy is one of the replaced records accepts the new one like any newer record. If its copy is of a generation that no object named, the two are in conflict. The host then goes by the revocations of both, so its old grant has ended all the same, and `kleya space rotate-keys` ends the conflict. The lost revocations are then known again.
+
+| Outcome | Exit |
+|---|---|
+| The new record is in force and nothing is left, or no generation is lost and no ID is unopened | `0` |
+| With `--dry-run`, a generation is lost. Without a lost generation, an ID is unopened or a member without access still holds a workspace. In force, but a step is left, as for `revoke` | `1` |
+| A host is undecided, too many unlisted IDs, too many leases, a `--revoked` time that is not before the search, more records in conflict than one can replace, no room for the found generations within `KEY_GENERATIONS_MAX` or for the entries within `ACCESS_REVOCATIONS_MAX`, and what gives `2` for `revoke` | `2` |
+| Declined, or no terminal | `10` |
+| The store failed, the bucket changed during each attempt, or it is unknown whether the record is in force | `74` |
+| SIGINT before the record is stored | `130` |
+
+**What this cannot do.**
+
+- It cannot show the loss of a record under which nothing was stored. That can also be a record that followed the lost generations that were found: a host that it revoked is then not asked about. The owner has to give `--revoked` for every revocation that they remember. If a revocation may be lost and the command finds nothing, run `kleya space revoke <name> --member <endpoint_id>` for each member that should have no access.
+- It cannot tell a host that a remaining member has helped with the newest keys from one that had access.
+- It cannot replace the lost generations if the Space would then have more than `KEY_GENERATIONS_MAX`. What was stored under them stays unreadable.
+- It does not know when a lost revocation was made. The owner's notes, or a host that has the record, are the only source.
+- An object that names a known generation and does not open is not reported here. `kleya space recover <name>` without options finds it if it is a record.
+- A host that cannot reach the store goes on with what it has until its grant expires, as after `revoke`.
 
 ---
 
@@ -231,7 +308,7 @@ A worker request carries the keys of one generation, and `access-read` and `acce
 
 - `kleya-spaced` is installed beside `kleya` (or in `capabilities.bin_dir`) once `kleya cap enable spaces` has been run.
 - One read of the access record a minute for each attached host is an acceptable cost. It is about 43,000 requests a month.
-- The rules for the order of access records were checked by an exhaustive search, within small bounds, of the events on two machines with the root key and three members. The search treats signatures and encryption as perfect and leaves out damaged copies on a machine's own disk.
+- The rules for the order of access records were checked by an exhaustive search, within small bounds, of the events on two machines with the root key and three members, including the loss of every copy and the return of one. The search treats signatures and encryption as perfect and leaves out damaged copies on a machine's own disk.
 
 **Decisions**
 
@@ -244,6 +321,10 @@ A worker request carries the keys of one generation, and `access-read` and `acce
 - *Repair one workspace at a time.* **The plain check finds damage in the whole Space, and `--ws` repairs one lease.** Each repair fences the host that holds the workspace, so it should be a decision for each.
 - *One command for both.* **`kleya space revoke` always changes the keys.** An owner who revokes a member expects it to be shut out of new content too, and the rotation adds no request.
 - *Go on when records are in conflict.* **`revoke` and `rotate-keys` end the conflict themselves.** An urgent revocation must not wait for another command. All other commands stop, because they would choose one of the records without the owner knowing.
+- *An option of `recover` for a lost record.* **No other command recovers one by itself.** The recovery gives up what the lost record said about revoked members, and only the owner can judge that. A command that did it silently would let anyone who removes the record also remove its revocations.
+- *Search with the keys in two steps.* **The worker reports key IDs, and `kleya` derives their keys.** The Master Key never leaves `kleya`, and the worker gets only the object keys that it is to test.
+- *Opening is the only proof.* **A key ID in the header of an object counts for nothing.** Whoever can write to the bucket can put any ID there. Only a holder of the keys can store something that opens.
+- *The owner decides about each host that may have lost access.* **Neither count nor refuse its records in silence.** Counting them could give effect to what a revoked member stored. Refusing them would refuse the work of remaining members too. Nothing stored can tell the two apart, except the keys of the only lost record.
 - *Do not revoke grants one by one.* **Name the member.** The owner has no list of issued grants, a refreshed grant would escape a list of digests, and comparing issue times would trust the clocks of several machines.
 - *Let any host repair the record.* **A host that holds a newer record stores it again.** The root signature makes the source unimportant, and hosts that come later then see the current state.
 - *Deliver keys through the store.* **Do not require the operator to reach each host.** Agents are often offline or behind a `kleyad` that the operator's machine cannot reach at that moment.

@@ -528,7 +528,7 @@ impl Lab {
             apply,
         };
         let store = Arc::clone(line) as Arc<dyn ObjectStore>;
-        execute_worker(request, Some(store), state).await
+        Box::pin(execute_worker(request, Some(store), state)).await
     }
 
     async fn ask(&self, options: Options, apply: Option<ConfirmedPlan>) -> Result<WorkerResponse> {

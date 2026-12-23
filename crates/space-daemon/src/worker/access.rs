@@ -47,16 +47,16 @@ pub(super) struct AccessContext<'a> {
     config: &'a SpaceConfig,
     subkeys: &'a AttachSubkeys,
     /// `subkeys`, and the generation of each record in the request.
-    keys: SpaceDomainKeys,
-    branch_ids: Vec<KeyId>,
-    store: Arc<dyn ObjectStore>,
+    pub(super) keys: SpaceDomainKeys,
+    pub(super) branch_ids: Vec<KeyId>,
+    pub(super) store: Arc<dyn ObjectStore>,
     state_dir: &'a Path,
 }
 
 /// The records in the store.
-struct StoredRecords {
-    access: StoredAccess,
-    held: Vec<VerifiedAccess>,
+pub(super) struct StoredRecords {
+    pub(super) access: StoredAccess,
+    pub(super) held: Vec<VerifiedAccess>,
     store_time: u64,
 }
 
@@ -69,12 +69,8 @@ impl<'a> AccessContext<'a> {
         state_dir: &'a Path,
     ) -> Result<Self> {
         check_root_key(config, subkeys)?;
-        let mut generations = GenerationKeys::new();
-        for branch in branches {
-            generations.insert(branch.key_id, decode_branch(branch)?);
-        }
         let mut keys = subkeys.domain_keys.clone();
-        keys.add_generations(generations);
+        keys.add_generations(decode_branches(branches)?);
         Ok(Self {
             config,
             subkeys,
@@ -85,12 +81,15 @@ impl<'a> AccessContext<'a> {
         })
     }
 
-    fn verify(&self, record: SpaceAccess) -> Result<VerifiedAccess> {
+    pub(super) fn verify(&self, record: SpaceAccess) -> Result<VerifiedAccess> {
         VerifiedAccess::verify(record, &self.config.space_id, &self.subkeys.root_public_key)
     }
 
     /// Read `access.signed`, and the held records that neither it nor `copy` replaces.
-    async fn read_records(&self, copy: Option<&VerifiedAccess>) -> Result<StoredRecords> {
+    pub(super) async fn read_records(
+        &self,
+        copy: Option<&VerifiedAccess>,
+    ) -> Result<StoredRecords> {
         let store = self.store.as_ref();
         let (id, root) = (&self.config.space_id, &self.subkeys.root_public_key);
         let reply = store.get_if_changed(s3_keys::access(), None).await?;
@@ -177,19 +176,22 @@ impl<'a> AccessContext<'a> {
     }
 
     /// `keys` hold every generation, because `space.manifest` may be of any.
-    async fn store_copies(&self, keys: &SpaceDomainKeys) -> Result<Vec<StoreCopyWindow>> {
+    pub(super) async fn store_copies(
+        &self,
+        keys: &SpaceDomainKeys,
+    ) -> Result<Vec<StoreCopyWindow>> {
         let id = &self.config.space_id;
         let manifest = read_manifest(self.store.as_ref(), keys, id).await?;
         Ok(manifest.map_or_else(Vec::new, |stored| stored.manifest.store_copies))
     }
 
-    fn marks(&self, kept: Vec<AccessLease>) -> Result<JointMarks> {
+    pub(super) fn marks(&self, kept: Vec<AccessLease>) -> Result<JointMarks> {
         let (space, id) = (&self.config.space_name, self.config.space_id);
         let host = LeaseMarksFile::open_read_only(self.state_dir, space, id, &self.keys)?;
         Ok(JointMarks::new(host, kept))
     }
 
-    fn authority<'b>(
+    pub(super) fn authority<'b>(
         &'b self,
         keys: &'b SpaceDomainKeys,
         store_copies: &'b [StoreCopyWindow],
@@ -204,6 +206,12 @@ impl<'a> AccessContext<'a> {
             access,
         }
     }
+}
+
+/// The keys that a request carries.
+pub(super) fn decode_branches(branches: &[BranchKey]) -> Result<GenerationKeys> {
+    let decode = |branch: &BranchKey| Ok((branch.key_id, decode_branch(branch)?));
+    branches.iter().map(decode).collect()
 }
 
 fn decode_branch(branch: &BranchKey) -> Result<Zeroizing<[u8; AEAD_KEY_BYTES]>> {
@@ -234,7 +242,7 @@ fn too_many_held(count: usize, ignored: &[String]) -> SpaceError {
 }
 
 /// The answer to a request that the store has overtaken, or whose keys are not enough.
-fn access_changed(heads: &AccessHeads) -> WorkerResponse {
+pub(super) fn access_changed(heads: &AccessHeads) -> WorkerResponse {
     let records = heads.records().iter();
     WorkerResponse::AccessChanged {
         records: records.map(|record| record.record().clone()).collect(),
@@ -324,7 +332,7 @@ fn has_ended_holder(
 
 /// Last good leases for the details of the next record: of every workspace that a member
 /// without access holds, and those kept so far whose workspace has no better lease yet.
-fn leases_to_keep(
+pub(super) fn leases_to_keep(
     authority: &RecordAuthority<'_>,
     marks: &JointMarks,
     leases: &[SurveyedLease],
@@ -450,11 +458,15 @@ impl<'a> Publisher<'a> {
         })
     }
 
-    /// Token of the member that this record revokes, if it revokes one.
+    /// Token of the member that this record revokes, if it revokes one. A record that ends every
+    /// grant needs none: there is no grant yet that it does not end.
     fn revoked(&self) -> Option<EndpointToken> {
-        let entries = &self.record.record().revocations;
-        let new = entries.iter().find(|e| e.key_id == self.record.key_id());
-        new.map(|entry| entry.member)
+        let entries = self.record.record().revocations.iter();
+        let mut new = entries.filter(|entry| entry.key_id == self.record.key_id());
+        if new.clone().any(|entry| entry.member.is_none()) {
+            return None;
+        }
+        new.next().and_then(|entry| entry.member)
     }
 
     /// Look at every member and lease while `access.signed` has `etag`.
@@ -605,7 +617,7 @@ impl<'a> Publisher<'a> {
             reason: err.to_string(),
         })?;
         let current = current.record();
-        let etag = lease.etag.clone().ok_or(SpaceError::AccessChanged)?;
+        let stored = lease.stored.as_ref().ok_or(SpaceError::AccessChanged)?;
         let epoch = current.epoch.checked_add(1);
         let epoch = epoch.ok_or_else(|| SpaceError::Validation {
             reason: "workspace lease epoch overflow".into(),
@@ -619,7 +631,7 @@ impl<'a> Publisher<'a> {
             vcs: current.vcs,
             root_snapshot: current.root_snapshot,
             replaced: Some(current),
-            condition: space_core::ports::PutCondition::IfMatch(etag),
+            condition: space_core::ports::PutCondition::IfMatch(stored.etag.clone()),
         };
         let grant = Some(lock.grant.clone());
         let written = leases.publish_recovered(signer, grant, recovered).await?;

@@ -432,6 +432,53 @@ async fn records_in_conflict_do_not_hold_up_the_node() {
     bench.machine.run(&["members", "alpha"]).await.exits(0);
 }
 
+/// While the access record is lost, nobody can say whether the Node has access. The record that
+/// replaces it ends the Node's access, until the Node is attached again.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_lost_access_record_leaves_the_node_unchecked_until_it_is_replaced() {
+    let mut scene = Scene::new(Core::Tells, &[]).await;
+    let bench = &scene.spaces[0];
+    bench.other_machine().run(&ROTATE).await.exits(0);
+    let lost = bench.state().await.key_id();
+    bench.announce(&scene.node[0], lost).await;
+    bench.lose_record().await;
+    let options = ["--spaces", "--json"];
+
+    let (data, _) = document(&scene.run(&options).await.exits(1));
+    let [space] = data.spaces.as_deref().unwrap() else {
+        panic!("expected one Space, got {data:?}");
+    };
+    assert_eq!(space.outcome, Outcome::Unchecked);
+    assert!(space.reason.as_ref().unwrap().contains("unknown-key at"));
+    assert!(bench.record().await.is_none());
+
+    bench.clock.advance(5);
+    let recover = ["recover", "alpha", "--lost-record"];
+    let out = scene.machine().run_with(&recover, "y\n").await.exits(0);
+    // The handle of a revoked Node still gives its endpoint a name.
+    let had = format!("had access: {} (node '{NODE}')", scene.node[0].endpoint);
+    assert!(out.stderr.contains(&had), "{out:#?}");
+    for member in [&scene.node[0], &scene.others[0]] {
+        assert!(bench.is_ended(member).await);
+    }
+    let recovered = bench.record().await.unwrap();
+    let (_, spaces) = document(&scene.run(&options).await.exits(0));
+    assert_eq!(spaces, [("alpha".to_owned(), Outcome::NotListed)]);
+    assert_eq!(bench.record().await.unwrap(), recovered);
+
+    // The entry for everybody does not hide a later grant.
+    bench.clock.advance(1);
+    for member in [&mut scene.node[0], &mut scene.others[0]] {
+        bench.attach(member).await;
+    }
+    let out = scene.run(&options).await.exits(0);
+    let (_, spaces) = document(&out);
+    assert_eq!(spaces, [("alpha".to_owned(), Outcome::Revoked)]);
+    assert!(out.stderr.contains("new keys for 1 member"), "{out:#?}");
+    assert!(bench.is_ended(&scene.node[0]).await);
+    assert!(bench.is_served(&scene.others[0]).await);
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_node_without_a_known_endpoint_is_looked_for_nowhere() {
     for (core, code) in [(Core::Unpaired, 2), (Core::Fails, 74)] {

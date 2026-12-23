@@ -19,14 +19,15 @@ use space_core::{
     fakes::first_access,
     limits::{
         ACCESS_BRANCHES_MAX, ACCESS_LEASES_MAX, ACCESS_MEMBERS_MAX, ACCESS_RECORD_BYTES_MAX,
-        CONTROL_FRAME_BYTES_MAX, IPC_VERSION_V1, KEY_GENERATIONS_MAX,
+        ACCESS_REMOVED_MAX, ACCESS_REVOCATIONS_MAX, ACCESS_UNLISTED_MAX, CONTROL_FRAME_BYTES_MAX,
+        IPC_VERSION_V1, KEY_GENERATIONS_MAX,
     },
     merkle::{decode_snapshot, encode_snapshot, hash_directory, SnapshotBundle},
     model::{
         worker::{WorkerLockAuthority, WorkerRequest, WorkerResponse, WORKER_REQUEST_BYTES_MAX},
         AccessDetails, AccessLease, Blake3Digest, BranchKey, GrantRole, IrohEndpointId, KeyId,
-        KeyStoreKind, LeaseMark, MemberRevocation, SliceKind, SpaceAccess, SpaceConfig, SpaceGrant,
-        SpaceIpcRequest, SpaceName, UndeliveredReason, WorkspaceName,
+        KeyStoreKind, LeaseMark, MemberRevocation, RemovedMember, SliceKind, SpaceAccess,
+        SpaceConfig, SpaceGrant, SpaceIpcRequest, SpaceName, UndeliveredReason, WorkspaceName,
     },
     packlet::{decode_full_packlet, PackletBuilder},
     ports::PutCondition,
@@ -629,6 +630,26 @@ fn assert_messages_fit(
         key_id: id(n),
         k_obj_root_b64: "k".repeat(44),
     });
+    let candidates = (0..ACCESS_UNLISTED_MAX).map(|n| BranchKey {
+        key_id: id(n),
+        k_obj_root_b64: "k".repeat(44),
+    });
+    let removed = (0..ACCESS_REMOVED_MAX).map(|n| RemovedMember {
+        endpoint_id: IrohEndpointId::from_bytes([u8::try_from(n).unwrap(); 32]),
+        revoked_at: u64::MAX,
+    });
+    let search = WorkerRequest::AccessSearch {
+        config: config.clone(),
+        subkeys: Box::new(subkeys.clone()),
+        branches: branches.clone().collect(),
+        copy: Some(Box::new(largest.clone())),
+        candidates: candidates.collect(),
+        removed: removed.collect(),
+    };
+    search.validate().unwrap();
+    let bytes = serde_json::to_vec(&search).unwrap().len() + rest;
+    assert!(bytes < WORKER_REQUEST_BYTES_MAX, "{bytes}");
+
     let replace = WorkerRequest::AccessReplace {
         config,
         subkeys: Box::new(subkeys),
@@ -688,10 +709,14 @@ fn the_shape_has_a_limit_for_each_list_and_the_largest_record_fits() {
             .collect();
         let entries = 0..revocations;
         record.revocations = entries
-            .map(|n| MemberRevocation {
-                member: token(n),
-                key_id: record.replaces.get(n).copied().unwrap_or(record.key_id),
-                revoked_at: u64::MAX,
+            .map(|n| {
+                // As many as a record can have come from one recovery after another.
+                let of_record = record.replaces.get(n + 1).copied();
+                MemberRevocation {
+                    member: (n != older - 1).then(|| token(n)),
+                    key_id: of_record.unwrap_or(record.key_id),
+                    revoked_at: u64::MAX,
+                }
             })
             .collect();
         let delivery = small.deliveries[0].clone();
@@ -701,7 +726,7 @@ fn the_shape_has_a_limit_for_each_list_and_the_largest_record_fits() {
         }
         record
     };
-    let largest = build(older, older, ACCESS_MEMBERS_MAX);
+    let largest = build(older, ACCESS_REVOCATIONS_MAX, ACCESS_MEMBERS_MAX);
     largest.validate_shape().unwrap();
     // The details here have one older key; the rest of the 255 take 47 bytes each, and a third
     // more in base64.
@@ -711,7 +736,7 @@ fn the_shape_has_a_limit_for_each_list_and_the_largest_record_fits() {
     assert_messages_fit(&root, &member, &largest, rest);
     for (replaces, revocations, deliveries) in [
         (older + 1, 1, 1),
-        (older, older + 1, 1),
+        (older, ACCESS_REVOCATIONS_MAX + 1, 1),
         (1, 1, ACCESS_MEMBERS_MAX + 1),
     ] {
         assert!(build(replaces, revocations, deliveries)

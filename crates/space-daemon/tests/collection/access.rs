@@ -3,19 +3,22 @@
 use super::*;
 use crate::build_attach_request_of;
 use space_core::{
-    access::{AccessChange, AccessHeads, AccessReading, NextAccess, VerifiedAccess},
+    access::{
+        AccessChange, AccessHeads, AccessReading, AccessRecovery, NextAccess, VerifiedAccess,
+    },
     authority::PEER_PRESENCE_AAD,
     crypto::{member_keys_digest, sign_peer_presence, MlKem768KeyPair},
     limits::{ACCESS_ATTEMPTS_MAX, ACCESS_MEMBERS_MAX, ACCESS_POLL_SECONDS},
     model::{
-        worker::UnreleasedLease, BranchKey, PeerPresence, SpaceAccess, SpaceGrant,
-        UndeliveredReason,
+        worker::UnreleasedLease, AccessFound, BranchKey, GenerationProof, PeerPresence,
+        RemovedMember, SpaceAccess, SpaceGrant, StoredWriting, UndeliveredReason,
     },
     ports::LeaseMarkStore as _,
 };
 use space_daemon::access::{AccessFollower, AccessSource};
 
 mod late;
+mod lost;
 mod orders;
 mod publish;
 mod store;
@@ -85,11 +88,15 @@ impl Machine {
 
     fn branches(&self, heads: &AccessHeads) -> Vec<BranchKey> {
         let ids = heads.records().iter().map(VerifiedAccess::key_id);
-        ids.map(|key_id| BranchKey {
-            key_id,
-            k_obj_root_b64: B64.encode(self.keys(key_id).k_obj_root),
-        })
-        .collect()
+        self.object_keys(&ids.collect::<Vec<_>>())
+    }
+
+    fn object_keys(&self, generations: &[KeyId]) -> Vec<BranchKey> {
+        let keys = generations.iter().map(|key_id| BranchKey {
+            key_id: *key_id,
+            k_obj_root_b64: B64.encode(self.keys(*key_id).k_obj_root),
+        });
+        keys.collect()
     }
 
     fn join(&self, records: Vec<SpaceAccess>) -> AccessHeads {
@@ -105,7 +112,7 @@ impl Machine {
 
     async fn ask(&self, request: WorkerRequest) -> Result<WorkerResponse> {
         let store = Arc::clone(&self.line) as Arc<dyn ObjectStore>;
-        execute_worker(request, Some(store), self.state.path()).await
+        Box::pin(execute_worker(request, Some(store), self.state.path())).await
     }
 
     fn save_single(&mut self, heads: &AccessHeads) {
@@ -186,6 +193,68 @@ impl Machine {
             }
         }
         Ok(Ending::Overtaken)
+    }
+
+    /// What `recover --lost-record` shows, with every unlisted generation tested.
+    pub(super) async fn search(
+        &mut self,
+        removed: &[RemovedMember],
+    ) -> Result<(AccessHeads, AccessFound)> {
+        let mut candidates = Vec::new();
+        // What the store received in the second in which the search begins does not count.
+        self.lab.clock.advance(1);
+        for _ in 0..ACCESS_ATTEMPTS_MAX {
+            let (heads, _) = self.read(false, None).await?;
+            let copy = self.copy.as_ref();
+            let request = WorkerRequest::AccessSearch {
+                config: Box::new(self.lab.auth.config.clone()),
+                subkeys: self.subkeys(copy.map_or(KeyId::FIRST, VerifiedAccess::key_id)),
+                branches: self.branches(&heads),
+                copy: copy.map(|copy| Box::new(copy.record().clone())),
+                candidates: self.object_keys(&candidates),
+                removed: removed.to_vec(),
+            };
+            let found = match self.ask(request).await? {
+                WorkerResponse::AccessFound(found) => *found,
+                WorkerResponse::AccessChanged { .. } => continue,
+                other => panic!("expected access-found, got {other:?}"),
+            };
+            candidates = found.unlisted.iter().map(|found| found.key_id).collect();
+            let mut unlisted = found.unlisted.iter();
+            if unlisted.all(|found| found.proof != GenerationProof::Untested) {
+                return Ok((heads, found));
+            }
+        }
+        Err(SpaceError::AccessChanged)
+    }
+
+    /// `recover --lost-record`, with an operator who agrees at once. Nothing if nothing is lost.
+    pub(super) async fn recover_record(
+        &mut self,
+        removed: &[RemovedMember],
+    ) -> Result<Option<Ending>> {
+        for _ in 0..ACCESS_ATTEMPTS_MAX {
+            let (heads, found) = self.search(removed).await?;
+            let lost = found.proven();
+            if lost.is_empty() {
+                return Ok(None);
+            }
+            let recovery = AccessRecovery {
+                found: &lost,
+                removed,
+            };
+            let (id, master) = (self.lab.auth.config.space_id, &self.lab.master);
+            let reading = &found.reading;
+            let next = NextAccess::prepare_recovery(id, master, &heads, reading, recovery)?;
+            let record = next.sign(&self.lab.auth.root)?;
+            self.see(record.key_id());
+            let replaced = self.replace(&heads, reading, &record, true).await?;
+            if let report @ WorkerResponse::AccessReplaced { .. } = replaced {
+                self.copy = Some(record.clone());
+                return Ok(Some(Ending::InForce(record, Box::new(report))));
+            }
+        }
+        Ok(Some(Ending::Overtaken))
     }
 
     /// Let the test look into objects of the generation `key_id`.
@@ -386,7 +455,7 @@ impl Lab {
             let token = keys.endpoint_token(&grant.member);
             let ended = revocations
                 .iter()
-                .any(|entry| entry.member == token && !grant.revocations.contains(&entry.key_id));
+                .any(|entry| entry.concerns(&token) && !grant.revocations.contains(&entry.key_id));
             let encaps_key = &presence.mlkem768_encaps_key_b64;
             let digest = member_keys_digest(&grant.member_public_key, encaps_key).unwrap();
             let mut deliveries = record.record().deliveries.iter();
@@ -400,7 +469,27 @@ impl Lab {
     }
 }
 
+impl Lab {
+    /// The bucket loses every access record.
+    pub(super) async fn lose_records(&self) {
+        self.delete(s3_keys::access()).await;
+        for key in self.keys(s3_keys::ACCESS_HELD_PREFIX).await {
+            self.delete(&key).await;
+        }
+    }
+}
+
 impl Host {
+    /// The host loses its access record, which only a daemon that does not run can.
+    pub(super) async fn lose_record(&mut self) {
+        self.crash().await;
+        let copy = self.node.state_dir().join("alpha/access.signed");
+        if let Err(err) = std::fs::remove_file(copy) {
+            assert_eq!(err.kind(), std::io::ErrorKind::NotFound);
+        }
+        self.spawn();
+    }
+
     pub(super) fn endpoint(&self) -> IrohEndpointId {
         self.node.kleyad.endpoint_id
     }

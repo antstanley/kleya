@@ -4,8 +4,8 @@
 //! [`NextAccess`]. Signatures, object encryption and the store are replaced by tags.
 
 use super::{
-    verified::BY_LENGTH, AccessChange, AccessHeads, AccessReading, AccessState, AccessStep,
-    LiveMembers, MemberFinding, NextAccess, StoredAccess, VerifiedAccess,
+    verified::BY_LENGTH, AccessChange, AccessHeads, AccessReading, AccessRecovery, AccessState,
+    AccessStep, LiveMembers, MemberFinding, NextAccess, StoredAccess, VerifiedAccess,
 };
 use crate::{
     authority::RecordAuthority,
@@ -15,8 +15,8 @@ use crate::{
     },
     fakes::first_access,
     model::{
-        AccessMember, Blake3Digest, EndpointToken, GrantRole, IrohEndpointId, KeyId, SpaceGrant,
-        SpaceName, UndeliveredMember, UndeliveredReason,
+        AccessMember, Blake3Digest, EndpointToken, GrantRole, IrohEndpointId, KeyId,
+        MemberRevocation, SpaceGrant, SpaceName, UndeliveredMember, UndeliveredReason,
     },
 };
 use std::{
@@ -30,6 +30,12 @@ const NOW: u64 = 1_760_000_000;
 const MEMBERS: usize = 3;
 const REVOKED: usize = 2;
 const ATTEMPTS: u8 = 2;
+/// `kleya space recover --lost-record`.
+const RECOVERY: Order = Order {
+    revokes: false,
+    allows: true,
+    recovers: true,
+};
 
 /// A generation: 0 is the first, and `n` that of record `n - 1`.
 type Generation = u16;
@@ -63,6 +69,8 @@ struct Host {
 struct Order {
     revokes: bool,
     allows: bool,
+    /// Replaces the records that are lost, and does neither of the others.
+    recovers: bool,
 }
 
 /// Where a machine is in its command. Each step is one or more requests that change nothing, and
@@ -97,6 +105,8 @@ struct World {
     held: Vec<Generation>,
     /// Every record that was ever in the slot, which someone may put back.
     published: Vec<Generation>,
+    /// Generations under which something is stored that stays, in order.
+    used: Vec<Generation>,
     /// A write whose answer the machine no longer waits for.
     late: Option<(Generation, Slot)>,
     presences: [Option<Presence>; MEMBERS],
@@ -106,6 +116,9 @@ struct World {
     acts: u8,
     stops: u8,
     losses: u8,
+    disasters: u8,
+    /// Whether every copy was lost before.
+    is_struck: bool,
     reattached: usize,
     apart: bool,
 }
@@ -117,13 +130,22 @@ struct Bounds {
     acts: u8,
     stops: u8,
     losses: u8,
+    /// How often every copy of the access record can be lost.
+    disasters: u8,
     /// Member that may be attached again while commands run.
     reattached: usize,
     /// Commands run one after the other, and nobody else changes presences.
     apart: bool,
 }
 
-type RecordKey = (Vec<Generation>, Vec<(usize, u8)>, bool, (usize, u8, u8));
+/// The records that a record replaces, those found among them, whom it serves, and who made it.
+type RecordKey = (
+    Vec<Generation>,
+    Vec<Generation>,
+    Vec<(usize, u8)>,
+    bool,
+    (usize, u8, u8),
+);
 
 /// One member, with the values that only its keys decide.
 struct Member {
@@ -251,14 +273,27 @@ impl Tags {
         *ended.entry((generation, grant)).or_insert_with(ends)
     }
 
+    /// Whether whoever `older` ends is also ended by `newer`: it has the same entries, or it has
+    /// replaced lost records and ends every grant that was given before.
     fn has_revocations_of(&self, newer: Generation, older: Generation) -> bool {
         let entries = |generation| {
             let record = self.record(generation);
             record.map_or(&[][..], |r| &r.record().revocations)
         };
-        entries(older)
+        let is_new = |entry: &&MemberRevocation| !entries(older).contains(entry);
+        entries(newer)
             .iter()
-            .all(|entry| entries(newer).contains(entry))
+            .filter(is_new)
+            .any(|entry| entry.member.is_none())
+            || entries(older)
+                .iter()
+                .all(|entry| entries(newer).contains(entry))
+    }
+
+    /// Whether the record `generation` is one that has replaced lost ones, or follows one.
+    fn follows_recovery(&self, generation: Generation) -> bool {
+        let record = self.record(generation);
+        record.is_some_and(|r| r.record().revocations.iter().any(|e| e.member.is_none()))
     }
 
     /// Whether `generation` has a delivery for the `keys` of `member`.
@@ -367,7 +402,7 @@ impl Tags {
             assert!(!heads.iter().any(|head| self.ends(*head, grant)));
             assert!(!order.revokes || *member != REVOKED);
         }
-        let key = (heads.to_vec(), served, order.revokes, by);
+        let key = (heads.to_vec(), Vec::new(), served, order.revokes, by);
         if let Some(made) = self.made.get(&key) {
             return Some(*made);
         }
@@ -390,14 +425,68 @@ impl Tags {
             revoked: order.revokes.then_some(&revoked),
             allow_undelivered: order.allows,
         };
-        let number = u16::try_from(self.records.len() + 1).unwrap();
-        let id = KeyId::from_bytes(u128::from(number).to_le_bytes());
-        let space = self.root.space_id();
+        let (id, space) = (self.next_id(), self.root.space_id());
         let next = NextAccess::with_id(id, space, &MASTER, &joined, &reading, change).unwrap();
+        Some(self.keep(key, next))
+    }
+
+    fn next_id(&self) -> KeyId {
+        KeyId::from_bytes(((self.records.len() + 1) as u128).to_le_bytes())
+    }
+
+    fn keep(&mut self, key: RecordKey, next: NextAccess) -> Generation {
         let signature = self.grants[0].signature.clone();
         self.records.push(next.trust(signature));
+        let number = u16::try_from(self.records.len()).unwrap();
         self.made.insert(key, number);
-        Some(number)
+        number
+    }
+
+    /// The record that replaces `heads` and every generation in use that they lack. Nothing if
+    /// they lack none.
+    fn recover(
+        &mut self,
+        world: &World,
+        heads: &[Generation],
+        by: (usize, u8, u8),
+    ) -> Option<Generation> {
+        let joined = self.heads(heads);
+        let is_lost = |used: &&Generation| !joined.includes(&self.id(**used));
+        let lost: Vec<Generation> = world.used.iter().filter(is_lost).copied().collect();
+        if lost.is_empty() {
+            return None;
+        }
+        let key = (heads.to_vec(), lost.clone(), Vec::new(), false, by);
+        if let Some(made) = self.made.get(&key) {
+            return Some(*made);
+        }
+        let found: Vec<KeyId> = lost.iter().map(|generation| self.id(*generation)).collect();
+        let records = joined.records().iter();
+        let reading = AccessReading {
+            records: records.map(|r| r.record().clone()).collect(),
+            etag: None,
+            store_time: NOW,
+            members: vec![],
+            members_total: 0,
+            undelivered: vec![],
+            undelivered_total: 0,
+            leases: vec![],
+        };
+        let recovery = AccessRecovery {
+            found: &found,
+            removed: &[],
+        };
+        let (id, space) = (self.next_id(), self.root.space_id());
+        let next =
+            NextAccess::recovery_with_id(id, space, &MASTER, &joined, &reading, recovery).unwrap();
+        let record = self.keep(key, next);
+        // Everything stored can be read again, and nobody has access.
+        let new = self.record(record).unwrap();
+        assert!(world.used.iter().all(|used| new.includes(&self.id(*used))));
+        for grant in 0..self.grants.len() {
+            assert!(self.ends(record, u16::try_from(grant).unwrap()));
+        }
+        Some(record)
     }
 }
 
@@ -413,6 +502,7 @@ impl World {
             slot: Slot::Absent,
             held: Vec::new(),
             published: Vec::new(),
+            used: vec![0],
             late: None,
             presences: std::array::from_fn(|member| {
                 Some(Presence {
@@ -434,6 +524,8 @@ impl World {
             acts: bounds.acts,
             stops: bounds.stops,
             losses: bounds.losses,
+            disasters: bounds.disasters,
+            is_struck: false,
             reattached: bounds.reattached,
             apart: bounds.apart,
         }
@@ -459,6 +551,8 @@ impl World {
         let host = self.hosts[member];
         let copy = tags.record(host.copy);
         let accepted = AccessState::accept(copy, &tags.stored(self.slot), None, &tags.keys);
+        let grant = &tags.grants[usize::from(host.grant)];
+        let has_ended = accepted.state.revocations().ended_at(grant).is_some();
         match accepted.step {
             AccessStep::Save => {
                 let new = tags.generation(accepted.state.record().unwrap());
@@ -471,13 +565,17 @@ impl World {
             AccessStep::PutBack(_) => self.put(host.copy),
             AccessStep::HoldAside => {
                 self.hold(host.copy);
+                self.hosts[member].attached &= !has_ended;
+                self.assert_no_old_grant(tags, member);
                 return false;
             }
             AccessStep::Nothing | AccessStep::WarnUnusable { .. } => {}
         }
         let copy = self.hosts[member].copy;
-        if tags.ends(copy, host.grant) {
-            self.hosts[member].attached = false;
+        assert_eq!(tags.ends(copy, host.grant), has_ended);
+        self.hosts[member].attached &= !has_ended;
+        self.assert_no_old_grant(tags, member);
+        if has_ended {
             return false;
         }
         if host.generation == copy {
@@ -491,8 +589,28 @@ impl World {
         true
     }
 
+    /// A host that has seen a recovery goes on only with a grant that was given after it.
+    fn assert_no_old_grant(&self, tags: &Tags, member: usize) {
+        let (host, Slot::Record(stored)) = (self.hosts[member], self.slot) else {
+            return;
+        };
+        if host.attached && tags.follows_recovery(stored) {
+            let grant = &tags.grants[usize::from(host.grant)];
+            let mut entries = tags.record(stored).unwrap().record().revocations.iter();
+            let is_listed = |e: &MemberRevocation| grant.revocations.contains(&e.key_id);
+            assert!(
+                entries.all(|e| e.member.is_some() || is_listed(e)),
+                "{self:?}"
+            );
+        }
+    }
+
     fn announce(&mut self, member: usize) {
         let host = self.hosts[member];
+        if !self.used.contains(&host.generation) {
+            self.used.push(host.generation);
+            self.used.sort_unstable();
+        }
         self.presences[member] = Some(Presence {
             keys: host.keys,
             grant: host.grant,
@@ -530,6 +648,15 @@ impl World {
     }
 }
 
+/// What a loss leaves.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Rest {
+    /// The host of the member that commands revoke, which nobody can reach, keeps its copy.
+    host: bool,
+    /// Something that was stored under the newest generation.
+    objects: bool,
+}
+
 /// One way in which a world can go on.
 #[derive(Debug, Clone, Copy)]
 enum Event {
@@ -546,6 +673,8 @@ enum Event {
     DeleteHeld(Generation),
     DamagePresence(usize),
     DeletePresence(usize),
+    /// The bucket, the machines and the hosts lose their access records.
+    Disaster(Rest),
 }
 
 fn events(world: &World) -> Vec<Event> {
@@ -564,12 +693,23 @@ fn events(world: &World) -> Vec<Event> {
             }
         } else if may_start {
             for revokes in [true, false] {
-                let orders = [true, false].map(|allows| Order { revokes, allows });
+                let orders = [true, false].map(|allows| Order {
+                    revokes,
+                    allows,
+                    recovers: false,
+                });
                 events.extend(orders.map(|order| Event::Order(index, order)));
             }
+            events.extend(world.is_struck.then_some(Event::Order(index, RECOVERY)));
             if world.hosts[world.reattached].keys == 0 {
                 events.push(Event::Attach(index));
             }
+        }
+    }
+    if world.disasters > 0 && are_idle && !world.published.is_empty() {
+        for host in [true, false] {
+            let rests = [true, false].map(|objects| Rest { host, objects });
+            events.extend(rests.map(Event::Disaster));
         }
     }
     if world.late.is_some() {
@@ -649,6 +789,24 @@ fn happen(tags: &mut Tags, before: &World, event: Event) -> World {
             world.acts -= 1;
             world.presences[member] = None;
         }
+        Event::Disaster(rest) => {
+            world.disasters -= 1;
+            world.is_struck = true;
+            (world.slot, world.late) = (Slot::Absent, None);
+            world.held.clear();
+            world.machines.iter_mut().for_each(|m| m.copy = 0);
+            let hosts = if rest.host { REVOKED } else { MEMBERS };
+            // A host that runs still has the record that it follows.
+            for host in &mut world.hosts[..hosts] {
+                (host.copy, host.attached) = (0, false);
+            }
+            if !rest.objects && world.used.len() > 1 {
+                let newest = world.used.pop();
+                for presence in &mut world.presences {
+                    presence.take_if(|presence| Some(presence.generation) == newest);
+                }
+            }
+        }
     }
     for machine in &mut world.machines {
         if machine.phase == Phase::Idle {
@@ -670,7 +828,11 @@ fn step(tags: &mut Tags, world: &mut World, machine: usize) {
         Phase::ReadRecords(order, _, etag) if world.slot != etag => again(world, machine, order),
         Phase::ReadRecords(order, heads, etag) => {
             let by = (machine, world.commands, world.machines[machine].attempts);
-            let made = tags.next(world, &heads, order, by);
+            let made = if order.recovers {
+                tags.recover(world, &heads, by)
+            } else {
+                tags.next(world, &heads, order, by)
+            };
             made.map_or(Phase::Idle, |record| Phase::Signed(order, record, etag))
         }
         Phase::Signed(order, record, etag) => check(tags, world, machine, (order, record, etag)),
@@ -789,6 +951,7 @@ fn assert_can_be_settled(tags: &mut Tags, before: &World) {
     let order = Order {
         revokes: false,
         allows: true,
+        recovers: false,
     };
     let record = tags.next(&world, &heads, order, (0, u8::MAX, 0)).unwrap();
     world.put(record);
@@ -833,6 +996,7 @@ const ONE_COMMAND: [Bounds; 2] = [
         acts: 2,
         stops: 0,
         losses: 0,
+        disasters: 0,
         reattached: 2,
         apart: false,
     },
@@ -841,6 +1005,7 @@ const ONE_COMMAND: [Bounds; 2] = [
         acts: 1,
         stops: 1,
         losses: 1,
+        disasters: 0,
         reattached: 1,
         apart: false,
     },
@@ -851,16 +1016,27 @@ const TWO_COMMANDS: Bounds = Bounds {
     acts: 0,
     stops: 0,
     losses: 0,
+    disasters: 0,
     reattached: 0,
     apart: false,
 };
 
-const LARGE: [Bounds; 5] = [
+const LARGE: [Bounds; 6] = [
+    Bounds {
+        commands: 3,
+        acts: 1,
+        stops: 0,
+        losses: 1,
+        disasters: 1,
+        reattached: 2,
+        apart: true,
+    },
     Bounds {
         commands: 2,
         acts: 0,
         stops: 1,
         losses: 1,
+        disasters: 0,
         reattached: 2,
         apart: false,
     },
@@ -869,6 +1045,7 @@ const LARGE: [Bounds; 5] = [
         acts: 3,
         stops: 1,
         losses: 1,
+        disasters: 0,
         reattached: 2,
         apart: false,
     },
@@ -877,6 +1054,7 @@ const LARGE: [Bounds; 5] = [
         acts: 1,
         stops: 1,
         losses: 1,
+        disasters: 0,
         reattached: 1,
         apart: false,
     },
@@ -885,6 +1063,7 @@ const LARGE: [Bounds; 5] = [
         acts: 2,
         stops: 0,
         losses: 0,
+        disasters: 0,
         reattached: 2,
         apart: false,
     },
@@ -893,6 +1072,7 @@ const LARGE: [Bounds; 5] = [
         acts: 0,
         stops: 0,
         losses: 0,
+        disasters: 0,
         reattached: 2,
         apart: false,
     },
@@ -928,6 +1108,29 @@ fn access_records_in_every_order_of_two_commands_of_which_one_gets_no_answer() {
     }]);
 }
 
+/// Every copy of the record is lost at any time between commands.
+#[test]
+fn access_records_in_every_order_with_the_loss_of_every_copy() {
+    search_all(&[Bounds {
+        commands: 3,
+        disasters: 1,
+        reattached: REVOKED,
+        apart: true,
+        ..TWO_COMMANDS
+    }]);
+}
+
+/// A lost record comes back at any time, also after another one has replaced it.
+#[test]
+fn access_records_in_every_order_with_a_lost_record_that_comes_back() {
+    search_all(&[Bounds {
+        acts: 1,
+        disasters: 1,
+        apart: true,
+        ..TWO_COMMANDS
+    }]);
+}
+
 /// Only two records and someone who puts the first one back can lead to a conflict.
 #[test]
 fn access_records_in_every_order_of_two_commands_with_a_change_of_the_record_between() {
@@ -953,6 +1156,7 @@ fn an_order_by_length_is_found_to_be_wrong() {
         acts: 1,
         stops: 0,
         losses: 0,
+        disasters: 0,
         reattached: 0,
         apart: false,
     });
