@@ -17,6 +17,7 @@ pub mod chunker;
 pub mod crypto;
 pub mod error;
 pub mod fakes;
+pub mod hydration;
 pub mod leases;
 pub mod limits;
 pub mod lost_files;

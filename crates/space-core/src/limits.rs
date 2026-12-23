@@ -196,6 +196,46 @@ pub const HYDRATION_PREFETCH_INFLIGHT_MAX: usize = 16;
 pub const HYDRATION_PREFETCH_QUEUED_MAX: usize = 1_024;
 /// Bound on one attempt against one hydration source, in milliseconds.
 pub const HYDRATION_ATTEMPT_TIMEOUT_MS: u64 = 5_000;
+/// Maximum byte length of a `SiteLabel`.
+pub const SITE_LABEL_BYTES_MAX: usize = 63;
+/// Maximum rules in one `HydrationPolicy`.
+pub const HYDRATION_RULES_MAX: usize = 64;
+/// Concurrent attempts per hydration source, unless a rule says otherwise.
+pub const HYDRATION_SOURCE_CONCURRENCY_DEFAULT: u32 = 16;
+/// Largest number of concurrent attempts that a rule can allow for one source.
+pub const HYDRATION_SOURCE_CONCURRENCY_MAX: u32 = 64;
+/// Outcomes retained for each hydration source.
+pub const HYDRATION_SAMPLES_MAX: usize = 64;
+/// Outcomes that a source needs before they affect its rank.
+pub const HYDRATION_SAMPLES_MIN: usize = 8;
+/// Age at which an outcome is discarded, in seconds.
+pub const HYDRATION_SAMPLE_TTL_SECONDS: u64 = 300;
+/// The hit rate of a source counts as at least one in this many.
+pub const HYDRATION_HIT_RATE_FLOOR: u32 = 64;
+/// Consecutive failures after which a source ranks last in its class.
+pub const HYDRATION_FAILURES_MAX: u32 = 3;
+/// How long it ranks last, in seconds.
+pub const HYDRATION_COOLDOWN_SECONDS: u64 = 5;
+/// One in this many prefetch flights begins with the source that has the fewest outcomes.
+pub const HYDRATION_EXPLORE_INTERVAL: u64 = 16;
+/// Shortest wait for a source before another is asked as well, in milliseconds.
+pub const HEDGE_DELAY_MIN_MS: u64 = 10;
+/// Wait for a source without enough outcomes before another is asked as well, in milliseconds.
+pub const HEDGE_DELAY_DEFAULT_MS: u64 = 100;
+/// Longest wait for a source before another is asked as well, in milliseconds.
+pub const HEDGE_DELAY_MAX_MS: u64 = 1_000;
+/// Maximum hedged share of recent foreground flights, in percent.
+pub const HEDGE_BUDGET_PERCENT: u64 = 10;
+/// Number of foreground flights that count as recent.
+pub const HEDGE_WINDOW_FLIGHTS: u64 = 256;
+/// Hedges that are allowed however few flights there have been.
+pub const HEDGE_ALLOWANCE: u64 = 8;
+/// Chunks that sequential read-ahead queues at first.
+pub const READAHEAD_CHUNKS_MIN: usize = 4;
+/// Most chunks that sequential read-ahead queues beyond the reader.
+pub const READAHEAD_CHUNKS_MAX: usize = 32;
+/// Inodes with tracked sequential state.
+pub const READAHEAD_FILES_MAX: usize = 1_024;
 /// Interval for reading `peers/` and dialing peers without a session, in seconds.
 pub const PEER_REFRESH_SECONDS: u64 = 60;
 /// Concurrent packlet header reads of one discovery run.
@@ -255,6 +295,19 @@ const _: () = assert!(HYDRATION_FILE_INFLIGHT_MAX < HYDRATION_INFLIGHT_CHUNKS_MA
 const _: () = assert!(HYDRATION_PREFETCH_INFLIGHT_MAX <= PREFETCH_MAX_FILES);
 const _: () = assert!(PREFETCH_MAX_FILES <= HYDRATION_PREFETCH_QUEUED_MAX);
 const _: () = assert!(HYDRATION_ATTEMPT_TIMEOUT_MS < COLD_READ_TIMEOUT_SECONDS * 1_000);
+const _: () = assert!(HYDRATION_SOURCE_CONCURRENCY_DEFAULT >= 1);
+const _: () = assert!(HYDRATION_SOURCE_CONCURRENCY_DEFAULT <= HYDRATION_SOURCE_CONCURRENCY_MAX);
+const _: () = assert!(HYDRATION_SOURCE_CONCURRENCY_MAX as usize <= HYDRATION_INFLIGHT_CHUNKS_MAX);
+const _: () = assert!(HYDRATION_SAMPLES_MIN < HYDRATION_SAMPLES_MAX);
+const _: () = assert!(HYDRATION_COOLDOWN_SECONDS < HYDRATION_SAMPLE_TTL_SECONDS);
+const _: () = assert!(HEDGE_DELAY_MIN_MS < HEDGE_DELAY_DEFAULT_MS);
+const _: () = assert!(HEDGE_DELAY_DEFAULT_MS < HEDGE_DELAY_MAX_MS);
+const _: () = assert!(HEDGE_DELAY_MAX_MS < HYDRATION_ATTEMPT_TIMEOUT_MS);
+const _: () = assert!(HEDGE_ALLOWANCE <= HEDGE_WINDOW_FLIGHTS * HEDGE_BUDGET_PERCENT / 100);
+const _: () = assert!(READAHEAD_CHUNKS_MIN < READAHEAD_CHUNKS_MAX);
+const _: () = assert!(READAHEAD_CHUNKS_MAX <= HYDRATION_PREFETCH_QUEUED_MAX);
+// A label is never as long as an endpoint ID, so a selector is one or the other.
+const _: () = assert!(SITE_LABEL_BYTES_MAX < IROH_ENDPOINT_ID_HEX_LEN);
 // A flight that waits for discovery can see at least one run that began after it.
 const _: () = assert!(PACKLET_DISCOVERY_INTERVAL_MS < HYDRATION_ATTEMPT_TIMEOUT_MS);
 // Several checks can fail before a workspace is paused.

@@ -1,0 +1,289 @@
+//! One flight: which source it asks next.
+
+use super::{
+    outcomes::Outcome,
+    selector::{Selector, Turn},
+};
+use crate::model::ChunkSourceId;
+use std::{collections::BTreeSet, time::Duration};
+
+/// How often one flight can be told that S3 has lost the packlet with its chunk. After that S3
+/// has failed.
+const S3_LOSSES_MAX: u32 = 2;
+
+/// What a flight does next.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Step {
+    /// Ask this source. The place is taken; [`FlightPlan::answered`] gives it back.
+    Ask(ChunkSourceId),
+    /// Find out whether S3 has the chunk, and call [`FlightPlan::located`]. Go on meanwhile.
+    Locate,
+    /// Ask again when an attempt or the search in S3 has ended, a place has become free, somebody
+    /// begins to wait for the chunk, or at this time.
+    Wait(Option<Duration>),
+    /// Every source was asked, and none has delivered the chunk.
+    End,
+}
+
+/// How a source has answered.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Answer {
+    /// With the verified chunk.
+    Chunk,
+    /// It does not have it.
+    Missing,
+    /// Not, or with something else.
+    Failed,
+    /// Not in time.
+    TimedOut,
+    /// S3 no longer has the packlet that held the chunk. Another one may hold it.
+    PackletGone,
+}
+
+/// Whether S3 can be asked for the chunk.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Located {
+    /// It is known which packlet holds the chunk.
+    Found,
+    /// No packlet holds the chunk, or that could not be found out in time.
+    NotFound,
+}
+
+struct Attempt {
+    source: ChunkSourceId,
+    began: Duration,
+    is_hedge: bool,
+}
+
+/// The state of one flight. Call [`FlightPlan::next`] until it says to wait or to end.
+pub struct FlightPlan {
+    /// Sources that have not been asked yet.
+    left: BTreeSet<ChunkSourceId>,
+    running: Vec<Attempt>,
+    /// Attempts that may run at the same time: two once the flight is hedged.
+    lanes: usize,
+    /// When to hedge. `None` if that was decided already.
+    hedge_at: Option<Duration>,
+    turn: Turn,
+    is_foreground: bool,
+    explores: bool,
+    is_locating: bool,
+    s3_losses: u32,
+}
+
+impl FlightPlan {
+    /// Plan a flight over the sources that are connected now.
+    #[must_use]
+    pub fn new(selector: &mut Selector, is_foreground: bool) -> Self {
+        let explores = if is_foreground {
+            selector.budget.count_flight();
+            false
+        } else {
+            selector.count_prefetch()
+        };
+        Self {
+            left: selector.eligible(),
+            running: Vec::new(),
+            lanes: 1,
+            hedge_at: None,
+            turn: selector.next_turn(!is_foreground),
+            is_foreground,
+            explores,
+            is_locating: false,
+            s3_losses: 0,
+        }
+    }
+
+    /// Note that somebody waits for the chunk now.
+    pub fn raise(&mut self, now: Duration, selector: &mut Selector) {
+        if self.is_foreground {
+            return;
+        }
+        self.is_foreground = true;
+        self.explores = false;
+        selector.budget.count_flight();
+        selector.wait_at(self.turn, BTreeSet::new());
+        self.turn.is_prefetch = false;
+        if let [attempt] = self.running.as_slice() {
+            self.hedge_at = Some(attempt.began + selector.hedge_delay(now, &attempt.source));
+        }
+    }
+
+    /// Decide what to do now. `in_index` says whether it is known where S3 has the chunk.
+    pub fn next(&mut self, now: Duration, selector: &mut Selector, in_index: bool) -> Step {
+        assert!(self.running.len() <= self.lanes && self.lanes <= 2);
+        if self.running.len() < self.lanes {
+            if let Some(source) = self.choose(now, selector, in_index) {
+                return self.ask(now, selector, source, false);
+            }
+        }
+        if self.running.is_empty() {
+            return self.wait_for_source(selector, in_index);
+        }
+        match self.hedge_at {
+            Some(at) if now < at => Step::Wait(Some(at)),
+            Some(_) => self.hedge(now, selector, in_index),
+            None => Step::Wait(None),
+        }
+    }
+
+    /// The sources that may be asked now if they have a place. `fallback` ones have to wait until
+    /// nothing else is left or runs.
+    fn candidates(&self, selector: &Selector) -> BTreeSet<ChunkSourceId> {
+        let (last, first): (BTreeSet<_>, BTreeSet<_>) =
+            self.left.iter().partition(|id| selector.is_fallback(id));
+        if first.is_empty() && self.running.is_empty() {
+            last
+        } else {
+            first
+        }
+    }
+
+    fn choose(&self, now: Duration, selector: &Selector, in_index: bool) -> Option<ChunkSourceId> {
+        let mut ranked = selector.rank(now, &self.candidates(selector));
+        ranked.retain(|id| {
+            (in_index || *id != ChunkSourceId::S3) && selector.has_place(id, self.turn)
+        });
+        let first = ranked.first().copied()?;
+        if self.explores && !selector.is_fallback(&first) {
+            return selector.least_known(now, &ranked);
+        }
+        Some(first)
+    }
+
+    fn ask(
+        &mut self,
+        now: Duration,
+        selector: &mut Selector,
+        source: ChunkSourceId,
+        is_hedge: bool,
+    ) -> Step {
+        let was_left = self.left.remove(&source);
+        assert!(was_left);
+        selector.wait_at(self.turn, BTreeSet::new());
+        selector.begin(&source);
+        self.explores = false;
+        // S3 is only asked for a chunk that is in the index, so the search is over.
+        self.is_locating &= source != ChunkSourceId::S3;
+        self.running.push(Attempt {
+            source,
+            began: now,
+            is_hedge,
+        });
+        if self.is_foreground && self.lanes == 1 {
+            self.hedge_at = Some(now + selector.hedge_delay(now, &source));
+        }
+        Step::Ask(source)
+    }
+
+    /// Nothing runs, and no source can be asked now.
+    fn wait_for_source(&mut self, selector: &mut Selector, in_index: bool) -> Step {
+        let mut wanted = self.candidates(selector);
+        if wanted.is_empty() {
+            assert!(self.left.is_empty() && !self.is_locating);
+            return Step::End;
+        }
+        let is_unknown = !in_index && wanted.remove(&ChunkSourceId::S3);
+        selector.wait_at(self.turn, wanted);
+        if is_unknown && !self.is_locating {
+            self.is_locating = true;
+            return Step::Locate;
+        }
+        Step::Wait(None)
+    }
+
+    /// The attempt that runs is slow. Ask another source as well, if one can be asked.
+    fn hedge(&mut self, now: Duration, selector: &mut Selector, in_index: bool) -> Step {
+        assert!(self.is_foreground && self.lanes == 1);
+        let Some(source) = self.choose(now, selector, in_index) else {
+            return Step::Wait(None);
+        };
+        self.hedge_at = None;
+        if !selector.budget.spend() {
+            return Step::Wait(None);
+        }
+        self.lanes = 2;
+        self.ask(now, selector, source, true)
+    }
+
+    /// Whether the search that [`Step::Locate`] asked for is still of use.
+    #[must_use]
+    pub const fn is_locating(&self) -> bool {
+        self.is_locating
+    }
+
+    /// Note the end of that search.
+    pub fn located(&mut self, located: Located) {
+        assert!(self.is_locating);
+        self.is_locating = false;
+        if located == Located::NotFound {
+            self.left.remove(&ChunkSourceId::S3);
+        }
+    }
+
+    /// Note how the attempt against `source` has ended. After [`Answer::Chunk`] the flight is over,
+    /// and the caller cancels the other attempt.
+    pub fn answered(
+        &mut self,
+        now: Duration,
+        selector: &mut Selector,
+        source: ChunkSourceId,
+        answer: Answer,
+    ) {
+        let running = self.running.iter();
+        let Some(index) = running.enumerate().find(|(_, at)| at.source == source) else {
+            return;
+        };
+        let ended = self.running.remove(index.0);
+        if self.lanes == 1 {
+            self.hedge_at = None;
+        }
+        let outcome = match answer {
+            Answer::Chunk => Some(Outcome::Hit(now.saturating_sub(ended.began))),
+            Answer::Missing => Some(Outcome::Miss),
+            Answer::Failed | Answer::TimedOut => Some(Outcome::Failure),
+            Answer::PackletGone => {
+                self.s3_losses += 1;
+                if self.s3_losses < S3_LOSSES_MAX {
+                    self.left.insert(source);
+                    None
+                } else {
+                    Some(Outcome::Failure)
+                }
+            }
+        };
+        selector.end(now, &source, outcome);
+        match answer {
+            Answer::TimedOut => selector.slow_down(&source),
+            Answer::Chunk => {
+                if ended.is_hedge {
+                    selector.count_hedge_win(&source);
+                }
+                self.cancel_outrun(now, selector, ended.began);
+            }
+            _ => {}
+        }
+    }
+
+    /// The attempt that began at `winner` has brought the chunk. One that began before it was slow,
+    /// and counts as that. One that began later says nothing.
+    fn cancel_outrun(&mut self, now: Duration, selector: &mut Selector, winner: Duration) {
+        self.left.clear();
+        for attempt in self.running.drain(..) {
+            let elapsed = now.saturating_sub(attempt.began);
+            let was_outrun = attempt.began < winner;
+            let outcome = was_outrun.then_some(Outcome::Outrun(elapsed));
+            selector.end(now, &attempt.source, outcome);
+        }
+    }
+
+    /// Give back everything that the flight holds, because it is over or was aborted.
+    pub fn close(&mut self, now: Duration, selector: &mut Selector) {
+        selector.wait_at(self.turn, BTreeSet::new());
+        self.left.clear();
+        for attempt in self.running.drain(..) {
+            selector.end(now, &attempt.source, None);
+        }
+        assert!(self.running.is_empty());
+    }
+}

@@ -1,0 +1,295 @@
+//! All sources of one reader: their rank, their limits, and who waits for them.
+
+use super::{
+    hedge::HedgeBudget,
+    outcomes::{Cost, Outcome, Outcomes},
+};
+use crate::{
+    limits::HYDRATION_EXPLORE_INTERVAL,
+    model::{
+        ChunkSourceId, HydrationPolicy, HydrationSourceStatus, HydrationStrategy, ReaderIdentity,
+        SiteLabel, SourceUse,
+    },
+};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    time::Duration,
+};
+
+/// Place in the queue for a source: foreground flights first, then in the order of arrival.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(super) struct Turn {
+    pub(super) is_prefetch: bool,
+    pub(super) number: u64,
+}
+
+struct SourceState {
+    site: Option<SiteLabel>,
+    used: SourceUse,
+    connected: bool,
+    outcomes: Outcomes,
+    /// Attempts that may run now. Between 1 and what the rules allow.
+    limit: u32,
+    inflight: u32,
+    hits: u64,
+    misses: u64,
+    failures: u64,
+    hedge_wins: u64,
+}
+
+impl SourceState {
+    fn new(used: SourceUse, site: Option<SiteLabel>) -> Self {
+        Self {
+            site,
+            used,
+            connected: true,
+            outcomes: Outcomes::default(),
+            limit: used.max_concurrency,
+            inflight: 0,
+            hits: 0,
+            misses: 0,
+            failures: 0,
+            hedge_wins: 0,
+        }
+    }
+
+    /// Apply what the rules say now.
+    fn set_use(&mut self, used: SourceUse) {
+        if used.max_concurrency != self.used.max_concurrency {
+            self.limit = used.max_concurrency;
+        }
+        self.used = used;
+        assert!(self.limit >= 1 && self.limit <= used.max_concurrency);
+    }
+}
+
+/// What the flights of one reader share: the rules, the outcomes of every source, their limits
+/// and the budget for hedges.
+pub struct Selector {
+    policy: HydrationPolicy,
+    reader: ReaderIdentity,
+    sources: BTreeMap<ChunkSourceId, SourceState>,
+    pub(super) budget: HedgeBudget,
+    prefetch_flights: u64,
+    policy_blocked_reads: u64,
+    /// Flights that wait for a source with a free place, and which sources would do.
+    waiting: BTreeMap<Turn, BTreeSet<ChunkSourceId>>,
+    next_turn: u64,
+}
+
+impl Selector {
+    /// Start without any outcome.
+    #[must_use]
+    pub fn new(policy: HydrationPolicy, reader: ReaderIdentity) -> Self {
+        Self {
+            policy,
+            reader,
+            sources: BTreeMap::new(),
+            budget: HedgeBudget::default(),
+            prefetch_flights: 0,
+            policy_blocked_reads: 0,
+            waiting: BTreeMap::new(),
+            next_turn: 0,
+        }
+    }
+
+    /// Apply other rules, or another label of this host. Outcomes and counters stay.
+    pub fn configure(&mut self, policy: HydrationPolicy, reader: ReaderIdentity) {
+        for (id, state) in &mut self.sources {
+            state.set_use(policy.use_of(&reader, id, state.site.as_ref()));
+        }
+        self.policy = policy;
+        self.reader = reader;
+    }
+
+    /// Label in the grant of this host.
+    #[must_use]
+    pub const fn site(&self) -> Option<&SiteLabel> {
+        self.reader.site.as_ref()
+    }
+
+    /// Say which sources can be reached now, each peer with the label in its verified grant.
+    ///
+    /// The outcomes of a peer that is gone are kept for as long as they count, in case it comes
+    /// back.
+    pub fn set_connected(
+        &mut self,
+        now: Duration,
+        connected: impl IntoIterator<Item = (ChunkSourceId, Option<SiteLabel>)>,
+    ) {
+        for state in self.sources.values_mut() {
+            state.connected = false;
+        }
+        for (id, site) in connected {
+            let used = self.policy.use_of(&self.reader, &id, site.as_ref());
+            let new = || SourceState::new(used, site.clone());
+            let state = self.sources.entry(id).or_insert_with(new);
+            state.connected = true;
+            state.set_use(used);
+            state.site = site;
+        }
+        self.sources.retain(|_, state| {
+            state.connected || state.inflight > 0 || state.outcomes.len(now) > 0
+        });
+    }
+
+    /// The connected sources that the rules do not exclude.
+    pub(super) fn eligible(&self) -> BTreeSet<ChunkSourceId> {
+        let used = self.sources.iter().filter(|(_, state)| {
+            state.connected && state.used.strategy != HydrationStrategy::Never
+        });
+        used.map(|(id, _)| *id).collect()
+    }
+
+    pub(super) fn is_fallback(&self, id: &ChunkSourceId) -> bool {
+        let state = self.sources.get(id);
+        state.is_some_and(|state| state.used.strategy == HydrationStrategy::Fallback)
+    }
+
+    /// `among` in the order to ask them.
+    pub(super) fn rank(
+        &self,
+        now: Duration,
+        among: &BTreeSet<ChunkSourceId>,
+    ) -> Vec<ChunkSourceId> {
+        let key = |id: &ChunkSourceId| {
+            let state = self.sources.get(id)?;
+            let (cooling, cost) = (state.outcomes.is_cooling(now), state.outcomes.cost(now));
+            Some((state.used.strategy, cooling, cost, *id))
+        };
+        let mut ranked: Vec<(HydrationStrategy, bool, Cost, ChunkSourceId)> =
+            among.iter().filter_map(key).collect();
+        ranked.sort_unstable();
+        ranked.into_iter().map(|(.., id)| id).collect()
+    }
+
+    /// The one of `ranked` with the fewest outcomes. If several have as few, the last of them,
+    /// because reads tell least about it.
+    pub(super) fn least_known(
+        &self,
+        now: Duration,
+        ranked: &[ChunkSourceId],
+    ) -> Option<ChunkSourceId> {
+        let known = |id: &&ChunkSourceId| self.sources.get(id).map(|at| at.outcomes.len(now));
+        ranked.iter().rev().min_by_key(known).copied()
+    }
+
+    /// Count a prefetch flight. Returns whether it is one of those that try out a source.
+    pub(super) fn count_prefetch(&mut self) -> bool {
+        self.prefetch_flights += 1;
+        self.prefetch_flights
+            .is_multiple_of(HYDRATION_EXPLORE_INTERVAL)
+    }
+
+    /// Whether the flight at `turn` may ask `id` now: places that are free belong to those who
+    /// have waited longer.
+    pub(super) fn has_place(&self, id: &ChunkSourceId, turn: Turn) -> bool {
+        let ahead = self.waiting.range(..turn);
+        let ahead = ahead.filter(|(_, wanted)| wanted.contains(id)).count();
+        self.sources.get(id).is_some_and(|state| {
+            let free = state.limit.saturating_sub(state.inflight);
+            ahead < usize::try_from(free).unwrap_or(usize::MAX)
+        })
+    }
+
+    pub(super) fn next_turn(&mut self, is_prefetch: bool) -> Turn {
+        self.next_turn += 1;
+        Turn {
+            is_prefetch,
+            number: self.next_turn,
+        }
+    }
+
+    /// Queue for a place at one of `wanted`, or leave the queue if that is empty.
+    pub(super) fn wait_at(&mut self, turn: Turn, wanted: BTreeSet<ChunkSourceId>) {
+        if wanted.is_empty() {
+            self.waiting.remove(&turn);
+        } else {
+            self.waiting.insert(turn, wanted);
+        }
+    }
+
+    pub(super) fn begin(&mut self, id: &ChunkSourceId) {
+        if let Some(state) = self.sources.get_mut(id) {
+            state.inflight += 1;
+            assert!(state.inflight <= state.limit);
+        }
+    }
+
+    pub(super) fn hedge_delay(&self, now: Duration, id: &ChunkSourceId) -> Duration {
+        let state = self.sources.get(id);
+        state.map_or(Duration::ZERO, |state| state.outcomes.hedge_delay(now))
+    }
+
+    /// Give the place of an attempt back. An attempt that says nothing about its source has no
+    /// outcome.
+    pub(super) fn end(&mut self, now: Duration, id: &ChunkSourceId, outcome: Option<Outcome>) {
+        let Some(state) = self.sources.get_mut(id) else {
+            return;
+        };
+        assert!(state.inflight > 0);
+        state.inflight -= 1;
+        let Some(outcome) = outcome else { return };
+        state.outcomes.record(now, outcome);
+        match outcome {
+            Outcome::Hit(_) => {
+                state.hits += 1;
+                state.limit = (state.limit + 1).min(state.used.max_concurrency);
+            }
+            Outcome::Miss => state.misses += 1,
+            Outcome::Failure => state.failures += 1,
+            Outcome::Outrun(_) => {}
+        }
+    }
+
+    /// Ask a source that did not answer in time for fewer chunks at once.
+    pub(super) fn slow_down(&mut self, id: &ChunkSourceId) {
+        if let Some(state) = self.sources.get_mut(id) {
+            state.limit = (state.limit / 2).max(1);
+        }
+    }
+
+    pub(super) fn count_hedge_win(&mut self, id: &ChunkSourceId) {
+        if let Some(state) = self.sources.get_mut(id) {
+            state.hedge_wins += 1;
+            assert!(state.hedge_wins <= state.hits);
+        }
+    }
+
+    /// Note that a read has failed for good. Returns the connected sources that were not asked
+    /// because of the rules, and counts the read if there are any.
+    pub fn read_failed(&mut self) -> Vec<ChunkSourceId> {
+        let excluded = self.sources.iter().filter(|(_, state)| {
+            state.connected && state.used.strategy == HydrationStrategy::Never
+        });
+        let excluded: Vec<ChunkSourceId> = excluded.map(|(id, _)| *id).collect();
+        self.policy_blocked_reads += u64::from(!excluded.is_empty());
+        excluded
+    }
+
+    /// Reads that failed while a source was excluded.
+    #[must_use]
+    pub const fn policy_blocked_reads(&self) -> u64 {
+        self.policy_blocked_reads
+    }
+
+    /// What there is to report about every connected source, in the order of their IDs.
+    #[must_use]
+    pub fn status(&self, now: Duration) -> Vec<HydrationSourceStatus> {
+        let connected = self.sources.iter().filter(|(_, state)| state.connected);
+        let millis = |latency: Duration| u64::try_from(latency.as_millis()).unwrap_or(u64::MAX);
+        let report = |(id, state): (&ChunkSourceId, &SourceState)| HydrationSourceStatus {
+            source: *id,
+            site: state.site.clone(),
+            strategy: state.used.strategy,
+            inflight: u64::from(state.inflight),
+            hits: state.hits,
+            misses: state.misses,
+            failures: state.failures,
+            hedge_wins: state.hedge_wins,
+            latency_p50_ms: state.outcomes.latency(now, 50).map(millis),
+            latency_p95_ms: state.outcomes.latency(now, 95).map(millis),
+        };
+        connected.map(report).collect()
+    }
+}
