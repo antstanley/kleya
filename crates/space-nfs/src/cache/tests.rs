@@ -14,6 +14,7 @@ fn key(byte: u8) -> Arc<RwLock<LocalKey>> {
 /// Volume whose free space is what its files leave of `capacity`.
 struct Disk {
     dir: tempfile::TempDir,
+    beside: tempfile::TempDir,
     capacity: Arc<AtomicU64>,
     /// The reserve of the cache is 5 % of it.
     total: u64,
@@ -23,6 +24,7 @@ impl Disk {
     fn new(total: u64) -> Self {
         Self {
             dir: tempfile::tempdir().unwrap(),
+            beside: tempfile::tempdir().unwrap(),
             capacity: Arc::new(AtomicU64::new(total)),
             total,
         }
@@ -45,10 +47,12 @@ impl Disk {
 
     fn measure(&self) -> Measure {
         let (dir, capacity, total) = (self.path(), Arc::clone(&self.capacity), self.total);
+        let reserve = self.beside.path().join("reserve");
         Box::new(move || {
+            let kept = reserve.metadata().map_or(0, |file| file.len());
             let free = capacity
                 .load(Ordering::SeqCst)
-                .saturating_sub(Self::used(&dir));
+                .saturating_sub(Self::used(&dir) + kept);
             Ok(VolumeSpace {
                 total_bytes: total,
                 free_bytes: free,
@@ -62,13 +66,20 @@ impl Disk {
 
     /// Let other files take everything but `free` bytes.
     fn leave_free(&self, free: u64) {
-        let used = Self::used(self.dir.path());
+        let kept = self.beside.path().join("reserve").metadata();
+        let used = Self::used(self.dir.path()) + kept.map_or(0, |file| file.len());
         self.capacity.store(used + free, Ordering::SeqCst);
+    }
+
+    /// Reserve of `bytes`, beside the directory of the cache.
+    fn reserve(&self, bytes: u64) -> Reserve {
+        Reserve::released(self.beside.path().join("reserve"), bytes)
     }
 
     /// The cache without its thread, so that the test decides when it works.
     fn cache(&self, limit_bytes: u64) -> Shared {
-        Shared::open(self.path(), key(1), limit_bytes, self.measure()).unwrap()
+        let (measure, reserve) = (self.measure(), self.reserve(0));
+        Shared::open(self.path(), key(1), limit_bytes, measure, reserve).unwrap()
     }
 }
 
@@ -297,7 +308,10 @@ fn damaged_records_cost_the_cache_and_nothing_else() {
 #[test]
 fn the_thread_evicts_without_being_asked_and_persists_at_the_end() {
     let disk = Disk::roomy();
-    let open = || ChunkCache::open(disk.path(), key(1), 100 * CHUNK, disk.measure()).unwrap();
+    let open = || {
+        let (measure, reserve) = (disk.measure(), disk.reserve(0));
+        ChunkCache::open(disk.path(), key(1), 100 * CHUNK, measure, reserve).unwrap()
+    };
     let cache = open();
     for index in 0..101 {
         cache.put(&digest(index), &content(index), Read).unwrap();
@@ -367,14 +381,138 @@ fn records_need_less_room_than_files() {
     put(&cache, 0, Read);
     for free in [STORE_RECORDS_BYTES + 1, STORE_RECORDS_BYTES] {
         disk.leave_free(free);
-        cache.make_room_for_records().unwrap();
+        cache.make_room_for_records(Room::Free).unwrap();
         assert!(cache.make_room(STORE_RESERVE_BYTES).is_err() || free > STORE_RESERVE_BYTES);
     }
     put(&cache, 1, Read);
     assert_eq!(counts(&cache), (1, 1), "the reserve of the cache is larger");
     disk.leave_free(STORE_RECORDS_BYTES - 1);
-    let full = cache.make_room_for_records().unwrap_err();
+    let full = cache.make_room_for_records(Room::Free).unwrap_err();
     assert!(crate::volume::is_out_of_space(&full), "{full}");
+}
+
+#[test]
+fn space_is_kept_for_what_has_to_be_possible_on_a_full_volume() {
+    const KEPT: u64 = 100 * CHUNK;
+    const NEEDED: u64 = STORE_RECORDS_BYTES;
+    let disk = Disk::new(1 << 30);
+    let (measure, reserve) = (disk.measure(), disk.reserve(KEPT));
+    let cache = Shared::open(disk.path(), key(1), 1 << 30, measure, reserve).unwrap();
+    // Until the space is taken, other changes and the cache leave it free.
+    for (free, is_enough) in [(-1, false), (0, true), (1, true)] {
+        let free = (NEEDED + KEPT).checked_add_signed(free).unwrap();
+        disk.leave_free(free);
+        assert_eq!(cache.make_room_for_records(Room::Free).is_ok(), is_enough);
+        cache.make_room_for_records(Room::Reserve).unwrap();
+        cache.restore_reserve();
+        assert_eq!(cache.reserve.missing_bytes() == 0, is_enough, "{free}");
+        assert_eq!(cache.reserve.release() == KEPT, is_enough);
+    }
+    disk.leave_free(NEEDED + KEPT);
+    cache.restore_reserve();
+    assert_eq!(cache.available_bytes(), NEEDED);
+    cache.make_room_for_records(Room::Free).unwrap();
+    disk.leave_free(NEEDED - 1);
+    assert!(cache.make_room_for_records(Room::Free).is_err());
+    assert_eq!(cache.reserve.missing_bytes(), 0);
+    cache.make_room_for_records(Room::Reserve).unwrap();
+    assert_eq!(cache.reserve.missing_bytes(), KEPT);
+    assert_eq!(cache.available_bytes(), NEEDED - 1 + KEPT);
+
+    // It is not enough if others have taken even more.
+    for (free, is_enough) in [(NEEDED - KEPT, true), (NEEDED - KEPT - 1, false)] {
+        disk.leave_free(NEEDED + KEPT);
+        cache.restore_reserve();
+        disk.leave_free(free);
+        let made = cache.make_room_for_records(Room::Reserve);
+        assert_eq!(made.is_ok(), is_enough);
+    }
+}
+
+/// Time in which another thread gets as far as it can. If it needs longer, a test proves less, but
+/// does not fail.
+const HEAD_START: Duration = Duration::from_millis(100);
+
+#[test]
+fn a_chunk_that_is_stored_again_keeps_its_file() {
+    let disk = Disk::roomy();
+    let cache = disk.cache(100 * CHUNK);
+    put(&cache, 0, Read);
+    let path = chunk_path(disk.dir.path(), &file_id(&cache.key().unwrap(), &digest(0)));
+    let sealed = fs::read(&path).unwrap();
+
+    std::thread::scope(|scope| {
+        let file = cache.lock_file(&digest(0));
+        let evicting = scope.spawn(|| cache.evict(CHUNK));
+        while cache.state().index.contains(&digest(0)) {
+            std::thread::yield_now();
+        }
+        // Another thread stores it before its old file is removed.
+        cache.note_stored(&digest(0), sealed.len(), Read, None);
+        drop(file);
+        evicting.join().unwrap();
+    });
+    assert_eq!(cache.get(&digest(0)).unwrap(), Some(content(0)));
+
+    std::thread::scope(|scope| {
+        let file = cache.lock_file(&digest(0));
+        fs::remove_file(&path).unwrap();
+        let reading = scope.spawn(|| cache.get(&digest(0)).unwrap());
+        std::thread::sleep(HEAD_START);
+        fs::write(&path, &sealed).unwrap();
+        drop(file);
+        assert_eq!(reading.join().unwrap(), Some(content(0)));
+    });
+
+    std::thread::scope(|scope| {
+        let file = cache.lock_file(&digest(1));
+        let storing = scope.spawn(|| put(&cache, 1, Read));
+        std::thread::sleep(HEAD_START);
+        assert!(!cache.state().index.contains(&digest(1)));
+        drop(file);
+        storing.join().unwrap();
+    });
+    assert_eq!(cached(&cache, 0..3), [0, 1]);
+}
+
+/// Whatever meets on a chunk, the index lists exactly the files that are there.
+#[test]
+fn chunks_that_are_evicted_read_and_stored_at_once_stay_whole() {
+    const ROUNDS: u64 = 3_000;
+    let disk = Disk::roomy();
+    let cache = disk.cache(1_000 * CHUNK);
+    let failed = std::sync::atomic::AtomicUsize::new(0);
+    std::thread::scope(|scope| {
+        for worker in 0..8_u64 {
+            let (cache, failed) = (&cache, &failed);
+            scope.spawn(move || {
+                for round in 0..ROUNDS {
+                    let index = (round + worker) % 2;
+                    match worker % 4 {
+                        0 | 1 => put(cache, index, Read),
+                        2 => {
+                            let found = cache.get(&digest(index)).unwrap();
+                            if found.is_some_and(|found| found != content(index)) {
+                                failed.fetch_add(1, Ordering::SeqCst);
+                            }
+                        }
+                        _ => assert!(cache.evict(CHUNK) <= CHUNK),
+                    }
+                }
+            });
+        }
+    });
+    assert_eq!(failed.load(Ordering::SeqCst), 0);
+    let left = cached(&cache, 0..2);
+    for index in &left {
+        let path = chunk_path(
+            disk.dir.path(),
+            &file_id(&cache.key().unwrap(), &digest(*index)),
+        );
+        assert!(path.exists(), "a chunk in the index has no file");
+    }
+    assert_eq!(Disk::used(disk.dir.path()), left.len() as u64 * CHUNK);
+    assert_eq!(cache.state().index.bytes(), left.len() as u64 * CHUNK);
 }
 
 #[test]

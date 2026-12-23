@@ -19,6 +19,7 @@ mod listener;
 pub mod mount;
 pub mod peer;
 pub mod proto;
+mod reserve;
 pub mod rpc;
 pub mod server;
 pub mod storage;

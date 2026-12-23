@@ -8,7 +8,7 @@
 use super::SpaceVfs;
 use crate::{
     proto::FType3,
-    storage::{ObjectChanges, StoredInode, ROOT_INO},
+    storage::{ObjectChanges, Room, StoredInode, ROOT_INO},
 };
 use space_core::{
     limits::{FILE_BYTES_MAX, MODE_MASK},
@@ -382,7 +382,7 @@ impl SpaceVfs {
         if let Ok(mut parents) = self.parent_map.write() {
             parents.extend(places);
         }
-        if let Err(err) = self.store.apply(&objects) {
+        if let Err(err) = self.store.apply(&objects, Room::Free) {
             if let Ok(mut parents) = self.parent_map.write() {
                 parents.retain(|ino, _| added.binary_search(ino).is_err());
             }
@@ -657,7 +657,7 @@ mod tests {
         let mut dir = vfs.store().get_inode(ino).unwrap().unwrap();
         dir.ctime_ns += HOUR_NS;
         dir.mtime_ns = dir.ctime_ns;
-        vfs.store().put_inode(&dir).unwrap();
+        vfs.store().put_inode(&dir, Room::Free).unwrap();
         for step in 0..3 {
             let before = vfs.store().get_inode(ino).unwrap().unwrap();
             if step == 1 {

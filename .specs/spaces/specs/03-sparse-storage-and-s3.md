@@ -284,7 +284,7 @@ The cache holds only chunks that can be fetched again, so any cached chunk may b
 
 **Accounting.** Sizes and access order are held in memory with a running total, so hits and inserts neither scan nor commit. Access order is persisted in one transaction at least every `CACHE_RECENCY_PERSIST_SECONDS` while it is changing, and when a store that is not locked is closed. When an existing store is opened, cache files without a record and records without a file are deleted. A database of records that cannot be read costs the cached chunks and nothing else. A cached chunk whose file is missing or damaged is dropped with a warning and fetched again.
 
-**Free space.** The cache keeps the smaller of `DISK_RESERVE_PERCENT` of its volume and `DISK_RESERVE_BYTES_MAX` free, evicting below its own limit when necessary. If the reserve cannot be met even with an empty cache, new chunks are returned without being stored. The reserve is measured on the volume, so it also holds when several Spaces share a disk.
+**Free space.** The cache keeps the smaller of `DISK_RESERVE_PERCENT` of its volume and `DISK_RESERVE_BYTES_MAX` free, evicting below its own limit when necessary. If the reserve cannot be met even with an empty cache, new chunks are returned without being stored. The cache also leaves room for the [file that the store keeps for removing files](05-loopback-nfs-and-recovery.md#nfsv3-correctness-and-mount-parameters) until that is written. The reserve is measured on the volume, so it also holds when several Spaces share a disk.
 
 **Failure.** Caching is best effort. A verified chunk is returned to its readers, and a flush goes on, even when the chunk cannot be stored; the failure is logged and counted.
 

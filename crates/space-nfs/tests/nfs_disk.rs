@@ -9,16 +9,22 @@ use space_core::{
     Result,
 };
 use space_nfs::{
-    limits::STORE_RESERVE_BYTES,
-    proto::{nfs_proc, NfsStat3, NFS_PROGRAM},
+    limits::{STORE_RESERVE_BYTES, STORE_RESERVE_FILE_BYTES},
+    proto::{nfs_proc, CreateHow3, NfsStat3, SAttr3, NFS_PROGRAM},
     xdr::{XdrReader, XdrWriter},
-    ChunkHydrator, ColdReadPolicy, EncryptedLocalStore, NfsEndpoint, NfsServer, SpaceVfs,
-    VolumeSpace,
+    ChunkHydrator, ColdReadPolicy, EncryptedLocalStore, NfsEndpoint, NfsServer, NfsServerHandle,
+    SpaceVfs, VolumeSpace,
 };
-use std::{fs::File, io::Write, path::Path, sync::Arc};
+use std::{
+    fs::File,
+    io::Write,
+    path::Path,
+    sync::Arc,
+    time::{Duration, Instant},
+};
 use support::{
     kernel::{can_mount, run},
-    private_dir, RpcClient,
+    private_dir, Attrs, RpcClient,
 };
 
 const MIB: u64 = 1024 * 1024;
@@ -145,28 +151,104 @@ fn space_on(volume: &Path) -> Arc<SpaceVfs> {
     Arc::new(vfs)
 }
 
+/// Wait until the store in `volume` keeps space for removing files.
+async fn wait_for_reserve(volume: &Path) {
+    let file = volume.join("store/reserve");
+    let started = Instant::now();
+    while !file
+        .metadata()
+        .is_ok_and(|meta| meta.len() == STORE_RESERVE_FILE_BYTES)
+    {
+        assert!(started.elapsed() < Duration::from_secs(60), "no reserve");
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+}
+
+fn sized(size: u64) -> Attrs {
+    Attrs {
+        size: Some(size),
+        ..Attrs::default()
+    }
+}
+
+/// A mounted Space with `ws/dev/{a,b,c}/cold`, whose content is remote, on a volume of its own.
+struct Mounted {
+    vfs: Arc<SpaceVfs>,
+    server: NfsServerHandle,
+    client: RpcClient,
+    root: Vec<u8>,
+    dev: Vec<u8>,
+    cold: Vec<Vec<u8>>,
+    volume: Volume,
+    _sockets: tempfile::TempDir,
+}
+
+impl Mounted {
+    async fn new() -> Self {
+        let volume = Volume::mounted().await;
+        let vfs = space_on(&volume.path());
+        wait_for_reserve(&volume.path()).await;
+        let sockets = private_dir();
+        let endpoint = NfsEndpoint::UnixSocket(sockets.path().join("nfs.sock"));
+        let server = NfsServer::bind(endpoint, Arc::clone(&vfs)).await.unwrap();
+        let mut client = RpcClient::connect(server.address()).await;
+        let root = client.mount("alpha", &server).await;
+        let mut dev = root.clone();
+        for name in ["ws", "dev"] {
+            dev = client.lookup(&dev, name).await.1.unwrap();
+        }
+        let mut cold = Vec::new();
+        for letter in ["a", "b", "c"] {
+            let parent = client.lookup(&dev, letter).await.1.unwrap();
+            cold.push(client.lookup(&parent, "cold").await.1.unwrap());
+        }
+        Self {
+            vfs,
+            server,
+            client,
+            root,
+            dev,
+            cold,
+            volume,
+            _sockets: sockets,
+        }
+    }
+
+    async fn space(&mut self) -> VolumeSpace {
+        volume_space(&mut self.client, &self.root).await
+    }
+
+    /// Let something else take all that is free. Returns its file.
+    async fn fill(&mut self, name: &str) -> std::path::PathBuf {
+        let path = self.volume.path().join(name);
+        fill(&path);
+        assert_eq!(self.space().await.available_bytes, 0);
+        path
+    }
+
+    async fn new_file(&mut self, name: &str, content: &[u8]) -> Vec<u8> {
+        let made = self.client.create_unchecked(&self.dev, name).await;
+        let file = made.1.unwrap();
+        assert_eq!(self.client.write_file(&file, 0, content).await.0, 0);
+        file
+    }
+
+    async fn assert_cold(&mut self, index: usize, is_cached: bool) {
+        let content = letters(b"abc"[index]);
+        let digest = Blake3Digest::hash(&content);
+        let read = self.client.read_file(&self.cold[index], 0, 60_000).await;
+        assert_eq!(read, (0, content));
+        assert_eq!(self.vfs.store().has_cached_chunk(&digest), is_cached);
+    }
+}
+
 #[tokio::test]
-async fn on_a_full_volume_changes_fail_as_such_and_remote_files_stay_readable() {
+async fn on_a_full_volume_writes_fail_as_such_and_remote_files_stay_readable() {
     if !can_mount() {
         return;
     }
-    let volume = Volume::mounted().await;
-    let vfs = space_on(&volume.path());
-    let sockets = private_dir();
-    let endpoint = NfsEndpoint::UnixSocket(sockets.path().join("nfs.sock"));
-    let server = NfsServer::bind(endpoint, Arc::clone(&vfs)).await.unwrap();
-    let mut client = RpcClient::connect(server.address()).await;
-    let root = client.mount("alpha", &server).await;
-    let mut dev = root.clone();
-    for name in ["ws", "dev"] {
-        dev = client.lookup(&dev, name).await.1.unwrap();
-    }
-    let mut cold = Vec::new();
-    for letter in ["a", "b", "c"] {
-        let parent = client.lookup(&dev, letter).await.1.unwrap();
-        cold.push(client.lookup(&parent, "cold").await.1.unwrap());
-    }
-    let before = volume_space(&mut client, &root).await;
+    let mut at = Mounted::new().await;
+    let before = at.space().await;
     assert!(
         before.total_bytes.abs_diff(VOLUME_BYTES) < 8 * MIB,
         "{before:?}"
@@ -175,11 +257,11 @@ async fn on_a_full_volume_changes_fail_as_such_and_remote_files_stay_readable() 
     assert!(before.available_files > 0, "{before:?}");
 
     // A file gets what the volume has except for the reserve of the store.
-    let large = client.create_unchecked(&dev, "large").await.1.unwrap();
     let block = vec![9; 512 * 1024];
-    let mut written = 0;
+    let large = at.new_file("large", &block).await;
+    let mut written = block.len() as u64;
     let refused = loop {
-        let status = client.write_file(&large, written, &block).await.0;
+        let status = at.client.write_file(&large, written, &block).await.0;
         if status != 0 {
             break status;
         }
@@ -191,51 +273,109 @@ async fn on_a_full_volume_changes_fail_as_such_and_remote_files_stay_readable() 
         written.abs_diff(before.available_bytes) < 8 * MIB,
         "{written}, {before:?}"
     );
-    assert!(volume_space(&mut client, &root).await.available_bytes < 2 * MIB);
-    assert_eq!(client.getattr(&large).await.size, written);
+    assert!(at.space().await.available_bytes < 2 * MIB);
+    assert_eq!(at.client.getattr(&large).await.size, written);
     // Chunks and small changes still have room.
-    assert_eq!(
-        client.read_file(&cold[0], 0, 60_000).await,
-        (0, letters(b'a'))
-    );
-    assert!(vfs
-        .store()
-        .has_cached_chunk(&Blake3Digest::hash(&letters(b'a'))));
-    assert_eq!(client.mkdir(&dev, "directory").await.0, 0);
+    at.assert_cold(0, true).await;
+    assert_eq!(at.client.mkdir(&at.dev, "directory").await.0, 0);
 
-    // Something else takes all the rest.
-    let other = volume.path().join("other");
-    fill(&other);
-    assert_eq!(volume_space(&mut client, &root).await.available_bytes, 0);
-    let uncached = vfs.store().cache_stats().uncached_chunks;
+    let other = at.fill("other").await;
+    let uncached = at.vfs.store().cache_stats().uncached_chunks;
+    at.assert_cold(1, false).await;
+    assert_eq!(at.vfs.store().cache_stats().uncached_chunks, uncached + 1);
+    for file in [&large, &at.cold[1].clone()] {
+        assert_eq!(at.client.write_file(file, 0, b"more").await.0, NO_SPACE);
+    }
+    at.assert_cold(1, false).await;
+    assert_eq!(at.client.create_unchecked(&at.dev, "new").await.0, NO_SPACE);
+    assert_eq!(at.client.mkdir(&at.dev, "new").await.0, NO_SPACE);
+    assert_eq!(at.client.link(&large, &at.dev, "new").await, NO_SPACE);
     assert_eq!(
-        client.read_file(&cold[1], 0, 60_000).await,
-        (0, letters(b'b'))
+        at.client.lookup(&at.dev, "new").await.0,
+        NfsStat3::NoEnt as u32
     );
-    assert_eq!(vfs.store().cache_stats().uncached_chunks, uncached + 1);
-    assert_eq!(client.write_file(&large, 0, b"more").await.0, NO_SPACE);
-    assert_eq!(client.write_file(&cold[1], 0, b"more").await.0, NO_SPACE);
-    assert_eq!(
-        client.read_file(&cold[1], 0, 60_000).await,
-        (0, letters(b'b'))
-    );
-    assert_eq!(client.create_unchecked(&dev, "new").await.0, NO_SPACE);
-    assert_eq!(client.mkdir(&dev, "new").await.0, NO_SPACE);
-    assert_eq!(client.remove(&dev, "large").await, NO_SPACE);
-    assert_eq!(client.read_file(&large, 0, 4).await, (0, vec![9; 4]));
 
     // Nothing has to be opened again once there is room.
     std::fs::remove_file(other).unwrap();
-    assert_eq!(client.remove(&dev, "large").await, 0);
-    let again = client.create_unchecked(&dev, "new").await.1.unwrap();
-    assert_eq!(client.write_file(&again, 0, &block).await.0, 0);
-    assert_eq!(
-        client.read_file(&cold[2], 0, 60_000).await,
-        (0, letters(b'c'))
-    );
-    assert!(vfs
-        .store()
-        .has_cached_chunk(&Blake3Digest::hash(&letters(b'c'))));
-    server.shutdown().await;
+    assert_eq!(at.client.remove(&at.dev, "large").await, 0);
+    at.new_file("new", &block).await;
+    at.assert_cold(2, true).await;
+    at.server.shutdown().await;
+}
+
+#[tokio::test]
+async fn on_a_full_volume_files_can_be_removed_and_nothing_is_lost_by_what_fails() {
+    if !can_mount() {
+        return;
+    }
+    let mut at = Mounted::new().await;
+    let long = |letter: u8| vec![letter; 100_000];
+    at.new_file("removed", &long(1)).await;
+    let shorter = at.new_file("shorter", &long(2)).await;
+    let source = at.new_file("source", &long(3)).await;
+    let target = at.new_file("target", &long(4)).await;
+
+    // What frees space, or takes none, goes on with the space that the store has kept for it.
+    let other = at.fill("other").await;
+    assert_eq!(at.client.remove(&at.dev, "removed").await, 0);
+    assert_eq!(at.client.setattr(&shorter, &sized(70_000)).await, 0);
+    let read = at.client.read_file(&shorter, 0, 100_000).await;
+    assert_eq!(read, (0, vec![2; 70_000]));
+    assert_eq!(at.client.create_unchecked(&at.dev, "new").await.0, NO_SPACE);
+
+    // Then that is taken as well, and what fails has changed nothing.
+    let another = at.fill("another").await;
+    assert_eq!(at.client.remove(&at.dev, "target").await, NO_SPACE);
+    let renamed = at.client.rename(&at.dev, "source", &at.dev, "target").await;
+    assert_eq!(renamed.0, NO_SPACE);
+    assert_eq!(at.client.setattr(&target, &sized(10)).await, NO_SPACE);
+    let emptied = at.client.create_with(&at.dev, "target", &sized(0)).await;
+    assert_eq!(emptied.0, NO_SPACE);
+    for (name, file, letter) in [("source", &source, 3), ("target", &target, 4)] {
+        let found = at.client.lookup(&at.dev, name).await.1.unwrap();
+        assert_eq!(&found, file);
+        let content = at.client.read_file(&found, 0, 200_000).await;
+        assert_eq!(content, (0, long(letter)), "{name}");
+    }
+
+    for file in [other, another] {
+        std::fs::remove_file(file).unwrap();
+    }
+    let renamed = at.client.rename(&at.dev, "source", &at.dev, "target").await;
+    assert_eq!(renamed.0, 0);
+    assert_eq!(at.client.lookup(&at.dev, "target").await.1.unwrap(), source);
+    let content = at.client.read_file(&source, 0, 200_000).await;
+    assert_eq!(content, (0, long(3)));
+    wait_for_reserve(&at.volume.path()).await;
+    at.server.shutdown().await;
+}
+
+/// The space that is kept is also enough to open the store, and then to remove files.
+#[tokio::test]
+async fn a_store_on_a_full_volume_opens_and_files_can_be_removed() {
+    if !can_mount() {
+        return;
+    }
+    let volume = Volume::mounted().await;
+    let vfs = space_on(&volume.path());
+    wait_for_reserve(&volume.path()).await;
+    let dev = vfs.lookup_rel_path("ws/dev").unwrap().unwrap();
+    let how = CreateHow3::Unchecked(SAttr3::default());
+    let kept = vfs.create(dev, "kept", how).await.unwrap().ino;
+    let content = vec![5; 100_000];
+    vfs.write(kept, 0, &content).await.unwrap();
+    vfs.create(dev, "removed", how).await.unwrap();
     drop(vfs);
+    fill(&volume.path().join("other"));
+
+    let store = EncryptedLocalStore::open(&volume.path().join("store"), [7; 32], 1 << 30).unwrap();
+    let policy = ColdReadPolicy::default();
+    let name = SpaceName::new("alpha").unwrap();
+    let vfs = SpaceVfs::new(name, Arc::new(store), Arc::new(Letters), policy).unwrap();
+    vfs.activate_workspace_lease(&WorkspaceName::new("dev").unwrap())
+        .unwrap();
+    let full = vfs.create(dev, "new", how).await.unwrap_err();
+    assert_eq!(full.0, NfsStat3::NoSpc);
+    vfs.remove(dev, "removed").unwrap();
+    assert_eq!(vfs.read(kept, 0, 200_000).await.unwrap().data, content);
 }

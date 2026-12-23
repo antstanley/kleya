@@ -41,6 +41,14 @@ impl Connection {
         }
     }
 
+    /// One on which as many calls wait as may.
+    #[cfg(test)]
+    pub(crate) fn without_places() -> Self {
+        let connection = Self::new();
+        connection.waiting.forget_permits(NFS_COLD_RPCS_MAX);
+        connection
+    }
+
     /// Run a procedure to its end if it need not wait, or if it may.
     ///
     /// A procedure waits only for the store, a peer or an inode lock, and only before it changes

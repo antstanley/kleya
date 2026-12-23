@@ -6,7 +6,10 @@ use crate::{
     inode_locks::{ExclusiveInodeLock, InodeLocks},
     limits::CREATE_ATTEMPTS_MAX,
     proto::{access3, CreateHow3, FAttr3, FType3, NfsStat3, SAttr3, WccData},
-    storage::{EncryptedLocalStore, StoredInode, ROOT_INO, VIRTUAL_ALLOWED_SIGNERS_INO},
+    storage::{
+        EncryptedLocalStore, ObjectChanges, Room, StoredInode, ROOT_INO,
+        VIRTUAL_ALLOWED_SIGNERS_INO,
+    },
     volume::is_out_of_space,
 };
 use async_trait::async_trait;
@@ -32,6 +35,7 @@ use std::{
     },
     time::{Duration, Instant},
 };
+use tracing::warn;
 
 mod local_copy;
 mod staging;
@@ -418,7 +422,7 @@ impl SpaceVfs {
             has_upper_extents: false,
             artifact_published,
         };
-        self.store.put_inode(&inode)?;
+        self.store.put_inode(&inode, Room::Free)?;
         let mut entries = self.store.get_dirents(parent_ino)?;
         entries.insert(name.to_owned(), ino);
         self.store.put_dirents(parent_ino, &entries)?;
@@ -439,7 +443,7 @@ impl SpaceVfs {
             let now = now.max(dir.ctime_ns.saturating_add(1));
             dir.mtime_ns = now;
             dir.ctime_ns = now;
-            self.store.put_inode(&dir)?;
+            self.store.put_inode(&dir, Room::Free)?;
         }
         Ok(())
     }
@@ -491,7 +495,7 @@ impl SpaceVfs {
                 has_upper_extents: false,
                 artifact_published: false,
             };
-            self.store.put_inode(&root)?;
+            self.store.put_inode(&root, Room::Free)?;
             self.store.put_dirents(ROOT_INO, &BTreeMap::new())?;
         }
         for path in [
@@ -552,7 +556,7 @@ impl SpaceVfs {
                 has_upper_extents: false,
                 artifact_published: false,
             };
-            self.store.put_inode(&dir_inode)?;
+            self.store.put_inode(&dir_inode, Room::Free)?;
             self.store.put_dirents(child_ino, &BTreeMap::new())?;
             entries.insert((*seg).to_owned(), child_ino);
             self.store.put_dirents(cur, &entries)?;
@@ -560,7 +564,7 @@ impl SpaceVfs {
                 parent.nlink = parent.nlink.saturating_add(1);
                 parent.mtime_ns = now;
                 parent.ctime_ns = now;
-                self.store.put_inode(&parent)?;
+                self.store.put_inode(&parent, Room::Free)?;
             }
             if let Ok(mut pm) = self.parent_map.write() {
                 pm.insert(child_ino, (cur, (*seg).to_owned()));
@@ -1033,17 +1037,44 @@ impl SpaceVfs {
             });
         }
 
-        let data = if inode.has_upper_extents || inode.remote_payload.is_none() {
-            self.store
-                .read_upper_range(ino, offset, count as usize, inode.size)
-                .map_err(|_| (NfsStat3::Io, Some(attr)))?
-        } else {
-            self.read_remote_payload(&inode, offset, count as usize)
-                .await
-                .map_err(|e| (e, Some(attr)))?
-        };
+        if inode.has_upper_extents || inode.remote_payload.is_none() {
+            return self.read_local(&inode, offset, count);
+        }
+        let data = self
+            .read_remote_payload(&inode, offset, count as usize)
+            .await
+            .map_err(|e| (e, Some(attr)))?;
         let eof = offset.saturating_add(data.len() as u64) >= inode.size;
         Ok(ReadResult { attr, data, eof })
+    }
+
+    /// Read from the extents of a file at an `offset` within it.
+    fn read_local(
+        &self,
+        inode: &StoredInode,
+        offset: u64,
+        count: u32,
+    ) -> std::result::Result<ReadResult, (NfsStat3, Option<FAttr3>)> {
+        assert!(offset < inode.size);
+        let mut data = self
+            .store
+            .read_upper_range(inode.ino, offset, count as usize, inode.size)
+            .map_err(|_| (NfsStat3::Io, Some(inode.to_fattr3())))?;
+        // Extents that were deleted meanwhile, because the file was removed or got shorter, have
+        // been read as zeros.
+        let now = self
+            .store
+            .get_inode(inode.ino)
+            .map_err(|_| (NfsStat3::Io, None))?
+            .ok_or((NfsStat3::Stale, None))?;
+        let size = now.size.min(inode.size);
+        let left = usize::try_from(size.saturating_sub(offset)).unwrap_or(usize::MAX);
+        data.truncate(left);
+        Ok(ReadResult {
+            attr: now.to_fattr3(),
+            eof: offset.saturating_add(data.len() as u64) >= now.size,
+            data,
+        })
     }
 
     async fn read_remote_payload(
@@ -1144,23 +1175,57 @@ impl SpaceVfs {
         data.to_vec()
     }
 
-    /// Delete what the extents of `inode` hold beyond its size or beyond `new_size`, before the
-    /// file gets that size.
+    /// Delete what the extents of `inode` hold beyond its size, before the file may grow.
     ///
     /// A change that failed when its inode was to be stored can have left bytes beyond the end of
     /// the file. If the file then grows, they must read as zeros.
-    fn cut_extents(&self, inode: &StoredInode, new_size: u64) -> std::result::Result<(), NfsStat3> {
+    fn cut_extents(&self, inode: &StoredInode) -> std::result::Result<(), NfsStat3> {
         assert_eq!(inode.ftype, FType3::Reg);
-        let end = new_size.min(inode.size);
-        let cut = self.store.truncate_upper_extents(inode.ino, end);
+        let cut = self.store.truncate_upper_extents(inode.ino, inode.size);
         cut.map(drop).map_err(|err| change_failed(&err))
     }
 
-    /// Delete a file that has no name left. The inode goes first, see [`Self::inode_locks`].
-    fn delete_file(&self, ino: u64) {
+    /// Delete the extents beyond `size` after the inode has been stored with that size, or after
+    /// it has been deleted.
+    ///
+    /// In this order a change that fails has lost nothing. What cannot be deleted now is deleted
+    /// before the file grows again.
+    fn drop_extents(&self, ino: u64, size: u64) {
         assert!(ino != ROOT_INO && ino != VIRTUAL_ALLOWED_SIGNERS_INO);
-        let _ = self.store.delete_inode(ino);
-        let _ = self.store.delete_all_upper_extents(ino);
+        if let Err(err) = self.store.truncate_upper_extents(ino, size) {
+            warn!(ino, error = %err, "could not delete the data that a file no longer has");
+        }
+    }
+
+    /// Store a new object with its entry in `dir`, in one step. `entries` are those of `dir`.
+    fn commit_new(
+        &self,
+        new: &StoredInode,
+        dir: &StoredInode,
+        mut entries: BTreeMap<String, u64>,
+        name: &str,
+    ) -> std::result::Result<(), NfsStat3> {
+        assert_ne!(new.ino, dir.ino);
+        let replaced = entries.insert(name.to_owned(), new.ino);
+        assert_eq!(replaced, None);
+        // A program can ask for the new object as soon as it is stored.
+        if let Ok(mut parents) = self.parent_map.write() {
+            parents.insert(new.ino, (dir.ino, name.to_owned()));
+        }
+        let mut changes = ObjectChanges {
+            inodes: vec![new.clone(), dir.clone()],
+            dirents: vec![(dir.ino, entries)],
+            removed: Vec::new(),
+        };
+        if new.ftype == FType3::Dir {
+            changes.dirents.push((new.ino, BTreeMap::new()));
+        }
+        self.store.apply(&changes, Room::Free).map_err(|err| {
+            if let Ok(mut parents) = self.parent_map.write() {
+                parents.remove(&new.ino);
+            }
+            change_failed(&err)
+        })
     }
 
     /// Whether a write of `len` bytes may change the file now. Returns the inode, its path, and
@@ -1218,20 +1283,18 @@ impl SpaceVfs {
         let reported_len = u32::try_from(data.len()).unwrap_or(u32::MAX);
         let pre_wcc = current.to_fattr3().to_wcc_attr();
 
-        if payload.len() != data.len() && offset == 0 {
-            let _ = self.store.truncate_upper_extents(ino, payload.len() as u64);
-            current.size = payload.len() as u64;
-        }
+        // A Git file that is rewritten for this mount is all that the file then holds.
+        let is_rewritten = payload.len() != data.len();
+        assert!(!is_rewritten || offset == 0);
         if offset > current.size {
-            self.cut_extents(&current, offset)
-                .map_err(|stat| (stat, err_wcc))?;
+            self.cut_extents(&current).map_err(|stat| (stat, err_wcc))?;
         }
         self.store
             .write_upper_range(ino, offset, &payload)
             .map_err(|err| (change_failed(&err), err_wcc))?;
         let end_off = offset.saturating_add(written_len as u64);
         assert!(end_off <= FILE_BYTES_MAX);
-        if written_len > 0 && end_off > current.size {
+        if is_rewritten || (written_len > 0 && end_off > current.size) {
             current.size = end_off;
         }
         current.has_upper_extents = true;
@@ -1242,8 +1305,11 @@ impl SpaceVfs {
             copy.keep();
         }
         self.store
-            .put_inode(&current)
+            .put_inode(&current, Room::Free)
             .map_err(|err| (change_failed(&err), err_wcc))?;
+        if is_rewritten {
+            self.drop_extents(ino, current.size);
+        }
 
         Ok(WriteResult {
             file_wcc: WccData {
@@ -1329,9 +1395,11 @@ impl SpaceVfs {
         if let Some(mode) = sattr.mode {
             current.mode = mode & MODE_MASK;
         }
+        let shrinks = sattr.size.is_some_and(|size| size < current.size);
         if let Some(new_size) = sattr.size {
-            self.cut_extents(&current, new_size)
-                .map_err(|stat| (stat, err_wcc))?;
+            if !shrinks {
+                self.cut_extents(&current).map_err(|stat| (stat, err_wcc))?;
+            }
             current.size = new_size;
             current.has_upper_extents = true;
             current.mtime_ns = now;
@@ -1347,8 +1415,11 @@ impl SpaceVfs {
             copy.keep();
         }
         self.store
-            .put_inode(&current)
+            .put_inode(&current, Room::Reserve)
             .map_err(|err| (change_failed(&err), err_wcc))?;
+        if shrinks {
+            self.drop_extents(ino, current.size);
+        }
         Ok(WccData {
             before: Some(pre_wcc),
             after: Some(current.to_fattr3()),
@@ -1515,9 +1586,12 @@ impl SpaceVfs {
     ) -> std::result::Result<StoredInode, NfsStat3> {
         assert_eq!(existing.ftype, FType3::Reg);
         let now = self.store.next_monotonic_ns();
+        let shrinks = sattr.size.is_some_and(|size| size < existing.size);
         if let Some(new_size) = sattr.size {
             assert!(copy.is_some() || !existing.is_remote() || new_size == 0);
-            self.cut_extents(&existing, new_size)?;
+            if !shrinks {
+                self.cut_extents(&existing)?;
+            }
             existing.size = new_size;
             existing.has_upper_extents = true;
         }
@@ -1530,8 +1604,11 @@ impl SpaceVfs {
             copy.keep();
         }
         self.store
-            .put_inode(&existing)
+            .put_inode(&existing, Room::Reserve)
             .map_err(|err| change_failed(&err))?;
+        if shrinks {
+            self.drop_extents(existing.ino, existing.size);
+        }
         Ok(existing)
     }
 
@@ -1539,7 +1616,7 @@ impl SpaceVfs {
     fn insert_new_file(
         &self,
         mut dir: StoredInode,
-        mut entries: BTreeMap<String, u64>,
+        entries: BTreeMap<String, u64>,
         name: &str,
         how: CreateHow3,
     ) -> std::result::Result<CreatedEntry, (NfsStat3, WccData)> {
@@ -1576,21 +1653,10 @@ impl SpaceVfs {
             has_upper_extents: true,
             artifact_published: false,
         };
-        self.store
-            .put_inode(&new_inode)
-            .map_err(|err| (change_failed(&err), err_wcc))?;
-        entries.insert(name.to_owned(), new_ino);
-        self.store
-            .put_dirents(dir.ino, &entries)
-            .map_err(|err| (change_failed(&err), err_wcc))?;
         dir.mtime_ns = now;
         dir.ctime_ns = now;
-        self.store
-            .put_inode(&dir)
-            .map_err(|err| (change_failed(&err), err_wcc))?;
-        if let Ok(mut pm) = self.parent_map.write() {
-            pm.insert(new_ino, (dir.ino, name.to_owned()));
-        }
+        self.commit_new(&new_inode, &dir, entries, name)
+            .map_err(|stat| (stat, err_wcc))?;
         Ok(CreatedEntry {
             ino: new_ino,
             attr: new_inode.to_fattr3(),
@@ -1640,7 +1706,7 @@ impl SpaceVfs {
         if let Err(stat) = self.check_write_allowed(&target_rel, WriteKind::CreateOrMutate) {
             return Err((stat, err_wcc));
         }
-        let mut entries = self
+        let entries = self
             .store
             .get_dirents(dir_ino)
             .map_err(|err| (change_failed(&err), err_wcc))?;
@@ -1670,25 +1736,11 @@ impl SpaceVfs {
             has_upper_extents: false,
             artifact_published: false,
         };
-        self.store
-            .put_inode(&new_dir)
-            .map_err(|err| (change_failed(&err), err_wcc))?;
-        self.store
-            .put_dirents(new_ino, &BTreeMap::new())
-            .map_err(|err| (change_failed(&err), err_wcc))?;
-        entries.insert(name.to_owned(), new_ino);
-        self.store
-            .put_dirents(dir_ino, &entries)
-            .map_err(|err| (change_failed(&err), err_wcc))?;
         dir.nlink = dir.nlink.saturating_add(1);
         dir.mtime_ns = now;
         dir.ctime_ns = now;
-        self.store
-            .put_inode(&dir)
-            .map_err(|err| (change_failed(&err), err_wcc))?;
-        if let Ok(mut pm) = self.parent_map.write() {
-            pm.insert(new_ino, (dir_ino, name.to_owned()));
-        }
+        self.commit_new(&new_dir, &dir, entries, name)
+            .map_err(|stat| (stat, err_wcc))?;
         Ok(CreatedEntry {
             ino: new_ino,
             attr: new_dir.to_fattr3(),
@@ -1748,7 +1800,7 @@ impl SpaceVfs {
         if let Err(stat) = self.check_write_allowed(&target_rel, WriteKind::CreateOrMutate) {
             return Err((stat, err_wcc));
         }
-        let mut entries = self
+        let entries = self
             .store
             .get_dirents(dir_ino)
             .map_err(|err| (change_failed(&err), err_wcc))?;
@@ -1779,21 +1831,10 @@ impl SpaceVfs {
             has_upper_extents: false,
             artifact_published: false,
         };
-        self.store
-            .put_inode(&lnk)
-            .map_err(|err| (change_failed(&err), err_wcc))?;
-        entries.insert(name.to_owned(), new_ino);
-        self.store
-            .put_dirents(dir_ino, &entries)
-            .map_err(|err| (change_failed(&err), err_wcc))?;
         dir.mtime_ns = now;
         dir.ctime_ns = now;
-        self.store
-            .put_inode(&dir)
-            .map_err(|err| (change_failed(&err), err_wcc))?;
-        if let Ok(mut pm) = self.parent_map.write() {
-            pm.insert(new_ino, (dir_ino, name.to_owned()));
-        }
+        self.commit_new(&lnk, &dir, entries, name)
+            .map_err(|stat| (stat, err_wcc))?;
         Ok(CreatedEntry {
             ino: new_ino,
             attr: lnk.to_fattr3(),
@@ -1860,26 +1901,29 @@ impl SpaceVfs {
             return Err((NfsStat3::RoFs, err_wcc));
         }
         entries.remove(name);
-        self.store
-            .put_dirents(dir_ino, &entries)
-            .map_err(|err| (change_failed(&err), err_wcc))?;
         let now = self.store.next_monotonic_ns();
-        child.nlink = child.nlink.saturating_sub(1);
-        if child.nlink == 0 {
-            self.delete_file(child_ino);
-            self.unlink_parent_ref(child_ino, dir_ino, name, true);
-        } else {
-            child.ctime_ns = now;
-            self.store
-                .put_inode(&child)
-                .map_err(|err| (change_failed(&err), err_wcc))?;
-            self.unlink_parent_ref(child_ino, dir_ino, name, false);
-        }
         dir.mtime_ns = now;
         dir.ctime_ns = now;
+        child.nlink = child.nlink.saturating_sub(1);
+        child.ctime_ns = now;
+        let is_last = child.nlink == 0;
+        let mut changes = ObjectChanges {
+            inodes: vec![dir.clone()],
+            dirents: vec![(dir_ino, entries)],
+            removed: Vec::new(),
+        };
+        if is_last {
+            changes.removed.push(child_ino);
+        } else {
+            changes.inodes.push(child);
+        }
         self.store
-            .put_inode(&dir)
+            .apply(&changes, Room::Reserve)
             .map_err(|err| (change_failed(&err), err_wcc))?;
+        if is_last {
+            self.drop_extents(child_ino, 0);
+        }
+        self.unlink_parent_ref(child_ino, dir_ino, name, is_last);
         Ok(WccData {
             before: Some(pre_dir.to_wcc_attr()),
             after: Some(dir.to_fattr3()),
@@ -1946,21 +1990,21 @@ impl SpaceVfs {
             return Err((NfsStat3::NotEmpty, err_wcc));
         }
         entries.remove(name);
-        self.store
-            .put_dirents(dir_ino, &entries)
-            .map_err(|err| (change_failed(&err), err_wcc))?;
-        let _ = self.store.delete_dirents(child_ino);
-        let _ = self.store.delete_inode(child_ino);
-        if let Ok(mut pm) = self.parent_map.write() {
-            pm.remove(&child_ino);
-        }
         let now = self.store.next_monotonic_ns();
         dir.nlink = dir.nlink.saturating_sub(1).max(2);
         dir.mtime_ns = now;
         dir.ctime_ns = now;
+        let changes = ObjectChanges {
+            inodes: vec![dir.clone()],
+            dirents: vec![(dir_ino, entries)],
+            removed: vec![child_ino],
+        };
         self.store
-            .put_inode(&dir)
+            .apply(&changes, Room::Reserve)
             .map_err(|err| (change_failed(&err), err_wcc))?;
+        if let Ok(mut pm) = self.parent_map.write() {
+            pm.remove(&child_ino);
+        }
         Ok(WccData {
             before: Some(pre_dir.to_wcc_attr()),
             after: Some(dir.to_fattr3()),
@@ -2055,7 +2099,9 @@ impl SpaceVfs {
                 .map_err(|err| (change_failed(&err), err_from, err_to))?
         };
 
-        // Handle overwriting an existing destination entry.
+        let mut changes = ObjectChanges::default();
+        // What had the new name, and whether that was its last one.
+        let mut replaced = None;
         if let Some(&existing_ino) = to_entries.get(to_name) {
             if existing_ino != moved_ino {
                 if let Some(mut existing) = self
@@ -2074,74 +2120,61 @@ impl SpaceVfs {
                         if !sub.is_empty() {
                             return Err((NfsStat3::NotEmpty, err_from, err_to));
                         }
-                        let _ = self.store.delete_dirents(existing_ino);
-                        let _ = self.store.delete_inode(existing_ino);
+                        changes.removed.push(existing_ino);
+                        replaced = Some((existing_ino, true));
                     } else {
                         if moved_inode.ftype == FType3::Dir {
                             return Err((NfsStat3::NotDir, err_from, err_to));
                         }
                         existing.nlink = existing.nlink.saturating_sub(1);
+                        replaced = Some((existing_ino, existing.nlink == 0));
                         if existing.nlink == 0 {
-                            self.delete_file(existing_ino);
-                            self.unlink_parent_ref(existing_ino, to_dir_ino, to_name, true);
+                            changes.removed.push(existing_ino);
                         } else {
-                            let _ = self.store.put_inode(&existing);
-                            self.unlink_parent_ref(existing_ino, to_dir_ino, to_name, false);
+                            changes.inodes.push(existing);
                         }
-                    }
-                    if existing.ftype == FType3::Dir {
-                        self.unlink_parent_ref(existing_ino, to_dir_ino, to_name, true);
                     }
                 }
             }
         }
 
         let now = self.store.next_monotonic_ns();
+        from_entries.remove(from_name);
+        from_dir.mtime_ns = now;
+        from_dir.ctime_ns = now;
         if from_dir_ino == to_dir_ino {
-            from_entries.remove(from_name);
             from_entries.insert(to_name.to_owned(), moved_ino);
-            self.store
-                .put_dirents(from_dir_ino, &from_entries)
-                .map_err(|err| (change_failed(&err), err_from, err_to))?;
-            from_dir.mtime_ns = now;
-            from_dir.ctime_ns = now;
-            self.store
-                .put_inode(&from_dir)
-                .map_err(|err| (change_failed(&err), err_from, err_to))?;
             to_dir = from_dir.clone();
         } else {
-            from_entries.remove(from_name);
             to_entries.insert(to_name.to_owned(), moved_ino);
-            self.store
-                .put_dirents(from_dir_ino, &from_entries)
-                .map_err(|err| (change_failed(&err), err_from, err_to))?;
-            self.store
-                .put_dirents(to_dir_ino, &to_entries)
-                .map_err(|err| (change_failed(&err), err_from, err_to))?;
             if moved_inode.ftype == FType3::Dir {
                 from_dir.nlink = from_dir.nlink.saturating_sub(1).max(2);
                 to_dir.nlink = to_dir.nlink.saturating_add(1);
             }
-            from_dir.mtime_ns = now;
-            from_dir.ctime_ns = now;
             to_dir.mtime_ns = now;
             to_dir.ctime_ns = now;
-            self.store
-                .put_inode(&from_dir)
-                .map_err(|err| (change_failed(&err), err_from, err_to))?;
-            self.store
-                .put_inode(&to_dir)
-                .map_err(|err| (change_failed(&err), err_from, err_to))?;
+            changes.inodes.push(to_dir.clone());
+            changes.dirents.push((to_dir_ino, to_entries));
         }
+        changes.inodes.push(from_dir.clone());
+        changes.dirents.push((from_dir_ino, from_entries));
 
         // Publishing via atomic RENAME3 into `artifacts/` marks the file read-only (`NFS3ERR_ROFS`).
         if to_rel.starts_with("artifacts/") && moved_inode.ftype == FType3::Reg {
             moved_inode.artifact_published = true;
         }
         moved_inode.ctime_ns = now;
+        changes.inodes.push(moved_inode);
+        // All of it or nothing, so a rename that fails loses neither of the two files.
         self.store
-            .put_inode(&moved_inode)
+            .apply(&changes, Room::Reserve)
             .map_err(|err| (change_failed(&err), err_from, err_to))?;
+        if let Some((existing_ino, is_last)) = replaced {
+            if is_last {
+                self.drop_extents(existing_ino, 0);
+            }
+            self.unlink_parent_ref(existing_ino, to_dir_ino, to_name, is_last);
+        }
         if let Ok(mut pm) = self.parent_map.write() {
             pm.insert(moved_ino, (to_dir_ino, to_name.to_owned()));
         }
@@ -2233,20 +2266,20 @@ impl SpaceVfs {
         check_not_workspace_root(&dest_rel)
             .map_err(|stat| (stat, Some(target.to_fattr3()), err_wcc))?;
         let now = self.store.next_monotonic_ns();
+        let pre_target = target.to_fattr3();
         target.nlink = target.nlink.saturating_add(1);
         target.ctime_ns = now;
         entries.insert(name.to_owned(), file_ino);
         dir.mtime_ns = now;
         dir.ctime_ns = now;
+        let changes = ObjectChanges {
+            inodes: vec![target.clone(), dir.clone()],
+            dirents: vec![(dir_ino, entries)],
+            removed: Vec::new(),
+        };
         self.store
-            .put_inode(&target)
-            .map_err(|err| (change_failed(&err), Some(target.to_fattr3()), err_wcc))?;
-        self.store
-            .put_dirents(dir_ino, &entries)
-            .map_err(|err| (change_failed(&err), Some(target.to_fattr3()), err_wcc))?;
-        self.store
-            .put_inode(&dir)
-            .map_err(|err| (change_failed(&err), Some(target.to_fattr3()), err_wcc))?;
+            .apply(&changes, Room::Free)
+            .map_err(|err| (change_failed(&err), Some(pre_target), err_wcc))?;
         if let Ok(mut ex) = self.extra_links.write() {
             ex.entry(file_ino)
                 .or_default()

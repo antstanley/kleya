@@ -12,8 +12,8 @@ use space_nfs::{
     limits::NFS_COLD_RPCS_MAX,
     proto::{nfs_proc, NfsStat3, NFS_PROGRAM},
     xdr::{XdrReader, XdrWriter},
-    ChunkHydrator, ColdReadPolicy, EncryptedLocalStore, NfsEndpoint, NfsServer, NfsServerHandle,
-    SpaceVfs,
+    ChunkHydrator, ChunkOrigin, ColdReadPolicy, EncryptedLocalStore, NfsEndpoint, NfsServer,
+    NfsServerHandle, SpaceVfs,
 };
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -314,6 +314,83 @@ async fn a_shutdown_gives_up_only_what_waits() {
         }
         assert!(space.client.receive().await.is_none());
         assert_eq!(space.vfs.read(ino, 0, 10).await.unwrap().data, b"warm");
+    }
+}
+
+/// Source whose fetches take a while to end after they have been given up.
+struct Lingering {
+    begun: AtomicUsize,
+    ended: Arc<AtomicUsize>,
+}
+
+struct Linger(Arc<AtomicUsize>);
+
+impl Drop for Linger {
+    fn drop(&mut self) {
+        std::thread::sleep(Duration::from_millis(300));
+        self.0.fetch_add(1, Ordering::SeqCst);
+    }
+}
+
+#[async_trait]
+impl ChunkHydrator for Lingering {
+    async fn fetch_chunk(&self, _digest: &Blake3Digest) -> Result<Option<Vec<u8>>> {
+        let _linger = Linger(Arc::clone(&self.ended));
+        self.begun.fetch_add(1, Ordering::SeqCst);
+        std::future::pending().await
+    }
+}
+
+/// What a teardown does next must not meet a call that is still at work.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_server_has_ended_every_call_when_it_says_so() {
+    for (is_revoked, unread) in [(true, 0), (false, 0), (false, 32)] {
+        let dir = private_dir();
+        let source = Arc::new(Lingering {
+            begun: AtomicUsize::new(0),
+            ended: Arc::default(),
+        });
+        let vfs = space(dir.path(), "alpha", Arc::clone(&source) as _);
+        for index in 0..3 {
+            seed_cold(&vfs, &format!("cold-{index}"), &cold_content(index));
+        }
+        let content = vec![1; 60_000];
+        seed_cold(&vfs, "warm", &content);
+        let digest = Blake3Digest::hash(&content);
+        let cached = vfs
+            .store()
+            .put_cached_chunk(&digest, &content, ChunkOrigin::Read);
+        cached.unwrap();
+        let endpoint = NfsEndpoint::UnixSocket(dir.path().join("nfs.sock"));
+        let server = NfsServer::bind(endpoint, vfs).await.unwrap();
+        let mut client = RpcClient::connect(server.address()).await;
+        let root = client.mount("alpha", &server).await;
+        let warm = client.lookup(&root, "warm").await.1.unwrap();
+        let mut calls = Vec::new();
+        for index in 0..3 {
+            let file = client.lookup(&root, &format!("cold-{index}")).await;
+            calls.push(read_args(&file.1.unwrap(), 0, 10));
+        }
+        // Replies that the client does not read, so that none can be written any more.
+        for _ in 0..unread {
+            calls.push(read_args(&warm, 0, 60_000));
+        }
+        for args in calls {
+            let sent = client.send(NFS_PROGRAM, nfs_proc::READ, &args);
+            sent.await.unwrap();
+        }
+        let waiting = async {
+            while source.begun.load(Ordering::SeqCst) < 3 {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        };
+        timeout(LIMIT, waiting).await.unwrap();
+        if is_revoked {
+            timeout(LIMIT, server.revoke()).await.unwrap();
+            assert_eq!(source.ended.load(Ordering::SeqCst), 3);
+        }
+        timeout(LIMIT, server.shutdown()).await.unwrap();
+        assert_eq!(source.ended.load(Ordering::SeqCst), 3);
     }
 }
 

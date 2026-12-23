@@ -157,7 +157,7 @@ Only the user who mounted a Space can use its files. Root is refused like any ot
 
 The disk that holds the Space's local store is full, even without the [chunk cache](spaces.md#chunk-cache-and-disk-space), which makes room by itself. Edits that are not flushed yet need this space, and so do files that you changed. Nothing that was written before is lost, and remote files can still be read.
 
-Remove files in the Space, or free space elsewhere on the disk. If another program has filled the disk completely, free some space there first, because removing files in the Space needs a little room too. The Space goes on without being mounted again.
+Remove files in the Space, or free space elsewhere on the disk. The Space keeps 32 MiB of the disk so that files can be removed even if another program has filled it. If removing fails too, that has been used up, so free some space elsewhere first. The Space goes on without being mounted again.
 
 ### `the mountpoint is busy`
 

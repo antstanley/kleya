@@ -3,8 +3,9 @@
 
 use crate::{
     cache::{CacheStats, ChunkCache, ChunkOrigin},
-    limits::CACHE_EVICT_RETRY_BYTES,
+    limits::{CACHE_EVICT_RETRY_BYTES, STORE_RESERVE_FILE_BYTES},
     proto::{FAttr3, FType3, NfsTime3, VERF3_LEN},
+    reserve::Reserve,
     volume::{is_out_of_space, measure_volume_of, VolumeSpace},
 };
 use redb::{Database, ReadableTable, TableDefinition, WriteTransaction};
@@ -111,6 +112,16 @@ impl StoredInode {
             ctime: NfsTime3::from_nanos(self.ctime_ns),
         }
     }
+}
+
+/// Free space that a change of the database may take when the volume is nearly full.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Room {
+    /// What is free beside the space that is kept for [`Room::Reserve`].
+    Free,
+    /// Also the space that is kept for it. For a change that frees space or takes none, and for
+    /// what has to be stored so that edits can be flushed.
+    Reserve,
 }
 
 /// Objects that are stored and deleted in one step.
@@ -266,6 +277,8 @@ impl EncryptedLocalStore {
         let cache_dir = state_dir.join("cache");
         fs::create_dir_all(&upper_dir)?;
         fs::create_dir_all(&cache_dir)?;
+        // Opening the databases writes to them, for which a full volume needs this space.
+        let reserve = Reserve::released(state_dir.join("reserve"), STORE_RESERVE_FILE_BYTES);
 
         #[cfg(unix)]
         let (owner_uid, group_id) = {
@@ -296,7 +309,8 @@ impl EncryptedLocalStore {
             .map_or(FIRST_DYNAMIC_INO, u64::from_be_bytes);
         let k_local = Arc::new(RwLock::new(LocalKey::new(Zeroizing::new(k_local))));
         let measure = measure_volume_of(state_dir.to_path_buf());
-        let cache = ChunkCache::open(cache_dir, Arc::clone(&k_local), cache_max_bytes, measure)?;
+        let cache_key = Arc::clone(&k_local);
+        let cache = ChunkCache::open(cache_dir, cache_key, cache_max_bytes, measure, reserve)?;
         Ok(Self {
             db,
             upper_dir,
@@ -317,8 +331,8 @@ impl EncryptedLocalStore {
     }
 
     /// Start a change of the database, if the volume has room for it.
-    fn begin_write(&self) -> Result<WriteTransaction> {
-        self.cache.make_room_for_records()?;
+    fn begin_write(&self, room: Room) -> Result<WriteTransaction> {
+        self.cache.make_room_for_records(room)?;
         self.db.begin_write().map_err(map_redb)
     }
 
@@ -399,9 +413,9 @@ impl EncryptedLocalStore {
     }
 
     /// Store and delete `changes` in one transaction. If it fails, nothing has changed.
-    pub fn apply(&self, changes: &ObjectChanges) -> Result<()> {
+    pub fn apply(&self, changes: &ObjectChanges, room: Room) -> Result<()> {
         let key = self.key()?;
-        let tx = self.begin_write()?;
+        let tx = self.begin_write(room)?;
         {
             let mut inodes = tx.open_table(INODES_TABLE).map_err(map_redb)?;
             let mut dirents = tx.open_table(DIRENTS_TABLE).map_err(map_redb)?;
@@ -429,7 +443,7 @@ impl EncryptedLocalStore {
         let local = self.key()?;
         let aad = format!("redb:meta:{key}");
         let sealed = seal_local_blob(&local.bytes, aad.as_bytes(), value)?;
-        let tx = self.begin_write()?;
+        let tx = self.begin_write(Room::Free)?;
         {
             let mut tbl = tx.open_table(META_TABLE).map_err(map_redb)?;
             tbl.insert(key, sealed.as_slice()).map_err(map_redb)?;
@@ -449,7 +463,7 @@ impl EncryptedLocalStore {
         assert_ne!(key, "");
         let aad = format!("redb:journal:{key}");
         let sealed = seal_local_blob(&local.bytes, aad.as_bytes(), value)?;
-        let tx = self.begin_write()?;
+        let tx = self.begin_write(Room::Reserve)?;
         {
             let mut tbl = tx.open_table(JOURNAL_TABLE).map_err(map_redb)?;
             tbl.insert(key, sealed.as_slice()).map_err(map_redb)?;
@@ -484,7 +498,7 @@ impl EncryptedLocalStore {
 
     /// Remove the record journaled for `key`, if any.
     pub fn remove_journal(&self, key: &str) -> Result<()> {
-        let tx = self.begin_write()?;
+        let tx = self.begin_write(Room::Reserve)?;
         {
             let mut tbl = tx.open_table(JOURNAL_TABLE).map_err(map_redb)?;
             let _ = tbl.remove(key).map_err(map_redb)?;
@@ -494,10 +508,10 @@ impl EncryptedLocalStore {
     }
 
     /// Persist an AEAD-sealed [`StoredInode`] into `redb`.
-    pub fn put_inode(&self, inode: &StoredInode) -> Result<()> {
+    pub fn put_inode(&self, inode: &StoredInode, room: Room) -> Result<()> {
         let key = self.key()?;
         let sealed = seal_inode(&key, inode)?;
-        let tx = self.begin_write()?;
+        let tx = self.begin_write(room)?;
         {
             let mut tbl = tx.open_table(INODES_TABLE).map_err(map_redb)?;
             tbl.insert(inode.ino, sealed.as_slice()).map_err(map_redb)?;
@@ -523,17 +537,6 @@ impl EncryptedLocalStore {
         Ok(Some(inode))
     }
 
-    /// Remove an inode entry from `redb`.
-    pub fn delete_inode(&self, ino: u64) -> Result<()> {
-        let tx = self.begin_write()?;
-        {
-            let mut tbl = tx.open_table(INODES_TABLE).map_err(map_redb)?;
-            let _ = tbl.remove(ino).map_err(map_redb)?;
-        }
-        tx.commit().map_err(map_redb)?;
-        Ok(())
-    }
-
     /// Read and decrypt the directory entry map (`name -> child_ino`) for `parent_ino`.
     pub fn get_dirents(&self, parent_ino: u64) -> Result<BTreeMap<String, u64>> {
         let key = self.key()?;
@@ -555,22 +558,11 @@ impl EncryptedLocalStore {
     pub fn put_dirents(&self, parent_ino: u64, entries: &BTreeMap<String, u64>) -> Result<()> {
         let key = self.key()?;
         let sealed = seal_dirents(&key, parent_ino, entries)?;
-        let tx = self.begin_write()?;
+        let tx = self.begin_write(Room::Free)?;
         {
             let mut tbl = tx.open_table(DIRENTS_TABLE).map_err(map_redb)?;
             tbl.insert(parent_ino, sealed.as_slice())
                 .map_err(map_redb)?;
-        }
-        tx.commit().map_err(map_redb)?;
-        Ok(())
-    }
-
-    /// Delete the directory table entry for a removed directory inode.
-    pub fn delete_dirents(&self, dir_ino: u64) -> Result<()> {
-        let tx = self.begin_write()?;
-        {
-            let mut tbl = tx.open_table(DIRENTS_TABLE).map_err(map_redb)?;
-            let _ = tbl.remove(dir_ino).map_err(map_redb)?;
         }
         tx.commit().map_err(map_redb)?;
         Ok(())
@@ -623,7 +615,7 @@ impl EncryptedLocalStore {
         if absent.is_empty() {
             return Ok(());
         }
-        let tx = self.begin_write()?;
+        let tx = self.begin_write(Room::Free)?;
         {
             let mut tbl = tx.open_table(EXTENTS_TABLE).map_err(map_redb)?;
             for idx in absent {
@@ -772,7 +764,7 @@ impl EncryptedLocalStore {
         if extents.is_empty() {
             return Ok(());
         }
-        let tx = self.begin_write()?;
+        let tx = self.begin_write(Room::Reserve)?;
         {
             let mut tbl = tx.open_table(EXTENTS_TABLE).map_err(map_redb)?;
             for idx in extents {
@@ -924,7 +916,7 @@ mod tests {
     #[test]
     fn a_locked_store_answers_nothing_until_its_own_key_returns() {
         let (_dir, store) = store();
-        store.put_inode(&root_inode()).unwrap();
+        store.put_inode(&root_inode(), Room::Free).unwrap();
         store.write_upper_range(20, 0, b"edit").unwrap();
         assert!(!store.is_locked());
         store.lock();

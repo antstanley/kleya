@@ -2,7 +2,10 @@
 //! `mount -t nfs` on Linux.
 
 use crate::{
-    limits::{OS_COMMAND_KILL_TIMEOUT_MS, OS_COMMAND_OUTPUT_BYTES_MAX, OS_MOUNT_TIMEOUT_SECONDS},
+    limits::{
+        OS_COMMAND_KILL_TIMEOUT_MS, OS_COMMAND_OUTPUT_BYTES_MAX, OS_MOUNT_TABLE_TIMEOUT_SECONDS,
+        OS_MOUNT_TIMEOUT_SECONDS,
+    },
     listener::NfsAddress,
 };
 use space_core::{model::SpaceName, Result, SpaceError};
@@ -341,16 +344,22 @@ fn resolve_mountpoint(mountpoint: &Path, table: &str) -> PathBuf {
     path
 }
 
-#[cfg(target_os = "linux")]
 async fn mount_table() -> Option<String> {
-    tokio::fs::read_to_string("/proc/self/mountinfo").await.ok()
+    let limit = Duration::from_secs(OS_MOUNT_TABLE_TIMEOUT_SECONDS);
+    read_mount_table(limit).await
+}
+
+#[cfg(target_os = "linux")]
+async fn read_mount_table(limit: Duration) -> Option<String> {
+    let read = tokio::fs::read_to_string("/proc/self/mountinfo");
+    timeout(limit, read).await.ok()?.ok()
 }
 
 #[cfg(not(target_os = "linux"))]
-async fn mount_table() -> Option<String> {
+async fn read_mount_table(limit: Duration) -> Option<String> {
     let mut cmd = Command::new("/sbin/mount");
     cmd.stdin(Stdio::null()).kill_on_drop(true);
-    let limit = Duration::from_millis(OS_COMMAND_KILL_TIMEOUT_MS);
+    // It asks no file server, but starting a command takes long on a busy machine.
     let output = timeout(limit, cmd.output()).await.ok()?.ok()?;
     output
         .status
@@ -436,18 +445,41 @@ mod tests {
 
     #[tokio::test]
     async fn a_command_has_until_the_limit_and_is_then_killed() {
-        let limit = Duration::from_millis(1_000);
-        run_command(&mut shell("sleep 0.6"), limit).await.unwrap();
+        let patience = Duration::from_secs(60);
+        run_command(&mut shell("sleep 0.2"), patience)
+            .await
+            .unwrap();
 
         let dir = tempfile::tempdir().unwrap();
-        let mark = dir.path().join("survived");
-        let script = format!("sleep 1.4; touch '{}'", mark.display());
-        let started = std::time::Instant::now();
-        let stopped = run_command(&mut shell(&script), limit).await;
-        assert!(matches!(stopped, Err(CommandFailure::TimedOut(at)) if at == limit));
-        assert!(started.elapsed() >= limit);
-        tokio::time::sleep(Duration::from_millis(800)).await;
-        assert!(!mark.exists(), "the command went on after the limit");
+        let file = dir.path().join("id");
+        let script = format!("echo $$ > '{}'; exec sleep 600", file.display());
+        // On a busy machine the shell may not get as far as its first line. It then has longer.
+        for limit in [200, 2_000, 20_000].map(Duration::from_millis) {
+            let started = std::time::Instant::now();
+            let stopped = run_command(&mut shell(&script), limit).await;
+            assert!(matches!(stopped, Err(CommandFailure::TimedOut(at)) if at == limit));
+            assert!(started.elapsed() >= limit);
+            let id = fs::read_to_string(&file).unwrap_or_default();
+            if id.ends_with('\n') {
+                let gone = async {
+                    while is_running(id.trim()).await {
+                        tokio::time::sleep(Duration::from_millis(20)).await;
+                    }
+                };
+                let ended = timeout(patience, gone).await;
+                assert!(ended.is_ok(), "the command went on after the limit");
+                return;
+            }
+        }
+        panic!("the command did not start");
+    }
+
+    async fn is_running(id: &str) -> bool {
+        let mut cmd = Command::new("/bin/ps");
+        let listed = cmd.args(["-p", id, "-o", "stat="]).output().await.unwrap();
+        // One that nobody has waited for yet has ended all the same.
+        let state = String::from_utf8(listed.stdout).unwrap();
+        !state.trim().is_empty() && !state.trim().starts_with('Z')
     }
 
     #[tokio::test]

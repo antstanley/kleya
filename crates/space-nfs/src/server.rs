@@ -1184,6 +1184,23 @@ mod tests {
         tokio::time::timeout(limit, task).await.unwrap().unwrap();
     }
 
+    /// It is not taken for one that waits, for which there may be no place.
+    #[tokio::test]
+    async fn a_procedure_with_much_to_do_is_answered_at_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = context(dir.path());
+        let connection = Connection::without_places();
+        let long = async {
+            for _ in 0..10_000 {
+                tokio::task::consume_budget().await;
+            }
+            vec![1]
+        };
+        assert_eq!(connection.run(&ctx, long).await, Ok(vec![1]));
+        let waits = std::future::pending();
+        assert_eq!(connection.run(&ctx, waits).await, Err(NfsStat3::Jukebox));
+    }
+
     #[tokio::test(start_paused = true)]
     async fn no_more_calls_are_read_than_may_be_unanswered() {
         const NULL_CALL: [u32; 10] = [7, 0, 2, NFS_PROGRAM, NFS_V3, nfs_proc::NULL, 0, 0, 0, 0];

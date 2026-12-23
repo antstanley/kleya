@@ -1,7 +1,7 @@
 //! Changes of a file while its remote content is on the way, and changes that meet each other.
 //!
 //! Requests are polled by hand, so each test decides in which order they go on.
-#![allow(clippy::unwrap_used, clippy::expect_used)]
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 mod support;
 
@@ -24,9 +24,10 @@ use std::{
     pin::{pin, Pin},
     sync::{
         atomic::{AtomicUsize, Ordering},
-        Arc, Mutex,
+        Arc, Barrier, Mutex,
     },
-    task::Poll,
+    task::{Context, Poll, Waker},
+    thread::JoinHandle,
     time::Duration,
 };
 use support::{endpoints, private_dir, Attrs, RpcClient};
@@ -384,6 +385,62 @@ async fn an_inode_that_is_still_there_vouches_for_the_extents_read_before() {
             space.vfs.rename(dir, "other", dir, "data.bin").unwrap();
         }
         reader.join().unwrap();
+    }
+}
+
+/// Read all of a file again and again in threads. Each returns the status with which it ends, or
+/// `None` once the file is empty.
+fn read_in_threads(vfs: &Arc<SpaceVfs>, ino: u64) -> Vec<JoinHandle<Option<NfsStat3>>> {
+    const READERS: usize = 4;
+    let begun = Arc::new(Barrier::new(READERS + 1));
+    let threads = (0..READERS).map(|_| {
+        let (vfs, begun) = (Arc::clone(vfs), Arc::clone(&begun));
+        std::thread::spawn(move || {
+            begun.wait();
+            loop {
+                let mut read = pin!(vfs.read(ino, 0, 1024 * 1024));
+                let read = read.as_mut().poll(&mut Context::from_waker(Waker::noop()));
+                let Poll::Ready(read) = read else {
+                    panic!("a local file needs no waiting");
+                };
+                match read {
+                    Ok(read) if read.data.is_empty() => return None,
+                    Ok(read) => assert!(read.data.iter().all(|byte| *byte == 7), "zeros"),
+                    Err((status, _)) => return Some(status),
+                }
+            }
+        })
+    });
+    let threads = threads.collect();
+    begun.wait();
+    std::thread::sleep(Duration::from_millis(5));
+    threads
+}
+
+#[tokio::test]
+async fn a_read_that_meets_a_removal_or_a_shorter_size_never_returns_zeros() {
+    let space = Fixture::new();
+    let dir = space.ino("ws/dev");
+    let how = CreateHow3::Unchecked(SAttr3::default());
+    let content = vec![7; 512 * 1024];
+    for round in 0..20 {
+        let ino = space.vfs.create(dir, "local", how).await.unwrap().ino;
+        space.vfs.write(ino, 0, &content).await.unwrap();
+        let readers = read_in_threads(&space.vfs, ino);
+        let is_removed = round % 2 == 0;
+        if is_removed {
+            space.vfs.remove(dir, "local").unwrap();
+        } else {
+            let empty = SAttr3 {
+                size: Some(0),
+                ..SAttr3::default()
+            };
+            space.vfs.setattr(ino, empty, None).await.unwrap();
+        }
+        for reader in readers {
+            let end = reader.join().unwrap();
+            assert_eq!(end, is_removed.then_some(NfsStat3::Stale));
+        }
     }
 }
 

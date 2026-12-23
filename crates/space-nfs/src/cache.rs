@@ -13,9 +13,11 @@ pub use self::index::ChunkOrigin;
 use self::{index::CacheIndex, records::CacheRecords};
 use crate::{
     limits::{
-        CACHE_EVICT_STEP_CHUNKS, CACHE_SPACE_SETTLE_MS, STORE_RECORDS_BYTES, STORE_RESERVE_BYTES,
+        CACHE_EVICT_STEP_CHUNKS, CACHE_FILE_LOCKS, CACHE_SPACE_POLL_MS, CACHE_SPACE_SETTLE_MS,
+        STORE_RECORDS_BYTES, STORE_RESERVE_BYTES,
     },
-    storage::{atomic_write, borrow_key, try_borrow_key, LocalKey},
+    reserve::Reserve,
+    storage::{atomic_write, borrow_key, try_borrow_key, LocalKey, Room},
     volume::{out_of_space, Measure, VolumeSpace},
 };
 use space_core::{
@@ -69,6 +71,11 @@ struct Shared {
     limit_bytes: u64,
     measure: Measure,
     records: CacheRecords,
+    /// Space for changes that have to be possible on a full volume.
+    reserve: Reserve,
+    /// Held while the file of a chunk and its entry in the index change together, and taken before
+    /// `state`. The digest says which one.
+    file_locks: [Mutex<()>; CACHE_FILE_LOCKS],
     state: Mutex<State>,
     /// Tells the thread about a change in [`State`].
     changed: Condvar,
@@ -98,8 +105,9 @@ impl ChunkCache {
         key: Arc<RwLock<LocalKey>>,
         limit_bytes: u64,
         measure: Measure,
+        reserve: Reserve,
     ) -> Result<Self> {
-        let shared = Shared::open(dir, key, limit_bytes, measure)?;
+        let shared = Shared::open(dir, key, limit_bytes, measure, reserve)?;
         Self::start(shared, PERSIST_INTERVAL)
     }
 
@@ -148,8 +156,8 @@ impl ChunkCache {
     }
 
     /// See to it that the database can be written, or fail with `StorageFull`.
-    pub(crate) fn make_room_for_records(&self) -> Result<()> {
-        self.shared.make_room_for_records()
+    pub(crate) fn make_room_for_records(&self, room: Room) -> Result<()> {
+        self.shared.make_room_for_records(room)
     }
 
     pub(crate) fn space_for_files(&self) -> Result<VolumeSpace> {
@@ -182,6 +190,7 @@ impl Shared {
         key: Arc<RwLock<LocalKey>>,
         limit_bytes: u64,
         measure: Measure,
+        reserve: Reserve,
     ) -> Result<Self> {
         assert!(limit_bytes > 0);
         let path = dir.join(RECORDS_FILE);
@@ -194,8 +203,10 @@ impl Shared {
         };
         let (records, (chunks, mut gone)) = load().or_else(|err| {
             warn!(error = %err, "starting with an empty chunk cache, as its records are damaged");
-            fs::remove_file(&path)?;
-            load()
+            match fs::remove_file(&path) {
+                Err(err) if err.kind() != ErrorKind::NotFound => Err(err.into()),
+                _ => load(),
+            }
         })?;
         let mut files = chunk_files(&dir)?;
         let mut index = CacheIndex::with_capacity(chunks.len());
@@ -215,6 +226,8 @@ impl Shared {
             limit_bytes,
             measure,
             records,
+            reserve,
+            file_locks: [const { Mutex::new(()) }; CACHE_FILE_LOCKS],
             state: Mutex::new(State {
                 persisted_seq: index.last_seq(),
                 index,
@@ -239,6 +252,11 @@ impl Shared {
         borrow_key(&self.key)
     }
 
+    fn lock_file(&self, digest: &Blake3Digest) -> MutexGuard<'_, ()> {
+        let lock = &self.file_locks[usize::from(digest.as_bytes()[0]) % CACHE_FILE_LOCKS];
+        lock.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
     /// Seconds since the cache was opened.
     fn now(&self) -> u32 {
         u32::try_from(self.opened.elapsed().as_secs()).unwrap_or(u32::MAX)
@@ -250,11 +268,16 @@ impl Shared {
             return Ok(None);
         }
         let path = chunk_path(&self.dir, &file_id(&key, digest));
-        let read = fs::read(&path).map_err(SpaceError::Io).and_then(|sealed| {
-            let plain = open_local_blob(&key.bytes, &aad(digest), &sealed)?;
-            verify(digest, &plain)?;
-            Ok(plain)
-        });
+        if let Ok(plain) = read_chunk(&key, &path, digest) {
+            self.state().index.touch(digest);
+            return Ok(Some(plain));
+        }
+        // It may have been evicted meanwhile, and even stored again. Now neither can happen.
+        let _file = self.lock_file(digest);
+        if !self.state().index.contains(digest) {
+            return Ok(None);
+        }
+        let read = read_chunk(&key, &path, digest);
         let mut state = self.state();
         match read {
             Ok(plain) => {
@@ -262,13 +285,10 @@ impl Shared {
                 Ok(Some(plain))
             }
             Err(err) => {
-                let evicted = !state.index.contains(digest);
-                if !evicted {
-                    warn!(%digest, error = %err, "removed a damaged chunk from the cache");
-                    state.index.remove(digest);
-                    state.gone.push(*digest);
-                    let _ = fs::remove_file(&path);
-                }
+                warn!(%digest, error = %err, "removed a damaged chunk from the cache");
+                state.index.remove(digest);
+                state.gone.push(*digest);
+                let _ = fs::remove_file(&path);
                 Ok(None)
             }
         }
@@ -277,22 +297,38 @@ impl Shared {
     fn put(&self, digest: &Blake3Digest, plaintext: &[u8], origin: ChunkOrigin) -> Result<()> {
         verify(digest, plaintext)?;
         let key = self.key()?;
-        {
-            let index = &mut self.state().index;
-            if index.contains(digest) {
-                if origin == ChunkOrigin::Read {
-                    index.touch(digest);
-                }
-                return Ok(());
-            }
+        if self.note_present(digest, origin) {
+            return Ok(());
         }
         let sealed = seal_local_blob(&key.bytes, &aad(digest), plaintext)?;
         let path = chunk_path(&self.dir, &file_id(&key, digest));
+        let _file = self.lock_file(digest);
+        // Somebody else may have fetched it at the same time.
+        if self.note_present(digest, origin) {
+            return Ok(());
+        }
         match self.store(&path, &sealed) {
             Ok(space) => self.note_stored(digest, sealed.len(), origin, space),
             Err(err) => self.note_uncached(digest, &err),
         }
         Ok(())
+    }
+
+    /// Whether a chunk is there already. If so, its use is noted.
+    fn note_present(&self, digest: &Blake3Digest, origin: ChunkOrigin) -> bool {
+        let index = &mut self.state().index;
+        let is_present = index.contains(digest);
+        if is_present && origin == ChunkOrigin::Read {
+            index.touch(digest);
+        }
+        is_present
+    }
+
+    /// Free space that the cache leaves on a volume of this size.
+    fn space_to_leave(&self, space: &VolumeSpace) -> u64 {
+        space
+            .cache_reserve()
+            .saturating_add(self.reserve.missing_bytes())
     }
 
     /// Write the file of a chunk unless that takes space which the cache has to leave free.
@@ -302,7 +338,9 @@ impl Shared {
         let space = (self.measure)().ok();
         if let Some(space) = space {
             let evictable = self.state().index.bytes();
-            let needed = space.cache_reserve().saturating_add(sealed.len() as u64);
+            let needed = self
+                .space_to_leave(&space)
+                .saturating_add(sealed.len() as u64);
             if space.available_bytes.saturating_add(evictable) < needed {
                 return Err(out_of_space());
             }
@@ -321,12 +359,12 @@ impl Shared {
     ) {
         self.failing.store(false, Ordering::Relaxed);
         let now = self.now();
-        let mut state = self.state();
         let bytes = u32::try_from(bytes).unwrap_or(u32::MAX);
-        state.index.insert(*digest, bytes, origin, now);
         let is_short = space.is_some_and(|space| {
-            space.available_bytes.saturating_sub(u64::from(bytes)) < space.cache_reserve()
+            space.available_bytes.saturating_sub(u64::from(bytes)) < self.space_to_leave(&space)
         });
+        let mut state = self.state();
+        state.index.insert(*digest, bytes, origin, now);
         if is_short || state.index.bytes() > self.limit_bytes {
             state.crowded = true;
             self.changed.notify_all();
@@ -350,7 +388,9 @@ impl Shared {
     }
 
     fn make_room(&self, bytes: u64) -> Result<()> {
-        let needed = STORE_RESERVE_BYTES.saturating_add(bytes);
+        let needed = STORE_RESERVE_BYTES
+            .saturating_add(self.reserve.missing_bytes())
+            .saturating_add(bytes);
         let missing = needed.saturating_sub(self.available_bytes());
         // Some volumes report the space of a removed file as free only later.
         if missing == 0 || self.evict(missing) >= missing || self.available_bytes() >= needed {
@@ -359,15 +399,50 @@ impl Shared {
         Err(out_of_space())
     }
 
-    fn make_room_for_records(&self) -> Result<()> {
-        if self.available_bytes() >= STORE_RECORDS_BYTES {
+    fn make_room_for_records(&self, room: Room) -> Result<()> {
+        let needed = match room {
+            Room::Free => STORE_RECORDS_BYTES.saturating_add(self.reserve.missing_bytes()),
+            Room::Reserve => STORE_RECORDS_BYTES,
+        };
+        let available = self.available_bytes();
+        if available >= needed {
             return Ok(());
         }
-        self.evict(STORE_RECORDS_BYTES);
-        if self.available_bytes() >= STORE_RECORDS_BYTES {
+        let mut freed = self.evict(needed - available);
+        if self.has_room(needed, freed >= needed - available) {
             return Ok(());
+        }
+        if room == Room::Reserve {
+            freed = freed.saturating_add(self.reserve.release());
+            if self.has_room(needed, freed >= needed - available) {
+                return Ok(());
+            }
         }
         Err(out_of_space())
+    }
+
+    /// Whether `needed` bytes are free, or become so soon if enough files `were_removed`. Some
+    /// volumes report the space of a removed file as free only later.
+    fn has_room(&self, needed: u64, were_removed: bool) -> bool {
+        let limit = Duration::from_millis(CACHE_SPACE_SETTLE_MS);
+        let started = Instant::now();
+        loop {
+            if self.available_bytes() >= needed {
+                return true;
+            }
+            if !were_removed || started.elapsed() >= limit {
+                return false;
+            }
+            std::thread::sleep(Duration::from_millis(CACHE_SPACE_POLL_MS));
+        }
+    }
+
+    /// Keep space for changes that have to be possible on a full volume, if there is enough now.
+    fn restore_reserve(&self) {
+        self.reserve.restore(|bytes| {
+            // Not if the size of the volume is unknown.
+            (self.measure)().is_ok_and(|space| space.available_bytes >= bytes + STORE_RECORDS_BYTES)
+        });
     }
 
     /// Space of the volume as files in the Space can use it: the cache counts as free, and what
@@ -381,7 +456,7 @@ impl Shared {
         let add = |free: u64, more: u64, total: u64| free.saturating_add(more).min(total);
         space.free_bytes = add(space.free_bytes, bytes, space.total_bytes);
         space.available_bytes = add(space.available_bytes, bytes, space.total_bytes)
-            .saturating_sub(STORE_RESERVE_BYTES);
+            .saturating_sub(STORE_RESERVE_BYTES + self.reserve.missing_bytes());
         space.free_files = add(space.free_files, files, space.total_files);
         space.available_files = add(space.available_files, files, space.total_files);
         Ok(space)
@@ -413,7 +488,11 @@ impl Shared {
                 break;
             }
             for digest in &victims {
-                let _ = fs::remove_file(chunk_path(&self.dir, &file_id(&key, digest)));
+                let _file = self.lock_file(digest);
+                // Unless it has been fetched and stored again since.
+                if !self.state().index.contains(digest) {
+                    let _ = fs::remove_file(chunk_path(&self.dir, &file_id(&key, digest)));
+                }
             }
             let count = victims.len() as u64;
             self.evicted.fetch_add(count, Ordering::Relaxed);
@@ -437,7 +516,7 @@ impl Shared {
             0
         };
         let missing = (self.measure)().map_or(0, |space| {
-            let reserve = space.cache_reserve();
+            let reserve = self.space_to_leave(&space);
             match reserve.saturating_sub(space.available_bytes) {
                 0 => 0,
                 // A little more, so that the next chunk does not start this again.
@@ -465,7 +544,7 @@ impl Shared {
             return;
         }
         let written = self
-            .make_room_for_records()
+            .make_room_for_records(Room::Free)
             .and_then(|()| self.records.update(&key.bytes, &gone, &changed));
         match written {
             Ok(()) => self.state().persisted_seq = seq,
@@ -491,6 +570,9 @@ impl Shared {
             let limit = persist_interval.saturating_sub(persisted.elapsed());
             let stop = self.wait(limit, |state| state.crowded || state.stop);
             let was_full = !stop && self.evict_excess();
+            if !stop {
+                self.restore_reserve();
+            }
             if stop || persisted.elapsed() >= persist_interval {
                 self.persist();
                 persisted = Instant::now();
@@ -509,6 +591,13 @@ impl Shared {
 
 fn aad(digest: &Blake3Digest) -> Vec<u8> {
     format!("cache:chunk:{digest}").into_bytes()
+}
+
+/// Read the file of a chunk. Fails if it is missing or damaged.
+fn read_chunk(key: &LocalKey, path: &Path, digest: &Blake3Digest) -> Result<Vec<u8>> {
+    let plain = open_local_blob(&key.bytes, &aad(digest), &fs::read(path)?)?;
+    verify(digest, &plain)?;
+    Ok(plain)
 }
 
 fn verify(digest: &Blake3Digest, plaintext: &[u8]) -> Result<()> {
