@@ -159,6 +159,7 @@ impl SpaceAuthority {
             author_template: Some(
                 AuthorIdentity::new("Agent {workspace}", "{workspace}@kleya.test").unwrap(),
             ),
+            hydration: None,
         };
         let access = first_access(&keys);
         Self {

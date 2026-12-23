@@ -136,6 +136,7 @@ pub async fn run_space(
                 commit_signing: !no_commit_signing,
                 credential_sources: cfg.credentials.clone(),
                 author_template,
+                hydration: None,
             };
             space_cfg.validate().map_err(map_space_err)?;
             save_space_config(&space_cfg)?;
@@ -1874,6 +1875,7 @@ mod tests {
             commit_signing: true,
             credential_sources: SessionSources::new(),
             author_template: None,
+            hydration: None,
         };
         save_space_config_in(&spaces_dir, &space_cfg)?;
         save_key_envelope_in(&spaces_dir, &space_cfg, &env)?;

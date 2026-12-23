@@ -2,8 +2,9 @@
 
 use super::*;
 use crate::{
-    limits::{FETCH_TIMEOUT, PACKLET_LIST_TIMEOUT},
+    limits::{ATTEMPT_TIMEOUT, FETCH_TIMEOUT, PACKLET_LIST_TIMEOUT},
     packlets::lock,
+    selection::failure,
 };
 use space_core::{
     crypto::s3_keys,
@@ -12,6 +13,7 @@ use space_core::{
     model::KeyId,
     packlet::PackletBuilder,
     ports::{Conditional, ObjectData, ObjectMeta, PutCondition, StoredRecord, SystemClock},
+    SpaceError,
 };
 use std::{
     collections::{BTreeMap, VecDeque},
@@ -148,12 +150,12 @@ fn keys(key_id: KeyId) -> SpaceDomainKeys {
     SpaceDomainKeys::derive_from_master(&[2; 32], key_id)
 }
 
-fn source(store: &Arc<Scripted>) -> S3Source {
+fn source(store: &Arc<Scripted>) -> Arc<S3Source> {
     let access = S3Access {
         store: Arc::clone(store) as Arc<dyn ObjectStore>,
         keys: Arc::new(keys(KeyId::FIRST)),
     };
-    S3Source::new(access, Arc::new(PackletIndex::new()))
+    Arc::new(S3Source::new(access, Arc::new(PackletIndex::new())))
 }
 
 /// The sources of a Space without peers.
@@ -168,10 +170,24 @@ pub(super) fn hydrator(dir: &std::path::Path) -> MeshHydrator {
     MeshHydrator::new(mesh.unwrap(), Arc::new(PackletIndex::new()))
 }
 
-/// What a flight that begins now gets from `s3`.
-async fn fetch(s3: &S3Source, chunk: &[u8]) -> Result<Option<Vec<u8>>> {
-    let mark = s3.discovery.mark();
-    s3.fetch(&Blake3Digest::hash(chunk), mark).await
+/// What a flight that begins now gets from `s3`, which is its only source.
+async fn fetch(s3: &Arc<S3Source>, chunk: &[u8]) -> Result<Option<Vec<u8>>> {
+    let nobody = ReaderIdentity {
+        endpoint: IrohEndpointId::from_bytes([0; 32]),
+        site: None,
+    };
+    let selection = Selection::new(HydrationPolicy::default(), nobody);
+    selection.set_connected(vec![(ChunkSourceId::S3, None)]);
+    let source = StoreForFlight {
+        s3: Arc::clone(s3),
+        mark: s3.discovery.mark(),
+    };
+    let mut sources = Sources::new();
+    sources.insert(ChunkSourceId::S3, Arc::new(source));
+    let intent = FetchIntent::foreground();
+    selection
+        .fetch(&sources, &Blake3Digest::hash(chunk), &intent)
+        .await
 }
 
 #[tokio::test(start_paused = true)]
@@ -363,14 +379,16 @@ async fn a_chunk_survives_the_loss_of_one_of_two_packlets_that_hold_it() {
 async fn s3_has_located_a_chunk_once_its_packlet_is_indexed() {
     let store = Scripted::new(&[SECOND]);
     store.put_packlet(&keys(KeyId::FIRST), &[b"stored"]).await;
-    let s3 = Arc::new(source(&store));
-    let source = Source::S3(Arc::clone(&s3), s3.discovery.mark());
-    assert_eq!(source.peer(), None);
+    let s3 = source(&store);
+    let source = StoreForFlight {
+        s3: Arc::clone(&s3),
+        mark: s3.discovery.mark(),
+    };
     let stored = Blake3Digest::hash(b"stored");
-    assert!(!source.has_located(&stored));
-    assert!(source.attempt(&stored).await.unwrap().is_some());
-    assert!(source.has_located(&stored));
-    assert!(!source.has_located(&Blake3Digest::hash(b"stored nowhere")));
+    assert!(!source.knows(&stored));
+    assert!(fetch(&s3, b"stored").await.unwrap().is_some());
+    assert!(source.knows(&stored));
+    assert!(!source.knows(&Blake3Digest::hash(b"stored nowhere")));
 }
 
 /// A flush gives no content up as long as this holds.

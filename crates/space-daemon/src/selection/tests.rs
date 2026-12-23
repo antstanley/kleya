@@ -1,0 +1,349 @@
+//! Flights over sources whose answers and delays the tests choose, on a paused clock.
+
+use super::*;
+use space_core::{
+    limits::{HEDGE_DELAY_DEFAULT_MS, HYDRATION_ATTEMPT_TIMEOUT_MS},
+    model::{HydrationRule, HydrationStrategy, IrohEndpointId},
+};
+use std::{
+    collections::VecDeque,
+    sync::atomic::{AtomicUsize, Ordering},
+};
+use tokio::time::sleep;
+
+const S3: ChunkSourceId = ChunkSourceId::S3;
+const CHUNK: &[u8] = b"a chunk";
+
+const fn peer(byte: u8) -> ChunkSourceId {
+    ChunkSourceId::Peer(IrohEndpointId::from_bytes([byte; 32]))
+}
+
+const fn ms(millis: u64) -> Duration {
+    Duration::from_millis(millis)
+}
+
+fn chunk() -> Result<Reply> {
+    Ok(Reply::Chunk(CHUNK.to_vec()))
+}
+
+fn broken() -> Result<Reply> {
+    Err(failure("scripted failure"))
+}
+
+/// Source with a script: after each delay it gives that answer. Then it is never heard of again.
+#[derive(Default)]
+struct Scripted {
+    script: Mutex<VecDeque<(Duration, Result<Reply>)>>,
+    /// When it is known where the chunk is, and what a search says then.
+    search: Option<(Duration, bool)>,
+    is_known: std::sync::atomic::AtomicBool,
+    asked: AtomicUsize,
+    running: AtomicUsize,
+}
+
+impl Scripted {
+    fn new(script: impl IntoIterator<Item = (u64, Result<Reply>)>) -> Arc<Self> {
+        let script = script.into_iter().map(|(delay, reply)| (ms(delay), reply));
+        Arc::new(Self {
+            script: Mutex::new(script.collect()),
+            is_known: true.into(),
+            ..Self::default()
+        })
+    }
+
+    fn asked(&self) -> usize {
+        self.asked.load(Ordering::SeqCst)
+    }
+
+    fn running(&self) -> usize {
+        self.running.load(Ordering::SeqCst)
+    }
+}
+
+/// Counts an attempt for as long as it runs.
+struct Running<'a>(&'a AtomicUsize);
+
+impl Drop for Running<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+#[async_trait]
+impl ChunkSource for Scripted {
+    async fn ask(&self, _: &Blake3Digest) -> Result<Reply> {
+        self.asked.fetch_add(1, Ordering::SeqCst);
+        self.running.fetch_add(1, Ordering::SeqCst);
+        let _running = Running(&self.running);
+        let next = lock(&self.script).pop_front();
+        match next {
+            Some((delay, reply)) => {
+                sleep(delay).await;
+                if matches!(reply, Ok(Reply::PackletGone)) {
+                    self.is_known.store(false, Ordering::SeqCst);
+                }
+                reply
+            }
+            None => std::future::pending().await,
+        }
+    }
+
+    fn knows(&self, _: &Blake3Digest) -> bool {
+        self.is_known.load(Ordering::SeqCst)
+    }
+
+    async fn locate(&self, _: &Blake3Digest) -> Result<bool> {
+        let Some((delay, found)) = self.search else {
+            return std::future::pending().await;
+        };
+        sleep(delay).await;
+        self.is_known.store(found, Ordering::SeqCst);
+        Ok(found)
+    }
+}
+
+struct Bench {
+    selection: Arc<Selection>,
+    sources: Arc<Sources>,
+}
+
+impl Bench {
+    fn new(sources: &[(ChunkSourceId, &Arc<Scripted>)]) -> Self {
+        Self::with_rules(sources, &[])
+    }
+
+    fn with_rules(
+        sources: &[(ChunkSourceId, &Arc<Scripted>)],
+        rules: &[(ChunkSourceId, HydrationStrategy, Option<u32>)],
+    ) -> Self {
+        let rule = |(source, strategy, max_concurrency): &(ChunkSourceId, _, _)| HydrationRule {
+            reader: "*".parse().unwrap(),
+            source: source.to_string().parse().unwrap(),
+            strategy: *strategy,
+            max_concurrency: *max_concurrency,
+        };
+        let policy = HydrationPolicy {
+            local_site: None,
+            rules: rules.iter().map(rule).collect(),
+        };
+        let reader = ReaderIdentity {
+            endpoint: IrohEndpointId::from_bytes([9; 32]),
+            site: None,
+        };
+        let selection = Selection::new(policy, reader);
+        selection.set_connected(sources.iter().map(|(id, _)| (*id, None)).collect());
+        let sources = sources.iter();
+        let sources = sources.map(|(id, at)| (*id, Arc::clone(*at) as Arc<dyn ChunkSource>));
+        Self {
+            selection: Arc::new(selection),
+            sources: Arc::new(sources.collect()),
+        }
+    }
+
+    async fn read(&self) -> Result<Option<Vec<u8>>> {
+        self.fetch(&FetchIntent::foreground()).await
+    }
+
+    async fn fetch(&self, intent: &FetchIntent) -> Result<Option<Vec<u8>>> {
+        let digest = Blake3Digest::hash(CHUNK);
+        self.selection.fetch(&self.sources, &digest, intent).await
+    }
+
+    fn spawn(&self, intent: &FetchIntent) -> tokio::task::JoinHandle<Result<Option<Vec<u8>>>> {
+        let (selection, sources) = (Arc::clone(&self.selection), Arc::clone(&self.sources));
+        let intent = intent.clone();
+        tokio::spawn(async move {
+            let digest = Blake3Digest::hash(CHUNK);
+            selection.fetch(&sources, &digest, &intent).await
+        })
+    }
+
+    fn status(&self, source: ChunkSourceId) -> HydrationSourceStatus {
+        let (_, sources, _) = self.selection.status();
+        sources.into_iter().find(|at| at.source == source).unwrap()
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_miss_from_the_faster_source_does_not_beat_a_hit_from_the_slower_one() {
+    let slow = Scripted::new([(300, chunk())]);
+    let fast = Scripted::new([(5, Ok(Reply::Missing))]);
+    let bench = Bench::new(&[(peer(1), &slow), (S3, &fast)]);
+    let started = Instant::now();
+    assert_eq!(bench.read().await.unwrap().unwrap(), CHUNK);
+    assert_eq!(started.elapsed(), ms(300));
+    assert_eq!((slow.asked(), fast.asked()), (1, 1));
+    let missed = bench.status(S3);
+    assert_eq!((missed.misses, missed.hedge_wins), (1, 0));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_second_source_answers_for_one_that_hangs_and_the_loser_is_cancelled() {
+    let stuck = Scripted::new([]);
+    let quick = Scripted::new([(20, chunk())]);
+    let bench = Bench::new(&[(peer(1), &stuck), (S3, &quick)]);
+    let started = Instant::now();
+    assert_eq!(bench.read().await.unwrap().unwrap(), CHUNK);
+    assert_eq!(started.elapsed(), ms(HEDGE_DELAY_DEFAULT_MS + 20));
+    assert_eq!((stuck.asked(), stuck.running()), (1, 0));
+    assert_eq!(bench.status(S3).hedge_wins, 1);
+    assert_eq!(bench.status(peer(1)).inflight, 0);
+}
+
+#[tokio::test(start_paused = true)]
+async fn failures_and_wrong_bytes_go_on_to_the_next_source_and_are_reported() {
+    let wrong = || Ok(Reply::Chunk(b"something else".to_vec()));
+    let first = Scripted::new([(1, broken()), (1, broken())]);
+    let second = Scripted::new([(1, wrong()), (1, wrong())]);
+    let third = Scripted::new([(1, chunk()), (1, Ok(Reply::Missing))]);
+    let bench = Bench::new(&[(peer(1), &first), (peer(2), &second), (S3, &third)]);
+    assert_eq!(bench.read().await.unwrap().unwrap(), CHUNK);
+    assert_eq!(bench.status(peer(2)).failures, 1);
+    // One that failed may have the chunk, so it is not missing.
+    let failed = bench.read().await.unwrap_err();
+    assert!(failed.to_string().contains("something else"), "{failed}");
+    let empty = Scripted::new([(1, Ok(Reply::Missing))]);
+    assert_eq!(Bench::new(&[(S3, &empty)]).read().await.unwrap(), None);
+    assert_eq!(Bench::new(&[]).read().await.unwrap(), None);
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_attempt_ends_after_its_time_and_the_source_slows_down() {
+    let answers = |count| {
+        std::iter::repeat_with(chunk)
+            .map(|hit| (10, hit))
+            .take(count)
+    };
+    let limit = HYDRATION_ATTEMPT_TIMEOUT_MS;
+    for (delay, in_time) in [(limit - 1, true), (limit + 1, false)] {
+        let mut script = vec![(delay, chunk())];
+        script.extend(answers(16));
+        let source = Scripted::new(script);
+        let bench = Bench::new(&[(S3, &source)]);
+        let started = Instant::now();
+        assert_eq!(bench.read().await.is_ok(), in_time, "{delay}");
+        assert_eq!(started.elapsed(), ms(delay.min(limit)));
+        let reads: Vec<_> = (0..16)
+            .map(|_| bench.spawn(&FetchIntent::foreground()))
+            .collect();
+        sleep(ms(5)).await;
+        assert_eq!(source.running(), if in_time { 16 } else { 8 });
+        for read in reads {
+            assert_eq!(read.await.unwrap().unwrap().unwrap(), CHUNK);
+        }
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn flights_wait_for_a_place_and_leave_the_queue_when_they_are_aborted() {
+    let source = Scripted::new((0..3).map(|_| (100, chunk())));
+    let rules = [(S3, HydrationStrategy::Adaptive, Some(1))];
+    let bench = Bench::with_rules(&[(S3, &source)], &rules);
+    let mut reads = Vec::new();
+    for _ in 0..4 {
+        reads.push(bench.spawn(&FetchIntent::foreground()));
+        sleep(ms(1)).await;
+    }
+    assert_eq!(source.running(), 1);
+    // The second in the queue goes away, and does not hold up the ones behind it.
+    reads.remove(1).abort();
+    let started = Instant::now();
+    for read in reads {
+        assert_eq!(read.await.unwrap().unwrap().unwrap(), CHUNK);
+        assert!(source.running() <= 1);
+    }
+    assert!(started.elapsed() <= ms(300));
+    assert_eq!(source.asked(), 3);
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_aborted_flight_gives_its_place_back() {
+    let source = Scripted::new([]);
+    let rules = [(S3, HydrationStrategy::Adaptive, Some(1))];
+    let bench = Bench::with_rules(&[(S3, &source)], &rules);
+    let stuck = bench.spawn(&FetchIntent::foreground());
+    sleep(ms(1)).await;
+    let waiting = bench.spawn(&FetchIntent::foreground());
+    sleep(ms(1)).await;
+    assert_eq!(source.asked(), 1);
+    lock(&source.script).push_back((ms(1), chunk()));
+    stuck.abort();
+    assert_eq!(waiting.await.unwrap().unwrap().unwrap(), CHUNK);
+    assert_eq!(bench.status(S3).failures, 0);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_prefetch_hedges_once_a_read_joins_it() {
+    let stuck = Scripted::new([]);
+    let quick = Scripted::new([(20, chunk())]);
+    let bench = Bench::new(&[(peer(1), &stuck), (S3, &quick)]);
+    let intent = FetchIntent::prefetch();
+    let started = Instant::now();
+    let flight = bench.spawn(&intent);
+    sleep(ms(1_000)).await;
+    assert_eq!(quick.asked(), 0);
+    intent.raise();
+    assert_eq!(flight.await.unwrap().unwrap().unwrap(), CHUNK);
+    assert_eq!(started.elapsed(), ms(1_020));
+}
+
+/// S3 that has to look for the chunk, and is asked after that.
+fn searched(delay: u64, found: bool, script: Vec<(u64, Result<Reply>)>) -> Arc<Scripted> {
+    let script = script.into_iter().map(|(delay, reply)| (ms(delay), reply));
+    Arc::new(Scripted {
+        script: Mutex::new(script.collect()),
+        search: Some((ms(delay), found)),
+        ..Scripted::default()
+    })
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_search_that_takes_too_long_counts_as_failed_and_lets_a_fallback_answer() {
+    let limit = HYDRATION_ATTEMPT_TIMEOUT_MS;
+    for (delay, fallback_asked) in [(limit - 1, 0), (limit + 1, 1)] {
+        let store = searched(delay, true, vec![(1, chunk())]);
+        let fallback = Scripted::new([(1, chunk())]);
+        let rules = [(peer(1), HydrationStrategy::Fallback, None)];
+        let bench = Bench::with_rules(&[(peer(1), &fallback), (S3, &store)], &rules);
+        assert_eq!(bench.read().await.unwrap().unwrap(), CHUNK);
+        assert_eq!(fallback.asked(), fallback_asked, "{delay}");
+        // The search is no attempt, and has no outcome.
+        assert_eq!(bench.status(S3).failures, 0);
+    }
+    let late = searched(limit + 1, true, Vec::new());
+    let failed = Bench::new(&[(S3, &late)]).read().await.unwrap_err();
+    assert!(failed.to_string().contains("discovery took too long"));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_chunk_whose_packlet_is_gone_is_missing_only_if_a_new_search_says_so() {
+    let gone = || (1, Ok(Reply::PackletGone));
+    let lost_twice = searched(1, true, vec![gone(), gone(), (1, chunk())]);
+    let bench = Bench::new(&[(S3, &lost_twice)]);
+    let failed = bench.read().await.unwrap_err();
+    assert!(failed.to_string().contains("are gone"), "{failed}");
+    assert_eq!(lost_twice.asked(), 2);
+    let moved = searched(1, true, vec![gone(), (1, chunk())]);
+    let read = Bench::new(&[(S3, &moved)]).read().await;
+    assert_eq!(read.unwrap().unwrap(), CHUNK);
+    let missing = searched(1, false, vec![gone()]);
+    missing.is_known.store(true, Ordering::SeqCst);
+    assert_eq!(Bench::new(&[(S3, &missing)]).read().await.unwrap(), None);
+}
+
+#[tokio::test(start_paused = true)]
+async fn reads_that_fail_beside_an_excluded_source_are_counted() {
+    let excluded = Scripted::new([(1, chunk())]);
+    let empty = Scripted::new([(1, Ok(Reply::Missing))]);
+    let rules = [(peer(1), HydrationStrategy::Never, None)];
+    let bench = Bench::with_rules(&[(peer(1), &excluded), (S3, &empty)], &rules);
+    assert_eq!(bench.read().await.unwrap(), None);
+    assert_eq!(excluded.asked(), 0);
+    bench.selection.read_failed(&Blake3Digest::hash(CHUNK));
+    let (site, sources, blocked) = bench.selection.status();
+    assert_eq!((site, sources.len(), blocked), (None, 2, 1));
+
+    let open = Bench::new(&[(S3, &empty)]);
+    open.selection.read_failed(&Blake3Digest::hash(CHUNK));
+    assert_eq!(open.selection.status().2, 0);
+}

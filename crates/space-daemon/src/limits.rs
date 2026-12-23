@@ -47,8 +47,6 @@ pub const FETCH_TIMEOUT: Duration = Duration::from_secs(30);
 /// Deadline for one attempt to get a chunk from one source, with the opening of its stream.
 pub const ATTEMPT_TIMEOUT: Duration = Duration::from_millis(HYDRATION_ATTEMPT_TIMEOUT_MS);
 
-/// How long a peer that failed an attempt is asked only after all other sources.
-pub const PEER_LAST_AFTER_FAILURE: Duration = Duration::from_secs(60);
 
 /// Deadline for `kleyad` to open a stream to a peer.
 ///
@@ -163,8 +161,6 @@ const _: () = assert!(
 const _: () = assert!(HANDSHAKE_FRAME_BYTES_MAX < UNAUTHENTICATED_RECEIVE_WINDOW_BYTES as usize);
 const _: () = assert!(CONTROL_FRAME_BYTES_MAX < WIRE_FRAME_BYTES_MAX);
 const _: () = assert!(ATTEMPT_TIMEOUT.as_millis() < FETCH_TIMEOUT.as_millis());
-// Otherwise a peer that hangs would be asked first again while reads still wait for it.
-const _: () = assert!(ATTEMPT_TIMEOUT.as_secs() < PEER_LAST_AFTER_FAILURE.as_secs());
 const _: () = assert!(HANDSHAKE_TIMEOUT.as_secs() < PEER_DIAL_TIMEOUT.as_secs());
 const _: () = assert!(PEER_DIAL_TIMEOUT.as_secs() < PEER_REFRESH_SECONDS);
 const _: () = assert!(OUTBOUND_PEERS_MAX <= PEER_RECORDS_MAX);

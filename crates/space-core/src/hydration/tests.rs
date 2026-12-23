@@ -65,7 +65,7 @@ fn selector(
         site: None,
     };
     let mut selector = Selector::new(policy, reader);
-    selector.set_connected(ms(0), connected.iter().map(|id| (*id, None)));
+    selector.set_connected(ms(0), connected.iter().map(|id| (*id, None)).collect());
     selector
 }
 
@@ -550,7 +550,7 @@ fn excluded_sources_are_not_asked_and_failed_reads_count_them() {
     assert_eq!(at.policy_blocked_reads(), 1);
     assert_eq!(report(&at, A).strategy, HydrationStrategy::Never);
     // One that is not connected could not have helped.
-    at.set_connected(ms(1), [(B, None)]);
+    at.set_connected(ms(1), vec![(B, None)]);
     assert_eq!(at.read_failed().len(), 0);
     assert_eq!(at.policy_blocked_reads(), 1);
 
@@ -563,17 +563,17 @@ fn excluded_sources_are_not_asked_and_failed_reads_count_them() {
 fn a_peer_that_comes_back_keeps_its_outcomes_and_new_rules_apply_at_once() {
     let mut at = selector(&[A, B, S3], &[]);
     teach(&mut at, ms(0), B, 8, hit(5));
-    at.set_connected(ms(0), [(A, None), (S3, None)]);
+    at.set_connected(ms(0), vec![(A, None), (S3, None)]);
     assert_eq!(rank(&at, ms(0)), [A, S3]);
     assert_eq!(at.status(ms(0)).len(), 2);
     let home = SiteLabel::new("home").unwrap();
-    at.set_connected(ms(0), [(A, None), (B, Some(home.clone())), (S3, None)]);
+    at.set_connected(ms(0), vec![(A, None), (B, Some(home.clone())), (S3, None)]);
     assert_eq!(rank(&at, ms(0)), [B, A, S3]);
     assert_eq!(report(&at, B).site, Some(home.clone()));
     // Outcomes that no longer count are dropped with the peer.
     let ttl = ms(HYDRATION_SAMPLE_TTL_SECONDS * 1_000);
-    at.set_connected(ttl, [(S3, None)]);
-    at.set_connected(ttl, [(B, Some(home.clone())), (S3, None)]);
+    at.set_connected(ttl, vec![(S3, None)]);
+    at.set_connected(ttl, vec![(B, Some(home.clone())), (S3, None)]);
     assert_eq!(report(&at, B).hits, 0);
 
     teach(&mut at, ttl, S3, 8, hit(5));

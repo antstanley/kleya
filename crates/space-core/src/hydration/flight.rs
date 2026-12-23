@@ -140,10 +140,11 @@ impl FlightPlan {
     }
 
     fn choose(&self, now: Duration, selector: &Selector, in_index: bool) -> Option<ChunkSourceId> {
-        let mut ranked = selector.rank(now, &self.candidates(selector));
-        ranked.retain(|id| {
+        let mut free = self.candidates(selector);
+        free.retain(|id| {
             (in_index || *id != ChunkSourceId::S3) && selector.has_place(id, self.turn)
         });
+        let ranked = selector.rank(now, &free);
         let first = ranked.first().copied()?;
         if self.explores && !selector.is_fallback(&first) {
             return selector.least_known(now, &ranked);

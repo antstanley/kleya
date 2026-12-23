@@ -69,6 +69,8 @@ pub struct Selector {
     policy: HydrationPolicy,
     reader: ReaderIdentity,
     sources: BTreeMap<ChunkSourceId, SourceState>,
+    /// As the caller has said last.
+    connected: Vec<(ChunkSourceId, Option<SiteLabel>)>,
     pub(super) budget: HedgeBudget,
     prefetch_flights: u64,
     policy_blocked_reads: u64,
@@ -85,6 +87,7 @@ impl Selector {
             policy,
             reader,
             sources: BTreeMap::new(),
+            connected: Vec::new(),
             budget: HedgeBudget::default(),
             prefetch_flights: 0,
             policy_blocked_reads: 0,
@@ -115,8 +118,12 @@ impl Selector {
     pub fn set_connected(
         &mut self,
         now: Duration,
-        connected: impl IntoIterator<Item = (ChunkSourceId, Option<SiteLabel>)>,
+        connected: Vec<(ChunkSourceId, Option<SiteLabel>)>,
     ) {
+        if self.connected == connected {
+            return;
+        }
+        self.connected.clone_from(&connected);
         for state in self.sources.values_mut() {
             state.connected = false;
         }

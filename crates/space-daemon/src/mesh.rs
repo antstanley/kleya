@@ -21,7 +21,7 @@ use kleya_ipc::{claim_stream, read_frame, BusResponse, StreamClaimToken, StreamD
 use space_core::{
     crypto::{derive_route_key, random_bytes},
     limits::CONTROL_FRAME_BYTES_MAX,
-    model::{Blake3Digest, ControlFrame, IrohEndpointId, SpaceName},
+    model::{Blake3Digest, ControlFrame, IrohEndpointId, SiteLabel, SpaceName},
     ports::Clock,
     Result, SpaceError,
 };
@@ -118,6 +118,12 @@ impl PeerClient {
     #[must_use]
     pub fn peer(&self) -> &IrohEndpointId {
         self.crypto.peer()
+    }
+
+    /// Network location of the peer, from the grant that the handshake has verified.
+    #[must_use]
+    pub fn site(&self) -> Option<&SiteLabel> {
+        self.crypto.peer_grant.site.as_ref()
     }
 
     /// Whether the peer's control stream is still active and it is still admitted.

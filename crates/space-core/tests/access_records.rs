@@ -13,21 +13,23 @@ use space_core::{
     },
     authority::{open_record, seal_record, RecordAuthority},
     crypto::{
-        s3_keys, seal_attach_subkeys, sign_space_grant, verify_space_grant, AttachSubkeys,
-        HybridSigningKeyPair, SpaceDomainKeys,
+        canonical_cbor, s3_keys, seal_attach_subkeys, sign_space_grant, sign_space_grant_at,
+        verify_space_grant, AttachSubkeys, HybridSigningKeyPair, SpaceDomainKeys,
     },
     fakes::first_access,
     limits::{
         ACCESS_BRANCHES_MAX, ACCESS_LEASES_MAX, ACCESS_MEMBERS_MAX, ACCESS_RECORD_BYTES_MAX,
         ACCESS_REMOVED_MAX, ACCESS_REVOCATIONS_MAX, ACCESS_UNLISTED_MAX, CONTROL_FRAME_BYTES_MAX,
-        IPC_VERSION_V1, KEY_GENERATIONS_MAX,
+        HYDRATION_RULES_MAX, HYDRATION_SOURCE_CONCURRENCY_MAX, IPC_VERSION_V1, KEY_GENERATIONS_MAX,
     },
     merkle::{decode_snapshot, encode_snapshot, hash_directory, SnapshotBundle},
     model::{
         worker::{WorkerLockAuthority, WorkerRequest, WorkerResponse, WORKER_REQUEST_BYTES_MAX},
-        AccessDetails, AccessLease, Blake3Digest, BranchKey, GrantRole, IrohEndpointId, KeyId,
-        KeyStoreKind, LeaseMark, MemberRevocation, RemovedMember, SliceKind, SpaceAccess,
-        SpaceConfig, SpaceGrant, SpaceIpcRequest, SpaceName, UndeliveredReason, WorkspaceName,
+        AccessDetails, AccessLease, Blake3Digest, BranchKey, GrantRole, HydrationPolicy,
+        HydrationReader, HydrationRule, HydrationSource, HydrationStrategy, IrohEndpointId, KeyId,
+        KeyStoreKind, LeaseMark, MemberRevocation, RemovedMember, SiteLabel, SliceKind,
+        SpaceAccess, SpaceConfig, SpaceGrant, SpaceIpcRequest, SpaceName, UndeliveredReason,
+        WorkspaceName,
     },
     packlet::{decode_full_packlet, PackletBuilder},
     ports::PutCondition,
@@ -40,6 +42,61 @@ const DAY: u64 = 86_400;
 
 fn root() -> HybridSigningKeyPair {
     HybridSigningKeyPair::generate().unwrap()
+}
+
+#[test]
+fn the_root_signature_covers_the_site_of_a_grant() {
+    let (root, member) = (root(), Member::new(1));
+    let state = AccessHeads::join(None, None, &[], &first_keys());
+    let state = state.single(&first_keys()).unwrap();
+    let home = SiteLabel::new("home").unwrap();
+    let sign = |site: Option<SiteLabel>| {
+        let key = member.signer.public_key().clone();
+        let (role, none) = (GrantRole::Writer, Vec::new());
+        let (from, until) = (T0, T0 + DAY);
+        sign_space_grant_at(
+            site,
+            &root,
+            &state,
+            member.endpoint,
+            key,
+            role,
+            none,
+            from,
+            until,
+        )
+        .unwrap()
+    };
+    let check = |grant: &SpaceGrant| {
+        let (id, key) = (root.space_id(), root.public_key());
+        verify_space_grant(grant, &id, key, state.revocations(), T0)
+    };
+    let labelled = sign(Some(home.clone()));
+    check(&labelled).unwrap();
+    let work = Some(SiteLabel::new("work").unwrap());
+    for changed in [None, work] {
+        let forged = SpaceGrant {
+            site: changed,
+            ..labelled.clone()
+        };
+        let refused = check(&forged).unwrap_err();
+        assert!(
+            matches!(refused, SpaceError::SignatureInvalid { .. }),
+            "{refused}"
+        );
+    }
+
+    // A grant without a label does not mention one, and cannot be given one.
+    let plain = sign(None);
+    check(&plain).unwrap();
+    assert!(!serde_json::to_string(&plain).unwrap().contains("site"));
+    let encoded = canonical_cbor(&plain).unwrap();
+    assert!(!encoded.windows(4).any(|part| part == b"site"));
+    let forged = SpaceGrant {
+        site: Some(home),
+        ..plain
+    };
+    assert!(check(&forged).is_err());
 }
 
 /// A record that follows `before` and revokes `revoked` at `at`.
@@ -575,6 +632,23 @@ fn id(n: usize) -> KeyId {
     KeyId::from_bytes(bytes)
 }
 
+/// As many rules as a configuration can have, each with the longest selectors.
+fn largest_policy() -> HydrationPolicy {
+    let endpoint = IrohEndpointId::from_bytes([0xEE; 32]);
+    let rule = HydrationRule {
+        reader: HydrationReader::Endpoint(endpoint),
+        source: HydrationSource::Member(HydrationReader::Endpoint(endpoint)),
+        strategy: HydrationStrategy::Adaptive,
+        max_concurrency: Some(HYDRATION_SOURCE_CONCURRENCY_MAX),
+    };
+    let policy = HydrationPolicy {
+        local_site: Some(SiteLabel::new("l".repeat(63)).unwrap()),
+        rules: vec![rule; HYDRATION_RULES_MAX],
+    };
+    policy.validate().unwrap();
+    policy
+}
+
 fn space_config(root: &HybridSigningKeyPair) -> SpaceConfig {
     SpaceConfig {
         space_name: SpaceName::new("s".repeat(32)).unwrap(),
@@ -589,6 +663,7 @@ fn space_config(root: &HybridSigningKeyPair) -> SpaceConfig {
         commit_signing: true,
         credential_sources: kleya_core::sources::SessionSources::default(),
         author_template: None,
+        hydration: Some(largest_policy()),
     }
 }
 
@@ -603,6 +678,7 @@ fn assert_messages_fit(
     let state = AccessHeads::join(None, None, &[], &first_keys());
     let mut granted = grant(root, &state.single(&first_keys()).unwrap(), member);
     granted.revocations = (0..KEY_GENERATIONS_MAX - 1).map(id).collect();
+    granted.site = Some(SiteLabel::new("l".repeat(63)).unwrap());
     let subkeys = AttachSubkeys {
         domain_keys: first_keys(),
         root_public_key: root.public_key().clone(),

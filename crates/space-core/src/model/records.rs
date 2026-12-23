@@ -9,9 +9,12 @@ use crate::{
         INLINE_FILE_BYTES_MAX, ML_DSA_65_PUB_B64_LEN, ML_DSA_65_PUB_BYTES, ML_DSA_65_SIG_B64_LEN,
         ML_DSA_65_SIG_BYTES, PACKLET_PREFIX_BYTES, STORE_COPIES_MAX, STORE_COPY_WINDOW_SECONDS_MAX,
     },
-    model::identifiers::{
-        AuthorIdentity, Blake3Digest, CommitVcs, GrantRole, IrohEndpointId, KeyId, KeyStoreKind,
-        LeaseMode, OpId, SliceKind, SpaceId, SpaceName, VcsMode, WorkspaceName,
+    model::{
+        hydration::{HydrationPolicy, SiteLabel},
+        identifiers::{
+            AuthorIdentity, Blake3Digest, CommitVcs, GrantRole, IrohEndpointId, KeyId,
+            KeyStoreKind, LeaseMode, OpId, SliceKind, SpaceId, SpaceName, VcsMode, WorkspaceName,
+        },
     },
 };
 use base64::{engine::general_purpose::STANDARD as B64, Engine as _};
@@ -226,6 +229,9 @@ pub struct SpaceConfig {
     /// Optional per-workspace VCS author template.
     #[serde(default)]
     pub author_template: Option<AuthorIdentity>,
+    /// Rules for the sources that chunks are read from.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hydration: Option<HydrationPolicy>,
 }
 
 /// Refuse S3 directory buckets, where a rename keeps the old modification time of an object.
@@ -273,6 +279,9 @@ impl SpaceConfig {
         }
         if let Some(author) = &self.author_template {
             author.validate()?;
+        }
+        if let Some(hydration) = &self.hydration {
+            hydration.validate()?;
         }
         kleya_core::sources::validate(&self.credential_sources).map_err(|e| {
             SpaceError::Validation {
@@ -467,6 +476,10 @@ pub struct SpaceGrant {
     /// `key_id` of each revocation of `member` in the access record of that generation. Every
     /// other revocation of the member ends this grant.
     pub revocations: Vec<KeyId>,
+    /// Network location of the member, if the owner gave one. Hydration rules match on it, and it
+    /// never affects authorization.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub site: Option<SiteLabel>,
     /// Root hybrid signature.
     pub signature: HybridSignature,
 }

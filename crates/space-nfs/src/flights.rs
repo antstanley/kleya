@@ -54,6 +54,9 @@ pub trait ChunkHydrator: Send + Sync {
     fn may_still_find(&self, _digest: &Blake3Digest) -> bool {
         false
     }
+
+    /// Told when a read or a flush has given up on `digest`.
+    fn read_failed(&self, _digest: &Blake3Digest) {}
 }
 
 /// Hydrator representing an offline / disconnected node with zero reachable peers or S3.
@@ -557,6 +560,7 @@ impl Shared {
         }
         self.state().take_cold(digest);
         warn!(chunk = %digest.to_hex(), cause = ?failure, "a cold chunk cannot be read");
+        self.hydrator.read_failed(digest);
         Err(failure)
     }
 }
