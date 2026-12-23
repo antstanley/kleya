@@ -38,7 +38,9 @@ Numbered pages follow the product lifecycle. The architecture and guidelines app
 
 ### Proposed
 
-- (None at this stage.)
+- [Durable Spaces edits](changes/2026-12-23-spaces_durability.md)
+- [Parallel, adaptive and configurable Spaces hydration](changes/2026-12-23-spaces_hydration.md)
+- [Publish shared Spaces data between hosts](changes/2026-12-23-spaces_shared_publication.md)
 
 ### Merged
 
