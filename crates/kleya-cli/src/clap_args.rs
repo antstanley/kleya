@@ -335,6 +335,10 @@ pub enum NodeCommand {
     Revoke {
         /// Paired or already revoked Node name or host ID
         handle: String,
+        /// Also end its access to every Space configured on this host, and change the keys of
+        /// those Spaces, without asking
+        #[arg(long)]
+        spaces: bool,
         /// Print one JSON object
         #[arg(long)]
         json: bool,

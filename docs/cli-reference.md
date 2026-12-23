@@ -253,23 +253,43 @@ Pairs a cloud Node launched with `--enrollment fingerprint` (or switches a pendi
 ### `kleya node revoke`
 
 ```text
-kleya node revoke <HANDLE> [--json]
+kleya node revoke <HANDLE> [--spaces] [--json]
 ```
 
-Stops this host trusting a Node, then tells the Node. It works when the Node is offline.
+Stops this host trusting a Node, then tells the Node. It works when the Node is offline. It can also end the Node's access to your Spaces.
+
+| Flag | Description |
+|---|---|
+| `--spaces` | Also end the Node's access to every Space configured on this host in which it has access, and change the keys of those Spaces, without asking. Edits that the Node has not stored are not accepted any more |
+| `--json` | Print one JSON document at the end. Nothing is asked, and all messages go to stderr |
 
 1. `kleya` marks every local binding of that machine as revoked.
 2. The local `kleyad` stores the revocation, closes every open session with the Node, and refuses it from then on. `kleya` prints `revoked node '<HOST_ID>' (closed <N> sessions)`.
-3. `kleyad` tells the Node, for at most 30 seconds. If the Node answers, `kleya` prints `node acknowledged the revocation`.
+3. `kleyad` tells the Node, for at most 30 seconds. If the Node answers, `kleya` prints `node acknowledged the revocation`. Otherwise it prints the reason.
+4. With `--spaces`, or on a terminal without `--json`, `kleya` looks for the Node in each Space configured on this host, as [`kleya space members`](#kleya-space-members) does, for at most a minute each. Without `--spaces` it then names the Node and the Spaces in which it has access and asks once, for at most 60 seconds. After a yes it does for each what [`kleya space revoke`](#kleya-space-revoke) does, for at most five minutes each. Otherwise it only prints that the grants are still valid.
+
+Step 4 never changes the result of the steps before it. A Space that fails does not stop the others. stderr names every Space whose access did not end, with the reason and the command for it. The keys of a Space that does not list the Node are not changed. `--allow-undelivered` is never implied: a Space in which another host could not get the new keys is left as it is.
 
 | Exit code | Meaning | What to do |
 |---|---|---|
-| `0` | Revoked here, and the Node acknowledged now or earlier | Nothing |
-| `76` | Revoked here, but the Node did not acknowledge. This host no longer trusts it | Repeat the command when the Node is reachable, if you want it to know |
-| `74` | A binding could not be stored, or `kleyad` did not confirm. stderr names the step | Repeat the command. If `kleyad` did not confirm, `kleya daemon stop` closes open sessions |
+| `0` | Revoked here, and the Node acknowledged now or earlier. If you agreed to end its access to Spaces, it has ended in every Space that listed the Node | Nothing |
+| `1` | As for `0`, but you agreed to end its access to Spaces, and a Space could not be checked, was not revoked, may not have been, or has a step left | Run the `kleya space revoke` command that stderr names |
+| `76` | Revoked here, but the Node did not acknowledge. This host no longer trusts it. This code also hides a `1` | Repeat the command when the Node is reachable, if you want it to know |
+| `74` | A binding could not be stored, or `kleyad` did not confirm. stderr names the step. Also if the result could not be written. This code also hides a `1` | Repeat the command. If `kleyad` did not confirm, `kleya daemon stop` closes open sessions |
 | `2` | The Node was never paired | Nothing |
 
-`--json` emits one `JsonData` for exit codes `0` and `76` (`host_id`, `node_endpoint`, `closed_sessions`, `node_acknowledged`, `reason`) and nothing otherwise. Ctrl-C ends only the wait for the Node and gives exit code `76`.
+`--json` emits one `JsonData` for exit codes `0`, `1` and `76` (`host_id`, `node_endpoint`, `closed_sessions`, `node_acknowledged`, `reason`, `spaces`) and nothing otherwise. With `74`, read on stderr what became of each Space. `spaces` is `null` without `--spaces`, or if the configured Spaces cannot be listed. Otherwise it has one entry for each configured Space (`space`, `outcome`, `reason`):
+
+| `outcome` | Meaning |
+|---|---|
+| `revoked` | The Node's access has ended |
+| `steps-left` | Its access has ended, and a step named on stderr is left |
+| `not-listed` | The Space does not list the Node, and its keys were not changed. The Node can still hold a grant that has not expired |
+| `unchecked` | It is not known whether the Node has access. `reason` says why |
+| `not-revoked` | The Node has access, and nothing was changed. `reason` says why |
+| `unknown` | It is not known whether its access has ended or will end. `reason` says why |
+
+Ctrl-C during step 3 ends only the wait for the Node and gives exit code `76`. During step 4 it means no to the question and starts nothing new. A change that is being stored is completed, and what was done stays done.
 
 Other commands refuse a revoked handle with exit code `2`. `kleya terminate` and `kleya space revoke --node` still accept it. See [Revoking a Node](nodes.md#revoking-a-node) for pairing again and for the Spaces of the Node.
 
@@ -634,7 +654,7 @@ Single mapping in `crates/kleya-cli/src/exit_code.rs`:
 | Code | `kleya_core::Error` variant(s) | Meaning |
 |---|---|---|
 | `0` | — | Success |
-| `1` | `UserDataTooLarge` | Bootstrap user-data exceeds AWS 16 KiB gzipped cap (also returned by `space verify-commit` when unverified, by `space recover` when records fail or no complete snapshot is left, by `space revoke` and `space rotate-keys` when the change is in force and a step is left, and by `space members` when it could not read a record that may belong to a member) |
+| `1` | `UserDataTooLarge` | Bootstrap user-data exceeds AWS 16 KiB gzipped cap (also returned by `space verify-commit` when unverified, by `space recover` when records fail or no complete snapshot is left, by `space revoke` and `space rotate-keys` when the change is in force and a step is left, by `node revoke` when the Node was to lose its access to a Space and that is not complete, and by `space members` when it could not read a record that may belong to a member) |
 | `2` | `ConfigInvalid`, `UserDataNotUtf8`, `BootstrapRender` (or clap parse error) | Invalid config, flags, document, destination exists without `--force`, missing/disabled capability or provider, a binary Kleya does not publish named for install or update, `cap update --node` or `node update` without a suitable local binary, a Space grant that has expired or was revoked, a Space whose access records are in conflict, or non-TTY `update` without `--yes` |
 | `3` | `InstanceNotFound`, `NoDefaultVpc`, `NoSubnetInDefaultVpc` | Target Node, binding, default VPC, or subnet not found |
 | `4` | `AmbiguousHandle`, `AmbiguousNodeHandle` | Multiple Nodes matched the handle |

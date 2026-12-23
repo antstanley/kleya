@@ -97,6 +97,12 @@ pub const TERMINATE_RECHECK_SECONDS: u64 = 3;
 pub const SPACE_STOP_TIMEOUT_SECONDS: u64 = 90;
 /// CLI: wait for an answer before a Node is terminated although edits may be lost.
 pub const TERMINATE_PROMPT_TIMEOUT_SECONDS: u64 = 60;
+/// CLI: search for a revoked Node in one Space, with the time to unlock the root key.
+pub const REVOKE_SPACE_CHECK_TIMEOUT_SECONDS: u64 = 60;
+/// CLI: wait for an answer before a revoked Node also loses its access to Spaces.
+pub const REVOKE_SPACES_PROMPT_TIMEOUT_SECONDS: u64 = 60;
+/// CLI: end of a revoked Node's access to one Space, from the first read to the last notice.
+pub const REVOKE_SPACE_CHANGE_TIMEOUT_SECONDS: u64 = 300;
 /// Longest reason in a `NodeFrame` or `CoreFrame`, in characters.
 pub const REMOTE_REASON_CHARS_MAX: usize = 200;
 
@@ -111,6 +117,10 @@ const _: () = assert!(CAPABILITY_NAME_BYTES_MAX == 32 && PLUGIN_NAME_BYTES_MAX =
 const _: () = assert!(IPC_FRAME_BYTES_MAX == 65_536);
 const _: () = assert!(STREAM_COPY_BUF_BYTES == 262_144);
 const _: () = assert!(TERMINATE_PROMPT_TIMEOUT_SECONDS > 0 && TERMINATE_RECHECK_SECONDS > 2);
+const _: () = assert!(REVOKE_SPACE_CHECK_TIMEOUT_SECONDS > 0);
+const _: () = assert!(REVOKE_SPACES_PROMPT_TIMEOUT_SECONDS > 0);
+// A change reads what the search has read, and more.
+const _: () = assert!(REVOKE_SPACE_CHANGE_TIMEOUT_SECONDS > REVOKE_SPACE_CHECK_TIMEOUT_SECONDS);
 const _: () = assert!(STREAM_CLAIM_TTL_SECONDS > 0 && ENROLL_HELPER_TIMEOUT_SECONDS > 0);
 // A controller must outwait the probation, or it could not see a rollback.
 const _: () = assert!(

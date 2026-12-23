@@ -57,7 +57,7 @@ kleya connect HANDLE [--provider NAME]
 kleya terminate HANDLE [--provider NAME] [--yes] [--discard-unflushed]
 kleya node provider <list [--json] | enable <provider> | disable <provider> | update [<provider>]>
 kleya node <configure|apply|exec|harness|terminal|copy|enroll|update> HANDLE ...
-kleya node revoke HANDLE [--json]
+kleya node revoke HANDLE [--spaces] [--json]
 kleya space <init|mount|unmount|status|ws|attach|scratch|artifact|creds|verify-commit|sign-commit|exec|gc|recover|members|revoke|rotate-keys|daemon> ...
 kleya update [--check] [--yes|-y] [--version <V>] [--pre] [--json]
 kleya config <show | path>
@@ -82,7 +82,7 @@ kleya completions <shell>
 - `kleya node provider` manages `kleya-node-<provider>` plugins in `capabilities.bin_dir`.
 - `kleya node <configure|apply|exec|harness|terminal|copy|enroll|update>` operates on paired Nodes over `kleyad` (`kleya/core/1` and `kleya/node/1`); bare-metal, macOS, and container Nodes enroll via `kleya node enroll HANDLE --endpoint ID --fingerprint HEX` without any cloud provider plugin.
 - `kleya node update HANDLE [--core-binary FILE] [--binary FILE]` updates `kleyad`, waits up to four minutes for the Node to return on the new revision, then updates `kleya-noded`. See [`cli/specs/02-capability-lifecycle.md`](cli/specs/02-capability-lifecycle.md).
-- `kleya node revoke HANDLE [--json]` revokes the Node on this host first and then tells the Node. It works when the Node is offline. See [Node revocation](cli/specs/01-command-tree.md#node-revocation).
+- `kleya node revoke HANDLE [--spaces] [--json]` revokes the Node on this host first and then tells the Node. It works when the Node is offline. On a terminal it then offers to end the Node's access to the Spaces configured on this host, and `--spaces` does that without a question. See [Node revocation](cli/specs/01-command-tree.md#node-revocation).
 - `kleya space <init|mount|unmount|status|ws|attach|scratch|artifact|creds|verify-commit|sign-commit|exec|gc|recover|members|revoke|rotate-keys|daemon>` drives local or remote `kleya-spaced`; see [`spaces/specs/06-ipc-and-daemon.md`](spaces/specs/06-ipc-and-daemon.md).
 
 ### `kleya update` (alias `upgrade`)
@@ -111,7 +111,7 @@ Any clap parse error exits 2 before `code_for` is reached. `kleya` prints clap's
 
 - Kleya writes result payloads to stdout. Diagnostics, consent summaries, fingerprint guidance, and confirmation prompts go to stderr. Log format affects diagnostics only.
 - `--log-format json` changes the formatter only. See [logging filters](architecture-principles.md#logging-shape).
-- Confirmation prompts (`terminate` and `update` without `--yes`) write to **stderr** and read one line from stdin. Only trimmed `y` or `yes`, ignoring ASCII case, confirms. Blank input or EOF declines (`UserAborted`, 10). The second question of `terminate` is asked only when stdin and stderr are both terminals, has a time limit, and discards input typed before it appeared.
+- Confirmation prompts (`terminate` and `update` without `--yes`) write to **stderr** and read one line from stdin. Only trimmed `y` or `yes`, ignoring ASCII case, confirms. Blank input or EOF declines (`UserAborted`, 10). The second question of `terminate` and the question of `node revoke` are asked only when stdin and stderr are both terminals, have a time limit, and discard input typed before they appeared. Declining the latter keeps the exit code of the Node's own revocation.
 - Errors are rendered via `tracing::error!(error = %e)` and the process exits with `code_for(&e)`.
 - Every result line, prompt and diagnostic is escaped as described in [Text from other hosts](design-guidelines.md#text-from-other-hosts). List columns are separated by single tabs, and a value never contains a raw tab or line feed.
 - Results, diagnostics, help and usage errors carry no color. Redirected and interactive output have the same bytes, except that help wraps at the terminal's width.
@@ -127,7 +127,7 @@ Any clap parse error exits 2 before `code_for` is reached. `kleya` prints clap's
 
 SIGINT cancels active `node-provider/v1` child RPCs (sending a `cancel` request before closing stdin), `kleyad.sock` bus requests, `kleya-spaced` IPC calls, Node operations, and Space `exec` invocations cleanly without leaving orphaned temporary files or leaked root key material. In raw PTY mode Ctrl-C is forwarded as a keystroke to the remote child; external SIGINT still cancels the invocation.
 
-SIGINT does not interrupt the local step of `kleya node revoke`. During the notice to the Node it ends the wait, and the command exits `76` with the reason `interrupted`.
+SIGINT does not interrupt the local step of `kleya node revoke`. During the notice to the Node it ends the wait, and the command exits `76` with the reason `interrupted`. While the command sees to the Spaces of the Node, SIGINT starts nothing new and keeps what is done (see [Spaces of the Node](cli/specs/01-command-tree.md#spaces-of-the-node)).
 
 SIGINT at the first question of `kleya terminate` declines it (`10`). At the second question, or while the Spaces unmount, it ends the command with `130` and the Node is not terminated.
 

@@ -132,6 +132,11 @@ pub enum Answer {
     NotAsked,
 }
 
+/// Whether somebody can see a question and answer it.
+pub(crate) fn can_ask() -> bool {
+    io::stdin().is_terminal() && output::stderr_is_terminal()
+}
+
 /// Ask `question`, which means no unless it is answered within `limit`.
 ///
 /// What was typed before the question appeared does not count. The mode of the terminal is
@@ -142,7 +147,7 @@ pub async fn ask_within(
     cancel: &CancellationToken,
 ) -> Result<Answer> {
     assert!(!limit.is_zero(), "nobody could answer");
-    if !(io::stdin().is_terminal() && output::stderr_is_terminal()) {
+    if !can_ask() {
         return Ok(Answer::NotAsked);
     }
     tcflush(io::stdin(), FlushArg::TCIFLUSH).map_err(io::Error::from)?;

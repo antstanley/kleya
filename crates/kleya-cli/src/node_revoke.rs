@@ -1,15 +1,71 @@
-//! `kleya node revoke`: stop trusting a Node on this host first, then tell the Node.
+//! `kleya node revoke`: stop trusting a Node on this host first, then tell the Node, and then
+//! see to its access to the Spaces of this host.
 
 use crate::{
     bindings::BindingStore,
     bus::{resolve_runtime_paths, KleyadBus},
-    envelope::{print_json_data, NodeRevocation},
-    output, space,
+    dispatch::can_ask,
+    envelope::{print_json_data, NodeRevocation, SpaceRevocation},
+    exit_code::code_for,
+    output::{self, Results},
+    space,
 };
-use kleya_core::{Error, ParsedConfig, Result};
+use kleya_core::{
+    limits::{
+        REVOKE_SPACES_PROMPT_TIMEOUT_SECONDS, REVOKE_SPACE_CHANGE_TIMEOUT_SECONDS,
+        REVOKE_SPACE_CHECK_TIMEOUT_SECONDS,
+    },
+    Error, ParsedConfig, Result,
+};
 use kleya_ipc::{BusErrorCode, CoreFrame, HostBinding, HostBindingState, RemoteCoreOptions};
-use std::io;
+use std::{io, time::Duration};
 use tokio_util::sync::CancellationToken;
+
+mod spaces;
+
+use spaces::{Offer, Report};
+
+/// Exit code if the Node's revocation is complete, but it may still have access to a Space that
+/// it was to lose, or a step is left there.
+const SPACES_LEFT: i32 = 1;
+
+/// Options of `kleya node revoke`.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct Options {
+    /// End the Node's access to Spaces without a question.
+    pub spaces: bool,
+    pub json: bool,
+}
+
+/// Time limits for the Spaces of the Node.
+#[derive(Debug, Clone, Copy)]
+pub struct Limits {
+    /// For each Space in which the Node is looked for.
+    pub check: Duration,
+    /// For an answer to the question.
+    pub answer: Duration,
+    /// For each Space in which its access is ended.
+    pub change: Duration,
+}
+
+impl Default for Limits {
+    fn default() -> Self {
+        Self {
+            check: Duration::from_secs(REVOKE_SPACE_CHECK_TIMEOUT_SECONDS),
+            answer: Duration::from_secs(REVOKE_SPACES_PROMPT_TIMEOUT_SECONDS),
+            change: Duration::from_secs(REVOKE_SPACE_CHANGE_TIMEOUT_SECONDS),
+        }
+    }
+}
+
+/// A revocation that is complete on this host.
+struct Revoked {
+    closed_sessions: u64,
+    /// Why the Node did not acknowledge it. Not empty.
+    reason: Option<String>,
+    /// Whether every line of the result could be printed.
+    shown: Result<()>,
+}
 
 fn incomplete(reason: &str) -> Error {
     Error::Io(io::Error::other(reason.to_owned()))
@@ -17,69 +73,145 @@ fn incomplete(reason: &str) -> Error {
 
 /// Run `kleya node revoke` for `binding`, which may already be revoked.
 ///
-/// `cancel` ends only the notice to the Node.
+/// `cancel` ends the notice to the Node and what follows it, never the local step.
 pub async fn run(
     cfg: &ParsedConfig,
     binding: &HostBinding,
-    json: bool,
+    options: Options,
     cancel: &CancellationToken,
 ) -> Result<i32> {
-    let outcome = revoke(cfg, binding, json, cancel).await;
-    let never_paired = matches!(outcome, Err(Error::ConfigInvalid { .. }));
-    if !never_paired && space::any_space_configured() {
-        output::hint(format_args!(
-            "kleya node revoke does not end the Space grants of node '{0}', which are valid until \
-             they expire unless revoked separately; for each Space, run: \
-             kleya space revoke <space> --node {0}",
-            binding.host_id
-        ));
-    }
-    outcome.map(|()| 0)
+    run_within(cfg, binding, options, cancel, Limits::default()).await
 }
 
-async fn revoke(
+/// [`run`] with other time limits.
+pub async fn run_within(
     cfg: &ParsedConfig,
     binding: &HostBinding,
-    json: bool,
+    options: Options,
     cancel: &CancellationToken,
-) -> Result<()> {
+    limits: Limits,
+) -> Result<i32> {
+    let mut node = binding.clone();
+    let revoked = match revoke(cfg, &mut node, Results::beside(options.json), cancel).await {
+        Err(never_paired @ Error::ConfigInvalid { .. }) => return Err(never_paired),
+        revoked => revoked,
+    };
+    // Shown before anything is asked, and nothing that follows changes this exit code.
+    let failure = match &revoked {
+        Ok(revoked) => revoked.reason.as_ref().map(|reason| {
+            show_failure(&Error::RevokeNotAcknowledged {
+                node: node.host_id.clone(),
+                reason: reason.clone(),
+            })
+        }),
+        Err(err) => Some(show_failure(err)),
+    };
+    let report = see_to_spaces(cfg, &node, options, cancel, limits).await;
+    let is_left = report.as_ref().is_some_and(Report::is_left);
+    let (spaces, spaces_shown) = report.map_or((None, Ok(())), |r| (r.spaces, r.shown));
+    let shown = revoked.and_then(|revoked| {
+        let document = if options.json {
+            print_document(&node, &revoked, spaces)
+        } else {
+            Ok(())
+        };
+        revoked.shown.and(spaces_shown).and(document)
+    });
+    // What is left to do matters more than that nobody reads the result.
+    match failure {
+        Some(code) => Ok(code),
+        None if is_left => Ok(SPACES_LEFT),
+        None => shown.map(|()| 0),
+    }
+}
+
+/// Print an error as `main` does, and return its exit code.
+fn show_failure(error: &Error) -> i32 {
+    tracing::error!(%error);
+    let code = code_for(error);
+    assert_ne!(code, 0);
+    code
+}
+
+/// End the Node's access to Spaces if the operator wants that. Without anybody to ask, say how
+/// to do it.
+async fn see_to_spaces(
+    cfg: &ParsedConfig,
+    node: &HostBinding,
+    options: Options,
+    cancel: &CancellationToken,
+    limits: Limits,
+) -> Option<Report> {
+    if options.spaces || (!options.json && can_ask()) {
+        let offer = Offer {
+            cfg,
+            node,
+            agreed: options.spaces,
+            results: Results::beside(options.json),
+            limits,
+            cancel,
+        };
+        return Some(offer.run().await);
+    }
+    if space::any_space_configured() {
+        output::hint(format_args!(
+            "kleya node revoke does not end the Space grants of node '{0}' unless you add \
+             --spaces. They are valid until they expire unless revoked separately; for each \
+             Space, run: kleya space revoke <space> --node {0}",
+            node.host_id
+        ));
+    }
+    None
+}
+
+/// Revoke `node`, which afterwards is the binding as `kleyad` knows it.
+async fn revoke(
+    cfg: &ParsedConfig,
+    node: &mut HostBinding,
+    results: Results,
+    cancel: &CancellationToken,
+) -> Result<Revoked> {
     let store = BindingStore::open_default()?;
-    let marked = store.revoke_machine(binding);
-    let (mut bus, revoked, closed_sessions) = match revoke_in_kleyad(cfg, binding).await {
+    let was_acknowledged = node.revoke_acknowledged;
+    let marked = store.revoke_machine(node);
+    let (mut bus, revoked, closed_sessions) = match revoke_in_kleyad(cfg, node).await {
         Ok(done) => done,
         Err(e @ Error::ConfigInvalid { .. }) => return Err(e),
         Err(e) => return Err(unconfirmed(&e, marked.err().as_ref())),
     };
-    // Whether or not anybody reads this, the revocation goes on.
-    let shown = if json {
-        Ok(())
-    } else {
-        output::line(format_args!(
-            "revoked node '{}' (closed {closed_sessions} sessions)",
-            revoked.host_id
-        ))
-    };
     // kleyad can know more than the local binding: a pairing, or an earlier acknowledgement.
+    *node = revoked;
+    // Whether or not anybody reads this, the revocation goes on.
+    let shown = results.line(format_args!(
+        "revoked node '{}' (closed {closed_sessions} sessions)",
+        node.host_id
+    ));
     marked
-        .and_then(|()| store.revoke_machine(&revoked))
-        .and_then(|()| store.save(&revoked, None))
-        .map_err(|e| not_stored(&revoked, &e))?;
+        .and_then(|()| store.revoke_machine(node))
+        .and_then(|()| store.save(node, None))
+        .map_err(|e| not_stored(node, &e))?;
 
-    let acknowledged = binding.revoke_acknowledged || revoked.revoke_acknowledged;
-    let reason = if acknowledged {
-        None
-    } else {
-        match notify(&mut bus, &revoked, cancel).await {
+    let mut done = Revoked {
+        closed_sessions,
+        reason: None,
+        shown,
+    };
+    if !(was_acknowledged || node.revoke_acknowledged) {
+        match notify(&mut bus, node, cancel).await {
             Ok(told) => {
                 let stored = store.save(&told, None);
-                stored.map_err(|e| not_stored(&revoked, &e))?;
-                None
+                stored.map_err(|e| not_stored(node, &e))?;
             }
-            Err(reason) => Some(reason),
+            // The schema wants a reason of at least one character.
+            Err(reason) if reason.is_empty() => done.reason = Some("no reason given".into()),
+            Err(reason) => done.reason = Some(reason),
         }
-    };
-    report(&revoked, closed_sessions, reason, json)?;
-    shown
+    }
+    if done.reason.is_none() {
+        let line = results.line("node acknowledged the revocation");
+        done.shown = done.shown.and(line);
+    }
+    Ok(done)
 }
 
 /// The local step in `kleyad`. `ConfigInvalid` means that the Node was never paired, and nothing
@@ -134,39 +266,21 @@ async fn notify(
     }
 }
 
-fn report(
-    revoked: &HostBinding,
-    closed_sessions: u64,
-    reason: Option<String>,
-    json: bool,
+fn print_document(
+    node: &HostBinding,
+    revoked: &Revoked,
+    spaces: Option<Vec<SpaceRevocation>>,
 ) -> Result<()> {
-    // The schema wants a reason of at least one character.
-    let reason = reason.map(|r| {
-        if r.is_empty() {
-            "no reason given".into()
-        } else {
-            r
-        }
-    });
-    let shown = if json {
-        let node_endpoint = revoked.node_endpoint.clone();
-        print_json_data(&NodeRevocation {
-            host_id: revoked.host_id.clone(),
-            node_endpoint: node_endpoint
-                .ok_or_else(|| incomplete("the revoked binding names no endpoint"))?,
-            closed_sessions,
-            node_acknowledged: reason.is_none(),
-            reason: reason.clone(),
-        })
-    } else if reason.is_none() {
-        output::line("node acknowledged the revocation")
-    } else {
-        Ok(())
-    };
-    let node = revoked.host_id.clone();
-    // That the Node does not know matters more than that nobody reads the result.
-    reason.map_or(shown, |reason| {
-        Err(Error::RevokeNotAcknowledged { node, reason })
+    assert_eq!(node.state, HostBindingState::Revoked);
+    let node_endpoint = node.node_endpoint.clone();
+    print_json_data(&NodeRevocation {
+        host_id: node.host_id.clone(),
+        node_endpoint: node_endpoint
+            .ok_or_else(|| incomplete("the revoked binding names no endpoint"))?,
+        closed_sessions: revoked.closed_sessions,
+        node_acknowledged: revoked.reason.is_none(),
+        reason: revoked.reason.clone(),
+        spaces,
     })
 }
 

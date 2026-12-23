@@ -31,6 +31,7 @@ use std::{
 };
 
 mod display_text;
+mod on_terminal;
 mod terminate;
 
 fn kleya_bin() -> &'static str {

@@ -54,6 +54,7 @@ kleya/
 │       ├── src/plugin.rs            # trusted bin_dir discovery + stdio JSON-RPC clients
 │       ├── src/node.rs              # node / launch / list / connect / terminate flows
 │       ├── src/node_revoke.rs       # local revocation first, then the notice to the Node
+│       ├── src/node_revoke/         # then the offer to end its access to Spaces
 │       ├── src/space.rs             # space init / attach / mount / unmount / status / ws / scratch / artifact / creds / verify-commit / sign-commit / exec / gc / recover / members / revoke / rotate-keys / daemon flows
 │       ├── src/cap.rs               # cap enable / disable / list / status / update flows
 │       ├── src/session.rs           # session consent, kleya-auth-aws + kleya-auth-<name> plugins

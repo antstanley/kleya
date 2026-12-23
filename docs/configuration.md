@@ -100,7 +100,7 @@ kleya-spaced = { url = "https://releases.example.com/v0.1.0-rc.7/kleya-spaced-aa
 
 ## Per-Space configuration (`~/.config/kleya/spaces/<name>.json`)
 
-`kleya space init` creates an owner-only (`0600`) JSON configuration record in `~/.config/kleya/spaces/<name>.json` (overridable via `KLEYA_SPACES_DIR`):
+`kleya space init` creates an owner-only (`0600`) JSON configuration record in `~/.config/kleya/spaces/<name>.json` (overridable via `KLEYA_SPACES_DIR`). Its `space_name` must be `<name>`; commands refuse a copy of the file under another name:
 
 ```json
 {

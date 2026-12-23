@@ -85,7 +85,7 @@
       "type": "object",
       "description": "Result of kleya node revoke --json. Emitted only when the local revocation is complete.",
       "additionalProperties": false,
-      "required": ["host_id", "node_endpoint", "closed_sessions", "node_acknowledged", "reason"],
+      "required": ["host_id", "node_endpoint", "closed_sessions", "node_acknowledged", "reason", "spaces"],
       "properties": {
         "host_id": { "type": "string", "minLength": 1 },
         "node_endpoint": { "$ref": "https://kleya.dev/schemas/canonical-types.schema.json#/$defs/IrohEndpointId" },
@@ -95,9 +95,35 @@
           "type": ["string", "null"],
           "minLength": 1,
           "description": "Why the Node did not acknowledge; null when it did."
+        },
+        "spaces": {
+          "type": ["array", "null"],
+          "items": { "$ref": "#/$defs/SpaceRevocation" },
+          "description": "Every Space configured on this host, in order; null without --spaces, or if the Spaces cannot be listed."
         }
       },
       "if": { "properties": { "node_acknowledged": { "const": true } } },
+      "then": { "properties": { "reason": { "type": "null" } } },
+      "else": { "properties": { "reason": { "type": "string" } } }
+    },
+    "SpaceRevocation": {
+      "type": "object",
+      "description": "What kleya node revoke --spaces did about one Space.",
+      "additionalProperties": false,
+      "required": ["space", "outcome", "reason"],
+      "properties": {
+        "space": { "$ref": "https://kleya.dev/schemas/spaces-canonical-types.schema.json#/$defs/SpaceName" },
+        "outcome": {
+          "enum": ["revoked", "steps-left", "not-listed", "unchecked", "not-revoked", "unknown"],
+          "description": "revoked: access ended. steps-left: access ended, a step named on stderr is left. not-listed: no live member, nothing changed. unchecked: not known whether it has access, nothing changed. not-revoked: it has access, nothing changed. unknown: not known whether the change is or will be in force."
+        },
+        "reason": {
+          "type": ["string", "null"],
+          "minLength": 1,
+          "description": "Null for revoked and not-listed."
+        }
+      },
+      "if": { "properties": { "outcome": { "enum": ["revoked", "not-listed"] } } },
       "then": { "properties": { "reason": { "type": "null" } } },
       "else": { "properties": { "reason": { "type": "string" } } }
     },

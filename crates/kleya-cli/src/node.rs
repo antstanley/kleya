@@ -681,9 +681,13 @@ pub async fn run_node(
             };
             node_update::run(cfg, &binding, files, cancel).await
         }
-        NodeCommand::Revoke { handle, json } => {
+        NodeCommand::Revoke {
+            handle,
+            spaces,
+            json,
+        } => {
             let binding = resolve_known_binding(&handle, cli, cfg, cancel).await?;
-            node_revoke::run(cfg, &binding, json, cancel).await
+            node_revoke::run(cfg, &binding, node_revoke::Options { spaces, json }, cancel).await
         }
     }
 }

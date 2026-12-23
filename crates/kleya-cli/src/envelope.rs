@@ -6,6 +6,7 @@ use kleya_core::{
     JsonList, PluginName, Result,
 };
 use serde::{Deserialize, Serialize};
+use space_core::model::SpaceName;
 
 /// Canonical capability inventory entry emitted by `kleya cap list --json`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -75,6 +76,37 @@ pub struct NodeRevocation {
     pub node_acknowledged: bool,
     /// Why the Node did not acknowledge. `None` when it did.
     pub reason: Option<String>,
+    /// Every Space configured on this host. `None` without `--spaces`, or if they cannot be
+    /// listed.
+    pub spaces: Option<Vec<SpaceRevocation>>,
+}
+
+/// What `kleya node revoke --spaces` did about one Space.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SpaceRevocation {
+    pub space: SpaceName,
+    pub outcome: SpaceRevocationOutcome,
+    /// `None` for `revoked` and `not-listed`, which say all there is.
+    pub reason: Option<String>,
+}
+
+/// Whether a Node that was revoked still has access to a Space.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum SpaceRevocationOutcome {
+    /// Its access has ended, and nothing is left to do.
+    Revoked,
+    /// Its access has ended, and steps named on stderr are left.
+    StepsLeft,
+    /// The Node is no live member that the store shows. Nothing was changed.
+    NotListed,
+    /// Whether the Node is a live member could not be found out. Nothing was changed.
+    Unchecked,
+    /// The Node is a live member, and nothing was changed.
+    NotRevoked,
+    /// The Node was a live member, and whether the change is or will be in force is not known.
+    Unknown,
 }
 
 /// Print a versioned `{ "version": "1", "items": [...] }` JSON envelope to stdout.

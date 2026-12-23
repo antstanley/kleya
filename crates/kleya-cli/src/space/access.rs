@@ -12,7 +12,7 @@ use crate::{
     bus::{is_invalid_reply, resolve_runtime_paths},
     clap_args::SpacePublishArgs,
     envelope::print_json_list,
-    output,
+    output::{self, Results},
 };
 use kleya_core::{CapabilityName, Error, ParsedConfig, Result};
 use kleya_ipc::{capability_socket_path, HostBinding, HostBindingState};
@@ -35,10 +35,10 @@ use tokio_util::sync::CancellationToken;
 const INTERRUPTED: i32 = 130;
 
 /// The bindings of this host, to give endpoints the names of Nodes.
-struct Nodes(Vec<HostBinding>);
+pub(super) struct Nodes(Vec<HostBinding>);
 
 impl Nodes {
-    fn load() -> Result<Self> {
+    pub(super) fn load() -> Result<Self> {
         Ok(Self(BindingStore::open_default()?.list()?))
     }
 
@@ -236,16 +236,9 @@ pub(super) async fn run_revoke(
     if !confirm(question, options, cancel).await? {
         return Ok(interrupted());
     }
-    let command = Command {
-        cfg,
-        owner,
-        nodes,
-        revoked: Some(member),
-        allow_undelivered: options.allow_undelivered,
-        left: false,
-        shown: Ok(()),
-    };
-    command.run(cancel).await
+    let mut command = Command::new(cfg, owner, nodes, Some(member));
+    command.allow_undelivered = options.allow_undelivered;
+    command.run(cancel).await?.exit_code()
 }
 
 /// `kleya space rotate-keys <name>`: change the keys, and end any conflict of access records.
@@ -255,20 +248,13 @@ pub(super) async fn run_rotate_keys(
     options: PublishOptions,
     cancel: &CancellationToken,
 ) -> Result<i32> {
-    let command = Command {
-        cfg,
-        owner: Owner::open(cfg, name)?,
-        nodes: Nodes::load()?,
-        revoked: None,
-        allow_undelivered: options.allow_undelivered,
-        left: false,
-        shown: Ok(()),
-    };
+    let mut command = Command::new(cfg, Owner::open(cfg, name)?, Nodes::load()?, None);
+    command.allow_undelivered = options.allow_undelivered;
     let question = format!("change the keys of Space '{name}'?");
     if !confirm(question, options, cancel).await? {
         return Ok(interrupted());
     }
-    command.run(cancel).await
+    command.run(cancel).await?.exit_code()
 }
 
 /// Get the operator's yes. Returns whether to go on: `false` if the operator interrupted.
@@ -311,29 +297,127 @@ struct Report {
     undelivered: Option<Vec<UndeliveredMember>>,
 }
 
+/// How a run of [`Command`] ended. If it failed instead, nothing was changed.
+#[derive(Debug)]
+pub(crate) enum Change {
+    /// The change is in force.
+    InForce {
+        /// Whether steps are left, which stderr names.
+        left: bool,
+        /// Whether every line of the result could be printed.
+        shown: Result<()>,
+    },
+    /// The operator interrupted before anything was changed.
+    Interrupted,
+    /// It is not known whether the change is or will be in force.
+    Unclear(Error),
+}
+
+impl Change {
+    fn exit_code(self) -> Result<i32> {
+        match self {
+            // That a step is left matters more than that nobody reads the result.
+            Self::InForce { left: true, .. } => Ok(1),
+            Self::InForce { shown, .. } => shown.map(|()| 0),
+            Self::Interrupted => Ok(interrupted()),
+            Self::Unclear(err) => Err(err),
+        }
+    }
+}
+
+/// How far a [`Command`] has come, which is what is known once its time is over.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Stage {
+    /// Nothing is changed.
+    Reading,
+    /// The worker has been asked to store the record, and has not answered.
+    Storing,
+    InForce,
+}
+
 /// One run of `revoke` or `rotate-keys` after the operator's yes.
-struct Command<'a> {
+pub(super) struct Command<'a> {
     cfg: &'a ParsedConfig,
     owner: Owner,
     nodes: Nodes,
     revoked: Option<IrohEndpointId>,
     allow_undelivered: bool,
+    pub(super) results: Results,
+    stage: Stage,
     /// Whether anything is left to do, which is what exit `1` says.
     left: bool,
     /// Whether every line of the result could be printed.
     shown: Result<()>,
 }
 
-impl Command<'_> {
-    async fn run(mut self, cancel: &CancellationToken) -> Result<i32> {
+impl<'a> Command<'a> {
+    pub(super) fn new(
+        cfg: &'a ParsedConfig,
+        owner: Owner,
+        nodes: Nodes,
+        revoked: Option<IrohEndpointId>,
+    ) -> Self {
+        Self {
+            cfg,
+            owner,
+            nodes,
+            revoked,
+            allow_undelivered: false,
+            results: Results::Stdout,
+            stage: Stage::Reading,
+            left: false,
+            shown: Ok(()),
+        }
+    }
+
+    /// [`Self::run`] for at most `limit`. If that is over, the result says what is known by then.
+    pub(super) async fn run_within(
+        mut self,
+        limit: Duration,
+        cancel: &CancellationToken,
+    ) -> Result<Change> {
+        let done = tokio::time::timeout(limit, self.run(cancel)).await;
+        done.unwrap_or_else(|_| self.cut_off(limit))
+    }
+
+    fn cut_off(&mut self, limit: Duration) -> Result<Change> {
+        let late = format!("no result within {} s", limit.as_secs());
+        let failed = |known| Error::Io(std::io::Error::other(format!("{late}; {known}")));
+        match self.stage {
+            Stage::Reading => Err(failed("nothing was changed")),
+            Stage::Storing => Ok(Change::Unclear(failed(
+                "it is not known whether the change is in force, and it may still arrive",
+            ))),
+            Stage::InForce => {
+                self.remains(&format!(
+                    "{late}; some hosts may not have been told and notice within two minutes"
+                ));
+                self.advise();
+                Ok(self.in_force())
+            }
+        }
+    }
+
+    fn in_force(&mut self) -> Change {
+        assert_eq!(self.stage, Stage::InForce);
+        Change::InForce {
+            left: self.left,
+            shown: std::mem::replace(&mut self.shown, Ok(())),
+        }
+    }
+
+    pub(super) async fn run(&mut self, cancel: &CancellationToken) -> Result<Change> {
         for _ in 0..ACCESS_ATTEMPTS_MAX {
             let attempt = self.publish(cancel).await;
             match attempt {
-                Ok(Attempt::InForce(published)) => return self.finish(published, cancel).await,
+                Ok(Attempt::InForce(published)) => {
+                    return Ok(self.finish(published, cancel).await);
+                }
                 Ok(Attempt::Overtaken) => {}
-                Ok(Attempt::Interrupted) => return Ok(interrupted()),
-                Err(_) if cancel.is_cancelled() => return Ok(interrupted()),
-                Ok(Attempt::Unclear(err)) | Err(err) => return Err(err),
+                Ok(Attempt::Interrupted) => return Ok(Change::Interrupted),
+                Err(_) if cancel.is_cancelled() => return Ok(Change::Interrupted),
+                Ok(Attempt::Unclear(err)) => return Ok(Change::Unclear(err)),
+                Err(err) => return Err(err),
             }
         }
         Err(overtaken())
@@ -341,6 +425,7 @@ impl Command<'_> {
 
     /// Steps 1 to 4: read, sign, store, and release what the ended members held.
     async fn publish(&mut self, cancel: &CancellationToken) -> Result<Attempt> {
+        self.stage = Stage::Reading;
         let query = Query {
             with_members: true,
             revoked: self.revoked.as_ref(),
@@ -367,6 +452,7 @@ impl Command<'_> {
             return Ok(Attempt::Interrupted);
         }
         let request = self.replacement(&heads, &reading, &record)?;
+        self.stage = Stage::Storing;
         // From here on the worker is not interrupted, because the write may already be on its way.
         let answer = self.owner.invoke(&request, None).await;
         let may_conflict = heads.records().len() == ACCESS_BRANCHES_MAX;
@@ -468,7 +554,9 @@ impl Command<'_> {
     }
 
     /// Steps 5 and 6, and the report of everything that is left.
-    async fn finish(mut self, published: Published, cancel: &CancellationToken) -> Result<i32> {
+    async fn finish(&mut self, published: Published, cancel: &CancellationToken) -> Change {
+        assert_eq!(self.stage, Stage::Storing);
+        self.stage = Stage::InForce;
         let Published {
             record,
             report,
@@ -494,11 +582,7 @@ impl Command<'_> {
             self.tell_hosts(record.key_id(), cancel).await;
         }
         self.advise();
-        // That a step is left matters more than that nobody reads the result.
-        if self.left {
-            return Ok(1);
-        }
-        self.shown.map(|()| 0)
+        self.in_force()
     }
 
     fn remains(&mut self, what: &str) {
@@ -509,7 +593,7 @@ impl Command<'_> {
     /// Print one line of the result. If it is lost, the steps that are left still follow, and the
     /// command fails at its end.
     fn show(&mut self, text: impl std::fmt::Display) {
-        let shown = output::line(text);
+        let shown = self.results.line(text);
         if self.shown.is_ok() {
             self.shown = shown;
         }
