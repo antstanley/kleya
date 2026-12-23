@@ -62,11 +62,16 @@ kleya node update <HANDLE> \
 |---|---|---|
 | `the local kleyad runs revision ...` | The daemon of the previous `kleya` is still running on your workstation | `kleya daemon stop`, then run the update again |
 | `the Node refused the pushed kleyad: ...` | The file is not intact, is built for another architecture or reports another revision. Nothing changed on the Node | Pass a file built for the Node from the same commit as `kleya` |
-| `the Node refused the pushed ...: another pushed binary is still being installed` | An earlier update, perhaps one you interrupted, has not ended on the Node | Wait a minute, then run the update again |
+| `the Node refused the pushed ...: another pushed binary is still being installed` | An earlier update, perhaps one you interrupted, has not ended on the Node | Wait two minutes, then run the update again |
+| `the Node refused the pushed kleya-noded: ... rolled back` | The new `kleya-noded` did not start or register. The previous one runs again | Read `journalctl -u kleya-noded` on the Node, then run the update again |
+| `... is running but was not restarted ...: sudo: a password is required` | `kleyad` may not restart the service. The previous binary is back in place, and `kleyad` itself is updated | [Add the sudo rule](nodes.md#letting-kleyad-restart-services) on the Node, then run the update again |
+| `kleya-noded.service is NOT running, start it on that host ...` or `... may not be running ...` | The service could not be started again. The message also says which binary is in place | Run the update again with a working `kleya-noded`, which also starts the service. If that fails too, run `sudo systemctl restart kleya-noded` on the Node and read `journalctl -u kleya-noded`. `kleya` cannot open a shell there while the service is stopped, so use your provider's console |
 | `... it last announced revision <OLD>` | The new `kleyad` stopped or was not confirmed, and the Node restored the previous one | Read `journalctl -u kleyad` on the Node, then run the update again |
 | `... it did not return` | The Node is unreachable, or `kleyad` runs there without a supervisor and is stopped | Start `kleyad` on the host. If `kleyad.pending` still exists beside it, first [put `kleyad.previous` back](nodes.md#updating-revoking-and-terminating-nodes) |
 
 A Node too old to complete the handshake of this `kleya` cannot be updated remotely. The command then fails before it pushes anything. Relaunch the Node, or replace `kleyad` on the host.
+
+`kleya cap enable` and `kleya cap disable` with `--node` fail with `cannot enable ...` or `cannot stop ...; run on that host: sudo systemctl ...` if `kleyad` may not make that change. On a launched Node it may only restart services. Run the command that the message names on the Node. `kleya-spaced is not installed on that host` means that no binary was pushed for `spaces`. stderr says why.
 
 For temporary development testing against an older Node, you may set `KLEYA_ALLOW_REVISION_MISMATCH=1`, though mismatched wire revisions may not understand each other. The local `kleyad` reads it when it starts, so run `kleya daemon stop` first.
 

@@ -622,12 +622,31 @@ done
     );
 }
 
+/// The units of a Node whose `kleyad` may change none of them.
+struct NoUnits;
+
+#[async_trait::async_trait]
+impl kleya_daemon::supervision::UnitController for NoUnits {
+    async fn restart(&self, _: &CapabilityName, _: &str) -> kleya_core::Result<()> {
+        Err(std::io::Error::other("no unit may be restarted").into())
+    }
+    async fn is_running(&self, _: &CapabilityName, _: &str) -> kleya_core::Result<bool> {
+        Ok(false)
+    }
+    async fn enable(&self, _: &CapabilityName, _: &str) -> kleya_core::Result<()> {
+        Err(std::io::Error::other("no unit may be enabled").into())
+    }
+    async fn disable(&self, _: &CapabilityName, _: &str) -> kleya_core::Result<()> {
+        Err(std::io::Error::other("no unit may be disabled").into())
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[allow(clippy::too_many_lines)]
 async fn full_cli_to_kleyad_to_noded_loopback_e2e() {
     use kleya_cli::node::manual_enroll_nonce;
     use kleya_core::{remote::Enrollment, PluginName};
-    use kleya_daemon::core_session::DaemonCoreHandler;
+    use kleya_daemon::{core_session::DaemonCoreHandler, supervision::CapabilitySupervisor};
     use kleya_ipc::{HostBinding, HostBindingState, NodeKind};
     use kleya_net::{
         identity::{save_host_binding, HostIdentity},
@@ -706,7 +725,12 @@ async fn full_cli_to_kleyad_to_noded_loopback_e2e() {
     save_host_binding(&pending_node_binding, &node_state.join("binding.json")).unwrap();
 
     let ctrl_handler = Arc::new(DaemonCoreHandler::new(ctrl_state));
-    let node_handler = Arc::new(DaemonCoreHandler::new(node_state));
+    let mut node_handler = DaemonCoreHandler::new(node_state);
+    let node_bin = tmp.path().join("node-bin");
+    kleya_net::storage::private_dir(&node_bin).unwrap();
+    let supervisor = CapabilitySupervisor::new(node_bin.clone(), Arc::new(NoUnits));
+    node_handler.supervisor = Some(Arc::new(supervisor));
+    let node_handler = Arc::new(node_handler);
 
     let ctrl_server =
         BusServer::bind(&ctrl_run, Arc::clone(&ctrl_router), Some(ctrl_handler)).unwrap();
@@ -840,6 +864,31 @@ async fn full_cli_to_kleyad_to_noded_loopback_e2e() {
         assert_eq!(update.status.code(), Some(2), "{said}");
         assert!(said.contains("operating system"), "{said}");
         fs::remove_file(&local_noded).unwrap();
+
+        // 4c. A new `kleya-spaced` is only put in place. No unit has to be enabled for it.
+        let enable_spaces = ["cap", "enable", "spaces", "--node", "studio"];
+        let enable = run_cli(&[], &enable_spaces, None);
+        let said = String::from_utf8_lossy(&enable.stderr);
+        assert_eq!(enable.status.code(), Some(74), "{said}");
+        assert!(said.contains("kleya-spaced is not installed on that host"), "{said}");
+        let (ours, theirs) = (bin_dir.join("kleya-spaced"), node_bin.join("kleya-spaced"));
+        for (action, version, done) in [
+            ("enable", "exit 1", "enabled capability 'spaces' on studio\n"),
+            ("update", "exit 2", "updated capability 'spaces' on studio\n"),
+        ] {
+            write_exec(&ours, version);
+            let out = run_cli(&[], &["cap", action, "spaces", "--node", "studio"], None);
+            let said = String::from_utf8_lossy(&out.stderr);
+            assert_eq!(out.status.code(), Some(0), "{action}: {said}");
+            assert_eq!(String::from_utf8_lossy(&out.stdout), done);
+            assert_eq!(fs::read(&theirs).unwrap(), fs::read(&ours).unwrap());
+        }
+        fs::remove_file(&ours).unwrap();
+        // It stays enabled without another push.
+        let enable = run_cli(&[], &enable_spaces, None);
+        let said = String::from_utf8_lossy(&enable.stderr);
+        assert_eq!(enable.status.code(), Some(0), "{said}");
+        assert!(said.contains("no binary was pushed to studio"), "{said}");
 
         // 5. `--expected-account` scope pinning rejects mismatched scope with exit code 2.
         let bad_scope = run_cli(

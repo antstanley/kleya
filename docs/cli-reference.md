@@ -74,7 +74,7 @@ kleya cap enable <CAPABILITY> [--node <HANDLE>]
 
 Locally, installs the capability's daemon from the release of `kleya`'s own version, unless the one in `bin_dir` reports that version already. The output says `installed`, `replaced` or `already at <version>`. The archive is verified against `blake3.sum`, and the new binary must report its version before it is put in place. A missing `bin_dir` is created with mode `0700`. A third-party `kleya-<cap>d` is only trust-checked if it is present, and exits `2` if it is not, because Kleya does not publish it.
 
-With `--node`, pushes the binary from `bin_dir` if it is trusted and built for the Node's operating system, and enables the capability unit on the remote Node (`RestartUnit` for `nodes`, `StageOnly` for `spaces`). Otherwise it only enables the capability, and says on stderr that no binary was pushed and why.
+With `--node`, pushes the binary from `bin_dir` if it is trusted and built for the Node's operating system, and enables the capability unit on the remote Node (`RestartUnit` for `nodes`, `StageOnly` for `spaces`). Otherwise it only enables the capability, and says on stderr that no binary was pushed and why. A unit that is enabled and runs is left as it is. `kleyad` on a launched Node may [only restart units](nodes.md#letting-kleyad-restart-services), so enabling one that is disabled exits `74` and names the command to run on the Node. `spaces` has no unit of its own to enable: once `kleya-spaced` is on the Node, Spaces mounted from then on use it. Mounted ones keep the previous one until you mount them again.
 
 ### `kleya cap disable`
 
@@ -82,7 +82,7 @@ With `--node`, pushes the binary from `bin_dir` if it is trusted and built for t
 kleya cap disable <CAPABILITY> [--node <HANDLE>] [--force]
 ```
 
-Stops and disables a capability without deleting user data. `spaces` unmounts each local Space first. One that cannot be unmounted, for example because it is busy, stops the command and stays enabled.
+Stops and disables a capability without deleting user data. `spaces` unmounts each local Space first. One that cannot be unmounted, for example because it is busy, stops the command and stays enabled. With `--node`, a launched Node refuses the change with exit `74`, and the message names the command to run on the Node, or for `spaces` the units of its Spaces.
 
 | Flag | Default | Description |
 |---|---|---|
@@ -302,14 +302,14 @@ Brings `kleyad`, then `kleya-noded`, on a paired Node to the revision of this `k
 1. Every file that will be pushed is checked first: 1 byte to 256 MiB, in the executable format of the Node's operating system (`ELF` or `Mach-O`). One from `bin_dir` must also pass the [trust checks](troubleshooting.md#trusted-bin_dir-and-plugin-permission-errors). A missing, untrusted or unsuitable file exits `2` before anything is pushed.
 2. If the Node's `kleyad` has another revision, the new one is pushed over the authenticated `kleya/core/1` session. The Node checks its `BLAKE3` digest and the revision it reports, swaps it in and restarts into it.
 3. `kleya` waits up to four minutes for the Node to return on the new revision. Its return confirms the new `kleyad`. Unconfirmed, the Node restores the previous one after two and a half minutes.
-4. `kleya-noded` is pushed and its unit restarted.
+4. `kleya-noded` is pushed and its unit restarted. If it does not register within 15 seconds, or cannot be restarted, the Node puts the previous one back and restarts the unit with it.
 
 ```text
 updated kleyad on box-1 from 1a2b3c4d5e6f to 6f5e4d3c2b1a
 updated kleya-noded on box-1
 ```
 
-If the revisions already match, the first line reads `kleyad on box-1 already runs 6f5e4d3c2b1a`. Exit `74` means that the Node refused a binary, or did not return on the new revision, and `kleya-noded` was then not pushed. Interrupting the wait exits `10`. Running the command again is safe in each case. Restarting `kleyad` ends open sessions on the Node, and mounted Spaces keep running.
+If the revisions already match, the first line reads `kleyad on box-1 already runs 6f5e4d3c2b1a`. Exit `74` means that the Node refused or rolled back a binary, or did not return on the new revision. `kleya-noded` is pushed only after `kleyad` has returned. If the message says that `kleya-noded.service` is not running, [start it on the Node](troubleshooting.md#revision-mismatch-between-kleya-and-kleya-noded-exit-74). Interrupting the wait exits `10`. Running the command again is safe in each case. Restarting `kleyad` ends open sessions on the Node, and mounted Spaces keep running.
 
 ---
 

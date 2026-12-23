@@ -78,7 +78,8 @@ fn pipes_carry_every_byte(kleya: Kleya<'_>, home: &Path, work: &Path) {
         }
     }
 
-    // Both on one terminal or file, as an operator sees them.
+    // Both on one terminal or file, as an operator sees them. They travel apart, so parts of one
+    // may appear between parts of the other, in whichever order they were written.
     let args = ["node", "exec", "studio", "--", "/bin/sh", "-c", both];
     let shared = work.join("both.bin");
     let file = fs::File::create(&shared).unwrap();
@@ -86,7 +87,30 @@ fn pipes_carry_every_byte(kleya: Kleya<'_>, home: &Path, work: &Path) {
     command.stdout(file.try_clone().unwrap()).stderr(file);
     assert!(command.status().unwrap().success());
     let shown = fs::read(&shared).unwrap();
-    assert!(shown == [&bytes[..], &bytes].concat(), "{shown:?}");
+    assert!(is_mix_of(&shown, &bytes, &bytes), "{shown:?}");
+    for damaged in [&shown[1..], &[&shown[..], b"x"].concat()] {
+        assert!(!is_mix_of(damaged, &bytes, &bytes));
+    }
+    assert!(is_mix_of(b"a1b2", b"ab", b"12") && !is_mix_of(b"b1a2", b"ab", b"12"));
+}
+
+/// Whether `whole` consists of all of `one` and all of `other`, each in its own order.
+fn is_mix_of(whole: &[u8], one: &[u8], other: &[u8]) -> bool {
+    if whole.len() != one.len() + other.len() {
+        return false;
+    }
+    // Whether the bytes seen so far can be the first `taken` of `one` and the rest from `other`.
+    let mut possible = vec![false; one.len() + 1];
+    possible[0] = true;
+    for (seen, byte) in whole.iter().enumerate() {
+        for taken in (0..=one.len()).rev() {
+            let from_other = seen.checked_sub(taken).and_then(|at| other.get(at));
+            let stays = possible[taken] && from_other == Some(byte);
+            let advances = taken > 0 && possible[taken - 1] && one[taken - 1] == *byte;
+            possible[taken] = stays || advances;
+        }
+    }
+    possible[one.len()]
 }
 
 /// Run `command` on a terminal, type `keys` and return what appears, once `kleya` has ended.
