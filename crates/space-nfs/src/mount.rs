@@ -3,8 +3,8 @@
 
 use crate::{
     limits::{
-        OS_COMMAND_KILL_TIMEOUT_MS, OS_COMMAND_OUTPUT_BYTES_MAX, OS_MOUNT_TABLE_TIMEOUT_SECONDS,
-        OS_MOUNT_TIMEOUT_SECONDS,
+        OS_COMMAND_KILL_TIMEOUT_MS, OS_COMMAND_OUTPUT_BYTES_MAX, OS_MOUNT_PREPARE_TIMEOUT_SECONDS,
+        OS_MOUNT_TABLE_TIMEOUT_SECONDS, OS_MOUNT_TIMEOUT_SECONDS,
     },
     listener::NfsAddress,
 };
@@ -13,7 +13,7 @@ use std::{
     fs, io,
     path::{Path, PathBuf},
     process::Stdio,
-    time::Duration,
+    time::{Duration, Instant},
 };
 use tokio::{
     io::{AsyncRead, AsyncReadExt},
@@ -113,15 +113,16 @@ fn privileged(program: &str) -> Command {
 }
 
 /// Mount the server at `address` with the operating system's mount command, which is stopped
-/// after `OS_MOUNT_TIMEOUT_SECONDS`.
+/// `OS_MOUNT_TIMEOUT_SECONDS` after this began.
 pub async fn mount_space(address: &NfsAddress, request: MountRequest<'_>) -> Result<()> {
+    let started = Instant::now();
     let mountpoint = &prepare_mountpoint(request.space, request.mountpoint).await?;
     let request = MountRequest {
         mountpoint,
         ..request
     };
     let mut cmd = mount_command(address, request)?;
-    let limit = Duration::from_secs(OS_MOUNT_TIMEOUT_SECONDS);
+    let limit = Duration::from_secs(OS_MOUNT_TIMEOUT_SECONDS).saturating_sub(started.elapsed());
     let Err(failure) = run_command(&mut cmd, limit).await else {
         return Ok(());
     };
@@ -139,7 +140,8 @@ pub async fn mount_space(address: &NfsAddress, request: MountRequest<'_>) -> Res
 /// Fails if a mount of `space` is there already. A daemon that crashed leaves one behind, and
 /// even looking at such a directory would wait for the server that is gone.
 pub async fn prepare_mountpoint(space: &SpaceName, mountpoint: &Path) -> Result<PathBuf> {
-    let table = mount_table().await;
+    let limit = Duration::from_secs(OS_MOUNT_PREPARE_TIMEOUT_SECONDS);
+    let table = read_mount_table(limit).await;
     let table = table.ok_or_else(|| io_error("the mount table cannot be read"))?;
     let path = resolve_mountpoint(mountpoint, &table);
     let export = format!(":/{space}/");
@@ -296,7 +298,8 @@ pub async fn is_space_mounted(mountpoint: &Path) -> bool {
 /// Whether something is mounted at `mountpoint`, and its source contains `token` if one is given.
 /// Says yes if the mount table cannot be read.
 async fn is_mounted(mountpoint: &Path, token: Option<&str>) -> bool {
-    let Some(table) = mount_table().await else {
+    let limit = Duration::from_secs(OS_MOUNT_TABLE_TIMEOUT_SECONDS);
+    let Some(table) = read_mount_table(limit).await else {
         return true;
     };
     let path = resolve_mountpoint(mountpoint, &table);
@@ -344,11 +347,7 @@ fn resolve_mountpoint(mountpoint: &Path, table: &str) -> PathBuf {
     path
 }
 
-async fn mount_table() -> Option<String> {
-    let limit = Duration::from_secs(OS_MOUNT_TABLE_TIMEOUT_SECONDS);
-    read_mount_table(limit).await
-}
-
+/// The mount table, or `None` if it cannot be read within `limit`.
 #[cfg(target_os = "linux")]
 async fn read_mount_table(limit: Duration) -> Option<String> {
     let read = tokio::fs::read_to_string("/proc/self/mountinfo");

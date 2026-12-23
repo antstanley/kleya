@@ -27,9 +27,12 @@ pub const OS_MOUNT_TIMEOUT_SECONDS: u64 = 20;
 pub const OS_UNMOUNT_TIMEOUT_SECONDS: u64 = 10;
 /// Limit on ending a mount command that has exceeded its own limit, in milliseconds.
 pub const OS_COMMAND_KILL_TIMEOUT_MS: u64 = 500;
-/// Limit on reading the mount table, for which macOS runs a command, in seconds. Something counts
-/// as mounted if the table is not there by then.
+/// Limit on reading the mount table after an unmount, for which macOS runs a command, in seconds.
+/// Something counts as mounted if the table is not there by then.
 pub const OS_MOUNT_TABLE_TIMEOUT_SECONDS: u64 = 3;
+/// Limit on reading the mount table before a mount, in seconds. Without the table nothing is
+/// mounted, so this is longer: the command has taken more than 3 s on a busy machine.
+pub const OS_MOUNT_PREPARE_TIMEOUT_SECONDS: u64 = 8;
 /// Longest error output kept from a mount command, in bytes.
 pub const OS_COMMAND_OUTPUT_BYTES_MAX: usize = 4_096;
 /// Shortest time a revoked server answers `NFS3ERR_STALE` before a forced teardown closes it, in
@@ -75,6 +78,9 @@ const _: () = assert!(STORE_RESERVE_FILE_BYTES + STORE_RECORDS_BYTES <= STORE_RE
 // Opening the store and removing a file have room once the file is deleted.
 const _: () = assert!(2 * STORE_RECORDS_BYTES <= STORE_RESERVE_FILE_BYTES);
 const _: () = assert!(CACHE_EVICT_STEP_CHUNKS > 0);
+const _: () = assert!(OS_MOUNT_TABLE_TIMEOUT_SECONDS < OS_MOUNT_PREPARE_TIMEOUT_SECONDS);
+// Time is left for the mount command, which shares its limit with the reading before it.
+const _: () = assert!(2 * OS_MOUNT_PREPARE_TIMEOUT_SECONDS < OS_MOUNT_TIMEOUT_SECONDS);
 const _: () = assert!(CACHE_FILE_LOCKS > 0 && CACHE_FILE_LOCKS <= 256);
 const _: () = assert!(CACHE_SPACE_POLL_MS < CACHE_SPACE_SETTLE_MS);
 const _: () = assert!(CACHE_EVICT_RETRY_BYTES >= space_core::limits::CHUNK_MAX_BYTES as u64);
