@@ -1,0 +1,130 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 860 256" width="860" height="256" class="kleya-svg" role="img" aria-label="Multi-agent parallel fleet with a shared Space: a single workstation drives three isolated remote Nodes (Node A, Node B, and Node C) over kleya/node/1, while each Node mounts its own exclusively leased workspace (ws/agent-1, ws/agent-2, ws/agent-3) from the same Space syncing peer-to-peer over kleya/space/1 and persisted in encrypted S3 storage.">
+  <defs>
+    <style>
+      .kleya-svg {
+        --kd-bg: #ffffff;
+        --kd-surface: #ffffff;
+        --kd-ink: #0f172a;
+        --kd-muted: #475569;
+        --kd-line: #64748b;
+        --kd-stroke: #94a3b8;
+        --kd-hairline: #d5ddd9;
+        --kd-node-stroke: #2563eb;
+        --kd-node-fill: rgba(37, 99, 235, 0.08);
+        --kd-node-text: #1d4ed8;
+        --kd-space-stroke: #16a34a;
+        --kd-space-fill: rgba(22, 163, 74, 0.08);
+        --kd-space-text: #15803d;
+        --kd-core-stroke: #ea580c;
+        --kd-core-fill: rgba(234, 88, 12, 0.08);
+        --kd-core-text: #c2410c;
+      }
+      @media (prefers-color-scheme: dark) {
+        .kleya-svg {
+          --kd-bg: #0b0f12;
+          --kd-surface: #131a21;
+          --kd-ink: #eef3f7;
+          --kd-muted: #94a3b8;
+          --kd-line: #5b6d7c;
+          --kd-stroke: #3c4c59;
+          --kd-hairline: #232f39;
+          --kd-node-stroke: #60a5fa;
+          --kd-node-fill: rgba(59, 130, 246, 0.12);
+          --kd-node-text: #93c5fd;
+          --kd-space-stroke: #4ade80;
+          --kd-space-fill: rgba(34, 197, 94, 0.12);
+          --kd-space-text: #86efac;
+          --kd-core-stroke: #fb923c;
+          --kd-core-fill: rgba(249, 115, 22, 0.11);
+          --kd-core-text: #fdba74;
+        }
+      }
+      .k-mono { font-family: ui-monospace, 'SFMono-Regular', Menlo, Consolas, monospace; }
+      .k-sans { font-family: system-ui, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif; }
+      .k-ink { fill: var(--kd-ink); }
+      .k-muted { fill: var(--kd-muted); }
+      .k-node-text { fill: var(--kd-node-text); }
+      .k-space-text { fill: var(--kd-space-text); }
+      .k-core-text { fill: var(--kd-core-text); }
+      .k-surface { fill: var(--kd-surface); stroke: var(--kd-stroke); }
+      .k-node { fill: var(--kd-node-fill); stroke: var(--kd-node-stroke); }
+      .k-space { fill: var(--kd-space-fill); stroke: var(--kd-space-stroke); }
+      .k-core { fill: var(--kd-core-fill); stroke: var(--kd-core-stroke); }
+      .k-line { fill: none; stroke: var(--kd-line); }
+      .k-line-node { fill: none; stroke: var(--kd-node-stroke); }
+      .k-line-space { fill: none; stroke: var(--kd-space-stroke); }
+      .k-halo { paint-order: stroke; stroke: var(--kd-bg); stroke-width: 5px; stroke-linejoin: round; }
+      .k-arrow-node { fill: var(--kd-node-stroke); }
+      .k-arrow-space { fill: var(--kd-space-stroke); }
+    </style>
+
+    <marker id="nf-node-end" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto">
+      <path d="M 1 1.5 L 8.5 5 L 1 8.5 Z" class="k-arrow-node"/>
+    </marker>
+    <marker id="nf-space-end" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto">
+      <path d="M 1 1.5 L 8.5 5 L 1 8.5 Z" class="k-arrow-space"/>
+    </marker>
+    <marker id="nf-space-start" viewBox="0 0 10 10" refX="1.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto">
+      <path d="M 9 1.5 L 1.5 5 L 9 8.5 Z" class="k-arrow-space"/>
+    </marker>
+  </defs>
+
+  <!-- Left: Workstation controller -->
+  <rect x="16" y="88" width="142" height="78" rx="4" class="k-surface" stroke-width="1.5"/>
+  <path d="M 30,108 L 36,112.5 L 30,117 M 39,117 L 46,117" class="k-line" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/>
+  <text x="54" y="117" class="k-mono k-ink" font-size="13" font-weight="700">Workstation</text>
+  <text x="30" y="137" class="k-mono k-core-text" font-size="10.5">kleya + kleyad</text>
+  <text x="30" y="153" class="k-sans k-muted" font-size="10">Orchestrates fleet</text>
+
+  <!-- Center-left: Three isolated Nodes (Blue) -->
+  <rect x="274" y="20" width="154" height="58" rx="10" class="k-node" stroke-width="1.6"/>
+  <text x="290" y="44" class="k-sans k-node-text" font-size="12.5" font-weight="700">Node A</text>
+  <text x="290" y="62" class="k-mono k-muted" font-size="10.5">kleya-noded</text>
+
+  <rect x="274" y="98" width="154" height="58" rx="10" class="k-node" stroke-width="1.6"/>
+  <text x="290" y="122" class="k-sans k-node-text" font-size="12.5" font-weight="700">Node B</text>
+  <text x="290" y="140" class="k-mono k-muted" font-size="10.5">kleya-noded</text>
+
+  <rect x="274" y="176" width="154" height="58" rx="10" class="k-node" stroke-width="1.6"/>
+  <text x="290" y="200" class="k-sans k-node-text" font-size="12.5" font-weight="700">Node C</text>
+  <text x="290" y="218" class="k-mono k-muted" font-size="10.5">kleya-noded</text>
+
+  <!-- Center-right: Mounted leased Space workspaces (Green pills) -->
+  <rect x="458" y="24" width="160" height="50" rx="25" class="k-space" stroke-width="1.5"/>
+  <text x="538" y="45" text-anchor="middle" class="k-mono k-space-text" font-size="12" font-weight="700">ws/agent-1</text>
+  <text x="538" y="62" text-anchor="middle" class="k-sans k-muted" font-size="10">kleya-spaced · local NVMe</text>
+
+  <rect x="458" y="102" width="160" height="50" rx="25" class="k-space" stroke-width="1.5"/>
+  <text x="538" y="123" text-anchor="middle" class="k-mono k-space-text" font-size="12" font-weight="700">ws/agent-2</text>
+  <text x="538" y="140" text-anchor="middle" class="k-sans k-muted" font-size="10">kleya-spaced · local NVMe</text>
+
+  <rect x="458" y="180" width="160" height="50" rx="25" class="k-space" stroke-width="1.5"/>
+  <text x="538" y="201" text-anchor="middle" class="k-mono k-space-text" font-size="12" font-weight="700">ws/agent-3</text>
+  <text x="538" y="218" text-anchor="middle" class="k-sans k-muted" font-size="10">kleya-spaced · local NVMe</text>
+
+  <!-- Right: Shared encrypted S3 cylinder -->
+  <path d="M 724,94 L 724,160 A 58,12 0 0 0 840,160 L 840,94 Z" class="k-surface" stroke-width="1.5"/>
+  <ellipse cx="782" cy="94" rx="58" ry="12" class="k-surface" stroke-width="1.5"/>
+  <text x="782" y="125" text-anchor="middle" class="k-sans k-ink" font-size="12" font-weight="600">Shared Space</text>
+  <text x="782" y="142" text-anchor="middle" class="k-mono k-space-text" font-size="10">S3 / R2 / Tigris</text>
+  <text x="782" y="157" text-anchor="middle" class="k-sans k-muted" font-size="9.5">Encrypted .spack</text>
+
+  <!-- Workstation -> Nodes (kleya/node/1 fan-out) -->
+  <path d="M 161,116 C 214,116 218,49 271,49" class="k-line-node" stroke-width="1.7" marker-end="url(#nf-node-end)"/>
+  <line x1="161" y1="127" x2="271" y2="127" class="k-line-node" stroke-width="1.7" marker-end="url(#nf-node-end)"/>
+  <path d="M 161,138 C 214,138 218,205 271,205" class="k-line-node" stroke-width="1.7" marker-end="url(#nf-node-end)"/>
+  <text x="216" y="109" text-anchor="middle" class="k-mono k-node-text k-halo" font-size="10" font-weight="600">kleya/node/1</text>
+
+  <!-- Node <-> mounted workspace (local loopback mount) -->
+  <line x1="428" y1="49" x2="455" y2="49" class="k-line-space" stroke-width="1.5" stroke-dasharray="3 2.5"/>
+  <line x1="428" y1="127" x2="455" y2="127" class="k-line-space" stroke-width="1.5" stroke-dasharray="3 2.5"/>
+  <line x1="428" y1="205" x2="455" y2="205" class="k-line-space" stroke-width="1.5" stroke-dasharray="3 2.5"/>
+
+  <!-- Peer sync spine (kleya/space/1) + S3 sync -->
+  <line x1="654" y1="49" x2="654" y2="205" class="k-line-space" stroke-width="1.6"/>
+  <line x1="621" y1="49" x2="654" y2="49" class="k-line-space" stroke-width="1.6" marker-start="url(#nf-space-start)"/>
+  <line x1="621" y1="127" x2="721" y2="127" class="k-line-space" stroke-width="1.6" marker-start="url(#nf-space-start)" marker-end="url(#nf-space-end)"/>
+  <line x1="621" y1="205" x2="654" y2="205" class="k-line-space" stroke-width="1.6" marker-start="url(#nf-space-start)"/>
+
+  <text x="668" y="244" text-anchor="middle" class="k-mono k-space-text k-halo" font-size="10">kleya/space/1 peer sync + S3</text>
+</svg>

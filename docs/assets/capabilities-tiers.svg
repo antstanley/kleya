@@ -1,0 +1,148 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 860 352" width="860" height="352" class="kleya-svg" role="img" aria-label="Kleya two-tier plugin hierarchy: kleya CLI invokes short-lived Tier 2 kleya-node compute plugins over stdio JSON-RPC and Tier 2 kleya-auth session plugins via two-phase stdio, while connecting over AF_UNIX (kleya-ipc) to kleyad Core. kleyad manages the single iroh QUIC endpoint and bridges long-running Tier 1 capability daemons — kleya-noded (kleya/node/1) and kleya-spaced (kleya/space/1) — over AF_UNIX v1, plus the boot-once Tier 2 kleya-enroll helper over stdio JSON-RPC.">
+  <defs>
+    <style>
+      .kleya-svg {
+        --kd-bg: #ffffff;
+        --kd-surface: #ffffff;
+        --kd-ink: #0f172a;
+        --kd-muted: #475569;
+        --kd-line: #64748b;
+        --kd-stroke: #94a3b8;
+        --kd-hairline: #d5ddd9;
+        --kd-node-stroke: #2563eb;
+        --kd-node-fill: rgba(37, 99, 235, 0.08);
+        --kd-node-text: #1d4ed8;
+        --kd-space-stroke: #16a34a;
+        --kd-space-fill: rgba(22, 163, 74, 0.08);
+        --kd-space-text: #15803d;
+        --kd-core-stroke: #ea580c;
+        --kd-core-fill: rgba(234, 88, 12, 0.08);
+        --kd-core-text: #c2410c;
+      }
+      @media (prefers-color-scheme: dark) {
+        .kleya-svg {
+          --kd-bg: #0b0f12;
+          --kd-surface: #131a21;
+          --kd-ink: #eef3f7;
+          --kd-muted: #94a3b8;
+          --kd-line: #5b6d7c;
+          --kd-stroke: #3c4c59;
+          --kd-hairline: #232f39;
+          --kd-node-stroke: #60a5fa;
+          --kd-node-fill: rgba(59, 130, 246, 0.12);
+          --kd-node-text: #93c5fd;
+          --kd-space-stroke: #4ade80;
+          --kd-space-fill: rgba(34, 197, 94, 0.12);
+          --kd-space-text: #86efac;
+          --kd-core-stroke: #fb923c;
+          --kd-core-fill: rgba(249, 115, 22, 0.11);
+          --kd-core-text: #fdba74;
+        }
+      }
+      .k-mono { font-family: ui-monospace, 'SFMono-Regular', Menlo, Consolas, monospace; }
+      .k-sans { font-family: system-ui, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif; }
+      .k-ink { fill: var(--kd-ink); }
+      .k-muted { fill: var(--kd-muted); }
+      .k-node-text { fill: var(--kd-node-text); }
+      .k-space-text { fill: var(--kd-space-text); }
+      .k-core-text { fill: var(--kd-core-text); }
+      .k-surface { fill: var(--kd-surface); stroke: var(--kd-stroke); }
+      .k-node { fill: var(--kd-node-fill); stroke: var(--kd-node-stroke); }
+      .k-space { fill: var(--kd-space-fill); stroke: var(--kd-space-stroke); }
+      .k-core { fill: var(--kd-core-fill); stroke: var(--kd-core-stroke); }
+      .k-line { fill: none; stroke: var(--kd-line); }
+      .k-line-node { fill: none; stroke: var(--kd-node-stroke); }
+      .k-line-space { fill: none; stroke: var(--kd-space-stroke); }
+      .k-line-core { fill: none; stroke: var(--kd-core-stroke); }
+      .k-halo { paint-order: stroke; stroke: var(--kd-bg); stroke-width: 5px; stroke-linejoin: round; }
+      .k-arrow-line { fill: var(--kd-line); }
+      .k-arrow-node { fill: var(--kd-node-stroke); }
+      .k-arrow-space { fill: var(--kd-space-stroke); }
+      .k-arrow-core { fill: var(--kd-core-stroke); }
+    </style>
+
+    <marker id="ct-arr-end" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto">
+      <path d="M 1 1.5 L 8.5 5 L 1 8.5 Z" class="k-arrow-line"/>
+    </marker>
+    <marker id="ct-arr-start" viewBox="0 0 10 10" refX="1.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto">
+      <path d="M 9 1.5 L 1.5 5 L 9 8.5 Z" class="k-arrow-line"/>
+    </marker>
+    <marker id="ct-node-end" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto">
+      <path d="M 1 1.5 L 8.5 5 L 1 8.5 Z" class="k-arrow-node"/>
+    </marker>
+    <marker id="ct-space-end" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto">
+      <path d="M 1 1.5 L 8.5 5 L 1 8.5 Z" class="k-arrow-space"/>
+    </marker>
+    <marker id="ct-core-end" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto">
+      <path d="M 1 1.5 L 8.5 5 L 1 8.5 Z" class="k-arrow-core"/>
+    </marker>
+  </defs>
+
+  <!-- Row 1: kleya CLI -->
+  <rect x="290" y="14" width="280" height="58" rx="4" class="k-surface" stroke-width="1.5"/>
+  <path d="M 358,34 L 364,38.5 L 358,43 M 367,43 L 374,43" class="k-line" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/>
+  <text x="383" y="43" class="k-mono k-ink" font-size="14" font-weight="700">kleya CLI</text>
+  <text x="430" y="60" text-anchor="middle" class="k-sans k-muted" font-size="10.5">Foreground UX · keyring · orchestrator</text>
+
+  <!-- Row 2: Core daemon (left-center) + Tier 2 workstation plugins (right) -->
+  <!-- kleyad Core octagon -->
+  <polygon points="154,132 426,132 436,142 436,192 426,202 154,202 144,192 144,142"
+           class="k-core" stroke-width="1.6" stroke-linejoin="round"/>
+  <text x="290" y="159" text-anchor="middle" class="k-mono k-core-text" font-size="14" font-weight="700">kleyad</text>
+  <text x="290" y="176" text-anchor="middle" class="k-sans k-ink" font-size="11">Core · single iroh QUIC endpoint</text>
+  <text x="290" y="192" text-anchor="middle" class="k-mono k-muted" font-size="9.8">kleyad.sock · kleyad-streams.sock</text>
+
+  <!-- Tier 2 compute plugin -->
+  <polygon points="484,138 640,138 652,150 652,184 640,196 484,196"
+           class="k-node" stroke-width="1.4" stroke-dasharray="4 3" stroke-linejoin="round"/>
+  <text x="498" y="160" class="k-mono k-node-text" font-size="12" font-weight="700">kleya-node-&lt;p&gt;</text>
+  <text x="498" y="176" class="k-sans k-ink" font-size="10.5">Tier 2 compute</text>
+  <text x="498" y="190" class="k-mono k-muted" font-size="9.5">node-provider/v1</text>
+
+  <!-- Tier 2 auth plugin -->
+  <polygon points="676,138 832,138 844,150 844,184 832,196 676,196"
+           class="k-surface" stroke-width="1.4" stroke-dasharray="4 3" stroke-linejoin="round"/>
+  <text x="690" y="160" class="k-mono k-ink" font-size="12" font-weight="700">kleya-auth-&lt;n&gt;</text>
+  <text x="690" y="176" class="k-sans k-ink" font-size="10.5">Tier 2 session auth</text>
+  <text x="690" y="190" class="k-mono k-muted" font-size="9.5">describe / issue</text>
+
+  <!-- Row 3: Tier 1 long-running capabilities + Tier 2 enrollment helper -->
+  <!-- Tier 1: kleya-noded (Blue) -->
+  <rect x="16" y="264" width="244" height="72" rx="10" class="k-node" stroke-width="1.6"/>
+  <text x="138" y="288" text-anchor="middle" class="k-mono k-node-text" font-size="13.5" font-weight="700">kleya-noded</text>
+  <text x="138" y="306" text-anchor="middle" class="k-sans k-ink" font-size="11">Tier 1 · Nodes capability</text>
+  <text x="138" y="323" text-anchor="middle" class="k-mono k-muted" font-size="10">kleya/node/1 · paired-controller</text>
+
+  <!-- Tier 1: kleya-spaced (Green) -->
+  <rect x="292" y="264" width="244" height="72" rx="10" class="k-space" stroke-width="1.6"/>
+  <text x="414" y="288" text-anchor="middle" class="k-mono k-space-text" font-size="13.5" font-weight="700">kleya-spaced</text>
+  <text x="414" y="306" text-anchor="middle" class="k-sans k-ink" font-size="11">Tier 1 · Spaces capability</text>
+  <text x="414" y="323" text-anchor="middle" class="k-mono k-muted" font-size="10">kleya/space/1 · capability-e2e</text>
+
+  <!-- Tier 2: kleya-enroll-<p> (Orange dashed plug) -->
+  <polygon points="568,266 830,266 844,280 844,320 830,334 568,334"
+           class="k-core" stroke-width="1.4" stroke-dasharray="4 3" stroke-linejoin="round"/>
+  <text x="586" y="290" class="k-mono k-core-text" font-size="13" font-weight="700">kleya-enroll-&lt;p&gt;</text>
+  <text x="586" y="308" class="k-sans k-ink" font-size="11">Tier 2 · Boot enrollment helper</text>
+  <text x="586" y="324" class="k-mono k-muted" font-size="10">enroll-provider/v1 · one-shot</text>
+
+  <!-- Connectors: Row 1 -> Row 2 -->
+  <path d="M 350,75 L 350,104 L 290,104 L 290,129" class="k-line" stroke-width="1.6" stroke-linejoin="round" marker-start="url(#ct-arr-start)" marker-end="url(#ct-arr-end)"/>
+  <text x="278" y="99" text-anchor="end" class="k-mono k-muted k-halo" font-size="10">AF_UNIX (kleya-ipc)</text>
+
+  <path d="M 464,75 L 464,106 L 568,106 L 568,135" class="k-line-node" stroke-width="1.4" stroke-dasharray="4 3" stroke-linejoin="round" marker-end="url(#ct-node-end)"/>
+  <text x="514" y="121" text-anchor="middle" class="k-mono k-node-text k-halo" font-size="9.8">stdio JSON-RPC</text>
+
+  <path d="M 526,75 L 526,88 L 760,88 L 760,135" class="k-line" stroke-width="1.4" stroke-dasharray="4 3" stroke-linejoin="round" marker-end="url(#ct-arr-end)"/>
+  <text x="698" y="83" text-anchor="middle" class="k-mono k-muted k-halo" font-size="9.8">two-phase stdio</text>
+
+  <!-- Connectors: Row 2 (kleyad) -> Row 3 -->
+  <path d="M 218,205 L 218,236 L 138,236 L 138,261" class="k-line-node" stroke-width="1.6" stroke-linejoin="round" marker-end="url(#ct-node-end)"/>
+  <text x="132" y="230" text-anchor="end" class="k-mono k-muted k-halo" font-size="9.8">0600 AF_UNIX v1</text>
+
+  <path d="M 290,205 L 290,236 L 414,236 L 414,261" class="k-line-space" stroke-width="1.6" stroke-linejoin="round" marker-end="url(#ct-space-end)"/>
+  <text x="348" y="250" text-anchor="middle" class="k-mono k-muted k-halo" font-size="9.8">0600 AF_UNIX v1</text>
+
+  <path d="M 366,205 L 366,218 L 700,218 L 700,263" class="k-line-core" stroke-width="1.4" stroke-dasharray="4 3" stroke-linejoin="round" marker-end="url(#ct-core-end)"/>
+  <text x="604" y="213" text-anchor="middle" class="k-mono k-core-text k-halo" font-size="9.8">stdio JSON-RPC (boot once)</text>
+</svg>

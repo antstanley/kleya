@@ -1,0 +1,110 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 860 326" width="860" height="326" class="kleya-svg" role="img" aria-label="Laptop and remote Node sharing one Space: your local editor works in ws/main via an owner-only loopback NFSv3 mount while a remote Node's coding agent works in ws/agent-1; both hosts run kleya-spaced keeping build directories like target/ and node_modules/ strictly local on NVMe, syncing deltas directly peer-to-peer over kleya/space/1, and persisting encrypted .spack packlets, snapshots, and leases to S3-compatible object storage.">
+  <defs>
+    <style>
+      .kleya-svg {
+        --kd-bg: #ffffff;
+        --kd-surface: #ffffff;
+        --kd-ink: #0f172a;
+        --kd-muted: #475569;
+        --kd-line: #64748b;
+        --kd-stroke: #94a3b8;
+        --kd-hairline: #d5ddd9;
+        --kd-node-stroke: #2563eb;
+        --kd-node-fill: rgba(37, 99, 235, 0.08);
+        --kd-node-text: #1d4ed8;
+        --kd-space-stroke: #16a34a;
+        --kd-space-fill: rgba(22, 163, 74, 0.08);
+        --kd-space-text: #15803d;
+      }
+      @media (prefers-color-scheme: dark) {
+        .kleya-svg {
+          --kd-bg: #0b0f12;
+          --kd-surface: #131a21;
+          --kd-ink: #eef3f7;
+          --kd-muted: #94a3b8;
+          --kd-line: #5b6d7c;
+          --kd-stroke: #3c4c59;
+          --kd-hairline: #232f39;
+          --kd-node-stroke: #60a5fa;
+          --kd-node-fill: rgba(59, 130, 246, 0.12);
+          --kd-node-text: #93c5fd;
+          --kd-space-stroke: #4ade80;
+          --kd-space-fill: rgba(34, 197, 94, 0.12);
+          --kd-space-text: #86efac;
+        }
+      }
+      .k-mono { font-family: ui-monospace, 'SFMono-Regular', Menlo, Consolas, monospace; }
+      .k-sans { font-family: system-ui, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif; }
+      .k-ink { fill: var(--kd-ink); }
+      .k-muted { fill: var(--kd-muted); }
+      .k-node-text { fill: var(--kd-node-text); }
+      .k-space-text { fill: var(--kd-space-text); }
+      .k-surface { fill: var(--kd-surface); stroke: var(--kd-stroke); }
+      .k-node { fill: var(--kd-node-fill); stroke: var(--kd-node-stroke); }
+      .k-space { fill: var(--kd-space-fill); stroke: var(--kd-space-stroke); }
+      .k-line-space { fill: none; stroke: var(--kd-space-stroke); }
+      .k-hairline { fill: none; stroke: var(--kd-hairline); }
+      .k-halo { paint-order: stroke; stroke: var(--kd-bg); stroke-width: 5px; stroke-linejoin: round; }
+      .k-arrow-space { fill: var(--kd-space-stroke); }
+    </style>
+
+    <marker id="sh-space-end" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto">
+      <path d="M 1 1.5 L 8.5 5 L 1 8.5 Z" class="k-arrow-space"/>
+    </marker>
+    <marker id="sh-space-start" viewBox="0 0 10 10" refX="1.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto">
+      <path d="M 9 1.5 L 1.5 5 L 9 8.5 Z" class="k-arrow-space"/>
+    </marker>
+  </defs>
+
+  <!-- Subtle column anchors -->
+  <text x="20" y="18" class="k-mono k-muted" font-size="11" font-weight="600" letter-spacing="0.06em">LAPTOP</text>
+  <text x="290" y="18" text-anchor="end" class="k-mono k-muted" font-size="10">~/space/work</text>
+  <line x1="20" y1="26" x2="290" y2="26" class="k-hairline" stroke-width="1"/>
+
+  <text x="570" y="18" class="k-mono k-node-text" font-size="11" font-weight="600" letter-spacing="0.06em">REMOTE NODE</text>
+  <text x="840" y="18" text-anchor="end" class="k-mono k-muted" font-size="10">/home/ec2-user/space/work</text>
+  <line x1="570" y1="26" x2="840" y2="26" class="k-hairline" stroke-width="1"/>
+
+  <!-- Row 1: Owner-only loopback NFSv3 mounts (Green stadium pills) -->
+  <rect x="20" y="44" width="270" height="52" rx="26" class="k-space" stroke-width="1.5"/>
+  <text x="155" y="66" text-anchor="middle" class="k-sans k-ink" font-size="12.5" font-weight="600">Editor &amp; CLI</text>
+  <text x="155" y="84" text-anchor="middle" class="k-mono k-space-text" font-size="10.5">ws/main · loopback NFSv3</text>
+
+  <rect x="570" y="44" width="270" height="52" rx="26" class="k-space" stroke-width="1.5"/>
+  <text x="705" y="66" text-anchor="middle" class="k-sans k-ink" font-size="12.5" font-weight="600">Coding agent · cargo · pnpm</text>
+  <text x="705" y="84" text-anchor="middle" class="k-mono k-space-text" font-size="10.5">ws/agent-1 · loopback NFSv3</text>
+
+  <!-- Row 2: kleya-spaced daemons (Green rounded rects) -->
+  <rect x="20" y="136" width="270" height="72" rx="10" class="k-space" stroke-width="1.6"/>
+  <text x="155" y="160" text-anchor="middle" class="k-mono k-space-text" font-size="13.5" font-weight="700">kleya-spaced</text>
+  <text x="155" y="179" text-anchor="middle" class="k-sans k-ink" font-size="11">Encrypted redb + NVMe cache</text>
+  <text x="155" y="196" text-anchor="middle" class="k-mono k-muted" font-size="10">target/ &amp; node_modules/ stay local</text>
+
+  <rect x="570" y="136" width="270" height="72" rx="10" class="k-space" stroke-width="1.6"/>
+  <text x="705" y="160" text-anchor="middle" class="k-mono k-space-text" font-size="13.5" font-weight="700">kleya-spaced</text>
+  <text x="705" y="179" text-anchor="middle" class="k-sans k-ink" font-size="11">Encrypted redb + NVMe cache</text>
+  <text x="705" y="196" text-anchor="middle" class="k-mono k-muted" font-size="10">target/ &amp; node_modules/ stay local</text>
+
+  <!-- Row 3: S3-compatible storage cylinder -->
+  <path d="M 344,238 L 344,300 A 86,14 0 0 0 516,300 L 516,238 Z" class="k-surface" stroke-width="1.5"/>
+  <ellipse cx="430" cy="238" rx="86" ry="14" class="k-surface" stroke-width="1.5"/>
+  <text x="430" y="268" text-anchor="middle" class="k-sans k-ink" font-size="12.5" font-weight="600">S3 / R2 / Tigris</text>
+  <text x="430" y="285" text-anchor="middle" class="k-mono k-muted" font-size="10">Encrypted .spack</text>
+  <text x="430" y="299" text-anchor="middle" class="k-mono k-muted" font-size="10">.snap · leases</text>
+
+  <!-- Vertical mount links -->
+  <line x1="155" y1="99" x2="155" y2="133" class="k-line-space" stroke-width="1.6" marker-start="url(#sh-space-start)" marker-end="url(#sh-space-end)"/>
+  <line x1="705" y1="99" x2="705" y2="133" class="k-line-space" stroke-width="1.6" marker-start="url(#sh-space-start)" marker-end="url(#sh-space-end)"/>
+
+  <!-- Peer-to-peer Space tunnel -->
+  <line x1="293" y1="172" x2="567" y2="172" class="k-line-space" stroke-width="1.8" marker-start="url(#sh-space-start)" marker-end="url(#sh-space-end)"/>
+  <text x="430" y="164" text-anchor="middle" class="k-mono k-space-text k-halo" font-size="11" font-weight="600">kleya/space/1</text>
+  <text x="430" y="187" text-anchor="middle" class="k-sans k-muted k-halo" font-size="10">e2e PQ peer delta &amp; chunk sync</text>
+
+  <!-- S3 persistence links -->
+  <path d="M 155,211 L 155,272 L 341,272" class="k-line-space" stroke-width="1.6" stroke-linejoin="round" marker-start="url(#sh-space-start)" marker-end="url(#sh-space-end)"/>
+  <text x="248" y="264" text-anchor="middle" class="k-mono k-muted k-halo" font-size="9.5">If-Match · Range GET</text>
+
+  <path d="M 705,211 L 705,272 L 519,272" class="k-line-space" stroke-width="1.6" stroke-linejoin="round" marker-start="url(#sh-space-start)" marker-end="url(#sh-space-end)"/>
+  <text x="612" y="264" text-anchor="middle" class="k-mono k-muted k-halo" font-size="9.5">If-Match · Range GET</text>
+</svg>

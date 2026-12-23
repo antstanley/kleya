@@ -4,7 +4,9 @@ Kleya is built around strict process and dependency isolation. Instead of shippi
 
 ## System topology
 
-![Kleya modular architecture](assets/architecture.svg)
+Your workstation runs the foreground `kleya` CLI, the headless `kleyad` Core daemon, optional `kleya-spaced` mounts, and short-lived Tier 2 plugins (`kleya-node-aws` for cloud provisioning and `kleya-auth-*` for session credentials). Across the network, `kleyad` opens three isolated outbound `iroh` QUIC tunnels — `kleya/core/1` for post-quantum pairing and control, `kleya/node/1` for remote execution on `kleya-noded`, and `kleya/space/1` for peer-to-peer Spaces sync — to a remote Node running its own `kleyad`, `kleya-noded`, optional `kleya-spaced`, and boot-once `kleya-enroll-aws`, while Spaces persist encrypted packlets and leases to S3-compatible object storage.
+
+![System architecture diagram showing an operator workstation on the left and a remote Node on the right. On the workstation, the kleya CLI invokes short-lived Tier 2 plugins kleya-auth-* and kleya-node-aws over stdio and talks over AF_UNIX IPC to kleyad Core and optional kleya-spaced with an owner-only loopback NFSv3 mount. In the middle, kleya-node-aws calls Cloud APIs to provision EC2 and seal secrets while three outbound iroh QUIC tunnels connect the workstation and remote kleyad daemons: kleya/core/1 for pairing and control, kleya/node/1 for execution, and kleya/space/1 for end-to-end encrypted Spaces sync. On the remote Node, kleyad uses boot-once kleya-enroll-aws to decrypt enrollment secrets, routes execution to kleya-noded in blue, and bridges kleya-spaced in green to a local loopback NFSv3 mount and shared encrypted S3 storage.](assets/architecture.svg)
 
 ## Core (`kleyad`)
 

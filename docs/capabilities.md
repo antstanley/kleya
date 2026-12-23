@@ -4,32 +4,9 @@ Kleya keeps Core (`kleyad`) intentionally small, cloud-free, and focused exclusi
 
 ## Two-tier plugin model
 
-Kleya separates extensions into two tiers based on lifetime and security boundary:
+Kleya separates extensions into two tiers based on lifetime and security boundary. The foreground `kleya` CLI invokes short-lived **Tier 2** compute (`kleya-node-<p>`) and session-auth (`kleya-auth-<n>`) subprocesses directly over stdio, and talks over owner-only `AF_UNIX` (`kleya-ipc`) to `kleyad`. `kleyad` owns the host's single `iroh` QUIC endpoint and bridges long-running **Tier 1** capability daemons — `kleya-noded` for `kleya/node/1` and `kleya-spaced` for `kleya/space/1` — over `0600` `AF_UNIX` sockets while spawning the boot-once Tier 2 `kleya-enroll-<p>` helper over stdio during cloud secret enrollment.
 
-```text
-                        ┌──────────────────────────────────────────────┐
-                        │                 kleya CLI                    │
-                        └──────┬───────────────┬────────────────┬──────┘
-                               │               │                │
-                    AF_UNIX    │               │ stdio JSON-RPC │ two-phase stdio
-                   (kleya-ipc) │               ▼                ▼
-                               │      ┌─────────────────┐ ┌────────────────┐
-                               │      │ Tier 2 compute  │ │ Tier 2 auth    │
-                               │      │ kleya-node-<p>  │ │ kleya-auth-<n> │
-                               │      └─────────────────┘ └────────────────┘
-                               ▼
-              ┌────────────────────────────────────────────┐
-              │       kleyad (Core — single iroh QUIC)     │
-              │  kleyad.sock  ·  kleyad-streams.sock       │
-              └───┬────────────────────┬────────────────┬──┘
-                  │ AF_UNIX (v1)       │ AF_UNIX (v1)   │ stdio JSON-RPC (boot once)
-                  ▼                    ▼                ▼
-      ┌───────────────────┐ ┌──────────────────┐ ┌──────────────────────┐
-      │ Tier 1 capability │ │ Tier 1 capability│ │ Tier 2 enroll helper │
-      │ kleya-noded       │ │ kleya-spaced     │ │ kleya-enroll-<p>     │
-      │ (kleya/node/1)    │ │ (kleya/space/1)  │ │ (enroll-provider/v1) │
-      └───────────────────┘ └──────────────────┘ └──────────────────────┘
-```
+![Two-tier plugin hierarchy diagram: at the top, kleya CLI connects over AF_UNIX (kleya-ipc) to kleyad Core and spawns two short-lived Tier 2 workstation plugins over stdio — kleya-node compute plugins using stdio JSON-RPC for cloud provisioning and kleya-auth session plugins using two-phase describe and issue commands for credentials. Below kleyad Core (which owns the single iroh QUIC endpoint and kleyad.sock / kleyad-streams.sock), two long-running Tier 1 capability daemons attach over 0600 AF_UNIX v1 — kleya-noded in blue for kleya/node/1 and kleya-spaced in green for kleya/space/1 — alongside the boot-once Tier 2 kleya-enroll helper invoked over stdio JSON-RPC.](assets/capabilities-tiers.svg)
 
 ### Built-in capabilities and plugins
 
@@ -209,23 +186,15 @@ followed by one `stream-ready` frame per accepted (or locally requested via `ope
 }
 ```
 
-To attach to the bridged QUIC stream:
+To attach to the bridged QUIC stream without passing raw file descriptors over `SCM_RIGHTS`:
 
-1. Connect to `<run_dir>/kleyad-streams.sock` (verifying `0600` mode and same peer UID).
-2. Write the **32 raw bytes** decoded from `claim_token` (must happen within the **10-second** `STREAM_CLAIM_TTL_SECONDS` window; tokens are single-use and rejected on replay).
-3. Read **1 status byte**:
-   - `0x00` — claim succeeded; the `UnixStream` is now bridged 1:1 to the remote QUIC stream using 256 KiB copy buffers with full backpressure and immediate FIN/RESET propagation.
-   - Any non-zero byte (or EOF) — token expired, invalid, or already claimed.
+1. Read `StreamReady { claim_token }` from `kleyad.sock` (a single-use 32-byte random token valid for `STREAM_CLAIM_TTL_SECONDS = 10`).
+2. Connect to `<run_dir>/kleyad-streams.sock` (verifying `0600` mode and same peer UID; `kleyad` checks `SO_PEERCRED` / `LOCAL_PEERCRED`).
+3. Write the **32 raw bytes** decoded from `claim_token`; `kleyad` looks up and consumes the token once so replays fail.
+4. Read **1 status byte** — `0x00` confirms the claim (any non-zero byte or EOF means the token expired, was invalid, or was already claimed).
+5. Stream raw application bytes 1:1 over the `UnixStream` while `kleyad` relays directly to the remote QUIC stream using 256 KiB copy buffers with backpressure and FIN/RESET propagation.
 
-```text
-Capability daemon                       kleyad                           Remote peer
-─────────────────                       ──────                           ───────────
-  (reads StreamReady { claim_token })
-  connect kleyad-streams.sock ─────────▶ verify SO_PEERCRED / LOCAL_PEERCRED
-  write 32 raw bytes (claim_token) ────▶ lookup & consume token (10s TTL)
-  read 1 byte (0x00) ◀─────────────────  reply 0x00
-  ◀══════════ raw application bytes ═══▶ kleyad relays ◀════ QUIC stream ════▶
-```
+![Sequence diagram of the five-step QUIC stream claim handshake between a capability daemon, kleyad, and a remote peer: step 1, kleyad sends StreamReady with a single-use 32-byte claim_token on kleyad.sock; step 2, the capability daemon connects to kleyad-streams.sock while kleyad verifies SO_PEERCRED and UID; step 3, the daemon writes the 32 raw token bytes and kleyad looks up and consumes the token within its 10-second TTL; step 4, kleyad replies with a single 0x00 confirmation byte; step 5, raw application bytes flow bidirectionally through kleyad's 256 KiB relay directly to the remote peer's QUIC stream.](assets/capabilities-stream-claim.svg)
 
 If your capability uses `auth_policy = "capability-e2e"`, include the 32-byte `channel_binding` from `session-opened` in your inner handshake transcript so an attacker cannot splice your inner protocol across distinct outer QUIC sessions. Once the peer authenticates (within the 20-second unauthenticated queue window), send `{"kind":"session-authenticated","session_id":"..."}` on `kleyad.sock` so `kleyad` raises the incoming connection from its pre-auth receive cap (64 KiB, 1 bidirectional stream) to the full authenticated limits (136 MiB, 100 bidirectional and 100 unidirectional streams).
 

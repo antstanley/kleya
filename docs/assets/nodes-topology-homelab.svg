@@ -1,0 +1,119 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 860 220" width="860" height="220" class="kleya-svg" role="img" aria-label="Persistent homelab and bare-metal Nodes topology: a laptop running kleya and kleyad connects outbound across residential or corporate NAT with no open ports, using direct UDP hole-punching or an encrypted iroh relay, to reach a Mac Studio and a Linux workstation each running kleyad and kleya-noded paired once by composite BLAKE3 fingerprint.">
+  <defs>
+    <style>
+      .kleya-svg {
+        --kd-bg: #ffffff;
+        --kd-surface: #ffffff;
+        --kd-ink: #0f172a;
+        --kd-muted: #475569;
+        --kd-line: #64748b;
+        --kd-stroke: #94a3b8;
+        --kd-hairline: #d5ddd9;
+        --kd-node-stroke: #2563eb;
+        --kd-node-fill: rgba(37, 99, 235, 0.08);
+        --kd-node-text: #1d4ed8;
+        --kd-core-stroke: #ea580c;
+        --kd-core-fill: rgba(234, 88, 12, 0.08);
+        --kd-core-text: #c2410c;
+      }
+      @media (prefers-color-scheme: dark) {
+        .kleya-svg {
+          --kd-bg: #0b0f12;
+          --kd-surface: #131a21;
+          --kd-ink: #eef3f7;
+          --kd-muted: #94a3b8;
+          --kd-line: #5b6d7c;
+          --kd-stroke: #3c4c59;
+          --kd-hairline: #232f39;
+          --kd-node-stroke: #60a5fa;
+          --kd-node-fill: rgba(59, 130, 246, 0.12);
+          --kd-node-text: #93c5fd;
+          --kd-core-stroke: #fb923c;
+          --kd-core-fill: rgba(249, 115, 22, 0.11);
+          --kd-core-text: #fdba74;
+        }
+      }
+      .k-mono { font-family: ui-monospace, 'SFMono-Regular', Menlo, Consolas, monospace; }
+      .k-sans { font-family: system-ui, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif; }
+      .k-ink { fill: var(--kd-ink); }
+      .k-muted { fill: var(--kd-muted); }
+      .k-node-text { fill: var(--kd-node-text); }
+      .k-core-text { fill: var(--kd-core-text); }
+      .k-surface { fill: var(--kd-surface); stroke: var(--kd-stroke); }
+      .k-node { fill: var(--kd-node-fill); stroke: var(--kd-node-stroke); }
+      .k-core { fill: var(--kd-core-fill); stroke: var(--kd-core-stroke); }
+      .k-line { fill: none; stroke: var(--kd-line); }
+      .k-line-node { fill: none; stroke: var(--kd-node-stroke); }
+      .k-hairline { fill: none; stroke: var(--kd-hairline); }
+      .k-halo { paint-order: stroke; stroke: var(--kd-bg); stroke-width: 5px; stroke-linejoin: round; }
+      .k-arrow-line { fill: var(--kd-line); }
+      .k-arrow-node { fill: var(--kd-node-stroke); }
+    </style>
+
+    <marker id="nh-arr-end" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto">
+      <path d="M 1 1.5 L 8.5 5 L 1 8.5 Z" class="k-arrow-line"/>
+    </marker>
+    <marker id="nh-arr-start" viewBox="0 0 10 10" refX="1.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto">
+      <path d="M 9 1.5 L 1.5 5 L 9 8.5 Z" class="k-arrow-line"/>
+    </marker>
+    <marker id="nh-node-end" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto">
+      <path d="M 1 1.5 L 8.5 5 L 1 8.5 Z" class="k-arrow-node"/>
+    </marker>
+    <marker id="nh-node-start" viewBox="0 0 10 10" refX="1.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto">
+      <path d="M 9 1.5 L 1.5 5 L 9 8.5 Z" class="k-arrow-node"/>
+    </marker>
+  </defs>
+
+  <!-- Subtle spatial anchors -->
+  <text x="16" y="18" class="k-mono k-muted" font-size="11" font-weight="600" letter-spacing="0.06em">LAPTOP ANYWHERE</text>
+  <line x1="16" y1="26" x2="262" y2="26" class="k-hairline" stroke-width="1"/>
+
+  <text x="582" y="18" class="k-mono k-node-text" font-size="11" font-weight="600" letter-spacing="0.06em">HOME / OFFICE NAT</text>
+  <text x="844" y="18" text-anchor="end" class="k-sans k-muted" font-size="10.5">0 port forwarding</text>
+  <line x1="582" y1="26" x2="844" y2="26" class="k-hairline" stroke-width="1"/>
+
+  <!-- Subtle NAT boundary hairline -->
+  <line x1="422" y1="22" x2="422" y2="206" class="k-hairline" stroke-width="1.2" stroke-dasharray="4 4"/>
+  <text x="422" y="34" text-anchor="middle" class="k-mono k-muted k-halo" font-size="9.5">NAT / FIREWALL</text>
+
+  <!-- Left: Laptop CLI + kleyad -->
+  <rect x="16" y="84" width="100" height="72" rx="4" class="k-surface" stroke-width="1.5"/>
+  <path d="M 28,104 L 34,108.5 L 28,113 M 37,113 L 44,113" class="k-line" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/>
+  <text x="51" y="113" class="k-mono k-ink" font-size="13" font-weight="700">kleya</text>
+  <text x="28" y="135" class="k-sans k-muted" font-size="10.5">Zero cloud</text>
+  <text x="28" y="149" class="k-sans k-muted" font-size="10.5">plugins</text>
+
+  <polygon points="158,78 252,78 262,88 262,152 252,162 158,162 148,152 148,88"
+           class="k-core" stroke-width="1.6" stroke-linejoin="round"/>
+  <text x="205" y="108" text-anchor="middle" class="k-mono k-core-text" font-size="13.5" font-weight="700">kleyad</text>
+  <text x="205" y="127" text-anchor="middle" class="k-sans k-ink" font-size="10.5">iroh 1.7</text>
+  <text x="205" y="143" text-anchor="middle" class="k-sans k-muted" font-size="9.5">Ed25519 + PQC</text>
+
+  <line x1="119" y1="120" x2="145" y2="120" class="k-line" stroke-width="1.5" marker-start="url(#nh-arr-start)" marker-end="url(#nh-arr-end)"/>
+
+  <!-- Center transport capsule -->
+  <rect x="334" y="95" width="176" height="50" rx="25" class="k-surface" stroke-width="1.5"/>
+  <text x="422" y="116" text-anchor="middle" class="k-sans k-ink" font-size="11.5" font-weight="600">Direct UDP hole-punch</text>
+  <text x="422" y="133" text-anchor="middle" class="k-sans k-muted" font-size="10">or encrypted iroh relay</text>
+
+  <!-- Right: Two persistent Nodes (Blue) -->
+  <rect x="582" y="42" width="262" height="68" rx="10" class="k-node" stroke-width="1.6"/>
+  <text x="600" y="67" class="k-sans k-node-text" font-size="13" font-weight="700">Mac Studio</text>
+  <text x="828" y="67" text-anchor="end" class="k-mono k-muted" font-size="10">macOS</text>
+  <text x="600" y="85" class="k-mono k-ink" font-size="11">kleyad + kleya-noded</text>
+  <text x="600" y="100" class="k-sans k-muted" font-size="10">Enrolled once via 64-hex BLAKE3 fingerprint</text>
+
+  <rect x="582" y="132" width="262" height="68" rx="10" class="k-node" stroke-width="1.6"/>
+  <text x="600" y="157" class="k-sans k-node-text" font-size="13" font-weight="700">Linux Workstation</text>
+  <text x="828" y="157" text-anchor="end" class="k-mono k-muted" font-size="10">Bare-metal</text>
+  <text x="600" y="175" class="k-mono k-ink" font-size="11">kleyad + kleya-noded</text>
+  <text x="600" y="190" class="k-sans k-muted" font-size="10">Enrolled once via 64-hex BLAKE3 fingerprint</text>
+
+  <!-- Tunnel lines -->
+  <line x1="265" y1="120" x2="331" y2="120" class="k-line-node" stroke-width="1.8" marker-start="url(#nh-node-start)" marker-end="url(#nh-node-end)"/>
+
+  <path d="M 513,111 C 544,111 548,76 579,76" class="k-line-node" stroke-width="1.8" marker-end="url(#nh-node-end)"/>
+  <path d="M 513,129 C 544,129 548,166 579,166" class="k-line-node" stroke-width="1.8" marker-end="url(#nh-node-end)"/>
+
+  <text x="422" y="196" text-anchor="middle" class="k-mono k-node-text k-halo" font-size="10">kleya/core/1 + kleya/node/1</text>
+</svg>

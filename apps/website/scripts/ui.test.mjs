@@ -45,6 +45,15 @@ const DOC_ROUTES = [
   "/reference/e2e-aws/",
 ];
 
+const DIAGRAM_ROUTES = [
+  { route: "/architecture/", count: 1 },
+  { route: "/guides/nodes/", count: 3 },
+  { route: "/guides/spaces/", count: 2 },
+  { route: "/guides/capabilities/", count: 2 },
+  { route: "/guides/networking/", count: 2 },
+];
+const DIAGRAM_LABEL_CHARS_MIN = 40;
+
 const EXPECTED_INSTALL_CMD =
   "curl --proto '=https' --tlsv1.2 -LsSf https://dl.kleya.dev/install.sh | bash -s -- --pre";
 
@@ -715,6 +724,80 @@ describe("Kleya docs website UI", () => {
     for (const href of checkedLinks) {
       const resp = await fetch(`${baseUrl}${href}`);
       assert.equal(resp.status, 200, `broken internal doc link ${href}: HTTP ${resp.status}`);
+    }
+  });
+
+  it("renders every diagram as a frameless labelled inline SVG with no clipped or overlapping text", async () => {
+    for (const theme of ["dark", "light"]) {
+      for (const { route, count } of DIAGRAM_ROUTES) {
+        const label = `${route} ${theme}`;
+        await goto(route, { width: 1440, height: 900, theme });
+        await maybeScreenshot(`diagrams-${route.split("/").at(-2)}-${theme}.png`);
+        assertNoPageProblems(label);
+
+        const info = await client.eval(`(() => {
+          const TOLERANCE_PX = 1;
+          const figures = [...document.querySelectorAll("figure.kleya-diagram")];
+          return {
+            rawImgs: [...document.querySelectorAll('.sl-markdown-content img[src^="/assets/"]')]
+              .map((img) => img.getAttribute("src")),
+            diagrams: figures.map((figure) => {
+              const svg = figure.querySelector(":scope > svg.kleya-svg[role='img']");
+              if (!svg) return null;
+              const frame = svg.getBoundingClientRect();
+              const style = getComputedStyle(figure);
+              const texts = [...svg.querySelectorAll("text")].map((el) => ({
+                text: el.textContent.trim(),
+                box: el.getBoundingClientRect(),
+              }));
+              const clipped = texts
+                .filter(({ box }) =>
+                  box.left < frame.left - TOLERANCE_PX ||
+                  box.right > frame.right + TOLERANCE_PX ||
+                  box.top < frame.top - TOLERANCE_PX ||
+                  box.bottom > frame.bottom + TOLERANCE_PX)
+                .map(({ text }) => text);
+              const overlaps = [];
+              texts.forEach((a, i) => {
+                for (const b of texts.slice(i + 1)) {
+                  const x = Math.min(a.box.right, b.box.right) - Math.max(a.box.left, b.box.left);
+                  const y = Math.min(a.box.bottom, b.box.bottom) - Math.max(a.box.top, b.box.top);
+                  if (x > TOLERANCE_PX && y > TOLERANCE_PX) overlaps.push([a.text, b.text]);
+                }
+              });
+              return {
+                ariaLabel: svg.getAttribute("aria-label") || "",
+                width: frame.width,
+                height: frame.height,
+                textCount: texts.length,
+                borderWidth: style.borderWidth,
+                boxShadow: style.boxShadow,
+                background: style.backgroundColor,
+                clipped,
+                overlaps,
+              };
+            }),
+          };
+        })()`);
+
+        assert.deepEqual(info.rawImgs, [], `${label}: diagrams left as <img>`);
+        assert.equal(info.diagrams.length, count, `${label}: diagram count`);
+        info.diagrams.forEach((diagram, idx) => {
+          const at = `${label} diagram ${idx}`;
+          assert(diagram, `${at}: missing svg.kleya-svg[role=img]`);
+          assert(
+            diagram.ariaLabel.length >= DIAGRAM_LABEL_CHARS_MIN,
+            `${at}: aria-label too short: "${diagram.ariaLabel}"`,
+          );
+          assert(diagram.width > 0 && diagram.height > 0, `${at}: empty box`);
+          assert(diagram.textCount > 0, `${at}: no text`);
+          assert.equal(diagram.borderWidth, "0px", `${at}: framed`);
+          assert.equal(diagram.boxShadow, "none", `${at}: shadowed`);
+          assert.equal(diagram.background, "rgba(0, 0, 0, 0)", `${at}: opaque background`);
+          assert.deepEqual(diagram.clipped, [], `${at}: clipped text`);
+          assert.deepEqual(diagram.overlaps, [], `${at}: overlapping text`);
+        });
+      }
     }
   });
 

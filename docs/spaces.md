@@ -8,28 +8,15 @@ Under the hood, a **Space** is a client-side-encrypted, sparse S3-backed distrib
 
 ### 1. Laptop + ephemeral cloud Nodes sharing one repository
 
-Edit code in your local editor on macOS or Linux while delegating heavy builds, test suites, or interactive agents to disposable AWS EC2 [Nodes](nodes.md). Metadata and source edits sync between peers over `kleya/space/1` and persist to encrypted S3 `.spack` packlets, while each host compiles into its own Slice 4 local scratch directory (`target/`, `node_modules/`).
+Edit code in your local editor on macOS or Linux (`ws/main`) while delegating heavy builds, test suites, or interactive agents to disposable AWS EC2 [Nodes](nodes.md) (`ws/agent-1`). Each host exposes its workspace through an owner-only loopback NFSv3 mount backed by `kleya-spaced`, keeping heavy build directories (`target/`, `node_modules/`) strictly local on NVMe while syncing repository edits directly peer-to-peer over `kleya/space/1` and persisting encrypted `.spack` packlets, snapshots, and CAS leases to S3-compatible storage.
 
-```text
-  Laptop (~/space/work)                      Remote EC2 Node (/home/ec2-user/space/work)
-  ┌──────────────────────────────┐           ┌──────────────────────────────────────────┐
-  │ Editor / CLI                 │           │ Coding agent / cargo / pnpm              │
-  │   └─ loopback NFSv3 (ws/main)│           │   └─ loopback NFSv3 (ws/agent-1)         │
-  │ kleya-spaced (redb + NVMe)   │◀═space/1═▶│ kleya-spaced (redb + NVMe local target/) │
-  └──────────────┬───────────────┘           └────────────────────┬─────────────────────┘
-                 │ encrypted .spack / .snap / leases              │
-                 └──────────────────▶ S3 / R2 / Tigris ◀──────────┘
-```
+![Laptop and remote Node sharing one Space diagram: on the laptop, an editor and CLI access ws/main through an owner-only loopback NFSv3 mount served by kleya-spaced; on the remote Node, a coding agent and build tools access ws/agent-1 the same way. Both kleya-spaced daemons keep encrypted redb caches and build folders like target/ and node_modules/ strictly on local NVMe, sync deltas directly peer-to-peer over end-to-end post-quantum kleya/space/1, and read and write encrypted .spack packlets, snapshots, and conditional leases in S3, R2, or Tigris.](assets/spaces-topology-hybrid.svg)
 
 ### 2. Multi-agent parallel swarm on one Space
 
-Run multiple coding agents concurrently against the same repository without branch fights or worktree stomping. Each agent attaches its own leased workspace (`ws/agent-1`, `ws/agent-2`, `ws/agent-3`) backed by a monotonic `WorkspaceLease` epoch, signs its own commits via memory-only per-workspace hybrid keys, and publishes build or test outputs into immutable `artifacts/`.
+Run multiple coding agents concurrently against the same repository without branch fights or worktree stomping. A single shared Space (`repo/`) fans out into isolated, exclusively leased workspaces (`ws/agent-1` on Node A, `ws/agent-2` on Node B, and `ws/main` on your laptop), each guarded by a monotonic `WorkspaceLease` epoch and memory-only hybrid commit signing, while all three publish immutable build or test outputs into `artifacts/` and coordinated files into `shared/`.
 
-```text
-                          ┌── ws/agent-1 (epoch 1, Node A) ──┐
-  Shared Space (repo/) ───┼── ws/agent-2 (epoch 1, Node B) ──┼──▶ artifacts/ & shared/
-                          └── ws/main    (epoch 4, Laptop) ──┘
-```
+![Multi-agent parallel swarm diagram: a single shared Space repository (repo/) on the left fans out to three exclusively leased workspaces in the middle — ws/agent-1 at epoch 1 on Node A, ws/agent-2 at epoch 1 on Node B, and ws/main at epoch 4 on a laptop — each with post-quantum commit signing. All three workspaces feed into shared outputs on the right: immutable build outputs in artifacts/ and coordinated cross-host files in shared/.](assets/spaces-topology-swarm.svg)
 
 ### 3. Multi-workstation personal sync across any S3-compatible store
 

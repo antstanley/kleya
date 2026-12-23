@@ -1,533 +1,265 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1600 960" width="1600" height="960" role="img" aria-labelledby="arch-title arch-desc">
-  <title id="arch-title">Kleya Modular Architecture</title>
-  <desc id="arch-desc">Process and trust-boundary architecture of Kleya showing Operator Workstation (kleya CLI, kleyad Core daemon, kleya-spaced, kleya-node-aws, kleya-auth plugins), Remote Compute Node (kleyad, kleya-noded, kleya-spaced, kleya-enroll-aws), iroh QUIC P2P/Relay WAN mesh with ALPN routing, Cloud Compute APIs, S3-compatible storage, and loopback NFSv3 mounts.</desc>
-
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 920 486" width="920" height="486" class="kleya-svg" role="img" aria-label="Kleya system architecture: operator workstation running kleya CLI, kleyad Core, optional kleya-spaced with owner-only loopback NFSv3 mount, and short-lived Tier 2 plugins connecting over outbound iroh QUIC tunnels (core, nodes, spaces) to a remote Node running kleyad, kleya-noded, optional kleya-spaced, and boot-once kleya-enroll-aws, backed by Cloud APIs and encrypted S3 storage.">
   <defs>
-    <!-- Soft card shadow -->
-    <filter id="shadow-sm" x="-6%" y="-6%" width="112%" height="116%">
-      <feDropShadow dx="0" dy="2" stdDeviation="3" flood-color="#0f172a" flood-opacity="0.07"/>
-    </filter>
-    <filter id="shadow-md" x="-8%" y="-8%" width="116%" height="120%">
-      <feDropShadow dx="0" dy="3" stdDeviation="4.5" flood-color="#0f172a" flood-opacity="0.10"/>
-    </filter>
-
-    <!-- Gradients -->
-    <linearGradient id="cli-header" x1="0" y1="0" x2="1" y2="0">
-      <stop offset="0%" stop-color="#312e81"/>
-      <stop offset="100%" stop-color="#4338ca"/>
-    </linearGradient>
-    <linearGradient id="core-bg" x1="0" y1="0" x2="0" y2="1">
-      <stop offset="0%" stop-color="#f0fdfa"/>
-      <stop offset="100%" stop-color="#ccfbf1"/>
-    </linearGradient>
-    <linearGradient id="s3-body" x1="0" y1="0" x2="1" y2="0">
-      <stop offset="0%" stop-color="#fef3c7"/>
-      <stop offset="50%" stop-color="#fffbeb"/>
-      <stop offset="100%" stop-color="#fde68a"/>
-    </linearGradient>
-    <linearGradient id="s3-top" x1="0" y1="0" x2="0" y2="1">
-      <stop offset="0%" stop-color="#fffbeb"/>
-      <stop offset="100%" stop-color="#fde68a"/>
-    </linearGradient>
-    <linearGradient id="cloud-bg" x1="0" y1="0" x2="0" y2="1">
-      <stop offset="0%" stop-color="#f0f9ff"/>
-      <stop offset="100%" stop-color="#e0f2fe"/>
-    </linearGradient>
-
-    <!-- Arrowhead markers (separate end & start markers for full SVG renderer compatibility) -->
-    <!-- Slate / IPC -->
-    <marker id="arr-slate-end" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto">
-      <path d="M 1 1.5 L 8.5 5 L 1 8.5 z" fill="#334155"/>
-    </marker>
-    <marker id="arr-slate-start" viewBox="0 0 10 10" refX="1.5" refY="5" markerWidth="7" markerHeight="7" orient="auto">
-      <path d="M 9 1.5 L 1.5 5 L 9 8.5 z" fill="#334155"/>
-    </marker>
-
-    <!-- Teal / WAN QUIC -->
-    <marker id="arr-teal-end" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto">
-      <path d="M 1 1.5 L 8.5 5 L 1 8.5 z" fill="#0f766e"/>
-    </marker>
-    <marker id="arr-teal-start" viewBox="0 0 10 10" refX="1.5" refY="5" markerWidth="7" markerHeight="7" orient="auto">
-      <path d="M 9 1.5 L 1.5 5 L 9 8.5 z" fill="#0f766e"/>
-    </marker>
-
-    <!-- Emerald / Nodes ALPN -->
-    <marker id="arr-emerald-end" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto">
-      <path d="M 1 1.5 L 8.5 5 L 1 8.5 z" fill="#047857"/>
-    </marker>
-    <marker id="arr-emerald-start" viewBox="0 0 10 10" refX="1.5" refY="5" markerWidth="7" markerHeight="7" orient="auto">
-      <path d="M 9 1.5 L 1.5 5 L 9 8.5 z" fill="#047857"/>
-    </marker>
-
-    <!-- Violet / Spaces ALPN & NFS -->
-    <marker id="arr-violet-end" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto">
-      <path d="M 1 1.5 L 8.5 5 L 1 8.5 z" fill="#6d28d9"/>
-    </marker>
-    <marker id="arr-violet-start" viewBox="0 0 10 10" refX="1.5" refY="5" markerWidth="7" markerHeight="7" orient="auto">
-      <path d="M 9 1.5 L 1.5 5 L 9 8.5 z" fill="#6d28d9"/>
-    </marker>
-
-    <!-- Coral / Tier 2 Plugins -->
-    <marker id="arr-coral-end" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto">
-      <path d="M 1 1.5 L 8.5 5 L 1 8.5 z" fill="#c2410c"/>
-    </marker>
-    <marker id="arr-coral-start" viewBox="0 0 10 10" refX="1.5" refY="5" markerWidth="7" markerHeight="7" orient="auto">
-      <path d="M 9 1.5 L 1.5 5 L 9 8.5 z" fill="#c2410c"/>
-    </marker>
-
-    <!-- Sky / Cloud APIs -->
-    <marker id="arr-sky-end" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto">
-      <path d="M 1 1.5 L 8.5 5 L 1 8.5 z" fill="#0369a1"/>
-    </marker>
-
-    <!-- Amber / S3 -->
-    <marker id="arr-amber-end" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto">
-      <path d="M 1 1.5 L 8.5 5 L 1 8.5 z" fill="#b45309"/>
-    </marker>
-    <marker id="arr-amber-start" viewBox="0 0 10 10" refX="1.5" refY="5" markerWidth="7" markerHeight="7" orient="auto">
-      <path d="M 9 1.5 L 1.5 5 L 9 8.5 z" fill="#b45309"/>
-    </marker>
-
     <style>
-      .sans { font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif; }
-      .mono { font-family: ui-monospace, 'SFMono-Regular', Menlo, Consolas, 'Liberation Mono', monospace; }
-      .title { font-size: 21px; font-weight: 700; fill: #0f172a; letter-spacing: -0.3px; }
-      .subtitle { font-size: 12.5px; font-weight: 400; fill: #475569; }
-      .zone-title { font-size: 12px; font-weight: 700; fill: #1e293b; letter-spacing: 0.7px; }
-      .zone-meta { font-size: 10.5px; font-weight: 500; fill: #64748b; }
-      .node-title { font-size: 15px; font-weight: 700; fill: #0f172a; }
-      .node-tag { font-size: 9px; font-weight: 700; letter-spacing: 0.6px; }
-      .node-body { font-size: 10.5px; font-weight: 400; fill: #334155; }
-      .node-body-b { font-size: 10.5px; font-weight: 600; fill: #1e293b; }
-      .edge-label { font-size: 10px; font-weight: 600; }
-      .edge-mono { font-size: 9.8px; font-weight: 600; }
-      .legend-title { font-size: 10.5px; font-weight: 700; fill: #334155; letter-spacing: 0.8px; }
-      .legend-head { font-size: 10.5px; font-weight: 700; fill: #0f172a; }
-      .legend-sub { font-size: 9.5px; font-weight: 400; fill: #475569; }
+      .kleya-svg {
+        --kd-bg: #ffffff;
+        --kd-surface: #ffffff;
+        --kd-ink: #0f172a;
+        --kd-muted: #475569;
+        --kd-line: #64748b;
+        --kd-stroke: #94a3b8;
+        --kd-hairline: #d5ddd9;
+        --kd-node-stroke: #2563eb;
+        --kd-node-fill: rgba(37, 99, 235, 0.08);
+        --kd-node-text: #1d4ed8;
+        --kd-space-stroke: #16a34a;
+        --kd-space-fill: rgba(22, 163, 74, 0.08);
+        --kd-space-text: #15803d;
+        --kd-core-stroke: #ea580c;
+        --kd-core-fill: rgba(234, 88, 12, 0.08);
+        --kd-core-text: #c2410c;
+      }
+      @media (prefers-color-scheme: dark) {
+        .kleya-svg {
+          --kd-bg: #0b0f12;
+          --kd-surface: #131a21;
+          --kd-ink: #eef3f7;
+          --kd-muted: #94a3b8;
+          --kd-line: #5b6d7c;
+          --kd-stroke: #3c4c59;
+          --kd-hairline: #232f39;
+          --kd-node-stroke: #60a5fa;
+          --kd-node-fill: rgba(59, 130, 246, 0.12);
+          --kd-node-text: #93c5fd;
+          --kd-space-stroke: #4ade80;
+          --kd-space-fill: rgba(34, 197, 94, 0.12);
+          --kd-space-text: #86efac;
+          --kd-core-stroke: #fb923c;
+          --kd-core-fill: rgba(249, 115, 22, 0.11);
+          --kd-core-text: #fdba74;
+        }
+      }
+      .k-mono { font-family: ui-monospace, 'SFMono-Regular', Menlo, Consolas, monospace; }
+      .k-sans { font-family: system-ui, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif; }
+      .k-ink { fill: var(--kd-ink); }
+      .k-muted { fill: var(--kd-muted); }
+      .k-node-text { fill: var(--kd-node-text); }
+      .k-space-text { fill: var(--kd-space-text); }
+      .k-core-text { fill: var(--kd-core-text); }
+      .k-surface { fill: var(--kd-surface); stroke: var(--kd-stroke); }
+      .k-node { fill: var(--kd-node-fill); stroke: var(--kd-node-stroke); }
+      .k-space { fill: var(--kd-space-fill); stroke: var(--kd-space-stroke); }
+      .k-core { fill: var(--kd-core-fill); stroke: var(--kd-core-stroke); }
+      .k-line { fill: none; stroke: var(--kd-line); }
+      .k-line-node { fill: none; stroke: var(--kd-node-stroke); }
+      .k-line-space { fill: none; stroke: var(--kd-space-stroke); }
+      .k-line-core { fill: none; stroke: var(--kd-core-stroke); }
+      .k-hairline { fill: none; stroke: var(--kd-hairline); }
+      .k-halo { paint-order: stroke; stroke: var(--kd-bg); stroke-width: 5px; stroke-linejoin: round; }
+      .k-arrow-line { fill: var(--kd-line); }
+      .k-arrow-node { fill: var(--kd-node-stroke); }
+      .k-arrow-space { fill: var(--kd-space-stroke); }
+      .k-arrow-core { fill: var(--kd-core-stroke); }
     </style>
+
+    <marker id="arch-arr-end" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto">
+      <path d="M 1 1.5 L 8.5 5 L 1 8.5 Z" class="k-arrow-line"/>
+    </marker>
+    <marker id="arch-arr-start" viewBox="0 0 10 10" refX="1.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto">
+      <path d="M 9 1.5 L 1.5 5 L 9 8.5 Z" class="k-arrow-line"/>
+    </marker>
+    <marker id="arch-core-end" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto">
+      <path d="M 1 1.5 L 8.5 5 L 1 8.5 Z" class="k-arrow-core"/>
+    </marker>
+    <marker id="arch-core-start" viewBox="0 0 10 10" refX="1.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto">
+      <path d="M 9 1.5 L 1.5 5 L 9 8.5 Z" class="k-arrow-core"/>
+    </marker>
+    <marker id="arch-node-end" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto">
+      <path d="M 1 1.5 L 8.5 5 L 1 8.5 Z" class="k-arrow-node"/>
+    </marker>
+    <marker id="arch-node-start" viewBox="0 0 10 10" refX="1.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto">
+      <path d="M 9 1.5 L 1.5 5 L 9 8.5 Z" class="k-arrow-node"/>
+    </marker>
+    <marker id="arch-space-end" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto">
+      <path d="M 1 1.5 L 8.5 5 L 1 8.5 Z" class="k-arrow-space"/>
+    </marker>
+    <marker id="arch-space-start" viewBox="0 0 10 10" refX="1.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto">
+      <path d="M 9 1.5 L 1.5 5 L 9 8.5 Z" class="k-arrow-space"/>
+    </marker>
   </defs>
 
-  <!-- Solid light outer card (crisp on GitHub light & dark themes) -->
-  <rect x="6" y="6" width="1588" height="948" rx="16" fill="#ffffff" stroke="#cbd5e1" stroke-width="1.5"/>
+  <!-- Subtle spatial anchors (no framing boxes) -->
+  <text x="12" y="20" class="k-mono k-muted" font-size="11" font-weight="600" letter-spacing="0.06em">WORKSTATION</text>
+  <text x="316" y="20" text-anchor="end" class="k-sans k-muted" font-size="10.5">macOS / Linux</text>
+  <line x1="12" y1="28" x2="316" y2="28" class="k-hairline" stroke-width="1"/>
 
-  <!-- Header banner -->
-  <text x="32" y="42" class="sans title">Kleya Modular Architecture</text>
-  <text x="32" y="63" class="sans subtitle">Process &amp; dependency isolation across Core, Tier 1 capabilities, and Tier 2 plugins · Zero SSH · Post-quantum hybrid security</text>
+  <text x="604" y="20" class="k-mono k-muted" font-size="11" font-weight="600" letter-spacing="0.06em">REMOTE NODE</text>
+  <text x="904" y="20" text-anchor="end" class="k-sans k-muted" font-size="10.5">EC2 · Bare-Metal · Mac</text>
+  <line x1="604" y1="28" x2="904" y2="28" class="k-hairline" stroke-width="1"/>
 
-  <!-- Header posture pills -->
-  <g transform="translate(950, 26)">
-    <rect x="0" y="0" width="182" height="28" rx="14" fill="#f0fdfa" stroke="#99f6e4" stroke-width="1.2"/>
-    <text x="91" y="18" text-anchor="middle" class="mono" font-size="10" font-weight="600" fill="#0f766e">iroh 1.7 · 1 Endpoint/host</text>
+  <!-- =================================================================== -->
+  <!-- ROW 1: TIER 2 SHORT-LIVED PLUGINS (dashed bevels) & CLOUD APIS      -->
+  <!-- =================================================================== -->
 
-    <rect x="192" y="0" width="250" height="28" rx="14" fill="#fef3c7" stroke="#fcd34d" stroke-width="1.2"/>
-    <text x="317" y="18" text-anchor="middle" class="mono" font-size="10" font-weight="600" fill="#92400e">PQC: Ed25519+ML-DSA-65 · ML-KEM-768</text>
+  <!-- kleya-auth-* -->
+  <polygon points="12,48 134,48 146,60 146,88 134,100 12,100" class="k-surface" stroke-width="1.4" stroke-dasharray="4 3" stroke-linejoin="round"/>
+  <text x="24" y="71" class="k-mono k-ink" font-size="12" font-weight="600">kleya-auth-*</text>
+  <text x="24" y="88" class="k-sans k-muted" font-size="10.5">Session broker</text>
 
-    <rect x="452" y="0" width="174" height="28" rx="14" fill="#f1f5f9" stroke="#cbd5e1" stroke-width="1.2"/>
-    <text x="539" y="18" text-anchor="middle" class="mono" font-size="10" font-weight="600" fill="#334155">0600 AF_UNIX · bin_dir</text>
-  </g>
-  <line x1="24" y1="78" x2="1576" y2="78" stroke="#e2e8f0" stroke-width="1.2"/>
+  <!-- kleya-node-aws -->
+  <polygon points="172,48 304,48 316,60 316,88 304,100 172,100" class="k-node" stroke-width="1.4" stroke-dasharray="4 3" stroke-linejoin="round"/>
+  <text x="184" y="71" class="k-mono k-node-text" font-size="12" font-weight="600">kleya-node-aws</text>
+  <text x="184" y="88" class="k-sans k-muted" font-size="10.5">EC2 launch · KMS seal</text>
 
-  <!-- ===================================================================== -->
-  <!-- HOST CONTAINERS                                                       -->
-  <!-- ===================================================================== -->
+  <!-- Cloud APIs (geometric cloud silhouette) -->
+  <path d="M 404,102 C 383,102 380,76 398,66 C 394,45 418,34 438,44 C 451,28 486,28 499,44 C 520,35 544,47 540,66 C 558,76 555,102 534,102 Z"
+        class="k-surface" stroke-width="1.5" stroke-linejoin="round"/>
+  <text x="469" y="70" text-anchor="middle" class="k-sans k-ink" font-size="12.5" font-weight="600">Cloud APIs</text>
+  <text x="469" y="87" text-anchor="middle" class="k-mono k-muted" font-size="10.5">EC2 · IAM · KMS</text>
 
-  <!-- Left Container: Operator Workstation -->
-  <g>
-    <rect x="24" y="94" width="580" height="712" rx="14" fill="#f8fafc" stroke="#cbd5e1" stroke-width="1.5"/>
-    <path d="M 38 94 H 590 A 14 14 0 0 1 604 108 V 126 H 24 V 108 A 14 14 0 0 1 38 94 Z" fill="#f1f5f9"/>
-    <line x1="24" y1="126" x2="604" y2="126" stroke="#cbd5e1" stroke-width="1"/>
-    <text x="42" y="114" class="sans zone-title">OPERATOR WORKSTATION</text>
-    <text x="586" y="114" text-anchor="end" class="sans zone-meta">macOS / Linux · auto-start &amp; 15m idle exit</text>
-  </g>
+  <!-- kleya-enroll-aws -->
+  <polygon points="604,48 746,48 758,60 758,88 746,100 604,100" class="k-core" stroke-width="1.4" stroke-dasharray="4 3" stroke-linejoin="round"/>
+  <text x="616" y="71" class="k-mono k-core-text" font-size="12" font-weight="600">kleya-enroll-aws</text>
+  <text x="616" y="88" class="k-sans k-muted" font-size="10.5">Boot IMDSv2 + decrypt</text>
 
-  <!-- Right Container: Remote Compute Node -->
-  <g>
-    <rect x="996" y="94" width="580" height="712" rx="14" fill="#f8fafc" stroke="#cbd5e1" stroke-width="1.5"/>
-    <path d="M 1010 94 H 1562 A 14 14 0 0 1 1576 108 V 126 H 996 V 108 A 14 14 0 0 1 1010 94 Z" fill="#f1f5f9"/>
-    <line x1="996" y1="126" x2="1576" y2="126" stroke="#cbd5e1" stroke-width="1"/>
-    <text x="1014" y="114" class="sans zone-title">REMOTE COMPUTE NODE</text>
-    <text x="1558" y="114" text-anchor="end" class="sans zone-meta">EC2 / Bare-Metal / Linux · systemd units · 0 SSH</text>
-  </g>
+  <!-- =================================================================== -->
+  <!-- ROW 2: CLI, CORE DAEMONS (chamfered octagons), & NODES DAEMON       -->
+  <!-- =================================================================== -->
 
-  <!-- ===================================================================== -->
-  <!-- CENTER INFRASTRUCTURE & WAN MESH                                      -->
-  <!-- ===================================================================== -->
+  <!-- kleya CLI -->
+  <rect x="12" y="176" width="136" height="78" rx="4" class="k-surface" stroke-width="1.5"/>
+  <path d="M 42,195 L 48,199.5 L 42,204 M 51,204 L 58,204" class="k-line" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/>
+  <text x="65" y="204" class="k-mono k-ink" font-size="13.5" font-weight="700">kleya</text>
+  <text x="80" y="224" text-anchor="middle" class="k-sans k-muted" font-size="10.5">CLI &amp; root keyring</text>
+  <text x="80" y="240" text-anchor="middle" class="k-mono k-muted" font-size="9">0 iroh · 0 cloud SDKs</text>
 
-  <!-- Center-Top: Cloud Compute APIs (Cloud Shape) -->
-  <g filter="url(#shadow-sm)">
-    <path d="M 704 224
-             C 672 224, 666 184, 692 166
-             C 686 134, 718 114, 748 126
-             C 766 100, 824 100, 844 126
-             C 876 114, 910 136, 904 166
-             C 932 184, 926 224, 892 224 Z"
-          fill="url(#cloud-bg)" stroke="#0284c7" stroke-width="2" stroke-linejoin="round"/>
-    <text x="800" y="156" text-anchor="middle" class="sans" font-size="13" font-weight="700" fill="#0c4a6e">Cloud Compute APIs</text>
-    <text x="800" y="176" text-anchor="middle" class="sans" font-size="10.5" font-weight="600" fill="#0369a1">AWS EC2 / SSM / IAM / KMS, …</text>
-    <text x="800" y="196" text-anchor="middle" class="sans" font-size="9.8" fill="#475569">Provisioning · IMDSv2 · KMS Seal/Decrypt</text>
-  </g>
+  <!-- Workstation kleyad (Core octagon) -->
+  <polygon points="196,170 306,170 316,180 316,250 306,260 196,260 186,250 186,180"
+           class="k-core" stroke-width="1.6" stroke-linejoin="round"/>
+  <text x="251" y="199" text-anchor="middle" class="k-mono k-core-text" font-size="14" font-weight="700">kleyad</text>
+  <text x="251" y="218" text-anchor="middle" class="k-sans k-ink" font-size="11">Core · iroh 1.7</text>
+  <text x="251" y="235" text-anchor="middle" class="k-mono k-muted" font-size="9.5">Ed25519 + ML-DSA-65</text>
+  <text x="251" y="249" text-anchor="middle" class="k-sans k-muted" font-size="9.5">ALPN router</text>
 
-  <!-- Center-Middle: Dashed WAN Band (iroh QUIC P2P / Relay Mesh) -->
-  <g>
-    <rect x="618" y="262" width="364" height="228" rx="14" fill="#f0fdfa" fill-opacity="0.72" stroke="#0d9488" stroke-width="1.8" stroke-dasharray="7 5"/>
-    <text x="800" y="286" text-anchor="middle" class="sans" font-size="12.5" font-weight="700" fill="#115e59">iroh QUIC P2P / Relay Mesh</text>
-    <text x="800" y="303" text-anchor="middle" class="sans" font-size="10" fill="#0f766e">Direct UDP NAT traversal · Relay fallback · Outbound only</text>
-    <text x="800" y="476" text-anchor="middle" class="sans" font-size="9.5" font-weight="600" fill="#0f766e">Held-dial fairness · QUIC Retry · Zero inbound ports</text>
-  </g>
+  <!-- Remote kleyad (Core octagon) -->
+  <polygon points="614,170 724,170 734,180 734,250 724,260 614,260 604,250 604,180"
+           class="k-core" stroke-width="1.6" stroke-linejoin="round"/>
+  <text x="669" y="199" text-anchor="middle" class="k-mono k-core-text" font-size="14" font-weight="700">kleyad</text>
+  <text x="669" y="218" text-anchor="middle" class="k-sans k-ink" font-size="11">Core · iroh 1.7</text>
+  <text x="669" y="235" text-anchor="middle" class="k-mono k-muted" font-size="9.5">--system-node</text>
+  <text x="669" y="249" text-anchor="middle" class="k-sans k-muted" font-size="9.5">0 cloud SDKs</text>
 
-  <!-- Center-Bottom: S3 / R2 / Tigris / MinIO (Cylinder) -->
-  <g filter="url(#shadow-sm)">
-    <!-- Cylinder body -->
-    <path d="M 696 570 L 696 692 A 104 20 0 0 0 904 692 L 904 570 Z" fill="url(#s3-body)" stroke="#d97706" stroke-width="2"/>
-    <!-- Top ellipse -->
-    <ellipse cx="800" cy="570" rx="104" ry="20" fill="url(#s3-top)" stroke="#d97706" stroke-width="2"/>
-    <!-- Subtle inner ridge -->
-    <path d="M 696 588 A 104 18 0 0 0 904 588" fill="none" stroke="#f59e0b" stroke-width="1" stroke-opacity="0.45"/>
-    <text x="800" y="616" text-anchor="middle" class="sans" font-size="13" font-weight="700" fill="#78350f">S3 / R2 / Tigris / MinIO</text>
-    <text x="800" y="636" text-anchor="middle" class="mono" font-size="10" font-weight="600" fill="#92400e">Encrypted .spack / .snap</text>
-    <text x="800" y="655" text-anchor="middle" class="sans" font-size="10" fill="#78350f">CAS leases · Sealed manifests</text>
-    <text x="800" y="674" text-anchor="middle" class="sans" font-size="9.5" fill="#92400e">ChaCha20-Poly1305 + BLAKE3</text>
-  </g>
+  <!-- Remote kleya-noded (Nodes capability — Blue) -->
+  <rect x="774" y="176" width="130" height="78" rx="10" class="k-node" stroke-width="1.6"/>
+  <text x="839" y="201" text-anchor="middle" class="k-mono k-node-text" font-size="13.5" font-weight="700">kleya-noded</text>
+  <text x="839" y="220" text-anchor="middle" class="k-sans k-ink" font-size="11">PTY · exec · copy</text>
+  <text x="839" y="238" text-anchor="middle" class="k-sans k-muted" font-size="10">RemoteMachine &amp; jobs</text>
 
-  <!-- ===================================================================== -->
-  <!-- OPERATOR WORKSTATION COMPONENTS                                       -->
-  <!-- ===================================================================== -->
+  <!-- =================================================================== -->
+  <!-- ROW 3: SPACES DAEMONS (Green) & S3 STORAGE (Cylinder)               -->
+  <!-- =================================================================== -->
 
-  <!-- Tier 2 Plugin: kleya-auth-<name> (Chamfered / Beveled Cartridge Badge) -->
-  <g filter="url(#shadow-sm)">
-    <polygon points="40,144 252,144 268,160 268,202 252,218 40,218" fill="#fff7ed" stroke="#ea580c" stroke-width="1.8"/>
-    <rect x="40" y="144" width="7" height="74" fill="#ea580c"/>
-    <text x="58" y="161" class="sans node-tag" fill="#c2410c">TIER 2 PLUGIN · AUTH</text>
-    <text x="58" y="180" class="mono" font-size="13.5" font-weight="700" fill="#7c2d12">kleya-auth-&lt;name&gt;</text>
-    <text x="58" y="198" class="sans node-body">External session credential providers</text>
-    <text x="58" y="211" class="sans" font-size="9.2" fill="#9a3412">Two-phase CLI · 128 KiB cap · 30s timeout</text>
-  </g>
+  <!-- Workstation kleya-spaced -->
+  <rect x="182" y="322" width="134" height="68" rx="10" class="k-space" stroke-width="1.6"/>
+  <text x="249" y="346" text-anchor="middle" class="k-mono k-space-text" font-size="13.5" font-weight="700">kleya-spaced</text>
+  <text x="249" y="364" text-anchor="middle" class="k-sans k-ink" font-size="11">Spaces daemon</text>
+  <text x="249" y="379" text-anchor="middle" class="k-mono k-muted" font-size="9.5">redb · FastCDC</text>
 
-  <!-- Tier 2 Plugin: kleya-node-aws / kleya-node-<p> (Chamfered / Beveled Cartridge Badge) -->
-  <g filter="url(#shadow-sm)">
-    <polygon points="332,144 570,144 586,160 586,206 570,222 332,222" fill="#fff7ed" stroke="#ea580c" stroke-width="1.8"/>
-    <rect x="332" y="144" width="7" height="78" fill="#ea580c"/>
-    <text x="350" y="161" class="sans node-tag" fill="#c2410c">TIER 2 PLUGIN · COMPUTE</text>
-    <text x="350" y="180" class="mono" font-size="13" font-weight="700" fill="#7c2d12">kleya-node-aws <tspan font-size="10" font-weight="500" fill="#9a3412">(kleya-node-&lt;p&gt;)</tspan></text>
-    <text x="350" y="198" class="sans node-body">EC2 launch, 0-ingress SG, EBS, KMS seal</text>
-    <text x="350" y="213" class="sans" font-size="9.2" fill="#9a3412">Provisioning creds isolated in subprocess</text>
-  </g>
+  <!-- S3-compatible Object Storage Cylinder -->
+  <path d="M 402,324 L 402,384 A 58,12 0 0 0 518,384 L 518,324 Z" class="k-surface" stroke-width="1.5"/>
+  <ellipse cx="460" cy="324" rx="58" ry="12" class="k-surface" stroke-width="1.5"/>
+  <text x="460" y="354" text-anchor="middle" class="k-sans k-ink" font-size="12" font-weight="600">S3 / R2 / Tigris</text>
+  <text x="460" y="370" text-anchor="middle" class="k-mono k-muted" font-size="9.5">Encrypted .spack</text>
+  <text x="460" y="384" text-anchor="middle" class="k-sans k-muted" font-size="9.5">.snap &amp; leases</text>
 
-  <!-- Unified CLI: kleya (Rounded Terminal Card with Indigo Header Bar) -->
-  <g filter="url(#shadow-md)">
-    <rect x="40" y="288" width="234" height="172" rx="10" fill="#eef2ff" stroke="#4f46e5" stroke-width="2"/>
-    <path d="M 50 288 H 264 A 10 10 0 0 1 274 298 V 318 H 40 V 298 A 10 10 0 0 1 50 288 Z" fill="url(#cli-header)"/>
-    <!-- Terminal window dots -->
-    <circle cx="56" cy="303" r="3.5" fill="#818cf8"/>
-    <circle cx="68" cy="303" r="3.5" fill="#a5b4fc"/>
-    <circle cx="80" cy="303" r="3.5" fill="#c7d2fe"/>
-    <text x="94" y="307" class="mono" font-size="12" font-weight="700" fill="#ffffff">kleya</text>
-    <text x="262" y="307" text-anchor="end" class="sans" font-size="9.5" font-weight="600" fill="#c7d2fe">UNIFIED CLI</text>
+  <!-- Remote kleya-spaced -->
+  <rect x="604" y="322" width="134" height="68" rx="10" class="k-space" stroke-width="1.6"/>
+  <text x="671" y="346" text-anchor="middle" class="k-mono k-space-text" font-size="13.5" font-weight="700">kleya-spaced</text>
+  <text x="671" y="364" text-anchor="middle" class="k-sans k-ink" font-size="11">Spaces daemon</text>
+  <text x="671" y="379" text-anchor="middle" class="k-mono k-muted" font-size="9.5">redb · FastCDC</text>
 
-    <text x="54" y="340" class="sans node-body-b">Human &amp; agent UX</text>
-    <text x="54" y="357" class="sans node-body">Auth/consent (<tspan class="mono" font-size="9.8" fill="#3730a3">kleya-auth-aws</tspan>)</text>
-    <text x="54" y="374" class="sans node-body">Cross-capability orchestrator</text>
-    <text x="54" y="391" class="sans node-body">Unlocks keyring · mints SpaceGrant</text>
-    <text x="54" y="408" class="sans node-body">Zeroizes root keys in memory</text>
+  <!-- =================================================================== -->
+  <!-- ROW 4: OWNER-ONLY LOOPBACK NFSV3 MOUNTS (Green stadium pills)       -->
+  <!-- =================================================================== -->
 
-    <rect x="52" y="422" width="210" height="26" rx="6" fill="#e0e7ff" stroke="#a5b4fc" stroke-width="1"/>
-    <text x="157" y="439" text-anchor="middle" class="mono" font-size="9.5" font-weight="700" fill="#312e81">0 iroh · 0 compute · 0 S3/NFS</text>
-  </g>
+  <rect x="172" y="432" width="154" height="38" rx="19" class="k-space" stroke-width="1.5"/>
+  <text x="249" y="449" text-anchor="middle" class="k-mono k-space-text" font-size="11.5" font-weight="600">~/space/&lt;name&gt;</text>
+  <text x="249" y="463" text-anchor="middle" class="k-sans k-muted" font-size="9.5">Owner-only loopback NFSv3</text>
 
-  <!-- Core Daemon (Workstation): kleyad (Bold Chamfered Octagon Hub) -->
-  <g filter="url(#shadow-md)">
-    <polygon points="394,290 564,290 586,312 586,438 564,460 394,460 372,438 372,312"
-             fill="url(#core-bg)" stroke="#0f766e" stroke-width="2.4" stroke-linejoin="round"/>
-    <!-- Inner amber/teal hub ring -->
-    <polygon points="397,296 561,296 580,315 580,435 561,454 397,454 378,435 378,315"
-             fill="none" stroke="#d97706" stroke-width="1.2" stroke-opacity="0.7" stroke-linejoin="round"/>
-    <rect x="424" y="304" width="110" height="18" rx="9" fill="#fef3c7" stroke="#f59e0b" stroke-width="1"/>
-    <text x="479" y="316" text-anchor="middle" class="sans node-tag" fill="#92400e">CORE DAEMON</text>
-    <text x="479" y="340" text-anchor="middle" class="mono" font-size="16" font-weight="700" fill="#134e4a">kleyad</text>
-    <text x="479" y="361" text-anchor="middle" class="sans node-body-b">Single iroh 1.7 Endpoint</text>
-    <text x="479" y="378" text-anchor="middle" class="mono" font-size="9.8" fill="#0f766e">Ed25519 + ML-DSA-65</text>
-    <text x="479" y="394" text-anchor="middle" class="mono" font-size="9.8" fill="#0f766e">ML-KEM-768 + BLAKE3-XOF</text>
-    <text x="479" y="412" text-anchor="middle" class="sans node-body">ALPN router &amp; stream bridge</text>
-    <text x="479" y="432" text-anchor="middle" class="mono" font-size="9.5" font-weight="700" fill="#92400e">0 cloud SDKs · 0 S3/NFS</text>
-  </g>
+  <rect x="594" y="432" width="154" height="38" rx="19" class="k-space" stroke-width="1.5"/>
+  <text x="671" y="449" text-anchor="middle" class="k-mono k-space-text" font-size="11.5" font-weight="600">~/space/&lt;name&gt;</text>
+  <text x="671" y="463" text-anchor="middle" class="k-sans k-muted" font-size="9.5">Owner-only loopback NFSv3</text>
 
-  <!-- Tier 1 Capability (Workstation): kleya-spaced (Double-Bordered Notched Daemon Block) -->
-  <g filter="url(#shadow-sm)">
-    <!-- Outer notched block -->
-    <polygon points="326,530 572,530 586,544 586,662 340,662 326,648"
-             fill="#f5f3ff" stroke="#7c3aed" stroke-width="2" stroke-linejoin="round"/>
-    <!-- Inner double border -->
-    <polygon points="332,536 569,536 580,547 580,656 343,656 332,645"
-             fill="none" stroke="#a78bfa" stroke-width="1.2" stroke-linejoin="round"/>
-    <text x="344" y="553" class="sans node-tag" fill="#6d28d9">TIER 1 · SPACES DAEMON (OPT. LOCAL)</text>
-    <text x="344" y="574" class="mono" font-size="15" font-weight="700" fill="#4c1d95">kleya-spaced</text>
-    <text x="344" y="593" class="sans node-body">Owner-only NFSv3 (0 FUSE) · FastCDC</text>
-    <text x="344" y="610" class="sans node-body"><tspan class="mono" font-size="9.8" fill="#5b21b6">redb</tspan> metadata · S3 <tspan class="mono" font-size="9.8" fill="#5b21b6">.spack</tspan> packlets</text>
-    <text x="344" y="627" class="sans node-body">e2e PQC (<tspan class="mono" font-size="9.5" fill="#5b21b6">ML-KEM-768 + ChaCha20</tspan>)</text>
-    <text x="344" y="644" class="sans" font-size="9.2" fill="#6d28d9">Exclusive workspace leases · PQ commit sign</text>
-  </g>
+  <!-- =================================================================== -->
+  <!-- CONNECTIONS & SEMANTIC FLOWS                                        -->
+  <!-- =================================================================== -->
 
-  <!-- OS Interface (Workstation): Owner-only loopback NFSv3 Pill -->
-  <g filter="url(#shadow-sm)">
-    <rect x="306" y="720" width="280" height="64" rx="32" fill="#f1f5f9" stroke="#6d28d9" stroke-width="1.8"/>
-    <circle cx="332" cy="752" r="9" fill="#ede9fe" stroke="#7c3aed" stroke-width="1.5"/>
-    <circle cx="332" cy="752" r="3.5" fill="#7c3aed"/>
-    <text x="352" y="746" class="sans" font-size="11.5" font-weight="700" fill="#1e293b">Owner-only loopback NFSv3</text>
-    <text x="352" y="764" class="mono" font-size="9.8" fill="#475569">~/space/&lt;name&gt; · jj / git / agents</text>
-  </g>
+  <!-- kleya <-> kleya-auth-* -->
+  <line x1="64" y1="174" x2="64" y2="103" class="k-line" stroke-width="1.4" stroke-dasharray="4 3" marker-start="url(#arch-arr-start)" marker-end="url(#arch-arr-end)"/>
+  <text x="64" y="128" text-anchor="middle" class="k-mono k-muted k-halo" font-size="9.8">describe / issue</text>
 
-  <!-- ===================================================================== -->
-  <!-- REMOTE COMPUTE NODE COMPONENTS                                        -->
-  <!-- ===================================================================== -->
+  <!-- kleya <-> kleya-node-aws -->
+  <path d="M 128,174 L 128,148 L 244,148 L 244,103" class="k-line-node" stroke-width="1.4" stroke-dasharray="4 3" stroke-linejoin="round" marker-start="url(#arch-node-start)" marker-end="url(#arch-node-end)"/>
+  <text x="216" y="142" text-anchor="middle" class="k-mono k-node-text k-halo" font-size="9.8">node-provider/v1</text>
 
-  <!-- Tier 2 Plugin (Remote): kleya-enroll-aws (Chamfered / Beveled Cartridge Badge) -->
-  <g filter="url(#shadow-sm)">
-    <polygon points="1014,144 1228,144 1244,160 1244,206 1228,222 1014,222" fill="#fff7ed" stroke="#ea580c" stroke-width="1.8"/>
-    <rect x="1014" y="144" width="7" height="78" fill="#ea580c"/>
-    <text x="1032" y="161" class="sans node-tag" fill="#c2410c">TIER 2 PLUGIN · ENROLLMENT (OPT.)</text>
-    <text x="1032" y="180" class="mono" font-size="13" font-weight="700" fill="#7c2d12">kleya-enroll-aws</text>
-    <text x="1032" y="198" class="sans node-body">One-shot secret decrypt on first boot</text>
-    <text x="1032" y="213" class="sans" font-size="9.2" fill="#9a3412">Links only IMDSv2 + KMS Decrypt · 64 KiB</text>
-  </g>
+  <!-- kleya-node-aws -> Cloud APIs -->
+  <line x1="319" y1="74" x2="386" y2="74" class="k-line-node" stroke-width="1.5" marker-end="url(#arch-node-end)"/>
+  <text x="352" y="67" text-anchor="middle" class="k-sans k-muted k-halo" font-size="10">launch</text>
 
-  <!-- Remote Hardening Posture Summary Box (Top-Right of Remote Node) -->
-  <g>
-    <rect x="1326" y="144" width="232" height="78" rx="10" fill="#ffffff" stroke="#cbd5e1" stroke-width="1.3" stroke-dasharray="4 3"/>
-    <text x="1340" y="163" class="sans node-tag" fill="#475569">NODE SECURITY POSTURE</text>
-    <text x="1340" y="181" class="sans node-body">• Zero-ingress <tspan class="mono" font-size="9.5" fill="#0f172a">kleya-service</tspan> SG</text>
-    <text x="1340" y="197" class="sans node-body">• <tspan class="mono" font-size="9.5" fill="#0f172a">ssh/sshd</tspan> masked · port 22 closed</text>
-    <text x="1340" y="213" class="sans node-body">• IMDSv2 required · Encrypted EBS</text>
-  </g>
+  <!-- kleya-enroll-aws -> Cloud APIs -->
+  <line x1="601" y1="74" x2="550" y2="74" class="k-line-core" stroke-width="1.5" marker-end="url(#arch-core-end)"/>
+  <text x="576" y="67" text-anchor="middle" class="k-sans k-muted k-halo" font-size="10">decrypt</text>
 
-  <!-- Core Daemon (Remote): kleyad (Bold Chamfered Octagon Hub) -->
-  <g filter="url(#shadow-md)">
-    <polygon points="1036,290 1206,290 1228,312 1228,438 1206,460 1036,460 1014,438 1014,312"
-             fill="url(#core-bg)" stroke="#0f766e" stroke-width="2.4" stroke-linejoin="round"/>
-    <!-- Inner amber/teal hub ring -->
-    <polygon points="1039,296 1203,296 1222,315 1222,435 1203,454 1039,454 1020,435 1020,315"
-             fill="none" stroke="#d97706" stroke-width="1.2" stroke-opacity="0.7" stroke-linejoin="round"/>
-    <rect x="1066" y="304" width="110" height="18" rx="9" fill="#fef3c7" stroke="#f59e0b" stroke-width="1"/>
-    <text x="1121" y="316" text-anchor="middle" class="sans node-tag" fill="#92400e">CORE DAEMON</text>
-    <text x="1121" y="340" text-anchor="middle" class="mono" font-size="16" font-weight="700" fill="#134e4a">kleyad</text>
-    <text x="1121" y="361" text-anchor="middle" class="sans node-body-b">Single iroh 1.7 Endpoint</text>
-    <text x="1121" y="378" text-anchor="middle" class="mono" font-size="9.8" fill="#0f766e">Ed25519 + ML-DSA-65</text>
-    <text x="1121" y="394" text-anchor="middle" class="mono" font-size="9.8" fill="#0f766e">ML-KEM-768 + BLAKE3-XOF</text>
-    <text x="1121" y="412" text-anchor="middle" class="sans node-body">ALPN router · --system-node</text>
-    <text x="1121" y="432" text-anchor="middle" class="mono" font-size="9.5" font-weight="700" fill="#92400e">0 cloud SDKs · 0 S3/NFS</text>
-  </g>
+  <!-- Remote kleyad <-> kleya-enroll-aws -->
+  <line x1="669" y1="168" x2="669" y2="103" class="k-line-core" stroke-width="1.4" stroke-dasharray="4 3" marker-start="url(#arch-core-start)" marker-end="url(#arch-core-end)"/>
+  <text x="669" y="139" text-anchor="middle" class="k-mono k-core-text k-halo" font-size="10">enroll-provider/v1</text>
 
-  <!-- Tier 1 Capability (Remote): kleya-noded (Double-Bordered Notched Daemon Block, Green) -->
-  <g filter="url(#shadow-sm)">
-    <polygon points="1326,288 1544,288 1558,302 1558,462 1340,462 1326,448"
-             fill="#ecfdf5" stroke="#059669" stroke-width="2" stroke-linejoin="round"/>
-    <polygon points="1332,294 1541,294 1552,305 1552,456 1343,456 1332,445"
-             fill="none" stroke="#34d399" stroke-width="1.2" stroke-linejoin="round"/>
-    <text x="1344" y="313" class="sans node-tag" fill="#047857">TIER 1 · NODES EXECUTION</text>
-    <text x="1344" y="335" class="mono" font-size="15" font-weight="700" fill="#064e3b">kleya-noded</text>
-    <text x="1344" y="357" class="sans node-body">PTY / pipes · exec &amp; harness</text>
-    <text x="1344" y="375" class="sans node-body"><tspan class="mono" font-size="9.8" fill="#065f46">RemoteMachine</tspan> / <tspan class="mono" font-size="9.8" fill="#065f46">RemoteJob</tspan></text>
-    <text x="1344" y="393" class="sans node-body">Resumable BLAKE3 file copy</text>
-    <text x="1344" y="411" class="sans node-body">External terminal adapters</text>
-    <rect x="1344" y="424" width="194" height="22" rx="5" fill="#d1fae5" stroke="#6ee7b7" stroke-width="1"/>
-    <text x="1441" y="438.5" text-anchor="middle" class="mono" font-size="9.3" font-weight="600" fill="#065f46">kleya-noded.service (isolated)</text>
-  </g>
+  <!-- kleya <-> Workstation kleyad -->
+  <line x1="151" y1="215" x2="183" y2="215" class="k-line" stroke-width="1.6" marker-start="url(#arch-arr-start)" marker-end="url(#arch-arr-end)"/>
+  <text x="167" y="207" text-anchor="middle" class="k-mono k-muted k-halo" font-size="9.5">IPC</text>
 
-  <!-- Tier 1 Capability (Remote): kleya-spaced (Double-Bordered Notched Daemon Block, Violet) -->
-  <g filter="url(#shadow-sm)">
-    <polygon points="1014,530 1260,530 1274,544 1274,662 1028,662 1014,648"
-             fill="#f5f3ff" stroke="#7c3aed" stroke-width="2" stroke-linejoin="round"/>
-    <polygon points="1020,536 1257,536 1268,547 1268,656 1031,656 1020,645"
-             fill="none" stroke="#a78bfa" stroke-width="1.2" stroke-linejoin="round"/>
-    <text x="1032" y="553" class="sans node-tag" fill="#6d28d9">TIER 1 · SPACES DAEMON (OPT.)</text>
-    <text x="1032" y="574" class="mono" font-size="15" font-weight="700" fill="#4c1d95">kleya-spaced</text>
-    <text x="1032" y="593" class="sans node-body">Owner-only NFSv3 (0 FUSE) · FastCDC</text>
-    <text x="1032" y="610" class="sans node-body"><tspan class="mono" font-size="9.8" fill="#5b21b6">redb</tspan> metadata · S3 <tspan class="mono" font-size="9.8" fill="#5b21b6">.spack</tspan> packlets</text>
-    <text x="1032" y="627" class="sans node-body">e2e PQC (<tspan class="mono" font-size="9.5" fill="#5b21b6">ML-KEM-768 + ChaCha20</tspan>)</text>
-    <text x="1032" y="644" class="sans" font-size="9.2" fill="#6d28d9">kleya-spaced@.service · survives kleyad restart</text>
-  </g>
+  <!-- Remote kleyad <-> kleya-noded -->
+  <line x1="737" y1="215" x2="771" y2="215" class="k-line" stroke-width="1.6" marker-start="url(#arch-arr-start)" marker-end="url(#arch-arr-end)"/>
+  <text x="754" y="207" text-anchor="middle" class="k-mono k-muted k-halo" font-size="9.5">IPC</text>
 
-  <!-- OS Interface (Remote): Owner-only loopback NFSv3 Pill -->
-  <g filter="url(#shadow-sm)">
-    <rect x="1014" y="720" width="286" height="64" rx="32" fill="#f1f5f9" stroke="#6d28d9" stroke-width="1.8"/>
-    <circle cx="1040" cy="752" r="9" fill="#ede9fe" stroke="#7c3aed" stroke-width="1.5"/>
-    <circle cx="1040" cy="752" r="3.5" fill="#7c3aed"/>
-    <text x="1060" y="746" class="sans" font-size="11.5" font-weight="700" fill="#1e293b">Owner-only loopback NFSv3</text>
-    <text x="1060" y="764" class="mono" font-size="9.5" fill="#475569">/home/ec2-user/space/&lt;name&gt;</text>
-  </g>
+  <!-- WAN iroh QUIC tunnels (3 isolated per-ALPN connections, zero framing box) -->
+  <text x="460" y="158" text-anchor="middle" class="k-sans k-muted" font-size="10.5">Outbound iroh QUIC · direct UDP or relay · zero SSH</text>
 
-  <!-- ===================================================================== -->
-  <!-- DIRECTIONAL INTERACTIONS & PROTOCOL LABELS                            -->
-  <!-- ===================================================================== -->
+  <line x1="319" y1="185" x2="601" y2="185" class="k-line-core" stroke-width="1.8" marker-start="url(#arch-core-start)" marker-end="url(#arch-core-end)"/>
+  <text x="460" y="180" text-anchor="middle" class="k-mono k-core-text k-halo" font-size="10" font-weight="600">kleya/core/1 · ML-KEM-768 pairing &amp; control</text>
 
-  <!-- 1. Workstation: kleya <-> kleya-auth-<name> (describe / issue) -->
-  <line x1="142" y1="286" x2="142" y2="220" stroke="#c2410c" stroke-width="1.8" marker-start="url(#arr-coral-start)" marker-end="url(#arr-coral-end)"/>
-  <rect x="86" y="242" width="112" height="20" rx="10" fill="#fff7ed" stroke="#fdba74" stroke-width="1"/>
-  <text x="142" y="255.5" text-anchor="middle" class="mono edge-mono" fill="#9a3412">describe / issue</text>
+  <line x1="319" y1="215" x2="601" y2="215" class="k-line-node" stroke-width="1.8" marker-start="url(#arch-node-start)" marker-end="url(#arch-node-end)"/>
+  <text x="460" y="210" text-anchor="middle" class="k-mono k-node-text k-halo" font-size="10" font-weight="600">kleya/node/1 · paired-controller exec</text>
 
-  <!-- 2. Workstation: kleya <-> kleya-node-aws (stdio JSON-RPC node-provider/v1) -->
-  <path d="M 240 286 L 240 252 L 486 252 L 486 224" fill="none" stroke="#c2410c" stroke-width="1.8" stroke-linejoin="round" marker-start="url(#arr-coral-start)" marker-end="url(#arr-coral-end)"/>
-  <rect x="256" y="241" width="214" height="22" rx="11" fill="#fff7ed" stroke="#fdba74" stroke-width="1"/>
-  <text x="363" y="255.5" text-anchor="middle" class="mono edge-mono" fill="#9a3412">stdio JSON-RPC node-provider/v1</text>
+  <line x1="319" y1="245" x2="601" y2="245" class="k-line-space" stroke-width="1.8" marker-start="url(#arch-space-start)" marker-end="url(#arch-space-end)"/>
+  <text x="460" y="240" text-anchor="middle" class="k-mono k-space-text k-halo" font-size="10" font-weight="600">kleya/space/1 · e2e PQ + route_key</text>
 
-  <!-- 3. Workstation: kleya-node-aws -> Cloud Compute APIs -->
-  <line x1="588" y1="184" x2="677" y2="184" stroke="#0369a1" stroke-width="1.8" marker-end="url(#arr-sky-end)"/>
-  <rect x="594" y="148" width="76" height="28" rx="7" fill="#f0f9ff" stroke="#bae6fd" stroke-width="1"/>
-  <text x="632" y="160.5" text-anchor="middle" class="mono" font-size="9" font-weight="600" fill="#0369a1">EC2 / SSM</text>
-  <text x="632" y="171.5" text-anchor="middle" class="mono" font-size="9" font-weight="600" fill="#0369a1">IAM / KMS</text>
+  <!-- kleya -> Workstation kleya-spaced (SpaceGrant) -->
+  <path d="M 79,257 L 79,356 L 179,356" class="k-line-space" stroke-width="1.4" stroke-dasharray="4 3" stroke-linejoin="round" marker-end="url(#arch-space-end)"/>
+  <text x="79" y="314" text-anchor="middle" class="k-mono k-space-text k-halo" font-size="10">SpaceGrant</text>
+  <text x="79" y="328" text-anchor="middle" class="k-sans k-muted k-halo" font-size="9.5">ML-KEM-768 subkeys</text>
 
-  <!-- 4. Workstation: kleya <-> kleyad (0600 AF_UNIX IPC v1) -->
-  <line x1="276" y1="375" x2="370" y2="375" stroke="#334155" stroke-width="2" marker-start="url(#arr-slate-start)" marker-end="url(#arr-slate-end)"/>
-  <rect x="277" y="338" width="92" height="28" rx="7" fill="#ffffff" stroke="#cbd5e1" stroke-width="1"/>
-  <text x="323" y="350.5" text-anchor="middle" class="mono" font-size="9.2" font-weight="700" fill="#1e293b">0600 AF_UNIX</text>
-  <text x="323" y="361.5" text-anchor="middle" class="mono" font-size="9.2" font-weight="600" fill="#475569">IPC v1</text>
-  <text x="323" y="392" text-anchor="middle" class="mono" font-size="8.6" fill="#64748b">kleyad.sock</text>
+  <!-- Workstation kleyad <-> kleya-spaced -->
+  <line x1="249" y1="263" x2="249" y2="319" class="k-line" stroke-width="1.6" marker-start="url(#arch-arr-start)" marker-end="url(#arch-arr-end)"/>
+  <text x="249" y="294" text-anchor="middle" class="k-mono k-muted k-halo" font-size="9.5">0600 AF_UNIX</text>
 
-  <!-- 5. Workstation: kleya -> kleya-spaced (caps/spaces/*.sock · SpaceGrant) -->
-  <path d="M 157 462 L 157 596 L 324 596" fill="none" stroke="#6d28d9" stroke-width="1.6" stroke-dasharray="5 3" stroke-linejoin="round" marker-end="url(#arr-violet-end)"/>
-  <rect x="50" y="514" width="214" height="34" rx="8" fill="#f5f3ff" stroke="#c4b5fd" stroke-width="1"/>
-  <text x="157" y="528" text-anchor="middle" class="mono" font-size="9" font-weight="700" fill="#5b21b6">0600 AF_UNIX · caps/spaces/*.sock</text>
-  <text x="157" y="541" text-anchor="middle" class="sans" font-size="9.2" fill="#6d28d9">SpaceGrant (ML-KEM-768 subkeys)</text>
+  <!-- Remote kleyad <-> kleya-spaced -->
+  <line x1="671" y1="263" x2="671" y2="319" class="k-line" stroke-width="1.6" marker-start="url(#arch-arr-start)" marker-end="url(#arch-arr-end)"/>
+  <text x="671" y="294" text-anchor="middle" class="k-mono k-muted k-halo" font-size="9.5">0600 AF_UNIX</text>
 
-  <!-- 6. Workstation: kleyad <-> kleya-spaced (0600 AF_UNIX IPC v1) -->
-  <line x1="479" y1="462" x2="479" y2="528" stroke="#334155" stroke-width="2" marker-start="url(#arr-slate-start)" marker-end="url(#arr-slate-end)"/>
-  <rect x="410" y="484" width="138" height="22" rx="11" fill="#ffffff" stroke="#cbd5e1" stroke-width="1"/>
-  <text x="479" y="498.5" text-anchor="middle" class="mono edge-mono" fill="#1e293b">0600 AF_UNIX IPC v1</text>
+  <!-- kleya-spaced <-> S3 -->
+  <line x1="319" y1="356" x2="399" y2="356" class="k-line-space" stroke-width="1.6" marker-start="url(#arch-space-start)" marker-end="url(#arch-space-end)"/>
+  <text x="359" y="348" text-anchor="middle" class="k-mono k-muted k-halo" font-size="9.5">Range / CAS</text>
 
-  <!-- 7. Workstation: kleya-spaced <-> Loopback NFSv3 -->
-  <line x1="456" y1="664" x2="456" y2="718" stroke="#6d28d9" stroke-width="1.8" marker-start="url(#arr-violet-start)" marker-end="url(#arr-violet-end)"/>
-  <rect x="364" y="680" width="184" height="22" rx="11" fill="#f5f3ff" stroke="#c4b5fd" stroke-width="1"/>
-  <text x="456" y="694.5" text-anchor="middle" class="mono edge-mono" fill="#5b21b6">Owner-only MOUNTv3 + NFSv3</text>
+  <line x1="601" y1="356" x2="521" y2="356" class="k-line-space" stroke-width="1.6" marker-start="url(#arch-space-start)" marker-end="url(#arch-space-end)"/>
+  <text x="561" y="348" text-anchor="middle" class="k-mono k-muted k-halo" font-size="9.5">Range / CAS</text>
 
-  <!-- 8. WAN QUIC Mesh: 3 ALPN channels between Workstation kleyad & Remote kleyad -->
-  <!-- ALPN 1: kleya/core/1 -->
-  <line x1="588" y1="338" x2="1012" y2="338" stroke="#0f766e" stroke-width="2.2" marker-start="url(#arr-teal-start)" marker-end="url(#arr-teal-end)"/>
-  <rect x="694" y="325" width="212" height="26" rx="13" fill="#ffffff" stroke="#0d9488" stroke-width="1.4"/>
-  <text x="800" y="341.5" text-anchor="middle" class="mono" font-size="10.2" font-weight="700" fill="#115e59">ALPN kleya/core/1 (PQC)</text>
+  <!-- kleya-spaced <-> loopback NFSv3 -->
+  <line x1="249" y1="393" x2="249" y2="429" class="k-line-space" stroke-width="1.6" marker-start="url(#arch-space-start)" marker-end="url(#arch-space-end)"/>
+  <line x1="671" y1="393" x2="671" y2="429" class="k-line-space" stroke-width="1.6" marker-start="url(#arch-space-start)" marker-end="url(#arch-space-end)"/>
 
-  <!-- ALPN 2: kleya/node/1 -->
-  <line x1="588" y1="384" x2="1012" y2="384" stroke="#047857" stroke-width="2.2" marker-start="url(#arr-emerald-start)" marker-end="url(#arr-emerald-end)"/>
-  <rect x="664" y="371" width="272" height="26" rx="13" fill="#ffffff" stroke="#10b981" stroke-width="1.4"/>
-  <text x="800" y="387.5" text-anchor="middle" class="mono" font-size="10.2" font-weight="700" fill="#065f46">ALPN kleya/node/1 (paired-controller)</text>
-
-  <!-- ALPN 3: kleya/space/1 -->
-  <line x1="588" y1="430" x2="1012" y2="430" stroke="#6d28d9" stroke-width="2.2" marker-start="url(#arr-violet-start)" marker-end="url(#arr-violet-end)"/>
-  <rect x="632" y="417" width="336" height="26" rx="13" fill="#ffffff" stroke="#8b5cf6" stroke-width="1.4"/>
-  <text x="800" y="433.5" text-anchor="middle" class="mono" font-size="10.2" font-weight="700" fill="#5b21b6">ALPN kleya/space/1 (e2e ML-KEM-768 + route_key)</text>
-
-  <!-- 9. Remote: kleyad <-> kleya-enroll-aws (stdio JSON-RPC enroll-provider/v1) -->
-  <line x1="1121" y1="288" x2="1121" y2="224" stroke="#c2410c" stroke-width="1.8" marker-start="url(#arr-coral-start)" marker-end="url(#arr-coral-end)"/>
-  <rect x="1007" y="245" width="228" height="22" rx="11" fill="#fff7ed" stroke="#fdba74" stroke-width="1"/>
-  <text x="1121" y="259.5" text-anchor="middle" class="mono edge-mono" fill="#9a3412">stdio JSON-RPC enroll-provider/v1</text>
-
-  <!-- 10. Remote: kleya-enroll-aws -> Cloud Compute APIs -->
-  <line x1="1012" y1="184" x2="923" y2="184" stroke="#0369a1" stroke-width="1.8" marker-end="url(#arr-sky-end)"/>
-  <rect x="927" y="148" width="80" height="28" rx="7" fill="#f0f9ff" stroke="#bae6fd" stroke-width="1"/>
-  <text x="967" y="160.5" text-anchor="middle" class="mono" font-size="9" font-weight="600" fill="#0369a1">IMDSv2 +</text>
-  <text x="967" y="171.5" text-anchor="middle" class="mono" font-size="9" font-weight="600" fill="#0369a1">KMS Decrypt</text>
-
-  <!-- 11. Remote: kleyad <-> kleya-noded (0600 AF_UNIX IPC v1) -->
-  <line x1="1230" y1="375" x2="1324" y2="375" stroke="#334155" stroke-width="2" marker-start="url(#arr-slate-start)" marker-end="url(#arr-slate-end)"/>
-  <rect x="1231" y="338" width="92" height="28" rx="7" fill="#ffffff" stroke="#cbd5e1" stroke-width="1"/>
-  <text x="1277" y="350.5" text-anchor="middle" class="mono" font-size="9.2" font-weight="700" fill="#1e293b">0600 AF_UNIX</text>
-  <text x="1277" y="361.5" text-anchor="middle" class="mono" font-size="9.2" font-weight="600" fill="#475569">IPC v1</text>
-  <text x="1277" y="392" text-anchor="middle" class="mono" font-size="8.6" fill="#64748b">streams.sock</text>
-
-  <!-- 12. Remote: kleyad <-> kleya-spaced (0600 AF_UNIX IPC v1) -->
-  <line x1="1121" y1="462" x2="1121" y2="528" stroke="#334155" stroke-width="2" marker-start="url(#arr-slate-start)" marker-end="url(#arr-slate-end)"/>
-  <rect x="1052" y="484" width="138" height="22" rx="11" fill="#ffffff" stroke="#cbd5e1" stroke-width="1"/>
-  <text x="1121" y="498.5" text-anchor="middle" class="mono edge-mono" fill="#1e293b">0600 AF_UNIX IPC v1</text>
-
-  <!-- 13. Remote: kleya-spaced <-> Loopback NFSv3 -->
-  <line x1="1144" y1="664" x2="1144" y2="718" stroke="#6d28d9" stroke-width="1.8" marker-start="url(#arr-violet-start)" marker-end="url(#arr-violet-end)"/>
-  <rect x="1052" y="680" width="184" height="22" rx="11" fill="#f5f3ff" stroke="#c4b5fd" stroke-width="1"/>
-  <text x="1144" y="694.5" text-anchor="middle" class="mono edge-mono" fill="#5b21b6">Owner-only MOUNTv3 + NFSv3</text>
-
-  <!-- 14. Remote: kleya-noded -> Loopback NFSv3 (agents/shells access mounted Space) -->
-  <path d="M 1442 464 L 1442 752 L 1302 752" fill="none" stroke="#047857" stroke-width="1.6" stroke-dasharray="5 3" stroke-linejoin="round" marker-end="url(#arr-emerald-end)"/>
-  <rect x="1360" y="588" width="164" height="34" rx="8" fill="#ecfdf5" stroke="#6ee7b7" stroke-width="1"/>
-  <text x="1442" y="602.5" text-anchor="middle" class="mono" font-size="9.2" font-weight="700" fill="#065f46">PTY / exec / harness</text>
-  <text x="1442" y="615.5" text-anchor="middle" class="sans" font-size="9.2" fill="#047857">jj / git / agents R/W mount</text>
-
-  <!-- 15. S3 Connections: Workstation kleya-spaced <-> S3 & Remote kleya-spaced <-> S3 -->
-  <line x1="588" y1="618" x2="694" y2="618" stroke="#b45309" stroke-width="2" marker-start="url(#arr-amber-start)" marker-end="url(#arr-amber-end)"/>
-  <rect x="593" y="582" width="96" height="28" rx="7" fill="#fffbeb" stroke="#fcd34d" stroke-width="1"/>
-  <text x="641" y="594.5" text-anchor="middle" class="mono" font-size="9.2" font-weight="700" fill="#92400e">S3 If-Match /</text>
-  <text x="641" y="605.5" text-anchor="middle" class="mono" font-size="9.2" font-weight="700" fill="#92400e">Range GET</text>
-
-  <line x1="1012" y1="618" x2="906" y2="618" stroke="#b45309" stroke-width="2" marker-start="url(#arr-amber-start)" marker-end="url(#arr-amber-end)"/>
-  <rect x="911" y="582" width="96" height="28" rx="7" fill="#fffbeb" stroke="#fcd34d" stroke-width="1"/>
-  <text x="959" y="594.5" text-anchor="middle" class="mono" font-size="9.2" font-weight="700" fill="#92400e">S3 If-Match /</text>
-  <text x="959" y="605.5" text-anchor="middle" class="mono" font-size="9.2" font-weight="700" fill="#92400e">Range GET</text>
-
-  <!-- ===================================================================== -->
-  <!-- SHAPE LEGEND BOX                                                      -->
-  <!-- ===================================================================== -->
-  <g transform="translate(24, 826)">
-    <rect x="0" y="0" width="1552" height="108" rx="12" fill="#f8fafc" stroke="#cbd5e1" stroke-width="1.3"/>
-    <text x="20" y="23" class="sans legend-title">SHAPE LEGEND</text>
-    <line x1="18" y1="32" x2="1534" y2="32" stroke="#e2e8f0" stroke-width="1"/>
-
-    <!-- Item 1: Unified CLI -->
-    <g transform="translate(20, 44)">
-      <rect x="0" y="2" width="44" height="34" rx="5" fill="#eef2ff" stroke="#4f46e5" stroke-width="1.6"/>
-      <path d="M 5 2 H 39 A 5 5 0 0 1 44 7 V 13 H 0 V 7 A 5 5 0 0 1 5 2 Z" fill="#3730a3"/>
-      <circle cx="7" cy="7.5" r="1.4" fill="#a5b4fc"/>
-      <circle cx="12" cy="7.5" r="1.4" fill="#c7d2fe"/>
-      <text x="54" y="16" class="sans legend-head">Unified CLI (<tspan class="mono" font-size="10">kleya</tspan>)</text>
-      <text x="54" y="31" class="sans legend-sub">Rounded terminal card · UX, auth,</text>
-      <text x="54" y="43" class="sans legend-sub">orchestrator (0 iroh / compute / S3)</text>
-    </g>
-
-    <!-- Item 2: Core Daemon -->
-    <g transform="translate(274, 44)">
-      <polygon points="9,2 35,2 44,11 44,27 35,36 9,36 0,27 0,11" fill="#ccfbf1" stroke="#0f766e" stroke-width="1.8"/>
-      <polygon points="11,5 33,5 40,12 40,26 33,33 11,33 4,26 4,12" fill="none" stroke="#d97706" stroke-width="1"/>
-      <text x="54" y="16" class="sans legend-head">Core Daemon (<tspan class="mono" font-size="10">kleyad</tspan>)</text>
-      <text x="54" y="31" class="sans legend-sub">Chamfered octagon · 1 iroh Endpoint,</text>
-      <text x="54" y="43" class="sans legend-sub">PQC identity, ALPN router, 0 cloud SDKs</text>
-    </g>
-
-    <!-- Item 3: Tier 1 Capability Daemons -->
-    <g transform="translate(546, 44)">
-      <!-- Mini green + violet notched blocks -->
-      <polygon points="0,2 22,2 27,7 27,36 5,36 0,31" fill="#ecfdf5" stroke="#059669" stroke-width="1.5"/>
-      <polygon points="2.5,4.5 20.5,4.5 24.5,8.5 24.5,33.5 6.5,33.5 2.5,29.5" fill="none" stroke="#34d399" stroke-width="0.9"/>
-      <polygon points="31,2 53,2 58,7 58,36 36,36 31,31" fill="#f5f3ff" stroke="#7c3aed" stroke-width="1.5"/>
-      <polygon points="33.5,4.5 51.5,4.5 55.5,8.5 55.5,33.5 37.5,33.5 33.5,29.5" fill="none" stroke="#a78bfa" stroke-width="0.9"/>
-      <text x="68" y="16" class="sans legend-head">Tier 1 Capability Daemons</text>
-      <text x="68" y="31" class="sans legend-sub">Double-bordered notched blocks · AF_UNIX</text>
-      <text x="68" y="43" class="sans legend-sub">Green: <tspan class="mono" font-size="9">kleya-noded</tspan> · Violet: <tspan class="mono" font-size="9">kleya-spaced</tspan></text>
-    </g>
-
-    <!-- Item 4: Tier 2 Plugins -->
-    <g transform="translate(838, 44)">
-      <polygon points="0,5 36,5 44,13 44,27 36,35 0,35" fill="#fff7ed" stroke="#ea580c" stroke-width="1.6"/>
-      <rect x="0" y="5" width="5" height="30" fill="#ea580c"/>
-      <text x="54" y="16" class="sans legend-head">Tier 2 Stdio Plugins</text>
-      <text x="54" y="31" class="sans legend-sub">Beveled cartridge badges · JSON-RPC</text>
-      <text x="54" y="43" class="sans legend-sub">Compute, auth &amp; workload enrollment</text>
-    </g>
-
-    <!-- Item 5: External Storage & Cloud -->
-    <g transform="translate(1092, 44)">
-      <!-- Mini S3 cylinder -->
-      <path d="M 0 11 L 0 32 A 13 4.5 0 0 0 26 32 L 26 11 Z" fill="#fef3c7" stroke="#d97706" stroke-width="1.4"/>
-      <ellipse cx="13" cy="11" rx="13" ry="4.5" fill="#fffbeb" stroke="#d97706" stroke-width="1.4"/>
-      <!-- Mini Cloud -->
-      <path d="M 38 33 C 32 33, 31 24, 36 21 C 35 15, 42 12, 47 15 C 51 11, 60 12, 62 17 C 68 18, 69 27, 63 31 C 62 33, 59 33, 56 33 Z" fill="#e0f2fe" stroke="#0284c7" stroke-width="1.4"/>
-      <text x="76" y="16" class="sans legend-head">External Storage &amp; Cloud</text>
-      <text x="76" y="31" class="sans legend-sub">Cylinder: S3/R2/Tigris/MinIO</text>
-      <text x="76" y="43" class="sans legend-sub">Cloud: AWS EC2 / SSM / KMS APIs</text>
-    </g>
-
-    <!-- Item 6: OS Mount & WAN Mesh -->
-    <g transform="translate(1338, 44)">
-      <rect x="0" y="2" width="44" height="16" rx="8" fill="#f1f5f9" stroke="#6d28d9" stroke-width="1.4"/>
-      <circle cx="9" cy="10" r="2.5" fill="#7c3aed"/>
-      <rect x="0" y="22" width="44" height="16" rx="5" fill="#f0fdfa" stroke="#0d9488" stroke-width="1.4" stroke-dasharray="4 2.5"/>
-      <text x="54" y="16" class="sans legend-head">OS Mount &amp; WAN Mesh</text>
-      <text x="54" y="31" class="sans legend-sub">Pill: Owner-only loopback NFSv3</text>
-      <text x="54" y="43" class="sans legend-sub">Dashed band: iroh QUIC Mesh</text>
-    </g>
-  </g>
+  <!-- Remote kleya-noded -> Remote NFSv3 mount -->
+  <path d="M 839,257 L 839,451 L 751,451" class="k-line-node" stroke-width="1.4" stroke-dasharray="4 3" stroke-linejoin="round" marker-end="url(#arch-node-end)"/>
+  <text x="839" y="352" text-anchor="middle" class="k-sans k-node-text k-halo" font-size="10.5">shells &amp; agents</text>
+  <text x="839" y="366" text-anchor="middle" class="k-sans k-muted k-halo" font-size="9.5">read/write mount</text>
 </svg>

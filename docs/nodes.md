@@ -10,41 +10,21 @@ Because `kleyad` uses outbound-only QUIC with NAT traversal and relay fallback, 
 
 ### 1. Workstation + ephemeral AWS EC2 burst Nodes
 
-Spin up heavy ARM64 or x86_64 spot instances on demand for large compiles, integration tests, or agent runs, then terminate them when finished. `kleya-node-aws` creates a zero-ingress security group, masks SSH completely, and pairs automatically via IMDSv2 + KMS (`--enrollment secret`).
+Spin up heavy ARM64 or x86_64 spot instances on demand for large compiles, integration tests, or agent runs, then terminate them when finished. Your workstation spawns short-lived `kleya-node-aws` to provision an EC2 spot instance with a zero-ingress security group, SSH masked, and a KMS-sealed pairing secret; on first boot, `kleya-enroll-aws` decrypts that secret via IMDSv2 + KMS (`--enrollment secret`) so the Node's `kleyad` opens outbound `kleya/core/1` and `kleya/node/1` tunnels straight to your workstation and serves `kleya-noded`.
 
-```text
-  Laptop / Workstation                   AWS VPC (zero inbound ports, SSH masked)
-  ┌─────────────────────────┐            ┌───────────────────────────────────────┐
-  │ kleya CLI               │  EC2/KMS   │ EC2 Node (m8g.xlarge / c7g.4xlarge)   │
-  │  ├─ kleya-node-aws ─────┼───────────▶│  ├─ kleyad.service (iroh QUIC)        │
-  │  └─ kleyad ◀════════════╪════════════╪══╡  ├─ kleya-enroll-aws (boot once)   │
-  │                         │ kleya/core │  └─ kleya-noded.service (exec/PTY)    │
-  └─────────────────────────┘ kleya/node └───────────────────────────────────────┘
-```
+![Workstation and ephemeral AWS EC2 burst Node diagram: on the workstation, kleya invokes short-lived kleya-node-aws over stdio RPC to launch an EC2 spot instance and seal an enrollment secret through AWS EC2, IAM, and KMS APIs. On the remote EC2 Node (with zero inbound ports and SSH masked), kleyad invokes boot-once kleya-enroll-aws to decrypt the secret via IMDSv2 and KMS, then establishes outbound iroh QUIC tunnels for kleya/core/1 and kleya/node/1 back to the workstation's kleyad to run PTY, exec, and file copy commands on kleya-noded.](assets/nodes-topology-aws.svg)
 
 ### 2. Persistent homelab, Mac mini, or bare-metal fleet
 
-Pair Linux servers, Mac Studios, or office desktops sitting behind residential NAT or corporate firewalls. No cloud provider plugin is required — enroll once with the host's 64-hex composite BLAKE3 fingerprint (`--enrollment fingerprint`) and connect from anywhere.
+Pair Linux servers, Mac Studios, or office desktops sitting behind residential NAT or corporate firewalls with zero port forwarding and no cloud provider plugins. Enroll each host once with its 64-hex composite BLAKE3 fingerprint (`--enrollment fingerprint`), and your laptop's `kleya` + `kleyad` reaches them from anywhere over direct UDP hole-punching or an encrypted `iroh` relay fallback.
 
-```text
-  Laptop (anywhere)                      Home / Office NAT (no port forwarding)
-  ┌───────────────────┐                  ┌─────────────────────────────────────┐
-  │ kleya + kleyad    │◀══ direct UDP ══▶│ Mac Studio (kleyad + kleya-noded)   │
-  │                   │    or iroh relay │ Linux workstation (kleyad + noded)  │
-  └───────────────────┘                  └─────────────────────────────────────┘
-```
+![Persistent homelab and bare-metal Nodes diagram: a laptop running kleya and kleyad with no cloud plugins connects outbound across a NAT or firewall boundary with zero port forwarding, using direct UDP hole-punching or an encrypted iroh relay, to reach a Mac Studio and a Linux workstation running kleyad and kleya-noded paired once via 64-hex composite BLAKE3 fingerprints.](assets/nodes-topology-homelab.svg)
 
 ### 3. Multi-agent parallel fleet with a shared Space
 
-Drive several remote Nodes concurrently from one workstation while every Node mounts the same encrypted [Space](spaces.md) on its own exclusively leased workspace (`ws/agent-1`, `ws/agent-2`, ...). Each agent runs in an isolated OS environment with local NVMe build caches and zero branch collisions.
+Drive several remote Nodes concurrently from one workstation while every Node mounts the same encrypted [Space](spaces.md) on its own exclusively leased workspace (`ws/agent-1`, `ws/agent-2`, `ws/agent-3`). Your workstation fans commands out to each isolated Node over `kleya/node/1`, while the Nodes' `kleya-spaced` daemons keep build caches fast on local NVMe, sync repository deltas peer-to-peer over `kleya/space/1`, and persist encrypted snapshots to shared S3 storage with zero branch collisions.
 
-```text
-                       ┌── kleya/node/1 ──▶ Node A (kleya-noded + kleya-spaced: ws/agent-1)
-  Workstation (kleya) ─┼── kleya/node/1 ──▶ Node B (kleya-noded + kleya-spaced: ws/agent-2)
-                       └── kleya/node/1 ──▶ Node C (kleya-noded + kleya-spaced: ws/agent-3)
-                                               ▲            ▲            ▲
-                                               └──── kleya/space/1 + S3 ─┘
-```
+![Multi-agent parallel fleet diagram: one workstation running kleya and kleyad sends kleya/node/1 commands to three isolated remote Nodes (Node A, Node B, and Node C) running kleya-noded. Each Node mounts its own exclusively leased workspace (ws/agent-1, ws/agent-2, and ws/agent-3) from the same Space via kleya-spaced on local NVMe, syncing peer-to-peer over kleya/space/1 and persisting encrypted packlets to shared S3-compatible storage.](assets/nodes-topology-fleet.svg)
 
 ### 4. Headless container or CI runner Nodes
 

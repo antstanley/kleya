@@ -663,10 +663,163 @@ html[data-has-hero] .main-frame {
   text-decoration: underline;
 }
 
-/* Keep diagrams legible inside documentation articles on dark theme */
-.sl-markdown-content img[src$="architecture.svg"] {
-  padding: 0.75rem;
-  border: 1px solid var(--kleya-border);
-  border-radius: 0.5rem;
-  background: var(--kleya-diagram-bg);
+/* Minimalist inline SVG diagrams — frameless, transparent, theme-native */
+.kleya-diagram {
+  margin-block: 1.75rem;
+  margin-inline: 0;
+  padding: 0;
+  border: 0;
+  background: transparent;
+}
+
+.kleya-diagram svg.kleya-svg {
+  display: block;
+  width: 100%;
+  max-width: 100%;
+  height: auto;
+  overflow: visible;
+
+  /* Dark theme defaults */
+  --kd-bg: #0b0f12;
+  --kd-surface: #131a21;
+  --kd-ink: #eef3f7;
+  --kd-muted: #94a3b8;
+  --kd-line: #5b6d7c;
+  --kd-stroke: #3c4c59;
+  --kd-hairline: #232f39;
+
+  /* Semantic accents: Blue = Nodes, Green = Spaces, Orange = Core / PQ */
+  --kd-node-stroke: #60a5fa;
+  --kd-node-fill: rgba(59, 130, 246, 0.12);
+  --kd-node-text: #93c5fd;
+
+  --kd-space-stroke: #4ade80;
+  --kd-space-fill: rgba(34, 197, 94, 0.12);
+  --kd-space-text: #86efac;
+
+  --kd-core-stroke: #fb923c;
+  --kd-core-fill: rgba(249, 115, 22, 0.11);
+  --kd-core-text: #fdba74;
+}
+
+:root[data-theme="light"] .kleya-diagram svg.kleya-svg {
+  --kd-bg: #f8f9f7;
+  --kd-surface: #ffffff;
+  --kd-ink: #0f172a;
+  --kd-muted: #475569;
+  --kd-line: #64748b;
+  --kd-stroke: #94a3b8;
+  --kd-hairline: #d5ddd9;
+
+  --kd-node-stroke: #2563eb;
+  --kd-node-fill: rgba(37, 99, 235, 0.08);
+  --kd-node-text: #1d4ed8;
+
+  --kd-space-stroke: #16a34a;
+  --kd-space-fill: rgba(22, 163, 74, 0.08);
+  --kd-space-text: #15803d;
+
+  --kd-core-stroke: #ea580c;
+  --kd-core-fill: rgba(234, 88, 12, 0.08);
+  --kd-core-text: #c2410c;
+}
+
+.kleya-diagram svg.kleya-svg .k-mono {
+  font-family: var(--__sl-font-mono);
+}
+
+.kleya-diagram svg.kleya-svg .k-sans {
+  font-family: var(--__sl-font);
+}
+
+.kleya-diagram svg.kleya-svg .k-ink {
+  fill: var(--kd-ink);
+}
+
+.kleya-diagram svg.kleya-svg .k-muted {
+  fill: var(--kd-muted);
+}
+
+.kleya-diagram svg.kleya-svg .k-node-text {
+  fill: var(--kd-node-text);
+}
+
+.kleya-diagram svg.kleya-svg .k-space-text {
+  fill: var(--kd-space-text);
+}
+
+.kleya-diagram svg.kleya-svg .k-core-text {
+  fill: var(--kd-core-text);
+}
+
+.kleya-diagram svg.kleya-svg .k-surface {
+  fill: var(--kd-surface);
+  stroke: var(--kd-stroke);
+}
+
+.kleya-diagram svg.kleya-svg .k-node {
+  fill: var(--kd-node-fill);
+  stroke: var(--kd-node-stroke);
+}
+
+.kleya-diagram svg.kleya-svg .k-space {
+  fill: var(--kd-space-fill);
+  stroke: var(--kd-space-stroke);
+}
+
+.kleya-diagram svg.kleya-svg .k-core {
+  fill: var(--kd-core-fill);
+  stroke: var(--kd-core-stroke);
+}
+
+.kleya-diagram svg.kleya-svg .k-line {
+  fill: none;
+  stroke: var(--kd-line);
+}
+
+.kleya-diagram svg.kleya-svg .k-line-node {
+  fill: none;
+  stroke: var(--kd-node-stroke);
+}
+
+.kleya-diagram svg.kleya-svg .k-line-space {
+  fill: none;
+  stroke: var(--kd-space-stroke);
+}
+
+.kleya-diagram svg.kleya-svg .k-line-core {
+  fill: none;
+  stroke: var(--kd-core-stroke);
+}
+
+.kleya-diagram svg.kleya-svg .k-hairline {
+  fill: none;
+  stroke: var(--kd-hairline);
+}
+
+.kleya-diagram svg.kleya-svg .k-halo {
+  paint-order: stroke;
+  stroke: var(--kd-bg);
+  stroke-width: 5px;
+  stroke-linejoin: round;
+}
+
+.kleya-diagram svg.kleya-svg .k-pill-bg {
+  fill: var(--kd-bg);
+}
+
+.kleya-diagram svg.kleya-svg .k-arrow-line {
+  fill: var(--kd-line);
+}
+
+.kleya-diagram svg.kleya-svg .k-arrow-node {
+  fill: var(--kd-node-stroke);
+}
+
+.kleya-diagram svg.kleya-svg .k-arrow-space {
+  fill: var(--kd-space-stroke);
+}
+
+.kleya-diagram svg.kleya-svg .k-arrow-core {
+  fill: var(--kd-core-stroke);
 }
