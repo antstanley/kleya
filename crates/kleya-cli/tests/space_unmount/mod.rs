@@ -53,6 +53,7 @@ fn status(store_retained: bool, durability: Option<DurabilityStatus>) -> SpaceIp
         online_peers: 0,
         store_retained,
         durability,
+        hydration: None,
     }
 }
 

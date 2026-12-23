@@ -3,7 +3,10 @@
 //! Everything that waits is here: for answers, for a free place at a source, for the time to
 //! hedge and for the search in the packlet index. What to do next is decided there.
 
-use crate::{limits::ATTEMPT_TIMEOUT, packlets::{is_unusable, lock}};
+use crate::{
+    limits::ATTEMPT_TIMEOUT,
+    packlets::{is_unusable, lock},
+};
 use async_trait::async_trait;
 use space_core::{
     hydration::{Answer, FlightPlan, Located, Selector, Step},
@@ -18,6 +21,7 @@ use std::{
     collections::BTreeMap,
     future::{poll_fn, Future},
     io,
+    ops::ControlFlow,
     pin::Pin,
     sync::{Arc, Mutex, MutexGuard},
     task::Poll,
@@ -180,7 +184,7 @@ impl Drop for Flight<'_> {
     }
 }
 
-impl<'a> Flight<'a> {
+impl Flight<'_> {
     async fn run(
         mut self,
         intent: &FetchIntent,
@@ -189,7 +193,7 @@ impl<'a> Flight<'a> {
         let mut places = self.selection.places.subscribe();
         loop {
             places.borrow_and_update();
-            let Some(until) = self.advance() else {
+            let ControlFlow::Continue(until) = self.advance() else {
                 return self.not_found();
             };
             let event = tokio::select! {
@@ -220,9 +224,9 @@ impl<'a> Flight<'a> {
         }
     }
 
-    /// Start whatever can be started now. Returns when to look again at the latest, or `None` if
-    /// the flight is over.
-    fn advance(&mut self) -> Option<Option<Duration>> {
+    /// Start whatever can be started now. Goes on with the time at which to look
+    /// again at the latest, or breaks off if every source was asked.
+    fn advance(&mut self) -> ControlFlow<(), Option<Duration>> {
         loop {
             let store = self.sources.get(&ChunkSourceId::S3);
             let in_index = store.is_some_and(|store| store.knows(self.digest));
@@ -236,11 +240,11 @@ impl<'a> Flight<'a> {
             match step {
                 Step::Ask(id) => self.ask(id),
                 Step::Locate => {
-                    let store = store?;
-                    self.search = Some(Box::pin(in_time(store.locate(self.digest))));
+                    let search = store.map(|store| in_time(store.locate(self.digest)));
+                    self.search = search.map(|search| Box::pin(search) as Pending<'_, _>);
                 }
-                Step::Wait(until) => return Some(until),
-                Step::End => return None,
+                Step::Wait(until) => return ControlFlow::Continue(until),
+                Step::End => return ControlFlow::Break(()),
             }
         }
     }

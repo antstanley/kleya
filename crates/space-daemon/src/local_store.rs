@@ -11,7 +11,9 @@ use crate::lease_marks::replace_file;
 use kleya_ipc::ensure_private_dir;
 use space_core::{
     crypto::SpaceDomainKeys,
-    model::{LocalStoreRecord, SpaceId, SpaceName, UnpublishedArea, LOCAL_STORE_RECORD_FILE},
+    model::{
+        CacheStatus, LocalStoreRecord, SpaceId, SpaceName, UnpublishedArea, LOCAL_STORE_RECORD_FILE,
+    },
     Result, SpaceError,
 };
 use space_nfs::{crash_point, EncryptedLocalStore};
@@ -172,6 +174,17 @@ impl LocalStore {
     #[must_use]
     pub(crate) const fn store(&self) -> &Arc<EncryptedLocalStore> {
         &self.store
+    }
+
+    /// Size and history of its cache, also while it is locked.
+    pub(crate) fn cache_status(&self) -> CacheStatus {
+        let stats = self.store.cache_stats();
+        CacheStatus {
+            used_bytes: stats.used_bytes,
+            limit_bytes: stats.limit_bytes,
+            evicted_chunks: stats.evicted_chunks,
+            uncached_chunks: stats.uncached_chunks,
+        }
     }
 
     /// Accept the keys of a new grant for a store that was locked.

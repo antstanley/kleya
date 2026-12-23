@@ -47,7 +47,6 @@ pub const FETCH_TIMEOUT: Duration = Duration::from_secs(30);
 /// Deadline for one attempt to get a chunk from one source, with the opening of its stream.
 pub const ATTEMPT_TIMEOUT: Duration = Duration::from_millis(HYDRATION_ATTEMPT_TIMEOUT_MS);
 
-
 /// Deadline for `kleyad` to open a stream to a peer.
 ///
 /// A peer limits how many streams are open at once, and so many are never needed here: chunk

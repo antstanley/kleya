@@ -29,14 +29,15 @@ use kleya_ipc::{
 use space_core::{
     access::AccessState,
     crypto::{
-        random_bytes, seal_attach_subkeys, seal_credentials, sign_space_grant, sign_space_manifest,
-        AttachSubkeys, DecodedKeyEnvelope, HybridSigningKeyPair, SpaceDomainKeys,
+        random_bytes, seal_attach_subkeys, seal_credentials, sign_space_grant, sign_space_grant_at,
+        sign_space_manifest, AttachSubkeys, DecodedKeyEnvelope, HybridSigningKeyPair,
+        SpaceDomainKeys,
     },
     limits::{ACCESS_ATTEMPTS_MAX, GC_GRANT_TTL_SECONDS, IPC_VERSION_V1, RECOVER_LOST_BYTES_MAX},
     model::{
         worker::{WorkerLockAuthority, WorkerRequest, WorkerResponse},
         AuthorIdentity, CommitVcs, GrantRole, IrohEndpointId as SpaceEndpointId, KeyEnvelope,
-        KeyId, KeyStoreKind, LeaseMode, SpaceConfig, SpaceGrant, SpaceIpcErrorCode,
+        KeyId, KeyStoreKind, LeaseMode, SiteLabel, SpaceConfig, SpaceGrant, SpaceIpcErrorCode,
         SpaceIpcRequest, SpaceIpcResponse, SpaceName, VcsMode, WorkspaceName,
     },
 };
@@ -190,6 +191,7 @@ pub async fn run_space(
             mountpoint,
             ws,
             lease_mode,
+            site,
         } => {
             let space_cfg = load_space_config(&name)?;
             let mp = match mountpoint {
@@ -198,7 +200,7 @@ pub async fn run_space(
             };
             let ws_name = ws.as_deref().map(parse_ws_name).transpose()?;
             let mode = map_lease_mode(lease_mode);
-            mount_local_space(cfg, &name, &mp, ws_name, mode, cancel).await?;
+            mount_local_space(cfg, &name, &mp, ws_name, mode, site, cancel).await?;
             output::line(format_args!(
                 "mounted space '{}' at {}",
                 space_cfg.space_name,
@@ -232,6 +234,7 @@ pub async fn run_space(
             mountpoint,
             lease_mode,
             grant_ttl_hours,
+            site,
         } => {
             let binding = BindingStore::open_default()?.resolve_trusted(&node)?;
             attach_remote_space(
@@ -242,6 +245,7 @@ pub async fn run_space(
                 mountpoint.as_deref(),
                 Some(map_lease_mode(lease_mode)),
                 grant_ttl_hours,
+                site,
                 cancel,
             )
             .await?;
@@ -809,6 +813,14 @@ struct AttachOptions {
     /// `None` leaves a held workspace in its mode, and attaches another as `strict`.
     lease_mode: Option<LeaseMode>,
     grant_ttl_hours: u64,
+    /// Label for the grant.
+    site: Option<SiteLabel>,
+}
+
+/// Label for the grant of this host: the flag, or what the configuration of the Space says.
+fn local_site(flag: Option<SiteLabel>, config: &SpaceConfig) -> Option<SiteLabel> {
+    let configured = || config.hydration.as_ref()?.local_site.clone();
+    flag.or_else(configured)
 }
 
 /// Mount a Space on this host, for which `kleya-spaced` is started if it does not run.
@@ -818,6 +830,7 @@ async fn mount_local_space(
     mountpoint: &Path,
     workspace: Option<WorkspaceName>,
     lease_mode: LeaseMode,
+    site: Option<SiteLabel>,
     cancel: &CancellationToken,
 ) -> Result<()> {
     let owner = Owner::open(cfg, name)?;
@@ -829,6 +842,7 @@ async fn mount_local_space(
         workspace,
         lease_mode: Some(lease_mode),
         grant_ttl_hours: 24,
+        site: local_site(site, &owner.config),
     };
     attach_space(cfg, owner, AttachHost::Local, &options, cancel).await
 }
@@ -1025,6 +1039,7 @@ pub async fn attach_remote_space(
     mountpoint: Option<&str>,
     lease_mode: Option<LeaseMode>,
     grant_ttl_hours: u64,
+    site: Option<SiteLabel>,
     cancel: &CancellationToken,
 ) -> Result<()> {
     let options = AttachOptions {
@@ -1032,6 +1047,7 @@ pub async fn attach_remote_space(
         workspace: workspace.map(parse_ws_name).transpose()?,
         lease_mode,
         grant_ttl_hours,
+        site,
     };
     let owner = Owner::open(cfg, space_name)?;
     attach_space(cfg, owner, AttachHost::Node(binding), &options, cancel).await
@@ -1060,7 +1076,8 @@ fn build_attach_grant_request(
         .grant_ttl_hours
         .clamp(1, 24 * 30)
         .saturating_mul(3600);
-    let grant = sign_space_grant(
+    let grant = sign_space_grant_at(
+        options.site.clone(),
         &owner.root.signer,
         &current.state,
         endpoint_id,
@@ -1898,6 +1915,7 @@ mod tests {
             workspace: Some(WorkspaceName::new("main").unwrap()),
             lease_mode: Some(LeaseMode::Strict),
             grant_ttl_hours: 12,
+            site: Some(SiteLabel::new("home").unwrap()),
         };
         let (grant, req) = build_attach_grant_request(&owner, &current, enroll_resp, &options)?;
         let SpaceIpcRequest::AttachGrant {
@@ -1909,6 +1927,7 @@ mod tests {
             panic!("expected AttachGrant");
         };
         assert_eq!(grant.space_id, root.space_id());
+        assert_eq!(grant.site, options.site);
         let recovered =
             open_attach_subkeys(&kem, &grant, &mlkem768_ciphertext_b64, &sealed_subkeys_b64)
                 .unwrap();
@@ -1917,6 +1936,31 @@ mod tests {
         assert_eq!(recovered.domain_keys.k_wire_psk, expected.k_wire_psk);
         assert_eq!(recovered.root_public_key, *root.public_key());
         Ok(())
+    }
+
+    #[test]
+    fn only_a_local_mount_takes_its_site_from_the_configuration() {
+        let site = |label: &str| Some(SiteLabel::new(label).unwrap());
+        let root = HybridSigningKeyPair::generate().unwrap();
+        let config = |local_site: Option<SiteLabel>| -> SpaceConfig {
+            let mut config: SpaceConfig = serde_json::from_value(serde_json::json!({
+                "space_name": "demo",
+                "space_id": root.space_id(),
+                "bucket": "b",
+                "prefix": "",
+                "key_store": "file",
+            }))
+            .unwrap();
+            assert_eq!(config.hydration, None);
+            config.hydration = Some(space_core::model::HydrationPolicy {
+                local_site,
+                rules: Vec::new(),
+            });
+            config
+        };
+        assert_eq!(local_site(None, &config(site("home"))), site("home"));
+        assert_eq!(local_site(site("lab"), &config(site("home"))), site("lab"));
+        assert_eq!(local_site(None, &config(None)), None);
     }
 
     #[test]

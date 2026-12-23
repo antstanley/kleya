@@ -411,6 +411,7 @@ async fn what_a_space_reports_is_escaped_and_exact_in_json() {
             workspaces: vec![failing],
             unpublished_areas: Vec::new(),
         }),
+        hydration: None,
     };
     let args = ["space", "status", "demo", "--json"];
     let (code, out, err) = host.ask_space(value(&status), &args[..3]).await;
@@ -420,6 +421,43 @@ async fn what_a_space_reports_is_escaped_and_exact_in_json() {
     assert_escaped(&out);
     let document: Value = serde_json::from_str(&out).unwrap();
     assert_eq!(document["data"]["mountpoint"], hostile());
+
+    let hydration = serde_json::json!({
+        "site": "home",
+        "sources": [
+            { "source": "ab".repeat(32), "site": "aws", "strategy": "fallback", "inflight": 1,
+              "hits": 12, "misses": 3, "failures": 4, "hedge_wins": 5, "latency_p50_ms": 20,
+              "latency_p95_ms": 90 },
+            { "source": "s3", "strategy": "adaptive", "inflight": 0, "hits": 0, "misses": 0,
+              "failures": 0, "hedge_wins": 0 },
+        ],
+        "policy_blocked_reads": 6,
+        "cache": { "used_bytes": 7, "limit_bytes": 8, "evicted_chunks": 9, "uncached_chunks": 10 },
+    });
+    let mut reported = value(&status);
+    reported["hydration"] = hydration.clone();
+    let (code, out, err) = host.ask_space(reported.clone(), &args[..3]).await;
+    let lines: Vec<&str> = out.lines().collect();
+    assert_eq!((code, lines.len()), (0, 4), "{err}");
+    let peer = "ab".repeat(32);
+    let expected = format!(
+        "source={peer} site=aws strategy=fallback inflight=1 hits=12 misses=3 failures=4 \
+         hedge_wins=5 p50_ms=20 p95_ms=90"
+    );
+    assert_eq!(lines[1], expected);
+    assert!(
+        lines[2].starts_with("source=s3 site=- strategy=adaptive "),
+        "{out}"
+    );
+    assert!(lines[2].ends_with(" p50_ms=- p95_ms=-"), "{out}");
+    assert_eq!(
+        lines[3],
+        "site=home policy_blocked_reads=6 cache_used_bytes=7 cache_limit_bytes=8 \
+         cache_evicted_chunks=9 cache_uncached_chunks=10"
+    );
+    let (_, out, _) = host.ask_space(reported, &args).await;
+    let document: Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(document["data"]["hydration"], hydration);
 
     let author_name = reordering();
     let author = AuthorIdentity::new(author_name, "dev@example.com").unwrap();

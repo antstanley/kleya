@@ -22,12 +22,12 @@ const fn ms(millis: u64) -> Duration {
     Duration::from_millis(millis)
 }
 
-fn chunk() -> Result<Reply> {
-    Ok(Reply::Chunk(CHUNK.to_vec()))
+fn chunk() -> Reply {
+    Reply::Chunk(CHUNK.to_vec())
 }
 
-fn broken() -> Result<Reply> {
-    Err(failure("scripted failure"))
+fn broken() -> SpaceError {
+    failure("scripted failure")
 }
 
 /// Source with a script: after each delay it gives that answer. Then it is never heard of again.
@@ -166,7 +166,7 @@ impl Bench {
 
 #[tokio::test(start_paused = true)]
 async fn a_miss_from_the_faster_source_does_not_beat_a_hit_from_the_slower_one() {
-    let slow = Scripted::new([(300, chunk())]);
+    let slow = Scripted::new([(300, Ok(chunk()))]);
     let fast = Scripted::new([(5, Ok(Reply::Missing))]);
     let bench = Bench::new(&[(peer(1), &slow), (S3, &fast)]);
     let started = Instant::now();
@@ -180,7 +180,7 @@ async fn a_miss_from_the_faster_source_does_not_beat_a_hit_from_the_slower_one()
 #[tokio::test(start_paused = true)]
 async fn a_second_source_answers_for_one_that_hangs_and_the_loser_is_cancelled() {
     let stuck = Scripted::new([]);
-    let quick = Scripted::new([(20, chunk())]);
+    let quick = Scripted::new([(20, Ok(chunk()))]);
     let bench = Bench::new(&[(peer(1), &stuck), (S3, &quick)]);
     let started = Instant::now();
     assert_eq!(bench.read().await.unwrap().unwrap(), CHUNK);
@@ -192,10 +192,10 @@ async fn a_second_source_answers_for_one_that_hangs_and_the_loser_is_cancelled()
 
 #[tokio::test(start_paused = true)]
 async fn failures_and_wrong_bytes_go_on_to_the_next_source_and_are_reported() {
-    let wrong = || Ok(Reply::Chunk(b"something else".to_vec()));
-    let first = Scripted::new([(1, broken()), (1, broken())]);
-    let second = Scripted::new([(1, wrong()), (1, wrong())]);
-    let third = Scripted::new([(1, chunk()), (1, Ok(Reply::Missing))]);
+    let wrong = || Reply::Chunk(b"something else".to_vec());
+    let first = Scripted::new([(1, Err(broken())), (1, Err(broken()))]);
+    let second = Scripted::new([(1, Ok(wrong())), (1, Ok(wrong()))]);
+    let third = Scripted::new([(1, Ok(chunk())), (1, Ok(Reply::Missing))]);
     let bench = Bench::new(&[(peer(1), &first), (peer(2), &second), (S3, &third)]);
     assert_eq!(bench.read().await.unwrap().unwrap(), CHUNK);
     assert_eq!(bench.status(peer(2)).failures, 1);
@@ -209,14 +209,14 @@ async fn failures_and_wrong_bytes_go_on_to_the_next_source_and_are_reported() {
 
 #[tokio::test(start_paused = true)]
 async fn an_attempt_ends_after_its_time_and_the_source_slows_down() {
-    let answers = |count| {
+    let answers = |count: usize| {
         std::iter::repeat_with(chunk)
-            .map(|hit| (10, hit))
+            .map(|hit| (10, Ok(hit)))
             .take(count)
     };
     let limit = HYDRATION_ATTEMPT_TIMEOUT_MS;
     for (delay, in_time) in [(limit - 1, true), (limit + 1, false)] {
-        let mut script = vec![(delay, chunk())];
+        let mut script = vec![(delay, Ok(chunk()))];
         script.extend(answers(16));
         let source = Scripted::new(script);
         let bench = Bench::new(&[(S3, &source)]);
@@ -236,7 +236,7 @@ async fn an_attempt_ends_after_its_time_and_the_source_slows_down() {
 
 #[tokio::test(start_paused = true)]
 async fn flights_wait_for_a_place_and_leave_the_queue_when_they_are_aborted() {
-    let source = Scripted::new((0..3).map(|_| (100, chunk())));
+    let source = Scripted::new((0..3).map(|_| (100, Ok(chunk()))));
     let rules = [(S3, HydrationStrategy::Adaptive, Some(1))];
     let bench = Bench::with_rules(&[(S3, &source)], &rules);
     let mut reads = Vec::new();
@@ -266,7 +266,7 @@ async fn an_aborted_flight_gives_its_place_back() {
     let waiting = bench.spawn(&FetchIntent::foreground());
     sleep(ms(1)).await;
     assert_eq!(source.asked(), 1);
-    lock(&source.script).push_back((ms(1), chunk()));
+    lock(&source.script).push_back((ms(1), Ok(chunk())));
     stuck.abort();
     assert_eq!(waiting.await.unwrap().unwrap().unwrap(), CHUNK);
     assert_eq!(bench.status(S3).failures, 0);
@@ -275,7 +275,7 @@ async fn an_aborted_flight_gives_its_place_back() {
 #[tokio::test(start_paused = true)]
 async fn a_prefetch_hedges_once_a_read_joins_it() {
     let stuck = Scripted::new([]);
-    let quick = Scripted::new([(20, chunk())]);
+    let quick = Scripted::new([(20, Ok(chunk()))]);
     let bench = Bench::new(&[(peer(1), &stuck), (S3, &quick)]);
     let intent = FetchIntent::prefetch();
     let started = Instant::now();
@@ -301,8 +301,8 @@ fn searched(delay: u64, found: bool, script: Vec<(u64, Result<Reply>)>) -> Arc<S
 async fn a_search_that_takes_too_long_counts_as_failed_and_lets_a_fallback_answer() {
     let limit = HYDRATION_ATTEMPT_TIMEOUT_MS;
     for (delay, fallback_asked) in [(limit - 1, 0), (limit + 1, 1)] {
-        let store = searched(delay, true, vec![(1, chunk())]);
-        let fallback = Scripted::new([(1, chunk())]);
+        let store = searched(delay, true, vec![(1, Ok(chunk()))]);
+        let fallback = Scripted::new([(1, Ok(chunk()))]);
         let rules = [(peer(1), HydrationStrategy::Fallback, None)];
         let bench = Bench::with_rules(&[(peer(1), &fallback), (S3, &store)], &rules);
         assert_eq!(bench.read().await.unwrap().unwrap(), CHUNK);
@@ -318,12 +318,12 @@ async fn a_search_that_takes_too_long_counts_as_failed_and_lets_a_fallback_answe
 #[tokio::test(start_paused = true)]
 async fn a_chunk_whose_packlet_is_gone_is_missing_only_if_a_new_search_says_so() {
     let gone = || (1, Ok(Reply::PackletGone));
-    let lost_twice = searched(1, true, vec![gone(), gone(), (1, chunk())]);
+    let lost_twice = searched(1, true, vec![gone(), gone(), (1, Ok(chunk()))]);
     let bench = Bench::new(&[(S3, &lost_twice)]);
     let failed = bench.read().await.unwrap_err();
     assert!(failed.to_string().contains("are gone"), "{failed}");
     assert_eq!(lost_twice.asked(), 2);
-    let moved = searched(1, true, vec![gone(), (1, chunk())]);
+    let moved = searched(1, true, vec![gone(), (1, Ok(chunk()))]);
     let read = Bench::new(&[(S3, &moved)]).read().await;
     assert_eq!(read.unwrap().unwrap(), CHUNK);
     let missing = searched(1, false, vec![gone()]);
@@ -333,7 +333,7 @@ async fn a_chunk_whose_packlet_is_gone_is_missing_only_if_a_new_search_says_so()
 
 #[tokio::test(start_paused = true)]
 async fn reads_that_fail_beside_an_excluded_source_are_counted() {
-    let excluded = Scripted::new([(1, chunk())]);
+    let excluded = Scripted::new([(1, Ok(chunk()))]);
     let empty = Scripted::new([(1, Ok(Reply::Missing))]);
     let rules = [(peer(1), HydrationStrategy::Never, None)];
     let bench = Bench::with_rules(&[(peer(1), &excluded), (S3, &empty)], &rules);

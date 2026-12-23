@@ -3,7 +3,7 @@
 #![allow(clippy::doc_markdown)]
 
 use clap::{Args, Parser, Subcommand, ValueEnum};
-use space_core::model::{IrohEndpointId, LeaseMark, RemovedMember};
+use space_core::model::{IrohEndpointId, LeaseMark, RemovedMember, SiteLabel};
 use std::{path::PathBuf, str::FromStr as _};
 use time::{format_description::well_known::Rfc3339, OffsetDateTime};
 
@@ -210,6 +210,14 @@ pub struct LaunchArgs {
     /// What happens to the workspace while the Node cannot check its lease [default: strict]
     #[arg(long, value_enum, requires = "space")]
     pub lease_mode: Option<LeaseModeArg>,
+    /// Network location of the Node, for the hydration rules of the Space
+    #[arg(
+        long,
+        requires = "space",
+        value_name = "LABEL",
+        value_parser = SiteLabel::from_str
+    )]
+    pub site: Option<SiteLabel>,
 }
 
 #[derive(Copy, Clone, Debug, ValueEnum)]
@@ -322,6 +330,14 @@ pub enum NodeCommand {
         /// Optional workspace name inside --space
         #[arg(long, requires = "space")]
         ws: Option<String>,
+        /// Network location of the Node, for the hydration rules of the Space
+        #[arg(
+            long,
+            requires = "space",
+            value_name = "LABEL",
+            value_parser = SiteLabel::from_str
+        )]
+        site: Option<SiteLabel>,
         /// Remote executable and literal arguments
         #[arg(last = true, required = true)]
         argv: Vec<String>,
@@ -470,6 +486,9 @@ pub enum SpaceCommand {
         /// What happens to workspaces while this host cannot check their leases
         #[arg(long, value_enum, default_value_t = LeaseModeArg::Optimistic)]
         lease_mode: LeaseModeArg,
+        /// Network location of this host, instead of hydration.local_site in the configuration
+        #[arg(long, value_name = "LABEL", value_parser = SiteLabel::from_str)]
+        site: Option<SiteLabel>,
     },
     /// Store the last edits, release the leases, and unmount a local Space
     ///
@@ -523,6 +542,9 @@ pub enum SpaceCommand {
         /// Grant validity window in hours
         #[arg(long, default_value_t = 24)]
         grant_ttl_hours: u64,
+        /// Network location of the Node, for the hydration rules of the Space
+        #[arg(long, value_name = "LABEL", value_parser = SiteLabel::from_str)]
+        site: Option<SiteLabel>,
     },
     /// Manage host-local scratch directories inside a Space
     Scratch {
