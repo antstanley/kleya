@@ -1,4 +1,4 @@
-# Configuration
+# Configuration Reference
 
 Kleya uses one optional, provider-neutral operator configuration file plus per-Space JSON configs and explicit environment variable overrides.
 

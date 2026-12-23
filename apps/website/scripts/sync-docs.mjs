@@ -27,29 +27,37 @@ export const DOC_MAP = Object.freeze({
       "Core (kleyad), Tier 1 AF_UNIX capability bus, Tier 2 stdio plugins, and post-quantum security (Ed25519 + ML-DSA-65, ML-KEM-768, BLAKE3, ChaCha20-Poly1305).",
     order: 2,
   },
-  "configuration.md": {
-    dest: "guides/configuration.md",
-    route: "/guides/configuration/",
-    title: "Configuration",
-    description:
-      "Configuration search order (TOML, YAML, JSON, JSONC), annotated config.toml, per-Space JSON configuration, local state paths, and environment variables.",
-    order: 1,
-  },
   "nodes.md": {
     dest: "guides/nodes.md",
     route: "/guides/nodes/",
     title: "Nodes Guide",
     description:
       "AWS EC2 provisioning (kleya-node-aws), bare-metal/macOS/container Nodes, RemoteMachine, RemoteJob, PTY/pipe exec & harness, terminals, resumable BLAKE3 copy, and custom plugins.",
-    order: 2,
+    order: 1,
   },
   "spaces.md": {
     dest: "guides/spaces.md",
     route: "/guides/spaces/",
     title: "Spaces Guide",
     description:
-      "Client-side-encrypted, sparse S3-backed workspaces over loopback NFSv3 (zero FUSE), jj/git workspaces, .spaceignore scratch, artifacts, commit signing, and epoch fencing recovery.",
+      "Client-side-encrypted, sparse S3-backed workspaces over loopback NFSv3 (zero FUSE), typical topologies, storage backends & plugins, jj/git workspaces, commit signing, and epoch fencing.",
+    order: 2,
+  },
+  "capabilities.md": {
+    dest: "guides/capabilities.md",
+    route: "/guides/capabilities/",
+    title: "Capabilities & Plugins",
+    description:
+      "How Kleya's pluggable Tier 1 daemons and Tier 2 stdio plugins work, plus a complete reference for building new capabilities on kleya-ipc v1.",
     order: 3,
+  },
+  "networking.md": {
+    dest: "guides/networking.md",
+    route: "/guides/networking/",
+    title: "Networking & Encryption",
+    description:
+      "Deep dive into iroh 1.7 QUIC transport, NAT traversal, DoS fairness, post-quantum ML-KEM-768 and ML-DSA-65 handshakes, route_key multiplexing, and at-rest encryption.",
+    order: 4,
   },
   "credentials.md": {
     dest: "guides/credentials.md",
@@ -57,7 +65,15 @@ export const DOC_MAP = Object.freeze({
     title: "Credentials Guide",
     description:
       "Session presets, built-in providers, detached kleya-session-v2 mldsa65-ed25519 issuer pins, interactive consent, and custom kleya-auth-<name> plugins.",
-    order: 4,
+    order: 5,
+  },
+  "configuration.md": {
+    dest: "reference/configuration.md",
+    route: "/reference/configuration/",
+    title: "Configuration Reference",
+    description:
+      "Configuration search order (TOML, YAML, JSON, JSONC), annotated config.toml, per-Space JSON configuration, local state paths, and environment variables.",
+    order: 1,
   },
   "cli-reference.md": {
     dest: "reference/cli.md",
@@ -65,7 +81,7 @@ export const DOC_MAP = Object.freeze({
     title: "CLI Reference",
     description:
       "Complete reference for every kleya subcommand, flag, default, --json envelope, exit code (0-130), and companion daemon/helper binary.",
-    order: 1,
+    order: 2,
   },
   "troubleshooting.md": {
     dest: "reference/troubleshooting.md",
@@ -73,7 +89,7 @@ export const DOC_MAP = Object.freeze({
     title: "Troubleshooting",
     description:
       "Diagnosis and recovery for kleyad Unix sockets (SUN_LEN), trusted bin_dir checks, AWS KMS enrollment, loopback NFSv3 mounts, exit code 75 fencing, and updates.",
-    order: 2,
+    order: 3,
   },
   "e2e-aws.md": {
     dest: "reference/e2e-aws.md",
@@ -81,7 +97,7 @@ export const DOC_MAP = Object.freeze({
     title: "Live AWS E2E Checks",
     description:
       "Opt-in Floci emulator and live AWS sandbox verification procedures, IAM permissions, and orphan cleanup for kleya-node-aws.",
-    order: 3,
+    order: 4,
   },
 });
 

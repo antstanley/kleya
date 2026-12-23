@@ -5,10 +5,12 @@ User-facing guides for operating Kleya Nodes, Spaces, capabilities, and session 
 - [Overview & Quickstart](../README.md)
 - [Getting Started](getting-started.md) — installation, capabilities, first Node, first Space, and updates
 - [Architecture](architecture.md) — Core (`kleyad`), Tier 1 capability bus, Tier 2 plugins, and post-quantum security
-- [Configuration](configuration.md) — config search order, TOML/YAML/JSON/JSONC examples, Space configs, and environment variables
-- [Nodes Guide](nodes.md) — AWS EC2 & bare-metal/macOS/container Nodes, machine/job docs, harnesses, terminals, file copy, and custom plugins
-- [Spaces Guide](spaces.md) — S3/R2/Tigris/MinIO setup, loopback NFSv3 mounts, `jj`/`git` workspaces, artifacts, commit signing, offline behavior, and fencing recovery
+- [Nodes Guide](nodes.md) — typical topologies, available plugins, AWS EC2 & bare-metal/macOS/container Nodes, machine/job docs, harnesses, terminals, file copy, and custom plugins
+- [Spaces Guide](spaces.md) — typical topologies, storage backends & plugins, S3/R2/Tigris/MinIO setup, loopback NFSv3 mounts, `jj`/`git` workspaces, artifacts, commit signing, offline behavior, and fencing recovery
+- [Capabilities & Plugins](capabilities.md) — pluggable Tier 1 daemons and Tier 2 stdio plugins, `kleya-ipc` `v1` bus reference, stream claiming, and how to build new capabilities
+- [Networking & Encryption](networking.md) — deep dive into `iroh` 1.7 QUIC transport, NAT traversal, DoS fairness, post-quantum handshakes (`ML-KEM-768`, `ML-DSA-65`, `BLAKE3`), `route_key` multiplexing, and at-rest/in-transit encryption
 - [Credentials Guide](credentials.md) — session presets, built-in providers, `kleya-session-v2` issuer pins, and `kleya-auth-<name>` plugins
+- [Configuration Reference](configuration.md) — config search order, TOML/YAML/JSON/JSONC examples, Space configs, and environment variables
 - [CLI Reference](cli-reference.md) — every `kleya` command, flag, default, `--json` contract, exit code, and companion binary entrypoint
 - [Troubleshooting](troubleshooting.md) — sockets, `bin_dir` trust checks, KMS enrollment, NFSv3 mounts, and exit code `75` recovery
 

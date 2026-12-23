@@ -17,6 +17,13 @@ export default defineConfig({
         MarkdownContent: "./src/components/MarkdownContent.astro",
       },
       customCss: ["./src/styles/custom.css"],
+      head: [
+        {
+          tag: "style",
+          content:
+            '#starlight__sidebar a[aria-current="page"],#starlight__sidebar a[aria-current="page"]:focus,#starlight__sidebar a[aria-current="page"]:hover{background-color:transparent;color:var(--sl-color-white)}',
+        },
+      ],
       expressiveCode: {
         shiki: {
           langAlias: {
@@ -40,15 +47,17 @@ export default defineConfig({
         {
           label: "Guides",
           items: [
-            { slug: "guides/configuration" },
             { slug: "guides/nodes" },
             { slug: "guides/spaces" },
+            { slug: "guides/capabilities" },
+            { slug: "guides/networking" },
             { slug: "guides/credentials" },
           ],
         },
         {
           label: "Reference",
           items: [
+            { slug: "reference/configuration" },
             { slug: "reference/cli" },
             { slug: "reference/troubleshooting" },
             { slug: "reference/e2e-aws" },

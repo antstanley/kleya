@@ -85,3 +85,8 @@ Kleya uses defense-in-depth post-quantum hybrids paired with classical primitive
 - **Operator session grants** are unlocked and interactively approved exclusively in the foreground `kleya` CLI (`kleya space creds sync`), never consulting provisioning profiles, and delivered in memory to `kleya-spaced`.
 - **Workstation & Node daemons** (`kleyad`, `kleya-noded`, `kleya-spaced`) never unlock operator keychains directly.
 - **Zero SSH:** Cloud Node bootstrap masks all SSH units (`ssh.service`, `sshd.service`, and sockets), verifies port 22 has no listener via `/usr/local/libexec/kleya-check-ssh`, and attaches a zero-ingress `kleya-service` security group.
+
+## Deep dives
+
+- [Capabilities & Plugins](capabilities.md) — how Tier 1 daemons and Tier 2 stdio plugins register on `kleyad.sock`, claim QUIC streams on `kleyad-streams.sock`, and how to build your own capability or plugin.
+- [Networking & Encryption](networking.md) — deep dive into `iroh` 1.7 QUIC transport, NAT traversal, DoS fairness, post-quantum `kleya/core/1` and `kleya/space/1` handshakes, and at-rest encryption.

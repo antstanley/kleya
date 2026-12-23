@@ -60,15 +60,20 @@ jobs:
             apps/website/dist/index.html \
             apps/website/dist/getting-started/index.html \
             apps/website/dist/architecture/index.html \
-            apps/website/dist/guides/configuration/index.html \
             apps/website/dist/guides/nodes/index.html \
             apps/website/dist/guides/spaces/index.html \
+            apps/website/dist/guides/capabilities/index.html \
+            apps/website/dist/guides/networking/index.html \
             apps/website/dist/guides/credentials/index.html \
+            apps/website/dist/reference/configuration/index.html \
             apps/website/dist/reference/cli/index.html \
             apps/website/dist/reference/troubleshooting/index.html \
             apps/website/dist/reference/e2e-aws/index.html \
             apps/website/dist/llms.txt \
             apps/website/dist/getting-started.md \
+            apps/website/dist/guides/capabilities.md \
+            apps/website/dist/guides/networking.md \
+            apps/website/dist/favicon.svg \
             apps/website/dist/assets/architecture.svg \
             apps/website/dist/fonts/NordwandMono-Regular.woff2 \
             apps/website/dist/fonts/NordwandMono-SemiBold.woff2 \

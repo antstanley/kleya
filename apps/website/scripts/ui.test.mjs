@@ -34,10 +34,12 @@ const MIME_TYPES = {
 const DOC_ROUTES = [
   "/getting-started/",
   "/architecture/",
-  "/guides/configuration/",
   "/guides/nodes/",
   "/guides/spaces/",
+  "/guides/capabilities/",
+  "/guides/networking/",
   "/guides/credentials/",
+  "/reference/configuration/",
   "/reference/cli/",
   "/reference/troubleshooting/",
   "/reference/e2e-aws/",
@@ -587,7 +589,7 @@ describe("Kleya docs website UI", () => {
     assert(info.linksGapBelowTable >= 16 && info.linksGapBelowTable <= 26);
     assert.equal(info.linksBorder, "0px");
     assert.equal(info.linksAlign, "center");
-    assert.equal(info.linkCount, 7);
+    assert.equal(info.linkCount, 9);
     assert.equal(info.overflow, false);
 
     for (const href of info.internalHrefs) {
@@ -654,7 +656,7 @@ describe("Kleya docs website UI", () => {
     assert.equal(mobile.stacked, true);
   });
 
-  it("renders all 9 doc pages with icon-free lowercase wordmark, Nordwand Mono H1-H4, valid media, and zero overflow", async () => {
+  it("renders all 11 doc pages with icon-free lowercase wordmark, Nordwand Mono H1-H4, valid media, and zero overflow", async () => {
     const checkedLinks = new Set();
 
     for (const route of DOC_ROUTES) {
@@ -713,6 +715,201 @@ describe("Kleya docs website UI", () => {
     for (const href of checkedLinks) {
       const resp = await fetch(`${baseUrl}${href}`);
       assert.equal(resp.status, 200, `broken internal doc link ${href}: HTTP ${resp.status}`);
+    }
+  });
+
+  it("applies orange accents, silhouette favicon, and left-to-right hover highlighter on Nodes/Spaces cards", async () => {
+    const faviconResp = await fetch(`${baseUrl}/favicon.svg`);
+    assert.equal(faviconResp.status, 200);
+    const faviconSvg = await faviconResp.text();
+    assert(faviconSvg.includes("#0b0f12"), "favicon missing obsidian background");
+    assert(faviconSvg.includes("#f4f7f9"), "favicon missing off-white silhouette");
+    assert(!faviconSvg.includes("<polygon"), "favicon still contains legacy hexagon polygon");
+
+    await goto("/", { width: 1440, height: 900, theme: "dark" });
+    const darkPalette = await client.eval(`(() => {
+      const root = getComputedStyle(document.documentElement);
+      const nodesBefore = getComputedStyle(document.querySelector(".kleya-heading-nodes"), "::before");
+      const spacesBefore = getComputedStyle(document.querySelector(".kleya-heading-spaces"), "::before");
+      const nodesCard = document.querySelector('a.kleya-feature-card[href="/guides/nodes/"]').getBoundingClientRect();
+      const spacesCard = document.querySelector('a.kleya-feature-card[href="/guides/spaces/"]').getBoundingClientRect();
+      return {
+        accent: root.getPropertyValue("--sl-color-accent").trim(),
+        accentHigh: root.getPropertyValue("--sl-color-accent-high").trim(),
+        nodesRestClip: nodesBefore.clipPath,
+        spacesRestClip: spacesBefore.clipPath,
+        nodesBg: nodesBefore.backgroundImage,
+        spacesBg: spacesBefore.backgroundImage,
+        nodesPt: { x: nodesCard.left + nodesCard.width / 2, y: nodesCard.top + nodesCard.height / 2 },
+        spacesPt: { x: spacesCard.left + spacesCard.width / 2, y: spacesCard.top + spacesCard.height / 2 },
+      };
+    })()`);
+
+    assert.equal(darkPalette.accent, "#f97316");
+    assert.equal(darkPalette.accentHigh, "#fb923c");
+    assert.match(darkPalette.nodesRestClip, /^inset\(0px 100% 0px 0px\)$/);
+    assert.match(darkPalette.spacesRestClip, /^inset\(0px 100% 0px 0px\)$/);
+    assert(darkPalette.nodesBg.includes("59, 130, 246"), `nodes bg=${darkPalette.nodesBg}`);
+    assert(darkPalette.spacesBg.includes("34, 197, 94"), `spaces bg=${darkPalette.spacesBg}`);
+
+    // Hover Nodes card -> blue highlight sweeps open, Spaces stays clipped
+    await client.send("Input.dispatchMouseEvent", {
+      type: "mouseMoved",
+      x: darkPalette.nodesPt.x,
+      y: darkPalette.nodesPt.y,
+    });
+    const afterNodesHover = await client.eval(`(async () => {
+      await new Promise((r) => setTimeout(r, 420));
+      return {
+        nodesClip: getComputedStyle(document.querySelector(".kleya-heading-nodes"), "::before").clipPath,
+        spacesClip: getComputedStyle(document.querySelector(".kleya-heading-spaces"), "::before").clipPath,
+      };
+    })()`);
+    assert.equal(afterNodesHover.nodesClip, "inset(0px)");
+    assert.match(afterNodesHover.spacesClip, /^inset\(0px 100% 0px 0px\)$/);
+
+    // Hover Spaces card -> green highlight sweeps open, Nodes sweeps back closed
+    await client.send("Input.dispatchMouseEvent", {
+      type: "mouseMoved",
+      x: darkPalette.spacesPt.x,
+      y: darkPalette.spacesPt.y,
+    });
+    const afterSpacesHover = await client.eval(`(async () => {
+      await new Promise((r) => setTimeout(r, 420));
+      return {
+        nodesClip: getComputedStyle(document.querySelector(".kleya-heading-nodes"), "::before").clipPath,
+        spacesClip: getComputedStyle(document.querySelector(".kleya-heading-spaces"), "::before").clipPath,
+      };
+    })()`);
+    assert.match(afterSpacesHover.nodesClip, /^inset\(0px 100% 0px 0px\)$/);
+    assert.equal(afterSpacesHover.spacesClip, "inset(0px)");
+
+    // Light theme orange tokens
+    await goto("/", { width: 1440, height: 900, theme: "light" });
+    const lightPalette = await client.eval(`(() => {
+      const root = getComputedStyle(document.documentElement);
+      return {
+        accent: root.getPropertyValue("--sl-color-accent").trim(),
+        accentHigh: root.getPropertyValue("--sl-color-accent-high").trim(),
+      };
+    })()`);
+    assert.equal(lightPalette.accent, "#c2410c");
+    assert.equal(lightPalette.accentHigh, "#9a3412");
+
+    // Mobile (390px): card headings are never clipped off the left viewport edge
+    await goto("/", { width: 390, height: 844, theme: "dark" });
+    const mobileHeadings = await client.eval(`(() =>
+      [...document.querySelectorAll(".kleya-feature-card h3")].map((el) => ({
+        text: el.textContent.trim(),
+        left: el.getBoundingClientRect().left,
+        right: el.getBoundingClientRect().right,
+        vw: document.documentElement.clientWidth,
+      }))
+    )()`);
+    for (const h of mobileHeadings) {
+      assert(
+        h.left >= 0 && h.right <= h.vw,
+        `mobile heading ${h.text} clipped: ${JSON.stringify(h)}`,
+      );
+    }
+  });
+
+  it("highlights active sidebar items by color with zero layout shift, zero focus flash, and Configuration Reference first", async () => {
+    const cases = [
+      { route: "/getting-started/", expectedRgb: "249, 115, 22" },
+      { route: "/guides/nodes/", expectedRgb: "59, 130, 246" },
+      { route: "/guides/spaces/", expectedRgb: "34, 197, 94" },
+      { route: "/reference/configuration/", expectedRgb: "249, 115, 22" },
+    ];
+
+    let baselineGeometry = null;
+
+    for (const { route, expectedRgb } of cases) {
+      await goto(route, { width: 1440, height: 900, theme: "dark" });
+      assertNoPageProblems(`sidebar ${route}`);
+
+      const state = await client.eval(`(async () => {
+        await new Promise((r) => setTimeout(r, 420));
+        const activeLink = document.querySelector('#starlight__sidebar a[aria-current="page"]');
+        const activeSpan = activeLink?.querySelector("span");
+        const before = activeSpan ? getComputedStyle(activeSpan, "::before") : null;
+        const normalBg = activeLink ? getComputedStyle(activeLink).backgroundColor : null;
+        activeLink?.focus();
+        const focusBg = activeLink ? getComputedStyle(activeLink).backgroundColor : null;
+        const rows = [...document.querySelectorAll("#starlight__sidebar ul a")].map((a) => {
+          const r = a.getBoundingClientRect();
+          return {
+            href: a.getAttribute("href"),
+            top: r.top,
+            height: r.height,
+          };
+        });
+        const refDetails = [...document.querySelectorAll("#starlight__sidebar details")].find((d) =>
+          d.querySelector("summary")?.textContent?.trim() === "Reference",
+        );
+        const firstRefLink = refDetails?.querySelector("ul a");
+        const hasInlineSuppressStyle = [...document.head.querySelectorAll("style")].some((s) =>
+          s.textContent.includes('#starlight__sidebar a[aria-current="page"]') &&
+          s.textContent.includes("background-color:transparent"),
+        );
+        return {
+          h1: document.querySelector("h1#_top")?.textContent?.trim() || "",
+          activeHref: activeLink?.getAttribute("href") || "",
+          normalBg,
+          focusBg,
+          spanDisplay: activeSpan ? getComputedStyle(activeSpan).display : "",
+          spanPadTop: activeSpan ? getComputedStyle(activeSpan).paddingTop : "",
+          spanPadBottom: activeSpan ? getComputedStyle(activeSpan).paddingBottom : "",
+          beforeBg: before?.backgroundImage || "",
+          beforeClip: before?.clipPath || "",
+          rows,
+          firstRefText: firstRefLink?.textContent?.trim() || "",
+          firstRefHref: firstRefLink?.getAttribute("href") || "",
+          hasInlineSuppressStyle,
+        };
+      })()`);
+
+      assert.equal(state.activeHref, route);
+      assert.equal(state.hasInlineSuppressStyle, true, `${route}: missing synchronous head style`);
+      assert.equal(state.normalBg, "rgba(0, 0, 0, 0)", `${route}: non-transparent active link bg`);
+      assert.equal(state.focusBg, "rgba(0, 0, 0, 0)", `${route}: solid focus flash on active link`);
+      assert.equal(state.spanDisplay, "inline", `${route}: active span must remain inline`);
+      assert.equal(
+        state.spanPadTop,
+        "0px",
+        `${route}: active span padding-top causes layout shift`,
+      );
+      assert.equal(state.spanPadBottom, "0px", `${route}: active span padding-bottom causes shift`);
+      assert(state.beforeBg.includes(expectedRgb), `${route}: beforeBg=${state.beforeBg}`);
+      assert.match(
+        state.beforeClip,
+        /^inset\(0px(?: 0(?:px|%) 0px 0px)?\)$/,
+        `${route}: beforeClip=${state.beforeClip}`,
+      );
+      assert.equal(state.firstRefText, "Configuration Reference");
+      assert.equal(state.firstRefHref, "/reference/configuration/");
+      if (route === "/reference/configuration/") {
+        assert.equal(state.h1, "Configuration Reference");
+      }
+
+      if (!baselineGeometry) {
+        baselineGeometry = state.rows;
+      } else {
+        assert.equal(state.rows.length, baselineGeometry.length);
+        for (let i = 0; i < state.rows.length; i++) {
+          const prev = baselineGeometry[i];
+          const curr = state.rows[i];
+          assert.equal(curr.href, prev.href);
+          assert(
+            Math.abs(curr.top - prev.top) <= 0.5,
+            `sidebar layout shift on ${route} row ${curr.href}: top ${prev.top} -> ${curr.top}`,
+          );
+          assert(
+            Math.abs(curr.height - prev.height) <= 0.5,
+            `sidebar row height shift on ${route} row ${curr.href}: ${prev.height} -> ${curr.height}`,
+          );
+        }
+      }
     }
   });
 });
