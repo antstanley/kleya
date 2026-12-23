@@ -343,6 +343,17 @@ The Space was created by an earlier release, whose records this release cannot r
 
 `kleya node revoke` has revoked the Node on this host and closed its sessions, but the Node did not acknowledge. The reason is on stderr. Your host no longer trusts the Node, so nothing is left to do for its safety. To let the Node know, repeat `kleya node revoke <HANDLE>` when it is reachable. A Node that acted on the notice but whose answer was lost stays silent, and the command keeps exiting `76`.
 
+The Node's access to your Spaces is separate, and `76` says nothing about it. Read stderr, or `spaces` in the output of `--json`: every Space in which it may still have access is named with the command that ends it.
+
+## `kleya node revoke` exits `1`
+
+The Node is revoked, but you agreed to end its access to your Spaces and that is not complete. stderr names each Space with the reason and the command:
+
+- **`whether node … has access is not known`:** the root key could not be unlocked, the store did not answer in time, or a record could not be read. Fix the cause, for example unlock the key store, and run the command.
+- **`was not revoked`:** nothing was changed. If [hosts cannot get the new keys](#a-host-cannot-get-the-new-keys), decide about them first.
+- **`whether node … has lost its access is not known`:** the change was sent to the bucket and nothing said whether it arrived. Run the command, which is safe if it did.
+- **`has no access any more, but the steps named above are left`:** run the command to finish them.
+
 ## `kleya update` issues
 
 - **Exit `2` in non-interactive shells:** `kleya update` refuses to prompt when stdin is not a terminal; pass `kleya update --yes` (or `--check` to inspect only).

@@ -44,6 +44,10 @@ When `kleyad` does not start, `kleya` now reports its exit status and how to see
 
 **You can now end a host's access to a Space before its grant expires.** [`kleya space revoke`](docs/spaces.md#removing-a-member) ends every grant of one host, releases its workspaces and gives the Space new keys, so that others accept nothing that the host stores afterwards, and it cannot read what is written with the new keys. It can still read what was stored before. The host need not be reachable. Remove its access to the bucket as well. `kleya space members` lists who has access, and `kleya space rotate-keys` changes the keys without ending anyone's access. Neither command leaves a host behind without saying so.
 
+**`kleya node revoke` now also offers to end the Node's access to your Spaces.** Once the Node is revoked, it looks for it in the Spaces configured on this host, names those in which it has access, and asks on a terminal. `--spaces` does it without a question, and `--json` then lists what became of each Space. The exit status is `1` if you agreed and a Space is left; `74` and `76` keep their meaning. Without a terminal and without the flag nothing changes. See [Revoking a Node](docs/nodes.md#revoking-a-node).
+
+Commands for a Space now refuse a configuration file `~/.config/kleya/spaces/<name>.json` that is a copy of another Space's. They used to act on the Space named inside it.
+
 `kleya space mount`, `kleya space attach` and `kleya space creds sync` now read the bucket before they issue anything, so the machine with the root key needs `kleya-spaced` and access to the bucket for them too. Hosts check once a minute whether their access has ended.
 
 Releases now carry the [agent skill](README.md#agent-skill-optional) as `using-kleya.skill` and its installer as `install-skill.sh`. No release up to `v0.1.0-rc.6` has them, so the documented `install-skill.sh` URL was not found. The installer now takes the skill from its own release. It used to ask for the latest release that is not a prerelease, and there is none.

@@ -189,6 +189,7 @@ A Node or person has two things that must both end: the right to take part in th
    # Any other host by the endpoint ID that `kleya space members` shows
    kleya space revoke work --member <ENDPOINT_ID>
    ```
+   If you no longer trust a Node at all, [`kleya node revoke dev`](nodes.md#revoking-a-node) revokes the Node and then offers to do this for every Space in which it has access.
 3. Remove its bucket credentials or role with your storage provider. Steps 2 and 3 can be done in either order. Do not wait for one before you do the other.
 4. Replace session credentials that it received through `kleya space creds`, at whoever issued them.
 5. Run [`kleya space recover work`](#checking-and-repairing-stored-records) to see whether anything was damaged.

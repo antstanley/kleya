@@ -254,6 +254,7 @@ async fn json_is_one_document_and_only_for_a_complete_local_revocation() {
         closed_sessions: 2,
         node_acknowledged: reason.is_none(),
         reason: reason.map(str::to_owned),
+        spaces: None,
     };
     for (answer, code, reason) in [
         (told(CoreFrame::Ok, revoked(true)), 0, None),

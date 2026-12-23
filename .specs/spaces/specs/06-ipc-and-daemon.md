@@ -41,7 +41,7 @@ kleya space daemon status <name>
 kleya space daemon stop <name> [--force]
 ```
 
-`kleya space init` persists `SpaceConfig` atomically at `~/.config/kleya/spaces/<name>.json` (`0600`, overridable via `KLEYA_SPACES_DIR`), stores `KeyEnvelope` in the selected `--key-store` (default `file` at `~/.config/kleya/spaces/<name>.key`), and publishes the initial `manifest.sealed` via `kleya-spaced worker` when `kleya-spaced` is installed in `capabilities.bin_dir`. `kleya space mount` defaults `--mountpoint` to `~/space/<name>`.
+`kleya space init` persists `SpaceConfig` atomically at `~/.config/kleya/spaces/<name>.json` (`0600`, overridable via `KLEYA_SPACES_DIR`; a command that reads it refuses a file whose `space_name` is not `<name>` with `ConfigInvalid`), stores `KeyEnvelope` in the selected `--key-store` (default `file` at `~/.config/kleya/spaces/<name>.key`), and publishes the initial `manifest.sealed` via `kleya-spaced worker` when `kleya-spaced` is installed in `capabilities.bin_dir`. `kleya space mount` defaults `--mountpoint` to `~/space/<name>`.
 
 ---
 
@@ -137,7 +137,7 @@ These commands need the root key, so only someone who can unlock the Space's `Ke
 
 **`kleya space members <name>`** lists the live members, at most `ACCESS_MEMBERS_MAX` and then the total: endpoint ID, paired Node if this host has one, role, workspaces, expiry and whether it has the current keys. A member is found by the live grant in its `PeerPresence` or in a lease that it holds. A host that unmounted cleanly is not listed. With `--json`, stdout carries a `CliEnvelope` whose items are `SpaceMember`. If a record that may belong to a live member could not be read, stderr names it with the reason (`unreadable` or `unknown-key`, see below) and the command exits `1`.
 
-**`kleya space revoke <name>`** ends all grants of one member. `--node` takes the endpoint from the `HostBinding`, whether `paired` or `revoked`. `--member` takes any endpoint ID, listed or not. **`kleya space rotate-keys <name>`** does the same without naming a member. It is for the case where a grant has expired and the former member may still read the bucket.
+**`kleya space revoke <name>`** ends all grants of one member. `--node` takes the endpoint from the `HostBinding`, whether `paired` or `revoked`. `--member` takes any endpoint ID, listed or not. `kleya node revoke` can do the same for all Spaces of a Node (see [Spaces of the Node](../../cli/specs/01-command-tree.md#spaces-of-the-node)). **`kleya space rotate-keys <name>`** does the same without naming a member. It is for the case where a grant has expired and the former member may still read the bucket.
 
 ```text
 revoke 3f9c…e1 (node 'dev') from Space 'work' and change its keys? Edits it has not stored will not be accepted. [y/N]
@@ -248,9 +248,9 @@ A worker request carries the keys of one generation, and `access-read` and `acce
 - *Let any host repair the record.* **A host that holds a newer record stores it again.** The root signature makes the source unimportant, and hosts that come later then see the current state.
 - *Deliver keys through the store.* **Do not require the operator to reach each host.** Agents are often offline or behind a `kleyad` that the operator's machine cannot reach at that moment.
 - *Exit `1` for a change with steps left.* **Do not reuse `76` or `74`.** `76` belongs to `kleya node revoke`, and `74` would suggest that the member still has access.
+- *Revoking with the Node.* **`kleya node revoke` offers to do the same for each Space in which the Node is a live member, and `kleya terminate` does not.** It asks because this interrupts the member's work and may ask for the root key, and `--spaces` agrees in advance. `kleya terminate` ends the machine that holds the grant, after its Spaces have unmounted there. If the machine may have been copied, revoke the Node first or run `kleya space revoke`, which accepts any endpoint ID later too.
 
 **Open questions**
 
 - *How soon hosts notice.* A read a minute is recommended. A shorter interval costs more requests and narrows only the time in which a mounted Space stays open or a peer is still admitted, since a host reads the access record before it judges a stored record.
-- *Revoking with the Node.* Should `kleya node revoke` or `kleya terminate` offer to run `kleya space revoke` for each Space? This change recommends a hint only, because it needs the root key and interrupts the member's work in every Space.
 - *Encrypting old content again.* Is a command wanted that uploads a Space again under new keys and deletes the old objects? It would protect content that the former member never downloaded, at the price of a full upload.

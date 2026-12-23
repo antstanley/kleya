@@ -318,7 +318,8 @@ kleya node update dev \
   --core-binary ./target/aarch64-unknown-linux-gnu/release/kleyad \
   --binary ./target/aarch64-unknown-linux-gnu/release/kleya-noded
 
-# Stop trusting a Node on this host, then tell the Node, which may be offline
+# Stop trusting a Node on this host, then tell the Node, which may be offline.
+# On a terminal, it then offers to end the Node's access to your Spaces
 kleya node revoke dev
 
 # Unmount the Spaces on the Node, terminate it via its compute provider, and remove the local binding
@@ -342,7 +343,15 @@ If a Space on the Node does not confirm that its edits are stored, `kleya termin
 
 - **All handles of a machine.** Revoking one handle revokes every handle that belongs to the same machine.
 - **Pairing again.** A revoked pairing never comes back. Terminate a cloud Node and launch another. Give a manual Node a new handle, with a new `binding.json` on the Node for that handle, and enroll it again.
-- **Spaces on the Node.** Revoking does not unmount Spaces on the Node, end the Space grants it holds, or remove its access to the bucket. For each Space, also run `kleya space revoke SPACE --node HANDLE`, before or after `kleya node revoke`. Otherwise other members admit the Node until its grant expires (`--grant-ttl-hours`). Remove its bucket access with your storage provider. See [Removing a member](spaces.md#removing-a-member). If the Node still cooperates, run `kleya space creds revoke SPACE --node HANDLE` before `kleya node revoke`.
+- **Spaces of the Node.** A revoked Node keeps its access to Spaces until its grant expires (`--grant-ttl-hours`). On a terminal, `kleya node revoke` therefore looks for the Node in every Space configured on this host, and asks whether to end its access:
+
+  ```text
+  node 'dev' (3f9c…e1) still has access to Spaces 'docs', 'work'. End that and change the keys of each? Edits that the Node has not stored will not be accepted. [y/N] (60 s, then no)
+  ```
+
+  This needs the root key of each Space, `kleya-spaced` and access to the bucket. A yes does the same as [`kleya space revoke`](spaces.md#removing-a-member) for each Space. The Node itself is already revoked when the question appears, whatever you answer. In scripts, add `--spaces` to do it without a question. Without a terminal and without the flag, the command only reminds you.
+- **Spaces that are left.** For each Space whose access did not end, the command prints the reason and the `kleya space revoke SPACE --node HANDLE` to run. This includes Spaces that do not list the Node: if it unmounted the Space, it can still hold a grant that has not expired. Their keys are not changed.
+- **What you still have to do.** Revoking does not remove the Node's access to the bucket. Do that with your storage provider. If the Node still cooperates, first unmount its Spaces, so that its edits are stored, and run `kleya space creds revoke SPACE --node HANDLE`, both before `kleya node revoke`. A Space that the Node has unmounted no longer lists it, so also run `kleya space revoke SPACE --node HANDLE` for each of them.
 
 ## Building a custom compute provider plugin (`node-provider/v1`)
 

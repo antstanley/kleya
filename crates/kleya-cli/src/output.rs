@@ -16,6 +16,37 @@ pub fn line(text: impl Display) -> Result<()> {
     write_line(&mut io::stdout().lock(), text)
 }
 
+/// Where a command prints the lines of its result.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Results {
+    Stdout,
+    /// For a command whose stdout carries one JSON document.
+    Stderr,
+}
+
+impl Results {
+    /// Where the lines go with or without `--json`.
+    #[must_use]
+    pub fn beside(json: bool) -> Self {
+        if json {
+            Self::Stderr
+        } else {
+            Self::Stdout
+        }
+    }
+
+    /// Print one line of a result. On stderr it is a message, and is dropped like one.
+    pub fn line(self, text: impl Display) -> Result<()> {
+        match self {
+            Self::Stdout => line(text),
+            Self::Stderr => {
+                hint(text);
+                Ok(())
+            }
+        }
+    }
+}
+
 /// Print one row of a list on stdout. A tab or line feed in a field stays in its column.
 pub fn row(fields: &[&dyn Display]) -> Result<()> {
     write_row(&mut io::stdout().lock(), fields)

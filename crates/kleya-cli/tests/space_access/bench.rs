@@ -30,6 +30,7 @@ use space_core::{
 };
 use space_daemon::{records::put_sealed, service::error_code, worker::execute_worker};
 use std::{
+    collections::BTreeMap,
     fs,
     future::Future,
     io::Write as _,
@@ -74,6 +75,8 @@ pub struct Turn {
     /// The machine that asks.
     pub machine: PathBuf,
     pub kind: &'static str,
+    /// Bucket of the Space.
+    pub bucket: String,
 }
 
 type Step = Pin<Box<dyn Future<Output = Fate> + Send>>;
@@ -150,7 +153,8 @@ impl std::io::Write for Log {
 
 /// Answers every `kleya-spaced worker` of the test.
 struct Workers {
-    disk: Arc<InMemoryObjectStore>,
+    /// The buckets by name.
+    disks: Mutex<BTreeMap<String, Arc<InMemoryObjectStore>>>,
     hook: Mutex<Option<Hook>>,
     /// Whether the last worker was ended by [`Fate::EndAt`].
     was_ended: AtomicBool,
@@ -181,14 +185,18 @@ impl Workers {
         stream.read_line(&mut request).await.unwrap();
         let machine = PathBuf::from(machine.trim_end());
         // A worker that was stopped with its `kleya` sends nothing.
-        let Ok(request) = serde_json::from_str::<WorkerRequest>(&request) else {
+        let Ok(document) = serde_json::from_str::<serde_json::Value>(&request) else {
             return;
         };
+        let bucket = document["config"]["bucket"].as_str().unwrap().to_owned();
+        let request: WorkerRequest = serde_json::from_value(document).unwrap();
+        let disk = Arc::clone(&self.disks.lock().unwrap()[&bucket]);
         let hook = self.hook.lock().unwrap().clone();
         let kind = kind_of(&request);
         let turn = Turn {
             machine: machine.clone(),
             kind,
+            bucket,
         };
         let fate = match hook {
             Some(hook) => hook(turn).await,
@@ -199,7 +207,7 @@ impl Workers {
             _ => None,
         };
         let line = Arc::new(Line {
-            disk: Arc::clone(&self.disk),
+            disk,
             end,
             count: AtomicUsize::new(0),
             ended: Notify::new(),
@@ -294,7 +302,12 @@ impl Machine {
         self.bindings().save(&binding, None).unwrap();
     }
 
+    /// `kleya space <args>`.
     pub fn command(&self, args: &[&str]) -> tokio::process::Command {
+        self.kleya(&[&["space"], args].concat())
+    }
+
+    pub fn kleya(&self, args: &[&str]) -> tokio::process::Command {
         let mut command = tokio::process::Command::new(env!("CARGO_BIN_EXE_kleya"));
         command
             .env("HOME", self.home.path())
@@ -303,7 +316,6 @@ impl Machine {
             .env("KLEYA_SPACES_DIR", self.path("spaces"))
             .arg("--config")
             .arg(self.path("config.toml"))
-            .arg("space")
             .args(args)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
@@ -413,7 +425,7 @@ fn blake3_hex(text: &str) -> String {
     space_core::model::Blake3Digest::hash(text.as_bytes()).to_hex()
 }
 
-async fn finish(mut child: tokio::process::Child) -> Out {
+pub async fn finish(mut child: tokio::process::Child) -> Out {
     let (mut stdout, mut stderr) = (String::new(), String::new());
     let (mut out, mut err) = (child.stdout.take().unwrap(), child.stderr.take().unwrap());
     let (read_out, read_err) = tokio::join!(
@@ -448,22 +460,25 @@ impl Member {
     }
 }
 
+/// The task that answers the workers, until every Space of the test is gone.
+struct Server(tokio::task::JoinHandle<()>);
+
+impl Drop for Server {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
 pub struct Bench {
     pub clock: Arc<FakeClock>,
     pub disk: Arc<InMemoryObjectStore>,
     workers: Arc<Workers>,
-    server: tokio::task::JoinHandle<()>,
-    bin: tempfile::TempDir,
+    server: Arc<Server>,
+    bin: Arc<tempfile::TempDir>,
     /// The machine that has created the Space.
-    pub machine: Machine,
+    pub machine: Arc<Machine>,
     pub root: DecodedKeyEnvelope,
     pub config: SpaceConfig,
-}
-
-impl Drop for Bench {
-    fn drop(&mut self) {
-        self.server.abort();
-    }
 }
 
 fn new_machine(bin: &Path) -> Machine {
@@ -480,16 +495,15 @@ fn new_machine(bin: &Path) -> Machine {
 impl Bench {
     pub async fn new() -> Self {
         let clock = Arc::new(FakeClock::new(SystemClock.now_unix()));
-        let disk = Arc::new(InMemoryObjectStore::new(clock.clone()));
         let workers = Arc::new(Workers {
-            disk: Arc::clone(&disk),
+            disks: Mutex::default(),
             hook: Mutex::new(None),
             was_ended: AtomicBool::new(false),
             log: Log::default(),
         });
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
-        let server = tokio::spawn(Arc::clone(&workers).serve(listener));
+        let server = Arc::new(Server(tokio::spawn(Arc::clone(&workers).serve(listener))));
         let bin = tempfile::tempdir_in("/tmp").unwrap();
         let script = bin.path().join("kleya-spaced");
         let text = format!(
@@ -500,12 +514,38 @@ impl Bench {
         fs::set_permissions(&script, fs::Permissions::from_mode(0o700)).unwrap();
         fs::set_permissions(bin.path(), fs::Permissions::from_mode(0o700)).unwrap();
 
-        let machine = new_machine(bin.path());
-        let init = ["init", "alpha", "--bucket", "test-bucket"];
+        let machine = Arc::new(new_machine(bin.path()));
+        Self::init("alpha", clock, workers, server, Arc::new(bin), machine).await
+    }
+
+    /// Another Space of the same machine, in a bucket of its own.
+    pub async fn sibling(&self, name: &str) -> Self {
+        let (clock, workers) = (Arc::clone(&self.clock), Arc::clone(&self.workers));
+        let (server, bin) = (Arc::clone(&self.server), Arc::clone(&self.bin));
+        Self::init(name, clock, workers, server, bin, Arc::clone(&self.machine)).await
+    }
+
+    async fn init(
+        name: &str,
+        clock: Arc<FakeClock>,
+        workers: Arc<Workers>,
+        server: Arc<Server>,
+        bin: Arc<tempfile::TempDir>,
+        machine: Arc<Machine>,
+    ) -> Self {
+        let bucket = format!("{name}-bucket");
+        let disk = Arc::new(InMemoryObjectStore::new(clock.clone()));
+        let is_new = workers
+            .disks
+            .lock()
+            .unwrap()
+            .insert(bucket.clone(), Arc::clone(&disk));
+        assert!(is_new.is_none(), "{name} is there already");
+        let init = ["init", name, "--bucket", &bucket];
         machine.run(&init).await.exits(0);
-        let read = |name: &str| fs::read(machine.path(name)).unwrap();
-        let config = serde_json::from_slice(&read("spaces/alpha.json")).unwrap();
-        let envelope: KeyEnvelope = serde_json::from_slice(&read("spaces/alpha.key")).unwrap();
+        let read = |kind: &str| fs::read(machine.path(&format!("spaces/{name}.{kind}"))).unwrap();
+        let config = serde_json::from_slice(&read("json")).unwrap();
+        let envelope: KeyEnvelope = serde_json::from_slice(&read("key")).unwrap();
         let root = HybridSigningKeyPair::from_key_envelope(&envelope).unwrap();
         Self {
             clock,
@@ -599,8 +639,14 @@ impl Bench {
 
     /// Attach the Space on a new host.
     pub async fn member(&self) -> Member {
+        let endpoint = IrohEndpointId::from_bytes(space_core::crypto::random_bytes().unwrap());
+        self.member_at(endpoint).await
+    }
+
+    /// Attach the Space on the host whose endpoint is `endpoint`.
+    pub async fn member_at(&self, endpoint: IrohEndpointId) -> Member {
         let mut member = Member {
-            endpoint: IrohEndpointId::from_bytes(space_core::crypto::random_bytes().unwrap()),
+            endpoint,
             signer: HybridSigningKeyPair::generate().unwrap(),
             kem: MlKem768KeyPair::generate().unwrap(),
             grant: None,

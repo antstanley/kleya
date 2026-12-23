@@ -56,9 +56,12 @@ use tokio_util::sync::CancellationToken;
 use zeroize::Zeroizing;
 
 mod access;
+mod node_access;
 mod owner;
 mod recover;
 
+pub(crate) use access::Change;
+pub(crate) use node_access::{find_node, NodeAccess, NodeMember};
 use owner::{overtaken, CurrentAccess, Owner};
 
 const SPACED_AUTOSTART_TIMEOUT: Duration = Duration::from_secs(5);
@@ -1482,6 +1485,17 @@ fn load_space_config_in(dir: &Path, name: &str) -> Result<SpaceConfig> {
         reason: format!("invalid space config '{}': {e}", path.display()),
     })?;
     cfg.validate().map_err(map_space_err)?;
+    // The key and the access record are found by the name inside. A copy of the file under
+    // another name would let a command change a Space that nobody has named.
+    if cfg.space_name != space_name {
+        return Err(Error::ConfigInvalid {
+            reason: format!(
+                "space config '{}' is that of Space '{}'",
+                path.display(),
+                cfg.space_name
+            ),
+        });
+    }
     Ok(cfg)
 }
 

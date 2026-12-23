@@ -1,6 +1,6 @@
 ---
 name: using-kleya
-description: Use whenever the user wants to launch, enroll, connect to, run commands or coding harnesses on, copy files to/from, list, or terminate a Kleya Node, or create, mount, attach, sync credentials into, or manage an encrypted Kleya Space via the `kleya` CLI — including phrasings like "give me a dev box", "launch a sandbox", "spin up an arm64 Node", "claude code on EC2", "kleya launch", "connect to my Node", "mount a Space", "attach my Space to a Node", "terminate my Node", or diagnosing kleya errors (exit codes 2, 3, 4, 6, 8, 9, 70, 74, 75, 76). Prefer this skill over reaching for raw `aws ec2 …` commands whenever `kleya` can do the job.
+description: Use whenever the user wants to launch, enroll, connect to, run commands or coding harnesses on, copy files to/from, list, or terminate a Kleya Node, or create, mount, attach, sync credentials into, or manage an encrypted Kleya Space via the `kleya` CLI — including phrasings like "give me a dev box", "launch a sandbox", "spin up an arm64 Node", "claude code on EC2", "kleya launch", "connect to my Node", "mount a Space", "attach my Space to a Node", "terminate my Node", "revoke my Node's access", or diagnosing kleya errors (exit codes 2, 3, 4, 6, 8, 9, 70, 74, 75, 76). Prefer this skill over reaching for raw `aws ec2 …` commands whenever `kleya` can do the job.
 ---
 
 # Using kleya
@@ -159,11 +159,14 @@ kleya space rotate-keys work
 
 **Ask the user before `kleya space revoke` or `kleya space rotate-keys`, and add `--yes` only after they agreed in this turn.** `revoke` ends a host's work in that Space: edits it has not stored are lost to others. You may run `kleya space members` at any time.
 
-- `revoke` does not remove the host's bucket credentials. Tell the user to remove them too. `kleya node revoke` does not end Space access, and `kleya space creds revoke` ends session credentials only.
+**Ask the user before `kleya node revoke`, and ask separately about the Node's Spaces.** Name the Node, and the Spaces that `kleya space members` shows it in. Add `--spaces`, or answer `y` to its question, only after the user agreed in this turn that the Node loses its access to those Spaces, the edits it has not stored, and that the keys change. If they did not agree, run it without `--spaces` and without a terminal, or answer `n`.
+
+- `revoke` does not remove the host's bucket credentials. Tell the user to remove them too. `kleya node revoke` ends Space access only with `--spaces` or after a yes, and `kleya space creds revoke` ends session credentials only.
 - If a command says that access records are in conflict, show the message to the user before you run `rotate-keys`: a host may have had access that it should not have.
 - If a command names hosts that cannot get the new keys, show them to the user. Never add `--allow-undelivered` unless the user has seen which hosts get no keys.
 - Never delete `~/.config/kleya/spaces/<name>.access`. If a message says that it cannot be used, show it to the user.
 - Exit `1` from either command means that the change is in force and a step named on stderr is left. Repeat the command, which is safe.
+- `kleya node revoke --spaces --json` lists each Space under `spaces` with an `outcome`. Report every one that is not `revoked`, with its reason; a `not-listed` Node can still hold a grant. With exit `74` stdout is empty and stderr says the same. Do not run the `kleya space revoke` commands that it prints without asking.
 
 ## Configuration (`~/.config/kleya/config.toml`)
 
@@ -225,7 +228,7 @@ Update the workstation first, then each paired Node with `kleya node update`, be
 | Code | Meaning | Action |
 |---|---|---|
 | `0` | Success | — |
-| `1` | Bootstrap user-data exceeds 16 KiB gzipped cap (or unverified commit in `verify-commit`, failing records or no complete snapshot in `space recover`, a step left after `space revoke` or `space rotate-keys`, or an unreadable record in `space members`) | Trim bootstrap inputs, inspect commit signature, show the failing records or lost files to the user, or repeat `space revoke` / `rotate-keys` |
+| `1` | Bootstrap user-data exceeds 16 KiB gzipped cap (or unverified commit in `verify-commit`, failing records or no complete snapshot in `space recover`, a step left after `space revoke` or `space rotate-keys`, a Space left after `node revoke --spaces`, or an unreadable record in `space members`) | Trim bootstrap inputs, inspect commit signature, show the failing records or lost files to the user, or repeat `space revoke` / `rotate-keys`. After `node revoke`, show the Spaces that stderr names, and ask before running a command for them |
 | `2` | Invalid config/flags, missing capability/provider, a plugin or capability Kleya does not publish, `cap update --node` or `node update` without a suitable local binary, destination exists without `--force`, a Space grant that was revoked or has expired, Space access records in conflict, or non-TTY `update` without `--yes` | Read stderr; run suggested `kleya cap enable` / `kleya node provider enable` or fix config |
 | `3` | Node, binding, default VPC, or subnet not found | Check `--region` / `kleya list` / `aws ec2 create-default-vpc` or set `subnet_id` |
 | `4` | Ambiguous handle | Disambiguate with the immutable provider ID (e.g. `i-...`) |
@@ -236,7 +239,7 @@ Update the workstation first, then each paired Node with `kleya node update`, be
 | `70` | Compute provider plugin or auth adapter error | Inspect stderr for upstream AWS/provider error |
 | `74` | I/O, IPC, an invalid reply of a plugin, daemon or Node, output that cannot be written, unreachable `kleyad.sock`, revision mismatch, failed/partial `kleya update`, a pushed binary the Node refused or rolled back, `garbage collection stopped`, or `flush of workspace ... is incomplete` | Check `kleya daemon status`; run `kleya node update <handle>` on revision mismatch; after a failed update report what stderr names before retrying. For the two Space messages, report the object or path they name; edits are kept, so retry, and never answer with `space unmount --force` |
 | `75` | Space workspace `LeaseFenced` | Another host took over or `strict` offline grace (120s) expired; inspect `ws/.quarantine/` before reattaching |
-| `76` | `node revoke`: the Node is no longer trusted here, but it did not acknowledge | Repeat the command to notify it; do not treat it as still paired |
+| `76` | `node revoke`: the Node is no longer trusted here, but it did not acknowledge | Repeat the command to notify it; do not treat it as still paired. With `--spaces`, also check what stderr or `spaces` says about each Space |
 | `130` | Cancelled (SIGINT / Ctrl-C) | Stop and ask the user before retrying |
 
 ## Quick reference
@@ -260,7 +263,7 @@ kleya list [--json]
 kleya connect <handle>
 kleya terminate <handle> [--yes] [--discard-unflushed]
 kleya node configure|apply|exec|harness|terminal|copy|enroll|update <handle> ...
-kleya node revoke <handle> [--json]         # works when the Node is offline
+kleya node revoke <handle> [--spaces] [--json]   # works when the Node is offline
 
 # Spaces
 kleya space init|mount|unmount|status|ws|attach|scratch|artifact|creds|verify-commit|sign-commit|exec|gc|recover|members|revoke|rotate-keys|daemon ...
