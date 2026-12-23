@@ -59,7 +59,9 @@ features = ["parsing", "macros"]
 security-framework = "3.7"
 
 [dev-dependencies]
+async-trait = { workspace = true }
 kleya-daemon = { path = "../kleya-daemon" }
 kleya-net = { path = "../kleya-net" }
 node-daemon = { path = "../node-daemon" }
+space-daemon = { path = "../space-daemon" }
 tokio = { workspace = true, features = ["macros", "rt-multi-thread", "test-util"] }

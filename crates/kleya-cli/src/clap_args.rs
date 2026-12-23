@@ -561,11 +561,55 @@ pub enum SpaceCommand {
         #[arg(long, requires = "ws", conflicts_with = "copied")]
         accept_loss: bool,
     },
+    /// List the hosts that have access to a Space now
+    Members {
+        /// Space handle
+        name: String,
+        /// Print a versioned JSON envelope instead of text
+        #[arg(long)]
+        json: bool,
+    },
+    /// End a host's access to a Space and change the Space's keys
+    #[command(
+        group = clap::ArgGroup::new("target").required(true),
+        override_usage = "kleya space revoke [OPTIONS] <NAME>\n       \
+                          --node <NODE> | --member <ENDPOINT_ID>"
+    )]
+    Revoke {
+        /// Space handle
+        name: String,
+        /// Node name or host ID, also of a Node that was revoked
+        #[arg(long, group = "target")]
+        node: Option<String>,
+        /// Endpoint ID, as listed by `kleya space members`
+        #[arg(long, group = "target", value_name = "ENDPOINT_ID")]
+        member: Option<String>,
+        #[command(flatten)]
+        publish: SpacePublishArgs,
+    },
+    /// Change the keys of a Space without revoking a host
+    RotateKeys {
+        /// Space handle
+        name: String,
+        #[command(flatten)]
+        publish: SpacePublishArgs,
+    },
     /// Inspect or stop a Space's local kleya-spaced daemon
     Daemon {
         #[command(subcommand)]
         action: SpaceDaemonCommand,
     },
+}
+
+/// Options of the commands that change the keys of a Space.
+#[derive(Args, Debug, Clone, Copy)]
+pub struct SpacePublishArgs {
+    /// Go on although some hosts with access cannot get the new keys. They must be attached again
+    #[arg(long)]
+    pub allow_undelivered: bool,
+    /// Do not ask for confirmation
+    #[arg(long)]
+    pub yes: bool,
 }
 
 #[derive(Subcommand, Debug)]

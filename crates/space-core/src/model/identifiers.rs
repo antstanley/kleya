@@ -4,7 +4,7 @@ use crate::{
     error::{Result, SpaceError},
     limits::{
         AUTHOR_FIELD_BYTES_MAX, BLAKE3_DIGEST_BYTES, BLAKE3_DIGEST_HEX_LEN,
-        IROH_ENDPOINT_ID_HEX_LEN, SPACE_NAME_BYTES_MAX, WORKSPACE_NAME_BYTES_MAX,
+        IROH_ENDPOINT_ID_HEX_LEN, KEY_ID_BYTES, SPACE_NAME_BYTES_MAX, WORKSPACE_NAME_BYTES_MAX,
     },
 };
 use serde::{Deserialize, Deserializer, Serialize};
@@ -90,6 +90,117 @@ impl<'de> Deserialize<'de> for Blake3Digest {
     fn deserialize<D: Deserializer<'de>>(d: D) -> std::result::Result<Self, D::Error> {
         let s = String::deserialize(d)?;
         Self::from_hex(&s).map_err(serde::de::Error::custom)
+    }
+}
+
+/// Name of one key generation, written as 32 lowercase hexadecimal characters.
+///
+/// IDs have no order: `SpaceAccess.replaces` says which generation came first.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+pub struct KeyId([u8; KEY_ID_BYTES]);
+
+impl KeyId {
+    /// The first generation, which has no access record.
+    pub const FIRST: Self = Self([0; KEY_ID_BYTES]);
+
+    /// Choose the ID of a new generation. Never returns [`KeyId::FIRST`].
+    pub fn random() -> Result<Self> {
+        let id = Self(crate::crypto::random_bytes()?);
+        if id == Self::FIRST {
+            return Err(SpaceError::Crypto {
+                reason: "the random generator returned only zeros for a key ID".into(),
+            });
+        }
+        Ok(id)
+    }
+
+    /// Construct from raw bytes, as found in the prefix of an object.
+    #[must_use]
+    pub const fn from_bytes(bytes: [u8; KEY_ID_BYTES]) -> Self {
+        Self(bytes)
+    }
+
+    /// Parse 32 lowercase hexadecimal characters.
+    pub fn from_hex(s: &str) -> Result<Self> {
+        let invalid = || SpaceError::InvalidIdentifier {
+            kind: "KeyId",
+            reason: "must be 32 lowercase hex characters".into(),
+        };
+        if s.len() != 2 * KEY_ID_BYTES || !is_lower_hex(s) {
+            return Err(invalid());
+        }
+        let mut out = [0u8; KEY_ID_BYTES];
+        hex::decode_to_slice(s, &mut out).map_err(|_| invalid())?;
+        debug_assert_eq!(hex::encode(out), s);
+        Ok(Self(out))
+    }
+
+    /// Return the raw bytes.
+    #[must_use]
+    pub const fn as_bytes(&self) -> &[u8; KEY_ID_BYTES] {
+        &self.0
+    }
+
+    /// Encode as 32 lowercase hexadecimal characters.
+    #[must_use]
+    pub fn to_hex(&self) -> String {
+        hex::encode(self.0)
+    }
+}
+
+impl fmt::Display for KeyId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.to_hex())
+    }
+}
+
+impl fmt::Debug for KeyId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "KeyId({})", self.to_hex())
+    }
+}
+
+impl Serialize for KeyId {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> std::result::Result<S::Ok, S::Error> {
+        s.serialize_str(&self.to_hex())
+    }
+}
+
+impl<'de> Deserialize<'de> for KeyId {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> std::result::Result<Self, D::Error> {
+        let s = String::deserialize(d)?;
+        Self::from_hex(&s).map_err(serde::de::Error::custom)
+    }
+}
+
+/// `<endpoint_mac>`: keyed hash of an [`IrohEndpointId`] under `k_name`.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct EndpointToken(Blake3Digest);
+
+impl EndpointToken {
+    /// Construct from the raw keyed hash.
+    #[must_use]
+    pub const fn from_bytes(bytes: [u8; BLAKE3_DIGEST_BYTES]) -> Self {
+        Self(Blake3Digest::from_bytes(bytes))
+    }
+
+    /// Encode as 64 lowercase hexadecimal characters.
+    #[must_use]
+    pub fn to_hex(&self) -> String {
+        self.0.to_hex()
+    }
+}
+
+impl fmt::Display for EndpointToken {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.to_hex())
+    }
+}
+
+impl fmt::Debug for EndpointToken {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "EndpointToken({})", self.to_hex())
     }
 }
 
@@ -427,6 +538,17 @@ pub enum GrantRole {
     Writer,
     /// Read-only observer; may publish own `PeerPresence` only.
     Reader,
+}
+
+impl GrantRole {
+    /// Written form used in messages and on the wire.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Writer => "writer",
+            Self::Reader => "reader",
+        }
+    }
 }
 
 /// Operator local credential store backend for [`crate::model::KeyEnvelope`].

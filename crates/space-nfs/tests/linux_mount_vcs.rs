@@ -9,9 +9,10 @@ mod linux_e2e {
     use space_core::{
         crypto::{
             random_bytes, sign_commit_signing_cert, sign_commit_sshsig_and_attest,
-            HybridSigningKeyPair,
+            HybridSigningKeyPair, SpaceDomainKeys,
         },
-        model::{AuthorIdentity, CommitVcs, IrohEndpointId, SpaceName, WorkspaceName},
+        fakes::first_access,
+        model::{AuthorIdentity, CommitVcs, IrohEndpointId, KeyId, SpaceName, WorkspaceName},
     };
     use space_nfs::{
         limits::OS_UNMOUNT_TIMEOUT_SECONDS, mount_space, unmount_space, ColdReadPolicy,
@@ -148,7 +149,9 @@ mod linux_e2e {
             None,
         )
         .unwrap();
-        vfs.update_allowed_signers(std::slice::from_ref(&cert))
+        let keys = SpaceDomainKeys::derive_from_master(&[1; 32], KeyId::FIRST);
+        let access = first_access(&keys);
+        vfs.update_allowed_signers(std::slice::from_ref(&cert), access.revocations())
             .unwrap();
 
         let (server, _guard) = mount(&vfs, &mountpoint).await;

@@ -28,4 +28,5 @@ zeroize = { version = "1", features = ["derive"] }
 zstd = "0.14"
 
 [dev-dependencies]
+tempfile = "3"
 tokio = { workspace = true, features = ["macros", "rt", "test-util"] }

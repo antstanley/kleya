@@ -5,7 +5,7 @@
 
 use crate::{
     git_lock::LockedStore,
-    lease_marks::LeaseMarksFile,
+    lease_marks::JointMarks,
     packlets::{all_done, lock, parse_digest_key, read_packlet_header, Reader},
     snapshot_sync::{empty_workspace_digest, open_named_snapshot},
     worker::{escape_control, list_records, lock_signer},
@@ -56,7 +56,7 @@ impl Garbage {
 pub async fn run_gc(
     store: &dyn ObjectStore,
     authority: RecordAuthority<'_>,
-    marks: &LeaseMarksFile,
+    marks: &JointMarks,
     dry_run: bool,
     lock: Option<&WorkerLockAuthority>,
 ) -> Result<WorkerResponse> {
@@ -78,6 +78,8 @@ pub async fn run_gc(
     let locked = LockedStore::acquire(store, authority, &signer, lock).await?;
     let outcome = async {
         let garbage = scan(&locked, authority, marks).await?;
+        // From here on each renewal of the lock looks for a newer access record.
+        StoreTime::sample(&locked, authority.access).await?;
         let deleted = sweep(&locked, &authority, &garbage).await?;
         Ok(garbage.into_report(false, deleted))
     }
@@ -98,6 +100,7 @@ fn stopped(
         // The store or the lock failed, or the message gives the whole command.
         SpaceError::Storage { .. }
         | SpaceError::Conflict { .. }
+        | SpaceError::AccessChanged
         | SpaceError::Io(_)
         | SpaceError::LeaseRolledBack { .. } => String::new(),
         _ => format!(
@@ -115,13 +118,13 @@ fn stopped(
 async fn scan(
     store: &dyn ObjectStore,
     authority: RecordAuthority<'_>,
-    marks: &LeaseMarksFile,
+    marks: &JointMarks,
 ) -> Result<Garbage> {
     let scan = Scan {
         store,
         authority,
         marks,
-        started_at: StoreTime::sample(store).await?.unix(),
+        started_at: StoreTime::sample(store, authority.access).await?.unix(),
     };
     scan.run().await
 }
@@ -129,7 +132,7 @@ async fn scan(
 struct Scan<'a> {
     store: &'a dyn ObjectStore,
     authority: RecordAuthority<'a>,
-    marks: &'a LeaseMarksFile,
+    marks: &'a JointMarks,
     /// The store's time before the first record was read.
     started_at: u64,
 }
@@ -211,7 +214,7 @@ impl Scan<'_> {
     async fn collect_named_snapshots(&self) -> Result<NamedSnapshots> {
         let (authority, marks) = (&self.authority, self.marks);
         let mut named = Vec::new();
-        let mut unseen: BTreeSet<String> = marks.lease_keys().into_iter().collect();
+        let mut unseen = marks.lease_keys();
         for key in self.list_sealed("leases/").await? {
             let accept = |stored: &StoredRecord| {
                 let found = authority.lease(&key, stored)?;
@@ -329,7 +332,7 @@ impl Scan<'_> {
                 });
             }
             for named in named_by {
-                open_named_snapshot(&self.authority, named, &bytes)?;
+                open_named_snapshot(&self.authority, named, None, &bytes)?;
             }
             decode_snapshot(self.authority.keys, &bytes)
         };

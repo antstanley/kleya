@@ -4,6 +4,7 @@
 //! `GitRefLock`, `QuarantineRecord`).
 
 use crate::{
+    access::{AccessState, Revocations},
     authority::NamedSnapshot,
     crypto::{
         aead::seal_aead,
@@ -11,12 +12,13 @@ use crate::{
         kdf::{s3_keys, SpaceDomainKeys},
     },
     error::{RecordTimeReason, Result, SpaceError},
+    limits::KEY_GENERATIONS_MAX,
     model::{
         records::validate_store_copies, AuthorIdentity, Blake3Digest, CommitAttestation,
         CommitSigningCert, CommitVcs, GitRefLock, GrantRole, HybridSigningPublicKey,
-        IrohEndpointId, LeaseMode, OpHeadRecord, OpId, PeerPresence, QuarantineRecord, SliceKind,
-        SliceRoot, SnapshotHeader, SpaceGrant, SpaceId, SpaceManifest, SpaceName, StoreCopyWindow,
-        VcsMode, WorkspaceLease, WorkspaceName,
+        IrohEndpointId, KeyId, LeaseMode, OpHeadRecord, OpId, PeerPresence, QuarantineRecord,
+        SliceKind, SliceRoot, SnapshotHeader, SpaceGrant, SpaceId, SpaceManifest, SpaceName,
+        StoreCopyWindow, VcsMode, WorkspaceLease, WorkspaceName,
     },
     record_time::RecordTime,
 };
@@ -26,11 +28,13 @@ use serde::Serialize;
 const KEY_CHECK_SALT: [u8; 32] = *b"kleya-space-key-check-salt-v1---";
 const KEY_CHECK_NONCE: [u8; 12] = *b"keycheck-v01";
 const KEY_CHECK_AAD: &[u8] = b"kleya-space-manifest-key-check-v1";
+/// Revocations that one grant can list: at most one for each generation but the first.
+const GRANT_REVOCATIONS_MAX: usize = KEY_GENERATIONS_MAX - 1;
 
 /// Compute the deterministic `key_check_b64` tag stored inside [`SpaceManifest`] proving
-/// knowledge of `k_obj_root` without leaking key material.
+/// knowledge of the first generation's `k_obj_root` without leaking key material.
 pub fn create_key_check_tag(keys: &SpaceDomainKeys, space_id: &SpaceId) -> Result<String> {
-    let k_check = keys.derive_object_key(&KEY_CHECK_SALT);
+    let k_check = keys.derive_object_key(&KeyId::FIRST, &KEY_CHECK_SALT)?;
     let tag = seal_aead(
         &k_check,
         &KEY_CHECK_NONCE,
@@ -78,6 +82,9 @@ struct RecordClaim<'a> {
     scope: RecordScope<'a>,
     /// The record's own timestamp.
     record_time: u64,
+    /// What has been revoked, and the store's time for the record. `None` only for the header of
+    /// a snapshot that an accepted record names: that record is judged in its place.
+    revoked: Option<(&'a Revocations, &'a RecordTime)>,
 }
 
 /// Verify the authority behind a member-signed record per `01-domain-model.md`:
@@ -85,6 +92,7 @@ struct RecordClaim<'a> {
 /// - With a grant, it MUST verify under `root_public_key`, match `space_id`, the signer and the
 ///   endpoint named by the record, satisfy `scope`, and have been live at the record's own
 ///   timestamp. The caller has already compared that timestamp with the store's time.
+/// - If the access record ends the grant, the store MUST have had the record by then.
 fn verify_member_authority(
     space_id: &SpaceId,
     root_public_key: &HybridSigningPublicKey,
@@ -123,6 +131,9 @@ fn verify_member_authority(
         return Err(SpaceError::Unauthorized {
             reason: "record endpoint does not match SpaceGrant.member".into(),
         });
+    }
+    if let Some((access, time)) = claim.revoked {
+        time.check_revocation(claim.record_time, access.ended_at(grant))?;
     }
     verify_record_scope(grant, claim.scope)
 }
@@ -280,12 +291,18 @@ struct SpaceGrantBody<'a> {
     workspaces: &'a [WorkspaceName],
     issued_at: u64,
     expires_at: u64,
+    key_id: &'a KeyId,
+    revocations: &'a [KeyId],
 }
 
 /// Mint a root-signed [`SpaceGrant`] authorizing a peer endpoint and ephemeral hybrid key.
-#[allow(clippy::too_many_arguments)]
+///
+/// The grant names the generation of `access` and lists every revocation of `member` in it, so
+/// none of these ends the new grant.
+#[allow(clippy::too_many_arguments)] // One argument per field of the grant.
 pub fn sign_space_grant(
     root_signer: &HybridSigningKeyPair,
+    access: &AccessState,
     member: IrohEndpointId,
     member_public_key: HybridSigningPublicKey,
     role: GrantRole,
@@ -300,6 +317,9 @@ pub fn sign_space_grant(
     }
     let _ = member_public_key.decode_raw()?;
     let space_id = root_signer.space_id();
+    let key_id = access.key_id();
+    let revocations = access.revocations().of_member(&member);
+    assert!(revocations.len() <= GRANT_REVOCATIONS_MAX);
     let payload = canonical_cbor(&SpaceGrantBody {
         version: 1,
         space_id: &space_id,
@@ -309,6 +329,8 @@ pub fn sign_space_grant(
         workspaces: &workspaces,
         issued_at,
         expires_at,
+        key_id: &key_id,
+        revocations: &revocations,
     })?;
     let signature = root_signer.sign_record("space-grant", &payload)?;
     Ok(SpaceGrant {
@@ -320,20 +342,25 @@ pub fn sign_space_grant(
         workspaces,
         issued_at,
         expires_at,
+        key_id,
+        revocations,
         signature,
     })
 }
 
-/// Verify a [`SpaceGrant`]'s root signature, `space_id`, and expiry against `now_unix`.
+/// Verify a [`SpaceGrant`]'s root signature, `space_id`, and expiry against `now_unix`, and that
+/// no revocation ends it.
 ///
 /// For grants presented now. A stored record is judged by the store's time instead.
 pub fn verify_space_grant(
     grant: &SpaceGrant,
     expected_space_id: &SpaceId,
     root_public_key: &HybridSigningPublicKey,
+    access: &Revocations,
     now_unix: u64,
 ) -> Result<()> {
     verify_grant_identity(grant, expected_space_id, root_public_key)?;
+    access.check_grant(grant)?;
     if now_unix >= grant.expires_at {
         return Err(SpaceError::GrantExpired {
             expires_at: grant.expires_at,
@@ -344,7 +371,7 @@ pub fn verify_space_grant(
 }
 
 /// Verify everything about a [`SpaceGrant`] that does not depend on time.
-fn verify_grant_identity(
+pub(crate) fn verify_grant_identity(
     grant: &SpaceGrant,
     expected_space_id: &SpaceId,
     root_public_key: &HybridSigningPublicKey,
@@ -357,6 +384,11 @@ fn verify_grant_identity(
     if grant.expires_at <= grant.issued_at {
         return Err(SpaceError::Validation {
             reason: "SpaceGrant.expires_at must be greater than issued_at".into(),
+        });
+    }
+    if grant.revocations.len() > GRANT_REVOCATIONS_MAX {
+        return Err(SpaceError::Validation {
+            reason: format!("SpaceGrant lists more than {GRANT_REVOCATIONS_MAX} revocations"),
         });
     }
     let _ = grant.member_public_key.decode_raw()?;
@@ -374,6 +406,8 @@ fn verify_grant_identity(
         workspaces: &grant.workspaces,
         issued_at: grant.issued_at,
         expires_at: grant.expires_at,
+        key_id: &grant.key_id,
+        revocations: &grant.revocations,
     })?;
     verify_hybrid_signature(root_public_key, "space-grant", &payload, &grant.signature)
 }
@@ -389,6 +423,8 @@ struct PeerPresenceBody<'a> {
     relay_url: &'a Option<String>,
     direct_addrs: &'a [String],
     leased_workspaces: &'a [WorkspaceName],
+    key_id: &'a KeyId,
+    mlkem768_encaps_key_b64: &'a str,
     updated_at: u64,
 }
 
@@ -402,6 +438,8 @@ pub fn sign_peer_presence(
     relay_url: Option<String>,
     direct_addrs: Vec<String>,
     leased_workspaces: Vec<WorkspaceName>,
+    key_id: KeyId,
+    mlkem768_encaps_key_b64: String,
     updated_at: u64,
 ) -> Result<PeerPresence> {
     let member_public_key = signer.public_key().clone();
@@ -413,6 +451,8 @@ pub fn sign_peer_presence(
         relay_url: &relay_url,
         direct_addrs: &direct_addrs,
         leased_workspaces: &leased_workspaces,
+        key_id: &key_id,
+        mlkem768_encaps_key_b64: &mlkem768_encaps_key_b64,
         updated_at,
     })?;
     let signature = signer.sign_record("peer-presence", &payload)?;
@@ -424,6 +464,8 @@ pub fn sign_peer_presence(
         relay_url,
         direct_addrs,
         leased_workspaces,
+        key_id,
+        mlkem768_encaps_key_b64,
         updated_at,
         signature,
     })
@@ -434,6 +476,7 @@ pub fn verify_peer_presence(
     record: &PeerPresence,
     expected_space_id: &SpaceId,
     root_public_key: &HybridSigningPublicKey,
+    access: &Revocations,
     time: &RecordTime,
 ) -> Result<()> {
     if record.space_id != *expected_space_id {
@@ -452,6 +495,7 @@ pub fn verify_peer_presence(
             member: Some(&record.endpoint_id),
             scope: RecordScope::AnyRole,
             record_time: record.updated_at,
+            revoked: Some((access, time)),
         },
     )?;
     let payload = canonical_cbor(&PeerPresenceBody {
@@ -462,6 +506,8 @@ pub fn verify_peer_presence(
         relay_url: &record.relay_url,
         direct_addrs: &record.direct_addrs,
         leased_workspaces: &record.leased_workspaces,
+        key_id: &record.key_id,
+        mlkem768_encaps_key_b64: &record.mlkem768_encaps_key_b64,
         updated_at: record.updated_at,
     })?;
     verify_hybrid_signature(
@@ -542,6 +588,7 @@ pub fn verify_workspace_lease(
     lease: &WorkspaceLease,
     expected_space_id: &SpaceId,
     root_public_key: &HybridSigningPublicKey,
+    access: &Revocations,
     time: &RecordTime,
 ) -> Result<()> {
     lease.validate_shape()?;
@@ -572,6 +619,7 @@ pub fn verify_workspace_lease(
             member: lease.holder.as_ref(),
             scope: RecordScope::Workspace(&lease.workspace),
             record_time: lease.updated_at,
+            revoked: Some((access, time)),
         },
     )?;
     let payload = canonical_cbor(&WorkspaceLeaseBody {
@@ -653,6 +701,7 @@ pub fn verify_slice_root(
     record: &SliceRoot,
     expected_space_id: &SpaceId,
     root_public_key: &HybridSigningPublicKey,
+    access: &Revocations,
     time: &RecordTime,
 ) -> Result<()> {
     record.validate_shape()?;
@@ -672,6 +721,7 @@ pub fn verify_slice_root(
             member: Some(&record.author_endpoint),
             scope: RecordScope::Shared,
             record_time: record.updated_at,
+            revoked: Some((access, time)),
         },
     )?;
     let payload = canonical_cbor(&SliceRootBody {
@@ -739,6 +789,7 @@ pub fn verify_op_head_record(
     record: &OpHeadRecord,
     expected_space_id: &SpaceId,
     root_public_key: &HybridSigningPublicKey,
+    access: &Revocations,
     time: &RecordTime,
 ) -> Result<()> {
     if record.space_id != *expected_space_id {
@@ -757,6 +808,7 @@ pub fn verify_op_head_record(
             member: None,
             scope: RecordScope::Workspace(&record.workspace),
             record_time: record.created_at,
+            revoked: Some((access, time)),
         },
     )?;
     let payload = canonical_cbor(&OpHeadRecordBody {
@@ -844,16 +896,30 @@ pub fn sign_snapshot_header(
 /// record for: signature, a grant that was live at `created_at`, and the same Space, slice and
 /// workspace as the naming record, with an epoch that does not exceed the record's.
 ///
-/// The object's own storage time is not considered: authority comes from the naming record.
+/// The object's own storage time is not considered: authority comes from the naming record. A
+/// snapshot that only a mark names, or that was found by itself, has no such record. It needs
+/// `without_record`: what has been revoked, and the store's time for the object.
 pub fn verify_snapshot_header(
     hdr: &SnapshotHeader,
     named: &NamedSnapshot,
     expected_space_id: &SpaceId,
     root_public_key: &HybridSigningPublicKey,
+    without_record: Option<(&Revocations, &RecordTime)>,
 ) -> Result<()> {
     named.check_header(hdr)?;
     let key = s3_keys::snapshot(named.digest());
-    verify_header_authority(hdr, &key, expected_space_id, root_public_key)
+    if !named.has_record() && without_record.is_none() {
+        return Err(SpaceError::Validation {
+            reason: format!("no accepted record names '{key}', so its storage time is needed"),
+        });
+    }
+    verify_header_authority(
+        hdr,
+        &key,
+        expected_space_id,
+        root_public_key,
+        without_record,
+    )
 }
 
 /// Verify the [`SnapshotHeader`] of `refs/git_refs.snap`, which is a stored record itself.
@@ -861,6 +927,7 @@ pub fn verify_git_refs_header(
     hdr: &SnapshotHeader,
     expected_space_id: &SpaceId,
     root_public_key: &HybridSigningPublicKey,
+    access: &Revocations,
     time: &RecordTime,
 ) -> Result<()> {
     if hdr.slice != SliceKind::Coord {
@@ -869,7 +936,8 @@ pub fn verify_git_refs_header(
         });
     }
     time.check_record(hdr.created_at)?;
-    verify_header_authority(hdr, time.key(), expected_space_id, root_public_key)
+    let revoked = Some((access, time));
+    verify_header_authority(hdr, time.key(), expected_space_id, root_public_key, revoked)
 }
 
 fn verify_header_authority(
@@ -877,6 +945,7 @@ fn verify_header_authority(
     key: &str,
     expected_space_id: &SpaceId,
     root_public_key: &HybridSigningPublicKey,
+    revoked: Option<(&Revocations, &RecordTime)>,
 ) -> Result<()> {
     hdr.validate_shape()?;
     if hdr.space_id != *expected_space_id {
@@ -898,6 +967,7 @@ fn verify_header_authority(
             member: Some(&hdr.author_endpoint),
             scope,
             record_time: hdr.created_at,
+            revoked,
         },
     )?;
     let payload = canonical_cbor(&SnapshotHeaderBody {
@@ -1014,6 +1084,7 @@ pub fn verify_commit_signing_cert(
     cert: &CommitSigningCert,
     expected_space_id: &SpaceId,
     root_public_key: &HybridSigningPublicKey,
+    access: &Revocations,
     time: &RecordTime,
 ) -> Result<()> {
     if cert.version != 1 || cert.epoch == 0 {
@@ -1038,12 +1109,11 @@ pub fn verify_commit_signing_cert(
             reason: "CommitSigningCert.expires_at must be > issued_at".into(),
         });
     }
-    if let Some(g) = &cert.grant {
-        if cert.issued_at < g.issued_at || cert.expires_at > g.expires_at {
-            return Err(SpaceError::Unauthorized {
-                reason: "CommitSigningCert validity window exceeds SpaceGrant bounds".into(),
-            });
-        }
+    let exceeds = |g: &SpaceGrant| cert.issued_at < g.issued_at || cert.expires_at > g.expires_at;
+    if cert.grant.as_ref().is_some_and(exceeds) {
+        return Err(SpaceError::Unauthorized {
+            reason: "CommitSigningCert validity window exceeds SpaceGrant bounds".into(),
+        });
     }
     time.check_record(cert.issued_at)?;
     verify_member_authority(
@@ -1056,6 +1126,7 @@ pub fn verify_commit_signing_cert(
             member: Some(&cert.holder),
             scope: RecordScope::Workspace(&cert.workspace),
             record_time: cert.issued_at,
+            revoked: Some((access, time)),
         },
     )?;
     let payload = canonical_cbor(&CommitSigningCertBody {
@@ -1155,6 +1226,7 @@ pub fn sign_commit_attestation(
 pub fn verify_commit_attestation(
     att: &CommitAttestation,
     cert: &CommitSigningCert,
+    access: &Revocations,
     time: &RecordTime,
 ) -> Result<()> {
     att.validate_shape()?;
@@ -1168,6 +1240,8 @@ pub fn verify_commit_attestation(
         });
     }
     time.check_attestation(att.created_at, cert.issued_at, cert.expires_at)?;
+    let ended_at = cert.grant.as_ref().and_then(|g| access.ended_at(g));
+    time.check_revocation(att.created_at, ended_at)?;
     let payload = canonical_cbor(&CommitAttestationBody {
         version: att.version,
         space_id: &att.space_id,
@@ -1245,6 +1319,7 @@ pub fn verify_git_ref_lock(
     lock: &GitRefLock,
     expected_space_id: &SpaceId,
     root_public_key: &HybridSigningPublicKey,
+    access: &Revocations,
     time: &RecordTime,
 ) -> Result<()> {
     if lock.expires_at <= lock.acquired_at {
@@ -1268,6 +1343,7 @@ pub fn verify_git_ref_lock(
             member: Some(&lock.holder),
             scope: RecordScope::Workspace(&lock.workspace),
             record_time: lock.acquired_at,
+            revoked: Some((access, time)),
         },
     )?;
     let payload = canonical_cbor(&GitRefLockBody {
@@ -1349,6 +1425,7 @@ pub fn verify_quarantine_record(
     record: &QuarantineRecord,
     expected_space_id: &SpaceId,
     root_public_key: &HybridSigningPublicKey,
+    access: &Revocations,
     time: &RecordTime,
 ) -> Result<()> {
     record.validate_shape()?;
@@ -1368,6 +1445,7 @@ pub fn verify_quarantine_record(
             member: Some(&record.holder),
             scope: RecordScope::Workspace(&record.workspace),
             record_time: record.created_at,
+            revoked: Some((access, time)),
         },
     )?;
     let payload = canonical_cbor(&QuarantineRecordBody {

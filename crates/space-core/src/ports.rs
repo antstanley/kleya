@@ -52,6 +52,26 @@ pub struct ObjectMeta {
     pub stored_at_unix: u64,
 }
 
+/// Reply of [`ObjectStore::get_if_changed`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Conditional {
+    /// The store's time when it answered (`Date`), in Unix seconds.
+    pub store_time_unix: u64,
+    /// What the store has at the key.
+    pub object: ConditionalObject,
+}
+
+/// Object part of a [`Conditional`] reply.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ConditionalObject {
+    /// The object still has the `ETag` of the request.
+    Unchanged,
+    /// There is no object.
+    Absent,
+    /// The object has another `ETag` than the request.
+    Found(ObjectData),
+}
+
 /// Port abstracting an S3-compatible object store with conditional writes and byte-range reads.
 #[async_trait]
 pub trait ObjectStore: Send + Sync {
@@ -67,11 +87,14 @@ pub trait ObjectStore: Send + Sync {
     /// - A response without a usable modification time MUST be `SpaceError::Storage`.
     async fn get_record(&self, key: &str) -> Result<Option<StoredRecord>>;
 
-    /// Return the store's current time in Unix seconds.
+    /// Fetch the object at `key` unless its `ETag` is still `etag`, together with the store's
+    /// current time.
     ///
-    /// The host's clock MUST NOT be used instead: a response without a usable time is
-    /// `SpaceError::Storage`.
-    async fn server_time_unix(&self) -> Result<u64>;
+    /// - The host's clock MUST NOT be used instead: a response without a usable time is
+    ///   `SpaceError::Storage`.
+    /// - An object larger than `ACCESS_RECORD_BYTES_MAX` MAY be cut off after the first byte
+    ///   beyond that. The caller refuses it by its length.
+    async fn get_if_changed(&self, key: &str, etag: Option<&str>) -> Result<Conditional>;
 
     /// Fetch an inclusive byte range `[start, end_inclusive]` (`HTTP Range: bytes=start-end`).
     ///

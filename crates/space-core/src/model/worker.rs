@@ -1,15 +1,18 @@
 //! One-shot unmounted `kleya-spaced worker` stdio protocol.
 //!
-//! `kleya space init`, `gc`, `recover`, and unmounted `kleya space verify-commit` spawn
+//! `kleya space init`, `gc`, `recover`, `members`, `revoke`, `rotate-keys`, unmounted
+//! `kleya space verify-commit`, and every command that signs a grant spawn
 //! `kleya-spaced worker`, write exactly one [`WorkerRequest`] JSON document to its stdin,
 //! and read exactly one [`WorkerResponse`] JSON document from its stdout, so the `kleya`
 //! CLI never links `aws-sdk-s3` or `redb`.
 
 use crate::{
+    access::AccessReading,
     crypto::AttachSubkeys,
     error::{Result, SpaceError},
-    limits::{ED25519_SEED_BYTES, ML_DSA_65_SEED_BYTES},
+    limits::{ACCESS_BRANCHES_MAX, ED25519_SEED_BYTES, ML_DSA_65_SEED_BYTES},
     model::{
+        access::{BranchKey, SpaceAccess, UndeliveredMember},
         identifiers::{AuthorIdentity, Blake3Digest, IrohEndpointId, WorkspaceName},
         ipc::SpaceIpcErrorCode,
         lease_mark::LeaseMark,
@@ -150,6 +153,42 @@ pub enum WorkerRequest {
         #[serde(deserialize_with = "Option::deserialize")]
         apply: Option<ConfirmedPlan>,
     },
+    /// Read the access record, and with `with_members` everything the next one depends on.
+    AccessRead {
+        /// Public Space configuration.
+        config: Box<SpaceConfig>,
+        /// Keys of the generation in `copy`, or of the first one.
+        subkeys: Box<AttachSubkeys>,
+        /// Keys of every record that is current or in conflict. Empty for the first generation.
+        branches: Vec<BranchKey>,
+        /// Copy saved by this machine. Never a record whose write is not confirmed, because it
+        /// is stored again if the store has an older record or none.
+        #[serde(deserialize_with = "Option::deserialize")]
+        copy: Option<Box<SpaceAccess>>,
+        /// Whether to look for members and leases.
+        with_members: bool,
+        /// Member about to be revoked. It is left out of the members.
+        #[serde(deserialize_with = "Option::deserialize")]
+        revoked: Option<IrohEndpointId>,
+    },
+    /// Store the next access record and release the workspaces of the members it ends.
+    AccessReplace {
+        /// Public Space configuration.
+        config: Box<SpaceConfig>,
+        /// Keys of the generation in `record`.
+        subkeys: Box<AttachSubkeys>,
+        /// Keys of the records that `record` was made from.
+        branches: Vec<BranchKey>,
+        /// Record to store.
+        record: Box<SpaceAccess>,
+        /// `ETag` from `access-state`, or `None` to create the first record.
+        #[serde(deserialize_with = "Option::deserialize")]
+        if_match: Option<String>,
+        /// Writer authority of the new generation, with which leases are released.
+        authority: Box<WorkerLockAuthority>,
+        /// Accept members that cannot get keys. One that can still stops the write.
+        allow_undelivered: bool,
+    },
 }
 
 /// What the operator has confirmed. The worker writes only if the plan it makes again, while it
@@ -172,6 +211,35 @@ pub struct ConfirmedPlan {
 }
 
 impl WorkerRequest {
+    /// Configuration and keys of the Space.
+    #[must_use]
+    pub fn space(&self) -> (&SpaceConfig, &AttachSubkeys) {
+        match self {
+            Self::Init {
+                config, subkeys, ..
+            }
+            | Self::Gc {
+                config, subkeys, ..
+            }
+            | Self::VerifyCommit {
+                config, subkeys, ..
+            }
+            | Self::RecoverCheck { config, subkeys }
+            | Self::RecoverCopied {
+                config, subkeys, ..
+            }
+            | Self::RecoverLease {
+                config, subkeys, ..
+            }
+            | Self::AccessRead {
+                config, subkeys, ..
+            }
+            | Self::AccessReplace {
+                config, subkeys, ..
+            } => (config, subkeys),
+        }
+    }
+
     /// Validate structural bounds before executing any storage operation.
     pub fn validate(&self) -> Result<()> {
         match self {
@@ -192,16 +260,7 @@ impl WorkerRequest {
                 ..
             } => {
                 config.validate()?;
-                match lock {
-                    Some(l) => l.validate()?,
-                    None if !*dry_run => {
-                        return Err(SpaceError::Validation {
-                            reason: "gc without --dry-run requires a git_lock writer authority"
-                                .into(),
-                        });
-                    }
-                    None => {}
-                }
+                validate_gc_lock(lock.as_deref(), *dry_run)?;
             }
             Self::VerifyCommit {
                 config,
@@ -232,23 +291,82 @@ impl WorkerRequest {
                 ..
             } => {
                 config.validate()?;
-                authority.validate()?;
-                if authority.grant.workspaces != [authority.workspace.clone()] {
-                    return Err(SpaceError::Validation {
-                        reason: "recover-lease requires a grant limited to its workspace".into(),
-                    });
-                }
                 mark.as_ref().map_or(Ok(()), LeaseMark::validate)?;
-                let etag = apply.as_ref().and_then(|plan| plan.lease_etag.as_deref());
-                if etag.is_some_and(str::is_empty) {
-                    return Err(SpaceError::Validation {
-                        reason: "recover-lease requires a lease ETag that is not empty".into(),
-                    });
-                }
+                validate_recover_lease(authority, apply.as_ref())?;
+            }
+            Self::AccessRead {
+                config, branches, ..
+            } => {
+                config.validate()?;
+                validate_branches(branches)?;
+            }
+            Self::AccessReplace {
+                config,
+                branches,
+                if_match,
+                authority,
+                ..
+            } => {
+                config.validate()?;
+                validate_branches(branches)?;
+                validate_access_replace(authority, if_match.as_deref())?;
             }
         }
         Ok(())
     }
+}
+
+fn validate_gc_lock(lock: Option<&WorkerLockAuthority>, dry_run: bool) -> Result<()> {
+    match lock {
+        Some(lock) => lock.validate(),
+        None if dry_run => Ok(()),
+        None => Err(SpaceError::Validation {
+            reason: "gc without --dry-run requires a git_lock writer authority".into(),
+        }),
+    }
+}
+
+fn validate_access_replace(authority: &WorkerLockAuthority, etag: Option<&str>) -> Result<()> {
+    authority.validate()?;
+    if !authority.grant.workspaces.is_empty() {
+        return Err(SpaceError::Validation {
+            reason: "access-replace requires a grant for all workspaces".into(),
+        });
+    }
+    if etag.is_some_and(str::is_empty) {
+        return Err(SpaceError::Validation {
+            reason: "access-replace requires an ETag that is not empty".into(),
+        });
+    }
+    Ok(())
+}
+
+fn validate_branches(branches: &[BranchKey]) -> Result<()> {
+    if branches.len() > ACCESS_BRANCHES_MAX {
+        return Err(SpaceError::Validation {
+            reason: format!("a request carries the keys of at most {ACCESS_BRANCHES_MAX} records"),
+        });
+    }
+    Ok(())
+}
+
+fn validate_recover_lease(
+    authority: &WorkerLockAuthority,
+    apply: Option<&ConfirmedPlan>,
+) -> Result<()> {
+    authority.validate()?;
+    if authority.grant.workspaces != [authority.workspace.clone()] {
+        return Err(SpaceError::Validation {
+            reason: "recover-lease requires a grant limited to its workspace".into(),
+        });
+    }
+    let etag = apply.and_then(|plan| plan.lease_etag.as_deref());
+    if etag.is_some_and(str::is_empty) {
+        return Err(SpaceError::Validation {
+            reason: "recover-lease requires a lease ETag that is not empty".into(),
+        });
+    }
+    Ok(())
 }
 
 fn validate_recover_copied(
@@ -302,6 +420,8 @@ pub enum RecordFailureReason {
     RolledBack,
     /// The record is acceptable, but the snapshot it names is not completely stored.
     Incomplete,
+    /// The record was stored after its writer's access was revoked.
+    Revoked,
 }
 
 impl RecordFailureReason {
@@ -315,6 +435,7 @@ impl RecordFailureReason {
             Self::Invalid => "invalid",
             Self::RolledBack => "rolled-back",
             Self::Incomplete => "incomplete",
+            Self::Revoked => "revoked",
         }
     }
 }
@@ -337,6 +458,8 @@ pub enum LeaseFailureReason {
     RolledBack,
     /// The snapshot that the lease names is not completely stored.
     Incomplete,
+    /// The lease was stored after its writer's access was revoked.
+    Revoked,
 }
 
 impl LeaseFailureReason {
@@ -351,6 +474,7 @@ impl LeaseFailureReason {
             Self::Invalid => RecordFailureReason::Invalid.as_str(),
             Self::RolledBack => RecordFailureReason::RolledBack.as_str(),
             Self::Incomplete => RecordFailureReason::Incomplete.as_str(),
+            Self::Revoked => RecordFailureReason::Revoked.as_str(),
         }
     }
 }
@@ -364,6 +488,7 @@ impl From<RecordFailureReason> for LeaseFailureReason {
             RecordFailureReason::Invalid => Self::Invalid,
             RecordFailureReason::RolledBack => Self::RolledBack,
             RecordFailureReason::Incomplete => Self::Incomplete,
+            RecordFailureReason::Revoked => Self::Revoked,
         }
     }
 }
@@ -376,6 +501,22 @@ pub struct RecordFailure {
     pub key: String,
     /// Why the record failed.
     pub reason: RecordFailureReason,
+}
+
+/// Workspace that a revoked member held, or that the access record keeps a mark for, whose lease
+/// was not released.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct UnreleasedLease {
+    /// Workspace handle.
+    pub workspace: WorkspaceName,
+    /// Object key of the lease.
+    pub key: String,
+    /// Whether the access record keeps the last good lease.
+    pub marked: bool,
+    /// Why the lease does not pass. `None` if the store failed or something changed meanwhile.
+    #[serde(deserialize_with = "Option::deserialize")]
+    pub reason: Option<LeaseFailureReason>,
 }
 
 /// Where the snapshot of a recovered lease came from.
@@ -553,6 +694,27 @@ pub enum WorkerResponse {
         source: RecoveredSource,
         /// Lost files that the new lease leaves out.
         files_left_out: u64,
+    },
+    /// Reply to `access-read` when the keys cover exactly the records that are left.
+    AccessState(Box<AccessReading>),
+    /// Reply to `access-replace`: the record is in force.
+    AccessReplaced {
+        /// Workspaces whose leases were released.
+        released: Vec<WorkspaceName>,
+        /// Workspaces that need more work.
+        unreleased: Vec<UnreleasedLease>,
+        /// Live members without a delivery, or `None` if the look after the write failed.
+        #[serde(deserialize_with = "Option::deserialize")]
+        undelivered: Option<Vec<UndeliveredMember>>,
+        /// Number of them, including those not listed.
+        #[serde(deserialize_with = "Option::deserialize")]
+        undelivered_total: Option<usize>,
+    },
+    /// Reply to any request except `init` whose keys are not those of the current records, or
+    /// that was overtaken before it changed anything.
+    AccessChanged {
+        /// The records that are left, none in the first generation.
+        records: Vec<SpaceAccess>,
     },
     /// Structured failure.
     Error {

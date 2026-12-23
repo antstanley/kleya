@@ -1,0 +1,714 @@
+//! One Space whose bucket is in the memory of the test. `kleya` is the real program, and its
+//! `kleya-spaced worker` is a script that has the test run the real worker in this process. A
+//! test can so end the worker, or change the bucket, at any request.
+
+use super::{kill_group, Signal};
+use kleya_cli::bindings::BindingStore;
+use kleya_core::{
+    remote::Enrollment, Blake3Digest as CoreDigest, IrohEndpointId as CoreEndpoint, PluginName,
+};
+use kleya_ipc::{HostBinding, HostBindingState, NodeKind};
+use space_core::{
+    access::{AccessHeads, AccessState, StoredAccess, VerifiedAccess},
+    authority::{open_record, LEASE_AAD, PEER_PRESENCE_AAD},
+    crypto::{
+        s3_keys, sign_peer_presence, sign_space_grant, sign_workspace_lease, DecodedKeyEnvelope,
+        HybridSigningKeyPair, MlKem768KeyPair, SpaceDomainKeys,
+    },
+    fakes::{FakeClock, InMemoryObjectStore},
+    merkle::empty_workspace_digest,
+    model::{
+        worker::{WorkerRequest, WorkerResponse},
+        GrantRole, IrohEndpointId, KeyEnvelope, KeyId, LeaseMode, SpaceConfig, SpaceGrant,
+        SpaceIpcResponse, VcsMode, WorkspaceLease, WorkspaceName,
+    },
+    ports::{
+        Clock as _, Conditional, ObjectData, ObjectMeta, ObjectStore, PutCondition, StoredRecord,
+        SystemClock,
+    },
+    Result,
+};
+use space_daemon::{records::put_sealed, service::error_code, worker::execute_worker};
+use std::{
+    fs,
+    future::Future,
+    io::Write as _,
+    os::unix::fs::PermissionsExt as _,
+    path::{Path, PathBuf},
+    pin::Pin,
+    process::Stdio,
+    sync::{
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+        Arc, Mutex,
+    },
+    time::Duration,
+};
+use tokio::{
+    io::{AsyncBufReadExt as _, AsyncReadExt as _, AsyncWriteExt as _, BufReader},
+    net::{TcpListener, TcpStream},
+    sync::Notify,
+};
+use tracing::instrument::WithSubscriber as _;
+
+pub const DAY: u64 = 86_400;
+
+/// What becomes of one run of the worker.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Fate {
+    Answer,
+    /// It does its work and ends without an answer.
+    LoseAnswer,
+    /// It ends at its store request with this number, before or after that takes effect.
+    EndAt(usize, When),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum When {
+    Before,
+    After,
+}
+
+/// One run of the worker before it begins.
+#[derive(Debug, Clone)]
+pub struct Turn {
+    /// The machine that asks.
+    pub machine: PathBuf,
+    pub kind: &'static str,
+}
+
+type Step = Pin<Box<dyn Future<Output = Fate> + Send>>;
+type Hook = Arc<dyn Fn(Turn) -> Step + Send + Sync>;
+
+/// The bucket as one worker reaches it.
+struct Line {
+    disk: Arc<InMemoryObjectStore>,
+    end: Option<(usize, When)>,
+    count: AtomicUsize,
+    ended: Notify,
+}
+
+impl Line {
+    async fn pass<T>(&self, request: impl Future<Output = Result<T>> + Send) -> Result<T> {
+        let number = self.count.fetch_add(1, Ordering::SeqCst);
+        match self.end {
+            Some((end, when)) if number == end => {
+                if when == When::After {
+                    let _ = request.await;
+                }
+                self.ended.notify_one();
+                std::future::pending().await
+            }
+            _ => request.await,
+        }
+    }
+}
+
+#[async_trait::async_trait]
+impl ObjectStore for Line {
+    async fn get(&self, key: &str) -> Result<Option<ObjectData>> {
+        self.pass(self.disk.get(key)).await
+    }
+
+    async fn get_record(&self, key: &str) -> Result<Option<StoredRecord>> {
+        self.pass(self.disk.get_record(key)).await
+    }
+
+    async fn get_if_changed(&self, key: &str, etag: Option<&str>) -> Result<Conditional> {
+        self.pass(self.disk.get_if_changed(key, etag)).await
+    }
+
+    async fn get_range(&self, key: &str, start: u64, end: u64) -> Result<Option<Vec<u8>>> {
+        self.pass(self.disk.get_range(key, start, end)).await
+    }
+
+    async fn put(&self, key: &str, body: Vec<u8>, condition: PutCondition) -> Result<String> {
+        self.pass(self.disk.put(key, body, condition)).await
+    }
+
+    async fn delete(&self, key: &str) -> Result<()> {
+        self.pass(self.disk.delete(key)).await
+    }
+
+    async fn list(&self, prefix: &str) -> Result<Vec<ObjectMeta>> {
+        self.pass(self.disk.list(prefix)).await
+    }
+}
+
+/// The stderr of the workers.
+#[derive(Clone, Default)]
+struct Log(Arc<Mutex<Vec<u8>>>);
+
+impl std::io::Write for Log {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        std::io::Write::write(&mut *self.0.lock().unwrap(), bytes)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// Answers every `kleya-spaced worker` of the test.
+struct Workers {
+    disk: Arc<InMemoryObjectStore>,
+    hook: Mutex<Option<Hook>>,
+    /// Whether the last worker was ended by [`Fate::EndAt`].
+    was_ended: AtomicBool,
+    log: Log,
+}
+
+fn kind_of(request: &WorkerRequest) -> &'static str {
+    match request {
+        WorkerRequest::AccessRead { .. } => "access-read",
+        WorkerRequest::AccessReplace { .. } => "access-replace",
+        WorkerRequest::Init { .. } => "init",
+        _ => "other",
+    }
+}
+
+impl Workers {
+    async fn serve(self: Arc<Self>, listener: TcpListener) {
+        loop {
+            let (stream, _) = listener.accept().await.unwrap();
+            tokio::spawn(Arc::clone(&self).answer(stream));
+        }
+    }
+
+    async fn answer(self: Arc<Self>, stream: TcpStream) {
+        let mut stream = BufReader::new(stream);
+        let (mut machine, mut request) = (String::new(), String::new());
+        stream.read_line(&mut machine).await.unwrap();
+        stream.read_line(&mut request).await.unwrap();
+        let machine = PathBuf::from(machine.trim_end());
+        // A worker that was stopped with its `kleya` sends nothing.
+        let Ok(request) = serde_json::from_str::<WorkerRequest>(&request) else {
+            return;
+        };
+        let hook = self.hook.lock().unwrap().clone();
+        let kind = kind_of(&request);
+        let turn = Turn {
+            machine: machine.clone(),
+            kind,
+        };
+        let fate = match hook {
+            Some(hook) => hook(turn).await,
+            None => Fate::Answer,
+        };
+        let end = match fate {
+            Fate::EndAt(number, when) => Some((number, when)),
+            _ => None,
+        };
+        let line = Arc::new(Line {
+            disk: Arc::clone(&self.disk),
+            end,
+            count: AtomicUsize::new(0),
+            ended: Notify::new(),
+        });
+        let store = Arc::clone(&line) as Arc<dyn ObjectStore>;
+        let state = machine.join("worker-state");
+        let log = self.log.clone();
+        let log = tracing_subscriber::fmt()
+            .with_ansi(false)
+            .with_writer(move || log.clone());
+        let work = Box::pin(execute_worker(request, Some(store), &state));
+        let work = work.with_subscriber(log.finish());
+        let result = tokio::select! {
+            result = work => result,
+            () = line.ended.notified() => {
+                self.was_ended.store(true, Ordering::SeqCst);
+                return;
+            }
+        };
+        if fate == Fate::LoseAnswer {
+            return;
+        }
+        let answer = result.unwrap_or_else(|err| WorkerResponse::Error {
+            code: error_code(&err),
+            reason: err.to_string(),
+        });
+        let answer = serde_json::to_vec(&answer).unwrap();
+        // `kleya` may have ended in the meantime.
+        let _ = stream.get_mut().write_all(&answer).await;
+    }
+}
+
+/// What a command printed, and its exit code.
+#[derive(Debug)]
+pub struct Out {
+    pub code: Option<i32>,
+    pub stdout: String,
+    pub stderr: String,
+}
+
+impl Out {
+    #[track_caller]
+    pub fn exits(self, code: i32) -> Self {
+        assert_eq!(self.code, Some(code), "{self:#?}");
+        self
+    }
+}
+
+/// Home directory of one user of `kleya`.
+pub struct Machine {
+    home: tempfile::TempDir,
+}
+
+impl Machine {
+    pub fn path(&self, name: &str) -> PathBuf {
+        self.home.path().join(name)
+    }
+
+    /// The local copy of the access record.
+    pub fn copy(&self) -> Option<Vec<u8>> {
+        fs::read(self.path("spaces/alpha.access")).ok()
+    }
+
+    pub fn put_copy(&self, bytes: &[u8]) {
+        let path = self.path("spaces/alpha.access");
+        fs::write(&path, bytes).unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+    }
+
+    pub fn bindings(&self) -> BindingStore {
+        BindingStore::open_at(self.path("bindings")).unwrap()
+    }
+
+    /// Store a binding for the Node `name`, on which `member` runs.
+    pub fn bind(&self, name: &str, member: &Member, state: HostBindingState) {
+        let hex = |digit: &str| CoreDigest::new(digit.repeat(64)).unwrap();
+        let binding = HostBinding {
+            node_kind: NodeKind::BareMetal,
+            provider: PluginName::new("manual").unwrap(),
+            scope: "lab".into(),
+            host_id: name.into(),
+            nonce: CoreDigest::new(blake3_hex(name)).unwrap(),
+            delivery_key: None,
+            controller: CoreEndpoint::new("a".repeat(64)).unwrap(),
+            node_endpoint: Some(CoreEndpoint::new(member.endpoint.to_hex()).unwrap()),
+            node_pqc: Some(hex("2")),
+            pairing_key: Some(hex("3")),
+            enrollment: Enrollment::Fingerprint,
+            state,
+            revoke_acknowledged: false,
+        };
+        self.bindings().save(&binding, None).unwrap();
+    }
+
+    pub fn command(&self, args: &[&str]) -> tokio::process::Command {
+        let mut command = tokio::process::Command::new(env!("CARGO_BIN_EXE_kleya"));
+        command
+            .env("HOME", self.home.path())
+            .env("KLEYA_RUNTIME_DIR", self.path("run"))
+            .env("KLEYA_BINDINGS_DIR", self.path("bindings"))
+            .env("KLEYA_SPACES_DIR", self.path("spaces"))
+            .arg("--config")
+            .arg(self.path("config.toml"))
+            .arg("space")
+            .args(args)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true)
+            // Signals of the test reach this group only.
+            .process_group(0);
+        command
+    }
+
+    /// Run `kleya space <args>` without a terminal.
+    pub async fn run(&self, args: &[&str]) -> Out {
+        finish(self.command(args).spawn().unwrap()).await
+    }
+
+    /// Run `kleya space <args>` while nobody reads its result.
+    pub async fn run_unread(&self, args: &[&str]) -> Out {
+        let (reader, writer) = std::io::pipe().unwrap();
+        drop(reader);
+        let mut command = self.command(args);
+        command.stdout(Stdio::from(writer));
+        let done = command.spawn().unwrap().wait_with_output().await.unwrap();
+        Out {
+            code: done.status.code(),
+            stdout: String::new(),
+            stderr: String::from_utf8(done.stderr).unwrap(),
+        }
+    }
+
+    /// Run `kleya space <args>` on a terminal on which `answer` has been typed.
+    pub async fn run_with(&self, args: &[&str], answer: &str) -> Out {
+        let pty = nix::pty::openpty(None, None).unwrap();
+        let mut command = self.command(args);
+        command.stdin(Stdio::from(pty.slave));
+        let mut terminal = fs::File::from(pty.master);
+        terminal.write_all(answer.as_bytes()).unwrap();
+        finish(command.spawn().unwrap()).await
+    }
+
+    /// Interrupt `kleya space <args>` while its question is on a terminal.
+    pub async fn interrupt_question(&self, args: &[&str]) -> Out {
+        let pty = nix::pty::openpty(None, None).unwrap();
+        let mut command = self.command(args);
+        command.stdin(Stdio::from(pty.slave));
+        let mut child = command.spawn().unwrap();
+        let mut stderr = child.stderr.take().unwrap();
+        let mut asked = String::new();
+        while !asked.contains("[y/N]") {
+            let mut byte = [0];
+            stderr.read_exact(&mut byte).await.unwrap();
+            asked.push(char::from(byte[0]));
+        }
+        kill_group(child.id().unwrap(), Signal::INT);
+        child.stderr = Some(stderr);
+        finish(child).await
+    }
+
+    /// Start `kleya space <args>` and send its group `signal` as soon as `reached` returns.
+    pub async fn stop(&self, args: &[&str], signal: Signal, reached: impl Future) -> Out {
+        self.stop_by(args, reached, |group| kill_group(group, signal))
+            .await
+    }
+
+    /// Interrupt what `kleya space <args>` has started as soon as `reached` returns, and `kleya`
+    /// itself a little later.
+    pub async fn interrupt_worker_first(&self, args: &[&str], reached: impl Future) -> Out {
+        let send = |group| {
+            interrupt_children(group);
+            std::thread::sleep(Duration::from_millis(200));
+            kill_group(group, Signal::INT);
+        };
+        self.stop_by(args, reached, send).await
+    }
+
+    async fn stop_by(&self, args: &[&str], reached: impl Future, send: impl FnOnce(u32)) -> Out {
+        let child = self.command(args).spawn().unwrap();
+        let group = child.id().unwrap();
+        let mut output = Box::pin(finish(child));
+        // A connection that `reached` gives stays open, so that only the signal ends the wait.
+        let _open = tokio::select! {
+            output = &mut output => panic!("ended before it was stopped: {output:#?}"),
+            open = reached => {
+                send(group);
+                open
+            }
+        };
+        output.await
+    }
+}
+
+/// Send SIGINT to what `kleya` has started in its process group, and not to `kleya` itself.
+fn interrupt_children(kleya: u32) {
+    let listed = std::process::Command::new("pgrep")
+        .args(["-g", &kleya.to_string()])
+        .output()
+        .unwrap();
+    let listed = String::from_utf8(listed.stdout).unwrap();
+    let kleya = kleya.to_string();
+    let pids: Vec<&str> = listed.lines().filter(|pid| *pid != kleya).collect();
+    assert!(!pids.is_empty(), "no worker runs");
+    let mut kill = std::process::Command::new("kill");
+    let sent = kill.arg("-INT").args(&pids).status().unwrap();
+    assert!(sent.success());
+}
+
+fn blake3_hex(text: &str) -> String {
+    space_core::model::Blake3Digest::hash(text.as_bytes()).to_hex()
+}
+
+async fn finish(mut child: tokio::process::Child) -> Out {
+    let (mut stdout, mut stderr) = (String::new(), String::new());
+    let (mut out, mut err) = (child.stdout.take().unwrap(), child.stderr.take().unwrap());
+    let (read_out, read_err) = tokio::join!(
+        out.read_to_string(&mut stdout),
+        err.read_to_string(&mut stderr)
+    );
+    read_out.and(read_err).unwrap();
+    Out {
+        code: child.wait().await.unwrap().code(),
+        stdout,
+        stderr,
+    }
+}
+
+/// One daemon as the bucket shows it: its endpoint, its two keys and its grant.
+pub struct Member {
+    pub endpoint: IrohEndpointId,
+    signer: HybridSigningKeyPair,
+    kem: MlKem768KeyPair,
+    grant: Option<SpaceGrant>,
+    workspaces: Vec<WorkspaceName>,
+}
+
+impl Member {
+    /// What its daemon answers to `enroll-info`.
+    pub fn enroll_info(&self) -> SpaceIpcResponse {
+        SpaceIpcResponse::EnrollInfo {
+            endpoint_id: self.endpoint,
+            member_public_key: self.signer.public_key().clone(),
+            mlkem768_encaps_key_b64: self.kem.encapsulation_key_b64(),
+        }
+    }
+}
+
+pub struct Bench {
+    pub clock: Arc<FakeClock>,
+    pub disk: Arc<InMemoryObjectStore>,
+    workers: Arc<Workers>,
+    server: tokio::task::JoinHandle<()>,
+    bin: tempfile::TempDir,
+    /// The machine that has created the Space.
+    pub machine: Machine,
+    pub root: DecodedKeyEnvelope,
+    pub config: SpaceConfig,
+}
+
+impl Drop for Bench {
+    fn drop(&mut self) {
+        self.server.abort();
+    }
+}
+
+fn new_machine(bin: &Path) -> Machine {
+    let home = tempfile::tempdir_in("/tmp").unwrap();
+    let machine = Machine { home };
+    let config = format!(
+        "[capabilities]\nenabled = [\"spaces\"]\nbin_dir = \"{}\"\n",
+        bin.display()
+    );
+    fs::write(machine.path("config.toml"), config).unwrap();
+    machine
+}
+
+impl Bench {
+    pub async fn new() -> Self {
+        let clock = Arc::new(FakeClock::new(SystemClock.now_unix()));
+        let disk = Arc::new(InMemoryObjectStore::new(clock.clone()));
+        let workers = Arc::new(Workers {
+            disk: Arc::clone(&disk),
+            hook: Mutex::new(None),
+            was_ended: AtomicBool::new(false),
+            log: Log::default(),
+        });
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = tokio::spawn(Arc::clone(&workers).serve(listener));
+        let bin = tempfile::tempdir_in("/tmp").unwrap();
+        let script = bin.path().join("kleya-spaced");
+        let text = format!(
+            "#!/bin/bash\nexec 3<>/dev/tcp/127.0.0.1/{port}\n\
+             printf '%s\\n%s\\n' \"${{KLEYA_SPACES_DIR%/spaces}}\" \"$(cat)\" >&3\ncat <&3\n"
+        );
+        fs::write(&script, text).unwrap();
+        fs::set_permissions(&script, fs::Permissions::from_mode(0o700)).unwrap();
+        fs::set_permissions(bin.path(), fs::Permissions::from_mode(0o700)).unwrap();
+
+        let machine = new_machine(bin.path());
+        let init = ["init", "alpha", "--bucket", "test-bucket"];
+        machine.run(&init).await.exits(0);
+        let read = |name: &str| fs::read(machine.path(name)).unwrap();
+        let config = serde_json::from_slice(&read("spaces/alpha.json")).unwrap();
+        let envelope: KeyEnvelope = serde_json::from_slice(&read("spaces/alpha.key")).unwrap();
+        let root = HybridSigningKeyPair::from_key_envelope(&envelope).unwrap();
+        Self {
+            clock,
+            disk,
+            workers,
+            server,
+            bin,
+            machine,
+            root,
+            config,
+        }
+    }
+
+    /// Another machine with the root key and without a copy of the access record.
+    pub fn other_machine(&self) -> Machine {
+        let machine = new_machine(self.bin.path());
+        let dir = machine.path("spaces");
+        fs::create_dir(&dir).unwrap();
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).unwrap();
+        for name in ["spaces/alpha.json", "spaces/alpha.key"] {
+            fs::copy(self.machine.path(name), machine.path(name)).unwrap();
+        }
+        machine
+    }
+
+    /// Decide about every later run of the worker with `hook`.
+    pub fn before_each<F>(&self, hook: impl Fn(Turn) -> F + Send + Sync + 'static)
+    where
+        F: Future<Output = Fate> + Send + 'static,
+    {
+        self.workers.was_ended.store(false, Ordering::SeqCst);
+        let hook: Hook = Arc::new(move |turn| -> Step { Box::pin(hook(turn)) });
+        *self.workers.hook.lock().unwrap() = Some(hook);
+    }
+
+    /// Give the first later worker of `kind` this fate.
+    pub fn once(&self, kind: &'static str, fate: Fate) {
+        let is_first = Arc::new(AtomicBool::new(true));
+        self.before_each(move |turn| {
+            let hit = turn.kind == kind && is_first.swap(false, Ordering::SeqCst);
+            async move {
+                if hit {
+                    fate
+                } else {
+                    Fate::Answer
+                }
+            }
+        });
+    }
+
+    pub fn clear(&self) {
+        *self.workers.hook.lock().unwrap() = None;
+    }
+
+    /// What the workers have written to stderr.
+    pub fn worker_log(&self) -> String {
+        String::from_utf8(self.workers.log.0.lock().unwrap().clone()).unwrap()
+    }
+
+    pub fn was_ended(&self) -> bool {
+        self.workers.was_ended.load(Ordering::SeqCst)
+    }
+
+    pub fn keys(&self, key_id: KeyId) -> SpaceDomainKeys {
+        SpaceDomainKeys::derive_from_master(&self.root.master_key, key_id)
+    }
+
+    pub async fn record(&self) -> Option<VerifiedAccess> {
+        let stored = self.disk.get(s3_keys::access()).await.unwrap()?;
+        let (id, root) = (&self.config.space_id, self.root.signer.public_key());
+        Some(VerifiedAccess::decode(&stored.bytes, id, root).unwrap())
+    }
+
+    pub async fn state(&self) -> AccessState {
+        let keys = self.keys(KeyId::FIRST);
+        let Some(record) = self.record().await else {
+            return AccessState::accept(None, &StoredAccess::Absent, None, &keys).state;
+        };
+        let heads = AccessHeads::join(None, Some(&record), &[], &keys);
+        heads.single(&keys).unwrap()
+    }
+
+    pub async fn put(&self, key: &str, bytes: Vec<u8>) {
+        let any = PutCondition::Unconditional;
+        self.disk.put(key, bytes, any).await.unwrap();
+    }
+
+    pub async fn delete(&self, key: &str) {
+        self.disk.delete(key).await.unwrap();
+    }
+
+    /// Attach the Space on a new host.
+    pub async fn member(&self) -> Member {
+        let mut member = Member {
+            endpoint: IrohEndpointId::from_bytes(space_core::crypto::random_bytes().unwrap()),
+            signer: HybridSigningKeyPair::generate().unwrap(),
+            kem: MlKem768KeyPair::generate().unwrap(),
+            grant: None,
+            workspaces: vec![],
+        };
+        self.attach(&mut member).await;
+        member
+    }
+
+    /// Give `member` a new grant in knowledge of the stored record, and store its presence.
+    pub async fn attach(&self, member: &mut Member) {
+        let (state, now) = (self.state().await, self.clock.now_unix());
+        let grant = sign_space_grant(
+            &self.root.signer,
+            &state,
+            member.endpoint,
+            member.signer.public_key().clone(),
+            GrantRole::Writer,
+            vec![],
+            now,
+            now + DAY,
+        );
+        member.grant = Some(grant.unwrap());
+        self.announce(member, state.key_id()).await;
+    }
+
+    pub async fn announce(&self, member: &Member, key_id: KeyId) {
+        let presence = sign_peer_presence(
+            &member.signer,
+            self.config.space_id,
+            member.endpoint,
+            member.grant.clone(),
+            None,
+            vec![],
+            member.workspaces.clone(),
+            key_id,
+            member.kem.encapsulation_key_b64(),
+            self.clock.now_unix(),
+        );
+        let keys = self.keys(key_id);
+        let key = self.presence_key(member);
+        let any = PutCondition::Unconditional;
+        let presence = presence.unwrap();
+        let store = self.disk.as_ref();
+        let put = put_sealed(store, &keys, &key, PEER_PRESENCE_AAD, &presence, any);
+        put.await.unwrap();
+    }
+
+    pub fn presence_key(&self, member: &Member) -> String {
+        s3_keys::peer_presence(&self.keys(KeyId::FIRST), &member.endpoint)
+    }
+
+    pub fn lease_key(&self, workspace: &str) -> String {
+        let workspace = WorkspaceName::new(workspace).unwrap();
+        s3_keys::workspace_lease(&self.keys(KeyId::FIRST), &workspace)
+    }
+
+    /// Store a lease of `workspace` that `member` holds, under the keys of `key_id`.
+    pub async fn lease_under(&self, member: &Member, workspace: &str, epoch: u64, key_id: KeyId) {
+        let lease = sign_workspace_lease(
+            &member.signer,
+            self.config.space_id,
+            WorkspaceName::new(workspace).unwrap(),
+            Some(member.endpoint),
+            Some(member.signer.public_key().clone()),
+            epoch,
+            LeaseMode::Strict,
+            VcsMode::Git,
+            empty_workspace_digest(),
+            self.clock.now_unix(),
+            member.grant.clone(),
+        );
+        let (keys, key) = (self.keys(key_id), self.lease_key(workspace));
+        let any = PutCondition::Unconditional;
+        let lease = lease.unwrap();
+        let put = put_sealed(self.disk.as_ref(), &keys, &key, LEASE_AAD, &lease, any);
+        put.await.unwrap();
+    }
+
+    pub async fn lease(&self, member: &Member, workspace: &str, epoch: u64) {
+        let key_id = self.state().await.key_id();
+        self.lease_under(member, workspace, epoch, key_id).await;
+    }
+
+    pub async fn stored_lease(&self, workspace: &str) -> Option<WorkspaceLease> {
+        let key = self.lease_key(workspace);
+        let stored = self.disk.get(&key).await.unwrap()?;
+        let mut keys = self.keys(KeyId::FIRST);
+        if let Some(record) = self.record().await {
+            let known = record.record().replaces.iter().copied();
+            let known = known.chain([record.key_id()]);
+            let older = known.map(|id| (id, zeroize::Zeroizing::new(self.keys(id).k_obj_root)));
+            keys.add_generations(older.collect());
+        }
+        open_record(&keys, &key, LEASE_AAD, &stored.bytes).ok()
+    }
+
+    /// Whether `member` finds the current keys in the stored record.
+    pub async fn is_served(&self, member: &Member) -> bool {
+        let (state, held) = (self.state().await, self.keys(KeyId::FIRST));
+        let signing_key = member.signer.public_key();
+        let keys = state.collect_keys(&held, &member.endpoint, signing_key, &member.kem);
+        keys.is_ok_and(|keys| keys.k_obj_root == self.keys(state.key_id()).k_obj_root)
+    }
+
+    /// Whether the stored record ends the grant that `member` has.
+    pub async fn is_ended(&self, member: &Member) -> bool {
+        let grant = member.grant.as_ref().unwrap();
+        self.state().await.revocations().ended_at(grant).is_some()
+    }
+}

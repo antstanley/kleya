@@ -342,7 +342,7 @@ If a Space on the Node does not confirm that its edits are stored, `kleya termin
 
 - **All handles of a machine.** Revoking one handle revokes every handle that belongs to the same machine.
 - **Pairing again.** A revoked pairing never comes back. Terminate a cloud Node and launch another. Give a manual Node a new handle, with a new `binding.json` on the Node for that handle, and enroll it again.
-- **Spaces on the Node.** Revoking does not unmount Spaces on the Node, end the Space grants it holds, or remove its access to the bucket. A grant is valid until it expires (`--grant-ttl-hours`), and until then other members of the Space admit the Node. Remove its bucket access with your storage provider. See [Removing a member](spaces.md#removing-a-member). If the Node still cooperates, run `kleya space creds revoke SPACE --node HANDLE` before `kleya node revoke`.
+- **Spaces on the Node.** Revoking does not unmount Spaces on the Node, end the Space grants it holds, or remove its access to the bucket. For each Space, also run `kleya space revoke SPACE --node HANDLE`, before or after `kleya node revoke`. Otherwise other members admit the Node until its grant expires (`--grant-ttl-hours`). Remove its bucket access with your storage provider. See [Removing a member](spaces.md#removing-a-member). If the Node still cooperates, run `kleya space creds revoke SPACE --node HANDLE` before `kleya node revoke`.
 
 ## Building a custom compute provider plugin (`node-provider/v1`)
 

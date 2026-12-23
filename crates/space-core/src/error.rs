@@ -2,7 +2,7 @@
 
 use crate::{
     limits::RECORD_TIME_SKEW_SECONDS,
-    model::{LeaseMark, SpaceName, WorkspaceName},
+    model::{KeyId, LeaseMark, SpaceName, WorkspaceName},
 };
 use serde::{Deserialize, Serialize};
 
@@ -88,6 +88,14 @@ pub enum RecordTimeReason {
         /// Expiry of the certificate.
         expires_at: u64,
     },
+    /// The access record ended the grant behind the record before the store received it.
+    #[error("its time {time} is later than {revoked_at}, when its writer's access was revoked")]
+    Revoked {
+        /// The store's time for the object, or the record's own inside a copy window.
+        time: u64,
+        /// End of the grant.
+        revoked_at: u64,
+    },
 }
 
 /// Domain and storage error enumeration for `space-core` and its adapters.
@@ -149,6 +157,44 @@ pub enum SpaceError {
         /// Current Unix timestamp.
         now: u64,
     },
+
+    /// The access record of the Space ends this grant.
+    #[error("this grant was revoked at {revoked_at}; ask the owner of the Space for a new one")]
+    GrantRevoked {
+        /// End of the grant by the store's time.
+        revoked_at: u64,
+    },
+
+    /// The stored access record cannot be followed: it is older than the grant or conflicts with
+    /// one that was accepted already.
+    #[error("access record refused: {reason}")]
+    AccessRecordRejected {
+        /// What is wrong and how it is resolved.
+        reason: String,
+    },
+
+    /// The current access record carries no keys for this host.
+    #[error(
+        "this host has not received the keys of generation {key_id}; on a machine with the root \
+         key, attach the Space again with `kleya space attach` for a Node or `kleya space mount` \
+         for that machine itself"
+    )]
+    KeysNotDelivered {
+        /// Generation whose keys are missing.
+        key_id: KeyId,
+    },
+
+    /// An object names a key generation whose keys are not held.
+    #[error("no key is known for generation {key_id}")]
+    UnknownKeyId {
+        /// Generation named by the object.
+        key_id: KeyId,
+    },
+
+    /// `access.signed` was replaced since the operation read it. The operation has to be
+    /// repeated with the record that is stored now.
+    #[error("the access record was replaced during the operation; run the command again")]
+    AccessChanged,
 
     /// A signed record was refused because of the time at which it was made or stored.
     #[error("record '{key}' refused: {reason}; check the Space with `kleya space recover`")]
@@ -304,10 +350,15 @@ impl SpaceError {
             | Self::Validation { .. }
             | Self::Unauthorized { .. }
             | Self::GrantExpired { .. }
+            | Self::GrantRevoked { .. }
+            | Self::AccessRecordRejected { .. }
+            | Self::KeysNotDelivered { .. }
             | Self::RecordTimeRejected { .. }
             | Self::LeaseRolledBack { .. } => SpaceExitCode::ConfigInvalid,
             Self::NotFound { .. } => SpaceExitCode::NotFound,
-            Self::Crypto { .. } | Self::SignatureInvalid { .. } => SpaceExitCode::KeyOrSignature,
+            Self::Crypto { .. } | Self::SignatureInvalid { .. } | Self::UnknownKeyId { .. } => {
+                SpaceExitCode::KeyOrSignature
+            }
             Self::LeaseFenced { .. } => SpaceExitCode::LeaseFenced,
             Self::Storage { .. }
             | Self::PreconditionFailed { .. }
@@ -318,6 +369,7 @@ impl SpaceError {
             | Self::IntegrityMismatch { .. }
             | Self::FlushIncomplete { .. }
             | Self::GcStopped { .. }
+            | Self::AccessChanged
             | Self::Io(_) => SpaceExitCode::Io,
         }
     }
@@ -387,6 +439,24 @@ mod tests {
         };
         assert_eq!(gc.exit_code().code(), 74);
         assert!(gc.to_string().contains("after deleting 3 objects"));
+    }
+
+    #[test]
+    fn an_ended_grant_and_a_refused_access_record_exit_2() {
+        let key_id = KeyId::from_bytes([0xab; 16]);
+        let revoked = SpaceError::GrantRevoked { revoked_at: 7 };
+        assert!(revoked.to_string().contains("revoked at 7"));
+        let missing = SpaceError::KeysNotDelivered { key_id };
+        let text = missing.to_string();
+        assert!(text.contains(&key_id.to_hex()) && text.contains("`kleya space attach`"));
+        let refused = SpaceError::AccessRecordRejected {
+            reason: "conflict".into(),
+        };
+        for err in [revoked, missing, refused] {
+            assert_eq!(err.exit_code().code(), 2, "{err}");
+        }
+        assert_eq!(SpaceError::UnknownKeyId { key_id }.exit_code().code(), 7);
+        assert_eq!(SpaceError::AccessChanged.exit_code().code(), 74);
     }
 
     #[test]

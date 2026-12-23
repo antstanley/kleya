@@ -108,6 +108,8 @@ kleya space creds revoke work
 kleya space creds revoke work --node dev
 ```
 
+This removes the credentials from memory. The host stays a member of the Space, and credentials that it has already used or copied stay valid until they expire at their issuer. To end its membership, run [`kleya space revoke`](spaces.md#removing-a-member).
+
 Declining any prompt (or running without a TTY) exits with code `10` (`UserAborted`).
 
 ## Building custom `kleya-auth-<name>` plugins

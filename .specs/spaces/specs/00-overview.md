@@ -28,6 +28,7 @@ Agents also need controlled access to scoped credentials (`GH_TOKEN`, model API 
 8. Attach expiring credentials, per-workspace VCS identities, and operator-attested per-workspace hybrid `mldsa65-ed25519` commit-signing subkeys without exposing secret files inside the mount.
 9. Recover deterministically from network partitions, `kleyad` / `kleya-noded` restarts, and spot terminations via S3 epoch fencing, quarantine snapshots, and divergent-ref preservation.
 10. Restrict each mount to the operating-system user running `kleya-spaced`, including on hosts shared with other users.
+11. Let the holder of the root key end a member's access before its grant expires, and keep content written afterwards from that member.
 
 ## Non-goals
 

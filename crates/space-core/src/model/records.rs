@@ -10,7 +10,7 @@ use crate::{
         ML_DSA_65_SIG_BYTES, PACKLET_PREFIX_BYTES, STORE_COPIES_MAX, STORE_COPY_WINDOW_SECONDS_MAX,
     },
     model::identifiers::{
-        AuthorIdentity, Blake3Digest, CommitVcs, GrantRole, IrohEndpointId, KeyStoreKind,
+        AuthorIdentity, Blake3Digest, CommitVcs, GrantRole, IrohEndpointId, KeyId, KeyStoreKind,
         LeaseMode, OpId, SliceKind, SpaceId, SpaceName, VcsMode, WorkspaceName,
     },
 };
@@ -326,6 +326,8 @@ impl std::fmt::Debug for KeyEnvelope {
 pub struct SealedEnvelope {
     /// Envelope version (`1`).
     pub version: u32,
+    /// Key generation whose `k_obj_root` sealed the envelope.
+    pub key_id: KeyId,
     /// Base64 of the 32-byte random per-object salt (44 chars).
     pub salt_b64: String,
     /// Base64 of the 12-byte random nonce (16 chars).
@@ -467,6 +469,11 @@ pub struct SpaceGrant {
     pub issued_at: u64,
     /// Unix expiration timestamp.
     pub expires_at: u64,
+    /// Key generation that was current when the grant was signed.
+    pub key_id: KeyId,
+    /// `key_id` of each revocation of `member` in the access record of that generation. Every
+    /// other revocation of the member ends this grant.
+    pub revocations: Vec<KeyId>,
     /// Root hybrid signature.
     pub signature: HybridSignature,
 }
@@ -501,6 +508,11 @@ pub struct PeerPresence {
     pub direct_addrs: Vec<String>,
     /// Workspaces currently leased by this peer.
     pub leased_workspaces: Vec<WorkspaceName>,
+    /// Key generation that this host holds.
+    pub key_id: KeyId,
+    /// Base64 of the daemon's `ML-KEM-768` encapsulation key, for receiving new keys (1,580
+    /// chars).
+    pub mlkem768_encaps_key_b64: String,
     /// Unix update timestamp.
     pub updated_at: u64,
     /// Member hybrid signature.
@@ -826,7 +838,7 @@ impl SnapshotHeader {
 pub struct PackletIndexEntry {
     /// Expected `BLAKE3` digest of the uncompressed chunk plaintext.
     pub chunk: Blake3Digest,
-    /// Byte offset of the AEAD-sealed chunk frame within the `.spack` object (`>= 40`).
+    /// Byte offset of the AEAD-sealed chunk frame within the `.spack` object (`>= 56`).
     pub frame_offset: u64,
     /// Byte length of the AEAD-sealed chunk frame (`>= 17`, i.e. >= 1 byte + 16-byte tag).
     pub frame_len: u32,
@@ -839,7 +851,7 @@ impl PackletIndexEntry {
     pub fn validate(&self) -> Result<()> {
         if self.frame_offset < PACKLET_PREFIX_BYTES as u64 {
             return Err(SpaceError::Validation {
-                reason: "PackletIndexEntry.frame_offset must be >= 40".into(),
+                reason: format!("PackletIndexEntry.frame_offset must be >= {PACKLET_PREFIX_BYTES}"),
             });
         }
         if self.frame_len < 17 {
@@ -859,7 +871,7 @@ impl PackletIndexEntry {
     }
 }
 
-/// Encrypted header table at byte offset 40 of every `.spack` packlet object.
+/// Encrypted header table at byte offset 56 of every `.spack` packlet object.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PackletHeader {
@@ -882,6 +894,8 @@ pub struct SealedCredentials {
     pub space_id: SpaceId,
     /// Monotonic credential generation identifier.
     pub generation: u64,
+    /// Key generation whose `k_obj_root` sealed the packet.
+    pub key_id: KeyId,
     /// Unix expiration timestamp.
     pub expires: u64,
     /// Base64 of 32-byte salt used to derive `k_creds = blake3::keyed_hash(&k_obj_root, &salt)`.

@@ -5,7 +5,7 @@
 
 use crate::{
     complete::{missing_chunks, read_snapshot_object},
-    lease_marks::LeaseMarksFile,
+    lease_marks::JointMarks,
     records::{put_sealed, StoredManifest, MANIFEST_AAD},
     snapshot_sync::{empty_workspace_digest, open_named_snapshot},
     worker::list_records,
@@ -16,8 +16,8 @@ use space_core::{
     limits::{RECOVER_FAILURES_MAX, RECOVER_FAILURE_KEYS_BYTES_MAX},
     model::{
         worker::{LeaseFailureReason, RecordFailure, RecordFailureReason, WorkerResponse},
-        Blake3Digest, CommitAttestation, CommitSigningCert, LeaseMark, SpaceManifest,
-        StoreCopyWindow, WorkspaceLease, WorkspaceName,
+        Blake3Digest, CommitAttestation, CommitSigningCert, SpaceManifest, StoreCopyWindow,
+        WorkspaceLease, WorkspaceName,
     },
     ports::{LeaseMarkStore, ObjectStore, PutCondition, StoredRecord},
     RecordTimeReason, Result, SpaceError,
@@ -30,8 +30,8 @@ pub struct RecoverContext<'a> {
     pub store: &'a dyn ObjectStore,
     /// Rules, keys and the copy windows of the stored manifest.
     pub authority: RecordAuthority<'a>,
-    /// Lease marks of this host.
-    pub marks: LeaseMarksFile,
+    /// Lease marks of this host and of the access record.
+    pub marks: JointMarks,
     /// Verified `manifest.sealed`, if there is one.
     pub manifest: Option<&'a StoredManifest>,
 }
@@ -142,11 +142,12 @@ impl Findings {
 }
 
 /// Classify a refusal that no copy window would lift.
-const fn reason_of(err: &SpaceError) -> RecordFailureReason {
+pub(crate) const fn reason_of(err: &SpaceError) -> RecordFailureReason {
     match err {
         SpaceError::RecordTimeRejected { reason, .. } => match reason {
             RecordTimeReason::Multipart => RecordFailureReason::Multipart,
             RecordTimeReason::OutsideValidity { .. } => RecordFailureReason::Grant,
+            RecordTimeReason::Revoked { .. } => RecordFailureReason::Revoked,
             RecordTimeReason::Skew { .. } | RecordTimeReason::StoredTooLate { .. } => {
                 RecordFailureReason::Time
             }
@@ -154,6 +155,7 @@ const fn reason_of(err: &SpaceError) -> RecordFailureReason {
         SpaceError::Unauthorized { .. } | SpaceError::GrantExpired { .. } => {
             RecordFailureReason::Grant
         }
+        SpaceError::GrantRevoked { .. } => RecordFailureReason::Revoked,
         SpaceError::LeaseRolledBack { .. } => RecordFailureReason::RolledBack,
         _ => RecordFailureReason::Invalid,
     }
@@ -165,14 +167,14 @@ type Certs = BTreeMap<Blake3Digest, std::result::Result<Accepted<CommitSigningCe
 struct Checker<'a> {
     store: &'a dyn ObjectStore,
     authority: RecordAuthority<'a>,
-    marks: &'a LeaseMarksFile,
+    marks: &'a JointMarks,
 }
 
 impl Checker<'_> {
     async fn check_all(&self) -> Result<Findings> {
         let mut findings = Findings::default();
         let mut certs = Certs::new();
-        let mut missing_leases: BTreeSet<String> = self.marks.lease_keys().into_iter().collect();
+        let mut missing_leases = self.marks.lease_keys();
         for (kind, prefix) in KINDS {
             for key in list_records(self.store, prefix).await? {
                 let found = self.check_one(kind, &key, &mut certs, &mut findings);
@@ -260,7 +262,7 @@ impl Checker<'_> {
                 continue;
             }
             let bundle = bytes.and_then(|bytes| {
-                open_named_snapshot(&self.authority, &named.snapshot, &bytes).ok()
+                open_named_snapshot(&self.authority, &named.snapshot, None, &bytes).ok()
             });
             let Some(bundle) = bundle else {
                 add_incomplete(findings, &named);
@@ -289,13 +291,21 @@ impl Checker<'_> {
     }
 
     /// Judge a record as it is, and if it fails, as if its bucket had been copied.
+    ///
+    /// The second look is not for a record whose own time agrees with the store's and that came
+    /// after its writer's revocation: that is no sign of a copy, and a copy window would let the
+    /// writer back in.
     fn judge<T>(
         &self,
         stored: &StoredRecord,
         accept: impl Fn(&RecordAuthority<'_>) -> Result<T>,
     ) -> std::result::Result<T, Failure> {
-        if let Ok(accepted) = accept(&self.authority) {
-            return Ok(accepted);
+        match accept(&self.authority).map_err(|e| reason_of(&e)) {
+            Ok(accepted) => return Ok(accepted),
+            Err(RecordFailureReason::Revoked) => {
+                return Err(Failure::of(RecordFailureReason::Revoked));
+            }
+            Err(_) => {}
         }
         let as_copied = [StoreCopyWindow {
             copied_after: stored.stored_at_unix,
@@ -471,18 +481,6 @@ pub async fn recover_copied(
     }
 }
 
-/// The newer mark, or the given one if neither is newer.
-pub(crate) const fn newer_mark(
-    host: Option<LeaseMark>,
-    given: Option<LeaseMark>,
-) -> Option<LeaseMark> {
-    match (host, given) {
-        (Some(host), Some(given)) if host.is_newer_than(&given) => Some(host),
-        (_, Some(given)) => Some(given),
-        (host, None) => host,
-    }
-}
-
 /// The stored lease of a workspace, judged by every rule except the marks and completeness.
 pub(crate) struct ExaminedLease {
     /// The lease, or why it is refused.
@@ -535,32 +533,6 @@ pub(crate) async fn examine_lease(
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    fn mark(epoch: u64, updated_at: u64, snapshot: u8) -> LeaseMark {
-        LeaseMark {
-            epoch,
-            updated_at,
-            root_snapshot: Blake3Digest::from_bytes([snapshot; 32]),
-        }
-    }
-
-    #[test]
-    fn the_newer_mark_wins_and_the_given_one_if_neither_is_newer() {
-        let host = mark(4, 100, 1);
-        for (given, wins) in [
-            (mark(5, 1, 2), true),
-            (mark(4, 101, 2), true),
-            (mark(4, 100, 2), true),
-            (mark(4, 99, 2), false),
-            (mark(3, 900, 2), false),
-        ] {
-            let expected = if wins { given } else { host };
-            assert_eq!(newer_mark(Some(host), Some(given)), Some(expected));
-        }
-        assert_eq!(newer_mark(Some(host), None), Some(host));
-        assert_eq!(newer_mark(None, Some(host)), Some(host));
-        assert_eq!(newer_mark(None, None), None);
-    }
 
     #[test]
     fn at_most_1000_failures_are_listed_and_all_are_counted() {

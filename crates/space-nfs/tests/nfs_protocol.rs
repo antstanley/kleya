@@ -4,9 +4,12 @@
 mod support;
 
 use space_core::{
-    crypto::{random_bytes, sign_commit_signing_cert, HybridSigningKeyPair},
+    crypto::{random_bytes, sign_commit_signing_cert, HybridSigningKeyPair, SpaceDomainKeys},
+    fakes::first_access,
     merkle::build_file_entry,
-    model::{AuthorIdentity, Blake3Digest, InodePayload, IrohEndpointId, SpaceName, WorkspaceName},
+    model::{
+        AuthorIdentity, Blake3Digest, InodePayload, IrohEndpointId, KeyId, SpaceName, WorkspaceName,
+    },
 };
 use space_nfs::{
     proto::{CreateHow3, NfsStat3, SAttr3},
@@ -90,7 +93,9 @@ async fn nfsv3_create_exclusive_wcc_slices_allowed_signers_and_encryption_at_res
         None,
     )
     .unwrap();
-    vfs.update_allowed_signers(std::slice::from_ref(&cert))
+    let keys = SpaceDomainKeys::derive_from_master(&[1; 32], KeyId::FIRST);
+    let access = first_access(&keys);
+    vfs.update_allowed_signers(std::slice::from_ref(&cert), access.revocations())
         .unwrap();
 
     let server = NfsServer::bind(endpoint.clone(), Arc::clone(&vfs))

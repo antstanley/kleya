@@ -40,7 +40,7 @@ Machine settings, jobs, `--space`, `--wait-bootstrap`, and `--connect` on a Node
   - 0 matches → `Error::InstanceNotFound` (3)
   - 1 match → verify `managed == true` (else `Error::UnmanagedNode`, 9) and match its local `HostBinding`
   - >1 matches → `Error::AmbiguousNodeHandle` (4)
-- A handle whose `HostBinding` is `revoked` is refused with `ConfigInvalid` (2), before `kleyad` or a plugin is contacted, by every command that needs a paired Node, including `kleya cap --node` and `kleya space --node`. `kleya node revoke` and `kleya terminate` still accept it.
+- A handle whose `HostBinding` is `revoked` is refused with `ConfigInvalid` (2), before `kleyad` or a plugin is contacted, by every command that needs a paired Node, including `kleya cap --node` and `kleya space --node`. `kleya node revoke`, `kleya terminate` and `kleya space revoke --node` still accept it.
 
 ---
 

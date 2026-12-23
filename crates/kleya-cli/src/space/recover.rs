@@ -2,40 +2,24 @@
 //! replace a lease that fails.
 
 use super::{
-    find_trusted_spaced, invoke_spaced_worker, load_space_config, map_space_err,
-    map_space_ipc_error, mint_worker_authority, parse_ws_name, unlock_key_envelope,
+    confirm_repair, map_space_err, mint_worker_authority,
+    owner::{overtaken, unexpected, CurrentAccess, Owner},
+    parse_ws_name, utc,
 };
 use crate::output;
-use kleya_core::{Error, ParsedConfig, Result};
+use kleya_core::{ParsedConfig, Result};
 use space_core::{
-    crypto::{
-        sign_space_manifest_with_copy, verify_space_manifest, AttachSubkeys, DecodedKeyEnvelope,
-        SpaceDomainKeys,
-    },
-    limits::{RECOVER_FAILURES_MAX, RECOVER_LOST_FILES_MAX},
+    crypto::{sign_space_manifest_with_copy, verify_space_manifest, SpaceDomainKeys},
+    limits::{ACCESS_ATTEMPTS_MAX, RECOVER_FAILURES_MAX, RECOVER_LOST_FILES_MAX},
     model::{
         worker::{
             ConfirmedPlan, PlanSource, RecordFailure, RecordFailureReason, RecoverPlan,
             WorkerRequest, WorkerResponse,
         },
-        IrohEndpointId, LeaseMark, SpaceConfig, SpaceManifest, StoreCopyWindow, WorkspaceName,
+        IrohEndpointId, LeaseMark, SpaceManifest, StoreCopyWindow, WorkspaceName,
     },
 };
-use std::{
-    io::{self, IsTerminal as _},
-    path::PathBuf,
-};
-use time::OffsetDateTime;
 use tokio_util::sync::CancellationToken;
-
-/// The Space, its keys and the trusted worker that acts on its bucket.
-struct Operator<'a> {
-    config: SpaceConfig,
-    spaced: PathBuf,
-    subkeys: AttachSubkeys,
-    root: DecodedKeyEnvelope,
-    cancel: &'a CancellationToken,
-}
 
 /// Records that failed, and the manifest under which they were judged.
 struct Report {
@@ -47,77 +31,44 @@ struct Report {
     etag: String,
 }
 
-impl<'a> Operator<'a> {
-    fn open(cfg: &ParsedConfig, name: &str, cancel: &'a CancellationToken) -> Result<Self> {
-        let config = load_space_config(name)?;
-        let spaced = find_trusted_spaced(cfg)?;
-        let root = unlock_key_envelope(&config)?;
-        let subkeys = AttachSubkeys {
-            domain_keys: SpaceDomainKeys::derive_from_master(&root.master_key),
-            root_public_key: root.signer.public_key().clone(),
-            s3_credentials: None,
-        };
-        Ok(Self {
-            config,
-            spaced,
-            subkeys,
-            root,
-            cancel,
-        })
-    }
-
-    /// Send one request to the worker. An `error` response becomes this command's error.
-    async fn ask(&self, request: &WorkerRequest) -> Result<WorkerResponse> {
-        match invoke_spaced_worker(&self.spaced, request, self.cancel).await? {
-            WorkerResponse::Error { code, reason } => {
-                let space = self.config.space_name.as_str();
-                Err(map_space_ipc_error(code, space, None, reason))
-            }
-            response => Ok(response),
-        }
-    }
-
-    async fn check(&self) -> Result<Report> {
-        let request = WorkerRequest::RecoverCheck {
-            config: Box::new(self.config.clone()),
-            subkeys: Box::new(self.subkeys.clone()),
-        };
-        into_report(self.ask(&request).await?)
-    }
-
-    /// Ask for a plan, or with `apply` for the repair that the operator confirmed.
-    async fn ask_about_lease(
-        &self,
-        workspace: &WorkspaceName,
-        options: LeaseOptions,
-        apply: Option<ConfirmedPlan>,
-    ) -> Result<WorkerResponse> {
-        // A new grant for each run: the operator may take longer to answer than one lasts.
-        let limited_to = vec![workspace.clone()];
-        let authority = mint_worker_authority(&self.root.signer, workspace.clone(), limited_to)?;
-        let request = WorkerRequest::RecoverLease {
-            config: Box::new(self.config.clone()),
-            subkeys: Box::new(self.subkeys.clone()),
-            authority: Box::new(authority),
-            mark: options.mark,
-            accept_loss: options.accept_loss,
-            apply,
-        };
-        self.ask(&request).await
-    }
-
-    /// Sign the stored manifest again with `window` added. Nothing but the window changes.
-    fn accept_window(&self, report: &Report, window: StoreCopyWindow) -> Result<SpaceManifest> {
-        let keys = &self.subkeys.domain_keys;
-        verify_space_manifest(&report.manifest, &self.config.space_id, keys)
-            .map_err(map_space_err)?;
-        sign_space_manifest_with_copy(&self.root.signer, &report.manifest, window)
-            .map_err(map_space_err)
+fn check_request(owner: &Owner, current: CurrentAccess) -> WorkerRequest {
+    WorkerRequest::RecoverCheck {
+        config: Box::new(owner.config.clone()),
+        subkeys: Box::new(current.subkeys),
     }
 }
 
-fn unexpected() -> Error {
-    Error::Io(io::Error::other("unexpected worker response to recover"))
+/// Ask for a plan, or with `apply` for the repair that the operator confirmed.
+fn lease_request(
+    owner: &Owner,
+    current: CurrentAccess,
+    workspace: &WorkspaceName,
+    options: LeaseOptions,
+    apply: Option<ConfirmedPlan>,
+) -> Result<WorkerRequest> {
+    // A new grant for each run: the operator may take longer to answer than one lasts.
+    let (signer, limited_to) = (&owner.root.signer, vec![workspace.clone()]);
+    let authority = mint_worker_authority(signer, &current.state, workspace.clone(), limited_to)?;
+    Ok(WorkerRequest::RecoverLease {
+        config: Box::new(owner.config.clone()),
+        subkeys: Box::new(current.subkeys),
+        authority: Box::new(authority),
+        mark: options.mark,
+        accept_loss: options.accept_loss,
+        apply,
+    })
+}
+
+/// Sign the stored manifest again with `window` added. Nothing but the window changes.
+fn accept_window(
+    owner: &Owner,
+    keys: &SpaceDomainKeys,
+    report: &Report,
+    window: StoreCopyWindow,
+) -> Result<SpaceManifest> {
+    verify_space_manifest(&report.manifest, &owner.config.space_id, keys).map_err(map_space_err)?;
+    sign_space_manifest_with_copy(&owner.root.signer, &report.manifest, window)
+        .map_err(map_space_err)
 }
 
 fn into_report(response: WorkerResponse) -> Result<Report> {
@@ -130,11 +81,11 @@ fn into_report(response: WorkerResponse) -> Result<Report> {
         manifest_etag,
     } = response
     else {
-        return Err(unexpected());
+        return Err(unexpected("recover"));
     };
     let listed = failures.len();
     if listed > RECOVER_FAILURES_MAX || u64::try_from(listed).is_ok_and(|n| n > failures_total) {
-        return Err(unexpected());
+        return Err(unexpected("recover"));
     }
     Ok(Report {
         records_checked,
@@ -163,36 +114,15 @@ fn print_report(report: &Report) -> Result<i32> {
     Ok(i32::from(report.failures_total > 0))
 }
 
-/// Ask for consent on stderr. Without a terminal the answer is no.
-async fn confirm_repair(question: String, cancel: &CancellationToken) -> Result<()> {
-    let asks = io::stdin().is_terminal();
-    if asks && crate::dispatch::confirm_or_cancel(question, cancel).await? {
-        return Ok(());
-    }
-    Err(Error::UserAborted)
-}
-
-fn utc(unix: u64) -> String {
-    let time = i64::try_from(unix)
-        .ok()
-        .and_then(|seconds| OffsetDateTime::from_unix_timestamp(seconds).ok());
-    time.map_or_else(
-        || unix.to_string(),
-        |t| {
-            let (year, month, day) = (t.year(), u8::from(t.month()), t.day());
-            let (hour, minute, second) = (t.hour(), t.minute(), t.second());
-            format!("{year:04}-{month:02}-{day:02}T{hour:02}:{minute:02}:{second:02}Z")
-        },
-    )
-}
-
 /// `kleya space recover <name>`: check every record and change nothing.
 pub(super) async fn run_recover_check(
     cfg: &ParsedConfig,
     name: &str,
     cancel: &CancellationToken,
 ) -> Result<i32> {
-    let report = Operator::open(cfg, name, cancel)?.check().await?;
+    let mut owner = Owner::open(cfg, name)?;
+    let build = |owner: &Owner, current| Ok(check_request(owner, current));
+    let report = into_report(owner.ask(build, cancel).await?)?;
     print_report(&report)
 }
 
@@ -202,14 +132,32 @@ pub(super) async fn run_recover_copied(
     name: &str,
     cancel: &CancellationToken,
 ) -> Result<i32> {
-    let operator = Operator::open(cfg, name, cancel)?;
-    let report = operator.check().await?;
+    let mut owner = Owner::open(cfg, name)?;
+    // The operator agrees to what the report shows, so a report of an earlier generation, which a
+    // newer access record overtakes, is shown again.
+    for _ in 0..ACCESS_ATTEMPTS_MAX {
+        if let Some(code) = accept_copied(&mut owner, name, cancel).await? {
+            return Ok(code);
+        }
+    }
+    Err(overtaken())
+}
+
+/// One report, question and answer. Returns nothing if the access record changed meanwhile.
+async fn accept_copied(
+    owner: &mut Owner,
+    name: &str,
+    cancel: &CancellationToken,
+) -> Result<Option<i32>> {
+    let build = |owner: &Owner, current| Ok(check_request(owner, current));
+    let report = into_report(owner.ask(build, cancel).await?)?;
     let code = print_report(&report)?;
     let Some(window) = report.window else {
-        return Ok(code);
+        return Ok(Some(code));
     };
+    let current = owner.current(cancel).await?;
     // Signing also checks the limits on windows, so that nobody is asked in vain.
-    let manifest = operator.accept_window(&report, window)?;
+    let manifest = accept_window(owner, &current.subkeys.domain_keys, &report, window)?;
     let by_time = |failure: &&RecordFailure| failure.reason == RecordFailureReason::Time;
     let (after, before) = (utc(window.copied_after), utc(window.copied_before));
     output::hint(format_args!(
@@ -223,21 +171,22 @@ pub(super) async fn run_recover_copied(
     confirm_repair(question, cancel).await?;
 
     let request = WorkerRequest::RecoverCopied {
-        config: Box::new(operator.config.clone()),
-        subkeys: Box::new(operator.subkeys.clone()),
+        config: Box::new(owner.config.clone()),
+        subkeys: Box::new(current.subkeys),
         manifest: Box::new(manifest),
         if_match: report.etag,
     };
-    match operator.ask(&request).await? {
+    match owner.invoke(&request, Some(cancel)).await? {
         WorkerResponse::Ok => {
             output::line(format_args!(
                 "accepted copied objects in space '{name}' from={after} to={before}"
             ))?;
-            Ok(0)
+            Ok(Some(0))
         }
+        WorkerResponse::AccessChanged { .. } => Ok(None),
         still_failing => {
             print_report(&into_report(still_failing)?)?;
-            Ok(1)
+            Ok(Some(1))
         }
     }
 }
@@ -261,11 +210,30 @@ pub(super) async fn run_recover_lease(
     cancel: &CancellationToken,
 ) -> Result<i32> {
     let workspace = parse_ws_name(ws)?;
-    let operator = Operator::open(cfg, name, cancel)?;
-    let plan = match operator.ask_about_lease(&workspace, options, None).await? {
-        WorkerResponse::Ok => return lease_passes(&workspace),
-        WorkerResponse::RecoverPlan(plan) if is_plausible(&plan, &workspace) => plan,
-        _ => return Err(unexpected()),
+    let mut owner = Owner::open(cfg, name)?;
+    for _ in 0..ACCESS_ATTEMPTS_MAX {
+        let repaired = repair_lease(&mut owner, name, &workspace, options, cancel).await?;
+        if let Some(code) = repaired {
+            return Ok(code);
+        }
+    }
+    Err(overtaken())
+}
+
+/// One plan, question and repair. Returns nothing if the access record changed meanwhile, so that
+/// the operator is asked again about a plan that takes account of it.
+async fn repair_lease(
+    owner: &mut Owner,
+    name: &str,
+    workspace: &WorkspaceName,
+    options: LeaseOptions,
+    cancel: &CancellationToken,
+) -> Result<Option<i32>> {
+    let build = |owner: &Owner, current| lease_request(owner, current, workspace, options, None);
+    let plan = match owner.ask(build, cancel).await? {
+        WorkerResponse::Ok => return lease_passes(workspace).map(Some),
+        WorkerResponse::RecoverPlan(plan) if is_plausible(&plan, workspace) => plan,
+        _ => return Err(unexpected("recover")),
     };
     let findings = describe_findings(&plan);
     if plan.source == PlanSource::None {
@@ -279,30 +247,32 @@ pub(super) async fn run_recover_lease(
             "Copy the lost files from a host that still has the workspace, then add --accept-loss \
              to restore the rest.",
         );
-        return Ok(1);
+        return Ok(Some(1));
     }
     findings.iter().for_each(output::hint);
     confirm_repair(describe_question(&plan, name), cancel).await?;
 
+    let current = owner.current(cancel).await?;
     let confirmed = Some(plan.confirmed());
-    let answer = operator.ask_about_lease(&workspace, options, confirmed);
-    match answer.await? {
-        WorkerResponse::Ok => lease_passes(&workspace),
+    let request = lease_request(owner, current, workspace, options, confirmed)?;
+    match owner.invoke(&request, Some(cancel)).await? {
+        WorkerResponse::Ok => lease_passes(workspace).map(Some),
+        WorkerResponse::AccessChanged { .. } => Ok(None),
         WorkerResponse::LeaseRecovered {
             workspace: recovered,
             epoch,
             root_snapshot,
             source,
             files_left_out,
-        } if recovered == workspace => {
+        } if recovered == *workspace => {
             output::line(format_args!(
                 "recovered workspace '{workspace}' epoch={epoch} root_snapshot={root_snapshot} \
                  source={} files_left_out={files_left_out}",
                 source.as_str()
             ))?;
-            Ok(0)
+            Ok(Some(0))
         }
-        _ => Err(unexpected()),
+        _ => Err(unexpected("recover")),
     }
 }
 

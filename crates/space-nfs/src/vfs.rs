@@ -8,6 +8,7 @@ use crate::{
 use async_trait::async_trait;
 use base64::{engine::general_purpose::STANDARD as B64, Engine as _};
 use space_core::{
+    access::Revocations,
     crypto::format_allowed_signers,
     limits::{
         COLD_READ_JUKEBOX_SECONDS, COLD_READ_TIMEOUT_SECONDS, FILE_BYTES_MAX, MODE_MASK,
@@ -272,9 +273,13 @@ impl SpaceVfs {
     }
 
     /// Deterministically synthesize and publish `repo/.git/kleya-space/allowed_signers`
-    /// from verified [`CommitSigningCert`] records.
-    pub fn update_allowed_signers(&self, certs: &[CommitSigningCert]) -> Result<()> {
-        let rendered = format_allowed_signers(certs)?;
+    /// from verified [`CommitSigningCert`] records and the revocations that may end their grants.
+    pub fn update_allowed_signers(
+        &self,
+        certs: &[CommitSigningCert],
+        access: &Revocations,
+    ) -> Result<()> {
+        let rendered = format_allowed_signers(certs, access)?;
         let ctime = self.store.next_monotonic_ns();
         if let Ok(mut g) = self.allowed_signers.write() {
             *g = (rendered.into_bytes(), ctime);

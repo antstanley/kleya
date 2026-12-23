@@ -8,9 +8,8 @@ use crate::{
 use async_trait::async_trait;
 use space_core::{
     crypto::{s3_keys, SpaceDomainKeys},
-    limits::AEAD_SALT_BYTES,
     model::{Blake3Digest, PackletIndexEntry},
-    packlet::decode_chunk_frame,
+    packlet::{decode_chunk_frame, SealedUnder},
     ports::{ObjectMeta, ObjectStore},
     Result, SpaceError,
 };
@@ -27,7 +26,7 @@ pub const PACKLET_INDEX_ENTRIES_MAX: usize = 1_000_000;
 #[derive(Clone)]
 struct ChunkLocation {
     key: String,
-    salt: [u8; AEAD_SALT_BYTES],
+    sealed_under: SealedUnder,
     index: usize,
     entry: PackletIndexEntry,
 }
@@ -107,7 +106,7 @@ impl PackletIndex {
     ) -> Result<usize> {
         let key = s3_keys::packlet(packlet);
         let read = read_packlet_header(store, keys, &key, packlet, None).await?;
-        let (salt, header) = (read.salt, read.header);
+        let (sealed_under, header) = (read.sealed_under, read.header);
         let mut known = self.known();
         let new = header.entries.iter();
         let new = new.filter(|entry| !known.chunks.contains_key(&entry.chunk));
@@ -122,7 +121,7 @@ impl PackletIndex {
         for (index, entry) in header.entries.iter().enumerate() {
             let location = ChunkLocation {
                 key: key.clone(),
-                salt,
+                sealed_under,
                 index,
                 entry: entry.clone(),
             };
@@ -174,7 +173,8 @@ impl PackletIndex {
         else {
             return Ok(Lookup::PackletGone(loc.key));
         };
-        decode_chunk_frame(keys, &loc.salt, loc.index, &loc.entry, &frame).map(Lookup::Found)
+        decode_chunk_frame(keys, &loc.sealed_under, loc.index, &loc.entry, &frame)
+            .map(Lookup::Found)
     }
 
     /// Hydrate `digest` via a single `Range GET`, lazily indexing any newly uploaded
@@ -182,6 +182,9 @@ impl PackletIndex {
     ///
     /// If the indexed packlet no longer exists, the index is rebuilt from the current listing
     /// and the chunk looked up once more, because another packlet may still hold it.
+    ///
+    /// If the chunk is not found and a packlet is of a generation that `keys` do not have, the
+    /// result is `UnknownKeyId`: the chunk may be in there.
     pub async fn fetch_or_discover(
         &self,
         store: &dyn ObjectStore,
@@ -202,6 +205,7 @@ impl PackletIndex {
         if let Some(gone) = gone {
             self.known().start_again(&gone, &listed);
         }
+        let mut unknown = None;
         for obj in listed {
             let Some(packlet_digest) = parse_digest_key(&obj.key, "packlets/", ".spack") else {
                 continue;
@@ -216,11 +220,17 @@ impl PackletIndex {
                 Err(err @ SpaceError::PayloadTooLarge { .. }) => return Err(err),
                 Err(err) if matches!(err, SpaceError::NotFound { .. }) || is_damage(&err) => {
                     warn!(key = %obj.key, error = %err, "packlet skipped");
+                    if matches!(err, SpaceError::UnknownKeyId { .. }) {
+                        unknown = Some(err);
+                    }
                 }
                 Err(err) => return Err(err),
             }
         }
-        self.fetch(store, keys, digest).await
+        match self.fetch(store, keys, digest).await? {
+            Some(bytes) => Ok(Some(bytes)),
+            None => unknown.map_or(Ok(None), Err),
+        }
     }
 }
 
@@ -290,8 +300,9 @@ mod tests {
     use super::*;
     use space_core::{
         fakes::InMemoryObjectStore,
+        model::KeyId,
         packlet::PackletBuilder,
-        ports::{ObjectData, PutCondition, StoredRecord, SystemClock},
+        ports::{Conditional, ObjectData, PutCondition, StoredRecord, SystemClock},
     };
     use std::{
         sync::atomic::{AtomicU32, Ordering},
@@ -315,8 +326,8 @@ mod tests {
             self.inner.get_record(key).await
         }
 
-        async fn server_time_unix(&self) -> Result<u64> {
-            self.inner.server_time_unix().await
+        async fn get_if_changed(&self, key: &str, etag: Option<&str>) -> Result<Conditional> {
+            self.inner.get_if_changed(key, etag).await
         }
 
         async fn get_range(&self, key: &str, start: u64, end: u64) -> Result<Option<Vec<u8>>> {
@@ -362,7 +373,7 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn a_read_that_starts_again_does_not_make_another_miss_its_chunk() {
-        let keys = SpaceDomainKeys::derive_from_master(&[2; 32]);
+        let keys = SpaceDomainKeys::derive_from_master(&[2; 32], KeyId::FIRST);
         let inner = InMemoryObjectStore::new(Arc::new(SystemClock));
         let index = PackletIndex::new();
         let gone = put_packlet(&inner, &keys, &[1; 9_000]).await;
@@ -396,7 +407,7 @@ mod tests {
 
     #[tokio::test]
     async fn packlet_index_hydrates_single_chunk_with_range_reads() {
-        let keys = SpaceDomainKeys::derive_from_master(&[2; 32]);
+        let keys = SpaceDomainKeys::derive_from_master(&[2; 32], KeyId::FIRST);
         let store = InMemoryObjectStore::new(Arc::new(SystemClock));
         let a = b"alpha chunk ".repeat(700);
         let b = b"beta chunk ".repeat(900);
@@ -440,7 +451,7 @@ mod tests {
             None
         );
         // Wrong keys cannot decrypt the header.
-        let other = SpaceDomainKeys::derive_from_master(&[3; 32]);
+        let other = SpaceDomainKeys::derive_from_master(&[3; 32], KeyId::FIRST);
         assert!(PackletIndex::new()
             .index_packlet(&store, &other, &packlet.packlet_blake3)
             .await
@@ -449,7 +460,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_chunk_survives_the_loss_of_one_of_two_packlets_that_hold_it() {
-        let keys = SpaceDomainKeys::derive_from_master(&[2; 32]);
+        let keys = SpaceDomainKeys::derive_from_master(&[2; 32], KeyId::FIRST);
         let store = InMemoryObjectStore::new(Arc::new(SystemClock));
         let shared = b"in both packlets ".repeat(500);
         let shared_digest = Blake3Digest::hash(&shared);

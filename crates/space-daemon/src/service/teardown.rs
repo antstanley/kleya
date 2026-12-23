@@ -1,7 +1,7 @@
-//! The end of an attachment: unmount, daemon stop, termination signal and grant expiry, as
-//! "Teardown and grant expiry" in `05-loopback-nfs-and-recovery.md` specifies.
+//! The end of an attachment: unmount, daemon stop, termination signal, and the end of the
+//! grant, as "Teardown and grant expiry" in `05-loopback-nfs-and-recovery.md` specifies.
 
-use super::state::{AttachedSpace, DaemonState, SpaceState, SuspendedSpace};
+use super::state::{AttachedSpace, DaemonState, GrantEnd, SpaceState, SuspendedSpace};
 use super::SpaceDaemon;
 use space_core::{
     crypto::s3_keys,
@@ -35,21 +35,26 @@ struct RevokedServer {
 }
 
 impl SpaceDaemon {
-    /// Suspend the Space if its grant has expired.
+    /// Take over the access record that was read last, and suspend the Space if its grant has
+    /// expired or been revoked.
     ///
     /// The keys are gone at once. The mount follows, and edits stay in the encrypted local store.
-    pub async fn evict_expired_grant_if_needed(&self) {
+    pub async fn evict_ended_grant_if_needed(&self) {
         let now = self.options.clock.now_unix();
         let mut state = self.state.lock().await;
-        if let SpaceState::Attached(attached) = &state.space {
-            if now >= attached.grant.expires_at {
-                self.drop_keys(&mut state);
-                let _ = self.mesh.set_auth(None).await;
-                warn!(
-                    space = %self.options.space,
-                    "SpaceGrant expired; zeroized subkeys, credentials, and commit-signing keys"
-                );
-            }
+        let mut ended = None;
+        if let SpaceState::Attached(attached) = &mut state.space {
+            self.follow(attached).await;
+            ended = attached.grant_end(now);
+        }
+        if let Some(ended) = ended {
+            self.drop_keys(&mut state, ended);
+            let _ = self.mesh.set_auth(None).await;
+            warn!(
+                space = %self.options.space,
+                reason = %ended.refusal(now),
+                "the SpaceGrant has ended; zeroized subkeys, credentials, and commit-signing keys"
+            );
         }
         if let SpaceState::Suspended(suspended) = &mut state.space {
             if !suspended.local.store.is_locked() {
@@ -60,7 +65,7 @@ impl SpaceDaemon {
 
     /// Turn an attached Space into a suspended one. Every key but that of the local store is
     /// zeroized here, before anything that takes time.
-    fn drop_keys(&self, state: &mut DaemonState) {
+    fn drop_keys(&self, state: &mut DaemonState, ended: GrantEnd) {
         let attached = match std::mem::take(&mut state.space) {
             SpaceState::Attached(attached) => attached,
             other => {
@@ -73,7 +78,6 @@ impl SpaceDaemon {
         // The fields that are not named hold keys, or what was read with them, and are dropped.
         let AttachedSpace {
             config,
-            grant,
             nfs,
             local,
             mountpoint,
@@ -85,7 +89,7 @@ impl SpaceDaemon {
         }
         state.space = SpaceState::Suspended(Box::new(SuspendedSpace {
             config,
-            expires_at: grant.expires_at,
+            ended,
             mountpoint,
             local,
             leases,
@@ -96,6 +100,7 @@ impl SpaceDaemon {
 
     /// Drop the store access, credentials and content that other parts of the daemon hold.
     fn forget_shared_keys(&self) {
+        self.access.set_source(None);
         self.hydrator.set_s3(None);
         self.packlet_index.clear();
         self.content.clear();
@@ -275,7 +280,7 @@ impl SpaceDaemon {
             return Err(suspended.refusal(self.options.clock.now_unix()));
         }
         for workspace in suspended.leases.keys() {
-            warn!(%workspace, "discarding edits that were not flushed before the grant expired");
+            warn!(%workspace, "discarding edits that were not flushed before the grant ended");
         }
         if let Some(mountpoint) = suspended.mountpoint.as_ref() {
             if suspended.still_mounted {

@@ -6,6 +6,7 @@
 //! accepted record can name the snapshot that is loaded next.
 
 use crate::{
+    access::{KnownAccess, Revocations},
     crypto::{
         open_envelope, s3_keys, seal_envelope, verify_commit_attestation,
         verify_commit_signing_cert, verify_git_ref_lock, verify_git_refs_header,
@@ -114,10 +115,12 @@ pub struct NamedSnapshot {
     slice: SliceKind,
     workspace: Option<WorkspaceName>,
     epoch_max: u64,
+    /// Whether an accepted record names it, and not only a mark.
+    has_record: bool,
 }
 
 impl NamedSnapshot {
-    /// Snapshot named by a mark of `workspace`.
+    /// Snapshot named only by a mark of `workspace`, or found without a record.
     #[must_use]
     pub fn from_mark(workspace: &WorkspaceName, mark: &LeaseMark) -> Self {
         Self {
@@ -125,7 +128,14 @@ impl NamedSnapshot {
             slice: SliceKind::LeasedWorkspace,
             workspace: Some(workspace.clone()),
             epoch_max: mark.epoch,
+            has_record: false,
         }
+    }
+
+    /// Whether an accepted record names the snapshot.
+    #[must_use]
+    pub const fn has_record(&self) -> bool {
+        self.has_record
     }
 
     /// `BLAKE3` digest of the `.snap` object.
@@ -165,7 +175,11 @@ impl NamedSnapshot {
 
 impl From<&Accepted<WorkspaceLease>> for NamedSnapshot {
     fn from(accepted: &Accepted<WorkspaceLease>) -> Self {
-        Self::from_mark(&accepted.record.workspace, &LeaseMark::of(&accepted.record))
+        let mark = LeaseMark::of(&accepted.record);
+        Self {
+            has_record: true,
+            ..Self::from_mark(&accepted.record.workspace, &mark)
+        }
     }
 }
 
@@ -176,6 +190,7 @@ impl From<&Accepted<QuarantineRecord>> for NamedSnapshot {
             slice: SliceKind::LeasedWorkspace,
             workspace: Some(accepted.record.workspace.clone()),
             epoch_max: accepted.record.fenced_epoch,
+            has_record: true,
         }
     }
 }
@@ -188,9 +203,18 @@ impl From<&Accepted<SliceRoot>> for NamedSnapshot {
             slice: accepted.record.slice,
             workspace: None,
             epoch_max: 0,
+            has_record: true,
         }
     }
 }
+
+/// Space, root key, revocations and storage time by which one record is judged.
+type Judged<'j> = (
+    SpaceId,
+    &'j HybridSigningPublicKey,
+    &'j Revocations,
+    &'j RecordTime,
+);
 
 /// Everything needed to decide whether a stored record of one Space counts.
 #[derive(Clone, Copy)]
@@ -205,6 +229,8 @@ pub struct RecordAuthority<'a> {
     pub keys: &'a SpaceDomainKeys,
     /// Copy windows of the verified manifest (empty without a manifest).
     pub store_copies: &'a [StoreCopyWindow],
+    /// The access record that was read for this operation.
+    pub access: &'a KnownAccess,
 }
 
 impl<'a> RecordAuthority<'a> {
@@ -223,7 +249,30 @@ impl<'a> RecordAuthority<'a> {
             root_public_key: self.root_public_key,
             keys: self.keys,
             store_copies,
+            access: self.access,
         }
+    }
+
+    /// The same Space judged by another reading of the access record.
+    #[must_use]
+    pub const fn with_access<'b>(&self, access: &'b KnownAccess) -> RecordAuthority<'b>
+    where
+        'a: 'b,
+    {
+        RecordAuthority {
+            space_id: self.space_id,
+            space_name: self.space_name,
+            root_public_key: self.root_public_key,
+            keys: self.keys,
+            store_copies: self.store_copies,
+            access,
+        }
+    }
+
+    /// The revocations by which records are judged.
+    #[must_use]
+    pub const fn revocations(&self) -> &'a Revocations {
+        self.access.revocations()
     }
 
     /// Open `stored`, run `verify`, and require that the object is at `expected_key`.
@@ -232,12 +281,18 @@ impl<'a> RecordAuthority<'a> {
         key: &str,
         aad: &[u8],
         stored: &StoredRecord,
-        verify: impl FnOnce(&T, &RecordTime) -> Result<()>,
+        verify: impl FnOnce(&T, &Judged<'_>) -> Result<()>,
         expected_key: impl FnOnce(&T) -> Option<String>,
     ) -> Result<Accepted<T>> {
         let record: T = open_record(self.keys, key, aad, &stored.bytes)?;
         let time = RecordTime::stored(key, stored, self.store_copies);
-        verify(&record, &time).map_err(|e| name_refused_record(key, e))?;
+        let judged = (
+            self.space_id,
+            self.root_public_key,
+            self.revocations(),
+            &time,
+        );
+        verify(&record, &judged).map_err(|e| name_refused_record(key, e))?;
         if expected_key(&record).as_deref() != Some(key) {
             return Err(SpaceError::Validation {
                 reason: format!("record '{key}' does not belong at this object key"),
@@ -255,7 +310,7 @@ impl<'a> RecordAuthority<'a> {
             key,
             LEASE_AAD,
             stored,
-            |r, time| verify_workspace_lease(r, &self.space_id, self.root_public_key, time),
+            |r, (id, root, access, time)| verify_workspace_lease(r, id, root, access, time),
             |r| Some(s3_keys::workspace_lease(self.keys, &r.workspace)),
         )
     }
@@ -293,7 +348,7 @@ impl<'a> RecordAuthority<'a> {
             key,
             QUARANTINE_AAD,
             stored,
-            |r, time| verify_quarantine_record(r, &self.space_id, self.root_public_key, time),
+            |r, (id, root, access, time)| verify_quarantine_record(r, id, root, access, time),
             |r| {
                 let keys = self.keys;
                 Some(s3_keys::quarantine(
@@ -312,7 +367,7 @@ impl<'a> RecordAuthority<'a> {
             key,
             OP_HEAD_AAD,
             stored,
-            |r, time| verify_op_head_record(r, &self.space_id, self.root_public_key, time),
+            |r, (id, root, access, time)| verify_op_head_record(r, id, root, access, time),
             |r| Some(s3_keys::op_head(self.keys, &r.op_id)),
         )
     }
@@ -323,7 +378,7 @@ impl<'a> RecordAuthority<'a> {
             key,
             SLICE_ROOT_AAD,
             stored,
-            |r, time| verify_slice_root(r, &self.space_id, self.root_public_key, time),
+            |r, (id, root, access, time)| verify_slice_root(r, id, root, access, time),
             |r| s3_keys::slice_root(r.slice).map(str::to_owned),
         )
     }
@@ -338,7 +393,7 @@ impl<'a> RecordAuthority<'a> {
             key,
             COMMIT_CERT_AAD,
             stored,
-            |r, time| verify_commit_signing_cert(r, &self.space_id, self.root_public_key, time),
+            |r, (id, root, access, time)| verify_commit_signing_cert(r, id, root, access, time),
             |r| Some(s3_keys::commit_cert(self.keys, &r.cert_id)),
         )
     }
@@ -354,7 +409,7 @@ impl<'a> RecordAuthority<'a> {
             key,
             COMMIT_SIG_AAD,
             stored,
-            |r, time| verify_commit_attestation(r, &cert.record, time),
+            |r, (_, _, access, time)| verify_commit_attestation(r, &cert.record, access, time),
             |r| Some(s3_keys::commit_sig(self.keys, &r.payload_blake3)),
         )
     }
@@ -369,7 +424,7 @@ impl<'a> RecordAuthority<'a> {
             key,
             PEER_PRESENCE_AAD,
             stored,
-            |r, time| verify_peer_presence(r, &self.space_id, self.root_public_key, time),
+            |r, (id, root, access, time)| verify_peer_presence(r, id, root, access, time),
             |r| Some(s3_keys::peer_presence(self.keys, &r.endpoint_id)),
         )
     }
@@ -380,7 +435,7 @@ impl<'a> RecordAuthority<'a> {
             s3_keys::git_lock(),
             GIT_LOCK_AAD,
             stored,
-            |r, time| verify_git_ref_lock(r, &self.space_id, self.root_public_key, time),
+            |r, (id, root, access, time)| verify_git_ref_lock(r, id, root, access, time),
             |_| Some(s3_keys::git_lock().to_owned()),
         )
     }
@@ -390,7 +445,8 @@ impl<'a> RecordAuthority<'a> {
         let key = s3_keys::git_refs_snap();
         let bundle = decode_snapshot(self.keys, &stored.bytes)?;
         let time = RecordTime::stored(key, stored, self.store_copies);
-        verify_git_refs_header(&bundle.header, &self.space_id, self.root_public_key, &time)
+        let (root, access) = (self.root_public_key, self.revocations());
+        verify_git_refs_header(&bundle.header, &self.space_id, root, access, &time)
             .map_err(|e| name_refused_record(key, e))?;
         Ok(bundle)
     }

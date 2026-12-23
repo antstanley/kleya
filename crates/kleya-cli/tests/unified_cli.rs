@@ -9,6 +9,7 @@ use kleya_ipc::{
     HostBindingState, PrivateUnixListener, RestartMode, KLEYAD_SOCKET_NAME,
 };
 use space_core::{
+    access::AccessReading,
     crypto::verify_space_manifest,
     model::{
         worker::{
@@ -1047,6 +1048,9 @@ impl RecoverHost {
             &bin_dir.join("kleya-spaced"),
             &format!(
                 r#"request=$(cat)
+case "$request" in
+  '{{"kind":"access-read"'*) cat '{dir}/access'; exit ;;
+esac
 printf '%s\n' "$request" >> '{dir}/requests'
 case "$request" in
   '{{"kind":"init"'*) echo '{{"kind":"ok"}}' ;;
@@ -1071,11 +1075,13 @@ esac"#
             panic!("expected one init request");
         };
         fs::remove_file(tmp.path().join("requests")).unwrap();
-        Self {
+        let host = Self {
             tmp,
             cfg_path,
             manifest: *manifest,
-        }
+        };
+        host.reply("access", &first_generation());
+        host
     }
 
     fn reply(&self, file: &str, response: &WorkerResponse) {
@@ -1131,6 +1137,20 @@ esac"#
             requests,
         )
     }
+}
+
+/// Answer to `access-read` for a Space without an access record.
+fn first_generation() -> WorkerResponse {
+    WorkerResponse::AccessState(Box::new(AccessReading {
+        records: vec![],
+        etag: None,
+        store_time: 1_760_000_000,
+        members: vec![],
+        members_total: 0,
+        undelivered: vec![],
+        undelivered_total: 0,
+        leases: vec![],
+    }))
 }
 
 fn kleya_in(tmp: &tempfile::TempDir, cfg_path: &Path, args: &[&str]) -> Command {

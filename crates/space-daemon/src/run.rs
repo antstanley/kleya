@@ -25,6 +25,7 @@ pub struct RunningDaemon {
     registration_task: JoinHandle<()>,
     ipc_task: JoinHandle<()>,
     expiry_task: JoinHandle<()>,
+    access_task: JoinHandle<()>,
     instance_lock: Flock<File>,
 }
 
@@ -63,6 +64,7 @@ impl RunningDaemon {
         let _ = self.ipc_task.await;
         let _ = self.registration_task.await;
         let _ = self.expiry_task.await;
+        let _ = self.access_task.await;
         let res = self.daemon.shutdown_cleanup().await;
         drop(self.instance_lock);
         res
@@ -154,8 +156,30 @@ fn spawn_grant_expiry_watcher(
             tokio::select! {
                 () = shutdown.cancelled() => return,
                 () = tokio::time::sleep(GRANT_EXPIRY_POLL_INTERVAL) => {
-                    daemon.evict_expired_grant_if_needed().await;
+                    daemon.evict_ended_grant_if_needed().await;
                 }
+            }
+        }
+    })
+}
+
+/// Read the access record every `ACCESS_POLL_SECONDS`, and when a peer names another key
+/// generation. The watcher above and every request act on what this finds.
+fn spawn_access_poll(daemon: Arc<SpaceDaemon>, shutdown: CancellationToken) -> JoinHandle<()> {
+    tokio::spawn(async move {
+        loop {
+            let at_once = tokio::select! {
+                () = shutdown.cancelled() => return,
+                () = daemon.access_read_suggested() => true,
+                () = tokio::time::sleep(GRANT_EXPIRY_POLL_INTERVAL) => false,
+            };
+            tokio::select! {
+                () = shutdown.cancelled() => return,
+                _ = daemon.poll_access(at_once) => {}
+            }
+            if at_once {
+                // Peers cannot make this host read more often than this.
+                tokio::time::sleep(GRANT_EXPIRY_POLL_INTERVAL).await;
             }
         }
     })
@@ -174,6 +198,7 @@ pub fn start(options: DaemonOptions, shutdown: CancellationToken) -> Result<Runn
     let registration_task = daemon.mesh().spawn_registration(shutdown.clone());
     let ipc_task = spawn_ipc_server(listener, Arc::clone(&daemon), shutdown.clone());
     let expiry_task = spawn_grant_expiry_watcher(Arc::clone(&daemon), shutdown.clone());
+    let access_task = spawn_access_poll(Arc::clone(&daemon), shutdown.clone());
     Ok(RunningDaemon {
         daemon,
         control_socket,
@@ -181,6 +206,7 @@ pub fn start(options: DaemonOptions, shutdown: CancellationToken) -> Result<Runn
         registration_task,
         ipc_task,
         expiry_task,
+        access_task,
         instance_lock,
     })
 }

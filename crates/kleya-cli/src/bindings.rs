@@ -117,16 +117,8 @@ impl BindingStore {
         }
         let _lock = self.lock()?;
         let mut outcome = Ok(());
-        for entry in fs::read_dir(&self.dir)? {
-            let name = entry?.file_name();
-            let host_id = name.to_str().and_then(|name| name.strip_suffix(".json"));
-            let Some(host_id) = host_id.filter(|id| validate_host_id(id).is_ok()) else {
-                continue;
-            };
-            if name == ALIASES_FILE {
-                continue;
-            }
-            let marked = self.read_by_id(host_id).and_then(|found| match found {
+        for host_id in self.host_ids()? {
+            let marked = self.read_by_id(&host_id).and_then(|found| match found {
                 Some(mut found)
                     if found.state == HostBindingState::Paired
                         && found.node_endpoint == binding.node_endpoint =>
@@ -139,6 +131,34 @@ impl BindingStore {
             outcome = outcome.and(marked);
         }
         outcome
+    }
+
+    /// Host IDs of all bindings, readable or not.
+    fn host_ids(&self) -> Result<Vec<String>> {
+        let mut host_ids = Vec::new();
+        for entry in fs::read_dir(&self.dir)? {
+            let name = entry?.file_name();
+            let host_id = name.to_str().and_then(|name| name.strip_suffix(".json"));
+            let host_id = host_id.filter(|id| validate_host_id(id).is_ok());
+            if name != ALIASES_FILE {
+                host_ids.extend(host_id.map(str::to_owned));
+            }
+        }
+        host_ids.sort();
+        Ok(host_ids)
+    }
+
+    /// Every binding that can be read. The others are named in a warning, because a damaged one
+    /// must not stand in the way of a command about another Node.
+    pub fn list(&self) -> Result<Vec<HostBinding>> {
+        let mut bindings = Vec::new();
+        for host_id in self.host_ids()? {
+            match self.read_by_id(&host_id) {
+                Ok(binding) => bindings.extend(binding),
+                Err(err) => tracing::warn!(%host_id, error = %err, "binding is ignored"),
+            }
+        }
+        Ok(bindings)
     }
 
     /// Load a [`HostBinding`] by exact `host_id` or friendly alias for a command that needs this

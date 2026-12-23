@@ -3,8 +3,9 @@
 
 use super::state::{AttachedSpace, DaemonState, LocalState, SpaceState, SuspendedSpace};
 use super::teardown::remove_local_data;
-use super::{build_object_store, hex_bytes, ActiveLease, SpaceDaemon};
+use super::{build_object_store, hex_bytes, not_attached, ActiveLease, PresenceOf, SpaceDaemon};
 use crate::{
+    access::{AccessSource, Followed},
     hydrate::S3Fallback,
     lease_marks::LeaseMarksFile,
     limits::BYTES_PER_GIB,
@@ -14,12 +15,13 @@ use crate::{
     wire::PeerAuth,
 };
 use space_core::{
-    crypto::{open_attach_subkeys, random_bytes, verify_space_grant, AttachSubkeys},
+    crypto::{open_attach_subkeys, random_bytes, s3_keys, verify_space_grant, AttachSubkeys},
     model::{
         IrohEndpointId, LeaseMode, SpaceConfig, SpaceGrant, SpaceIpcResponse, SpaceName,
         StoreCopyWindow, VcsMode, WorkspaceName,
     },
     ports::ObjectStore,
+    record_time::StoreTime,
     slices::SpaceIgnore,
     Result, SpaceError,
 };
@@ -52,9 +54,13 @@ struct Access {
     config: SpaceConfig,
     grant: SpaceGrant,
     subkeys: AttachSubkeys,
+    followed: Arc<Followed>,
+    source: Arc<AccessSource>,
     settings: SpaceSettings,
     store: Arc<dyn ObjectStore>,
     host_endpoint: IrohEndpointId,
+    /// `updated_at` of the presence stored with this grant.
+    presence_updated_at: u64,
 }
 
 /// What `manifest.sealed` and this host's marks contribute to an attach.
@@ -90,9 +96,19 @@ impl SpaceDaemon {
         let now = self.options.clock.now_unix();
         let mut guard = self.state.lock().await;
         let state = &mut *guard;
+        if state.ended {
+            withdraw_presence(&access).await;
+            return Err(daemon_is_stopping());
+        }
         self.enter(state, access, mountpoint.as_deref()).await?;
         let attached = state.attached_mut(&self.options.space, now)?;
+        self.access.set_source(Some(Arc::clone(&attached.source)));
+        // The record may have been read again since this grant was checked.
+        if let Some(followed) = self.access.followed() {
+            self.adopt(attached, followed).await?;
+        }
         self.join_mesh(attached).await?;
+        attached.check_writable()?;
         apply_grant_to_leases(attached)?;
         // Commits signed before the previous grant expired may still be in time.
         if let Err(err) = self.upload_attestations(attached).await {
@@ -110,7 +126,11 @@ impl SpaceDaemon {
         Ok(SpaceIpcResponse::Ok)
     }
 
-    /// Check a request and open what it is sealed around. This changes nothing.
+    /// Check a request and open what it is sealed around.
+    ///
+    /// This stores the presence with the new grant and only then reads the access record. The
+    /// writer of a new record looks for presences before and after it stores one, so it either
+    /// sees this host, or this host finds the record.
     async fn open_access(&self, request: AttachRequest) -> Result<Access> {
         let AttachRequest { config, grant, .. } = request;
         let host_endpoint = self.resolve_host_endpoint().await?;
@@ -133,24 +153,117 @@ impl SpaceDaemon {
                 reason: "AttachSubkeys.root_public_key does not match SpaceId".into(),
             });
         }
-        let now = self.options.clock.now_unix();
-        verify_space_grant(&grant, &config.space_id, &subkeys.root_public_key, now)?;
-
-        let override_store = self.options.object_store_override.as_ref();
-        let store = build_object_store(&config, &subkeys, override_store).await?;
-        let store: Arc<dyn ObjectStore> =
-            Arc::new(SampledStore::new(store, Arc::clone(&self.store_clock)));
-        let settings = self
-            .load_settings(&config, &subkeys, store.as_ref())
-            .await?;
+        if subkeys.domain_keys.key_id != grant.key_id {
+            return Err(SpaceError::Unauthorized {
+                reason: "AttachSubkeys holds keys of another generation than SpaceGrant names"
+                    .into(),
+            });
+        }
+        self.check_same_space(&config).await?;
+        let source = self.open_source(&config, &subkeys).await?;
+        self.access.load(&source).await?;
+        self.verify_new_grant(&grant, &source)?;
+        let presence_updated_at = self.announce_grant(&grant, &source).await?;
+        let followed = self.access.refresh(&source).await?;
+        let subkeys = self.current_keys(&grant, subkeys, &followed)?;
+        let store = Arc::clone(&source.store);
+        let settings = self.load_settings(&config, &subkeys, store.as_ref());
         Ok(Access {
+            settings: settings.await?,
             config,
             grant,
             subkeys,
-            settings,
+            followed,
+            source,
             store,
             host_endpoint,
+            presence_updated_at,
         })
+    }
+
+    /// Fail before anything is read for another Space than the one this daemon holds, or by a
+    /// daemon that ends.
+    async fn check_same_space(&self, config: &SpaceConfig) -> Result<()> {
+        let state = self.state.lock().await;
+        if state.ended {
+            return Err(daemon_is_stopping());
+        }
+        let held = match &state.space {
+            SpaceState::Attached(attached) => attached.config.space_id,
+            SpaceState::Suspended(suspended) => suspended.config.space_id,
+            SpaceState::Detached => return Ok(()),
+        };
+        if held == config.space_id {
+            Ok(())
+        } else {
+            Err(other_space())
+        }
+    }
+
+    async fn open_source(
+        &self,
+        config: &SpaceConfig,
+        subkeys: &AttachSubkeys,
+    ) -> Result<Arc<AccessSource>> {
+        let override_store = self.options.object_store_override.as_ref();
+        let store = build_object_store(config, subkeys, override_store).await?;
+        let store = SampledStore::new(store, Arc::clone(&self.store_clock));
+        Ok(Arc::new(AccessSource {
+            store: Arc::new(store),
+            space_id: config.space_id,
+            root_public_key: subkeys.root_public_key.clone(),
+            keys: subkeys.domain_keys.clone(),
+        }))
+    }
+
+    /// Check a grant by the copy of the access record that this host has.
+    fn verify_new_grant(&self, grant: &SpaceGrant, source: &AccessSource) -> Result<()> {
+        let now = self.options.clock.now_unix();
+        let (id, root) = (&source.space_id, &source.root_public_key);
+        let followed = self.access.followed();
+        let followed = followed.ok_or_else(|| not_attached(&self.options.space))?;
+        verify_space_grant(grant, id, root, followed.state().revocations(), now)
+    }
+
+    /// Store this host's presence with `grant`. The attach fails if that fails.
+    async fn announce_grant(&self, grant: &SpaceGrant, source: &AccessSource) -> Result<u64> {
+        let mut leased_workspaces: Vec<WorkspaceName> = {
+            let state = self.state.lock().await;
+            match &state.space {
+                SpaceState::Attached(attached) => attached.leases.keys().cloned().collect(),
+                SpaceState::Suspended(suspended) => suspended.leases.keys().cloned().collect(),
+                SpaceState::Detached => Vec::new(),
+            }
+        };
+        leased_workspaces.retain(|workspace| grant.allows_workspace_write(workspace));
+        let store = source.store.as_ref();
+        let time = StoreTime::sample_only(store, None).await?;
+        let presence = PresenceOf {
+            store,
+            keys: &source.keys,
+            grant,
+            leased_workspaces,
+        };
+        self.put_presence(presence, time, None).await
+    }
+
+    /// Check a new grant by the access record as it is now, and complete its keys.
+    fn current_keys(
+        &self,
+        grant: &SpaceGrant,
+        mut subkeys: AttachSubkeys,
+        followed: &Followed,
+    ) -> Result<AttachSubkeys> {
+        followed.check_no_conflict()?;
+        let state = followed.state();
+        state.admit(grant)?;
+        let signing_key = self.member_signer.public_key();
+        let held = &subkeys.domain_keys;
+        subkeys.domain_keys = self.with_encapsulation_key(|kem| {
+            state.collect_keys(held, &grant.member, signing_key, kem)
+        })??;
+        assert_eq!(subkeys.domain_keys.key_id, state.key_id());
+        Ok(subkeys)
     }
 
     fn check_addressee(
@@ -224,24 +337,16 @@ impl SpaceDaemon {
         access: Access,
         mountpoint: Option<&Path>,
     ) -> Result<()> {
-        if state.ended {
-            return Err(SpaceError::Io(io::Error::other(
-                "kleya-spaced is stopping; repeat the command",
-            )));
-        }
-        let other_space = SpaceError::Validation {
-            reason: "cannot re-attach daemon to a different SpaceId".into(),
-        };
         let attached = match &mut state.space {
             SpaceState::Attached(existing) => {
                 if existing.config.space_id != access.config.space_id {
-                    return Err(other_space);
+                    return Err(other_space());
                 }
                 return renew(existing, access);
             }
             SpaceState::Suspended(suspended) => {
                 if suspended.config.space_id != access.config.space_id {
-                    return Err(other_space);
+                    return Err(other_space());
                 }
                 self.resume(suspended, access).await?
             }
@@ -377,7 +482,7 @@ impl SpaceDaemon {
     }
 
     /// Give the mesh, the hydrator and the content store the keys and data of this attachment.
-    async fn join_mesh(&self, attached: &AttachedSpace) -> Result<()> {
+    pub(super) async fn join_mesh(&self, attached: &AttachedSpace) -> Result<()> {
         let keys = Arc::new(attached.subkeys.domain_keys.clone());
         let peer_auth = PeerAuth {
             space_id: attached.config.space_id,
@@ -385,7 +490,9 @@ impl SpaceDaemon {
             grant: attached.grant.clone(),
             signer: Arc::clone(&self.member_signer),
             keys: Arc::clone(&keys),
+            access: Arc::clone(self.access.current()),
         };
+        self.access.admit_peers(keys.key_id, &attached.followed);
         self.content
             .set_local(Some(Arc::clone(&attached.local.store)));
         self.hydrator.set_s3(Some(S3Fallback {
@@ -410,18 +517,14 @@ impl SpaceDaemon {
                 reason: format!("SpaceGrant does not permit writing workspace '{workspace}'"),
             });
         }
-        let now = self.options.clock.now_unix();
-        let subkeys = attached.require_live_subkeys(now)?.clone();
-        let space_id = attached.config.space_id;
-        verify_space_grant(&attached.grant, &space_id, &subkeys.root_public_key, now)?;
+        self.prepare_write(attached).await?;
+        attached.verify_grant(self.options.clock.now_unix())?;
         if attached.leases.contains_key(&workspace) {
-            return self
-                .keep_held_workspace(attached, &subkeys, &workspace, mode)
-                .await;
+            return self.keep_held_workspace(attached, &workspace, mode).await;
         }
         let mode = mode.unwrap_or(LeaseMode::Strict);
         let lease = self
-            .take_lease(attached, &subkeys, &workspace, mode, takeover)
+            .take_lease(attached, &workspace, mode, takeover)
             .await?;
         attached.vfs.activate_workspace_lease(&workspace)?;
         let mut carry = BTreeSet::new();
@@ -430,7 +533,7 @@ impl SpaceDaemon {
                 &attached.vfs,
                 &self.mesh,
                 attached.store.as_ref(),
-                &attached.authority(&subkeys),
+                &attached.authority(&attached.subkeys),
                 &lease,
                 &format!("ws/{workspace}"),
             )
@@ -438,9 +541,7 @@ impl SpaceDaemon {
         }
         let commit_signer = if attached.config.commit_signing {
             let epoch = lease.lease().epoch;
-            let signer = self
-                .mint_commit_signer(attached, &subkeys, &workspace, epoch)
-                .await?;
+            let signer = self.mint_commit_signer(attached, &workspace, epoch).await?;
             Some(signer)
         } else {
             None
@@ -462,13 +563,12 @@ impl SpaceDaemon {
     async fn keep_held_workspace(
         &self,
         attached: &mut AttachedSpace,
-        subkeys: &AttachSubkeys,
         workspace: &WorkspaceName,
         mode: Option<LeaseMode>,
     ) -> Result<()> {
-        let held = attached.active_lease(workspace)?.held.clone();
-        let manager = attached.lease_manager(subkeys);
-        if manager.is_taken(&self.member_signer, &held).await? {
+        let held = &attached.active_lease(workspace)?.held;
+        let manager = attached.lease_manager(&attached.subkeys);
+        if manager.is_taken(&self.member_signer, held).await? {
             // The flush finds that out as well, fences the workspace and fails.
             self.flush_workspace_locked(attached, workspace).await?;
         }
@@ -478,12 +578,30 @@ impl SpaceDaemon {
         active.mode = mode.unwrap_or(active.mode);
         if signs_commits && active.commit_signer.is_none() {
             let epoch = active.held.lease().epoch;
-            let signer = self
-                .mint_commit_signer(attached, subkeys, workspace, epoch)
-                .await?;
+            let signer = self.mint_commit_signer(attached, workspace, epoch).await?;
             attached.active_lease_mut(workspace)?.commit_signer = Some(signer);
         }
         Ok(())
+    }
+}
+
+/// The Space was torn down for good after this attach had stored its presence.
+async fn withdraw_presence(access: &Access) {
+    let key = s3_keys::peer_presence(&access.source.keys, &access.host_endpoint);
+    if let Err(err) = access.store.delete(&key).await {
+        warn!(error = %err, "the presence of this host stays until its grant expires");
+    }
+}
+
+fn daemon_is_stopping() -> SpaceError {
+    SpaceError::Io(io::Error::other(
+        "kleya-spaced is stopping; repeat the command",
+    ))
+}
+
+fn other_space() -> SpaceError {
+    SpaceError::Validation {
+        reason: "cannot re-attach daemon to a different SpaceId".into(),
     }
 }
 
@@ -495,6 +613,11 @@ fn renew(existing: &mut AttachedSpace, access: Access) -> Result<()> {
     existing.config = access.config;
     existing.grant = access.grant;
     existing.subkeys = access.subkeys;
+    existing.known = access.followed.known();
+    existing.followed = access.followed;
+    existing.source = access.source;
+    existing.presence_updated_at = Some(access.presence_updated_at);
+    existing.presence_key_id = existing.grant.key_id;
     existing.default_vcs = settings.default_vcs;
     existing.ignore = settings.ignore;
     existing.store_copies = settings.store_copies;
@@ -506,7 +629,13 @@ fn renew(existing: &mut AttachedSpace, access: Access) -> Result<()> {
 fn new_attached(access: Access, vfs: Arc<SpaceVfs>, local: LocalState) -> AttachedSpace {
     AttachedSpace {
         config: access.config,
+        presence_key_id: access.grant.key_id,
+        presence_updated_at: Some(access.presence_updated_at),
+        presence_tried_at: None,
         grant: access.grant,
+        known: access.followed.known(),
+        followed: access.followed,
+        source: access.source,
         subkeys: access.subkeys,
         default_vcs: access.settings.default_vcs,
         ignore: access.settings.ignore,
@@ -521,7 +650,6 @@ fn new_attached(access: Access, vfs: Arc<SpaceVfs>, local: LocalState) -> Attach
         leases: BTreeMap::new(),
         certs_by_id: BTreeMap::new(),
         attestations_by_payload: BTreeMap::new(),
-        presence_updated_at: None,
     }
 }
 

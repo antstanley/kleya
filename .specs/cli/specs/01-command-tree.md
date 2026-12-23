@@ -17,8 +17,8 @@ Every operator and agent workflow enters through `kleya` ([`crates/kleya-cli/src
 | **Node lifecycle** | `kleya launch`, `kleya list`, `kleya connect`, `kleya terminate` | Yes (for cloud Nodes) | Local `kleyad` + remote `kleyad` + `kleya-noded` |
 | **Nodes execution** | `kleya node configure\|apply\|exec\|harness\|terminal\|copy\|enroll\|update` | Only if cloud lookup | Local `kleyad` + remote `kleyad` + `kleya-noded` |
 | **Node revocation** | `kleya node revoke HANDLE [--json]` | Only if cloud lookup | Local `kleyad`; the Node is told if it can be reached |
-| **Spaces (local)** | `kleya space init\|mount\|unmount\|status\|ws\|scratch\|artifact\|creds\|verify-commit\|sign-commit\|exec\|gc\|recover\|daemon` | No | Local `kleya-spaced` (+ `kleyad` when mounted) |
-| **Spaces (remote attach)** | `kleya space attach SPACE --node HANDLE [--ws WS]` | Only if cloud lookup | Local `kleyad` + remote `kleyad` + `kleya-spaced` |
+| **Spaces (local)** | `kleya space init\|mount\|unmount\|status\|ws\|scratch\|artifact\|creds\|verify-commit\|sign-commit\|exec\|gc\|recover\|members\|revoke\|rotate-keys\|daemon` | No | Local `kleya-spaced` (+ `kleyad` when mounted) |
+| **Spaces (remote attach)** | `kleya space attach SPACE --node HANDLE [--ws WS]` | Only if cloud lookup | Local `kleyad` + `kleya-spaced` with bucket access, remote `kleyad` + `kleya-spaced` |
 | **Self-update** | `kleya update [--check] [--yes] [--version V] [--pre] [--json]` | No | None (stops idle `kleyad`) |
 | **Local helpers** | `kleya config show\|path`, `kleya completions <shell>` | No | None |
 
@@ -51,7 +51,7 @@ Every operator and agent workflow enters through `kleya` ([`crates/kleya-cli/src
 | A binding could not be stored, or `kleyad` did not confirm | First line only if `kleyad` confirmed | `74` (`Io`) |
 | The Node was never paired | None | `2` (`ConfigInvalid`) |
 
-If Spaces are configured on this host, stderr also says, for every outcome except `2`, that the Node's Space grants stay valid until they expire. For `76`, stderr gives the reason, says that this host no longer trusts the Node, and names the command to repeat. For `74`, stderr says which step failed. If `kleyad` did not confirm, it also says that sessions may still be open and that `kleya daemon stop` closes them. With `--json`, stdout carries one `NodeRevocation` in a `data` envelope for the first two outcomes and nothing otherwise.
+If Spaces are configured on this host, stderr also says, for every outcome except `2`, that the Node's Space grants are still valid unless they were revoked separately, and names `kleya space revoke <space> --node HANDLE`. For `76`, stderr gives the reason, says that this host no longer trusts the Node, and names the command to repeat. For `74`, stderr says which step failed. If `kleyad` did not confirm, it also says that sessions may still be open and that `kleya daemon stop` closes them. With `--json`, stdout carries one `NodeRevocation` in a `data` envelope for the first two outcomes and nothing otherwise.
 
 If a binding could not be stored, the notice is not sent. The operator repeats the command, which does what is still missing.
 
