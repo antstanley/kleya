@@ -439,10 +439,12 @@ impl Shared {
 
     /// Keep space for changes that have to be possible on a full volume, if there is enough now.
     fn restore_reserve(&self) {
-        self.reserve.restore(|bytes| {
+        let has_room = |bytes| {
             // Not if the size of the volume is unknown.
             (self.measure)().is_ok_and(|space| space.available_bytes >= bytes + STORE_RECORDS_BYTES)
-        });
+        };
+        // Closing the store does not wait until the file is complete.
+        self.reserve.restore(has_room, || self.state().stop);
     }
 
     /// Space of the volume as files in the Space can use it: the cache counts as free, and what

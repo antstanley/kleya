@@ -57,14 +57,19 @@ impl Reserve {
         self.bytes
     }
 
-    /// Write the file if it is missing and `has_room` for it.
-    pub(crate) fn restore(&self, has_room: impl FnOnce(u64) -> bool) {
+    /// Write the file if it is missing and `has_room` for it, unless `is_stopping` meanwhile.
+    pub(crate) fn restore(
+        &self,
+        has_room: impl FnOnce(u64) -> bool,
+        is_stopping: impl Fn() -> bool,
+    ) {
         let mut is_held = self.is_held();
         if *is_held || self.bytes == 0 || !has_room(self.bytes) {
             return;
         }
-        match self.write() {
-            Ok(()) => *is_held = true,
+        match self.write(is_stopping) {
+            Ok(true) => *is_held = true,
+            Ok(false) => remove(&self.path),
             Err(err) => {
                 remove(&self.path);
                 warn!(error = %err, "no space is kept for removing files on a full disk");
@@ -72,8 +77,9 @@ impl Reserve {
         }
     }
 
-    /// The content is random, so that no file system can store it in less space.
-    fn write(&self) -> Result<()> {
+    /// Returns whether the file is complete. Its content is random, so that no file system can
+    /// store it in less space.
+    fn write(&self, is_stopping: impl Fn() -> bool) -> Result<bool> {
         use std::os::unix::fs::OpenOptionsExt;
         let mut options = File::options();
         options.write(true).create(true).truncate(true).mode(0o600);
@@ -82,13 +88,16 @@ impl Reserve {
         let mut block = vec![0; STEP_BYTES];
         let mut left = usize::try_from(self.bytes).unwrap_or(usize::MAX);
         while left > 0 {
+            if is_stopping() {
+                return Ok(false);
+            }
             let block = &mut block[..left.min(STEP_BYTES)];
             content.fill(block);
             file.write_all(block)?;
             left -= block.len();
         }
         assert_eq!(file.metadata()?.len(), self.bytes);
-        Ok(())
+        Ok(true)
     }
 }
 
@@ -114,15 +123,19 @@ mod tests {
             let reserve = Reserve::released(path.clone(), bytes);
             assert!(!path.exists());
             assert_eq!((reserve.missing_bytes(), reserve.release()), (bytes, 0));
-            reserve.restore(|needed| {
+            let refuse = |needed| {
                 assert_eq!(needed, bytes);
                 false
-            });
+            };
+            reserve.restore(refuse, || false);
             assert!(!path.exists());
-            reserve.restore(|_| true);
+            reserve.restore(|_| true, || true);
+            assert!(!path.exists());
+            assert_eq!(reserve.missing_bytes(), bytes);
+            reserve.restore(|_| true, || false);
             assert_eq!(path.metadata().unwrap().len(), bytes);
             assert_eq!(reserve.missing_bytes(), 0);
-            reserve.restore(|_| panic!("the file is there"));
+            reserve.restore(|_| panic!("the file is there"), || false);
             assert_eq!(reserve.release(), bytes);
             assert!(!path.exists());
             assert_eq!((reserve.missing_bytes(), reserve.release()), (bytes, 0));
@@ -134,10 +147,10 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let parent = dir.path().join("store");
         let reserve = Reserve::released(parent.join("reserve"), 10);
-        reserve.restore(|_| true);
+        reserve.restore(|_| true, || false);
         assert_eq!((reserve.missing_bytes(), reserve.release()), (10, 0));
         fs::create_dir(&parent).unwrap();
-        reserve.restore(|_| true);
+        reserve.restore(|_| true, || false);
         assert_eq!(reserve.missing_bytes(), 0);
     }
 }
