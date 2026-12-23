@@ -22,7 +22,7 @@
 | `VcsMode` | `jj` \| `git` \| `both` | Enabled version-control workspace integrations |
 | `INLINE_FILE_BYTES_MAX` | `4_096` | Files at or below 4 KiB ride inline in `InodeEntry` |
 | `SINGLE_CHUNK_BYTES_MAX` | `65_536` | Files at or below 64 KiB store one `Blake3Digest` without FastCDC |
-| `CHUNK_MIN_BYTES` / `AVG` / `MAX` | `16_384` / `65_536` / `262_144` | FastCDC Gear-hash cut bounds |
+| `CHUNK_MIN_BYTES` / `AVG` / `MAX` | `16_384` / `65_536` / `262_144` | FastCDC Gear-hash cut bounds. The average is a target: the cut masks have 18 bits below it and 13 above it |
 | `LOCAL_EXTENT_BYTES` | `65_536` | Fixed plaintext slice size per AEAD-sealed extent block in the local workspace upper store |
 | `PACKLET_TARGET_BYTES` / `MAX` | `8_388_608` / `16_777_216` | Bundled `.spack` size threshold and hard ceiling |
 | `SNAPSHOT_DEBOUNCE_MS` | `350` | Coalescing window for dirty local workspace writes |

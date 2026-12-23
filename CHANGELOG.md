@@ -78,6 +78,8 @@ Commands for a Space now refuse a configuration file `~/.config/kleya/spaces/<na
 
 `kleya space mount`, `kleya space attach` and `kleya space creds sync` now read the bucket before they issue anything, so the machine with the root key needs `kleya-spaced` and access to the bucket for them too. Hosts check once a minute whether their access has ended.
 
+Large files in a Space are now cut into chunks of 64 KiB on average, as documented. The chunks used to average about 25 KiB, which meant more requests for the same content. What is stored stays readable. Existing content is chunked anew when it changes.
+
 Releases now carry the [agent skill](README.md#agent-skill-optional) as `using-kleya.skill` and its installer as `install-skill.sh`. No release up to `v0.1.0-rc.6` has them, so the documented `install-skill.sh` URL was not found. The installer now takes the skill from its own release. It used to ask for the latest release that is not a prerelease, and there is none.
 
 The shell installer now installs on Amazon Linux 2023, x86_64 and aarch64. It required glibc 2.35 and refused Amazon Linux 2023's 2.34, although the binaries need no newer than 2.34. It now requires 2.34, and a release fails if a Linux binary would need more.

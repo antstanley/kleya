@@ -314,6 +314,7 @@ The cache holds only chunks that can be fetched again, so any cached chunk may b
 - `Date` and `Last-Modified` come from closely matching clocks. A difference of a few seconds could refuse an honest record that a member stored just before its revocation, or accept one stored just after it. The first is reported and can be repaired.
 - Supported stores answer a conditional `GET` with `304` and a `Date` header. The contract tests check it for each store. If one does not, reading the access record costs a full `GET`.
 - The in-memory cache index takes about 120 bytes for each chunk. Measured with 330,000 chunks, about the default `cache_max_gib` of 20, it adds 41 MB, and the store opens within 0.8 s in 99 of 100 cases.
+- Chunks of large files average close to `CHUNK_AVG_BYTES`. Measured on 2026-12-23: 66.4 KiB for 1 GiB of random data, and 63.1, 66.1 and 65.3 KiB for the files over 64 KiB among Rust sources, programs and shared libraries, the last chunk of each file included.
 
 **Decisions**
 
