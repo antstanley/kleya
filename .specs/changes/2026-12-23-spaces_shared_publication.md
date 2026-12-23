@@ -25,12 +25,12 @@ A `SliceRoot` requires a writer grant that is not limited to workspaces. Every g
 
 | Canonical page | Nature of change |
 |---|---|
-| [`01-domain-model.md`](../spaces/specs/01-domain-model.md) | Add publication and claim limits, `ClaimRecord` and root marks; extend `SnapshotHeader`, `LeaseMarks`, `OpHeadRecord`, `LocalStoreRecord` and `DurabilityStatus`; narrow `GitRefLock` |
+| [`01-domain-model.md`](../spaces/specs/01-domain-model.md) | Add publication and claim limits, `ClaimRecord` and root marks; extend `SnapshotHeader`, `SliceRoot`, `LeaseMarks`, `OpHeadRecord`, `LocalStoreRecord` and `DurabilityStatus`; narrow `GitRefLock` |
 | [`02-namespace-and-vcs.md`](../spaces/specs/02-namespace-and-vcs.md) | Define what is published in `repo/` and where contributions appear; replace global Git ref locks with a merge rule; make changes in `shared/` atomic; add claims and merging Nodes |
 | [`03-sparse-storage-and-s3.md`](../spaces/specs/03-sparse-storage-and-s3.md) | Add the publish and apply procedures and claim records; count changes in `linked_tree` as edits; restrict `OpHeadRecord` to unlimited grants; remove `refs/git_refs.snap` |
 | [`04-mesh-and-credentials.md`](../spaces/specs/04-mesh-and-credentials.md) | Define what a limited grant restricts; sign unlimited grants only for the owner's own mount and `--shared-write`; act on announcements |
 | [`05-loopback-nfs-and-recovery.md`](../spaces/specs/05-loopback-nfs-and-recovery.md) | Update the write rules, the flush step of a teardown, the outage matrix and the operations that fail while offline |
-| [`06-ipc-and-daemon.md`](../spaces/specs/06-ipc-and-daemon.md) | Add `--shared-write`; publish on unmount; report shared state and conflicts; leave claims out of `recover` |
+| [`06-ipc-and-daemon.md`](../spaces/specs/06-ipc-and-daemon.md) | Add `--shared-write`; publish on unmount; report shared state and conflicts; keep a live grant in `kleya node harness`; repair shared roots with `recover --shared`, and leave claims out of it |
 | [`06-launch-and-connect.md`](../06-launch-and-connect.md) | Do not confirm a Space with a pending shared change when terminating a Node |
 | [`02-cli-surface.md`](../02-cli-surface.md) | Add `--shared-write` to `kleya launch` and `kleya node harness` |
 | [`01-command-tree.md`](../cli/specs/01-command-tree.md), [`03-provisioning-and-orchestration.md`](../cli/specs/03-provisioning-and-orchestration.md) | Update the `kleya space attach` and `kleya launch` synopses |
@@ -82,7 +82,9 @@ In Relationships, add `* ClaimRecord` below `* OpHeadRecord`.
 
 Append to **Lease marks**:
 
-> The same file keeps one mark for each `SliceRoot`: its `seq`, `updated_at` and `root_snapshot`. The order, the refusal and the time of saving are those of lease marks, with `seq` in place of `epoch`. A root that is missing, refused or older than the mark does not need an operator while a host still has the data: a host with an unlimited grant and the newer mark merges its local copy into a new root, whose `seq` is one above both. It first checks that every chunk it names without uploading is still stored. A host without a mark creates a root only if the store has neither root. If it finds one that is refused, or a `coord` root without a `union-cas` root, it publishes no shared data and reports the reason.
+> The same file keeps one mark for each `SliceRoot`: its `seq`, `updated_at` and `root_snapshot`. The order, the refusal and the time of saving are those of lease marks, with `seq` in place of `epoch`. A root that is missing, refused or older than the mark does not need an operator while a host still has the data: a host with an unlimited grant and the newer mark merges its local copy into a new root, whose `seq` is one above both. It first checks that every chunk it names without uploading is still stored. A host without a mark creates a root only if the store has neither root. If it finds one that is refused, or a `coord` root without a `union-cas` root, it publishes no shared data and reports the reason, with the `--mark` values of its marks and the command that repairs it, [`kleya space recover <name> --shared`](06-ipc-and-daemon.md#recovery).
+>
+> A root that replaces a missing or refused one, whether a host or `recover` writes it, sets `repaired_seq` to its own `seq`, and every later root repeats that value. A host whose last applied `seq` of the slice is lower discards its bases for that slice before it applies the root. What it has and the root lacks is then published again, and values that differ are merged as if both sides had changed them. Without this, a host would take the older values in a repaired root for deliberate changes.
 
 ### `01-domain-model.md` → Required query patterns (Modify)
 
@@ -146,7 +148,7 @@ Insert after Git (`git worktree`) mechanics:
 > - **Give it a Node of its own.** Full access belongs to the Node, not to one process, so everything that uses the Space there has it.
 > - **Do not build or test contributions there.** They come from agents with less access. Limited Nodes run them, and the merging agent acts on the results.
 > - **Use one merging Node for each branch.** Two are safe, but diverging results are kept side by side and have to be reconciled.
-> - **Renew the grant.** It expires like any other, after at most 30 days. `kleya space attach <name> --node <handle> --shared-write --grant-ttl-hours <hours>` renews it; only a holder of the root key can do so. Repeat the other options too, because every attach sets them anew: a grant without `--shared-write` takes full access away. Start agents there with `kleya node harness` without `--space`, because `--space` would replace the grant with one for 24 hours.
+> - **Renew the grant.** It expires like any other, after at most 30 days. `kleya space attach <name> --node <handle> --shared-write --grant-ttl-hours <hours>` renews it; only a holder of the root key can do so. Repeat the other options too, because every attach sets them anew: a grant without `--shared-write` takes full access away. `kleya node harness --space` leaves a live grant alone and does not renew it.
 >
 > An agent that only assigns or follows work needs no full access, unless it writes to `shared/` outside `claims/`.
 
@@ -224,7 +226,7 @@ Insert after Extent reclamation:
 >
 > If shared publication fails, or a contribution cannot be built, workspace files still flush, so a repository problem cannot stop edits being saved. The snapshot then keeps the `linked_tree` of the last confirmed one, and status reports the failure.
 >
-> **Apply.** A host reads in the opposite order (op heads, claims, leases with their contributions, `coord`, `union-cas`) and applies objects first, then refs and other names, then op heads, so nothing refers to an object that is not yet visible. Contents hydrate on demand, except contributed Git objects, which download in the background and never delay a read. A ref whose commit is missing is not applied and is reported. It checks on mount, on attach, on a peer announcement and every `SHARED_POLL_SECONDS`, and downloads only records whose ETag has changed. Every record is judged by [Authority of stored records](#authority-of-stored-records); a host keeps what it last applied from a record that is now missing or refused. The daemon takes Git's own `.lock` files while changing refs, and leaves a locked ref for the next pass.
+> **Apply.** A host reads in the opposite order (op heads, claims, leases with their contributions, `coord`, `union-cas`) and applies objects first, then refs and other names, then op heads, so nothing refers to an object that is not yet visible. Contents hydrate on demand, except contributed Git objects, which download in the background and never delay a read. A ref or `jj` operation head whose object is missing is not applied and is reported. It checks on mount, on attach, on a peer announcement and every `SHARED_POLL_SECONDS`, and downloads only records whose ETag has changed. Every record is judged by [Authority of stored records](#authority-of-stored-records); a host keeps what it last applied from a record that is now missing or refused. The daemon takes Git's own `.lock` files while changing refs, and leaves a locked ref for the next pass.
 
 ### `03-sparse-storage-and-s3.md` → S3 prefix layout (Modify)
 
@@ -251,6 +253,8 @@ Append to the bullet on the operator workstation:
 In the bullet on remote Nodes, add `[--shared-write]` to both commands, make `--ws` repeatable for `attach`, remove "scoped to `<ws>` when provided", and append:
 
 > A grant for a Node is limited to the workspaces named with `--ws`, the first of which is attached. Only `--shared-write` signs a grant that is not limited, with or without `--ws`. The same holds for `kleya launch --space` and `kleya node harness --space`, whose `--ws` defaults to `main`. `kleya space attach` with neither is refused with `ConfigInvalid` (2), and the message names the workspaces that the Node says it holds. That list is never put into a grant by itself, because the Node could name more than it was given.
+>
+> **A live grant is kept.** `kleya node harness --space` first asks the daemon on the Node for its status. If the Space is mounted there and the grant in the reply is signed by the root key, is live and covers the request, `kleya` signs nothing. It attaches the workspace under that grant if the Node does not hold it, and says on stderr when the grant ends. A grant covers the request if it permits the workspace, is unlimited when `--shared-write` is given, and has the `site` given with `--site`. In every other case `kleya` signs a new grant for 24 hours, and names on stderr what a live one allowed and the new one does not.
 >
 > **What the limit does.** It decides which records other hosts accept. A limited member still holds the keys to read the whole Space, and its bucket access still lets it delete or overwrite objects. Work that must be kept apart from a Node belongs in another Space.
 
@@ -303,9 +307,22 @@ Replace the synopsis of `attach` and add the text below it:
 
 ### `06-ipc-and-daemon.md` → Recovery (Modify)
 
-In the plain check, add `refs/claims/` to what it does not check. In **When files are lost**, add:
+In the synopsis of `recover`, add the alternative `--shared [--mark <slice>:<seq>:<updated_at>:<root_snapshot>]... [--accept-loss]`. In the plain check, add `refs/claims/` to what it does not check, and compare roots with this host's marks as leases are. After the text on `--ws`, add:
+
+> **`kleya space recover <name> --shared`** repairs the `union-cas` and `coord` roots. A root fails for the same reasons as a lease. If both pass, nothing is changed and the command exits `0`. A mounted host with an unlimited grant and the data repairs a root by itself, so mount such a host first if there is one.
+>
+> The procedure is that of `--ws`: a plan, a question that defaults to no, the same plan made again under `refs/git_lock.sealed`, one write for each root with a condition on the object that the plan found, and a check afterwards. It differs in these points:
+>
+> - **Candidates.** For each failing root they are the marked snapshot, the one that the stored root names, and then every other stored snapshot of the slice, highest `seq` first, then latest `created_at`, then highest digest. The header must verify with an unlimited writer grant, under the same time limits. `--mark` can be given once for each slice.
+> - **Both slices together.** Refs in `coord` need objects in `union-cas`. If the chosen `union-cas` snapshot is older than another that is known, only `coord` snapshots created before the oldest of those newer ones are candidates, also if the stored `coord` root passes. `union-cas` is written first.
+> - **The new root.** Its `seq` is one above the highest of the mark, the stored root if it passes every rule except the marks and completeness, and the snapshots considered. It sets `repaired_seq`.
+> - **What is lost.** The question lists lost files by their path in the mount. With `--accept-loss` they are left out, and an unreadable slice becomes empty. Refs whose objects are gone are then reported by each host and not applied. Contributions are not affected, because workspace snapshots hold them.
+
+In **When files are lost**, add:
 
 > Files in `linked_tree` are listed by their path in the mount, such as `repo/.git/objects/…`.
+
+In step 1 for a copied bucket, replace "Repair each lease that it reports with `--ws`" with "Repair each lease that it reports with `--ws` and the roots with `--shared`".
 
 ### `06-launch-and-connect.md` → Terminate (Modify)
 
@@ -329,13 +346,14 @@ In the headings of the launch and attach workflows, add `[--shared-write]` after
 
 > - Verify shared publication with two daemons on one Space: a Git commit and a `jj` commit on one host are readable on the other; a workspace moved between hosts keeps its branch and staged changes; concurrent updates to one branch preserve both commits; a checked-out branch never moves under its workspace, and a stored value that is withheld for that reason is not undone by the next publication; concurrent `jj` operations merge; exactly one host succeeds in each atomic operation in `shared/`; and an interruption after every publication step leaves no published ref pointing to a missing object. Check that `kleya terminate` asks about a Node that restarted with a pending shared change, and only names a stash.
 > - Verify contributions: commits by a writer limited to a workspace are readable on every host at `space/<ws>/<branch>`; work without a branch or bookmark is readable at `space/<ws>/head`; a branch and a workspace of the same name coexist; no sequence of its writes moves a shared Git ref or `jj` bookmark or replaces a shared artifact; a contributed object whose content does not match its name, and a contributed hook or config file, never reach another host's repository; a limited workspace in Git and in `jj` continues on another limited host with its branch, index and operations; an unlimited host that takes one over moves no shared ref; a branch merged from a contribution stays complete after the contribution is gone; and garbage collection keeps contributed objects while the lease names them.
-> - Verify claims and access: one of many concurrent claimants wins; a claim lapses with its grant and after a revocation; a creation that fails leaves no claim behind; a limited writer cannot release another workspace's claim; an unlimited one can; `gc` deletes released, lapsed and unverifiable claims at 30 days and not one second before, keeps one that still counts, and never deletes a claim made over an old record while it runs; an `OpHeadRecord` with a limited grant is refused; `attach` without `--ws` or `--shared-write` signs nothing; and `kleya node harness --space` without `--shared-write` signs a limited grant.
+> - Verify claims and access: one of many concurrent claimants wins; a claim lapses with its grant and after a revocation; a creation that fails leaves no claim behind; a limited writer cannot release another workspace's claim; an unlimited one can; `gc` deletes released, lapsed and unverifiable claims at 30 days and not one second before, keeps one that still counts, and never deletes a claim made over an old record while it runs; an `OpHeadRecord` with a limited grant is refused; `attach` without `--ws` or `--shared-write` signs nothing; `kleya node harness --space` without `--shared-write` signs a limited grant; and on a Node with a live grant that covers the request, it signs nothing and leaves expiry, full access, site and other workspaces as they are.
+> - Verify the repair of shared roots: a missing, unverifiable, rolled-back or incomplete root is replaced by the newest complete snapshot; a `coord` snapshot newer than the lost `union-cas` one is not used; a host with newer refs publishes them again and none of its branches moves back, also if it first sees a later root; a changed plan writes nothing; and `gc` runs again afterwards.
 
 ---
 
 ## Type changes
 
-`SnapshotHeader` gains an optional property, covered by its signature. `LeaseMarks` gains an optional one, `OpHeadRecord.workspace` may be `null`, and the `gc-report` variant of `WorkerResponse` gains a required count. `DurabilityStatus`, added by the durability change, gains a required `shared` property.
+`SnapshotHeader` and `SliceRoot` each gain an optional property, covered by their signatures. The `status` variant of `SpaceIpcResponse` gains an optional `grant`, present while the Space is attached. `WorkerRequest` and `WorkerResponse` gain the variants for `recover --shared`. `LeaseMarks` gains an optional property, `OpHeadRecord.workspace` may be `null`, and the `gc-report` variant of `WorkerResponse` gains a required count. `DurabilityStatus`, added by the durability change, gains a required `shared` property.
 
 ```json
 {
@@ -350,6 +368,102 @@ In the headings of the launch and attach workflows, add `[--shared-write]` after
           "$ref": "https://kleya.dev/schemas/canonical-types.schema.json#/$defs/Blake3Digest"
         }
       }
+    },
+    "SliceRoot": {
+      "$comment": "Add this property.",
+      "type": "object",
+      "properties": {
+        "repaired_seq": {
+          "description": "seq of the newest root in this slice's history that replaced a missing or refused one.",
+          "type": "integer",
+          "minimum": 1
+        }
+      }
+    },
+    "SpaceIpcResponse": {
+      "$comment": "Add this property to the status variant.",
+      "type": "object",
+      "properties": { "grant": { "$ref": "#/$defs/SpaceGrant" } }
+    },
+    "RootMarks": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "union-cas": { "$ref": "#/$defs/RootMark" },
+        "coord": { "$ref": "#/$defs/RootMark" }
+      }
+    },
+    "RootPlan": {
+      "description": "Repair of one root. base_snapshot is null when the slice becomes empty or cannot be restored under the request. lost_digest is computed as in recover-plan.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "slice", "reason", "source", "base_snapshot", "base_seq", "base_created_at",
+        "base_author", "lost_files", "lost_files_total", "lost_digest", "root_etag"
+      ],
+      "properties": {
+        "slice": { "enum": ["union-cas", "coord"] },
+        "reason": {
+          "description": "older-objects: the root passes, but union-cas goes back behind it.",
+          "enum": [
+            "missing", "time", "multipart", "grant", "invalid", "rolled-back", "incomplete",
+            "revoked", "older-objects"
+          ]
+        },
+        "source": { "enum": ["mark", "store", "other", "empty", "none"] },
+        "base_snapshot": {
+          "anyOf": [
+            { "type": "null" },
+            { "$ref": "https://kleya.dev/schemas/canonical-types.schema.json#/$defs/Blake3Digest" }
+          ]
+        },
+        "base_seq": { "type": ["integer", "null"], "minimum": 1 },
+        "base_created_at": { "type": ["integer", "null"], "minimum": 0 },
+        "base_author": {
+          "anyOf": [
+            { "type": "null" },
+            { "$ref": "https://kleya.dev/schemas/canonical-types.schema.json#/$defs/IrohEndpointId" }
+          ]
+        },
+        "lost_files": {
+          "type": "array",
+          "maxItems": 10000,
+          "items": { "type": "string", "minLength": 1 }
+        },
+        "lost_files_total": { "type": "integer", "minimum": 0 },
+        "lost_digest": {
+          "anyOf": [
+            { "type": "null" },
+            { "$ref": "https://kleya.dev/schemas/canonical-types.schema.json#/$defs/Blake3Digest" }
+          ]
+        },
+        "root_etag": { "type": ["string", "null"], "minLength": 1 }
+      }
+    },
+    "WorkerRequest": {
+      "$comment": "Add this variant. The grant in authority is not limited to workspaces.",
+      "oneOf": [
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["kind", "config", "subkeys", "authority", "marks", "accept_loss", "apply"],
+          "properties": {
+            "kind": { "const": "recover-roots" },
+            "config": { "$ref": "#/$defs/SpaceConfig" },
+            "subkeys": { "$ref": "#/$defs/AttachSubkeys" },
+            "authority": { "$ref": "#/$defs/WorkerLockAuthority" },
+            "marks": { "$ref": "#/$defs/RootMarks" },
+            "accept_loss": { "type": "boolean" },
+            "apply": {
+              "description": "Null to make a plan. Otherwise the BLAKE3 digest of the canonical CBOR of the confirmed roots array; the worker writes only if its plan under the lock has the same digest.",
+              "anyOf": [
+                { "type": "null" },
+                { "$ref": "https://kleya.dev/schemas/canonical-types.schema.json#/$defs/Blake3Digest" }
+              ]
+            }
+          }
+        }
+      ]
     },
     "RootMark": {
       "description": "Mark of one SliceRoot. 'Lease marks' gives the order, with seq in place of epoch.",
@@ -368,14 +482,7 @@ In the headings of the launch and attach workflows, add `[--shared-write]` after
       "$comment": "Add this property.",
       "type": "object",
       "properties": {
-        "roots": {
-          "type": "object",
-          "additionalProperties": false,
-          "properties": {
-            "union-cas": { "$ref": "#/$defs/RootMark" },
-            "coord": { "$ref": "#/$defs/RootMark" }
-          }
-        }
+        "roots": { "$ref": "#/$defs/RootMarks" }
       }
     },
     "OpHeadRecord": {
@@ -386,11 +493,32 @@ In the headings of the launch and attach workflows, add `[--shared-write]` after
       }
     },
     "WorkerResponse": {
-      "$comment": "Add this property to the gc-report variant and make it required.",
-      "type": "object",
-      "properties": {
-        "expired_claims": { "type": "integer", "minimum": 0 }
-      }
+      "$comment": "Add these variants. Also add to the gc-report variant a required integer expired_claims, minimum 0.",
+      "oneOf": [
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["kind", "roots"],
+          "properties": {
+            "kind": { "const": "recover-roots-plan" },
+            "roots": {
+              "type": "array",
+              "minItems": 1,
+              "maxItems": 2,
+              "items": { "$ref": "#/$defs/RootPlan" }
+            }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["kind", "roots"],
+          "properties": {
+            "kind": { "const": "roots-recovered" },
+            "roots": { "$ref": "#/$defs/RootMarks" }
+          }
+        }
+      ]
     },
     "ClaimName": { "type": "string", "pattern": "^[A-Za-z0-9_][A-Za-z0-9._-]{0,127}$" },
     "ClaimRecord": {
@@ -465,12 +593,102 @@ It works without the rest of [the hydration change](2026-12-23-spaces_hydration.
 
 1. **Merge logic in `space-core`.** Write the union, set, three-way path and ref merges as pure functions with property tests. `replay_offline_git_refs` (`crates/space-core/src/leases.rs:1076`) already compares against a base; add the ancestry case, and store a base for each ref in place of the transitions. `OpHeadsReconciler` (`vcs.rs`) keeps removals forever, so derive the head set from the store plus unpublished local changes instead.
 2. **Contributions.** Add `linked_tree` to capture, signing, hydration, garbage collection and `recover`. Apply the objects and refs of other workspaces, checking objects with `git index-pack` or by hashing. Find the contributed objects that a ref needs with `git rev-list --objects`. Read the working-copy commit and the bookmarks of a `jj` workspace with `--ignore-working-copy` and `--at-operation` for each head, because `jj` otherwise merges the heads and writes an operation, and under the restrictions described in step 3. This step already makes commits from every kind of host visible and involves no concurrent writers.
-3. **Shared slices.** Publish and apply `union-cas` and `coord`, with their marks. `route_path` (`slices.rs`) sends everything outside `objects/` and `worktrees/` to `Coord`; add the allow-list there and default to host-local. Run ancestry checks with `git merge-base --is-ancestor` under the restrictions used by `read_commit_object` (`crates/space-daemon/src/records.rs`). Git reads through this daemon's own mount, so hold no inode or daemon lock while it runs. If the check fails, treat the refs as diverged. `build_attach_grant_request` (`crates/kleya-cli/src/space.rs:1038`) derives the limit from `--ws` alone, so `attach --node` and `kleya node harness --space` without it sign an unlimited grant. Add `--shared-write`, the refusal and the default for `harness`, and stop limiting the owner's own mount. `verify_op_head_record` (`crates/space-core/src/crypto/records.rs`) checks for the workspace; require an unlimited grant instead.
+3. **Shared slices.** Publish and apply `union-cas` and `coord`, with their marks. `route_path` (`slices.rs`) sends everything outside `objects/` and `worktrees/` to `Coord`; add the allow-list there and default to host-local. Run ancestry checks with `git merge-base --is-ancestor` under the restrictions used by `read_commit_object` (`crates/space-daemon/src/records.rs`). Git reads through this daemon's own mount, so hold no inode or daemon lock while it runs. If the check fails, treat the refs as diverged. `build_attach_grant_request` (`crates/kleya-cli/src/space.rs:1038`) derives the limit from `--ws` alone, so `attach --node` and `kleya node harness --space` without it sign an unlimited grant. Add `--shared-write`, the refusal and the default for `harness`, and stop limiting the owner's own mount. `NodeCommand::Harness` (`crates/kleya-cli/src/node.rs`) calls `attach_remote_space` on every run; let it look at the live grant first. Ship `recover --shared` in this step, because it is the first to write roots: extend `crates/space-daemon/src/recover.rs` and `crates/kleya-cli/src/space/recover.rs`. `verify_op_head_record` (`crates/space-core/src/crypto/records.rs`) checks for the workspace; require an unlimited grant instead.
 4. **Artifacts.** `run_space_artifact` (`space.rs:615`) copies straight to the final path, which never marks the file as published, and `list` shows only top-level names, so nested keys are missing. Fix both.
 5. **Coordination in `shared/`.** Add claims first: they need no slice root and can ship before step 3. Then replace the `is_online` check in `check_write_allowed` (`crates/space-nfs/src/vfs.rs:652`) with the stored operation. That check covers only exclusive create and rename; add `mkdir`, `link` and removal.
 6. **Announcements.** `record_control` (`crates/space-daemon/src/content.rs:242`) only logs a snapshot announcement, and takes the heads in `AnnounceOpHeads` from the peer; trigger an apply for both instead. Announce each confirmed root and each change of the op heads; today only a workspace flush announces.
 
 Steps 1 and 2 fix the lost-commit problem and can ship alone; until step 3, a host with an unlimited grant contributes like a limited one. The kernel caches attributes for up to three seconds, so tests for remote changes must allow for that delay.
+
+---
+
+## Experiments
+
+Each experiment tests something that this change relies on and that nobody has measured. It states a premise, an objective that is either achieved or not, and what follows in each case. Run it before the step that it names. Then record the date, the environment and the measurements under it, and change the spec as the result requires. If a result falls between the cases, the objective is not achieved. **Basis** says where each threshold comes from: a *rule* that allows no failure, a *calculation* from the design, a *measurement*, or a *choice* about what users should accept. Change a threshold before its experiment runs, not after.
+
+Latencies are judged at the 99th percentile, from at least 1,000 samples. Success rates are judged at 99 %: 300 passes without a failure show that with 95 % confidence. Measurements marked 2026-12-23 were made on one Apple laptop and on the history of this repository, so they show the order of magnitude and are repeated in the experiment.
+
+[D6](2026-12-23-spaces_durability.md#d6-store-behavior-for-conditional-requests) and [H2](2026-12-23-spaces_hydration.md#h2-nfs3err_jukebox-in-the-client) also decide parts of this change.
+
+### P1. `jj` data that is rebuilt
+
+- **Before:** step 2, and again for each new `jj` version on Nodes.
+- **Premise:** Commits that arrive only as Git objects keep their `jj` change IDs, `jj` rebuilds a missing index, and it works without a workspace path record.
+- **Objective:** With the oldest and the newest `jj` version that Nodes use, all of 300 commits keep their change ID on a second host, and `jj log`, `jj new` and `jj squash` succeed there without an index and without the path record.
+- **Basis:** Rule: these are fixed properties of a version, so one failure decides. 300 commits cover merges, empty commits and renames.
+- **Method:** Copy only the allowed files between two repositories, run `jj git import` and compare. Repeat with commits made by plain `git`, which have no change ID.
+- **Achieved:** Record the versions as supported.
+- **Not achieved:** Require the oldest version that passes, and check it when a Space is attached. If none passes, contribute the missing file as well, checked like other contributed data.
+
+### P2. Concurrent `jj` operations
+
+- **Before:** step 3.
+- **Premise:** `jj` merges operation and table heads that were united by copying files, although its Git backend is not entirely lock-free.
+- **Objective:** After 1,000 rounds in which two hosts each run 5 random `jj` operations before they exchange files, every commit and bookmark change is still present or shown as a conflict, no command fails, and `jj debug reindex` is never needed.
+- **Basis:** Rule: no commit may be lost. 1,000 rounds limit the failure rate to about 0.3 %.
+- **Method:** Drive two repositories with a random generator and copy files in random order, stopping between any two files. Compare with a model of the expected commits.
+- **Achieved:** Publish operation heads as written.
+- **Not achieved:** If only the order of files matters, fix that order in **Apply** and repeat. Otherwise publish `jj` operations from one host at a time, under `refs/git_lock.sealed`, and let the others import Git refs.
+
+### P3. Size of the shared listing
+
+- **Before:** step 3.
+- **Premise:** A snapshot that lists every shared file stays small enough to be written again for each update.
+- **Objective:** For a repository with 100,000 files and 50,000 commits, after 10,000 further commits, half by `git` and half by `jj`, the `union-cas` and `coord` snapshots each stay below 16 MiB uncompressed, and publications have a 99th percentile of at most 10 seconds at 20 Mbit/s upstream.
+- **Basis:** Calculation: 16 MiB is a quarter of the limit for a snapshot. Choice: 10 seconds, as in D1. Loose objects and `jj` operations of up to 4 KiB are stored inside the listing, so 10,000 commits with four small objects each can add more than 16 MiB. This objective is **expected to fail** without packing.
+- **Method:** Generate the commits with the merge logic of step 1 and a local store. Record the size after every 1,000 commits.
+- **Achieved:** Keep one listing for each slice, and warn in status at 32 MiB.
+- **Not achieved:** Let the daemon of a host with an unlimited grant pack loose objects, and repeat. If that misses the objective, split listings by directory, together with the change that D1 may require, before step 3 ships.
+
+### P4. Several hosts that publish at once
+
+- **Before:** release of step 3.
+- **Premise:** `SLICE_CAS_ATTEMPTS_MAX` at 8 with jittered delay is enough for the number of hosts that a Space has.
+- **Objective:** With 5 hosts with full access that each publish a commit every minute for 10 hours (3,000 publications), the 99th percentile is at most 4 attempts and 15 seconds, no publication needs more than 8 attempts, and no commit is lost.
+- **Basis:** Measurement by simulation (2026-12-23), with attempts of 2 seconds: 5 hosts that each publish every minute need at most 3 attempts and 8 seconds at the 99th percentile. 10 hosts that publish every 10 seconds need 21 attempts, and 14 % of publications exceed 8. Only hosts with full access count, and most Spaces have one to three.
+- **Method:** Run the daemons against a local store with a round trip of 50 ms. Then raise the rate and the number of hosts until the 99th percentile exceeds 8 attempts.
+- **Achieved:** Keep the limit, and document the rate at which 8 attempts are no longer enough.
+- **Not achieved:** Take a ticket before merging, so that hosts publish in turn, and repeat. If it still fails, document the number of hosts that works and recommend limited agents with one merging Node beyond it.
+
+### P5. Cost of checking contributions
+
+- **Before:** release of step 2.
+- **Premise:** Downloading and checking every contributed Git object before Git can see it is affordable.
+- **Objective:** With 10 agents that make 100 commits each in the repository of P3, commits without a file over 10 MiB are visible on another host within 75 seconds at the 99th percentile, and that host downloads at most twice the size of the new objects.
+- **Basis:** Calculation for the time: 30 seconds until a flush starts under constant writes, 10 for the flush, 30 until the next poll and 5 for the download. Choice for the bytes.
+- **Method:** Run limited daemons against a local store with 100 Mbit/s. Include one agent that adds a file of 500 MiB.
+- **Achieved:** Check everything, as written.
+- **Not achieved:** Check and show only objects that a contributed ref reaches, smallest commits first, and fetch objects above a size limit when a merge needs them.
+
+### P6. Polling for changes
+
+- **Before:** release of step 2.
+- **Premise:** About five small requests every 30 seconds find every change soon enough.
+- **Objective:** Without peers, a change on one host is visible on another within 75 seconds at the 99th percentile. An idle host makes at most 450,000 requests a month, with 20 workspaces and 1,000 claims in the Space.
+- **Basis:** Calculation: the time is that of P5. Five requests every 30 seconds are 432,000 a month.
+- **Method:** Count requests at a local store for one hour, idle and active, and scale up.
+- **Achieved:** Keep `SHARED_POLL_SECONDS`.
+- **Not achieved:** If requests grow with workspaces or claims, use one listing for each prefix and read only entries whose ETag has changed. If they are still too many, poll every 5 minutes while announcements arrive from peers.
+
+### P7. Exclusive creation through the mount
+
+- **Before:** release of claims in step 5.
+- **Premise:** A normal exclusive create in a shell or program reaches the server as one, and neither client answers it from its cache.
+- **Objective:** In 1,000 rounds with 10 claimants on two macOS and two Linux hosts, using `set -o noclobber` in a shell, `open` with `O_CREAT|O_EXCL`, and Python's `open(…, "x")`, no round has two winners and every round has one.
+- **Basis:** Rule: a claim with two winners is worthless. 1,000 rounds limit the failure rate to about 0.3 %.
+- **Method:** Record the RPCs. Let some claimants list the directory just before, so that the client has cached that the name is absent, and release and claim the same name again.
+- **Achieved:** Document these three ways to claim.
+- **Not achieved:** If a client answers from its cache, switch off attribute and name caching for `shared/claims/` where the mount allows it, and repeat. Otherwise add `kleya space claim`, which asks the daemon directly, and make the directory read-only.
+
+### P8. Conflicts with `--vcs both`
+
+- **Before:** release of step 3.
+- **Premise:** A branch that diverges can be shown both as a conflicted `jj` bookmark and as a `space-diverged` ref without extra work for the user.
+- **Objective:** In 300 conflicts, half resolved with `jj` and half with `git`, resolving one form removes the other on every host within two polls, and no resolved conflict comes back.
+- **Basis:** Rule: the conflicts are scripted, so one that returns decides. The time is two polls.
+- **Method:** Script the conflicts on two hosts with `--vcs both`, with one `jj git export` or `jj git import` where a user would run it.
+- **Achieved:** Keep both forms.
+- **Not achieved:** Do not write the `space-diverged` copy for a branch that is also a `jj` bookmark. The conflicted bookmark already keeps both commits.
 
 ---
 
@@ -490,9 +708,9 @@ Steps 1 and 2 fix the lost-commit problem and can ship alone; until step 3, a ho
 
 **Assumptions**
 
-- Looking for changes every 30 seconds takes about five small requests, or some 430,000 a month for each attached host.
-- Commits that reach another host only as Git objects keep their `jj` change IDs, because `jj` writes these into the commit. `jj` rebuilds a missing index as long as `index/type` exists, and works without a workspace path record. All three hold for `jj` 0.48.0. Test them against the version installed on Nodes before step 2 ships.
-- `jj` merges several operation or table heads when it next loads the repository. Its documentation describes this design but warns that the Git backend is not entirely lock-free, and gives `jj debug reindex` as the recovery.
+- Looking for changes every 30 seconds takes about five small requests, or some 430,000 a month for each attached host ([P6](#p6-polling-for-changes)).
+- Commits that reach another host only as Git objects keep their `jj` change IDs, because `jj` writes these into the commit. `jj` rebuilds a missing index as long as `index/type` exists, and works without a workspace path record. All three hold for `jj` 0.48.0. [P1](#p1-jj-data-that-is-rebuilt) tests the versions installed on Nodes.
+- `jj` merges several operation or table heads when it next loads the repository. Its documentation describes this design but warns that the Git backend is not entirely lock-free, and gives `jj debug reindex` as the recovery ([P2](#p2-concurrent-jj-operations)).
 
 **Decisions**
 
@@ -505,6 +723,8 @@ Steps 1 and 2 fix the lost-commit problem and can ship alone; until step 3, a ho
 - *Claims lapse with the grant.* **No separate expiry or heartbeat.** An agent whose Node is gone frees its tasks without an operator, at the latest when its grant ends.
 - *Delete old claims in `gc`.* **Keep dead claims for 30 days and use the existing lock for reused names.** Grants last at most 30 days, so an older record is dead unless its holder has signed it again, which makes it new. The delay leaves a month in which to see who held a task. Conditional deletes would be simpler, but not every S3-compatible store has them, and a bucket lifecycle rule would delete a reused name without checking.
 - *The operator renews full access.* **A merging Node stops when its grant expires, after at most 30 days.** Automatic renewal would need the root key on a machine that is always online.
+- *Keep a live grant.* **`kleya node harness --space` signs a grant only if the Node has none that covers the request.** Starting an agent should not shorten the grant of a merging Node or take its full access away. The Node cannot gain from a false answer, because `kleya` checks the signature on the grant and gives nothing in return.
+- *An operator can repair shared roots.* **Add `recover --shared` beside `--ws`.** Otherwise one damaged object would stop `gc` and shared publication for good once no host has the data.
 - *Contributions travel in the workspace snapshot.* **No new record type.** The lease already gives them a single writer, authority, confirmation and protection from garbage collection.
 - *No global ref lock.* **Update refs locally and merge when publishing, instead of taking `refs/git_lock.sealed`.** The lock would add several store requests to every commit and still need the merge path for offline work. One path behaves the same in both cases. The cost is that two hosts can both move a branch and learn of it seconds later.
 - *Never move a checked-out branch.* **Show the stored value as `space-shared/<branch>`.** Moving it would make the next commit silently undo the other host's work.
@@ -514,7 +734,4 @@ Steps 1 and 2 fix the lost-commit problem and can ship alone; until step 3, a ho
 
 **Open questions**
 
-- Each root update rewrites a listing of every shared file, and a snapshot is limited to 64 MiB uncompressed. Loose objects and `jj`'s per-commit refs will grow it. Should the daemon pack objects itself, or should listings be split so that only changed directories upload? Measure with a large repository before step 3 ships.
-- If a shared root is damaged and no host with the data is left, nothing repairs it, and `gc` stops. Should `kleya space recover` also restore the newest complete snapshot of a root, as `--ws` does for a workspace?
-- Each `kleya node harness --space` run signs a new 24-hour grant. It can shorten a longer one, or remove `--shared-write`, `--site` or other workspaces. Should it leave a live grant alone if that already covers the workspace?
-- With `--vcs both`, a branch conflict can appear both as a conflicted `jj` bookmark and as a `space-diverged` ref. Should `jj`-managed branches skip the ref copy?
+- (None at this stage. The [experiments](#experiments) settle what is still unknown.)

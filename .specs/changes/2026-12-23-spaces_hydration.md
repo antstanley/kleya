@@ -193,7 +193,7 @@ Append to **Decisions**:
 
 Append:
 
-> `kleya` signs an optional `site` into each `SpaceGrant`. `kleya space mount` uses `--site`, or `hydration.local_site` when the flag is absent. `kleya space attach --node`, `kleya launch --space` and `kleya node harness --space` use only `--site` and otherwise issue an unlabelled grant, because the operator's own site does not describe the Node. The label belongs to the grant, so any of these commands without `--site` removes the label that a Node had. An unlabelled member matches only `*` and its endpoint ID. Peers learn a site only from a verified grant, never from `PeerPresence` hints.
+> `kleya` signs an optional `site` into each `SpaceGrant`. `kleya space mount` uses `--site`, or `hydration.local_site` when the flag is absent. `kleya space attach --node`, `kleya launch --space` and `kleya node harness --space` use only `--site` and otherwise issue an unlabelled grant, because the operator's own site does not describe the Node. The label belongs to the grant, so any of these commands without `--site` removes the label that a Node had if it signs a new grant. An unlabelled member matches only `*` and its endpoint ID. Peers learn a site only from a verified grant, never from `PeerPresence` hints.
 
 ### `04-mesh-and-credentials.md` → Post-quantum inner peer tunnel (`kleya/space/1` over `kleyad`) (Add)
 
@@ -368,6 +368,94 @@ Measure cold sequential, cold random and warm throughput before step 1 and after
 
 ---
 
+## Experiments
+
+Each experiment tests something that this change relies on and that nobody has measured. It states a premise, an objective that is either achieved or not, and what follows in each case. Run it before the step that it names. Then record the date, the environment and the measurements under it, and change the spec as the result requires. If a result falls between the cases, the objective is not achieved. **Basis** says where each threshold comes from: a *rule* that allows no failure, a *calculation* from the design, a *measurement*, or a *choice* about what users should accept. Change a threshold before its experiment runs, not after.
+
+Latencies are judged at the 99th percentile, from at least 1,000 samples. Success rates are judged at 99 %: 300 passes without a failure show that with 95 % confidence. Measurements marked 2026-12-23 were made on one Apple laptop and on the history of this repository, so they show the order of magnitude and are repeated in the experiment.
+
+### H1. NFS clients and concurrent replies
+
+- **Before:** step 2.
+- **Premise:** The NFSv3 clients of macOS and Linux keep several requests outstanding on one connection and accept replies in any order.
+- **Objective:** On both systems, with one `READ` held for 3 seconds, at least 8 other requests are outstanding at once, warm reads have a 99th percentile of at most 10 ms, and 10,000 reordered replies cause no error, reconnect or wrong data.
+- **Basis:** Rule for errors and wrong data. Choice for the rest: a warm read is a local decryption, so 10 ms leaves room for the round trip through the kernel. 8 is the smallest number of requests that makes concurrent dispatch worthwhile.
+- **Method:** Serve a scripted file system from `space-nfs`, over the Unix socket on macOS and TCP on Linux, with the mount options of the spec. Delay one reply and shuffle the others. Read with several processes.
+- **Achieved:** Build step 2 as written.
+- **Not achieved:** If a client sends few requests at once, mount with more connections where the client supports it (`nconnect` on Linux) and test again. If a client rejects reordered replies, send replies in request order on that system and keep the parallel flights. State there that a cold read delays warm ones.
+
+### H2. `NFS3ERR_JUKEBOX` in the client
+
+- **Before:** step 4, durability step 6 and claims in shared publication.
+- **Premise:** Both clients answer `NFS3ERR_JUKEBOX` by repeating the request, and the application sees only a delay.
+- **Objective:** For `READ`, `WRITE` and exclusive `CREATE`, 300 of 300 operations that get `NFS3ERR_JUKEBOX` for 5 and for 15 seconds succeed on both systems without an error in the application, and the 99th percentile of the time from the first good reply to the end is at most 10 seconds.
+- **Basis:** Calculation: 5 and 15 seconds are `COLD_READ_JUKEBOX_SECONDS` and `COLD_READ_TIMEOUT_SECONDS`. The 10 seconds are a choice, about twice the interval at which a client is expected to repeat.
+- **Method:** Use the scripted server of H1. Record the interval between repeats.
+- **Achieved:** Keep the use of `NFS3ERR_JUKEBOX` in all three changes.
+- **Not achieved:** For each operation and system that fails, hold the reply in the server, within `NFS_COLD_RPCS_MAX`, in place of `NFS3ERR_JUKEBOX`. If the interval between repeats is the problem, hold it only for the first 5 seconds.
+
+### H3. Cost of opening a stream
+
+- **Before:** step 8.
+- **Premise:** Opening a stream through local `kleyad` is cheap compared with a round trip, so opening them one after another for each peer does not limit throughput.
+- **Objective:** With 16 concurrent requests to one peer, opens reach at least 320 a second and have a 99th percentile of at most 10 ms.
+- **Basis:** Calculation: 16 requests at a round trip of 50 ms need 320 opens a second. At the 99th percentile, 10 ms adds a fifth to such a round trip.
+- **Method:** Two real `kleyad` daemons on loopback, with 50 ms of delay added between them. Measure opens alone and with chunks of 64 KiB.
+- **Achieved:** Keep one chunk for each request and one open at a time.
+- **Not achieved:** Allow several opens at once on a session, matched by an identifier. If that is still too slow, request several digests in one `FETCH_CHUNKS`, and change the Decision *One chunk per peer request*.
+
+### H4. Adaptive selection and its limits
+
+- **Before:** release of step 8.
+- **Premise:** Ranking by measured cost with a budget for hedges is close to the best single source everywhere, with the limits given in this change.
+- **Objective:** After the first 64 chunks, the 99th percentile of foreground chunk latency is at most 1.1 times that of the best single source in each profile: a peer on the LAN, S3 in the same region, and a throttled relay. If the best source stalls for 2 seconds on 2 % of requests, the 99th percentile is at most 300 ms, and at most 1.2 seconds if it stalls on 5 %, with normal requests at 50 ms.
+- **Basis:** Calculation for hedging: without it, the 99th percentile is the stall of 2 seconds. With it, a chunk waits for the hedge delay and one more request. The delay is near 100 ms if 2 % stall. If 5 % stall, the 95th percentile itself is a stall, and the delay reaches its limit of 1 second. Choice for ranking: only prefetch explores other sources, so foreground reads should lose little.
+- **Method:** Replay recorded access patterns (a build, `git status`, a sequential read) against simulated sources first, then against real ones. Change one limit at a time. Assert that hedges stay within `HEDGE_BUDGET_PERCENT`; that is a test of the code, not of the design. A run against a real bucket creates billed resources and needs the owner's approval first.
+- **Achieved:** Fix the limits at the values that were measured, and record them here.
+- **Not achieved:** If no values meet the objective for ranking, use the order peers, then S3, and leave the rest to rules. If only hedging fails, remove it and keep the ranking.
+
+### H5. Slow links
+
+- **Before:** release of step 8.
+- **Premise:** Halving the concurrency of a source after a timeout lets a slow link make progress with `HYDRATION_ATTEMPT_TIMEOUT_MS` at 5 seconds.
+- **Objective:** At 1 Mbit/s with a round trip of 200 ms and one source, chunks of a sequential read of 64 MiB have a 99th percentile of at most 10 seconds from request to arrival, and none returns `NFS3ERR_IO`.
+- **Basis:** Calculation: a chunk of 64 KiB takes about 0.5 seconds at 1 Mbit/s, so four at once take about 2 seconds. 10 seconds leave a third of `COLD_READ_TIMEOUT_SECONDS` unused.
+- **Method:** Shape the traffic between two daemons. Repeat at 0.5 and 5 Mbit/s to find where it stops working.
+- **Achieved:** Keep the timeout, and document the slowest link that works.
+- **Not achieved:** Time an attempt by progress: end it after 5 seconds without a byte, not after 5 seconds in total.
+
+### H6. Time to discover packlets
+
+- **Before:** step 5.
+- **Premise:** Reading every packlet header after a start is fast enough, because chunks come from peers meanwhile and reads return `NFS3ERR_JUKEBOX` at worst.
+- **Objective:** For 50 GiB in packlets of 8 MiB (6,400 packlets, 12,800 requests), 99 of 100 simulated runs end within 60 seconds at a round trip of 50 ms, and three runs in the same region as a real bucket each end within 15 seconds.
+- **Basis:** Calculation: 12,800 requests, 16 at a time, take 40 seconds at 50 ms and 12 seconds at 15 ms. The rest is headroom for slow requests.
+- **Method:** Generate the packlets in a local store with added delay, then repeat with a real bucket. A run against a real bucket creates billed resources and needs the owner's approval first.
+- **Achieved:** Keep the index in memory.
+- **Not achieved:** Raise `PACKLET_DISCOVERY_CONCURRENCY` to 64 and repeat. If that fails too, propose the change that keeps the index in the local store, and reverse the Decision *The packlet index stays in memory*.
+
+### H7. Memory for the cache index
+
+- **Before:** step 3.
+- **Premise:** The in-memory cache index takes about 100 bytes for each chunk.
+- **Objective:** With 330,000 chunks, the default 20 GiB, resident memory grows by at most 50 MB, and opening the store has a 99th percentile of at most 2 seconds over 1,000 runs.
+- **Basis:** Calculation: 330,000 chunks at 100 bytes are 33 MB; the rest is overhead of the allocator. The 2 seconds are a choice.
+- **Method:** Fill a store with synthetic records and measure the process before and after opening it.
+- **Achieved:** Keep the index in memory, and replace the estimate under Assumptions with the measurement.
+- **Not achieved:** Keep only digest prefixes and access order in memory and read the rest from `redb`.
+
+### H8. First write to a remote file
+
+- **Before:** merge of this change.
+- **Premise:** Hydrating a whole file on its first write is acceptable once chunks are fetched in parallel.
+- **Objective:** At 100 Mbit/s and a round trip of 50 ms, first writes to remote files of up to 1 MiB have a 99th percentile of at most 250 ms. Larger files hydrate at 80 % of the bandwidth or more. In recorded sessions of an editor, an agent and a build, at most 1 % of first writes are to files over 1 MiB, and none returns an error.
+- **Basis:** Measurement (2026-12-23): of 1,322 changes to existing files in this repository, the 99th percentile of file size is 135 KB, about 11 ms at 100 Mbit/s. Two round trips and a hedge make up most of the 250 ms. For larger files the size decides, so the objective is a rate.
+- **Method:** Log size, offset and duration of each first write during one working day for each kind of session.
+- **Achieved:** Keep whole-file hydration.
+- **Not achieved:** Propose copy-on-write by extent as a separate change, with the recorded sizes as its motivation.
+
+---
+
 ## Merge plan
 
 1. Apply each `Proposed changes` block to its canonical page and set that page's `**Date:**` to the merge date. If the [durability change](2026-12-23-spaces_durability.md) has merged, *Per-inode mutation ordering* is there already.
@@ -382,10 +470,10 @@ Measure cold sequential, cold random and warm throughput before step 1 and after
 
 **Assumptions**
 
-- NFSv3 clients on macOS and Linux send multiple outstanding RPCs on one connection and accept replies in any order.
-- Opening a stream through local `kleyad` is cheap relative to a WAN round trip, so serialized opens per peer do not limit throughput.
-- The in-memory cache index takes about 100 bytes for each chunk, or some 30 MB for the default `cache_max_gib` of 20.
-- Discovery makes two small requests for each packlet, about 262,000 for 1 TiB. Until it has read a packlet's header, the chunks in that packlet come only from peers.
+- NFSv3 clients on macOS and Linux send multiple outstanding RPCs on one connection and accept replies in any order ([H1](#h1-nfs-clients-and-concurrent-replies)).
+- Opening a stream through local `kleyad` is cheap relative to a WAN round trip, so serialized opens per peer do not limit throughput ([H3](#h3-cost-of-opening-a-stream)).
+- The in-memory cache index takes about 100 bytes for each chunk, or some 30 MB for the default `cache_max_gib` of 20 ([H7](#h7-memory-for-the-cache-index)).
+- Discovery makes two small requests for each packlet, about 262,000 for 1 TiB. Until it has read a packlet's header, the chunks in that packlet come only from peers ([H6](#h6-time-to-discover-packlets)).
 
 **Decisions**
 
@@ -396,10 +484,9 @@ Measure cold sequential, cold random and warm throughput before step 1 and after
 - *No `race` strategy.* **`prefer` with hedging covers the latency case.** Adding `race` waits for measurements that show a need.
 - *`never` is a reader preference, not access control.* **It stops this reader using a source; it does not stop a peer serving others.** Access remains governed by `SpaceGrant`.
 - *One chunk per peer request.* **Keep single-digest `FETCH_CHUNKS` requests for hydration.** Batches would tie the fate of many chunks to one stream and complicate hedging.
+- *The packlet index stays in memory.* **Keep `PACKLET_INDEX_ENTRIES_MAX` at 1,000,000 chunks and rebuild the index after a restart.** That covers about 61 GiB of large files, and less with many small ones. In a larger Space, some chunks cannot be read from S3. Moving the index to the local store is a separate change, to be proposed when a Space comes near that size or if [H6](#h6-time-to-discover-packlets) fails.
 - *Clean break.* **Add fields without version negotiation.** Kleya is pre-release. Unlabelled grants keep their current encoding, but older builds reject labelled grants and configurations with `hydration`, so all members upgrade together.
 
 **Open questions**
 
-- The packlet index holds at most 1,000,000 chunks (`PACKLET_INDEX_ENTRIES_MAX`), today as well as after this change. That is about 61 GiB of large files, and less with many small ones. In a larger Space, some chunks cannot be read from S3. The durability change keeps the local extents of files whose chunks are not indexed, but a restart builds the index anew and can leave out others. Should the index move to the local store, which would also save reading every header again after a restart?
-- The numeric limits are starting values. Should acceptance require a benchmark across LAN, same-region S3 and relayed-peer profiles before they are fixed?
-- The first write to a remote file still hydrates the whole file, now in parallel. Should extent-level copy-on-write follow as a separate change spec?
+- (None at this stage. The [experiments](#experiments) settle what is still unknown.)

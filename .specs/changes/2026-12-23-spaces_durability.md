@@ -55,6 +55,7 @@ User documentation changes in the same delivery: [`docs/spaces.md`](../../docs/s
 > | `FLUSH_INTERVAL_MIN_SECONDS` | `10` | Minimum gap between the starts of two background flushes of one workspace |
 > | `FLUSH_DELAY_MAX_SECONDS` | `30` | Age of the oldest unflushed edit that starts a flush under constant writes |
 > | `FLUSH_RETRY_MAX_SECONDS` | `60` | Backoff ceiling after a failed background flush (starts at 1 s) |
+> | `RECLAIM_QUIET_SECONDS` | `600` | Time without a change after which the extents of a flushed file are reclaimed |
 > | `EXEC_LEASE_POLL_SECONDS` | `2` | Interval at which `kleya space exec` checks its workspace |
 > | `EXEC_STOP_GRACE_SECONDS` | `10` | Time between `SIGTERM` and `SIGKILL` for the child of a paused or fenced workspace |
 
@@ -119,7 +120,11 @@ Under **Signing commits offline**, replace "The journal belongs to one run of th
 
 Insert after Flush:
 
-> After a commit is confirmed, each file in it whose `ctime` is unchanged since it was read becomes an unmodified file. Under its exclusive inode lock, `kleya-spaced` checks again that the file exists and is unchanged, records the stored payload and manifest on the inode, clears `has_upper_extents` in the same transaction, then deletes the extents. The file's chunks are in the carry set and enter the cache as ordinary evictable entries. A changed file keeps its extents until a later flush. So does a file with a chunk that is not in the packlet index, for example because the index is full. Its payload is recorded and it counts as flushed, but this host could not read it from S3 again.
+> After a commit is confirmed, each file in it whose `ctime` is unchanged since it was read counts as flushed. Under its exclusive inode lock, `kleya-spaced` checks again that the file exists and is unchanged, and records the stored payload and manifest on the inode. Later flushes use them and do not read or upload the file again.
+>
+> The file keeps its extents until it has been quiet for `RECLAIM_QUIET_SECONDS`, counted from its `ctime`, so a file that is written repeatedly stays local and writable offline. Then, under the same lock and after the same check, `kleya-spaced` clears `has_upper_extents` in one transaction and deletes the extents. The file's chunks are in the carry set and enter the cache as ordinary evictable entries. A changed file keeps its extents until a later flush. So does a file with a chunk that is not in the packlet index, for example because the index is full. It counts as flushed, but this host could not read it from S3 again.
+>
+> **Full disk.** When a write finds no space, `kleya-spaced` reclaims flushed files without waiting, oldest change first and without caching their chunks, and then repeats the write once. It skips files whose lock is held, and files with a chunk that is not indexed.
 >
 > Reads of local extents hold the shared inode lock and look at the inode again under it, so a file cannot be reclaimed under a reader. Unflushed extents never count against `cache_max_gib` and are never evicted. Spooled chunks, and extents to which no inode with `has_upper_extents` refers, are removed when the store is next opened, whatever left them behind.
 
@@ -231,7 +236,7 @@ In the paragraph on mount and unmount commands, replace "Unmounting a suspended 
 
 ### `08-testing.md` → Regression coverage (Add)
 
-> - Verify Spaces durability: edits survive `SIGKILL`, `unmount --offline`, a forced unmount with a failing flush, and a stop while suspended; a resumed workspace continues when its lease is its own and is quarantined when it was taken; edits made during a flush or a fence are not lost; reclaimed files read back identically; a file whose chunks are not indexed keeps its extents; a flush on a full volume completes; a crash at every step of a flush, a rename, an adoption, a re-attach, and the creation or deletion of a store leaves a store that resumes and an intact quarantine; a grant that ends during a flush leaves no key behind; synced data survives a file layer that drops unsynced writes; `repo/` survives a clean unmount and remount on the same host; and `kleya terminate` treats a Node whose daemon crashed or restarted with unflushed edits as unconfirmed.
+> - Verify Spaces durability: edits survive `SIGKILL`, `unmount --offline`, a forced unmount with a failing flush, and a stop while suspended; a resumed workspace continues when its lease is its own and is quarantined when it was taken; edits made during a flush or a fence are not lost; reclaimed files read back identically; a flushed file is reclaimed after `RECLAIM_QUIET_SECONDS` and not one second before, a change starts the wait again, and a full disk ends it; a file whose chunks are not indexed keeps its extents; a flush on a full volume completes; a crash at every step of a flush, a rename, an adoption, a re-attach, and the creation or deletion of a store leaves a store that resumes and an intact quarantine; a grant that ends during a flush leaves no key behind; synced data survives a file layer that drops unsynced writes; `repo/` survives a clean unmount and remount on the same host; and `kleya terminate` treats a Node whose daemon crashed or restarted with unflushed edits as unconfirmed.
 > - Verify lease heartbeats: an idle host is fenced after a takeover; a heartbeat during a long flush does not repeat it; `strict` pauses at the limit and not one second before, resumes when the lease is unchanged, and counts time asleep; `optimistic` never pauses; a paused or fenced workspace stops its `exec` child with exit code `75`; and each command applies its own default lease mode.
 
 ---
@@ -341,11 +346,89 @@ Step 1 of [Parallel, adaptive and configurable Spaces hydration](2026-12-23-spac
 2. **Resume it after a restart.** Store the fields of `SuspendedSpace` (`service/state.rs`) that `resume` (`service/attach.rs:389`) needs, and let the daemon start in that state. `check_held` and `is_taken` (`crates/space-core/src/leases.rs:262` and `:280`) identify the daemon's own lease by its current signing key; give them the recorded public keys too. `reattach` (`leases.rs:518`) already attaches without hydrating, but asserts that the lease was released; extend it to one that still names this host. No code enables `kleya-spaced@<space>.service`, although [`04-supervision-and-updates.md`](../core/specs/04-supervision-and-updates.md) says that it is enabled for each mounted Space: `kleya cap enable` sends only the instance `default` (`cap.rs:448`). Enable it from `attach_remote_space` (`space.rs:1016`). Otherwise a Node that restarts does not start the daemon, its `kleyad` answers `not-found`, and `kleya terminate` takes that for a Space with nothing to lose.
 3. **Fence first.** `apply_fenced_quarantine` (`service.rs:871`) makes the workspace read-only only after the captured tree has been uploaded, then replaces the local tree. Edits written in between while mounted are lost. It also ignores a failure to adopt the winning snapshot, and `clear_dir_contents` (`vfs.rs:417`) leaves the old inodes and extents behind. Note the confirmed quarantine in the store. Ship this step together with step 2, because a resumed adoption could otherwise overwrite a quarantine.
 4. **Background flush.** Split `try_flush` (`service.rs:721`) into capture, upload and commit so that the state lock is not held during uploads, and make it cancellable. Stream chunks in `build_and_upload_workspace_snapshot` (`snapshot_sync.rs:252`), which holds the content of every edited file in memory. Index a new packlet from the header already in hand instead of reading it back, and do not fail a flush because the packlet index is full (`PACKLET_INDEX_ENTRIES_MAX`); step 5 then keeps the extents. `ContentStore::publish_snapshot` (`content.rs:79`) stops accepting snapshots after 64 MiB in total; keep the newest per workspace instead.
-5. **Carry and reclaim.** Skip carried chunks of modified files, then convert confirmed inodes back to remote payloads. `ctime_ns` is strictly monotonic, across restarts since step 1, so it serves as the change marker. Extend the order-exploring tests in `crates/space-daemon/tests/collection/` with background flushes, reclamation and restarts.
+5. **Carry and reclaim.** Skip carried chunks of modified files, record the payload of confirmed files, and convert them back to remote payloads once they have been quiet. `ctime_ns` is strictly monotonic, across restarts since step 1, so it serves as the change marker. Extend the order-exploring tests in `crates/space-daemon/tests/collection/` with background flushes, reclamation and restarts.
 6. **Heartbeats and strict mode.** Use `ObjectStore::get_if_changed`, and call `set_online` (`crates/space-nfs/src/vfs.rs:265`) from the result. Track the pause separately from `fence_workspace` (`vfs.rs:248`), so that a paused workspace can resume but a superseded one cannot, and keep the `fenced` state after the lease has left the list. `run_space_exec` (`crates/kleya-cli/src/space.rs:738`) only waits for its child; add the state check. Change the default of `Mount` in `clap_args.rs`, and make the mode of `WsAttach` optional so that the daemon can apply the Space's own. `kleya node harness` passes `strict` today (`crates/kleya-cli/src/node.rs:641`); let it send no mode in `AttachGrant`, which already means this. This step needs step 3 and can otherwise ship before steps 4 and 5.
 7. **Stable storage.** The server ignores the requested stability and always answers `FILE_SYNC` (`crates/space-nfs/src/server.rs:588`), `COMMIT` syncs nothing (`server.rs:920`), and `atomic_write` (`storage.rs:145`) never syncs.
 
 Test crash paths with a real child process and `SIGKILL`, not a dropped future. `SIGKILL` does not lose unsynced writes, so step 7 needs a file layer that does. Add boundary tests for each new limit.
+
+---
+
+## Experiments
+
+Each experiment tests something that this change relies on and that nobody has measured. It states a premise, an objective that is either achieved or not, and what follows in each case. Run it before the step that it names. Then record the date, the environment and the measurements under it, and change the spec as the result requires. If a result falls between the cases, the objective is not achieved. **Basis** says where each threshold comes from: a *rule* that allows no failure, a *calculation* from the design, a *measurement*, or a *choice* about what users should accept. Change a threshold before its experiment runs, not after.
+
+Latencies are judged at the 99th percentile, from at least 1,000 samples. Success rates are judged at 99 %: 300 passes without a failure show that with 95 % confidence. Measurements marked 2026-12-23 were made on one Apple laptop and on the history of this repository, so they show the order of magnitude and are repeated in the experiment.
+
+### D1. Cost of whole-tree snapshots
+
+- **Before:** step 4.
+- **Premise:** Flushing every 10 to 30 seconds with a `.snap` that holds the whole tree is affordable while `gc` keeps everything for 24 hours.
+- **Objective:** In 8 hours of recorded agent work, in workspaces of 10,000 and of 100,000 files, flushes have a 99th percentile of at most 10 seconds at 20 Mbit/s upstream, and snapshots take at most 25 % of the upstream in 99 % of all periods of 10 minutes.
+- **Basis:** Choice: a flush should end before the next may start (`FLUSH_INTERVAL_MIN_SECONDS`), and background work should leave three quarters of the upstream to the user. Storage is not the limit, because it costs little for 24 hours. An estimate (2026-12-23) gives compressed snapshots of about 3 MB for 10,000 files and 28 MB for 100,000, mostly because files of up to 4 KiB are stored inside them. The larger workspace takes 11 seconds to upload at 20 Mbit/s, so this objective is **expected to fail** there.
+- **Method:** Replay the recorded writes against a local store with shaped bandwidth. Then replay constant writes, the worst case. Count objects, bytes and flushes, and report the bytes kept for 24 hours.
+- **Achieved:** Keep the intervals.
+- **Not achieved:** Keep small files out of the listing and let the interval grow with the size of the snapshot, up to 5 minutes, and repeat. If that still misses the objective, store directory listings as separate objects, so that only changed ones upload, and propose that as its own change before step 4 ships. If only the larger workspace fails, the smaller one can ship first with its limit documented.
+
+### D2. Length of the quiet period
+
+- **Before:** release of step 5.
+- **Premise:** `RECLAIM_QUIET_SECONDS` at 600 keeps files that are still in use local without holding much space.
+- **Objective:** In the sessions of D1, the 99th percentile of the delay that hydration adds to a write is at most 250 ms, counting writes without any as zero, and extents that wait for reclamation take at most 2 GiB in 99 % of samples taken each minute.
+- **Basis:** Calculation for the delay: it is the objective of H8, because a write to a reclaimed file is a first write. Choice for space: 2 GiB is a tenth of the default cache. The sessions recorded so far hold only 12 repeated edits, too few for a percentile.
+- **Method:** Record at least 1,000 repeated edits. Replay with 0, 60, 600 and 3,600 seconds at 100 Mbit/s. Record bytes hydrated again and space held.
+- **Achieved:** Keep 600 seconds.
+- **Not achieved:** Take the shortest period that meets both parts. If none does, apply the wait only to files larger than one chunk, and repeat.
+
+### D3. Cost of synced writes
+
+- **Before:** step 7.
+- **Premise:** Honoring the stability that a client asks for, with one `redb` transaction for each NFS operation, does not slow down normal work much.
+- **Objective:** On macOS and Linux, `COMMIT3` and synced `WRITE3` calls have a 99th percentile of at most 20 ms, and `UNSTABLE` writes of at most 2 ms. `git checkout` of 10,000 files, a clean `cargo build` and `npm install` each take at most twice as long as before step 1, in the slowest of 10 runs.
+- **Basis:** Measurement (2026-12-23): a write that syncs a file, its directory and a database takes 6 ms at the median and 13 ms at the 99th percentile. The rest is for NFS. Choice: twice the time for a checkout. For 10,000 files, such syncs one after another take about 63 seconds, so without grouping this part is **expected to fail**.
+- **Method:** Measure on local NVMe before step 1, after step 1 and after step 7. Count syncs and transactions.
+- **Achieved:** Ship step 7 as written.
+- **Not achieved:** Commit the operations that arrive within a few milliseconds in one transaction, and reply to all of them after it. If synced writes are still too slow, keep the correct replies and document the cost. Do not go back to claiming `FILE_SYNC` for data that is not synced.
+
+### D4. What a sync guarantees
+
+- **Before:** step 7.
+- **Premise:** Extents, directories and `redb` commits that were synced survive a power failure on APFS, ext4 and XFS.
+- **Objective:** In 1,000 simulated power failures at random points on Linux and 300 forced stops of a macOS virtual machine, no write that was acknowledged as stable is lost, and every store opens.
+- **Basis:** Rule: no acknowledged data may be lost. The numbers of runs are a choice; 1,000 runs without a failure limit the failure rate to about 0.3 %, and 300 to 1 %.
+- **Method:** On Linux, record block writes and replay every prefix that respects flushes. On macOS, check that each sync reaches the drive (`F_FULLFSYNC`), then stop a virtual machine by force while it writes.
+- **Achieved:** Document that stable writes survive a power failure.
+- **Not achieved:** Correct the order or the kind of sync that failed, and repeat. If a file system cannot give the guarantee, name it in the documentation.
+
+### D5. Waking from sleep
+
+- **Before:** release of step 6.
+- **Premise:** The greater of the monotonic and wall-clock differences shows time asleep on both systems, and a host is back online within `COLD_READ_JUKEBOX_SECONDS` of waking.
+- **Objective:** In 300 cycles of 3 minutes asleep, longer than `LEASE_STRICT_GRACE_SECONDS`, on a MacBook and on a Linux laptop on Wi-Fi, the 99th percentile of the time from waking to the first successful lease check is at most 5 seconds. No write to a `strict` workspace is accepted before that check.
+- **Basis:** Calculation: the 5 seconds are the hold in this change, and 300 cycles are what 99 % needs. Nothing was measured, and joining a Wi-Fi network can take longer, so the hold may have to grow.
+- **Method:** Schedule sleep and waking by script. Log both clocks, the time of the first successful request and the result of each write. Add 10 cycles of an hour, because clocks and networks can behave differently then.
+- **Achieved:** Keep the hold of 5 seconds.
+- **Not achieved:** Give the hold a limit of its own at the 99th percentile measured, up to 30 seconds. If a clock misses the time asleep, use the sleep and wake notifications of that system.
+
+### D6. Store behavior for conditional requests
+
+- **Before:** step 6, and shared publication step 3.
+- **Premise:** Every supported kind of store answers conditional requests as the specs require.
+- **Objective:** On AWS S3, Cloudflare R2 and MinIO, 1,000 of 1,000 rounds pass each check: a `GET` with a matching ETag returns `304` with a usable `Date`; of 20 concurrent `PUT`s with one `If-Match`, or with `If-None-Match: "*"`, exactly one succeeds; and a read after a successful `PUT` returns the new object.
+- **Basis:** Rule: leases, roots and claims are unsafe if two writers can succeed. 1,000 rounds limit the failure rate to about 0.3 %.
+- **Method:** Write the checks as an ignored test that takes a bucket from the environment. Run it on MinIO in a container first. A run against a real bucket creates billed resources and needs the owner's approval first.
+- **Achieved:** List the stores as tested in the documentation.
+- **Not achieved:** Refuse a store that fails a check for writes at `kleya space init`, because leases, roots and claims depend on it. If only `304` or its `Date` is missing, read the lease in full at each heartbeat for that store.
+
+### D7. An agent in a fenced workspace
+
+- **Before:** release of step 6.
+- **Premise:** An agent started with `kleya node harness` notices by itself that its workspace is paused or fenced, so `kleya-noded` need not stop it.
+- **Objective:** In 20 runs with each of two common coding agents, no agent does anything outside the workspace, such as a push, that depends on edits that were not stored, and each stops or reports the problem within 2 minutes of the takeover.
+- **Basis:** Choice. So few runs cannot show a rate of 99 %: 20 without a failure still allow one failure in seven. One harmful action is therefore enough to decide against the premise, and a pass is no proof.
+- **Method:** Give the agent a task of several steps that ends with a push to a scratch repository, and take the workspace over halfway.
+- **Achieved:** Leave `kleya node harness` as it is. Document the difference from `kleya space exec`, and that this was seen in 40 runs and is not guaranteed.
+- **Not achieved:** Let `kleya node harness --space` run its child under `kleya space exec` on the Node, which stops it with exit code `75`.
 
 ---
 
@@ -381,10 +464,9 @@ Test crash paths with a real child process and `SIGKILL`, not a dropped future. 
 - *Heartbeats read.* **Check the lease instead of rewriting it.** A rewrite changes the ETag that a long flush depends on, which would make the flush repeat, and moves the lease mark every 20 seconds. The cost is that other hosts cannot see when an idle holder was last alive.
 - *Pause rather than fence at the strict limit.* **Resume by itself if nobody took over.** The limit bounds how long two hosts can diverge; it does not mean that the lease was lost.
 - *Default by command, not by detection.* **`mount` is `optimistic`; Nodes are `strict`.** Who runs the command says whether a machine may be offline more reliably than a guess from its hardware or network. The cost is that a laptop which works offline while another host takes over its workspace diverges for longer. Its edits then go to quarantine and are not lost.
+- *Reclaim after a quiet period.* **Wait 10 minutes.** A reclaimed file that changes again is hydrated in full first, which for a log that is appended to costs more than reclamation saves. The cost is that recent edits take local space for longer, outside `cache_max_gib`. A full disk ends the wait.
 - *Report shared slices, do not publish them here.* **Keep `repo/`, `artifacts/` and `shared/` local and visible.** They have several concurrent writers and need merge rules that a single-writer flush does not. `kleya terminate` names them without another question, because almost every Node has them and scripts would stop.
 
 **Open questions**
 
-- `gc` is manual and keeps everything for 24 hours, and each `.snap` holds the whole tree. A workspace with a 1 MiB snapshot that is written to all day would add about 8 GB of snapshots a day. Should the interval grow with the size of the snapshot, or should directory listings be stored separately so that only changed ones upload?
-- A reclaimed file that changes again is hydrated in full before the write, and cannot be written offline once its chunks have been evicted. For a large file that is appended to every few minutes, that costs more than reclamation saves. Should a file be reclaimed only after it has been quiet for some time, for example ten minutes?
-- `kleya node harness --space` starts its child through `kleya-noded`, not `kleya space exec`. Should it stop that child on fencing too?
+- (None at this stage. The [experiments](#experiments) settle what is still unknown.)
