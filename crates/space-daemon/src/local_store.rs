@@ -3,7 +3,7 @@
 //! | In `<state_dir>/<space>/store/` | Meaning |
 //! |---|---|
 //! | no `store.json` | No store. Anything else there was left by an interrupted creation or deletion |
-//! | `store.json` without a database | The same: no edit was ever made |
+//! | `store.json` without a database | A damaged store, because the database is stored first |
 //! | both, `flushed` is false | Edits or commit attestations may exist here only |
 //! | both, `flushed` is true | Every edit and commit attestation is in the bucket too |
 

@@ -113,7 +113,7 @@ impl SpaceVfs {
         change: impl FnOnce(&mut StoreTx<'_>, &mut StoredInode) -> Result<()>,
     ) -> Result<()> {
         let _guard = self.no_mutation()?;
-        let mut tx = self.store.begin(Room::Reserve)?;
+        let mut tx = self.store.begin(Room::Free)?;
         let Some(mut inode) = tx.inode(lock.ino())? else {
             return Ok(());
         };
