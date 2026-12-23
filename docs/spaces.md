@@ -100,8 +100,8 @@ kleya space mount work --mountpoint ~/work-space --ws main --lease-mode optimist
 ```
 
 `kleya space mount` auto-starts `kleya-spaced serve --space work` if not already running, mints a 24-hour signed `SpaceGrant`, wraps the derived domain subkeys to the daemon's ephemeral `ML-KEM-768` encapsulation key, zeroizes the root key, and mounts the loopback NFSv3 export:
-- **macOS:** `/sbin/mount_nfs -o vers=3,proto=ticotsord,port=<S>,mountport=<S>,locallocks,nobrowse,nosuid,nodev,acregmin=1,acregmax=3,acdirmin=1,acdirmax=3 :/<space>/<token> <mountpoint>`, where `<S>` is a Unix socket that only you can open
-- **Linux:** `mount -t nfs -o vers=3,tcp,port=<P>,mountport=<P>,nolock,local_lock=all,noresvport,noacl,nosuid,nodev,acregmin=1,acregmax=3,acdirmin=1,acdirmax=3 127.0.0.1:/<space>/<token> <mountpoint>` (uses `sudo -n` when non-root)
+- **macOS:** `/sbin/mount_nfs -o vers=3,proto=ticotsord,port=<S>,mountport=<S>,locallocks,nobrowse,nosuid,nodev,acregmin=1,acregmax=3,acdirmin=1,acdirmax=3,nonegnamecache :/<space>/<token> <mountpoint>`, where `<S>` is a Unix socket that only you can open
+- **Linux:** `mount -t nfs -o vers=3,tcp,port=<P>,mountport=<P>,nolock,local_lock=all,noresvport,noacl,nosuid,nodev,acregmin=1,acregmax=3,acdirmin=1,acdirmax=3,lookupcache=positive 127.0.0.1:/<space>/<token> <mountpoint>` (uses `sudo -n` when non-root)
 
 `<token>` is a random value that works for this one mount.
 
@@ -161,7 +161,7 @@ kleya space ws attach work agent-1 --lease-mode optimistic
 kleya space ws list work
 kleya space ws list work --json
 
-# Flush dirty snapshots and release a workspace lease
+# Store the edits and release a workspace lease. The workspace is read-only from then on
 kleya space ws release work agent-1
 
 # Explicitly take over a lease held by a dead or disconnected host (bumps epoch)
@@ -364,6 +364,7 @@ If another host takes over a workspace (`kleya space ws attach <space> <ws> --ta
    ```text
    <mountpoint>/ws/.quarantine/<ws>@epoch-<N>/
    ```
+   Edits made in the moment in which `kleya-spaced` finds the other host are only on this host. Copy them before you unmount the Space.
 3. To recover, inspect your quarantined files, copy or diff what you want into a freshly attached workspace, and clean up once reconciled.
 
 The quarantine always has every file you modified. Files you had not modified are only references to the snapshot you were working from. They are certain to be readable only if your host published its quarantine record within 17 hours of that snapshot being replaced, because [garbage collection](#garbage-collection-unmounting-and-daemon-lifecycle) may remove them later.
@@ -456,7 +457,7 @@ If a stored record or snapshot cannot be read or accepted, `gc` stops with exit 
 - **The flush fails.** The command exits `74`. The Space is no longer mounted, but keeps its leases and your edits. Fix the cause and repeat the command, or run `kleya space mount` again to reach the files.
 - **Another host has taken a workspace.** The command exits `75`. Your version of the workspace is in quarantine. Run `kleya space mount` again to reach it, as described in [recovery](troubleshooting.md#exit-code-75-leasefenced-recovery).
 
-`--force` unmounts a busy directory, stores what it can and discards the rest. Programs that still use the mount get an error. One that has left a file open can hang when it next uses that file: end it with `kill -9`. `--offline` stores nothing and discards every edit that was not flushed before.
+`--force` unmounts a busy directory, stores what it can and discards the rest. **It reports success even if it could not store a workspace.** Edits are stored only when you release a workspace or unmount the Space, so that can lose everything you wrote since you attached it. The same happens if `kleya-spaced` is ended by a signal, such as at shutdown, while the bucket cannot be reached. Use `--force` only after the plain command has failed. Programs that still use the mount get an error. One that has left a file open can hang when it next uses that file: end it with `kill -9`. `--offline` stores nothing and discards every edit that was not flushed before.
 
 ### When the grant expires
 

@@ -29,4 +29,4 @@ pub use mount::{
 };
 pub use server::{NfsServer, NfsServerHandle};
 pub use storage::EncryptedLocalStore;
-pub use vfs::{ChunkHydrator, ColdReadPolicy, OfflineChunkHydrator, SpaceVfs};
+pub use vfs::{ChunkHydrator, ColdReadPolicy, OfflineChunkHydrator, SpaceVfs, Staged};

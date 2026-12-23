@@ -24,6 +24,11 @@ const MOUNTPOINT_LINKS_MAX: usize = 8;
 /// Attribute cache limits, which bound how long a change from elsewhere stays unseen.
 const CACHE_OPTIONS: &str = "acregmin=1,acregmax=3,acdirmin=1,acdirmax=3";
 
+/// Let the kernel ask again for a name that was missing. Workspaces appear while the Space is
+/// mounted, and a file in them must be found as soon as the attach has succeeded.
+const MACOS_MISSING_NAMES: &str = "nonegnamecache";
+const LINUX_MISSING_NAMES: &str = "lookupcache=positive";
+
 /// What to mount, and where.
 #[derive(Debug, Clone, Copy)]
 pub struct MountRequest<'a> {
@@ -57,7 +62,7 @@ pub fn macos_mount_args(socket: &Path, request: MountRequest<'_>) -> Result<Vec<
     };
     let options = format!(
         "vers=3,proto=ticotsord,port={path},mountport={path},locallocks,nobrowse,nosuid,nodev,\
-         {CACHE_OPTIONS}"
+         {CACHE_OPTIONS},{MACOS_MISSING_NAMES}"
     );
     assert!(!options.contains(char::is_whitespace) || path.contains(char::is_whitespace));
     Ok(vec![
@@ -74,7 +79,7 @@ pub fn linux_mount_args(port: u16, request: MountRequest<'_>) -> Vec<String> {
     assert_ne!(port, 0);
     let options = format!(
         "vers=3,tcp,port={port},mountport={port},nolock,local_lock=all,noresvport,noacl,nosuid,\
-         nodev,{CACHE_OPTIONS}"
+         nodev,{CACHE_OPTIONS},{LINUX_MISSING_NAMES}"
     );
     assert!(!options.contains(char::is_whitespace));
     vec![
@@ -395,7 +400,7 @@ mod tests {
                 "-o",
                 "vers=3,proto=ticotsord,port=/tmp/run/nfs/alpha.sock,\
                  mountport=/tmp/run/nfs/alpha.sock,locallocks,nobrowse,nosuid,nodev,\
-                 acregmin=1,acregmax=3,acdirmin=1,acdirmax=3",
+                 acregmin=1,acregmax=3,acdirmin=1,acdirmax=3,nonegnamecache",
                 &format!(":{export}"),
                 "/tmp/mnt/alpha",
             ]
@@ -407,7 +412,8 @@ mod tests {
                 "nfs",
                 "-o",
                 "vers=3,tcp,port=20490,mountport=20490,nolock,local_lock=all,noresvport,noacl,\
-                 nosuid,nodev,acregmin=1,acregmax=3,acdirmin=1,acdirmax=3",
+                 nosuid,nodev,acregmin=1,acregmax=3,acdirmin=1,acdirmax=3,\
+                 lookupcache=positive",
                 &format!("127.0.0.1:{export}"),
                 "/tmp/mnt/alpha",
             ]

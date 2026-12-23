@@ -15,8 +15,8 @@ use crate::{
         put_sealed, read_commit_object, verify_commit_object, CommitRecords, S3CommitRecords,
     },
     snapshot_sync::{
-        build_and_upload_workspace_snapshot, empty_workspace_digest, hydrate_snapshot_into_vfs,
-        materialize_bundle_into_vfs, UploadedSnapshot, WorkspaceFlushParams,
+        build_and_upload_workspace_snapshot, empty_workspace_digest, load_snapshot,
+        UploadedSnapshot, WorkspaceFlushParams,
     },
     store_time::{SigningTime, StoreClock},
 };
@@ -782,7 +782,7 @@ impl SpaceDaemon {
                     return Ok(FlushAttempt::Repeat(err.to_string()));
                 }
                 let epoch = quarantine.fenced_epoch;
-                self.apply_fenced_quarantine(attached, subkeys, &new.bundle, epoch, &winning_lease)
+                self.apply_fenced_quarantine(attached, subkeys, epoch, &winning_lease)
                     .await
                     .map(FlushAttempt::Confirmed)
             }
@@ -884,29 +884,33 @@ impl SpaceDaemon {
         Ok(())
     }
 
+    /// Give up a workspace that another host has taken, and show that host's tree in its place.
+    ///
+    /// The local tree is moved and not built from the quarantined snapshot, so that edits made
+    /// while the flush ran stay readable on this host.
     async fn apply_fenced_quarantine(
         &self,
         attached: &mut AttachedSpace,
         subkeys: &AttachSubkeys,
-        orphaned_bundle: &space_core::merkle::SnapshotBundle,
         fenced_epoch: u64,
         winning: &AcceptedLease,
     ) -> Result<Blake3Digest> {
         let workspace = &winning.lease().workspace;
         attached.vfs.fence_workspace(workspace);
         attached.leases.remove(workspace);
-        let quarantine_dir = format!("ws/.quarantine/{workspace}@epoch-{fenced_epoch}");
-        let _ = materialize_bundle_into_vfs(&attached.vfs, orphaned_bundle, &quarantine_dir);
-        let ws_dir = format!("ws/{workspace}");
-        let _ = hydrate_snapshot_into_vfs(
-            &attached.vfs,
-            &self.mesh,
-            attached.store.as_ref(),
-            &attached.authority(subkeys),
-            winning,
-            &ws_dir,
-        )
-        .await;
+        let (store, authority) = (attached.store.as_ref(), attached.authority(subkeys));
+        let winner = match load_snapshot(&self.mesh, store, &authority, winning).await {
+            Ok(loaded) => Some(loaded.tree),
+            Err(err) => {
+                warn!(%workspace, error = %err, "the other host's tree cannot be shown");
+                None
+            }
+        };
+        let name = format!("{workspace}@epoch-{fenced_epoch}");
+        let moved = attached.vfs.quarantine_workspace(workspace, &name, winner);
+        if let Err(err) = moved {
+            warn!(%workspace, error = %err, "the workspace still shows this host's own tree");
+        }
         self.publish_peer_presence(attached).await;
         Err(SpaceError::LeaseFenced {
             workspace: workspace.to_string(),
@@ -915,14 +919,30 @@ impl SpaceDaemon {
         })
     }
 
+    /// Store the last edits of a workspace and release it. If that fails, it is still held and
+    /// can be written to, unless another host has taken it.
     async fn release_workspace_locked(
         &self,
         attached: &mut AttachedSpace,
         workspace: &WorkspaceName,
     ) -> Result<()> {
-        let final_snapshot = self.flush_workspace_locked(attached, workspace).await?;
-        self.release_flushed(attached, workspace, final_snapshot)
-            .await
+        attached.active_lease(workspace)?;
+        if attached.nfs.is_some() {
+            if let Some(mountpoint) = &attached.mountpoint {
+                self.write_back(mountpoint).await?;
+            }
+        }
+        // The next attach replaces the tree, so no edit may be made that the flush has missed.
+        attached.vfs.release_workspace_lease(workspace);
+        let released = match self.flush_workspace_locked(attached, workspace).await {
+            Ok(snapshot) => self.release_flushed(attached, workspace, snapshot).await,
+            Err(err) => Err(err),
+        };
+        let permitted = attached.grant.allows_workspace_write(workspace);
+        if released.is_err() && permitted && attached.leases.contains_key(workspace) {
+            attached.vfs.activate_workspace_lease(workspace)?;
+        }
+        released
     }
 
     /// Release a workspace whose current tree is stored as `final_snapshot`.

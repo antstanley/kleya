@@ -58,7 +58,7 @@ use std::{
     path::{Path, PathBuf},
     process::Stdio,
     sync::{
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
         Arc,
     },
     time::Duration,
@@ -1181,6 +1181,10 @@ struct OrderedObjectStore {
     lose_lease_reply: AtomicBool,
     /// Writes wait while a test holds this for writing.
     gate: tokio::sync::RwLock<()>,
+    /// Reads of snapshots wait while a test holds this for writing.
+    snapshot_gate: tokio::sync::RwLock<()>,
+    /// Reads of snapshots that have begun.
+    snapshot_reads: AtomicUsize,
 }
 
 impl OrderedObjectStore {
@@ -1191,6 +1195,8 @@ impl OrderedObjectStore {
             slow_packlets: None,
             lose_lease_reply: AtomicBool::new(false),
             gate: tokio::sync::RwLock::new(()),
+            snapshot_gate: tokio::sync::RwLock::new(()),
+            snapshot_reads: AtomicUsize::new(0),
         }
     }
 
@@ -1212,6 +1218,10 @@ impl OrderedObjectStore {
 #[async_trait::async_trait]
 impl ObjectStore for OrderedObjectStore {
     async fn get(&self, key: &str) -> space_core::Result<Option<space_core::ports::ObjectData>> {
+        if key.starts_with("snapshots/") {
+            self.snapshot_reads.fetch_add(1, Ordering::SeqCst);
+            drop(self.snapshot_gate.read().await);
+        }
         self.inner.get(key).await
     }
 

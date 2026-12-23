@@ -25,10 +25,13 @@ use space_core::{
     slices::{route_path, SliceRoute, SpaceIgnore},
     Result, SpaceError,
 };
-use space_nfs::{proto::FType3, storage::StoredInode, ChunkHydrator, SpaceVfs};
+use space_nfs::{proto::FType3, storage::StoredInode, ChunkHydrator, SpaceVfs, Staged};
 use std::collections::{BTreeMap, BTreeSet};
 
 pub use space_core::merkle::{empty_workspace_digest, EMPTY_WORKSPACE_SEED};
+
+/// Mode of the root directory of a workspace, which no snapshot records.
+const WORKSPACE_DIR_MODE: u32 = 0o755;
 
 struct TreeCollector<'a> {
     vfs: &'a SpaceVfs,
@@ -393,101 +396,78 @@ impl<'a> PackletUploads<'a> {
     }
 }
 
-/// Materialize an already-decoded [`SnapshotBundle`] into `SpaceVfs` under `rel_root`
-/// (used both for workspace hydration and `ws/.quarantine/<ws>@epoch-<old>/` preservation).
-pub fn materialize_bundle_into_vfs(
-    vfs: &SpaceVfs,
-    bundle: &SnapshotBundle,
-    rel_root: &str,
-) -> Result<()> {
+/// Stage the tree of an already-decoded [`SnapshotBundle`]. Nobody sees it until it is published.
+pub fn stage_bundle(bundle: &SnapshotBundle) -> Result<Staged> {
     bundle.validate_merkle()?;
-    let _ = vfs.seed_remote_dir(rel_root, 0o755)?;
-    vfs.clear_dir_contents(rel_root)?;
-    populate_dir(vfs, bundle, &bundle.header.root_tree, rel_root, 0)
+    stage_dir(bundle, &bundle.header.root_tree, WORKSPACE_DIR_MODE, 0)
 }
 
-fn populate_dir(
-    vfs: &SpaceVfs,
+fn stage_dir(
     bundle: &SnapshotBundle,
     dir_digest: &Blake3Digest,
-    dir_rel: &str,
+    mode: u32,
     depth: usize,
-) -> Result<()> {
+) -> Result<Staged> {
     if depth > SNAPSHOT_TREE_DEPTH_MAX {
         return Err(SpaceError::Validation {
             reason: format!("snapshot directory depth exceeds bound {SNAPSHOT_TREE_DEPTH_MAX}"),
         });
     }
-    let entries = bundle
-        .directories
-        .get(dir_digest)
-        .ok_or_else(|| SpaceError::Validation {
-            reason: format!("snapshot missing directory {dir_digest}"),
-        })?;
+    let entries = bundle.directories.get(dir_digest);
+    let entries = entries.ok_or_else(|| SpaceError::Validation {
+        reason: format!("snapshot missing directory {dir_digest}"),
+    })?;
+    let mut children = BTreeMap::new();
     for entry in entries {
-        let child_rel = format!("{dir_rel}/{}", entry.name);
-        match &entry.payload {
+        let staged = match &entry.payload {
             InodePayload::Dir { children_blake3 } => {
-                let _ = vfs.seed_remote_dir(&child_rel, entry.mode)?;
-                populate_dir(vfs, bundle, children_blake3, &child_rel, depth + 1)?;
+                stage_dir(bundle, children_blake3, entry.mode, depth + 1)?
             }
-            InodePayload::Symlink { target } => {
-                let _ = vfs.seed_remote_symlink(&child_rel, entry.mode, target)?;
-            }
+            InodePayload::Symlink { target } => Staged::symlink(entry.mode, target.clone())?,
             InodePayload::Inline { .. } | InodePayload::SingleChunk { .. } => {
-                let _ = vfs.seed_remote_file(
-                    &child_rel,
-                    entry.mode,
-                    entry.size,
-                    entry.payload.clone(),
-                    None,
-                    false,
-                )?;
+                Staged::file(entry.mode, entry.size, entry.payload.clone(), None)?
             }
             InodePayload::Chunked { manifest_blake3 } => {
-                let manifest = bundle
-                    .manifests
-                    .get(manifest_blake3)
-                    .cloned()
-                    .ok_or_else(|| SpaceError::Validation {
-                        reason: format!("snapshot missing manifest {manifest_blake3}"),
-                    })?;
-                let _ = vfs.seed_remote_file(
-                    &child_rel,
-                    entry.mode,
-                    entry.size,
-                    entry.payload.clone(),
-                    Some(manifest),
-                    false,
-                )?;
+                let manifest = bundle.manifests.get(manifest_blake3).cloned();
+                let manifest = manifest.ok_or_else(|| SpaceError::Validation {
+                    reason: format!("snapshot missing manifest {manifest_blake3}"),
+                })?;
+                let payload = entry.payload.clone();
+                Staged::file(entry.mode, entry.size, payload, Some(manifest))?
             }
-        }
+        };
+        children.insert(entry.name.clone(), staged);
     }
-    Ok(())
+    assert_eq!(children.len(), entries.len());
+    Ok(Staged::dir(mode, children))
 }
 
-/// Fetch, decrypt, verify, and sparsely materialize the snapshot of `lease` into `SpaceVfs` at
-/// `rel_root`.
+/// The stored tree of a workspace, which is not served yet.
+pub struct LoadedSnapshot {
+    /// The complete tree.
+    pub tree: Staged,
+    /// Digests of all chunks that the snapshot names. They are the carry set of a workspace that
+    /// has just been attached.
+    pub chunks: BTreeSet<Blake3Digest>,
+}
+
+/// Fetch, decrypt and verify the snapshot of `lease`, and stage its tree.
 ///
 /// Peers and the store are equal sources of the bytes: what counts is that they have the digest
 /// named by an accepted lease and that the header matches that lease.
-///
-/// Returns the digests of all chunks the snapshot names, which are the carry set of a workspace
-/// that has just been attached.
-pub async fn hydrate_snapshot_into_vfs(
-    vfs: &SpaceVfs,
+pub async fn load_snapshot(
     mesh: &Mesh,
     store: &dyn ObjectStore,
     authority: &RecordAuthority<'_>,
     lease: &AcceptedLease,
-    rel_root: &str,
-) -> Result<BTreeSet<Blake3Digest>> {
-    let _ = vfs.seed_remote_dir(rel_root, 0o755)?;
+) -> Result<LoadedSnapshot> {
     let named = lease.snapshot();
     let snap_digest = named.digest();
     if *snap_digest == empty_workspace_digest() {
-        vfs.clear_dir_contents(rel_root)?;
-        return Ok(BTreeSet::new());
+        return Ok(LoadedSnapshot {
+            tree: Staged::dir(WORKSPACE_DIR_MODE, BTreeMap::new()),
+            chunks: BTreeSet::new(),
+        });
     }
 
     let mut snap_bytes = None;
@@ -507,8 +487,10 @@ pub async fn hydrate_snapshot_into_vfs(
         });
     };
     let bundle = open_named_snapshot(authority, &named, None, &bytes)?;
-    materialize_bundle_into_vfs(vfs, &bundle, rel_root)?;
-    Ok(bundle.chunk_digests())
+    Ok(LoadedSnapshot {
+        tree: stage_bundle(&bundle)?,
+        chunks: bundle.chunk_digests(),
+    })
 }
 
 /// Decode a snapshot after checking its digest and its header against the record that names it.

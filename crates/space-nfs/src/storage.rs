@@ -13,6 +13,7 @@ use space_core::{
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs,
+    ops::Range,
     path::{Path, PathBuf},
     sync::{
         atomic::{AtomicU64, Ordering},
@@ -102,6 +103,17 @@ impl StoredInode {
     }
 }
 
+/// Objects that are stored and deleted in one step.
+#[derive(Debug, Default)]
+pub struct ObjectChanges {
+    /// Inodes to store.
+    pub inodes: Vec<StoredInode>,
+    /// Directory entries to store, by the inode number of the directory.
+    pub dirents: Vec<(u64, BTreeMap<String, u64>)>,
+    /// Inodes to delete, with their directory entries if they are directories.
+    pub removed: Vec<u64>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct LruRecord {
     last_access_seq: u64,
@@ -155,6 +167,16 @@ fn atomic_write(path: &Path, bytes: &[u8], tmp_id: u64) -> Result<()> {
         return Err(SpaceError::Io(err));
     }
     Ok(())
+}
+
+fn seal_inode(key: &LocalKey, inode: &StoredInode) -> Result<Vec<u8>> {
+    let aad = format!("redb:inode:{}", inode.ino);
+    seal_local_blob(&key.bytes, aad.as_bytes(), &canonical_cbor(inode)?)
+}
+
+fn seal_dirents(key: &LocalKey, dir_ino: u64, entries: &BTreeMap<String, u64>) -> Result<Vec<u8>> {
+    let aad = format!("redb:dir:{dir_ino}");
+    seal_local_blob(&key.bytes, aad.as_bytes(), &canonical_cbor(entries)?)
 }
 
 /// Ensure that all tables exist, in one write transaction.
@@ -321,9 +343,42 @@ impl EncryptedLocalStore {
 
     /// Allocate and persist the next unique dynamic inode number.
     pub fn alloc_ino(&self) -> Result<u64> {
-        let ino = self.next_ino.fetch_add(1, Ordering::SeqCst);
-        self.put_meta("next_ino", &(ino + 1).to_be_bytes())?;
-        Ok(ino)
+        Ok(self.alloc_inos(1)?.start)
+    }
+
+    /// Allocate and persist `count` inode numbers, which are never given out again.
+    pub fn alloc_inos(&self, count: u64) -> Result<Range<u64>> {
+        assert!(count > 0);
+        let first = self.next_ino.fetch_add(count, Ordering::SeqCst);
+        let end = first + count;
+        self.put_meta("next_ino", &end.to_be_bytes())?;
+        Ok(first..end)
+    }
+
+    /// Store and delete `changes` in one transaction. If it fails, nothing has changed.
+    pub fn apply(&self, changes: &ObjectChanges) -> Result<()> {
+        let key = self.key()?;
+        let tx = self.db.begin_write().map_err(map_redb)?;
+        {
+            let mut inodes = tx.open_table(INODES_TABLE).map_err(map_redb)?;
+            let mut dirents = tx.open_table(DIRENTS_TABLE).map_err(map_redb)?;
+            for ino in &changes.removed {
+                assert_ne!(*ino, ROOT_INO);
+                let _ = inodes.remove(ino).map_err(map_redb)?;
+                let _ = dirents.remove(ino).map_err(map_redb)?;
+            }
+            for inode in &changes.inodes {
+                let sealed = seal_inode(&key, inode)?;
+                inodes
+                    .insert(inode.ino, sealed.as_slice())
+                    .map_err(map_redb)?;
+            }
+            for (ino, entries) in &changes.dirents {
+                let sealed = seal_dirents(&key, *ino, entries)?;
+                dirents.insert(ino, sealed.as_slice()).map_err(map_redb)?;
+            }
+        }
+        tx.commit().map_err(map_redb)
     }
 
     /// Store an AEAD-sealed metadata value in `redb`.
@@ -406,9 +461,7 @@ impl EncryptedLocalStore {
     /// Persist an AEAD-sealed [`StoredInode`] into `redb`.
     pub fn put_inode(&self, inode: &StoredInode) -> Result<()> {
         let key = self.key()?;
-        let cbor = canonical_cbor(inode)?;
-        let aad = format!("redb:inode:{}", inode.ino);
-        let sealed = seal_local_blob(&key.bytes, aad.as_bytes(), &cbor)?;
+        let sealed = seal_inode(&key, inode)?;
         let tx = self.db.begin_write().map_err(map_redb)?;
         {
             let mut tbl = tx.open_table(INODES_TABLE).map_err(map_redb)?;
@@ -466,9 +519,7 @@ impl EncryptedLocalStore {
     /// Encrypt and persist the directory entry map for `parent_ino`.
     pub fn put_dirents(&self, parent_ino: u64, entries: &BTreeMap<String, u64>) -> Result<()> {
         let key = self.key()?;
-        let cbor = canonical_cbor(entries)?;
-        let aad = format!("redb:dir:{parent_ino}");
-        let sealed = seal_local_blob(&key.bytes, aad.as_bytes(), &cbor)?;
+        let sealed = seal_dirents(&key, parent_ino, entries)?;
         let tx = self.db.begin_write().map_err(map_redb)?;
         {
             let mut tbl = tx.open_table(DIRENTS_TABLE).map_err(map_redb)?;

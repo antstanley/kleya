@@ -13,7 +13,7 @@ use space_nfs::{
     NfsServerHandle,
 };
 use std::{io, path::Path, time::Duration};
-use tokio::time::{timeout_at, Instant};
+use tokio::time::{timeout, Instant};
 use tracing::{info, warn};
 
 const UNMOUNT_LIMIT: Duration = Duration::from_secs(OS_UNMOUNT_TIMEOUT_SECONDS);
@@ -218,14 +218,24 @@ impl SpaceDaemon {
     /// Step 1. Both parts share one limit.
     async fn write_back_and_unmount(&self, mountpoint: &Path) -> Result<()> {
         let deadline = Instant::now() + UNMOUNT_LIMIT;
-        let written = timeout_at(deadline, self.options.os_mounts.write_back(mountpoint)).await;
-        written.map_err(|_| unmount_timed_out())??;
+        self.write_back(mountpoint).await?;
         let left = deadline.saturating_duration_since(Instant::now());
         if left.is_zero() {
             return Err(unmount_timed_out());
         }
         let os_mounts = &self.options.os_mounts;
         os_mounts.unmount(mountpoint, false, left).await
+    }
+
+    /// Have the kernel send what programs have written to `mountpoint`.
+    pub(super) async fn write_back(&self, mountpoint: &Path) -> Result<()> {
+        let written = timeout(UNMOUNT_LIMIT, self.options.os_mounts.write_back(mountpoint)).await;
+        written.map_err(|_| {
+            SpaceError::Io(io::Error::new(
+                io::ErrorKind::TimedOut,
+                format!("the mount was not written back within {OS_UNMOUNT_TIMEOUT_SECONDS} s"),
+            ))
+        })?
     }
 
     /// Force the unmount, and log if even that fails.
