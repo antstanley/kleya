@@ -4,11 +4,15 @@ use super::*;
 use space_core::{
     authority::{QUARANTINE_AAD, SLICE_ROOT_AAD},
     crypto::sign_slice_root,
-    limits::{GC_RETENTION_SECONDS, GIT_LOCK_RENEW_SECONDS, RECOVER_READS_MAX},
+    limits::{
+        GC_RETENTION_SECONDS, GIT_LOCK_RENEW_SECONDS, GIT_LOCK_TTL_SECONDS,
+        RECORD_PUT_TIMEOUT_SECONDS, RECOVER_READS_MAX,
+    },
     model::QuarantineRecord,
 };
-use space_daemon::service::error_code;
-use std::time::Duration;
+use space_daemon::{limits::ACCESS_READ_TIMEOUT, service::error_code};
+use std::sync::atomic::{AtomicBool, Ordering};
+use tokio::sync::Semaphore;
 
 /// Part of an error that says that a stored object is the problem.
 const RECOVER_HINT: &str = "Check the Space with `kleya space recover alpha`";
@@ -481,6 +485,301 @@ async fn the_lock_is_kept_during_a_request_that_outlasts_it() {
         assert!(matches!(refused, SpaceError::Conflict { .. }), "{refused}");
         assert!(line.count(Op::Put, s3_keys::git_lock()) >= 10, "{op:?}");
     }
+}
+
+/// Let only one request of `line` go on at a time, as requests of one client wait for each other
+/// while one of them loads new credentials. The first `op` below `prefix` takes longer than the
+/// lock may go without a renewal.
+fn share_one_turn(lab: &Lab, line: &Line, op: Op, prefix: &'static str) {
+    let (turns, clock) = (Arc::new(Semaphore::new(1)), Arc::clone(&lab.clock));
+    let slow = Mutex::new(true);
+    line.before_each(move |request| {
+        let (turns, clock) = (Arc::clone(&turns), Arc::clone(&clock));
+        let slow = request.is(op, prefix) && std::mem::take(&mut *slow.lock().unwrap());
+        async move {
+            let _turn = turns.acquire().await.unwrap();
+            if slow {
+                tokio::time::sleep(Duration::from_secs(GIT_LOCK_RENEW_SECONDS + 1)).await;
+                clock.advance(GIT_LOCK_RENEW_SECONDS + 1);
+            }
+            Act::Go
+        }
+    });
+}
+
+/// How often the lock was written: once to take it, at each renewal, and once to release it.
+fn lock_writes(line: &Line) -> usize {
+    line.count(Op::Put, s3_keys::git_lock())
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_renewal_may_wait_for_the_request_that_it_runs_beside() {
+    let mut stuck = Vec::new();
+    for (op, prefix, seed) in [
+        (Op::List, "packlets/", 0xBD),
+        (Op::Range, "packlets/", 0xBE),
+        (Op::Delete, "snapshots/", 0xBF),
+    ] {
+        let lab = Lab::new(seed).await;
+        put_garbage(&lab, 1).await;
+        lab.clock.advance(2 * DAY);
+        let line = lab.line();
+        share_one_turn(&lab, &line, op, prefix);
+        let limit = Duration::from_secs(HOUR);
+        let Ok(collected) = tokio::time::timeout(limit, lab.gc_over(&line, false)).await else {
+            stuck.push(op);
+            continue;
+        };
+        assert_eq!(collected.unwrap().deleted, 2, "{op:?}");
+        assert_eq!(lock_writes(&line), 3, "{op:?}");
+    }
+    assert_eq!(stuck, [], "collections that never ended");
+}
+
+/// A repair stores the new lease while it holds the lock.
+#[tokio::test(start_paused = true)]
+async fn a_renewal_may_wait_for_the_lease_that_a_repair_stores() {
+    let lab = Lab::new(0xC0).await;
+    let bytes = content(1);
+    let kept = [("a.bin", &*bytes)];
+    let mark = LeaseMark {
+        epoch: 1,
+        updated_at: lab.clock.now_unix(),
+        root_snapshot: lab.put_snapshot(&lab.draft(1, &kept)).await,
+    };
+    let options = Options {
+        mark: Some(mark),
+        accept_loss: false,
+    };
+    let (line, plan) = (lab.line(), lab.plan(options).await.confirmed());
+    share_one_turn(&lab, &line, Op::Put, "leases/");
+    let repair = lab.ask_over(&line, lab.operator.path(), options, Some(plan));
+    let repaired = tokio::time::timeout(Duration::from_secs(HOUR), repair).await;
+    let repaired = repaired.expect("the repair never ended").unwrap();
+    assert_eq!(into_recovered(repaired).1, mark.root_snapshot);
+    assert_eq!(lock_writes(&line), 3);
+}
+
+/// The store has the renewed lock before the worker learns of it. If the worker did not wait for
+/// that, it would take its own lock for that of a successor.
+#[tokio::test(start_paused = true)]
+async fn a_renewal_is_completed_if_the_request_beside_it_ends_first() {
+    let lab = Lab::new(0xC1).await;
+    put_garbage(&lab, 1).await;
+    lab.clock.advance(2 * DAY);
+    let line = lab.line();
+    let renewals = Mutex::new(0);
+    line.before_each(move |request| {
+        let mut act = Act::Go;
+        if request.is(Op::List, "packlets/") {
+            act = Act::AnswerAfter(GIT_LOCK_RENEW_SECONDS + 1);
+        } else if request.is(Op::Put, s3_keys::git_lock()) {
+            let mut writes = renewals.lock().unwrap();
+            *writes += 1;
+            if *writes == 2 {
+                act = Act::AnswerAfter(2 * GIT_LOCK_RENEW_SECONDS);
+            }
+        }
+        async move { act }
+    });
+    let started = tokio::time::Instant::now();
+    assert_eq!(lab.gc_over(&line, false).await.unwrap().deleted, 2);
+    // The renewal began after five seconds and took ten. It is due again after that.
+    let took = Duration::from_secs(3 * GIT_LOCK_RENEW_SECONDS);
+    assert_eq!(started.elapsed(), took);
+    assert_eq!(lock_writes(&line), 4);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_request_that_is_never_answered_ends_with_the_lock() {
+    let lab = Lab::new(0xC2).await;
+    put_garbage(&lab, 1).await;
+    lab.clock.advance(2 * DAY);
+    let (line, disk) = (lab.line(), Arc::clone(&lab.disk));
+    line.before_each(move |request| {
+        let disk = Arc::clone(&disk);
+        async move {
+            if request.is(Op::List, "packlets/") {
+                let any = PutCondition::Unconditional;
+                let successor = b"lock of a successor".to_vec();
+                disk.put(s3_keys::git_lock(), successor, any).await.unwrap();
+                std::future::pending::<()>().await;
+            }
+            Act::Go
+        }
+    });
+    let started = tokio::time::Instant::now();
+    let err = lab.gc_over(&line, false).await.unwrap_err();
+    assert!(
+        matches!(err, SpaceError::GcStopped { deleted: 0, .. }),
+        "{err}"
+    );
+    let renewed_after = Duration::from_secs(GIT_LOCK_RENEW_SECONDS);
+    assert_eq!(started.elapsed(), renewed_after);
+}
+
+/// The age of the last renewal counts, and not how long the request takes.
+#[tokio::test(start_paused = true)]
+async fn a_request_that_begins_late_does_not_put_off_the_renewal() {
+    let lab = Lab::new(0xC9).await;
+    put_garbage(&lab, 1).await;
+    lab.clock.advance(2 * DAY);
+    let line = lab.line();
+    let renewed_at = Arc::new(Mutex::new(Vec::new()));
+    let seen = Arc::clone(&renewed_at);
+    line.before_each(move |request| {
+        if request.is(Op::Put, s3_keys::git_lock()) {
+            seen.lock().unwrap().push(tokio::time::Instant::now());
+        }
+        let wait = match request.op {
+            Op::Get if request.key == s3_keys::git_refs_snap() => GIT_LOCK_RENEW_SECONDS - 1,
+            Op::List if request.key == "packlets/" => GIT_LOCK_RENEW_SECONDS,
+            _ => 0,
+        };
+        async move {
+            tokio::time::sleep(Duration::from_secs(wait)).await;
+            Act::Go
+        }
+    });
+    assert_eq!(lab.gc_over(&line, false).await.unwrap().deleted, 2);
+    let written = renewed_at.lock().unwrap().clone();
+    assert_eq!(written.len(), 3);
+    let renewed_after = Duration::from_secs(GIT_LOCK_RENEW_SECONDS);
+    assert_eq!(written[1] - written[0], renewed_after);
+}
+
+/// Neither the request nor the renewal beside it gets an answer, as on a dead connection.
+#[tokio::test(start_paused = true)]
+async fn a_store_that_stops_answering_ends_a_collection() {
+    for (op, prefix, seed) in [
+        (Op::List, "packlets/", 0xC3),
+        (Op::Range, "packlets/", 0xC4),
+        (Op::Delete, "snapshots/", 0xC5),
+    ] {
+        let lab = Lab::new(seed).await;
+        put_garbage(&lab, 1).await;
+        lab.clock.advance(2 * DAY);
+        let line = lab.line();
+        let dead = Arc::new(AtomicBool::new(false));
+        line.before_each(move |request| {
+            if request.is(op, prefix) {
+                dead.store(true, Ordering::SeqCst);
+            }
+            let dead = dead.load(Ordering::SeqCst);
+            async move {
+                if dead {
+                    std::future::pending::<()>().await;
+                }
+                Act::Go
+            }
+        });
+        let started = tokio::time::Instant::now();
+        let collected = tokio::time::timeout(Duration::from_secs(HOUR), lab.gc_over(&line, false));
+        let err = collected.await.expect("it never ended").unwrap_err();
+        assert!(
+            matches!(err, SpaceError::GcStopped { deleted: 0, .. }),
+            "{err}"
+        );
+        assert!(err.to_string().contains("no answer within 60 s"), "{err}");
+        // One renewal, one more before a deletion is sent again, and the release. Afterwards the
+        // worker looks for a newer access record that would explain the failure.
+        let limit = GIT_LOCK_RENEW_SECONDS + 3 * RECORD_PUT_TIMEOUT_SECONDS;
+        let limit = Duration::from_secs(limit) + ACCESS_READ_TIMEOUT;
+        assert!(started.elapsed() <= limit, "{op:?}");
+    }
+}
+
+/// A deletion and the renewal beside it are both held up in this host until the lock has ended.
+#[tokio::test(start_paused = true)]
+async fn a_deletion_does_not_go_out_after_the_lock_has_ended() {
+    for (taken_over, seed) in [(true, 0xC6), (false, 0xC7)] {
+        let lab = Lab::new(seed).await;
+        let garbage = put_garbage(&lab, 1).await;
+        lab.clock.advance(2 * DAY);
+        let (line, disk) = (lab.line(), Arc::clone(&lab.disk));
+        let held_until = Mutex::new(None);
+        line.before_each(move |request| {
+            let mut until = held_until.lock().unwrap();
+            if request.is(Op::Delete, "") && until.is_none() {
+                let now = tokio::time::Instant::now();
+                let ends = now + Duration::from_secs(GIT_LOCK_TTL_SECONDS);
+                *until = Some(ends + Duration::from_secs(GIT_LOCK_RENEW_SECONDS));
+                let disk = Arc::clone(&disk);
+                tokio::spawn(async move {
+                    tokio::time::sleep_until(ends).await;
+                    if taken_over {
+                        let any = PutCondition::Unconditional;
+                        let successor = b"lock of a successor".to_vec();
+                        disk.put(s3_keys::git_lock(), successor, any).await.unwrap();
+                    }
+                });
+            }
+            let until = *until;
+            async move {
+                if let Some(until) = until {
+                    tokio::time::sleep_until(until).await;
+                }
+                Act::Go
+            }
+        });
+        let collected = lab.gc_over(&line, false).await;
+        if !taken_over {
+            assert_eq!(collected.unwrap().deleted, 2);
+            continue;
+        }
+        let err = collected.unwrap_err();
+        assert!(
+            matches!(err, SpaceError::GcStopped { deleted: 0, .. }),
+            "{err}"
+        );
+        for key in &garbage {
+            assert!(lab.disk.get(key).await.unwrap().is_some(), "{key} is gone");
+        }
+        let lock = lab.disk.get(s3_keys::git_lock()).await.unwrap().unwrap();
+        assert_eq!(lock.bytes, b"lock of a successor");
+    }
+}
+
+/// A `PUT` is not abandoned when the lock is lost, but it does not go on forever.
+#[tokio::test(start_paused = true)]
+async fn a_snapshot_that_is_never_stored_ends_a_repair() {
+    let lab = Lab::new(0xC8).await;
+    let (first, second) = (content(1), content(2));
+    let both = [("a.bin", &*first), ("b.bin", &*second)];
+    let mark = LeaseMark {
+        epoch: 1,
+        updated_at: lab.clock.now_unix(),
+        root_snapshot: lab.put_snapshot(&lab.draft(1, &both)).await,
+    };
+    let lost = lab.packlet_with(&first).await;
+    lab.delete(&lost).await;
+    let options = Options {
+        mark: Some(mark),
+        accept_loss: true,
+    };
+    let plan = lab.plan(options).await;
+    assert_eq!(plan.lost_files, ["a.bin"]);
+    let (line, disk) = (lab.line(), Arc::clone(&lab.disk));
+    line.before_each(move |request| {
+        let disk = Arc::clone(&disk);
+        async move {
+            if request.is(Op::Put, "snapshots/") {
+                let any = PutCondition::Unconditional;
+                let successor = b"lock of a successor".to_vec();
+                disk.put(s3_keys::git_lock(), successor, any).await.unwrap();
+                std::future::pending::<()>().await;
+            }
+            Act::Go
+        }
+    });
+    let started = tokio::time::Instant::now();
+    let repair = lab.ask_over(&line, lab.operator.path(), options, Some(plan.confirmed()));
+    let repaired = tokio::time::timeout(Duration::from_secs(HOUR), repair).await;
+    let err = repaired.expect("the repair never ended").unwrap_err();
+    assert!(matches!(err, SpaceError::Storage { .. }), "{err}");
+    let limit = GIT_LOCK_RENEW_SECONDS + RECORD_PUT_TIMEOUT_SECONDS;
+    assert_eq!(started.elapsed(), Duration::from_secs(limit));
+    assert_eq!(line.count(Op::Put, "leases/"), 0);
 }
 
 #[tokio::test(start_paused = true)]

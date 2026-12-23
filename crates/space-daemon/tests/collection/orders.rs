@@ -7,12 +7,16 @@ use space_core::{
     crypto::sign_workspace_lease, limits::FLUSH_COMMIT_SECONDS_MAX, model::worker::PlanSource,
     ports::LeaseMarkStore as _,
 };
-use space_daemon::{lease_marks::LeaseMarksFile, service::error_code};
+use space_daemon::{lease_marks::LeaseMarksFile, limits::ACCESS_READ_TIMEOUT, service::error_code};
 use std::{
     sync::atomic::{AtomicBool, AtomicUsize, Ordering},
+    task::Poll,
     time::Duration,
 };
-use tokio::{sync::Semaphore, task::JoinHandle};
+use tokio::{sync::Semaphore, task::JoinHandle, time::Instant};
+
+/// Time after which a request that was let through must have gone on, also on a busy machine.
+const NEGLECT: Duration = Duration::from_secs(5);
 
 /// `SplitMix64`, so that a failing seed can be run again.
 pub(super) struct Random(pub(super) u64);
@@ -36,7 +40,45 @@ pub(super) struct Gate {
     permits: Semaphore,
     waiting: AtomicUsize,
     passed: AtomicUsize,
+    delays: Mutex<Delays>,
     pub(super) cut: AtomicBool,
+}
+
+/// What the requests of a line went through at its gate, in real time.
+struct Delays {
+    /// When requests were let through last.
+    opened: Instant,
+    /// How long they were held back, all together.
+    held: Duration,
+    /// Whether someone has given up on one that was held back.
+    abandoned: bool,
+    /// Whether one was let through and nobody went on with it.
+    neglected: bool,
+}
+
+/// A request that a gate holds back. It may also end because nobody waits for it any more.
+struct Held<'a> {
+    gate: &'a Gate,
+    since: Instant,
+    passed: bool,
+}
+
+impl Drop for Held<'_> {
+    fn drop(&mut self) {
+        let mut delays = self.gate.delays.lock().unwrap();
+        delays.held += self.since.elapsed();
+        if !self.passed {
+            // Its permit, if it had one, has just gone back.
+            let had_permit = self.gate.permits.available_permits() > 0;
+            delays.neglected |= had_permit && delays.opened.elapsed() >= NEGLECT;
+            delays.abandoned = true;
+        }
+        drop(delays);
+        self.gate.waiting.fetch_sub(1, Ordering::SeqCst);
+        if self.passed {
+            self.gate.passed.fetch_add(1, Ordering::SeqCst);
+        }
+    }
 }
 
 impl Gate {
@@ -45,21 +87,87 @@ impl Gate {
             permits: Semaphore::new(0),
             waiting: AtomicUsize::new(0),
             passed: AtomicUsize::new(0),
+            delays: Mutex::new(Delays {
+                opened: Instant::now(),
+                held: Duration::ZERO,
+                abandoned: false,
+                neglected: false,
+            }),
             cut: AtomicBool::new(false),
         })
     }
 
     pub(super) async fn pass(&self) -> Act {
         self.waiting.fetch_add(1, Ordering::SeqCst);
+        let mut held = Held {
+            gate: self,
+            since: Instant::now(),
+            passed: false,
+        };
         self.permits.acquire().await.unwrap().forget();
-        self.waiting.fetch_sub(1, Ordering::SeqCst);
-        self.passed.fetch_add(1, Ordering::SeqCst);
+        held.passed = true;
+        drop(held);
         if self.cut.load(Ordering::SeqCst) {
             Act::Fail
         } else {
             Act::Go
         }
     }
+
+    fn open(&self, count: usize) {
+        self.delays.lock().unwrap().opened = Instant::now();
+        self.permits.add_permits(count);
+    }
+
+    /// Whether `err` only says that a request was held back for longer than a daemon waits for the
+    /// store. That limit is in real time, which passes quickly on a busy machine.
+    ///
+    /// It is a defect if the gate did not hold requests back for that long, or if the request was
+    /// let through and the daemon did not go on with it.
+    pub(super) fn outlasted(&self, err: &SpaceError) -> bool {
+        let SpaceError::Storage { source, .. } = err else {
+            return false;
+        };
+        let cause = source.downcast_ref::<std::io::Error>();
+        let timed_out = cause.is_some_and(|err| err.kind() == std::io::ErrorKind::TimedOut);
+        let delays = self.delays.lock().unwrap();
+        let held_long = delays.held >= ACCESS_READ_TIMEOUT / 2;
+        timed_out && held_long && delays.abandoned && !delays.neglected
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn only_a_request_that_the_gate_held_back_for_long_may_time_out() {
+    use std::io::ErrorKind::TimedOut;
+    let late = || SpaceError::storage("test", std::io::Error::from(TimedOut));
+    let long = ACCESS_READ_TIMEOUT;
+    for (held, let_through, excused) in [
+        (long, false, true),
+        (NEGLECT, false, false),
+        // What this test is for: a daemon that waits for something else meanwhile.
+        (long, true, false),
+    ] {
+        let gate = Gate::new();
+        let mut request = Box::pin(gate.pass());
+        assert!(poll_once(request.as_mut()).await.is_none());
+        if let_through {
+            gate.open(1);
+        }
+        tokio::time::advance(held).await;
+        assert!(!gate.outlasted(&late()), "nobody has given up yet");
+        drop(request);
+        assert_eq!(gate.outlasted(&late()), excused, "{held:?} {let_through}");
+        let cut = SpaceError::storage("test", std::io::Error::other("cut"));
+        assert!(!gate.outlasted(&cut));
+    }
+}
+
+async fn poll_once<T>(mut future: Pin<&mut impl Future<Output = T>>) -> Option<T> {
+    std::future::poll_fn(|cx| match future.as_mut().poll(cx) {
+        Poll::Ready(done) => Poll::Ready(Some(done)),
+        Poll::Pending => Poll::Ready(None),
+    })
+    .await
 }
 
 /// Something that goes on in the background, one request at a time.
@@ -72,7 +180,7 @@ impl<T> Paused<T> {
     /// Allow `count` requests and wait until the next one is held back or the task has ended.
     pub(super) async fn advance(&self, count: usize) {
         let target = self.gate.passed.load(Ordering::SeqCst) + count;
-        self.gate.permits.add_permits(count);
+        self.gate.open(count);
         let held = || {
             self.gate.passed.load(Ordering::SeqCst) >= target
                 && self.gate.waiting.load(Ordering::SeqCst) > 0
@@ -83,7 +191,7 @@ impl<T> Paused<T> {
     }
 
     pub(super) async fn finish(self) -> T {
-        self.gate.permits.add_permits(1 << 20);
+        self.gate.open(1 << 20);
         self.task.await.unwrap()
     }
 }
@@ -238,6 +346,7 @@ impl World {
             flush.advance(1).await;
             self.assert_committed_is_complete().await;
         }
+        let gate = Arc::clone(&flush.gate);
         let result = flush.finish().await;
         self.hosts[host].line.clear();
         self.log.push(format!("flush {host} ended {result:?}"));
@@ -271,6 +380,7 @@ impl World {
                 | SpaceError::RecordTimeRejected { .. }
                 | SpaceError::Conflict { .. },
             ) => {}
+            Err(err) if gate.outlasted(&err) => {}
             Err(err) => panic!("{err} after {}", self.history()),
         }
     }
@@ -342,6 +452,7 @@ impl World {
 
     async fn end_collection(&mut self) {
         if let Some(collection) = self.collection.take() {
+            let gate = Arc::clone(&collection.gate);
             match collection.finish().await {
                 Ok(collected) => {
                     self.tally.deleted += collected.deleted;
@@ -355,6 +466,7 @@ impl World {
                             | SpaceError::GrantExpired { .. }
                             | SpaceError::Conflict { .. }
                     );
+                    let stopped = stopped || gate.outlasted(&err);
                     assert!(stopped, "{err} after {}", self.history());
                     self.log.push(format!("{err}"));
                 }

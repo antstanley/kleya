@@ -37,6 +37,7 @@ use std::{
     path::Path,
     pin::Pin,
     sync::{Arc, Mutex},
+    time::Duration,
 };
 use tempfile::TempDir;
 
@@ -85,6 +86,8 @@ enum Act {
     Fail,
     /// It takes effect, but its answer is lost.
     LoseAnswer,
+    /// It takes effect at once, and its answer comes after this many seconds.
+    AnswerAfter(u64),
 }
 
 type Step = Pin<Box<dyn Future<Output = Act> + Send>>;
@@ -167,6 +170,11 @@ impl Line {
             Act::Go => request.await,
             Act::Fail => Err(cut()),
             Act::LoseAnswer => request.await.and(Err(cut())),
+            Act::AnswerAfter(seconds) => {
+                let answer = request.await;
+                tokio::time::sleep(Duration::from_secs(seconds)).await;
+                answer
+            }
         }
     }
 }

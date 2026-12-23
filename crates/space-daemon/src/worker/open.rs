@@ -2,7 +2,7 @@
 //! whether the keys in the request are the current ones, and then the manifest.
 
 use crate::{
-    access::judge_stored,
+    access::{in_time, judge_stored},
     lease_marks::{JointMarks, LeaseMarksFile},
     records::{read_manifest, StoredManifest},
     recover::RecoverContext,
@@ -172,7 +172,8 @@ impl<'a> OpenedSpace<'a> {
     /// Answer `access-changed` in place of a refusal if a newer access record explains it and
     /// the request has changed nothing.
     ///
-    /// The refusal stands if the record cannot be read now.
+    /// The refusal stands if the record cannot be read now. A store that has stopped answering
+    /// must not keep it from the operator.
     pub(super) async fn explain(&self, outcome: Result<WorkerResponse>) -> Result<WorkerResponse> {
         let refused = match &outcome {
             Err(_) | Ok(WorkerResponse::RecoverPlan(_)) => true,
@@ -182,7 +183,8 @@ impl<'a> OpenedSpace<'a> {
         if !refused || self.store.has_changed() {
             return outcome;
         }
-        let Ok(stored) = read_access(&self.store, self.config, self.subkeys).await else {
+        let read = read_access(&self.store, self.config, self.subkeys);
+        let Ok(stored) = in_time(read).await else {
             return outcome;
         };
         let current = stored.record().map_or(KeyId::FIRST, VerifiedAccess::key_id);
