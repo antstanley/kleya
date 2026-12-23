@@ -40,8 +40,12 @@ pub const BINARY_PUSH_ACCEPT_SECONDS_MAX: u64 = 30;
 pub const BINARY_PUSH_BODY_SECONDS_MAX: u64 = 900;
 /// Controller: a push in all, from its frame to the Node's answer.
 pub const BINARY_PUSH_EXCHANGE_SECONDS_MAX: u64 = 1_020;
-/// Node: one `systemctl` call.
+/// Node: one `systemctl` call that changes a unit.
 pub const UNIT_COMMAND_SECONDS_MAX: u64 = 30;
+/// Node: one `systemctl` call that asks for the state of a unit.
+pub const UNIT_STATE_SECONDS_MAX: u64 = 5;
+/// Node: what is read of each output stream of one `systemctl` call.
+pub const UNIT_OUTPUT_BYTES_MAX: u64 = 4_096;
 /// Node: one run of a staged `kleyad` that must print its revision.
 pub const CORE_UPDATE_REVISION_CHECK_SECONDS_MAX: u64 = 20;
 /// Node: time a pushed `kleyad` has to be confirmed by its controller.

@@ -46,7 +46,7 @@ pub(crate) fn failure(reason: impl Into<String>) -> Error {
 }
 
 /// Run `work` until `deadline`. Work that is only done at the deadline itself is too late.
-async fn until<T>(deadline: Instant, work: impl Future<Output = T>) -> Option<T> {
+pub(crate) async fn until<T>(deadline: Instant, work: impl Future<Output = T>) -> Option<T> {
     tokio::select! {
         biased;
         () = tokio::time::sleep_until(deadline) => None,

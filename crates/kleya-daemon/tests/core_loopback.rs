@@ -70,6 +70,9 @@ impl UnitController for NoopUnits {
     async fn restart(&self, _cap: &CapabilityName, _inst: &str) -> Result<()> {
         Ok(())
     }
+    async fn is_running(&self, _cap: &CapabilityName, _inst: &str) -> Result<bool> {
+        Ok(true)
+    }
     async fn enable(&self, _cap: &CapabilityName, _inst: &str) -> Result<()> {
         Ok(())
     }
@@ -1320,6 +1323,9 @@ impl UnitController for HeldUnits {
             self.release.notified().await;
         }
         Ok(())
+    }
+    async fn is_running(&self, _cap: &CapabilityName, _inst: &str) -> Result<bool> {
+        Ok(true)
     }
     async fn enable(&self, _cap: &CapabilityName, _inst: &str) -> Result<()> {
         Ok(())

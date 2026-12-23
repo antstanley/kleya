@@ -22,6 +22,7 @@ Every EC2 instance launched by `kleya-node-aws` enforces:
 - **SSH disabled:** First-boot user-data masks `ssh.service`, `ssh.socket`, `sshd.service`, and `sshd.socket`, verifies zero listeners on TCP port 22 via `/usr/local/libexec/kleya-check-ssh`, and never creates or attaches EC2 key pairs.
 - **Idempotent launches & tagging:** Uses the 64-hex `launch_nonce` as the EC2 `ClientToken` and tags every instance with `Name=<name>`, `kleya:managed=true`, and `kleya:transport=iroh`. `kleya terminate` refuses to terminate unmanaged instances (exit `9`).
 - **Independent systemd units:** Installs binaries to `/opt/kleya/bin/` (symlinked at `/usr/local/bin/kleya`) and enables `kleyad.service`, `kleya-noded.service`, and (when `"spaces"` is enabled) `kleya-spaced@.service` + `nfs-utils`. `kleyad.service` is limited to half of the instance's memory and restarts if it exceeds it.
+- **Restart rule:** Installs `/etc/sudoers.d/90-kleya-restart`, which lets `kleyad` restart capability services after an update and [nothing else](#letting-kleyad-restart-services).
 
 ### Pinning Linux release artifacts
 
@@ -238,6 +239,7 @@ kleya connect dev
 
 - Foreground `connect`, `node exec`, and `node harness` return the remote child's exit code directly.
 - Pipe-mode `exec` and `harness` compress stdin, stdout, and stderr with zstd (fastest level, max 8 MiB decoder window). On multi-gigabit links or incompressible binary streams, set `KLEYA_NO_COMPRESSION=1` to bypass zstd.
+- Pipe mode carries stdout and stderr apart. If you send both to one file or terminal, lines of one may appear earlier or later among those of the other than the program wrote them. To keep the order, join them on the Node (`sh -c 'make 2>&1'`) or use `--pty`.
 - PTY sessions and interactive shells are not compressed and require a local TTY. Disconnecting stops attached foreground programs.
 
 ## External terminals (`TerminalAdapter`)
@@ -335,6 +337,37 @@ If a Space on the Node does not confirm that its edits are stored, `kleya termin
 - **The wait.** The Node restarts into the new `kleyad`, and `kleya` waits up to four minutes for it to return. A new `kleyad` that its controller does not reach within two and a half minutes is replaced by the previous one, as is one that stops earlier.
 - **Hand-started daemons.** The rollback ends the process and leaves the restart to a supervisor. Run `kleyad` under systemd or launchd before you update a Node on which you started it by hand. Otherwise a failed update leaves it stopped until you start it again. On launched Nodes `kleyad.service` also restores the previous binary when the new one exits before its probation ends. Without such a hook, a `kleyad.pending` file beside `kleyad` marks a new binary that stopped by itself: move `kleyad.previous` back over `kleyad` and delete `kleyad.pending`.
 - **Older Nodes.** A Node whose `kleyad` cannot complete the handshake of this `kleya` cannot be updated remotely. Relaunch it, or replace `kleyad` on the host.
+
+### Letting `kleyad` restart services
+
+`kleyad` does not run as root. After it has replaced a capability's binary on a Linux Node, it restarts the service with `sudo -n -- /usr/bin/systemctl restart -- kleya-noded.service`. Nodes that you launch have a sudo rule for this. It allows `ec2-user` to restart services named `kleya-<capability>d` or `kleya-<capability>d@<instance>`. It does not allow `kleyad.service`, any other service, or any other action. sudo tells accounts apart and not programs, so your jobs on the Node, which run as the same account, can restart these services too.
+
+If the restart fails, `kleyad` puts the previous binary back, restarts the service with it, and reports whether the service runs.
+
+You need to act only on these hosts:
+
+- **A Node launched before this rule existed.** On the stock Amazon Linux 2023 image `ec2-user` may use sudo without a password, which is enough, and `kleya node update` works as soon as it has brought the new `kleyad`. If you have removed that right, launch the Node again or add the rule.
+- **A Linux host that you set up yourself**, with `kleyad` as a system service under an account without passwordless sudo. Add the rule.
+
+To add it, run this on the host as a user with sudo rights. It needs sudo 1.9.10 or later (`sudo -V`):
+
+```bash
+account=ec2-user   # the account that runs kleyad
+rule=$(mktemp)
+printf '%s ALL=(root) NOPASSWD: /usr/bin/systemctl %s\n' "$account" \
+  '^restart -- kleya-[a-z][a-z0-9-]{0,31}d(@[a-z0-9][a-z0-9-]{0,62})?[.]service$' >"$rule"
+sudo visudo -cf "$rule" &&
+  sudo install -m 0440 -o root -g root "$rule" /etc/sudoers.d/90-kleya-restart
+rm -f "$rule"
+```
+
+Check it as the account that runs `kleyad`. This restarts nothing, and prints the command if it is allowed:
+
+```bash
+sudo -n -l /usr/bin/systemctl restart -- kleya-noded.service
+```
+
+`kleyad` cannot enable or disable services on a launched Node. `kleya cap enable nodes --node HANDLE` works because `kleya-noded.service` is enabled at launch, and `spaces` needs only its binary on the Node. `kleya cap disable --node` fails with exit `74` and names the command to run on the Node, or for `spaces` the units of its Spaces.
 
 ### Revoking a Node
 

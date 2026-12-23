@@ -2,7 +2,8 @@
 //!
 //! Installs `/opt/kleya/bin/{kleyad,kleya-noded,kleya}`, optional
 //! `kleya-enroll-aws` (for `--enrollment secret`), optional `kleya-spaced` +
-//! `nfs-utils` (when `"spaces"` is enabled), masks OpenSSH units, and enables
+//! `nfs-utils` (when `"spaces"` is enabled), masks OpenSSH units, installs the
+//! sudo rule with which `kleyad` restarts capability units, and enables
 //! independent systemd units (`kleyad.service`, `kleya-noded.service`, and
 //! optional `kleya-spaced@.service`).
 
@@ -293,6 +294,8 @@ case "$(uname -m)" in
         out.push_str("dnf install -y nfs-utils\n");
     }
     append_restore_hooks(&mut out);
+    out.push('\n');
+    out.push_str(kleya_bootstrap_assets::RESTART_RULE_INSTALL);
     let _ = writeln!(
         out,
         "\ncat >/etc/kleya/kleyad.json <<'KLEYAD_CONFIG'\n{kleyad_json}\nKLEYAD_CONFIG\nchmod 0644 /etc/kleya/kleyad.json"
@@ -369,7 +372,7 @@ pub fn render_encoded_user_data(spec: &NodeLaunchSpec, cfg: &AwsProviderConfig) 
 mod tests {
     use super::*;
     use crate::config::ReleaseArtifacts;
-    use kleya_core::model::market::MarketKind;
+    use kleya_core::{limits::USER_DATA_BASE64_BYTES_MAX, model::market::MarketKind};
     use serde_json::json;
 
     fn sample_pin(name: &str, scheme: &str) -> ArtifactPin {
@@ -434,6 +437,14 @@ mod tests {
         assert!(script.contains("\nRuntimeDirectoryPreserve=restart\n"));
         assert!(script.contains("systemctl start --no-block kleyad.service kleya-noded.service"));
 
+        // The rule is checked and in place before kleyad starts, for the account it runs as.
+        let rule = script.find("\nec2-user ALL=(root) NOPASSWD: /usr/bin/systemctl ^restart ");
+        let checked = script.find("\nvisudo -cqf \"$work/restart-rule\"\n");
+        let installed = script.find("/etc/sudoers.d/90-kleya-restart\n");
+        let started = script.find("\nsystemctl start --no-block kleyad.service");
+        assert!(rule.is_some() && rule < checked && checked < installed && installed < started);
+        assert!(script.contains("\nUser=ec2-user\n") && !script.contains("\nNoNewPrivileges="));
+
         // Verify it fits within AWS 16 KiB gzipped user-data limit even with ghostty enabled.
         let mut with_ghostty = cfg;
         with_ghostty.install_ghostty_terminfo = true;
@@ -461,6 +472,15 @@ mod tests {
         assert_eq!(script.matches("\nMemoryMax=50%\n").count(), 1);
         assert!(script.contains("\nRuntimeDirectoryPreserve=restart\n"));
         assert!(render_encoded_user_data(&spec, &cfg).is_ok());
+
+        // The largest script, for both architectures, leaves 4 KiB of the limit.
+        let mut largest = cfg.clone();
+        largest.install_ghostty_terminfo = true;
+        largest.install_dev_tools = true;
+        largest.artifacts.x86_64.clone_from(&cfg.artifacts.arm64);
+        let encoded = render_encoded_user_data(&spec, &largest).unwrap();
+        let spare = USER_DATA_BASE64_BYTES_MAX - encoded.len();
+        assert!(spare >= 4 * 1024 * 4 / 3, "{spare} base64 bytes to spare");
 
         let install_only = render_install_section(&spec, &cfg, true, true).unwrap();
         insta::assert_snapshot!("install_secret_nodes_and_spaces", install_only);
