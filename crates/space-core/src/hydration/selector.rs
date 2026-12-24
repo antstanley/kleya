@@ -1,11 +1,12 @@
 //! All sources of one reader: their rank, their limits, and who waits for them.
 
 use super::{
+    flight::Answer,
     hedge::HedgeBudget,
     outcomes::{Cost, Outcome, Outcomes},
 };
 use crate::{
-    limits::HYDRATION_EXPLORE_INTERVAL,
+    limits::{HYDRATION_EXPLORE_INTERVAL, HYDRATION_EXPLORE_INTERVAL_UNKNOWN},
     model::{
         ChunkSourceId, HydrationPolicy, HydrationSourceStatus, HydrationStrategy, ReaderIdentity,
         SiteLabel, SourceUse,
@@ -31,6 +32,8 @@ struct SourceState {
     /// Attempts that may run now. Between 1 and what the rules allow.
     limit: u32,
     inflight: u32,
+    /// Whether one of these attempts is only there to try the source out.
+    is_probed: bool,
     hits: u64,
     misses: u64,
     failures: u64,
@@ -46,6 +49,7 @@ impl SourceState {
             outcomes: Outcomes::default(),
             limit: used.max_concurrency,
             inflight: 0,
+            is_probed: false,
             hits: 0,
             misses: 0,
             failures: 0,
@@ -170,29 +174,99 @@ impl Selector {
         ranked.into_iter().map(|(.., id)| id).collect()
     }
 
-    /// The one of `ranked` with the fewest outcomes. If several have as few, the last of them,
-    /// because reads tell least about it.
-    pub(super) fn least_known(
-        &self,
-        now: Duration,
-        ranked: &[ChunkSourceId],
-    ) -> Option<ChunkSourceId> {
-        let known = |id: &&ChunkSourceId| self.sources.get(id).map(|at| at.outcomes.len(now));
-        ranked.iter().rev().min_by_key(known).copied()
+    /// Count a prefetch flight. Returns a source to try out with its chunk, beside the flight, so
+    /// that a source which is not the best one can become it. The place is taken, and
+    /// [`Selector::probed`] gives it back.
+    ///
+    /// That is the source with the fewest outcomes for one flight in
+    /// [`HYDRATION_EXPLORE_INTERVAL`], or in [`HYDRATION_EXPLORE_INTERVAL_UNKNOWN`] as long as it
+    /// has too few to be ranked. Each source is tried out with one chunk at a time.
+    pub fn probe(&mut self, now: Duration, in_index: bool) -> Option<ChunkSourceId> {
+        self.prefetch_flights += 1;
+        let mut useful = self.eligible();
+        useful.retain(|id| !self.is_fallback(id));
+        let best = *self.rank(now, &useful).first()?;
+        let others = self.sources.iter_mut().filter(|(id, state)| {
+            useful.contains(id)
+                && **id != best
+                && (in_index || **id != ChunkSourceId::S3)
+                && !state.is_probed
+                && state.inflight < state.limit
+        });
+        let (id, state) = others.min_by_key(|(_, state)| state.outcomes.len(now))?;
+        let interval = if state.outcomes.cost(now) == Cost::Unknown {
+            HYDRATION_EXPLORE_INTERVAL_UNKNOWN
+        } else {
+            HYDRATION_EXPLORE_INTERVAL
+        };
+        if !self.prefetch_flights.is_multiple_of(interval) {
+            return None;
+        }
+        state.is_probed = true;
+        state.inflight += 1;
+        Some(*id)
     }
 
-    /// Count a prefetch flight. Returns whether it is one of those that try out a source.
-    pub(super) fn count_prefetch(&mut self) -> bool {
-        self.prefetch_flights += 1;
-        self.prefetch_flights
-            .is_multiple_of(HYDRATION_EXPLORE_INTERVAL)
+    /// Note how the source from [`Selector::probe`] has answered after `latency`, or `None` if the
+    /// attempt was given up.
+    pub fn probed(
+        &mut self,
+        now: Duration,
+        id: &ChunkSourceId,
+        latency: Duration,
+        answer: Option<Answer>,
+    ) {
+        if let Some(state) = self.sources.get_mut(id) {
+            assert!(state.is_probed);
+            state.is_probed = false;
+        }
+        let outcome = answer.and_then(|answer| match answer {
+            Answer::Chunk => Some(Outcome::Hit(latency)),
+            Answer::Missing => Some(Outcome::Miss),
+            Answer::Failed | Answer::TimedOut => Some(Outcome::Failure),
+            Answer::PackletGone => None,
+        });
+        self.end(now, id, outcome);
+        if answer == Some(Answer::TimedOut) {
+            self.slow_down(id);
+        }
+    }
+
+    /// Whether to ask `other` rather than to wait at `turn` for a place at `best`. That is so if it
+    /// is likely to answer sooner, or if nothing is known about either.
+    pub(super) fn is_worth(
+        &self,
+        now: Duration,
+        best: &ChunkSourceId,
+        other: &ChunkSourceId,
+        turn: Turn,
+    ) -> bool {
+        let (Some(best_state), Some(other)) = (self.sources.get(best), self.sources.get(other))
+        else {
+            return false;
+        };
+        match (best_state.outcomes.cost(now), other.outcomes.cost(now)) {
+            (Cost::Known(best_cost), Cost::Known(cost)) => {
+                // As many as the limit are answered in the time of one.
+                let ahead = u32::try_from(self.ahead(best, turn)).unwrap_or(u32::MAX);
+                let queue = best_cost.saturating_mul(ahead.saturating_add(1)) / best_state.limit;
+                !other.outcomes.is_cooling(now) && cost <= best_cost.saturating_add(queue)
+            }
+            (Cost::Known(_), _) => false,
+            _ => true,
+        }
+    }
+
+    /// Flights that want a place at `id` and have waited longer than the one at `turn`.
+    fn ahead(&self, id: &ChunkSourceId, turn: Turn) -> usize {
+        let ahead = self.waiting.range(..turn);
+        ahead.filter(|(_, wanted)| wanted.contains(id)).count()
     }
 
     /// Whether the flight at `turn` may ask `id` now: places that are free belong to those who
     /// have waited longer.
     pub(super) fn has_place(&self, id: &ChunkSourceId, turn: Turn) -> bool {
-        let ahead = self.waiting.range(..turn);
-        let ahead = ahead.filter(|(_, wanted)| wanted.contains(id)).count();
+        let ahead = self.ahead(id, turn);
         self.sources.get(id).is_some_and(|state| {
             let free = state.limit.saturating_sub(state.inflight);
             ahead < usize::try_from(free).unwrap_or(usize::MAX)

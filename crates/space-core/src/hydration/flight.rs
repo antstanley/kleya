@@ -64,9 +64,10 @@ pub struct FlightPlan {
     lanes: usize,
     /// When to hedge. `None` if that was decided already.
     hedge_at: Option<Duration>,
+    /// Until when somebody waits for a place at the best source, though a worse one has a place.
+    patient_until: Option<Duration>,
     turn: Turn,
     is_foreground: bool,
-    explores: bool,
     is_locating: bool,
     s3_losses: u32,
 }
@@ -75,20 +76,17 @@ impl FlightPlan {
     /// Plan a flight over the sources that are connected now.
     #[must_use]
     pub fn new(selector: &mut Selector, is_foreground: bool) -> Self {
-        let explores = if is_foreground {
+        if is_foreground {
             selector.budget.count_flight();
-            false
-        } else {
-            selector.count_prefetch()
-        };
+        }
         Self {
             left: selector.eligible(),
             running: Vec::new(),
             lanes: 1,
             hedge_at: None,
+            patient_until: None,
             turn: selector.next_turn(!is_foreground),
             is_foreground,
-            explores,
             is_locating: false,
             s3_losses: 0,
         }
@@ -100,7 +98,6 @@ impl FlightPlan {
             return;
         }
         self.is_foreground = true;
-        self.explores = false;
         selector.budget.count_flight();
         selector.wait_at(self.turn, BTreeSet::new());
         self.turn.is_prefetch = false;
@@ -118,7 +115,7 @@ impl FlightPlan {
             }
         }
         if self.running.is_empty() {
-            return self.wait_for_source(selector, in_index);
+            return self.wait_for_source(now, selector, in_index);
         }
         match self.hedge_at {
             Some(at) if now < at => Step::Wait(Some(at)),
@@ -139,17 +136,24 @@ impl FlightPlan {
         }
     }
 
-    fn choose(&self, now: Duration, selector: &Selector, in_index: bool) -> Option<ChunkSourceId> {
-        let mut free = self.candidates(selector);
-        free.retain(|id| {
-            (in_index || *id != ChunkSourceId::S3) && selector.has_place(id, self.turn)
-        });
-        let ranked = selector.rank(now, &free);
-        let first = ranked.first().copied()?;
-        if self.explores && !selector.is_fallback(&first) {
-            return selector.least_known(now, &ranked);
+    /// The sources that are good enough to be asked now, the best first, whether or not they have
+    /// a place. A source other than the best one has to be worth it, unless the flight has already
+    /// waited for long.
+    fn acceptable(&self, now: Duration, selector: &Selector, in_index: bool) -> Vec<ChunkSourceId> {
+        let mut known = self.candidates(selector);
+        known.retain(|id| in_index || *id != ChunkSourceId::S3);
+        let mut ranked = selector.rank(now, &known);
+        let is_late = self.patient_until.is_some_and(|until| now >= until);
+        if let (Some(best), true) = (ranked.first().copied(), self.running.is_empty() && !is_late) {
+            ranked.retain(|id| *id == best || selector.is_worth(now, &best, id, self.turn));
         }
-        Some(first)
+        ranked
+    }
+
+    fn choose(&self, now: Duration, selector: &Selector, in_index: bool) -> Option<ChunkSourceId> {
+        let acceptable = self.acceptable(now, selector, in_index);
+        let mut acceptable = acceptable.into_iter();
+        acceptable.find(|id| selector.has_place(id, self.turn))
     }
 
     fn ask(
@@ -163,7 +167,7 @@ impl FlightPlan {
         assert!(was_left);
         selector.wait_at(self.turn, BTreeSet::new());
         selector.begin(&source);
-        self.explores = false;
+        self.patient_until = None;
         // S3 is only asked for a chunk that is in the index, so the search is over.
         self.is_locating &= source != ChunkSourceId::S3;
         self.running.push(Attempt {
@@ -178,19 +182,22 @@ impl FlightPlan {
     }
 
     /// Nothing runs, and no source can be asked now.
-    fn wait_for_source(&mut self, selector: &mut Selector, in_index: bool) -> Step {
-        let mut wanted = self.candidates(selector);
-        if wanted.is_empty() {
+    fn wait_for_source(&mut self, now: Duration, selector: &mut Selector, in_index: bool) -> Step {
+        let candidates = self.candidates(selector);
+        if candidates.is_empty() {
             assert!(self.left.is_empty() && !self.is_locating);
             return Step::End;
         }
-        let is_unknown = !in_index && wanted.remove(&ChunkSourceId::S3);
-        selector.wait_at(self.turn, wanted);
-        if is_unknown && !self.is_locating {
+        let wanted = self.acceptable(now, selector, in_index);
+        if let (true, None, Some(best)) = (self.is_foreground, self.patient_until, wanted.first()) {
+            self.patient_until = Some(now + selector.hedge_delay(now, best));
+        }
+        selector.wait_at(self.turn, wanted.into_iter().collect());
+        if !in_index && candidates.contains(&ChunkSourceId::S3) && !self.is_locating {
             self.is_locating = true;
             return Step::Locate;
         }
-        Step::Wait(None)
+        Step::Wait(self.patient_until.filter(|until| now < *until))
     }
 
     /// The attempt that runs is slow. Ask another source as well, if one can be asked.
@@ -231,11 +238,10 @@ impl FlightPlan {
         source: ChunkSourceId,
         answer: Answer,
     ) {
-        let running = self.running.iter();
-        let Some(index) = running.enumerate().find(|(_, at)| at.source == source) else {
+        let Some(index) = self.running.iter().position(|at| at.source == source) else {
             return;
         };
-        let ended = self.running.remove(index.0);
+        let ended = self.running.remove(index);
         if self.lanes == 1 {
             self.hedge_at = None;
         }

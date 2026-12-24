@@ -216,8 +216,10 @@ pub const HYDRATION_HIT_RATE_FLOOR: u32 = 64;
 pub const HYDRATION_FAILURES_MAX: u32 = 3;
 /// How long it ranks last, in seconds.
 pub const HYDRATION_COOLDOWN_SECONDS: u64 = 5;
-/// One in this many prefetch flights begins with the source that has the fewest outcomes.
+/// One in this many prefetch flights also tries out the source that has the fewest outcomes.
 pub const HYDRATION_EXPLORE_INTERVAL: u64 = 16;
+/// The same for a source with too few outcomes to be ranked.
+pub const HYDRATION_EXPLORE_INTERVAL_UNKNOWN: u64 = 4;
 /// Shortest wait for a source before another is asked as well, in milliseconds.
 pub const HEDGE_DELAY_MIN_MS: u64 = 10;
 /// Wait for a source without enough outcomes before another is asked as well, in milliseconds.

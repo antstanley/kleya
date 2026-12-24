@@ -136,6 +136,7 @@ impl MeshHydrator {
         let mut s3 = self.s3.write().unwrap_or_else(PoisonError::into_inner);
         if let Some(previous) = std::mem::replace(&mut *s3, next) {
             previous.discovery.stop();
+            self.selection.stop_probes();
         }
     }
 

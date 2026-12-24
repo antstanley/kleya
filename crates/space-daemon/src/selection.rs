@@ -27,7 +27,7 @@ use std::{
     task::Poll,
     time::Duration,
 };
-use tokio::{sync::watch, time::Instant};
+use tokio::{sync::watch, task::JoinSet, time::Instant};
 use tracing::{debug, warn};
 
 /// What a source says about a chunk.
@@ -66,24 +66,14 @@ pub type Sources = BTreeMap<ChunkSourceId, Arc<dyn ChunkSource>>;
 type Pending<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
 /// The [`Selector`] of this host, and a signal for the flights that wait for a place.
-pub struct Selection {
+struct Shared {
     selector: Mutex<Selector>,
     /// Changes whenever a place may have become free.
     places: watch::Sender<()>,
     origin: Instant,
 }
 
-impl Selection {
-    /// Start without any outcome.
-    #[must_use]
-    pub fn new(policy: HydrationPolicy, reader: ReaderIdentity) -> Self {
-        Self {
-            selector: Mutex::new(Selector::new(policy, reader)),
-            places: watch::channel(()).0,
-            origin: Instant::now(),
-        }
-    }
-
+impl Shared {
     fn now(&self) -> Duration {
         self.origin.elapsed()
     }
@@ -91,11 +81,41 @@ impl Selection {
     fn selector(&self) -> MutexGuard<'_, Selector> {
         lock(&self.selector)
     }
+}
+
+/// What the flights of this host know about its sources, and the attempts that find out more.
+pub struct Selection {
+    shared: Arc<Shared>,
+    /// Attempts beside a flight, at most one for each source. Dropping this ends them.
+    probes: Mutex<JoinSet<()>>,
+}
+
+impl Selection {
+    /// Start without any outcome.
+    #[must_use]
+    pub fn new(policy: HydrationPolicy, reader: ReaderIdentity) -> Self {
+        Self {
+            shared: Arc::new(Shared {
+                selector: Mutex::new(Selector::new(policy, reader)),
+                places: watch::channel(()).0,
+                origin: Instant::now(),
+            }),
+            probes: Mutex::default(),
+        }
+    }
+
+    fn now(&self) -> Duration {
+        self.shared.now()
+    }
+
+    fn selector(&self) -> MutexGuard<'_, Selector> {
+        self.shared.selector()
+    }
 
     /// Apply other rules, or another label of this host. Outcomes and counters stay.
     pub fn configure(&self, policy: HydrationPolicy, reader: ReaderIdentity) {
         self.selector().configure(policy, reader);
-        self.places.send_replace(());
+        self.shared.places.send_replace(());
     }
 
     /// Say which sources can be reached now, each peer with the label in its verified grant.
@@ -137,8 +157,11 @@ impl Selection {
         intent: &FetchIntent,
     ) -> Result<Option<Vec<u8>>> {
         let is_foreground = intent.is_foreground();
+        if !is_foreground {
+            self.probe(sources, digest);
+        }
         let flight = Flight {
-            selection: self,
+            selection: &self.shared,
             sources,
             digest,
             plan: FlightPlan::new(&mut self.selector(), is_foreground),
@@ -148,6 +171,68 @@ impl Selection {
             packlet_gone: false,
         };
         flight.run(intent, is_foreground).await
+    }
+
+    /// Sometimes also ask a source that is not the best one for the chunk of a prefetch flight.
+    /// Only the time it takes is of use, so nobody waits for it.
+    fn probe(&self, sources: &Sources, digest: &Blake3Digest) {
+        let now = self.now();
+        let store = sources.get(&ChunkSourceId::S3);
+        let in_index = store.is_some_and(|store| store.knows(digest));
+        let Some(id) = self.selector().probe(now, in_index) else {
+            return;
+        };
+        let probe = Probe {
+            shared: Arc::clone(&self.shared),
+            id,
+            began: now,
+            answer: None,
+        };
+        let (source, digest) = (sources.get(&id).cloned(), *digest);
+        let mut probes = lock(&self.probes);
+        while probes.try_join_next().is_some() {}
+        probes.spawn(async move {
+            if let Some(source) = source {
+                probe.run(source.as_ref(), &digest).await;
+            }
+        });
+    }
+
+    /// End every attempt that no flight waits for, because its source must not be used any more.
+    pub fn stop_probes(&self) {
+        lock(&self.probes).abort_all();
+    }
+}
+
+/// An attempt that tries out a source. Dropping it gives its place back.
+struct Probe {
+    shared: Arc<Shared>,
+    id: ChunkSourceId,
+    began: Duration,
+    answer: Option<Answer>,
+}
+
+impl Probe {
+    async fn run(mut self, source: &dyn ChunkSource, digest: &Blake3Digest) {
+        let reply = tokio::time::timeout(ATTEMPT_TIMEOUT, source.ask(digest)).await;
+        self.answer = Some(match reply {
+            Ok(Ok(Reply::Chunk(bytes))) if Blake3Digest::hash(&bytes) == *digest => Answer::Chunk,
+            Ok(Ok(Reply::Missing)) => Answer::Missing,
+            Ok(Ok(Reply::PackletGone)) => Answer::PackletGone,
+            Ok(Ok(Reply::Chunk(_)) | Err(_)) => Answer::Failed,
+            Err(_) => Answer::TimedOut,
+        });
+    }
+}
+
+impl Drop for Probe {
+    fn drop(&mut self) {
+        let now = self.shared.now();
+        let latency = now.saturating_sub(self.began);
+        let mut selector = self.shared.selector();
+        selector.probed(now, &self.id, latency, self.answer);
+        drop(selector);
+        self.shared.places.send_replace(());
     }
 }
 
@@ -164,7 +249,7 @@ enum Event {
 }
 
 struct Flight<'a> {
-    selection: &'a Selection,
+    selection: &'a Shared,
     sources: &'a Sources,
     digest: &'a Blake3Digest,
     plan: FlightPlan,
