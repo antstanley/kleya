@@ -22,8 +22,8 @@ use space_core::{
     authority::{open_record, COMMIT_SIG_AAD, GIT_LOCK_AAD, LEASE_AAD},
     crypto::{
         derive_route_key, s3_keys, seal_attach_subkeys, seal_credentials, sign_snapshot_header,
-        sign_space_grant, sign_space_manifest, sign_workspace_lease, AttachSubkeys,
-        HybridSigningKeyPair, SpaceDomainKeys,
+        sign_space_grant, sign_space_grant_at, sign_space_manifest, sign_workspace_lease,
+        AttachSubkeys, HybridSigningKeyPair, SpaceDomainKeys,
     },
     fakes::{first_access, FakeClock, InMemoryObjectStore},
     limits::{GC_RETENTION_SECONDS, IPC_VERSION_V1},
@@ -32,7 +32,7 @@ use space_core::{
         worker::{RecoveredSource, WorkerLockAuthority, WorkerRequest, WorkerResponse},
         AuthorIdentity, Blake3Digest, CommitAttestation, CommitVcs, ControlFrame, DurabilityStatus,
         GitRefLock, GrantRole, InodeEntry, InodePayload, IrohEndpointId, KeyId, KeyStoreKind,
-        LeaseMode, OpId, SliceKind, SpaceConfig, SpaceIpcErrorCode, SpaceIpcRequest,
+        LeaseMode, OpId, SiteLabel, SliceKind, SpaceConfig, SpaceIpcErrorCode, SpaceIpcRequest,
         SpaceIpcResponse, SpaceName, VcsMode, WorkspaceLease, WorkspaceName,
     },
     packlet::PackletBuilder,
@@ -82,6 +82,8 @@ use nfs_client::RpcClient;
 
 #[path = "daemon_e2e/connections.rs"]
 mod connections;
+#[path = "daemon_e2e/hydration_rules.rs"]
+mod hydration_rules;
 #[path = "daemon_e2e/inbound_sessions.rs"]
 mod inbound_sessions;
 #[path = "daemon_e2e/real_sources.rs"]
@@ -178,6 +180,16 @@ impl SpaceAuthority {
         enroll: &SpaceIpcResponse,
         mountpoint: Option<String>,
     ) -> SpaceIpcRequest {
+        self.build_attach_request_at(None, enroll, mountpoint)
+    }
+
+    /// The same, with a label for the location of the host in its grant.
+    fn build_attach_request_at(
+        &self,
+        site: Option<SiteLabel>,
+        enroll: &SpaceIpcResponse,
+        mountpoint: Option<String>,
+    ) -> SpaceIpcRequest {
         let SpaceIpcResponse::EnrollInfo {
             endpoint_id,
             member_public_key,
@@ -187,7 +199,8 @@ impl SpaceAuthority {
             panic!("expected EnrollInfo, got {enroll:?}");
         };
         let now = SystemClock.now_unix();
-        let grant = sign_space_grant(
+        let grant = sign_space_grant_at(
+            site,
             &self.root,
             &self.access,
             *endpoint_id,

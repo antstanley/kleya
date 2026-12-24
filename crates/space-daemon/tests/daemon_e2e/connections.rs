@@ -4,18 +4,18 @@ use super::*;
 use space_daemon::limits::PEER_DIAL_TIMEOUT;
 
 /// Longest wait for a connection, which is dialed right after an attach.
-const PATIENCE: Duration = Duration::from_secs(20);
+pub(super) const PATIENCE: Duration = Duration::from_secs(20);
 const _: () = assert!(PATIENCE.as_secs() < PEER_DIAL_TIMEOUT.as_secs());
 
 /// One host with its own `kleyad` and `kleya-spaced`.
-struct Host {
+pub(super) struct Host {
     _tmp: TempDir,
-    kleyad: TestKleyad,
-    daemon: RunningDaemon,
+    pub(super) kleyad: TestKleyad,
+    pub(super) daemon: RunningDaemon,
 }
 
 impl Host {
-    async fn start(store: &Arc<InMemoryObjectStore>) -> Self {
+    pub(super) async fn start(store: &Arc<InMemoryObjectStore>) -> Self {
         let tmp = short_tmp();
         let kleyad = TestKleyad::start(tmp.path().join("run")).await;
         let state = tmp.path().join("state");
@@ -28,14 +28,14 @@ impl Host {
     }
 
     /// Attach the Space, and wait until other hosts can reach it here.
-    async fn attach(&self, auth: &SpaceAuthority) {
+    pub(super) async fn attach(&self, auth: &SpaceAuthority) {
         attach_via_ipc(&self.daemon, auth, None).await;
         let mesh = self.daemon.daemon().mesh();
         wait_until(PATIENCE, || async { mesh.is_registered() }).await;
     }
 
     /// Wait until this host has dialed exactly `peers` itself.
-    async fn dials(&self, peers: &[&Self]) {
+    pub(super) async fn dials(&self, peers: &[&Self]) {
         let expected = peers.iter().map(|peer| peer.kleyad.endpoint_id).collect();
         wait_until(PATIENCE, || {
             let mesh = Arc::clone(self.daemon.daemon().mesh());
@@ -64,7 +64,7 @@ impl Host {
         assert_eq!(read.data, content);
     }
 
-    async fn stop(self) {
+    pub(super) async fn stop(self) {
         self.daemon.shutdown().await.unwrap();
         self.kleyad.stop().await;
     }

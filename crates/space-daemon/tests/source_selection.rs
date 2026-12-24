@@ -127,6 +127,31 @@ fn compare(profile: &str, name: &str, trace: &Trace, links: &[(ChunkSourceId, Li
 }
 
 #[test]
+fn the_choice_is_nearly_as_good_as_the_best_single_source() {
+    let status = Trace::parse(include_str!("source_selection/status.trace"));
+    for (profile, links) in &PROFILES {
+        let p99 = |links| percentile(&measure(&status, links).0, 99);
+        let alone = links.iter().map(|link| p99(std::slice::from_ref(link)));
+        let (adaptive, best) = (p99(links), alone.min().unwrap());
+        // The measurement aims at 1.1. This leaves room for what differs between runs.
+        assert!(
+            adaptive * 4 <= best * 5,
+            "{profile}: {adaptive:?}, {best:?}"
+        );
+    }
+}
+
+#[test]
+fn a_sequential_read_over_1_mbit_per_second_gets_every_chunk_in_time() {
+    let trace = Trace::sequential(8 << 20);
+    let mut run = replay(&trace, &[(peer(1), Link::slow(ms(200), 1_000))], 1);
+    run.latencies.sort_unstable();
+    assert_eq!(run.failed, 0);
+    let p99 = percentile(&run.latencies, 99);
+    assert!(p99 <= Duration::from_secs(10), "{p99:?}");
+}
+
+#[test]
 #[ignore = "a measurement; prints a table"]
 fn a_sequential_read_over_a_slow_link() {
     println!("| Link | Chunks | p50 | p99 | Longest | NFS3ERR_IO | Time | Of the bandwidth |");
