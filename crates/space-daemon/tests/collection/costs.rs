@@ -13,7 +13,10 @@
 
 use super::{orders::Random, *};
 use crate::nfs_client::kernel::{blocking, MountGuard};
-use space_core::limits::{FLUSH_SNAPSHOT_GAP_FACTOR, RECLAIM_QUIET_SECONDS};
+use space_core::{
+    limits::{FLUSH_SNAPSHOT_GAP_FACTOR, RECLAIM_QUIET_SECONDS},
+    ports::RangeParts,
+};
 use space_daemon::{
     bus::KleyadSockets,
     os_mount::{OsMounts, SystemMounts},
@@ -71,13 +74,35 @@ struct Ended {
     done: Instant,
 }
 
+/// The body of a reply, which shares the connection with others packet by packet.
+struct Arriving {
+    bytes: Vec<u8>,
+    down: Option<Arc<Direction>>,
+}
+
+#[async_trait::async_trait]
+impl RangeParts for Arriving {
+    async fn next(&mut self) -> Result<Option<Vec<u8>>> {
+        const PACKET_BYTES: usize = 4_096;
+        if self.bytes.is_empty() {
+            return Ok(None);
+        }
+        let behind = self.bytes.split_off(PACKET_BYTES.min(self.bytes.len()));
+        let part = std::mem::replace(&mut self.bytes, behind);
+        if let Some(down) = &self.down {
+            down.carry(part.len()).await;
+        }
+        Ok(Some(part))
+    }
+}
+
 /// A bucket behind a slow connection.
 struct Slow {
     disk: Arc<InMemoryObjectStore>,
     delays: AtomicBool,
     round_trip: Duration,
     up: Direction,
-    down: Direction,
+    down: Arc<Direction>,
     log: Mutex<Vec<Ended>>,
 }
 
@@ -135,6 +160,23 @@ impl ObjectStore for Slow {
         let request = self.disk.get_range(key, start, end);
         let len = |found: &Option<Vec<u8>>| found.as_ref().map_or(0, Vec::len);
         self.pass((Op::Range, key, 0), request, len).await
+    }
+
+    async fn get_range_parts(
+        &self,
+        key: &str,
+        start: u64,
+        end: u64,
+    ) -> Result<Option<Box<dyn RangeParts>>> {
+        let request = self.disk.get_range(key, start, end);
+        // The body arrives after the round trip, which is where the time of it counts.
+        let found = self.pass((Op::Range, key, 0), request, |_| 0).await?;
+        let is_slow = self.delays.load(Ordering::SeqCst);
+        let parts = found.map(|bytes| Arriving {
+            bytes,
+            down: is_slow.then(|| Arc::clone(&self.down)),
+        });
+        Ok(parts.map(|parts| Box::new(parts) as Box<dyn RangeParts>))
     }
 
     async fn put(&self, key: &str, body: Vec<u8>, condition: PutCondition) -> Result<String> {
@@ -198,7 +240,7 @@ impl Bench {
             delays: AtomicBool::new(false),
             round_trip: Duration::from_millis(setting("RTT_MS", 50)),
             up: Direction::new(setting("UP_MBIT", 20.0)),
-            down: Direction::new(setting("DOWN_MBIT", 100.0)),
+            down: Arc::new(Direction::new(setting("DOWN_MBIT", 100.0))),
             log: Mutex::new(Vec::new()),
         };
         let clock = Arc::clone(&lab.clock);
@@ -500,14 +542,20 @@ async fn cost_of_reclaiming() {
     host.stop().await;
 }
 
-/// Read files of 513 to 4,096 bytes one after another, in the order of the tree or in none.
+/// Read files of 513 to 4,096 bytes one after another, in the order of the tree or in none. Those
+/// that a workspace ignores have not come along.
 fn read_small(root: &Path, files: &[(String, usize)]) -> Vec<f64> {
     let mut times = Vec::new();
+    let mut ignored = 0;
     for (path, _) in files.iter().filter(|(_, len)| (513..=4_096).contains(len)) {
         let began = std::time::Instant::now();
-        std::fs::read(root.join(path)).unwrap();
-        times.push(began.elapsed().as_secs_f64() * 1e3);
+        match std::fs::read(root.join(path)) {
+            Ok(_) => times.push(began.elapsed().as_secs_f64() * 1e3),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => ignored += 1,
+            Err(err) => panic!("{path}: {err}"),
+        }
     }
+    println!("{} files read, {ignored} ignored", times.len());
     times
 }
 
