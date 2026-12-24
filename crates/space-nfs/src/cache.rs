@@ -520,6 +520,9 @@ impl Shared {
                     state.gone.push(victim.digest);
                     victims.push(victim.digest);
                 }
+                // Under the lock, so that the counts agree with the size of the cache.
+                let count = victims.len() as u64;
+                self.evicted.fetch_add(count, Ordering::Relaxed);
             }
             if victims.is_empty() {
                 break;
@@ -531,8 +534,6 @@ impl Shared {
                     let _ = fs::remove_file(chunk_path(&self.dir, &file_id(&key, digest)));
                 }
             }
-            let count = victims.len() as u64;
-            self.evicted.fetch_add(count, Ordering::Relaxed);
         }
         freed
     }
