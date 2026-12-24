@@ -321,7 +321,8 @@ const fn is_lost(error: &SpaceError) -> bool {
     )
 }
 
-/// Read the linked tree of the snapshot that the lease names, and store what the bucket would lose of it.
+/// Read the linked tree of the snapshot that the lease names, and store what the bucket would lose
+/// of it.
 async fn find_previous<G>(
     job: &SnapshotJob<G>,
     progress: &mut UploadProgress,
@@ -559,4 +560,23 @@ async fn upload_snap<G: Clone + Send + 'static>(
         objects,
         snap_upload,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_snapshot_that_cannot_be_reached_is_not_lost() {
+        let unreachable = std::io::Error::from(std::io::ErrorKind::TimedOut);
+        assert!(!is_lost(&SpaceError::Io(unreachable)));
+        assert!(is_lost(&SpaceError::NotFound {
+            key: "snapshots/a".into()
+        }));
+        let damaged = SpaceError::IntegrityMismatch {
+            expected: "a".into(),
+            actual: "b".into(),
+        };
+        assert!(is_lost(&damaged));
+    }
 }

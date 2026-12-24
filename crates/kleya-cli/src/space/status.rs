@@ -220,8 +220,8 @@ fn workspace_line(status: &WorkspaceDurability) -> String {
     )
 }
 
-/// Say which parts of the repository do not travel with a released workspace. That the daemon does not
-/// answer any more is no reason to fail, because the release is done.
+/// Say which parts of the repository do not travel with a released workspace. That the daemon does
+/// not answer any more is no reason to fail, because the release is done.
 pub(super) async fn warn_of_local_commits(space: &SpaceName, workspace: &WorkspaceName) {
     let request = SpaceIpcRequest::Status {
         ipc_version: IPC_VERSION_V1,

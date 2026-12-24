@@ -2,7 +2,7 @@
 //!
 //! | Path in the tree | Content |
 //! |---|---|
-//! | `worktree/` | `repo/.git/worktrees/<ws>/`, so that branch, index and rebase move with the files |
+//! | `worktree/` | `repo/.git/worktrees/<ws>/`, with branch, index and rebase |
 //! | `head` | The current commit of the workspace |
 //! | `repo/` | Objects, branches and `jj` operations, at their paths below `repo/` |
 //! | `artifacts/` | Artifacts |

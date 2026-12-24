@@ -203,6 +203,27 @@ async fn a_link_in_the_state_of_a_worktree_does_not_move() {
     a.stop().await;
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn bookmarks_are_shown_if_another_workspace_is_the_one_of_jj() {
+    if !can_mount() {
+        return;
+    }
+    let lab = Lab::new(0xEC);
+    let (a, b) = (lab.host().await, lab.host().await);
+    a.attach("agent-1", false).await;
+    a.attach("agent-2", false).await;
+    a.sh(&JJ_REPOSITORY.replace("agent-1", "agent-2")).await;
+    a.publish("agent-1").await;
+    b.follow().await;
+    b.prints(
+        "git -C repo/.git log -1 --format=%s space/agent-1/topic",
+        "one",
+    )
+    .await;
+    a.stop().await;
+    b.stop().await;
+}
+
 /// Let programs of this process find Git, but no `jj`. `None` if the system itself has one.
 ///
 /// Nextest runs each test in a process of its own.

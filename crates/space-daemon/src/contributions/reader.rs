@@ -133,7 +133,12 @@ impl RepoReader {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::{path::Path, process::Command, sync::Arc, time::Duration};
+    use std::{
+        path::{Path, PathBuf},
+        process::Command,
+        sync::Arc,
+        time::Duration,
+    };
 
     fn git(repo: &Path, script: &str) -> BTreeSet<Oid> {
         let mut command = Command::new("bash");
@@ -152,30 +157,38 @@ mod tests {
         printed.lines().map(|oid| Oid::new(oid).unwrap()).collect()
     }
 
-    #[tokio::test]
-    async fn only_what_is_new_is_looked_for() {
+    const ALL: &str = "git rev-list --objects --no-object-names --all";
+
+    /// A repository with a commit of two files, in the directory that the last two are for.
+    fn repository() -> (tempfile::TempDir, PathBuf, RepoTools) {
         let dir = tempfile::tempdir().unwrap();
         let repo = dir.path().join("repo");
         std::fs::create_dir(&repo).unwrap();
-        let tools = RepoTools::new(
-            dir.path().to_owned(),
-            Duration::from_secs(60),
-            Arc::default(),
-        );
-        let reader = RepoReader::default();
-        let tips = || Tips {
-            refs: git(&repo, "git rev-parse HEAD"),
-            staged: git(&repo, "git ls-files -s | cut -d\x27 \x27 -f2"),
-            named: BTreeSet::new(),
-        };
-        let all = "git rev-list --objects --no-object-names --all";
+        let limit = Duration::from_secs(60);
+        let tools = RepoTools::new(dir.path().to_owned(), limit, Arc::default());
         git(
             &repo,
             "git init -q; echo 1 > a; echo 2 > b; git add .; git commit -qm 1",
         );
+        (dir, repo, tools)
+    }
+
+    fn tips_of(repo: &Path) -> Tips {
+        Tips {
+            refs: git(repo, "git rev-parse HEAD"),
+            staged: git(repo, "git ls-files -s | cut -d' ' -f2"),
+            named: BTreeSet::new(),
+        }
+    }
+
+    #[tokio::test]
+    async fn only_what_is_new_is_looked_for() {
+        let (_dir, repo, tools) = repository();
+        let reader = RepoReader::default();
+        let tips = || tips_of(&repo);
         let mut first = tips();
         let found = reader.new_objects(Some(&tools), &mut first).await.unwrap();
-        assert_eq!(found, git(&repo, all));
+        assert_eq!(found, git(&repo, ALL));
         assert_eq!(found.len(), 4);
         reader.note_tips(first.clone());
         // Without tools, only what was asked before is known.
@@ -206,13 +219,17 @@ mod tests {
              > /dev/null 2>&1 || true; git reflog expire --expire=now --all; git gc -q --prune=now",
         );
         let found = reader.new_objects(Some(&tools), &mut tips()).await;
-        assert_eq!(found.unwrap(), git(&repo, all));
+        assert_eq!(found.unwrap(), git(&repo, ALL));
+    }
 
-        // What a file of the worktree names counts if it is there.
+    #[tokio::test]
+    async fn what_a_file_of_the_worktree_names_counts_if_it_is_there() {
+        let (_dir, repo, tools) = repository();
+        let reader = RepoReader::default();
         let merged = "git commit-tree -m merged HEAD^{tree}";
         let merged = git(&repo, merged);
         let gone = Oid::new(&"1".repeat(40)).unwrap();
-        let mut last = tips();
+        let mut last = tips_of(&repo);
         reader.note_tips(last.clone());
         last.named = merged.iter().copied().chain([gone]).collect();
         assert_eq!(reader.new_objects(None, &mut last).await, None);

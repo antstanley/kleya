@@ -597,8 +597,8 @@ pub(super) fn copy_place(name: &RefName) -> (&'static str, &str) {
     }
 }
 
-/// The name of a copy. If Git could not keep it as a file, it is shortened, and if it is too long as
-/// a whole, a digest stands for the name.
+/// The name of a copy. If Git could not keep it as a file, it is shortened, and if it is too long
+/// as a whole, a digest stands for the name.
 pub(super) fn copy_ref(dir: &str, tail: &str, suffix: &str) -> RefName {
     let (dirs, last) = tail
         .rsplit_once('/')
