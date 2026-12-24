@@ -25,6 +25,18 @@ fn directory_entry(name: String, children_blake3: Blake3Digest) -> InodeEntry {
     }
 }
 
+fn file_entry(name: &str, content: &str) -> InodeEntry {
+    InodeEntry {
+        name: name.into(),
+        mode: 0o444,
+        mtime_ns: 0,
+        size: content.len() as u64,
+        payload: InodePayload::Inline {
+            data_b64: B64.encode(content),
+        },
+    }
+}
+
 type Directories = BTreeMap<Blake3Digest, Vec<InodeEntry>>;
 
 /// The directory that contains `files`, given by path and content.
@@ -35,15 +47,7 @@ fn directory(all: &mut Directories, files: &[(&str, &str)]) -> Blake3Digest {
         if let Some((dir, rest)) = path.split_once('/') {
             below.entry(dir).or_default().push((rest, content));
         } else {
-            entries.push(InodeEntry {
-                name: (*path).into(),
-                mode: 0o444,
-                mtime_ns: 0,
-                size: content.len() as u64,
-                payload: InodePayload::Inline {
-                    data_b64: B64.encode(content),
-                },
-            });
+            entries.push(file_entry(path, content));
         }
     }
     for (dir, files) in below {
@@ -175,6 +179,26 @@ fn a_tree_that_repeats_itself_ends_at_a_limit() {
     // Directories of 706 in 706 with a file in each are 997,578 entries, and one more 1,000,405.
     assert_eq!(nested(3, 706), Some(706 * 706));
     assert_eq!(nested(3, 707), None);
+}
+
+#[test]
+fn a_linked_tree_has_a_limit_of_entries() {
+    const WIDTH: usize = 1_000;
+    let files_with = |more: usize| {
+        let file = |at: usize| file_entry(&format!("{at:04}"), "x");
+        let inner: Vec<InodeEntry> = (0..WIDTH - 1).map(file).collect();
+        let digest = hash_directory(&inner).unwrap();
+        let dirs = (0..WIDTH - 1).map(|at| directory_entry(format!("{at:04}"), digest));
+        // WIDTH - 1 directories and as many files in each, and the rest at the top.
+        let rest = LINKED_FILES_MAX - (WIDTH - 1) * WIDTH + more;
+        let outer: Vec<InodeEntry> = dirs.chain((WIDTH..WIDTH + rest).map(file)).collect();
+        let root = hash_directory(&outer).unwrap();
+        let mut bundle = bundle(None);
+        bundle.directories.extend([(digest, inner), (root, outer)]);
+        bundle.files_below(&root).map(|files| files.len()).ok()
+    };
+    assert_eq!(files_with(0), Some(LINKED_FILES_MAX - (WIDTH - 1)));
+    assert_eq!(files_with(1), None);
 }
 
 #[test]

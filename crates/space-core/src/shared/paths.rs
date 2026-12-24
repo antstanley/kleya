@@ -336,3 +336,6 @@ fn agreed(input: &PathMergeInput<'_>, result: &Tree) -> Agreed<String, SharedEnt
     }
     agreed
 }
+
+#[cfg(test)]
+mod tests;

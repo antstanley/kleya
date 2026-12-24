@@ -124,6 +124,7 @@ mod tests {
     fn heads_of_all_hosts_stay_until_one_of_them_replaces_them() {
         // Two hosts replaced head 1 at the same time.
         let merged = merge(&[1], &[2], &[3]);
+        assert!(merged.publishes(), "one head is new");
         assert_eq!(merged.merged, [2, 3].into());
         assert_eq!((merged.publish, merged.retract), ([2].into(), [].into()));
         assert_eq!((merged.add, merged.remove), ([3].into(), [].into()));
@@ -135,7 +136,9 @@ mod tests {
             ([4].into(), [2, 3].into())
         );
         // Another host did so.
+        assert!(merge(&[2, 3], &[2], &[2, 3]).publishes(), "one is gone");
         let merged = merge(&[2, 3], &[2, 3], &[4]);
+        assert!(!merged.publishes());
         assert_eq!((merged.add, merged.remove), ([4].into(), [2, 3].into()));
         assert!(merged.publish.is_empty() && merged.retract.is_empty());
     }
@@ -159,6 +162,8 @@ mod tests {
         let mut bases = known(&[1]);
         let merged = merge_heads(&bases, &[2].into(), &[1, 3].into());
         assert_eq!(merged.merged, [2, 3].into());
+        let agreed = [(1, (None, false)), (2, (Some(()), false))];
+        assert_eq!(merged.agreed, agreed.into());
         bases.sending(Blake3Digest::hash(b"root"), &merged.agreed);
         bases.record(&merged.agreed, true);
         // The host stops before it applies head 3. It is still added, and not retracted.
