@@ -23,7 +23,7 @@
 | `LeaseMode` | `optimistic` \| `strict` | Offline continuation vs grace-window halt policy |
 | `ClaimName` | `^[A-Za-z0-9_][A-Za-z0-9._-]{0,127}$` (max `CLAIM_NAME_BYTES_MAX`, 128 bytes) | File name in `shared/claims/` |
 | `VcsMode` | `jj` \| `git` \| `both` | Enabled version-control workspace integrations |
-| `INLINE_FILE_BYTES_MAX` | `512` | Files at or below 512 bytes ride inline in `InodeEntry` |
+| `INLINE_FILE_BYTES_MAX` | `1_024` | Files at or below 1 KiB ride inline in `InodeEntry` |
 | `SINGLE_CHUNK_BYTES_MAX` | `65_536` | Files at or below 64 KiB store one `Blake3Digest` without FastCDC |
 | `CHUNK_MIN_BYTES` / `AVG` / `MAX` | `16_384` / `65_536` / `262_144` | FastCDC Gear-hash cut bounds. The average is a target: the cut masks have 18 bits below it and 13 above it |
 | `LOCAL_EXTENT_BYTES` | `65_536` | Fixed plaintext slice size per AEAD-sealed extent block in the local workspace upper store |

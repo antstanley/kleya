@@ -728,7 +728,7 @@
               "required": ["kind", "data_b64"],
               "properties": {
                 "kind": { "const": "inline" },
-                "data_b64": { "type": "string", "maxLength": 684 }
+                "data_b64": { "type": "string", "maxLength": 1368 }
               }
             },
             {

@@ -58,9 +58,9 @@ pub const AEAD_TAG_BYTES: usize = 16;
 
 /// Files at or below this size ride inline in `InodeEntry`, in bytes. Every flush uploads the
 /// listing of the whole tree again, but a chunk only once.
-pub const INLINE_FILE_BYTES_MAX: usize = 512;
-/// Maximum standard base64 length for an inline file (`ceil(512 / 3) * 4`).
-pub const INLINE_FILE_B64_MAX: usize = 684;
+pub const INLINE_FILE_BYTES_MAX: usize = 1_024;
+/// Maximum standard base64 length for an inline file (`ceil(1024 / 3) * 4`).
+pub const INLINE_FILE_B64_MAX: usize = 1_368;
 /// Files at or below 64 KiB store one `Blake3Digest` without `FastCDC`.
 pub const SINGLE_CHUNK_BYTES_MAX: usize = 65_536;
 /// `FastCDC` minimum chunk size in bytes (16 KiB).
@@ -434,7 +434,7 @@ const _: () = assert!(CACHE_LOW_WATER_PERCENT < 100);
 const _: () = assert!(DISK_RESERVE_PERCENT < 100);
 // A crash loses the records of chunks that are still protected, not of older ones.
 const _: () = assert!(CACHE_RECENCY_PERSIST_SECONDS < PREFETCH_PROTECT_SECONDS);
-const _: () = assert!(INLINE_FILE_B64_MAX == 684);
+const _: () = assert!(INLINE_FILE_B64_MAX == 1_368);
 const _: () = assert!(SNAPSHOT_DEBOUNCE_MS < FLUSH_INTERVAL_MIN_SECONDS * 1_000);
 const _: () = assert!(FLUSH_INTERVAL_MIN_SECONDS < FLUSH_DELAY_MAX_SECONDS);
 const _: () = assert!(FLUSH_DELAY_MAX_SECONDS < FLUSH_INTERVAL_MAX_SECONDS);
