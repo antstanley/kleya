@@ -16,6 +16,7 @@ use crate::{
     inode_locks::{ExclusiveInodeLock, InodeLocks},
     limits::CREATE_ATTEMPTS_MAX,
     proto::{access3, CreateHow3, FAttr3, FType3, NfsStat3, SAttr3, WccData},
+    readahead::ReadAhead,
     storage::{
         EncryptedLocalStore, Room, StoreTx, StoredInode, ROOT_INO, VIRTUAL_ALLOWED_SIGNERS_INO,
     },
@@ -214,6 +215,7 @@ pub struct SpaceVfs {
     parent_map: RwLock<ParentMap>,
     extra_links: RwLock<BTreeMap<u64, Vec<(u64, String)>>>,
     prefetched_dirs: Mutex<BTreeSet<u64>>,
+    readahead: ReadAhead,
     mount_root: RwLock<Option<String>>,
     /// Orders the changes of one file, some of which wait for its remote content.
     inode_locks: InodeLocks,
@@ -246,6 +248,7 @@ impl SpaceVfs {
             parent_map: RwLock::new(BTreeMap::new()),
             extra_links: RwLock::new(BTreeMap::new()),
             prefetched_dirs: Mutex::new(BTreeSet::new()),
+            readahead: ReadAhead::default(),
             mount_root: RwLock::new(None),
             inode_locks: InodeLocks::default(),
             meta_lock: Mutex::new(()),
@@ -906,6 +909,26 @@ impl SpaceVfs {
         self.flights.prefetch(&batch);
     }
 
+    /// Queue the chunks that will be needed next if the file is read from start to end.
+    fn read_ahead(&self, inode: &StoredInode, offset: u64, count: usize) {
+        let Some(manifest) = inode.remote_manifest.as_deref() else {
+            return;
+        };
+        let end = offset.saturating_add(count as u64).min(inode.size);
+        let first = manifest.partition_point(|chunk| chunk.offset + u64::from(chunk.len) <= offset);
+        let behind = manifest.partition_point(|chunk| chunk.offset < end);
+        if first >= behind {
+            return;
+        }
+        let read = first..behind;
+        let next = self.readahead.note(inode.ino, read, end, manifest.len());
+        let next = manifest[next].iter().map(|chunk| chunk.blake3);
+        let missing: Vec<Blake3Digest> = next
+            .filter(|digest| !self.store.has_cached_chunk(digest))
+            .collect();
+        self.flights.prefetch(&missing);
+    }
+
     async fn hydrate_chunk(
         &self,
         file_ino: u64,
@@ -963,6 +986,7 @@ impl SpaceVfs {
         if inode.has_upper_extents || inode.remote_payload.is_none() {
             return self.read_local(&inode, offset, count);
         }
+        self.read_ahead(&inode, offset, count as usize);
         let data = self
             .read_remote_payload(&inode, offset, count as usize)
             .await

@@ -239,6 +239,108 @@ async fn prefetches_siblings_once(policy: ColdReadPolicy) {
     assert_eq!(source.asked().len(), asked + 1);
 }
 
+fn is_cached(vfs: &SpaceVfs, chunk: &[u8]) -> bool {
+    let cached = vfs.store().get_cached_chunk(&Blake3Digest::hash(chunk));
+    cached.unwrap().is_some()
+}
+
+/// Wait until no chunk is being fetched any more.
+async fn settled(vfs: &SpaceVfs) {
+    let settled = async {
+        while !vfs.flights().is_empty() {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    };
+    timeout(PATIENCE, settled).await.unwrap();
+}
+
+/// Read the chunk `number` of a file whose chunks all have `size` bytes.
+async fn read_chunk(vfs: &SpaceVfs, ino: u64, number: usize, size: usize) {
+    let count = u32::try_from(size).unwrap();
+    let read = vfs.read(ino, (number * size) as u64, count);
+    let read = timeout(PATIENCE, read).await.unwrap().unwrap();
+    assert_eq!(read.data.len(), size);
+}
+
+/// Chunks of 16 KiB whose content depends on `seed`.
+fn even_chunks(seed: u8, count: usize) -> Vec<Vec<u8>> {
+    let chunk = |n: usize| {
+        [
+            vec![seed; 16_380],
+            u32::try_from(n).unwrap().to_be_bytes().into(),
+        ]
+    };
+    (0..count).map(|n| chunk(n).concat()).collect()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_sequential_read_brings_the_chunks_that_follow_and_a_random_one_does_not() {
+    let dir = private_dir();
+    let chunks = even_chunks(1, 60);
+    let source = Together::new(&chunks, 1);
+    let vfs = open(dir.path(), &source);
+    let ino = seed_chunked(&vfs, "large.bin", &chunks);
+    let asked = |source: &Together| {
+        let mut numbers: Vec<usize> = source
+            .asked()
+            .iter()
+            .map(|digest| {
+                let mut all = chunks.iter();
+                all.position(|c| Blake3Digest::hash(c) == *digest).unwrap()
+            })
+            .collect();
+        numbers.sort_unstable();
+        numbers
+    };
+    let size = chunks[0].len();
+    for number in [50, 20, 0] {
+        read_chunk(&vfs, ino, number, size).await;
+    }
+    settled(&vfs).await;
+    assert_eq!(asked(&source), [0, 20, 50]);
+    read_chunk(&vfs, ino, 1, size).await;
+    settled(&vfs).await;
+    assert_eq!(asked(&source), [0, 1, 2, 3, 4, 5, 20, 50]);
+    // The rest of the file comes without a read that has to wait for the source, and what is here
+    // is not fetched again.
+    for number in 2..60 {
+        read_chunk(&vfs, ino, number, size).await;
+        settled(&vfs).await;
+    }
+    assert_eq!(asked(&source), (0..60).collect::<Vec<_>>());
+    // Whoever writes needs the whole file anyway.
+    let copied = seed_chunked(&vfs, "copy.bin", &chunks);
+    let before = source.asked().len();
+    vfs.store_content(copied).await.unwrap();
+    assert_eq!(source.asked().len(), before);
+}
+
+/// The cache of these tests has room for 1 MiB.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn read_ahead_does_not_evict_chunks_that_were_read_recently() {
+    let dir = private_dir();
+    let [old, recent, long] = [(1, 40), (2, 8), (3, 40)].map(|(seed, n)| even_chunks(seed, n));
+    let source = Together::new(&[old.clone(), recent.clone(), long.clone()].concat(), 1);
+    let vfs = open(dir.path(), &source);
+    let size = old[0].len();
+    for (name, chunks) in [("old", &old), ("recent", &recent)] {
+        let ino = seed_chunked(&vfs, name, chunks);
+        for number in 0..chunks.len() {
+            read_chunk(&vfs, ino, number, size).await;
+        }
+    }
+    let ino = seed_chunked(&vfs, "long", &long);
+    // The window has its full size after five reads.
+    for number in 0..6 {
+        read_chunk(&vfs, ino, number, size).await;
+    }
+    settled(&vfs).await;
+    assert!(long[..6 + 32].iter().all(|chunk| is_cached(&vfs, chunk)));
+    assert!(recent.iter().all(|chunk| is_cached(&vfs, chunk)));
+    let kept = old.iter().filter(|chunk| is_cached(&vfs, chunk)).count();
+    assert!(kept < old.len(), "nothing had to go");
+}
+
 /// How a server ends.
 #[derive(Debug, Clone, Copy)]
 enum End {
