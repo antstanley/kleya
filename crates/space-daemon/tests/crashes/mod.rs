@@ -510,6 +510,12 @@ async fn crash_child() {
     let Ok(work) = std::env::var(CHILD_VAR) else {
         return;
     };
+    // Shown if the work fails.
+    tracing_subscriber::fmt()
+        .with_max_level(tracing::Level::WARN)
+        .with_ansi(false)
+        .with_test_writer()
+        .init();
     let (root, what) = work.split_once(':').unwrap();
     let root = Path::new(root);
     act(what, root).await;

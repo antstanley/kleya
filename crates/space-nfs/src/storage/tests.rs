@@ -75,11 +75,13 @@ fn a_shorter_file_keeps_the_extents_it_still_needs() {
 #[test]
 fn a_range_is_read_across_extents_and_holes() {
     let (_dir, store) = store();
+    let store = Arc::new(store);
     write(&store, 20, EXTENT - 2, b"abcd").unwrap();
     write(&store, 20, 3 * EXTENT, b"z").unwrap();
     let size = 3 * EXTENT + 1;
     let all = store.read_upper_range(20, 0, usize::MAX, size).unwrap();
     assert_eq!(all.len() as u64, size);
+    let extents = store.view().unwrap().extents(20).unwrap();
     for offset in [
         0,
         EXTENT - 3,
@@ -97,6 +99,8 @@ fn a_range_is_read_across_extents_and_holes() {
                 all[from..(from + count).min(all.len())],
                 "{offset}+{count}"
             );
+            let in_view = store.read_extents(20, &extents, offset, part.len());
+            assert_eq!(in_view.unwrap().unwrap(), part, "{offset}+{count}");
         }
     }
     let at = usize::try_from(EXTENT - 2).unwrap();
@@ -138,9 +142,22 @@ fn a_transaction_that_is_dropped_changes_nothing() {
 #[test]
 fn an_extent_whose_file_is_missing_is_an_error_and_not_zeros() {
     let (_dir, store) = store();
+    let store = Arc::new(store);
     write(&store, 20, 0, b"edit").unwrap();
+    let extents = store.view().unwrap().extents(20).unwrap();
     let file = fs::read_dir(&store.upper_dir).unwrap().next().unwrap();
-    fs::remove_file(file.unwrap().path()).unwrap();
+    let path = file.unwrap().path();
+    // One that cannot be read is not one that was deleted after a snapshot was begun.
+    let content = fs::read(&path).unwrap();
+    fs::remove_file(&path).unwrap();
+    fs::create_dir(&path).unwrap();
+    assert!(store.read_extents(20, &extents, 0, 4).is_err());
+    fs::remove_dir(&path).unwrap();
+    fs::write(&path, content).unwrap();
+    let read = store.read_extents(20, &extents, 0, 4).unwrap();
+    assert_eq!(read.unwrap(), b"edit");
+    fs::remove_file(&path).unwrap();
+    assert_eq!(store.read_extents(20, &extents, 0, 4).unwrap(), None);
     assert!(store.read_upper_range(20, 0, 4, 4).is_err());
     // A hole has no file and is not one.
     assert_eq!(
