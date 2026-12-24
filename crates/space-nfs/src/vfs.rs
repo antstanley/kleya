@@ -272,6 +272,7 @@ impl SpaceVfs {
             reclaim: reclaim::Reclaim::default(),
         };
         vfs.ensure_skeleton()?;
+        vfs.uncover_local_claims()?;
         vfs.rebuild_parent_map()?;
         Ok(vfs)
     }
@@ -1507,7 +1508,7 @@ impl SpaceVfs {
         };
         validate_entry_name(name).map_err(|stat| (stat, none))?;
         match self.claims_place(dir_ino, name) {
-            Place::Elsewhere => {}
+            Place::Elsewhere | Place::Shared => {}
             Place::ClaimsDir if matches!(how, CreateHow3::Unchecked(_)) => {
                 return Err((NfsStat3::IsDir, none));
             }
@@ -1872,7 +1873,7 @@ impl SpaceVfs {
                 },
             ));
         }
-        if self.claims_place(dir_ino, name) != Place::Elsewhere {
+        if let Place::ClaimsDir | Place::Claim = self.claims_place(dir_ino, name) {
             return self.claims_remove(dir_ino, name).await;
         }
         let _guard = self.meta_lock.lock().map_err(|_| {
@@ -1956,6 +1957,7 @@ impl SpaceVfs {
         }
         match self.claims_place(dir_ino, name) {
             Place::Elsewhere => {}
+            Place::Shared => return Err((NfsStat3::NotEmpty, WccData::NONE)),
             Place::ClaimsDir => return Err((NfsStat3::Perm, WccData::NONE)),
             Place::Claim => return Err((NfsStat3::NotDir, WccData::NONE)),
         }

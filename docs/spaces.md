@@ -265,10 +265,11 @@ In other languages, open the file with `O_CREAT | O_EXCL`. Do not look whether t
 
 **Any other error means that you do not have the claim**, for example `Input/output error` if the bucket does not answer within 10 seconds or you are offline. If such an attempt did reach the bucket, the host releases the claim by itself once it has a connection again. Try again later.
 
-- **A claim lasts until you remove the file or the host's grant ends**, whichever is first. It also ends when the host is [revoked](#removing-a-member). If work takes longer than the grant, attach the Space again before the grant expires: the host then renews its claims. The claims of a Node that is gone become free by themselves when its grant ends.
+- **A claim lasts until you remove the file or the host's grant ends**, whichever is first. Unmounting the Space does not release it. It also ends when the host is [revoked](#removing-a-member). If work takes longer than the grant, attach the Space again before the grant expires: the host then renews its claims. The claims of a Node that is gone become free by themselves when its grant ends.
 - **Other hosts see within about 30 seconds that a claim was made or released.** A claim that you make is checked with the bucket at once, so two hosts never both succeed. A name that another host has just released can still give `File exists` for that time, so try again.
 - A host that is limited to workspaces can change and remove the claims of its own workspaces only. One with access to the whole Space, such as your own machine, can remove any claim, for example that of an agent that has failed.
 - Names have up to 128 letters, digits, `.`, `_` and `-`, and do not begin with `.` or `-`. The content has at most 4,096 bytes; a program learns that it is too long when it closes the file. A host can hold 64 claims at once for one workspace, and further ones fail with `Disk quota exceeded`. Subdirectories, links and renames are refused.
+- If the host already has files of its own in `shared/claims/` from an earlier version, they are in `shared/claims.local/` from now on.
 - Close a claim before you remove it. The system renames a file that is still open instead of removing it, which is refused with `Operation not permitted`.
 
 **Claims coordinate agents that keep to them. They protect nothing.** Whoever has access to the bucket can delete or replace a claim. Give an action that cannot be undone, such as a deployment, a safeguard of its own.

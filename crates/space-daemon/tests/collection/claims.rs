@@ -18,6 +18,8 @@ use std::{
 };
 use tokio::time::{timeout, Instant};
 
+mod races;
+
 const CLAIMS: &str = "refs/claims/";
 
 type Outcome<T> = std::result::Result<T, NfsStat3>;

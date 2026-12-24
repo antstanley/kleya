@@ -88,7 +88,7 @@ impl Program {
         match self.random.below(10) {
             0 => self.resize(ino).await,
             1 => {
-                vfs.remove(workspace, &name).unwrap();
+                vfs.remove(workspace, &name).await.unwrap();
                 self.names.remove(&name);
             }
             2 => {

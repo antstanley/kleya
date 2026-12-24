@@ -5,13 +5,13 @@ use crate::limits::CLAIMS_SHOWN_MAX;
 use space_core::{
     access::Revocations,
     claims::StoredClaim,
-    model::{ClaimName, ClaimRecord, IrohEndpointId, WorkspaceName},
+    model::{ClaimName, ClaimRecord, ClaimState, IrohEndpointId, WorkspaceName},
     ports::Moment,
 };
 use space_nfs::{ClaimFile, DirChange};
 use std::{
-    collections::{BTreeMap, HashMap},
-    sync::Arc,
+    collections::{BTreeMap, BTreeSet, HashMap},
+    sync::{Arc, Weak},
     time::Duration,
 };
 
@@ -36,12 +36,16 @@ pub(super) enum Origin {
 enum Standing {
     /// A claim that counts, and has a file.
     Shown,
-    /// A record that has ended for good, because it is released or its grant is not live any
-    /// more. It is dropped, to keep little of the many that wait for garbage collection.
-    Ended,
-    /// An object that is not known to be free to take: it was not accepted as a record, or there
-    /// were `CLAIMS_SHOWN_MAX` others. The store is asked again before it is replaced.
-    Unsure,
+    /// A record that says that nobody has the name. It is dropped, like one that has lapsed, to
+    /// keep little of the many that wait for garbage collection.
+    Released,
+    /// A record that was a claim until this second of the store's time, or 0 if its grant was
+    /// revoked. The store is asked again before it is replaced, because the time was estimated.
+    Lapsed(u64),
+    /// A claim that counts and is not shown, because there were `CLAIMS_SHOWN_MAX` others.
+    Unshown,
+    /// An object that was not accepted as a record.
+    Unread,
 }
 
 struct Entry {
@@ -93,6 +97,23 @@ pub(super) enum Finished {
     Released,
 }
 
+/// Whoever waits for an operation. It has gone once nothing refers to it any more.
+pub(super) type Caller = Weak<()>;
+
+/// How an operation ended that nobody has been told of yet.
+struct Outcome {
+    finished: Finished,
+    at: Moment,
+    /// Those who are about to be told.
+    callers: Vec<Caller>,
+}
+
+impl Outcome {
+    fn is_awaited(&self) -> bool {
+        self.callers.iter().any(|caller| caller.strong_count() > 0)
+    }
+}
+
 /// A claim of this host that another has replaced while it counted.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct Replaced {
@@ -117,8 +138,8 @@ pub(super) struct Board {
     /// The access record by which the entries were judged last.
     judged_by: Option<Arc<Followed>>,
     judged_at: u64,
-    /// Operations whose caller has not taken the outcome yet.
-    outcomes: BTreeMap<ClaimName, (Finished, Moment)>,
+    /// Operations whose outcome has not been taken yet.
+    outcomes: BTreeMap<ClaimName, Outcome>,
     /// Names that are being created, with the workspace that they are for.
     creating: BTreeMap<ClaimName, Option<WorkspaceName>>,
 }
@@ -136,14 +157,22 @@ fn is_live(stored: &StoredClaim, access: Option<&Arc<Followed>>, now: u64) -> bo
     access.is_some_and(|access| live(access.state().revocations()))
 }
 
+/// The standing of `record`, which is held and does not count at `now`.
+const fn lapsed(record: &ClaimRecord, now: u64) -> Standing {
+    let expires_at = record.grant.expires_at;
+    // Before that second its grant was revoked, which is for good.
+    Standing::Lapsed(if now >= expires_at { expires_at } else { 0 })
+}
+
 impl Entry {
     const fn is_shown(&self) -> bool {
         matches!(self.standing, Standing::Shown)
     }
 
-    fn end(&mut self) {
-        self.standing = Standing::Ended;
-        self.stored.record = None;
+    fn lapse(&mut self, now: u64) {
+        if let Some(record) = self.stored.record.take() {
+            self.standing = lapsed(&record, now);
+        }
         self.content = Arc::from([]);
     }
 
@@ -172,9 +201,9 @@ impl Board {
     }
 
     /// Have every object read again that did not pass as a record.
-    pub(super) fn forget_unsure(&mut self) {
+    pub(super) fn forget_unread(&mut self) {
         self.entries
-            .retain(|_, entry| entry.standing != Standing::Unsure);
+            .retain(|_, entry| entry.standing != Standing::Unread);
     }
 
     fn note_dir_change(&mut self, now_ns: u64) {
@@ -204,7 +233,7 @@ impl Board {
         for entry in self.entries.values_mut() {
             if entry.is_shown() && !is_live(&entry.stored, followed, now) {
                 self.keys_by_number.remove(&entry.number);
-                entry.end();
+                entry.lapse(now);
                 has_changed = true;
             }
         }
@@ -249,7 +278,7 @@ impl Board {
         if let Some((number, _)) = &old_shown {
             self.keys_by_number.remove(number);
         }
-        let new_number = stored.map(|stored| self.insert(key, stored, origin, old));
+        let new_number = stored.map(|stored| self.insert(key, stored, origin, old, own));
         if old_shown.as_ref().map(|(number, _)| *number) != new_number.flatten() {
             self.note_dir_change(now_ns);
         }
@@ -264,8 +293,9 @@ impl Board {
         stored: StoredClaim,
         origin: Origin,
         old: Option<Entry>,
+        own: &IrohEndpointId,
     ) -> Option<u64> {
-        let standing = self.standing(&stored, origin);
+        let standing = self.standing(&stored, origin, own);
         let goes_on = old.filter(|old| {
             let (before, after) = (old.stored.record.as_ref(), stored.record.as_ref());
             let records = before.filter(|_| old.is_shown()).zip(after);
@@ -305,18 +335,22 @@ impl Board {
         number
     }
 
-    fn standing(&self, stored: &StoredClaim, origin: Origin) -> Standing {
-        if stored.record.is_none() {
-            Standing::Unsure
-        } else if !is_live(stored, self.judged_by.as_ref(), self.judged_at) {
-            Standing::Ended
-        } else if matches!(origin, Origin::Listed(_))
-            && self.keys_by_number.len() >= CLAIMS_SHOWN_MAX
-        {
-            Standing::Unsure
-        } else {
-            Standing::Shown
+    fn standing(&self, stored: &StoredClaim, origin: Origin, own: &IrohEndpointId) -> Standing {
+        let Some(record) = &stored.record else {
+            return Standing::Unread;
+        };
+        if record.state == ClaimState::Released {
+            return Standing::Released;
         }
+        if !is_live(stored, self.judged_by.as_ref(), self.judged_at) {
+            return lapsed(record, self.judged_at);
+        }
+        // This host has to be able to release and renew each claim of its own.
+        let is_extra = matches!(origin, Origin::Listed(_)) && record.author_endpoint != *own;
+        if is_extra && self.keys_by_number.len() >= CLAIMS_SHOWN_MAX {
+            return Standing::Unshown;
+        }
+        Standing::Shown
     }
 
     fn replaced(&self, key: &str, old: ClaimRecord, own: &IrohEndpointId) -> Option<Replaced> {
@@ -339,10 +373,28 @@ impl Board {
         self.entries.keys().cloned().collect()
     }
 
-    /// `ETag` of the object at `key`.
-    pub(super) fn etag(&self, key: &str) -> Option<&str> {
-        let entry = self.entries.get(key)?;
-        Some(&entry.stored.etag)
+    /// Whether there is a file for the object at `key`.
+    pub(super) fn is_shown(&self, key: &str) -> bool {
+        self.entries.get(key).is_some_and(Entry::is_shown)
+    }
+
+    /// Whether reading the object `etag` at `key` would tell nothing new.
+    pub(super) fn is_known(&self, key: &str, etag: &str) -> bool {
+        let entry = self.entries.get(key);
+        entry.is_some_and(|entry| {
+            // It was given up too early if its time has not come after all.
+            let is_early =
+                matches!(entry.standing, Standing::Lapsed(until) if self.judged_at < until);
+            entry.stored.etag == etag && !is_early
+        })
+    }
+
+    /// Keys of claims that are not shown although there is room for them by now.
+    pub(super) fn waiting_for_room(&self) -> BTreeSet<String> {
+        let room = CLAIMS_SHOWN_MAX.saturating_sub(self.keys_by_number.len());
+        let unshown = self.entries.iter();
+        let unshown = unshown.filter(|(_, entry)| entry.standing == Standing::Unshown);
+        unshown.map(|(key, _)| key.clone()).take(room).collect()
     }
 
     /// The object that a new claim at `key` would replace, or `None` if there is none.
@@ -351,7 +403,7 @@ impl Board {
     pub(super) fn free(&self, key: &str) -> Result<Option<StoredClaim>, MayBeClaimed> {
         match self.entries.get(key) {
             None => Ok(None),
-            Some(entry) if entry.standing == Standing::Ended => Ok(Some(entry.stored.clone())),
+            Some(entry) if entry.standing == Standing::Released => Ok(Some(entry.stored.clone())),
             Some(_) => Err(MayBeClaimed),
         }
     }
@@ -417,28 +469,63 @@ impl Board {
         self.creating.remove(name);
     }
 
-    /// Keep how an operation ended at `at` until its caller has taken that, or asks again.
-    pub(super) fn note_outcome(&mut self, name: &ClaimName, finished: Finished, at: Moment) {
-        self.outcomes.insert(name.clone(), (finished, at));
+    /// Keep how an operation ended at `at` until `caller` has been told, or asks again.
+    pub(super) fn note_outcome(
+        &mut self,
+        name: &ClaimName,
+        finished: Finished,
+        at: Moment,
+        caller: &Caller,
+    ) {
+        let callers = vec![Weak::clone(caller)];
+        let outcome = Outcome {
+            finished,
+            at,
+            callers,
+        };
+        self.outcomes.insert(name.clone(), outcome);
     }
 
-    /// Forget how the last operation on `name` ended, if it was `finished`.
-    pub(super) fn forget_outcome(&mut self, name: &ClaimName, finished: Finished) {
-        if self.untold(name) == Some(finished) {
+    /// Tell `caller` as well how the last operation on `name` ended, if somebody still is to be
+    /// told.
+    pub(super) fn join_outcome(&mut self, name: &ClaimName, caller: &Caller) {
+        if let Some(outcome) = self.outcomes.get_mut(name) {
+            outcome.callers.retain(|it| it.strong_count() > 0);
+            outcome.callers.push(Weak::clone(caller));
+        }
+    }
+
+    /// Note that `caller` has been told how the last operation on `name` ended.
+    pub(super) fn note_told(&mut self, name: &ClaimName, caller: &Caller) {
+        let outcome = self.outcomes.get(name);
+        let is_its = |outcome: &Outcome| outcome.callers.iter().any(|it| it.ptr_eq(caller));
+        if outcome.is_some_and(is_its) {
             self.outcomes.remove(name);
         }
     }
 
-    /// How the last operation on `name` ended, if nobody has been told.
-    pub(super) fn untold(&self, name: &ClaimName) -> Option<Finished> {
-        self.outcomes.get(name).map(|(finished, _)| *finished)
+    pub(super) fn forget_outcome(&mut self, name: &ClaimName) {
+        self.outcomes.remove(name);
     }
 
-    /// Creations and releases that nobody has asked about for `limit`.
-    pub(super) fn untold_since(&self, limit: Duration, now: Moment) -> Vec<(ClaimName, Finished)> {
-        let old = self.outcomes.iter();
-        let old = old.filter(|(_, (_, at))| now.since(*at) >= limit);
-        old.map(|(name, (finished, _))| (name.clone(), *finished))
-            .collect()
+    /// How the last operation on `name` ended, if whoever asked for it has gone untold.
+    pub(super) fn untold(&self, name: &ClaimName) -> Option<Finished> {
+        let outcome = self.outcomes.get(name);
+        let outcome = outcome.filter(|outcome| !outcome.is_awaited());
+        outcome.map(|outcome| outcome.finished)
+    }
+
+    /// Whether the last operation on `name` ended at least `limit` ago, and nobody was told or
+    /// has asked since.
+    pub(super) fn is_abandoned(&self, name: &ClaimName, limit: Duration, now: Moment) -> bool {
+        let outcome = self.outcomes.get(name);
+        outcome.is_some_and(|it| !it.is_awaited() && now.since(it.at) >= limit)
+    }
+
+    /// Names with an outcome that nobody has been told.
+    pub(super) fn abandoned(&self, limit: Duration, now: Moment) -> Vec<ClaimName> {
+        let names = self.outcomes.keys();
+        let names = names.filter(|name| self.is_abandoned(name, limit, now));
+        names.cloned().collect()
     }
 }

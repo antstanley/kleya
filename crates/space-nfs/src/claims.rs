@@ -98,18 +98,21 @@ pub trait SharedClaims: Send + Sync {
     /// The file with this name.
     fn find(&self, name: &ClaimName) -> Option<ClaimFile>;
 
-    /// Create an empty file, which claims its name for this host.
+    /// Create a file of `size` zeros, at most `CLAIM_BYTES_MAX`, which claims its name for this
+    /// host.
     ///
-    /// The directory is unchanged if the file existed already.
+    /// A file that existed already, and the directory then, are unchanged.
     async fn create(
         &self,
         name: ClaimName,
         mode: ClaimMode,
+        size: usize,
     ) -> Result<(ClaimFile, DirChange), ClaimRefusal>;
 
     /// Change the content of a file. Returns the file before and after.
     async fn change(&self, number: u64, edit: ClaimEdit) -> Result<[ClaimFile; 2], ClaimRefusal>;
 
-    /// Remove a file, which releases its name.
+    /// Remove a file, which releases its name. Never fails with [`ClaimRefusal::Gone`], on which
+    /// a client would look the name up again and remove what it finds.
     async fn release(&self, name: ClaimName) -> Result<DirChange, ClaimRefusal>;
 }

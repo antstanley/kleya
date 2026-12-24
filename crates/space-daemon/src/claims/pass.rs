@@ -1,10 +1,7 @@
 //! What is done for all claims every `SHARED_POLL_SECONDS`: undo creations that have failed, find
 //! out what other hosts have changed, and sign this host's claims again with a new grant.
 
-use super::{
-    board::{Finished, Origin},
-    intents, Claims, Failure, Judge,
-};
+use super::{board::Origin, intents, Claims, Failure, Judge};
 use crate::{
     limits::{CLAIM_RECORDS_MAX, CLAIM_REPEAT_LIMIT},
     packlets::{all_done, lock, Reader},
@@ -17,7 +14,7 @@ use space_core::{
     ports::ObjectMeta,
     Result,
 };
-use std::{collections::BTreeSet, sync::Mutex, time::Duration};
+use std::{cmp::Reverse, collections::BTreeSet, sync::Mutex, time::Duration};
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, warn};
 
@@ -57,7 +54,7 @@ impl Claims {
             if let Err(err) = self.poll().await {
                 debug!(error = %err, "refs/claims was not read");
             }
-            self.release_abandoned().await;
+            self.release_abandoned(CLAIM_REPEAT_LIMIT).await;
             self.sign_again().await;
         };
         tokio::select! {
@@ -98,7 +95,10 @@ impl Claims {
         };
         let version = self.board().version();
         let listed = judge.source.access.store.list(CLAIMS_PREFIX).await?;
-        let mut listed = newest(listed);
+        let mut listed = {
+            let board = self.board();
+            newest(listed, |key| board.is_shown(key))
+        };
         let keys: BTreeSet<String> = listed.iter().map(|meta| meta.key.clone()).collect();
         let gone = self.board().keys();
         for key in gone.iter().filter(|key| !keys.contains(*key)) {
@@ -106,7 +106,10 @@ impl Claims {
         }
         {
             let board = self.board();
-            listed.retain(|meta| board.etag(&meta.key) != Some(&meta.etag));
+            let wanted = board.waiting_for_room();
+            listed.retain(|meta| {
+                wanted.contains(&meta.key) || !board.is_known(&meta.key, &meta.etag)
+            });
         }
         self.read_changed(&judge, listed, version).await
     }
@@ -136,28 +139,14 @@ impl Claims {
         Ok(())
     }
 
-    /// Release claims that were created for a caller that has gone and has not asked again.
-    async fn release_abandoned(&self) {
-        let now = self.clock.moment();
-        let untold = lock(&self.board).untold_since(CLAIM_REPEAT_LIMIT, now);
-        for (name, finished) in untold {
-            let Finished::Created(number) = finished else {
-                lock(&self.board).forget_outcome(&name, finished);
-                continue;
-            };
-            let is_there = {
-                let board = self.board();
-                let shown = board.by_name(&name);
-                shown.is_some_and(|shown| shown.number == number)
-            };
-            if !is_there {
-                lock(&self.board).forget_outcome(&name, finished);
-                continue;
-            }
-            let released = tokio::time::timeout(super::TIMEOUT, self.release_claim(&name));
-            if matches!(released.await, Ok(Ok(_))) {
-                warn!(claim = %name, "released a claim that nobody waited for");
-                lock(&self.board).forget_outcome(&name, Finished::Released);
+    /// Release claims whose creator has gone without an answer, and has not asked again for
+    /// `limit`.
+    pub(super) async fn release_abandoned(&self, limit: Duration) {
+        let names = lock(&self.board).abandoned(limit, self.clock.moment());
+        for name in names {
+            let released = tokio::time::timeout(super::TIMEOUT, self.give_up(&name, limit));
+            if let Ok(Err(refusal)) = released.await {
+                note_failure(&name, refusal.into());
             }
         }
     }
@@ -217,15 +206,19 @@ impl Claims {
     }
 }
 
-/// The `CLAIM_RECORDS_MAX` objects that were stored last.
-pub(super) fn newest(mut listed: Vec<ObjectMeta>) -> Vec<ObjectMeta> {
+/// Of `CLAIM_RECORDS_MAX` objects, those that are shown already, and then the ones stored last.
+pub(super) fn newest(
+    mut listed: Vec<ObjectMeta>,
+    is_shown: impl Fn(&str) -> bool,
+) -> Vec<ObjectMeta> {
     if listed.len() > CLAIM_RECORDS_MAX {
         warn!(
             records = listed.len(),
             max = CLAIM_RECORDS_MAX,
-            "shared/claims shows only the claims that were stored last"
+            "shared/claims shows only the claims that were stored last; `kleya space gc` deletes \
+             old records"
         );
-        listed.sort_unstable_by_key(|meta| std::cmp::Reverse(meta.stored_at_unix));
+        listed.sort_by_cached_key(|meta| Reverse((is_shown(&meta.key), meta.stored_at_unix)));
         listed.truncate(CLAIM_RECORDS_MAX);
     }
     assert!(listed.len() <= CLAIM_RECORDS_MAX);

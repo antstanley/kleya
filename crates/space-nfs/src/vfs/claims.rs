@@ -11,10 +11,11 @@ use super::{
 use crate::{
     claims::{ClaimEdit, ClaimFile, ClaimMode, ClaimRefusal, DirChange, SharedClaims},
     proto::{access3, CreateHow3, FAttr3, FType3, NfsStat3, NfsTime3, SAttr3, WccData},
-    storage::VIRTUAL_CLAIMS_DIR_INO,
+    storage::{Room, ROOT_INO, VIRTUAL_CLAIMS_DIR_INO},
 };
-use space_core::{limits::CLAIM_BYTES_MAX, model::ClaimName};
+use space_core::{limits::CLAIM_BYTES_MAX, model::ClaimName, Result as SpaceResult};
 use std::sync::Arc;
+use tracing::warn;
 
 /// Name of the directory in `shared/`.
 const CLAIMS_DIR: &str = "claims";
@@ -39,6 +40,8 @@ enum Object {
 pub(super) enum Place {
     /// It has nothing to do with claims.
     Elsewhere,
+    /// It is `shared` itself, which always has that directory in it.
+    Shared,
     /// It is `shared/claims` itself.
     ClaimsDir,
     /// It is in that directory.
@@ -96,10 +99,36 @@ impl SpaceVfs {
         self
     }
 
+    /// Give an entry `shared/claims` in the local store another name. The files in it are on this
+    /// host only, and the directory of the claims would hide them.
+    pub(super) fn uncover_local_claims(&self) -> SpaceResult<()> {
+        let Some(shared) = self.lookup_rel_path(SHARED_DIR)? else {
+            return Ok(());
+        };
+        let mut tx = self.store.begin(Room::Reserve)?;
+        let mut entries = tx.dirents(shared)?;
+        let Some(ino) = entries.remove(CLAIMS_DIR) else {
+            return Ok(());
+        };
+        let mut name = format!("{CLAIMS_DIR}.local");
+        let mut number = 1_u64;
+        while entries.contains_key(&name) {
+            number += 1;
+            name = format!("{CLAIMS_DIR}.local-{number}");
+        }
+        warn!("'{SHARED_DIR}/{CLAIMS_DIR}' of this host is now '{SHARED_DIR}/{name}'");
+        let before = entries.insert(name, ino);
+        assert!(before.is_none());
+        tx.put_dirents(shared, &entries)?;
+        tx.commit()
+    }
+
     /// Where `name` in the directory `dir_ino` is.
     pub(super) fn claims_place(&self, dir_ino: u64, name: &str) -> Place {
         if object(dir_ino).is_some() {
             Place::Claim
+        } else if dir_ino == ROOT_INO && name == SHARED_DIR {
+            Place::Shared
         } else if name == CLAIMS_DIR && self.rel_path_for(dir_ino, None) == SHARED_DIR {
             Place::ClaimsDir
         } else {
@@ -202,7 +231,7 @@ impl SpaceVfs {
         name: &str,
     ) -> Option<Result<(u64, FAttr3, FAttr3), (NfsStat3, Option<FAttr3>)>> {
         match self.claims_place(dir_ino, name) {
-            Place::Elsewhere => return None,
+            Place::Elsewhere | Place::Shared => return None,
             Place::ClaimsDir => {
                 let found = self.getattr(dir_ino).map_err(|stat| (stat, None));
                 let attr = self.claims_dir_attr();
@@ -363,18 +392,18 @@ impl SpaceVfs {
             CreateHow3::Guarded(sattr) => (ClaimMode::Guarded, sattr.size),
             CreateHow3::Unchecked(sattr) => (ClaimMode::Unchecked, sattr.size),
         };
-        if size.is_some_and(|size| size > CLAIM_BYTES_MAX as u64) {
-            return Err(refused(NfsStat3::FBig));
-        }
+        let bytes = usize::try_from(size.unwrap_or(0)).ok();
+        let bytes = bytes.filter(|bytes| *bytes <= CLAIM_BYTES_MAX);
+        let bytes = bytes.ok_or_else(|| refused(NfsStat3::FBig))?;
         let claims = self.claims.as_ref();
         let claims = claims.ok_or_else(|| refused(NfsStat3::Io))?;
-        let created = claims.create(name, mode).await;
+        let created = claims.create(name, mode, bytes).await;
         let (mut file, change) = created.map_err(|refusal| {
             // The refusal may have come with news about the directory.
             (status(refusal), self.unchanged_claims_dir())
         })?;
         let dir_wcc = self.changed_claims_dir(change);
-        if let Some(size) = size {
+        if let Some(size) = size.filter(|_| file.content.len() != bytes) {
             let sized = claims.change(file.number, ClaimEdit::Resize(size)).await;
             [_, file] = sized.map_err(|refusal| (status(refusal), dir_wcc))?;
         }
@@ -408,7 +437,7 @@ impl SpaceVfs {
     /// Refuse a directory, link or rename that would be `shared/claims` or in it.
     pub(super) fn refuse_in_claims(&self, dir_ino: u64, name: &str) -> Result<(), NfsStat3> {
         match self.claims_place(dir_ino, name) {
-            Place::Elsewhere => Ok(()),
+            Place::Elsewhere | Place::Shared => Ok(()),
             Place::ClaimsDir => Err(NfsStat3::Exist),
             Place::Claim => Err(NfsStat3::Perm),
         }
@@ -460,3 +489,6 @@ impl SpaceVfs {
         }))
     }
 }
+
+#[cfg(test)]
+mod tests;

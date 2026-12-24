@@ -5,7 +5,7 @@
 //! recognises by its digest what this host has sent.
 
 use super::{
-    board::{Finished, Origin, Shown, Verifier},
+    board::{Caller, Finished, Origin, Shown, Verifier},
     intents::{self, Intent},
     Claims, Failure, Judge,
 };
@@ -19,7 +19,7 @@ use space_core::{
     Result, SpaceError,
 };
 use space_nfs::{is_out_of_space, ClaimEdit, ClaimFile, ClaimMode, ClaimRefusal, DirChange};
-use std::result::Result as StdResult;
+use std::{result::Result as StdResult, time::Duration};
 use tracing::warn;
 
 /// Workspace in `refs/git_lock.sealed` when it is taken for a claim that has none.
@@ -29,9 +29,15 @@ const NO_WORKSPACE: &str = "claims";
 struct Creation<'a> {
     name: &'a ClaimName,
     mode: ClaimMode,
+    /// Size of the new file. It is filled with zeros.
+    size: usize,
+    caller: &'a Caller,
     intent: Intent,
     /// Whether the object has to be read before the next attempt.
     must_look: bool,
+    /// Whether one of the attempts was to replace an object that a garbage collection may have
+    /// listed for deletion.
+    is_over_old: bool,
 }
 
 /// A release or a change, over all of its attempts.
@@ -40,6 +46,8 @@ struct Attempts {
     /// Digest of each object that was sent.
     sent: Vec<Blake3Digest>,
     must_look: bool,
+    /// Whether one of the objects may have been stored without this host knowing it.
+    is_unclear: bool,
 }
 
 fn is_among(digests: &[Blake3Digest], stored: &StoredClaim) -> bool {
@@ -108,6 +116,19 @@ impl Judge {
         let replaced = replaced.await;
         self.unlock_git(&held).await;
         replaced
+    }
+
+    /// Fail unless the object `etag` is there while no garbage collection runs.
+    async fn check_under_lock(
+        &self,
+        name: &ClaimName,
+        etag: &str,
+        workspace: Option<&WorkspaceName>,
+    ) -> Result<()> {
+        let held = self.lock_git(workspace).await?;
+        let checked = self.check_unchanged(name, Some(etag)).await;
+        self.unlock_git(&held).await;
+        checked
     }
 
     /// Whether this host may change the claim that has the file `number`.
@@ -186,16 +207,21 @@ impl Claims {
         &self,
         name: &ClaimName,
         mode: ClaimMode,
+        size: usize,
+        caller: &Caller,
     ) -> StdResult<(ClaimFile, DirChange), ClaimRefusal> {
         let _lock = self.names.lock(name).await;
-        if let Some(created) = self.created_before(name, mode) {
+        if let Some(created) = self.created_before(name, mode, caller) {
             return Ok(created);
         }
         let mut creation = Creation {
             name,
             mode,
+            size,
+            caller,
             intent: Intent::default(),
             must_look: false,
+            is_over_old: false,
         };
         let _place = Place { claims: self, name };
         loop {
@@ -208,18 +234,29 @@ impl Claims {
     }
 
     /// The claim that a repeated request, or one that takes any file, is to get.
-    fn created_before(&self, name: &ClaimName, mode: ClaimMode) -> Option<(ClaimFile, DirChange)> {
-        let board = self.board();
+    ///
+    /// A guarded request has nothing by which its repetition is recognised. It gets a claim only
+    /// if whoever asked for that has gone without an answer.
+    fn created_before(
+        &self,
+        name: &ClaimName,
+        mode: ClaimMode,
+        caller: &Caller,
+    ) -> Option<(ClaimFile, DirChange)> {
+        let mut board = self.board();
         let shown = board.by_name(name)?;
         let is_answer = match mode {
             ClaimMode::Exclusive(verifier) => shown.verifier == Some(verifier),
             ClaimMode::Guarded => board.untold(name) == Some(Finished::Created(shown.number)),
             ClaimMode::Unchecked => true,
         };
-        is_answer.then(|| {
-            let unchanged = board.change_since(board.changed_at());
-            (self.file_of(&shown), unchanged)
-        })
+        if !is_answer {
+            return None;
+        }
+        let file = self.file_of(&shown);
+        // From now on, somebody knows of the claim.
+        board.join_outcome(name, caller);
+        Some((file, board.change_since(board.changed_at())))
     }
 
     async fn try_create(
@@ -237,6 +274,11 @@ impl Claims {
             _ => {
                 let found = judge.manager().read(name).await?;
                 if let Some(own) = found.as_ref().filter(|it| creation.has_sent(it)) {
+                    if creation.is_over_old {
+                        // It may have been stored after the lock was released.
+                        let holder = own.record.as_ref().and_then(|it| it.workspace.as_ref());
+                        judge.check_under_lock(name, &own.etag, holder).await?;
+                    }
                     return self.finish_creation(&judge, creation, own.clone());
                 }
                 self.see(&judge, &key, found.clone(), Origin::Known);
@@ -250,6 +292,10 @@ impl Claims {
             .as_ref()
             .and_then(|it| it.live(revocations, time.unix()));
         if holder.is_some() {
+            if self.board().by_key(&key).is_none() {
+                // The time by which it was judged above was wrong.
+                self.see(&judge, &key, over, Origin::Known);
+            }
             let existing = self.existing(creation);
             return existing.ok_or_else(|| ClaimRefusal::Exists.into());
         }
@@ -258,8 +304,11 @@ impl Claims {
             name,
             workspace: workspace.as_ref(),
             state: ClaimState::Held,
-            content: &[],
+            content: &vec![0; creation.size],
         };
+        creation.is_over_old |= over
+            .as_ref()
+            .is_some_and(|over| over.needs_git_lock(time.unix()));
         let etag = over.as_ref().map(|over| over.etag.clone());
         let local = &judge.source.local;
         let intent = &mut creation.intent;
@@ -276,7 +325,7 @@ impl Claims {
     fn existing(&self, creation: &Creation<'_>) -> Option<(ClaimFile, DirChange)> {
         let takes_any = creation.mode == ClaimMode::Unchecked;
         takes_any
-            .then(|| self.created_before(creation.name, creation.mode))
+            .then(|| self.created_before(creation.name, creation.mode, creation.caller))
             .flatten()
     }
 
@@ -321,31 +370,87 @@ impl Claims {
         let file = board.by_key(&key).map(|shown| self.file_of(&shown));
         // The grant may have ended in this moment, and the claim with it.
         let file = file.ok_or(ClaimRefusal::Undecided)?;
-        board.note_outcome(name, Finished::Created(file.number), self.clock.moment());
+        let created = Finished::Created(file.number);
+        board.note_outcome(name, created, self.clock.moment(), creation.caller);
         Ok((file, change))
     }
 
     pub(super) async fn release_claim(
         &self,
         name: &ClaimName,
+        caller: &Caller,
     ) -> StdResult<DirChange, ClaimRefusal> {
         let _lock = self.names.lock(name).await;
         let number = {
-            let board = self.board();
-            let number = board.by_name(name).map(|shown| shown.number);
-            if number.is_none() && board.untold(name) == Some(Finished::Released) {
+            let mut board = self.board();
+            // This comes first, because another host may have claimed the name since.
+            if board.untold(name) == Some(Finished::Released) {
+                board.join_outcome(name, caller);
                 return Ok(board.change_since(board.changed_at()));
             }
+            let number = board.by_name(name).map(|shown| shown.number);
             number.ok_or(ClaimRefusal::NotFound)?
         };
+        self.release_file(name, number, caller).await
+    }
+
+    /// Release the claim `name` if its creator has not been told of it and has not asked for it
+    /// again for `limit`.
+    pub(super) async fn give_up(
+        &self,
+        name: &ClaimName,
+        limit: Duration,
+    ) -> StdResult<(), ClaimRefusal> {
+        let _lock = self.names.lock(name).await;
+        let number = {
+            let board = self.board();
+            if !board.is_abandoned(name, limit, self.clock.moment()) {
+                return Ok(());
+            }
+            let shown = board.by_name(name).map(|shown| shown.number);
+            shown.filter(|number| board.untold(name) == Some(Finished::Created(*number)))
+        };
+        if let Some(number) = number {
+            self.release_file(name, number, &Caller::new()).await?;
+            warn!(claim = %name, "released a claim that nobody waited for");
+        }
+        lock_board(self, |board| board.forget_outcome(name));
+        Ok(())
+    }
+
+    /// Release the claim `name`, which has the file `number`. The caller has the lock of the name.
+    async fn release_file(
+        &self,
+        name: &ClaimName,
+        number: u64,
+        caller: &Caller,
+    ) -> StdResult<DirChange, ClaimRefusal> {
         let mut attempts = Attempts::default();
-        loop {
+        let change = loop {
             match self.try_release(name, number, &mut attempts).await {
-                Ok(change) => return Ok(change),
-                Err(failure) => self.before_repeat(failure, !attempts.must_look).await?,
+                Ok(change) => break change,
+                // Another host has the name, or has changed the claim. With `NFS3ERR_STALE`, the
+                // client would look again and remove what it finds.
+                Err(Failure::Refused(ClaimRefusal::Gone)) => {
+                    return Err(if attempts.is_unclear {
+                        ClaimRefusal::NotFound
+                    } else {
+                        ClaimRefusal::Undecided
+                    });
+                }
+                Err(failure) => {
+                    let is_lost = matches!(failure, Failure::Error(SpaceError::Storage { .. }));
+                    attempts.is_unclear |= is_lost && !attempts.sent.is_empty();
+                    self.before_repeat(failure, !attempts.must_look).await?;
+                }
             }
             attempts.must_look = true;
-        }
+        };
+        let now = self.clock.moment();
+        lock_board(self, |board| {
+            board.note_outcome(name, Finished::Released, now, caller);
+        });
+        Ok(change)
     }
 
     async fn try_release(
@@ -363,7 +468,7 @@ impl Claims {
                 .is_some_and(|it| is_among(&attempts.sent, it));
             let change = self.see(&judge, &key, found, Origin::Known);
             if is_own {
-                return Ok(self.finish_release(name, change));
+                return Ok(change);
             }
         }
         let (stored, content, workspace) = {
@@ -386,16 +491,7 @@ impl Claims {
             Ok(())
         };
         let released = judge.replace(&draft, Some(&stored), time, sent).await?;
-        let change = self.see(&judge, &key, Some(released), Origin::Known);
-        Ok(self.finish_release(name, change))
-    }
-
-    fn finish_release(&self, name: &ClaimName, change: DirChange) -> DirChange {
-        let now = self.clock.moment();
-        lock_board(self, |board| {
-            board.note_outcome(name, Finished::Released, now);
-        });
-        change
+        Ok(self.see(&judge, &key, Some(released), Origin::Known))
     }
 
     pub(super) async fn change_claim(

@@ -403,7 +403,7 @@ impl SpaceDaemon {
     /// step 4.
     async fn store_and_release(&self, goes_on: bool) -> Result<()> {
         // The note that says so may be deleted with the local store.
-        self.claims.undo_failed_creations().await;
+        self.claims.settle().await;
         let (mut first_error, workspaces) = {
             let mut state = self.state.lock().await;
             let SpaceState::Attached(attached) = &mut state.space else {

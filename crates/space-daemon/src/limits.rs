@@ -154,10 +154,11 @@ pub const CLAIM_RETRY_PAUSE: Duration = Duration::from_millis(200);
 /// it again. It is released afterwards.
 pub const CLAIM_REPEAT_LIMIT: Duration = Duration::from_secs(120);
 
-/// Objects below `refs/claims/` that this host keeps in view, the ones stored last first.
+/// Objects below `refs/claims/` that this host keeps in view: those that it shows already, and
+/// then the ones stored last.
 pub const CLAIM_RECORDS_MAX: usize = 16_384;
 
-/// Claims that `shared/claims/` shows at most.
+/// Claims that `shared/claims/` shows at most, not counting those of this host.
 pub const CLAIMS_SHOWN_MAX: usize = 2_048;
 
 /// Maximum number of commit attestations waiting in the journal.
@@ -213,10 +214,11 @@ const _: () = assert!(
         < IPC_TIMEOUT.as_secs()
 );
 // At least half of the time before systemd kills a stopped daemon is left for the flush, however
-// long the mount and `kleyad` hold up the steps around it.
+// long the mount, the open claims and `kleyad` hold up the steps around it.
 const _: () = assert!(
     2 * (OS_UNMOUNT_TIMEOUT_SECONDS + OS_MOUNT_TABLE_TIMEOUT_SECONDS)
         + NFS_REVOKE_DRAIN_SECONDS
+        + CLAIM_TIMEOUT_SECONDS
         + 2 * KLEYAD_FAREWELL_TIMEOUT.as_secs()
         <= SPACE_STOP_TIMEOUT_SECONDS / 2
 );

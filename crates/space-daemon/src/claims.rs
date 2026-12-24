@@ -47,7 +47,7 @@ mod requests;
 #[cfg(test)]
 mod tests;
 
-use board::{Board, Finished, Shown};
+use board::{Board, Caller, Shown};
 
 const TIMEOUT: Duration = Duration::from_secs(CLAIM_TIMEOUT_SECONDS);
 
@@ -155,6 +155,8 @@ pub(crate) struct Claims {
     has_grant_ended: AtomicBool,
     board: Mutex<Board>,
     names: NameLocks,
+    /// Read by each operation as long as it goes on.
+    running: Arc<tokio::sync::RwLock<()>>,
     /// One pass at a time.
     passing: tokio::sync::Mutex<()>,
     /// Wakes the task that calls [`Claims::pass`].
@@ -178,6 +180,7 @@ impl Claims {
             has_grant_ended: AtomicBool::new(false),
             board: Mutex::default(),
             names: NameLocks::default(),
+            running: Arc::default(),
             passing: tokio::sync::Mutex::default(),
             due: Notify::new(),
         })
@@ -185,8 +188,9 @@ impl Claims {
 
     /// Use `source` from now on. With `None`, stop at once and forget every claim and key.
     pub(crate) fn set_source(&self, source: Option<ClaimSource>) {
-        let mut attached = lock(&self.attached);
+        // In this order, because whoever has the board may ask for the source.
         let mut board = lock(&self.board);
+        let mut attached = lock(&self.attached);
         let Some(source) = source else {
             if let Some(attached) = attached.take() {
                 // Before anything is cut off, so that it is refused for the right reason.
@@ -201,14 +205,14 @@ impl Claims {
         let before = attached.as_ref();
         if before.is_none_or(|before| before.source.keys.key_id != source.keys.key_id) {
             // With other keys, more of the objects may turn out to be claims.
-            board.forget_unsure();
+            board.forget_unread();
         }
         let ended = before.map_or_else(CancellationToken::new, |before| before.ended.clone());
         *attached = Some(Attached {
             source: Arc::new(source),
             ended,
         });
-        drop(board);
+        drop((attached, board));
         self.due.notify_one();
     }
 
@@ -279,7 +283,9 @@ impl Claims {
     ) -> std::result::Result<T, ClaimRefusal> {
         let ended = lock(&self.attached).as_ref().map(|it| it.ended.clone());
         let ended = ended.ok_or_else(|| self.undecided())?;
+        let running = Arc::clone(&self.running);
         let task = tokio::spawn(async move {
+            let _running = running.read().await;
             tokio::select! {
                 biased;
                 () = ended.cancelled() => Err(ClaimRefusal::Undecided),
@@ -358,9 +364,22 @@ impl Claims {
         self.this.upgrade().ok_or(ClaimRefusal::Undecided)
     }
 
-    /// Note that the caller has the outcome of its request, so that it will not repeat it.
-    fn note_answered(&self, name: &ClaimName, finished: Finished) {
-        lock(&self.board).forget_outcome(name, finished);
+    /// Undo what no program knows of, before the Space ends on this host. No client can ask for
+    /// anything any more. What cannot be undone within `CLAIM_TIMEOUT_SECONDS` stays.
+    pub(crate) async fn settle(&self) {
+        let settled = tokio::time::timeout(TIMEOUT, async {
+            // Each of them ends within the same time.
+            drop(self.running.write().await);
+            self.undo_failed_creations().await;
+            self.release_abandoned(Duration::ZERO).await;
+        });
+        if settled.await.is_err() {
+            warn!("a claim that no program knows of may stay until the grant of this host ends");
+        }
+    }
+
+    fn note_told(&self, name: &ClaimName, caller: &Caller) {
+        lock(&self.board).note_told(name, caller);
     }
 }
 
@@ -389,12 +408,17 @@ impl SharedClaims for Claims {
         &self,
         name: ClaimName,
         mode: ClaimMode,
+        size: usize,
     ) -> std::result::Result<(ClaimFile, DirChange), ClaimRefusal> {
         let (this, own) = (self.strong()?, name.clone());
-        let created = self.detached(async move { this.create_claim(&own, mode).await });
-        let (file, change) = created.await?;
-        self.note_answered(&name, Finished::Created(file.number));
-        Ok((file, change))
+        let waiting = Arc::new(());
+        let caller = Arc::downgrade(&waiting);
+        let its = Weak::clone(&caller);
+        let created = self.detached(async move { this.create_claim(&own, mode, size, &its).await });
+        let created = created.await?;
+        self.note_told(&name, &caller);
+        drop(waiting);
+        Ok(created)
     }
 
     async fn change(
@@ -409,9 +433,13 @@ impl SharedClaims for Claims {
 
     async fn release(&self, name: ClaimName) -> std::result::Result<DirChange, ClaimRefusal> {
         let (this, own) = (self.strong()?, name.clone());
-        let released = self.detached(async move { this.release_claim(&own).await });
+        let waiting = Arc::new(());
+        let caller = Arc::downgrade(&waiting);
+        let its = Weak::clone(&caller);
+        let released = self.detached(async move { this.release_claim(&own, &its).await });
         let change = released.await?;
-        self.note_answered(&name, Finished::Released);
+        self.note_told(&name, &caller);
+        drop(waiting);
         Ok(change)
     }
 }

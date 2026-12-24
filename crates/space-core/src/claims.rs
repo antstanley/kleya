@@ -255,7 +255,6 @@ impl<'a> ClaimManager<'a> {
         });
         let digest = claim.digest();
         let etag = put_record(self.store, &key, claim.body, condition).await?;
-        assert!(over.is_none_or(|over| over.etag != etag));
         Ok(StoredClaim {
             etag,
             stored_at_unix: claim.signed_at,

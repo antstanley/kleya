@@ -96,6 +96,7 @@ impl SharedClaims for MemoryClaims {
         &self,
         name: ClaimName,
         mode: ClaimMode,
+        size: usize,
     ) -> Result<(ClaimFile, DirChange), ClaimRefusal> {
         self.wait().await?;
         let mut state = self.state();
@@ -110,7 +111,7 @@ impl SharedClaims for MemoryClaims {
         if state.files.len() >= CLAIMS_PER_WORKSPACE_MAX {
             return Err(ClaimRefusal::TooMany);
         }
-        let file = new_file(&mut state, &name, b"", true);
+        let file = new_file(&mut state, &name, &vec![0; size], true);
         state.files.insert(name, (file.clone(), mode));
         Ok((file, change_of(&state, before)))
     }
