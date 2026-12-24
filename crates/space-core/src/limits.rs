@@ -161,8 +161,6 @@ pub const ROOT_HISTORY_MAX: usize = 64;
 pub const GIT_OID_HEX_LEN: usize = 40;
 /// Lowercase hex length of the names that `jj` gives to operations, views and commit tables.
 pub const JJ_ID_HEX_LEN: usize = 128;
-/// Longest name of a file or directory in bytes.
-pub const FILE_NAME_BYTES_MAX: usize = 255;
 /// Longest part between two slashes of a shared Git ref in bytes. Its lock, `<name>.lock`, must be
 /// a valid file name.
 pub const REF_COMPONENT_BYTES_MAX: usize = 250;

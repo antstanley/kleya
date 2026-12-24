@@ -134,6 +134,8 @@ pub(super) struct TreeChange<'s> {
     pub(super) free: std::ops::Range<u64>,
     /// Directory and name of each new object.
     pub(super) places: ParentMap,
+    /// Whether new files are artifacts, which are complete and do not change any more.
+    pub(super) publishes: bool,
 }
 
 impl TreeChange<'_> {
@@ -158,6 +160,7 @@ impl TreeChange<'_> {
                 inode.has_extents = true;
                 inode.content_ns = self.now;
                 inode.contributed = contributed;
+                inode.artifact_published = self.publishes;
                 if let Some((payload, manifest)) = stored {
                     inode.remote_payload = Some(payload);
                     inode.remote_manifest = manifest.map(Arc::new);
@@ -175,6 +178,7 @@ impl TreeChange<'_> {
                 inode.size = size;
                 inode.remote_payload = Some(payload);
                 inode.remote_manifest = manifest.map(Arc::new);
+                inode.artifact_published = self.publishes;
                 self.tx.put_inode(&inode)?;
                 inode.ino
             }
@@ -419,6 +423,7 @@ impl SpaceVfs {
             now: self.store.next_monotonic_ns(),
             owner: (self.store.owner_uid(), self.store.owner_gid()),
             places: BTreeMap::new(),
+            publishes: false,
         })
     }
 

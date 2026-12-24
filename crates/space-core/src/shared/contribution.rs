@@ -17,11 +17,11 @@ use super::{
     Oid, PackPart, RefFiles, RefMap, RefName, RefValue, RepoPath, MANAGED_REMOTE,
 };
 use crate::{
+    artifacts::{is_transient, RESERVED_ARTIFACTS_DIR},
     error::{Result, SpaceError},
     limits::{LINKED_DEPTH_MAX, LINKED_FILES_MAX},
     merkle::SnapshotBundle,
     model::{Blake3Digest, InodeEntry, InodePayload, WorkspaceName},
-    slices::CONTRIBUTED_ARTIFACTS,
 };
 use base64::{engine::general_purpose::STANDARD as B64, Engine as _};
 use std::collections::{BTreeMap, BTreeSet};
@@ -125,12 +125,13 @@ impl SnapshotBundle {
 
     /// The files below `root`, the root of `artifacts/`, that another host may have as well.
     ///
-    /// The directory in which hosts show the artifacts of others is not one of them.
+    /// The directory in which hosts show the artifacts of others is not one of them, and neither is
+    /// a file with a name that no artifact has.
     pub fn artifact_files(&self, root: &Blake3Digest) -> Result<Vec<(String, &InodeEntry)>> {
-        let shown = CONTRIBUTED_ARTIFACTS.rsplit_once('/').map_or("", |it| it.1);
-        let is_shown = |path: &str| path.split('/').next() == Some(shown);
+        let is_shown = |path: &str| path.split('/').next() == Some(RESERVED_ARTIFACTS_DIR);
+        let is_artifact = |path: &str| !path.split('/').any(is_transient) && !is_shown(path);
         let mut files = self.files_below(root)?;
-        files.retain(|(path, entry)| is_file(entry) && !is_shown(path));
+        files.retain(|(path, entry)| is_file(entry) && is_artifact(path));
         Ok(files)
     }
 

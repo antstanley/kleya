@@ -276,18 +276,25 @@ async fn a_pack_from_another_host_is_no_edit() {
 async fn an_artifact_that_was_taken_over_is_published_and_its_copies_can_be_deleted() {
     let dir = tempfile::tempdir().unwrap();
     let vfs = open(dir.path());
-    let names = ["plan.md", "plan.md.conflict-0123abcd", "draft.md"];
+    let names = [
+        "plan.md",
+        "plan.md.conflict-0123abcd",
+        "same.md",
+        "draft.md",
+    ];
+    for name in &names[2..] {
+        create(&vfs, &format!("artifacts/{name}")).await.unwrap();
+    }
     let put = vfs.change_shared(|change| {
-        for name in names {
+        for name in &names[..2] {
             change.put(&format!("artifacts/{name}"), file("a plan"))?;
         }
-        change.publish_artifact("artifacts/plan.md")?;
-        change.publish_artifact("artifacts/plan.md.conflict-0123abcd")?;
+        change.publish_artifact("artifacts/same.md")?;
         change.publish_artifact("artifacts/absent").map(Some)
     });
     put.unwrap().unwrap();
     let artifacts = ino(&vfs, "artifacts");
-    for (name, is_published) in names.into_iter().zip([true, true, false]) {
+    for (name, is_published) in names.into_iter().zip([true, true, true, false]) {
         let ino = ino(&vfs, &format!("artifacts/{name}"));
         let written = vfs.write(ino, 0, b"other").await;
         assert_eq!(written.is_err(), is_published, "{name}");

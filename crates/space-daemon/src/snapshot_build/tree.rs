@@ -3,6 +3,7 @@
 
 use crate::limits::SNAPSHOT_TREE_DEPTH_MAX;
 use space_core::{
+    artifacts::is_transient,
     limits::MODE_MASK,
     merkle::{hash_directory, hash_manifest},
     model::{Blake3Digest, ChunkRef, InodeEntry, InodePayload, WorkspaceName},
@@ -242,6 +243,9 @@ impl<'a> Walk<'a> {
                 continue;
             };
             let is_artifact = path.starts_with(ARTIFACTS);
+            if is_artifact && is_transient(&name) {
+                continue;
+            }
             if is_artifact && inode.ftype != FType3::Dir && !inode.artifact_published {
                 self.unpublished.insert(path);
                 continue;

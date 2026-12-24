@@ -207,6 +207,21 @@ impl Host {
         }
     }
 
+    /// The keys of the artifacts here, and whether each is published.
+    async fn artifacts(&self) -> Vec<(String, bool)> {
+        let request = SpaceIpcRequest::ListArtifacts {
+            ipc_version: IPC_VERSION_V1,
+            after: None,
+        };
+        match self.ipc(request).await {
+            SpaceIpcResponse::Artifacts { artifacts, more } if !more => {
+                let entries = artifacts.into_iter();
+                entries.map(|entry| (entry.key, entry.published)).collect()
+            }
+            other => panic!("expected all artifacts, got {other:?}"),
+        }
+    }
+
     /// Store the workspace with what it contributes.
     async fn publish(&self, workspace: &str) {
         self.flush(workspace).await;
@@ -531,10 +546,12 @@ async fn only_artifacts_that_were_renamed_into_place_leave_the_host() {
     let lab = Lab::new(0xDF);
     let (a, b) = (lab.host().await, lab.host().await);
     a.attach("agent-1", false).await;
-    a.sh("cd artifacts; echo built > .part; mkdir logs drafts
+    a.sh(
+        "cd artifacts; echo built > .part; mkdir logs drafts; echo half > .kleya-publish-1
           cp .part done.tmp; mv done.tmp done.txt; cp .part log; mv log logs/1
-          echo half > half.txt; echo half > drafts/x; ln -s /etc/hosts link")
-        .await;
+          echo half > half.txt; echo half > drafts/x; ln -s /etc/hosts link",
+    )
+    .await;
     a.publish("agent-1").await;
     let local = [
         "artifacts/.part",
@@ -546,6 +563,8 @@ async fn only_artifacts_that_were_renamed_into_place_leave_the_host() {
     b.follow().await;
     let list = "cd artifacts/.ws/agent-1; find . | LC_ALL=C sort";
     b.prints(list, ".\n./done.txt\n./logs\n./logs/1").await;
+    let shown = [".ws/agent-1/done.txt", ".ws/agent-1/logs/1"];
+    assert_eq!(b.artifacts().await, shown.map(|key| (key.to_owned(), true)));
 
     // A file is contributed once it is renamed.
     a.sh("cd artifacts; mv half.txt whole.txt; rm -r .part drafts link")

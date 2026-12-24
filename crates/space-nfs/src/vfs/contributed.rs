@@ -253,6 +253,7 @@ impl SharedChange<'_> {
         let is_dir = matches!(tree.content, Content::Dir(_));
         self.insert(path, is_dir, |change, place| {
             change.free = change.tx.alloc_inos(tree.count())?;
+            change.publishes = path.starts_with("artifacts/");
             change.add(tree, place)
         })
     }

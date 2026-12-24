@@ -263,6 +263,8 @@ fn only_state_of_the_worktree_and_artifacts_get_out_of_a_linked_tree() {
         ("artifacts/plan.md", "a plan"),
         ("artifacts/.ws/agent-2/plan.md", "a plan of somebody else"),
         ("artifacts/a/.ws/plan.md", "a plan in an odd place"),
+        ("artifacts/.nfs0123456789ab", "a plan that is open"),
+        ("artifacts/a/.kleya-publish-1/x", "half a plan"),
     ];
     let mut bundle = bundle(Some(&files));
     let link = InodeEntry {
