@@ -1,7 +1,7 @@
 //! Hosts of a Space that find each other through `peers/`, and what they read from each other.
 
 use super::*;
-use space_daemon::limits::PEER_DIAL_TIMEOUT;
+use space_daemon::{limits::PEER_DIAL_TIMEOUT, selection::ChunkSource};
 
 /// Longest wait for a connection, which is dialed right after an attach.
 pub(super) const PATIENCE: Duration = Duration::from_secs(20);
@@ -143,6 +143,31 @@ async fn a_session_dialed_while_the_space_is_detached_is_not_kept() {
     assert!(mesh.outbound_peers().await.is_empty());
     wait_until(PATIENCE, || async { a.online_peers().await == 0 }).await;
     b.stop().await;
+    a.stop().await;
+}
+
+/// A flush gives up content that is damaged, and a peer that was not asked has not said so.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_session_that_is_no_longer_valid_leaves_open_whether_the_peer_has_a_chunk() {
+    let auth = SpaceAuthority::new("alpha", 0x36);
+    let store = Arc::new(InMemoryObjectStore::new(Arc::new(SystemClock)));
+    let (a, b) = (Host::start(&store).await, Host::start(&store).await);
+    a.attach(&auth).await;
+    b.attach(&auth).await;
+    b.dials(&[&a]).await;
+    let digest = a.daemon.daemon().publish_chunk(b"only there").unwrap();
+    let peer = b.daemon.daemon().mesh().peers().await.remove(0);
+    b.stop().await;
+    let refused = peer.fetch_chunks(&[digest], &Progress::default()).await;
+    let refused = refused.unwrap_err();
+    assert!(
+        matches!(refused, SpaceError::Unauthorized { .. }),
+        "{refused}"
+    );
+    let failed = ChunkSource::ask(peer.as_ref(), &digest, &Progress::default()).await;
+    let failed = failed.unwrap_err();
+    assert!(matches!(failed, SpaceError::Io(_)), "{failed}");
+    assert!(failed.to_string().contains(&refused.to_string()));
     a.stop().await;
 }
 
