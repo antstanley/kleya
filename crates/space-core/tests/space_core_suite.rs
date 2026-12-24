@@ -24,7 +24,8 @@ use space_core::{
     model::{
         AuthorIdentity, Blake3Digest, CommitVcs, ControlFrame, GrantRole, IrohEndpointId, KeyId,
         KeyStoreKind, LeaseMark, LeaseMode, OpId, SealedEnvelope, SliceKind, SpaceConfig,
-        SpaceGrant, SpaceIpcRequest, SpaceIpcResponse, SpaceName, VcsMode, WorkspaceName,
+        SpaceGrant, SpaceIpcRequest, SpaceIpcResponse, SpaceName, VcsMode, WorkspaceLeaseState,
+        WorkspaceName,
     },
     packlet::{decode_chunk_frame, decode_header, parse_prefix, PackletBuilder},
     ports::{Clock, ObjectStore, PutCondition, StoredRecord},
@@ -1222,4 +1223,34 @@ async fn adversarial_cbor_merkle_authority_traversal_and_grant_expiry_longevity(
     assert!(fixed_cfg.contains("[maintenance]\n\tauto = false\n"));
     assert!(!fixed_cfg.contains("auto = 256"));
     assert!(!fixed_cfg.contains("useRelativePaths = false"));
+}
+
+#[test]
+fn a_lease_request_and_an_attach_without_a_mode_have_their_wire_forms() {
+    let ask = r#"{"kind":"ws-lease","ipc_version":1,"workspace":"main"}"#;
+    let request: SpaceIpcRequest = serde_json::from_str(ask).unwrap();
+    request.validate().unwrap();
+    assert_eq!(serde_json::to_string(&request).unwrap(), ask);
+    let unknown = ask.replace("main", "main\",\"mode\":\"strict");
+    assert!(serde_json::from_str::<SpaceIpcRequest>(&unknown).is_err());
+
+    for (state, name) in [
+        (WorkspaceLeaseState::Held, "held"),
+        (WorkspaceLeaseState::Paused, "paused"),
+        (WorkspaceLeaseState::Fenced, "fenced"),
+        (WorkspaceLeaseState::Absent, "absent"),
+    ] {
+        let reply = serde_json::to_value(SpaceIpcResponse::WsLease { state }).unwrap();
+        assert_eq!(
+            reply,
+            serde_json::json!({ "kind": "ws-lease", "state": name })
+        );
+    }
+
+    let attach = r#"{"kind":"ws-attach","ipc_version":1,"workspace":"main"}"#;
+    let request: SpaceIpcRequest = serde_json::from_str(attach).unwrap();
+    assert!(matches!(
+        request,
+        SpaceIpcRequest::WsAttach { mode: None, .. }
+    ));
 }

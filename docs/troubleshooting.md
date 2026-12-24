@@ -178,9 +178,13 @@ A program that had a file of the Space open may get `Stale file handle`, or hang
 
 ## Exit code `75` (`LeaseFenced`) recovery
 
-Exit code **`75`** (`Error::LeaseFenced`) means your host's exclusive lease on a Space workspace was fenced — either because another host explicitly took over the workspace (`--takeover`, bumping the S3 `epoch` and causing `HTTP 412 Precondition Failed`), or because `strict` lease mode lost S3 connectivity for more than **120 seconds**.
+Exit code **`75`** (`Error::LeaseFenced`) means that this host may not write to a Space workspace any more. `kleya space status <SPACE>` says why:
 
-When fenced, `kleya-spaced` switches the workspace read-only (`ROFS`), stores your version of it in the bucket, and then moves it into the read-only quarantine tree so no work is lost:
+- **`paused`:** The workspace is in `strict` mode and could not check its lease in S3 for **120 seconds**. It is read-only, and your edits stay on this host. Restore the connection to S3. The workspace is writable again within about 20 seconds, without a new attach, unless another host has taken it. Then start the program again that `kleya space exec` has stopped. If this happens often, attach the workspace with `--lease-mode optimistic`.
+- **`fenced`:** Another host has taken over the workspace (`--takeover`). Follow the steps below.
+- **`failing` with `last_error`:** Another host has taken the workspace, and your edits could not be moved to quarantine yet. They are kept, and `kleya-spaced` tries again every 20 seconds.
+
+After a takeover, `kleya-spaced` switches the workspace read-only, stores your version of it in the bucket, and then moves it into the read-only quarantine tree so no work is lost. Without unstored edits there is no quarantine:
 
 ```text
 <mountpoint>/ws/.quarantine/<ws>@epoch-<N>/
@@ -206,7 +210,7 @@ When fenced, `kleya-spaced` switches the workspace read-only (`ROFS`), stores yo
    diff -ru ~/space/<SPACE>/ws/<WS>/ ~/space/<SPACE>/ws/.quarantine/<WS>@epoch-<N>/
    cp ~/space/<SPACE>/ws/.quarantine/<WS>@epoch-<N>/path/to/file ~/space/<SPACE>/ws/<WS>/path/to/file
    ```
-4. **Verify commits & clean up:** Commit your recovered changes in the active workspace (`jj status` / `git status`). The quarantine is read-only and stays until you delete the local store. Once you have rescued your edits and pushed your commits, `kleya space unmount <SPACE> --discard` does that. If you expect frequent brief disconnects while editing alone, mount or attach with `--lease-mode optimistic`.
+4. **Verify commits & clean up:** Commit your recovered changes in the active workspace (`jj status` / `git status`). The quarantine is read-only and stays until you delete the local store. Once you have rescued your edits and pushed your commits, `kleya space unmount <SPACE> --discard` does that.
 
 ## Refused Space records (exit `2`, or `74` from `gc`)
 

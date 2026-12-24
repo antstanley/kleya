@@ -348,7 +348,7 @@ mod tests {
 
     #[test]
     fn only_some_states_mean_that_edits_are_here_alone() {
-        use WorkspaceFlushState::{Clean, Failing, Fenced, Pending, Suspended};
+        use WorkspaceFlushState::{Clean, Failing, Fenced, Paused, Pending, Suspended};
         let status = |state| WorkspaceDurability {
             workspace: WorkspaceName::new("main").unwrap(),
             state,
@@ -360,7 +360,7 @@ mod tests {
         for state in [Clean, Fenced] {
             assert!(!status(state).has_unflushed_edits(), "{state}");
         }
-        for state in [Pending, Failing, Suspended] {
+        for state in [Pending, Failing, Paused, Suspended] {
             assert!(status(state).has_unflushed_edits(), "{state}");
         }
     }

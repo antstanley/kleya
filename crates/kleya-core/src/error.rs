@@ -76,7 +76,8 @@ pub enum Error {
     #[error("no subnet in default VPC of region {region}")]
     NoSubnetInDefaultVpc { region: String },
 
-    /// Active Space workspace lease was fenced by a higher epoch or exceeded strict grace.
+    /// Another host has taken the Space workspace, or its `strict` lease could not be checked in
+    /// time.
     #[error("workspace lease fenced ({space}/{workspace}): {reason}")]
     LeaseFenced {
         space: String,

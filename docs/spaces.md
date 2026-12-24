@@ -24,7 +24,7 @@ Mount the same Space across your personal MacBook, Linux desktop, and lab server
 
 ### 4. Offline-tolerant travel and intermittent links
 
-Continue reading cached files and editing your leased workspace while offline using `kleya-spaced`'s `k_local`-encrypted `redb` metadata store and local NVMe upper extents. Use `--lease-mode strict` (default, fences after 120s without S3) when preventing divergence matters most, or `--lease-mode optimistic` to keep editing offline with safe `ws/.quarantine/` preservation if another host takes over your workspace.
+Continue reading cached files and editing your leased workspace while offline using `kleya-spaced`'s `k_local`-encrypted `redb` metadata store and local NVMe upper extents. On your own machine a workspace stays writable for as long as you are offline (`--lease-mode optimistic`, the default of `kleya space mount`), and your edits go to `ws/.quarantine/` if another host takes it over meanwhile. Use `--lease-mode strict` when preventing divergence matters most: the workspace is then read-only after 120 seconds without S3. See [Lease heartbeats and offline modes](#lease-heartbeats-and-offline-modes).
 
 ## Available plugins, storage backends, and adapters
 
@@ -47,6 +47,8 @@ Spaces work with any S3-compatible object store supporting conditional writes (`
 - **Cloudflare R2** (`--endpoint-url https://<account-id>.r2.cloudflarestorage.com --region auto`)
 - **Tigris** (`--endpoint-url https://fly.storage.tigris.dev --region auto`)
 - **MinIO** (`--endpoint-url http://127.0.0.1:9000 --region us-east-1`). A member with write access may be able to set an object's modification time there, so remove bucket access as soon as a member leaves. A proxy in front of MinIO should drop `X-Minio-Source-*` request headers from members.
+
+Conditional reads and writes were tested on AWS S3, Cloudflare R2 and MinIO. Tigris, Ceph and other stores were not tested.
 
 Records in the bucket are judged by the time at which the store received them, so the store must:
 - set `Last-Modified` itself when an object is written, and never let members choose it or write replicas;
@@ -95,8 +97,8 @@ What `init` does:
 # Mount at ~/space/work and immediately lease workspace "main"
 kleya space mount work --ws main
 
-# Custom mountpoint and optimistic offline lease mode
-kleya space mount work --mountpoint ~/work-space --ws main --lease-mode optimistic
+# Custom mountpoint, and read-only after 120 seconds offline
+kleya space mount work --mountpoint ~/work-space --ws main --lease-mode strict
 ```
 
 `kleya space mount` auto-starts `kleya-spaced serve --space work` if not already running, mints a 24-hour signed `SpaceGrant`, wraps the derived domain subkeys to the daemon's ephemeral `ML-KEM-768` encapsulation key, zeroizes the root key, and mounts the loopback NFSv3 export:
@@ -164,7 +166,7 @@ Spaces support `git`, `jj`, or `both` (the default). Each concurrent human or ag
 ```bash
 # Attach a workspace locally
 kleya space ws attach work agent-1
-kleya space ws attach work agent-1 --lease-mode optimistic
+kleya space ws attach work agent-1 --lease-mode strict
 
 # List workspaces leased on this host
 kleya space ws list work
@@ -208,7 +210,7 @@ kleya space attach work --node dev --mountpoint /home/ec2-user/space/work --ws a
 
 Optional overrides:
 - `--mountpoint <PATH>`: target directory on the remote Node where `kleya-spaced` performs the OS loopback NFSv3 mount (if omitted, `kleya-spaced` attaches the Space VFS, `kleya/space/1` mesh, and workspace lease without mounting into the remote OS directory tree)
-- `--lease-mode strict|optimistic`: offline lease policy (default `strict`)
+- `--lease-mode strict|optimistic`: [offline lease policy](#lease-heartbeats-and-offline-modes) (default `strict` on Nodes; use `optimistic` if the Node has an unreliable connection)
 - `--grant-ttl-hours <HOURS>`: grant validity window (default `24`)
 
 ### Option 2: Single-pass launch + attach
@@ -313,7 +315,7 @@ If the command is interrupted, run it again. If it then finds nothing lost, but 
 
 When `commit_signing` is enabled (the default; pass `--no-commit-signing` to `space init` to disable), `kleya-spaced` automatically derives scoped per-`(workspace, epoch)` signing keys and exposes an OpenSSH `ssh-keygen -Y` compatible shim:
 
-- **`kleya space exec work --ws agent-1 -- <cmd>`** runs `<cmd>` with the workspace's active session credentials, author identity (`GIT_AUTHOR_*`, `GIT_COMMITTER_*`, `JJ_USER`, `JJ_EMAIL`), `KLEYA_SPACE`, `KLEYA_SPACE_WS`, and `GIT_CONFIG_*` entries pointing `gpg.ssh.program` at `kleya-spaced`'s `--sign-program` (default `kleya-space-sign-commit`) and `gpg.ssh.allowedSignersFile` at `<mountpoint>/repo/.git/kleya-space/allowed_signers`.
+- **`kleya space exec work --ws agent-1 -- <cmd>`** runs `<cmd>` with the workspace's active session credentials, author identity (`GIT_AUTHOR_*`, `GIT_COMMITTER_*`, `JJ_USER`, `JJ_EMAIL`), `KLEYA_SPACE`, `KLEYA_SPACE_WS`, and `GIT_CONFIG_*` entries pointing `gpg.ssh.program` at `kleya-spaced`'s `--sign-program` (default `kleya-space-sign-commit`) and `gpg.ssh.allowedSignersFile` at `<mountpoint>/repo/.git/kleya-space/allowed_signers`. It [stops `<cmd>`](#programs-in-a-workspace-that-was-lost) if the workspace is lost.
 - **`kleya space sign-commit -Y sign`** signs Git or Jujutsu commit payloads via `kleya-spaced` (reading `--space` / `KLEYA_SPACE` and `--ws` / `KLEYA_WORKSPACE`; if installing a `kleya-space-sign-commit` wrapper on `PATH`, forward `exec kleya space sign-commit --ws "${KLEYA_WORKSPACE:-$KLEYA_SPACE_WS}" "$@"`) and produces both an OpenSSH `SSHSIG` signature and a hybrid `mldsa65-ed25519` commit attestation.
 - **`kleya space sign-commit -Y verify|check-novalidate|find-principals`** delegates verification operations to `ssh-keygen`.
 
@@ -358,11 +360,29 @@ See the [Credentials Guide](credentials.md) for preset allowlists, provider bind
 
 ### Lease heartbeats and offline modes
 
-`kleya-spaced` refreshes active workspace leases in S3 every **20 seconds** (`LEASE_HEARTBEAT_SECONDS`).
+`kleya-spaced` checks in S3 every **20 seconds** that this host still holds its workspaces, also while you change nothing. If another host has taken one over, it becomes read-only here within that time, and your edits go to [quarantine](#epoch-fencing-exitcode75--wsquarantine). The lease mode says what happens while S3 cannot be reached:
 
-- **`strict` mode *(default)*:** If S3 is unreachable for more than **120 seconds** (`LEASE_STRICT_GRACE_SECONDS`), local writes to the leased workspace are fenced to prevent split-brain divergence.
-- **`optimistic` mode:** Allows continued local writes while offline and reconciles upon reconnect; if another host took over the workspace in the meantime, your stale epoch is fenced on sync.
+- **`optimistic` mode:** You can go on writing for as long as you are offline. If another host takes the workspace over meanwhile, both of you change it until you are online again, and then your edits go to quarantine.
+- **`strict` mode:** After **120 seconds** without a successful check the workspace is **paused**: it is read-only, and `kleya space status` shows it as `paused`. Your edits stay on this host, and nothing is moved. As soon as S3 answers and nobody has taken the workspace, you can write again without attaching it anew.
+
+| Command | Lease mode without `--lease-mode` |
+|---|---|
+| `kleya space mount` | `optimistic`, because your own machine may sleep or lose its network |
+| `kleya space attach --node`, `kleya launch --space` | `strict`, because a Node without a network is usually about to be replaced |
+| `kleya node harness --space` | The mode in which the Node holds the workspace, and `strict` if it does not |
+| `kleya space ws attach` | The mode with which the Space was last mounted or attached on this host |
+
+Attach a workspace again with `--lease-mode` to change its mode. It applies at once.
+
+Time in which the host sleeps counts too. When a `strict` workspace has reached its limit, for example after your laptop has slept, writes wait for up to 5 seconds for one more check, so work goes on if the network is back by then.
+
 - **Cold reads while offline:** Wait for a source and fail with an I/O error after 15 seconds (`COLD_READ_TIMEOUT_SECONDS`). Files that are cached or changed locally stay readable meanwhile. See [Where file contents come from](#where-file-contents-come-from).
+
+### Programs in a workspace that was lost
+
+`kleya space exec` checks its workspace every two seconds. If the workspace is paused, or another host has taken it, the program is asked to end (`SIGTERM`), is killed 10 seconds later, and the command exits `75`. If the workspace is lost already, the program is not started. Only the program itself is stopped, so one that starts others must end them.
+
+`kleya node harness` does not stop its program. A coding agent there gets `Read-only file system` for every write, and may report this as a problem of the files or the machine. Look at `kleya space status` for the Space on the Node before you follow its advice.
 
 ### Chunk cache and disk space
 
@@ -372,14 +392,14 @@ Each Space caches the file content it has fetched, encrypted, up to `cache_max_g
 
 ### Epoch fencing (`ExitCode::75`) & `ws/.quarantine/`
 
-If another host takes over a workspace (`kleya space ws attach <space> <ws> --takeover`), S3 conditional writes (`If-Match`) reject the old holder's stale epoch with `HTTP 412 Precondition Failed`:
+If another host takes over a workspace (`kleya space ws attach <space> <ws> --takeover`), the old holder finds out at its next check or flush:
 
 1. `kleya-spaced` stores what open files still have in the kernel's cache, switches the workspace read-only (`ROFS`), and surfaces `Error::LeaseFenced` (**exit code `75`**) to `kleya`.
 2. Any unflushed dirty local edits are preserved safely under the read-only recovery tree:
    ```text
    <mountpoint>/ws/.quarantine/<ws>@epoch-<N>/
    ```
-   This includes edits made while `kleya-spaced` finds the other host. They are stored in the bucket before the other host's version appears in `ws/<ws>/`.
+   This includes edits made while `kleya-spaced` finds the other host. They are stored in the bucket before the other host's version appears in `ws/<ws>/`. If you had no unstored edits, there is no quarantine, and `ws/<ws>/` shows the other host's version.
 3. To recover, inspect your quarantined files, and copy or diff what you want into a freshly attached workspace. The quarantine stays on this host, also after an unmount or a restart, until you [delete the local store](#what-stays-on-a-host).
 
 The quarantine always has every file you modified. Files you had not modified are only references to the snapshot you were working from. They are certain to be readable only if your host published its quarantine record within 17 hours of that snapshot being replaced, because [garbage collection](#garbage-collection-unmounting-and-daemon-lifecycle) may remove them later.
@@ -486,7 +506,7 @@ Edits are stored in the bucket only when you release a workspace or unmount the 
 
 **Mount the Space again to go on**, with the same command as before. Your edits are there again, and each workspace continues where it was. If another host has taken a workspace meanwhile, your edits go to [quarantine](#epoch-fencing-exitcode75--wsquarantine). On a launched Node, use `kleya space attach work --node dev`.
 
-`kleya space status work` shows each workspace as `clean`, `pending`, `failing`, `fenced` or `suspended`, with the number and size of files that are not stored. Without a running daemon it says whether a store is kept and whether that may have edits that are stored nowhere else.
+`kleya space status work` shows each workspace as `clean`, `pending`, `failing`, `paused`, `fenced` or `suspended`, with the number and size of files that are not stored. Without a running daemon it says whether a store is kept and whether that may have edits that are stored nowhere else.
 
 **`repo/`, `artifacts/` and `shared/` are never uploaded.** Only the files of workspaces are. Commits therefore exist only on the host where you made them until you push them to a Git remote. If you have written to one of these directories, the local store is kept after every unmount, `status` lists them as `unpublished`, and `ws release` warns about `repo/`. `kleya terminate` names them, because they are lost with the Node.
 
