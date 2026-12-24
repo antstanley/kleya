@@ -81,3 +81,49 @@ async fn the_directory_of_the_claims_does_not_go_with_shared() {
     let shared = vfs.lookup_rel_path(SHARED_DIR).unwrap().unwrap();
     assert_eq!(names(&vfs, shared), [CLAIMS_DIR]);
 }
+
+#[tokio::test]
+async fn only_shared_claims_is_special() {
+    let tmp = tempfile::tempdir().unwrap();
+    let vfs = mount(tmp.path());
+    let ino = |path: &str| vfs.lookup_rel_path(path).unwrap().unwrap();
+    let (shared, artifacts) = (ino(SHARED_DIR), ino("artifacts"));
+    let any = SAttr3::default;
+    let notes = vfs.mkdir(shared, "notes", any()).unwrap().ino;
+    for dir in [notes, artifacts] {
+        let made = vfs.mkdir(dir, CLAIMS_DIR, any()).unwrap().ino;
+        assert_ne!(made, VIRTUAL_CLAIMS_DIR_INO);
+        assert_eq!(vfs.lookup(dir, CLAIMS_DIR).unwrap().0, made);
+        let how = CreateHow3::Unchecked(any());
+        let _ = vfs.create(made, "a b", how).await.unwrap();
+        assert_eq!(names(&vfs, made), ["a b"]);
+    }
+    let _ = vfs.mkdir(artifacts, SHARED_DIR, any()).unwrap();
+    let _ = vfs
+        .rename(artifacts, SHARED_DIR, notes, SHARED_DIR)
+        .unwrap();
+    let _ = vfs.rmdir(notes, SHARED_DIR).unwrap();
+    let own = vfs.lookup(shared, CLAIMS_DIR).unwrap().0;
+    assert_eq!(own, VIRTUAL_CLAIMS_DIR_INO);
+    assert_eq!(vfs.lookup(own, ".").unwrap().0, own);
+    assert_eq!(vfs.lookup(own, "..").unwrap().0, shared);
+}
+
+#[tokio::test]
+async fn attributes_are_set_only_if_the_guard_holds() {
+    let tmp = tempfile::tempdir().unwrap();
+    let vfs = mount(tmp.path());
+    let dir = VIRTUAL_CLAIMS_DIR_INO;
+    let ctime = vfs.getattr(dir).unwrap().ctime;
+    let other = NfsTime3 {
+        seconds: ctime.seconds + 1,
+        ..ctime
+    };
+    let mode = SAttr3 {
+        mode: Some(0o700),
+        ..SAttr3::default()
+    };
+    assert!(vfs.setattr(dir, mode, Some(ctime)).await.is_ok());
+    let refused = vfs.setattr(dir, mode, Some(other)).await;
+    assert_eq!(refused.unwrap_err().0, NfsStat3::NotSync);
+}
