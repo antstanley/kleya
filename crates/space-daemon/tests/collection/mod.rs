@@ -2,7 +2,10 @@
 //! workspaces that have lost objects. The daemons and the worker are the real ones, and each
 //! reaches one bucket in memory through a [`Line`] that a test can stop, delay or cut.
 
-use super::{build_custom_attach_request, spawn_daemon_with_clock, Node, SpaceAuthority, T0};
+use super::{
+    build_custom_attach_request, daemon_options, CancellationToken, FakeMounts, Node,
+    SpaceAuthority, T0,
+};
 use base64::{engine::general_purpose::STANDARD as B64, Engine as _};
 use space_core::{
     access::AccessState,
@@ -29,7 +32,11 @@ use space_core::{
     ports::{Clock, Conditional, ObjectData, ObjectMeta, ObjectStore, PutCondition, StoredRecord},
     Result, SpaceError,
 };
-use space_daemon::{records::put_sealed, run::RunningDaemon, worker::execute_worker};
+use space_daemon::{
+    records::put_sealed,
+    run::{self, RunningDaemon},
+    worker::execute_worker,
+};
 use space_nfs::{
     proto::{access3, CreateHow3, SAttr3},
     SpaceVfs,
@@ -47,6 +54,7 @@ use tempfile::TempDir;
 mod access;
 mod flush;
 mod gc;
+mod heartbeats;
 mod kept;
 mod orders;
 mod recover;
@@ -320,6 +328,7 @@ impl Lab {
             node: Box::pin(Node::new()).await,
             line: self.line(),
             daemon: None,
+            beats_by_itself: false,
         }
     }
 
@@ -720,6 +729,8 @@ struct Host {
     node: Node,
     line: Arc<Line>,
     daemon: Option<RunningDaemon>,
+    /// Whether the daemon checks its leases without being asked to.
+    beats_by_itself: bool,
 }
 
 impl Host {
@@ -732,8 +743,10 @@ impl Host {
         let store = Arc::clone(&self.line) as Arc<dyn ObjectStore>;
         let clock = Arc::clone(&self.lab.clock) as Arc<dyn Clock>;
         let (run_dir, state) = (&self.node.kleyad.run_dir, self.node.state_dir());
-        let daemon = spawn_daemon_with_clock("alpha", run_dir, &state, store, clock);
-        self.daemon = Some(daemon);
+        let mounts = Arc::new(FakeMounts::default());
+        let mut options = daemon_options("alpha", (run_dir, &state), store, clock, mounts);
+        options.heartbeats_on_request = !self.beats_by_itself;
+        self.daemon = Some(run::start(options, CancellationToken::new()).unwrap());
     }
 
     /// Start the daemon and attach the Space with a grant of the first generation.

@@ -1309,7 +1309,19 @@ fn spawn_daemon_with_mounts(
     clock: Arc<dyn Clock>,
     os_mounts: Arc<dyn OsMounts>,
 ) -> RunningDaemon {
-    let opts = DaemonOptions {
+    let options = daemon_options(space, (run_dir, state_dir), store, clock, os_mounts);
+    start(options, CancellationToken::new()).unwrap()
+}
+
+/// Options of a daemon that checks its leases only when a test asks it to.
+fn daemon_options(
+    space: &str,
+    (run_dir, state_dir): (&Path, &Path),
+    store: Arc<dyn ObjectStore>,
+    clock: Arc<dyn Clock>,
+    os_mounts: Arc<dyn OsMounts>,
+) -> DaemonOptions {
+    DaemonOptions {
         space: SpaceName::new(space).unwrap(),
         run_dir: run_dir.to_path_buf(),
         state_dir: state_dir.to_path_buf(),
@@ -1320,8 +1332,7 @@ fn spawn_daemon_with_mounts(
         os_mounts,
         clock,
         heartbeats_on_request: true,
-    };
-    start(opts, CancellationToken::new()).unwrap()
+    }
 }
 
 fn build_custom_attach_request(
