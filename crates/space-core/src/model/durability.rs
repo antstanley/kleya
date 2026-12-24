@@ -57,6 +57,9 @@ pub enum WorkspaceFlushState {
     Pending,
     /// The last flush failed. The edits are kept.
     Failing,
+    /// The workspace is read-only, because its lease could not be checked for as long as `strict`
+    /// allows. A successful check ends that. There may be edits.
+    Paused,
     /// Another host has taken the workspace. Its former edits here are quarantined.
     Fenced,
     /// The edits wait for a grant.
@@ -69,6 +72,7 @@ impl std::fmt::Display for WorkspaceFlushState {
             Self::Clean => "clean",
             Self::Pending => "pending",
             Self::Failing => "failing",
+            Self::Paused => "paused",
             Self::Fenced => "fenced",
             Self::Suspended => "suspended",
         })
@@ -112,13 +116,14 @@ pub struct WorkspaceDurability {
 }
 
 impl WorkspaceDurability {
-    /// Whether edits of the workspace exist on this host only.
+    /// Whether edits of the workspace may exist on this host only.
     #[must_use]
     pub const fn has_unflushed_edits(&self) -> bool {
         match self.state {
             WorkspaceFlushState::Clean | WorkspaceFlushState::Fenced => false,
             WorkspaceFlushState::Pending
             | WorkspaceFlushState::Failing
+            | WorkspaceFlushState::Paused
             | WorkspaceFlushState::Suspended => true,
         }
     }

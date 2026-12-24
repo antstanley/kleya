@@ -35,7 +35,6 @@ use space_core::{
     vcs::{normalize_worktree_backpointer, normalize_worktree_gitfile},
     Result, SpaceError,
 };
-use tokio::sync::watch;
 use std::{
     collections::{BTreeMap, BTreeSet},
     sync::{
@@ -43,6 +42,7 @@ use std::{
         Arc, Mutex, RwLock,
     },
 };
+use tokio::sync::watch;
 
 mod staging;
 

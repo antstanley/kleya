@@ -13,9 +13,9 @@
 pub mod access;
 mod cache;
 pub mod crash;
-mod gate;
 mod dispatch;
 pub mod flights;
+mod gate;
 pub mod inode_locks;
 pub mod limits;
 mod listener;
@@ -32,10 +32,10 @@ pub mod xdr;
 
 pub use cache::{CacheStats, ChunkOrigin};
 pub use crash::crash_point;
-pub use gate::{LeaseGate, Writes};
 pub use flights::{
     ChunkFlights, ChunkHydrator, ColdReadPolicy, FetchIntent, OfflineChunkHydrator, Unavailable,
 };
+pub use gate::{LeaseGate, Writes};
 pub use inode_locks::{ExclusiveInodeLock, InodeLocks, SharedInodeLock};
 pub use listener::{NfsAddress, NfsEndpoint};
 pub use mount::{

@@ -12,9 +12,7 @@ use crate::{
         },
     },
     error::{RecordTimeReason, Result, SpaceError},
-    limits::{
-        FLUSH_COMMIT_SECONDS_MAX, GC_RETENTION_SECONDS, GIT_LOCK_TTL_SECONDS,
-    },
+    limits::{FLUSH_COMMIT_SECONDS_MAX, GC_RETENTION_SECONDS, GIT_LOCK_TTL_SECONDS},
     model::{
         Blake3Digest, GitRefLock, IrohEndpointId, LeaseMark, LeaseMode, QuarantineRecord,
         SpaceGrant, VcsMode, WorkspaceLease, WorkspaceName,

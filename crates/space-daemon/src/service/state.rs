@@ -2,6 +2,7 @@
 
 use super::{
     durable::{Durability, Fence},
+    heartbeat::Watching,
     ActiveLease, OwnRecord,
 };
 use crate::{
@@ -15,8 +16,8 @@ use space_core::{
     crypto::{verify_space_grant, AttachSubkeys},
     leases::WorkspaceLeaseManager,
     model::{
-        Blake3Digest, CommitAttestation, CommitSigningCert, IrohEndpointId, KeyId, SpaceConfig,
-        SpaceGrant, SpaceName, StoreCopyWindow, VcsMode, WorkspaceName,
+        Blake3Digest, CommitAttestation, CommitSigningCert, IrohEndpointId, KeyId, LeaseMode,
+        SpaceConfig, SpaceGrant, SpaceName, StoreCopyWindow, VcsMode, WorkspaceName,
     },
     ports::ObjectStore,
     slices::SpaceIgnore,
@@ -98,8 +99,12 @@ pub(super) struct AttachedSpace {
     pub(super) nfs: Option<NfsServerHandle>,
     pub(super) vfs: Arc<SpaceVfs>,
     pub(super) local: LocalStore,
+    /// Tells heartbeats and writes about `leases`.
+    pub(super) watching: Watching,
     /// Where the Space is mounted, or was mounted last.
     pub(super) mountpoint: Option<PathBuf>,
+    /// Lease mode with which the Space was last mounted or attached here.
+    pub(super) lease_mode: Option<LeaseMode>,
     pub(super) leases: BTreeMap<WorkspaceName, ActiveLease>,
     /// Workspaces that another host has taken since they were attached here.
     pub(super) fenced: BTreeMap<WorkspaceName, Fence>,
@@ -136,6 +141,7 @@ pub(super) struct SuspendedSpace {
     /// How the last grant ended.
     pub(super) ended: GrantEnd,
     pub(super) mountpoint: Option<PathBuf>,
+    pub(super) lease_mode: Option<LeaseMode>,
     pub(super) local: LocalStore,
     /// Leases without their commit-signing keys. The next flush continues from them.
     pub(super) leases: BTreeMap<WorkspaceName, ActiveLease>,

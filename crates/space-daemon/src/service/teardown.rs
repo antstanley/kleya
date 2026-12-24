@@ -93,6 +93,7 @@ impl SpaceDaemon {
             nfs,
             local,
             mountpoint,
+            lease_mode,
             mut leases,
             fenced,
             ignore,
@@ -106,6 +107,7 @@ impl SpaceDaemon {
             config,
             ended,
             mountpoint,
+            lease_mode,
             local,
             leases,
             fenced,
@@ -282,6 +284,7 @@ impl SpaceDaemon {
         };
         let Err(err) = self.write_back_and_unmount(mountpoint).await else {
             server.shutdown().await;
+            attached.sync_watch();
             return Ok(None);
         };
         if !force {
@@ -292,6 +295,7 @@ impl SpaceDaemon {
         server.revoke().await;
         let since = Instant::now();
         let _ = self.force_unmount(mountpoint).await;
+        attached.sync_watch();
         Ok(Some(RevokedServer { server, since }))
     }
 

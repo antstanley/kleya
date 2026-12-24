@@ -19,7 +19,7 @@ pub use access_search::{
 };
 pub use durability::{
     DurabilityStatus, LocalStoreRecord, UnpublishedArea, WorkspaceDurability, WorkspaceFlushState,
-    LOCAL_STORE_RECORD_FILE,
+    WorkspaceLeaseState, LOCAL_STORE_RECORD_FILE,
 };
 pub use identifiers::{
     AuthorIdentity, Blake3Digest, CommitVcs, EndpointToken, GrantRole, IrohEndpointId, KeyId,

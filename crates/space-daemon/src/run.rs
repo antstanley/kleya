@@ -26,6 +26,7 @@ pub struct RunningDaemon {
     ipc_task: JoinHandle<()>,
     expiry_task: JoinHandle<()>,
     access_task: JoinHandle<()>,
+    heartbeat_task: JoinHandle<()>,
     instance_lock: Flock<File>,
 }
 
@@ -67,6 +68,8 @@ impl RunningDaemon {
         let _ = self.registration_task.await;
         let _ = self.expiry_task.await;
         let _ = self.access_task.await;
+        self.daemon.stop_heartbeats();
+        let _ = self.heartbeat_task.await;
         let res = self.daemon.shutdown_cleanup().await;
         let retained = self.daemon.retained_store();
         drop(self.instance_lock);
@@ -155,6 +158,7 @@ pub fn start(options: DaemonOptions, shutdown: CancellationToken) -> Result<Runn
     let ipc_task = spawn_ipc_server(listener, Arc::clone(&daemon), shutdown.clone());
     let expiry_task = spawn_grant_expiry_watcher(Arc::clone(&daemon), shutdown.clone());
     let access_task = spawn_access_poll(Arc::clone(&daemon), shutdown.clone());
+    let heartbeat_task = tokio::spawn(Arc::clone(&daemon).run_heartbeats());
     Ok(RunningDaemon {
         daemon,
         control_socket,
@@ -163,6 +167,7 @@ pub fn start(options: DaemonOptions, shutdown: CancellationToken) -> Result<Runn
         ipc_task,
         expiry_task,
         access_task,
+        heartbeat_task,
         instance_lock,
     })
 }

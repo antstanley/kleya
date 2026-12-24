@@ -256,7 +256,9 @@ pub fn build_accepted_reply(xid: u32, stat: AcceptStat, body: &[u8]) -> Vec<u8> 
 /// [`build_accepted_reply`] and has a result.
 pub(crate) fn nfs_status(reply: &[u8]) -> Option<u32> {
     let result = reply.get(ACCEPTED_HEADER_BYTES..)?;
-    result.first_chunk().map(|status| u32::from_be_bytes(*status))
+    result
+        .first_chunk()
+        .map(|status| u32::from_be_bytes(*status))
 }
 
 /// Build an ONC-RPC v2 `PROG_MISMATCH` reply advertising `[low, high]`.

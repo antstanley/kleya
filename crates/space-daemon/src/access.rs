@@ -347,17 +347,20 @@ impl AccessFollower {
 
     /// Read the record if that is due or `at_once` is set. Returns whether it was read.
     pub async fn poll(&self, at_once: bool) -> bool {
-        let Some(source) = self.source() else {
-            return false;
-        };
+        matches!(self.try_poll(at_once).await, Some(Ok(())))
+    }
+
+    /// Like [`AccessFollower::poll`], but tell a failure from a read that was not due.
+    pub async fn try_poll(&self, at_once: bool) -> Option<Result<()>> {
+        let source = self.source()?;
         if !at_once && !self.is_due().await {
-            return false;
+            return None;
         }
-        if let Err(err) = self.refresh(&source).await {
+        let read = self.refresh(&source).await.map(drop);
+        if let Err(err) = &read {
             warn!(error = %err, "the access record could not be read");
-            return false;
         }
-        true
+        Some(read)
     }
 }
 

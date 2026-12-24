@@ -144,7 +144,7 @@ impl ColdReadPolicy {
 
     /// Whether a reply waits in place of `NFS3ERR_JUKEBOX`: that of a read until its chunk is
     /// there or cannot be had, and that of a change until the workspace takes it or refuses it.
-    const fn holds_replies(&self) -> bool {
+    pub(crate) const fn holds_replies(&self) -> bool {
         self.jukebox_window.is_zero()
     }
 }

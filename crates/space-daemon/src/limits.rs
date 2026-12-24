@@ -7,8 +7,8 @@ use kleya_core::limits::{
     UNAUTHENTICATED_RECEIVE_WINDOW_BYTES,
 };
 use space_core::limits::{
-    ACCESS_POLL_SECONDS, CHUNK_MAX_BYTES, CONTROL_FRAME_BYTES_MAX, HYDRATION_ATTEMPT_TIMEOUT_MS,
-    PEER_REFRESH_SECONDS,
+    ACCESS_POLL_SECONDS, CHUNK_MAX_BYTES, COLD_READ_JUKEBOX_SECONDS, CONTROL_FRAME_BYTES_MAX,
+    HYDRATION_ATTEMPT_TIMEOUT_MS, LEASE_HEARTBEAT_SECONDS, PEER_REFRESH_SECONDS,
 };
 use space_nfs::limits::{
     NFS_REVOKE_DRAIN_SECONDS, OS_MOUNT_PREPARE_TIMEOUT_SECONDS, OS_MOUNT_TABLE_TIMEOUT_SECONDS,
@@ -133,6 +133,17 @@ pub const HAND_BACK_TIMEOUT: Duration = Duration::from_secs(5);
 /// All of a host's reads wait for each other, so one that is never answered must not last.
 pub const ACCESS_READ_TIMEOUT: Duration = Duration::from_secs(30);
 
+/// Limit on each attempt of the last check before a `strict` workspace is paused.
+///
+/// A connection that did not outlast the sleep of the host must not use up all the time there is.
+pub const LEASE_LAST_CHECK_ATTEMPT: Duration = Duration::from_secs(2);
+
+/// Wait between two attempts of that check.
+pub const LEASE_LAST_CHECK_PAUSE: Duration = Duration::from_millis(500);
+
+/// How often the daemon looks whether a heartbeat is due or has taken too long.
+pub const LEASE_WATCH_INTERVAL: Duration = Duration::from_secs(1);
+
 /// Maximum number of commit attestations waiting in the journal.
 pub const ATTESTATION_JOURNAL_MAX: usize = 4_096;
 
@@ -161,6 +172,12 @@ const _: () = assert!(SNAPSHOT_STREAM_FRAME_BYTES < WIRE_FRAME_BYTES_MAX);
 const _: () = assert!(2 * SIGNING_STORE_TIMEOUT.as_secs() < IPC_TIMEOUT.as_secs());
 const _: () = assert!(2 * HAND_BACK_TIMEOUT.as_secs() < IPC_TIMEOUT.as_secs());
 const _: () = assert!(ACCESS_READ_TIMEOUT.as_secs() < ACCESS_POLL_SECONDS);
+// Two attempts have time to fail before the last one.
+const _: () = assert!(
+    2 * (LEASE_LAST_CHECK_ATTEMPT.as_millis() + LEASE_LAST_CHECK_PAUSE.as_millis())
+        <= (COLD_READ_JUKEBOX_SECONDS * 1_000) as u128
+);
+const _: () = assert!(LEASE_WATCH_INTERVAL.as_secs() < LEASE_HEARTBEAT_SECONDS);
 const _: () =
     assert!(OS_MOUNT_PREPARE_TIMEOUT_SECONDS + OS_MOUNT_TIMEOUT_SECONDS < IPC_TIMEOUT.as_secs());
 const _: () = assert!(
