@@ -142,8 +142,9 @@ impl ColdReadPolicy {
         (first + self.timeout_window).max(joined + attempt.min(self.timeout_window))
     }
 
-    /// Whether a read is held until its chunk is there or cannot be had.
-    const fn holds_reads(&self) -> bool {
+    /// Whether a reply waits in place of `NFS3ERR_JUKEBOX`: that of a read until its chunk is
+    /// there or cannot be had, and that of a change until the workspace takes it or refuses it.
+    const fn holds_replies(&self) -> bool {
         self.jukebox_window.is_zero()
     }
 }
@@ -548,7 +549,7 @@ impl Shared {
             return Ok(());
         }
         if self.hydrator.may_still_find(digest) {
-            return if is_read && !self.policy.holds_reads() {
+            return if is_read && !self.policy.holds_replies() {
                 Err(Unavailable::NotYet)
             } else {
                 Ok(())

@@ -13,6 +13,7 @@
 pub mod access;
 mod cache;
 pub mod crash;
+mod gate;
 mod dispatch;
 pub mod flights;
 pub mod inode_locks;
@@ -31,6 +32,7 @@ pub mod xdr;
 
 pub use cache::{CacheStats, ChunkOrigin};
 pub use crash::crash_point;
+pub use gate::{LeaseGate, Writes};
 pub use flights::{
     ChunkFlights, ChunkHydrator, ColdReadPolicy, FetchIntent, OfflineChunkHydrator, Unavailable,
 };

@@ -6,6 +6,7 @@
 use crate::{
     access::{authorize, authorize_mount, settle_claim, Access, Phase},
     dispatch::{serve_connection, Connection},
+    gate::hold_has_ended,
     limits::{
         EXPORT_PATH_BYTES_MAX, EXPORT_TOKEN_BYTES, NFS_ACCEPT_RETRY_DELAY_MS, NFS_CONNECTIONS_MAX,
     },
@@ -17,8 +18,8 @@ use crate::{
         FSF3_SYMLINK, MOUNT_PROGRAM, MOUNT_V3, NFS_PROGRAM, NFS_V3, VERF3_LEN,
     },
     rpc::{
-        build_accepted_reply, build_auth_error_reply, build_prog_mismatch_reply, AcceptStat,
-        RpcCall, AUTH_SYS,
+        build_accepted_reply, build_auth_error_reply, build_prog_mismatch_reply, nfs_status,
+        AcceptStat, RpcCall, AUTH_SYS,
     },
     storage::ROOT_INO,
     vfs::SpaceVfs,
@@ -372,8 +373,32 @@ async fn handle_authorized_nfs(
     let Some(vfs) = &served.vfs else {
         return refused(NfsStat3::Stale);
     };
-    let procedure = handle_nfs(ctx, vfs, call, access);
+    let procedure = answer_nfs(ctx, vfs, call, access);
     connection.run(ctx, procedure).await.unwrap_or_else(refused)
+}
+
+/// Run a procedure, and run it again once a workspace that held it up no longer does, if replies
+/// are to wait on this system. A procedure that ends with `NFS3ERR_JUKEBOX` has changed nothing.
+async fn answer_nfs(
+    ctx: &ServerCtx,
+    vfs: &SpaceVfs,
+    call: &RpcCall<'_>,
+    access: Access,
+) -> Vec<u8> {
+    let mut holds = vfs.holds_to_wait_for();
+    loop {
+        if let Some(holds) = &mut holds {
+            holds.mark_unchanged();
+        }
+        let reply = handle_nfs(ctx, vfs, call, access).await;
+        let Some(holds) = &mut holds else {
+            return reply;
+        };
+        let is_put_off = nfs_status(&reply) == Some(NfsStat3::Jukebox as u32);
+        if !is_put_off || !hold_has_ended(holds).await {
+            return reply;
+        }
+    }
 }
 
 /// Whether the first argument of a call is the handle of the mount's root directory.

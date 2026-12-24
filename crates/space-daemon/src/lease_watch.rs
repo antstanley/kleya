@@ -1,0 +1,410 @@
+//! When each held lease was last found unchanged, and what follows from that for writes.
+//!
+//! The daemon's state lock can be held for as long as a flush takes. What a heartbeat and a write
+//! need is therefore kept here, under a lock of its own that is never held across an await.
+//! [`crate::service::SpaceDaemon`] copies the lease list to it after each change.
+//!
+//! | State of a `strict` workspace | Writes |
+//! |---|---|
+//! | [`Phase::Open`], checked less than `LEASE_STRICT_GRACE_SECONDS` ago | accepted |
+//! | [`Phase::LastCheck`]: the limit has passed, and the daemon checks once more | held |
+//! | [`Phase::WriteBack`]: that failed, and the kernel sends what programs have written | accepted |
+//! | [`Phase::Paused`] | refused |
+//!
+//! A successful check or flush leads back to [`Phase::Open`] from everywhere. An `optimistic`
+//! workspace is always open.
+
+use space_core::{
+    limits::{LEASE_HEARTBEAT_SECONDS, LEASE_STRICT_GRACE_SECONDS},
+    model::{WorkspaceDurability, WorkspaceFlushState, WorkspaceLeaseState, WorkspaceName},
+    ports::{Clock, Moment, ObjectStore},
+};
+use space_nfs::{LeaseGate, SpaceVfs, Writes};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    path::PathBuf,
+    sync::{Arc, Mutex, MutexGuard, PoisonError, Weak},
+    time::Duration,
+};
+use tokio::sync::{watch, Notify};
+
+const HEARTBEAT: Duration = Duration::from_secs(LEASE_HEARTBEAT_SECONDS);
+const STRICT_GRACE: Duration = Duration::from_secs(LEASE_STRICT_GRACE_SECONDS);
+
+/// What a heartbeat needs to know of a held lease.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct WatchedLease {
+    /// Key of the lease object.
+    pub(crate) key: String,
+    /// `ETag` of the lease that this host stored or accepted last.
+    pub(crate) etag: String,
+    pub(crate) is_strict: bool,
+    /// A moment at which the lease was still this host's.
+    pub(crate) checked: Moment,
+}
+
+/// The lease list of an attached Space, as the watch needs it.
+pub(crate) struct WatchedSpace {
+    pub(crate) store: Arc<dyn ObjectStore>,
+    pub(crate) vfs: Weak<SpaceVfs>,
+    /// Where the Space is mounted now.
+    pub(crate) mountpoint: Option<PathBuf>,
+    pub(crate) leases: BTreeMap<WorkspaceName, WatchedLease>,
+    pub(crate) fenced: BTreeSet<WorkspaceName>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Phase {
+    Open,
+    LastCheck,
+    WriteBack,
+    Paused,
+}
+
+/// What is to be done for a workspace now.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Beat {
+    /// Check its lease.
+    Check,
+    /// Its limit has passed: check it once more, and pause it if that fails.
+    LastCheck,
+}
+
+struct Entry {
+    lease: WatchedLease,
+    /// When the last check began, or a flush committed.
+    tried: Moment,
+    phase: Phase,
+    /// Whether a beat runs, which decides on the phase.
+    is_busy: bool,
+    /// Why the last check that the store answered was not a success.
+    error: Option<String>,
+}
+
+impl Entry {
+    fn new(lease: WatchedLease) -> Self {
+        Self {
+            tried: lease.checked,
+            lease,
+            phase: Phase::Open,
+            is_busy: false,
+            error: None,
+        }
+    }
+
+    /// Whether the workspace may no longer be written to without another check.
+    fn is_overdue(&self, now: Moment) -> bool {
+        self.lease.is_strict && now.since(self.lease.checked) >= STRICT_GRACE
+    }
+
+    fn next_beat(&self, now: Moment) -> Option<Beat> {
+        if self.is_busy {
+            return None;
+        }
+        // A paused workspace goes on being checked as before.
+        if self.phase != Phase::Paused && self.is_overdue(now) {
+            return Some(Beat::LastCheck);
+        }
+        (now.since(self.tried) >= HEARTBEAT).then_some(Beat::Check)
+    }
+
+    /// Note that the lease was this host's at `at`.
+    fn note_checked(&mut self, at: Moment, now: Moment) {
+        self.lease.checked = self.lease.checked.later(at);
+        self.tried = self.tried.later(at);
+        // An answer from before the host fell asleep says nothing about the time since.
+        if !self.is_overdue(now) {
+            self.phase = Phase::Open;
+        }
+    }
+}
+
+#[derive(Default)]
+struct Watched {
+    space: Option<WatchedSpaceParts>,
+    entries: BTreeMap<WorkspaceName, Entry>,
+    fenced: BTreeSet<WorkspaceName>,
+    /// The daemon ends, and nobody will check any more.
+    has_stopped: bool,
+}
+
+#[derive(Clone)]
+struct WatchedSpaceParts {
+    store: Arc<dyn ObjectStore>,
+    vfs: Weak<SpaceVfs>,
+    mountpoint: Option<PathBuf>,
+}
+
+/// The leases that this daemon holds, as its heartbeats see them.
+pub(crate) struct LeaseWatch {
+    clock: Arc<dyn Clock>,
+    watched: Mutex<Watched>,
+    /// Whether a workspace is in [`Phase::LastCheck`].
+    holds: watch::Sender<bool>,
+    /// A write has met the limit.
+    limit_met: Notify,
+}
+
+impl LeaseWatch {
+    pub(crate) fn new(clock: Arc<dyn Clock>) -> Self {
+        Self {
+            clock,
+            watched: Mutex::default(),
+            holds: watch::channel(false).0,
+            limit_met: Notify::new(),
+        }
+    }
+
+    fn lock(&self) -> MutexGuard<'_, Watched> {
+        self.watched.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Publish whether anything is held, before the lock on `watched` is given back.
+    fn publish(&self, watched: &Watched) {
+        let mut entries = watched.entries.values();
+        let holds = entries.any(|entry| entry.phase == Phase::LastCheck) && !watched.has_stopped;
+        self.holds
+            .send_if_modified(|before| std::mem::replace(before, holds) != holds);
+    }
+
+    /// Take over the lease list of `space`.
+    ///
+    /// A workspace that stays held keeps its phase. A lease that was stored since counts as a
+    /// check at the moment that comes with it.
+    pub(crate) fn sync(&self, space: WatchedSpace) {
+        let now = self.clock.moment();
+        let mut watched = self.lock();
+        let mut before = std::mem::take(&mut watched.entries);
+        for (workspace, lease) in space.leases {
+            let entry = match before.remove(&workspace) {
+                Some(mut entry) => {
+                    let checked = lease.checked;
+                    let last = std::mem::replace(&mut entry.lease, lease).checked;
+                    entry.lease.checked = last;
+                    entry.note_checked(checked, now);
+                    entry
+                }
+                None => Entry::new(lease),
+            };
+            watched.entries.insert(workspace, entry);
+        }
+        watched.fenced = space.fenced;
+        assert!(watched
+            .fenced
+            .iter()
+            .all(|fenced| !watched.entries.contains_key(fenced)));
+        watched.space = Some(WatchedSpaceParts {
+            store: space.store,
+            vfs: space.vfs,
+            mountpoint: space.mountpoint,
+        });
+        self.publish(&watched);
+    }
+
+    /// Forget the Space, and with it the access to its store.
+    pub(crate) fn clear(&self) {
+        let mut watched = self.lock();
+        let has_stopped = watched.has_stopped;
+        *watched = Watched {
+            has_stopped,
+            ..Watched::default()
+        };
+        self.publish(&watched);
+    }
+
+    /// Hold nothing any more, because no check will come that ends it.
+    pub(crate) fn stop(&self) {
+        let mut watched = self.lock();
+        watched.has_stopped = true;
+        self.publish(&watched);
+    }
+
+    /// Wait until a write meets the limit.
+    pub(crate) async fn limit_met(&self) {
+        self.limit_met.notified().await;
+    }
+
+    /// The beats that are due, each of which is to end with [`LeaseWatch::end_beat`].
+    pub(crate) fn begin_beats(&self) -> Vec<(WorkspaceName, Beat)> {
+        let now = self.clock.moment();
+        let mut watched = self.lock();
+        if watched.has_stopped {
+            return Vec::new();
+        }
+        let mut due = Vec::new();
+        for (workspace, entry) in &mut watched.entries {
+            if let Some(beat) = entry.next_beat(now) {
+                entry.is_busy = true;
+                if beat == Beat::LastCheck {
+                    entry.phase = Phase::LastCheck;
+                }
+                due.push((workspace.clone(), beat));
+            }
+        }
+        self.publish(&watched);
+        due
+    }
+
+    pub(crate) fn end_beat(&self, workspace: &WorkspaceName) {
+        if let Some(entry) = self.lock().entries.get_mut(workspace) {
+            entry.is_busy = false;
+        }
+    }
+
+    /// Begin a check now. Returns the store, the lease to ask for, and the moment that counts if
+    /// it is unchanged. `None` if the workspace is no longer held.
+    pub(crate) fn begin_check(
+        &self,
+        workspace: &WorkspaceName,
+    ) -> Option<(Arc<dyn ObjectStore>, WatchedLease, Moment)> {
+        let now = self.clock.moment();
+        let mut watched = self.lock();
+        let store = Arc::clone(&watched.space.as_ref()?.store);
+        let entry = watched.entries.get_mut(workspace)?;
+        entry.tried = entry.tried.later(now);
+        Some((store, entry.lease.clone(), now))
+    }
+
+    /// Whether a check that began at `asked` has taken too long, by the clocks of the host: it
+    /// may have slept meanwhile, which the timers of the program do not notice.
+    pub(crate) fn has_expired(&self, workspace: &WorkspaceName, asked: Moment) -> bool {
+        let now = self.clock.moment();
+        let watched = self.lock();
+        let entry = watched.entries.get(workspace);
+        let is_open = |entry: &Entry| entry.phase == Phase::Open;
+        let is_overdue = entry.is_none_or(|entry| is_open(entry) && entry.is_overdue(now));
+        is_overdue || now.since(asked) >= HEARTBEAT
+    }
+
+    /// The lease was this host's at `at`.
+    ///
+    /// Returns whether that ends a pause.
+    pub(crate) fn note_checked(&self, workspace: &WorkspaceName, at: Moment) -> bool {
+        let now = self.clock.moment();
+        let mut watched = self.lock();
+        let Some(entry) = watched.entries.get_mut(workspace) else {
+            return false;
+        };
+        let was_paused = entry.phase == Phase::Paused;
+        entry.error = None;
+        entry.note_checked(at, now);
+        let is_open = entry.phase == Phase::Open;
+        self.publish(&watched);
+        was_paused && is_open
+    }
+
+    /// The store has answered, but not with a lease that this host can accept.
+    pub(crate) fn note_refused(&self, workspace: &WorkspaceName, error: String) {
+        if let Some(entry) = self.lock().entries.get_mut(workspace) {
+            entry.error = Some(error);
+        }
+    }
+
+    /// Let the kernel write back what programs have written, although the limit has passed.
+    /// Returns where the Space is mounted.
+    pub(crate) fn begin_write_back(&self, workspace: &WorkspaceName) -> Option<PathBuf> {
+        let mut watched = self.lock();
+        if let Some(entry) = watched.entries.get_mut(workspace) {
+            if entry.phase == Phase::LastCheck {
+                entry.phase = Phase::WriteBack;
+            }
+        }
+        self.publish(&watched);
+        watched.space.as_ref()?.mountpoint.clone()
+    }
+
+    /// Refuse writes from now on, unless a check or flush has succeeded since
+    /// [`LeaseWatch::begin_write_back`]. Returns whether they are refused.
+    pub(crate) fn end_write_back(&self, workspace: &WorkspaceName) -> bool {
+        let mut watched = self.lock();
+        let Some(entry) = watched.entries.get_mut(workspace) else {
+            return false;
+        };
+        if entry.phase == Phase::WriteBack {
+            entry.phase = Phase::Paused;
+        }
+        entry.phase == Phase::Paused
+    }
+
+    /// Whether writes to `workspace` are refused until a check succeeds.
+    pub(crate) fn is_paused(&self, workspace: &WorkspaceName) -> bool {
+        let watched = self.lock();
+        let entry = watched.entries.get(workspace);
+        entry.is_some_and(|entry| entry.phase == Phase::Paused)
+    }
+
+    /// Whether programs may go on in `workspace`.
+    pub(crate) fn lease_state(&self, workspace: &WorkspaceName) -> WorkspaceLeaseState {
+        let watched = self.lock();
+        if watched.fenced.contains(workspace) {
+            return WorkspaceLeaseState::Fenced;
+        }
+        match watched.entries.get(workspace).map(|entry| entry.phase) {
+            None => WorkspaceLeaseState::Absent,
+            Some(Phase::Paused) => WorkspaceLeaseState::Paused,
+            Some(Phase::Open | Phase::LastCheck | Phase::WriteBack) => WorkspaceLeaseState::Held,
+        }
+    }
+
+    /// Add to the status of a held workspace what its heartbeats have found.
+    pub(crate) fn complete_status(&self, status: &mut WorkspaceDurability) {
+        let watched = self.lock();
+        let Some(entry) = watched.entries.get(&status.workspace) else {
+            return;
+        };
+        if status.last_error.is_none() {
+            status.last_error.clone_from(&entry.error);
+            if entry.error.is_some() && status.state == WorkspaceFlushState::Pending {
+                status.state = WorkspaceFlushState::Failing;
+            }
+        }
+        if entry.phase == Phase::Paused {
+            status.state = WorkspaceFlushState::Paused;
+        }
+    }
+
+    /// Whether the Space is attached, but holds no lease whose checks would tell whether the
+    /// store can be reached.
+    pub(crate) fn has_no_leases(&self) -> bool {
+        let watched = self.lock();
+        watched.space.is_some() && watched.entries.is_empty()
+    }
+
+    /// Note whether the store could be reached. Returns whether that is new.
+    pub(crate) fn set_online(&self, online: bool) -> bool {
+        let watched = self.lock();
+        let vfs = watched.space.as_ref().and_then(|space| space.vfs.upgrade());
+        let Some(vfs) = vfs.filter(|vfs| vfs.is_online() != online) else {
+            return false;
+        };
+        vfs.set_online(online);
+        true
+    }
+}
+
+impl LeaseGate for LeaseWatch {
+    fn writes(&self, workspace: &WorkspaceName) -> Writes {
+        let now = self.clock.moment();
+        let mut watched = self.lock();
+        let has_stopped = watched.has_stopped;
+        let Some(entry) = watched.entries.get_mut(workspace) else {
+            // Not in the list yet: its lease was taken a moment ago.
+            return Writes::Allowed;
+        };
+        if entry.phase == Phase::Open && entry.is_overdue(now) && !has_stopped {
+            entry.phase = Phase::LastCheck;
+            self.publish(&watched);
+            self.limit_met.notify_one();
+            return Writes::Held;
+        }
+        match entry.phase {
+            Phase::LastCheck if !has_stopped => Writes::Held,
+            Phase::Open | Phase::LastCheck | Phase::WriteBack => Writes::Allowed,
+            Phase::Paused => Writes::Refused,
+        }
+    }
+
+    fn holds(&self) -> watch::Receiver<bool> {
+        self.holds.subscribe()
+    }
+}

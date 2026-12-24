@@ -18,6 +18,8 @@ pub const RPC_VERSION_2: u32 = 2;
 
 /// Reply status: message accepted (`0`).
 pub const REPLY_MSG_ACCEPTED: u32 = 0;
+/// Size of an accepted reply without its result: six numbers, as its verifier is empty.
+const ACCEPTED_HEADER_BYTES: usize = 24;
 
 /// Accepted reply status codes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -236,7 +238,7 @@ pub fn build_auth_error_reply(xid: u32, stat: AuthStat) -> Vec<u8> {
 /// Build an ONC-RPC v2 `MSG_ACCEPTED` reply envelope wrapping `body`.
 #[must_use]
 pub fn build_accepted_reply(xid: u32, stat: AcceptStat, body: &[u8]) -> Vec<u8> {
-    let mut w = XdrWriter::with_capacity(24 + body.len());
+    let mut w = XdrWriter::with_capacity(ACCEPTED_HEADER_BYTES + body.len());
     w.write_u32(xid);
     w.write_u32(MSG_REPLY);
     w.write_u32(REPLY_MSG_ACCEPTED);
@@ -245,8 +247,16 @@ pub fn build_accepted_reply(xid: u32, stat: AcceptStat, body: &[u8]) -> Vec<u8> 
     w.write_u32(0);
     w.write_u32(stat as u32);
     let mut out = w.into_bytes();
+    assert_eq!(out.len(), ACCEPTED_HEADER_BYTES);
     out.extend_from_slice(body);
     out
+}
+
+/// The status with which the result of an NFS procedure begins, if `reply` was built by
+/// [`build_accepted_reply`] and has a result.
+pub(crate) fn nfs_status(reply: &[u8]) -> Option<u32> {
+    let result = reply.get(ACCEPTED_HEADER_BYTES..)?;
+    result.first_chunk().map(|status| u32::from_be_bytes(*status))
 }
 
 /// Build an ONC-RPC v2 `PROG_MISMATCH` reply advertising `[low, high]`.
