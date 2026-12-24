@@ -4,7 +4,7 @@ use super::*;
 use space_core::{
     limits::{
         HEDGE_DELAY_DEFAULT_MS, HYDRATION_ATTEMPT_TIMEOUT_MS, HYDRATION_ATTEMPT_TOTAL_MS,
-        HYDRATION_EXPLORE_INTERVAL_UNKNOWN,
+        HYDRATION_EXPLORE_INTERVAL_UNKNOWN, HYDRATION_SAMPLES_MIN, HYDRATION_SAMPLE_TTL_SECONDS,
     },
     model::{HydrationRule, HydrationStrategy, IrohEndpointId, KeyId},
 };
@@ -478,4 +478,31 @@ async fn a_source_is_tried_out_beside_a_prefetch_that_does_not_wait_for_it() {
     sleep(ms(1)).await;
     assert_eq!((slow.running(), bench.status(S3).inflight), (0, 0));
     assert_eq!(bench.status(S3).failures, 0);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_source_that_is_tried_out_and_sends_something_else_has_failed() {
+    let quick = Scripted::new((0..8).map(|_| (10, Ok(chunk()))));
+    let wrong = Scripted::new([(20, Ok(Reply::Chunk(b"something else".to_vec())))]);
+    let bench = Bench::new(&[(peer(1), &quick), (S3, &wrong)]);
+    for _ in 0..HYDRATION_EXPLORE_INTERVAL_UNKNOWN {
+        bench.fetch(&FetchIntent::prefetch()).await.unwrap();
+    }
+    sleep(ms(20)).await;
+    let tried = bench.status(S3);
+    assert_eq!((wrong.asked(), tried.hits, tried.failures), (1, 0, 1));
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_status_shows_no_latency_that_is_too_old_to_count() {
+    let quick = Scripted::new((0..HYDRATION_SAMPLES_MIN).map(|_| (10, Ok(chunk()))));
+    let bench = Bench::new(&[(peer(1), &quick)]);
+    for _ in 0..HYDRATION_SAMPLES_MIN {
+        bench.read().await.unwrap();
+    }
+    assert_eq!(bench.status(peer(1)).latency_p50_ms, Some(10));
+    sleep(Duration::from_secs(HYDRATION_SAMPLE_TTL_SECONDS + 1)).await;
+    let seen = bench.status(peer(1));
+    assert_eq!((seen.latency_p50_ms, seen.latency_p95_ms), (None, None));
+    assert_eq!(seen.hits, HYDRATION_SAMPLES_MIN as u64);
 }

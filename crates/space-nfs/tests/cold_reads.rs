@@ -211,9 +211,11 @@ async fn prefetches_siblings_once(policy: ColdReadPolicy) {
     assert!(asked.iter().all(|digest| *digest == missing));
 
     // The client gives up on the read, whose chunk arrives all the same.
-    let mut read = Box::pin(vfs.read(first, 0, 9));
-    assert!(timeout(Duration::from_micros(1), &mut read).await.is_err());
-    drop(read);
+    tokio::select! {
+        biased;
+        read = vfs.read(first, 0, 9) => panic!("{}", read.is_ok()),
+        () = std::future::ready(()) => {}
+    }
     let cached = |chunk: &[u8]| {
         let cached = vfs.store().get_cached_chunk(&Blake3Digest::hash(chunk));
         cached.unwrap().is_some()
