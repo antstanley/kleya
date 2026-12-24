@@ -41,7 +41,8 @@ impl Progress {
     fn covers(&self, read: &Range<usize>) -> bool {
         let behind = self.window.max(READAHEAD_CHUNKS_MIN);
         let from = self.last.saturating_sub(behind);
-        read.end > from && read.start <= self.queued.max(self.last + 1)
+        assert!(self.queued > self.last);
+        read.end > from && read.start <= self.queued
     }
 
     /// Note a read that has got further. Returns the chunks to queue.
@@ -196,12 +197,16 @@ mod tests {
             (READAHEAD_FILES_MAX, false),
         ] {
             let ahead = ReadAhead::default();
-            read(&ahead, 0, 0..1);
-            for ino in 1..=others as u64 {
-                read(&ahead, ino, 0..1);
+            // Neither the lowest nor the highest number.
+            read(&ahead, 99_001, 0..1);
+            let inode = |number: usize| 100_000 - 2 * number as u64;
+            for number in 1..=others {
+                read(&ahead, inode(number), 0..1);
             }
-            let next = read(&ahead, 0, 1..2);
+            let next = read(&ahead, 99_001, 1..2);
             assert_eq!(!is_none(&next), is_known, "{others}");
+            // The one that was read last is known in any case.
+            assert!(!is_none(&read(&ahead, inode(others), 1..2)));
         }
     }
 }
