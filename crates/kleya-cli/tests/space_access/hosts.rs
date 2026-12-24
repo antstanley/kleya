@@ -1,7 +1,7 @@
 //! The daemons that a change is announced to: on this host and on trusted Nodes.
 
 use super::{revoke, Bench, Machine, Out, ROTATE};
-use crate::bench::Member;
+use crate::bench::{finish, Member};
 use base64::{engine::general_purpose::STANDARD as B64, Engine as _};
 use kleya_core::CapabilityName;
 use kleya_ipc::{
@@ -9,7 +9,9 @@ use kleya_ipc::{
     BusResponse, CoreErrorCode, CoreFrame, HostBindingState, PrivateUnixListener,
     KLEYAD_SOCKET_NAME,
 };
-use space_core::model::{KeyId, SpaceGrant, SpaceIpcErrorCode, SpaceIpcRequest, SpaceIpcResponse};
+use space_core::model::{
+    KeyId, LeaseMode, SpaceGrant, SpaceIpcErrorCode, SpaceIpcRequest, SpaceIpcResponse,
+};
 use std::{collections::BTreeMap, sync::Arc};
 
 fn refused() -> SpaceIpcResponse {
@@ -153,7 +155,11 @@ async fn mount<F: std::future::Future<Output = ()>>(
             let mut stream = listener.accept().await;
             let answer = match read_frame(&mut stream).await.unwrap() {
                 SpaceIpcRequest::EnrollInfo { .. } => member.enroll_info(),
-                SpaceIpcRequest::AttachGrant { grant, .. } => {
+                SpaceIpcRequest::AttachGrant {
+                    grant, lease_mode, ..
+                } => {
+                    // An operator's machine is often offline.
+                    assert_eq!(lease_mode, Some(LeaseMode::Optimistic));
                     grants.push(*grant);
                     if grants.len() > refusals {
                         SpaceIpcResponse::Ok
@@ -208,15 +214,19 @@ async fn a_grant_is_made_again_only_if_a_newer_record_does_not_end_it() {
     assert!(!bench.is_ended(&bob).await);
 }
 
-/// Attach on a Node whose `kleyad` answers `started` to the request to start the daemon. Returns
-/// what the Node was asked, in order.
-async fn attach_on_node(started: CoreFrame) -> (Out, Vec<&'static str>) {
+/// Run a command that attaches the Space on a Node, whose `kleyad` answers `started` to the
+/// request to start the daemon and serves nothing but the attachment. Returns what the Node was
+/// asked, in order, and the lease modes that it was given.
+async fn attach_on_node(
+    started: CoreFrame,
+    args: &[&str],
+) -> (Out, Vec<&'static str>, Vec<Option<LeaseMode>>) {
     let bench = Bench::new().await;
     let (machine, member) = (&bench.machine, bench.member().await);
     machine.bind("box-1", &member, HostBindingState::Paired);
     let listener = PrivateUnixListener::bind(machine.path("run").join(KLEYAD_SOCKET_NAME));
     let listener = listener.unwrap();
-    let mut asked = Vec::new();
+    let (mut asked, mut modes) = (Vec::new(), Vec::new());
     let kleyad = async {
         loop {
             let mut stream = listener.accept().await;
@@ -238,12 +248,18 @@ async fn attach_on_node(started: CoreFrame) -> (Out, Vec<&'static str>) {
                                 asked.push("enroll");
                                 said(&member.enroll_info())
                             }
-                            SpaceIpcRequest::AttachGrant { .. } => {
+                            SpaceIpcRequest::AttachGrant { lease_mode, .. } => {
                                 asked.push("attach");
+                                modes.push(lease_mode);
                                 said(&SpaceIpcResponse::Ok)
                             }
                             other => panic!("unexpected request {other:?}"),
                         }
+                    }
+                    // The program that a harness runs is not started here.
+                    CoreFrame::Park => {
+                        asked.push("run");
+                        break;
                     }
                     other => panic!("unexpected frame {other:?}"),
                 };
@@ -252,24 +268,37 @@ async fn attach_on_node(started: CoreFrame) -> (Out, Vec<&'static str>) {
         }
     };
     let out = tokio::select! {
-        out = machine.run(&["attach", "alpha", "--node", "box-1"]) => out,
+        out = finish(machine.kleya(args).spawn().unwrap()) => out,
         () = kleyad => unreachable!(),
     };
-    (out, asked)
+    (out, asked, modes)
 }
+
+const ATTACH: [&str; 5] = ["space", "attach", "alpha", "--node", "box-1"];
 
 #[tokio::test(flavor = "multi_thread")]
 async fn the_node_starts_the_daemon_before_it_gets_a_grant() {
-    let (out, asked) = attach_on_node(CoreFrame::Ok).await;
+    let (out, asked, modes) = attach_on_node(CoreFrame::Ok, &ATTACH).await;
     out.exits(0);
     assert_eq!(asked, ["start", "enroll", "attach"]);
+    // A Node that loses its network is usually about to be replaced.
+    assert_eq!(modes, [Some(LeaseMode::Strict)]);
 
     let failed = CoreFrame::Error {
         code: CoreErrorCode::Io,
         reason: "cannot restart kleya-spaced@alpha.service: a reason".into(),
     };
-    let (out, asked) = attach_on_node(failed).await;
+    let (out, asked, _) = attach_on_node(failed, &ATTACH).await;
     let out = out.exits(74);
     assert!(out.stderr.contains("kleya-spaced@alpha.service: a reason"));
     assert_eq!(asked, ["start"]);
+}
+
+/// It leaves a workspace that the Node holds in its mode.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_harness_attaches_without_a_lease_mode() {
+    let args = ["node", "harness", "box-1", "--space", "alpha", "--", "true"];
+    let (_, asked, modes) = attach_on_node(CoreFrame::Ok, &args).await;
+    assert_eq!(asked, ["start", "enroll", "attach", "run"]);
+    assert_eq!(modes, [None]);
 }

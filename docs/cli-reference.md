@@ -227,7 +227,7 @@ Supervises a coding harness on a Node until it exits or disconnects. Returns the
 | Flag | Default | Description |
 |---|---|---|
 | `--pty` | Off (pipe mode, zstd) | Allocate a remote PTY with merged output, raw local terminal, and SIGWINCH resize (requires local TTY) |
-| `--space <SPACE>` | Unset | Attach `<SPACE>` (`strict` mode, 24h TTL) before starting the harness |
+| `--space <SPACE>` | Unset | Attach `<SPACE>` (24h TTL) before starting the harness. A workspace that the Node holds keeps its lease mode; any other is `strict`. The program is not stopped if the [workspace is lost](spaces.md#programs-in-a-workspace-that-was-lost) |
 | `--ws <WS>` | Unset (requires `--space`) | Workspace to attach inside `--space` |
 
 ### `kleya node terminal`
@@ -374,7 +374,7 @@ Auto-starts `kleya-spaced`, reads the current access record from the bucket, min
 |---|---|---|
 | `--mountpoint <DIR>` | `~/space/<NAME>` | Local mountpoint directory |
 | `--ws <WS>` | Unset | Optional workspace to attach immediately on mount |
-| `--lease-mode <MODE>` | `strict` | Offline lease mode when attaching `--ws`: `strict` or `optimistic` |
+| `--lease-mode <MODE>` | `optimistic` | [Offline lease mode](spaces.md#lease-heartbeats-and-offline-modes) of `--ws`: `optimistic` stays writable offline, `strict` is read-only after 120 seconds without S3 |
 
 ### `kleya space unmount`
 
@@ -405,8 +405,9 @@ One line for each workspace has its `state`, `unflushed_files`, `unflushed_bytes
 |---|---|
 | `clean` | Every edit is in the bucket |
 | `pending` | Edits wait for the next flush |
-| `failing` | Edits wait, and the last flush failed. If another host has taken the workspace, you cannot change it any more |
-| `fenced` | Another host has taken the workspace. Your edits are in quarantine |
+| `failing` | Edits wait, and the last flush failed or the lease in the bucket was refused. If another host has taken the workspace, you cannot change it any more |
+| `paused` | A `strict` workspace could not check its lease for 120 seconds. It is read-only until it can, and keeps its edits |
+| `fenced` | Another host has taken the workspace. Edits that were not stored are in quarantine |
 | `suspended` | Edits wait for a new grant. Mount the Space again |
 
 A `pending` workspace with no unflushed files has only deletions, renames or changed modes. `unpublished=` lists the directories with data that only this host can show: those that are never uploaded, and `ws/.quarantine/`. `store=retained` means that the Space is not attached and its local store is kept, and `unflushed_edits=possible` that this may have edits that are stored nowhere else or are in quarantine.
@@ -421,7 +422,7 @@ kleya space ws release <NAME> <WS>
 kleya space ws list <NAME> [--json]
 ```
 
-- `attach`: creates or leases `<WS>` (`--lease-mode` defaults to `strict`; pass `--takeover` to bump epoch and fence a dead/stale holder).
+- `attach`: creates or leases `<WS>` (`--lease-mode` defaults to the mode with which the Space was last mounted or attached on this host, or else `strict`; pass `--takeover` to bump epoch and fence a dead/stale holder).
 - `release`: makes the workspace read-only, flushes its edits and releases the S3 lease. If it fails, the workspace is writable again and still held. Warns if `repo/` has local changes, because a host that attaches the workspace does not get commits made here.
 - `list --json`: emits `JsonList` of `{"workspace": "<ws>"}`.
 
@@ -439,7 +440,7 @@ Mints a bounded `SpaceGrant` + `ML-KEM-768` encapsulated subkey bundle and deliv
 | `--node <NODE>` | Required | Paired Node name or host ID |
 | `--ws <WS>` | Unset | Workspace to attach on the Node |
 | `--mountpoint <PATH>` | Unset (headless VFS/mesh attach) | Target directory on the remote Node to mount via loopback NFSv3 (e.g. `/home/ec2-user/space/<NAME>`) |
-| `--lease-mode <MODE>` | `strict` | `strict` or `optimistic` |
+| `--lease-mode <MODE>` | `strict` | [Offline lease mode](spaces.md#lease-heartbeats-and-offline-modes): `strict` or `optimistic` |
 | `--grant-ttl-hours <HOURS>` | `24` (clamped `1..=720`) | Grant validity window in hours |
 
 ### `kleya space scratch`
@@ -505,7 +506,7 @@ OpenSSH `ssh-keygen -Y` compatible commit signing shim. Inside `kleya space exec
 kleya space exec <NAME> --ws <WS> -- <ARGV>...
 ```
 
-Fetches the leased workspace's scoped credential and commit-signing environment from local `kleya-spaced` and executes `<ARGV>...`, returning the child's exit code.
+Fetches the leased workspace's scoped credential and commit-signing environment from local `kleya-spaced` and executes `<ARGV>...`, returning the child's exit code. It ends the program and exits `75` if the workspace is [paused or taken by another host](spaces.md#programs-in-a-workspace-that-was-lost), and does not start it if that is so already.
 
 ### `kleya space gc`
 
@@ -688,11 +689,11 @@ Single mapping in `crates/kleya-cli/src/exit_code.rs`:
 | `10` | `UserAborted` | Confirmation or interactive session consent declined or not given in time, in-flight RPC aborted, `kleya update` interrupted before it replaced anything, or the wait of `kleya node update` interrupted |
 | `70` | `Adapter`, `PluginFailed` | Compute provider plugin or auth adapter error |
 | `74` | `Io` | Local I/O, output that cannot be written, IPC failure, an invalid reply of a plugin, daemon or Node, unreachable `kleyad.sock`, revision mismatch, copy/update verification failure, a release that lacks an installed binary, an update that stopped part way, a pushed binary that the Node refused, rolled back or never confirmed, or a `space gc` or workspace flush that cannot confirm that data is safe |
-| `75` | `LeaseFenced` | Active Space workspace lease fenced by higher epoch (`HTTP 412`) or exceeded 120s strict offline grace |
+| `75` | `LeaseFenced` | Another host has taken the Space workspace, or it is `strict` and paused after 120 seconds without S3. `kleya space exec` has stopped its program |
 | `76` | `RevokeNotAcknowledged` | The Node is revoked on this host and its sessions are closed, but it did not acknowledge. Repeat `kleya node revoke` to tell it again |
 | `130` | `Cancelled`, `NodeWaitCancelled` | Cancelled via `SIGINT` / Ctrl-C |
 
-Foreground `kleya connect`, `kleya node exec`, `kleya node harness`, `kleya node apply`, and `kleya space exec` pass through the child process's exit code directly.
+Foreground `kleya connect`, `kleya node exec`, `kleya node harness`, `kleya node apply`, and `kleya space exec` pass through the child process's exit code directly, unless `space exec` had to stop the program (`75`).
 
 ---
 

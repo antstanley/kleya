@@ -15,6 +15,7 @@ mod cache;
 pub mod crash;
 mod dispatch;
 pub mod flights;
+mod gate;
 pub mod inode_locks;
 pub mod limits;
 mod listener;
@@ -34,6 +35,7 @@ pub use crash::crash_point;
 pub use flights::{
     ChunkFlights, ChunkHydrator, ColdReadPolicy, FetchIntent, OfflineChunkHydrator, Unavailable,
 };
+pub use gate::{LeaseGate, Writes};
 pub use inode_locks::{ExclusiveInodeLock, InodeLocks, SharedInodeLock};
 pub use listener::{NfsAddress, NfsEndpoint};
 pub use mount::{

@@ -233,6 +233,7 @@ fn spawn_daemon(
         sign_program: DEFAULT_SIGN_PROGRAM.into(),
         os_mounts: Arc::new(FakeMounts::default()),
         clock: Arc::new(SystemClock),
+        heartbeats_on_request: false,
     };
     start(opts, CancellationToken::new()).unwrap()
 }
@@ -641,7 +642,7 @@ async fn ipc_workspace_leases_exec_env_creds_commit_signing_and_unmount() {
             &SpaceIpcRequest::WsAttach {
                 ipc_version: IPC_VERSION_V1,
                 workspace: ws.clone(),
-                mode: LeaseMode::Strict,
+                mode: Some(LeaseMode::Strict),
                 takeover: false,
             },
         )
@@ -1308,7 +1309,19 @@ fn spawn_daemon_with_mounts(
     clock: Arc<dyn Clock>,
     os_mounts: Arc<dyn OsMounts>,
 ) -> RunningDaemon {
-    let opts = DaemonOptions {
+    let options = daemon_options(space, (run_dir, state_dir), store, clock, os_mounts);
+    start(options, CancellationToken::new()).unwrap()
+}
+
+/// Options of a daemon that checks its leases only when a test asks it to.
+fn daemon_options(
+    space: &str,
+    (run_dir, state_dir): (&Path, &Path),
+    store: Arc<dyn ObjectStore>,
+    clock: Arc<dyn Clock>,
+    os_mounts: Arc<dyn OsMounts>,
+) -> DaemonOptions {
+    DaemonOptions {
         space: SpaceName::new(space).unwrap(),
         run_dir: run_dir.to_path_buf(),
         state_dir: state_dir.to_path_buf(),
@@ -1318,8 +1331,8 @@ fn spawn_daemon_with_mounts(
         sign_program: DEFAULT_SIGN_PROGRAM.into(),
         os_mounts,
         clock,
-    };
-    start(opts, CancellationToken::new()).unwrap()
+        heartbeats_on_request: true,
+    }
 }
 
 fn build_custom_attach_request(
@@ -1422,7 +1435,7 @@ async fn causal_spack_before_snap_flush_s3_range_hydration_when_kleyad_offline_a
             &SpaceIpcRequest::WsAttach {
                 ipc_version: IPC_VERSION_V1,
                 workspace: ws.clone(),
-                mode: LeaseMode::Optimistic,
+                mode: Some(LeaseMode::Optimistic),
                 takeover: false,
             },
         )
@@ -1515,7 +1528,7 @@ async fn causal_spack_before_snap_flush_s3_range_hydration_when_kleyad_offline_a
             &SpaceIpcRequest::WsAttach {
                 ipc_version: IPC_VERSION_V1,
                 workspace: ws.clone(),
-                mode: LeaseMode::Optimistic,
+                mode: Some(LeaseMode::Optimistic),
                 takeover: false,
             },
         )
@@ -1565,7 +1578,7 @@ async fn causal_spack_before_snap_flush_s3_range_hydration_when_kleyad_offline_a
             &SpaceIpcRequest::WsAttach {
                 ipc_version: IPC_VERSION_V1,
                 workspace: ws.clone(),
-                mode: LeaseMode::Optimistic,
+                mode: Some(LeaseMode::Optimistic),
                 takeover: false,
             },
         )
@@ -1595,7 +1608,7 @@ async fn causal_spack_before_snap_flush_s3_range_hydration_when_kleyad_offline_a
             &SpaceIpcRequest::WsAttach {
                 ipc_version: IPC_VERSION_V1,
                 workspace: ws.clone(),
-                mode: LeaseMode::Optimistic,
+                mode: Some(LeaseMode::Optimistic),
                 takeover: true,
             },
         )
@@ -1664,7 +1677,7 @@ async fn causal_spack_before_snap_flush_s3_range_hydration_when_kleyad_offline_a
     assert!(matches!(
         sign_after_fence,
         SpaceIpcResponse::Error {
-            code: SpaceIpcErrorCode::NotFound,
+            code: SpaceIpcErrorCode::Fenced,
             ..
         }
     ));
@@ -1890,7 +1903,7 @@ async fn grant_expiry_and_peer_revoke_zeroize_keys_and_enforce_role_authorizatio
             &SpaceIpcRequest::WsAttach {
                 ipc_version: IPC_VERSION_V1,
                 workspace: ws.clone(),
-                mode: LeaseMode::Strict,
+                mode: Some(LeaseMode::Strict),
                 takeover: false,
             },
         )
@@ -1985,6 +1998,7 @@ async fn duplicate_space_daemon_lock_peer_presence_cleanup_and_reader_gc_rejecte
         sign_program: DEFAULT_SIGN_PROGRAM.into(),
         os_mounts: Arc::new(FakeMounts::default()),
         clock: Arc::new(SystemClock),
+        heartbeats_on_request: false,
     };
     assert!(start(dup_opts, CancellationToken::new()).is_err());
 
@@ -2216,7 +2230,7 @@ impl Timed {
         let request = SpaceIpcRequest::WsAttach {
             ipc_version: IPC_VERSION_V1,
             workspace: self.ws.clone(),
-            mode: LeaseMode::Optimistic,
+            mode: Some(LeaseMode::Optimistic),
             takeover,
         };
         ipc_request(daemon.control_socket(), &request)

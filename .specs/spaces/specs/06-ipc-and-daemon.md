@@ -1,6 +1,6 @@
 # 06 — Local Spaces IPC, Daemon Lifecycle and CLI Dispatch
 
-**Status:** Draft · **Date:** 2026-12-23 · **Owner:** Ant Stanley · **Scope:** spaces
+**Status:** Draft · **Date:** 2026-12-24 · **Owner:** Ant Stanley · **Scope:** spaces
 
 **Read first:** [`../../cli/specs/01-command-tree.md`](../../cli/specs/01-command-tree.md), [`../../core/specs/03-capability-bus-ipc.md`](../../core/specs/03-capability-bus-ipc.md), and [`../../07-error-model.md`](../../07-error-model.md).
 
@@ -44,6 +44,10 @@ kleya space daemon stop <name> [--force]
 
 `kleya space init` persists `SpaceConfig` atomically at `~/.config/kleya/spaces/<name>.json` (`0600`, overridable via `KLEYA_SPACES_DIR`; a command that reads it refuses a file whose `space_name` is not `<name>` with `ConfigInvalid`), stores `KeyEnvelope` in the selected `--key-store` (default `file` at `~/.config/kleya/spaces/<name>.key`), and publishes the initial `manifest.sealed` via `kleya-spaced worker` when `kleya-spaced` is installed in `capabilities.bin_dir`. `kleya space mount` defaults `--mountpoint` to `~/space/<name>`.
 
+**Default lease mode.** `kleya space mount` defaults to `optimistic`: it runs on an operator's own machine, which may sleep or lose its network, and it keeps its workspace writable while offline. `kleya space attach --node` and `kleya launch --space` default to `strict`, because a Node that loses its network is usually about to be replaced. `kleya node harness --space` has no `--lease-mode`: it leaves a workspace that the Node holds in its mode, and attaches any other as `strict`. `kleya space ws attach` without `--lease-mode` uses the mode with which the Space was last mounted or attached on that host, and `strict` if there was none. `--lease-mode` overrides each default, for example `optimistic` for a Node with an unreliable connection. The daemon applies a new mode at once, and the next flush records it in the lease. What the modes mean is in [Lease heartbeats and offline limits](05-loopback-nfs-and-recovery.md#lease-heartbeats-and-offline-limits).
+
+**`exec`** starts the program with the terminal and streams of `kleya`, asks the daemon every `EXEC_LEASE_POLL_SECONDS` about the workspace (`ws-lease`), and exits with the status of the program. When the workspace is `paused` or `fenced`, it sends the program `SIGTERM`, then `SIGKILL` after `EXEC_STOP_GRACE_SECONDS`, and exits `75`. If the program cannot be stopped, for example because it runs as another user, `exec` says so and exits `75` all the same. It then restores the settings and the foreground process group that the terminal had before. Only the program itself is signaled, not what it has started. A program is not started in a workspace that is already paused or fenced; that exits `75` too. `exec` leaves the program running if the daemon cannot be reached or does not hold the workspace, because a daemon restart does not mean the lease was lost. The daemon answers `ws-lease` without waiting for a flush, and says `fenced` as soon as it has verified the lease of the new holder. A program started by `kleya node harness` is not watched in this way. It gets read-only errors from the mount.
+
 **What an unmount keeps.** `--offline` and `--force` change how a Space is unmounted, never whether edits are kept. When a local store is [retained](05-loopback-nfs-and-recovery.md#retained-local-store), `unmount` says so on stderr, names the unflushed workspaces, unpublished areas and edits in quarantine, and exits `0`. A plain `unmount` still fails, and changes nothing more, when a flush cannot be confirmed.
 
 **`--discard`** deletes the store even if something in it is not stored. An attached Space goes through the usual teardown first: the flush is tried unless `--offline` is given, a failed flush does not stop the command, and a busy mountpoint still does without `--force`. The command first asks for confirmation, naming the Space and what would be lost, or saying that the contents cannot be listed if the daemon does not run or has no key for the store. The question defaults to no; declining, or having no terminal without `--yes`, exits `10` and changes nothing. `--discard` also deletes a store left by an earlier run, for which `kleya` starts the daemon if necessary. Without a running daemon and a store it exits `3`. It is the only option that deletes a store, and `kleya terminate` never sends it.
@@ -56,11 +60,12 @@ kleya space daemon stop <name> [--force]
 |---|---|
 | `clean` | Every edit is in a confirmed snapshot |
 | `pending` | Edits wait for the next flush |
-| `failing` | Edits wait, and the last flush failed. The workspace is read-only if another host has taken it |
+| `failing` | Edits wait, and the last flush failed or the last heartbeat found a lease that it cannot accept. The workspace is read-only if another host has taken it |
+| `paused` | The lease of a `strict` workspace could not be checked in time. The workspace is read-only until a check succeeds, and keeps any edits that wait |
 | `fenced` | Another host has taken the workspace, and every edit made here is in quarantine. It stays `fenced` until it is attached again |
 | `suspended` | Edits wait for a grant |
 
-It also lists the unpublished areas, and `ws/.quarantine/` if edits are in quarantine. If the Space is not attached, it reports a retained store and, from `store.json`, whether that may hold unflushed edits. This needs no running daemon.
+A `clean` workspace shows an error too if the last heartbeat could not accept its lease. The command also lists the unpublished areas, and `ws/.quarantine/` if edits are in quarantine. If the Space is not attached, it reports a retained store and, from `store.json`, whether that may hold unflushed edits. This needs no running daemon.
 
 ---
 
@@ -332,6 +337,8 @@ released workspace 'agent-1'
 
 - *Per-Space daemon isolation.* **Run one `kleya-spaced` process per mounted Space.** Isolates memory-only decrypted subkeys, `SealedCredentials` packets, and loopback NFSv3 ports so unmounting or revoking one Space never disturbs another.
 - *One-shot worker mode for unmounted S3 commands.* **Delegate `init`, `gc`, `recover`, `members`, `revoke`, `rotate-keys`, and unmounted `verify-commit` to `kleya-spaced`.** Keeps `aws-sdk-s3` and `redb` strictly out of the `kleya` CLI binary.
+- *Default by command, not by detection.* **`mount` is `optimistic`; Nodes are `strict`.** Who runs the command says whether a machine may be offline more reliably than a guess from its hardware or network. The cost is that a laptop which works offline while another host takes over its workspace diverges for longer. Its edits then go to quarantine and are not lost.
+- *A request of its own for `exec`.* **`ws-lease` answers from what the heartbeats know.** `status` counts unflushed files and waits for a running flush, which can take hours.
 - *Consent to a loss is a flag of its own.* **`unmount --discard` deletes a store, and `--force` and `--offline` do not.** Those two are used in a hurry, for a busy mountpoint or a lost connection, and neither is a decision about the edits.
 - *Complete snapshots first.* **`recover --ws` restores an older complete snapshot by default and offers the newer one without its lost files only with `--accept-loss`.** The first loses recent changes and the second loses named files. Both losses are printed before the question, and the operator chooses.
 - *The mark in the question.* **It is newer than every known mark and lease, instead of carrying the epoch and time of the snapshot's header.** A lease or another mark can be newer than that header, and the option would then be ignored without a word.

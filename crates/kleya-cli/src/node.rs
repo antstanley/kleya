@@ -456,7 +456,7 @@ async fn finish_launch_bootstrap(
             &binding,
             Some(ws),
             None,
-            lease_mode,
+            Some(lease_mode),
             24,
             cancel,
         )
@@ -639,7 +639,7 @@ pub async fn run_node(
                     &binding,
                     ws.as_deref(),
                     None,
-                    space_core::model::LeaseMode::Strict,
+                    None,
                     24,
                     cancel,
                 )

@@ -15,6 +15,8 @@ use space_core::{
     model::{InodePayload, SpaceIpcRequest, SpaceIpcResponse},
     ports::ObjectStore,
 };
+#[cfg(target_os = "linux")]
+use space_daemon::os_mount::{OsMounts as _, WrittenBack};
 use space_daemon::{ipc::ipc_request, os_mount::SystemMounts, run::RunningDaemon};
 use std::{
     fs::{self, File},
@@ -120,6 +122,41 @@ async fn a_stopped_daemon_stores_what_open_files_have_in_the_kernels_cache() {
     let kept = blocking(move || fs::read(workspace.join("open.txt"))).await;
     let kept = kept.expect("the server has the file, but the kernel does not find it");
     assert_eq!(kept, b"not synced");
+    tokio::time::timeout(STEP_LIMIT, daemon.shutdown())
+        .await
+        .unwrap()
+        .unwrap();
+    drop(guard);
+    node.kleyad.stop().await;
+}
+
+/// Linux reports what the server has refused, although it has sent everything.
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_write_back_tells_what_was_refused_from_what_was_not_sent() {
+    if !can_mount() {
+        return;
+    }
+    let mut node = Node::new().await;
+    let (t, daemon, guard, workspace) = mounted(0xC3, &mut node).await;
+    let mountpoint = node.tmp.path().join("mnt");
+    let file = write_and_hold(workspace.join("open.txt"), b"in time").await;
+    let written = SystemMounts.write_back(&mountpoint).await.unwrap();
+    assert_eq!(written, WrittenBack::Stored);
+    let vfs = daemon.daemon().vfs().await.unwrap();
+    vfs.fence_workspace(&t.ws);
+    drop(vfs);
+    let file = blocking(move || {
+        (&file).write_all(b", too late").unwrap();
+        file
+    })
+    .await;
+    let written = SystemMounts.write_back(&mountpoint).await.unwrap();
+    assert_eq!(written, WrittenBack::PartlyRefused);
+    // It does not send that again.
+    let written = SystemMounts.write_back(&mountpoint).await.unwrap();
+    assert_eq!(written, WrittenBack::Stored);
+    blocking(move || drop(file)).await;
     tokio::time::timeout(STEP_LIMIT, daemon.shutdown())
         .await
         .unwrap()

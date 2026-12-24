@@ -209,6 +209,8 @@ struct Tally {
     resumed: u64,
     /// Crashes after which the edits were found in quarantine.
     quarantined: u64,
+    /// Takeovers that a heartbeat found.
+    noticed: u64,
 }
 
 struct World {
@@ -437,6 +439,21 @@ impl World {
         self.assert_nothing_is_lost(host, had_edits, &files).await;
     }
 
+    /// Let the host look at its lease. It gives way to another holder, also if it was idle.
+    async fn heartbeat(&mut self, host: usize) {
+        let files = self.files_on(host).await;
+        let on = &self.hosts[host];
+        let had_edits = match on.state().await {
+            None | Some(WorkspaceFlushState::Clean | WorkspaceFlushState::Fenced) => false,
+            Some(_) => true,
+        };
+        let count = on.heartbeat().await;
+        self.log.push(format!("{count} heartbeats of {host}"));
+        let held_before = std::mem::replace(&mut self.holds[host], on.holds().await);
+        self.tally.noticed += u64::from(held_before && !self.holds[host]);
+        self.assert_nothing_is_lost(host, had_edits, &files).await;
+    }
+
     /// The host comes back without its local store, so it has to load the workspace again.
     async fn lose_store(&mut self, host: usize) {
         let restarted = Arc::get_mut(&mut self.hosts[host]).unwrap();
@@ -592,7 +609,7 @@ impl World {
             .flush
             .as_ref()
             .is_some_and(|(flushing, _)| *flushing == host);
-        match self.random.below(13) {
+        match self.random.below(14) {
             0 | 1 => {
                 let wait = self
                     .random
@@ -624,6 +641,7 @@ impl World {
                 self.end_flush(crash).await;
             }
             _ if busy => {}
+            13 => self.heartbeat(host).await,
             9 if !self.holds[host] || self.random.below(3) == 0 => self.attach(host).await,
             10 if self.holds[host] && self.random.below(3) == 0 => self.release(host).await,
             11 if self.random.below(4) == 0 => self.restart(host).await,
@@ -693,6 +711,7 @@ async fn no_order_of_flush_gc_takeover_and_crash_breaks_a_committed_snapshot() {
         total.unclear += tally.unclear;
         total.resumed += tally.resumed;
         total.quarantined += tally.quarantined;
+        total.noticed += tally.noticed;
     }
     println!("{total:?} in {worlds} histories");
     if worlds >= WORLDS {
@@ -704,7 +723,7 @@ async fn no_order_of_flush_gc_takeover_and_crash_breaks_a_committed_snapshot() {
             total.resumed,
         ];
         assert!(least.iter().all(|count| *count >= WORLDS), "{total:?}");
-        assert!(total.quarantined > 0, "{total:?}");
+        assert!(total.quarantined > 0 && total.noticed > 0, "{total:?}");
     }
 }
 

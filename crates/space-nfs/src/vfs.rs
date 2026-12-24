@@ -12,6 +12,7 @@ pub use {
 
 use crate::{
     flights::{in_order, ChunkFlights, ChunkHydrator, ColdReadPolicy, Unavailable},
+    gate::{LeaseGate, Writes},
     inode_locks::{ExclusiveInodeLock, InodeLocks},
     limits::CREATE_ATTEMPTS_MAX,
     proto::{access3, CreateHow3, FAttr3, FType3, NfsStat3, SAttr3, WccData},
@@ -41,6 +42,7 @@ use std::{
         Arc, Mutex, RwLock,
     },
 };
+use tokio::sync::watch;
 
 mod staging;
 
@@ -51,6 +53,8 @@ enum WriteKind {
     CreateOrMutate,
     ExclusiveOrRename,
     ModifyInPlace,
+    /// No change yet. The answer is not to depend on what the [`LeaseGate`] says at the moment.
+    Permission,
 }
 
 fn validate_entry_name(name: &str) -> std::result::Result<(), NfsStat3> {
@@ -202,6 +206,9 @@ pub struct SpaceVfs {
     ignore: RwLock<SpaceIgnore>,
     active_leases: RwLock<BTreeSet<WorkspaceName>>,
     fenced_workspaces: RwLock<BTreeSet<WorkspaceName>>,
+    /// Asked before each change to a leased workspace.
+    gate: Option<Arc<dyn LeaseGate>>,
+    holds_replies: bool,
     online: AtomicBool,
     allowed_signers: RwLock<(Vec<u8>, u64)>,
     parent_map: RwLock<ParentMap>,
@@ -232,6 +239,8 @@ impl SpaceVfs {
             ignore: RwLock::new(SpaceIgnore::with_defaults()),
             active_leases: RwLock::new(BTreeSet::new()),
             fenced_workspaces: RwLock::new(BTreeSet::new()),
+            gate: None,
+            holds_replies: cold_policy.holds_replies(),
             online: AtomicBool::new(true),
             allowed_signers: RwLock::new((Vec::new(), now_ns)),
             parent_map: RwLock::new(BTreeMap::new()),
@@ -244,6 +253,20 @@ impl SpaceVfs {
         vfs.ensure_skeleton()?;
         vfs.rebuild_parent_map()?;
         Ok(vfs)
+    }
+
+    /// Ask `gate` before each change to a leased workspace.
+    #[must_use]
+    pub fn with_lease_gate(mut self, gate: Arc<dyn LeaseGate>) -> Self {
+        self.gate = Some(gate);
+        self
+    }
+
+    /// Whether workspaces are held up, if a change to one is to wait for the end of that and not
+    /// to be put off with `NFS3ERR_JUKEBOX`.
+    pub(crate) fn holds_to_wait_for(&self) -> Option<watch::Receiver<bool>> {
+        let gate = self.gate.as_ref().filter(|_| self.holds_replies);
+        gate.map(|gate| gate.holds())
     }
 
     /// Return the Space handle served by this VFS.
@@ -309,7 +332,7 @@ impl SpaceVfs {
         }
     }
 
-    /// Fence a workspace read-only (e.g. after HTTP `412` takeover or strict grace timeout).
+    /// Fence a workspace that another host has taken: it is read-only from now on.
     ///
     /// Changes in progress have ended when this returns, and later ones are refused.
     pub fn fence_workspace(&self, workspace: &WorkspaceName) {
@@ -330,7 +353,7 @@ impl SpaceVfs {
         self.forbid_writes(workspace);
     }
 
-    /// Toggle simulated or real online connectivity (controls `/shared/` fail-closed claims).
+    /// Note whether the object store can be reached. Claims in `shared/` fail while it cannot.
     pub fn set_online(&self, online: bool) {
         self.online.store(online, Ordering::SeqCst);
     }
@@ -631,10 +654,24 @@ impl SpaceVfs {
         parts.join("/")
     }
 
-    fn is_workspace_writable(&self, ws: &WorkspaceName) -> bool {
+    fn check_workspace_writable(
+        &self,
+        ws: &WorkspaceName,
+        kind: WriteKind,
+    ) -> std::result::Result<(), NfsStat3> {
         let leased = self.active_leases.read().is_ok_and(|g| g.contains(ws));
         let fenced = self.fenced_workspaces.read().is_ok_and(|g| g.contains(ws));
-        leased && !fenced
+        if !leased || fenced {
+            return Err(NfsStat3::RoFs);
+        }
+        let gate = self.gate.as_ref();
+        let gate = gate.filter(|_| kind != WriteKind::Permission);
+        let writes = gate.map(|gate| gate.writes(ws));
+        match writes.unwrap_or(Writes::Allowed) {
+            Writes::Allowed => Ok(()),
+            Writes::Held => Err(NfsStat3::Jukebox),
+            Writes::Refused => Err(NfsStat3::RoFs),
+        }
     }
 
     fn check_write_allowed(
@@ -665,11 +702,7 @@ impl SpaceVfs {
             }
             SliceRoute::Coord { .. } | SliceRoute::UnionCas { .. } => Ok(()),
             SliceRoute::LeasedWorkspace(ws) | SliceRoute::LocalScratch(ws) => {
-                if self.is_workspace_writable(&ws) {
-                    Ok(())
-                } else {
-                    Err(NfsStat3::RoFs)
-                }
+                self.check_workspace_writable(&ws, kind)
             }
         }
     }
@@ -748,7 +781,9 @@ impl SpaceVfs {
             return Ok((requested & access3::ALL_READ, attr));
         }
         let names = self.names_of(ino);
-        let writable = self.check_change_allowed(&names).is_ok()
+        // Linux keeps a refusal until the file changes, and would go on refusing to open it once
+        // a pause has ended. So only the change itself is told of a hold or a pause.
+        let writable = self.check_names(&names, WriteKind::Permission).is_ok()
             || matches!(
                 names[0].as_str(),
                 "" | "repo" | "ws" | "repo/.git" | "repo/.jj" | "repo/.jj/repo"

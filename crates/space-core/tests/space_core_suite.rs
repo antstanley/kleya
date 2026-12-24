@@ -17,14 +17,15 @@ use space_core::{
     fakes::{first_access, FakeClock, InMemoryLeaseMarks, InMemoryObjectStore, SimulatedGeoMesh},
     leases::{
         replay_offline_git_refs, CurrentLease, FlushOutcome, FlushStart, GitRefLockManager,
-        HeldLease, LeaseState, OfflineGitRefTransition, RefReplayOutcome, WorkspaceLeaseManager,
+        HeldLease, OfflineGitRefTransition, RefReplayOutcome, WorkspaceLeaseManager,
     },
-    limits::{FILE_BYTES_MAX, GIT_LOCK_TTL_SECONDS, IPC_VERSION_V1, LEASE_STRICT_GRACE_SECONDS},
+    limits::{FILE_BYTES_MAX, GIT_LOCK_TTL_SECONDS, IPC_VERSION_V1},
     merkle::{build_file_entry, decode_snapshot, encode_snapshot, hash_directory, SnapshotBundle},
     model::{
         AuthorIdentity, Blake3Digest, CommitVcs, ControlFrame, GrantRole, IrohEndpointId, KeyId,
         KeyStoreKind, LeaseMark, LeaseMode, OpId, SealedEnvelope, SliceKind, SpaceConfig,
-        SpaceGrant, SpaceIpcRequest, SpaceIpcResponse, SpaceName, VcsMode, WorkspaceName,
+        SpaceGrant, SpaceIpcRequest, SpaceIpcResponse, SpaceName, VcsMode, WorkspaceLeaseState,
+        WorkspaceName,
     },
     packlet::{decode_chunk_frame, decode_header, parse_prefix, PackletBuilder},
     ports::{Clock, ObjectStore, PutCondition, StoredRecord},
@@ -837,29 +838,6 @@ async fn multi_geo_split_brain_fencing_quarantine_packlets_and_git_locks() {
     )
     .unwrap();
 
-    // Strict grace fencing check at 120s.
-    let mut strict_state = LeaseState::OfflineDirty {
-        epoch: 3,
-        etag: "e".into(),
-        pending_snapshot: snap_b3,
-        mode: LeaseMode::Strict,
-        offline_since_unix: 1_000,
-    };
-    WorkspaceLeaseManager::check_strict_grace(
-        &mut strict_state,
-        &ws,
-        1_000 + LEASE_STRICT_GRACE_SECONDS - 1,
-    )
-    .unwrap();
-    assert!(matches!(
-        WorkspaceLeaseManager::check_strict_grace(
-            &mut strict_state,
-            &ws,
-            1_000 + LEASE_STRICT_GRACE_SECONDS,
-        ),
-        Err(SpaceError::LeaseFenced { .. })
-    ));
-
     // Git ref lock contention, stale recovery after GIT_LOCK_TTL_SECONDS, and diverged replay.
     let lock_mgr = GitRefLockManager::new(authority, &store);
     let (for_eu, for_us) = (Some(grant_eu), Some(grant_us));
@@ -1245,4 +1223,34 @@ async fn adversarial_cbor_merkle_authority_traversal_and_grant_expiry_longevity(
     assert!(fixed_cfg.contains("[maintenance]\n\tauto = false\n"));
     assert!(!fixed_cfg.contains("auto = 256"));
     assert!(!fixed_cfg.contains("useRelativePaths = false"));
+}
+
+#[test]
+fn a_lease_request_and_an_attach_without_a_mode_have_their_wire_forms() {
+    let ask = r#"{"kind":"ws-lease","ipc_version":1,"workspace":"main"}"#;
+    let request: SpaceIpcRequest = serde_json::from_str(ask).unwrap();
+    request.validate().unwrap();
+    assert_eq!(serde_json::to_string(&request).unwrap(), ask);
+    let unknown = ask.replace("main", "main\",\"mode\":\"strict");
+    assert!(serde_json::from_str::<SpaceIpcRequest>(&unknown).is_err());
+
+    for (state, name) in [
+        (WorkspaceLeaseState::Held, "held"),
+        (WorkspaceLeaseState::Paused, "paused"),
+        (WorkspaceLeaseState::Fenced, "fenced"),
+        (WorkspaceLeaseState::Absent, "absent"),
+    ] {
+        let reply = serde_json::to_value(SpaceIpcResponse::WsLease { state }).unwrap();
+        assert_eq!(
+            reply,
+            serde_json::json!({ "kind": "ws-lease", "state": name })
+        );
+    }
+
+    let attach = r#"{"kind":"ws-attach","ipc_version":1,"workspace":"main"}"#;
+    let request: SpaceIpcRequest = serde_json::from_str(attach).unwrap();
+    assert!(matches!(
+        request,
+        SpaceIpcRequest::WsAttach { mode: None, .. }
+    ));
 }

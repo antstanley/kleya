@@ -4,7 +4,7 @@ use crate::{
     error::{Result, SpaceError},
     limits::{IPC_VERSION_V1, ML_KEM_768_CT_B64_LEN, ML_KEM_768_EK_B64_LEN},
     model::{
-        durability::DurabilityStatus,
+        durability::{DurabilityStatus, WorkspaceLeaseState},
         identifiers::{
             AuthorIdentity, Blake3Digest, CommitVcs, IrohEndpointId, KeyId, LeaseMode, SpaceId,
             SpaceName, WorkspaceName,
@@ -86,11 +86,20 @@ pub enum SpaceIpcRequest {
         ipc_version: u32,
         /// Target workspace handle.
         workspace: WorkspaceName,
-        /// Offline lease continuation mode.
-        mode: LeaseMode,
+        /// Offline lease continuation mode. Without it, that with which the Space was last
+        /// mounted or attached on this host.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        mode: Option<LeaseMode>,
         /// Explicit operator takeover flag (default `false`).
         #[serde(default)]
         takeover: bool,
+    },
+    /// Ask whether programs may go on in a workspace. It is answered at once, also during a flush.
+    WsLease {
+        /// Protocol version (`1`).
+        ipc_version: u32,
+        /// Target workspace handle.
+        workspace: WorkspaceName,
     },
     /// Gracefully flush and release a leased workspace.
     WsRelease {
@@ -158,6 +167,7 @@ impl SpaceIpcRequest {
             | Self::Status { ipc_version }
             | Self::Unmount { ipc_version, .. }
             | Self::WsAttach { ipc_version, .. }
+            | Self::WsLease { ipc_version, .. }
             | Self::WsRelease { ipc_version, .. }
             | Self::ExecEnv { ipc_version, .. }
             | Self::SignCommit { ipc_version, .. }
@@ -261,6 +271,11 @@ pub enum SpaceIpcResponse {
         /// What exists on this host only. Absent if the daemon has had no key for the store.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         durability: Option<DurabilityStatus>,
+    },
+    /// Answer to [`SpaceIpcRequest::WsLease`].
+    WsLease {
+        /// State of the workspace on this host.
+        state: WorkspaceLeaseState,
     },
     /// Result of signing a VCS commit buffer.
     CommitSigned {

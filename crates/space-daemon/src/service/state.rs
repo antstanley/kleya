@@ -2,6 +2,7 @@
 
 use super::{
     durable::{Durability, Fence},
+    heartbeat::Watching,
     ActiveLease, OwnRecord,
 };
 use crate::{
@@ -15,8 +16,8 @@ use space_core::{
     crypto::{verify_space_grant, AttachSubkeys},
     leases::WorkspaceLeaseManager,
     model::{
-        Blake3Digest, CommitAttestation, CommitSigningCert, IrohEndpointId, KeyId, SpaceConfig,
-        SpaceGrant, SpaceName, StoreCopyWindow, VcsMode, WorkspaceName,
+        Blake3Digest, CommitAttestation, CommitSigningCert, IrohEndpointId, KeyId, LeaseMode,
+        SpaceConfig, SpaceGrant, SpaceName, StoreCopyWindow, VcsMode, WorkspaceName,
     },
     ports::ObjectStore,
     slices::SpaceIgnore,
@@ -98,8 +99,12 @@ pub(super) struct AttachedSpace {
     pub(super) nfs: Option<NfsServerHandle>,
     pub(super) vfs: Arc<SpaceVfs>,
     pub(super) local: LocalStore,
+    /// Tells heartbeats and writes about `leases`.
+    pub(super) watching: Watching,
     /// Where the Space is mounted, or was mounted last.
     pub(super) mountpoint: Option<PathBuf>,
+    /// Lease mode with which the Space was last mounted or attached here.
+    pub(super) lease_mode: Option<LeaseMode>,
     pub(super) leases: BTreeMap<WorkspaceName, ActiveLease>,
     /// Workspaces that another host has taken since they were attached here.
     pub(super) fenced: BTreeMap<WorkspaceName, Fence>,
@@ -136,6 +141,7 @@ pub(super) struct SuspendedSpace {
     /// How the last grant ended.
     pub(super) ended: GrantEnd,
     pub(super) mountpoint: Option<PathBuf>,
+    pub(super) lease_mode: Option<LeaseMode>,
     pub(super) local: LocalStore,
     /// Leases without their commit-signing keys. The next flush continues from them.
     pub(super) leases: BTreeMap<WorkspaceName, ActiveLease>,
@@ -180,18 +186,32 @@ impl AttachedSpace {
     }
 
     pub(super) fn active_lease(&self, workspace: &WorkspaceName) -> Result<&ActiveLease> {
-        self.leases
-            .get(workspace)
-            .ok_or_else(|| no_active_lease(workspace))
+        let active = self.leases.get(workspace);
+        active.ok_or_else(|| self.no_active_lease(workspace))
     }
 
     pub(super) fn active_lease_mut(
         &mut self,
         workspace: &WorkspaceName,
     ) -> Result<&mut ActiveLease> {
+        if !self.leases.contains_key(workspace) {
+            return Err(self.no_active_lease(workspace));
+        }
         self.leases
             .get_mut(workspace)
-            .ok_or_else(|| no_active_lease(workspace))
+            .ok_or_else(|| not_listed(workspace))
+    }
+
+    /// Why nothing can be done with a workspace that is not in the lease list.
+    fn no_active_lease(&self, workspace: &WorkspaceName) -> SpaceError {
+        match self.fenced.get(workspace) {
+            Some(fence) => SpaceError::LeaseFenced {
+                workspace: workspace.to_string(),
+                local_epoch: fence.fenced_epoch,
+                remote_epoch: fence.winning_epoch,
+            },
+            None => not_listed(workspace),
+        }
     }
 
     /// Make a held workspace writable, unless the grant does not permit it or another host has
@@ -264,7 +284,7 @@ impl AttachedSpace {
     }
 }
 
-fn no_active_lease(workspace: &WorkspaceName) -> SpaceError {
+pub(super) fn not_listed(workspace: &WorkspaceName) -> SpaceError {
     SpaceError::NotFound {
         key: format!("active lease '{workspace}'"),
     }

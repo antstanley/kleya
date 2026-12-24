@@ -207,7 +207,7 @@ pub struct LaunchArgs {
     /// Workspace to attach when --space is specified
     #[arg(long, requires = "space")]
     pub ws: Option<String>,
-    /// Offline lease mode when attaching a Space workspace
+    /// What happens to the workspace while the Node cannot check its lease [default: strict]
     #[arg(long, value_enum, requires = "space")]
     pub lease_mode: Option<LeaseModeArg>,
 }
@@ -226,7 +226,9 @@ pub enum EnrollmentArg {
 
 #[derive(Clone, Copy, Debug, ValueEnum)]
 pub enum LeaseModeArg {
+    /// Make the workspace read-only after two minutes, until a check succeeds
     Strict,
+    /// Keep the workspace writable
     Optimistic,
 }
 
@@ -465,8 +467,8 @@ pub enum SpaceCommand {
         /// Optional workspace to attach immediately on mount
         #[arg(long)]
         ws: Option<String>,
-        /// Offline lease mode when attaching a workspace
-        #[arg(long, value_enum, default_value_t = LeaseModeArg::Strict)]
+        /// What happens to workspaces while this host cannot check their leases
+        #[arg(long, value_enum, default_value_t = LeaseModeArg::Optimistic)]
         lease_mode: LeaseModeArg,
     },
     /// Store the last edits, release the leases, and unmount a local Space
@@ -515,7 +517,7 @@ pub enum SpaceCommand {
         /// Remote mountpoint override
         #[arg(long)]
         mountpoint: Option<String>,
-        /// Offline lease continuation mode
+        /// What happens to workspaces while the Node cannot check their leases
         #[arg(long, value_enum, default_value_t = LeaseModeArg::Strict)]
         lease_mode: LeaseModeArg,
         /// Grant validity window in hours
@@ -677,9 +679,10 @@ pub enum SpaceWsCommand {
         name: String,
         /// Workspace handle
         ws: String,
-        /// Offline lease mode
-        #[arg(long, value_enum, default_value_t = LeaseModeArg::Strict)]
-        lease_mode: LeaseModeArg,
+        /// What happens to the workspace while this host cannot check its lease [default: the mode
+        /// with which the Space was last mounted or attached here]
+        #[arg(long, value_enum)]
+        lease_mode: Option<LeaseModeArg>,
         /// Explicitly take over an existing lease from another host
         #[arg(long)]
         takeover: bool,

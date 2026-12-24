@@ -10,7 +10,7 @@ use super::{
     access::AccessAttempts,
     durable::{error_text, put_carry, Fence},
     keep::Leaving,
-    state::AttachedSpace,
+    state::{not_listed, AttachedSpace},
     Capture, FlushAttempt, SpaceDaemon,
 };
 use crate::snapshot_sync::load_snapshot;
@@ -144,6 +144,7 @@ impl SpaceDaemon {
         attached: &mut AttachedSpace,
         workspace: &WorkspaceName,
     ) -> Result<TakenUp> {
+        let asked = self.options.clock.moment();
         let held = &attached.active_lease(workspace)?.held;
         let current = attached
             .lease_manager(&attached.subkeys)
@@ -163,6 +164,7 @@ impl SpaceDaemon {
         } else {
             self.reattach(attached, workspace, &own).await?;
         }
+        attached.note_checked(workspace, asked);
         Ok(TakenUp::Held)
     }
 
@@ -197,6 +199,62 @@ impl SpaceDaemon {
         self.go_on_from(attached, workspace, again).await
     }
 
+    /// Give way to the host that holds `winning`, which a heartbeat has found.
+    ///
+    /// Nothing is edited here any more before the edits are captured. If there are none, the
+    /// workspace has nothing to put in quarantine. If this fails, the next heartbeat goes on.
+    pub(super) async fn give_way(
+        &self,
+        attached: &mut AttachedSpace,
+        workspace: &WorkspaceName,
+        winning: &AcceptedLease,
+    ) -> Result<()> {
+        self.make_read_only(attached, workspace).await?;
+        if attached.local.store().edits()?.is_unflushed(workspace) {
+            // The flush meets the lease of the other host, and fences the workspace.
+            return match self.flush_workspace_locked(attached, workspace).await {
+                Err(SpaceError::LeaseFenced { .. }) => Ok(()),
+                other => other.map(drop),
+            };
+        }
+        self.keep_content(attached, workspace, Leaving::Workspace)
+            .await?;
+        crash_point();
+        attached.leave_to(workspace, winning.lease().epoch)?;
+        crash_point();
+        self.adopt_winner(attached, workspace).await;
+        self.publish_peer_presence(attached).await;
+        info!(%workspace, "another host has taken the workspace, which had no edits here");
+        Ok(())
+    }
+
+    /// Let nobody edit a workspace that another host has taken, once the kernel has sent what
+    /// programs have written. This holds until it is attached again.
+    async fn make_read_only(
+        &self,
+        attached: &mut AttachedSpace,
+        workspace: &WorkspaceName,
+    ) -> Result<()> {
+        if attached.active_lease(workspace)?.is_superseded {
+            return Ok(());
+        }
+        // A paused workspace was written back before, and accepts nothing now.
+        if !self.leases.is_paused(workspace) {
+            self.leases.let_write_back(workspace);
+            if let Some(mountpoint) = attached
+                .mountpoint
+                .as_ref()
+                .filter(|_| attached.nfs.is_some())
+            {
+                self.try_write_back(mountpoint).await?;
+            }
+        }
+        attached.vfs.fence_workspace(workspace);
+        attached.active_lease_mut(workspace)?.is_superseded = true;
+        attached.sync_watch();
+        Ok(())
+    }
+
     /// Give way to `winning`, once everything edited here is safe in quarantine.
     ///
     /// Ends with `LeaseFenced`, or asks for another attempt. Until the quarantine is noted, the
@@ -209,9 +267,7 @@ impl SpaceDaemon {
         winning: &AcceptedLease,
         mut capture: Capture,
     ) -> Result<FlushAttempt> {
-        self.write_back_mounted(attached).await?;
-        attached.vfs.fence_workspace(workspace);
-        attached.active_lease_mut(workspace)?.is_superseded = true;
+        self.make_read_only(attached, workspace).await?;
         if attached.vfs.is_edited_since_capture(workspace)? {
             capture = self.capture(attached, subkeys, workspace).await?;
         }
@@ -293,6 +349,32 @@ impl AttachedSpace {
         })
     }
 
+    /// Note that another host has taken `workspace` with `winning_epoch`, whose edits here are all
+    /// in the bucket. Its tree stays, read-only, until that of the other host is shown.
+    fn leave_to(&mut self, workspace: &WorkspaceName, winning_epoch: u64) -> Result<()> {
+        let active = self.leases.remove(workspace);
+        let active = active.ok_or_else(|| not_listed(workspace))?;
+        let fenced_epoch = active.held.lease().epoch;
+        assert!(active.is_superseded && fenced_epoch < winning_epoch);
+        let fence = Fence {
+            fenced_epoch,
+            winning_epoch,
+            adopted: false,
+            last_flush_at: active.last_flush_at,
+            last_error: None,
+        };
+        self.fenced.insert(workspace.clone(), fence);
+        let saved = self.save(|tx| {
+            put_carry(tx, workspace, &BTreeSet::new())?;
+            tx.update_edits(|edits| edits.forget(workspace))
+        });
+        if saved.is_err() {
+            self.fenced.remove(workspace);
+            self.leases.insert(workspace.clone(), active);
+        }
+        saved
+    }
+
     /// Move the tree of `workspace`, whose edits are stored in quarantine, out of the way of
     /// `winner`, and note that. From then on it is never captured again. `epochs` are the one
     /// that this host held and the one that took the workspace.
@@ -335,10 +417,11 @@ impl AttachedSpace {
             self.leases
                 .extend(active.map(|active| (workspace.clone(), active)));
         }
+        self.sync_watch();
         moved
     }
 
-    /// Show the tree of the new holder of a workspace that has none here since it was fenced.
+    /// Show the tree of the new holder of a workspace that has not been shown since it was fenced.
     fn show_winner(&mut self, workspace: &WorkspaceName, tree: Staged) -> Result<()> {
         let fence = self.fenced.get_mut(workspace);
         let fence = fence.ok_or_else(|| SpaceError::NotFound {

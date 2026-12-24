@@ -1,6 +1,8 @@
 //! What the daemon asks of the operating system for a mountpoint.
 
 use async_trait::async_trait;
+#[cfg(target_os = "linux")]
+use nix::errno::Errno;
 use space_core::{model::SpaceName, Result, SpaceError};
 use space_nfs::{
     is_space_left_mounted, is_space_mounted, mount_space, prepare_mountpoint, unmount_space,
@@ -35,11 +37,22 @@ pub trait OsMounts: Send + Sync {
     /// Mount the server at `address`.
     async fn mount(&self, address: &NfsAddress, request: MountRequest<'_>) -> Result<()>;
 
-    /// Send what the kernel has cached for `mountpoint` to its server.
-    async fn write_back(&self, mountpoint: &Path) -> Result<()>;
+    /// Send what the kernel has cached for `mountpoint` to its server. An error means that some of
+    /// it may not have been sent.
+    async fn write_back(&self, mountpoint: &Path) -> Result<WrittenBack>;
 
     /// Unmount `mountpoint` within `limit`, or `force` it although files on it are open.
     async fn unmount(&self, mountpoint: &Path, force: bool, limit: Duration) -> Result<()>;
+}
+
+/// What the server has said to everything that the kernel had cached for a mount.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WrittenBack {
+    /// It took it, as far as the system tells. macOS does not.
+    Stored,
+    /// It refused some of it, in any workspace of the Space. The kernel has dropped that, and has
+    /// told the programs or will do so.
+    PartlyRefused,
 }
 
 /// The mount commands of Linux and macOS.
@@ -75,9 +88,9 @@ impl OsMounts for SystemMounts {
         mount_space(address, request).await
     }
 
-    async fn write_back(&self, mountpoint: &Path) -> Result<()> {
+    async fn write_back(&self, mountpoint: &Path) -> Result<WrittenBack> {
         if !is_space_mounted(mountpoint).await {
-            return Ok(());
+            return Ok(WrittenBack::Stored);
         }
         let mountpoint = mountpoint.to_path_buf();
         // The thread cannot be cancelled. The caller stops waiting for it at its own limit.
@@ -92,15 +105,20 @@ impl OsMounts for SystemMounts {
 }
 
 #[cfg(target_os = "linux")]
-fn sync_file_system(mountpoint: &Path) -> Result<()> {
+fn sync_file_system(mountpoint: &Path) -> Result<WrittenBack> {
     let root = File::open(mountpoint)?;
-    nix::unistd::syncfs(&root).map_err(|errno| SpaceError::Io(errno.into()))
+    match nix::unistd::syncfs(&root) {
+        Ok(()) => Ok(WrittenBack::Stored),
+        // Linux sends everything first, and has no other errors for what was refused.
+        Err(Errno::EIO | Errno::ENOSPC) => Ok(WrittenBack::PartlyRefused),
+        Err(errno) => Err(SpaceError::Io(errno.into())),
+    }
 }
 
 /// macOS can only write back every file system at once.
 #[cfg(not(target_os = "linux"))]
-fn sync_file_system(mountpoint: &Path) -> Result<()> {
+fn sync_file_system(mountpoint: &Path) -> Result<WrittenBack> {
     let _root = File::open(mountpoint)?;
     nix::unistd::sync();
-    Ok(())
+    Ok(WrittenBack::Stored)
 }

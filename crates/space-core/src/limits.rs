@@ -90,10 +90,16 @@ pub const PACKLET_MAGIC: [u8; 4] = *b"SPK\x01";
 
 /// Coalescing window for dirty local workspace writes in milliseconds.
 pub const SNAPSHOT_DEBOUNCE_MS: u64 = 350;
-/// Background S3 presence and lease refresh cadence in seconds.
+/// Interval at which a holder checks each of its stored leases, and limit on one check, in
+/// seconds.
 pub const LEASE_HEARTBEAT_SECONDS: u64 = 20;
-/// Maximum offline duration in `strict` lease mode before fencing local writes.
+/// Longest time without a successful lease check before a `strict` workspace is paused, in
+/// seconds.
 pub const LEASE_STRICT_GRACE_SECONDS: u64 = 120;
+/// Interval at which `kleya space exec` checks its workspace, in seconds.
+pub const EXEC_LEASE_POLL_SECONDS: u64 = 2;
+/// Time between `SIGTERM` and `SIGKILL` for the child of a paused or fenced workspace, in seconds.
+pub const EXEC_STOP_GRACE_SECONDS: u64 = 10;
 /// Stale recovery ceiling on `refs/git_lock.sealed` in seconds.
 pub const GIT_LOCK_TTL_SECONDS: u64 = 15;
 /// Age of the last renewal at which a holder renews `refs/git_lock.sealed`, in seconds.
@@ -251,6 +257,10 @@ const _: () = assert!(PREFETCH_MAX_FILES <= HYDRATION_PREFETCH_QUEUED_MAX);
 const _: () = assert!(HYDRATION_ATTEMPT_TIMEOUT_MS < COLD_READ_TIMEOUT_SECONDS * 1_000);
 // A flight that waits for discovery can see at least one run that began after it.
 const _: () = assert!(PACKLET_DISCOVERY_INTERVAL_MS < HYDRATION_ATTEMPT_TIMEOUT_MS);
+// Several checks can fail before a workspace is paused.
+const _: () = assert!(3 * LEASE_HEARTBEAT_SECONDS <= LEASE_STRICT_GRACE_SECONDS);
+// The check of a host that wakes past the limit is not cut short by the next one.
+const _: () = assert!(COLD_READ_JUKEBOX_SECONDS < LEASE_HEARTBEAT_SECONDS);
 const _: () = assert!(2 * RECORD_PUT_TIMEOUT_SECONDS < RECORD_TIME_SKEW_SECONDS);
 const _: () = assert!(RECORD_TIME_SKEW_SECONDS < STORE_COPY_WINDOW_SECONDS_MAX);
 // Two renewals can fail before the lock may be taken by someone else.

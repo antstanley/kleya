@@ -13,6 +13,7 @@ use space_core::{
         Blake3Digest, DurabilityStatus, LeaseMode, WorkspaceDurability, WorkspaceFlushState,
         WorkspaceName,
     },
+    ports::Moment,
     slices::SpaceIgnore,
     Result, SpaceError,
 };
@@ -36,7 +37,8 @@ pub(super) struct Fence {
     pub(super) fenced_epoch: u64,
     /// Epoch that took the workspace.
     pub(super) winning_epoch: u64,
-    /// Whether the tree of the new holder is shown. Until then the workspace has none.
+    /// Whether the tree of the new holder is shown. Until then the workspace is empty, or shows
+    /// the tree that this host stored last.
     pub(super) adopted: bool,
     pub(super) last_flush_at: Option<u64>,
     /// Why the tree of the new holder could not be loaded.
@@ -59,6 +61,7 @@ struct StoredLease {
 #[serde(deny_unknown_fields)]
 struct StoredAttachment {
     mountpoint: Option<PathBuf>,
+    lease_mode: Option<LeaseMode>,
     /// Patterns by which edits were told from host-local scratch.
     ignore: Vec<String>,
     held: BTreeMap<WorkspaceName, StoredLease>,
@@ -79,6 +82,7 @@ impl AttachmentRecord {
 #[derive(Default)]
 pub(super) struct RestoredAttachment {
     pub(super) mountpoint: Option<PathBuf>,
+    pub(super) lease_mode: Option<LeaseMode>,
     pub(super) ignore: SpaceIgnore,
     pub(super) leases: BTreeMap<WorkspaceName, ActiveLease>,
     pub(super) fenced: BTreeMap<WorkspaceName, Fence>,
@@ -116,6 +120,8 @@ fn read_carry(
 
 /// Read what [`AttachedSpace::save`] stored last. A store that crashed before the first time has
 /// no workspaces.
+///
+/// Nothing tells when the leases were checked last, so they count as not checked since.
 pub(super) fn restore(store: &EncryptedLocalStore) -> Result<RestoredAttachment> {
     let Some(raw) = store.get_meta(ATTACHMENT)? else {
         return Ok(RestoredAttachment::default());
@@ -132,6 +138,7 @@ pub(super) fn restore(store: &EncryptedLocalStore) -> Result<RestoredAttachment>
             mode: lease.mode,
             seq: lease.seq,
             confirmed: lease.confirmed,
+            checked: Moment::LONG_AGO,
             last_flush_at: lease.last_flush_at,
             last_error: None,
             is_superseded: false,
@@ -145,6 +152,7 @@ pub(super) fn restore(store: &EncryptedLocalStore) -> Result<RestoredAttachment>
         .all(|fenced| !leases.contains_key(fenced)));
     Ok(RestoredAttachment {
         mountpoint: stored.mountpoint,
+        lease_mode: stored.lease_mode,
         ignore: SpaceIgnore::from_patterns(stored.ignore),
         leases,
         fenced: stored.fenced,
@@ -167,7 +175,9 @@ impl AttachedSpace {
         let mut tx = self.local.store().begin(Room::Reserve)?;
         change(&mut tx)?;
         record.put(&mut tx)?;
-        tx.commit()
+        tx.commit()?;
+        self.sync_watch();
+        Ok(())
     }
 
     /// The current lease list, mountpoint and patterns, to be stored with another change.
@@ -188,6 +198,7 @@ impl AttachedSpace {
         });
         let stored = StoredAttachment {
             mountpoint,
+            lease_mode: self.lease_mode,
             ignore: self.ignore.patterns().to_vec(),
             held: held.collect(),
             fenced: self.fenced.clone(),

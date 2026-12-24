@@ -37,6 +37,7 @@ mod git_lock;
 pub mod hydrate;
 pub mod ipc;
 pub mod lease_marks;
+mod lease_watch;
 pub mod limits;
 mod local_store;
 pub mod mesh;

@@ -45,7 +45,13 @@ impl SpaceDaemon {
     /// whether the store answered. What was found takes effect with
     /// [`SpaceDaemon::evict_ended_grant_if_needed`].
     pub async fn poll_access(&self, at_once: bool) -> bool {
-        self.access.poll(at_once).await
+        let polled = self.access.try_poll(at_once).await;
+        // Otherwise the heartbeats tell this, which ask more often.
+        if let Some(read) = polled.as_ref().filter(|_| self.leases.has_no_leases()) {
+            let is_failure = read.as_ref().is_err_and(is_store_failure);
+            self.note_reached(!is_failure);
+        }
+        matches!(polled, Some(Ok(())))
     }
 
     /// Wait until a peer names another key generation than the one this host holds.

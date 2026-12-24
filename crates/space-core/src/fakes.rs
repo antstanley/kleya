@@ -6,8 +6,8 @@ use crate::{
     error::{Result, SpaceError},
     model::{ControlFrame, IrohEndpointId, LeaseMark, WorkspaceName},
     ports::{
-        Clock, Conditional, ConditionalObject, LeaseMarkStore, ObjectData, ObjectMeta, ObjectStore,
-        PutCondition, StoredRecord,
+        Clock, Conditional, ConditionalObject, LeaseMarkStore, Moment, ObjectData, ObjectMeta,
+        ObjectStore, PutCondition, StoredRecord,
     },
     RecordTimeReason,
 };
@@ -18,6 +18,7 @@ use std::{
         atomic::{AtomicBool, AtomicU64, Ordering},
         Arc, RwLock, RwLockReadGuard, RwLockWriteGuard,
     },
+    time::Duration,
 };
 
 /// Access state of a Space without an access record.
@@ -30,6 +31,7 @@ pub fn first_access(keys: &SpaceDomainKeys) -> AccessState {
 #[derive(Debug)]
 pub struct FakeClock {
     now: AtomicU64,
+    awake: AtomicU64,
 }
 
 impl FakeClock {
@@ -38,15 +40,22 @@ impl FakeClock {
     pub const fn new(initial_unix: u64) -> Self {
         Self {
             now: AtomicU64::new(initial_unix),
+            awake: AtomicU64::new(0),
         }
     }
 
-    /// Advance the clock by `seconds`.
+    /// Let `seconds` pass, on both clocks of the host.
     pub fn advance(&self, seconds: u64) {
+        self.awake.fetch_add(seconds, Ordering::SeqCst);
         self.now.fetch_add(seconds, Ordering::SeqCst);
     }
 
-    /// Set the clock to an exact Unix timestamp.
+    /// Let the host sleep for `seconds`, during which its monotonic clock stops.
+    pub fn sleep(&self, seconds: u64) {
+        self.now.fetch_add(seconds, Ordering::SeqCst);
+    }
+
+    /// Set the wall clock to an exact Unix timestamp.
     pub fn set(&self, unix_secs: u64) {
         self.now.store(unix_secs, Ordering::SeqCst);
     }
@@ -55,6 +64,13 @@ impl FakeClock {
 impl Clock for FakeClock {
     fn now_unix(&self) -> u64 {
         self.now.load(Ordering::SeqCst)
+    }
+
+    fn moment(&self) -> Moment {
+        Moment {
+            monotonic: Duration::from_secs(self.awake.load(Ordering::SeqCst)),
+            wall: Duration::from_secs(self.now_unix()),
+        }
     }
 }
 

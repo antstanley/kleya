@@ -34,7 +34,7 @@ pub enum SpaceExitCode {
     Adapter = 70,
     /// Local I/O, NFS mount, or wire protocol failure.
     Io = 74,
-    /// Active workspace lease was superseded or exceeded strict offline grace.
+    /// Another host has taken the workspace, or it is paused at the `strict` limit.
     LeaseFenced = 75,
     /// Interrupted by `SIGINT`.
     Cancelled = 130,
@@ -226,7 +226,7 @@ pub enum SpaceError {
         mark: Box<LeaseMark>,
     },
 
-    /// Active workspace lease was fenced by a higher epoch or strict offline grace.
+    /// Another host has taken the workspace with a higher epoch.
     #[error(
         "workspace '{workspace}' lease fenced (local epoch {local_epoch}, remote epoch {remote_epoch})"
     )]
@@ -235,7 +235,7 @@ pub enum SpaceError {
         workspace: String,
         /// Local fenced epoch.
         local_epoch: u64,
-        /// Winning remote epoch (or local epoch on strict timeout).
+        /// Winning remote epoch.
         remote_epoch: u64,
     },
 

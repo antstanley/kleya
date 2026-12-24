@@ -21,6 +21,7 @@ examine_globs = [
     "crates/space-core/src/model/durability.rs",
     "crates/space-core/src/model/lease_mark.rs",
     "crates/space-core/src/record_time.rs",
+    "crates/space-daemon/src/lease_watch.rs",
     "crates/space-daemon/src/packlets.rs",
     "crates/space-daemon/src/worker/generations.rs",
     "crates/space-daemon/src/worker/writers.rs",

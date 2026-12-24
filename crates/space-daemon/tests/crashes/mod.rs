@@ -18,7 +18,7 @@ use space_core::{
     authority::{open_record, LEASE_AAD, QUARANTINE_AAD},
     crypto::{s3_keys, sign_space_grant, AttachSubkeys, HybridSigningKeyPair},
     fakes::FakeClock,
-    limits::{GC_GRANT_TTL_SECONDS, GC_RETENTION_SECONDS, IPC_VERSION_V1},
+    limits::{GC_GRANT_TTL_SECONDS, GC_RETENTION_SECONDS, IPC_VERSION_V1, LEASE_HEARTBEAT_SECONDS},
     model::{
         worker::{WorkerLockAuthority, WorkerRequest, WorkerResponse},
         Blake3Digest, CommitVcs, GrantRole, IrohEndpointId, LeaseMode, QuarantineRecord,
@@ -142,7 +142,7 @@ impl Machine {
         self.ask(SpaceIpcRequest::WsAttach {
             ipc_version: IPC_VERSION_V1,
             workspace: workspace(),
-            mode: LeaseMode::Optimistic,
+            mode: Some(LeaseMode::Optimistic),
             takeover,
         })
         .await
@@ -458,6 +458,21 @@ async fn act(what: &str, root: &Path) {
             assert!(fenced.to_string().contains("fenced"), "{fenced}");
             mark(root, "last");
         }
+        "notice it" => {
+            write_late(&host, root).await;
+            take_over(root).await;
+            host.mounts.leave_dirty("dev", "last", b"last");
+            host.clock.advance(LEASE_HEARTBEAT_SECONDS);
+            assert_eq!(host.daemon.daemon().heartbeat().await, 1);
+            mark(root, "last");
+            mark(root, "noticed");
+        }
+        "notice it idle" => {
+            take_over(root).await;
+            host.clock.advance(LEASE_HEARTBEAT_SECONDS);
+            assert_eq!(host.daemon.daemon().heartbeat().await, 1);
+            mark(root, "noticed");
+        }
         "attach" => {
             assert_ok(&host.attach(false).await);
             write_late(&host, root).await;
@@ -711,6 +726,39 @@ fn a_crash_after_a_takeover_leaves_every_edit_in_quarantine() {
 #[test]
 fn a_crash_during_a_fence_leaves_every_edit_in_quarantine() {
     at_every_step(&["edit"], "lose it", check_quarantined);
+}
+
+#[test]
+fn a_crash_after_a_heartbeat_found_a_takeover_leaves_every_edit_in_quarantine() {
+    at_every_step(&["edit"], "notice it", check_quarantined);
+}
+
+/// Nothing is missing from the bucket, so there is no quarantine. Its next daemon either has the
+/// workspace noted as fenced, or finds the takeover again.
+#[test]
+fn a_crash_while_an_idle_workspace_is_given_up_leaves_the_tree_of_the_new_holder() {
+    at_every_step(&["seed", "hold"], "notice it idle", |root| async move {
+        let host = Machine::start(&root, "a").await;
+        let holder = host.stored_lease().await.unwrap().holder;
+        assert_ok(&host.mount().await);
+        if holder == Some(host.kleyad.endpoint_id) {
+            assert_ok(&host.attach(false).await);
+            assert_eq!(host.tree("ws/dev").await, Some(flushed()));
+            return host.stop().await;
+        }
+        let status = host.status().await;
+        let fenced = status.map(|status| (status.state, status.last_error));
+        let expected = Some((WorkspaceFlushState::Fenced, None));
+        assert!(fenced == expected || fenced.is_none() && !is_marked(&root, "noticed"));
+        assert_eq!(host.stored_quarantines().await, Vec::<Files>::new());
+        assert_eq!(host.tree("ws/.quarantine").await, Some(Files::new()));
+        assert_ok(&host.attach(true).await);
+        assert_eq!(host.tree("ws/dev").await, Some(host.committed().await));
+        host.write("ws/dev/after", b"after").await;
+        host.flush().await.unwrap();
+        assert_eq!(host.tree("ws/dev").await, Some(host.committed().await));
+        host.stop().await;
+    });
 }
 
 /// A workspace that this host did not have before.

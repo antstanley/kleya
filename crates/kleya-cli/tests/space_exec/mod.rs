@@ -1,0 +1,271 @@
+//! `kleya space exec` and `ws attach` with a scripted `kleya-spaced`.
+
+use super::{kleya_bin, on_terminal::OnTerminal, setup_env_dir};
+use kleya_core::CapabilityName;
+use kleya_ipc::{capability_socket_path, read_frame, write_frame, PrivateUnixListener};
+use space_core::model::{
+    LeaseMode, SpaceIpcErrorCode, SpaceIpcRequest, SpaceIpcResponse, WorkspaceLeaseState,
+};
+use std::{
+    path::PathBuf,
+    process::{Output, Stdio},
+    sync::{Arc, Mutex},
+    time::Duration,
+};
+use tokio::{
+    io::{AsyncBufReadExt as _, AsyncReadExt as _, BufReader},
+    process::{Child, Command},
+    task::JoinHandle,
+    time::timeout,
+};
+
+/// Far longer than anything here takes, so that only a hang reaches it.
+const PATIENCE: Duration = Duration::from_secs(30);
+
+/// A program that says when it runs, and that it was asked to end.
+const OBEDIENT: &str = "trap 'echo asked; exit 3' TERM; echo runs; while :; do sleep 0.05; done";
+/// One that runs for longer than a few looks at the lease, and ends by itself.
+const SHORT: &str = "echo runs; sleep 5; echo done; exit 7";
+
+struct Host {
+    tmp: tempfile::TempDir,
+    run: PathBuf,
+    config: PathBuf,
+    /// Answer to `ws-lease`.
+    lease: Arc<Mutex<SpaceIpcResponse>>,
+    /// Modes that `ws-attach` asked for.
+    modes: Arc<Mutex<Vec<Option<LeaseMode>>>>,
+}
+
+impl Host {
+    fn new(state: WorkspaceLeaseState) -> Self {
+        let (tmp, _bin, run, config) = setup_env_dir();
+        Self {
+            tmp,
+            run,
+            config,
+            lease: Arc::new(Mutex::new(SpaceIpcResponse::WsLease { state })),
+            modes: Arc::default(),
+        }
+    }
+
+    /// Answer as the daemon of `demo` until the task is aborted.
+    fn serve(&self) -> JoinHandle<()> {
+        let spaces = CapabilityName::new("spaces").unwrap();
+        let socket = capability_socket_path(&self.run, &spaces, "demo").unwrap();
+        let listener = PrivateUnixListener::bind(socket).unwrap();
+        let (lease, modes) = (Arc::clone(&self.lease), Arc::clone(&self.modes));
+        tokio::spawn(async move {
+            loop {
+                let mut stream = listener.accept().await;
+                let Ok(request) = read_frame::<_, SpaceIpcRequest>(&mut stream).await else {
+                    continue;
+                };
+                let answer = match request {
+                    SpaceIpcRequest::ExecEnv { .. } => SpaceIpcResponse::ExecEnv {
+                        env: [("FROM_SPACE".to_owned(), "yes".to_owned())].into(),
+                    },
+                    SpaceIpcRequest::WsLease { workspace, .. } => {
+                        assert_eq!(workspace.as_str(), "main");
+                        lease.lock().unwrap().clone()
+                    }
+                    SpaceIpcRequest::WsAttach { mode, .. } => {
+                        modes.lock().unwrap().push(mode);
+                        SpaceIpcResponse::Ok
+                    }
+                    other => unreachable!("unexpected request {other:?}"),
+                };
+                // The program may have been stopped meanwhile.
+                let _ = write_frame(&mut stream, &answer).await;
+            }
+        })
+    }
+
+    fn answer(&self, lease: SpaceIpcResponse) {
+        *self.lease.lock().unwrap() = lease;
+    }
+
+    fn space(&self, args: &[&str]) -> Command {
+        let mut command = Command::new(kleya_bin());
+        command
+            .env("HOME", self.tmp.path())
+            .env("KLEYA_RUNTIME_DIR", &self.run)
+            .arg("--config")
+            .arg(&self.config)
+            .arg("space")
+            .args(args)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true);
+        command
+    }
+
+    fn exec(&self, script: &str) -> Command {
+        let args = [
+            "exec", "demo", "--ws", "main", "--", "/bin/sh", "-c", script,
+        ];
+        self.space(&args)
+    }
+}
+
+/// Wait until the program of `child` runs, whose first line says so.
+async fn until_it_runs(child: &mut Child) -> BufReader<tokio::process::ChildStdout> {
+    let mut stdout = BufReader::new(child.stdout.take().unwrap());
+    let mut line = String::new();
+    let read = timeout(PATIENCE, stdout.read_line(&mut line)).await;
+    read.unwrap().unwrap();
+    assert_eq!(line, "runs\n");
+    stdout
+}
+
+/// Exit code, what the program printed after its first line, and stderr.
+async fn ended(
+    child: Child,
+    mut stdout: BufReader<tokio::process::ChildStdout>,
+) -> (Option<i32>, String, String) {
+    let mut printed = String::new();
+    let read = timeout(PATIENCE, stdout.read_to_string(&mut printed)).await;
+    read.unwrap().unwrap();
+    let Output { status, stderr, .. } = child.wait_with_output().await.unwrap();
+    (status.code(), printed, String::from_utf8(stderr).unwrap())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_lost_workspace_stops_its_program_with_exit_code_75() {
+    for (state, told) in [
+        (WorkspaceLeaseState::Paused, "is paused"),
+        (WorkspaceLeaseState::Fenced, "is fenced"),
+    ] {
+        let host = Host::new(WorkspaceLeaseState::Held);
+        let daemon = host.serve();
+        let mut child = host.exec(OBEDIENT).spawn().unwrap();
+        let stdout = until_it_runs(&mut child).await;
+        host.answer(SpaceIpcResponse::WsLease { state });
+        let (code, printed, stderr) = ended(child, stdout).await;
+        assert_eq!((code, printed.as_str()), (Some(75), "asked\n"), "{stderr}");
+        assert!(stderr.contains(told), "{stderr}");
+        assert!(stderr.contains("the command was stopped"), "{stderr}");
+        daemon.abort();
+    }
+}
+
+/// A program that is stopped may not get to restore the terminal.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_terminal_is_as_before_after_a_program_was_stopped() {
+    let host = Host::new(WorkspaceLeaseState::Held);
+    let daemon = host.serve();
+    let script = format!("stty raw -echo; echo changed >&2; {OBEDIENT}");
+    let command = host.exec(&script).into_std();
+    let terminal = OnTerminal::start(command, "");
+    terminal.wait_for("changed").await;
+    host.answer(SpaceIpcResponse::WsLease {
+        state: WorkspaceLeaseState::Paused,
+    });
+    // This compares the settings.
+    let (code, stdout, screen) = terminal.end().await;
+    assert_eq!((code, stdout.as_str()), (75, "runs\nasked\n"), "{screen}");
+    daemon.abort();
+}
+
+/// The program runs a job in the foreground, as a shell does, and ends without it.
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_shell_has_its_terminal_back_after_a_program_was_stopped() {
+    let host = Host::new(WorkspaceLeaseState::Held);
+    let daemon = host.serve();
+    let exec = host
+        .exec("set -m; stty -echo; (echo job; exec sleep 10) >&2")
+        .into_std();
+    let mut command = std::process::Command::new("setsid");
+    command.args(["--ctty", "--wait", "sh", "-c"]);
+    command.arg("\"$0\" \"$@\"; echo exit $?; ps -o pgid=,tpgid= -p $$");
+    command.arg(exec.get_program()).args(exec.get_args());
+    let set = exec
+        .get_envs()
+        .filter_map(|(key, value)| Some((key, value?)));
+    command.envs(set).stdout(Stdio::piped());
+    let terminal = OnTerminal::start(command, "");
+    terminal.wait_for("job").await;
+    host.answer(SpaceIpcResponse::WsLease {
+        state: WorkspaceLeaseState::Paused,
+    });
+    let (_, stdout, screen) = terminal.end().await;
+    let (exit, groups) = stdout.trim().split_once('\n').unwrap();
+    assert_eq!(exit, "exit 75", "{screen}");
+    let groups: Vec<&str> = groups.split_whitespace().collect();
+    assert!(
+        matches!(groups[..], [own, front] if own == front),
+        "{groups:?}"
+    );
+    daemon.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn nothing_is_started_in_a_lost_workspace() {
+    for state in [WorkspaceLeaseState::Paused, WorkspaceLeaseState::Fenced] {
+        let host = Host::new(state);
+        let daemon = host.serve();
+        let output = host.exec("echo runs").output().await.unwrap();
+        assert_eq!(output.status.code(), Some(75), "{output:?}");
+        assert_eq!(output.stdout, Vec::<u8>::new());
+        let stderr = String::from_utf8(output.stderr).unwrap();
+        assert!(stderr.contains("the command was not started"), "{stderr}");
+        daemon.abort();
+    }
+}
+
+/// A daemon that restarts may hold the lease afterwards, so silence stops nothing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_program_goes_on_unless_its_workspace_is_known_to_be_lost() {
+    let answers = [
+        None,
+        Some(SpaceIpcResponse::Error {
+            code: SpaceIpcErrorCode::Io,
+            reason: "a reason".into(),
+        }),
+        Some(SpaceIpcResponse::WsLease {
+            state: WorkspaceLeaseState::Absent,
+        }),
+        Some(SpaceIpcResponse::WsLease {
+            state: WorkspaceLeaseState::Held,
+        }),
+    ];
+    let run = |answer: Option<SpaceIpcResponse>| async move {
+        let host = Host::new(WorkspaceLeaseState::Held);
+        let daemon = host.serve();
+        let script = format!("test \"$FROM_SPACE\" = yes || exit 1; {SHORT}");
+        let mut child = host.exec(&script).spawn().unwrap();
+        let stdout = until_it_runs(&mut child).await;
+        let said = format!("{answer:?}");
+        match answer {
+            Some(answer) => host.answer(answer),
+            None => daemon.abort(),
+        }
+        let (code, printed, stderr) = ended(child, stdout).await;
+        assert_eq!((code, printed.as_str()), (Some(7), "done\n"), "{said}");
+        assert_eq!(stderr, "", "{said}");
+        daemon.abort();
+    };
+    let together: tokio::task::JoinSet<()> = answers.into_iter().map(run).collect();
+    together.join_all().await;
+}
+
+/// The daemon knows the mode of the Space, and applies it if the person gives none.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn ws_attach_sends_only_a_mode_that_was_given() {
+    let host = Host::new(WorkspaceLeaseState::Held);
+    let daemon = host.serve();
+    let attach = ["ws", "attach", "demo", "main"];
+    for mode in [
+        &[][..],
+        &["--lease-mode", "strict"],
+        &["--lease-mode", "optimistic"],
+    ] {
+        let output = host.space(&[&attach, mode].concat()).output().await;
+        assert_eq!(output.unwrap().status.code(), Some(0));
+    }
+    let expected = [None, Some(LeaseMode::Strict), Some(LeaseMode::Optimistic)];
+    assert_eq!(*host.modes.lock().unwrap(), expected);
+    daemon.abort();
+}

@@ -5,7 +5,10 @@ use crate::{
     model::{LeaseMark, WorkspaceName},
 };
 use async_trait::async_trait;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::{
+    sync::LazyLock,
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+};
 
 /// Conditional write predicate mapped onto S3 `If-Match` / `If-None-Match` headers.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -131,13 +134,59 @@ pub trait LeaseMarkStore: Send + Sync {
     fn save(&self, workspace: &WorkspaceName, mark: LeaseMark) -> Result<()>;
 }
 
-/// Wall-clock port returning Unix epoch seconds for deterministic expiry testing.
+/// A moment on both clocks of a host.
+///
+/// The monotonic clock stops while the host sleeps, and the wall clock can be set. So neither
+/// alone tells how much time has passed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Moment {
+    /// Time since an arbitrary start that is the same for the whole process.
+    pub monotonic: Duration,
+    /// Time since the Unix epoch.
+    pub wall: Duration,
+}
+
+impl Moment {
+    /// Earlier than any limit reaches, for what no clock of this process has seen.
+    pub const LONG_AGO: Self = Self {
+        monotonic: Duration::ZERO,
+        wall: Duration::ZERO,
+    };
+
+    /// Time since `earlier`, time asleep included: the greater difference of the two clocks.
+    ///
+    /// Setting the wall clock back shortens nothing, and setting it forward counts as time that
+    /// has passed.
+    #[must_use]
+    pub fn since(self, earlier: Self) -> Duration {
+        let monotonic = self.monotonic.saturating_sub(earlier.monotonic);
+        monotonic.max(self.wall.saturating_sub(earlier.wall))
+    }
+
+    /// Whichever of two moments came later, whatever the wall clock was set to between them.
+    #[must_use]
+    pub fn later(self, other: Self) -> Self {
+        if (other.monotonic, other.wall) > (self.monotonic, self.wall) {
+            other
+        } else {
+            self
+        }
+    }
+}
+
+/// Clocks of the host, which tests replace.
 pub trait Clock: Send + Sync {
     /// Return the current time as whole seconds since the Unix epoch.
     fn now_unix(&self) -> u64;
+
+    /// Return the current moment, from which [`Moment::since`] measures.
+    fn moment(&self) -> Moment;
 }
 
-/// Production [`Clock`] backed by [`SystemTime::now`].
+/// Start of the monotonic time of this process.
+static PROCESS_START: LazyLock<Instant> = LazyLock::new(Instant::now);
+
+/// Production [`Clock`] backed by [`SystemTime::now`] and [`Instant::now`].
 #[derive(Debug, Default, Clone, Copy)]
 pub struct SystemClock;
 
@@ -146,5 +195,51 @@ impl Clock for SystemClock {
         SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map_or(0, |d| d.as_secs())
+    }
+
+    fn moment(&self) -> Moment {
+        let wall = SystemTime::now().duration_since(UNIX_EPOCH);
+        Moment {
+            monotonic: PROCESS_START.elapsed(),
+            wall: wall.unwrap_or_default(),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const fn moment(monotonic: u64, wall: u64) -> Moment {
+        Moment {
+            monotonic: Duration::from_secs(monotonic),
+            wall: Duration::from_secs(wall),
+        }
+    }
+
+    #[test]
+    fn elapsed_time_is_the_greater_difference_of_the_two_clocks() {
+        let start = moment(100, 5_000);
+        for (now, seconds) in [
+            (moment(130, 5_030), 30),
+            // Asleep for an hour.
+            (moment(130, 8_630), 3_630),
+            // The wall clock was set back, or even to before the start.
+            (moment(130, 5_010), 30),
+            (moment(130, 10), 30),
+            (start, 0),
+        ] {
+            assert_eq!(now.since(start), Duration::from_secs(seconds), "{now:?}");
+        }
+        assert_eq!(start.later(moment(101, 1)), moment(101, 1));
+        assert_eq!(start.later(moment(99, 9_000)), start);
+    }
+
+    #[test]
+    fn the_clocks_of_the_host_do_not_go_back() {
+        let before = SystemClock.moment();
+        let after = SystemClock.moment();
+        assert!(after.monotonic >= before.monotonic);
+        assert!(after.wall.as_secs().abs_diff(SystemClock.now_unix()) <= 1);
     }
 }

@@ -8,6 +8,7 @@ use crate::{
     bus::{query_host, query_host_endpoint, KleyadSockets},
     content::ContentStore,
     hydrate::PackletIndex,
+    lease_watch::LeaseWatch,
     limits::{
         COMMIT_CERT_TTL_SECONDS, COMMIT_OBJECT_BYTES_MAX, HOST_INFO_TIMEOUT, PEER_ADDRS_MAX,
         SIGNING_STORE_TIMEOUT,
@@ -44,7 +45,7 @@ use space_core::{
         SpaceConfig, SpaceGrant, SpaceIpcErrorCode, SpaceIpcRequest, SpaceIpcResponse, SpaceName,
         WorkspaceName,
     },
-    ports::{Clock, ObjectStore, PutCondition},
+    ports::{Clock, Moment, ObjectStore, PutCondition},
     record_time::{attestation_too_late, RecordTime, StoreTime},
     Result, SpaceError,
 };
@@ -146,6 +147,7 @@ pub(crate) async fn build_object_store(
 mod access;
 mod attach;
 mod durable;
+mod heartbeat;
 mod keep;
 mod state;
 mod takeover;
@@ -176,8 +178,11 @@ pub struct DaemonOptions {
     pub sign_program: String,
     /// How to mount and unmount the mountpoint that `AttachGrant` names.
     pub os_mounts: Arc<dyn OsMounts>,
-    /// Wall-clock source.
+    /// Clocks of the host.
     pub clock: Arc<dyn Clock>,
+    /// Check leases only when [`SpaceDaemon::heartbeat`] is called (used by integration tests that
+    /// decide on the order of all requests).
+    pub heartbeats_on_request: bool,
 }
 
 #[derive(Deserialize)]
@@ -225,6 +230,9 @@ struct ActiveLease {
     /// Snapshot last known to be complete. The next one names it as its parent, which keeps it
     /// stored for hosts that are still working from it.
     confirmed: Blake3Digest,
+    /// A moment at which the stored lease was this host's, or [`Moment::LONG_AGO`]. Heartbeats
+    /// note later ones in the [`LeaseWatch`] only.
+    checked: Moment,
     /// When this host last confirmed a flush.
     last_flush_at: Option<u64>,
     /// Why the last flush failed, unless one has succeeded since.
@@ -325,6 +333,8 @@ pub struct SpaceDaemon {
     peers: PeerConnector,
     /// The access record as this host follows it. Survives re-attachment.
     access: AccessFollower,
+    /// The held leases as heartbeats and writes see them.
+    leases: Arc<LeaseWatch>,
     /// Survives re-attachment, so that commit signing always has a sample to estimate from.
     store_clock: Arc<StoreClock>,
     /// Where the local store is or will be.
@@ -352,7 +362,9 @@ impl SpaceDaemon {
         ));
         let access = AccessFollower::new(saved_access_path(&options.state_dir, &options.space));
         let store_dir = StoreDir::new(&options.state_dir, &options.space);
+        let leases = Arc::new(LeaseWatch::new(Arc::clone(&options.clock)));
         Ok(Arc::new(Self {
+            leases,
             store_dir,
             options,
             member_signer,
@@ -511,8 +523,12 @@ impl SpaceDaemon {
     }
 
     async fn dispatch_ipc(&self, req: SpaceIpcRequest) -> Result<SpaceIpcResponse> {
-        // A refresh reads before it waits for the state, and then suspends the Space itself.
-        if !matches!(req, SpaceIpcRequest::RefreshAccess { .. }) {
+        // A refresh reads before it waits for the state, and then suspends the Space itself. Who
+        // asks for the state of a lease is not to wait for a flush, which holds that of the Space.
+        if !matches!(
+            req,
+            SpaceIpcRequest::RefreshAccess { .. } | SpaceIpcRequest::WsLease { .. }
+        ) {
             self.evict_ended_grant_if_needed().await;
         }
         match req {
@@ -539,6 +555,9 @@ impl SpaceDaemon {
                 .await
             }
             SpaceIpcRequest::Status { .. } => self.handle_status().await,
+            SpaceIpcRequest::WsLease { workspace, .. } => Ok(SpaceIpcResponse::WsLease {
+                state: self.leases.lease_state(&workspace),
+            }),
             SpaceIpcRequest::Unmount {
                 force,
                 offline,
@@ -723,11 +742,17 @@ impl SpaceDaemon {
             }
             SpaceState::Detached => return self.retained_status(),
         };
-        let durability = match &state.space {
+        let mut durability = match &state.space {
             SpaceState::Attached(space) => Some(space.durability()?),
             SpaceState::Suspended(space) => space.durability.clone(),
             SpaceState::Detached => None,
         };
+        for held in durability
+            .iter_mut()
+            .flat_map(|it| &mut it.status.workspaces)
+        {
+            self.leases.complete_status(held);
+        }
         Ok(SpaceIpcResponse::Status {
             space_name: config.space_name.clone(),
             space_id: config.space_id,
@@ -846,6 +871,7 @@ impl SpaceDaemon {
         crash_point();
 
         let grant = Some(attached.grant.clone());
+        let asked = self.options.clock.moment();
         let active = attached.active_lease(workspace)?;
         let digest = capture.snapshot.digest;
         let outcome = attached
@@ -864,6 +890,7 @@ impl SpaceDaemon {
             FlushOutcome::Flushed { lease } => {
                 let active = attached.active_lease_mut(workspace)?;
                 active.held.go_on_from((*lease).clone());
+                attached.note_checked(workspace, asked);
                 let manager = attached.lease_manager(subkeys);
                 let updated_at = lease.lease().updated_at;
                 let objects = &capture.snapshot.objects;
@@ -1060,12 +1087,13 @@ impl SpaceDaemon {
     async fn handle_ws_attach(
         &self,
         workspace: WorkspaceName,
-        mode: LeaseMode,
+        mode: Option<LeaseMode>,
         takeover: bool,
     ) -> Result<SpaceIpcResponse> {
         let mut guard = self.state.lock().await;
         let attached = guard.attached_mut(&self.options.space, self.options.clock.now_unix())?;
-        self.attach_workspace_locked(attached, workspace, Some(mode), takeover)
+        let mode = mode.or(attached.lease_mode);
+        self.attach_workspace_locked(attached, workspace, mode, takeover)
             .await?;
         self.publish_peer_presence(attached).await;
         Ok(SpaceIpcResponse::Ok)
@@ -1321,12 +1349,7 @@ impl SpaceDaemon {
         }
         let time = self.ensure_fresh_commit_signer(attached, workspace).await?;
         let domain_keys = attached.require_live_subkeys(now)?.domain_keys.clone();
-        let active = attached
-            .leases
-            .get(workspace)
-            .ok_or_else(|| SpaceError::NotFound {
-                key: format!("active lease '{workspace}'"),
-            })?;
+        let active = attached.active_lease(workspace)?;
         let (Some(cs), Some(time)) = (active.commit_signer.as_ref(), time) else {
             return Err(SpaceError::Unauthorized {
                 reason: format!("commit signing is not active for workspace '{workspace}'"),
