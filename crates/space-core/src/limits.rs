@@ -136,6 +136,8 @@ pub const CLAIM_TIMEOUT_SECONDS: u64 = 10;
 pub const CLAIM_NAME_BYTES_MAX: usize = 128;
 /// Largest content of one claim in bytes.
 pub const CLAIM_BYTES_MAX: usize = 4_096;
+/// The same as standard base64, in characters.
+pub const CLAIM_B64_MAX: usize = 5_464;
 /// Largest object that is read as a claim record, in bytes (128 KiB).
 pub const CLAIM_RECORD_BYTES_MAX: u64 = 131_072;
 /// Claims that a daemon holds at once for one workspace.
@@ -367,8 +369,9 @@ const _: () = assert!(CLAIM_TIMEOUT_SECONDS < GIT_LOCK_TTL_SECONDS);
 // Whoever finds a claim too young for the lock has replaced it long before it may be deleted.
 const _: () = assert!(CLAIM_REUSE_LOCK_SECONDS + GC_RETENTION_SECONDS <= CLAIM_RETENTION_SECONDS);
 const _: () = assert!(CLAIM_TIMEOUT_SECONDS < SHARED_POLL_SECONDS);
-// The content is stored as base64, next to a grant and signatures.
-const _: () = assert!(2 * (CLAIM_BYTES_MAX as u64) < CLAIM_RECORD_BYTES_MAX);
+const _: () = assert!(CLAIM_B64_MAX == CLAIM_BYTES_MAX.div_ceil(3) * 4);
+// Next to the content there are a grant and signatures.
+const _: () = assert!(2 * (CLAIM_B64_MAX as u64) < CLAIM_RECORD_BYTES_MAX);
 const _: () = assert!(LEASE_MARKS_MAX * LEASE_MARK_ENTRY_BYTES_MAX <= LEASE_MARKS_BYTES_MAX);
 const _: () = assert!(LOCAL_EXTENT_BYTES == SINGLE_CHUNK_BYTES_MAX);
 const _: () = assert!(FILE_BYTES_MAX.is_multiple_of(LOCAL_EXTENT_BYTES as u64));
@@ -415,6 +418,7 @@ mod tests {
         assert_eq!(b64_len(ML_KEM_768_EK_BYTES), ML_KEM_768_EK_B64_LEN);
         assert_eq!(b64_len(ML_KEM_768_CT_BYTES), ML_KEM_768_CT_B64_LEN);
         assert_eq!(b64_len(INLINE_FILE_BYTES_MAX), INLINE_FILE_B64_MAX);
+        assert_eq!(b64_len(CLAIM_BYTES_MAX), CLAIM_B64_MAX);
     }
 
     #[test]

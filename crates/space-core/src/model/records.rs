@@ -4,7 +4,7 @@ use crate::{
     error::{Result, SpaceError},
     limits::{
         AEAD_NONCE_BYTES, AEAD_SALT_BYTES, CACHE_MAX_GIB_DEFAULT, CACHE_MAX_GIB_MAX,
-        CACHE_MAX_GIB_MIN, CHUNK_MAX_BYTES, CLAIM_BYTES_MAX, ED25519_PUB_B64_LEN,
+        CACHE_MAX_GIB_MIN, CHUNK_MAX_BYTES, CLAIM_B64_MAX, CLAIM_BYTES_MAX, ED25519_PUB_B64_LEN,
         ED25519_PUB_BYTES, ED25519_SIG_B64_LEN, ED25519_SIG_BYTES, FILE_BYTES_MAX,
         INLINE_FILE_B64_MAX, INLINE_FILE_BYTES_MAX, ML_DSA_65_PUB_B64_LEN, ML_DSA_65_PUB_BYTES,
         ML_DSA_65_SIG_B64_LEN, ML_DSA_65_SIG_BYTES, PACKLET_PREFIX_BYTES, STORE_COPIES_MAX,
@@ -682,7 +682,7 @@ impl ClaimRecord {
     /// Decode the content.
     pub fn content(&self) -> Result<Vec<u8>> {
         let invalid = |reason: String| SpaceError::Validation { reason };
-        if self.content_b64.len() > INLINE_FILE_B64_MAX {
+        if self.content_b64.len() > CLAIM_B64_MAX {
             return Err(invalid(format!(
                 "ClaimRecord content exceeds {CLAIM_BYTES_MAX} bytes"
             )));
