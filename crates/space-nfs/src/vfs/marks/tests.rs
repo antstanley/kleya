@@ -297,6 +297,49 @@ async fn each_place_marks_what_is_kept_there_only() {
     );
 }
 
+#[tokio::test]
+async fn an_access_time_is_no_edit() {
+    let dir = tempfile::tempdir().unwrap();
+    let vfs = mount(dir.path());
+    let now = Some(None);
+    let accessed = SAttr3 {
+        atime: now,
+        ..SAttr3::default()
+    };
+    let modified = SAttr3 {
+        mtime: now,
+        ..accessed
+    };
+    let mode = SAttr3 {
+        mode: Some(0o600),
+        ..accessed
+    };
+    for (edit, path) in [
+        (modified, "ws/main/x"),
+        (mode, "ws/main/y"),
+        (modified, "repo/.git/refs/heads/x"),
+        (mode, "artifacts/x"),
+    ] {
+        apply(&vfs, Op::Create(path)).await;
+        // As if a snapshot had everything.
+        let mut tx = vfs.store.begin(Room::Free).unwrap();
+        tx.update_edits(|edits| {
+            *edits = crate::storage::EditLedger::default();
+            true
+        })
+        .unwrap();
+        tx.commit().unwrap();
+        let (file, before) = (ino(&vfs, path), vfs.store.edits().unwrap());
+        let read_at = |vfs: &SpaceVfs| vfs.store.get_inode(file).unwrap().unwrap().atime_ns;
+        let first = read_at(&vfs);
+        vfs.setattr(file, accessed, None).await.unwrap();
+        assert!(read_at(&vfs) > first, "{path}");
+        assert_eq!(vfs.store.edits().unwrap(), before, "{path}");
+        vfs.setattr(file, edit, None).await.unwrap();
+        assert_ne!(vfs.store.edits().unwrap(), before, "{path}");
+    }
+}
+
 #[test]
 fn what_a_path_marks_follows_from_who_stores_it() {
     let ignore = SpaceIgnore::with_defaults();

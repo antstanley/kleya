@@ -422,6 +422,18 @@ pub struct SAttr3 {
 }
 
 impl SAttr3 {
+    /// Whether this changes something that a snapshot contains.
+    ///
+    /// The access time is not in one, and macOS sets it whenever a program maps a file to read it.
+    #[must_use]
+    pub const fn is_edit(&self) -> bool {
+        self.mode.is_some()
+            || self.uid.is_some()
+            || self.gid.is_some()
+            || self.size.is_some()
+            || self.mtime.is_some()
+    }
+
     /// Decode `sattr3` from XDR.
     pub fn decode(r: &mut XdrReader<'_>) -> Result<Self> {
         let mode = if r.read_bool()? {

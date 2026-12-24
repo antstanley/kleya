@@ -1417,7 +1417,13 @@ impl SpaceVfs {
         }
         current.ctime_ns = now;
         tx.put_inode(&current)
-            .and_then(|()| self.commit_edit(tx, &names))
+            .and_then(|()| {
+                if sattr.is_edit() {
+                    self.commit_edit(tx, &names)
+                } else {
+                    tx.commit()
+                }
+            })
             .map_err(|err| (change_failed(&err), err_wcc))?;
         Ok(WccData {
             before: Some(pre_wcc),
