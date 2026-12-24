@@ -481,9 +481,9 @@ pub(super) async fn find_linked<G: Clone + Send + 'static>(
         repository.take_needed(&job.vfs, linked, tips).await?;
         chosen
     };
-    let contributed = Contribution {
+    let mut contributed = Contribution {
         branches: chosen.branches.branches.clone(),
-        left_out: limited(&chosen.branches.left_out),
+        left_out: limited("", &chosen.branches.left_out),
     };
     let (rules, with_areas) = (job.rules(CancellationToken::new()), linked.with_areas);
     let (guard, view) = (job.guard.clone(), capture.view.clone());
@@ -494,15 +494,16 @@ pub(super) async fn find_linked<G: Clone + Send + 'static>(
         let root = root_of(
             &mut walk, &workspace, repository, &chosen, with_areas, is_shared,
         )?;
-        Ok(root.map(|root| {
+        let tree = root.map(|root| {
             root.add(&mut walk.tree);
             walk.tree
-        }))
+        });
+        Ok((tree, walk.unpublished))
     });
-    Ok(Found {
-        tree: joined(built).await?,
-        contributed,
-    })
+    let (tree, unpublished) = joined(built).await?;
+    let unpublished = limited("artifacts/: ", &unpublished);
+    contributed.left_out.extend(unpublished);
+    Ok(Found { tree, contributed })
 }
 
 /// The root directory of the linked tree, or `None` if nothing is in it.
@@ -522,6 +523,9 @@ fn root_of(
         };
         if inode.ftype == FType3::Dir && !walk.view.dirents(inode.ino)?.is_empty() {
             let dir = walk.dir(inode.ino, path, 0)?;
+            if walk.tree.drop_empty_dir(dir) {
+                return Ok(());
+            }
             root.put(name, Slot::plain_dir(name.to_owned(), dir));
         }
         Ok(())
@@ -558,12 +562,12 @@ fn root_of(
     Ok((!is_empty).then_some(root))
 }
 
-/// The first names, and how many more there are.
-fn limited(names: &BTreeSet<String>) -> BTreeSet<String> {
+/// The first names, and after `area` how many more there are.
+fn limited(area: &str, names: &BTreeSet<String>) -> BTreeSet<String> {
     let mut first: BTreeSet<String> = names.iter().take(LEFT_OUT_NAMES_MAX).cloned().collect();
     let more = names.len() - first.len();
     if more > 0 {
-        first.insert(format!("and {more} more"));
+        first.insert(format!("{area}and {more} more"));
     }
     first
 }
@@ -591,7 +595,7 @@ mod tests {
             LEFT_OUT_NAMES_MAX + 1,
         ] {
             let names: BTreeSet<String> = (0..len).map(|n| format!("refs/tags/{n:06}")).collect();
-            let listed = limited(&names);
+            let listed = limited("", &names);
             let has_more = len > LEFT_OUT_NAMES_MAX;
             assert_eq!(listed.contains("and 1 more"), has_more, "{len}");
             assert_eq!(listed.len(), len.min(LEFT_OUT_NAMES_MAX + 1));

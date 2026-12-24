@@ -21,6 +21,7 @@ use std::{
 use tokio_util::sync::CancellationToken;
 
 const PLAIN_DIR_MODE: u32 = 0o755;
+const ARTIFACTS: &str = "artifacts/";
 
 /// What decides whether a file has to be read.
 #[derive(Clone)]
@@ -129,6 +130,8 @@ pub(super) struct Walk<'a> {
     pub(super) tree: WalkedTree,
     /// Index of each file to read by its inode, because it may have several names.
     seen: BTreeMap<u64, usize>,
+    /// Files in `artifacts/` that were not published by renaming them. They may be incomplete.
+    pub(super) unpublished: BTreeSet<String>,
 }
 
 /// Walk the tree of `workspace`. A workspace without a directory is an empty tree.
@@ -176,6 +179,17 @@ fn is_stored(path: &str, ignore: &SpaceIgnore) -> bool {
 }
 
 impl WalkedTree {
+    /// Drop the directory that was added last, with this index, if it is empty. Returns whether it
+    /// was.
+    pub(super) fn drop_empty_dir(&mut self, dir: usize) -> bool {
+        assert_eq!(dir + 1, self.dirs.len());
+        let is_empty = self.dirs[dir].is_empty();
+        if is_empty {
+            self.dirs.pop();
+        }
+        is_empty
+    }
+
     /// Add a directory, and return its index.
     pub(super) fn push_dir(&mut self, slots: Vec<Slot>) -> usize {
         self.dirs.push(slots);
@@ -190,6 +204,7 @@ impl<'a> Walk<'a> {
             rules,
             tree: WalkedTree::default(),
             seen: BTreeMap::new(),
+            unpublished: BTreeSet::new(),
         }
     }
 
@@ -226,13 +241,24 @@ impl<'a> Walk<'a> {
             let Some(inode) = self.view.inode(ino)? else {
                 continue;
             };
+            let is_artifact = path.starts_with(ARTIFACTS);
+            if is_artifact && inode.ftype != FType3::Dir && !inode.artifact_published {
+                self.unpublished.insert(path);
+                continue;
+            }
             slots.extend(match inode.ftype {
-                FType3::Dir => Some(Slot::Dir {
-                    name,
-                    mode: inode.mode & MODE_MASK,
-                    mtime_ns: inode.mtime_ns,
-                    dir: self.dir(ino, &path, depth + 1)?,
-                }),
+                FType3::Dir => {
+                    let dir = self.dir(ino, &path, depth + 1)?;
+                    if is_artifact && self.tree.drop_empty_dir(dir) {
+                        continue;
+                    }
+                    Some(Slot::Dir {
+                        name,
+                        mode: inode.mode & MODE_MASK,
+                        mtime_ns: inode.mtime_ns,
+                        dir,
+                    })
+                }
                 FType3::Lnk => {
                     let target = inode.symlink_target.clone().filter(|t| !t.is_empty());
                     target.map(|target| {

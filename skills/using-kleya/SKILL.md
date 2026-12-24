@@ -111,7 +111,7 @@ kleya terminate <handle>   # interactive confirm on stderr; unmounts its Spaces 
 
 Exit `10` from `kleya terminate --yes` means that the Node still runs and that edits in the Spaces named on stderr may not be stored. Report those Spaces and the reasons. **Never add `--discard-unflushed` unless the user accepts the loss of those edits in this turn.**
 
-Commits made in a Space reach the other hosts by themselves, usually within a minute: read them at `space/<ws>/<branch>` or `space/<ws>/head` (`git log space/agent-1/head`; with `jj`, first run `jj git import`), and merge them like any branch. A host shares its commits only while it holds a workspace, and never moves a branch of another host. Tags, stashes, Git settings and `shared/`, except `shared/claims/`, stay on the host that made them. Before terminating a Node, run `kleya space ws flush` and check the `shared` line of `kleya space status`. `kleya terminate` names what would be lost but does not stop for it.
+Commits made in a Space reach the other hosts by themselves, usually within a minute: read them at `space/<ws>/<branch>` or `space/<ws>/head` (`git log space/agent-1/head`; with `jj`, first run `jj git import`), and merge them like any branch. A host shares its commits only while it holds a workspace, and never moves a branch of another host. Tags, stashes, Git settings and `shared/`, except `shared/claims/`, stay on the host that made them. A file in `artifacts/` is shared once it is renamed into place: write `artifacts/.x.tmp`, then `mv` it. Before terminating a Node, run `kleya space ws flush` and check the `shared` line of `kleya space status`. `kleya terminate` names what would be lost but does not stop for it.
 
 ## Space workflows
 

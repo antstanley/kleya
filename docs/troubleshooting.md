@@ -186,7 +186,7 @@ A program that had a file of the Space open may get `Stale file handle`, or hang
 
 Look at the `shared` line of `kleya space status <SPACE>` on both hosts.
 
-- **On the host with the commits**, `state=pending` means that they are not stored yet, and `failing` that they could not be. `last_error` says why. If the host holds no workspace, attach one: commits are stored with it. `local_only=jj: …` means that `jj` is missing where `kleya-spaced` runs or older than 0.39.0, and `local_only=repository: …` that the repository has a format that cannot be shared.
+- **On the host with the commits**, `state=pending` means that they are not stored yet, and `failing` that they could not be. `last_error` says why. If the host holds no workspace, attach one: commits are stored with it. `local_only=jj: …` means that `jj` is missing where `kleya-spaced` runs or older than 0.39.0, and `local_only=repository: …` that the repository has a format that cannot be shared. `local_only=artifacts/<file>` means that the file was written directly to its path: rename it, for example with `mv`, to publish it.
 - **On the other host**, `last_error` names a contribution that could not be shown, for example because an object is damaged or Git holds a lock on the ref. It is tried again by itself, at the latest after ten minutes. `large objects are still being fetched` is no failure: files larger than 10 MiB arrive after the other commits.
 
 If `last_error` says `snapshot CBOR exceeds limit`, the repository has too many loose objects for one snapshot. Run `git gc` in the Space on the host with the commits.

@@ -363,9 +363,11 @@ async fn a_git_workspace_moves_with_its_branches_index_and_artifacts() {
     let (a, b) = (lab.host().await, lab.host().await);
     a.attach("agent-1", false).await;
     a.sh(GIT_REPOSITORY).await;
-    a.sh("echo built > artifacts/report.txt
-          cd ws/agent-1; echo two > two.txt; git add two.txt; echo three > three.txt")
-        .await;
+    a.sh(
+        "echo built > artifacts/.part; mv artifacts/.part artifacts/report.txt
+          cd ws/agent-1; echo two > two.txt; git add two.txt; echo three > three.txt",
+    )
+    .await;
     let first = a.sh("git -C ws/agent-1 rev-parse HEAD").await;
     let status = "git -C ws/agent-1 status --porcelain";
     let changes = "A  two.txt\n?? three.txt";
@@ -455,7 +457,8 @@ async fn work_on_two_hosts_is_kept_where_it_diverges() {
     let (a, b) = (lab.host().await, lab.host().await);
     a.attach("agent-1", false).await;
     a.sh(GIT_REPOSITORY).await;
-    a.sh("echo a > artifacts/report.txt").await;
+    a.sh("echo a > artifacts/a; mv artifacts/a artifacts/report.txt")
+        .await;
     let of_a = a.sh("git -C ws/agent-1 rev-parse HEAD").await;
     a.release("agent-1").await;
 
@@ -465,7 +468,8 @@ async fn work_on_two_hosts_is_kept_where_it_diverges() {
         .replace("agent-1", "agent-2")
         .replace("one", "other"))
         .await;
-    b.sh("echo b > artifacts/report.txt").await;
+    b.sh("echo b > artifacts/b; mv artifacts/b artifacts/report.txt")
+        .await;
     let of_b = b.sh("git -C ws/agent-2 rev-parse HEAD").await;
     b.attach("agent-1", false).await;
     b.prints("git -C repo/.git rev-parse main", &of_b).await;
@@ -513,6 +517,51 @@ async fn work_without_a_branch_is_shown_and_what_stays_is_named() {
         .await;
     let head = "git -C repo/.git rev-parse refs/remotes/space/agent-1/head";
     b.prints(head, &detached).await;
+    a.stop().await;
+    b.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn only_artifacts_that_were_renamed_into_place_leave_the_host() {
+    if !can_mount() {
+        return;
+    }
+    let lab = Lab::new(0xDF);
+    let (a, b) = (lab.host().await, lab.host().await);
+    a.attach("agent-1", false).await;
+    a.sh("cd artifacts; echo built > .part; mkdir logs drafts
+          cp .part done.tmp; mv done.tmp done.txt; cp .part log; mv log logs/1
+          echo half > half.txt; echo half > drafts/x; ln -s /etc/hosts link")
+        .await;
+    a.publish("agent-1").await;
+    let local = [
+        "artifacts/.part",
+        "artifacts/drafts/x",
+        "artifacts/half.txt",
+    ];
+    let local = [&local[..], &["artifacts/link"]].concat();
+    assert_eq!(a.shared().await.unpublished, local);
+    b.follow().await;
+    let list = "cd artifacts/.ws/agent-1; find . | LC_ALL=C sort";
+    b.prints(list, ".\n./done.txt\n./logs\n./logs/1").await;
+
+    // A file is contributed once it is renamed.
+    a.sh("cd artifacts; mv half.txt whole.txt; rm -r .part drafts link")
+        .await;
+    a.publish("agent-1").await;
+    assert_eq!(a.shared().await.unpublished, Vec::<String>::new());
+    let all = ".\n./done.txt\n./logs\n./logs/1\n./whole.txt";
+    b.follow().await;
+    b.prints(list, all).await;
+
+    // The next holder of the workspace goes on contributing all of them.
+    a.release("agent-1").await;
+    b.attach("agent-1", false).await;
+    b.prints("cat artifacts/whole.txt", "half").await;
+    b.publish("agent-1").await;
+    assert_eq!(b.shared().await.unpublished, Vec::<String>::new());
+    a.follow().await;
+    a.prints(list, all).await;
     a.stop().await;
     b.stop().await;
 }

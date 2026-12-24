@@ -46,7 +46,7 @@ pub struct EditLedger {
     areas: BTreeMap<UnpublishedArea, Option<AreaCapture>>,
     /// The workspace whose confirmed snapshot holds the shared areas, if there is one.
     contributor: Option<WorkspaceName>,
-    /// What that snapshot leaves out of the repository, by name.
+    /// What that snapshot leaves out of the shared areas, by name. Those in `artifacts/` are paths.
     left_out: BTreeSet<String>,
     /// Workspaces whose confirmed snapshot has not the contribution that it should have.
     behind: BTreeSet<WorkspaceName>,
@@ -243,9 +243,13 @@ impl EditLedger {
     #[must_use]
     pub fn unpublished(&self) -> BTreeSet<UnpublishedArea> {
         let mut areas: BTreeSet<UnpublishedArea> = self.areas.keys().copied().collect();
-        if !self.left_out.is_empty() {
-            areas.insert(UnpublishedArea::Repo);
-        }
+        areas.extend(self.left_out.iter().map(|name| {
+            if name.starts_with("artifacts/") {
+                UnpublishedArea::Artifacts
+            } else {
+                UnpublishedArea::Repo
+            }
+        }));
         areas
     }
 }
@@ -399,6 +403,10 @@ mod tests {
         assert_eq!(ledger.unpublished(), BTreeSet::from([repo, shared]));
         assert_eq!(ledger.left_out(), &left_out);
         assert!(!ledger.has_uncontributed());
+        let artifact = BTreeSet::from(["artifacts/half".to_owned()]);
+        ledger.confirm_areas(&ws(), 5, artifact);
+        let artifacts = UnpublishedArea::Artifacts;
+        assert_eq!(ledger.unpublished(), BTreeSet::from([artifacts, shared]));
         ledger.confirm_areas(&ws(), 5, BTreeSet::new());
         assert_eq!(ledger.unpublished(), BTreeSet::from([shared]));
 

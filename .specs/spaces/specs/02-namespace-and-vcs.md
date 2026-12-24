@@ -64,11 +64,12 @@ A contribution is what the snapshot of a workspace holds beside its files, in th
 | `repo/.git/objects/` | Every Git object that was made on this host, and those of other hosts that its refs, `head` or index need | Every leased workspace |
 | `repo/.git/packed-refs` | The Git branches and `jj` bookmarks of this host | One workspace |
 | `repo/.jj/repo/` | `store/`, `op_store/`, `op_heads/` and the `type` files, without the index | One workspace |
-| `artifacts/` | The files of this host in `artifacts/`, without `.ws/` | One workspace |
+| `artifacts/` | The published files of this host in `artifacts/`, without `.ws/` | One workspace |
 
 The one workspace is the first by name that the host leases, its grant permits, and no other host has taken. When that changes, the last one keeps its part until the snapshot of the new one is confirmed. A host that leases no workspace contributes nothing until it leases one.
 
 - **What stays.** Tags, stashes, notes, remote-tracking refs, reflogs, hooks and Git config do not leave the host. A branch named `head` or below `head/` does not either, because `space/<ws>/head` is the current commit. `kleya space status` lists under `local_only` what cannot be made again elsewhere, such as tags, stashes and configured remotes, at most `LEFT_OUT_NAMES_MAX` names.
+- **Artifacts are published by a rename.** A file in `artifacts/` is contributed once it was renamed into place, because one that is written directly to its path may be incomplete. Until then, it stays on its host, as symbolic links do. `status` lists such files under `local_only`, again at most `LEFT_OUT_NAMES_MAX`, and `artifacts/` is an unpublished area.
 - **Repositories that cannot be shared.** One with `reftable` refs, SHA-256 objects or `objects/info/alternates`, or that is a partial or shallow clone, stays on its host with everything in it. `status` gives the reason.
 - **One moment.** The files, the refs and the names of objects come from the same read transaction as the files of the workspace. Git and `jj` write objects first and replace refs by renaming, so every captured ref has its objects. Git and `jj` are asked about captured commits and operations by name, after the capture and without a lock. They read through the mount.
 - **`jj`.** The daemon reads the working-copy commit and the bookmarks with `--ignore-working-copy` and `--at-operation`, once for each operation head, because `jj` would otherwise merge the heads and write an operation. This needs `jj` 0.39.0 or newer. With an older one, or none, the `jj` parts stay on this host, and `status` says so. The sides of a conflicted bookmark are contributed as `<name>` and `<name>-<first 8 digits of the commit>`.
@@ -94,7 +95,7 @@ A branch and a workspace may have the same name. `refs/remotes/space/` belongs t
 - The worktree directory is replaced, so branch, index and an unfinished merge or rebase go on where they were. `gitdir` and `commondir` are written by each host itself.
 - Branches and bookmarks become branches of this host. A branch that only the last holder has changed moves, also by a rewrite or deletion, and so does one whose new value contains the local one. If both have changed it differently, or it is checked out in another workspace of this host, the local value stays and the contributed one is kept at `refs/heads/space-diverged/<branch>-<endpoint_short>`. If the branch of the workspace then has another value than the index and the files are from, the worktree's `HEAD` is detached at that commit.
 - `jj` operations are added. Their heads replace those of this host only if they contain them. `jj` cannot be relied on to merge the others: two operations that rebase in opposite directions can leave its repository unusable. In that case the operations of this host stay, `status` says so, and the work goes on in a new `jj` workspace from `space/<ws>/head`.
-- An artifact whose path has another content on this host becomes `<name>.conflict-<endpoint_short>`.
+- The artifacts are published on this host too. One whose path has another content here becomes `<name>.conflict-<endpoint_short>`. Such a copy can be deleted, unlike other published artifacts.
 
 `status` lists the kept branches and artifacts until they are deleted. `kleya space ws attach` waits up to 8 seconds for the takeover, which otherwise ends in the background. Until it has ended, snapshots of the workspace repeat the contribution unchanged, so nothing is lost if this host stops or gives the workspace back.
 

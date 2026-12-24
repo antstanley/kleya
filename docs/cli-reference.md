@@ -424,7 +424,7 @@ If there is something to say about `repo/` and `artifacts/`, a line starting wit
 | `state` | `clean`, `pending`, `publishing` or `failing`: whether [commits and artifacts](spaces.md#commits-of-other-hosts) wait to be stored with a workspace |
 | `last_published`, `last_applied` | When this host last stored its own, and last had everything of the others |
 | `diverged_refs`, `conflict_paths` | Copies of branches and artifacts that differed when a workspace came to this host. Delete them once you have merged them |
-| `local_only` | What stays on this host, such as `refs/tags/v1` or `config remote.origin.url` |
+| `local_only` | What stays on this host, such as `refs/tags/v1`, `config remote.origin.url` or `artifacts/report.txt`, if that file was not renamed into place |
 | `last_error` | Why something is not stored, or a contribution of another host not shown |
 
 If the daemon runs, a line for each connected host and for S3 shows how file contents are read from it: `source`, `site`, `strategy`, `inflight`, `hits`, `misses`, `failures`, `hedge_wins`, and `p50_ms` and `p95_ms` once 8 recent requests have been measured. The last line has the `site` of this host, `policy_blocked_reads`, and the use, limit, evictions and uncached chunks of the chunk cache.

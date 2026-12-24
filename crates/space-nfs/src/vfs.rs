@@ -1916,7 +1916,8 @@ impl SpaceVfs {
             return Err((NfsStat3::IsDir, err_wcc));
         }
         // The name that a client keeps for a program goes when the program closes the file.
-        if child.artifact_published && !is_removed(name) {
+        let is_kept = !is_removed(name) && !contributed::is_in_conflict_copy(&target_rel);
+        if child.artifact_published && is_kept {
             return Err((NfsStat3::RoFs, err_wcc));
         }
         entries.remove(name);

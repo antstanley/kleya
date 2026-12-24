@@ -27,6 +27,8 @@ use std::{
 
 /// Git writes its objects with this mode.
 const OBJECT_MODE: u32 = 0o444;
+/// Length of the part of an endpoint in the name of a copy.
+const ENDPOINT_SHORT_CHARS: usize = 8;
 const OBJECTS: [&str; 3] = ["repo", ".git", "objects"];
 
 /// A change to files outside of the workspaces that takes effect as a whole. Paths are relative to
@@ -36,6 +38,23 @@ pub struct SharedChange<'a> {
     change: TreeChange<'a>,
     /// Inodes that are gone.
     removed: BTreeSet<u64>,
+}
+
+/// Whether `name` is one that the daemon gives to the other version of an artifact when two hosts
+/// have published it: `<name>.conflict-<endpoint>`, and then perhaps a number.
+///
+/// Such a copy can be deleted, although it is published.
+pub(super) fn is_conflict_copy(name: &str) -> bool {
+    let Some((original, suffix)) = name.rsplit_once(".conflict-") else {
+        return false;
+    };
+    let (author, number) = suffix.split_once('-').unwrap_or((suffix, "2"));
+    let is_hex = |byte: u8| matches!(byte, b'0'..=b'9' | b'a'..=b'f');
+    !original.is_empty()
+        && author.len() == ENDPOINT_SHORT_CHARS
+        && author.bytes().all(is_hex)
+        && !number.is_empty()
+        && number.bytes().all(|byte| byte.is_ascii_digit())
 }
 
 fn not_a_directory(path: &str) -> SpaceError {
@@ -76,6 +95,18 @@ impl SharedChange<'_> {
             edits.set_behind(workspace, true);
             is_new
         })
+    }
+
+    /// Note that the file at `path`, which is in `artifacts/`, is complete and does not change any
+    /// more.
+    pub fn publish_artifact(&mut self, path: &str) -> Result<()> {
+        let inode = self.find(path)?.filter(|inode| inode.ftype == FType3::Reg);
+        if let Some(mut inode) = inode.filter(|inode| !inode.artifact_published) {
+            inode.artifact_published = true;
+            inode.ctime_ns = self.change.now;
+            self.change.tx.put_inode(&inode)?;
+        }
+        Ok(())
     }
 
     /// Content of a small file, or `None` if there is none.

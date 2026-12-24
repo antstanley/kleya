@@ -189,7 +189,8 @@ pub struct SharedPublicationStatus {
     pub diverged_refs: Vec<String>,
     /// Copies of files that came with a workspace, and of which this host had another version.
     pub conflict_paths: Vec<String>,
-    /// Refs, settings and other parts of the repository that stay on this host.
+    /// Refs, settings and other parts of the repository that stay on this host, and paths of files
+    /// in `artifacts/` that were not renamed into place.
     pub unpublished: Vec<String>,
 }
 

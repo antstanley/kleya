@@ -214,6 +214,14 @@ impl Machine {
         vfs.store().synced().await.unwrap();
     }
 
+    /// Write an artifact, and publish it by renaming it.
+    async fn publish(&self, name: &str, bytes: &[u8]) {
+        self.write("artifacts/.part", bytes).await;
+        let vfs = self.daemon.daemon().vfs().await.unwrap();
+        let dir = vfs.lookup_rel_path("artifacts").unwrap().unwrap();
+        vfs.rename(dir, ".part", dir, name).unwrap();
+    }
+
     /// Every file below `path`, or `None` if there is no such directory.
     async fn tree(&self, path: &str) -> Option<Files> {
         let vfs = self.daemon.daemon().vfs().await.unwrap();
@@ -380,7 +388,7 @@ async fn contribute(root: &Path) {
     assert_ok(&other.attach(false).await);
     other.write("ws/dev/a", b"theirs").await;
     for (name, bytes) in contributed() {
-        other.write(&format!("artifacts/{name}"), &bytes).await;
+        other.publish(&name, &bytes).await;
     }
     other.stop().await;
 }
@@ -519,7 +527,7 @@ async fn act(what: &str, root: &Path) {
             assert_eq!(host.daemon.daemon().heartbeat().await, 1);
             mark(root, "noticed");
         }
-        "write a report" => host.write("artifacts/report", b"ours").await,
+        "write a report" => host.publish("report", b"ours").await,
         "show" => {
             host.daemon.daemon().apply_contributions().await;
             mark(root, "shown");

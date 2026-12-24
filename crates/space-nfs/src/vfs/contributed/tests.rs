@@ -211,3 +211,55 @@ async fn a_pack_from_another_host_is_no_edit() {
     create(&vfs, &put(&mine)).await.unwrap();
     assert_eq!(unpublished(&vfs), [UnpublishedArea::Repo]);
 }
+
+#[tokio::test]
+async fn an_artifact_that_was_taken_over_is_published_and_its_copies_can_be_deleted() {
+    let dir = tempfile::tempdir().unwrap();
+    let vfs = open(dir.path());
+    let names = ["plan.md", "plan.md.conflict-0123abcd", "draft.md"];
+    let put = vfs.change_shared(|change| {
+        for name in names {
+            change.put(&format!("artifacts/{name}"), file("a plan"))?;
+        }
+        change.publish_artifact("artifacts/plan.md")?;
+        change.publish_artifact("artifacts/plan.md.conflict-0123abcd")?;
+        change.publish_artifact("artifacts/absent").map(Some)
+    });
+    put.unwrap().unwrap();
+    let artifacts = ino(&vfs, "artifacts");
+    for (name, is_published) in names.into_iter().zip([true, true, false]) {
+        let ino = ino(&vfs, &format!("artifacts/{name}"));
+        let written = vfs.write(ino, 0, b"other").await;
+        assert_eq!(written.is_err(), is_published, "{name}");
+    }
+    let removed = vfs.remove(artifacts, "plan.md").await;
+    assert_eq!(removed.unwrap_err().0, NfsStat3::RoFs);
+    for name in ["plan.md.conflict-0123abcd", "draft.md"] {
+        vfs.remove(artifacts, name).await.unwrap();
+    }
+}
+
+#[test]
+fn the_name_of_a_copy_is_told_from_others() {
+    for copy in [
+        "a.conflict-0123abcd",
+        "a.conflict-0123abcd-2",
+        "a.conflict-0123abcd.conflict-ffffffff-10",
+    ] {
+        assert!(is_conflict_copy(copy), "{copy}");
+    }
+    for other in [
+        "a",
+        ".conflict-0123abcd",
+        "a.conflict-",
+        "a.conflict-0123abc",
+        "a.conflict-0123abcde",
+        "a.conflict-0123ABCD",
+        "a.conflict-0123abcg",
+        "a.conflict-0123abcd-",
+        "a.conflict-0123abcd-x",
+        "a.conflict-0123abcd.txt",
+    ] {
+        assert!(!is_conflict_copy(other), "{other}");
+    }
+}

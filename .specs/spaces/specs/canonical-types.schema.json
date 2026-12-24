@@ -1215,7 +1215,7 @@
           "items": { "type": "string", "minLength": 1 }
         },
         "unpublished": {
-          "description": "Refs, settings and other parts of the repository that stay on this host.",
+          "description": "Refs, settings and other parts of the repository that stay on this host, and paths of files in artifacts/ that were not renamed into place.",
           "type": "array",
           "uniqueItems": true,
           "items": { "type": "string", "minLength": 1 }

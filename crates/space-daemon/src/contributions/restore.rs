@@ -423,6 +423,8 @@ fn take_artifacts(
         if !change.exists(&place)? {
             change.put(&place, stage_file(bundle, entry)?)?;
         }
+        // This host has to contribute it from now on.
+        change.publish_artifact(&place)?;
         if place != path {
             conflicts.insert(path, place);
         }

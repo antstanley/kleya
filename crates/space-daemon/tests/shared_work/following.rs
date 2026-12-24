@@ -44,7 +44,8 @@ async fn branches_go_on_with_the_next_workspace_when_the_first_is_released() {
     a.attach("agent-1", false).await;
     a.attach("agent-2", false).await;
     a.sh(GIT_REPOSITORY).await;
-    a.sh("echo two > ws/agent-2/two.txt; echo built > artifacts/report.txt")
+    a.sh("echo two > ws/agent-2/two.txt; echo built > artifacts/.part
+          mv artifacts/.part artifacts/report.txt")
         .await;
     for workspace in ["agent-1", "agent-2"] {
         a.publish(workspace).await;
