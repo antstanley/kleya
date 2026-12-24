@@ -7,6 +7,7 @@ mod edit_times;
 mod keep;
 mod links;
 mod marks;
+mod meta_lock;
 mod reclaim;
 
 pub use {
@@ -31,6 +32,7 @@ use crate::{
     volume::is_out_of_space,
 };
 use base64::{engine::general_purpose::STANDARD as B64, Engine as _};
+use meta_lock::MetaLock;
 use space_core::{
     access::Revocations,
     crypto::format_allowed_signers,
@@ -232,9 +234,7 @@ pub struct SpaceVfs {
     mount_root: RwLock<Option<String>>,
     /// Orders the changes of one file, some of which wait for its remote content.
     inode_locks: InodeLocks,
-    /// Serializes metadata mutations so `wcc_data` pre/post snapshots are exact. It is taken after
-    /// the lock of an inode and never held across an await.
-    meta_lock: Mutex<()>,
+    meta_lock: MetaLock,
     edit_clock: edit_times::EditClock,
     reclaim: reclaim::Reclaim,
 }
@@ -249,6 +249,7 @@ impl SpaceVfs {
     ) -> Result<Self> {
         let now_ns = store.next_monotonic_ns();
         let flights = ChunkFlights::new(Arc::clone(&store), hydrator, cold_policy);
+        let meta_lock = MetaLock::new(&store);
         let vfs = Self {
             space_name,
             store,
@@ -267,7 +268,7 @@ impl SpaceVfs {
             readahead: ReadAhead::default(),
             mount_root: RwLock::new(None),
             inode_locks: InodeLocks::default(),
-            meta_lock: Mutex::new(()),
+            meta_lock,
             edit_clock: edit_times::EditClock::default(),
             reclaim: reclaim::Reclaim::default(),
         };

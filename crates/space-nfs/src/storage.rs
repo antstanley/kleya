@@ -633,14 +633,33 @@ impl EncryptedLocalStore {
         let has_room = self.cache.make_room_for_records(room);
         if has_room.is_err() && self.stable.has_replaced() {
             // The extents that have been replaced can make room.
-            self.stable.sync()?;
+            self.stable.sync_for_change()?;
             self.cache.make_room_for_records(room)?;
         } else {
             has_room?;
         }
-        let mut tx = self.db.begin_write().map_err(map_redb)?;
+        let begin = || self.db.begin_write().map_err(map_redb);
+        let mut tx = self.stable.begin_change(begin)?;
         tx.set_durability(Durability::None);
         Ok(tx)
+    }
+
+    /// Take a lock that comes before the write lock of the database, whose holder may wait for
+    /// the disk.
+    pub(crate) fn wait_for_change<T>(&self, lock: impl FnOnce() -> T) -> T {
+        self.stable.begin_change(lock)
+    }
+
+    /// Wait until no change would have to wait for the disk. Whoever begins one soon afterwards
+    /// does not hold up its thread then.
+    pub(crate) async fn until_free(&self) {
+        self.stable.until_free().await;
+    }
+
+    /// Fail if a sync has failed since the store was opened, with the reason. It takes no changes
+    /// then.
+    pub fn check(&self) -> Result<()> {
+        self.stable.check()
     }
 
     /// Commit a change that names no new extents, and make it durable.

@@ -2,15 +2,19 @@ use super::*;
 use crate::{
     proto::FType3,
     storage::{
-        disk::power::{Dice, Recording},
+        disk::power::{Dice, Recording, SlowDisk},
         EncryptedLocalStore, Room, StoredInode, DATABASE_FILE, EXTENTS_DIR,
     },
+    volume::is_out_of_space,
 };
 use space_core::limits::LOCAL_EXTENT_BYTES;
 use std::{
     collections::VecDeque,
     fs,
+    future::Future,
+    pin::{pin, Pin},
     sync::atomic::{AtomicU64, Ordering::SeqCst},
+    task::{Context, Waker},
 };
 
 const KEY: [u8; 32] = [7; 32];
@@ -433,6 +437,119 @@ async fn after_a_failed_sync_nothing_is_promised_until_the_store_is_opened_again
     assert_eq!(number(&store), 1);
     assert_eq!(read(&store, 20).unwrap(), b"stable");
     assert_eq!(extent_files(&store), 1);
+}
+
+/// The daemon has few threads for all its tasks, most of which change nothing. Here is one.
+#[test]
+fn tasks_go_on_while_every_change_waits_for_the_disk() {
+    const CHANGES: u64 = 4;
+    let mut runtime = tokio::runtime::Builder::new_multi_thread();
+    let runtime = runtime.worker_threads(1).enable_all().build().unwrap();
+    for is_answered in [true, false] {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(patient_store(dir.path()));
+        let hydrator = Arc::new(crate::OfflineChunkHydrator);
+        let name = space_core::model::SpaceName::new("alpha").unwrap();
+        let vfs = crate::SpaceVfs::new(name, store, hydrator, crate::ColdReadPolicy::default());
+        let vfs = Arc::new(vfs.unwrap());
+        let shared = vfs.lookup_rel_path("shared").unwrap().unwrap();
+        let mkdir = move |vfs: &crate::SpaceVfs, name: &str| {
+            let made = vfs.mkdir(shared, name, crate::proto::SAttr3::default());
+            made.unwrap();
+        };
+        let (told, begun) = std::sync::mpsc::channel();
+        let wait = || begun.recv_timeout(Duration::from_secs(20)).unwrap();
+
+        let disk = SlowDisk::new(&dir.path().join(DATABASE_FILE));
+        let syncing = Arc::clone(&vfs);
+        let first = runtime.spawn(async move {
+            if is_answered {
+                // As a call of a program, which holds nothing meanwhile.
+                mkdir(&syncing, "first");
+                syncing.store().synced().await.unwrap();
+            } else {
+                // As the daemon, which has locked the metadata.
+                syncing.seed_remote_dir("shared/first", 0o755).unwrap();
+            }
+        });
+        disk.wait_for_sync();
+        let changes = (0..CHANGES).map(|number| {
+            let (vfs, told) = (Arc::clone(&vfs), told.clone());
+            runtime.spawn(async move {
+                told.send(()).unwrap();
+                mkdir(&vfs, &number.to_string());
+            })
+        });
+        let changes: Vec<_> = changes.collect();
+        // Each of these needs a thread that the ones before it do not keep.
+        (0..CHANGES).for_each(|_| wait());
+        runtime.spawn(async move { told.send(()).unwrap() });
+        wait();
+        assert!(changes.iter().all(|change| !change.is_finished()));
+
+        drop(disk);
+        for done in changes.into_iter().chain([first]) {
+            runtime.block_on(done).unwrap();
+        }
+        let entries = vfs.store().get_dirents(shared).unwrap();
+        assert_eq!(entries.len() as u64, CHANGES + 1);
+    }
+}
+
+/// Whoever waits for a change of its own could not undo it, and what is not synced when the store
+/// is closed is lost.
+#[test]
+fn a_full_volume_fails_neither_a_change_that_was_made_nor_the_last_sync() {
+    let dir = tempfile::tempdir().unwrap();
+    drop(open(dir.path()));
+    let (path, extents) = (dir.path().join(DATABASE_FILE), dir.path().join(EXTENTS_DIR));
+    let (disk, db) = Disk::open(&path, extents, false).unwrap();
+    let db = Arc::new(db);
+    let full = || Err(SpaceError::Io(io::ErrorKind::StorageFull.into()));
+    let stable = Stable::start(Arc::clone(&db), disk, Arc::default(), Box::new(full)).unwrap();
+    stable.state().delay = NEVER;
+    let table = redb::TableDefinition::<u64, u64>::new("test");
+    let change = || {
+        let mut tx = db.begin_write().unwrap();
+        tx.set_durability(Durability::None);
+        tx.open_table(table).unwrap().insert(1, 2).unwrap();
+        let change = stable.note(Vec::new());
+        tx.commit().unwrap();
+        change
+    };
+    let first = change();
+    assert!(is_out_of_space(&stable.sync().unwrap_err()));
+    stable.check().unwrap();
+    assert!(!stable.is_durable(first));
+    stable.sync_to(first).unwrap();
+    assert!(stable.is_durable(first));
+    let last = change();
+    let end = Arc::clone(&stable.core);
+    drop(stable);
+    assert!(end.is_durable(last));
+    assert_eq!(end.holding_up.borrow().now, 0);
+}
+
+/// Others who never leave a pause between their rounds do not keep a change from its turn.
+#[test]
+fn a_change_waits_for_no_more_than_one_round_before_it_begins() {
+    fn has_ended(wait: Pin<&mut impl Future<Output = ()>>) -> bool {
+        wait.poll(&mut Context::from_waker(Waker::noop()))
+            .is_ready()
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let store = patient_store(dir.path());
+    assert!(has_ended(pin!(store.until_free())));
+    let first = HoldsUp::new(&store.stable);
+    let mut waiting = pin!(store.until_free());
+    assert!(!has_ended(waiting.as_mut()));
+    let second = HoldsUp::new(&store.stable);
+    assert!(!has_ended(waiting.as_mut()));
+    drop(first);
+    assert!(has_ended(waiting.as_mut()));
+    assert!(!has_ended(pin!(store.until_free())));
+    drop(second);
+    assert!(has_ended(pin!(store.until_free())));
 }
 
 #[test]

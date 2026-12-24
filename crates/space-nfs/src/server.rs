@@ -374,6 +374,11 @@ async fn handle_authorized_nfs(
     let Some(vfs) = &served.vfs else {
         return refused(NfsStat3::Stale);
     };
+    let promise = Promise::of(call);
+    if promise != Promise::None {
+        // Not in `run`, because this wait needs no place: it ends with a sync that is under way.
+        vfs.store().until_free().await;
+    }
     let patience = patience_of(ctx, vfs, call);
     let procedure = answer_nfs(ctx, vfs, call, access, &patience);
     let reply = match connection.run(ctx, procedure, &patience).await {
@@ -381,7 +386,7 @@ async fn handle_authorized_nfs(
         Err(stat) => return refused(stat),
     };
     // This is no wait that `run` may give up, because the change has been made.
-    let kept = Promise::of(call).keep(vfs.store()).await;
+    let kept = promise.keep(vfs.store()).await;
     kept.map_or_else(refused, |()| reply)
 }
 
@@ -1063,7 +1068,8 @@ mod tests {
     use crate::{
         limits::NFS_INFLIGHT_RPCS_MAX,
         listener::{Accepted, PeerSocket},
-        rpc::{read_rpc_record, write_rpc_record},
+        rpc::{read_rpc_record, write_rpc_record, Credential},
+        storage::{disk::power::SlowDisk, Room},
         ColdReadPolicy, EncryptedLocalStore, OfflineChunkHydrator,
     };
     use async_trait::async_trait;
@@ -1264,6 +1270,57 @@ mod tests {
         let waits = std::future::pending();
         let run = connection.run(&ctx, waits, &patience).await;
         assert_eq!(run, Err(NfsStat3::Jukebox));
+    }
+
+    /// A change that has to wait for a sync under way needs neither a place nor the thread.
+    #[tokio::test]
+    async fn a_change_waits_for_the_disk_without_a_place() {
+        let dir = tempfile::tempdir().unwrap();
+        // The database has another name until the store is complete.
+        drop(context(dir.path()));
+        let ctx = context(dir.path());
+        ctx.served.write().await.phase = Phase::Active;
+        let vfs = Arc::clone(ctx.served.read().await.vfs.as_ref().unwrap());
+        let shared = vfs.lookup_rel_path("shared").unwrap().unwrap();
+        let mut w = XdrWriter::new();
+        w.write_opaque(&ctx.handles.encode(shared));
+        w.write_string("new");
+        // No attributes.
+        (0..6).for_each(|_| w.write_u32(0));
+        let args = w.into_bytes();
+
+        let store = Arc::clone(vfs.store());
+        store.sync().unwrap();
+        let disk = Arc::new(SlowDisk::new(&dir.path().join("meta.redb")));
+        store.begin(Room::Free).unwrap().commit_unsynced().unwrap();
+        let syncing = tokio::spawn(async move { store.synced().await });
+        let waited = Arc::clone(&disk);
+        let begun = tokio::task::spawn_blocking(move || waited.wait_for_sync());
+        begun.await.unwrap();
+        // Whoever keeps the thread until then has done so for too long.
+        let late = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_secs(2));
+            drop(disk);
+        });
+        let changing = Arc::clone(&ctx);
+        let change = tokio::spawn(async move {
+            let call = RpcCall {
+                xid: 1,
+                prog: NFS_PROGRAM,
+                vers: NFS_V3,
+                proc_num: nfs_proc::MKDIR,
+                cred: Credential::Sys { uid: 1_000 },
+                args: &args,
+            };
+            let connection = Connection::without_places();
+            nfs_status(&handle_authorized_nfs(&changing, &connection, &call).await)
+        });
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert!(!late.is_finished(), "the change has kept the thread");
+        assert!(!change.is_finished());
+        assert_eq!(change.await.unwrap(), Some(NfsStat3::Ok as u32));
+        syncing.await.unwrap().unwrap();
+        late.join().unwrap();
     }
 
     /// Without a place, a write waits for the writes before it, and for nothing else.

@@ -216,6 +216,68 @@ async fn no_unmount_without_discard_loses_an_edit() {
     }
 }
 
+/// Lose what has been written to the disk but not synced yet, so that the next sync fails.
+async fn fail_the_disk(t: &Timed, daemon: &RunningDaemon, lost: &Path) {
+    let store = std::sync::Arc::clone(daemon.daemon().vfs().await.unwrap().store());
+    let extents = || -> Vec<_> {
+        let files = std::fs::read_dir(store.upper_dir()).unwrap();
+        files.map(|file| file.unwrap().path()).collect()
+    };
+    loop {
+        store.sync().unwrap();
+        let synced = extents();
+        t.write(daemon, "last.txt", b"2").await;
+        let written = extents();
+        let unsynced = written.iter().find(|file| !synced.contains(file)).unwrap();
+        std::fs::rename(unsynced, lost).unwrap();
+        if store.sync().is_err() {
+            return;
+        }
+        // The store had synced it by itself before that.
+        std::fs::rename(lost, unsynced).unwrap();
+    }
+}
+
+/// After that nobody knows what the disk has, so nothing is changed or uploaded any more.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_space_whose_disk_has_failed_says_so_and_goes_on_after_the_next_mount() {
+    let node = Node::new().await;
+    let (t, daemon) = mounted(0xE1, &node).await;
+    t.write(&daemon, "edit.txt", b"1").await;
+    let lease = t.stored_lease().await;
+    fail_the_disk(&t, &daemon, &node.tmp.path().join("lost")).await;
+
+    let SpaceIpcResponse::Status { durability, .. } = send(&daemon, &STATUS).await else {
+        panic!("expected a status");
+    };
+    let workspace = &durability.unwrap().workspaces[0];
+    assert_eq!(workspace.state, WorkspaceFlushState::Failing);
+    let is_reason = |reason: &str| reason.contains("could not be synced");
+    let reason = workspace.last_error.as_deref().unwrap();
+    assert!(is_reason(reason), "{reason}");
+    assert_eq!(read(&daemon, "ws/agent-1/edit.txt").await.unwrap(), b"1");
+    let refused = send(&daemon, &unmount(PLAIN)).await;
+    assert!(
+        matches!(&refused, SpaceIpcResponse::Error { reason, .. } if is_reason(reason)),
+        "{refused:?}"
+    );
+    assert_eq!(t.stored_lease().await, lease);
+
+    let left = kept(send(&daemon, &unmount(OFFLINE)).await).unwrap();
+    assert_eq!(unflushed(&left)[0].1, WorkspaceFlushState::Failing);
+    assert!(daemon.wait().await.unwrap().is_some());
+    assert_eq!(flushed(&node), Some(false));
+
+    let daemon = t.start(&node).await;
+    assert_eq!(read(&daemon, "ws/agent-1/edit.txt").await.unwrap(), b"1");
+    assert_eq!(read(&daemon, "ws/agent-1/last.txt").await, None);
+    t.write(&daemon, "last.txt", b"3").await;
+    daemon.daemon().flush_workspace(&t.ws).await.unwrap();
+    assert_eq!(send(&daemon, &unmount(PLAIN)).await, unmounted_clean());
+    daemon.wait().await.unwrap();
+    node.kleyad.stop().await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn discard_tries_the_flush_and_deletes_the_store_whatever_comes_of_it() {
     let offline = How {

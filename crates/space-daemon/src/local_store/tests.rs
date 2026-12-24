@@ -176,6 +176,18 @@ fn a_store_that_cannot_be_used_is_left_as_it_is() {
     assert_eq!(edit.as_deref(), Some(&b"unsaved"[..]));
 }
 
+/// `--state-dir` may be a relative path, and nothing need be readable above it.
+#[test]
+fn the_names_of_a_store_can_be_synced_wherever_it_is() {
+    let state = tempfile::tempdir().unwrap();
+    sync_names_of(&state.path().join("alpha")).unwrap();
+    // Tests run in the directory of their crate.
+    sync_names_of(Path::new("tests/collection/store")).unwrap();
+    for missing in ["tests/none/store", "none/none/store"] {
+        assert!(sync_names_of(Path::new(missing)).is_err());
+    }
+}
+
 #[test]
 fn a_store_without_its_database_is_not_replaced() {
     let state = tempfile::tempdir().unwrap();

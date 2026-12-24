@@ -41,7 +41,11 @@ use std::{
     thread::JoinHandle,
     time::{Duration, Instant},
 };
-use tracing::warn;
+use tokio::{
+    runtime::{Handle, RuntimeFlavor},
+    sync::watch,
+};
+use tracing::{debug, warn};
 
 /// Times that new extents are synced beside writers before a round holds them up for the rest.
 const PASSES_MAX: usize = 3;
@@ -83,6 +87,43 @@ pub(super) struct Core {
     rounds: Mutex<Files>,
     /// Whoever holds it starts the next round for everybody behind it.
     turn: tokio::sync::Mutex<()>,
+    holding_up: watch::Sender<Holders>,
+}
+
+/// Those who keep every change waiting until the disk has answered.
+#[derive(Debug, Clone, Copy, Default)]
+struct Holders {
+    now: usize,
+    ended: u64,
+}
+
+/// Every change waits for the disk until this is dropped.
+struct HoldsUp<'c>(&'c watch::Sender<Holders>);
+
+impl<'c> HoldsUp<'c> {
+    fn new(core: &'c Core) -> Self {
+        core.holding_up.send_modify(|holders| holders.now += 1);
+        Self(&core.holding_up)
+    }
+}
+
+impl Drop for HoldsUp<'_> {
+    fn drop(&mut self) {
+        self.0.send_modify(|holders| {
+            debug_assert!(holders.now > 0);
+            holders.now -= 1;
+            holders.ended += 1;
+        });
+    }
+}
+
+/// Do `work`, which may wait for the disk, and let another thread go on with the tasks of this
+/// one meanwhile. The daemon has only a few, and most of its tasks need no change of the store.
+fn beside_tasks<T>(work: impl FnOnce() -> T) -> T {
+    match Handle::try_current().map(|runtime| runtime.runtime_flavor()) {
+        Ok(RuntimeFlavor::MultiThread) => tokio::task::block_in_place(work),
+        _ => work(),
+    }
 }
 
 /// What a round syncs.
@@ -133,7 +174,7 @@ impl State {
             None => Ok(()),
             Some(why) => Err(SpaceError::Io(io::Error::other(format!(
                 "the local store could not be synced and takes no changes until the Space is \
-                 mounted again: {why}"
+                 unmounted and mounted again: {why}"
             )))),
         }
     }
@@ -158,6 +199,7 @@ impl Stable {
                 open: Some((db, disk)),
             }),
             turn: tokio::sync::Mutex::default(),
+            holding_up: watch::Sender::default(),
         });
         let working = Arc::clone(&core);
         let thread = std::thread::Builder::new().name("space-sync".into());
@@ -184,7 +226,7 @@ impl Drop for Stable {
         if let Some(thread) = self.thread.take() {
             let _ = thread.join();
         }
-        let synced = self.core.sync();
+        let synced = self.core.sync_at_the_end();
         let files = self.core.rounds().open.take();
         if let Err(error) = synced {
             // `redb` ends with a durable commit of its own, which would name unsynced extents.
@@ -251,8 +293,9 @@ impl Core {
         if extents.is_empty() {
             return;
         }
-        // A reader that has looked an extent up holds this lock until it has read the file.
-        let _no_readers = self.extents_in_use.write();
+        // A reader that has looked an extent up holds this lock until it has read the file. Later
+        // ones do not find these any more, so they need not wait until all are deleted.
+        drop(self.extents_in_use.write());
         for file in extents {
             remove_extent(file);
             crash_point();
@@ -291,26 +334,91 @@ impl Core {
         }
     }
 
+    /// Wait until nothing keeps a change waiting for the disk, or until one who did has ended.
+    /// Whoever waited for a moment without any could wait for ever while others go on changing
+    /// files. So this only spares most changes a wait that would block their thread.
+    pub(super) async fn until_free(&self) {
+        let mut holding_up = self.holding_up.subscribe();
+        let before = holding_up.borrow_and_update().ended;
+        let is_free = |holders: &Holders| holders.now == 0 || holders.ended != before;
+        // An error is impossible, because the sender is part of this.
+        let _ = holding_up.wait_for(is_free).await;
+    }
+
+    /// Do `work`, which begins a change and may have to wait for others to end theirs.
+    pub(super) fn begin_change<T>(&self, work: impl FnOnce() -> T) -> T {
+        if self.holding_up.borrow().now > 0 {
+            beside_tasks(work)
+        } else {
+            work()
+        }
+    }
+
     /// Make every change so far durable, and free what it has replaced.
     pub(super) fn sync(&self) -> Result<()> {
+        beside_tasks(|| {
+            let files = self.rounds();
+            self.check()?;
+            if self.state().waiting_since.is_none() {
+                return Ok(());
+            }
+            // Nothing is lost if there is no room, so the next round can succeed.
+            (self.make_room)()?;
+            self.round(&files)
+        })
+    }
+
+    /// The same for a caller that keeps others from changing anything meanwhile.
+    pub(super) fn sync_for_change(&self) -> Result<()> {
+        let _holds_up = HoldsUp::new(self);
+        self.sync()
+    }
+
+    /// Make what room there is, for a round that is better tried without enough of it than not.
+    fn make_some_room(&self) {
+        if let Err(error) = (self.make_room)() {
+            debug!(%error, "the local store is synced although there is little space");
+        }
+    }
+
+    /// The last [`Core::sync`]. What it does not make durable is lost, so a full volume does not
+    /// keep it from trying.
+    fn sync_at_the_end(&self) -> Result<()> {
         let files = self.rounds();
         self.check()?;
         if self.state().waiting_since.is_none() {
             return Ok(());
         }
+        self.make_some_room();
         self.round(&files)
     }
 
-    /// Make every change up to `change` durable.
+    /// Make every change up to `change` durable, for a caller that has just made it and may keep
+    /// others from changing anything meanwhile.
+    ///
+    /// The caller takes a failure for one of the change, which can be seen already. So this fails
+    /// only if the store takes no more changes, and not because the room that was there when the
+    /// change was begun has gone since.
     pub(super) fn sync_to(&self, change: Change) -> Result<()> {
         if self.is_durable(change) {
             return Ok(());
         }
+        let _holds_up = HoldsUp::new(self);
+        let make_room = || {
+            self.make_some_room();
+            Ok(())
+        };
+        beside_tasks(|| self.round_for(change, make_room))
+    }
+
+    fn round_for(&self, change: Change, make_room: impl Fn() -> Result<()>) -> Result<()> {
         let files = self.rounds();
         // Meanwhile a round of somebody else may have covered it.
         if self.is_durable(change) {
             return Ok(());
         }
+        self.check()?;
+        make_room()?;
         self.round(&files)?;
         assert!(self.is_durable(change));
         Ok(())
@@ -328,7 +436,8 @@ impl Core {
             return Ok(());
         }
         let core = Arc::clone(self);
-        let round = tokio::task::spawn_blocking(move || core.sync_to(change));
+        let round = move || core.round_for(change, &core.make_room);
+        let round = tokio::task::spawn_blocking(round);
         let ended = round.await;
         ended.unwrap_or_else(|err| Err(SpaceError::Io(io::Error::other(err))))
     }
@@ -346,8 +455,6 @@ impl Core {
         self.check()?;
         let closed = || SpaceError::Io(io::Error::other("the local store has been closed"));
         let (db, disk) = files.open.as_ref().ok_or_else(closed)?;
-        // Nothing has been lost if there is no room, so the next round can succeed.
-        (self.make_room)()?;
         let done = self
             .make_durable(db, disk)
             .map(|replaced| self.delete(&replaced));
@@ -375,6 +482,7 @@ impl Core {
             disk.sync_database_pages()?;
         }
         crash_point();
+        let _holds_up = HoldsUp::new(self);
         let mut tx = db.begin_write().map_err(map_redb)?;
         // Until this transaction ends, no other is committed.
         self.sync_fresh(disk)?;
@@ -428,6 +536,7 @@ impl Core {
     /// What the thread does: start a round for changes that nobody waits for, once they are old
     /// enough or there are many.
     fn work(&self) {
+        let mut has_failed = false;
         let mut state = self.state();
         while !state.stop {
             let Some(since) = state.waiting_since else {
@@ -441,7 +550,8 @@ impl Core {
             let is_due = state.has_backlog(STORE_SYNC_AT_CHANGES, STORE_SYNC_AT_EXTENTS);
             if is_due || left.is_zero() {
                 drop(state);
-                self.sync_in_background();
+                let synced = self.sync();
+                has_failed = synced.is_err_and(|error| self.pause_after(&error, has_failed));
                 state = self.state();
             } else {
                 let woken = self.changed.wait_timeout(state, left);
@@ -450,9 +560,13 @@ impl Core {
         }
     }
 
-    fn sync_in_background(&self) {
-        let Err(error) = self.sync() else { return };
-        warn!(%error, "changes of the local store are not on the disk yet");
+    /// Wait before the next round. A reason that lasts is logged once. Returns that there is one.
+    fn pause_after(&self, error: &SpaceError, was_failing: bool) -> bool {
+        if was_failing {
+            debug!(%error, "changes of the local store are still not on the disk");
+        } else {
+            warn!(%error, "changes of the local store are not on the disk yet");
+        }
         let state = self.state();
         let goes_on = |state: &mut State| !state.stop;
         if state.failure.is_some() {
@@ -462,6 +576,7 @@ impl Core {
             let pause = state.delay;
             drop(self.changed.wait_timeout_while(state, pause, goes_on));
         }
+        true
     }
 }
 

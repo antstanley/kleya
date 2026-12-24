@@ -8,7 +8,8 @@ use std::{
     collections::BTreeMap,
     fs,
     path::{Path, PathBuf},
-    sync::{Arc, Mutex},
+    sync::{Arc, Condvar, Mutex},
+    time::Duration,
 };
 
 /// What a disk writes as a whole.
@@ -46,8 +47,65 @@ pub(crate) struct BegunSync {
     covers: usize,
 }
 
+static HELD: Mutex<Vec<(PathBuf, Arc<Hold>)>> = Mutex::new(Vec::new());
+
+#[derive(Default)]
+struct Hold {
+    /// Syncs that wait, and whether they may go on.
+    state: Mutex<(usize, bool)>,
+    changed: Condvar,
+}
+
+/// A disk that takes its time: no sync of a file ends before this is dropped.
+pub(crate) struct SlowDisk(Arc<Hold>);
+
+impl SlowDisk {
+    pub(crate) fn new(file: &Path) -> Self {
+        let hold = Arc::<Hold>::default();
+        HELD.lock()
+            .unwrap()
+            .push((file.to_path_buf(), Arc::clone(&hold)));
+        Self(hold)
+    }
+
+    /// Return once a sync waits.
+    pub(crate) fn wait_for_sync(&self) {
+        let state = self.0.state.lock().unwrap();
+        let limit = Duration::from_secs(60);
+        let waiting = self
+            .0
+            .changed
+            .wait_timeout_while(state, limit, |(waiting, _)| *waiting == 0);
+        assert!(!waiting.unwrap().1.timed_out(), "nothing is synced");
+    }
+}
+
+impl Drop for SlowDisk {
+    fn drop(&mut self) {
+        let mut held = HELD.lock().unwrap();
+        held.retain(|(_, hold)| !Arc::ptr_eq(hold, &self.0));
+        self.0.state.lock().unwrap().1 = true;
+        self.0.changed.notify_all();
+    }
+}
+
+fn wait_for_disk(path: &Path) {
+    let hold = {
+        let all = HELD.lock().unwrap();
+        let hold = all.iter().find(|(file, _)| file == path);
+        hold.map(|(_, hold)| Arc::clone(hold))
+    };
+    if let Some(hold) = hold {
+        let mut state = hold.state.lock().unwrap();
+        state.0 += 1;
+        hold.changed.notify_all();
+        drop(hold.changed.wait_while(state, |(_, goes_on)| !*goes_on));
+    }
+}
+
 /// A sync covers what was done before it begins.
 pub(crate) fn begin_sync(path: &Path) -> BegunSync {
+    wait_for_disk(path);
     let covers = log_of(path).map_or(0, |events| events.lock().unwrap().len());
     BegunSync {
         path: path.to_path_buf(),

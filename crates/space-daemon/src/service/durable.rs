@@ -274,6 +274,8 @@ impl Durability {
         waiting: impl Fn(&WorkspaceName, &ActiveLease) -> WorkspaceFlushState,
     ) -> Result<Self> {
         let edits = vfs.store().edits()?;
+        // Nothing can be edited or flushed then, whatever the last flush said.
+        let store_error = vfs.store().check().err().map(|err| error_text(&err));
         let mut workspaces = Vec::with_capacity(leases.len() + fenced.len());
         for (workspace, active) in leases {
             let mut status = WorkspaceDurability {
@@ -292,6 +294,12 @@ impl Durability {
                 status.state = waiting(workspace, active);
                 let content = vfs.unflushed_content(workspace)?;
                 (status.unflushed_files, status.unflushed_bytes) = (content.files, content.bytes);
+            }
+            if store_error.is_some() {
+                status.last_error.clone_from(&store_error);
+                if status.state != WorkspaceFlushState::Suspended && !active.is_superseded {
+                    status.state = WorkspaceFlushState::Failing;
+                }
             }
             workspaces.push(status);
         }

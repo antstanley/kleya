@@ -24,7 +24,7 @@ redb = "2"
 serde = { workspace = true }
 space-core = { path = "../space-core" }
 thiserror = { workspace = true }
-tokio = { workspace = true, features = ["io-util", "net", "process", "rt", "sync", "time"] }
+tokio = { workspace = true, features = ["io-util", "net", "process", "rt-multi-thread", "sync", "time"] }
 tracing = { workspace = true }
 zeroize = "1"
 

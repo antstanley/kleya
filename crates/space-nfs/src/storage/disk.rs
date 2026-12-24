@@ -55,6 +55,7 @@ impl Disk {
                 reason: "the database of the local store is empty".into(),
             });
         }
+        forget_cached(&database);
         let backend = DatabaseFile::new(path, database.try_clone()?)?;
         let is_frozen = Arc::clone(&backend.is_frozen);
         let opened = Database::builder().create_with_backend(backend);
@@ -132,6 +133,22 @@ impl Disk {
         Ok(())
     }
 }
+
+/// Have the content of a file read from the disk again.
+///
+/// If Linux cannot write a page to the disk, it says so once and then takes the page for written.
+/// A store that is opened again after such a failure would go on with a page that the disk does
+/// not have, and be damaged by the next power failure. Pages that wait to be written stay.
+#[cfg(target_os = "linux")]
+fn forget_cached(file: &File) {
+    use nix::fcntl::{posix_fadvise, PosixFadviseAdvice::POSIX_FADV_DONTNEED};
+    if let Err(error) = posix_fadvise(file, 0, 0, POSIX_FADV_DONTNEED) {
+        tracing::debug!(%error, "the database may be read from memory");
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+fn forget_cached(_: &File) {}
 
 fn sync_extent(path: &Path) -> io::Result<()> {
     let file = File::open(path)?;
