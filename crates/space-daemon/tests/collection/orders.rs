@@ -162,13 +162,14 @@ async fn only_a_request_that_the_gate_held_back_for_long_may_time_out() {
     }
 }
 
-fn remove_files(directory: &Path) {
+/// Remove every file below `directory`. Others may do so at the same time.
+pub(super) fn remove_files(directory: &Path) {
     for entry in std::fs::read_dir(directory).unwrap() {
-        let entry = entry.unwrap();
-        if entry.file_type().unwrap().is_dir() {
-            remove_files(&entry.path());
-        } else {
-            std::fs::remove_file(entry.path()).unwrap();
+        let path = entry.unwrap().path();
+        if path.is_dir() {
+            remove_files(&path);
+        } else if let Err(err) = std::fs::remove_file(path) {
+            assert_eq!(err.kind(), std::io::ErrorKind::NotFound);
         }
     }
 }
