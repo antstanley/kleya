@@ -182,7 +182,7 @@ An `optimistic` workspace has the same heartbeats and is never held or paused.
 | Daemon crash, kill or host restart with unflushed edits | The mount does not answer; the local store is retained | The next mount removes the old one, if the system still lists it, and resumes the store. Each workspace continues or is quarantined |
 | The host is cut off from the store and its grant is revoked | Reads and local writes go on until the store can be reached or the grant expires. Nothing the host stores after `revoked_at` counts | On the first read of the access record the Space is suspended, with its unflushed edits kept locally |
 
-A quarantine tree always contains every file the fenced host modified, because modified files are uploaded in full. Files it had not modified are stored as references to the snapshot it was working from. They stay readable if the host publishes its `QuarantineRecord` within 17 hours of that snapshot being replaced. After that, a garbage collection may have removed unmodified content that the winning holder no longer uses.
+A quarantine tree always contains every edit that no confirmed snapshot of the fenced host has, because every file with local extents is uploaded in full. All other files, also those that this host changed and that were [reclaimed](03-sparse-storage-and-s3.md#flushed-files-and-their-extents) since, are stored as references to its last confirmed snapshot, which the winning holder started from. They stay readable if the host publishes its `QuarantineRecord` within 17 hours of that snapshot being replaced. After that, a garbage collection may have removed unmodified content that the winning holder no longer uses.
 
 ---
 
