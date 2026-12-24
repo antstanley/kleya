@@ -134,6 +134,9 @@ pub const GC_GRANT_TTL_SECONDS: u64 = 14_400;
 pub const CLAIM_TIMEOUT_SECONDS: u64 = 10;
 /// Longest `ClaimName` in bytes.
 pub const CLAIM_NAME_BYTES_MAX: usize = 128;
+/// Workspaces that `kleya` names in one grant. A copy of the grant is in most records of its
+/// member, whose size is limited.
+pub const GRANT_WORKSPACES_MAX: usize = 64;
 /// Largest content of one claim in bytes.
 pub const CLAIM_BYTES_MAX: usize = 4_096;
 /// The same as standard base64, in characters.
@@ -441,6 +444,9 @@ const _: () = assert!(CLAIM_TIMEOUT_SECONDS < GIT_LOCK_TTL_SECONDS);
 const _: () = assert!(CLAIM_REUSE_LOCK_SECONDS + GC_RETENTION_SECONDS <= CLAIM_RETENTION_SECONDS);
 const _: () = assert!(CLAIM_TIMEOUT_SECONDS < SHARED_POLL_SECONDS);
 const _: () = assert!(CLAIM_B64_MAX == CLAIM_BYTES_MAX.div_ceil(3) * 4);
+const _: () = assert!(
+    8 * ((GRANT_WORKSPACES_MAX * WORKSPACE_NAME_BYTES_MAX) as u64) < CLAIM_RECORD_BYTES_MAX
+);
 // Next to the content there are a grant and signatures.
 const _: () = assert!(2 * (CLAIM_B64_MAX as u64) < CLAIM_RECORD_BYTES_MAX);
 const _: () = assert!(FILE_NAME_BYTES_MAX < ARTIFACT_KEY_BYTES_MAX);

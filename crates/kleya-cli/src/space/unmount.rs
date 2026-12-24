@@ -330,6 +330,7 @@ mod tests {
             store_retained,
             durability,
             hydration: None,
+            grant: None,
         };
         let edited = || {
             Some(status(

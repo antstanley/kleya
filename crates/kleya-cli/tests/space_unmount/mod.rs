@@ -55,6 +55,7 @@ fn status(store_retained: bool, durability: Option<DurabilityStatus>) -> SpaceIp
         store_retained,
         durability,
         hydration: None,
+        grant: None,
     }
 }
 

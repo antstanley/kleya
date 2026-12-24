@@ -204,9 +204,12 @@ pub struct LaunchArgs {
     /// Attach this Space to the launched Node in a single pass
     #[arg(long)]
     pub space: Option<String>,
-    /// Workspace to attach when --space is specified
+    /// Workspace to attach when --space is specified [default: main]
     #[arg(long, requires = "space")]
     pub ws: Option<String>,
+    /// Let the Node change all workspaces and shared branches, artifacts and files
+    #[arg(long, requires = "space")]
+    pub shared_write: bool,
     /// What happens to the workspace while the Node cannot check its lease [default: strict]
     #[arg(long, value_enum, requires = "space")]
     pub lease_mode: Option<LeaseModeArg>,
@@ -327,9 +330,12 @@ pub enum NodeCommand {
         /// Optional Space name to enter before starting the harness
         #[arg(long)]
         space: Option<String>,
-        /// Optional workspace name inside --space
+        /// Workspace inside --space [default: main]
         #[arg(long, requires = "space")]
         ws: Option<String>,
+        /// Let the Node change all workspaces and shared branches, artifacts and files
+        #[arg(long, requires = "space")]
+        shared_write: bool,
         /// Network location of the Node, for the hydration rules of the Space
         #[arg(
             long,
@@ -524,15 +530,21 @@ pub enum SpaceCommand {
         action: SpaceWsCommand,
     },
     /// Mint a SpaceGrant and attach a Space to a paired remote Node
+    ///
+    /// The grant replaces the last one of the Node. It is limited to the workspaces named with
+    /// `--ws`, unless `--shared-write` is given. One of the two is required.
     Attach {
         /// Space handle
         name: String,
         /// Paired Node name or host ID
         #[arg(long)]
         node: String,
-        /// Workspace to attach on the Node
+        /// Workspace that the Node may change. Repeat it for more; the first one is attached
         #[arg(long)]
-        ws: Option<String>,
+        ws: Vec<String>,
+        /// Let the Node change all workspaces and shared branches, artifacts and files
+        #[arg(long)]
+        shared_write: bool,
         /// Remote mountpoint override
         #[arg(long)]
         mountpoint: Option<String>,

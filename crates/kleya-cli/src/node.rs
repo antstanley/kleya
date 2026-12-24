@@ -20,7 +20,8 @@ use crate::{
         build_provider_config, discover_node_providers, resolve_active_provider,
         resolve_node_provider_binary, NodeProviderClient,
     },
-    space, update,
+    space::{self, AttachOptions, Scope},
+    update,
 };
 use async_compression::{
     tokio::{bufread::ZstdDecoder, write::ZstdEncoder},
@@ -286,6 +287,8 @@ pub async fn run_launch(
     if let Some(space_name) = args.space.as_deref() {
         space::check_can_run_on_node(space_name)?;
         let _ = space::load_space_config(space_name)?;
+        // A wrong name is not to be found only when the Node runs.
+        let _ = Scope::to_enter(args.ws.as_deref(), args.shared_write)?;
     }
 
     let enrollment = match args.enrollment.unwrap_or(EnrollmentArg::Secret) {
@@ -448,20 +451,11 @@ async fn finish_launch_bootstrap(
             .map_err(|e| map_launch_wait_cancel(e, &host_id))?;
 
     if let Some(space_name) = args.space.as_deref() {
-        let ws = args.ws.as_deref().unwrap_or("main");
-        let lease_mode = to_space_lease_mode(args.lease_mode.unwrap_or(LeaseModeArg::Strict));
-        space::attach_remote_space(
-            cfg,
-            space_name,
-            &binding,
-            Some(ws),
-            None,
-            Some(lease_mode),
-            24,
-            args.site.clone(),
-            cancel,
-        )
-        .await?;
+        let mode = to_space_lease_mode(args.lease_mode.unwrap_or(LeaseModeArg::Strict));
+        let scope = Scope::to_enter(args.ws.as_deref(), args.shared_write)?;
+        let mut options = AttachOptions::to_enter(scope, args.site.clone());
+        options.lease_mode = Some(mode);
+        space::attach_new_node(cfg, space_name, &binding, &options, cancel).await?;
     }
     if let Some(bytes) = machine_bytes {
         run_node_configure(cfg, &binding, bytes, cancel).await?;
@@ -629,24 +623,17 @@ pub async fn run_node(
             pty,
             space: space_opt,
             ws,
+            shared_write,
             site,
             argv,
         } => {
             let argv = RemoteArgv::new(argv)?;
             let binding = resolve_binding_for_handle(&handle, cli, cfg, cancel).await?;
             if let Some(space_name) = space_opt.as_deref() {
-                space::attach_remote_space(
-                    cfg,
-                    space_name,
-                    &binding,
-                    ws.as_deref(),
-                    None,
-                    None,
-                    24,
-                    site,
-                    cancel,
-                )
-                .await?;
+                let scope = Scope::to_enter(ws.as_deref(), shared_write)?;
+                let options = AttachOptions::to_enter(scope, site);
+                let node = (handle.as_str(), &binding);
+                space::enter_on_node(cfg, space_name, node, &options, cancel).await?;
             }
             run_node_exec(cfg, &binding, argv, pty, cancel).await
         }
@@ -2207,6 +2194,7 @@ mod tests {
             remote_job: None,
             space: None,
             ws: None,
+            shared_write: false,
             lease_mode: None,
             site: None,
         };

@@ -486,6 +486,12 @@ pub struct SpaceGrant {
 }
 
 impl SpaceGrant {
+    /// Whether the holder may change what all hosts share. Such a grant names no workspaces.
+    #[must_use]
+    pub fn allows_shared_write(&self) -> bool {
+        self.role == GrantRole::Writer && self.workspaces.is_empty()
+    }
+
     /// Check whether this grant permits mutating `workspace`.
     #[must_use]
     pub fn allows_workspace_write(&self, workspace: &WorkspaceName) -> bool {

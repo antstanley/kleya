@@ -150,6 +150,7 @@ mod flush;
 mod flusher;
 mod heartbeat;
 mod keep;
+mod narrow;
 mod release;
 mod state;
 mod takeover;
@@ -802,6 +803,11 @@ impl SpaceDaemon {
                 cache: local.cache_status(),
             })
         });
+        let grant = match &state.space {
+            SpaceState::Attached(space) => Some(Box::new(space.grant.clone())),
+            // It has ended, or was never here.
+            SpaceState::Suspended(_) | SpaceState::Detached => None,
+        };
         Ok(SpaceIpcResponse::Status {
             space_name: config.space_name.clone(),
             space_id: config.space_id,
@@ -812,6 +818,7 @@ impl SpaceDaemon {
             store_retained: matches!(state.space, SpaceState::Suspended(_)),
             durability: durability.map(|durability| durability.status),
             hydration,
+            grant,
         })
     }
 
@@ -830,6 +837,7 @@ impl SpaceDaemon {
             store_retained: true,
             durability: None,
             hydration: None,
+            grant: None,
         })
     }
 

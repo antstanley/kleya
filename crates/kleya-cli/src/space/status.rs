@@ -1,13 +1,13 @@
 //! `kleya space status`: what a Space has on this host, also without a running daemon.
 
-use super::{map_space_ipc_error, send_local_space_ipc, utc};
+use super::{grants::describe_access, map_space_ipc_error, send_local_space_ipc, utc};
 use crate::{bus::is_invalid_reply, envelope::print_json_data, output};
 use kleya_core::{Error, Result};
 use kleya_ipc::spaces_state_dir;
 use space_core::{
     limits::IPC_VERSION_V1,
     model::{
-        DurabilityStatus, HydrationStatus, LocalStoreRecord, SharedPublicationStatus,
+        DurabilityStatus, HydrationStatus, LocalStoreRecord, SharedPublicationStatus, SpaceGrant,
         SpaceIpcRequest, SpaceIpcResponse, SpaceName, UnpublishedArea, WorkspaceDurability,
         WorkspaceName,
     },
@@ -61,6 +61,7 @@ fn print_store(space: &SpaceName, record: &LocalStoreRecord, json: bool) -> Resu
             "store_flushed": record.flushed,
             "durability": null,
             "hydration": null,
+            "grant": null,
         }))?;
     } else {
         output::line(format_args!(
@@ -71,6 +72,27 @@ fn print_store(space: &SpaceName, record: &LocalStoreRecord, json: bool) -> Resu
         ))?;
     }
     Ok(0)
+}
+
+/// What the operator can use of a grant, without its keys and signature.
+fn grant_json(grant: &SpaceGrant) -> serde_json::Value {
+    serde_json::json!({
+        "role": grant.role,
+        "workspaces": grant.workspaces,
+        "shared_write": grant.allows_shared_write(),
+        "site": grant.site,
+        "issued_at": grant.issued_at,
+        "expires_at": grant.expires_at,
+    })
+}
+
+fn grant_line(grant: &SpaceGrant) -> String {
+    format!(
+        "grant={} role={} expires={}",
+        describe_access(&grant.workspaces, grant.role),
+        grant.role.as_str(),
+        utc(grant.expires_at)
+    )
 }
 
 fn print_status(space: &SpaceName, status: SpaceIpcResponse, json: bool) -> Result<i32> {
@@ -84,6 +106,7 @@ fn print_status(space: &SpaceName, status: SpaceIpcResponse, json: bool) -> Resu
         store_retained,
         durability,
         hydration,
+        grant,
     } = status
     else {
         return Err(Error::Io(io::Error::other(
@@ -110,6 +133,7 @@ fn print_status(space: &SpaceName, status: SpaceIpcResponse, json: bool) -> Resu
             "store_flushed": flushed,
             "durability": durability,
             "hydration": hydration,
+            "grant": grant.as_deref().map(grant_json),
         }))?;
         return Ok(0);
     }
@@ -127,6 +151,9 @@ fn print_status(space: &SpaceName, status: SpaceIpcResponse, json: bool) -> Resu
         mountpoint.as_deref().unwrap_or("-"),
         leased_workspaces.len()
     ))?;
+    if let Some(grant) = grant {
+        output::line(grant_line(&grant))?;
+    }
     if let Some(durability) = durability {
         print_durability(&durability)?;
     }
@@ -256,7 +283,46 @@ pub(super) async fn warn_of_local_commits(space: &SpaceName, workspace: &Workspa
 #[cfg(test)]
 mod tests {
     use super::*;
-    use space_core::model::WorkspaceFlushState;
+    use space_core::{
+        crypto::{sign_space_grant, HybridSigningKeyPair, SpaceDomainKeys},
+        fakes::first_access,
+        model::{GrantRole, IrohEndpointId, KeyId, WorkspaceFlushState},
+    };
+
+    #[test]
+    fn a_grant_line_has_what_it_allows_and_its_end() {
+        let root = HybridSigningKeyPair::generate().unwrap();
+        let access = first_access(&SpaceDomainKeys::derive_from_master(&[9; 32], KeyId::FIRST));
+        let sign = |role, names: &[&str]| {
+            let names = names.iter().map(|name| WorkspaceName::new(*name).unwrap());
+            sign_space_grant(
+                &root,
+                &access,
+                IrohEndpointId::from_bytes([7; 32]),
+                root.public_key().clone(),
+                role,
+                names.collect(),
+                1_759_990_000,
+                1_760_000_000,
+            )
+            .unwrap()
+        };
+        let end = "expires=2025-10-09T08:53:20Z";
+        for (role, names, line, shared_write) in [
+            (GrantRole::Writer, &[][..], "shared-write role=writer", true),
+            (GrantRole::Writer, &["a", "b"], "a,b role=writer", false),
+            (GrantRole::Reader, &[], "all role=reader", false),
+        ] {
+            let grant = sign(role, names);
+            assert_eq!(grant_line(&grant), format!("grant={line} {end}"));
+            let shown = grant_json(&grant);
+            assert_eq!(shown["shared_write"], shared_write);
+            assert_eq!(shown["workspaces"], serde_json::json!(names));
+            assert_eq!(shown["expires_at"], 1_760_000_000);
+            assert!(shown["site"].is_null());
+            assert_eq!(shown.as_object().unwrap().len(), 6, "no key or signature");
+        }
+    }
 
     #[test]
     fn a_workspace_line_has_its_state_counts_and_last_flush() {

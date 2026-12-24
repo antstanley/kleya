@@ -132,6 +132,7 @@ async fn assert_only_the_store_is_reported(t: &Timed, daemon: &RunningDaemon) {
         store_retained: true,
         durability: None,
         hydration: None,
+        grant: None,
     };
     assert_eq!(send(daemon, &STATUS).await, expected);
 }

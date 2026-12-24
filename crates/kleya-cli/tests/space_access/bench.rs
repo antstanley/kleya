@@ -12,15 +12,15 @@ use space_core::{
     access::{AccessHeads, AccessState, StoredAccess, VerifiedAccess},
     authority::{open_record, LEASE_AAD, PEER_PRESENCE_AAD},
     crypto::{
-        s3_keys, sign_peer_presence, sign_space_grant, sign_workspace_lease, DecodedKeyEnvelope,
+        s3_keys, sign_peer_presence, sign_space_grant_at, sign_workspace_lease, DecodedKeyEnvelope,
         HybridSigningKeyPair, MlKem768KeyPair, SpaceDomainKeys,
     },
     fakes::{FakeClock, InMemoryObjectStore},
     merkle::empty_workspace_digest,
     model::{
         worker::{WorkerRequest, WorkerResponse},
-        GrantRole, IrohEndpointId, KeyEnvelope, KeyId, LeaseMode, SpaceConfig, SpaceGrant,
-        SpaceIpcResponse, VcsMode, WorkspaceLease, WorkspaceName,
+        GrantRole, IrohEndpointId, KeyEnvelope, KeyId, LeaseMode, SiteLabel, SpaceConfig,
+        SpaceGrant, SpaceIpcResponse, VcsMode, WorkspaceLease, WorkspaceName,
     },
     ports::{
         Clock as _, Conditional, ObjectData, ObjectMeta, ObjectStore, PutCondition, StoredRecord,
@@ -606,6 +606,13 @@ impl Bench {
         }
     }
 
+    /// Put a shell script where `kleya` finds its programs.
+    pub fn add_program(&self, name: &str, script: &str) {
+        let path = self.bin.path().join(name);
+        fs::write(&path, format!("#!/bin/sh\n{script}")).unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).unwrap();
+    }
+
     /// Another machine with the root key and without a copy of the access record.
     pub fn other_machine(&self) -> Machine {
         let machine = new_machine(self.bin.path());
@@ -736,19 +743,32 @@ impl Bench {
 
     /// Give `member` a new grant in knowledge of the stored record, and store its presence.
     pub async fn attach(&self, member: &mut Member) {
-        let (state, now) = (self.state().await, self.clock.now_unix());
-        let grant = sign_space_grant(
+        let ends = self.clock.now_unix() + DAY;
+        member.grant = Some(self.grant(member, &[], None, ends).await);
+        self.announce(member, self.state().await.key_id()).await;
+    }
+
+    /// Sign a grant for `member` in knowledge of the stored record.
+    pub async fn grant(
+        &self,
+        member: &Member,
+        workspaces: &[&str],
+        site: Option<&str>,
+        expires_at: u64,
+    ) -> SpaceGrant {
+        let names = workspaces.iter().map(|name| WorkspaceName::new(*name));
+        let grant = sign_space_grant_at(
+            site.map(|site| SiteLabel::new(site).unwrap()),
             &self.root.signer,
-            &state,
+            &self.state().await,
             member.endpoint,
             member.signer.public_key().clone(),
             GrantRole::Writer,
-            vec![],
-            now,
-            now + DAY,
+            names.map(Result::unwrap).collect(),
+            self.clock.now_unix() - 2 * DAY,
+            expires_at,
         );
-        member.grant = Some(grant.unwrap());
-        self.announce(member, state.key_id()).await;
+        grant.unwrap()
     }
 
     pub async fn announce(&self, member: &Member, key_id: KeyId) {

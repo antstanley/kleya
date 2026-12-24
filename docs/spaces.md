@@ -135,8 +135,8 @@ Give hosts a **site**, a label for where they are, and write rules for reading b
 
 ```bash
 kleya space mount work --site home
-kleya space attach work --node dev --site aws-eu-west-1
-kleya launch --name worker --space work --site aws-eu-west-1
+kleya space attach work --node dev --ws agent-1 --site aws-eu-west-1
+kleya launch --name worker --space work --ws agent-2 --site aws-eu-west-1
 ```
 
 Rules are in [`hydration`](configuration.md#hydration-rules) of `~/.config/kleya/spaces/work.json`, on the machine from which you mount and attach. They go to each host with its attach, so mount or attach again after changing them. The site is signed into the host's grant: no host can choose its own, and other hosts see it only from there. Attach without `--site` and the host has none. A site never decides who has access.
@@ -321,7 +321,7 @@ kleya space attach work --node dev --mountpoint /home/ec2-user/space/work --ws a
 
 `kleya` fetches the remote `kleya-spaced`'s `EnrollInfo` over `kleyad` (`CoreFrame::CapabilityControl`), unlocks your local root `KeyEnvelope`, reads the current access record from the bucket through your local `kleya-spaced`, mints a bounded `SpaceGrant` (clamped to `1..=720` hours, default `24`), wraps `AttachSubkeys` under the daemon's `ML-KEM-768` encapsulation key, sends `AttachGrant`, and zeroizes the root key immediately. The remote Node never receives your root key. Your own machine therefore needs `kleya-spaced` (`kleya cap enable spaces`) and access to the bucket.
 
-Optional overrides:
+`--ws` names the [workspaces that the Node may change](#what-a-node-may-change). Optional overrides:
 - `--mountpoint <PATH>`: target directory on the remote Node where `kleya-spaced` performs the OS loopback NFSv3 mount (if omitted, `kleya-spaced` attaches the Space VFS, `kleya/space/1` mesh, and workspace lease without mounting into the remote OS directory tree)
 - `--lease-mode strict|optimistic`: [offline lease policy](#lease-heartbeats-and-offline-modes) (default `strict` on Nodes; use `optimistic` if the Node has an unreliable connection)
 - `--grant-ttl-hours <HOURS>`: grant validity window (default `24`)
@@ -338,6 +338,26 @@ You can also attach on demand right before starting a coding harness:
 ```bash
 kleya node harness dev --pty --space work --ws agent-1 -- claude
 ```
+
+The harness goes on under the grant that the Node has if that is live and allows what you ask for. stderr then says when it ends. Otherwise the Node gets a new one for 24 hours.
+
+### What a Node may change
+
+A Node can change only the workspaces that you name:
+
+```bash
+kleya space attach work --node dev --ws agent-1               # one workspace
+kleya space attach work --node dev --ws agent-1 --ws agent-2  # two; the first one is attached
+kleya space attach work --node dev --shared-write             # the whole Space
+```
+
+`--shared-write` lets everything that uses the Space on that Node change shared branches, artifacts, files and every workspace. Give it only to a Node that needs it. `kleya launch --space` and `kleya node harness --space` take one `--ws`, by default `main`, and `--shared-write`. `kleya space members work` shows what each host may change. Your own machine can always change everything: it has the root key.
+
+**The limit protects changes, not secrets.** Other hosts do not accept what a Node writes elsewhere. The Node can still read the whole Space, and with its access to the bucket it can delete or overwrite objects. Put work that must be kept apart from a Node into another Space.
+
+**Renew a grant before it ends** by repeating `kleya space attach`, with a longer time if you like (`--grant-ttl-hours`, at most 720). Repeat every other option too, because each attach sets them anew: without `--shared-write` the Node loses full access, and without `--site` its label. The command says on stderr what the Node loses.
+
+**A workspace that the new grant leaves out** becomes read-only on the Node. The Node stores its edits, commits and branches first. If it cannot, for example because the bucket does not answer, it keeps them, and the command says so. Until they are stored, `kleya space unmount` on the Node fails, and with `--force` it keeps the local store. Attach again with a `--ws` for that workspace too, and the Node goes on where it was. Before another host can use the workspace, it has to [take it over](#lease-heartbeats-and-offline-modes) with `kleya space ws attach work <ws> --takeover`: the Node cannot release what it may not change.
 
 ## Removing a member
 
@@ -618,7 +638,7 @@ If a stored record or snapshot cannot be read or accepted, `gc` stops with exit 
 
 Edits are [stored in the bucket](#when-edits-are-stored) soon after you make them. Until then they are only in an encrypted **local store** on the host. Kleya deletes that store when everything in it is in the bucket, and keeps it otherwise: after `--force` or `--offline`, when `kleya-spaced` is stopped or killed, and when the host restarts. It also keeps a store with edits in [quarantine](#epoch-fencing-exitcode75--wsquarantine), because only this host can show them. `kleya space unmount` then says on stderr what is kept.
 
-**Mount the Space again to go on**, with the same command as before. Your edits are there again, and each workspace continues where it was. If another host has taken a workspace meanwhile, your edits go to [quarantine](#epoch-fencing-exitcode75--wsquarantine). On a launched Node, use `kleya space attach work --node dev`.
+**Mount the Space again to go on**, with the same command as before. Your edits are there again, and each workspace continues where it was. If another host has taken a workspace meanwhile, your edits go to [quarantine](#epoch-fencing-exitcode75--wsquarantine). On a launched Node, use `kleya space attach work --node dev` with the `--ws` of each workspace that it had.
 
 `kleya space status work` shows each workspace as `clean`, `pending`, `flushing`, `failing`, `paused`, `fenced` or `suspended`, with the number and size of files that are not stored. Without a running daemon it says whether a store is kept and whether that may have edits that are stored nowhere else.
 
@@ -632,13 +652,15 @@ Edits are [stored in the bucket](#when-edits-are-stored) soon after you make the
 
 A mounted Space is unmounted when its grant expires, after 24 hours unless `--grant-ttl-hours` said otherwise, even if programs are using it. The keys are removed from memory. Edits that were not flushed stay encrypted on the host.
 
-To go on, mount the Space again with the same `--mountpoint`, but without `--ws`, so that the new grant covers every workspace the Space holds:
+To go on, mount the Space again with the same `--mountpoint`. For a Node, name every workspace that it had, or repeat `--shared-write`:
 
 ```bash
 kleya space mount work
 # or, for a Space on a Node
-kleya space attach work --node dev
+kleya space attach work --node dev --ws agent-1 --ws agent-2
 ```
+
+The edits of a workspace that you do not name stay on the Node, and are read-only until you do.
 
 Your edits are there again, also if `kleya-spaced` was stopped or the host restarted meanwhile. Without a grant they cannot be stored, so `kleya space unmount` refuses such a Space while it may have any. With `--force` or `--offline` it ends the daemon and [keeps the edits](#what-stays-on-a-host).
 

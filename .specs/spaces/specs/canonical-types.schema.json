@@ -528,12 +528,13 @@
       "type": "object",
       "description": "One live member, as listed by kleya space members --json. node is the host ID of this host's binding for the endpoint, or null.",
       "additionalProperties": false,
-      "required": ["endpoint_id", "node", "role", "workspaces", "expires_at", "current_keys"],
+      "required": ["endpoint_id", "node", "role", "workspaces", "shared_write", "expires_at", "current_keys"],
       "properties": {
         "endpoint_id": { "$ref": "https://kleya.dev/schemas/canonical-types.schema.json#/$defs/IrohEndpointId" },
         "node": { "type": ["string", "null"], "minLength": 1 },
         "role": { "enum": ["writer", "reader"] },
         "workspaces": { "type": "array", "items": { "$ref": "#/$defs/WorkspaceName" } },
+        "shared_write": { "type": "boolean", "description": "Whether the grant is a writer grant that is not limited to workspaces." },
         "expires_at": { "type": "integer", "minimum": 0 },
         "current_keys": { "type": "boolean" }
       }
@@ -1275,6 +1276,10 @@
             "hydration": {
               "$ref": "#/$defs/HydrationStatus",
               "description": "Absent if the daemon has had no grant since it started."
+            },
+            "grant": {
+              "$ref": "#/$defs/SpaceGrant",
+              "description": "The grant that the Space is attached under. Absent if it has ended."
             }
           }
         },

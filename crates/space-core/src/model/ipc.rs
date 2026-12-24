@@ -289,6 +289,9 @@ pub enum SpaceIpcResponse {
         /// grant since it started.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         hydration: Option<Box<HydrationStatus>>,
+        /// The grant that the Space is attached under. Absent if it has ended.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        grant: Option<Box<SpaceGrant>>,
     },
     /// The Space is unmounted, and the daemon ends.
     Unmounted {

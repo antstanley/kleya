@@ -22,8 +22,9 @@ kleya space ws attach <name> <ws> [--lease-mode strict|optimistic] [--takeover]
 kleya space ws flush <name> <ws>
 kleya space ws release <name> <ws>
 kleya space ws list <name> [--json]
-kleya space attach <name> --node <handle> [--ws <ws>] [--mountpoint <path>]
-                   [--lease-mode strict|optimistic] [--grant-ttl-hours <hours>] [--site <label>]
+kleya space attach <name> --node <handle> (--ws <ws>... | --shared-write [--ws <ws>])
+                   [--mountpoint <path>] [--lease-mode strict|optimistic]
+                   [--grant-ttl-hours <hours>] [--site <label>]
 kleya space scratch <path|clean> <name>
 kleya space artifact publish <name> <file> [--key <relpath>]
 kleya space artifact list <name> [--json]
@@ -46,6 +47,8 @@ kleya space daemon stop <name> [--force]
 `kleya space init` persists `SpaceConfig` atomically at `~/.config/kleya/spaces/<name>.json` (`0600`, overridable via `KLEYA_SPACES_DIR`; a command that reads it refuses a file whose `space_name` is not `<name>` with `ConfigInvalid`), stores `KeyEnvelope` in the selected `--key-store` (default `file` at `~/.config/kleya/spaces/<name>.key`), and publishes the initial `manifest.sealed` via `kleya-spaced worker` when `kleya-spaced` is installed in `capabilities.bin_dir`. `kleya space mount` defaults `--mountpoint` to `~/space/<name>`.
 
 **Default lease mode.** `kleya space mount` defaults to `optimistic`: it runs on an operator's own machine, which may sleep or lose its network, and it keeps its workspace writable while offline. `kleya space attach --node` and `kleya launch --space` default to `strict`, because a Node that loses its network is usually about to be replaced. `kleya node harness --space` has no `--lease-mode`: it leaves a workspace that the Node holds in its mode, and attaches any other as `strict`. `kleya space ws attach` without `--lease-mode` uses the mode with which the Space was last mounted or attached on that host, and `strict` if there was none. `--lease-mode` overrides each default, for example `optimistic` for a Node with an unreliable connection. The daemon applies a new mode at once, and the next flush records it in the lease. What the modes mean is in [Lease heartbeats and offline limits](05-loopback-nfs-and-recovery.md#lease-heartbeats-and-offline-limits).
+
+**`--shared-write`** lets everything that uses the Space on that Node change shared branches, artifacts and files. Without it, the grant is limited to the workspaces named with `--ws` ([What a grant for a Node allows](04-mesh-and-credentials.md#what-a-grant-for-a-node-allows)). `kleya space members` shows `shared-write` for a member with an unlimited writer grant, and `kleya space status` shows it for this host.
 
 **`exec`** starts the program with the terminal and streams of `kleya`, asks the daemon every `EXEC_LEASE_POLL_SECONDS` about the workspace (`ws-lease`), and exits with the status of the program. When the workspace is `paused` or `fenced`, it sends the program `SIGTERM`, then `SIGKILL` after `EXEC_STOP_GRACE_SECONDS`, and exits `75`. If the program cannot be stopped, for example because it runs as another user, `exec` says so and exits `75` all the same. It then restores the settings and the foreground process group that the terminal had before. Only the program itself is signaled, not what it has started. A program is not started in a workspace that is already paused or fenced; that exits `75` too. `exec` leaves the program running if the daemon cannot be reached or does not hold the workspace, because a daemon restart does not mean the lease was lost. The daemon answers `ws-lease` without waiting for a flush, and says `fenced` as soon as it has verified the lease of the new holder. A program started by `kleya node harness` is not watched in this way. It gets read-only errors from the mount.
 
@@ -76,6 +79,8 @@ shared state=<state> last_published=<time> last_applied=<time> diverged_refs=<re
 ```
 
 `clean`, `pending`, `publishing` and `failing` have the meaning that they have for a workspace. While no workspace is held, nothing waits to be published and the state is `clean`; the unpublished areas tell what only this host has. If the Space is not attached, it reports a retained store and, from `store.json`, whether that may hold unflushed edits. This needs no running daemon.
+
+While the Space is attached under a live grant, a line shows what the grant allows (`shared-write` or its workspaces), its role and when it ends. `Status` carries that `SpaceGrant` as `grant`, and `--json` has its `role`, `workspaces`, `shared_write`, `site`, `issued_at` and `expires_at`, or `null` without one.
 
 Then it prints one line for each source of chunks with its site, strategy, running attempts, hits, misses, failures, hedge wins and latency, and one with the site of the host, the reads that a rule has blocked, and the state of the chunk cache. `--json` has the same as `hydration` ([`HydrationStatus`](canonical-types.schema.json)), which is `null` if the daemon does not run or has had no grant since it started. A suspended Space has no sources.
 
@@ -179,7 +184,7 @@ The worker answers each request as follows. A request that cannot be carried out
 
 These commands need the root key, so only someone who can unlock the Space's `KeyEnvelope` can run them. They use `kleya-spaced worker`, and the Space need not be mounted.
 
-**`kleya space members <name>`** lists the live members, at most `ACCESS_MEMBERS_MAX` and then the total: endpoint ID, paired Node if this host has one, role, workspaces, expiry and whether it has the current keys. A member is found by the live grant in its `PeerPresence` or in a lease that it holds. A host that unmounted cleanly is not listed. With `--json`, stdout carries a `CliEnvelope` whose items are `SpaceMember`. If a record that may belong to a live member could not be read, stderr names it with the reason (`unreadable` or `unknown-key`, see below) and the command exits `1`.
+**`kleya space members <name>`** lists the live members, at most `ACCESS_MEMBERS_MAX` and then the total: endpoint ID, paired Node if this host has one, role, workspaces (`shared-write` for a writer that is not limited to any), expiry and whether it has the current keys. A member is found by the live grant in its `PeerPresence` or in a lease that it holds. A host that unmounted cleanly is not listed. With `--json`, stdout carries a `CliEnvelope` whose items are `SpaceMember`. If a record that may belong to a live member could not be read, stderr names it with the reason (`unreadable` or `unknown-key`, see below) and the command exits `1`.
 
 **`kleya space revoke <name>`** ends all grants of one member. `--node` takes the endpoint from the `HostBinding`, whether `paired` or `revoked`. `--member` takes any endpoint ID, listed or not. `kleya node revoke` can do the same for all Spaces of a Node (see [Spaces of the Node](../../cli/specs/01-command-tree.md#spaces-of-the-node)). **`kleya space rotate-keys <name>`** does the same without naming a member. It is for the case where a grant has expired and the former member may still read the bucket.
 

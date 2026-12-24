@@ -534,10 +534,12 @@ async fn attaching_a_held_workspace_keeps_its_tree_and_records_the_new_mode() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_workspace_outside_the_new_grant_is_read_only_and_keeps_its_edits() {
+async fn a_workspace_outside_the_new_grant_is_stored_and_read_only() {
     let node = Node::new().await;
     let (t, daemon) = mounted(0xBD, &node).await;
     t.write(&daemon, "edit.txt", b"1").await;
+    // The kernel would write this back only after the workspace has become read-only.
+    node.mounts.leave_dirty("agent-1", "dirty.txt", b"2");
     let narrow = build_custom_attach_request(
         &t.auth,
         &t.enroll(&daemon).await,
@@ -548,6 +550,16 @@ async fn a_workspace_outside_the_new_grant_is_read_only_and_keeps_its_edits() {
     );
     assert_eq!(send(&daemon, &narrow).await, SpaceIpcResponse::Ok);
     assert_eq!(status(&daemon).await, (true, vec!["agent-1".into()]));
+    let ipc_version = IPC_VERSION_V1;
+    let answer = send(&daemon, &SpaceIpcRequest::Status { ipc_version }).await;
+    let SpaceIpcResponse::Status { durability, .. } = answer else {
+        panic!("expected a status, got {answer:?}");
+    };
+    let [held] = &durability.unwrap().workspaces[..] else {
+        panic!("one workspace is held");
+    };
+    assert!(!held.has_unflushed_edits(), "{held:?}");
+    assert!(t.has_file(&daemon, "dirty.txt").await);
     let vfs = daemon.daemon().vfs().await.unwrap();
     let dir = vfs.lookup_rel_path("ws/agent-1").unwrap().unwrap();
     let how = CreateHow3::Unchecked(SAttr3::default());
@@ -555,14 +567,12 @@ async fn a_workspace_outside_the_new_grant_is_read_only_and_keeps_its_edits() {
     assert_eq!(created.unwrap_err().0, NfsStat3::RoFs);
     drop(vfs);
     refusal(t.sign(&daemon, b"tree 0\n").await);
-    let reason = refusal(unmount(&daemon, false, false).await);
-    assert!(reason.contains("agent-1") && reason.contains("no longer mounted"));
 
     assert_eq!(t.attach_space(&daemon).await, SpaceIpcResponse::Ok);
-    t.write(&daemon, "more.txt", b"2").await;
+    t.write(&daemon, "more.txt", b"3").await;
     assert_eq!(unmount(&daemon, false, false).await, unmounted_clean());
     daemon.wait().await.unwrap();
-    let files = ["edit.txt", "more.txt"];
+    let files = ["dirty.txt", "edit.txt", "more.txt"];
     assert_eq!(stored_files(&t, &files).await, files);
     node.kleyad.stop().await;
 }

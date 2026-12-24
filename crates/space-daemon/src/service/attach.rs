@@ -102,6 +102,18 @@ impl SpaceDaemon {
         let (mountpoint, workspace) = (request.mountpoint.clone(), request.workspace.clone());
         let lease_mode = request.lease_mode;
         let access = self.open_access(request).await?;
+        self.store_left_out(&access.grant).await?;
+        Box::pin(self.use_access(access, mountpoint, workspace, lease_mode)).await
+    }
+
+    /// Replace what this daemon holds of the Space by `access`, mount it and attach `workspace`.
+    async fn use_access(
+        &self,
+        access: Access,
+        mountpoint: Option<PathBuf>,
+        workspace: Option<WorkspaceName>,
+        lease_mode: Option<LeaseMode>,
+    ) -> Result<SpaceIpcResponse> {
         let now = self.options.clock.now_unix();
         let mut guard = self.state.lock().await;
         let state = &mut *guard;

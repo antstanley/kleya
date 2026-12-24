@@ -415,6 +415,9 @@ impl SpaceDaemon {
     async fn store_and_release(&self, goes_on: bool) -> Result<()> {
         // The note that says so may be deleted with the local store.
         self.claims.settle().await;
+        if let Err(err) = self.leave_left_out().await {
+            warn!(error = %err, "workspaces that the grant does not permit are not given up");
+        }
         let (mut first_error, workspaces) = {
             let mut state = self.state.lock().await;
             let SpaceState::Attached(attached) = &mut state.space else {

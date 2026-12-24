@@ -3,7 +3,7 @@
 use super::*;
 
 impl Host {
-    async fn unmount(&self, force: bool) -> SpaceIpcResponse {
+    pub(super) async fn unmount(&self, force: bool) -> SpaceIpcResponse {
         self.ipc(SpaceIpcRequest::Unmount {
             ipc_version: IPC_VERSION_V1,
             force,

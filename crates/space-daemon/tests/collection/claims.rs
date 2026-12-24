@@ -65,11 +65,11 @@ async fn create_as(host: &Host, name: &str, how: CreateHow3) -> Outcome<u64> {
 }
 
 /// Claim `name` as `open` with `O_CREAT | O_EXCL` does.
-async fn claim(host: &Host, name: &str) -> Outcome<u64> {
+pub(super) async fn claim(host: &Host, name: &str) -> Outcome<u64> {
     create_as(host, name, CreateHow3::Exclusive(verifier())).await
 }
 
-async fn release(host: &Host, name: &str) -> Outcome<()> {
+pub(super) async fn release(host: &Host, name: &str) -> Outcome<()> {
     let vfs = vfs(host).await;
     let dir = claims_dir(&vfs);
     let removed = vfs.remove(dir, name).await;
@@ -91,7 +91,7 @@ async fn shown(host: &Host, name: &str) -> Option<Vec<u8>> {
 }
 
 /// Names in `shared/claims/` as `host` shows them.
-async fn listed(host: &Host) -> Vec<String> {
+pub(super) async fn listed(host: &Host) -> Vec<String> {
     let vfs = vfs(host).await;
     let listed = vfs.readdir(claims_dir(&vfs), 0).unwrap();
     let names = listed.entries.into_iter().map(|entry| entry.name);
@@ -100,12 +100,12 @@ async fn listed(host: &Host) -> Vec<String> {
     names
 }
 
-async fn look(host: &Host) {
+pub(super) async fn look(host: &Host) {
     Box::pin(host.daemon().daemon().poll_claims()).await;
 }
 
 /// Attach the Space on `host` with a grant for `workspaces` that ends after `seconds`.
-async fn grant(host: &Host, workspaces: &[&str], seconds: u64) {
+pub(super) async fn grant(host: &Host, workspaces: &[&str], seconds: u64) {
     let ipc_version = IPC_VERSION_V1;
     let enroll = host.ipc(SpaceIpcRequest::EnrollInfo { ipc_version }).await;
     let now = host.lab.clock.now_unix();
