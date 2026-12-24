@@ -1023,7 +1023,7 @@
       "properties": {
         "workspace": { "$ref": "#/$defs/WorkspaceName" },
         "state": {
-          "enum": ["clean", "pending", "flushing", "failing", "paused", "fenced", "suspended"]
+          "enum": ["clean", "pending", "failing", "fenced", "suspended"]
         },
         "unflushed_files": {
           "type": "integer",

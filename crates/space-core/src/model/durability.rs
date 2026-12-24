@@ -51,12 +51,8 @@ pub enum WorkspaceFlushState {
     Clean,
     /// There are edits that no confirmed snapshot contains.
     Pending,
-    /// A snapshot with the edits is being stored.
-    Flushing,
     /// The last flush failed. The edits are kept.
     Failing,
-    /// Read-only, because the lease could not be checked for too long.
-    Paused,
     /// Another host has taken the workspace. Its former edits here are quarantined.
     Fenced,
     /// The edits wait for a grant.
@@ -68,9 +64,7 @@ impl std::fmt::Display for WorkspaceFlushState {
         f.write_str(match self {
             Self::Clean => "clean",
             Self::Pending => "pending",
-            Self::Flushing => "flushing",
             Self::Failing => "failing",
-            Self::Paused => "paused",
             Self::Fenced => "fenced",
             Self::Suspended => "suspended",
         })
@@ -105,9 +99,7 @@ impl WorkspaceDurability {
         match self.state {
             WorkspaceFlushState::Clean | WorkspaceFlushState::Fenced => false,
             WorkspaceFlushState::Pending
-            | WorkspaceFlushState::Flushing
             | WorkspaceFlushState::Failing
-            | WorkspaceFlushState::Paused
             | WorkspaceFlushState::Suspended => true,
         }
     }
@@ -254,6 +246,27 @@ mod tests {
     }
 
     #[test]
+    fn states_and_areas_are_shown_as_they_are_sent() {
+        for state in [
+            WorkspaceFlushState::Clean,
+            WorkspaceFlushState::Pending,
+            WorkspaceFlushState::Failing,
+            WorkspaceFlushState::Fenced,
+            WorkspaceFlushState::Suspended,
+        ] {
+            assert_eq!(serde_json::to_value(state).unwrap(), state.to_string());
+        }
+        for (area, name) in [
+            (UnpublishedArea::Repo, "repo"),
+            (UnpublishedArea::Artifacts, "artifacts"),
+            (UnpublishedArea::Shared, "shared"),
+        ] {
+            assert_eq!(serde_json::to_value(area).unwrap(), name);
+            assert_eq!(area.dir(), format!("{name}/"));
+        }
+    }
+
+    #[test]
     fn every_store_has_its_own_salt() {
         let (first, second) = (record(), record());
         assert_ne!(first.salt().unwrap(), second.salt().unwrap());
@@ -304,7 +317,7 @@ mod tests {
 
     #[test]
     fn only_some_states_mean_that_edits_are_here_alone() {
-        use WorkspaceFlushState::{Clean, Failing, Fenced, Flushing, Paused, Pending, Suspended};
+        use WorkspaceFlushState::{Clean, Failing, Fenced, Pending, Suspended};
         let status = |state| WorkspaceDurability {
             workspace: WorkspaceName::new("main").unwrap(),
             state,
@@ -316,7 +329,7 @@ mod tests {
         for state in [Clean, Fenced] {
             assert!(!status(state).has_unflushed_edits(), "{state}");
         }
-        for state in [Pending, Flushing, Failing, Paused, Suspended] {
+        for state in [Pending, Failing, Suspended] {
             assert!(status(state).has_unflushed_edits(), "{state}");
         }
     }
