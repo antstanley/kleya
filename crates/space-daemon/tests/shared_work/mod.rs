@@ -5,6 +5,7 @@
 #![cfg(any(target_os = "linux", target_os = "macos"))]
 
 mod following;
+mod moves;
 
 use super::{
     build_custom_attach_request, daemon_options,

@@ -21,6 +21,7 @@ use crate::{
     limits::{LINKED_DEPTH_MAX, LINKED_FILES_MAX},
     merkle::SnapshotBundle,
     model::{Blake3Digest, InodeEntry, InodePayload, WorkspaceName},
+    slices::CONTRIBUTED_ARTIFACTS,
 };
 use base64::{engine::general_purpose::STANDARD as B64, Engine as _};
 use std::collections::{BTreeMap, BTreeSet};
@@ -37,6 +38,8 @@ pub const LINKED_ARTIFACTS: &str = "artifacts";
 pub const LINKED_REFS: &str = ".git/packed-refs";
 /// Name below `refs/remotes/space/<ws>/` of the workspace's current commit.
 const SHOWN_HEAD: &str = "head";
+/// Where `jj` names each of its commits, so that Git does not delete it: `refs/jj/keep/<commit>`.
+const JJ_KEPT: &str = "refs/jj/keep/";
 
 /// A contributed Git pack.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -120,6 +123,33 @@ impl SnapshotBundle {
         Ok(files)
     }
 
+    /// The files below `root`, the root of `artifacts/`, that another host may have as well.
+    ///
+    /// The directory in which hosts show the artifacts of others is not one of them.
+    pub fn artifact_files(&self, root: &Blake3Digest) -> Result<Vec<(String, &InodeEntry)>> {
+        let shown = CONTRIBUTED_ARTIFACTS.rsplit_once('/').map_or("", |it| it.1);
+        let is_shown = |path: &str| path.split('/').next() == Some(shown);
+        let mut files = self.files_below(root)?;
+        files.retain(|(path, entry)| is_file(entry) && !is_shown(path));
+        Ok(files)
+    }
+
+    /// The files below `root`, the root of `worktree/`, that the next holder of `workspace` may
+    /// have. Git follows links and runs programs that it finds in some others.
+    pub fn worktree_files(
+        &self,
+        workspace: &WorkspaceName,
+        root: &Blake3Digest,
+    ) -> Result<Vec<(String, &InodeEntry)>> {
+        let is_state = |path: &str| {
+            let path = classify_repo_path(&format!(".git/worktrees/{workspace}/{path}"));
+            matches!(path, RepoPath::Worktree { .. })
+        };
+        let mut files = self.files_below(root)?;
+        files.retain(|(path, entry)| is_file(entry) && is_state(path));
+        Ok(files)
+    }
+
     /// The usable parts of the linked tree. Whatever else is in it is left out.
     pub fn linked_files(&self) -> Result<LinkedFiles<'_>> {
         let mut linked = LinkedFiles::default();
@@ -191,9 +221,12 @@ impl<'a> LinkedFiles<'a> {
 pub struct ContributedBranches {
     /// Branches by their full name.
     pub branches: BTreeMap<RefName, Oid>,
+    /// Refs that `jj` has set to keep its commits. Its operations name commits that no branch
+    /// leads to, and without all of them `jj` cannot open the repository.
+    pub kept: BTreeMap<RefName, Oid>,
     /// Refs that stay on this host: tags, a stash, other refs, and branches whose name is taken by
-    /// the workspace's current commit. What a fetch or `jj` can make again is not listed: copies
-    /// of the refs of a Git remote, and the marks that `jj` sets on its commits.
+    /// the workspace's current commit. What a fetch or `jj` can make again is not listed, such as
+    /// copies of the refs of a Git remote.
     pub left_out: BTreeSet<String>,
 }
 
@@ -249,9 +282,13 @@ pub fn contributed_branches(files: &RefFiles) -> ContributedBranches {
     };
     for (name, value) in &files.refs {
         let branch = name.branch().filter(|branch| !is_taken(branch));
+        let kept = name.as_str().strip_prefix(JJ_KEPT);
         match (branch, resolve(&files.refs, value)) {
             (Some(_), Some(oid)) => {
                 found.branches.insert(name.clone(), oid);
+            }
+            (None, Some(oid)) if kept.is_some_and(|commit| *commit == oid.to_string()) => {
+                found.kept.insert(name.clone(), oid);
             }
             _ if can_be_made_again(name.as_str()) => {}
             _ => {
@@ -263,6 +300,7 @@ pub fn contributed_branches(files: &RefFiles) -> ContributedBranches {
     found.left_out.extend(skipped);
     found.left_out.extend(files.unreadable.iter().cloned());
     assert!(found.branches.keys().all(|name| name.branch().is_some()));
+    assert!(found.kept.keys().all(|name| name.branch().is_none()));
     found
 }
 

@@ -1,7 +1,7 @@
 //! Shows what another host contributes: objects first, and then the names that lead to them.
 
 use super::{objects::ObjectCheck, tools::RepoTools};
-use crate::snapshot_sync::stage_tree;
+use crate::snapshot_sync::stage_files;
 use space_core::{
     limits::{
         CONTRIBUTED_OBJECT_MEMORY_BYTES, LOCAL_EXTENT_BYTES, REPO_FILE_BYTES_MAX,
@@ -10,9 +10,10 @@ use space_core::{
     merkle::SnapshotBundle,
     model::{Blake3Digest, ChunkRef, InodeEntry, InodePayload, WorkspaceName},
     shared::{
-        contributed_branches, pack_objects, read_refs, shown_refs, Branches, ContributedPack,
-        LinkedFiles, Oid, RefName, MANAGED_REMOTE,
+        contributed_branches, pack_objects, read_refs, shown_refs, Branches, ContributedBranches,
+        ContributedPack, LinkedFiles, Oid, RefName, MANAGED_REMOTE,
     },
+    slices::CONTRIBUTED_ARTIFACTS,
     vcs::ensure_managed_git_config,
     Result, SpaceError,
 };
@@ -22,7 +23,11 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     sync::{Arc, Mutex, MutexGuard, PoisonError},
 };
-use tokio::{io::AsyncWriteExt as _, task::JoinSet};
+use tokio::{
+    io::AsyncWriteExt as _,
+    sync::{Mutex as AsyncMutex, OwnedMutexGuard},
+    task::JoinSet,
+};
 use tracing::warn;
 
 /// Objects that are fetched and checked at the same time.
@@ -46,13 +51,29 @@ const NEW_CONFIG: &str = "[core]\n\trepositoryformatversion = 0\n\tfilemode = tr
 /// Each is remembered by its content and that of its index, not by its name: anybody can store
 /// another pack or index under that. Asking takes seconds for a pack of a large repository.
 #[derive(Default)]
-pub struct HeldPacks(Mutex<BTreeSet<PackId>>);
+pub struct HeldPacks {
+    held: Mutex<BTreeSet<PackId>>,
+    /// Held by whoever is adding the pack of that name. What another one has left unfinished can
+    /// be deleted then.
+    turns: Mutex<BTreeMap<String, Arc<AsyncMutex<()>>>>,
+}
 
 type PackId = (Blake3Digest, Option<Blake3Digest>);
 
 impl HeldPacks {
     fn packs(&self) -> MutexGuard<'_, BTreeSet<PackId>> {
-        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+        self.held.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Wait for the turn to add the pack `name`.
+    async fn turn(&self, name: &str) -> OwnedMutexGuard<()> {
+        let turn = {
+            let mut turns = self.turns.lock().unwrap_or_else(PoisonError::into_inner);
+            // Nobody waits for a turn that only this list knows.
+            turns.retain(|_, turn| Arc::strong_count(turn) > 1);
+            Arc::clone(turns.entry(name.to_owned()).or_default())
+        };
+        turn.lock_owned().await
     }
 
     /// Ask about the packs of a contribution again.
@@ -99,7 +120,7 @@ pub struct Offered {
     /// The current commit of the workspace.
     pub head: Option<Oid>,
     /// Its branches, or `None` if the workspace carries none.
-    pub branches: Option<Branches>,
+    pub branches: Option<ContributedBranches>,
     /// Why some of the objects are not here.
     pub problem: Option<String>,
     /// Whether large ones were left.
@@ -281,7 +302,7 @@ impl Applier {
             let stored = Stored::of(bundle, entry)?;
             let content = self.content(&stored, SHARED_REFS_BYTES_MAX).await?;
             let refs = read_refs(Some(&content), [])?;
-            branches = Some(contributed_branches(&refs).branches);
+            branches = Some(contributed_branches(&refs));
         }
         Ok(Offered {
             head: linked.head,
@@ -446,14 +467,38 @@ impl Applier {
         let checksum = end.last_chunk().copied();
         let checksum = checksum.ok_or_else(|| refused("it is too short"))?;
         let expected = Oid::from_bytes(checksum)?.to_string();
+        let mut begin = inline_bytes(&stored.payload)?;
+        if let Some(first) = chunks.first() {
+            begin = self.chunk(first).await?.to_vec();
+        }
+        let _turn = self.held_packs.turn(&expected).await;
         self.vfs.expect_pack(&expected);
+        // What was begun before the daemon or the mount was stopped is of no use.
+        self.drop_unfinished(&begin).await?;
+        let added = self.feed_pack(&begin, &chunks).await;
+        if !matches!(added, Ok(Ok(_))) {
+            self.drop_unfinished(&begin).await?;
+        }
+        let added = added?.map_err(|reason| refused(&reason))?;
+        if added != expected {
+            return Err(refused("its name does not follow from its content"));
+        }
+        self.blocking(move |vfs| mark_pack(vfs, &expected)).await
+    }
+
+    /// Give a pack to Git: `begin`, and then all `chunks` but the first. Returns its name, or why
+    /// Git refuses it.
+    async fn feed_pack(
+        &self,
+        begin: &[u8],
+        chunks: &[Blake3Digest],
+    ) -> Result<std::result::Result<String, String>> {
         let not_fetched = Mutex::new(None);
-        let first = inline_bytes(&stored.payload)?;
-        let (failure, begin, all) = (&not_fetched, &first, &chunks);
+        let failure = &not_fetched;
         let added = self.tools.index_pack(|mut stdin| async move {
             stdin.write_all(begin).await?;
-            for (at, digest) in all.iter().enumerate() {
-                let ahead = all.iter().skip(at + 1).take(CHUNKS_AHEAD);
+            for (at, digest) in chunks.iter().enumerate().skip(1) {
+                let ahead = chunks.iter().skip(at + 1).take(CHUNKS_AHEAD);
                 self.vfs
                     .flights()
                     .prefetch(&ahead.copied().collect::<Vec<_>>());
@@ -470,28 +515,25 @@ impl Applier {
         });
         let added = added.await;
         let not_fetched = not_fetched.into_inner();
-        if let Some(err) = not_fetched.unwrap_or_else(PoisonError::into_inner) {
-            return Err(err);
+        match not_fetched.unwrap_or_else(PoisonError::into_inner) {
+            Some(err) => Err(err),
+            None => added,
         }
-        let added = added.map_err(|err| refused(&err.to_string()))?;
-        if added != expected {
-            return Err(refused("its name does not follow from its content"));
-        }
-        self.blocking(move |vfs| mark_pack(vfs, &expected)).await
+    }
+
+    async fn drop_unfinished(&self, begin: &[u8]) -> Result<()> {
+        let begin = begin.to_vec();
+        let dropped = self.blocking(move |vfs| vfs.drop_unfinished_packs(&begin));
+        dropped.await.map(drop)
     }
 
     /// Of `refs`, those whose commits are here with everything that they lead to.
     pub async fn complete(&self, refs: Branches) -> Result<(Branches, BTreeSet<RefName>)> {
-        let tips: BTreeSet<Oid> = refs.values().copied().collect();
-        if tips.is_empty() || self.tools.are_complete(&tips).await? {
+        if refs.is_empty() {
             return Ok((refs, BTreeSet::new()));
         }
-        let mut complete = BTreeSet::new();
-        for tip in tips {
-            if self.tools.are_complete(&[tip].into()).await? {
-                complete.insert(tip);
-            }
-        }
+        let tips = refs.values().copied().collect();
+        let complete = self.tools.complete_ones(tips).await?;
         let (refs, rest): (Branches, Branches) = refs
             .into_iter()
             .partition(|(_, oid)| complete.contains(oid));
@@ -507,16 +549,19 @@ impl Applier {
         linked: &LinkedFiles<'_>,
         (name, record): (String, Vec<u8>),
     ) -> Result<Shown> {
-        let offered = match bundle {
+        let mut offered = match bundle {
             Some(bundle) => self.install(bundle, linked, Large::Leave).await?,
             None => Offered::default(),
         };
-        let branches = offered.branches.unwrap_or_default();
+        let branches = offered.branches.unwrap_or_default().branches;
         let (shown, _) = shown_refs(workspace, offered.head, &branches);
         let (shown, incomplete) = self.complete(shown).await?;
-        let artifacts = bundle.zip(linked.artifacts);
-        let artifacts = artifacts.map(|(bundle, root)| stage_tree(bundle, &root));
-        let artifacts = artifacts.transpose()?;
+        // Outside is why they cannot be used. Those that are shown stay then.
+        let artifacts = bundle.zip(linked.artifacts).map(|(bundle, root)| {
+            let files = bundle.artifact_files(&root)?;
+            stage_files(bundle, &files)
+        });
+        let artifacts = note_refusal(artifacts.transpose(), "artifacts", &mut offered.problem)?;
         let lacks_large = offered.lacks_large;
         if !incomplete.is_empty() && !lacks_large {
             // Git may have deleted objects that were here.
@@ -533,10 +578,13 @@ impl Applier {
                 if !show_refs(change, &workspace, &shown, &incomplete)? {
                     return Ok(None);
                 }
-                let place = format!("{}/{workspace}", space_core::slices::CONTRIBUTED_ARTIFACTS);
-                change.remove(&place)?;
-                if let Some(artifacts) = artifacts {
-                    change.put(&place, artifacts)?;
+                let place = format!("{CONTRIBUTED_ARTIFACTS}/{workspace}");
+                match artifacts {
+                    Some(Some(artifacts)) => change.put(&place, artifacts)?,
+                    Some(None) => {
+                        change.remove(&place)?;
+                    }
+                    None => {}
                 }
                 if is_done {
                     change.put_meta(&name, &record)?;
@@ -766,9 +814,93 @@ pub(super) fn change_refs(
     Ok(())
 }
 
+/// Add `refs` to the list `packed-refs`, which nothing has locked, in place of those with the same
+/// names there. Thousands of files would take longer to write and to read.
+pub(super) fn pack_refs(change: &mut SharedChange<'_>, refs: &Branches) -> Result<()> {
+    if refs.is_empty() {
+        return Ok(());
+    }
+    let path = format!("{GIT_DIR}/packed-refs");
+    let packed = change.read(&path)?.unwrap_or_default();
+    let packed = with_refs(&packed, refs);
+    change.put(&path, Staged::local(FILE_MODE, packed))
+}
+
+/// The list `packed` with `refs`, which name no tags, in the order that its first line promises.
+fn with_refs(packed: &[u8], refs: &Branches) -> Vec<u8> {
+    let mut header = b"# pack-refs with: peeled fully-peeled sorted \n".to_vec();
+    // The lines of each ref by its name: Git searches the list by the order of its bytes.
+    let mut lines: BTreeMap<Vec<u8>, Vec<u8>> = BTreeMap::new();
+    let mut last = None;
+    for line in packed.split_inclusive(|byte| *byte == b'\n') {
+        if line.starts_with(b"#") {
+            header = line.to_vec();
+            continue;
+        }
+        if !line.starts_with(b"^") {
+            let name = line.trim_ascii_end().splitn(2, |byte| *byte == b' ').nth(1);
+            last = name.map(<[u8]>::to_vec);
+        }
+        if let Some(name) = &last {
+            lines
+                .entry(name.clone())
+                .or_default()
+                .extend_from_slice(line);
+        }
+    }
+    for (name, oid) in refs {
+        let line = format!("{oid} {name}\n").into_bytes();
+        lines.insert(name.as_str().into(), line);
+    }
+    lines.into_values().fold(header, |mut list, line| {
+        list.extend(line);
+        list
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn refs_are_added_to_the_list_where_git_looks_for_them() {
+        let oid = |first: u8| Oid::from_bytes([first; 20]).unwrap();
+        let refs = |names: &[(&str, u8)]| -> Branches {
+            let names = names.iter();
+            names
+                .map(|(name, first)| (RefName::new(*name).unwrap(), oid(*first)))
+                .collect()
+        };
+        let packed = format!(
+            "# pack-refs with: peeled fully-peeled sorted \n{} refs/heads/main\n\
+             {} refs/tags/v1\n^{}\n",
+            oid(1),
+            oid(2),
+            oid(3)
+        );
+        let added = refs(&[("refs/jj/keep/b", 5), ("refs/jj/keep/a", 4)]);
+        let expected = format!(
+            "# pack-refs with: peeled fully-peeled sorted \n{} refs/heads/main\n\
+             {} refs/jj/keep/a\n{} refs/jj/keep/b\n{} refs/tags/v1\n^{}\n",
+            oid(1),
+            oid(4),
+            oid(5),
+            oid(2),
+            oid(3)
+        );
+        let listed = with_refs(packed.as_bytes(), &added);
+        assert_eq!(String::from_utf8(listed.clone()).unwrap(), expected);
+        assert_eq!(with_refs(&listed, &added), listed);
+        // A tag that is replaced leaves nothing of the old one.
+        let listed = with_refs(&listed, &refs(&[("refs/tags/v1", 6)]));
+        assert!(!String::from_utf8(listed).unwrap().contains('^'));
+        let listed = with_refs(b"", &refs(&[("refs/jj/keep/a", 4)]));
+        let expected = format!(
+            "# pack-refs with: peeled fully-peeled sorted \n{} refs/jj/keep/a\n",
+            oid(4)
+        );
+        assert_eq!(String::from_utf8(listed).unwrap(), expected);
+    }
 
     #[test]
     fn a_packed_ref_is_removed_with_what_it_points_to() {

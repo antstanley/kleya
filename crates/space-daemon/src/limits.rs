@@ -100,9 +100,13 @@ pub const GIT_TIMEOUT: Duration = Duration::from_secs(15);
 /// Deadline of a command that walks the repository, or adds a pack to it.
 pub const REPO_TOOL_TIMEOUT: Duration = Duration::from_secs(600);
 
-/// Deadline of the commands that find out what a snapshot contributes. The files of the workspace
-/// wait for them, and without an answer more objects are stored than necessary.
+/// Time for all commands together that find out what a snapshot contributes. The files of the
+/// workspace wait for them, and without an answer more objects are stored than necessary.
 pub const CONTRIBUTION_TOOL_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// How often Git is asked at most to find out which refs of one contribution lead to a commit that
+/// is missing. The refs that are left then count as such.
+pub const CONNECTIVITY_CHECKS_MAX: usize = 1_024;
 
 /// Concurrent operations of `jj` that a snapshot can contribute.
 pub const JJ_HEADS_MAX: usize = 16;

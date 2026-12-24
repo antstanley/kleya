@@ -24,9 +24,39 @@ pub fn stage_bundle(bundle: &SnapshotBundle) -> Result<Staged> {
     stage_dir(bundle, &bundle.header.root_tree, WORKSPACE_DIR_MODE, 0)
 }
 
-/// Stage the directory `root` of a verified snapshot.
-pub fn stage_tree(bundle: &SnapshotBundle, root: &Blake3Digest) -> Result<Staged> {
-    stage_dir(bundle, root, WORKSPACE_DIR_MODE, 0)
+/// Files by their name, and directories of them.
+#[derive(Default)]
+struct Nest<'a> {
+    dirs: BTreeMap<&'a str, Nest<'a>>,
+    files: BTreeMap<String, Staged>,
+}
+
+impl<'a> Nest<'a> {
+    fn put(&mut self, path: &'a str, file: Staged) {
+        match path.split_once('/') {
+            Some((dir, rest)) => self.dirs.entry(dir).or_default().put(rest, file),
+            None => {
+                self.files.insert(path.to_owned(), file);
+            }
+        }
+    }
+
+    fn stage(self) -> Staged {
+        let mut entries = self.files;
+        for (name, dir) in self.dirs {
+            entries.insert(name.to_owned(), dir.stage());
+        }
+        Staged::dir(WORKSPACE_DIR_MODE, entries)
+    }
+}
+
+/// Stage `files` of a verified snapshot, given by path, in the directories that they need.
+pub fn stage_files(bundle: &SnapshotBundle, files: &[(String, &InodeEntry)]) -> Result<Staged> {
+    let mut root = Nest::default();
+    for (path, entry) in files {
+        root.put(path, stage_file(bundle, entry)?);
+    }
+    Ok(root.stage())
 }
 
 /// Stage a file or symbolic link of a verified snapshot.

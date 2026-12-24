@@ -181,7 +181,7 @@ impl AttachedSpace {
         Ok(FlushJob {
             mounted_at: self.mounted_at(),
             // The last one goes on until the new one has taken over.
-            carries_areas: is_contributor || edits.contributor() == Some(workspace),
+            carries_areas: is_contributor || edits.holds_areas(workspace),
             is_contributor,
             workspace: workspace.clone(),
             config: self.config.clone(),
@@ -481,8 +481,10 @@ impl SpaceDaemon {
     fn linked_job(&self, job: &FlushJob, unrestored: Option<Unrestored>) -> LinkedJob {
         let mounted_at = job.mounted_at.clone();
         let in_use = Arc::clone(&self.contributions.in_use);
+        let until = Instant::now() + CONTRIBUTION_TOOL_TIMEOUT;
+        let tools = |at| RepoTools::new(at, CONTRIBUTION_TOOL_TIMEOUT, in_use).until(until);
         LinkedJob {
-            tools: mounted_at.map(|at| RepoTools::new(at, CONTRIBUTION_TOOL_TIMEOUT, in_use)),
+            tools: mounted_at.map(tools),
             reader: Arc::clone(&self.repo_reader),
             with_areas: job.carries_areas,
             source: match unrestored {

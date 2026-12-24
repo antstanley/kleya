@@ -181,13 +181,15 @@ fn a_tree_that_repeats_itself_ends_at_a_limit() {
 fn branches_are_contributed_and_what_stays_is_named() {
     let packed = format!(
         "{} refs/heads/feat/x\n{} refs/heads/head\n{} refs/heads/head/x\n{} refs/heads/main\n\
-         {} refs/jj/keep/1\n{} refs/notes/a\n{} refs/remotes/origin/main\n{} refs/stash\n\
-         {} refs/tags/v1\n",
+         {} refs/jj/keep/1\n{} refs/jj/keep/{}\n{} refs/notes/a\n{} refs/remotes/origin/main\n\
+         {} refs/stash\n{} refs/tags/v1\n",
         oid(1),
         oid(2),
         oid(2),
         oid(3),
         oid(4),
+        oid(9),
+        oid(9),
         oid(5),
         oid(6),
         oid(7),
@@ -213,10 +215,62 @@ fn branches_are_contributed_and_what_stays_is_named() {
         "refs/tags/v1",
     ];
     assert_eq!(found.left_out, left_out.map(String::from).into());
+    // A mark of `jj` has the name of its commit.
+    let mark = RefName::new(format!("refs/jj/keep/{}", oid(9))).unwrap();
+    assert_eq!(found.kept, BTreeMap::from([(mark, oid(9))]));
 
-    let encoded = encode_branches(&found.branches).unwrap();
+    let mut all = found.branches.clone();
+    all.extend(found.kept.clone());
+    let encoded = encode_branches(&all).unwrap();
     let read = read_refs(Some(encoded.as_bytes()), []).unwrap();
-    assert_eq!(contributed_branches(&read).branches, found.branches);
+    let read = contributed_branches(&read);
+    assert_eq!((read.branches, read.kept), (found.branches, found.kept));
+}
+
+#[test]
+fn only_state_of_the_worktree_and_artifacts_get_out_of_a_linked_tree() {
+    let files = [
+        ("worktree/HEAD", "ref: refs/heads/main"),
+        ("worktree/HEAD.lock", ""),
+        ("worktree/logs/HEAD", "moves"),
+        ("worktree/config.worktree", "[core] fsmonitor = run-me"),
+        ("worktree/modules/lib/hooks/post-checkout", "run me"),
+        ("worktree/gitdir", "elsewhere"),
+        ("artifacts/plan.md", "a plan"),
+        ("artifacts/.ws/agent-2/plan.md", "a plan of somebody else"),
+        ("artifacts/a/.ws/plan.md", "a plan in an odd place"),
+    ];
+    let mut bundle = bundle(Some(&files));
+    let link = InodeEntry {
+        name: "link".into(),
+        mode: 0o777,
+        mtime_ns: 0,
+        size: 4,
+        payload: InodePayload::Symlink {
+            target: "/etc".into(),
+        },
+    };
+    let names = |files: Result<Vec<(String, &InodeEntry)>>| {
+        let files = files.unwrap().into_iter();
+        files.map(|(path, _)| path).collect::<Vec<_>>()
+    };
+    for root in ["worktree", "artifacts"] {
+        let linked = bundle.linked_files().unwrap();
+        let root = match root {
+            "worktree" => linked.worktree.unwrap(),
+            _ => linked.artifacts.unwrap(),
+        };
+        // The digest no longer fits, which does not matter here.
+        let entries = bundle.directories.get_mut(&root).unwrap();
+        entries.push(link.clone());
+        assert!(names(bundle.files_below(&root)).contains(&"link".to_owned()));
+    }
+    let linked = bundle.linked_files().unwrap();
+    let (worktree, artifacts) = (linked.worktree.unwrap(), linked.artifacts.unwrap());
+    let state = bundle.worktree_files(&workspace(), &worktree);
+    assert_eq!(names(state), ["HEAD", "logs/HEAD"]);
+    let artifacts = bundle.artifact_files(&artifacts);
+    assert_eq!(names(artifacts), ["a/.ws/plan.md", "plan.md"]);
 }
 
 #[test]

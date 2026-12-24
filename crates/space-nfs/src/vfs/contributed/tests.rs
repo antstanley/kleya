@@ -65,6 +65,66 @@ fn unpublished(vfs: &SpaceVfs) -> Vec<UnpublishedArea> {
 }
 
 #[tokio::test]
+async fn a_file_that_goes_leaves_its_other_names() {
+    let dir = tempfile::tempdir().unwrap();
+    let vfs = open(dir.path());
+    let heads = "repo/.git/refs/heads";
+    let put = |change: &mut SharedChange<'_>| {
+        for name in ["main", "feat/x"] {
+            change.put(&format!("{heads}/{name}"), file(name))?;
+        }
+        change.put("repo/.git/refs/tags/notes", file(""))?;
+        Ok(Some(()))
+    };
+    vfs.change_shared(put).unwrap();
+    let kept = ino(&vfs, "repo/.git/refs/tags");
+    for (path, name) in [("main", "one"), ("feat/x", "two")] {
+        let from = ino(&vfs, &format!("{heads}/{path}"));
+        vfs.link(from, kept, name).unwrap();
+    }
+    // One goes by itself, and one with its directory.
+    for path in ["main", "feat"] {
+        let path = format!("{heads}/{path}");
+        let removed = vfs.change_shared(|change| change.remove(&path).map(Some));
+        assert_eq!(removed.unwrap(), Some(true));
+    }
+    assert_eq!(content(&vfs, "repo/.git/refs/tags/one").await, b"main");
+    assert_eq!(content(&vfs, "repo/.git/refs/tags/two").await, b"feat/x");
+}
+
+#[tokio::test]
+async fn only_unfinished_packs_with_the_same_beginning_are_dropped() {
+    let dir = tempfile::tempdir().unwrap();
+    let vfs = open(dir.path());
+    let begin: Vec<u8> = (0..=u8::MAX).cycle().take(1_000).collect();
+    let (whole, other) = ([&begin[..], b"more"].concat(), vec![7; 1_000]);
+    let least = PACK_BEGIN_BYTES_MIN;
+    let files: [(&str, &[u8], bool); 7] = [
+        ("tmp_pack_aaaaaa", &whole, false),
+        ("tmp_pack_bbbbbb", &begin[..least], false),
+        ("tmp_pack_cccccc", &begin[..least + 1], false),
+        ("tmp_pack_dddddd", &begin[..least - 1], true),
+        ("tmp_pack_eeeeee", &other, true),
+        ("tmp_idx_aaaaaa", &whole, true),
+        ("pack-1.pack", &whole, true),
+    ];
+    let path = |name: &str| format!("repo/.git/objects/pack/{name}");
+    let put = |change: &mut SharedChange<'_>| {
+        for (name, data, _) in files {
+            change.put(&path(name), Staged::local(0o444, data.to_vec()))?;
+        }
+        Ok(Some(()))
+    };
+    vfs.change_shared(put).unwrap();
+    assert_eq!(vfs.drop_unfinished_packs(&begin).unwrap(), 3);
+    assert_eq!(vfs.drop_unfinished_packs(&begin).unwrap(), 0);
+    for (name, _, stays) in files {
+        let found = vfs.lookup_rel_path(&path(name)).unwrap();
+        assert_eq!(found.is_some(), stays, "{name}");
+    }
+}
+
+#[tokio::test]
 async fn contributed_objects_can_be_read_and_are_no_edits() {
     let dir = tempfile::tempdir().unwrap();
     let vfs = open(dir.path());

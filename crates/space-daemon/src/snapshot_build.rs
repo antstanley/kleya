@@ -118,7 +118,7 @@ pub enum LinkedSource {
 /// What a snapshot contributes.
 #[derive(Debug, Clone, Default)]
 pub struct Contribution {
-    /// Its branches.
+    /// The branches that it carries, which are none unless it is `with_areas`.
     pub branches: Branches,
     /// Names of what stays on this host.
     pub left_out: BTreeSet<String>,
@@ -289,7 +289,8 @@ async fn store_linked<G: Clone + Send + 'static>(
 /// The linked tree of a snapshot that cannot have the newest one.
 ///
 /// The files of the workspace do not wait for a contribution of this host. So if the previous one
-/// cannot be stored either, there is none until the next snapshot.
+/// is no longer there either, there is none until the next snapshot. If it only cannot be reached,
+/// the snapshot has to wait: it would replace the last one that has the branches.
 async fn older_linked<G>(
     job: &SnapshotJob<G>,
     progress: &mut UploadProgress,
@@ -298,12 +299,26 @@ async fn older_linked<G>(
         return Ok(None);
     }
     match find_previous(job, progress).await {
-        Err(error) if job.linked.source == LinkedSource::Host => {
+        Err(error) if job.linked.source == LinkedSource::Host && is_lost(&error) => {
             warn!(workspace = %job.held.workspace, %error, "the snapshot has no contribution");
             Ok(None)
         }
         found => found,
     }
+}
+
+/// Whether what could not be read will not be there later either.
+const fn is_lost(error: &SpaceError) -> bool {
+    matches!(
+        error,
+        SpaceError::NotFound { .. }
+            | SpaceError::IntegrityMismatch { .. }
+            | SpaceError::Validation { .. }
+            | SpaceError::Serialization { .. }
+            | SpaceError::Compression { .. }
+            | SpaceError::Crypto { .. }
+            | SpaceError::PayloadTooLarge { .. }
+    )
 }
 
 /// Read the linked tree of the snapshot that the lease names, and store what the bucket would lose of it.

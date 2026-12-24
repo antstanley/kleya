@@ -3,7 +3,7 @@
 //! Git does not do this when it reads one, so a wrong one would replace a file in shared history.
 
 use flate2::{Decompress, FlushDecompress, Status};
-use sha1::{Digest as _, Sha1};
+use sha1_checked::{CollisionResult, Digest as _, Sha1};
 use space_core::{limits::FILE_BYTES_MAX, shared::Oid, Result, SpaceError};
 
 /// Longest header, which is the type, a space, the size and a NUL byte.
@@ -113,7 +113,7 @@ impl ObjectCheck {
         if !self.has_ended || self.size != Some(self.len) {
             return Err(damaged("it is not complete"));
         }
-        let actual = Oid::from_bytes(self.hash.finalize().into())?;
+        let actual = name_in(self.hash)?;
         if actual != *oid {
             return Err(SpaceError::IntegrityMismatch {
                 expected: oid.to_string(),
@@ -121,6 +121,15 @@ impl ObjectCheck {
             });
         }
         Ok(())
+    }
+}
+
+/// The name of what was hashed, unless it was made to share that with something else. Git refuses
+/// such an object as well when it receives one.
+fn name_in(hash: Sha1) -> Result<Oid> {
+    match hash.try_finalize() {
+        CollisionResult::Ok(name) => Oid::from_bytes(name.into()),
+        _ => Err(damaged("it was made to share its name with another")),
     }
 }
 
@@ -217,6 +226,29 @@ mod tests {
             for step in [1, case.len().max(1)] {
                 assert!(check(case, step, &name_of(&good)).is_err(), "{number}");
             }
+        }
+    }
+
+    /// The beginning of the first of the two files from <https://shattered.io>, in which they
+    /// differ. All that begins with it has a twin.
+    const SHATTERED: [&str; 8] = [
+        "255044462d312e330a25e2e3cfd30a0a0a312030206f626a0a3c3c2f57696474682032203020522f",
+        "4865696768742033203020522f547970652034203020522f537562747970652035203020522f4669",
+        "6c7465722036203020522f436f6c6f7253706163652037203020522f4c656e677468203820302052",
+        "2f42697473506572436f6d706f6e656e7420383e3e0a73747265616d0affd8fffe00245348412d31",
+        "20697320646561642121212121852fec092339759c39b1a1c63c4c97e1fffe017346dc9166b67e11",
+        "8f029ab621b2560ff9ca67cca8c7f85ba84c79030c2b3de218f86db3a90901d5df45c14f26fedfb3",
+        "dc38e96ac22fe7bd728f0e45bce046d23c570feb141398bb552ef5a0a82be331fea48037b8b5d71f",
+        "0e332edf93ac3500eb4ddc0decc1a864790c782c76215660dd309791d06bd0af3f98cda4bc4629b1",
+    ];
+
+    #[test]
+    fn what_was_made_to_have_a_twin_has_no_name() {
+        let begin = hex::decode(SHATTERED.concat()).unwrap();
+        for (len, is_safe) in [(192, true), (begin.len(), false)] {
+            let mut hash = Sha1::new();
+            hash.update(&begin[..len]);
+            assert_eq!(name_in(hash).is_ok(), is_safe, "{len}");
         }
     }
 

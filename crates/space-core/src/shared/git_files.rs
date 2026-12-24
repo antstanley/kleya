@@ -1,7 +1,10 @@
 //! Which objects the index of a worktree and the index of a pack name.
 
 use super::refs::{Oid, OID_BYTES};
-use crate::error::{Result, SpaceError};
+use crate::{
+    error::{Result, SpaceError},
+    limits::GIT_OID_HEX_LEN,
+};
 use std::collections::BTreeSet;
 
 /// Times, device, inode, mode, owner and size of an entry, which come before its object name.
@@ -95,6 +98,18 @@ pub fn index_objects(content: &[u8]) -> Option<BTreeSet<Oid>> {
     (rest.0.len() == OID_BYTES).then_some(objects)
 }
 
+/// Everything in `content` that looks like the full name of an object.
+///
+/// Git writes such names into many files of a worktree: what is being merged or picked, the steps
+/// of a rebase, where `HEAD` was before.
+#[must_use]
+pub fn named_objects(content: &[u8]) -> BTreeSet<Oid> {
+    let words = content.split(|byte| !byte.is_ascii_hexdigit());
+    let names = words.filter(|word| word.len() == GIT_OID_HEX_LEN);
+    let names = names.filter_map(|name| std::str::from_utf8(name).ok());
+    names.filter_map(|name| Oid::new(name).ok()).collect()
+}
+
 /// Objects in the pack to which the index file `content` belongs, in order.
 pub fn pack_objects(content: &[u8]) -> Result<Vec<Oid>> {
     let read = || {
@@ -116,6 +131,19 @@ pub fn pack_objects(content: &[u8]) -> Result<Vec<Oid>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn names_of_objects_are_found_between_other_text() {
+        let name = |first: u8| oid(&object(first)).unwrap();
+        let (one, two) = (name(1), name(2));
+        let zero = "0".repeat(GIT_OID_HEX_LEN);
+        let text = format!("{zero} {one} Kleya <k@example.com> 7\tcommit\npick {two} # x\n{two}a");
+        assert_eq!(named_objects(text.as_bytes()), [one, two].into());
+        let short = &one.to_string()[1..];
+        for none in [short, &format!("{one}0"), &zero, "", "ref: refs/heads/main"] {
+            assert_eq!(named_objects(none.as_bytes()), BTreeSet::new(), "{none}");
+        }
+    }
 
     fn object(first: u8) -> [u8; OID_BYTES] {
         let mut bytes = [7; OID_BYTES];

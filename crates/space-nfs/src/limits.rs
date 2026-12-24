@@ -95,6 +95,9 @@ pub const CACHE_SPACE_POLL_MS: u64 = 10;
 /// Files whose stored content is noted in one transaction after a flush. No name or file can be
 /// changed meanwhile.
 pub const FLUSHED_BATCH_FILES: usize = 256;
+/// Bytes at the beginning of an unfinished Git pack that tell whose it is. The header alone is the
+/// same for many packs.
+pub const PACK_BEGIN_BYTES_MIN: usize = 64;
 /// Files whose local extents one transaction gives up.
 pub const RECLAIM_BATCH_FILES: usize = 64;
 /// Files that are looked at to make space for one change on a full volume.

@@ -47,7 +47,7 @@ pub use contribution::{
     contributed_branches, encode_branches, shown_refs, ContributedBranches, ContributedPack,
     LinkedFiles, LINKED_ARTIFACTS, LINKED_HEAD, LINKED_REFS, LINKED_REPO, LINKED_WORKTREE,
 };
-pub use git_files::{index_objects, pack_objects};
+pub use git_files::{index_objects, named_objects, pack_objects};
 pub use heads::{merge_heads, HeadMerge};
 pub use paths::{merge_paths, PathChange, PathMerge, PathMergeInput, SharedEntry};
 pub use ref_merge::{

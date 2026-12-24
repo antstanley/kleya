@@ -4,7 +4,7 @@
 //! needs, nor the state of the daemon. They run without the config of the user and without hooks,
 //! and see nothing of the environment of the daemon.
 
-use crate::limits::{GIT_TIMEOUT, JJ_VERSION_MIN};
+use crate::limits::{CONNECTIVITY_CHECKS_MAX, GIT_TIMEOUT, JJ_VERSION_MIN};
 use space_core::{
     limits::REPO_TOOL_OUTPUT_BYTES_MAX, model::WorkspaceName, shared::Oid, Result, SpaceError,
 };
@@ -19,7 +19,9 @@ use std::{
 use tokio::{
     io::{AsyncRead, AsyncReadExt as _, AsyncWriteExt as _},
     process::{Child, ChildStdin, Command},
+    runtime::Handle,
     sync::{OwnedRwLockReadGuard, RwLock},
+    time::Instant,
 };
 use tokio_util::sync::CancellationToken;
 
@@ -87,6 +89,8 @@ pub struct RepoTools {
     in_use: Arc<MountUse>,
     /// How long one command may take.
     limit: Duration,
+    /// When the last one has to end.
+    until: Option<Instant>,
 }
 
 /// How a command ended, and what it has printed.
@@ -108,6 +112,36 @@ impl Finished {
 
 fn failed(reason: &str) -> SpaceError {
     SpaceError::Io(std::io::Error::other(reason.to_owned()))
+}
+
+/// Messages of Git that are about this host and not about what it was given. The first ones are
+/// those of the system.
+const HOST_FAILURES: [&str; 13] = [
+    "No space left on device",
+    "Disk quota exceeded",
+    "Input/output error",
+    "Read-only file system",
+    "Permission denied",
+    "Stale file handle",
+    "Too many open files",
+    "Resource temporarily unavailable",
+    "Cannot allocate memory",
+    "ut of memory",
+    "not a git repository",
+    "dubious ownership",
+    "bad config",
+];
+
+/// Whether the failure of a command says something about what it was given. It does not if
+/// something has ended the command, or if this host could not do its part.
+fn is_about_input(finished: &Finished) -> bool {
+    let is_of_host = HOST_FAILURES.iter().any(|of| finished.stderr.contains(of));
+    finished.status.code().is_some() && !is_of_host
+}
+
+/// Whether a command could not be run because its program is not there.
+fn is_not_installed(error: &SpaceError) -> bool {
+    matches!(error, SpaceError::Io(err) if err.kind() == std::io::ErrorKind::NotFound)
 }
 
 /// A command that does what its arguments say, whatever the environment and the user's config.
@@ -163,15 +197,15 @@ async fn finish<F: Future<Output = Result<()>>>(
     let (Some(stdin), Some(stdout), Some(stderr)) = pipes else {
         return Err(failed("a command has no pipes"));
     };
-    let mut output = Vec::new();
     let most = u64::try_from(REPO_TOOL_OUTPUT_BYTES_MAX + 1).unwrap_or(u64::MAX);
-    let mut stdout = stdout.take(most);
-    let (written, read, messages) = tokio::join!(
-        feed(stdin),
-        stdout.read_to_end(&mut output),
-        read_messages(stderr)
-    );
-    read?;
+    // This closes the pipe at the limit, so that a tool that prints more ends as well.
+    let read = async move {
+        let mut output = Vec::new();
+        let read = stdout.take(most).read_to_end(&mut output).await;
+        read.map(|_| output)
+    };
+    let (written, output, messages) = tokio::join!(feed(stdin), read, read_messages(stderr));
+    let output = output?;
     if output.len() > REPO_TOOL_OUTPUT_BYTES_MAX {
         return Err(SpaceError::PayloadTooLarge {
             kind: "output of a repository tool",
@@ -191,23 +225,56 @@ async fn finish<F: Future<Output = Result<()>>>(
     })
 }
 
+/// A command that has not ended, and the permission to use the mount that it has until then.
+///
+/// Whoever waits for it may be dropped, for example because the keys have to go. The mount is still
+/// in use after that, until the command is gone.
+struct Running {
+    child: Option<Child>,
+    user: Option<OwnedRwLockReadGuard<()>>,
+}
+
+impl Drop for Running {
+    fn drop(&mut self) {
+        let (Some(mut child), user) = (self.child.take(), self.user.take()) else {
+            return;
+        };
+        // Without a runtime, the child is killed when it is dropped.
+        if let Ok(runtime) = Handle::try_current() {
+            runtime.spawn(async move {
+                if let Err(error) = child.kill().await {
+                    tracing::warn!(%error, "a command on the repository could not be ended");
+                }
+                drop(user);
+            });
+        }
+    }
+}
+
 /// Run `command` for at most `limit` and until `stop`, while `feed` writes to it. It has ended
-/// when this returns.
+/// when this returns, and `user` is released.
 async fn run<F: Future<Output = Result<()>>>(
     mut command: Command,
-    limit: Duration,
-    stop: &CancellationToken,
+    user: Option<OwnedRwLockReadGuard<()>>,
+    (limit, stop): (Duration, &CancellationToken),
     feed: impl FnOnce(ChildStdin) -> F,
 ) -> Result<Finished> {
-    let mut child = command.spawn()?;
+    let mut running = Running {
+        child: Some(command.spawn()?),
+        user,
+    };
+    let Some(child) = running.child.as_mut() else {
+        return Err(failed("a command has not begun"));
+    };
     let finished = tokio::select! {
         () = stop.cancelled() => Err(failed("a command on the repository was stopped")),
-        finished = tokio::time::timeout(limit, finish(&mut child, feed)) => finished
+        finished = tokio::time::timeout(limit, finish(child, feed)) => finished
             .unwrap_or_else(|_| Err(failed("a command on the repository took too long"))),
     };
-    if finished.is_err() {
+    if child.try_wait()?.is_none() {
         child.kill().await?;
     }
+    running.child = None;
     finished
 }
 
@@ -222,11 +289,11 @@ async fn write_input(mut stdin: ChildStdin, input: &[u8]) -> Result<()> {
 async fn run_elsewhere(command: Command, input: &[u8]) -> Result<Finished> {
     let never = CancellationToken::new();
     let feed = |stdin| write_input(stdin, input);
-    run(command, GIT_TIMEOUT, &never, feed).await
+    run(command, None, (GIT_TIMEOUT, &never), feed).await
 }
 
 /// Each of `oids` on a line of its own, after `prefix`.
-fn lines_of(prefix: &str, oids: &BTreeSet<Oid>) -> String {
+fn lines_of<'a>(prefix: &str, oids: impl IntoIterator<Item = &'a Oid>) -> String {
     let mut lines = String::new();
     for oid in oids {
         lines.push_str(prefix);
@@ -268,24 +335,30 @@ pub async fn config_entries(content: &[u8]) -> Result<Vec<(String, String)>> {
     Ok(entries.collect())
 }
 
-/// Whether the installed `jj` is recent enough, or why it cannot be used.
+/// Whether the installed `jj` is recent enough. The inner error says why it cannot be used, and the
+/// outer one why that is not known now.
 ///
 /// Older ones write absolute paths into a workspace.
-pub async fn check_jj() -> std::result::Result<(), String> {
-    let mut command = plain_command("jj");
+pub async fn check_jj() -> Result<std::result::Result<(), String>> {
+    check_version_of("jj").await
+}
+
+async fn check_version_of(program: &str) -> Result<std::result::Result<(), String>> {
+    let mut command = plain_command(program);
     command.arg("--version");
-    let Ok(finished) = run_elsewhere(command, b"").await else {
-        return Err("jj is not installed".to_owned());
+    let finished = match run_elsewhere(command, b"").await {
+        Err(error) if is_not_installed(&error) => return Ok(Err("jj is not installed".to_owned())),
+        finished => finished?,
     };
     let printed = String::from_utf8_lossy(&finished.stdout).into_owned();
     if parse_jj_version(&printed).is_some_and(|version| version >= JJ_VERSION_MIN) {
-        return Ok(());
+        return Ok(Ok(()));
     }
     let (major, minor, patch) = JJ_VERSION_MIN;
     let found = printed.trim();
-    Err(format!(
+    Ok(Err(format!(
         "'{found}' is not jj {major}.{minor}.{patch} or newer"
-    ))
+    )))
 }
 
 fn parse_jj_version(printed: &str) -> Option<(u32, u32, u32)> {
@@ -327,16 +400,35 @@ impl RepoTools {
             mountpoint,
             in_use,
             limit,
+            until: None,
         }
+    }
+
+    /// The same tools, with a time at which every command ends.
+    #[must_use]
+    pub const fn until(mut self, until: Instant) -> Self {
+        self.until = Some(until);
+        self
+    }
+
+    /// Run a `command` in the mount while `feed` writes to it.
+    async fn run_fed<F: Future<Output = Result<()>>>(
+        &self,
+        command: Command,
+        feed: impl FnOnce(ChildStdin) -> F,
+    ) -> Result<Finished> {
+        let (user, stop) = self.in_use.begin().await?;
+        let left = self
+            .until
+            .map(|until| until.saturating_duration_since(Instant::now()));
+        let limit = left.map_or(self.limit, |left| left.min(self.limit));
+        run(command, Some(user), (limit, &stop), feed).await
     }
 
     /// Run a `command` in the mount with `input` as its standard input.
     async fn run_with(&self, command: Command, input: &[u8]) -> Result<Finished> {
-        let (user, stop) = self.in_use.begin().await?;
-        let feed = |stdin| write_input(stdin, input);
-        let finished = run(command, self.limit, &stop, feed).await;
-        drop(user);
-        finished
+        self.run_fed(command, |stdin| write_input(stdin, input))
+            .await
     }
 
     fn git(&self) -> Command {
@@ -362,15 +454,40 @@ impl RepoTools {
         parse_oids(&listed.checked("git rev-list")?)
     }
 
-    /// Whether everything that `tips` lead to is here, apart from what the refs of this
+    /// Those of `tips` with everything that they lead to here, apart from what the refs of this
     /// repository lead to already.
-    pub async fn are_complete(&self, tips: &BTreeSet<Oid>) -> Result<bool> {
+    pub async fn complete_ones(&self, mut tips: BTreeSet<Oid>) -> Result<BTreeSet<Oid>> {
+        for missing in self.missing_objects(&tips).await? {
+            tips.remove(&missing);
+        }
+        let mut complete = BTreeSet::new();
+        let mut open: Vec<Vec<Oid>> = vec![tips.into_iter().collect()];
+        for _ in 0..CONNECTIVITY_CHECKS_MAX {
+            let Some(mut tips) = open.pop() else {
+                break;
+            };
+            if tips.is_empty() || self.are_complete(&tips).await? {
+                complete.extend(tips);
+            } else if tips.len() > 1 {
+                open.push(tips.split_off(tips.len() / 2));
+                open.push(tips);
+            }
+        }
+        Ok(complete)
+    }
+
+    /// Whether everything that `tips`, which are all here, lead to is here.
+    async fn are_complete(&self, tips: &[Oid]) -> Result<bool> {
         let mut command = self.git();
         command.args(["rev-list", "--objects", "--quiet", "--stdin"]);
-        command.args(["--not", "--all"]);
+        // One damaged ref of this host would otherwise make every answer a no.
+        command.args(["--ignore-missing", "--not", "--all"]);
         let input = lines_of("", tips);
         let finished = self.run_with(command, input.as_bytes()).await?;
-        Ok(finished.status.success())
+        if finished.status.success() || is_about_input(&finished) {
+            return Ok(finished.status.success());
+        }
+        finished.checked("git rev-list").map(|_| true)
     }
 
     /// Whether `ancestor` is `descendant` or leads to it. `None` if Git cannot tell.
@@ -418,20 +535,21 @@ impl RepoTools {
     }
 
     /// Check a pack that `feed` writes, and add it with an index made here. Returns the hex
-    /// digits in its name.
+    /// digits in its name. The inner error says why Git refuses the pack.
     pub async fn index_pack<F: Future<Output = Result<()>>>(
         &self,
         feed: impl FnOnce(ChildStdin) -> F,
-    ) -> Result<String> {
+    ) -> Result<std::result::Result<String, String>> {
         let mut command = self.git();
         command.args(["index-pack", "--stdin"]);
-        let (user, stop) = self.in_use.begin().await?;
-        let finished = run(command, self.limit, &stop, feed).await;
-        drop(user);
-        let printed = finished?.checked("git index-pack")?;
+        let finished = self.run_fed(command, feed).await?;
+        if !finished.status.success() && is_about_input(&finished) {
+            return Ok(Err(finished.stderr.trim().to_owned()));
+        }
+        let printed = finished.checked("git index-pack")?;
         let id = printed.trim_ascii().strip_prefix(b"pack\t");
         let id = id.ok_or_else(|| failed("git index-pack has not named the pack"))?;
-        Ok(parse_oid(id)?.to_string())
+        Ok(Ok(parse_oid(id)?.to_string()))
     }
 
     fn jj(&self, workspace: &WorkspaceName, operation: &str) -> Command {
@@ -467,18 +585,28 @@ impl RepoTools {
         })
     }
 
-    /// Whether the operation `descendant` is `ancestor` or was made after it.
+    /// Whether the operation `descendant` is `ancestor` or was made after it. The inner error says
+    /// why `jj` cannot tell.
     pub async fn jj_contains(
         &self,
         workspace: &WorkspaceName,
         descendant: &str,
         ancestor: &str,
-    ) -> Result<bool> {
+    ) -> Result<std::result::Result<bool, String>> {
         let mut command = self.jj(workspace, descendant);
         command.args(["op", "log", "--no-graph", "-T", "id ++ \"\\n\""]);
-        let listed = self.run_with(command, b"").await?.checked("jj op log")?;
+        let finished = match self.run_with(command, b"").await {
+            Err(error) if is_not_installed(&error) => {
+                return Ok(Err("jj is not installed".to_owned()))
+            }
+            finished => finished?,
+        };
+        if !finished.status.success() && is_about_input(&finished) {
+            return Ok(Err(finished.stderr.trim().to_owned()));
+        }
+        let listed = finished.checked("jj op log")?;
         let mut lines = listed.split(|byte| *byte == b'\n');
-        Ok(lines.any(|line| line == ancestor.as_bytes()))
+        Ok(Ok(lines.any(|line| line == ancestor.as_bytes())))
     }
 }
 
@@ -527,8 +655,7 @@ mod tests {
                 drop(stdin);
                 Ok(())
             };
-            let ended = run(command, limit, &stop, feed).await;
-            drop(user);
+            let ended = run(command, Some(user), (limit, &stop), feed).await;
             (ended.err().unwrap().to_string(), tools)
         });
         wait.await.unwrap();
@@ -541,6 +668,96 @@ mod tests {
         in_use.open();
         // Git runs again, and finds no repository.
         assert_eq!(tools.is_ancestor(&oid, &oid).await.unwrap(), None);
+    }
+
+    #[tokio::test]
+    async fn a_command_that_nobody_waits_for_is_gone_before_the_mount_is_given_up() {
+        let in_use = Arc::new(MountUse::default());
+        let limit = Duration::from_secs(3_600);
+        let (user, stop) = in_use.begin().await.unwrap();
+        let (started, wait) = tokio::sync::oneshot::channel();
+        let mut command = plain_command("sh");
+        command.args(["-c", "echo $$ >&2; exec sleep 3600"]);
+        let feed = |stdin: ChildStdin| async move {
+            started.send(()).unwrap();
+            std::future::pending::<()>().await;
+            drop(stdin);
+            Ok(())
+        };
+        let mut running = Box::pin(run(command, Some(user), (limit, &stop), feed));
+        tokio::select! {
+            _ = &mut running => panic!("it goes on"),
+            _ = wait => {}
+        }
+        drop(running);
+        assert!(in_use.users.try_write().is_err(), "it is not gone yet");
+        in_use.close().await;
+        assert!(in_use.users.try_write().is_ok());
+    }
+
+    #[tokio::test]
+    async fn commands_share_a_deadline_and_end_when_they_print_too_much() {
+        let dir = tempfile::tempdir().unwrap();
+        let limit = Duration::from_secs(3_600);
+        let tools = RepoTools::new(dir.path().to_owned(), limit, Arc::default());
+        let mut endless = plain_command("yes");
+        endless.arg("x".repeat(100_000));
+        let ended = tools.run_with(endless, b"").await.err().unwrap();
+        assert!(
+            matches!(ended, SpaceError::PayloadTooLarge { .. }),
+            "{ended}"
+        );
+        let tools = tools.until(Instant::now());
+        let mut long = plain_command("sleep");
+        long.arg("3600");
+        let ended = tools.run_with(long, b"").await.err().unwrap();
+        assert!(ended.to_string().contains("too long"), "{ended}");
+    }
+
+    #[tokio::test]
+    async fn a_missing_program_is_told_from_one_that_fails() {
+        let missing = check_version_of("kleya-no-such-program").await.unwrap();
+        assert_eq!(missing, Err("jj is not installed".to_owned()));
+        let other = check_version_of("git").await.unwrap().unwrap_err();
+        assert!(other.contains("is not jj"), "{other}");
+        // A directory cannot be run, which says nothing about whether the program is there.
+        assert!(check_version_of("/").await.is_err());
+    }
+
+    #[tokio::test]
+    async fn only_refs_with_missing_commits_are_incomplete() {
+        let dir = tempfile::tempdir().unwrap();
+        let script = "git init -q --bare repo/.git; cd repo/.git; tree=$(git mktree < /dev/null)
+            commit() { git commit-tree -m \"$@\" $tree; }
+            for n in 1 2 3 4 5 6 7; do commit $n; done
+            lost=$(commit lost); commit broken -p $lost; echo $lost
+            rm objects/${lost:0:2}/${lost:2}
+            mkdir -p refs/heads; echo $lost > refs/heads/damaged";
+        let mut made = std::process::Command::new("bash");
+        made.args(["-ec", script]).current_dir(dir.path());
+        for role in ["AUTHOR", "COMMITTER"] {
+            made.env(format!("GIT_{role}_NAME"), "Kleya");
+            made.env(format!("GIT_{role}_EMAIL"), "k@example.com");
+        }
+        let made = made.output().unwrap();
+        assert!(made.status.success(), "{made:?}");
+        let printed = String::from_utf8(made.stdout).unwrap();
+        let oids: Vec<Oid> = printed.lines().map(|oid| Oid::new(oid).unwrap()).collect();
+        assert_eq!(oids.len(), 9);
+        let limit = Duration::from_secs(60);
+        let tools = RepoTools::new(dir.path().to_owned(), limit, Arc::default());
+        let all: BTreeSet<Oid> = oids.iter().copied().collect();
+        let complete = tools.complete_ones(all).await.unwrap();
+        assert_eq!(complete, oids[..7].iter().copied().collect());
+        assert!(tools
+            .complete_ones(BTreeSet::new())
+            .await
+            .unwrap()
+            .is_empty());
+        // Without a repository, nothing is known.
+        std::fs::remove_file(dir.path().join("repo/.git/HEAD")).unwrap();
+        assert!(tools.complete_ones([oids[0]].into()).await.is_err());
+        assert!(tools.are_complete(&oids[..1]).await.is_err());
     }
 
     #[tokio::test]

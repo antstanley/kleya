@@ -15,13 +15,17 @@ pub struct Tips {
     pub refs: BTreeSet<Oid>,
     /// Objects in the index of a worktree: one for each file of a commit.
     pub staged: BTreeSet<Oid>,
+    /// Whatever else the files of a worktree name, such as the commit that is being merged. It may
+    /// be gone, because Git keeps the names of earlier commits for longer than the commits.
+    pub named: BTreeSet<Oid>,
 }
 
 impl Tips {
     /// Whether `oid` is one of them.
     #[must_use]
     pub fn contains(&self, oid: &Oid) -> bool {
-        self.refs.contains(oid) || self.staged.contains(oid)
+        let sets = [&self.refs, &self.staged, &self.named];
+        sets.iter().any(|set| set.contains(oid))
     }
 }
 
@@ -67,7 +71,7 @@ impl RepoReader {
                         .into(),
                 });
             };
-            if let Err(reason) = check_jj().await {
+            if let Err(reason) = check_jj().await? {
                 return Ok(Err(reason));
             }
             let state = tools.jj_state(workspace, operation).await?;
@@ -80,22 +84,31 @@ impl RepoReader {
     }
 
     /// Objects that `tips` lead to and the refs among earlier ones did not, or `None` if that is
-    /// not known. Those that only the index of a worktree has named may be among them again.
+    /// not known. Those that only the files of a worktree have named may be among them again.
+    /// Removes the names from `tips` that no longer have to lead anywhere.
     pub async fn new_objects(
         &self,
         tools: Option<&RepoTools>,
-        tips: &Tips,
+        tips: &mut Tips,
     ) -> Option<BTreeSet<Oid>> {
         let known = self.answers().tips.clone();
-        let all = tips.refs.iter().chain(&tips.staged);
+        let is_new = |oid: &&Oid| !known.contains(oid);
         // Large repositories have a hundred thousand files, and Git looks up each name.
-        let new: BTreeSet<Oid> = all.filter(|oid| !known.contains(oid)).copied().collect();
-        if new.is_empty() {
+        let all = tips.refs.iter().chain(&tips.staged);
+        let mut new: BTreeSet<Oid> = all.filter(is_new).copied().collect();
+        let named: BTreeSet<Oid> = tips.named.iter().filter(is_new).copied().collect();
+        if new.is_empty() && named.is_empty() {
             return Some(BTreeSet::new());
         }
         let mut known = known.refs;
         let tools = tools?;
         let found = async {
+            let gone = tools.missing_objects(&named).await?;
+            tips.named.retain(|oid| !gone.contains(oid));
+            new.extend(named.difference(&gone));
+            if new.is_empty() {
+                return Ok(new);
+            }
             // Git may have deleted some of them since, if no ref needs them any more.
             for missing in tools.missing_objects(&known).await? {
                 known.remove(&missing);
@@ -153,29 +166,31 @@ mod tests {
         let tips = || Tips {
             refs: git(&repo, "git rev-parse HEAD"),
             staged: git(&repo, "git ls-files -s | cut -d\x27 \x27 -f2"),
+            named: BTreeSet::new(),
         };
         let all = "git rev-list --objects --no-object-names --all";
         git(
             &repo,
             "git init -q; echo 1 > a; echo 2 > b; git add .; git commit -qm 1",
         );
-        let first = tips();
-        let found = reader.new_objects(Some(&tools), &first).await.unwrap();
+        let mut first = tips();
+        let found = reader.new_objects(Some(&tools), &mut first).await.unwrap();
         assert_eq!(found, git(&repo, all));
         assert_eq!(found.len(), 4);
         reader.note_tips(first.clone());
         // Without tools, only what was asked before is known.
-        let again = reader.new_objects(None, &first).await;
+        let again = reader.new_objects(None, &mut first).await;
         assert_eq!(again, Some(BTreeSet::new()));
 
         git(
             &repo,
             "echo 3 > b; git commit -qam 2; echo 4 > c; git add c",
         );
-        let second = tips();
-        assert_eq!(reader.new_objects(None, &second).await, None);
+        let mut second = tips();
+        assert_eq!(reader.new_objects(None, &mut second).await, None);
         let before = found;
-        let found = reader.new_objects(Some(&tools), &second).await.unwrap();
+        let found = reader.new_objects(Some(&tools), &mut second).await;
+        let found = found.unwrap();
         assert!(found.is_disjoint(&before), "{found:?}");
         assert_eq!(found.len(), 4, "a commit, its directory and two files");
         assert!(second
@@ -190,7 +205,23 @@ mod tests {
             "git checkout -q --orphan other; git commit -qm 3; git branch -D master main \
              > /dev/null 2>&1 || true; git reflog expire --expire=now --all; git gc -q --prune=now",
         );
-        let found = reader.new_objects(Some(&tools), &tips()).await.unwrap();
-        assert_eq!(found, git(&repo, all));
+        let found = reader.new_objects(Some(&tools), &mut tips()).await;
+        assert_eq!(found.unwrap(), git(&repo, all));
+
+        // What a file of the worktree names counts if it is there.
+        let merged = "git commit-tree -m merged HEAD^{tree}";
+        let merged = git(&repo, merged);
+        let gone = Oid::new(&"1".repeat(40)).unwrap();
+        let mut last = tips();
+        reader.note_tips(last.clone());
+        last.named = merged.iter().copied().chain([gone]).collect();
+        assert_eq!(reader.new_objects(None, &mut last).await, None);
+        let found = reader.new_objects(Some(&tools), &mut last).await;
+        assert!(found.unwrap().is_superset(&merged));
+        assert_eq!(last.named, merged);
+        assert!(merged.iter().all(|oid| last.contains(oid)));
+        reader.note_tips(last.clone());
+        let again = reader.new_objects(None, &mut last).await;
+        assert_eq!(again, Some(BTreeSet::new()));
     }
 }

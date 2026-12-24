@@ -10,6 +10,7 @@ use super::{
     validate_entry_name, SpaceVfs,
 };
 use crate::{
+    limits::PACK_BEGIN_BYTES_MIN,
     proto::FType3,
     storage::{Contributed, EditMark, Room, StoredInode, ROOT_INO},
 };
@@ -24,12 +25,15 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     sync::PoisonError,
 };
+use tracing::warn;
 
 /// Git writes its objects with this mode.
 const OBJECT_MODE: u32 = 0o444;
 /// Length of the part of an endpoint in the name of a copy.
 const ENDPOINT_SHORT_CHARS: usize = 8;
 const OBJECTS: [&str; 3] = ["repo", ".git", "objects"];
+/// Git gives this name, and six more letters, to a pack that it is receiving.
+const TMP_PACK: &str = "tmp_pack_";
 
 /// A change to files outside of the workspaces that takes effect as a whole. Paths are relative to
 /// the Space.
@@ -38,6 +42,8 @@ pub struct SharedChange<'a> {
     change: TreeChange<'a>,
     /// Inodes that are gone.
     removed: BTreeSet<u64>,
+    /// Whether one of them has another name, which may be anywhere.
+    keeps_names: bool,
 }
 
 /// Whether `name` is one that the daemon gives to the other version of an artifact when two hosts
@@ -87,13 +93,13 @@ impl SharedChange<'_> {
             .update_edits(|edits| marks.iter().filter(|mark| edits.mark(mark)).count() > 0)
     }
 
-    /// Note that the next snapshot of `workspace` has something else to contribute than its last.
-    /// That is no edit of the workspace.
-    pub fn mark_behind(&mut self, workspace: &WorkspaceName) -> Result<()> {
+    /// Note that this change takes over what the last snapshot of `workspace` contributes. That is
+    /// no edit of the workspace, but its next snapshot has something else to contribute.
+    pub fn take_over(&mut self, workspace: &WorkspaceName) -> Result<()> {
+        let now_ns = self.change.now;
         self.change.tx.update_edits(|edits| {
-            let is_new = !edits.is_behind(workspace);
-            edits.set_behind(workspace, true);
-            is_new
+            edits.take_over(workspace, now_ns);
+            true
         })
     }
 
@@ -133,6 +139,13 @@ impl SharedChange<'_> {
             }),
             _ => self.change.tx.read_file(&inode).map(Some),
         }
+    }
+
+    /// Names in the directory `path`, in order. There are none if it does not exist.
+    pub fn names(&self, path: &str) -> Result<Vec<String>> {
+        let dir = self.find(path)?.filter(|inode| inode.ftype == FType3::Dir);
+        let names = dir.map(|dir| self.change.tx.dirents(dir.ino)).transpose()?;
+        Ok(names.unwrap_or_default().into_keys().collect())
     }
 
     /// Paths of the files at or below `path`, in order.
@@ -185,10 +198,11 @@ impl SharedChange<'_> {
             parent.nlink = parent.nlink.saturating_sub(1).max(2);
             inode.nlink = 0;
         }
-        self.removed.insert(inode.ino);
         if inode.nlink == 0 {
+            self.removed.insert(inode.ino);
             self.change.tx.delete_inode(inode.ino)?;
         } else {
+            self.keeps_names = true;
             inode.ctime_ns = self.change.now;
             self.change.tx.put_inode(&inode)?;
         }
@@ -201,8 +215,14 @@ impl SharedChange<'_> {
         while let Some(dir) = open.pop() {
             for ino in self.change.tx.dirents(dir)?.into_values() {
                 let inode = self.change.tx.inode(ino)?;
-                if inode.is_some_and(|inode| inode.ftype == FType3::Dir) {
+                let is_dir = inode
+                    .as_ref()
+                    .is_some_and(|inode| inode.ftype == FType3::Dir);
+                if is_dir {
                     open.push(ino);
+                } else if inode.is_some_and(|inode| inode.nlink > 1) {
+                    self.keeps_names = true;
+                    continue;
                 }
                 self.removed.insert(ino);
             }
@@ -273,12 +293,16 @@ impl SpaceVfs {
             vfs: self,
             change: self.begin_change(1, Room::Free)?,
             removed: BTreeSet::new(),
+            keeps_names: false,
         };
         let Some(result) = change(&mut shared)? else {
             return Ok(None);
         };
         let SharedChange {
-            change, removed, ..
+            change,
+            removed,
+            keeps_names,
+            ..
         } = shared;
         let (tx, places) = (change.tx, change.places);
         let added: Vec<u64> = places.keys().copied().collect();
@@ -288,6 +312,11 @@ impl SpaceVfs {
             return Err(err);
         }
         self.forget_places(removed);
+        if keeps_names {
+            if let Err(error) = self.rebuild_parent_map() {
+                warn!(%error, "a file with several names may be known by one that is gone");
+            }
+        }
         Ok(Some(result))
     }
 
@@ -371,6 +400,35 @@ impl SpaceVfs {
         let packs = self.foreign_packs.lock();
         let mut packs = packs.unwrap_or_else(PoisonError::into_inner);
         packs.insert(id.to_owned());
+    }
+
+    /// Delete the unfinished packs that begin with `begin`, or with a part of it, and return how
+    /// many there were. A `git index-pack` that fails or is ended leaves its file, which can be as
+    /// large as the pack. Others that programs of the user are writing stay.
+    pub fn drop_unfinished_packs(&self, begin: &[u8]) -> Result<usize> {
+        let dir = format!("{}/pack", OBJECTS.join("/"));
+        let dropped = self.change_shared(|change| {
+            let view = self.store.view()?;
+            let mut dropped = 0;
+            for path in change.files(&dir)? {
+                let name = path.rsplit_once('/').map_or("", |(_, name)| name);
+                let Some(inode) = change.find(&path)?.filter(|_| name.starts_with(TMP_PACK)) else {
+                    continue;
+                };
+                let size = usize::try_from(inode.size).unwrap_or(usize::MAX);
+                let len = size.min(begin.len());
+                if len < PACK_BEGIN_BYTES_MIN {
+                    continue;
+                }
+                let extents = view.extents(inode.ino)?;
+                let found = self.store.read_extents(inode.ino, &extents, 0, len)?;
+                if found.is_some_and(|found| found == begin[..len]) {
+                    dropped += usize::from(change.remove(&path)?);
+                }
+            }
+            Ok((dropped > 0).then_some(dropped))
+        });
+        Ok(dropped?.unwrap_or(0))
     }
 
     /// Whether a pack was noted with [`SpaceVfs::expect_pack`] since the store was opened.

@@ -6,9 +6,10 @@
 use super::{
     copy_suffix,
     ref_merge::{copy_place, copy_ref},
-    refs::clashes,
+    refs::{clashes, COPIES_OF_BRANCHES},
     since, Ancestry, AncestryQuestion, HeldRefs, Oid, RefName, Since,
 };
+use crate::model::WorkspaceName;
 use std::{
     cell::RefCell,
     collections::{BTreeMap, BTreeSet},
@@ -29,8 +30,13 @@ pub struct TakeOverInput<'a> {
     pub local: &'a Branches,
     /// Names of other refs and unreadable files that no branch may replace.
     pub blocked: &'a BTreeSet<RefName>,
-    /// Branches in the contribution.
+    /// Branches in the contribution whose commits are here.
     pub contributed: &'a Branches,
+    /// Names of its branches whose commits are missing. They stay as they are here, because they
+    /// were not deleted.
+    pub missing: &'a BTreeSet<RefName>,
+    /// The current commit of the workspace with that name, if nothing on this host leads to it.
+    pub unnamed: Option<(&'a WorkspaceName, Oid)>,
     /// Branches that must not move here.
     pub held: &'a HeldRefs,
     /// What is known about commits.
@@ -45,6 +51,8 @@ pub struct TakeOver {
     /// Branches of which this host has another value, with the name under which it keeps the
     /// contributed one.
     pub diverged: BTreeMap<RefName, RefName>,
+    /// The branch that leads to [`TakeOverInput::unnamed`], if it had to be made.
+    pub named: Option<RefName>,
     /// Questions that would change the result if they were answered.
     pub open: BTreeSet<AncestryQuestion>,
 }
@@ -72,7 +80,7 @@ pub fn take_over(input: TakeOverInput<'_>) -> TakeOver {
     let is_free = |name| !input.held.0.contains(name) && !input.blocked.contains(name);
     // Deletions come first, because `a` can only become a branch once `a/b` is gone.
     for (name, base) in input.bases {
-        let is_deleted = !input.contributed.contains_key(name);
+        let is_deleted = !input.contributed.contains_key(name) && !input.missing.contains(name);
         if is_deleted && input.local.get(name) == Some(base) && is_free(name) {
             result.remove(name);
         }
@@ -94,8 +102,14 @@ pub fn take_over(input: TakeOverInput<'_>) -> TakeOver {
         }
     }
     for (name, oid) in copies {
-        let copy = keep_copy(&mut result, input, name, oid);
+        let copy = keep_copy(&mut result, input, copy_place(name), oid);
         done.diverged.insert(name.clone(), copy);
+    }
+    if let Some((workspace, oid)) = input.unnamed {
+        if !result.values().any(|named| *named == oid) {
+            let place = (COPIES_OF_BRANCHES, workspace.as_str());
+            done.named = Some(keep_copy(&mut result, input, place, oid));
+        }
     }
     for name in input.local.keys().chain(result.keys()) {
         if input.local.get(name) != result.get(name) {
@@ -106,9 +120,13 @@ pub fn take_over(input: TakeOverInput<'_>) -> TakeOver {
     done
 }
 
-/// Keep `oid` under a name that says from which host and branch it comes.
-fn keep_copy(result: &mut Branches, input: TakeOverInput<'_>, name: &RefName, oid: Oid) -> RefName {
-    let (dir, tail) = copy_place(name);
+/// Keep `oid` in `dir` under a name that says from which host and branch, or workspace, it comes.
+fn keep_copy(
+    result: &mut Branches,
+    input: TakeOverInput<'_>,
+    (dir, tail): (&str, &str),
+    oid: Oid,
+) -> RefName {
     let mut number = 1;
     loop {
         let copy = copy_ref(dir, tail, &copy_suffix(input.author_short, number));
@@ -171,6 +189,8 @@ mod tests {
         contributed: Branches,
         held: HeldRefs,
         blocked: BTreeSet<RefName>,
+        missing: BTreeSet<RefName>,
+        unnamed: Option<Oid>,
     }
 
     impl Case {
@@ -181,16 +201,21 @@ mod tests {
                 contributed: branches(contributed),
                 held: HeldRefs::default(),
                 blocked: BTreeSet::new(),
+                missing: BTreeSet::new(),
+                unnamed: None,
             }
         }
 
         fn run(&self, ancestry: &Ancestry) -> (Branches, TakeOver) {
+            let workspace = WorkspaceName::new("agent-1").unwrap();
             let done = take_over(TakeOverInput {
                 author_short: AUTHOR,
                 bases: &self.bases,
                 local: &self.local,
                 blocked: &self.blocked,
                 contributed: &self.contributed,
+                missing: &self.missing,
+                unnamed: self.unnamed.map(|oid| (&workspace, oid)),
                 held: &self.held,
                 ancestry,
             });
@@ -264,6 +289,42 @@ mod tests {
         let (result, done) = second.run(&ancestry());
         assert_eq!(done.changes.len(), 1);
         assert_eq!(result.len(), 3);
+    }
+
+    #[test]
+    fn a_branch_whose_commits_are_missing_is_not_a_deleted_one() {
+        let mut case = Case::new(
+            &[("main", 1), ("old", 1)],
+            &[("main", 1), ("old", 1)],
+            &[("new", 3)],
+        );
+        case.missing.insert(name("refs/heads/main"));
+        let (result, done) = case.run(&ancestry());
+        assert_eq!(result, branches(&[("main", 1), ("new", 3)]));
+        assert_eq!(done.diverged, BTreeMap::new());
+    }
+
+    #[test]
+    fn a_current_commit_without_a_name_gets_one() {
+        let copy = format!("space-diverged/agent-1-{AUTHOR}");
+        let mut case = Case::new(&[], &[("main", 1)], &[("topic", 2)]);
+        case.unnamed = Some(commit(4));
+        let (result, done) = case.run(&ancestry());
+        let expected = [("main", 1), ("topic", 2), (&copy, 4)];
+        assert_eq!(result, branches(&expected));
+        assert_eq!(done.named, Some(name(&format!("refs/heads/{copy}"))));
+        // A second time changes nothing.
+        case.local = result;
+        let (_, done) = case.run(&ancestry());
+        assert_eq!((done.named, done.changes), (None, BTreeMap::new()));
+        // A branch that is taken over is a name, and so is one of this host.
+        for named in [1, 2] {
+            case.local = branches(&[("main", 1)]);
+            case.unnamed = Some(commit(named));
+            let (result, done) = case.run(&ancestry());
+            assert_eq!(result, branches(&[("main", 1), ("topic", 2)]));
+            assert_eq!(done.named, None);
+        }
     }
 
     #[test]

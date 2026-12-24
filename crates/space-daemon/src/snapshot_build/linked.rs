@@ -17,10 +17,10 @@ use space_core::{
     limits::{LEFT_OUT_NAMES_MAX, REPO_FILE_BYTES_MAX},
     model::{InodePayload, WorkspaceName},
     shared::{
-        classify_repo_path, contributed_branches, encode_branches, index_objects, pack_objects,
-        read_refs, repository_blocker, resolve, shareable_config, shown_refs, ContributedBranches,
-        Oid, PackPart, RefFiles, RefValue, RepoPath, SharedConfig, LINKED_ARTIFACTS, LINKED_HEAD,
-        LINKED_REFS, LINKED_REPO, LINKED_WORKTREE, MANAGED_REMOTE,
+        classify_repo_path, contributed_branches, encode_branches, index_objects, named_objects,
+        pack_objects, read_refs, repository_blocker, resolve, shareable_config, shown_refs,
+        ContributedBranches, Oid, PackPart, RefFiles, RefValue, RepoPath, SharedConfig,
+        LINKED_ARTIFACTS, LINKED_HEAD, LINKED_REFS, LINKED_REPO, LINKED_WORKTREE, MANAGED_REMOTE,
     },
     Result, SpaceError,
 };
@@ -79,8 +79,11 @@ struct Repository {
     worktree_head: Option<RefValue>,
     /// Objects in the index of the worktree, or `None` if that cannot be read.
     staged: Option<BTreeSet<Oid>>,
-    /// Whether the workspace is one of `jj`.
-    is_jj: bool,
+    /// Objects that its other files name, or `None` if one cannot be read.
+    named: Option<BTreeSet<Oid>>,
+    /// The workspace of `jj` through which its repository is read: this one, or if it is none and
+    /// carries the shared areas, any other.
+    jj_workspace: Option<WorkspaceName>,
     /// The operation that the files of the workspace are from.
     checked_out: Option<String>,
 }
@@ -89,7 +92,8 @@ struct Repository {
 struct Chosen {
     head: Option<Oid>,
     branches: ContributedBranches,
-    has_operations: bool,
+    /// Whether all names of commits are in it. `jj` may have more.
+    is_complete: bool,
 }
 
 /// Reads small files as they were captured.
@@ -178,6 +182,29 @@ fn files_below(view: &StoreView, path: &str) -> Result<RepoFiles> {
     Ok(files)
 }
 
+/// The directory with the repositories of a worktree's submodules, if the file at `path` below
+/// `repo/` is in it.
+fn submodules_in(path: &str) -> Option<String> {
+    let below = path.strip_prefix(".git/worktrees/")?;
+    let (workspace, file) = below.split_once('/')?;
+    file.starts_with("modules/")
+        .then(|| format!("worktrees/{workspace}/modules"))
+}
+
+/// The first workspace on this host that is one of `jj`.
+fn other_jj_workspace(view: &StoreView) -> Result<Option<WorkspaceName>> {
+    let Some(dir) = find(view, "ws")? else {
+        return Ok(None);
+    };
+    for name in view.dirents(dir.ino)?.into_keys() {
+        let is_jj = find(view, &format!("ws/{name}/.jj"))?.is_some();
+        if let Some(workspace) = WorkspaceName::new(name).ok().filter(|_| is_jj) {
+            return Ok(Some(workspace));
+        }
+    }
+    Ok(None)
+}
+
 /// The operation in a `checkout` file of `jj`.
 fn checked_out(content: &[u8]) -> Option<String> {
     let (&[field, len], rest) = content.split_first_chunk::<2>()?;
@@ -193,7 +220,12 @@ fn checked_out(content: &[u8]) -> Option<String> {
 }
 
 impl Repository {
-    fn read(vfs: &SpaceVfs, view: &StoreView, workspace: &WorkspaceName) -> Result<Self> {
+    fn read(
+        vfs: &SpaceVfs,
+        view: &StoreView,
+        workspace: &WorkspaceName,
+        with_areas: bool,
+    ) -> Result<Self> {
         let small = SmallFiles { vfs, view };
         let mut found = Self::default();
         let (mut packed, mut loose) = (None, Vec::new());
@@ -236,6 +268,9 @@ impl Repository {
         found.read_packs(&small);
         found.read_worktree(&small, workspace)?;
         found.read_jj(&small, workspace)?;
+        if found.jj_workspace.is_none() && with_areas {
+            found.jj_workspace = other_jj_workspace(view)?;
+        }
         Ok(found)
     }
 
@@ -261,6 +296,19 @@ impl Repository {
             Ok(None) => Some(BTreeSet::new()),
             Err(_) => None,
         };
+        let mut named = BTreeSet::new();
+        let dir = format!(".git/worktrees/{workspace}");
+        for (path, inode) in files_below(small.view, &dir)? {
+            let is_state = matches!(classify_repo_path(&path), RepoPath::Worktree { .. });
+            if !is_state || path.strip_prefix(&dir) == Some("/index") {
+                continue;
+            }
+            match small.read(&path, &inode) {
+                Ok(content) => named.extend(named_objects(&content)),
+                Err(_) => return Ok(()),
+            }
+        }
+        self.named = Some(named);
         Ok(())
     }
 
@@ -280,7 +328,7 @@ impl Repository {
             let checkout = find(small.view, &format!("{dir}/working_copy/checkout"))?;
             let content = checkout.map(|inode| small.read("checkout", &inode));
             let content = content.transpose()?;
-            self.is_jj = true;
+            self.jj_workspace = Some(workspace.clone());
             self.checked_out = content.and_then(|content| checked_out(&content));
         }
         Ok(())
@@ -301,13 +349,20 @@ impl Repository {
     /// Commits, tags and staged files that somebody on this host uses. `None` if not all of them
     /// are known.
     fn tips(&self, chosen: &Chosen) -> Option<Tips> {
+        if !chosen.is_complete {
+            return None;
+        }
         let refs = self.refs.refs.values();
         let refs = refs.filter_map(|value| resolve(&self.refs.refs, value));
         let mut refs: BTreeSet<Oid> = refs.collect();
         refs.extend(chosen.branches.branches.values().copied());
         refs.extend(chosen.head);
-        let staged = self.staged.clone()?;
-        Some(Tips { refs, staged })
+        let (staged, named) = (self.staged.clone()?, self.named.clone()?);
+        Some(Tips {
+            refs,
+            staged,
+            named,
+        })
     }
 
     /// Choose the current commit and the branches.
@@ -321,13 +376,20 @@ impl Repository {
         let mut chosen = Chosen {
             head: head.and_then(|value| resolve(&self.refs.refs, value)),
             branches: contributed_branches(&self.refs),
-            has_operations: !self.heads.is_empty(),
+            is_complete: true,
         };
         let config = config.values.into_keys();
         let left_out = &mut chosen.branches.left_out;
         left_out.extend(config.map(|key| format!("config {}", key.as_str())));
-        if self.is_jj && chosen.has_operations {
-            self.choose_jj(&mut chosen, linked, workspace).await?;
+        left_out.extend(self.names.iter().filter_map(|path| submodules_in(path)));
+        if let Some(through) = self
+            .jj_workspace
+            .as_ref()
+            .filter(|_| !self.heads.is_empty())
+        {
+            let is_own = through == workspace;
+            self.choose_jj(&mut chosen, linked, (through, is_own))
+                .await?;
         }
         let branches = &chosen.branches.branches;
         let (_, hidden) = shown_refs(workspace, chosen.head, branches);
@@ -335,12 +397,13 @@ impl Repository {
         Ok(chosen)
     }
 
-    /// Take the working-copy commit and the bookmarks from each head among the operations.
+    /// Take the bookmarks from each head among the operations, and the working-copy commit if
+    /// `workspace` is the one that is stored.
     async fn choose_jj(
         &self,
         chosen: &mut Chosen,
         linked: &LinkedJob,
-        workspace: &WorkspaceName,
+        (workspace, is_own): (&WorkspaceName, bool),
     ) -> Result<()> {
         if self.heads.len() > JJ_HEADS_MAX {
             return Err(SpaceError::Validation {
@@ -352,11 +415,19 @@ impl Repository {
         let states = match states.await? {
             Ok(states) => states,
             Err(reason) => {
+                // The last holder may have used `jj`, so the operations go on to the next one.
                 chosen.branches.left_out.insert(format!("jj: {reason}"));
-                chosen.has_operations = false;
+                chosen.is_complete = false;
                 return Ok(());
             }
         };
+        let bookmarks = states.values().flat_map(|state| &state.bookmarks);
+        let bookmarks =
+            bookmarks.flat_map(|(name, oids)| oids.iter().map(|oid| (name.as_str(), *oid)));
+        if !is_own {
+            chosen.branches.add_bookmarks(bookmarks);
+            return Ok(());
+        }
         // The operation that the files are from comes first.
         let first = self.checked_out.as_ref();
         let first = first.and_then(|operation| states.get(operation));
@@ -365,9 +436,6 @@ impl Repository {
         chosen.head = heads.first().copied().or(chosen.head);
         let others = heads.iter().filter(|head| Some(**head) != chosen.head);
         let others = others.map(|head| ("jj", *head));
-        let bookmarks = states.values().flat_map(|state| &state.bookmarks);
-        let bookmarks =
-            bookmarks.flat_map(|(name, oids)| oids.iter().map(|oid| (name.as_str(), *oid)));
         chosen.branches.add_bookmarks(bookmarks.chain(others));
         Ok(())
     }
@@ -378,12 +446,12 @@ impl Repository {
         &mut self,
         vfs: &SpaceVfs,
         linked: &LinkedJob,
-        tips: Option<Tips>,
+        mut tips: Option<Tips>,
     ) -> Result<()> {
         if self.loose.is_empty() && self.packs.is_empty() {
             return Ok(());
         }
-        let needed = match &tips {
+        let needed = match &mut tips {
             Some(tips) => linked.reader.new_objects(linked.tools.as_ref(), tips).await,
             None => None,
         };
@@ -448,9 +516,10 @@ pub(super) async fn find_linked<G: Clone + Send + 'static>(
     let workspace = job.held.workspace.clone();
     let (vfs, view) = (Arc::clone(&job.vfs), capture.view.clone());
     let (guard, of) = (job.guard.clone(), workspace.clone());
+    let with_areas = linked.with_areas;
     let read = tokio::task::spawn_blocking(move || {
         let _guard = guard;
-        Repository::read(&vfs, &view, &of)
+        Repository::read(&vfs, &view, &of, with_areas)
     });
     let mut repository = joined(read).await?;
     if repository.is_unused() {
@@ -470,7 +539,7 @@ pub(super) async fn find_linked<G: Clone + Send + 'static>(
         Chosen {
             head: None,
             branches,
-            has_operations: false,
+            is_complete: true,
         }
     } else {
         let chosen = {
@@ -481,11 +550,12 @@ pub(super) async fn find_linked<G: Clone + Send + 'static>(
         repository.take_needed(&job.vfs, linked, tips).await?;
         chosen
     };
+    let rules = job.rules(CancellationToken::new());
+    let carried = with_areas.then(|| chosen.branches.branches.clone());
     let mut contributed = Contribution {
-        branches: chosen.branches.branches.clone(),
+        branches: carried.unwrap_or_default(),
         left_out: limited("", &chosen.branches.left_out),
     };
-    let (rules, with_areas) = (job.rules(CancellationToken::new()), linked.with_areas);
     let (guard, view) = (job.guard.clone(), capture.view.clone());
     let is_shared = blocker.is_none();
     let built = tokio::task::spawn_blocking(move || {
@@ -542,7 +612,7 @@ fn root_of(
     }
     let has_repository = !repository.names.is_empty();
     let mut files = repository.own;
-    if with_areas && chosen.has_operations {
+    if with_areas && !repository.heads.is_empty() {
         files.extend(repository.operations);
     }
     for (path, inode) in files {
@@ -553,7 +623,9 @@ fn root_of(
         root.put(&format!("{LINKED_REPO}/{path}"), slot);
     }
     if with_areas && has_repository {
-        let refs = encode_branches(&chosen.branches.branches)?;
+        let mut refs = chosen.branches.branches.clone();
+        refs.extend(chosen.branches.kept.clone());
+        let refs = encode_branches(&refs)?;
         let name = LINKED_REFS.rsplit_once('/').map_or(LINKED_REFS, |it| it.1);
         let slot = walk.made(name, refs.into_bytes());
         root.put(&format!("{LINKED_REPO}/{LINKED_REFS}"), slot);
@@ -575,6 +647,19 @@ fn limited(area: &str, names: &BTreeSet<String>) -> BTreeSet<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn submodules_are_named_by_their_directory() {
+        let found = submodules_in(".git/worktrees/agent-1/modules/lib/HEAD");
+        assert_eq!(found.as_deref(), Some("worktrees/agent-1/modules"));
+        for other in [
+            ".git/worktrees/agent-1/HEAD",
+            ".git/worktrees/modules/HEAD",
+            ".git/modules/lib/HEAD",
+        ] {
+            assert_eq!(submodules_in(other), None, "{other}");
+        }
+    }
 
     #[test]
     fn the_operation_of_a_checkout_is_found() {

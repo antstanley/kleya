@@ -50,6 +50,9 @@ pub struct EditLedger {
     left_out: BTreeSet<String>,
     /// Workspaces whose confirmed snapshot has not the contribution that it should have.
     behind: BTreeSet<WorkspaceName>,
+    /// Workspaces that this host took over at some time together with branches that no snapshot of
+    /// the contributor has yet.
+    taken_over: BTreeMap<WorkspaceName, u64>,
 }
 
 /// Areas that a snapshot of a workspace holds.
@@ -111,6 +114,7 @@ impl EditLedger {
     /// Forget a workspace whose tree is no longer this host's own.
     pub fn forget(&mut self, workspace: &WorkspaceName) -> bool {
         let was_behind = self.behind.remove(workspace);
+        self.taken_over.remove(workspace);
         self.give_areas_back(workspace) | self.workspaces.remove(workspace).is_some() | was_behind
     }
 
@@ -153,9 +157,30 @@ impl EditLedger {
         self.areas.retain(|_, captured| *captured != stored);
         // The branches that the snapshots of another workspace still have are outdated from now on.
         let before = self.contributor.replace(workspace.clone());
+        let taken_over = self.taken_over.iter();
+        let stored = taken_over.filter(|(_, since_ns)| **since_ns < captured_ns);
+        let stored: Vec<WorkspaceName> = stored.map(|(other, _)| other.clone()).collect();
+        for other in &stored {
+            self.taken_over.remove(other);
+        }
+        let outdated = before.into_iter().chain(stored);
         self.behind
-            .extend(before.filter(|before| before != workspace));
+            .extend(outdated.filter(|before| before != workspace));
         self.left_out = left_out;
+    }
+
+    /// Note that this host has taken over the branches in the snapshot of `workspace` at `now_ns`.
+    /// They are in no other snapshot until one of the contributor is confirmed.
+    pub fn take_over(&mut self, workspace: &WorkspaceName, now_ns: u64) {
+        self.taken_over.insert(workspace.clone(), now_ns);
+        self.behind.insert(workspace.clone());
+    }
+
+    /// Whether snapshots of `workspace` have to hold the shared areas, although it need not be the
+    /// contributor, because no other snapshot is known to have all of what its last one has.
+    #[must_use]
+    pub fn holds_areas(&self, workspace: &WorkspaceName) -> bool {
+        self.contributor.as_ref() == Some(workspace) || self.taken_over.contains_key(workspace)
     }
 
     /// The workspace whose last confirmed snapshot holds the shared areas.
@@ -329,6 +354,32 @@ mod tests {
         assert!(!ledger.wants_contribution(&two, false));
         ledger.set_behind(&two, true);
         assert!(ledger.forget(&two) && !ledger.wants_contribution(&two, false));
+    }
+
+    #[test]
+    fn branches_that_were_taken_over_stay_until_the_contributor_has_them() {
+        let [one, two] = ["one", "two"].map(|name| WorkspaceName::new(name).unwrap());
+        let mut ledger = EditLedger::default();
+        ledger.take_over(&two, 5);
+        assert!(ledger.holds_areas(&two) && !ledger.holds_areas(&one));
+        assert!(ledger.wants_contribution(&two, false));
+        ledger.set_behind(&two, false);
+        // A snapshot from before, or from the same moment, need not have them.
+        for captured_ns in [4, 5] {
+            ledger.confirm_areas(&one, captured_ns, BTreeSet::new());
+            assert!(ledger.holds_areas(&two) && !ledger.is_behind(&two));
+        }
+        ledger.confirm_areas(&one, 6, BTreeSet::new());
+        assert!(!ledger.holds_areas(&two) && ledger.holds_areas(&one));
+        assert!(ledger.is_behind(&two), "its branches are outdated");
+        // The contributor can be the one that was taken over.
+        ledger.take_over(&one, 7);
+        ledger.set_behind(&one, false);
+        ledger.confirm_areas(&one, 8, BTreeSet::new());
+        assert!(ledger.taken_over.is_empty() && !ledger.is_behind(&one));
+        ledger.take_over(&two, 9);
+        ledger.forget(&two);
+        assert!(!ledger.holds_areas(&two) && !ledger.is_behind(&two));
     }
 
     #[test]
