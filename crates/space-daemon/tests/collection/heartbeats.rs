@@ -298,7 +298,6 @@ async fn a_takeover_is_noticed_while_a_flush_uploads() {
         let (lab, host) = holder(seed, LeaseMode::Strict).await;
         let host = Arc::new(host);
         host.write("agent-1/edit.bin", &content(2)).await;
-        let other = take_over(&lab).await;
         let (reached, go_on) = (Arc::new(Notify::new()), Arc::new(Notify::new()));
         let hook = (Arc::clone(&reached), Arc::clone(&go_on));
         host.line.before_each(move |request| {
@@ -320,6 +319,9 @@ async fn a_takeover_is_noticed_while_a_flush_uploads() {
         let flushing = Arc::clone(&host);
         let flush = tokio::spawn(async move { flushing.flush().await });
         timeout(PATIENCE, reached.notified()).await.unwrap();
+        // The flush has found its lease unchanged, so only the heartbeat can notice this.
+        let other = take_over(&lab).await;
+        assert!(!host.is_read_only().await);
 
         lab.clock.advance(BEAT);
         let beating = Arc::clone(&host);
