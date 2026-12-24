@@ -136,7 +136,7 @@ pub async fn read_commit_object(repo: &Path, rev: &str) -> Result<Vec<u8>> {
         .stderr(Stdio::null())
         .kill_on_drop(true);
     tokio::time::timeout(GIT_TIMEOUT, async {
-        let mut child = cmd.spawn()?;
+        let mut child = space_nfs::beside_tasks(|| cmd.spawn())?;
         let mut stdout_buf = Vec::new();
         if let Some(stdout) = child.stdout.take() {
             let limit = u64::try_from(COMMIT_OBJECT_BYTES_MAX + 1).unwrap_or(u64::MAX);

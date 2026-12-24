@@ -5,7 +5,7 @@
 #![allow(clippy::panic, clippy::expect_used, clippy::print_stderr)]
 
 use space_nfs::{
-    is_space_mounted,
+    beside_tasks, is_space_mounted,
     proto::{mount_proc, nfs_proc, MOUNT_PROGRAM, NFS_PROGRAM},
     rpc::{read_rpc_record, write_rpc_record},
     unmount_space,
@@ -78,8 +78,11 @@ pub async fn run(program: &str, args: &[&str]) -> Output {
         .env("LC_ALL", "C")
         .current_dir("/")
         .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
         .kill_on_drop(true);
-    let ended = tokio::time::timeout(STEP_LIMIT, command.output()).await;
+    let output = async { beside_tasks(|| command.spawn())?.wait_with_output().await };
+    let ended = tokio::time::timeout(STEP_LIMIT, output).await;
     let Ok(output) = ended else {
         panic!("{program} {args:?} does not end");
     };

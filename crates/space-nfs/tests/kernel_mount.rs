@@ -854,3 +854,29 @@ async fn a_workspace_can_be_used_again_right_after_a_pause() {
     unmount(&space.mountpoint).await;
     space.server.shutdown().await;
 }
+
+/// The server cannot answer on a thread that waits for a new process to start. Here that process
+/// closes its copy of a file that is not stored yet, for which the kernel asks the server. It would
+/// also ask if `PATH` led to a directory of the Space.
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+async fn a_server_that_starts_a_command_answers_what_the_command_waits_for() {
+    let Some(space) = Served::mounted(false).await else {
+        return;
+    };
+    let file = space.write_and_hold("open.txt", b"not synced").await;
+    let limit = Duration::from_secs(30);
+    let mountpoint = space.mountpoint.clone();
+    // As in the daemon, on the thread that also serves.
+    let busy = tokio::spawn(async move { unmount_space(&mountpoint, false, limit).await });
+    let busy = tokio::time::timeout(2 * limit, busy).await;
+    let busy = busy
+        .expect("nothing goes on")
+        .unwrap()
+        .unwrap_err()
+        .to_string();
+    assert!(busy.contains("busy"), "{busy}");
+    assert_eq!(space.stored("open.txt").await, b"not synced");
+    blocking(move || drop(file)).await;
+    unmount(&space.mountpoint).await;
+    space.server.shutdown().await;
+}

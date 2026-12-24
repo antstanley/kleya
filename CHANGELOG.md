@@ -22,6 +22,8 @@ Resizing the terminal no longer breaks a `kleya connect` or `kleya node harness 
 
 **`kleya node revoke` now takes effect on your host first.** It stores the revocation, closes every session with the Node and refuses the Node from then on, and only then tells the Node. It therefore works when the Node is offline or does not answer, and exits with the new status `76` in that case. Repeat the command to tell the Node again. `--json` prints the result. Every other command that needs a paired Node refuses a revoked handle with status 2. See [Revoking a Node](docs/nodes.md#revoking-a-node).
 
+A Space no longer hangs while it is unmounted if your `PATH` has a directory in that Space, for example of an activated virtual environment.
+
 A Node that your host controls can no longer open sessions with a `kleya-noded` on your host. Only the controller of a host can.
 
 **Unmount and remount your Spaces after updating `kleyad`.** `kleyad` now gives a peer that has not authenticated only 64 KiB of buffer, one stream and a short time to do so, and closes the connection otherwise. It ignores a source for up to a minute after 1,024 failed dials. A `kleya-spaced` from an earlier release does not report its peers as authenticated, so a Space mounted before the update keeps working for you but serves no peers, which read from S3 instead, until you [mount it again](docs/spaces.md#garbage-collection-unmounting-and-daemon-lifecycle).

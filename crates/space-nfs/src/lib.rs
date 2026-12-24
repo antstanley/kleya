@@ -29,6 +29,7 @@ pub mod rpc;
 pub mod server;
 mod stability;
 pub mod storage;
+mod tasks;
 pub mod vfs;
 mod volume;
 pub mod xdr;
@@ -48,6 +49,7 @@ pub use mount::{
 };
 pub use server::{NfsServer, NfsServerHandle};
 pub use storage::{EncryptedLocalStore, Room, StoreTx, SyncStats};
+pub use tasks::beside_tasks;
 pub use vfs::{
     Capture, EditTimes, FlushedFile, HeldFile, Kept, Reclaimed, RemoteFile, SpaceVfs, Staged,
     UnflushedContent,
