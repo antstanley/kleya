@@ -6,14 +6,16 @@
 
 use super::SpaceVfs;
 use crate::{
+    flights::in_order,
     inode_locks::ExclusiveInodeLock,
     storage::{Room, StoreTx, StoredInode},
 };
 use space_core::{
+    limits::HYDRATION_INFLIGHT_CHUNKS_MAX,
     model::{Blake3Digest, InodePayload},
     Result, SpaceError,
 };
-use std::collections::BTreeSet;
+use std::{collections::BTreeSet, sync::Arc};
 
 /// A file whose content is in the bucket and not in the local store.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -22,6 +24,30 @@ pub struct RemoteFile {
     pub ino: u64,
     /// Path of each of its names.
     pub names: Vec<String>,
+}
+
+/// What has become of a file whose content was to be stored with it.
+#[derive(Debug, Clone)]
+pub enum Kept {
+    /// The content is in the local store, or the file has been deleted meanwhile.
+    Here,
+    /// The content exists nowhere any more.
+    Nowhere,
+    /// The content could not be read, for this reason.
+    Unreadable(Arc<SpaceError>),
+}
+
+/// Why the copy of a file was not finished.
+enum Unfinished {
+    Content(Kept),
+    /// The local store has failed.
+    Store(SpaceError),
+}
+
+impl From<SpaceError> for Unfinished {
+    fn from(err: SpaceError) -> Self {
+        Self::Store(err)
+    }
 }
 
 impl StoredInode {
@@ -55,50 +81,63 @@ impl SpaceVfs {
         Ok(files.collect())
     }
 
-    /// Store the content of a file with it. Nothing that a client can see changes. Returns
-    /// `false`, and stores nothing, if the content exists nowhere any more.
+    /// Store the content of a file with it. Nothing that a client can see changes. If the content
+    /// cannot be had, nothing is stored.
     ///
-    /// Fails with the error of the hydrator if that cannot tell.
-    pub async fn store_content(&self, ino: u64) -> Result<bool> {
+    /// Fails if the local store does, and if the chunks do not make up the file.
+    pub async fn store_content(&self, ino: u64) -> Result<Kept> {
         let lock = self.inode_locks.exclusive(ino).await;
         let Some(inode) = self.store.get_inode(ino)?.filter(StoredInode::is_remote) else {
-            return Ok(true);
+            return Ok(Kept::Here);
         };
-        let stored = self.copy_chunks(&lock, &inode).await;
-        if !matches!(stored, Ok(true)) {
-            // They are not read while the file is remote, and any change removes them first.
-            let clear = |tx: &mut StoreTx<'_>, _: &mut _| tx.write_whole(ino, Some(b""));
-            if let Err(error) = self.change_remote(&lock, Room::Reserve, clear) {
-                tracing::warn!(%error, "a part of a file stays until the store is opened again");
-            }
+        let Err(unfinished) = self.copy_chunks(&lock, &inode).await else {
+            return Ok(Kept::Here);
+        };
+        // They are not read while the file is remote, and any change removes them first.
+        let clear = |tx: &mut StoreTx<'_>, _: &mut _| tx.write_whole(ino, Some(b""));
+        if let Err(error) = self.change_remote(&lock, Room::Reserve, clear) {
+            tracing::warn!(%error, "a part of a file stays until the store is opened again");
         }
-        stored
+        match unfinished {
+            Unfinished::Content(kept) => Ok(kept),
+            Unfinished::Store(err) => Err(err),
+        }
     }
 
     /// Copy the content into extents chunk by chunk, because it need not fit into memory. The
     /// file stays remote until the last one is stored.
-    async fn copy_chunks(&self, lock: &ExclusiveInodeLock, inode: &StoredInode) -> Result<bool> {
+    async fn copy_chunks(
+        &self,
+        lock: &ExclusiveInodeLock,
+        inode: &StoredInode,
+    ) -> std::result::Result<(), Unfinished> {
         let mut copied = 0;
         self.change_remote(lock, Room::Free, |tx, _| {
             tx.write_whole(lock.ino(), Some(b""))
         })?;
-        for digest in inode.remote_chunks() {
-            let chunk = match self.store.get_cached_chunk(&digest) {
-                Ok(Some(cached)) => Some(cached),
-                _ => self.hydrator.fetch_chunk(&digest).await?,
-            };
-            let Some(chunk) = chunk else {
-                return Ok(false);
-            };
+        let mut digests = inode.remote_chunks().into_iter();
+        let next = || {
+            let digest = digests.next()?;
+            Some(async move {
+                match self.flights.read_for_flush(&digest).await {
+                    Ok(Some(chunk)) => Ok(chunk),
+                    Ok(None) => Err(Unfinished::Content(Kept::Nowhere)),
+                    Err(err) => Err(Unfinished::Content(Kept::Unreadable(err))),
+                }
+            })
+        };
+        let store = |chunk: Arc<Vec<u8>>| {
             self.change_remote(lock, Room::Free, |tx, _| {
                 tx.write_extents(lock.ino(), copied, &chunk)
             })?;
             copied += chunk.len() as u64;
-        }
+            Ok(())
+        };
+        in_order(HYDRATION_INFLIGHT_CHUNKS_MAX, next, store).await?;
         if copied != inode.size {
-            return Err(SpaceError::Validation {
+            return Err(Unfinished::Store(SpaceError::Validation {
                 reason: format!("the chunks of a file of {} bytes have {copied}", inode.size),
-            });
+            }));
         }
         // No snapshot that was begun before this contains the file.
         let now = self.store.next_monotonic_ns();
@@ -108,7 +147,7 @@ impl SpaceVfs {
             current.content_ns = now;
             tx.put_inode(current)
         })?;
-        Ok(true)
+        Ok(())
     }
 
     /// Commit `change` to a locked file, unless it has been deleted.

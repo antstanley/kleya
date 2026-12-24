@@ -486,7 +486,11 @@ impl BusRouter {
     /// Build a `BusResponse::HostInfo` response for this daemon.
     #[must_use]
     pub fn host_info(&self) -> BusResponse {
+        let addr = self.endpoint.addr();
+        let relay_url = addr.relay_urls().next().map(ToString::to_string);
         BusResponse::HostInfo {
+            relay_url,
+            direct_addrs: addr.ip_addrs().map(ToString::to_string).collect(),
             endpoint_id: self.identity.endpoint_id(),
             pqc_digest: self.identity.pqc_digest(),
             fingerprint: self.identity.fingerprint(),

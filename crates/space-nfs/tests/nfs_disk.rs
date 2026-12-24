@@ -12,8 +12,8 @@ use space_nfs::{
     limits::{STORE_RESERVE_BYTES, STORE_RESERVE_FILE_BYTES},
     proto::{nfs_proc, CreateHow3, NfsStat3, SAttr3, NFS_PROGRAM},
     xdr::{XdrReader, XdrWriter},
-    ChunkHydrator, ColdReadPolicy, EncryptedLocalStore, NfsEndpoint, NfsServer, NfsServerHandle,
-    SpaceVfs, VolumeSpace,
+    ChunkHydrator, ColdReadPolicy, EncryptedLocalStore, FetchIntent, Kept, NfsEndpoint, NfsServer,
+    NfsServerHandle, SpaceVfs, VolumeSpace,
 };
 use std::{
     fs::File,
@@ -44,7 +44,7 @@ fn letters(letter: u8) -> Vec<u8> {
 
 #[async_trait]
 impl ChunkHydrator for Letters {
-    async fn fetch_chunk(&self, digest: &Blake3Digest) -> Result<Option<Vec<u8>>> {
+    async fn fetch_chunk(&self, digest: &Blake3Digest, _: &FetchIntent) -> Result<Option<Vec<u8>>> {
         let mut chunks = (b'a'..=b'z').map(letters);
         Ok(chunks.find(|chunk| Blake3Digest::hash(chunk) == *digest))
     }
@@ -388,11 +388,15 @@ struct Filling(std::path::PathBuf, AtomicBool);
 
 #[async_trait]
 impl ChunkHydrator for Filling {
-    async fn fetch_chunk(&self, digest: &Blake3Digest) -> Result<Option<Vec<u8>>> {
+    async fn fetch_chunk(
+        &self,
+        digest: &Blake3Digest,
+        intent: &FetchIntent,
+    ) -> Result<Option<Vec<u8>>> {
         if *digest == Blake3Digest::hash(&letters(b'b')) && !self.1.swap(true, SeqCst) {
             fill(&self.0);
         }
-        Letters.fetch_chunk(digest).await
+        Letters.fetch_chunk(digest, intent).await
     }
 }
 
@@ -432,6 +436,6 @@ async fn content_that_cannot_be_stored_gives_its_space_back() {
     assert_eq!(read.data, letters(b'b'));
 
     std::fs::remove_file(other).unwrap();
-    assert!(vfs.store_content(file).await.unwrap());
+    assert!(matches!(vfs.store_content(file).await, Ok(Kept::Here)));
     assert_eq!(parts(), 2);
 }

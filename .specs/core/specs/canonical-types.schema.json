@@ -323,13 +323,15 @@
         {
           "type": "object",
           "additionalProperties": false,
-          "required": ["kind", "endpoint_id", "pqc_digest", "fingerprint", "revision"],
+          "required": ["kind", "endpoint_id", "pqc_digest", "fingerprint", "revision", "relay_url", "direct_addrs"],
           "properties": {
             "kind": { "const": "host-info" },
             "endpoint_id": { "$ref": "https://kleya.dev/schemas/canonical-types.schema.json#/$defs/IrohEndpointId" },
             "pqc_digest": { "$ref": "https://kleya.dev/schemas/canonical-types.schema.json#/$defs/Blake3Digest" },
             "fingerprint": { "$ref": "https://kleya.dev/schemas/canonical-types.schema.json#/$defs/Blake3Digest" },
-            "revision": { "type": "string", "minLength": 1, "maxLength": 64 }
+            "revision": { "type": "string", "minLength": 1, "maxLength": 64 },
+            "relay_url": { "type": ["string", "null"], "minLength": 1 },
+            "direct_addrs": { "type": "array", "items": { "type": "string", "minLength": 1 } }
           }
         },
         {

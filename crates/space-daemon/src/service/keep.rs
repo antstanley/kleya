@@ -5,13 +5,13 @@
 //! chunk leaves the last set that has it, its content is stored with the files that go on here.
 
 use super::{state::AttachedSpace, SpaceDaemon};
-use crate::packlets::is_damage;
+use crate::packlets::is_unusable;
 use space_core::{
     model::{Blake3Digest, WorkspaceName},
     Result, SpaceError,
 };
-use space_nfs::RemoteFile;
-use std::collections::BTreeSet;
+use space_nfs::{Kept, RemoteFile};
+use std::{collections::BTreeSet, sync::Arc};
 use tracing::warn;
 
 /// Why chunks leave the carry set of a workspace.
@@ -30,16 +30,16 @@ fn workspace_of(name: &str) -> Option<WorkspaceName> {
     workspace.and_then(|workspace| WorkspaceName::new(workspace).ok())
 }
 
-/// Whether `err` says that the content itself is of no use.
-///
-/// If a packlet has a key that is not known, or the index has no room for it, the content may be
-/// in there.
-const fn is_unusable(err: &SpaceError) -> bool {
-    let may_be_elsewhere = matches!(
-        err,
-        SpaceError::UnknownKeyId { .. } | SpaceError::PayloadTooLarge { .. }
-    );
-    is_damage(err) && !may_be_elsewhere
+/// What a flush of `workspace` ends with because the content of the file `name` is not kept. A
+/// missing key stays recognisable, as the flush is repeated with the keys that are then current.
+fn not_kept(workspace: &WorkspaceName, name: &str, cause: &SpaceError) -> SpaceError {
+    match cause {
+        SpaceError::UnknownKeyId { key_id } => SpaceError::UnknownKeyId { key_id: *key_id },
+        _ => SpaceError::FlushIncomplete {
+            workspace: workspace.clone(),
+            reason: format!("the content of '{name}' could not be kept: {cause}"),
+        },
+    }
 }
 
 impl AttachedSpace {
@@ -95,20 +95,24 @@ impl SpaceDaemon {
     ) -> Result<()> {
         for file in attached.files_to_keep(workspace, leaving)? {
             let name = file.names.first().map_or("", String::as_str);
-            match attached.vfs.store_content(file.ino).await {
-                Ok(true) => {}
-                Ok(false) => warn!(
-                    file = name,
-                    "the content of a file is stored nowhere any more"
-                ),
-                Err(err) if is_unusable(&err) => {
-                    warn!(file = name, error = %err, "the content of a file cannot be used");
+            let cause = match attached.vfs.store_content(file.ino).await {
+                Ok(Kept::Here) => continue,
+                Ok(Kept::Nowhere) => {
+                    warn!(
+                        file = name,
+                        "the content of a file is stored nowhere any more"
+                    );
+                    continue;
                 }
-                Err(err) => {
-                    warn!(file = name, error = %err, "the content of a file could not be kept");
-                    return Err(err);
-                }
+                Ok(Kept::Unreadable(err)) => err,
+                Err(err) => Arc::new(err),
+            };
+            if is_unusable(&cause) {
+                warn!(file = name, error = %cause, "the content of a file cannot be used");
+                continue;
             }
+            warn!(file = name, error = %cause, "the content of a file could not be kept");
+            return Err(not_kept(workspace, name, &cause));
         }
         Ok(())
     }

@@ -147,7 +147,7 @@ KLEYA_PEER_DIRECT_ADDRS=192.168.1.50:51820 kleya connect my-box
 - macOS ships `/sbin/mount_nfs` and `/sbin/umount` natively (no FUSE or kernel extension needed).
 - Mounts use `locallocks,nobrowse,nosuid,nodev,vers=3` over a Unix socket that only you can open, so Spotlight and Finder do not index or interfere with sparse workspaces.
 - If `kleya-spaced` was killed, its mount stays without a server. Close shells and editors inside `~/space/<NAME>` and run `kleya space mount` again, which removes the old mount first and can take 10 seconds longer for that. If it says that an earlier mount is still there, run `umount -f ~/space/<NAME>` and mount again.
-- **Offline cold reads:** Reading an uncached file while offline waits, and fails with an I/O error after 15 seconds. Reconnect to S3 or a peer with the chunk and retry.
+- **Offline cold reads:** Reading an uncached file while offline waits, and fails with an I/O error after 15 seconds. Reconnect to S3 or a peer with the chunk and retry. Right after mounting a large Space, a read can wait for longer, because `kleya-spaced` is still [finding out where the contents are](spaces.md#where-file-contents-come-from).
 
 ### `Permission denied` under `sudo` or from a root service
 

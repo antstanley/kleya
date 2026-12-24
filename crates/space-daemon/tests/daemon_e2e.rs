@@ -79,8 +79,12 @@ mod teardown;
 use mounts::FakeMounts;
 use nfs_client::RpcClient;
 
+#[path = "daemon_e2e/connections.rs"]
+mod connections;
 #[path = "daemon_e2e/inbound_sessions.rs"]
 mod inbound_sessions;
+#[path = "daemon_e2e/stream_cost.rs"]
+mod stream_cost;
 
 struct TestKleyad {
     run_dir: PathBuf,
@@ -1824,7 +1828,7 @@ async fn grant_expiry_and_peer_revoke_zeroize_keys_and_enforce_role_authorizatio
     assert!(daemon_a.daemon().content().has_active_creds());
 
     // Reader peer B connects to Host A and attempts to forge a RevokeCredentials broadcast -> REJECTED!
-    let _reader_client = daemon_b
+    let reader_client = daemon_b
         .daemon()
         .connect_peer(kleyad_a.endpoint_id, None, kleyad_a.direct_addrs.clone())
         .await
@@ -1834,10 +1838,11 @@ async fn grant_expiry_and_peer_revoke_zeroize_keys_and_enforce_role_authorizatio
         .mesh()
         .announce(&ControlFrame::RevokeCredentials { generation: 99 })
         .await;
-    // Wait for Host A to reject and evict Reader B's inbound control stream!
+    // Wait for Host A to reject and evict Reader B's inbound control stream! Peer C has connected
+    // by itself, and stays.
     wait_until(Duration::from_secs(5), || {
-        let d = Arc::clone(daemon_a.daemon());
-        async move { d.mesh().authenticated_inbound_count() == 0 }
+        let ended = !reader_client.is_alive();
+        async move { ended }
     })
     .await;
     assert!(

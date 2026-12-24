@@ -730,6 +730,11 @@ impl EncryptedLocalStore {
         self.cache.contains(digest)
     }
 
+    #[cfg(test)]
+    pub(crate) fn is_unread_prefetch(&self, digest: &Blake3Digest) -> bool {
+        self.cache.is_unread(digest)
+    }
+
     /// Verify, AEAD-seal under `k_local`, and store a chunk into the `NVMe` LRU cache.
     ///
     /// Succeeds as well if the chunk is right but cannot be stored, which is logged and counted.

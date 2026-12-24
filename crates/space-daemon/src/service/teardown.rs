@@ -84,6 +84,7 @@ impl SpaceDaemon {
                 return;
             }
         };
+        attached.vfs.flights().close();
         self.forget_shared_keys();
         self.replace_encapsulation_key();
         // The fields that are not named hold keys, or what was read with them, and are dropped.
@@ -119,6 +120,7 @@ impl SpaceDaemon {
     /// Drop the store access, credentials and content that other parts of the daemon hold.
     fn forget_shared_keys(&self) {
         self.access.set_source(None);
+        self.peers.set_source(None);
         self.hydrator.set_s3(None);
         self.packlet_index.clear();
         self.content.clear();
@@ -233,6 +235,7 @@ impl SpaceDaemon {
             Err(err) if !teardown.accepts_unflushed() => return Err(err),
             read => logged(read),
         };
+        attached.vfs.flights().close();
         if let Err(err) = attached.local.seal() {
             warn!(error = %err, "the local store stays marked as having unflushed edits");
         }

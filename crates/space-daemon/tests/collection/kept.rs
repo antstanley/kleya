@@ -248,8 +248,10 @@ async fn damaged_content_holds_no_flush_up() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn content_whose_key_is_missing_holds_the_flush_up() {
     let moved = content(1);
-    let (lab, host) = host_with_remote(0xDE, &[("moved", &moved)]).await;
+    let (lab, mut host) = host_with_remote(0xDE, &[("moved", &moved)]).await;
     host.move_out("ws/agent-1/moved", "shared/moved").await;
+    // The next daemon has not read the header of the packlet yet.
+    host.crash().await;
     let packlet = lab.packlet_with(&moved).await;
     let stored = lab.disk.get(&packlet).await.unwrap().unwrap().bytes;
     let mut of_another_key = stored.clone();
@@ -257,6 +259,8 @@ async fn content_whose_key_is_missing_holds_the_flush_up() {
     of_another_key[PACKLET_PREFIX_BYTES - 1] ^= 1;
     let any = PutCondition::Unconditional;
     lab.disk.put(&packlet, of_another_key, any).await.unwrap();
+    host.start().await;
+    host.hold(false).await;
 
     host.write("agent-1/new", &content(3)).await;
     let refused = host.flush().await.unwrap_err().to_string();

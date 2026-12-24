@@ -136,6 +136,14 @@ impl ChunkCache {
         self.shared.state().index.contains(digest)
     }
 
+    /// Whether a chunk was prefetched and has not been used since.
+    #[cfg(test)]
+    pub(crate) fn is_unread(&self, digest: &Blake3Digest) -> bool {
+        let chunks = self.shared.state().index.changed_since(0);
+        let chunk = chunks.iter().find(|chunk| chunk.digest == *digest);
+        chunk.is_some_and(|chunk| chunk.unread)
+    }
+
     /// Store a chunk if possible. Fails only if the content is wrong or the store is locked.
     pub(crate) fn put(
         &self,

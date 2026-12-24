@@ -1,6 +1,6 @@
 # 03 — Sparse Storage Engine and S3 Protocol
 
-**Status:** Draft · **Date:** 2026-12-23 · **Owner:** Ant Stanley · **Scope:** spaces
+**Status:** Draft · **Date:** 2026-12-24 · **Owner:** Ant Stanley · **Scope:** spaces
 
 `kleya-spaced` separates eager, lightweight metadata replication from lazy, sub-file data hydration for the Merkle entities defined in [`01-domain-model.md`](01-domain-model.md). Every participating host caches the full namespace metadata tree in an embedded `redb` database while fetching file payload chunks on demand from online peers via `kleyad` or encrypted `.spack` packlets directly from S3-compatible object storage.
 
@@ -270,19 +270,39 @@ One case needs an operator. A host can be suspended between steps 3 and 4 for so
 
 ```text
 NFSPROC3_READ(inode, offset, count)
-  ├─▶ Lease-holder local upper extent exists? ──yes──▶ pread() + AEAD-open local 64 KiB extent (0 ms WAN)
-  └─▶ Map [offset, offset+count) to ChunkRef slice
-        ├─▶ Hit in local encrypted NVMe LRU cache? ──yes──▶ AEAD-open + return verified bytes
-        └─▶ Miss:
-              1. Query connected peers via kleyad-bridged kleya/space/1 stream (64 MiB window)
-              2. If no direct peer path (or peer only reachable via throttled public relay
-                 while S3 is reachable), issue S3 HTTP Range GET directly from kleya-spaced
-              3. Decrypt frame, verify blake3(plaintext) == expected digest, seal into local LRU
-              4. On first cold read in a directory, queue background batch prefetch of
-                 sibling SingleChunk files (<= 64 KiB, max 32 files / 1 MiB per trigger)
+  ├─▶ Local upper extents exist? ──yes──▶ AEAD-open local 64 KiB extents (0 ms WAN)
+  └─▶ Map [offset, offset+count) to ChunkRef slice; for up to 64 chunks at once:
+        ├─▶ Hit in local encrypted NVMe LRU cache? ──yes──▶ AEAD-open + return
+        └─▶ Miss: join the chunk's flight, or start one
+              1. Ask the connected peers in endpoint order, one after another, then S3,
+                 then the peers that failed during the last 60 s
+              2. Miss, error or no answer within 5 s ──▶ ask the next source
+              3. First verified chunk ends the flight; seal into local LRU; wake every waiter
+        Assemble chunks in file order, then reply
 ```
 
-When an indexed packlet no longer exists, `kleya-spaced` drops it from the packlet index, rebuilds the index from the current `packlets/` listing, and looks the chunk up once more before reporting it missing. Another packlet may still hold the same chunk. A packlet that has disappeared since the listing, or whose header is damaged, is left out of the index with a warning, so that it does not hide the intact ones.
+**Flights.** At most one flight exists per `Blake3Digest`; reads, prefetch and flushes that need the same chunk share it. A flight is owned by the daemon rather than the RPC that started it, so it survives a client retry. It ends at the first verified chunk, or when every source has missed or failed. Requests still waiting then start another flight, with the backoff and limits in [`05-loopback-nfs-and-recovery.md`](05-loopback-nfs-and-recovery.md#partition-degradation-and-recovery-matrix). The time limit of a chunk runs from the start of the first flight that a read or flush needed, so the chunks of a large file that still wait for a free flight do not time out. A flush uses the same flights for chunks outside its carry set and for [content that leaves the snapshots](#content-that-leaves-the-snapshots), of which it reads several chunks at once. It repeats a flight that failed to reach a source, until `COLD_READ_TIMEOUT_SECONDS` have passed. It stops at once, unless discovery is still reading headers, if every source has missed, if the content cannot be used or if its key is missing, because none of these passes with time.
+
+When the server stops, it aborts every flight that no flush waits for, and has stopped only when their requests have ended; the flush that follows can start its own. Before the keys are dropped, at grant expiry, revocation and the end of a teardown, all flights are aborted and no other can start. No flight outlasts the keys, and an aborted flight never writes to the cache.
+
+**Verification.** Both sources verify `blake3(plaintext) == digest`, and the flight verifies it again before it stores the chunk. "Not found", an error or a failed verification never ends a flight while another source remains. A chunk counts as missing only if every source has answered that it does not have it. If one source has it damaged and another failed for a reason that leaves open whether it has the chunk, the flight ends with the second error. A flush gives up damaged content, and must not do so while the chunk may still be had. A verified chunk is returned to its readers even when it cannot be cached.
+
+**Concurrency.** A daemon runs at most `HYDRATION_INFLIGHT_CHUNKS_MAX` flights. Prefetch holds at most `HYDRATION_PREFETCH_INFLIGHT_MAX` of them, so it cannot starve foreground reads. A foreground read that joins a prefetch flight promotes it to foreground, also while it is running, and its chunk then does not count as prefetched in the cache.
+
+**Directory prefetch.** The first successful cold read in a directory queues sibling `SingleChunk` files, bounded by `PREFETCH_MAX_FILES` and `PREFETCH_MAX_BYTES`, once per directory per mount. A read also counts as cold if its chunk arrived after the client had been told to come back. Beyond `HYDRATION_PREFETCH_QUEUED_MAX` chunks, nothing more is queued.
+
+---
+
+## Packlet discovery
+
+S3 can serve a chunk once its packlet header is indexed. `kleya-spaced` starts discovery in the background when S3 access is installed: it lists `packlets/` and reads unknown headers with `PACKLET_DISCOVERY_CONCURRENCY` concurrent requests. The index is kept in memory.
+
+A flight never runs its own listing. If no peer has the chunk and it is not indexed, the flight waits for discovery until the chunk is indexed, the run ends, or `HYDRATION_ATTEMPT_TIMEOUT_MS` passes. Reading the chunk afterwards has a limit of the same length of its own.
+
+- **Miss.** Only a run whose listing began after the flight started can show that S3 does not have the chunk, because the chunk may have been stored after an earlier listing. If the active run is older, the flight requests another. Runs start at most once per `PACKLET_DISCOVERY_INTERVAL_MS`.
+- **Failure.** If the wait times out, or a request of the run fails, S3 counts as failed for that flight. The next run reads only the headers that are still unknown. A full index also counts as a failure and is logged, never as a miss.
+
+A header that is missing or fails verification is logged and skipped without failing the run, so that it does not hide the intact ones. When a `Range GET` finds that an indexed packlet no longer exists, the index forgets that packlet and a new run reads the current listing and every header again, because another packlet may hold the same chunk. The flight looks its chunk up once more after that run before S3 counts as having missed. If the chunk is still not found and a packlet is of a key generation that this host does not have, the result is `UnknownKeyId`, not a miss.
 
 ---
 
@@ -315,6 +335,7 @@ The cache holds only chunks that can be fetched again, so any cached chunk may b
 - Supported stores answer a conditional `GET` with `304` and a `Date` header. The contract tests check it for each store. If one does not, reading the access record costs a full `GET`.
 - The in-memory cache index takes about 120 bytes for each chunk. Measured with 330,000 chunks, about the default `cache_max_gib` of 20, it adds 41 MB, and the store opens within 0.8 s in 99 of 100 cases.
 - Chunks of large files average close to `CHUNK_AVG_BYTES`. Measured on 2026-12-23: 66.4 KiB for 1 GiB of random data, and 63.1, 66.1 and 65.3 KiB for the files over 64 KiB among Rust sources, programs and shared libraries, the last chunk of each file included.
+- Discovery makes two small requests for each packlet, about 262,000 for 1 TiB. Until it has read a packlet's header, the chunks in that packlet come only from peers. For 50 GiB in 6,400 packlets, a run took 5.3 to 5.4 seconds from a host in the region of an AWS S3 bucket (three runs), and 11.7 to 16.3 seconds at a simulated round trip of 50 ms with assumed delays in the store (200 runs; `crates/space-daemon/tests/discovery_time.rs`, 2026-12-23).
 
 **Decisions**
 
@@ -351,6 +372,12 @@ The cache holds only chunks that can be fetched again, so any cached chunk may b
 - *No tolerance after a revocation.* **Rule 5 has no skew.** The tolerance after expiry exists for honest writers. The revocation command releases or reports the workspaces that the member held, so a write caught in between is not left unexplained.
 - *Keep the last good leases in the record.* **Not in a file on the operator's machine.** The entry is signed and stored in the same write as the revocation it belongs to. It cannot be lost, go stale or be matched to the wrong revocation, and any machine with the keys can finish the repair.
 - *A rotation leaves no live member behind unnoticed.* **Refuse to publish while a live member could not get keys.** Otherwise a rotation would cut off hosts whose presence happens to be damaged, and report success. The operator can accept the gap for an urgent revocation.
+
+- *One chunk per peer request.* **Hydration sends single-digest `FETCH_CHUNKS` requests.** Batches would tie the fate of many chunks to one stream.
+- *Peers before S3.* **Ask peers in endpoint order and S3 last, one source at a time.** Peers can have chunks that are not in S3 yet, and reading from them costs no requests. The order takes no account of speed: a host beside its bucket still asks a distant peer first.
+- *A peer that fails goes last.* **For 60 seconds after a failed or unanswered attempt (`PEER_LAST_AFTER_FAILURE`), ask a peer only after S3.** A peer that hangs would otherwise cost every chunk the 5 seconds of an attempt. It is still asked, because it may be the only one that has a chunk, and an answer puts it back in its place. The choice is made before each attempt, so flights that are under way pass over it as well.
+- *Sixty-four header reads at once.* **Set `PACKLET_DISCOVERY_CONCURRENCY` to 64.** With 16, the same run took 19.6 to 19.9 seconds from the region of the bucket, more than the 15 seconds that a restart should cost there.
+- *The packlet index stays in memory.* **Keep `PACKLET_INDEX_ENTRIES_MAX` at 1,000,000 chunks and rebuild the index after a restart.** That covers about 61 GiB of large files, and less with many small ones. In a larger Space, some chunks cannot be read from S3. Moving the index to the local store is a separate change, to be proposed when a Space comes near that size.
 
 **Open questions**
 

@@ -1563,6 +1563,8 @@ fn own_host_info(revision: &str) -> BusResponse {
         pqc_digest: Blake3Digest::new("4".repeat(64)).unwrap(),
         fingerprint: Blake3Digest::new("5".repeat(64)).unwrap(),
         revision: revision.to_owned(),
+        relay_url: None,
+        direct_addrs: Vec::new(),
     }
 }
 

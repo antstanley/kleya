@@ -114,6 +114,15 @@ kleya space status work
 kleya space status work --json
 ```
 
+### Where file contents come from
+
+A mount shows every file at once, and fetches contents when a program reads them. The chunks that one read touches are fetched side by side, up to 64 at a time, and the first read in a directory also brings its other small files in the background.
+
+- **Other hosts.** `kleya-spaced` connects by itself to every host that has the Space attached, right after an attach and then once a minute, up to 64 hosts. You do not have to configure anything. A host that has just been attached can take a minute to appear in `kleya space status`.
+- **S3.** A chunk that no connected host has is read from the bucket. After each mount, `kleya-spaced` first has to learn which object holds which chunk. This runs in the background and takes longer the more the Space holds: for 50 GiB, about 5 seconds on a Node in the region of the bucket, and about 15 seconds at a round trip of 50 ms. Until then, reading a file that no connected host has can pause.
+
+Connected hosts are always asked before S3, one after another, even if the bucket is closer. A host that does not answer is given up after 5 seconds, and for the next minute it is asked only after S3.
+
 ## Namespace layout & four consistency slices
 
 Inside a mounted Space (for example `~/space/work/`), every path routes deterministically to one of four consistency slices:
@@ -353,7 +362,7 @@ See the [Credentials Guide](credentials.md) for preset allowlists, provider bind
 
 - **`strict` mode *(default)*:** If S3 is unreachable for more than **120 seconds** (`LEASE_STRICT_GRACE_SECONDS`), local writes to the leased workspace are fenced to prevent split-brain divergence.
 - **`optimistic` mode:** Allows continued local writes while offline and reconciles upon reconnect; if another host took over the workspace in the meantime, your stale epoch is fenced on sync.
-- **Cold reads while offline:** Wait for a source and fail with an I/O error after 15 seconds (`COLD_READ_TIMEOUT_SECONDS`). Files that are cached or changed locally stay readable meanwhile.
+- **Cold reads while offline:** Wait for a source and fail with an I/O error after 15 seconds (`COLD_READ_TIMEOUT_SECONDS`). Files that are cached or changed locally stay readable meanwhile. See [Where file contents come from](#where-file-contents-come-from).
 
 ### Chunk cache and disk space
 

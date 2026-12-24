@@ -1,6 +1,6 @@
 # 03 — Unix-Socket Capability Bus (`v1`)
 
-**Status:** Draft · **Date:** 2026-12-23 · **Owner:** Ant Stanley · **Scope:** core
+**Status:** Draft · **Date:** 2026-12-24 · **Owner:** Ant Stanley · **Scope:** core
 
 `kleya-ipc` defines the versioned local Unix-socket bus (`ipc_version = 1`) connecting `kleya` (CLI), `kleyad` (Core), and pluggable capability daemons (`kleya-noded`, `kleya-spaced`, and future `kleya-<cap>d`). All framing and stream relaying uses 100% safe Rust (`unsafe_code = "forbid"`).
 
@@ -44,7 +44,7 @@ SessionAuthenticated(session_id) ──────▶ Raises the connection's r
 - **Core control RPCs (`BusRequest` / `BusResponse` in [`canonical-types.schema.json`](canonical-types.schema.json)):**
   - `RegisterCapability` / `UnregisterCapability` — registers a `CapabilityDescriptor` carrying capability name, instance ID, ALPN, optional `route_key`, `CapabilityAuthPolicy`, control socket path, revision, and `ipc_version`; kernel EOF on the registration socket unregisters the capability immediately on crash.
   - `ListCapabilities` — returns active `CapabilityDescriptor` records (capability name, instance, ALPN, `route_key`, `auth_policy`, control socket, and revision) for `kleya cap list` and CLI command dispatch.
-  - `HostInfo` — returns local `EndpointId`, `mldsa65` public key digest, composite `BLAKE3` fingerprint, and `kleyad` revision.
+  - `HostInfo` — returns local `EndpointId`, `mldsa65` public key digest, composite `BLAKE3` fingerprint, and `kleyad` revision, and the relay URL and direct socket addresses at which other hosts may reach this one now. `kleya-spaced` publishes them to the other hosts of its Space.
   - `DialPeer` / `CloseSession` — opens or closes a per-ALPN QUIC connection to a remote `EndpointId` (with optional `route_key`, `relay_url`, and `direct_addrs` hints), delivering `BusResponse::SessionOpened` carrying a 32-byte `channel_binding` derived from the QUIC TLS 1.3 exporter (`EXPORTER-kleya-cap-v1`) so `capability-e2e` capabilities bind their inner handshakes to the outer QUIC channel without importing `iroh`. `verified_peer_pqc` in `SessionOpened` is the pinned `node_pqc` when the peer holds the role `node`, and null otherwise. A `HostBinding` holds no post-quantum digest for the controller, so a session opened by this host's controller carries null.
   - `SessionAuthenticated` — tells `kleyad` that the inner handshake of an incoming `capability-e2e` session succeeded. `kleyad` raises the connection's receive limits and stops its 20-second authentication deadline (see [Receive limits before authentication](02-transport-and-alpn-router.md#receive-limits-before-authentication)). Every `capability-e2e` capability must send it, and must send `CloseSession` for a session that it refuses or ends. Only `capability` clients may send it; others get `unauthorized`. An unknown or closed session gets `not-found`. Repeating it, or sending it for a session whose limits are already raised, returns `Ok` and changes nothing.
   - `OpenStream` — requests a new bidirectional or unidirectional QUIC stream on an active session and receives `BusResponse::StreamReady` carrying a single-use 32-byte hex `claim_token` (`StreamClaimToken`, 10-second expiry, single claim, rejected on replay).

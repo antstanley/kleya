@@ -6,12 +6,13 @@ use super::state::{AttachedSpace, DaemonState, GrantEnd, SpaceState, SuspendedSp
 use super::{build_object_store, not_attached, ActiveLease, CommitSigner, PresenceOf, SpaceDaemon};
 use crate::{
     access::{AccessSource, Followed},
-    hydrate::S3Fallback,
     lease_marks::LeaseMarksFile,
     limits::{BYTES_PER_GIB, HAND_BACK_TIMEOUT},
     local_store::LocalStore,
+    peers::PeerSource,
     records::read_manifest,
     snapshot_sync::{load_snapshot, LoadedSnapshot},
+    sources::S3Access,
     store_time::SampledStore,
     wire::PeerAuth,
 };
@@ -569,11 +570,23 @@ impl SpaceDaemon {
         self.access.admit_peers(keys.key_id, &attached.followed);
         self.content
             .set_local(Some(Arc::clone(attached.local.store())));
-        self.hydrator.set_s3(Some(S3Fallback {
+        self.hydrator.set_s3(Some(S3Access {
+            store: Arc::clone(&attached.store),
+            keys: Arc::clone(&keys),
+        }));
+        self.mesh.set_auth(Some(Arc::new(peer_auth))).await?;
+        self.peers.set_source(Some(PeerSource {
             store: Arc::clone(&attached.store),
             keys,
+            space_id: attached.config.space_id,
+            space_name: attached.config.space_name.clone(),
+            root_public_key: attached.subkeys.root_public_key.clone(),
+            store_copies: attached.store_copies.clone(),
+            known: attached.known.clone(),
+            own_endpoint: attached.host_endpoint,
+            clock: Arc::clone(&self.options.clock),
         }));
-        self.mesh.set_auth(Some(Arc::new(peer_auth))).await
+        Ok(())
     }
 
     /// Attach a workspace, or go on with one that is already held.

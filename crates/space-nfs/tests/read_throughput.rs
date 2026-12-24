@@ -30,7 +30,7 @@ use space_core::{
 };
 use space_nfs::{
     proto::{nfs_proc, NFS_PROGRAM},
-    ChunkHydrator, ColdReadPolicy, EncryptedLocalStore, NfsServer, SpaceVfs,
+    ChunkHydrator, ColdReadPolicy, EncryptedLocalStore, FetchIntent, NfsServer, SpaceVfs,
 };
 use std::{
     collections::BTreeMap,
@@ -59,7 +59,7 @@ struct ShapedHydrator {
 
 #[async_trait]
 impl ChunkHydrator for ShapedHydrator {
-    async fn fetch_chunk(&self, digest: &Blake3Digest) -> Result<Option<Vec<u8>>> {
+    async fn fetch_chunk(&self, digest: &Blake3Digest, _: &FetchIntent) -> Result<Option<Vec<u8>>> {
         self.fetches.fetch_add(1, Ordering::SeqCst);
         let Some(chunk) = self.chunks.get(digest) else {
             return Ok(None);

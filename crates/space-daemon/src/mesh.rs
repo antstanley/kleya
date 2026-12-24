@@ -26,10 +26,10 @@ use space_core::{
     Result, SpaceError,
 };
 use std::{
-    collections::{BTreeMap, HashMap},
+    collections::{BTreeMap, BTreeSet, HashMap},
     path::PathBuf,
     sync::{
-        atomic::{AtomicBool, AtomicU64, Ordering},
+        atomic::{AtomicU64, Ordering},
         Arc, Mutex, PoisonError, RwLock,
     },
     time::Duration,
@@ -124,6 +124,7 @@ impl PeerClient {
     #[must_use]
     pub fn is_alive(&self) -> bool {
         !self.reader.is_finished()
+            && !self.session.is_given_up()
             && self
                 .crypto
                 .is_valid_at(self.local_grant_expires_at, self.clock.now_unix())
@@ -139,7 +140,8 @@ impl PeerClient {
         self.next_stream_id.fetch_add(1, Ordering::Relaxed)
     }
 
-    async fn open(&self, role: u8) -> Result<UnixStream> {
+    /// Open a stream for one request with `role`. It may be dropped at any time.
+    pub async fn open(&self, role: u8) -> Result<UnixStream> {
         self.ensure_grants_live()?;
         self.session.open_bi(role).await
     }
@@ -198,7 +200,8 @@ pub struct Mesh {
     auth: RwLock<Option<Arc<PeerAuth>>>,
     inbound: Mutex<HashMap<String, Arc<InboundSession>>>,
     outbound: tokio::sync::Mutex<BTreeMap<IrohEndpointId, Arc<PeerClient>>>,
-    registered: AtomicBool,
+    /// Route key under which `kleyad` knows this capability now.
+    registered: Mutex<Option<[u8; 32]>>,
     registrations: AtomicU64,
     content: Arc<ContentStore>,
     clock: Arc<dyn Clock>,
@@ -223,7 +226,7 @@ impl Mesh {
             auth: RwLock::new(None),
             inbound: Mutex::new(HashMap::new()),
             outbound: tokio::sync::Mutex::new(BTreeMap::new()),
-            registered: AtomicBool::new(false),
+            registered: Mutex::new(None),
             registrations: AtomicU64::new(0),
             content,
             clock,
@@ -242,10 +245,23 @@ impl Mesh {
         *self.route_key.borrow()
     }
 
-    /// Whether the capability is currently registered on `kleyad.sock`.
+    /// Whether the capability is currently registered on `kleyad.sock` under the current route
+    /// key. Until then other hosts cannot reach the attached Space.
     #[must_use]
     pub fn is_registered(&self) -> bool {
-        self.registered.load(Ordering::SeqCst)
+        let registered = *self
+            .registered
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        registered == Some(self.route_key())
+    }
+
+    fn set_registered(&self, route_key: Option<[u8; 32]>) {
+        let mut registered = self
+            .registered
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        *registered = route_key;
     }
 
     /// Number of successful `RegisterCapability` round trips since start.
@@ -298,7 +314,7 @@ impl Mesh {
     /// Explicitly disconnect peers and send `UnregisterCapability` to `kleyad.sock` on unmount.
     pub async fn unregister(&self) {
         let _ = self.set_auth(None).await;
-        self.registered.store(false, Ordering::SeqCst);
+        self.set_registered(None);
         let gone = unregister(&self.sockets, &self.space);
         if tokio::time::timeout(KLEYAD_FAREWELL_TIMEOUT, gone)
             .await
@@ -327,10 +343,21 @@ impl Mesh {
         map.values().cloned().collect()
     }
 
-    /// Total authenticated live peers (outbound + inbound).
+    /// Endpoints that this host has a live session to, which it dialed itself.
+    pub async fn outbound_peers(&self) -> BTreeSet<IrohEndpointId> {
+        let peers = self.peers().await;
+        peers.iter().map(|peer| *peer.peer()).collect()
+    }
+
+    /// Number of peers with a live authenticated session. Two hosts may hold one session in each
+    /// direction, which counts as one peer.
     pub async fn online_peer_count(&self) -> u64 {
-        let out = self.peers().await.len();
-        u64::try_from(out + self.authenticated_inbound_count()).unwrap_or(u64::MAX)
+        let mut online = self.outbound_peers().await;
+        let now = self.clock.now_unix();
+        let inbound = self.inbound.lock().unwrap_or_else(PoisonError::into_inner);
+        let live = inbound.values().filter(|session| session.is_live(now));
+        online.extend(live.map(|session| session.peer));
+        u64::try_from(online.len()).unwrap_or(u64::MAX)
     }
 
     /// Forget every inbound and outbound peer session, and close them on `kleyad`.
@@ -419,7 +446,7 @@ impl Mesh {
             }
             let key = *rx.borrow_and_update();
             let outcome = self.register_and_serve(key, &mut rx, &cancel).await;
-            self.registered.store(false, Ordering::SeqCst);
+            self.set_registered(None);
             // `kleyad` closes the sessions of a capability whose registration connection ends.
             self.inbound
                 .lock()
@@ -453,7 +480,7 @@ impl Mesh {
     ) -> Result<ServeOutcome> {
         let descriptor = space_descriptor(&self.space, &key, &self.control_socket)?;
         let client = register(&self.sockets, descriptor).await?;
-        self.registered.store(true, Ordering::SeqCst);
+        self.set_registered(Some(key));
         self.registrations.fetch_add(1, Ordering::SeqCst);
         // Keep the write half alive: dropping it signals EOF and kleyad unregisters us.
         let (mut reader, _writer) = client.into_split();
@@ -679,13 +706,35 @@ impl Mesh {
             control: tokio::sync::Mutex::new(writer),
             reader,
         });
+        self.admit_outbound(peer, peer_client).await
+    }
+
+    /// Keep a session that has just been established, unless there is no use for it any more.
+    async fn admit_outbound(
+        &self,
+        peer: IrohEndpointId,
+        client: Arc<PeerClient>,
+    ) -> Result<Arc<PeerClient>> {
         let mut map = self.outbound.lock().await;
-        // Another dial of the same peer may have ended first.
-        if let Some(replaced) = map.insert(peer, Arc::clone(&peer_client)) {
-            self.close_on_kleyad(vec![replaced.give_up()]);
+        map.retain(|_, peer| peer.is_alive());
+        // Another dial of the same peer may have ended first. Its session may be in use.
+        if let Some(existing) = map.get(&peer) {
+            self.close_on_kleyad(vec![client.give_up()]);
+            return Ok(Arc::clone(existing));
         }
+        // A detached Space clears `auth` before it takes the sessions out of `map`.
+        let refusal = if self.auth().is_none() || !client.is_alive() {
+            "the Space was detached, or its grant ended, while the peer was dialed".to_owned()
+        } else if map.len() >= OUTBOUND_PEERS_MAX {
+            format!("outbound peer limit {OUTBOUND_PEERS_MAX} reached")
+        } else {
+            map.insert(peer, Arc::clone(&client));
+            assert!(map.len() <= OUTBOUND_PEERS_MAX);
+            return Ok(client);
+        };
         drop(map);
-        Ok(peer_client)
+        self.close_on_kleyad(vec![client.give_up()]);
+        Err(SpaceError::Conflict { reason: refusal })
     }
 
     async fn handshake_outbound(

@@ -113,6 +113,18 @@ pub(crate) const fn is_damage(err: &SpaceError) -> bool {
     )
 }
 
+/// Whether `err` says that the content itself is of no use.
+///
+/// If a packlet has a key that is not known, or the index has no room for it, the content may be
+/// in there.
+pub(crate) const fn is_unusable(err: &SpaceError) -> bool {
+    let may_be_elsewhere = matches!(
+        err,
+        SpaceError::UnknownKeyId { .. } | SpaceError::PayloadTooLarge { .. }
+    );
+    is_damage(err) && !may_be_elsewhere
+}
+
 pub(crate) fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }

@@ -1,8 +1,8 @@
 use super::*;
 use crate::{
+    flights::{ChunkHydrator, ColdReadPolicy, FetchIntent},
     proto::{NfsStat3, SAttr3},
     storage::EncryptedLocalStore,
-    vfs::{ChunkHydrator, ColdReadPolicy},
 };
 use async_trait::async_trait;
 use space_core::model::{ChunkRef, SpaceName, WorkspaceName};
@@ -18,7 +18,7 @@ struct Bucket(Mutex<Option<BTreeMap<Blake3Digest, Vec<u8>>>>);
 
 #[async_trait]
 impl ChunkHydrator for Bucket {
-    async fn fetch_chunk(&self, digest: &Blake3Digest) -> Result<Option<Vec<u8>>> {
+    async fn fetch_chunk(&self, digest: &Blake3Digest, _: &FetchIntent) -> Result<Option<Vec<u8>>> {
         let chunks = self.0.lock().unwrap();
         let chunks = chunks.as_ref();
         let chunks = chunks.ok_or_else(|| SpaceError::Io(std::io::Error::other("offline")))?;
@@ -37,8 +37,11 @@ fn content() -> Vec<u8> {
 }
 
 fn mount(dir: &Path, bucket: &Arc<Bucket>) -> SpaceVfs {
+    mount_over(dir, Arc::clone(bucket) as _)
+}
+
+fn mount_over(dir: &Path, hydrator: Arc<dyn ChunkHydrator>) -> SpaceVfs {
     let store = EncryptedLocalStore::open(dir, [7; 32], 1024 * 1024).unwrap();
-    let hydrator = Arc::clone(bucket) as Arc<dyn ChunkHydrator>;
     let space = SpaceName::new("work").unwrap();
     let vfs = SpaceVfs::new(space, Arc::new(store), hydrator, ColdReadPolicy::default()).unwrap();
     let main = WorkspaceName::new("main").unwrap();
@@ -78,6 +81,10 @@ fn extents(vfs: &SpaceVfs) -> usize {
     std::fs::read_dir(vfs.store.upper_dir()).unwrap().count()
 }
 
+async fn is_kept(vfs: &SpaceVfs, ino: u64) -> bool {
+    matches!(vfs.store_content(ino).await, Ok(Kept::Here))
+}
+
 async fn read(vfs: &SpaceVfs, ino: u64) -> std::result::Result<Vec<u8>, NfsStat3> {
     let mut read = Vec::new();
     loop {
@@ -97,38 +104,53 @@ async fn stored_content_needs_no_bucket_and_shows_no_change() {
     let vfs = mount(dir.path(), &bucket);
     let file = chunked(&vfs, "ws/main/target/a");
     let (attr, edits) = (vfs.getattr(file).unwrap(), vfs.store.edits().unwrap());
-    assert!(vfs.store_content(file).await.unwrap());
+    assert!(is_kept(&vfs, file).await);
     *bucket.0.lock().unwrap() = Some(BTreeMap::new());
     assert_eq!(vfs.getattr(file).unwrap(), attr);
     assert_eq!(vfs.store.edits().unwrap(), edits);
     assert_eq!(read(&vfs, file).await.unwrap(), content());
     // A second time there is nothing to do.
     *bucket.0.lock().unwrap() = None;
-    assert!(vfs.store_content(file).await.unwrap());
+    assert!(is_kept(&vfs, file).await);
     drop(vfs);
     assert_eq!(read(&mount(dir.path(), &bucket), file).await, Ok(content()));
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn content_that_cannot_be_had_leaves_the_file_as_it_was() {
     let dir = tempfile::tempdir().unwrap();
     let bucket = Arc::new(Bucket::default());
     let vfs = mount(dir.path(), &bucket);
     let file = chunked(&vfs, "ws/main/target/a");
-    assert!(matches!(
-        vfs.store_content(file).await,
-        Err(SpaceError::Io(_))
-    ));
+    let offline = vfs.store_content(file).await;
+    assert!(
+        matches!(&offline, Ok(Kept::Unreadable(err)) if matches!(**err, SpaceError::Io(_))),
+        "{offline:?}"
+    );
     // Only the last chunk is missing.
     let mut chunks = all_chunks();
     chunks.remove(&Blake3Digest::hash(&part(2)));
     *bucket.0.lock().unwrap() = Some(chunks);
-    assert!(!vfs.store_content(file).await.unwrap());
-    // One has another length than the manifest says.
+    let gone = vfs.store_content(file).await;
+    assert!(matches!(gone, Ok(Kept::Nowhere)), "{gone:?}");
+    // One has other content than its digest says.
     let mut chunks = all_chunks();
     chunks.insert(Blake3Digest::hash(&part(2)), vec![3; 4]);
     *bucket.0.lock().unwrap() = Some(chunks);
+    let started = tokio::time::Instant::now();
     let wrong = vfs.store_content(file).await;
+    let is_mismatch = |err: &SpaceError| matches!(err, SpaceError::IntegrityMismatch { .. });
+    assert!(
+        matches!(&wrong, Ok(Kept::Unreadable(err)) if is_mismatch(err)),
+        "{wrong:?}"
+    );
+    // To ask again would not help.
+    assert_eq!(started.elapsed(), std::time::Duration::ZERO);
+    // One is longer than its chunk.
+    let blake3 = Blake3Digest::hash(&part(0));
+    let payload = InodePayload::SingleChunk { blake3 };
+    let longer = vfs.seed_remote_file("ws/main/target/b", 0o640, 70_001, payload, None, false);
+    let wrong = vfs.store_content(longer.unwrap()).await;
     assert!(
         matches!(wrong, Err(SpaceError::Validation { .. })),
         "{wrong:?}"
@@ -149,12 +171,16 @@ struct Waiting {
 
 #[async_trait]
 impl ChunkHydrator for Waiting {
-    async fn fetch_chunk(&self, digest: &Blake3Digest) -> Result<Option<Vec<u8>>> {
+    async fn fetch_chunk(
+        &self,
+        digest: &Blake3Digest,
+        intent: &FetchIntent,
+    ) -> Result<Option<Vec<u8>>> {
         if *digest == Blake3Digest::hash(&part(1)) {
             self.asked.notify_one();
             self.go_on.notified().await;
         }
-        self.bucket.fetch_chunk(digest).await
+        self.bucket.fetch_chunk(digest, intent).await
     }
 }
 
@@ -166,18 +192,19 @@ async fn a_file_that_is_deleted_meanwhile_leaves_nothing() {
         asked: tokio::sync::Notify::new(),
         go_on: tokio::sync::Notify::new(),
     });
-    let mut vfs = mount(dir.path(), &Arc::new(Bucket::default()));
-    vfs.hydrator = Arc::clone(&waiting) as Arc<dyn ChunkHydrator>;
+    let vfs = mount_over(dir.path(), Arc::clone(&waiting) as _);
     let file = chunked(&vfs, "ws/main/target/a");
     let remove = async {
         waiting.asked.notified().await;
         let dir = vfs.lookup_rel_path("ws/main/target").unwrap().unwrap();
-        assert_eq!(extents(&vfs), 2);
+        while extents(&vfs) < 2 {
+            tokio::task::yield_now().await;
+        }
         let _ = vfs.remove(dir, "a").unwrap();
         waiting.go_on.notify_one();
     };
     let (stored, ()) = tokio::join!(vfs.store_content(file), remove);
-    assert!(stored.unwrap());
+    assert!(matches!(stored, Ok(Kept::Here)));
     assert!(vfs.store.get_inode(file).unwrap().is_none());
     assert_eq!(extents(&vfs), 0);
 }
@@ -189,7 +216,7 @@ async fn a_write_waits_for_the_content_and_is_kept() {
     let vfs = mount(dir.path(), &bucket);
     let file = chunked(&vfs, "ws/main/target/a");
     let (stored, written) = tokio::join!(vfs.store_content(file), vfs.write(file, 1, b"new"));
-    assert!(stored.unwrap() && written.is_ok());
+    assert!(matches!(stored, Ok(Kept::Here)) && written.is_ok());
     let mut expected = content();
     expected[1..4].copy_from_slice(b"new");
     assert_eq!(read(&vfs, file).await.unwrap(), expected);

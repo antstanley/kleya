@@ -5,13 +5,17 @@
 use crate::{
     access::{saved_access_path, AccessFollower},
     attestations::{journal, upload_journal, PendingAttestation},
-    bus::{query_host_endpoint, KleyadSockets},
+    bus::{query_host, query_host_endpoint, KleyadSockets},
     content::ContentStore,
-    hydrate::{MeshHydrator, PackletIndex},
-    limits::{COMMIT_CERT_TTL_SECONDS, COMMIT_OBJECT_BYTES_MAX, SIGNING_STORE_TIMEOUT},
+    hydrate::PackletIndex,
+    limits::{
+        COMMIT_CERT_TTL_SECONDS, COMMIT_OBJECT_BYTES_MAX, HOST_INFO_TIMEOUT, PEER_ADDRS_MAX,
+        SIGNING_STORE_TIMEOUT,
+    },
     local_store::StoreDir,
     mesh::{Mesh, PeerClient},
     os_mount::OsMounts,
+    peers::PeerConnector,
     records::{
         put_sealed, read_commit_object, verify_commit_object, CommitRecords, S3CommitRecords,
     },
@@ -19,6 +23,7 @@ use crate::{
         build_and_upload_workspace_snapshot, empty_workspace_digest, UploadedSnapshot,
         WorkspaceFlushParams,
     },
+    sources::MeshHydrator,
     store_time::{SigningTime, StoreClock},
 };
 use base64::{engine::general_purpose::STANDARD as B64, Engine as _};
@@ -317,6 +322,7 @@ pub struct SpaceDaemon {
     content: Arc<ContentStore>,
     packlet_index: Arc<PackletIndex>,
     hydrator: Arc<MeshHydrator>,
+    peers: PeerConnector,
     /// The access record as this host follows it. Survives re-attachment.
     access: AccessFollower,
     /// Survives re-attachment, so that commit signing always has a sample to estimate from.
@@ -351,6 +357,7 @@ impl SpaceDaemon {
             options,
             member_signer,
             kem,
+            peers: PeerConnector::new(Arc::clone(&mesh)),
             mesh,
             content,
             packlet_index,
@@ -631,6 +638,18 @@ impl SpaceDaemon {
         Ok((keys.key_id, updated_at))
     }
 
+    /// Relay and socket addresses at which other hosts may reach this one now. They only help to
+    /// find it, so there are none if `kleyad` does not answer.
+    async fn address_hints(&self) -> (Option<String>, Vec<String>) {
+        let asked = query_host(&self.options.sockets);
+        let Ok(Ok(host)) = tokio::time::timeout(HOST_INFO_TIMEOUT, asked).await else {
+            return (None, Vec::new());
+        };
+        let mut direct_addrs = host.direct_addrs;
+        direct_addrs.truncate(PEER_ADDRS_MAX);
+        (host.relay_url, direct_addrs)
+    }
+
     /// Sign this host's presence at `time`, after the one from `before`, and store it.
     async fn put_presence(
         &self,
@@ -640,14 +659,15 @@ impl SpaceDaemon {
     ) -> Result<u64> {
         let (store, keys, grant) = (presence.store, presence.keys, presence.grant);
         let key = s3_keys::peer_presence(keys, &grant.member);
+        let (relay_url, direct_addrs) = self.address_hints().await;
         let updated_at = time.date_record(&key, Some(grant), before)?;
         let signed = sign_peer_presence(
             &self.member_signer,
             grant.space_id,
             grant.member,
             Some(grant.clone()),
-            None,
-            Vec::new(),
+            relay_url,
+            direct_addrs,
             presence.leased_workspaces,
             keys.key_id,
             self.with_encapsulation_key(MlKem768KeyPair::encapsulation_key_b64)?,
@@ -908,7 +928,6 @@ impl SpaceDaemon {
             vfs: &attached.vfs,
             store: attached.store.as_ref(),
             packlet_index: &self.packlet_index,
-            hydrator: self.hydrator.as_ref(),
             carry: &active.carry,
             content: &self.content,
             signer: &self.member_signer,
