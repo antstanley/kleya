@@ -46,11 +46,16 @@ pub struct SharedChange<'a> {
     keeps_names: bool,
 }
 
+/// Whether a file or directory with a name of [`is_conflict_copy`] is at or above `path`.
+pub(super) fn is_in_conflict_copy(path: &str) -> bool {
+    path.split('/').any(is_conflict_copy)
+}
+
 /// Whether `name` is one that the daemon gives to the other version of an artifact when two hosts
 /// have published it: `<name>.conflict-<endpoint>`, and then perhaps a number.
 ///
 /// Such a copy can be deleted, although it is published.
-pub(super) fn is_conflict_copy(name: &str) -> bool {
+fn is_conflict_copy(name: &str) -> bool {
     let Some((original, suffix)) = name.rsplit_once(".conflict-") else {
         return false;
     };
@@ -73,6 +78,18 @@ impl SharedChange<'_> {
     /// Whether something has this path.
     pub fn exists(&self, path: &str) -> Result<bool> {
         Ok(self.find(path)?.is_some())
+    }
+
+    /// The first directory on the way to `path` that is something else.
+    pub fn obstacle<'p>(&self, path: &'p str) -> Result<Option<&'p str>> {
+        for (at, _) in path.match_indices('/') {
+            match self.find(&path[..at])? {
+                Some(inode) if inode.ftype == FType3::Dir => {}
+                Some(_) => return Ok(Some(&path[..at])),
+                None => return Ok(None),
+            }
+        }
+        Ok(None)
     }
 
     /// Number of the inode at `path`, if there is one.
@@ -255,12 +272,13 @@ impl SharedChange<'_> {
                 reason: format!("'{path}' is not a path in a shared area"),
             });
         };
+        if self.obstacle(path)?.is_some() {
+            return Err(not_a_directory(path));
+        }
         self.remove(path)?;
         let dir = self.vfs.dir_in(&mut self.change, dirs)?;
         let mut parent = self.change.stored_inode(dir)?;
-        if parent.ftype != FType3::Dir {
-            return Err(not_a_directory(path));
-        }
+        assert_eq!(parent.ftype, FType3::Dir);
         let ino = make(&mut self.change, (dir, (*name).to_owned()))?;
         let mut entries = self.change.tx.dirents(dir)?;
         let before = entries.insert((*name).to_owned(), ino);

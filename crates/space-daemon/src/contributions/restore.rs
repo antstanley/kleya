@@ -12,11 +12,11 @@ use super::{
 use crate::snapshot_sync::stage_file;
 use space_core::{
     merkle::SnapshotBundle,
-    model::{Blake3Digest, UnpublishedArea, WorkspaceName},
+    model::{Blake3Digest, InodePayload, UnpublishedArea, WorkspaceName},
     shared::{
-        classify_repo_path, contributed_branches, encode_branches, read_refs, take_over, Ancestry,
-        AncestryQuestion, Branches, HeldRefs, LinkedFiles, Oid, RefFiles, RefName, RefValue,
-        RepoPath, TakeOverInput, LINKED_REPO, MANAGED_REMOTE,
+        classify_repo_path, conflict_copy, contributed_branches, encode_branches, read_refs,
+        take_over, Ancestry, AncestryQuestion, Branches, HeldRefs, LinkedFiles, Oid, RefFiles,
+        RefName, RefValue, RepoPath, TakeOverInput, LINKED_REPO, MANAGED_REMOTE,
     },
     slices::CONTRIBUTED_ARTIFACTS,
     vcs::{canonical_worktree_backpointer, CANONICAL_WORKTREE_COMMONDIR, JJ_GIT_TARGET_POINTER},
@@ -513,6 +513,30 @@ fn put_pointers(
     Ok(())
 }
 
+/// Where a contributed file can be: at `path` if nothing else is there. Otherwise its name, or
+/// that of a directory of it for which this host has a file, says whose copy it is.
+fn free_place(
+    change: &SharedChange<'_>,
+    path: &str,
+    payload: &InodePayload,
+    author: &str,
+) -> Result<String> {
+    let renamed = change.obstacle(path)?.unwrap_or(path);
+    let rest = &path[renamed.len()..];
+    let mut place = path.to_owned();
+    let mut number = 0;
+    // There are more numbers than files.
+    loop {
+        let is_free = change.obstacle(&place)?.is_none()
+            && (!change.exists(&place)? || change.stored_as(&place)?.as_ref() == Some(payload));
+        if is_free {
+            return Ok(place);
+        }
+        number += 1;
+        place = conflict_copy(renamed, author, number) + rest;
+    }
+}
+
 /// Put the artifacts below `root` into `artifacts/`. Where this host has another version, the
 /// contributed one gets a name that says so.
 fn take_artifacts(
@@ -524,20 +548,7 @@ fn take_artifacts(
     let mut conflicts = BTreeMap::new();
     for (path, entry) in bundle.artifact_files(root)? {
         let path = format!("artifacts/{path}");
-        let is_same = |change: &SharedChange<'_>, path: &str| {
-            let stored = change.stored_as(path)?;
-            Ok::<_, SpaceError>(stored.as_ref() == Some(&entry.payload))
-        };
-        let mut place = path.clone();
-        let mut number = 1;
-        // There are more numbers than files.
-        while change.exists(&place)? && !is_same(change, &place)? {
-            place = match number {
-                1 => format!("{path}.conflict-{author}"),
-                _ => format!("{path}.conflict-{author}-{number}"),
-            };
-            number += 1;
-        }
+        let place = free_place(change, &path, &entry.payload, author)?;
         if !change.exists(&place)? {
             change.put(&place, stage_file(bundle, entry)?)?;
         }

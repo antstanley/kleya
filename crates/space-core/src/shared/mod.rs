@@ -62,6 +62,8 @@ pub use repo_paths::{classify_repo_path, repository_blocker, PackPart, RepoPath}
 pub use take_over::{take_over, Branches, TakeOver, TakeOverInput};
 pub use union::{merge_packs, merge_union, UnionMerge};
 
+use crate::limits::FILE_NAME_BYTES_MAX;
+
 /// Which side has changed a value since the base.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Since {
@@ -99,6 +101,23 @@ fn fit(stem: &str, suffix: &str, max: usize) -> String {
     name
 }
 
+/// Path of the copy with this number that the host `endpoint_short` made of `path`:
+/// `<name>.conflict-<endpoint_short>`, and from the second one on also `-<number>`. A name that
+/// is too long for it is shortened.
+#[must_use]
+pub fn conflict_copy(path: &str, endpoint_short: &str, number: usize) -> String {
+    let (dir, name) = path
+        .rsplit_once('/')
+        .map_or(("", path), |(dir, name)| (dir, name));
+    let suffix = format!(".conflict{}", copy_suffix(endpoint_short, number));
+    let name = fit(name, &suffix, FILE_NAME_BYTES_MAX);
+    if dir.is_empty() {
+        name
+    } else {
+        format!("{dir}/{name}")
+    }
+}
+
 /// `-<endpoint_short>`, and from the second copy on also `-<number>`.
 fn copy_suffix(endpoint_short: &str, number: usize) -> String {
     assert!(number >= 1, "copies are counted from one");
@@ -112,6 +131,24 @@ fn copy_suffix(endpoint_short: &str, number: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_name_of_a_conflict_copy_fits_the_limit() {
+        assert_eq!(conflict_copy("a", "b2b2b2b2", 1), "a.conflict-b2b2b2b2");
+        let second = "d/a.conflict-b2b2b2b2-2";
+        assert_eq!(conflict_copy("d/a", "b2b2b2b2", 2), second);
+        let suffix = ".conflict-b2b2b2b2".len();
+        for (len, copy_len) in [
+            (FILE_NAME_BYTES_MAX - suffix - 1, FILE_NAME_BYTES_MAX - 1),
+            (FILE_NAME_BYTES_MAX - suffix, FILE_NAME_BYTES_MAX),
+            (FILE_NAME_BYTES_MAX - suffix + 1, FILE_NAME_BYTES_MAX),
+            (FILE_NAME_BYTES_MAX, FILE_NAME_BYTES_MAX),
+        ] {
+            let copy = conflict_copy(&format!("d/{}", "n".repeat(len)), "b2b2b2b2", 1);
+            assert_eq!(copy.len(), "d/".len() + copy_len);
+            assert!(copy.ends_with(".conflict-b2b2b2b2"));
+        }
+    }
 
     #[test]
     fn a_change_belongs_to_the_side_that_left_the_base() {
