@@ -4,7 +4,7 @@ use super::*;
 use async_trait::async_trait;
 use space_core::{
     crypto::{s3_keys, SpaceDomainKeys},
-    limits::HYDRATION_PREFETCH_INFLIGHT_MAX,
+    limits::{HYDRATION_PREFETCH_INFLIGHT_MAX, PEER_REFRESH_SECONDS},
     model::{ChunkSourceId, KeyId},
     packlet::PackletBuilder,
 };
@@ -184,6 +184,29 @@ async fn a_session_that_is_no_longer_valid_leaves_open_whether_the_peer_has_a_ch
     let failed = failed.unwrap_err();
     assert!(matches!(failed, SpaceError::Io(_)), "{failed}");
     assert!(failed.to_string().contains(&refused.to_string()));
+    a.stop().await;
+}
+
+/// The refresh would do it later than this test waits.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_peer_whose_session_has_ended_is_dialed_again_without_waiting_for_the_refresh() {
+    const { assert!(PATIENCE.as_secs() < PEER_REFRESH_SECONDS) };
+    let auth = SpaceAuthority::new("alpha", 0x38);
+    let store = Arc::new(InMemoryObjectStore::new(Arc::new(SystemClock)));
+    let (a, b) = (Host::start(&store).await, Host::start(&store).await);
+    a.attach(&auth).await;
+    b.attach(&auth).await;
+    b.dials(&[&a]).await;
+    for round in 0..2 {
+        let session = b.daemon.daemon().mesh().peers().await.remove(0);
+        a.daemon.daemon().mesh().disconnect_all().await;
+        wait_until(PATIENCE, || async { !session.is_alive() }).await;
+        b.dials(&[&a]).await;
+        let content = format!("only at the peer, {round}").into_bytes();
+        a.daemon.daemon().publish_chunk(&content).unwrap();
+        b.reads(&format!("file-{round}"), &content).await;
+    }
+    b.stop().await;
     a.stop().await;
 }
 

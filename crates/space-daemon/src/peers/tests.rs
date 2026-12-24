@@ -448,3 +448,34 @@ async fn peers_are_looked_for_at_once_and_then_every_minute_until_it_stops() {
     tokio::time::sleep(3 * REFRESH_INTERVAL).await;
     assert_eq!(listings(), 5);
 }
+
+#[tokio::test]
+async fn lost_peers_are_dialed_side_by_side_and_again_after_a_failure() {
+    let fixture = Fixture::new().await;
+    for number in 1..=2 {
+        fixture.announce_peer(number, NOW).await;
+    }
+    let refresher = Arc::new(fixture.refresher());
+    refresher.read_changed().await.unwrap();
+    let redial = Arc::clone(&refresher);
+    let redial = tokio::spawn(async move { redial.redial().await });
+    // One that is not known is not dialed.
+    for number in 1..=3 {
+        fixture.mesh.note_ended(endpoint(number));
+    }
+    let (first, second) = (
+        next_dial(&fixture.kleyad).await,
+        next_dial(&fixture.kleyad).await,
+    );
+    let expected = BTreeSet::from([endpoint(1), endpoint(2)]);
+    assert_eq!(BTreeSet::from([first.1, second.1]), expected);
+    let refused = Instant::now();
+    refuse(first.0).await;
+    let again = tokio::time::timeout(PATIENCE, next_dial(&fixture.kleyad));
+    let again = again.await.unwrap();
+    assert_eq!(again.1, first.1);
+    assert!(refused.elapsed() >= crate::limits::PEER_REDIAL_BACKOFF_MIN);
+    // The other one still waits for its answer.
+    assert!(!redial.is_finished());
+    redial.abort();
+}

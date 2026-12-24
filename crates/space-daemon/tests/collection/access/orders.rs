@@ -925,24 +925,38 @@ impl World {
         self.log.push(format!("{host} restarts"));
     }
 
+    /// Write a file, unless the host is suspended by then. It may learn at any time that its
+    /// access has ended: a peer that has the keys of a newer generation is enough for that.
     async fn edit(&mut self, host: usize) {
         let name = self.random.pick(&NAMES);
-        let shown = self.hosts[host].find("agent-1").await;
-        assert!(
-            shown.is_some(),
-            "{host} has no workspace: {}",
-            self.history()
-        );
-        if self.hosts[host].is_read_only().await {
+        let Some(vfs) = self.hosts[host].daemon().daemon().vfs().await else {
+            return;
+        };
+        let Some(shown) = if_open(&vfs, vfs.lookup_rel_path("ws/agent-1")) else {
+            return;
+        };
+        let Some(root) = shown else {
+            panic!("{host} has no workspace: {}", self.history());
+        };
+        let (allowed, _) = vfs.access(root, access3::MODIFY).unwrap();
+        if allowed == 0 {
             // Its quarantine was interrupted. Until that is repeated, nothing can be edited.
             return;
         }
         self.next_content += 1;
         let bytes = content(self.next_content);
-        self.hosts[host]
-            .write(&format!("agent-1/{name}"), &bytes)
-            .await;
-        self.written[host].insert(name.to_owned(), bytes);
+        match write_in(&vfs, root, name, &bytes).await {
+            Ok(()) => {
+                self.written[host].insert(name.to_owned(), bytes);
+            }
+            Err(status) => {
+                let active = self.hosts[host].is_active().await;
+                assert!(!active, "{host}: {status:?} after {}", self.history());
+                // The file may have been emptied already, so nothing is known about it.
+                self.written[host].remove(name);
+                self.stored[host].remove(name);
+            }
+        }
     }
 
     /// Something for an idle host.
