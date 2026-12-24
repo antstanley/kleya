@@ -8,7 +8,7 @@
 //! |---|---|
 //! | [`Phase::Open`], checked less than `LEASE_STRICT_GRACE_SECONDS` ago | accepted |
 //! | [`Phase::LastCheck`]: the limit has passed, and the daemon checks once more | held |
-//! | [`Phase::WriteBack`]: that failed, and the kernel sends what programs have written | accepted |
+//! | [`Phase::WriteBack`]: that failed, and the kernel sends what it still has | accepted |
 //! | [`Phase::Paused`] | refused |
 //!
 //! A successful check or flush leads back to [`Phase::Open`] from everywhere. An `optimistic`

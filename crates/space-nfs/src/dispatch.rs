@@ -52,9 +52,9 @@ impl Connection {
     /// Run a procedure to its end if it need not wait, or if it may.
     ///
     /// A procedure waits only for the store, a peer, an inode lock or the check of a lease, and
-    /// only before it changes anything. So one that is given up here has changed nothing: with `NFS3ERR_JUKEBOX` if
-    /// `NFS_COLD_RPCS_MAX` others wait already, or with `NFS3ERR_STALE` if the server stops or the
-    /// client has gone meanwhile.
+    /// only before it changes anything. So one that is given up here has changed nothing: with
+    /// `NFS3ERR_JUKEBOX` if `NFS_COLD_RPCS_MAX` others wait already, or with `NFS3ERR_STALE` if
+    /// the server stops or the client has gone meanwhile.
     pub(crate) async fn run(
         &self,
         ctx: &ServerCtx,
