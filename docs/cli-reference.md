@@ -474,7 +474,7 @@ kleya space artifact get <NAME> <KEY> <DEST>
 - `list` prints the keys of all [published](spaces.md#artifacts-and-shared) files, including those in directories. `--json` emits `JsonList` of `{"key": "..."}`. Files that were written directly to their path are not published, and are mentioned on stderr only.
 - `get` copies an artifact to the file `<DEST>`, which it replaces as a whole. A pipe or device is written directly.
 
-Ctrl-C and `SIGTERM` end `publish` and `get` with status `130` and leave everything as it was, apart from what a pipe or device has received. If `kleya-spaced` does not answer, the command says after 20 seconds that a hidden file can be left. A later `publish` removes one in `artifacts/`.
+Ctrl-C and `SIGTERM` end `publish` and `get` with status `130` and leave everything as it was, apart from what a pipe or device has received. If `kleya-spaced` does not answer, the command says after 20 seconds that a hidden file can be left. A later `publish` removes one in `artifacts/`. On Linux, the process can then stay until the kernel gives up what it still wants to store. If you no longer need the unflushed data, repeat `sudo umount -f MOUNTPOINT` until the process has ended.
 
 ### `kleya space creds`
 

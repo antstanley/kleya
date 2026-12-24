@@ -95,6 +95,20 @@ async fn a_publish_that_is_told_to_end_leaves_nothing() {
     host.end().await;
 }
 
+/// Abort the calls of the kernel's client at `mountpoint`, and unmount it unless it is in use.
+fn force(mountpoint: &Path) {
+    let mut command = if cfg!(target_os = "macos") {
+        std::process::Command::new("/sbin/umount")
+    } else {
+        let mut command = std::process::Command::new("sudo");
+        command.args(["-n", "umount"]);
+        command
+    };
+    command.arg("-f").arg(mountpoint).stdin(Stdio::null());
+    // It fails while a program has a file open there.
+    let _ = command.output().unwrap();
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_publish_can_be_interrupted_after_the_daemon_is_gone() {
     if !can_mount() {
@@ -126,9 +140,15 @@ async fn a_publish_can_be_interrupted_after_the_daemon_is_gone() {
         panic!("it does not say why it goes on");
     };
     tokio::time::timeout(START_LIMIT, told).await.unwrap();
-    // A process ends once the kernel no longer waits to store what it has written.
-    let mounted = host.guard.take();
-    blocking(move || drop(mounted)).await;
+    // Each attempt only aborts what the kernel's client asks the server at that moment, and a
+    // process that ends asks once more to have its file stored.
+    let started = Instant::now();
+    while child.try_wait().unwrap().is_none() {
+        assert!(started.elapsed() < START_LIMIT, "it does not end");
+        let mountpoint = host.mountpoint.clone();
+        blocking(move || force(&mountpoint)).await;
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
     assert_eq!(ended(child).await.code, Some(130));
 }
 

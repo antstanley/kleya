@@ -50,7 +50,7 @@ struct Out {
 /// The mounted Space `demo`, and a home directory for `kleya`.
 struct Host {
     // Unmounts before the directories are removed.
-    guard: Option<MountGuard>,
+    _guard: MountGuard,
     server: Option<NfsServerHandle>,
     answers: JoinHandle<()>,
     mountpoint: PathBuf,
@@ -129,7 +129,7 @@ impl Host {
         let listener = PrivateUnixListener::bind(socket).unwrap();
         let answers = tokio::spawn(answer(listener, vfs, mountpoint.display().to_string()));
         Self {
-            guard: Some(guard),
+            _guard: guard,
             server: Some(server),
             answers,
             mountpoint,
@@ -285,7 +285,12 @@ async fn what_programs_write_and_move_there_is_listed_for_what_it_is() {
         hint.contains("'artifacts/direct' is not published"),
         "{hint}"
     );
-    assert_eq!(host.names("artifacts").await, ["direct", "v1"]);
+    // The client removes the file that was open some time after it is closed.
+    let started = Instant::now();
+    while host.names("artifacts").await != ["direct", "v1"] {
+        assert!(started.elapsed() < START_LIMIT, "the removed file stays");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
     host.end().await;
 }
 
