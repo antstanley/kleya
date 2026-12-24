@@ -301,7 +301,11 @@ async fn the_tree_of_the_new_holder_is_shown_once_it_can_be_read() {
             host.start().await;
         }
         let kept = host.quarantined_files().await;
-        assert_eq!(kept, [ours.clone()], "restarted: {is_restarted}");
+        assert_eq!(
+            kept,
+            std::slice::from_ref(&ours),
+            "restarted: {is_restarted}"
+        );
         assert_eq!(host.state().await, Some(WorkspaceFlushState::Fenced));
         assert_eq!(host.find("agent-1").await, None);
     }
