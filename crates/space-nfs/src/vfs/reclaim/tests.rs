@@ -211,6 +211,38 @@ async fn a_damaged_file_is_never_replaced_by_its_remote_content() {
     assert!(inode(&vfs, ino).has_extents);
 }
 
+/// `cargo` links what it builds from `target/debug/deps` into `target/debug`.
+#[tokio::test]
+async fn a_tree_with_hard_links_can_be_renamed_out_of_scratch() {
+    let dir = tempfile::tempdir().unwrap();
+    let (vfs, _) = mount(dir.path());
+    let root = vfs.lookup_rel_path(DEV).unwrap().unwrap();
+    let mut parent = root;
+    for name in ["target", "debug", "deps"] {
+        let _ = vfs.mkdir(parent, name, SAttr3::default()).unwrap();
+        parent = vfs.lookup(parent, name).unwrap().0;
+    }
+    let debug = vfs.lookup_rel_path("ws/dev/target/debug").unwrap().unwrap();
+    let how = CreateHow3::Unchecked(SAttr3::default());
+    let file = vfs.create(parent, "kleya-1", how).await.unwrap().ino;
+    let _ = vfs.write(file, 0, b"binary").await.unwrap();
+    // One name comes before the directory with the other, and one after it.
+    for name in ["a", "kleya"] {
+        let _ = vfs.link(file, debug, name).unwrap();
+    }
+    let built_ns = inode(&vfs, file).content_ns;
+
+    let _ = vfs.rename(root, "target", root, "out").unwrap();
+    let moved = inode(&vfs, file);
+    assert!(moved.has_extents && moved.content_ns > built_ns);
+    assert_eq!(moved.nlink, 3);
+    for path in ["debug/a", "debug/kleya", "debug/deps/kleya-1"] {
+        let at = vfs.lookup_rel_path(&format!("ws/dev/out/{path}")).unwrap();
+        assert_eq!(at, Some(file), "{path}");
+    }
+    assert_eq!(read(&vfs, file).await, b"binary");
+}
+
 #[test]
 fn chunks_leave_once_no_workspace_carries_them() {
     let dir = tempfile::tempdir().unwrap();

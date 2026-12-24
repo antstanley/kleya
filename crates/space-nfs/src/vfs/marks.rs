@@ -104,7 +104,8 @@ impl SpaceVfs {
                         waiting.extend(tx.inode(child)?);
                     }
                 }
-                FType3::Reg if inode.has_extents => {
+                // A file with hard links is met once for each of its names.
+                FType3::Reg if inode.has_extents && inode.content_ns != moved.ctime_ns => {
                     inode.change_content(moved.ctime_ns);
                     tx.put_inode(&inode)?;
                 }

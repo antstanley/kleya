@@ -394,6 +394,48 @@ async fn small_file(vfs: &SpaceVfs, dir: u64, name: &str) -> FlushedFile {
     }
 }
 
+/// Small changes to the database get the space of flushed files as well.
+#[tokio::test]
+async fn on_a_full_volume_flushed_files_make_room_for_new_names() {
+    if !can_mount() {
+        return;
+    }
+    for kind in ["link", "file", "directory", "symlink"] {
+        let volume = Volume::mounted().await;
+        let vfs = space_on(&volume.path());
+        wait_for_reserve(&volume.path()).await;
+        let dev = vfs.lookup_rel_path("ws/dev").unwrap().unwrap();
+        let mut flushed = Vec::new();
+        for index in 0..400 {
+            flushed.push(small_file(&vfs, dev, &format!("flushed-{index}")).await);
+        }
+        let workspace = WorkspaceName::new("dev").unwrap();
+        let chunk = Blake3Digest::hash(&letters(b'd'));
+        vfs.carry_chunks(&workspace, Arc::new([chunk].into()));
+        fill(&volume.path().join("other"));
+
+        let (ino, attributes) = (flushed[0].ino, SAttr3::default());
+        let change = || async {
+            match kind {
+                "link" => vfs.link(ino, dev, kind).err().map(|err| err.0),
+                "file" => {
+                    let how = CreateHow3::Unchecked(attributes);
+                    vfs.create(dev, kind, how).await.err().map(|err| err.0)
+                }
+                "directory" => vfs.mkdir(dev, kind, attributes).err().map(|err| err.0),
+                _ => {
+                    let made = vfs.symlink(dev, kind, "target", attributes);
+                    made.err().map(|err| err.0)
+                }
+            }
+        };
+        assert_eq!(change().await, Some(NfsStat3::NoSpc), "{kind}");
+        vfs.record_flushed(&flushed).unwrap();
+        assert_eq!(change().await, None, "{kind}");
+        assert!(vfs.lookup(dev, kind).is_ok());
+    }
+}
+
 /// Flushed files make room for new edits, the ones that were changed first before the others.
 /// What is kept for a snapshot under way comes next. Edits that are not flushed stay.
 #[tokio::test]

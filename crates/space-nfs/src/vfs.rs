@@ -2163,6 +2163,21 @@ impl SpaceVfs {
         dir_ino: u64,
         name: &str,
     ) -> std::result::Result<(FAttr3, WccData), (NfsStat3, Option<FAttr3>, WccData)> {
+        match self.link_once(file_ino, dir_ino, name) {
+            Err((NfsStat3::NoSpc, _, _)) if self.reclaim_at_once(1, None) => {
+                self.link_once(file_ino, dir_ino, name)
+            }
+            done => done,
+        }
+    }
+
+    #[allow(clippy::result_large_err)]
+    fn link_once(
+        &self,
+        file_ino: u64,
+        dir_ino: u64,
+        name: &str,
+    ) -> std::result::Result<(FAttr3, WccData), (NfsStat3, Option<FAttr3>, WccData)> {
         let empty_wcc = WccData {
             before: None,
             after: None,
