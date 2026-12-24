@@ -160,7 +160,7 @@ Asks on stderr, unmounts the Spaces on the Node, terminates it through the compu
 
 Data in `repo/`, `artifacts/` and `shared/` is [never uploaded](spaces.md#what-stays-on-a-host). `kleya` names it on stderr and goes on, so push your commits first.
 
-If a Space does not confirm within 35 seconds that its edits are stored, `kleya` names it with the reason and asks a second time, also with `--yes`. This includes a Space whose daemon crashed or was restarted with unstored edits: attach it again, and then unmount it. A Node that is offline or revoked cannot confirm anything, so every Space configured on this host is then named. No answer within 60 seconds means no.
+If a Space does not confirm within 35 seconds that its edits are stored, `kleya` names it with the reason and asks a second time, also with `--yes`. This includes a Space whose daemon crashed or was restarted with unstored edits: attach it again, and then unmount it. It also includes a Space with edits in [quarantine](spaces.md#epoch-fencing-exitcode75--wsquarantine), which only the Node can show: copy what you need first. A Node that is offline or revoked cannot confirm anything, so every Space configured on this host is then named. No answer within 60 seconds means no.
 
 | Exit | When |
 |---|---|
