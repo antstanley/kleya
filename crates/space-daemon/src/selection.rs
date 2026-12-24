@@ -4,7 +4,7 @@
 //! hedge and for the search in the packlet index. What to do next is decided there.
 
 use crate::{
-    limits::ATTEMPT_TIMEOUT,
+    limits::{ATTEMPT_TIMEOUT, ATTEMPT_TOTAL_TIMEOUT},
     packlets::{is_unusable, lock},
 };
 use async_trait::async_trait;
@@ -14,6 +14,7 @@ use space_core::{
         Blake3Digest, ChunkSourceId, HydrationPolicy, HydrationSourceStatus, ReaderIdentity,
         SiteLabel,
     },
+    progress::Progress,
     Result, SpaceError,
 };
 use space_nfs::FetchIntent;
@@ -44,10 +45,11 @@ pub enum Reply {
 /// A place that chunks can be read from.
 #[async_trait]
 pub trait ChunkSource: Send + Sync {
-    /// Ask once for `digest`. The flight limits the time.
+    /// Ask once for `digest`, and report to `progress` whenever bytes arrive. The flight limits
+    /// the time.
     ///
     /// Dropping the future at any time has to leave the source usable.
-    async fn ask(&self, digest: &Blake3Digest) -> Result<Reply>;
+    async fn ask(&self, digest: &Blake3Digest, progress: &Progress) -> Result<Reply>;
 
     /// Whether the source can be asked for `digest` now. Only S3 may have to find it first.
     fn knows(&self, _digest: &Blake3Digest) -> bool {
@@ -214,13 +216,12 @@ struct Probe {
 
 impl Probe {
     async fn run(mut self, source: &dyn ChunkSource, digest: &Blake3Digest) {
-        let reply = tokio::time::timeout(ATTEMPT_TIMEOUT, source.ask(digest)).await;
-        self.answer = Some(match reply {
-            Ok(Ok(Reply::Chunk(bytes))) if Blake3Digest::hash(&bytes) == *digest => Answer::Chunk,
-            Ok(Ok(Reply::Missing)) => Answer::Missing,
-            Ok(Ok(Reply::PackletGone)) => Answer::PackletGone,
-            Ok(Ok(Reply::Chunk(_)) | Err(_)) => Answer::Failed,
-            Err(_) => Answer::TimedOut,
+        self.answer = Some(match ask_in_time(source, digest).await {
+            Some(Ok(Reply::Chunk(bytes))) if Blake3Digest::hash(&bytes) == *digest => Answer::Chunk,
+            Some(Ok(Reply::Missing)) => Answer::Missing,
+            Some(Ok(Reply::PackletGone)) => Answer::PackletGone,
+            Some(Ok(Reply::Chunk(_)) | Err(_)) => Answer::Failed,
+            None => Answer::TimedOut,
         });
     }
 }
@@ -341,8 +342,7 @@ impl Flight<'_> {
             let Some(source) = source else {
                 return Some(Err(failure("the source is not connected any more")));
             };
-            let ask = source.ask(digest);
-            tokio::time::timeout(ATTEMPT_TIMEOUT, ask).await.ok()
+            ask_in_time(source.as_ref(), digest).await
         };
         self.attempts.push((id, Box::pin(attempt)));
         assert!(self.attempts.len() <= 2);
@@ -462,6 +462,14 @@ async fn sleep_until(at: Option<Instant>) {
         Some(at) => tokio::time::sleep_until(at).await,
         None => std::future::pending().await,
     }
+}
+
+/// Ask `source`. Returns `None` if it takes too long.
+async fn ask_in_time(source: &dyn ChunkSource, digest: &Blake3Digest) -> Option<Result<Reply>> {
+    let progress = Progress::default();
+    let ask = source.ask(digest, &progress);
+    let limited = progress.limit(ATTEMPT_TIMEOUT, ATTEMPT_TOTAL_TIMEOUT, ask);
+    limited.await
 }
 
 async fn in_time(located: impl Future<Output = Result<bool>>) -> Result<bool> {

@@ -166,7 +166,10 @@ async fn measure_fetches(peer: &Arc<PeerClient>, chunks: &[Blake3Digest]) {
             let (peer, digest) = (Arc::clone(&shared), chunks[number % CHUNKS]);
             async move {
                 let started = Instant::now();
-                let got = peer.fetch_chunks(&[digest]).await.unwrap();
+                let got = peer
+                    .fetch_chunks(&[digest], &Progress::default())
+                    .await
+                    .unwrap();
                 assert_eq!(got.len(), 1);
                 started.elapsed()
             }

@@ -22,6 +22,8 @@ use std::time::Duration;
 /// Foreground chunks at the start that are not judged, because nothing is measured yet.
 const WARM_UP: usize = 64;
 const RUNS: u64 = 8;
+/// File that is read over slow links.
+const SLOW_BYTES: usize = 64 << 20;
 
 const fn ms(millis: u64) -> Duration {
     Duration::from_millis(millis)
@@ -121,6 +123,31 @@ fn compare(profile: &str, name: &str, trace: &Trace, links: &[(ChunkSourceId, Li
         took(&runs),
         took(&best_runs),
     );
+}
+
+#[test]
+#[ignore = "a measurement; prints a table"]
+fn a_sequential_read_over_a_slow_link() {
+    println!("| Link | Chunks | p50 | p99 | Longest | NFS3ERR_IO | Time | Of the bandwidth |");
+    println!("|---|---|---|---|---|---|---|---|");
+    let trace = Trace::sequential(SLOW_BYTES);
+    for kilobits in [250, 500, 1_000, 2_000, 5_000, 20_000] {
+        let run = replay(&trace, &[(peer(1), Link::slow(ms(200), kilobits))], 1);
+        let mut latencies = run.latencies;
+        latencies.sort_unstable();
+        let at = |percent| percentile(&latencies, percent).as_secs_f64();
+        let took = run.took.as_secs_f64();
+        let ideal = SLOW_BYTES as f64 * 8.0 / (kilobits as f64 * 1_000.0);
+        println!(
+            "| {kilobits} kbit/s | {} | {:.1} s | {:.1} s | {:.1} s | {} | {took:.0} s | {:.0} % |",
+            latencies.len(),
+            at(50),
+            at(99),
+            at(100),
+            run.failed,
+            100.0 * ideal / took,
+        );
+    }
 }
 
 #[test]

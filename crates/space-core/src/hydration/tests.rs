@@ -8,10 +8,10 @@ use super::{
 use crate::{
     limits::{
         HEDGE_ALLOWANCE, HEDGE_BUDGET_PERCENT, HEDGE_DELAY_DEFAULT_MS, HEDGE_DELAY_MAX_MS,
-        HEDGE_DELAY_MIN_MS, HEDGE_WINDOW_FLIGHTS, HYDRATION_COOLDOWN_SECONDS,
-        HYDRATION_EXPLORE_INTERVAL, HYDRATION_EXPLORE_INTERVAL_UNKNOWN, HYDRATION_FAILURES_MAX,
-        HYDRATION_SAMPLES_MAX, HYDRATION_SAMPLES_MIN, HYDRATION_SAMPLE_TTL_SECONDS,
-        HYDRATION_SOURCE_CONCURRENCY_DEFAULT,
+        HEDGE_DELAY_MIN_MS, HEDGE_WINDOW_FLIGHTS, HYDRATION_ATTEMPT_TIMEOUT_MS,
+        HYDRATION_COOLDOWN_SECONDS, HYDRATION_EXPLORE_INTERVAL, HYDRATION_EXPLORE_INTERVAL_UNKNOWN,
+        HYDRATION_FAILURES_MAX, HYDRATION_SAMPLES_MAX, HYDRATION_SAMPLES_MIN,
+        HYDRATION_SAMPLE_TTL_SECONDS, HYDRATION_SOURCE_CONCURRENCY_DEFAULT,
     },
     model::{
         ChunkSourceId, HydrationPolicy, HydrationRule, HydrationSourceStatus, HydrationStrategy,
@@ -24,6 +24,9 @@ const S3: ChunkSourceId = ChunkSourceId::S3;
 const A: ChunkSourceId = peer(1);
 const B: ChunkSourceId = peer(2);
 const C: ChunkSourceId = peer(3);
+
+/// What a flight does while an attempt runs that began at 0, and there is nothing else to do.
+const UNTIL_SLOW: Step = Step::Wait(Some(ms(HYDRATION_ATTEMPT_TIMEOUT_MS)));
 
 const fn peer(byte: u8) -> ChunkSourceId {
     ChunkSourceId::Peer(IrohEndpointId::from_bytes([byte; 32]))
@@ -240,7 +243,7 @@ fn a_slow_source_gets_company_and_remembers_that_it_was_slow() {
     let due = Step::Wait(Some(ms(100)));
     assert_eq!(flight.next(ms(99), &mut at, true), due);
     assert_eq!(flight.next(ms(100), &mut at, true), Step::Ask(B));
-    assert_eq!(flight.next(ms(900), &mut at, true), Step::Wait(None));
+    assert_eq!(flight.next(ms(900), &mut at, true), UNTIL_SLOW);
     // The hedge misses: the next source takes its place without another hedge.
     flight.answered(ms(120), &mut at, B, Answer::Missing);
     assert_eq!(flight.next(ms(120), &mut at, true), Step::Ask(S3));
@@ -325,10 +328,21 @@ fn a_flight_without_a_budget_waits_for_its_source() {
     let mut flight = FlightPlan::new(&mut at, true);
     while at.budget.spend() {}
     assert_eq!(flight.next(ms(0), &mut at, false), Step::Ask(A));
-    assert_eq!(flight.next(ms(100), &mut at, false), Step::Wait(None));
+    let slow = ms(HYDRATION_ATTEMPT_TIMEOUT_MS);
+    assert_eq!(flight.next(ms(100), &mut at, false), Step::Wait(Some(slow)));
     // A source that misses is replaced without a budget.
     flight.answered(ms(200), &mut at, A, Answer::Missing);
     assert_eq!(flight.next(ms(200), &mut at, false), Step::Ask(B));
+
+    // So is one that has been slow for as long as a silent one may be, and it goes on meanwhile.
+    flight.close(ms(200), &mut at);
+    let mut flight = FlightPlan::new(&mut at, true);
+    assert!(matches!(flight.next(ms(0), &mut at, false), Step::Ask(_)));
+    let wait = flight.next(ms(HYDRATION_ATTEMPT_TIMEOUT_MS - 1), &mut at, false);
+    assert_eq!(wait, Step::Wait(Some(slow)));
+    assert!(matches!(flight.next(slow, &mut at, false), Step::Ask(_)));
+    let inflight = at.status(slow).iter().map(|s| s.inflight).sum::<u64>();
+    assert_eq!(inflight, 2);
 }
 
 #[test]
@@ -336,7 +350,7 @@ fn prefetch_does_not_hedge_until_somebody_waits() {
     let mut at = selector(&[A, B], &[]);
     let mut flight = FlightPlan::new(&mut at, false);
     assert_eq!(flight.next(ms(0), &mut at, false), Step::Ask(A));
-    assert_eq!(flight.next(ms(3_000), &mut at, false), Step::Wait(None));
+    assert_eq!(flight.next(ms(3_000), &mut at, false), UNTIL_SLOW);
     flight.raise(ms(3_000), &mut at);
     assert_eq!(flight.next(ms(3_000), &mut at, false), Step::Ask(B));
     flight.close(ms(3_000), &mut at);
@@ -357,7 +371,7 @@ fn a_fallback_is_asked_last_and_never_as_a_hedge() {
     assert_eq!(flight.next(ms(100), &mut at, true), Step::Ask(S3));
     // One attempt still runs, so the fallback waits.
     flight.answered(ms(110), &mut at, S3, Answer::Missing);
-    assert_eq!(flight.next(ms(110), &mut at, true), Step::Wait(None));
+    assert_eq!(flight.next(ms(110), &mut at, true), UNTIL_SLOW);
     flight.answered(ms(120), &mut at, B, Answer::TimedOut);
     assert_eq!(flight.next(ms(120), &mut at, true), Step::Ask(A));
     flight.answered(ms(130), &mut at, A, Answer::Chunk);
@@ -367,7 +381,7 @@ fn a_fallback_is_asked_last_and_never_as_a_hedge() {
     assert_eq!(flight.next(ms(0), &mut only, true), Step::Ask(A));
     let due = Step::Wait(Some(ms(100)));
     assert_eq!(flight.next(ms(0), &mut only, true), due);
-    assert_eq!(flight.next(ms(100), &mut only, true), Step::Wait(None));
+    assert_eq!(flight.next(ms(100), &mut only, true), UNTIL_SLOW);
 }
 
 #[test]
@@ -477,7 +491,7 @@ fn after_a_failed_peer_s3_is_next_if_it_is_known_to_have_the_chunk() {
 }
 
 #[test]
-fn a_timeout_halves_the_places_of_a_source_and_a_hit_adds_one() {
+fn a_timeout_halves_the_places_of_a_source_and_hits_add_to_them() {
     let mut at = selector(&[A], &[]);
     let places = |at: &mut Selector| {
         let mut open = Vec::new();
@@ -511,10 +525,76 @@ fn a_timeout_halves_the_places_of_a_source_and_a_hit_adds_one() {
     end(&mut at, Answer::Failed);
     end(&mut at, Answer::Missing);
     assert_eq!(places(&mut at), 1);
-    for expected in 2..=default + 2 {
-        end(&mut at, Answer::Chunk);
-        assert_eq!(places(&mut at), expected.min(default));
+    // One more after as many hits as there are places.
+    for before in 1..=default + 1 {
+        for _ in 0..before.min(default) {
+            assert_eq!(places(&mut at), before.min(default));
+            end(&mut at, Answer::Chunk);
+        }
+        assert_eq!(places(&mut at), (before + 1).min(default));
     }
+}
+
+/// Attempts that began at `began`, after one that ended at 10 seconds had taken `lasted`.
+fn places_after(lasted: Duration, how: fn(&mut FlightPlan, &mut Selector, Duration)) -> usize {
+    let now = ms(10_000);
+    let mut at = selector(&[A], &[]);
+    let mut slow = FlightPlan::new(&mut at, true);
+    let began = now.saturating_sub(lasted);
+    assert_eq!(slow.next(began, &mut at, false), Step::Ask(A));
+    how(&mut slow, &mut at, now);
+    slow.close(now, &mut at);
+    let mut open = Vec::new();
+    loop {
+        let mut flight = FlightPlan::new(&mut at, false);
+        if flight.next(now, &mut at, false) != Step::Ask(A) {
+            return open.len();
+        }
+        open.push(flight);
+    }
+}
+
+#[test]
+fn an_attempt_that_takes_too_long_halves_the_places_even_if_it_brings_the_chunk() {
+    let default = usize::try_from(HYDRATION_SOURCE_CONCURRENCY_DEFAULT).unwrap();
+    let ends: [fn(&mut FlightPlan, &mut Selector, Duration); 2] = [
+        |flight, at, now| flight.answered(now, at, A, Answer::Chunk),
+        // Nobody waits for the end of this one.
+        |flight, at, now| assert!(matches!(flight.next(now, at, false), Step::Wait(_))),
+    ];
+    for how in ends {
+        for (lasted, places) in [
+            (HYDRATION_ATTEMPT_TIMEOUT_MS - 1, default),
+            (HYDRATION_ATTEMPT_TIMEOUT_MS, default / 2),
+            (HYDRATION_ATTEMPT_TIMEOUT_MS + 1, default / 2),
+        ] {
+            assert_eq!(places_after(ms(lasted), how), places, "{lasted}");
+        }
+    }
+}
+
+#[test]
+fn attempts_that_were_slow_together_halve_the_places_once() {
+    let mut at = selector(&[A], &[]);
+    let slow = ms(HYDRATION_ATTEMPT_TIMEOUT_MS);
+    let mut together: Vec<_> = (0..8).map(|_| FlightPlan::new(&mut at, true)).collect();
+    for flight in &mut together {
+        assert_eq!(flight.next(ms(0), &mut at, false), Step::Ask(A));
+    }
+    for flight in &mut together {
+        flight.next(slow, &mut at, false);
+        flight.answered(slow + ms(1), &mut at, A, Answer::Chunk);
+    }
+    let mut open = Vec::new();
+    loop {
+        let mut flight = FlightPlan::new(&mut at, false);
+        if flight.next(slow, &mut at, false) != Step::Ask(A) {
+            break;
+        }
+        open.push(flight);
+    }
+    // One halving, and then eight hits that allow one more.
+    assert_eq!(open.len(), 9);
 }
 
 /// The sources that the next `count` prefetch flights try out, each of which answers at once.
@@ -607,7 +687,7 @@ fn s3_is_looked_up_only_when_no_peer_can_be_asked() {
     let mut flight = FlightPlan::new(&mut at, true);
     // S3 ranks first, but nobody knows yet where it has the chunk.
     assert_eq!(flight.next(ms(0), &mut at, false), Step::Ask(B));
-    assert_eq!(flight.next(ms(100), &mut at, false), Step::Wait(None));
+    assert_eq!(flight.next(ms(100), &mut at, false), UNTIL_SLOW);
     // It turns up while the peer is slow.
     assert_eq!(flight.next(ms(110), &mut at, true), Step::Ask(S3));
     flight.close(ms(110), &mut at);

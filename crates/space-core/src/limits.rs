@@ -194,8 +194,12 @@ pub const HYDRATION_FILE_INFLIGHT_MAX: usize = 16;
 pub const HYDRATION_PREFETCH_INFLIGHT_MAX: usize = 16;
 /// Chunks that wait or fly for prefetch alone. More are not queued, and are read when needed.
 pub const HYDRATION_PREFETCH_QUEUED_MAX: usize = 1_024;
-/// Bound on one attempt against one hydration source, in milliseconds.
+/// Longest time in milliseconds for which an attempt to get a chunk from one source may bring
+/// nothing, with the opening of its stream. An attempt that lasts longer in total shows that the
+/// source is asked for too much at once, and a second source may be asked in any case.
 pub const HYDRATION_ATTEMPT_TIMEOUT_MS: u64 = 5_000;
+/// Longest time in milliseconds that such an attempt may last while bytes arrive.
+pub const HYDRATION_ATTEMPT_TOTAL_MS: u64 = 30_000;
 /// Maximum byte length of a `SiteLabel`.
 pub const SITE_LABEL_BYTES_MAX: usize = 63;
 /// Maximum rules in one `HydrationPolicy`.
@@ -297,6 +301,8 @@ const _: () = assert!(HYDRATION_FILE_INFLIGHT_MAX < HYDRATION_INFLIGHT_CHUNKS_MA
 const _: () = assert!(HYDRATION_PREFETCH_INFLIGHT_MAX <= PREFETCH_MAX_FILES);
 const _: () = assert!(PREFETCH_MAX_FILES <= HYDRATION_PREFETCH_QUEUED_MAX);
 const _: () = assert!(HYDRATION_ATTEMPT_TIMEOUT_MS < COLD_READ_TIMEOUT_SECONDS * 1_000);
+const _: () = assert!(COLD_READ_TIMEOUT_SECONDS * 1_000 < HYDRATION_ATTEMPT_TOTAL_MS);
+const _: () = assert!(HYDRATION_EXPLORE_INTERVAL_UNKNOWN < HYDRATION_EXPLORE_INTERVAL);
 const _: () = assert!(HYDRATION_SOURCE_CONCURRENCY_DEFAULT >= 1);
 const _: () = assert!(HYDRATION_SOURCE_CONCURRENCY_DEFAULT <= HYDRATION_SOURCE_CONCURRENCY_MAX);
 const _: () = assert!(HYDRATION_SOURCE_CONCURRENCY_MAX as usize <= HYDRATION_INFLIGHT_CHUNKS_MAX);

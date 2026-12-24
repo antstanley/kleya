@@ -31,6 +31,10 @@ struct SourceState {
     outcomes: Outcomes,
     /// Attempts that may run now. Between 1 and what the rules allow.
     limit: u32,
+    /// When that was reduced last.
+    reduced_at: Duration,
+    /// Hits since it has changed.
+    hits_at_limit: u32,
     inflight: u32,
     /// Whether one of these attempts is only there to try the source out.
     is_probed: bool,
@@ -48,12 +52,24 @@ impl SourceState {
             connected: true,
             outcomes: Outcomes::default(),
             limit: used.max_concurrency,
+            reduced_at: Duration::ZERO,
+            hits_at_limit: 0,
             inflight: 0,
             is_probed: false,
             hits: 0,
             misses: 0,
             failures: 0,
             hedge_wins: 0,
+        }
+    }
+
+    /// Allow one attempt more after as many hits as there may be attempts. That is slow enough for
+    /// a slow link to work near its limit most of the time.
+    fn speed_up(&mut self) {
+        self.hits_at_limit += 1;
+        if self.hits_at_limit >= self.limit {
+            self.limit = (self.limit + 1).min(self.used.max_concurrency);
+            self.hits_at_limit = 0;
         }
     }
 
@@ -228,7 +244,7 @@ impl Selector {
         });
         self.end(now, id, outcome);
         if answer == Some(Answer::TimedOut) {
-            self.slow_down(id);
+            self.slow_down(now, id, now.saturating_sub(latency));
         }
     }
 
@@ -315,7 +331,7 @@ impl Selector {
         match outcome {
             Outcome::Hit(_) => {
                 state.hits += 1;
-                state.limit = (state.limit + 1).min(state.used.max_concurrency);
+                state.speed_up();
             }
             Outcome::Miss => state.misses += 1,
             Outcome::Failure => state.failures += 1,
@@ -323,10 +339,16 @@ impl Selector {
         }
     }
 
-    /// Ask a source that did not answer in time for fewer chunks at once.
-    pub(super) fn slow_down(&mut self, id: &ChunkSourceId) {
-        if let Some(state) = self.sources.get_mut(id) {
+    /// Ask a source for fewer chunks at once, because an attempt that had begun at `began` took too
+    /// long. Those that ran together with it say no more than it does.
+    pub(super) fn slow_down(&mut self, now: Duration, id: &ChunkSourceId, began: Duration) {
+        let Some(state) = self.sources.get_mut(id) else {
+            return;
+        };
+        if began >= state.reduced_at {
             state.limit = (state.limit / 2).max(1);
+            state.reduced_at = now;
+            state.hits_at_limit = 0;
         }
     }
 

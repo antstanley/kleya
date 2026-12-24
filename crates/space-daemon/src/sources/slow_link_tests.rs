@@ -1,6 +1,7 @@
 //! A bucket behind a slow link, whose bandwidth the requests share.
 
 use super::*;
+use crate::store_time::SampledStore;
 use space_core::{
     crypto::s3_keys,
     fakes::InMemoryObjectStore,
@@ -48,12 +49,24 @@ impl ObjectStore for SlowLink {
     }
 
     async fn get_range(&self, key: &str, start: u64, end: u64) -> Result<Option<Vec<u8>>> {
+        self.get_range_watched(key, start, end, &Progress::default())
+            .await
+    }
+
+    async fn get_range_watched(
+        &self,
+        key: &str,
+        start: u64,
+        end: u64,
+        progress: &Progress,
+    ) -> Result<Option<Vec<u8>>> {
         self.running.fetch_add(1, Ordering::SeqCst);
         let _share = Share(&self.running);
         let bytes = u32::try_from(end - start + 1).unwrap();
         let mut left = f64::from(bytes) * 8.0;
         while left > 0.0 {
             tokio::time::sleep(TICK).await;
+            progress.advanced();
             let shares = f64::from(self.running.load(Ordering::SeqCst));
             left -= f64::from(self.bits_per_second) * TICK.as_secs_f64() / shares;
         }
@@ -87,7 +100,7 @@ async fn a_large_file_is_copied_whole_over_a_slow_link() {
     let keys = Arc::new(SpaceDomainKeys::derive_from_master(&[2; 32], KeyId::FIRST));
     let store = Arc::new(SlowLink {
         inner: InMemoryObjectStore::new(Arc::new(SystemClock)),
-        bits_per_second: 4_000_000,
+        bits_per_second: 1_000_000,
         running: AtomicU32::new(0),
     });
     let mut builder = PackletBuilder::new();
@@ -102,6 +115,8 @@ async fn a_large_file_is_copied_whole_over_a_slow_link() {
     let dir = tempfile::tempdir().unwrap();
     let name = SpaceName::new("alpha").unwrap();
     let hydrator = super::tests::hydrator(dir.path());
+    // As a mounted Space does it.
+    let store = Arc::new(SampledStore::new(store, Arc::default()));
     hydrator.set_s3(Some(S3Access { store, keys }));
     let local = EncryptedLocalStore::open(&dir.path().join("store"), [3; 32], 1 << 20).unwrap();
     let policy = ColdReadPolicy::default();

@@ -1,7 +1,7 @@
 //! Sources that answer after the time that a link would take.
 
 use async_trait::async_trait;
-use space_core::{model::Blake3Digest, Result};
+use space_core::{model::Blake3Digest, progress::Progress, Result};
 use space_daemon::selection::{ChunkSource, Reply};
 use std::{
     collections::HashMap,
@@ -37,9 +37,10 @@ pub type Chunks = Arc<HashMap<Blake3Digest, Chunk>>;
 pub struct Link {
     round_trip: Duration,
     service: Duration,
-    megabits: u64,
+    kilobits: u64,
     stalls_per_mille: u64,
     stall: Duration,
+    is_shared: bool,
 }
 
 impl Link {
@@ -49,10 +50,20 @@ impl Link {
         Self {
             round_trip,
             service,
-            megabits,
+            kilobits: megabits * 1_000,
             stalls_per_mille: 0,
             stall: Duration::ZERO,
+            is_shared: false,
         }
+    }
+
+    /// Link with this bandwidth in kbit/s, of which everything that is being sent gets an equal
+    /// share. That is what matters if it is slow. Otherwise chunks are sent one after another.
+    pub const fn slow(round_trip: Duration, kilobits: u64) -> Self {
+        let mut link = Self::new(round_trip, Duration::ZERO, 1);
+        link.kilobits = kilobits;
+        link.is_shared = true;
+        link
     }
 
     /// The same link, if some requests take longer by `stall`.
@@ -71,7 +82,18 @@ pub struct Simulated {
     random: AtomicU64,
     /// When the link has sent everything that was asked for.
     free_at: Mutex<Instant>,
+    /// Chunks that are being sent.
+    sending: AtomicU64,
     pub asked: AtomicU64,
+}
+
+/// Counts a chunk for as long as it is being sent.
+struct Sending<'a>(&'a AtomicU64);
+
+impl Drop for Sending<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Relaxed);
+    }
 }
 
 impl Simulated {
@@ -82,6 +104,7 @@ impl Simulated {
             chunks,
             random: AtomicU64::new(seed),
             free_at: Mutex::new(Instant::now()),
+            sending: AtomicU64::new(0),
             asked: AtomicU64::new(0),
         }
     }
@@ -102,19 +125,34 @@ impl Simulated {
         self.link.service.mul_f64((SPREAD * normal).exp())
     }
 
-    /// When `bytes` have left the link, if they come after everything that is being sent.
-    fn send(&self, bytes: usize) -> Instant {
+    /// Wait until `bytes` have left the link.
+    async fn send(&self, bytes: usize, progress: &Progress) {
+        const TICK: Duration = Duration::from_millis(10);
         let bits = bytes as u64 * 8;
-        let mut free_at = self.free_at.lock().unwrap();
-        let start = (*free_at).max(Instant::now());
-        *free_at = start + Duration::from_nanos(bits * 1_000 / self.link.megabits);
-        *free_at
+        if !self.link.is_shared {
+            let sent = {
+                let mut free_at = self.free_at.lock().unwrap();
+                let start = (*free_at).max(Instant::now());
+                *free_at = start + Duration::from_nanos(bits * 1_000_000 / self.link.kilobits);
+                *free_at
+            };
+            return tokio::time::sleep_until(sent).await;
+        }
+        self.sending.fetch_add(1, Ordering::Relaxed);
+        let _sending = Sending(&self.sending);
+        let mut left = bits as f64;
+        while left > 0.0 {
+            tokio::time::sleep(TICK).await;
+            progress.advanced();
+            let shares = self.sending.load(Ordering::Relaxed) as f64;
+            left -= self.link.kilobits as f64 * 1_000.0 * TICK.as_secs_f64() / shares;
+        }
     }
 }
 
 #[async_trait]
 impl ChunkSource for Simulated {
-    async fn ask(&self, digest: &Blake3Digest) -> Result<Reply> {
+    async fn ask(&self, digest: &Blake3Digest, progress: &Progress) -> Result<Reply> {
         self.asked.fetch_add(1, Ordering::Relaxed);
         let is_stalled = self.random() * 1_000.0 < self.link.stalls_per_mille as f64;
         tokio::time::sleep(self.link.round_trip / 2 + self.service()).await;
@@ -122,8 +160,8 @@ impl ChunkSource for Simulated {
             tokio::time::sleep(self.link.stall).await;
         }
         let chunk = self.chunks[digest];
-        let sent = self.send(chunk.size);
-        tokio::time::sleep_until(sent + self.link.round_trip / 2).await;
+        self.send(chunk.size, progress).await;
+        tokio::time::sleep(self.link.round_trip / 2).await;
         Ok(Reply::Chunk(chunk.content()))
     }
 }

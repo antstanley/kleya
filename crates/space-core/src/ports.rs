@@ -3,6 +3,7 @@
 use crate::{
     error::Result,
     model::{LeaseMark, WorkspaceName},
+    progress::Progress,
 };
 use async_trait::async_trait;
 use std::{
@@ -104,6 +105,21 @@ pub trait ObjectStore: Send + Sync {
     /// Returns `Ok(None)` if the object does not exist.
     async fn get_range(&self, key: &str, start: u64, end_inclusive: u64)
         -> Result<Option<Vec<u8>>>;
+
+    /// The same, for a caller that ends the request if it does not advance.
+    ///
+    /// - A store that receives the bytes one after another MUST report each arrival.
+    /// - A store that passes requests on MUST pass this one on as well. Otherwise a slow transfer
+    ///   looks like one that has stopped.
+    async fn get_range_watched(
+        &self,
+        key: &str,
+        start: u64,
+        end_inclusive: u64,
+        _progress: &Progress,
+    ) -> Result<Option<Vec<u8>>> {
+        self.get_range(key, start, end_inclusive).await
+    }
 
     /// Store `body` at `key` enforcing `condition`, returning the new `ETag`.
     ///

@@ -4,8 +4,11 @@ use super::{
     outcomes::Outcome,
     selector::{Selector, Turn},
 };
-use crate::model::ChunkSourceId;
+use crate::{limits::HYDRATION_ATTEMPT_TIMEOUT_MS, model::ChunkSourceId};
 use std::{collections::BTreeSet, time::Duration};
+
+/// An attempt that takes longer is slow, even if bytes still arrive.
+const SLOW: Duration = Duration::from_millis(HYDRATION_ATTEMPT_TIMEOUT_MS);
 
 /// How often one flight can be told that S3 has lost the packlet with its chunk. After that S3
 /// has failed.
@@ -53,6 +56,13 @@ struct Attempt {
     source: ChunkSourceId,
     began: Duration,
     is_hedge: bool,
+}
+
+impl Attempt {
+    /// When the attempt counts as slow.
+    fn slow_at(&self) -> Duration {
+        self.began + SLOW
+    }
 }
 
 /// The state of one flight. Call [`FlightPlan::next`] until it says to wait or to end.
@@ -112,6 +122,7 @@ impl FlightPlan {
     /// Decide what to do now. `in_index` says whether it is known where S3 has the chunk.
     pub fn next(&mut self, now: Duration, selector: &mut Selector, in_index: bool) -> Step {
         assert!(self.running.len() <= self.lanes && self.lanes <= 2);
+        self.note_slow(now, selector);
         if self.running.len() < self.lanes {
             if let Some(source) = self.choose(now, selector, in_index) {
                 return self.ask(now, selector, source, false);
@@ -121,10 +132,27 @@ impl FlightPlan {
             return self.wait_for_source(now, selector, in_index);
         }
         match self.hedge_at {
-            Some(at) if now < at => Step::Wait(Some(at)),
-            Some(_) => self.hedge(now, selector, in_index),
-            None => Step::Wait(None),
+            Some(at) if at <= now => self.hedge(now, selector, in_index),
+            _ => self.wait_for_answer(now),
         }
+    }
+
+    /// Reduce the load on every source whose attempt has turned out to be slow. That must not wait
+    /// for the end of the attempt: whoever waits for the chunk may give up before.
+    fn note_slow(&self, now: Duration, selector: &mut Selector) {
+        for attempt in &self.running {
+            if attempt.slow_at() <= now {
+                selector.slow_down(now, &attempt.source, attempt.began);
+            }
+        }
+    }
+
+    /// Wait for the attempts that run, or until it is time to hedge or one turns out to be slow.
+    fn wait_for_answer(&self, now: Duration) -> Step {
+        assert!(!self.running.is_empty());
+        let slow_at = self.running.iter().map(Attempt::slow_at);
+        let next = slow_at.chain(self.hedge_at).filter(|at| now < *at).min();
+        Step::Wait(next)
     }
 
     /// The sources that may be asked now if they have a place. `fallback` ones have to wait until
@@ -215,12 +243,15 @@ impl FlightPlan {
     fn hedge(&mut self, now: Duration, selector: &mut Selector, in_index: bool) -> Step {
         assert!(self.is_foreground && self.lanes == 1);
         let Some(source) = self.choose(now, selector, in_index) else {
-            return Step::Wait(None);
+            return self.wait_for_answer(now);
         };
-        self.hedge_at = None;
-        if !selector.budget.spend() {
-            return Step::Wait(None);
+        // Without the budget a flight waits for as long as it would for a source that is silent.
+        let slow_at = self.running.first().map(Attempt::slow_at);
+        if slow_at.is_some_and(|at| now < at) && !selector.budget.spend() {
+            self.hedge_at = slow_at;
+            return self.wait_for_answer(now);
         }
+        self.hedge_at = None;
         self.lanes = 2;
         self.ask(now, selector, source, true)
     }
@@ -273,15 +304,14 @@ impl FlightPlan {
         self.peer_has_failed |=
             source != ChunkSourceId::S3 && matches!(answer, Answer::Failed | Answer::TimedOut);
         selector.end(now, &source, outcome);
-        match answer {
-            Answer::TimedOut => selector.slow_down(&source),
-            Answer::Chunk => {
-                if ended.is_hedge {
-                    selector.count_hedge_win(&source);
-                }
-                self.cancel_outrun(now, selector, ended.began);
+        if answer == Answer::TimedOut || ended.slow_at() <= now {
+            selector.slow_down(now, &source, ended.began);
+        }
+        if answer == Answer::Chunk {
+            if ended.is_hedge {
+                selector.count_hedge_win(&source);
             }
-            _ => {}
+            self.cancel_outrun(now, selector, ended.began);
         }
     }
 

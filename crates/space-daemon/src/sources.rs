@@ -17,6 +17,7 @@ use space_core::{
         ReaderIdentity, SiteLabel,
     },
     ports::ObjectStore,
+    progress::Progress,
     Result,
 };
 use space_nfs::{ChunkHydrator, FetchIntent};
@@ -56,9 +57,10 @@ struct StoreForFlight {
 
 #[async_trait]
 impl ChunkSource for StoreForFlight {
-    async fn ask(&self, digest: &Blake3Digest) -> Result<Reply> {
+    async fn ask(&self, digest: &Blake3Digest, progress: &Progress) -> Result<Reply> {
         let (store, keys) = (self.s3.access.store.as_ref(), &self.s3.access.keys);
-        Ok(match self.s3.index.lookup(store, keys, digest).await? {
+        let found = self.s3.index.lookup(store, keys, digest, progress).await?;
+        Ok(match found {
             Lookup::Found(bytes) => Reply::Chunk(bytes),
             // Another flight has forgotten the packlet meanwhile.
             Lookup::NotIndexed => Reply::PackletGone,
@@ -82,8 +84,9 @@ impl ChunkSource for StoreForFlight {
 
 #[async_trait]
 impl ChunkSource for PeerClient {
-    async fn ask(&self, digest: &Blake3Digest) -> Result<Reply> {
-        let found = self.fetch_chunks(std::slice::from_ref(digest)).await?;
+    async fn ask(&self, digest: &Blake3Digest, progress: &Progress) -> Result<Reply> {
+        let digests = std::slice::from_ref(digest);
+        let found = self.fetch_chunks(digests, progress).await?;
         let mut found = found.into_iter().filter(|(got, _)| got == digest);
         Ok(found
             .next()

@@ -161,9 +161,11 @@ async fn a_dropped_fetch_leaves_the_session_usable() {
     // More than a peer lets this host have open at once.
     for round in 0..300_u64 {
         let limit = Duration::from_micros(20 * (round % 50));
-        let _ = tokio::time::timeout(limit, peer.fetch_chunks(&[digest])).await;
+        let _ =
+            tokio::time::timeout(limit, peer.fetch_chunks(&[digest], &Progress::default())).await;
     }
-    let got = tokio::time::timeout(PATIENCE, peer.fetch_chunks(&[digest])).await;
+    let got =
+        tokio::time::timeout(PATIENCE, peer.fetch_chunks(&[digest], &Progress::default())).await;
     assert_eq!(got.unwrap().unwrap(), vec![(digest, content)]);
     assert!(peer.is_alive());
     b.stop().await;

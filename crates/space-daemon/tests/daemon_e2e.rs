@@ -37,6 +37,7 @@ use space_core::{
     },
     packlet::PackletBuilder,
     ports::{Clock, ObjectStore, PutCondition, SystemClock},
+    progress::Progress,
     SpaceError,
 };
 use space_daemon::{
@@ -441,7 +442,7 @@ async fn route_key_isolation_and_pq_peer_chunk_snapshot_transfer() {
         .await
         .unwrap();
     let fetched = peer
-        .fetch_chunks(&[chunk_digest, missing_digest])
+        .fetch_chunks(&[chunk_digest, missing_digest], &Progress::default())
         .await
         .unwrap();
     assert_eq!(fetched, vec![(chunk_digest, chunk_bytes)]);
@@ -1875,7 +1876,10 @@ async fn grant_expiry_and_peer_revoke_zeroize_keys_and_enforce_role_authorizatio
         .daemon()
         .publish_chunk(b"mesh chunk before expiry")
         .unwrap();
-    let got_chunks = writer_client.fetch_chunks(&[chunk_digest]).await.unwrap();
+    let got_chunks = writer_client
+        .fetch_chunks(&[chunk_digest], &Progress::default())
+        .await
+        .unwrap();
     assert_eq!(got_chunks.len(), 1);
 
     assert_eq!(
@@ -1916,7 +1920,10 @@ async fn grant_expiry_and_peer_revoke_zeroize_keys_and_enforce_role_authorizatio
 
     clock.set(2_500);
     // Peer C's established session to Host A must reject chunk fetches once Host A's peer_grant (2000) expired!
-    assert!(writer_client.fetch_chunks(&[chunk_digest]).await.is_err());
+    assert!(writer_client
+        .fetch_chunks(&[chunk_digest], &Progress::default())
+        .await
+        .is_err());
 
     // Operational IPC on Host A triggers deterministic grant expiry eviction & subkey/commit-key zeroization.
     let expired_env = ipc_request(

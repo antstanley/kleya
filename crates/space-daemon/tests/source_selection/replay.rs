@@ -11,7 +11,9 @@ use space_core::{
     Result,
 };
 use space_daemon::selection::{ChunkSource, Selection, Sources};
-use space_nfs::{ChunkFlights, ChunkHydrator, ColdReadPolicy, EncryptedLocalStore, FetchIntent};
+use space_nfs::{
+    ChunkFlights, ChunkHydrator, ColdReadPolicy, EncryptedLocalStore, FetchIntent, Unavailable,
+};
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
     sync::{
@@ -24,6 +26,8 @@ use tokio::{task::JoinSet, time::Instant};
 
 /// Chunks that one `READ` of a large file covers.
 const CHUNKS_PER_READ: usize = 4;
+/// When a client repeats a call that was put off.
+const CLIENT_REPEATS_AFTER: Duration = Duration::from_secs(5);
 /// Cache that holds every chunk of a trace.
 const CACHE_BYTES: u64 = 1 << 30;
 
@@ -52,6 +56,8 @@ pub struct Run {
     pub foreground: u64,
     /// All flights.
     pub flights: u64,
+    /// Reads that got `NFS3ERR_IO`.
+    pub failed: u64,
     /// Requests beyond the first one of a flight. No simulated source ever fails or misses.
     pub hedges: u64,
 }
@@ -154,6 +160,7 @@ struct Mount {
     siblings: BTreeMap<usize, Vec<Blake3Digest>>,
     prefetched: Mutex<HashSet<usize>>,
     latencies: Mutex<Vec<Duration>>,
+    failed: AtomicU64,
 }
 
 impl Mount {
@@ -161,13 +168,20 @@ impl Mount {
     async fn read(&self, digest: &Blake3Digest) -> bool {
         let started = Instant::now();
         loop {
-            // The client asks again if it is told to.
-            if let Ok(chunk) = self.flights.read(digest).await {
-                if chunk.cold {
-                    self.latencies.lock().unwrap().push(started.elapsed());
+            match self.flights.read(digest).await {
+                Ok(chunk) => {
+                    if chunk.cold {
+                        self.latencies.lock().unwrap().push(started.elapsed());
+                    }
+                    return chunk.cold;
                 }
-                return chunk.cold;
+                // Linux asks again after 5 seconds, and so does whoever gets an error here.
+                Err(Unavailable::NotYet) => {}
+                Err(_) => {
+                    self.failed.fetch_add(1, Ordering::Relaxed);
+                }
             }
+            tokio::time::sleep(CLIENT_REPEATS_AFTER).await;
         }
     }
 
@@ -249,6 +263,7 @@ async fn replay_over(trace: &Trace, simulated: &[(ChunkSourceId, Arc<Simulated>)
         siblings: siblings(trace),
         prefetched: Mutex::default(),
         latencies: Mutex::default(),
+        failed: AtomicU64::new(0),
     });
     let started = Instant::now();
     run_tasks(&mount, trace).await;
@@ -262,6 +277,7 @@ async fn replay_over(trace: &Trace, simulated: &[(ChunkSourceId, Arc<Simulated>)
         foreground: latencies.len() as u64,
         latencies,
         took,
+        failed: mount.failed.load(Ordering::Relaxed),
         flights: hydrator.fetches.load(Ordering::Relaxed),
         hedges: asked - hydrator.fetches.load(Ordering::Relaxed),
     }

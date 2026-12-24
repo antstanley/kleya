@@ -15,6 +15,7 @@ use space_core::{
     crypto::{s3_keys, AttachSubkeys, SpaceDomainKeys},
     model::{worker::WorkerResponse, AccessLease, KeyId, SpaceConfig},
     ports::{Conditional, ObjectData, ObjectMeta, ObjectStore, PutCondition, StoredRecord},
+    progress::Progress,
     Result, SpaceError,
 };
 use std::{
@@ -75,6 +76,19 @@ impl ObjectStore for WatchedStore {
         end_inclusive: u64,
     ) -> Result<Option<Vec<u8>>> {
         self.inner.get_range(key, start, end_inclusive).await
+    }
+
+    async fn get_range_watched(
+        &self,
+        key: &str,
+        start: u64,
+        end_inclusive: u64,
+        progress: &Progress,
+    ) -> Result<Option<Vec<u8>>> {
+        let read = self
+            .inner
+            .get_range_watched(key, start, end_inclusive, progress);
+        read.await
     }
 
     async fn put(&self, key: &str, body: Vec<u8>, condition: PutCondition) -> Result<String> {

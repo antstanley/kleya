@@ -3,7 +3,8 @@
 use super::*;
 use space_core::{
     limits::{
-        HEDGE_DELAY_DEFAULT_MS, HYDRATION_ATTEMPT_TIMEOUT_MS, HYDRATION_EXPLORE_INTERVAL_UNKNOWN,
+        HEDGE_DELAY_DEFAULT_MS, HYDRATION_ATTEMPT_TIMEOUT_MS, HYDRATION_ATTEMPT_TOTAL_MS,
+        HYDRATION_EXPLORE_INTERVAL_UNKNOWN,
     },
     model::{HydrationRule, HydrationStrategy, IrohEndpointId, KeyId},
 };
@@ -73,7 +74,7 @@ impl Drop for Running<'_> {
 
 #[async_trait]
 impl ChunkSource for Scripted {
-    async fn ask(&self, _: &Blake3Digest) -> Result<Reply> {
+    async fn ask(&self, _: &Blake3Digest, _: &Progress) -> Result<Reply> {
         self.asked.fetch_add(1, Ordering::SeqCst);
         self.running.fetch_add(1, Ordering::SeqCst);
         let _running = Running(&self.running);
@@ -234,6 +235,51 @@ async fn an_attempt_ends_after_its_time_and_the_source_slows_down() {
         for read in reads {
             assert_eq!(read.await.unwrap().unwrap().unwrap(), CHUNK);
         }
+    }
+}
+
+/// Source that sends a piece of the chunk every second.
+struct Trickle {
+    pieces: usize,
+    running: AtomicUsize,
+}
+
+#[async_trait]
+impl ChunkSource for Trickle {
+    async fn ask(&self, _: &Blake3Digest, progress: &Progress) -> Result<Reply> {
+        self.running.fetch_add(1, Ordering::SeqCst);
+        let _running = Running(&self.running);
+        for _ in 0..self.pieces {
+            sleep(ms(1_000)).await;
+            progress.advanced();
+        }
+        Ok(chunk())
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_attempt_goes_on_while_bytes_arrive_but_not_for_ever() {
+    let total = usize::try_from(HYDRATION_ATTEMPT_TOTAL_MS / 1_000).unwrap();
+    for (pieces, in_time) in [(6, true), (total - 1, true), (total + 1, false)] {
+        let source = Arc::new(Trickle {
+            pieces,
+            running: AtomicUsize::new(0),
+        });
+        let mut bench = Bench::new(&[]);
+        bench.selection.set_connected(vec![(S3, None)]);
+        let sources = [(S3, Arc::clone(&source) as Arc<dyn ChunkSource>)];
+        bench.sources = Arc::new(sources.into());
+        let started = Instant::now();
+        assert_eq!(bench.read().await.is_ok(), in_time, "{pieces}");
+        let seconds = u64::try_from(pieces.min(total)).unwrap();
+        assert_eq!(started.elapsed(), Duration::from_secs(seconds));
+        // The link carries too much, even if every chunk has arrived.
+        let reads: Vec<_> = (0..16)
+            .map(|_| bench.spawn(&FetchIntent::foreground()))
+            .collect();
+        sleep(ms(5)).await;
+        assert_eq!(source.running.load(Ordering::SeqCst), 8);
+        reads.iter().for_each(tokio::task::JoinHandle::abort);
     }
 }
 

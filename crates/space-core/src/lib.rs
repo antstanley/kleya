@@ -25,6 +25,7 @@ pub mod merkle;
 pub mod model;
 pub mod packlet;
 pub mod ports;
+pub mod progress;
 pub mod record_time;
 pub mod slices;
 pub mod vcs;

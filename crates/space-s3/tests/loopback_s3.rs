@@ -14,6 +14,7 @@ use space_core::{
     },
     packlet::{decode_chunk_frame, decode_header, parse_prefix, PackletBuilder},
     ports::{ConditionalObject, ObjectData, ObjectStore, PutCondition},
+    progress::Progress,
     RecordTimeReason, SpaceError,
 };
 use space_s3::{S3ObjectStore, S3StoreConfig, StaticS3Credentials};
@@ -28,6 +29,7 @@ use std::{
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::{TcpListener, TcpStream},
+    sync::Notify,
     task::JoinHandle,
 };
 
@@ -107,7 +109,11 @@ struct MockS3State {
     objects: RwLock<BTreeMap<String, MockObj>>,
     etag_seq: AtomicU64,
     requests: RwLock<Vec<RequestLog>>,
+    /// If set, each `PIECE_BYTES` of a reply wait for one notification.
+    pieces: RwLock<Option<Arc<Notify>>>,
 }
+
+const PIECE_BYTES: usize = 4_096;
 
 impl MockS3State {
     fn next_etag(&self) -> String {
@@ -303,8 +309,14 @@ async fn handle_conn(mut stream: TcpStream, state: Arc<MockS3State>) -> std::io:
 
         let resp = dispatch_s3(&state, &method, &target, &headers, body);
         let resp = with_date(&state, resp);
-        stream.write_all(&resp).await?;
-        stream.flush().await?;
+        let pieces = state.pieces.read().unwrap().clone();
+        for piece in resp.chunks(PIECE_BYTES) {
+            if let Some(next) = &pieces {
+                next.notified().await;
+            }
+            stream.write_all(piece).await?;
+            stream.flush().await?;
+        }
     }
 }
 
@@ -776,6 +788,31 @@ async fn s3_single_chunk_spack_range_hydration() {
         .collect();
     assert_eq!(packlet_gets.len(), 3);
     assert!(packlet_gets.iter().all(|r| r.range.is_some()));
+}
+
+#[tokio::test]
+async fn s3_reports_the_arrival_of_every_part_of_a_range() {
+    let srv = MockS3Server::start().await;
+    let store = srv.store("bucket", "").await;
+    let body = vec![7_u8; 10 * PIECE_BYTES];
+    let any = PutCondition::Unconditional;
+    store.put("packlets/a", body.clone(), any).await.unwrap();
+    let next = Arc::new(Notify::new());
+    *srv.state.pieces.write().unwrap() = Some(Arc::clone(&next));
+    let progress = Progress::default();
+    let last = body.len() as u64 - 1;
+    let read = store.get_range_watched("packlets/a", 0, last, &progress);
+    // The server sends nothing more until what it has sent was reported. The header of the reply
+    // and the start of its body may count as two arrivals.
+    let served = async {
+        for _ in 0..=10 {
+            next.notify_one();
+            progress.arrived().await;
+        }
+        next.notify_one();
+    };
+    let (read, ()) = tokio::join!(read, served);
+    assert_eq!(read.unwrap().unwrap(), body);
 }
 
 #[tokio::test]

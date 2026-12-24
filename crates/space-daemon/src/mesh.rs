@@ -23,6 +23,7 @@ use space_core::{
     limits::CONTROL_FRAME_BYTES_MAX,
     model::{Blake3Digest, ControlFrame, IrohEndpointId, SiteLabel, SpaceName},
     ports::Clock,
+    progress::Progress,
     Result, SpaceError,
 };
 use std::{
@@ -156,12 +157,13 @@ impl PeerClient {
     pub async fn fetch_chunks(
         &self,
         digests: &[Blake3Digest],
+        progress: &Progress,
     ) -> Result<Vec<(Blake3Digest, Vec<u8>)>> {
         let stream = self.open(ROLE_FETCH_CHUNKS).await?;
         let id = self.next_id();
         tokio::time::timeout(
             FETCH_TIMEOUT,
-            request_chunks(stream, &self.crypto, id, digests),
+            request_chunks(stream, &self.crypto, id, digests, progress),
         )
         .await
         .map_err(|_| timed_out("FETCH_CHUNKS"))?
