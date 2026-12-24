@@ -95,8 +95,8 @@ Bootstrap rendering snapshots in `crates/kleya-node-aws/` cover AL2023 Node boot
 
 | Job | Steps | Blocking? |
 |---|---|---|
-| `test` | `cargo metadata --locked`, `fmt --check`, `clippy --workspace --all-targets --all-features -- -D warnings`, `dist manifest`, `llvm-cov nextest --workspace --fail-under-lines 50` (which reads that manifest), `deny check` | Yes |
-| `macos` | On `macos-15`, `macos-26` and `xcode-27` (macOS 27), arm64: `nextest` for `space-nfs`, `space-daemon` and the `terminate` tests of `kleya-cli`, which mount with Apple's NFS client and ask on a pseudo-terminal. Nothing is skipped there. On Linux, tests that mount skip themselves without `sudo`, `mount.nfs`, `jj` or `python3`, but fail if `CI` is set | Yes |
+| `test` | `cargo metadata --locked`, `fmt --check`, `clippy --workspace --all-targets --all-features -- -D warnings`, `dist manifest`, `llvm-cov nextest --workspace --fail-under-lines 50` (which reads that manifest, with `/tmp` in memory), `deny check` | Yes |
+| `macos` | On `macos-26` for a pull request, and on `macos-15`, `macos-26` and `xcode-27` (macOS 27) for a push to `main`, arm64: `nextest` for `space-nfs`, `space-daemon` and the `terminate` tests of `kleya-cli`, which mount with Apple's NFS client and ask on a pseudo-terminal. Nothing is skipped there. On Linux, tests that mount skip themselves without `sudo`, `mount.nfs`, `jj` or `python3`, but fail if `CI` is set | Yes |
 | `floci` | Wait for Floci health, run `cargo nextest run -p kleya-node-aws --run-ignored all` against `localhost:4566` | **No** (`continue-on-error: true`) |
 | `windows-session` | Exercise the signed bridge via WSL and publish its archive | Yes |
 | `skill-package` | Package the `using-kleya` skill, verify the `.skill` archive, smoke-test `install-skill.sh` against a fake `$HOME`, check release-installer provenance | Yes |

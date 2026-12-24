@@ -70,6 +70,10 @@ jobs:
         run: |
           curl --proto '=https' --tlsv1.2 -LsSf https://github.com/axodotdev/cargo-dist/releases/download/v0.34.0/cargo-dist-installer.sh | sh
           dist manifest --artifacts=all --no-local-paths --output-format=json > "$RUNNER_TEMP/dist-manifest.json"
+      # The Spaces tests keep their files in /tmp and wait for each of them to
+      # reach the disk. In memory, the suite takes about a quarter less time.
+      - name: Keep /tmp in memory
+        run: sudo mount -t tmpfs -o size=6g,mode=1777 tmpfs /tmp
       # One run of the suite, under nextest and its .config/nextest.toml,
       # that also measures coverage.
       - run: cargo llvm-cov nextest --workspace --fail-under-lines 50
@@ -78,13 +82,15 @@ jobs:
       - run: cargo deny check
 
   # Apple's NFS client and terminals differ from those of Linux, so what depends
-  # on them runs on every supported macOS release that has an arm64 image. The
-  # image `xcode-27` runs macOS 27. No test skips anything on macOS.
+  # on them runs on every supported macOS release that has an arm64 image, but on
+  # a pull request only on macOS 26, to keep its run short. A fault that only macOS
+  # 15 or 27 has therefore shows on main, after the merge. The image `xcode-27` runs macOS 27.
+  # No test skips anything on macOS.
   macos:
     strategy:
       fail-fast: false
       matrix:
-        image: [macos-15, macos-26, xcode-27]
+        image: ${{ fromJSON(github.event_name == 'pull_request' && '["macos-26"]' || '["macos-15", "macos-26", "xcode-27"]') }}
     runs-on: ${{ matrix.image }}
     timeout-minutes: 60
     steps:

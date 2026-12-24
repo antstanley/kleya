@@ -90,10 +90,14 @@ x86_64-unknown-linux-gnu = "2.34"
 aarch64-unknown-linux-gnu = "2.34"
 
 # Hashing, compressing and storing chunks take most of the time of the Spaces tests if these are not
-# optimised: one of them then needs minutes on a runner with a few cores.
+# optimised: one of them then needs minutes on a runner with a few cores. With
+# `aws-lc-sys` and `space-core` optimised too, the tests take about 15 % less time, and a build after
+# a change to `space-core` some five seconds more.
 [profile.dev.package]
+aws-lc-sys.opt-level = 3
 blake3.opt-level = 3
 redb.opt-level = 2
+space-core.opt-level = 2
 zstd-sys.opt-level = 3
 
 # Release build profile used by `.github/workflows/release.yml`.
