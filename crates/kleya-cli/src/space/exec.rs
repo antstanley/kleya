@@ -154,3 +154,34 @@ impl Target {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::{os::unix::process::ExitStatusExt as _, process::Stdio};
+    use tokio::{
+        io::{AsyncBufReadExt as _, BufReader},
+        time::Instant,
+    };
+
+    /// The clock stands still until nothing else is to be done, so the grace takes no time.
+    #[tokio::test(start_paused = true)]
+    async fn a_program_that_ignores_the_signal_is_killed_after_the_grace() {
+        let script = "trap '' TERM; echo runs; while :; do sleep 0.05; done";
+        let mut command = Command::new("/bin/sh");
+        command.args(["-c", script]).stdout(Stdio::piped());
+        let mut child = command.spawn().unwrap();
+        let mut line = String::new();
+        let mut stdout = BufReader::new(child.stdout.take().unwrap());
+        stdout.read_line(&mut line).await.unwrap();
+        assert_eq!(line, "runs\n");
+
+        let asked = Instant::now();
+        stop(&mut child).await.unwrap();
+        assert!(asked.elapsed() >= STOP_GRACE);
+        let ended = child.wait().await.unwrap();
+        assert_eq!(ended.signal(), Some(Signal::SIGKILL as i32));
+        // One that has ended already is no failure.
+        stop(&mut child).await.unwrap();
+    }
+}

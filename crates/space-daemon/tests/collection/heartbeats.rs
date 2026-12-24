@@ -125,8 +125,8 @@ async fn an_idle_host_gives_way_after_a_takeover() {
     );
     assert_eq!(host.read(FILE).await, Some(content(9)));
     // There was nothing to put there.
-    assert!(lab.keys("quarantine/").await.is_empty());
-    assert!(host.quarantined_files().await.is_empty());
+    assert_eq!(lab.keys("quarantine/").await, Vec::<String>::new());
+    assert_eq!(host.quarantined_files().await, Vec::<Files>::new());
 
     // It is not looked at again, and can be taken back.
     lab.clock.advance(BEAT);
@@ -274,7 +274,7 @@ async fn a_flush_counts_as_the_check() {
     host.line.clear();
     lab.clock.advance(BEAT - 1);
     assert_eq!(host.heartbeat().await, 0);
-    assert!(host.line.requests().is_empty());
+    assert_eq!(host.line.requests(), Vec::new());
     lab.clock.advance(1);
     assert_eq!(host.heartbeat().await, 1);
     // An unchanged lease is one small request.

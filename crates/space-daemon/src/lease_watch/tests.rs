@@ -95,9 +95,9 @@ fn a_workspace_has_one_beat_at_a_time() {
     let bench = Bench::new();
     bench.clock.advance(LEASE_HEARTBEAT_SECONDS);
     assert_eq!(bench.watch.begin_beats().len(), 2);
-    assert!(bench.watch.begin_beats().is_empty());
+    assert_eq!(bench.watch.begin_beats(), Vec::new());
     bench.clock.advance(LEASE_STRICT_GRACE_SECONDS);
-    assert!(bench.watch.begin_beats().is_empty());
+    assert_eq!(bench.watch.begin_beats(), Vec::new());
     bench.watch.end_beat(&name("strict"));
     let beats = bench.watch.begin_beats();
     assert_eq!(beats, [(name("strict"), Beat::LastCheck)]);
@@ -274,7 +274,7 @@ fn a_daemon_that_ends_holds_nothing_up() {
     bench.watch.stop();
     assert!(!bench.holds());
     assert_eq!(bench.writes("strict"), Writes::Allowed);
-    assert!(bench.watch.begin_beats().is_empty());
+    assert_eq!(bench.watch.begin_beats(), Vec::new());
 }
 
 #[test]

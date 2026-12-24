@@ -872,7 +872,7 @@ async fn a_pause_comes_after_the_kernel_has_written_back() {
     // The next checks have nothing to write back.
     t.host.advance(LEASE_HEARTBEAT_SECONDS);
     assert_eq!(daemon.daemon().heartbeat().await, 1);
-    assert!(node.mounts.take_log().is_empty());
+    assert_eq!(node.mounts.take_log(), Vec::<&str>::new());
 
     // An unmount stores the edits of a paused workspace, once the store lets it.
     let reason = refusal(unmount(&daemon, false, false).await);
