@@ -7,7 +7,7 @@ use super::{
 };
 use space_core::{
     crypto::s3_keys,
-    limits::IPC_VERSION_V1,
+    limits::{IPC_VERSION_V1, LEASE_HEARTBEAT_SECONDS, LEASE_STRICT_GRACE_SECONDS},
     model::{
         DurabilityStatus, GrantRole, LeaseMode, SpaceIpcErrorCode, SpaceIpcRequest,
         SpaceIpcResponse, WorkspaceDurability, WorkspaceFlushState, WorkspaceLease, WorkspaceName,
@@ -831,4 +831,81 @@ async fn only_a_forced_unmount_releases_the_workspaces_that_did_not_fail() {
         node.kleyad.stop().await;
         other.kleyad.stop().await;
     }
+}
+
+async fn state_of(daemon: &RunningDaemon) -> WorkspaceFlushState {
+    let request = SpaceIpcRequest::Status {
+        ipc_version: IPC_VERSION_V1,
+    };
+    let answer = send(daemon, &request).await;
+    let SpaceIpcResponse::Status { durability, .. } = answer else {
+        panic!("expected a status, got {answer:?}");
+    };
+    durability.unwrap().workspaces[0].state
+}
+
+/// What programs wrote before the limit is among the edits that the pause keeps.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_pause_comes_after_the_kernel_has_written_back() {
+    let node = Node::new().await;
+    let (t, daemon) = mounted(0xC9, &node).await;
+    let strict = SpaceIpcRequest::WsAttach {
+        ipc_version: IPC_VERSION_V1,
+        workspace: t.ws.clone(),
+        mode: Some(LeaseMode::Strict),
+        takeover: false,
+    };
+    assert_eq!(send(&daemon, &strict).await, SpaceIpcResponse::Ok);
+    // Without its lease, the last check fails at once.
+    let lease = t.stored_lease().await.0;
+    t.store.delete(&t.lease_key()).await.unwrap();
+    node.mounts.leave_dirty("agent-1", "late.txt", b"1");
+    t.host.advance(LEASE_STRICT_GRACE_SECONDS);
+    assert_eq!(daemon.daemon().heartbeat().await, 1);
+    assert_eq!(node.mounts.take_log(), ["write back"]);
+    assert_eq!(state_of(&daemon).await, WorkspaceFlushState::Paused);
+    assert!(t.has_file(&daemon, "late.txt").await);
+    let (mut client, _, found) = look_for_workspace(&node).await;
+    let created = client.create_unchecked(&found.unwrap(), "no.txt").await;
+    assert_eq!(created.0, NfsStat3::RoFs as u32);
+
+    // The next checks have nothing to write back.
+    t.host.advance(LEASE_HEARTBEAT_SECONDS);
+    assert_eq!(daemon.daemon().heartbeat().await, 1);
+    assert!(node.mounts.take_log().is_empty());
+
+    // An unmount stores the edits of a paused workspace, once the store lets it.
+    let reason = refusal(unmount(&daemon, false, false).await);
+    assert!(reason.contains("no longer mounted"), "{reason}");
+    assert_eq!(state_of(&daemon).await, WorkspaceFlushState::Paused);
+    let any = PutCondition::Unconditional;
+    t.store.put(&t.lease_key(), lease, any).await.unwrap();
+    assert_eq!(unmount(&daemon, false, false).await, unmounted_clean());
+    daemon.wait().await.unwrap();
+    assert_eq!(stored_files(&t, &["late.txt"]).await, ["late.txt"]);
+    node.kleyad.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_heartbeat_that_finds_a_takeover_saves_what_the_kernel_holds() {
+    let (node, other) = (Node::new().await, Node::new().await);
+    let (t, daemon) = mounted(0xCA, &node).await;
+    let epoch = t.stored_lease().await.1.epoch;
+    let winner = t.start(&other).await;
+    assert_eq!(t.attach_ws(&winner, true).await, SpaceIpcResponse::Ok);
+    // The daemon does not know of any edit when it finds the other lease.
+    node.mounts.leave_dirty("agent-1", "late.txt", b"1");
+    t.host.advance(LEASE_HEARTBEAT_SECONDS);
+    assert_eq!(daemon.daemon().heartbeat().await, 1);
+    assert_eq!(node.mounts.take_log(), ["write back"]);
+    assert_eq!(state_of(&daemon).await, WorkspaceFlushState::Fenced);
+    let vfs = daemon.daemon().vfs().await.unwrap();
+    let kept = format!("ws/.quarantine/agent-1@epoch-{epoch}/late.txt");
+    assert!(vfs.lookup_rel_path(&kept).unwrap().is_some());
+    assert!(!t.has_file(&daemon, "late.txt").await);
+    drop(vfs);
+    winner.shutdown().await.unwrap();
+    daemon.shutdown().await.unwrap();
+    node.kleyad.stop().await;
+    other.kleyad.stop().await;
 }
