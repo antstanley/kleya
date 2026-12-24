@@ -10,8 +10,8 @@ use space_core::{
     merkle::SnapshotBundle,
     model::{Blake3Digest, ChunkRef, InodeEntry, InodePayload, WorkspaceName},
     shared::{
-        contributed_branches, pack_objects, read_refs, shown_refs, Branches, LinkedFiles, Oid,
-        RefName, MANAGED_REMOTE,
+        contributed_branches, pack_objects, read_refs, shown_refs, Branches, ContributedPack,
+        LinkedFiles, Oid, RefName, MANAGED_REMOTE,
     },
     vcs::ensure_managed_git_config,
     Result, SpaceError,
@@ -20,7 +20,7 @@ use space_nfs::{storage::Contributed, NewObject, SharedChange, SpaceVfs, Staged}
 use std::{
     any::Any,
     collections::{BTreeMap, BTreeSet},
-    sync::{Arc, Mutex, PoisonError},
+    sync::{Arc, Mutex, MutexGuard, PoisonError},
 };
 use tokio::{io::AsyncWriteExt as _, task::JoinSet};
 use tracing::warn;
@@ -41,10 +41,53 @@ pub(super) const GIT_DIR: &str = "repo/.git";
 const NEW_CONFIG: &str = "[core]\n\trepositoryformatversion = 0\n\tfilemode = true\n\
                           \tbare = true\n";
 
+/// Packs that need not be asked about again, because all of their objects were found here.
+///
+/// Each is remembered by its content and that of its index, not by its name: anybody can store
+/// another pack or index under that. Asking takes seconds for a pack of a large repository.
+#[derive(Default)]
+pub struct HeldPacks(Mutex<BTreeSet<PackId>>);
+
+type PackId = (Blake3Digest, Option<Blake3Digest>);
+
+impl HeldPacks {
+    fn packs(&self) -> MutexGuard<'_, BTreeSet<PackId>> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Ask about the packs of a contribution again.
+    pub(super) fn forget(&self, linked: &LinkedFiles<'_>) {
+        let mut packs = self.packs();
+        for pack in linked.packs.values() {
+            packs.remove(&pack_id(pack));
+        }
+    }
+}
+
+fn pack_id(pack: &ContributedPack<'_>) -> PackId {
+    let content = |entry: &InodeEntry| match &entry.payload {
+        InodePayload::SingleChunk { blake3 } => *blake3,
+        InodePayload::Chunked { manifest_blake3 } => *manifest_blake3,
+        InodePayload::Inline { data_b64 } => Blake3Digest::hash(data_b64.as_bytes()),
+        _ => Blake3Digest::hash(b""),
+    };
+    (content(pack.pack), pack.index.map(content))
+}
+
+/// What to do about objects and packs of more than `CONTRIBUTED_OBJECT_MEMORY_BYTES`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Large {
+    /// Fetch them after the others.
+    Fetch,
+    /// Say that they are missing, so that nobody waits for them.
+    Leave,
+}
+
 /// Applies contributions to the mounted Space.
 #[derive(Clone)]
 pub struct Applier {
     pub(super) tools: RepoTools,
+    pub(super) held_packs: Arc<HeldPacks>,
     vfs: Arc<SpaceVfs>,
     /// Kept by every thread that uses the Space, until it ends.
     guard: Arc<dyn Any + Send + Sync>,
@@ -59,6 +102,17 @@ pub struct Offered {
     pub branches: Option<Branches>,
     /// Why some of the objects are not here.
     pub problem: Option<String>,
+    /// Whether large ones were left.
+    pub lacks_large: bool,
+}
+
+/// How much of a contribution is shown.
+#[derive(Default)]
+pub struct Shown {
+    /// Why a part of it is not.
+    pub problem: Option<String>,
+    /// Whether large objects have to be fetched for that.
+    pub lacks_large: bool,
 }
 
 /// How a file of a snapshot is stored.
@@ -110,10 +164,16 @@ impl Applier {
     #[must_use]
     pub const fn new(
         tools: RepoTools,
+        held_packs: Arc<HeldPacks>,
         vfs: Arc<SpaceVfs>,
         guard: Arc<dyn Any + Send + Sync>,
     ) -> Self {
-        Self { tools, vfs, guard }
+        Self {
+            tools,
+            held_packs,
+            vfs,
+            guard,
+        }
     }
 
     /// The Space.
@@ -184,9 +244,11 @@ impl Applier {
         &self,
         bundle: &SnapshotBundle,
         linked: &LinkedFiles<'_>,
+        large_ones: Large,
     ) -> Result<Offered> {
         let has_objects = !linked.objects.is_empty() || !linked.packs.is_empty();
         let mut problem = None;
+        let mut lacks_large = false;
         if has_objects {
             self.blocking(create_repository).await?;
             let wanted = linked.objects.keys().copied().collect();
@@ -202,11 +264,17 @@ impl Applier {
                 |(_, stored): &(Oid, Stored)| stored.size <= CONTRIBUTED_OBJECT_MEMORY_BYTES;
             let large = objects.split_off(objects.partition_point(is_small));
             self.install_small(objects, &mut problem).await?;
-            self.install_packs(bundle, linked, &mut problem).await?;
-            for (oid, stored) in large {
-                let installed = self.install_large(&oid, &stored).await;
-                note_refusal(installed, &format!("object {oid}"), &mut problem)?;
+            let packs = self.install_packs(bundle, linked, large_ones, &mut problem);
+            lacks_large = packs.await? || (large_ones == Large::Leave && !large.is_empty());
+            if large_ones == Large::Fetch {
+                for (oid, stored) in large {
+                    let installed = self.install_large(&oid, &stored).await;
+                    note_refusal(installed, &format!("object {oid}"), &mut problem)?;
+                }
             }
+        }
+        if lacks_large {
+            problem.get_or_insert_with(|| "large objects are still being fetched".into());
         }
         let mut branches = None;
         if let Some(entry) = linked.refs {
@@ -219,6 +287,7 @@ impl Applier {
             head: linked.head,
             branches,
             problem,
+            lacks_large,
         })
     }
 
@@ -321,16 +390,23 @@ impl Applier {
         .await
     }
 
-    /// Have Git check each pack with an object that is not here, and index it.
+    /// Have Git check each pack with an object that is not here, and index it. Returns whether
+    /// large ones were left.
     async fn install_packs(
         &self,
         bundle: &SnapshotBundle,
         linked: &LinkedFiles<'_>,
+        large_ones: Large,
         problem: &mut Option<String>,
-    ) -> Result<()> {
+    ) -> Result<bool> {
+        let mut lacks_large = false;
         let mut packs: Vec<_> = linked.packs.iter().collect();
         packs.sort_by_key(|(id, pack)| (pack.pack.size, *id));
         for (id, contributed) in packs {
+            let content = pack_id(contributed);
+            if self.held_packs.packs().contains(&content) {
+                continue;
+            }
             if let Some(index) = contributed.index {
                 let index = Stored::of(bundle, index)?;
                 let index = self.content(&index, REPO_FILE_BYTES_MAX).await;
@@ -339,15 +415,22 @@ impl Applier {
                 if let Ok(objects) = objects {
                     let objects = objects.into_iter().collect();
                     if self.tools.has_objects(&objects).await? {
+                        self.held_packs.packs().insert(content);
                         continue;
                     }
                 }
             }
             let stored = Stored::of(bundle, contributed.pack)?;
+            if large_ones == Large::Leave && stored.size > CONTRIBUTED_OBJECT_MEMORY_BYTES {
+                lacks_large = true;
+                continue;
+            }
             let installed = self.install_pack(&stored).await;
-            note_refusal(installed, &format!("pack {id}"), problem)?;
+            if note_refusal(installed, &format!("pack {id}"), problem)?.is_some() {
+                self.held_packs.packs().insert(content);
+            }
         }
-        Ok(())
+        Ok(lacks_large)
     }
 
     async fn install_pack(&self, stored: &Stored) -> Result<()> {
@@ -416,16 +499,16 @@ impl Applier {
     }
 
     /// Show what `workspace` contributes below its name, in place of what is shown there, and
-    /// store `record` under `name` with it. Returns a problem with a part of it.
+    /// store `record` under `name` with it if that is all of it. Large objects are left.
     pub async fn show(
         &self,
         workspace: &WorkspaceName,
         bundle: Option<&SnapshotBundle>,
         linked: &LinkedFiles<'_>,
         (name, record): (String, Vec<u8>),
-    ) -> Result<Option<String>> {
+    ) -> Result<Shown> {
         let offered = match bundle {
-            Some(bundle) => self.install(bundle, linked).await?,
+            Some(bundle) => self.install(bundle, linked, Large::Leave).await?,
             None => Offered::default(),
         };
         let branches = offered.branches.unwrap_or_default();
@@ -434,6 +517,11 @@ impl Applier {
         let artifacts = bundle.zip(linked.artifacts);
         let artifacts = artifacts.map(|(bundle, root)| stage_tree(bundle, &root));
         let artifacts = artifacts.transpose()?;
+        let lacks_large = offered.lacks_large;
+        if !incomplete.is_empty() && !lacks_large {
+            // Git may have deleted objects that were here.
+            self.held_packs.forget(linked);
+        }
         let problem = offered.problem.or_else(|| {
             let first = incomplete.first()?;
             Some(format!("commits of '{first}' are missing"))
@@ -459,7 +547,10 @@ impl Applier {
         if changed.await?.is_none() {
             return Err(locked());
         }
-        Ok(problem)
+        Ok(Shown {
+            problem,
+            lacks_large,
+        })
     }
 }
 
@@ -690,5 +781,47 @@ mod tests {
         assert_eq!(rest, expected);
         assert_eq!(without_refs(&rest, removed), None);
         assert_eq!(without_refs(b"", removed), None);
+    }
+
+    #[test]
+    fn a_pack_is_remembered_with_its_index_and_not_by_its_name() {
+        let entry = |payload| InodeEntry {
+            name: "file".into(),
+            mode: FILE_MODE,
+            size: 1,
+            mtime_ns: 0,
+            payload,
+        };
+        let digest = |of: &str| Blake3Digest::hash(of.as_bytes());
+        let pack = entry(InodePayload::Chunked {
+            manifest_blake3: digest("pack"),
+        });
+        let index = entry(InodePayload::SingleChunk {
+            blake3: digest("index"),
+        });
+        let other = entry(InodePayload::Inline {
+            data_b64: String::new(),
+        });
+        let linked = |pack, index| LinkedFiles {
+            packs: [("1".repeat(40), ContributedPack { pack, index })].into(),
+            ..LinkedFiles::default()
+        };
+        let ids = |linked: &LinkedFiles<'_>| -> BTreeSet<PackId> {
+            linked.packs.values().map(pack_id).collect()
+        };
+        let held = HeldPacks::default();
+        let first = linked(&pack, Some(&index));
+        held.packs().extend(ids(&first));
+        for lie in [
+            linked(&pack, Some(&other)),
+            linked(&pack, None),
+            linked(&other, Some(&index)),
+        ] {
+            assert!(held.packs().is_disjoint(&ids(&lie)));
+            held.forget(&lie);
+        }
+        assert_eq!(*held.packs(), ids(&first));
+        held.forget(&first);
+        assert!(held.packs().is_empty());
     }
 }

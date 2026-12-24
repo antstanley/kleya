@@ -172,7 +172,8 @@ pub const REF_NAME_BYTES_MAX: usize = 1_024;
 /// names of the objects in a repository of six million objects fit into it.
 pub const REPO_TOOL_OUTPUT_BYTES_MAX: usize = 268_435_456;
 /// Largest contributed Git object that is held in memory while it is checked, in bytes (10 MiB). A
-/// larger one is written piece by piece, after the others.
+/// larger one is written piece by piece. It is fetched while other contributions are applied, and
+/// so is a larger pack.
 pub const CONTRIBUTED_OBJECT_MEMORY_BYTES: u64 = 10_485_760;
 /// Largest file of a repository that `kleya-spaced` reads as a whole, like the index of a pack or
 /// of a worktree, in bytes (256 MiB).

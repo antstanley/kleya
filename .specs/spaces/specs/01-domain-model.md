@@ -57,7 +57,7 @@
 | `TEARDOWN_PUBLISH_TIMEOUT` | `10 s` | Limit on storing contributions before the operating system unmounts (`space-daemon`) |
 | `JJ_VERSION_MIN` | `0.39.0` | Oldest `jj` whose bookmarks and operations are contributed (`space-daemon`) |
 | `JJ_HEADS_MAX` | `16` | Concurrent `jj` operations that a snapshot can contribute (`space-daemon`) |
-| `CONTRIBUTED_OBJECT_MEMORY_BYTES` | `10_485_760` | Largest contributed Git object that is checked in memory. A larger one is applied after the others (10 MiB) |
+| `CONTRIBUTED_OBJECT_MEMORY_BYTES` | `10_485_760` | Largest contributed Git object that is checked in memory. A larger one, or a larger pack, is downloaded while other contributions are applied (10 MiB) |
 | `REPO_TOOL_OUTPUT_BYTES_MAX` | `268_435_456` | Most that Git or `jj` may print when the daemon asks it something (256 MiB) |
 | `REPO_FILE_BYTES_MAX` | `268_435_456` | Largest repository file that is read as a whole, such as the index of a pack (256 MiB) |
 | `SHARED_REFS_BYTES_MAX` | `67_108_864` | Largest list of refs in a contribution (64 MiB) |

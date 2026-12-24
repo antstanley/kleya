@@ -7,7 +7,7 @@ use super::{state::AttachedSpace, turns::HasKeys, SpaceDaemon};
 use crate::{
     contributions::{
         applied_name,
-        apply::{needs_tools, Applier},
+        apply::{needs_tools, Applier, HeldPacks, Large, Shown},
         tools::{MountUse, RepoTools},
         Unrestored,
     },
@@ -55,7 +55,19 @@ pub(super) struct Contributions {
     pub(super) in_use: Arc<MountUse>,
     /// Held for a whole pass.
     seen: AsyncMutex<BTreeMap<String, Seen>>,
+    held_packs: Arc<HeldPacks>,
+    large: Mutex<LargeQueue>,
+    /// Notified when there are large objects to fetch.
+    large_wanted: Notify,
     report: Mutex<ApplyReport>,
+}
+
+/// Contributions with large objects, by the keys of their leases.
+#[derive(Default)]
+struct LargeQueue {
+    wanted: BTreeSet<String>,
+    /// Those whose large objects are here since the last pass.
+    fetched: BTreeSet<String>,
 }
 
 /// What has become of the lease that was found at a key.
@@ -100,6 +112,10 @@ impl ApplyReport {
 impl Contributions {
     pub(super) fn report(&self) -> MutexGuard<'_, ApplyReport> {
         self.report.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn large(&self) -> MutexGuard<'_, LargeQueue> {
+        self.large.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     /// Keep or drop the reason of a failure. One that is repeated is logged once.
@@ -147,6 +163,12 @@ impl ApplyJob {
         }
     }
 
+    async fn lease_at(&self, key: &str) -> Result<Option<AcceptedLease>> {
+        let marks = self.marks.as_ref();
+        let manager = WorkspaceLeaseManager::new(self.authority(), self.store.as_ref(), marks);
+        manager.fetch_at(key).await
+    }
+
     /// Held workspaces whose contribution is still that of the last holder.
     fn unrestored(&self) -> Result<Vec<(WorkspaceName, Blake3Digest)>> {
         let store = self.applier.vfs().store();
@@ -185,8 +207,10 @@ fn applied_record(snapshot: &Blake3Digest, linked: Option<&Blake3Digest>) -> Vec
 }
 
 impl AttachedSpace {
-    fn apply_job(&self, in_use: &Arc<MountUse>, keys: &HasKeys) -> Option<ApplyJob> {
-        let tools = RepoTools::new(self.mounted_at()?, REPO_TOOL_TIMEOUT, Arc::clone(in_use));
+    fn apply_job(&self, shared: &Contributions, keys: &HasKeys) -> Option<ApplyJob> {
+        let in_use = Arc::clone(&shared.in_use);
+        let tools = RepoTools::new(self.mounted_at()?, REPO_TOOL_TIMEOUT, in_use);
+        let packs = Arc::clone(&shared.held_packs);
         let held = self.leases.iter();
         let held = held.map(|(workspace, active)| (workspace.clone(), active.confirmed));
         Some(ApplyJob {
@@ -197,7 +221,7 @@ impl AttachedSpace {
             store_copies: self.store_copies.clone(),
             marks: Arc::clone(&self.marks),
             store: Arc::clone(&self.store),
-            applier: Applier::new(tools, Arc::clone(&self.vfs), Arc::clone(keys) as Arc<_>),
+            applier: Applier::new(tools, packs, Arc::clone(&self.vfs), Arc::clone(keys) as _),
             held: held.collect(),
         })
     }
@@ -206,7 +230,26 @@ impl AttachedSpace {
 impl SpaceDaemon {
     /// Apply contributions when a peer announces something, after a mount or an attach, and every
     /// `SHARED_POLL_SECONDS`, until `shutdown`.
+    ///
+    /// Large objects are fetched beside that, so that the commits of others do not wait for them.
     pub async fn follow_contributions(self: Arc<Self>, shutdown: CancellationToken) {
+        let passes = Box::pin(self.run_passes(&shutdown));
+        let fetches = async {
+            loop {
+                tokio::select! {
+                    () = shutdown.cancelled() => return,
+                    () = self.contributions.large_wanted.notified() => {}
+                }
+                tokio::select! {
+                    () = shutdown.cancelled() => return,
+                    () = self.fetch_large_objects() => {}
+                }
+            }
+        };
+        tokio::join!(passes, fetches);
+    }
+
+    async fn run_passes(&self, shutdown: &CancellationToken) {
         loop {
             let next = tokio::select! {
                 () = shutdown.cancelled() => return,
@@ -250,10 +293,55 @@ impl SpaceDaemon {
         retry.map_or(poll, |retry| retry.min(poll))
     }
 
+    /// Fetch the large objects that the last passes have left, and ask for another pass.
+    pub async fn fetch_large_objects(&self) {
+        loop {
+            let next = self.contributions.large().wanted.pop_first();
+            let Some(key) = next else {
+                return;
+            };
+            let (keys, stop) = self.flushes.keys().await;
+            let fetched = async {
+                let Some(job) = self.apply_job(&keys).await else {
+                    return Ok(None);
+                };
+                Box::pin(self.fetch_large_of(&job, &key)).await
+            };
+            let fetched = tokio::select! {
+                biased;
+                () = stop.cancelled() => return,
+                fetched = fetched => fetched,
+            };
+            drop(keys);
+            let failed = fetched.unwrap_or_else(|err| Some(err.to_string()));
+            if failed.is_none() {
+                self.contributions.large().fetched.insert(key);
+                self.contributions.wanted.notify_one();
+            } else {
+                // The next pass that tries it again asks for them again.
+                self.contributions.note(&key, failed);
+            }
+        }
+    }
+
+    /// Install every object of the contribution whose lease is at `key`. Returns why one is not.
+    async fn fetch_large_of(&self, job: &ApplyJob, key: &str) -> Result<Option<String>> {
+        let Some(lease) = job.lease_at(key).await? else {
+            return Ok(None);
+        };
+        let Some(bundle) = self.fetch_contribution(job, &lease).await? else {
+            return Ok(None);
+        };
+        let linked = bundle.linked_files()?;
+        let installed = job.applier.install(&bundle, &linked, Large::Fetch).await?;
+        debug_assert!(!installed.lacks_large);
+        Ok(installed.problem)
+    }
+
     /// `None` if the Space is not mounted.
     async fn apply_job(&self, keys: &HasKeys) -> Option<ApplyJob> {
         let attached = self.lock_attached().await.ok()?;
-        attached.apply_job(&self.contributions.in_use, keys)
+        attached.apply_job(&self.contributions, keys)
     }
 
     async fn apply_all(&self, job: &ApplyJob, seen: &mut BTreeMap<String, Seen>) -> Result<()> {
@@ -266,17 +354,27 @@ impl SpaceDaemon {
         found.retain(|object| !held.contains(&object.key));
         // A workspace that was held here meanwhile is applied anew when it no longer is.
         seen.retain(|key, _| found.iter().any(|object| object.key == *key));
+        let fetched = std::mem::take(&mut self.contributions.large().fetched);
         for object in found {
             let (before, now) = (seen.get(&object.key), Instant::now());
             let is_same = before.is_some_and(|before| before.etag == object.etag);
             let failed = before.and_then(|before| before.failed);
-            if is_same && failed.is_none_or(|failed| failed.again_at > now) {
+            let is_due = failed.is_some_and(|failed| failed.again_at <= now);
+            if is_same && !is_due && !fetched.contains(&object.key) {
                 continue;
             }
             let applied = Box::pin(self.apply_lease(job, &object.key)).await;
-            let reason = applied.unwrap_or_else(|err| Some(err.to_string()));
-            let has_failed = reason.is_some();
-            self.contributions.note(&object.key, reason);
+            let shown = applied.unwrap_or_else(|err| Shown {
+                problem: Some(err.to_string()),
+                lacks_large: false,
+            });
+            if shown.lacks_large {
+                let key = object.key.clone();
+                self.contributions.large().wanted.insert(key);
+                self.contributions.large_wanted.notify_one();
+            }
+            let has_failed = shown.problem.is_some();
+            self.contributions.note(&object.key, shown.problem);
             let earlier = failed.filter(|_| is_same);
             let failed = has_failed.then(|| Failed::after(earlier, Instant::now()));
             let etag = object.etag;
@@ -287,14 +385,11 @@ impl SpaceDaemon {
         Ok(())
     }
 
-    /// Show the contribution of the workspace whose lease is at `key`. Returns why a part of it is
-    /// not shown.
-    async fn apply_lease(&self, job: &ApplyJob, key: &str) -> Result<Option<String>> {
-        let marks = job.marks.as_ref();
-        let manager = WorkspaceLeaseManager::new(job.authority(), job.store.as_ref(), marks);
+    /// Show the contribution of the workspace whose lease is at `key`.
+    async fn apply_lease(&self, job: &ApplyJob, key: &str) -> Result<Shown> {
         // It may have been deleted since it was listed. What it named stays.
-        let Some(lease) = manager.fetch_at(key).await? else {
-            return Ok(None);
+        let Some(lease) = job.lease_at(key).await? else {
+            return Ok(Shown::default());
         };
         let (workspace, snapshot) = (&lease.lease().workspace, &lease.lease().root_snapshot);
         let name = applied_name(workspace);
@@ -302,7 +397,7 @@ impl SpaceDaemon {
         let shown = vfs.store().get_meta(&name)?.unwrap_or_default();
         let shown = shown.split_first_chunk::<DIGEST_BYTES>();
         if shown.is_some_and(|(before, _)| before == snapshot.as_bytes()) {
-            return Ok(None);
+            return Ok(Shown::default());
         }
         let bundle = self.fetch_contribution(job, &lease).await?;
         let linked_root = bundle.as_ref().and_then(|it| it.header.linked_tree);
@@ -310,7 +405,7 @@ impl SpaceDaemon {
         if shown.is_some_and(|(_, linked)| linked == &record[DIGEST_BYTES..]) {
             // Only files of the workspace have changed.
             job.applier.note_applied(name, record).await?;
-            return Ok(None);
+            return Ok(Shown::default());
         }
         let linked = match &bundle {
             Some(bundle) => bundle.linked_files()?,
@@ -319,10 +414,10 @@ impl SpaceDaemon {
         let shown = job
             .applier
             .show(workspace, bundle.as_ref(), &linked, (name, record));
-        let problem = shown.await?;
+        let shown = shown.await?;
         crash_point();
         info!(%workspace, "applied a contribution");
-        Ok(problem)
+        Ok(shown)
     }
 
     async fn fetch_contribution(

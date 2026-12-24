@@ -15,7 +15,9 @@ use base64::{engine::general_purpose::STANDARD as B64, Engine as _};
 use space_core::{
     crypto::{sign_space_grant, AttachSubkeys, HybridSigningKeyPair},
     fakes::{FakeClock, InMemoryObjectStore},
-    limits::{GC_GRANT_TTL_SECONDS, GC_RETENTION_SECONDS, IPC_VERSION_V1},
+    limits::{
+        CONTRIBUTED_OBJECT_MEMORY_BYTES, GC_GRANT_TTL_SECONDS, GC_RETENTION_SECONDS, IPC_VERSION_V1,
+    },
     model::{
         worker::{WorkerLockAuthority, WorkerRequest, WorkerResponse},
         GrantRole, IrohEndpointId, LeaseMode, SharedPublicationState, SharedPublicationStatus,

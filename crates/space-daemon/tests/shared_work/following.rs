@@ -100,3 +100,41 @@ async fn a_ref_that_git_has_locked_is_left_for_the_next_look() {
     a.stop().await;
     b.stop().await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_large_object_holds_up_no_other_commit() {
+    if !can_mount() {
+        return;
+    }
+    let lab = Lab::new(0xDE);
+    let (a, b) = (lab.host().await, lab.host().await);
+    a.attach("agent-1", false).await;
+    a.sh(GIT_REPOSITORY).await;
+    a.publish("agent-1").await;
+    b.follow().await;
+    let first = a.sh(HEAD).await;
+    a.sh(COMMIT_TWO).await;
+    a.sh("git -C ws/agent-1 branch next").await;
+    let second = a.sh(HEAD).await;
+    let bytes = CONTRIBUTED_OBJECT_MEMORY_BYTES + 1;
+    a.sh(&format!(
+        "cd ws/agent-1; head -c {bytes} /dev/urandom > big; git add big; git commit -qm big"
+    ))
+    .await;
+    a.publish("agent-1").await;
+    let daemon = b.daemon.daemon();
+    Box::pin(daemon.apply_contributions()).await;
+    b.prints(&MAIN.replace("main", "next"), &second).await;
+    b.prints(MAIN, &first).await;
+    let problem = b.shared().await.last_error.expect("it is not complete");
+    assert!(problem.contains("still being fetched"), "{problem}");
+
+    Box::pin(daemon.fetch_large_objects()).await;
+    b.follow().await;
+    b.prints(MAIN, &a.sh(HEAD).await).await;
+    let read = "git -C repo/.git cat-file blob space/agent-1/main:big | git hash-object --stdin";
+    let sent = a.sh("git hash-object ws/agent-1/big").await;
+    b.prints(read, &sent).await;
+    a.stop().await;
+    b.stop().await;
+}

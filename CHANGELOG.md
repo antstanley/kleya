@@ -51,7 +51,7 @@ When `kleyad` does not start, `kleya` now reports its exit status and how to see
 - **Breaking change.** `kleya space unmount --force` and `--offline` keep unstored edits, and say so. To delete them, use the new `--discard`, which names what would be lost and asks.
 - `kleya space status` shows for each workspace whether its edits are stored, and also works when nothing runs. `--json` adds `daemon_running`, `store_retained`, `store_flushed` and `durability`.
 - A file that you move out of a workspace, or into an ignored directory in it, now keeps its content for as long as the host does. If you had not changed the file, it could become unreadable once garbage collection had removed its content from the bucket.
-- `repo/`, `artifacts/` and `shared/` are never uploaded, which nothing said. They now stay on the host after an unmount, and `status`, `unmount`, `ws release` and `kleya terminate` name them. Push your commits before you terminate a Node.
+- What is only on this host in `repo/`, `artifacts/` or `shared/` now stays there after an unmount, and `status`, `unmount`, `ws release` and `kleya terminate` name it.
 - `kleya terminate` asks if a Space on the Node may have unstored edits after a crash or restart of its daemon. It used to find nothing to lose.
 - **Launch Nodes with Spaces again.** On a launched Node, nothing started `kleya-spaced`, and it could not reach `kleyad`. `kleya space attach --node` now starts it, and `kleyad` starts it after a restart of the Node if a local store is there.
 - **Breaking change.** Unmount all Spaces with the earlier release before you update. This release does not read the local files of an earlier one, and you can delete the `run-*` directories that it left below `~/.config/kleya/spaces/<name>/`.

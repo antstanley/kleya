@@ -8,7 +8,10 @@ use super::{
     tree::{Slot, Walk, WalkedTree},
     Contribution, LinkedJob, SnapshotJob,
 };
-use crate::{contributions::tools::config_entries, limits::JJ_HEADS_MAX};
+use crate::{
+    contributions::{reader::Tips, tools::config_entries},
+    limits::JJ_HEADS_MAX,
+};
 use base64::{engine::general_purpose::STANDARD as B64, Engine as _};
 use space_core::{
     limits::{LEFT_OUT_NAMES_MAX, REPO_FILE_BYTES_MAX},
@@ -297,13 +300,14 @@ impl Repository {
 
     /// Commits, tags and staged files that somebody on this host uses. `None` if not all of them
     /// are known.
-    fn tips(&self, chosen: &Chosen) -> Option<BTreeSet<Oid>> {
-        let mut tips = self.staged.clone()?;
+    fn tips(&self, chosen: &Chosen) -> Option<Tips> {
         let refs = self.refs.refs.values();
-        tips.extend(refs.filter_map(|value| resolve(&self.refs.refs, value)));
-        tips.extend(chosen.branches.branches.values().copied());
-        tips.extend(chosen.head);
-        Some(tips)
+        let refs = refs.filter_map(|value| resolve(&self.refs.refs, value));
+        let mut refs: BTreeSet<Oid> = refs.collect();
+        refs.extend(chosen.branches.branches.values().copied());
+        refs.extend(chosen.head);
+        let staged = self.staged.clone()?;
+        Some(Tips { refs, staged })
     }
 
     /// Choose the current commit and the branches.
@@ -374,7 +378,7 @@ impl Repository {
         &mut self,
         vfs: &SpaceVfs,
         linked: &LinkedJob,
-        tips: Option<BTreeSet<Oid>>,
+        tips: Option<Tips>,
     ) -> Result<()> {
         if self.loose.is_empty() && self.packs.is_empty() {
             return Ok(());
@@ -384,7 +388,10 @@ impl Repository {
             None => None,
         };
         // Without an answer, everything counts as needed. That only stores some of it twice.
-        let is_needed = |oid: &Oid| needed.as_ref().is_none_or(|needed| needed.contains(oid));
+        let is_needed = |oid: &Oid| {
+            let is_tip = tips.as_ref().is_some_and(|tips| tips.contains(oid));
+            is_tip || needed.as_ref().is_none_or(|needed| needed.contains(oid))
+        };
         let loose = std::mem::take(&mut self.loose);
         let loose = loose.into_iter().filter(|(oid, _)| is_needed(oid));
         let mut taken: Vec<(String, StoredInode)> = loose.map(|(_, file)| file).collect();

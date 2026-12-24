@@ -6,7 +6,7 @@
 
 use super::{
     applied_name,
-    apply::{change_refs, is_locked, locked, Applier, GIT_DIR},
+    apply::{change_refs, is_locked, locked, Applier, Large, GIT_DIR},
     bases_name, Copies, Unrestored,
 };
 use crate::snapshot_sync::{stage_file, stage_tree};
@@ -71,7 +71,9 @@ impl Applier {
         bundle: &Arc<SnapshotBundle>,
         linked: &LinkedFiles<'_>,
     ) -> Result<Option<String>> {
-        let offered = self.install(bundle, linked).await?;
+        // From here on this host is the one that has to have all of it.
+        self.held_packs.forget(linked);
+        let offered = self.install(bundle, linked, Large::Fetch).await?;
         let mut problem = offered.problem;
         let branches = offered.branches.unwrap_or_default();
         let (branches, incomplete) = self.complete(branches).await?;
