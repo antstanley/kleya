@@ -1,6 +1,6 @@
 //! Replay of recorded file accesses over chunk flights with an empty cache.
 
-use crate::simulated::{Chunk, Chunks, Link, Simulated};
+use super::simulated::{Chunk, Chunks, Link, Simulated};
 use async_trait::async_trait;
 use space_core::{
     limits::{
@@ -58,6 +58,8 @@ pub struct Run {
     pub flights: u64,
     /// Reads that got `NFS3ERR_IO`.
     pub failed: u64,
+    /// Chunks that each source has brought.
+    pub hits: Vec<(ChunkSourceId, u64)>,
     /// Requests beyond the first one of a flight. No simulated source ever fails or misses.
     pub hedges: u64,
 }
@@ -119,6 +121,28 @@ impl Trace {
     }
 }
 
+impl Trace {
+    /// The same trace with chunks that really have their sizes, and these chunks.
+    pub fn whole(mut self) -> (Self, HashMap<Blake3Digest, Vec<u8>>) {
+        let whole = |chunk: &Chunk| {
+            let mut bytes = vec![0; chunk.size];
+            let mut content = blake3::Hasher::new_derive_key("whole-chunk");
+            content.update(&chunk.content());
+            content.finalize_xof().fill(&mut bytes);
+            (Blake3Digest::hash(&bytes), bytes)
+        };
+        let whole: HashMap<_, _> = self.chunks.iter().map(|(at, c)| (*at, whole(c))).collect();
+        for access in &mut self.accesses {
+            for digest in &mut access.chunks {
+                *digest = whole[digest].0;
+            }
+        }
+        let chunks = self.chunks.iter().map(|(at, chunk)| (whole[at].0, *chunk));
+        self.chunks = Arc::new(chunks.collect());
+        (self, whole.into_values().collect())
+    }
+}
+
 /// Add the chunks of a new file of `size` bytes to `chunks`.
 fn file(size: usize, chunks: &mut HashMap<Blake3Digest, Chunk>) -> Vec<Blake3Digest> {
     let starts = (0..size).step_by(CHUNK_AVG_BYTES);
@@ -135,10 +159,27 @@ fn file(size: usize, chunks: &mut HashMap<Blake3Digest, Chunk>) -> Vec<Blake3Dig
 }
 
 /// [`ChunkHydrator`] over simulated sources, as `MeshHydrator` is one over real ones.
-struct Hydrator {
+pub struct Hydrator {
     selection: Selection,
     sources: Sources,
     fetches: AtomicU64,
+}
+
+impl Hydrator {
+    /// Choose among `sources` without rules.
+    pub fn new(sources: Sources) -> Self {
+        let nobody = ReaderIdentity {
+            endpoint: IrohEndpointId::from_bytes([0; 32]),
+            site: None,
+        };
+        let selection = Selection::new(HydrationPolicy::default(), nobody);
+        selection.set_connected(sources.keys().map(|id| (*id, None)).collect());
+        Self {
+            selection,
+            sources,
+            fetches: AtomicU64::new(0),
+        }
+    }
 }
 
 #[async_trait]
@@ -237,24 +278,20 @@ pub fn replay(trace: &Trace, links: &[(ChunkSourceId, Link)], seed: u64) -> Run 
             let seed = (seed << 8 | number).wrapping_mul(0x5851_f42d_4c95_7f2d);
             (*id, Arc::new(Simulated::new(*link, chunks, seed)))
         });
-        replay_over(trace, &sources.collect::<Vec<_>>()).await
+        let simulated: Vec<(ChunkSourceId, Arc<Simulated>)> = sources.collect();
+        let sources = simulated.iter();
+        let sources = sources.map(|(id, at)| (*id, Arc::clone(at) as Arc<dyn ChunkSource>));
+        let mut run = replay_over(trace, sources.collect()).await;
+        let asked = simulated.iter();
+        let asked = asked.map(|(_, source)| source.asked.load(Ordering::Relaxed));
+        run.hedges = asked.sum::<u64>() - run.flights;
+        run
     })
 }
 
-async fn replay_over(trace: &Trace, simulated: &[(ChunkSourceId, Arc<Simulated>)]) -> Run {
-    let nobody = ReaderIdentity {
-        endpoint: IrohEndpointId::from_bytes([0; 32]),
-        site: None,
-    };
-    let selection = Selection::new(HydrationPolicy::default(), nobody);
-    selection.set_connected(simulated.iter().map(|(id, _)| (*id, None)).collect());
-    let sources = simulated.iter();
-    let sources = sources.map(|(id, source)| (*id, Arc::clone(source) as Arc<dyn ChunkSource>));
-    let hydrator = Arc::new(Hydrator {
-        selection,
-        sources: sources.collect(),
-        fetches: AtomicU64::new(0),
-    });
+/// Replay `trace` over any sources. Their hedges are not counted.
+pub async fn replay_over(trace: &Trace, sources: Sources) -> Run {
+    let hydrator = Arc::new(Hydrator::new(sources));
     let dir = tempfile::tempdir().unwrap();
     let store = EncryptedLocalStore::open(dir.path(), [7; 32], CACHE_BYTES).unwrap();
     let shared = Arc::clone(&hydrator) as Arc<dyn ChunkHydrator>;
@@ -268,10 +305,7 @@ async fn replay_over(trace: &Trace, simulated: &[(ChunkSourceId, Arc<Simulated>)
     let started = Instant::now();
     run_tasks(&mount, trace).await;
     let took = started.elapsed();
-    let asked = simulated.iter();
-    let asked: u64 = asked
-        .map(|(_, source)| source.asked.load(Ordering::Relaxed))
-        .sum();
+    let (_, sources, _) = hydrator.selection.status();
     let latencies = std::mem::take(&mut *mount.latencies.lock().unwrap());
     Run {
         foreground: latencies.len() as u64,
@@ -279,7 +313,8 @@ async fn replay_over(trace: &Trace, simulated: &[(ChunkSourceId, Arc<Simulated>)
         took,
         failed: mount.failed.load(Ordering::Relaxed),
         flights: hydrator.fetches.load(Ordering::Relaxed),
-        hedges: asked - hydrator.fetches.load(Ordering::Relaxed),
+        hedges: 0,
+        hits: sources.iter().map(|at| (at.source, at.hits)).collect(),
     }
 }
 

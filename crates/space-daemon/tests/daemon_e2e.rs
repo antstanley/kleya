@@ -84,6 +84,8 @@ use nfs_client::RpcClient;
 mod connections;
 #[path = "daemon_e2e/inbound_sessions.rs"]
 mod inbound_sessions;
+#[path = "daemon_e2e/real_sources.rs"]
+mod real_sources;
 #[path = "daemon_e2e/stream_cost.rs"]
 mod stream_cost;
 

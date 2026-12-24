@@ -6,6 +6,7 @@
 //! repository opened: task, time since the last file of the task in µs, directory, size.
 #![allow(clippy::unwrap_used, clippy::cast_precision_loss, clippy::print_stdout)]
 
+#[allow(dead_code)] // `daemon_e2e` replays the traces over real sources with the rest of this.
 #[path = "source_selection/replay.rs"]
 mod replay;
 #[path = "source_selection/simulated.rs"]
