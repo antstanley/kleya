@@ -20,13 +20,14 @@ use space_core::{
     Result, SpaceError,
 };
 use std::{
+    future::Future,
     path::{Path, PathBuf},
-    sync::{
-        atomic::{AtomicBool, Ordering},
-        Arc,
-    },
+    sync::Arc,
 };
-use tokio::{net::UnixStream, sync::Mutex};
+use tokio::{
+    net::UnixStream,
+    sync::{watch, Mutex},
+};
 
 /// Paths to the local `kleyad` control and stream-bridge sockets.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -363,7 +364,7 @@ impl DialedSession {
 pub struct SharedSession {
     session: Arc<Mutex<DialedSession>>,
     session_id: String,
-    given_up: Arc<AtomicBool>,
+    given_up: Arc<watch::Sender<bool>>,
 }
 
 impl SharedSession {
@@ -380,7 +381,18 @@ impl SharedSession {
     /// Whether the session was ended because a stream did not open.
     #[must_use]
     pub fn is_given_up(&self) -> bool {
-        self.given_up.load(Ordering::SeqCst)
+        *self.given_up.borrow()
+    }
+
+    /// Wait until it is.
+    pub fn given_up(&self) -> impl Future<Output = ()> + Send + 'static {
+        let mut given_up = self.given_up.subscribe();
+        async move {
+            if given_up.wait_for(|given_up| *given_up).await.is_err() {
+                // It was dropped before, and never will be.
+                std::future::pending::<()>().await;
+            }
+        }
     }
 
     /// `kleyad` session handle, with which [`close_sessions`] ends the session at any time, also
@@ -397,7 +409,7 @@ impl SharedSession {
         let opening = tokio::spawn(async move {
             let opened = session.open_bi(role).await;
             if session.out_of_step {
-                given_up.store(true, Ordering::SeqCst);
+                given_up.send_replace(true);
             }
             opened
         });

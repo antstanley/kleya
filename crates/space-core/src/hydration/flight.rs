@@ -8,7 +8,7 @@ use crate::{limits::HYDRATION_ATTEMPT_TIMEOUT_MS, model::ChunkSourceId};
 use std::{collections::BTreeSet, time::Duration};
 
 /// An attempt that takes longer is slow, even if bytes still arrive.
-const SLOW: Duration = Duration::from_millis(HYDRATION_ATTEMPT_TIMEOUT_MS);
+pub(super) const SLOW: Duration = Duration::from_millis(HYDRATION_ATTEMPT_TIMEOUT_MS);
 
 /// How often one flight can be told that S3 has lost the packlet with its chunk. After that S3
 /// has failed.
@@ -58,12 +58,21 @@ struct Attempt {
     is_hedge: bool,
     /// Whether nobody waits for the chunk.
     is_prefetch: bool,
+    /// Whether the chunk comes along with the request of another flight, which has the place.
+    is_ride: bool,
 }
 
 impl Attempt {
     /// When the attempt counts as slow.
     fn slow_at(&self) -> Duration {
         self.began + SLOW
+    }
+
+    /// Give its place back, if it has one.
+    fn end(&self, now: Duration, selector: &mut Selector, outcome: Option<Outcome>) {
+        if !self.is_ride {
+            selector.end(now, &self.source, outcome, self.is_prefetch);
+        }
     }
 }
 
@@ -86,6 +95,8 @@ pub struct FlightPlan {
     /// Whether a peer has failed or not answered in time.
     peer_has_failed: bool,
     is_locating: bool,
+    /// The source of a ride for as long as this flight has not asked that source itself.
+    ridden: Option<ChunkSourceId>,
     s3_losses: u32,
 }
 
@@ -108,6 +119,7 @@ impl FlightPlan {
             turn: selector.next_turn(!is_foreground),
             peer_has_failed: false,
             is_locating: false,
+            ridden: None,
             s3_losses: 0,
         }
     }
@@ -128,11 +140,65 @@ impl FlightPlan {
         for attempt in &mut self.running {
             assert!(attempt.is_prefetch);
             attempt.is_prefetch = false;
-            selector.raise(&attempt.source);
+            if !attempt.is_ride {
+                selector.raise(&attempt.source);
+            }
         }
         if let [attempt] = self.running.as_slice() {
             self.hedge_at = Some(attempt.began + selector.hedge_delay(now, &attempt.source));
         }
+    }
+
+    /// Note that a request to `source`, which was sent for the chunk of another flight at `began`,
+    /// brings the chunk of this one as well. This flight need not ask that source, and waits for
+    /// it as for an attempt of its own. [`FlightPlan::ride_over`] has to follow if it does not
+    /// bring the chunk.
+    ///
+    /// Changes nothing if this flight has asked somebody already or must not ask `source`.
+    pub fn ride(
+        &mut self,
+        now: Duration,
+        selector: &mut Selector,
+        source: ChunkSourceId,
+        began: Duration,
+    ) {
+        if !self.running.is_empty() || !self.left.remove(&source) {
+            return;
+        }
+        self.ridden = Some(source);
+        selector.wait_at(self.turn, BTreeSet::new());
+        self.patient_until = None;
+        self.is_locating &= source != ChunkSourceId::S3;
+        if self.is_foreground() {
+            self.hedge_at = Some(began + selector.hedge_delay(now, &source));
+        }
+        self.running.push(Attempt {
+            source,
+            began,
+            is_hedge: false,
+            is_prefetch: self.turn.is_prefetch,
+            is_ride: true,
+        });
+    }
+
+    /// Whether the chunk comes along with the request of another flight.
+    #[must_use]
+    pub fn is_riding(&self) -> bool {
+        self.running.iter().any(|attempt| attempt.is_ride)
+    }
+
+    /// Note that this request is over and has not brought the chunk. That says nothing about its
+    /// source, so this flight asks it itself.
+    pub fn ride_over(&mut self) {
+        let Some(index) = self.running.iter().position(|attempt| attempt.is_ride) else {
+            return;
+        };
+        self.running.remove(index);
+        if let Some(source) = self.ridden.take() {
+            let is_new = self.left.insert(source);
+            assert!(is_new);
+        }
+        assert!(!self.is_riding());
     }
 
     /// Decide what to do now. `in_index` says whether it is known where S3 has the chunk.
@@ -228,6 +294,7 @@ impl FlightPlan {
             began: now,
             is_hedge,
             is_prefetch,
+            is_ride: false,
         });
         if self.is_foreground() && self.lanes == 1 {
             self.hedge_at = Some(now + selector.hedge_delay(now, &source));
@@ -257,21 +324,38 @@ impl FlightPlan {
         Step::Wait(self.patient_until.filter(|until| now < *until))
     }
 
-    /// The attempt that runs is slow. Ask another source as well, if one can be asked.
+    /// The source of a ride, if it can be asked for the chunk itself. What lies before the chunk
+    /// in the request of the other flight may take much longer than the chunk alone.
+    fn source_of_ride(&self, selector: &Selector, in_index: bool) -> Option<ChunkSourceId> {
+        let source = self.ridden?;
+        let is_known = in_index || source != ChunkSourceId::S3;
+        (is_known && selector.has_place(&source, self.turn)).then_some(source)
+    }
+
+    /// The attempt that runs is slow. Ask another source as well, if one can be asked, or that of a
+    /// ride itself. The latter costs no more than if there had been no ride.
     fn hedge(&mut self, now: Duration, selector: &mut Selector, in_index: bool) -> Step {
         assert!(self.is_foreground() && self.lanes == 1);
-        let Some(source) = self.choose(now, selector, in_index) else {
-            return self.wait_for_answer(now);
-        };
         // Without the budget a flight waits for as long as it would for a source that is silent.
         let slow_at = self.running.first().map(Attempt::slow_at);
-        if slow_at.is_some_and(|at| now < at) && !selector.budget.spend() {
-            self.hedge_at = slow_at;
-            return self.wait_for_answer(now);
+        let is_silent = slow_at.is_some_and(|at| at <= now);
+        let other = self.choose(now, selector, in_index);
+        if let Some(source) = other.filter(|_| is_silent || selector.budget.spend()) {
+            self.hedge_at = None;
+            self.lanes = 2;
+            return self.ask(now, selector, source, true);
         }
-        self.hedge_at = None;
-        self.lanes = 2;
-        self.ask(now, selector, source, true)
+        if let Some(source) = self.source_of_ride(selector, in_index) {
+            self.ridden = None;
+            self.left.insert(source);
+            self.hedge_at = None;
+            self.lanes = 2;
+            return self.ask(now, selector, source, false);
+        }
+        if other.is_some() && self.ridden.is_none() {
+            self.hedge_at = slow_at;
+        }
+        self.wait_for_answer(now)
     }
 
     /// Whether a source might have the chunk that was not asked because of the rules.
@@ -304,7 +388,8 @@ impl FlightPlan {
         source: ChunkSourceId,
         answer: Answer,
     ) {
-        let Some(index) = self.running.iter().position(|at| at.source == source) else {
+        let answered = |at: &Attempt| at.source == source && !at.is_ride;
+        let Some(index) = self.running.iter().position(answered) else {
             return;
         };
         let ended = self.running.remove(index);
@@ -324,7 +409,7 @@ impl FlightPlan {
         };
         self.peer_has_failed |=
             source != ChunkSourceId::S3 && matches!(answer, Answer::Failed | Answer::TimedOut);
-        selector.end(now, &source, outcome, ended.is_prefetch);
+        ended.end(now, selector, outcome);
         if answer == Answer::TimedOut || ended.slow_at() <= now {
             selector.slow_down(now, &source, ended.began);
         }
@@ -344,7 +429,7 @@ impl FlightPlan {
             let elapsed = now.saturating_sub(attempt.began);
             let was_outrun = attempt.began < winner;
             let outcome = was_outrun.then_some(Outcome::Outrun(elapsed));
-            selector.end(now, &attempt.source, outcome, attempt.is_prefetch);
+            attempt.end(now, selector, outcome);
         }
     }
 
@@ -353,7 +438,7 @@ impl FlightPlan {
         selector.wait_at(self.turn, BTreeSet::new());
         self.left.clear();
         for attempt in self.running.drain(..) {
-            selector.end(now, &attempt.source, None, attempt.is_prefetch);
+            attempt.end(now, selector, None);
         }
         selector.release(&std::mem::take(&mut self.held));
         assert!(self.running.is_empty());

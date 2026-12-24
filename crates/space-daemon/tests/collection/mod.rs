@@ -80,6 +80,26 @@ enum Op {
     List,
 }
 
+/// Replace the content of the file `name` in `directory`.
+async fn write_in(
+    vfs: &SpaceVfs,
+    directory: u64,
+    name: &str,
+    bytes: &[u8],
+) -> std::result::Result<(), space_nfs::proto::NfsStat3> {
+    let how = CreateHow3::Unchecked(SAttr3 {
+        mode: Some(0o644),
+        size: Some(0),
+        ..SAttr3::default()
+    });
+    let file = vfs
+        .create(directory, name, how)
+        .await
+        .map_err(|err| err.0)?;
+    vfs.write(file.ino, 0, bytes).await.map_err(|err| err.0)?;
+    Ok(())
+}
+
 /// What was read from a store, or `None` if it was locked by then. No other failure is expected.
 fn if_open<T>(vfs: &SpaceVfs, read: Result<T>) -> Option<T> {
     match read {
@@ -942,13 +962,7 @@ impl Host {
     async fn write(&self, path: &str, bytes: &[u8]) {
         let vfs = self.daemon().daemon().vfs().await.unwrap();
         let (directory, name) = self.directory_of(path).await;
-        let how = CreateHow3::Unchecked(SAttr3 {
-            mode: Some(0o644),
-            size: Some(0),
-            ..SAttr3::default()
-        });
-        let file = vfs.create(directory, name, how).await.unwrap();
-        vfs.write(file.ino, 0, bytes).await.unwrap();
+        write_in(&vfs, directory, name, bytes).await.unwrap();
     }
 
     async fn read(&self, path: &str) -> Option<Vec<u8>> {

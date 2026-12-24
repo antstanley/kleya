@@ -27,6 +27,7 @@ mod readahead;
 mod reserve;
 pub mod rpc;
 pub mod server;
+mod siblings;
 mod stability;
 pub mod storage;
 mod tasks;
@@ -38,7 +39,8 @@ pub use cache::{CacheStats, ChunkOrigin};
 pub use claims::{ClaimEdit, ClaimFile, ClaimMode, ClaimRefusal, DirChange, SharedClaims};
 pub use crash::crash_point;
 pub use flights::{
-    ChunkFlights, ChunkHydrator, ColdReadPolicy, FetchIntent, OfflineChunkHydrator, Unavailable,
+    Changes, ChunkFlights, ChunkHydrator, ColdReadPolicy, FetchIntent, OfflineChunkHydrator, Rider,
+    Unavailable,
 };
 pub use gate::{LeaseGate, Writes};
 pub use inode_locks::{ExclusiveInodeLock, InodeLocks, LongWait, SharedInodeLock};

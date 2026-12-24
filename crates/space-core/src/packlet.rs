@@ -549,7 +549,7 @@ mod tests {
                 .unwrap();
         }
         let count = builder.len();
-        assert!(count > 16_000);
+        assert!(count > 8_000);
         let encoded = builder.finish(&keys).unwrap();
         let header = canonical_cbor(&encoded.header).unwrap().len();
         assert!(

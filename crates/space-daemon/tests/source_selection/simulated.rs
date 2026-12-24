@@ -2,7 +2,7 @@
 
 use async_trait::async_trait;
 use space_core::{model::Blake3Digest, progress::Progress, Result};
-use space_daemon::selection::{ChunkSource, Reply};
+use space_daemon::selection::{ChunkSource, Reply, Request};
 use std::{
     collections::HashMap,
     sync::{
@@ -152,7 +152,7 @@ impl Simulated {
 
 #[async_trait]
 impl ChunkSource for Simulated {
-    async fn ask(&self, digest: &Blake3Digest, progress: &Progress) -> Result<Reply> {
+    async fn ask(&self, digest: &Blake3Digest, request: &Request) -> Result<Reply> {
         self.asked.fetch_add(1, Ordering::Relaxed);
         let is_stalled = self.random() * 1_000.0 < self.link.stalls_per_mille as f64;
         tokio::time::sleep(self.link.round_trip / 2 + self.service()).await;
@@ -160,7 +160,7 @@ impl ChunkSource for Simulated {
             tokio::time::sleep(self.link.stall).await;
         }
         let chunk = self.chunks[digest];
-        self.send(chunk.size, progress).await;
+        self.send(chunk.size, request.progress()).await;
         tokio::time::sleep(self.link.round_trip / 2).await;
         Ok(Reply::Chunk(chunk.content()))
     }

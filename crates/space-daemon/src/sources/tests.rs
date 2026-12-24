@@ -159,7 +159,7 @@ fn source(store: &Arc<Scripted>) -> Arc<S3Source> {
 }
 
 /// The sources of a Space without peers.
-pub(super) fn hydrator(dir: &std::path::Path) -> MeshHydrator {
+pub(crate) fn hydrator(dir: &std::path::Path) -> MeshHydrator {
     let mesh = Mesh::new(
         crate::bus::KleyadSockets::in_run_dir(dir),
         space_core::model::SpaceName::new("alpha").unwrap(),

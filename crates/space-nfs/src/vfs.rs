@@ -27,6 +27,7 @@ use crate::{
     limits::CREATE_ATTEMPTS_MAX,
     proto::{access3, CreateHow3, FAttr3, FType3, NfsStat3, SAttr3, WccData},
     readahead::ReadAhead,
+    siblings::Siblings,
     storage::{
         EncryptedLocalStore, Room, StoreTx, StoredInode, ROOT_INO, VIRTUAL_ALLOWED_SIGNERS_INO,
     },
@@ -38,10 +39,7 @@ use space_core::{
     access::Revocations,
     artifacts::is_removed,
     crypto::format_allowed_signers,
-    limits::{
-        FILE_BYTES_MAX, FILE_NAME_BYTES_MAX, HYDRATION_FILE_INFLIGHT_MAX, MODE_MASK,
-        PREFETCH_MAX_BYTES, PREFETCH_MAX_FILES,
-    },
+    limits::{FILE_BYTES_MAX, FILE_NAME_BYTES_MAX, HYDRATION_FILE_INFLIGHT_MAX, MODE_MASK},
     merkle::chunks_for_range,
     model::{Blake3Digest, ChunkRef, CommitSigningCert, InodePayload, SpaceName, WorkspaceName},
     slices::{route_path, SliceRoute, SpaceIgnore},
@@ -52,7 +50,7 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     sync::{
         atomic::{AtomicBool, Ordering},
-        Arc, Mutex, RwLock,
+        Arc, PoisonError, RwLock,
     },
 };
 use tokio::sync::watch;
@@ -231,7 +229,7 @@ pub struct SpaceVfs {
     allowed_signers: RwLock<(Vec<u8>, u64)>,
     parent_map: RwLock<ParentMap>,
     extra_links: RwLock<BTreeMap<u64, Vec<(u64, String)>>>,
-    prefetched_dirs: Mutex<BTreeSet<u64>>,
+    siblings: Siblings,
     readahead: ReadAhead,
     mount_root: RwLock<Option<String>>,
     /// Orders the changes of one file, some of which wait for its remote content.
@@ -266,7 +264,7 @@ impl SpaceVfs {
             allowed_signers: RwLock::new((Vec::new(), now_ns)),
             parent_map: RwLock::new(BTreeMap::new()),
             extra_links: RwLock::new(BTreeMap::new()),
-            prefetched_dirs: Mutex::new(BTreeSet::new()),
+            siblings: Siblings::default(),
             readahead: ReadAhead::default(),
             mount_root: RwLock::new(None),
             inode_locks: InodeLocks::default(),
@@ -903,49 +901,29 @@ impl SpaceVfs {
         Ok((target, attr))
     }
 
-    fn maybe_spawn_directory_prefetch(&self, file_ino: u64) {
-        let parent_ino = self
-            .parent_map
-            .read()
-            .ok()
-            .and_then(|pm| pm.get(&file_ino).map(|(p, _)| *p));
-        let Some(dir_ino) = parent_ino else {
+    fn parent_of(&self, ino: u64) -> Option<(u64, String)> {
+        let parents = self.parent_map.read();
+        let parents = parents.unwrap_or_else(PoisonError::into_inner);
+        parents.get(&ino).cloned()
+    }
+
+    /// Queue other files of the directory if this read of `file_ino` makes them likely to be read.
+    /// Called before the read asks for its own chunk `digest`, so that its request can bring them
+    /// as well.
+    fn prefetch_siblings(&self, file_ino: u64, digest: &Blake3Digest) {
+        let is_cold = !self.store.has_cached_chunk(digest);
+        let Some((directory, name)) = self.parent_of(file_ino) else {
             return;
         };
-        let should_trigger = self
-            .prefetched_dirs
-            .lock()
-            .is_ok_and(|mut seen| seen.insert(dir_ino));
-        if !should_trigger {
-            return;
+        let parent = (directory, name.as_str());
+        let mut chunks = self.siblings.note(&self.store, parent, file_ino, is_cold);
+        // Packlets have them in this order, so that the first request can bring many of them.
+        chunks.sort_unstable();
+        if is_cold {
+            self.flights.prefetch_behind(digest, &chunks);
+        } else {
+            self.flights.prefetch(&chunks);
         }
-        let Ok(entries) = self.store.get_dirents(dir_ino) else {
-            return;
-        };
-        let mut batch: Vec<Blake3Digest> = Vec::new();
-        let mut total_bytes: usize = 0;
-        for (_, sibling_ino) in entries {
-            if sibling_ino == file_ino || batch.len() >= PREFETCH_MAX_FILES {
-                continue;
-            }
-            let Ok(Some(sib)) = self.store.get_inode(sibling_ino) else {
-                continue;
-            };
-            if sib.has_extents {
-                continue;
-            }
-            if let Some(InodePayload::SingleChunk { blake3 }) = sib.remote_payload {
-                let sz = usize::try_from(sib.size).unwrap_or(usize::MAX);
-                if total_bytes.saturating_add(sz) > PREFETCH_MAX_BYTES {
-                    continue;
-                }
-                if !self.store.has_cached_chunk(&blake3) {
-                    total_bytes += sz;
-                    batch.push(blake3);
-                }
-            }
-        }
-        self.flights.prefetch(&batch);
     }
 
     /// Queue the chunks that will be needed next if the file is read from start to end.
@@ -973,14 +951,18 @@ impl SpaceVfs {
         file_ino: u64,
         digest: &Blake3Digest,
     ) -> std::result::Result<Arc<Vec<u8>>, NfsStat3> {
+        self.prefetch_siblings(file_ino, digest);
         let read = self.flights.read(digest).await;
         let chunk = read.map_err(|unavailable| match unavailable {
             Unavailable::NotYet => NfsStat3::Jukebox,
-            Unavailable::Missing | Unavailable::Failed(_) => NfsStat3::Io,
+            Unavailable::Missing | Unavailable::Failed(_) => {
+                // The other files may not have come either.
+                if let Some((directory, _)) = self.parent_of(file_ino) {
+                    self.siblings.forget(directory);
+                }
+                NfsStat3::Io
+            }
         })?;
-        if chunk.cold {
-            self.maybe_spawn_directory_prefetch(file_ino);
-        }
         Ok(chunk.bytes)
     }
 

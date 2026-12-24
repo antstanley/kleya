@@ -72,6 +72,16 @@ pub const PEER_RECORDS_MAX: usize = 1_024;
 /// Deadline for reaching one peer that was found in `peers/`, with the inner handshake.
 pub const PEER_DIAL_TIMEOUT: Duration = Duration::from_secs(30);
 
+/// Shortest wait before a peer whose session has ended is dialed once more, after a first dial at
+/// once has failed. It doubles each time.
+pub const PEER_REDIAL_BACKOFF_MIN: Duration = Duration::from_secs(1);
+
+/// Longest such wait. After that only the refresh dials the peer.
+pub const PEER_REDIAL_BACKOFF_MAX: Duration = Duration::from_secs(PEER_REFRESH_SECONDS / 2);
+
+/// How long a session has to last for the peer to be dialed at once when it ends.
+pub const PEER_SESSION_STEADY: Duration = Duration::from_secs(PEER_REFRESH_SECONDS);
+
 /// Addresses in one presence record, and how many of them a dial uses.
 pub const PEER_ADDRS_MAX: usize = 16;
 
@@ -197,6 +207,8 @@ const _: () = assert!(ATTEMPT_TOTAL_TIMEOUT.as_millis() <= FETCH_TIMEOUT.as_mill
 const _: () = assert!(HANDSHAKE_TIMEOUT.as_secs() < PEER_DIAL_TIMEOUT.as_secs());
 const _: () = assert!(PEER_DIAL_TIMEOUT.as_secs() < PEER_REFRESH_SECONDS);
 const _: () = assert!(OUTBOUND_PEERS_MAX <= PEER_RECORDS_MAX);
+const _: () = assert!(PEER_REDIAL_BACKOFF_MIN.as_secs() < PEER_REDIAL_BACKOFF_MAX.as_secs());
+const _: () = assert!(PEER_REDIAL_BACKOFF_MAX.as_secs() < PEER_SESSION_STEADY.as_secs());
 const _: () = assert!(SNAPSHOT_STREAM_FRAME_BYTES < WIRE_FRAME_BYTES_MAX);
 const _: () = assert!(2 * SIGNING_STORE_TIMEOUT.as_secs() < IPC_TIMEOUT.as_secs());
 const _: () = assert!(2 * HAND_BACK_TIMEOUT.as_secs() < IPC_TIMEOUT.as_secs());

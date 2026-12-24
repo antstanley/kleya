@@ -1,7 +1,8 @@
 //! Connecting to the other hosts of a Space without being asked.
 //!
 //! While a Space is attached, one task lists `peers/` every [`PEER_REFRESH_SECONDS`], reads the
-//! presence records that have changed, and dials the peers that this host has no session to.
+//! presence records that have changed, and dials the peers that this host has no session to. A
+//! peer whose session has ended is dialed again without waiting for that.
 
 use crate::{
     limits::{
@@ -30,8 +31,14 @@ use std::{
     sync::{Arc, Mutex, PoisonError},
     time::Duration,
 };
-use tokio::task::JoinHandle;
+use tokio::{
+    task::{JoinHandle, JoinSet},
+    time::Instant,
+};
 use tracing::{debug, warn};
+
+mod redial;
+use redial::Redials;
 
 const REFRESH_INTERVAL: Duration = Duration::from_secs(PEER_REFRESH_SECONDS);
 
@@ -89,7 +96,7 @@ impl PeerConnector {
                 source,
                 read: Mutex::default(),
             };
-            tokio::spawn(refresher.run())
+            tokio::spawn(Arc::new(refresher).run())
         });
         let mut task = self.task.lock().unwrap_or_else(PoisonError::into_inner);
         if let Some(previous) = std::mem::replace(&mut *task, next) {
@@ -112,7 +119,12 @@ struct Refresher {
 }
 
 impl Refresher {
-    async fn run(self) {
+    async fn run(self: Arc<Self>) {
+        tokio::join!(self.refresh(), self.redial());
+    }
+
+    /// Look for peers at every interval.
+    async fn refresh(&self) {
         let mut interval = tokio::time::interval(REFRESH_INTERVAL);
         interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         let mut last_failed = false;
@@ -219,18 +231,66 @@ impl Refresher {
         let _ = all_done(dialers.collect()).await;
     }
 
-    async fn dial(&self, peer: PeerPresence) {
+    /// Dial peers whose sessions have ended. None of them waits for the dial of another.
+    async fn redial(self: &Arc<Self>) {
+        let mut redials = Redials::default();
+        let mut dials = JoinSet::new();
+        loop {
+            let due = redials.next_due();
+            tokio::select! {
+                ended = self.mesh.ended_sessions() => {
+                    redials.retain(|peer| self.presence(peer).is_some());
+                    for (peer, began) in ended {
+                        redials.ended(peer, began, Instant::now());
+                    }
+                }
+                Some(dialed) = dials.join_next() => {
+                    if let Ok((peer, false)) = dialed {
+                        redials.failed(&peer, Instant::now());
+                    }
+                }
+                () = until(due) => {}
+            }
+            for peer in redials.take_due(Instant::now()) {
+                let refresher = Arc::clone(self);
+                dials.spawn(async move { (peer, refresher.dial_again(&peer).await) });
+            }
+            assert!(dials.len() <= PEER_RECORDS_MAX + OUTBOUND_PEERS_MAX);
+        }
+    }
+
+    /// What is known of `peer`.
+    fn presence(&self, peer: &IrohEndpointId) -> Option<PeerPresence> {
+        let read = lock(&self.read);
+        let mut known = read.values().filter_map(|read| read.presence.as_ref());
+        known.find(|known| known.endpoint_id == *peer).cloned()
+    }
+
+    /// Dial `peer` if it still may be dialed. Returns whether there is nothing more to do.
+    async fn dial_again(&self, peer: &IrohEndpointId) -> bool {
+        let now = self.source.clock.now_unix();
+        let known = self.presence(peer);
+        match known.filter(|known| self.source.may_dial(known, now)) {
+            Some(presence) => self.dial(presence).await,
+            None => true,
+        }
+    }
+
+    /// Dial `peer`. Returns whether there is a session to it now.
+    async fn dial(&self, peer: PeerPresence) -> bool {
         let endpoint = peer.endpoint_id;
         let mut addrs = peer.direct_addrs;
         addrs.truncate(PEER_ADDRS_MAX);
         let dial = self.mesh.connect_peer(endpoint, peer.relay_url, addrs);
-        match tokio::time::timeout(PEER_DIAL_TIMEOUT, dial).await {
+        let dialed = tokio::time::timeout(PEER_DIAL_TIMEOUT, dial).await;
+        match &dialed {
             Ok(Ok(_)) => debug!(peer = %endpoint.to_hex(), "connected to a peer"),
             Ok(Err(err)) => {
                 debug!(peer = %endpoint.to_hex(), error = %err, "cannot connect to a peer");
             }
             Err(_) => debug!(peer = %endpoint.to_hex(), "a peer does not answer"),
         }
+        matches!(dialed, Ok(Ok(_)))
     }
 }
 
@@ -254,6 +314,14 @@ impl PeerSource {
             .as_ref()
             .is_some_and(|grant| now < grant.expires_at);
         live && peer.key_id == self.keys.key_id && peer.endpoint_id != self.own_endpoint
+    }
+}
+
+/// Wait until `due`, for ever if there is no such time.
+async fn until(due: Option<Instant>) {
+    match due {
+        Some(due) => tokio::time::sleep_until(due).await,
+        None => std::future::pending().await,
     }
 }
 

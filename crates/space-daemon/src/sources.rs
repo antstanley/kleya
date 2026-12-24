@@ -5,9 +5,10 @@
 
 use crate::{
     discovery::{Discovery, Mark},
-    hydrate::{Lookup, PackletIndex},
+    hydrate::PackletIndex,
     mesh::{Mesh, PeerClient},
-    selection::{failure, ChunkSource, Reply, Selection, Sources},
+    packed_read::{self, Found},
+    selection::{failure, ChunkSource, Reply, Request, Selection, Sources},
 };
 use async_trait::async_trait;
 use space_core::{
@@ -17,7 +18,6 @@ use space_core::{
         ReaderIdentity, SiteLabel,
     },
     ports::ObjectStore,
-    progress::Progress,
     Result, SpaceError,
 };
 use space_nfs::{ChunkHydrator, FetchIntent};
@@ -57,14 +57,16 @@ struct StoreForFlight {
 
 #[async_trait]
 impl ChunkSource for StoreForFlight {
-    async fn ask(&self, digest: &Blake3Digest, progress: &Progress) -> Result<Reply> {
-        let (store, keys) = (self.s3.access.store.as_ref(), &self.s3.access.keys);
-        let found = self.s3.index.lookup(store, keys, digest, progress).await?;
-        Ok(match found {
-            Lookup::Found(bytes) => Reply::Chunk(bytes),
+    async fn ask(&self, digest: &Blake3Digest, request: &Request) -> Result<Reply> {
+        let index = &self.s3.index;
+        let Some(at) = index.locate(digest) else {
             // Another flight has forgotten the packlet meanwhile.
-            Lookup::NotIndexed => Reply::PackletGone,
-            Lookup::PackletGone(gone) => {
+            return Ok(Reply::PackletGone);
+        };
+        let found = packed_read::from_store(&self.s3.access, index, &at, request).await?;
+        Ok(match found {
+            Found::Chunk(bytes) => Reply::Chunk(bytes),
+            Found::PackletGone(gone) => {
                 self.s3.discovery.forget(&gone);
                 Reply::PackletGone
             }
@@ -82,20 +84,30 @@ impl ChunkSource for StoreForFlight {
     }
 }
 
+/// A connected peer as a source of chunks.
+pub struct PeerSource {
+    peer: Arc<PeerClient>,
+    /// Tells how large the chunks are that S3 has as well.
+    index: Arc<PackletIndex>,
+}
+
+impl PeerSource {
+    /// The peer behind `peer`.
+    #[must_use]
+    pub const fn new(peer: Arc<PeerClient>, index: Arc<PackletIndex>) -> Self {
+        Self { peer, index }
+    }
+}
+
 #[async_trait]
-impl ChunkSource for PeerClient {
-    async fn ask(&self, digest: &Blake3Digest, progress: &Progress) -> Result<Reply> {
-        let digests = std::slice::from_ref(digest);
-        let found = self.fetch_chunks(digests, progress).await;
-        let found = found.map_err(|err| peer_failure(&err))?;
-        let mut found = found.into_iter().filter(|(got, _)| got == digest);
-        Ok(found
-            .next()
-            .map_or(Reply::Missing, |(_, bytes)| Reply::Chunk(bytes)))
+impl ChunkSource for PeerSource {
+    async fn ask(&self, digest: &Blake3Digest, request: &Request) -> Result<Reply> {
+        let answer = packed_read::from_peer(&self.peer, &self.index, digest, request).await;
+        answer.map_err(|err| peer_failure(&err))
     }
 
     fn site(&self) -> Option<SiteLabel> {
-        self.site().cloned()
+        self.peer.site().cloned()
     }
 }
 
@@ -152,9 +164,10 @@ impl MeshHydrator {
         if let Some(previous) = std::mem::replace(&mut *s3, next) {
             previous.discovery.stop();
         }
-        // A probe holds the access it was started with, and so may a flight that is not over yet.
-        self.selection.allow_probes(false);
-        self.selection.allow_probes(has_access);
+        // A request beside the flights holds the access it was started with, and so may a flight
+        // that is not over yet.
+        self.selection.allow_beside(false);
+        self.selection.allow_beside(has_access);
     }
 
     fn s3(&self) -> Option<Arc<S3Source>> {
@@ -174,7 +187,9 @@ impl MeshHydrator {
         });
         let mut sources = Sources::new();
         for peer in self.mesh.peers().await {
-            sources.insert(ChunkSourceId::Peer(*peer.peer()), peer);
+            let id = ChunkSourceId::Peer(*peer.peer());
+            let index = Arc::clone(&self.index);
+            sources.insert(id, Arc::new(PeerSource::new(peer, index)));
         }
         if let Some(s3) = s3 {
             sources.insert(ChunkSourceId::S3, Arc::new(s3));
@@ -216,4 +231,4 @@ impl ChunkHydrator for MeshHydrator {
 #[cfg(test)]
 mod slow_link_tests;
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

@@ -135,7 +135,8 @@ fn cold_content(index: usize) -> Vec<u8> {
     format!("cold file {index} ").repeat(400).into_bytes()
 }
 
-/// A mounted Space with `ws/dev/warm`, and with files `ws/dev/cold-<n>` whose content is remote.
+/// A mounted Space with `ws/dev/warm`, and with files `ws/dev/<n>/cold` whose content is remote.
+/// Each has a directory of its own, so that a read of one does not fetch the others as well.
 struct Mounted {
     gate: Arc<Gate>,
     vfs: Arc<SpaceVfs>,
@@ -168,7 +169,7 @@ impl Mounted {
         let dev = WorkspaceName::new("dev").unwrap();
         vfs.activate_workspace_lease(&dev).unwrap();
         for index in 0..cold_files {
-            seed_cold(&vfs, &format!("ws/dev/cold-{index}"), &cold_content(index));
+            seed_cold(&vfs, &format!("ws/dev/{index}/cold"), &cold_content(index));
         }
         let server = NfsServer::bind(endpoint, Arc::clone(&vfs)).await.unwrap();
         let mut client = RpcClient::connect(server.address()).await;
@@ -180,8 +181,8 @@ impl Mounted {
         assert_eq!(client.write_file(&warm, 0, b"warm").await.0, 0);
         let mut cold = Vec::new();
         for index in 0..cold_files {
-            let found = client.lookup(&at, &format!("cold-{index}")).await;
-            cold.push(found.1.unwrap());
+            let directory = client.lookup(&at, &index.to_string()).await.1.unwrap();
+            cold.push(client.lookup(&directory, "cold").await.1.unwrap());
         }
         Self {
             gate,
@@ -379,7 +380,7 @@ async fn a_client_that_leaves_takes_its_waiting_calls_along() {
         let sent = space.client.send(NFS_PROGRAM, nfs_proc::WRITE, &write);
         sent.await.unwrap();
         space.gate.wait_for_fetches(2).await;
-        let ino = space.vfs.lookup_rel_path("ws/dev/cold-1").unwrap().unwrap();
+        let ino = space.vfs.lookup_rel_path("ws/dev/1/cold").unwrap().unwrap();
         assert!(space.vfs.inode_locks().try_exclusive(ino).is_none());
         space.client = RpcClient::connect(space.server.address()).await;
         // The write has let go of the file. Its fetch belongs to the Space and goes on.

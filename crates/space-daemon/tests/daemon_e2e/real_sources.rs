@@ -20,7 +20,8 @@ use space_core::{
 };
 use space_daemon::{
     mesh::PeerClient,
-    selection::{ChunkSource, Reply, Sources},
+    selection::{ChunkSource, Reply, Request, Sources},
+    sources::PeerSource,
 };
 use space_nfs::{ColdReadPolicy, EncryptedLocalStore, SpaceVfs};
 use space_s3::{S3ObjectStore, S3StoreConfig, StaticS3Credentials};
@@ -103,10 +104,18 @@ impl Bucket {
 
 #[async_trait]
 impl ChunkSource for Bucket {
-    async fn ask(&self, digest: &Blake3Digest, progress: &Progress) -> space_core::Result<Reply> {
+    async fn ask(&self, digest: &Blake3Digest, request: &Request) -> space_core::Result<Reply> {
         let (key, start, last) = &self.chunks[digest];
-        let read = self.store.get_range_watched(key, *start, *last, progress);
-        Ok(read.await?.map_or(Reply::Missing, Reply::Chunk))
+        let parts = self.store.get_range_parts(key, *start, *last).await?;
+        let Some(mut parts) = parts else {
+            return Ok(Reply::Missing);
+        };
+        let mut bytes = Vec::new();
+        while let Some(part) = parts.next().await? {
+            request.progress().advanced();
+            bytes.extend(part);
+        }
+        Ok(Reply::Chunk(bytes))
     }
 }
 
@@ -171,8 +180,8 @@ impl World {
         let mut sources = Sources::new();
         for name in names {
             if *name == "peer" {
-                let peer = Arc::clone(&self.peer) as Arc<dyn ChunkSource>;
-                sources.insert(ChunkSourceId::Peer(*self.peer.peer()), peer);
+                let peer = PeerSource::new(Arc::clone(&self.peer), Arc::default());
+                sources.insert(ChunkSourceId::Peer(*self.peer.peer()), Arc::new(peer));
                 continue;
             }
             let bucket = self.buckets.iter().find(|bucket| bucket.name == *name);

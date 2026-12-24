@@ -6,7 +6,10 @@ mod support;
 
 use async_trait::async_trait;
 use space_core::{
-    limits::{COLD_READ_JUKEBOX_SECONDS, COLD_READ_TIMEOUT_SECONDS, HYDRATION_FILE_INFLIGHT_MAX},
+    limits::{
+        COLD_READ_JUKEBOX_SECONDS, COLD_READ_TIMEOUT_SECONDS, HYDRATION_FILE_INFLIGHT_MAX,
+        PREFETCH_MAX_FILES,
+    },
     merkle::hash_manifest,
     model::{Blake3Digest, ChunkRef, InodePayload},
     Result,
@@ -170,7 +173,7 @@ async fn a_read_waits_for_16_chunks_at_most_and_leaves_places_for_other_files() 
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn siblings_are_prefetched_once_also_if_the_first_read_was_told_to_come_back() {
+async fn siblings_are_prefetched_once_also_if_reads_are_told_to_come_back() {
     prefetches_siblings_once(ColdReadPolicy {
         jukebox_window: Duration::from_secs(COLD_READ_JUKEBOX_SECONDS),
         timeout_window: Duration::from_secs(COLD_READ_TIMEOUT_SECONDS),
@@ -190,25 +193,13 @@ async fn siblings_are_prefetched_once_also_if_reads_are_held() {
 
 async fn prefetches_siblings_once(policy: ColdReadPolicy) {
     let dir = private_dir();
-    let chunks = chunks(4);
-    let source = Together::new(&chunks[..3], 1);
+    let chunks = chunks(5);
+    let here: Vec<_> = [0, 1, 2, 4].map(|number| chunks[number].clone()).into();
+    let source = Together::new(&here, 1);
     let hydrator = Arc::clone(&source) as Arc<dyn ChunkHydrator>;
     let vfs = space_with_policy(dir.path(), "docs", hydrator, policy);
     let first = seed_single(&vfs, "first.bin", &chunks[0]);
     seed_single(&vfs, "second.bin", &chunks[1]);
-    // This chunk is nowhere, so the read fails and nothing is prefetched.
-    let nowhere = seed_single(&vfs, "nowhere.bin", &chunks[3]);
-    let refused = vfs.read(nowhere, 0, 9).await.unwrap_err().0;
-    let asked = source.asked();
-    if policy.jukebox_window.is_zero() {
-        assert_eq!(refused, NfsStat3::Io);
-        assert!(asked.len() > 1, "a read that is held asks again");
-    } else {
-        assert_eq!(refused, NfsStat3::Jukebox);
-        assert_eq!(asked.len(), 1);
-    }
-    let missing = Blake3Digest::hash(&chunks[3]);
-    assert!(asked.iter().all(|digest| *digest == missing));
 
     // The client gives up on the read, whose chunk arrives all the same.
     tokio::select! {
@@ -229,9 +220,9 @@ async fn prefetches_siblings_once(policy: ColdReadPolicy) {
         }
     };
     timeout(PATIENCE, arrives(0)).await.unwrap();
-    assert!(!cached(&chunks[1]));
-    vfs.read(first, 0, 9).await.unwrap();
     timeout(PATIENCE, arrives(1)).await.unwrap();
+    vfs.read(first, 0, 9).await.unwrap();
+    assert_eq!(source.asked().len(), 2);
 
     // Another cold file in the same directory changes nothing.
     let third = seed_single(&vfs, "third.bin", &chunks[2]);
@@ -239,6 +230,38 @@ async fn prefetches_siblings_once(policy: ColdReadPolicy) {
     vfs.read(third, 0, 9).await.unwrap();
     vfs.read(third, 0, 9).await.unwrap();
     assert_eq!(source.asked().len(), asked + 1);
+
+    // This chunk is nowhere. The next cold read begins with the directory again.
+    let nowhere = seed_single(&vfs, "nowhere.bin", &chunks[3]);
+    let refused = vfs.read(nowhere, 0, 9).await.unwrap_err().0;
+    if policy.jukebox_window.is_zero() {
+        assert_eq!(refused, NfsStat3::Io);
+        seed_single(&vfs, "fourth.bin", &chunks[4]);
+        vfs.read(nowhere, 0, 9).await.unwrap_err();
+        timeout(PATIENCE, arrives(4)).await.unwrap();
+    } else {
+        assert_eq!(refused, NfsStat3::Jukebox);
+    }
+}
+
+/// Whoever reads the files one by one waits for the first one only, which brings the others.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_files_of_a_directory_arrive_before_they_are_read() {
+    let dir = private_dir();
+    let chunks = chunks(4 * PREFETCH_MAX_FILES);
+    let source = Together::new(&chunks, 1);
+    let vfs = open(dir.path(), &source);
+    let seed =
+        |(number, chunk): (usize, &Vec<u8>)| seed_single(&vfs, &format!("{number:04}"), chunk);
+    let files: Vec<u64> = chunks.iter().enumerate().map(seed).collect();
+    for (number, ino) in files.iter().enumerate() {
+        assert_eq!(is_cached(&vfs, &chunks[number]), number > 0, "{number}");
+        let count = u32::try_from(chunks[number].len()).unwrap();
+        assert_eq!(vfs.read(*ino, 0, count).await.unwrap().data, chunks[number]);
+        settled(&vfs).await;
+    }
+    // Each was fetched once.
+    assert_eq!(source.asked().len(), files.len());
 }
 
 fn is_cached(vfs: &SpaceVfs, chunk: &[u8]) -> bool {

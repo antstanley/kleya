@@ -16,7 +16,10 @@ use std::{
     sync::atomic::{AtomicU64, Ordering},
     task::Poll,
 };
-use tokio::time::{timeout, Instant};
+use tokio::{
+    sync::Semaphore,
+    time::{timeout, Instant},
+};
 
 mod races;
 
@@ -539,11 +542,24 @@ async fn a_claim_is_read_after_a_rotation_and_never_taken_for_damage() {
     let (host, other) = (lab.host().await, lab.host().await);
     let before = claim(&host, "before").await.unwrap();
     let mut machine = Machine::new(&lab);
+    // A peer names the new keys to the other host soon, which then reads the record. Hold that up.
+    let gate = Arc::new(Semaphore::new(0));
+    let closed = Arc::clone(&gate);
+    other.line.before_each(move |request| {
+        let gate = Arc::clone(&closed);
+        async move {
+            if request.op == Op::Access {
+                drop(gate.acquire().await.unwrap());
+            }
+            Act::Go
+        }
+    });
     machine.rotate().await;
     // This one is sealed with keys that the other host does not have yet.
     claim(&host, "after").await.unwrap();
     look(&other).await;
     assert_eq!(listed(&other).await, ["before"]);
+    gate.add_permits(1);
     // It waits for the keys before it says anything.
     assert_eq!(claim(&other, "after").await, Err(NfsStat3::Exist));
     look(&other).await;

@@ -17,14 +17,17 @@ use space_core::{
     progress::Progress,
     Result, SpaceError,
 };
-use space_nfs::FetchIntent;
+use space_nfs::{Changes, FetchIntent, Rider};
 use std::{
     collections::BTreeMap,
     future::{poll_fn, Future},
     io,
     ops::ControlFlow,
     pin::Pin,
-    sync::{Arc, Mutex, MutexGuard},
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        Arc, Mutex, MutexGuard,
+    },
     task::Poll,
     time::Duration,
 };
@@ -42,14 +45,102 @@ pub enum Reply {
     PackletGone,
 }
 
+/// What remains of a request after its own chunk has arrived: receiving the others. The result
+/// is an error if the source has failed, and not if a chunk is damaged or missing.
+pub type Rest = Pin<Box<dyn Future<Output = Result<()>> + Send>>;
+
+/// One request to a source, as the source sees it.
+pub struct Request {
+    source: ChunkSourceId,
+    progress: Arc<Progress>,
+    /// Knows the other chunks that are wanted, if the request may bring any.
+    intent: Option<FetchIntent>,
+    rest: Mutex<Option<Rest>>,
+    /// Chunks that the rest has brought.
+    brought: Arc<AtomicU64>,
+}
+
+impl Request {
+    /// A request to `source` that brings one chunk.
+    #[must_use]
+    pub fn single(source: ChunkSourceId) -> Self {
+        Self::new(source, None)
+    }
+
+    fn new(source: ChunkSourceId, intent: Option<FetchIntent>) -> Self {
+        Self {
+            source,
+            progress: Arc::default(),
+            intent,
+            rest: Mutex::default(),
+            brought: Arc::default(),
+        }
+    }
+
+    /// Where to report the arrival of bytes, also for the rest.
+    #[must_use]
+    pub const fn progress(&self) -> &Arc<Progress> {
+        &self.progress
+    }
+
+    /// Other chunks that are wanted now and that nobody was asked for, those first that have
+    /// waited longest. None if the request must not bring any.
+    #[must_use]
+    pub fn waiting(&self) -> Vec<Blake3Digest> {
+        self.intent
+            .as_ref()
+            .map_or_else(Vec::new, FetchIntent::waiting)
+    }
+
+    /// Bring `digest` as well, if it is still waiting. Its flight waits for this request then.
+    #[must_use]
+    pub fn take(&self, digest: &Blake3Digest) -> Option<Passenger> {
+        let rider = self.intent.as_ref()?.take(digest, self.source)?;
+        let brought = Arc::clone(&self.brought);
+        Some(Passenger { rider, brought })
+    }
+
+    /// Go on with `rest` after the answer. It may be dropped at any time.
+    pub fn go_on(&self, rest: Rest) {
+        *lock(&self.rest) = Some(rest);
+    }
+}
+
+/// A chunk that a request brings beside its own. Dropping it leaves the chunk to its own flight.
+pub struct Passenger {
+    rider: Rider,
+    brought: Arc<AtomicU64>,
+}
+
+impl Passenger {
+    /// The chunk.
+    #[must_use]
+    pub const fn digest(&self) -> &Blake3Digest {
+        self.rider.digest()
+    }
+
+    /// Whether the chunk is still wanted.
+    #[must_use]
+    pub fn is_wanted(&self) -> bool {
+        self.rider.is_wanted()
+    }
+
+    /// Hand over the chunk.
+    pub fn arrived(self, bytes: Vec<u8>) {
+        self.brought.fetch_add(1, Ordering::Relaxed);
+        self.rider.arrived(bytes);
+    }
+}
+
 /// A place that chunks can be read from.
 #[async_trait]
 pub trait ChunkSource: Send + Sync {
-    /// Ask once for `digest`, and report to `progress` whenever bytes arrive. The flight limits
-    /// the time.
+    /// Ask once for `digest`, and report to [`Request::progress`] whenever bytes arrive. The
+    /// flight limits the time. The same request may bring other chunks as well, but the answer
+    /// must not wait for them.
     ///
     /// Dropping the future at any time has to leave the source usable.
-    async fn ask(&self, digest: &Blake3Digest, progress: &Progress) -> Result<Reply>;
+    async fn ask(&self, digest: &Blake3Digest, request: &Request) -> Result<Reply>;
 
     /// Label in the verified grant of a peer.
     fn site(&self) -> Option<SiteLabel> {
@@ -96,17 +187,18 @@ impl Shared {
     }
 }
 
-/// Attempts beside a flight, at most one for each source. Dropping this ends them.
-struct Probes {
+/// Requests that no flight waits for: attempts that try a source out, at most one for each, and
+/// what remains of requests that bring several chunks. Dropping this ends them.
+struct Beside {
     running: JoinSet<()>,
     is_allowed: bool,
 }
 
-/// What the flights of this host know about its sources, and the attempts that find out more.
+/// What the flights of this host know about its sources, and the requests beside them.
 pub struct Selection {
     shared: Arc<Shared>,
     /// Locked before the selector if both are.
-    probes: Mutex<Probes>,
+    beside: Mutex<Beside>,
 }
 
 impl Selection {
@@ -119,7 +211,7 @@ impl Selection {
                 places: watch::channel(()).0,
                 origin: Instant::now(),
             }),
-            probes: Mutex::new(Probes {
+            beside: Mutex::new(Beside {
                 running: JoinSet::new(),
                 is_allowed: true,
             }),
@@ -184,18 +276,21 @@ impl Selection {
         digest: &Blake3Digest,
         intent: &FetchIntent,
     ) -> Result<Option<Vec<u8>>> {
+        let changes = intent.changes();
         let is_foreground = intent.is_foreground();
         let flight = Flight {
+            beside: &self.beside,
             selection: &self.shared,
             sources,
             digest,
+            intent,
             plan: self.plan(sources, digest, is_foreground),
             attempts: Vec::new(),
             search: None,
             failed: None,
             packlet_gone: false,
         };
-        flight.run(intent, is_foreground).await
+        flight.run(changes, is_foreground).await
     }
 
     /// Plan a flight over `sources`. What is connected, and the plan, change in one step: a source
@@ -206,15 +301,15 @@ impl Selection {
     fn plan(&self, sources: &Sources, digest: &Blake3Digest, is_foreground: bool) -> FlightPlan {
         let store = sources.get(&ChunkSourceId::S3);
         let in_index = store.is_some_and(|store| store.knows(digest));
-        let mut probes = lock(&self.probes);
+        let mut beside = lock(&self.beside);
         let mut selector = self.selector();
         let now = self.now();
         selector.set_connected(now, sites(sources));
-        let may_probe = !is_foreground && probes.is_allowed;
+        let may_probe = !is_foreground && beside.is_allowed;
         let tried = may_probe.then(|| selector.probe(now, in_index)).flatten();
         let plan = FlightPlan::new(&mut selector, is_foreground);
         drop(selector);
-        while probes.running.try_join_next().is_some() {}
+        while beside.running.try_join_next().is_some() {}
         if let Some((id, source)) = tried.and_then(|id| sources.get_key_value(&id)) {
             let probe = Probe {
                 shared: Arc::clone(&self.shared),
@@ -223,20 +318,20 @@ impl Selection {
                 answer: None,
             };
             let (source, digest) = (Arc::clone(source), *digest);
-            probes
+            beside
                 .running
                 .spawn(async move { probe.run(source.as_ref(), &digest).await });
         }
         plan
     }
 
-    /// Say whether a source may be asked although no flight waits for it. If not, every such
-    /// attempt ends, because its source must not be used any more.
-    pub fn allow_probes(&self, is_allowed: bool) {
-        let mut probes = lock(&self.probes);
-        probes.is_allowed = is_allowed;
+    /// Say whether there may be requests that no flight waits for. If not, every one of them ends,
+    /// because its source must not be used any more.
+    pub fn allow_beside(&self, is_allowed: bool) {
+        let mut beside = lock(&self.beside);
+        beside.is_allowed = is_allowed;
         if !is_allowed {
-            probes.running.abort_all();
+            beside.running.abort_all();
         }
     }
 }
@@ -251,7 +346,8 @@ struct Probe {
 
 impl Probe {
     async fn run(mut self, source: &dyn ChunkSource, digest: &Blake3Digest) {
-        self.answer = Some(match ask_in_time(source, digest).await {
+        let request = Request::single(self.id);
+        self.answer = Some(match ask_in_time(source, digest, &request).await {
             Some(Ok(Reply::Chunk(bytes))) if Blake3Digest::hash(&bytes) == *digest => Answer::Chunk,
             Some(Ok(Reply::Missing)) => Answer::Missing,
             Some(Ok(Reply::PackletGone)) => Answer::PackletGone,
@@ -272,24 +368,70 @@ impl Drop for Probe {
     }
 }
 
+/// The rest of a request, which has a place of its own. Dropping it gives that back.
+struct Carrier {
+    shared: Arc<Shared>,
+    id: ChunkSourceId,
+    began: Duration,
+    brought: Arc<AtomicU64>,
+    answer: Option<Answer>,
+}
+
+impl Carrier {
+    async fn run(mut self, progress: Arc<Progress>, rest: Rest) {
+        let limited = progress.limit(ATTEMPT_TIMEOUT, ATTEMPT_TOTAL_TIMEOUT, rest);
+        self.answer = match limited.await {
+            Some(Ok(())) => None,
+            Some(Err(err)) => {
+                debug!(source = %self.id, error = %err, "a source failed after its first chunk");
+                Some(Answer::Failed)
+            }
+            None => Some(Answer::TimedOut),
+        };
+    }
+}
+
+impl Drop for Carrier {
+    fn drop(&mut self) {
+        let hits = self.brought.load(Ordering::Relaxed);
+        let mut selector = self.shared.selector();
+        let now = self.shared.now();
+        selector.carried(now, &self.id, self.began, hits, self.answer);
+        drop(selector);
+        self.shared.places.send_replace(());
+    }
+}
+
 /// What has happened while a flight waited.
 enum Event {
     /// An attempt has ended.
-    Answered(ChunkSourceId, Result<Reply>, bool),
+    Answered(Ended),
     /// The search for the chunk in S3 has ended.
     Located(Result<bool>),
-    /// Somebody waits for the chunk now.
-    Raised,
-    /// It is time to look again.
+    /// Somebody may wait for the chunk now, a place may be free, or it is time to look again.
     Again,
 }
 
+/// An attempt that has ended, and its reply.
+struct Ended {
+    source: ChunkSourceId,
+    reply: Result<Reply>,
+    /// Whether it took too long.
+    late: bool,
+    request: Request,
+}
+
+type Asked<'a> = Pending<'a, (Option<Result<Reply>>, Request)>;
+
 struct Flight<'a> {
-    selection: &'a Shared,
+    /// Locked before the selector if both are.
+    beside: &'a Mutex<Beside>,
+    selection: &'a Arc<Shared>,
     sources: &'a Sources,
     digest: &'a Blake3Digest,
+    intent: &'a FetchIntent,
     plan: FlightPlan,
-    attempts: Vec<(ChunkSourceId, Pending<'a, Option<Result<Reply>>>)>,
+    attempts: Vec<(ChunkSourceId, Asked<'a>)>,
     search: Option<Pending<'a, Result<bool>>>,
     /// Why a source that may have the chunk has not delivered it.
     failed: Option<SpaceError>,
@@ -308,7 +450,7 @@ impl Drop for Flight<'_> {
 impl Flight<'_> {
     async fn run(
         mut self,
-        intent: &FetchIntent,
+        mut changes: Changes,
         mut is_foreground: bool,
     ) -> Result<Option<Vec<u8>>> {
         let mut places = self.selection.places.subscribe();
@@ -319,30 +461,28 @@ impl Flight<'_> {
             };
             let event = tokio::select! {
                 biased;
-                (source, reply, late) = answer(&mut self.attempts) => {
-                    Event::Answered(source, reply, late)
-                }
+                ended = answer(&mut self.attempts) => Event::Answered(ended),
                 located = search(&mut self.search) => Event::Located(located),
-                () = intent.raised(), if !is_foreground => Event::Raised,
+                () = changes.next() => Event::Again,
                 // The sender is part of the selection.
                 _ = places.changed() => Event::Again,
                 () = sleep_until(until.map(|at| self.selection.origin + at)) => Event::Again,
             };
             match event {
-                Event::Answered(source, reply, late) => {
-                    if let Some(bytes) = self.answered(source, reply, late) {
+                Event::Answered(ended) => {
+                    if let Some(bytes) = self.answered(ended) {
                         return Ok(Some(bytes));
                     }
                 }
                 Event::Located(located) => self.located(located),
-                Event::Raised => {
-                    is_foreground = true;
-                    let now = self.selection.now();
-                    self.plan.raise(now, &mut self.selection.selector());
-                    // It holds no place for prefetch any more.
-                    self.selection.places.send_replace(());
-                }
                 Event::Again => {}
+            }
+            if !is_foreground && self.intent.is_foreground() {
+                is_foreground = true;
+                let now = self.selection.now();
+                self.plan.raise(now, &mut self.selection.selector());
+                // It holds no place for prefetch any more.
+                self.selection.places.send_replace(());
             }
         }
     }
@@ -350,6 +490,7 @@ impl Flight<'_> {
     /// Start whatever can be started now. Goes on with the time at which to look
     /// again at the latest, or breaks off if every source was asked.
     fn advance(&mut self) -> ControlFlow<(), Option<Duration>> {
+        self.follow_ride();
         loop {
             let store = self.sources.get(&ChunkSourceId::S3);
             let in_index = store.is_some_and(|store| store.knows(self.digest));
@@ -379,26 +520,71 @@ impl Flight<'_> {
         }
     }
 
+    /// Tell the plan whether the chunk comes along with the request of another flight.
+    fn follow_ride(&mut self) {
+        match self.intent.ride() {
+            Some((source, began)) if !self.plan.is_riding() => {
+                let began = began.saturating_duration_since(self.selection.origin);
+                let now = self.selection.now();
+                let mut selector = self.selection.selector();
+                self.plan.ride(now, &mut selector, source, began);
+                drop(selector);
+                if self.plan.is_riding() {
+                    // Whoever waited behind this flight may have a place now.
+                    self.selection.places.send_replace(());
+                }
+            }
+            None if self.plan.is_riding() => self.plan.ride_over(),
+            _ => {}
+        }
+    }
+
     fn ask(&mut self, id: ChunkSourceId) {
+        self.intent.note_asked();
+        let is_foreground = self.intent.is_foreground();
+        let may_carry = self.selection.selector().may_carry(&id, is_foreground);
+        let request = Request::new(id, may_carry.then(|| self.intent.clone()));
         let source = self.sources.get(&id).cloned();
         let digest = self.digest;
         let attempt = async move {
-            let Some(source) = source else {
-                return Some(Err(failure("the source is not connected any more")));
+            let reply = match source {
+                Some(source) => ask_in_time(source.as_ref(), digest, &request).await,
+                None => Some(Err(failure("the source is not connected any more"))),
             };
-            ask_in_time(source.as_ref(), digest).await
+            (reply, request)
         };
         self.attempts.push((id, Box::pin(attempt)));
         assert!(self.attempts.len() <= 2);
     }
 
+    /// Let the rest of `request` go on without this flight. If it may not, the chunks that it was
+    /// to bring are left to their own flights.
+    fn let_go_on(&self, request: Request) {
+        let Some(rest) = lock(&request.rest).take() else {
+            return;
+        };
+        let mut beside = lock(self.beside);
+        if !beside.is_allowed || !self.selection.selector().carry(&request.source) {
+            return;
+        }
+        let carrier = Carrier {
+            shared: Arc::clone(self.selection),
+            id: request.source,
+            began: self.selection.now(),
+            brought: request.brought,
+            answer: None,
+        };
+        beside.running.spawn(carrier.run(request.progress, rest));
+    }
+
     /// Note an answer. Returns the chunk if that was it.
-    fn answered(
-        &mut self,
-        source: ChunkSourceId,
-        reply: Result<Reply>,
-        late: bool,
-    ) -> Option<Vec<u8>> {
+    fn answered(&mut self, ended: Ended) -> Option<Vec<u8>> {
+        let Ended {
+            source,
+            reply,
+            late,
+            request,
+        } = ended;
         let reply = reply.and_then(|reply| match reply {
             Reply::Chunk(bytes) if Blake3Digest::hash(&bytes) != *self.digest => {
                 Err(failure("a source has sent something else than the chunk"))
@@ -429,6 +615,7 @@ impl Flight<'_> {
         let mut selector = self.selection.selector();
         self.plan.answered(now, &mut selector, source, answer);
         drop(selector);
+        self.let_go_on(request);
         self.selection.places.send_replace(());
         chunk
     }
@@ -474,18 +661,20 @@ impl Flight<'_> {
     }
 }
 
-/// Wait for the first of `attempts` to end, for ever if there is none. Returns whether it took too
-/// long.
-async fn answer(
-    attempts: &mut Vec<(ChunkSourceId, Pending<'_, Option<Result<Reply>>>)>,
-) -> (ChunkSourceId, Result<Reply>, bool) {
+/// Wait for the first of `attempts` to end, for ever if there is none.
+async fn answer(attempts: &mut Vec<(ChunkSourceId, Asked<'_>)>) -> Ended {
     poll_fn(|cx| {
         for index in 0..attempts.len() {
-            if let Poll::Ready(reply) = attempts[index].1.as_mut().poll(cx) {
+            if let Poll::Ready((reply, request)) = attempts[index].1.as_mut().poll(cx) {
                 let (source, _) = attempts.swap_remove(index);
                 let late = reply.is_none();
                 let too_late = || Err(failure("reading a chunk took too long"));
-                return Poll::Ready((source, reply.unwrap_or_else(too_late), late));
+                return Poll::Ready(Ended {
+                    source,
+                    reply: reply.unwrap_or_else(too_late),
+                    late,
+                    request,
+                });
             }
         }
         Poll::Pending
@@ -509,10 +698,15 @@ async fn sleep_until(at: Option<Instant>) {
 }
 
 /// Ask `source`. Returns `None` if it takes too long.
-async fn ask_in_time(source: &dyn ChunkSource, digest: &Blake3Digest) -> Option<Result<Reply>> {
-    let progress = Progress::default();
-    let ask = source.ask(digest, &progress);
-    let limited = progress.limit(ATTEMPT_TIMEOUT, ATTEMPT_TOTAL_TIMEOUT, ask);
+async fn ask_in_time(
+    source: &dyn ChunkSource,
+    digest: &Blake3Digest,
+    request: &Request,
+) -> Option<Result<Reply>> {
+    let ask = source.ask(digest, request);
+    let limited = request
+        .progress
+        .limit(ATTEMPT_TIMEOUT, ATTEMPT_TOTAL_TIMEOUT, ask);
     limited.await
 }
 

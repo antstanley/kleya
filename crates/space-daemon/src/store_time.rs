@@ -7,8 +7,9 @@ use crate::limits::SIGNING_STORE_TIMEOUT;
 use async_trait::async_trait;
 use space_core::{
     access::KnownAccess,
-    ports::{Conditional, ObjectData, ObjectMeta, ObjectStore, PutCondition, StoredRecord},
-    progress::Progress,
+    ports::{
+        Conditional, ObjectData, ObjectMeta, ObjectStore, PutCondition, RangeParts, StoredRecord,
+    },
     record_time::{RecordTime, StoreTime},
     Result, SpaceError,
 };
@@ -128,17 +129,13 @@ impl ObjectStore for SampledStore {
         self.inner.get_range(key, start, end_inclusive).await
     }
 
-    async fn get_range_watched(
+    async fn get_range_parts(
         &self,
         key: &str,
         start: u64,
         end_inclusive: u64,
-        progress: &Progress,
-    ) -> Result<Option<Vec<u8>>> {
-        let read = self
-            .inner
-            .get_range_watched(key, start, end_inclusive, progress);
-        read.await
+    ) -> Result<Option<Box<dyn RangeParts>>> {
+        self.inner.get_range_parts(key, start, end_inclusive).await
     }
 
     async fn put(&self, key: &str, body: Vec<u8>, condition: PutCondition) -> Result<String> {

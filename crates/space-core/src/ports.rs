@@ -3,7 +3,6 @@
 use crate::{
     error::Result,
     model::{LeaseMark, WorkspaceName},
-    progress::Progress,
 };
 use async_trait::async_trait;
 use std::{
@@ -76,6 +75,23 @@ pub enum ConditionalObject {
     Found(ObjectData),
 }
 
+/// The bytes of a range request while they arrive. Dropping this ends the request.
+#[async_trait]
+pub trait RangeParts: Send {
+    /// Wait for the next bytes, which are not empty. `Ok(None)` is the end.
+    async fn next(&mut self) -> Result<Option<Vec<u8>>>;
+}
+
+/// A range that has arrived as a whole.
+struct Whole(Option<Vec<u8>>);
+
+#[async_trait]
+impl RangeParts for Whole {
+    async fn next(&mut self) -> Result<Option<Vec<u8>>> {
+        Ok(self.0.take().filter(|bytes| !bytes.is_empty()))
+    }
+}
+
 /// Port abstracting an S3-compatible object store with conditional writes and byte-range reads.
 #[async_trait]
 pub trait ObjectStore: Send + Sync {
@@ -106,19 +122,20 @@ pub trait ObjectStore: Send + Sync {
     async fn get_range(&self, key: &str, start: u64, end_inclusive: u64)
         -> Result<Option<Vec<u8>>>;
 
-    /// The same, for a caller that ends the request if it does not advance.
+    /// The same, for a caller that uses the bytes as they arrive, or ends the request if it does
+    /// not advance. Returns once the store has answered.
     ///
-    /// - A store that receives the bytes one after another MUST report each arrival.
+    /// - A store that receives the bytes one after another MUST hand out each part at once.
     /// - A store that passes requests on MUST pass this one on as well. Otherwise a slow transfer
     ///   looks like one that has stopped.
-    async fn get_range_watched(
+    async fn get_range_parts(
         &self,
         key: &str,
         start: u64,
         end_inclusive: u64,
-        _progress: &Progress,
-    ) -> Result<Option<Vec<u8>>> {
-        self.get_range(key, start, end_inclusive).await
+    ) -> Result<Option<Box<dyn RangeParts>>> {
+        let whole = self.get_range(key, start, end_inclusive).await?;
+        Ok(whole.map(|bytes| Box::new(Whole(Some(bytes))) as Box<dyn RangeParts>))
     }
 
     /// Store `body` at `key` enforcing `condition`, returning the new `ETag`.

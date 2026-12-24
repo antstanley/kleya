@@ -44,6 +44,7 @@ pub mod limits;
 mod local_store;
 pub mod mesh;
 pub mod os_mount;
+mod packed_read;
 mod packlets;
 pub mod peers;
 pub mod records;

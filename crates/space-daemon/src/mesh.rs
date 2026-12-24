@@ -11,9 +11,10 @@ use crate::{
         BUS_RECONNECT_MAX, BUS_RECONNECT_MIN, FETCH_TIMEOUT, HANDSHAKE_TIMEOUT,
         INBOUND_SESSIONS_MAX, KLEYAD_FAREWELL_TIMEOUT, OUTBOUND_PEERS_MAX,
     },
+    packlets::lock,
     wire::{
         decode_control, dialer_handshake, encode_control, listener_handshake, request_chunks,
-        request_snapshot, serve_fetch_stream, PeerAuth, SealedWriter, SessionCrypto,
+        request_snapshot, serve_fetch_stream, ChunkReplies, PeerAuth, SealedWriter, SessionCrypto,
         StreamReplayWindow, ROLE_CONTROL, ROLE_FETCH_CHUNKS, ROLE_FETCH_SNAPSHOT,
     },
 };
@@ -28,6 +29,7 @@ use space_core::{
 };
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap},
+    future::Future,
     path::PathBuf,
     sync::{
         atomic::{AtomicU64, Ordering},
@@ -37,8 +39,9 @@ use std::{
 };
 use tokio::{
     net::{unix::OwnedWriteHalf, UnixStream},
-    sync::watch,
+    sync::{watch, Notify},
     task::JoinHandle,
+    time::Instant,
 };
 use tokio_util::sync::CancellationToken;
 use tracing::debug;
@@ -153,6 +156,16 @@ impl PeerClient {
         self.session.open_bi(role).await
     }
 
+    /// Ask for up to 1,024 chunks, and receive them one by one. The caller limits the time.
+    pub async fn request_chunks(
+        &self,
+        digests: &[Blake3Digest],
+        progress: Arc<Progress>,
+    ) -> Result<ChunkReplies<UnixStream, Arc<Progress>>> {
+        let stream = self.open(ROLE_FETCH_CHUNKS).await?;
+        ChunkReplies::request(stream, &self.crypto, self.next_id(), digests, progress).await
+    }
+
     /// Fetch up to 1,024 chunks; returns only verified chunks the peer held.
     pub async fn fetch_chunks(
         &self,
@@ -199,6 +212,25 @@ enum ServeOutcome {
     Disconnected,
 }
 
+/// Peers whose outbound sessions have ended by themselves, and when those were dialed.
+#[derive(Default)]
+struct EndedSessions {
+    peers: Mutex<BTreeMap<IrohEndpointId, Instant>>,
+    changed: Notify,
+}
+
+impl EndedSessions {
+    fn note(&self, peer: IrohEndpointId, began: Instant) {
+        let mut peers = lock(&self.peers);
+        // With as many as that, nobody dials them, and the refresh finds the others.
+        if peers.len() < OUTBOUND_PEERS_MAX {
+            peers.insert(peer, began);
+        }
+        drop(peers);
+        self.changed.notify_one();
+    }
+}
+
 /// Peer mesh and `kleyad` registration state for one mounted Space.
 pub struct Mesh {
     sockets: KleyadSockets,
@@ -208,6 +240,7 @@ pub struct Mesh {
     auth: RwLock<Option<Arc<PeerAuth>>>,
     inbound: Mutex<HashMap<String, Arc<InboundSession>>>,
     outbound: tokio::sync::Mutex<BTreeMap<IrohEndpointId, Arc<PeerClient>>>,
+    ended: Arc<EndedSessions>,
     /// Route key under which `kleyad` knows this capability now.
     registered: Mutex<Option<[u8; 32]>>,
     registrations: AtomicU64,
@@ -234,6 +267,7 @@ impl Mesh {
             auth: RwLock::new(None),
             inbound: Mutex::new(HashMap::new()),
             outbound: tokio::sync::Mutex::new(BTreeMap::new()),
+            ended: Arc::default(),
             registered: Mutex::new(None),
             registrations: AtomicU64::new(0),
             content,
@@ -349,6 +383,25 @@ impl Mesh {
         let mut map = self.outbound.lock().await;
         map.retain(|_, p| p.is_alive());
         map.values().cloned().collect()
+    }
+
+    /// Wait until sessions that this host has dialed have ended, other than those that it closed
+    /// itself. Returns the peers, and when each session was dialed.
+    pub async fn ended_sessions(&self) -> BTreeMap<IrohEndpointId, Instant> {
+        loop {
+            let changed = self.ended.changed.notified();
+            let ended = std::mem::take(&mut *lock(&self.ended.peers));
+            if !ended.is_empty() {
+                return ended;
+            }
+            changed.await;
+        }
+    }
+
+    /// Act as if a session to `peer` had ended that was dialed just now.
+    #[cfg(test)]
+    pub(crate) fn note_ended(&self, peer: IrohEndpointId) {
+        self.ended.note(peer, Instant::now());
     }
 
     /// Endpoints that this host has a live session to, which it dialed itself.
@@ -704,9 +757,21 @@ impl Mesh {
                 return Err(e);
             }
         };
-        let (crypto, writer, reader) = client;
+        let (crypto, writer, frames) = client;
+        let session = SharedSession::new(session);
+        let reader = {
+            let (given_up, ended) = (session.given_up(), Arc::clone(&self.ended));
+            let began = Instant::now();
+            tokio::spawn(async move {
+                tokio::select! {
+                    () = frames => {}
+                    () = given_up => {}
+                }
+                ended.note(peer, began);
+            })
+        };
         let peer_client = Arc::new(PeerClient {
-            session: SharedSession::new(session),
+            session,
             crypto,
             local_grant_expires_at: auth.grant.expires_at,
             clock: Arc::clone(&self.clock),
@@ -745,6 +810,7 @@ impl Mesh {
         Err(SpaceError::Conflict { reason: refusal })
     }
 
+    /// Authenticate the peer. Returns what reads its control frames until there are no more.
     async fn handshake_outbound(
         &self,
         session: &mut DialedSession,
@@ -753,7 +819,7 @@ impl Mesh {
     ) -> Result<(
         Arc<SessionCrypto>,
         SealedWriter<OwnedWriteHalf>,
-        JoinHandle<()>,
+        impl Future<Output = ()> + Send + 'static,
     )> {
         let mut stream = session.open_bi(ROLE_CONTROL).await?;
         let now = self.clock.now_unix();
@@ -770,7 +836,7 @@ impl Mesh {
         let reader_crypto = Arc::clone(&crypto);
         let clock = Arc::clone(&self.clock);
         let local_exp = auth.grant.expires_at;
-        let reader = tokio::spawn(async move {
+        let frames = async move {
             let mut opener = reader_crypto.opener(rd, ROLE_CONTROL, 0);
             while let Ok(Some(bytes)) = opener.recv(CONTROL_FRAME_BYTES_MAX).await {
                 if !reader_crypto.is_valid_at(local_exp, clock.now_unix()) {
@@ -788,8 +854,8 @@ impl Mesh {
                     Err(_) => return,
                 }
             }
-        });
-        Ok((crypto, writer, reader))
+        };
+        Ok((crypto, writer, frames))
     }
 
     /// Broadcast an encrypted [`ControlFrame`] to every authenticated live peer, returning the

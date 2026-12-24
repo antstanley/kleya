@@ -1,7 +1,7 @@
 //! All sources of one reader: their rank, their limits, and who waits for them.
 
 use super::{
-    flight::Answer,
+    flight::{Answer, SLOW},
     hedge::HedgeBudget,
     outcomes::{Cost, Outcome, Outcomes},
 };
@@ -290,6 +290,55 @@ impl Selector {
         self.end(now, id, outcome, true);
         if answer == Some(Answer::TimedOut) {
             self.slow_down(now, id, now.saturating_sub(latency));
+        }
+    }
+
+    /// Whether a request to `id` may bring other chunks beside its own. It goes on
+    /// for them at a place for prefetch, so there has to be one, unless it was made at one itself.
+    #[must_use]
+    pub fn may_carry(&self, id: &ChunkSourceId, is_foreground: bool) -> bool {
+        let state = self.sources.get(id);
+        !is_foreground || state.is_some_and(|state| state.free_for_prefetch() > 0)
+    }
+
+    /// Let a request to `id` go on for other chunks after it has brought its own. Returns whether
+    /// it may: it takes a place for prefetch, unless every free one is wanted by a read. Then
+    /// [`Selector::carried`] gives that back.
+    pub fn carry(&mut self, id: &ChunkSourceId) -> bool {
+        let first_prefetch = Turn {
+            is_prefetch: true,
+            number: 0,
+        };
+        let reads = self.ahead(id, first_prefetch);
+        let Some(state) = self.sources.get_mut(id) else {
+            return false;
+        };
+        let free = usize::try_from(state.limit.saturating_sub(state.inflight));
+        if state.free_for_prefetch() == 0 || free.is_ok_and(|free| free <= reads) {
+            return false;
+        }
+        state.begin(true);
+        true
+    }
+
+    /// Note the end of a request that had gone on since `began`. `hits` is the number of chunks it
+    /// has brought meanwhile. `answer` is what stopped it, if anything did.
+    pub fn carried(
+        &mut self,
+        now: Duration,
+        id: &ChunkSourceId,
+        began: Duration,
+        hits: u64,
+        answer: Option<Answer>,
+    ) {
+        let has_failed = matches!(answer, Some(Answer::Failed | Answer::TimedOut));
+        self.end(now, id, has_failed.then_some(Outcome::Failure), true);
+        if let Some(state) = self.sources.get_mut(id) {
+            state.hits += hits;
+        }
+        // It counts as slow after as long as an attempt does, also if bytes have arrived.
+        if now.saturating_sub(began) >= SLOW {
+            self.slow_down(now, id, began);
         }
     }
 

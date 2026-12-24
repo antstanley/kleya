@@ -58,9 +58,9 @@ pub const AEAD_TAG_BYTES: usize = 16;
 
 /// Files at or below this size ride inline in `InodeEntry`, in bytes. Every flush uploads the
 /// listing of the whole tree again, but a chunk only once.
-pub const INLINE_FILE_BYTES_MAX: usize = 512;
-/// Maximum standard base64 length for an inline file (`ceil(512 / 3) * 4`).
-pub const INLINE_FILE_B64_MAX: usize = 684;
+pub const INLINE_FILE_BYTES_MAX: usize = 1_024;
+/// Maximum standard base64 length for an inline file (`ceil(1024 / 3) * 4`).
+pub const INLINE_FILE_B64_MAX: usize = 1_368;
 /// Files at or below 64 KiB store one `Blake3Digest` without `FastCDC`.
 pub const SINGLE_CHUNK_BYTES_MAX: usize = 65_536;
 /// `FastCDC` minimum chunk size in bytes (16 KiB).
@@ -230,6 +230,19 @@ pub const HYDRATION_FILE_INFLIGHT_MAX: usize = 16;
 pub const HYDRATION_PREFETCH_INFLIGHT_MAX: usize = 16;
 /// Chunks that wait or fly for prefetch alone. More are not queued, and are read when needed.
 pub const HYDRATION_PREFETCH_QUEUED_MAX: usize = 1_024;
+/// Most bytes that one request for several chunks covers (64 KiB), those between the chunks
+/// included. That is an ordinary chunk, so such a request does not hold up others any longer.
+pub const PACKED_READ_BYTES_MAX: usize = 65_536;
+/// Most bytes between two chunks of one packlet for one request to cover both (16 KiB). A line of
+/// 10 Mbit/s carries them in the time of a short round trip.
+pub const PACKED_READ_GAP_BYTES_MAX: usize = 16_384;
+/// Chunks that one request brings beside the one it was made for.
+pub const PACKED_READ_CHUNKS_MAX: usize = 64;
+/// Content of these chunks in bytes (1 MiB). They may be much larger than their frames, and are
+/// held in memory until they are stored.
+pub const PACKED_READ_CONTENT_BYTES_MAX: usize = 1_048_576;
+/// Waiting chunks, the oldest first, that are looked at for one request.
+pub const PACKED_READ_CANDIDATES_MAX: usize = 256;
 /// Longest time in milliseconds for which an attempt to get a chunk from one source may bring
 /// nothing, with the opening of its stream. An attempt that lasts longer in total shows that the
 /// source is asked for too much at once, and a second source may be asked in any case.
@@ -285,10 +298,17 @@ pub const PACKLET_DISCOVERY_CONCURRENCY: usize = 64;
 /// Minimum gap between two packlet listings, in milliseconds.
 pub const PACKLET_DISCOVERY_INTERVAL_MS: u64 = 1_000;
 
-/// Maximum sibling `SingleChunk` files queued by directory cold-read prefetch.
+/// Files with one chunk that the first cold read in a directory has fetched, and least number of
+/// them in a later batch that is not the last one.
 pub const PREFETCH_MAX_FILES: usize = 32;
-/// Maximum total bytes queued by directory cold-read prefetch (1 MiB).
+/// Files in one batch while most of those before are read. Batches double up to this.
+pub const PREFETCH_WINDOW_FILES_MAX: usize = 128;
+/// Maximum total bytes of the files in one batch (1 MiB).
 pub const PREFETCH_MAX_BYTES: usize = 1_048_576;
+/// Entries of a directory that are looked at to choose one batch.
+pub const PREFETCH_SCAN_ENTRIES_MAX: usize = 512;
+/// Directories for which it is known how far their files were fetched.
+pub const PREFETCH_DIRECTORIES_MAX: usize = 1_024;
 /// Maximum chunk digests in one `FETCH_CHUNKS` wire request.
 pub const FETCH_CHUNKS_MAX_BATCH: usize = 1_024;
 /// Maximum encrypted CBOR control frame length (64 KiB).
@@ -345,7 +365,15 @@ const _: () = assert!(COLD_READ_BACKOFF_MAX_MS < COLD_READ_JUKEBOX_SECONDS * 1_0
 const _: () = assert!(HYDRATION_PREFETCH_INFLIGHT_MAX < HYDRATION_INFLIGHT_CHUNKS_MAX);
 const _: () = assert!(HYDRATION_FILE_INFLIGHT_MAX < HYDRATION_INFLIGHT_CHUNKS_MAX);
 const _: () = assert!(HYDRATION_PREFETCH_INFLIGHT_MAX <= PREFETCH_MAX_FILES);
-const _: () = assert!(PREFETCH_MAX_FILES <= HYDRATION_PREFETCH_QUEUED_MAX);
+const _: () = assert!(PREFETCH_MAX_FILES < PREFETCH_WINDOW_FILES_MAX);
+const _: () = assert!(PREFETCH_WINDOW_FILES_MAX <= PREFETCH_SCAN_ENTRIES_MAX);
+const _: () = assert!(PREFETCH_WINDOW_FILES_MAX <= HYDRATION_PREFETCH_QUEUED_MAX);
+const _: () = assert!(CHUNK_MAX_BYTES <= PREFETCH_MAX_BYTES);
+const _: () = assert!(PACKED_READ_GAP_BYTES_MAX < PACKED_READ_BYTES_MAX);
+const _: () = assert!(PACKED_READ_BYTES_MAX <= CHUNK_AVG_BYTES);
+const _: () = assert!(PACKED_READ_CHUNKS_MAX <= PACKED_READ_CANDIDATES_MAX);
+const _: () = assert!(CHUNK_MAX_BYTES <= PACKED_READ_CONTENT_BYTES_MAX);
+const _: () = assert!(PACKED_READ_CANDIDATES_MAX <= HYDRATION_PREFETCH_QUEUED_MAX);
 const _: () = assert!(HYDRATION_ATTEMPT_TIMEOUT_MS < COLD_READ_TIMEOUT_SECONDS * 1_000);
 const _: () = assert!(COLD_READ_TIMEOUT_SECONDS * 1_000 < HYDRATION_ATTEMPT_TOTAL_MS);
 const _: () = assert!(HYDRATION_EXPLORE_INTERVAL_UNKNOWN < HYDRATION_EXPLORE_INTERVAL);
@@ -410,7 +438,7 @@ const _: () = assert!(CACHE_LOW_WATER_PERCENT < 100);
 const _: () = assert!(DISK_RESERVE_PERCENT < 100);
 // A crash loses the records of chunks that are still protected, not of older ones.
 const _: () = assert!(CACHE_RECENCY_PERSIST_SECONDS < PREFETCH_PROTECT_SECONDS);
-const _: () = assert!(INLINE_FILE_B64_MAX == 684);
+const _: () = assert!(INLINE_FILE_B64_MAX == 1_368);
 const _: () = assert!(SNAPSHOT_DEBOUNCE_MS < FLUSH_INTERVAL_MIN_SECONDS * 1_000);
 const _: () = assert!(FLUSH_INTERVAL_MIN_SECONDS < FLUSH_DELAY_MAX_SECONDS);
 const _: () = assert!(FLUSH_DELAY_MAX_SECONDS < FLUSH_INTERVAL_MAX_SECONDS);

@@ -14,7 +14,6 @@ use space_core::{
     },
     packlet::{decode_chunk_frame, decode_header, parse_prefix, PackletBuilder},
     ports::{ConditionalObject, ObjectData, ObjectStore, PutCondition},
-    progress::Progress,
     RecordTimeReason, SpaceError,
 };
 use space_s3::{S3ObjectStore, S3StoreConfig, StaticS3Credentials};
@@ -791,7 +790,7 @@ async fn s3_single_chunk_spack_range_hydration() {
 }
 
 #[tokio::test]
-async fn s3_reports_the_arrival_of_every_part_of_a_range() {
+async fn s3_hands_out_every_part_of_a_range_when_it_arrives() {
     let srv = MockS3Server::start().await;
     let store = srv.store("bucket", "").await;
     let body = vec![7_u8; 10 * PIECE_BYTES];
@@ -799,20 +798,24 @@ async fn s3_reports_the_arrival_of_every_part_of_a_range() {
     store.put("packlets/a", body.clone(), any).await.unwrap();
     let next = Arc::new(Notify::new());
     *srv.state.pieces.write().unwrap() = Some(Arc::clone(&next));
-    let progress = Progress::default();
     let last = body.len() as u64 - 1;
-    let read = store.get_range_watched("packlets/a", 0, last, &progress);
-    // The server sends nothing more until what it has sent was reported. The header of the reply
-    // and the start of its body may count as two arrivals.
-    let served = async {
-        for _ in 0..=10 {
-            next.notify_one();
-            progress.arrived().await;
-        }
+    // The server sends nothing more until the last part has been handed out.
+    next.notify_one();
+    let parts = store.get_range_parts("packlets/a", 0, last).await;
+    let mut parts = parts.unwrap().unwrap();
+    let mut read = Vec::new();
+    loop {
         next.notify_one();
-    };
-    let (read, ()) = tokio::join!(read, served);
-    assert_eq!(read.unwrap().unwrap(), body);
+        let Some(part) = parts.next().await.unwrap() else {
+            break;
+        };
+        assert!((1..body.len()).contains(&part.len()), "{}", part.len());
+        read.extend(part);
+    }
+    assert_eq!(read, body);
+    *srv.state.pieces.write().unwrap() = None;
+    let absent = store.get_range_parts("packlets/b", 0, last).await;
+    assert!(absent.unwrap().is_none());
 }
 
 #[tokio::test]
