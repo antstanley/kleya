@@ -47,12 +47,13 @@ use space_core::{
     Result, SpaceError,
 };
 use std::{
+    borrow::Borrow,
     collections::BTreeSet,
     pin::Pin,
     sync::Arc,
     task::{Context, Poll},
 };
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf, ReadHalf};
 use zeroize::Zeroizing;
 
 /// Stream role tag reserved for the bidirectional control stream (`stream_id = 0`).
@@ -637,12 +638,12 @@ fn stream_header(role: u8, stream_id: u64) -> [u8; STREAM_HEADER_BYTES] {
 }
 
 /// Reader that reports the arrival of bytes.
-struct Watched<'a, R> {
+struct Watched<R, P> {
     inner: R,
-    progress: &'a Progress,
+    progress: P,
 }
 
-impl<R: AsyncRead + Unpin> AsyncRead for Watched<'_, R> {
+impl<R: AsyncRead + Unpin, P: Borrow<Progress> + Unpin> AsyncRead for Watched<R, P> {
     fn poll_read(
         mut self: Pin<&mut Self>,
         cx: &mut Context<'_>,
@@ -651,9 +652,77 @@ impl<R: AsyncRead + Unpin> AsyncRead for Watched<'_, R> {
         let before = buf.filled().len();
         let read = Pin::new(&mut self.inner).poll_read(cx, buf);
         if buf.filled().len() > before {
-            self.progress.advanced();
+            self.progress.borrow().advanced();
         }
         read
+    }
+}
+
+/// The replies of a peer to a request for chunks, one for each of them.
+pub struct ChunkReplies<S, P> {
+    opener: SealedReader<Watched<ReadHalf<S>, P>>,
+    /// Chunks that the peer has not said anything about.
+    open: BTreeSet<Blake3Digest>,
+}
+
+impl<S: AsyncRead + AsyncWrite + Unpin, P: Borrow<Progress> + Unpin> ChunkReplies<S, P> {
+    /// Ask for `digests` over a freshly opened bridged stream. Every arrival of bytes is reported
+    /// to `progress`.
+    pub async fn request(
+        stream: S,
+        crypto: &SessionCrypto,
+        stream_id: u64,
+        digests: &[Blake3Digest],
+        progress: P,
+    ) -> Result<Self> {
+        if digests.is_empty() || digests.len() > FETCH_CHUNKS_MAX_BATCH || stream_id == 0 {
+            return Err(SpaceError::Validation {
+                reason: format!("FETCH_CHUNKS requires 1..={FETCH_CHUNKS_MAX_BATCH} digests"),
+            });
+        }
+        let (rd, mut wr) = tokio::io::split(stream);
+        wr.write_all(&stream_header(ROLE_FETCH_CHUNKS, stream_id))
+            .await?;
+        let mut sealer = crypto.sealer(wr, ROLE_FETCH_CHUNKS, stream_id);
+        let mut request = Vec::with_capacity(digests.len() * BLAKE3_DIGEST_BYTES);
+        for d in digests {
+            request.extend_from_slice(d.as_bytes());
+        }
+        sealer.send(&request).await?;
+        sealer.finish().await?;
+        let watched = Watched {
+            inner: rd,
+            progress,
+        };
+        Ok(Self {
+            opener: crypto.opener(watched, ROLE_FETCH_CHUNKS, stream_id),
+            open: digests.iter().copied().collect(),
+        })
+    }
+
+    /// Wait for the next reply: a chunk, verified, or that the peer does not have it. Returns
+    /// `None` when the peer has said something about every chunk.
+    pub async fn next(&mut self) -> Result<Option<(Blake3Digest, Option<Vec<u8>>)>> {
+        let Some(frame) = self.opener.recv(CHUNK_MAX_BYTES + 1024).await? else {
+            if self.open.is_empty() {
+                return Ok(None);
+            }
+            return Err(wire_err(
+                "peer left out a chunk without saying that it lacks it",
+            ));
+        };
+        let (digest, data) = parse_chunk_frame(&frame)?;
+        if !self.open.remove(&digest) {
+            return Err(wire_err("peer returned an unrequested or duplicate chunk"));
+        }
+        let actual = data.as_ref().map(|plain| Blake3Digest::hash(plain));
+        if let Some(actual) = actual.filter(|actual| *actual != digest) {
+            return Err(SpaceError::IntegrityMismatch {
+                expected: digest.to_hex(),
+                actual: actual.to_hex(),
+            });
+        }
+        Ok(Some((digest, data)))
     }
 }
 
@@ -668,49 +737,10 @@ pub async fn request_chunks<S: AsyncRead + AsyncWrite + Unpin>(
     digests: &[Blake3Digest],
     progress: &Progress,
 ) -> Result<Vec<(Blake3Digest, Vec<u8>)>> {
-    if digests.is_empty() || digests.len() > FETCH_CHUNKS_MAX_BATCH || stream_id == 0 {
-        return Err(SpaceError::Validation {
-            reason: format!("FETCH_CHUNKS requires 1..={FETCH_CHUNKS_MAX_BATCH} digests"),
-        });
-    }
-    let (rd, mut wr) = tokio::io::split(stream);
-    wr.write_all(&stream_header(ROLE_FETCH_CHUNKS, stream_id))
-        .await?;
-    let mut sealer = crypto.sealer(wr, ROLE_FETCH_CHUNKS, stream_id);
-    let mut request = Vec::with_capacity(digests.len() * BLAKE3_DIGEST_BYTES);
-    for d in digests {
-        request.extend_from_slice(d.as_bytes());
-    }
-    sealer.send(&request).await?;
-    sealer.finish().await?;
-
-    let wanted: BTreeSet<Blake3Digest> = digests.iter().copied().collect();
-    let mut seen = BTreeSet::new();
+    let mut replies = ChunkReplies::request(stream, crypto, stream_id, digests, progress).await?;
     let mut out = Vec::new();
-    let watched = Watched {
-        inner: rd,
-        progress,
-    };
-    let mut opener = crypto.opener(watched, ROLE_FETCH_CHUNKS, stream_id);
-    while let Some(frame) = opener.recv(CHUNK_MAX_BYTES + 1024).await? {
-        let (digest, data) = parse_chunk_frame(&frame)?;
-        if !wanted.contains(&digest) || !seen.insert(digest) {
-            return Err(wire_err("peer returned an unrequested or duplicate chunk"));
-        }
-        if let Some(plain) = data {
-            if Blake3Digest::hash(&plain) != digest {
-                return Err(SpaceError::IntegrityMismatch {
-                    expected: digest.to_hex(),
-                    actual: Blake3Digest::hash(&plain).to_hex(),
-                });
-            }
-            out.push((digest, plain));
-        }
-    }
-    if seen.len() < wanted.len() {
-        return Err(wire_err(
-            "peer left out a chunk without saying that it lacks it",
-        ));
+    while let Some((digest, data)) = replies.next().await? {
+        out.extend(data.map(|plain| (digest, plain)));
     }
     Ok(out)
 }

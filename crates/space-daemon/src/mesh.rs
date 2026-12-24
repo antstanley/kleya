@@ -13,7 +13,7 @@ use crate::{
     },
     wire::{
         decode_control, dialer_handshake, encode_control, listener_handshake, request_chunks,
-        request_snapshot, serve_fetch_stream, PeerAuth, SealedWriter, SessionCrypto,
+        request_snapshot, serve_fetch_stream, ChunkReplies, PeerAuth, SealedWriter, SessionCrypto,
         StreamReplayWindow, ROLE_CONTROL, ROLE_FETCH_CHUNKS, ROLE_FETCH_SNAPSHOT,
     },
 };
@@ -151,6 +151,16 @@ impl PeerClient {
     pub async fn open(&self, role: u8) -> Result<UnixStream> {
         self.ensure_grants_live()?;
         self.session.open_bi(role).await
+    }
+
+    /// Ask for up to 1,024 chunks, and receive them one by one. The caller limits the time.
+    pub async fn request_chunks(
+        &self,
+        digests: &[Blake3Digest],
+        progress: Arc<Progress>,
+    ) -> Result<ChunkReplies<UnixStream, Arc<Progress>>> {
+        let stream = self.open(ROLE_FETCH_CHUNKS).await?;
+        ChunkReplies::request(stream, &self.crypto, self.next_id(), digests, progress).await
     }
 
     /// Fetch up to 1,024 chunks; returns only verified chunks the peer held.

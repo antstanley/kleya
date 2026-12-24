@@ -74,7 +74,7 @@ impl Drop for Running<'_> {
 
 #[async_trait]
 impl ChunkSource for Scripted {
-    async fn ask(&self, _: &Blake3Digest, _: &Progress) -> Result<Reply> {
+    async fn ask(&self, _: &Blake3Digest, _: &Request) -> Result<Reply> {
         self.asked.fetch_add(1, Ordering::SeqCst);
         self.running.fetch_add(1, Ordering::SeqCst);
         let _running = Running(&self.running);
@@ -245,12 +245,12 @@ struct Trickle {
 
 #[async_trait]
 impl ChunkSource for Trickle {
-    async fn ask(&self, _: &Blake3Digest, progress: &Progress) -> Result<Reply> {
+    async fn ask(&self, _: &Blake3Digest, request: &Request) -> Result<Reply> {
         self.running.fetch_add(1, Ordering::SeqCst);
         let _running = Running(&self.running);
         for _ in 0..self.pieces {
             sleep(ms(1_000)).await;
-            progress.advanced();
+            request.progress().advanced();
         }
         Ok(chunk())
     }
@@ -532,13 +532,13 @@ async fn a_source_is_tried_out_beside_a_prefetch_that_does_not_wait_for_it() {
     }
     sleep(ms(1)).await;
     assert_eq!((slow.asked(), slow.running()), (2, 1));
-    bench.selection.allow_probes(false);
+    bench.selection.allow_beside(false);
     sleep(ms(1)).await;
     assert_eq!((slow.running(), bench.status(S3).inflight), (0, 0));
     assert_eq!(bench.status(S3).failures, 0);
     // A flight that still runs begins no other one until there is access again.
     for (is_allowed, asked) in [(false, 2), (true, 3)] {
-        bench.selection.allow_probes(is_allowed);
+        bench.selection.allow_beside(is_allowed);
         let (quick, bench) = (Scripted::new([]), &bench);
         lock(&quick.script).extend((0..2 * interval).map(|_| (ms(10), Ok(chunk()))));
         let sources: [(_, Arc<dyn ChunkSource>); 2] = [(peer(1), quick), (S3, slow.clone())];

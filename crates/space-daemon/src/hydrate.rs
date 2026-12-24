@@ -1,18 +1,19 @@
-//! Which `.spack` packlet holds which chunk, and reading one chunk with a single `Range GET`.
+//! Which `.spack` packlet holds which chunk, and where.
 //!
 //! [`crate::discovery`] fills the index in the background.
 
 use crate::packlets::{lock, parse_digest_key, read_packlet_header, StoredPacklet};
 use space_core::{
     crypto::{s3_keys, SpaceDomainKeys},
+    limits::{PACKED_READ_BYTES_MAX, PACKED_READ_CHUNKS_MAX, PACKED_READ_GAP_BYTES_MAX},
     model::{Blake3Digest, PackletIndexEntry},
     packlet::{decode_chunk_frame, SealedUnder},
     ports::{ObjectMeta, ObjectStore},
-    progress::Progress,
     Result, SpaceError,
 };
 use std::{
     collections::{BTreeMap, BTreeSet},
+    ops::Range,
     sync::{Mutex, MutexGuard},
 };
 
@@ -21,23 +22,30 @@ pub const PACKLET_INDEX_ENTRIES_MAX: usize = 1_000_000;
 
 const FULL_INDEX: &str = "packlet index";
 
+/// Where S3 has a chunk.
 #[derive(Clone)]
-struct ChunkLocation {
-    packlet: Blake3Digest,
+pub(crate) struct ChunkLocation {
+    pub(crate) packlet: Blake3Digest,
     sealed_under: SealedUnder,
     index: usize,
-    entry: PackletIndexEntry,
+    pub(crate) entry: PackletIndexEntry,
 }
 
-/// Result of reading one chunk at the location the index has for it.
-#[derive(Debug, PartialEq, Eq)]
-pub enum Lookup {
-    /// Verified chunk bytes.
-    Found(Vec<u8>),
-    /// No indexed packlet holds the chunk.
-    NotIndexed,
-    /// This packlet held the chunk and no longer exists.
-    PackletGone(Blake3Digest),
+impl ChunkLocation {
+    /// The first byte of the frame and the one behind it.
+    pub(crate) fn range(&self) -> Result<Range<u64>> {
+        let (start, len) = (self.entry.frame_offset, u64::from(self.entry.frame_len));
+        let end = start.checked_add(len).filter(|end| *end > start);
+        let end = end.ok_or_else(|| SpaceError::Validation {
+            reason: "the frame of a packlet entry is empty or out of range".into(),
+        })?;
+        Ok(start..end)
+    }
+
+    /// Open `frame`, and verify the chunk in it.
+    pub(crate) fn decode(&self, keys: &SpaceDomainKeys, frame: &[u8]) -> Result<Vec<u8>> {
+        decode_chunk_frame(keys, &self.sealed_under, self.index, &self.entry, frame)
+    }
 }
 
 /// What has been learned from packlet headers. One lock guards all parts, so that a packlet
@@ -187,29 +195,54 @@ impl PackletIndex {
         true
     }
 
-    /// Read one chunk with a single `Range GET`, verifying AEAD and `BLAKE3`.
-    pub async fn lookup(
+    /// Where `digest` is, if an indexed packlet holds it.
+    pub(crate) fn locate(&self, digest: &Blake3Digest) -> Option<ChunkLocation> {
+        self.known().chunks.get(digest).cloned()
+    }
+
+    /// Those of `wanted` that a request which begins with the chunk at `first` brings as well, in
+    /// the order in which they are stored. They lie behind it in the same packlet, each within
+    /// [`PACKED_READ_GAP_BYTES_MAX`] of the one before, and all within [`PACKED_READ_BYTES_MAX`].
+    pub(crate) fn behind(
         &self,
-        store: &dyn ObjectStore,
-        keys: &SpaceDomainKeys,
-        digest: &Blake3Digest,
-        progress: &Progress,
-    ) -> Result<Lookup> {
-        let at = self.known().chunks.get(digest).cloned();
-        let Some(at) = at else {
-            return Ok(Lookup::NotIndexed);
+        first: &ChunkLocation,
+        wanted: &[Blake3Digest],
+    ) -> Vec<ChunkLocation> {
+        let Ok(Range { start, mut end }) = first.range() else {
+            return Vec::new();
         };
-        let (start, len) = (at.entry.frame_offset, u64::from(at.entry.frame_len));
-        let end = len.checked_sub(1).and_then(|last| start.checked_add(last));
-        let end = end.ok_or_else(|| SpaceError::Validation {
-            reason: "the frame of a packlet entry is empty or out of range".into(),
-        })?;
-        let key = s3_keys::packlet(&at.packlet);
-        let frame = store.get_range_watched(&key, start, end, progress).await?;
-        let Some(frame) = frame else {
-            return Ok(Lookup::PackletGone(at.packlet));
+        let limit = start.saturating_add(PACKED_READ_BYTES_MAX as u64);
+        let mut near: Vec<ChunkLocation> = {
+            let known = self.known();
+            let at = wanted.iter().filter_map(|digest| known.chunks.get(digest));
+            let is_near = |at: &&ChunkLocation| {
+                at.packlet == first.packlet && (end..limit).contains(&at.entry.frame_offset)
+            };
+            at.filter(is_near).cloned().collect()
         };
-        decode_chunk_frame(keys, &at.sealed_under, at.index, &at.entry, &frame).map(Lookup::Found)
+        near.sort_unstable_by_key(|at| at.entry.frame_offset);
+        near.truncate(PACKED_READ_CHUNKS_MAX);
+        let mut reached = 0;
+        for at in &near {
+            let gap = at.entry.frame_offset.saturating_sub(end);
+            match at.range() {
+                Ok(range) if gap <= PACKED_READ_GAP_BYTES_MAX as u64 && range.end <= limit => {
+                    end = range.end;
+                    reached += 1;
+                }
+                _ => break,
+            }
+        }
+        near.truncate(reached);
+        assert!(near.is_empty() || end <= limit);
+        near
+    }
+
+    /// Bytes that the chunk takes when it is sent, if they are known.
+    pub(crate) fn sent_bytes(&self, digest: &Blake3Digest) -> Option<usize> {
+        let known = self.known();
+        let at = known.chunks.get(digest)?;
+        usize::try_from(at.entry.frame_len).ok()
     }
 }
 
@@ -233,7 +266,7 @@ mod tests {
     use std::sync::Arc;
 
     #[tokio::test]
-    async fn packlet_index_hydrates_single_chunk_with_range_reads() {
+    async fn a_chunk_can_be_read_where_the_index_has_it() {
         let keys = SpaceDomainKeys::derive_from_master(&[2; 32], KeyId::FIRST);
         let store = InMemoryObjectStore::new(Arc::new(SystemClock));
         let a = b"alpha chunk ".repeat(700);
@@ -263,25 +296,12 @@ mod tests {
                 .unwrap(),
             2
         );
-        assert_eq!(
-            index
-                .lookup(&store, &keys, &Blake3Digest::hash(&b), &Progress::default())
-                .await
-                .unwrap(),
-            Lookup::Found(b)
-        );
-        assert_eq!(
-            index
-                .lookup(
-                    &store,
-                    &keys,
-                    &Blake3Digest::hash(b"missing"),
-                    &Progress::default()
-                )
-                .await
-                .unwrap(),
-            Lookup::NotIndexed
-        );
+        let at = index.locate(&Blake3Digest::hash(&b)).unwrap();
+        let range = at.range().unwrap();
+        let key = s3_keys::packlet(&at.packlet);
+        let frame = store.get_range(&key, range.start, range.end - 1).await;
+        assert_eq!(at.decode(&keys, &frame.unwrap().unwrap()).unwrap(), b);
+        assert!(index.locate(&Blake3Digest::hash(b"missing")).is_none());
         assert!(index.contains(&Blake3Digest::hash(&a)));
         // Wrong keys cannot decrypt the header.
         let other = SpaceDomainKeys::derive_from_master(&[3; 32], KeyId::FIRST);
@@ -340,5 +360,84 @@ mod tests {
         assert!(index.forget(&packlet(1)));
         assert!(!index.forget(&packlet(1)));
         index.insert(&packlet(4), &two).unwrap();
+    }
+
+    /// Index of one packlet with frames at `frames`, as offset and length. The chunk of each is
+    /// the hash of its number.
+    fn index_of(frames: &[(u64, u32)]) -> PackletIndex {
+        let mut packlet = stored(0..frames.len());
+        for (entry, (offset, len)) in packlet.header.entries.iter_mut().zip(frames) {
+            (entry.frame_offset, entry.frame_len) = (*offset, *len);
+        }
+        let index = PackletIndex::new();
+        let name = Blake3Digest::hash(b"packlet");
+        index.insert(&name, &packlet).unwrap();
+        index
+    }
+
+    fn numbered(number: usize) -> Blake3Digest {
+        Blake3Digest::hash(&number.to_be_bytes())
+    }
+
+    /// Those of all other chunks that a request for the first of `frames` brings.
+    fn behind(frames: &[(u64, u32)]) -> Vec<usize> {
+        let index = index_of(frames);
+        let wanted: Vec<_> = (1..frames.len()).rev().map(numbered).collect();
+        let first = index.locate(&numbered(0)).unwrap();
+        let behind = index.behind(&first, &wanted);
+        let number =
+            |at: &ChunkLocation| (0..frames.len()).find(|n| numbered(*n) == at.entry.chunk);
+        behind.iter().map(|at| number(at).unwrap()).collect()
+    }
+
+    #[test]
+    fn one_request_spans_a_gap_up_to_the_limit() {
+        let gap = PACKED_READ_GAP_BYTES_MAX as u64;
+        for (gap, reached) in [(gap - 1, 2), (gap, 2), (gap + 1, 0)] {
+            let second = 1_100 + gap;
+            let brought = behind(&[(1_000, 100), (second, 50), (second + 50, 50)]);
+            assert_eq!(brought, (1..=reached).collect::<Vec<_>>(), "{gap}");
+        }
+    }
+
+    #[test]
+    fn one_request_covers_no_more_bytes_than_the_limit() {
+        let limit = u32::try_from(PACKED_READ_BYTES_MAX).unwrap();
+        for (bytes, reached) in [(limit - 1, 1), (limit, 1), (limit + 1, 0)] {
+            let brought = behind(&[(1_000, 100), (1_100, bytes - 100)]);
+            assert_eq!(brought.len(), reached, "{bytes}");
+        }
+        // One that is larger by itself is read, and nothing with it.
+        let alone = behind(&[(1_000, limit + 1), (1_001 + u64::from(limit), 20)]);
+        assert_eq!(alone.len(), 0);
+    }
+
+    #[test]
+    fn one_request_brings_no_more_chunks_than_the_limit() {
+        let limit = PACKED_READ_CHUNKS_MAX;
+        for others in [limit - 1, limit, limit + 1] {
+            let frames: Vec<_> = (0..=others as u64).map(|n| (1_000 + n * 20, 20)).collect();
+            let expected: Vec<_> = (1..=others.min(limit)).collect();
+            assert_eq!(behind(&frames), expected);
+        }
+    }
+
+    #[test]
+    fn a_request_brings_only_wanted_chunks_behind_its_own() {
+        let index = index_of(&[(1_000, 100), (1_100, 100), (1_200, 100), (1_300, 100)]);
+        let other = PackletIndex::new();
+        other
+            .insert(&Blake3Digest::hash(b"other"), &stored(7..8))
+            .unwrap();
+        let second = index.locate(&numbered(1)).unwrap();
+        let wanted = [numbered(0), numbered(3), numbered(7), numbered(9)];
+        let brought = index.behind(&second, &wanted);
+        assert_eq!(brought.len(), 1);
+        assert_eq!(brought[0].entry.chunk, numbered(3));
+        // The same offsets in another packlet say nothing.
+        let elsewhere = other.locate(&numbered(7)).unwrap();
+        assert!(index.behind(&elsewhere, &wanted).is_empty());
+        assert_eq!(index.sent_bytes(&numbered(3)), Some(100));
+        assert_eq!(index.sent_bytes(&numbered(9)), None);
     }
 }

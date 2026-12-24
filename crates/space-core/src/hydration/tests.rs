@@ -903,3 +903,126 @@ fn a_peer_that_comes_back_keeps_its_outcomes_and_new_rules_apply_at_once() {
     assert_eq!(rank(&at, ttl), [B, S3]);
     assert_eq!(report(&at, S3).hits, 8);
 }
+
+#[test]
+fn a_chunk_that_comes_along_takes_no_place_and_is_hedged_when_it_is_slow() {
+    let mut at = selector(&[A, S3], &[]);
+    let mut flight = FlightPlan::new(&mut at, true);
+    flight.ride(ms(40), &mut at, A, ms(10));
+    assert!(flight.is_riding());
+    assert_eq!(report(&at, A).inflight, 0);
+    let due = ms(10 + HEDGE_DELAY_DEFAULT_MS);
+    // It is asked for no sooner than if this flight had asked at that time.
+    let wait = Step::Wait(Some(due));
+    assert_eq!(flight.next(ms(40), &mut at, true), wait);
+    assert_eq!(flight.next(due, &mut at, true), Step::Ask(S3));
+    assert_eq!(report(&at, S3).inflight, 1);
+    // An answer to an attempt of this flight is not one to the request of the other.
+    flight.answered(due, &mut at, A, Answer::Missing);
+    assert!(flight.is_riding());
+    flight.close(due, &mut at);
+    assert_eq!((report(&at, A).inflight, report(&at, S3).inflight), (0, 0));
+    assert_eq!(report(&at, A).misses, 0);
+}
+
+#[test]
+fn a_flight_asks_a_source_itself_if_the_chunk_did_not_come_along() {
+    let mut at = selector(&[A], &[]);
+    let mut flight = FlightPlan::new(&mut at, false);
+    flight.ride(ms(0), &mut at, A, ms(0));
+    assert!(matches!(flight.next(ms(1), &mut at, true), Step::Wait(_)));
+    flight.raise(ms(2), &mut at);
+    assert_eq!(report(&at, A).inflight, 0);
+    flight.ride_over();
+    assert!(!flight.is_riding());
+    assert_eq!(flight.next(ms(3), &mut at, true), Step::Ask(A));
+    flight.ride(ms(3), &mut at, A, ms(3));
+    assert!(!flight.is_riding());
+    flight.answered(ms(4), &mut at, A, Answer::Missing);
+    assert_eq!(flight.next(ms(4), &mut at, true), Step::End);
+    // A source that was asked, or is not there, brings nothing.
+    flight.ride(ms(5), &mut at, A, ms(5));
+    flight.ride(ms(5), &mut at, B, ms(5));
+    assert!(!flight.is_riding());
+}
+
+/// Whether a request to `A` may bring other chunks, and go on for them, while `running` requests
+/// for prefetch run and `reads` reads wait. It has `places` places.
+fn carries(places: u32, running: u64, reads: u64) -> (bool, bool) {
+    let mut at = selector(&[A], &[(A, HydrationStrategy::Adaptive, Some(places))]);
+    for _ in 0..running {
+        at.begin(&A, true);
+    }
+    for number in 0..reads {
+        let turn = selector::Turn {
+            is_prefetch: false,
+            number,
+        };
+        at.wait_at(turn, [A].into());
+    }
+    assert!(at.may_carry(&A, false));
+    let may_carry = at.may_carry(&A, true);
+    let goes_on = at.carry(&A);
+    assert_eq!(report(&at, A).inflight, running + u64::from(goes_on));
+    if goes_on {
+        at.carried(ms(5), &A, ms(0), 3, None);
+        assert_eq!(report(&at, A).hits, 3);
+    }
+    assert_eq!(report(&at, A).inflight, running);
+    (may_carry, goes_on)
+}
+
+#[test]
+fn a_request_goes_on_for_other_chunks_only_at_a_place_that_no_read_wants() {
+    // One place is kept for reads, and those that wait get theirs first.
+    assert_eq!(carries(4, 2, 0), (true, true));
+    assert_eq!(carries(4, 3, 0), (false, false));
+    assert_eq!(carries(4, 0, 3), (true, true));
+    assert_eq!(carries(4, 0, 4), (true, false));
+    let mut at = selector(&[A], &[]);
+    assert!(!at.carry(&B) && !at.may_carry(&B, true));
+}
+
+/// Reads that `A` answers side by side.
+fn free_places(at: &mut Selector) -> u32 {
+    let mut open = Vec::new();
+    let mut count = 0;
+    loop {
+        let mut flight = FlightPlan::new(at, true);
+        let has_place = flight.next(ms(9), at, false) == Step::Ask(A);
+        open.push(flight);
+        if !has_place {
+            break;
+        }
+        count += 1;
+    }
+    for flight in &mut open {
+        flight.close(ms(9), at);
+    }
+    count
+}
+
+#[test]
+fn a_request_that_stops_early_counts_against_its_source() {
+    let mut at = selector(&[A], &[]);
+    let places = HYDRATION_SOURCE_CONCURRENCY_DEFAULT;
+    assert!(at.carry(&A));
+    at.carried(ms(9), &A, ms(1), 1, Some(Answer::Failed));
+    assert_eq!((report(&at, A).hits, report(&at, A).failures), (1, 1));
+    assert_eq!(free_places(&mut at), places);
+    // Whether it has brought everything or not, it is slow after as long as an attempt is.
+    let slow = HYDRATION_ATTEMPT_TIMEOUT_MS;
+    let mut began = 0;
+    for (lasted, answer, expected) in [
+        (slow - 1, None, places),
+        (slow, None, places / 2),
+        (3 * slow, Some(Answer::TimedOut), places / 4),
+    ] {
+        began += 10 * slow;
+        assert!(at.carry(&A));
+        at.carried(ms(began + lasted), &A, ms(began), 0, answer);
+        assert_eq!(free_places(&mut at), expected);
+        teach(&mut at, ms(9), A, 1, hit(1));
+    }
+    assert_eq!(report(&at, A).failures, 2);
+}

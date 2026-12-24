@@ -8,8 +8,9 @@ use space_core::{
     leases::{GitRefLockManager, HeldGitLock},
     limits::{GIT_LOCK_RENEW_SECONDS, GIT_LOCK_TTL_SECONDS, RECORD_PUT_TIMEOUT_SECONDS},
     model::{worker::WorkerLockAuthority, SpaceGrant},
-    ports::{Conditional, ObjectData, ObjectMeta, ObjectStore, PutCondition, StoredRecord},
-    progress::Progress,
+    ports::{
+        Conditional, ObjectData, ObjectMeta, ObjectStore, PutCondition, RangeParts, StoredRecord,
+    },
     Result, SpaceError,
 };
 use std::{
@@ -243,16 +244,13 @@ impl ObjectStore for LockedStore<'_> {
             .await
     }
 
-    async fn get_range_watched(
+    async fn get_range_parts(
         &self,
         key: &str,
         start: u64,
         end_inclusive: u64,
-        progress: &Progress,
-    ) -> Result<Option<Vec<u8>>> {
-        let read = self
-            .inner
-            .get_range_watched(key, start, end_inclusive, progress);
+    ) -> Result<Option<Box<dyn RangeParts>>> {
+        let read = self.inner.get_range_parts(key, start, end_inclusive);
         self.renewing(read).await
     }
 

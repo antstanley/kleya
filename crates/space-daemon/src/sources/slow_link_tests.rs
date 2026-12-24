@@ -8,7 +8,9 @@ use space_core::{
     merkle::build_file_entry,
     model::{KeyId, SpaceName},
     packlet::PackletBuilder,
-    ports::{Conditional, ObjectData, ObjectMeta, PutCondition, StoredRecord, SystemClock},
+    ports::{
+        Conditional, ObjectData, ObjectMeta, PutCondition, RangeParts, StoredRecord, SystemClock,
+    },
 };
 use space_nfs::{ColdReadPolicy, EncryptedLocalStore, Kept, SpaceVfs};
 use std::{
@@ -23,14 +25,35 @@ const FILE_BYTES: usize = 8 * 1_024 * 1_024;
 struct SlowLink {
     inner: InMemoryObjectStore,
     bits_per_second: u32,
-    running: AtomicU32,
+    running: Arc<AtomicU32>,
 }
 
-struct Share<'a>(&'a AtomicU32);
+/// The rest of a range that comes over the link.
+struct Trickle {
+    bytes: Vec<u8>,
+    bits_per_second: u32,
+    running: Arc<AtomicU32>,
+}
 
-impl Drop for Share<'_> {
+impl Drop for Trickle {
     fn drop(&mut self) {
-        self.0.fetch_sub(1, Ordering::SeqCst);
+        self.running.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+#[async_trait]
+impl RangeParts for Trickle {
+    async fn next(&mut self) -> Result<Option<Vec<u8>>> {
+        if self.bytes.is_empty() {
+            return Ok(None);
+        }
+        tokio::time::sleep(TICK).await;
+        let ticks_per_second = 1_000 / u32::try_from(TICK.as_millis()).unwrap();
+        let shares = self.running.load(Ordering::SeqCst);
+        let len = (self.bits_per_second / 8 / ticks_per_second / shares).max(1);
+        let len = usize::try_from(len).unwrap().min(self.bytes.len());
+        let behind = self.bytes.split_off(len);
+        Ok(Some(std::mem::replace(&mut self.bytes, behind)))
     }
 }
 
@@ -49,28 +72,25 @@ impl ObjectStore for SlowLink {
     }
 
     async fn get_range(&self, key: &str, start: u64, end: u64) -> Result<Option<Vec<u8>>> {
-        self.get_range_watched(key, start, end, &Progress::default())
-            .await
+        self.inner.get_range(key, start, end).await
     }
 
-    async fn get_range_watched(
+    async fn get_range_parts(
         &self,
         key: &str,
         start: u64,
         end: u64,
-        progress: &Progress,
-    ) -> Result<Option<Vec<u8>>> {
-        self.running.fetch_add(1, Ordering::SeqCst);
-        let _share = Share(&self.running);
-        let bytes = u32::try_from(end - start + 1).unwrap();
-        let mut left = f64::from(bytes) * 8.0;
-        while left > 0.0 {
-            tokio::time::sleep(TICK).await;
-            progress.advanced();
-            let shares = f64::from(self.running.load(Ordering::SeqCst));
-            left -= f64::from(self.bits_per_second) * TICK.as_secs_f64() / shares;
-        }
-        self.inner.get_range(key, start, end).await
+    ) -> Result<Option<Box<dyn RangeParts>>> {
+        let whole = self.inner.get_range(key, start, end).await?;
+        let parts = whole.map(|bytes| {
+            self.running.fetch_add(1, Ordering::SeqCst);
+            Trickle {
+                bytes,
+                bits_per_second: self.bits_per_second,
+                running: Arc::clone(&self.running),
+            }
+        });
+        Ok(parts.map(|parts| Box::new(parts) as Box<dyn RangeParts>))
     }
 
     async fn put(&self, key: &str, body: Vec<u8>, condition: PutCondition) -> Result<String> {
@@ -101,7 +121,7 @@ async fn a_large_file_is_copied_whole_over_a_slow_link() {
     let store = Arc::new(SlowLink {
         inner: InMemoryObjectStore::new(Arc::new(SystemClock)),
         bits_per_second: 1_000_000,
-        running: AtomicU32::new(0),
+        running: Arc::default(),
     });
     let mut builder = PackletBuilder::new();
     for (digest, chunk) in built.chunks {

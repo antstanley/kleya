@@ -15,9 +15,8 @@ use space_core::{
     limits::ACCESS_RECORD_BYTES_MAX,
     ports::{
         Conditional, ConditionalObject, ObjectData, ObjectMeta, ObjectStore, PutCondition,
-        StoredRecord,
+        RangeParts, StoredRecord,
     },
-    progress::Progress,
     RecordTimeReason, Result, SpaceError,
 };
 
@@ -231,6 +230,33 @@ fn service_error_code<E: aws_smithy_types::error::metadata::ProvideErrorMetadata
     }
 }
 
+/// The reply to a range request while it arrives.
+struct BodyParts {
+    body: ByteStream,
+    /// Bytes of the range that have not arrived.
+    left: u64,
+    key: String,
+}
+
+#[async_trait]
+impl RangeParts for BodyParts {
+    async fn next(&mut self) -> Result<Option<Vec<u8>>> {
+        while let Some(part) = self.body.next().await {
+            let part = part.map_err(|e| SpaceError::storage(S3_PROVIDER, e))?;
+            let Some(left) = self.left.checked_sub(part.len() as u64) else {
+                let key = &self.key;
+                let reason = format!("S3 Range GET '{key}' returned more than was asked for");
+                return Err(bad_response(reason));
+            };
+            self.left = left;
+            if !part.is_empty() {
+                return Ok(Some(part.to_vec()));
+            }
+        }
+        Ok(None)
+    }
+}
+
 #[async_trait]
 impl ObjectStore for S3ObjectStore {
     async fn get(&self, key: &str) -> Result<Option<ObjectData>> {
@@ -329,18 +355,23 @@ impl ObjectStore for S3ObjectStore {
         start: u64,
         end_inclusive: u64,
     ) -> Result<Option<Vec<u8>>> {
-        let nobody = Progress::default();
-        self.get_range_watched(key, start, end_inclusive, &nobody)
-            .await
+        let parts = self.get_range_parts(key, start, end_inclusive).await?;
+        let Some(mut parts) = parts else {
+            return Ok(None);
+        };
+        let mut bytes = Vec::new();
+        while let Some(part) = parts.next().await? {
+            bytes.extend_from_slice(&part);
+        }
+        Ok(Some(bytes))
     }
 
-    async fn get_range_watched(
+    async fn get_range_parts(
         &self,
         key: &str,
         start: u64,
         end_inclusive: u64,
-        progress: &Progress,
-    ) -> Result<Option<Vec<u8>>> {
+    ) -> Result<Option<Box<dyn RangeParts>>> {
         if end_inclusive < start {
             return Err(SpaceError::Validation {
                 reason: "Range end_inclusive must be >= start".into(),
@@ -349,26 +380,13 @@ impl ObjectStore for S3ObjectStore {
         let full_key = self.full_key(key)?;
         let range_hdr = format!("bytes={start}-{end_inclusive}");
         let request = self.client.get_object().bucket(&self.bucket).key(&full_key);
-        let Some(resp) = found(request.range(range_hdr).send().await)? else {
-            return Ok(None);
-        };
-        progress.advanced();
-        let max_expected = (end_inclusive - start).saturating_add(1);
-        let mut body = resp.body;
-        let mut bytes = Vec::new();
-        while let Some(part) = body.next().await {
-            bytes.extend_from_slice(&part.map_err(|e| SpaceError::storage(S3_PROVIDER, e))?);
-            progress.advanced();
-            if (bytes.len() as u64) > max_expected {
-                return Err(SpaceError::storage(
-                    S3_PROVIDER,
-                    std::io::Error::other(format!(
-                        "S3 Range GET '{key}' returned more than {max_expected} bytes"
-                    )),
-                ));
-            }
-        }
-        Ok(Some(bytes))
+        let found = found(request.range(range_hdr).send().await)?;
+        let parts = found.map(|resp| BodyParts {
+            body: resp.body,
+            left: (end_inclusive - start).saturating_add(1),
+            key: key.to_owned(),
+        });
+        Ok(parts.map(|parts| Box::new(parts) as Box<dyn RangeParts>))
     }
 
     async fn put(&self, key: &str, body: Vec<u8>, condition: PutCondition) -> Result<String> {

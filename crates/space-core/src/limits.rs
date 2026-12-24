@@ -230,6 +230,16 @@ pub const HYDRATION_FILE_INFLIGHT_MAX: usize = 16;
 pub const HYDRATION_PREFETCH_INFLIGHT_MAX: usize = 16;
 /// Chunks that wait or fly for prefetch alone. More are not queued, and are read when needed.
 pub const HYDRATION_PREFETCH_QUEUED_MAX: usize = 1_024;
+/// Most bytes that one request for several chunks covers (64 KiB), those between the chunks
+/// included. That is an ordinary chunk, so such a request does not hold up others any longer.
+pub const PACKED_READ_BYTES_MAX: usize = 65_536;
+/// Most bytes between two chunks of one packlet for one request to cover both (16 KiB). A line of
+/// 10 Mbit/s carries them in the time of a short round trip.
+pub const PACKED_READ_GAP_BYTES_MAX: usize = 16_384;
+/// Chunks that one request brings beside the one it was made for.
+pub const PACKED_READ_CHUNKS_MAX: usize = 64;
+/// Waiting chunks, the oldest first, that are looked at for one request.
+pub const PACKED_READ_CANDIDATES_MAX: usize = 256;
 /// Longest time in milliseconds for which an attempt to get a chunk from one source may bring
 /// nothing, with the opening of its stream. An attempt that lasts longer in total shows that the
 /// source is asked for too much at once, and a second source may be asked in any case.
@@ -346,6 +356,10 @@ const _: () = assert!(HYDRATION_PREFETCH_INFLIGHT_MAX < HYDRATION_INFLIGHT_CHUNK
 const _: () = assert!(HYDRATION_FILE_INFLIGHT_MAX < HYDRATION_INFLIGHT_CHUNKS_MAX);
 const _: () = assert!(HYDRATION_PREFETCH_INFLIGHT_MAX <= PREFETCH_MAX_FILES);
 const _: () = assert!(PREFETCH_MAX_FILES <= HYDRATION_PREFETCH_QUEUED_MAX);
+const _: () = assert!(PACKED_READ_GAP_BYTES_MAX < PACKED_READ_BYTES_MAX);
+const _: () = assert!(PACKED_READ_BYTES_MAX <= CHUNK_AVG_BYTES);
+const _: () = assert!(PACKED_READ_CHUNKS_MAX <= PACKED_READ_CANDIDATES_MAX);
+const _: () = assert!(PACKED_READ_CANDIDATES_MAX <= HYDRATION_PREFETCH_QUEUED_MAX);
 const _: () = assert!(HYDRATION_ATTEMPT_TIMEOUT_MS < COLD_READ_TIMEOUT_SECONDS * 1_000);
 const _: () = assert!(COLD_READ_TIMEOUT_SECONDS * 1_000 < HYDRATION_ATTEMPT_TOTAL_MS);
 const _: () = assert!(HYDRATION_EXPLORE_INTERVAL_UNKNOWN < HYDRATION_EXPLORE_INTERVAL);

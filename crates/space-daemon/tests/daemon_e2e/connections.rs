@@ -1,7 +1,21 @@
 //! Hosts of a Space that find each other through `peers/`, and what they read from each other.
 
 use super::*;
-use space_daemon::{limits::PEER_DIAL_TIMEOUT, selection::ChunkSource};
+use async_trait::async_trait;
+use space_core::{
+    crypto::{s3_keys, SpaceDomainKeys},
+    limits::HYDRATION_PREFETCH_INFLIGHT_MAX,
+    model::{ChunkSourceId, KeyId},
+    packlet::PackletBuilder,
+};
+use space_daemon::{
+    hydrate::PackletIndex,
+    limits::PEER_DIAL_TIMEOUT,
+    selection::{ChunkSource, Request},
+    sources::{MeshHydrator, PeerSource},
+};
+use space_nfs::{ChunkFlights, ChunkHydrator, ColdReadPolicy, EncryptedLocalStore, FetchIntent};
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 /// Longest wait for a connection, which is dialed right after an attach.
 pub(super) const PATIENCE: Duration = Duration::from_secs(20);
@@ -164,10 +178,88 @@ async fn a_session_that_is_no_longer_valid_leaves_open_whether_the_peer_has_a_ch
         matches!(refused, SpaceError::Unauthorized { .. }),
         "{refused}"
     );
-    let failed = ChunkSource::ask(peer.as_ref(), &digest, &Progress::default()).await;
+    let request = Request::single(ChunkSourceId::Peer(*peer.peer()));
+    let source = PeerSource::new(peer, Arc::default());
+    let failed = source.ask(&digest, &request).await;
     let failed = failed.unwrap_err();
     assert!(matches!(failed, SpaceError::Io(_)), "{failed}");
     assert!(failed.to_string().contains(&refused.to_string()));
+    a.stop().await;
+}
+
+/// Counts the chunks that flights ask `inner` for.
+struct Counted {
+    inner: MeshHydrator,
+    asked: AtomicUsize,
+}
+
+#[async_trait]
+impl ChunkHydrator for Counted {
+    async fn fetch_chunk(
+        &self,
+        digest: &Blake3Digest,
+        intent: &FetchIntent,
+    ) -> space_core::Result<Option<Vec<u8>>> {
+        self.asked.fetch_add(1, Ordering::SeqCst);
+        self.inner.fetch_chunk(digest, intent).await
+    }
+}
+
+/// Which chunks are small is known from the packlets in S3. The peer has them before that.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_peer_sends_many_small_chunks_for_one_request() {
+    const CHUNKS: usize = 4 * HYDRATION_PREFETCH_INFLIGHT_MAX;
+    let auth = SpaceAuthority::new("alpha", 0x37);
+    let store = Arc::new(InMemoryObjectStore::new(Arc::new(SystemClock)));
+    let (a, b) = (Host::start(&store).await, Host::start(&store).await);
+    a.attach(&auth).await;
+    b.attach(&auth).await;
+    b.dials(&[&a]).await;
+    let mut packlet = PackletBuilder::new();
+    let mut digests = Vec::new();
+    for number in 0..CHUNKS {
+        let content = format!("small chunk {number}").into_bytes();
+        let digest = a.daemon.daemon().publish_chunk(&content).unwrap();
+        packlet.push_chunk(digest, content).unwrap();
+        digests.push(digest);
+    }
+    let gone = b"not at the peer".to_vec();
+    digests.push(Blake3Digest::hash(&gone));
+    packlet.push_chunk(digests[CHUNKS], gone).unwrap();
+    let keys = SpaceDomainKeys::derive_from_master(&[2; 32], KeyId::FIRST);
+    let packlet = packlet.finish(&keys).unwrap();
+    let elsewhere = InMemoryObjectStore::new(Arc::new(SystemClock));
+    let key = s3_keys::packlet(&packlet.packlet_blake3);
+    let any = PutCondition::Unconditional;
+    elsewhere.put(&key, packlet.bytes, any).await.unwrap();
+    let index = Arc::new(PackletIndex::new());
+    let indexed = index.index_packlet(&elsewhere, &keys, &packlet.packlet_blake3);
+    assert_eq!(indexed.await.unwrap(), CHUNKS + 1);
+
+    let mesh = Arc::clone(b.daemon.daemon().mesh());
+    let hydrator = Arc::new(Counted {
+        inner: MeshHydrator::new(mesh, index),
+        asked: AtomicUsize::new(0),
+    });
+    let dir = tempfile::tempdir().unwrap();
+    let cache = EncryptedLocalStore::open(dir.path(), [3; 32], 1 << 30).unwrap();
+    let cache = Arc::new(cache);
+    let source = Arc::clone(&hydrator) as Arc<dyn ChunkHydrator>;
+    let flights = ChunkFlights::new(Arc::clone(&cache), source, ColdReadPolicy::default());
+    flights.prefetch(&digests);
+    wait_until(PATIENCE, || async { flights.is_empty() }).await;
+    let (last, others) = digests.split_last().unwrap();
+    for digest in others {
+        assert!(cache.get_cached_chunk(digest).unwrap().is_some());
+    }
+    assert!(cache.get_cached_chunk(last).unwrap().is_none());
+    // Those that came along have never asked for themselves.
+    let asked = hydrator.asked.load(Ordering::SeqCst);
+    assert!(asked < CHUNKS / 2, "{asked}");
+    let (_, sources, _) = hydrator.inner.status().await;
+    let at_peer = sources.iter().find(|at| at.source != ChunkSourceId::S3);
+    assert_eq!(at_peer.unwrap().hits, CHUNKS as u64);
+    b.stop().await;
     a.stop().await;
 }
 

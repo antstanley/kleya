@@ -10,7 +10,7 @@ use space_core::{
     limits::{
         COLD_READ_BACKOFF_MAX_MS, COLD_READ_BACKOFF_MIN_MS, COLD_READ_JUKEBOX_SECONDS,
         COLD_READ_TIMEOUT_SECONDS, HYDRATION_ATTEMPT_TIMEOUT_MS, HYDRATION_INFLIGHT_CHUNKS_MAX,
-        HYDRATION_PREFETCH_INFLIGHT_MAX, HYDRATION_PREFETCH_QUEUED_MAX,
+        HYDRATION_PREFETCH_INFLIGHT_MAX, HYDRATION_PREFETCH_QUEUED_MAX, PACKED_READ_CANDIDATES_MAX,
     },
     model::Blake3Digest,
     Result, SpaceError,
@@ -20,7 +20,7 @@ use std::{
     future::{poll_fn, Future},
     io,
     pin::Pin,
-    sync::{Arc, Mutex, MutexGuard, PoisonError},
+    sync::{Arc, Mutex, MutexGuard, PoisonError, Weak},
     task::Poll,
     time::Duration,
 };
@@ -30,6 +30,10 @@ use tokio::{
     time::Instant,
 };
 use tracing::{debug, warn};
+
+mod intent;
+use intent::Waiting;
+pub use intent::{Changes, FetchIntent, Rider};
 
 /// A chunk that nobody has asked for since this many times the cold-read timeout starts anew.
 const FORGET_COLD_AFTER_TIMEOUTS: u32 = 4;
@@ -72,46 +76,6 @@ pub struct OfflineChunkHydrator;
 impl ChunkHydrator for OfflineChunkHydrator {
     async fn fetch_chunk(&self, _: &Blake3Digest, _: &FetchIntent) -> Result<Option<Vec<u8>>> {
         Ok(None)
-    }
-}
-
-/// Whether somebody waits for a chunk now. Prefetch becomes foreground when a read joins it, also
-/// while the fetch runs, and never the other way round.
-#[derive(Debug, Clone)]
-pub struct FetchIntent(Arc<watch::Sender<bool>>);
-
-impl FetchIntent {
-    /// Intent of a read or a flush.
-    #[must_use]
-    pub fn foreground() -> Self {
-        Self(Arc::new(watch::channel(true).0))
-    }
-
-    /// Intent of a fetch that nobody waits for yet.
-    #[must_use]
-    pub fn prefetch() -> Self {
-        Self(Arc::new(watch::channel(false).0))
-    }
-
-    /// Make this, and every clone of it, a foreground intent.
-    pub fn raise(&self) {
-        self.0.send_if_modified(|foreground| {
-            let raised = !*foreground;
-            *foreground = true;
-            raised
-        });
-    }
-
-    /// Whether somebody waits for the chunk.
-    #[must_use]
-    pub fn is_foreground(&self) -> bool {
-        *self.0.borrow()
-    }
-
-    /// Wait until somebody does.
-    pub async fn raised(&self) {
-        // The sender is part of `self`, so this cannot fail.
-        let _ = self.0.subscribe().wait_for(|foreground| *foreground).await;
     }
 }
 
@@ -502,6 +466,24 @@ impl State {
     }
 }
 
+impl Waiting for Shared {
+    fn waiting(&self) -> Vec<Blake3Digest> {
+        let state = self.state();
+        let waiting = state.flights.iter();
+        let waiting = waiting.filter(|(_, entry)| entry.intent.is_waiting());
+        let mut waiting: Vec<_> = waiting.map(|(digest, at)| (at.number, *digest)).collect();
+        drop(state);
+        waiting.sort_unstable_by_key(|(number, _)| *number);
+        waiting.truncate(PACKED_READ_CANDIDATES_MAX);
+        waiting.into_iter().map(|(_, digest)| digest).collect()
+    }
+
+    fn intent(&self, digest: &Blake3Digest) -> Option<FetchIntent> {
+        let state = self.state();
+        state.flights.get(digest).map(|entry| entry.intent.clone())
+    }
+}
+
 impl Shared {
     fn state(&self) -> MutexGuard<'_, State> {
         lock(&self.state)
@@ -514,13 +496,15 @@ impl Shared {
         let number = state.next_number;
         let (sender, progress) = watch::channel(Progress::Queued);
         let aborted = Arc::new(Mutex::new(false));
+        let others: Weak<Self> = Arc::downgrade(shared);
         let flight = Flight {
             shared: Arc::clone(shared),
             digest: *digest,
             number,
-            intent: intent.clone(),
+            intent: intent.among(others),
             progress: sender,
             aborted: Arc::clone(&aborted),
+            _wanted: intent.changes(),
         };
         let entry = Entry {
             number,
@@ -588,10 +572,26 @@ struct Flight {
     intent: FetchIntent,
     progress: watch::Sender<Progress>,
     aborted: Arc<Mutex<bool>>,
+    /// Shows that the chunk is still wanted, from the moment on in which others see the flight.
+    _wanted: Changes,
 }
 
 impl Flight {
     async fn run(self) {
+        let (first, outcome) = tokio::select! {
+            biased;
+            // Verified by whoever has brought it.
+            bytes = self.intent.delivered() => {
+                self.keep(&bytes);
+                (Instant::now(), Outcome::Arrived(bytes))
+            }
+            ended = self.fetch() => ended,
+        };
+        self.end(first, outcome);
+    }
+
+    /// Ask for the chunk itself. Returns when its first flight began, too.
+    async fn fetch(&self) -> (Instant, Outcome) {
         let mut prefetch_place = self.prefetch_place().await;
         let places = Arc::clone(&self.shared.places);
         // The semaphores are never closed.
@@ -599,7 +599,7 @@ impl Flight {
         let first = self.begin();
         let limit = self.shared.policy.limit(first, Instant::now());
         if let Ok(Some(cached)) = self.shared.store.get_cached_chunk(&self.digest) {
-            return self.end(first, Outcome::Arrived(Arc::new(cached)));
+            return (first, Outcome::Arrived(Arc::new(cached)));
         }
         let hydrator = Arc::clone(&self.shared.hydrator);
         let mut fetch = hydrator.fetch_chunk(&self.digest, &self.intent);
@@ -625,16 +625,26 @@ impl Flight {
             Some(Err(err)) => Outcome::Failed(Arc::new(err)),
             None => Outcome::Failed(failed("no source answered in time")),
         };
-        self.end(first, outcome);
+        (first, outcome)
     }
 
-    /// Take one of the places for prefetch, or `None` as soon as somebody waits for the chunk.
+    /// Take one of the places for prefetch, or `None` as soon as somebody waits for the chunk. No
+    /// place is taken while the chunk comes along with the request of another flight.
     async fn prefetch_place(&self) -> Option<OwnedSemaphorePermit> {
-        let places = Arc::clone(&self.shared.prefetch_places);
-        tokio::select! {
-            biased;
-            () = self.intent.raised() => None,
-            place = places.acquire_owned() => place.ok(),
+        let mut changes = self.intent.changes();
+        loop {
+            let is_riding = self.intent.ride().is_some();
+            let places = Arc::clone(&self.shared.prefetch_places);
+            tokio::select! {
+                biased;
+                () = self.intent.raised() => return None,
+                place = places.acquire_owned(), if !is_riding => {
+                    if self.intent.ride().is_none() {
+                        return place.ok();
+                    }
+                }
+                () = changes.next() => {}
+            }
         }
     }
 

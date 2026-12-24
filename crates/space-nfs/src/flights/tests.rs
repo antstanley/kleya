@@ -635,6 +635,7 @@ async fn an_aborted_flight_does_not_store_what_it_has_received() {
         intent: FetchIntent::foreground(),
         progress,
         aborted: Arc::new(Mutex::new(true)),
+        _wanted: FetchIntent::foreground().changes(),
     };
     flight.keep(&chunk(1));
     assert!(!fixture.is_cached(1));
@@ -732,3 +733,5 @@ async fn work_runs_side_by_side_and_ends_in_order() {
     assert_eq!(failed.unwrap_err(), "three");
     assert_eq!(started.elapsed(), 7 * SECOND);
 }
+
+mod rides;
