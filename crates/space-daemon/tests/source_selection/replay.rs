@@ -220,7 +220,7 @@ impl Mount {
                 Err(Unavailable::NotYet) => {}
                 Err(reason) => {
                     self.failed.fetch_add(1, Ordering::Relaxed);
-                    eprintln!("failed after {:?}: {reason:?}", started.elapsed());
+                    println!("failed after {:?}: {reason:?}", started.elapsed());
                 }
             }
             tokio::time::sleep(CLIENT_REPEATS_AFTER).await;
