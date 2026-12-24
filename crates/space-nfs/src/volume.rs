@@ -62,7 +62,8 @@ fn is_full(kind: ErrorKind) -> bool {
 }
 
 /// Whether an operation failed because the volume, or the user's share of it, is full.
-pub(crate) fn is_out_of_space(err: &SpaceError) -> bool {
+#[must_use]
+pub fn is_out_of_space(err: &SpaceError) -> bool {
     matches!(err, SpaceError::Io(err) if is_full(err.kind()))
 }
 

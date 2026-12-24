@@ -120,6 +120,8 @@ pub enum NfsStat3 {
     NameTooLong = 63,
     /// Directory not empty.
     NotEmpty = 66,
+    /// Quota exceeded (too many claims of one workspace).
+    DQuot = 69,
     /// Invalid/stale filehandle.
     Stale = 70,
     /// Illegal NFS file handle.
@@ -308,6 +310,12 @@ pub struct WccData {
 }
 
 impl WccData {
+    /// Nothing is known about the object.
+    pub const NONE: Self = Self {
+        before: None,
+        after: None,
+    };
+
     /// Encode `wcc_data` (`pre_op_attr` + `post_op_attr`) into XDR.
     pub fn encode(&self, w: &mut XdrWriter) {
         match self.before {

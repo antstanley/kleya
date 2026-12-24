@@ -120,6 +120,16 @@ pub struct Followed {
 }
 
 impl Followed {
+    /// `state` as if it had been read from the store.
+    #[cfg(test)]
+    pub(crate) const fn for_tests(state: AccessState) -> Self {
+        Self {
+            state,
+            etag: None,
+            in_conflict: false,
+        }
+    }
+
     /// The record.
     #[must_use]
     pub const fn state(&self) -> &AccessState {

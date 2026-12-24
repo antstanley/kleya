@@ -55,6 +55,9 @@ impl Connection {
     /// only before it changes anything. So one that is given up here has changed nothing: with
     /// `NFS3ERR_JUKEBOX` if `NFS_COLD_RPCS_MAX` others wait already, or with `NFS3ERR_STALE` if
     /// the server stops or the client has gone meanwhile.
+    ///
+    /// A change in `shared/claims/` is the exception: the store decides it, and that goes on
+    /// without the call. The client repeats the call and gets the outcome of the first one.
     pub(crate) async fn run(
         &self,
         ctx: &ServerCtx,

@@ -269,7 +269,7 @@ kleya space ws list work
 Inside `~/space/work/`:
 - `ws/main/` is your exclusively leased working tree (`jj` workspace and/or `git` worktree). Paths inside `ws/<ws>/` matching `.spaceignore` (such as `target/`, `node_modules/`, `*.local`, `.env.local`) stay strictly host-local (Slice 4) and are never uploaded.
 - `artifacts/` is a publish-once content-addressed artifact store (`kleya space artifact publish/list/get`).
-- `shared/` holds coordinated cross-host files.
+- `shared/claims/` lets agents on several hosts [claim tasks](spaces.md#claiming-tasks-in-sharedclaims), so that no two do the same one. Other files in `shared/` stay on the host.
 
 ### Attach the Space to a remote Node
 

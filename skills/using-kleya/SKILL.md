@@ -111,7 +111,7 @@ kleya terminate <handle>   # interactive confirm on stderr; unmounts its Spaces 
 
 Exit `10` from `kleya terminate --yes` means that the Node still runs and that edits in the Spaces named on stderr may not be stored. Report those Spaces and the reasons. **Never add `--discard-unflushed` unless the user accepts the loss of those edits in this turn.**
 
-`repo/`, `artifacts/` and `shared/` of a Space are never uploaded. Before terminating a Node, make sure that commits made there are pushed to a Git remote. `kleya terminate` names such data on stderr but does not stop for it.
+`repo/`, `artifacts/` and `shared/` of a Space, except `shared/claims/`, are never uploaded. Before terminating a Node, make sure that commits made there are pushed to a Git remote. `kleya terminate` names such data on stderr but does not stop for it.
 
 ## Space workflows
 
@@ -147,6 +147,10 @@ kleya space creds revoke work --node dev
 
 # Verify unattended hybrid PQ commit signatures
 kleya space verify-commit work HEAD --json
+
+# Claim a task that agents on other hosts could also take: exactly one of them succeeds
+(set -o noclobber; echo agent-1 > ~/space/work/shared/claims/issue-42)
+rm ~/space/work/shared/claims/issue-42   # when it is done or given up
 
 # Reclaim S3 objects that nothing has referenced for 24 hours, and cleanly unmount
 kleya space gc work --dry-run

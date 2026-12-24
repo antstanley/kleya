@@ -157,7 +157,7 @@ Inside a mounted Space (for example `~/space/work/`), every path routes determin
 | Path | Consistency slice | Behavior |
 |---|---|---|
 | `repo/.git/objects/`, `repo/.jj/repo/{store,op_store,index}/`, `artifacts/` | **Slice 1 — Union-CAS** | Append-only content-addressed objects (FastCDC 16–256 KiB chunks, 64 KiB average, bundled into 8–16 MiB `.spack` packlets, files up to 512 bytes inline). `artifacts/` is publish-once and read-only once committed. |
-| `repo/.git/refs/`, `repo/.git/packed-refs`, `repo/.jj/repo/op_heads/`, `shared/`, `repo/.git/kleya-space/allowed_signers` | **Slice 2 — Coordinated** | Strongly coordinated metadata. Git `.lock` creation under `repo/.git/refs/` or `packed-refs.lock` acquires `refs/git_lock.sealed` (15s TTL). `shared/` fails closed on offline exclusive claims. `allowed_signers` is a virtual read-only OpenSSH signers file. |
+| `repo/.git/refs/`, `repo/.git/packed-refs`, `repo/.jj/repo/op_heads/`, `shared/`, `repo/.git/kleya-space/allowed_signers` | **Slice 2 — Coordinated** | Strongly coordinated metadata. Git `.lock` creation under `repo/.git/refs/` or `packed-refs.lock` acquires `refs/git_lock.sealed` (15s TTL). Files in `shared/claims/` are [claims](#claiming-tasks-in-sharedclaims), which the bucket decides for all hosts. The rest of `shared/` refuses to create exclusively, rename and remove while offline. `allowed_signers` is a virtual read-only OpenSSH signers file. |
 | `ws/<ws>/...`, `repo/.git/worktrees/<ws>/...` | **Slice 3 — Leased workspace** | Single-writer checkout governed by an exclusive `WorkspaceLease` with monotonically increasing `epoch`. Edits are [stored in the bucket](#when-edits-are-stored) in the background, as encrypted snapshots and `.spack` uploads. |
 | `.spaceignore` matches inside `ws/<ws>/` | **Slice 4 — Local scratch** | Strictly host-local NVMe storage; never uploaded to S3 or replicated to peers. (Top-level paths outside `repo/`, `ws/`, `artifacts/`, and `shared/` are read-only.) |
 
@@ -236,7 +236,42 @@ kleya space artifact list work --json
 kleya space artifact get work ci/pr-42/coverage.tar.zst ./coverage.tar.zst
 ```
 
-Files under `<mountpoint>/shared/` use Slice 2 coordinated semantics for small cross-host coordination artifacts (fail-closed when offline).
+Files under `<mountpoint>/shared/` [stay on the host](#what-stays-on-a-host) that wrote them, except those in `shared/claims/`.
+
+### Claiming tasks in `shared/claims/`
+
+**To keep two agents from working on the same task, let each create a file for it in `shared/claims/` before it begins.** The bucket decides who is first, so of several hosts exactly one succeeds, and the others get `File exists`. These three ways work:
+
+```bash
+# In bash or zsh
+cd ~/space/work
+if (set -o noclobber; echo "agent-1" > shared/claims/issue-42) 2> /dev/null; then
+  echo "issue-42 is mine"
+fi
+
+# When the task is done or given up
+rm shared/claims/issue-42
+```
+
+```python
+try:
+    with open("shared/claims/issue-42", "x") as claim:
+        claim.write("agent-1\n")
+except FileExistsError:
+    print("someone else has it")
+```
+
+In other languages, open the file with `O_CREAT | O_EXCL`. Do not look whether the file exists and then write it, and do not create it with `touch`: neither tells you whether you were first.
+
+**Any other error means that you do not have the claim**, for example `Input/output error` if the bucket does not answer within 10 seconds or you are offline. If such an attempt did reach the bucket, the host releases the claim by itself once it has a connection again. Try again later.
+
+- **A claim lasts until you remove the file or the host's grant ends**, whichever is first. It also ends when the host is [revoked](#removing-a-member). If work takes longer than the grant, attach the Space again before the grant expires: the host then renews its claims. The claims of a Node that is gone become free by themselves when its grant ends.
+- **Other hosts see within about 30 seconds that a claim was made or released.** A claim that you make is checked with the bucket at once, so two hosts never both succeed. A name that another host has just released can still give `File exists` for that time, so try again.
+- A host that is limited to workspaces can change and remove the claims of its own workspaces only. One with access to the whole Space, such as your own machine, can remove any claim, for example that of an agent that has failed.
+- Names have up to 128 letters, digits, `.`, `_` and `-`, and do not begin with `.` or `-`. The content has at most 4,096 bytes; a program learns that it is too long when it closes the file. A host can hold 64 claims at once for one workspace, and further ones fail with `Disk quota exceeded`. Subdirectories, links and renames are refused.
+- Close a claim before you remove it. The system renames a file that is still open instead of removing it, which is refused with `Operation not permitted`.
+
+**Claims coordinate agents that keep to them. They protect nothing.** Whoever has access to the bucket can delete or replace a claim. Give an action that cannot be undone, such as a deployment, a safeguard of its own.
 
 ## Attaching Spaces to remote Nodes
 
@@ -507,7 +542,7 @@ All objects must have been copied within seven days. S3 replication keeps the or
 # Preview unreachable S3 snapshots and .spack packlets without deleting anything
 kleya space gc work --dry-run
 
-# Reclaim S3 objects that nothing has referenced for 24 hours
+# Reclaim S3 objects that nothing has referenced for 24 hours, and claims that ended long ago
 kleya space gc work
 
 # Flush dirty snapshots, release S3 leases, and unmount
@@ -528,7 +563,7 @@ kleya space daemon status work
 kleya space daemon stop work
 ```
 
-You can run `gc` while workspaces are in use. It keeps every object that is less than 24 hours old, so space is not freed at once; `retained_recent` in its output counts them. One run may take up to four hours.
+You can run `gc` while workspaces are in use. It keeps every object that is less than 24 hours old, so space is not freed at once; `retained_recent` in its output counts them. [Claims](#claiming-tasks-in-sharedclaims) that have ended are deleted once their record is 30 days old, and `expired_claims` counts those. One run may take up to four hours.
 
 If a stored record or snapshot cannot be read or accepted, `gc` stops with exit `74` and deletes nothing more. So does `--dry-run`. Run [`kleya space recover`](#checking-and-repairing-stored-records) to see what fails.
 
@@ -550,7 +585,7 @@ Edits are [stored in the bucket](#when-edits-are-stored) soon after you make the
 
 `kleya space status work` shows each workspace as `clean`, `pending`, `flushing`, `failing`, `paused`, `fenced` or `suspended`, with the number and size of files that are not stored. Without a running daemon it says whether a store is kept and whether that may have edits that are stored nowhere else.
 
-**`repo/`, `artifacts/` and `shared/` are never uploaded.** Only the files of workspaces are. Commits therefore exist only on the host where you made them until you push them to a Git remote. If you have written to one of these directories, the local store is kept after every unmount, `status` lists them as `unpublished`, and `ws release` warns about `repo/`. `kleya terminate` names them, because they are lost with the Node.
+**`repo/`, `artifacts/` and `shared/` are never uploaded, except [`shared/claims/`](#claiming-tasks-in-sharedclaims).** Only the files of workspaces are. Commits therefore exist only on the host where you made them until you push them to a Git remote. If you have written to one of these directories, the local store is kept after every unmount, `status` lists them as `unpublished`, and `ws release` warns about `repo/`. `kleya terminate` names them, because they are lost with the Node.
 
 **To delete a store**, run `kleya space unmount work --discard`. It stores what it can, says what would be lost and asks. It deletes the quarantine and the local commits in `repo/` as well, so rescue and push them first. Apart from terminating a Node, nothing else deletes edits that are stored nowhere else.
 

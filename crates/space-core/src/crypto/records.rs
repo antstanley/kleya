@@ -1,6 +1,6 @@
 //! Domain-separated hybrid signing and full authority-chain verification for all
 //! Space control records (`SpaceManifest`, `SpaceGrant`, `PeerPresence`, `WorkspaceLease`,
-//! `SliceRoot`, `OpHeadRecord`, `SnapshotHeader`, `CommitSigningCert`, `CommitAttestation`,
+//! `SliceRoot`, `OpHeadRecord`, `ClaimRecord`, `SnapshotHeader`, `CommitSigningCert`, `CommitAttestation`,
 //! `GitRefLock`, `QuarantineRecord`).
 
 use crate::{
@@ -14,11 +14,11 @@ use crate::{
     error::{RecordTimeReason, Result, SpaceError},
     limits::KEY_GENERATIONS_MAX,
     model::{
-        records::validate_store_copies, AuthorIdentity, Blake3Digest, CommitAttestation,
-        CommitSigningCert, CommitVcs, GitRefLock, GrantRole, HybridSigningPublicKey,
-        IrohEndpointId, KeyId, LeaseMode, OpHeadRecord, OpId, PeerPresence, QuarantineRecord,
-        SiteLabel, SliceKind, SliceRoot, SnapshotHeader, SpaceGrant, SpaceId, SpaceManifest,
-        SpaceName, StoreCopyWindow, VcsMode, WorkspaceLease, WorkspaceName,
+        records::validate_store_copies, AuthorIdentity, Blake3Digest, ClaimName, ClaimRecord,
+        ClaimState, CommitAttestation, CommitSigningCert, CommitVcs, GitRefLock, GrantRole,
+        HybridSigningPublicKey, IrohEndpointId, KeyId, LeaseMode, OpHeadRecord, OpId, PeerPresence,
+        QuarantineRecord, SiteLabel, SliceKind, SliceRoot, SnapshotHeader, SpaceGrant, SpaceId,
+        SpaceManifest, SpaceName, StoreCopyWindow, VcsMode, WorkspaceLease, WorkspaceName,
     },
     record_time::RecordTime,
 };
@@ -854,6 +854,109 @@ pub fn verify_op_head_record(
     verify_hybrid_signature(
         &record.signer_public_key,
         "op-head",
+        &payload,
+        &record.signature,
+    )
+}
+
+// --- ClaimRecord ---
+
+#[derive(Serialize)]
+struct ClaimRecordBody<'a> {
+    space_id: &'a SpaceId,
+    name: &'a ClaimName,
+    workspace: Option<&'a WorkspaceName>,
+    state: ClaimState,
+    content_b64: &'a str,
+    claimed_at: u64,
+    author_endpoint: &'a IrohEndpointId,
+    signer_public_key: &'a HybridSigningPublicKey,
+    grant: &'a SpaceGrant,
+}
+
+/// Sign a [`ClaimRecord`] of the member of `grant`.
+#[allow(clippy::too_many_arguments)] // One argument per field of the record.
+pub fn sign_claim_record(
+    signer: &HybridSigningKeyPair,
+    space_id: SpaceId,
+    name: ClaimName,
+    workspace: Option<WorkspaceName>,
+    state: ClaimState,
+    content: &[u8],
+    claimed_at: u64,
+    grant: SpaceGrant,
+) -> Result<ClaimRecord> {
+    let signer_public_key = signer.public_key().clone();
+    let (content_b64, author_endpoint) = (B64.encode(content), grant.member);
+    let payload = canonical_cbor(&ClaimRecordBody {
+        space_id: &space_id,
+        name: &name,
+        workspace: workspace.as_ref(),
+        state,
+        content_b64: &content_b64,
+        claimed_at,
+        author_endpoint: &author_endpoint,
+        signer_public_key: &signer_public_key,
+        grant: &grant,
+    })?;
+    let signature = signer.sign_record("claim", &payload)?;
+    Ok(ClaimRecord {
+        space_id,
+        name,
+        workspace,
+        state,
+        content_b64,
+        claimed_at,
+        author_endpoint,
+        signer_public_key,
+        grant,
+        signature,
+    })
+}
+
+/// Verify a [`ClaimRecord`]'s content, writer authority and hybrid signature.
+pub fn verify_claim_record(
+    record: &ClaimRecord,
+    expected_space_id: &SpaceId,
+    root_public_key: &HybridSigningPublicKey,
+    access: &Revocations,
+    time: &RecordTime,
+) -> Result<()> {
+    if record.space_id != *expected_space_id {
+        return Err(SpaceError::Unauthorized {
+            reason: "ClaimRecord space_id mismatch".into(),
+        });
+    }
+    record.content()?;
+    time.check_record(record.claimed_at)?;
+    let workspace = record.workspace.as_ref();
+    verify_member_authority(
+        expected_space_id,
+        root_public_key,
+        &RecordClaim {
+            key: time.key(),
+            signer_public_key: &record.signer_public_key,
+            grant: Some(&record.grant),
+            member: Some(&record.author_endpoint),
+            scope: workspace.map_or(RecordScope::Shared, RecordScope::Workspace),
+            record_time: record.claimed_at,
+            revoked: Some((access, time)),
+        },
+    )?;
+    let payload = canonical_cbor(&ClaimRecordBody {
+        space_id: &record.space_id,
+        name: &record.name,
+        workspace,
+        state: record.state,
+        content_b64: &record.content_b64,
+        claimed_at: record.claimed_at,
+        author_endpoint: &record.author_endpoint,
+        signer_public_key: &record.signer_public_key,
+        grant: &record.grant,
+    })?;
+    verify_hybrid_signature(
+        &record.signer_public_key,
+        "claim",
         &payload,
         &record.signature,
     )

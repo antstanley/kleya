@@ -7,7 +7,8 @@ use crate::{
         AEAD_KEY_BYTES, AEAD_NONCE_BYTES, AEAD_SALT_BYTES, KEY_ID_BYTES, ML_KEM_768_SS_BYTES,
     },
     model::{
-        Blake3Digest, EndpointToken, IrohEndpointId, KeyId, OpId, SliceKind, SpaceId, WorkspaceName,
+        Blake3Digest, ClaimName, EndpointToken, IrohEndpointId, KeyId, OpId, SliceKind, SpaceId,
+        WorkspaceName,
     },
 };
 use serde::{Deserialize, Serialize};
@@ -241,7 +242,8 @@ pub fn frame_nonce(counter: u64) -> [u8; AEAD_NONCE_BYTES] {
 /// Canonical S3 object-key builders applying `k_name` anonymization to all identifying tokens.
 pub mod s3_keys {
     use super::{
-        Blake3Digest, IrohEndpointId, KeyId, OpId, SliceKind, SpaceDomainKeys, WorkspaceName,
+        Blake3Digest, ClaimName, IrohEndpointId, KeyId, OpId, SliceKind, SpaceDomainKeys,
+        WorkspaceName,
     };
 
     /// Prefix of the presence records.
@@ -306,6 +308,16 @@ pub mod s3_keys {
     pub fn op_head(keys: &SpaceDomainKeys, op_id: &OpId) -> String {
         let mac = keys.anonymize_token(op_id.as_str());
         format!("refs/op_heads/{mac}.sealed")
+    }
+
+    /// Prefix of the claim records.
+    pub const CLAIMS_PREFIX: &str = "refs/claims/";
+
+    /// `refs/claims/<claim_mac>.sealed`
+    #[must_use]
+    pub fn claim(keys: &SpaceDomainKeys, name: &ClaimName) -> String {
+        let mac = keys.anonymize_token(&format!("claim\0{name}"));
+        format!("{CLAIMS_PREFIX}{mac}.sealed")
     }
 
     /// `refs/git_lock.sealed`

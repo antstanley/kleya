@@ -159,7 +159,7 @@ Asks on stderr, unmounts the Spaces on the Node, terminates it through the compu
 | `--yes` | Off | Do not ask whether to terminate this Node |
 | `--discard-unflushed` | Off | Terminate even if edits on the Node may not be stored |
 
-Data in `repo/`, `artifacts/` and `shared/` is [never uploaded](spaces.md#what-stays-on-a-host). `kleya` names it on stderr and goes on, so push your commits first.
+Data in `repo/`, `artifacts/` and `shared/`, apart from `shared/claims/`, is [never uploaded](spaces.md#what-stays-on-a-host). `kleya` names it on stderr and goes on, so push your commits first.
 
 If a Space does not confirm within 35 seconds that its edits are stored, `kleya` names it with the reason and asks a second time, also with `--yes`. This includes a Space whose daemon crashed or was restarted with unstored edits: attach it again, and then unmount it. It also includes a Space with edits in [quarantine](spaces.md#epoch-fencing-exitcode75--wsquarantine), which only the Node can show: copy what you need first. A Node that is offline or revoked cannot confirm anything, so every Space configured on this host is then named. No answer within 60 seconds means no.
 
@@ -524,13 +524,13 @@ Fetches the leased workspace's scoped credential and commit-signing environment 
 kleya space gc <NAME> [--dry-run]
 ```
 
-Scans S3 via `kleya-spaced worker` to report (`--dry-run`) or delete snapshots and `.spack` packlets that nothing references and that the store has held for at least 24 hours. It is safe while workspaces are in use. Prints one line:
+Scans S3 via `kleya-spaced worker` to report (`--dry-run`) or delete snapshots and `.spack` packlets that nothing references and that the store has held for at least 24 hours, and records of [claims](spaces.md#claiming-tasks-in-sharedclaims) that have ended and are at least 30 days old. It is safe while workspaces are in use. Prints one line:
 
 ```text
-gc dry_run=false unreferenced_snapshots=3 unreferenced_packlets=5 retained_recent=12 deleted=8
+gc dry_run=false unreferenced_snapshots=3 unreferenced_packlets=5 retained_recent=12 expired_claims=2 deleted=10
 ```
 
-`retained_recent` counts the snapshots and packlets that are too young to be considered. One run is limited to four hours.
+`retained_recent` counts the snapshots and packlets that are too young to be considered. `expired_claims` counts the claim records. One run is limited to four hours.
 
 If a stored record, snapshot or packlet header cannot be read or accepted, `gc` stops with exit `74`, names the object and says how many it had deleted. `--dry-run` stops for the same reasons. See [Troubleshooting](troubleshooting.md#garbage-collection-stopped).
 

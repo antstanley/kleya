@@ -29,6 +29,7 @@ pub struct RunningDaemon {
     heartbeat_task: JoinHandle<()>,
     flush_task: Option<JoinHandle<()>>,
     reclaim_task: JoinHandle<()>,
+    claims_task: JoinHandle<()>,
     instance_lock: Flock<File>,
 }
 
@@ -74,6 +75,7 @@ impl RunningDaemon {
             let _ = flush_task.await;
         }
         let _ = self.reclaim_task.await;
+        let _ = self.claims_task.await;
         self.daemon.stop_heartbeats();
         let _ = self.heartbeat_task.await;
         let res = self.daemon.shutdown_cleanup().await;
@@ -166,10 +168,13 @@ pub fn start(options: DaemonOptions, shutdown: CancellationToken) -> Result<Runn
     let ipc_task = spawn_ipc_server(listener, Arc::clone(&daemon), shutdown.clone());
     let expiry_task = spawn_grant_expiry_watcher(Arc::clone(&daemon), shutdown.clone());
     let access_task = spawn_access_poll(Arc::clone(&daemon), shutdown.clone());
-    let heartbeat_task = if on_request {
-        tokio::spawn(async {})
+    let (heartbeat_task, claims_task) = if on_request {
+        (tokio::spawn(async {}), tokio::spawn(async {}))
     } else {
-        tokio::spawn(Arc::clone(&daemon).run_heartbeats())
+        (
+            tokio::spawn(Arc::clone(&daemon).run_heartbeats()),
+            tokio::spawn(Arc::clone(&daemon).follow_claims(shutdown.clone())),
+        )
     };
     let flushing = flushes_in_background.then(|| Arc::clone(&daemon));
     let flushing = flushing.map(|daemon| daemon.flush_in_background(shutdown.clone()));
@@ -187,6 +192,7 @@ pub fn start(options: DaemonOptions, shutdown: CancellationToken) -> Result<Runn
         heartbeat_task,
         flush_task,
         reclaim_task,
+        claims_task,
         instance_lock,
     })
 }

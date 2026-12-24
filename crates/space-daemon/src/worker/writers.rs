@@ -13,7 +13,7 @@ use space_core::{
     authority::RecordAuthority,
     crypto::s3_keys,
     limits::{ACCESS_WRITINGS_MAX, RECOVER_READS_MAX},
-    model::{IrohEndpointId, KeyId, SpaceGrant, UnprovenWriter},
+    model::{ClaimState, IrohEndpointId, KeyId, SpaceGrant, UnprovenWriter},
     ports::{ObjectStore, StoredRecord},
     Result, SpaceError,
 };
@@ -135,7 +135,7 @@ impl Writers {
 /// Accept one record. `None` if the root key signed it, or if nobody goes by its signer.
 ///
 /// A commit attestation counts through its certificate, which is judged itself. The manifest is
-/// the owner's, and a Git lock ages in seconds.
+/// the owner's, a Git lock ages in seconds, and a released claim claims nothing.
 fn judge(
     authority: &RecordAuthority<'_>,
     key: String,
@@ -147,6 +147,10 @@ fn judge(
         "roots" => authority.slice_root(&key, stored)?.into_record().grant,
         "quarantine" => authority.quarantine(&key, stored)?.into_record().grant,
         "refs/op_heads" => authority.op_head(&key, stored)?.into_record().grant,
+        "refs/claims" => {
+            let claim = authority.claim(&key, stored)?.into_record();
+            (claim.state == ClaimState::Held).then_some(claim.grant)
+        }
         "commits/certs" => authority.commit_cert(&key, stored)?.into_record().grant,
         "peers" => authority.peer_presence(&key, stored)?.into_record().grant,
         _ if key == s3_keys::git_refs_snap() => authority.git_refs(stored)?.header.grant,

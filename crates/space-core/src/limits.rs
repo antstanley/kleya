@@ -130,6 +130,23 @@ pub const GC_RETENTION_SECONDS: u64 = 86_400;
 /// Lifetime of the `SpaceGrant` minted for one run of `gc` or of a `recover --ws` repair, which
 /// bounds the run, in seconds (4 h).
 pub const GC_GRANT_TTL_SECONDS: u64 = 14_400;
+/// Limit on one operation in `shared/` that the store decides, in seconds.
+pub const CLAIM_TIMEOUT_SECONDS: u64 = 10;
+/// Longest `ClaimName` in bytes.
+pub const CLAIM_NAME_BYTES_MAX: usize = 128;
+/// Largest content of one claim in bytes.
+pub const CLAIM_BYTES_MAX: usize = 4_096;
+/// Largest object that is read as a claim record, in bytes (128 KiB).
+pub const CLAIM_RECORD_BYTES_MAX: u64 = 131_072;
+/// Claims that a daemon holds at once for one workspace.
+pub const CLAIMS_PER_WORKSPACE_MAX: usize = 64;
+/// Age at which garbage collection deletes a claim that no longer counts, in seconds (30 days).
+pub const CLAIM_RETENTION_SECONDS: u64 = 2_592_000;
+/// Age from which a claim record is replaced only under `refs/git_lock.sealed`, in seconds
+/// (29 days).
+pub const CLAIM_REUSE_LOCK_SECONDS: u64 = 2_505_600;
+/// Interval at which a host looks for changes that others have made to shared data, in seconds.
+pub const SHARED_POLL_SECONDS: u64 = 30;
 /// Packlet headers that `kleya space gc` or `kleya space recover` reads at the same time.
 pub const RECOVER_READS_MAX: usize = 32;
 /// Maximum number of lost files listed by one `kleya space recover --ws`.
@@ -345,6 +362,13 @@ const _: () = assert!(RECORD_TIME_SKEW_SECONDS < STORE_COPY_WINDOW_SECONDS_MAX);
 const _: () = assert!(3 * GIT_LOCK_RENEW_SECONDS <= GIT_LOCK_TTL_SECONDS);
 // What a flush has uploaded is still recent long after its lease names it.
 const _: () = assert!(4 * FLUSH_COMMIT_SECONDS_MAX <= GC_RETENTION_SECONDS);
+// An operation that replaces an old claim ends before its lock does.
+const _: () = assert!(CLAIM_TIMEOUT_SECONDS < GIT_LOCK_TTL_SECONDS);
+// Whoever finds a claim too young for the lock has replaced it long before it may be deleted.
+const _: () = assert!(CLAIM_REUSE_LOCK_SECONDS + GC_RETENTION_SECONDS <= CLAIM_RETENTION_SECONDS);
+const _: () = assert!(CLAIM_TIMEOUT_SECONDS < SHARED_POLL_SECONDS);
+// The content is stored as base64, next to a grant and signatures.
+const _: () = assert!(2 * (CLAIM_BYTES_MAX as u64) < CLAIM_RECORD_BYTES_MAX);
 const _: () = assert!(LEASE_MARKS_MAX * LEASE_MARK_ENTRY_BYTES_MAX <= LEASE_MARKS_BYTES_MAX);
 const _: () = assert!(LOCAL_EXTENT_BYTES == SINGLE_CHUNK_BYTES_MAX);
 const _: () = assert!(FILE_BYTES_MAX.is_multiple_of(LOCAL_EXTENT_BYTES as u64));

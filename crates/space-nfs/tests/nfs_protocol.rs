@@ -510,7 +510,7 @@ async fn a_listing_misses_nothing_when_entries_go_while_it_is_read() {
         for entry in page {
             assert!(seen.insert(entry.name.clone()), "{} came twice", entry.name);
             if !entry.name.starts_with('.') {
-                vfs.remove(ws, &entry.name).unwrap();
+                vfs.remove(ws, &entry.name).await.unwrap();
             }
         }
     }

@@ -200,7 +200,7 @@ async fn a_file_that_is_deleted_meanwhile_leaves_nothing() {
         while extents(&vfs) < 2 {
             tokio::task::yield_now().await;
         }
-        let _ = vfs.remove(dir, "a").unwrap();
+        let _ = vfs.remove(dir, "a").await.unwrap();
         waiting.go_on.notify_one();
     };
     let (stored, ()) = tokio::join!(vfs.store_content(file), remove);

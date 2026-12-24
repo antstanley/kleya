@@ -6,6 +6,7 @@ use crate::{
     access::{saved_access_path, AccessFollower},
     attestations::{journal, upload_journal, PendingAttestation},
     bus::{query_host, query_host_endpoint, KleyadSockets},
+    claims::Claims,
     content::ContentStore,
     hydrate::PackletIndex,
     lease_watch::LeaseWatch,
@@ -320,7 +321,9 @@ pub struct SpaceDaemon {
     hydrator: Arc<MeshHydrator>,
     peers: PeerConnector,
     /// The access record as this host follows it. Survives re-attachment.
-    access: AccessFollower,
+    access: Arc<AccessFollower>,
+    /// The files in `shared/claims/`.
+    claims: Arc<Claims>,
     /// The held leases as heartbeats and writes see them.
     leases: Arc<LeaseWatch>,
     /// Survives re-attachment, so that commit signing always has a sample to estimate from.
@@ -352,10 +355,19 @@ impl SpaceDaemon {
             Arc::clone(&mesh),
             Arc::clone(&packlet_index),
         ));
-        let access = AccessFollower::new(saved_access_path(&options.state_dir, &options.space));
+        let access = saved_access_path(&options.state_dir, &options.space);
+        let access = Arc::new(AccessFollower::new(access));
         let store_dir = StoreDir::new(&options.state_dir, &options.space);
         let leases = Arc::new(LeaseWatch::new(Arc::clone(&options.clock)));
+        let store_clock = Arc::new(StoreClock::default());
+        let claims = Claims::new(
+            Arc::clone(&options.clock),
+            Arc::clone(&store_clock),
+            Arc::clone(&access),
+            Arc::clone(&leases),
+        );
         Ok(Arc::new(Self {
+            claims,
             leases,
             store_dir,
             options,
@@ -367,7 +379,7 @@ impl SpaceDaemon {
             packlet_index,
             hydrator,
             access,
-            store_clock: Arc::new(StoreClock::default()),
+            store_clock,
             flushes: Flushes::default(),
             teardown: Mutex::new(()),
             state: Mutex::new(DaemonState::default()),

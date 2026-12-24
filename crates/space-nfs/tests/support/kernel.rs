@@ -120,11 +120,16 @@ pub struct MountGuard {
 
 impl MountGuard {
     pub fn new(mountpoint: &Path) -> Self {
+        Self::with_limit(mountpoint, TEST_LIMIT)
+    }
+
+    /// For a test that may take until `limit`.
+    pub fn with_limit(mountpoint: &Path, limit: Duration) -> Self {
         let (finished, watched) = mpsc::channel::<()>();
         let watched_mountpoint = mountpoint.to_path_buf();
         std::thread::spawn(move || {
-            if watched.recv_timeout(TEST_LIMIT) == Err(RecvTimeoutError::Timeout) {
-                eprintln!("the test did not end within {TEST_LIMIT:?}");
+            if watched.recv_timeout(limit) == Err(RecvTimeoutError::Timeout) {
+                eprintln!("the test did not end within {limit:?}");
                 show_mounts();
                 force_unmount(&watched_mountpoint);
                 std::process::exit(101);

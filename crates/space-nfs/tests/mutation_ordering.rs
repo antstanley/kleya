@@ -404,7 +404,7 @@ async fn an_inode_that_is_still_there_vouches_for_the_extents_read_before() {
         });
         // The last name goes away by a removal, or because another file takes it.
         if round % 2 == 0 {
-            space.vfs.remove(dir, "data.bin").unwrap();
+            space.vfs.remove(dir, "data.bin").await.unwrap();
         } else {
             space.vfs.rename(dir, "other", dir, "data.bin").unwrap();
         }
@@ -453,7 +453,7 @@ async fn a_read_that_meets_a_removal_or_a_shorter_size_never_returns_zeros() {
         let readers = read_in_threads(&space.vfs, ino);
         let is_removed = round % 2 == 0;
         if is_removed {
-            space.vfs.remove(dir, "local").unwrap();
+            space.vfs.remove(dir, "local").await.unwrap();
         } else {
             let empty = SAttr3 {
                 size: Some(0),
@@ -475,7 +475,11 @@ async fn a_file_removed_while_its_content_is_on_the_way_is_not_changed() {
         let ino = space.seed(1);
         let mut late = pin!(space.change(change, ino));
         assert!(advance(late.as_mut()).await.is_none());
-        space.vfs.remove(space.ino("ws/dev"), "data.bin").unwrap();
+        space
+            .vfs
+            .remove(space.ino("ws/dev"), "data.bin")
+            .await
+            .unwrap();
         space.answer_fetches(1);
         assert_eq!(late.await, Err(NfsStat3::Stale), "{change:?}");
 
@@ -585,7 +589,11 @@ async fn a_create_acts_on_the_file_that_has_the_name_in_the_end() {
     let mut create = pin!(space.create(9));
     assert!(advance(write.as_mut()).await.is_none());
     assert!(advance(create.as_mut()).await.is_none());
-    space.vfs.remove(space.ino("ws/dev"), "data.bin").unwrap();
+    space
+        .vfs
+        .remove(space.ino("ws/dev"), "data.bin")
+        .await
+        .unwrap();
     space.answer_fetches(1);
     assert_eq!(write.await.unwrap_err().0, NfsStat3::Stale);
     let created = create.await.unwrap();
@@ -598,7 +606,11 @@ async fn a_create_acts_on_the_file_that_has_the_name_in_the_end() {
     let removed = space.seed(1);
     let mut create = pin!(space.create(9));
     assert!(advance(create.as_mut()).await.is_none());
-    space.vfs.remove(space.ino("ws/dev"), "data.bin").unwrap();
+    space
+        .vfs
+        .remove(space.ino("ws/dev"), "data.bin")
+        .await
+        .unwrap();
     space.answer_fetches(1);
     let created = create.await.unwrap();
     assert_ne!(created, removed);

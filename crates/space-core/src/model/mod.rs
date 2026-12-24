@@ -28,15 +28,15 @@ pub use hydration::{
     SourceUse,
 };
 pub use identifiers::{
-    AuthorIdentity, Blake3Digest, CommitVcs, EndpointToken, GrantRole, IrohEndpointId, KeyId,
-    KeyStoreKind, LeaseMode, OpId, SliceKind, SpaceId, SpaceName, VcsMode, WorkspaceName,
+    AuthorIdentity, Blake3Digest, ClaimName, CommitVcs, EndpointToken, GrantRole, IrohEndpointId,
+    KeyId, KeyStoreKind, LeaseMode, OpId, SliceKind, SpaceId, SpaceName, VcsMode, WorkspaceName,
 };
 pub use ipc::{SpaceIpcErrorCode, SpaceIpcRequest, SpaceIpcResponse};
 pub use lease_mark::LeaseMark;
 pub use records::{
-    ChunkRef, CommitAttestation, CommitSigningCert, ControlFrame, GitRefLock, HybridSignature,
-    HybridSigningPublicKey, InodeEntry, InodePayload, KeyEnvelope, OpHeadRecord, PackletHeader,
-    PackletIndexEntry, PeerPresence, QuarantineRecord, SealedCredentials, SealedEnvelope,
-    SliceRoot, SnapshotHeader, SpaceConfig, SpaceGrant, SpaceManifest, StoreCopyWindow,
-    WorkspaceLease, HYBRID_ALG_MLDSA65_ED25519,
+    ChunkRef, ClaimRecord, ClaimState, CommitAttestation, CommitSigningCert, ControlFrame,
+    GitRefLock, HybridSignature, HybridSigningPublicKey, InodeEntry, InodePayload, KeyEnvelope,
+    OpHeadRecord, PackletHeader, PackletIndexEntry, PeerPresence, QuarantineRecord,
+    SealedCredentials, SealedEnvelope, SliceRoot, SnapshotHeader, SpaceConfig, SpaceGrant,
+    SpaceManifest, StoreCopyWindow, WorkspaceLease, HYBRID_ALG_MLDSA65_ED25519,
 };

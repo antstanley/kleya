@@ -122,6 +122,7 @@ impl SpaceDaemon {
 
     /// Drop the store access, credentials and content that other parts of the daemon hold.
     fn forget_shared_keys(&self) {
+        self.claims.set_source(None);
         self.access.set_source(None);
         self.peers.set_source(None);
         self.hydrator.set_s3(None);
@@ -401,6 +402,8 @@ impl SpaceDaemon {
     /// Returns the first error. Unless the teardown `goes_on`, an error in step 3 leaves out
     /// step 4.
     async fn store_and_release(&self, goes_on: bool) -> Result<()> {
+        // The note that says so may be deleted with the local store.
+        self.claims.undo_failed_creations().await;
         let (mut first_error, workspaces) = {
             let mut state = self.state.lock().await;
             let SpaceState::Attached(attached) = &mut state.space else {

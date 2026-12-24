@@ -675,6 +675,30 @@
         "signature": { "$ref": "#/$defs/HybridSignature" }
       }
     },
+    "ClaimName": { "type": "string", "pattern": "^[A-Za-z0-9_][A-Za-z0-9._-]{0,127}$" },
+    "ClaimRecord": {
+      "type": "object",
+      "description": "Record of one file in shared/claims/.",
+      "additionalProperties": false,
+      "required": [
+        "space_id", "name", "workspace", "state", "content_b64", "claimed_at",
+        "author_endpoint", "signer_public_key", "grant", "signature"
+      ],
+      "properties": {
+        "space_id": { "$ref": "#/$defs/SpaceId" },
+        "name": { "$ref": "#/$defs/ClaimName" },
+        "workspace": { "anyOf": [{ "type": "null" }, { "$ref": "#/$defs/WorkspaceName" }] },
+        "state": { "enum": ["held", "released"] },
+        "content_b64": { "type": "string", "maxLength": 5464 },
+        "claimed_at": { "type": "integer", "minimum": 0 },
+        "author_endpoint": {
+          "$ref": "https://kleya.dev/schemas/canonical-types.schema.json#/$defs/IrohEndpointId"
+        },
+        "signer_public_key": { "$ref": "#/$defs/HybridSigningPublicKey" },
+        "grant": { "$ref": "#/$defs/SpaceGrant" },
+        "signature": { "$ref": "#/$defs/HybridSignature" }
+      }
+    },
     "ChunkRef": {
       "type": "object",
       "additionalProperties": false,
@@ -1518,7 +1542,7 @@
         {
           "type": "object",
           "additionalProperties": false,
-          "required": ["kind", "dry_run", "unreferenced_snapshots", "unreferenced_packlets", "retained_recent", "deleted"],
+          "required": ["kind", "dry_run", "unreferenced_snapshots", "unreferenced_packlets", "retained_recent", "expired_claims", "deleted"],
           "properties": {
             "kind": { "const": "gc-report" },
             "dry_run": { "type": "boolean" },
@@ -1536,6 +1560,11 @@
               "type": "integer",
               "minimum": 0,
               "description": "Snapshots and packlets younger than GC_RETENTION_SECONDS, which this run did not consider for deletion."
+            },
+            "expired_claims": {
+              "type": "integer",
+              "minimum": 0,
+              "description": "Claim records that do not count and that are at least CLAIM_RETENTION_SECONDS old."
             },
             "deleted": { "type": "integer", "minimum": 0 }
           }

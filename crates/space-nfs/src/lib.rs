@@ -12,6 +12,7 @@
 
 pub mod access;
 mod cache;
+pub mod claims;
 pub mod crash;
 mod dispatch;
 pub mod flights;
@@ -32,6 +33,7 @@ mod volume;
 pub mod xdr;
 
 pub use cache::{CacheStats, ChunkOrigin};
+pub use claims::{ClaimEdit, ClaimFile, ClaimMode, ClaimRefusal, DirChange, SharedClaims};
 pub use crash::crash_point;
 pub use flights::{
     ChunkFlights, ChunkHydrator, ColdReadPolicy, FetchIntent, OfflineChunkHydrator, Unavailable,
@@ -44,9 +46,9 @@ pub use mount::{
     prepare_mountpoint, unmount_space, MountRequest,
 };
 pub use server::{NfsServer, NfsServerHandle};
-pub use storage::EncryptedLocalStore;
+pub use storage::{EncryptedLocalStore, Room, StoreTx};
 pub use vfs::{
     Capture, EditTimes, FlushedFile, HeldFile, Kept, Reclaimed, RemoteFile, SpaceVfs, Staged,
     UnflushedContent,
 };
-pub use volume::VolumeSpace;
+pub use volume::{is_out_of_space, VolumeSpace};

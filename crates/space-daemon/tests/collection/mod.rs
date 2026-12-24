@@ -54,6 +54,7 @@ use tempfile::TempDir;
 mod access;
 mod background;
 mod beside;
+mod claims;
 mod costs;
 mod flush;
 mod gc;
@@ -969,7 +970,7 @@ impl Host {
     async fn remove(&self, path: &str) {
         let vfs = self.daemon().daemon().vfs().await.unwrap();
         let (directory, name) = self.directory_of(path).await;
-        vfs.remove(directory, name).unwrap();
+        vfs.remove(directory, name).await.unwrap();
     }
 }
 

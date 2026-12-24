@@ -8,7 +8,7 @@
 use crate::{
     access::{KnownAccess, Revocations},
     crypto::{
-        open_envelope, s3_keys, seal_envelope, verify_commit_attestation,
+        open_envelope, s3_keys, seal_envelope, verify_claim_record, verify_commit_attestation,
         verify_commit_signing_cert, verify_git_ref_lock, verify_git_refs_header,
         verify_op_head_record, verify_peer_presence, verify_quarantine_record, verify_slice_root,
         verify_workspace_lease, SpaceDomainKeys,
@@ -17,10 +17,10 @@ use crate::{
     limits::RECORD_PUT_TIMEOUT_SECONDS,
     merkle::decode_snapshot,
     model::{
-        Blake3Digest, CommitAttestation, CommitSigningCert, GitRefLock, HybridSigningPublicKey,
-        LeaseMark, OpHeadRecord, PeerPresence, QuarantineRecord, SealedEnvelope, SliceKind,
-        SliceRoot, SnapshotHeader, SpaceId, SpaceName, StoreCopyWindow, WorkspaceLease,
-        WorkspaceName,
+        Blake3Digest, ClaimRecord, CommitAttestation, CommitSigningCert, GitRefLock,
+        HybridSigningPublicKey, LeaseMark, OpHeadRecord, PeerPresence, QuarantineRecord,
+        SealedEnvelope, SliceKind, SliceRoot, SnapshotHeader, SpaceId, SpaceName, StoreCopyWindow,
+        WorkspaceLease, WorkspaceName,
     },
     ports::{ObjectStore, PutCondition, StoredRecord},
     record_time::RecordTime,
@@ -36,6 +36,8 @@ pub const QUARANTINE_AAD: &[u8] = b"kleya-space-quarantine-v1";
 pub const GIT_LOCK_AAD: &[u8] = b"kleya-space-git-lock-v1";
 /// AEAD associated data for `refs/op_heads/<op_mac>.sealed` envelopes.
 pub const OP_HEAD_AAD: &[u8] = b"kleya-space-op-head-v1";
+/// AEAD associated data for `refs/claims/<claim_mac>.sealed` envelopes.
+pub const CLAIM_AAD: &[u8] = b"kleya-space-claim-v1";
 /// AEAD associated data for `roots/{union_cas,coord}.sealed` envelopes.
 pub const SLICE_ROOT_AAD: &[u8] = b"kleya-space-slice-root-v1";
 /// AEAD associated data for `commits/certs/<cert_mac>.sealed` envelopes.
@@ -369,6 +371,17 @@ impl<'a> RecordAuthority<'a> {
             stored,
             |r, (id, root, access, time)| verify_op_head_record(r, id, root, access, time),
             |r| Some(s3_keys::op_head(self.keys, &r.op_id)),
+        )
+    }
+
+    /// Accept a claim record. Whether it counts as a claim depends on the time as well.
+    pub fn claim(&self, key: &str, stored: &StoredRecord) -> Result<Accepted<ClaimRecord>> {
+        self.accept(
+            key,
+            CLAIM_AAD,
+            stored,
+            |r, (id, root, access, time)| verify_claim_record(r, id, root, access, time),
+            |r| Some(s3_keys::claim(self.keys, &r.name)),
         )
     }
 
