@@ -368,6 +368,8 @@ async fn a_snapshot_contains_the_files_as_they_were_when_it_was_begun() {
             assert_eq!(vfs.store.pinned_extents(), left);
         }
     }
+    // A sync may have come between, and what the disk knows goes only after the next one.
+    vfs.store.sync().unwrap();
     // The three of "gone" and two of "cut" are away, and three new ones are there.
     assert_eq!(extent_files(dir.path()), files_before - 3 - 2 + 3);
     assert_eq!(read(&vfs, inos[1]).await, [1; 5]);

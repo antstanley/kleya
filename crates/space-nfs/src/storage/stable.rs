@@ -30,6 +30,7 @@ use crate::{
         STORE_BACKLOG_CHANGES_MAX, STORE_BACKLOG_EXTENTS_MAX, STORE_SYNC_AHEAD_CHANGES,
         STORE_SYNC_AT_CHANGES, STORE_SYNC_AT_EXTENTS, STORE_SYNC_DELAY_MS, STORE_SYNC_THREADS,
     },
+    tasks::beside_tasks,
 };
 use redb::{Database, Durability};
 use space_core::{Result, SpaceError};
@@ -41,10 +42,7 @@ use std::{
     thread::JoinHandle,
     time::{Duration, Instant},
 };
-use tokio::{
-    runtime::{Handle, RuntimeFlavor},
-    sync::watch,
-};
+use tokio::sync::watch;
 use tracing::{debug, warn};
 
 /// Times that new extents are synced beside writers before a round holds them up for the rest.
@@ -115,15 +113,6 @@ impl Drop for HoldsUp<'_> {
             holders.now -= 1;
             holders.ended += 1;
         });
-    }
-}
-
-/// Do `work`, which may wait for the disk, and let another thread go on with the tasks of this
-/// one meanwhile. The daemon has only a few, and most of its tasks need no change of the store.
-fn beside_tasks<T>(work: impl FnOnce() -> T) -> T {
-    match Handle::try_current().map(|runtime| runtime.runtime_flavor()) {
-        Ok(RuntimeFlavor::MultiThread) => tokio::task::block_in_place(work),
-        _ => work(),
     }
 }
 

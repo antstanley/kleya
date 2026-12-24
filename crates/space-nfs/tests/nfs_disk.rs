@@ -13,7 +13,7 @@ use space_nfs::{
     proto::{nfs_proc, CreateHow3, NfsStat3, SAttr3, NFS_PROGRAM},
     xdr::{XdrReader, XdrWriter},
     ChunkHydrator, ColdReadPolicy, EncryptedLocalStore, FetchIntent, FlushedFile, Kept,
-    NfsEndpoint, NfsServer, NfsServerHandle, SpaceVfs, VolumeSpace,
+    NfsEndpoint, NfsServer, NfsServerHandle, SpaceVfs, Staged, VolumeSpace,
 };
 use std::{
     path::Path,
@@ -506,4 +506,33 @@ async fn on_a_full_volume_flushed_files_make_room_for_edits() {
     // Now there is nothing left to give up.
     let full = vfs.write(large, end + 6 * MIB, &mib(8, 5)).await;
     assert_eq!(full.unwrap_err().0, NfsStat3::NoSpc);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_directory_too_large_to_publish_on_a_full_disk_stays_where_it_was() {
+    if !can_mount() {
+        return;
+    }
+    let mut at = Mounted::new().await;
+    let workspace = WorkspaceName::new("big").unwrap();
+    let blake3 = Blake3Digest::hash(&letters(b'd'));
+    let file = |_| Staged::file(0o644, 60_000, InodePayload::SingleChunk { blake3 }, None).unwrap();
+    let files = (0..60_000).map(|index| (format!("{index}"), file(index)));
+    let tree = Staged::dir(0o755, files.collect());
+    let tree = Staged::dir(0o755, [("new".to_owned(), tree)].into());
+    at.vfs
+        .publish_workspace(tree, &workspace, |_| Ok(()))
+        .unwrap();
+    at.vfs.activate_workspace_lease(&workspace).unwrap();
+    let ino = |path| at.vfs.lookup_rel_path(path).unwrap().unwrap();
+    let (from, to) = (ino("ws/big"), ino("artifacts"));
+    wait_for_reserve(&at.volume.path()).await;
+    let other = at.fill("other").await;
+    let refused = at.vfs.rename(from, "new", to, "v1");
+    assert_eq!(refused.unwrap_err().0, NfsStat3::NoSpc);
+    // The store still takes what it has space for.
+    std::fs::remove_file(other).unwrap();
+    assert_eq!(at.client.mkdir(&at.dev, "directory").await.0, 0);
+    assert_eq!(at.vfs.list_artifacts(None).unwrap().artifacts, []);
+    at.server.shutdown().await;
 }

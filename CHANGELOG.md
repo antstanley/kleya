@@ -22,6 +22,8 @@ Resizing the terminal no longer breaks a `kleya connect` or `kleya node harness 
 
 **`kleya node revoke` now takes effect on your host first.** It stores the revocation, closes every session with the Node and refuses the Node from then on, and only then tells the Node. It therefore works when the Node is offline or does not answer, and exits with the new status `76` in that case. Repeat the command to tell the Node again. `--json` prints the result. Every other command that needs a paired Node refuses a revoked handle with status 2. See [Revoking a Node](docs/nodes.md#revoking-a-node).
 
+A Space no longer hangs while it is unmounted if your `PATH` has a directory in that Space, for example of an activated virtual environment.
+
 A Node that your host controls can no longer open sessions with a `kleya-noded` on your host. Only the controller of a host can.
 
 **Unmount and remount your Spaces after updating `kleyad`.** `kleyad` now gives a peer that has not authenticated only 64 KiB of buffer, one stream and a short time to do so, and closes the connection otherwise. It ignores a source for up to a minute after 1,024 failed dials. A `kleya-spaced` from an earlier release does not report its peers as authenticated, so a Space mounted before the update keeps working for you but serves no peers, which read from S3 instead, until you [mount it again](docs/spaces.md#garbage-collection-unmounting-and-daemon-lifecycle).
@@ -109,6 +111,8 @@ Commands for a Space now refuse a configuration file `~/.config/kleya/spaces/<na
 **A Space now reads each file from the source that is fastest for you.** `kleya-spaced` measures how fast other hosts and the bucket answer, instead of always asking hosts first. If a source takes unusually long, it asks a second one as well and takes the first answer. Reading a large file from start to end fetches the next chunks in advance: with one request at a time over a connection with a 50 ms round trip, 18 MiB/s instead of 1.3. A slow link no longer cuts off chunks that are still arriving. Reads over 1 Mbit/s now finish in time.
 
 To decide yourself, give hosts a site with `--site` on `kleya space mount`, `kleya space attach`, `kleya launch` and `kleya node harness`, and write [rules](docs/configuration.md#hydration-rules) for reading between sites. `kleya space status` shows each source and the chunk cache, in `--json` as `hydration`. Update `kleya` and `kleya-spaced` together on every host.
+
+**`kleya space artifact publish` now makes a file appear only once it is complete, and `list` shows files in directories.** The command wrote to the final path, so that others could read half a file, a failed copy destroyed the earlier version, and the file stayed writable. A directory that you rename into `artifacts/` is now published with everything in it. `list` leaves out files that were [written directly to their path](docs/spaces.md#artifacts-and-shared) and says so.
 
 Large files in a Space are now cut into chunks of 64 KiB on average, as documented. The chunks used to average about 25 KiB, which meant more requests for the same content. What is stored stays readable. Existing content is chunked anew when it changes.
 

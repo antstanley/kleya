@@ -121,7 +121,8 @@ jobs:
         run: |
           cargo nextest run --locked --no-fail-fast --success-output final \
             -p space-nfs -p space-daemon -p kleya-cli \
-            -E 'package(space-nfs) | package(space-daemon) | test(/^terminate::/)'
+            -E 'package(space-nfs) | package(space-daemon) | test(/^terminate::/)
+                | binary(space_artifact) | test(/^space::artifact::/)'
       - name: Show what the system says about its mounts
         if: failure()
         run: |

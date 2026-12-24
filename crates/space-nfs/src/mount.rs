@@ -7,6 +7,7 @@ use crate::{
         OS_MOUNT_TABLE_TIMEOUT_SECONDS, OS_MOUNT_TIMEOUT_SECONDS,
     },
     listener::NfsAddress,
+    tasks::beside_tasks,
 };
 use space_core::{model::SpaceName, Result, SpaceError};
 use std::{
@@ -255,7 +256,7 @@ async fn run_command(
         .stderr(Stdio::piped())
         .env("LC_ALL", "C")
         .kill_on_drop(true);
-    let mut child = cmd.spawn()?;
+    let mut child = beside_tasks(|| cmd.spawn())?;
     let mut errors = tokio::spawn(read_start(child.stderr.take()));
     let Ok(status) = timeout(limit, child.wait()).await else {
         errors.abort();
@@ -370,9 +371,13 @@ async fn read_mount_table(limit: Duration) -> Option<String> {
 #[cfg(not(target_os = "linux"))]
 async fn read_mount_table(limit: Duration) -> Option<String> {
     let mut cmd = Command::new("/sbin/mount");
-    cmd.stdin(Stdio::null()).kill_on_drop(true);
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .kill_on_drop(true);
     // It asks no file server, but starting a command takes long on a busy machine.
-    let output = timeout(limit, cmd.output()).await.ok()?.ok()?;
+    let listed = async { beside_tasks(|| cmd.spawn())?.wait_with_output().await };
+    let output = timeout(limit, listed).await.ok()?.ok()?;
     output
         .status
         .success()

@@ -56,6 +56,9 @@ pub const STORE_RESERVE_BYTES: u64 = 64 * 1024 * 1024;
 /// Free space without which the store's database is not written at all, in bytes (16 MiB). A
 /// write that fails for want of space would make the database unusable until it is opened again.
 pub const STORE_RECORDS_BYTES: u64 = 16 * 1024 * 1024;
+/// Space for the record of one inode that a transaction changes, in bytes, with the pages of the
+/// database that are copied for it. Measured: 694 for each of 20,000 files in one directory.
+pub const STORE_INODE_RECORD_BYTES: u64 = 1024;
 /// Size of the file whose space is given up when a file is to be removed and something else has
 /// filled the volume, in bytes (32 MiB).
 pub const STORE_RESERVE_FILE_BYTES: u64 = 32 * 1024 * 1024;

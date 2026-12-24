@@ -11,7 +11,12 @@ use super::{
     META_NEXT_INO, META_TABLE, ROOT_INO,
 };
 use super::{edits::EditLedger, EncryptedLocalStore};
-use crate::{crash_point, limits::CACHE_EVICT_RETRY_BYTES, proto::FType3, volume::is_out_of_space};
+use crate::{
+    crash_point,
+    limits::{CACHE_EVICT_RETRY_BYTES, STORE_INODE_RECORD_BYTES, STORE_RECORDS_BYTES},
+    proto::FType3,
+    volume::is_out_of_space,
+};
 use redb::{ReadTransaction, ReadableTable, WriteTransaction};
 use space_core::{
     crypto::{canonical_cbor, open_local_blob, seal_local_blob},
@@ -211,6 +216,16 @@ impl<'s> StoreTx<'s> {
             self.put_meta(META_EDITS, &canonical_cbor(&ledger)?)?;
         }
         Ok(())
+    }
+
+    /// See to it that the database has space for `count` changed inodes, or fail with
+    /// `StorageFull` before any of them is stored. Beginning a transaction has seen to a few.
+    pub fn make_room_for_inodes(&self, count: usize) -> Result<()> {
+        let bytes = (count as u64).saturating_mul(STORE_INODE_RECORD_BYTES);
+        if bytes <= STORE_RECORDS_BYTES / 2 {
+            return Ok(());
+        }
+        self.store.cache.make_room(bytes)
     }
 
     /// Write `data` at `offset` of a file, into new extents.

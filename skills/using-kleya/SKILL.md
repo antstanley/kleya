@@ -135,7 +135,8 @@ kleya space attach work --node dev --mountpoint /home/ec2-user/space/work --ws a
 kleya space mount work --site home
 kleya space attach work --node dev --site aws-eu-west-1
 
-# Publish & retrieve immutable artifacts
+# Publish & retrieve immutable artifacts. Do not write to artifacts/<key> directly: only `publish`
+# or a rename into place makes a file an artifact.
 kleya space artifact publish work ./report.tar.zst --key ci/report.tar.zst
 kleya space artifact list work --json
 kleya space artifact get work ci/report.tar.zst ./report.tar.zst

@@ -11,8 +11,8 @@ use crate::{
     },
     cap::map_core_error,
     clap_args::{
-        KeyStoreArg, LeaseModeArg, SignCommitArgs, SpaceArtifactCommand, SpaceCommand,
-        SpaceCredsCommand, SpaceDaemonCommand, SpaceScratchCommand, SpaceWsCommand, VcsModeArg,
+        KeyStoreArg, LeaseModeArg, SignCommitArgs, SpaceCommand, SpaceCredsCommand,
+        SpaceDaemonCommand, SpaceScratchCommand, SpaceWsCommand, VcsModeArg,
     },
     envelope::{print_json_data, print_json_list},
     output, session,
@@ -57,6 +57,7 @@ use tokio_util::sync::CancellationToken;
 use zeroize::Zeroizing;
 
 mod access;
+mod artifact;
 mod exec;
 mod lost_record;
 mod node_access;
@@ -254,7 +255,7 @@ pub async fn run_space(
             Ok(0)
         }
         SpaceCommand::Scratch { action } => run_space_scratch(action).await,
-        SpaceCommand::Artifact { action } => run_space_artifact(action).await,
+        SpaceCommand::Artifact { action } => artifact::run(action, cancel).await,
         SpaceCommand::Creds { action } => run_space_creds(action, cfg, cancel).await,
         SpaceCommand::VerifyCommit { name, rev, json } => {
             run_verify_commit(cfg, &name, &rev, json, cancel).await
@@ -592,68 +593,6 @@ async fn run_space_scratch(action: SpaceScratchCommand) -> Result<i32> {
         output::line(scratch.display())?;
     }
     Ok(0)
-}
-
-async fn run_space_artifact(action: SpaceArtifactCommand) -> Result<i32> {
-    match action {
-        SpaceArtifactCommand::Publish { name, file, key } => {
-            let mp = mounted_space_root(&name).await?;
-            let rel = match key {
-                Some(k) => k,
-                None => file
-                    .file_name()
-                    .and_then(|n| n.to_str())
-                    .ok_or_else(|| Error::ConfigInvalid {
-                        reason: "artifact file must have a valid UTF-8 name".into(),
-                    })?
-                    .to_owned(),
-            };
-            validate_rel_path(&rel)?;
-            let dest = mp.join("artifacts").join(&rel);
-            if let Some(parent) = dest.parent() {
-                fs::create_dir_all(parent)?;
-            }
-            fs::copy(&file, &dest)?;
-            output::line(format_args!("published artifacts/{rel}"))?;
-            Ok(0)
-        }
-        SpaceArtifactCommand::List { name, json } => {
-            let mp = mounted_space_root(&name).await?;
-            let root = mp.join("artifacts");
-            let mut entries = Vec::new();
-            if root.is_dir() {
-                for entry in fs::read_dir(&root)? {
-                    let entry = entry?;
-                    if let Some(s) = entry.file_name().to_str() {
-                        entries.push(s.to_owned());
-                    }
-                }
-            }
-            entries.sort();
-            if json {
-                let items: Vec<serde_json::Value> = entries
-                    .iter()
-                    .map(|k| serde_json::json!({ "key": k }))
-                    .collect();
-                print_json_list(&items)?;
-            } else {
-                for e in entries {
-                    output::line(&e)?;
-                }
-            }
-            Ok(0)
-        }
-        SpaceArtifactCommand::Get { name, key, dest } => {
-            validate_rel_path(&key)?;
-            let mp = mounted_space_root(&name).await?;
-            fs::copy(mp.join("artifacts").join(&key), &dest)?;
-            output::line(format_args!(
-                "fetched artifacts/{key} -> {}",
-                dest.display()
-            ))?;
-            Ok(0)
-        }
-    }
 }
 
 async fn run_space_creds(
@@ -1763,19 +1702,6 @@ fn utc(unix: u64) -> String {
             format!("{year:04}-{month:02}-{day:02}T{hour:02}:{minute:02}:{second:02}Z")
         },
     )
-}
-
-fn validate_rel_path(rel: &str) -> Result<()> {
-    if rel.is_empty()
-        || rel.contains('\0')
-        || Path::new(rel).is_absolute()
-        || rel.split('/').any(|p| p == ".." || p.is_empty())
-    {
-        return Err(Error::ConfigInvalid {
-            reason: format!("invalid relative artifact path '{rel}'"),
-        });
-    }
-    Ok(())
 }
 
 #[cfg(test)]

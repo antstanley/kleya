@@ -222,7 +222,7 @@ Every snapshot stays in the bucket for at least 24 hours, so a workspace that ch
 
 ## Artifacts and `/shared`
 
-Publish immutable build outputs, logs, or test bundles into `artifacts/` (Slice 1) and fetch them from any other host in the Space:
+Publish immutable build outputs, logs, or test bundles into `artifacts/` (Slice 1) for other programs on the same host. Artifacts are [not uploaded](#what-stays-on-a-host) yet:
 
 ```bash
 # Publish a local file (defaults to the file's basename if --key is omitted)
@@ -235,6 +235,18 @@ kleya space artifact list work --json
 # Fetch an artifact to local disk
 kleya space artifact get work ci/pr-42/coverage.tar.zst ./coverage.tar.zst
 ```
+
+`publish` copies the file completely before it appears under its key. If the copy fails, the disk is full or you press Ctrl-C, the key keeps its earlier version. The same happens if the file changes while it is copied. Publish to an existing key to replace it, also while a program reads the earlier version. A published file is read-only and cannot be removed or renamed by itself.
+
+You can also publish without `kleya`: write the file or a whole directory under another name, and rename it into place.
+
+```bash
+cd ~/space/work/artifacts
+cp -R ~/build/dist .tmp-v1.4
+mv .tmp-v1.4 v1.4
+```
+
+A file that you write directly to its final path is not published, because nobody can tell when it is complete. `list` leaves it out and says so on stderr.
 
 Files under `<mountpoint>/shared/` [stay on the host](#what-stays-on-a-host) that wrote them, except those in `shared/claims/`.
 

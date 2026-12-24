@@ -49,7 +49,7 @@ aws-lc-rs = { version = "1", default-features = false, features = ["alloc", "aws
 
 [dependencies.rustix]
 version = "1"
-features = ["process", "termios"]
+features = ["fs", "process", "termios"]
 
 [dependencies.time]
 version = "0.3"
@@ -64,4 +64,5 @@ kleya-daemon = { path = "../kleya-daemon" }
 kleya-net = { path = "../kleya-net" }
 node-daemon = { path = "../node-daemon" }
 space-daemon = { path = "../space-daemon" }
+space-nfs = { path = "../space-nfs" }
 tokio = { workspace = true, features = ["macros", "rt-multi-thread", "test-util"] }

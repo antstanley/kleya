@@ -110,7 +110,7 @@ async fn apply(vfs: &SpaceVfs, op: Op) {
 }
 
 /// Everything a client can see, without times.
-type Tree = BTreeMap<String, (FType3, u32, u32, u64, Vec<u8>)>;
+type Tree = BTreeMap<String, (FType3, u32, u32, u64, Vec<u8>, bool)>;
 
 /// Also checks that the store has no inode that no name leads to.
 fn tree(vfs: &SpaceVfs) -> Tree {
@@ -137,6 +137,7 @@ fn tree(vfs: &SpaceVfs) -> Tree {
             inode.nlink,
             inode.size,
             content.unwrap(),
+            inode.artifact_published,
         );
         tree.insert(path, row);
     }
@@ -166,6 +167,13 @@ const SCRIPT: &[Op] = &[
     Op::Resize("ws/main/dir/d", 0),
     Op::Remove("ws/main/dir/d"),
     Op::Rmdir("ws/main/dir"),
+    Op::Mkdir("artifacts/new"),
+    Op::Create("artifacts/new/a"),
+    Op::Write("artifacts/new/a", 0, b'4', 10),
+    Op::Create("artifacts/new/b"),
+    Op::Rename("artifacts/new", "artifacts/v1"),
+    Op::Create("artifacts/c"),
+    Op::Rename("artifacts/c", "artifacts/v1/b"),
 ];
 
 /// Runs in a process of its own. Does nothing in an ordinary test run.
