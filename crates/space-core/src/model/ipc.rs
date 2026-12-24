@@ -109,6 +109,13 @@ pub enum SpaceIpcRequest {
         /// Target workspace handle.
         workspace: WorkspaceName,
     },
+    /// Store every edit that was made in a leased workspace before this request.
+    WsFlush {
+        /// Protocol version (`1`).
+        ipc_version: u32,
+        /// Target workspace handle.
+        workspace: WorkspaceName,
+    },
     /// Request scoped environment variables for `kleya space exec`.
     ExecEnv {
         /// Protocol version (`1`).
@@ -170,6 +177,7 @@ impl SpaceIpcRequest {
             | Self::WsAttach { ipc_version, .. }
             | Self::WsLease { ipc_version, .. }
             | Self::WsRelease { ipc_version, .. }
+            | Self::WsFlush { ipc_version, .. }
             | Self::ExecEnv { ipc_version, .. }
             | Self::SignCommit { ipc_version, .. }
             | Self::VerifyCommit { ipc_version, .. }

@@ -45,5 +45,8 @@ pub use mount::{
 };
 pub use server::{NfsServer, NfsServerHandle};
 pub use storage::EncryptedLocalStore;
-pub use vfs::{Kept, RemoteFile, SpaceVfs, Staged, UnflushedContent};
+pub use vfs::{
+    Capture, EditTimes, FlushedFile, HeldFile, Kept, Reclaimed, RemoteFile, SpaceVfs, Staged,
+    UnflushedContent,
+};
 pub use volume::VolumeSpace;

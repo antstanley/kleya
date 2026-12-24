@@ -4,23 +4,23 @@
 //! file whose content is only in the bucket needs its chunks in one of these sets. So before a
 //! chunk leaves the last set that has it, its content is stored with the files that go on here.
 
-use super::{state::AttachedSpace, SpaceDaemon};
+use super::state::AttachedSpace;
 use crate::packlets::is_unusable;
 use space_core::{
     model::{Blake3Digest, WorkspaceName},
     Result, SpaceError,
 };
-use space_nfs::{Kept, RemoteFile};
-use std::{collections::BTreeSet, sync::Arc};
+use space_nfs::{Kept, RemoteFile, SpaceVfs};
+use std::{collections::BTreeSet, io, sync::Arc};
 use tracing::warn;
 
-/// Why chunks leave the carry set of a workspace.
-#[derive(Debug, Clone, Copy)]
-pub(super) enum Leaving<'a> {
-    /// The next snapshot has these chunks only.
-    Snapshot(&'a BTreeSet<Blake3Digest>),
-    /// This host gives up the workspace, and whatever is in its tree.
-    Workspace,
+/// Keeps the content of files before chunks leave the carry set of a workspace. It needs nothing
+/// else of the attachment, so other requests go on meanwhile.
+pub(super) struct Keeper {
+    vfs: Arc<SpaceVfs>,
+    workspace: WorkspaceName,
+    /// Workspaces that this host goes on with.
+    held: BTreeSet<WorkspaceName>,
 }
 
 /// The workspace whose tree has `name`, if any has.
@@ -43,59 +43,53 @@ fn not_kept(workspace: &WorkspaceName, name: &str, cause: &SpaceError) -> SpaceE
 }
 
 impl AttachedSpace {
+    pub(super) fn keeper(&self, workspace: &WorkspaceName) -> Keeper {
+        Keeper {
+            vfs: Arc::clone(&self.vfs),
+            workspace: workspace.clone(),
+            held: self.leases.keys().cloned().collect(),
+        }
+    }
+}
+
+impl Keeper {
     /// Whether this host goes on with a file of this name. The tree of a workspace that it does
     /// not hold is only shown, and is replaced when that is attached.
-    fn goes_on_with(&self, name: &str, given_up: Option<&WorkspaceName>) -> bool {
+    fn goes_on_with(&self, name: &str) -> bool {
         match name.split_once('/') {
-            Some(("ws", _)) => workspace_of(name)
-                .is_some_and(|of| Some(&of) != given_up && self.leases.contains_key(&of)),
+            Some(("ws", _)) => workspace_of(name).is_some_and(|of| self.held.contains(&of)),
             Some(_) => true,
             None => false,
         }
     }
 
-    fn files_to_keep(
-        &self,
-        workspace: &WorkspaceName,
-        leaving: Leaving<'_>,
-    ) -> Result<Vec<RemoteFile>> {
-        let Some(active) = self.leases.get(workspace) else {
+    async fn files_to_keep(&self, leaving: BTreeSet<Blake3Digest>) -> Result<Vec<RemoteFile>> {
+        if leaving.is_empty() {
             return Ok(Vec::new());
-        };
-        let (named, given_up) = match leaving {
-            Leaving::Snapshot(named) => (Some(named), None),
-            Leaving::Workspace => (None, Some(workspace)),
-        };
-        let others = self.leases.iter().filter(|(name, _)| *name != workspace);
-        let still_named: Vec<&BTreeSet<Blake3Digest>> =
-            others.map(|(_, other)| &other.carry).chain(named).collect();
-        let mut chunks = active.carry.clone();
-        chunks.retain(|chunk| !still_named.iter().any(|named| named.contains(chunk)));
-        let mut files = self.vfs.remote_files_with(&chunks)?;
-        files.retain(|file| {
-            let mut paths = file.names.iter();
-            paths.any(|path| self.goes_on_with(path, given_up))
-        });
+        }
+        let vfs = Arc::clone(&self.vfs);
+        let found = tokio::task::spawn_blocking(move || vfs.remote_files_with(&leaving));
+        let mut files = found.await.map_err(io::Error::other)??;
+        files.retain(|file| file.names.iter().any(|path| self.goes_on_with(path)));
         Ok(files)
     }
-}
 
-impl SpaceDaemon {
-    /// Store the content of each file that would lose it. Comes before the change of the carry
-    /// set that this is about.
+    /// Like [`Keeper::keep`], when this host gives up the workspace and whatever is in its tree.
+    pub(super) async fn keep_elsewhere(mut self, leaving: BTreeSet<Blake3Digest>) -> Result<()> {
+        self.held.remove(&self.workspace);
+        self.keep(leaving).await
+    }
+
+    /// Store the content of each file that would lose it, because it needs one of the chunks that
+    /// are `leaving` the carry sets. Comes before the change in the bucket that this is about.
     ///
     /// Content that is already gone, or damaged, holds nothing up. If that cannot be told, because
     /// the bucket or a packlet in it cannot be read, this fails, and what comes after it has to
     /// wait.
-    pub(super) async fn keep_content(
-        &self,
-        attached: &AttachedSpace,
-        workspace: &WorkspaceName,
-        leaving: Leaving<'_>,
-    ) -> Result<()> {
-        for file in attached.files_to_keep(workspace, leaving)? {
+    pub(super) async fn keep(&self, leaving: BTreeSet<Blake3Digest>) -> Result<()> {
+        for file in self.files_to_keep(leaving).await? {
             let name = file.names.first().map_or("", String::as_str);
-            let cause = match attached.vfs.store_content(file.ino).await {
+            let cause = match self.vfs.store_content(file.ino).await {
                 Ok(Kept::Here) => continue,
                 Ok(Kept::Nowhere) => {
                     warn!(
@@ -112,7 +106,7 @@ impl SpaceDaemon {
                 continue;
             }
             warn!(file = name, error = %cause, "the content of a file could not be kept");
-            return Err(not_kept(workspace, name, &cause));
+            return Err(not_kept(&self.workspace, name, &cause));
         }
         Ok(())
     }

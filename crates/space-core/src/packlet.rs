@@ -485,6 +485,7 @@ pub fn decode_full_packlet(keys: &SpaceDomainKeys, bytes: &[u8]) -> Result<Decod
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::limits::{INLINE_FILE_BYTES_MAX, PACKLET_TARGET_BYTES};
 
     #[test]
     fn packlet_supports_single_chunk_range_decryption_and_rejects_tampering() {
@@ -531,5 +532,31 @@ mod tests {
         let decoded = decode_full_packlet(&keys, &encoded.bytes).unwrap();
         assert_eq!(decoded.header.packlet_blake3, encoded.packlet_blake3);
         assert_eq!(decoded.chunks.len(), 3);
+    }
+
+    /// The smallest files that are not in the listing itself make the longest header.
+    #[test]
+    fn a_packlet_full_of_the_smallest_chunks_can_be_read() {
+        const LEN: usize = INLINE_FILE_BYTES_MAX + 1;
+        let keys = SpaceDomainKeys::derive_from_master(&[0x5A; 32], KeyId::FIRST);
+        let mut content = blake3::Hasher::new_keyed(&[0x5B; 32]).finalize_xof();
+        let mut builder = PackletBuilder::new();
+        while builder.approx_bytes() + LEN <= PACKLET_TARGET_BYTES {
+            let mut chunk = vec![0; LEN];
+            content.fill(&mut chunk);
+            builder
+                .push_chunk(Blake3Digest::hash(&chunk), chunk)
+                .unwrap();
+        }
+        let count = builder.len();
+        assert!(count > 16_000);
+        let encoded = builder.finish(&keys).unwrap();
+        let header = canonical_cbor(&encoded.header).unwrap().len();
+        assert!(
+            header * 5 / 4 < PACKLET_HEADER_DECOMPRESSED_BYTES_MAX,
+            "{header}"
+        );
+        let decoded = decode_full_packlet(&keys, &encoded.bytes).unwrap();
+        assert_eq!(decoded.chunks.len(), count);
     }
 }

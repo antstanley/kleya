@@ -1,398 +1,22 @@
-//! Causal `.spack` → `.snap` workspace snapshot builder/uploader and sparse `SpaceVfs` hydrator.
+//! Loads stored snapshots, and stages their trees for a sparse `SpaceVfs`.
 
-use crate::{
-    content::ContentStore, hydrate::PackletIndex, limits::SNAPSHOT_TREE_DEPTH_MAX, mesh::Mesh,
-};
+use crate::{limits::SNAPSHOT_TREE_DEPTH_MAX, mesh::Mesh};
 use space_core::{
-    access::KnownAccess,
     authority::{AcceptedLease, NamedSnapshot, RecordAuthority},
-    crypto::{
-        s3_keys, sign_snapshot_header, verify_snapshot_header, HybridSigningKeyPair,
-        SpaceDomainKeys,
-    },
-    limits::{MODE_MASK, PACKLET_TARGET_BYTES},
-    merkle::{
-        build_file_entry, decode_snapshot, encode_snapshot, hash_directory, hash_manifest,
-        SnapshotBundle,
-    },
-    model::{
-        Blake3Digest, ChunkRef, InodeEntry, InodePayload, IrohEndpointId, SliceKind, SpaceGrant,
-        SpaceId,
-    },
-    packlet::PackletBuilder,
-    ports::{ObjectStore, PutCondition},
-    record_time::{RecordTime, StoreTime},
-    slices::{route_path, SliceRoute, SpaceIgnore},
+    crypto::{s3_keys, verify_snapshot_header},
+    merkle::{decode_snapshot, SnapshotBundle},
+    model::{Blake3Digest, InodePayload},
+    ports::ObjectStore,
+    record_time::RecordTime,
     Result, SpaceError,
 };
-use space_nfs::{proto::FType3, storage::StoredInode, ChunkOrigin, SpaceVfs, Staged};
-use std::{
-    collections::{BTreeMap, BTreeSet},
-    sync::Arc,
-};
+use space_nfs::Staged;
+use std::collections::{BTreeMap, BTreeSet};
 
 pub use space_core::merkle::{empty_workspace_digest, EMPTY_WORKSPACE_SEED};
 
 /// Mode of the root directory of a workspace, which no snapshot records.
 const WORKSPACE_DIR_MODE: u32 = 0o755;
-
-struct TreeCollector<'a> {
-    vfs: &'a SpaceVfs,
-    ignore: SpaceIgnore,
-    directories: BTreeMap<Blake3Digest, Vec<InodeEntry>>,
-    manifests: BTreeMap<Blake3Digest, Vec<ChunkRef>>,
-    /// Content of modified files, which is always uploaded.
-    chunks: BTreeMap<Blake3Digest, Vec<u8>>,
-    /// Digests that may be named without uploading them.
-    carry: &'a BTreeSet<Blake3Digest>,
-    /// Chunks of unmodified files outside the carry set, with one path that needs each.
-    outside: BTreeMap<Blake3Digest, String>,
-}
-
-impl<'a> TreeCollector<'a> {
-    fn new(vfs: &'a SpaceVfs, ignore: SpaceIgnore, carry: &'a BTreeSet<Blake3Digest>) -> Self {
-        Self {
-            vfs,
-            ignore,
-            carry,
-            outside: BTreeMap::new(),
-            directories: BTreeMap::new(),
-            manifests: BTreeMap::new(),
-            chunks: BTreeMap::new(),
-        }
-    }
-
-    fn collect_dir(&mut self, dir_ino: u64, dir_rel: &str, depth: usize) -> Result<Blake3Digest> {
-        if depth > SNAPSHOT_TREE_DEPTH_MAX {
-            return Err(SpaceError::Validation {
-                reason: format!(
-                    "workspace directory depth exceeds bound {SNAPSHOT_TREE_DEPTH_MAX}"
-                ),
-            });
-        }
-        let store = self.vfs.store();
-        let dirents = store.get_dirents(dir_ino)?;
-        let mut entries = Vec::with_capacity(dirents.len());
-
-        for (name, child_ino) in dirents {
-            let child_rel = format!("{dir_rel}/{name}");
-            if matches!(
-                route_path(&child_rel, &self.ignore),
-                SliceRoute::LocalScratch { .. }
-            ) {
-                continue;
-            }
-            let Some(inode) = store.get_inode(child_ino)? else {
-                continue;
-            };
-            match inode.ftype {
-                FType3::Dir => {
-                    let children_blake3 = self.collect_dir(child_ino, &child_rel, depth + 1)?;
-                    let entry = InodeEntry {
-                        name,
-                        mode: inode.mode & MODE_MASK,
-                        size: 0,
-                        mtime_ns: inode.mtime_ns,
-                        payload: InodePayload::Dir { children_blake3 },
-                    };
-                    entry.validate()?;
-                    entries.push(entry);
-                }
-                FType3::Lnk => {
-                    let Some(target) = inode.symlink_target.filter(|t| !t.is_empty()) else {
-                        continue;
-                    };
-                    let entry = InodeEntry {
-                        name,
-                        mode: inode.mode & MODE_MASK,
-                        size: target.len() as u64,
-                        mtime_ns: inode.mtime_ns,
-                        payload: InodePayload::Symlink { target },
-                    };
-                    entry.validate()?;
-                    entries.push(entry);
-                }
-                FType3::Reg => {
-                    let entry = self.collect_regular_file(name, &child_rel, child_ino, &inode)?;
-                    entries.push(entry);
-                }
-            }
-        }
-
-        let dir_digest = hash_directory(&entries)?;
-        self.directories.insert(dir_digest, entries);
-        Ok(dir_digest)
-    }
-
-    fn collect_regular_file(
-        &mut self,
-        name: String,
-        path: &str,
-        ino: u64,
-        inode: &StoredInode,
-    ) -> Result<InodeEntry> {
-        // Unmodified sparse remote files preserve their Merkle payload. Only chunks that the
-        // replaced snapshot does not hold are read and uploaded again.
-        if !inode.has_upper_extents {
-            if let Some(payload) = &inode.remote_payload {
-                self.collect_unmodified(path, inode, payload)?;
-                let entry = InodeEntry {
-                    name,
-                    mode: inode.mode & MODE_MASK,
-                    size: inode.size,
-                    mtime_ns: inode.mtime_ns,
-                    payload: payload.clone(),
-                };
-                entry.validate()?;
-                return Ok(entry);
-            }
-        }
-
-        let read_len = usize::try_from(inode.size).map_err(|_| SpaceError::PayloadTooLarge {
-            kind: "workspace file",
-            bytes: usize::MAX,
-            max: usize::MAX - 1,
-        })?;
-        let bytes = self
-            .vfs
-            .store()
-            .read_upper_range(ino, 0, read_len, inode.size)?;
-        let indexed = build_file_entry(name, inode.mode & MODE_MASK, inode.mtime_ns, &bytes)?;
-        for (digest, chunk) in indexed.chunks {
-            self.chunks.entry(digest).or_insert(chunk);
-        }
-        if let Some((man_b3, refs)) = indexed.manifest {
-            self.manifests.insert(man_b3, refs);
-        }
-        Ok(indexed.entry)
-    }
-
-    /// Record the manifest of an unmodified file and which of its chunks must be uploaded again.
-    fn collect_unmodified(
-        &mut self,
-        path: &str,
-        inode: &StoredInode,
-        payload: &InodePayload,
-    ) -> Result<()> {
-        let digests = match payload {
-            InodePayload::SingleChunk { blake3 } => vec![*blake3],
-            InodePayload::Chunked { manifest_blake3 } => {
-                let missing = || SpaceError::Validation {
-                    reason: "sparse chunked inode missing remote_manifest".into(),
-                };
-                let manifest = inode.remote_manifest.clone().ok_or_else(missing)?;
-                let computed = hash_manifest(&manifest)?;
-                if computed != *manifest_blake3 {
-                    return Err(SpaceError::IntegrityMismatch {
-                        expected: manifest_blake3.to_hex(),
-                        actual: computed.to_hex(),
-                    });
-                }
-                let digests = manifest.iter().map(|chunk| chunk.blake3).collect();
-                let manifest = Arc::unwrap_or_clone(manifest);
-                self.manifests.insert(*manifest_blake3, manifest);
-                digests
-            }
-            _ => Vec::new(),
-        };
-        for digest in digests {
-            if !self.carry.contains(&digest) {
-                self.outside
-                    .entry(digest)
-                    .or_insert_with(|| path.to_owned());
-            }
-        }
-        Ok(())
-    }
-}
-
-/// Parameters for building and causally uploading a workspace snapshot.
-pub struct WorkspaceFlushParams<'a> {
-    /// Mounted virtual filesystem.
-    pub vfs: &'a SpaceVfs,
-    /// Backing object store.
-    pub store: &'a dyn ObjectStore,
-    /// Local packlet header index.
-    pub packlet_index: &'a PackletIndex,
-    /// Carry set of the workspace: digests the snapshot may name without uploading them.
-    pub carry: &'a BTreeSet<Blake3Digest>,
-    /// Local peer content store.
-    pub content: &'a ContentStore,
-    /// Daemon ephemeral member signing keypair.
-    pub signer: &'a HybridSigningKeyPair,
-    /// Active writer grant.
-    pub grant: &'a SpaceGrant,
-    /// Access record that the flush began with.
-    pub access: &'a KnownAccess,
-    /// Derived Space domain subkeys.
-    pub keys: &'a SpaceDomainKeys,
-    /// Space cryptographic identity.
-    pub space_id: SpaceId,
-    /// Lease this host holds, which the flush is about to replace.
-    pub held: &'a AcceptedLease,
-    /// Monotonic snapshot sequence number within `epoch`.
-    pub seq: u64,
-    /// Previous snapshot digest (`None` if first flush).
-    pub parent_snapshot: Option<Blake3Digest>,
-    /// Local `iroh` endpoint ID.
-    pub host_endpoint: IrohEndpointId,
-    /// Active `.spaceignore` rules.
-    pub ignore: SpaceIgnore,
-}
-
-/// Snapshot whose objects have been uploaded but that no record names yet.
-pub struct UploadedSnapshot {
-    /// `BLAKE3` digest of the `.snap` object.
-    pub digest: Blake3Digest,
-    /// Its content.
-    pub bundle: SnapshotBundle,
-    /// Keys of the packlets and of the `.snap` that this flush uploaded.
-    pub objects: Vec<String>,
-}
-
-/// Snapshot `ws/<workspace>` from `SpaceVfs` and upload `.spack` packlets BEFORE `.snap`.
-///
-/// Fails with `FlushIncomplete` if an unmodified file has a chunk outside the carry set that
-/// cannot be read. The result is ready for the final `WorkspaceLease` `If-Match` update.
-pub async fn build_and_upload_workspace_snapshot(
-    params: WorkspaceFlushParams<'_>,
-) -> Result<UploadedSnapshot> {
-    let held = params.held.lease();
-    let ws_rel = format!("ws/{}", held.workspace);
-    let mut collector = TreeCollector::new(params.vfs, params.ignore.clone(), params.carry);
-    let root_tree = if let Some(dir_ino) = params.vfs.lookup_rel_path(&ws_rel)? {
-        collector.collect_dir(dir_ino, &ws_rel, 0)?
-    } else {
-        let empty_digest = hash_directory(&[])?;
-        collector.directories.insert(empty_digest, Vec::new());
-        empty_digest
-    };
-
-    // Causal Step 1: seal and upload all `.spack` packlets BEFORE uploading `.snap`.
-    let mut uploads = PackletUploads::new(&params);
-    for (digest, path) in &collector.outside {
-        if !collector.chunks.contains_key(digest) {
-            let bytes = read_outside_carry_set(&params, digest, path).await?;
-            uploads.push(*digest, bytes).await?;
-        }
-    }
-    for (digest, bytes) in collector.chunks {
-        let store = params.vfs.store();
-        store.put_cached_chunk(&digest, &bytes, ChunkOrigin::Read)?;
-        uploads.push(digest, bytes).await?;
-    }
-    let mut objects = uploads.finish().await?;
-
-    // Causal Step 2: sign, seal, and upload `.snap` BEFORE updating `WorkspaceLease`.
-    // The header is dated only now, after uploads that may have taken a long time.
-    let after_held = held.updated_at.saturating_add(1);
-    let time = StoreTime::sample(params.store, params.access).await?;
-    let created_at = time.date_record("snapshots/", Some(params.grant), Some(after_held))?;
-    let header = sign_snapshot_header(
-        params.signer,
-        params.space_id,
-        SliceKind::LeasedWorkspace,
-        Some(held.workspace.clone()),
-        held.epoch,
-        params.seq,
-        params.parent_snapshot,
-        root_tree,
-        created_at,
-        params.host_endpoint,
-        Some(params.grant.clone()),
-    )?;
-    let bundle = SnapshotBundle {
-        header,
-        directories: collector.directories,
-        manifests: collector.manifests,
-    };
-    let snap_bytes = encode_snapshot(params.keys, &bundle)?;
-    let digest = Blake3Digest::hash(&snap_bytes);
-    let key = s3_keys::snapshot(&digest);
-    let any = PutCondition::Unconditional;
-    params.store.put(&key, snap_bytes.clone(), any).await?;
-    objects.push(key);
-    let _ = params.content.publish_snapshot(snap_bytes);
-    Ok(UploadedSnapshot {
-        digest,
-        bundle,
-        objects,
-    })
-}
-
-/// Read a chunk that the replaced snapshot does not hold: from the local cache, else a peer or S3.
-async fn read_outside_carry_set(
-    params: &WorkspaceFlushParams<'_>,
-    digest: &Blake3Digest,
-    path: &str,
-) -> Result<Vec<u8>> {
-    let cause = match params.vfs.flights().read_for_flush(digest).await {
-        Ok(Some(bytes)) => return Ok(Arc::unwrap_or_clone(bytes)),
-        Ok(None) => "it is no longer stored".to_owned(),
-        Err(err) => err.to_string(),
-    };
-    Err(SpaceError::FlushIncomplete {
-        workspace: params.held.lease().workspace.clone(),
-        reason: format!("chunk {digest} of '{path}' cannot be read: {cause}"),
-    })
-}
-
-/// Bundles chunks into packlets, and uploads and indexes each packlet once it is full.
-struct PackletUploads<'a> {
-    params: &'a WorkspaceFlushParams<'a>,
-    builder: PackletBuilder,
-    /// Keys of the packlets uploaded so far.
-    objects: Vec<String>,
-}
-
-impl<'a> PackletUploads<'a> {
-    fn new(params: &'a WorkspaceFlushParams<'a>) -> Self {
-        Self {
-            params,
-            builder: PackletBuilder::new(),
-            objects: Vec::new(),
-        }
-    }
-
-    async fn push(&mut self, digest: Blake3Digest, bytes: Vec<u8>) -> Result<()> {
-        let size = self.builder.approx_bytes().saturating_add(bytes.len());
-        if !self.builder.is_empty() && size > PACKLET_TARGET_BYTES {
-            self.upload().await?;
-        }
-        self.builder.push_chunk(digest, bytes)
-    }
-
-    async fn upload(&mut self) -> Result<()> {
-        assert!(!self.builder.is_empty());
-        let Self { params, .. } = self;
-        let packlet = std::mem::take(&mut self.builder).finish(params.keys)?;
-        let digest = packlet.packlet_blake3;
-        let key = s3_keys::packlet(&digest);
-        let any = PutCondition::Unconditional;
-        params.store.put(&key, packlet.bytes, any).await?;
-        self.objects.push(key);
-        let index = params.packlet_index;
-        let indexed = index.index_packlet(params.store, params.keys, &digest);
-        match indexed.await {
-            // If the packlet is gone already, confirming the commit finds that out and the
-            // flush is repeated.
-            Err(SpaceError::NotFound { key }) => {
-                tracing::warn!(%key, "packlet disappeared after its upload");
-                Ok(())
-            }
-            other => other.map(drop),
-        }
-    }
-
-    /// Upload what is left, and return the keys of all packlets.
-    async fn finish(mut self) -> Result<Vec<String>> {
-        if !self.builder.is_empty() {
-            self.upload().await?;
-        }
-        assert!(self.builder.is_empty());
-        Ok(self.objects)
-    }
-}
 
 /// Stage the tree of an already-decoded [`SnapshotBundle`]. Nobody sees it until it is published.
 pub fn stage_bundle(bundle: &SnapshotBundle) -> Result<Staged> {
@@ -444,6 +68,8 @@ fn stage_dir(
 pub struct LoadedSnapshot {
     /// The complete tree.
     pub tree: Staged,
+    /// Root of the tree, or `None` for a workspace that has no snapshot yet.
+    pub root: Option<Blake3Digest>,
     /// Digests of all chunks that the snapshot names. They are the carry set of a workspace that
     /// has just been attached.
     pub chunks: BTreeSet<Blake3Digest>,
@@ -464,6 +90,7 @@ pub async fn load_snapshot(
     if *snap_digest == empty_workspace_digest() {
         return Ok(LoadedSnapshot {
             tree: Staged::dir(WORKSPACE_DIR_MODE, BTreeMap::new()),
+            root: None,
             chunks: BTreeSet::new(),
         });
     }
@@ -487,6 +114,7 @@ pub async fn load_snapshot(
     let bundle = open_named_snapshot(authority, &named, None, &bytes)?;
     Ok(LoadedSnapshot {
         tree: stage_bundle(&bundle)?,
+        root: Some(bundle.header.root_tree),
         chunks: bundle.chunk_digests(),
     })
 }

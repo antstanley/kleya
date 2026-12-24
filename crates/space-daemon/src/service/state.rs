@@ -2,6 +2,7 @@
 
 use super::{
     durable::{Durability, Fence},
+    flush::OwnAttestations,
     heartbeat::Watching,
     ActiveLease, OwnRecord,
 };
@@ -16,8 +17,8 @@ use space_core::{
     crypto::{verify_space_grant, AttachSubkeys},
     leases::WorkspaceLeaseManager,
     model::{
-        Blake3Digest, CommitAttestation, CommitSigningCert, IrohEndpointId, KeyId, LeaseMode,
-        SpaceConfig, SpaceGrant, SpaceName, StoreCopyWindow, VcsMode, WorkspaceName,
+        Blake3Digest, CommitSigningCert, IrohEndpointId, KeyId, LeaseMode, SpaceConfig, SpaceGrant,
+        SpaceName, StoreCopyWindow, VcsMode, WorkspaceName,
     },
     ports::ObjectStore,
     slices::SpaceIgnore,
@@ -34,6 +35,9 @@ pub(super) struct DaemonState {
     /// Set once the Space has been torn down for good. Nothing is attached after that, because
     /// the daemon ends and would leave a mount behind.
     pub(super) ended: bool,
+    /// Set while the Space is torn down. Its mount is gone, and its workspaces are flushed for the
+    /// last time.
+    pub(super) closing: bool,
 }
 
 #[derive(Default)]
@@ -92,7 +96,7 @@ pub(super) struct AttachedSpace {
     pub(super) ignore: SpaceIgnore,
     /// Copy windows of the manifest that was verified at the last attach.
     pub(super) store_copies: Vec<StoreCopyWindow>,
-    pub(super) marks: LeaseMarksFile,
+    pub(super) marks: Arc<LeaseMarksFile>,
     pub(super) store: Arc<dyn ObjectStore>,
     pub(super) host_endpoint: IrohEndpointId,
     /// Server of the current mount. `None` while the Space is not mounted.
@@ -109,7 +113,7 @@ pub(super) struct AttachedSpace {
     /// Workspaces that another host has taken since they were attached here.
     pub(super) fenced: BTreeMap<WorkspaceName, Fence>,
     pub(super) certs_by_id: BTreeMap<Blake3Digest, OwnRecord<CommitSigningCert>>,
-    pub(super) attestations_by_payload: BTreeMap<Blake3Digest, OwnRecord<CommitAttestation>>,
+    pub(super) attestations_by_payload: OwnAttestations,
     /// `updated_at` of the presence record this run stored last.
     pub(super) presence_updated_at: Option<u64>,
     /// Key generation in that record.
@@ -182,7 +186,8 @@ impl AttachedSpace {
         &'a self,
         subkeys: &'a AttachSubkeys,
     ) -> WorkspaceLeaseManager<'a> {
-        WorkspaceLeaseManager::new(self.authority(subkeys), self.store.as_ref(), &self.marks)
+        let marks = self.marks.as_ref();
+        WorkspaceLeaseManager::new(self.authority(subkeys), self.store.as_ref(), marks)
     }
 
     pub(super) fn active_lease(&self, workspace: &WorkspaceName) -> Result<&ActiveLease> {
@@ -276,6 +281,11 @@ impl AttachedSpace {
         let subkeys = self.require_live_subkeys(now)?;
         self.check_writable()?;
         Ok(subkeys)
+    }
+
+    /// Where the kernel serves the Space now.
+    pub(super) fn mounted_at(&self) -> Option<PathBuf> {
+        self.mountpoint.clone().filter(|_| self.nfs.is_some())
     }
 
     /// Whether the Space is where it was asked to be. One without a mountpoint always is.

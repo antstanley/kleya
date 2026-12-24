@@ -251,6 +251,7 @@ fn spawn_daemon(
         os_mounts: Arc::new(FakeMounts::default()),
         clock: Arc::new(SystemClock),
         heartbeats_on_request: false,
+        flushes_in_background: false,
     };
     start(opts, CancellationToken::new()).unwrap()
 }
@@ -446,7 +447,10 @@ async fn route_key_isolation_and_pq_peer_chunk_snapshot_transfer() {
     let chunk_bytes = b"verified peer chunk payload ".repeat(4_096);
     let snap_bytes = b"sealed snapshot object payload ".repeat(4_096);
     let chunk_digest = beta.daemon().publish_chunk(&chunk_bytes).unwrap();
-    let snap_digest = beta.daemon().publish_snapshot(snap_bytes.clone()).unwrap();
+    let published = WorkspaceName::new("published").unwrap();
+    let snap_digest = beta
+        .daemon()
+        .publish_snapshot(&published, snap_bytes.clone());
     let missing_digest = Blake3Digest::hash(b"not-present");
 
     // Host Y's gamma connects to Host X on Space B's route key, runs ML-KEM-768 + channel_binding,
@@ -1210,6 +1214,8 @@ struct OrderedObjectStore {
     lose_lease_reply: AtomicBool,
     /// Writes wait while a test holds this for writing.
     gate: tokio::sync::RwLock<()>,
+    /// The next lease that is stored waits while a test holds this for writing.
+    lease_gate: (AtomicBool, tokio::sync::RwLock<()>),
     /// Reads of snapshots wait while a test holds this for writing.
     snapshot_gate: tokio::sync::RwLock<()>,
     /// Reads of snapshots that have begun.
@@ -1224,6 +1230,7 @@ impl OrderedObjectStore {
             slow_packlets: None,
             lose_lease_reply: AtomicBool::new(false),
             gate: tokio::sync::RwLock::new(()),
+            lease_gate: (AtomicBool::new(false), tokio::sync::RwLock::new(())),
             snapshot_gate: tokio::sync::RwLock::new(()),
             snapshot_reads: AtomicUsize::new(0),
         }
@@ -1286,6 +1293,10 @@ impl ObjectStore for OrderedObjectStore {
     ) -> space_core::Result<String> {
         self.puts.lock().unwrap().push(key.to_owned());
         drop(self.gate.read().await);
+        let (waits, lease_gate) = &self.lease_gate;
+        if key.starts_with("leases/") && waits.swap(false, Ordering::SeqCst) {
+            drop(lease_gate.read().await);
+        }
         if let Some((clock, seconds)) = &self.slow_packlets {
             if key.starts_with("packlets/") {
                 clock.advance(*seconds);
@@ -1348,6 +1359,7 @@ fn daemon_options(
         sign_program: DEFAULT_SIGN_PROGRAM.into(),
         os_mounts,
         clock,
+        flushes_in_background: false,
         heartbeats_on_request: true,
     }
 }
@@ -2022,6 +2034,7 @@ async fn duplicate_space_daemon_lock_peer_presence_cleanup_and_reader_gc_rejecte
         os_mounts: Arc::new(FakeMounts::default()),
         clock: Arc::new(SystemClock),
         heartbeats_on_request: false,
+        flushes_in_background: false,
     };
     assert!(start(dup_opts, CancellationToken::new()).is_err());
 

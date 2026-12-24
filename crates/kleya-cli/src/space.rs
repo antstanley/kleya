@@ -66,6 +66,7 @@ mod status;
 mod unmount;
 
 pub(crate) use access::Change;
+use access::INTERRUPTED;
 pub(crate) use node_access::{find_node, NodeAccess, NodeMember};
 use owner::{overtaken, CurrentAccess, Owner};
 pub(crate) use unmount::unmount_at;
@@ -226,7 +227,7 @@ pub async fn run_space(
         SpaceCommand::Status { name, json } => {
             status::run_status(&parse_space_name(&name)?, json).await
         }
-        SpaceCommand::Ws { action } => run_space_ws(action).await,
+        SpaceCommand::Ws { action } => run_space_ws(action, cancel).await,
         SpaceCommand::Attach {
             name,
             node,
@@ -480,7 +481,7 @@ fn mint_worker_authority(
     Ok(authority)
 }
 
-async fn run_space_ws(action: SpaceWsCommand) -> Result<i32> {
+async fn run_space_ws(action: SpaceWsCommand, cancel: &CancellationToken) -> Result<i32> {
     match action {
         SpaceWsCommand::Attach {
             name,
@@ -506,6 +507,9 @@ async fn run_space_ws(action: SpaceWsCommand) -> Result<i32> {
             ))?;
             Ok(0)
         }
+        SpaceWsCommand::Flush { name, ws } => {
+            flush_workspace(&parse_space_name(&name)?, &parse_ws_name(&ws)?, cancel).await
+        }
         SpaceWsCommand::Release { name, ws } => {
             let space_name = parse_space_name(&name)?;
             let ws_name = parse_ws_name(&ws)?;
@@ -525,37 +529,40 @@ async fn run_space_ws(action: SpaceWsCommand) -> Result<i32> {
             Ok(0)
         }
         SpaceWsCommand::List { name, json } => {
-            let space_name = parse_space_name(&name)?;
-            let resp = send_local_space_ipc(
-                space_name.as_str(),
-                &SpaceIpcRequest::Status {
-                    ipc_version: IPC_VERSION_V1,
-                },
-            )
-            .await?;
-            match resp {
-                SpaceIpcResponse::Status {
-                    leased_workspaces, ..
-                } => {
-                    if json {
-                        let items: Vec<serde_json::Value> = leased_workspaces
-                            .iter()
-                            .map(|w| serde_json::json!({ "workspace": w }))
-                            .collect();
-                        print_json_list(&items)?;
-                    } else {
-                        for ws in leased_workspaces {
-                            output::line(&ws)?;
-                        }
-                    }
-                    Ok(0)
-                }
-                SpaceIpcResponse::Error { code, reason } => {
-                    Err(map_space_ipc_error(code, space_name.as_str(), None, reason))
-                }
-                _ => Err(Error::Io(io::Error::other("unexpected status response"))),
-            }
+            list_workspaces(&parse_space_name(&name)?, json).await
         }
+    }
+}
+
+async fn list_workspaces(space_name: &SpaceName, json: bool) -> Result<i32> {
+    let resp = send_local_space_ipc(
+        space_name.as_str(),
+        &SpaceIpcRequest::Status {
+            ipc_version: IPC_VERSION_V1,
+        },
+    )
+    .await?;
+    match resp {
+        SpaceIpcResponse::Status {
+            leased_workspaces, ..
+        } => {
+            if json {
+                let items: Vec<serde_json::Value> = leased_workspaces
+                    .iter()
+                    .map(|w| serde_json::json!({ "workspace": w }))
+                    .collect();
+                print_json_list(&items)?;
+            } else {
+                for ws in leased_workspaces {
+                    output::line(&ws)?;
+                }
+            }
+            Ok(0)
+        }
+        SpaceIpcResponse::Error { code, reason } => {
+            Err(map_space_ipc_error(code, space_name.as_str(), None, reason))
+        }
+        _ => Err(Error::Io(io::Error::other("unexpected status response"))),
     }
 }
 
@@ -1362,6 +1369,31 @@ async fn dispatch_space_request(
     }
 }
 
+/// Have the daemon store every edit of a workspace. An interrupt ends only the wait for that.
+async fn flush_workspace(
+    space: &SpaceName,
+    workspace: &WorkspaceName,
+    cancel: &CancellationToken,
+) -> Result<i32> {
+    let request = SpaceIpcRequest::WsFlush {
+        ipc_version: IPC_VERSION_V1,
+        workspace: workspace.clone(),
+    };
+    let answer = tokio::select! {
+        biased;
+        answer = send_local_space_ipc(space.as_str(), &request) => answer?,
+        () = cancel.cancelled() => {
+            output::hint("interrupted; the workspace is still being flushed");
+            return Ok(INTERRUPTED);
+        }
+    };
+    expect_space_ok(space.as_str(), Some(workspace.as_str()), answer)?;
+    output::line(format_args!(
+        "flushed workspace '{workspace}' in space '{space}'"
+    ))?;
+    Ok(0)
+}
+
 pub(crate) async fn send_local_space_ipc(
     space_name: &str,
     req: &SpaceIpcRequest,
@@ -1793,6 +1825,7 @@ mod tests {
 
         for state in [
             WorkspaceFlushState::Pending,
+            WorkspaceFlushState::Flushing,
             WorkspaceFlushState::Failing,
             WorkspaceFlushState::Suspended,
         ] {

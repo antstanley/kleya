@@ -1,4 +1,4 @@
-//! `kleya space unmount`, `status` and `ws release` with a scripted `kleya-spaced`.
+//! `kleya space unmount`, `status`, `ws flush` and `ws release` with a scripted `kleya-spaced`.
 
 use super::{
     kleya_bin,
@@ -67,6 +67,9 @@ fn unmounted(store_retained: bool, durability: Option<DurabilityStatus>) -> Spac
 /// How often `unmount` was asked for, and with which flags: force, offline, discard.
 type Asked = Vec<(bool, bool, bool)>;
 
+/// The only workspace whose flush is ever answered.
+const FLUSHED: &str = "main";
+
 struct Host {
     tmp: tempfile::TempDir,
     bin: PathBuf,
@@ -94,6 +97,7 @@ impl Host {
         let listener = PrivateUnixListener::bind(socket).unwrap();
         let asked = Arc::clone(&self.asked);
         tokio::spawn(async move {
+            let mut unanswered = Vec::new();
             loop {
                 let mut stream = listener.accept().await;
                 let Ok(request) = read_frame::<_, SpaceIpcRequest>(&mut stream).await else {
@@ -102,6 +106,14 @@ impl Host {
                 let answer = match request {
                     SpaceIpcRequest::Status { .. } => &status,
                     SpaceIpcRequest::WsRelease { .. } => &SpaceIpcResponse::Ok,
+                    SpaceIpcRequest::WsFlush { workspace, .. } if workspace.as_str() == FLUSHED => {
+                        &SpaceIpcResponse::Ok
+                    }
+                    SpaceIpcRequest::WsFlush { .. } => {
+                        asked.lock().unwrap().push((false, false, false));
+                        unanswered.push(stream);
+                        continue;
+                    }
                     SpaceIpcRequest::Unmount {
                         force,
                         offline,
@@ -382,4 +394,28 @@ async fn a_release_warns_of_commits_that_stay_here() {
             "{stderr}"
         );
     }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_interrupt_ends_only_the_wait_for_a_flush() {
+    let host = Host::new();
+    host.serve(status(false, None), unmounted(false, None));
+    let (code, stdout, stderr) = host.run(&["ws", "flush", "demo", FLUSHED]).await;
+    assert_eq!((code, stderr.as_str()), (0, ""));
+    assert_eq!(stdout, "flushed workspace 'main' in space 'demo'\n");
+
+    let command = OnTerminal::start(host.space(&["ws", "flush", "demo", "slow"]), "");
+    let started = Instant::now();
+    while host.asked().is_empty() {
+        assert!(started.elapsed() < PATIENCE);
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    command.interrupt();
+    let (code, stdout, screen) = command.end().await;
+    assert_eq!((code, stdout.as_str()), (130, ""));
+    assert!(screen.contains("still being flushed"), "{screen}");
+
+    let (code, _, stderr) = host.run(&["ws", "flush", "demo", "not/a/name"]).await;
+    assert_ne!(code, 0, "{stderr}");
+    assert_eq!(host.asked().len(), 1);
 }

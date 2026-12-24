@@ -18,7 +18,10 @@ use space_core::{
     authority::{open_record, LEASE_AAD, QUARANTINE_AAD},
     crypto::{s3_keys, sign_space_grant, AttachSubkeys, HybridSigningKeyPair},
     fakes::FakeClock,
-    limits::{GC_GRANT_TTL_SECONDS, GC_RETENTION_SECONDS, IPC_VERSION_V1, LEASE_HEARTBEAT_SECONDS},
+    limits::{
+        GC_GRANT_TTL_SECONDS, GC_RETENTION_SECONDS, IPC_VERSION_V1, LEASE_HEARTBEAT_SECONDS,
+        RECLAIM_QUIET_SECONDS,
+    },
     model::{
         worker::{WorkerLockAuthority, WorkerRequest, WorkerResponse},
         Blake3Digest, CommitVcs, GrantRole, IrohEndpointId, LeaseMode, QuarantineRecord,
@@ -398,6 +401,23 @@ async fn expire(host: &Machine, root: &Path) {
 }
 
 /// What a child does. It ends without cleaning up, unless it is killed before.
+/// Give up the extents of every flushed file, and return how many had any.
+async fn reclaim_all(host: &Machine) -> usize {
+    let vfs = host.daemon.daemon().vfs().await.unwrap();
+    let later = 2 * RECLAIM_QUIET_SECONDS * 1_000_000_000;
+    let now_ns = vfs.store().next_monotonic_ns() + later;
+    vfs.reclaim_quiet(now_ns, || false).unwrap().files
+}
+
+/// Move a file to where no snapshot contains it.
+async fn hide(host: &Machine) {
+    let vfs = host.daemon.daemon().vfs().await.unwrap();
+    let dir = vfs.lookup_rel_path("ws/dev").unwrap().unwrap();
+    let target = vfs.mkdir(dir, "target", SAttr3::default()).unwrap().ino;
+    vfs.rename(dir, "big", target, "big").unwrap();
+    host.flush().await.unwrap();
+}
+
 async fn act(what: &str, root: &Path) {
     match what {
         "edit" => return edit(root).await,
@@ -416,15 +436,16 @@ async fn act(what: &str, root: &Path) {
             mark(root, "signed");
             host.flush().await.unwrap();
         }
+        // The files are flushed, and no program uses them any more.
+        "flush and reclaim" => {
+            assert_ok(&host.attach(false).await);
+            write_late(&host, root).await;
+            host.flush().await.unwrap();
+            assert_eq!(reclaim_all(&host).await, 4);
+        }
         // Nothing is read, so all content is in the bucket only.
         "hold" => assert_ok(&host.attach(false).await),
-        "hide" => {
-            let vfs = host.daemon.daemon().vfs().await.unwrap();
-            let dir = vfs.lookup_rel_path("ws/dev").unwrap().unwrap();
-            let target = vfs.mkdir(dir, "target", SAttr3::default()).unwrap().ino;
-            vfs.rename(dir, "big", target, "big").unwrap();
-            host.flush().await.unwrap();
-        }
+        "hide" => hide(&host).await,
         "release" => {
             assert_ok(&host.release().await);
             mark(root, "released");
@@ -607,6 +628,11 @@ async fn check_kept(root: PathBuf) {
 #[test]
 fn a_crash_after_a_restart_and_during_a_flush_loses_nothing() {
     at_every_step(&["edit"], "resume and flush", check_kept);
+}
+
+#[test]
+fn a_crash_while_local_extents_are_given_up_loses_nothing() {
+    at_every_step(&["edit"], "flush and reclaim", check_kept);
 }
 
 /// A flush without a file that this host has not changed: it was moved to an ignored directory.

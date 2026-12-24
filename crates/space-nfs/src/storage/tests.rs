@@ -18,7 +18,7 @@ fn store() -> (tempfile::TempDir, EncryptedLocalStore) {
 /// A file with local extents. Without its inode, the extents would be removed on reopening.
 fn put_file(store: &EncryptedLocalStore, ino: u64, size: u64) {
     let mut inode = StoredInode::new(ino, FType3::Reg, 0o644, (0, 0), 5);
-    inode.has_upper_extents = true;
+    inode.has_extents = true;
     inode.size = size;
     let mut tx = store.begin(Room::Free).unwrap();
     tx.put_inode(&inode).unwrap();
@@ -179,7 +179,7 @@ fn a_reopened_store_goes_on_where_it_was() {
     let mut tx = store.begin(Room::Free).unwrap();
     let ino = tx.alloc_ino().unwrap();
     let mut inode = StoredInode::new(ino, FType3::Reg, 0o644, (0, 0), future);
-    inode.has_upper_extents = true;
+    inode.has_extents = true;
     inode.size = 4;
     tx.put_inode(&inode).unwrap();
     tx.write_extents(ino, 0, b"edit").unwrap();

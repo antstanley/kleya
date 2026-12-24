@@ -31,8 +31,8 @@ use std::{collections::BTreeSet, time::Duration};
 use tokio::task::JoinSet;
 use tokio_util::sync::CancellationToken;
 
-/// Exit code of a command that was interrupted before it changed anything.
-const INTERRUPTED: i32 = 130;
+/// Exit code of a command that was interrupted.
+pub(super) const INTERRUPTED: i32 = 130;
 
 /// The bindings of this host, to give endpoints the names of Nodes.
 pub(super) struct Nodes(Vec<HostBinding>);

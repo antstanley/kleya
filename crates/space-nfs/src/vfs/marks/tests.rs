@@ -314,7 +314,7 @@ async fn a_capture_covers_what_came_before_it() {
         (found.files, found.bytes)
     };
     assert_eq!(counted(&vfs), (2, 100));
-    let captured = vfs.begin_capture(&main_ws()).unwrap();
+    let captured = vfs.begin_capture(&main_ws()).unwrap().until_ns;
     assert!(!vfs.is_edited_since_capture(&main_ws()).unwrap());
     assert!(vfs.store.edits().unwrap().is_unflushed(&main_ws()));
     apply(&vfs, Op::Write("ws/main/b", 0, 2, 7)).await;
@@ -336,7 +336,7 @@ async fn a_capture_covers_what_came_before_it() {
         "only what changed since the capture is left"
     );
     assert!(vfs.store.edits().unwrap().is_unflushed(&main_ws()));
-    confirm(vfs.begin_capture(&main_ws()).unwrap());
+    confirm(vfs.begin_capture(&main_ws()).unwrap().until_ns);
     assert_eq!(counted(&vfs), (0, 0));
 
     // A new name or mode is an edit without unflushed content.
@@ -357,7 +357,7 @@ async fn content_that_enters_a_workspace_is_unflushed_there() {
     ] {
         apply(&vfs, op).await;
     }
-    let captured = vfs.begin_capture(&main_ws()).unwrap();
+    let captured = vfs.begin_capture(&main_ws()).unwrap().until_ns;
     let mut tx = vfs.store.begin(Room::Free).unwrap();
     tx.update_edits(|edits| {
         edits.confirm(&main_ws(), captured);
@@ -394,7 +394,9 @@ async fn loading_a_file_for_a_write_that_is_refused_is_no_edit() {
 }
 
 fn confirm_all(vfs: &SpaceVfs, workspaces: &[WorkspaceName]) {
-    let captured = workspaces.iter().map(|ws| vfs.begin_capture(ws).unwrap());
+    let captured = workspaces
+        .iter()
+        .map(|ws| vfs.begin_capture(ws).unwrap().until_ns);
     let captured: Vec<u64> = captured.collect();
     let mut tx = vfs.store.begin(Room::Free).unwrap();
     tx.update_edits(|edits| {

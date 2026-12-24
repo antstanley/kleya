@@ -3,10 +3,14 @@
 
 mod decoded;
 mod edits;
+mod pins;
 mod tx;
+mod view;
 
 pub use edits::{EditLedger, EditMark, EditState};
+pub use pins::ExtentPin;
 pub use tx::StoreTx;
+pub use view::{ExtentList, StoreView};
 
 use crate::{
     cache::{CacheStats, ChunkCache, ChunkOrigin},
@@ -17,7 +21,8 @@ use crate::{
     volume::{measure_volume_of, VolumeSpace},
 };
 use decoded::DecodedInodes;
-use redb::{Database, ReadableTable, TableDefinition, WriteTransaction};
+use pins::Pins;
+use redb::{Database, ReadTransaction, ReadableTable, TableDefinition, WriteTransaction};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use space_core::{
     crypto::{open_local_blob, seal_local_blob},
@@ -93,7 +98,8 @@ pub struct StoredInode {
     pub createverf: Option<[u8; VERF3_LEN]>,
     /// Symlink target string when `ftype == FType3::Lnk`.
     pub symlink_target: Option<String>,
-    /// Optional remote Merkle payload backing sparse cold reads.
+    /// How a snapshot stores the content, if that is known. Every change of the content removes
+    /// it, and the next flush that has stored the content sets it.
     pub remote_payload: Option<InodePayload>,
     /// Optional cached `ChunkRef` list for `InodePayload::Chunked` files. Copies of the inode
     /// share it, because it can be long.
@@ -102,8 +108,9 @@ pub struct StoredInode {
         deserialize_with = "deserialize_manifest"
     )]
     pub remote_manifest: Option<Arc<Vec<ChunkRef>>>,
-    /// `true` once any local write has materialized `64 KiB` upper extents.
-    pub has_upper_extents: bool,
+    /// Whether the content is in local extents. A file that has `remote_payload` as well is
+    /// flushed, and its extents can be given up as soon as its chunks can be read elsewhere.
+    pub has_extents: bool,
     /// When a client last changed the content here, in nanoseconds since Unix epoch. `0` if none
     /// has.
     pub content_ns: u64,
@@ -130,7 +137,22 @@ impl StoredInode {
     /// Whether the content is that of the remote payload and not of local extents.
     #[must_use]
     pub const fn is_remote(&self) -> bool {
-        self.remote_payload.is_some() && !self.has_upper_extents
+        self.remote_payload.is_some() && !self.has_extents
+    }
+
+    /// Whether the content is in local extents and in a stored snapshot.
+    #[must_use]
+    pub const fn is_flushed(&self) -> bool {
+        self.remote_payload.is_some() && self.has_extents
+    }
+
+    /// Note that a client changes the content at `now_ns`, which is then in local extents only.
+    pub fn change_content(&mut self, now_ns: u64) {
+        assert!(now_ns > self.content_ns);
+        self.has_extents = true;
+        self.content_ns = now_ns;
+        self.remote_payload = None;
+        self.remote_manifest = None;
     }
 
     /// An empty file, directory or symlink made at `now_ns`, with the smallest link count.
@@ -152,7 +174,7 @@ impl StoredInode {
             symlink_target: None,
             remote_payload: None,
             remote_manifest: None,
-            has_upper_extents: false,
+            has_extents: false,
             content_ns: 0,
             artifact_published: false,
         }
@@ -259,6 +281,8 @@ pub struct EncryptedLocalStore {
     extent_seq: AtomicU64,
     /// Held shared while extents are looked up and read, and exclusively to delete replaced ones.
     extents_in_use: RwLock<()>,
+    /// Replaced extents that snapshots still have to read.
+    pins: Pins,
 }
 
 /// Keeps the kind of an I/O error, by which a full disk is recognised.
@@ -488,6 +512,7 @@ impl EncryptedLocalStore {
             last_ns: AtomicU64::new(wall_nanos()),
             extent_seq: AtomicU64::new(1),
             extents_in_use: RwLock::new(()),
+            pins: Pins::default(),
         })
     }
 
@@ -504,7 +529,7 @@ impl EncryptedLocalStore {
                 let (ino, sealed) = row.map_err(map_redb)?;
                 let inode = StoredInode::open(&key, ino.value(), sealed.value())?;
                 newest_ns = newest_ns.max(inode.ctime_ns).max(inode.content_ns);
-                if inode.has_upper_extents {
+                if inode.has_extents {
                     with_extents.insert(inode.ino);
                 }
             }
@@ -572,6 +597,11 @@ impl EncryptedLocalStore {
     /// Borrow the key for one operation. [`EncryptedLocalStore::lock`] waits until it is returned.
     fn key(&self) -> Result<RwLockReadGuard<'_, LocalKey>> {
         borrow_key(&self.k_local)
+    }
+
+    /// Space that is missing before a file can grow by `bytes`.
+    pub(crate) fn missing_space(&self, bytes: u64) -> u64 {
+        self.cache.missing_space(bytes)
     }
 
     /// Start a change of the database, if the volume has room for it.
@@ -716,6 +746,15 @@ impl EncryptedLocalStore {
     pub fn get_inode(&self, ino: u64) -> Result<Option<StoredInode>> {
         let key = self.key()?;
         let tx = self.db.begin_read().map_err(map_redb)?;
+        self.inode_in(&key, &tx, ino)
+    }
+
+    fn inode_in(
+        &self,
+        key: &LocalKey,
+        tx: &ReadTransaction,
+        ino: u64,
+    ) -> Result<Option<StoredInode>> {
         let tbl = tx.open_table(INODES_TABLE).map_err(map_redb)?;
         let Some(guard) = tbl.get(ino).map_err(map_redb)? else {
             return Ok(None);
@@ -724,7 +763,7 @@ impl EncryptedLocalStore {
         if let Some(inode) = self.decoded.get(ino, sealed) {
             return Ok(Some(inode));
         }
-        let inode = StoredInode::open(&key, ino, sealed)?;
+        let inode = StoredInode::open(key, ino, sealed)?;
         self.decoded.put(sealed, &inode);
         Ok(Some(inode))
     }

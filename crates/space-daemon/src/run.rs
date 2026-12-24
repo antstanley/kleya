@@ -27,6 +27,8 @@ pub struct RunningDaemon {
     expiry_task: JoinHandle<()>,
     access_task: JoinHandle<()>,
     heartbeat_task: JoinHandle<()>,
+    flush_task: Option<JoinHandle<()>>,
+    reclaim_task: JoinHandle<()>,
     instance_lock: Flock<File>,
 }
 
@@ -68,6 +70,10 @@ impl RunningDaemon {
         let _ = self.registration_task.await;
         let _ = self.expiry_task.await;
         let _ = self.access_task.await;
+        if let Some(flush_task) = self.flush_task {
+            let _ = flush_task.await;
+        }
+        let _ = self.reclaim_task.await;
         self.daemon.stop_heartbeats();
         let _ = self.heartbeat_task.await;
         let res = self.daemon.shutdown_cleanup().await;
@@ -154,6 +160,7 @@ pub fn start(options: DaemonOptions, shutdown: CancellationToken) -> Result<Runn
     let control_socket = ensure_control_socket_path(&options.run_dir, options.space.as_str())?;
     let listener = bind_control_listener(control_socket.clone())?;
     let on_request = options.heartbeats_on_request;
+    let flushes_in_background = options.flushes_in_background;
     let daemon = SpaceDaemon::new(options, control_socket.clone())?;
     let registration_task = daemon.mesh().spawn_registration(shutdown.clone());
     let ipc_task = spawn_ipc_server(listener, Arc::clone(&daemon), shutdown.clone());
@@ -164,6 +171,11 @@ pub fn start(options: DaemonOptions, shutdown: CancellationToken) -> Result<Runn
     } else {
         tokio::spawn(Arc::clone(&daemon).run_heartbeats())
     };
+    let flushing = flushes_in_background.then(|| Arc::clone(&daemon));
+    let flushing = flushing.map(|daemon| daemon.flush_in_background(shutdown.clone()));
+    let flush_task = flushing.map(tokio::spawn);
+    let reclaiming = Arc::clone(&daemon).reclaim_in_background(shutdown.clone());
+    let reclaim_task = tokio::spawn(reclaiming);
     Ok(RunningDaemon {
         daemon,
         control_socket,
@@ -173,6 +185,8 @@ pub fn start(options: DaemonOptions, shutdown: CancellationToken) -> Result<Runn
         expiry_task,
         access_task,
         heartbeat_task,
+        flush_task,
+        reclaim_task,
         instance_lock,
     })
 }

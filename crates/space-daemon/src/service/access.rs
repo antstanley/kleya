@@ -174,7 +174,7 @@ impl SpaceDaemon {
                 _ => Err(not_attached(&self.options.space)),
             };
         };
-        // Read before waiting for the state, which a flush may hold for long: it finds the
+        // Read before waiting for the state, which others may hold for long: a flush finds the
         // record as soon as it has been read.
         let followed = self.access.refresh(&source).await?;
         self.evict_ended_grant_if_needed().await;

@@ -289,6 +289,82 @@ async fn a_flush_counts_as_the_check() {
     host.stop().await;
 }
 
+/// A flush can take hours, and learns of a takeover only at its end. Programs are stopped at the
+/// next heartbeat all the same, and the edits are put in quarantine once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_takeover_is_noticed_while_a_flush_uploads() {
+    for (seed, goes_through) in [(0xA5, true), (0xA6, false)] {
+        let (lab, host) = holder(seed, LeaseMode::Strict).await;
+        let host = Arc::new(host);
+        host.write("agent-1/edit.bin", &content(2)).await;
+        let other = take_over(&lab).await;
+        let (reached, go_on) = (Arc::new(Notify::new()), Arc::new(Notify::new()));
+        let hook = (Arc::clone(&reached), Arc::clone(&go_on));
+        host.line.before_each(move |request| {
+            let (reached, go_on) = hook.clone();
+            let is_upload = request.is(Op::Put, "packlets/");
+            async move {
+                if !is_upload {
+                    return Act::Go;
+                }
+                reached.notify_one();
+                go_on.notified().await;
+                if goes_through {
+                    Act::Go
+                } else {
+                    Act::Fail
+                }
+            }
+        });
+        let flushing = Arc::clone(&host);
+        let flush = tokio::spawn(async move { flushing.flush().await });
+        timeout(PATIENCE, reached.notified()).await.unwrap();
+
+        lab.clock.advance(BEAT);
+        let beating = Arc::clone(&host);
+        let beat = tokio::spawn(async move { beating.heartbeat().await });
+        let fenced = async {
+            while !host.is_read_only().await {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        };
+        timeout(PATIENCE, fenced).await.unwrap();
+        assert_eq!(lease_state(&host).await, WorkspaceLeaseState::Fenced);
+        assert_eq!(
+            create(&host, "ws/agent-1", "new").await,
+            Err(NfsStat3::RoFs)
+        );
+        assert!(!flush.is_finished() && !beat.is_finished());
+        assert_eq!(host.read("agent-1/edit.bin").await, Some(content(2)));
+
+        host.line.clear();
+        go_on.notify_one();
+        let flushed = timeout(PATIENCE, flush).await.unwrap().unwrap();
+        assert!(flushed.is_err());
+        assert_eq!(timeout(PATIENCE, beat).await.unwrap().unwrap(), 1);
+        assert_eq!(host.state().await, Some(WorkspaceFlushState::Fenced));
+        let kept = files(&[("edit.bin", &content(2)), ("file.bin", &content(1))]);
+        assert_eq!(host.quarantined_files().await, [kept]);
+        assert_eq!(lab.keys("quarantine/").await.len(), 1);
+        assert_eq!(host.read(FILE).await, Some(content(9)));
+        Arc::into_inner(host).unwrap().stop().await;
+        other.stop().await;
+    }
+}
+
+/// Nothing is stored then, but the lease is read.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_flush_without_edits_ends_a_pause_too() {
+    let (_lab, host) = holder(0xA7, LeaseMode::Strict).await;
+    pause(&host).await;
+    host.line.clear();
+    host.flush().await.unwrap();
+    assert_eq!(host.line.count(Op::Put, ""), 0);
+    assert_eq!(lease_state(&host).await, WorkspaceLeaseState::Held);
+    assert_eq!(create(&host, "ws/agent-1", "new").await, Ok(()));
+    host.stop().await;
+}
+
 /// `ws-lease` answers `kleya space exec`, which must hear of a takeover during any flush.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_state_of_a_lease_is_told_while_a_flush_runs() {

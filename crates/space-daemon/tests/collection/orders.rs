@@ -162,6 +162,17 @@ async fn only_a_request_that_the_gate_held_back_for_long_may_time_out() {
     }
 }
 
+fn remove_files(directory: &Path) {
+    for entry in std::fs::read_dir(directory).unwrap() {
+        let entry = entry.unwrap();
+        if entry.file_type().unwrap().is_dir() {
+            remove_files(&entry.path());
+        } else {
+            std::fs::remove_file(entry.path()).unwrap();
+        }
+    }
+}
+
 async fn poll_once<T>(mut future: Pin<&mut impl Future<Output = T>>) -> Option<T> {
     std::future::poll_fn(|cx| match future.as_mut().poll(cx) {
         Poll::Ready(done) => Poll::Ready(Some(done)),
@@ -211,6 +222,10 @@ struct Tally {
     quarantined: u64,
     /// Takeovers that a heartbeat found.
     noticed: u64,
+    /// Edits made while a flush was under way.
+    beside: u64,
+    /// Files whose local extents were given up.
+    reclaimed: u64,
 }
 
 struct World {
@@ -226,6 +241,8 @@ struct World {
     flush: Option<(usize, Paused<Result<Blake3Digest>>)>,
     /// Whether the connection of the running flush breaks at its lease update.
     breaks: bool,
+    /// What the host of the running flush serves, and the files that were written meanwhile.
+    beside: Option<(Arc<SpaceVfs>, Files)>,
     next_content: u64,
     tally: Tally,
     log: Vec<String>,
@@ -244,6 +261,7 @@ impl World {
             collection: None,
             flush: None,
             breaks: false,
+            beside: None,
             next_content: 10,
             tally: Tally::default(),
             log: Vec::new(),
@@ -316,7 +334,7 @@ impl World {
 
     /// Start a flush that runs one request at a time. It may send its lease late, or lose its
     /// connection at that request, which then takes effect or does not.
-    fn start_flush(&mut self, host: usize) {
+    async fn start_flush(&mut self, host: usize) {
         let breaks = self.random.below(4) == 0;
         let at_break = self.random.pick(&[Act::LoseAnswer, Act::Fail]);
         let broken = Arc::new(AtomicBool::new(false));
@@ -344,6 +362,8 @@ impl World {
                 act
             }
         });
+        let served = self.hosts[host].daemon().daemon().vfs().await.unwrap();
+        self.beside = Some((served, Files::new()));
         let flushing = Arc::clone(&self.hosts[host]);
         let task = tokio::spawn(async move { flushing.flush().await });
         self.flush = Some((host, Paused { gate, task }));
@@ -355,6 +375,51 @@ impl World {
         };
         self.log
             .push(format!("flush {host} sent {delay} s late, {end}"));
+    }
+
+    /// Write a file while the flush of its workspace is stopped somewhere. That needs neither the
+    /// bucket nor the state of the daemon, which the flush may have locked.
+    async fn edit_beside_flush(&mut self) {
+        let Some((vfs, written)) = &mut self.beside else {
+            return;
+        };
+        let name = self.random.pick(&["a", "b", "c"]);
+        let directory = vfs.lookup_rel_path("ws/agent-1").unwrap();
+        let may_write = |dir: &u64| vfs.access(*dir, access3::MODIFY).unwrap().0 > 0;
+        let Some(directory) = directory.filter(may_write) else {
+            // Only a workspace that another host has taken is closed or gone.
+            let lease = self.lab.stored_lease().await.unwrap();
+            let host = self.flush.as_ref().map(|(host, _)| *host).unwrap();
+            let is_here = lease.holder == Some(self.hosts[host].endpoint());
+            assert!(!is_here, "{host} cannot write: {}", self.history());
+            return;
+        };
+        self.next_content += 1;
+        let bytes = content(self.next_content);
+        let how = CreateHow3::Unchecked(SAttr3 {
+            size: Some(0),
+            ..SAttr3::default()
+        });
+        let file = vfs.create(directory, name, how).await.unwrap();
+        vfs.write(file.ino, 0, &bytes).await.unwrap();
+        written.insert(name.to_owned(), bytes);
+        self.tally.beside += 1;
+        self.log.push(format!("writes {name} beside the flush"));
+    }
+
+    /// Give up the local extents of all flushed files, as if they had been quiet for long, and
+    /// lose the cache, so that every file has to be read from the bucket.
+    async fn reclaim(&mut self, host: usize) {
+        let is_flushing = self.flush.as_ref().is_some_and(|(busy, _)| *busy == host);
+        let vfs = match &self.beside {
+            Some((vfs, _)) if is_flushing => Arc::clone(vfs),
+            _ => self.hosts[host].daemon().daemon().vfs().await.unwrap(),
+        };
+        let reclaimed = vfs.reclaim_quiet(u64::MAX, || false).unwrap();
+        remove_files(vfs.store().cache_dir());
+        self.tally.reclaimed += reclaimed.files as u64;
+        self.log
+            .push(format!("{host} reclaims {}", reclaimed.files));
     }
 
     /// Let the running flush end, or cut its connection and restart its host.
@@ -370,6 +435,8 @@ impl World {
         let gate = Arc::clone(&flush.gate);
         let result = flush.finish().await;
         self.hosts[host].line.clear();
+        let written = self.beside.take().map(|(_, written)| written);
+        let written = written.unwrap_or_default();
         self.log.push(format!("flush {host} ended {result:?}"));
         if crash {
             Box::pin(self.restart(host)).await;
@@ -378,21 +445,35 @@ impl World {
         match result {
             Ok(snapshot) => {
                 self.tally.confirmed += 1;
-                self.confirmed[host] = self.files_on(host).await;
+                let shown = self.files_on(host).await;
                 let files = self.lab.files_of(&snapshot).await;
                 let lease = self.lab.stored_lease().await.unwrap();
-                if lease.root_snapshot == snapshot {
-                    assert_eq!(files, Ok(self.files_on(host).await), "{}", self.history());
+                let state = self.hosts[host].state().await;
+                let is_clean = state == Some(WorkspaceFlushState::Clean);
+                assert!(
+                    is_clean || !written.is_empty(),
+                    "{state:?} {}",
+                    self.history()
+                );
+                if lease.root_snapshot == snapshot && is_clean {
+                    assert_eq!(files.as_ref(), Ok(&shown), "{}", self.history());
                 }
+                self.confirmed[host] = files.unwrap_or(shown);
                 // After hydrating again its files are unmodified ones, which it carries.
                 if self.random.below(2) == 0 {
                     Box::pin(self.lose_store(host)).await;
                     Box::pin(self.attach(host)).await;
+                } else {
+                    self.reclaim(host).await;
                 }
             }
             Err(SpaceError::LeaseFenced { .. }) => {
                 self.tally.fenced += 1;
                 self.holds[host] = false;
+                let kept = self.hosts[host].quarantined_files().await;
+                let has_all = |tree: &Files| written.iter().all(|(k, v)| tree.get(k) == Some(v));
+                let is_kept = written.is_empty() || kept.iter().any(has_all);
+                assert!(is_kept, "{written:?} is lost: {}", self.history());
             }
             // The next flush finds out what became of this one.
             Err(SpaceError::Storage { .. }) if self.breaks => self.tally.unclear += 1,
@@ -609,7 +690,7 @@ impl World {
             .flush
             .as_ref()
             .is_some_and(|(flushing, _)| *flushing == host);
-        match self.random.below(14) {
+        match self.random.below(17) {
             0 | 1 => {
                 let wait = self
                     .random
@@ -640,8 +721,10 @@ impl World {
                 let crash = self.random.below(4) == 0;
                 self.end_flush(crash).await;
             }
+            13 => self.reclaim(host).await,
+            14 | 15 => self.edit_beside_flush().await,
             _ if busy => {}
-            13 => self.heartbeat(host).await,
+            16 => self.heartbeat(host).await,
             9 if !self.holds[host] || self.random.below(3) == 0 => self.attach(host).await,
             10 if self.holds[host] && self.random.below(3) == 0 => self.release(host).await,
             11 if self.random.below(4) == 0 => self.restart(host).await,
@@ -651,7 +734,7 @@ impl World {
                 if self.random.below(6) == 0 {
                     self.restart(host).await;
                 } else if self.flush.is_none() {
-                    self.start_flush(host);
+                    self.start_flush(host).await;
                 }
                 match self.random.below(3) {
                     0 => self.end_flush(false).await,
@@ -675,7 +758,7 @@ impl World {
 
 /// Histories and steps of each. `KLEYA_TEST_ORDERS=<first>..<end>` tries those seeds instead.
 const WORLDS: u64 = 24;
-const STEPS: usize = 60;
+const STEPS: usize = 72;
 
 pub(super) fn seeds(default: std::ops::Range<u64>) -> std::ops::Range<u64> {
     let Ok(given) = std::env::var("KLEYA_TEST_ORDERS") else {
@@ -712,6 +795,8 @@ async fn no_order_of_flush_gc_takeover_and_crash_breaks_a_committed_snapshot() {
         total.resumed += tally.resumed;
         total.quarantined += tally.quarantined;
         total.noticed += tally.noticed;
+        total.beside += tally.beside;
+        total.reclaimed += tally.reclaimed;
     }
     println!("{total:?} in {worlds} histories");
     if worlds >= WORLDS {
@@ -721,6 +806,8 @@ async fn no_order_of_flush_gc_takeover_and_crash_breaks_a_committed_snapshot() {
             total.fenced,
             total.unclear,
             total.resumed,
+            total.beside,
+            total.reclaimed,
         ];
         assert!(least.iter().all(|count| *count >= WORLDS), "{total:?}");
         assert!(total.quarantined > 0 && total.noticed > 0, "{total:?}");

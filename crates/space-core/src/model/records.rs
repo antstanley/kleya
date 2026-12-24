@@ -669,7 +669,7 @@ impl ChunkRef {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "kebab-case", deny_unknown_fields)]
 pub enum InodePayload {
-    /// Small regular file (`<= 4_096` bytes) stored inline in the snapshot.
+    /// Small regular file (`<= 512` bytes) stored inline in the snapshot.
     Inline {
         /// Base64-encoded file contents (max 5,464 chars).
         data_b64: String,
