@@ -2,7 +2,7 @@ use super::*;
 use crate::{
     crash::{steps_taken, CRASH_AT_VAR},
     flights::{ColdReadPolicy, OfflineChunkHydrator},
-    proto::{CreateHow3, SAttr3},
+    proto::{access3, CreateHow3, SAttr3},
     storage::{EncryptedLocalStore, Room, ROOT_INO},
 };
 use base64::{engine::general_purpose::STANDARD as B64, Engine as _};
@@ -336,6 +336,36 @@ fn what_a_path_marks_follows_from_who_stores_it() {
     ];
     for path in of_nobody {
         assert_eq!(edit_mark(path, &ignore), None, "{path}");
+    }
+}
+
+/// The client of macOS asks before it creates something, and refuses by itself if it may not.
+#[test]
+fn a_directory_says_whether_something_can_be_created_in_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let vfs = mount(dir.path());
+    let extend = access3::EXTEND;
+    for path in [
+        "repo/.git/hooks",
+        "repo/.git/objects/aa",
+        "repo/.git/refs/heads/topic",
+        "repo/.git/worktrees/main",
+        "repo/.git/worktrees/main/logs",
+        "repo/.jj/repo/submodule_store",
+        "artifacts/build",
+        "shared/plans",
+        "ws/main/src",
+    ] {
+        let (parent, name) = split(path);
+        let parent = ino(&vfs, parent);
+        assert_eq!(vfs.access(parent, extend).unwrap().0, extend, "{path}");
+        vfs.mkdir(parent, name, SAttr3::default()).unwrap();
+    }
+    for path in ["repo/.git/kleya-space/x", "ws/.quarantine/x"] {
+        let (parent, name) = split(path);
+        let parent = ino(&vfs, parent);
+        assert_eq!(vfs.access(parent, extend).unwrap().0, 0, "{path}");
+        assert!(vfs.mkdir(parent, name, SAttr3::default()).is_err());
     }
 }
 

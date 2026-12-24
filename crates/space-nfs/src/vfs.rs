@@ -826,7 +826,12 @@ impl SpaceVfs {
         let writable = self.check_names(&names, WriteKind::Permission).is_ok()
             || matches!(
                 names[0].as_str(),
-                "" | "repo" | "ws" | "repo/.git" | "repo/.jj" | "repo/.jj/repo"
+                "" | "repo"
+                    | "ws"
+                    | "repo/.git"
+                    | "repo/.git/worktrees"
+                    | "repo/.jj"
+                    | "repo/.jj/repo"
             );
         let allowed = if writable {
             access3::ALL_RW
