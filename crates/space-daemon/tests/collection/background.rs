@@ -245,8 +245,41 @@ async fn a_new_lease_mode_is_recorded_without_a_new_snapshot() {
     on.end().await;
 }
 
+/// Everything that is logged on the thread of a test.
+#[derive(Clone, Default)]
+struct Logged(Arc<Mutex<Vec<u8>>>);
+
+impl std::io::Write for Logged {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().unwrap().extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+impl Logged {
+    fn on_this_thread(&self) -> tracing::subscriber::DefaultGuard {
+        let writer = self.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .with_ansi(false)
+            .with_writer(move || writer.clone())
+            .finish();
+        tracing::subscriber::set_default(subscriber)
+    }
+
+    fn count(&self, text: &str) -> usize {
+        let bytes = self.0.lock().unwrap();
+        String::from_utf8_lossy(&bytes).matches(text).count()
+    }
+}
+
 #[tokio::test]
 async fn a_dead_network_is_tried_less_and_less_often_and_uploads_are_used_again() {
+    let logged = Logged::default();
+    let _logging = logged.on_this_thread();
     let on = Flushing::new(0xF4).await;
     let dead = Arc::new(AtomicBool::new(true));
     let is_dead = Arc::clone(&dead);
@@ -269,6 +302,7 @@ async fn a_dead_network_is_tried_less_and_less_often_and_uploads_are_used_again(
     let expected = 7 + (600 - 63) / usize::try_from(FLUSH_RETRY_MAX_SECONDS).unwrap();
     assert!(tried.abs_diff(expected) <= 1, "{tried} attempts");
     assert_eq!(on.host.line.count(Op::Put, "packlets/"), 1);
+    assert_eq!(logged.count("workspace not flushed"), 1);
     // Edits go on meanwhile, and do not make it try more often.
     on.host.write("agent-1/more.bin", &content(2)).await;
     sleep(Duration::from_secs(FLUSH_RETRY_MAX_SECONDS)).await;
@@ -283,6 +317,7 @@ async fn a_dead_network_is_tried_less_and_less_often_and_uploads_are_used_again(
     let expected = files(&[("file.bin", &content(1)), ("more.bin", &content(2))]);
     assert_eq!(on.committed().await, expected);
     assert_eq!(on.host.line.count(Op::Put, "packlets/"), 2);
+    assert_eq!(logged.count("the workspace is flushed again"), 1);
     on.end().await;
 }
 

@@ -209,7 +209,7 @@ kleya space ws attach work agent-1 --takeover
 
 ### When edits are stored
 
-`kleya-spaced` stores the edits of each workspace in the bucket by itself. It does so when nothing has changed for a moment, and at the latest after about 30 seconds if programs keep writing. Two flushes of a workspace begin at least 10 seconds apart. Every flush uploads the list of all files in the workspace again, so the pause grows with the number of files and with a slow connection, up to 5 minutes. Only new content is uploaded. A workspace that does not change causes no requests.
+`kleya-spaced` stores the edits of each workspace in the bucket by itself. It does so when nothing has changed for a moment, and at the latest after about 30 seconds if programs keep writing. Two flushes of a workspace begin at least 10 seconds apart. Every flush uploads the list of all files in the workspace again, so the pause grows with the number of files and with a slow connection, up to 5 minutes. Only new content is uploaded. A workspace that does not change uploads nothing.
 
 - **A flush does not hold up your programs.** It stores the workspace as it was at one moment. What is written while it runs is stored by the next one.
 - **If the connection breaks**, the edits stay on the host. The flush is repeated, at least once a minute, and goes on with what is already uploaded. `kleya space status` shows the workspace as `failing` until then.

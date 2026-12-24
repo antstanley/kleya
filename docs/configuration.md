@@ -169,7 +169,7 @@ When `key_store` is `"file"`, the root `KeyEnvelope` is stored at `~/.config/kle
 | `prefer` | Asked before all `adaptive` sources |
 | `adaptive` | Ranked by what was measured |
 | `fallback` | Asked only if every other source fails or does not have the chunk |
-| `never` | Not read from. A read fails if only such a source has the chunk. The rule does not end anyone's access |
+| `never` | Not read from. A read fails if only such a source has the chunk. With `s3` as the source, files that you change stay on the disk after they are stored, because they could not be fetched again. The rule does not end anyone's access |
 
 New rules take effect on a host the next time you mount or attach the Space there.
 
