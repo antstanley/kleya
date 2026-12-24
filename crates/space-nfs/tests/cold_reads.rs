@@ -337,10 +337,15 @@ async fn read_ahead_does_not_evict_chunks_that_were_read_recently() {
         read_chunk(&vfs, ino, number, size).await;
     }
     settled(&vfs).await;
+    // The cache has a thread of its own that evicts.
+    let evicted = async {
+        while vfs.store().cache_stats().evicted_chunks == 0 {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    };
+    timeout(PATIENCE, evicted).await.expect("nothing had to go");
     assert!(long[..6 + 32].iter().all(|chunk| is_cached(&vfs, chunk)));
     assert!(recent.iter().all(|chunk| is_cached(&vfs, chunk)));
-    let kept = old.iter().filter(|chunk| is_cached(&vfs, chunk)).count();
-    assert!(kept < old.len(), "nothing had to go");
 }
 
 /// How a server ends.
