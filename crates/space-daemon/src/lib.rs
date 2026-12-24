@@ -48,6 +48,7 @@ pub mod records;
 pub mod recover;
 mod repair;
 pub mod run;
+pub mod selection;
 pub mod service;
 pub mod snapshot_sync;
 pub mod sources;

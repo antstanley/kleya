@@ -1,6 +1,6 @@
 # 02 — CLI Surface
 
-**Status:** Draft · **Date:** 2026-12-23 · **Owner:** Ant Stanley · **Scope:** Repo-wide
+**Status:** Draft · **Date:** 2026-12-24 · **Owner:** Ant Stanley · **Scope:** Repo-wide
 
 The CLI is a `clap` derive tree rooted at [`clap_args::Cli`](../crates/kleya-cli/src/clap_args.rs). `main.rs` parses argv, constructs the Tokio runtime, installs the SIGINT handler, and hands a parsed `Cli` to `dispatch::run`. See [`cli/specs/01-command-tree.md`](cli/specs/01-command-tree.md) for the complete per-package command matrix.
 
@@ -51,7 +51,8 @@ kleya daemon <status | stop | fingerprint>
 kleya cap <list [--json] | enable <cap> | disable <cap> [--force] | update [<cap>]> [--node HANDLE]
 kleya launch [--provider NAME] [--name NAME] [--instance-type TYPE] [--market spot|on-demand]
              [--dry-run] [--wait-bootstrap] [--no-wait-bootstrap] [--enrollment secret|fingerprint]
-             [--machine FILE] [--remote-job FILE] [--space SPACE [--ws WS] [--lease-mode strict|optimistic]] [--connect]
+             [--machine FILE] [--remote-job FILE] [--space SPACE [--ws WS] [--lease-mode strict|optimistic]
+             [--site LABEL]] [--connect]
 kleya list [--provider NAME] [--json]
 kleya connect HANDLE [--provider NAME]
 kleya terminate HANDLE [--provider NAME] [--yes] [--discard-unflushed]
@@ -80,6 +81,7 @@ kleya completions <shell>
 ### `kleya node` and `kleya space`
 
 - `kleya node provider` manages `kleya-node-<provider>` plugins in `capabilities.bin_dir`.
+- `kleya launch` and `kleya node harness` accept `--site LABEL` only together with `--space`; without it they exit `2`.
 - `kleya node <configure|apply|exec|harness|terminal|copy|enroll|update>` operates on paired Nodes over `kleyad` (`kleya/core/1` and `kleya/node/1`); bare-metal, macOS, and container Nodes enroll via `kleya node enroll HANDLE --endpoint ID --fingerprint HEX` without any cloud provider plugin.
 - `kleya node update HANDLE [--core-binary FILE] [--binary FILE]` updates `kleyad`, waits up to four minutes for the Node to return on the new revision, then updates `kleya-noded`. See [`cli/specs/02-capability-lifecycle.md`](cli/specs/02-capability-lifecycle.md).
 - `kleya node revoke HANDLE [--spaces] [--json]` revokes the Node on this host first and then tells the Node. It works when the Node is offline. On a terminal it then offers to end the Node's access to the Spaces configured on this host, and `--spaces` does that without a question. See [Node revocation](cli/specs/01-command-tree.md#node-revocation).

@@ -458,6 +458,7 @@ async fn finish_launch_bootstrap(
             None,
             Some(lease_mode),
             24,
+            args.site.clone(),
             cancel,
         )
         .await?;
@@ -628,6 +629,7 @@ pub async fn run_node(
             pty,
             space: space_opt,
             ws,
+            site,
             argv,
         } => {
             let argv = RemoteArgv::new(argv)?;
@@ -641,6 +643,7 @@ pub async fn run_node(
                     None,
                     None,
                     24,
+                    site,
                     cancel,
                 )
                 .await?;
@@ -2205,6 +2208,7 @@ mod tests {
             space: None,
             ws: None,
             lease_mode: None,
+            site: None,
         };
         assert!(validate_launch_flags(&base).is_ok());
 

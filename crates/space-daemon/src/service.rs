@@ -41,9 +41,9 @@ use space_core::{
     limits::FLUSH_COMMIT_ATTEMPTS_MAX,
     model::{
         worker::validate_rev, AuthorIdentity, Blake3Digest, CommitAttestation, CommitSigningCert,
-        CommitVcs, ControlFrame, IrohEndpointId, KeyId, LeaseMode, SealedCredentials, SliceKind,
-        SpaceConfig, SpaceGrant, SpaceIpcErrorCode, SpaceIpcRequest, SpaceIpcResponse, SpaceName,
-        WorkspaceName,
+        CommitVcs, ControlFrame, HydrationStatus, IrohEndpointId, KeyId, LeaseMode,
+        SealedCredentials, SliceKind, SpaceConfig, SpaceGrant, SpaceIpcErrorCode, SpaceIpcRequest,
+        SpaceIpcResponse, SpaceName, WorkspaceName,
     },
     ports::{Clock, Moment, ObjectStore, PutCondition},
     record_time::{attestation_too_late, RecordTime, StoreTime},
@@ -729,6 +729,7 @@ impl SpaceDaemon {
     /// Report the Space, also while it is suspended and there are no keys.
     async fn handle_status(&self) -> Result<SpaceIpcResponse> {
         let online_peers = self.mesh.online_peer_count().await;
+        let (site, sources, blocked) = self.hydrator.status().await;
         let state = self.state.lock().await;
         let (config, mounted, mountpoint, leases) = match &state.space {
             SpaceState::Attached(space) => (
@@ -753,6 +754,20 @@ impl SpaceDaemon {
         {
             self.leases.complete_status(held);
         }
+        let hydration = match &state.space {
+            SpaceState::Attached(space) => Some((site, sources, &space.local)),
+            // Without a grant there is neither a label nor a source.
+            SpaceState::Suspended(space) => Some((None, Vec::new(), &space.local)),
+            SpaceState::Detached => None,
+        };
+        let hydration = hydration.map(|(site, sources, local)| {
+            Box::new(HydrationStatus {
+                site,
+                sources,
+                policy_blocked_reads: blocked,
+                cache: local.cache_status(),
+            })
+        });
         Ok(SpaceIpcResponse::Status {
             space_name: config.space_name.clone(),
             space_id: config.space_id,
@@ -762,6 +777,7 @@ impl SpaceDaemon {
             online_peers,
             store_retained: matches!(state.space, SpaceState::Suspended(_)),
             durability: durability.map(|durability| durability.status),
+            hydration,
         })
     }
 
@@ -779,6 +795,7 @@ impl SpaceDaemon {
             online_peers: 0,
             store_retained: true,
             durability: None,
+            hydration: None,
         })
     }
 

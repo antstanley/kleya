@@ -17,8 +17,8 @@ use crate::{
         records::validate_store_copies, AuthorIdentity, Blake3Digest, CommitAttestation,
         CommitSigningCert, CommitVcs, GitRefLock, GrantRole, HybridSigningPublicKey,
         IrohEndpointId, KeyId, LeaseMode, OpHeadRecord, OpId, PeerPresence, QuarantineRecord,
-        SliceKind, SliceRoot, SnapshotHeader, SpaceGrant, SpaceId, SpaceManifest, SpaceName,
-        StoreCopyWindow, VcsMode, WorkspaceLease, WorkspaceName,
+        SiteLabel, SliceKind, SliceRoot, SnapshotHeader, SpaceGrant, SpaceId, SpaceManifest,
+        SpaceName, StoreCopyWindow, VcsMode, WorkspaceLease, WorkspaceName,
     },
     record_time::RecordTime,
 };
@@ -293,14 +293,43 @@ struct SpaceGrantBody<'a> {
     expires_at: u64,
     key_id: &'a KeyId,
     revocations: &'a [KeyId],
+    #[serde(skip_serializing_if = "Option::is_none")]
+    site: Option<&'a SiteLabel>,
 }
 
-/// Mint a root-signed [`SpaceGrant`] authorizing a peer endpoint and ephemeral hybrid key.
+/// Mint a root-signed [`SpaceGrant`] without a site label, as [`sign_space_grant_at`] does.
+#[allow(clippy::too_many_arguments)] // One argument per field of the grant.
+pub fn sign_space_grant(
+    root_signer: &HybridSigningKeyPair,
+    access: &AccessState,
+    member: IrohEndpointId,
+    member_public_key: HybridSigningPublicKey,
+    role: GrantRole,
+    workspaces: Vec<WorkspaceName>,
+    issued_at: u64,
+    expires_at: u64,
+) -> Result<SpaceGrant> {
+    sign_space_grant_at(
+        None,
+        root_signer,
+        access,
+        member,
+        member_public_key,
+        role,
+        workspaces,
+        issued_at,
+        expires_at,
+    )
+}
+
+/// Mint a root-signed [`SpaceGrant`] authorizing a peer endpoint and ephemeral hybrid key, whose
+/// network location is `site`.
 ///
 /// The grant names the generation of `access` and lists every revocation of `member` in it, so
 /// none of these ends the new grant.
 #[allow(clippy::too_many_arguments)] // One argument per field of the grant.
-pub fn sign_space_grant(
+pub fn sign_space_grant_at(
+    site: Option<SiteLabel>,
     root_signer: &HybridSigningKeyPair,
     access: &AccessState,
     member: IrohEndpointId,
@@ -331,6 +360,7 @@ pub fn sign_space_grant(
         expires_at,
         key_id: &key_id,
         revocations: &revocations,
+        site: site.as_ref(),
     })?;
     let signature = root_signer.sign_record("space-grant", &payload)?;
     Ok(SpaceGrant {
@@ -344,6 +374,7 @@ pub fn sign_space_grant(
         expires_at,
         key_id,
         revocations,
+        site,
         signature,
     })
 }
@@ -408,6 +439,7 @@ pub(crate) fn verify_grant_identity(
         expires_at: grant.expires_at,
         key_id: &grant.key_id,
         revocations: &grant.revocations,
+        site: grant.site.as_ref(),
     })?;
     verify_hybrid_signature(root_public_key, "space-grant", &payload, &grant.signature)
 }

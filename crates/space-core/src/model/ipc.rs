@@ -5,6 +5,7 @@ use crate::{
     limits::{IPC_VERSION_V1, ML_KEM_768_CT_B64_LEN, ML_KEM_768_EK_B64_LEN},
     model::{
         durability::{DurabilityStatus, WorkspaceLeaseState},
+        hydration::HydrationStatus,
         identifiers::{
             AuthorIdentity, Blake3Digest, CommitVcs, IrohEndpointId, KeyId, LeaseMode, SpaceId,
             SpaceName, WorkspaceName,
@@ -263,6 +264,10 @@ pub enum SpaceIpcResponse {
         /// What exists on this host only. Absent if the daemon has had no key for the store.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         durability: Option<DurabilityStatus>,
+        /// Where chunks come from, and the local cache. Absent only if the daemon has had no
+        /// grant since it started.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        hydration: Option<Box<HydrationStatus>>,
     },
     /// The Space is unmounted, and the daemon ends.
     Unmounted {

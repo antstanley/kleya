@@ -2,8 +2,8 @@
 //! [`FakeMounts`](super::mounts::FakeMounts) stands in for the kernel.
 
 use super::{
-    build_custom_attach_request, nfs_client::RpcClient, open_record, refusal, unmounted_clean,
-    wait_until, Node, Timed, LEASE_AAD,
+    build_custom_attach_request, hydration_rules::hydration_status, nfs_client::RpcClient,
+    open_record, refusal, unmounted_clean, wait_until, Node, Timed, LEASE_AAD,
 };
 use space_core::{
     crypto::s3_keys,
@@ -350,6 +350,10 @@ async fn a_suspended_space_continues_with_its_unflushed_edits() {
         let reason = refusal(unmount(&daemon, false, false).await);
         assert!(reason.contains("grant expired"), "{reason}");
         assert!(!status(&daemon).await.0);
+        // Without a grant there are no sources, but the cache is still here.
+        let hydration = hydration_status(&daemon).await;
+        assert_eq!((hydration.site, hydration.sources), (None, Vec::new()));
+        assert!(hydration.cache.limit_bytes > 0);
         // The previous mountpoint is used if the request names none.
         let mountpoint = t.mountpoint.take();
         let answer = attach_with(&t, &daemon, *workspace).await;

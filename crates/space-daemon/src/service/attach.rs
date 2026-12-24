@@ -22,8 +22,8 @@ use space_core::{
     crypto::{open_attach_subkeys, s3_keys, verify_space_grant, AttachSubkeys},
     leases::{CurrentLease, HeldLease},
     model::{
-        IrohEndpointId, LeaseMode, SpaceConfig, SpaceGrant, SpaceIpcResponse, SpaceName,
-        StoreCopyWindow, VcsMode, WorkspaceName,
+        IrohEndpointId, LeaseMode, ReaderIdentity, SpaceConfig, SpaceGrant, SpaceIpcResponse,
+        SpaceName, StoreCopyWindow, VcsMode, WorkspaceName,
     },
     ports::{Moment, ObjectStore},
     record_time::StoreTime,
@@ -580,6 +580,12 @@ impl SpaceDaemon {
         self.access.admit_peers(keys.key_id, &attached.followed);
         self.content
             .set_local(Some(Arc::clone(attached.local.store())));
+        let reader = ReaderIdentity {
+            endpoint: attached.host_endpoint,
+            site: attached.grant.site.clone(),
+        };
+        let policy = attached.config.hydration.clone().unwrap_or_default();
+        self.hydrator.configure(policy, reader);
         self.hydrator.set_s3(Some(S3Access {
             store: Arc::clone(&attached.store),
             keys: Arc::clone(&keys),

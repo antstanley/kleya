@@ -80,6 +80,7 @@ fn identifier_and_config_bounds() {
         commit_signing: true,
         credential_sources: BTreeMap::new(),
         author_template: Some(AuthorIdentity::new("Kleya Agent", "agent@example.com").unwrap()),
+        hydration: None,
     };
     assert!(cfg.validate().is_err(), "op requires key_selector");
     cfg.key_selector = Some("acct/vault/item".into());
@@ -337,6 +338,7 @@ fn grants_credentials_kem_and_ipc_roundtrip() {
             commit_signing: true,
             credential_sources: BTreeMap::new(),
             author_template: None,
+            hydration: None,
         }),
         grant: Box::new(writer_grant),
         mlkem768_ciphertext_b64: bundle.mlkem768_ciphertext_b64,

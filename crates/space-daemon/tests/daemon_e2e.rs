@@ -22,8 +22,8 @@ use space_core::{
     authority::{open_record, COMMIT_SIG_AAD, GIT_LOCK_AAD, LEASE_AAD},
     crypto::{
         derive_route_key, s3_keys, seal_attach_subkeys, seal_credentials, sign_snapshot_header,
-        sign_space_grant, sign_space_manifest, sign_workspace_lease, AttachSubkeys,
-        HybridSigningKeyPair, SpaceDomainKeys,
+        sign_space_grant, sign_space_grant_at, sign_space_manifest, sign_workspace_lease,
+        AttachSubkeys, HybridSigningKeyPair, SpaceDomainKeys,
     },
     fakes::{first_access, FakeClock, InMemoryObjectStore},
     limits::{GC_RETENTION_SECONDS, IPC_VERSION_V1},
@@ -32,11 +32,12 @@ use space_core::{
         worker::{RecoveredSource, WorkerLockAuthority, WorkerRequest, WorkerResponse},
         AuthorIdentity, Blake3Digest, CommitAttestation, CommitVcs, ControlFrame, DurabilityStatus,
         GitRefLock, GrantRole, InodeEntry, InodePayload, IrohEndpointId, KeyId, KeyStoreKind,
-        LeaseMode, OpId, SliceKind, SpaceConfig, SpaceIpcErrorCode, SpaceIpcRequest,
+        LeaseMode, OpId, SiteLabel, SliceKind, SpaceConfig, SpaceIpcErrorCode, SpaceIpcRequest,
         SpaceIpcResponse, SpaceName, VcsMode, WorkspaceLease, WorkspaceName,
     },
     packlet::PackletBuilder,
     ports::{Clock, ObjectStore, PutCondition, SystemClock},
+    progress::Progress,
     SpaceError,
 };
 use space_daemon::{
@@ -81,8 +82,12 @@ use nfs_client::RpcClient;
 
 #[path = "daemon_e2e/connections.rs"]
 mod connections;
+#[path = "daemon_e2e/hydration_rules.rs"]
+mod hydration_rules;
 #[path = "daemon_e2e/inbound_sessions.rs"]
 mod inbound_sessions;
+#[path = "daemon_e2e/real_sources.rs"]
+mod real_sources;
 #[path = "daemon_e2e/stream_cost.rs"]
 mod stream_cost;
 
@@ -159,6 +164,7 @@ impl SpaceAuthority {
             author_template: Some(
                 AuthorIdentity::new("Agent {workspace}", "{workspace}@kleya.test").unwrap(),
             ),
+            hydration: None,
         };
         let access = first_access(&keys);
         Self {
@@ -174,6 +180,16 @@ impl SpaceAuthority {
         enroll: &SpaceIpcResponse,
         mountpoint: Option<String>,
     ) -> SpaceIpcRequest {
+        self.build_attach_request_at(None, enroll, mountpoint)
+    }
+
+    /// The same, with a label for the location of the host in its grant.
+    fn build_attach_request_at(
+        &self,
+        site: Option<SiteLabel>,
+        enroll: &SpaceIpcResponse,
+        mountpoint: Option<String>,
+    ) -> SpaceIpcRequest {
         let SpaceIpcResponse::EnrollInfo {
             endpoint_id,
             member_public_key,
@@ -183,7 +199,8 @@ impl SpaceAuthority {
             panic!("expected EnrollInfo, got {enroll:?}");
         };
         let now = SystemClock.now_unix();
-        let grant = sign_space_grant(
+        let grant = sign_space_grant_at(
+            site,
             &self.root,
             &self.access,
             *endpoint_id,
@@ -440,7 +457,7 @@ async fn route_key_isolation_and_pq_peer_chunk_snapshot_transfer() {
         .await
         .unwrap();
     let fetched = peer
-        .fetch_chunks(&[chunk_digest, missing_digest])
+        .fetch_chunks(&[chunk_digest, missing_digest], &Progress::default())
         .await
         .unwrap();
     assert_eq!(fetched, vec![(chunk_digest, chunk_bytes)]);
@@ -1874,7 +1891,10 @@ async fn grant_expiry_and_peer_revoke_zeroize_keys_and_enforce_role_authorizatio
         .daemon()
         .publish_chunk(b"mesh chunk before expiry")
         .unwrap();
-    let got_chunks = writer_client.fetch_chunks(&[chunk_digest]).await.unwrap();
+    let got_chunks = writer_client
+        .fetch_chunks(&[chunk_digest], &Progress::default())
+        .await
+        .unwrap();
     assert_eq!(got_chunks.len(), 1);
 
     assert_eq!(
@@ -1915,7 +1935,10 @@ async fn grant_expiry_and_peer_revoke_zeroize_keys_and_enforce_role_authorizatio
 
     clock.set(2_500);
     // Peer C's established session to Host A must reject chunk fetches once Host A's peer_grant (2000) expired!
-    assert!(writer_client.fetch_chunks(&[chunk_digest]).await.is_err());
+    assert!(writer_client
+        .fetch_chunks(&[chunk_digest], &Progress::default())
+        .await
+        .is_err());
 
     // Operational IPC on Host A triggers deterministic grant expiry eviction & subkey/commit-key zeroization.
     let expired_env = ipc_request(

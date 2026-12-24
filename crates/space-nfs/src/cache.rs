@@ -173,6 +173,11 @@ impl ChunkCache {
         self.shared.space_for_files()
     }
 
+    /// Whether the last chunk could not be stored.
+    pub(crate) fn is_failing(&self) -> bool {
+        self.shared.failing.load(Ordering::Relaxed)
+    }
+
     /// Stop caching, and delete every chunk and the reserved space.
     pub(crate) fn close(&self) -> Result<()> {
         self.shared.close()

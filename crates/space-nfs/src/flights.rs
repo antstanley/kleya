@@ -54,6 +54,9 @@ pub trait ChunkHydrator: Send + Sync {
     fn may_still_find(&self, _digest: &Blake3Digest) -> bool {
         false
     }
+
+    /// Told when a read or a flush has given up on `digest`.
+    fn read_failed(&self, _digest: &Blake3Digest) {}
 }
 
 /// Hydrator representing an offline / disconnected node with zero reachable peers or S3.
@@ -313,8 +316,12 @@ impl ChunkFlights {
         }
     }
 
-    /// Fetch `digests` into the local cache when there is a place for prefetch.
+    /// Fetch `digests` into the local cache when there is a place for prefetch. Fetches none while
+    /// the cache cannot store chunks, because each would be fetched again when it is read.
     pub fn prefetch(&self, digests: &[Blake3Digest]) {
+        if self.shared.store.is_cache_failing() {
+            return;
+        }
         let mut state = self.shared.state();
         for digest in digests {
             let waiting = state.flights.values();
@@ -557,6 +564,7 @@ impl Shared {
         }
         self.state().take_cold(digest);
         warn!(chunk = %digest.to_hex(), cause = ?failure, "a cold chunk cannot be read");
+        self.hydrator.read_failed(digest);
         Err(failure)
     }
 }

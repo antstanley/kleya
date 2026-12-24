@@ -8,6 +8,7 @@ use space_core::{
     model::{Blake3Digest, PackletIndexEntry},
     packlet::{decode_chunk_frame, SealedUnder},
     ports::{ObjectMeta, ObjectStore},
+    progress::Progress,
     Result, SpaceError,
 };
 use std::{
@@ -192,6 +193,7 @@ impl PackletIndex {
         store: &dyn ObjectStore,
         keys: &SpaceDomainKeys,
         digest: &Blake3Digest,
+        progress: &Progress,
     ) -> Result<Lookup> {
         let at = self.known().chunks.get(digest).cloned();
         let Some(at) = at else {
@@ -203,7 +205,8 @@ impl PackletIndex {
             reason: "the frame of a packlet entry is empty or out of range".into(),
         })?;
         let key = s3_keys::packlet(&at.packlet);
-        let Some(frame) = store.get_range(&key, start, end).await? else {
+        let frame = store.get_range_watched(&key, start, end, progress).await?;
+        let Some(frame) = frame else {
             return Ok(Lookup::PackletGone(at.packlet));
         };
         decode_chunk_frame(keys, &at.sealed_under, at.index, &at.entry, &frame).map(Lookup::Found)
@@ -262,14 +265,19 @@ mod tests {
         );
         assert_eq!(
             index
-                .lookup(&store, &keys, &Blake3Digest::hash(&b))
+                .lookup(&store, &keys, &Blake3Digest::hash(&b), &Progress::default())
                 .await
                 .unwrap(),
             Lookup::Found(b)
         );
         assert_eq!(
             index
-                .lookup(&store, &keys, &Blake3Digest::hash(b"missing"))
+                .lookup(
+                    &store,
+                    &keys,
+                    &Blake3Digest::hash(b"missing"),
+                    &Progress::default()
+                )
                 .await
                 .unwrap(),
             Lookup::NotIndexed

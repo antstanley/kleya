@@ -138,6 +138,7 @@ impl Fixture {
             commit_signing: true,
             credential_sources: BTreeMap::new(),
             author_template: None,
+            hydration: None,
         };
         let state = tempfile::tempdir().unwrap();
         std::fs::create_dir(state.path().join("alpha")).unwrap();

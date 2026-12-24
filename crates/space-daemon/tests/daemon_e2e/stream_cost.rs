@@ -26,13 +26,13 @@ const CHUNKS: usize = 64;
 /// once can ask for more than the 320 streams a second that a round trip of 50 ms allows them.
 const HOLDS_MS: [u64; 3] = [50, 45, 40];
 
-struct Process {
-    child: tokio::process::Child,
-    run_dir: PathBuf,
+pub(super) struct Process {
+    pub(super) child: tokio::process::Child,
+    pub(super) run_dir: PathBuf,
 }
 
 impl Process {
-    async fn start(dir: &Path) -> Self {
+    pub(super) async fn start(dir: &Path) -> Self {
         let run_dir = dir.join("run");
         let binary = std::env::var("KLEYAD_BIN").expect("KLEYAD_BIN names the kleyad to measure");
         let child = Command::new(binary)
@@ -95,7 +95,7 @@ async fn open(peer: &PeerClient) -> (tokio::net::UnixStream, Duration) {
 }
 
 /// Dial the host behind `run_dir` over the loopback interface.
-async fn dial(reading: &RunningDaemon, run_dir: &Path) -> Arc<PeerClient> {
+pub(super) async fn dial(reading: &RunningDaemon, run_dir: &Path) -> Arc<PeerClient> {
     let host = query_host(&KleyadSockets::in_run_dir(run_dir))
         .await
         .unwrap();
@@ -166,7 +166,10 @@ async fn measure_fetches(peer: &Arc<PeerClient>, chunks: &[Blake3Digest]) {
             let (peer, digest) = (Arc::clone(&shared), chunks[number % CHUNKS]);
             async move {
                 let started = Instant::now();
-                let got = peer.fetch_chunks(&[digest]).await.unwrap();
+                let got = peer
+                    .fetch_chunks(&[digest], &Progress::default())
+                    .await
+                    .unwrap();
                 assert_eq!(got.len(), 1);
                 started.elapsed()
             }

@@ -1,21 +1,21 @@
 //! Hosts of a Space that find each other through `peers/`, and what they read from each other.
 
 use super::*;
-use space_daemon::limits::PEER_DIAL_TIMEOUT;
+use space_daemon::{limits::PEER_DIAL_TIMEOUT, selection::ChunkSource};
 
 /// Longest wait for a connection, which is dialed right after an attach.
-const PATIENCE: Duration = Duration::from_secs(20);
+pub(super) const PATIENCE: Duration = Duration::from_secs(20);
 const _: () = assert!(PATIENCE.as_secs() < PEER_DIAL_TIMEOUT.as_secs());
 
 /// One host with its own `kleyad` and `kleya-spaced`.
-struct Host {
+pub(super) struct Host {
     _tmp: TempDir,
-    kleyad: TestKleyad,
-    daemon: RunningDaemon,
+    pub(super) kleyad: TestKleyad,
+    pub(super) daemon: RunningDaemon,
 }
 
 impl Host {
-    async fn start(store: &Arc<InMemoryObjectStore>) -> Self {
+    pub(super) async fn start(store: &Arc<InMemoryObjectStore>) -> Self {
         let tmp = short_tmp();
         let kleyad = TestKleyad::start(tmp.path().join("run")).await;
         let state = tmp.path().join("state");
@@ -28,14 +28,14 @@ impl Host {
     }
 
     /// Attach the Space, and wait until other hosts can reach it here.
-    async fn attach(&self, auth: &SpaceAuthority) {
+    pub(super) async fn attach(&self, auth: &SpaceAuthority) {
         attach_via_ipc(&self.daemon, auth, None).await;
         let mesh = self.daemon.daemon().mesh();
         wait_until(PATIENCE, || async { mesh.is_registered() }).await;
     }
 
     /// Wait until this host has dialed exactly `peers` itself.
-    async fn dials(&self, peers: &[&Self]) {
+    pub(super) async fn dials(&self, peers: &[&Self]) {
         let expected = peers.iter().map(|peer| peer.kleyad.endpoint_id).collect();
         wait_until(PATIENCE, || {
             let mesh = Arc::clone(self.daemon.daemon().mesh());
@@ -64,7 +64,7 @@ impl Host {
         assert_eq!(read.data, content);
     }
 
-    async fn stop(self) {
+    pub(super) async fn stop(self) {
         self.daemon.shutdown().await.unwrap();
         self.kleyad.stop().await;
     }
@@ -146,6 +146,31 @@ async fn a_session_dialed_while_the_space_is_detached_is_not_kept() {
     a.stop().await;
 }
 
+/// A flush gives up content that is damaged, and a peer that was not asked has not said so.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_session_that_is_no_longer_valid_leaves_open_whether_the_peer_has_a_chunk() {
+    let auth = SpaceAuthority::new("alpha", 0x36);
+    let store = Arc::new(InMemoryObjectStore::new(Arc::new(SystemClock)));
+    let (a, b) = (Host::start(&store).await, Host::start(&store).await);
+    a.attach(&auth).await;
+    b.attach(&auth).await;
+    b.dials(&[&a]).await;
+    let digest = a.daemon.daemon().publish_chunk(b"only there").unwrap();
+    let peer = b.daemon.daemon().mesh().peers().await.remove(0);
+    b.stop().await;
+    let refused = peer.fetch_chunks(&[digest], &Progress::default()).await;
+    let refused = refused.unwrap_err();
+    assert!(
+        matches!(refused, SpaceError::Unauthorized { .. }),
+        "{refused}"
+    );
+    let failed = ChunkSource::ask(peer.as_ref(), &digest, &Progress::default()).await;
+    let failed = failed.unwrap_err();
+    assert!(matches!(failed, SpaceError::Io(_)), "{failed}");
+    assert!(failed.to_string().contains(&refused.to_string()));
+    a.stop().await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_dropped_fetch_leaves_the_session_usable() {
     let auth = SpaceAuthority::new("alpha", 0x33);
@@ -161,9 +186,11 @@ async fn a_dropped_fetch_leaves_the_session_usable() {
     // More than a peer lets this host have open at once.
     for round in 0..300_u64 {
         let limit = Duration::from_micros(20 * (round % 50));
-        let _ = tokio::time::timeout(limit, peer.fetch_chunks(&[digest])).await;
+        let _ =
+            tokio::time::timeout(limit, peer.fetch_chunks(&[digest], &Progress::default())).await;
     }
-    let got = tokio::time::timeout(PATIENCE, peer.fetch_chunks(&[digest])).await;
+    let got =
+        tokio::time::timeout(PATIENCE, peer.fetch_chunks(&[digest], &Progress::default())).await;
     assert_eq!(got.unwrap().unwrap(), vec![(digest, content)]);
     assert!(peer.is_alive());
     b.stop().await;

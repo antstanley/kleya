@@ -8,7 +8,8 @@ use kleya_core::limits::{
 };
 use space_core::limits::{
     ACCESS_POLL_SECONDS, CHUNK_MAX_BYTES, COLD_READ_JUKEBOX_SECONDS, CONTROL_FRAME_BYTES_MAX,
-    HYDRATION_ATTEMPT_TIMEOUT_MS, LEASE_HEARTBEAT_SECONDS, PEER_REFRESH_SECONDS,
+    HYDRATION_ATTEMPT_TIMEOUT_MS, HYDRATION_ATTEMPT_TOTAL_MS, LEASE_HEARTBEAT_SECONDS,
+    PEER_REFRESH_SECONDS,
 };
 use space_nfs::limits::{
     NFS_REVOKE_DRAIN_SECONDS, OS_MOUNT_PREPARE_TIMEOUT_SECONDS, OS_MOUNT_TABLE_TIMEOUT_SECONDS,
@@ -44,17 +45,18 @@ pub const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 /// Deadline for one `FETCH_CHUNKS` / `FETCH_SNAPSHOT` exchange.
 pub const FETCH_TIMEOUT: Duration = Duration::from_secs(30);
 
-/// Deadline for one attempt to get a chunk from one source, with the opening of its stream.
+/// How long an attempt to get a chunk from one source may bring nothing, with the opening of its
+/// stream.
 pub const ATTEMPT_TIMEOUT: Duration = Duration::from_millis(HYDRATION_ATTEMPT_TIMEOUT_MS);
 
-/// How long a peer that failed an attempt is asked only after all other sources.
-pub const PEER_LAST_AFTER_FAILURE: Duration = Duration::from_secs(60);
+/// How long such an attempt may last while bytes arrive.
+pub const ATTEMPT_TOTAL_TIMEOUT: Duration = Duration::from_millis(HYDRATION_ATTEMPT_TOTAL_MS);
 
 /// Deadline for `kleyad` to open a stream to a peer.
 ///
 /// A peer limits how many streams are open at once, and so many are never needed here: chunk
-/// requests end after [`ATTEMPT_TIMEOUT`]. A peer that lets this host open none for that long is
-/// of no use, and the session is ended and dialed again.
+/// requests that bring nothing end after [`ATTEMPT_TIMEOUT`]. A peer that lets this host open none
+/// for that long is of no use, and the session is ended and dialed again.
 pub const STREAM_OPEN_TIMEOUT: Duration = ATTEMPT_TIMEOUT;
 
 /// Deadline for listing `peers/`, and for reading one presence record.
@@ -163,8 +165,7 @@ const _: () = assert!(
 const _: () = assert!(HANDSHAKE_FRAME_BYTES_MAX < UNAUTHENTICATED_RECEIVE_WINDOW_BYTES as usize);
 const _: () = assert!(CONTROL_FRAME_BYTES_MAX < WIRE_FRAME_BYTES_MAX);
 const _: () = assert!(ATTEMPT_TIMEOUT.as_millis() < FETCH_TIMEOUT.as_millis());
-// Otherwise a peer that hangs would be asked first again while reads still wait for it.
-const _: () = assert!(ATTEMPT_TIMEOUT.as_secs() < PEER_LAST_AFTER_FAILURE.as_secs());
+const _: () = assert!(ATTEMPT_TOTAL_TIMEOUT.as_millis() <= FETCH_TIMEOUT.as_millis());
 const _: () = assert!(HANDSHAKE_TIMEOUT.as_secs() < PEER_DIAL_TIMEOUT.as_secs());
 const _: () = assert!(PEER_DIAL_TIMEOUT.as_secs() < PEER_REFRESH_SECONDS);
 const _: () = assert!(OUTBOUND_PEERS_MAX <= PEER_RECORDS_MAX);

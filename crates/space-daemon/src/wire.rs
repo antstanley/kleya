@@ -43,10 +43,16 @@ use space_core::{
         Blake3Digest, ControlFrame, HybridSignature, HybridSigningPublicKey, IrohEndpointId, KeyId,
         SpaceGrant, SpaceId,
     },
+    progress::Progress,
     Result, SpaceError,
 };
-use std::{collections::BTreeSet, sync::Arc};
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use std::{
+    collections::BTreeSet,
+    pin::Pin,
+    sync::Arc,
+    task::{Context, Poll},
+};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 use zeroize::Zeroizing;
 
 /// Stream role tag reserved for the bidirectional control stream (`stream_id = 0`).
@@ -630,14 +636,37 @@ fn stream_header(role: u8, stream_id: u64) -> [u8; STREAM_HEADER_BYTES] {
     out
 }
 
+/// Reader that reports the arrival of bytes.
+struct Watched<'a, R> {
+    inner: R,
+    progress: &'a Progress,
+}
+
+impl<R: AsyncRead + Unpin> AsyncRead for Watched<'_, R> {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        let before = buf.filled().len();
+        let read = Pin::new(&mut self.inner).poll_read(cx, buf);
+        if buf.filled().len() > before {
+            self.progress.advanced();
+        }
+        read
+    }
+}
+
 /// Request chunks over a freshly opened bridged stream and verify every returned chunk.
 ///
 /// Returns verified `(digest, plaintext)` pairs for chunks the peer held; misses are omitted.
+/// Every arrival of bytes is reported to `progress`.
 pub async fn request_chunks<S: AsyncRead + AsyncWrite + Unpin>(
     stream: S,
     crypto: &SessionCrypto,
     stream_id: u64,
     digests: &[Blake3Digest],
+    progress: &Progress,
 ) -> Result<Vec<(Blake3Digest, Vec<u8>)>> {
     if digests.is_empty() || digests.len() > FETCH_CHUNKS_MAX_BATCH || stream_id == 0 {
         return Err(SpaceError::Validation {
@@ -658,7 +687,11 @@ pub async fn request_chunks<S: AsyncRead + AsyncWrite + Unpin>(
     let wanted: BTreeSet<Blake3Digest> = digests.iter().copied().collect();
     let mut seen = BTreeSet::new();
     let mut out = Vec::new();
-    let mut opener = crypto.opener(rd, ROLE_FETCH_CHUNKS, stream_id);
+    let watched = Watched {
+        inner: rd,
+        progress,
+    };
+    let mut opener = crypto.opener(watched, ROLE_FETCH_CHUNKS, stream_id);
     while let Some(frame) = opener.recv(CHUNK_MAX_BYTES + 1024).await? {
         let (digest, data) = parse_chunk_frame(&frame)?;
         if !wanted.contains(&digest) || !seen.insert(digest) {
@@ -673,6 +706,11 @@ pub async fn request_chunks<S: AsyncRead + AsyncWrite + Unpin>(
             }
             out.push((digest, plain));
         }
+    }
+    if seen.len() < wanted.len() {
+        return Err(wire_err(
+            "peer left out a chunk without saying that it lacks it",
+        ));
     }
     Ok(out)
 }
@@ -1034,8 +1072,9 @@ mod tests {
         let snap_digest = Blake3Digest::hash(&snap);
         let only_missing = [missing];
         let (s1a, s1b) = tokio::io::duplex(1024 * 1024);
+        let progress = Progress::default();
         let (got, served) = tokio::join!(
-            request_chunks(s1a, &ca, 1, &wanted),
+            request_chunks(s1a, &ca, 1, &wanted, &progress),
             serve_fetch_stream(s1b, &cb, &seen, &content),
         );
         served.unwrap();
@@ -1049,13 +1088,74 @@ mod tests {
         served.unwrap();
         assert_eq!(got_snap.unwrap(), Some(snap));
 
+        // A peer that ends its reply early has not said that it lacks the rest.
+        let (s4a, s4b) = tokio::io::duplex(64 * 1024);
+        let silent = async {
+            let (mut rd, wr) = tokio::io::split(s4b);
+            let (role, id) = read_stream_header(&mut rd, &seen).await.unwrap();
+            let mut opener = cb.opener(rd, role, id);
+            while opener.recv(1_024).await.unwrap().is_some() {}
+            cb.sealer(wr, role, id).finish().await.unwrap();
+        };
+        let (got, ()) = tokio::join!(
+            request_chunks(s4a, &ca, 4, &only_missing, &progress),
+            silent
+        );
+        assert!(got.unwrap_err().to_string().contains("left out a chunk"));
+
         // Replayed stream_id is rejected by the listener.
         let (s3a, s3b) = tokio::io::duplex(64 * 1024);
         let (_, served) = tokio::join!(
-            request_chunks(s3a, &ca, 1, &only_missing),
+            request_chunks(s3a, &ca, 1, &only_missing, &progress),
             serve_fetch_stream(s3b, &cb, &seen, &content),
         );
         assert!(served.is_err());
+    }
+
+    /// Pass bytes on, 1 KiB per second in each direction.
+    async fn trickle(a: tokio::io::DuplexStream, b: tokio::io::DuplexStream) {
+        async fn copy(mut from: impl AsyncRead + Unpin, mut to: impl AsyncWrite + Unpin) {
+            let mut buf = [0; 1_024];
+            while let Ok(len @ 1..) = from.read(&mut buf).await {
+                tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+                to.write_all(&buf[..len]).await.unwrap();
+            }
+            let _ = to.shutdown().await;
+        }
+        let ((a_read, a_write), (b_read, b_write)) = (tokio::io::split(a), tokio::io::split(b));
+        tokio::join!(copy(a_read, b_write), copy(b_read, a_write));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_peer_reports_every_arrival_of_a_part_of_a_chunk() {
+        let root = HybridSigningKeyPair::generate().unwrap();
+        let keys = Arc::new(SpaceDomainKeys::derive_from_master(&[3; 32], KeyId::FIRST));
+        let a = peer(&root, &keys, 0xA1, 9_999);
+        let b = peer(&root, &keys, 0xB2, 9_999);
+        let (ca, cb) = handshake_pair(&a, &b, [5; 32], [5; 32], 2_000).await;
+        let (ca, cb) = (ca.unwrap(), cb.unwrap());
+        // Compression does not make it smaller.
+        let chunk: Vec<u8> = (0..640_u32)
+            .flat_map(|n| *Blake3Digest::hash(&n.to_be_bytes()).as_bytes())
+            .collect();
+        let digest = Blake3Digest::hash(&chunk);
+        let content = MapContent([(digest, chunk.clone())].into());
+        let seen = std::sync::Mutex::new(StreamReplayWindow::new());
+        let (near, near_link) = tokio::io::duplex(256);
+        let (far, far_link) = tokio::io::duplex(256);
+        let (progress, digests) = (Progress::default(), [digest]);
+        let ask = request_chunks(near, &ca, 1, &digests, &progress);
+        let second = std::time::Duration::from_secs(1);
+        let limited = progress.limit(5 * second, 1_000 * second, ask);
+        let started = tokio::time::Instant::now();
+        let (got, served, ()) = tokio::join!(
+            limited,
+            serve_fetch_stream(far, &cb, &seen, &content),
+            trickle(near_link, far_link),
+        );
+        served.unwrap();
+        assert_eq!(got.unwrap().unwrap(), [(digest, chunk)]);
+        assert!(started.elapsed() > 20 * second);
     }
 
     #[tokio::test]

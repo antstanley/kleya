@@ -21,8 +21,9 @@ use kleya_ipc::{claim_stream, read_frame, BusResponse, StreamClaimToken, StreamD
 use space_core::{
     crypto::{derive_route_key, random_bytes},
     limits::CONTROL_FRAME_BYTES_MAX,
-    model::{Blake3Digest, ControlFrame, IrohEndpointId, SpaceName},
+    model::{Blake3Digest, ControlFrame, IrohEndpointId, SiteLabel, SpaceName},
     ports::Clock,
+    progress::Progress,
     Result, SpaceError,
 };
 use std::{
@@ -120,6 +121,12 @@ impl PeerClient {
         self.crypto.peer()
     }
 
+    /// Network location of the peer, from the grant that the handshake has verified.
+    #[must_use]
+    pub fn site(&self) -> Option<&SiteLabel> {
+        self.crypto.peer_grant.site.as_ref()
+    }
+
     /// Whether the peer's control stream is still active and it is still admitted.
     #[must_use]
     pub fn is_alive(&self) -> bool {
@@ -150,12 +157,13 @@ impl PeerClient {
     pub async fn fetch_chunks(
         &self,
         digests: &[Blake3Digest],
+        progress: &Progress,
     ) -> Result<Vec<(Blake3Digest, Vec<u8>)>> {
         let stream = self.open(ROLE_FETCH_CHUNKS).await?;
         let id = self.next_id();
         tokio::time::timeout(
             FETCH_TIMEOUT,
-            request_chunks(stream, &self.crypto, id, digests),
+            request_chunks(stream, &self.crypto, id, digests, progress),
         )
         .await
         .map_err(|_| timed_out("FETCH_CHUNKS"))?

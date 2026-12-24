@@ -3,6 +3,7 @@
 pub mod access;
 pub mod access_search;
 pub mod durability;
+pub mod hydration;
 pub mod identifiers;
 pub mod ipc;
 pub mod lease_mark;
@@ -20,6 +21,11 @@ pub use access_search::{
 pub use durability::{
     DurabilityStatus, LocalStoreRecord, UnpublishedArea, WorkspaceDurability, WorkspaceFlushState,
     WorkspaceLeaseState, LOCAL_STORE_RECORD_FILE,
+};
+pub use hydration::{
+    CacheStatus, ChunkSourceId, HydrationPolicy, HydrationReader, HydrationRule, HydrationSource,
+    HydrationSourceStatus, HydrationStatus, HydrationStrategy, ReaderIdentity, SiteLabel,
+    SourceUse,
 };
 pub use identifiers::{
     AuthorIdentity, Blake3Digest, CommitVcs, EndpointToken, GrantRole, IrohEndpointId, KeyId,

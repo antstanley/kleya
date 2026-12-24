@@ -17,6 +17,7 @@ use space_core::{
         Conditional, ConditionalObject, ObjectData, ObjectMeta, ObjectStore, PutCondition,
         StoredRecord,
     },
+    progress::Progress,
     RecordTimeReason, Result, SpaceError,
 };
 
@@ -328,6 +329,18 @@ impl ObjectStore for S3ObjectStore {
         start: u64,
         end_inclusive: u64,
     ) -> Result<Option<Vec<u8>>> {
+        let nobody = Progress::default();
+        self.get_range_watched(key, start, end_inclusive, &nobody)
+            .await
+    }
+
+    async fn get_range_watched(
+        &self,
+        key: &str,
+        start: u64,
+        end_inclusive: u64,
+        progress: &Progress,
+    ) -> Result<Option<Vec<u8>>> {
         if end_inclusive < start {
             return Err(SpaceError::Validation {
                 reason: "Range end_inclusive must be >= start".into(),
@@ -339,16 +352,21 @@ impl ObjectStore for S3ObjectStore {
         let Some(resp) = found(request.range(range_hdr).send().await)? else {
             return Ok(None);
         };
-        let bytes = read_body(resp.body).await?;
+        progress.advanced();
         let max_expected = (end_inclusive - start).saturating_add(1);
-        if (bytes.len() as u64) > max_expected {
-            return Err(SpaceError::storage(
-                S3_PROVIDER,
-                std::io::Error::other(format!(
-                    "S3 Range GET '{key}' returned {} bytes, expected <= {max_expected}",
-                    bytes.len()
-                )),
-            ));
+        let mut body = resp.body;
+        let mut bytes = Vec::new();
+        while let Some(part) = body.next().await {
+            bytes.extend_from_slice(&part.map_err(|e| SpaceError::storage(S3_PROVIDER, e))?);
+            progress.advanced();
+            if (bytes.len() as u64) > max_expected {
+                return Err(SpaceError::storage(
+                    S3_PROVIDER,
+                    std::io::Error::other(format!(
+                        "S3 Range GET '{key}' returned more than {max_expected} bytes"
+                    )),
+                ));
+            }
         }
         Ok(Some(bytes))
     }

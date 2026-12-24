@@ -8,6 +8,7 @@ use async_trait::async_trait;
 use space_core::{
     access::KnownAccess,
     ports::{Conditional, ObjectData, ObjectMeta, ObjectStore, PutCondition, StoredRecord},
+    progress::Progress,
     record_time::{RecordTime, StoreTime},
     Result, SpaceError,
 };
@@ -125,6 +126,19 @@ impl ObjectStore for SampledStore {
         end_inclusive: u64,
     ) -> Result<Option<Vec<u8>>> {
         self.inner.get_range(key, start, end_inclusive).await
+    }
+
+    async fn get_range_watched(
+        &self,
+        key: &str,
+        start: u64,
+        end_inclusive: u64,
+        progress: &Progress,
+    ) -> Result<Option<Vec<u8>>> {
+        let read = self
+            .inner
+            .get_range_watched(key, start, end_inclusive, progress);
+        read.await
     }
 
     async fn put(&self, key: &str, body: Vec<u8>, condition: PutCondition) -> Result<String> {

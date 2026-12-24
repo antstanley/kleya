@@ -7,8 +7,8 @@ use kleya_ipc::spaces_state_dir;
 use space_core::{
     limits::IPC_VERSION_V1,
     model::{
-        DurabilityStatus, LocalStoreRecord, SpaceIpcRequest, SpaceIpcResponse, SpaceName,
-        UnpublishedArea, WorkspaceDurability, WorkspaceName,
+        DurabilityStatus, HydrationStatus, LocalStoreRecord, SpaceIpcRequest, SpaceIpcResponse,
+        SpaceName, UnpublishedArea, WorkspaceDurability, WorkspaceName,
     },
 };
 use std::io;
@@ -59,6 +59,7 @@ fn print_store(space: &SpaceName, record: &LocalStoreRecord, json: bool) -> Resu
             "store_retained": true,
             "store_flushed": record.flushed,
             "durability": null,
+            "hydration": null,
         }))?;
     } else {
         output::line(format_args!(
@@ -81,6 +82,7 @@ fn print_status(space: &SpaceName, status: SpaceIpcResponse, json: bool) -> Resu
         online_peers,
         store_retained,
         durability,
+        hydration,
     } = status
     else {
         return Err(Error::Io(io::Error::other(
@@ -106,6 +108,7 @@ fn print_status(space: &SpaceName, status: SpaceIpcResponse, json: bool) -> Resu
             "store_retained": store_retained,
             "store_flushed": flushed,
             "durability": durability,
+            "hydration": hydration,
         }))?;
         return Ok(0);
     }
@@ -123,10 +126,16 @@ fn print_status(space: &SpaceName, status: SpaceIpcResponse, json: bool) -> Resu
         mountpoint.as_deref().unwrap_or("-"),
         leased_workspaces.len()
     ))?;
-    durability.map_or(Ok(0), |durability| print_durability(&durability))
+    if let Some(durability) = durability {
+        print_durability(&durability)?;
+    }
+    if let Some(hydration) = hydration {
+        print_hydration(&hydration)?;
+    }
+    Ok(0)
 }
 
-fn print_durability(durability: &DurabilityStatus) -> Result<i32> {
+fn print_durability(durability: &DurabilityStatus) -> Result<()> {
     for workspace in &durability.workspaces {
         output::line(workspace_line(workspace))?;
     }
@@ -135,7 +144,40 @@ fn print_durability(durability: &DurabilityStatus) -> Result<i32> {
         let areas: Vec<&str> = areas.map(|area| area.dir()).collect();
         output::line(format_args!("unpublished={}", areas.join(",")))?;
     }
-    Ok(0)
+    Ok(())
+}
+
+/// Show one line for each source of chunks, and one for the local cache.
+fn print_hydration(hydration: &HydrationStatus) -> Result<()> {
+    let or_dash = |value: Option<String>| value.unwrap_or_else(|| "-".into());
+    for source in &hydration.sources {
+        let millis = |latency: Option<u64>| or_dash(latency.map(|ms| ms.to_string()));
+        output::line(format_args!(
+            "source={} site={} strategy={} inflight={} hits={} misses={} failures={} \
+             hedge_wins={} p50_ms={} p95_ms={}",
+            source.source,
+            or_dash(source.site.as_ref().map(ToString::to_string)),
+            source.strategy,
+            source.inflight,
+            source.hits,
+            source.misses,
+            source.failures,
+            source.hedge_wins,
+            millis(source.latency_p50_ms),
+            millis(source.latency_p95_ms),
+        ))?;
+    }
+    let cache = &hydration.cache;
+    output::line(format_args!(
+        "site={} policy_blocked_reads={} cache_used_bytes={} cache_limit_bytes={} \
+         cache_evicted_chunks={} cache_uncached_chunks={}",
+        or_dash(hydration.site.as_ref().map(ToString::to_string)),
+        hydration.policy_blocked_reads,
+        cache.used_bytes,
+        cache.limit_bytes,
+        cache.evicted_chunks,
+        cache.uncached_chunks,
+    ))
 }
 
 fn workspace_line(status: &WorkspaceDurability) -> String {
