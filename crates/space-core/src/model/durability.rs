@@ -75,6 +75,21 @@ impl std::fmt::Display for WorkspaceFlushState {
     }
 }
 
+/// Whether programs may go on in a workspace on this host.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum WorkspaceLeaseState {
+    /// This host holds it.
+    Held,
+    /// This host holds it, but could not check the lease for too long. It is read-only until a
+    /// check succeeds.
+    Paused,
+    /// Another host has taken it. This lasts until it is attached here again.
+    Fenced,
+    /// It is not attached here, or its Space is not.
+    Absent,
+}
+
 /// What of one workspace is stored.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]

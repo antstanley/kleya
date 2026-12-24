@@ -14,7 +14,6 @@ use crate::{
     error::{RecordTimeReason, Result, SpaceError},
     limits::{
         FLUSH_COMMIT_SECONDS_MAX, GC_RETENTION_SECONDS, GIT_LOCK_TTL_SECONDS,
-        LEASE_STRICT_GRACE_SECONDS,
     },
     model::{
         Blake3Digest, GitRefLock, IrohEndpointId, LeaseMark, LeaseMode, QuarantineRecord,
@@ -33,54 +32,7 @@ use held::OwnLease;
 
 pub use crate::authority::{GIT_LOCK_AAD, LEASE_AAD, QUARANTINE_AAD};
 
-/// Local lifecycle state of a workspace lease on a participating host.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum LeaseState {
-    /// Workspace exists in S3 with no active holder.
-    Unleased {
-        /// Latest known S3 epoch.
-        epoch: u64,
-        /// Latest committed snapshot digest.
-        root_snapshot: Blake3Digest,
-    },
-    /// This host holds an active unfenced writer lease.
-    Active {
-        /// Active monotonic epoch held locally.
-        epoch: u64,
-        /// Current S3 `ETag` of `leases/ws-<ws_mac>.sealed`.
-        etag: String,
-        /// Latest flushed snapshot digest.
-        root_snapshot: Blake3Digest,
-        /// Offline continuation mode.
-        mode: LeaseMode,
-    },
-    /// Network cut off while holding local uncommitted edits.
-    OfflineDirty {
-        /// Local lease epoch prior to disconnect.
-        epoch: u64,
-        /// Last known S3 `ETag` prior to disconnect.
-        etag: String,
-        /// Local dirty snapshot digest pending flush.
-        pending_snapshot: Blake3Digest,
-        /// Offline continuation mode.
-        mode: LeaseMode,
-        /// Unix timestamp when offline writes began.
-        offline_since_unix: u64,
-    },
-    /// Lease was superseded (`412` with higher epoch) or exceeded strict offline grace.
-    Fenced {
-        /// Local epoch that was fenced.
-        fenced_epoch: u64,
-        /// Winning remote epoch (equals `fenced_epoch` if triggered by strict grace expiry).
-        winning_epoch: u64,
-        /// Optional quarantine S3 key where orphaned edits were preserved.
-        quarantine_key: Option<String>,
-        /// Winning snapshot adopted after fencing.
-        adopted_snapshot: Blake3Digest,
-    },
-}
-
-/// Result of calling [`WorkspaceLeaseManager::flush_or_fence`].
+/// Result of calling [`WorkspaceLeaseManager::flush`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum FlushOutcome {
     /// The stored lease names the new snapshot. The caller confirms the commit, and saves the
@@ -182,8 +134,8 @@ enum StoredLease {
     Other(AcceptedLease),
 }
 
-/// Coordinates S3 CAS lease creation, attachment, release, strict-grace enforcement,
-/// and HTTP `412` split-brain quarantine publication.
+/// Coordinates S3 CAS lease creation, attachment and release, the judgement of stored leases, and
+/// HTTP `412` split-brain quarantine publication.
 ///
 /// Every lease is dated by the store's time, sampled immediately before it is signed, and every
 /// lease that is read must pass this host's mark.
@@ -620,39 +572,6 @@ impl<'a> WorkspaceLeaseManager<'a> {
         assert!(written.lease().holder.is_none());
         assert_eq!(written.lease().epoch, recovered.epoch);
         Ok(written)
-    }
-
-    /// Enforce `LEASE_STRICT_GRACE_SECONDS` while offline in `LeaseMode::Strict`.
-    pub fn check_strict_grace(
-        state: &mut LeaseState,
-        workspace: &WorkspaceName,
-        now_unix: u64,
-    ) -> Result<()> {
-        if let LeaseState::OfflineDirty {
-            epoch,
-            pending_snapshot,
-            mode: LeaseMode::Strict,
-            offline_since_unix,
-            ..
-        } = state
-        {
-            if now_unix.saturating_sub(*offline_since_unix) >= LEASE_STRICT_GRACE_SECONDS {
-                let fenced_epoch = *epoch;
-                let adopted = *pending_snapshot;
-                *state = LeaseState::Fenced {
-                    fenced_epoch,
-                    winning_epoch: fenced_epoch,
-                    quarantine_key: None,
-                    adopted_snapshot: adopted,
-                };
-                return Err(SpaceError::LeaseFenced {
-                    workspace: workspace.to_string(),
-                    local_epoch: fenced_epoch,
-                    remote_epoch: fenced_epoch,
-                });
-            }
-        }
-        Ok(())
     }
 
     /// Replace `held`, the lease this host holds, with one that names `dirty_snapshot`.

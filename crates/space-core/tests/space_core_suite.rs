@@ -17,7 +17,7 @@ use space_core::{
     fakes::{first_access, FakeClock, InMemoryLeaseMarks, InMemoryObjectStore, SimulatedGeoMesh},
     leases::{
         replay_offline_git_refs, CurrentLease, FlushOutcome, FlushStart, GitRefLockManager,
-        HeldLease, LeaseState, OfflineGitRefTransition, RefReplayOutcome, WorkspaceLeaseManager,
+        HeldLease, OfflineGitRefTransition, RefReplayOutcome, WorkspaceLeaseManager,
     },
     limits::{FILE_BYTES_MAX, GIT_LOCK_TTL_SECONDS, IPC_VERSION_V1, LEASE_STRICT_GRACE_SECONDS},
     merkle::{build_file_entry, decode_snapshot, encode_snapshot, hash_directory, SnapshotBundle},
@@ -836,29 +836,6 @@ async fn multi_geo_split_brain_fencing_quarantine_packlets_and_git_locks() {
         &stored_at(clock.now_unix()),
     )
     .unwrap();
-
-    // Strict grace fencing check at 120s.
-    let mut strict_state = LeaseState::OfflineDirty {
-        epoch: 3,
-        etag: "e".into(),
-        pending_snapshot: snap_b3,
-        mode: LeaseMode::Strict,
-        offline_since_unix: 1_000,
-    };
-    WorkspaceLeaseManager::check_strict_grace(
-        &mut strict_state,
-        &ws,
-        1_000 + LEASE_STRICT_GRACE_SECONDS - 1,
-    )
-    .unwrap();
-    assert!(matches!(
-        WorkspaceLeaseManager::check_strict_grace(
-            &mut strict_state,
-            &ws,
-            1_000 + LEASE_STRICT_GRACE_SECONDS,
-        ),
-        Err(SpaceError::LeaseFenced { .. })
-    ));
 
     // Git ref lock contention, stale recovery after GIT_LOCK_TTL_SECONDS, and diverged replay.
     let lock_mgr = GitRefLockManager::new(authority, &store);
