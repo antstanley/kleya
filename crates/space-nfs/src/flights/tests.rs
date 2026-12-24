@@ -435,7 +435,8 @@ async fn prefetch_leaves_places_for_reads() {
 #[tokio::test(start_paused = true)]
 async fn nothing_is_prefetched_while_the_cache_cannot_store_it() {
     let fixture = Fixture::new(Mode::Deliver, MILLI);
-    let (dir, away) = (fixture.store.cache_dir(), fixture._dir.path().join("away"));
+    let dir = fixture.store.cache_dir();
+    let away = dir.with_file_name("away");
     std::fs::rename(dir, &away).unwrap();
     fixture.flights.read(&digest(0)).await.unwrap();
     fixture.prefetch(1..5);

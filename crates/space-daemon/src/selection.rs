@@ -205,11 +205,11 @@ impl Selection {
         let now = self.now();
         selector.set_connected(now, sites(sources));
         let may_probe = !is_foreground && probes.is_allowed;
-        let probed = may_probe.then(|| selector.probe(now, in_index)).flatten();
+        let tried = may_probe.then(|| selector.probe(now, in_index)).flatten();
         let plan = FlightPlan::new(&mut selector, is_foreground);
         drop(selector);
         while probes.running.try_join_next().is_some() {}
-        if let Some((id, source)) = probed.and_then(|id| sources.get_key_value(&id)) {
+        if let Some((id, source)) = tried.and_then(|id| sources.get_key_value(&id)) {
             let probe = Probe {
                 shared: Arc::clone(&self.shared),
                 id: *id,
