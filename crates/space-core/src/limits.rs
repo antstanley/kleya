@@ -151,6 +151,24 @@ pub const CLAIM_REUSE_LOCK_SECONDS: u64 = 2_505_600;
 pub const SHARED_POLL_SECONDS: u64 = 30;
 /// Packlet headers that `kleya space gc` or `kleya space recover` reads at the same time.
 pub const RECOVER_READS_MAX: usize = 32;
+/// Merge-and-retry attempts in one publication of shared data before backing off.
+pub const SLICE_CAS_ATTEMPTS_MAX: usize = 8;
+/// Maximum number of earlier roots that a `SliceRoot` names. A host uses them to find out whether a
+/// publication took effect, and whether a root continues the one that it saw last.
+pub const ROOT_HISTORY_MAX: usize = 64;
+/// Lowercase hex length of a Git object name (SHA-1).
+pub const GIT_OID_HEX_LEN: usize = 40;
+/// Lowercase hex length of the names that `jj` gives to operations, views and commit tables.
+pub const JJ_ID_HEX_LEN: usize = 128;
+/// Longest name of a file or directory in bytes.
+pub const FILE_NAME_BYTES_MAX: usize = 255;
+/// Longest part between two slashes of a shared Git ref in bytes. Its lock, `<name>.lock`, must be
+/// a valid file name.
+pub const REF_COMPONENT_BYTES_MAX: usize = 250;
+/// Longest full name of a shared Git ref in bytes.
+pub const REF_NAME_BYTES_MAX: usize = 1_024;
+/// Largest list of a repository's refs, in the format of `packed-refs`, in bytes (64 MiB).
+pub const SHARED_REFS_BYTES_MAX: usize = 67_108_864;
 /// Maximum number of lost files listed by one `kleya space recover --ws`.
 pub const RECOVER_LOST_FILES_MAX: usize = 10_000;
 /// Maximum total length of the paths in that list, in bytes (8 MiB).
@@ -425,6 +443,10 @@ const _: () = assert!(ACCESS_POLL_SECONDS < RECORD_TIME_SKEW_SECONDS);
 const _: () = assert!(ACCESS_BRANCHES_MAX < KEY_GENERATIONS_MAX);
 // Each generation can have its entry, and there is room for several recoveries.
 const _: () = assert!(KEY_GENERATIONS_MAX + 4 * (ACCESS_REMOVED_MAX + 1) <= ACCESS_REVOCATIONS_MAX);
+const _: () = assert!(REF_COMPONENT_BYTES_MAX + ".lock".len() == FILE_NAME_BYTES_MAX);
+const _: () = assert!(REF_COMPONENT_BYTES_MAX < REF_NAME_BYTES_MAX);
+const _: () = assert!(SLICE_CAS_ATTEMPTS_MAX < ROOT_HISTORY_MAX);
+const _: () = assert!(GIT_OID_HEX_LEN == 2 * 20 && JJ_ID_HEX_LEN == 2 * 64);
 // A few objects with invented generations do not hide the real ones.
 const _: () = assert!(4 * KEY_GENERATIONS_MAX <= ACCESS_UNLISTED_MAX);
 const _: () = assert!(ML_DSA_65_PUB_BYTES == 1_952 && ML_DSA_65_SIG_BYTES == 3_309);

@@ -487,7 +487,11 @@ async fn route_key_isolation_and_pq_peer_chunk_snapshot_transfer() {
     wait_until(Duration::from_secs(5), || {
         let b = Arc::clone(beta.daemon());
         let op = op.clone();
-        async move { b.content().op_heads().contains(&op) }
+        async move {
+            b.content().control_log().iter().any(|(_, frame)| {
+                matches!(frame, ControlFrame::AnnounceOpHeads { added, .. } if added.contains(&op))
+            })
+        }
     })
     .await;
 

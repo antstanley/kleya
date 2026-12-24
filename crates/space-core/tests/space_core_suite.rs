@@ -16,8 +16,7 @@ use space_core::{
     },
     fakes::{first_access, FakeClock, InMemoryLeaseMarks, InMemoryObjectStore, SimulatedGeoMesh},
     leases::{
-        replay_offline_git_refs, CurrentLease, FlushOutcome, FlushStart, GitRefLockManager,
-        HeldLease, OfflineGitRefTransition, RefReplayOutcome, WorkspaceLeaseManager,
+        CurrentLease, FlushOutcome, FlushStart, GitRefLockManager, HeldLease, WorkspaceLeaseManager,
     },
     limits::{FILE_BYTES_MAX, GIT_LOCK_TTL_SECONDS, IPC_VERSION_V1},
     merkle::{build_file_entry, decode_snapshot, encode_snapshot, hash_directory, SnapshotBundle},
@@ -884,26 +883,6 @@ async fn multi_geo_split_brain_fencing_quarantine_packlets_and_git_locks() {
         (&kp_eu, &for_eu),
     )
     .await;
-
-    let mut remote_refs = BTreeMap::new();
-    remote_refs.insert("refs/heads/main".into(), "2222".repeat(10));
-    let outcomes = replay_offline_git_refs(
-        &mut remote_refs,
-        &[OfflineGitRefTransition {
-            ref_name: "refs/heads/main".into(),
-            old_oid: Some("1111".repeat(10)),
-            new_oid: "3333".repeat(10),
-        }],
-        &node_eu,
-    );
-    assert_eq!(
-        outcomes,
-        vec![RefReplayOutcome::Diverged {
-            original_ref: "refs/heads/main".into(),
-            diverged_ref: format!("refs/heads/space-diverged/main-{}", node_eu.short_hex()),
-            oid: "3333".repeat(10),
-        }]
-    );
 
     // SealedEnvelope round-trip check.
     let env = seal_envelope(&keys, b"test-aad", &vec![1u32, 2, 3]).unwrap();

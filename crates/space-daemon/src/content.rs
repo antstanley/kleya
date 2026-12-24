@@ -1,19 +1,16 @@
-//! Local content served to peers, zeroizing active credentials, peer control-frame log,
-//! and `jj` `op_heads` OR-Set state.
+//! Local content served to peers, zeroizing active credentials, and peer control-frame log.
 
 use crate::{limits::CONTROL_LOG_MAX, wire::ContentSource};
 use space_core::{
     limits::SNAPSHOT_DECOMPRESSED_BYTES_MAX,
     model::{
-        Blake3Digest, ControlFrame, GrantRole, IrohEndpointId, OpId, SliceKind, SpaceGrant,
-        WorkspaceName,
+        Blake3Digest, ControlFrame, GrantRole, IrohEndpointId, SliceKind, SpaceGrant, WorkspaceName,
     },
-    vcs::OpHeadsReconciler,
     Result, SpaceError,
 };
 use space_nfs::{ChunkOrigin, EncryptedLocalStore};
 use std::{
-    collections::{BTreeMap, BTreeSet, VecDeque},
+    collections::{BTreeMap, VecDeque},
     sync::{Arc, Mutex, PoisonError, RwLock},
 };
 use zeroize::Zeroize;
@@ -47,7 +44,6 @@ pub struct ContentStore {
     creds: Mutex<Option<ActiveCreds>>,
     control_log: Mutex<VecDeque<(IrohEndpointId, ControlFrame)>>,
     revoked_generation: Mutex<Option<u64>>,
-    op_heads: Mutex<OpHeadsReconciler>,
 }
 
 impl ContentStore {
@@ -233,17 +229,11 @@ impl ContentStore {
         log.push_back((peer, frame));
     }
 
-    /// Authorize and record an authenticated peer control frame, applying `op_heads` and
-    /// immediately zeroizing active in-memory credentials on `RevokeCredentials`.
+    /// Authorize and record an authenticated peer control frame, and
+    /// immediately zeroize active in-memory credentials on `RevokeCredentials`.
     pub fn record_control(&self, peer_grant: &SpaceGrant, frame: ControlFrame) -> Result<()> {
         Self::authorize_peer_control(peer_grant, &frame)?;
         match &frame {
-            ControlFrame::AnnounceOpHeads { added, removed } => {
-                self.op_heads
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner)
-                    .apply_delta(added.iter().cloned(), removed.iter().cloned());
-            }
             ControlFrame::RevokeCredentials { generation } => {
                 {
                     let mut revoked = self
@@ -261,7 +251,9 @@ impl ContentStore {
                     let _ = creds_guard.take();
                 }
             }
-            ControlFrame::AnnounceSnapshot { .. } | ControlFrame::AnnounceCredentials { .. } => {}
+            ControlFrame::AnnounceSnapshot { .. }
+            | ControlFrame::AnnounceOpHeads { .. }
+            | ControlFrame::AnnounceCredentials { .. } => {}
         }
         self.push_control_log(peer_grant.member, frame);
         Ok(())
@@ -285,23 +277,6 @@ impl ContentStore {
             .revoked_generation
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-    }
-
-    /// Record a local `jj` operation head (and the heads it supersedes).
-    pub fn observe_local_op_heads(&self, added: &[OpId], removed: &[OpId]) {
-        self.op_heads
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .apply_delta(added.iter().cloned(), removed.iter().cloned());
-    }
-
-    /// Current OR-Set active `jj` operation heads.
-    #[must_use]
-    pub fn op_heads(&self) -> BTreeSet<OpId> {
-        self.op_heads
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .active_heads()
     }
 }
 
