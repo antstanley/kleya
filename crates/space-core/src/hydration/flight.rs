@@ -284,9 +284,6 @@ impl FlightPlan {
             return;
         };
         let ended = self.running.remove(index);
-        if self.lanes == 1 {
-            self.hedge_at = None;
-        }
         let outcome = match answer {
             Answer::Chunk => Some(Outcome::Hit(now.saturating_sub(ended.began))),
             Answer::Missing => Some(Outcome::Miss),

@@ -218,8 +218,9 @@ impl Mount {
                 }
                 // Linux asks again after 5 seconds, and so does whoever gets an error here.
                 Err(Unavailable::NotYet) => {}
-                Err(_) => {
+                Err(reason) => {
                     self.failed.fetch_add(1, Ordering::Relaxed);
+                    eprintln!("failed after {:?}: {reason:?}", started.elapsed());
                 }
             }
             tokio::time::sleep(CLIENT_REPEATS_AFTER).await;

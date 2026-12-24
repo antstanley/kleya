@@ -455,6 +455,14 @@ fn a_read_waits_for_a_place_no_longer_than_for_an_answer() {
     assert_eq!(read.next(ms(99), &mut at, true), due);
     assert_eq!(read.next(ms(100), &mut at, true), Step::Ask(B));
     assert_eq!(at.budget.spent(), 0);
+    // If the other source is full too, only a place is left to wait for.
+    let mut full = full(None);
+    for _ in 0..HYDRATION_SOURCE_CONCURRENCY_DEFAULT {
+        full.begin(&B);
+    }
+    let mut read = FlightPlan::new(&mut full, true);
+    assert_eq!(read.next(ms(0), &mut full, true), due);
+    assert_eq!(read.next(ms(100), &mut full, true), Step::Wait(None));
     // Nobody waits for a prefetch, until a read joins it.
     let mut prefetch = FlightPlan::new(&mut at, false);
     assert_eq!(prefetch.next(ms(0), &mut at, true), Step::Wait(None));
@@ -669,6 +677,28 @@ fn each_source_is_tried_out_with_one_chunk_at_a_time_and_within_its_places() {
 }
 
 #[test]
+fn trying_a_source_out_costs_it_places_only_if_it_does_not_answer_in_time() {
+    let rules = [(S3, HydrationStrategy::Adaptive, Some(2))];
+    for (answer, expected) in [
+        (Answer::Chunk, Step::Ask(S3)),
+        (Answer::Missing, Step::Ask(S3)),
+        (Answer::Failed, Step::Ask(S3)),
+        (Answer::TimedOut, Step::Wait(None)),
+    ] {
+        let mut at = selector(&[A, S3], &rules);
+        let tried = (0..HYDRATION_EXPLORE_INTERVAL_UNKNOWN).find_map(|_| at.probe(ms(0), true));
+        assert_eq!(tried, Some(S3));
+        at.probed(ms(9), &S3, ms(9), Some(answer));
+        // One of the places is taken.
+        at.begin(&S3);
+        let mut flight = FlightPlan::new(&mut at, true);
+        assert_eq!(flight.next(ms(9), &mut at, true), Step::Ask(A));
+        flight.answered(ms(9), &mut at, A, Answer::Missing);
+        assert_eq!(flight.next(ms(9), &mut at, true), expected, "{answer:?}");
+    }
+}
+
+#[test]
 fn reads_and_prefetch_ask_the_best_source_and_never_try_one_out() {
     let mut at = selector(&[A, S3], &[]);
     teach(&mut at, ms(0), S3, 8, hit(5));
@@ -736,6 +766,14 @@ fn a_full_peer_is_waited_for_together_with_the_search_in_s3() {
     second.located(Located::Found);
     second.answered(ms(20), &mut at, A, Answer::Missing);
     assert_eq!(second.next(ms(20), &mut at, true), Step::Ask(S3));
+
+    // The search is of no more use once the index has the chunk.
+    let mut third = FlightPlan::new(&mut at, true);
+    at.begin(&A);
+    assert_eq!(third.next(ms(20), &mut at, false), Step::Locate);
+    assert!(third.is_locating());
+    assert_eq!(third.next(ms(21), &mut at, true), Step::Ask(S3));
+    assert!(!third.is_locating());
 }
 
 #[test]
@@ -751,15 +789,28 @@ fn excluded_sources_are_not_asked_and_failed_reads_count_them() {
     assert_eq!(flight.next(ms(1), &mut at, true), Step::End);
     assert_eq!(at.read_failed(), [A, S3]);
     assert_eq!(at.policy_blocked_reads(), 1);
+    assert_eq!(at.read_failed(), [A, S3]);
+    assert_eq!(at.policy_blocked_reads(), 2);
     assert_eq!(report(&at, A).strategy, HydrationStrategy::Never);
     // One that is not connected could not have helped.
     at.set_connected(ms(1), vec![(B, None)]);
     assert_eq!(at.read_failed().len(), 0);
-    assert_eq!(at.policy_blocked_reads(), 1);
+    assert_eq!(at.policy_blocked_reads(), 2);
 
     let mut none = selector(&[S3], &rules);
     let mut flight = FlightPlan::new(&mut none, true);
     assert_eq!(flight.next(ms(0), &mut none, true), Step::End);
+}
+
+#[test]
+fn a_peer_that_comes_back_during_an_attempt_keeps_the_place_that_it_takes() {
+    let mut at = selector(&[A, S3], &[]);
+    at.begin(&A);
+    at.set_connected(ms(0), vec![(S3, None)]);
+    at.set_connected(ms(0), vec![(A, None), (S3, None)]);
+    assert_eq!(report(&at, A).inflight, 1);
+    at.end(ms(1), &A, Some(hit(1)));
+    assert_eq!((report(&at, A).inflight, report(&at, A).hits), (0, 1));
 }
 
 #[test]

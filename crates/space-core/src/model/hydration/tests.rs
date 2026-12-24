@@ -57,7 +57,8 @@ fn a_site_label_has_the_syntax_of_a_space_name_and_is_not_s3() {
 #[test]
 fn selectors_are_read_and_written_as_text() {
     let id = endpoint(7).to_hex();
-    for text in ["*", "home", id.as_str()] {
+    let longest = "a".repeat(SITE_LABEL_BYTES_MAX);
+    for text in ["*", "home", longest.as_str(), id.as_str()] {
         let selector: HydrationReader = serde_json::from_value(text.into()).unwrap();
         assert_eq!(serde_json::to_value(&selector).unwrap(), text);
         let selector: HydrationSource = serde_json::from_value(text.into()).unwrap();
@@ -79,6 +80,16 @@ fn selectors_are_read_and_written_as_text() {
     }
     assert!("home".parse::<ChunkSourceId>().is_err());
     assert!(ChunkSourceId::Peer(endpoint(255)) < ChunkSourceId::S3);
+}
+
+#[test]
+fn a_strategy_is_shown_as_it_is_written_in_a_rule() {
+    use HydrationStrategy::{Adaptive, Fallback, Never, Prefer};
+    for strategy in [Prefer, Adaptive, Fallback, Never] {
+        let written = serde_json::to_value(strategy).unwrap();
+        assert_eq!(written, strategy.to_string());
+    }
+    assert_eq!(Fallback.to_string(), "fallback");
 }
 
 #[test]
