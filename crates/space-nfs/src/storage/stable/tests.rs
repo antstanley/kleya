@@ -505,7 +505,7 @@ fn a_full_volume_fails_neither_a_change_that_was_made_nor_the_last_sync() {
     let (path, extents) = (dir.path().join(DATABASE_FILE), dir.path().join(EXTENTS_DIR));
     let (disk, db) = Disk::open(&path, extents, false).unwrap();
     let db = Arc::new(db);
-    let full = || Err(SpaceError::Io(io::ErrorKind::StorageFull.into()));
+    let full = |_| Err(SpaceError::Io(io::ErrorKind::StorageFull.into()));
     let stable = Stable::start(Arc::clone(&db), disk, Arc::default(), Box::new(full)).unwrap();
     stable.state().delay = NEVER;
     let table = redb::TableDefinition::<u64, u64>::new("test");

@@ -11,8 +11,11 @@ use space_core::limits::{
     INLINE_FILE_BYTES_MAX, RECLAIM_QUIET_SECONDS, SNAPSHOT_DEBOUNCE_MS,
 };
 use space_daemon::limits::{BACKGROUND_FLUSHES_MAX, FLUSH_STOP_TIMEOUT};
-use space_nfs::limits::STORE_RESERVE_FILE_BYTES;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use space_nfs::limits::{STORE_RECORDS_BYTES, STORE_RESERVE_FILE_BYTES, STORE_SYNC_DELAY_MS};
+use std::{
+    io::Write,
+    sync::atomic::{AtomicBool, AtomicUsize, Ordering},
+};
 use tokio::{
     sync::Semaphore,
     task::JoinHandle,
@@ -723,7 +726,21 @@ async fn a_flush_stores_its_edits_although_the_volume_is_full() {
         }
     };
     timeout(Duration::from_secs(60), waited).await.unwrap();
-    fill(&volume.path().join("other"));
+    // It takes its time, and what the store does by itself meanwhile must not use up its space.
+    let other = std::fs::File::create(volume.path().join("other")).unwrap();
+    let is_nearly_full = || {
+        let space = nix::sys::statvfs::statvfs(&volume.path()).unwrap();
+        // The types of the counts differ between systems.
+        #[allow(clippy::useless_conversion)]
+        let free = u64::from(space.blocks_available()) * space.fragment_size();
+        free < STORE_RECORDS_BYTES / 2
+    };
+    while !is_nearly_full() {
+        (&other).write_all(&vec![1; 1 << 16]).unwrap();
+    }
+    sleep(2 * Duration::from_millis(STORE_SYNC_DELAY_MS)).await;
+    assert_eq!(size_of(&reserve), STORE_RESERVE_FILE_BYTES);
+    fill(&volume.path().join("more"));
     host.flush().await.unwrap();
     assert_eq!(host.state().await, Some(WorkspaceFlushState::Clean));
     assert_eq!(lab.committed_files().await.unwrap(), expected);

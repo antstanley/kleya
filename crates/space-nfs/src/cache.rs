@@ -175,10 +175,11 @@ impl ChunkCache {
         self.shared.make_room_for_records(room)
     }
 
-    /// Does [`ChunkCache::make_room_for_records`] with all the space that is kept for it.
-    pub(crate) fn makes_room_for_records(&self) -> Box<dyn Fn() -> Result<()> + Send + Sync> {
+    /// Makes room for syncing the database, or fails with `StorageFull`. It gives up the space
+    /// that is kept for that only if it is told that somebody waits.
+    pub(crate) fn makes_room_for_sync(&self) -> Box<dyn Fn(bool) -> Result<()> + Send + Sync> {
         let shared = Arc::clone(&self.shared);
-        Box::new(move || shared.make_room_for_records(Room::Reserve))
+        Box::new(move |is_awaited| shared.free_space(STORE_RECORDS_BYTES, is_awaited))
     }
 
     pub(crate) fn space_for_files(&self) -> Result<VolumeSpace> {
@@ -457,10 +458,17 @@ impl Shared {
     }
 
     fn make_room_for_records(&self, room: Room) -> Result<()> {
-        let needed = match room {
-            Room::Free => STORE_RECORDS_BYTES.saturating_add(self.reserve.missing_bytes()),
-            Room::Reserve => STORE_RECORDS_BYTES,
-        };
+        match room {
+            Room::Free => {
+                let needed = STORE_RECORDS_BYTES.saturating_add(self.reserve.missing_bytes());
+                self.free_space(needed, false)
+            }
+            Room::Reserve => self.free_space(STORE_RECORDS_BYTES, true),
+        }
+    }
+
+    /// See to it that `needed` bytes are free, if need be by giving up the reserved space.
+    fn free_space(&self, needed: u64, may_take_reserve: bool) -> Result<()> {
         let available = self.available_bytes();
         if available >= needed {
             return Ok(());
@@ -469,7 +477,7 @@ impl Shared {
         if self.has_room(needed, freed >= needed - available) {
             return Ok(());
         }
-        if room == Room::Reserve {
+        if may_take_reserve {
             freed = freed.saturating_add(self.reserve.release());
             if self.has_room(needed, freed >= needed - available) {
                 return Ok(());

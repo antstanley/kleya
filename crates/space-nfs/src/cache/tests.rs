@@ -422,6 +422,15 @@ fn space_is_kept_for_what_has_to_be_possible_on_a_full_volume() {
     assert_eq!(cache.reserve.missing_bytes(), KEPT);
     assert_eq!(cache.available_bytes(), NEEDED - 1 + KEPT);
 
+    // A sync that nobody waits for leaves it alone.
+    for (free, is_enough) in [(NEEDED - 1, false), (NEEDED, true), (NEEDED + 1, true)] {
+        disk.leave_free(NEEDED + KEPT);
+        cache.restore_reserve();
+        disk.leave_free(free);
+        assert_eq!(cache.free_space(NEEDED, false).is_ok(), is_enough);
+        assert_eq!(cache.reserve.missing_bytes(), 0);
+    }
+
     // It is not enough if others have taken even more.
     for (free, is_enough) in [(NEEDED - KEPT, true), (NEEDED - KEPT - 1, false)] {
         disk.leave_free(NEEDED + KEPT);

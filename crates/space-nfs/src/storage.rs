@@ -518,7 +518,7 @@ impl EncryptedLocalStore {
             Arc::clone(&db),
             disk,
             Arc::clone(&extents_in_use),
-            cache.makes_room_for_records(),
+            cache.makes_room_for_sync(),
         )?;
         Ok(Self {
             stable,

@@ -54,8 +54,9 @@ const PASSES_MAX: usize = 3;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub struct Change(u64);
 
-/// Makes room on the volume for a write to the database, or fails.
-type MakeRoom = Box<dyn Fn() -> Result<()> + Send + Sync>;
+/// Makes room on the volume for a write to the database, or fails. Is told whether somebody waits
+/// for that. Otherwise it leaves the space alone that is kept for a full volume.
+type MakeRoom = Box<dyn Fn(bool) -> Result<()> + Send + Sync>;
 
 /// How often the store was synced.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -356,6 +357,10 @@ impl Core {
 
     /// Make every change so far durable, and free what it has replaced.
     pub(super) fn sync(&self) -> Result<()> {
+        self.sync_if_room(true)
+    }
+
+    fn sync_if_room(&self, is_awaited: bool) -> Result<()> {
         beside_tasks(|| {
             let files = self.rounds();
             self.check()?;
@@ -363,7 +368,7 @@ impl Core {
                 return Ok(());
             }
             // Nothing is lost if there is no room, so the next round can succeed.
-            (self.make_room)()?;
+            (self.make_room)(is_awaited)?;
             self.round(&files)
         })
     }
@@ -376,7 +381,7 @@ impl Core {
 
     /// Make what room there is, for a round that is better tried without enough of it than not.
     fn make_some_room(&self) {
-        if let Err(error) = (self.make_room)() {
+        if let Err(error) = (self.make_room)(true) {
             debug!(%error, "the local store is synced although there is little space");
         }
     }
@@ -436,7 +441,7 @@ impl Core {
             return Ok(());
         }
         let core = Arc::clone(self);
-        let round = move || core.round_for(change, &core.make_room);
+        let round = move || core.round_for(change, || (core.make_room)(true));
         let round = tokio::task::spawn_blocking(round);
         let ended = round.await;
         ended.unwrap_or_else(|err| Err(SpaceError::Io(io::Error::other(err))))
@@ -550,7 +555,8 @@ impl Core {
             let is_due = state.has_backlog(STORE_SYNC_AT_CHANGES, STORE_SYNC_AT_EXTENTS);
             if is_due || left.is_zero() {
                 drop(state);
-                let synced = self.sync();
+                // Another program may be filling the volume, and would take what is kept, too.
+                let synced = self.sync_if_room(false);
                 has_failed = synced.is_err_and(|error| self.pause_after(&error, has_failed));
                 state = self.state();
             } else {
