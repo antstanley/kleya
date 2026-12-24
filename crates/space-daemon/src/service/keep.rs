@@ -8,7 +8,7 @@ use super::{state::AttachedSpace, SpaceDaemon};
 use crate::packlets::is_damage;
 use space_core::{
     model::{Blake3Digest, WorkspaceName},
-    Result,
+    Result, SpaceError,
 };
 use space_nfs::RemoteFile;
 use std::collections::BTreeSet;
@@ -28,6 +28,18 @@ fn workspace_of(name: &str) -> Option<WorkspaceName> {
     let mut parts = name.split('/');
     let workspace = parts.nth(1).filter(|_| name.starts_with("ws/"));
     workspace.and_then(|workspace| WorkspaceName::new(workspace).ok())
+}
+
+/// Whether `err` says that the content itself is of no use.
+///
+/// If a packlet has a key that is not known, or the index has no room for it, the content may be
+/// in there.
+const fn is_unusable(err: &SpaceError) -> bool {
+    let may_be_elsewhere = matches!(
+        err,
+        SpaceError::UnknownKeyId { .. } | SpaceError::PayloadTooLarge { .. }
+    );
+    is_damage(err) && !may_be_elsewhere
 }
 
 impl AttachedSpace {
@@ -72,8 +84,9 @@ impl SpaceDaemon {
     /// Store the content of each file that would lose it. Comes before the change of the carry
     /// set that this is about.
     ///
-    /// Content that is already gone, or damaged, holds nothing up. If the bucket cannot be read,
-    /// this fails, and what comes after it has to wait.
+    /// Content that is already gone, or damaged, holds nothing up. If that cannot be told, because
+    /// the bucket or a packlet in it cannot be read, this fails, and what comes after it has to
+    /// wait.
     pub(super) async fn keep_content(
         &self,
         attached: &AttachedSpace,
@@ -88,7 +101,7 @@ impl SpaceDaemon {
                     file = name,
                     "the content of a file is stored nowhere any more"
                 ),
-                Err(err) if is_damage(&err) => {
+                Err(err) if is_unusable(&err) => {
                     warn!(file = name, error = %err, "the content of a file cannot be used");
                 }
                 Err(err) => {
@@ -104,6 +117,28 @@ impl SpaceDaemon {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_what_is_wrong_with_the_content_makes_it_unusable() {
+        let reason = String::new;
+        let key_id = space_core::model::KeyId::from_bytes([1; 16]);
+        for (err, expected) in [
+            (SpaceError::Validation { reason: reason() }, true),
+            (SpaceError::Crypto { reason: reason() }, true),
+            (SpaceError::UnknownKeyId { key_id }, false),
+            (
+                SpaceError::PayloadTooLarge {
+                    kind: "packlet index",
+                    bytes: 2,
+                    max: 1,
+                },
+                false,
+            ),
+            (SpaceError::Io(std::io::Error::other("cut")), false),
+        ] {
+            assert_eq!(is_unusable(&err), expected, "{err}");
+        }
+    }
 
     #[test]
     fn only_names_below_ws_belong_to_a_workspace() {

@@ -1,6 +1,7 @@
 //! Content of files that the snapshots no longer have, and that the bucket then deletes.
 
 use super::*;
+use space_core::limits::PACKLET_PREFIX_BYTES;
 use space_nfs::storage::StoredInode;
 
 const SECOND: &str = "agent-2";
@@ -223,4 +224,95 @@ async fn new_ignore_patterns_that_are_not_noted_are_applied_again() {
     assert_eq!(host.read("agent-1/docs/a.bin").await, Some(content(1)));
     assert!(!host.inode("ws/agent-1/docs/a.bin").await.is_remote());
     host.stop().await;
+}
+
+/// What nobody can use any more does not keep the workspace from being stored.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn damaged_content_holds_no_flush_up() {
+    let moved = content(1);
+    let (lab, host) = host_with_remote(0xDD, &[("moved", &moved)]).await;
+    host.move_out("ws/agent-1/moved", "shared/moved").await;
+    let packlet = lab.packlet_with(&moved).await;
+    let damaged = vec![0; 100];
+    let any = PutCondition::Unconditional;
+    lab.disk.put(&packlet, damaged, any).await.unwrap();
+    host.write("agent-1/new", &content(3)).await;
+    host.flush().await.unwrap();
+    assert_eq!(host.content_at("shared/moved").await, None);
+    let stored = files(&[("new", &content(3))]);
+    assert_eq!(lab.committed_files().await, Ok(stored));
+    host.stop().await;
+}
+
+/// That the key of a packlet is missing says nothing about what is in it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn content_whose_key_is_missing_holds_the_flush_up() {
+    let moved = content(1);
+    let (lab, host) = host_with_remote(0xDE, &[("moved", &moved)]).await;
+    host.move_out("ws/agent-1/moved", "shared/moved").await;
+    let packlet = lab.packlet_with(&moved).await;
+    let stored = lab.disk.get(&packlet).await.unwrap().unwrap().bytes;
+    let mut of_another_key = stored.clone();
+    // The prefix ends with the key ID.
+    of_another_key[PACKLET_PREFIX_BYTES - 1] ^= 1;
+    let any = PutCondition::Unconditional;
+    lab.disk.put(&packlet, of_another_key, any).await.unwrap();
+
+    host.write("agent-1/new", &content(3)).await;
+    let refused = host.flush().await.unwrap_err().to_string();
+    assert!(refused.contains("no key is known"), "{refused}");
+    let before = files(&[("moved", &moved)]);
+    let any = PutCondition::Unconditional;
+    lab.disk.put(&packlet, stored, any).await.unwrap();
+    assert_eq!(lab.committed_files().await, Ok(before));
+
+    host.flush().await.unwrap();
+    assert_eq!(host.content_at("shared/moved").await, Some(moved));
+    host.stop().await;
+}
+
+/// The edits are safe before the tree of the other host is needed, so that may be missing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_tree_of_the_new_holder_is_shown_once_it_can_be_read() {
+    let lab = Lab::new(0xDC).await;
+    let (mut host, other) = (lab.host().await, lab.host().await);
+    host.hold(false).await;
+    host.write("agent-1/ours", &content(1)).await;
+    other.hold(true).await;
+    other.write("agent-1/theirs", &content(2)).await;
+    other.flush().await.unwrap();
+
+    let hide = |host: &Host| {
+        host.line.before_each(|request| async move {
+            if request.is(Op::Get, "snapshots/") {
+                return Act::Fail;
+            }
+            Act::Go
+        });
+    };
+    hide(&host);
+    let fenced = host.flush().await.unwrap_err();
+    assert!(matches!(fenced, SpaceError::LeaseFenced { .. }), "{fenced}");
+    let ours = files(&[("ours", &content(1))]);
+    for is_restarted in [false, true] {
+        if is_restarted {
+            host.crash().await;
+            hide(&host);
+            host.start().await;
+        }
+        let kept = host.quarantined_files().await;
+        assert_eq!(kept, [ours.clone()], "restarted: {is_restarted}");
+        assert_eq!(host.state().await, Some(WorkspaceFlushState::Fenced));
+        assert_eq!(host.find("agent-1").await, None);
+    }
+
+    host.line.clear();
+    assert_eq!(host.deliver_grant().await, SpaceIpcResponse::Ok);
+    assert_eq!(host.read("agent-1/theirs").await, Some(content(2)));
+    assert!(host.is_read_only().await);
+    assert_eq!(host.quarantined_files().await, [ours]);
+    assert!(!host.holds().await);
+    assert_eq!(lab.keys("quarantine/").await.len(), 1);
+    host.stop().await;
+    other.stop().await;
 }
