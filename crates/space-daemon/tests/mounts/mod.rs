@@ -4,7 +4,10 @@ use super::nfs_client::RpcClient;
 use async_trait::async_trait;
 use space_core::{model::SpaceName, Result, SpaceError};
 use space_daemon::os_mount::{OsMounts, SystemMounts, WrittenBack};
-use space_nfs::{MountRequest, NfsAddress, NfsEndpoint};
+use space_nfs::{
+    proto::{nfs_proc, NFS_PROGRAM},
+    MountRequest, NfsAddress, NfsEndpoint,
+};
 use std::{
     io,
     path::Path,
@@ -14,6 +17,9 @@ use std::{
     },
     time::Duration,
 };
+
+/// Connections that the server may refuse before a test fails.
+const CONNECTS_MAX: usize = 10;
 
 /// A file that a program has written, but the kernel has not sent yet.
 #[derive(Debug, Clone)]
@@ -101,8 +107,21 @@ impl FakeMounts {
     /// Connect as the kernel does, and return the root handle too.
     pub async fn client(&self) -> (RpcClient, Vec<u8>) {
         let mounted = self.mounted().unwrap();
-        (RpcClient::connect(&mounted.address).await, mounted.root)
+        (connected(&mounted.address).await, mounted.root)
     }
+}
+
+/// Connect again, as the kernel does, if the server closes the connection: it has to find out in
+/// time who connects, which it cannot on a machine with far too much to do.
+async fn connected(address: &NfsAddress) -> RpcClient {
+    for _ in 0..CONNECTS_MAX {
+        let mut client = RpcClient::connect(address).await;
+        let answer = client.exchange(NFS_PROGRAM, nfs_proc::NULL, &[]).await;
+        if answer.is_some() {
+            return client;
+        }
+    }
+    panic!("the server has closed {CONNECTS_MAX} connections");
 }
 
 fn failure(message: &str) -> SpaceError {
@@ -124,7 +143,7 @@ impl OsMounts for FakeMounts {
         if self.host().refuse_mount {
             return Err(failure("mount refused"));
         }
-        let mut client = RpcClient::connect(address).await;
+        let mut client = connected(address).await;
         let path = format!("/{}/{}", request.space, request.token);
         let (stat, root) = client.mnt(&path).await;
         assert_eq!(stat, 0);

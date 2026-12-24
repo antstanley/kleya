@@ -9,6 +9,7 @@ use crate::{
     flights::in_order,
     inode_locks::ExclusiveInodeLock,
     storage::{Room, StoreTx, StoredInode},
+    volume::is_out_of_space,
 };
 use space_core::{
     limits::HYDRATION_FILE_INFLIGHT_MAX,
@@ -51,18 +52,25 @@ impl From<SpaceError> for Unfinished {
 }
 
 impl StoredInode {
+    /// Chunks that the stored content consists of, in order, and the length of each. None if the
+    /// content is not stored, or is part of the snapshot itself.
+    pub(crate) fn stored_chunks(&self) -> impl Iterator<Item = (Blake3Digest, u64)> + '_ {
+        let single = match &self.remote_payload {
+            Some(InodePayload::SingleChunk { blake3 }) => Some((*blake3, self.size)),
+            _ => None,
+        };
+        let is_chunked = matches!(self.remote_payload, Some(InodePayload::Chunked { .. }));
+        let manifest = self.remote_manifest.iter().filter(move |_| is_chunked);
+        let chunks = manifest.flat_map(|manifest| manifest.iter());
+        single
+            .into_iter()
+            .chain(chunks.map(|chunk| (chunk.blake3, u64::from(chunk.len))))
+    }
+
     /// Chunks that the content consists of, in order. None if the content is here.
     pub(crate) fn remote_chunks(&self) -> Vec<Blake3Digest> {
-        match &self.remote_payload {
-            Some(_) if !self.is_remote() => Vec::new(),
-            Some(InodePayload::SingleChunk { blake3 }) => vec![*blake3],
-            Some(InodePayload::Chunked { .. }) => {
-                let manifest = self.remote_manifest.iter();
-                let chunks = manifest.flat_map(|manifest| manifest.iter());
-                chunks.map(|chunk| chunk.blake3).collect()
-            }
-            _ => Vec::new(),
-        }
+        let chunks = self.stored_chunks().filter(|_| self.is_remote());
+        chunks.map(|(chunk, _)| chunk).collect()
     }
 }
 
@@ -87,6 +95,15 @@ impl SpaceVfs {
     ///
     /// Fails if the local store does, and if the chunks do not make up the file.
     pub async fn store_content(&self, ino: u64) -> Result<Kept> {
+        match self.store_content_once(ino).await {
+            Err(err) if is_out_of_space(&err) && self.reclaim_at_once(1, Some(ino)) => {
+                self.store_content_once(ino).await
+            }
+            done => done,
+        }
+    }
+
+    async fn store_content_once(&self, ino: u64) -> Result<Kept> {
         let lock = self.inode_locks.exclusive(ino).await;
         let Some(inode) = self.store.get_inode(ino)?.filter(StoredInode::is_remote) else {
             return Ok(Kept::Here);
@@ -144,7 +161,7 @@ impl SpaceVfs {
         let now = self.store.next_monotonic_ns();
         self.change_remote(lock, Room::Free, |tx, current| {
             assert_eq!(current.size, copied);
-            current.has_upper_extents = true;
+            current.has_extents = true;
             current.content_ns = now;
             tx.put_inode(current)
         })?;

@@ -1,8 +1,9 @@
 //! Lease heartbeats, as "Lease heartbeats and offline limits" in
 //! `05-loopback-nfs-and-recovery.md` specifies.
 //!
-//! A check of an unchanged lease needs neither the state of the daemon nor a key, so a long flush
-//! does not hold it up. Only a changed lease is judged with the state, like at a flush.
+//! A check of an unchanged lease needs neither the state of the daemon nor a key, so nothing holds
+//! it up. Only a changed lease is judged with the state, like at a flush. Giving way to another
+//! host takes the turn of the workspace, as every flush does.
 
 use super::{access::is_store_failure, access::AccessAttempts, durable::error_text};
 use super::{
@@ -225,11 +226,11 @@ impl SpaceDaemon {
             self.note_held(workspace, asked);
             return Checked::Held;
         }
-        let Some((mut state, current)) = self.judge(workspace, given_up).await else {
+        let Some((state, current)) = self.judge(workspace, given_up).await else {
             return Checked::Unanswered;
         };
-        // From here on nothing is given up half way.
-        self.act_on(&mut state, workspace, asked, current).await
+        // From here on only the end of the daemon stops it.
+        self.act_on(state, workspace, asked, current).await
     }
 
     /// Wait until a check that began at `asked` is to be given up.
@@ -292,12 +293,12 @@ impl SpaceDaemon {
     /// Do what follows from the stored lease.
     async fn act_on(
         &self,
-        state: &mut DaemonState,
+        state: MutexGuard<'_, DaemonState>,
         workspace: &WorkspaceName,
         asked: Moment,
         current: Option<Result<CurrentLease>>,
     ) -> Checked {
-        let (SpaceState::Attached(attached), Some(current)) = (&mut state.space, current) else {
+        let Some(current) = current else {
             return Checked::Gone;
         };
         let failure = match current {
@@ -307,7 +308,15 @@ impl SpaceDaemon {
             }
             Ok(CurrentLease::Taken(winning)) => {
                 self.leases.note_taken(workspace);
-                match self.give_way(attached, workspace, &winning).await {
+                // A flush may have to end first, and other requests go on meanwhile.
+                drop(state);
+                let given_way = tokio::select! {
+                    biased;
+                    // The teardown goes on with it.
+                    () = self.leases.stopped().cancelled() => return Checked::Gone,
+                    given_way = Box::pin(self.give_way(workspace, &winning)) => given_way,
+                };
+                match given_way {
                     Ok(()) => return Checked::Gone,
                     Err(err) => err,
                 }
@@ -323,7 +332,8 @@ impl SpaceDaemon {
         Checked::Refused
     }
 
-    fn note_held(&self, workspace: &WorkspaceName, asked: Moment) {
+    /// Note that the stored lease was this host's at `asked`.
+    pub(super) fn note_held(&self, workspace: &WorkspaceName, asked: Moment) {
         if self.leases.note_checked(workspace, asked) {
             info!(%workspace, "the lease is unchanged; the workspace can be edited again");
         }

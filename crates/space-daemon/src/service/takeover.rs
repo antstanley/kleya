@@ -9,20 +9,23 @@
 use super::{
     access::AccessAttempts,
     durable::{error_text, put_carry, Fence},
-    keep::Leaving,
+    flush::{Begun, FlushAttempt, FlushJob},
     state::{not_listed, AttachedSpace},
-    Capture, FlushAttempt, SpaceDaemon,
+    SpaceDaemon,
 };
-use crate::snapshot_sync::load_snapshot;
+use crate::{
+    snapshot_build::{store_snapshot, UploadProgress, UploadedSnapshot},
+    snapshot_sync::load_snapshot,
+};
 use space_core::{
-    authority::AcceptedLease,
-    crypto::AttachSubkeys,
-    leases::CurrentLease,
-    model::{UnpublishedArea, WorkspaceName},
+    authority::{AcceptedLease, RecordAuthority},
+    leases::{CurrentLease, FlushStart},
+    model::{QuarantineRecord, UnpublishedArea, WorkspaceName},
+    ports::ObjectStore,
     Result, SpaceError,
 };
 use space_nfs::{crash_point, storage::EditMark, Staged};
-use std::collections::BTreeSet;
+use std::{collections::BTreeSet, sync::Arc};
 use tracing::{info, warn};
 
 const NOT_SHOWN: &str =
@@ -40,31 +43,37 @@ pub(super) enum TakenUp {
     ByAnother,
 }
 
-/// What to do with a workspace that an earlier run held, by who stored its lease last.
+/// What is left to do for a workspace that an earlier run held. It may take long, so the state of
+/// the daemon is not locked for it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum AfterRestart {
-    /// Hold it again. Its tree and edits are current.
-    GoOn,
-    /// Another host has it, and edits here are in no snapshot.
-    Quarantine,
+pub(super) enum Unsettled {
+    /// Flush it, because its last snapshot came too late, or because another host has it and there
+    /// are edits here that no snapshot has. The flush then stores them in quarantine.
+    Flush,
     /// Another host has it, and nothing here is missing from the bucket.
     Leave,
 }
 
-const fn after_restart(is_taken: bool, has_edits: bool) -> AfterRestart {
-    match (is_taken, has_edits) {
-        (false, _) => AfterRestart::GoOn,
-        (true, true) => AfterRestart::Quarantine,
-        (true, false) => AfterRestart::Leave,
+/// What to do after the lease was `taken_up`. `None` means that this host goes on with its tree
+/// and edits.
+const fn after_restart(taken_up: TakenUp, has_edits: bool) -> Option<Unsettled> {
+    match (taken_up, has_edits) {
+        (TakenUp::Held, _) => None,
+        (TakenUp::NeedsFlush, _) | (TakenUp::ByAnother, true) => Some(Unsettled::Flush),
+        (TakenUp::ByAnother, false) => Some(Unsettled::Leave),
     }
 }
 
 impl SpaceDaemon {
-    /// Finish for each workspace what an earlier run of the daemon could not.
+    /// Take up the lease of each workspace that an earlier run of the daemon held, and return what
+    /// it could not finish for them.
     ///
     /// A failure stays with its workspace: its edits are kept, and the next flush finds the same
     /// cause again.
-    pub(super) async fn settle_workspaces(&self, attached: &mut AttachedSpace) {
+    pub(super) async fn take_up_workspaces(
+        &self,
+        attached: &mut AttachedSpace,
+    ) -> Vec<(WorkspaceName, Unsettled)> {
         let key = self.member_signer.public_key();
         let mut waiting: Vec<WorkspaceName> = attached.leases.keys().cloned().collect();
         waiting.retain(|workspace| {
@@ -72,54 +81,67 @@ impl SpaceDaemon {
             let held = attached.leases.get(workspace).map(|active| &active.held);
             is_permitted && held.is_some_and(|held| !held.is_signed_by(key))
         });
+        let mut unsettled = Vec::new();
         for workspace in waiting {
-            let settled = self.settle_workspace(attached, &workspace).await;
-            if let Err(err) = settled {
-                warn!(%workspace, error = %err, "the workspace keeps its edits, but is not settled");
-                if let Some(active) = attached.leases.get_mut(&workspace) {
-                    active.last_error = Some(error_text(&err));
+            match self.take_up_workspace(attached, &workspace).await {
+                Ok(left) => unsettled.extend(left.map(|left| (workspace, left))),
+                Err(err) => attached.note_unsettled(&workspace, &err),
+            }
+        }
+        unsettled
+    }
+
+    async fn take_up_workspace(
+        &self,
+        attached: &mut AttachedSpace,
+        workspace: &WorkspaceName,
+    ) -> Result<Option<Unsettled>> {
+        let taken_up = self.take_up_lease(attached, workspace).await?;
+        let has_edits = attached.local.store().edits()?.is_unflushed(workspace);
+        let left = after_restart(taken_up, has_edits);
+        if left.is_none() {
+            info!(%workspace, "going on with the workspace and its local edits");
+            let carry = Arc::clone(&attached.active_lease(workspace)?.carry);
+            attached.vfs.carry_chunks(workspace, carry);
+        }
+        // Programs may only write to a workspace whose edits this host can commit.
+        attached.active_lease_mut(workspace)?.is_superseded = taken_up == TakenUp::ByAnother;
+        Ok(left)
+    }
+
+    /// Finish what [`SpaceDaemon::take_up_workspaces`] has left.
+    pub(super) async fn settle_workspace(&self, workspace: &WorkspaceName, left: Unsettled) {
+        let settled = match left {
+            Unsettled::Flush => self.flush_workspace(workspace).await.map(drop),
+            Unsettled::Leave => self.leave_workspace(workspace).await,
+        };
+        match settled {
+            Ok(()) | Err(SpaceError::LeaseFenced { .. }) => {}
+            Err(err) => {
+                if let Ok(mut attached) = self.lock_attached().await {
+                    attached.note_unsettled(workspace, &err);
                 }
             }
         }
+    }
+
+    async fn leave_workspace(&self, workspace: &WorkspaceName) -> Result<()> {
+        // A flush in the background may have found it before.
+        let _turn = self.flushes.turn(workspace).await;
+        if self.lock_attached().await?.active_lease(workspace).is_err() {
+            return Ok(());
+        }
+        self.keep_before_leaving(workspace).await?;
+        info!(%workspace, "another host has taken the workspace, which had no edits here");
+        self.lock_attached().await?.forget_workspace(workspace)
+    }
+
+    /// Show the trees of new holders that could not be loaded before.
+    pub(super) async fn adopt_winners(&self, attached: &mut AttachedSpace) {
         let fenced = attached.fenced.iter().filter(|(_, fence)| !fence.adopted);
         let unfinished: Vec<WorkspaceName> = fenced.map(|(name, _)| name.clone()).collect();
         for workspace in unfinished {
             self.adopt_winner(attached, &workspace).await;
-        }
-    }
-
-    async fn settle_workspace(
-        &self,
-        attached: &mut AttachedSpace,
-        workspace: &WorkspaceName,
-    ) -> Result<()> {
-        let taken_up = self.take_up_lease(attached, workspace).await?;
-        if taken_up == TakenUp::NeedsFlush {
-            info!(%workspace, "storing the workspace anew, as its last snapshot came too late");
-            return self
-                .flush_workspace_locked(attached, workspace)
-                .await
-                .map(drop);
-        }
-        let is_taken = taken_up == TakenUp::ByAnother;
-        let has_edits = attached.local.store().edits()?.is_unflushed(workspace);
-        match after_restart(is_taken, has_edits) {
-            AfterRestart::GoOn => {
-                info!(%workspace, "going on with the workspace and its local edits");
-                Ok(())
-            }
-            AfterRestart::Quarantine => {
-                match self.flush_workspace_locked(attached, workspace).await {
-                    Err(SpaceError::LeaseFenced { .. }) => Ok(()),
-                    other => other.map(drop),
-                }
-            }
-            AfterRestart::Leave => {
-                self.keep_content(attached, workspace, Leaving::Workspace)
-                    .await?;
-                info!(%workspace, "another host has taken the workspace, which had no edits here");
-                attached.forget_workspace(workspace)
-            }
         }
     }
 
@@ -205,99 +227,137 @@ impl SpaceDaemon {
     /// workspace has nothing to put in quarantine. If this fails, the next heartbeat goes on.
     pub(super) async fn give_way(
         &self,
-        attached: &mut AttachedSpace,
         workspace: &WorkspaceName,
         winning: &AcceptedLease,
     ) -> Result<()> {
-        self.make_read_only(attached, workspace).await?;
-        if attached.local.store().edits()?.is_unflushed(workspace) {
+        let winning_epoch = winning.lease().epoch;
+        if !self.make_read_only(workspace, winning_epoch).await? {
+            return Ok(());
+        }
+        // A flush that is under way often meets the lease of the other host itself.
+        let mut turn = self.flushes.turn(workspace).await;
+        let has_edits = {
+            let attached = self.lock_attached().await?;
+            if !attached.is_taken_by(workspace, winning_epoch) {
+                return Ok(());
+            }
+            attached.local.store().edits()?.is_unflushed(workspace)
+        };
+        if has_edits {
             // The flush meets the lease of the other host, and fences the workspace.
-            return match self.flush_workspace_locked(attached, workspace).await {
+            let flush = Box::pin(self.flush_by_turn(&mut turn.progress, workspace));
+            return match flush.await {
                 Err(SpaceError::LeaseFenced { .. }) => Ok(()),
                 other => other.map(drop),
             };
         }
-        self.keep_content(attached, workspace, Leaving::Workspace)
-            .await?;
+        self.keep_before_leaving(workspace).await?;
+        let mut attached = self.lock_attached().await?;
+        if !attached.is_taken_by(workspace, winning_epoch) {
+            return Ok(());
+        }
+        attached.leave_to(workspace, winning_epoch)?;
         crash_point();
-        attached.leave_to(workspace, winning.lease().epoch)?;
-        crash_point();
-        self.adopt_winner(attached, workspace).await;
-        self.publish_peer_presence(attached).await;
+        self.adopt_winner(&mut attached, workspace).await;
+        self.publish_peer_presence(&mut attached).await;
         info!(%workspace, "another host has taken the workspace, which had no edits here");
         Ok(())
     }
 
-    /// Let nobody edit a workspace that another host has taken, once the kernel has sent what
-    /// programs have written. This holds until it is attached again.
-    async fn make_read_only(
-        &self,
-        attached: &mut AttachedSpace,
-        workspace: &WorkspaceName,
-    ) -> Result<()> {
-        if attached.active_lease(workspace)?.is_superseded {
-            return Ok(());
-        }
+    /// Let nobody edit a workspace that another host has taken with `winning_epoch`, once the
+    /// kernel has sent what programs have written. This holds until it is attached again.
+    ///
+    /// It needs no turn, so a long flush does not hold it up. Returns `false` if the workspace is
+    /// no longer held by the lease that was taken.
+    async fn make_read_only(&self, workspace: &WorkspaceName, winning_epoch: u64) -> Result<bool> {
+        let mounted_at = {
+            let attached = self.lock_attached().await?;
+            if !attached.is_taken_by(workspace, winning_epoch) {
+                return Ok(false);
+            }
+            if attached.active_lease(workspace)?.is_superseded {
+                return Ok(true);
+            }
+            attached.mounted_at()
+        };
         // A paused workspace was written back before, and accepts nothing now.
         if !self.leases.is_paused(workspace) {
             self.leases.let_write_back(workspace);
-            if let Some(mountpoint) = attached
-                .mountpoint
-                .as_ref()
-                .filter(|_| attached.nfs.is_some())
-            {
-                self.try_write_back(mountpoint).await?;
+            if let Some(mountpoint) = mounted_at {
+                self.try_write_back(&mountpoint).await?;
             }
+        }
+        let mut attached = self.lock_attached().await?;
+        if !attached.is_taken_by(workspace, winning_epoch) {
+            return Ok(false);
         }
         attached.vfs.fence_workspace(workspace);
         attached.active_lease_mut(workspace)?.is_superseded = true;
         attached.sync_watch();
-        Ok(())
+        Ok(true)
     }
 
     /// Give way to `winning`, once everything edited here is safe in quarantine.
     ///
     /// Ends with `LeaseFenced`, or asks for another attempt. Until the quarantine is noted, the
     /// workspace stays in the lease list with its edits.
-    pub(super) async fn fence(
+    pub(super) async fn quarantine_and_leave(
         &self,
-        attached: &mut AttachedSpace,
-        subkeys: &AttachSubkeys,
-        workspace: &WorkspaceName,
+        job: &FlushJob,
         winning: &AcceptedLease,
-        mut capture: Capture,
+        progress: &mut UploadProgress,
     ) -> Result<FlushAttempt> {
-        self.make_read_only(attached, workspace).await?;
-        if attached.vfs.is_edited_since_capture(workspace)? {
-            capture = self.capture(attached, subkeys, workspace).await?;
+        let changed = || FlushAttempt::Repeat("the lease or the grant has changed".into());
+        let workspace = &job.workspace;
+        let winning_epoch = winning.lease().epoch;
+        if !self.make_read_only(workspace, winning_epoch).await? {
+            return Ok(changed());
         }
-        assert!(!attached.vfs.is_edited_since_capture(workspace)?);
-        crash_point();
-        let (signer, grant) = (&self.member_signer, Some(attached.grant.clone()));
-        let held = attached.active_lease(workspace)?.held.lease();
-        let (start, uploaded) = (&capture.start, &capture.snapshot);
-        let manager = attached.lease_manager(subkeys);
-        let record = manager
-            .publish_quarantine(signer, grant, held, winning, uploaded.digest, start)
-            .await?;
-        crash_point();
-        let confirmed = manager.confirm(start, record.created_at, &uploaded.objects);
-        let confirmed = confirmed
-            .await
-            .and_then(|()| self.check_same_access(attached));
-        if let Err(err) = confirmed {
-            return Ok(FlushAttempt::Repeat(err.to_string()));
-        }
-        let named = uploaded.bundle.chunk_digests();
-        for leaving in [Leaving::Snapshot(&named), Leaving::Workspace] {
-            self.keep_content(attached, workspace, leaving).await?;
+        let Some(mut begun) = self.begin_snapshot(job, progress).await? else {
+            return Ok(changed());
+        };
+        // The new holder need not keep what the last snapshot of this host contains.
+        begun.snapshot.uploads_all = true;
+        let Begun {
+            start,
+            capture,
+            snapshot,
+        } = begun;
+        let uploaded = store_snapshot(&snapshot, capture, progress).await?.snapshot;
+        let uploaded = uploaded.ok_or_else(|| SpaceError::Validation {
+            reason: "a quarantine needs a snapshot of its own".into(),
+        })?;
+        // Nobody can edit it, but a new grant may come with patterns by which it has more files.
+        if job.vfs.is_edited_since_capture(workspace)? {
+            return Ok(changed());
         }
         crash_point();
-        let (epoch, by) = (record.fenced_epoch, record.winning_epoch);
-        let winner = self.load_tree(attached, winning).await;
-        attached.quarantine(workspace, (epoch, by), winner)?;
+        let record = match self.store_quarantine(job, winning, &uploaded, &start).await {
+            Ok(record) => record,
+            Err(err @ (SpaceError::FlushIncomplete { .. } | SpaceError::AccessChanged)) => {
+                progress.forget();
+                return Ok(FlushAttempt::Repeat(err.to_string()));
+            }
+            Err(err) => return Err(err),
+        };
+        self.keep_before_quarantine(job, &uploaded).await?;
         crash_point();
-        self.publish_peer_presence(attached).await;
+        let winner = self
+            .load_tree(job.store.as_ref(), &job.authority(), winning)
+            .await;
+        let mut attached = self.lock_attached().await?;
+        let is_same = attached.active_lease(workspace)?.held.accepted() == job.held.accepted();
+        if !is_same || job.vfs.is_edited_since_capture(workspace)? {
+            return Ok(changed());
+        }
+        attached.quarantine(
+            workspace,
+            (record.fenced_epoch, record.winning_epoch),
+            winner,
+        )?;
+        crash_point();
+        progress.forget();
+        self.publish_peer_presence(&mut attached).await;
         Err(SpaceError::LeaseFenced {
             workspace: workspace.to_string(),
             local_epoch: record.fenced_epoch,
@@ -305,12 +365,51 @@ impl SpaceDaemon {
         })
     }
 
+    /// Store and confirm the record that keeps the uploaded snapshot.
+    async fn store_quarantine(
+        &self,
+        job: &FlushJob,
+        winning: &AcceptedLease,
+        uploaded: &UploadedSnapshot,
+        start: &FlushStart,
+    ) -> Result<QuarantineRecord> {
+        let (signer, grant) = (&self.member_signer, Some(job.grant.clone()));
+        let (held, manager) = (job.held.lease(), job.lease_manager());
+        let record = manager
+            .publish_quarantine(signer, grant, held, winning, uploaded.digest, start)
+            .await?;
+        crash_point();
+        let (time, objects) = (record.created_at, &uploaded.objects);
+        manager.confirm(start, time, objects).await?;
+        let attached = self.lock_attached().await?;
+        self.check_same_access(&attached)?;
+        Ok(record)
+    }
+
+    /// Keep the content of files that go on here: host-local scratch of the workspace, which moves
+    /// to the quarantine directory with its tree, and files elsewhere.
+    async fn keep_before_quarantine(
+        &self,
+        job: &FlushJob,
+        uploaded: &UploadedSnapshot,
+    ) -> Result<()> {
+        let leaving = job.vfs.stop_carrying(&job.workspace, &job.carry, None);
+        let unnamed = leaving.difference(&uploaded.chunks).copied().collect();
+        let keeper = self.lock_attached().await?.keeper(&job.workspace);
+        keeper.keep(unnamed).await?;
+        keeper.keep_elsewhere(leaving).await
+    }
+
     /// Show the tree of the host that has taken `workspace`, read-only, if that failed before. A
     /// failure is kept in the status, and the next attach tries again.
     async fn adopt_winner(&self, attached: &mut AttachedSpace, workspace: &WorkspaceName) {
         let manager = attached.lease_manager(&attached.subkeys);
         let tree = match manager.fetch(workspace).await {
-            Ok(Some(winning)) => self.load_tree(attached, &winning).await,
+            Ok(Some(winning)) => {
+                let authority = attached.authority(&attached.subkeys);
+                let store = attached.store.as_ref();
+                self.load_tree(store, &authority, &winning).await
+            }
             Ok(None) => Err(SpaceError::NotFound {
                 key: format!("lease of workspace '{workspace}'"),
             }),
@@ -326,23 +425,39 @@ impl SpaceDaemon {
         crash_point();
     }
 
-    async fn load_tree(&self, attached: &AttachedSpace, lease: &AcceptedLease) -> Result<Staged> {
-        let (store, authority) = (
-            attached.store.as_ref(),
-            attached.authority(&attached.subkeys),
-        );
-        let loaded = load_snapshot(&self.mesh, store, &authority, lease).await;
+    async fn load_tree(
+        &self,
+        store: &dyn ObjectStore,
+        authority: &RecordAuthority<'_>,
+        lease: &AcceptedLease,
+    ) -> Result<Staged> {
+        let loaded = load_snapshot(&self.mesh, store, authority, lease).await;
         loaded.map(|loaded| loaded.tree)
     }
 }
 
 impl AttachedSpace {
+    /// Whether this host still holds `workspace` by the lease that `winning_epoch` has replaced.
+    fn is_taken_by(&self, workspace: &WorkspaceName, winning_epoch: u64) -> bool {
+        let active = self.leases.get(workspace);
+        active.is_some_and(|active| active.held.lease().epoch < winning_epoch)
+    }
+
+    fn note_unsettled(&mut self, workspace: &WorkspaceName, err: &SpaceError) {
+        warn!(%workspace, error = %err, "the workspace keeps its edits, but is not settled");
+        if let Some(active) = self.leases.get_mut(workspace) {
+            active.last_error = Some(error_text(err));
+        }
+    }
+
     /// Take a workspace off the lease list. Its tree stays as it is, read-only, until it is
     /// attached again.
     pub(super) fn forget_workspace(&mut self, workspace: &WorkspaceName) -> Result<()> {
         self.vfs.release_workspace_lease(workspace);
         // Removing ActiveLease drops and zeroizes its memory-only commit-signing key.
-        self.leases.remove(workspace);
+        if let Some(active) = self.leases.remove(workspace) {
+            self.vfs.stop_carrying(workspace, &active.carry, None);
+        }
         self.save(|tx| {
             put_carry(tx, workspace, &BTreeSet::new())?;
             tx.update_edits(|edits| edits.forget(workspace))
@@ -371,6 +486,8 @@ impl AttachedSpace {
         if saved.is_err() {
             self.fenced.remove(workspace);
             self.leases.insert(workspace.clone(), active);
+        } else {
+            self.vfs.stop_carrying(workspace, &active.carry, None);
         }
         saved
     }
@@ -446,9 +563,12 @@ mod tests {
 
     #[test]
     fn only_a_workspace_with_edits_is_quarantined() {
-        assert_eq!(after_restart(false, false), AfterRestart::GoOn);
-        assert_eq!(after_restart(false, true), AfterRestart::GoOn);
-        assert_eq!(after_restart(true, true), AfterRestart::Quarantine);
-        assert_eq!(after_restart(true, false), AfterRestart::Leave);
+        use TakenUp::{ByAnother, Held, NeedsFlush};
+        for has_edits in [false, true] {
+            assert_eq!(after_restart(Held, has_edits), None);
+            assert_eq!(after_restart(NeedsFlush, has_edits), Some(Unsettled::Flush));
+        }
+        assert_eq!(after_restart(ByAnother, true), Some(Unsettled::Flush));
+        assert_eq!(after_restart(ByAnother, false), Some(Unsettled::Leave));
     }
 }

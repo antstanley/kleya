@@ -2,12 +2,13 @@
 //! nothing of it.
 
 use super::{
-    atomic_write, map_redb, open_edits, LocalKey, Room, StoredInode, DIRENTS_TABLE, EXTENTS_TABLE,
-    INODES_TABLE, META_EDITS, META_NEXT_INO, META_TABLE, ROOT_INO,
+    atomic_write, map_redb, open_edits, pins::Replaced, view::copy_part, LocalKey, Room,
+    StoredInode, DIRENTS_TABLE, EXTENTS_TABLE, INODES_TABLE, META_EDITS, META_NEXT_INO, META_TABLE,
+    ROOT_INO,
 };
 use super::{edits::EditLedger, EncryptedLocalStore};
 use crate::{crash_point, limits::CACHE_EVICT_RETRY_BYTES, proto::FType3, volume::is_out_of_space};
-use redb::{ReadableTable, WriteTransaction};
+use redb::{ReadTransaction, ReadableTable, WriteTransaction};
 use space_core::{
     crypto::{canonical_cbor, open_local_blob, seal_local_blob},
     limits::{FILE_BYTES_MAX, LOCAL_EXTENT_BYTES},
@@ -40,7 +41,7 @@ pub struct StoreTx<'s> {
     /// Extent files that this transaction has created.
     written: Vec<PathBuf>,
     /// Extent files that nothing names once it is committed.
-    replaced: Vec<PathBuf>,
+    replaced: Vec<Replaced>,
 }
 
 impl<'s> StoreTx<'s> {
@@ -76,17 +77,8 @@ impl<'s> StoreTx<'s> {
         crash_point();
         tx.commit().map_err(map_redb)?;
         crash_point();
-        if self.replaced.is_empty() {
-            return Ok(());
-        }
-        // A reader that has looked an extent up holds this lock until it has read the file.
-        let _no_readers = self.store.extents_in_use.write();
-        for path in self.replaced.drain(..) {
-            if let Err(error) = fs::remove_file(&path) {
-                tracing::warn!(%error, "a replaced extent stays until the store is opened again");
-            }
-            crash_point();
-        }
+        let replaced = std::mem::take(&mut self.replaced);
+        self.store.delete_extents(self.store.pins.keep(replaced));
         Ok(())
     }
 
@@ -271,8 +263,7 @@ impl<'s> StoreTx<'s> {
             }
         }
         for (index, version) in &beyond {
-            let path = self.store.extent_path(&self.key, ino, *index, *version);
-            self.replaced.push(path);
+            self.note_replaced(ino, *index, *version);
         }
         let tail = usize::try_from(new_size % EXTENT).unwrap_or(0);
         if tail > 0 {
@@ -285,6 +276,11 @@ impl<'s> StoreTx<'s> {
             }
         }
         Ok(beyond.len())
+    }
+
+    fn note_replaced(&mut self, ino: u64, index: u64, version: u64) {
+        let path = self.store.extent_path(&self.key, ino, index, version);
+        self.replaced.push(Replaced { ino, version, path });
     }
 
     fn extent_version(&self, ino: u64, index: u64) -> Result<Option<u64>> {
@@ -320,8 +316,7 @@ impl<'s> StoreTx<'s> {
         };
         if let Some(old) = old {
             assert!(old < version);
-            let path = self.store.extent_path(&self.key, ino, index, old);
-            self.replaced.push(path);
+            self.note_replaced(ino, index, old);
         }
         Ok(())
     }
@@ -355,47 +350,69 @@ impl EncryptedLocalStore {
         count: usize,
         file_size: u64,
     ) -> Result<Vec<u8>> {
+        let key = self.key()?;
+        let in_use = self.extents_in_use.read();
+        let _in_use = in_use.unwrap_or_else(PoisonError::into_inner);
+        let tx = self.db.begin_read().map_err(map_redb)?;
+        self.read_range(&key, &tx, ino, (offset, count), file_size)
+    }
+
+    /// Look up a file, and read `count` bytes from `offset` of it if its content is here. Both
+    /// belong to the same moment.
+    pub(crate) fn read_local(
+        &self,
+        ino: u64,
+        offset: u64,
+        count: usize,
+    ) -> Result<Option<(StoredInode, Option<Vec<u8>>)>> {
+        let key = self.key()?;
+        let in_use = self.extents_in_use.read();
+        let _in_use = in_use.unwrap_or_else(PoisonError::into_inner);
+        let tx = self.db.begin_read().map_err(map_redb)?;
+        let Some(inode) = self.inode_in(&key, &tx, ino)? else {
+            return Ok(None);
+        };
+        if inode.is_remote() {
+            return Ok(Some((inode, None)));
+        }
+        let data = self.read_range(&key, &tx, ino, (offset, count), inode.size)?;
+        Ok(Some((inode, Some(data))))
+    }
+
+    fn read_range(
+        &self,
+        key: &LocalKey,
+        tx: &ReadTransaction,
+        ino: u64,
+        (offset, count): (u64, usize),
+        file_size: u64,
+    ) -> Result<Vec<u8>> {
         if offset >= file_size || count == 0 {
             return Ok(Vec::new());
         }
-        let key = self.key()?;
         let left = usize::try_from(file_size - offset).unwrap_or(usize::MAX);
         let mut out = vec![0; count.min(left)];
         let last = offset + out.len() as u64 - 1;
-        let in_use = self.extents_in_use.read();
-        let _in_use = in_use.unwrap_or_else(PoisonError::into_inner);
-        let versions = self.extent_versions(ino, offset / EXTENT, last / EXTENT)?;
-        for (index, version) in versions {
-            let content = self.read_extent(&key, ino, index, version)?;
-            let begin = index * EXTENT;
-            // Both ends are relative to the extent.
-            let from = usize::try_from(offset.saturating_sub(begin)).unwrap_or(usize::MAX);
-            let to = usize::try_from(last + 1 - begin).unwrap_or(usize::MAX);
-            let to = to.min(content.len());
-            if from < to {
-                let at = usize::try_from(begin.saturating_sub(offset)).unwrap_or(usize::MAX);
-                out[at..at + (to - from)].copy_from_slice(&content[from..to]);
-            }
+        let table = tx.open_table(EXTENTS_TABLE).map_err(map_redb)?;
+        let rows = table.range((ino, offset / EXTENT)..=(ino, last / EXTENT));
+        for row in rows.map_err(map_redb)? {
+            let (place, version) = row.map_err(map_redb)?;
+            let (of, index) = place.value();
+            assert_eq!(of, ino);
+            let content = self.read_extent(key, ino, index, version.value())?;
+            copy_part(&mut out, offset, index * EXTENT, &content);
         }
         Ok(out)
     }
 
-    /// Stored extents of a file within `first..=last`, and the version of each.
-    fn extent_versions(&self, ino: u64, first: u64, last: u64) -> Result<Vec<(u64, u64)>> {
-        assert!(first <= last);
-        let tx = self.db.begin_read().map_err(map_redb)?;
-        let table = tx.open_table(EXTENTS_TABLE).map_err(map_redb)?;
-        let mut found = Vec::new();
-        for row in table.range((ino, first)..=(ino, last)).map_err(map_redb)? {
-            let (key, version) = row.map_err(map_redb)?;
-            assert_eq!(key.value().0, ino);
-            found.push((key.value().1, version.value()));
-        }
-        Ok(found)
-    }
-
     /// Read one extent that the index names. That its file is missing is an error.
-    fn read_extent(&self, key: &LocalKey, ino: u64, index: u64, version: u64) -> Result<Vec<u8>> {
+    pub(super) fn read_extent(
+        &self,
+        key: &LocalKey,
+        ino: u64,
+        index: u64,
+        version: u64,
+    ) -> Result<Vec<u8>> {
         let sealed = fs::read(self.extent_path(key, ino, index, version))?;
         let aad = super::extent_aad(ino, index, version);
         open_local_blob(&key.bytes, aad.as_bytes(), &sealed)

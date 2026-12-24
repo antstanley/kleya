@@ -409,16 +409,16 @@ async fn a_workspace_that_was_taken_back_without_an_answer_is_not_a_fence() {
     let released = lab.stored_lease().await.unwrap();
     assert_eq!(released.holder, None);
 
-    // The flush is refused because of the release. The lease that takes the workspace back
-    // arrives, but the store refuses its repetition and cannot be asked why.
+    // The flush finds the release. The lease that takes the workspace back arrives, but the store
+    // refuses its repetition and cannot be asked why.
     let leases = AtomicU32::new(0);
     host.line.before_each(move |request| {
         let is_lease = request.is(Op::Put, "leases/");
         let earlier = leases.fetch_add(u32::from(is_lease), Ordering::SeqCst);
         async move {
             match (earlier, is_lease) {
-                (0, _) | (1, false) => Act::Go,
-                (1, true) => Act::RefuseRepetition,
+                (0, false) => Act::Go,
+                (0, true) => Act::RefuseRepetition,
                 _ => Act::Fail,
             }
         }

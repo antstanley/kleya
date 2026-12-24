@@ -24,6 +24,7 @@ use tokio::io::{AsyncRead, AsyncWrite};
 pub mod gate;
 pub mod kernel;
 pub mod scripted;
+pub mod volume;
 
 /// Uid of this process.
 pub fn owner_uid() -> u32 {

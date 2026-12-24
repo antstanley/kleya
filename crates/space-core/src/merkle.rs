@@ -230,8 +230,8 @@ pub fn hash_manifest(chunks: &[ChunkRef]) -> Result<Blake3Digest> {
 }
 
 /// Construct an [`InodeEntry`] for a regular file following the 3-tier threshold rules:
-/// - `<= 4_096` bytes -> `Inline`
-/// - `4_097..=65_536` bytes -> `SingleChunk`
+/// - `<= 512` bytes -> `Inline`
+/// - `513..=65_536` bytes -> `SingleChunk`
 /// - `> 65_536` bytes -> `FastCDC` `Chunked`
 pub fn build_file_entry(
     name: impl Into<String>,
@@ -400,6 +400,10 @@ pub fn decode_snapshot(keys: &SpaceDomainKeys, bytes: &[u8]) -> Result<SnapshotB
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::{
+        crypto::{sign_snapshot_header, HybridSigningKeyPair},
+        model::{IrohEndpointId, SliceKind, WorkspaceName},
+    };
 
     #[test]
     fn three_tier_file_indexing_and_range_lookup() {
@@ -433,5 +437,64 @@ mod tests {
             read_back.extend_from_slice(&chunk[s.in_chunk_offset..s.in_chunk_offset + s.copy_len]);
         }
         assert_eq!(read_back, large_bytes[50_000..100_000]);
+    }
+
+    /// A tree of 1,000 directories with `per_dir` files each, of which one in ten is inline.
+    fn large_tree(per_dir: usize) -> SnapshotBundle {
+        let mut directories = BTreeMap::new();
+        let mut top = Vec::new();
+        for dir in 0..1_000 {
+            let file = |n: usize| {
+                let blake3 = Blake3Digest::hash(format!("{dir}/{n}").as_bytes());
+                let payload = if n.is_multiple_of(10) {
+                    let data_b64 = B64.encode([7; INLINE_FILE_BYTES_MAX]);
+                    InodePayload::Inline { data_b64 }
+                } else {
+                    InodePayload::SingleChunk { blake3 }
+                };
+                InodeEntry {
+                    name: format!("source-file-number-{n:06}.rs"),
+                    mode: 0o644,
+                    size: INLINE_FILE_BYTES_MAX as u64 + u64::from(!n.is_multiple_of(10)),
+                    mtime_ns: 1_760_000_000_000_000_000 + n as u64,
+                    payload,
+                }
+            };
+            let entries: Vec<InodeEntry> = (0..per_dir).map(file).collect();
+            let children_blake3 = hash_directory(&entries).unwrap();
+            directories.insert(children_blake3, entries);
+            top.push(InodeEntry {
+                name: format!("directory-{dir:04}"),
+                mode: 0o755,
+                size: 0,
+                mtime_ns: 1,
+                payload: InodePayload::Dir { children_blake3 },
+            });
+        }
+        let root_tree = hash_directory(&top).unwrap();
+        directories.insert(root_tree, top);
+        let signer = HybridSigningKeyPair::from_seeds([1; 32], [2; 32]).unwrap();
+        let author = IrohEndpointId::from_bytes([3; 32]);
+        let (space, slice) = (signer.space_id(), SliceKind::LeasedWorkspace);
+        let workspace = Some(WorkspaceName::new("large").unwrap());
+        let header = sign_snapshot_header(
+            &signer, space, slice, workspace, 1, 1, None, root_tree, 1, author, None,
+        );
+        SnapshotBundle {
+            header: header.unwrap(),
+            directories,
+            manifests: BTreeMap::new(),
+        }
+    }
+
+    #[test]
+    fn a_snapshot_lists_a_hundred_thousand_files_and_refuses_what_is_too_much() {
+        let keys = SpaceDomainKeys::derive_from_master(&[4; 32], KeyId::FIRST);
+        let bundle = large_tree(100);
+        let bytes = encode_snapshot(&keys, &bundle).unwrap();
+        let decoded = decode_snapshot(&keys, &bytes).unwrap();
+        assert_eq!(decoded.directories, bundle.directories);
+        let refused = encode_snapshot(&keys, &large_tree(400));
+        assert!(matches!(refused, Err(SpaceError::PayloadTooLarge { .. })));
     }
 }

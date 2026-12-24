@@ -207,6 +207,10 @@ impl ChunkHydrator for MeshHydrator {
     fn read_failed(&self, digest: &Blake3Digest) {
         self.selection.read_failed(digest);
     }
+
+    fn can_find(&self, digest: &Blake3Digest) -> bool {
+        self.selection.may_use_store() && self.index.contains(digest)
+    }
 }
 
 #[cfg(test)]

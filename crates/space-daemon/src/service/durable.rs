@@ -24,7 +24,9 @@ use space_nfs::{
 use std::{
     collections::{BTreeMap, BTreeSet},
     path::PathBuf,
+    sync::Arc,
 };
+
 /// Name of the record among the metadata of the store.
 const ATTACHMENT: &str = "attachment";
 const DIGEST_BYTES: usize = 32;
@@ -54,6 +56,7 @@ struct StoredLease {
     mode: LeaseMode,
     seq: u64,
     confirmed: Blake3Digest,
+    confirmed_tree: Option<Blake3Digest>,
     last_flush_at: Option<u64>,
 }
 
@@ -133,12 +136,13 @@ pub(super) fn restore(store: &EncryptedLocalStore) -> Result<RestoredAttachment>
     let mut leases = BTreeMap::new();
     for (workspace, lease) in stored.held {
         let active = ActiveLease {
-            carry: read_carry(store, &workspace)?,
+            carry: Arc::new(read_carry(store, &workspace)?),
             held: lease.held,
             mode: lease.mode,
             seq: lease.seq,
             confirmed: lease.confirmed,
             checked: Moment::LONG_AGO,
+            confirmed_tree: lease.confirmed_tree,
             last_flush_at: lease.last_flush_at,
             last_error: None,
             is_superseded: false,
@@ -192,6 +196,7 @@ impl AttachedSpace {
                 mode: active.mode,
                 seq: active.seq,
                 confirmed: active.confirmed,
+                confirmed_tree: active.confirmed_tree,
                 last_flush_at: active.last_flush_at,
             };
             (workspace.clone(), stored)
@@ -234,8 +239,21 @@ impl AttachedSpace {
     }
 
     /// What of the Space exists on this host only.
-    pub(super) fn durability(&self) -> Result<Durability> {
-        Durability::read(&self.vfs, &self.leases, &self.fenced, None)
+    pub(super) fn durability(&self, flushing: &BTreeSet<WorkspaceName>) -> Result<Durability> {
+        Durability::read(
+            &self.vfs,
+            &self.leases,
+            &self.fenced,
+            |workspace, active| {
+                if flushing.contains(workspace) {
+                    WorkspaceFlushState::Flushing
+                } else if active.last_error.is_some() {
+                    WorkspaceFlushState::Failing
+                } else {
+                    WorkspaceFlushState::Pending
+                }
+            },
+        )
     }
 }
 
@@ -248,13 +266,12 @@ pub(super) struct Durability {
 }
 
 impl Durability {
-    /// `waiting` is the state of a workspace with unflushed edits, if it is not to be told from
-    /// the last flush.
+    /// `waiting` tells the state of a workspace with unflushed edits.
     pub(super) fn read(
         vfs: &SpaceVfs,
         leases: &BTreeMap<WorkspaceName, ActiveLease>,
         fenced: &BTreeMap<WorkspaceName, Fence>,
-        waiting: Option<WorkspaceFlushState>,
+        waiting: impl Fn(&WorkspaceName, &ActiveLease) -> WorkspaceFlushState,
     ) -> Result<Self> {
         let edits = vfs.store().edits()?;
         let mut workspaces = Vec::with_capacity(leases.len() + fenced.len());
@@ -272,12 +289,7 @@ impl Durability {
             }
             if edits.is_unflushed(workspace) {
                 // Also if another host has the workspace: these edits are not in quarantine yet.
-                let has_failed = active.last_error.is_some();
-                status.state = waiting.unwrap_or(if has_failed {
-                    WorkspaceFlushState::Failing
-                } else {
-                    WorkspaceFlushState::Pending
-                });
+                status.state = waiting(workspace, active);
                 let content = vfs.unflushed_content(workspace)?;
                 (status.unflushed_files, status.unflushed_bytes) = (content.files, content.bytes);
             }

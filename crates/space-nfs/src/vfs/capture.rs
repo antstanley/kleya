@@ -1,0 +1,64 @@
+//! What a flush reads of a workspace: its tree as it was at one moment.
+
+use super::SpaceVfs;
+use crate::{
+    inode_locks::SharedInodeLock,
+    storage::{ExtentList, ExtentPin, Room, StoreView, StoredInode},
+};
+use space_core::{model::WorkspaceName, Result};
+
+/// The beginning of a snapshot.
+///
+/// The view is given up once the tree has been walked, and the pin once every file has been read.
+/// Changes are possible all the time, and none of them is in the snapshot.
+pub struct Capture {
+    /// Every edit until this change time is in the snapshot.
+    pub until_ns: u64,
+    /// The tree.
+    pub view: StoreView,
+    /// Keeps the content of its files.
+    pub pin: ExtentPin,
+}
+
+/// A file that nobody can change for as long as this exists.
+pub struct HeldFile {
+    /// The file as it is.
+    pub inode: StoredInode,
+    /// Where its content is, unless that is remote.
+    pub extents: ExtentList,
+    _lock: SharedInodeLock,
+}
+
+impl SpaceVfs {
+    /// Begin a snapshot of `workspace`, and note that it contains every edit so far.
+    pub fn begin_capture(&self, workspace: &WorkspaceName) -> Result<Capture> {
+        let _guard = self.no_mutation()?;
+        let mut tx = self.store.begin(Room::Reserve)?;
+        let until_ns = self.store.next_monotonic_ns();
+        tx.update_edits(|edits| edits.capture(workspace))?;
+        tx.commit()?;
+        let (view, pin) = self.store.pinned_view()?;
+        self.edit_clock.forget(workspace);
+        Ok(Capture {
+            until_ns,
+            view,
+            pin,
+        })
+    }
+
+    /// Keep a file as it is, for a snapshot whose extents had to be given up. Returns `None` if it
+    /// has been deleted. A deletion does not wait for this either.
+    pub async fn hold_file(&self, ino: u64) -> Result<Option<HeldFile>> {
+        let lock = self.inode_locks.shared(ino).await;
+        let view = self.store.view()?;
+        let Some(inode) = view.inode(ino)? else {
+            return Ok(None);
+        };
+        let extents = view.extents(ino)?;
+        Ok(Some(HeldFile {
+            inode,
+            extents,
+            _lock: lock,
+        }))
+    }
+}

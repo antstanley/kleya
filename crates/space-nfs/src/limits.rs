@@ -71,7 +71,15 @@ pub const CACHE_EVICT_RETRY_BYTES: u64 = 1024 * 1024;
 pub const CACHE_SPACE_SETTLE_MS: u64 = 1_000;
 /// Pause between two looks at the free space within that time, in milliseconds.
 pub const CACHE_SPACE_POLL_MS: u64 = 10;
+/// Files whose stored content is noted in one transaction after a flush. No name or file can be
+/// changed meanwhile.
+pub const FLUSHED_BATCH_FILES: usize = 256;
+/// Files whose local extents one transaction gives up.
+pub const RECLAIM_BATCH_FILES: usize = 64;
+/// Files that are looked at to make space for one change on a full volume.
+pub const RECLAIM_SCAN_FILES_MAX: usize = 4_096;
 
+const _: () = assert!(RECLAIM_BATCH_FILES < RECLAIM_SCAN_FILES_MAX);
 const _: () = assert!(CREATE_ATTEMPTS_MAX >= 2);
 const _: () = assert!(EXPORT_TOKEN_BYTES >= 16);
 const _: () = assert!(2 * EXPORT_TOKEN_BYTES < EXPORT_PATH_BYTES_MAX);

@@ -704,7 +704,7 @@
               "required": ["kind", "data_b64"],
               "properties": {
                 "kind": { "const": "inline" },
-                "data_b64": { "type": "string", "maxLength": 5464 }
+                "data_b64": { "type": "string", "maxLength": 684 }
               }
             },
             {
@@ -1085,6 +1085,7 @@
         { "type": "object", "additionalProperties": false, "required": ["ipc_version", "kind", "force", "offline", "discard"], "properties": { "ipc_version": { "$ref": "https://kleya.dev/schemas/canonical-types.schema.json#/$defs/IpcVersion" }, "kind": { "const": "unmount" }, "force": { "type": "boolean" }, "offline": { "type": "boolean" }, "discard": { "type": "boolean" } } },
         { "type": "object", "additionalProperties": false, "required": ["ipc_version", "kind", "workspace"], "properties": { "ipc_version": { "$ref": "https://kleya.dev/schemas/canonical-types.schema.json#/$defs/IpcVersion" }, "kind": { "const": "ws-attach" }, "workspace": { "$ref": "#/$defs/WorkspaceName" }, "mode": { "$ref": "#/$defs/LeaseMode", "description": "Without it, the mode with which the Space was last mounted or attached on this host." }, "takeover": { "type": "boolean", "default": false } } },
         { "type": "object", "additionalProperties": false, "required": ["ipc_version", "kind", "workspace"], "properties": { "ipc_version": { "$ref": "https://kleya.dev/schemas/canonical-types.schema.json#/$defs/IpcVersion" }, "kind": { "const": "ws-lease" }, "workspace": { "$ref": "#/$defs/WorkspaceName" } } },
+        { "type": "object", "additionalProperties": false, "required": ["ipc_version", "kind", "workspace"], "properties": { "ipc_version": { "$ref": "https://kleya.dev/schemas/canonical-types.schema.json#/$defs/IpcVersion" }, "kind": { "const": "ws-flush" }, "workspace": { "$ref": "#/$defs/WorkspaceName" } } },
         { "type": "object", "additionalProperties": false, "required": ["ipc_version", "kind", "workspace"], "properties": { "ipc_version": { "$ref": "https://kleya.dev/schemas/canonical-types.schema.json#/$defs/IpcVersion" }, "kind": { "const": "ws-release" }, "workspace": { "$ref": "#/$defs/WorkspaceName" } } },
         { "type": "object", "additionalProperties": false, "required": ["ipc_version", "kind", "workspace"], "properties": { "ipc_version": { "$ref": "https://kleya.dev/schemas/canonical-types.schema.json#/$defs/IpcVersion" }, "kind": { "const": "exec-env" }, "workspace": { "$ref": "#/$defs/WorkspaceName" } } },
         { "type": "object", "additionalProperties": false, "required": ["ipc_version", "kind", "workspace", "vcs", "payload_b64"], "properties": { "ipc_version": { "$ref": "https://kleya.dev/schemas/canonical-types.schema.json#/$defs/IpcVersion" }, "kind": { "const": "sign-commit" }, "workspace": { "$ref": "#/$defs/WorkspaceName" }, "vcs": { "enum": ["jj", "git"] }, "payload_b64": { "type": "string", "minLength": 1 } } },
@@ -1126,7 +1127,7 @@
       "properties": {
         "workspace": { "$ref": "#/$defs/WorkspaceName" },
         "state": {
-          "enum": ["clean", "pending", "failing", "paused", "fenced", "suspended"]
+          "enum": ["clean", "pending", "flushing", "failing", "paused", "fenced", "suspended"]
         },
         "unflushed_files": {
           "type": "integer",

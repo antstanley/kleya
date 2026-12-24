@@ -10,7 +10,7 @@ use space_core::{
     crypto::s3_keys,
     fakes::InMemoryObjectStore,
     limits::{PACKLET_DISCOVERY_CONCURRENCY, PACKLET_DISCOVERY_INTERVAL_MS},
-    model::KeyId,
+    model::{HydrationRule, HydrationStrategy, KeyId},
     packlet::PackletBuilder,
     ports::{Conditional, ObjectData, ObjectMeta, PutCondition, StoredRecord, SystemClock},
     SpaceError,
@@ -168,6 +168,40 @@ pub(super) fn hydrator(dir: &std::path::Path) -> MeshHydrator {
         Arc::new(SystemClock),
     );
     MeshHydrator::new(mesh.unwrap(), Arc::new(PackletIndex::new()))
+}
+
+/// A flushed file gives up its extents only if this host can read them again.
+#[tokio::test(start_paused = true)]
+async fn a_host_that_must_not_read_from_the_bucket_cannot_find_a_chunk_there() {
+    let dir = tempfile::tempdir().unwrap();
+    let hydrator = hydrator(dir.path());
+    let chunk = Blake3Digest::hash(b"flushed");
+    assert!(!hydrator.can_find(&chunk));
+    let store = Scripted::new(&[]);
+    store.put_packlet(&keys(KeyId::FIRST), &[b"flushed"]).await;
+    hydrator.set_s3(Some(S3Access {
+        store: Arc::clone(&store) as Arc<dyn ObjectStore>,
+        keys: Arc::new(keys(KeyId::FIRST)),
+    }));
+    sleep(SECOND).await;
+    assert!(hydrator.can_find(&chunk));
+    let reader = |site: &str| ReaderIdentity {
+        endpoint: IrohEndpointId::from_bytes([0; 32]),
+        site: Some(site.parse().unwrap()),
+    };
+    let policy = HydrationPolicy {
+        local_site: None,
+        rules: vec![HydrationRule {
+            reader: "office".parse().unwrap(),
+            source: "s3".parse().unwrap(),
+            strategy: HydrationStrategy::Never,
+            max_concurrency: None,
+        }],
+    };
+    hydrator.configure(policy.clone(), reader("office"));
+    assert!(!hydrator.can_find(&chunk));
+    hydrator.configure(policy, reader("home"));
+    assert!(hydrator.can_find(&chunk));
 }
 
 /// What a flight that begins now gets from `s3`, which is its only source.

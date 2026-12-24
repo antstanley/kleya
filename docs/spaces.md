@@ -156,9 +156,9 @@ Inside a mounted Space (for example `~/space/work/`), every path routes determin
 
 | Path | Consistency slice | Behavior |
 |---|---|---|
-| `repo/.git/objects/`, `repo/.jj/repo/{store,op_store,index}/`, `artifacts/` | **Slice 1 — Union-CAS** | Append-only content-addressed objects (FastCDC 16–256 KiB chunks, 64 KiB average, bundled into 8–16 MiB `.spack` packlets, files <= 4 KiB inline). `artifacts/` is publish-once and read-only once committed. |
+| `repo/.git/objects/`, `repo/.jj/repo/{store,op_store,index}/`, `artifacts/` | **Slice 1 — Union-CAS** | Append-only content-addressed objects (FastCDC 16–256 KiB chunks, 64 KiB average, bundled into 8–16 MiB `.spack` packlets, files up to 512 bytes inline). `artifacts/` is publish-once and read-only once committed. |
 | `repo/.git/refs/`, `repo/.git/packed-refs`, `repo/.jj/repo/op_heads/`, `shared/`, `repo/.git/kleya-space/allowed_signers` | **Slice 2 — Coordinated** | Strongly coordinated metadata. Git `.lock` creation under `repo/.git/refs/` or `packed-refs.lock` acquires `refs/git_lock.sealed` (15s TTL). `shared/` fails closed on offline exclusive claims. `allowed_signers` is a virtual read-only OpenSSH signers file. |
-| `ws/<ws>/...`, `repo/.git/worktrees/<ws>/...` | **Slice 3 — Leased workspace** | Single-writer checkout governed by an exclusive `WorkspaceLease` with monotonically increasing `epoch`. Dirty writes coalesce over a 350 ms window into encrypted snapshots and `.spack` uploads. |
+| `ws/<ws>/...`, `repo/.git/worktrees/<ws>/...` | **Slice 3 — Leased workspace** | Single-writer checkout governed by an exclusive `WorkspaceLease` with monotonically increasing `epoch`. Edits are [stored in the bucket](#when-edits-are-stored) in the background, as encrypted snapshots and `.spack` uploads. |
 | `.spaceignore` matches inside `ws/<ws>/` | **Slice 4 — Local scratch** | Strictly host-local NVMe storage; never uploaded to S3 or replicated to peers. (Top-level paths outside `repo/`, `ws/`, `artifacts/`, and `shared/` are read-only.) |
 
 Direct file creation in `repo/` outside `.git/` and `.jj/` is forbidden (`NFS3ERR_ACCES`) — always edit inside a leased workspace under `ws/<ws>/`.
@@ -197,12 +197,28 @@ kleya space ws attach work agent-1 --lease-mode strict
 kleya space ws list work
 kleya space ws list work --json
 
+# Wait until every edit made so far is in the bucket
+kleya space ws flush work agent-1
+
 # Store the edits and release a workspace lease. The workspace is read-only from then on
 kleya space ws release work agent-1
 
 # Explicitly take over a lease held by a dead or disconnected host (bumps epoch)
 kleya space ws attach work agent-1 --takeover
 ```
+
+### When edits are stored
+
+`kleya-spaced` stores the edits of each workspace in the bucket by itself. It does so when nothing has changed for a moment, and at the latest after about 30 seconds if programs keep writing. Two flushes of a workspace begin at least 10 seconds apart. Every flush uploads the list of all files in the workspace again, so the pause grows with the number of files and with a slow connection, up to 5 minutes. Only new content is uploaded. A workspace that does not change uploads nothing.
+
+- **A flush does not hold up your programs.** It stores the workspace as it was at one moment. What is written while it runs is stored by the next one.
+- **If the connection breaks**, the edits stay on the host. The flush is repeated, at least once a minute, and goes on with what is already uploaded. `kleya space status` shows the workspace as `failing` until then.
+- **If you need to know that everything is stored**, for example before you end a machine, run `kleya space ws flush work agent-1`. It also includes what the system has not written to the mount yet, and returns when all of it is in the bucket. You can interrupt the command; the flush goes on.
+- **Losing the host** loses what was not stored yet: usually the last half minute of edits, and the time that uploading them takes. An application that keeps several files consistent, such as a database, finds them as after a power failure.
+
+A workspace can have about 300,000 files. Ignore directories with many generated files in [`.spaceignore`](#spaceignore-and-local-scratch). They are then not uploaded.
+
+Every snapshot stays in the bucket for at least 24 hours, so a workspace that changes all day needs more space there until you run [`kleya space gc`](#garbage-collection-unmounting-and-daemon-lifecycle).
 
 ## Artifacts and `/shared`
 
@@ -414,7 +430,7 @@ Time in which the host sleeps counts too. When a `strict` workspace has reached 
 
 Each Space caches the file content it has fetched, encrypted, up to `cache_max_gib` (20 GiB by default). When the cache is full, the content that was not used for the longest time makes room. The cache also leaves 5 % of its disk free, or 10 GiB if that is less, and shrinks below its limit if other programs need the space.
 
-`df` shows the disk that holds the Space's local store and counts the cache as free. If the disk fills up, writes fail with [`No space left on device`](troubleshooting.md#no-space-left-on-device-inside-a-space), and files can still be read.
+`df` shows the disk that holds the Space's local store and counts the cache as free. A file that you change is kept on the disk outside the cache until 10 minutes after its last change is stored in the bucket. Then its content moves to the cache, and is fetched again when it is needed after that. If the disk fills up, files that are stored in the bucket make room at once. If that is not enough, writes fail with [`No space left on device`](troubleshooting.md#no-space-left-on-device-inside-a-space), and files can still be read.
 
 ### Epoch fencing (`ExitCode::75`) & `ws/.quarantine/`
 
@@ -428,7 +444,7 @@ If another host takes over a workspace (`kleya space ws attach <space> <ws> --ta
    This includes edits made while `kleya-spaced` finds the other host. They are stored in the bucket before the other host's version appears in `ws/<ws>/`. If you had no unstored edits, there may be no quarantine. `ws/<ws>/` then shows the other host's version.
 3. To recover, inspect your quarantined files, and copy or diff what you want into a freshly attached workspace. The quarantine stays on this host, also after an unmount or a restart, until you [delete the local store](#what-stays-on-a-host).
 
-The quarantine always has every file you modified. Files you had not modified are only references to the snapshot you were working from. They are certain to be readable only if your host published its quarantine record within 17 hours of that snapshot being replaced, because [garbage collection](#garbage-collection-unmounting-and-daemon-lifecycle) may remove them later.
+The quarantine always has every edit that was not stored in the workspace before the other host took it. Files without such edits can be only references to the last snapshot that your host stored, which the other host started from. They are certain to be readable only if your host published its quarantine record within 17 hours of that snapshot being replaced, because [garbage collection](#garbage-collection-unmounting-and-daemon-lifecycle) may remove them later.
 
 See [Troubleshooting — Exit code 75 (`LeaseFenced`) recovery](troubleshooting.md#exit-code-75-leasefenced-recovery) for step-by-step recovery commands.
 
@@ -528,11 +544,11 @@ If a stored record or snapshot cannot be read or accepted, `gc` stops with exit 
 
 ### What stays on a host
 
-Edits are stored in the bucket only when you release a workspace or unmount the Space. Until then they are in an encrypted **local store** on the host. Kleya deletes that store when everything in it is in the bucket, and keeps it otherwise: after `--force` or `--offline`, when `kleya-spaced` is stopped or killed, and when the host restarts. It also keeps a store with edits in [quarantine](#epoch-fencing-exitcode75--wsquarantine), because only this host can show them. `kleya space unmount` then says on stderr what is kept.
+Edits are [stored in the bucket](#when-edits-are-stored) soon after you make them. Until then they are only in an encrypted **local store** on the host. Kleya deletes that store when everything in it is in the bucket, and keeps it otherwise: after `--force` or `--offline`, when `kleya-spaced` is stopped or killed, and when the host restarts. It also keeps a store with edits in [quarantine](#epoch-fencing-exitcode75--wsquarantine), because only this host can show them. `kleya space unmount` then says on stderr what is kept.
 
 **Mount the Space again to go on**, with the same command as before. Your edits are there again, and each workspace continues where it was. If another host has taken a workspace meanwhile, your edits go to [quarantine](#epoch-fencing-exitcode75--wsquarantine). On a launched Node, use `kleya space attach work --node dev`.
 
-`kleya space status work` shows each workspace as `clean`, `pending`, `failing`, `paused`, `fenced` or `suspended`, with the number and size of files that are not stored. Without a running daemon it says whether a store is kept and whether that may have edits that are stored nowhere else.
+`kleya space status work` shows each workspace as `clean`, `pending`, `flushing`, `failing`, `paused`, `fenced` or `suspended`, with the number and size of files that are not stored. Without a running daemon it says whether a store is kept and whether that may have edits that are stored nowhere else.
 
 **`repo/`, `artifacts/` and `shared/` are never uploaded.** Only the files of workspaces are. Commits therefore exist only on the host where you made them until you push them to a Git remote. If you have written to one of these directories, the local store is kept after every unmount, `status` lists them as `unpublished`, and `ws release` warns about `repo/`. `kleya terminate` names them, because they are lost with the Node.
 

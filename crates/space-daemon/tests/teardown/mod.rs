@@ -97,6 +97,13 @@ async fn stored_files(t: &Timed, names: &[&str]) -> Vec<String> {
     found
 }
 
+/// Files in the snapshot that the lease of `agent-1` names.
+async fn stored_names(t: &Timed) -> Vec<String> {
+    let snapshot = t.stored_lease().await.1.root_snapshot;
+    let read = super::collection::files_of(t.store.as_ref(), &t.auth.keys, &snapshot);
+    read.await.unwrap().into_keys().collect()
+}
+
 /// Let the grant of `daemon` expire, and give `t` one that is valid from then on.
 async fn expire_grant(t: &mut Timed, daemon: &RunningDaemon) {
     let end = t.grant.1;
@@ -148,6 +155,41 @@ async fn data_in_the_kernels_cache_is_stored_by_every_teardown() {
         assert_eq!(stored_files(&t, &files).await, files, "{how}");
         node.kleyad.stop().await;
     }
+}
+
+/// A program that has closed its file may rely on it, although the kernel sends pages later.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_flush_and_a_release_store_what_the_kernel_has_not_sent_yet() {
+    let node = Node::new().await;
+    let (t, daemon) = mounted(0xBF, &node).await;
+    let (ipc_version, workspace) = (IPC_VERSION_V1, t.ws.clone());
+    let flush = SpaceIpcRequest::WsFlush {
+        ipc_version,
+        workspace: workspace.clone(),
+    };
+    node.mounts.leave_dirty("agent-1", "first.txt", b"1");
+    assert_eq!(send(&daemon, &flush).await, SpaceIpcResponse::Ok);
+    assert_eq!(node.mounts.take_log(), ["write back"]);
+    assert_eq!(stored_names(&t).await, ["first.txt"]);
+
+    node.mounts.leave_dirty("agent-1", "second.txt", b"2");
+    let release = SpaceIpcRequest::WsRelease {
+        ipc_version,
+        workspace,
+    };
+    assert_eq!(send(&daemon, &release).await, SpaceIpcResponse::Ok);
+    assert_eq!(node.mounts.take_log(), ["write back"]);
+    assert_eq!(stored_names(&t).await, ["first.txt", "second.txt"]);
+    assert_eq!(status(&daemon).await, (true, Vec::new()));
+
+    // There is nothing to flush any more.
+    let refused = send(&daemon, &flush).await;
+    let SpaceIpcResponse::Error { reason, .. } = refused else {
+        panic!("a workspace that is not held was flushed: {refused:?}");
+    };
+    assert!(reason.contains("agent-1"), "{reason}");
+    daemon.shutdown().await.unwrap();
+    node.kleyad.stop().await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -787,17 +829,20 @@ async fn an_edit_made_while_a_flush_finds_another_holder_is_in_quarantine() {
     t.write(&daemon, "early.txt", b"1").await;
     let epoch = t.stored_lease().await.1.epoch;
     let winner = t.start(&other).await;
-    assert_eq!(t.attach_ws(&winner, true).await, SpaceIpcResponse::Ok);
     let (mut client, _, found) = look_for_workspace(&node).await;
     let workspace = found.unwrap();
 
     t.store.clear_puts();
-    let writes = t.store.gate.write().await;
+    let (waits, gate) = &t.store.lease_gate;
+    waits.store(true, Ordering::SeqCst);
+    let update = gate.write().await;
     let edit = async {
         flush_has_read_the_tree(&t).await;
+        wait_until(PATIENCE, || async { !waits.load(Ordering::SeqCst) }).await;
+        assert_eq!(t.attach_ws(&winner, true).await, SpaceIpcResponse::Ok);
         let created = client.create_unchecked(&workspace, "late.txt").await;
         assert_eq!(created.0, 0);
-        drop(writes);
+        drop(update);
     };
     let (flushed, ()) = tokio::join!(daemon.daemon().flush_workspace(&t.ws), edit);
     assert!(flushed.is_err());

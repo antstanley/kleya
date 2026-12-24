@@ -56,10 +56,11 @@ pub const AEAD_NONCE_BYTES: usize = 12;
 /// `ChaCha20-Poly1305` authentication tag length in bytes.
 pub const AEAD_TAG_BYTES: usize = 16;
 
-/// Files at or below 4 KiB ride inline in `InodeEntry`.
-pub const INLINE_FILE_BYTES_MAX: usize = 4_096;
-/// Maximum standard base64 length for an inline file (`ceil(4096 / 3) * 4`).
-pub const INLINE_FILE_B64_MAX: usize = 5_464;
+/// Files at or below this size ride inline in `InodeEntry`, in bytes. Every flush uploads the
+/// listing of the whole tree again, but a chunk only once.
+pub const INLINE_FILE_BYTES_MAX: usize = 512;
+/// Maximum standard base64 length for an inline file (`ceil(512 / 3) * 4`).
+pub const INLINE_FILE_B64_MAX: usize = 684;
 /// Files at or below 64 KiB store one `Blake3Digest` without `FastCDC`.
 pub const SINGLE_CHUNK_BYTES_MAX: usize = 65_536;
 /// `FastCDC` minimum chunk size in bytes (16 KiB).
@@ -88,8 +89,24 @@ pub const PACKLET_PREFIX_BYTES: usize = 56;
 /// 4-byte magic + version prefix for `.spack` objects.
 pub const PACKLET_MAGIC: [u8; 4] = *b"SPK\x01";
 
-/// Coalescing window for dirty local workspace writes in milliseconds.
+/// Time without an edit after which a workspace is flushed, in milliseconds.
 pub const SNAPSHOT_DEBOUNCE_MS: u64 = 350;
+/// Shortest time between the beginnings of two background flushes of a workspace, in seconds.
+pub const FLUSH_INTERVAL_MIN_SECONDS: u64 = 10;
+/// That time is also at least this many times what uploading the last `.snap` took, so listings
+/// take at most a quarter of the connection.
+pub const FLUSH_SNAPSHOT_GAP_FACTOR: u32 = 4;
+/// Most that the upload time of the `.snap` delays the next background flush, in seconds.
+pub const FLUSH_INTERVAL_MAX_SECONDS: u64 = 300;
+/// Age of the oldest unflushed edit at which a workspace that is never quiet is flushed, in
+/// seconds.
+pub const FLUSH_DELAY_MAX_SECONDS: u64 = 30;
+/// Longest wait before a failed background flush is repeated, in seconds. It starts at one second
+/// and doubles.
+pub const FLUSH_RETRY_MAX_SECONDS: u64 = 60;
+/// Time since the last change of a flushed file after which its local extents are given up, in
+/// seconds.
+pub const RECLAIM_QUIET_SECONDS: u64 = 600;
 /// Interval at which a holder checks each of its stored leases, and limit on one check, in
 /// seconds.
 pub const LEASE_HEARTBEAT_SECONDS: u64 = 20;
@@ -351,7 +368,12 @@ const _: () = assert!(CACHE_LOW_WATER_PERCENT < 100);
 const _: () = assert!(DISK_RESERVE_PERCENT < 100);
 // A crash loses the records of chunks that are still protected, not of older ones.
 const _: () = assert!(CACHE_RECENCY_PERSIST_SECONDS < PREFETCH_PROTECT_SECONDS);
-const _: () = assert!(INLINE_FILE_B64_MAX == 5_464);
+const _: () = assert!(INLINE_FILE_B64_MAX == 684);
+const _: () = assert!(SNAPSHOT_DEBOUNCE_MS < FLUSH_INTERVAL_MIN_SECONDS * 1_000);
+const _: () = assert!(FLUSH_INTERVAL_MIN_SECONDS < FLUSH_DELAY_MAX_SECONDS);
+const _: () = assert!(FLUSH_DELAY_MAX_SECONDS < FLUSH_INTERVAL_MAX_SECONDS);
+const _: () = assert!(FLUSH_INTERVAL_MAX_SECONDS < FLUSH_COMMIT_SECONDS_MAX);
+const _: () = assert!(FLUSH_RETRY_MAX_SECONDS < FLUSH_INTERVAL_MAX_SECONDS);
 const _: () = assert!(PACKLET_HEADER_DECOMPRESSED_BYTES_MAX < PACKLET_MAX_BYTES);
 const _: () = assert!(PACKLET_HEADER_DECOMPRESSED_BYTES_MAX < SNAPSHOT_DECOMPRESSED_BYTES_MAX);
 

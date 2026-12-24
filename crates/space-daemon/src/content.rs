@@ -4,7 +4,10 @@
 use crate::{limits::CONTROL_LOG_MAX, wire::ContentSource};
 use space_core::{
     limits::SNAPSHOT_DECOMPRESSED_BYTES_MAX,
-    model::{Blake3Digest, ControlFrame, GrantRole, IrohEndpointId, OpId, SliceKind, SpaceGrant},
+    model::{
+        Blake3Digest, ControlFrame, GrantRole, IrohEndpointId, OpId, SliceKind, SpaceGrant,
+        WorkspaceName,
+    },
     vcs::OpHeadsReconciler,
     Result, SpaceError,
 };
@@ -39,7 +42,8 @@ impl Drop for ActiveCreds {
 #[derive(Default)]
 pub struct ContentStore {
     local: RwLock<Option<Arc<EncryptedLocalStore>>>,
-    snapshots: Mutex<BTreeMap<Blake3Digest, Vec<u8>>>,
+    /// The newest sealed snapshot of each workspace that was flushed here.
+    snapshots: Mutex<BTreeMap<WorkspaceName, (Blake3Digest, Vec<u8>)>>,
     creds: Mutex<Option<ActiveCreds>>,
     control_log: Mutex<VecDeque<(IrohEndpointId, ControlFrame)>>,
     revoked_generation: Mutex<Option<u64>>,
@@ -75,29 +79,21 @@ impl ContentStore {
         Ok(digest)
     }
 
-    /// Retain a sealed `.snap` object for `FETCH_SNAPSHOT` (bounded to 64 MiB total).
-    pub fn publish_snapshot(&self, bytes: Vec<u8>) -> Result<Blake3Digest> {
+    /// Retain the newest sealed `.snap` of a workspace for peer `FETCH_SNAPSHOT` streams, in place
+    /// of the one before. Peers that find none here read it from the bucket, so one that takes too
+    /// much memory with the others is not kept.
+    pub fn publish_snapshot(&self, workspace: &WorkspaceName, bytes: Vec<u8>) -> Blake3Digest {
         let digest = Blake3Digest::hash(&bytes);
-        let mut map = self
+        let mut newest = self
             .snapshots
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        let existing_len = map.get(&digest).map_or(0, Vec::len);
-        let total: usize = map
-            .values()
-            .map(Vec::len)
-            .sum::<usize>()
-            .saturating_sub(existing_len)
-            .saturating_add(bytes.len());
-        if total > SNAPSHOT_DECOMPRESSED_BYTES_MAX {
-            return Err(SpaceError::PayloadTooLarge {
-                kind: "retained snapshots",
-                bytes: total,
-                max: SNAPSHOT_DECOMPRESSED_BYTES_MAX,
-            });
+        newest.remove(workspace);
+        let others: usize = newest.values().map(|(_, bytes)| bytes.len()).sum();
+        if others.saturating_add(bytes.len()) <= SNAPSHOT_DECOMPRESSED_BYTES_MAX {
+            newest.insert(workspace.clone(), (digest, bytes));
         }
-        map.insert(digest, bytes);
-        Ok(digest)
+        digest
     }
 
     /// Install decrypted session credentials into memory unless `generation` was already revoked.
@@ -317,10 +313,9 @@ impl ContentSource for ContentStore {
     }
 
     async fn snapshot(&self, digest: &Blake3Digest) -> Option<Vec<u8>> {
-        self.snapshots
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .get(digest)
-            .cloned()
+        let newest = self.snapshots.lock();
+        let newest = newest.unwrap_or_else(PoisonError::into_inner);
+        let mut found = newest.values().filter(|(of, _)| of == digest);
+        found.next().map(|(_, bytes)| bytes.clone())
     }
 }

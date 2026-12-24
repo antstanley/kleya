@@ -57,6 +57,11 @@ pub trait ChunkHydrator: Send + Sync {
 
     /// Told when a read or a flush has given up on `digest`.
     fn read_failed(&self, _digest: &Blake3Digest) {}
+
+    /// Whether this host knows where `digest` is stored in the bucket, and may read it there.
+    fn can_find(&self, _digest: &Blake3Digest) -> bool {
+        false
+    }
 }
 
 /// Hydrator representing an offline / disconnected node with zero reachable peers or S3.
@@ -314,6 +319,12 @@ impl ChunkFlights {
             Err(Unavailable::Failed(err)) => Err(err),
             Err(Unavailable::NotYet) => Err(failed("a flush was not told to wait")),
         }
+    }
+
+    /// Whether this host knows where `digest` is stored, so that it can be read again.
+    #[must_use]
+    pub fn can_find(&self, digest: &Blake3Digest) -> bool {
+        self.shared.hydrator.can_find(digest)
     }
 
     /// Fetch `digests` into the local cache when there is a place for prefetch. Fetches none while

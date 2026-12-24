@@ -3,7 +3,7 @@
 use super::SpaceVfs;
 use crate::{
     proto::FType3,
-    storage::{EditMark, EditState, Room, StoreTx, StoredInode},
+    storage::{EditMark, EditState, StoreTx, StoredInode},
 };
 use space_core::{
     model::{UnpublishedArea, WorkspaceName},
@@ -76,7 +76,9 @@ impl SpaceVfs {
                 marks.iter().filter(|mark| edits.mark(mark)).count() > 0
             })?;
         }
-        tx.commit()
+        tx.commit()?;
+        self.edit_clock.note(&marks);
+        Ok(())
     }
 
     /// Count the content of a file or tree as changed if it was renamed into a workspace from
@@ -102,24 +104,15 @@ impl SpaceVfs {
                         waiting.extend(tx.inode(child)?);
                     }
                 }
-                FType3::Reg if inode.has_upper_extents => {
-                    inode.content_ns = moved.ctime_ns;
+                // A file with hard links is met once for each of its names.
+                FType3::Reg if inode.has_extents && inode.content_ns != moved.ctime_ns => {
+                    inode.change_content(moved.ctime_ns);
                     tx.put_inode(&inode)?;
                 }
                 _ => {}
             }
         }
         Ok(())
-    }
-
-    /// Begin a snapshot of `workspace`, and return the time until which it contains every edit.
-    pub fn begin_capture(&self, workspace: &WorkspaceName) -> Result<u64> {
-        let _guard = self.no_mutation()?;
-        let mut tx = self.store.begin(Room::Reserve)?;
-        let captured_ns = self.store.next_monotonic_ns();
-        tx.update_edits(|edits| edits.capture(workspace))?;
-        tx.commit()?;
-        Ok(captured_ns)
     }
 
     /// Whether `workspace` was edited after its last snapshot was begun.
@@ -147,7 +140,8 @@ impl SpaceVfs {
             if inode.ftype == FType3::Dir {
                 let children = self.store.get_dirents(ino)?.into_iter();
                 waiting.extend(children.map(|(name, child)| (child, format!("{path}/{name}"))));
-            } else if inode.has_upper_extents
+            } else if inode.has_extents
+                && inode.remote_payload.is_none()
                 && inode.content_ns > stored_until
                 && counted.insert(ino)
             {

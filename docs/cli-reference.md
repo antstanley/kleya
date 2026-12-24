@@ -409,7 +409,8 @@ One line for each workspace has its `state`, `unflushed_files`, `unflushed_bytes
 |---|---|
 | `clean` | Every edit is in the bucket |
 | `pending` | Edits wait for the next flush |
-| `failing` | Edits wait, and the last flush failed or the lease in the bucket was refused. If another host has taken the workspace, you cannot change it any more |
+| `flushing` | Edits are being uploaded |
+| `failing` | Edits wait, and the last flush failed or the lease in the bucket was refused. A flush is repeated by itself. If another host has taken the workspace, you cannot change it any more |
 | `paused` | A `strict` workspace could not check its lease for 120 seconds. It is read-only until it can, and keeps its edits |
 | `fenced` | Another host has taken the workspace. Edits that were not stored are in quarantine |
 | `suspended` | Edits wait for a new grant. Mount the Space again |
@@ -424,11 +425,13 @@ If the daemon runs, a line for each connected host and for S3 shows how file con
 
 ```text
 kleya space ws attach <NAME> <WS> [--lease-mode strict|optimistic] [--takeover]
+kleya space ws flush <NAME> <WS>
 kleya space ws release <NAME> <WS>
 kleya space ws list <NAME> [--json]
 ```
 
 - `attach`: creates or leases `<WS>` (`--lease-mode` defaults to the mode with which the Space was last mounted or attached on this host, or else `strict`; pass `--takeover` to bump epoch and fence a dead/stale holder).
+- `flush`: waits until every edit made so far is in the bucket. Edits are also [stored in the background](spaces.md#when-edits-are-stored), so this is only needed to be certain. If you interrupt it, it exits `130` and the flush goes on. Exits `74` if the edits cannot be stored, and `75` if another host has taken the workspace.
 - `release`: makes the workspace read-only, flushes its edits and releases the S3 lease. If it fails, the workspace is writable again and still held. Warns if `repo/` has local changes, because a host that attaches the workspace does not get commits made here.
 - `list --json`: emits `JsonList` of `{"workspace": "<ws>"}`.
 

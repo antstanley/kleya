@@ -157,6 +157,7 @@ fn main() -> ExitCode {
                     os_mounts: Arc::new(SystemMounts),
                     clock: Arc::new(SystemClock),
                     heartbeats_on_request: false,
+                    flushes_in_background: true,
                 })
                 .await
             }

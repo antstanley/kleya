@@ -9,7 +9,7 @@ use kleya_core::limits::{
 use space_core::limits::{
     ACCESS_POLL_SECONDS, CHUNK_MAX_BYTES, COLD_READ_JUKEBOX_SECONDS, CONTROL_FRAME_BYTES_MAX,
     HYDRATION_ATTEMPT_TIMEOUT_MS, HYDRATION_ATTEMPT_TOTAL_MS, LEASE_HEARTBEAT_SECONDS,
-    PEER_REFRESH_SECONDS,
+    PEER_REFRESH_SECONDS, RECLAIM_QUIET_SECONDS,
 };
 use space_nfs::limits::{
     NFS_REVOKE_DRAIN_SECONDS, OS_MOUNT_PREPARE_TIMEOUT_SECONDS, OS_MOUNT_TABLE_TIMEOUT_SECONDS,
@@ -152,6 +152,19 @@ pub const ATTESTATION_JOURNAL_MAX: usize = 4_096;
 /// Most characters of an error that the status of a workspace repeats.
 pub const FLUSH_ERROR_CHARS_MAX: usize = 1_024;
 
+/// Workspaces that are flushed in the background at the same time.
+pub const BACKGROUND_FLUSHES_MAX: usize = 4;
+
+/// Limit on the few requests of a flush that the state of the daemon is held for. They follow
+/// others that the store has just answered.
+pub const LEASE_UPDATE_TIMEOUT: Duration = Duration::from_secs(15);
+
+/// Wait for flushes that were told to stop. They hold keys until then.
+pub const FLUSH_STOP_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Interval at which the daemon looks for flushed files whose local extents can be given up.
+pub const RECLAIM_POLL_INTERVAL: Duration = Duration::from_secs(30);
+
 /// Bytes per GiB used to convert `SpaceConfig.cache_max_gib`.
 pub const BYTES_PER_GIB: u64 = 1024 * 1024 * 1024;
 
@@ -193,4 +206,7 @@ const _: () = assert!(
         + 2 * KLEYAD_FAREWELL_TIMEOUT.as_secs()
         <= SPACE_STOP_TIMEOUT_SECONDS / 2
 );
+const _: () = assert!(BACKGROUND_FLUSHES_MAX > 0);
+const _: () = assert!(LEASE_UPDATE_TIMEOUT.as_secs() < IPC_TIMEOUT.as_secs());
+const _: () = assert!(RECLAIM_POLL_INTERVAL.as_secs() < RECLAIM_QUIET_SECONDS);
 const _: () = assert!(DAEMON_REVISION.len() <= 64);

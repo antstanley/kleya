@@ -438,6 +438,13 @@ impl Selector {
         excluded.map(|(id, _)| *id).collect()
     }
 
+    /// Whether the rules let this host read chunks from the bucket, connected or not.
+    #[must_use]
+    pub fn may_use_store(&self) -> bool {
+        let used = self.policy.use_of(&self.reader, &ChunkSourceId::S3, None);
+        used.strategy != HydrationStrategy::Never
+    }
+
     /// Note that a read has failed for good. Returns the sources that the rules exclude, and
     /// counts the read if there are any.
     pub fn read_failed(&mut self) -> Vec<ChunkSourceId> {

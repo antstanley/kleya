@@ -19,6 +19,7 @@ kleya space mount <name> [--mountpoint <path>] [--ws <ws>] [--lease-mode strict|
 kleya space unmount <name> [--force] [--offline] [--discard [--yes]]
 kleya space status <name> [--json]
 kleya space ws attach <name> <ws> [--lease-mode strict|optimistic] [--takeover]
+kleya space ws flush <name> <ws>
 kleya space ws release <name> <ws>
 kleya space ws list <name> [--json]
 kleya space attach <name> --node <handle> [--ws <ws>] [--mountpoint <path>]
@@ -52,6 +53,8 @@ kleya space daemon stop <name> [--force]
 
 **`--discard`** deletes the store even if something in it is not stored. An attached Space goes through the usual teardown first: the flush is tried unless `--offline` is given, a failed flush does not stop the command, and a busy mountpoint still does without `--force`. The command first asks for confirmation, naming the Space and what would be lost, or saying that the contents cannot be listed if the daemon does not run or has no key for the store. The question defaults to no; declining, or having no terminal without `--yes`, exits `10` and changes nothing. `--discard` also deletes a store left by an earlier run, for which `kleya` starts the daemon if necessary. Without a running daemon and a store it exits `3`. It is the only option that deletes a store, and `kleya terminate` never sends it.
 
+**`ws flush`** has the kernel write back the mount within `OS_UNMOUNT_TIMEOUT_SECONDS`, as an unmount does, waits for a flush that is under way, and returns once every edit made before the command is stored and confirmed. It waits neither for the gap between flushes nor after a failure. An interrupt ends the wait of the command with exit `130`, and the flush goes on. `kleya-spaced` flushes a workspace by itself soon after each edit (see [Flush](03-sparse-storage-and-s3.md#flush)), so the command is for a caller who needs to know that everything is stored.
+
 **`ws release`** warns when `repo/` is unpublished, because another host that attaches the workspace will not have its local commits.
 
 **`status`** shows each workspace that the host holds, or held until it was fenced, with its state, its unflushed counts, its last flush by this host and the error of a failed one:
@@ -60,7 +63,8 @@ kleya space daemon stop <name> [--force]
 |---|---|
 | `clean` | Every edit is in a confirmed snapshot |
 | `pending` | Edits wait for the next flush |
-| `failing` | Edits wait, and the last flush failed or the last heartbeat found a lease that it cannot accept. The workspace is read-only if another host has taken it |
+| `flushing` | A flush is under way. The counts are of edits that no confirmed snapshot has |
+| `failing` | Edits wait, and the last flush failed or the last heartbeat found a lease that it cannot accept. A failed flush is repeated by itself. The workspace is read-only if another host has taken it |
 | `paused` | The lease of a `strict` workspace could not be checked in time. The workspace is read-only until a check succeeds, and keeps any edits that wait |
 | `fenced` | Another host has taken the workspace, and every edit made here is in quarantine. It stays `fenced` until it is attached again |
 | `suspended` | Edits wait for a grant |
@@ -342,7 +346,7 @@ released workspace 'agent-1'
 - *Per-Space daemon isolation.* **Run one `kleya-spaced` process per mounted Space.** Isolates memory-only decrypted subkeys, `SealedCredentials` packets, and loopback NFSv3 ports so unmounting or revoking one Space never disturbs another.
 - *One-shot worker mode for unmounted S3 commands.* **Delegate `init`, `gc`, `recover`, `members`, `revoke`, `rotate-keys`, and unmounted `verify-commit` to `kleya-spaced`.** Keeps `aws-sdk-s3` and `redb` strictly out of the `kleya` CLI binary.
 - *Default by command, not by detection.* **`mount` is `optimistic`; Nodes are `strict`.** Who runs the command says whether a machine may be offline more reliably than a guess from its hardware or network. The cost is that a laptop which works offline while another host takes over its workspace diverges for longer. Its edits then go to quarantine and are not lost.
-- *A request of its own for `exec`.* **`ws-lease` answers from what the heartbeats know.** `status` counts unflushed files and waits for a running flush, which can take hours.
+- *A request of its own for `exec`.* **`ws-lease` answers from what the heartbeats know.** `status` counts unflushed files, and waits while the state of the daemon is locked, for example for a request to a slow bucket.
 - *Consent to a loss is a flag of its own.* **`unmount --discard` deletes a store, and `--force` and `--offline` do not.** Those two are used in a hurry, for a busy mountpoint or a lost connection, and neither is a decision about the edits.
 - *Complete snapshots first.* **`recover --ws` restores an older complete snapshot by default and offers the newer one without its lost files only with `--accept-loss`.** The first loses recent changes and the second loses named files. Both losses are printed before the question, and the operator chooses.
 - *The mark in the question.* **It is newer than every known mark and lease, instead of carrying the epoch and time of the snapshot's header.** A lease or another mark can be newer than that header, and the option would then be ignored without a word.

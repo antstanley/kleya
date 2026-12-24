@@ -14,7 +14,7 @@ use space_nfs::{
     limits::{NFS_REVOKE_DRAIN_SECONDS, OS_UNMOUNT_TIMEOUT_SECONDS},
     NfsServerHandle,
 };
-use std::{io, path::Path, time::Duration};
+use std::{collections::BTreeSet, io, path::Path, time::Duration};
 use tokio::time::{timeout, Instant};
 use tracing::{info, warn};
 
@@ -60,6 +60,7 @@ impl SpaceDaemon {
         }
         if let Some(ended) = ended {
             self.drop_keys(&mut state, ended);
+            self.flushes.stop().await;
             let _ = self.mesh.set_auth(None).await;
             warn!(
                 space = %self.options.space,
@@ -143,9 +144,10 @@ impl SpaceDaemon {
             }
         }
         if let Some(vfs) = suspended.vfs.take() {
-            let waiting = Some(WorkspaceFlushState::Suspended);
             let (leases, fenced) = (&suspended.leases, &suspended.fenced);
-            suspended.durability = logged(Durability::read(&vfs, leases, fenced, waiting));
+            let read =
+                Durability::read(&vfs, leases, fenced, |_, _| WorkspaceFlushState::Suspended);
+            suspended.durability = logged(read);
         }
         if let Err(err) = suspended.local.seal() {
             warn!(error = %err, "the local store stays marked as having unflushed edits");
@@ -158,8 +160,7 @@ impl SpaceDaemon {
     }
 
     pub(super) async fn handle_unmount(&self, teardown: Teardown) -> Result<SpaceIpcResponse> {
-        let mut state = self.state.lock().await;
-        let durability = self.tear_down(&mut state, teardown).await?;
+        let durability = self.tear_down(teardown).await?;
         Ok(SpaceIpcResponse::Unmounted {
             store_retained: self.store_dir.has_store(),
             durability,
@@ -168,27 +169,72 @@ impl SpaceDaemon {
 
     /// Tear down what is left when the daemon ends, like a forced unmount.
     pub async fn shutdown_cleanup(&self) -> Result<()> {
-        let mut state = self.state.lock().await;
         let teardown = Teardown {
             force: true,
             offline: false,
             discard: false,
         };
-        self.tear_down(&mut state, teardown).await.map(drop)
+        self.tear_down(teardown).await.map(drop)
     }
 
     /// End the Space on this host. Returns what then exists here only, if this daemon can tell.
-    async fn tear_down(
+    ///
+    /// While workspaces are flushed, the state is not locked. The grant may end meanwhile.
+    async fn tear_down(&self, teardown: Teardown) -> Result<Option<DurabilityStatus>> {
+        let _alone = self.teardown.lock().await;
+        if teardown.offline {
+            self.flushes.stop().await;
+        }
+        let revoked = {
+            let mut state = self.state.lock().await;
+            let revoked = match &mut state.space {
+                SpaceState::Attached(attached) => {
+                    self.stop_serving(attached, teardown.force).await?
+                }
+                SpaceState::Suspended(_) | SpaceState::Detached => None,
+            };
+            state.closing = true;
+            revoked
+        };
+        let goes_on = teardown.force || teardown.discard;
+        let stored = if teardown.offline {
+            Ok(())
+        } else {
+            self.store_and_release(goes_on).await
+        };
+        let mut state = self.state.lock().await;
+        let ended = match stored {
+            Err(err) if !goes_on => Err(err),
+            stored => {
+                if let Err(err) = stored {
+                    warn!(error = %err, "the teardown goes on without storing every edit");
+                }
+                self.flushes.stop().await;
+                self.end_space(&mut state, teardown, revoked).await
+            }
+        };
+        if ended.is_err() {
+            state.closing = false;
+            self.flushes.wanted.notify_one();
+        }
+        ended
+    }
+
+    /// Step 5: give up the keys, and delete or keep the local store.
+    async fn end_space(
         &self,
         state: &mut DaemonState,
         teardown: Teardown,
+        revoked: Option<RevokedServer>,
     ) -> Result<Option<DurabilityStatus>> {
         let durability = match &mut state.space {
             SpaceState::Detached => {
                 self.leave_store(teardown)?;
                 None
             }
-            SpaceState::Attached(attached) => self.close_attached(attached, teardown).await?,
+            SpaceState::Attached(attached) => {
+                self.close_attached(attached, teardown, revoked).await?
+            }
             SpaceState::Suspended(suspended) => self.close_suspended(suspended, teardown).await?,
         };
         self.forget_shared_keys();
@@ -216,24 +262,15 @@ impl SpaceDaemon {
         }
     }
 
-    /// The five steps for a Space with a live grant.
+    /// Close the local store of a Space with a live grant.
     async fn close_attached(
         &self,
         attached: &mut AttachedSpace,
         teardown: Teardown,
+        revoked: Option<RevokedServer>,
     ) -> Result<Option<Durability>> {
-        let revoked = self.stop_serving(attached, teardown.force).await?;
         assert!(attached.nfs.is_none());
-        let goes_on = teardown.force || teardown.discard;
-        if !teardown.offline {
-            if let Err(err) = self.store_and_release(attached, goes_on).await {
-                if !goes_on {
-                    return Err(err);
-                }
-                warn!(error = %err, "the teardown goes on without storing every edit");
-            }
-        }
-        let durability = match attached.durability() {
+        let durability = match attached.durability(&BTreeSet::new()) {
             Err(err) if !teardown.accepts_unflushed() => return Err(err),
             read => logged(read),
         };
@@ -341,10 +378,10 @@ impl SpaceDaemon {
     }
 
     /// Have the kernel send what it has cached for the mount, if there is one.
-    pub(super) async fn write_back_mounted(&self, attached: &AttachedSpace) -> Result<()> {
-        match &attached.mountpoint {
-            Some(mountpoint) if attached.nfs.is_some() => self.write_back(mountpoint).await,
-            _ => Ok(()),
+    pub(super) async fn write_back_mounted(&self, mounted_at: Option<&Path>) -> Result<()> {
+        match mounted_at {
+            Some(mountpoint) => self.write_back(mountpoint).await,
+            None => Ok(()),
         }
     }
 
@@ -363,12 +400,19 @@ impl SpaceDaemon {
     ///
     /// Returns the first error. Unless the teardown `goes_on`, an error in step 3 leaves out
     /// step 4.
-    async fn store_and_release(&self, attached: &mut AttachedSpace, goes_on: bool) -> Result<()> {
-        let mut first_error = self.upload_attestations(attached).await.err();
-        let workspaces: Vec<WorkspaceName> = attached.leases.keys().cloned().collect();
+    async fn store_and_release(&self, goes_on: bool) -> Result<()> {
+        let (mut first_error, workspaces) = {
+            let mut state = self.state.lock().await;
+            let SpaceState::Attached(attached) = &mut state.space else {
+                return Ok(());
+            };
+            let stored = self.upload_attestations(attached).await;
+            let held: Vec<WorkspaceName> = attached.leases.keys().cloned().collect();
+            (stored.err(), held)
+        };
         let mut confirmed: Vec<(WorkspaceName, Blake3Digest)> = Vec::new();
         for workspace in workspaces {
-            match self.flush_workspace_locked(attached, &workspace).await {
+            match self.flush_workspace(&workspace).await {
                 Ok(snapshot) => confirmed.push((workspace, snapshot)),
                 Err(err) => {
                     warn!(%workspace, error = %err, "workspace not flushed");
@@ -380,12 +424,15 @@ impl SpaceDaemon {
             return Err(err);
         }
         for (workspace, snapshot) in confirmed {
-            let released = self.release_flushed(attached, &workspace, snapshot).await;
+            // A heartbeat may give the workspace up to another host at the same time.
+            let _turn = self.flushes.turn(&workspace).await;
+            let released = self.release_flushed(&workspace, snapshot).await;
             if let Err(err) = released {
                 warn!(%workspace, error = %err, "workspace not released");
                 first_error.get_or_insert(err);
             }
         }
+        let attached = self.lock_attached().await?;
         let peer_key =
             s3_keys::peer_presence(&attached.subkeys.domain_keys, &attached.host_endpoint);
         if let Err(err) = attached.store.delete(&peer_key).await {

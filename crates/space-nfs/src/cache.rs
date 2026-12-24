@@ -164,6 +164,12 @@ impl ChunkCache {
         self.shared.make_room(bytes)
     }
 
+    /// Space that is missing before a file can grow by `bytes`, if nothing is evicted.
+    pub(crate) fn missing_space(&self, bytes: u64) -> u64 {
+        let needed = self.shared.space_to_grow(bytes);
+        needed.saturating_sub(self.shared.available_bytes())
+    }
+
     /// See to it that the database can be written, or fail with `StorageFull`.
     pub(crate) fn make_room_for_records(&self, room: Room) -> Result<()> {
         self.shared.make_room_for_records(room)
@@ -427,10 +433,15 @@ impl Shared {
         (self.measure)().map_or(u64::MAX, |space| space.available_bytes)
     }
 
-    fn make_room(&self, bytes: u64) -> Result<()> {
-        let needed = STORE_RESERVE_BYTES
+    /// Space that has to be free before a file can grow by `bytes`.
+    fn space_to_grow(&self, bytes: u64) -> u64 {
+        STORE_RESERVE_BYTES
             .saturating_add(self.reserve.missing_bytes())
-            .saturating_add(bytes);
+            .saturating_add(bytes)
+    }
+
+    fn make_room(&self, bytes: u64) -> Result<()> {
+        let needed = self.space_to_grow(bytes);
         let missing = needed.saturating_sub(self.available_bytes());
         // Some volumes report the space of a removed file as free only later.
         if missing == 0 || self.evict(missing) >= missing || self.available_bytes() >= needed {

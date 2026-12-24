@@ -155,7 +155,7 @@ Only the user who mounted a Space can use its files. Root is refused like any ot
 
 ### `No space left on device` inside a Space
 
-The disk that holds the Space's local store is full, even without the [chunk cache](spaces.md#chunk-cache-and-disk-space), which makes room by itself. Edits that are not flushed yet need this space, and so do files that you changed. Nothing that was written before is lost, and remote files can still be read.
+The disk that holds the Space's local store is full, even without the [chunk cache](spaces.md#chunk-cache-and-disk-space), which makes room by itself. Edits that are not in the bucket yet need this space. Files that are stored there have made room as well. If `kleya space status` shows a workspace as `failing`, its edits cannot be uploaded and keep their space: fix the cause that it names. Nothing that was written before is lost, and remote files can still be read.
 
 Remove files in the Space, or free space elsewhere on the disk. The Space keeps 32 MiB of the disk so that files can be removed even if another program has filled it. If removing fails too, that has been used up, so free some space elsewhere first. The Space goes on without being mounted again.
 
@@ -301,7 +301,7 @@ A revoked host has replaced the lease of a workspace after it was revoked, and t
 
 ### `412 Precondition Failed without epoch advance`
 
-A lease of the workspace reached the bucket more than five minutes late, and `kleya space recover --ws` has replaced it meanwhile. This host cannot store its edits, but keeps them.
+`kleya space recover --ws` has replaced the lease of this host without counting it, either because that lease had reached the bucket more than five minutes late, or because the command was given an older `--mark` than the one that this host prints. This host cannot store its edits, but keeps them.
 
 1. On another host, run `kleya space ws attach <SPACE> <WS> --takeover`.
 2. Wait until this host has moved its edits to quarantine, then take the workspace back here with the same command and follow the [recovery steps](#recovery-steps).
@@ -338,7 +338,7 @@ A `quarantine/` record whose snapshot is gone cannot be repaired. Delete the obj
 
 ### `flush of workspace '<ws>' is incomplete`
 
-Your edits are not yet safely in the bucket. They are kept on this host. If the command was an unmount, the Space is no longer mounted but still holds them.
+Your edits are not yet safely in the bucket. They are kept on this host. In a mounted Space, `kleya-spaced` tries again by itself, at least once a minute, and `kleya space status` shows whether it has succeeded. If the command was an unmount, the Space is no longer mounted but still holds them.
 
 - If the message names a path, its content can no longer be read from this host, a peer or the bucket. Delete the file or put it back from another copy, then retry. After a failed unmount, run `kleya space mount` first to reach the file.
 - Otherwise the upload took longer than six hours, or an uploaded object could not be found again. Retry.

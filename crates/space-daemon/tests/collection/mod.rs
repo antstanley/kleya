@@ -52,6 +52,9 @@ use std::{
 use tempfile::TempDir;
 
 mod access;
+mod background;
+mod beside;
+mod costs;
 mod flush;
 mod gc;
 mod heartbeats;

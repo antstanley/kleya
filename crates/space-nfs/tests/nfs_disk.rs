@@ -12,12 +12,10 @@ use space_nfs::{
     limits::{STORE_RESERVE_BYTES, STORE_RESERVE_FILE_BYTES},
     proto::{nfs_proc, CreateHow3, NfsStat3, SAttr3, NFS_PROGRAM},
     xdr::{XdrReader, XdrWriter},
-    ChunkHydrator, ColdReadPolicy, EncryptedLocalStore, FetchIntent, Kept, NfsEndpoint, NfsServer,
-    NfsServerHandle, SpaceVfs, VolumeSpace,
+    ChunkHydrator, ColdReadPolicy, EncryptedLocalStore, FetchIntent, FlushedFile, Kept,
+    NfsEndpoint, NfsServer, NfsServerHandle, SpaceVfs, VolumeSpace,
 };
 use std::{
-    fs::File,
-    io::Write,
     path::Path,
     sync::{
         atomic::{AtomicBool, Ordering::SeqCst},
@@ -26,13 +24,13 @@ use std::{
     time::{Duration, Instant},
 };
 use support::{
-    kernel::{can_mount, run},
-    private_dir, Attrs, RpcClient,
+    kernel::can_mount,
+    private_dir,
+    volume::{fill, Volume, VOLUME_BYTES},
+    Attrs, RpcClient,
 };
 
 const MIB: u64 = 1024 * 1024;
-/// Size of the volume, of which the cache leaves 8 MiB free.
-const VOLUME_BYTES: u64 = 160 * MIB;
 const NO_SPACE: u32 = NfsStat3::NoSpc as u32;
 
 /// Every file is one chunk that repeats a letter.
@@ -48,58 +46,9 @@ impl ChunkHydrator for Letters {
         let mut chunks = (b'a'..=b'z').map(letters);
         Ok(chunks.find(|chunk| Blake3Digest::hash(chunk) == *digest))
     }
-}
 
-/// A small volume of its own, mounted until this is dropped.
-struct Volume(tempfile::TempDir);
-
-impl Volume {
-    async fn mounted() -> Self {
-        let volume = Self(private_dir());
-        let at = volume.path();
-        let at = at.to_str().unwrap();
-        let made = if cfg!(target_os = "macos") {
-            let image = volume.0.path().join("image.dmg");
-            let image = image.to_str().unwrap();
-            let size = format!("{}m", VOLUME_BYTES / MIB);
-            let create = ["create", "-size", &size, "-fs", "HFS+", image];
-            let created = run("hdiutil", &create).await;
-            assert!(created.status.success(), "{created:?}");
-            run(
-                "hdiutil",
-                &["attach", "-nobrowse", "-mountpoint", at, image],
-            )
-            .await
-        } else {
-            let owner = std::os::unix::fs::MetadataExt::uid(&volume.0.path().metadata().unwrap());
-            let options = format!("size={VOLUME_BYTES},mode=700,uid={owner}");
-            let mount = ["-n", "mount", "-t", "tmpfs", "-o", &options, "tmpfs", at];
-            run("sudo", &mount).await
-        };
-        assert!(made.status.success(), "{made:?}");
-        volume
-    }
-
-    fn path(&self) -> std::path::PathBuf {
-        let path = self.0.path().join("volume");
-        std::fs::create_dir_all(&path).unwrap();
-        path
-    }
-}
-
-impl Drop for Volume {
-    fn drop(&mut self) {
-        let at = self.path();
-        let (program, args) = if cfg!(target_os = "macos") {
-            ("hdiutil", ["detach", "-force", "-quiet"])
-        } else {
-            ("sudo", ["-n", "umount", "-l"])
-        };
-        let ended = std::process::Command::new(program)
-            .args(args)
-            .arg(at)
-            .status();
-        assert!(ended.is_ok_and(|status| status.success()) || std::thread::panicking());
+    fn can_find(&self, _: &Blake3Digest) -> bool {
+        true
     }
 }
 
@@ -123,15 +72,6 @@ async fn volume_space(client: &mut RpcClient, root: &[u8]) -> VolumeSpace {
         free_files: next(),
         available_files: next(),
     }
-}
-
-/// Take all the space that is left on the volume.
-fn fill(path: &Path) {
-    let mut file = File::create(path).unwrap();
-    for block in [vec![1; 65_536], vec![1; 512]] {
-        while file.write_all(&block).is_ok() {}
-    }
-    let _ = file.sync_all();
 }
 
 fn space_on(volume: &Path) -> Arc<SpaceVfs> {
@@ -438,4 +378,132 @@ async fn content_that_cannot_be_stored_gives_its_space_back() {
     std::fs::remove_file(other).unwrap();
     assert!(matches!(vfs.store_content(file).await, Ok(Kept::Here)));
     assert_eq!(parts(), 2);
+}
+
+/// Write a file of one chunk, and return how a snapshot stores it.
+async fn small_file(vfs: &SpaceVfs, dir: u64, name: &str) -> FlushedFile {
+    let how = CreateHow3::Unchecked(SAttr3::default());
+    let ino = vfs.create(dir, name, how).await.unwrap().ino;
+    vfs.write(ino, 0, &letters(b'd')).await.unwrap();
+    let blake3 = Blake3Digest::hash(&letters(b'd'));
+    FlushedFile {
+        ino,
+        content_ns: vfs.store().get_inode(ino).unwrap().unwrap().content_ns,
+        payload: InodePayload::SingleChunk { blake3 },
+        manifest: None,
+    }
+}
+
+/// Small changes to the database get the space of flushed files as well.
+#[tokio::test]
+async fn on_a_full_volume_flushed_files_make_room_for_new_names() {
+    if !can_mount() {
+        return;
+    }
+    for kind in ["link", "file", "directory", "symlink"] {
+        let volume = Volume::mounted().await;
+        let vfs = space_on(&volume.path());
+        wait_for_reserve(&volume.path()).await;
+        let dev = vfs.lookup_rel_path("ws/dev").unwrap().unwrap();
+        let mut flushed = Vec::new();
+        for index in 0..400 {
+            flushed.push(small_file(&vfs, dev, &format!("flushed-{index}")).await);
+        }
+        let workspace = WorkspaceName::new("dev").unwrap();
+        let chunk = Blake3Digest::hash(&letters(b'd'));
+        vfs.carry_chunks(&workspace, Arc::new([chunk].into()));
+        fill(&volume.path().join("other"));
+
+        let (ino, attributes) = (flushed[0].ino, SAttr3::default());
+        let change = || async {
+            match kind {
+                "link" => vfs.link(ino, dev, kind).err().map(|err| err.0),
+                "file" => {
+                    let how = CreateHow3::Unchecked(attributes);
+                    vfs.create(dev, kind, how).await.err().map(|err| err.0)
+                }
+                "directory" => vfs.mkdir(dev, kind, attributes).err().map(|err| err.0),
+                _ => {
+                    let made = vfs.symlink(dev, kind, "target", attributes);
+                    made.err().map(|err| err.0)
+                }
+            }
+        };
+        assert_eq!(change().await, Some(NfsStat3::NoSpc), "{kind}");
+        vfs.record_flushed(&flushed).unwrap();
+        assert_eq!(change().await, None, "{kind}");
+        assert!(vfs.lookup(dev, kind).is_ok());
+    }
+}
+
+/// Flushed files make room for new edits, the ones that were changed first before the others.
+/// What is kept for a snapshot under way comes next. Edits that are not flushed stay.
+#[tokio::test]
+async fn on_a_full_volume_flushed_files_make_room_for_edits() {
+    if !can_mount() {
+        return;
+    }
+    let volume = Volume::mounted().await;
+    let vfs = space_on(&volume.path());
+    wait_for_reserve(&volume.path()).await;
+    let dev = vfs.lookup_rel_path("ws/dev").unwrap().unwrap();
+    let mut flushed = Vec::new();
+    for index in 0..200 {
+        flushed.push(small_file(&vfs, dev, &format!("flushed-{index}")).await);
+    }
+    let with_extents = || {
+        let inodes = flushed.iter().map(|file| vfs.store().get_inode(file.ino));
+        let kept: Vec<bool> = inodes
+            .map(|inode| inode.unwrap().unwrap().has_extents)
+            .collect();
+        assert!(kept.is_sorted(), "the oldest go first");
+        kept.into_iter().filter(|kept| *kept).count()
+    };
+    let mib = |count: usize, byte: u8| vec![byte; count * 1024 * 1024];
+    let how = CreateHow3::Unchecked(SAttr3::default());
+    let large = vfs.create(dev, "large", how).await.unwrap().ino;
+    let mut end = 0;
+    let refused = loop {
+        match vfs.write(large, end, &mib(1, 1)).await {
+            Ok(_) => end += MIB,
+            Err(refused) => break refused,
+        }
+        assert!(end < VOLUME_BYTES);
+    };
+    assert_eq!((refused.0, with_extents()), (NfsStat3::NoSpc, 200));
+
+    let workspace = WorkspaceName::new("dev").unwrap();
+    let chunk = Blake3Digest::hash(&letters(b'd'));
+    vfs.carry_chunks(&workspace, Arc::new([chunk].into()));
+    vfs.record_flushed(&flushed).unwrap();
+    // One batch of 64 files is not enough for this, and two are.
+    let begun = vfs.begin_capture(&workspace).unwrap();
+    vfs.write(large, end, &mib(6, 2)).await.unwrap();
+    assert_eq!(vfs.store().pinned_extents(), 0, "it would keep all of them");
+    drop(begun);
+    assert_eq!(with_extents(), 200 - 2 * 64);
+    for file in [&flushed[0], &flushed[199]] {
+        let read = vfs.read(file.ino, 0, 60_000).await.unwrap().data;
+        assert_eq!(read, letters(b'd'));
+    }
+
+    // A snapshot keeps what the file was, until somebody needs the space.
+    let capture = vfs.begin_capture(&workspace).unwrap();
+    capture.pin.narrow([large].into());
+    vfs.write(large, 0, &mib(3, 3)).await.unwrap();
+    assert_eq!(vfs.store().pinned_extents(), 3 * 16);
+    while vfs.store().pinned_extents() > 0 {
+        vfs.write(large, end + 6 * MIB, &mib(2, 4)).await.unwrap();
+        end += 2 * MIB;
+        assert!(end < VOLUME_BYTES);
+    }
+    assert_eq!(with_extents(), 0, "flushed files go before");
+    drop(capture);
+    for (offset, byte) in [(0, 3), (3 * MIB, 1), (end + 5 * MIB, 4)] {
+        let read = vfs.read(large, offset, 1024 * 1024).await.unwrap().data;
+        assert!(read == mib(1, byte), "{offset}");
+    }
+    // Now there is nothing left to give up.
+    let full = vfs.write(large, end + 6 * MIB, &mib(8, 5)).await;
+    assert_eq!(full.unwrap_err().0, NfsStat3::NoSpc);
 }

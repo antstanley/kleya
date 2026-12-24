@@ -709,6 +709,13 @@ pub enum SpaceWsCommand {
         #[arg(long)]
         takeover: bool,
     },
+    /// Store every edit made in a leased workspace now, and wait until that is confirmed
+    Flush {
+        /// Space handle
+        name: String,
+        /// Workspace handle
+        ws: String,
+    },
     /// Gracefully flush and release a leased workspace
     Release {
         /// Space handle

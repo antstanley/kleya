@@ -1,13 +1,19 @@
 //! Virtual filesystem engine enforcing `kleya-space` four-slice rules, `CREATE3 EXCLUSIVE`
 //! idempotency, exact `wcc_data`, virtual `allowed_signers`, and cold-chunk hydration.
 
+mod capture;
+mod edit_times;
 mod keep;
 mod links;
 mod marks;
+mod reclaim;
 
 pub use {
+    capture::{Capture, HeldFile},
+    edit_times::EditTimes,
     keep::{Kept, RemoteFile},
     marks::UnflushedContent,
+    reclaim::{FlushedFile, Reclaimed},
 };
 
 use crate::{
@@ -222,6 +228,8 @@ pub struct SpaceVfs {
     /// Serializes metadata mutations so `wcc_data` pre/post snapshots are exact. It is taken after
     /// the lock of an inode and never held across an await.
     meta_lock: Mutex<()>,
+    edit_clock: edit_times::EditClock,
+    reclaim: reclaim::Reclaim,
 }
 
 impl SpaceVfs {
@@ -252,6 +260,8 @@ impl SpaceVfs {
             mount_root: RwLock::new(None),
             inode_locks: InodeLocks::default(),
             meta_lock: Mutex::new(()),
+            edit_clock: edit_times::EditClock::default(),
+            reclaim: reclaim::Reclaim::default(),
         };
         vfs.ensure_skeleton()?;
         vfs.rebuild_parent_map()?;
@@ -551,6 +561,7 @@ impl SpaceVfs {
         let mut stack = vec![ROOT_INO];
         let mut map = BTreeMap::new();
         let mut extras: BTreeMap<u64, Vec<(u64, String)>> = BTreeMap::new();
+        let mut flushed = BTreeMap::new();
         while let Some(dir_ino) = stack.pop() {
             let entries = self.store.get_dirents(dir_ino)?;
             for (name, child_ino) in entries {
@@ -562,6 +573,8 @@ impl SpaceVfs {
                     }
                     if child.ftype == FType3::Dir {
                         stack.push(child_ino);
+                    } else if child.is_flushed() {
+                        flushed.insert(child_ino, child.ctime_ns);
                     }
                 }
             }
@@ -572,6 +585,7 @@ impl SpaceVfs {
         if let Ok(mut ex) = self.extra_links.write() {
             *ex = extras;
         }
+        self.reclaim.replace_flushed(flushed);
         Ok(())
     }
 
@@ -892,7 +906,7 @@ impl SpaceVfs {
             let Ok(Some(sib)) = self.store.get_inode(sibling_ino) else {
                 continue;
             };
-            if sib.has_upper_extents {
+            if sib.has_extents {
                 continue;
             }
             if let Some(InodePayload::SingleChunk { blake3 }) = sib.remote_payload {
@@ -983,45 +997,20 @@ impl SpaceVfs {
             });
         }
 
-        if inode.has_upper_extents || inode.remote_payload.is_none() {
-            return self.read_local(&inode, offset, count);
-        }
-        self.read_ahead(&inode, offset, count as usize);
-        let data = self
-            .read_remote_payload(&inode, offset, count as usize)
-            .await
-            .map_err(|e| (e, Some(attr)))?;
+        let read = self.store.read_local(ino, offset, count as usize);
+        let read = read.map_err(|_| (NfsStat3::Io, Some(attr)))?;
+        let (inode, local) = read.ok_or((NfsStat3::Stale, None))?;
+        let attr = inode.to_fattr3();
+        let data = if let Some(data) = local {
+            data
+        } else {
+            self.read_ahead(&inode, offset, count as usize);
+            self.read_remote_payload(&inode, offset, count as usize)
+                .await
+                .map_err(|e| (e, Some(attr)))?
+        };
         let eof = offset.saturating_add(data.len() as u64) >= inode.size;
         Ok(ReadResult { attr, data, eof })
-    }
-
-    /// Read from the extents of a file at an `offset` within it.
-    fn read_local(
-        &self,
-        inode: &StoredInode,
-        offset: u64,
-        count: u32,
-    ) -> std::result::Result<ReadResult, (NfsStat3, Option<FAttr3>)> {
-        assert!(offset < inode.size);
-        let mut data = self
-            .store
-            .read_upper_range(inode.ino, offset, count as usize, inode.size)
-            .map_err(|_| (NfsStat3::Io, Some(inode.to_fattr3())))?;
-        // Extents that were deleted meanwhile, because the file was removed or got shorter, have
-        // been read as zeros.
-        let now = self
-            .store
-            .get_inode(inode.ino)
-            .map_err(|_| (NfsStat3::Io, None))?
-            .ok_or((NfsStat3::Stale, None))?;
-        let size = now.size.min(inode.size);
-        let left = usize::try_from(size.saturating_sub(offset)).unwrap_or(usize::MAX);
-        data.truncate(left);
-        Ok(ReadResult {
-            attr: now.to_fattr3(),
-            eof: offset.saturating_add(data.len() as u64) >= now.size,
-            data,
-        })
     }
 
     async fn read_remote_payload(
@@ -1212,6 +1201,20 @@ impl SpaceVfs {
         offset: u64,
         data: &[u8],
     ) -> std::result::Result<WriteResult, (NfsStat3, WccData)> {
+        match self.write_once(ino, offset, data).await {
+            Err((NfsStat3::NoSpc, _)) if self.reclaim_at_once(data.len() as u64, Some(ino)) => {
+                self.write_once(ino, offset, data).await
+            }
+            done => done,
+        }
+    }
+
+    async fn write_once(
+        &self,
+        ino: u64,
+        offset: u64,
+        data: &[u8],
+    ) -> std::result::Result<WriteResult, (NfsStat3, WccData)> {
         if ino == VIRTUAL_ALLOWED_SIGNERS_INO {
             let attr = self.virtual_allowed_signers_attr();
             return Err((
@@ -1258,11 +1261,10 @@ impl SpaceVfs {
         if written_len > 0 && end_off > current.size {
             current.size = end_off;
         }
-        current.has_upper_extents = true;
         let now = self.store.next_monotonic_ns();
+        current.change_content(now);
         current.mtime_ns = now;
         current.ctime_ns = now;
-        current.content_ns = now;
         tx.put_inode(&current)
             .and_then(|()| self.commit_edit(tx, &names))
             .map_err(|err| (change_failed(&err), err_wcc))?;
@@ -1323,6 +1325,20 @@ impl SpaceVfs {
         sattr: SAttr3,
         guard_ctime: Option<crate::proto::NfsTime3>,
     ) -> std::result::Result<WccData, (NfsStat3, WccData)> {
+        match self.setattr_once(ino, sattr, guard_ctime).await {
+            Err((NfsStat3::NoSpc, _)) if self.reclaim_at_once(1, Some(ino)) => {
+                self.setattr_once(ino, sattr, guard_ctime).await
+            }
+            done => done,
+        }
+    }
+
+    async fn setattr_once(
+        &self,
+        ino: u64,
+        sattr: SAttr3,
+        guard_ctime: Option<crate::proto::NfsTime3>,
+    ) -> std::result::Result<WccData, (NfsStat3, WccData)> {
         if ino == VIRTUAL_ALLOWED_SIGNERS_INO {
             let attr = self.virtual_allowed_signers_attr();
             return Err((
@@ -1362,9 +1378,8 @@ impl SpaceVfs {
         if let Some(new_size) = sattr.size {
             Self::cut_extents(&mut tx, &current, new_size).map_err(|stat| (stat, err_wcc))?;
             current.size = new_size;
-            current.has_upper_extents = true;
+            current.change_content(now);
             current.mtime_ns = now;
-            current.content_ns = now;
         }
         if let Some(at) = sattr.atime {
             current.atime_ns = at.map_or(now, crate::proto::NfsTime3::to_nanos);
@@ -1438,6 +1453,20 @@ impl SpaceVfs {
 
     /// `NFSPROC3_CREATE` with idempotent `CREATE3 EXCLUSIVE` (`createverf3`) support.
     pub async fn create(
+        &self,
+        dir_ino: u64,
+        name: &str,
+        how: CreateHow3,
+    ) -> std::result::Result<CreatedEntry, (NfsStat3, WccData)> {
+        match self.create_once(dir_ino, name, how).await {
+            Err((NfsStat3::NoSpc, _)) if self.reclaim_at_once(1, None) => {
+                self.create_once(dir_ino, name, how).await
+            }
+            done => done,
+        }
+    }
+
+    async fn create_once(
         &self,
         dir_ino: u64,
         name: &str,
@@ -1554,8 +1583,7 @@ impl SpaceVfs {
                 .map_err(|err| change_failed(&err))?;
             Self::cut_extents(&mut tx, &existing, new_size)?;
             existing.size = new_size;
-            existing.has_upper_extents = true;
-            existing.content_ns = now;
+            existing.change_content(now);
         }
         if let Some(mode) = sattr.mode {
             existing.mode = mode & MODE_MASK;
@@ -1598,8 +1626,7 @@ impl SpaceVfs {
         let mut new_inode = self.new_inode(new_ino, FType3::Reg, mode, now);
         new_inode.size = size;
         new_inode.createverf = verf;
-        new_inode.has_upper_extents = true;
-        new_inode.content_ns = now;
+        new_inode.change_content(now);
         dir.mtime_ns = now;
         dir.ctime_ns = now;
         self.commit_new(tx, &new_inode, &dir, entries, name)
@@ -1615,8 +1642,22 @@ impl SpaceVfs {
     }
 
     /// `NFSPROC3_MKDIR`
-    #[allow(clippy::too_many_lines)]
     pub fn mkdir(
+        &self,
+        dir_ino: u64,
+        name: &str,
+        sattr: SAttr3,
+    ) -> std::result::Result<CreatedEntry, (NfsStat3, WccData)> {
+        match self.mkdir_once(dir_ino, name, sattr) {
+            Err((NfsStat3::NoSpc, _)) if self.reclaim_at_once(1, None) => {
+                self.mkdir_once(dir_ino, name, sattr)
+            }
+            done => done,
+        }
+    }
+
+    #[allow(clippy::too_many_lines)]
+    fn mkdir_once(
         &self,
         dir_ino: u64,
         name: &str,
@@ -1682,8 +1723,23 @@ impl SpaceVfs {
     }
 
     /// `NFSPROC3_SYMLINK`
-    #[allow(clippy::too_many_lines)]
     pub fn symlink(
+        &self,
+        dir_ino: u64,
+        name: &str,
+        target: &str,
+        sattr: SAttr3,
+    ) -> std::result::Result<CreatedEntry, (NfsStat3, WccData)> {
+        match self.symlink_once(dir_ino, name, target, sattr) {
+            Err((NfsStat3::NoSpc, _)) if self.reclaim_at_once(1, None) => {
+                self.symlink_once(dir_ino, name, target, sattr)
+            }
+            done => done,
+        }
+    }
+
+    #[allow(clippy::too_many_lines)]
+    fn symlink_once(
         &self,
         dir_ino: u64,
         name: &str,
@@ -2101,6 +2157,21 @@ impl SpaceVfs {
     /// `NFSPROC3_LINK` (hard links used natively by `git`).
     #[allow(clippy::result_large_err)]
     pub fn link(
+        &self,
+        file_ino: u64,
+        dir_ino: u64,
+        name: &str,
+    ) -> std::result::Result<(FAttr3, WccData), (NfsStat3, Option<FAttr3>, WccData)> {
+        match self.link_once(file_ino, dir_ino, name) {
+            Err((NfsStat3::NoSpc, _, _)) if self.reclaim_at_once(1, None) => {
+                self.link_once(file_ino, dir_ino, name)
+            }
+            done => done,
+        }
+    }
+
+    #[allow(clippy::result_large_err)]
+    fn link_once(
         &self,
         file_ino: u64,
         dir_ino: u64,

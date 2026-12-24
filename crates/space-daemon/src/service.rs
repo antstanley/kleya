@@ -20,10 +20,7 @@ use crate::{
     records::{
         put_sealed, read_commit_object, verify_commit_object, CommitRecords, S3CommitRecords,
     },
-    snapshot_sync::{
-        build_and_upload_workspace_snapshot, empty_workspace_digest, UploadedSnapshot,
-        WorkspaceFlushParams,
-    },
+    snapshot_sync::empty_workspace_digest,
     sources::MeshHydrator,
     store_time::{SigningTime, StoreClock},
 };
@@ -37,12 +34,11 @@ use space_core::{
         sign_commit_sshsig_and_attest, sign_peer_presence, AttachSubkeys, HybridSigningKeyPair,
         MlKem768KeyPair, SpaceDomainKeys,
     },
-    leases::{FlushOutcome, FlushStart, HeldLease},
-    limits::FLUSH_COMMIT_ATTEMPTS_MAX,
+    leases::HeldLease,
     model::{
         worker::validate_rev, AuthorIdentity, Blake3Digest, CommitAttestation, CommitSigningCert,
         CommitVcs, ControlFrame, HydrationStatus, IrohEndpointId, KeyId, LeaseMode,
-        SealedCredentials, SliceKind, SpaceConfig, SpaceGrant, SpaceIpcErrorCode, SpaceIpcRequest,
+        SealedCredentials, SpaceConfig, SpaceGrant, SpaceIpcErrorCode, SpaceIpcRequest,
         SpaceIpcResponse, SpaceName, WorkspaceName,
     },
     ports::{Clock, Moment, ObjectStore, PutCondition},
@@ -147,18 +143,21 @@ pub(crate) async fn build_object_store(
 mod access;
 mod attach;
 mod durable;
+mod flush;
+mod flusher;
 mod heartbeat;
 mod keep;
+mod release;
 mod state;
 mod takeover;
 mod teardown;
+mod turns;
 
 use access::AccessAttempts;
 use attach::AttachRequest;
-use durable::{error_text, put_carry};
-use keep::Leaving;
 use state::{not_attached, AttachedSpace, DaemonState, SpaceState};
 use teardown::Teardown;
+use turns::Flushes;
 
 /// Configuration for launching a [`SpaceDaemon`].
 pub struct DaemonOptions {
@@ -183,6 +182,9 @@ pub struct DaemonOptions {
     /// Check leases only when [`SpaceDaemon::heartbeat`] is called (used by integration tests that
     /// decide on the order of all requests).
     pub heartbeats_on_request: bool,
+    /// Whether workspaces are flushed without being asked to. A test that decides about each flush
+    /// itself turns this off.
+    pub flushes_in_background: bool,
 }
 
 #[derive(Deserialize)]
@@ -226,13 +228,15 @@ struct ActiveLease {
     seq: u64,
     /// Chunks that the next flush may name without uploading them. Every one of them is in the
     /// snapshot that `held` names, so garbage collection keeps them for as long as `held` counts.
-    carry: BTreeSet<Blake3Digest>,
+    carry: Arc<BTreeSet<Blake3Digest>>,
     /// Snapshot last known to be complete. The next one names it as its parent, which keeps it
     /// stored for hosts that are still working from it.
     confirmed: Blake3Digest,
     /// A moment at which the stored lease was this host's, or [`Moment::LONG_AGO`]. Heartbeats
     /// note later ones in the [`LeaseWatch`] only.
     checked: Moment,
+    /// Root of its tree. A flush of the same tree uploads nothing.
+    confirmed_tree: Option<Blake3Digest>,
     /// When this host last confirmed a flush.
     last_flush_at: Option<u64>,
     /// Why the last flush failed, unless one has succeeded since.
@@ -243,15 +247,8 @@ struct ActiveLease {
     commit_signer: Option<CommitSigner>,
 }
 
-/// Snapshot of a workspace that is uploaded, but that no record names yet.
-struct Capture {
-    start: FlushStart,
-    /// Every edit until this change time is in it.
-    until_ns: u64,
-    snapshot: UploadedSnapshot,
-}
-
 /// Record this daemon signed itself, with the time by which it is judged here.
+#[derive(Clone)]
 struct OwnRecord<T> {
     record: T,
     time: RecordTime,
@@ -263,15 +260,6 @@ struct PresenceOf<'a> {
     keys: &'a SpaceDomainKeys,
     grant: &'a SpaceGrant,
     leased_workspaces: Vec<WorkspaceName>,
-}
-
-/// Result of one attempt to flush a workspace.
-enum FlushAttempt {
-    /// The snapshot is committed, and nothing it needs can be collected.
-    Confirmed(Blake3Digest),
-    /// The commit is not certain to last, or did not take place, for the given reason. The next
-    /// attempt starts with new objects.
-    Repeat(String),
 }
 
 struct CombinedCommitRecords<'a> {
@@ -339,6 +327,10 @@ pub struct SpaceDaemon {
     store_clock: Arc<StoreClock>,
     /// Where the local store is or will be.
     store_dir: StoreDir,
+    /// Flushes under way. Their turns come before `state`.
+    flushes: Flushes,
+    /// Held for a whole teardown, which locks `state` only at times.
+    teardown: Mutex<()>,
     state: Mutex<DaemonState>,
 }
 
@@ -376,6 +368,8 @@ impl SpaceDaemon {
             hydrator,
             access,
             store_clock: Arc::new(StoreClock::default()),
+            flushes: Flushes::default(),
+            teardown: Mutex::new(()),
             state: Mutex::new(DaemonState::default()),
         }))
     }
@@ -454,24 +448,14 @@ impl SpaceDaemon {
         *kem = None;
     }
 
-    /// Causally flush `ws/<workspace>` (`.spack` → `.snap` → `WorkspaceLease` `If-Match`),
-    /// fencing and quarantining orphaned local edits to `ws/.quarantine/<ws>@epoch-<old>/`
-    /// if S3 returns HTTP `412 Precondition Failed`.
-    pub async fn flush_workspace(&self, workspace: &WorkspaceName) -> Result<Blake3Digest> {
-        self.evict_ended_grant_if_needed().await;
-        let mut guard = self.state.lock().await;
-        let attached = guard.attached_mut(&self.options.space, self.options.clock.now_unix())?;
-        self.flush_workspace_locked(attached, workspace).await
-    }
-
     /// Publish a chunk into the encrypted local cache so peers can fetch it.
     pub fn publish_chunk(&self, bytes: &[u8]) -> Result<Blake3Digest> {
         self.content.publish_chunk(bytes)
     }
 
     /// Retain a sealed `.snap` payload for peer `FETCH_SNAPSHOT` streams.
-    pub fn publish_snapshot(&self, bytes: Vec<u8>) -> Result<Blake3Digest> {
-        self.content.publish_snapshot(bytes)
+    pub fn publish_snapshot(&self, workspace: &WorkspaceName, bytes: Vec<u8>) -> Blake3Digest {
+        self.content.publish_snapshot(workspace, bytes)
     }
 
     /// Dial a peer over `kleyad` and complete the inner post-quantum handshake.
@@ -524,7 +508,8 @@ impl SpaceDaemon {
 
     async fn dispatch_ipc(&self, req: SpaceIpcRequest) -> Result<SpaceIpcResponse> {
         // A refresh reads before it waits for the state, and then suspends the Space itself. Who
-        // asks for the state of a lease is not to wait for a flush, which holds that of the Space.
+        // asks for the state of a lease is not to wait for the state of the Space, which can be
+        // locked while the store is slow to answer.
         if !matches!(
             req,
             SpaceIpcRequest::RefreshAccess { .. } | SpaceIpcRequest::WsLease { .. }
@@ -578,6 +563,7 @@ impl SpaceDaemon {
                 ..
             } => self.handle_ws_attach(workspace, mode, takeover).await,
             SpaceIpcRequest::WsRelease { workspace, .. } => self.handle_ws_release(workspace).await,
+            SpaceIpcRequest::WsFlush { workspace, .. } => self.handle_ws_flush(&workspace).await,
             SpaceIpcRequest::ExecEnv { workspace, .. } => self.handle_exec_env(&workspace).await,
             SpaceIpcRequest::SignCommit {
                 workspace,
@@ -712,9 +698,11 @@ impl SpaceDaemon {
     async fn try_upload_attestations(&self, attached: &mut AttachedSpace) -> Result<()> {
         let now = self.options.clock.now_unix();
         let keys = attached.current_subkeys(now)?.domain_keys.clone();
-        let own = &mut attached.attestations_by_payload;
+        let own = &attached.attestations_by_payload;
         let discard = |payload: &Blake3Digest| {
-            own.remove(payload);
+            own.lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .remove(payload);
         };
         upload_journal(
             attached.store.as_ref(),
@@ -744,7 +732,7 @@ impl SpaceDaemon {
             SpaceState::Detached => return self.retained_status(),
         };
         let mut durability = match &state.space {
-            SpaceState::Attached(space) => Some(space.durability()?),
+            SpaceState::Attached(space) => Some(space.durability(&self.flushes.flushing())?),
             SpaceState::Suspended(space) => space.durability.clone(),
             SpaceState::Detached => None,
         };
@@ -799,195 +787,6 @@ impl SpaceDaemon {
         })
     }
 
-    /// Commit the current tree of `workspace`, and keep the reason if that fails.
-    async fn flush_workspace_locked(
-        &self,
-        attached: &mut AttachedSpace,
-        workspace: &WorkspaceName,
-    ) -> Result<Blake3Digest> {
-        let flushed = self.flush_held(attached, workspace).await;
-        if let Some(active) = attached.leases.get_mut(workspace) {
-            active.last_error = flushed.as_ref().err().map(error_text);
-        }
-        flushed
-    }
-
-    /// Commit the current tree of `workspace` and confirm the commit, as "Flush" in
-    /// `03-sparse-storage-and-s3.md` specifies.
-    async fn flush_held(
-        &self,
-        attached: &mut AttachedSpace,
-        workspace: &WorkspaceName,
-    ) -> Result<Blake3Digest> {
-        attached.active_lease(workspace)?;
-        self.prepare_write(attached).await?;
-        if !attached.grant.allows_workspace_write(workspace) {
-            return Err(SpaceError::Unauthorized {
-                reason: format!(
-                    "SpaceGrant does not permit flushing workspace '{workspace}', whose edits \
-                     are kept until a grant does"
-                ),
-            });
-        }
-        attached.verify_grant(self.options.clock.now_unix())?;
-        // Nothing is uploaded over a bucket that has gone back to an older lease.
-        let held = &attached.active_lease(workspace)?.held;
-        if held.is_signed_by(self.member_signer.public_key()) {
-            let manager = attached.lease_manager(&attached.subkeys);
-            let current = manager.check_held(held).await?;
-            self.go_on_from(attached, workspace, current).await?;
-        } else {
-            // If another host has the workspace, the update below finds that out as well.
-            self.take_up_lease(attached, workspace).await?;
-        }
-        // Commits must be verifiable by the time others see them.
-        self.upload_attestations(attached).await?;
-
-        let mut last_reason = String::new();
-        for attempt in 1..=FLUSH_COMMIT_ATTEMPTS_MAX {
-            // Each attempt uses the keys and revocations that are current when it starts.
-            self.prepare_write(attached).await?;
-            let now = self.options.clock.now_unix();
-            let subkeys = attached.current_subkeys(now)?.clone();
-            let reason = match self.try_flush(attached, &subkeys, workspace).await {
-                Ok(FlushAttempt::Confirmed(snapshot)) => return Ok(snapshot),
-                Ok(FlushAttempt::Repeat(reason)) => reason,
-                // The keys of an object may have come with a record that is not read yet.
-                Err(err @ (SpaceError::AccessChanged | SpaceError::UnknownKeyId { .. })) => {
-                    err.to_string()
-                }
-                Err(err) => return Err(err),
-            };
-            warn!(%workspace, attempt, %reason, "flush has to be repeated");
-            last_reason = reason;
-        }
-        Err(SpaceError::FlushIncomplete {
-            workspace: workspace.clone(),
-            reason: format!("not confirmed in {FLUSH_COMMIT_ATTEMPTS_MAX} attempts: {last_reason}"),
-        })
-    }
-
-    /// Build, upload and commit one snapshot with new objects, and confirm that it will last.
-    async fn try_flush(
-        &self,
-        attached: &mut AttachedSpace,
-        subkeys: &AttachSubkeys,
-        workspace: &WorkspaceName,
-    ) -> Result<FlushAttempt> {
-        let capture = self.capture(attached, subkeys, workspace).await?;
-        let named = capture.snapshot.bundle.chunk_digests();
-        self.keep_content(attached, workspace, Leaving::Snapshot(&named))
-            .await?;
-        crash_point();
-        // Whether or not the update takes effect, the snapshot that is then current holds these.
-        let active = attached.active_lease_mut(workspace)?;
-        active.carry.retain(|digest| named.contains(digest));
-        let epoch = active.held.lease().epoch;
-        active.held.note(epoch, self.member_signer.public_key());
-        attached.save(|tx| put_carry(tx, workspace, &attached.active_lease(workspace)?.carry))?;
-        crash_point();
-
-        let grant = Some(attached.grant.clone());
-        let asked = self.options.clock.moment();
-        let active = attached.active_lease(workspace)?;
-        let digest = capture.snapshot.digest;
-        let outcome = attached
-            .lease_manager(subkeys)
-            .recording_mode(active.mode)
-            .flush(
-                &self.member_signer,
-                grant,
-                &active.held,
-                digest,
-                &capture.start,
-            )
-            .await?;
-        crash_point();
-        match outcome {
-            FlushOutcome::Flushed { lease } => {
-                let active = attached.active_lease_mut(workspace)?;
-                active.held.go_on_from((*lease).clone());
-                attached.note_checked(workspace, asked);
-                let manager = attached.lease_manager(subkeys);
-                let updated_at = lease.lease().updated_at;
-                let objects = &capture.snapshot.objects;
-                let confirmed = manager.confirm(&capture.start, updated_at, objects).await;
-                if let Err(err) = confirmed.and_then(|()| self.check_same_access(attached)) {
-                    return Ok(FlushAttempt::Repeat(err.to_string()));
-                }
-                crash_point();
-                manager.save_mark(&lease);
-                self.record_confirmed_snapshot(attached, &lease, named, capture.until_ns)
-                    .await?;
-                Ok(FlushAttempt::Confirmed(digest))
-            }
-            FlushOutcome::OwnUpdate { lease } => {
-                self.go_on_from(attached, workspace, *lease).await?;
-                Ok(FlushAttempt::Repeat(
-                    "an earlier update of the lease had taken effect".into(),
-                ))
-            }
-            FlushOutcome::OwnRelease { lease } => {
-                self.reattach(attached, workspace, &lease).await?;
-                Ok(FlushAttempt::Repeat(
-                    "an earlier release of the lease had taken effect".into(),
-                ))
-            }
-            FlushOutcome::Taken { winning_lease } => {
-                self.fence(attached, subkeys, workspace, &winning_lease, capture)
-                    .await
-            }
-        }
-    }
-
-    /// Store a snapshot of `workspace` with every edit made until now.
-    async fn capture(
-        &self,
-        attached: &mut AttachedSpace,
-        subkeys: &AttachSubkeys,
-        workspace: &WorkspaceName,
-    ) -> Result<Capture> {
-        let start = FlushStart::sample(attached.store.as_ref(), &attached.known, workspace).await?;
-        let active = attached.active_lease_mut(workspace)?;
-        active.seq = active.seq.saturating_add(1);
-        let until_ns = attached.vfs.begin_capture(workspace)?;
-        let snapshot = self.upload_snapshot(attached, subkeys, workspace).await?;
-        crash_point();
-        Ok(Capture {
-            start,
-            until_ns,
-            snapshot,
-        })
-    }
-
-    async fn upload_snapshot(
-        &self,
-        attached: &AttachedSpace,
-        subkeys: &AttachSubkeys,
-        workspace: &WorkspaceName,
-    ) -> Result<UploadedSnapshot> {
-        let active = attached.active_lease(workspace)?;
-        let confirmed = active.confirmed;
-        build_and_upload_workspace_snapshot(WorkspaceFlushParams {
-            vfs: &attached.vfs,
-            store: attached.store.as_ref(),
-            packlet_index: &self.packlet_index,
-            carry: &active.carry,
-            content: &self.content,
-            signer: &self.member_signer,
-            grant: &attached.grant,
-            access: &attached.known,
-            keys: &subkeys.domain_keys,
-            space_id: attached.config.space_id,
-            held: active.held.accepted(),
-            seq: active.seq,
-            parent_snapshot: (confirmed != empty_workspace_digest()).then_some(confirmed),
-            host_endpoint: attached.host_endpoint,
-            ignore: attached.ignore.clone(),
-        })
-        .await
-    }
-
     /// Hold `lease`, which this daemon has stored itself. A new epoch needs a new certificate.
     async fn go_on_from(
         &self,
@@ -1015,104 +814,30 @@ impl SpaceDaemon {
         Ok(())
     }
 
-    /// Note a confirmed commit, and announce it to peers.
-    async fn record_confirmed_snapshot(
-        &self,
-        attached: &mut AttachedSpace,
-        flushed: &AcceptedLease,
-        named: BTreeSet<Blake3Digest>,
-        until_ns: u64,
-    ) -> Result<()> {
-        let (lease, now) = (flushed.lease(), self.options.clock.now_unix());
-        let active = attached.active_lease_mut(&lease.workspace)?;
-        assert_eq!(active.held.accepted(), flushed);
-        active.carry = named;
-        active.confirmed = lease.root_snapshot;
-        active.last_flush_at = Some(now);
-        attached.save(|tx| {
-            put_carry(
-                tx,
-                &lease.workspace,
-                &attached.active_lease(&lease.workspace)?.carry,
-            )?;
-            tx.update_edits(|edits| {
-                edits.confirm(&lease.workspace, until_ns);
-                true
-            })
-        })?;
-        crash_point();
-        let active = attached.active_lease(&lease.workspace)?;
-        let announcement = ControlFrame::AnnounceSnapshot {
-            slice: SliceKind::LeasedWorkspace,
-            workspace: Some(lease.workspace.clone()),
-            epoch: lease.epoch,
-            seq: active.seq,
-            snapshot_b3: lease.root_snapshot,
-            inline_small_tree: None,
-        };
-        let _ = self.mesh.announce(&announcement).await;
-        Ok(())
-    }
-
-    /// Flush and release a workspace. No edit is accepted meanwhile, because nobody would store
-    /// it. If this fails, the workspace can be edited again.
-    async fn release_workspace_locked(
-        &self,
-        attached: &mut AttachedSpace,
-        workspace: &WorkspaceName,
-    ) -> Result<()> {
-        attached.active_lease(workspace)?;
-        self.write_back_mounted(attached).await?;
-        // The next attach replaces the tree, so no edit may be made that the flush has missed.
-        attached.vfs.release_workspace_lease(workspace);
-        let released = match self.flush_workspace_locked(attached, workspace).await {
-            Ok(snapshot) => self.release_flushed(attached, workspace, snapshot).await,
-            Err(err) => Err(err),
-        };
-        attached.let_edit(workspace)?;
-        released
-    }
-
-    /// Release a workspace whose current tree is stored as `final_snapshot`.
-    async fn release_flushed(
-        &self,
-        attached: &mut AttachedSpace,
-        workspace: &WorkspaceName,
-        final_snapshot: Blake3Digest,
-    ) -> Result<()> {
-        self.keep_content(attached, workspace, Leaving::Workspace)
-            .await?;
-        crash_point();
-        let (mut attempts, signer) = (AccessAttempts::default(), &self.member_signer);
-        loop {
-            let now = self.options.clock.now_unix();
-            let manager = attached.lease_manager(attached.current_subkeys(now)?);
-            let (grant, holder) = (Some(attached.grant.clone()), attached.host_endpoint);
-            let released = manager.release(signer, grant, workspace, holder, final_snapshot);
-            match released.await {
-                Err(err) if attempts.may_repeat(&err) => self.prepare_write(attached).await?,
-                Err(err) => return Err(err),
-                Ok(_) => break,
-            }
-        }
-        crash_point();
-        attached.forget_workspace(workspace)?;
-        crash_point();
-        Ok(())
-    }
-
     async fn handle_ws_attach(
         &self,
         workspace: WorkspaceName,
         mode: Option<LeaseMode>,
         takeover: bool,
     ) -> Result<SpaceIpcResponse> {
-        let mut guard = self.state.lock().await;
-        let attached = guard.attached_mut(&self.options.space, self.options.clock.now_unix())?;
-        let mode = mode.or(attached.lease_mode);
-        self.attach_workspace_locked(attached, workspace, mode, takeover)
-            .await?;
-        self.publish_peer_presence(attached).await;
+        let of_space = self.lock_attached().await?.lease_mode;
+        let attached = self.attach_workspace(workspace, mode.or(of_space), takeover);
+        let mut attached = attached.await?;
+        self.publish_peer_presence(&mut attached).await;
+        drop(attached);
+        self.flushes.wanted.notify_one();
+        Ok(SpaceIpcResponse::Ok)
+    }
+
+    /// Store every edit that programs have made in a workspace before this.
+    async fn handle_ws_flush(&self, workspace: &WorkspaceName) -> Result<SpaceIpcResponse> {
+        let mounted_at = {
+            let attached = self.lock_attached().await?;
+            attached.active_lease(workspace)?;
+            attached.mounted_at()
+        };
+        self.write_back_mounted(mounted_at.as_deref()).await?;
+        self.flush_workspace(workspace).await?;
         Ok(SpaceIpcResponse::Ok)
     }
 
@@ -1284,14 +1009,6 @@ impl SpaceDaemon {
         }
     }
 
-    async fn handle_ws_release(&self, workspace: WorkspaceName) -> Result<SpaceIpcResponse> {
-        let mut guard = self.state.lock().await;
-        let attached = guard.attached_mut(&self.options.space, self.options.clock.now_unix())?;
-        self.release_workspace_locked(attached, &workspace).await?;
-        self.publish_peer_presence(attached).await;
-        Ok(SpaceIpcResponse::Ok)
-    }
-
     async fn handle_exec_env(&self, workspace: &WorkspaceName) -> Result<SpaceIpcResponse> {
         let now = self.options.clock.now_unix();
         let mut guard = self.state.lock().await;
@@ -1391,7 +1108,11 @@ impl SpaceDaemon {
             time: time.record_time(&pending.key(&domain_keys)),
             record: pending.attestation,
         };
-        attached.attestations_by_payload.insert(payload_blake3, own);
+        attached
+            .attestations_by_payload
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(payload_blake3, own);
         if matches!(time, SigningTime::Sampled(_)) {
             let upload = self.upload_attestations(attached);
             match tokio::time::timeout(SIGNING_STORE_TIMEOUT, upload).await {
@@ -1422,9 +1143,11 @@ impl SpaceDaemon {
                 reason: "VerifyCommit over IPC requires a mounted Space".into(),
             })?;
         let raw = read_commit_object(&mountpoint.join("repo"), rev).await?;
+        let attestations = attached.attestations_by_payload.lock();
+        let attestations = attestations.unwrap_or_else(PoisonError::into_inner).clone();
         let records = CombinedCommitRecords {
             local_certs: &attached.certs_by_id,
-            local_atts: &attached.attestations_by_payload,
+            local_atts: &attestations,
             unstored: attached.local.store().journal_keys()?,
             store_time: self.store_clock.estimate(),
             s3: S3CommitRecords {

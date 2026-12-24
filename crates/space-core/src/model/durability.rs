@@ -55,6 +55,8 @@ pub enum WorkspaceFlushState {
     Clean,
     /// There are edits that no confirmed snapshot contains.
     Pending,
+    /// A flush is storing them.
+    Flushing,
     /// The last flush failed. The edits are kept.
     Failing,
     /// The workspace is read-only, because its lease could not be checked for as long as `strict`
@@ -71,6 +73,7 @@ impl std::fmt::Display for WorkspaceFlushState {
         f.write_str(match self {
             Self::Clean => "clean",
             Self::Pending => "pending",
+            Self::Flushing => "flushing",
             Self::Failing => "failing",
             Self::Paused => "paused",
             Self::Fenced => "fenced",
@@ -122,6 +125,7 @@ impl WorkspaceDurability {
         match self.state {
             WorkspaceFlushState::Clean | WorkspaceFlushState::Fenced => false,
             WorkspaceFlushState::Pending
+            | WorkspaceFlushState::Flushing
             | WorkspaceFlushState::Failing
             | WorkspaceFlushState::Paused
             | WorkspaceFlushState::Suspended => true,
@@ -274,6 +278,7 @@ mod tests {
         for state in [
             WorkspaceFlushState::Clean,
             WorkspaceFlushState::Pending,
+            WorkspaceFlushState::Flushing,
             WorkspaceFlushState::Failing,
             WorkspaceFlushState::Fenced,
             WorkspaceFlushState::Suspended,
@@ -348,7 +353,7 @@ mod tests {
 
     #[test]
     fn only_some_states_mean_that_edits_are_here_alone() {
-        use WorkspaceFlushState::{Clean, Failing, Fenced, Paused, Pending, Suspended};
+        use WorkspaceFlushState::{Clean, Failing, Fenced, Flushing, Paused, Pending, Suspended};
         let status = |state| WorkspaceDurability {
             workspace: WorkspaceName::new("main").unwrap(),
             state,
@@ -360,7 +365,7 @@ mod tests {
         for state in [Clean, Fenced] {
             assert!(!status(state).has_unflushed_edits(), "{state}");
         }
-        for state in [Pending, Failing, Paused, Suspended] {
+        for state in [Pending, Flushing, Failing, Paused, Suspended] {
             assert!(status(state).has_unflushed_edits(), "{state}");
         }
     }

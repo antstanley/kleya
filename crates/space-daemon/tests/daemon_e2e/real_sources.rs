@@ -140,6 +140,7 @@ impl World {
                 os_mounts: Arc::new(FakeMounts::default()),
                 clock: Arc::new(SystemClock),
                 heartbeats_on_request: false,
+                flushes_in_background: false,
             };
             start(options, CancellationToken::new()).unwrap()
         });

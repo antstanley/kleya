@@ -1,7 +1,7 @@
 //! When each held lease was last found unchanged, and what follows from that for writes.
 //!
-//! The daemon's state lock can be held for as long as a flush takes. What a heartbeat and a write
-//! need is therefore kept here, under a lock of its own that is never held across an await.
+//! The daemon's state lock can be held while the store is slow to answer. What a heartbeat and a
+//! write need is therefore kept here, under a lock of its own that is never held across an await.
 //! [`crate::service::SpaceDaemon`] copies the lease list to it after each change.
 //!
 //! | State of a `strict` workspace | Writes |
@@ -72,7 +72,7 @@ pub(crate) enum Beat {
 
 struct Entry {
     lease: WatchedLease,
-    /// When the last check began, or a flush committed.
+    /// When the last check or the last commit of a flush began.
     tried: Moment,
     phase: Phase,
     /// Whether a beat runs, which decides on the phase.

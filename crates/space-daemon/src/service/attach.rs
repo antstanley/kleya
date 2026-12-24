@@ -41,7 +41,7 @@ use std::{
     sync::Arc,
     time::Duration,
 };
-use tokio::time::timeout;
+use tokio::{sync::MappedMutexGuard, time::timeout};
 use tracing::{info, warn};
 
 /// Content of an `AttachGrant` request.
@@ -102,8 +102,10 @@ impl SpaceDaemon {
         let now = self.options.clock.now_unix();
         let mut guard = self.state.lock().await;
         let state = &mut *guard;
-        if state.ended {
-            withdraw_presence(&access).await;
+        if state.ended || state.closing {
+            if state.ended {
+                withdraw_presence(&access).await;
+            }
             return Err(daemon_is_stopping());
         }
         self.enter(state, access, mountpoint.as_deref()).await?;
@@ -117,11 +119,34 @@ impl SpaceDaemon {
         if let Some(followed) = self.access.followed() {
             self.adopt(attached, followed).await?;
         }
-        self.join_mesh(attached).await?;
+        if !attached.has_joined {
+            self.join_mesh(attached).await?;
+        }
         attached.check_writable()?;
         // Before the mount, so that nobody works in a tree that is about to be replaced.
-        self.settle_workspaces(attached).await;
-        apply_grant_to_leases(attached)?;
+        let unsettled = self.take_up_workspaces(attached).await;
+        drop(guard);
+        for (workspace, left) in unsettled {
+            self.settle_workspace(&workspace, left).await;
+        }
+        self.finish_attach(mountpoint).await?;
+        let mut attached = match workspace {
+            Some(workspace) => self.attach_workspace(workspace, lease_mode, false).await?,
+            None => self.lock_attached().await?,
+        };
+        self.publish_peer_presence(&mut attached).await;
+        drop(attached);
+        // What made flushes fail may be the grant that was replaced.
+        self.flushes.try_again();
+        Ok(SpaceIpcResponse::Ok)
+    }
+
+    /// Let programs use an attached Space.
+    async fn finish_attach(&self, mountpoint: Option<PathBuf>) -> Result<()> {
+        let mut attached = self.lock_open().await?;
+        let attached = &mut *attached;
+        self.adopt_winners(attached).await;
+        self.apply_grant_to_leases(attached)?;
         // Commits signed before the previous grant expired may still be in time.
         if let Err(err) = self.upload_attestations(attached).await {
             warn!(error = %err, "journaled commit attestations not stored yet");
@@ -130,12 +155,48 @@ impl SpaceDaemon {
         if let Some(target) = target.filter(|_| attached.nfs.is_none()) {
             self.mount_attached(attached, &target).await?;
         }
-        if let Some(workspace) = workspace {
-            self.attach_workspace_locked(attached, workspace, lease_mode, false)
-                .await?;
+        Ok(())
+    }
+
+    /// The attached Space, unless it is being torn down.
+    async fn lock_open(&self) -> Result<MappedMutexGuard<'_, AttachedSpace>> {
+        let state = self.state.lock().await;
+        if state.closing {
+            return Err(daemon_is_stopping());
         }
-        self.publish_peer_presence(attached).await;
-        Ok(SpaceIpcResponse::Ok)
+        self.map_attached(state)
+    }
+
+    /// Attach a workspace, or go on with one that is already held. Returns the Space with it.
+    ///
+    /// A workspace that is being released is waited for, and is then attached again.
+    pub(super) async fn attach_workspace(
+        &self,
+        workspace: WorkspaceName,
+        mode: Option<LeaseMode>,
+        takeover: bool,
+    ) -> Result<MappedMutexGuard<'_, AttachedSpace>> {
+        let mut gave_way = false;
+        loop {
+            let mut attached = self.lock_open().await?;
+            if self.flushes.is_releasing(&workspace) {
+                drop(attached);
+                drop(self.flushes.turn(&workspace).await);
+                continue;
+            }
+            let attach = self.attach_workspace_locked(&mut attached, &workspace, mode, takeover);
+            if attach.await? == Held::Yes {
+                return Ok(attached);
+            }
+            drop(attached);
+            if std::mem::replace(&mut gave_way, true) {
+                return Err(SpaceError::Conflict {
+                    reason: format!("workspace '{workspace}' changes hands; repeat the command"),
+                });
+            }
+            // This finds the other host as well, fences the workspace and fails.
+            self.flush_workspace(&workspace).await?;
+        }
     }
 
     /// Check a request and open what it is sealed around.
@@ -197,7 +258,7 @@ impl SpaceDaemon {
     /// daemon that ends.
     async fn check_same_space(&self, config: &SpaceConfig) -> Result<()> {
         let state = self.state.lock().await;
-        if state.ended {
+        if state.ended || state.closing {
             return Err(daemon_is_stopping());
         }
         let held = match &state.space {
@@ -524,6 +585,7 @@ impl SpaceDaemon {
         let hydrator: Arc<dyn ChunkHydrator> = Arc::clone(&self.hydrator) as Arc<dyn ChunkHydrator>;
         let policy = ColdReadPolicy::default();
         let vfs = SpaceVfs::new(space.clone(), Arc::clone(store), hydrator, policy)?;
+        vfs.signal_edits(Arc::clone(&self.flushes.wanted));
         let gate: Arc<dyn LeaseGate> = Arc::clone(&self.leases) as Arc<dyn LeaseGate>;
         Ok(Arc::new(vfs.with_lease_gate(gate)))
     }
@@ -567,7 +629,7 @@ impl SpaceDaemon {
     }
 
     /// Give the mesh, the hydrator and the content store the keys and data of this attachment.
-    pub(super) async fn join_mesh(&self, attached: &AttachedSpace) -> Result<()> {
+    pub(super) async fn join_mesh(&self, attached: &mut AttachedSpace) -> Result<()> {
         let keys = Arc::new(attached.subkeys.domain_keys.clone());
         let peer_auth = PeerAuth {
             space_id: attached.config.space_id,
@@ -602,30 +664,31 @@ impl SpaceDaemon {
             own_endpoint: attached.host_endpoint,
             clock: Arc::clone(&self.options.clock),
         }));
+        attached.has_joined = true;
         Ok(())
     }
 
     /// Attach a workspace, or go on with one that is already held.
     ///
     /// Without a `mode`, a held lease keeps its own, and a new one is `strict`.
-    pub(super) async fn attach_workspace_locked(
+    async fn attach_workspace_locked(
         &self,
         attached: &mut AttachedSpace,
-        workspace: WorkspaceName,
+        workspace: &WorkspaceName,
         mode: Option<LeaseMode>,
         takeover: bool,
-    ) -> Result<()> {
-        if !attached.grant.allows_workspace_write(&workspace) {
+    ) -> Result<Held> {
+        if !attached.grant.allows_workspace_write(workspace) {
             return Err(SpaceError::Unauthorized {
                 reason: format!("SpaceGrant does not permit writing workspace '{workspace}'"),
             });
         }
         self.prepare_write(attached).await?;
         attached.verify_grant(self.options.clock.now_unix())?;
-        if attached.leases.contains_key(&workspace) {
-            return self.keep_held_workspace(attached, &workspace, mode).await;
+        if attached.leases.contains_key(workspace) {
+            return self.keep_held_workspace(attached, workspace, mode).await;
         }
-        if attached.local.store().edits()?.is_unflushed(&workspace) {
+        if attached.local.store().edits()?.is_unflushed(workspace) {
             return Err(SpaceError::Conflict {
                 reason: format!(
                     "workspace '{workspace}' has unflushed edits on this host but no lease; its \
@@ -635,18 +698,16 @@ impl SpaceDaemon {
         }
         let mode = mode.unwrap_or(LeaseMode::Strict);
         let asked = self.options.clock.moment();
-        let lease = self
-            .take_lease(attached, &workspace, mode, takeover)
-            .await?;
+        let lease = self.take_lease(attached, workspace, mode, takeover).await?;
         let snapshot = lease.lease().root_snapshot;
-        let served = self.serve_workspace(attached, &workspace, (mode, asked), lease);
+        let served = self.serve_workspace(attached, workspace, (mode, asked), lease);
         let Err(err) = served.await else {
-            return Ok(());
+            return Ok(Held::Yes);
         };
-        assert!(!attached.leases.contains_key(&workspace));
+        assert!(!attached.leases.contains_key(workspace));
         // No teardown releases a lease that is not in the list, and other hosts would have to
         // take the workspace over.
-        let released = self.release_flushed(attached, &workspace, snapshot);
+        let released = self.release_lease(attached, workspace, snapshot);
         match timeout(HAND_BACK_TIMEOUT, released).await {
             Ok(Ok(())) => {}
             Ok(Err(err)) => warn!(%workspace, error = %err, "the lease still names this host"),
@@ -686,13 +747,12 @@ impl SpaceDaemon {
         attached: &mut AttachedSpace,
         workspace: &WorkspaceName,
         mode: Option<LeaseMode>,
-    ) -> Result<()> {
+    ) -> Result<Held> {
         let asked = self.options.clock.moment();
         let held = &attached.active_lease(workspace)?.held;
         let manager = attached.lease_manager(&attached.subkeys);
         if matches!(manager.current(held).await?, CurrentLease::Taken(_)) {
-            // The flush finds that out as well, fences the workspace and fails.
-            self.flush_workspace_locked(attached, workspace).await?;
+            return Ok(Held::ByAnother);
         }
         attached.note_checked(workspace, asked);
         attached.let_edit(workspace)?;
@@ -709,8 +769,36 @@ impl SpaceDaemon {
             let signer = self.mint_commit_signer(attached, workspace, epoch).await?;
             attached.active_lease_mut(workspace)?.commit_signer = Some(signer);
         }
+        Ok(Held::Yes)
+    }
+
+    /// Make every held workspace writable that the grant permits, and the others read-only.
+    ///
+    /// The others stay in the lease list, because their edits may not be flushed.
+    fn apply_grant_to_leases(&self, attached: &mut AttachedSpace) -> Result<()> {
+        let held: Vec<WorkspaceName> = attached.leases.keys().cloned().collect();
+        for workspace in &held {
+            let permitted = attached.grant.allows_workspace_write(workspace);
+            if !permitted {
+                attached.vfs.release_workspace_lease(workspace);
+            } else if !self.flushes.is_releasing(workspace) {
+                attached.let_edit(workspace)?;
+            }
+            if !permitted || !attached.config.commit_signing {
+                attached.active_lease_mut(workspace)?.commit_signer = None;
+            }
+        }
         Ok(())
     }
+}
+
+/// Who holds a workspace that was to be attached.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Held {
+    /// This host.
+    Yes,
+    /// Another host, which has taken it from this one. A flush has to store the edits.
+    ByAnother,
 }
 
 impl AttachedSpace {
@@ -729,8 +817,9 @@ impl AttachedSpace {
             held: HeldLease::new(lease),
             mode,
             seq: 0,
-            carry: loaded.chunks,
+            carry: Arc::new(loaded.chunks),
             checked: taken_at,
+            confirmed_tree: loaded.root,
             last_flush_at: None,
             last_error: None,
             is_superseded: false,
@@ -739,8 +828,10 @@ impl AttachedSpace {
         let fence = self.fenced.remove(workspace);
         let replaced = self.leases.insert(workspace.clone(), active);
         assert!(replaced.is_none());
+        let carry = Arc::clone(&self.active_lease(workspace)?.carry);
+        self.vfs.carry_chunks(workspace, Arc::clone(&carry));
         let shown = self.record().and_then(|record| {
-            let carry = &self.active_lease(workspace)?.carry;
+            let carry = carry.as_ref();
             self.vfs.publish_workspace(loaded.tree, workspace, |tx| {
                 put_carry(tx, workspace, carry)?;
                 tx.update_edits(|edits| edits.forget(workspace))?;
@@ -749,6 +840,7 @@ impl AttachedSpace {
         });
         if shown.is_err() {
             self.leases.remove(workspace);
+            self.vfs.stop_carrying(workspace, &carry, None);
             self.fenced
                 .extend(fence.map(|fence| (workspace.clone(), fence)));
         }
@@ -780,8 +872,10 @@ fn other_space() -> SpaceError {
 /// Replace the grant of an attached Space, and what is read with its keys.
 fn renew(existing: &mut AttachedSpace, access: Access) -> Result<()> {
     let settings = access.settings;
-    // The file was read before the lock was taken, and marks may have been saved since.
+    // The file was read before the lock was taken, and marks may have been saved since. A flush
+    // under way saves its mark with the ones that are kept here.
     settings.marks.keep_newer(&existing.marks)?;
+    existing.marks.keep_newer(&settings.marks)?;
     existing.config = access.config;
     existing.grant = access.grant;
     existing.subkeys = access.subkeys;
@@ -792,8 +886,8 @@ fn renew(existing: &mut AttachedSpace, access: Access) -> Result<()> {
     existing.presence_key_id = existing.grant.key_id;
     existing.default_vcs = settings.default_vcs;
     existing.store_copies = settings.store_copies;
-    existing.marks = settings.marks;
     existing.store = access.store;
+    existing.has_joined = false;
     existing.sync_watch();
     existing.use_ignore(settings.ignore)
 }
@@ -816,12 +910,13 @@ impl SpaceDaemon {
             grant: access.grant,
             known: access.followed.known(),
             followed: access.followed,
+            has_joined: false,
             source: access.source,
             subkeys: access.subkeys,
             default_vcs: access.settings.default_vcs,
             ignore,
             store_copies: access.settings.store_copies,
-            marks: access.settings.marks,
+            marks: Arc::new(access.settings.marks),
             store: access.store,
             host_endpoint: access.host_endpoint,
             nfs: None,
@@ -833,28 +928,9 @@ impl SpaceDaemon {
             leases: BTreeMap::new(),
             fenced: BTreeMap::new(),
             certs_by_id: BTreeMap::new(),
-            attestations_by_payload: BTreeMap::new(),
+            attestations_by_payload: Arc::default(),
         }
     }
-}
-
-/// Make every held workspace writable that the grant permits, and the others read-only.
-///
-/// The others stay in the lease list, because their edits may not be flushed.
-fn apply_grant_to_leases(attached: &mut AttachedSpace) -> Result<()> {
-    let held: Vec<WorkspaceName> = attached.leases.keys().cloned().collect();
-    for workspace in &held {
-        let permitted = attached.grant.allows_workspace_write(workspace);
-        if permitted {
-            attached.let_edit(workspace)?;
-        } else {
-            attached.vfs.release_workspace_lease(workspace);
-        }
-        if !permitted || !attached.config.commit_signing {
-            attached.active_lease_mut(workspace)?.commit_signer = None;
-        }
-    }
-    Ok(())
 }
 
 #[cfg(test)]
