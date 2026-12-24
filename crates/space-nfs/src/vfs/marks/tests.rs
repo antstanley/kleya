@@ -299,6 +299,7 @@ async fn each_place_marks_what_is_kept_there_only() {
 
 #[tokio::test]
 async fn an_access_time_is_no_edit() {
+    const TIMES: u64 = 50;
     let dir = tempfile::tempdir().unwrap();
     let vfs = mount(dir.path());
     let now = Some(None);
@@ -338,6 +339,14 @@ async fn an_access_time_is_no_edit() {
         vfs.setattr(file, edit, None).await.unwrap();
         assert_ne!(vfs.store.edits().unwrap(), before, "{path}");
     }
+    // A program that maps many files does not wait for the disk with each of them.
+    let (file, before) = (ino(&vfs, "ws/main/x"), vfs.store.sync_stats());
+    for _ in 0..TIMES {
+        vfs.setattr(file, accessed, None).await.unwrap();
+    }
+    let after = vfs.store.sync_stats();
+    assert_eq!(after.changes - before.changes, TIMES);
+    assert!(after.rounds - before.rounds < TIMES);
 }
 
 #[test]

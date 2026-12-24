@@ -285,9 +285,9 @@ impl SpaceVfs {
     /// Change files outside of the workspaces. If `change` returns `None` or an error, or if this
     /// fails, nothing has changed.
     ///
-    /// Nobody waits for the disk here. After a power failure the store can be as it was before, with
-    /// the notes of what was done, so that it is done again. A flush makes all of it durable before
-    /// a lease names its snapshot.
+    /// Nobody waits for the disk here. After a power failure the store can be as it was before,
+    /// with the notes of what was done, so that it is done again. A flush makes all of it durable
+    /// before a lease names its snapshot.
     pub fn change_shared<T>(
         &self,
         change: impl FnOnce(&mut SharedChange<'_>) -> Result<Option<T>>,

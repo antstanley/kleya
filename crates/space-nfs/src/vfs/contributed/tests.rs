@@ -102,7 +102,7 @@ async fn only_unfinished_packs_with_the_same_beginning_are_dropped() {
     let files: [(&str, &[u8], bool); 7] = [
         ("tmp_pack_aaaaaa", &whole, false),
         ("tmp_pack_bbbbbb", &begin[..least], false),
-        ("tmp_pack_cccccc", &begin[..least + 1], false),
+        ("tmp_pack_cccccc", &begin[..=least], false),
         ("tmp_pack_dddddd", &begin[..least - 1], true),
         ("tmp_pack_eeeeee", &other, true),
         ("tmp_idx_aaaaaa", &whole, true),

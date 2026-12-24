@@ -19,7 +19,7 @@ use crate::{
     cache::{CacheStats, ChunkCache, ChunkOrigin},
     crash_point,
     limits::STORE_RESERVE_FILE_BYTES,
-    proto::{FAttr3, FType3, NfsTime3, VERF3_LEN},
+    proto::{FAttr3, FType3, NfsTime3, SAttr3, VERF3_LEN},
     reserve::Reserve,
     volume::{measure_volume_of, VolumeSpace},
 };
@@ -176,6 +176,20 @@ impl StoredInode {
         self.content_ns = now_ns;
         self.remote_payload = None;
         self.remote_manifest = None;
+    }
+
+    /// Set the mode and times that `sattr` names, at `now_ns`.
+    pub(crate) fn set_mode_and_times(&mut self, sattr: &SAttr3, now_ns: u64) {
+        if let Some(mode) = sattr.mode {
+            self.mode = mode & MODE_MASK;
+        }
+        if let Some(at) = sattr.atime {
+            self.atime_ns = at.map_or(now_ns, NfsTime3::to_nanos);
+        }
+        if let Some(at) = sattr.mtime {
+            self.mtime_ns = at.map_or(now_ns, NfsTime3::to_nanos);
+        }
+        self.ctime_ns = now_ns;
     }
 
     /// An empty file, directory or symlink made at `now_ns`, with the smallest link count.

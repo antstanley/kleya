@@ -957,6 +957,22 @@ mod tests {
     }
 
     #[test]
+    fn two_tags_of_one_commit_are_both_kept() {
+        let mut ancestry = ancestry();
+        for (ancestor, descendant) in [(oid(1), oid(2)), (oid(2), oid(1))] {
+            let question = AncestryQuestion {
+                ancestor,
+                descendant,
+            };
+            ancestry.insert(question, true);
+        }
+        let tag = "refs/tags/v1";
+        let merge = Case::new(&[], &[(tag, 1)], &[(tag, 2)]).with(&ancestry, merge_refs);
+        let kept = "refs/space-diverged/tags/v1-a1a1a1a1";
+        assert_eq!(merge.stored, refs(&[(tag, 2), (kept, 1)]));
+    }
+
+    #[test]
     fn a_publication_that_took_effect_counts_once_that_is_known() {
         let topic = "refs/heads/topic";
         let first = Case::new(&[], &[(topic, 1)], &[]);

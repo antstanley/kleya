@@ -1400,28 +1400,20 @@ impl SpaceVfs {
         let pre_wcc = current.to_fattr3().to_wcc_attr();
         let now = self.store.next_monotonic_ns();
 
-        if let Some(mode) = sattr.mode {
-            current.mode = mode & MODE_MASK;
-        }
         if let Some(new_size) = sattr.size {
             Self::cut_extents(&mut tx, &current, new_size).map_err(|stat| (stat, err_wcc))?;
             current.size = new_size;
             current.change_content(now);
             current.mtime_ns = now;
         }
-        if let Some(at) = sattr.atime {
-            current.atime_ns = at.map_or(now, crate::proto::NfsTime3::to_nanos);
-        }
-        if let Some(mt) = sattr.mtime {
-            current.mtime_ns = mt.map_or(now, crate::proto::NfsTime3::to_nanos);
-        }
-        current.ctime_ns = now;
+        current.set_mode_and_times(&sattr, now);
         tx.put_inode(&current)
             .and_then(|()| {
                 if sattr.is_edit() {
                     self.commit_edit(tx, &names)
                 } else {
-                    tx.commit()
+                    // The server waits for the disk if it has to, as after an edit.
+                    tx.commit_unsynced().map(drop)
                 }
             })
             .map_err(|err| (change_failed(&err), err_wcc))?;
