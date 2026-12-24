@@ -5,7 +5,7 @@ mod support;
 
 use async_trait::async_trait;
 use space_core::{
-    model::{Blake3Digest, InodePayload, SpaceName, WorkspaceName},
+    model::{Blake3Digest, ChunkRef, InodePayload, SpaceName, WorkspaceName},
     Result,
 };
 use space_nfs::{
@@ -378,4 +378,54 @@ async fn a_store_on_a_full_volume_opens_and_files_can_be_removed() {
     assert_eq!(full.0, NfsStat3::NoSpc);
     vfs.remove(dev, "removed").unwrap();
     assert_eq!(vfs.read(kept, 0, 200_000).await.unwrap().data, content);
+}
+
+/// The volume becomes full while the second chunk of a file is fetched.
+struct Filling(std::path::PathBuf);
+
+#[async_trait]
+impl ChunkHydrator for Filling {
+    async fn fetch_chunk(&self, digest: &Blake3Digest) -> Result<Option<Vec<u8>>> {
+        if *digest == Blake3Digest::hash(&letters(b'b')) && !self.0.exists() {
+            fill(&self.0);
+        }
+        Letters.fetch_chunk(digest).await
+    }
+}
+
+/// Content that does not fit leaves no part of itself, although the volume is full.
+#[tokio::test]
+async fn content_that_cannot_be_stored_gives_its_space_back() {
+    if !can_mount() {
+        return;
+    }
+    let volume = Volume::mounted().await;
+    let store = EncryptedLocalStore::open(&volume.path().join("store"), [7; 32], 1 << 30).unwrap();
+    let other = volume.path().join("other");
+    let (name, hydrator) = (SpaceName::new("alpha").unwrap(), Filling(other.clone()));
+    let policy = ColdReadPolicy::default();
+    let vfs = SpaceVfs::new(name, Arc::new(store), Arc::new(hydrator), policy).unwrap();
+    let manifest = [(b'a', 0), (b'b', 60_000)].map(|(letter, offset)| ChunkRef {
+        blake3: Blake3Digest::hash(&letters(letter)),
+        offset,
+        len: 60_000,
+    });
+    let payload = InodePayload::Chunked {
+        manifest_blake3: Blake3Digest::hash(b"manifest"),
+    };
+    let path = "ws/dev/target/file";
+    let file = vfs.seed_remote_file(path, 0o644, 120_000, payload, Some(manifest.into()), false);
+    let file = file.unwrap();
+    wait_for_reserve(&volume.path()).await;
+
+    let full = vfs.store_content(file).await.unwrap_err();
+    assert!(full.to_string().contains("is full"), "{full}");
+    let parts = || std::fs::read_dir(vfs.store().upper_dir()).unwrap().count();
+    assert_eq!(parts(), 0);
+    let read = vfs.read(file, 60_000, 60_000).await.unwrap();
+    assert_eq!(read.data, letters(b'b'));
+
+    std::fs::remove_file(other).unwrap();
+    assert!(vfs.store_content(file).await.unwrap());
+    assert_eq!(parts(), 2);
 }

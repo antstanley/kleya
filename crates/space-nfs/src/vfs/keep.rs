@@ -67,7 +67,8 @@ impl SpaceVfs {
         let stored = self.copy_chunks(&lock, &inode).await;
         if !matches!(stored, Ok(true)) {
             // They are not read while the file is remote, and any change removes them first.
-            if let Err(error) = self.change_remote(&lock, |tx, _| tx.write_whole(ino, Some(b""))) {
+            let clear = |tx: &mut StoreTx<'_>, _: &mut _| tx.write_whole(ino, Some(b""));
+            if let Err(error) = self.change_remote(&lock, Room::Reserve, clear) {
                 tracing::warn!(%error, "a part of a file stays until the store is opened again");
             }
         }
@@ -78,7 +79,9 @@ impl SpaceVfs {
     /// file stays remote until the last one is stored.
     async fn copy_chunks(&self, lock: &ExclusiveInodeLock, inode: &StoredInode) -> Result<bool> {
         let mut copied = 0;
-        self.change_remote(lock, |tx, _| tx.write_whole(lock.ino(), Some(b"")))?;
+        self.change_remote(lock, Room::Free, |tx, _| {
+            tx.write_whole(lock.ino(), Some(b""))
+        })?;
         for digest in inode.remote_chunks() {
             let chunk = match self.store.get_cached_chunk(&digest) {
                 Ok(Some(cached)) => Some(cached),
@@ -87,7 +90,9 @@ impl SpaceVfs {
             let Some(chunk) = chunk else {
                 return Ok(false);
             };
-            self.change_remote(lock, |tx, _| tx.write_extents(lock.ino(), copied, &chunk))?;
+            self.change_remote(lock, Room::Free, |tx, _| {
+                tx.write_extents(lock.ino(), copied, &chunk)
+            })?;
             copied += chunk.len() as u64;
         }
         if copied != inode.size {
@@ -97,7 +102,7 @@ impl SpaceVfs {
         }
         // No snapshot that was begun before this contains the file.
         let now = self.store.next_monotonic_ns();
-        self.change_remote(lock, |tx, current| {
+        self.change_remote(lock, Room::Free, |tx, current| {
             assert_eq!(current.size, copied);
             current.has_upper_extents = true;
             current.content_ns = now;
@@ -110,10 +115,11 @@ impl SpaceVfs {
     fn change_remote(
         &self,
         lock: &ExclusiveInodeLock,
+        room: Room,
         change: impl FnOnce(&mut StoreTx<'_>, &mut StoredInode) -> Result<()>,
     ) -> Result<()> {
         let _guard = self.no_mutation()?;
-        let mut tx = self.store.begin(Room::Free)?;
+        let mut tx = self.store.begin(room)?;
         let Some(mut inode) = tx.inode(lock.ino())? else {
             return Ok(());
         };
