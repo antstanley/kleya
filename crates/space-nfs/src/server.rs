@@ -5,7 +5,7 @@
 
 use crate::{
     access::{authorize, authorize_mount, settle_claim, Access, Phase},
-    dispatch::{serve_connection, Connection},
+    dispatch::{serve_connection, Connection, Patience},
     gate::hold_has_ended,
     limits::{
         EXPORT_PATH_BYTES_MAX, EXPORT_TOKEN_BYTES, NFS_ACCEPT_RETRY_DELAY_MS, NFS_CONNECTIONS_MAX,
@@ -15,12 +15,13 @@ use crate::{
     proto::{
         encode_post_op_attr, encode_post_op_fh, mount_proc, nfs_proc, CreateHow3, FileHandles,
         NfsStat3, NfsTime3, SAttr3, FILE_SYNC, FSF3_CANSETTIME, FSF3_HOMOGENEOUS, FSF3_LINK,
-        FSF3_SYMLINK, MOUNT_PROGRAM, MOUNT_V3, NFS_PROGRAM, NFS_V3, VERF3_LEN,
+        FSF3_SYMLINK, MOUNT_PROGRAM, MOUNT_V3, NFS_PROGRAM, NFS_V3, UNSTABLE, VERF3_LEN,
     },
     rpc::{
         build_accepted_reply, build_auth_error_reply, build_prog_mismatch_reply, nfs_status,
         AcceptStat, RpcCall, AUTH_SYS,
     },
+    stability::{answered_stability, Promise},
     storage::ROOT_INO,
     vfs::SpaceVfs,
     xdr::{XdrReader, XdrWriter},
@@ -373,8 +374,20 @@ async fn handle_authorized_nfs(
     let Some(vfs) = &served.vfs else {
         return refused(NfsStat3::Stale);
     };
-    let procedure = answer_nfs(ctx, vfs, call, access);
-    connection.run(ctx, procedure).await.unwrap_or_else(refused)
+    let promise = Promise::of(call);
+    if promise != Promise::None {
+        // Not in `run`, because this wait needs no place: it ends with a sync that is under way.
+        vfs.store().until_free().await;
+    }
+    let patience = patience_of(ctx, vfs, call);
+    let procedure = answer_nfs(ctx, vfs, call, access, &patience);
+    let reply = match connection.run(ctx, procedure, &patience).await {
+        Ok(reply) => reply,
+        Err(stat) => return refused(stat),
+    };
+    // This is no wait that `run` may give up, because the change has been made.
+    let kept = promise.keep(vfs.store()).await;
+    kept.map_or_else(refused, |()| reply)
 }
 
 /// Run a procedure, and run it again once a workspace that held it up no longer does, if replies
@@ -384,6 +397,7 @@ async fn answer_nfs(
     vfs: &SpaceVfs,
     call: &RpcCall<'_>,
     access: Access,
+    patience: &Patience<'_>,
 ) -> Vec<u8> {
     let mut holds = vfs.holds_to_wait_for();
     loop {
@@ -395,9 +409,25 @@ async fn answer_nfs(
             return reply;
         };
         let is_put_off = nfs_status(&reply) == Some(NfsStat3::Jukebox as u32);
-        if !is_put_off || !hold_has_ended(holds).await {
+        if !is_put_off {
             return reply;
         }
+        patience.wait_long();
+        if !hold_has_ended(holds).await {
+            return reply;
+        }
+    }
+}
+
+/// A write waits for the lock of its file, unless it says that it waits for something else.
+fn patience_of<'a>(ctx: &ServerCtx, vfs: &'a SpaceVfs, call: &RpcCall<'_>) -> Patience<'a> {
+    let file = match call.proc_num {
+        nfs_proc::WRITE => ctx.handles.decode(&mut XdrReader::new(call.args)),
+        _ => return Patience::for_any_wait(),
+    };
+    match file {
+        Ok(Ok(ino)) => Patience::for_lock(vfs.inode_locks(), ino),
+        _ => Patience::for_any_wait(),
     }
 }
 
@@ -601,7 +631,7 @@ async fn handle_nfs(
             let Ok(fh_res) = ctx.handles.decode(&mut r) else {
                 return build_accepted_reply(call.xid, AcceptStat::GarbageArgs, &[]);
             };
-            let (Ok(offset), Ok(count), Ok(_stable), Ok(data)) = (
+            let (Ok(offset), Ok(count), Ok(stable @ UNSTABLE..=FILE_SYNC), Ok(data)) = (
                 r.read_u64(),
                 r.read_u32(),
                 r.read_u32(),
@@ -633,7 +663,7 @@ async fn handle_nfs(
                             w.write_u32(NfsStat3::Ok as u32);
                             res.file_wcc.encode(&mut w);
                             w.write_u32(res.count);
-                            w.write_u32(FILE_SYNC);
+                            w.write_u32(answered_stability(stable));
                             w.write_fixed_opaque(&ctx.write_verf);
                         }
                         Err((stat, wcc)) => {
@@ -1038,7 +1068,8 @@ mod tests {
     use crate::{
         limits::NFS_INFLIGHT_RPCS_MAX,
         listener::{Accepted, PeerSocket},
-        rpc::{read_rpc_record, write_rpc_record},
+        rpc::{read_rpc_record, write_rpc_record, Credential},
+        storage::{disk::power::SlowDisk, Room},
         ColdReadPolicy, EncryptedLocalStore, OfflineChunkHydrator,
     };
     use async_trait::async_trait;
@@ -1234,9 +1265,98 @@ mod tests {
             }
             vec![1]
         };
-        assert_eq!(connection.run(&ctx, long).await, Ok(vec![1]));
+        let patience = Patience::for_any_wait();
+        assert_eq!(connection.run(&ctx, long, &patience).await, Ok(vec![1]));
         let waits = std::future::pending();
-        assert_eq!(connection.run(&ctx, waits).await, Err(NfsStat3::Jukebox));
+        let run = connection.run(&ctx, waits, &patience).await;
+        assert_eq!(run, Err(NfsStat3::Jukebox));
+    }
+
+    /// A change that has to wait for a sync under way needs neither a place nor the thread.
+    #[tokio::test]
+    async fn a_change_waits_for_the_disk_without_a_place() {
+        let dir = tempfile::tempdir().unwrap();
+        // The database has another name until the store is complete.
+        drop(context(dir.path()));
+        let ctx = context(dir.path());
+        ctx.served.write().await.phase = Phase::Active;
+        let vfs = Arc::clone(ctx.served.read().await.vfs.as_ref().unwrap());
+        let shared = vfs.lookup_rel_path("shared").unwrap().unwrap();
+        let mut w = XdrWriter::new();
+        w.write_opaque(&ctx.handles.encode(shared));
+        w.write_string("new");
+        // No attributes.
+        (0..6).for_each(|_| w.write_u32(0));
+        let args = w.into_bytes();
+
+        let store = Arc::clone(vfs.store());
+        store.sync().unwrap();
+        let disk = Arc::new(SlowDisk::new(&dir.path().join("meta.redb")));
+        store.begin(Room::Free).unwrap().commit_unsynced().unwrap();
+        let syncing = tokio::spawn(async move { store.synced().await });
+        let waited = Arc::clone(&disk);
+        let begun = tokio::task::spawn_blocking(move || waited.wait_for_sync());
+        begun.await.unwrap();
+        // Whoever keeps the thread until then has done so for too long.
+        let late = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_secs(2));
+            drop(disk);
+        });
+        let changing = Arc::clone(&ctx);
+        let change = tokio::spawn(async move {
+            let call = RpcCall {
+                xid: 1,
+                prog: NFS_PROGRAM,
+                vers: NFS_V3,
+                proc_num: nfs_proc::MKDIR,
+                cred: Credential::Sys { uid: 1_000 },
+                args: &args,
+            };
+            let connection = Connection::without_places();
+            nfs_status(&handle_authorized_nfs(&changing, &connection, &call).await)
+        });
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert!(!late.is_finished(), "the change has kept the thread");
+        assert!(!change.is_finished());
+        assert_eq!(change.await.unwrap(), Some(NfsStat3::Ok as u32));
+        syncing.await.unwrap().unwrap();
+        late.join().unwrap();
+    }
+
+    /// Without a place, a write waits for the writes before it, and for nothing else.
+    #[tokio::test]
+    async fn a_call_needs_a_place_once_its_wait_can_take_long() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = context(dir.path());
+        let connection = Connection::without_places();
+        let locks = crate::InodeLocks::default();
+        let write = || async {
+            drop(locks.exclusive(20).await);
+            vec![1]
+        };
+        let patience = Patience::for_lock(&locks, 20);
+        let held = locks.exclusive(20).await;
+        let release = async move {
+            tokio::task::yield_now().await;
+            drop(held);
+        };
+        let (reply, ()) = tokio::join!(connection.run(&ctx, write(), &patience), release);
+        assert_eq!(reply, Ok(vec![1]));
+
+        let held = locks.exclusive(20).await;
+        let fetch = async {
+            tokio::task::yield_now().await;
+            held.wait_long()
+        };
+        let (reply, wait) = tokio::join!(connection.run(&ctx, write(), &patience), fetch);
+        assert_eq!(reply, Err(NfsStat3::Jukebox));
+        drop(wait);
+        let is_held = async {
+            patience.wait_long();
+            std::future::pending().await
+        };
+        let reply = connection.run(&ctx, is_held, &patience).await;
+        assert_eq!(reply, Err(NfsStat3::Jukebox));
     }
 
     #[tokio::test(start_paused = true)]

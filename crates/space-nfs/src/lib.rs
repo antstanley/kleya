@@ -27,6 +27,7 @@ mod readahead;
 mod reserve;
 pub mod rpc;
 pub mod server;
+mod stability;
 pub mod storage;
 pub mod vfs;
 mod volume;
@@ -39,14 +40,14 @@ pub use flights::{
     ChunkFlights, ChunkHydrator, ColdReadPolicy, FetchIntent, OfflineChunkHydrator, Unavailable,
 };
 pub use gate::{LeaseGate, Writes};
-pub use inode_locks::{ExclusiveInodeLock, InodeLocks, SharedInodeLock};
+pub use inode_locks::{ExclusiveInodeLock, InodeLocks, LongWait, SharedInodeLock};
 pub use listener::{NfsAddress, NfsEndpoint};
 pub use mount::{
     is_space_left_mounted, is_space_mounted, linux_mount_args, macos_mount_args, mount_space,
     prepare_mountpoint, unmount_space, MountRequest,
 };
 pub use server::{NfsServer, NfsServerHandle};
-pub use storage::{EncryptedLocalStore, Room, StoreTx};
+pub use storage::{EncryptedLocalStore, Room, StoreTx, SyncStats};
 pub use vfs::{
     Capture, EditTimes, FlushedFile, HeldFile, Kept, Reclaimed, RemoteFile, SpaceVfs, Staged,
     UnflushedContent,

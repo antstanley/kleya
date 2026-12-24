@@ -243,6 +243,8 @@ If a write in a Space workspace fails with `Read-only file system`, the files an
 
 If a program in a Space fails with `No space left on device`, the disk that holds the Space's local store is full; the chunk cache and files that are already in the bucket have made room. Free disk space and repeat the program. Do not unmount with `--force` or `--offline` to gain space: edits that are not flushed stay on the disk, and only `--discard` deletes them.
 
+If every write in a Space fails with `Input/output error` while files can still be read, the disk that holds the local store has reported an error, and Kleya calls nothing stored any more. Tell the user. Do not repeat the writes or use `--discard`. Once the disk is fine, `kleya space unmount <space> --offline` and a new mount bring back what was synced before the error.
+
 ## Exit codes & reactions
 
 | Code | Meaning | Action |

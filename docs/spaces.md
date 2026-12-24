@@ -590,7 +590,7 @@ Edits are [stored in the bucket](#when-edits-are-stored) soon after you make the
 
 **To delete a store**, run `kleya space unmount work --discard`. It stores what it can, says what would be lost and asks. It deletes the quarantine and the local commits in `repo/` as well, so rescue and push them first. Apart from terminating a Node, nothing else deletes edits that are stored nowhere else.
 
-A power failure can lose what was written in the seconds before it.
+**After a power failure**, or a crash of the operating system, everything is there that a program has synced with `fsync`, as `git` and `jj` do, and every file that was created, renamed or removed. What was written last without a sync can be lost, as on a local disk. The same is true if `kleya-spaced` crashes or is killed. Each of these waits for the disk, so work that creates very many small files, such as the checkout of a large repository, depends on how fast the disk syncs. If the disk reports an error while Kleya syncs, writes to the Space fail until you [mount it again](troubleshooting.md#every-write-to-a-space-fails-with-inputoutput-error).
 
 ### When the grant expires
 

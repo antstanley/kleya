@@ -410,7 +410,7 @@ One line for each workspace has its `state`, `unflushed_files`, `unflushed_bytes
 | `clean` | Every edit is in the bucket |
 | `pending` | Edits wait for the next flush |
 | `flushing` | Edits are being uploaded |
-| `failing` | Edits wait, and the last flush failed or the lease in the bucket was refused. A flush is repeated by itself. If another host has taken the workspace, you cannot change it any more |
+| `failing` | Edits wait, and the last flush failed or the lease in the bucket was refused. A flush is repeated by itself. If another host has taken the workspace, you cannot change it any more. Also shown if [the disk of the local store has failed](troubleshooting.md#every-write-to-a-space-fails-with-inputoutput-error) |
 | `paused` | A `strict` workspace could not check its lease for 120 seconds. It is read-only until it can, and keeps its edits |
 | `fenced` | Another host has taken the workspace. Edits that were not stored are in quarantine |
 | `suspended` | Edits wait for a new grant. Mount the Space again |

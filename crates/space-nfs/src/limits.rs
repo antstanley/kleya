@@ -11,7 +11,8 @@ pub const EXPORT_PATH_BYTES_MAX: usize = 1_024;
 pub const NFS_CONNECTIONS_MAX: usize = 16;
 /// Concurrent RPCs per NFS connection. At the limit the server stops reading from the socket.
 pub const NFS_INFLIGHT_RPCS_MAX: usize = 128;
-/// Portion of those RPCs that may wait for the store, a peer or an inode lock.
+/// Portion of those RPCs that may wait for the store, a peer or an inode lock. A write that waits
+/// only for local changes of the same file does not count.
 pub const NFS_COLD_RPCS_MAX: usize = 96;
 /// Pause after a failed accept, in milliseconds.
 pub const NFS_ACCEPT_RETRY_DELAY_MS: u64 = 100;
@@ -58,6 +59,23 @@ pub const STORE_RECORDS_BYTES: u64 = 16 * 1024 * 1024;
 /// Size of the file whose space is given up when a file is to be removed and something else has
 /// filled the volume, in bytes (32 MiB).
 pub const STORE_RESERVE_FILE_BYTES: u64 = 32 * 1024 * 1024;
+/// Longest time that a change which nobody waits for is not on the disk, in milliseconds, unless
+/// the disk is slower.
+pub const STORE_SYNC_DELAY_MS: u64 = 1_000;
+/// Changes from which on the store is synced without waiting for that time. Until then the
+/// database cannot use the space of older rows again.
+pub const STORE_SYNC_AT_CHANGES: u64 = 256;
+/// Changes from which on the pages of the database are synced once before writers are held up for
+/// the sync that makes them durable. For fewer, a second sync takes longer than it saves.
+pub const STORE_SYNC_AHEAD_CHANGES: u64 = 32;
+/// Extents, new and replaced ones, from which on the store is synced without waiting (8 MiB).
+pub const STORE_SYNC_AT_EXTENTS: usize = 128;
+/// Changes that are not on the disk from which on a write waits for it, whatever its client asks.
+pub const STORE_BACKLOG_CHANGES_MAX: u64 = 1_024;
+/// The same for extents (32 MiB).
+pub const STORE_BACKLOG_EXTENTS_MAX: usize = 512;
+/// Extents that are synced at the same time. File systems sync them together.
+pub const STORE_SYNC_THREADS: usize = 16;
 /// Memory for pages of the database that holds the cache's records, in bytes (4 MiB).
 pub const CACHE_RECORDS_MEMORY_BYTES: usize = 4 * 1024 * 1024;
 /// Locks for the files of the cache, each for the chunks whose digests share a first byte modulo
@@ -81,6 +99,16 @@ pub const RECLAIM_SCAN_FILES_MAX: usize = 4_096;
 
 const _: () = assert!(RECLAIM_BATCH_FILES < RECLAIM_SCAN_FILES_MAX);
 const _: () = assert!(CREATE_ATTEMPTS_MAX >= 2);
+const _: () = assert!(STORE_SYNC_THREADS > 0 && STORE_SYNC_THREADS <= STORE_SYNC_AT_EXTENTS);
+const _: () = assert!(STORE_SYNC_AHEAD_CHANGES < STORE_SYNC_AT_CHANGES);
+// Writers that go on while the store is synced do not reach the limit at once.
+const _: () = assert!(2 * STORE_SYNC_AT_CHANGES <= STORE_BACKLOG_CHANGES_MAX);
+const _: () = assert!(2 * STORE_SYNC_AT_EXTENTS <= STORE_BACKLOG_EXTENTS_MAX);
+// What waits to be deleted fits into the space that writes to files leave free.
+const _: () = assert!(
+    STORE_BACKLOG_EXTENTS_MAX as u64 * space_core::limits::LOCAL_EXTENT_BYTES as u64
+        <= STORE_RESERVE_BYTES
+);
 const _: () = assert!(EXPORT_TOKEN_BYTES >= 16);
 const _: () = assert!(2 * EXPORT_TOKEN_BYTES < EXPORT_PATH_BYTES_MAX);
 const _: () = assert!(NFS_CONNECTIONS_MAX >= 2);

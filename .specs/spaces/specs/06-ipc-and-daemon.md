@@ -64,7 +64,7 @@ kleya space daemon stop <name> [--force]
 | `clean` | Every edit is in a confirmed snapshot |
 | `pending` | Edits wait for the next flush |
 | `flushing` | A flush is under way. The counts are of edits that no confirmed snapshot has |
-| `failing` | Edits wait, and the last flush failed or the last heartbeat found a lease that it cannot accept. A failed flush is repeated by itself. The workspace is read-only if another host has taken it |
+| `failing` | Edits wait, and the last flush failed or the last heartbeat found a lease that it cannot accept. A failed flush is repeated by itself. The workspace is read-only if another host has taken it. Also, with or without edits, if the [local store could not be synced](05-loopback-nfs-and-recovery.md#syncing-the-local-store): nothing is changed or uploaded until the Space is mounted again |
 | `paused` | The lease of a `strict` workspace could not be checked in time. The workspace is read-only until a check succeeds, and keeps any edits that wait |
 | `fenced` | Another host has taken the workspace, and every edit made here is in quarantine. It stays `fenced` until it is attached again |
 | `suspended` | Edits wait for a grant |

@@ -1,7 +1,10 @@
 //! Records of the cached chunks on disk, from which the index is loaded when a store is opened.
 
 use super::index::CachedChunk;
-use crate::{limits::CACHE_RECORDS_MEMORY_BYTES, storage::map_redb};
+use crate::{
+    limits::CACHE_RECORDS_MEMORY_BYTES,
+    storage::{disk::DatabaseFile, map_redb},
+};
 use redb::{Builder, Database, Durability, ReadableTable, ReadableTableMetadata, TableDefinition};
 use space_core::{
     crypto::{open_local_blob, seal_local_blob},
@@ -9,7 +12,11 @@ use space_core::{
     model::Blake3Digest,
     Result,
 };
-use std::{fs, os::unix::fs::PermissionsExt, path::Path};
+use std::{
+    fs::{self, OpenOptions},
+    os::unix::fs::{OpenOptionsExt, PermissionsExt},
+    path::Path,
+};
 
 /// Sealed records by digest. The keys are not encrypted, like those of the store's other tables.
 const CHUNKS: TableDefinition<&[u8; 32], &[u8]> = TableDefinition::new("chunks");
@@ -50,7 +57,11 @@ impl CacheRecords {
     pub(super) fn open(path: &Path) -> Result<Self> {
         let mut builder = Builder::new();
         builder.set_cache_size(CACHE_RECORDS_MEMORY_BYTES);
-        let db = builder.create(path).map_err(map_redb)?;
+        let mut options = OpenOptions::new();
+        options.read(true).write(true).create(true).truncate(false);
+        let file = options.mode(0o600).open(path)?;
+        let file = DatabaseFile::new(path, file)?.that_may_lag();
+        let db = builder.create_with_backend(file).map_err(map_redb)?;
         fs::set_permissions(path, fs::Permissions::from_mode(0o600))?;
         let tx = db.begin_write().map_err(map_redb)?;
         let _ = tx.open_table(CHUNKS).map_err(map_redb)?;

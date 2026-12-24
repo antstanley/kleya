@@ -10,7 +10,7 @@ use space_core::{
     Result,
 };
 use space_nfs::{
-    limits::NFS_COLD_RPCS_MAX,
+    limits::{NFS_COLD_RPCS_MAX, NFS_INFLIGHT_RPCS_MAX},
     proto::{nfs_proc, NfsStat3, NFS_PROGRAM},
     xdr::{XdrReader, XdrWriter},
     ChunkHydrator, ChunkOrigin, ColdReadPolicy, EncryptedLocalStore, FetchIntent, NfsEndpoint,
@@ -288,6 +288,77 @@ async fn warm_reads_go_on_while_as_many_cold_ones_wait_as_may() {
         }
         let read = space.client.read_file(&late, 0, 9).await;
         assert_eq!(read, (0, b"cold file".to_vec()));
+        space.server.shutdown().await;
+    }
+}
+
+/// Send `count` writes of one letter each to a file, next to one another.
+async fn send_writes(space: &mut Mounted, file: &[u8], count: usize) -> BTreeSet<u32> {
+    let mut sent = BTreeSet::new();
+    for offset in 0..count {
+        let mut w = XdrWriter::new();
+        w.write_opaque(file);
+        w.write_u64(offset as u64);
+        w.write_u32(1);
+        w.write_u32(2);
+        w.write_opaque(b"x");
+        let args = w.into_bytes();
+        let write = space.client.send(NFS_PROGRAM, nfs_proc::WRITE, &args);
+        sent.insert(write.await.unwrap());
+    }
+    sent
+}
+
+/// A client writes a large file with as many calls at a time as it may have.
+#[tokio::test]
+async fn writes_that_wait_only_for_one_another_are_never_put_off() {
+    let sockets = private_dir();
+    for endpoint in endpoints(sockets.path()) {
+        let mut space = Mounted::new(endpoint, 0).await;
+        let file = space.client.create_unchecked(&space.dev, "large").await;
+        let file = file.1.unwrap();
+        let ino = space.vfs.lookup_rel_path("ws/dev/large").unwrap().unwrap();
+        let count = NFS_INFLIGHT_RPCS_MAX - 1;
+        const { assert!(NFS_INFLIGHT_RPCS_MAX - 1 > NFS_COLD_RPCS_MAX) };
+        let locks = space.vfs.inode_locks().clone();
+        let first = locks.exclusive(ino).await;
+        let mut sent = send_writes(&mut space, &file, count).await;
+        wait_until(1 + count, || locks.users(ino)).await;
+        space.read_warm().await;
+        drop(first);
+        while !sent.is_empty() {
+            let (xid, result) = space.receive().await;
+            assert_eq!(status(&result), 0);
+            assert!(sent.remove(&xid));
+        }
+        let content = space.client.read_file(&file, 0, 1_000).await;
+        assert_eq!(content, (0, vec![b'x'; count]));
+        space.server.shutdown().await;
+    }
+}
+
+/// They wait for as long as the chunk that the first one needs, so they leave places for others.
+#[tokio::test]
+async fn writes_behind_one_that_waits_for_a_chunk_are_put_off_beyond_the_limit() {
+    let sockets = private_dir();
+    for endpoint in endpoints(sockets.path()) {
+        let mut space = Mounted::new(endpoint, 1).await;
+        let file = space.cold[0].clone();
+        let count = NFS_INFLIGHT_RPCS_MAX - 1;
+        let mut sent = send_writes(&mut space, &file, count).await;
+        for _ in NFS_COLD_RPCS_MAX..count {
+            let (xid, result) = space.receive().await;
+            assert_eq!(status(&result), NfsStat3::Jukebox as u32);
+            assert!(sent.remove(&xid));
+        }
+        assert_eq!(sent.len(), NFS_COLD_RPCS_MAX);
+        space.read_warm().await;
+        space.gate.open.send_replace(true);
+        while !sent.is_empty() {
+            let (xid, result) = space.receive().await;
+            assert_eq!(status(&result), 0);
+            assert!(sent.remove(&xid));
+        }
         space.server.shutdown().await;
     }
 }

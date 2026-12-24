@@ -59,6 +59,9 @@ impl SpaceVfs {
     }
 
     /// Commit what a client has changed at `rel_paths`, together with the marks that say so.
+    ///
+    /// The change is not durable yet. The server waits for that before it answers, if the client
+    /// has to be told so, and holds no lock meanwhile.
     pub(super) fn commit_edit(
         &self,
         mut tx: StoreTx<'_>,
@@ -76,7 +79,7 @@ impl SpaceVfs {
                 marks.iter().filter(|mark| edits.mark(mark)).count() > 0
             })?;
         }
-        tx.commit()?;
+        tx.commit_unsynced()?;
         self.edit_clock.note(&marks);
         Ok(())
     }

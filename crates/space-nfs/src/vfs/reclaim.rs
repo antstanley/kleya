@@ -135,7 +135,8 @@ impl SpaceVfs {
                     tx.put_inode(&inode)?;
                     recorded.push((inode.ino, inode.ctime_ns));
                 }
-                tx.commit()?;
+                // If this is lost, the files are stored once more. Programs do not wait for it.
+                tx.commit_unsynced()?;
             }
             crate::crash_point();
             self.reclaim.flushed().extend(recorded);
@@ -184,6 +185,10 @@ impl SpaceVfs {
     /// flushed files without waiting, and then what is kept for snapshots under way. `writing` is
     /// the file that the space is for. Returns whether that has made any.
     pub(super) fn reclaim_at_once(&self, bytes: u64, writing: Option<u64>) -> bool {
+        let had_replaced = self.store.free_replaced();
+        if had_replaced && self.store.missing_space(bytes) == 0 {
+            return true;
+        }
         // More than `bytes`, because the store keeps some space free for itself. A volume may
         // report freed space only later, so what is freed is counted.
         let (mut freed, missing) = (0, self.store.missing_space(bytes).max(1));
@@ -202,9 +207,10 @@ impl SpaceVfs {
                 }
             }
         }
+        self.store.free_replaced();
         // A snapshot that does not know yet which files it needs has kept what was given up.
         let is_kept = self.store.pinned_extents() > 0 && self.store.missing_space(bytes) > 0;
-        (freed >= missing && !is_kept) || self.store.give_up_pinned() || freed > 0
+        (freed >= missing && !is_kept) || self.store.give_up_pinned() || freed > 0 || had_replaced
     }
 
     /// Copy the content of a file that waits since `until_ns` into the cache.
@@ -270,7 +276,8 @@ impl SpaceVfs {
             done.bytes = done.bytes.saturating_add(inode.size);
             gone.push(ino);
         }
-        tx.commit()?;
+        // The extents stay until this is durable, and programs do not wait for that.
+        tx.commit_unsynced()?;
         let mut flushed = self.reclaim.flushed();
         for ino in gone {
             flushed.remove(&ino);

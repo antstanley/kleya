@@ -5,14 +5,17 @@ use super::{orders::Random, *};
 use space_nfs::proto::{CreateHow3, SAttr3};
 use std::{
     collections::btree_map::Entry,
-    sync::atomic::{AtomicBool, Ordering},
+    sync::atomic::{AtomicBool, AtomicUsize, Ordering},
 };
 
 const PROGRAMS: u64 = 4;
 const NAMES: u64 = 5;
 /// Enough for files of several chunks.
 const FILE_BYTES_MAX: usize = 400_000;
+/// Least number of steps. A program goes on until there were enough flushes beside it.
 const STEPS: u64 = 150;
+const FLUSHES_MIN: usize = 4;
+const RECLAIMED_MIN: usize = 11;
 
 fn below(random: &mut Random, bound: usize) -> usize {
     usize::try_from(random.below(bound as u64)).unwrap()
@@ -138,14 +141,13 @@ async fn count_up(vfs: Arc<SpaceVfs>, files: [u64; 2], ended: Arc<AtomicBool>) {
     }
 }
 
-fn reclaim_until(vfs: &SpaceVfs, ended: &AtomicBool) -> usize {
-    let mut files = 0;
+fn reclaim_until(vfs: &SpaceVfs, ended: &AtomicBool, files: &AtomicUsize) {
     while !ended.load(Ordering::SeqCst) {
-        files += vfs.reclaim_quiet(u64::MAX, || false).unwrap().files;
+        let given_up = vfs.reclaim_quiet(u64::MAX, || false).unwrap();
+        files.fetch_add(given_up.files, Ordering::SeqCst);
         orders::remove_files(vfs.store().cache_dir());
         std::thread::sleep(Duration::from_millis(2));
     }
-    files
 }
 
 /// `KLEYA_TEST_ORDERS=<first>..<end>` tries those seeds instead.
@@ -172,7 +174,11 @@ async fn run_side_by_side(seed: u64) {
     let ended = Arc::new(AtomicBool::new(false));
     let counting = tokio::spawn(count_up(Arc::clone(&vfs), counted, Arc::clone(&ended)));
     let (reclaimed_vfs, until) = (Arc::clone(&vfs), Arc::clone(&ended));
-    let reclaiming = tokio::task::spawn_blocking(move || reclaim_until(&reclaimed_vfs, &until));
+    let reclaimed = Arc::new(AtomicUsize::new(0));
+    let files = Arc::clone(&reclaimed);
+    let reclaiming =
+        tokio::task::spawn_blocking(move || reclaim_until(&reclaimed_vfs, &until, &files));
+    let is_enough = Arc::new(AtomicBool::new(false));
     let programs = (0..PROGRAMS).map(|number| {
         let mut program = Program {
             vfs: Arc::clone(&vfs),
@@ -183,9 +189,12 @@ async fn run_side_by_side(seed: u64) {
             content: BTreeMap::new(),
             names: BTreeMap::new(),
         };
+        let is_enough = Arc::clone(&is_enough);
         tokio::spawn(async move {
-            for _ in 0..STEPS {
+            let mut steps = 0;
+            while steps < STEPS || !is_enough.load(Ordering::SeqCst) {
                 program.step().await;
+                steps += 1;
             }
             program
         })
@@ -200,11 +209,12 @@ async fn run_side_by_side(seed: u64) {
         let is_one_moment = first == second || first == second.checked_add(1).unwrap_or(1);
         assert!(is_one_moment, "{first} {second}");
         flushes += 1;
+        let has_reclaimed = reclaimed.load(Ordering::SeqCst) >= RECLAIMED_MIN;
+        is_enough.store(flushes >= FLUSHES_MIN && has_reclaimed, Ordering::SeqCst);
     }
     ended.store(true, Ordering::SeqCst);
     counting.await.unwrap();
-    let reclaimed = reclaiming.await.unwrap();
-    assert!(flushes > 3 && reclaimed > 10, "{flushes} {reclaimed}");
+    reclaiming.await.unwrap();
 
     let snapshot = host.flush().await.unwrap();
     let mut expected = lab.files_of(&snapshot).await.unwrap();

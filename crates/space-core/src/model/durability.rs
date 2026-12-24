@@ -57,7 +57,7 @@ pub enum WorkspaceFlushState {
     Pending,
     /// A flush is storing them.
     Flushing,
-    /// The last flush failed. The edits are kept.
+    /// The last flush failed, or the disk of the local store has. The edits are kept.
     Failing,
     /// The workspace is read-only, because its lease could not be checked for as long as `strict`
     /// allows. A successful check ends that. There may be edits.

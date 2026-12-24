@@ -126,6 +126,7 @@ impl StoreDir {
         self.delete()?;
         ensure_private_dir(&self.path)
             .map_err(|err| SpaceError::Io(io::Error::other(err.to_string())))?;
+        sync_names_of(&self.path)?;
         crash_point();
         LocalStoreRecord::new(space_id)
     }
@@ -169,6 +170,22 @@ impl StoreDir {
     }
 }
 
+/// Directories above a store that belong to this program: that of the Space, and that of all.
+const OWN_DIRS: usize = 2;
+
+/// Make a directory survive a power failure with its name. The ones above it may be as new, also
+/// from an earlier run, up to one that this user has not made and need not be able to read.
+fn sync_names_of(path: &Path) -> Result<()> {
+    assert!(path.file_name().is_some());
+    for (above, dir) in path.ancestors().skip(1).enumerate() {
+        match File::open(dir).and_then(|dir| dir.sync_all()) {
+            Err(_) if above >= OWN_DIRS => break,
+            synced => synced?,
+        }
+    }
+    Ok(())
+}
+
 impl LocalStore {
     /// Its database, extents and cache.
     #[must_use]
@@ -209,7 +226,8 @@ impl LocalStore {
         if self.store.is_locked() {
             return Ok(());
         }
-        let is_flushed = self.is_flushed();
+        // The record must not be ahead of the store that it speaks about.
+        let is_flushed = self.store.sync().and_then(|()| self.is_flushed());
         self.store.lock();
         crash_point();
         self.set_flushed(is_flushed?)

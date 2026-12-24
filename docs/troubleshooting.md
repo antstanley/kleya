@@ -159,6 +159,12 @@ The disk that holds the Space's local store is full, even without the [chunk cac
 
 Remove files in the Space, or free space elsewhere on the disk. The Space keeps 32 MiB of the disk so that files can be removed even if another program has filled it. If removing fails too, that has been used up, so free some space elsewhere first. The Space goes on without being mounted again.
 
+### Every write to a Space fails with `Input/output error`
+
+The disk with the Space's local store has reported an error while Kleya synced it. From then on Kleya cannot know what is on the disk, so it takes no more changes and calls nothing stored. Files stay readable, but edits that are not in the bucket yet are not uploaded either. `kleya space status` shows the workspaces as `failing`, and like the log of `kleya-spaced` says `the local store could not be synced`, with the reason.
+
+Check the disk first. Then unmount the Space with `kleya space unmount work --offline`, and mount it again. If the command says that the Space has refused some of what programs have written, that part is lost: repeat the command. Everything that was synced before the error is there. Compare the files that you changed last.
+
 ### `the mountpoint is busy`
 
 `kleya space unmount` exits `74` and changes nothing while a program has a file open below the mountpoint or works in it. Find it, end it and repeat the command:

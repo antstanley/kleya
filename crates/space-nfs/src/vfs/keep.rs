@@ -93,18 +93,30 @@ impl SpaceVfs {
     /// Store the content of a file with it. Nothing that a client can see changes. If the content
     /// cannot be had, nothing is stored.
     ///
-    /// Fails if the local store does, and if the chunks do not make up the file.
+    /// Once it says that the content is here, that survives a power failure, because the next
+    /// snapshot, and with it the bucket, can be without the content. Fails if the local store
+    /// does, and if the chunks do not make up the file.
     pub async fn store_content(&self, ino: u64) -> Result<Kept> {
-        match self.store_content_once(ino).await {
+        match self.store_content_durably(ino).await {
             Err(err) if is_out_of_space(&err) && self.reclaim_at_once(1, Some(ino)) => {
-                self.store_content_once(ino).await
+                self.store_content_durably(ino).await
             }
             done => done,
         }
     }
 
+    async fn store_content_durably(&self, ino: u64) -> Result<Kept> {
+        let kept = self.store_content_once(ino).await?;
+        if matches!(kept, Kept::Here) {
+            // Also if it was here before, because an earlier attempt can have ended before this.
+            self.store.synced().await?;
+        }
+        Ok(kept)
+    }
+
     async fn store_content_once(&self, ino: u64) -> Result<Kept> {
         let lock = self.inode_locks.exclusive(ino).await;
+        let _wait = lock.wait_long();
         let Some(inode) = self.store.get_inode(ino)?.filter(StoredInode::is_remote) else {
             return Ok(Kept::Here);
         };
@@ -168,21 +180,24 @@ impl SpaceVfs {
         Ok(())
     }
 
-    /// Commit `change` to a locked file, unless it has been deleted.
+    /// Commit `change` to a locked file, unless it has been deleted. It is not durable yet.
     fn change_remote(
         &self,
         lock: &ExclusiveInodeLock,
         room: Room,
         change: impl FnOnce(&mut StoreTx<'_>, &mut StoredInode) -> Result<()>,
     ) -> Result<()> {
-        let _guard = self.no_mutation()?;
-        let mut tx = self.store.begin(room)?;
-        let Some(mut inode) = tx.inode(lock.ino())? else {
-            return Ok(());
-        };
-        assert!(inode.is_remote());
-        change(&mut tx, &mut inode)?;
-        tx.commit()
+        {
+            let _guard = self.no_mutation()?;
+            let mut tx = self.store.begin(room)?;
+            let Some(mut inode) = tx.inode(lock.ino())? else {
+                return Ok(());
+            };
+            assert!(inode.is_remote());
+            change(&mut tx, &mut inode)?;
+            tx.commit_unsynced()?;
+        }
+        self.store.catch_up()
     }
 }
 

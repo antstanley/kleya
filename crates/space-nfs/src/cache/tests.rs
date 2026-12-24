@@ -1,5 +1,8 @@
-use super::*;
-use crate::EncryptedLocalStore;
+use super::{index::CachedChunk, *};
+use crate::{
+    storage::disk::power::{Dice, Recording},
+    EncryptedLocalStore,
+};
 use zeroize::Zeroizing;
 use ChunkOrigin::{Prefetch, Read};
 
@@ -419,6 +422,15 @@ fn space_is_kept_for_what_has_to_be_possible_on_a_full_volume() {
     assert_eq!(cache.reserve.missing_bytes(), KEPT);
     assert_eq!(cache.available_bytes(), NEEDED - 1 + KEPT);
 
+    // A sync that nobody waits for leaves it alone.
+    for (free, is_enough) in [(NEEDED - 1, false), (NEEDED, true), (NEEDED + 1, true)] {
+        disk.leave_free(NEEDED + KEPT);
+        cache.restore_reserve();
+        disk.leave_free(free);
+        assert_eq!(cache.free_space(NEEDED, false).is_ok(), is_enough);
+        assert_eq!(cache.reserve.missing_bytes(), 0);
+    }
+
     // It is not enough if others have taken even more.
     for (free, is_enough) in [(NEEDED - KEPT, true), (NEEDED - KEPT - 1, false)] {
         disk.leave_free(NEEDED + KEPT);
@@ -604,4 +616,42 @@ fn the_index_of_a_full_cache_is_small_and_loads_fast() {
     );
     assert!(grown <= 50_000_000, "{grown}");
     assert!(late <= Duration::from_secs(2), "{late:?}");
+}
+
+/// `redb` panics about a file that is shorter than it says, and the cache could not be replaced.
+#[test]
+fn the_records_open_after_a_power_failure_while_their_file_grows() {
+    const BATCHES: u64 = 8;
+    const BATCH_CHUNKS: u64 = 4_000;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join(RECORDS_FILE);
+    let records = CacheRecords::open(&path).unwrap();
+    let before = fs::metadata(&path).unwrap().len();
+    let recording = Recording::start(dir.path(), std::slice::from_ref(&path));
+    for batch in 0..BATCHES {
+        let chunk = |number: u64| CachedChunk {
+            digest: Blake3Digest::hash(&number.to_le_bytes()),
+            bytes: 1,
+            used_seq: number,
+            unread: false,
+        };
+        let first = batch * BATCH_CHUNKS;
+        let chunks: Vec<_> = (first..first + BATCH_CHUNKS).map(chunk).collect();
+        records.update(&[7; 32], &[], &chunks).unwrap();
+    }
+    assert!(
+        fs::metadata(&path).unwrap().len() > before,
+        "it has not grown"
+    );
+    let mut dice = Dice::new(4);
+    for _ in 0..80 {
+        let after = tempfile::tempdir().unwrap();
+        let moment = dice.below(recording.moment() + 1);
+        recording.fail_at(moment, &mut dice, after.path());
+        let records = CacheRecords::open(&after.path().join(RECORDS_FILE)).unwrap();
+        let (chunks, unreadable) = records.load(&[7; 32]).unwrap();
+        // Each batch is there as a whole or not at all.
+        assert_eq!(chunks.len() as u64 % BATCH_CHUNKS, 0);
+        assert_eq!(unreadable.len(), 0);
+    }
 }

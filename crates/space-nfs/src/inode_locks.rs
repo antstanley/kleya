@@ -9,6 +9,10 @@
 //! follows the requests in progress, each of which has one lock at a time, and not the number of
 //! files.
 //!
+//! A holder that waits for something else, such as a remote chunk, keeps everybody behind it
+//! waiting for as long. It says so with [`ExclusiveInodeLock::wait_long`], and whoever shares a
+//! lock counts as one that does. Every other holder gives the lock back without waiting.
+//!
 //! Lock order: an inode lock comes before the metadata lock of the file system. A task that has
 //! an inode lock takes no second one, except with `try_exclusive` or `try_shared`, which never
 //! wait.
@@ -17,12 +21,14 @@ use std::{
     collections::BTreeMap,
     sync::{Arc, Mutex, MutexGuard, PoisonError},
 };
-use tokio::sync::{OwnedRwLockReadGuard, OwnedRwLockWriteGuard, RwLock};
+use tokio::sync::{watch, OwnedRwLockReadGuard, OwnedRwLockWriteGuard, RwLock};
 
 /// Lock of one inode, and how many tasks hold it or wait for it.
 struct Entry {
     lock: Arc<RwLock<()>>,
     users: usize,
+    /// Number of holders that wait for something else.
+    waiting_holders: watch::Sender<usize>,
 }
 
 type Entries = Mutex<BTreeMap<u64, Entry>>;
@@ -44,6 +50,17 @@ struct User {
     ino: u64,
 }
 
+impl User {
+    fn wait_long(&self) -> LongWait {
+        let entries = locked(&self.entries);
+        let entry = entries.get(&self.ino);
+        // The entry stays for as long as it has this user.
+        debug_assert!(entry.is_some());
+        let unknown = watch::Sender::default();
+        LongWait::new(entry.map_or(&unknown, |entry| &entry.waiting_holders))
+    }
+}
+
 impl Drop for User {
     fn drop(&mut self) {
         let mut entries = locked(&self.entries);
@@ -57,9 +74,30 @@ impl Drop for User {
     }
 }
 
+/// A holder of a lock waits for something else until this is dropped.
+#[must_use = "the wait is over when this is dropped"]
+pub struct LongWait(watch::Sender<usize>);
+
+impl LongWait {
+    fn new(waiting_holders: &watch::Sender<usize>) -> Self {
+        waiting_holders.send_modify(|count| *count += 1);
+        Self(waiting_holders.clone())
+    }
+}
+
+impl Drop for LongWait {
+    fn drop(&mut self) {
+        self.0.send_modify(|count| {
+            debug_assert!(*count > 0);
+            *count -= 1;
+        });
+    }
+}
+
 /// The lock of an inode, shared with others. It is given back when this is dropped.
 #[must_use = "the lock is given back when this is dropped"]
 pub struct SharedInodeLock {
+    _wait: LongWait,
     // Dropped in this order, so that a lock without users is free.
     _guard: OwnedRwLockReadGuard<()>,
     user: User,
@@ -87,6 +125,11 @@ impl ExclusiveInodeLock {
     pub const fn ino(&self) -> u64 {
         self.user.ino
     }
+
+    /// Say that the holder is about to wait for something else than this lock.
+    pub fn wait_long(&self) -> LongWait {
+        self.user.wait_long()
+    }
 }
 
 impl InodeLocks {
@@ -103,6 +146,7 @@ impl InodeLocks {
             Err(_) => lock.read_owned().await,
         };
         SharedInodeLock {
+            _wait: user.wait_long(),
             _guard: guard,
             user,
         }
@@ -127,6 +171,7 @@ impl InodeLocks {
         let (user, lock) = self.enter(ino);
         let guard = lock.try_read_owned().ok()?;
         Some(SharedInodeLock {
+            _wait: user.wait_long(),
             _guard: guard,
             user,
         })
@@ -157,12 +202,28 @@ impl InodeLocks {
             .map_or(0, |entry| entry.users)
     }
 
+    /// Return once a wait for the lock of `ino` can take long, because a holder waits for
+    /// something else, or at once if nobody uses the lock.
+    pub(crate) async fn held_long(&self, ino: u64) {
+        let waiting_holders = {
+            let entries = locked(&self.entries);
+            entries
+                .get(&ino)
+                .map(|entry| entry.waiting_holders.subscribe())
+        };
+        if let Some(mut waiting_holders) = waiting_holders {
+            // An error means that nobody uses the lock any more.
+            let _ = waiting_holders.wait_for(|count| *count > 0).await;
+        }
+    }
+
     /// Count the caller among the users of the lock of `ino`, which may be new.
     fn enter(&self, ino: u64) -> (User, Arc<RwLock<()>>) {
         let mut entries = locked(&self.entries);
         let entry = entries.entry(ino).or_insert_with(|| Entry {
             lock: Arc::new(RwLock::new(())),
             users: 0,
+            waiting_holders: watch::Sender::new(0),
         });
         entry.users += 1;
         assert!(entry.users > 0);
@@ -253,6 +314,32 @@ mod tests {
         drop(held);
         assert_eq!(locks.in_use(), 0);
         assert!(locks.try_exclusive(20).is_some());
+    }
+
+    #[tokio::test]
+    async fn a_wait_is_long_only_while_a_holder_waits_for_something_else() {
+        let locks = InodeLocks::default();
+        assert!(
+            ends(pin!(locks.held_long(20))).await.is_some(),
+            "it is free"
+        );
+        let held = locks.exclusive(20).await;
+        let mut long = pin!(locks.held_long(20));
+        assert!(ends(long.as_mut()).await.is_none());
+        let (first, second) = (held.wait_long(), held.wait_long());
+        assert!(ends(long).await.is_some());
+        drop(first);
+        assert!(ends(pin!(locks.held_long(20))).await.is_some());
+        drop(second);
+        assert!(ends(pin!(locks.held_long(20))).await.is_none());
+        drop(held);
+
+        let shared = [locks.shared(20).await, locks.try_shared(20).unwrap()];
+        assert!(ends(pin!(locks.held_long(20))).await.is_some());
+        drop(shared);
+        let _held = locks.exclusive(20).await;
+        let mut long = pin!(locks.held_long(20));
+        assert!(ends(long.as_mut()).await.is_none());
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
