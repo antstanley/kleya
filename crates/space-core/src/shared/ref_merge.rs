@@ -961,6 +961,46 @@ mod tests {
     }
 
     #[test]
+    fn a_branch_moves_only_when_its_commit_has_a_copy_in_the_store() {
+        let (main, copied) = ("refs/heads/main", copy("main"));
+        let first = Case::new(&[(main, 1)], &[(main, 3)], &[(main, 11)]);
+        let next = Case::new(&[(main, 1)], &[(main, 3)], &[(main, 11), (&copied, 3)]);
+        let mut bases = first.bases();
+        bases.record(&first.merged(), true);
+        let next = next.with_bases(&bases, &ancestry(), merge_refs);
+        for (merge, is_published) in [(first.merged(), false), (next, true)] {
+            assert_eq!(merge.publishes(), !is_published);
+            let order = merge.changes.iter().map(|change| change.name.as_str());
+            assert_eq!(order.collect::<Vec<_>>(), [copied.as_str(), main]);
+            let mut waits = merge.changes.iter().map(|change| change.after_publish);
+            assert!(waits.all(|waits| waits != is_published));
+        }
+    }
+
+    #[test]
+    fn only_an_unused_copy_of_this_host_goes_when_it_is_contained() {
+        let main = "refs/heads/main";
+        let merged = |copy: &str, local: u8, is_held: bool| {
+            let settled = [(main, 4), (copy, 3)];
+            let mut case = Case::new(&settled, &[(main, 4), (copy, local)], &settled);
+            if is_held {
+                case = case.holding(copy);
+            }
+            case.merged().stored.get(copy).cloned()
+        };
+        let copied = copy("main");
+        assert_eq!(merged(&copied, 3, false), None);
+        assert_eq!(merged(&format!("{copied}-2"), 3, false), None);
+        let there = |number| Some(RefValue::Oid(oid(number)));
+        assert_eq!(merged(&copied, 3, true), there(3), "a worktree has it");
+        assert_eq!(merged(&copied, 2, false), there(2), "the user moved it");
+        for end in ["b2b2b2b2", "a1a1a1a1-1", "a1a1a1a1-02", "a1a1a1a1-x"] {
+            let other = format!("{MINE}/main-{end}");
+            assert_eq!(merged(&other, 3, false), there(3), "{other}");
+        }
+    }
+
+    #[test]
     fn a_copy_does_not_go_below_another_ref() {
         let (branch, other) = ("refs/heads/feat/x", format!("{MINE}/feat"));
         for (local, stored) in [
