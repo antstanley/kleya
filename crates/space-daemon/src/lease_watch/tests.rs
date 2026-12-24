@@ -193,6 +193,55 @@ fn setting_the_wall_clock_back_gains_no_time() {
     assert_eq!(bench.writes("strict"), Writes::Held);
 }
 
+/// The write waits for a check, and nothing else may be due for a while.
+#[test]
+fn a_hold_is_checked_also_if_the_wall_clock_was_set_forward_and_back() {
+    let bench = Bench::new();
+    bench.clock.advance(LEASE_HEARTBEAT_SECONDS);
+    bench.check("strict");
+    bench.clock.set(T0 + LEASE_STRICT_GRACE_SECONDS);
+    assert_eq!(bench.writes("strict"), Writes::Held);
+    bench.clock.set(T0 + LEASE_HEARTBEAT_SECONDS);
+    assert_eq!(bench.writes("strict"), Writes::Held);
+    assert_eq!(bench.beat_of("strict"), Some(Beat::LastCheck));
+    let asked = bench.check("strict");
+    bench.watch.note_checked(&name("strict"), asked);
+    assert_eq!(bench.writes("strict"), Writes::Allowed);
+}
+
+#[test]
+fn a_lease_that_this_run_has_not_checked_is_checked_before_the_first_write() {
+    let bench = Bench::new();
+    bench.watch.clear();
+    bench.sync(Moment::LONG_AGO, &[]);
+    assert_eq!(bench.writes("loose"), Writes::Allowed);
+    assert_eq!(bench.writes("strict"), Writes::Held);
+    assert_eq!(bench.beat_of("strict"), Some(Beat::LastCheck));
+}
+
+/// Nobody waits for the next look at the clock when an ordinary check was under way.
+#[tokio::test(start_paused = true)]
+async fn the_last_check_follows_a_check_that_was_under_way_at_once() {
+    let bench = Bench::new();
+    bench.clock.advance(LEASE_STRICT_GRACE_SECONDS - 1);
+    assert_eq!(bench.watch.begin_beats().len(), 2);
+    bench.clock.advance(1);
+    assert_eq!(bench.writes("strict"), Writes::Held);
+    bench.watch.limit_met().await;
+    // The daemon looks, and finds the other check still running.
+    assert_eq!(bench.watch.begin_beats(), Vec::new());
+    bench.check("loose");
+    bench.watch.end_beat(&name("loose"));
+    let soon = Duration::from_millis(1);
+    let told = tokio::time::timeout(soon, bench.watch.limit_met()).await;
+    assert!(told.is_err(), "nothing waits for that one");
+    bench.watch.end_beat(&name("strict"));
+    let told = tokio::time::timeout(soon, bench.watch.limit_met()).await;
+    assert!(told.is_ok());
+    let beats = bench.watch.begin_beats();
+    assert_eq!(beats, [(name("strict"), Beat::LastCheck)]);
+}
+
 #[test]
 fn an_answer_from_before_the_sleep_does_not_count() {
     let bench = Bench::new();
@@ -234,6 +283,26 @@ fn the_kernel_writes_back_before_the_pause() {
     assert!(bench.watch.is_paused(&name("strict")));
     let state = bench.watch.lease_state(&name("strict"));
     assert_eq!(state, WorkspaceLeaseState::Paused);
+}
+
+/// The kernel would wait for the end of a hold that only the end of its own write-back brings.
+#[test]
+fn the_limit_does_not_stop_the_write_back_after_a_takeover() {
+    let bench = Bench::new();
+    bench.clock.advance(LEASE_STRICT_GRACE_SECONDS - 1);
+    bench.watch.let_write_back(&name("strict"));
+    bench.clock.advance(1);
+    assert_eq!(bench.writes("strict"), Writes::Allowed);
+    assert!(!bench.holds());
+    // If that fails, the limit applies again.
+    assert_eq!(bench.beat_of("strict"), Some(Beat::LastCheck));
+    assert_eq!(bench.writes("strict"), Writes::Held);
+
+    // What is paused already accepts nothing.
+    bench.watch.begin_write_back(&name("strict"));
+    assert!(bench.watch.end_write_back(&name("strict")));
+    bench.watch.let_write_back(&name("strict"));
+    assert_eq!(bench.writes("strict"), Writes::Refused);
 }
 
 #[test]

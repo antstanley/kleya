@@ -3,24 +3,19 @@
 
 mod support;
 
-use space_core::model::{SpaceName, WorkspaceName};
+use space_core::model::WorkspaceName;
 use space_nfs::{
     limits::NFS_COLD_RPCS_MAX,
     proto::{access3, nfs_proc, NfsStat3, NFS_PROGRAM},
     xdr::{XdrReader, XdrWriter},
-    ColdReadPolicy, EncryptedLocalStore, LeaseGate, NfsServer, NfsServerHandle,
-    OfflineChunkHydrator, SpaceVfs, Writes,
+    ColdReadPolicy, NfsServer, NfsServerHandle, SpaceVfs, Writes,
 };
 use std::{
-    collections::BTreeMap,
-    sync::{
-        atomic::{AtomicUsize, Ordering},
-        Arc, Mutex,
-    },
+    sync::{atomic::Ordering, Arc},
     time::Duration,
 };
-use support::{accepted, endpoints, private_dir, Attrs, RpcClient};
-use tokio::{sync::watch, time::timeout};
+use support::{accepted, endpoints, gate::Switch, gated_space, private_dir, Attrs, RpcClient};
+use tokio::time::timeout;
 
 /// Far longer than anything here takes, so that only a hang reaches it.
 const LIMIT: Duration = Duration::from_secs(30);
@@ -28,47 +23,6 @@ const LIMIT: Duration = Duration::from_secs(30);
 const OK: u32 = NfsStat3::Ok as u32;
 const JUKEBOX: u32 = NfsStat3::Jukebox as u32;
 const ROFS: u32 = NfsStat3::RoFs as u32;
-
-/// Gate that says what a test has set, and `Allowed` for every other workspace.
-struct Switch {
-    writes: Mutex<BTreeMap<WorkspaceName, Writes>>,
-    holds: watch::Sender<bool>,
-    /// How many changes it has held up.
-    held: AtomicUsize,
-}
-
-impl LeaseGate for Switch {
-    fn writes(&self, workspace: &WorkspaceName) -> Writes {
-        let writes = self.writes.lock().unwrap();
-        let writes = writes.get(workspace).copied().unwrap_or(Writes::Allowed);
-        if writes == Writes::Held {
-            self.held.fetch_add(1, Ordering::SeqCst);
-        }
-        writes
-    }
-
-    fn holds(&self) -> watch::Receiver<bool> {
-        self.holds.subscribe()
-    }
-}
-
-impl Switch {
-    fn set(&self, workspace: &str, to: Writes) {
-        let mut writes = self.writes.lock().unwrap();
-        writes.insert(WorkspaceName::new(workspace).unwrap(), to);
-        let holds = writes.values().any(|writes| *writes == Writes::Held);
-        self.holds.send_replace(holds);
-    }
-
-    async fn wait_until_held(&self, count: usize) {
-        let reached = async {
-            while self.held.load(Ordering::SeqCst) < count {
-                tokio::time::sleep(Duration::from_millis(1)).await;
-            }
-        };
-        timeout(LIMIT, reached).await.unwrap();
-    }
-}
 
 /// A mounted Space with the workspaces `dev` and `other`. `dev` has a file and a directory.
 struct Mounted {
@@ -87,26 +41,13 @@ impl Mounted {
     /// told to repeat a call, as Linux' does soon.
     async fn new(endpoint: space_nfs::NfsEndpoint, is_apple: bool) -> Self {
         let dir = private_dir();
-        let gate = Arc::new(Switch {
-            writes: Mutex::default(),
-            holds: watch::channel(false).0,
-            held: AtomicUsize::new(0),
-        });
+        let gate = Arc::new(Switch::default());
         let window = if is_apple { Duration::ZERO } else { LIMIT };
         let policy = ColdReadPolicy {
             jukebox_window: window,
             timeout_window: LIMIT,
         };
-        let store = EncryptedLocalStore::open(dir.path(), [1; 32], 1 << 20).unwrap();
-        let name = SpaceName::new("alpha").unwrap();
-        let vfs = SpaceVfs::new(
-            name,
-            Arc::new(store),
-            Arc::new(OfflineChunkHydrator),
-            policy,
-        )
-        .unwrap();
-        let vfs = Arc::new(vfs.with_lease_gate(Arc::clone(&gate) as _));
+        let vfs = gated_space(dir.path(), "alpha", policy, Arc::clone(&gate) as _);
         for workspace in ["dev", "other"] {
             let workspace = WorkspaceName::new(workspace).unwrap();
             vfs.activate_workspace_lease(&workspace).unwrap();
@@ -212,8 +153,10 @@ async fn a_client_that_repeats_soon_is_told_to() {
             assert_eq!(status, JUKEBOX, "{change}");
         }
         space.assert_unchanged().await;
-        // The client would refuse a program by itself otherwise.
+        // The client would refuse a program by itself otherwise. To ask is no change.
+        let held = space.gate.held.load(Ordering::SeqCst);
         assert!(space.may_change().await);
+        assert_eq!(space.gate.held.load(Ordering::SeqCst), held);
         let other = space.other.clone();
         assert_eq!(space.client.mkdir(&other, "dir").await.0, OK);
 
@@ -318,9 +261,9 @@ async fn a_failed_check_makes_the_workspace_read_only_until_one_succeeds() {
                 assert_eq!(status, ROFS, "{change}");
             }
             space.assert_unchanged().await;
-            assert!(!space.may_change().await);
-            space.gate.set("dev", Writes::Allowed);
+            // Linux would remember a refusal here also after the pause.
             assert!(space.may_change().await);
+            space.gate.set("dev", Writes::Allowed);
             for (change, status) in space.change_everything().await {
                 assert_eq!(status, OK, "{change}");
             }

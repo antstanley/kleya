@@ -20,8 +20,12 @@ impl SpaceVfs {
     /// Whether an object may be changed in place. That shows under all its names, and a rename
     /// can have moved one of them to a place that is read-only.
     pub(super) fn check_change_allowed(&self, names: &[String]) -> Result<(), NfsStat3> {
+        self.check_names(names, WriteKind::ModifyInPlace)
+    }
+
+    /// Check a write of `kind` to an object under each of its names.
+    pub(super) fn check_names(&self, names: &[String], kind: WriteKind) -> Result<(), NfsStat3> {
         assert_ne!(names, [""; 0]);
-        let kind = WriteKind::ModifyInPlace;
         names
             .iter()
             .try_for_each(|name| self.check_write_allowed(name, kind))

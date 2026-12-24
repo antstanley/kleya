@@ -53,6 +53,8 @@ enum WriteKind {
     CreateOrMutate,
     ExclusiveOrRename,
     ModifyInPlace,
+    /// No change yet. The answer is not to depend on what the [`LeaseGate`] says at the moment.
+    Permission,
 }
 
 fn validate_entry_name(name: &str) -> std::result::Result<(), NfsStat3> {
@@ -652,13 +654,19 @@ impl SpaceVfs {
         parts.join("/")
     }
 
-    fn check_workspace_writable(&self, ws: &WorkspaceName) -> std::result::Result<(), NfsStat3> {
+    fn check_workspace_writable(
+        &self,
+        ws: &WorkspaceName,
+        kind: WriteKind,
+    ) -> std::result::Result<(), NfsStat3> {
         let leased = self.active_leases.read().is_ok_and(|g| g.contains(ws));
         let fenced = self.fenced_workspaces.read().is_ok_and(|g| g.contains(ws));
         if !leased || fenced {
             return Err(NfsStat3::RoFs);
         }
-        let writes = self.gate.as_ref().map(|gate| gate.writes(ws));
+        let gate = self.gate.as_ref();
+        let gate = gate.filter(|_| kind != WriteKind::Permission);
+        let writes = gate.map(|gate| gate.writes(ws));
         match writes.unwrap_or(Writes::Allowed) {
             Writes::Allowed => Ok(()),
             Writes::Held => Err(NfsStat3::Jukebox),
@@ -694,7 +702,7 @@ impl SpaceVfs {
             }
             SliceRoute::Coord { .. } | SliceRoute::UnionCas { .. } => Ok(()),
             SliceRoute::LeasedWorkspace(ws) | SliceRoute::LocalScratch(ws) => {
-                self.check_workspace_writable(&ws)
+                self.check_workspace_writable(&ws, kind)
             }
         }
     }
@@ -773,9 +781,9 @@ impl SpaceVfs {
             return Ok((requested & access3::ALL_READ, attr));
         }
         let names = self.names_of(ino);
-        // A workspace that is held up is about to be writable, or will say that it is not.
-        let changed = self.check_change_allowed(&names);
-        let writable = matches!(changed, Ok(()) | Err(NfsStat3::Jukebox))
+        // Linux keeps a refusal until the file changes, and would go on refusing to open it once
+        // a pause has ended. So only the change itself is told of a hold or a pause.
+        let writable = self.check_names(&names, WriteKind::Permission).is_ok()
             || matches!(
                 names[0].as_str(),
                 "" | "repo" | "ws" | "repo/.git" | "repo/.jj" | "repo/.jj/repo"

@@ -4,7 +4,7 @@
 use super::durable::Durability;
 use super::state::{AttachedSpace, DaemonState, GrantEnd, SpaceState, SuspendedSpace};
 use super::SpaceDaemon;
-use crate::local_store::LocalStore;
+use crate::{local_store::LocalStore, os_mount::WrittenBack};
 use space_core::{
     crypto::s3_keys,
     model::{Blake3Digest, DurabilityStatus, SpaceIpcResponse, WorkspaceFlushState, WorkspaceName},
@@ -312,14 +312,32 @@ impl SpaceDaemon {
     }
 
     /// Have the kernel send what programs have written to `mountpoint`.
-    pub(super) async fn write_back(&self, mountpoint: &Path) -> Result<()> {
+    async fn write_back(&self, mountpoint: &Path) -> Result<()> {
+        match self.try_write_back(mountpoint).await? {
+            WrittenBack::Stored => Ok(()),
+            WrittenBack::PartlyRefused => Err(SpaceError::Io(io::Error::other(
+                "the Space has refused some of what programs have written to it, which is not \
+                 stored",
+            ))),
+        }
+    }
+
+    /// The same, for a workspace that becomes read-only whatever is refused.
+    ///
+    /// That may be of another workspace, and the kernel does not send it a second time. So only
+    /// what may not have been sent yet is a failure.
+    pub(super) async fn try_write_back(&self, mountpoint: &Path) -> Result<WrittenBack> {
         let written = timeout(UNMOUNT_LIMIT, self.options.os_mounts.write_back(mountpoint)).await;
-        written.map_err(|_| {
+        let written = written.map_err(|_| {
             SpaceError::Io(io::Error::new(
                 io::ErrorKind::TimedOut,
                 format!("the mount was not written back within {OS_UNMOUNT_TIMEOUT_SECONDS} s"),
             ))
-        })?
+        })??;
+        if written == WrittenBack::PartlyRefused {
+            warn!("some of what programs have written to the Space was refused, and is not stored");
+        }
+        Ok(written)
     }
 
     /// Have the kernel send what it has cached for the mount, if there is one.

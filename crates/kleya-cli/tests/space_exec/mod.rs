@@ -1,6 +1,6 @@
 //! `kleya space exec` and `ws attach` with a scripted `kleya-spaced`.
 
-use super::{kleya_bin, setup_env_dir};
+use super::{kleya_bin, on_terminal::OnTerminal, setup_env_dir};
 use kleya_core::CapabilityName;
 use kleya_ipc::{capability_socket_path, read_frame, write_frame, PrivateUnixListener};
 use space_core::model::{
@@ -148,6 +148,57 @@ async fn a_lost_workspace_stops_its_program_with_exit_code_75() {
         assert!(stderr.contains("the command was stopped"), "{stderr}");
         daemon.abort();
     }
+}
+
+/// A program that is stopped may not get to restore the terminal.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_terminal_is_as_before_after_a_program_was_stopped() {
+    let host = Host::new(WorkspaceLeaseState::Held);
+    let daemon = host.serve();
+    let script = format!("stty raw -echo; echo changed >&2; {OBEDIENT}");
+    let command = host.exec(&script).into_std();
+    let terminal = OnTerminal::start(command, "");
+    terminal.wait_for("changed").await;
+    host.answer(SpaceIpcResponse::WsLease {
+        state: WorkspaceLeaseState::Paused,
+    });
+    // This compares the settings.
+    let (code, stdout, screen) = terminal.end().await;
+    assert_eq!((code, stdout.as_str()), (75, "runs\nasked\n"), "{screen}");
+    daemon.abort();
+}
+
+/// The program runs a job in the foreground, as a shell does, and ends without it.
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_shell_has_its_terminal_back_after_a_program_was_stopped() {
+    let host = Host::new(WorkspaceLeaseState::Held);
+    let daemon = host.serve();
+    let exec = host
+        .exec("set -m; stty -echo; (echo job; exec sleep 10) >&2")
+        .into_std();
+    let mut command = std::process::Command::new("setsid");
+    command.args(["--ctty", "--wait", "sh", "-c"]);
+    command.arg("\"$0\" \"$@\"; echo exit $?; ps -o pgid=,tpgid= -p $$");
+    command.arg(exec.get_program()).args(exec.get_args());
+    let set = exec
+        .get_envs()
+        .filter_map(|(key, value)| Some((key, value?)));
+    command.envs(set).stdout(Stdio::piped());
+    let terminal = OnTerminal::start(command, "");
+    terminal.wait_for("job").await;
+    host.answer(SpaceIpcResponse::WsLease {
+        state: WorkspaceLeaseState::Paused,
+    });
+    let (_, stdout, screen) = terminal.end().await;
+    let (exit, groups) = stdout.trim().split_once('\n').unwrap();
+    assert_eq!(exit, "exit 75", "{screen}");
+    let groups: Vec<&str> = groups.split_whitespace().collect();
+    assert!(
+        matches!(groups[..], [own, front] if own == front),
+        "{groups:?}"
+    );
+    daemon.abort();
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

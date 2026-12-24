@@ -104,8 +104,10 @@ impl Entry {
         if self.is_busy {
             return None;
         }
-        // A paused workspace goes on being checked as before.
-        if self.phase != Phase::Paused && self.is_overdue(now) {
+        // Writes that are held wait for a check, also if the wall clock has been set back since. A
+        // paused workspace goes on being checked as before.
+        let is_overdue = self.phase != Phase::Paused && self.is_overdue(now);
+        if is_overdue || self.phase == Phase::LastCheck {
             return Some(Beat::LastCheck);
         }
         (now.since(self.tried) >= HEARTBEAT).then_some(Beat::Check)
@@ -245,6 +247,10 @@ impl LeaseWatch {
     pub(crate) fn end_beat(&self, workspace: &WorkspaceName) {
         if let Some(entry) = self.lock().entries.get_mut(workspace) {
             entry.is_busy = false;
+            if entry.phase == Phase::LastCheck {
+                // A write has met the limit meanwhile.
+                self.limit_met.notify_one();
+            }
         }
     }
 
@@ -305,8 +311,20 @@ impl LeaseWatch {
         }
     }
 
-    /// Let the kernel write back what programs have written, although the limit has passed.
-    /// Returns where the Space is mounted.
+    /// Accept what programs have written to a workspace that another host has taken, until it is
+    /// fenced. The limit may be met meanwhile, and nothing is left to be checked then.
+    pub(crate) fn let_write_back(&self, workspace: &WorkspaceName) {
+        let mut watched = self.lock();
+        if let Some(entry) = watched.entries.get_mut(workspace) {
+            if entry.phase != Phase::Paused {
+                entry.phase = Phase::WriteBack;
+            }
+        }
+        self.publish(&watched);
+    }
+
+    /// Let the kernel write back what programs have written, although the limit has passed and the
+    /// last check has failed. Returns where the Space is mounted.
     pub(crate) fn begin_write_back(&self, workspace: &WorkspaceName) -> Option<PathBuf> {
         let mut watched = self.lock();
         if let Some(entry) = watched.entries.get_mut(workspace) {

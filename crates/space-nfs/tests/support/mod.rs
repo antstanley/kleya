@@ -7,8 +7,8 @@ use space_nfs::{
     proto::{mount_proc, nfs_proc, MOUNT_PROGRAM, NFS_PROGRAM, VERF3_LEN},
     rpc::{read_rpc_record, write_rpc_record, MSG_CALL, RPC_VERSION_2},
     xdr::{XdrReader, XdrWriter},
-    ChunkHydrator, ColdReadPolicy, EncryptedLocalStore, FetchIntent, NfsAddress, NfsEndpoint,
-    NfsServerHandle, SpaceVfs,
+    ChunkHydrator, ColdReadPolicy, EncryptedLocalStore, FetchIntent, LeaseGate, NfsAddress,
+    NfsEndpoint, NfsServerHandle, OfflineChunkHydrator, SpaceVfs,
 };
 use std::{
     collections::BTreeMap,
@@ -21,6 +21,7 @@ use std::{
 };
 use tokio::io::{AsyncRead, AsyncWrite};
 
+pub mod gate;
 pub mod kernel;
 pub mod scripted;
 
@@ -53,6 +54,18 @@ pub fn endpoints(dir: &Path) -> Vec<NfsEndpoint> {
 /// An empty Space with its local store in `dir`.
 pub fn space(dir: &Path, name: &str, hydrator: Arc<dyn ChunkHydrator>) -> Arc<SpaceVfs> {
     space_with_policy(dir, name, hydrator, ColdReadPolicy::default())
+}
+
+/// An empty Space whose workspaces take changes as `gate` says.
+pub fn gated_space(
+    dir: &Path,
+    name: &str,
+    policy: ColdReadPolicy,
+    gate: Arc<dyn LeaseGate>,
+) -> Arc<SpaceVfs> {
+    let vfs = space_with_policy(dir, name, Arc::new(OfflineChunkHydrator), policy);
+    let vfs = Arc::into_inner(vfs).unwrap();
+    Arc::new(vfs.with_lease_gate(gate))
 }
 
 /// The same, with reads of cold files answered by `policy` on every system.

@@ -918,3 +918,35 @@ async fn a_heartbeat_that_finds_a_takeover_saves_what_the_kernel_holds() {
     node.kleyad.stop().await;
     other.kleyad.stop().await;
 }
+
+/// A program that goes on writing to a paused workspace makes each write-back of the mount report
+/// what was refused. The other workspaces are not to wait for that program.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn pages_that_were_refused_do_not_keep_a_workspace_from_its_fence() {
+    let (node, other) = (Node::new().await, Node::new().await);
+    let (t, daemon) = mounted(0xCB, &node).await;
+    t.write(&daemon, "edited.txt", b"1").await;
+    node.mounts.refuse_pages(true);
+    // Who asks for a release or an unmount is told that something was not stored.
+    let reason = io_failure(release(&t, &daemon).await);
+    assert!(reason.contains("refused some"), "{reason}");
+    let reason = io_failure(unmount(&daemon, false, false).await);
+    assert!(reason.contains("refused some"), "{reason}");
+    assert_eq!(state_of(&daemon).await, WorkspaceFlushState::Pending);
+
+    let epoch = t.stored_lease().await.1.epoch;
+    let winner = t.start(&other).await;
+    assert_eq!(t.attach_ws(&winner, true).await, SpaceIpcResponse::Ok);
+    node.mounts.leave_dirty("agent-1", "late.txt", b"2");
+    t.host.advance(LEASE_HEARTBEAT_SECONDS);
+    assert_eq!(daemon.daemon().heartbeat().await, 1);
+    assert_eq!(state_of(&daemon).await, WorkspaceFlushState::Fenced);
+    let vfs = daemon.daemon().vfs().await.unwrap();
+    let kept = format!("ws/.quarantine/agent-1@epoch-{epoch}/late.txt");
+    assert!(vfs.lookup_rel_path(&kept).unwrap().is_some());
+    drop(vfs);
+    winner.shutdown().await.unwrap();
+    daemon.shutdown().await.unwrap();
+    node.kleyad.stop().await;
+    other.kleyad.stop().await;
+}

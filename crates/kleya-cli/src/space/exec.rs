@@ -4,8 +4,11 @@ use super::{map_space_ipc_error, parse_space_name, parse_ws_name, send_local_spa
 use crate::output;
 use kleya_core::{Error, Result};
 use nix::{
-    sys::signal::{kill, Signal},
-    unistd::Pid,
+    sys::{
+        signal::{kill, SigSet, SigmaskHow, Signal},
+        termios::{tcgetattr, tcsetattr, SetArg, Termios},
+    },
+    unistd::{getpgrp, tcgetpgrp, tcsetpgrp, Pid},
 };
 use space_core::{
     limits::{EXEC_LEASE_POLL_SECONDS, EXEC_STOP_GRACE_SECONDS, IPC_VERSION_V1},
@@ -45,6 +48,34 @@ impl Lost {
     }
 }
 
+/// The terminal as it was before the command, which cannot restore it itself if it is killed.
+struct Terminal(Termios);
+
+impl Terminal {
+    /// `None` without a terminal, or in the background of its shell, which then uses it itself.
+    fn read() -> Option<Self> {
+        let stdin = io::stdin();
+        let modes = tcgetattr(&stdin).ok()?;
+        // A terminal that does not control this session has no foreground.
+        let others = tcgetpgrp(&stdin).is_ok_and(|foreground| foreground != getpgrp());
+        (!others).then_some(Self(modes))
+    }
+
+    fn restore(&self) {
+        let stdin = io::stdin();
+        // The command may have made another group the foreground, and changing a terminal from the
+        // background stops the program that does it.
+        let mut stops = SigSet::empty();
+        stops.add(Signal::SIGTTOU);
+        let blocked = stops.thread_swap_mask(SigmaskHow::SIG_BLOCK);
+        let _ = tcsetpgrp(&stdin, getpgrp());
+        let _ = tcsetattr(&stdin, SetArg::TCSANOW, &self.0);
+        if let Ok(before) = blocked {
+            let _ = before.thread_set_mask();
+        }
+    }
+}
+
 /// Dispatch `kleya space exec NAME --ws WS -- COMMAND...`.
 ///
 /// Exits with the status of the command, or fails with `LeaseFenced` after stopping it.
@@ -60,6 +91,7 @@ pub(super) async fn run_space_exec(name: &str, ws: &str, command: &[String]) -> 
     if let Some(lost) = target.lost().await {
         return Err(target.refusal(lost, "not started"));
     }
+    let terminal = Terminal::read();
     let mut child = Command::new(program).args(args).envs(env).spawn()?;
     // `biased`, so that a command which has ended by itself is never reported as stopped.
     let lost = tokio::select! {
@@ -76,8 +108,20 @@ pub(super) async fn run_space_exec(name: &str, ws: &str, command: &[String]) -> 
             Lost::Fenced => "fenced",
         }
     ));
-    stop(&mut child).await?;
-    Err(target.refusal(lost, "stopped"))
+    let stopped = stop(&mut child).await;
+    if let Some(terminal) = terminal {
+        terminal.restore();
+    }
+    Err(target.refusal(lost, &outcome(stopped)))
+}
+
+/// What has become of a command. One that runs as another user cannot always be stopped, and that
+/// its workspace is lost is still what counts.
+fn outcome(stopped: io::Result<()>) -> String {
+    match stopped {
+        Ok(()) => "stopped".to_owned(),
+        Err(err) => format!("not stopped and may still run ({err})"),
+    }
 }
 
 fn exit_code(status: ExitStatus) -> i32 {
@@ -88,19 +132,18 @@ fn exit_code(status: ExitStatus) -> i32 {
 ///
 /// Only the command itself is signaled. Moving it to a process group of its own would take the
 /// terminal from it.
-async fn stop(child: &mut Child) -> Result<()> {
+async fn stop(child: &mut Child) -> io::Result<()> {
     let Some(pid) = child.id() else {
         return Ok(());
     };
     let pid = Pid::from_raw(i32::try_from(pid).map_err(io::Error::other)?);
     // It is not waited for yet, so the number still belongs to it.
-    kill(pid, Signal::SIGTERM).map_err(io::Error::from)?;
+    kill(pid, Signal::SIGTERM)?;
     if let Ok(ended) = tokio::time::timeout(STOP_GRACE, child.wait()).await {
         ended?;
         return Ok(());
     }
-    child.kill().await?;
-    Ok(())
+    child.kill().await
 }
 
 impl Target {
@@ -183,5 +226,24 @@ mod tests {
         assert_eq!(ended.signal(), Some(Signal::SIGKILL as i32));
         // One that has ended already is no failure.
         stop(&mut child).await.unwrap();
+    }
+
+    #[test]
+    fn a_command_that_cannot_be_stopped_still_ends_with_the_loss_of_the_lease() {
+        let target = Target {
+            space: SpaceName::new("demo").unwrap(),
+            workspace: WorkspaceName::new("main").unwrap(),
+        };
+        for (stopped, told) in [
+            (Ok(()), "the command was stopped: "),
+            (
+                Err(io::ErrorKind::PermissionDenied.into()),
+                "the command was not stopped and may still run (permission denied): ",
+            ),
+        ] {
+            let refusal = target.refusal(Lost::Fenced, &outcome(stopped));
+            assert!(matches!(&refusal, Error::LeaseFenced { reason, .. }
+                if reason.starts_with(told)));
+        }
     }
 }

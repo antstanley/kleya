@@ -3,7 +3,7 @@
 use super::nfs_client::RpcClient;
 use async_trait::async_trait;
 use space_core::{model::SpaceName, Result, SpaceError};
-use space_daemon::os_mount::{OsMounts, SystemMounts};
+use space_daemon::os_mount::{OsMounts, SystemMounts, WrittenBack};
 use space_nfs::{MountRequest, NfsAddress, NfsEndpoint};
 use std::{
     io,
@@ -47,6 +47,7 @@ pub struct FakeMounts {
     host: Mutex<Host>,
     /// Whether a daemon that ended without unmounting has left its mount.
     left: AtomicBool,
+    refuse_pages: AtomicBool,
     /// Held by a test to keep an unmount from ending.
     pub unmounting: tokio::sync::Mutex<()>,
 }
@@ -80,6 +81,12 @@ impl FakeMounts {
 
     pub fn refuse_force(&self, refuse: bool) {
         self.host().refuse_force = refuse;
+    }
+
+    /// Whether the server refuses something in each write-back, as if a program went on writing
+    /// to a read-only workspace.
+    pub fn refuse_pages(&self, refuse: bool) {
+        self.refuse_pages.store(refuse, Ordering::SeqCst);
     }
 
     pub fn leave_mount(&self) {
@@ -132,11 +139,16 @@ impl OsMounts for FakeMounts {
         Ok(())
     }
 
-    async fn write_back(&self, _mountpoint: &Path) -> Result<()> {
+    async fn write_back(&self, _mountpoint: &Path) -> Result<WrittenBack> {
         self.host().log.push("write back");
         let dirty = std::mem::take(&mut self.host().dirty);
+        let written = if self.refuse_pages.load(Ordering::SeqCst) {
+            WrittenBack::PartlyRefused
+        } else {
+            WrittenBack::Stored
+        };
         if dirty.is_empty() {
-            return Ok(());
+            return Ok(written);
         }
         let (mut client, root) = self.client().await;
         let workspaces = client.lookup(&root, "ws").await.1.unwrap();
@@ -144,10 +156,10 @@ impl OsMounts for FakeMounts {
             let dir = client.lookup(&workspaces, &file.workspace).await.1.unwrap();
             let (stat, handle) = client.create_unchecked(&dir, &file.name).await;
             assert_eq!(stat, 0, "{file:?} was refused");
-            let written = client.write_file(&handle.unwrap(), 0, &file.content).await;
-            assert_eq!(written.0, 0, "{file:?} was refused");
+            let stored = client.write_file(&handle.unwrap(), 0, &file.content).await;
+            assert_eq!(stored.0, 0, "{file:?} was refused");
         }
-        Ok(())
+        Ok(written)
     }
 
     async fn unmount(&self, _mountpoint: &Path, force: bool, limit: Duration) -> Result<()> {

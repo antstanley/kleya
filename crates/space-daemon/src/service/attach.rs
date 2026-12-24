@@ -436,7 +436,7 @@ impl SpaceDaemon {
         local: LocalStore,
         access: &Access,
     ) -> Result<SuspendedSpace> {
-        let restored = restore(local.store(), self.options.clock.moment());
+        let restored = restore(local.store());
         let restored = restored.map_err(|err| self.store_dir.unusable(&err.to_string()))?;
         let mut still_mounted = false;
         if let Some(mountpoint) = &restored.mountpoint {

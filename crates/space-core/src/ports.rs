@@ -147,6 +147,12 @@ pub struct Moment {
 }
 
 impl Moment {
+    /// Earlier than any limit reaches, for what no clock of this process has seen.
+    pub const LONG_AGO: Self = Self {
+        monotonic: Duration::ZERO,
+        wall: Duration::ZERO,
+    };
+
     /// Time since `earlier`, time asleep included: the greater difference of the two clocks.
     ///
     /// Setting the wall clock back shortens nothing, and setting it forward counts as time that

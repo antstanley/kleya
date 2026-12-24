@@ -230,8 +230,8 @@ struct ActiveLease {
     /// Snapshot last known to be complete. The next one names it as its parent, which keeps it
     /// stored for hosts that are still working from it.
     confirmed: Blake3Digest,
-    /// A moment at which the stored lease was this host's. Heartbeats note later ones in the
-    /// [`LeaseWatch`] only.
+    /// A moment at which the stored lease was this host's, or [`Moment::LONG_AGO`]. Heartbeats
+    /// note later ones in the [`LeaseWatch`] only.
     checked: Moment,
     /// When this host last confirmed a flush.
     last_flush_at: Option<u64>,

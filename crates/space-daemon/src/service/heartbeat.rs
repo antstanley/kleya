@@ -21,7 +21,8 @@ use space_core::{
     ports::{ConditionalObject, Moment},
     Result, SpaceError,
 };
-use std::{collections::BTreeMap, sync::Arc, time::Duration};
+use space_nfs::LeaseGate as _;
+use std::{collections::BTreeMap, future::Future, pin::Pin, sync::Arc, time::Duration};
 use tokio::{sync::MutexGuard, task::JoinSet, time::Instant};
 use tracing::{info, warn};
 
@@ -185,7 +186,7 @@ impl SpaceDaemon {
     /// have written. Its edits stay.
     async fn pause(&self, workspace: &WorkspaceName) {
         if let Some(mountpoint) = self.leases.begin_write_back(workspace) {
-            if let Err(err) = self.write_back(&mountpoint).await {
+            if let Err(err) = self.try_write_back(&mountpoint).await {
                 warn!(%workspace, error = %err, "pausing before everything was written back");
             }
         }
@@ -224,10 +225,8 @@ impl SpaceDaemon {
             self.note_held(workspace, asked);
             return Checked::Held;
         }
-        let (mut state, current) = tokio::select! {
-            biased;
-            judged = self.judge(workspace) => judged,
-            () = &mut given_up => return Checked::Unanswered,
+        let Some((mut state, current)) = self.judge(workspace, given_up).await else {
+            return Checked::Unanswered;
         };
         // From here on nothing is given up half way.
         self.act_on(&mut state, workspace, asked, current).await
@@ -239,8 +238,13 @@ impl SpaceDaemon {
             if let Some(limit) = limit {
                 return tokio::time::sleep(limit).await;
             }
+            let mut holds = self.leases.holds();
             while !self.leases.has_expired(workspace, asked) {
-                tokio::time::sleep(LEASE_WATCH_INTERVAL).await;
+                tokio::select! {
+                    () = tokio::time::sleep(LEASE_WATCH_INTERVAL) => {}
+                    // A write has met the limit, and waits for the last check.
+                    _ = holds.changed() => {}
+                }
             }
         };
         tokio::select! {
@@ -251,27 +255,37 @@ impl SpaceDaemon {
 
     /// Read a lease that has changed again, and judge it as a flush does. The state may be in use
     /// by a flush, which then has often changed the lease itself.
-    async fn judge(&self, workspace: &WorkspaceName) -> Judged<'_> {
-        let mut state = self.state.lock().await;
+    ///
+    /// Returns `None` once `given_up` ends. That cuts off requests, but never the change to an
+    /// access record that was read, which would otherwise be taken over only in part.
+    async fn judge(
+        &self,
+        workspace: &WorkspaceName,
+        mut given_up: Pin<&mut impl Future<Output = ()>>,
+    ) -> Option<Judged<'_>> {
+        let mut state = until(given_up.as_mut(), self.state.lock()).await?;
         let SpaceState::Attached(attached) = &mut state.space else {
-            return (state, None);
+            return Some((state, None));
         };
         let mut attempts = AccessAttempts::default();
         loop {
             let Some(active) = attached.leases.get(workspace) else {
-                return (state, None);
+                return Some((state, None));
             };
             let manager = attached.lease_manager(&attached.subkeys);
-            let mut current = manager.current(&active.held).await;
-            if let Err(err) = &current {
-                if attempts.may_repeat(err) {
-                    match self.refresh_access(attached).await {
-                        Ok(()) => continue,
-                        Err(err) => current = Err(err),
-                    }
-                }
+            let current = until(given_up.as_mut(), manager.current(&active.held)).await?;
+            let repeats = current.as_ref().is_err_and(|err| attempts.may_repeat(err));
+            if !repeats {
+                return Some((state, Some(current)));
             }
-            return (state, Some(current));
+            let read = until(given_up.as_mut(), self.access.refresh(&attached.source)).await?;
+            let adopted = match read {
+                Ok(followed) => self.adopt(attached, followed).await,
+                Err(err) => Err(err),
+            };
+            if let Err(err) = adopted {
+                return Some((state, Some(Err(err))));
+            }
         }
     }
 
@@ -329,6 +343,18 @@ impl SpaceDaemon {
                 "whether the object store can be reached has changed"
             );
         }
+    }
+}
+
+/// What `request` ends with, or `None` if `given_up` ends first.
+async fn until<T>(
+    given_up: Pin<&mut impl Future<Output = ()>>,
+    request: impl Future<Output = T>,
+) -> Option<T> {
+    tokio::select! {
+        biased;
+        answer = request => Some(answer),
+        () = given_up => None,
     }
 }
 

@@ -363,7 +363,7 @@ See the [Credentials Guide](credentials.md) for preset allowlists, provider bind
 `kleya-spaced` checks in S3 every **20 seconds** that this host still holds its workspaces, also while you change nothing. If another host has taken one over, it becomes read-only here within that time, and your edits go to [quarantine](#epoch-fencing-exitcode75--wsquarantine). The lease mode says what happens while S3 cannot be reached:
 
 - **`optimistic` mode:** You can go on writing for as long as you are offline. If another host takes the workspace over meanwhile, both of you change it until you are online again, and then your edits go to quarantine.
-- **`strict` mode:** After **120 seconds** without a successful check the workspace is **paused**: it is read-only, and `kleya space status` shows it as `paused`. Your edits stay on this host, and nothing is moved. As soon as S3 answers and nobody has taken the workspace, you can write again without attaching it anew.
+- **`strict` mode:** After **120 seconds** without a successful check the workspace is **paused**: it is read-only, and `kleya space status` shows it as `paused`. Your edits stay on this host, and nothing is moved. A program that has a file open, or opens an existing one, may see the error `Read-only file system` only when it saves or closes the file. As soon as S3 answers and nobody has taken the workspace, you can write again without attaching it anew.
 
 | Command | Lease mode without `--lease-mode` |
 |---|---|
@@ -399,7 +399,7 @@ If another host takes over a workspace (`kleya space ws attach <space> <ws> --ta
    ```text
    <mountpoint>/ws/.quarantine/<ws>@epoch-<N>/
    ```
-   This includes edits made while `kleya-spaced` finds the other host. They are stored in the bucket before the other host's version appears in `ws/<ws>/`. If you had no unstored edits, there is no quarantine, and `ws/<ws>/` shows the other host's version.
+   This includes edits made while `kleya-spaced` finds the other host. They are stored in the bucket before the other host's version appears in `ws/<ws>/`. If you had no unstored edits, there may be no quarantine. `ws/<ws>/` then shows the other host's version.
 3. To recover, inspect your quarantined files, and copy or diff what you want into a freshly attached workspace. The quarantine stays on this host, also after an unmount or a restart, until you [delete the local store](#what-stays-on-a-host).
 
 The quarantine always has every file you modified. Files you had not modified are only references to the snapshot you were working from. They are certain to be readable only if your host published its quarantine record within 17 hours of that snapshot being replaced, because [garbage collection](#garbage-collection-unmounting-and-daemon-lifecycle) may remove them later.

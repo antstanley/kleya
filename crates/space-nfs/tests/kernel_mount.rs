@@ -15,8 +15,8 @@ use space_core::model::WorkspaceName;
 use space_nfs::{
     is_space_mounted, mount_space, prepare_mountpoint,
     proto::{mount_proc, nfs_proc, NfsStat3, MOUNT_PROGRAM, NFS_PROGRAM},
-    unmount_space, MountRequest, NfsAddress, NfsEndpoint, NfsServer, NfsServerHandle,
-    OfflineChunkHydrator, SpaceVfs,
+    unmount_space, ColdReadPolicy, MountRequest, NfsAddress, NfsEndpoint, NfsServer,
+    NfsServerHandle, SpaceVfs, Writes,
 };
 use std::{
     collections::BTreeSet,
@@ -28,11 +28,13 @@ use std::{
     time::{Duration, Instant},
 };
 use support::{
+    gate::Switch,
+    gated_space,
     kernel::{
         blocking, can_mount, run, run_as, run_ok, text, unmount, MountGuard, Seen, Tap, ESTALE,
         FORCE_LIMIT,
     },
-    owner_uid, private_dir, space, RpcClient,
+    owner_uid, private_dir, RpcClient,
 };
 
 const UNMOUNT_LIMIT: Duration = Duration::from_secs(10);
@@ -40,6 +42,7 @@ const UNMOUNT_LIMIT: Duration = Duration::from_secs(10);
 /// A Space that is served and can be mounted below a directory that every local user can enter,
 /// so that nothing but the server decides who gets in.
 struct Served {
+    gate: Arc<Switch>,
     vfs: Arc<SpaceVfs>,
     server: NfsServerHandle,
     tap: Option<Tap>,
@@ -77,17 +80,15 @@ impl Served {
         // The mode that was asked for is subject to the umask.
         fs::set_permissions(mount_dir.path(), fs::Permissions::from_mode(0o755)).unwrap();
         let mountpoint = mount_dir.path().join("mnt");
-        let vfs = space(
-            state_dir.path(),
-            "kleya-owner",
-            Arc::new(OfflineChunkHydrator),
-        );
+        let (gate, policy) = (Arc::new(Switch::default()), ColdReadPolicy::default());
+        let vfs = gated_space(state_dir.path(), "kleya-owner", policy, gate.clone());
         let dev = WorkspaceName::new("dev").unwrap();
         vfs.activate_workspace_lease(&dev).unwrap();
         let server = NfsServer::bind(endpoint(socket_dir.path()), Arc::clone(&vfs)).await;
         let server = server.unwrap();
         let tap = tapped.then(|| Tap::start(socket_dir.path(), server.address()));
         Some(Self {
+            gate,
             vfs,
             server,
             tap,
@@ -742,5 +743,79 @@ async fn a_clean_unmount_stores_pages_dirtied_through_a_mapping() {
     let kept = space.stored("mapped.bin").await;
     assert_eq!(kept.len(), 8_192);
     assert_eq!(&kept[4_096..4_102], b"mapped");
+    space.server.shutdown().await;
+}
+
+/// Linux repeats what was put off after 5 seconds, and Apple's client waits for the reply.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn programs_wait_while_a_workspace_is_held_and_lose_nothing() {
+    let Some(space) = Served::mounted(true).await else {
+        return;
+    };
+    let mut file = space.write_and_hold("synced.txt", b"first").await;
+    let cached = space
+        .write_and_hold("cached.txt", b"only in the cache")
+        .await;
+    let new = space.workspace.join("new.txt");
+    space.gate.set("dev", Writes::Held);
+    let synced = tokio::spawn(blocking(move || {
+        file.write_all(b", second").unwrap();
+        file.sync_all().unwrap();
+        file
+    }));
+    let created = tokio::spawn(blocking(move || fs::write(new, b"new").unwrap()));
+    space.gate.wait_until_held(2).await;
+    assert!(!synced.is_finished() && !created.is_finished());
+    let mountpoint = space.mountpoint.clone();
+    let written_back = tokio::spawn(async move { write_back(&mountpoint).await });
+    space.gate.set("dev", Writes::Allowed);
+    let started = Instant::now();
+    let file = synced.await.unwrap();
+    created.await.unwrap();
+    written_back.await.unwrap();
+    eprintln!("went on after {:?}", started.elapsed());
+    for (name, content) in [
+        ("synced.txt", "first, second"),
+        ("cached.txt", "only in the cache"),
+        ("new.txt", "new"),
+    ] {
+        assert_eq!(text(&space.stored(name).await), content);
+    }
+    blocking(move || drop((file, cached))).await;
+    unmount(&space.mountpoint).await;
+    space.server.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_workspace_can_be_used_again_right_after_a_pause() {
+    let Some(space) = Served::mounted(true).await else {
+        return;
+    };
+    let (old, new) = (space.workspace.join("old"), space.workspace.join("new"));
+    let old_path = old.clone();
+    blocking(move || fs::write(old_path, b"old").unwrap()).await;
+    space.gate.set("dev", Writes::Refused);
+    let append = |path: PathBuf| {
+        move || {
+            let mut file = File::options().append(true).open(path)?;
+            file.write_all(b", more")?;
+            file.sync_all()
+        }
+    };
+    let (path, created) = (old.clone(), new.clone());
+    let refused = blocking(append(path)).await.unwrap_err();
+    assert_eq!(refused.kind(), ErrorKind::ReadOnlyFilesystem, "{refused}");
+    let refused = blocking(move || fs::write(created, b"new"))
+        .await
+        .unwrap_err();
+    assert_eq!(refused.kind(), ErrorKind::ReadOnlyFilesystem, "{refused}");
+    assert_eq!(text(&space.stored("old").await), "old");
+
+    space.gate.set("dev", Writes::Allowed);
+    blocking(append(old)).await.unwrap();
+    blocking(move || fs::write(new, b"new").unwrap()).await;
+    assert_eq!(text(&space.stored("old").await), "old, more");
+    assert_eq!(text(&space.stored("new").await), "new");
+    unmount(&space.mountpoint).await;
     space.server.shutdown().await;
 }

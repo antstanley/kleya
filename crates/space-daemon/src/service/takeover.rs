@@ -240,8 +240,14 @@ impl SpaceDaemon {
         }
         // A paused workspace was written back before, and accepts nothing now.
         if !self.leases.is_paused(workspace) {
-            let _ = self.leases.begin_write_back(workspace);
-            self.write_back_mounted(attached).await?;
+            self.leases.let_write_back(workspace);
+            if let Some(mountpoint) = attached
+                .mountpoint
+                .as_ref()
+                .filter(|_| attached.nfs.is_some())
+            {
+                self.try_write_back(mountpoint).await?;
+            }
         }
         attached.vfs.fence_workspace(workspace);
         attached.active_lease_mut(workspace)?.is_superseded = true;

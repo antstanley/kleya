@@ -121,8 +121,8 @@ fn read_carry(
 /// Read what [`AttachedSpace::save`] stored last. A store that crashed before the first time has
 /// no workspaces.
 ///
-/// The leases count as checked at `now`, as nothing tells when they were.
-pub(super) fn restore(store: &EncryptedLocalStore, now: Moment) -> Result<RestoredAttachment> {
+/// Nothing tells when the leases were checked last, so they count as not checked since.
+pub(super) fn restore(store: &EncryptedLocalStore) -> Result<RestoredAttachment> {
     let Some(raw) = store.get_meta(ATTACHMENT)? else {
         return Ok(RestoredAttachment::default());
     };
@@ -138,7 +138,7 @@ pub(super) fn restore(store: &EncryptedLocalStore, now: Moment) -> Result<Restor
             mode: lease.mode,
             seq: lease.seq,
             confirmed: lease.confirmed,
-            checked: now,
+            checked: Moment::LONG_AGO,
             last_flush_at: lease.last_flush_at,
             last_error: None,
             is_superseded: false,

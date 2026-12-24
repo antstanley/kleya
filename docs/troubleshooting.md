@@ -184,7 +184,7 @@ Exit code **`75`** (`Error::LeaseFenced`) means that this host may not write to 
 - **`fenced`:** Another host has taken over the workspace (`--takeover`). Follow the steps below.
 - **`failing` with `last_error`:** Another host has taken the workspace, and your edits could not be moved to quarantine yet. They are kept, and `kleya-spaced` tries again every 20 seconds.
 
-After a takeover, `kleya-spaced` switches the workspace read-only, stores your version of it in the bucket, and then moves it into the read-only quarantine tree so no work is lost. Without unstored edits there is no quarantine:
+After a takeover, `kleya-spaced` switches the workspace read-only, stores your version of it in the bucket, and then moves it into the read-only quarantine tree so no work is lost. Without unstored edits there may be no quarantine:
 
 ```text
 <mountpoint>/ws/.quarantine/<ws>@epoch-<N>/

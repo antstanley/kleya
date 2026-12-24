@@ -1,7 +1,7 @@
 //! Heartbeats of held leases: takeovers that an idle host notices, the limit of `strict` mode,
 //! and what they tell about the store. Every host here has the clock of its [`Lab`].
 
-use super::*;
+use super::{access::Machine, *};
 use space_core::{
     limits::{
         COLD_READ_JUKEBOX_SECONDS, LEASE_HEARTBEAT_SECONDS as BEAT,
@@ -335,7 +335,7 @@ async fn strict_pauses_at_its_limit_and_resumes_with_its_edits() {
     let tries = u64::try_from(host.line.requests().len()).unwrap();
     assert!((2..=COLD_READ_JUKEBOX_SECONDS).contains(&tries), "{tries}");
     assert_eq!(lease_state(&host).await, WorkspaceLeaseState::Paused);
-    assert!(host.is_read_only().await && host.holds().await);
+    assert!(host.holds().await);
     assert_eq!(
         create(&host, "ws/agent-1", "late").await,
         Err(NfsStat3::RoFs)
@@ -548,6 +548,50 @@ async fn a_changed_lease_that_cannot_be_read_is_no_refusal() {
     assert_eq!(lease_state(&host).await, WorkspaceLeaseState::Fenced);
     host.stop().await;
     other.stop().await;
+}
+
+/// The host learns of the new keys from the lease, before it has read the access record.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_takeover_with_newer_keys_is_noticed() {
+    let (lab, host) = holder(0xA9, LeaseMode::Strict).await;
+    host.write("agent-1/edit.bin", &content(2)).await;
+    let other = lab.host().await;
+    let record = Machine::new(&lab).rotate().await;
+    assert_eq!(other.refresh(record.key_id()).await, SpaceIpcResponse::Ok);
+    other.hold(true).await;
+    lab.clock.advance(BEAT);
+    assert_eq!(host.heartbeat().await, 1);
+    assert_eq!(lease_state(&host).await, WorkspaceLeaseState::Fenced);
+    let kept = host.quarantined_files().await;
+    assert_eq!(kept[0].get("edit.bin"), Some(&content(2)));
+    host.stop().await;
+    other.stop().await;
+}
+
+/// Nothing tells how long the host was away, so a restart does not begin the limit anew.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_strict_workspace_is_checked_after_a_restart_before_it_is_written_to() {
+    let (lab, mut host) = holder(0xAA, LeaseMode::Strict).await;
+    host.write("agent-1/edit.bin", &content(2)).await;
+    host.crash().await;
+    let key = lab.lease_key(&lab.ws);
+    let lease = lab.disk.get(&key).await.unwrap().unwrap().bytes;
+    lab.delete(&key).await;
+    host.start().await;
+    assert_eq!(
+        create(&host, "ws/agent-1", "new").await,
+        Err(NfsStat3::Jukebox)
+    );
+    assert_eq!(host.heartbeat().await, 1);
+    assert_eq!(lease_state(&host).await, WorkspaceLeaseState::Paused);
+    assert_eq!(host.read("agent-1/edit.bin").await, Some(content(2)));
+
+    let any = PutCondition::Unconditional;
+    lab.disk.put(&key, lease, any).await.unwrap();
+    lab.clock.advance(BEAT);
+    assert_eq!(host.heartbeat().await, 1);
+    assert_eq!(create(&host, "ws/agent-1", "new").await, Ok(()));
+    host.stop().await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
