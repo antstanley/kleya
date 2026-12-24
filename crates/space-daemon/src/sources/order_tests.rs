@@ -111,14 +111,7 @@ async fn peers_that_hang_together_leave_time_for_s3() {
 #[tokio::test]
 async fn without_store_access_a_chunk_does_not_count_as_missing() {
     let dir = tempfile::tempdir().unwrap();
-    let mesh = Mesh::new(
-        crate::bus::KleyadSockets::in_run_dir(dir.path()),
-        space_core::model::SpaceName::new("alpha").unwrap(),
-        dir.path().join("alpha.sock"),
-        Arc::new(crate::content::ContentStore::new()),
-        Arc::new(space_core::ports::SystemClock),
-    );
-    let hydrator = MeshHydrator::new(mesh.unwrap(), Arc::new(PackletIndex::new()));
+    let hydrator = super::tests::hydrator(dir.path());
     let digest = Blake3Digest::hash(CHUNK);
     let intent = FetchIntent::foreground();
     let err = hydrator.fetch_chunk(&digest, &intent).await.unwrap_err();

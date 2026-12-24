@@ -441,4 +441,10 @@ async fn peers_are_looked_for_at_once_and_then_every_minute_until_it_stops() {
     connector.set_source(None);
     tokio::time::sleep(3 * REFRESH_INTERVAL).await;
     assert_eq!(listings(), 4);
+    connector.set_source(Some(fixture.source()));
+    tokio::time::sleep(milli).await;
+    assert_eq!(listings(), 5);
+    drop(connector);
+    tokio::time::sleep(3 * REFRESH_INTERVAL).await;
+    assert_eq!(listings(), 5);
 }

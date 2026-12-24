@@ -184,7 +184,31 @@ mod tests {
         model::KeyId,
         ports::{PutCondition, SystemClock},
     };
-    use std::sync::Arc;
+    use std::sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc,
+    };
+
+    #[tokio::test]
+    async fn a_failure_stops_the_others_only_if_all_have_to_succeed() {
+        for stop_at_failure in [true, false] {
+            let has_ended = AtomicBool::new(false);
+            let fails: Reader<'_> = Box::pin(async { Err(damaged("a", "is empty")) });
+            let slow: Reader<'_> = Box::pin(async {
+                tokio::task::yield_now().await;
+                has_ended.store(true, Ordering::SeqCst);
+                Ok(())
+            });
+            let readers = vec![fails, slow];
+            let result = if stop_at_failure {
+                all_done(readers).await
+            } else {
+                all_ended(readers).await
+            };
+            assert!(result.unwrap_err().to_string().contains("is empty"));
+            assert_eq!(has_ended.load(Ordering::SeqCst), !stop_at_failure);
+        }
+    }
 
     #[tokio::test]
     async fn a_header_that_claims_to_be_too_long_is_not_read() {

@@ -565,6 +565,7 @@ async fn flights_end_with_the_space_that_they_belong_to() {
         flights,
     } = fixture;
     assert_eq!(source.running.load(Ordering::SeqCst), 2);
+    assert!(!flights.is_empty());
     drop(flights);
     sleep(SECOND).await;
     assert_eq!(source.running.load(Ordering::SeqCst), 0);
@@ -574,13 +575,13 @@ async fn flights_end_with_the_space_that_they_belong_to() {
 
 #[tokio::test(start_paused = true)]
 async fn the_time_starts_anew_for_a_chunk_that_had_arrived_and_is_gone_again() {
-    let fixture = Fixture::new(Mode::Deliver, Duration::ZERO);
+    let fixture = Fixture::new(Mode::Deliver, SECOND);
     // Nothing stays in a cache that is locked.
     fixture.store.lock();
     let reader = fixture.spawn_read(1);
-    while fixture.source.asked() == 0 {
-        tokio::task::yield_now().await;
-    }
+    sleep(SECOND / 2).await;
+    assert_eq!(fixture.source.asked(), 1);
+    // The flight goes on without the reader, and nobody takes note of the chunk.
     reader.abort();
     sleep(JUKEBOX).await;
     assert!(fixture.flights.is_empty());
@@ -588,6 +589,19 @@ async fn the_time_starts_anew_for_a_chunk_that_had_arrived_and_is_gone_again() {
     let read = fixture.flights.read(&digest(1)).await;
     assert!(matches!(read.unwrap_err(), Unavailable::NotYet));
     assert_eq!(fixture.source.asked(), 2);
+}
+
+/// Or every flight would go through all of them.
+#[tokio::test(start_paused = true)]
+async fn after_a_search_for_old_cold_chunks_as_many_more_may_come() {
+    let policy = ColdReadPolicy::default();
+    let mut state = State::default();
+    for number in 0..COLD_PRUNE_MIN {
+        Cold::begin(&mut state.cold, &digest(number), policy);
+    }
+    state.prune_cold(policy);
+    assert_eq!(state.cold.len(), COLD_PRUNE_MIN);
+    assert_eq!(state.prune_at, 2 * COLD_PRUNE_MIN);
 }
 
 #[tokio::test(start_paused = true)]

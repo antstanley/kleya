@@ -156,6 +156,18 @@ fn source(store: &Arc<Scripted>) -> S3Source {
     S3Source::new(access, Arc::new(PackletIndex::new()))
 }
 
+/// The sources of a Space without peers.
+pub(super) fn hydrator(dir: &std::path::Path) -> MeshHydrator {
+    let mesh = Mesh::new(
+        crate::bus::KleyadSockets::in_run_dir(dir),
+        space_core::model::SpaceName::new("alpha").unwrap(),
+        dir.join("alpha.sock"),
+        Arc::new(crate::content::ContentStore::new()),
+        Arc::new(SystemClock),
+    );
+    MeshHydrator::new(mesh.unwrap(), Arc::new(PackletIndex::new()))
+}
+
 /// What a flight that begins now gets from `s3`.
 async fn fetch(s3: &S3Source, chunk: &[u8]) -> Result<Option<Vec<u8>>> {
     let mark = s3.discovery.mark();
@@ -348,6 +360,58 @@ async fn a_chunk_survives_the_loss_of_one_of_two_packlets_that_hold_it() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn s3_has_located_a_chunk_once_its_packlet_is_indexed() {
+    let store = Scripted::new(&[SECOND]);
+    store.put_packlet(&keys(KeyId::FIRST), &[b"stored"]).await;
+    let s3 = Arc::new(source(&store));
+    let source = Source::S3(Arc::clone(&s3), s3.discovery.mark());
+    assert_eq!(source.peer(), None);
+    let stored = Blake3Digest::hash(b"stored");
+    assert!(!source.has_located(&stored));
+    assert!(source.attempt(&stored).await.unwrap().is_some());
+    assert!(source.has_located(&stored));
+    assert!(!source.has_located(&Blake3Digest::hash(b"stored nowhere")));
+}
+
+/// A flush gives no content up as long as this holds.
+#[tokio::test(start_paused = true)]
+async fn a_chunk_may_still_be_found_while_headers_are_read() {
+    let store = Scripted::new(&[]);
+    let keys = Arc::new(keys(KeyId::FIRST));
+    let packlet = store.put_packlet(&keys, &[b"stored"]).await;
+    store.script(&packlet, &[Script::Wait(2 * SECOND)]);
+    let dir = tempfile::tempdir().unwrap();
+    let hydrator = hydrator(dir.path());
+    let nowhere = Blake3Digest::hash(b"stored nowhere");
+    assert!(!hydrator.may_still_find(&nowhere));
+    hydrator.set_s3(Some(S3Access { store, keys }));
+    sleep(SECOND).await;
+    assert!(hydrator.may_still_find(&nowhere));
+    sleep(2 * SECOND).await;
+    assert!(!hydrator.may_still_find(&nowhere));
+}
+
+/// As after a garbage collection.
+#[tokio::test(start_paused = true)]
+async fn one_run_forgets_every_packlet_that_is_gone() {
+    let keys = keys(KeyId::FIRST);
+    let store = Scripted::new(&[]);
+    let mut gone = Vec::new();
+    for number in 0..5_u8 {
+        gone.push(store.put_packlet(&keys, &[&[number; 40]]).await);
+    }
+    store.put_packlet(&keys, &[b"kept"]).await;
+    let s3 = source(&store);
+    assert!(fetch(&s3, b"kept").await.unwrap().is_some());
+    assert_eq!((s3.index.len(), store.listings()), (6, 1));
+    for packlet in &gone {
+        store.delete_packlet(packlet).await;
+    }
+    assert_eq!(fetch(&s3, &[0; 40]).await.unwrap(), None);
+    assert_eq!((s3.index.len(), store.listings()), (1, 2));
+}
+
+#[tokio::test(start_paused = true)]
 async fn a_read_that_starts_again_does_not_make_another_miss_its_chunk() {
     let keys = keys(KeyId::FIRST);
     let store = Scripted::new(&[Duration::ZERO, 2 * SECOND]);
@@ -395,6 +459,28 @@ async fn a_packlet_indexed_by_a_flush_during_a_listing_stays_indexed() {
     assert_eq!(missing.unwrap(), None);
     assert!(s3.index.contains(&Blake3Digest::hash(b"flushed")));
     assert!(!s3.index.contains(&Blake3Digest::hash(b"gone")));
+}
+
+#[tokio::test(start_paused = true)]
+async fn discovery_keeps_neither_the_store_nor_the_keys_once_its_source_is_gone() {
+    // The task waits for a listing, or for somebody who wants a run.
+    for listing_takes in [10 * SECOND, Duration::ZERO] {
+        let store = Scripted::new(&[listing_takes]);
+        let keys = Arc::new(keys(KeyId::FIRST));
+        let access = S3Access {
+            store: Arc::clone(&store) as Arc<dyn ObjectStore>,
+            keys: Arc::clone(&keys),
+        };
+        let s3 = S3Source::new(access, Arc::new(PackletIndex::new()));
+        sleep(SECOND).await;
+        assert_eq!(store.listings(), 1);
+        drop(s3);
+        sleep(SECOND).await;
+        assert_eq!(
+            (Arc::strong_count(&store), Arc::strong_count(&keys)),
+            (1, 1)
+        );
+    }
 }
 
 #[tokio::test(start_paused = true)]

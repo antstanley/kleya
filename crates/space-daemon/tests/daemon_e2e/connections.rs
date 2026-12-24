@@ -123,6 +123,30 @@ async fn a_host_does_not_dial_itself_a_stranger_or_a_peer_that_has_left() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_session_dialed_while_the_space_is_detached_is_not_kept() {
+    let auth = SpaceAuthority::new("alpha", 0x34);
+    // With a store of its own, neither host finds the other and dials it before the test does.
+    let store = || Arc::new(InMemoryObjectStore::new(Arc::new(SystemClock)));
+    let (a, b) = (Host::start(&store()).await, Host::start(&store()).await);
+    a.attach(&auth).await;
+    b.attach(&auth).await;
+    let addrs = a.kleyad.direct_addrs.clone();
+    let mesh = b.daemon.daemon().mesh();
+    // The dial has begun with the grant when that is taken away.
+    let (dialed, detached) = tokio::join!(
+        mesh.connect_peer(a.kleyad.endpoint_id, None, addrs),
+        mesh.set_auth(None)
+    );
+    detached.unwrap();
+    let refusal = dialed.err().unwrap().to_string();
+    assert!(refusal.contains("was detached"), "{refusal}");
+    assert!(mesh.outbound_peers().await.is_empty());
+    wait_until(PATIENCE, || async { a.online_peers().await == 0 }).await;
+    b.stop().await;
+    a.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_dropped_fetch_leaves_the_session_usable() {
     let auth = SpaceAuthority::new("alpha", 0x33);
     let store = Arc::new(InMemoryObjectStore::new(Arc::new(SystemClock)));

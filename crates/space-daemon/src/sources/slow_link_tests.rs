@@ -1,7 +1,6 @@
 //! A bucket behind a slow link, whose bandwidth the requests share.
 
 use super::*;
-use crate::{bus::KleyadSockets, content::ContentStore};
 use space_core::{
     crypto::s3_keys,
     fakes::InMemoryObjectStore,
@@ -102,14 +101,7 @@ async fn a_large_file_is_copied_whole_over_a_slow_link() {
 
     let dir = tempfile::tempdir().unwrap();
     let name = SpaceName::new("alpha").unwrap();
-    let mesh = Mesh::new(
-        KleyadSockets::in_run_dir(dir.path()),
-        name.clone(),
-        dir.path().join("alpha.sock"),
-        Arc::new(ContentStore::new()),
-        Arc::new(SystemClock),
-    );
-    let hydrator = MeshHydrator::new(mesh.unwrap(), Arc::new(PackletIndex::new()));
+    let hydrator = super::tests::hydrator(dir.path());
     hydrator.set_s3(Some(S3Access { store, keys }));
     let local = EncryptedLocalStore::open(&dir.path().join("store"), [3; 32], 1 << 20).unwrap();
     let policy = ColdReadPolicy::default();

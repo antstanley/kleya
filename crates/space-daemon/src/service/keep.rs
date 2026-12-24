@@ -154,4 +154,23 @@ mod tests {
         }
         assert_eq!(workspace_of("ws/.quarantine/dev@epoch-1/a"), None);
     }
+
+    #[test]
+    fn a_flush_that_lacks_a_key_stays_recognisable_and_others_name_the_file() {
+        let workspace = WorkspaceName::new("main").unwrap();
+        let name = "ws/main/target/a";
+        let key_id = space_core::model::KeyId::FIRST;
+        let unknown = not_kept(&workspace, name, &SpaceError::UnknownKeyId { key_id });
+        assert!(matches!(unknown, SpaceError::UnknownKeyId { key_id: id } if id == key_id));
+        let io = SpaceError::Io(std::io::Error::other("no answer"));
+        let failed = not_kept(&workspace, name, &io);
+        assert!(
+            matches!(&failed, SpaceError::FlushIncomplete { workspace: of, .. } if *of == workspace)
+        );
+        let message = failed.to_string();
+        assert!(
+            message.contains(name) && message.contains("no answer"),
+            "{message}"
+        );
+    }
 }
