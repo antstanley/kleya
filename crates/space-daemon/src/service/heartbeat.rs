@@ -155,9 +155,15 @@ impl SpaceDaemon {
     /// A host that has just woken may need a moment until it is online, so a check without an
     /// answer is repeated.
     async fn check_or_pause(&self, workspace: &WorkspaceName) {
-        let deadline = Instant::now() + LAST_CHECK_LIMIT;
+        let (began, began_at) = (Instant::now(), self.options.clock.moment());
+        // The clocks of the host count as well, because it may fall asleep again.
+        let elapsed = || {
+            began
+                .elapsed()
+                .max(self.options.clock.moment().since(began_at))
+        };
         loop {
-            let left = deadline.saturating_duration_since(Instant::now());
+            let left = LAST_CHECK_LIMIT.saturating_sub(elapsed());
             let limit = left.min(LEASE_LAST_CHECK_ATTEMPT);
             match self.check_lease(workspace, Some(limit)).await {
                 Checked::Held | Checked::Gone => return,
@@ -167,7 +173,7 @@ impl SpaceDaemon {
             if self.leases.stopped().is_cancelled() {
                 return;
             }
-            if Instant::now() + LEASE_LAST_CHECK_PAUSE >= deadline {
+            if elapsed() + LEASE_LAST_CHECK_PAUSE >= LAST_CHECK_LIMIT {
                 break;
             }
             tokio::time::sleep(LEASE_LAST_CHECK_PAUSE).await;

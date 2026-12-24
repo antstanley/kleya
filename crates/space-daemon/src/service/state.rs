@@ -186,18 +186,32 @@ impl AttachedSpace {
     }
 
     pub(super) fn active_lease(&self, workspace: &WorkspaceName) -> Result<&ActiveLease> {
-        self.leases
-            .get(workspace)
-            .ok_or_else(|| no_active_lease(workspace))
+        let active = self.leases.get(workspace);
+        active.ok_or_else(|| self.no_active_lease(workspace))
     }
 
     pub(super) fn active_lease_mut(
         &mut self,
         workspace: &WorkspaceName,
     ) -> Result<&mut ActiveLease> {
+        if !self.leases.contains_key(workspace) {
+            return Err(self.no_active_lease(workspace));
+        }
         self.leases
             .get_mut(workspace)
-            .ok_or_else(|| no_active_lease(workspace))
+            .ok_or_else(|| not_listed(workspace))
+    }
+
+    /// Why nothing can be done with a workspace that is not in the lease list.
+    fn no_active_lease(&self, workspace: &WorkspaceName) -> SpaceError {
+        match self.fenced.get(workspace) {
+            Some(fence) => SpaceError::LeaseFenced {
+                workspace: workspace.to_string(),
+                local_epoch: fence.fenced_epoch,
+                remote_epoch: fence.winning_epoch,
+            },
+            None => not_listed(workspace),
+        }
     }
 
     /// Make a held workspace writable, unless the grant does not permit it or another host has
@@ -270,7 +284,7 @@ impl AttachedSpace {
     }
 }
 
-fn no_active_lease(workspace: &WorkspaceName) -> SpaceError {
+pub(super) fn not_listed(workspace: &WorkspaceName) -> SpaceError {
     SpaceError::NotFound {
         key: format!("active lease '{workspace}'"),
     }

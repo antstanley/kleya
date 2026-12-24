@@ -233,6 +233,7 @@ fn spawn_daemon(
         sign_program: DEFAULT_SIGN_PROGRAM.into(),
         os_mounts: Arc::new(FakeMounts::default()),
         clock: Arc::new(SystemClock),
+        heartbeats_on_request: false,
     };
     start(opts, CancellationToken::new()).unwrap()
 }
@@ -1318,6 +1319,7 @@ fn spawn_daemon_with_mounts(
         sign_program: DEFAULT_SIGN_PROGRAM.into(),
         os_mounts,
         clock,
+        heartbeats_on_request: true,
     };
     start(opts, CancellationToken::new()).unwrap()
 }
@@ -1664,7 +1666,7 @@ async fn causal_spack_before_snap_flush_s3_range_hydration_when_kleyad_offline_a
     assert!(matches!(
         sign_after_fence,
         SpaceIpcResponse::Error {
-            code: SpaceIpcErrorCode::NotFound,
+            code: SpaceIpcErrorCode::Fenced,
             ..
         }
     ));
@@ -1985,6 +1987,7 @@ async fn duplicate_space_daemon_lock_peer_presence_cleanup_and_reader_gc_rejecte
         sign_program: DEFAULT_SIGN_PROGRAM.into(),
         os_mounts: Arc::new(FakeMounts::default()),
         clock: Arc::new(SystemClock),
+        heartbeats_on_request: false,
     };
     assert!(start(dup_opts, CancellationToken::new()).is_err());
 

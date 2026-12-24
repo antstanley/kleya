@@ -178,8 +178,11 @@ pub struct DaemonOptions {
     pub sign_program: String,
     /// How to mount and unmount the mountpoint that `AttachGrant` names.
     pub os_mounts: Arc<dyn OsMounts>,
-    /// Wall-clock source.
+    /// Clocks of the host.
     pub clock: Arc<dyn Clock>,
+    /// Check leases only when [`SpaceDaemon::heartbeat`] is called (used by integration tests that
+    /// decide on the order of all requests).
+    pub heartbeats_on_request: bool,
 }
 
 #[derive(Deserialize)]
@@ -1346,12 +1349,7 @@ impl SpaceDaemon {
         }
         let time = self.ensure_fresh_commit_signer(attached, workspace).await?;
         let domain_keys = attached.require_live_subkeys(now)?.domain_keys.clone();
-        let active = attached
-            .leases
-            .get(workspace)
-            .ok_or_else(|| SpaceError::NotFound {
-                key: format!("active lease '{workspace}'"),
-            })?;
+        let active = attached.active_lease(workspace)?;
         let (Some(cs), Some(time)) = (active.commit_signer.as_ref(), time) else {
             return Err(SpaceError::Unauthorized {
                 reason: format!("commit signing is not active for workspace '{workspace}'"),

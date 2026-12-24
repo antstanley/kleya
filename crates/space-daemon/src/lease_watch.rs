@@ -390,6 +390,9 @@ impl LeaseWatch {
     }
 }
 
+#[cfg(test)]
+mod tests;
+
 impl LeaseGate for LeaseWatch {
     fn writes(&self, workspace: &WorkspaceName) -> Writes {
         let now = self.clock.moment();

@@ -895,6 +895,11 @@ impl Host {
         Box::pin(daemon.flush_workspace(&self.lab.ws)).await
     }
 
+    /// Check the leases for which that is due. Returns how many those were.
+    async fn heartbeat(&self) -> usize {
+        Box::pin(self.daemon().daemon().heartbeat()).await
+    }
+
     async fn find(&self, path: &str) -> Option<u64> {
         let vfs = self.daemon().daemon().vfs().await.unwrap();
         vfs.lookup_rel_path(&format!("ws/{path}")).unwrap()

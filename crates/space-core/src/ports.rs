@@ -160,7 +160,7 @@ impl Moment {
     /// Whichever of two moments came later, whatever the wall clock was set to between them.
     #[must_use]
     pub fn later(self, other: Self) -> Self {
-        if other.monotonic > self.monotonic {
+        if (other.monotonic, other.wall) > (self.monotonic, self.wall) {
             other
         } else {
             self

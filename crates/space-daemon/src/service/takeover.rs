@@ -10,7 +10,7 @@ use super::{
     access::AccessAttempts,
     durable::{error_text, put_carry, Fence},
     keep::Leaving,
-    state::AttachedSpace,
+    state::{not_listed, AttachedSpace},
     Capture, FlushAttempt, SpaceDaemon,
 };
 use crate::snapshot_sync::load_snapshot;
@@ -347,9 +347,7 @@ impl AttachedSpace {
     /// in the bucket. Its tree stays, read-only, until that of the other host is shown.
     fn leave_to(&mut self, workspace: &WorkspaceName, winning_epoch: u64) -> Result<()> {
         let active = self.leases.remove(workspace);
-        let active = active.ok_or_else(|| SpaceError::NotFound {
-            key: format!("active lease '{workspace}'"),
-        })?;
+        let active = active.ok_or_else(|| not_listed(workspace))?;
         let fenced_epoch = active.held.lease().epoch;
         assert!(active.is_superseded && fenced_epoch < winning_epoch);
         let fence = Fence {
