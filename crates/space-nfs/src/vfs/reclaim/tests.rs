@@ -119,6 +119,45 @@ async fn a_flushed_file_is_reclaimed_after_the_quiet_period_and_reads_the_same()
     assert_eq!(read(&vfs, ino).await[..3], [5, 6, 5]);
 }
 
+/// Chunks do not begin where extents do, so each is cut out of the extents that have it.
+#[tokio::test]
+async fn a_file_of_many_chunks_reads_the_same_after_it_is_reclaimed() {
+    let dir = tempfile::tempdir().unwrap();
+    let (vfs, _) = mount(dir.path());
+    let chunks = [
+        vec![1; 100_000],
+        vec![2; 70_001],
+        vec![3; 1],
+        vec![4; 90_000],
+    ];
+    let content = chunks.concat();
+    let ino = create(&vfs, "a", &content).await;
+    let chunks: Vec<&[u8]> = chunks.iter().map(Vec::as_slice).collect();
+    carry(&vfs, &chunks);
+    let (mut manifest, mut offset) = (Vec::new(), 0);
+    for chunk in chunks {
+        let (len, blake3) = (chunk.len(), Blake3Digest::hash(chunk));
+        let len = u32::try_from(len).unwrap();
+        manifest.push(ChunkRef {
+            offset,
+            len,
+            blake3,
+        });
+        offset += u64::from(len);
+    }
+    let manifest_blake3 = Blake3Digest::hash(b"manifest");
+    let file = FlushedFile {
+        payload: InodePayload::Chunked { manifest_blake3 },
+        manifest: Some(Arc::new(manifest)),
+        ..flushed(&vfs, ino, &content)
+    };
+    vfs.record_flushed(&[file]).unwrap();
+    let due = inode(&vfs, ino).ctime_ns + QUIET_NS;
+    assert_eq!(vfs.reclaim_quiet(due, || false).unwrap().files, 1);
+    assert!(!inode(&vfs, ino).has_extents);
+    assert!(read(&vfs, ino).await == content);
+}
+
 #[tokio::test]
 async fn any_change_begins_the_wait_again_and_a_new_content_is_not_flushed() {
     let dir = tempfile::tempdir().unwrap();
