@@ -707,6 +707,11 @@ pub async fn request_chunks<S: AsyncRead + AsyncWrite + Unpin>(
             out.push((digest, plain));
         }
     }
+    if seen.len() < wanted.len() {
+        return Err(wire_err(
+            "peer left out a chunk without saying that it lacks it",
+        ));
+    }
     Ok(out)
 }
 
@@ -1082,6 +1087,21 @@ mod tests {
         );
         served.unwrap();
         assert_eq!(got_snap.unwrap(), Some(snap));
+
+        // A peer that ends its reply early has not said that it lacks the rest.
+        let (s4a, s4b) = tokio::io::duplex(64 * 1024);
+        let silent = async {
+            let (mut rd, wr) = tokio::io::split(s4b);
+            let (role, id) = read_stream_header(&mut rd, &seen).await.unwrap();
+            let mut opener = cb.opener(rd, role, id);
+            while opener.recv(1_024).await.unwrap().is_some() {}
+            cb.sealer(wr, role, id).finish().await.unwrap();
+        };
+        let (got, ()) = tokio::join!(
+            request_chunks(s4a, &ca, 4, &only_missing, &progress),
+            silent
+        );
+        assert!(got.unwrap_err().to_string().contains("left out a chunk"));
 
         // Replayed stream_id is rejected by the listener.
         let (s3a, s3b) = tokio::io::duplex(64 * 1024);

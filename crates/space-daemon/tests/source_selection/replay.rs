@@ -173,7 +173,6 @@ impl Hydrator {
             site: None,
         };
         let selection = Selection::new(HydrationPolicy::default(), nobody);
-        selection.set_connected(sources.keys().map(|id| (*id, None)).collect());
         Self {
             selection,
             sources,
@@ -306,7 +305,7 @@ pub async fn replay_over(trace: &Trace, sources: Sources) -> Run {
     let started = Instant::now();
     run_tasks(&mount, trace).await;
     let took = started.elapsed();
-    let (_, sources, _) = hydrator.selection.status();
+    let (_, sources, _) = hydrator.selection.status(&hydrator.sources);
     let latencies = std::mem::take(&mut *mount.latencies.lock().unwrap());
     Run {
         foreground: latencies.len() as u64,

@@ -76,8 +76,8 @@ fn selector(
 /// Give `source` `count` outcomes at `now`.
 fn teach(at: &mut Selector, now: Duration, source: ChunkSourceId, count: usize, seen: Outcome) {
     for _ in 0..count {
-        at.begin(&source);
-        at.end(now, &source, Some(seen));
+        at.begin(&source, false);
+        at.end(now, &source, Some(seen), false);
     }
 }
 
@@ -424,8 +424,8 @@ fn full(other: Option<u64>) -> Selector {
     if let Some(millis) = other {
         teach(&mut at, ms(0), B, 8, hit(millis));
     }
-    at.begin(&A);
-    at.begin(&A);
+    at.begin(&A, false);
+    at.begin(&A, false);
     at
 }
 
@@ -458,7 +458,7 @@ fn a_read_waits_for_a_place_no_longer_than_for_an_answer() {
     // If the other source is full too, only a place is left to wait for.
     let mut full = full(None);
     for _ in 0..HYDRATION_SOURCE_CONCURRENCY_DEFAULT {
-        full.begin(&B);
+        full.begin(&B, false);
     }
     let mut read = FlightPlan::new(&mut full, true);
     assert_eq!(read.next(ms(0), &mut full, true), due);
@@ -470,7 +470,7 @@ fn a_read_waits_for_a_place_no_longer_than_for_an_answer() {
     prefetch.raise(ms(9_000), &mut at);
     let due = Step::Wait(Some(ms(9_100)));
     assert_eq!(prefetch.next(ms(9_000), &mut at, true), due);
-    at.end(ms(9_050), &A, None);
+    at.end(ms(9_050), &A, None, false);
     assert_eq!(prefetch.next(ms(9_050), &mut at, true), Step::Ask(A));
 }
 
@@ -504,7 +504,7 @@ fn a_timeout_halves_the_places_of_a_source_and_hits_add_to_them() {
     let places = |at: &mut Selector| {
         let mut open = Vec::new();
         loop {
-            let mut flight = FlightPlan::new(at, false);
+            let mut flight = FlightPlan::new(at, true);
             let step = flight.next(ms(0), at, false);
             open.push(flight);
             if step == Step::Wait(None) {
@@ -554,7 +554,7 @@ fn places_after(lasted: Duration, how: fn(&mut FlightPlan, &mut Selector, Durati
     slow.close(now, &mut at);
     let mut open = Vec::new();
     loop {
-        let mut flight = FlightPlan::new(&mut at, false);
+        let mut flight = FlightPlan::new(&mut at, true);
         if flight.next(now, &mut at, false) != Step::Ask(A) {
             return open.len();
         }
@@ -595,7 +595,7 @@ fn attempts_that_were_slow_together_halve_the_places_once() {
     }
     let mut open = Vec::new();
     loop {
-        let mut flight = FlightPlan::new(&mut at, false);
+        let mut flight = FlightPlan::new(&mut at, true);
         if flight.next(slow, &mut at, false) != Step::Ask(A) {
             break;
         }
@@ -668,9 +668,9 @@ fn each_source_is_tried_out_with_one_chunk_at_a_time_and_within_its_places() {
     at.probed(ms(9), &S3, ms(9), None);
     let seen = report(&at, S3);
     assert_eq!((seen.inflight, seen.hits, seen.failures), (0, 0, 0));
-    at.begin(&S3);
+    at.begin(&S3, false);
     assert_eq!(next(&mut at), None);
-    at.end(ms(9), &S3, None);
+    at.end(ms(9), &S3, None, false);
     assert_eq!(next(&mut at), Some(S3));
     at.probed(ms(9), &S3, ms(9), Some(Answer::TimedOut));
     assert_eq!(report(&at, S3).failures, 1);
@@ -690,7 +690,7 @@ fn trying_a_source_out_costs_it_places_only_if_it_does_not_answer_in_time() {
         assert_eq!(tried, Some(S3));
         at.probed(ms(9), &S3, ms(9), Some(answer));
         // One of the places is taken.
-        at.begin(&S3);
+        at.begin(&S3, false);
         let mut flight = FlightPlan::new(&mut at, true);
         assert_eq!(flight.next(ms(9), &mut at, true), Step::Ask(A));
         flight.answered(ms(9), &mut at, A, Answer::Missing);
@@ -769,7 +769,7 @@ fn a_full_peer_is_waited_for_together_with_the_search_in_s3() {
 
     // The search is of no more use once the index has the chunk.
     let mut third = FlightPlan::new(&mut at, true);
-    at.begin(&A);
+    at.begin(&A, false);
     assert_eq!(third.next(ms(20), &mut at, false), Step::Locate);
     assert!(third.is_locating());
     assert_eq!(third.next(ms(21), &mut at, true), Step::Ask(S3));
@@ -805,12 +805,59 @@ fn excluded_sources_are_not_asked_and_failed_reads_count_them() {
 #[test]
 fn a_peer_that_comes_back_during_an_attempt_keeps_the_place_that_it_takes() {
     let mut at = selector(&[A, S3], &[]);
-    at.begin(&A);
+    at.begin(&A, false);
     at.set_connected(ms(0), vec![(S3, None)]);
     at.set_connected(ms(0), vec![(A, None), (S3, None)]);
     assert_eq!(report(&at, A).inflight, 1);
-    at.end(ms(1), &A, Some(hit(1)));
+    at.end(ms(1), &A, Some(hit(1)), false);
     assert_eq!((report(&at, A).inflight, report(&at, A).hits), (0, 1));
+}
+
+#[test]
+fn a_source_in_a_plan_is_not_forgotten_before_the_flight_is_over() {
+    let mut at = selector(&[A, B], &[]);
+    teach(&mut at, ms(0), B, 8, hit(1));
+    let ttl = ms(HYDRATION_SAMPLE_TTL_SECONDS * 1_000);
+    let mut flight = FlightPlan::new(&mut at, true);
+    at.set_connected(ttl, Vec::new());
+    assert_eq!(flight.next(ttl, &mut at, false), Step::Ask(A));
+    flight.answered(ttl, &mut at, A, Answer::Missing);
+    // To ask it fails at once, which leaves open whether it has the chunk.
+    assert_eq!(flight.next(ttl, &mut at, false), Step::Ask(B));
+    flight.answered(ttl, &mut at, B, Answer::Failed);
+    assert_eq!(flight.next(ttl, &mut at, false), Step::End);
+    at.set_connected(ttl, vec![(B, None)]);
+    assert_eq!(report(&at, B).hits, 8);
+    flight.close(ttl, &mut at);
+    at.set_connected(2 * ttl, Vec::new());
+    at.set_connected(2 * ttl, vec![(B, None)]);
+    assert_eq!(report(&at, B).hits, 0);
+}
+
+#[test]
+fn the_last_place_at_a_source_is_kept_for_reads() {
+    for (places, prefetched) in [(1, 1), (2, 1), (3, 2)] {
+        let mut at = selector(&[A], &[(A, HydrationStrategy::Adaptive, Some(places))]);
+        let mut flights: Vec<_> = (0..4).map(|_| FlightPlan::new(&mut at, false)).collect();
+        let mut asked = 0;
+        for flight in &mut flights {
+            asked += u32::from(flight.next(ms(0), &mut at, true) == Step::Ask(A));
+        }
+        assert_eq!(asked, prefetched, "{places}");
+        let mut read = FlightPlan::new(&mut at, true);
+        let has_place = read.next(ms(0), &mut at, true) == Step::Ask(A);
+        assert_eq!(has_place, places > 1);
+        read.close(ms(0), &mut at);
+        // Once somebody waits for a chunk, its place is no longer one of those for prefetch.
+        flights[0].raise(ms(0), &mut at);
+        let next = flights[prefetched as usize].next(ms(0), &mut at, true);
+        assert_eq!(next == Step::Ask(A), places > 1);
+        for mut flight in flights {
+            flight.close(ms(0), &mut at);
+        }
+        assert_eq!(report(&at, A).inflight, 0);
+        assert!(!at.is_awaited());
+    }
 }
 
 #[test]

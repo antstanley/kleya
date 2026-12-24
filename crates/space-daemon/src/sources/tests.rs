@@ -177,7 +177,6 @@ async fn fetch(s3: &Arc<S3Source>, chunk: &[u8]) -> Result<Option<Vec<u8>>> {
         site: None,
     };
     let selection = Selection::new(HydrationPolicy::default(), nobody);
-    selection.set_connected(vec![(ChunkSourceId::S3, None)]);
     let source = StoreForFlight {
         s3: Arc::clone(s3),
         mark: s3.discovery.mark(),

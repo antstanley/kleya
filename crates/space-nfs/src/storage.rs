@@ -762,6 +762,12 @@ impl EncryptedLocalStore {
         self.cache.contains(digest)
     }
 
+    /// Whether the last chunk for the cache could not be stored, as when the volume is full. The
+    /// next one that a read brings may show that this is over.
+    pub(crate) fn is_cache_failing(&self) -> bool {
+        self.cache.is_failing()
+    }
+
     #[cfg(test)]
     pub(crate) fn is_unread_prefetch(&self, digest: &Blake3Digest) -> bool {
         self.cache.is_unread(digest)

@@ -51,6 +51,11 @@ pub trait ChunkSource: Send + Sync {
     /// Dropping the future at any time has to leave the source usable.
     async fn ask(&self, digest: &Blake3Digest, progress: &Progress) -> Result<Reply>;
 
+    /// Label in the verified grant of a peer.
+    fn site(&self) -> Option<SiteLabel> {
+        None
+    }
+
     /// Whether the source can be asked for `digest` now. Only S3 may have to find it first.
     fn knows(&self, _digest: &Blake3Digest) -> bool {
         true
@@ -64,6 +69,12 @@ pub trait ChunkSource: Send + Sync {
 
 /// The sources that one flight can ask.
 pub type Sources = BTreeMap<ChunkSourceId, Arc<dyn ChunkSource>>;
+
+/// What there is to say about `sources`, for [`Selector::set_connected`].
+fn sites(sources: &Sources) -> Vec<(ChunkSourceId, Option<SiteLabel>)> {
+    let sites = sources.iter().map(|(id, source)| (*id, source.site()));
+    sites.collect()
+}
 
 type Pending<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
@@ -85,11 +96,17 @@ impl Shared {
     }
 }
 
+/// Attempts beside a flight, at most one for each source. Dropping this ends them.
+struct Probes {
+    running: JoinSet<()>,
+    is_allowed: bool,
+}
+
 /// What the flights of this host know about its sources, and the attempts that find out more.
 pub struct Selection {
     shared: Arc<Shared>,
-    /// Attempts beside a flight, at most one for each source. Dropping this ends them.
-    probes: Mutex<JoinSet<()>>,
+    /// Locked before the selector if both are.
+    probes: Mutex<Probes>,
 }
 
 impl Selection {
@@ -102,7 +119,10 @@ impl Selection {
                 places: watch::channel(()).0,
                 origin: Instant::now(),
             }),
-            probes: Mutex::default(),
+            probes: Mutex::new(Probes {
+                running: JoinSet::new(),
+                is_allowed: true,
+            }),
         }
     }
 
@@ -120,11 +140,6 @@ impl Selection {
         self.shared.places.send_replace(());
     }
 
-    /// Say which sources can be reached now, each peer with the label in its verified grant.
-    pub fn set_connected(&self, connected: Vec<(ChunkSourceId, Option<SiteLabel>)>) {
-        self.selector().set_connected(self.now(), connected);
-    }
-
     /// Note that `digest` could not be read for good. Logs and counts it if the rules exclude a
     /// source that might have had it.
     pub fn read_failed(&self, digest: &Blake3Digest) {
@@ -139,11 +154,16 @@ impl Selection {
         }
     }
 
-    /// Label of this host, every connected source, and the reads that failed because of rules.
+    /// Label of this host, each of `sources`, which are those connected now, and the reads that
+    /// failed because of rules.
     #[must_use]
-    pub fn status(&self) -> (Option<SiteLabel>, Vec<HydrationSourceStatus>, u64) {
+    pub fn status(
+        &self,
+        sources: &Sources,
+    ) -> (Option<SiteLabel>, Vec<HydrationSourceStatus>, u64) {
         let now = self.now();
-        let selector = self.selector();
+        let mut selector = self.selector();
+        selector.set_connected(now, sites(sources));
         let blocked = selector.policy_blocked_reads();
         (selector.site().cloned(), selector.status(now), blocked)
     }
@@ -159,14 +179,11 @@ impl Selection {
         intent: &FetchIntent,
     ) -> Result<Option<Vec<u8>>> {
         let is_foreground = intent.is_foreground();
-        if !is_foreground {
-            self.probe(sources, digest);
-        }
         let flight = Flight {
             selection: &self.shared,
             sources,
             digest,
-            plan: FlightPlan::new(&mut self.selector(), is_foreground),
+            plan: self.plan(sources, digest, is_foreground),
             attempts: Vec::new(),
             search: None,
             failed: None,
@@ -175,34 +192,46 @@ impl Selection {
         flight.run(intent, is_foreground).await
     }
 
-    /// Sometimes also ask a source that is not the best one for the chunk of a prefetch flight.
-    /// Only the time it takes is of use, so nobody waits for it.
-    fn probe(&self, sources: &Sources, digest: &Blake3Digest) {
-        let now = self.now();
+    /// Plan a flight over `sources`. What is connected, and the plan, change in one step: a source
+    /// that another flight or a status request does not know yet must not be left out of this one.
+    ///
+    /// Sometimes a source that is not the best one is also asked for the chunk of a prefetch
+    /// flight. Only the time it takes is of use, so nobody waits for it.
+    fn plan(&self, sources: &Sources, digest: &Blake3Digest, is_foreground: bool) -> FlightPlan {
         let store = sources.get(&ChunkSourceId::S3);
         let in_index = store.is_some_and(|store| store.knows(digest));
-        let Some(id) = self.selector().probe(now, in_index) else {
-            return;
-        };
-        let probe = Probe {
-            shared: Arc::clone(&self.shared),
-            id,
-            began: now,
-            answer: None,
-        };
-        let (source, digest) = (sources.get(&id).cloned(), *digest);
         let mut probes = lock(&self.probes);
-        while probes.try_join_next().is_some() {}
-        probes.spawn(async move {
-            if let Some(source) = source {
-                probe.run(source.as_ref(), &digest).await;
-            }
-        });
+        let mut selector = self.selector();
+        let now = self.now();
+        selector.set_connected(now, sites(sources));
+        let may_probe = !is_foreground && probes.is_allowed;
+        let probed = may_probe.then(|| selector.probe(now, in_index)).flatten();
+        let plan = FlightPlan::new(&mut selector, is_foreground);
+        drop(selector);
+        while probes.running.try_join_next().is_some() {}
+        if let Some((id, source)) = probed.and_then(|id| sources.get_key_value(&id)) {
+            let probe = Probe {
+                shared: Arc::clone(&self.shared),
+                id: *id,
+                began: now,
+                answer: None,
+            };
+            let (source, digest) = (Arc::clone(source), *digest);
+            probes
+                .running
+                .spawn(async move { probe.run(source.as_ref(), &digest).await });
+        }
+        plan
     }
 
-    /// End every attempt that no flight waits for, because its source must not be used any more.
-    pub fn stop_probes(&self) {
-        lock(&self.probes).abort_all();
+    /// Say whether a source may be asked although no flight waits for it. If not, every such
+    /// attempt ends, because its source must not be used any more.
+    pub fn allow_probes(&self, is_allowed: bool) {
+        let mut probes = lock(&self.probes);
+        probes.is_allowed = is_allowed;
+        if !is_allowed {
+            probes.running.abort_all();
+        }
     }
 }
 
@@ -304,6 +333,8 @@ impl Flight<'_> {
                     is_foreground = true;
                     let now = self.selection.now();
                     self.plan.raise(now, &mut self.selection.selector());
+                    // It holds no place for prefetch any more.
+                    self.selection.places.send_replace(());
                 }
                 Event::Again => {}
             }
@@ -317,9 +348,14 @@ impl Flight<'_> {
             let store = self.sources.get(&ChunkSourceId::S3);
             let in_index = store.is_some_and(|store| store.knows(self.digest));
             let now = self.selection.now();
-            let step = self
-                .plan
-                .next(now, &mut self.selection.selector(), in_index);
+            let mut selector = self.selection.selector();
+            let step = self.plan.next(now, &mut selector, in_index);
+            let is_awaited = selector.is_awaited();
+            drop(selector);
+            if is_awaited && matches!(step, Step::Ask(_)) {
+                // Whoever waited behind this flight may have a place now.
+                self.selection.places.send_replace(());
+            }
             if !self.plan.is_locating() {
                 self.search = None;
             }
@@ -405,7 +441,7 @@ impl Flight<'_> {
         let failed = self.failed.take();
         let failed = failed.or_else(|| self.packlet_gone.then(gone));
         let is_open = failed.as_ref().is_some_and(|err| !is_unusable(err));
-        if !is_open && !self.selection.selector().excluded().is_empty() {
+        if !is_open && self.plan.is_restricted() {
             let reason = "no source has the chunk, and hydration rules exclude another one";
             return Err(failure(reason));
         }

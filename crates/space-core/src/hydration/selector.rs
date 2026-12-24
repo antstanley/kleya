@@ -36,8 +36,12 @@ struct SourceState {
     /// Hits since it has changed.
     hits_at_limit: u32,
     inflight: u32,
+    /// Those of them whose chunk nobody waits for.
+    prefetching: u32,
     /// Whether one of these attempts is only there to try the source out.
     is_probed: bool,
+    /// Flights that have this source in their plan. It is not forgotten before they are over.
+    plans: u32,
     hits: u64,
     misses: u64,
     failures: u64,
@@ -55,7 +59,9 @@ impl SourceState {
             reduced_at: Duration::ZERO,
             hits_at_limit: 0,
             inflight: 0,
+            prefetching: 0,
             is_probed: false,
+            plans: 0,
             hits: 0,
             misses: 0,
             failures: 0,
@@ -71,6 +77,22 @@ impl SourceState {
             self.limit = (self.limit + 1).min(self.used.max_concurrency);
             self.hits_at_limit = 0;
         }
+    }
+
+    /// Places for chunks that nobody waits for. The last one is kept free for a read, unless it is
+    /// the only one.
+    fn free_for_prefetch(&self) -> u32 {
+        let places = self.limit.saturating_sub(1).max(1);
+        let free = self.limit.saturating_sub(self.inflight);
+        free.min(places.saturating_sub(self.prefetching))
+    }
+
+    /// Take a place.
+    fn begin(&mut self, is_prefetch: bool) {
+        self.inflight += 1;
+        self.prefetching += u32::from(is_prefetch);
+        assert!(self.inflight <= self.limit);
+        assert!(self.prefetching <= self.inflight);
     }
 
     /// Apply what the rules say now.
@@ -156,8 +178,31 @@ impl Selector {
             state.site = site;
         }
         self.sources.retain(|_, state| {
-            state.connected || state.inflight > 0 || state.outcomes.len(now) > 0
+            let is_in_use = state.inflight > 0 || state.plans > 0;
+            state.connected || is_in_use || state.outcomes.len(now) > 0
         });
+    }
+
+    /// The [`Selector::eligible`] sources, for the plan of a flight. They stay known until
+    /// [`Selector::release`].
+    pub(super) fn hold(&mut self) -> BTreeSet<ChunkSourceId> {
+        let held = self.eligible();
+        for id in &held {
+            if let Some(state) = self.sources.get_mut(id) {
+                state.plans += 1;
+            }
+        }
+        held
+    }
+
+    /// Note that the flight with these sources is over.
+    pub(super) fn release(&mut self, held: &BTreeSet<ChunkSourceId>) {
+        for id in held {
+            if let Some(state) = self.sources.get_mut(id) {
+                assert!(state.plans > 0);
+                state.plans -= 1;
+            }
+        }
     }
 
     /// The connected sources that the rules do not exclude.
@@ -207,7 +252,7 @@ impl Selector {
                 && **id != best
                 && (in_index || **id != ChunkSourceId::S3)
                 && !state.is_probed
-                && state.inflight < state.limit
+                && state.free_for_prefetch() > 0
         });
         let (id, state) = others.min_by_key(|(_, state)| state.outcomes.len(now))?;
         let interval = if state.outcomes.cost(now) == Cost::Unknown {
@@ -219,7 +264,7 @@ impl Selector {
             return None;
         }
         state.is_probed = true;
-        state.inflight += 1;
+        state.begin(true);
         Some(*id)
     }
 
@@ -242,7 +287,7 @@ impl Selector {
             Answer::Failed | Answer::TimedOut => Some(Outcome::Failure),
             Answer::PackletGone => None,
         });
-        self.end(now, id, outcome);
+        self.end(now, id, outcome, true);
         if answer == Some(Answer::TimedOut) {
             self.slow_down(now, id, now.saturating_sub(latency));
         }
@@ -284,7 +329,11 @@ impl Selector {
     pub(super) fn has_place(&self, id: &ChunkSourceId, turn: Turn) -> bool {
         let ahead = self.ahead(id, turn);
         self.sources.get(id).is_some_and(|state| {
-            let free = state.limit.saturating_sub(state.inflight);
+            let free = if turn.is_prefetch {
+                state.free_for_prefetch()
+            } else {
+                state.limit.saturating_sub(state.inflight)
+            };
             ahead < usize::try_from(free).unwrap_or(usize::MAX)
         })
     }
@@ -306,10 +355,23 @@ impl Selector {
         }
     }
 
-    pub(super) fn begin(&mut self, id: &ChunkSourceId) {
+    /// Whether a flight waits for a place.
+    #[must_use]
+    pub fn is_awaited(&self) -> bool {
+        !self.waiting.is_empty()
+    }
+
+    pub(super) fn begin(&mut self, id: &ChunkSourceId, is_prefetch: bool) {
         if let Some(state) = self.sources.get_mut(id) {
-            state.inflight += 1;
-            assert!(state.inflight <= state.limit);
+            state.begin(is_prefetch);
+        }
+    }
+
+    /// Note that somebody waits for the chunk of a prefetch attempt now.
+    pub(super) fn raise(&mut self, id: &ChunkSourceId) {
+        if let Some(state) = self.sources.get_mut(id) {
+            assert!(state.prefetching > 0);
+            state.prefetching -= 1;
         }
     }
 
@@ -320,12 +382,20 @@ impl Selector {
 
     /// Give the place of an attempt back. An attempt that says nothing about its source has no
     /// outcome.
-    pub(super) fn end(&mut self, now: Duration, id: &ChunkSourceId, outcome: Option<Outcome>) {
+    pub(super) fn end(
+        &mut self,
+        now: Duration,
+        id: &ChunkSourceId,
+        outcome: Option<Outcome>,
+        is_prefetch: bool,
+    ) {
         let Some(state) = self.sources.get_mut(id) else {
             return;
         };
         assert!(state.inflight > 0);
         state.inflight -= 1;
+        state.prefetching -= u32::from(is_prefetch);
+        assert!(state.prefetching <= state.inflight);
         let Some(outcome) = outcome else { return };
         state.outcomes.record(now, outcome);
         match outcome {

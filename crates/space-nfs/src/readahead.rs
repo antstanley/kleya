@@ -13,6 +13,8 @@ use std::{
 /// How far the reads of one file have got. Chunks are counted from the start of the file.
 #[derive(Debug, Clone, Copy)]
 struct Progress {
+    /// Chunks of the file. With another number of them it has other content.
+    chunks: usize,
     /// The furthest chunk that was read.
     last: usize,
     /// End of the furthest read in bytes.
@@ -26,8 +28,9 @@ struct Progress {
 }
 
 impl Progress {
-    const fn new(read: &Range<usize>, end: u64) -> Self {
+    const fn new(read: &Range<usize>, end: u64, chunks: usize) -> Self {
         Self {
+            chunks,
             last: read.end - 1,
             end,
             window: 0,
@@ -46,13 +49,13 @@ impl Progress {
     }
 
     /// Note a read that has got further. Returns the chunks to queue.
-    fn advance(&mut self, read: &Range<usize>, end: u64, chunks: usize) -> Range<usize> {
-        assert!(end > self.end);
+    fn advance(&mut self, read: &Range<usize>, end: u64) -> Range<usize> {
+        assert!(end > self.end && read.end <= self.chunks);
         self.last = self.last.max(read.end - 1);
         self.end = end;
         self.window = (self.window * 2).clamp(READAHEAD_CHUNKS_MIN, READAHEAD_CHUNKS_MAX);
-        let from = self.queued.max(self.last + 1).min(chunks);
-        let to = (self.last + 1 + self.window).min(chunks).max(from);
+        let from = self.queued.max(self.last + 1);
+        let to = (self.last + 1 + self.window).min(self.chunks).max(from);
         self.queued = to;
         assert!(to - from <= READAHEAD_CHUNKS_MAX);
         from..to
@@ -83,11 +86,11 @@ impl ReadAhead {
         let mut files = self.0.lock().unwrap_or_else(PoisonError::into_inner);
         files.uses += 1;
         let used = files.uses;
-        let new = Progress::new(&read, end);
         let known = files.by_inode.get(&ino).copied();
-        let mut progress = known.filter(|known| known.covers(&read)).unwrap_or(new);
+        let known = known.filter(|known| known.chunks == chunks && known.covers(&read));
+        let mut progress = known.unwrap_or_else(|| Progress::new(&read, end, chunks));
         let next = if end > progress.end {
-            progress.advance(&read, end, chunks)
+            progress.advance(&read, end)
         } else {
             0..0
         };
@@ -186,8 +189,22 @@ mod tests {
         for chunk in [500, 100, 900, 300, 700] {
             assert!(is_none(&read(&ahead, 1, chunk..chunk + 1)));
         }
-        // The file is shorter now.
-        assert!(is_none(&ahead.note(1, 701..703, 703 * CHUNK, 703)));
+    }
+
+    #[test]
+    fn a_file_whose_content_was_replaced_is_read_from_a_new_start() {
+        let ahead = ReadAhead::default();
+        for chunk in 0..20 {
+            read(&ahead, 1, chunk..chunk + 1);
+        }
+        // Fewer and larger chunks: the reads get further in bytes, and not in chunks.
+        let large = 1_048_576;
+        assert!(is_none(&ahead.note(1, 1..2, 2 * large, 3)));
+        assert_eq!(ahead.note(1, 1..3, 3 * large, 3), 3..3);
+        assert_eq!(ahead.note(1, 0..1, large, 3), 0..0);
+        // More chunks than before: none of them was queued.
+        assert!(is_none(&read(&ahead, 1, 0..1)));
+        assert_eq!(read(&ahead, 1, 1..2), 2..6);
     }
 
     #[test]

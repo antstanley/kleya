@@ -18,7 +18,7 @@ use space_core::{
     },
     ports::ObjectStore,
     progress::Progress,
-    Result,
+    Result, SpaceError,
 };
 use space_nfs::{ChunkHydrator, FetchIntent};
 use std::sync::{Arc, PoisonError, RwLock};
@@ -86,12 +86,23 @@ impl ChunkSource for StoreForFlight {
 impl ChunkSource for PeerClient {
     async fn ask(&self, digest: &Blake3Digest, progress: &Progress) -> Result<Reply> {
         let digests = std::slice::from_ref(digest);
-        let found = self.fetch_chunks(digests, progress).await?;
+        let found = self.fetch_chunks(digests, progress).await;
+        let found = found.map_err(|err| peer_failure(&err))?;
         let mut found = found.into_iter().filter(|(got, _)| got == digest);
         Ok(found
             .next()
             .map_or(Reply::Missing, |(_, bytes)| Reply::Chunk(bytes)))
     }
+
+    fn site(&self) -> Option<SiteLabel> {
+        self.site().cloned()
+    }
+}
+
+/// `err` as a failure that leaves open whether the peer has the chunk. Whatever a peer sends, or a
+/// session that is no longer valid, says nothing about the content, so nobody may give it up.
+fn peer_failure(err: &SpaceError) -> SpaceError {
+    failure(&format!("a peer did not deliver the chunk: {err}"))
 }
 
 /// [`ChunkHydrator`] over the connected peers and S3.
@@ -126,8 +137,8 @@ impl MeshHydrator {
 
     /// Label of this host, every connected source, and the reads that failed because of rules.
     pub async fn status(&self) -> (Option<SiteLabel>, Vec<HydrationSourceStatus>, u64) {
-        self.connected().await;
-        self.selection.status()
+        let sources = self.connected().await;
+        self.selection.status(&sources)
     }
 
     /// Install S3 access, which starts packlet discovery, or take it away, which ends discovery
@@ -136,11 +147,14 @@ impl MeshHydrator {
     /// Has to be called within a `tokio` runtime.
     pub fn set_s3(&self, access: Option<S3Access>) {
         let next = access.map(|access| Arc::new(S3Source::new(access, Arc::clone(&self.index))));
+        let has_access = next.is_some();
         let mut s3 = self.s3.write().unwrap_or_else(PoisonError::into_inner);
         if let Some(previous) = std::mem::replace(&mut *s3, next) {
             previous.discovery.stop();
-            self.selection.stop_probes();
         }
+        // A probe holds the access it was started with, and so may a flight that is not over yet.
+        self.selection.allow_probes(false);
+        self.selection.allow_probes(has_access);
     }
 
     fn s3(&self) -> Option<Arc<S3Source>> {
@@ -159,17 +173,12 @@ impl MeshHydrator {
             s3,
         });
         let mut sources = Sources::new();
-        let mut sites = Vec::new();
         for peer in self.mesh.peers().await {
-            let id = ChunkSourceId::Peer(*peer.peer());
-            sites.push((id, peer.site().cloned()));
-            sources.insert(id, peer);
+            sources.insert(ChunkSourceId::Peer(*peer.peer()), peer);
         }
         if let Some(s3) = s3 {
-            sites.push((ChunkSourceId::S3, None));
             sources.insert(ChunkSourceId::S3, Arc::new(s3));
         }
-        self.selection.set_connected(sites);
         sources
     }
 }

@@ -433,6 +433,25 @@ async fn prefetch_leaves_places_for_reads() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn nothing_is_prefetched_while_the_cache_cannot_store_it() {
+    let fixture = Fixture::new(Mode::Deliver, MILLI);
+    let (dir, away) = (fixture.store.cache_dir(), fixture._dir.path().join("away"));
+    std::fs::rename(dir, &away).unwrap();
+    fixture.flights.read(&digest(0)).await.unwrap();
+    fixture.prefetch(1..5);
+    assert!(fixture.flights.is_empty());
+    sleep(SECOND).await;
+    assert_eq!(fixture.source.asked(), 1);
+    // The next chunk that a read brings shows that there is space again.
+    std::fs::rename(&away, dir).unwrap();
+    fixture.flights.read(&digest(6)).await.unwrap();
+    fixture.prefetch(1..5);
+    sleep(SECOND).await;
+    assert!((1..5).all(|number| fixture.is_cached(number)));
+    assert_eq!(fixture.source.asked(), 6);
+}
+
+#[tokio::test(start_paused = true)]
 async fn a_read_promotes_the_prefetch_that_it_joins() {
     let fixture = Fixture::new(Mode::Deliver, SECOND);
     fixture.prefetch(0..HYDRATION_PREFETCH_INFLIGHT_MAX + 2);

@@ -134,7 +134,6 @@ impl Bench {
             site: None,
         };
         let selection = Selection::new(policy, reader);
-        selection.set_connected(sources.iter().map(|(id, _)| (*id, None)).collect());
         let sources = sources.iter();
         let sources = sources.map(|(id, at)| (*id, Arc::clone(*at) as Arc<dyn ChunkSource>));
         Self {
@@ -162,7 +161,7 @@ impl Bench {
     }
 
     fn status(&self, source: ChunkSourceId) -> HydrationSourceStatus {
-        let (_, sources, _) = self.selection.status();
+        let (_, sources, _) = self.selection.status(&self.sources);
         sources.into_iter().find(|at| at.source == source).unwrap()
     }
 }
@@ -266,7 +265,6 @@ async fn an_attempt_goes_on_while_bytes_arrive_but_not_for_ever() {
             running: AtomicUsize::new(0),
         });
         let mut bench = Bench::new(&[]);
-        bench.selection.set_connected(vec![(S3, None)]);
         let sources = [(S3, Arc::clone(&source) as Arc<dyn ChunkSource>)];
         bench.sources = Arc::new(sources.into());
         let started = Instant::now();
@@ -391,12 +389,72 @@ async fn reads_that_fail_beside_an_excluded_source_are_counted() {
     assert!(failed.to_string().contains("rules exclude"), "{failed}");
     assert_eq!(excluded.asked(), 0);
     bench.selection.read_failed(&Blake3Digest::hash(CHUNK));
-    let (site, sources, blocked) = bench.selection.status();
+    let (site, sources, blocked) = bench.selection.status(&bench.sources);
     assert_eq!((site, sources.len(), blocked), (None, 2, 1));
 
     let open = Bench::new(&[(S3, &empty)]);
     open.selection.read_failed(&Blake3Digest::hash(CHUNK));
-    assert_eq!(open.selection.status().2, 0);
+    assert_eq!(open.selection.status(&open.sources).2, 0);
+}
+
+/// What another flight or a status request sees changes with every session that opens or ends.
+#[tokio::test(start_paused = true)]
+async fn a_flight_asks_all_its_sources_whatever_others_see_meanwhile() {
+    let slow = Scripted::new([(100, Ok(Reply::Missing))]);
+    let holder = Scripted::new([(1, Ok(chunk()))]);
+    let rules = [(peer(1), HydrationStrategy::Prefer, None)];
+    let bench = Bench::with_rules(&[(peer(1), &slow), (peer(2), &holder)], &rules);
+    let read = bench.spawn(&FetchIntent::prefetch());
+    sleep(ms(50)).await;
+    let (_, seen, _) = bench.selection.status(&Sources::new());
+    assert_eq!(seen.len(), 0);
+    assert_eq!(read.await.unwrap().unwrap().unwrap(), CHUNK);
+    assert_eq!((slow.asked(), holder.asked()), (1, 1));
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_excluded_source_that_leaves_meanwhile_may_still_have_had_the_chunk() {
+    let excluded = Scripted::new([]);
+    let empty = Scripted::new([(100, Ok(Reply::Missing))]);
+    let rules = [(peer(1), HydrationStrategy::Never, None)];
+    let bench = Bench::with_rules(&[(peer(1), &excluded), (S3, &empty)], &rules);
+    let read = bench.spawn(&FetchIntent::foreground());
+    sleep(ms(50)).await;
+    let (_, seen, _) = bench.selection.status(&Sources::new());
+    assert_eq!(seen.len(), 0);
+    let failed = read.await.unwrap().unwrap_err();
+    assert!(failed.to_string().contains("rules exclude"), "{failed}");
+}
+
+/// A flight that waits for either source, and one behind it that waits for the first only.
+#[tokio::test(start_paused = true)]
+async fn a_place_that_a_flight_no_longer_waits_for_goes_to_the_next_one() {
+    // The order in which the flights are woken is not fixed.
+    for _ in 0..32 {
+        let answers = || Scripted::new([(100, Ok(chunk())), (100, Ok(chunk()))]);
+        let (first, second) = (answers(), answers());
+        let one = Some(1);
+        let rules = [
+            (peer(1), HydrationStrategy::Adaptive, one),
+            (peer(2), HydrationStrategy::Adaptive, one),
+        ];
+        let both = Bench::with_rules(&[(peer(1), &first), (peer(2), &second)], &rules);
+        let only = |id: ChunkSourceId| Bench {
+            selection: Arc::clone(&both.selection),
+            sources: Arc::new([(id, Arc::clone(&both.sources[&id]))].into()),
+        };
+        let intent = FetchIntent::foreground();
+        let started = Instant::now();
+        let mut reads = vec![only(peer(1)).spawn(&intent), only(peer(2)).spawn(&intent)];
+        sleep(ms(1)).await;
+        reads.push(both.spawn(&intent));
+        sleep(ms(1)).await;
+        reads.push(only(peer(2)).spawn(&intent));
+        for read in reads {
+            assert_eq!(read.await.unwrap().unwrap().unwrap(), CHUNK);
+        }
+        assert_eq!(started.elapsed(), ms(200));
+    }
 }
 
 /// A flush gives up content that is damaged. It must not if the chunk may be elsewhere.
@@ -474,10 +532,26 @@ async fn a_source_is_tried_out_beside_a_prefetch_that_does_not_wait_for_it() {
     }
     sleep(ms(1)).await;
     assert_eq!((slow.asked(), slow.running()), (2, 1));
-    bench.selection.stop_probes();
+    bench.selection.allow_probes(false);
     sleep(ms(1)).await;
     assert_eq!((slow.running(), bench.status(S3).inflight), (0, 0));
     assert_eq!(bench.status(S3).failures, 0);
+    // A flight that still runs begins no other one until there is access again.
+    for (is_allowed, asked) in [(false, 2), (true, 3)] {
+        bench.selection.allow_probes(is_allowed);
+        let (quick, bench) = (Scripted::new([]), &bench);
+        lock(&quick.script).extend((0..2 * interval).map(|_| (ms(10), Ok(chunk()))));
+        let sources: [(_, Arc<dyn ChunkSource>); 2] = [(peer(1), quick), (S3, slow.clone())];
+        let sources = Sources::from(sources);
+        for _ in 0..2 * interval {
+            let digest = Blake3Digest::hash(CHUNK);
+            let intent = FetchIntent::prefetch();
+            let read = bench.selection.fetch(&sources, &digest, &intent).await;
+            assert!(read.unwrap().is_some());
+        }
+        sleep(ms(1)).await;
+        assert_eq!(slow.asked(), asked);
+    }
 }
 
 #[tokio::test(start_paused = true)]

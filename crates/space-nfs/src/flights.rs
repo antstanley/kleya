@@ -316,8 +316,12 @@ impl ChunkFlights {
         }
     }
 
-    /// Fetch `digests` into the local cache when there is a place for prefetch.
+    /// Fetch `digests` into the local cache when there is a place for prefetch. Fetches none while
+    /// the cache cannot store chunks, because each would be fetched again when it is read.
     pub fn prefetch(&self, digests: &[Blake3Digest]) {
+        if self.shared.store.is_cache_failing() {
+            return;
+        }
         let mut state = self.shared.state();
         for digest in digests {
             let waiting = state.flights.values();

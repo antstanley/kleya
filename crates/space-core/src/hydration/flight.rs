@@ -56,6 +56,8 @@ struct Attempt {
     source: ChunkSourceId,
     began: Duration,
     is_hedge: bool,
+    /// Whether nobody waits for the chunk.
+    is_prefetch: bool,
 }
 
 impl Attempt {
@@ -67,8 +69,12 @@ impl Attempt {
 
 /// The state of one flight. Call [`FlightPlan::next`] until it says to wait or to end.
 pub struct FlightPlan {
-    /// Sources that have not been asked yet.
+    /// Every source that the flight may ask.
+    held: BTreeSet<ChunkSourceId>,
+    /// Those that have not been asked yet.
     left: BTreeSet<ChunkSourceId>,
+    /// Whether the rules exclude a source that was connected when the flight began.
+    is_restricted: bool,
     running: Vec<Attempt>,
     /// Attempts that may run at the same time: two once the flight is hedged.
     lanes: usize,
@@ -85,14 +91,17 @@ pub struct FlightPlan {
 }
 
 impl FlightPlan {
-    /// Plan a flight over the sources that are connected now.
+    /// Plan a flight over the sources that are connected now. [`FlightPlan::close`] has to follow.
     #[must_use]
     pub fn new(selector: &mut Selector, is_foreground: bool) -> Self {
         if is_foreground {
             selector.budget.count_flight();
         }
+        let held = selector.hold();
         Self {
-            left: selector.eligible(),
+            left: held.clone(),
+            held,
+            is_restricted: !selector.excluded().is_empty(),
             running: Vec::new(),
             lanes: 1,
             hedge_at: None,
@@ -114,6 +123,11 @@ impl FlightPlan {
         selector.budget.count_flight();
         selector.wait_at(self.turn, BTreeSet::new());
         self.turn.is_prefetch = false;
+        for attempt in &mut self.running {
+            assert!(attempt.is_prefetch);
+            attempt.is_prefetch = false;
+            selector.raise(&attempt.source);
+        }
         if let [attempt] = self.running.as_slice() {
             self.hedge_at = Some(attempt.began + selector.hedge_delay(now, &attempt.source));
         }
@@ -202,7 +216,8 @@ impl FlightPlan {
         let was_left = self.left.remove(&source);
         assert!(was_left);
         selector.wait_at(self.turn, BTreeSet::new());
-        selector.begin(&source);
+        let is_prefetch = !self.is_foreground;
+        selector.begin(&source, is_prefetch);
         self.patient_until = None;
         // S3 is only asked for a chunk that is in the index, so the search is over.
         self.is_locating &= source != ChunkSourceId::S3;
@@ -210,6 +225,7 @@ impl FlightPlan {
             source,
             began: now,
             is_hedge,
+            is_prefetch,
         });
         if self.is_foreground && self.lanes == 1 {
             self.hedge_at = Some(now + selector.hedge_delay(now, &source));
@@ -256,6 +272,12 @@ impl FlightPlan {
         self.ask(now, selector, source, true)
     }
 
+    /// Whether a source might have the chunk that was not asked because of the rules.
+    #[must_use]
+    pub const fn is_restricted(&self) -> bool {
+        self.is_restricted
+    }
+
     /// Whether the search that [`Step::Locate`] asked for is still of use.
     #[must_use]
     pub const fn is_locating(&self) -> bool {
@@ -300,7 +322,7 @@ impl FlightPlan {
         };
         self.peer_has_failed |=
             source != ChunkSourceId::S3 && matches!(answer, Answer::Failed | Answer::TimedOut);
-        selector.end(now, &source, outcome);
+        selector.end(now, &source, outcome, ended.is_prefetch);
         if answer == Answer::TimedOut || ended.slow_at() <= now {
             selector.slow_down(now, &source, ended.began);
         }
@@ -320,7 +342,7 @@ impl FlightPlan {
             let elapsed = now.saturating_sub(attempt.began);
             let was_outrun = attempt.began < winner;
             let outcome = was_outrun.then_some(Outcome::Outrun(elapsed));
-            selector.end(now, &attempt.source, outcome);
+            selector.end(now, &attempt.source, outcome, attempt.is_prefetch);
         }
     }
 
@@ -329,8 +351,9 @@ impl FlightPlan {
         selector.wait_at(self.turn, BTreeSet::new());
         self.left.clear();
         for attempt in self.running.drain(..) {
-            selector.end(now, &attempt.source, None);
+            selector.end(now, &attempt.source, None, attempt.is_prefetch);
         }
+        selector.release(&std::mem::take(&mut self.held));
         assert!(self.running.is_empty());
     }
 }
