@@ -1001,6 +1001,27 @@ mod tests {
     }
 
     #[test]
+    fn a_copy_that_contains_the_commit_or_is_contained_is_used_again() {
+        let (main, copied) = ("refs/heads/main", copy("main"));
+        for (there, result) in [(2, 3), (3, 3), (4, 4)] {
+            let stored = [(main, 11), (copied.as_str(), there)];
+            let merge = Case::new(&[], &[(main, 3)], &stored).merged();
+            assert_eq!(merge.stored, refs(&[(main, 11), (&copied, result)]));
+        }
+        // Git can keep no ref beside others that are below its name.
+        let below = format!("{copied}/x");
+        for (local, stored) in [
+            (vec![(main, 3)], vec![(main, 11), (below.as_str(), 12)]),
+            (vec![(main, 3), (below.as_str(), 12)], vec![(main, 11)]),
+        ] {
+            let merge = Case::new(&[], &local, &stored).merged();
+            let second = format!("{copied}-2");
+            let expected = [(main, 11), (below.as_str(), 12), (&second, 3)];
+            assert_eq!(merge.stored, refs(&expected));
+        }
+    }
+
+    #[test]
     fn a_copy_does_not_go_below_another_ref() {
         let (branch, other) = ("refs/heads/feat/x", format!("{MINE}/feat"));
         for (local, stored) in [
