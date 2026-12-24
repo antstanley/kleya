@@ -214,6 +214,15 @@ impl Machine {
         vfs.store().synced().await.unwrap();
     }
 
+    /// Write an artifact, and publish it by renaming it.
+    async fn publish(&self, name: &str, bytes: &[u8]) {
+        self.write("artifacts/.part", bytes).await;
+        let vfs = self.daemon.daemon().vfs().await.unwrap();
+        let dir = vfs.lookup_rel_path("artifacts").unwrap().unwrap();
+        vfs.rename(dir, ".part", dir, name).unwrap();
+        self.answer().await;
+    }
+
     /// Every file below `path`, or `None` if there is no such directory.
     async fn tree(&self, path: &str) -> Option<Files> {
         let vfs = self.daemon.daemon().vfs().await.unwrap();
@@ -373,6 +382,22 @@ async fn take_over(root: &Path) {
     assert_eq!(other.committed().await, taken());
 }
 
+/// Store a workspace and two artifacts from another host.
+async fn contribute(root: &Path) {
+    let other = Machine::start(root, "b").await;
+    assert_ok(&other.mount().await);
+    assert_ok(&other.attach(false).await);
+    other.write("ws/dev/a", b"theirs").await;
+    for (name, bytes) in contributed() {
+        other.publish(&name, &bytes).await;
+    }
+    other.stop().await;
+}
+
+fn contributed() -> Files {
+    files(&[("report", b"theirs"), ("big", &chunk(1))])
+}
+
 /// Whether an unmount that was completed has kept the local store.
 fn is_retained(ended: &SpaceIpcResponse) -> bool {
     let SpaceIpcResponse::Unmounted { store_retained, .. } = ended else {
@@ -431,6 +456,7 @@ async fn act(what: &str, root: &Path) {
         "edit" => return edit(root).await,
         "take over" => return take_over(root).await,
         "seed" => return seed(root).await,
+        "contribute" => return contribute(root).await,
         _ => {}
     }
     let host = Machine::start(root, "a").await;
@@ -501,6 +527,16 @@ async fn act(what: &str, root: &Path) {
             host.clock.advance(LEASE_HEARTBEAT_SECONDS);
             assert_eq!(host.daemon.daemon().heartbeat().await, 1);
             mark(root, "noticed");
+        }
+        "write a report" => host.publish("report", b"ours").await,
+        "show" => {
+            host.daemon.daemon().apply_contributions().await;
+            host.answer().await;
+            mark(root, "shown");
+        }
+        "attach and flush" => {
+            assert_ok(&host.attach(false).await);
+            host.flush().await.unwrap();
         }
         "attach" => {
             assert_ok(&host.attach(false).await);
@@ -871,4 +907,48 @@ fn a_crash_neither_loses_a_claim_nor_leaves_one_that_nobody_has() {
         other.stop().await;
     });
     assert!(untold.load(Ordering::SeqCst) <= 1);
+}
+
+/// What another host contributes is shown as a whole or not at all, and the next daemon shows it.
+#[test]
+fn a_crash_while_a_contribution_is_shown_leaves_no_part_of_it() {
+    at_every_step(&["contribute"], "show", |root| async move {
+        let host = Machine::start(&root, "a").await;
+        assert_ok(&host.mount().await);
+        let shown = host.tree("artifacts/.ws/dev").await;
+        assert!(shown.is_some() || !is_marked(&root, "shown"));
+        assert!(shown.is_none_or(|shown| shown == contributed()));
+        host.daemon.daemon().apply_contributions().await;
+        assert_eq!(host.tree("artifacts/.ws/dev").await, Some(contributed()));
+        host.stop().await;
+    });
+}
+
+/// The next holder of a workspace has all that the last one contributed, beside its own, however
+/// often it has to begin again, and hands both on.
+#[test]
+fn a_crash_while_a_contribution_is_taken_over_loses_and_repeats_nothing() {
+    let before = ["contribute", "write a report"];
+    at_every_step(&before, "attach and flush", |root| async move {
+        let host = Machine::start(&root, "a").await;
+        assert_ok(&host.mount().await);
+        assert_ok(&host.attach(false).await);
+        host.daemon.daemon().apply_contributions().await;
+        let shown = host.tree("artifacts").await.unwrap();
+        assert_eq!(shown.get("report").unwrap(), b"ours");
+        assert_eq!(shown.get("big"), Some(&chunk(1)));
+        let copies = shown
+            .iter()
+            .filter(|(name, _)| name.starts_with("report.conflict-"));
+        let copies: Vec<_> = copies.map(|(_, bytes)| bytes.as_slice()).collect();
+        assert_eq!((copies, shown.len()), (vec![b"theirs".as_slice()], 3));
+        assert_ok(&host.release().await);
+        host.stop().await;
+
+        let next = Machine::start(&root, "c").await;
+        assert_ok(&next.mount().await);
+        assert_ok(&next.attach(false).await);
+        assert_eq!(next.tree("artifacts").await, Some(shown));
+        next.stop().await;
+    });
 }

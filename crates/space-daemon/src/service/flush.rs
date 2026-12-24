@@ -14,15 +14,19 @@ use super::{
 };
 use crate::{
     attestations::upload_journal,
+    contributions::{bases_name, tools::RepoTools, Unrestored},
     lease_marks::LeaseMarksFile,
-    limits::LEASE_UPDATE_TIMEOUT,
-    snapshot_build::{store_snapshot, SnapshotJob, StoredTree, UploadProgress},
+    limits::{CONTRIBUTION_TOOL_TIMEOUT, LEASE_UPDATE_TIMEOUT},
+    snapshot_build::{
+        store_snapshot, Contribution, LinkedJob, LinkedSource, SnapshotJob, StoredTree,
+        UploadProgress,
+    },
     snapshot_sync::empty_workspace_digest,
 };
 use space_core::{
     access::KnownAccess,
     authority::{AcceptedLease, RecordAuthority},
-    crypto::{s3_keys, AttachSubkeys, SpaceDomainKeys},
+    crypto::{s3_keys, AttachSubkeys, SnapshotRoots, SpaceDomainKeys},
     leases::{CurrentLease, FlushOutcome, FlushStart, HeldLease, WorkspaceLeaseManager},
     limits::FLUSH_COMMIT_ATTEMPTS_MAX,
     model::{
@@ -30,6 +34,7 @@ use space_core::{
         SpaceConfig, SpaceGrant, StoreCopyWindow, WorkspaceName,
     },
     ports::ObjectStore,
+    shared::encode_branches,
     slices::SpaceIgnore,
     Result, SpaceError,
 };
@@ -38,6 +43,7 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     future::Future,
     io,
+    path::PathBuf,
     sync::{Arc, Mutex, PoisonError},
     time::Duration,
 };
@@ -54,6 +60,8 @@ pub(super) type OwnAttestations = Arc<Mutex<BTreeMap<Blake3Digest, OwnRecord<Com
 pub(super) struct Flushed {
     /// The snapshot that contains every edit made before.
     pub(super) snapshot: Blake3Digest,
+    /// Whether the snapshot has an older contribution than it should have, or none.
+    is_behind: bool,
 }
 
 /// Result of one attempt to flush a workspace.
@@ -78,13 +86,18 @@ pub(super) struct FlushJob {
     pub(super) vfs: Arc<SpaceVfs>,
     host_endpoint: IrohEndpointId,
     ignore: SpaceIgnore,
+    /// Where the kernel serves the Space.
+    mounted_at: Option<PathBuf>,
+    /// Whether the workspace carries the shared areas, and whether it is the one that has to.
+    carries_areas: bool,
+    is_contributor: bool,
     attestations: OwnAttestations,
     /// Lease that the flush replaces.
     pub(super) held: HeldLease,
     mode: LeaseMode,
     pub(super) carry: Arc<BTreeSet<Blake3Digest>>,
     confirmed: Blake3Digest,
-    confirmed_tree: Option<Blake3Digest>,
+    confirmed_roots: Option<SnapshotRoots>,
     /// Kept by whatever uses the keys after the flush was stopped.
     guard: HasKeys,
 }
@@ -111,7 +124,9 @@ struct Commit {
     /// Every edit until this change time is in the snapshot.
     until_ns: u64,
     digest: Blake3Digest,
-    root: Blake3Digest,
+    roots: SnapshotRoots,
+    /// What it contributes, or why its contribution is an older one.
+    contributed: std::result::Result<Contribution, String>,
     /// Chunks that it names.
     named: Arc<BTreeSet<Blake3Digest>>,
     /// Objects that have to exist once the lease names the snapshot.
@@ -136,10 +151,10 @@ impl FlushJob {
         WorkspaceLeaseManager::new(self.authority(), self.store.as_ref(), marks)
     }
 
-    /// Root of the tree that is confirmed and that the lease names, if it is known.
-    fn known_root(&self) -> Option<Blake3Digest> {
+    /// Roots of the trees that are confirmed and that the lease names, if they are known.
+    fn known_roots(&self) -> Option<SnapshotRoots> {
         let is_named = self.held.lease().root_snapshot == self.confirmed;
-        self.confirmed_tree.filter(|_| is_named)
+        self.confirmed_roots.filter(|_| is_named)
     }
 
     fn records_mode(&self) -> bool {
@@ -161,7 +176,13 @@ impl FlushJob {
 impl AttachedSpace {
     fn flush_job(&self, workspace: &WorkspaceName, keys: &HasKeys) -> Result<FlushJob> {
         let active = self.active_lease(workspace)?;
+        let is_contributor = self.contributor() == Some(workspace);
+        let edits = self.local.store().edits()?;
         Ok(FlushJob {
+            mounted_at: self.mounted_at(),
+            // The last one goes on until the new one has taken over.
+            carries_areas: is_contributor || edits.holds_areas(workspace),
+            is_contributor,
             workspace: workspace.clone(),
             config: self.config.clone(),
             grant: self.grant.clone(),
@@ -179,9 +200,20 @@ impl AttachedSpace {
             mode: active.mode,
             carry: Arc::clone(&active.carry),
             confirmed: active.confirmed,
-            confirmed_tree: active.confirmed_tree,
+            confirmed_roots: active.confirmed_roots,
             guard: Arc::clone(keys),
         })
+    }
+
+    /// The workspace whose snapshots carry the shared areas of this host: the first one that it
+    /// can flush.
+    pub(super) fn contributor(&self) -> Option<&WorkspaceName> {
+        let mut leases = self
+            .leases
+            .iter()
+            .filter(|(_, active)| !active.is_superseded);
+        let found = leases.find(|(workspace, _)| self.grant.allows_workspace_write(workspace));
+        found.map(|(workspace, _)| workspace)
     }
 
     /// Whether the workspace is still held with the lease, grant and keys of `job`.
@@ -195,6 +227,11 @@ impl AttachedSpace {
 
 fn changed_meanwhile() -> FlushAttempt {
     FlushAttempt::Repeat("the lease, the grant or the keys have changed".into())
+}
+
+/// Whether the bucket has a snapshot with this digest.
+fn is_stored(snapshot: &Blake3Digest) -> bool {
+    *snapshot != empty_workspace_digest()
 }
 
 impl SpaceDaemon {
@@ -231,7 +268,7 @@ impl SpaceDaemon {
             let stopped = || SpaceError::Io(io::Error::other("the flush was stopped"));
             return Err(attached.map_or_else(|refused| refused, |_| stopped()));
         };
-        let has_failed = flushed.is_err();
+        let has_failed = flushed.as_ref().map_or(true, |done| done.is_behind);
         self.flushes
             .change_pace(workspace, |pace| pace.note(began, has_failed));
         if let Ok(mut attached) = attached {
@@ -285,18 +322,20 @@ impl SpaceDaemon {
             None => return Ok(changed_meanwhile()),
         };
         job.upload_attestations().await?;
-        let known_root = job.known_root().filter(|_| !is_refused);
+        let known_roots = job.known_roots().filter(|_| !is_refused);
         let edits = job.vfs.store().edits()?;
-        if known_root.is_some() && job.records_mode() && edits.state(workspace) == EditState::Clean
-        {
+        let is_clean = edits.state(workspace) == EditState::Clean
+            && !edits.wants_contribution(workspace, job.is_contributor);
+        if known_roots.is_some() && job.records_mode() && is_clean {
             return Ok(FlushAttempt::Confirmed(Flushed {
                 snapshot: job.confirmed,
+                is_behind: false,
             }));
         }
         let Some(mut begun) = self.begin_snapshot(&job, progress).await? else {
             return Ok(changed_meanwhile());
         };
-        begun.snapshot.known_root = known_root;
+        begun.snapshot.known_roots = known_roots;
         let until_ns = begun.capture.until_ns;
         let stored = store_snapshot(&begun.snapshot, begun.capture, progress).await?;
         if let Some(snapshot) = &stored.snapshot {
@@ -404,12 +443,13 @@ impl SpaceDaemon {
         if !attached.goes_on(job) {
             return Ok(None);
         }
+        // Read before the capture, which then has everything that was taken over.
+        let unrestored = Unrestored::read(job.vfs.store(), &job.workspace)?;
         let active = attached.active_lease_mut(&job.workspace)?;
         active.seq = active.seq.saturating_add(1);
         let seq = active.seq;
-        let capture = job.vfs.begin_capture(&job.workspace)?;
+        let capture = job.vfs.begin_capture(&job.workspace, job.is_contributor)?;
         drop(attached);
-        let has_parent = job.confirmed != empty_workspace_digest();
         let snapshot = SnapshotJob {
             vfs: Arc::clone(&job.vfs),
             store: Arc::clone(&job.store),
@@ -422,8 +462,9 @@ impl SpaceDaemon {
             space_id: job.config.space_id,
             held: job.held.lease().clone(),
             seq,
-            parent_snapshot: has_parent.then_some(job.confirmed),
-            known_root: None,
+            parent_snapshot: Some(job.confirmed).filter(is_stored),
+            known_roots: None,
+            linked: self.linked_job(job, unrestored),
             host_endpoint: job.host_endpoint,
             ignore: job.ignore.clone(),
             carry: Arc::clone(&job.carry),
@@ -437,11 +478,30 @@ impl SpaceDaemon {
         }))
     }
 
+    fn linked_job(&self, job: &FlushJob, unrestored: Option<Unrestored>) -> LinkedJob {
+        let mounted_at = job.mounted_at.clone();
+        let in_use = Arc::clone(&self.contributions.in_use);
+        let until = Instant::now() + CONTRIBUTION_TOOL_TIMEOUT;
+        let tools = |at| RepoTools::new(at, CONTRIBUTION_TOOL_TIMEOUT, in_use).until(until);
+        LinkedJob {
+            tools: mounted_at.map(tools),
+            reader: Arc::clone(&self.repo_reader),
+            with_areas: job.carries_areas,
+            source: match unrestored {
+                Some(Unrestored::All) => LinkedSource::Previous,
+                _ => LinkedSource::Host,
+            },
+            // The lease can name a snapshot whose confirmation was cut off, and the one before that
+            // is deleted some time later.
+            previous: Some(job.held.lease().root_snapshot).filter(is_stored),
+        }
+    }
+
     /// Have the lease name the stored snapshot, and record that once it is certain to last.
     async fn commit(
         &self,
         job: &FlushJob,
-        commit: Commit,
+        mut commit: Commit,
         progress: &mut UploadProgress,
     ) -> Result<FlushAttempt> {
         let is_new = commit.digest != job.held.lease().root_snapshot || !job.records_mode();
@@ -478,10 +538,11 @@ impl SpaceDaemon {
             return Ok(FlushAttempt::Repeat(reason));
         }
         progress.forget();
-        self.after_flush(job, commit.files, is_new.then_some(&lease))
-            .await;
+        let files = std::mem::take(&mut commit.files);
+        self.after_flush(job, files, is_new.then_some(&lease)).await;
         Ok(FlushAttempt::Confirmed(Flushed {
             snapshot: commit.digest,
+            is_behind: commit.contributed.is_err(),
         }))
     }
 
@@ -556,12 +617,32 @@ impl SpaceDaemon {
         job.lease_manager().save_mark(lease);
         active.carry = Arc::clone(&commit.named);
         active.confirmed = commit.digest;
-        active.confirmed_tree = Some(commit.root);
+        active.confirmed_roots = Some(commit.roots);
+        active.note_contribution(workspace, commit.contributed.as_ref().err());
+        if commit.contributed.is_ok() {
+            active.last_contributed_at = Some(now);
+        }
         active.last_flush_at = Some(now);
         attached.save(|tx| {
             put_carry(tx, workspace, &commit.named)?;
+            if let Ok(contributed) = &commit.contributed {
+                // What the next holder changes is told from this.
+                let branches = encode_branches(&contributed.branches)?;
+                tx.put_meta(&bases_name(workspace), branches.as_bytes())?;
+            }
             tx.update_edits(|edits| {
                 edits.confirm(workspace, commit.until_ns);
+                edits.set_behind(workspace, commit.contributed.is_err());
+                match &commit.contributed {
+                    Ok(contributed) if job.is_contributor => {
+                        let left_out = contributed.left_out.clone();
+                        edits.confirm_areas(workspace, commit.until_ns, left_out);
+                    }
+                    Ok(_) => {}
+                    Err(_) => {
+                        edits.give_areas_back(workspace);
+                    }
+                }
                 true
             })
         })?;
@@ -643,25 +724,27 @@ impl SpaceDaemon {
 
 impl Commit {
     fn new(job: &FlushJob, start: FlushStart, until_ns: u64, stored: StoredTree) -> Self {
-        let (root, files) = (stored.root, stored.files);
+        let (roots, files, contributed) = (stored.roots, stored.files, stored.contributed);
         if let Some(snapshot) = stored.snapshot {
             return Self {
                 start,
                 until_ns,
                 digest: snapshot.digest,
-                root,
+                roots,
+                contributed,
                 named: Arc::new(snapshot.chunks),
                 objects: snapshot.objects,
                 files,
             };
         }
-        // The confirmed snapshot has the same tree, so it stays the current one.
-        assert_eq!(Some(root), job.confirmed_tree);
+        // The confirmed snapshot has the same trees, so it stays the current one.
+        assert_eq!(Some(roots), job.confirmed_roots);
         Self {
             start,
             until_ns,
             digest: job.confirmed,
-            root,
+            roots,
+            contributed,
             named: Arc::clone(&job.carry),
             objects: vec![s3_keys::snapshot(&job.confirmed)],
             files,
@@ -670,6 +753,14 @@ impl Commit {
 }
 
 impl ActiveLease {
+    /// Keep the reason why the last snapshot has an older contribution, if it has.
+    fn note_contribution(&mut self, workspace: &WorkspaceName, failed: Option<&String>) {
+        if failed.is_none() && self.contribution_error.is_some() {
+            info!(%workspace, "the contribution of the workspace is stored again");
+        }
+        self.contribution_error = failed.cloned();
+    }
+
     /// Keep the reason if the last flush has failed. A reason that is repeated is logged once.
     fn note_result(&mut self, workspace: &WorkspaceName, failed: Option<&SpaceError>) {
         let error = failed.map(error_text);

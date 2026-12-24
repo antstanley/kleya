@@ -1,9 +1,7 @@
 //! Version-control coordination helpers:
-//! - Observed-Remove Set (OR-Set) reconciler for Jujutsu `op_heads/heads/`
 //! - Git relative-path worktree normalizer and managed `repo/.git/config` guardrails
 
-use crate::model::{OpId, WorkspaceName};
-use std::collections::BTreeSet;
+use crate::model::WorkspaceName;
 
 /// Relative pointer stored in `ws/<ws>/.jj/repo` pointing to `repo/.jj/repo`.
 pub const JJ_WORKSPACE_REPO_POINTER: &str = "../../../repo/.jj/repo";
@@ -14,64 +12,6 @@ pub const JJ_GIT_TARGET_POINTER: &str = "../../../.git";
 #[must_use]
 pub fn jj_workspace_store_path(workspace: &WorkspaceName) -> String {
     format!("../../../ws/{workspace}")
-}
-
-/// Observed-Remove Set (OR-Set) reconciler for Jujutsu `repo/.jj/repo/op_heads/heads/`.
-///
-/// Concurrent `jj` operations across regions leave multiple head IDs present until `jj`
-/// merges them automatically on the next invocation.
-#[derive(Debug, Default, Clone, PartialEq, Eq)]
-pub struct OpHeadsReconciler {
-    added: BTreeSet<OpId>,
-    removed: BTreeSet<OpId>,
-}
-
-impl OpHeadsReconciler {
-    /// Construct an empty OR-Set reconciler.
-    #[must_use]
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    /// Record a locally or remotely observed operation head addition.
-    pub fn observe_add(&mut self, op_id: OpId) {
-        self.added.insert(op_id);
-    }
-
-    /// Record a superseded operation head removal (tombstone).
-    pub fn observe_remove(&mut self, op_id: OpId) {
-        self.removed.insert(op_id);
-    }
-
-    /// Apply a peer `ControlFrame::AnnounceOpHeads` delta.
-    pub fn apply_delta(
-        &mut self,
-        added: impl IntoIterator<Item = OpId>,
-        removed: impl IntoIterator<Item = OpId>,
-    ) {
-        for op in added {
-            self.added.insert(op);
-        }
-        for op in removed {
-            self.removed.insert(op);
-        }
-    }
-
-    /// Merge another replica's OR-Set state commutatively, associatively, and idempotently.
-    pub fn merge(&mut self, other: &Self) {
-        for op in &other.added {
-            self.added.insert(op.clone());
-        }
-        for op in &other.removed {
-            self.removed.insert(op.clone());
-        }
-    }
-
-    /// Compute the active head set (`added \ removed`).
-    #[must_use]
-    pub fn active_heads(&self) -> BTreeSet<OpId> {
-        self.added.difference(&self.removed).cloned().collect()
-    }
 }
 
 /// Canonical relative `gitdir` pointer stored inside `ws/<ws>/.git`.
@@ -198,36 +138,6 @@ pub fn ensure_managed_git_config(existing: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn or_set_reconciler_converges_across_geo_partitions() {
-        let op_base = OpId::new("0".repeat(64)).unwrap();
-        let op_eu = OpId::new("a".repeat(64)).unwrap();
-        let op_us = OpId::new("b".repeat(64)).unwrap();
-        let op_merge = OpId::new("c".repeat(64)).unwrap();
-
-        let mut eu = OpHeadsReconciler::new();
-        eu.observe_add(op_base.clone());
-        let mut us = eu.clone();
-
-        // Both regions advance concurrently while partitioned.
-        eu.apply_delta([op_eu.clone()], [op_base.clone()]);
-        us.apply_delta([op_us.clone()], [op_base.clone()]);
-
-        // On reconnect both replicas converge to {op_eu, op_us}.
-        eu.merge(&us);
-        us.merge(&eu);
-        assert_eq!(eu.active_heads(), us.active_heads());
-        assert_eq!(eu.active_heads().len(), 2);
-        assert!(eu.active_heads().contains(&op_eu));
-        assert!(eu.active_heads().contains(&op_us));
-
-        // After jj auto-merges into op_merge, both converge to {op_merge}.
-        eu.apply_delta([op_merge.clone()], [op_eu, op_us]);
-        us.merge(&eu);
-        assert_eq!(us.active_heads().len(), 1);
-        assert!(us.active_heads().contains(&op_merge));
-    }
 
     #[test]
     fn git_worktree_normalizer_rewrites_absolute_paths_and_config() {

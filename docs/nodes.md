@@ -379,7 +379,7 @@ kleya terminate dev
 kleya terminate dev --yes
 ```
 
-Push your commits first: `repo/` of a Space is [never uploaded](spaces.md#what-stays-on-a-host). If a Space on the Node does not confirm that its edits are stored, `kleya terminate` keeps the Node and asks, also with `--yes`. See [`kleya terminate`](cli-reference.md#kleya-terminate).
+Commits in a Space are stored with its workspaces, but stashes, tags and `shared/` [stay on the Node](spaces.md#what-stays-on-a-host) and are lost. If a Space on the Node does not confirm that its edits are stored, `kleya terminate` keeps the Node and asks, also with `--yes`. See [`kleya terminate`](cli-reference.md#kleya-terminate).
 
 `kleya` requires that `kleyad` and `kleya-noded` on the Node have its own build revision. After updating or rebuilding `kleya`, run `kleya node update HANDLE` before any other command to that Node. `KLEYA_ALLOW_REVISION_MISMATCH=1` lifts the check during development and is not needed to update.
 

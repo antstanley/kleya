@@ -18,9 +18,9 @@ use kleya_ipc::{
 use serde_json::{json, Value};
 use space_core::model::{
     worker::{PlanSource, RecordFailureReason, WorkerResponse},
-    AuthorIdentity, Blake3Digest as SpaceDigest, DurabilityStatus, SpaceId, SpaceIpcErrorCode,
-    SpaceIpcRequest, SpaceIpcResponse, SpaceName, WorkspaceDurability, WorkspaceFlushState,
-    WorkspaceName,
+    AuthorIdentity, Blake3Digest as SpaceDigest, DurabilityStatus, SharedPublicationState,
+    SharedPublicationStatus, SpaceId, SpaceIpcErrorCode, SpaceIpcRequest, SpaceIpcResponse,
+    SpaceName, WorkspaceDurability, WorkspaceFlushState, WorkspaceName,
 };
 use std::{
     fs,
@@ -388,6 +388,17 @@ async fn a_reason_of_a_space_is_escaped_and_keeps_its_exit_code() {
     }
 }
 
+fn hostile_shared() -> SharedPublicationStatus {
+    SharedPublicationStatus {
+        state: SharedPublicationState::Failing,
+        last_error: Some(hostile()),
+        diverged_refs: vec![hostile()],
+        conflict_paths: vec![hostile()],
+        unpublished: vec![hostile()],
+        ..SharedPublicationStatus::default()
+    }
+}
+
 #[tokio::test]
 async fn what_a_space_reports_is_escaped_and_exact_in_json() {
     let host = Host::new();
@@ -410,12 +421,13 @@ async fn what_a_space_reports_is_escaped_and_exact_in_json() {
         durability: Some(DurabilityStatus {
             workspaces: vec![failing],
             unpublished_areas: Vec::new(),
+            shared: hostile_shared(),
         }),
         hydration: None,
     };
     let args = ["space", "status", "demo", "--json"];
     let (code, out, err) = host.ask_space(value(&status), &args[..3]).await;
-    assert_eq!((code, out.lines().count()), (0, 2), "{err}");
+    assert_eq!((code, out.lines().count()), (0, 3), "{err}");
     assert_escaped(&out);
     let (_, out, _) = host.ask_space(value(&status), &args).await;
     assert_escaped(&out);
@@ -438,8 +450,8 @@ async fn what_a_space_reports_is_escaped_and_exact_in_json() {
     reported["hydration"] = hydration.clone();
     let (code, out, err) = host.ask_space(reported.clone(), &args[..3]).await;
     let lines: Vec<&str> = out.lines().collect();
-    // After the lines for the Space and its workspace.
-    let [_, _, from_peer, from_s3, cache] = lines[..] else {
+    // After the lines for the Space, its workspace and its shared data.
+    let [_, _, _, from_peer, from_s3, cache] = lines[..] else {
         panic!("{code}: {out}{err}");
     };
     assert_eq!(code, 0);

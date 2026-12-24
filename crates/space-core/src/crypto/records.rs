@@ -23,7 +23,7 @@ use crate::{
     record_time::RecordTime,
 };
 use base64::{engine::general_purpose::STANDARD as B64, Engine as _};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 const KEY_CHECK_SALT: [u8; 32] = *b"kleya-space-key-check-salt-v1---";
 const KEY_CHECK_NONCE: [u8; 12] = *b"keycheck-v01";
@@ -973,10 +973,39 @@ struct SnapshotHeaderBody<'a> {
     seq: u64,
     parent_snapshot: &'a Option<Blake3Digest>,
     root_tree: &'a Blake3Digest,
+    linked_tree: &'a Option<Blake3Digest>,
     created_at: u64,
     author_endpoint: &'a IrohEndpointId,
     signer_public_key: &'a HybridSigningPublicKey,
     grant: &'a Option<SpaceGrant>,
+}
+
+/// Root directories of a snapshot.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SnapshotRoots {
+    /// [`SnapshotHeader::root_tree`]
+    pub root_tree: Blake3Digest,
+    /// [`SnapshotHeader::linked_tree`]
+    pub linked_tree: Option<Blake3Digest>,
+}
+
+impl From<&SnapshotHeader> for SnapshotRoots {
+    fn from(header: &SnapshotHeader) -> Self {
+        Self {
+            root_tree: header.root_tree,
+            linked_tree: header.linked_tree,
+        }
+    }
+}
+
+impl From<Blake3Digest> for SnapshotRoots {
+    fn from(root_tree: Blake3Digest) -> Self {
+        Self {
+            root_tree,
+            linked_tree: None,
+        }
+    }
 }
 
 /// Sign a [`SnapshotHeader`].
@@ -989,11 +1018,15 @@ pub fn sign_snapshot_header(
     epoch: u64,
     seq: u64,
     parent_snapshot: Option<Blake3Digest>,
-    root_tree: Blake3Digest,
+    roots: impl Into<SnapshotRoots>,
     created_at: u64,
     author_endpoint: IrohEndpointId,
     grant: Option<SpaceGrant>,
 ) -> Result<SnapshotHeader> {
+    let SnapshotRoots {
+        root_tree,
+        linked_tree,
+    } = roots.into();
     let signer_public_key = signer.public_key().clone();
     let payload = canonical_cbor(&SnapshotHeaderBody {
         space_id: &space_id,
@@ -1003,6 +1036,7 @@ pub fn sign_snapshot_header(
         seq,
         parent_snapshot: &parent_snapshot,
         root_tree: &root_tree,
+        linked_tree: &linked_tree,
         created_at,
         author_endpoint: &author_endpoint,
         signer_public_key: &signer_public_key,
@@ -1017,6 +1051,7 @@ pub fn sign_snapshot_header(
         seq,
         parent_snapshot,
         root_tree,
+        linked_tree,
         created_at,
         author_endpoint,
         signer_public_key,
@@ -1113,6 +1148,7 @@ fn verify_header_authority(
         seq: hdr.seq,
         parent_snapshot: &hdr.parent_snapshot,
         root_tree: &hdr.root_tree,
+        linked_tree: &hdr.linked_tree,
         created_at: hdr.created_at,
         author_endpoint: &hdr.author_endpoint,
         signer_public_key: &hdr.signer_public_key,

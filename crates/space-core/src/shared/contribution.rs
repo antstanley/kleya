@@ -1,0 +1,347 @@
+//! What a workspace snapshot holds beside the files of the workspace, in its `linked_tree`.
+//!
+//! | Path in the tree | Content |
+//! |---|---|
+//! | `worktree/` | `repo/.git/worktrees/<ws>/`, with branch, index and rebase |
+//! | `head` | The current commit of the workspace |
+//! | `repo/` | Objects, branches and `jj` operations, at their paths below `repo/` |
+//! | `artifacts/` | Artifacts |
+//!
+//! Who reads one uses nothing in it but what is named here. Git and `jj` run commands that they
+//! find in other files of a repository.
+
+use super::{
+    classify_repo_path,
+    ref_merge::copy_ref,
+    refs::{clashes, resolve},
+    Oid, PackPart, RefFiles, RefMap, RefName, RefValue, RepoPath, MANAGED_REMOTE,
+};
+use crate::{
+    artifacts::{is_transient, RESERVED_ARTIFACTS_DIR},
+    error::{Result, SpaceError},
+    limits::{LINKED_DEPTH_MAX, LINKED_FILES_MAX},
+    merkle::SnapshotBundle,
+    model::{Blake3Digest, InodeEntry, InodePayload, WorkspaceName},
+};
+use base64::{engine::general_purpose::STANDARD as B64, Engine as _};
+use std::collections::{BTreeMap, BTreeSet};
+
+/// Directory of the linked tree with the files of the workspace's Git worktree.
+pub const LINKED_WORKTREE: &str = "worktree";
+/// File of the linked tree that names the workspace's current commit.
+pub const LINKED_HEAD: &str = "head";
+/// Directory of the linked tree with files of the repository.
+pub const LINKED_REPO: &str = "repo";
+/// Directory of the linked tree with artifacts.
+pub const LINKED_ARTIFACTS: &str = "artifacts";
+/// Path below [`LINKED_REPO`] of the contributed branches, in the format of `packed-refs`.
+pub const LINKED_REFS: &str = ".git/packed-refs";
+/// Name below `refs/remotes/space/<ws>/` of the workspace's current commit.
+const SHOWN_HEAD: &str = "head";
+/// Where `jj` names each of its commits, so that Git does not delete it: `refs/jj/keep/<commit>`.
+const JJ_KEPT: &str = "refs/jj/keep/";
+
+/// A contributed Git pack.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ContributedPack<'a> {
+    /// The pack itself.
+    pub pack: &'a InodeEntry,
+    /// Its index, which only helps to decide whether the pack is needed.
+    pub index: Option<&'a InodeEntry>,
+}
+
+/// The parts of a linked tree that other hosts may use.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct LinkedFiles<'a> {
+    /// Current commit of the workspace.
+    pub head: Option<Oid>,
+    /// Contributed branches, a file that [`super::read_refs`] reads.
+    pub refs: Option<&'a InodeEntry>,
+    /// Loose Git objects by their name, which their content need not match.
+    pub objects: BTreeMap<Oid, &'a InodeEntry>,
+    /// Git packs by the hex digits in their name.
+    pub packs: BTreeMap<String, ContributedPack<'a>>,
+    /// Operations, views, tables and store types of `jj`, by their path below `repo/`.
+    pub operations: BTreeMap<String, &'a InodeEntry>,
+    /// Heads among the operations of `jj`.
+    pub operation_heads: BTreeSet<String>,
+    /// Root of `worktree/`. It is only for the next holder of the workspace.
+    pub worktree: Option<Blake3Digest>,
+    /// Root of `artifacts/`.
+    pub artifacts: Option<Blake3Digest>,
+}
+
+const fn is_file(entry: &InodeEntry) -> bool {
+    matches!(
+        entry.payload,
+        InodePayload::Inline { .. }
+            | InodePayload::SingleChunk { .. }
+            | InodePayload::Chunked { .. }
+    )
+}
+
+fn inline_text(entry: &InodeEntry) -> Option<String> {
+    let InodePayload::Inline { data_b64 } = &entry.payload else {
+        return None;
+    };
+    String::from_utf8(B64.decode(data_b64).ok()?).ok()
+}
+
+impl SnapshotBundle {
+    /// Every file below the directory `root` with its path below it, in byte order.
+    ///
+    /// Directories are shared by digest, so a small snapshot can describe a tree of any size. More
+    /// than [`LINKED_FILES_MAX`] entries, or [`LINKED_DEPTH_MAX`] levels, are an error.
+    pub fn files_below(&self, root: &Blake3Digest) -> Result<Vec<(String, &InodeEntry)>> {
+        let (mut files, mut seen) = (Vec::new(), 0_usize);
+        let mut open = vec![(*root, String::new(), 1)];
+        while let Some((digest, prefix, depth)) = open.pop() {
+            let entries = self.directories.get(&digest);
+            let entries = entries.ok_or_else(|| SpaceError::Validation {
+                reason: format!("snapshot missing directory {digest}"),
+            })?;
+            seen = seen.saturating_add(entries.len());
+            if seen > LINKED_FILES_MAX || depth > LINKED_DEPTH_MAX {
+                return Err(SpaceError::Validation {
+                    reason: format!(
+                        "a linked tree has more than {LINKED_FILES_MAX} files or \
+                         {LINKED_DEPTH_MAX} levels"
+                    ),
+                });
+            }
+            for entry in entries {
+                let path = format!("{prefix}{}", entry.name);
+                if let InodePayload::Dir { children_blake3 } = &entry.payload {
+                    open.push((*children_blake3, format!("{path}/"), depth + 1));
+                } else {
+                    files.push((path, entry));
+                }
+            }
+        }
+        assert!(files.len() <= LINKED_FILES_MAX);
+        files.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+        Ok(files)
+    }
+
+    /// The files below `root`, the root of `artifacts/`, that another host may have as well.
+    ///
+    /// The directory in which hosts show the artifacts of others is not one of them, and neither is
+    /// a file with a name that no artifact has.
+    pub fn artifact_files(&self, root: &Blake3Digest) -> Result<Vec<(String, &InodeEntry)>> {
+        let is_shown = |path: &str| path.split('/').next() == Some(RESERVED_ARTIFACTS_DIR);
+        let is_artifact = |path: &str| !path.split('/').any(is_transient) && !is_shown(path);
+        let mut files = self.files_below(root)?;
+        files.retain(|(path, entry)| is_file(entry) && is_artifact(path));
+        Ok(files)
+    }
+
+    /// The files below `root`, the root of `worktree/`, that the next holder of `workspace` may
+    /// have. Git follows links and runs programs that it finds in some others.
+    pub fn worktree_files(
+        &self,
+        workspace: &WorkspaceName,
+        root: &Blake3Digest,
+    ) -> Result<Vec<(String, &InodeEntry)>> {
+        let is_state = |path: &str| {
+            let path = classify_repo_path(&format!(".git/worktrees/{workspace}/{path}"));
+            matches!(path, RepoPath::Worktree { .. })
+        };
+        let mut files = self.files_below(root)?;
+        files.retain(|(path, entry)| is_file(entry) && is_state(path));
+        Ok(files)
+    }
+
+    /// The usable parts of the linked tree. Whatever else is in it is left out.
+    pub fn linked_files(&self) -> Result<LinkedFiles<'_>> {
+        let mut linked = LinkedFiles::default();
+        let root = self.header.linked_tree.as_ref();
+        let entries = root.and_then(|root| self.directories.get(root));
+        for entry in entries.into_iter().flatten() {
+            let InodePayload::Dir { children_blake3 } = &entry.payload else {
+                if entry.name == LINKED_HEAD {
+                    linked.head =
+                        inline_text(entry).and_then(|text| Oid::new(text.trim_end()).ok());
+                }
+                continue;
+            };
+            match entry.name.as_str() {
+                LINKED_WORKTREE => linked.worktree = Some(*children_blake3),
+                LINKED_ARTIFACTS => linked.artifacts = Some(*children_blake3),
+                LINKED_REPO => {
+                    for (path, entry) in self.files_below(children_blake3)? {
+                        if is_file(entry) {
+                            linked.add(path, entry);
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        // The index of a pack that is not there is of no use.
+        linked.packs.retain(|_, pack| Some(pack.pack) != pack.index);
+        Ok(linked)
+    }
+}
+
+impl<'a> LinkedFiles<'a> {
+    /// Add a file by its path below `repo/`. Files are added in byte order of their paths, so the
+    /// index of a pack comes before the pack.
+    fn add(&mut self, path: String, entry: &'a InodeEntry) {
+        match classify_repo_path(&path) {
+            RepoPath::GitObject(oid) => {
+                self.objects.insert(oid, entry);
+            }
+            RepoPath::GitPack { id, part } => {
+                let index = self.packs.get(&id).and_then(|known| known.index);
+                let index = match part {
+                    PackPart::Index => Some(entry),
+                    PackPart::Pack => index,
+                    PackPart::Reverse => return,
+                };
+                self.packs
+                    .insert(id, ContributedPack { pack: entry, index });
+            }
+            RepoPath::PackedRefs => self.refs = Some(entry),
+            RepoPath::JjObject | RepoPath::JjTableHead(_) => {
+                self.operations.insert(path, entry);
+            }
+            RepoPath::JjOperationHead(id) => {
+                self.operation_heads.insert(id);
+            }
+            RepoPath::GitRef(_)
+            | RepoPath::GitConfig
+            | RepoPath::Worktree { .. }
+            | RepoPath::Pointer
+            | RepoPath::HostLocal => {}
+        }
+    }
+}
+
+/// Branches of a host as a contribution holds them, and what is left out.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ContributedBranches {
+    /// Branches by their full name.
+    pub branches: BTreeMap<RefName, Oid>,
+    /// Refs that `jj` has set to keep its commits. Its operations name commits that no branch
+    /// leads to, and without all of them `jj` cannot open the repository.
+    pub kept: BTreeMap<RefName, Oid>,
+    /// Refs that stay on this host: tags, a stash, other refs, and branches whose name is taken by
+    /// the workspace's current commit. What a fetch or `jj` can make again is not listed, such as
+    /// copies of the refs of a Git remote.
+    pub left_out: BTreeSet<String>,
+}
+
+/// Hex digits of a commit in the name of a branch that stands for one side of a conflict.
+const CONFLICT_HEX_LEN: usize = 8;
+
+impl ContributedBranches {
+    /// Add bookmarks of `jj`, which a repository need not have as branches. A bookmark with
+    /// another commit than the branch of its name, or with several, is added under more names.
+    pub fn add_bookmarks<'a>(&mut self, bookmarks: impl IntoIterator<Item = (&'a str, Oid)>) {
+        for (bookmark, oid) in bookmarks {
+            let full = format!("refs/heads/{bookmark}");
+            let name = RefName::new(full.as_str()).ok();
+            let Some(name) = name.filter(|_| !is_taken(bookmark)) else {
+                self.left_out.insert(full);
+                continue;
+            };
+            let is_there = |name: &RefName| self.branches.get(name) == Some(&oid);
+            if is_there(&name) {
+                continue;
+            }
+            let is_free = |name: &RefName| {
+                !self.branches.contains_key(name) && !clashes(&self.branches, name.as_str())
+            };
+            let commit = &oid.to_string()[..CONFLICT_HEX_LEN];
+            let other = copy_ref("refs/heads", bookmark, &format!("-{commit}"));
+            if is_free(&name) {
+                self.branches.insert(name, oid);
+            } else if is_free(&other) {
+                self.branches.insert(other, oid);
+            } else if !is_there(&other) {
+                self.left_out.insert(full);
+            }
+        }
+    }
+}
+
+/// Whether the name below `refs/remotes/space/<ws>/` is the one of the current commit, or one that
+/// Git cannot keep beside it.
+fn is_taken(branch: &str) -> bool {
+    let rest = branch.strip_prefix(SHOWN_HEAD);
+    rest.is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+}
+
+/// Choose from the refs of this host, as [`super::read_refs`] returns them, those that a workspace
+/// contributes.
+#[must_use]
+pub fn contributed_branches(files: &RefFiles) -> ContributedBranches {
+    let mut found = ContributedBranches::default();
+    let can_be_made_again = |name: &str| {
+        let dirs = ["refs/remotes/", "refs/jj/"];
+        name == "HEAD" || dirs.iter().any(|dir| name.starts_with(dir))
+    };
+    for (name, value) in &files.refs {
+        let branch = name.branch().filter(|branch| !is_taken(branch));
+        let kept = name.as_str().strip_prefix(JJ_KEPT);
+        match (branch, resolve(&files.refs, value)) {
+            (Some(_), Some(oid)) => {
+                found.branches.insert(name.clone(), oid);
+            }
+            (None, Some(oid)) if kept.is_some_and(|commit| *commit == oid.to_string()) => {
+                found.kept.insert(name.clone(), oid);
+            }
+            _ if can_be_made_again(name.as_str()) => {}
+            _ => {
+                found.left_out.insert(name.to_string());
+            }
+        }
+    }
+    let skipped = files.skipped.iter().map(RefName::to_string);
+    found.left_out.extend(skipped);
+    found.left_out.extend(files.unreadable.iter().cloned());
+    assert!(found.branches.keys().all(|name| name.branch().is_some()));
+    assert!(found.kept.keys().all(|name| name.branch().is_none()));
+    found
+}
+
+/// The refs below `refs/remotes/space/<ws>/` for a contribution, by their full names. Branches for
+/// which Git can hold no ref there are left out, and returned beside them.
+#[must_use]
+pub fn shown_refs(
+    workspace: &WorkspaceName,
+    head: Option<Oid>,
+    branches: &BTreeMap<RefName, Oid>,
+) -> (BTreeMap<RefName, Oid>, BTreeSet<String>) {
+    let (mut shown, mut left_out) = (BTreeMap::new(), BTreeSet::new());
+    if let Some(head) = head {
+        let name = format!("{MANAGED_REMOTE}/{workspace}/{SHOWN_HEAD}");
+        shown.insert(RefName::unchecked(name), head);
+    }
+    for (name, oid) in branches {
+        let below = name.branch().filter(|branch| !is_taken(branch));
+        let full = below.map(|branch| format!("{MANAGED_REMOTE}/{workspace}/{branch}"));
+        let full = full.and_then(|full| RefName::new(full).ok());
+        if let Some(full) = full.filter(|full| !clashes(&shown, full.as_str())) {
+            shown.insert(full, *oid);
+        } else {
+            left_out.insert(name.to_string());
+        }
+    }
+    assert!(shown
+        .keys()
+        .all(|name| name.class() == super::RefClass::Managed));
+    (shown, left_out)
+}
+
+/// Write contributed branches in the format of `packed-refs`. Equal sets give equal bytes.
+pub fn encode_branches(branches: &BTreeMap<RefName, Oid>) -> Result<String> {
+    let refs = branches.iter();
+    let refs = refs.map(|(name, oid)| (name.clone(), RefValue::Oid(*oid)));
+    let stored = super::encode_refs(&refs.collect::<RefMap>())?;
+    assert!(stored.beside.is_empty());
+    Ok(stored.packed)
+}
+
+#[cfg(test)]
+mod tests;

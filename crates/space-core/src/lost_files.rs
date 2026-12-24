@@ -4,6 +4,7 @@
 //! are shared by digest, so each is examined once, however often the tree refers to it.
 
 use crate::{
+    crypto::SnapshotRoots,
     error::{Result, SpaceError},
     merkle::{hash_directory, SnapshotBundle},
     model::{Blake3Digest, ChunkRef, InodeEntry, InodePayload},
@@ -13,8 +14,8 @@ use std::collections::{BTreeMap, BTreeSet};
 /// Directory tables and chunk manifests of a tree that no header describes yet.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SnapshotTree {
-    /// Digest of the root directory.
-    pub root_tree: Blake3Digest,
+    /// Digests of the root directories.
+    pub roots: SnapshotRoots,
     /// Map from `children_blake3` to sorted directory entries.
     pub directories: BTreeMap<Blake3Digest, Vec<InodeEntry>>,
     /// Map from `manifest_blake3` to file chunk lists.
@@ -22,7 +23,8 @@ pub struct SnapshotTree {
 }
 
 impl SnapshotBundle {
-    /// Paths of all files with a chunk in `lost`, relative to the root and in byte order.
+    /// Paths of all files with a chunk in `lost`, in byte order. Those of the workspace are
+    /// relative to it, and those in its linked tree to the mount.
     pub fn files_needing(&self, lost: &BTreeSet<Blake3Digest>) -> Result<Vec<String>> {
         let mut affected = BTreeSet::new();
         for digest in self.directories_children_first()? {
@@ -36,27 +38,30 @@ impl SnapshotBundle {
             }
         }
         let mut paths = Vec::new();
-        let mut open = Vec::new();
-        if affected.contains(&self.header.root_tree) {
-            open.push((self.header.root_tree, String::new()));
-        }
-        while let Some((digest, prefix)) = open.pop() {
-            for entry in self.directory(&digest)? {
-                let path = format!("{prefix}{}", entry.name);
-                match &entry.payload {
-                    InodePayload::Dir { children_blake3 } if affected.contains(children_blake3) => {
-                        open.push((*children_blake3, format!("{path}/")));
+        for (root, is_linked) in self.roots() {
+            let mut open = vec![(root, String::new())];
+            open.retain(|_| affected.contains(&root));
+            while let Some((digest, prefix)) = open.pop() {
+                for entry in self.directory(&digest)? {
+                    let path = format!("{prefix}{}", entry.name);
+                    match &entry.payload {
+                        InodePayload::Dir { children_blake3 }
+                            if affected.contains(children_blake3) =>
+                        {
+                            open.push((*children_blake3, format!("{path}/")));
+                        }
+                        _ if !self.is_lost(entry, lost) => {}
+                        _ if is_linked => paths.push(self.path_in_mount(path)),
+                        _ => paths.push(path),
                     }
-                    _ if self.is_lost(entry, lost) => paths.push(path),
-                    _ => {}
                 }
             }
         }
         paths.sort_unstable();
         assert_eq!(
             paths.is_empty(),
-            !affected.contains(&self.header.root_tree),
-            "an affected root directory has a lost file below it"
+            affected.is_empty(),
+            "an affected directory has a lost file below it"
         );
         Ok(paths)
     }
@@ -92,11 +97,17 @@ impl SnapshotBundle {
             directories.insert(new_digest, entries);
             renamed.insert(digest, new_digest);
         }
-        let root = &self.header.root_tree;
-        let root_tree = *renamed.get(root).ok_or_else(|| no_directory(root))?;
-        assert!(directories.contains_key(&root_tree));
+        let find = |root: Blake3Digest| {
+            let new_root = renamed.get(&root).copied();
+            new_root.ok_or_else(|| no_directory(&root))
+        };
+        let roots = SnapshotRoots {
+            root_tree: find(self.header.root_tree)?,
+            linked_tree: self.header.linked_tree.map(find).transpose()?,
+        };
+        assert!(directories.contains_key(&roots.root_tree));
         Ok(SnapshotTree {
-            root_tree,
+            roots,
             directories,
             manifests,
         })
@@ -119,12 +130,29 @@ impl SnapshotBundle {
             .ok_or_else(|| no_directory(digest))
     }
 
-    /// Every directory below the root once, each after all directories it contains.
+    /// The root directories, and whether each is that of the linked tree.
+    fn roots(&self) -> Vec<(Blake3Digest, bool)> {
+        let mut roots = vec![(self.header.root_tree, false)];
+        roots.extend(self.header.linked_tree.map(|linked| (linked, true)));
+        roots
+    }
+
+    /// Path relative to the mount of a file in the linked tree.
+    fn path_in_mount(&self, path: String) -> String {
+        let in_worktree = path.strip_prefix("worktree/");
+        match (in_worktree, &self.header.workspace) {
+            (Some(file), Some(workspace)) => format!("repo/.git/worktrees/{workspace}/{file}"),
+            _ => path,
+        }
+    }
+
+    /// Every directory below a root once, each after all directories it contains.
     fn directories_children_first(&self) -> Result<Vec<Blake3Digest>> {
         let mut ordered = Vec::new();
         let mut entered = BTreeSet::new();
         // Each directory is met twice: before its children, and once they are all listed.
-        let mut open = vec![(self.header.root_tree, false)];
+        let roots = self.roots();
+        let mut open: Vec<_> = roots.iter().map(|(root, _)| (*root, false)).collect();
         while let Some((digest, children_listed)) = open.pop() {
             if children_listed {
                 ordered.push(digest);
@@ -140,7 +168,6 @@ impl SnapshotBundle {
                 }
             }
         }
-        assert_eq!(ordered.last(), Some(&self.header.root_tree));
         assert_eq!(ordered.len(), entered.len());
         Ok(ordered)
     }
@@ -185,9 +212,24 @@ mod tests {
             }
         }
 
-        fn bundle(mut self, entries: Vec<InodeEntry>) -> SnapshotBundle {
-            let root_tree = hash_directory(&entries).unwrap();
-            self.directories.insert(root_tree, entries);
+        fn bundle(self, entries: Vec<InodeEntry>) -> SnapshotBundle {
+            self.bundle_with(entries, None)
+        }
+
+        fn bundle_with(
+            mut self,
+            entries: Vec<InodeEntry>,
+            linked: Option<Vec<InodeEntry>>,
+        ) -> SnapshotBundle {
+            let mut add = |entries: Vec<InodeEntry>| {
+                let digest = hash_directory(&entries).unwrap();
+                self.directories.insert(digest, entries);
+                digest
+            };
+            let roots = SnapshotRoots {
+                root_tree: add(entries),
+                linked_tree: linked.map(add),
+            };
             let root = HybridSigningKeyPair::generate().unwrap();
             let header = sign_snapshot_header(
                 &root,
@@ -197,7 +239,7 @@ mod tests {
                 1,
                 1,
                 None,
-                root_tree,
+                roots,
                 1,
                 IrohEndpointId::from_bytes([1; 32]),
                 None,
@@ -256,7 +298,7 @@ mod tests {
         let tree = bundle.tree_without(&lost).unwrap();
         let rest = SnapshotBundle {
             header: crate::model::SnapshotHeader {
-                root_tree: tree.root_tree,
+                root_tree: tree.roots.root_tree,
                 ..bundle.header.clone()
             },
             directories: tree.directories,
@@ -273,8 +315,54 @@ mod tests {
         assert_eq!(root[2..], old_root[2..]);
 
         let untouched = bundle.tree_without(&BTreeSet::new()).unwrap();
-        assert_eq!(untouched.root_tree, bundle.header.root_tree);
+        assert_eq!(untouched.roots.root_tree, bundle.header.root_tree);
         assert_eq!(untouched.directories, bundle.directories);
         assert_eq!(untouched.manifests, bundle.manifests);
+    }
+
+    #[test]
+    fn files_in_the_linked_tree_are_listed_by_their_path_in_the_mount() {
+        let mut tree = Tree {
+            directories: BTreeMap::new(),
+            manifests: BTreeMap::new(),
+        };
+        let medium = b"medium ".repeat(1_000);
+        let index = tree.file("index", &medium);
+        let head = tree.file("head", b"a commit");
+        let object = tree.file("ab", &medium);
+        let kept = tree.file("cd", &b"another ".repeat(1_000));
+        let worktree = tree.dir("worktree", vec![index]);
+        let objects = tree.dir("objects", vec![object, kept.clone()]);
+        let git = tree.dir(".git", vec![objects]);
+        let repo = tree.dir("repo", vec![git]);
+        let file = tree.file("file.bin", &medium);
+        let bundle = tree.bundle_with(vec![file], Some(vec![head, repo, worktree]));
+        let lost = BTreeSet::from([Blake3Digest::hash(&medium)]);
+        let paths = bundle.files_needing(&lost).unwrap();
+        let git = "repo/.git";
+        let expected = [
+            "file.bin".to_owned(),
+            format!("{git}/objects/ab"),
+            format!("{git}/worktrees/agent-1/index"),
+        ];
+        assert_eq!(paths, expected);
+
+        let rest = bundle.tree_without(&lost).unwrap();
+        let mut header = bundle.header.clone();
+        header.root_tree = rest.roots.root_tree;
+        header.linked_tree = rest.roots.linked_tree;
+        assert!(header.linked_tree.is_some());
+        let rest = SnapshotBundle {
+            header,
+            directories: rest.directories,
+            manifests: rest.manifests,
+        };
+        rest.validate_merkle().unwrap();
+        assert_eq!(rest.files_needing(&lost).unwrap(), [""; 0]);
+        assert_eq!(
+            rest.chunk_digests().len(),
+            1,
+            "only the kept object is left"
+        );
     }
 }

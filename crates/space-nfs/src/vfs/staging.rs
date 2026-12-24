@@ -5,10 +5,10 @@
 //! built in memory. One transaction of the local store then links it, together with the end of
 //! whatever it replaces, so that a failure at any point leaves nothing behind.
 
-use super::SpaceVfs;
+use super::{ParentMap, SpaceVfs};
 use crate::{
     proto::FType3,
-    storage::{Room, StoreTx, StoredInode, ROOT_INO},
+    storage::{Contributed, Room, StoreTx, StoredInode, ROOT_INO},
 };
 use space_core::{
     limits::{FILE_BYTES_MAX, MODE_MASK},
@@ -27,12 +27,19 @@ const QUARANTINE_DIR: [&str; 2] = ["ws", ".quarantine"];
 /// An object, with all that is in it, that is not in the local store yet.
 #[derive(Debug)]
 pub struct Staged {
-    mode: u32,
-    content: Content,
+    pub(super) mode: u32,
+    pub(super) content: Content,
 }
 
 #[derive(Debug)]
-enum Content {
+pub(super) enum Content {
+    /// A file whose content is stored on this host.
+    Local {
+        data: Vec<u8>,
+        /// How a snapshot stores the content, if that is known.
+        stored: Option<(InodePayload, Option<Vec<ChunkRef>>)>,
+        contributed: Option<Contributed>,
+    },
     File {
         size: u64,
         payload: InodePayload,
@@ -43,6 +50,33 @@ enum Content {
 }
 
 impl Staged {
+    /// A file with this content.
+    #[must_use]
+    pub const fn local(mode: u32, data: Vec<u8>) -> Self {
+        let content = Content::Local {
+            data,
+            stored: None,
+            contributed: None,
+        };
+        Self { mode, content }
+    }
+
+    /// A Git object with this content, which another host has contributed. `stored` says how its
+    /// snapshot stores it.
+    #[must_use]
+    pub const fn contributed(
+        mode: u32,
+        data: Vec<u8>,
+        stored: (InodePayload, Option<Vec<ChunkRef>>),
+    ) -> Self {
+        let content = Content::Local {
+            data,
+            stored: Some(stored),
+            contributed: Some(Contributed::Unneeded),
+        };
+        Self { mode, content }
+    }
+
     /// A file whose content is read from its remote `payload` when it is needed.
     pub fn file(
         mode: u32,
@@ -82,28 +116,30 @@ impl Staged {
     }
 
     /// Number of objects in this tree.
-    fn count(&self) -> u64 {
+    pub(super) fn count(&self) -> u64 {
         match &self.content {
-            Content::File { .. } | Content::Symlink(_) => 1,
+            Content::File { .. } | Content::Local { .. } | Content::Symlink(_) => 1,
             Content::Dir(children) => 1 + children.values().map(Self::count).sum::<u64>(),
         }
     }
 }
 
 /// A change of the served tree that takes effect as a whole.
-struct TreeChange<'s> {
-    tx: StoreTx<'s>,
+pub(super) struct TreeChange<'s> {
+    pub(super) tx: StoreTx<'s>,
     /// Time of the change.
-    now: u64,
+    pub(super) now: u64,
     owner: (u32, u32),
     /// Inode numbers that were set aside for this change.
-    free: std::ops::Range<u64>,
+    pub(super) free: std::ops::Range<u64>,
     /// Directory and name of each new object.
-    places: BTreeMap<u64, (u64, String)>,
+    pub(super) places: ParentMap,
+    /// Whether new files are artifacts, which are complete and do not change any more.
+    pub(super) publishes: bool,
 }
 
 impl TreeChange<'_> {
-    fn new_inode(&mut self, ftype: FType3, mode: u32) -> Result<StoredInode> {
+    pub(super) fn new_inode(&mut self, ftype: FType3, mode: u32) -> Result<StoredInode> {
         let ino = self.free.next().ok_or_else(|| SpaceError::Validation {
             reason: "a tree has more objects than were counted".into(),
         })?;
@@ -112,8 +148,27 @@ impl TreeChange<'_> {
     }
 
     /// Add a new object, which `place` names, and return its number.
-    fn add(&mut self, staged: Staged, place: (u64, String)) -> Result<u64> {
+    pub(super) fn add(&mut self, staged: Staged, place: (u64, String)) -> Result<u64> {
         let ino = match staged.content {
+            Content::Local {
+                data,
+                stored,
+                contributed,
+            } => {
+                let mut inode = self.new_inode(FType3::Reg, staged.mode)?;
+                inode.size = data.len() as u64;
+                inode.has_extents = true;
+                inode.content_ns = self.now;
+                inode.contributed = contributed;
+                inode.artifact_published = self.publishes;
+                if let Some((payload, manifest)) = stored {
+                    inode.remote_payload = Some(payload);
+                    inode.remote_manifest = manifest.map(Arc::new);
+                }
+                self.tx.put_inode(&inode)?;
+                self.tx.write_extents(inode.ino, 0, &data)?;
+                inode.ino
+            }
             Content::File {
                 size,
                 payload,
@@ -123,6 +178,7 @@ impl TreeChange<'_> {
                 inode.size = size;
                 inode.remote_payload = Some(payload);
                 inode.remote_manifest = manifest.map(Arc::new);
+                inode.artifact_published = self.publishes;
                 self.tx.put_inode(&inode)?;
                 inode.ino
             }
@@ -160,7 +216,7 @@ impl TreeChange<'_> {
     ///
     /// The kernel keeps what it knows of a directory, also which names are missing, until the
     /// modification time moves.
-    fn put_directory(
+    pub(super) fn put_directory(
         &mut self,
         mut dir: StoredInode,
         entries: &BTreeMap<String, u64>,
@@ -173,7 +229,7 @@ impl TreeChange<'_> {
         self.tx.put_inode(&dir)
     }
 
-    fn stored_inode(&self, ino: u64) -> Result<StoredInode> {
+    pub(super) fn stored_inode(&self, ino: u64) -> Result<StoredInode> {
         let inode = self.tx.inode(ino)?;
         inode.ok_or_else(|| SpaceError::NotFound {
             key: format!("inode {ino} of the local store"),
@@ -359,7 +415,7 @@ impl SpaceVfs {
     }
 
     /// Begin a change that adds `count` objects. Needs the metadata lock.
-    fn begin_change(&self, count: u64, room: Room) -> Result<TreeChange<'_>> {
+    pub(super) fn begin_change(&self, count: u64, room: Room) -> Result<TreeChange<'_>> {
         let mut tx = self.store.begin(room)?;
         Ok(TreeChange {
             free: tx.alloc_inos(count)?,
@@ -367,11 +423,12 @@ impl SpaceVfs {
             now: self.store.next_monotonic_ns(),
             owner: (self.store.owner_uid(), self.store.owner_gid()),
             places: BTreeMap::new(),
+            publishes: false,
         })
     }
 
     /// The directory at `path`, which the change creates if it is missing.
-    fn dir_in(&self, change: &mut TreeChange<'_>, path: &[&str]) -> Result<u64> {
+    pub(super) fn dir_in(&self, change: &mut TreeChange<'_>, path: &[&str]) -> Result<u64> {
         let (ino, created) = self.ensure_dir_in(&mut change.tx, path)?;
         change.places.extend(created);
         Ok(ino)
@@ -382,13 +439,9 @@ impl SpaceVfs {
         let TreeChange { tx, places, .. } = change;
         // A program can ask for a new object as soon as it is stored.
         let added: Vec<u64> = places.keys().copied().collect();
-        if let Ok(mut parents) = self.parent_map.write() {
-            parents.extend(places);
-        }
+        self.note_places(places);
         if let Err(err) = tx.commit() {
-            if let Ok(mut parents) = self.parent_map.write() {
-                parents.retain(|ino, _| added.binary_search(ino).is_err());
-            }
+            self.forget_places(added);
             return Err(err);
         }
         // The new objects are in the map already. This forgets the old ones and finds the moved.
@@ -397,6 +450,24 @@ impl SpaceVfs {
             warn!(error = %err, "the paths of replaced files are still known");
         }
         Ok(())
+    }
+
+    /// Know where new objects are, whose names nobody has yet.
+    pub(super) fn note_places(&self, places: ParentMap) {
+        let parents = self.parent_map.write();
+        let mut parents = parents.unwrap_or_else(PoisonError::into_inner);
+        parents.extend(places);
+    }
+
+    /// Forget where objects were.
+    pub(super) fn forget_places(&self, inos: impl IntoIterator<Item = u64>) {
+        let (parents, links) = (self.parent_map.write(), self.extra_links.write());
+        let mut parents = parents.unwrap_or_else(PoisonError::into_inner);
+        let mut links = links.unwrap_or_else(PoisonError::into_inner);
+        for ino in inos {
+            parents.remove(&ino);
+            links.remove(&ino);
+        }
     }
 
     pub(super) fn lock_metadata(&self) -> MutexGuard<'_, ()> {

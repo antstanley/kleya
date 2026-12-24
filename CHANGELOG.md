@@ -51,7 +51,7 @@ When `kleyad` does not start, `kleya` now reports its exit status and how to see
 - **Breaking change.** `kleya space unmount --force` and `--offline` keep unstored edits, and say so. To delete them, use the new `--discard`, which names what would be lost and asks.
 - `kleya space status` shows for each workspace whether its edits are stored, and also works when nothing runs. `--json` adds `daemon_running`, `store_retained`, `store_flushed` and `durability`.
 - A file that you move out of a workspace, or into an ignored directory in it, now keeps its content for as long as the host does. If you had not changed the file, it could become unreadable once garbage collection had removed its content from the bucket.
-- `repo/`, `artifacts/` and `shared/` are never uploaded, which nothing said. They now stay on the host after an unmount, and `status`, `unmount`, `ws release` and `kleya terminate` name them. Push your commits before you terminate a Node.
+- What is only on this host in `repo/`, `artifacts/` or `shared/` now stays there after an unmount, and `status`, `unmount`, `ws release` and `kleya terminate` name it.
 - `kleya terminate` asks if a Space on the Node may have unstored edits after a crash or restart of its daemon. It used to find nothing to lose.
 - **Launch Nodes with Spaces again.** On a launched Node, nothing started `kleya-spaced`, and it could not reach `kleyad`. `kleya space attach --node` now starts it, and `kleyad` starts it after a restart of the Node if a local store is there.
 - **Breaking change.** Unmount all Spaces with the earlier release before you update. This release does not read the local files of an earlier one, and you can delete the `run-*` directories that it left below `~/.config/kleya/spaces/<name>/`.
@@ -83,6 +83,16 @@ When `kleyad` does not start, `kleya` now reports its exit status and how to see
 - Update `kleya` and `kleya-spaced` together on every host.
 
 **A workspace now appears in the mount only when it is complete.** `kleya space ws attach` and `kleya space mount --ws` made it visible and writable before its files were loaded. A file written in that time could be deleted without a message, and one written after an attach that had failed was never stored. A program that looked for a file too early, such as an editor or an indexer, could make the kernel report that file as missing for seconds, or until something else changed in its directory, although it was stored. Files of a newly attached workspace are now found as soon as the attach succeeds. Unmount and mount your Spaces again after updating.
+
+**Commits in a Space now reach your other hosts.** They existed only on the host where you made them until you pushed them. Now each host stores its commits, branches, `jj` bookmarks and artifacts with the workspaces it holds, and [every other host shows them](docs/spaces.md#commits-of-other-hosts), usually within a minute.
+
+- `space/<ws>/<branch>` is a branch of the host that holds `<ws>`, and `space/<ws>/head` the commit that the workspace is at. Read and merge them like any remote branch. No host moves a branch of another. Artifacts of other hosts are in `artifacts/.ws/<ws>/`. A file in `artifacts/` is shared once it is renamed into place. One that was written directly to its path stays on its host, and `kleya space status` names it.
+- A workspace that another host attaches goes on with its branch, what was staged, an unfinished rebase and its `jj` operations. It used to come without them.
+- `kleya space ws release` and `kleya space unmount` store the commits too, and fail if they cannot. The Space then stays mounted, so that you can repair the repository. `unmount --force` keeps the commits on the host instead.
+- `kleya space status` shows when commits were last stored and applied, copies of branches that differed, and what stays on the host, such as tags and stashes. `--json` adds `durability.shared`.
+- `jj` 0.39.0 or newer is needed to share `jj` bookmarks and operations.
+- On macOS, `git worktree add` now works in a Space. It failed with `Permission denied`.
+- On macOS, reading files in a workspace no longer causes flushes. Programs that map files into memory, such as `git` and `jj`, made them count as edited.
 
 **`kleya space ws release` no longer loses edits made while it runs.** It now stores what open files still had in the kernel's cache, and makes the workspace read-only before it reads the files. If it fails, you can write again. Files that stay open across a release and a new attach report `Stale file handle`. If another host has taken the workspace, edits made while that is being found out are kept in the [quarantine directory](docs/spaces.md#epoch-fencing-exitcode75--wsquarantine) too. Programs that change a file at several places at once, right after it was attached, no longer undo each other's changes. An attach that fails gives the lease back.
 

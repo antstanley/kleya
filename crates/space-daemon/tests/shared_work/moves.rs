@@ -1,0 +1,519 @@
+//! What must stay true of commits and branches while workspaces move between hosts with others.
+
+use super::*;
+use space_core::limits::FILE_NAME_BYTES_MAX;
+use std::{ffi::OsString, path::Path};
+
+/// The repository of [`GIT_REPOSITORY`] in another workspace, with other commits and branches.
+fn repository_in(workspace: &str, branch: &str) -> String {
+    GIT_REPOSITORY
+        .replace("agent-1", workspace)
+        .replace("-b main", &format!("-b {branch}"))
+        .replace("one", branch)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn branches_stay_when_a_workspace_that_did_not_carry_them_comes_back() {
+    if !can_mount() {
+        return;
+    }
+    let lab = Lab::new(0xE0);
+    let (a, b) = (lab.host().await, lab.host().await);
+    a.attach("agent-1", false).await;
+    a.attach("agent-2", false).await;
+    a.sh(GIT_REPOSITORY).await;
+    a.sh("git -C repo/.git branch keep main").await;
+    let kept = a.sh("git -C repo/.git rev-parse keep").await;
+    a.publish("agent-1").await;
+    a.publish("agent-2").await;
+    a.release("agent-2").await;
+
+    b.attach("agent-2", false).await;
+    b.sh(&repository_in("agent-2", "other")).await;
+    b.release("agent-2").await;
+
+    a.attach("agent-2", false).await;
+    assert_eq!(a.shared().await.last_error, None);
+    a.prints("git -C repo/.git rev-parse keep", &kept).await;
+    a.prints("git -C repo/.git log -1 --format=%s other", "other")
+        .await;
+    a.stop().await;
+    b.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn branches_stay_when_another_workspace_carries_them_on_the_other_host() {
+    if !can_mount() {
+        return;
+    }
+    let lab = Lab::new(0xE1);
+    let (a, b, c) = (lab.host().await, lab.host().await, lab.host().await);
+    a.attach("agent-2", false).await;
+    a.sh(&repository_in("agent-2", "main")).await;
+    a.sh("git -C repo/.git branch keep main").await;
+    let kept = a.sh("git -C repo/.git rev-parse keep").await;
+    a.release("agent-2").await;
+
+    b.attach("agent-1", false).await;
+    b.attach("agent-2", false).await;
+    // The snapshot that names the branches is only replaced once another one does.
+    b.flush("agent-2").await;
+    c.follow().await;
+    let shown = "git -C repo/.git for-each-ref --format='%(objectname)' \
+                 'refs/remotes/space/*/keep' | sort -u";
+    c.prints(shown, &kept).await;
+    b.flush("agent-1").await;
+    // The other one has outdated branches now.
+    b.publish("agent-2").await;
+    c.follow().await;
+    let names = "git -C repo/.git for-each-ref --format='%(refname:lstrip=3)'";
+    c.prints(names, "agent-1/keep\nagent-1/main\nagent-2/head")
+        .await;
+    b.release("agent-2").await;
+
+    a.attach("agent-2", false).await;
+    assert_eq!(a.shared().await.last_error, None);
+    a.prints("git -C repo/.git rev-parse keep", &kept).await;
+    for host in [a, b, c] {
+        host.stop().await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn commits_without_a_bookmark_keep_a_name_when_operations_are_set_aside() {
+    if !can_mount() {
+        return;
+    }
+    let lab = Lab::new(0xE2);
+    let (a, b, c) = (lab.host().await, lab.host().await, lab.host().await);
+    a.attach("agent-1", false).await;
+    a.sh(JJ_REPOSITORY).await;
+    a.sh("cd ws/agent-1; echo two > two.txt; jj describe --quiet -m two")
+        .await;
+    let current = a
+        .sh("cd ws/agent-1; jj log --no-graph -r @ -T commit_id")
+        .await;
+    a.release("agent-1").await;
+
+    b.attach("agent-2", false).await;
+    b.sh(&JJ_REPOSITORY
+        .replace("agent-1", "agent-2")
+        .replace("topic", "mine"))
+        .await;
+    b.attach("agent-1", false).await;
+    let problem = b
+        .shared()
+        .await
+        .last_error
+        .expect("operations are set aside");
+    assert!(problem.contains("not used"), "{problem}");
+    let count = format!("git -C repo/.git for-each-ref --contains {current} | wc -l");
+    let (_, names) = b.try_sh(&count).await;
+    assert_ne!(names.trim(), "0", "nothing names the current commit");
+    b.flush("agent-2").await;
+    b.publish("agent-1").await;
+    c.follow().await;
+    let subject = format!("git -C repo/.git log -1 --format=%s {current}");
+    c.prints(&subject, "two").await;
+    let (_, names) = c.try_sh(&count).await;
+    assert_ne!(
+        names.trim(),
+        "0",
+        "nothing names the current commit elsewhere"
+    );
+    for host in [a, b, c] {
+        host.stop().await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_unfinished_merge_of_a_contribution_can_be_finished_elsewhere() {
+    if !can_mount() {
+        return;
+    }
+    let lab = Lab::new(0xE3);
+    let (a, b, c) = (lab.host().await, lab.host().await, lab.host().await);
+    a.attach("agent-1", false).await;
+    a.sh(GIT_REPOSITORY).await;
+    a.sh(
+        "cd ws/agent-1; git switch -qc side; echo side > one.txt; git commit -qam side
+          git switch -q main",
+    )
+    .await;
+    a.publish("agent-1").await;
+    b.attach("agent-2", false).await;
+    b.follow().await;
+    b.prints(
+        "git -C repo/.git log -1 --format=%s space/agent-1/side",
+        "side",
+    )
+    .await;
+    b.sh(
+        "git -C repo/.git worktree add -q -b merged \"$PWD/ws/agent-2\" space/agent-1/main
+          cd ws/agent-2; echo mine > one.txt; git commit -qam mine
+          ! git merge -q space/agent-1/side",
+    )
+    .await;
+    b.publish("agent-2").await;
+    // The origin forgets the commit that is being merged.
+    a.sh(
+        "cd ws/agent-1; git branch -qD side; rm -rf ../../repo/.git/logs
+          rm -rf ../../repo/.git/worktrees/agent-1/logs; git gc -q --prune=now",
+    )
+    .await;
+    a.publish("agent-1").await;
+    b.release("agent-2").await;
+    assert!(lab.collect_garbage().await > 0);
+
+    c.attach("agent-2", false).await;
+    c.prints("cat ws/agent-2/one.txt | grep -c '^[=<>]'", "3")
+        .await;
+    c.sh(
+        "cd ws/agent-2; echo both > one.txt; git add one.txt; git commit -qm both
+          git log --format=%s HEAD^2 > /dev/null",
+    )
+    .await;
+    c.publish("agent-2").await;
+    c.release("agent-2").await;
+
+    // The merge has ended for the host that began it, too.
+    b.attach("agent-2", false).await;
+    b.prints("git -C ws/agent-2 log -1 --format=%s", "both")
+        .await;
+    b.prints("ls repo/.git/worktrees/agent-2 | grep MERGE_ || true", "")
+        .await;
+    for host in [a, b, c] {
+        host.stop().await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_link_in_the_state_of_a_worktree_does_not_move() {
+    if !can_mount() {
+        return;
+    }
+    let lab = Lab::new(0xE4);
+    let (a, b) = (lab.host().await, lab.host().await);
+    a.attach("agent-1", false).await;
+    a.sh(GIT_REPOSITORY).await;
+    a.sh(
+        "cd repo/.git/worktrees/agent-1; mkdir -p logs; rm -f logs/HEAD
+          ln -s ../../../../../elsewhere logs/HEAD; ln -s /etc/hosts ORIG_HEAD",
+    )
+    .await;
+    a.release("agent-1").await;
+    b.attach("agent-1", false).await;
+    b.prints("git -C ws/agent-1 log -1 --format=%s", "one")
+        .await;
+    b.sh("cd ws/agent-1; echo two > two.txt; git add .; git commit -qm two")
+        .await;
+    b.prints("find repo/.git -type l | wc -l | tr -d ' '", "0")
+        .await;
+    b.stop().await;
+    a.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_branch_that_another_workspace_has_checked_out_does_not_move() {
+    if !can_mount() {
+        return;
+    }
+    let lab = Lab::new(0xEE);
+    let (a, b) = (lab.host().await, lab.host().await);
+    a.attach("agent-1", false).await;
+    a.sh(GIT_REPOSITORY).await;
+    a.publish("agent-1").await;
+    a.release("agent-1").await;
+    b.attach("agent-1", false).await;
+    b.release("agent-1").await;
+    b.attach("agent-2", false).await;
+    b.sh("git -C repo/.git worktree add -q -f \"$PWD/ws/agent-2\" main")
+        .await;
+    a.attach("agent-1", false).await;
+    a.sh("cd ws/agent-1; echo two > two.txt; git add .; git commit -qm two")
+        .await;
+    a.publish("agent-1").await;
+    a.release("agent-1").await;
+
+    b.attach("agent-1", false).await;
+    // Its index would not fit to another commit.
+    b.prints("git -C ws/agent-2 status --porcelain --branch", "## main")
+        .await;
+    let subject = "git -C ws/agent-1 log -1 --format=%s";
+    b.prints(&format!("{subject} main"), "one").await;
+    b.prints(&format!("{subject} HEAD"), "two").await;
+    let copies = b.shared().await.diverged_refs;
+    assert_eq!(copies.len(), 1, "{copies:?}");
+    b.prints(&format!("{subject} {}", copies[0]), "two").await;
+    a.stop().await;
+    b.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn artifacts_that_do_not_fit_beside_those_of_the_host_get_another_name() {
+    if !can_mount() {
+        return;
+    }
+    let lab = Lab::new(0xEF);
+    let (a, b) = (lab.host().await, lab.host().await);
+    let long = "n".repeat(FILE_NAME_BYTES_MAX);
+    a.attach("agent-1", false).await;
+    a.sh(GIT_REPOSITORY).await;
+    a.sh(&format!(
+        "cd artifacts; mkdir -p dir/sub
+          for to in dir/sub/x dir/y {long}; do echo theirs > .part; mv .part $to; done"
+    ))
+    .await;
+    a.publish("agent-1").await;
+    a.release("agent-1").await;
+    b.sh(&format!(
+        "cd artifacts; for to in dir {long}; do echo ours > .part; mv .part $to; done"
+    ))
+    .await;
+
+    b.attach("agent-1", false).await;
+    assert_eq!(b.shared().await.last_error, None);
+    b.prints("git -C ws/agent-1 log -1 --format=%s", "one")
+        .await;
+    b.prints(&format!("cd artifacts; cat dir {long}"), "ours\nours")
+        .await;
+    let copies = b.shared().await.conflict_paths;
+    assert_eq!(copies.len(), 3, "{copies:?}");
+    b.prints(
+        &format!("cat {}", copies.join(" ")),
+        "theirs\ntheirs\ntheirs",
+    )
+    .await;
+    b.prints("cd artifacts/dir.conflict-*; ls", "sub\ny").await;
+    b.sh(&format!("rm {}", copies.join(" "))).await;
+    a.stop().await;
+    b.stop().await;
+}
+
+/// A commit on `topic` whose file has other content than its name says.
+const DAMAGED_COMMIT: &str = "
+    cd ws/agent-1; git switch -q topic; echo good > new.txt; git add new.txt; git commit -qm new
+    forged=$(echo forged | git hash-object -w --stdin); good=$(git rev-parse HEAD:new.txt)
+    git switch -q main; cd ../../repo/.git/objects
+    mv -f ${forged:0:2}/${forged:2} ${good:0:2}/${good:2}";
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_branch_with_missing_commits_is_not_taken_for_a_deleted_one() {
+    if !can_mount() {
+        return;
+    }
+    let lab = Lab::new(0xED);
+    let (a, b) = (lab.host().await, lab.host().await);
+    a.attach("agent-1", false).await;
+    a.sh(&repository_in("agent-1", "main")).await;
+    a.sh("git -C repo/.git branch topic main; git -C repo/.git branch old main")
+        .await;
+    a.publish("agent-1").await;
+    let first = a.sh("git -C repo/.git rev-parse topic").await;
+    a.release("agent-1").await;
+    b.attach("agent-1", false).await;
+    b.sh(DAMAGED_COMMIT).await;
+    b.sh("git -C repo/.git branch -D old").await;
+    b.flush("agent-1").await;
+    b.release("agent-1").await;
+
+    a.attach("agent-1", false).await;
+    let problem = a.shared().await.last_error.expect("a problem");
+    assert!(problem.contains("object"), "{problem}");
+    let branches =
+        "git -C repo/.git for-each-ref --format='%(refname:short) %(objectname)' refs/heads";
+    a.prints(branches, &format!("main {first}\ntopic {first}"))
+        .await;
+    a.stop().await;
+    b.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn bookmarks_are_shown_if_another_workspace_is_the_one_of_jj() {
+    if !can_mount() {
+        return;
+    }
+    let lab = Lab::new(0xEC);
+    let (a, b) = (lab.host().await, lab.host().await);
+    a.attach("agent-1", false).await;
+    a.attach("agent-2", false).await;
+    a.sh(&JJ_REPOSITORY.replace("agent-1", "agent-2")).await;
+    a.publish("agent-1").await;
+    b.follow().await;
+    b.prints(
+        "git -C repo/.git log -1 --format=%s space/agent-1/topic",
+        "one",
+    )
+    .await;
+    a.stop().await;
+    b.stop().await;
+}
+
+/// Let programs of this process find Git, but no `jj`. `None` if the system itself has one.
+///
+/// Nextest runs each test in a process of its own.
+fn hide_jj(dir: &Path) -> Option<OsString> {
+    let system = "/usr/bin:/bin:/usr/sbin:/sbin";
+    let has = |dir: &Path, program: &str| dir.join(program).is_file();
+    if std::env::split_paths(system).any(|dir| has(&dir, "jj")) {
+        return None;
+    }
+    let before = std::env::var_os("PATH")?;
+    let git = std::env::split_paths(&before).find(|dir| has(dir, "git"))?;
+    std::os::unix::fs::symlink(git.join("git"), dir.join("git")).unwrap();
+    std::env::set_var("PATH", format!("{}:{system}", dir.display()));
+    Some(before)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn operations_go_through_a_host_without_jj() {
+    if !can_mount() {
+        return;
+    }
+    let lab = Lab::new(0xEB);
+    let (a, b, c) = (lab.host().await, lab.host().await, lab.host().await);
+    a.attach("agent-1", false).await;
+    a.sh(JJ_REPOSITORY).await;
+    a.publish("agent-1").await;
+    let operations = "cd ws/agent-1; jj --ignore-working-copy op log --no-graph -T 'id ++ \"\n\"'";
+    let expected = a.sh(operations).await;
+    a.release("agent-1").await;
+
+    let dir = tempfile::tempdir().unwrap();
+    if let Some(path) = hide_jj(dir.path()) {
+        b.attach("agent-1", false).await;
+        b.sh("echo two > ws/agent-1/two.txt").await;
+        b.publish("agent-1").await;
+        let left = b.shared().await.unpublished;
+        assert_eq!(left, ["jj: jj is not installed"]);
+        b.release("agent-1").await;
+        std::env::set_var("PATH", path);
+    }
+    c.attach("agent-1", false).await;
+    c.prints(operations, &expected).await;
+    c.prints(
+        "cd ws/agent-1; jj log --no-graph -r topic -T description",
+        "one",
+    )
+    .await;
+    for host in [a, b, c] {
+        host.stop().await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn repositories_of_submodules_stay_where_they_are() {
+    if !can_mount() {
+        return;
+    }
+    let lab = Lab::new(0xEA);
+    let (a, b) = (lab.host().await, lab.host().await);
+    a.attach("agent-1", false).await;
+    a.sh(GIT_REPOSITORY).await;
+    let state = "repo/.git/worktrees/agent-1";
+    a.sh(&format!(
+        "mkdir -p {state}/modules/lib; echo a > {state}/modules/lib/HEAD
+         echo '[core]' > {state}/config.worktree"
+    ))
+    .await;
+    a.publish("agent-1").await;
+    let left = a.shared().await.unpublished;
+    let names = [
+        "worktrees/agent-1/config.worktree",
+        "worktrees/agent-1/modules",
+    ];
+    assert!(
+        names.iter().all(|it| left.iter().any(|name| name == it)),
+        "{left:?}"
+    );
+    a.release("agent-1").await;
+
+    b.attach("agent-1", false).await;
+    b.prints("git -C ws/agent-1 log -1 --format=%s", "one")
+        .await;
+    b.prints(
+        &format!("ls {state} | grep -c 'modules\\|config' || true"),
+        "0",
+    )
+    .await;
+    b.sh(
+        "echo two > ws/agent-1/two.txt; git -C ws/agent-1 add .; git -C ws/agent-1 commit -qm two",
+    )
+    .await;
+    b.publish("agent-1").await;
+    b.release("agent-1").await;
+
+    a.attach("agent-1", false).await;
+    a.prints("git -C ws/agent-1 log -1 --format=%s", "two")
+        .await;
+    a.prints(
+        &format!("cat {state}/modules/lib/HEAD {state}/config.worktree"),
+        "a\n[core]",
+    )
+    .await;
+    a.stop().await;
+    b.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_damaged_ref_of_the_new_holder_costs_no_branch() {
+    if !can_mount() {
+        return;
+    }
+    let lab = Lab::new(0xE5);
+    let (a, b) = (lab.host().await, lab.host().await);
+    a.attach("agent-1", false).await;
+    a.sh(GIT_REPOSITORY).await;
+    let main = a.sh("git -C ws/agent-1 rev-parse main").await;
+    a.release("agent-1").await;
+    b.sh("mkdir -p repo/.git/refs/heads
+          echo 1111111111111111111111111111111111111111 > repo/.git/refs/heads/broken")
+        .await;
+    b.attach("agent-1", false).await;
+    b.prints("git -C repo/.git rev-parse main", &main).await;
+    b.publish("agent-1").await;
+    a.stop().await;
+    b.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn commits_without_a_name_move_on_with_the_operations_that_know_them() {
+    if !can_mount() {
+        return;
+    }
+    let lab = Lab::new(0xE7);
+    let (a, b, c) = (lab.host().await, lab.host().await, lab.host().await);
+    a.attach("agent-1", false).await;
+    a.sh(JJ_REPOSITORY).await;
+    a.sh(
+        "cd ws/agent-1; echo aside > aside.txt; jj describe --quiet -m aside
+          jj new --quiet topic; echo two > two.txt; jj describe --quiet -m draft
+          jj describe --quiet -m two",
+    )
+    .await;
+    a.release("agent-1").await;
+
+    b.attach("agent-1", false).await;
+    assert_eq!(b.shared().await.last_error, None);
+    // Git deletes what nothing names.
+    b.sh("git -C repo/.git gc -q --prune=now").await;
+    b.sh("cd ws/agent-1; jj new --quiet -m three; echo three > three.txt; jj status --quiet")
+        .await;
+    b.release("agent-1").await;
+    b.stop().await;
+    assert!(lab.collect_garbage().await > 0);
+
+    c.attach("agent-1", false).await;
+    assert_eq!(c.shared().await.last_error, None);
+    c.sh("cd ws/agent-1; jj log --no-graph -r 'all()' -T 'description ++ \"\\n\"'")
+        .await;
+    c.prints(
+        "cd ws/agent-1; jj file show -r 'description(substring:aside)' aside.txt",
+        "aside",
+    )
+    .await;
+    c.sh("cd ws/agent-1; for n in 1 2 3; do jj undo --quiet; done; jj log --no-graph -r @")
+        .await;
+    a.stop().await;
+    c.stop().await;
+}

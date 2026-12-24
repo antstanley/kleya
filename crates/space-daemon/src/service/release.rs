@@ -42,6 +42,7 @@ impl SpaceDaemon {
             .vfs
             .release_workspace_lease(workspace);
         let snapshot = Box::pin(self.flush_by_turn(&mut turn.progress, workspace)).await?;
+        self.check_contributed(workspace, true).await?;
         self.release_flushed(workspace, snapshot).await
     }
 

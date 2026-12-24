@@ -68,6 +68,12 @@ impl SnapshotBundle {
                 reason: "SnapshotBundle.directories missing header.root_tree".into(),
             });
         }
+        let linked = self.header.linked_tree.as_ref();
+        if linked.is_some_and(|linked| !self.directories.contains_key(linked)) {
+            return Err(SpaceError::Validation {
+                reason: "SnapshotBundle.directories missing header.linked_tree".into(),
+            });
+        }
         for (expected_dir_b3, entries) in &self.directories {
             for pair in entries.windows(2) {
                 if pair[0].name >= pair[1].name {
@@ -496,5 +502,38 @@ mod tests {
         assert_eq!(decoded.directories, bundle.directories);
         let refused = encode_snapshot(&keys, &large_tree(400));
         assert!(matches!(refused, Err(SpaceError::PayloadTooLarge { .. })));
+    }
+
+    #[test]
+    fn a_linked_tree_is_signed_and_belongs_to_a_workspace() {
+        let keys = SpaceDomainKeys::derive_from_master(&[4; 32], KeyId::FIRST);
+        let signer = HybridSigningKeyPair::from_seeds([1; 32], [2; 32]).unwrap();
+        let author = IrohEndpointId::from_bytes([3; 32]);
+        let empty = hash_directory(&[]).unwrap();
+        let sign = |slice, linked_tree| {
+            let is_workspace = slice == SliceKind::LeasedWorkspace;
+            let workspace = is_workspace.then(|| WorkspaceName::new("main").unwrap());
+            let roots = crate::crypto::SnapshotRoots {
+                root_tree: empty,
+                linked_tree,
+            };
+            let (space, epoch) = (signer.space_id(), u64::from(is_workspace));
+            sign_snapshot_header(
+                &signer, space, slice, workspace, epoch, 1, None, roots, 1, author, None,
+            )
+        };
+        assert!(sign(SliceKind::Coord, Some(empty)).is_err());
+        assert!(sign(SliceKind::Coord, None).is_ok());
+        let mut bundle = SnapshotBundle {
+            header: sign(SliceKind::LeasedWorkspace, Some(empty)).unwrap(),
+            directories: BTreeMap::from([(empty, Vec::new())]),
+            manifests: BTreeMap::new(),
+        };
+        let bytes = encode_snapshot(&keys, &bundle).unwrap();
+        assert_eq!(decode_snapshot(&keys, &bytes).unwrap(), bundle);
+        let without = sign(SliceKind::LeasedWorkspace, None).unwrap();
+        assert_ne!(without.signature, bundle.header.signature);
+        bundle.header = sign(SliceKind::LeasedWorkspace, Some(Blake3Digest::hash(b"x"))).unwrap();
+        assert!(bundle.validate_merkle().is_err(), "the tree is missing");
     }
 }

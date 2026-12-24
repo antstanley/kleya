@@ -3,9 +3,9 @@
 use crate::{limits::SNAPSHOT_TREE_DEPTH_MAX, mesh::Mesh};
 use space_core::{
     authority::{AcceptedLease, NamedSnapshot, RecordAuthority},
-    crypto::{s3_keys, verify_snapshot_header},
+    crypto::{s3_keys, verify_snapshot_header, SnapshotRoots},
     merkle::{decode_snapshot, SnapshotBundle},
-    model::{Blake3Digest, InodePayload},
+    model::{Blake3Digest, InodeEntry, InodePayload},
     ports::ObjectStore,
     record_time::RecordTime,
     Result, SpaceError,
@@ -22,6 +22,62 @@ const WORKSPACE_DIR_MODE: u32 = 0o755;
 pub fn stage_bundle(bundle: &SnapshotBundle) -> Result<Staged> {
     bundle.validate_merkle()?;
     stage_dir(bundle, &bundle.header.root_tree, WORKSPACE_DIR_MODE, 0)
+}
+
+/// Files by their name, and directories of them.
+#[derive(Default)]
+struct Nest<'a> {
+    dirs: BTreeMap<&'a str, Nest<'a>>,
+    files: BTreeMap<String, Staged>,
+}
+
+impl<'a> Nest<'a> {
+    fn put(&mut self, path: &'a str, file: Staged) {
+        match path.split_once('/') {
+            Some((dir, rest)) => self.dirs.entry(dir).or_default().put(rest, file),
+            None => {
+                self.files.insert(path.to_owned(), file);
+            }
+        }
+    }
+
+    fn stage(self) -> Staged {
+        let mut entries = self.files;
+        for (name, dir) in self.dirs {
+            entries.insert(name.to_owned(), dir.stage());
+        }
+        Staged::dir(WORKSPACE_DIR_MODE, entries)
+    }
+}
+
+/// Stage `files` of a verified snapshot, given by path, in the directories that they need.
+pub fn stage_files(bundle: &SnapshotBundle, files: &[(String, &InodeEntry)]) -> Result<Staged> {
+    let mut root = Nest::default();
+    for (path, entry) in files {
+        root.put(path, stage_file(bundle, entry)?);
+    }
+    Ok(root.stage())
+}
+
+/// Stage a file or symbolic link of a verified snapshot.
+pub fn stage_file(bundle: &SnapshotBundle, entry: &InodeEntry) -> Result<Staged> {
+    match &entry.payload {
+        InodePayload::Dir { .. } => Err(SpaceError::Validation {
+            reason: format!("'{}' is a directory", entry.name),
+        }),
+        InodePayload::Symlink { target } => Staged::symlink(entry.mode, target.clone()),
+        InodePayload::Inline { .. } | InodePayload::SingleChunk { .. } => {
+            Staged::file(entry.mode, entry.size, entry.payload.clone(), None)
+        }
+        InodePayload::Chunked { manifest_blake3 } => {
+            let manifest = bundle.manifests.get(manifest_blake3).cloned();
+            let manifest = manifest.ok_or_else(|| SpaceError::Validation {
+                reason: format!("snapshot missing manifest {manifest_blake3}"),
+            })?;
+            let payload = entry.payload.clone();
+            Staged::file(entry.mode, entry.size, payload, Some(manifest))
+        }
+    }
 }
 
 fn stage_dir(
@@ -45,18 +101,7 @@ fn stage_dir(
             InodePayload::Dir { children_blake3 } => {
                 stage_dir(bundle, children_blake3, entry.mode, depth + 1)?
             }
-            InodePayload::Symlink { target } => Staged::symlink(entry.mode, target.clone())?,
-            InodePayload::Inline { .. } | InodePayload::SingleChunk { .. } => {
-                Staged::file(entry.mode, entry.size, entry.payload.clone(), None)?
-            }
-            InodePayload::Chunked { manifest_blake3 } => {
-                let manifest = bundle.manifests.get(manifest_blake3).cloned();
-                let manifest = manifest.ok_or_else(|| SpaceError::Validation {
-                    reason: format!("snapshot missing manifest {manifest_blake3}"),
-                })?;
-                let payload = entry.payload.clone();
-                Staged::file(entry.mode, entry.size, payload, Some(manifest))?
-            }
+            _ => stage_file(bundle, entry)?,
         };
         children.insert(entry.name.clone(), staged);
     }
@@ -68,8 +113,8 @@ fn stage_dir(
 pub struct LoadedSnapshot {
     /// The complete tree.
     pub tree: Staged,
-    /// Root of the tree, or `None` for a workspace that has no snapshot yet.
-    pub root: Option<Blake3Digest>,
+    /// Roots of the trees, or `None` for a workspace that has no snapshot yet.
+    pub roots: Option<SnapshotRoots>,
     /// Digests of all chunks that the snapshot names. They are the carry set of a workspace that
     /// has just been attached.
     pub chunks: BTreeSet<Blake3Digest>,
@@ -85,14 +130,32 @@ pub async fn load_snapshot(
     authority: &RecordAuthority<'_>,
     lease: &AcceptedLease,
 ) -> Result<LoadedSnapshot> {
+    let Some(bundle) = fetch_bundle(mesh, store, authority, lease).await? else {
+        return Ok(LoadedSnapshot {
+            tree: Staged::dir(WORKSPACE_DIR_MODE, BTreeMap::new()),
+            roots: None,
+            chunks: BTreeSet::new(),
+        });
+    };
+    Ok(LoadedSnapshot {
+        tree: stage_bundle(&bundle)?,
+        roots: Some((&bundle.header).into()),
+        chunks: bundle.chunk_digests(),
+    })
+}
+
+/// Fetch, decrypt and verify the snapshot of `lease`, or return `None` for a workspace that has no
+/// snapshot yet.
+pub async fn fetch_bundle(
+    mesh: &Mesh,
+    store: &dyn ObjectStore,
+    authority: &RecordAuthority<'_>,
+    lease: &AcceptedLease,
+) -> Result<Option<SnapshotBundle>> {
     let named = lease.snapshot();
     let snap_digest = named.digest();
     if *snap_digest == empty_workspace_digest() {
-        return Ok(LoadedSnapshot {
-            tree: Staged::dir(WORKSPACE_DIR_MODE, BTreeMap::new()),
-            root: None,
-            chunks: BTreeSet::new(),
-        });
+        return Ok(None);
     }
 
     let mut snap_bytes = None;
@@ -111,12 +174,7 @@ pub async fn load_snapshot(
             key: s3_keys::snapshot(snap_digest),
         });
     };
-    let bundle = open_named_snapshot(authority, &named, None, &bytes)?;
-    Ok(LoadedSnapshot {
-        tree: stage_bundle(&bundle)?,
-        root: Some(bundle.header.root_tree),
-        chunks: bundle.chunk_digests(),
-    })
+    open_named_snapshot(authority, &named, None, &bytes).map(Some)
 }
 
 /// Decode a snapshot after checking its digest and its header against the record that names it.

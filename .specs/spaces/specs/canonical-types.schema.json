@@ -801,6 +801,10 @@
         "root_tree": {
           "$ref": "https://kleya.dev/schemas/canonical-types.schema.json#/$defs/Blake3Digest"
         },
+        "linked_tree": {
+          "description": "Digest of a directory that belongs to the workspace but lies outside ws/<ws>/. Only a leased-workspace snapshot has one.",
+          "$ref": "https://kleya.dev/schemas/canonical-types.schema.json#/$defs/Blake3Digest"
+        },
         "created_at": { "type": "integer", "minimum": 0 },
         "author_endpoint": {
           "$ref": "https://kleya.dev/schemas/canonical-types.schema.json#/$defs/IrohEndpointId"
@@ -1183,18 +1187,54 @@
         "last_error": { "type": "string", "minLength": 1 }
       }
     },
+    "SharedPublicationStatus": {
+      "description": "What is known about repo/ and artifacts/ on one host.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["state", "scope", "diverged_refs", "conflict_paths", "unpublished"],
+      "properties": {
+        "state": { "enum": ["clean", "pending", "publishing", "failing"] },
+        "scope": { "enum": ["contribution"] },
+        "last_published_at": { "type": "integer", "minimum": 0 },
+        "last_applied_at": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "When this host last looked for changes of others and had applied all of them."
+        },
+        "last_error": { "type": "string", "minLength": 1 },
+        "diverged_refs": {
+          "description": "Copies of branches that came with a workspace and of which this host had another value.",
+          "type": "array",
+          "uniqueItems": true,
+          "items": { "type": "string", "minLength": 1 }
+        },
+        "conflict_paths": {
+          "description": "Copies of artifacts that came with a workspace and of which this host had another version.",
+          "type": "array",
+          "uniqueItems": true,
+          "items": { "type": "string", "minLength": 1 }
+        },
+        "unpublished": {
+          "description": "Refs, settings and other parts of the repository that stay on this host, and paths of files in artifacts/ that were not renamed into place.",
+          "type": "array",
+          "uniqueItems": true,
+          "items": { "type": "string", "minLength": 1 }
+        }
+      }
+    },
     "DurabilityStatus": {
       "description": "What of a Space can be read on one host only.",
       "type": "object",
       "additionalProperties": false,
-      "required": ["workspaces", "unpublished_areas"],
+      "required": ["workspaces", "unpublished_areas", "shared"],
       "properties": {
         "workspaces": { "type": "array", "items": { "$ref": "#/$defs/WorkspaceDurability" } },
         "unpublished_areas": {
           "type": "array",
           "uniqueItems": true,
           "items": { "$ref": "#/$defs/UnpublishedArea" }
-        }
+        },
+        "shared": { "$ref": "#/$defs/SharedPublicationStatus" }
       }
     },
     "SpaceIpcResponse": {

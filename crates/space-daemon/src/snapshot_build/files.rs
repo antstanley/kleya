@@ -5,7 +5,7 @@
 
 use super::{
     stopped,
-    tree::{FileRead, FileToRead},
+    tree::{FileRead, FileSource, FileToRead},
 };
 use space_core::{
     chunker::next_cut,
@@ -29,6 +29,9 @@ const READ_AHEAD_BYTES: usize = 4 * CHUNK_MAX_BYTES;
 const _: () = assert!(READ_AHEAD_BYTES >= 2 * CHUNK_MAX_BYTES);
 const _: () = assert!(READ_AHEAD_BYTES < PACKLET_TARGET_BYTES);
 
+/// Mode of a file that is only in the snapshot.
+const MADE_FILE_MODE: u32 = 0o644;
+
 /// How a snapshot stores the content of a file, and its chunks if it has more than one.
 type Stored = (InodePayload, Option<Arc<Vec<ChunkRef>>>);
 
@@ -37,7 +40,7 @@ pub(super) struct FileReader {
     pub(super) vfs: Arc<SpaceVfs>,
     pub(super) workspace: WorkspaceName,
     pub(super) keys: Arc<SpaceDomainKeys>,
-    pub(super) pin: ExtentPin,
+    pub(super) pin: Arc<ExtentPin>,
     /// Digests that need no upload, because the snapshot may name them as they are.
     pub(super) carry: Option<Arc<BTreeSet<Blake3Digest>>>,
     /// Digests that are uploaded or on their way.
@@ -56,7 +59,9 @@ impl FileReader {
                 return Err(stopped());
             }
             read.push(self.read(file)?);
-            self.pin.release(file.inode.ino);
+            if let Some(ino) = file.ino() {
+                self.pin.release(ino);
+            }
         }
         if !self.builder.is_empty() {
             self.send()?;
@@ -66,13 +71,17 @@ impl FileReader {
     }
 
     fn read(&mut self, file: &FileToRead) -> Result<FileRead> {
-        if let Some(read) = self.read_extents(&file.inode, &file.extents)? {
+        let (inode, extents) = match &file.source {
+            FileSource::Extents { inode, extents } => (inode, extents),
+            FileSource::Made(content) => return self.read_made(content),
+        };
+        if let Some(read) = self.read_extents(inode, extents)? {
             return Ok(read);
         }
         // The volume was full, and what was kept for this snapshot is gone. Nobody can change
         // the file as it is now until it has been read.
         let vfs = Arc::clone(&self.vfs);
-        let held = Handle::current().block_on(vfs.hold_file(file.inode.ino))?;
+        let held = Handle::current().block_on(vfs.hold_file(inode.ino))?;
         let held = held.filter(|held| held.inode.has_extents);
         let read = match &held {
             Some(held) => self.read_extents(&held.inode, &held.extents)?,
@@ -84,6 +93,23 @@ impl FileReader {
                 "'{}' was replaced while the volume was full; the flush is repeated",
                 file.path
             ),
+        })
+    }
+
+    fn read_made(&mut self, content: &[u8]) -> Result<FileRead> {
+        // The name is not part of the content, but has to be a valid one.
+        let indexed = build_file_entry("file", MADE_FILE_MODE, 0, content)?;
+        for (digest, chunk) in &indexed.chunks {
+            self.offer(*digest, chunk)?;
+        }
+        Ok(FileRead {
+            ino: None,
+            mode: MADE_FILE_MODE,
+            size: indexed.entry.size,
+            mtime_ns: 0,
+            content_ns: 0,
+            payload: indexed.entry.payload,
+            manifest: indexed.manifest.map(|(_, chunks)| Arc::new(chunks)),
         })
     }
 
@@ -99,7 +125,7 @@ impl FileReader {
             self.read_large(inode, extents)?
         };
         Ok(content.map(|(payload, manifest)| FileRead {
-            ino: inode.ino,
+            ino: Some(inode.ino),
             mode: inode.mode & MODE_MASK,
             size: inode.size,
             mtime_ns: inode.mtime_ns,

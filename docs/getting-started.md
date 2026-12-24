@@ -291,7 +291,7 @@ kleya space unmount work
 kleya terminate dev
 ```
 
-`kleya terminate` unmounts the Spaces on the Node first, which stores the edits in their workspaces. Commits are [not uploaded](spaces.md#what-stays-on-a-host), so push them before. If a Space does not confirm that its edits are stored, the command keeps the Node and asks, also with `--yes`.
+`kleya terminate` unmounts the Spaces on the Node first, which stores the edits in their workspaces and the commits made there. Stashes, tags and `shared/` [stay on the Node](spaces.md#what-stays-on-a-host) and are lost. If a Space does not confirm that its edits are stored, the command keeps the Node and asks, also with `--yes`.
 
 ## 6. Update Kleya
 

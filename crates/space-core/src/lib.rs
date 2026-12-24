@@ -29,6 +29,7 @@ pub mod packlet;
 pub mod ports;
 pub mod progress;
 pub mod record_time;
+pub mod shared;
 pub mod slices;
 pub mod vcs;
 

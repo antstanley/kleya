@@ -567,7 +567,7 @@ impl Planner<'_> {
             plan.epoch,
             1,
             Some(*base),
-            tree.root_tree,
+            tree.roots,
             created_at,
             lock.member,
             Some(lock.grant.clone()),

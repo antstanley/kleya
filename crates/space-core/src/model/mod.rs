@@ -19,7 +19,8 @@ pub use access_search::{
     UnprovenWriter,
 };
 pub use durability::{
-    DurabilityStatus, LocalStoreRecord, UnpublishedArea, WorkspaceDurability, WorkspaceFlushState,
+    DurabilityStatus, LocalStoreRecord, SharedPublicationScope, SharedPublicationState,
+    SharedPublicationStatus, UnpublishedArea, WorkspaceDurability, WorkspaceFlushState,
     WorkspaceLeaseState, LOCAL_STORE_RECORD_FILE,
 };
 pub use hydration::{

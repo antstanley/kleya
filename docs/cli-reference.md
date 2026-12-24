@@ -159,7 +159,7 @@ Asks on stderr, unmounts the Spaces on the Node, terminates it through the compu
 | `--yes` | Off | Do not ask whether to terminate this Node |
 | `--discard-unflushed` | Off | Terminate even if edits on the Node may not be stored |
 
-Data in `repo/`, `artifacts/` and `shared/`, apart from `shared/claims/`, is [never uploaded](spaces.md#what-stays-on-a-host). `kleya` names it on stderr and goes on, so push your commits first.
+Commits and artifacts are stored with the workspaces that the Node holds. What [stays on the Node](spaces.md#what-stays-on-a-host), such as stashes, tags and the files in `shared/` outside `shared/claims/`, is lost. `kleya` names it on stderr and goes on.
 
 If a Space does not confirm within 35 seconds that its edits are stored, `kleya` names it with the reason and asks a second time, also with `--yes`. This includes a Space whose daemon crashed or was restarted with unstored edits: attach it again, and then unmount it. It also includes a Space with edits in [quarantine](spaces.md#epoch-fencing-exitcode75--wsquarantine), which only the Node can show: copy what you need first. A Node that is offline or revoked cannot confirm anything, so every Space configured on this host is then named. No answer within 60 seconds means no.
 
@@ -415,11 +415,21 @@ One line for each workspace has its `state`, `unflushed_files`, `unflushed_bytes
 | `fenced` | Another host has taken the workspace. Edits that were not stored are in quarantine |
 | `suspended` | Edits wait for a new grant. Mount the Space again |
 
-A `pending` workspace with no unflushed files has only deletions, renames or changed modes. `unpublished=` lists the directories with data that only this host can show: those that are never uploaded, and `ws/.quarantine/`. `store=retained` means that the Space is not attached and its local store is kept, and `unflushed_edits=possible` that this may have edits that are stored nowhere else or are in quarantine.
+A `pending` workspace with no unflushed files has only deletions, renames or changed modes. `unpublished=` lists the directories with data that only this host can show: `repo/`, `artifacts/`, `shared/` or `ws/.quarantine/`. `store=retained` means that the Space is not attached and its local store is kept, and `unflushed_edits=possible` that this may have edits that are stored nowhere else or are in quarantine.
+
+If there is something to say about `repo/` and `artifacts/`, a line starting with `shared` follows:
+
+| Field | Meaning |
+|---|---|
+| `state` | `clean`, `pending`, `publishing` or `failing`: whether [commits and artifacts](spaces.md#commits-of-other-hosts) wait to be stored with a workspace |
+| `last_published`, `last_applied` | When this host last stored its own, and last had everything of the others |
+| `diverged_refs`, `conflict_paths` | Copies of branches and artifacts that differed when a workspace came to this host. Delete them once you have merged them |
+| `local_only` | What stays on this host, such as `refs/tags/v1`, `config remote.origin.url` or `artifacts/report.txt`, if that file was not renamed into place |
+| `last_error` | Why something is not stored, or a contribution of another host not shown |
 
 If the daemon runs, a line for each connected host and for S3 shows how file contents are read from it: `source`, `site`, `strategy`, `inflight`, `hits`, `misses`, `failures`, `hedge_wins`, and `p50_ms` and `p95_ms` once 8 recent requests have been measured. The last line has the `site` of this host, `policy_blocked_reads`, and the use, limit, evictions and uncached chunks of the chunk cache.
 
-`--json` emits `JsonData`: `space_name`, `space_id`, `daemon_running`, `mounted`, `mountpoint`, `leased_workspaces`, `online_peers`, `store_retained`, `store_flushed` (`null` if no store is kept), `durability` (`workspaces` and `unpublished_areas`, or `null` if they cannot be read without the key), and `hydration` (`site`, `sources`, `policy_blocked_reads` and `cache`, or `null` if the daemon does not run or has had no grant).
+`--json` emits `JsonData`: `space_name`, `space_id`, `daemon_running`, `mounted`, `mountpoint`, `leased_workspaces`, `online_peers`, `store_retained`, `store_flushed` (`null` if no store is kept), `durability` (`workspaces`, `unpublished_areas` and `shared`, or `null` if they cannot be read without the key), and `hydration` (`site`, `sources`, `policy_blocked_reads` and `cache`, or `null` if the daemon does not run or has had no grant).
 
 ### `kleya space ws`
 
@@ -432,7 +442,7 @@ kleya space ws list <NAME> [--json]
 
 - `attach`: creates or leases `<WS>` (`--lease-mode` defaults to the mode with which the Space was last mounted or attached on this host, or else `strict`; pass `--takeover` to bump epoch and fence a dead/stale holder).
 - `flush`: waits until every edit made so far is in the bucket. Edits are also [stored in the background](spaces.md#when-edits-are-stored), so this is only needed to be certain. If you interrupt it, it exits `130` and the flush goes on. Exits `74` if the edits cannot be stored, and `75` if another host has taken the workspace.
-- `release`: makes the workspace read-only, flushes its edits and releases the S3 lease. If it fails, the workspace is writable again and still held. Warns if `repo/` has local changes, because a host that attaches the workspace does not get commits made here.
+- `release`: makes the workspace read-only, flushes its edits and releases the S3 lease. If it fails, the workspace is writable again and still held. Commits made here go with it, and the release fails if they cannot be stored. Names what a host that attaches the workspace does not get, such as a stash.
 - `list --json`: emits `JsonList` of `{"workspace": "<ws>"}`.
 
 ### `kleya space attach`
@@ -471,7 +481,7 @@ kleya space artifact get <NAME> <KEY> <DEST>
 ```
 
 - `publish` copies `<FILE>` to `<mountpoint>/artifacts/<KEY>`, where it appears once it is complete. `--key` defaults to the basename of `<FILE>` and can contain directories. An existing artifact is replaced as a whole, and programs that are reading it can finish. `publish` exits `74` if `<FILE>` changes while it is copied. A key that names a directory, begins with `.ws/` or leads out of `artifacts/` is refused with status `2`.
-- `list` prints the keys of all [published](spaces.md#artifacts-and-shared) files, including those in directories. `--json` emits `JsonList` of `{"key": "..."}`. Files that were written directly to their path are not published, and are mentioned on stderr only.
+- `list` prints the keys of all [published](spaces.md#artifacts-and-shared) files, including those in directories. Artifacts of other hosts are below `.ws/<ws>/`. `--json` emits `JsonList` of `{"key": "..."}`. Files that were written directly to their path are not published, and are mentioned on stderr only.
 - `get` copies an artifact to the file `<DEST>`, which it replaces as a whole. A pipe or device is written directly.
 
 Ctrl-C and `SIGTERM` end `publish` and `get` with status `130` and leave everything as it was, apart from what a pipe or device has received. If `kleya-spaced` does not answer, the command says after 20 seconds that a hidden file can be left. A later `publish` removes one in `artifacts/`. On Linux, the process can then stay until the kernel gives up what it still wants to store. If you no longer need the unflushed data, repeat `sudo umount -f MOUNTPOINT` until the process has ended.

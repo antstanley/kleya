@@ -4,21 +4,21 @@
 //! The record is written in the same transaction as the change to a tree or mark that it belongs
 //! to. A crash therefore leaves what the daemon itself would go on with.
 
-use super::{state::AttachedSpace, ActiveLease};
-use crate::limits::FLUSH_ERROR_CHARS_MAX;
+use super::{contribute::ApplyReport, state::AttachedSpace, ActiveLease};
+use crate::{contributions::Copies, limits::FLUSH_ERROR_CHARS_MAX};
 use serde::{Deserialize, Serialize};
 use space_core::{
     leases::HeldLease,
     model::{
-        Blake3Digest, DurabilityStatus, LeaseMode, WorkspaceDurability, WorkspaceFlushState,
-        WorkspaceName,
+        Blake3Digest, DurabilityStatus, LeaseMode, SharedPublicationScope, SharedPublicationState,
+        SharedPublicationStatus, WorkspaceDurability, WorkspaceFlushState, WorkspaceName,
     },
     ports::Moment,
     slices::SpaceIgnore,
     Result, SpaceError,
 };
 use space_nfs::{
-    storage::{EditMark, Room, StoreTx},
+    storage::{EditLedger, EditMark, Room, StoreTx},
     EncryptedLocalStore, SpaceVfs,
 };
 use std::{
@@ -56,8 +56,9 @@ struct StoredLease {
     mode: LeaseMode,
     seq: u64,
     confirmed: Blake3Digest,
-    confirmed_tree: Option<Blake3Digest>,
+    confirmed_roots: Option<space_core::crypto::SnapshotRoots>,
     last_flush_at: Option<u64>,
+    last_contributed_at: Option<u64>,
 }
 
 #[derive(Default, Serialize, Deserialize)]
@@ -142,7 +143,9 @@ pub(super) fn restore(store: &EncryptedLocalStore) -> Result<RestoredAttachment>
             seq: lease.seq,
             confirmed: lease.confirmed,
             checked: Moment::LONG_AGO,
-            confirmed_tree: lease.confirmed_tree,
+            confirmed_roots: lease.confirmed_roots,
+            contribution_error: None,
+            last_contributed_at: lease.last_contributed_at,
             last_flush_at: lease.last_flush_at,
             last_error: None,
             is_superseded: false,
@@ -196,8 +199,9 @@ impl AttachedSpace {
                 mode: active.mode,
                 seq: active.seq,
                 confirmed: active.confirmed,
-                confirmed_tree: active.confirmed_tree,
+                confirmed_roots: active.confirmed_roots,
                 last_flush_at: active.last_flush_at,
+                last_contributed_at: active.last_contributed_at,
             };
             (workspace.clone(), stored)
         });
@@ -239,12 +243,14 @@ impl AttachedSpace {
     }
 
     /// What of the Space exists on this host only.
-    pub(super) fn durability(&self, flushing: &BTreeSet<WorkspaceName>) -> Result<Durability> {
-        Durability::read(
-            &self.vfs,
-            &self.leases,
-            &self.fenced,
-            |workspace, active| {
+    pub(super) fn durability(
+        &self,
+        flushing: &BTreeSet<WorkspaceName>,
+        applied: &ApplyReport,
+    ) -> Result<Durability> {
+        let (vfs, leases, fenced) = (&self.vfs, &self.leases, &self.fenced);
+        let mut durability =
+            Durability::read(vfs, leases, fenced, applied, |workspace, active| {
                 if flushing.contains(workspace) {
                     WorkspaceFlushState::Flushing
                 } else if active.last_error.is_some() {
@@ -252,8 +258,13 @@ impl AttachedSpace {
                 } else {
                     WorkspaceFlushState::Pending
                 }
-            },
-        )
+            })?;
+        let shared = &mut durability.status.shared;
+        let is_flushing = self.contributor().is_some_and(|it| flushing.contains(it));
+        if shared.is_pending() && is_flushing {
+            shared.state = SharedPublicationState::Publishing;
+        }
+        Ok(durability)
     }
 }
 
@@ -271,6 +282,7 @@ impl Durability {
         vfs: &SpaceVfs,
         leases: &BTreeMap<WorkspaceName, ActiveLease>,
         fenced: &BTreeMap<WorkspaceName, Fence>,
+        applied: &ApplyReport,
         waiting: impl Fn(&WorkspaceName, &ActiveLease) -> WorkspaceFlushState,
     ) -> Result<Self> {
         let edits = vfs.store().edits()?;
@@ -313,7 +325,8 @@ impl Durability {
         }));
         let status = DurabilityStatus {
             workspaces,
-            unpublished_areas: edits.unpublished().iter().copied().collect(),
+            unpublished_areas: edits.unpublished().into_iter().collect(),
+            shared: shared_status(vfs, &edits, leases, applied)?,
         };
         let must_retain = !leases.is_empty()
             || edits.unflushed().next().is_some()
@@ -327,13 +340,45 @@ impl Durability {
     }
 }
 
+/// What has become of changes in the shared areas.
+fn shared_status(
+    vfs: &SpaceVfs,
+    edits: &EditLedger,
+    leases: &BTreeMap<WorkspaceName, ActiveLease>,
+    applied: &ApplyReport,
+) -> Result<SharedPublicationStatus> {
+    let held = || leases.iter().filter(|(_, active)| !active.is_superseded);
+    // Without a workspace, nothing of this host is published.
+    let is_waiting = held().next().is_some() && edits.has_uncontributed()
+        || held().any(|(workspace, _)| edits.is_behind(workspace));
+    let failure = held().find_map(|(_, active)| active.contribution_error.as_deref());
+    let last_error = failure.or_else(|| applied.error());
+    let copies = Copies::read(vfs)?;
+    Ok(SharedPublicationStatus {
+        state: match (is_waiting, failure) {
+            (false, _) => SharedPublicationState::Clean,
+            (true, None) => SharedPublicationState::Pending,
+            (true, Some(_)) => SharedPublicationState::Failing,
+        },
+        scope: SharedPublicationScope::Contribution,
+        last_published_at: held()
+            .filter_map(|(_, active)| active.last_contributed_at)
+            .max(),
+        last_applied_at: applied.last_applied_at,
+        last_error: last_error.map(bounded_text),
+        diverged_refs: copies.refs.into_iter().collect(),
+        conflict_paths: copies.paths.into_iter().collect(),
+        unpublished: edits.left_out().iter().cloned().collect(),
+    })
+}
+
 /// The text of `err` for a status, of bounded length.
 pub(super) fn error_text(err: &SpaceError) -> String {
-    let mut text: String = err
-        .to_string()
-        .chars()
-        .take(FLUSH_ERROR_CHARS_MAX)
-        .collect();
+    bounded_text(&err.to_string())
+}
+
+fn bounded_text(text: &str) -> String {
+    let mut text: String = text.chars().take(FLUSH_ERROR_CHARS_MAX).collect();
     if text.is_empty() {
         text.push_str("unknown error");
     }

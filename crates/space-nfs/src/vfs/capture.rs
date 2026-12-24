@@ -30,17 +30,23 @@ pub struct HeldFile {
 }
 
 impl SpaceVfs {
-    /// Begin a snapshot of `workspace`, and note that it contains every edit so far.
-    pub fn begin_capture(&self, workspace: &WorkspaceName) -> Result<Capture> {
+    /// Begin a snapshot of `workspace`, and note that it contains every edit so far, also those of
+    /// the shared areas if it is `with_areas`.
+    pub fn begin_capture(&self, workspace: &WorkspaceName, with_areas: bool) -> Result<Capture> {
         let _guard = self.no_mutation()?;
         let mut tx = self.store.begin(Room::Reserve)?;
         let until_ns = self.store.next_monotonic_ns();
-        tx.update_edits(|edits| edits.capture(workspace))?;
+        tx.update_edits(|edits| {
+            if with_areas {
+                edits.capture_areas(workspace, until_ns);
+            }
+            edits.capture(workspace) || with_areas
+        })?;
         // Writers do not wait for the disk here. The daemon makes this and every edit in the
         // snapshot durable before a lease names the snapshot.
         tx.commit_unsynced()?;
         let (view, pin) = self.store.pinned_view()?;
-        self.edit_clock.forget(workspace);
+        self.edit_clock.forget(workspace, with_areas);
         Ok(Capture {
             until_ns,
             view,

@@ -55,7 +55,7 @@ kleya space daemon stop <name> [--force]
 
 **`ws flush`** has the kernel write back the mount within `OS_UNMOUNT_TIMEOUT_SECONDS`, as an unmount does, waits for a flush that is under way, and returns once every edit made before the command is stored and confirmed. It waits neither for the gap between flushes nor after a failure. An interrupt ends the wait of the command with exit `130`, and the flush goes on. `kleya-spaced` flushes a workspace by itself soon after each edit (see [Flush](03-sparse-storage-and-s3.md#flush)), so the command is for a caller who needs to know that everything is stored.
 
-**`ws release`** warns when `repo/` is unpublished, because another host that attaches the workspace will not have its local commits.
+**`ws release`** stores the workspace with its [contribution](02-namespace-and-vcs.md#contributions) first, and fails if it cannot. It then warns if `repo/` is still unpublished, and names what the next host will not have, such as a stash.
 
 **`status`** shows each workspace that the host holds, or held until it was fenced, with its state, its unflushed counts, its last flush by this host and the error of a failed one:
 
@@ -69,7 +69,13 @@ kleya space daemon stop <name> [--force]
 | `fenced` | Another host has taken the workspace, and every edit made here is in quarantine. It stays `fenced` until it is attached again |
 | `suspended` | Edits wait for a grant |
 
-A `clean` workspace shows an error too if the last heartbeat could not accept its lease. The command also lists the unpublished areas, and `ws/.quarantine/` if edits are in quarantine. If the Space is not attached, it reports a retained store and, from `store.json`, whether that may hold unflushed edits. This needs no running daemon.
+A `clean` workspace shows an error too if the last heartbeat could not accept its lease. The command also lists the unpublished areas, and `ws/.quarantine/` if edits are in quarantine. If there is something to say about `repo/` and `artifacts/`, a line follows:
+
+```text
+shared state=<state> last_published=<time> last_applied=<time> diverged_refs=<refs> conflict_paths=<paths> local_only=<names> last_error=<error>
+```
+
+`clean`, `pending`, `publishing` and `failing` have the meaning that they have for a workspace. While no workspace is held, nothing waits to be published and the state is `clean`; the unpublished areas tell what only this host has. If the Space is not attached, it reports a retained store and, from `store.json`, whether that may hold unflushed edits. This needs no running daemon.
 
 Then it prints one line for each source of chunks with its site, strategy, running attempts, hits, misses, failures, hedge wins and latency, and one with the site of the host, the reads that a rule has blocked, and the state of the chunk cache. `--json` has the same as `hydration` ([`HydrationStatus`](canonical-types.schema.json)), which is `null` if the daemon does not run or has had no grant since it started. A suspended Space has no sources.
 

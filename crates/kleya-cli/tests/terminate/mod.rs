@@ -34,7 +34,7 @@ const QUESTION: &str = "may not be stored and would be lost? [y/N]";
 /// What the Node does with a request to unmount one Space.
 #[derive(Debug, Clone)]
 enum Reply {
-    Space(SpaceIpcResponse),
+    Space(Box<SpaceIpcResponse>),
     Core(CoreErrorCode),
     Bus(BusErrorCode),
     /// A frame that breaks the protocol.
@@ -44,10 +44,10 @@ enum Reply {
 }
 
 fn busy() -> Reply {
-    Reply::Space(SpaceIpcResponse::Error {
+    Reply::Space(Box::new(SpaceIpcResponse::Error {
         code: SpaceIpcErrorCode::Io,
         reason: "the mountpoint is busy".into(),
-    })
+    }))
 }
 
 fn unmounted(store_retained: bool, durability: Option<DurabilityStatus>) -> SpaceIpcResponse {
@@ -217,7 +217,7 @@ fn answer(request: BusRequest, node: &Mutex<Node>) -> Option<BusResponse> {
     node.asked.push((instance.clone(), force));
     let replies = node.replies.get_mut(&instance).unwrap();
     let reply = replies.pop_front();
-    let frame = match reply.unwrap_or_else(|| Reply::Space(unmounted(false, None))) {
+    let frame = match reply.unwrap_or_else(|| Reply::Space(Box::new(unmounted(false, None)))) {
         Reply::Space(response) => CoreFrame::CapabilityControlReply {
             payload_b64: B64.encode(serde_json::to_vec(&response).unwrap()),
         },
@@ -639,10 +639,10 @@ async fn cap_disable_keeps_a_space_registered_that_refuses_to_unmount() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_reason_of_a_space_cannot_change_what_the_question_says() {
     let hostile = || {
-        Reply::Space(SpaceIpcResponse::Error {
+        Reply::Space(Box::new(SpaceIpcResponse::Error {
             code: SpaceIpcErrorCode::Io,
             reason: super::display_text::hostile(),
-        })
+        }))
     };
     let lab = Lab::new(&[("alpha", &[hostile(), hostile()])]);
     let mut command = OnTerminal::start(lab.terminate(&["--yes"]), "");
@@ -659,10 +659,10 @@ async fn a_reason_of_a_space_cannot_change_what_the_question_says() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_invalid_reply_of_a_space_confirms_nothing() {
     let invalid = || {
-        Reply::Space(SpaceIpcResponse::Error {
+        Reply::Space(Box::new(SpaceIpcResponse::Error {
             code: SpaceIpcErrorCode::Io,
             reason: String::new(),
-        })
+        }))
     };
     let lab = Lab::new(&[("alpha", &[invalid(), invalid()])]);
     let result = output(lab.terminate(&["--yes"])).await;
@@ -690,8 +690,12 @@ async fn edits_in_quarantine_keep_the_node() {
     let quarantined = DurabilityStatus {
         workspaces: Vec::new(),
         unpublished_areas: vec![UnpublishedArea::Quarantine],
+        ..DurabilityStatus::default()
     };
-    let lab = Lab::new(&[("docs", &[Reply::Space(unmounted(true, Some(quarantined)))])]);
+    let lab = Lab::new(&[(
+        "docs",
+        &[Reply::Space(Box::new(unmounted(true, Some(quarantined))))],
+    )]);
     let run = output(lab.terminate(&["--yes"])).await;
     let said = String::from_utf8(run.stderr).unwrap();
     assert_eq!(run.status.code(), Some(10), "{said}");
@@ -707,6 +711,7 @@ async fn unpublished_data_is_named_and_does_not_keep_the_node() {
     let unpublished = DurabilityStatus {
         workspaces: Vec::new(),
         unpublished_areas: areas,
+        ..DurabilityStatus::default()
     };
     for (durability, says) in [
         (
@@ -716,7 +721,10 @@ async fn unpublished_data_is_named_and_does_not_keep_the_node() {
         ),
         (None, "it may have data that was never uploaded"),
     ] {
-        let lab = Lab::new(&[("docs", &[Reply::Space(unmounted(true, durability))])]);
+        let lab = Lab::new(&[(
+            "docs",
+            &[Reply::Space(Box::new(unmounted(true, durability)))],
+        )]);
         let run = output(lab.terminate(&["--yes"])).await;
         let said = String::from_utf8(run.stderr).unwrap();
         assert_eq!(run.status.code(), Some(0), "{said}");

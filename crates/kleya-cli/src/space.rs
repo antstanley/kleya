@@ -1120,7 +1120,7 @@ pub(crate) async fn unmount_remote_space(
 #[derive(Debug, Clone, PartialEq)]
 enum NodeAnswer {
     /// The Space itself answered.
-    Space(SpaceIpcResponse),
+    Space(Box<SpaceIpcResponse>),
     /// The Node does not run this Space.
     NotAttached,
     Failed {
@@ -1161,7 +1161,7 @@ async fn ask_space_on_node(
 fn read_node_answer(frame: CoreFrame) -> NodeAnswer {
     let reason = match frame {
         CoreFrame::CapabilityControlReply { payload_b64 } => match read_space_reply(&payload_b64) {
-            Ok(answer) => return NodeAnswer::Space(answer),
+            Ok(answer) => return NodeAnswer::Space(Box::new(answer)),
             Err(_) => "the answer cannot be read".to_owned(),
         },
         CoreFrame::Error {
@@ -1180,23 +1180,25 @@ fn read_node_answer(frame: CoreFrame) -> NodeAnswer {
 /// Only `unmounted` from the Space, without unflushed edits, confirms anything.
 fn read_unmount_answer(answer: NodeAnswer) -> RemoteUnmount {
     let reason = match answer {
-        NodeAnswer::Space(SpaceIpcResponse::Unmounted {
-            store_retained,
-            durability,
-        }) => match unmount::Kept::new(store_retained, durability) {
-            None => return RemoteUnmount::Confirmed { left: None },
-            Some(kept) if kept.has_every_edit_stored() => {
-                let left = Some(kept.to_string());
-                return RemoteUnmount::Confirmed { left };
-            }
-            Some(kept) => kept.to_string(),
+        NodeAnswer::Space(answer) => match *answer {
+            SpaceIpcResponse::Unmounted {
+                store_retained,
+                durability,
+            } => match unmount::Kept::new(store_retained, durability) {
+                None => return RemoteUnmount::Confirmed { left: None },
+                Some(kept) if kept.has_every_edit_stored() => {
+                    let left = Some(kept.to_string());
+                    return RemoteUnmount::Confirmed { left };
+                }
+                Some(kept) => kept.to_string(),
+            },
+            SpaceIpcResponse::Error { reason, .. } => reason,
+            _ => "the answer cannot be read".to_owned(),
         },
         NodeAnswer::NotAttached => return RemoteUnmount::NotAttached,
         NodeAnswer::Failed { reason, reachable } => {
             return RemoteUnmount::Unconfirmed { reason, reachable };
         }
-        NodeAnswer::Space(SpaceIpcResponse::Error { reason, .. }) => reason,
-        NodeAnswer::Space(_) => "the answer cannot be read".to_owned(),
     };
     RemoteUnmount::Unconfirmed {
         reason,
@@ -1731,12 +1733,13 @@ mod tests {
         DurabilityStatus {
             workspaces: vec![workspace],
             unpublished_areas: vec![UnpublishedArea::Repo],
+            shared: space_core::model::SharedPublicationStatus::default(),
         }
     }
 
     #[test]
     fn an_unmount_is_confirmed_only_if_every_edit_is_stored() {
-        let read = |answer| read_unmount_answer(NodeAnswer::Space(answer));
+        let read = |answer| read_unmount_answer(NodeAnswer::Space(Box::new(answer)));
         let all = read(unmounted(false, Some(DurabilityStatus::default())));
         assert_eq!(all, RemoteUnmount::Confirmed { left: None });
 

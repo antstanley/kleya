@@ -33,7 +33,7 @@ impl Host {
     }
 
     /// Rename a file. The paths are those below the mountpoint.
-    async fn move_out(&self, from: &str, to: &str) {
+    pub(super) async fn move_out(&self, from: &str, to: &str) {
         let vfs = self.daemon().daemon().vfs().await.unwrap();
         let place = |path: &str| {
             let (dir, name) = path.rsplit_once('/').unwrap();
@@ -63,7 +63,17 @@ async fn a_file_that_leaves_the_snapshots_keeps_its_content() {
         .iter()
         .map(|(name, bytes)| (name.as_str(), bytes.as_slice()))
         .collect();
-    let (lab, mut host) = host_with_remote(0xD1, &named).await;
+    let is_artifact = |name: &str| name == "4.bin";
+    let first: Vec<_> = named
+        .iter()
+        .filter(|(name, _)| !is_artifact(name))
+        .copied()
+        .collect();
+    let (lab, mut host) = host_with_remote(0xD1, &first).await;
+    // This one stays in the bucket, so it has a packlet of its own.
+    host.write("agent-1/4.bin", &entries[3].1).await;
+    host.flush().await.unwrap();
+    host.rehydrate().await;
     assert_eq!(host.attach(&second(), false).await, SpaceIpcResponse::Ok);
     host.write("agent-1/target/x", b"x").await;
     host.write("agent-2/target/x", b"x").await;
@@ -95,8 +105,10 @@ async fn a_file_that_leaves_the_snapshots_keeps_its_content() {
     host.flush().await.unwrap();
     lab.clock.advance(2 * DAY);
     lab.gc().await.unwrap();
-    for (_, bytes) in &entries {
-        assert!(!is_in_bucket(&lab, bytes).await);
+    for ((_, bytes), path) in entries.iter().zip(places) {
+        // Artifacts go into the next snapshot.
+        let is_contributed = path.starts_with("artifacts/");
+        assert_eq!(is_in_bucket(&lab, bytes).await, is_contributed, "{path}");
     }
     host.crash().await;
     host.start().await;

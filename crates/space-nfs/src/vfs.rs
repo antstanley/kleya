@@ -4,6 +4,7 @@
 mod artifacts;
 mod capture;
 mod claims;
+mod contributed;
 mod edit_times;
 mod keep;
 mod links;
@@ -13,6 +14,7 @@ mod reclaim;
 
 pub use {
     capture::{Capture, HeldFile},
+    contributed::{NewObject, SharedChange},
     edit_times::EditTimes,
     keep::{Kept, RemoteFile},
     marks::UnflushedContent,
@@ -50,7 +52,7 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     sync::{
         atomic::{AtomicBool, Ordering},
-        Arc, PoisonError, RwLock,
+        Arc, Mutex, PoisonError, RwLock,
     },
 };
 use tokio::sync::watch;
@@ -237,6 +239,8 @@ pub struct SpaceVfs {
     meta_lock: MetaLock,
     edit_clock: edit_times::EditClock,
     reclaim: reclaim::Reclaim,
+    /// Git packs that come from other hosts, so that writing them is no edit.
+    foreign_packs: Mutex<BTreeSet<String>>,
 }
 
 impl SpaceVfs {
@@ -271,6 +275,7 @@ impl SpaceVfs {
             meta_lock,
             edit_clock: edit_times::EditClock::default(),
             reclaim: reclaim::Reclaim::default(),
+            foreign_packs: Mutex::default(),
         };
         vfs.ensure_skeleton()?;
         vfs.uncover_local_claims()?;
@@ -714,6 +719,7 @@ impl SpaceVfs {
         match route_path(rel_path, &ignore) {
             SliceRoute::ForbiddenRepoRoot => Err(NfsStat3::Acces),
             SliceRoute::QuarantineReadOnly
+            | SliceRoute::ContributionReadOnly
             | SliceRoute::RootVirtual
             | SliceRoute::Coord {
                 read_only_virtual: true,
@@ -820,7 +826,12 @@ impl SpaceVfs {
         let writable = self.check_names(&names, WriteKind::Permission).is_ok()
             || matches!(
                 names[0].as_str(),
-                "" | "repo" | "ws" | "repo/.git" | "repo/.jj" | "repo/.jj/repo"
+                "" | "repo"
+                    | "ws"
+                    | "repo/.git"
+                    | "repo/.git/worktrees"
+                    | "repo/.jj"
+                    | "repo/.jj/repo"
             );
         let allowed = if writable {
             access3::ALL_RW
@@ -1389,24 +1400,22 @@ impl SpaceVfs {
         let pre_wcc = current.to_fattr3().to_wcc_attr();
         let now = self.store.next_monotonic_ns();
 
-        if let Some(mode) = sattr.mode {
-            current.mode = mode & MODE_MASK;
-        }
         if let Some(new_size) = sattr.size {
             Self::cut_extents(&mut tx, &current, new_size).map_err(|stat| (stat, err_wcc))?;
             current.size = new_size;
             current.change_content(now);
             current.mtime_ns = now;
         }
-        if let Some(at) = sattr.atime {
-            current.atime_ns = at.map_or(now, crate::proto::NfsTime3::to_nanos);
-        }
-        if let Some(mt) = sattr.mtime {
-            current.mtime_ns = mt.map_or(now, crate::proto::NfsTime3::to_nanos);
-        }
-        current.ctime_ns = now;
+        current.set_mode_and_times(&sattr, now);
         tx.put_inode(&current)
-            .and_then(|()| self.commit_edit(tx, &names))
+            .and_then(|()| {
+                if sattr.is_edit() {
+                    self.commit_edit(tx, &names)
+                } else {
+                    // The server waits for the disk if it has to, as after an edit.
+                    tx.commit_unsynced().map(drop)
+                }
+            })
             .map_err(|err| (change_failed(&err), err_wcc))?;
         Ok(WccData {
             before: Some(pre_wcc),
@@ -1899,7 +1908,8 @@ impl SpaceVfs {
             return Err((NfsStat3::IsDir, err_wcc));
         }
         // The name that a client keeps for a program goes when the program closes the file.
-        if child.artifact_published && !is_removed(name) {
+        let is_kept = !is_removed(name) && !contributed::is_in_conflict_copy(&target_rel);
+        if child.artifact_published && is_kept {
             return Err((NfsStat3::RoFs, err_wcc));
         }
         entries.remove(name);

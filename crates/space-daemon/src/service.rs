@@ -8,6 +8,7 @@ use crate::{
     bus::{query_host, query_host_endpoint, KleyadSockets},
     claims::Claims,
     content::ContentStore,
+    contributions::reader::RepoReader,
     hydrate::PackletIndex,
     lease_watch::LeaseWatch,
     limits::{
@@ -33,7 +34,7 @@ use space_core::{
     crypto::{
         format_openssh_ed25519_pubkey, open_credentials, s3_keys, sign_commit_signing_cert,
         sign_commit_sshsig_and_attest, sign_peer_presence, AttachSubkeys, HybridSigningKeyPair,
-        MlKem768KeyPair, SpaceDomainKeys,
+        MlKem768KeyPair, SnapshotRoots, SpaceDomainKeys,
     },
     leases::HeldLease,
     model::{
@@ -143,6 +144,7 @@ pub(crate) async fn build_object_store(
 
 mod access;
 mod attach;
+mod contribute;
 mod durable;
 mod flush;
 mod flusher;
@@ -156,6 +158,7 @@ mod turns;
 
 use access::AccessAttempts;
 use attach::AttachRequest;
+use contribute::Contributions;
 use state::{not_attached, AttachedSpace, DaemonState, SpaceState};
 use teardown::Teardown;
 use turns::Flushes;
@@ -186,6 +189,9 @@ pub struct DaemonOptions {
     /// Whether workspaces are flushed without being asked to. A test that decides about each flush
     /// itself turns this off.
     pub flushes_in_background: bool,
+    /// Whether contributions of other hosts are looked for without being asked to. A test that
+    /// decides about each look calls [`SpaceDaemon::apply_contributions`].
+    pub follows_contributions: bool,
 }
 
 #[derive(Deserialize)]
@@ -236,8 +242,12 @@ struct ActiveLease {
     /// A moment at which the stored lease was this host's, or [`Moment::LONG_AGO`]. Heartbeats
     /// note later ones in the [`LeaseWatch`] only.
     checked: Moment,
-    /// Root of its tree. A flush of the same tree uploads nothing.
-    confirmed_tree: Option<Blake3Digest>,
+    /// Roots of its trees. A flush of the same trees uploads nothing.
+    confirmed_roots: Option<SnapshotRoots>,
+    /// Why its contribution is not the newest, if it is not.
+    contribution_error: Option<String>,
+    /// When this host last stored a snapshot of it with the newest contribution.
+    last_contributed_at: Option<u64>,
     /// When this host last confirmed a flush.
     last_flush_at: Option<u64>,
     /// Why the last flush failed, unless one has succeeded since.
@@ -328,6 +338,10 @@ pub struct SpaceDaemon {
     leases: Arc<LeaseWatch>,
     /// Survives re-attachment, so that commit signing always has a sample to estimate from.
     store_clock: Arc<StoreClock>,
+    /// What Git and `jj` have said about the repository.
+    repo_reader: Arc<RepoReader>,
+    /// What other hosts contribute. A pass over it comes before `state`, but not before a turn.
+    contributions: Contributions,
     /// Where the local store is or will be.
     store_dir: StoreDir,
     /// Flushes under way. Their turns come before `state`.
@@ -380,6 +394,8 @@ impl SpaceDaemon {
             hydrator,
             access,
             store_clock,
+            repo_reader: Arc::default(),
+            contributions: Contributions::default(),
             flushes: Flushes::default(),
             teardown: Mutex::new(()),
             state: Mutex::new(DaemonState::default()),
@@ -759,7 +775,10 @@ impl SpaceDaemon {
             SpaceState::Detached => return self.retained_status(),
         };
         let mut durability = match &state.space {
-            SpaceState::Attached(space) => Some(space.durability(&self.flushes.flushing())?),
+            SpaceState::Attached(space) => {
+                let applied = self.contributions.report().clone();
+                Some(space.durability(&self.flushes.flushing(), &applied)?)
+            }
             SpaceState::Suspended(space) => space.durability.clone(),
             SpaceState::Detached => None,
         };
@@ -852,6 +871,7 @@ impl SpaceDaemon {
         let mut attached = attached.await?;
         self.publish_peer_presence(&mut attached).await;
         drop(attached);
+        self.await_restored().await;
         self.flushes.wanted.notify_one();
         Ok(SpaceIpcResponse::Ok)
     }

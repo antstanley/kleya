@@ -1,0 +1,141 @@
+//! When contributions are applied, and with which workspace they are made.
+
+use super::*;
+
+const MAIN: &str = "git -C repo/.git rev-parse refs/remotes/space/agent-1/main";
+const COMMIT_TWO: &str = "cd ws/agent-1; echo two > two.txt; git add .; git commit -qm two";
+const HEAD: &str = "git -C ws/agent-1 rev-parse HEAD";
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_host_looks_by_itself_after_the_mount_and_an_announcement() {
+    if !can_mount() {
+        return;
+    }
+    let lab = Lab::new(0xD9);
+    let a = lab.host().await;
+    a.attach("agent-1", false).await;
+    a.sh(GIT_REPOSITORY).await;
+    a.publish("agent-1").await;
+    let first = a.sh(HEAD).await;
+    let b = lab.host_with(&[], true).await;
+    b.prints(MAIN, &first).await;
+    let since = Instant::now();
+    for host in [&a, &b] {
+        while host.daemon.daemon().mesh().online_peer_count().await != 1 {
+            assert!(since.elapsed() < STEP_LIMIT, "the hosts do not connect");
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    }
+    a.sh(COMMIT_TWO).await;
+    let second = a.sh(HEAD).await;
+    a.publish("agent-1").await;
+    b.prints(MAIN, &second).await;
+    a.stop().await;
+    b.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn branches_go_on_with_the_next_workspace_when_the_first_is_released() {
+    if !can_mount() {
+        return;
+    }
+    let lab = Lab::new(0xDA);
+    let (a, b) = (lab.host().await, lab.host().await);
+    a.attach("agent-1", false).await;
+    a.attach("agent-2", false).await;
+    a.sh(GIT_REPOSITORY).await;
+    a.sh("echo two > ws/agent-2/two.txt; echo built > artifacts/.part
+          mv artifacts/.part artifacts/report.txt")
+        .await;
+    for workspace in ["agent-1", "agent-2"] {
+        a.publish(workspace).await;
+    }
+    b.follow().await;
+    let refs = "git -C repo/.git for-each-ref --format='%(refname:lstrip=3)'; ls artifacts/.ws";
+    b.prints(refs, "agent-1/head\nagent-1/main\nagent-1").await;
+
+    a.release("agent-1").await;
+    a.sh("git -C repo/.git branch next main").await;
+    a.publish("agent-2").await;
+    b.follow().await;
+    // The released workspace still has what its last holder contributed with it.
+    let expected = "agent-1/head\nagent-1/main\nagent-2/main\nagent-2/next\nagent-1\nagent-2";
+    b.prints(refs, expected).await;
+    b.prints("cat artifacts/.ws/agent-2/report.txt", "built")
+        .await;
+    let (is_written, _) = b.try_sh("echo x > artifacts/.ws/agent-2/report.txt").await;
+    assert!(!is_written, "what others contribute is read-only");
+    a.stop().await;
+    b.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_ref_that_git_has_locked_is_left_for_the_next_look() {
+    if !can_mount() {
+        return;
+    }
+    let lab = Lab::new(0xDB);
+    let (a, b) = (lab.host().await, lab.host().await);
+    a.attach("agent-1", false).await;
+    a.sh(GIT_REPOSITORY).await;
+    let first = a.sh(HEAD).await;
+    a.publish("agent-1").await;
+    b.follow().await;
+    b.prints(MAIN, &first).await;
+    let lock = "repo/.git/refs/remotes/space/agent-1/main.lock";
+    b.sh(&format!("mkdir -p $(dirname {lock}); : > {lock}"))
+        .await;
+    a.sh(COMMIT_TWO).await;
+    a.publish("agent-1").await;
+    Box::pin(b.daemon.daemon().apply_contributions()).await;
+    let problem = b.shared().await.last_error.expect("a problem");
+    assert!(problem.contains("locked"), "{problem}");
+    b.prints(MAIN, &first).await;
+
+    // The next change of the lease is looked at without the wait after a failure.
+    b.sh(&format!("rm {lock}")).await;
+    a.sh("git -C repo/.git branch side main").await;
+    a.publish("agent-1").await;
+    b.follow().await;
+    b.prints(MAIN, &a.sh(HEAD).await).await;
+    a.stop().await;
+    b.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_large_object_holds_up_no_other_commit() {
+    if !can_mount() {
+        return;
+    }
+    let lab = Lab::new(0xDE);
+    let (a, b) = (lab.host().await, lab.host().await);
+    a.attach("agent-1", false).await;
+    a.sh(GIT_REPOSITORY).await;
+    a.publish("agent-1").await;
+    b.follow().await;
+    let first = a.sh(HEAD).await;
+    a.sh(COMMIT_TWO).await;
+    a.sh("git -C ws/agent-1 branch next").await;
+    let second = a.sh(HEAD).await;
+    let bytes = CONTRIBUTED_OBJECT_MEMORY_BYTES + 1;
+    a.sh(&format!(
+        "cd ws/agent-1; head -c {bytes} /dev/urandom > big; git add big; git commit -qm big"
+    ))
+    .await;
+    a.publish("agent-1").await;
+    let daemon = b.daemon.daemon();
+    Box::pin(daemon.apply_contributions()).await;
+    b.prints(&MAIN.replace("main", "next"), &second).await;
+    b.prints(MAIN, &first).await;
+    let problem = b.shared().await.last_error.expect("it is not complete");
+    assert!(problem.contains("still being fetched"), "{problem}");
+
+    Box::pin(daemon.fetch_large_objects()).await;
+    b.follow().await;
+    b.prints(MAIN, &a.sh(HEAD).await).await;
+    let read = "git -C repo/.git cat-file blob space/agent-1/main:big | git hash-object --stdin";
+    let sent = a.sh("git hash-object ws/agent-1/big").await;
+    b.prints(read, &sent).await;
+    a.stop().await;
+    b.stop().await;
+}

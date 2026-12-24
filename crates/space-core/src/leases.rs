@@ -20,8 +20,6 @@ use crate::{
     ports::{LeaseMarkStore, ObjectStore, PutCondition, StoredRecord},
     record_time::StoreTime,
 };
-use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
 
 mod held;
 
@@ -218,6 +216,26 @@ impl<'a> WorkspaceLeaseManager<'a> {
             self.marks.save(workspace, lease.mark())?;
         }
         Ok(accepted)
+    }
+
+    /// Fetch the lease that is stored at `key`, whatever its workspace is, and judge it like
+    /// [`WorkspaceLeaseManager::fetch`].
+    pub async fn fetch_at(&self, key: &str) -> Result<Option<AcceptedLease>> {
+        let Some(stored) = self.store.get_record(key).await? else {
+            return Ok(None);
+        };
+        let found = self.authority.lease(key, &stored)?;
+        let workspace = found.record().workspace.clone();
+        let mark = self.marks.mark(&workspace)?;
+        match self.authority.check_mark(&workspace, Some(found), mark) {
+            // The mark may be of a lease that was stored after this one was read.
+            Err(SpaceError::LeaseRolledBack { .. }) => self.fetch(&workspace).await,
+            Ok(Some(lease)) => {
+                self.marks.save(&workspace, lease.mark())?;
+                Ok(Some(lease))
+            }
+            other => other,
+        }
     }
 
     /// Check, before a flush uploads anything, that the stored lease is acceptable and is `held`
@@ -970,71 +988,4 @@ impl<'a> GitRefLockManager<'a> {
             acquired_at: lock.map(|lock| lock.acquired_at),
         })
     }
-}
-
-/// Offline Git ref transition recorded while partitioned from S3.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct OfflineGitRefTransition {
-    /// Full Git ref name (e.g. `"refs/heads/main"`).
-    pub ref_name: String,
-    /// Previous target OID (`None` when newly created).
-    pub old_oid: Option<String>,
-    /// New target OID produced offline.
-    pub new_oid: String,
-}
-
-/// Outcome of replaying one [`OfflineGitRefTransition`] against current remote refs.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum RefReplayOutcome {
-    /// Fast-forward / clean CAS update onto `ref_name`.
-    Updated {
-        /// Canonical ref updated.
-        ref_name: String,
-        /// Applied OID.
-        oid: String,
-    },
-    /// Remote `ref_name` moved away from `old_oid`; preserved locally at a diverged ref.
-    Diverged {
-        /// Original canonical ref left untouched.
-        original_ref: String,
-        /// Diverged ref path `refs/heads/space-diverged/<branch>-<endpoint_short>`.
-        diverged_ref: String,
-        /// Preserved offline OID.
-        oid: String,
-    },
-}
-
-/// Replay offline Git ref transitions against `remote_refs` via compare-and-swap,
-/// preserving divergent commits at `refs/heads/space-diverged/<branch>-<endpoint_short>`.
-#[must_use]
-pub fn replay_offline_git_refs(
-    remote_refs: &mut BTreeMap<String, String>,
-    transitions: &[OfflineGitRefTransition],
-    endpoint_id: &IrohEndpointId,
-) -> Vec<RefReplayOutcome> {
-    let short = endpoint_id.short_hex();
-    let mut outcomes = Vec::with_capacity(transitions.len());
-    for tx in transitions {
-        let current = remote_refs.get(&tx.ref_name).cloned();
-        if current == tx.old_oid {
-            remote_refs.insert(tx.ref_name.clone(), tx.new_oid.clone());
-            outcomes.push(RefReplayOutcome::Updated {
-                ref_name: tx.ref_name.clone(),
-                oid: tx.new_oid.clone(),
-            });
-        } else {
-            let branch = tx
-                .ref_name
-                .strip_prefix("refs/heads/")
-                .unwrap_or(&tx.ref_name);
-            let diverged_ref = format!("refs/heads/space-diverged/{branch}-{short}");
-            remote_refs.insert(diverged_ref.clone(), tx.new_oid.clone());
-            outcomes.push(RefReplayOutcome::Diverged {
-                original_ref: tx.ref_name.clone(),
-                diverged_ref,
-                oid: tx.new_oid.clone(),
-            });
-        }
-    }
-    outcomes
 }

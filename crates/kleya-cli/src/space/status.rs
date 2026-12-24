@@ -7,8 +7,9 @@ use kleya_ipc::spaces_state_dir;
 use space_core::{
     limits::IPC_VERSION_V1,
     model::{
-        DurabilityStatus, HydrationStatus, LocalStoreRecord, SpaceIpcRequest, SpaceIpcResponse,
-        SpaceName, UnpublishedArea, WorkspaceDurability, WorkspaceName,
+        DurabilityStatus, HydrationStatus, LocalStoreRecord, SharedPublicationStatus,
+        SpaceIpcRequest, SpaceIpcResponse, SpaceName, UnpublishedArea, WorkspaceDurability,
+        WorkspaceName,
     },
 };
 use std::io;
@@ -144,6 +145,9 @@ fn print_durability(durability: &DurabilityStatus) -> Result<()> {
         let areas: Vec<&str> = areas.map(|area| area.dir()).collect();
         output::line(format_args!("unpublished={}", areas.join(",")))?;
     }
+    if durability.shared != SharedPublicationStatus::default() {
+        output::line(shared_line(&durability.shared))?;
+    }
     Ok(())
 }
 
@@ -180,6 +184,31 @@ fn print_hydration(hydration: &HydrationStatus) -> Result<()> {
     ))
 }
 
+/// What has become of branches, commits and artifacts. Lists that are empty are left out.
+fn shared_line(status: &SharedPublicationStatus) -> String {
+    let time = |at: Option<u64>| at.map_or_else(|| "-".to_owned(), utc);
+    let mut line = format!(
+        "shared state={} last_published={} last_applied={}",
+        status.state,
+        time(status.last_published_at),
+        time(status.last_applied_at)
+    );
+    for (label, names) in [
+        ("diverged_refs", &status.diverged_refs),
+        ("conflict_paths", &status.conflict_paths),
+        ("local_only", &status.unpublished),
+    ] {
+        if !names.is_empty() {
+            line.extend([" ", label, "=", &names.join(",")]);
+        }
+    }
+    if let Some(error) = &status.last_error {
+        line.push_str(" last_error=");
+        line.push_str(error);
+    }
+    line
+}
+
 fn workspace_line(status: &WorkspaceDurability) -> String {
     let last_flush = status.last_flush_at.map_or_else(|| "-".to_owned(), utc);
     let error = status.last_error.as_deref();
@@ -191,8 +220,8 @@ fn workspace_line(status: &WorkspaceDurability) -> String {
     )
 }
 
-/// Say that local commits do not travel with a released workspace. That the daemon does not
-/// answer any more is no reason to fail, because the release is done.
+/// Say which parts of the repository do not travel with a released workspace. That the daemon does
+/// not answer any more is no reason to fail, because the release is done.
 pub(super) async fn warn_of_local_commits(space: &SpaceName, workspace: &WorkspaceName) {
     let request = SpaceIpcRequest::Status {
         ipc_version: IPC_VERSION_V1,
@@ -208,10 +237,19 @@ pub(super) async fn warn_of_local_commits(space: &SpaceName, workspace: &Workspa
         .unpublished_areas
         .contains(&UnpublishedArea::Repo)
     {
-        output::hint(format_args!(
-            "repo/ of space '{space}' has local changes that are not stored in the bucket; a host \
-             that attaches '{workspace}' will not have the commits made here"
-        ));
+        let local = &durability.shared.unpublished;
+        if local.is_empty() {
+            output::hint(format_args!(
+                "repo/ of space '{space}' has local changes that are not stored in the bucket; a \
+                 host that attaches '{workspace}' will not have the commits made here"
+            ));
+        } else {
+            output::hint(format_args!(
+                "these parts of repo/ of space '{space}' stay on this host, and a host that \
+                 attaches '{workspace}' will not have them: {}",
+                local.join(", ")
+            ));
+        }
     }
 }
 

@@ -3,9 +3,11 @@
 
 use crate::limits::SNAPSHOT_TREE_DEPTH_MAX;
 use space_core::{
+    artifacts::is_transient,
     limits::MODE_MASK,
     merkle::{hash_directory, hash_manifest},
     model::{Blake3Digest, ChunkRef, InodeEntry, InodePayload, WorkspaceName},
+    shared::{classify_repo_path, RepoPath},
     slices::{route_path, SliceRoute, SpaceIgnore},
     Result, SpaceError,
 };
@@ -19,6 +21,9 @@ use std::{
 };
 use tokio_util::sync::CancellationToken;
 
+const PLAIN_DIR_MODE: u32 = 0o755;
+const ARTIFACTS: &str = "artifacts/";
+
 /// What decides whether a file has to be read.
 #[derive(Clone)]
 pub(super) struct TreeRules {
@@ -31,17 +36,38 @@ pub(super) struct TreeRules {
     pub(super) stop: CancellationToken,
 }
 
-/// A file whose content is read from its extents.
+/// A file whose content is not known yet.
 pub(super) struct FileToRead {
     /// One of its names.
     pub(super) path: String,
-    pub(super) inode: StoredInode,
-    pub(super) extents: ExtentList,
+    pub(super) source: FileSource,
+}
+
+/// Where the content of a file is.
+pub(super) enum FileSource {
+    /// In the extents of a stored file.
+    Extents {
+        inode: Box<StoredInode>,
+        extents: ExtentList,
+    },
+    /// Here. No stored file has it.
+    Made(Vec<u8>),
+}
+
+impl FileToRead {
+    /// The stored file, if there is one.
+    pub(super) fn ino(&self) -> Option<u64> {
+        match &self.source {
+            FileSource::Extents { inode, .. } => Some(inode.ino),
+            FileSource::Made(_) => None,
+        }
+    }
 }
 
 /// What a file that was read consists of.
 pub(super) struct FileRead {
-    pub(super) ino: u64,
+    /// The stored file, if there is one.
+    pub(super) ino: Option<u64>,
     pub(super) mode: u32,
     pub(super) size: u64,
     pub(super) mtime_ns: u64,
@@ -52,7 +78,7 @@ pub(super) struct FileRead {
 }
 
 /// One entry of a directory.
-enum Slot {
+pub(super) enum Slot {
     Known(InodeEntry),
     Dir {
         name: String,
@@ -68,6 +94,18 @@ enum Slot {
     },
 }
 
+impl Slot {
+    /// A directory that is only in the snapshot, or whose attributes do not matter.
+    pub(super) const fn plain_dir(name: String, dir: usize) -> Self {
+        Self::Dir {
+            name,
+            mode: PLAIN_DIR_MODE,
+            mtime_ns: 0,
+            dir,
+        }
+    }
+}
+
 /// The tree as far as it is known without reading any content.
 #[derive(Default)]
 pub(super) struct WalkedTree {
@@ -80,18 +118,21 @@ pub(super) struct WalkedTree {
 }
 
 /// A complete tree.
+#[derive(Clone)]
 pub(super) struct BuiltTree {
     pub(super) root: Blake3Digest,
     pub(super) directories: BTreeMap<Blake3Digest, Vec<InodeEntry>>,
     pub(super) manifests: BTreeMap<Blake3Digest, Vec<ChunkRef>>,
 }
 
-struct Walk<'a> {
-    view: &'a StoreView,
+pub(super) struct Walk<'a> {
+    pub(super) view: &'a StoreView,
     rules: &'a TreeRules,
-    tree: WalkedTree,
+    pub(super) tree: WalkedTree,
     /// Index of each file to read by its inode, because it may have several names.
     seen: BTreeMap<u64, usize>,
+    /// Files in `artifacts/` that were not published by renaming them. They may be incomplete.
+    pub(super) unpublished: BTreeSet<String>,
 }
 
 /// Walk the tree of `workspace`. A workspace without a directory is an empty tree.
@@ -100,12 +141,7 @@ pub(super) fn walk(
     workspace: &WorkspaceName,
     rules: &TreeRules,
 ) -> Result<WalkedTree> {
-    let mut walk = Walk {
-        view,
-        rules,
-        tree: WalkedTree::default(),
-        seen: BTreeMap::new(),
-    };
+    let mut walk = Walk::new(view, rules);
     let root = match view.dirents(ROOT_INO)?.get("ws") {
         Some(ws) => view.dirents(*ws)?.get(workspace.as_str()).copied(),
         None => None,
@@ -130,9 +166,63 @@ fn entry_of(name: String, inode: &StoredInode, size: u64, payload: InodePayload)
     }
 }
 
-impl Walk<'_> {
+/// Whether a snapshot has the file or directory at `path`.
+fn is_stored(path: &str, ignore: &SpaceIgnore) -> bool {
+    if let Some(path) = path.strip_prefix("repo/") {
+        return matches!(classify_repo_path(path), RepoPath::Worktree { .. });
+    }
+    let route = route_path(path, ignore);
+    let is_left_out = matches!(
+        route,
+        SliceRoute::LocalScratch { .. } | SliceRoute::ContributionReadOnly
+    );
+    !is_left_out
+}
+
+impl WalkedTree {
+    /// Drop the directory that was added last, with this index, if it is empty. Returns whether it
+    /// was.
+    pub(super) fn drop_empty_dir(&mut self, dir: usize) -> bool {
+        assert_eq!(dir + 1, self.dirs.len());
+        let is_empty = self.dirs[dir].is_empty();
+        if is_empty {
+            self.dirs.pop();
+        }
+        is_empty
+    }
+
+    /// Add a directory, and return its index.
+    pub(super) fn push_dir(&mut self, slots: Vec<Slot>) -> usize {
+        self.dirs.push(slots);
+        self.dirs.len() - 1
+    }
+}
+
+impl<'a> Walk<'a> {
+    pub(super) fn new(view: &'a StoreView, rules: &'a TreeRules) -> Self {
+        Self {
+            view,
+            rules,
+            tree: WalkedTree::default(),
+            seen: BTreeMap::new(),
+            unpublished: BTreeSet::new(),
+        }
+    }
+
+    /// A file that is only in the snapshot.
+    pub(super) fn made(&mut self, name: &str, content: Vec<u8>) -> Slot {
+        self.tree.files.push(FileToRead {
+            path: name.to_owned(),
+            source: FileSource::Made(content),
+        });
+        Slot::File {
+            name: name.to_owned(),
+            file: self.tree.files.len() - 1,
+        }
+    }
+
     /// Add a directory with everything in it, and return its index.
-    fn dir(&mut self, dir_ino: u64, dir_rel: &str, depth: usize) -> Result<usize> {
+    pub(super) fn dir(&mut self, dir_ino: u64, dir_rel: &str, depth: usize) -> Result<usize> {
         if depth > SNAPSHOT_TREE_DEPTH_MAX {
             return Err(SpaceError::Validation {
                 reason: format!(
@@ -146,22 +236,33 @@ impl Walk<'_> {
                 return Err(super::stopped());
             }
             let path = format!("{dir_rel}/{name}");
-            if matches!(
-                route_path(&path, &self.rules.ignore),
-                SliceRoute::LocalScratch { .. }
-            ) {
+            if !is_stored(&path, &self.rules.ignore) {
                 continue;
             }
             let Some(inode) = self.view.inode(ino)? else {
                 continue;
             };
+            let is_artifact = path.starts_with(ARTIFACTS);
+            if is_artifact && is_transient(&name) {
+                continue;
+            }
+            if is_artifact && inode.ftype != FType3::Dir && !inode.artifact_published {
+                self.unpublished.insert(path);
+                continue;
+            }
             slots.extend(match inode.ftype {
-                FType3::Dir => Some(Slot::Dir {
-                    name,
-                    mode: inode.mode & MODE_MASK,
-                    mtime_ns: inode.mtime_ns,
-                    dir: self.dir(ino, &path, depth + 1)?,
-                }),
+                FType3::Dir => {
+                    let dir = self.dir(ino, &path, depth + 1)?;
+                    if is_artifact && self.tree.drop_empty_dir(dir) {
+                        continue;
+                    }
+                    Some(Slot::Dir {
+                        name,
+                        mode: inode.mode & MODE_MASK,
+                        mtime_ns: inode.mtime_ns,
+                        dir,
+                    })
+                }
                 FType3::Lnk => {
                     let target = inode.symlink_target.clone().filter(|t| !t.is_empty());
                     target.map(|target| {
@@ -173,11 +274,10 @@ impl Walk<'_> {
                 FType3::Reg => Some(self.file(name, path, inode)?),
             });
         }
-        self.tree.dirs.push(slots);
-        Ok(self.tree.dirs.len() - 1)
+        Ok(self.tree.push_dir(slots))
     }
 
-    fn file(&mut self, name: String, path: String, inode: StoredInode) -> Result<Slot> {
+    pub(super) fn file(&mut self, name: String, path: String, inode: StoredInode) -> Result<Slot> {
         if let Some(file) = self.seen.get(&inode.ino) {
             return Ok(Slot::File { name, file: *file });
         }
@@ -208,8 +308,10 @@ impl Walk<'_> {
         self.seen.insert(inode.ino, file);
         self.tree.files.push(FileToRead {
             path,
-            extents: self.view.extents(inode.ino)?,
-            inode,
+            source: FileSource::Extents {
+                extents: self.view.extents(inode.ino)?,
+                inode: Box::new(inode),
+            },
         });
         Ok(Slot::File { name, file })
     }

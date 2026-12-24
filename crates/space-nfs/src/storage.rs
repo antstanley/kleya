@@ -19,7 +19,7 @@ use crate::{
     cache::{CacheStats, ChunkCache, ChunkOrigin},
     crash_point,
     limits::STORE_RESERVE_FILE_BYTES,
-    proto::{FAttr3, FType3, NfsTime3, VERF3_LEN},
+    proto::{FAttr3, FType3, NfsTime3, SAttr3, VERF3_LEN},
     reserve::Reserve,
     volume::{measure_volume_of, VolumeSpace},
 };
@@ -82,6 +82,15 @@ pub const VIRTUAL_CLAIMS_DIR_INO: u64 = 3;
 /// First dynamically allocated inode number.
 pub const FIRST_DYNAMIC_INO: u64 = 16;
 
+/// Whether snapshots of this host have to hold an object that another host has contributed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Contributed {
+    /// Nothing that this host contributes itself is known to need it.
+    Unneeded,
+    /// Something needs it. The other host can drop it at any time, so this one stores it as well.
+    Needed,
+}
+
 /// Persisted inode metadata (always AEAD-sealed under `k_local` inside `redb`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StoredInode {
@@ -127,6 +136,9 @@ pub struct StoredInode {
     pub content_ns: u64,
     /// `true` once a file under `artifacts/` has been published (becomes read-only).
     pub artifact_published: bool,
+    /// Set for a Git object that the daemon has taken from another host, and says whether this
+    /// host has to store it as well.
+    pub contributed: Option<Contributed>,
 }
 
 /// Its type is what `serde` passes.
@@ -166,6 +178,20 @@ impl StoredInode {
         self.remote_manifest = None;
     }
 
+    /// Set the mode and times that `sattr` names, at `now_ns`.
+    pub(crate) fn set_mode_and_times(&mut self, sattr: &SAttr3, now_ns: u64) {
+        if let Some(mode) = sattr.mode {
+            self.mode = mode & MODE_MASK;
+        }
+        if let Some(at) = sattr.atime {
+            self.atime_ns = at.map_or(now_ns, NfsTime3::to_nanos);
+        }
+        if let Some(at) = sattr.mtime {
+            self.mtime_ns = at.map_or(now_ns, NfsTime3::to_nanos);
+        }
+        self.ctime_ns = now_ns;
+    }
+
     /// An empty file, directory or symlink made at `now_ns`, with the smallest link count.
     #[must_use]
     pub fn new(ino: u64, ftype: FType3, mode: u32, owner: (u32, u32), now_ns: u64) -> Self {
@@ -188,6 +214,7 @@ impl StoredInode {
             has_extents: false,
             content_ns: 0,
             artifact_published: false,
+            contributed: None,
         }
     }
 

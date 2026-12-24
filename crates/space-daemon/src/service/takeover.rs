@@ -14,7 +14,7 @@ use super::{
     SpaceDaemon,
 };
 use crate::{
-    snapshot_build::{store_snapshot, UploadProgress, UploadedSnapshot},
+    snapshot_build::{store_snapshot, LinkedSource, UploadProgress, UploadedSnapshot},
     snapshot_sync::load_snapshot,
 };
 use space_core::{
@@ -318,6 +318,10 @@ impl SpaceDaemon {
         };
         // The new holder need not keep what the last snapshot of this host contains.
         begun.snapshot.uploads_all = true;
+        // Nothing of this host is in a contribution that it has not taken over.
+        if begun.snapshot.linked.source == LinkedSource::Previous {
+            begun.snapshot.linked.source = LinkedSource::Nowhere;
+        }
         let Begun {
             start,
             capture,

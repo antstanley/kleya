@@ -32,6 +32,7 @@ pub mod bus;
 mod claims;
 mod complete;
 pub mod content;
+pub mod contributions;
 pub mod discovery;
 mod flush_pace;
 mod gc;

@@ -218,6 +218,17 @@ impl<'s> StoreTx<'s> {
         Ok(())
     }
 
+    /// Content of a file that is in extents, as this transaction has left it.
+    pub fn read_file(&self, inode: &StoredInode) -> Result<Vec<u8>> {
+        let mut content = vec![0; usize::try_from(inode.size).unwrap_or(usize::MAX)];
+        for index in 0..inode.size.div_ceil(EXTENT) {
+            if let Some(extent) = self.read_extent(inode.ino, index)? {
+                copy_part(&mut content, 0, index * EXTENT, &extent);
+            }
+        }
+        Ok(content)
+    }
+
     /// See to it that the database has space for `count` changed inodes, or fail with
     /// `StorageFull` before any of them is stored. Beginning a transaction has seen to a few.
     pub fn make_room_for_inodes(&self, count: usize) -> Result<()> {

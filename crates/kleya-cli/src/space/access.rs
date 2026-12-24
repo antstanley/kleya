@@ -881,7 +881,7 @@ impl Notice {
 
     fn of_node(told: Timed<NodeAnswer>) -> Self {
         match told {
-            Ok(Ok(NodeAnswer::Space(answer))) => Self::of(answer),
+            Ok(Ok(NodeAnswer::Space(answer))) => Self::of(*answer),
             Ok(Ok(NodeAnswer::NotAttached)) => Self::NotAttached,
             Ok(Ok(NodeAnswer::Failed { reason, .. })) => Self::NotTold(reason),
             Ok(Err(err)) => Self::of_failure(&err),
