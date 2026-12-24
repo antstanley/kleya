@@ -352,15 +352,17 @@ impl Flight<'_> {
             let step = self.plan.next(now, &mut selector, in_index);
             let is_awaited = selector.is_awaited();
             drop(selector);
-            if is_awaited && matches!(step, Step::Ask(_)) {
-                // Whoever waited behind this flight may have a place now.
-                self.selection.places.send_replace(());
-            }
             if !self.plan.is_locating() {
                 self.search = None;
             }
             match step {
-                Step::Ask(id) => self.ask(id),
+                Step::Ask(id) => {
+                    if is_awaited {
+                        // Whoever waited behind this flight may have a place now.
+                        self.selection.places.send_replace(());
+                    }
+                    self.ask(id);
+                }
                 Step::Locate => {
                     let search = store.map(|store| in_time(store.locate(self.digest)));
                     self.search = search.map(|search| Box::pin(search) as Pending<'_, _>);
