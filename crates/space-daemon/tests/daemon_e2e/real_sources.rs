@@ -236,10 +236,15 @@ async fn selection_over_real_sources() {
         if names.len() > 1 {
             choices.extend(names.iter().map(|name| vec![*name]));
         }
+        // The first run finds every cache on the way empty, so it does not count. After that no
+        // choice always comes first.
+        replay_over(&trace, world.sources(&choices[0])).await;
         let mut results: Vec<Vec<Run>> = choices.iter().map(|_| Vec::new()).collect();
-        for _ in 0..runs.parse::<usize>().unwrap() {
-            for (choice, results) in choices.iter().zip(&mut results) {
-                results.push(replay_over(&trace, world.sources(choice)).await);
+        for run in 0..runs.parse::<usize>().unwrap() {
+            for turn in 0..choices.len() {
+                let choice = (run + turn) % choices.len();
+                let sources = world.sources(&choices[choice]);
+                results[choice].push(replay_over(&trace, sources).await);
             }
         }
         for (choice, runs) in choices.iter().zip(&results) {
