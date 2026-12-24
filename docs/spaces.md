@@ -246,7 +246,7 @@ Every snapshot stays in the bucket for at least 24 hours, so a workspace that ch
 
 ## Artifacts and `/shared`
 
-Publish immutable build outputs, logs, or test bundles into `artifacts/` (Slice 1) for other programs on the same host. Artifacts are [not uploaded](#what-stays-on-a-host) yet:
+Publish immutable build outputs, logs, or test bundles into `artifacts/` (Slice 1). They are stored with the next flush of a workspace that the host holds, and the other hosts show them [in `artifacts/.ws/<ws>/`](#commits-of-other-hosts):
 
 ```bash
 # Publish a local file (defaults to the file's basename if --key is omitted)

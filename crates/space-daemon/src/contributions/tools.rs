@@ -8,6 +8,7 @@ use crate::limits::{CONNECTIVITY_CHECKS_MAX, GIT_TIMEOUT, JJ_VERSION_MIN};
 use space_core::{
     limits::REPO_TOOL_OUTPUT_BYTES_MAX, model::WorkspaceName, shared::Oid, Result, SpaceError,
 };
+use space_nfs::beside_tasks;
 use std::{
     collections::{BTreeMap, BTreeSet},
     future::Future,
@@ -261,7 +262,8 @@ async fn run<F: Future<Output = Result<()>>>(
     (limit, stop): (Duration, &CancellationToken),
     feed: impl FnOnce(ChildStdin) -> F,
 ) -> Result<Finished> {
-    let child = command.spawn().map_err(|error| {
+    // The new process looks for its directory in the mount, which other tasks here serve.
+    let child = beside_tasks(|| command.spawn()).map_err(|error| {
         if error.kind() != ErrorKind::NotFound {
             return error;
         }

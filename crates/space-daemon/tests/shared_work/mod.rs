@@ -566,10 +566,15 @@ async fn only_artifacts_that_were_renamed_into_place_leave_the_host() {
     let shown = [".ws/agent-1/done.txt", ".ws/agent-1/logs/1"];
     assert_eq!(b.artifacts().await, shown.map(|key| (key.to_owned(), true)));
 
-    // A file is contributed once it is renamed.
-    a.sh("cd artifacts; mv half.txt whole.txt; rm -r .part drafts link")
+    // A file is contributed once it is renamed. If a program has one open that is deleted, the
+    // file has a second name, which is nothing to share.
+    let open = std::fs::File::open(a.mount.join("artifacts/logs/1")).unwrap();
+    a.sh("cd artifacts; mv half.txt whole.txt; rm -r .part drafts link; rm logs/1")
+        .await;
+    a.prints("ls -A artifacts/logs | grep -c '^\\.nfs'", "1")
         .await;
     a.publish("agent-1").await;
+    drop(open);
     assert_eq!(a.shared().await.unpublished, Vec::<String>::new());
     let all = ".\n./done.txt\n./logs\n./logs/1\n./whole.txt";
     b.follow().await;
