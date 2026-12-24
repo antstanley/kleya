@@ -124,6 +124,7 @@ kleya space status work --json
 # Manage isolated workspaces (jj workspaces & git worktrees)
 kleya space ws attach work agent-1
 kleya space ws list work --json
+kleya space ws flush work agent-1     # wait until every edit so far is in the bucket
 kleya space ws release work agent-1
 
 # Attach and mount a Space on a paired remote Node (mints a bounded SpaceGrant + ML-KEM-768 subkeys)
@@ -236,7 +237,7 @@ Update the workstation first, then each paired Node with `kleya node update`, be
 
 If a write in a Space workspace fails with `Read-only file system`, the files and the machine are fine: the workspace is `paused` or `fenced`. Do not change permissions, remount or copy the repository. Run `kleya space status <space>` on that host and react as for exit code `75`. `kleya space exec` stops its program in this case, `kleya node harness` does not. `kleya space mount` defaults to `--lease-mode optimistic` (writable offline), Nodes to `strict`.
 
-If a program in a Space fails with `No space left on device`, the disk that holds the Space's local store is full; the chunk cache has already made room. Free disk space and repeat the program. Do not unmount with `--force` or `--offline` to gain space: edits that are not flushed stay on the disk, and only `--discard` deletes them.
+If a program in a Space fails with `No space left on device`, the disk that holds the Space's local store is full; the chunk cache and files that are already in the bucket have made room. Free disk space and repeat the program. Do not unmount with `--force` or `--offline` to gain space: edits that are not flushed stay on the disk, and only `--discard` deletes them.
 
 ## Exit codes & reactions
 

@@ -61,6 +61,15 @@ When `kleyad` does not start, `kleya` now reports its exit status and how to see
 - **Breaking change.** [`kleya space exec`](docs/spaces.md#programs-in-a-workspace-that-was-lost) ends its program and exits with status 75 when the workspace is paused or was taken by another host, and does not start it if that is so already.
 - A command for a workspace that another host has taken exits with status 75. It used to report that the workspace was not found.
 
+**Edits in a Space are now stored in the bucket while you work.** They were uploaded only when you released a workspace or unmounted the Space, so losing the host lost all of them. Now each workspace is [stored in the background](docs/spaces.md#when-edits-are-stored), usually within half a minute, and later in a large workspace or on a slow connection. Programs do not wait for it.
+
+- `kleya space ws flush <name> <ws>` waits until every edit made so far is stored.
+- `kleya space status` and its `--json` have the new state `flushing`.
+- Only files that changed since the last flush are read and uploaded. Every flush used to upload all files again that had been changed since the workspace was attached. A large file is no longer read into memory as a whole.
+- If an upload fails, it is repeated by itself and goes on where it stopped.
+- Ten minutes after its last change is stored, a file no longer takes space on the host outside the [chunk cache](docs/spaces.md#chunk-cache-and-disk-space). A full disk ends that wait.
+- Files of 513 to 4,096 bytes are now stored as chunks of their own and no longer in the list of files, which every flush uploads. The first read of such a file on another host fetches it.
+
 **A workspace now appears in the mount only when it is complete.** `kleya space ws attach` and `kleya space mount --ws` made it visible and writable before its files were loaded. A file written in that time could be deleted without a message, and one written after an attach that had failed was never stored. A program that looked for a file too early, such as an editor or an indexer, could make the kernel report that file as missing for seconds, or until something else changed in its directory, although it was stored. Files of a newly attached workspace are now found as soon as the attach succeeds. Unmount and mount your Spaces again after updating.
 
 **`kleya space ws release` no longer loses edits made while it runs.** It now stores what open files still had in the kernel's cache, and makes the workspace read-only before it reads the files. If it fails, you can write again. Files that stay open across a release and a new attach report `Stale file handle`. If another host has taken the workspace, edits made while that is being found out are kept in the [quarantine directory](docs/spaces.md#epoch-fencing-exitcode75--wsquarantine) too. Programs that change a file at several places at once, right after it was attached, no longer undo each other's changes. An attach that fails gives the lease back.
