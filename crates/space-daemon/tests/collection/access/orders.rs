@@ -709,12 +709,12 @@ impl World {
             return;
         }
         let shown = self.shown_on(host).await;
-        let quarantined = on.quarantined_files().await;
+        let quarantined = on.quarantined_if_active().await;
         let holds = on.holds().await;
-        if !on.is_active().await {
+        let (Some(quarantined), true) = (quarantined, on.is_active().await) else {
             // It was suspended just now, and some of the content could not be read.
             return;
-        }
+        };
         let written = &self.written[host];
         let holds_all = |tree: &Files| written.iter().all(|(name, b)| tree.get(name) == Some(b));
         if holds && holds_all(&shown) {

@@ -30,7 +30,10 @@ use space_core::{
     Result, SpaceError,
 };
 use space_daemon::{records::put_sealed, run::RunningDaemon, worker::execute_worker};
-use space_nfs::proto::{access3, CreateHow3, SAttr3};
+use space_nfs::{
+    proto::{access3, CreateHow3, SAttr3},
+    SpaceVfs,
+};
 use std::{
     collections::{BTreeMap, BTreeSet},
     future::Future,
@@ -63,6 +66,14 @@ enum Op {
     Put,
     Delete,
     List,
+}
+
+/// What was read from a store, or `None` if it was locked by then. No other failure is expected.
+fn if_open<T>(vfs: &SpaceVfs, read: Result<T>) -> Option<T> {
+    match read {
+        Err(_) if vfs.store().is_locked() => None,
+        read => Some(read.unwrap()),
+    }
 }
 
 /// One request, before it reaches the bucket. The first of a line has number 0.
@@ -836,20 +847,26 @@ impl Host {
 
     /// The files at the top of each quarantined tree.
     async fn quarantined_files(&self) -> Vec<Files> {
-        let vfs = self.daemon().daemon().vfs().await.unwrap();
-        let Some(all) = vfs.lookup_rel_path("ws/.quarantine").unwrap() else {
-            return Vec::new();
+        let trees = self.quarantined_if_active().await;
+        trees.expect("the Space is attached")
+    }
+
+    /// The same, or `None` if the Space is suspended or was while this looked.
+    async fn quarantined_if_active(&self) -> Option<Vec<Files>> {
+        let vfs = self.daemon().daemon().vfs().await?;
+        let Some(all) = if_open(&vfs, vfs.lookup_rel_path("ws/.quarantine"))? else {
+            return Some(Vec::new());
         };
         let mut trees = Vec::new();
-        for (tree, inode) in vfs.store().get_dirents(all).unwrap() {
+        for (tree, inode) in if_open(&vfs, vfs.store().get_dirents(all))? {
             let mut kept = Files::new();
-            for (name, _) in vfs.store().get_dirents(inode).unwrap() {
+            for (name, _) in if_open(&vfs, vfs.store().get_dirents(inode))? {
                 let path = format!(".quarantine/{tree}/{name}");
                 kept.extend(self.read(&path).await.map(|bytes| (name, bytes)));
             }
             trees.push(kept);
         }
-        trees
+        Some(trees)
     }
 
     /// Flush state of the workspace of the lab, if it is held or fenced here.
@@ -914,7 +931,7 @@ impl Host {
 
     async fn read(&self, path: &str) -> Option<Vec<u8>> {
         let vfs = self.daemon().daemon().vfs().await?;
-        let inode = vfs.lookup_rel_path(&format!("ws/{path}")).unwrap()?;
+        let inode = if_open(&vfs, vfs.lookup_rel_path(&format!("ws/{path}")))??;
         let read = vfs.read(inode, 0, 1 << 20).await.ok()?;
         assert!(read.eof);
         Some(read.data)
