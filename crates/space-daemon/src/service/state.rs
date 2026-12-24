@@ -1,9 +1,13 @@
 //! What a daemon holds of its Space: nothing, everything, or only the encrypted local data.
 
-use super::{ActiveLease, OwnRecord};
+use super::{
+    durable::{Durability, Fence},
+    ActiveLease, OwnRecord,
+};
 use crate::{
     access::{AccessSource, Followed},
     lease_marks::LeaseMarksFile,
+    local_store::LocalStore,
 };
 use space_core::{
     access::KnownAccess,
@@ -18,7 +22,7 @@ use space_core::{
     slices::SpaceIgnore,
     Result, SpaceError,
 };
-use space_nfs::{EncryptedLocalStore, NfsServerHandle, SpaceVfs};
+use space_nfs::{NfsServerHandle, SpaceVfs};
 use std::{collections::BTreeMap, path::PathBuf, sync::Arc};
 use tokio::time::Instant;
 
@@ -33,7 +37,8 @@ pub(super) struct DaemonState {
 
 #[derive(Default)]
 pub(super) enum SpaceState {
-    /// No Space data is on this host.
+    /// The Space is not attached, and this daemon has no key for a local store that an earlier
+    /// run may have left.
     #[default]
     Detached,
     /// A live grant gives access to the Space.
@@ -71,15 +76,6 @@ pub(super) fn not_attached(space: &SpaceName) -> SpaceError {
     }
 }
 
-/// Encrypted local data of one attachment. It can outlive the grant, but not the daemon.
-#[derive(Clone)]
-pub(super) struct LocalState {
-    pub(super) dir: PathBuf,
-    /// `local_disk_salt_32b`, which gives `k_local` together with a key from the grant.
-    pub(super) salt: [u8; 32],
-    pub(super) store: Arc<EncryptedLocalStore>,
-}
-
 pub(super) struct AttachedSpace {
     pub(super) config: SpaceConfig,
     pub(super) grant: SpaceGrant,
@@ -101,10 +97,12 @@ pub(super) struct AttachedSpace {
     /// Server of the current mount. `None` while the Space is not mounted.
     pub(super) nfs: Option<NfsServerHandle>,
     pub(super) vfs: Arc<SpaceVfs>,
-    pub(super) local: LocalState,
+    pub(super) local: LocalStore,
     /// Where the Space is mounted, or was mounted last.
     pub(super) mountpoint: Option<PathBuf>,
     pub(super) leases: BTreeMap<WorkspaceName, ActiveLease>,
+    /// Workspaces that another host has taken since they were attached here.
+    pub(super) fenced: BTreeMap<WorkspaceName, Fence>,
     pub(super) certs_by_id: BTreeMap<Blake3Digest, OwnRecord<CommitSigningCert>>,
     pub(super) attestations_by_payload: BTreeMap<Blake3Digest, OwnRecord<CommitAttestation>>,
     /// `updated_at` of the presence record this run stored last.
@@ -138,9 +136,16 @@ pub(super) struct SuspendedSpace {
     /// How the last grant ended.
     pub(super) ended: GrantEnd,
     pub(super) mountpoint: Option<PathBuf>,
-    pub(super) local: LocalState,
+    pub(super) local: LocalStore,
     /// Leases without their commit-signing keys. The next flush continues from them.
     pub(super) leases: BTreeMap<WorkspaceName, ActiveLease>,
+    pub(super) fenced: BTreeMap<WorkspaceName, Fence>,
+    pub(super) ignore: SpaceIgnore,
+    /// The tree, until its store is locked.
+    pub(super) vfs: Option<Arc<SpaceVfs>>,
+    /// What exists on this host only, read just before the store was locked. `None` if that
+    /// failed.
+    pub(super) durability: Option<Durability>,
     /// Server of the mount, which answers `NFS3ERR_STALE` if the unmount had to be forced.
     pub(super) nfs: Option<NfsServerHandle>,
     /// Whether forcing the unmount failed as well.
@@ -187,6 +192,19 @@ impl AttachedSpace {
         self.leases
             .get_mut(workspace)
             .ok_or_else(|| no_active_lease(workspace))
+    }
+
+    /// Make a held workspace writable, unless the grant does not permit it or another host has
+    /// taken it.
+    pub(super) fn let_edit(&self, workspace: &WorkspaceName) -> Result<()> {
+        let is_held = self
+            .leases
+            .get(workspace)
+            .is_some_and(|active| !active.is_superseded);
+        if is_held && self.grant.allows_workspace_write(workspace) {
+            self.vfs.activate_workspace_lease(workspace)?;
+        }
+        Ok(())
     }
 
     /// How the grant has ended at `now`, if it has.

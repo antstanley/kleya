@@ -31,7 +31,7 @@ serde_json = { workspace = true }
 space-core = { path = "../space-core" }
 space-nfs = { path = "../space-nfs" }
 space-s3 = { path = "../space-s3" }
-tokio = { workspace = true, features = ["io-util", "macros", "net", "process", "rt", "rt-multi-thread", "signal", "sync", "time"] }
+tokio = { workspace = true, features = ["io-std", "io-util", "macros", "net", "process", "rt", "rt-multi-thread", "signal", "sync", "time"] }
 tokio-util = { workspace = true }
 tracing = { workspace = true }
 tracing-subscriber = { workspace = true }
@@ -39,6 +39,8 @@ zeroize = "1"
 zstd = "0.14"
 
 [dev-dependencies]
+nix = { version = "0.31", features = ["signal"] }
 kleya-net = { path = "../kleya-net" }
+space-nfs = { path = "../space-nfs", features = ["crash-points"] }
 tempfile = "3"
 tokio = { workspace = true, features = ["macros", "rt-multi-thread", "test-util"] }

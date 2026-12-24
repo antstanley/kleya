@@ -1,6 +1,6 @@
 # 02 — CLI Surface
 
-**Status:** Draft · **Date:** 2026-12-22 · **Owner:** Ant Stanley · **Scope:** Repo-wide
+**Status:** Draft · **Date:** 2026-12-23 · **Owner:** Ant Stanley · **Scope:** Repo-wide
 
 The CLI is a `clap` derive tree rooted at [`clap_args::Cli`](../crates/kleya-cli/src/clap_args.rs). `main.rs` parses argv, constructs the Tokio runtime, installs the SIGINT handler, and hands a parsed `Cli` to `dispatch::run`. See [`cli/specs/01-command-tree.md`](cli/specs/01-command-tree.md) for the complete per-package command matrix.
 
@@ -111,7 +111,7 @@ Any clap parse error exits 2 before `code_for` is reached. `kleya` prints clap's
 
 - Kleya writes result payloads to stdout. Diagnostics, consent summaries, fingerprint guidance, and confirmation prompts go to stderr. Log format affects diagnostics only.
 - `--log-format json` changes the formatter only. See [logging filters](architecture-principles.md#logging-shape).
-- Confirmation prompts (`terminate` and `update` without `--yes`) write to **stderr** and read one line from stdin. Only trimmed `y` or `yes`, ignoring ASCII case, confirms. Blank input or EOF declines (`UserAborted`, 10). The second question of `terminate` and the question of `node revoke` are asked only when stdin and stderr are both terminals, have a time limit, and discard input typed before they appeared. Declining the latter keeps the exit code of the Node's own revocation.
+- Confirmation prompts (`terminate`, `update` and `space unmount --discard` without `--yes`) write to **stderr** and read one line from stdin. Only trimmed `y` or `yes`, ignoring ASCII case, confirms. Blank input or EOF declines (`UserAborted`, 10). The second question of `terminate` and the question of `node revoke` are asked only when stdin and stderr are both terminals, have a time limit, and discard input typed before they appeared. Declining the latter keeps the exit code of the Node's own revocation.
 - Errors are rendered via `tracing::error!(error = %e)` and the process exits with `code_for(&e)`.
 - Every result line, prompt and diagnostic is escaped as described in [Text from other hosts](design-guidelines.md#text-from-other-hosts). List columns are separated by single tabs, and a value never contains a raw tab or line feed.
 - Results, diagnostics, help and usage errors carry no color. Redirected and interactive output have the same bytes, except that help wraps at the terminal's width.
@@ -139,7 +139,7 @@ SIGINT at the first question of `kleya terminate` declines it (`10`). At the sec
 
 **Assumptions**
 
-- A TTY is available for interactive confirm and consent prompts. There is no `--no-confirm` global flag; per-command `--yes` is the documented escape hatch. It never accepts the loss of data; `kleya terminate --discard-unflushed` does that.
+- A TTY is available for interactive confirm and consent prompts. There is no `--no-confirm` global flag; per-command `--yes` is the documented escape hatch. It never accepts the loss of data by itself; `kleya terminate --discard-unflushed` and `kleya space unmount --discard` do that.
 - The operator's argv parser is GNU-compatible — `--flag=value` and `--flag value` are equivalent everywhere clap accepts them.
 
 **Decisions**

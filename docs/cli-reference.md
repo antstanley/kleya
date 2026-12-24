@@ -158,7 +158,9 @@ Asks on stderr, unmounts the Spaces on the Node, terminates it through the compu
 | `--yes` | Off | Do not ask whether to terminate this Node |
 | `--discard-unflushed` | Off | Terminate even if edits on the Node may not be stored |
 
-If a Space does not confirm within 35 seconds that its edits are stored, `kleya` names it with the reason and asks a second time, also with `--yes`. A Node that is offline or revoked cannot confirm anything, so every Space configured on this host is then named. No answer within 60 seconds means no.
+Data in `repo/`, `artifacts/` and `shared/` is [never uploaded](spaces.md#what-stays-on-a-host). `kleya` names it on stderr and goes on, so push your commits first.
+
+If a Space does not confirm within 35 seconds that its edits are stored, `kleya` names it with the reason and asks a second time, also with `--yes`. This includes a Space whose daemon crashed or was restarted with unstored edits: attach it again, and then unmount it. It also includes a Space with edits in [quarantine](spaces.md#epoch-fencing-exitcode75--wsquarantine), which only the Node can show: copy what you need first. A Node that is offline or revoked cannot confirm anything, so every Space configured on this host is then named. No answer within 60 seconds means no.
 
 | Exit | When |
 |---|---|
@@ -377,15 +379,17 @@ Auto-starts `kleya-spaced`, reads the current access record from the bucket, min
 ### `kleya space unmount`
 
 ```text
-kleya space unmount <NAME> [--force] [--offline]
+kleya space unmount <NAME> [--force] [--offline] [--discard [--yes]]
 ```
 
 | Flag | Default | Description |
 |---|---|---|
-| `--force` | Off | Unmount even if the mountpoint is busy or a flush fails. Discards the edits it cannot flush, without saying so |
-| `--offline` | Off | Skip the flush and the lease release. Discards all unflushed edits |
+| `--force` | Off | Unmount even if the mountpoint is busy or a flush fails |
+| `--offline` | Off | Skip the flush and the lease release |
+| `--discard` | Off | Delete the local store too, with edits that are stored nowhere else. Says what would be lost and asks; `10` if you decline or there is no terminal. Works without a running daemon; `3` if there is nothing to delete |
+| `--yes` | Off | Do not ask. Only with `--discard` |
 
-Both flags discard the unflushed edits of a Space whose grant has expired. Without them the command refuses such a Space. A busy mountpoint exits `74` and changes nothing. See [Unmounting](spaces.md#garbage-collection-unmounting-and-daemon-lifecycle).
+Edits that are not stored in the bucket are [kept on the host](spaces.md#what-stays-on-a-host) unless you give `--discard`. The command then says on stderr what is kept, and exits `0`. Without `--force` or `--offline` it refuses with `2` if the grant has expired and there may be such edits. A busy mountpoint exits `74` and changes nothing. See [Unmounting](spaces.md#garbage-collection-unmounting-and-daemon-lifecycle).
 
 ### `kleya space status`
 
@@ -393,7 +397,21 @@ Both flags discard the unflushed edits of a Space whose grant has expired. Witho
 kleya space status <NAME> [--json]
 ```
 
-Shows Space name, `space_id`, mount state, mountpoint, online peer count, and leased workspaces. `--json` emits `JsonData` (`space_name`, `space_id`, `mounted`, `mountpoint`, `leased_workspaces`, `online_peers`).
+Shows Space name, `space_id`, mount state, mountpoint, online peer count, and leased workspaces, and [what is stored on this host only](spaces.md#what-stays-on-a-host). It needs no running daemon if a local store is kept.
+
+One line for each workspace has its `state`, `unflushed_files`, `unflushed_bytes`, `last_flush` and `last_error`:
+
+| State | Meaning |
+|---|---|
+| `clean` | Every edit is in the bucket |
+| `pending` | Edits wait for the next flush |
+| `failing` | Edits wait, and the last flush failed. If another host has taken the workspace, you cannot change it any more |
+| `fenced` | Another host has taken the workspace. Your edits are in quarantine |
+| `suspended` | Edits wait for a new grant. Mount the Space again |
+
+A `pending` workspace with no unflushed files has only deletions, renames or changed modes. `unpublished=` lists the directories with data that only this host can show: those that are never uploaded, and `ws/.quarantine/`. `store=retained` means that the Space is not attached and its local store is kept, and `unflushed_edits=possible` that this may have edits that are stored nowhere else or are in quarantine.
+
+`--json` emits `JsonData`: `space_name`, `space_id`, `daemon_running`, `mounted`, `mountpoint`, `leased_workspaces`, `online_peers`, `store_retained`, `store_flushed` (`null` if no store is kept) and `durability` (`workspaces` and `unpublished_areas`, or `null` if they cannot be read without the key).
 
 ### `kleya space ws`
 
@@ -404,7 +422,7 @@ kleya space ws list <NAME> [--json]
 ```
 
 - `attach`: creates or leases `<WS>` (`--lease-mode` defaults to `strict`; pass `--takeover` to bump epoch and fence a dead/stale holder).
-- `release`: makes the workspace read-only, flushes its edits and releases the S3 lease. If it fails, the workspace is writable again and still held.
+- `release`: makes the workspace read-only, flushes its edits and releases the S3 lease. If it fails, the workspace is writable again and still held. Warns if `repo/` has local changes, because a host that attaches the workspace does not get commits made here.
 - `list --json`: emits `JsonList` of `{"workspace": "<ws>"}`.
 
 ### `kleya space attach`
@@ -608,7 +626,7 @@ kleya space daemon status <NAME>
 kleya space daemon stop <NAME> [--force]
 ```
 
-Inspects or stops the per-Space local `kleya-spaced` process.
+Inspects the per-Space local `kleya-spaced` process like `kleya space status`, or stops it like `kleya space unmount`.
 
 ---
 
@@ -715,7 +733,7 @@ kleya-spaced worker
 kleya-spaced revision
 ```
 
-- `serve`: Serves one Space over loopback `NFSv3`, `kleyad` capability routing (`kleya/space/1`), and local `<run_dir>/caps/spaces/<space>.sock`. Default `state_dir`: `/var/lib/kleya/spaces` (`--system-node`), `$XDG_STATE_HOME/kleya/spaces`, or `$HOME/.config/kleya/spaces`. `--sign-program` overrides the Git `gpg.ssh.program` invoked inside `kleya space exec`.
+- `serve`: Serves one Space over loopback `NFSv3`, `kleyad` capability routing (`kleya/space/1`), and local `<run_dir>/caps/spaces/<space>.sock`. Default `state_dir`: `/var/lib/kleya/spaces` (`--system-node`), `$XDG_STATE_HOME/kleya/spaces`, or `$HOME/.config/kleya/spaces`. The encrypted local store is in `<state_dir>/<space>/store/`. Exits `1` if it ends and [keeps the store](spaces.md#what-stays-on-a-host), so that systemd starts it again on a Node. `--sign-program` overrides the Git `gpg.ssh.program` invoked inside `kleya space exec`.
 - `worker`: Executes one unmounted S3 operation (`init`, `gc`, `recover`, `verify-commit`, or what `members`, `revoke`, `rotate-keys` and `recover --lost-record` need: `access-read`, `access-search` and `access-replace`) over stdin/stdout JSON.
 - `revision`: Prints the daemon build revision.
 

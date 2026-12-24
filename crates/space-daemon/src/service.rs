@@ -9,14 +9,15 @@ use crate::{
     content::ContentStore,
     hydrate::{MeshHydrator, PackletIndex},
     limits::{COMMIT_CERT_TTL_SECONDS, COMMIT_OBJECT_BYTES_MAX, SIGNING_STORE_TIMEOUT},
+    local_store::StoreDir,
     mesh::{Mesh, PeerClient},
     os_mount::OsMounts,
     records::{
         put_sealed, read_commit_object, verify_commit_object, CommitRecords, S3CommitRecords,
     },
     snapshot_sync::{
-        build_and_upload_workspace_snapshot, empty_workspace_digest, load_snapshot,
-        UploadedSnapshot, WorkspaceFlushParams,
+        build_and_upload_workspace_snapshot, empty_workspace_digest, UploadedSnapshot,
+        WorkspaceFlushParams,
     },
     store_time::{SigningTime, StoreClock},
 };
@@ -30,7 +31,7 @@ use space_core::{
         sign_commit_sshsig_and_attest, sign_peer_presence, AttachSubkeys, HybridSigningKeyPair,
         MlKem768KeyPair, SpaceDomainKeys,
     },
-    leases::{FlushOutcome, FlushStart},
+    leases::{FlushOutcome, FlushStart, HeldLease},
     limits::FLUSH_COMMIT_ATTEMPTS_MAX,
     model::{
         worker::validate_rev, AuthorIdentity, Blake3Digest, CommitAttestation, CommitSigningCert,
@@ -42,7 +43,7 @@ use space_core::{
     record_time::{attestation_too_late, RecordTime, StoreTime},
     Result, SpaceError,
 };
-use space_nfs::{EncryptedLocalStore, NfsAddress, SpaceVfs};
+use space_nfs::{crash_point, EncryptedLocalStore, NfsAddress, SpaceVfs};
 use space_s3::{S3ObjectStore, S3StoreConfig, StaticS3Credentials};
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -139,12 +140,18 @@ pub(crate) async fn build_object_store(
 
 mod access;
 mod attach;
+mod durable;
+mod keep;
 mod state;
+mod takeover;
 mod teardown;
 
 use access::AccessAttempts;
 use attach::AttachRequest;
+use durable::{error_text, put_carry};
+use keep::Leaving;
 use state::{not_attached, AttachedSpace, DaemonState, SpaceState};
+use teardown::Teardown;
 
 /// Configuration for launching a [`SpaceDaemon`].
 pub struct DaemonOptions {
@@ -152,7 +159,7 @@ pub struct DaemonOptions {
     pub space: SpaceName,
     /// `kleyad` runtime directory (`<run>/caps/spaces/<space>.sock`).
     pub run_dir: PathBuf,
-    /// Base local state directory (`<state>/<space>/run-<hex>`).
+    /// Base local state directory (`<state>/<space>/store`).
     pub state_dir: PathBuf,
     /// Paths to `kleyad.sock` and `kleyad-streams.sock`.
     pub sockets: KleyadSockets,
@@ -203,7 +210,7 @@ impl CommitSigner {
 
 struct ActiveLease {
     /// Lease this host stored last, which the next flush replaces.
-    held: AcceptedLease,
+    held: HeldLease,
     /// Mode that the next flush records. It was asked for last.
     mode: LeaseMode,
     seq: u64,
@@ -213,7 +220,22 @@ struct ActiveLease {
     /// Snapshot last known to be complete. The next one names it as its parent, which keeps it
     /// stored for hosts that are still working from it.
     confirmed: Blake3Digest,
+    /// When this host last confirmed a flush.
+    last_flush_at: Option<u64>,
+    /// Why the last flush failed, unless one has succeeded since.
+    last_error: Option<String>,
+    /// Another host has the workspace, and its quarantine is not confirmed yet. It is never
+    /// writable again under this lease.
+    is_superseded: bool,
     commit_signer: Option<CommitSigner>,
+}
+
+/// Snapshot of a workspace that is uploaded, but that no record names yet.
+struct Capture {
+    start: FlushStart,
+    /// Every edit until this change time is in it.
+    until_ns: u64,
+    snapshot: UploadedSnapshot,
 }
 
 /// Record this daemon signed itself, with the time by which it is judged here.
@@ -299,6 +321,8 @@ pub struct SpaceDaemon {
     access: AccessFollower,
     /// Survives re-attachment, so that commit signing always has a sample to estimate from.
     store_clock: Arc<StoreClock>,
+    /// Where the local store is or will be.
+    store_dir: StoreDir,
     state: Mutex<DaemonState>,
 }
 
@@ -321,7 +345,9 @@ impl SpaceDaemon {
             Arc::clone(&packlet_index),
         ));
         let access = AccessFollower::new(saved_access_path(&options.state_dir, &options.space));
+        let store_dir = StoreDir::new(&options.state_dir, &options.space);
         Ok(Arc::new(Self {
+            store_dir,
             options,
             member_signer,
             kem,
@@ -375,10 +401,17 @@ impl SpaceDaemon {
     /// tests and inspection).
     pub async fn local_store(&self) -> Option<Arc<EncryptedLocalStore>> {
         match &self.state.lock().await.space {
-            SpaceState::Attached(attached) => Some(Arc::clone(&attached.local.store)),
-            SpaceState::Suspended(suspended) => Some(Arc::clone(&suspended.local.store)),
+            SpaceState::Attached(attached) => Some(Arc::clone(attached.local.store())),
+            SpaceState::Suspended(suspended) => Some(Arc::clone(suspended.local.store())),
             SpaceState::Detached => None,
         }
+    }
+
+    /// The local store that is left on disk now, also if this daemon has no key for it.
+    #[must_use]
+    pub fn retained_store(&self) -> Option<PathBuf> {
+        let dir = &self.store_dir;
+        dir.has_store().then(|| dir.path().to_path_buf())
     }
 
     /// Whether decrypted Space domain subkeys are currently resident in memory.
@@ -455,7 +488,12 @@ impl SpaceDaemon {
             }
             SpaceState::Suspended(_) => {
                 "; the Space is suspended with edits that may not be flushed: mount it again to \
-                 keep them, or unmount it with --force to discard them"
+                 store them, or unmount it with --offline to keep them on this host"
+            }
+            SpaceState::Detached if matches!(err, SpaceError::GrantExpired { .. }) => {
+                "; an earlier run has left a local store with edits that may not be flushed, and \
+                 only a new grant gives the key for it: mount the Space again to store them, or \
+                 unmount it with --offline to keep them on this host"
             }
             _ => "",
         };
@@ -494,8 +532,18 @@ impl SpaceDaemon {
                 .await
             }
             SpaceIpcRequest::Status { .. } => self.handle_status().await,
-            SpaceIpcRequest::Unmount { force, offline, .. } => {
-                self.handle_unmount(force, offline).await
+            SpaceIpcRequest::Unmount {
+                force,
+                offline,
+                discard,
+                ..
+            } => {
+                self.handle_unmount(Teardown {
+                    force,
+                    offline,
+                    discard,
+                })
+                .await
             }
             SpaceIpcRequest::WsAttach {
                 workspace,
@@ -633,7 +681,7 @@ impl SpaceDaemon {
             attached.store.as_ref(),
             &keys,
             &attached.known,
-            &attached.local.store,
+            attached.local.store(),
             discard,
         )
         .await
@@ -653,7 +701,12 @@ impl SpaceDaemon {
             SpaceState::Suspended(space) => {
                 (&space.config, false, &space.mountpoint, &space.leases)
             }
-            SpaceState::Detached => return Err(not_attached(&self.options.space)),
+            SpaceState::Detached => return self.retained_status(),
+        };
+        let durability = match &state.space {
+            SpaceState::Attached(space) => Some(space.durability()?),
+            SpaceState::Suspended(space) => space.durability.clone(),
+            SpaceState::Detached => None,
         };
         Ok(SpaceIpcResponse::Status {
             space_name: config.space_name.clone(),
@@ -662,12 +715,44 @@ impl SpaceDaemon {
             mountpoint: mountpoint.as_ref().map(|path| path.display().to_string()),
             leased_workspaces: leases.keys().cloned().collect(),
             online_peers,
+            store_retained: matches!(state.space, SpaceState::Suspended(_)),
+            durability: durability.map(|durability| durability.status),
         })
+    }
+
+    /// Report the store that an earlier run has left, for which this daemon has no key.
+    fn retained_status(&self) -> Result<SpaceIpcResponse> {
+        let space = &self.options.space;
+        let record = self.store_dir.record()?;
+        let record = record.ok_or_else(|| not_attached(space))?;
+        Ok(SpaceIpcResponse::Status {
+            space_name: space.clone(),
+            space_id: record.space_id,
+            mounted: false,
+            mountpoint: None,
+            leased_workspaces: Vec::new(),
+            online_peers: 0,
+            store_retained: true,
+            durability: None,
+        })
+    }
+
+    /// Commit the current tree of `workspace`, and keep the reason if that fails.
+    async fn flush_workspace_locked(
+        &self,
+        attached: &mut AttachedSpace,
+        workspace: &WorkspaceName,
+    ) -> Result<Blake3Digest> {
+        let flushed = self.flush_held(attached, workspace).await;
+        if let Some(active) = attached.leases.get_mut(workspace) {
+            active.last_error = flushed.as_ref().err().map(error_text);
+        }
+        flushed
     }
 
     /// Commit the current tree of `workspace` and confirm the commit, as "Flush" in
     /// `03-sparse-storage-and-s3.md` specifies.
-    async fn flush_workspace_locked(
+    async fn flush_held(
         &self,
         attached: &mut AttachedSpace,
         workspace: &WorkspaceName,
@@ -685,11 +770,14 @@ impl SpaceDaemon {
         attached.verify_grant(self.options.clock.now_unix())?;
         // Nothing is uploaded over a bucket that has gone back to an older lease.
         let held = &attached.active_lease(workspace)?.held;
-        let current = attached
-            .lease_manager(&attached.subkeys)
-            .check_held(&self.member_signer, held)
-            .await?;
-        self.go_on_from(attached, workspace, current).await?;
+        if held.is_signed_by(self.member_signer.public_key()) {
+            let manager = attached.lease_manager(&attached.subkeys);
+            let current = manager.check_held(held).await?;
+            self.go_on_from(attached, workspace, current).await?;
+        } else {
+            // If another host has the workspace, the update below finds that out as well.
+            self.take_up_lease(attached, workspace).await?;
+        }
         // Commits must be verifiable by the time others see them.
         self.upload_attestations(attached).await?;
 
@@ -724,38 +812,50 @@ impl SpaceDaemon {
         subkeys: &AttachSubkeys,
         workspace: &WorkspaceName,
     ) -> Result<FlushAttempt> {
-        let start = FlushStart::sample(attached.store.as_ref(), &attached.known, workspace).await?;
-        let active = attached.active_lease_mut(workspace)?;
-        active.seq = active.seq.saturating_add(1);
-        let held = active.held.clone();
-        let new = self
-            .upload_snapshot(attached, subkeys, workspace, &held)
+        let capture = self.capture(attached, subkeys, workspace).await?;
+        let named = capture.snapshot.bundle.chunk_digests();
+        self.keep_content(attached, workspace, Leaving::Snapshot(&named))
             .await?;
-        let named = new.bundle.chunk_digests();
+        crash_point();
         // Whether or not the update takes effect, the snapshot that is then current holds these.
         let active = attached.active_lease_mut(workspace)?;
         active.carry.retain(|digest| named.contains(digest));
+        let epoch = active.held.lease().epoch;
+        active.held.note(epoch, self.member_signer.public_key());
+        attached.save(|tx| put_carry(tx, workspace, &attached.active_lease(workspace)?.carry))?;
+        crash_point();
 
         let grant = Some(attached.grant.clone());
-        let mode = attached.active_lease(workspace)?.mode;
+        let active = attached.active_lease(workspace)?;
+        let digest = capture.snapshot.digest;
         let outcome = attached
             .lease_manager(subkeys)
-            .recording_mode(mode)
-            .flush_or_fence(&self.member_signer, grant, &held, new.digest, &start)
+            .recording_mode(active.mode)
+            .flush(
+                &self.member_signer,
+                grant,
+                &active.held,
+                digest,
+                &capture.start,
+            )
             .await?;
+        crash_point();
         match outcome {
             FlushOutcome::Flushed { lease } => {
-                attached.active_lease_mut(workspace)?.held = (*lease).clone();
+                let active = attached.active_lease_mut(workspace)?;
+                active.held.go_on_from((*lease).clone());
                 let manager = attached.lease_manager(subkeys);
                 let updated_at = lease.lease().updated_at;
-                let confirmed = manager.confirm(&start, updated_at, &new.objects).await;
+                let objects = &capture.snapshot.objects;
+                let confirmed = manager.confirm(&capture.start, updated_at, objects).await;
                 if let Err(err) = confirmed.and_then(|()| self.check_same_access(attached)) {
                     return Ok(FlushAttempt::Repeat(err.to_string()));
                 }
+                crash_point();
                 manager.save_mark(&lease);
-                self.record_confirmed_snapshot(attached, &lease, named)
+                self.record_confirmed_snapshot(attached, &lease, named, capture.until_ns)
                     .await?;
-                Ok(FlushAttempt::Confirmed(new.digest))
+                Ok(FlushAttempt::Confirmed(digest))
             }
             FlushOutcome::OwnUpdate { lease } => {
                 self.go_on_from(attached, workspace, *lease).await?;
@@ -764,29 +864,36 @@ impl SpaceDaemon {
                 ))
             }
             FlushOutcome::OwnRelease { lease } => {
-                self.undo_own_release(attached, subkeys, &held, &lease)
-                    .await?;
+                self.reattach(attached, workspace, &lease).await?;
                 Ok(FlushAttempt::Repeat(
                     "an earlier release of the lease had taken effect".into(),
                 ))
             }
-            FlushOutcome::Fenced {
-                quarantine,
-                winning_lease,
-                ..
-            } => {
-                let manager = attached.lease_manager(subkeys);
-                let created_at = quarantine.created_at;
-                let confirmed = manager.confirm(&start, created_at, &new.objects).await;
-                if let Err(err) = confirmed.and_then(|()| self.check_same_access(attached)) {
-                    return Ok(FlushAttempt::Repeat(err.to_string()));
-                }
-                let epoch = quarantine.fenced_epoch;
-                self.apply_fenced_quarantine(attached, subkeys, epoch, &winning_lease)
+            FlushOutcome::Taken { winning_lease } => {
+                self.fence(attached, subkeys, workspace, &winning_lease, capture)
                     .await
-                    .map(FlushAttempt::Confirmed)
             }
         }
+    }
+
+    /// Store a snapshot of `workspace` with every edit made until now.
+    async fn capture(
+        &self,
+        attached: &mut AttachedSpace,
+        subkeys: &AttachSubkeys,
+        workspace: &WorkspaceName,
+    ) -> Result<Capture> {
+        let start = FlushStart::sample(attached.store.as_ref(), &attached.known, workspace).await?;
+        let active = attached.active_lease_mut(workspace)?;
+        active.seq = active.seq.saturating_add(1);
+        let until_ns = attached.vfs.begin_capture(workspace)?;
+        let snapshot = self.upload_snapshot(attached, subkeys, workspace).await?;
+        crash_point();
+        Ok(Capture {
+            start,
+            until_ns,
+            snapshot,
+        })
     }
 
     async fn upload_snapshot(
@@ -794,7 +901,6 @@ impl SpaceDaemon {
         attached: &AttachedSpace,
         subkeys: &AttachSubkeys,
         workspace: &WorkspaceName,
-        held: &AcceptedLease,
     ) -> Result<UploadedSnapshot> {
         let active = attached.active_lease(workspace)?;
         let confirmed = active.confirmed;
@@ -810,32 +916,13 @@ impl SpaceDaemon {
             access: &attached.known,
             keys: &subkeys.domain_keys,
             space_id: attached.config.space_id,
-            held,
+            held: active.held.accepted(),
             seq: active.seq,
             parent_snapshot: (confirmed != empty_workspace_digest()).then_some(confirmed),
             host_endpoint: attached.host_endpoint,
             ignore: attached.ignore.clone(),
         })
         .await
-    }
-
-    /// Attach a workspace again whose release took effect although it was reported as failed.
-    ///
-    /// The release kept the snapshot, so the local tree and the carry set still apply.
-    async fn undo_own_release(
-        &self,
-        attached: &mut AttachedSpace,
-        subkeys: &AttachSubkeys,
-        held: &AcceptedLease,
-        released: &AcceptedLease,
-    ) -> Result<()> {
-        let workspace = &held.lease().workspace;
-        let grant = Some(attached.grant.clone());
-        let again = attached
-            .lease_manager(subkeys)
-            .reattach(&self.member_signer, grant, released, held)
-            .await?;
-        self.go_on_from(attached, workspace, again).await
     }
 
     /// Hold `lease`, which this daemon has stored itself. A new epoch needs a new certificate.
@@ -848,9 +935,14 @@ impl SpaceDaemon {
         assert_eq!(lease.lease().workspace, *workspace);
         let epoch = lease.lease().epoch;
         let active = attached.active_lease_mut(workspace)?;
-        let before = std::mem::replace(&mut active.held, lease);
-        assert!(epoch >= before.lease().epoch);
-        if epoch == before.lease().epoch || !attached.config.commit_signing {
+        if active.held.accepted() == &lease {
+            return Ok(());
+        }
+        let before = active.held.lease().epoch;
+        active.held.go_on_from(lease);
+        attached.save(|_| Ok(()))?;
+        crash_point();
+        if epoch == before || !attached.config.commit_signing {
             return Ok(());
         }
         // Without one, the next commit asks for it.
@@ -866,12 +958,27 @@ impl SpaceDaemon {
         attached: &mut AttachedSpace,
         flushed: &AcceptedLease,
         named: BTreeSet<Blake3Digest>,
+        until_ns: u64,
     ) -> Result<()> {
-        let lease = flushed.lease();
+        let (lease, now) = (flushed.lease(), self.options.clock.now_unix());
         let active = attached.active_lease_mut(&lease.workspace)?;
-        assert_eq!(active.held, *flushed);
+        assert_eq!(active.held.accepted(), flushed);
         active.carry = named;
         active.confirmed = lease.root_snapshot;
+        active.last_flush_at = Some(now);
+        attached.save(|tx| {
+            put_carry(
+                tx,
+                &lease.workspace,
+                &attached.active_lease(&lease.workspace)?.carry,
+            )?;
+            tx.update_edits(|edits| {
+                edits.confirm(&lease.workspace, until_ns);
+                true
+            })
+        })?;
+        crash_point();
+        let active = attached.active_lease(&lease.workspace)?;
         let announcement = ControlFrame::AnnounceSnapshot {
             slice: SliceKind::LeasedWorkspace,
             workspace: Some(lease.workspace.clone()),
@@ -884,64 +991,22 @@ impl SpaceDaemon {
         Ok(())
     }
 
-    /// Give up a workspace that another host has taken, and show that host's tree in its place.
-    ///
-    /// The local tree is moved and not built from the quarantined snapshot, so that edits made
-    /// while the flush ran stay readable on this host.
-    async fn apply_fenced_quarantine(
-        &self,
-        attached: &mut AttachedSpace,
-        subkeys: &AttachSubkeys,
-        fenced_epoch: u64,
-        winning: &AcceptedLease,
-    ) -> Result<Blake3Digest> {
-        let workspace = &winning.lease().workspace;
-        attached.vfs.fence_workspace(workspace);
-        attached.leases.remove(workspace);
-        let (store, authority) = (attached.store.as_ref(), attached.authority(subkeys));
-        let winner = match load_snapshot(&self.mesh, store, &authority, winning).await {
-            Ok(loaded) => Some(loaded.tree),
-            Err(err) => {
-                warn!(%workspace, error = %err, "the other host's tree cannot be shown");
-                None
-            }
-        };
-        let name = format!("{workspace}@epoch-{fenced_epoch}");
-        let moved = attached.vfs.quarantine_workspace(workspace, &name, winner);
-        if let Err(err) = moved {
-            warn!(%workspace, error = %err, "the workspace still shows this host's own tree");
-        }
-        self.publish_peer_presence(attached).await;
-        Err(SpaceError::LeaseFenced {
-            workspace: workspace.to_string(),
-            local_epoch: fenced_epoch,
-            remote_epoch: winning.lease().epoch,
-        })
-    }
-
-    /// Store the last edits of a workspace and release it. If that fails, it is still held and
-    /// can be written to, unless another host has taken it.
+    /// Flush and release a workspace. No edit is accepted meanwhile, because nobody would store
+    /// it. If this fails, the workspace can be edited again.
     async fn release_workspace_locked(
         &self,
         attached: &mut AttachedSpace,
         workspace: &WorkspaceName,
     ) -> Result<()> {
         attached.active_lease(workspace)?;
-        if attached.nfs.is_some() {
-            if let Some(mountpoint) = &attached.mountpoint {
-                self.write_back(mountpoint).await?;
-            }
-        }
+        self.write_back_mounted(attached).await?;
         // The next attach replaces the tree, so no edit may be made that the flush has missed.
         attached.vfs.release_workspace_lease(workspace);
         let released = match self.flush_workspace_locked(attached, workspace).await {
             Ok(snapshot) => self.release_flushed(attached, workspace, snapshot).await,
             Err(err) => Err(err),
         };
-        let permitted = attached.grant.allows_workspace_write(workspace);
-        if released.is_err() && permitted && attached.leases.contains_key(workspace) {
-            attached.vfs.activate_workspace_lease(workspace)?;
-        }
+        attached.let_edit(workspace)?;
         released
     }
 
@@ -952,6 +1017,9 @@ impl SpaceDaemon {
         workspace: &WorkspaceName,
         final_snapshot: Blake3Digest,
     ) -> Result<()> {
+        self.keep_content(attached, workspace, Leaving::Workspace)
+            .await?;
+        crash_point();
         let (mut attempts, signer) = (AccessAttempts::default(), &self.member_signer);
         loop {
             let now = self.options.clock.now_unix();
@@ -964,9 +1032,9 @@ impl SpaceDaemon {
                 Ok(_) => break,
             }
         }
-        attached.vfs.release_workspace_lease(workspace);
-        // Removing ActiveLease drops and zeroizes its memory-only commit-signing key.
-        attached.leases.remove(workspace);
+        crash_point();
+        attached.forget_workspace(workspace)?;
+        crash_point();
         Ok(())
     }
 
@@ -1259,7 +1327,7 @@ impl SpaceDaemon {
             revocations: grant.revocations.clone(),
         };
         // The journal comes first: a signature that was handed out must not lose its attestation.
-        journal(&attached.local.store, &domain_keys, &pending)?;
+        journal(attached.local.store(), &domain_keys, &pending)?;
         let own = OwnRecord {
             time: time.record_time(&pending.key(&domain_keys)),
             record: pending.attestation,
@@ -1298,7 +1366,7 @@ impl SpaceDaemon {
         let records = CombinedCommitRecords {
             local_certs: &attached.certs_by_id,
             local_atts: &attached.attestations_by_payload,
-            unstored: attached.local.store.journal_keys()?,
+            unstored: attached.local.store().journal_keys()?,
             store_time: self.store_clock.estimate(),
             s3: S3CommitRecords {
                 store: attached.store.as_ref(),
@@ -1444,15 +1512,6 @@ pub fn is_allowed_exec_env_key(name: &str) -> bool {
     !ENV_DENY_PREFIXES
         .iter()
         .any(|prefix| name.starts_with(prefix))
-}
-
-fn hex_bytes(bytes: &[u8]) -> String {
-    let mut out = String::with_capacity(bytes.len() * 2);
-    for b in bytes {
-        use std::fmt::Write as _;
-        let _ = write!(out, "{b:02x}");
-    }
-    out
 }
 
 /// Decode the commit in a `SignCommit` request.

@@ -486,14 +486,9 @@ async fn disable_local_capability(cap: &CapabilityName, force: bool) -> Result<(
     let active = bus.list_capabilities().await?;
     for desc in active.into_iter().filter(|d| d.capability == *cap) {
         if cap.as_str() == "spaces" {
-            let req = space_core::model::SpaceIpcRequest::Unmount {
-                ipc_version: space_core::limits::IPC_VERSION_V1,
-                force,
-                offline: false,
-            };
-            let reply = crate::bus::ask_space(Path::new(&desc.control_socket), &req).await?;
             // A Space that is still mounted has to stay registered.
-            crate::space::expect_space_ok(&desc.instance, None, reply)?;
+            let socket = Path::new(&desc.control_socket);
+            crate::space::unmount_at(socket, &desc.instance, force).await?;
         }
         let _ = bus
             .request(&kleya_ipc::BusRequest::UnregisterCapability {

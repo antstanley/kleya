@@ -22,15 +22,18 @@ use space_core::{
             WorkerRequest, WorkerResponse,
         },
         Blake3Digest, GrantRole, InodeEntry, InodePayload, IrohEndpointId, KeyId, LeaseMark,
-        LeaseMode, SliceKind, SpaceIpcErrorCode, SpaceIpcRequest, SpaceIpcResponse, VcsMode,
-        WorkspaceLease, WorkspaceName,
+        LeaseMode, LocalStoreRecord, SliceKind, SpaceIpcErrorCode, SpaceIpcRequest,
+        SpaceIpcResponse, VcsMode, WorkspaceFlushState, WorkspaceLease, WorkspaceName,
     },
     packlet::{decode_full_packlet, PackletBuilder},
     ports::{Clock, Conditional, ObjectData, ObjectMeta, ObjectStore, PutCondition, StoredRecord},
     Result, SpaceError,
 };
 use space_daemon::{records::put_sealed, run::RunningDaemon, worker::execute_worker};
-use space_nfs::proto::{CreateHow3, SAttr3};
+use space_nfs::{
+    proto::{access3, CreateHow3, SAttr3},
+    SpaceVfs,
+};
 use std::{
     collections::{BTreeMap, BTreeSet},
     future::Future,
@@ -44,6 +47,7 @@ use tempfile::TempDir;
 mod access;
 mod flush;
 mod gc;
+mod kept;
 mod orders;
 mod recover;
 
@@ -51,7 +55,7 @@ const HOUR: u64 = 3_600;
 const DAY: u64 = 24 * HOUR;
 
 /// Files of a tree by their path.
-type Files = BTreeMap<String, Vec<u8>>;
+pub type Files = BTreeMap<String, Vec<u8>>;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Op {
@@ -62,6 +66,14 @@ enum Op {
     Put,
     Delete,
     List,
+}
+
+/// What was read from a store, or `None` if it was locked by then. No other failure is expected.
+fn if_open<T>(vfs: &SpaceVfs, read: Result<T>) -> Option<T> {
+    match read {
+        Err(_) if vfs.store().is_locked() => None,
+        read => Some(read.unwrap()),
+    }
 }
 
 /// One request, before it reaches the bucket. The first of a line has number 0.
@@ -270,15 +282,21 @@ impl Lab {
             ws: WorkspaceName::new("agent-1").unwrap(),
             operator: super::short_tmp(),
         };
-        let (root, keys) = (&lab.auth.root, &lab.auth.keys);
-        let name = lab.auth.config.space_name.clone();
-        let manifest = sign_space_manifest(root, keys, name, VcsMode::Git, T0, vec![]).unwrap();
+        lab.put_manifest(vec![]).await;
+        Arc::new(lab)
+    }
+
+    /// Store the manifest of the Space with these patterns of files that no snapshot has. The
+    /// default ones apply if there are none.
+    async fn put_manifest(&self, ignore: Vec<String>) {
+        let (root, keys) = (&self.auth.root, &self.auth.keys);
+        let name = self.auth.config.space_name.clone();
+        let manifest = sign_space_manifest(root, keys, name, VcsMode::Git, T0, ignore).unwrap();
         let (key, aad) = (s3_keys::manifest(), b"kleya-space-manifest-v1");
         let any = PutCondition::Unconditional;
-        put_sealed(lab.disk.as_ref(), keys, key, aad, &manifest, any)
+        put_sealed(self.disk.as_ref(), keys, key, aad, &manifest, any)
             .await
             .unwrap();
-        Arc::new(lab)
     }
 
     fn line(&self) -> Arc<Line> {
@@ -328,29 +346,13 @@ impl Lab {
         self.disk.delete(key).await.unwrap();
     }
 
-    /// Read every file of a stored snapshot, or say what is missing. This does not use the code
-    /// under test beyond decoding single objects.
     async fn files_of(&self, digest: &Blake3Digest) -> std::result::Result<Files, String> {
-        if *digest == empty_workspace_digest() {
-            return Ok(Files::new());
-        }
-        let key = s3_keys::snapshot(digest);
-        let object = self.disk.get(&key).await.unwrap();
-        let bytes = object.ok_or_else(|| format!("{key} is gone"))?.bytes;
-        let bundle = decode_snapshot(&self.seen(), &bytes).map_err(|e| e.to_string())?;
-        read_files(&bundle, &self.chunks().await)
+        files_of(self.disk.as_ref(), &self.seen(), digest).await
     }
 
     /// Every chunk in the bucket.
     async fn chunks(&self) -> BTreeMap<Blake3Digest, Vec<u8>> {
-        let mut chunks = BTreeMap::new();
-        for key in self.keys("packlets/").await {
-            let bytes = self.disk.get(&key).await.unwrap().unwrap().bytes;
-            if let Ok(packlet) = decode_full_packlet(&self.seen(), &bytes) {
-                chunks.extend(packlet.chunks);
-            }
-        }
-        chunks
+        chunks_in(self.disk.as_ref(), &self.seen()).await
     }
 
     /// Whether other hosts accept the time of the stored lease.
@@ -595,6 +597,37 @@ impl Lab {
     }
 }
 
+/// Read every file of a stored snapshot, or say what is missing. This does not use the code under
+/// test beyond decoding single objects.
+pub async fn files_of(
+    store: &dyn ObjectStore,
+    keys: &SpaceDomainKeys,
+    digest: &Blake3Digest,
+) -> std::result::Result<Files, String> {
+    if *digest == empty_workspace_digest() {
+        return Ok(Files::new());
+    }
+    let key = s3_keys::snapshot(digest);
+    let object = store.get(&key).await.unwrap();
+    let bytes = object.ok_or_else(|| format!("{key} is gone"))?.bytes;
+    let bundle = decode_snapshot(keys, &bytes).map_err(|e| e.to_string())?;
+    read_files(&bundle, &chunks_in(store, keys).await)
+}
+
+async fn chunks_in(
+    store: &dyn ObjectStore,
+    keys: &SpaceDomainKeys,
+) -> BTreeMap<Blake3Digest, Vec<u8>> {
+    let mut chunks = BTreeMap::new();
+    for packlet in store.list("packlets/").await.unwrap() {
+        let bytes = store.get(&packlet.key).await.unwrap().unwrap().bytes;
+        if let Ok(packlet) = decode_full_packlet(keys, &bytes) {
+            chunks.extend(packlet.chunks);
+        }
+    }
+    chunks
+}
+
 fn into_plan(response: WorkerResponse) -> RecoverPlan {
     match response {
         WorkerResponse::RecoverPlan(plan) => *plan,
@@ -706,20 +739,25 @@ impl Host {
     /// Start the daemon and attach the Space with a grant of the first generation.
     async fn start(&mut self) {
         self.spawn();
+        assert_eq!(self.deliver_grant().await, SpaceIpcResponse::Ok);
+    }
+
+    /// Attach the Space with a new grant for everything.
+    async fn deliver_grant(&self) -> SpaceIpcResponse {
         let ipc_version = IPC_VERSION_V1;
         let enroll = self.ipc(SpaceIpcRequest::EnrollInfo { ipc_version }).await;
         let now = self.lab.clock.now_unix();
         let (role, until) = (GrantRole::Writer, now + 400 * DAY);
         let auth = &self.lab.auth;
         let attach = build_custom_attach_request(auth, &enroll, role, vec![], now, until);
-        assert_eq!(self.ipc(attach).await, SpaceIpcResponse::Ok);
+        self.ipc(attach).await
     }
 
     async fn ipc(&self, request: SpaceIpcRequest) -> SpaceIpcResponse {
         Box::pin(self.daemon().daemon().handle_ipc(request)).await.0
     }
 
-    /// End the daemon without anything reaching the bucket.
+    /// End the daemon without letting it store anything. The local store stays, as after a crash.
     async fn crash(&mut self) {
         // A daemon that is stopped tries to flush, which a crashed one cannot.
         self.line.before_each(|_| async { Act::Fail });
@@ -727,10 +765,20 @@ impl Host {
         self.line.clear();
     }
 
-    /// Crash, start again and take the workspace. All its files are then unmodified ones that
-    /// come from the bucket.
-    async fn rehydrate(&mut self) {
+    /// Crash and lose the local store, but not the lease marks.
+    async fn crash_and_lose_the_store(&mut self) {
         self.crash().await;
+        let space = &self.lab.auth.config.space_name;
+        let store = LocalStoreRecord::store_dir(&self.node.state_dir(), space);
+        if store.exists() {
+            std::fs::remove_dir_all(store).unwrap();
+        }
+    }
+
+    /// Lose the local store, start again and take the workspace. All its files are then
+    /// unmodified ones that come from the bucket.
+    async fn rehydrate(&mut self) {
+        self.crash_and_lose_the_store().await;
         self.start().await;
         self.hold(true).await;
     }
@@ -777,6 +825,7 @@ impl Host {
             ipc_version: IPC_VERSION_V1,
             force: false,
             offline: false,
+            discard: false,
         })
         .await
     }
@@ -789,6 +838,56 @@ impl Host {
             } => leased_workspaces,
             other => panic!("expected a status, got {other:?}"),
         }
+    }
+
+    /// Whether the workspace of the lab is in the lease list of this host.
+    async fn holds(&self) -> bool {
+        self.leased().await.contains(&self.lab.ws)
+    }
+
+    /// The files at the top of each quarantined tree.
+    async fn quarantined_files(&self) -> Vec<Files> {
+        let trees = self.quarantined_if_active().await;
+        trees.expect("the Space is attached")
+    }
+
+    /// The same, or `None` if the Space is suspended or was while this looked.
+    async fn quarantined_if_active(&self) -> Option<Vec<Files>> {
+        let vfs = self.daemon().daemon().vfs().await?;
+        let Some(all) = if_open(&vfs, vfs.lookup_rel_path("ws/.quarantine"))? else {
+            return Some(Vec::new());
+        };
+        let mut trees = Vec::new();
+        for (tree, inode) in if_open(&vfs, vfs.store().get_dirents(all))? {
+            let mut kept = Files::new();
+            for (name, _) in if_open(&vfs, vfs.store().get_dirents(inode))? {
+                let path = format!(".quarantine/{tree}/{name}");
+                kept.extend(self.read(&path).await.map(|bytes| (name, bytes)));
+            }
+            trees.push(kept);
+        }
+        Some(trees)
+    }
+
+    /// Flush state of the workspace of the lab, if it is held or fenced here.
+    async fn state(&self) -> Option<WorkspaceFlushState> {
+        let ipc_version = IPC_VERSION_V1;
+        let answer = self.ipc(SpaceIpcRequest::Status { ipc_version }).await;
+        let SpaceIpcResponse::Status { durability, .. } = answer else {
+            panic!("expected a status, got {answer:?}");
+        };
+        let workspaces = durability.unwrap().workspaces;
+        let status = workspaces.iter().find(|w| w.workspace == self.lab.ws);
+        status.map(|status| status.state)
+    }
+
+    /// Whether the workspace of the lab cannot be edited here, for example because it was lost
+    /// and its edits are not in quarantine yet.
+    async fn is_read_only(&self) -> bool {
+        let vfs = self.daemon().daemon().vfs().await.unwrap();
+        let root = self.find(self.lab.ws.as_str()).await.unwrap();
+        let (allowed, _) = vfs.access(root, access3::MODIFY).unwrap();
+        allowed == 0
     }
 
     async fn flush(&self) -> Result<Blake3Digest> {
@@ -832,7 +931,7 @@ impl Host {
 
     async fn read(&self, path: &str) -> Option<Vec<u8>> {
         let vfs = self.daemon().daemon().vfs().await?;
-        let inode = vfs.lookup_rel_path(&format!("ws/{path}")).unwrap()?;
+        let inode = if_open(&vfs, vfs.lookup_rel_path(&format!("ws/{path}")))??;
         let read = vfs.read(inode, 0, 1 << 20).await.ok()?;
         assert!(read.eof);
         Some(read.data)

@@ -105,6 +105,9 @@ pub const ACCESS_READ_TIMEOUT: Duration = Duration::from_secs(30);
 /// Maximum number of commit attestations waiting in the journal.
 pub const ATTESTATION_JOURNAL_MAX: usize = 4_096;
 
+/// Most characters of an error that the status of a workspace repeats.
+pub const FLUSH_ERROR_CHARS_MAX: usize = 1_024;
+
 /// Bytes per GiB used to convert `SpaceConfig.cache_max_gib`.
 pub const BYTES_PER_GIB: u64 = 1024 * 1024 * 1024;
 

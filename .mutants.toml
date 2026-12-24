@@ -14,9 +14,11 @@ examine_globs = [
     "crates/kleya-core/src/commands/connect.rs",
     "crates/kleya-core/src/bootstrap/encode.rs",
     "crates/space-core/src/access/*.rs",
+    "crates/space-core/src/leases/held.rs",
     "crates/space-core/src/lost_files.rs",
     "crates/space-core/src/model/access.rs",
     "crates/space-core/src/model/access_search.rs",
+    "crates/space-core/src/model/durability.rs",
     "crates/space-core/src/model/lease_mark.rs",
     "crates/space-core/src/record_time.rs",
     "crates/space-daemon/src/packlets.rs",
@@ -24,6 +26,7 @@ examine_globs = [
     "crates/space-daemon/src/worker/writers.rs",
     "crates/space-nfs/src/cache/index.rs",
     "crates/space-nfs/src/peer.rs",
+    "crates/space-nfs/src/storage/edits.rs",
     "crates/space-nfs/src/volume.rs",
 ]
 

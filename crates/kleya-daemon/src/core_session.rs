@@ -167,7 +167,20 @@ async fn dispatch_node_core_frame(frame: CoreFrame, services: NodeServices<'_>) 
                 payload_b64,
             },
             _,
-        ) => handle_capability_control(router, &capability, &instance, &payload_b64).await,
+        ) => {
+            let kept = supervisor
+                .is_some_and(|sup| capability.as_str() == "spaces" && sup.has_store_of(&instance));
+            handle_capability_control(router, (&capability, &instance), &payload_b64, kept).await
+        }
+        (
+            CoreFrame::EnableCapability {
+                capability,
+                instance,
+            },
+            Some(sup),
+        ) if capability.as_str() == "spaces" && instance != "default" => {
+            acknowledge(sup.start_space(&instance, router).await)
+        }
         (
             CoreFrame::EnableCapability {
                 capability,
@@ -273,11 +286,15 @@ async fn install_capability(
     acknowledge(ended.unwrap_or_else(|_| Err(failure("the installation ended unexpectedly"))))
 }
 
+/// Forward one request to a capability.
+///
+/// `not-found` tells the controller that a Space has nothing to lose here, so that is not the
+/// answer for one that has `kept` a local store although its daemon does not run.
 async fn handle_capability_control(
     router: &BusRouter,
-    capability: &kleya_core::CapabilityName,
-    instance: &str,
+    (capability, instance): (&kleya_core::CapabilityName, &str),
     payload_b64: &str,
+    kept: bool,
 ) -> CoreFrame {
     if kleya_ipc::validate_instance_id(instance).is_err() {
         return CoreFrame::Error {
@@ -286,6 +303,15 @@ async fn handle_capability_control(
         };
     }
     let Some(desc) = router.find_capability(capability, instance) else {
+        if kept {
+            return CoreFrame::Error {
+                code: CoreErrorCode::Io,
+                reason: format!(
+                    "the daemon of space '{instance}' is not running, and its local store may \
+                     have edits that are not stored in the bucket"
+                ),
+            };
+        }
         return CoreFrame::Error {
             code: CoreErrorCode::NotFound,
             reason: format!("capability {capability}/{instance} is not registered"),
@@ -1220,6 +1246,27 @@ mod tests {
             expected.extend_from_slice(&opaque_payload);
             assert_eq!(decoded, expected);
 
+            // A Space without a daemon is unknown, unless it has left a store.
+            for (space, expected) in [
+                ("kept", CoreErrorCode::Io),
+                ("gone", CoreErrorCode::NotFound),
+            ] {
+                let request = CoreFrame::CapabilityControl {
+                    capability: CapabilityName::new("spaces")?,
+                    instance: space.into(),
+                    payload_b64: STANDARD.encode(b"hi"),
+                };
+                ctrl_ch.send(&request).await?;
+                let answer = ctrl_ch.receive().await?;
+                let CoreFrame::Error { code, reason } = answer else {
+                    return Err(Error::Io(std::io::Error::other("expected an error")));
+                };
+                assert_eq!(
+                    (code, reason.contains("local store")),
+                    (expected, space == "kept")
+                );
+            }
+
             // Unknown capability instance returns NotFound cleanly
             ctrl_ch
                 .send(&CoreFrame::CapabilityControl {
@@ -1243,14 +1290,19 @@ mod tests {
             Ok::<_, Error>(())
         };
 
+        let units = Arc::new(crate::units::SystemdUnitController { user_scope: true });
+        let supervisor = CapabilitySupervisor::new(tmp.path().join("bin"), units);
+        let supervisor = Arc::new(supervisor.with_spaces_dir(tmp.path().to_path_buf()));
         let services = NodeServices {
             conn: None,
             router: &router,
-            supervisor: None,
+            supervisor: Some(&supervisor),
             updater: None,
         };
         let records = TrustRecords::default();
         let record = records.at(&bpath);
+        std::fs::create_dir_all(tmp.path().join("kept/store"))?;
+        std::fs::write(tmp.path().join("kept/store/store.json"), "{}")?;
         let server = serve_core_session(services, &mut node_ch, &mut binding, record);
         tokio::try_join!(client, server)?;
         assert_eq!(binding.state, HostBindingState::Revoked);

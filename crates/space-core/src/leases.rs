@@ -26,6 +26,11 @@ use crate::{
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
+mod held;
+
+pub use held::HeldLease;
+use held::OwnLease;
+
 pub use crate::authority::{GIT_LOCK_AAD, LEASE_AAD, QUARANTINE_AAD};
 
 /// Local lifecycle state of a workspace lease on a participating host.
@@ -97,15 +102,26 @@ pub enum FlushOutcome {
         /// Lease now stored, without a holder.
         lease: Box<AcceptedLease>,
     },
-    /// Remote epoch superseded ours; local edits were quarantined and lease is now read-only.
-    Fenced {
-        /// Published signed quarantine record.
-        quarantine: Box<QuarantineRecord>,
-        /// Anonymized S3 key of the quarantine record.
-        quarantine_key: String,
-        /// Winning remote lease.
+    /// Nothing was written, because someone else has taken the workspace. Its edits here belong
+    /// in a quarantine, see [`WorkspaceLeaseManager::publish_quarantine`].
+    Taken {
+        /// Winning lease, which has a newer epoch than the held one.
         winning_lease: Box<AcceptedLease>,
     },
+}
+
+/// The stored lease of a workspace, seen from the host that holds or held it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CurrentLease {
+    /// This host stored it last, to hold the workspace or to release it. It is the one that the
+    /// next lease of this host replaces.
+    Own(AcceptedLease),
+    /// This host stored it last, to hold the workspace, but too late or after its access had
+    /// ended. No other host accepts it, and parts of its snapshot may have been deleted before
+    /// it was stored. So the next lease must name a new snapshot.
+    OwnRefused(AcceptedLease),
+    /// Someone else has taken the workspace, with a newer epoch.
+    Taken(AcceptedLease),
 }
 
 /// When one attempt to flush a workspace began, by the store's time.
@@ -257,117 +273,106 @@ impl<'a> WorkspaceLeaseManager<'a> {
     /// Check, before a flush uploads anything, that the stored lease is acceptable and is `held`
     /// or a newer one, and return the lease that the flush is to replace.
     ///
-    /// A missing or older lease fails here. An update by this daemon whose answer was lost is
+    /// A missing or older lease fails here. An update by this host whose answer was lost is
     /// returned in place of `held`, because its `ETag` is the one to replace. It has a newer
     /// epoch if it is the end of an unanswered [`WorkspaceLeaseManager::reattach`]. Its mark is not
     /// saved: nothing has confirmed yet that its snapshot will last. Any other newer lease is
     /// dealt with by the flush, so `held` is returned.
-    pub async fn check_held(
-        &self,
-        signer: &HybridSigningKeyPair,
-        held: &AcceptedLease,
-    ) -> Result<AcceptedLease> {
-        match self.compare_with_held(signer, held).await? {
+    pub async fn check_held(&self, held: &HeldLease) -> Result<AcceptedLease> {
+        match self.compare_with_held(held).await?.0 {
             StoredLease::OwnUpdate(own) => {
                 assert_eq!(own.lease().holder, held.lease().holder);
                 assert!(own.lease().epoch >= held.lease().epoch);
                 Ok(own)
             }
             StoredLease::Held | StoredLease::OwnRelease(_) | StoredLease::Other(_) => {
-                Ok(held.clone())
+                Ok(held.accepted().clone())
             }
         }
     }
 
-    /// Whether another host has taken the workspace of `held` since this daemon stored or read
-    /// that lease. An update or a release by this daemon itself does not count.
-    pub async fn is_taken(
-        &self,
-        signer: &HybridSigningKeyPair,
-        held: &AcceptedLease,
-    ) -> Result<bool> {
-        match self.compare_with_held(signer, held).await? {
+    /// Find out who has stored the current lease of the workspace of `held`.
+    ///
+    /// Fails if it is missing, refused, older than what this host knows, or of the same epoch as
+    /// `held` although this host has not stored it.
+    pub async fn current(&self, held: &HeldLease) -> Result<CurrentLease> {
+        let (found, is_refused) = self.compare_with_held(held).await?;
+        match found {
+            StoredLease::Held if is_refused => {
+                Ok(CurrentLease::OwnRefused(held.accepted().clone()))
+            }
+            StoredLease::Held => Ok(CurrentLease::Own(held.accepted().clone())),
+            StoredLease::OwnUpdate(own) if is_refused => Ok(CurrentLease::OwnRefused(own)),
+            // A release keeps the snapshot of the lease before it, which was complete.
+            StoredLease::OwnUpdate(own) | StoredLease::OwnRelease(own) => {
+                Ok(CurrentLease::Own(own))
+            }
             StoredLease::Other(other) => {
                 assert_eq!(other.lease().workspace, held.lease().workspace);
-                Ok(other.lease().epoch > held.lease().epoch)
+                newer_lease(held.lease(), other).map(CurrentLease::Taken)
             }
-            StoredLease::Held | StoredLease::OwnUpdate(_) | StoredLease::OwnRelease(_) => Ok(false),
         }
     }
 
-    /// Read the stored lease and compare it with `held`.
+    /// Read the stored lease and compare it with `held`. Also returns whether other hosts refuse
+    /// it for the time at which it was stored.
     ///
-    /// Only this daemon has the key of `signer`, so a lease it signed is recognised by the key
-    /// and not judged by its storage time: an update that reached the store too late for other
-    /// readers is still the one the next flush must replace.
-    async fn compare_with_held(
-        &self,
-        signer: &HybridSigningKeyPair,
-        held: &AcceptedLease,
-    ) -> Result<StoredLease> {
+    /// Only this host has had the keys noted in `held`, so a lease that one of them signed is
+    /// recognised by the key and not judged by its storage time: an update that reached the store
+    /// too late for other readers is still the one the next flush must replace.
+    async fn compare_with_held(&self, held: &HeldLease) -> Result<(StoredLease, bool)> {
         let workspace = &held.lease().workspace;
         let key = s3_keys::workspace_lease(self.authority.keys, workspace);
         // Read the mark first, as `fetch` does.
         let known = self.marks.mark(workspace)?;
-        let newest = newest_mark(known, held.mark());
+        let newest = newest_mark(known, held.accepted().mark());
         let stored = self.store.get_record(&key).await?;
+        let judged = stored.as_ref().map(|it| self.authority.lease(&key, it));
         if let Some(stored) = &stored {
-            if stored.etag == held.etag() {
-                return Ok(StoredLease::Held);
+            let is_refused = matches!(judged, Some(Err(SpaceError::RecordTimeRejected { .. })));
+            if stored.etag == held.accepted().etag() {
+                return Ok((StoredLease::Held, is_refused));
             }
-            if let Some(own) = self.own_lease(&key, stored, signer, held, &newest) {
-                return Ok(own);
+            if let Some(own) = self.own_lease(&key, stored, held, &newest) {
+                return Ok((own, is_refused));
             }
         }
-        let found = match &stored {
-            Some(stored) => Some(self.authority.lease(&key, stored)?),
-            None => None,
-        };
-        let accepted = self.authority.check_mark(workspace, found, Some(newest))?;
+        let accepted = self
+            .authority
+            .check_mark(workspace, judged.transpose()?, Some(newest))?;
         let other = accepted.ok_or_else(|| SpaceError::NotFound { key })?;
         // A lease of the same epoch is a conflict, which must not raise this host's mark.
         if other.lease().epoch > held.lease().epoch {
             self.marks.save(workspace, other.mark())?;
         }
-        Ok(StoredLease::Other(other))
+        Ok((StoredLease::Other(other), false))
     }
 
-    /// Recognise a lease that this daemon stored without learning that it had succeeded.
+    /// Recognise a lease that this host stored without learning that it had succeeded.
     ///
     /// It must follow `newest`, or else it was put back after this host had accepted a newer one.
     fn own_lease(
         &self,
         key: &str,
         stored: &StoredRecord,
-        signer: &HybridSigningKeyPair,
-        held: &AcceptedLease,
+        held: &HeldLease,
         newest: &LeaseMark,
     ) -> Option<StoredLease> {
         let lease: WorkspaceLease =
             open_record(self.authority.keys, key, LEASE_AAD, &stored.bytes).ok()?;
-        let current = held.lease();
-        let follows = LeaseMark::of(&lease).passes(newest);
-        if lease.signer_public_key != *signer.public_key()
-            || lease.workspace != current.workspace
-            || !follows
-        {
+        let own = held.recognise(&lease)?;
+        if !LeaseMark::of(&lease).passes(newest) {
             return None;
         }
         let signed_at = StoreTime::of_own_record(lease.updated_at).record_time(key);
         let authority = &self.authority;
         let (id, root) = (&authority.space_id, authority.root_public_key);
         verify_workspace_lease(&lease, id, root, authority.revocations(), &signed_at).ok()?;
-        let advanced = lease.epoch.checked_sub(current.epoch)?;
-        let is_held = lease.holder == current.holder;
-        let same_tree = lease.root_snapshot == current.root_snapshot;
-        let updated = is_held && (advanced == 0 || advanced == REATTACH_EPOCHS && same_tree);
-        let released = lease.holder.is_none() && advanced == 1 && same_tree;
-        let own = AcceptedLease::written(lease, stored.etag.clone());
-        match (updated, released) {
-            (true, _) => Some(StoredLease::OwnUpdate(own)),
-            (_, true) => Some(StoredLease::OwnRelease(own)),
-            _ => None,
-        }
+        let lease = AcceptedLease::written(lease, stored.etag.clone());
+        Some(match own {
+            OwnLease::Update => StoredLease::OwnUpdate(lease),
+            OwnLease::Release => StoredLease::OwnRelease(lease),
+        })
     }
 
     /// Save the mark of a lease this host has just stored.
@@ -517,32 +522,39 @@ impl<'a> WorkspaceLeaseManager<'a> {
         Ok(next)
     }
 
-    /// Take a workspace back after [`FlushOutcome::OwnRelease`], keeping what `held` recorded.
+    /// Take a workspace again whose stored lease, `own`, this host has stored itself: to release
+    /// it, or under a key that is gone. The snapshot stays the same.
     ///
-    /// Fails if anyone has replaced the released lease in the meantime.
+    /// The caller has noted the next epoch with the key of `signer`. `holder` is this host's
+    /// endpoint now, which may have changed as well. Fails if anyone has replaced `own` in the
+    /// meantime.
+    ///
+    /// The mark is not saved, because `own` may name a snapshot that was never confirmed. The
+    /// caller saves it if the snapshot was.
     pub async fn reattach(
         &self,
         signer: &HybridSigningKeyPair,
         grant: Option<SpaceGrant>,
-        released: &AcceptedLease,
-        held: &AcceptedLease,
+        own: &AcceptedLease,
+        holder: IrohEndpointId,
     ) -> Result<AcceptedLease> {
-        let current = released.lease();
-        assert!(current.holder.is_none());
-        assert_eq!(current.root_snapshot, held.lease().root_snapshot);
+        let current = own.lease();
         let draft = LeaseDraft {
             signer,
             grant,
             workspace: &current.workspace,
-            holder: held.lease().holder,
+            holder: Some(holder),
             epoch: next_epoch(current.epoch)?,
             mode: current.mode,
             vcs: current.vcs,
             root_snapshot: current.root_snapshot,
         };
-        let condition = PutCondition::IfMatch(released.etag().to_owned());
-        let next = self.publish(draft, Some(current), condition).await?;
-        assert!(next.lease().holder.is_some());
+        let condition = PutCondition::IfMatch(own.etag().to_owned());
+        let time = StoreTime::sample(self.store, self.authority.access).await?;
+        let next = self
+            .publish_at(time, draft, Some(current), condition)
+            .await?;
+        assert_eq!(next.lease().epoch, current.epoch + 1);
         Ok(next)
     }
 
@@ -649,16 +661,14 @@ impl<'a> WorkspaceLeaseManager<'a> {
     /// `FLUSH_COMMIT_SECONDS_MAX` since `start`.
     ///
     /// If S3 returns `PreconditionFailed` (`HTTP 412`), reads the stored lease. One that this
-    /// daemon wrote itself is reported and does not fence. For any other lease with a higher
-    /// epoch, publishes a signed [`QuarantineRecord`] preserving `dirty_snapshot` under
-    /// `quarantine/<quarantine_mac>.sealed`, and returns [`FlushOutcome::Fenced`]. If the stored
-    /// lease is missing, refused, or does not pass this host's mark, no newer lease has won: the
-    /// flush fails and writes nothing.
-    pub async fn flush_or_fence(
+    /// host wrote itself is reported and does not fence. Any other lease with a higher epoch is
+    /// returned as [`FlushOutcome::Taken`]. If the stored lease is missing, refused, or does not
+    /// pass this host's mark, no newer lease has won: the flush fails and writes nothing.
+    pub async fn flush(
         &self,
         signer: &HybridSigningKeyPair,
         grant: Option<SpaceGrant>,
-        held: &AcceptedLease,
+        held: &HeldLease,
         dirty_snapshot: Blake3Digest,
         start: &FlushStart,
     ) -> Result<FlushOutcome> {
@@ -670,7 +680,7 @@ impl<'a> WorkspaceLeaseManager<'a> {
         })?;
         let draft = LeaseDraft {
             signer,
-            grant: grant.clone(),
+            grant,
             workspace,
             holder: Some(holder),
             epoch: current.epoch,
@@ -678,7 +688,7 @@ impl<'a> WorkspaceLeaseManager<'a> {
             vcs: current.vcs,
             root_snapshot: dirty_snapshot,
         };
-        let condition = PutCondition::IfMatch(held.etag().to_owned());
+        let condition = PutCondition::IfMatch(held.accepted().etag().to_owned());
         let time = StoreTime::sample(self.store, self.authority.access).await?;
         start.check(time)?;
         let written = self.publish_at(time, draft, Some(current), condition);
@@ -692,7 +702,7 @@ impl<'a> WorkspaceLeaseManager<'a> {
             Err(SpaceError::PreconditionFailed { .. }) => {}
             Err(e) => return Err(e),
         }
-        let winning = match self.compare_with_held(signer, held).await? {
+        let winning = match self.compare_with_held(held).await?.0 {
             StoredLease::OwnUpdate(own) => return Ok(own_update(own, dirty_snapshot)),
             StoredLease::OwnRelease(own) => {
                 return Ok(FlushOutcome::OwnRelease {
@@ -704,28 +714,16 @@ impl<'a> WorkspaceLeaseManager<'a> {
                     key: s3_keys::workspace_lease(self.authority.keys, workspace),
                 });
             }
-            StoredLease::Other(other) => other,
+            StoredLease::Other(other) => newer_lease(current, other)?,
         };
-        if winning.lease().epoch <= current.epoch {
-            return Err(SpaceError::Conflict {
-                reason: format!(
-                    "412 Precondition Failed without epoch advance (local={}, remote={})",
-                    current.epoch,
-                    winning.lease().epoch
-                ),
-            });
-        }
-        let (quarantine, quarantine_key) = self
-            .publish_quarantine(signer, grant, current, &winning, dirty_snapshot, start)
-            .await?;
-        Ok(FlushOutcome::Fenced {
-            quarantine: Box::new(quarantine),
-            quarantine_key,
+        Ok(FlushOutcome::Taken {
             winning_lease: Box::new(winning),
         })
     }
 
-    async fn publish_quarantine(
+    /// Store a signed [`QuarantineRecord`] that preserves `orphaned_snapshot`, which this host
+    /// has uploaded since `start`, and return the record. The caller confirms it like a commit.
+    pub async fn publish_quarantine(
         &self,
         signer: &HybridSigningKeyPair,
         grant: Option<SpaceGrant>,
@@ -733,7 +731,7 @@ impl<'a> WorkspaceLeaseManager<'a> {
         winning: &AcceptedLease,
         orphaned_snapshot: Blake3Digest,
         start: &FlushStart,
-    ) -> Result<(QuarantineRecord, String)> {
+    ) -> Result<QuarantineRecord> {
         let workspace = &fenced.workspace;
         let holder = fenced.holder.ok_or_else(|| SpaceError::Validation {
             reason: format!("workspace '{workspace}' has no lease holder to quarantine for"),
@@ -763,7 +761,7 @@ impl<'a> WorkspaceLeaseManager<'a> {
         let body = seal_record(self.authority.keys, QUARANTINE_AAD, &quarantine)?;
         put_record(self.store, &key, body, PutCondition::Unconditional).await?;
         assert!(quarantine.winning_epoch > quarantine.fenced_epoch);
-        Ok((quarantine, key))
+        Ok(quarantine)
     }
 
     /// Check that a record dated `record_time`, just stored to name the snapshot of the attempt
@@ -802,6 +800,20 @@ fn own_update(own: AcceptedLease, dirty_snapshot: Blake3Digest) -> FlushOutcome 
     }
 }
 
+/// `other`, if its epoch is newer than that of `held`. A lease of someone else that is not is a
+/// conflict, which nobody has won.
+fn newer_lease(held: &WorkspaceLease, other: AcceptedLease) -> Result<AcceptedLease> {
+    let (local, remote) = (held.epoch, other.lease().epoch);
+    if remote > local {
+        return Ok(other);
+    }
+    Err(SpaceError::Conflict {
+        reason: format!(
+            "412 Precondition Failed without epoch advance (local={local}, remote={remote})"
+        ),
+    })
+}
+
 fn newest_mark(saved: Option<LeaseMark>, held: LeaseMark) -> LeaseMark {
     saved
         .filter(|saved| saved.is_newer_than(&held))
@@ -815,10 +827,6 @@ fn next_epoch(current: u64) -> Result<u64> {
             reason: "workspace lease epoch overflow".into(),
         })
 }
-
-/// Epochs between a held lease and the one that takes the workspace back after its release: one
-/// for the release, and one for the new lease.
-const REATTACH_EPOCHS: u64 = 2;
 
 /// Validity of the record that releases `refs/git_lock.sealed`, in seconds. A lock must expire
 /// after it was acquired, so this is the shortest.

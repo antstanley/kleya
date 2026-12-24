@@ -469,16 +469,25 @@ pub enum SpaceCommand {
         #[arg(long, value_enum, default_value_t = LeaseModeArg::Strict)]
         lease_mode: LeaseModeArg,
     },
-    /// Flush dirty snapshots, release leases, and unmount a local Space
+    /// Store the last edits, release the leases, and unmount a local Space
+    ///
+    /// Edits that cannot be stored stay in an encrypted local store, and the next mount goes on
+    /// with them.
     Unmount {
         /// Space handle
         name: String,
-        /// Force unmount even if flush fails
+        /// Unmount even if the mountpoint is busy or edits cannot be stored
         #[arg(long)]
         force: bool,
-        /// Skip S3 lease release while offline
+        /// Store and release nothing, for a host without a connection
         #[arg(long)]
         offline: bool,
+        /// Delete the local store too, with edits that are stored nowhere else
+        #[arg(long)]
+        discard: bool,
+        /// Skip the confirmation of `--discard`
+        #[arg(long, requires = "discard")]
+        yes: bool,
     },
     /// Show mount, lease, and peer status for a Space
     Status {

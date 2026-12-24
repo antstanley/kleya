@@ -30,10 +30,10 @@ use space_core::{
     merkle::{encode_snapshot, hash_directory, SnapshotBundle},
     model::{
         worker::{RecoveredSource, WorkerLockAuthority, WorkerRequest, WorkerResponse},
-        AuthorIdentity, Blake3Digest, CommitAttestation, CommitVcs, ControlFrame, GitRefLock,
-        GrantRole, InodeEntry, InodePayload, IrohEndpointId, KeyId, KeyStoreKind, LeaseMode, OpId,
-        SliceKind, SpaceConfig, SpaceIpcErrorCode, SpaceIpcRequest, SpaceIpcResponse, SpaceName,
-        VcsMode, WorkspaceLease, WorkspaceName,
+        AuthorIdentity, Blake3Digest, CommitAttestation, CommitVcs, ControlFrame, DurabilityStatus,
+        GitRefLock, GrantRole, InodeEntry, InodePayload, IrohEndpointId, KeyId, KeyStoreKind,
+        LeaseMode, OpId, SliceKind, SpaceConfig, SpaceIpcErrorCode, SpaceIpcRequest,
+        SpaceIpcResponse, SpaceName, VcsMode, WorkspaceLease, WorkspaceName,
     },
     packlet::PackletBuilder,
     ports::{Clock, ObjectStore, PutCondition, SystemClock},
@@ -68,9 +68,11 @@ use tokio::{io::AsyncWriteExt, process::Command};
 use tokio_util::sync::CancellationToken;
 
 mod collection;
+mod crashes;
 mod mounts;
 #[path = "../../space-nfs/tests/support/mod.rs"]
 mod nfs_client;
+mod retained;
 mod system_mount;
 mod teardown;
 
@@ -91,7 +93,11 @@ struct TestKleyad {
 
 impl TestKleyad {
     async fn start(run_dir: PathBuf) -> Self {
-        let identity = Arc::new(HostIdentity::generate_ephemeral().unwrap());
+        Self::start_as(run_dir, HostIdentity::generate_ephemeral().unwrap()).await
+    }
+
+    async fn start_as(run_dir: PathBuf, identity: HostIdentity) -> Self {
+        let identity = Arc::new(identity);
         let ep = bind_endpoint(identity.transport.clone(), vec![], true)
             .await
             .unwrap();
@@ -901,11 +907,12 @@ async fn ipc_workspace_leases_exec_env_creds_commit_signing_and_unmount() {
                 ipc_version: IPC_VERSION_V1,
                 force: false,
                 offline: false,
+                discard: false,
             },
         )
         .await
         .unwrap(),
-        SpaceIpcResponse::Ok
+        unmounted_clean()
     );
     daemon.wait().await.unwrap();
     kleyad.stop().await;
@@ -1999,11 +2006,12 @@ async fn duplicate_space_daemon_lock_peer_presence_cleanup_and_reader_gc_rejecte
                 ipc_version: IPC_VERSION_V1,
                 force: false,
                 offline: false,
+                discard: false,
             },
         )
         .await
         .unwrap(),
-        SpaceIpcResponse::Ok
+        unmounted_clean()
     );
     daemon.wait().await.unwrap();
     assert_eq!(store.list("peers/").await.unwrap().len(), 0);
@@ -2123,8 +2131,20 @@ impl Node {
         self.tmp.path().join("state")
     }
 
+    fn store_dir(&self) -> PathBuf {
+        self.state_dir().join("alpha/store")
+    }
+
     fn marks_path(&self) -> PathBuf {
         self.state_dir().join("alpha/lease-marks.json")
+    }
+}
+
+/// Answer to an unmount that has stored and released everything.
+fn unmounted_clean() -> SpaceIpcResponse {
+    SpaceIpcResponse::Unmounted {
+        store_retained: false,
+        durability: Some(DurabilityStatus::default()),
     }
 }
 
@@ -2444,8 +2464,25 @@ async fn an_older_or_missing_lease_is_refused_after_a_restart_and_can_be_recover
             files_left_out: 0,
         }
     );
+    // The repair has a newer epoch, so what was never flushed here goes to quarantine first.
+    let fenced = t.attach_ws(&daemon, false).await;
+    assert!(
+        matches!(
+            fenced,
+            SpaceIpcResponse::Error {
+                code: SpaceIpcErrorCode::Fenced,
+                ..
+            }
+        ),
+        "{fenced:?}"
+    );
+    let vfs = daemon.daemon().vfs().await.unwrap();
+    let kept = vfs.lookup_rel_path("ws/.quarantine/agent-1@epoch-1/unsaved.txt");
+    assert!(kept.unwrap().is_some());
+    drop(vfs);
     assert_eq!(t.attach_ws(&daemon, false).await, SpaceIpcResponse::Ok);
     assert!(t.has_file(&daemon, "second.txt").await);
+    assert!(!t.has_file(&daemon, "unsaved.txt").await);
     daemon.shutdown().await.unwrap();
     node.kleyad.stop().await;
 }

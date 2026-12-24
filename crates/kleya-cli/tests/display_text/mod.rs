@@ -18,8 +18,9 @@ use kleya_ipc::{
 use serde_json::{json, Value};
 use space_core::model::{
     worker::{PlanSource, RecordFailureReason, WorkerResponse},
-    AuthorIdentity, Blake3Digest as SpaceDigest, SpaceId, SpaceIpcErrorCode, SpaceIpcRequest,
-    SpaceIpcResponse, SpaceName, WorkspaceName,
+    AuthorIdentity, Blake3Digest as SpaceDigest, DurabilityStatus, SpaceId, SpaceIpcErrorCode,
+    SpaceIpcRequest, SpaceIpcResponse, SpaceName, WorkspaceDurability, WorkspaceFlushState,
+    WorkspaceName,
 };
 use std::{
     fs,
@@ -390,6 +391,14 @@ async fn a_reason_of_a_space_is_escaped_and_keeps_its_exit_code() {
 #[tokio::test]
 async fn what_a_space_reports_is_escaped_and_exact_in_json() {
     let host = Host::new();
+    let failing = WorkspaceDurability {
+        workspace: WorkspaceName::new("main").unwrap(),
+        state: WorkspaceFlushState::Failing,
+        unflushed_files: 1,
+        unflushed_bytes: 1,
+        last_flush_at: None,
+        last_error: Some(hostile()),
+    };
     let status = SpaceIpcResponse::Status {
         space_name: SpaceName::new("demo").unwrap(),
         space_id: SpaceId::from_raw_pubkeys(&[1u8; 1952], &[2u8; 32]),
@@ -397,10 +406,15 @@ async fn what_a_space_reports_is_escaped_and_exact_in_json() {
         mountpoint: Some(hostile()),
         leased_workspaces: vec![WorkspaceName::new("main").unwrap()],
         online_peers: 2,
+        store_retained: false,
+        durability: Some(DurabilityStatus {
+            workspaces: vec![failing],
+            unpublished_areas: Vec::new(),
+        }),
     };
     let args = ["space", "status", "demo", "--json"];
     let (code, out, err) = host.ask_space(value(&status), &args[..3]).await;
-    assert_eq!((code, out.lines().count()), (0, 1), "{err}");
+    assert_eq!((code, out.lines().count()), (0, 2), "{err}");
     assert_escaped(&out);
     let (_, out, _) = host.ask_space(value(&status), &args).await;
     assert_escaped(&out);

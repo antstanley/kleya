@@ -16,7 +16,9 @@ use kleya_ipc::{
     BusResponse, CapabilityAuthPolicy, CapabilityDescriptor, CoreErrorCode, CoreFrame,
     HostBindingState, PrivateUnixListener, KLEYAD_SOCKET_NAME,
 };
-use space_core::model::{SpaceIpcErrorCode, SpaceIpcRequest, SpaceIpcResponse};
+use space_core::model::{
+    DurabilityStatus, SpaceIpcErrorCode, SpaceIpcRequest, SpaceIpcResponse, UnpublishedArea,
+};
 use std::{
     collections::{HashMap, VecDeque},
     fs,
@@ -48,6 +50,13 @@ fn busy() -> Reply {
     })
 }
 
+fn unmounted(store_retained: bool, durability: Option<DurabilityStatus>) -> SpaceIpcResponse {
+    SpaceIpcResponse::Unmounted {
+        store_retained,
+        durability,
+    }
+}
+
 /// One request to unmount: the Space, and whether it was forced.
 type Asked = (String, bool);
 
@@ -64,7 +73,7 @@ struct Lab {
 }
 
 impl Lab {
-    /// A paired Node, and Spaces that give `replies` in turn, and `ok` once these are used up.
+    /// A paired Node, and Spaces that give `replies` in turn, and then `unmounted`.
     fn new(replies: &[(&str, &[Reply])]) -> Self {
         let (tmp, bin_dir, run_dir, cfg_path) = setup_env_dir();
         let log = tmp.path().join("provider.log").display().to_string();
@@ -193,16 +202,22 @@ fn answer(request: BusRequest, node: &Mutex<Node>) -> Option<BusResponse> {
     };
     assert_eq!(capability.as_str(), "spaces");
     let payload = B64.decode(payload_b64).unwrap();
-    let SpaceIpcRequest::Unmount { force, offline, .. } = serde_json::from_slice(&payload).unwrap()
+    let request = serde_json::from_slice(&payload).unwrap();
+    let SpaceIpcRequest::Unmount {
+        force,
+        offline,
+        discard,
+        ..
+    } = request
     else {
         unreachable!("only an unmount is expected");
     };
-    assert!(!offline);
+    assert!(!offline && !discard, "no local store may be deleted");
     let mut node = node.lock().unwrap();
     node.asked.push((instance.clone(), force));
     let replies = node.replies.get_mut(&instance).unwrap();
     let reply = replies.pop_front();
-    let frame = match reply.unwrap_or(Reply::Space(SpaceIpcResponse::Ok)) {
+    let frame = match reply.unwrap_or_else(|| Reply::Space(unmounted(false, None))) {
         Reply::Space(response) => CoreFrame::CapabilityControlReply {
             payload_b64: B64.encode(serde_json::to_vec(&response).unwrap()),
         },
@@ -429,7 +444,7 @@ async fn discard_unflushed_replaces_only_the_second_question() {
         "{said}"
     );
     assert!(
-        said.contains("'docs': the unmount could not be forced"),
+        said.contains("'docs' after a forced unmount: the mountpoint is busy"),
         "{said}"
     );
     assert!(!said.contains(QUESTION), "{said}");
@@ -571,7 +586,7 @@ async fn cap_disable_keeps_a_space_registered_that_refuses_to_unmount() {
             code: SpaceIpcErrorCode::Io,
             reason: "the mountpoint is busy".into(),
         };
-        for answer in [refused, SpaceIpcResponse::Ok] {
+        for answer in [refused, unmounted(false, None)] {
             let mut stream = space.accept().await;
             let request: SpaceIpcRequest = read_frame(&mut stream).await.unwrap();
             let plain = matches!(request, SpaceIpcRequest::Unmount { force: false, .. });
@@ -667,4 +682,47 @@ async fn an_invalid_frame_of_a_node_does_not_end_the_unmounting() {
     let asked = asked.map(|(space, forced)| (space.to_owned(), forced));
     assert_eq!(lab.asked(), asked);
     lab.assert_terminated(true);
+}
+
+/// No command reads the edits of a fenced workspace back from the bucket.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn edits_in_quarantine_keep_the_node() {
+    let quarantined = DurabilityStatus {
+        workspaces: Vec::new(),
+        unpublished_areas: vec![UnpublishedArea::Quarantine],
+    };
+    let lab = Lab::new(&[("docs", &[Reply::Space(unmounted(true, Some(quarantined)))])]);
+    let run = output(lab.terminate(&["--yes"])).await;
+    let said = String::from_utf8(run.stderr).unwrap();
+    assert_eq!(run.status.code(), Some(10), "{said}");
+    let named = "quarantined edits in ws/.quarantine/";
+    assert!(said.contains(named), "{said}");
+    lab.assert_terminated(false);
+}
+
+/// Data that is never uploaded is lost with the Node. That is said, and asks nothing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn unpublished_data_is_named_and_does_not_keep_the_node() {
+    let areas = vec![UnpublishedArea::Repo, UnpublishedArea::Artifacts];
+    let unpublished = DurabilityStatus {
+        workspaces: Vec::new(),
+        unpublished_areas: areas,
+    };
+    for (durability, says) in [
+        (
+            Some(unpublished),
+            "it has local changes in repo/, local changes in artifacts/ that only this host can \
+             show; that is lost with the Node",
+        ),
+        (None, "it may have data that was never uploaded"),
+    ] {
+        let lab = Lab::new(&[("docs", &[Reply::Space(unmounted(true, durability))])]);
+        let run = output(lab.terminate(&["--yes"])).await;
+        let said = String::from_utf8(run.stderr).unwrap();
+        assert_eq!(run.status.code(), Some(0), "{said}");
+        assert!(said.contains(&format!("space 'docs': {says}")), "{said}");
+        assert!(!said.contains(QUESTION), "{said}");
+        assert_eq!(lab.asked(), [("docs".into(), false)]);
+        lab.assert_terminated(true);
+    }
 }

@@ -12,6 +12,7 @@
 
 pub mod access;
 mod cache;
+pub mod crash;
 mod dispatch;
 pub mod inode_locks;
 pub mod limits;
@@ -28,13 +29,17 @@ mod volume;
 pub mod xdr;
 
 pub use cache::{CacheStats, ChunkOrigin};
+pub use crash::crash_point;
 pub use inode_locks::{ExclusiveInodeLock, InodeLocks, SharedInodeLock};
 pub use listener::{NfsAddress, NfsEndpoint};
 pub use mount::{
-    is_space_mounted, linux_mount_args, macos_mount_args, mount_space, prepare_mountpoint,
-    unmount_space, MountRequest,
+    is_space_left_mounted, is_space_mounted, linux_mount_args, macos_mount_args, mount_space,
+    prepare_mountpoint, unmount_space, MountRequest,
 };
 pub use server::{NfsServer, NfsServerHandle};
 pub use storage::EncryptedLocalStore;
-pub use vfs::{ChunkHydrator, ColdReadPolicy, OfflineChunkHydrator, SpaceVfs, Staged};
+pub use vfs::{
+    ChunkHydrator, ColdReadPolicy, OfflineChunkHydrator, RemoteFile, SpaceVfs, Staged,
+    UnflushedContent,
+};
 pub use volume::VolumeSpace;

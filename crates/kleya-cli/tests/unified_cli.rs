@@ -16,9 +16,9 @@ use space_core::{
             LeaseFailureReason, NewerSnapshot, PlanSource, RecordFailure, RecordFailureReason,
             RecoverPlan, RecoveredSource, WorkerRequest, WorkerResponse,
         },
-        Blake3Digest as SpaceDigest, IrohEndpointId as SpaceEndpoint, SpaceId, SpaceIpcErrorCode,
-        SpaceIpcRequest, SpaceIpcResponse, SpaceManifest, SpaceName, StoreCopyWindow,
-        WorkspaceName,
+        Blake3Digest as SpaceDigest, DurabilityStatus, IrohEndpointId as SpaceEndpoint, SpaceId,
+        SpaceIpcErrorCode, SpaceIpcRequest, SpaceIpcResponse, SpaceManifest, SpaceName,
+        StoreCopyWindow, WorkspaceName,
     },
 };
 use std::{
@@ -32,6 +32,7 @@ use std::{
 
 mod display_text;
 mod on_terminal;
+mod space_unmount;
 mod terminate;
 
 fn kleya_bin() -> &'static str {
@@ -265,6 +266,8 @@ async fn space_status_sign_commit_and_exit_code_75_on_fenced_lease() {
                 mountpoint: Some("/tmp/mount-demo".into()),
                 leased_workspaces: vec![WorkspaceName::new("main").unwrap()],
                 online_peers: 2,
+                store_retained: false,
+                durability: Some(DurabilityStatus::default()),
             },
         )
         .await

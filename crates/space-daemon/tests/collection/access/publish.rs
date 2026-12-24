@@ -377,8 +377,13 @@ async fn an_attach_that_the_end_of_the_daemon_overtakes_leaves_no_presence() {
                     ipc_version: IPC_VERSION_V1,
                     force: false,
                     offline: false,
+                    discard: false,
                 };
-                assert_eq!(host.ipc(unmount).await, SpaceIpcResponse::Ok);
+                let ended = SpaceIpcResponse::Unmounted {
+                    store_retained: false,
+                    durability: None,
+                };
+                assert_eq!(host.ipc(unmount).await, ended);
             }
             Act::Go
         }

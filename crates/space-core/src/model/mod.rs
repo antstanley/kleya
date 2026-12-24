@@ -2,6 +2,7 @@
 
 pub mod access;
 pub mod access_search;
+pub mod durability;
 pub mod identifiers;
 pub mod ipc;
 pub mod lease_mark;
@@ -15,6 +16,10 @@ pub use access::{
 pub use access_search::{
     AccessFound, GenerationProof, Overtaken, RemovedMember, StoredWriting, UnlistedGeneration,
     UnprovenWriter,
+};
+pub use durability::{
+    DurabilityStatus, LocalStoreRecord, UnpublishedArea, WorkspaceDurability, WorkspaceFlushState,
+    LOCAL_STORE_RECORD_FILE,
 };
 pub use identifiers::{
     AuthorIdentity, Blake3Digest, CommitVcs, EndpointToken, GrantRole, IrohEndpointId, KeyId,

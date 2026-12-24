@@ -284,6 +284,7 @@ pub async fn run_launch(
         None => None,
     };
     if let Some(space_name) = args.space.as_deref() {
+        space::check_can_run_on_node(space_name)?;
         let _ = space::load_space_config(space_name)?;
     }
 

@@ -69,8 +69,8 @@ Every EC2 instance launched by `kleya-node-aws` enforces:
 - **IMDSv2 required:** Sets `HttpTokens = required` and `HttpEndpoint = enabled`.
 - **SSH disabled:** First-boot user-data masks `ssh.service`, `ssh.socket`, `sshd.service`, and `sshd.socket`, verifies zero listeners on TCP port 22 via `/usr/local/libexec/kleya-check-ssh`, and never creates or attaches EC2 key pairs.
 - **Idempotent launches & tagging:** Uses the 64-hex `launch_nonce` as the EC2 `ClientToken` and tags every instance with `Name=<name>`, `kleya:managed=true`, and `kleya:transport=iroh`. `kleya terminate` refuses to terminate unmanaged instances (exit `9`).
-- **Independent systemd units:** Installs binaries to `/opt/kleya/bin/` (symlinked at `/usr/local/bin/kleya`) and enables `kleyad.service`, `kleya-noded.service`, and (when `"spaces"` is enabled) `kleya-spaced@.service` + `nfs-utils`. `kleyad.service` is limited to half of the instance's memory and restarts if it exceeds it.
-- **Restart rule:** Installs `/etc/sudoers.d/90-kleya-restart`, which lets `kleyad` restart capability services after an update and [nothing else](#letting-kleyad-restart-services).
+- **Independent systemd units:** Installs binaries to `/opt/kleya/bin/` (symlinked at `/usr/local/bin/kleya`) and enables `kleyad.service` and `kleya-noded.service`. When `"spaces"` is enabled, it also installs `nfs-utils` and `kleya-spaced@.service`, which `kleyad` starts for each Space. `kleyad.service` is limited to half of the instance's memory and restarts if it exceeds it.
+- **Restart rule:** Installs `/etc/sudoers.d/90-kleya-restart`, which lets `kleyad` restart capability services and [nothing else](#letting-kleyad-restart-services).
 
 ### Pinning Linux release artifacts
 
@@ -379,7 +379,7 @@ kleya terminate dev
 kleya terminate dev --yes
 ```
 
-If a Space on the Node does not confirm that its edits are stored, `kleya terminate` keeps the Node and asks, also with `--yes`. See [`kleya terminate`](cli-reference.md#kleya-terminate).
+Push your commits first: `repo/` of a Space is [never uploaded](spaces.md#what-stays-on-a-host). If a Space on the Node does not confirm that its edits are stored, `kleya terminate` keeps the Node and asks, also with `--yes`. See [`kleya terminate`](cli-reference.md#kleya-terminate).
 
 `kleya` requires that `kleyad` and `kleya-noded` on the Node have its own build revision. After updating or rebuilding `kleya`, run `kleya node update HANDLE` before any other command to that Node. `KLEYA_ALLOW_REVISION_MISMATCH=1` lifts the check during development and is not needed to update.
 
@@ -391,7 +391,7 @@ If a Space on the Node does not confirm that its edits are stored, `kleya termin
 
 ### Letting `kleyad` restart services
 
-`kleyad` does not run as root. After it has replaced a capability's binary on a Linux Node, it restarts the service with `sudo -n -- /usr/bin/systemctl restart -- kleya-noded.service`. Nodes that you launch have a sudo rule for this. It allows `ec2-user` to restart services named `kleya-<capability>d` or `kleya-<capability>d@<instance>`. It does not allow `kleyad.service`, any other service, or any other action. sudo tells accounts apart and not programs, so your jobs on the Node, which run as the same account, can restart these services too.
+`kleyad` does not run as root. After it has replaced a capability's binary on a Linux Node, it restarts the service with `sudo -n -- /usr/bin/systemctl restart -- kleya-noded.service`. In the same way it starts `kleya-spaced@<space>.service` when you attach a Space, and after a restart of the Node for each Space that has a [local store](spaces.md#what-stays-on-a-host) there. Nodes that you launch have a sudo rule for this. It allows `ec2-user` to restart services named `kleya-<capability>d` or `kleya-<capability>d@<instance>`. It does not allow `kleyad.service`, any other service, or any other action. sudo tells accounts apart and not programs, so your jobs on the Node, which run as the same account, can restart these services too.
 
 If the restart fails, `kleyad` puts the previous binary back, restarts the service with it, and reports whether the service runs.
 

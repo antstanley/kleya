@@ -1,29 +1,36 @@
 //! `k_local`-encrypted `redb` metadata store, `64 KiB` AEAD-sealed local upper extents,
 //! and encrypted `NVMe` chunk LRU cache.
 
+mod edits;
+mod tx;
+
+pub use edits::{EditLedger, EditMark, EditState};
+pub use tx::StoreTx;
+
 use crate::{
     cache::{CacheStats, ChunkCache, ChunkOrigin},
-    limits::{CACHE_EVICT_RETRY_BYTES, STORE_RESERVE_FILE_BYTES},
+    crash_point,
+    limits::STORE_RESERVE_FILE_BYTES,
     proto::{FAttr3, FType3, NfsTime3, VERF3_LEN},
     reserve::Reserve,
-    volume::{is_out_of_space, measure_volume_of, VolumeSpace},
+    volume::{measure_volume_of, VolumeSpace},
 };
 use redb::{Database, ReadableTable, TableDefinition, WriteTransaction};
 use serde::{Deserialize, Serialize};
 use space_core::{
-    crypto::{canonical_cbor, open_local_blob, seal_local_blob},
-    limits::{AEAD_KEY_BYTES, FILE_BYTES_MAX, LOCAL_EXTENT_BYTES, MODE_MASK},
+    crypto::{open_local_blob, seal_local_blob},
+    limits::{AEAD_KEY_BYTES, MODE_MASK},
     model::{Blake3Digest, ChunkRef, InodePayload},
     Result, SpaceError,
 };
 use std::{
     collections::{BTreeMap, BTreeSet},
+    ffi::OsString,
     fs,
-    ops::Range,
     path::{Path, PathBuf},
     sync::{
         atomic::{AtomicU64, Ordering},
-        Arc, Mutex, PoisonError, RwLock, RwLockReadGuard, TryLockError,
+        Arc, PoisonError, RwLock, RwLockReadGuard, TryLockError,
     },
     time::{SystemTime, UNIX_EPOCH},
 };
@@ -35,9 +42,20 @@ const META_TABLE: TableDefinition<&str, &[u8]> = TableDefinition::new("meta");
 /// Records waiting to be stored in the bucket, by object key.
 const JOURNAL_TABLE: TableDefinition<&str, &[u8]> = TableDefinition::new("journal");
 
-/// Materialised upper extents, by inode and extent index. The keys are not encrypted, like those
-/// of the other tables.
-const EXTENTS_TABLE: TableDefinition<(u64, u64), ()> = TableDefinition::new("extents");
+/// Version of each materialised upper extent, by inode and extent index. It is part of the name
+/// of the extent's file. The rows are not encrypted, like the keys of the other tables.
+const EXTENTS_TABLE: TableDefinition<(u64, u64), u64> = TableDefinition::new("extents");
+
+/// File of the database. It exists only once the database has a root inode.
+const DATABASE_FILE: &str = "meta.redb";
+/// Database that is still being created.
+const DATABASE_FILE_NEW: &str = "meta.redb.new";
+/// File whose space is given up when the volume is full.
+const RESERVE_FILE: &str = "reserve";
+/// Metadata value with the next free inode number.
+const META_NEXT_INO: &str = "next_ino";
+/// Metadata value with the [`EditLedger`].
+const META_EDITS: &str = "edits";
 
 /// Root inode number of a mounted Space.
 pub const ROOT_INO: u64 = 1;
@@ -79,6 +97,9 @@ pub struct StoredInode {
     pub remote_manifest: Option<Vec<ChunkRef>>,
     /// `true` once any local write has materialized `64 KiB` upper extents.
     pub has_upper_extents: bool,
+    /// When a client last changed the content here, in nanoseconds since Unix epoch. `0` if none
+    /// has.
+    pub content_ns: u64,
     /// `true` once a file under `artifacts/` has been published (becomes read-only).
     pub artifact_published: bool,
 }
@@ -88,6 +109,40 @@ impl StoredInode {
     #[must_use]
     pub const fn is_remote(&self) -> bool {
         self.remote_payload.is_some() && !self.has_upper_extents
+    }
+
+    /// An empty file, directory or symlink made at `now_ns`, with the smallest link count.
+    #[must_use]
+    pub fn new(ino: u64, ftype: FType3, mode: u32, owner: (u32, u32), now_ns: u64) -> Self {
+        let is_dir = ftype == FType3::Dir;
+        Self {
+            ino,
+            ftype,
+            mode: mode & MODE_MASK,
+            nlink: if is_dir { 2 } else { 1 },
+            uid: owner.0,
+            gid: owner.1,
+            size: if is_dir { 4096 } else { 0 },
+            atime_ns: now_ns,
+            mtime_ns: now_ns,
+            ctime_ns: now_ns,
+            createverf: None,
+            symlink_target: None,
+            remote_payload: None,
+            remote_manifest: None,
+            has_upper_extents: false,
+            content_ns: 0,
+            artifact_published: false,
+        }
+    }
+
+    /// Decrypt an inode.
+    fn open(key: &LocalKey, ino: u64, sealed: &[u8]) -> Result<Self> {
+        let aad = format!("redb:inode:{ino}");
+        let cbor = open_local_blob(&key.bytes, aad.as_bytes(), sealed)?;
+        ciborium::from_reader(cbor.as_slice()).map_err(|e| SpaceError::Serialization {
+            reason: format!("failed to decode StoredInode: {e}"),
+        })
     }
 
     /// Convert persisted metadata into wire [`FAttr3`].
@@ -122,17 +177,6 @@ pub enum Room {
     /// Also the space that is kept for it. For a change that frees space or takes none, and for
     /// what has to be stored so that edits can be flushed.
     Reserve,
-}
-
-/// Objects that are stored and deleted in one step.
-#[derive(Debug, Default)]
-pub struct ObjectChanges {
-    /// Inodes to store.
-    pub inodes: Vec<StoredInode>,
-    /// Directory entries to store, by the inode number of the directory.
-    pub dirents: Vec<(u64, BTreeMap<String, u64>)>,
-    /// Inodes to delete, with their directory entries if they are directories.
-    pub removed: Vec<u64>,
 }
 
 /// `k_local`, which is gone while the store is locked.
@@ -187,8 +231,10 @@ pub struct EncryptedLocalStore {
     owner_gid: u32,
     next_ino: AtomicU64,
     last_ns: AtomicU64,
-    tmp_seq: AtomicU64,
-    io_lock: Mutex<()>,
+    /// Version of the next extent that is written.
+    extent_seq: AtomicU64,
+    /// Held shared while extents are looked up and read, and exclusively to delete replaced ones.
+    extents_in_use: RwLock<()>,
 }
 
 /// Keeps the kind of an I/O error, by which a full disk is recognised.
@@ -228,17 +274,60 @@ pub(crate) fn atomic_write(path: &Path, bytes: &[u8], tmp_id: u64) -> Result<()>
     Ok(())
 }
 
-fn seal_inode(key: &LocalKey, inode: &StoredInode) -> Result<Vec<u8>> {
-    let aad = format!("redb:inode:{}", inode.ino);
-    seal_local_blob(&key.bytes, aad.as_bytes(), &canonical_cbor(inode)?)
+fn extent_aad(ino: u64, index: u64, version: u64) -> String {
+    format!("upper:extent:{ino}:{index}:{version}")
 }
 
-fn seal_dirents(key: &LocalKey, dir_ino: u64, entries: &BTreeMap<String, u64>) -> Result<Vec<u8>> {
+fn open_dirents(key: &LocalKey, dir_ino: u64, sealed: &[u8]) -> Result<BTreeMap<String, u64>> {
     let aad = format!("redb:dir:{dir_ino}");
-    seal_local_blob(&key.bytes, aad.as_bytes(), &canonical_cbor(entries)?)
+    let cbor = open_local_blob(&key.bytes, aad.as_bytes(), sealed)?;
+    ciborium::from_reader(cbor.as_slice()).map_err(|e| SpaceError::Serialization {
+        reason: format!("failed to decode directory entries: {e}"),
+    })
 }
 
-/// Ensure that all tables exist, in one write transaction.
+fn open_edits(stored: Option<Vec<u8>>) -> Result<EditLedger> {
+    let Some(cbor) = stored else {
+        return Ok(EditLedger::default());
+    };
+    ciborium::from_reader(cbor.as_slice()).map_err(|e| SpaceError::Serialization {
+        reason: format!("failed to decode the edit marks: {e}"),
+    })
+}
+
+fn root_missing() -> SpaceError {
+    SpaceError::Validation {
+        reason: "the local store has no root inode".into(),
+    }
+}
+
+fn restrict(path: &Path, mode: u32) -> Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(path, fs::Permissions::from_mode(mode))?;
+    }
+    #[cfg(not(unix))]
+    let _ = (path, mode);
+    Ok(())
+}
+
+/// Owner that files created in `dir` have.
+fn owner_of(dir: &Path) -> Result<(u32, u32)> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let meta = fs::metadata(dir)?;
+        Ok((meta.uid(), meta.gid()))
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = dir;
+        Ok((0, 0))
+    }
+}
+
+/// Create all tables, in one write transaction.
 fn create_tables(db: &Database) -> Result<()> {
     let tx = db.begin_write().map_err(map_redb)?;
     let _ = tx.open_table(INODES_TABLE).map_err(map_redb)?;
@@ -249,19 +338,29 @@ fn create_tables(db: &Database) -> Result<()> {
     tx.commit().map_err(map_redb)
 }
 
-/// Read and decrypt a metadata value.
-fn read_meta(db: &Database, k_local: &[u8; AEAD_KEY_BYTES], key: &str) -> Result<Option<Vec<u8>>> {
+/// Fail with `Unauthorized` if `k_local` does not open the stored root inode.
+fn verify_root(db: &Database, k_local: &[u8; AEAD_KEY_BYTES]) -> Result<()> {
     let tx = db.begin_read().map_err(map_redb)?;
-    let tbl = tx.open_table(META_TABLE).map_err(map_redb)?;
-    let Some(guard) = tbl.get(key).map_err(map_redb)? else {
-        return Ok(None);
-    };
-    let aad = format!("redb:meta:{key}");
-    open_local_blob(k_local, aad.as_bytes(), guard.value()).map(Some)
+    let inodes = tx.open_table(INODES_TABLE).map_err(map_redb)?;
+    let sealed = inodes.get(ROOT_INO).map_err(map_redb)?;
+    let sealed = sealed.ok_or_else(root_missing)?;
+    let aad = format!("redb:inode:{ROOT_INO}");
+    match open_local_blob(k_local, aad.as_bytes(), sealed.value()) {
+        Ok(_) => Ok(()),
+        Err(_) => Err(SpaceError::Unauthorized {
+            reason: "the keys of this grant do not open the Space's local store".into(),
+        }),
+    }
 }
 
 impl EncryptedLocalStore {
-    /// Open or initialize an encrypted local store at `state_dir` under memory-only `k_local`.
+    /// Whether `state_dir` has a store whose creation was completed.
+    pub fn exists(state_dir: &Path) -> Result<bool> {
+        Ok(state_dir.join(DATABASE_FILE).try_exists()?)
+    }
+
+    /// Open the encrypted local store at `state_dir` under memory-only `k_local`, or create one
+    /// if there is none.
     pub fn open(
         state_dir: &Path,
         k_local: [u8; AEAD_KEY_BYTES],
@@ -272,42 +371,84 @@ impl EncryptedLocalStore {
                 reason: "EncryptedLocalStore cache_max_bytes must be > 0".into(),
             });
         }
+        let k_local = Zeroizing::new(k_local);
+        // Opening the databases writes to them, for which a full volume needs this space.
+        let reserve = Reserve::released(state_dir.join(RESERVE_FILE), STORE_RESERVE_FILE_BYTES);
+        if Self::exists(state_dir)? {
+            Self::open_existing(state_dir, k_local, cache_max_bytes, reserve)
+        } else {
+            Self::create(state_dir, k_local, cache_max_bytes, reserve)
+        }
+    }
+
+    /// The database gets its name only with its root inode, so that a crash before that leaves
+    /// no store.
+    fn create(
+        state_dir: &Path,
+        k_local: Zeroizing<[u8; AEAD_KEY_BYTES]>,
+        cache_max_bytes: u64,
+        reserve: Reserve,
+    ) -> Result<Self> {
         fs::create_dir_all(state_dir)?;
+        restrict(state_dir, 0o700)?;
+        let unfinished = state_dir.join(DATABASE_FILE_NEW);
+        match fs::remove_file(&unfinished) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e.into()),
+            _ => {}
+        }
+        let db = Database::create(&unfinished).map_err(map_redb)?;
+        restrict(&unfinished, 0o600)?;
+        crash_point();
+        create_tables(&db)?;
+        crash_point();
+        let store = Self::with_database(state_dir, db, k_local, cache_max_bytes, reserve)?;
+        let owner = (store.owner_uid, store.owner_gid);
+        let now = store.next_monotonic_ns();
+        let mut tx = store.begin(Room::Free)?;
+        tx.put_inode(&StoredInode::new(ROOT_INO, FType3::Dir, 0o755, owner, now))?;
+        tx.put_dirents(ROOT_INO, &BTreeMap::new())?;
+        tx.commit()?;
+        fs::rename(&unfinished, state_dir.join(DATABASE_FILE))?;
+        crash_point();
+        fs::File::open(state_dir)?.sync_all()?;
+        Ok(store)
+    }
+
+    /// Open a store that an earlier run has left. Fails with `Unauthorized` and changes nothing
+    /// if `k_local` does not open its root inode.
+    fn open_existing(
+        state_dir: &Path,
+        k_local: Zeroizing<[u8; AEAD_KEY_BYTES]>,
+        cache_max_bytes: u64,
+        reserve: Reserve,
+    ) -> Result<Self> {
+        let db = Database::open(state_dir.join(DATABASE_FILE)).map_err(map_redb)?;
+        verify_root(&db, &k_local)?;
+        let store = Self::with_database(state_dir, db, k_local, cache_max_bytes, reserve)?;
+        if let Some(raw) = store.get_meta(META_NEXT_INO)? {
+            let saved = <[u8; 8]>::try_from(raw).map_or(0, u64::from_be_bytes);
+            let next = saved.max(FIRST_DYNAMIC_INO);
+            store.next_ino.store(next, Ordering::SeqCst);
+        }
+        store.recover()?;
+        Ok(store)
+    }
+
+    fn with_database(
+        state_dir: &Path,
+        db: Database,
+        k_local: Zeroizing<[u8; AEAD_KEY_BYTES]>,
+        cache_max_bytes: u64,
+        reserve: Reserve,
+    ) -> Result<Self> {
         let upper_dir = state_dir.join("upper");
         let cache_dir = state_dir.join("cache");
-        fs::create_dir_all(&upper_dir)?;
-        fs::create_dir_all(&cache_dir)?;
-        // Opening the databases writes to them, for which a full volume needs this space.
-        let reserve = Reserve::released(state_dir.join("reserve"), STORE_RESERVE_FILE_BYTES);
-
-        #[cfg(unix)]
-        let (owner_uid, group_id) = {
-            use std::os::unix::fs::{MetadataExt, PermissionsExt};
-            for dir in [state_dir, &upper_dir, &cache_dir] {
-                fs::set_permissions(dir, fs::Permissions::from_mode(0o700))?;
-            }
-            let meta = fs::metadata(state_dir)?;
-            (meta.uid(), meta.gid())
-        };
-        #[cfg(not(unix))]
-        let (owner_uid, group_id) = (0u32, 0u32);
-
-        let db_path = state_dir.join("meta.redb");
-        let db = Database::create(&db_path).map_err(map_redb)?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            fs::set_permissions(&db_path, fs::Permissions::from_mode(0o600))?;
+        for dir in [&upper_dir, &cache_dir] {
+            fs::create_dir_all(dir)?;
+            restrict(dir, 0o700)?;
         }
-
-        create_tables(&db)?;
-
-        // Restore persisted inode counter if reopening an existing store. This also fails with
-        // another key, before the cache takes its files for damaged ones.
-        let next_ino = read_meta(&db, &k_local, "next_ino")?
-            .and_then(|raw| raw.try_into().ok())
-            .map_or(FIRST_DYNAMIC_INO, u64::from_be_bytes);
-        let k_local = Arc::new(RwLock::new(LocalKey::new(Zeroizing::new(k_local))));
+        let (owner_uid, group_id) = owner_of(state_dir)?;
+        let k_local = Arc::new(RwLock::new(LocalKey::new(k_local)));
         let measure = measure_volume_of(state_dir.to_path_buf());
         let cache_key = Arc::clone(&k_local);
         let cache = ChunkCache::open(cache_dir, cache_key, cache_max_bytes, measure, reserve)?;
@@ -318,11 +459,89 @@ impl EncryptedLocalStore {
             k_local,
             owner_uid,
             owner_gid: group_id,
-            next_ino: AtomicU64::new(next_ino.max(FIRST_DYNAMIC_INO)),
+            next_ino: AtomicU64::new(FIRST_DYNAMIC_INO),
             last_ns: AtomicU64::new(wall_nanos()),
-            tmp_seq: AtomicU64::new(1),
-            io_lock: Mutex::new(()),
+            extent_seq: AtomicU64::new(1),
+            extents_in_use: RwLock::new(()),
         })
+    }
+
+    /// Continue the change times and extent versions of an earlier run, and remove the extents
+    /// that no inode uses, whatever left them behind.
+    fn recover(&self) -> Result<()> {
+        let key = self.key()?;
+        let mut with_extents = BTreeSet::new();
+        let mut newest_ns = 0;
+        {
+            let tx = self.db.begin_read().map_err(map_redb)?;
+            let inodes = tx.open_table(INODES_TABLE).map_err(map_redb)?;
+            for row in inodes.iter().map_err(map_redb)? {
+                let (ino, sealed) = row.map_err(map_redb)?;
+                let inode = StoredInode::open(&key, ino.value(), sealed.value())?;
+                newest_ns = newest_ns.max(inode.ctime_ns).max(inode.content_ns);
+                if inode.has_upper_extents {
+                    with_extents.insert(inode.ino);
+                }
+            }
+        }
+        // A snapshot can be newer than every file. Edits must not seem to be older than it.
+        newest_ns = newest_ns.max(self.edits()?.newest_ns());
+        self.last_ns.fetch_max(newest_ns, Ordering::SeqCst);
+
+        let mut named = BTreeSet::new();
+        let mut newest_version = 0;
+        let tx = self.begin_write(Room::Reserve)?;
+        {
+            let mut extents = tx.open_table(EXTENTS_TABLE).map_err(map_redb)?;
+            let used = extents.retain(|(ino, _), _| with_extents.contains(&ino));
+            used.map_err(map_redb)?;
+            for row in extents.iter().map_err(map_redb)? {
+                let (place, version) = row.map_err(map_redb)?;
+                let ((ino, index), version) = (place.value(), version.value());
+                newest_version = newest_version.max(version);
+                let path = self.extent_path(&key, ino, index, version);
+                named.extend(path.file_name().map(OsString::from));
+            }
+        }
+        tx.commit().map_err(map_redb)?;
+        crash_point();
+        self.extent_seq
+            .store(newest_version.saturating_add(1), Ordering::SeqCst);
+        for file in fs::read_dir(&self.upper_dir)? {
+            let file = file?;
+            if !named.contains(&file.file_name()) {
+                fs::remove_file(file.path())?;
+                crash_point();
+            }
+        }
+        Ok(())
+    }
+
+    /// Inodes of the files whose content is remote and has a chunk in `chunks`.
+    pub(crate) fn remote_inodes_with(&self, chunks: &BTreeSet<Blake3Digest>) -> Result<Vec<u64>> {
+        let key = self.key()?;
+        let tx = self.db.begin_read().map_err(map_redb)?;
+        let inodes = tx.open_table(INODES_TABLE).map_err(map_redb)?;
+        let mut found = Vec::new();
+        for row in inodes.iter().map_err(map_redb)? {
+            let (ino, sealed) = row.map_err(map_redb)?;
+            let inode = StoredInode::open(&key, ino.value(), sealed.value())?;
+            if inode
+                .remote_chunks()
+                .iter()
+                .any(|chunk| chunks.contains(chunk))
+            {
+                found.push(inode.ino);
+            }
+        }
+        Ok(found)
+    }
+
+    /// End the cache of a locked store: delete every cached chunk, and the space that is kept for
+    /// a full volume. Nothing is cached until the store is opened again.
+    pub fn close_cache(&self) -> Result<()> {
+        assert!(self.is_locked());
+        self.cache.close()
     }
 
     /// Borrow the key for one operation. [`EncryptedLocalStore::lock`] waits until it is returned.
@@ -352,21 +571,20 @@ impl EncryptedLocalStore {
     /// Accept `k_local` again if it opens the stored root inode. Fails with `Unauthorized` and
     /// changes nothing if it does not.
     pub fn unlock(&self, k_local: Zeroizing<[u8; AEAD_KEY_BYTES]>) -> Result<()> {
-        let tx = self.db.begin_read().map_err(map_redb)?;
-        let tbl = tx.open_table(INODES_TABLE).map_err(map_redb)?;
-        let sealed = tbl.get(ROOT_INO).map_err(map_redb)?;
-        let sealed = sealed.ok_or_else(|| SpaceError::Validation {
-            reason: "the local store has no root inode".into(),
-        })?;
-        let aad = format!("redb:inode:{ROOT_INO}");
-        if open_local_blob(&k_local, aad.as_bytes(), sealed.value()).is_err() {
-            return Err(SpaceError::Unauthorized {
-                reason: "the keys of this grant do not open the Space's local store".into(),
-            });
-        }
+        verify_root(&self.db, &k_local)?;
         let mut key = self.k_local.write().unwrap_or_else(PoisonError::into_inner);
         *key = LocalKey::new(k_local);
         Ok(())
+    }
+
+    /// Every stored inode number.
+    #[cfg(test)]
+    pub(crate) fn inode_numbers(&self) -> Result<BTreeSet<u64>> {
+        let tx = self.db.begin_read().map_err(map_redb)?;
+        let inodes = tx.open_table(INODES_TABLE).map_err(map_redb)?;
+        let rows = inodes.iter().map_err(map_redb)?;
+        rows.map(|row| row.map(|(ino, _)| ino.value()).map_err(map_redb))
+            .collect()
     }
 
     /// Return the effective owner UID of the daemon hosting this store.
@@ -398,63 +616,24 @@ impl EncryptedLocalStore {
         }
     }
 
-    /// Allocate and persist the next unique dynamic inode number.
-    pub fn alloc_ino(&self) -> Result<u64> {
-        Ok(self.alloc_inos(1)?.start)
-    }
-
-    /// Allocate and persist `count` inode numbers, which are never given out again.
-    pub fn alloc_inos(&self, count: u64) -> Result<Range<u64>> {
-        assert!(count > 0);
-        let first = self.next_ino.fetch_add(count, Ordering::SeqCst);
-        let end = first + count;
-        self.put_meta("next_ino", &end.to_be_bytes())?;
-        Ok(first..end)
-    }
-
-    /// Store and delete `changes` in one transaction. If it fails, nothing has changed.
-    pub fn apply(&self, changes: &ObjectChanges, room: Room) -> Result<()> {
-        let key = self.key()?;
-        let tx = self.begin_write(room)?;
-        {
-            let mut inodes = tx.open_table(INODES_TABLE).map_err(map_redb)?;
-            let mut dirents = tx.open_table(DIRENTS_TABLE).map_err(map_redb)?;
-            for ino in &changes.removed {
-                assert_ne!(*ino, ROOT_INO);
-                let _ = inodes.remove(ino).map_err(map_redb)?;
-                let _ = dirents.remove(ino).map_err(map_redb)?;
-            }
-            for inode in &changes.inodes {
-                let sealed = seal_inode(&key, inode)?;
-                inodes
-                    .insert(inode.ino, sealed.as_slice())
-                    .map_err(map_redb)?;
-            }
-            for (ino, entries) in &changes.dirents {
-                let sealed = seal_dirents(&key, *ino, entries)?;
-                dirents.insert(ino, sealed.as_slice()).map_err(map_redb)?;
-            }
-        }
-        tx.commit().map_err(map_redb)
-    }
-
     /// Store an AEAD-sealed metadata value in `redb`.
     pub fn put_meta(&self, key: &str, value: &[u8]) -> Result<()> {
-        let local = self.key()?;
-        let aad = format!("redb:meta:{key}");
-        let sealed = seal_local_blob(&local.bytes, aad.as_bytes(), value)?;
-        let tx = self.begin_write(Room::Free)?;
-        {
-            let mut tbl = tx.open_table(META_TABLE).map_err(map_redb)?;
-            tbl.insert(key, sealed.as_slice()).map_err(map_redb)?;
-        }
-        tx.commit().map_err(map_redb)?;
-        Ok(())
+        let mut tx = self.begin(Room::Free)?;
+        tx.put_meta(key, value)?;
+        tx.commit()
     }
 
     /// Read and decrypt a metadata value from `redb`.
     pub fn get_meta(&self, key: &str) -> Result<Option<Vec<u8>>> {
-        read_meta(&self.db, &self.key()?.bytes, key)
+        let local = self.key()?;
+        let tx = self.db.begin_read().map_err(map_redb)?;
+        let tbl = tx.open_table(META_TABLE).map_err(map_redb)?;
+        let Some(guard) = tbl.get(key).map_err(map_redb)? else {
+            return Ok(None);
+        };
+        let aad = format!("redb:meta:{key}");
+        let plain = open_local_blob(&local.bytes, aad.as_bytes(), guard.value())?;
+        Ok(Some(plain))
     }
 
     /// Durably store an AEAD-sealed record that waits to be uploaded to `key`.
@@ -507,19 +686,6 @@ impl EncryptedLocalStore {
         Ok(())
     }
 
-    /// Persist an AEAD-sealed [`StoredInode`] into `redb`.
-    pub fn put_inode(&self, inode: &StoredInode, room: Room) -> Result<()> {
-        let key = self.key()?;
-        let sealed = seal_inode(&key, inode)?;
-        let tx = self.begin_write(room)?;
-        {
-            let mut tbl = tx.open_table(INODES_TABLE).map_err(map_redb)?;
-            tbl.insert(inode.ino, sealed.as_slice()).map_err(map_redb)?;
-        }
-        tx.commit().map_err(map_redb)?;
-        Ok(())
-    }
-
     /// Fetch and decrypt a [`StoredInode`] from `redb`.
     pub fn get_inode(&self, ino: u64) -> Result<Option<StoredInode>> {
         let key = self.key()?;
@@ -528,13 +694,7 @@ impl EncryptedLocalStore {
         let Some(guard) = tbl.get(ino).map_err(map_redb)? else {
             return Ok(None);
         };
-        let aad = format!("redb:inode:{ino}");
-        let cbor = open_local_blob(&key.bytes, aad.as_bytes(), guard.value())?;
-        let inode: StoredInode =
-            ciborium::from_reader(cbor.as_slice()).map_err(|e| SpaceError::Serialization {
-                reason: format!("failed to decode StoredInode: {e}"),
-            })?;
-        Ok(Some(inode))
+        StoredInode::open(&key, ino, guard.value()).map(Some)
     }
 
     /// Read and decrypt the directory entry map (`name -> child_ino`) for `parent_ino`.
@@ -545,238 +705,17 @@ impl EncryptedLocalStore {
         let Some(guard) = tbl.get(parent_ino).map_err(map_redb)? else {
             return Ok(BTreeMap::new());
         };
-        let aad = format!("redb:dir:{parent_ino}");
-        let cbor = open_local_blob(&key.bytes, aad.as_bytes(), guard.value())?;
-        let map: BTreeMap<String, u64> =
-            ciborium::from_reader(cbor.as_slice()).map_err(|e| SpaceError::Serialization {
-                reason: format!("failed to decode directory entries: {e}"),
-            })?;
-        Ok(map)
+        open_dirents(&key, parent_ino, guard.value())
     }
 
-    /// Encrypt and persist the directory entry map for `parent_ino`.
-    pub fn put_dirents(&self, parent_ino: u64, entries: &BTreeMap<String, u64>) -> Result<()> {
-        let key = self.key()?;
-        let sealed = seal_dirents(&key, parent_ino, entries)?;
-        let tx = self.begin_write(Room::Free)?;
-        {
-            let mut tbl = tx.open_table(DIRENTS_TABLE).map_err(map_redb)?;
-            tbl.insert(parent_ino, sealed.as_slice())
-                .map_err(map_redb)?;
-        }
-        tx.commit().map_err(map_redb)?;
-        Ok(())
-    }
-
-    fn extent_path(&self, key: &LocalKey, ino: u64, extent_idx: u64) -> PathBuf {
-        let mut msg = [0u8; 20];
+    fn extent_path(&self, key: &LocalKey, ino: u64, index: u64, version: u64) -> PathBuf {
+        let mut msg = [0u8; 28];
         msg[..4].copy_from_slice(b"ext:");
         msg[4..12].copy_from_slice(&ino.to_be_bytes());
-        msg[12..20].copy_from_slice(&extent_idx.to_be_bytes());
+        msg[12..20].copy_from_slice(&index.to_be_bytes());
+        msg[20..].copy_from_slice(&version.to_be_bytes());
         let mac = blake3::keyed_hash(&key.bytes, &msg).to_hex();
         self.upper_dir.join(format!("{mac}.ext"))
-    }
-
-    fn extent_aad(ino: u64, extent_idx: u64) -> String {
-        format!("upper:extent:{ino}:{extent_idx}")
-    }
-
-    fn read_extent_raw(&self, key: &LocalKey, ino: u64, idx: u64) -> Result<Option<Vec<u8>>> {
-        match fs::read(self.extent_path(key, ino, idx)) {
-            Ok(sealed) => {
-                let aad = Self::extent_aad(ino, idx);
-                open_local_blob(&key.bytes, aad.as_bytes(), &sealed).map(Some)
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
-            Err(e) => Err(SpaceError::Io(e)),
-        }
-    }
-
-    fn write_extent_raw(&self, key: &LocalKey, ino: u64, idx: u64, plain: &[u8]) -> Result<()> {
-        assert!(plain.len() <= LOCAL_EXTENT_BYTES);
-        let aad = Self::extent_aad(ino, idx);
-        let sealed = seal_local_blob(&key.bytes, aad.as_bytes(), plain)?;
-        let path = self.extent_path(key, ino, idx);
-        let write = || atomic_write(&path, &sealed, self.tmp_seq.fetch_add(1, Ordering::SeqCst));
-        match write() {
-            Err(err) if is_out_of_space(&err) => {
-                self.cache.evict(CACHE_EVICT_RETRY_BYTES);
-                write()
-            }
-            written => written,
-        }
-    }
-
-    /// Record the extents `first..=last` of an inode in the index, before they are written.
-    fn index_extents(&self, ino: u64, first: u64, last: u64) -> Result<()> {
-        assert!(first <= last);
-        let known = self.indexed_extents(ino, first, last)?;
-        let absent: Vec<u64> = (first..=last).filter(|idx| !known.contains(idx)).collect();
-        if absent.is_empty() {
-            return Ok(());
-        }
-        let tx = self.begin_write(Room::Free)?;
-        {
-            let mut tbl = tx.open_table(EXTENTS_TABLE).map_err(map_redb)?;
-            for idx in absent {
-                tbl.insert((ino, idx), ()).map_err(map_redb)?;
-            }
-        }
-        tx.commit().map_err(map_redb)
-    }
-
-    /// Indexes of the materialised extents of an inode within `first..=last`.
-    fn indexed_extents(&self, ino: u64, first: u64, last: u64) -> Result<BTreeSet<u64>> {
-        let tx = self.db.begin_read().map_err(map_redb)?;
-        let tbl = tx.open_table(EXTENTS_TABLE).map_err(map_redb)?;
-        let mut found = BTreeSet::new();
-        let rows = tbl.range((ino, first)..=(ino, last)).map_err(map_redb)?;
-        for row in rows {
-            let (key, _) = row.map_err(map_redb)?;
-            let (owner, idx) = key.value();
-            assert_eq!(owner, ino);
-            found.insert(idx);
-        }
-        Ok(found)
-    }
-
-    /// Write `data` at `[offset, offset + data.len())` into `64 KiB` AEAD-sealed local upper extents.
-    pub fn write_upper_range(&self, ino: u64, offset: u64, data: &[u8]) -> Result<()> {
-        if data.is_empty() {
-            return Ok(());
-        }
-        let key = self.key()?;
-        let _guard = self
-            .io_lock
-            .lock()
-            .map_err(|_| SpaceError::Io(std::io::Error::other("io_lock poisoned")))?;
-        let ext_size = LOCAL_EXTENT_BYTES as u64;
-        let last_byte = (data.len() as u64 - 1)
-            .checked_add(offset)
-            .filter(|last_byte| *last_byte < FILE_BYTES_MAX);
-        let last_byte = last_byte.ok_or_else(|| SpaceError::Validation {
-            reason: format!("a write at {offset} would pass the largest file size"),
-        })?;
-        self.cache.make_room(data.len() as u64)?;
-        self.index_extents(ino, offset / ext_size, last_byte / ext_size)?;
-        let mut cursor = offset;
-        let mut remaining = data;
-
-        while !remaining.is_empty() {
-            let ext_idx = cursor / ext_size;
-            let in_ext = usize::try_from(cursor % ext_size).unwrap_or(0);
-            let take = remaining.len().min(LOCAL_EXTENT_BYTES - in_ext);
-
-            let mut buf = self
-                .read_extent_raw(&key, ino, ext_idx)?
-                .unwrap_or_default();
-            if buf.len() < in_ext + take {
-                buf.resize(in_ext + take, 0);
-            }
-            buf[in_ext..in_ext + take].copy_from_slice(&remaining[..take]);
-            self.write_extent_raw(&key, ino, ext_idx, &buf)?;
-
-            cursor = cursor.saturating_add(take as u64);
-            remaining = &remaining[take..];
-        }
-        Ok(())
-    }
-
-    /// Read `[offset, min(offset + count, file_size))` from `64 KiB` AEAD-sealed local upper extents.
-    pub fn read_upper_range(
-        &self,
-        ino: u64,
-        offset: u64,
-        count: usize,
-        file_size: u64,
-    ) -> Result<Vec<u8>> {
-        if offset >= file_size || count == 0 {
-            return Ok(Vec::new());
-        }
-        let key = self.key()?;
-        let _guard = self
-            .io_lock
-            .lock()
-            .map_err(|_| SpaceError::Io(std::io::Error::other("io_lock poisoned")))?;
-        let avail = usize::try_from(file_size - offset).unwrap_or(usize::MAX);
-        let to_read = count.min(avail);
-        let mut out = vec![0u8; to_read];
-
-        let ext_size = LOCAL_EXTENT_BYTES as u64;
-        let mut cursor = offset;
-        let mut written = 0usize;
-
-        while written < to_read {
-            let ext_idx = cursor / ext_size;
-            let in_ext = usize::try_from(cursor % ext_size).unwrap_or(0);
-            let take = (to_read - written).min(LOCAL_EXTENT_BYTES - in_ext);
-
-            if let Some(ext_buf) = self.read_extent_raw(&key, ino, ext_idx)? {
-                let copy_end = (in_ext + take).min(ext_buf.len());
-                if copy_end > in_ext {
-                    let n = copy_end - in_ext;
-                    out[written..written + n].copy_from_slice(&ext_buf[in_ext..copy_end]);
-                }
-            }
-            cursor = cursor.saturating_add(take as u64);
-            written += take;
-        }
-        Ok(out)
-    }
-
-    /// Drop the upper extents of a file beyond `new_size`, and return how many were removed.
-    ///
-    /// Only indexed extents are visited, so the cost follows the data stored and not the logical
-    /// size of the file.
-    pub fn truncate_upper_extents(&self, ino: u64, new_size: u64) -> Result<usize> {
-        let key = self.key()?;
-        let _guard = self
-            .io_lock
-            .lock()
-            .map_err(|_| SpaceError::Io(std::io::Error::other("io_lock poisoned")))?;
-        let ext_size = LOCAL_EXTENT_BYTES as u64;
-        let new_count = new_size.div_ceil(ext_size);
-        let beyond = self.indexed_extents(ino, new_count, u64::MAX)?;
-        // An extent leaves the index only after its file is gone, so none is ever forgotten.
-        for idx in &beyond {
-            if let Err(e) = fs::remove_file(self.extent_path(&key, ino, *idx)) {
-                if e.kind() != std::io::ErrorKind::NotFound {
-                    return Err(SpaceError::Io(e));
-                }
-            }
-        }
-        self.forget_extents(ino, &beyond)?;
-
-        let tail_rem = usize::try_from(new_size % ext_size).unwrap_or(0);
-        if tail_rem > 0 {
-            let tail_idx = new_count - 1;
-            if let Some(mut buf) = self.read_extent_raw(&key, ino, tail_idx)? {
-                if buf.len() > tail_rem {
-                    buf.truncate(tail_rem);
-                    self.write_extent_raw(&key, ino, tail_idx, &buf)?;
-                }
-            }
-        }
-        Ok(beyond.len())
-    }
-
-    fn forget_extents(&self, ino: u64, extents: &BTreeSet<u64>) -> Result<()> {
-        if extents.is_empty() {
-            return Ok(());
-        }
-        let tx = self.begin_write(Room::Reserve)?;
-        {
-            let mut tbl = tx.open_table(EXTENTS_TABLE).map_err(map_redb)?;
-            for idx in extents {
-                let _ = tbl.remove((ino, *idx)).map_err(map_redb)?;
-            }
-        }
-        tx.commit().map_err(map_redb)
-    }
-
-    /// Delete all local upper extents of an unlinked inode.
-    pub fn delete_all_upper_extents(&self, ino: u64) -> Result<usize> {
-        self.truncate_upper_extents(ino, 0)
     }
 
     /// Look up and decrypt a chunk in the local `NVMe` LRU cache, verifying its `BLAKE3` digest,
@@ -830,106 +769,4 @@ impl EncryptedLocalStore {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    const EXTENT: u64 = LOCAL_EXTENT_BYTES as u64;
-
-    fn store() -> (tempfile::TempDir, EncryptedLocalStore) {
-        let dir = tempfile::tempdir().unwrap();
-        let store = EncryptedLocalStore::open(dir.path(), [7; 32], 1024 * 1024).unwrap();
-        (dir, store)
-    }
-
-    fn root_inode() -> StoredInode {
-        StoredInode {
-            ino: ROOT_INO,
-            ftype: FType3::Dir,
-            mode: 0o755,
-            nlink: 2,
-            uid: 0,
-            gid: 0,
-            size: 0,
-            atime_ns: 0,
-            mtime_ns: 0,
-            ctime_ns: 0,
-            createverf: None,
-            symlink_target: None,
-            remote_payload: None,
-            remote_manifest: None,
-            has_upper_extents: false,
-            artifact_published: false,
-        }
-    }
-
-    fn files_in(dir: &Path) -> usize {
-        fs::read_dir(dir).unwrap().count()
-    }
-
-    #[test]
-    fn shrinking_a_sparse_file_visits_only_its_stored_extents() {
-        let (_dir, store) = store();
-        store.write_upper_range(20, 0, b"head").unwrap();
-        store
-            .write_upper_range(20, FILE_BYTES_MAX - 4, b"tail")
-            .unwrap();
-        store.write_upper_range(21, 5 * EXTENT, b"other").unwrap();
-        assert_eq!(files_in(store.upper_dir()), 3);
-
-        assert_eq!(store.truncate_upper_extents(20, 0).unwrap(), 2);
-        assert_eq!(store.truncate_upper_extents(20, 0).unwrap(), 0);
-        assert_eq!(files_in(store.upper_dir()), 1);
-        let other = store.read_upper_range(21, 5 * EXTENT, 5, 6 * EXTENT);
-        assert_eq!(other.unwrap(), b"other");
-    }
-
-    #[test]
-    fn a_shorter_file_keeps_the_extents_it_still_needs() {
-        let (_dir, store) = store();
-        let data = vec![9; 3 * LOCAL_EXTENT_BYTES];
-        store.write_upper_range(20, 0, &data).unwrap();
-        store.write_upper_range(20, EXTENT, &data[..10]).unwrap();
-        assert_eq!(store.truncate_upper_extents(20, 2 * EXTENT).unwrap(), 1);
-        assert_eq!(store.truncate_upper_extents(20, EXTENT + 1).unwrap(), 0);
-        // What was cut off does not come back when the file grows again.
-        let grown = store.read_upper_range(20, EXTENT, 3, 3 * EXTENT).unwrap();
-        assert_eq!(grown, [9, 0, 0]);
-        assert_eq!(store.delete_all_upper_extents(20).unwrap(), 2);
-        assert_eq!(files_in(store.upper_dir()), 0);
-    }
-
-    #[test]
-    fn no_extent_is_written_past_the_largest_file() {
-        let (_dir, store) = store();
-        for offset in [FILE_BYTES_MAX, u64::MAX] {
-            assert!(store.write_upper_range(20, offset, b"x").is_err());
-        }
-        assert!(store
-            .write_upper_range(20, FILE_BYTES_MAX - 1, b"xy")
-            .is_err());
-        store
-            .write_upper_range(20, FILE_BYTES_MAX - 1, b"x")
-            .unwrap();
-        assert_eq!(files_in(store.upper_dir()), 1);
-    }
-
-    #[test]
-    fn a_locked_store_answers_nothing_until_its_own_key_returns() {
-        let (_dir, store) = store();
-        store.put_inode(&root_inode(), Room::Free).unwrap();
-        store.write_upper_range(20, 0, b"edit").unwrap();
-        assert!(!store.is_locked());
-        store.lock();
-        assert!(store.is_locked());
-        assert!(store.get_inode(ROOT_INO).is_err());
-        assert!(store.write_upper_range(20, 0, b"late").is_err());
-        assert!(store.read_upper_range(20, 0, 4, 4).is_err());
-        assert!(store.put_meta("m", b"v").is_err());
-
-        let wrong = store.unlock(Zeroizing::new([8; 32]));
-        assert!(matches!(wrong, Err(SpaceError::Unauthorized { .. })));
-        assert!(store.is_locked());
-        store.unlock(Zeroizing::new([7; 32])).unwrap();
-        assert_eq!(store.read_upper_range(20, 0, 4, 4).unwrap(), b"edit");
-    }
-}
+mod tests;

@@ -16,8 +16,8 @@ use space_core::{
     },
     fakes::{first_access, FakeClock, InMemoryLeaseMarks, InMemoryObjectStore, SimulatedGeoMesh},
     leases::{
-        replay_offline_git_refs, FlushOutcome, FlushStart, GitRefLockManager, LeaseState,
-        OfflineGitRefTransition, RefReplayOutcome, WorkspaceLeaseManager,
+        replay_offline_git_refs, CurrentLease, FlushOutcome, FlushStart, GitRefLockManager,
+        HeldLease, LeaseState, OfflineGitRefTransition, RefReplayOutcome, WorkspaceLeaseManager,
     },
     limits::{FILE_BYTES_MAX, GIT_LOCK_TTL_SECONDS, IPC_VERSION_V1, LEASE_STRICT_GRACE_SECONDS},
     merkle::{build_file_entry, decode_snapshot, encode_snapshot, hash_directory, SnapshotBundle},
@@ -103,11 +103,10 @@ fn identifier_and_config_bounds() {
 fn hybrid_pqc_manifest_and_key_envelope_tamper_resistance() {
     let root = HybridSigningKeyPair::generate().unwrap();
     let master_key: [u8; 32] = random_bytes().unwrap();
-    let local_salt: [u8; 32] = random_bytes().unwrap();
     let keys = SpaceDomainKeys::derive_from_master(&master_key, KeyId::FIRST);
 
     // KeyEnvelope fits comfortably below Windows Credential Manager 2560-byte limit (< 400 bytes).
-    let env = root.to_key_envelope(&master_key, Some(&local_salt));
+    let env = root.to_key_envelope(&master_key);
     let env_json = serde_json::to_vec(&env).unwrap();
     assert!(
         env_json.len() < 400,
@@ -118,7 +117,8 @@ fn hybrid_pqc_manifest_and_key_envelope_tamper_resistance() {
     assert_eq!(decoded_env.signer.space_id(), root.space_id());
     assert_eq!(decoded_env.signer.public_key(), root.public_key());
     assert_eq!(*decoded_env.master_key, master_key);
-    assert_eq!(decoded_env.local_disk_salt.as_deref(), Some(&local_salt));
+    // The salt of a local store belongs to that store.
+    assert!(!String::from_utf8_lossy(&env_json).contains("salt"));
 
     // SpaceManifest sign + verify + tamper on BOTH halves individually.
     let space_name = SpaceName::new("kleya-demo").unwrap();
@@ -453,22 +453,20 @@ async fn own_lease_writes_do_not_fence(
         .await
         .unwrap();
     let snap = |n: u8| Blake3Digest::from_bytes([n; 32]);
-    let flush = |from: AcceptedLease, n: u8| {
-        let (grant, start) = (grant.clone(), start.clone());
-        async move {
-            mgr.flush_or_fence(signer, grant, &from, snap(n), &start)
-                .await
-        }
+    let flush = |from: &HeldLease, n: u8| {
+        let (from, grant, start) = (from.clone(), grant.clone(), start.clone());
+        async move { mgr.flush(signer, grant, &from, snap(n), &start).await }
     };
-    let FlushOutcome::Flushed { lease: first } = flush(held.clone(), 1).await.unwrap() else {
+    let held = &HeldLease::new(held.clone());
+    let FlushOutcome::Flushed { lease: first } = flush(held, 1).await.unwrap() else {
         panic!("expected a flush");
     };
-    let FlushOutcome::OwnUpdate { lease } = flush(held.clone(), 2).await.unwrap() else {
+    let FlushOutcome::OwnUpdate { lease } = flush(held, 2).await.unwrap() else {
         panic!("expected the daemon's own update");
     };
     assert_eq!(lease, first);
     // The same snapshot again is the commit whose answer was lost.
-    let same = flush(held.clone(), 1).await.unwrap();
+    let same = flush(held, 1).await.unwrap();
     assert!(matches!(same, FlushOutcome::Flushed { lease } if lease == first));
 
     let endpoint = first.lease().holder.unwrap();
@@ -476,30 +474,33 @@ async fn own_lease_writes_do_not_fence(
         .release(signer, grant.clone(), ws, endpoint, snap(1))
         .await
         .unwrap();
-    assert!(!mgr.is_taken(signer, &first).await.unwrap());
-    let FlushOutcome::OwnRelease { lease } = flush((*first).clone(), 3).await.unwrap() else {
+    let mut first = HeldLease::new(*first);
+    let found = mgr.current(&first).await.unwrap();
+    assert_eq!(found, CurrentLease::Own(released.clone()));
+    let FlushOutcome::OwnRelease { lease } = flush(&first, 3).await.unwrap() else {
         panic!("expected the daemon's own release");
     };
     assert_eq!(*lease, released);
     let again = mgr
-        .reattach(signer, grant.clone(), &lease, &first)
+        .reattach(signer, grant.clone(), &lease, endpoint)
         .await
         .unwrap();
     assert_eq!(again.lease().epoch, first.lease().epoch + 2);
     assert_eq!(again.lease().holder, Some(endpoint));
-    // Without its answer, the daemon still knows only the lease that it had released.
-    let FlushOutcome::OwnUpdate { lease: taken_back } = flush((*first).clone(), 3).await.unwrap()
-    else {
+    // A lease that this host has not noted beforehand is not known to be its own.
+    let taken = CurrentLease::Taken(again.clone());
+    assert_eq!(mgr.current(&first).await.unwrap(), taken);
+    first.note(again.lease().epoch, signer.public_key());
+    let FlushOutcome::OwnUpdate { lease: taken_back } = flush(&first, 3).await.unwrap() else {
         panic!("expected the lease that took the workspace back");
     };
     assert_eq!(*taken_back, again);
-    assert_eq!(mgr.check_held(signer, &first).await.unwrap(), again);
-    assert!(!mgr.is_taken(signer, &first).await.unwrap());
-
+    assert_eq!(mgr.check_held(&first).await.unwrap(), again);
+    let found = mgr.current(&first).await.unwrap();
+    assert_eq!(found, CurrentLease::Own(again.clone()));
     let late = LateWriter {
-        first: *first,
         released: *lease,
-        held: again,
+        held: HeldLease::new(again),
     };
     writes_by_others_do_fence(
         mgr,
@@ -513,9 +514,8 @@ async fn own_lease_writes_do_not_fence(
 
 /// Leases that one daemon wrote one after another, the last of which it holds.
 struct LateWriter {
-    first: AcceptedLease,
     released: AcceptedLease,
-    held: AcceptedLease,
+    held: HeldLease,
 }
 
 async fn writes_by_others_do_fence(
@@ -531,7 +531,7 @@ async fn writes_by_others_do_fence(
         .await
         .unwrap();
     let snap = |n: u8| Blake3Digest::from_bytes([n; 32]);
-    let flush = |n: u8| mgr.flush_or_fence(signer, grant.clone(), again, snap(n), &start);
+    let flush = |n: u8| mgr.flush(signer, grant.clone(), again, snap(n), &start);
 
     // The same epoch under another key is a conflict, not a fence.
     let theirs = IrohEndpointId::from_bytes([0xAA; 32]);
@@ -554,33 +554,38 @@ async fn writes_by_others_do_fence(
     let rival = seal_record(keys, LEASE_AAD, &rival).unwrap();
     let any = PutCondition::Unconditional;
     store.put(&key, rival, any.clone()).await.unwrap();
-    assert!(!mgr.is_taken(signer, again).await.unwrap());
+    let conflict = mgr.current(again).await;
+    assert!(matches!(conflict, Err(SpaceError::Conflict { .. })));
     let conflict = flush(7).await;
     assert!(matches!(conflict, Err(SpaceError::Conflict { .. })));
     store.put(&key, mine, any).await.unwrap();
-    assert!(!mgr.is_taken(signer, again).await.unwrap());
+    let CurrentLease::Own(own) = mgr.current(again).await.unwrap() else {
+        panic!("expected the own lease, which has another ETag now");
+    };
+    assert_eq!(own.lease(), again.lease());
 
     // Another member releases the workspace after a takeover: no holder, but a fence.
-    let mode = LeaseMode::Optimistic;
-    mgr.attach(other_signer, other_grant.clone(), ws, theirs, mode, true)
-        .await
-        .unwrap();
-    mgr.release(other_signer, other_grant.clone(), ws, theirs, snap(4))
-        .await
-        .unwrap();
+    let (mode, grant_of) = (LeaseMode::Optimistic, || other_grant.clone());
+    let attached = mgr.attach(other_signer, grant_of(), ws, theirs, mode, true);
+    attached.await.unwrap();
+    let released = mgr.release(other_signer, grant_of(), ws, theirs, snap(4));
+    released.await.unwrap();
+    let ours = again.lease().holder.unwrap();
     let reattached = mgr
-        .reattach(signer, grant.clone(), &late.released, &late.first)
+        .reattach(signer, grant.clone(), &late.released, ours)
         .await;
     assert!(matches!(
         reattached,
         Err(SpaceError::PreconditionFailed { .. })
     ));
-    assert!(mgr.is_taken(signer, again).await.unwrap());
-    let fenced = flush(5).await.unwrap();
-    let FlushOutcome::Fenced { winning_lease, .. } = fenced else {
-        panic!("expected a fence");
+    let before = store.list("").await.unwrap();
+    let FlushOutcome::Taken { winning_lease } = flush(5).await.unwrap() else {
+        panic!("expected a takeover");
     };
+    assert_eq!(store.list("").await.unwrap(), before);
     assert!(winning_lease.lease().holder.is_none());
+    let taken = CurrentLease::Taken(*winning_lease);
+    assert_eq!(mgr.current(again).await.unwrap(), taken);
 }
 
 #[tokio::test]
@@ -796,42 +801,41 @@ async fn multi_geo_split_brain_fencing_quarantine_packlets_and_git_locks() {
     mesh.heal_all();
     let orphaned_snap = Blake3Digest::hash(b"orphaned-eu-edits");
     let start = FlushStart::sample(&store, &known, &ws).await.unwrap();
+    let held_by_eu = HeldLease::new(held_by_eu);
+    let some = Some(grant_eu.clone());
     let outcome = lease_mgr
-        .flush_or_fence(
-            &kp_eu,
-            Some(grant_eu.clone()),
-            &held_by_eu,
-            orphaned_snap,
-            &start,
-        )
+        .flush(&kp_eu, some, &held_by_eu, orphaned_snap, &start)
         .await
         .unwrap();
-    match outcome {
-        FlushOutcome::Fenced {
-            quarantine,
-            quarantine_key,
-            winning_lease,
-        } => {
-            assert_eq!(quarantine.fenced_epoch, 2);
-            assert_eq!(quarantine.winning_epoch, 3);
-            assert_eq!(quarantine.orphaned_snapshot, orphaned_snap);
-            assert_eq!(winning_lease.lease().epoch, 3);
-            // Quarantine S3 key must NOT leak plaintext workspace name or epoch!
-            assert!(!quarantine_key.contains("feature-x"));
-            let stored_q = store.get(&quarantine_key).await.unwrap().unwrap();
-            let q_env: SealedEnvelope = serde_json::from_slice(&stored_q.bytes).unwrap();
-            let q_dec = open_envelope(&keys, b"kleya-space-quarantine-v1", &q_env).unwrap();
-            verify_quarantine_record(
-                &q_dec,
-                &root.space_id(),
-                root.public_key(),
-                access.revocations(),
-                &stored_at(clock.now_unix()),
-            )
-            .unwrap();
-        }
-        other => panic!("expected epoch fencing, got {other:?}"),
-    }
+    let FlushOutcome::Taken { winning_lease } = outcome else {
+        panic!("expected a takeover, got {outcome:?}");
+    };
+    assert_eq!(winning_lease.lease().epoch, 3);
+    let (fenced, some) = (held_by_eu.lease(), Some(grant_eu.clone()));
+    let quarantine = lease_mgr
+        .publish_quarantine(&kp_eu, some, fenced, &winning_lease, orphaned_snap, &start)
+        .await
+        .unwrap();
+    assert_eq!(quarantine.fenced_epoch, 2);
+    assert_eq!(quarantine.winning_epoch, 3);
+    assert_eq!(quarantine.orphaned_snapshot, orphaned_snap);
+    let stored = store.list("quarantine/").await.unwrap();
+    let [stored] = stored.as_slice() else {
+        panic!("expected one quarantine record, got {stored:?}");
+    };
+    // Quarantine S3 key must NOT leak plaintext workspace name or epoch!
+    assert!(!stored.key.contains("feature-x"));
+    let stored_q = store.get(&stored.key).await.unwrap().unwrap();
+    let q_env: SealedEnvelope = serde_json::from_slice(&stored_q.bytes).unwrap();
+    let q_dec = open_envelope(&keys, b"kleya-space-quarantine-v1", &q_env).unwrap();
+    verify_quarantine_record(
+        &q_dec,
+        &root.space_id(),
+        root.public_key(),
+        access.revocations(),
+        &stored_at(clock.now_unix()),
+    )
+    .unwrap();
 
     // Strict grace fencing check at 120s.
     let mut strict_state = LeaseState::OfflineDirty {

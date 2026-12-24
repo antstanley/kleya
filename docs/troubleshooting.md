@@ -140,13 +140,13 @@ KLEYA_PEER_DIRECT_ADDRS=192.168.1.50:51820 kleya connect my-box
 
 - **Missing `mount.nfs`:** Install `nfs-utils` (AL2023/RHEL/Fedora: `sudo dnf install -y nfs-utils`; Debian/Ubuntu: `sudo apt-get install -y nfs-common`).
 - **Non-root passwordless sudo:** When running `kleya-spaced` as a non-root user on Linux, `space-nfs` runs `sudo -n mount -t nfs ...` and `sudo -n umount ...`. If `sudo -n` fails with `a password is required`, grant passwordless `mount`/`umount` for your user or run the mount helper with appropriate privileges.
-- **Unresponsive stale mount after a crash:** If `kleya-spaced` was killed, its mount stays without a server, and programs that use it hang. `kleya space mount` then fails with `an earlier mount of space '<NAME>' is still at ...`. Remove it with `sudo umount -f -l ~/space/<NAME>` and mount again.
+- **Unresponsive stale mount after a crash:** If `kleya-spaced` was killed, its mount stays without a server, and programs that use it hang. `kleya space mount` removes that mount and [goes on with your edits](spaces.md#what-stays-on-a-host). If it fails with `an earlier mount of space '<NAME>' is still at ...`, remove the mount with `sudo umount -f -l ~/space/<NAME>` and mount again.
 
 ### macOS (`mount_nfs`)
 
 - macOS ships `/sbin/mount_nfs` and `/sbin/umount` natively (no FUSE or kernel extension needed).
 - Mounts use `locallocks,nobrowse,nosuid,nodev,vers=3` over a Unix socket that only you can open, so Spotlight and Finder do not index or interfere with sparse workspaces.
-- If `kleya-spaced` was killed, its mount stays without a server. Close shells and editors inside `~/space/<NAME>`, remove the mount with `umount -f ~/space/<NAME>`, which can take 10 seconds, and mount again.
+- If `kleya-spaced` was killed, its mount stays without a server. Close shells and editors inside `~/space/<NAME>` and run `kleya space mount` again, which removes the old mount first and can take 10 seconds longer for that. If it says that an earlier mount is still there, run `umount -f ~/space/<NAME>` and mount again.
 - **Offline cold reads:** Reading an uncached file while offline waits, and fails with an I/O error after 15 seconds. Reconnect to S3 or a peer with the chunk and retry.
 
 ### `Permission denied` under `sudo` or from a root service
@@ -168,11 +168,11 @@ lsof +D ~/space/work      # macOS and Linux
 fuser -vm ~/space/work    # Linux
 ```
 
-`--force` unmounts anyway. What the system has not written back by then is lost.
+`--force` unmounts anyway. What the system has not written back by then is lost. Everything else is stored or [kept on this host](spaces.md#what-stays-on-a-host).
 
 ### A Space is no longer mounted
 
-Its grant has probably expired. `kleya space status` then shows `mounted=false`, and an unmount says that the grant expired. Run `kleya space mount <NAME>` with the same `--mountpoint` and without `--ws`, or `kleya space attach <NAME> --node <HANDLE>` for a Space on a Node. Edits that were not flushed come back. See [When the grant expires](spaces.md#when-the-grant-expires).
+Its grant has probably expired, or `kleya-spaced` or the host was restarted. `kleya space status` then shows `mounted=false` and `store=retained`. Run `kleya space mount <NAME>` with the same `--mountpoint` and without `--ws`, or `kleya space attach <NAME> --node <HANDLE>` for a Space on a Node. Edits that were not flushed come back. See [When the grant expires](spaces.md#when-the-grant-expires).
 
 A program that had a file of the Space open may get `Stale file handle`, or hang when it next uses the file. End it with `kill -9`.
 
@@ -180,7 +180,7 @@ A program that had a file of the Space open may get `Stale file handle`, or hang
 
 Exit code **`75`** (`Error::LeaseFenced`) means your host's exclusive lease on a Space workspace was fenced — either because another host explicitly took over the workspace (`--takeover`, bumping the S3 `epoch` and causing `HTTP 412 Precondition Failed`), or because `strict` lease mode lost S3 connectivity for more than **120 seconds**.
 
-When fenced, `kleya-spaced` switches the workspace read-only (`ROFS`) and moves any unflushed local edits safely into the read-only quarantine tree so no work is lost:
+When fenced, `kleya-spaced` switches the workspace read-only (`ROFS`), stores your version of it in the bucket, and then moves it into the read-only quarantine tree so no work is lost:
 
 ```text
 <mountpoint>/ws/.quarantine/<ws>@epoch-<N>/
@@ -206,7 +206,7 @@ When fenced, `kleya-spaced` switches the workspace read-only (`ROFS`) and moves 
    diff -ru ~/space/<SPACE>/ws/<WS>/ ~/space/<SPACE>/ws/.quarantine/<WS>@epoch-<N>/
    cp ~/space/<SPACE>/ws/.quarantine/<WS>@epoch-<N>/path/to/file ~/space/<SPACE>/ws/<WS>/path/to/file
    ```
-4. **Verify commits & clean up:** Commit your recovered changes in the active workspace (`jj status` / `git status`). If you expect frequent brief disconnects while editing alone, mount or attach with `--lease-mode optimistic`.
+4. **Verify commits & clean up:** Commit your recovered changes in the active workspace (`jj status` / `git status`). The quarantine is read-only and stays until you delete the local store. Once you have rescued your edits and pushed your commits, `kleya space unmount <SPACE> --discard` does that. If you expect frequent brief disconnects while editing alone, mount or attach with `--lease-mode optimistic`.
 
 ## Refused Space records (exit `2`, or `74` from `gc`)
 
@@ -241,7 +241,7 @@ Then attach the workspace again. `kleya space recover <SPACE>` alone can report 
 
 The owner of the Space has ended this host's access. The Space is unmounted here. Ask the owner whether you should have access again; they give it with `kleya space mount` or `kleya space attach`.
 
-Edits that were not flushed stay encrypted on this host for as long as its `kleya-spaced` runs. Do not stop or unmount the Space if you need them. After a new grant they go to quarantine, because the workspace has been released meanwhile. See [recovery](#recovery-steps).
+Edits that were not flushed stay encrypted on this host. After a new grant they go to quarantine, because the workspace has been released meanwhile. See [recovery](#recovery-steps).
 
 ### `this host has not received the keys of generation ...`
 
@@ -339,7 +339,14 @@ Your edits are not yet safely in the bucket. They are kept on this host. If the 
 - If the message names a path, its content can no longer be read from this host, a peer or the bucket. Delete the file or put it back from another copy, then retry. After a failed unmount, run `kleya space mount` first to reach the file.
 - Otherwise the upload took longer than six hours, or an uploaded object could not be found again. Retry.
 
-**Do not unmount with `--force`.** It discards the edits.
+`kleya space unmount --force` ends the daemon although the edits are not stored. They [stay on this host](spaces.md#what-stays-on-a-host) until you mount the Space again. Only `--discard` deletes them.
+
+### `the local store at '...' cannot be used`
+
+The encrypted local store of the Space on this host is damaged, was made by another version of Kleya, or belongs to another Space of the same name. It may have edits that are stored nowhere else, so Kleya leaves it alone and does not mount the Space.
+
+- To keep the edits for later, for example until you have the matching version or the earlier Space's configuration again, move the directory named in the message away and mount the Space again. They can be read only with the keys of the Space they belong to.
+- If you do not need them, run `kleya space unmount <NAME> --discard` and mount the Space again.
 
 ### `missing field 'key_id'` when attaching a Space
 

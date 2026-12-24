@@ -1,12 +1,16 @@
 //! Unmount, daemon stop, forced unmount and grant expiry, and attaching again after them.
 //! [`FakeMounts`](super::mounts::FakeMounts) stands in for the kernel.
 
-use super::{build_custom_attach_request, nfs_client::RpcClient, refusal, wait_until, Node, Timed};
+use super::{
+    build_custom_attach_request, nfs_client::RpcClient, open_record, refusal, unmounted_clean,
+    wait_until, Node, Timed, LEASE_AAD,
+};
 use space_core::{
     crypto::s3_keys,
     limits::IPC_VERSION_V1,
     model::{
-        GrantRole, LeaseMode, SpaceIpcErrorCode, SpaceIpcRequest, SpaceIpcResponse, WorkspaceName,
+        DurabilityStatus, GrantRole, LeaseMode, SpaceIpcErrorCode, SpaceIpcRequest,
+        SpaceIpcResponse, WorkspaceDurability, WorkspaceFlushState, WorkspaceLease, WorkspaceName,
     },
     ports::{ObjectStore, PutCondition},
 };
@@ -41,6 +45,7 @@ async fn unmount(daemon: &RunningDaemon, force: bool, offline: bool) -> SpaceIpc
         ipc_version: IPC_VERSION_V1,
         force,
         offline,
+        discard: false,
     };
     send(daemon, &request).await
 }
@@ -126,7 +131,7 @@ async fn data_in_the_kernels_cache_is_stored_by_every_teardown() {
             daemon.shutdown().await.unwrap();
         } else {
             let answer = unmount(&daemon, how == "force", false).await;
-            assert_eq!(answer, SpaceIpcResponse::Ok);
+            assert_eq!(answer, unmounted_clean());
             daemon.wait().await.unwrap();
         }
         let steps = ["write back", "unmount", "force"];
@@ -162,7 +167,7 @@ async fn a_busy_mountpoint_stops_an_unmount_with_nothing_changed() {
     assert_eq!(t.store.list("peers/").await.unwrap().len(), 1);
 
     node.mounts.set_busy(false);
-    assert_eq!(unmount(&daemon, false, false).await, SpaceIpcResponse::Ok);
+    assert_eq!(unmount(&daemon, false, false).await, unmounted_clean());
     daemon.wait().await.unwrap();
     assert_eq!(stored_files(&t, &["after.txt"]).await, ["after.txt"]);
     node.kleyad.stop().await;
@@ -200,7 +205,7 @@ async fn a_failed_flush_leaves_the_space_attached_and_the_unmount_can_be_repeate
 
     fail_to_store().await;
     node.mounts.take_log();
-    assert_eq!(unmount(&daemon, false, false).await, SpaceIpcResponse::Ok);
+    assert_eq!(unmount(&daemon, false, false).await, unmounted_clean());
     assert!(
         node.mounts.take_log().is_empty(),
         "it was unmounted already"
@@ -223,6 +228,7 @@ async fn a_forced_unmount_answers_stale_until_open_files_have_failed() {
             ipc_version: IPC_VERSION_V1,
             force: true,
             offline: false,
+            discard: false,
         };
         ipc_request(&socket, &request).await.unwrap()
     });
@@ -246,7 +252,7 @@ async fn a_forced_unmount_answers_stale_until_open_files_have_failed() {
     timeout(PATIENCE, watch).await.unwrap();
     assert!(last_stale.unwrap() >= Duration::from_millis(1_900));
     assert!(started.elapsed() >= Duration::from_secs(2));
-    assert_eq!(forced.await.unwrap(), SpaceIpcResponse::Ok);
+    assert_eq!(forced.await.unwrap(), unmounted_clean());
     daemon.wait().await.unwrap();
     node.kleyad.stop().await;
 }
@@ -290,12 +296,26 @@ async fn an_expired_grant_unmounts_the_space_and_keeps_only_encrypted_edits() {
 
     let reason = refusal(unmount(&daemon, false, false).await);
     assert!(reason.contains("grant expired"), "{reason}");
-    assert!(reason.contains("--force"), "{reason}");
+    assert!(reason.contains("--offline"), "{reason}");
     assert_eq!(status(&daemon).await, (false, vec!["agent-1".into()]));
 
-    // What was discarded on request is gone, and the stored lease still names this host.
-    assert_eq!(unmount(&daemon, false, true).await, SpaceIpcResponse::Ok);
-    daemon.wait().await.unwrap();
+    // The edits stay on this host only, and the stored lease still names it.
+    let kept = SpaceIpcResponse::Unmounted {
+        store_retained: true,
+        durability: Some(DurabilityStatus {
+            workspaces: vec![WorkspaceDurability {
+                workspace: t.ws.clone(),
+                state: WorkspaceFlushState::Suspended,
+                unflushed_files: 2,
+                unflushed_bytes: 2,
+                last_flush_at: None,
+                last_error: None,
+            }],
+            unpublished_areas: Vec::new(),
+        }),
+    };
+    assert_eq!(unmount(&daemon, false, true).await, kept);
+    assert_eq!(daemon.wait().await.unwrap(), Some(node.store_dir()));
     assert!(t.stored_lease().await.1.holder.is_some());
     let files = ["edit.txt", "late.txt"];
     assert_eq!(stored_files(&t, &files).await, Vec::<String>::new());
@@ -345,7 +365,7 @@ async fn a_suspended_space_continues_with_its_unflushed_edits() {
         SpaceIpcResponse::CommitSigned { .. }
     ));
 
-    assert_eq!(unmount(&daemon, false, false).await, SpaceIpcResponse::Ok);
+    assert_eq!(unmount(&daemon, false, false).await, unmounted_clean());
     daemon.wait().await.unwrap();
     let names: Vec<&str> = files.iter().map(String::as_str).collect();
     assert_eq!(stored_files(&t, &names).await, files);
@@ -484,7 +504,7 @@ async fn a_workspace_outside_the_new_grant_is_read_only_and_keeps_its_edits() {
 
     assert_eq!(t.attach_space(&daemon).await, SpaceIpcResponse::Ok);
     t.write(&daemon, "more.txt", b"2").await;
-    assert_eq!(unmount(&daemon, false, false).await, SpaceIpcResponse::Ok);
+    assert_eq!(unmount(&daemon, false, false).await, unmounted_clean());
     daemon.wait().await.unwrap();
     let files = ["edit.txt", "more.txt"];
     assert_eq!(stored_files(&t, &files).await, files);
@@ -504,6 +524,7 @@ async fn edits_survive_a_grant_that_expires_during_the_flush_of_an_unmount() {
             ipc_version: IPC_VERSION_V1,
             force: false,
             offline: false,
+            discard: false,
         };
         ipc_request(&socket, &request).await.unwrap()
     });
@@ -524,7 +545,7 @@ async fn edits_survive_a_grant_that_expires_during_the_flush_of_an_unmount() {
     assert_eq!(status(&daemon).await, (false, vec!["agent-1".into()]));
     assert_eq!(t.attach_space(&daemon).await, SpaceIpcResponse::Ok);
     assert!(t.has_file(&daemon, "edit.txt").await);
-    assert_eq!(unmount(&daemon, false, false).await, SpaceIpcResponse::Ok);
+    assert_eq!(unmount(&daemon, false, false).await, unmounted_clean());
     daemon.wait().await.unwrap();
     assert_eq!(stored_files(&t, &["edit.txt"]).await, ["edit.txt"]);
     node.kleyad.stop().await;
@@ -539,6 +560,7 @@ async fn the_daemon_ends_after_an_unmount_whose_client_has_gone() {
         ipc_version: IPC_VERSION_V1,
         force: false,
         offline: false,
+        discard: false,
     };
     let request = serde_json::to_vec(&request).unwrap();
     let paused = t.store.gate.write().await;
@@ -572,7 +594,7 @@ async fn an_attach_that_waited_for_the_last_unmount_mounts_nothing() {
         attach.await.unwrap()
     };
     let (unmounted, attached) = tokio::join!(unmount(&daemon, false, false), attach);
-    assert_eq!(unmounted, SpaceIpcResponse::Ok);
+    assert_eq!(unmounted, unmounted_clean());
     assert!(
         !matches!(attached, Ok(SpaceIpcResponse::Ok)),
         "{attached:?}"
@@ -776,4 +798,37 @@ async fn an_edit_made_while_a_flush_finds_another_holder_is_in_quarantine() {
     daemon.shutdown().await.unwrap();
     node.kleyad.stop().await;
     other.kleyad.stop().await;
+}
+
+/// A plain unmount can be repeated, so it must not have given anything up. With `--force`, what
+/// is stored is also released.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn only_a_forced_unmount_releases_the_workspaces_that_did_not_fail() {
+    for (seed, force) in [(0xC7, false), (0xC8, true)] {
+        let (node, other) = (Node::new().await, Node::new().await);
+        let (t, daemon) = mounted(seed, &node).await;
+        let second = attach_with(&t, &daemon, Some("agent-2")).await;
+        assert_eq!(second, SpaceIpcResponse::Ok);
+        t.write(&daemon, "edit.txt", b"1").await;
+        let winner = t.start(&other).await;
+        assert_eq!(t.attach_ws(&winner, true).await, SpaceIpcResponse::Ok);
+
+        let ended = unmount(&daemon, force, false).await;
+        let lease = {
+            let second = WorkspaceName::new("agent-2").unwrap();
+            let key = s3_keys::workspace_lease(&t.auth.keys, &second);
+            let bytes = t.store.get(&key).await.unwrap().unwrap().bytes;
+            open_record::<WorkspaceLease>(&t.auth.keys, &key, LEASE_AAD, &bytes).unwrap()
+        };
+        assert_eq!(lease.holder.is_none(), force, "{ended:?}");
+        let is_ended = matches!(ended, SpaceIpcResponse::Unmounted { .. });
+        assert_eq!(is_ended, force, "{ended:?}");
+        if !force {
+            assert_eq!(status(&daemon).await.1, ["agent-2"]);
+            daemon.shutdown().await.unwrap();
+        }
+        winner.shutdown().await.unwrap();
+        node.kleyad.stop().await;
+        other.kleyad.stop().await;
+    }
 }

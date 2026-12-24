@@ -44,6 +44,8 @@ pub const BINARY_PUSH_EXCHANGE_SECONDS_MAX: u64 = 1_020;
 pub const UNIT_COMMAND_SECONDS_MAX: u64 = 30;
 /// Node: one `systemctl` call that asks for the state of a unit.
 pub const UNIT_STATE_SECONDS_MAX: u64 = 5;
+/// Node: the start of the daemon of a Space, until it has registered.
+pub const SPACE_START_SECONDS_MAX: u64 = 50;
 /// Node: what is read of each output stream of one `systemctl` call.
 pub const UNIT_OUTPUT_BYTES_MAX: u64 = 4_096;
 /// Node: one run of a staged `kleyad` that must print its revision.

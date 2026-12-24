@@ -205,6 +205,10 @@ struct Tally {
     fenced: u64,
     /// Flushes whose host did not learn whether the lease update took effect.
     unclear: u64,
+    /// Crashes after which a workspace with unflushed edits went on with them.
+    resumed: u64,
+    /// Crashes after which the edits were found in quarantine.
+    quarantined: u64,
 }
 
 struct World {
@@ -214,6 +218,8 @@ struct World {
     hosts: [Arc<Host>; 2],
     /// Whether the daemon believes that it holds the workspace.
     holds: [bool; 2],
+    /// The files that each host has stored and confirmed, or loaded from the bucket, last.
+    confirmed: [Files; 2],
     collection: Option<Paused<Result<Collected>>>,
     flush: Option<(usize, Paused<Result<Blake3Digest>>)>,
     /// Whether the connection of the running flush breaks at its lease update.
@@ -232,6 +238,7 @@ impl World {
             hosts: [Arc::new(lab.host().await), Arc::new(lab.host().await)],
             lab,
             holds: [false; 2],
+            confirmed: Default::default(),
             collection: None,
             flush: None,
             breaks: false,
@@ -261,27 +268,38 @@ impl World {
         files
     }
 
-    /// Content can only be gone from `host` if another host took the workspace, or if the
-    /// committed snapshot does not have the file.
+    /// Content can only be gone from `host` if another host took the workspace.
     async fn assert_may_be_gone(&self, host: usize, name: &str) {
         let lease = self.lab.stored_lease().await.unwrap();
-        let holds = lease.holder == Some(self.hosts[host].node.kleyad.endpoint_id);
-        let files = self.lab.committed_files().await.unwrap();
-        let needed = holds && files.contains_key(name);
-        assert!(!needed, "{host} cannot read {name}: {}", self.history());
+        let holds = lease.holder == Some(self.hosts[host].endpoint());
+        assert!(!holds, "{host} cannot read {name}: {}", self.history());
     }
 
     async fn edit(&mut self, host: usize) {
         let name = self.random.pick(&["a", "b", "c"]);
         let (path, parked) = (format!("agent-1/{name}"), format!("agent-1/target/{name}"));
         let on = &self.hosts[host];
+        if on.is_read_only().await {
+            // Its quarantine was interrupted. Until that is repeated, nothing can be edited.
+            let lease = self.lab.stored_lease().await.unwrap();
+            assert_ne!(lease.holder, Some(on.endpoint()), "{}", self.history());
+            return;
+        }
         let (shown, hidden) = (on.find(&path).await, on.find(&parked).await);
         match (shown, hidden) {
             // Name content again that no snapshot has named for a while.
-            (None, Some(_)) => on.rename(&parked, &path).await,
+            (None, Some(_)) => {
+                let readable = on.read(&parked).await.is_some();
+                on.rename(&parked, &path).await;
+                self.log.push(format!("{host} shows {name} again"));
+                if !readable {
+                    self.assert_may_be_gone(host, name).await;
+                }
+            }
             (Some(_), None) if self.random.below(3) > 0 => {
                 let readable = on.read(&path).await.is_some();
                 on.rename(&path, &parked).await;
+                self.log.push(format!("{host} hides {name}"));
                 if !readable {
                     self.assert_may_be_gone(host, name).await;
                 }
@@ -289,6 +307,7 @@ impl World {
             _ => {
                 self.next_content += 1;
                 on.write(&path, &content(self.next_content)).await;
+                self.log.push(format!("{host} writes {name}"));
             }
         }
     }
@@ -357,6 +376,7 @@ impl World {
         match result {
             Ok(snapshot) => {
                 self.tally.confirmed += 1;
+                self.confirmed[host] = self.files_on(host).await;
                 let files = self.lab.files_of(&snapshot).await;
                 let lease = self.lab.stored_lease().await.unwrap();
                 if lease.root_snapshot == snapshot {
@@ -364,7 +384,7 @@ impl World {
                 }
                 // After hydrating again its files are unmodified ones, which it carries.
                 if self.random.below(2) == 0 {
-                    Box::pin(self.restart(host)).await;
+                    Box::pin(self.lose_store(host)).await;
                     Box::pin(self.attach(host)).await;
                 }
             }
@@ -402,11 +422,61 @@ impl World {
     }
 
     async fn restart(&mut self, host: usize) {
+        let files = self.files_on(host).await;
+        let on = &self.hosts[host];
+        let had_edits = match on.state().await {
+            None | Some(WorkspaceFlushState::Clean | WorkspaceFlushState::Fenced) => false,
+            Some(_) => true,
+        };
         let restarted = Arc::get_mut(&mut self.hosts[host]).unwrap();
         restarted.crash().await;
         restarted.start().await;
-        self.holds[host] = false;
+        let on = &self.hosts[host];
+        self.holds[host] = on.holds().await;
         self.log.push(format!("restart {host}"));
+        self.assert_nothing_is_lost(host, had_edits, &files).await;
+    }
+
+    /// The host comes back without its local store, so it has to load the workspace again.
+    async fn lose_store(&mut self, host: usize) {
+        let restarted = Arc::get_mut(&mut self.hosts[host]).unwrap();
+        restarted.crash_and_lose_the_store().await;
+        restarted.start().await;
+        self.holds[host] = false;
+        self.log.push(format!("{host} loses its store"));
+    }
+
+    /// After a crash the workspace has the same tree, or its edits are in quarantine. Only a
+    /// workspace without edits may be given up.
+    async fn assert_nothing_is_lost(&mut self, host: usize, had_edits: bool, files: &Files) {
+        let on = &self.hosts[host];
+        let story = format!("{:?} after {}", on.state().await, self.history());
+        let lease = self.lab.stored_lease().await;
+        // If another host has the workspace, the snapshot that has an unchanged file may have
+        // been collected. A changed file is always here.
+        let may_be_gone = lease.is_some_and(|lease| lease.holder != Some(on.endpoint()));
+        let confirmed = &self.confirmed[host];
+        let is_whole = |tree: &Files| {
+            let keeps = |name: &String, bytes| match tree.get(name) {
+                Some(kept) => kept == bytes,
+                None => may_be_gone && confirmed.get(name) == Some(bytes),
+            };
+            files.iter().all(|(name, bytes)| keeps(name, bytes))
+                && tree.keys().all(|name| files.contains_key(name))
+        };
+        if on.holds().await {
+            let left = self.files_on(host).await;
+            assert!(is_whole(&left), "{left:?} is not {files:?}: {story}");
+            self.tally.resumed += u64::from(had_edits);
+        } else if had_edits {
+            assert_eq!(on.state().await, Some(WorkspaceFlushState::Fenced));
+            let kept = on.quarantined_files().await;
+            assert!(
+                kept.iter().any(is_whole),
+                "{kept:?} lacks {files:?}: {story}"
+            );
+            self.tally.quarantined += 1;
+        }
     }
 
     async fn attach(&mut self, host: usize) {
@@ -414,6 +484,10 @@ impl World {
         let attached = self.hosts[host].attach_again(true).await;
         self.log.push(format!("attach {host}"));
         self.holds[host] = attached == SpaceIpcResponse::Ok;
+        let shown = self.files_on(host).await;
+        if self.holds[host] && self.lab.committed_files().await.as_ref() == Ok(&shown) {
+            self.confirmed[host] = shown;
+        }
         if !self.holds[host] {
             assert!(!in_time, "{attached:?} after {}", self.history());
             self.repair().await;
@@ -428,7 +502,7 @@ impl World {
             })
             .await;
         self.log.push(format!("release {host} {released:?}"));
-        self.holds[host] = self.hosts[host].leased().await.contains(&self.lab.ws);
+        self.holds[host] = self.hosts[host].holds().await;
     }
 
     fn start_collection(&mut self) {
@@ -556,7 +630,9 @@ impl World {
             _ if !self.holds[host] => self.attach(host).await,
             _ => {
                 self.edit(host).await;
-                if self.flush.is_none() {
+                if self.random.below(6) == 0 {
+                    self.restart(host).await;
+                } else if self.flush.is_none() {
                     self.start_flush(host);
                 }
                 match self.random.below(3) {
@@ -615,11 +691,20 @@ async fn no_order_of_flush_gc_takeover_and_crash_breaks_a_committed_snapshot() {
         total.confirmed += tally.confirmed;
         total.fenced += tally.fenced;
         total.unclear += tally.unclear;
+        total.resumed += tally.resumed;
+        total.quarantined += tally.quarantined;
     }
     println!("{total:?} in {worlds} histories");
     if worlds >= WORLDS {
-        let least = [total.deleted, total.confirmed, total.fenced, total.unclear];
+        let least = [
+            total.deleted,
+            total.confirmed,
+            total.fenced,
+            total.unclear,
+            total.resumed,
+        ];
         assert!(least.iter().all(|count| *count >= WORLDS), "{total:?}");
+        assert!(total.quarantined > 0, "{total:?}");
     }
 }
 

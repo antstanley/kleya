@@ -295,6 +295,19 @@ pub async fn is_space_mounted(mountpoint: &Path) -> bool {
     is_mounted(mountpoint, None).await
 }
 
+/// Whether a mount of `space` is at `mountpoint`. Asks only the mount table, so it answers also if
+/// the server of that mount is gone. Says no if the table cannot be read.
+pub async fn is_space_left_mounted(space: &SpaceName, mountpoint: &Path) -> bool {
+    let limit = Duration::from_secs(OS_MOUNT_TABLE_TIMEOUT_SECONDS);
+    let Some(table) = read_mount_table(limit).await else {
+        return false;
+    };
+    let path = resolve_mountpoint(mountpoint, &table);
+    let export = format!(":/{space}/");
+    let mut rows = rows_at(&table, &path);
+    rows.any(|row| row.contains(&export))
+}
+
 /// Whether something is mounted at `mountpoint`, and its source contains `token` if one is given.
 /// Says yes if the mount table cannot be read.
 async fn is_mounted(mountpoint: &Path, token: Option<&str>) -> bool {

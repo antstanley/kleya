@@ -104,6 +104,17 @@ impl Fixture {
         self.seed_bytes(&content(seed))
     }
 
+    /// Store extents of a file without changing its inode.
+    fn leave_extents(&self, ino: u64, content: &[u8]) {
+        let mut tx = self
+            .vfs
+            .store()
+            .begin(space_nfs::storage::Room::Free)
+            .unwrap();
+        tx.write_extents(ino, 0, content).unwrap();
+        tx.commit().unwrap();
+    }
+
     fn seed_bytes(&self, bytes: &[u8]) -> u64 {
         let built = build_file_entry("data.bin", 0o644, 1, bytes).unwrap();
         self.source.chunks.lock().unwrap().extend(built.chunks);
@@ -277,16 +288,18 @@ async fn a_file_whose_workspace_is_replaced_while_content_is_on_the_way_is_not_c
             assert!(advance(late.as_mut()).await.is_none());
             let empty = Staged::dir(0o755, BTreeMap::new());
             let gone = if quarantined {
-                let moved =
-                    space
-                        .vfs
-                        .quarantine_workspace(&space.workspace, "dev@epoch-1", Some(empty));
+                let moved = space.vfs.quarantine_workspace(
+                    &space.workspace,
+                    "dev@epoch-1",
+                    Some(empty),
+                    |_| Ok(()),
+                );
                 moved.unwrap();
                 NfsStat3::RoFs
             } else {
                 space
                     .vfs
-                    .publish_workspace(empty, &space.workspace)
+                    .publish_workspace(empty, &space.workspace, |_| Ok(()))
                     .unwrap();
                 NfsStat3::Stale
             };
@@ -320,16 +333,16 @@ async fn what_a_failed_change_left_beyond_the_end_never_shows() {
             let made = space.vfs.create(space.ino("ws/dev"), "data.bin", how).await;
             made.unwrap().ino
         };
-        // This is what is left if the inode of a longer write cannot be stored.
+        // Extents of a longer write that the inode does not know of.
         let junk = vec![b'x'; 200_000];
-        space.vfs.store().write_upper_range(ino, 0, &junk).unwrap();
+        space.leave_extents(ino, &junk);
 
         if matches!(change, Change::Write) {
             space.vfs.write(ino, 150_000, b"end").await.unwrap();
         } else {
             // First without content, for which nothing is fetched.
             space.vfs.setattr(ino, sized(0), None).await.unwrap();
-            space.vfs.store().write_upper_range(ino, 0, &junk).unwrap();
+            space.leave_extents(ino, &junk);
             space.change(change, ino).await.unwrap();
         }
         let (attr, bytes) = space.read(ino).await;
@@ -351,7 +364,7 @@ async fn a_copy_replaces_whatever_a_failed_change_left() {
     let space = Fixture::new();
     let ino = space.seed(1);
     let junk = vec![b'x'; 200_000];
-    space.vfs.store().write_upper_range(ino, 0, &junk).unwrap();
+    space.leave_extents(ino, &junk);
     assert_eq!(space.read(ino).await.1, content(1));
     space.vfs.write(ino, 0, b"late").await.unwrap();
     let mut expected = content(1);

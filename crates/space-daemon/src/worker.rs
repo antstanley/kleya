@@ -11,10 +11,10 @@ use crate::{
     },
     recover::{recover_check, recover_copied},
     repair::{plan_lease_repair, repair_lease, RepairRequest},
-    run::default_state_dir,
     service::{build_object_store, error_code},
 };
 use base64::{engine::general_purpose::STANDARD as B64, Engine as _};
+use kleya_ipc::spaces_state_dir;
 use space_core::{
     crypto::{s3_keys, verify_space_manifest, AttachSubkeys, HybridSigningKeyPair},
     limits::{ED25519_SEED_BYTES, ML_DSA_65_SEED_BYTES},
@@ -68,7 +68,7 @@ pub async fn run_stdio_worker() -> Result<()> {
             return Err(err);
         }
     };
-    let res = execute_worker(req, None, &default_state_dir(false)).await;
+    let res = execute_worker(req, None, &spaces_state_dir(false)).await;
     match res {
         Ok(resp) => {
             write_worker_response(&resp).await?;

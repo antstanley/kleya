@@ -111,6 +111,8 @@ kleya terminate <handle>   # interactive confirm on stderr; unmounts its Spaces 
 
 Exit `10` from `kleya terminate --yes` means that the Node still runs and that edits in the Spaces named on stderr may not be stored. Report those Spaces and the reasons. **Never add `--discard-unflushed` unless the user accepts the loss of those edits in this turn.**
 
+`repo/`, `artifacts/` and `shared/` of a Space are never uploaded. Before terminating a Node, make sure that commits made there are pushed to a Git remote. `kleya terminate` names such data on stderr but does not stop for it.
+
 ## Space workflows
 
 ```bash
@@ -143,6 +145,9 @@ kleya space verify-commit work HEAD --json
 # Reclaim S3 objects that nothing has referenced for 24 hours, and cleanly unmount
 kleya space gc work --dry-run
 kleya space unmount work
+
+# See which edits are stored on this host only (works without a running daemon)
+kleya space status work --json
 
 # Check the signed records in the bucket and the data they name (changes nothing; exits 1 if any fails)
 kleya space recover work
@@ -224,7 +229,7 @@ Read `data.entries[].action` from `kleya update --check --json`: `replace` and `
 
 Update the workstation first, then each paired Node with `kleya node update`, before any other command to that Node. The files come from `bin_dir` and must be built for the Node, so a macOS workstation needs both flags for a Linux Node. The command waits up to four minutes for the Node to return and ends open sessions on it. If it exits `74`, read the reason: a refused binary changed nothing, and a `kleyad` that did not work has been replaced by the previous one. Running it again is safe.
 
-If a program in a Space fails with `No space left on device`, the disk that holds the Space's local store is full; the chunk cache has already made room. Free disk space and repeat the program. Do not unmount with `--force` or `--offline` to gain space: that discards edits that are not flushed.
+If a program in a Space fails with `No space left on device`, the disk that holds the Space's local store is full; the chunk cache has already made room. Free disk space and repeat the program. Do not unmount with `--force` or `--offline` to gain space: edits that are not flushed stay on the disk, and only `--discard` deletes them.
 
 ## Exit codes & reactions
 
@@ -238,10 +243,10 @@ If a program in a Space fails with `No space left on device`, the disk that hold
 | `6` | Launch wait timed out (600s) | Often spot capacity; retry, change `--instance-type`, or pass `--market on-demand` |
 | `8` | Bootstrap readiness failed / timed out (15m) | Verify pinned artifact URLs/SHA-256 and outbound access on the Node |
 | `9` | Unmanaged Node | Kleya refuses to operate on resources lacking `kleya:managed=true` |
-| `10` | Confirmation or consent declined or not given in time, `terminate --yes` with edits that may not be stored, `kleya update` interrupted before it replaced anything, or the wait of `kleya node update` interrupted | User aborted; do not retry without asking |
+| `10` | Confirmation or consent declined or not given in time, `terminate --yes` with edits that may not be stored, `space unmount --discard` without `--yes`, `kleya update` interrupted before it replaced anything, or the wait of `kleya node update` interrupted | User aborted; do not retry without asking |
 | `70` | Compute provider plugin or auth adapter error | Inspect stderr for upstream AWS/provider error |
-| `74` | I/O, IPC, an invalid reply of a plugin, daemon or Node, output that cannot be written, unreachable `kleyad.sock`, revision mismatch, failed/partial `kleya update`, a pushed binary the Node refused or rolled back, `garbage collection stopped`, or `flush of workspace ... is incomplete` | Check `kleya daemon status`; run `kleya node update <handle>` on revision mismatch; after a failed update report what stderr names before retrying, above all a service that is not running on the Node, and do not add sudo rules or change services on the Node without asking. For the two Space messages, report the object or path they name; edits are kept, so retry, and never answer with `space unmount --force` |
-| `75` | Space workspace `LeaseFenced` | Another host took over or `strict` offline grace (120s) expired; inspect `ws/.quarantine/` before reattaching |
+| `74` | I/O, IPC, an invalid reply of a plugin, daemon or Node, output that cannot be written, unreachable `kleyad.sock`, revision mismatch, failed/partial `kleya update`, a pushed binary the Node refused or rolled back, `garbage collection stopped`, or `flush of workspace ... is incomplete` | Check `kleya daemon status`; run `kleya node update <handle>` on revision mismatch; after a failed update report what stderr names before retrying, above all a service that is not running on the Node, and do not add sudo rules or change services on the Node without asking. For the two Space messages, report the object or path they name; edits are kept, so retry. `space unmount --force` and `--offline` keep them on the host too; mounting the Space again goes on with them. **Never use `space unmount --discard` unless the user accepts the loss of those edits in this turn** |
+| `75` | Space workspace `LeaseFenced` | Another host took over or `strict` offline grace (120s) expired; inspect `ws/.quarantine/` before reattaching. It stays on the host until `space unmount --discard`, which also deletes unpushed commits in `repo/`: ask the user first |
 | `76` | `node revoke`: the Node is no longer trusted here, but it did not acknowledge | Repeat the command to notify it; do not treat it as still paired. With `--spaces`, also check what stderr or `spaces` says about each Space |
 | `130` | Cancelled (SIGINT / Ctrl-C) | Stop and ask the user before retrying |
 
