@@ -173,6 +173,29 @@ pub const ACCESS_NOTICE_TIMEOUT_SECONDS: u64 = 10;
 pub const COLD_READ_JUKEBOX_SECONDS: u64 = 5;
 /// Hard bound before an unreachable cold chunk returns `NFS3ERR_IO`.
 pub const COLD_READ_TIMEOUT_SECONDS: u64 = 15;
+/// Shortest wait before a cold chunk is asked for again, in milliseconds. It doubles each time.
+pub const COLD_READ_BACKOFF_MIN_MS: u64 = 50;
+/// Longest wait before a cold chunk is asked for again, in milliseconds.
+pub const COLD_READ_BACKOFF_MAX_MS: u64 = 1_000;
+
+/// Concurrent chunk flights per daemon.
+pub const HYDRATION_INFLIGHT_CHUNKS_MAX: usize = 64;
+/// Chunks of one file that one request or flush waits for at the same time. On a slow link more
+/// of them would share the bandwidth until each takes longer than an attempt may, and one large
+/// file would leave no flight for the others.
+pub const HYDRATION_FILE_INFLIGHT_MAX: usize = 16;
+/// Portion of those flights available to prefetch.
+pub const HYDRATION_PREFETCH_INFLIGHT_MAX: usize = 16;
+/// Chunks that wait or fly for prefetch alone. More are not queued, and are read when needed.
+pub const HYDRATION_PREFETCH_QUEUED_MAX: usize = 1_024;
+/// Bound on one attempt against one hydration source, in milliseconds.
+pub const HYDRATION_ATTEMPT_TIMEOUT_MS: u64 = 5_000;
+/// Interval for reading `peers/` and dialing peers without a session, in seconds.
+pub const PEER_REFRESH_SECONDS: u64 = 60;
+/// Concurrent packlet header reads of one discovery run.
+pub const PACKLET_DISCOVERY_CONCURRENCY: usize = 64;
+/// Minimum gap between two packlet listings, in milliseconds.
+pub const PACKLET_DISCOVERY_INTERVAL_MS: u64 = 1_000;
 
 /// Maximum sibling `SingleChunk` files queued by directory cold-read prefetch.
 pub const PREFETCH_MAX_FILES: usize = 32;
@@ -219,6 +242,15 @@ const _: () = assert!(CHUNK_AVG_BYTES < CHUNK_MAX_BYTES);
 const _: () = assert!(CHUNK_MAX_BYTES < PACKLET_TARGET_BYTES);
 const _: () = assert!(PACKLET_TARGET_BYTES <= PACKLET_MAX_BYTES);
 const _: () = assert!(COLD_READ_JUKEBOX_SECONDS < COLD_READ_TIMEOUT_SECONDS);
+const _: () = assert!(COLD_READ_BACKOFF_MIN_MS < COLD_READ_BACKOFF_MAX_MS);
+const _: () = assert!(COLD_READ_BACKOFF_MAX_MS < COLD_READ_JUKEBOX_SECONDS * 1_000);
+const _: () = assert!(HYDRATION_PREFETCH_INFLIGHT_MAX < HYDRATION_INFLIGHT_CHUNKS_MAX);
+const _: () = assert!(HYDRATION_FILE_INFLIGHT_MAX < HYDRATION_INFLIGHT_CHUNKS_MAX);
+const _: () = assert!(HYDRATION_PREFETCH_INFLIGHT_MAX <= PREFETCH_MAX_FILES);
+const _: () = assert!(PREFETCH_MAX_FILES <= HYDRATION_PREFETCH_QUEUED_MAX);
+const _: () = assert!(HYDRATION_ATTEMPT_TIMEOUT_MS < COLD_READ_TIMEOUT_SECONDS * 1_000);
+// A flight that waits for discovery can see at least one run that began after it.
+const _: () = assert!(PACKLET_DISCOVERY_INTERVAL_MS < HYDRATION_ATTEMPT_TIMEOUT_MS);
 const _: () = assert!(2 * RECORD_PUT_TIMEOUT_SECONDS < RECORD_TIME_SKEW_SECONDS);
 const _: () = assert!(RECORD_TIME_SKEW_SECONDS < STORE_COPY_WINDOW_SECONDS_MAX);
 // Two renewals can fail before the lock may be taken by someone else.

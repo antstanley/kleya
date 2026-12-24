@@ -5,6 +5,7 @@ mod support;
 
 use async_trait::async_trait;
 use space_core::{
+    limits::HYDRATION_INFLIGHT_CHUNKS_MAX,
     model::{Blake3Digest, InodePayload, SpaceName, WorkspaceName},
     Result,
 };
@@ -12,8 +13,8 @@ use space_nfs::{
     limits::NFS_COLD_RPCS_MAX,
     proto::{nfs_proc, NfsStat3, NFS_PROGRAM},
     xdr::{XdrReader, XdrWriter},
-    ChunkHydrator, ChunkOrigin, ColdReadPolicy, EncryptedLocalStore, NfsEndpoint, NfsServer,
-    NfsServerHandle, SpaceVfs,
+    ChunkHydrator, ChunkOrigin, ColdReadPolicy, EncryptedLocalStore, FetchIntent, NfsEndpoint,
+    NfsServer, NfsServerHandle, SpaceVfs,
 };
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -47,26 +48,34 @@ impl Drop for Fetching<'_> {
 
 #[async_trait]
 impl ChunkHydrator for Gate {
-    async fn fetch_chunk(&self, digest: &Blake3Digest) -> Result<Option<Vec<u8>>> {
+    async fn fetch_chunk(&self, digest: &Blake3Digest, _: &FetchIntent) -> Result<Option<Vec<u8>>> {
         self.fetching.fetch_add(1, Ordering::SeqCst);
         let _fetching = Fetching(&self.fetching);
         let _ = self.open.subscribe().wait_for(|open| *open).await;
-        let chunk = self.chunks.get(digest).cloned();
-        Ok(Some(chunk.expect("the source fails")))
+        Ok(self.chunks.get(digest).cloned())
+    }
+
+    fn may_still_find(&self, digest: &Blake3Digest) -> bool {
+        assert!(self.chunks.contains_key(digest), "the source fails");
+        false
     }
 }
 
 impl Gate {
     async fn wait_for_fetches(&self, count: usize) {
-        let reached = async {
-            while self.fetching.load(Ordering::SeqCst) != count {
-                tokio::time::sleep(Duration::from_millis(1)).await;
-            }
-        };
         let fetching = || self.fetching.load(Ordering::SeqCst);
-        let waited = timeout(LIMIT, reached).await;
-        assert!(waited.is_ok(), "{} and not {count} fetches", fetching());
+        wait_until(count, fetching).await;
     }
+}
+
+async fn wait_until(count: usize, now: impl Fn() -> usize) {
+    let reached = async {
+        while now() != count {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    };
+    let waited = timeout(LIMIT, reached).await;
+    assert!(waited.is_ok(), "{} and not {count} fetches", now());
 }
 
 /// Source that has nothing at first, and has everything after `failures` fetches.
@@ -78,7 +87,7 @@ struct Late {
 
 #[async_trait]
 impl ChunkHydrator for Late {
-    async fn fetch_chunk(&self, digest: &Blake3Digest) -> Result<Option<Vec<u8>>> {
+    async fn fetch_chunk(&self, digest: &Blake3Digest, _: &FetchIntent) -> Result<Option<Vec<u8>>> {
         assert_eq!(*digest, Blake3Digest::hash(&self.chunk));
         let fetch = self.fetches.fetch_add(1, Ordering::SeqCst);
         Ok((fetch >= self.failures).then(|| self.chunk.clone()))
@@ -141,6 +150,10 @@ struct Mounted {
 
 impl Mounted {
     async fn new(endpoint: NfsEndpoint, cold_files: usize) -> Self {
+        Self::with_policy(endpoint, cold_files, ColdReadPolicy::default()).await
+    }
+
+    async fn with_policy(endpoint: NfsEndpoint, cold_files: usize, policy: ColdReadPolicy) -> Self {
         let dir = private_dir();
         let contents = (0..cold_files).map(cold_content);
         let gate = Arc::new(Gate {
@@ -148,7 +161,10 @@ impl Mounted {
             open: watch::channel(false).0,
             fetching: AtomicUsize::new(0),
         });
-        let vfs = space(dir.path(), "alpha", Arc::clone(&gate) as _);
+        let store = EncryptedLocalStore::open(dir.path(), [1; 32], 1 << 30).unwrap();
+        let name = SpaceName::new("alpha").unwrap();
+        let vfs = SpaceVfs::new(name, Arc::new(store), Arc::clone(&gate) as _, policy);
+        let vfs = Arc::new(vfs.unwrap());
         let dev = WorkspaceName::new("dev").unwrap();
         vfs.activate_workspace_lease(&dev).unwrap();
         for index in 0..cold_files {
@@ -247,9 +263,13 @@ async fn warm_reads_go_on_while_as_many_cold_ones_wait_as_may() {
             for index in waiting.len()..count {
                 waiting.insert(space.send_cold_read(index).await, index);
             }
-            space.gate.wait_for_fetches(count).await;
+            wait_until(count, || space.vfs.flights().len()).await;
             space.read_warm().await;
         }
+        // Those that wait are more than the fetches that run.
+        let running = HYDRATION_INFLIGHT_CHUNKS_MAX;
+        const { assert!(HYDRATION_INFLIGHT_CHUNKS_MAX < NFS_COLD_RPCS_MAX) };
+        space.gate.wait_for_fetches(running).await;
         // One more is put off at once, a read as well as a change.
         let late = space.cold[NFS_COLD_RPCS_MAX].clone();
         let read = space.client.read_file(&late, 0, 10).await;
@@ -258,7 +278,7 @@ async fn warm_reads_go_on_while_as_many_cold_ones_wait_as_may() {
         let written = space.client.write_file(&late, 0, b"changed").await;
         assert_eq!(written.0, NfsStat3::Jukebox as u32);
         assert_eq!(space.client.getattr(&late).await, before);
-        space.gate.wait_for_fetches(NFS_COLD_RPCS_MAX).await;
+        space.gate.wait_for_fetches(running).await;
 
         space.gate.open.send_replace(true);
         while !waiting.is_empty() {
@@ -288,8 +308,13 @@ async fn a_client_that_leaves_takes_its_waiting_calls_along() {
         let sent = space.client.send(NFS_PROGRAM, nfs_proc::WRITE, &write);
         sent.await.unwrap();
         space.gate.wait_for_fetches(2).await;
+        let ino = space.vfs.lookup_rel_path("ws/dev/cold-1").unwrap().unwrap();
+        assert!(space.vfs.inode_locks().try_exclusive(ino).is_none());
         space.client = RpcClient::connect(space.server.address()).await;
-        space.gate.wait_for_fetches(0).await;
+        // The write has let go of the file. Its fetch belongs to the Space and goes on.
+        let unlocked = space.vfs.inode_locks().exclusive(ino);
+        drop(timeout(LIMIT, unlocked).await.unwrap());
+        assert_eq!(space.gate.fetching.load(Ordering::SeqCst), 2);
         space.gate.open.send_replace(true);
         let read = space.client.read_file(&space.cold[1], 0, 9).await;
         assert_eq!(read, (0, b"cold file".to_vec()), "a dropped call wrote");
@@ -334,7 +359,7 @@ impl Drop for Linger {
 
 #[async_trait]
 impl ChunkHydrator for Lingering {
-    async fn fetch_chunk(&self, _digest: &Blake3Digest) -> Result<Option<Vec<u8>>> {
+    async fn fetch_chunk(&self, _: &Blake3Digest, _: &FetchIntent) -> Result<Option<Vec<u8>>> {
         let _linger = Linger(Arc::clone(&self.ended));
         self.begun.fetch_add(1, Ordering::SeqCst);
         std::future::pending().await
@@ -399,8 +424,13 @@ async fn a_server_has_ended_every_call_when_it_says_so() {
 async fn a_call_that_cannot_be_answered_closes_the_connection() {
     let sockets = private_dir();
     for endpoint in endpoints(sockets.path()) {
-        let mut space = Mounted::new(endpoint, 0).await;
-        // The gate panics when it is asked for a chunk that it does not have.
+        // A chunk that is not there at once is given up, and before that the gate is asked
+        // whether it may turn up. It panics if it does not have the chunk.
+        let policy = ColdReadPolicy {
+            jukebox_window: Duration::ZERO,
+            timeout_window: Duration::ZERO,
+        };
+        let mut space = Mounted::with_policy(endpoint, 0, policy).await;
         seed_cold(&space.vfs, "ws/dev/broken", b"has no source");
         space.gate.open.send_replace(true);
         let broken = space.client.lookup(&space.dev, "broken").await;

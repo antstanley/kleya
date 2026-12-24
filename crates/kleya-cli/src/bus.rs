@@ -378,6 +378,7 @@ impl KleyadBus {
                 pqc_digest,
                 fingerprint,
                 revision,
+                ..
             } => Ok(LocalHostInfo {
                 endpoint_id,
                 pqc_digest,
@@ -700,6 +701,8 @@ mod tests {
                     pqc_digest: pqc_srv,
                     fingerprint: fp_srv,
                     revision: "rev123".into(),
+                    relay_url: None,
+                    direct_addrs: Vec::new(),
                 },
             )
             .await?;

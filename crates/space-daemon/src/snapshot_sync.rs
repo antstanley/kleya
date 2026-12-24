@@ -25,10 +25,11 @@ use space_core::{
     slices::{route_path, SliceRoute, SpaceIgnore},
     Result, SpaceError,
 };
-use space_nfs::{
-    proto::FType3, storage::StoredInode, ChunkHydrator, ChunkOrigin, SpaceVfs, Staged,
+use space_nfs::{proto::FType3, storage::StoredInode, ChunkOrigin, SpaceVfs, Staged};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    sync::Arc,
 };
-use std::collections::{BTreeMap, BTreeSet};
 
 pub use space_core::merkle::{empty_workspace_digest, EMPTY_WORKSPACE_SEED};
 
@@ -188,6 +189,7 @@ impl<'a> TreeCollector<'a> {
                     });
                 }
                 let digests = manifest.iter().map(|chunk| chunk.blake3).collect();
+                let manifest = Arc::unwrap_or_clone(manifest);
                 self.manifests.insert(*manifest_blake3, manifest);
                 digests
             }
@@ -212,8 +214,6 @@ pub struct WorkspaceFlushParams<'a> {
     pub store: &'a dyn ObjectStore,
     /// Local packlet header index.
     pub packlet_index: &'a PackletIndex,
-    /// Source of chunks that are not in the local cache.
-    pub hydrator: &'a dyn ChunkHydrator,
     /// Carry set of the workspace: digests the snapshot may name without uploading them.
     pub carry: &'a BTreeSet<Blake3Digest>,
     /// Local peer content store.
@@ -326,13 +326,8 @@ async fn read_outside_carry_set(
     digest: &Blake3Digest,
     path: &str,
 ) -> Result<Vec<u8>> {
-    // A damaged cache entry is no reason to fail while the chunk can be read elsewhere.
-    if let Ok(Some(bytes)) = params.vfs.store().get_cached_chunk(digest) {
-        return Ok(bytes);
-    }
-    let cause = match params.hydrator.fetch_chunk(digest).await {
-        Ok(Some(bytes)) if Blake3Digest::hash(&bytes) == *digest => return Ok(bytes),
-        Ok(Some(_)) => "its content does not match its digest".to_owned(),
+    let cause = match params.vfs.flights().read_for_flush(digest).await {
+        Ok(Some(bytes)) => return Ok(Arc::unwrap_or_clone(bytes)),
         Ok(None) => "it is no longer stored".to_owned(),
         Err(err) => err.to_string(),
     };

@@ -5,10 +5,13 @@ mod keep;
 mod links;
 mod marks;
 
-pub use {keep::RemoteFile, marks::UnflushedContent};
+pub use {
+    keep::{Kept, RemoteFile},
+    marks::UnflushedContent,
+};
 
 use crate::{
-    cache::ChunkOrigin,
+    flights::{in_order, ChunkFlights, ChunkHydrator, ColdReadPolicy, Unavailable},
     inode_locks::{ExclusiveInodeLock, InodeLocks},
     limits::CREATE_ATTEMPTS_MAX,
     proto::{access3, CreateHow3, FAttr3, FType3, NfsStat3, SAttr3, WccData},
@@ -17,14 +20,13 @@ use crate::{
     },
     volume::is_out_of_space,
 };
-use async_trait::async_trait;
 use base64::{engine::general_purpose::STANDARD as B64, Engine as _};
 use space_core::{
     access::Revocations,
     crypto::format_allowed_signers,
     limits::{
-        COLD_READ_JUKEBOX_SECONDS, COLD_READ_TIMEOUT_SECONDS, FILE_BYTES_MAX, MODE_MASK,
-        PREFETCH_MAX_BYTES, PREFETCH_MAX_FILES,
+        FILE_BYTES_MAX, HYDRATION_FILE_INFLIGHT_MAX, MODE_MASK, PREFETCH_MAX_BYTES,
+        PREFETCH_MAX_FILES,
     },
     merkle::chunks_for_range,
     model::{Blake3Digest, ChunkRef, CommitSigningCert, InodePayload, SpaceName, WorkspaceName},
@@ -38,60 +40,11 @@ use std::{
         atomic::{AtomicBool, Ordering},
         Arc, Mutex, RwLock,
     },
-    time::{Duration, Instant},
 };
 
 mod staging;
 
 pub use staging::Staged;
-
-/// Asynchronous cold-chunk hydration source (implemented by `space-s3` + `space-daemon` mesh).
-#[async_trait]
-pub trait ChunkHydrator: Send + Sync {
-    /// Attempt to fetch the verified plaintext for `digest`.
-    ///
-    /// Returning `Ok(None)` or `Err(_)` signals temporary unavailability (triggering
-    /// `NFS3ERR_JUKEBOX` or a later reply up to `COLD_READ_JUKEBOX_SECONDS`, as
-    /// [`ColdReadPolicy::default`] says, and `NFS3ERR_IO` at timeout).
-    async fn fetch_chunk(&self, digest: &Blake3Digest) -> Result<Option<Vec<u8>>>;
-}
-
-/// Hydrator representing an offline / disconnected node with zero reachable peers or S3.
-#[derive(Debug, Default, Clone, Copy)]
-pub struct OfflineChunkHydrator;
-
-#[async_trait]
-impl ChunkHydrator for OfflineChunkHydrator {
-    async fn fetch_chunk(&self, _digest: &Blake3Digest) -> Result<Option<Vec<u8>>> {
-        Ok(None)
-    }
-}
-
-/// Configurable cold-read `NFS3ERR_JUKEBOX` / `NFS3ERR_IO` retry bounds.
-#[derive(Debug, Clone, Copy)]
-pub struct ColdReadPolicy {
-    /// Initial window returning `NFS3ERR_JUKEBOX`. After it, the reply waits for the chunk.
-    pub jukebox_window: Duration,
-    /// Hard timeout ceiling returning `NFS3ERR_IO` (default `15 s`).
-    pub timeout_window: Duration,
-}
-
-impl Default for ColdReadPolicy {
-    /// Linux repeats a call every 5 s after `NFS3ERR_JUKEBOX`. Apple's client doubles its
-    /// interval, beginning with 4 s, and so would notice a chunk only long after it has come.
-    /// There the reply waits from the start.
-    fn default() -> Self {
-        let jukebox_seconds = if cfg!(target_os = "macos") {
-            0
-        } else {
-            COLD_READ_JUKEBOX_SECONDS
-        };
-        Self {
-            jukebox_window: Duration::from_secs(jukebox_seconds),
-            timeout_window: Duration::from_secs(COLD_READ_TIMEOUT_SECONDS),
-        }
-    }
-}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum WriteKind {
@@ -245,7 +198,7 @@ type ParentMap = BTreeMap<u64, (u64, String)>;
 pub struct SpaceVfs {
     space_name: SpaceName,
     store: Arc<EncryptedLocalStore>,
-    hydrator: Arc<dyn ChunkHydrator>,
+    flights: ChunkFlights,
     ignore: RwLock<SpaceIgnore>,
     active_leases: RwLock<BTreeSet<WorkspaceName>>,
     fenced_workspaces: RwLock<BTreeSet<WorkspaceName>>,
@@ -254,8 +207,6 @@ pub struct SpaceVfs {
     parent_map: RwLock<ParentMap>,
     extra_links: RwLock<BTreeMap<u64, Vec<(u64, String)>>>,
     prefetched_dirs: Mutex<BTreeSet<u64>>,
-    cold_read_started: Mutex<BTreeMap<Blake3Digest, Instant>>,
-    cold_policy: ColdReadPolicy,
     mount_root: RwLock<Option<String>>,
     /// Orders the changes of one file, some of which wait for its remote content.
     inode_locks: InodeLocks,
@@ -273,10 +224,11 @@ impl SpaceVfs {
         cold_policy: ColdReadPolicy,
     ) -> Result<Self> {
         let now_ns = store.next_monotonic_ns();
+        let flights = ChunkFlights::new(Arc::clone(&store), hydrator, cold_policy);
         let vfs = Self {
             space_name,
             store,
-            hydrator,
+            flights,
             ignore: RwLock::new(SpaceIgnore::with_defaults()),
             active_leases: RwLock::new(BTreeSet::new()),
             fenced_workspaces: RwLock::new(BTreeSet::new()),
@@ -285,8 +237,6 @@ impl SpaceVfs {
             parent_map: RwLock::new(BTreeMap::new()),
             extra_links: RwLock::new(BTreeMap::new()),
             prefetched_dirs: Mutex::new(BTreeSet::new()),
-            cold_read_started: Mutex::new(BTreeMap::new()),
-            cold_policy,
             mount_root: RwLock::new(None),
             inode_locks: InodeLocks::default(),
             meta_lock: Mutex::new(()),
@@ -316,6 +266,12 @@ impl SpaceVfs {
     #[must_use]
     pub const fn inode_locks(&self) -> &InodeLocks {
         &self.inode_locks
+    }
+
+    /// The flights that bring this Space's cold chunks.
+    #[must_use]
+    pub const fn flights(&self) -> &ChunkFlights {
+        &self.flights
     }
 
     /// Set the host mountpoint path so Git worktree absolute paths are normalized to relative form.
@@ -428,7 +384,7 @@ impl SpaceVfs {
         let mut inode = self.new_inode(ino, FType3::Reg, mode, now_ns);
         inode.size = size;
         inode.remote_payload = Some(payload);
-        inode.remote_manifest = manifest;
+        inode.remote_manifest = manifest.map(Arc::new);
         inode.artifact_published = artifact_published;
         tx.put_inode(&inode)?;
         let mut entries = tx.dirents(parent_ino)?;
@@ -912,89 +868,23 @@ impl SpaceVfs {
                 }
             }
         }
-        if batch.is_empty() {
-            return;
-        }
-        if let Ok(handle) = tokio::runtime::Handle::try_current() {
-            let store = Arc::clone(&self.store);
-            let hydrator = Arc::clone(&self.hydrator);
-            handle.spawn(async move {
-                for digest in batch {
-                    if store.has_cached_chunk(&digest) {
-                        continue;
-                    }
-                    if let Ok(Some(bytes)) = hydrator.fetch_chunk(&digest).await {
-                        let _ = store.put_cached_chunk(&digest, &bytes, ChunkOrigin::Prefetch);
-                    }
-                }
-            });
-        }
+        self.flights.prefetch(&batch);
     }
 
     async fn hydrate_chunk(
         &self,
         file_ino: u64,
         digest: &Blake3Digest,
-    ) -> std::result::Result<Vec<u8>, NfsStat3> {
-        if let Ok(Some(cached)) = self.store.get_cached_chunk(digest) {
-            if let Ok(mut started) = self.cold_read_started.lock() {
-                started.remove(digest);
-            }
-            return Ok(cached);
-        }
-        if let Ok(Some(bytes)) = self.hydrator.fetch_chunk(digest).await {
-            if self
-                .store
-                .put_cached_chunk(digest, &bytes, ChunkOrigin::Read)
-                .is_err()
-            {
-                return Err(NfsStat3::Io);
-            }
-            if let Ok(mut started) = self.cold_read_started.lock() {
-                started.remove(digest);
-            }
+    ) -> std::result::Result<Arc<Vec<u8>>, NfsStat3> {
+        let read = self.flights.read(digest).await;
+        let chunk = read.map_err(|unavailable| match unavailable {
+            Unavailable::NotYet => NfsStat3::Jukebox,
+            Unavailable::Missing | Unavailable::Failed(_) => NfsStat3::Io,
+        })?;
+        if chunk.cold {
             self.maybe_spawn_directory_prefetch(file_ino);
-            return Ok(bytes);
         }
-
-        let first = if let Ok(mut started) = self.cold_read_started.lock() {
-            *started.entry(*digest).or_insert_with(Instant::now)
-        } else {
-            Instant::now()
-        };
-        let elapsed = first.elapsed();
-        if elapsed < self.cold_policy.jukebox_window {
-            return Err(NfsStat3::Jukebox);
-        }
-        while first.elapsed() < self.cold_policy.timeout_window {
-            let remaining = self
-                .cold_policy
-                .timeout_window
-                .saturating_sub(first.elapsed());
-            let step = remaining.min(Duration::from_millis(50));
-            if step.is_zero() {
-                break;
-            }
-            tokio::time::sleep(step).await;
-            if let Ok(Some(bytes)) = self.hydrator.fetch_chunk(digest).await {
-                if self
-                    .store
-                    .put_cached_chunk(digest, &bytes, ChunkOrigin::Read)
-                    .is_err()
-                {
-                    return Err(NfsStat3::Io);
-                }
-                if let Ok(mut started) = self.cold_read_started.lock() {
-                    started.remove(digest);
-                }
-                self.maybe_spawn_directory_prefetch(file_ino);
-                return Ok(bytes);
-            }
-        }
-        if let Ok(mut started) = self.cold_read_started.lock() {
-            started.remove(digest);
-        }
-        Err(NfsStat3::Io)
+        Ok(chunk.bytes)
     }
 
     /// `NFSPROC3_READ`
@@ -1105,12 +995,21 @@ impl SpaceVfs {
                 let manifest = inode.remote_manifest.as_deref().ok_or(NfsStat3::Io)?;
                 let slices = chunks_for_range(manifest, offset, to_read as u64);
                 let mut out = Vec::with_capacity(to_read);
-                for slice in slices {
-                    let chunk = self.hydrate_chunk(inode.ino, &slice.blake3).await?;
+                let mut slices = slices.into_iter();
+                let next = || {
+                    let slice = slices.next()?;
+                    Some(async move {
+                        let chunk = self.hydrate_chunk(inode.ino, &slice.blake3).await?;
+                        Ok((chunk, slice))
+                    })
+                };
+                in_order(HYDRATION_FILE_INFLIGHT_MAX, next, |(chunk, slice)| {
                     let end = slice.in_chunk_offset + slice.copy_len;
-                    let part = chunk.get(slice.in_chunk_offset..end).ok_or(NfsStat3::Io)?;
-                    out.extend_from_slice(part);
-                }
+                    let part = chunk.get(slice.in_chunk_offset..end);
+                    out.extend_from_slice(part.ok_or(NfsStat3::Io)?);
+                    Ok(())
+                })
+                .await?;
                 Ok(out)
             }
             _ => Err(NfsStat3::Io),

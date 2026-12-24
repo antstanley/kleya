@@ -681,6 +681,10 @@ pub enum BusResponse {
         fingerprint: Blake3Digest,
         /// Running `kleyad` revision.
         revision: String,
+        /// Relay through which this host can be reached now, if any.
+        relay_url: Option<String>,
+        /// Socket addresses at which this host may be reached.
+        direct_addrs: Vec<String>,
     },
     /// A peer QUIC session is ready for stream creation/accepting.
     SessionOpened {
@@ -899,15 +903,7 @@ impl BusRequest {
                 relay_url,
                 direct_addrs,
                 ..
-            } => {
-                if relay_url.as_ref().is_some_and(String::is_empty) {
-                    return Err(invalid("relay_url must not be empty when present"));
-                }
-                if direct_addrs.iter().any(String::is_empty) {
-                    return Err(invalid("direct_addrs entries must be non-empty"));
-                }
-                Ok(())
-            }
+            } => validate_address_hints(relay_url.as_deref(), direct_addrs),
             Self::CloseSession { session_id }
             | Self::SessionAuthenticated { session_id }
             | Self::OpenStream { session_id, .. } => {
@@ -934,6 +930,16 @@ impl BusRequest {
     }
 }
 
+fn validate_address_hints(relay_url: Option<&str>, direct_addrs: &[String]) -> Result<()> {
+    if relay_url.is_some_and(str::is_empty) {
+        return Err(invalid("relay_url must not be empty when present"));
+    }
+    if direct_addrs.iter().any(String::is_empty) {
+        return Err(invalid("direct_addrs entries must be non-empty"));
+    }
+    Ok(())
+}
+
 impl BusResponse {
     /// Validate schema constraints on a reply of the local `kleyad`, and on the [`CoreFrame`]
     /// that a remote one wrote.
@@ -942,7 +948,15 @@ impl BusResponse {
             Self::Capabilities { capabilities } => capabilities
                 .iter()
                 .try_for_each(CapabilityDescriptor::validate),
-            Self::HostInfo { revision, .. } => validate_revision(revision),
+            Self::HostInfo {
+                revision,
+                relay_url,
+                direct_addrs,
+                ..
+            } => {
+                validate_address_hints(relay_url.as_deref(), direct_addrs)?;
+                validate_revision(revision)
+            }
             Self::SessionOpened { session_id, .. } | Self::StreamReady { session_id, .. } => {
                 if session_id.is_empty() {
                     return Err(invalid("session_id must be non-empty"));
@@ -1075,6 +1089,26 @@ mod tests {
 
     fn hex64(ch: char) -> String {
         std::iter::repeat_n(ch, 64).collect()
+    }
+
+    #[test]
+    fn host_info_carries_address_hints_that_are_not_empty() {
+        let info = |relay: Option<&str>, addrs: &[&str]| BusResponse::HostInfo {
+            endpoint_id: IrohEndpointId::new(hex64('1')).unwrap(),
+            pqc_digest: Blake3Digest::new(hex64('b')).unwrap(),
+            fingerprint: Blake3Digest::new(hex64('c')).unwrap(),
+            revision: "rev".into(),
+            relay_url: relay.map(str::to_owned),
+            direct_addrs: addrs.iter().map(|addr| (*addr).to_owned()).collect(),
+        };
+        let full = info(Some("https://relay.example/"), &["192.0.2.1:4433"]);
+        for valid in [info(None, &[]), full] {
+            valid.validate().unwrap();
+            let json = serde_json::to_string(&valid).unwrap();
+            assert_eq!(serde_json::from_str::<BusResponse>(&json).unwrap(), valid);
+        }
+        assert!(info(Some(""), &[]).validate().is_err());
+        assert!(info(None, &["192.0.2.1:4433", ""]).validate().is_err());
     }
 
     #[test]

@@ -17,7 +17,7 @@ use space_core::{
 };
 use std::{
     collections::BTreeMap,
-    sync::{MutexGuard, PoisonError},
+    sync::{Arc, MutexGuard, PoisonError},
 };
 use tracing::warn;
 
@@ -122,7 +122,7 @@ impl TreeChange<'_> {
                 let mut inode = self.new_inode(FType3::Reg, staged.mode)?;
                 inode.size = size;
                 inode.remote_payload = Some(payload);
-                inode.remote_manifest = manifest;
+                inode.remote_manifest = manifest.map(Arc::new);
                 self.tx.put_inode(&inode)?;
                 inode.ino
             }
@@ -418,7 +418,7 @@ mod tests {
     use super::*;
     use crate::{
         proto::{CreateHow3, FAttr3, NfsStat3, SAttr3},
-        ChunkHydrator, ColdReadPolicy, EncryptedLocalStore, OfflineChunkHydrator,
+        ChunkHydrator, ColdReadPolicy, EncryptedLocalStore, FetchIntent, OfflineChunkHydrator,
     };
     use base64::{engine::general_purpose::STANDARD as B64, Engine as _};
     use space_core::model::{Blake3Digest, SpaceName};
@@ -679,7 +679,7 @@ mod tests {
 
     #[async_trait::async_trait]
     impl ChunkHydrator for Gated {
-        async fn fetch_chunk(&self, _digest: &Blake3Digest) -> Result<Option<Vec<u8>>> {
+        async fn fetch_chunk(&self, _: &Blake3Digest, _: &FetchIntent) -> Result<Option<Vec<u8>>> {
             self.asked.add_permits(1);
             self.permits.acquire().await.unwrap().forget();
             Ok(Some(b"old".to_vec()))

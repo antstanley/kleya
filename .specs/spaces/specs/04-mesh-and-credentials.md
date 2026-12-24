@@ -1,6 +1,6 @@
 # 04 — End-to-End Peer Tunnel over `kleyad`, Key Management and Attached Credentials
 
-**Status:** Draft · **Date:** 2026-12-23 · **Owner:** Ant Stanley · **Scope:** spaces
+**Status:** Draft · **Date:** 2026-12-24 · **Owner:** Ant Stanley · **Scope:** spaces
 
 **Read first:** [`../../11-credentials-and-sso.md`](../../11-credentials-and-sso.md) and [`../../core/specs/03-capability-bus-ipc.md`](../../core/specs/03-capability-bus-ipc.md).
 
@@ -32,7 +32,11 @@ Neither `kleyad` nor any `kleya-spaced` daemon ever retains the root signing pri
 
 ## Post-quantum inner peer tunnel (`kleya/space/1` over `kleyad`)
 
-`kleyad` opens dedicated per-peer QUIC connections on `kleya/space/1` and bridges each stream 1:1 over `kleyad-streams.sock`. Inside those streams, `kleya-spaced` runs an end-to-end post-quantum + symmetric tunnel so neither `kleyad` nor bare `Ed25519`/`X25519` outer transport is a single point of failure:
+`kleyad` opens dedicated per-peer QUIC connections on `kleya/space/1` and bridges each stream 1:1 over `kleyad-streams.sock`. Inside those streams, `kleya-spaced` runs an end-to-end post-quantum + symmetric tunnel so neither `kleyad` nor bare `Ed25519`/`X25519` outer transport is a single point of failure.
+
+**Connecting.** After an attach and then every `PEER_REFRESH_SECONDS`, `kleya-spaced` lists `peers/` and reads the records that have changed, at most the 1,024 stored last (`PEER_RECORDS_MAX`). An object that is no valid record is ignored until it changes, and one that cannot be read does not keep the others from being read. It dials every verified peer that has a live grant and the same `key_id` and to which it has no outgoing session, most recently updated first, up to 64 sessions (`OUTBOUND_PEERS_MAX`). Dialing runs in the background and delays neither the attach nor a read. A peer that does not answer within 30 seconds, or refuses, is tried again at the next refresh. A host stores its presence before other hosts can reach it, so one that dials it in that moment succeeds only at the next refresh. The relay URL and direct addresses in a presence come from `kleyad`'s `HostInfo`; without an answer within 2 seconds the presence carries none. A host fetches only over sessions that it dialed, so two hosts may hold one session in each direction; `online_peers` counts them as one peer.
+
+**Tunnel.**
 
 1. **Post-quantum mutual greeting.**
    - Dialer sends `(revision, nonce_a, mlkem768_encaps_key_a, SpaceGrant_a)` on the first bridged bidirectional control stream.
@@ -50,6 +54,7 @@ Neither `kleyad` nor any `kleya-spaced` daemon ever retains the root signing pri
 3. **Unidirectional role-tagged streams (claimed from `kleyad-streams.sock` and AEAD-framed under per-stream keys derived via `blake3::keyed_hash(&k_*_aead, &stream_id_le)` with sequential 12-byte big-endian frame counter nonces and a trailing authenticated zero-length EOF frame so truncated streams fail closed).**
    - `0x01 FETCH_CHUNKS` / `0x02 CHUNK_DATA`: requester sends up to 1,024 `Blake3Digest` entries; responder streams length-framed zstd-compressed chunks.
    - `0x03 FETCH_SNAPSHOT`: streams `.snap` bytes directly from the lease-holder before S3 packlet flush completes.
+   - Opening a stream (`BusRequest::OpenStream` through claim) always runs to completion in a daemon-owned task, even when the requester has gone away; an unwanted stream is then dropped. Cancelling midway would leave a `StreamReady` reply queued on the shared session socket for the next caller. Once claimed, a stream can be cancelled at any time by dropping it. If `kleyad` does not answer within `HYDRATION_ATTEMPT_TIMEOUT_MS`, or the exchange breaks off, the peer session ends, because the reply could still arrive. The next refresh dials the peer again.
 
 Admission to the tunnel does not make a peer's data authoritative. Announcements are hints, and every snapshot or chunk is accepted only by a digest reached from a record accepted from the store.
 
@@ -72,6 +77,7 @@ Space configuration declares public identity bindings (`SessionSources` from [`.
 **Assumptions**
 
 - S3 access from remote Nodes uses either temporary STS/R2 credentials supplied during `kleya space attach` or an instance role scoped strictly to `s3://<bucket>/<prefix>/*` (never a Space KMS decrypt role). It allows reading, writing, deleting and listing objects under the prefix. It does not allow deleting object versions, writing replicas, or changing bucket settings.
+- Opening a stream through local `kleyad` is cheap compared with a round trip, so opening them one after another for each peer does not limit throughput. Between two `kleyad` processes on one machine, one open takes about 0.1 ms. With 50 ms of round trip added between them and 16 requests at once, 323 to 344 streams a second were opened, with a 99th percentile below 3 ms in nine of ten runs and 24 ms in the other. A peer accepts 100 streams at once on one connection (`AUTHENTICATED_STREAMS_MAX`). At 50 ms that allowed about 920 opens a second, and opens began to wait at about 32 requests at once (`crates/space-daemon/tests/daemon_e2e/stream_cost.rs`, 2026-12-23).
 
 **Decisions**
 

@@ -13,7 +13,8 @@ use space_nfs::{
     limits::NFS_CONNECTIONS_MAX,
     proto::{mount_proc, nfs_proc, NfsStat3, MOUNT_PROGRAM, NFS_PROGRAM},
     xdr::{XdrReader, XdrWriter},
-    ChunkHydrator, NfsEndpoint, NfsServer, NfsServerHandle, OfflineChunkHydrator, SpaceVfs,
+    ChunkHydrator, FetchIntent, NfsEndpoint, NfsServer, NfsServerHandle, OfflineChunkHydrator,
+    SpaceVfs,
 };
 use std::{fs, path::Path, sync::Arc, time::Duration};
 use support::{endpoints, owner_uid, private_dir, space, Attrs, Cred, RpcClient};
@@ -549,7 +550,7 @@ struct SilentPeer {
 
 #[async_trait]
 impl ChunkHydrator for SilentPeer {
-    async fn fetch_chunk(&self, _digest: &Blake3Digest) -> Result<Option<Vec<u8>>> {
+    async fn fetch_chunk(&self, _: &Blake3Digest, _: &FetchIntent) -> Result<Option<Vec<u8>>> {
         self.asked.notify_one();
         std::future::pending().await
     }

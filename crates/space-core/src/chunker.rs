@@ -6,10 +6,23 @@ use crate::{
 };
 use std::sync::OnceLock;
 
-/// Normalized `FastCDC` mask for bytes `[MIN, AVG)` (17 bits set -> lower cut probability).
-const MASK_S: u64 = 0x0000_d903_0353_0000;
-/// Normalized `FastCDC` mask for bytes `[AVG, MAX)` (15 bits set -> higher cut probability).
-const MASK_L: u64 = 0x0000_d900_0353_0000;
+/// Bits of [`MASK_S`] and [`MASK_L`]. No cut happens in the first `CHUNK_MIN_BYTES`, so these are
+/// not simply one more and one less than the 16 bits of 64 KiB: they were chosen by measurement.
+/// Random data gives 66 KiB on average, and source files and binaries 63 to 66 KiB.
+const MASK_S_BITS: u32 = 18;
+const MASK_L_BITS: u32 = 13;
+/// Normalized `FastCDC` mask for bytes `[MIN, AVG)`, where a cut is unlikely.
+const MASK_S: u64 = 0xaaaa_aaaa_a000_0000;
+/// Normalized `FastCDC` mask for bytes `[AVG, MAX)`, where a cut is likely.
+const MASK_L: u64 = 0xaaaa_aa80_0000_0000;
+
+const _: () = assert!(MASK_S.count_ones() == MASK_S_BITS);
+const _: () = assert!(MASK_L.count_ones() == MASK_L_BITS);
+const _: () = assert!(MASK_L_BITS < MASK_S_BITS);
+// Where the strict mask cuts, the other one does too, so chunks fall back into step after an edit.
+const _: () = assert!(MASK_S & MASK_L == MASK_L);
+// Bit `n` depends on the last `n + 1` bytes: a cut depends on at least 30 of them.
+const _: () = assert!(MASK_S.trailing_zeros() >= 29);
 
 /// One borrowed slice produced by [`chunk_bytes`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -117,6 +130,69 @@ pub fn chunk_into_refs(data: &[u8]) -> Vec<(ChunkRef, &[u8])> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Bytes that look random and are the same every time.
+    fn random(seed: &str, len: usize) -> Vec<u8> {
+        let mut bytes = vec![0; len];
+        let mut hasher = blake3::Hasher::new_derive_key("chunker-average-test");
+        hasher.update(seed.as_bytes());
+        hasher.finalize_xof().fill(&mut bytes);
+        bytes
+    }
+
+    #[test]
+    fn the_average_chunk_is_close_to_the_target() {
+        const BYTES: usize = 16 * 1_024 * 1_024;
+        let tolerance = CHUNK_AVG_BYTES / 10;
+        for seed in ["one", "two", "three", "four"] {
+            let data = random(seed, BYTES);
+            let chunks = chunk_bytes(&data);
+            let average = BYTES / chunks.len();
+            assert!(
+                average.abs_diff(CHUNK_AVG_BYTES) <= tolerance,
+                "{seed}: {average}"
+            );
+            let (_last, others) = chunks.split_last().unwrap();
+            let lengths = others.iter().map(|chunk| chunk.data.len());
+            assert!(lengths.clone().min().unwrap() > CHUNK_MIN_BYTES);
+            assert!(lengths.max().unwrap() <= CHUNK_MAX_BYTES);
+        }
+    }
+
+    #[test]
+    fn content_without_a_cut_is_split_at_the_maximum() {
+        let lengths = |len: usize| {
+            let zeros = vec![0; len];
+            let chunks = chunk_bytes(&zeros);
+            chunks
+                .iter()
+                .map(|chunk| chunk.data.len())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(lengths(0), [0; 0]);
+        for len in [
+            1,
+            CHUNK_MIN_BYTES - 1,
+            CHUNK_MIN_BYTES,
+            CHUNK_MIN_BYTES + 1,
+            CHUNK_MAX_BYTES - 1,
+            CHUNK_MAX_BYTES,
+        ] {
+            assert_eq!(lengths(len), [len]);
+        }
+        assert_eq!(lengths(CHUNK_MAX_BYTES + 1), [CHUNK_MAX_BYTES, 1]);
+    }
+
+    #[test]
+    fn a_cut_needs_more_than_the_minimum() {
+        // Whatever follows, the first bytes stay together.
+        for seed in 0..200 {
+            let data = random(&seed.to_string(), CHUNK_MIN_BYTES + 1);
+            assert_eq!(next_cut(&data[..CHUNK_MIN_BYTES - 1]), CHUNK_MIN_BYTES - 1);
+            assert_eq!(next_cut(&data[..CHUNK_MIN_BYTES]), CHUNK_MIN_BYTES);
+            assert_eq!(next_cut(&data), CHUNK_MIN_BYTES + 1);
+        }
+    }
 
     #[test]
     fn fastcdc_preserves_bytes_and_enforces_bounds() {

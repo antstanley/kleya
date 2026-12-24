@@ -6,7 +6,10 @@ use kleya_core::limits::{
     ROUTE_KEY_READ_TIMEOUT_SECONDS, SESSION_AUTH_TIMEOUT_SECONDS, SPACE_STOP_TIMEOUT_SECONDS,
     UNAUTHENTICATED_RECEIVE_WINDOW_BYTES,
 };
-use space_core::limits::{ACCESS_POLL_SECONDS, CHUNK_MAX_BYTES, CONTROL_FRAME_BYTES_MAX};
+use space_core::limits::{
+    ACCESS_POLL_SECONDS, CHUNK_MAX_BYTES, CONTROL_FRAME_BYTES_MAX, HYDRATION_ATTEMPT_TIMEOUT_MS,
+    PEER_REFRESH_SECONDS,
+};
 use space_nfs::limits::{
     NFS_REVOKE_DRAIN_SECONDS, OS_MOUNT_PREPARE_TIMEOUT_SECONDS, OS_MOUNT_TABLE_TIMEOUT_SECONDS,
     OS_MOUNT_TIMEOUT_SECONDS, OS_UNMOUNT_TIMEOUT_SECONDS,
@@ -41,11 +44,39 @@ pub const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 /// Deadline for one `FETCH_CHUNKS` / `FETCH_SNAPSHOT` exchange.
 pub const FETCH_TIMEOUT: Duration = Duration::from_secs(30);
 
+/// Deadline for one attempt to get a chunk from one source, with the opening of its stream.
+pub const ATTEMPT_TIMEOUT: Duration = Duration::from_millis(HYDRATION_ATTEMPT_TIMEOUT_MS);
+
+/// How long a peer that failed an attempt is asked only after all other sources.
+pub const PEER_LAST_AFTER_FAILURE: Duration = Duration::from_secs(60);
+
 /// Deadline for `kleyad` to open a stream to a peer.
 ///
-/// A peer limits how many streams are open at once. All but the control stream last at most
-/// [`FETCH_TIMEOUT`], so a peer that lets this host open none for that long will not do so.
-pub const STREAM_OPEN_TIMEOUT: Duration = FETCH_TIMEOUT;
+/// A peer limits how many streams are open at once, and so many are never needed here: chunk
+/// requests end after [`ATTEMPT_TIMEOUT`]. A peer that lets this host open none for that long is
+/// of no use, and the session is ended and dialed again.
+pub const STREAM_OPEN_TIMEOUT: Duration = ATTEMPT_TIMEOUT;
+
+/// Deadline for listing `peers/`, and for reading one presence record.
+pub const PEER_READ_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Presence records that are read side by side.
+pub const PEER_READ_CONCURRENCY: usize = 16;
+
+/// Presence records considered in one refresh, the ones stored last first.
+pub const PEER_RECORDS_MAX: usize = 1_024;
+
+/// Deadline for reaching one peer that was found in `peers/`, with the inner handshake.
+pub const PEER_DIAL_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Addresses in one presence record, and how many of them a dial uses.
+pub const PEER_ADDRS_MAX: usize = 16;
+
+/// Deadline for asking `kleyad` for the addresses of this host.
+pub const HOST_INFO_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// Deadline for listing `packlets/`, which takes one request for every 1,000 packlets.
+pub const PACKLET_LIST_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// Deadline for one local control-socket request/response exchange.
 pub const IPC_TIMEOUT: Duration = Duration::from_secs(30);
@@ -120,6 +151,12 @@ const _: () = assert!(
 );
 const _: () = assert!(HANDSHAKE_FRAME_BYTES_MAX < UNAUTHENTICATED_RECEIVE_WINDOW_BYTES as usize);
 const _: () = assert!(CONTROL_FRAME_BYTES_MAX < WIRE_FRAME_BYTES_MAX);
+const _: () = assert!(ATTEMPT_TIMEOUT.as_millis() < FETCH_TIMEOUT.as_millis());
+// Otherwise a peer that hangs would be asked first again while reads still wait for it.
+const _: () = assert!(ATTEMPT_TIMEOUT.as_secs() < PEER_LAST_AFTER_FAILURE.as_secs());
+const _: () = assert!(HANDSHAKE_TIMEOUT.as_secs() < PEER_DIAL_TIMEOUT.as_secs());
+const _: () = assert!(PEER_DIAL_TIMEOUT.as_secs() < PEER_REFRESH_SECONDS);
+const _: () = assert!(OUTBOUND_PEERS_MAX <= PEER_RECORDS_MAX);
 const _: () = assert!(SNAPSHOT_STREAM_FRAME_BYTES < WIRE_FRAME_BYTES_MAX);
 const _: () = assert!(2 * SIGNING_STORE_TIMEOUT.as_secs() < IPC_TIMEOUT.as_secs());
 const _: () = assert!(2 * HAND_BACK_TIMEOUT.as_secs() < IPC_TIMEOUT.as_secs());

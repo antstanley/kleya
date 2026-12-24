@@ -21,7 +21,10 @@ use space_core::{
 };
 use std::{
     path::{Path, PathBuf},
-    sync::Arc,
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc,
+    },
 };
 use tokio::{net::UnixStream, sync::Mutex};
 
@@ -112,6 +115,22 @@ pub fn space_descriptor(
 
 /// Query local `kleyad` for this host's `iroh` endpoint identifier (`BusRequest::HostInfo`).
 pub async fn query_host_endpoint(sockets: &KleyadSockets) -> Result<IrohEndpointId> {
+    query_host(sockets).await.map(|host| host.endpoint_id)
+}
+
+/// What the local `kleyad` says about this host.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HostAddress {
+    /// Its transport endpoint.
+    pub endpoint_id: IrohEndpointId,
+    /// Relay that it can be reached through now.
+    pub relay_url: Option<String>,
+    /// Socket addresses that it may be reached at.
+    pub direct_addrs: Vec<String>,
+}
+
+/// Ask `kleyad` for this host's endpoint and its current addresses.
+pub async fn query_host(sockets: &KleyadSockets) -> Result<HostAddress> {
     let mut client = BusClient::connect(&sockets.control, &capability_hello())
         .await
         .map_err(|e| bus_err(&e))?;
@@ -120,7 +139,16 @@ pub async fn query_host_endpoint(sockets: &KleyadSockets) -> Result<IrohEndpoint
         .await
         .map_err(|e| bus_err(&e))?
     {
-        BusResponse::HostInfo { endpoint_id, .. } => from_bus_endpoint(&endpoint_id),
+        BusResponse::HostInfo {
+            endpoint_id,
+            relay_url,
+            direct_addrs,
+            ..
+        } => Ok(HostAddress {
+            endpoint_id: from_bus_endpoint(&endpoint_id)?,
+            relay_url,
+            direct_addrs,
+        }),
         other => Err(unexpected(&other)),
     }
 }
@@ -335,6 +363,7 @@ impl DialedSession {
 pub struct SharedSession {
     session: Arc<Mutex<DialedSession>>,
     session_id: String,
+    given_up: Arc<AtomicBool>,
 }
 
 impl SharedSession {
@@ -344,7 +373,14 @@ impl SharedSession {
         Self {
             session_id: session.session_id.clone(),
             session: Arc::new(Mutex::new(session)),
+            given_up: Arc::default(),
         }
+    }
+
+    /// Whether the session was ended because a stream did not open.
+    #[must_use]
+    pub fn is_given_up(&self) -> bool {
+        self.given_up.load(Ordering::SeqCst)
     }
 
     /// `kleyad` session handle, with which [`close_sessions`] ends the session at any time, also
@@ -357,7 +393,14 @@ impl SharedSession {
     /// [`DialedSession::open_bi`], as soon as the streams asked for earlier are open.
     pub async fn open_bi(&self, role: u8) -> Result<UnixStream> {
         let mut session = Arc::clone(&self.session).lock_owned().await;
-        let opening = tokio::spawn(async move { session.open_bi(role).await });
+        let given_up = Arc::clone(&self.given_up);
+        let opening = tokio::spawn(async move {
+            let opened = session.open_bi(role).await;
+            if session.out_of_step {
+                given_up.store(true, Ordering::SeqCst);
+            }
+            opened
+        });
         opening
             .await
             .map_err(|e| SpaceError::Io(std::io::Error::other(e)))?
@@ -483,6 +526,7 @@ mod tests {
         let mut kleyad = Kleyad::new();
         let control = PrivateUnixListener::bind(kleyad.sockets.control.clone()).unwrap();
         let session = SharedSession::new(kleyad.session);
+        assert!(!session.is_given_up());
         let started = tokio::time::Instant::now();
         // The first is dropped at once, and its exchange goes on. Two more wait for that.
         let dropped = tokio::time::timeout(Duration::from_secs(1), session.open_bi(1)).await;
@@ -490,6 +534,7 @@ mod tests {
         let closed = close_request(&control);
         let (first, second, ()) = tokio::join!(session.open_bi(1), session.open_bi(1), closed);
         assert!(first.is_err() && second.is_err());
+        assert!(session.is_given_up());
         let waited = started.elapsed();
         assert!(waited >= STREAM_OPEN_TIMEOUT, "{waited:?}");
         assert!(waited < STREAM_OPEN_TIMEOUT + KLEYAD_FAREWELL_TIMEOUT);

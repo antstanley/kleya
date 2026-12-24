@@ -16,7 +16,7 @@ use space_nfs::{
     limits::CREATE_ATTEMPTS_MAX,
     proto::{CreateHow3, FAttr3, NfsStat3, NfsTime3, SAttr3},
     vfs::Staged,
-    ChunkHydrator, ColdReadPolicy, EncryptedLocalStore, NfsServer, SpaceVfs,
+    ChunkHydrator, ColdReadPolicy, EncryptedLocalStore, FetchIntent, NfsServer, SpaceVfs,
 };
 use std::{
     collections::BTreeMap,
@@ -46,7 +46,7 @@ struct GatedHydrator {
 
 #[async_trait]
 impl ChunkHydrator for GatedHydrator {
-    async fn fetch_chunk(&self, digest: &Blake3Digest) -> Result<Option<Vec<u8>>> {
+    async fn fetch_chunk(&self, digest: &Blake3Digest, _: &FetchIntent) -> Result<Option<Vec<u8>>> {
         self.asked.fetch_add(1, Ordering::SeqCst);
         self.gate.acquire().await.unwrap().forget();
         Ok(self.chunks.lock().unwrap().get(digest).cloned())
@@ -192,13 +192,24 @@ enum Change {
 
 const CHANGES: [Change; 3] = [Change::Write, Change::SetSize, Change::Create];
 
-/// Let `future` go on until it has to wait. Returns its result if it ends.
+/// More steps than the task of a flight needs between its start, its answer and its end.
+const FLIGHT_STEPS: usize = 32;
+
+/// Let `future`, and the flights it waits for, go on until they have to wait. Returns its result
+/// if it ends.
 async fn advance<F: Future>(mut future: Pin<&mut F>) -> Option<F::Output> {
-    poll_fn(|cx| match future.as_mut().poll(cx) {
-        Poll::Ready(output) => Poll::Ready(Some(output)),
-        Poll::Pending => Poll::Ready(None),
-    })
-    .await
+    for _ in 0..FLIGHT_STEPS {
+        let step = poll_fn(|cx| match future.as_mut().poll(cx) {
+            Poll::Ready(output) => Poll::Ready(Some(output)),
+            Poll::Pending => Poll::Ready(None),
+        });
+        let ended = step.await;
+        if ended.is_some() {
+            return ended;
+        }
+        tokio::task::yield_now().await;
+    }
+    None
 }
 
 #[tokio::test]
@@ -267,11 +278,11 @@ async fn a_change_that_waits_for_content_holds_up_neither_readers_nor_other_file
     assert!(advance(warm.as_mut()).await.unwrap().is_ok());
     assert!(space.vfs.getattr(cold).is_ok());
     assert!(space.vfs.inode_locks().try_shared(cold).is_none());
-    // A reader fetches the content itself.
+    // A reader does not wait for the lock, and shares the fetch.
     let mut read = pin!(space.vfs.read(cold, 0, 4));
     assert!(advance(read.as_mut()).await.is_none());
-    assert_eq!(space.source.asked.load(Ordering::SeqCst), 2);
-    space.answer_fetches(2);
+    assert_eq!(space.source.asked.load(Ordering::SeqCst), 1);
+    space.answer_fetches(1);
     write.await.unwrap();
     assert_eq!(read.await.unwrap().data, content(1)[..4]);
     space.assert_no_lock_is_left();

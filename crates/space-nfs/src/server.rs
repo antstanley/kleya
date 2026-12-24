@@ -84,20 +84,29 @@ impl NfsServerHandle {
     /// Gives up requests that wait, and returns once every other request in progress has ended.
     pub async fn revoke(&self) {
         self.ctx.stop(Stop::ColdReads);
-        let mut served = self.ctx.served.write().await;
-        assert!(served.phase <= Phase::Revoked);
-        served.phase = Phase::Revoked;
-        served.vfs = None;
+        let vfs = {
+            let mut served = self.ctx.served.write().await;
+            assert!(served.phase <= Phase::Revoked);
+            served.phase = Phase::Revoked;
+            served.vfs.take()
+        };
+        if let Some(vfs) = vfs {
+            vfs.flights().abort_unneeded().await;
+        }
     }
 
-    /// Give up requests that wait, let the others in progress finish, and close the listener and every
-    /// connection.
+    /// Give up requests that wait, let the others in progress finish, and close the listener and
+    /// every connection. Then abort the chunk flights that no flush waits for.
     pub async fn shutdown(mut self) {
         self.ctx.stop(Stop::Connections);
         if let Some(task) = self.task.take() {
             let _ = task.await;
         }
         assert!(self.task.is_none());
+        let vfs = self.ctx.served.read().await.vfs.clone();
+        if let Some(vfs) = vfs {
+            vfs.flights().abort_unneeded().await;
+        }
     }
 }
 
@@ -107,6 +116,10 @@ impl Drop for NfsServerHandle {
         if let Some(task) = self.task.take() {
             // The connections belong to this task and end with it.
             task.abort();
+            let served = self.ctx.served.try_read();
+            if let Some(vfs) = served.ok().as_ref().and_then(|served| served.vfs.as_ref()) {
+                drop(vfs.flights().abort_unneeded());
+            }
         }
     }
 }

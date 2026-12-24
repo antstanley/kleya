@@ -1,9 +1,9 @@
 use super::*;
 use crate::{
     crash::{steps_taken, CRASH_AT_VAR},
+    flights::{ColdReadPolicy, OfflineChunkHydrator},
     proto::{CreateHow3, SAttr3},
     storage::{EncryptedLocalStore, Room, ROOT_INO},
-    vfs::{ColdReadPolicy, OfflineChunkHydrator},
 };
 use base64::{engine::general_purpose::STANDARD as B64, Engine as _};
 use space_core::model::{InodePayload, SpaceName};

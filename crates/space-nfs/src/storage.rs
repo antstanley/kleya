@@ -1,6 +1,7 @@
 //! `k_local`-encrypted `redb` metadata store, `64 KiB` AEAD-sealed local upper extents,
 //! and encrypted `NVMe` chunk LRU cache.
 
+mod decoded;
 mod edits;
 mod tx;
 
@@ -15,8 +16,9 @@ use crate::{
     reserve::Reserve,
     volume::{measure_volume_of, VolumeSpace},
 };
+use decoded::DecodedInodes;
 use redb::{Database, ReadableTable, TableDefinition, WriteTransaction};
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use space_core::{
     crypto::{open_local_blob, seal_local_blob},
     limits::{AEAD_KEY_BYTES, MODE_MASK},
@@ -93,8 +95,13 @@ pub struct StoredInode {
     pub symlink_target: Option<String>,
     /// Optional remote Merkle payload backing sparse cold reads.
     pub remote_payload: Option<InodePayload>,
-    /// Optional cached `ChunkRef` list for `InodePayload::Chunked` files.
-    pub remote_manifest: Option<Vec<ChunkRef>>,
+    /// Optional cached `ChunkRef` list for `InodePayload::Chunked` files. Copies of the inode
+    /// share it, because it can be long.
+    #[serde(
+        serialize_with = "serialize_manifest",
+        deserialize_with = "deserialize_manifest"
+    )]
+    pub remote_manifest: Option<Arc<Vec<ChunkRef>>>,
     /// `true` once any local write has materialized `64 KiB` upper extents.
     pub has_upper_extents: bool,
     /// When a client last changed the content here, in nanoseconds since Unix epoch. `0` if none
@@ -102,6 +109,21 @@ pub struct StoredInode {
     pub content_ns: u64,
     /// `true` once a file under `artifacts/` has been published (becomes read-only).
     pub artifact_published: bool,
+}
+
+/// Its type is what `serde` passes.
+#[allow(clippy::ref_option)]
+fn serialize_manifest<S: Serializer>(
+    manifest: &Option<Arc<Vec<ChunkRef>>>,
+    serializer: S,
+) -> std::result::Result<S::Ok, S::Error> {
+    manifest.as_deref().serialize(serializer)
+}
+
+fn deserialize_manifest<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> std::result::Result<Option<Arc<Vec<ChunkRef>>>, D::Error> {
+    Ok(Option::<Vec<ChunkRef>>::deserialize(deserializer)?.map(Arc::new))
 }
 
 impl StoredInode {
@@ -227,6 +249,8 @@ pub struct EncryptedLocalStore {
     upper_dir: PathBuf,
     cache: ChunkCache,
     k_local: Arc<RwLock<LocalKey>>,
+    /// Inodes with long chunk lists. Used only while the key is borrowed.
+    decoded: DecodedInodes,
     owner_uid: u32,
     owner_gid: u32,
     next_ino: AtomicU64,
@@ -457,6 +481,7 @@ impl EncryptedLocalStore {
             upper_dir,
             cache,
             k_local,
+            decoded: DecodedInodes::default(),
             owner_uid,
             owner_gid: group_id,
             next_ino: AtomicU64::new(FIRST_DYNAMIC_INO),
@@ -559,6 +584,7 @@ impl EncryptedLocalStore {
     pub fn lock(&self) {
         let mut key = self.k_local.write().unwrap_or_else(PoisonError::into_inner);
         key.erase();
+        self.decoded.clear();
     }
 
     /// Whether `k_local` has been zeroized.
@@ -694,7 +720,13 @@ impl EncryptedLocalStore {
         let Some(guard) = tbl.get(ino).map_err(map_redb)? else {
             return Ok(None);
         };
-        StoredInode::open(&key, ino, guard.value()).map(Some)
+        let sealed = guard.value();
+        if let Some(inode) = self.decoded.get(ino, sealed) {
+            return Ok(Some(inode));
+        }
+        let inode = StoredInode::open(&key, ino, sealed)?;
+        self.decoded.put(sealed, &inode);
+        Ok(Some(inode))
     }
 
     /// Read and decrypt the directory entry map (`name -> child_ino`) for `parent_ino`.
@@ -728,6 +760,11 @@ impl EncryptedLocalStore {
     #[must_use]
     pub fn has_cached_chunk(&self, digest: &Blake3Digest) -> bool {
         self.cache.contains(digest)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn is_unread_prefetch(&self, digest: &Blake3Digest) -> bool {
+        self.cache.is_unread(digest)
     }
 
     /// Verify, AEAD-seal under `k_local`, and store a chunk into the `NVMe` LRU cache.

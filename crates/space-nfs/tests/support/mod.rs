@@ -7,8 +7,8 @@ use space_nfs::{
     proto::{mount_proc, nfs_proc, MOUNT_PROGRAM, NFS_PROGRAM, VERF3_LEN},
     rpc::{read_rpc_record, write_rpc_record, MSG_CALL, RPC_VERSION_2},
     xdr::{XdrReader, XdrWriter},
-    ChunkHydrator, ColdReadPolicy, EncryptedLocalStore, NfsAddress, NfsEndpoint, NfsServerHandle,
-    SpaceVfs,
+    ChunkHydrator, ColdReadPolicy, EncryptedLocalStore, FetchIntent, NfsAddress, NfsEndpoint,
+    NfsServerHandle, SpaceVfs,
 };
 use std::{
     collections::BTreeMap,
@@ -52,9 +52,18 @@ pub fn endpoints(dir: &Path) -> Vec<NfsEndpoint> {
 
 /// An empty Space with its local store in `dir`.
 pub fn space(dir: &Path, name: &str, hydrator: Arc<dyn ChunkHydrator>) -> Arc<SpaceVfs> {
+    space_with_policy(dir, name, hydrator, ColdReadPolicy::default())
+}
+
+/// The same, with reads of cold files answered by `policy` on every system.
+pub fn space_with_policy(
+    dir: &Path,
+    name: &str,
+    hydrator: Arc<dyn ChunkHydrator>,
+    policy: ColdReadPolicy,
+) -> Arc<SpaceVfs> {
     let store = EncryptedLocalStore::open(dir, random_bytes().unwrap(), 1024 * 1024).unwrap();
     let name = SpaceName::new(name).unwrap();
-    let policy = ColdReadPolicy::default();
     Arc::new(SpaceVfs::new(name, Arc::new(store), hydrator, policy).unwrap())
 }
 
@@ -554,7 +563,7 @@ impl MapHydrator {
 
 #[async_trait]
 impl ChunkHydrator for MapHydrator {
-    async fn fetch_chunk(&self, digest: &Blake3Digest) -> Result<Option<Vec<u8>>> {
+    async fn fetch_chunk(&self, digest: &Blake3Digest, _: &FetchIntent) -> Result<Option<Vec<u8>>> {
         self.fetched.write().unwrap().push(*digest);
         Ok(self.chunks.read().unwrap().get(digest).cloned())
     }
