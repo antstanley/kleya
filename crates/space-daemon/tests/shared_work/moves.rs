@@ -1,6 +1,7 @@
 //! What must stay true of commits and branches while workspaces move between hosts that have others.
 
 use super::*;
+use std::{ffi::OsString, path::Path};
 
 /// The repository of [`GIT_REPOSITORY`] in another workspace, with other commits and branches.
 fn repository_in(workspace: &str, branch: &str) -> String {
@@ -200,6 +201,58 @@ async fn a_link_in_the_state_of_a_worktree_does_not_move() {
         .await;
     b.stop().await;
     a.stop().await;
+}
+
+/// Let programs of this process find Git, but no `jj`. `None` if the system itself has one.
+///
+/// Nextest runs each test in a process of its own.
+fn hide_jj(dir: &Path) -> Option<OsString> {
+    let system = "/usr/bin:/bin:/usr/sbin:/sbin";
+    let has = |dir: &Path, program: &str| dir.join(program).is_file();
+    if std::env::split_paths(system).any(|dir| has(&dir, "jj")) {
+        return None;
+    }
+    let before = std::env::var_os("PATH")?;
+    let git = std::env::split_paths(&before).find(|dir| has(dir, "git"))?;
+    std::os::unix::fs::symlink(git.join("git"), dir.join("git")).unwrap();
+    std::env::set_var("PATH", format!("{}:{system}", dir.display()));
+    Some(before)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn operations_go_through_a_host_without_jj() {
+    if !can_mount() {
+        return;
+    }
+    let lab = Lab::new(0xEB);
+    let (a, b, c) = (lab.host().await, lab.host().await, lab.host().await);
+    a.attach("agent-1", false).await;
+    a.sh(JJ_REPOSITORY).await;
+    a.publish("agent-1").await;
+    let operations = "cd ws/agent-1; jj --ignore-working-copy op log --no-graph -T 'id ++ \"\n\"'";
+    let expected = a.sh(operations).await;
+    a.release("agent-1").await;
+
+    let dir = tempfile::tempdir().unwrap();
+    if let Some(path) = hide_jj(dir.path()) {
+        b.attach("agent-1", false).await;
+        b.sh("echo two > ws/agent-1/two.txt").await;
+        b.publish("agent-1").await;
+        let left = b.shared().await.unpublished;
+        assert_eq!(left, ["jj: jj is not installed"]);
+        b.release("agent-1").await;
+        std::env::set_var("PATH", path);
+    }
+    c.attach("agent-1", false).await;
+    c.prints(operations, &expected).await;
+    c.prints(
+        "cd ws/agent-1; jj log --no-graph -r topic -T description",
+        "one",
+    )
+    .await;
+    for host in [a, b, c] {
+        host.stop().await;
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

@@ -186,7 +186,7 @@ A program that had a file of the Space open may get `Stale file handle`, or hang
 
 Look at the `shared` line of `kleya space status <SPACE>` on both hosts.
 
-- **On the host with the commits**, `state=pending` means that they are not stored yet, and `failing` that they could not be. `last_error` says why. If the host holds no workspace, attach one: commits are stored with it. `local_only=jj: …` means that `jj` is missing where `kleya-spaced` runs or older than 0.39.0, and `local_only=repository: …` that the repository has a format that cannot be shared. `local_only=artifacts/<file>` means that the file was written directly to its path: rename it, for example with `mv`, to publish it.
+- **On the host with the commits**, `state=pending` means that they are not stored yet, and `failing` that they could not be. `last_error` says why. If the host holds no workspace, attach one: commits are stored with it. `local_only=jj: …` means that `jj` is missing where `kleya-spaced` runs or older than 0.39.0, so other hosts do not see its bookmarks, and `local_only=repository: …` that the repository has a format that cannot be shared. `local_only=artifacts/<file>` means that the file was written directly to its path: rename it, for example with `mv`, to publish it.
 - **On the other host**, `last_error` names a contribution that could not be shown, for example because an object is damaged or Git holds a lock on the ref. It is tried again by itself, at the latest after ten minutes. `large objects are still being fetched` is no failure: files larger than 10 MiB arrive after the other commits.
 
 If `last_error` says `snapshot CBOR exceeds limit`, the repository has too many loose objects for one snapshot. Run `git gc` in the Space on the host with the commits.
@@ -225,7 +225,7 @@ After a takeover, `kleya-spaced` switches the workspace read-only, stores your v
    diff -ru ~/space/<SPACE>/ws/<WS>/ ~/space/<SPACE>/ws/.quarantine/<WS>@epoch-<N>/
    cp ~/space/<SPACE>/ws/.quarantine/<WS>@epoch-<N>/path/to/file ~/space/<SPACE>/ws/<WS>/path/to/file
    ```
-4. **Verify commits & clean up:** Commit your recovered changes in the active workspace (`jj status` / `git status`). The quarantine is read-only and stays until you delete the local store. Once you have rescued your edits, `kleya space unmount <SPACE> --discard` does that. Your commits are not lost with the workspace: they are contributed with the next one that this host attaches.
+4. **Verify commits & clean up:** Commit your recovered changes in the active workspace (`jj status` / `git status`). The quarantine is read-only and stays until you delete the local store. Commits that this host has not stored yet go out with the next workspace that it attaches, so attach one and wait for `state=clean` in the `shared` line of `kleya space status <SPACE>`. Once you have rescued your edits, `kleya space unmount <SPACE> --discard` deletes the quarantine and everything else that is only on this host.
 
 ## Refused Space records (exit `2`, or `74` from `gc`)
 
@@ -353,7 +353,7 @@ A `quarantine/` record whose snapshot is gone cannot be repaired. Delete the obj
 
 ### `flush of workspace '<ws>' is incomplete`
 
-Your edits are not yet safely in the bucket. They are kept on this host. In a mounted Space, `kleya-spaced` tries again by itself, at least once a minute, and `kleya space status` shows whether it has succeeded. If the command was an unmount, the Space is no longer mounted but still holds them.
+Your edits are not yet safely in the bucket. They are kept on this host. In a mounted Space, `kleya-spaced` tries again by itself, at least once a minute, and `kleya space status` shows whether it has succeeded. If the command was an unmount, the Space may no longer be mounted but still holds them. If the message is about branches, commits and artifacts, it is still mounted. See [Commits of another host do not appear](#commits-of-another-host-do-not-appear).
 
 - If the message names a path, its content can no longer be read from this host, a peer or the bucket. Delete the file or put it back from another copy, then retry. After a failed unmount, run `kleya space mount` first to reach the file.
 - Otherwise the upload took longer than six hours, or an uploaded object could not be found again. Retry.

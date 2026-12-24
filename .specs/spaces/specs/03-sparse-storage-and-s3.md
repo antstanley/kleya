@@ -239,7 +239,7 @@ Any future writer of `roots/*.sealed` or `refs/git_refs.snap` follows the same s
 
 #### Contributions in a flush
 
-`linked_tree` is built after the tree of the workspace, from the same `redb` read transaction, and its chunks go into the same packlets. If that fails, the flush goes on with the `linked_tree` of the snapshot that the lease names, and the contribution is built again later, after the waits of a failed flush. One thing does make the flush fail: a workspace taken from another host whose contribution has not been [taken over](02-namespace-and-vcs.md#contributions) yet, and whose old `linked_tree` cannot be read. Its new snapshot would lose the other host's commits. `ws flush`, `ws release` and a plain `unmount` also fail if a contribution cannot be stored, after the files of the workspace have been.
+`linked_tree` is built after the tree of the workspace, from the same `redb` read transaction, and its chunks go into the same packlets. If that fails, the flush goes on with the `linked_tree` of the snapshot that the lease names, and the contribution is built again later, after the waits of a failed flush. One thing does make the flush fail: a workspace taken from another host whose contribution has not been [taken over](02-namespace-and-vcs.md#contributions) yet, and whose old `linked_tree` cannot be read. Its new snapshot would lose the other host's commits. A flush also fails, and is repeated, while the snapshot that the lease names cannot be reached. `ws flush`, `ws release` and a plain `unmount` also fail if a contribution cannot be stored, after the files of the workspace have been.
 
 #### Flushed files and their extents
 

@@ -51,11 +51,13 @@
 | `EXEC_STOP_GRACE_SECONDS` | `10` | Time between `SIGTERM` and `SIGKILL` for the child of a paused or fenced workspace |
 | `CONTRIBUTION_PASS_GAP` | `1 s` | Least time between two such looks, however many peers announce one (`space-daemon`) |
 | `CONTRIBUTION_RETRY_MAX` | `600 s` | Longest wait before a contribution that could not be applied is tried again (`space-daemon`) |
-| `CONTRIBUTION_TOOL_TIMEOUT` | `60 s` | Limit on one Git or `jj` command that a snapshot waits for (`space-daemon`) |
+| `CONTRIBUTION_TOOL_TIMEOUT` | `60 s` | Limit on all Git and `jj` commands that a snapshot waits for together (`space-daemon`) |
 | `REPO_TOOL_TIMEOUT` | `600 s` | Limit on one Git command that checks or adds objects (`space-daemon`) |
 | `ATTACH_RESTORE_WAIT` | `8 s` | How long `ws attach` waits for the branch, index and operations of the last holder (`space-daemon`) |
 | `TEARDOWN_PUBLISH_TIMEOUT` | `10 s` | Limit on storing contributions before the operating system unmounts (`space-daemon`) |
-| `JJ_VERSION_MIN` | `0.39.0` | Oldest `jj` whose bookmarks and operations are contributed (`space-daemon`) |
+| `JJ_VERSION_MIN` | `0.39.0` | Oldest `jj` whose bookmarks are contributed (`space-daemon`) |
+| `CONNECTIVITY_CHECKS_MAX` | `1_024` | Commands that look for the contributed branches with missing commits, by halving. Branches that are not decided by then count as incomplete (`space-daemon`) |
+| `PACK_BEGIN_BYTES_MIN` | `64` | Bytes at the beginning of an unfinished Git pack that have to be the same as those of a contributed one before it is deleted (`space-nfs`) |
 | `JJ_HEADS_MAX` | `16` | Concurrent `jj` operations that a snapshot can contribute (`space-daemon`) |
 | `CONTRIBUTED_OBJECT_MEMORY_BYTES` | `10_485_760` | Largest contributed Git object that is checked in memory. A larger one, or a larger pack, is downloaded while other contributions are applied (10 MiB) |
 | `REPO_TOOL_OUTPUT_BYTES_MAX` | `268_435_456` | Most that Git or `jj` may print when the daemon asks it something (256 MiB) |

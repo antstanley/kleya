@@ -466,6 +466,11 @@ impl RepoTools {
     /// Those of `tips` with everything that they lead to here, apart from what the refs of this
     /// repository lead to already.
     pub async fn complete_ones(&self, mut tips: BTreeSet<Oid>) -> Result<BTreeSet<Oid>> {
+        let all: Vec<Oid> = tips.iter().copied().collect();
+        // Mostly one command says it all. Each reads the refs through the mount.
+        if self.are_complete(&all, true).await? {
+            return Ok(tips);
+        }
         for missing in self.missing_objects(&tips).await? {
             tips.remove(&missing);
         }
@@ -475,7 +480,7 @@ impl RepoTools {
             let Some(mut tips) = open.pop() else {
                 break;
             };
-            if tips.is_empty() || self.are_complete(&tips).await? {
+            if tips.is_empty() || self.are_complete(&tips, false).await? {
                 complete.extend(tips);
             } else if tips.len() > 1 {
                 open.push(tips.split_off(tips.len() / 2));
@@ -485,12 +490,17 @@ impl RepoTools {
         Ok(complete)
     }
 
-    /// Whether everything that `tips`, which are all here, lead to is here.
-    async fn are_complete(&self, tips: &[Oid]) -> Result<bool> {
+    /// Whether `tips` and everything that they lead to is here.
+    ///
+    /// If this `is_strict`, one damaged ref of this host makes the answer a no. Otherwise, a tip
+    /// that is not here makes no difference.
+    async fn are_complete(&self, tips: &[Oid], is_strict: bool) -> Result<bool> {
         let mut command = self.git();
         command.args(["rev-list", "--objects", "--quiet", "--stdin"]);
-        // One damaged ref of this host would otherwise make every answer a no.
-        command.args(["--ignore-missing", "--not", "--all"]);
+        if !is_strict {
+            command.arg("--ignore-missing");
+        }
+        command.args(["--not", "--all"]);
         let input = lines_of("", tips);
         let finished = self.run_with(command, input.as_bytes()).await?;
         if finished.status.success() || is_about_input(&finished) {
@@ -741,7 +751,10 @@ mod tests {
         let feed = |stdin| write_input(stdin, b"PACK, or not");
         // Without a repository, nothing is known about the pack.
         let failure = tools.index_pack(feed).await.unwrap_err();
-        assert!(failure.to_string().contains("a git repository"), "{failure}");
+        assert!(
+            failure.to_string().contains("a git repository"),
+            "{failure}"
+        );
         let mut made = std::process::Command::new("git");
         made.args(["init", "-q", "--bare"]);
         made.arg(dir.path().join("repo/.git"));
@@ -783,10 +796,16 @@ mod tests {
             .await
             .unwrap()
             .is_empty());
+        std::fs::remove_file(dir.path().join("repo/.git/refs/heads/damaged")).unwrap();
+        let all: BTreeSet<Oid> = oids.iter().copied().collect();
+        assert_eq!(tools.complete_ones(all).await.unwrap(), complete);
+        assert!(tools.are_complete(&oids[..7], true).await.unwrap());
         // Without a repository, nothing is known.
         std::fs::remove_file(dir.path().join("repo/.git/HEAD")).unwrap();
         assert!(tools.complete_ones([oids[0]].into()).await.is_err());
-        assert!(tools.are_complete(&oids[..1]).await.is_err());
+        for is_strict in [false, true] {
+            assert!(tools.are_complete(&oids[..1], is_strict).await.is_err());
+        }
     }
 
     #[tokio::test]

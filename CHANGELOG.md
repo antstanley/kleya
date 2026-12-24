@@ -88,7 +88,7 @@ When `kleyad` does not start, `kleya` now reports its exit status and how to see
 
 - `space/<ws>/<branch>` is a branch of the host that holds `<ws>`, and `space/<ws>/head` the commit that the workspace is at. Read and merge them like any remote branch. No host moves a branch of another. Artifacts of other hosts are in `artifacts/.ws/<ws>/`. A file in `artifacts/` is shared once it is renamed into place. One that was written directly to its path stays on its host, and `kleya space status` names it.
 - A workspace that another host attaches goes on with its branch, what was staged, an unfinished rebase and its `jj` operations. It used to come without them.
-- `kleya space ws release` and `kleya space unmount` store the commits too, and fail if they cannot.
+- `kleya space ws release` and `kleya space unmount` store the commits too, and fail if they cannot. The Space then stays mounted, so that you can repair the repository. `unmount --force` keeps the commits on the host instead.
 - `kleya space status` shows when commits were last stored and applied, copies of branches that differed, and what stays on the host, such as tags and stashes. `--json` adds `durability.shared`.
 - `jj` 0.39.0 or newer is needed to share `jj` bookmarks and operations.
 - On macOS, `git worktree add` now works in a Space. It failed with `Permission denied`.

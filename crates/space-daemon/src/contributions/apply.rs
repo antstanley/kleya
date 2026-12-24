@@ -556,7 +556,7 @@ impl Applier {
         let branches = offered.branches.unwrap_or_default().branches;
         let (shown, _) = shown_refs(workspace, offered.head, &branches);
         let (shown, incomplete) = self.complete(shown).await?;
-        // Outside is why they cannot be used. Those that are shown stay then.
+        // `None` stands for artifacts that cannot be used. Those that are shown stay then.
         let artifacts = bundle.zip(linked.artifacts).map(|(bundle, root)| {
             let files = bundle.artifact_files(&root)?;
             stage_files(bundle, &files)
