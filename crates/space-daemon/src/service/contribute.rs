@@ -354,6 +354,10 @@ impl SpaceDaemon {
         found.retain(|object| !held.contains(&object.key));
         // A workspace that was held here meanwhile is applied anew when it no longer is.
         seen.retain(|key, _| found.iter().any(|object| object.key == *key));
+        self.contributions.report().errors.retain(|what, _| {
+            let is_held = WorkspaceName::new(what).is_ok_and(|it| job.held.contains_key(&it));
+            is_held || seen.contains_key(what)
+        });
         let fetched = std::mem::take(&mut self.contributions.large().fetched);
         for object in found {
             let (before, now) = (seen.get(&object.key), Instant::now());
@@ -381,7 +385,9 @@ impl SpaceDaemon {
             seen.insert(object.key, Seen { etag, failed });
         }
         let now = self.options.clock.now_unix();
-        self.contributions.report().last_applied_at = Some(now);
+        if !seen.values().any(|seen| seen.failed.is_some()) {
+            self.contributions.report().last_applied_at = Some(now);
+        }
         Ok(())
     }
 
@@ -514,15 +520,15 @@ impl SpaceDaemon {
     }
 
     /// Store contributions while Git and `jj` can still read the repository, which they do through
-    /// the mount. A failure is left to the flush that follows the unmount, and so is everything if
-    /// there is no repository.
-    pub(super) async fn publish_before_unmount(&self) {
+    /// the mount. Fails if one is not stored, because that cannot be made up for without the mount.
+    /// If there is no repository, everything is left to the flush that follows the unmount.
+    pub(super) async fn publish_before_unmount(&self) -> Result<()> {
         let (mounted_at, vfs, waiting) = {
             let Ok(attached) = self.lock_attached().await else {
-                return;
+                return Ok(());
             };
             let Some(mounted_at) = attached.mounted_at() else {
-                return;
+                return Ok(());
             };
             let held: Vec<_> = attached.leases.keys().cloned().collect();
             (mounted_at, Arc::clone(&attached.vfs), held)
@@ -540,14 +546,15 @@ impl SpaceDaemon {
                     .wants_to_contribute(&workspace)?;
                 if is_wanted {
                     self.flush_workspace(&workspace).await?;
+                    self.check_contributed(&workspace, false).await?;
                 }
             }
-            Ok::<_, SpaceError>(())
+            Ok(())
         };
-        match timeout(TEARDOWN_PUBLISH_TIMEOUT, published).await {
-            Ok(Ok(())) => {}
-            Ok(Err(error)) => warn!(%error, "contributions are not stored before the unmount"),
-            Err(_) => warn!("contributions are not stored in time before the unmount"),
-        }
+        let in_time = timeout(TEARDOWN_PUBLISH_TIMEOUT, published).await;
+        in_time.unwrap_or_else(|_| {
+            let reason = "branches, commits and artifacts are still being stored; try again soon";
+            Err(SpaceError::Io(std::io::Error::other(reason)))
+        })
     }
 }

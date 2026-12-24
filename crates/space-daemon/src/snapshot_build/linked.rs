@@ -182,13 +182,19 @@ fn files_below(view: &StoreView, path: &str) -> Result<RepoFiles> {
     Ok(files)
 }
 
-/// The directory with the repositories of a worktree's submodules, if the file at `path` below
-/// `repo/` is in it.
-fn submodules_in(path: &str) -> Option<String> {
+/// What stays here of a worktree because of the file at `path` below `repo/`: its own config, or
+/// the repositories of its submodules.
+fn left_in_worktree(path: &str) -> Option<String> {
     let below = path.strip_prefix(".git/worktrees/")?;
     let (workspace, file) = below.split_once('/')?;
-    file.starts_with("modules/")
-        .then(|| format!("worktrees/{workspace}/modules"))
+    let (first, is_dir) = file
+        .split_once('/')
+        .map_or((file, false), |(dir, _)| (dir, true));
+    matches!(
+        (first, is_dir),
+        ("modules", true) | ("config.worktree", false)
+    )
+    .then(|| format!("worktrees/{workspace}/{first}"))
 }
 
 /// The first workspace on this host that is one of `jj`.
@@ -381,7 +387,7 @@ impl Repository {
         let config = config.values.into_keys();
         let left_out = &mut chosen.branches.left_out;
         left_out.extend(config.map(|key| format!("config {}", key.as_str())));
-        left_out.extend(self.names.iter().filter_map(|path| submodules_in(path)));
+        left_out.extend(self.names.iter().filter_map(|path| left_in_worktree(path)));
         if let Some(through) = self
             .jj_workspace
             .as_ref()
@@ -650,14 +656,20 @@ mod tests {
 
     #[test]
     fn submodules_are_named_by_their_directory() {
-        let found = submodules_in(".git/worktrees/agent-1/modules/lib/HEAD");
-        assert_eq!(found.as_deref(), Some("worktrees/agent-1/modules"));
+        for (path, name) in [
+            ("modules/lib/HEAD", "modules"),
+            ("config.worktree", "config.worktree"),
+        ] {
+            let found = left_in_worktree(&format!(".git/worktrees/agent-1/{path}"));
+            assert_eq!(found, Some(format!("worktrees/agent-1/{name}")));
+        }
         for other in [
             ".git/worktrees/agent-1/HEAD",
+            ".git/worktrees/agent-1/modules",
             ".git/worktrees/modules/HEAD",
             ".git/modules/lib/HEAD",
         ] {
-            assert_eq!(submodules_in(other), None, "{other}");
+            assert_eq!(left_in_worktree(other), None, "{other}");
         }
     }
 

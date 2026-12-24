@@ -6,6 +6,7 @@
 
 mod following;
 mod moves;
+mod unmounts;
 
 use super::{
     build_custom_attach_request, daemon_options,
@@ -22,7 +23,7 @@ use space_core::{
     model::{
         worker::{WorkerLockAuthority, WorkerRequest, WorkerResponse},
         GrantRole, IrohEndpointId, LeaseMode, SharedPublicationState, SharedPublicationStatus,
-        SpaceIpcRequest, SpaceIpcResponse, WorkspaceName,
+        SpaceIpcRequest, SpaceIpcResponse, UnpublishedArea, WorkspaceName,
     },
     ports::{Clock, ObjectStore},
 };

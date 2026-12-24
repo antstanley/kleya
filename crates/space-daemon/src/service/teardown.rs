@@ -186,10 +186,15 @@ impl SpaceDaemon {
     /// While workspaces are flushed, the state is not locked. The grant may end meanwhile.
     async fn tear_down(&self, teardown: Teardown) -> Result<Option<DurabilityStatus>> {
         let _alone = self.teardown.lock().await;
+        let goes_on = teardown.force || teardown.discard;
         if teardown.offline {
             self.flushes.stop().await;
-        } else {
-            self.publish_before_unmount().await;
+        } else if let Err(error) = self.publish_before_unmount().await {
+            self.flushes.wanted.notify_one();
+            if !goes_on {
+                return Err(error);
+            }
+            warn!(%error, "contributions are not stored before the unmount");
         }
         let revoked = {
             let mut state = self.state.lock().await;
@@ -202,7 +207,6 @@ impl SpaceDaemon {
             state.closing = true;
             revoked
         };
-        let goes_on = teardown.force || teardown.discard;
         let stored = if teardown.offline {
             Ok(())
         } else {

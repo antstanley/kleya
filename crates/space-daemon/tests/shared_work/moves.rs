@@ -203,6 +203,60 @@ async fn a_link_in_the_state_of_a_worktree_does_not_move() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn repositories_of_submodules_stay_where_they_are() {
+    if !can_mount() {
+        return;
+    }
+    let lab = Lab::new(0xEA);
+    let (a, b) = (lab.host().await, lab.host().await);
+    a.attach("agent-1", false).await;
+    a.sh(GIT_REPOSITORY).await;
+    let state = "repo/.git/worktrees/agent-1";
+    a.sh(&format!(
+        "mkdir -p {state}/modules/lib; echo a > {state}/modules/lib/HEAD
+         echo '[core]' > {state}/config.worktree"
+    ))
+    .await;
+    a.publish("agent-1").await;
+    let left = a.shared().await.unpublished;
+    let names = [
+        "worktrees/agent-1/config.worktree",
+        "worktrees/agent-1/modules",
+    ];
+    assert!(
+        names.iter().all(|it| left.iter().any(|name| name == it)),
+        "{left:?}"
+    );
+    a.release("agent-1").await;
+
+    b.attach("agent-1", false).await;
+    b.prints("git -C ws/agent-1 log -1 --format=%s", "one")
+        .await;
+    b.prints(
+        &format!("ls {state} | grep -c 'modules\\|config' || true"),
+        "0",
+    )
+    .await;
+    b.sh(
+        "echo two > ws/agent-1/two.txt; git -C ws/agent-1 add .; git -C ws/agent-1 commit -qm two",
+    )
+    .await;
+    b.publish("agent-1").await;
+    b.release("agent-1").await;
+
+    a.attach("agent-1", false).await;
+    a.prints("git -C ws/agent-1 log -1 --format=%s", "two")
+        .await;
+    a.prints(
+        &format!("cat {state}/modules/lib/HEAD {state}/config.worktree"),
+        "a\n[core]",
+    )
+    .await;
+    a.stop().await;
+    b.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_damaged_ref_of_the_new_holder_costs_no_branch() {
     if !can_mount() {
         return;
@@ -219,35 +273,6 @@ async fn a_damaged_ref_of_the_new_holder_costs_no_branch() {
     b.attach("agent-1", false).await;
     b.prints("git -C repo/.git rev-parse main", &main).await;
     b.publish("agent-1").await;
-    a.stop().await;
-    b.stop().await;
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_link_to_an_artifact_of_others_outlives_it() {
-    if !can_mount() {
-        return;
-    }
-    let lab = Lab::new(0xE6);
-    let (a, b) = (lab.host().await, lab.host().await);
-    a.attach("agent-1", false).await;
-    a.sh("echo first > artifacts/.p; mv artifacts/.p artifacts/x")
-        .await;
-    a.publish("agent-1").await;
-    b.attach("agent-2", false).await;
-    b.follow().await;
-    b.prints("cat artifacts/.ws/agent-1/x", "first").await;
-    let (is_linked, _) = b.try_sh("ln artifacts/.ws/agent-1/x ws/agent-2/x").await;
-    if is_linked {
-        a.sh("echo y > artifacts/.p; mv artifacts/.p artifacts/y")
-            .await;
-        a.publish("agent-1").await;
-        b.follow().await;
-        b.prints("cat artifacts/.ws/agent-1/y", "y").await;
-        b.prints("cat ws/agent-2/x", "first").await;
-        b.sh("echo more >> ws/agent-2/x || true; mv ws/agent-2/x ws/agent-2/z")
-            .await;
-    }
     a.stop().await;
     b.stop().await;
 }

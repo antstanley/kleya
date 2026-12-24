@@ -11,6 +11,7 @@ use space_core::{
 use std::{
     collections::{BTreeMap, BTreeSet},
     future::Future,
+    io::ErrorKind,
     path::PathBuf,
     process::{ExitStatus, Stdio},
     sync::{Arc, Mutex, MutexGuard, PoisonError},
@@ -116,7 +117,7 @@ fn failed(reason: &str) -> SpaceError {
 
 /// Messages of Git that are about this host and not about what it was given. The first ones are
 /// those of the system.
-const HOST_FAILURES: [&str; 13] = [
+const HOST_FAILURES: [&str; 14] = [
     "No space left on device",
     "Disk quota exceeded",
     "Input/output error",
@@ -128,6 +129,7 @@ const HOST_FAILURES: [&str; 13] = [
     "Cannot allocate memory",
     "ut of memory",
     "not a git repository",
+    "requires a git repository",
     "dubious ownership",
     "bad config",
 ];
@@ -141,7 +143,7 @@ fn is_about_input(finished: &Finished) -> bool {
 
 /// Whether a command could not be run because its program is not there.
 fn is_not_installed(error: &SpaceError) -> bool {
-    matches!(error, SpaceError::Io(err) if err.kind() == std::io::ErrorKind::NotFound)
+    matches!(error, SpaceError::Io(err) if err.kind() == ErrorKind::NotFound)
 }
 
 /// A command that does what its arguments say, whatever the environment and the user's config.
@@ -259,8 +261,15 @@ async fn run<F: Future<Output = Result<()>>>(
     (limit, stop): (Duration, &CancellationToken),
     feed: impl FnOnce(ChildStdin) -> F,
 ) -> Result<Finished> {
+    let child = command.spawn().map_err(|error| {
+        if error.kind() != ErrorKind::NotFound {
+            return error;
+        }
+        let program = command.as_std().get_program().to_string_lossy();
+        std::io::Error::new(error.kind(), format!("{program} is not installed"))
+    })?;
     let mut running = Running {
-        child: Some(command.spawn()?),
+        child: Some(child),
         user,
     };
     let Some(child) = running.child.as_mut() else {
@@ -722,6 +731,26 @@ mod tests {
         assert!(other.contains("is not jj"), "{other}");
         // A directory cannot be run, which says nothing about whether the program is there.
         assert!(check_version_of("/").await.is_err());
+    }
+
+    #[tokio::test]
+    async fn only_git_can_refuse_a_pack() {
+        let dir = tempfile::tempdir().unwrap();
+        let limit = Duration::from_secs(60);
+        let tools = RepoTools::new(dir.path().to_owned(), limit, Arc::default());
+        let feed = |stdin| write_input(stdin, b"PACK, or not");
+        // Without a repository, nothing is known about the pack.
+        let failure = tools.index_pack(feed).await.unwrap_err();
+        assert!(failure.to_string().contains("a git repository"), "{failure}");
+        let mut made = std::process::Command::new("git");
+        made.args(["init", "-q", "--bare"]);
+        made.arg(dir.path().join("repo/.git"));
+        assert!(made.status().unwrap().success());
+        let refused = tools.index_pack(feed).await.unwrap().unwrap_err();
+        assert!(refused.contains("pack"), "{refused}");
+        let abandoned = |_| async { Err(failed("the rest was not found")) };
+        let refused = tools.index_pack(abandoned).await;
+        assert!(!matches!(refused, Ok(Ok(_))), "{refused:?}");
     }
 
     #[tokio::test]
