@@ -470,7 +470,11 @@ kleya space artifact list <NAME> [--json]
 kleya space artifact get <NAME> <KEY> <DEST>
 ```
 
-Publishes (`--key` defaults to `<FILE>`'s basename), lists (`--json` emits `JsonList` of `{"key": "..."}`), or fetches content-addressed artifacts in `<mountpoint>/artifacts/`.
+- `publish` copies `<FILE>` to `<mountpoint>/artifacts/<KEY>`, where it appears once it is complete. `--key` defaults to the basename of `<FILE>` and can contain directories. An existing artifact is replaced as a whole. A key that begins with `.ws/` or that leads out of `artifacts/` is refused with status `2`.
+- `list` prints the keys of all [published](spaces.md#artifacts-and-shared) files, including those in directories. `--json` emits `JsonList` of `{"key": "..."}`. Files that were written directly to their path are not published, and are mentioned on stderr only.
+- `get` copies an artifact to `<DEST>`, which it replaces as a whole.
+
+Ctrl-C ends `publish` and `get` with status `130` and leaves everything as it was.
 
 ### `kleya space creds`
 

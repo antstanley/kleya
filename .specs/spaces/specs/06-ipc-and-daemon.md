@@ -73,6 +73,10 @@ A `clean` workspace shows an error too if the last heartbeat could not accept it
 
 Then it prints one line for each source of chunks with its site, strategy, running attempts, hits, misses, failures, hedge wins and latency, and one with the site of the host, the reads that a rule has blocked, and the state of the chunk cache. `--json` has the same as `hydration` ([`HydrationStatus`](canonical-types.schema.json)), which is `null` if the daemon does not run or has had no grant since it started. A suspended Space has no sources.
 
+**`artifact publish`** and **`artifact get`** copy through the mount, as [`02-namespace-and-vcs.md`](02-namespace-and-vcs.md#local-scratch-slice-4-and-artifacts-slice-1) describes. `get` also writes a new file and renames it, so that `<dest>` has the whole artifact or stays as it was. A `<dest>` that is a pipe or device is written directly.
+
+**`artifact list`** prints the keys of all published files, including those in directories. It asks the daemon with `list-artifacts`, because an NFS client may go on for some time by what it knew of a file. Each answer has at most `ARTIFACT_PAGE_BYTES_MAX` (32 KiB) of entries, and the next request names the last key. Files that were written directly to their path are not published. They are not on stdout. stderr says how many there are, names one, and shows how to publish them.
+
 **`--site`** sets the [signed label](04-mesh-and-credentials.md) that `hydration.rules` match. `mount` defaults to `hydration.local_site`. The rules of the `SpaceConfig` take effect at the next mount or attach.
 
 ---

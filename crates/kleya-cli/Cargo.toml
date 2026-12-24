@@ -64,4 +64,5 @@ kleya-daemon = { path = "../kleya-daemon" }
 kleya-net = { path = "../kleya-net" }
 node-daemon = { path = "../node-daemon" }
 space-daemon = { path = "../space-daemon" }
+space-nfs = { path = "../space-nfs" }
 tokio = { workspace = true, features = ["macros", "rt-multi-thread", "test-util"] }

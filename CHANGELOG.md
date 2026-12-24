@@ -110,6 +110,8 @@ Commands for a Space now refuse a configuration file `~/.config/kleya/spaces/<na
 
 To decide yourself, give hosts a site with `--site` on `kleya space mount`, `kleya space attach`, `kleya launch` and `kleya node harness`, and write [rules](docs/configuration.md#hydration-rules) for reading between sites. `kleya space status` shows each source and the chunk cache, in `--json` as `hydration`. Update `kleya` and `kleya-spaced` together on every host.
 
+**`kleya space artifact publish` now makes a file appear only once it is complete, and `list` shows files in directories.** The command wrote to the final path, so that others could read half a file, a failed copy destroyed the earlier version, and the file stayed writable. A directory that you rename into `artifacts/` is now published with everything in it. `list` leaves out files that were [written directly to their path](docs/spaces.md#artifacts-and-shared) and says so.
+
 Large files in a Space are now cut into chunks of 64 KiB on average, as documented. The chunks used to average about 25 KiB, which meant more requests for the same content. What is stored stays readable. Existing content is chunked anew when it changes.
 
 Releases now carry the [agent skill](README.md#agent-skill-optional) as `using-kleya.skill` and its installer as `install-skill.sh`. No release up to `v0.1.0-rc.6` has them, so the documented `install-skill.sh` URL was not found. The installer now takes the skill from its own release. It used to ask for the latest release that is not a prerelease, and there is none.

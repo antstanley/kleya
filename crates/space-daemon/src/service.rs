@@ -576,6 +576,7 @@ impl SpaceDaemon {
             } => self.handle_ws_attach(workspace, mode, takeover).await,
             SpaceIpcRequest::WsRelease { workspace, .. } => self.handle_ws_release(workspace).await,
             SpaceIpcRequest::WsFlush { workspace, .. } => self.handle_ws_flush(&workspace).await,
+            SpaceIpcRequest::ListArtifacts { after, .. } => self.handle_list_artifacts(after).await,
             SpaceIpcRequest::ExecEnv { workspace, .. } => self.handle_exec_env(&workspace).await,
             SpaceIpcRequest::SignCommit {
                 workspace,
@@ -724,6 +725,20 @@ impl SpaceDaemon {
             discard,
         )
         .await
+    }
+
+    /// List the artifacts that come after a key, as many as fit into one answer.
+    async fn handle_list_artifacts(&self, after: Option<String>) -> Result<SpaceIpcResponse> {
+        let vfs = self.vfs().await.ok_or_else(|| SpaceError::Validation {
+            reason: "the Space is not attached here".into(),
+        })?;
+        // A directory can have many names, and the threads of the daemon have others to serve.
+        let listing = tokio::task::spawn_blocking(move || vfs.list_artifacts(after.as_deref()));
+        let page = listing.await.map_err(std::io::Error::other)??;
+        Ok(SpaceIpcResponse::Artifacts {
+            artifacts: page.artifacts,
+            more: page.more,
+        })
     }
 
     /// Report the Space, also while it is suspended and there are no keys.

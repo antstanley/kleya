@@ -81,6 +81,8 @@ mod teardown;
 use mounts::FakeMounts;
 use nfs_client::RpcClient;
 
+#[path = "daemon_e2e/artifacts.rs"]
+mod artifacts;
 #[path = "daemon_e2e/connections.rs"]
 mod connections;
 #[path = "daemon_e2e/hydration_rules.rs"]

@@ -32,6 +32,10 @@ pub const ALPN_BYTES_MAX: usize = 64;
 pub const IPC_FRAME_BYTES_MAX: usize = 65_536;
 pub const STREAM_CLAIM_TTL_SECONDS: u64 = 10;
 pub const STREAM_COPY_BUF_BYTES: usize = 256 * 1024;
+/// Bytes of an artifact that a copy leaves to the operating system before it waits until they are
+/// stored (64 MiB). An interrupted copy cannot end before that.
+pub const ARTIFACT_UNSTORED_BYTES_MAX: u64 = 64 * 1024 * 1024;
+const _: () = assert!(ARTIFACT_UNSTORED_BYTES_MAX >= STREAM_COPY_BUF_BYTES as u64);
 pub const ENROLL_HELPER_TIMEOUT_SECONDS: u64 = 30;
 pub const ENROLL_HELPER_OUTPUT_BYTES_MAX: usize = 65_536;
 /// Node: wait for the stream that carries a pushed binary.

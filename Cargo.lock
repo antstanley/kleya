@@ -2655,6 +2655,7 @@ dependencies = [
  "shellexpand",
  "space-core",
  "space-daemon",
+ "space-nfs",
  "tempfile",
  "time",
  "tokio",

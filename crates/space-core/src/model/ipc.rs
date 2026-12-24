@@ -1,6 +1,7 @@
 //! Local `0600` Unix-socket IPC request/response frames for `kleya-spaced`.
 
 use crate::{
+    artifacts::{validate_artifact_key, ArtifactEntry},
     error::{Result, SpaceError},
     limits::{IPC_VERSION_V1, ML_KEM_768_CT_B64_LEN, ML_KEM_768_EK_B64_LEN},
     model::{
@@ -116,6 +117,14 @@ pub enum SpaceIpcRequest {
         /// Target workspace handle.
         workspace: WorkspaceName,
     },
+    /// List files in `artifacts/`, some at a time.
+    ListArtifacts {
+        /// Protocol version (`1`).
+        ipc_version: u32,
+        /// Key of the last file that the client knows. Without it, the listing begins.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        after: Option<String>,
+    },
     /// Request scoped environment variables for `kleya space exec`.
     ExecEnv {
         /// Protocol version (`1`).
@@ -178,6 +187,7 @@ impl SpaceIpcRequest {
             | Self::WsLease { ipc_version, .. }
             | Self::WsRelease { ipc_version, .. }
             | Self::WsFlush { ipc_version, .. }
+            | Self::ListArtifacts { ipc_version, .. }
             | Self::ExecEnv { ipc_version, .. }
             | Self::SignCommit { ipc_version, .. }
             | Self::VerifyCommit { ipc_version, .. }
@@ -221,6 +231,9 @@ impl SpaceIpcRequest {
                     });
                 }
             }
+            Self::ListArtifacts {
+                after: Some(after), ..
+            } => validate_artifact_key(after)?,
             Self::SignCommit { payload_b64, .. } if payload_b64.is_empty() => {
                 return Err(SpaceError::Validation {
                     reason: "payload_b64 must not be empty".into(),
@@ -290,6 +303,13 @@ pub enum SpaceIpcResponse {
         /// State of the workspace on this host.
         state: WorkspaceLeaseState,
     },
+    /// Answer to [`SpaceIpcRequest::ListArtifacts`].
+    Artifacts {
+        /// The next files, whether or not they are published.
+        artifacts: Vec<ArtifactEntry>,
+        /// Whether there are files after the last one.
+        more: bool,
+    },
     /// Result of signing a VCS commit buffer.
     CommitSigned {
         /// OpenSSH `SSHSIG` PEM armor (`-----BEGIN SSH SIGNATURE-----...`).
@@ -338,6 +358,17 @@ impl SpaceIpcResponse {
                             "mlkem768_encaps_key_b64 must be {ML_KEM_768_EK_B64_LEN} chars"
                         ),
                     });
+                }
+            }
+            // Who asks for the next files names the last one, and would go on for ever.
+            Self::Artifacts { artifacts, more } if *more && artifacts.is_empty() => {
+                return Err(SpaceError::Validation {
+                    reason: "a listing that goes on must name a file".into(),
+                });
+            }
+            Self::Artifacts { artifacts, .. } => {
+                for entry in artifacts {
+                    validate_artifact_key(&entry.key)?;
                 }
             }
             Self::CommitSigned { sshsig_pem, .. } if sshsig_pem.is_empty() => {

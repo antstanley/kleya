@@ -749,13 +749,13 @@ pub enum SpaceScratchCommand {
 
 #[derive(Subcommand, Debug)]
 pub enum SpaceArtifactCommand {
-    /// Copy a local file into the Space's union-cas artifacts directory
+    /// Copy a local file into artifacts/, where it appears once it is complete
     Publish {
         /// Space handle
         name: String,
         /// Source file path on disk
         file: PathBuf,
-        /// Artifact key/path within the artifacts slice
+        /// Path within artifacts/, which may contain directories [default: basename of FILE]
         #[arg(long)]
         key: Option<String>,
     },

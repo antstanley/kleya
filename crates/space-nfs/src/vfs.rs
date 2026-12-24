@@ -1,6 +1,7 @@
 //! Virtual filesystem engine enforcing `kleya-space` four-slice rules, `CREATE3 EXCLUSIVE`
 //! idempotency, exact `wcc_data`, virtual `allowed_signers`, and cold-chunk hydration.
 
+mod artifacts;
 mod capture;
 mod claims;
 mod edit_times;
@@ -2185,12 +2186,9 @@ impl SpaceVfs {
                 .map_err(|err| (change_failed(&err), err_from, err_to))?;
         }
 
-        // Publishing via atomic RENAME3 into `artifacts/` marks the file read-only (`NFS3ERR_ROFS`).
-        if to_rel.starts_with("artifacts/") && moved_inode.ftype == FType3::Reg {
-            moved_inode.artifact_published = true;
-        }
         moved_inode.ctime_ns = now;
         tx.put_inode(&moved_inode)
+            .and_then(|()| Self::publish_moved(&mut tx, &moved_inode, &from_rel, &to_rel))
             .and_then(|()| self.note_moved_content(&mut tx, &moved_inode, &from_rel, &to_rel))
             .and_then(|()| self.commit_edit(tx, &[&from_rel, &to_rel]))
             .map_err(|err| (change_failed(&err), err_from, err_to))?;

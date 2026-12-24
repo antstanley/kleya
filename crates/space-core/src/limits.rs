@@ -319,6 +319,14 @@ pub const DISK_RESERVE_PERCENT: u64 = 5;
 /// Most free space that the cache leaves on its volume, in bytes (10 GiB).
 pub const DISK_RESERVE_BYTES_MAX: u64 = 10_737_418_240;
 
+/// Longest key of an artifact in bytes, which is the longest path that Linux takes.
+pub const ARTIFACT_KEY_BYTES_MAX: usize = 4_096;
+/// Entries of one answer with artifacts, in bytes of JSON (32 KiB).
+pub const ARTIFACT_PAGE_BYTES_MAX: usize = 32_768;
+/// Age from which a file that `kleya space artifact publish` has not finished is removed, in
+/// seconds since its last write (1 day).
+pub const ARTIFACT_STAGED_AGE_MAX_SECONDS: u64 = 86_400;
+
 /// Current Space local IPC protocol version.
 pub const IPC_VERSION_V1: u32 = 1;
 
@@ -372,6 +380,10 @@ const _: () = assert!(CLAIM_TIMEOUT_SECONDS < SHARED_POLL_SECONDS);
 const _: () = assert!(CLAIM_B64_MAX == CLAIM_BYTES_MAX.div_ceil(3) * 4);
 // Next to the content there are a grant and signatures.
 const _: () = assert!(2 * (CLAIM_B64_MAX as u64) < CLAIM_RECORD_BYTES_MAX);
+// The longest key fits on a page even if JSON needs six bytes for each of its own, and a page fits
+// into a frame that a Node forwards as Base64.
+const _: () = assert!(6 * ARTIFACT_KEY_BYTES_MAX + 1_024 <= ARTIFACT_PAGE_BYTES_MAX);
+const _: () = assert!((ARTIFACT_PAGE_BYTES_MAX + 1_024).div_ceil(3) * 4 < CONTROL_FRAME_BYTES_MAX);
 const _: () = assert!(LEASE_MARKS_MAX * LEASE_MARK_ENTRY_BYTES_MAX <= LEASE_MARKS_BYTES_MAX);
 const _: () = assert!(LOCAL_EXTENT_BYTES == SINGLE_CHUNK_BYTES_MAX);
 const _: () = assert!(FILE_BYTES_MAX.is_multiple_of(LOCAL_EXTENT_BYTES as u64));

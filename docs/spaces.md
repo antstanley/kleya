@@ -236,6 +236,18 @@ kleya space artifact list work --json
 kleya space artifact get work ci/pr-42/coverage.tar.zst ./coverage.tar.zst
 ```
 
+`publish` copies the file completely before it appears under its key. If the copy fails, the disk is full or you press Ctrl-C, the key keeps its earlier version. Publish to an existing key to replace it. A published file is read-only.
+
+You can also publish without `kleya`: write the file or a whole directory under another name, and rename it into place.
+
+```bash
+cd ~/space/work/artifacts
+cp -R ~/build/dist .tmp-v1.4
+mv .tmp-v1.4 v1.4
+```
+
+A file that you write directly to its final path is not published, because nobody can tell when it is complete. `list` leaves it out and says so on stderr.
+
 Files under `<mountpoint>/shared/` [stay on the host](#what-stays-on-a-host) that wrote them, except those in `shared/claims/`.
 
 ### Claiming tasks in `shared/claims/`

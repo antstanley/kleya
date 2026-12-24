@@ -12,6 +12,7 @@
 )]
 
 pub mod access;
+pub mod artifacts;
 pub mod authority;
 pub mod chunker;
 pub mod claims;
