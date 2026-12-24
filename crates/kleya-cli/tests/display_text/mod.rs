@@ -438,20 +438,24 @@ async fn what_a_space_reports_is_escaped_and_exact_in_json() {
     reported["hydration"] = hydration.clone();
     let (code, out, err) = host.ask_space(reported.clone(), &args[..3]).await;
     let lines: Vec<&str> = out.lines().collect();
-    assert_eq!((code, lines.len()), (0, 4), "{err}");
+    // After the lines for the Space and its workspace.
+    let [_, _, from_peer, from_s3, cache] = lines[..] else {
+        panic!("{code}: {out}{err}");
+    };
+    assert_eq!(code, 0);
     let peer = "ab".repeat(32);
     let expected = format!(
         "source={peer} site=aws strategy=fallback inflight=1 hits=12 misses=3 failures=4 \
          hedge_wins=5 p50_ms=20 p95_ms=90"
     );
-    assert_eq!(lines[1], expected);
+    assert_eq!(from_peer, expected);
     assert!(
-        lines[2].starts_with("source=s3 site=- strategy=adaptive "),
+        from_s3.starts_with("source=s3 site=- strategy=adaptive "),
         "{out}"
     );
-    assert!(lines[2].ends_with(" p50_ms=- p95_ms=-"), "{out}");
+    assert!(from_s3.ends_with(" p50_ms=- p95_ms=-"), "{out}");
     assert_eq!(
-        lines[3],
+        cache,
         "site=home policy_blocked_reads=6 cache_used_bytes=7 cache_limit_bytes=8 \
          cache_evicted_chunks=9 cache_uncached_chunks=10"
     );
