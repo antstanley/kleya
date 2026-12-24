@@ -708,14 +708,27 @@ mod tests {
             self
         }
 
-        fn with(&self, ancestry: &Ancestry, merge: fn(&RefMergeInput<'_>) -> RefMerge) -> RefMerge {
+        fn bases(&self) -> RefBases {
             let mut bases = RefBases::default();
             for (name, value) in &self.base {
                 bases.values.applied(name, Some(value));
             }
+            bases
+        }
+
+        fn with(&self, ancestry: &Ancestry, merge: fn(&RefMergeInput<'_>) -> RefMerge) -> RefMerge {
+            self.with_bases(&self.bases(), ancestry, merge)
+        }
+
+        fn with_bases(
+            &self,
+            bases: &RefBases,
+            ancestry: &Ancestry,
+            merge: fn(&RefMergeInput<'_>) -> RefMerge,
+        ) -> RefMerge {
             merge(&RefMergeInput {
                 endpoint: &IrohEndpointId::from_bytes([0xa1; 32]),
-                bases: &bases,
+                bases,
                 local: &self.local,
                 stored: &self.stored,
                 skipped: &self.skipped,
@@ -941,6 +954,22 @@ mod tests {
         let merge = Case::new(&[], &[(main, 3), ("refs/tags/v1", 1)], &[]).limited();
         assert_eq!(merge.kept, [name(main), name("refs/tags/v1")].into());
         assert!(!merge.publishes() && merge.changes.is_empty());
+    }
+
+    #[test]
+    fn a_publication_that_took_effect_counts_once_that_is_known() {
+        let topic = "refs/heads/topic";
+        let first = Case::new(&[], &[(topic, 1)], &[]);
+        let (root, mut bases) = (Blake3Digest::hash(b"root"), first.bases());
+        bases.sending(root, &first.merged());
+        // Another host has deleted the branch since, so that nothing is in the store.
+        let of = |bases: &RefBases| first.with_bases(bases, &ancestry(), merge_refs);
+        assert!(of(&bases).publishes(), "it may never have been stored");
+        bases.settle(&|snapshot| Some(*snapshot == root));
+        let merge = of(&bases);
+        assert!(!merge.publishes(), "the deletion stands");
+        assert_eq!(merge.changes.len(), 1);
+        assert_eq!(merge.changes[0].to, None);
     }
 
     #[test]
