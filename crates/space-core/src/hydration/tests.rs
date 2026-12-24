@@ -9,8 +9,9 @@ use crate::{
     limits::{
         HEDGE_ALLOWANCE, HEDGE_BUDGET_PERCENT, HEDGE_DELAY_DEFAULT_MS, HEDGE_DELAY_MAX_MS,
         HEDGE_DELAY_MIN_MS, HEDGE_WINDOW_FLIGHTS, HYDRATION_COOLDOWN_SECONDS,
-        HYDRATION_EXPLORE_INTERVAL, HYDRATION_FAILURES_MAX, HYDRATION_SAMPLES_MAX,
-        HYDRATION_SAMPLES_MIN, HYDRATION_SAMPLE_TTL_SECONDS, HYDRATION_SOURCE_CONCURRENCY_DEFAULT,
+        HYDRATION_EXPLORE_INTERVAL, HYDRATION_EXPLORE_INTERVAL_UNKNOWN, HYDRATION_FAILURES_MAX,
+        HYDRATION_SAMPLES_MAX, HYDRATION_SAMPLES_MIN, HYDRATION_SAMPLE_TTL_SECONDS,
+        HYDRATION_SOURCE_CONCURRENCY_DEFAULT,
     },
     model::{
         ChunkSourceId, HydrationPolicy, HydrationRule, HydrationSourceStatus, HydrationStrategy,
@@ -400,6 +401,81 @@ fn a_full_source_is_skipped_and_a_full_class_is_waited_for() {
     assert_eq!(late.next(ms(4), &mut at, true), Step::Ask(A));
 }
 
+/// A selector in which a source that takes 100 ms has two places, and none is free. The other
+/// source takes `other`, or nobody knows how long.
+fn full(other: Option<u64>) -> Selector {
+    let rules = [(A, HydrationStrategy::Adaptive, Some(2))];
+    let mut at = selector(&[A, B], &rules);
+    teach(&mut at, ms(0), A, 8, hit(100));
+    if let Some(millis) = other {
+        teach(&mut at, ms(0), B, 8, hit(millis));
+    }
+    at.begin(&A);
+    at.begin(&A);
+    at
+}
+
+#[test]
+fn a_full_source_is_waited_for_unless_another_one_is_likely_to_answer_sooner() {
+    // A place is free after 50 ms on average, and the chunk comes 100 ms later.
+    let due = Step::Wait(Some(ms(100)));
+    for (other, expected) in [(149, Step::Ask(B)), (150, Step::Ask(B)), (151, due)] {
+        let mut at = full(Some(other));
+        let mut flight = FlightPlan::new(&mut at, true);
+        assert_eq!(flight.next(ms(0), &mut at, true), expected, "{other}");
+    }
+    // One that waits already makes the way longer.
+    let mut at = full(Some(200));
+    let mut first = FlightPlan::new(&mut at, true);
+    assert_eq!(first.next(ms(0), &mut at, true), due);
+    let mut second = FlightPlan::new(&mut at, true);
+    assert_eq!(second.next(ms(0), &mut at, true), Step::Ask(B));
+}
+
+#[test]
+fn a_read_waits_for_a_place_no_longer_than_for_an_answer() {
+    let mut at = full(None);
+    let mut read = FlightPlan::new(&mut at, true);
+    let due = Step::Wait(Some(ms(100)));
+    assert_eq!(read.next(ms(0), &mut at, true), due);
+    assert_eq!(read.next(ms(99), &mut at, true), due);
+    assert_eq!(read.next(ms(100), &mut at, true), Step::Ask(B));
+    assert_eq!(at.budget.spent(), 0);
+    // Nobody waits for a prefetch, until a read joins it.
+    let mut prefetch = FlightPlan::new(&mut at, false);
+    assert_eq!(prefetch.next(ms(0), &mut at, true), Step::Wait(None));
+    assert_eq!(prefetch.next(ms(9_000), &mut at, true), Step::Wait(None));
+    prefetch.raise(ms(9_000), &mut at);
+    let due = Step::Wait(Some(ms(9_100)));
+    assert_eq!(prefetch.next(ms(9_000), &mut at, true), due);
+    at.end(ms(9_050), &A, None);
+    assert_eq!(prefetch.next(ms(9_050), &mut at, true), Step::Ask(A));
+}
+
+#[test]
+fn after_a_failed_peer_s3_is_next_if_it_is_known_to_have_the_chunk() {
+    for (answer, in_index, expected) in [
+        (Answer::TimedOut, true, S3),
+        (Answer::Failed, true, S3),
+        (Answer::TimedOut, false, B),
+        (Answer::Missing, true, B),
+    ] {
+        let mut at = selector(&[A, B, C, S3], &[]);
+        let mut flight = FlightPlan::new(&mut at, false);
+        assert_eq!(flight.next(ms(0), &mut at, in_index), Step::Ask(A));
+        flight.answered(ms(5_000), &mut at, A, answer);
+        let next = flight.next(ms(5_000), &mut at, in_index);
+        assert_eq!(next, Step::Ask(expected), "{answer:?} {in_index}");
+    }
+    // The rules come first.
+    let rules = [(S3, HydrationStrategy::Fallback, None)];
+    let mut at = selector(&[A, B, S3], &rules);
+    let mut flight = FlightPlan::new(&mut at, true);
+    assert_eq!(flight.next(ms(0), &mut at, true), Step::Ask(A));
+    flight.answered(ms(5), &mut at, A, Answer::Failed);
+    assert_eq!(flight.next(ms(5), &mut at, true), Step::Ask(B));
+}
+
 #[test]
 fn a_timeout_halves_the_places_of_a_source_and_a_hit_adds_one() {
     let mut at = selector(&[A], &[]);
@@ -441,37 +517,84 @@ fn a_timeout_halves_the_places_of_a_source_and_a_hit_adds_one() {
     }
 }
 
+/// The sources that the next `count` prefetch flights try out, each of which answers at once.
+fn probes(at: &mut Selector, count: u64, in_index: bool) -> Vec<Option<ChunkSourceId>> {
+    let probe = |_| {
+        let id = at.probe(ms(0), in_index)?;
+        at.probed(ms(0), &id, ms(50), Some(Answer::Chunk));
+        Some(id)
+    };
+    (0..count).map(probe).collect()
+}
+
 #[test]
-fn one_in_sixteen_prefetch_flights_tries_the_least_known_source() {
-    let rules = [(C, HydrationStrategy::Fallback, None)];
-    let mut at = selector(&[A, B, C, S3], &rules);
-    teach(&mut at, ms(0), A, 20, hit(5));
-    teach(&mut at, ms(0), B, 10, hit(50));
-    teach(&mut at, ms(0), S3, 9, hit(40));
-    let mut asked = Vec::new();
-    for _ in 0..2 * HYDRATION_EXPLORE_INTERVAL {
-        let mut flight = FlightPlan::new(&mut at, false);
-        let Step::Ask(source) = flight.next(ms(0), &mut at, true) else {
-            panic!("there are places")
-        };
-        asked.push(source);
-        flight.close(ms(0), &mut at);
+fn some_prefetch_flights_also_try_out_the_least_known_source() {
+    let rules = [
+        (C, HydrationStrategy::Fallback, None),
+        (peer(4), HydrationStrategy::Never, None),
+    ];
+    let mut at = selector(&[A, B, C, peer(4), S3], &rules);
+    teach(&mut at, ms(0), A, 8, hit(5));
+    teach(&mut at, ms(0), B, 9, hit(50));
+    teach(&mut at, ms(0), S3, 8, hit(40));
+    let tried = probes(&mut at, 3 * HYDRATION_EXPLORE_INTERVAL, true);
+    // The best source needs no trial, and the others take turns.
+    let due = HYDRATION_EXPLORE_INTERVAL;
+    for (number, tried) in (1..).zip(tried) {
+        let expected = (number % due == 0).then_some(if number == 2 * due { B } else { S3 });
+        assert_eq!(tried, expected, "{number}");
     }
-    let interval = usize::try_from(HYDRATION_EXPLORE_INTERVAL).unwrap();
-    for (index, source) in asked.iter().enumerate() {
-        let expected = if (index + 1) % interval == 0 { S3 } else { A };
-        assert_eq!(*source, expected, "{index}");
-    }
-    // With equal knowledge it is the one that reads use least.
-    teach(&mut at, ms(0), B, 64, hit(50));
-    teach(&mut at, ms(0), S3, 64, hit(40));
-    teach(&mut at, ms(0), A, 64, hit(5));
-    let ranked = rank(&at, ms(0));
-    assert_eq!(at.least_known(ms(0), &ranked[..3]), Some(B));
-    // Reads never explore.
-    for _ in 0..40 {
-        let mut flight = FlightPlan::new(&mut at, true);
-        assert_eq!(flight.next(ms(0), &mut at, true), Step::Ask(A));
+    assert_eq!((report(&at, S3).hits, report(&at, B).hits), (10, 10));
+    // As long as nobody knows where S3 has the chunk, it cannot be tried out.
+    let tried = probes(&mut at, 2 * HYDRATION_EXPLORE_INTERVAL, false);
+    assert_eq!(tried.into_iter().flatten().collect::<Vec<_>>(), [B, B]);
+}
+
+#[test]
+fn a_source_without_enough_outcomes_is_tried_out_more_often() {
+    let mut at = selector(&[A, S3], &[]);
+    let enough = HYDRATION_SAMPLES_MIN as u64;
+    let tried = probes(&mut at, enough * HYDRATION_EXPLORE_INTERVAL_UNKNOWN, true);
+    // Without any outcome the peer is the one that flights ask.
+    assert_eq!(tried.into_iter().flatten().count() as u64, enough);
+    assert_eq!(report(&at, S3).latency_p50_ms, Some(50));
+    // S3 is the best now, and the peer is the one that nothing is known about.
+    let tried = probes(&mut at, HYDRATION_EXPLORE_INTERVAL_UNKNOWN, true);
+    assert_eq!(tried.last(), Some(&Some(A)));
+    let mut only = selector(&[S3], &[]);
+    let tried = probes(&mut only, 2 * HYDRATION_EXPLORE_INTERVAL, true);
+    assert!(tried.into_iter().flatten().next().is_none());
+}
+
+#[test]
+fn each_source_is_tried_out_with_one_chunk_at_a_time_and_within_its_places() {
+    let rules = [(S3, HydrationStrategy::Adaptive, Some(1))];
+    let mut at = selector(&[A, S3], &rules);
+    let next = |at: &mut Selector| {
+        let mut probes = (0..HYDRATION_EXPLORE_INTERVAL_UNKNOWN).map(|_| at.probe(ms(0), true));
+        probes.find_map(|probe| probe)
+    };
+    assert_eq!(next(&mut at), Some(S3));
+    assert_eq!((next(&mut at), report(&at, S3).inflight), (None, 1));
+    // One that was given up has no outcome.
+    at.probed(ms(9), &S3, ms(9), None);
+    let seen = report(&at, S3);
+    assert_eq!((seen.inflight, seen.hits, seen.failures), (0, 0, 0));
+    at.begin(&S3);
+    assert_eq!(next(&mut at), None);
+    at.end(ms(9), &S3, None);
+    assert_eq!(next(&mut at), Some(S3));
+    at.probed(ms(9), &S3, ms(9), Some(Answer::TimedOut));
+    assert_eq!(report(&at, S3).failures, 1);
+}
+
+#[test]
+fn reads_and_prefetch_ask_the_best_source_and_never_try_one_out() {
+    let mut at = selector(&[A, S3], &[]);
+    teach(&mut at, ms(0), S3, 8, hit(5));
+    for number in 0..4 * HYDRATION_EXPLORE_INTERVAL {
+        let mut flight = FlightPlan::new(&mut at, number % 2 == 0);
+        assert_eq!(flight.next(ms(0), &mut at, true), Step::Ask(S3));
         flight.close(ms(0), &mut at);
     }
 }

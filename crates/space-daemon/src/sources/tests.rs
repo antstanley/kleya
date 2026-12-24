@@ -519,3 +519,12 @@ async fn taking_the_access_away_ends_every_wait_and_indexes_nothing_more() {
     assert!(s3.index.is_empty());
     assert!(!s3.discovery.may_still_find(&Blake3Digest::hash(b"late")));
 }
+
+#[tokio::test]
+async fn without_store_access_a_chunk_does_not_count_as_missing() {
+    let dir = tempfile::tempdir().unwrap();
+    let (digest, intent) = (Blake3Digest::hash(b"chunk"), FetchIntent::foreground());
+    let fetched = hydrator(dir.path()).fetch_chunk(&digest, &intent).await;
+    let err = fetched.unwrap_err();
+    assert!(!crate::packlets::is_unusable(&err), "{err}");
+}

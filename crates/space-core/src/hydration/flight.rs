@@ -68,6 +68,8 @@ pub struct FlightPlan {
     patient_until: Option<Duration>,
     turn: Turn,
     is_foreground: bool,
+    /// Whether a peer has failed or not answered in time.
+    peer_has_failed: bool,
     is_locating: bool,
     s3_losses: u32,
 }
@@ -87,6 +89,7 @@ impl FlightPlan {
             patient_until: None,
             turn: selector.next_turn(!is_foreground),
             is_foreground,
+            peer_has_failed: false,
             is_locating: false,
             s3_losses: 0,
         }
@@ -142,6 +145,11 @@ impl FlightPlan {
     fn acceptable(&self, now: Duration, selector: &Selector, in_index: bool) -> Vec<ChunkSourceId> {
         let mut known = self.candidates(selector);
         known.retain(|id| in_index || *id != ChunkSourceId::S3);
+        // Peers often hang together, when the network between the hosts does, and a few attempts
+        // take all the time that a cold read has.
+        if self.peer_has_failed && known.contains(&ChunkSourceId::S3) {
+            return vec![ChunkSourceId::S3];
+        }
         let mut ranked = selector.rank(now, &known);
         let is_late = self.patient_until.is_some_and(|until| now >= until);
         if let (Some(best), true) = (ranked.first().copied(), self.running.is_empty() && !is_late) {
@@ -188,12 +196,15 @@ impl FlightPlan {
             assert!(self.left.is_empty() && !self.is_locating);
             return Step::End;
         }
+        let is_unknown = !in_index && candidates.contains(&ChunkSourceId::S3);
         let wanted = self.acceptable(now, selector, in_index);
-        if let (true, None, Some(best)) = (self.is_foreground, self.patient_until, wanted.first()) {
+        let known = candidates.len() - usize::from(is_unknown);
+        let is_choosy = self.is_foreground && wanted.len() < known;
+        if let (true, None, Some(best)) = (is_choosy, self.patient_until, wanted.first()) {
             self.patient_until = Some(now + selector.hedge_delay(now, best));
         }
         selector.wait_at(self.turn, wanted.into_iter().collect());
-        if !in_index && candidates.contains(&ChunkSourceId::S3) && !self.is_locating {
+        if is_unknown && !self.is_locating {
             self.is_locating = true;
             return Step::Locate;
         }
@@ -259,6 +270,8 @@ impl FlightPlan {
                 }
             }
         };
+        self.peer_has_failed |=
+            source != ChunkSourceId::S3 && matches!(answer, Answer::Failed | Answer::TimedOut);
         selector.end(now, &source, outcome);
         match answer {
             Answer::TimedOut => selector.slow_down(&source),

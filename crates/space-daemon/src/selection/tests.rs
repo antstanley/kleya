@@ -2,8 +2,10 @@
 
 use super::*;
 use space_core::{
-    limits::{HEDGE_DELAY_DEFAULT_MS, HYDRATION_ATTEMPT_TIMEOUT_MS},
-    model::{HydrationRule, HydrationStrategy, IrohEndpointId},
+    limits::{
+        HEDGE_DELAY_DEFAULT_MS, HYDRATION_ATTEMPT_TIMEOUT_MS, HYDRATION_EXPLORE_INTERVAL_UNKNOWN,
+    },
+    model::{HydrationRule, HydrationStrategy, IrohEndpointId, KeyId},
 };
 use std::{
     collections::VecDeque,
@@ -193,15 +195,16 @@ async fn a_second_source_answers_for_one_that_hangs_and_the_loser_is_cancelled()
 #[tokio::test(start_paused = true)]
 async fn failures_and_wrong_bytes_go_on_to_the_next_source_and_are_reported() {
     let wrong = || Reply::Chunk(b"something else".to_vec());
-    let first = Scripted::new([(1, Err(broken())), (1, Err(broken()))]);
-    let second = Scripted::new([(1, Ok(wrong())), (1, Ok(wrong()))]);
+    let first = Scripted::new([(1, Ok(wrong())), (1, Ok(wrong()))]);
+    let second = Scripted::new([(1, Err(broken()))]);
     let third = Scripted::new([(1, Ok(chunk())), (1, Ok(Reply::Missing))]);
     let bench = Bench::new(&[(peer(1), &first), (peer(2), &second), (S3, &third)]);
     assert_eq!(bench.read().await.unwrap().unwrap(), CHUNK);
-    assert_eq!(bench.status(peer(2)).failures, 1);
+    assert_eq!(bench.status(peer(1)).failures, 1);
     // One that failed may have the chunk, so it is not missing.
     let failed = bench.read().await.unwrap_err();
     assert!(failed.to_string().contains("something else"), "{failed}");
+    assert_eq!((first.asked(), second.asked(), third.asked()), (2, 1, 2));
     let empty = Scripted::new([(1, Ok(Reply::Missing))]);
     assert_eq!(Bench::new(&[(S3, &empty)]).read().await.unwrap(), None);
     assert_eq!(Bench::new(&[]).read().await.unwrap(), None);
@@ -337,7 +340,9 @@ async fn reads_that_fail_beside_an_excluded_source_are_counted() {
     let empty = Scripted::new([(1, Ok(Reply::Missing))]);
     let rules = [(peer(1), HydrationStrategy::Never, None)];
     let bench = Bench::with_rules(&[(peer(1), &excluded), (S3, &empty)], &rules);
-    assert_eq!(bench.read().await.unwrap(), None);
+    // The excluded one may have it, so it is not missing.
+    let failed = bench.read().await.unwrap_err();
+    assert!(failed.to_string().contains("rules exclude"), "{failed}");
     assert_eq!(excluded.asked(), 0);
     bench.selection.read_failed(&Blake3Digest::hash(CHUNK));
     let (site, sources, blocked) = bench.selection.status();
@@ -346,4 +351,85 @@ async fn reads_that_fail_beside_an_excluded_source_are_counted() {
     let open = Bench::new(&[(S3, &empty)]);
     open.selection.read_failed(&Blake3Digest::hash(CHUNK));
     assert_eq!(open.selection.status().2, 0);
+}
+
+/// A flush gives up content that is damaged. It must not if the chunk may be elsewhere.
+#[tokio::test(start_paused = true)]
+async fn damage_is_reported_only_if_nothing_else_is_open() {
+    let damaged = || {
+        Err(SpaceError::Crypto {
+            reason: "damaged".into(),
+        })
+    };
+    let no_key = || {
+        Err(SpaceError::UnknownKeyId {
+            key_id: KeyId::FIRST,
+        })
+    };
+    let never = 2 * HYDRATION_ATTEMPT_TIMEOUT_MS;
+    for (first, second, expected) in [
+        ((1, damaged()), (1, damaged()), "damaged"),
+        ((1, damaged()), (1, Ok(Reply::Missing)), "damaged"),
+        ((1, damaged()), (1, no_key()), "no key is known"),
+        ((1, no_key()), (1, damaged()), "no key is known"),
+        ((1, damaged()), (never, Ok(chunk())), "took too long"),
+        ((never, Ok(chunk())), (1, damaged()), "took too long"),
+    ] {
+        let (first, second) = (Scripted::new([first]), Scripted::new([second]));
+        let bench = Bench::new(&[(peer(1), &first), (S3, &second)]);
+        let err = bench.read().await.unwrap_err();
+        assert!(err.to_string().contains(expected), "{expected}: {err}");
+        assert_eq!(is_unusable(&err), expected == "damaged");
+        assert_eq!((first.asked(), second.asked()), (1, 1));
+    }
+    let (damaged, empty) = (Scripted::new([(1, damaged())]), Scripted::new([]));
+    let rules = [(peer(1), HydrationStrategy::Never, None)];
+    let bench = Bench::with_rules(&[(peer(1), &empty), (S3, &damaged)], &rules);
+    assert!(!is_unusable(&bench.read().await.unwrap_err()));
+}
+
+/// As when a relay or a tunnel between the hosts fails, and the bucket can be reached.
+#[tokio::test(start_paused = true)]
+async fn peers_that_hang_together_leave_time_for_s3() {
+    let hanging: Vec<_> = (1..=64).map(|_| Scripted::new([])).collect();
+    let store = Scripted::new([(1, Ok(chunk())), (1, Ok(chunk()))]);
+    let mut sources: Vec<_> = (1..=64).map(peer).zip(&hanging).collect();
+    sources.push((S3, &store));
+    for intent in [FetchIntent::prefetch(), FetchIntent::foreground()] {
+        let bench = Bench::new(&sources);
+        let started = Instant::now();
+        assert_eq!(bench.fetch(&intent).await.unwrap().unwrap(), CHUNK);
+        assert_eq!(started.elapsed(), ms(HYDRATION_ATTEMPT_TIMEOUT_MS + 1));
+    }
+    // One for the prefetch. The read has asked a second one after the hedge delay.
+    assert_eq!(hanging.iter().map(|peer| peer.asked()).sum::<usize>(), 3);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_source_is_tried_out_beside_a_prefetch_that_does_not_wait_for_it() {
+    let interval = usize::try_from(HYDRATION_EXPLORE_INTERVAL_UNKNOWN).unwrap();
+    let quick = Scripted::new((0..4 * interval).map(|_| (10, Ok(chunk()))));
+    let slow = Scripted::new([(300, Ok(chunk()))]);
+    let bench = Bench::new(&[(peer(1), &quick), (S3, &slow)]);
+    for number in 1..=3 * interval {
+        let started = Instant::now();
+        let read = bench.fetch(&FetchIntent::prefetch()).await;
+        assert_eq!(read.unwrap().unwrap(), CHUNK);
+        assert_eq!(started.elapsed(), ms(10));
+        // The next ones are due while the first still runs.
+        assert_eq!(slow.asked(), usize::from(number >= interval));
+    }
+    sleep(ms(300)).await;
+    let tried = bench.status(S3);
+    assert_eq!((tried.hits, tried.hedge_wins, tried.inflight), (1, 0, 0));
+    // It never answers from here on. The attempt ends when its access is taken away.
+    for _ in 0..interval {
+        bench.fetch(&FetchIntent::prefetch()).await.unwrap();
+    }
+    sleep(ms(1)).await;
+    assert_eq!((slow.asked(), slow.running()), (2, 1));
+    bench.selection.stop_probes();
+    sleep(ms(1)).await;
+    assert_eq!((slow.running(), bench.status(S3).inflight), (0, 0));
+    assert_eq!(bench.status(S3).failures, 0);
 }

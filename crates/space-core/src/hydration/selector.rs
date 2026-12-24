@@ -337,13 +337,19 @@ impl Selector {
         }
     }
 
-    /// Note that a read has failed for good. Returns the connected sources that were not asked
-    /// because of the rules, and counts the read if there are any.
-    pub fn read_failed(&mut self) -> Vec<ChunkSourceId> {
+    /// The connected sources that are never asked because of the rules.
+    #[must_use]
+    pub fn excluded(&self) -> Vec<ChunkSourceId> {
         let excluded = self.sources.iter().filter(|(_, state)| {
             state.connected && state.used.strategy == HydrationStrategy::Never
         });
-        let excluded: Vec<ChunkSourceId> = excluded.map(|(id, _)| *id).collect();
+        excluded.map(|(id, _)| *id).collect()
+    }
+
+    /// Note that a read has failed for good. Returns the sources that the rules exclude, and
+    /// counts the read if there are any.
+    pub fn read_failed(&mut self) -> Vec<ChunkSourceId> {
+        let excluded = self.excluded();
         self.policy_blocked_reads += u64::from(!excluded.is_empty());
         excluded
     }

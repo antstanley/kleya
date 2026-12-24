@@ -148,8 +148,8 @@ impl Selection {
 
     /// Ask `sources` for `digest` until one delivers it.
     ///
-    /// `Ok(None)` says that none has it, and an error that one that may have it failed. Dropping
-    /// the future ends every attempt.
+    /// `Ok(None)` says that none has it. An error says that one that may have it failed, or is
+    /// not asked because of the rules. Dropping the future ends every attempt.
     pub async fn fetch(
         &self,
         sources: &Sources,
@@ -404,6 +404,11 @@ impl Flight<'_> {
         let gone = || failure("the packlets that held the chunk are gone");
         let failed = self.failed.take();
         let failed = failed.or_else(|| self.packlet_gone.then(gone));
+        let is_open = failed.as_ref().is_some_and(|err| !is_unusable(err));
+        if !is_open && !self.selection.selector().excluded().is_empty() {
+            let reason = "no source has the chunk, and hydration rules exclude another one";
+            return Err(failure(reason));
+        }
         failed.map_or(Ok(None), Err)
     }
 
