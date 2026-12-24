@@ -481,3 +481,37 @@ fn everyone_looks_for_a_store_in_the_same_place() {
     std::fs::write(record, "{}").unwrap();
     assert!(is_found(state.path()));
 }
+
+/// The bucket has these edits, but only this store can show them.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_quarantine_stays_on_the_host_until_it_is_discarded() {
+    let (node, other_node) = (Node::new().await, Node::new().await);
+    let (t, daemon) = mounted(0xDE, &node).await;
+    t.write(&daemon, "edit.txt", b"1").await;
+    let epoch = t.stored_lease().await.1.epoch;
+    let other = t.start(&other_node).await;
+    assert_eq!(t.attach_ws(&other, true).await, SpaceIpcResponse::Ok);
+    assert!(daemon.daemon().flush_workspace(&t.ws).await.is_err());
+
+    let edit = format!("ws/.quarantine/{}@epoch-{epoch}/edit.txt", t.ws);
+    let left = kept(send(&daemon, &unmount(PLAIN)).await).unwrap();
+    assert!(unflushed(&left).is_empty(), "{left:?}");
+    assert_eq!(left.unpublished_areas, [UnpublishedArea::Quarantine]);
+    assert!(daemon.wait().await.unwrap().is_some());
+    assert_eq!(flushed(&node), Some(true));
+
+    // Also if the workspace is taken back, and by every other way to end.
+    let daemon = t.start(&node).await;
+    assert_eq!(read(&daemon, &edit).await.unwrap(), b"1");
+    assert_eq!(t.attach_ws(&daemon, true).await, SpaceIpcResponse::Ok);
+    assert!(daemon.shutdown().await.unwrap().is_some());
+    let daemon = t.start(&node).await;
+    assert_eq!(read(&daemon, &edit).await.unwrap(), b"1");
+
+    assert_eq!(kept(send(&daemon, &unmount(DISCARD)).await), None);
+    assert_eq!(daemon.wait().await.unwrap(), None);
+    assert!(!node.store_dir().exists());
+    other.shutdown().await.unwrap();
+    other_node.kleyad.stop().await;
+    node.kleyad.stop().await;
+}

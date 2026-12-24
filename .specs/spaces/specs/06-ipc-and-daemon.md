@@ -44,7 +44,7 @@ kleya space daemon stop <name> [--force]
 
 `kleya space init` persists `SpaceConfig` atomically at `~/.config/kleya/spaces/<name>.json` (`0600`, overridable via `KLEYA_SPACES_DIR`; a command that reads it refuses a file whose `space_name` is not `<name>` with `ConfigInvalid`), stores `KeyEnvelope` in the selected `--key-store` (default `file` at `~/.config/kleya/spaces/<name>.key`), and publishes the initial `manifest.sealed` via `kleya-spaced worker` when `kleya-spaced` is installed in `capabilities.bin_dir`. `kleya space mount` defaults `--mountpoint` to `~/space/<name>`.
 
-**What an unmount keeps.** `--offline` and `--force` change how a Space is unmounted, never whether edits are kept. When a local store is [retained](05-loopback-nfs-and-recovery.md#retained-local-store), `unmount` says so on stderr, names the unflushed workspaces and unpublished areas, and exits `0`. A plain `unmount` still fails, and changes nothing more, when a flush cannot be confirmed.
+**What an unmount keeps.** `--offline` and `--force` change how a Space is unmounted, never whether edits are kept. When a local store is [retained](05-loopback-nfs-and-recovery.md#retained-local-store), `unmount` says so on stderr, names the unflushed workspaces, unpublished areas and edits in quarantine, and exits `0`. A plain `unmount` still fails, and changes nothing more, when a flush cannot be confirmed.
 
 **`--discard`** deletes the store even if something in it is not stored. An attached Space goes through the usual teardown first: the flush is tried unless `--offline` is given, a failed flush does not stop the command, and a busy mountpoint still does without `--force`. The command first asks for confirmation, naming the Space and what would be lost, or saying that the contents cannot be listed if the daemon does not run or has no key for the store. The question defaults to no; declining, or having no terminal without `--yes`, exits `10` and changes nothing. `--discard` also deletes a store left by an earlier run, for which `kleya` starts the daemon if necessary. Without a running daemon and a store it exits `3`. It is the only option that deletes a store, and `kleya terminate` never sends it.
 
@@ -60,7 +60,7 @@ kleya space daemon stop <name> [--force]
 | `fenced` | Another host has taken the workspace, and every edit made here is in quarantine. It stays `fenced` until it is attached again |
 | `suspended` | Edits wait for a grant |
 
-It also lists the unpublished areas. If the Space is not attached, it reports a retained store and, from `store.json`, whether that may hold unflushed edits. This needs no running daemon.
+It also lists the unpublished areas, and `ws/.quarantine/` if edits are in quarantine. If the Space is not attached, it reports a retained store and, from `store.json`, whether that may hold unflushed edits. This needs no running daemon.
 
 ---
 

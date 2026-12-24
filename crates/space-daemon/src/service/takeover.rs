@@ -15,10 +15,13 @@ use super::{
 };
 use crate::snapshot_sync::load_snapshot;
 use space_core::{
-    authority::AcceptedLease, crypto::AttachSubkeys, leases::CurrentLease, model::WorkspaceName,
+    authority::AcceptedLease,
+    crypto::AttachSubkeys,
+    leases::CurrentLease,
+    model::{UnpublishedArea, WorkspaceName},
     Result, SpaceError,
 };
-use space_nfs::{crash_point, Staged};
+use space_nfs::{crash_point, storage::EditMark, Staged};
 use std::collections::BTreeSet;
 use tracing::{info, warn};
 
@@ -318,7 +321,12 @@ impl AttachedSpace {
             self.vfs
                 .quarantine_workspace(workspace, &name, winner.ok(), |tx| {
                     put_carry(tx, workspace, &BTreeSet::new())?;
-                    tx.update_edits(|edits| edits.forget(workspace))?;
+                    tx.update_edits(|edits| {
+                        let is_forgotten = edits.forget(workspace);
+                        // Only this host can show them, so the store has to be kept.
+                        let area = EditMark::Area(UnpublishedArea::Quarantine);
+                        edits.mark(&area) || is_forgotten
+                    })?;
                     record.put(tx)
                 })
         });

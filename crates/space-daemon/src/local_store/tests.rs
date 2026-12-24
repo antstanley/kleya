@@ -9,6 +9,7 @@ use space_nfs::{
 };
 use std::{
     collections::BTreeMap,
+    os::unix::fs::PermissionsExt,
     process::{Command, Stdio},
 };
 
@@ -208,6 +209,34 @@ fn a_damaged_database_is_left_as_it_is() {
     assert!(dir.has_store());
     dir.delete().unwrap();
     assert!(open(&dir).is_new);
+}
+
+/// Edits are deleted with the whole store or not at all, and what is left is no store.
+#[test]
+fn a_store_that_cannot_be_deleted_says_so() {
+    if nix::unistd::geteuid().is_root() {
+        return;
+    }
+    let state = tempfile::tempdir().unwrap();
+    let dir = dir_in(state.path());
+    use_store(&open(&dir).local);
+    let upper = dir.path().join("upper");
+    fs::write(upper.join("extent"), b"edit").unwrap();
+    let allow = |path: &Path, mode| {
+        fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap();
+    };
+    allow(dir.path(), 0o500);
+    assert!(dir.delete().is_err());
+    assert!(dir.has_store() && upper.join("extent").exists());
+
+    allow(dir.path(), 0o700);
+    allow(&upper, 0o500);
+    assert!(dir.delete().is_err());
+    assert!(!dir.has_store() && upper.exists());
+
+    allow(&upper, 0o700);
+    assert!(open(&dir).is_new);
+    assert!(!upper.join("extent").exists());
 }
 
 #[test]

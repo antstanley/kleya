@@ -1015,7 +1015,7 @@
         }
       }
     },
-    "UnpublishedArea": { "enum": ["repo", "artifacts", "shared"] },
+    "UnpublishedArea": { "enum": ["repo", "artifacts", "shared", "quarantine"] },
     "WorkspaceDurability": {
       "type": "object",
       "additionalProperties": false,
@@ -1036,7 +1036,7 @@
       }
     },
     "DurabilityStatus": {
-      "description": "What of a Space exists on one host only.",
+      "description": "What of a Space can be read on one host only.",
       "type": "object",
       "additionalProperties": false,
       "required": ["workspaces", "unpublished_areas"],

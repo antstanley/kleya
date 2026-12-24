@@ -206,7 +206,7 @@ When fenced, `kleya-spaced` switches the workspace read-only (`ROFS`), stores yo
    diff -ru ~/space/<SPACE>/ws/<WS>/ ~/space/<SPACE>/ws/.quarantine/<WS>@epoch-<N>/
    cp ~/space/<SPACE>/ws/.quarantine/<WS>@epoch-<N>/path/to/file ~/space/<SPACE>/ws/<WS>/path/to/file
    ```
-4. **Verify commits & clean up:** Commit your recovered changes in the active workspace (`jj status` / `git status`). If you expect frequent brief disconnects while editing alone, mount or attach with `--lease-mode optimistic`.
+4. **Verify commits & clean up:** Commit your recovered changes in the active workspace (`jj status` / `git status`). The quarantine is read-only and stays until you delete the local store. Once you have rescued your edits and pushed your commits, `kleya space unmount <SPACE> --discard` does that. If you expect frequent brief disconnects while editing alone, mount or attach with `--lease-mode optimistic`.
 
 ## Refused Space records (exit `2`, or `74` from `gc`)
 

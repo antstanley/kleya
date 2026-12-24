@@ -19,7 +19,7 @@ pub const LOCAL_STORE_DIR: &str = "store";
 /// File of the [`LocalStoreRecord`] inside the local store.
 pub const LOCAL_STORE_RECORD_FILE: &str = "store.json";
 
-/// Part of a Space that stays on the host that wrote it.
+/// Part of a Space that can be read only on the host that wrote it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum UnpublishedArea {
@@ -29,6 +29,9 @@ pub enum UnpublishedArea {
     Artifacts,
     /// `shared/`.
     Shared,
+    /// `ws/.quarantine/`: edits of fenced workspaces. The bucket has them too, but no command
+    /// brings them back from there.
+    Quarantine,
 }
 
 impl UnpublishedArea {
@@ -39,6 +42,7 @@ impl UnpublishedArea {
             Self::Repo => "repo/",
             Self::Artifacts => "artifacts/",
             Self::Shared => "shared/",
+            Self::Quarantine => "ws/.quarantine/",
         }
     }
 }
@@ -264,6 +268,9 @@ mod tests {
             assert_eq!(serde_json::to_value(area).unwrap(), name);
             assert_eq!(area.dir(), format!("{name}/"));
         }
+        let quarantine = UnpublishedArea::Quarantine;
+        assert_eq!(serde_json::to_value(quarantine).unwrap(), "quarantine");
+        assert_eq!(quarantine.dir(), "ws/.quarantine/");
     }
 
     #[test]
@@ -281,6 +288,10 @@ mod tests {
         assert_eq!(LocalStoreRecord::read(dir.path()).unwrap(), None);
         let absent = dir.path().join("absent");
         assert_eq!(LocalStoreRecord::read(&absent).unwrap(), None);
+        // Not if that cannot be found out.
+        let file = dir.path().join("file");
+        std::fs::write(&file, b"").unwrap();
+        assert!(LocalStoreRecord::read(&file).is_err());
     }
 
     #[test]

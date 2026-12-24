@@ -314,6 +314,32 @@ mod tests {
     use super::*;
 
     #[test]
+    fn each_workspace_has_a_carry_set_of_its_own() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = EncryptedLocalStore::open(dir.path(), [7; 32], 1 << 20).unwrap();
+        let sets = ["one", "two"].map(|name| {
+            let chunks = [name, "both"].map(|chunk| Blake3Digest::hash(chunk.as_bytes()));
+            (WorkspaceName::new(name).unwrap(), BTreeSet::from(chunks))
+        });
+        let mut tx = store.begin(Room::Free).unwrap();
+        for (workspace, carry) in &sets {
+            put_carry(&mut tx, workspace, carry).unwrap();
+        }
+        tx.commit().unwrap();
+        for (workspace, carry) in &sets {
+            assert_eq!(read_carry(&store, workspace).unwrap(), *carry);
+        }
+        let other = WorkspaceName::new("other").unwrap();
+        assert_eq!(read_carry(&store, &other).unwrap(), BTreeSet::new());
+
+        let mut tx = store.begin(Room::Free).unwrap();
+        tx.put_meta(&carry_name(&other), &[0; DIGEST_BYTES + 1])
+            .unwrap();
+        tx.commit().unwrap();
+        assert!(read_carry(&store, &other).is_err());
+    }
+
+    #[test]
     fn an_error_text_is_bounded_and_never_empty() {
         for (chars, kept) in [
             (FLUSH_ERROR_CHARS_MAX - 1, FLUSH_ERROR_CHARS_MAX - 1),

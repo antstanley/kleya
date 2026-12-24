@@ -856,3 +856,36 @@ async fn a_read_of_the_record_that_is_never_answered_does_not_stop_the_next_one(
     answered.unwrap();
     assert!(begun.elapsed() < std::time::Duration::from_secs(ACCESS_POLL_SECONDS));
 }
+
+/// The new key and epoch of a resumed workspace are signed under the access record of then.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_workspace_is_resumed_although_the_keys_change_meanwhile() {
+    let lab = Lab::new(0xFA).await;
+    let (mut host, machine) = (lab.host().await, Machine::new(&lab));
+    host.hold(false).await;
+    host.write("agent-1/file", &content(1)).await;
+    let before = lab.stored_lease().await.unwrap().epoch;
+    host.respawn().await;
+    lab.clock.advance(10);
+
+    let machine = Mutex::new(Some(machine));
+    host.line.before_each(move |request| {
+        let is_lease = request.is(Op::Get, "leases/");
+        let machine = is_lease.then(|| machine.lock().unwrap().take()).flatten();
+        async move {
+            if let Some(mut machine) = machine {
+                assert_eq!(machine.rotate().await.generation(), 2);
+            }
+            Act::Go
+        }
+    });
+    assert_eq!(host.deliver_grant().await, SpaceIpcResponse::Ok);
+    assert!(host.holds().await);
+    let resumed = lab.stored_lease().await.unwrap();
+    assert_eq!(resumed.epoch, before + 1);
+    // A repair can start from this lease, whether or not a flush follows.
+    assert_eq!(host_mark(&host), LeaseMark::of(&resumed));
+    assert_eq!(host.read("agent-1/file").await, Some(content(1)));
+    host.flush().await.unwrap();
+    host.stop().await;
+}

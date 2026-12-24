@@ -684,6 +684,22 @@ async fn an_invalid_frame_of_a_node_does_not_end_the_unmounting() {
     lab.assert_terminated(true);
 }
 
+/// No command reads the edits of a fenced workspace back from the bucket.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn edits_in_quarantine_keep_the_node() {
+    let quarantined = DurabilityStatus {
+        workspaces: Vec::new(),
+        unpublished_areas: vec![UnpublishedArea::Quarantine],
+    };
+    let lab = Lab::new(&[("docs", &[Reply::Space(unmounted(true, Some(quarantined)))])]);
+    let run = output(lab.terminate(&["--yes"])).await;
+    let said = String::from_utf8(run.stderr).unwrap();
+    assert_eq!(run.status.code(), Some(10), "{said}");
+    let named = "quarantined edits in ws/.quarantine/";
+    assert!(said.contains(named), "{said}");
+    lab.assert_terminated(false);
+}
+
 /// Data that is never uploaded is lost with the Node. That is said, and asks nothing.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn unpublished_data_is_named_and_does_not_keep_the_node() {
@@ -695,8 +711,8 @@ async fn unpublished_data_is_named_and_does_not_keep_the_node() {
     for (durability, says) in [
         (
             Some(unpublished),
-            "it has local changes in repo/, local changes in artifacts/ that are not stored in \
-             the bucket; that is lost with the Node",
+            "it has local changes in repo/, local changes in artifacts/ that only this host can \
+             show; that is lost with the Node",
         ),
         (None, "it may have data that was never uploaded"),
     ] {

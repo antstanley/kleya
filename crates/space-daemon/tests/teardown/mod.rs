@@ -2,15 +2,15 @@
 //! [`FakeMounts`](super::mounts::FakeMounts) stands in for the kernel.
 
 use super::{
-    build_custom_attach_request, nfs_client::RpcClient, refusal, unmounted_clean, wait_until, Node,
-    Timed,
+    build_custom_attach_request, nfs_client::RpcClient, open_record, refusal, unmounted_clean,
+    wait_until, Node, Timed, LEASE_AAD,
 };
 use space_core::{
     crypto::s3_keys,
     limits::IPC_VERSION_V1,
     model::{
         DurabilityStatus, GrantRole, LeaseMode, SpaceIpcErrorCode, SpaceIpcRequest,
-        SpaceIpcResponse, WorkspaceDurability, WorkspaceFlushState, WorkspaceName,
+        SpaceIpcResponse, WorkspaceDurability, WorkspaceFlushState, WorkspaceLease, WorkspaceName,
     },
     ports::{ObjectStore, PutCondition},
 };
@@ -798,4 +798,37 @@ async fn an_edit_made_while_a_flush_finds_another_holder_is_in_quarantine() {
     daemon.shutdown().await.unwrap();
     node.kleyad.stop().await;
     other.kleyad.stop().await;
+}
+
+/// A plain unmount can be repeated, so it must not have given anything up. With `--force`, what
+/// is stored is also released.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn only_a_forced_unmount_releases_the_workspaces_that_did_not_fail() {
+    for (seed, force) in [(0xC7, false), (0xC8, true)] {
+        let (node, other) = (Node::new().await, Node::new().await);
+        let (t, daemon) = mounted(seed, &node).await;
+        let second = attach_with(&t, &daemon, Some("agent-2")).await;
+        assert_eq!(second, SpaceIpcResponse::Ok);
+        t.write(&daemon, "edit.txt", b"1").await;
+        let winner = t.start(&other).await;
+        assert_eq!(t.attach_ws(&winner, true).await, SpaceIpcResponse::Ok);
+
+        let ended = unmount(&daemon, force, false).await;
+        let lease = {
+            let second = WorkspaceName::new("agent-2").unwrap();
+            let key = s3_keys::workspace_lease(&t.auth.keys, &second);
+            let bytes = t.store.get(&key).await.unwrap().unwrap().bytes;
+            open_record::<WorkspaceLease>(&t.auth.keys, &key, LEASE_AAD, &bytes).unwrap()
+        };
+        assert_eq!(lease.holder.is_none(), force, "{ended:?}");
+        let is_ended = matches!(ended, SpaceIpcResponse::Unmounted { .. });
+        assert_eq!(is_ended, force, "{ended:?}");
+        if !force {
+            assert_eq!(status(&daemon).await.1, ["agent-2"]);
+            daemon.shutdown().await.unwrap();
+        }
+        winner.shutdown().await.unwrap();
+        node.kleyad.stop().await;
+        other.kleyad.stop().await;
+    }
 }

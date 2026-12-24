@@ -409,7 +409,7 @@ One line for each workspace has its `state`, `unflushed_files`, `unflushed_bytes
 | `fenced` | Another host has taken the workspace. Your edits are in quarantine |
 | `suspended` | Edits wait for a new grant. Mount the Space again |
 
-A `pending` workspace with no unflushed files has only deletions, renames or changed modes. `unpublished=` lists the directories with data that is never uploaded. `store=retained` means that the Space is not attached and its local store is kept, and `unflushed_edits=possible` that this may have edits that are stored nowhere else.
+A `pending` workspace with no unflushed files has only deletions, renames or changed modes. `unpublished=` lists the directories with data that only this host can show: those that are never uploaded, and `ws/.quarantine/`. `store=retained` means that the Space is not attached and its local store is kept, and `unflushed_edits=possible` that this may have edits that are stored nowhere else.
 
 `--json` emits `JsonData`: `space_name`, `space_id`, `daemon_running`, `mounted`, `mountpoint`, `leased_workspaces`, `online_peers`, `store_retained`, `store_flushed` (`null` if no store is kept) and `durability` (`workspaces` and `unpublished_areas`, or `null` if they cannot be read without the key).
 

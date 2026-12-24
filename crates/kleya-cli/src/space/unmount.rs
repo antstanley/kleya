@@ -11,7 +11,10 @@ use crate::{
 use kleya_core::{Error, ParsedConfig, Result};
 use space_core::{
     limits::IPC_VERSION_V1,
-    model::{DurabilityStatus, SpaceIpcRequest, SpaceIpcResponse, SpaceName, WorkspaceDurability},
+    model::{
+        DurabilityStatus, SpaceIpcRequest, SpaceIpcResponse, SpaceName, UnpublishedArea,
+        WorkspaceDurability,
+    },
 };
 use std::{fmt, io, path::Path};
 use tokio_util::sync::CancellationToken;
@@ -43,7 +46,7 @@ const STATUS: SpaceIpcRequest = SpaceIpcRequest::Status {
 /// A local store that is kept after an unmount.
 ///
 /// It displays as a clause that says what is in it, for example `it has edits of 'main' (2 files,
-/// 9 bytes) that are not stored in the bucket`.
+/// 9 bytes) that only this host can show`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct Kept {
     /// What is in it. `None` if the daemon had no key, and so could not look.
@@ -56,11 +59,15 @@ impl Kept {
     }
 
     /// Whether only data that is never uploaded is in it, given that a plain unmount succeeded.
+    /// Edits in quarantine are more than that: they were meant for the bucket.
     ///
     /// A daemon without a key refuses that unmount if there may be more.
     pub(super) fn has_every_edit_stored(&self) -> bool {
         self.durability.as_ref().is_none_or(|status| {
-            status.unflushed().next().is_none() && !status.unpublished_areas.is_empty()
+            let areas = &status.unpublished_areas;
+            status.unflushed().next().is_none()
+                && !areas.is_empty()
+                && !areas.contains(&UnpublishedArea::Quarantine)
         })
     }
 }
@@ -73,18 +80,21 @@ impl fmt::Display for Kept {
             );
         };
         match describe_unstored(status) {
-            Some(what) => write!(f, "it has {what} that are not stored in the bucket"),
+            Some(what) => write!(f, "it has {what} that only this host can show"),
             // Commit attestations, or nothing at all if it could not be deleted.
             None => f.write_str("it may have records that are not stored in the bucket"),
         }
     }
 }
 
-/// Name the edits and areas that exist on this host only.
+/// Name the edits and areas that can be read on this host only.
 pub(super) fn describe_unstored(status: &DurabilityStatus) -> Option<String> {
     let mut parts: Vec<String> = status.unflushed().map(describe_edits).collect();
     let areas = status.unpublished_areas.iter();
-    parts.extend(areas.map(|area| format!("local changes in {}", area.dir())));
+    parts.extend(areas.map(|area| match area {
+        UnpublishedArea::Quarantine => format!("quarantined edits in {}", area.dir()),
+        _ => format!("local changes in {}", area.dir()),
+    }));
     (!parts.is_empty()).then(|| parts.join(", "))
 }
 
@@ -234,7 +244,7 @@ fn discard_question(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use space_core::model::{SpaceId, UnpublishedArea, WorkspaceFlushState, WorkspaceName};
+    use space_core::model::{SpaceId, WorkspaceFlushState, WorkspaceName};
 
     fn workspace(state: WorkspaceFlushState, files: u64) -> WorkspaceDurability {
         WorkspaceDurability {
@@ -265,19 +275,28 @@ mod tests {
             (
                 status(vec![workspace(Pending, 2)], areas.clone()),
                 "it has edits of 'main' (2 files, 18 bytes), local changes in repo/, local \
-                 changes in shared/ that are not stored in the bucket",
+                 changes in shared/ that only this host can show",
                 false,
             ),
             (
                 status(vec![workspace(Pending, 0)], Vec::new()),
-                "it has edits of 'main' that are not stored in the bucket",
+                "it has edits of 'main' that only this host can show",
                 false,
             ),
             (
                 status(vec![workspace(Clean, 0), workspace(Fenced, 0)], areas),
-                "it has local changes in repo/, local changes in shared/ that are not stored in \
-                 the bucket",
+                "it has local changes in repo/, local changes in shared/ that only this host can \
+                 show",
                 true,
+            ),
+            (
+                status(
+                    vec![workspace(Fenced, 0)],
+                    vec![UnpublishedArea::Repo, UnpublishedArea::Quarantine],
+                ),
+                "it has local changes in repo/, quarantined edits in ws/.quarantine/ that only \
+                 this host can show",
+                false,
             ),
             // For example a commit attestation. Nobody has said that it can be lost.
             (
