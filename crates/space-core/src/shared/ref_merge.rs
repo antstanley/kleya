@@ -667,10 +667,10 @@ mod tests {
             .collect()
     }
 
-    /// Commits 1 to 9, of which each contains the ones before, and 11 to 19 likewise.
+    /// Commits 1 to 9, of which each contains the ones before, and 11 to 19 and 21 to 29 likewise.
     fn ancestry() -> Ancestry {
         let mut ancestry = Ancestry::default();
-        for (ancestor, descendant) in (1..20).flat_map(|a| (1..20).map(move |b| (a, b))) {
+        for (ancestor, descendant) in (1..30).flat_map(|a| (1..30).map(move |b| (a, b))) {
             let question = AncestryQuestion {
                 ancestor: oid(ancestor),
                 descendant: oid(descendant),
@@ -913,6 +913,64 @@ mod tests {
         let foreign = format!("{MINE}/main-b2b2b2b2");
         let settled = [(main, 1), (foreign.as_str(), 1)];
         assert!(!Case::new(&settled, &settled, &settled).merged().publishes());
+    }
+
+    #[test]
+    fn a_copy_is_replaced_when_the_user_rewrites_its_commit() {
+        let (main, copied) = ("refs/heads/main", copy("main"));
+        let first = Case::new(&[(main, 1)], &[(main, 3)], &[(main, 11)]).holding(main);
+        let (merge, mut bases) = (first.merged(), first.bases());
+        assert_eq!(merge.stored, refs(&[(main, 11), (&copied, 3)]));
+        bases.record(&merge, true);
+        for local in [&[(main, 21)][..], &[(main, 21), (&copied, 3)]] {
+            let next = Case::new(&[], local, &[(main, 11), (&copied, 3)]).holding(main);
+            let next = next.with_bases(&bases, &ancestry(), merge_refs);
+            assert_eq!(next.stored, refs(&[(main, 11), (&copied, 21)]));
+        }
+        // Somebody else has put another commit there.
+        let next = Case::new(&[], &[(main, 21)], &[(main, 11), (&copied, 4)]).holding(main);
+        let next = next.with_bases(&bases, &ancestry(), merge_refs);
+        let second = format!("{copied}-2");
+        let expected = refs(&[(main, 11), (&copied, 4), (&second, 21)]);
+        assert_eq!(next.stored, expected);
+    }
+
+    #[test]
+    fn a_copy_gets_the_first_number_that_is_free() {
+        let main = "refs/heads/main";
+        let numbered = |number: usize| match number {
+            1 => copy("main"),
+            _ => format!("{}-{number}", copy("main")),
+        };
+        let taken: Vec<String> = (1..=4).map(numbered).collect();
+        let fifth = name(&numbered(5));
+        let with = |number| {
+            let copies = taken.iter().map(|copy| (copy.as_str(), 12));
+            copies.chain([(main, number)]).collect::<Vec<_>>()
+        };
+        let in_both = Case::new(&[], &with(3), &with(11));
+        let mut held = Case::new(&[], &[(main, 3)], &[(main, 11)]);
+        let mut skipped = Case::new(&[], &[(main, 3)], &[(main, 11)]);
+        held.held.0.extend(taken.iter().map(|copy| name(copy)));
+        skipped.skipped.extend(taken.iter().map(|copy| name(copy)));
+        for case in [in_both, held, skipped] {
+            let merge = case.merged();
+            assert_eq!(merge.diverged[&name(main)], Some(fifth.clone()));
+            assert_eq!(merge.stored[&fifth], RefValue::Oid(oid(3)));
+        }
+    }
+
+    #[test]
+    fn a_copy_does_not_go_below_another_ref() {
+        let (branch, other) = ("refs/heads/feat/x", format!("{MINE}/feat"));
+        for (local, stored) in [
+            (vec![(branch, 3)], vec![(branch, 11), (other.as_str(), 12)]),
+            (vec![(branch, 3), (other.as_str(), 12)], vec![(branch, 11)]),
+        ] {
+            let merge = Case::new(&[], &local, &stored).merged();
+            let expected = [(branch, 11), (other.as_str(), 12), (&copy("feat-x"), 3)];
+            assert_eq!(merge.stored, refs(&expected));
+        }
     }
 
     #[test]
