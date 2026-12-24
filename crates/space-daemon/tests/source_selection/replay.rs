@@ -4,8 +4,8 @@ use super::simulated::{Chunk, Chunks, Link, Simulated};
 use async_trait::async_trait;
 use space_core::{
     limits::{
-        CHUNK_AVG_BYTES, PREFETCH_MAX_BYTES, PREFETCH_MAX_FILES, READAHEAD_CHUNKS_MAX,
-        SINGLE_CHUNK_BYTES_MAX,
+        CHUNK_AVG_BYTES, PREFETCH_MAX_BYTES, PREFETCH_MAX_FILES, PREFETCH_WINDOW_FILES_MAX,
+        READAHEAD_CHUNKS_MAX, SINGLE_CHUNK_BYTES_MAX,
     },
     model::{Blake3Digest, ChunkSourceId, HydrationPolicy, IrohEndpointId, ReaderIdentity},
     Result,
@@ -15,7 +15,7 @@ use space_nfs::{
     ChunkFlights, ChunkHydrator, ColdReadPolicy, EncryptedLocalStore, FetchIntent, Unavailable,
 };
 use std::{
-    collections::{BTreeMap, HashMap, HashSet},
+    collections::{BTreeMap, HashMap},
     sync::{
         atomic::{AtomicU64, Ordering},
         Arc, Mutex,
@@ -193,19 +193,51 @@ impl ChunkHydrator for Hydrator {
     }
 }
 
+/// How far the small files of a directory were fetched.
+#[derive(Default)]
+struct Walk {
+    fetched: usize,
+    /// Files in the last batch.
+    batch: usize,
+    /// Reads since then.
+    reads: usize,
+}
+
+impl Walk {
+    /// The next batch of `files`, once half as many were read as the last one has.
+    fn next(&mut self, files: &[(Blake3Digest, usize)]) -> Vec<Blake3Digest> {
+        self.reads += 1;
+        if self.reads < self.batch.div_ceil(2) {
+            return Vec::new();
+        }
+        let window = (self.batch * 2).clamp(PREFETCH_MAX_FILES, PREFETCH_WINDOW_FILES_MAX);
+        let mut bytes = 0;
+        let next = files[self.fetched..].iter().take(window);
+        let next = next.take_while(|(_, size)| {
+            bytes += size;
+            bytes <= PREFETCH_MAX_BYTES
+        });
+        let next: Vec<_> = next.map(|(digest, _)| *digest).collect();
+        (self.batch, self.reads) = (next.len(), 0);
+        self.fetched += next.len();
+        next
+    }
+}
+
 /// What the tasks of one replay share.
 struct Mount {
+    store: Arc<EncryptedLocalStore>,
     flights: ChunkFlights,
-    /// The chunks that the first cold read in each directory brings along.
-    siblings: BTreeMap<usize, Vec<Blake3Digest>>,
-    prefetched: Mutex<HashSet<usize>>,
+    /// The chunks of the small files in each directory.
+    siblings: BTreeMap<usize, Vec<(Blake3Digest, usize)>>,
+    walks: Mutex<HashMap<usize, Walk>>,
     latencies: Mutex<Vec<Duration>>,
     failed: AtomicU64,
 }
 
 impl Mount {
-    /// Read one chunk. Returns whether it was cold.
-    async fn read(&self, digest: &Blake3Digest) -> bool {
+    /// Read one chunk, and note how long that has taken if it was cold.
+    async fn read(&self, digest: &Blake3Digest) {
         let started = Instant::now();
         loop {
             match self.flights.read(digest).await {
@@ -213,7 +245,7 @@ impl Mount {
                     if chunk.cold {
                         self.latencies.lock().unwrap().push(started.elapsed());
                     }
-                    return chunk.cold;
+                    return;
                 }
                 // Linux asks again after 5 seconds, and so does whoever gets an error here.
                 Err(Unavailable::NotYet) => {}
@@ -226,8 +258,21 @@ impl Mount {
         }
     }
 
+    /// Fetch more files of `directory` with a read in it. The first one has to be cold.
+    fn go_on(&self, directory: usize, cold: bool) {
+        let mut walks = self.walks.lock().unwrap();
+        if cold || walks.contains_key(&directory) {
+            let walk = walks.entry(directory).or_default();
+            let next = walk.next(&self.siblings[&directory]);
+            self.flights.prefetch(&next);
+        }
+    }
+
     async fn access(self: &Arc<Self>, access: &Access) {
         tokio::time::sleep(access.think).await;
+        if let [chunk] = access.chunks[..] {
+            self.go_on(access.directory, !self.store.has_cached_chunk(&chunk));
+        }
         for (index, read) in access.chunks.chunks(CHUNKS_PER_READ).enumerate() {
             let next = access.chunks.iter().skip((index + 1) * CHUNKS_PER_READ);
             let mut waiting = JoinSet::new();
@@ -238,28 +283,18 @@ impl Mount {
             tokio::task::yield_now().await;
             let ahead: Vec<_> = next.take(READAHEAD_CHUNKS_MAX).copied().collect();
             self.flights.prefetch(&ahead);
-            let cold = waiting.join_all().await.contains(&true);
-            if cold && self.prefetched.lock().unwrap().insert(access.directory) {
-                self.flights.prefetch(&self.siblings[&access.directory]);
-            }
+            waiting.join_all().await;
         }
     }
 }
 
-/// The chunks that belong to files of one chunk in each directory, within the limits of prefetch.
-fn siblings(trace: &Trace) -> BTreeMap<usize, Vec<Blake3Digest>> {
-    let mut siblings: BTreeMap<usize, Vec<Blake3Digest>> = BTreeMap::new();
-    let mut bytes = HashMap::<usize, usize>::new();
+/// The chunks that belong to files of one chunk in each directory, with their sizes.
+fn siblings(trace: &Trace) -> BTreeMap<usize, Vec<(Blake3Digest, usize)>> {
+    let mut siblings: BTreeMap<usize, Vec<_>> = BTreeMap::new();
     for access in &trace.accesses {
         let chunks = siblings.entry(access.directory).or_default();
-        let [chunk] = access.chunks[..] else { continue };
-        let (size, bytes) = (
-            trace.chunks[&chunk].size,
-            bytes.entry(access.directory).or_default(),
-        );
-        if chunks.len() < PREFETCH_MAX_FILES && *bytes + size <= PREFETCH_MAX_BYTES {
-            *bytes += size;
-            chunks.push(chunk);
+        if let [chunk] = access.chunks[..] {
+            chunks.push((chunk, trace.chunks[&chunk].size));
         }
     }
     siblings
@@ -294,11 +329,13 @@ pub async fn replay_over(trace: &Trace, sources: Sources) -> Run {
     let hydrator = Arc::new(Hydrator::new(sources));
     let dir = tempfile::tempdir().unwrap();
     let store = EncryptedLocalStore::open(dir.path(), [7; 32], CACHE_BYTES).unwrap();
+    let store = Arc::new(store);
     let shared = Arc::clone(&hydrator) as Arc<dyn ChunkHydrator>;
     let mount = Arc::new(Mount {
-        flights: ChunkFlights::new(Arc::new(store), shared, ColdReadPolicy::default()),
+        flights: ChunkFlights::new(Arc::clone(&store), shared, ColdReadPolicy::default()),
+        store,
         siblings: siblings(trace),
-        prefetched: Mutex::default(),
+        walks: Mutex::default(),
         latencies: Mutex::default(),
         failed: AtomicU64::new(0),
     });

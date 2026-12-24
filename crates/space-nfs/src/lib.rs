@@ -27,6 +27,7 @@ mod readahead;
 mod reserve;
 pub mod rpc;
 pub mod server;
+mod siblings;
 mod stability;
 pub mod storage;
 mod tasks;
