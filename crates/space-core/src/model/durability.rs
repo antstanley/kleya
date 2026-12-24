@@ -150,8 +150,8 @@ pub struct LocalStoreRecord {
     pub space_id: SpaceId,
     /// Base64 of the random 32-byte salt from which `k_local` is derived. It is not secret.
     pub local_disk_salt_b64: String,
-    /// Whether every workspace edit and commit attestation in the store is in the bucket too. It
-    /// is true only while the store is closed or locked.
+    /// Whether every workspace edit and commit attestation in the store is in the bucket too, and
+    /// no edit is in quarantine. It is true only while the store is closed or locked.
     pub flushed: bool,
 }
 

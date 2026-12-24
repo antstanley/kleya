@@ -1011,7 +1011,7 @@
         "local_disk_salt_b64": { "type": "string", "minLength": 44, "maxLength": 44 },
         "flushed": {
           "type": "boolean",
-          "description": "Whether every workspace edit and commit attestation in the store is in the bucket too. True only while the store is closed or locked."
+          "description": "Whether every workspace edit and commit attestation in the store is in the bucket too, and no edit is in quarantine. True only while the store is closed or locked."
         }
       }
     },

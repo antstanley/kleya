@@ -498,7 +498,12 @@ async fn a_quarantine_stays_on_the_host_until_it_is_discarded() {
     assert!(unflushed(&left).is_empty(), "{left:?}");
     assert_eq!(left.unpublished_areas, [UnpublishedArea::Quarantine]);
     assert!(daemon.wait().await.unwrap().is_some());
-    assert_eq!(flushed(&node), Some(true));
+    // A daemon without a key cannot see the quarantine, and must not confirm that all is stored.
+    let daemon = t.spawn(&node);
+    let refused = refusal(send(&daemon, &unmount(PLAIN)).await);
+    assert!(refused.contains("grant expired"), "{refused}");
+    assert_eq!(flushed(&node), Some(false));
+    assert!(daemon.shutdown().await.unwrap().is_some());
 
     // Also if the workspace is taken back, and by every other way to end.
     let daemon = t.start(&node).await;

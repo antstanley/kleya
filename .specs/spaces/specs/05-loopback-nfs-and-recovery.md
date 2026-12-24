@@ -128,7 +128,7 @@ Each Space has one local store per host, at `<state_dir>/<space>/store/`. It hol
 
 **Creation and deletion.** Starting `kleya-spaced` never deletes a store that can hold edits. `store.json` is the last file written when a store is created and the first one removed when it is deleted. A directory without it is what an interrupted creation or deletion leaves. It holds no edits, and the next attach replaces it.
 
-**The `flushed` flag.** `flushed` in `store.json` says without a key whether the store has unflushed edits or waiting commit attestations. It is set to false before the first change to an opened store, and to true only by an orderly end that found neither, after the store was locked. After a crash it is therefore false.
+**The `flushed` flag.** `flushed` in `store.json` says without a key whether the store has unflushed edits, edits in quarantine or waiting commit attestations. It is set to false before the first change to an opened store, and to true only by an orderly end that found none of them, after the store was locked. After a crash it is therefore false.
 
 **What a store remembers.** While it runs, the daemon keeps its mountpoint, its lease list with the last confirmed snapshots, its carry sets and its fenced workspaces up to date inside the store, each in the same transaction as the change to a tree or an edit mark that it belongs to. An orderly end and a crash therefore leave the same state. Whatever reached the daemon before it was killed is in the store. What was still in the kernel's cache is lost when the old mount is removed. A power failure can also lose content written shortly before, because extents are not synced to the disk one by one.
 

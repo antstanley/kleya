@@ -11,7 +11,7 @@ use crate::lease_marks::replace_file;
 use kleya_ipc::ensure_private_dir;
 use space_core::{
     crypto::SpaceDomainKeys,
-    model::{LocalStoreRecord, SpaceId, SpaceName, LOCAL_STORE_RECORD_FILE},
+    model::{LocalStoreRecord, SpaceId, SpaceName, UnpublishedArea, LOCAL_STORE_RECORD_FILE},
     Result, SpaceError,
 };
 use space_nfs::{crash_point, EncryptedLocalStore};
@@ -202,9 +202,12 @@ impl LocalStore {
         self.set_flushed(is_flushed?)
     }
 
-    /// Whether every edit and commit attestation in the open store is in the bucket too.
+    /// Whether every edit and commit attestation in the open store is in the bucket too, and none
+    /// is in quarantine, from where only this store can show it.
     fn is_flushed(&self) -> Result<bool> {
-        let has_edits = self.store.edits()?.unflushed().next().is_some();
+        let edits = self.store.edits()?;
+        let has_edits = edits.unflushed().next().is_some()
+            || edits.unpublished().contains(&UnpublishedArea::Quarantine);
         Ok(!has_edits && self.store.journal_keys()?.is_empty())
     }
 
