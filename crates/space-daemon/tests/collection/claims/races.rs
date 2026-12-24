@@ -205,6 +205,15 @@ async fn a_removal_never_reaches_the_claim_that_another_host_made_meanwhile() {
     assert_eq!(listed(&host).await, ["again"]);
     release(&host, "again").await.unwrap();
     assert_eq!(holder(&lab, "again").await, Some(other.endpoint()));
+
+    // Another host has released the claim and made its own, which this one has not seen. A
+    // program that ignores `NFS3ERR_NOENT` would take the name for free.
+    claim(&host, "taken").await.unwrap();
+    look(&other).await;
+    release(&other, "taken").await.unwrap();
+    claim(&other, "taken").await.unwrap();
+    assert_eq!(release(&host, "taken").await, Err(NfsStat3::Io));
+    assert_eq!(holder(&lab, "taken").await, Some(other.endpoint()));
     host.stop().await;
     let other = Arc::into_inner(other).unwrap();
     other.stop().await;
