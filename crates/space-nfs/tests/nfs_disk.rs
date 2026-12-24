@@ -19,7 +19,10 @@ use std::{
     fs::File,
     io::Write,
     path::Path,
-    sync::Arc,
+    sync::{
+        atomic::{AtomicBool, Ordering::SeqCst},
+        Arc,
+    },
     time::{Duration, Instant},
 };
 use support::{
@@ -380,13 +383,13 @@ async fn a_store_on_a_full_volume_opens_and_files_can_be_removed() {
     assert_eq!(vfs.read(kept, 0, 200_000).await.unwrap().data, content);
 }
 
-/// The volume becomes full while the second chunk of a file is fetched.
-struct Filling(std::path::PathBuf);
+/// The volume becomes full when the second chunk of a file is fetched for the first time.
+struct Filling(std::path::PathBuf, AtomicBool);
 
 #[async_trait]
 impl ChunkHydrator for Filling {
     async fn fetch_chunk(&self, digest: &Blake3Digest) -> Result<Option<Vec<u8>>> {
-        if *digest == Blake3Digest::hash(&letters(b'b')) && !self.0.exists() {
+        if *digest == Blake3Digest::hash(&letters(b'b')) && !self.1.swap(true, SeqCst) {
             fill(&self.0);
         }
         Letters.fetch_chunk(digest).await
@@ -402,7 +405,10 @@ async fn content_that_cannot_be_stored_gives_its_space_back() {
     let volume = Volume::mounted().await;
     let store = EncryptedLocalStore::open(&volume.path().join("store"), [7; 32], 1 << 30).unwrap();
     let other = volume.path().join("other");
-    let (name, hydrator) = (SpaceName::new("alpha").unwrap(), Filling(other.clone()));
+    let (name, hydrator) = (
+        SpaceName::new("alpha").unwrap(),
+        Filling(other.clone(), AtomicBool::new(false)),
+    );
     let policy = ColdReadPolicy::default();
     let vfs = SpaceVfs::new(name, Arc::new(store), Arc::new(hydrator), policy).unwrap();
     let manifest = [(b'a', 0), (b'b', 60_000)].map(|(letter, offset)| ChunkRef {

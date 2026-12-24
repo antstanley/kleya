@@ -216,6 +216,10 @@ impl<'s> StoreTx<'s> {
                 reason: format!("a write at {offset} would pass the largest file size"),
             });
         }
+        if data.is_empty() {
+            // Clearing a file must be possible on a full volume.
+            return Ok(());
+        }
         self.store.cache.make_room(data.len() as u64)?;
         let (mut cursor, mut left) = (offset, data);
         while !left.is_empty() {
