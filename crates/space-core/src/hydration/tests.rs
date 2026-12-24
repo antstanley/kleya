@@ -792,8 +792,10 @@ fn excluded_sources_are_not_asked_and_failed_reads_count_them() {
     assert_eq!(at.read_failed(), [A, S3]);
     assert_eq!(at.policy_blocked_reads(), 2);
     assert_eq!(report(&at, A).strategy, HydrationStrategy::Never);
-    // One that is not connected could not have helped.
+    // One that is not connected could not have helped. A flight that began before may know better.
     at.set_connected(ms(1), vec![(B, None)]);
+    assert!(flight.is_restricted());
+    assert!(!FlightPlan::new(&mut at, true).is_restricted());
     assert_eq!(at.read_failed().len(), 0);
     assert_eq!(at.policy_blocked_reads(), 2);
 
@@ -844,6 +846,7 @@ fn the_last_place_at_a_source_is_kept_for_reads() {
             asked += u32::from(flight.next(ms(0), &mut at, true) == Step::Ask(A));
         }
         assert_eq!(asked, prefetched, "{places}");
+        assert!(at.is_awaited());
         let mut read = FlightPlan::new(&mut at, true);
         let has_place = read.next(ms(0), &mut at, true) == Step::Ask(A);
         assert_eq!(has_place, places > 1);
