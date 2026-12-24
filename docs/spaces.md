@@ -216,7 +216,7 @@ kleya space ws attach work agent-1 --takeover
 - **If you need to know that everything is stored**, for example before you end a machine, run `kleya space ws flush work agent-1`. It also includes what the system has not written to the mount yet, and returns when all of it is in the bucket. You can interrupt the command; the flush goes on.
 - **Losing the host** loses what was not stored yet: usually the last half minute of edits, and the time that uploading them takes. An application that keeps several files consistent, such as a database, finds them as after a power failure.
 
-A workspace can have about 300,000 files. Ignore directories with many generated files in [`.spaceignore`](#spaceignore-and-local-scratch). They are then not uploaded.
+A workspace can have about 250,000 files. Ignore directories with many generated files in [`.spaceignore`](#spaceignore-and-local-scratch). They are then not uploaded.
 
 Every snapshot stays in the bucket for at least 24 hours, so a workspace that changes all day needs more space there until you run [`kleya space gc`](#garbage-collection-unmounting-and-daemon-lifecycle).
 

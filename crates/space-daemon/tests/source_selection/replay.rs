@@ -258,20 +258,25 @@ impl Mount {
         }
     }
 
-    /// Fetch more files of `directory` with a read in it. The first one has to be cold.
-    fn go_on(&self, directory: usize, cold: bool) {
+    /// Fetch more files of `directory` with a read of `chunk` in it. The first one has to be cold.
+    fn go_on(&self, directory: usize, chunk: &Blake3Digest) {
+        let cold = !self.store.has_cached_chunk(chunk);
         let mut walks = self.walks.lock().unwrap();
         if cold || walks.contains_key(&directory) {
             let walk = walks.entry(directory).or_default();
             let next = walk.next(&self.siblings[&directory]);
-            self.flights.prefetch(&next);
+            if cold {
+                self.flights.prefetch_behind(chunk, &next);
+            } else {
+                self.flights.prefetch(&next);
+            }
         }
     }
 
     async fn access(self: &Arc<Self>, access: &Access) {
         tokio::time::sleep(access.think).await;
         if let [chunk] = access.chunks[..] {
-            self.go_on(access.directory, !self.store.has_cached_chunk(&chunk));
+            self.go_on(access.directory, &chunk);
         }
         for (index, read) in access.chunks.chunks(CHUNKS_PER_READ).enumerate() {
             let next = access.chunks.iter().skip((index + 1) * CHUNKS_PER_READ);

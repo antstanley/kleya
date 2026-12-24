@@ -5,7 +5,7 @@ use crate::{limits::ATTEMPT_TIMEOUT, sources::MeshHydrator};
 use async_trait::async_trait;
 use space_core::{
     fakes::InMemoryObjectStore,
-    limits::HYDRATION_SOURCE_CONCURRENCY_DEFAULT,
+    limits::{CHUNK_MAX_BYTES, HYDRATION_SOURCE_CONCURRENCY_DEFAULT},
     model::{ChunkSourceId, KeyId},
     packlet::PackletBuilder,
     ports::{
@@ -346,4 +346,30 @@ async fn a_request_that_brings_nothing_more_ends_in_time() {
     bench.deliver(2 * CHUNKS).await;
     assert_eq!(bench.cached().len(), CHUNKS);
     assert_eq!(bench.status().await, (0, CHUNKS as u64));
+}
+
+#[test]
+fn a_request_to_a_peer_brings_no_more_than_the_limits() {
+    let size = |sent, content| ChunkSize { sent, content };
+    let load = Load::new(&size(1, CHUNK_MAX_BYTES));
+    let room = PACKED_READ_BYTES_MAX - 1;
+    assert!(load.with(&size(room - 1, 1)).is_some());
+    assert!(load.with(&size(room, 1)).is_some());
+    assert!(load.with(&size(room + 1, 1)).is_none());
+
+    let half = PACKED_READ_CONTENT_BYTES_MAX / 2;
+    let load_of_half = load.with(&size(1, half)).unwrap();
+    assert!(load_of_half.with(&size(1, half - 1)).is_some());
+    assert!(load_of_half.with(&size(1, half)).is_some());
+    assert!(load_of_half.with(&size(1, half + 1)).is_none());
+
+    let mut load = load;
+    for _ in 0..PACKED_READ_CHUNKS_MAX {
+        load = load.with(&size(1, 1)).unwrap();
+    }
+    assert!(load.with(&size(1, 1)).is_none());
+    // A chunk that is as large as a request leaves no room.
+    assert!(Load::new(&size(PACKED_READ_BYTES_MAX, 1))
+        .with(&size(1, 1))
+        .is_none());
 }

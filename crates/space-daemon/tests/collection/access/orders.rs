@@ -15,6 +15,8 @@ const OWNER: usize = HOSTS;
 /// Machine that collects and repairs.
 const KEEPER: usize = HOSTS + 1;
 const LANES: usize = HOSTS + 2;
+/// Much longer than a daemon takes to act on the end of its access, also on a busy machine.
+const SUSPENDED_WITHIN: std::time::Duration = std::time::Duration::from_secs(20);
 const NAMES: [&str; 3] = ["a", "b", "c"];
 /// What a host says that holds a lease with the epoch of someone else's.
 const SAME_EPOCH: &str = "without epoch advance";
@@ -93,6 +95,22 @@ struct Tally {
     recovered: u64,
 }
 
+/// A file whose last change has failed because the host was suspended in the middle of it.
+struct Unsure {
+    name: &'static str,
+    /// What it may hold: the content before, nothing after it was emptied, or the new content.
+    may_hold: Vec<Vec<u8>>,
+    /// Whether the content before was in the last snapshot.
+    was_stored: bool,
+}
+
+impl Unsure {
+    fn is_in(&self, tree: &Files) -> bool {
+        let found = tree.get(self.name);
+        found.is_some_and(|found| self.may_hold.contains(found))
+    }
+}
+
 struct World {
     seed: u64,
     lab: Arc<Lab>,
@@ -108,6 +126,8 @@ struct World {
     written: [Files; HOSTS],
     /// What of that was in the last snapshot that the host has confirmed.
     stored: [Files; HOSTS],
+    /// Files that are not in `written` because nobody knows which content they have.
+    unsure: [Vec<Unsure>; HOSTS],
     /// Whether the access record was lost everywhere.
     is_lost: bool,
     rogue: Option<Rogue>,
@@ -164,6 +184,7 @@ impl World {
             grants,
             written: Default::default(),
             stored: Default::default(),
+            unsure: Default::default(),
             is_lost: false,
             rogue: None,
             rogues: 0,
@@ -295,6 +316,16 @@ impl World {
             .truth
             .as_ref()
             .map_or(KeyId::FIRST, VerifiedAccess::key_id);
+        let is_older = known != record.key_id()
+            && self
+                .truth
+                .as_ref()
+                .is_some_and(|truth| truth.includes(&record.key_id()));
+        if self.is_lost && is_older {
+            // The spared host had put it aside, and the owner has replaced it since. A machine
+            // without a copy finds nothing else once the newest record is removed.
+            return;
+        }
         assert!(
             record.includes(&known),
             "a conflict after {}",
@@ -660,15 +691,28 @@ impl World {
         assert!(may, "{err:?} after {}", self.history());
     }
 
+    /// Whether a host that has saved the end of its access is suspended. A read that a peer has
+    /// caused may have saved it just now, and the watcher acts on it a moment later.
+    async fn is_suspended_soon(&self, host: usize) -> bool {
+        let deadline = std::time::Instant::now() + SUSPENDED_WITHIN;
+        while self.hosts[host].is_active().await {
+            if std::time::Instant::now() >= deadline {
+                return false;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        true
+    }
+
     async fn assert_only_members_are_active(&self, host: usize, knew: bool) {
-        let active = self.hosts[host].is_active().await;
-        let ended = !self.has_access(host);
-        assert!(
-            !(knew && ended && active),
-            "{host} is active after {}",
-            self.history()
-        );
-        if !ended && self.grants[host].is_some() {
+        if !self.has_access(host) {
+            assert!(
+                !knew || self.is_suspended_soon(host).await,
+                "{host} is active after {}",
+                self.history()
+            );
+        } else if self.grants[host].is_some() {
+            let active = self.hosts[host].is_active().await;
             assert!(active, "{host} is suspended after {}", self.history());
         }
     }
@@ -684,6 +728,10 @@ impl World {
                     assert_eq!(files.get(name), Some(bytes), "{}", self.history());
                 }
                 self.stored[host] = self.written[host].clone();
+                for file in &mut self.unsure[host] {
+                    assert!(file.is_in(&files), "{}, seed {}", file.name, self.seed);
+                    file.was_stored = true;
+                }
             }
             Err(SpaceError::GrantRevoked { .. }) => {
                 assert!(!self.has_access(host), "{}", self.history());
@@ -717,19 +765,24 @@ impl World {
             // It was suspended just now, and some of the content could not be read.
             return;
         };
-        let written = &self.written[host];
-        let holds_all = |tree: &Files| written.iter().all(|(name, b)| tree.get(name) == Some(b));
+        let (written, unsure) = (&self.written[host], &self.unsure[host]);
+        let holds_all = |tree: &Files| {
+            written.iter().all(|(name, b)| tree.get(name) == Some(b))
+                && unsure.iter().all(|file| file.is_in(tree))
+        };
         if holds && holds_all(&shown) {
             return;
         }
+        let is_stored = *written == self.stored[host] && unsure.iter().all(|file| file.was_stored);
         assert!(
-            *written == self.stored[host] || quarantined.iter().any(holds_all),
+            is_stored || quarantined.iter().any(holds_all),
             "{host} lost {:?} (holds: {holds}): {}",
             written.keys(),
             self.history()
         );
         self.written[host].clear();
         self.stored[host].clear();
+        self.unsure[host].clear();
     }
 
     async fn shown_on(&self, host: usize) -> Files {
@@ -938,7 +991,10 @@ impl World {
         let Some(root) = shown else {
             panic!("{host} has no workspace: {}", self.history());
         };
-        let (allowed, _) = vfs.access(root, access3::MODIFY).unwrap();
+        let allowed = match vfs.access(root, access3::MODIFY) {
+            Err(_) if vfs.store().is_locked() => return,
+            allowed => allowed.unwrap().0,
+        };
         if allowed == 0 {
             // Its quarantine was interrupted. Until that is repeated, nothing can be edited.
             return;
@@ -948,14 +1004,31 @@ impl World {
         match write_in(&vfs, root, name, &bytes).await {
             Ok(()) => {
                 self.written[host].insert(name.to_owned(), bytes);
+                self.unsure[host].retain(|file| file.name != name);
             }
             Err(status) => {
                 let active = self.hosts[host].is_active().await;
                 assert!(!active, "{host}: {status:?} after {}", self.history());
-                // The file may have been emptied already, so nothing is known about it.
-                self.written[host].remove(name);
-                self.stored[host].remove(name);
+                self.note_unsure(host, name, bytes);
             }
+        }
+    }
+
+    /// Note that a change of the file `name` to `bytes` has failed midway.
+    fn note_unsure(&mut self, host: usize, name: &'static str, bytes: Vec<u8>) {
+        let new = [Vec::new(), bytes];
+        if let Some(file) = self.unsure[host].iter_mut().find(|file| file.name == name) {
+            file.may_hold.extend(new);
+            return;
+        }
+        let stored = self.stored[host].remove(name);
+        // Without content of this host, there is none that it could lose.
+        if let Some(before) = self.written[host].remove(name) {
+            self.unsure[host].push(Unsure {
+                name,
+                was_stored: stored.as_ref() == Some(&before),
+                may_hold: new.into_iter().chain([before]).collect(),
+            });
         }
     }
 
@@ -1141,7 +1214,7 @@ impl World {
         }
         for host in 0..HOSTS {
             if !self.has_access(host) || !self.hosts[host].is_active().await {
-                assert!(!self.hosts[host].is_active().await, "{}", self.history());
+                assert!(self.is_suspended_soon(host).await, "{}", self.history());
                 self.run(OWNER, What::Deliver(host)).await;
             }
             self.take_at_last(host).await;

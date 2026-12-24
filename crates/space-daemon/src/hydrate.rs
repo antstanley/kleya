@@ -5,7 +5,10 @@
 use crate::packlets::{lock, parse_digest_key, read_packlet_header, StoredPacklet};
 use space_core::{
     crypto::{s3_keys, SpaceDomainKeys},
-    limits::{PACKED_READ_BYTES_MAX, PACKED_READ_CHUNKS_MAX, PACKED_READ_GAP_BYTES_MAX},
+    limits::{
+        PACKED_READ_BYTES_MAX, PACKED_READ_CHUNKS_MAX, PACKED_READ_CONTENT_BYTES_MAX,
+        PACKED_READ_GAP_BYTES_MAX,
+    },
     model::{Blake3Digest, PackletIndexEntry},
     packlet::{decode_chunk_frame, SealedUnder},
     ports::{ObjectMeta, ObjectStore},
@@ -46,6 +49,14 @@ impl ChunkLocation {
     pub(crate) fn decode(&self, keys: &SpaceDomainKeys, frame: &[u8]) -> Result<Vec<u8>> {
         decode_chunk_frame(keys, &self.sealed_under, self.index, &self.entry, frame)
     }
+}
+
+/// Size of a chunk in bytes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct ChunkSize {
+    /// What it takes when it is sent.
+    pub(crate) sent: usize,
+    pub(crate) content: usize,
 }
 
 /// What has been learned from packlet headers. One lock guards all parts, so that a packlet
@@ -203,6 +214,7 @@ impl PackletIndex {
     /// Those of `wanted` that a request which begins with the chunk at `first` brings as well, in
     /// the order in which they are stored. They lie behind it in the same packlet, each within
     /// [`PACKED_READ_GAP_BYTES_MAX`] of the one before, and all within [`PACKED_READ_BYTES_MAX`].
+    /// Their content has at most [`PACKED_READ_CONTENT_BYTES_MAX`].
     pub(crate) fn behind(
         &self,
         first: &ChunkLocation,
@@ -222,11 +234,14 @@ impl PackletIndex {
         };
         near.sort_unstable_by_key(|at| at.entry.frame_offset);
         near.truncate(PACKED_READ_CHUNKS_MAX);
-        let mut reached = 0;
+        let (mut reached, mut content) = (0, 0);
         for at in &near {
             let gap = at.entry.frame_offset.saturating_sub(end);
+            content += u64::from(at.entry.uncompressed_len);
+            let is_near = gap <= PACKED_READ_GAP_BYTES_MAX as u64;
+            let has_room = content <= PACKED_READ_CONTENT_BYTES_MAX as u64;
             match at.range() {
-                Ok(range) if gap <= PACKED_READ_GAP_BYTES_MAX as u64 && range.end <= limit => {
+                Ok(range) if is_near && has_room && range.end <= limit => {
                     end = range.end;
                     reached += 1;
                 }
@@ -238,11 +253,14 @@ impl PackletIndex {
         near
     }
 
-    /// Bytes that the chunk takes when it is sent, if they are known.
-    pub(crate) fn sent_bytes(&self, digest: &Blake3Digest) -> Option<usize> {
+    /// How large the chunk is, if that is known.
+    pub(crate) fn size(&self, digest: &Blake3Digest) -> Option<ChunkSize> {
         let known = self.known();
-        let at = known.chunks.get(digest)?;
-        usize::try_from(at.entry.frame_len).ok()
+        let entry = &known.chunks.get(digest)?.entry;
+        Some(ChunkSize {
+            sent: usize::try_from(entry.frame_len).ok()?,
+            content: usize::try_from(entry.uncompressed_len).ok()?,
+        })
     }
 }
 
@@ -423,6 +441,24 @@ mod tests {
     }
 
     #[test]
+    fn one_request_brings_no_more_content_than_the_limit() {
+        let half = u32::try_from(PACKED_READ_CONTENT_BYTES_MAX / 2).unwrap();
+        for (last, reached) in [(half - 1, 2), (half, 2), (half + 1, 1)] {
+            let mut packlet = stored(0..3);
+            for (number, content) in [1, half, last].into_iter().enumerate() {
+                packlet.header.entries[number].frame_offset += 100 * number as u64;
+                packlet.header.entries[number].uncompressed_len = content;
+            }
+            let index = PackletIndex::new();
+            let name = Blake3Digest::hash(b"packlet");
+            index.insert(&name, &packlet).unwrap();
+            let first = index.locate(&numbered(0)).unwrap();
+            let behind = index.behind(&first, &[numbered(1), numbered(2)]);
+            assert_eq!(behind.len(), reached, "{last}");
+        }
+    }
+
+    #[test]
     fn a_request_brings_only_wanted_chunks_behind_its_own() {
         let index = index_of(&[(1_000, 100), (1_100, 100), (1_200, 100), (1_300, 100)]);
         let other = PackletIndex::new();
@@ -437,7 +473,11 @@ mod tests {
         // The same offsets in another packlet say nothing.
         let elsewhere = other.locate(&numbered(7)).unwrap();
         assert!(index.behind(&elsewhere, &wanted).is_empty());
-        assert_eq!(index.sent_bytes(&numbered(3)), Some(100));
-        assert_eq!(index.sent_bytes(&numbered(9)), None);
+        let size = ChunkSize {
+            sent: 100,
+            content: 100,
+        };
+        assert_eq!(index.size(&numbered(3)), Some(size));
+        assert_eq!(index.size(&numbered(9)), None);
     }
 }

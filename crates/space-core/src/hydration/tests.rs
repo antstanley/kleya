@@ -1026,3 +1026,59 @@ fn a_request_that_stops_early_counts_against_its_source() {
     }
     assert_eq!(report(&at, A).failures, 2);
 }
+
+/// A flight for `A` alone whose chunk comes along with a request sent at 0, and that has asked `A`
+/// itself after the usual delay, without a budget for hedges.
+fn has_left_its_ride(at: &mut Selector) -> FlightPlan {
+    while at.budget.spend() {}
+    let mut flight = FlightPlan::new(at, true);
+    flight.ride(ms(0), at, A, ms(0));
+    let due = ms(HEDGE_DELAY_DEFAULT_MS);
+    assert_eq!(flight.next(ms(1), at, true), Step::Wait(Some(due)));
+    assert_eq!(flight.next(due, at, true), Step::Ask(A));
+    assert_eq!(report(at, A).inflight, 1);
+    assert!(matches!(flight.next(due, at, true), Step::Wait(Some(_))));
+    flight
+}
+
+#[test]
+fn a_flight_does_not_wait_longer_for_a_ride_than_for_a_request_of_its_own() {
+    let mut at = selector(&[A], &[]);
+    let mut flight = has_left_its_ride(&mut at);
+    // The ride ends without the chunk. The source is not asked once more.
+    flight.ride_over();
+    assert!(!flight.is_riding());
+    flight.answered(ms(200), &mut at, A, Answer::Missing);
+    assert_eq!(flight.next(ms(200), &mut at, true), Step::End);
+    assert_eq!((report(&at, A).misses, report(&at, A).inflight), (1, 0));
+
+    let mut at = selector(&[A], &[]);
+    let mut flight = has_left_its_ride(&mut at);
+    // What the source says itself counts, but the ride may still bring the chunk.
+    flight.answered(ms(200), &mut at, A, Answer::Missing);
+    assert!(matches!(flight.next(ms(200), &mut at, true), Step::Wait(_)));
+    flight.ride_over();
+    assert_eq!(flight.next(ms(201), &mut at, true), Step::End);
+
+    let mut at = selector(&[A], &[]);
+    let mut flight = has_left_its_ride(&mut at);
+    flight.answered(ms(200), &mut at, A, Answer::Chunk);
+    flight.close(ms(200), &mut at);
+    let status = report(&at, A);
+    assert_eq!((status.hits, status.hedge_wins, status.inflight), (1, 0, 0));
+}
+
+#[test]
+fn a_ride_is_left_only_for_a_place_and_for_a_packlet_that_is_known() {
+    let due = ms(HEDGE_DELAY_DEFAULT_MS);
+    let mut at = selector(&[S3], &[(S3, HydrationStrategy::Adaptive, Some(1))]);
+    let mut other = FlightPlan::new(&mut at, true);
+    assert_eq!(other.next(ms(0), &mut at, true), Step::Ask(S3));
+    let mut flight = FlightPlan::new(&mut at, true);
+    flight.ride(ms(0), &mut at, S3, ms(0));
+    assert!(matches!(flight.next(due, &mut at, true), Step::Wait(_)));
+    other.answered(due, &mut at, S3, Answer::Chunk);
+    // Another flight has found the packlet gone meanwhile.
+    assert!(matches!(flight.next(due, &mut at, false), Step::Wait(_)));
+    assert_eq!(flight.next(due, &mut at, true), Step::Ask(S3));
+}

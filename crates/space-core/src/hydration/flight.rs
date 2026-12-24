@@ -95,6 +95,8 @@ pub struct FlightPlan {
     /// Whether a peer has failed or not answered in time.
     peer_has_failed: bool,
     is_locating: bool,
+    /// The source of a ride for as long as this flight has not asked that source itself.
+    ridden: Option<ChunkSourceId>,
     s3_losses: u32,
 }
 
@@ -117,6 +119,7 @@ impl FlightPlan {
             turn: selector.next_turn(!is_foreground),
             peer_has_failed: false,
             is_locating: false,
+            ridden: None,
             s3_losses: 0,
         }
     }
@@ -162,6 +165,7 @@ impl FlightPlan {
         if !self.running.is_empty() || !self.left.remove(&source) {
             return;
         }
+        self.ridden = Some(source);
         selector.wait_at(self.turn, BTreeSet::new());
         self.patient_until = None;
         self.is_locating &= source != ChunkSourceId::S3;
@@ -189,9 +193,12 @@ impl FlightPlan {
         let Some(index) = self.running.iter().position(|attempt| attempt.is_ride) else {
             return;
         };
-        let ride = self.running.remove(index);
-        let is_new = self.left.insert(ride.source);
-        assert!(is_new && !self.is_riding());
+        self.running.remove(index);
+        if let Some(source) = self.ridden.take() {
+            let is_new = self.left.insert(source);
+            assert!(is_new);
+        }
+        assert!(!self.is_riding());
     }
 
     /// Decide what to do now. `in_index` says whether it is known where S3 has the chunk.
@@ -317,21 +324,38 @@ impl FlightPlan {
         Step::Wait(self.patient_until.filter(|until| now < *until))
     }
 
-    /// The attempt that runs is slow. Ask another source as well, if one can be asked.
+    /// The source of a ride, if it can be asked for the chunk itself. What lies before the chunk
+    /// in the request of the other flight may take much longer than the chunk alone.
+    fn source_of_ride(&self, selector: &Selector, in_index: bool) -> Option<ChunkSourceId> {
+        let source = self.ridden?;
+        let is_known = in_index || source != ChunkSourceId::S3;
+        (is_known && selector.has_place(&source, self.turn)).then_some(source)
+    }
+
+    /// The attempt that runs is slow. Ask another source as well, if one can be asked, or that of a
+    /// ride itself. The latter costs no more than if there had been no ride.
     fn hedge(&mut self, now: Duration, selector: &mut Selector, in_index: bool) -> Step {
         assert!(self.is_foreground() && self.lanes == 1);
-        let Some(source) = self.choose(now, selector, in_index) else {
-            return self.wait_for_answer(now);
-        };
         // Without the budget a flight waits for as long as it would for a source that is silent.
         let slow_at = self.running.first().map(Attempt::slow_at);
-        if slow_at.is_some_and(|at| now < at) && !selector.budget.spend() {
-            self.hedge_at = slow_at;
-            return self.wait_for_answer(now);
+        let is_silent = slow_at.is_some_and(|at| at <= now);
+        let other = self.choose(now, selector, in_index);
+        if let Some(source) = other.filter(|_| is_silent || selector.budget.spend()) {
+            self.hedge_at = None;
+            self.lanes = 2;
+            return self.ask(now, selector, source, true);
         }
-        self.hedge_at = None;
-        self.lanes = 2;
-        self.ask(now, selector, source, true)
+        if let Some(source) = self.source_of_ride(selector, in_index) {
+            self.ridden = None;
+            self.left.insert(source);
+            self.hedge_at = None;
+            self.lanes = 2;
+            return self.ask(now, selector, source, false);
+        }
+        if other.is_some() && self.ridden.is_none() {
+            self.hedge_at = slow_at;
+        }
+        self.wait_for_answer(now)
     }
 
     /// Whether a source might have the chunk that was not asked because of the rules.

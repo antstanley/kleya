@@ -294,21 +294,35 @@ impl ChunkFlights {
     /// Fetch `digests` into the local cache when there is a place for prefetch. Fetches none while
     /// the cache cannot store chunks, because each would be fetched again when it is read.
     pub fn prefetch(&self, digests: &[Blake3Digest]) {
-        if self.shared.store.is_cache_failing() {
+        if !self.shared.store.is_cache_failing() {
+            Shared::prefetch(&self.shared, &mut self.shared.state(), digests, None);
+        }
+    }
+
+    /// The same for a read of `read` that is about to begin. Its request is made first and may
+    /// bring some of `digests`. The others are not asked for before `read` has arrived, because
+    /// they would take most of a slow link from it.
+    pub fn prefetch_behind(&self, read: &Blake3Digest, digests: &[Blake3Digest]) {
+        if digests.is_empty() || self.shared.store.is_cache_failing() {
             return;
         }
+        // The flight of `read` cannot see who waits before all of them do.
         let mut state = self.shared.state();
-        for digest in digests {
-            let waiting = state.flights.values();
-            let waiting = waiting.filter(|entry| !entry.intent.is_foreground());
-            if waiting.count() >= HYDRATION_PREFETCH_QUEUED_MAX {
-                debug!("enough chunks wait for prefetch; the rest is read when needed");
-                return;
-            }
-            if !state.closed && !state.is_flying(digest) {
-                Shared::launch(&self.shared, &mut state, digest, FetchIntent::prefetch());
-            }
+        if state.closed {
+            return;
         }
+        if !state.is_flying(read) {
+            Shared::launch(
+                &self.shared,
+                &mut state,
+                read,
+                FetchIntent::foreground(),
+                None,
+            );
+        }
+        let first = state.flights.get(read).map(|entry| entry.progress.clone());
+        assert!(first.is_some());
+        Shared::prefetch(&self.shared, &mut state, digests, first.as_ref());
     }
 
     /// Abort every flight that no flush waits for, because the server has stopped.
@@ -396,7 +410,13 @@ impl ChunkFlights {
             return None;
         }
         if !state.is_flying(digest) {
-            Shared::launch(&self.shared, &mut state, digest, FetchIntent::foreground());
+            Shared::launch(
+                &self.shared,
+                &mut state,
+                digest,
+                FetchIntent::foreground(),
+                None,
+            );
         }
         let State { flights, cold, .. } = &mut *state;
         let entry = flights.get_mut(digest)?;
@@ -489,8 +509,41 @@ impl Shared {
         lock(&self.state)
     }
 
-    /// Spawn a flight for `digest`, which has none.
-    fn launch(shared: &Arc<Self>, state: &mut State, digest: &Blake3Digest, intent: FetchIntent) {
+    /// Queue a flight for each of `digests`, which asks no source before `first` has ended.
+    fn prefetch(
+        shared: &Arc<Self>,
+        state: &mut State,
+        digests: &[Blake3Digest],
+        first: Option<&watch::Receiver<Progress>>,
+    ) {
+        for digest in digests {
+            let waiting = state.flights.values();
+            let waiting = waiting.filter(|entry| !entry.intent.is_foreground());
+            if waiting.count() >= HYDRATION_PREFETCH_QUEUED_MAX {
+                debug!("enough chunks wait for prefetch; the rest is read when needed");
+                return;
+            }
+            if !state.closed && !state.is_flying(digest) {
+                Self::launch(
+                    shared,
+                    state,
+                    digest,
+                    FetchIntent::prefetch(),
+                    first.cloned(),
+                );
+            }
+        }
+    }
+
+    /// Spawn a flight for `digest`, which has none. If it is a prefetch, it asks no source before
+    /// `first` has ended.
+    fn launch(
+        shared: &Arc<Self>,
+        state: &mut State,
+        digest: &Blake3Digest,
+        intent: FetchIntent,
+        first: Option<watch::Receiver<Progress>>,
+    ) {
         assert!(!state.closed);
         state.next_number += 1;
         let number = state.next_number;
@@ -504,6 +557,7 @@ impl Shared {
             intent: intent.among(others),
             progress: sender,
             aborted: Arc::clone(&aborted),
+            first,
             _wanted: intent.changes(),
         };
         let entry = Entry {
@@ -572,6 +626,8 @@ struct Flight {
     intent: FetchIntent,
     progress: watch::Sender<Progress>,
     aborted: Arc<Mutex<bool>>,
+    /// The flight of a read that comes before this prefetch.
+    first: Option<watch::Receiver<Progress>>,
     /// Shows that the chunk is still wanted, from the moment on in which others see the flight.
     _wanted: Changes,
 }
@@ -629,16 +685,19 @@ impl Flight {
     }
 
     /// Take one of the places for prefetch, or `None` as soon as somebody waits for the chunk. No
-    /// place is taken while the chunk comes along with the request of another flight.
+    /// place is taken while the chunk comes along with the request of another flight, or before
+    /// the read that comes first has its chunk.
     async fn prefetch_place(&self) -> Option<OwnedSemaphorePermit> {
         let mut changes = self.intent.changes();
+        let mut first = self.first.clone();
         loop {
             let is_riding = self.intent.ride().is_some();
             let places = Arc::clone(&self.shared.prefetch_places);
             tokio::select! {
                 biased;
                 () = self.intent.raised() => return None,
-                place = places.acquire_owned(), if !is_riding => {
+                () = ended(first.as_mut()), if first.is_some() => first = None,
+                place = places.acquire_owned(), if !is_riding && first.is_none() => {
                     if self.intent.ride().is_none() {
                         return place.ok();
                     }
@@ -693,6 +752,16 @@ impl Flight {
             flights.remove(&self.digest);
         }
         self.progress.send_replace(Progress::Ended(first, outcome));
+    }
+}
+
+/// Wait until the flight with this progress is over.
+async fn ended(progress: Option<&mut watch::Receiver<Progress>>) {
+    if let Some(progress) = progress {
+        // An error says that it was aborted.
+        let _ = progress
+            .wait_for(|at| matches!(at, Progress::Ended(..)))
+            .await;
     }
 }
 

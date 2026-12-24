@@ -238,6 +238,9 @@ pub const PACKED_READ_BYTES_MAX: usize = 65_536;
 pub const PACKED_READ_GAP_BYTES_MAX: usize = 16_384;
 /// Chunks that one request brings beside the one it was made for.
 pub const PACKED_READ_CHUNKS_MAX: usize = 64;
+/// Content of these chunks in bytes (1 MiB). They may be much larger than their frames, and are
+/// held in memory until they are stored.
+pub const PACKED_READ_CONTENT_BYTES_MAX: usize = 1_048_576;
 /// Waiting chunks, the oldest first, that are looked at for one request.
 pub const PACKED_READ_CANDIDATES_MAX: usize = 256;
 /// Longest time in milliseconds for which an attempt to get a chunk from one source may bring
@@ -369,6 +372,7 @@ const _: () = assert!(CHUNK_MAX_BYTES <= PREFETCH_MAX_BYTES);
 const _: () = assert!(PACKED_READ_GAP_BYTES_MAX < PACKED_READ_BYTES_MAX);
 const _: () = assert!(PACKED_READ_BYTES_MAX <= CHUNK_AVG_BYTES);
 const _: () = assert!(PACKED_READ_CHUNKS_MAX <= PACKED_READ_CANDIDATES_MAX);
+const _: () = assert!(CHUNK_MAX_BYTES <= PACKED_READ_CONTENT_BYTES_MAX);
 const _: () = assert!(PACKED_READ_CANDIDATES_MAX <= HYDRATION_PREFETCH_QUEUED_MAX);
 const _: () = assert!(HYDRATION_ATTEMPT_TIMEOUT_MS < COLD_READ_TIMEOUT_SECONDS * 1_000);
 const _: () = assert!(COLD_READ_TIMEOUT_SECONDS * 1_000 < HYDRATION_ATTEMPT_TOTAL_MS);

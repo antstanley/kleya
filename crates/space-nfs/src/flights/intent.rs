@@ -28,15 +28,16 @@ struct Wish {
 }
 
 impl Wish {
-    /// Whether nobody has asked a source for the chunk.
+    /// Whether the chunk is one for prefetch that nobody has asked a source for.
     const fn is_waiting(&self) -> bool {
-        !self.is_asked && matches!(self.ride, Ride::Never)
+        !self.is_foreground && !self.is_asked && matches!(self.ride, Ride::Never)
     }
 }
 
 /// The chunks that others want at the same time.
 pub(super) trait Waiting: Send + Sync {
-    /// Some of those that no source was asked for, in the order in which they were asked for here.
+    /// Some of those that nobody waits for yet and that no source was asked for, in the order in
+    /// which they were asked for here.
     fn waiting(&self) -> Vec<Blake3Digest>;
 
     /// The intent of the flight for `digest`, if there is one.
@@ -134,7 +135,9 @@ impl FetchIntent {
         }
     }
 
-    /// Whether neither a source was asked for the chunk nor another request brings it.
+    /// Whether another request may take the chunk along: nobody waits for it, no source was asked
+    /// for it, and no request brings it. One that somebody waits for is asked for at once, and must
+    /// not wait for what lies before it in the request of another.
     pub(super) fn is_waiting(&self) -> bool {
         self.wish.borrow().is_waiting()
     }
@@ -157,8 +160,8 @@ impl FetchIntent {
         Changes(self.wish.subscribe())
     }
 
-    /// Other chunks that are wanted and that no source was asked for, those first that have waited
-    /// longest.
+    /// Other chunks that are queued for prefetch and that no source was asked for, those first that
+    /// have waited longest.
     #[must_use]
     pub fn waiting(&self) -> Vec<Blake3Digest> {
         let others = self.others.as_ref().and_then(Weak::upgrade);

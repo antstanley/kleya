@@ -908,8 +908,10 @@ impl SpaceVfs {
     }
 
     /// Queue other files of the directory if this read of `file_ino` makes them likely to be read.
-    /// Called before the read asks for its own chunk, so that one request can bring them as well.
-    fn prefetch_siblings(&self, file_ino: u64, is_cold: bool) {
+    /// Called before the read asks for its own chunk `digest`, so that its request can bring them
+    /// as well.
+    fn prefetch_siblings(&self, file_ino: u64, digest: &Blake3Digest) {
+        let is_cold = !self.store.has_cached_chunk(digest);
         let Some((directory, name)) = self.parent_of(file_ino) else {
             return;
         };
@@ -917,7 +919,11 @@ impl SpaceVfs {
         let mut chunks = self.siblings.note(&self.store, parent, file_ino, is_cold);
         // Packlets have them in this order, so that the first request can bring many of them.
         chunks.sort_unstable();
-        self.flights.prefetch(&chunks);
+        if is_cold {
+            self.flights.prefetch_behind(digest, &chunks);
+        } else {
+            self.flights.prefetch(&chunks);
+        }
     }
 
     /// Queue the chunks that will be needed next if the file is read from start to end.
@@ -945,7 +951,7 @@ impl SpaceVfs {
         file_ino: u64,
         digest: &Blake3Digest,
     ) -> std::result::Result<Arc<Vec<u8>>, NfsStat3> {
-        self.prefetch_siblings(file_ino, !self.store.has_cached_chunk(digest));
+        self.prefetch_siblings(file_ino, digest);
         let read = self.flights.read(digest).await;
         let chunk = read.map_err(|unavailable| match unavailable {
             Unavailable::NotYet => NfsStat3::Jukebox,

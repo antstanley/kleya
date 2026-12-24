@@ -5,14 +5,14 @@
 //! own flight, which asks every source by the usual rules.
 
 use crate::{
-    hydrate::{ChunkLocation, PackletIndex},
+    hydrate::{ChunkLocation, ChunkSize, PackletIndex},
     mesh::PeerClient,
     selection::{Passenger, Reply, Request, Rest},
     sources::S3Access,
 };
 use space_core::{
     crypto::{s3_keys, SpaceDomainKeys},
-    limits::{PACKED_READ_BYTES_MAX, PACKED_READ_CHUNKS_MAX},
+    limits::{PACKED_READ_BYTES_MAX, PACKED_READ_CHUNKS_MAX, PACKED_READ_CONTENT_BYTES_MAX},
     model::Blake3Digest,
     ports::RangeParts,
     progress::Progress,
@@ -165,24 +165,59 @@ pub(crate) async fn from_peer(
 /// The chunks to ask a peer for beside `digest`: those that have waited longest, as many as one
 /// request may bring.
 fn beside(index: &PackletIndex, digest: &Blake3Digest, request: &Request) -> Vec<Passenger> {
-    let Some(mut bytes) = index.sent_bytes(digest) else {
+    let Some(own) = index.size(digest) else {
         return Vec::new();
     };
+    let mut load = Load::new(&own);
     let mut others = Vec::new();
     for other in request.waiting() {
-        let Some(len) = index.sent_bytes(&other) else {
+        let Some(size) = index.size(&other) else {
             continue;
         };
-        if bytes + len > PACKED_READ_BYTES_MAX || others.len() == PACKED_READ_CHUNKS_MAX {
+        let Some(more) = load.with(&size) else {
             break;
-        }
+        };
         if let Some(chunk) = request.take(&other) {
-            bytes += len;
+            load = more;
             others.push(chunk);
         }
     }
-    assert!(others.is_empty() || bytes <= PACKED_READ_BYTES_MAX);
+    assert_eq!(others.len(), load.others);
+    assert!(others.len() <= PACKED_READ_CHUNKS_MAX);
     others
+}
+
+/// What one request to a peer brings.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Load {
+    sent: usize,
+    /// Content of the other chunks.
+    content: usize,
+    others: usize,
+}
+
+impl Load {
+    /// Only the chunk that the request is made for, however large that is.
+    const fn new(own: &ChunkSize) -> Self {
+        Self {
+            sent: own.sent,
+            content: 0,
+            others: 0,
+        }
+    }
+
+    /// With one more chunk, or `None` if one request may not bring that much.
+    fn with(self, size: &ChunkSize) -> Option<Self> {
+        let more = Self {
+            sent: self.sent.checked_add(size.sent)?,
+            content: self.content.checked_add(size.content)?,
+            others: self.others + 1,
+        };
+        let has_room = more.sent <= PACKED_READ_BYTES_MAX
+            && more.content <= PACKED_READ_CONTENT_BYTES_MAX
+            && more.others <= PACKED_READ_CHUNKS_MAX;
+        has_room.then_some(more)
+    }
 }
 
 /// Hand `bytes` over to the flight of `digest`, or tell it that the peer does not have them.

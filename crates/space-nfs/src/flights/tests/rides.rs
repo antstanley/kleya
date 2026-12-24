@@ -92,6 +92,86 @@ impl Bench {
 }
 
 #[tokio::test(start_paused = true)]
+async fn a_read_takes_others_along_and_comes_before_the_rest_of_them() {
+    let bench = Bench::start(0, 2).await;
+    let source = Source::new(Mode::Deliver, SECOND);
+    let hydrator = Arc::clone(&source) as Arc<dyn ChunkHydrator>;
+    let flights = ChunkFlights::new(
+        Arc::clone(&bench.store),
+        hydrator,
+        ColdReadPolicy::default(),
+    );
+    let asked = || source.asked();
+    let next: Vec<_> = (2..6).map(digest).collect();
+    flights.prefetch_behind(&digest(0), &next);
+    let read = digest(0);
+    let read = flights.read(&read);
+    let others = async {
+        sleep(SECOND.saturating_sub(MILLI)).await;
+        // Only the read has asked.
+        assert_eq!(asked(), 1);
+    };
+    let (read, ()) = tokio::join!(read, others);
+    assert_eq!(*read.unwrap().bytes, chunk(0));
+    sleep(MILLI).await;
+    assert_eq!(asked(), 5);
+    // One of them does not wait for the first read once somebody waits for it.
+    flights.prefetch_behind(&digest(6), &[digest(7)]);
+    sleep(MILLI).await;
+    assert_eq!(asked(), 6);
+    let joined = digest(7);
+    let joined = flights.read(&joined);
+    let others = async {
+        sleep(MILLI).await;
+        assert_eq!(asked(), 7);
+    };
+    let (joined, ()) = tokio::join!(joined, others);
+    assert!(joined.is_ok());
+
+    // The request of the read finds all of them waiting.
+    let next: Vec<_> = (11..15).map(digest).collect();
+    bench.flights.prefetch_behind(&digest(10), &next);
+    sleep(MILLI).await;
+    assert_eq!(*lock(&bench.carrier.waiting), next);
+    assert_eq!(bench.asked().len(), 3);
+}
+
+#[tokio::test(start_paused = true)]
+async fn prefetch_goes_on_after_a_read_that_has_failed_and_not_after_the_end() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = EncryptedLocalStore::open(dir.path(), [3; 32], 1 << 30).unwrap();
+    let source = Source::new(Mode::Fail, SECOND);
+    let hydrator = Arc::clone(&source) as Arc<dyn ChunkHydrator>;
+    let flights = ChunkFlights::new(Arc::new(store), hydrator, ColdReadPolicy::default());
+    flights.prefetch_behind(&digest(0), &[]);
+    sleep(MILLI).await;
+    assert_eq!(source.asked(), 0);
+    flights.prefetch_behind(&digest(0), &[digest(1)]);
+    sleep(SECOND.saturating_sub(MILLI)).await;
+    assert_eq!(source.asked(), 1);
+    sleep(2 * MILLI).await;
+    assert_eq!(source.asked(), 2);
+    flights.close();
+    flights.prefetch_behind(&digest(2), &[digest(3)]);
+    sleep(SECOND).await;
+    assert_eq!(source.asked(), 2);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_chunk_that_somebody_waits_for_is_not_taken_along() {
+    let bench = Bench::start(0, 1).await;
+    let (first, read) = (digest(0), digest(1));
+    // The first one is asked for first, and sees the other one waiting.
+    let (_, _) = tokio::join!(bench.flights.read(&first), bench.flights.read(&read));
+    assert!(lock(&bench.carrier.waiting).is_empty());
+    assert_eq!(bench.asked(), [first, read]);
+    let intent = FetchIntent::prefetch();
+    assert!(intent.is_waiting());
+    intent.raise();
+    assert!(!intent.is_waiting());
+}
+
+#[tokio::test(start_paused = true)]
 async fn one_request_serves_every_flight_whose_chunk_it_brings() {
     let bench = Bench::start(4, 3).await;
     assert_eq!(bench.asked(), [digest(0)]);

@@ -635,6 +635,7 @@ async fn an_aborted_flight_does_not_store_what_it_has_received() {
         intent: FetchIntent::foreground(),
         progress,
         aborted: Arc::new(Mutex::new(true)),
+        first: None,
         _wanted: FetchIntent::foreground().changes(),
     };
     flight.keep(&chunk(1));
