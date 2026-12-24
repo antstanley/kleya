@@ -83,7 +83,6 @@ pub struct FlightPlan {
     /// Until when somebody waits for a place at the best source, though a worse one has a place.
     patient_until: Option<Duration>,
     turn: Turn,
-    is_foreground: bool,
     /// Whether a peer has failed or not answered in time.
     peer_has_failed: bool,
     is_locating: bool,
@@ -107,19 +106,22 @@ impl FlightPlan {
             hedge_at: None,
             patient_until: None,
             turn: selector.next_turn(!is_foreground),
-            is_foreground,
             peer_has_failed: false,
             is_locating: false,
             s3_losses: 0,
         }
     }
 
+    /// Whether somebody waits for the chunk.
+    const fn is_foreground(&self) -> bool {
+        !self.turn.is_prefetch
+    }
+
     /// Note that somebody waits for the chunk now.
     pub fn raise(&mut self, now: Duration, selector: &mut Selector) {
-        if self.is_foreground {
+        if self.is_foreground() {
             return;
         }
-        self.is_foreground = true;
         selector.budget.count_flight();
         selector.wait_at(self.turn, BTreeSet::new());
         self.turn.is_prefetch = false;
@@ -216,7 +218,7 @@ impl FlightPlan {
         let was_left = self.left.remove(&source);
         assert!(was_left);
         selector.wait_at(self.turn, BTreeSet::new());
-        let is_prefetch = !self.is_foreground;
+        let is_prefetch = self.turn.is_prefetch;
         selector.begin(&source, is_prefetch);
         self.patient_until = None;
         // S3 is only asked for a chunk that is in the index, so the search is over.
@@ -227,7 +229,7 @@ impl FlightPlan {
             is_hedge,
             is_prefetch,
         });
-        if self.is_foreground && self.lanes == 1 {
+        if self.is_foreground() && self.lanes == 1 {
             self.hedge_at = Some(now + selector.hedge_delay(now, &source));
         }
         Step::Ask(source)
@@ -243,7 +245,7 @@ impl FlightPlan {
         let is_unknown = !in_index && candidates.contains(&ChunkSourceId::S3);
         let wanted = self.acceptable(now, selector, in_index);
         let known = candidates.len() - usize::from(is_unknown);
-        let is_choosy = self.is_foreground && wanted.len() < known;
+        let is_choosy = self.is_foreground() && wanted.len() < known;
         if let (true, None, Some(best)) = (is_choosy, self.patient_until, wanted.first()) {
             self.patient_until = Some(now + selector.hedge_delay(now, best));
         }
@@ -257,7 +259,7 @@ impl FlightPlan {
 
     /// The attempt that runs is slow. Ask another source as well, if one can be asked.
     fn hedge(&mut self, now: Duration, selector: &mut Selector, in_index: bool) -> Step {
-        assert!(self.is_foreground && self.lanes == 1);
+        assert!(self.is_foreground() && self.lanes == 1);
         let Some(source) = self.choose(now, selector, in_index) else {
             return self.wait_for_answer(now);
         };

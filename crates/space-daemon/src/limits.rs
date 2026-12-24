@@ -55,8 +55,8 @@ pub const ATTEMPT_TOTAL_TIMEOUT: Duration = Duration::from_millis(HYDRATION_ATTE
 /// Deadline for `kleyad` to open a stream to a peer.
 ///
 /// A peer limits how many streams are open at once, and so many are never needed here: chunk
-/// requests that bring nothing end after [`ATTEMPT_TIMEOUT`]. A peer that lets this host open none for that long is
-/// of no use, and the session is ended and dialed again.
+/// requests that bring nothing end after [`ATTEMPT_TIMEOUT`]. A peer that lets this host open none
+/// for that long is of no use, and the session is ended and dialed again.
 pub const STREAM_OPEN_TIMEOUT: Duration = ATTEMPT_TIMEOUT;
 
 /// Deadline for listing `peers/`, and for reading one presence record.

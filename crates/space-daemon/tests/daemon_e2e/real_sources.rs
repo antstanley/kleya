@@ -139,6 +139,7 @@ impl World {
                 sign_program: DEFAULT_SIGN_PROGRAM.into(),
                 os_mounts: Arc::new(FakeMounts::default()),
                 clock: Arc::new(SystemClock),
+                heartbeats_on_request: false,
             };
             start(options, CancellationToken::new()).unwrap()
         });
