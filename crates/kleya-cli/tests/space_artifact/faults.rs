@@ -42,7 +42,7 @@ async fn a_version_that_a_program_reads_can_be_replaced() {
         assert!(started.elapsed() < START_LIMIT, "the earlier version stays");
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
-    unmount(&host.mountpoint).await;
+    host.end().await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -69,7 +69,7 @@ async fn a_file_is_only_abandoned_once_nobody_has_it_locked() {
         // Its process ends.
         drop(slow.take());
     }
-    unmount(&host.mountpoint).await;
+    host.end().await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -92,7 +92,7 @@ async fn a_publish_that_is_told_to_end_leaves_nothing() {
     let out = ended(child).await;
     assert_eq!((out.code, &*out.stdout), (Some(130), ""), "{out:?}");
     assert_eq!(host.names("artifacts").await, [""; 0]);
-    unmount(&host.mountpoint).await;
+    host.end().await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -149,5 +149,5 @@ async fn a_get_into_a_pipe_that_nobody_reads_can_be_interrupted() {
     signal(&child, Signal::INT);
     let out = tokio::time::timeout(Duration::from_secs(10), ended(child)).await;
     assert_eq!(out.expect("it goes on").code, Some(130));
-    unmount(&host.mountpoint).await;
+    host.end().await;
 }

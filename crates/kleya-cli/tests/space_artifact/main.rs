@@ -34,7 +34,7 @@ use std::{
     sync::Arc,
     time::{Duration, Instant},
 };
-use tokio::process::Command;
+use tokio::{process::Command, task::JoinHandle};
 
 /// Longest time for a command to begin what it has to do.
 const START_LIMIT: Duration = Duration::from_secs(60);
@@ -52,6 +52,7 @@ struct Host {
     // Unmounts before the directories are removed.
     guard: Option<MountGuard>,
     server: Option<NfsServerHandle>,
+    answers: JoinHandle<()>,
     mountpoint: PathBuf,
     home: tempfile::TempDir,
     _state: tempfile::TempDir,
@@ -126,14 +127,25 @@ impl Host {
         let spaces = CapabilityName::new("spaces").unwrap();
         let socket = capability_socket_path(&home.path().join("run"), &spaces, "demo").unwrap();
         let listener = PrivateUnixListener::bind(socket).unwrap();
-        tokio::spawn(answer(listener, vfs, mountpoint.display().to_string()));
+        let answers = tokio::spawn(answer(listener, vfs, mountpoint.display().to_string()));
         Self {
             guard: Some(guard),
             server: Some(server),
+            answers,
             mountpoint,
             home,
             _state: state,
         }
+    }
+
+    /// Unmount, and close the store.
+    async fn end(mut self) {
+        unmount(&self.mountpoint).await;
+        if let Some(server) = self.server.take() {
+            server.shutdown().await;
+        }
+        self.answers.abort();
+        let _ = self.answers.await;
     }
 
     fn at(&self, path: &str) -> PathBuf {
@@ -242,7 +254,7 @@ async fn a_published_file_is_complete_read_only_and_listed_by_its_whole_key() {
     let json: serde_json::Value = serde_json::from_str(&listed.stdout).unwrap();
     assert_eq!(json["items"][1]["key"], "ci/pr 42/a.bin", "{json}");
     assert_eq!(host.names("artifacts").await, ["a.bin", "ci"]);
-    unmount(&host.mountpoint).await;
+    host.end().await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -274,7 +286,7 @@ async fn what_programs_write_and_move_there_is_listed_for_what_it_is() {
         "{hint}"
     );
     assert_eq!(host.names("artifacts").await, ["direct", "v1"]);
-    unmount(&host.mountpoint).await;
+    host.end().await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -307,7 +319,7 @@ async fn an_interrupted_publish_leaves_the_earlier_version_and_no_other_file() {
     assert_eq!((out.code, &*out.stdout), (Some(130), ""), "{out:?}");
     assert_eq!(host.names("artifacts").await, ["key"]);
     assert_eq!(host.read("artifacts/key").await, b"old");
-    unmount(&host.mountpoint).await;
+    host.end().await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -341,5 +353,5 @@ async fn a_file_that_does_not_fit_on_the_disk_is_not_published() {
     assert_eq!(host.run(&publish).await.code, Some(0));
     let listed = host.run(&["list", "demo"]).await;
     assert_eq!(listed, printed("dir/other\nkey\n"));
-    unmount(&host.mountpoint).await;
+    host.end().await;
 }

@@ -534,4 +534,5 @@ async fn a_directory_too_large_to_publish_on_a_full_disk_stays_where_it_was() {
     std::fs::remove_file(other).unwrap();
     assert_eq!(at.client.mkdir(&at.dev, "directory").await.0, 0);
     assert_eq!(at.vfs.list_artifacts(None).unwrap().artifacts, []);
+    at.server.shutdown().await;
 }
