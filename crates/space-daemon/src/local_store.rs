@@ -126,6 +126,10 @@ impl StoreDir {
         self.delete()?;
         ensure_private_dir(&self.path)
             .map_err(|err| SpaceError::Io(io::Error::other(err.to_string())))?;
+        // Its name, and that of the directory of the Space, may be new.
+        for dir in self.path.ancestors().skip(1).take(2) {
+            File::open(dir)?.sync_all()?;
+        }
         crash_point();
         LocalStoreRecord::new(space_id)
     }
@@ -209,7 +213,8 @@ impl LocalStore {
         if self.store.is_locked() {
             return Ok(());
         }
-        let is_flushed = self.is_flushed();
+        // The record must not be ahead of the store that it speaks about.
+        let is_flushed = self.store.sync().and_then(|()| self.is_flushed());
         self.store.lock();
         crash_point();
         self.set_flushed(is_flushed?)

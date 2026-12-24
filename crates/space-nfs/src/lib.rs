@@ -27,6 +27,7 @@ mod readahead;
 mod reserve;
 pub mod rpc;
 pub mod server;
+mod stability;
 pub mod storage;
 pub mod vfs;
 mod volume;
@@ -46,7 +47,7 @@ pub use mount::{
     prepare_mountpoint, unmount_space, MountRequest,
 };
 pub use server::{NfsServer, NfsServerHandle};
-pub use storage::{EncryptedLocalStore, Room, StoreTx};
+pub use storage::{EncryptedLocalStore, Room, StoreTx, SyncStats};
 pub use vfs::{
     Capture, EditTimes, FlushedFile, HeldFile, Kept, Reclaimed, RemoteFile, SpaceVfs, Staged,
     UnflushedContent,

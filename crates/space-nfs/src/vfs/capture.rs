@@ -36,7 +36,9 @@ impl SpaceVfs {
         let mut tx = self.store.begin(Room::Reserve)?;
         let until_ns = self.store.next_monotonic_ns();
         tx.update_edits(|edits| edits.capture(workspace))?;
-        tx.commit()?;
+        // Writers do not wait for the disk here. The daemon makes this and every edit in the
+        // snapshot durable before a lease names the snapshot.
+        tx.commit_unsynced()?;
         let (view, pin) = self.store.pinned_view()?;
         self.edit_clock.forget(workspace);
         Ok(Capture {

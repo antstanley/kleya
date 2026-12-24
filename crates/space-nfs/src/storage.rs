@@ -2,13 +2,16 @@
 //! and encrypted `NVMe` chunk LRU cache.
 
 mod decoded;
+pub(crate) mod disk;
 mod edits;
 mod pins;
+mod stable;
 mod tx;
 mod view;
 
 pub use edits::{EditLedger, EditMark, EditState};
 pub use pins::ExtentPin;
+pub use stable::{Change, SyncStats};
 pub use tx::StoreTx;
 pub use view::{ExtentList, StoreView};
 
@@ -21,8 +24,11 @@ use crate::{
     volume::{measure_volume_of, VolumeSpace},
 };
 use decoded::DecodedInodes;
+use disk::Disk;
 use pins::Pins;
-use redb::{Database, ReadTransaction, ReadableTable, TableDefinition, WriteTransaction};
+use redb::{
+    Database, Durability, ReadTransaction, ReadableTable, TableDefinition, WriteTransaction,
+};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use space_core::{
     crypto::{open_local_blob, seal_local_blob},
@@ -30,6 +36,7 @@ use space_core::{
     model::{Blake3Digest, ChunkRef, InodePayload},
     Result, SpaceError,
 };
+use stable::Stable;
 use std::{
     collections::{BTreeMap, BTreeSet},
     ffi::OsString,
@@ -55,6 +62,8 @@ const EXTENTS_TABLE: TableDefinition<(u64, u64), u64> = TableDefinition::new("ex
 
 /// File of the database. It exists only once the database has a root inode.
 const DATABASE_FILE: &str = "meta.redb";
+/// Directory with a file for each extent.
+const EXTENTS_DIR: &str = "upper";
 /// Database that is still being created.
 const DATABASE_FILE_NEW: &str = "meta.redb.new";
 /// File whose space is given up when the volume is full.
@@ -269,7 +278,9 @@ pub(crate) fn try_borrow_key(key: &RwLock<LocalKey>) -> Option<RwLockReadGuard<'
 
 /// Encrypted local persistence engine backed by `redb` + `64 KiB` AEAD extents + chunk LRU cache.
 pub struct EncryptedLocalStore {
-    db: Database,
+    /// Comes before the database, which has to end after it.
+    stable: Stable,
+    db: Arc<Database>,
     upper_dir: PathBuf,
     cache: ChunkCache,
     k_local: Arc<RwLock<LocalKey>>,
@@ -282,7 +293,7 @@ pub struct EncryptedLocalStore {
     /// Version of the next extent that is written.
     extent_seq: AtomicU64,
     /// Held shared while extents are looked up and read, and exclusively to delete replaced ones.
-    extents_in_use: RwLock<()>,
+    extents_in_use: Arc<RwLock<()>>,
     /// Replaced extents that snapshots still have to read.
     pins: Pins,
 }
@@ -446,12 +457,11 @@ impl EncryptedLocalStore {
             Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e.into()),
             _ => {}
         }
-        let db = Database::create(&unfinished).map_err(map_redb)?;
-        restrict(&unfinished, 0o600)?;
+        let (disk, db) = Disk::open(&unfinished, state_dir.join(EXTENTS_DIR), true)?;
         crash_point();
         create_tables(&db)?;
         crash_point();
-        let store = Self::with_database(state_dir, db, k_local, cache_max_bytes, reserve)?;
+        let store = Self::with_database(state_dir, (disk, db), k_local, cache_max_bytes, reserve)?;
         let owner = (store.owner_uid, store.owner_gid);
         let now = store.next_monotonic_ns();
         let mut tx = store.begin(Room::Free)?;
@@ -472,9 +482,10 @@ impl EncryptedLocalStore {
         cache_max_bytes: u64,
         reserve: Reserve,
     ) -> Result<Self> {
-        let db = Database::open(state_dir.join(DATABASE_FILE)).map_err(map_redb)?;
+        let path = state_dir.join(DATABASE_FILE);
+        let (disk, db) = Disk::open(&path, state_dir.join(EXTENTS_DIR), false)?;
         verify_root(&db, &k_local)?;
-        let store = Self::with_database(state_dir, db, k_local, cache_max_bytes, reserve)?;
+        let store = Self::with_database(state_dir, (disk, db), k_local, cache_max_bytes, reserve)?;
         if let Some(raw) = store.get_meta(META_NEXT_INO)? {
             let saved = <[u8; 8]>::try_from(raw).map_or(0, u64::from_be_bytes);
             let next = saved.max(FIRST_DYNAMIC_INO);
@@ -486,12 +497,12 @@ impl EncryptedLocalStore {
 
     fn with_database(
         state_dir: &Path,
-        db: Database,
+        (disk, db): (Disk, Database),
         k_local: Zeroizing<[u8; AEAD_KEY_BYTES]>,
         cache_max_bytes: u64,
         reserve: Reserve,
     ) -> Result<Self> {
-        let upper_dir = state_dir.join("upper");
+        let upper_dir = state_dir.join(EXTENTS_DIR);
         let cache_dir = state_dir.join("cache");
         for dir in [&upper_dir, &cache_dir] {
             fs::create_dir_all(dir)?;
@@ -502,7 +513,15 @@ impl EncryptedLocalStore {
         let measure = measure_volume_of(state_dir.to_path_buf());
         let cache_key = Arc::clone(&k_local);
         let cache = ChunkCache::open(cache_dir, cache_key, cache_max_bytes, measure, reserve)?;
+        let (db, extents_in_use) = (Arc::new(db), Arc::new(RwLock::new(())));
+        let stable = Stable::start(
+            Arc::clone(&db),
+            disk,
+            Arc::clone(&extents_in_use),
+            cache.makes_room_for_records(),
+        )?;
         Ok(Self {
+            stable,
             db,
             upper_dir,
             cache,
@@ -513,7 +532,7 @@ impl EncryptedLocalStore {
             next_ino: AtomicU64::new(FIRST_DYNAMIC_INO),
             last_ns: AtomicU64::new(wall_nanos()),
             extent_seq: AtomicU64::new(1),
-            extents_in_use: RwLock::new(()),
+            extents_in_use,
             pins: Pins::default(),
         })
     }
@@ -555,7 +574,7 @@ impl EncryptedLocalStore {
                 named.extend(path.file_name().map(OsString::from));
             }
         }
-        tx.commit().map_err(map_redb)?;
+        self.commit_records(tx)?;
         crash_point();
         self.extent_seq
             .store(newest_version.saturating_add(1), Ordering::SeqCst);
@@ -606,10 +625,75 @@ impl EncryptedLocalStore {
         self.cache.missing_space(bytes)
     }
 
-    /// Start a change of the database, if the volume has room for it.
+    /// Start a change of the database, if the volume has room for it. It becomes durable with
+    /// the next round of [`Stable`], and must not become so by itself: earlier changes, whose
+    /// extents may not be synced, would become durable with it.
     fn begin_write(&self, room: Room) -> Result<WriteTransaction> {
-        self.cache.make_room_for_records(room)?;
-        self.db.begin_write().map_err(map_redb)
+        self.stable.check()?;
+        let has_room = self.cache.make_room_for_records(room);
+        if has_room.is_err() && self.stable.has_replaced() {
+            // The extents that have been replaced can make room.
+            self.stable.sync()?;
+            self.cache.make_room_for_records(room)?;
+        } else {
+            has_room?;
+        }
+        let mut tx = self.db.begin_write().map_err(map_redb)?;
+        tx.set_durability(Durability::None);
+        Ok(tx)
+    }
+
+    /// Commit a change that names no new extents, and make it durable.
+    fn commit_records(&self, tx: WriteTransaction) -> Result<()> {
+        let change = self.stable.note(Vec::new());
+        tx.commit().map_err(map_redb)?;
+        self.stable.sync_to(change)
+    }
+
+    /// Return once every change so far survives a power failure.
+    ///
+    /// Fails if the disk has failed. The store then takes no more changes until it is opened
+    /// again, because what the disk has of the last ones is unknown.
+    pub async fn synced(&self) -> Result<()> {
+        self.stable.synced().await
+    }
+
+    /// Wait like [`EncryptedLocalStore::synced`] if much more has been written than the disk has
+    /// taken. A change that needs no sync by itself does this, so that a sync never takes long.
+    pub async fn keep_pace(&self) -> Result<()> {
+        self.stable.keep_pace().await
+    }
+
+    /// The same as [`EncryptedLocalStore::keep_pace`], for a caller that may block.
+    pub(crate) fn catch_up(&self) -> Result<()> {
+        if self.stable.is_behind() {
+            self.stable.sync()?;
+        }
+        Ok(())
+    }
+
+    /// The same as [`EncryptedLocalStore::synced`], for a caller that may block.
+    pub fn sync(&self) -> Result<()> {
+        self.stable.sync()
+    }
+
+    /// Free the space of replaced extents that wait for the next sync, because the volume is
+    /// full. Returns whether there were any.
+    pub(crate) fn free_replaced(&self) -> bool {
+        if !self.stable.has_replaced() {
+            return false;
+        }
+        let synced = self.stable.sync();
+        if let Err(error) = &synced {
+            tracing::warn!(%error, "replaced extents keep their space");
+        }
+        synced.is_ok()
+    }
+
+    /// How often the store was changed and synced since it was opened.
+    #[must_use]
+    pub fn sync_stats(&self) -> SyncStats {
+        self.stable.stats()
     }
 
     /// Zeroize `k_local`. Every operation fails until [`EncryptedLocalStore::unlock`].
@@ -705,8 +789,7 @@ impl EncryptedLocalStore {
             let mut tbl = tx.open_table(JOURNAL_TABLE).map_err(map_redb)?;
             tbl.insert(key, sealed.as_slice()).map_err(map_redb)?;
         }
-        tx.commit().map_err(map_redb)?;
-        Ok(())
+        self.commit_records(tx)
     }
 
     /// List the object keys of all journaled records.
@@ -740,8 +823,7 @@ impl EncryptedLocalStore {
             let mut tbl = tx.open_table(JOURNAL_TABLE).map_err(map_redb)?;
             let _ = tbl.remove(key).map_err(map_redb)?;
         }
-        tx.commit().map_err(map_redb)?;
-        Ok(())
+        self.commit_records(tx)
     }
 
     /// Fetch and decrypt a [`StoredInode`] from `redb`.

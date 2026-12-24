@@ -141,8 +141,9 @@ impl Fixture {
         (read.attr, read.data)
     }
 
-    /// Number of files that hold local extents.
+    /// Number of files that hold local extents, once the disk has everything.
     fn extents(&self) -> usize {
+        self.vfs.store().sync().unwrap();
         std::fs::read_dir(self.vfs.store().upper_dir())
             .unwrap()
             .count()

@@ -124,6 +124,13 @@
 | `STORE_RESERVE_BYTES` | `67_108_864` | Free space that a write to a file leaves on the volume of the local store (64 MiB) |
 | `STORE_RECORDS_BYTES` | `16_777_216` | Free space without which the local database is not written (16 MiB) |
 | `STORE_RESERVE_FILE_BYTES` | `33_554_432` | Size of the file that is given up to remove a file on a full volume (32 MiB) |
+| `STORE_SYNC_DELAY_MS` | `1_000` | Longest time that a change which nobody waits for is not synced, unless the disk is slower |
+| `STORE_SYNC_AT_CHANGES` | `256` | Changes from which on the local store is synced without that delay |
+| `STORE_SYNC_AT_EXTENTS` | `128` | The same for new and replaced extents (8 MiB) |
+| `STORE_SYNC_AHEAD_CHANGES` | `32` | Changes from which on the database file is synced once before writers are held up |
+| `STORE_BACKLOG_CHANGES_MAX` | `1_024` | Changes that are not synced from which on every write waits for a sync |
+| `STORE_BACKLOG_EXTENTS_MAX` | `512` | The same for new and replaced extents (32 MiB) |
+| `STORE_SYNC_THREADS` | `16` | Extents that are synced at the same time |
 | `CREATE_ATTEMPTS_MAX` | `8` | Attempts of one size-setting `CREATE3`, each of which fails if the name has come to stand for another file while it waited |
 | `NFS_ACCEPT_RETRY_DELAY_MS` | `100` | Pause after a failed accept |
 | `PEER_LOOKUP_TIMEOUT_MS` | `1_000` | Limit on identifying a connecting socket's owner on Linux |

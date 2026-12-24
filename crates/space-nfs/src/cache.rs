@@ -175,6 +175,12 @@ impl ChunkCache {
         self.shared.make_room_for_records(room)
     }
 
+    /// Does [`ChunkCache::make_room_for_records`] with all the space that is kept for it.
+    pub(crate) fn makes_room_for_records(&self) -> Box<dyn Fn() -> Result<()> + Send + Sync> {
+        let shared = Arc::clone(&self.shared);
+        Box::new(move || shared.make_room_for_records(Room::Reserve))
+    }
+
     pub(crate) fn space_for_files(&self) -> Result<VolumeSpace> {
         self.shared.space_for_files()
     }

@@ -18,7 +18,7 @@ pub const FH3_LEN: usize = 32;
 /// Length of the inode number at the start of a filehandle.
 const FH3_INO_LEN: usize = 8;
 /// Longest `nfs_fh3` the protocol allows (`NFS3_FHSIZE`).
-const FH3_WIRE_BYTES_MAX: usize = 64;
+pub(crate) const FH3_WIRE_BYTES_MAX: usize = 64;
 /// Fixed verifier byte length (`createverf3`, `writeverf3`, `cookieverf3`).
 pub const VERF3_LEN: usize = 8;
 
@@ -175,7 +175,11 @@ pub const FSF3_HOMOGENEOUS: u32 = 0x0008;
 /// Server supports `SETATTR3` timestamps.
 pub const FSF3_CANSETTIME: u32 = 0x0010;
 
-/// `WRITE3` stability constant: `FILE_SYNC`.
+/// `WRITE3` stability: the data may be lost until a `COMMIT3`.
+pub const UNSTABLE: u32 = 0;
+/// `WRITE3` stability: the data, and what is needed to read it, survives.
+pub const DATA_SYNC: u32 = 1;
+/// `WRITE3` stability: the data and all attributes survive.
 pub const FILE_SYNC: u32 = 2;
 
 /// `NFSv3` timestamp (`nfstime3`).

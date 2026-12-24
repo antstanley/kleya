@@ -15,12 +15,13 @@ use crate::{
     proto::{
         encode_post_op_attr, encode_post_op_fh, mount_proc, nfs_proc, CreateHow3, FileHandles,
         NfsStat3, NfsTime3, SAttr3, FILE_SYNC, FSF3_CANSETTIME, FSF3_HOMOGENEOUS, FSF3_LINK,
-        FSF3_SYMLINK, MOUNT_PROGRAM, MOUNT_V3, NFS_PROGRAM, NFS_V3, VERF3_LEN,
+        FSF3_SYMLINK, MOUNT_PROGRAM, MOUNT_V3, NFS_PROGRAM, NFS_V3, UNSTABLE, VERF3_LEN,
     },
     rpc::{
         build_accepted_reply, build_auth_error_reply, build_prog_mismatch_reply, nfs_status,
         AcceptStat, RpcCall, AUTH_SYS,
     },
+    stability::{answered_stability, Promise},
     storage::ROOT_INO,
     vfs::SpaceVfs,
     xdr::{XdrReader, XdrWriter},
@@ -374,7 +375,13 @@ async fn handle_authorized_nfs(
         return refused(NfsStat3::Stale);
     };
     let procedure = answer_nfs(ctx, vfs, call, access);
-    connection.run(ctx, procedure).await.unwrap_or_else(refused)
+    let reply = match connection.run(ctx, procedure).await {
+        Ok(reply) => reply,
+        Err(stat) => return refused(stat),
+    };
+    // This is no wait that `run` may give up, because the change has been made.
+    let kept = Promise::of(call).keep(vfs.store()).await;
+    kept.map_or_else(refused, |()| reply)
 }
 
 /// Run a procedure, and run it again once a workspace that held it up no longer does, if replies
@@ -601,7 +608,7 @@ async fn handle_nfs(
             let Ok(fh_res) = ctx.handles.decode(&mut r) else {
                 return build_accepted_reply(call.xid, AcceptStat::GarbageArgs, &[]);
             };
-            let (Ok(offset), Ok(count), Ok(_stable), Ok(data)) = (
+            let (Ok(offset), Ok(count), Ok(stable @ UNSTABLE..=FILE_SYNC), Ok(data)) = (
                 r.read_u64(),
                 r.read_u32(),
                 r.read_u32(),
@@ -633,7 +640,7 @@ async fn handle_nfs(
                             w.write_u32(NfsStat3::Ok as u32);
                             res.file_wcc.encode(&mut w);
                             w.write_u32(res.count);
-                            w.write_u32(FILE_SYNC);
+                            w.write_u32(answered_stability(stable));
                             w.write_fixed_opaque(&ctx.write_verf);
                         }
                         Err((stat, wcc)) => {

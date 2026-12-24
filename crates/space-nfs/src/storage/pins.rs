@@ -3,25 +3,31 @@
 //! A change of a file writes new extents and deletes the ones that it replaces. While a snapshot
 //! is read, the replaced ones that it needs stay on disk, so that it contains the files as they
 //! were when it was begun, and no program waits for it. They are deleted once their file has been
-//! read, or when the snapshot is done with.
+//! read, or when the snapshot is done with, and not before the change that replaced them is
+//! durable, as [`Stable`](super::stable::Stable) sees to.
 //!
 //! No row of the database names a replaced extent. One that a crash leaves behind is removed when
 //! the store is next opened.
 
-use super::EncryptedLocalStore;
+use super::{stable::Change, EncryptedLocalStore};
 use std::{
     collections::{BTreeMap, BTreeSet},
-    fs,
-    io::ErrorKind,
     path::PathBuf,
     sync::{Arc, Mutex, MutexGuard, PoisonError},
 };
 
-/// An extent file that a transaction has replaced.
-pub(super) struct Replaced {
+/// An extent file.
+pub(super) struct Extent {
     pub(super) ino: u64,
     pub(super) version: u64,
     pub(super) path: PathBuf,
+}
+
+/// An extent file that a transaction has replaced.
+pub(super) struct Replaced {
+    pub(super) extent: Extent,
+    /// Since this change, no row names it.
+    pub(super) by: Change,
 }
 
 struct Pin {
@@ -36,10 +42,10 @@ struct Pin {
 }
 
 impl Pin {
-    fn needs(&self, replaced: &Replaced) -> bool {
-        let wants = |files: &BTreeSet<u64>| files.contains(&replaced.ino);
+    fn needs(&self, extent: &Extent) -> bool {
+        let wants = |files: &BTreeSet<u64>| files.contains(&extent.ino);
         !self.is_broken
-            && replaced.version < self.end_version
+            && extent.version < self.end_version
             && self.files.as_ref().is_none_or(wants)
     }
 }
@@ -57,7 +63,11 @@ struct State {
 impl State {
     /// Keep `replaced` for a pin that needs it, or return it to be deleted.
     fn keep(&mut self, replaced: Replaced) -> Option<Replaced> {
-        match self.pins.values_mut().find(|pin| pin.needs(&replaced)) {
+        match self
+            .pins
+            .values_mut()
+            .find(|pin| pin.needs(&replaced.extent))
+        {
             Some(pin) => {
                 pin.kept.push(replaced);
                 None
@@ -108,7 +118,7 @@ impl ExtentPin {
         let released = self.store.pins.change(self.id, |pin| {
             pin.files = Some(files);
         });
-        self.store.delete_extents(released);
+        self.store.stable.retire(released);
     }
 
     /// Give up the extents of a file that has been read.
@@ -118,7 +128,7 @@ impl ExtentPin {
                 files.remove(&ino);
             }
         });
-        self.store.delete_extents(released);
+        self.store.stable.retire(released);
     }
 
     /// No extent that is written from now on belongs to the snapshot.
@@ -126,7 +136,7 @@ impl ExtentPin {
         let released = self.store.pins.change(self.id, |pin| {
             pin.end_version = version;
         });
-        self.store.delete_extents(released);
+        self.store.stable.retire(released);
     }
 }
 
@@ -160,8 +170,8 @@ impl EncryptedLocalStore {
     }
 
     /// Delete what is kept for snapshots, because the volume is full. The files that it belonged
-    /// to are then read as they are, and no program can change them meanwhile. Returns whether
-    /// there was anything.
+    /// to are then read as they are, and no program can change them meanwhile. The space is free
+    /// when this returns. Returns whether there was anything.
     pub fn give_up_pinned(&self) -> bool {
         let mut released = Vec::new();
         for pin in self.pins.state().pins.values_mut() {
@@ -171,7 +181,8 @@ impl EncryptedLocalStore {
             }
         }
         let has_any = !released.is_empty();
-        self.delete_extents(released);
+        self.stable.retire(released);
+        self.free_replaced();
         has_any
     }
 
@@ -180,23 +191,5 @@ impl EncryptedLocalStore {
     pub fn pinned_extents(&self) -> usize {
         let state = self.pins.state();
         state.pins.values().map(|pin| pin.kept.len()).sum()
-    }
-
-    /// Delete extent files that no row names. A reader that has looked one up is waited for.
-    pub(super) fn delete_extents(&self, extents: Vec<Replaced>) {
-        if extents.is_empty() {
-            return;
-        }
-        // A reader that has looked an extent up holds this lock until it has read the file.
-        let _no_readers = self.extents_in_use.write();
-        for extent in extents {
-            match fs::remove_file(&extent.path) {
-                Err(error) if error.kind() != ErrorKind::NotFound => {
-                    tracing::warn!(%error, "a replaced extent stays until the store opens again");
-                }
-                _ => {}
-            }
-            crate::crash_point();
-        }
     }
 }

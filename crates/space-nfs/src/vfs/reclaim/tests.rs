@@ -381,6 +381,7 @@ async fn what_a_dead_process_kept_for_a_snapshot_is_removed() {
     let files = extent_files(dir.path());
     let capture = vfs.begin_capture(&dev()).unwrap();
     let _ = vfs.write(ino, 0, &[2; 600]).await.unwrap();
+    vfs.store.sync().unwrap();
     assert_eq!(extent_files(dir.path()), files + 1);
     // A copy of what the disk has now, as a killed process leaves it.
     let copy = tempfile::tempdir().unwrap();

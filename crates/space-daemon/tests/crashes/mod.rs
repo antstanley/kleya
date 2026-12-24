@@ -205,6 +205,13 @@ impl Machine {
         });
         let file = vfs.create(dir, name, how).await.unwrap();
         vfs.write(file.ino, 0, bytes).await.unwrap();
+        self.answer().await;
+    }
+
+    /// Do what the server does before a program learns that a change has been made.
+    async fn answer(&self) {
+        let vfs = self.daemon.daemon().vfs().await.unwrap();
+        vfs.store().synced().await.unwrap();
     }
 
     /// Every file below `path`, or `None` if there is no such directory.
@@ -353,6 +360,7 @@ async fn edit(root: &Path) {
     vfs.remove(dir, "c").await.unwrap();
     let sub = vfs.mkdir(dir, "sub", SAttr3::default()).unwrap().ino;
     vfs.rename(dir, "big", sub, "big").unwrap();
+    host.answer().await;
     assert_eq!(host.tree("ws/dev").await, Some(edited()));
 }
 

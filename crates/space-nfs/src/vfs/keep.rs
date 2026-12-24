@@ -165,24 +165,29 @@ impl SpaceVfs {
             current.content_ns = now;
             tx.put_inode(current)
         })?;
+        // The next snapshot, and with it the bucket, can be without the content.
+        self.store.synced().await?;
         Ok(())
     }
 
-    /// Commit `change` to a locked file, unless it has been deleted.
+    /// Commit `change` to a locked file, unless it has been deleted. It is not durable yet.
     fn change_remote(
         &self,
         lock: &ExclusiveInodeLock,
         room: Room,
         change: impl FnOnce(&mut StoreTx<'_>, &mut StoredInode) -> Result<()>,
     ) -> Result<()> {
-        let _guard = self.no_mutation()?;
-        let mut tx = self.store.begin(room)?;
-        let Some(mut inode) = tx.inode(lock.ino())? else {
-            return Ok(());
-        };
-        assert!(inode.is_remote());
-        change(&mut tx, &mut inode)?;
-        tx.commit()
+        {
+            let _guard = self.no_mutation()?;
+            let mut tx = self.store.begin(room)?;
+            let Some(mut inode) = tx.inode(lock.ino())? else {
+                return Ok(());
+            };
+            assert!(inode.is_remote());
+            change(&mut tx, &mut inode)?;
+            tx.commit_unsynced()?;
+        }
+        self.store.catch_up()
     }
 }
 

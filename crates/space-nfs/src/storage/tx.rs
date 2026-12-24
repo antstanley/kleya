@@ -2,9 +2,13 @@
 //! nothing of it.
 
 use super::{
-    atomic_write, map_redb, open_edits, pins::Replaced, view::copy_part, LocalKey, Room,
-    StoredInode, DIRENTS_TABLE, EXTENTS_TABLE, INODES_TABLE, META_EDITS, META_NEXT_INO, META_TABLE,
-    ROOT_INO,
+    disk::{remove_extent, write_extent},
+    map_redb, open_edits,
+    pins::{Extent, Replaced},
+    stable::Change,
+    view::copy_part,
+    LocalKey, Room, StoredInode, DIRENTS_TABLE, EXTENTS_TABLE, INODES_TABLE, META_EDITS,
+    META_NEXT_INO, META_TABLE, ROOT_INO,
 };
 use super::{edits::EditLedger, EncryptedLocalStore};
 use crate::{crash_point, limits::CACHE_EVICT_RETRY_BYTES, proto::FType3, volume::is_out_of_space};
@@ -28,8 +32,8 @@ const EXTENT: u64 = LOCAL_EXTENT_BYTES as u64;
 ///
 /// Extents are files of their own. A changed one is written to a new file, and the row that
 /// names it is part of the transaction. So a crash leaves either the old content or the new.
-/// Files that the transaction replaces are deleted after it, and files that nothing names are
-/// removed when the store is next opened.
+/// Files that the transaction replaces are deleted once it is durable, and files that nothing
+/// names are removed when the store is next opened.
 ///
 /// Dropping it without [`StoreTx::commit`] changes nothing. While it exists, no other write to
 /// the store proceeds, so its owner must not call a writing method of the store itself.
@@ -41,7 +45,7 @@ pub struct StoreTx<'s> {
     /// Extent files that this transaction has created.
     written: Vec<PathBuf>,
     /// Extent files that nothing names once it is committed.
-    replaced: Vec<Replaced>,
+    replaced: Vec<Extent>,
 }
 
 impl<'s> StoreTx<'s> {
@@ -67,19 +71,30 @@ impl<'s> StoreTx<'s> {
         seal_local_blob(&self.key.bytes, aad.as_bytes(), plain)
     }
 
-    /// Make every change durable, then delete what it has replaced.
-    pub fn commit(mut self) -> Result<()> {
+    /// Make every change durable, with all changes that were committed before. What it returns
+    /// from survives a power failure.
+    pub fn commit(self) -> Result<()> {
+        let store = self.store;
+        let change = self.commit_unsynced()?;
+        store.stable.sync_to(change)
+    }
+
+    /// Let everybody see the changes. A power failure or a crash may still undo them, together
+    /// with all later ones, until [`EncryptedLocalStore::synced`] returns.
+    pub fn commit_unsynced(mut self) -> Result<Change> {
         let tx = self.tx.take().ok_or_else(|| {
             SpaceError::Io(std::io::Error::other("the store transaction has ended"))
         })?;
         // If this fails, either state may be the stored one, so the files of both stay.
-        self.written.clear();
+        let change = self.store.stable.note(std::mem::take(&mut self.written));
         crash_point();
         tx.commit().map_err(map_redb)?;
         crash_point();
-        let replaced = std::mem::take(&mut self.replaced);
-        self.store.delete_extents(self.store.pins.keep(replaced));
-        Ok(())
+        let replaced = std::mem::take(&mut self.replaced).into_iter();
+        let replaced = replaced.map(|extent| Replaced { extent, by: change });
+        let unpinned = self.store.pins.keep(replaced.collect());
+        self.store.stable.retire(unpinned);
+        Ok(change)
     }
 
     /// Fetch an inode as this transaction has left it.
@@ -280,7 +295,7 @@ impl<'s> StoreTx<'s> {
 
     fn note_replaced(&mut self, ino: u64, index: u64, version: u64) {
         let path = self.store.extent_path(&self.key, ino, index, version);
-        self.replaced.push(Replaced { ino, version, path });
+        self.replaced.push(Extent { ino, version, path });
     }
 
     fn extent_version(&self, ino: u64, index: u64) -> Result<Option<u64>> {
@@ -301,10 +316,10 @@ impl<'s> StoreTx<'s> {
         let path = self.store.extent_path(&self.key, ino, index, version);
         let sealed = self.seal(&super::extent_aad(ino, index, version), content)?;
         self.written.push(path.clone());
-        match atomic_write(&path, &sealed, version) {
+        match write_extent(&path, &sealed) {
             Err(err) if is_out_of_space(&err) => {
                 self.store.cache.evict(CACHE_EVICT_RETRY_BYTES);
-                atomic_write(&path, &sealed, version)?;
+                write_extent(&path, &sealed)?;
             }
             written => written?,
         }
@@ -326,7 +341,7 @@ impl Drop for StoreTx<'_> {
     fn drop(&mut self) {
         // The transaction is aborted by its own drop. Nothing names these files then.
         for path in self.written.drain(..) {
-            let _ = fs::remove_file(path);
+            remove_extent(&path);
         }
     }
 }
