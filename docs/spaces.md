@@ -118,9 +118,9 @@ kleya space status work --json
 
 ### Where file contents come from
 
-A mount shows every file at once, and fetches contents when a program reads them. The chunks that one read touches are fetched side by side, up to 16 at a time and 64 for all programs together, and the first read in a directory also brings its other small files in the background.
+A mount shows every file at once, and fetches contents when a program reads them. The chunks that one read touches are fetched side by side, up to 16 at a time and 64 for all programs together, and the first read in a directory also brings some of its other small files in the background. More follow for as long as files of that directory are read. Small files that are stored close together arrive with one request.
 
-- **Other hosts.** `kleya-spaced` connects by itself to every host that has the Space attached, right after an attach and then once a minute, up to 64 hosts. You do not have to configure anything. To be found, each host stores its relay and its network addresses in the bucket, encrypted so that only members of the Space can read them. A host that has just been attached can take a minute to appear in `kleya space status`.
+- **Other hosts.** `kleya-spaced` connects by itself to every host that has the Space attached, right after an attach and then once a minute, up to 64 hosts. You do not have to configure anything. To be found, each host stores its relay and its network addresses in the bucket, encrypted so that only members of the Space can read them. A host that has just been attached can take a minute to appear in `kleya space status`. If a connection breaks, it is dialed again at once.
 - **S3.** A chunk that no connected host has is read from the bucket. After each mount, `kleya-spaced` first has to learn which object holds which chunk. This runs in the background and takes longer the more the Space holds: for 50 GiB, about 5 seconds on a Node in the region of the bucket, and about 15 seconds at a round trip of 50 ms. Until then, reading a file that no connected host has can pause.
 
 A program that reads a large file from start to end gets the next chunks before it asks for them.
