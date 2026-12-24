@@ -109,8 +109,7 @@ impl Served {
         Some(space)
     }
 
-    /// Returns how long the command took.
-    async fn mount(&self) -> Duration {
+    async fn mount(&self) {
         let address = self
             .tap
             .as_ref()
@@ -134,7 +133,6 @@ impl Served {
         let row = row.unwrap_or_else(|| panic!("not in the mount table: {table}"));
         eprintln!("{row}");
         assert!(row.contains("nosuid") && row.contains("nodev"), "{row}");
-        took
     }
 
     fn tap(&self) -> &Tap {
@@ -176,9 +174,7 @@ async fn the_kernel_asks_for_one_mount_and_reconnects_without_another() {
     let Some(space) = Served::start(true).await else {
         return;
     };
-    let took = space.mount().await;
-    // A client that is put off waits for seconds before it asks again.
-    assert!(took < Duration::from_secs(2), "the command was put off");
+    space.mount().await;
     let tap = space.tap();
     let mount_only = [mount_proc::NULL, mount_proc::MNT];
     let metadata = [
@@ -202,6 +198,13 @@ async fn the_kernel_asks_for_one_mount_and_reconnects_without_another() {
             _ => cfg!(target_os = "macos"),
         };
         assert!(expected || put_off, "unexpected {seen:?}");
+        // A client that is put off waits for seconds before it asks again.
+        let status = match seen {
+            Seen::Reply { status, .. } => *status,
+            _ => None,
+        };
+        let is_repeated = expected && status == Some(NfsStat3::Jukebox as u32);
+        assert!(!is_repeated, "the command was put off by {seen:?}");
     }
     assert_eq!(tap.mnt_calls(), 1);
     space.server.activate().await.unwrap();

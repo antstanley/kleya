@@ -337,13 +337,17 @@ async fn read_ahead_does_not_evict_chunks_that_were_read_recently() {
         read_chunk(&vfs, ino, number, size).await;
     }
     settled(&vfs).await;
-    // The cache has a thread of its own that evicts.
-    let evicted = async {
-        while vfs.store().cache_stats().evicted_chunks == 0 {
+    // The cache makes room beside the reads. To look at a chunk is to use it, so wait first.
+    let is_done = || {
+        let stats = vfs.store().cache_stats();
+        stats.evicted_chunks > 0 && stats.used_bytes <= stats.limit_bytes
+    };
+    let made_room = async {
+        while !is_done() {
             tokio::time::sleep(Duration::from_millis(1)).await;
         }
     };
-    timeout(PATIENCE, evicted).await.expect("nothing had to go");
+    timeout(PATIENCE, made_room).await.unwrap();
     assert!(long[..6 + 32].iter().all(|chunk| is_cached(&vfs, chunk)));
     assert!(recent.iter().all(|chunk| is_cached(&vfs, chunk)));
 }
