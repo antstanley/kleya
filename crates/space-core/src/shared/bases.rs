@@ -443,6 +443,21 @@ mod tests {
     }
 
     #[test]
+    fn a_name_is_settled_while_its_value_is_its_base_and_nothing_is_undecided() {
+        let (a, b) = ("a".to_owned(), "b".to_owned());
+        let mut bases = Bases::<String, u8>::default();
+        assert!(bases.is_settled(&a, None) && bases.names().next().is_none());
+        bases.applied(&a, Some(&1));
+        let settled = [None, Some(&1), Some(&2)].map(|value| bases.is_settled(&a, value));
+        assert_eq!(settled, [false, true, false]);
+        let undecided = [(b.clone(), (Some(1), false))].into();
+        bases.sending(digest("first"), &undecided);
+        assert!(!bases.is_settled(&b, None) && bases.is_settled(&a, Some(&1)));
+        let names: Vec<_> = bases.names().collect();
+        assert_eq!(names, [&a, &b]);
+    }
+
+    #[test]
     fn a_value_that_the_store_had_before_a_publication_is_a_base_at_once() {
         let mut bases = Bases::default();
         let agreed = [("a", (Some(1), true)), ("b", (Some(1), false))].into();
