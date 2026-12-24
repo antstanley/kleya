@@ -36,10 +36,11 @@ use base64::{engine::general_purpose::STANDARD as B64, Engine as _};
 use meta_lock::MetaLock;
 use space_core::{
     access::Revocations,
+    artifacts::is_removed,
     crypto::format_allowed_signers,
     limits::{
-        FILE_BYTES_MAX, HYDRATION_FILE_INFLIGHT_MAX, MODE_MASK, PREFETCH_MAX_BYTES,
-        PREFETCH_MAX_FILES,
+        FILE_BYTES_MAX, FILE_NAME_BYTES_MAX, HYDRATION_FILE_INFLIGHT_MAX, MODE_MASK,
+        PREFETCH_MAX_BYTES, PREFETCH_MAX_FILES,
     },
     merkle::chunks_for_range,
     model::{Blake3Digest, ChunkRef, CommitSigningCert, InodePayload, SpaceName, WorkspaceName},
@@ -73,7 +74,7 @@ enum WriteKind {
 }
 
 fn validate_entry_name(name: &str) -> std::result::Result<(), NfsStat3> {
-    if name.len() > 255 {
+    if name.len() > FILE_NAME_BYTES_MAX {
         return Err(NfsStat3::NameTooLong);
     }
     if name.is_empty() || name == "." || name == ".." || name.contains('/') || name.contains('\0') {
@@ -1915,7 +1916,8 @@ impl SpaceVfs {
         if child.ftype == FType3::Dir {
             return Err((NfsStat3::IsDir, err_wcc));
         }
-        if child.artifact_published {
+        // The name that a client keeps for a program goes when the program closes the file.
+        if child.artifact_published && !is_removed(name) {
             return Err((NfsStat3::RoFs, err_wcc));
         }
         entries.remove(name);
@@ -2098,9 +2100,6 @@ impl SpaceVfs {
             .map_err(|err| (change_failed(&err), err_from, err_to))?
             .ok_or((NfsStat3::NoEnt, err_from, err_to))?;
 
-        if moved_inode.artifact_published {
-            return Err((NfsStat3::RoFs, err_from, err_to));
-        }
         if moved_inode.ftype == FType3::Dir && self.is_same_or_descendant(moved_ino, to_dir_ino) {
             return Err((NfsStat3::Inval, err_from, err_to));
         }
@@ -2114,6 +2113,15 @@ impl SpaceVfs {
         // Two names of one file, or the same name twice: both stay (RFC 1813, section 3.3.14).
         if to_entries.get(to_name) == Some(&moved_ino) {
             return Ok((err_from, err_to));
+        }
+        if moved_inode.artifact_published {
+            if from_dir_ino != to_dir_ino || !is_removed(to_name) {
+                return Err((NfsStat3::RoFs, err_from, err_to));
+            }
+            return self
+                .keep_for_reader(tx, from_dir, from_entries, moved_inode, to_name)
+                .map(|dir_wcc| (dir_wcc, dir_wcc))
+                .map_err(|stat| (stat, err_from, err_to));
         }
         if moved_inode.ftype != FType3::Dir {
             check_not_workspace_root(&to_rel).map_err(|stat| (stat, err_from, err_to))?;
@@ -2188,7 +2196,7 @@ impl SpaceVfs {
 
         moved_inode.ctime_ns = now;
         tx.put_inode(&moved_inode)
-            .and_then(|()| Self::publish_moved(&mut tx, &moved_inode, &from_rel, &to_rel))
+            .and_then(|()| self.publish_moved(&mut tx, &moved_inode, &from_rel, &to_rel))
             .and_then(|()| self.note_moved_content(&mut tx, &moved_inode, &from_rel, &to_rel))
             .and_then(|()| self.commit_edit(tx, &[&from_rel, &to_rel]))
             .map_err(|err| (change_failed(&err), err_from, err_to))?;
@@ -2318,11 +2326,7 @@ impl SpaceVfs {
         tx.put_inode(&dir)
             .and_then(|()| self.commit_edit(tx, &[&dest_rel]))
             .map_err(|err| (change_failed(&err), Some(target.to_fattr3()), err_wcc))?;
-        if let Ok(mut ex) = self.extra_links.write() {
-            ex.entry(file_ino)
-                .or_default()
-                .push((dir_ino, name.to_owned()));
-        }
+        self.add_link(file_ino, dir_ino, name);
         Ok((
             target.to_fattr3(),
             WccData {

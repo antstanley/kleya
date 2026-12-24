@@ -61,10 +61,12 @@
 | `CLAIM_RETRY_PAUSE` | `200 ms` | Pause before a change of a claim is tried again (`space-daemon`) |
 | `CLAIM_REPEAT_LIMIT` | `120 s` | Time for which a claim is kept whose client left before it got the answer (`space-daemon`) |
 | `CLAIM_RECORDS_MAX` / `CLAIMS_SHOWN_MAX` | `16_384` / `2_048` | Claim records that a host keeps in view, and claims that `shared/claims/` shows (`space-daemon`) |
+| `FILE_NAME_BYTES_MAX` | `255` | Longest name of a file or directory in the mount |
 | `ARTIFACT_KEY_BYTES_MAX` | `4_096` | Longest key of an artifact, its path below `artifacts/` |
 | `ARTIFACT_PAGE_BYTES_MAX` | `32_768` | Keys in one answer to `list-artifacts`, as the answer encodes them (32 KiB) |
-| `ARTIFACT_STAGED_AGE_MAX_SECONDS` | `86_400` | Time without a change after which the file of an interrupted `artifact publish` may be deleted (24 h) |
+| `ARTIFACT_STAGED_AGE_MAX_SECONDS` | `86_400` | Time since its last write after which the unfinished file of an `artifact publish` that no longer runs may be deleted (24 h) |
 | `ARTIFACT_UNSTORED_BYTES_MAX` | `67_108_864` | Bytes of an artifact that `publish` or `get` writes before it has them stored, so that Ctrl-C does not wait for more (`kleya-core`, 64 MiB) |
+| `ARTIFACT_INTERRUPT_SECONDS_MAX` | `20` | Time that an interrupted `publish` or `get` has to remove its file before the command ends without that (`kleya-core`) |
 | `FLUSH_COMMIT_SECONDS_MAX` | `21_600` | Maximum time from the start of a flush to its lease update (6 h) |
 | `FLUSH_COMMIT_ATTEMPTS_MAX` | `3` | Attempts to commit and confirm one flush |
 | `GC_RETENTION_SECONDS` | `86_400` | Age at which an unreferenced object may be deleted (24 h) |

@@ -470,11 +470,11 @@ kleya space artifact list <NAME> [--json]
 kleya space artifact get <NAME> <KEY> <DEST>
 ```
 
-- `publish` copies `<FILE>` to `<mountpoint>/artifacts/<KEY>`, where it appears once it is complete. `--key` defaults to the basename of `<FILE>` and can contain directories. An existing artifact is replaced as a whole. A key that begins with `.ws/` or that leads out of `artifacts/` is refused with status `2`.
+- `publish` copies `<FILE>` to `<mountpoint>/artifacts/<KEY>`, where it appears once it is complete. `--key` defaults to the basename of `<FILE>` and can contain directories. An existing artifact is replaced as a whole, and programs that are reading it can finish. `publish` exits `74` if `<FILE>` changes while it is copied. A key that names a directory, begins with `.ws/` or leads out of `artifacts/` is refused with status `2`.
 - `list` prints the keys of all [published](spaces.md#artifacts-and-shared) files, including those in directories. `--json` emits `JsonList` of `{"key": "..."}`. Files that were written directly to their path are not published, and are mentioned on stderr only.
-- `get` copies an artifact to `<DEST>`, which it replaces as a whole.
+- `get` copies an artifact to the file `<DEST>`, which it replaces as a whole. A pipe or device is written directly.
 
-Ctrl-C ends `publish` and `get` with status `130` and leaves everything as it was.
+Ctrl-C and `SIGTERM` end `publish` and `get` with status `130` and leave everything as it was, apart from what a pipe or device has received. If `kleya-spaced` does not answer, the command says after 20 seconds that a hidden file can be left. A later `publish` removes one in `artifacts/`.
 
 ### `kleya space creds`
 

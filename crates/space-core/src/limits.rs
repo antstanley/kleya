@@ -319,6 +319,8 @@ pub const DISK_RESERVE_PERCENT: u64 = 5;
 /// Most free space that the cache leaves on its volume, in bytes (10 GiB).
 pub const DISK_RESERVE_BYTES_MAX: u64 = 10_737_418_240;
 
+/// Longest name of a file or directory in the mount, in bytes.
+pub const FILE_NAME_BYTES_MAX: usize = 255;
 /// Longest key of an artifact in bytes, which is the longest path that Linux takes.
 pub const ARTIFACT_KEY_BYTES_MAX: usize = 4_096;
 /// Entries of one answer with artifacts, in bytes of JSON (32 KiB).
@@ -380,6 +382,7 @@ const _: () = assert!(CLAIM_TIMEOUT_SECONDS < SHARED_POLL_SECONDS);
 const _: () = assert!(CLAIM_B64_MAX == CLAIM_BYTES_MAX.div_ceil(3) * 4);
 // Next to the content there are a grant and signatures.
 const _: () = assert!(2 * (CLAIM_B64_MAX as u64) < CLAIM_RECORD_BYTES_MAX);
+const _: () = assert!(FILE_NAME_BYTES_MAX < ARTIFACT_KEY_BYTES_MAX);
 // The longest key fits on a page even if JSON needs six bytes for each of its own, and a page fits
 // into a frame that a Node forwards as Base64.
 const _: () = assert!(6 * ARTIFACT_KEY_BYTES_MAX + 1_024 <= ARTIFACT_PAGE_BYTES_MAX);

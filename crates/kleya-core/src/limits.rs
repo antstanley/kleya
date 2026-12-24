@@ -35,6 +35,8 @@ pub const STREAM_COPY_BUF_BYTES: usize = 256 * 1024;
 /// Bytes of an artifact that a copy leaves to the operating system before it waits until they are
 /// stored (64 MiB). An interrupted copy cannot end before that.
 pub const ARTIFACT_UNSTORED_BYTES_MAX: u64 = 64 * 1024 * 1024;
+/// Time that an interrupted copy of an artifact has to remove its file, in seconds.
+pub const ARTIFACT_INTERRUPT_SECONDS_MAX: u64 = 20;
 const _: () = assert!(ARTIFACT_UNSTORED_BYTES_MAX >= STREAM_COPY_BUF_BYTES as u64);
 pub const ENROLL_HELPER_TIMEOUT_SECONDS: u64 = 30;
 pub const ENROLL_HELPER_OUTPUT_BYTES_MAX: usize = 65_536;

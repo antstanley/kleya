@@ -49,7 +49,7 @@ aws-lc-rs = { version = "1", default-features = false, features = ["alloc", "aws
 
 [dependencies.rustix]
 version = "1"
-features = ["process", "termios"]
+features = ["fs", "process", "termios"]
 
 [dependencies.time]
 version = "0.3"

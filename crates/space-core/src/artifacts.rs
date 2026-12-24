@@ -1,7 +1,7 @@
 //! Names in `artifacts/`, and the listing of what is there.
 
 use crate::{
-    limits::{ARTIFACT_KEY_BYTES_MAX, ARTIFACT_PAGE_BYTES_MAX},
+    limits::{ARTIFACT_KEY_BYTES_MAX, ARTIFACT_PAGE_BYTES_MAX, FILE_NAME_BYTES_MAX},
     Result, SpaceError,
 };
 use serde::{Deserialize, Serialize};
@@ -20,15 +20,21 @@ const REMOVED_PREFIX: &str = ".nfs";
 /// Fewest characters that follow it. Linux uses 24, and macOS some less.
 const REMOVED_SUFFIX_CHARS_MIN: usize = 12;
 
-/// Whether a file with this name is not to be shown to anybody: it is not complete yet, or a
-/// program has deleted it that still has it open.
+/// Whether an NFS client gives this name to a file that is removed or replaced while a program
+/// has it open.
 #[must_use]
-pub fn is_transient(name: &str) -> bool {
-    let is_removed = name.strip_prefix(REMOVED_PREFIX).is_some_and(|rest| {
+pub fn is_removed(name: &str) -> bool {
+    name.strip_prefix(REMOVED_PREFIX).is_some_and(|rest| {
         rest.len() >= REMOVED_SUFFIX_CHARS_MIN
             && rest.chars().all(|c| c == '.' || c.is_ascii_hexdigit())
-    });
-    is_removed || name.starts_with(STAGED_ARTIFACT_PREFIX)
+    })
+}
+
+/// Whether a file with this name, or in a directory with it, is not to be shown to anybody: it is
+/// not complete yet, or a program has deleted it that still has it open.
+#[must_use]
+pub fn is_transient(name: &str) -> bool {
+    is_removed(name) || name.starts_with(STAGED_ARTIFACT_PREFIX)
 }
 
 /// Key of the artifact at a path relative to the Space. `None` if a file does not become an
@@ -36,8 +42,8 @@ pub fn is_transient(name: &str) -> bool {
 #[must_use]
 pub fn artifact_key(rel_path: &str) -> Option<&str> {
     let key = rel_path.strip_prefix(ARTIFACTS_DIR)?.strip_prefix('/')?;
-    let name = key.rsplit('/').next().unwrap_or(key);
-    (!name.is_empty() && !is_transient(name)).then_some(key)
+    let is_artifact = |name: &str| !name.is_empty() && !is_transient(name);
+    key.split('/').all(is_artifact).then_some(key)
 }
 
 /// Check a key that a user gives: a path in `artifacts/`, written in the one way that a listing
@@ -62,6 +68,14 @@ pub fn validate_artifact_key(key: &str) -> Result<()> {
 /// Check a key that something is to be published at.
 pub fn validate_new_artifact_key(key: &str) -> Result<()> {
     validate_artifact_key(key)?;
+    if let Some(name) = key.split('/').find(|name| name.len() > FILE_NAME_BYTES_MAX) {
+        return Err(SpaceError::Validation {
+            reason: format!(
+                "a name in an artifact key has at most {FILE_NAME_BYTES_MAX} bytes, not {}",
+                name.len()
+            ),
+        });
+    }
     let is_reserved = key.split('/').next() == Some(RESERVED_ARTIFACTS_DIR);
     if is_reserved || key.split('/').any(is_transient) {
         return Err(SpaceError::Validation {
@@ -122,15 +136,6 @@ fn entry_bytes(entry: &ArtifactEntry) -> usize {
 #[must_use]
 pub fn compare_keys(a: &str, b: &str) -> Ordering {
     a.split('/').cmp(b.split('/'))
-}
-
-/// Whether something at `path`, or below it if it is a directory, comes after `after`.
-#[must_use]
-pub fn may_follow(path: &str, after: &str) -> bool {
-    let is_above = after
-        .strip_prefix(path)
-        .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'));
-    is_above || compare_keys(path, after) == Ordering::Greater
 }
 
 #[cfg(test)]

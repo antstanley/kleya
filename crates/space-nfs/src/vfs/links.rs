@@ -31,6 +31,14 @@ impl SpaceVfs {
             .try_for_each(|name| self.check_write_allowed(name, kind))
     }
 
+    /// Note that an object has one more name.
+    pub(super) fn add_link(&self, ino: u64, dir_ino: u64, name: &str) {
+        if let Ok(mut links) = self.extra_links.write() {
+            let links = links.entry(ino).or_default();
+            links.push((dir_ino, name.to_owned()));
+        }
+    }
+
     /// Note that the name `from` of an object is now `to`. Its other names stay as they are.
     pub(super) fn move_parent_ref(&self, ino: u64, from: (u64, &str), to: (u64, &str)) {
         let is_from = |(dir, name): &(u64, String)| (*dir, name.as_str()) == from;

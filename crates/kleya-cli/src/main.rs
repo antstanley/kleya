@@ -20,7 +20,7 @@ fn main() -> ExitCode {
         Ok(runtime) => {
             let status = runtime.block_on(run(cli));
             // A read of stdin or a write to a full pipe cannot be cancelled. Do not wait until
-            // somebody presses a key or reads on. A copy of an artifact is waited for.
+            // somebody presses a key or reads on. A copy of an artifact has had time to end.
             runtime.shutdown_background();
             status
         }

@@ -11,6 +11,7 @@
     clippy::print_stderr
 )]
 
+mod faults;
 #[path = "../../../space-nfs/tests/support/mod.rs"]
 mod nfs_client;
 
@@ -49,8 +50,8 @@ struct Out {
 /// The mounted Space `demo`, and a home directory for `kleya`.
 struct Host {
     // Unmounts before the directories are removed.
-    _guard: MountGuard,
-    _server: NfsServerHandle,
+    guard: Option<MountGuard>,
+    server: Option<NfsServerHandle>,
     mountpoint: PathBuf,
     home: tempfile::TempDir,
     _state: tempfile::TempDir,
@@ -123,8 +124,8 @@ impl Host {
         let listener = PrivateUnixListener::bind(socket).unwrap();
         tokio::spawn(answer(listener, vfs, mountpoint.display().to_string()));
         Self {
-            _guard: guard,
-            _server: server,
+            guard: Some(guard),
+            server: Some(server),
             mountpoint,
             home,
             _state: state,

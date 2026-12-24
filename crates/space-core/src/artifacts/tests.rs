@@ -4,8 +4,7 @@ use crate::{
     model::{SpaceIpcRequest, SpaceIpcResponse},
 };
 
-/// Longest name of a file.
-const NAME_BYTES_MAX: usize = 255;
+const NAME_BYTES_MAX: usize = FILE_NAME_BYTES_MAX;
 
 fn entry(key: String) -> ArtifactEntry {
     ArtifactEntry {
@@ -52,6 +51,20 @@ fn a_key_has_a_greatest_length() {
 }
 
 #[test]
+fn a_name_in_a_new_key_has_a_greatest_length() {
+    for (len, is_ok) in [
+        (FILE_NAME_BYTES_MAX - 1, true),
+        (FILE_NAME_BYTES_MAX, true),
+        (FILE_NAME_BYTES_MAX + 1, false),
+    ] {
+        let name = "k".repeat(len);
+        for key in [name.clone(), format!("a/{name}"), format!("{name}/a")] {
+            assert_eq!(validate_new_artifact_key(&key).is_ok(), is_ok, "{len}");
+        }
+    }
+}
+
+#[test]
 fn nobody_publishes_at_a_reserved_key() {
     for key in [
         ".ws",
@@ -77,6 +90,8 @@ fn a_path_in_artifacts_is_a_key_unless_the_file_is_transient() {
         "artifactsx/y",
         "ws/main/artifacts/x",
         "artifacts/.kleya-publish-Ab3",
+        "artifacts/.kleya-publish-Ab3/x",
+        "artifacts//x",
         // What Linux and macOS call an open file that is removed.
         "artifacts/ci/.nfs000000000000001200000003",
         "artifacts/.nfs.20051104.4a1b",
@@ -127,26 +142,19 @@ fn every_key_fits_on_a_page() {
 }
 
 #[test]
-fn a_listing_goes_on_after_any_path() {
-    let mut keys = [
-        "a", "a-b", "a/b", "a/b-c", "a/b/c", "a0", "b/a", "b/a/x", "b/a!/x", "\u{fc}/x",
+fn keys_are_in_the_order_of_their_names() {
+    let keys = [
+        "a", "a/b", "a/b/c", "a/b-c", "a-b", "a0", "b/a", "b/a/x", "b/a!/x", "\u{fc}/x",
     ];
-    keys.sort_unstable_by(|a, b| compare_keys(a, b));
-    for (index, after) in keys.iter().enumerate() {
-        for (other, key) in keys.iter().enumerate() {
-            let is_after = compare_keys(key, after) == Ordering::Greater;
-            assert_eq!(is_after, other > index);
-            assert!(!is_after || may_follow(key, after), "{key} after {after}");
-            // Every directory on the way to a later file has to be looked into.
-            for (at, _) in key.match_indices('/') {
-                assert!(
-                    !is_after || may_follow(&key[..at], after),
-                    "{key} after {after}"
-                );
-            }
+    for (index, key) in keys.iter().enumerate() {
+        for (other, second) in keys.iter().enumerate() {
+            assert_eq!(
+                compare_keys(key, second),
+                index.cmp(&other),
+                "{key} {second}"
+            );
         }
     }
-    assert!(!may_follow("a", "b/a") && !may_follow("b/a", "b/b"));
 }
 
 #[test]

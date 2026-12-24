@@ -4,7 +4,10 @@ use crate::{
     proto::{access3, CreateHow3, NfsStat3, SAttr3},
     storage::EncryptedLocalStore,
 };
-use space_core::model::{SpaceName, WorkspaceName};
+use space_core::{
+    artifacts::compare_keys,
+    model::{SpaceName, WorkspaceName},
+};
 use std::{path::Path, sync::Arc};
 
 /// What Linux calls an open file that is removed.
@@ -179,15 +182,136 @@ async fn an_artifact_cannot_change_through_another_name() {
 }
 
 #[tokio::test]
+async fn a_file_whose_names_all_leave_can_be_edited_again() {
+    let dir = tempfile::tempdir().unwrap();
+    let vfs = mount(dir.path());
+    mkdir(&vfs, "artifacts/new");
+    create(&vfs, "artifacts/new/one").await;
+    let (to, name) = place(&vfs, "artifacts/new/two");
+    let _ = vfs.link(ino(&vfs, "artifacts/new/one"), to, name).unwrap();
+    // A directory whose name begins like that of the one that moves.
+    mkdir(&vfs, "artifacts/v1-old");
+    rename(&vfs, "artifacts/new", "artifacts/v1").unwrap();
+    assert_eq!(listed(&vfs), [published("v1/one"), published("v1/two")]);
+    rename(&vfs, "artifacts/v1", "ws/main/v1").unwrap();
+    assert!(is_writable(&vfs, "ws/main/v1/one").await);
+    for name in ["one", "two"] {
+        remove(&vfs, &format!("ws/main/v1/{name}")).await.unwrap();
+    }
+
+    mkdir(&vfs, "artifacts/new");
+    create(&vfs, "artifacts/new/one").await;
+    let (to, name) = place(&vfs, "artifacts/v1-old/two");
+    let _ = vfs.link(ino(&vfs, "artifacts/new/one"), to, name).unwrap();
+    rename(&vfs, "artifacts/new", "artifacts/v1").unwrap();
+    rename(&vfs, "artifacts/v1", "ws/main/v2").unwrap();
+    assert!(!is_writable(&vfs, "ws/main/v2/one").await);
+}
+
+#[tokio::test]
+async fn a_client_can_replace_an_artifact_that_a_program_has_open() {
+    let dir = tempfile::tempdir().unwrap();
+    let vfs = mount(dir.path());
+    create(&vfs, "ws/main/old").await;
+    rename(&vfs, "ws/main/old", "artifacts/key").unwrap();
+    let old = ino(&vfs, "artifacts/key");
+    let hidden = format!("artifacts/{REMOVED}");
+    // The second request is the first one again, after its answer was lost.
+    for _ in 0..2 {
+        rename(&vfs, "artifacts/key", &hidden).unwrap();
+        // The host can fail before the new version is there.
+        assert_eq!(ino(&vfs, "artifacts/key"), old);
+        assert_eq!(vfs.getattr(old).unwrap().nlink, 2);
+        assert_eq!(listed(&vfs), [published("key")]);
+    }
+    create(&vfs, "ws/main/new").await;
+    rename(&vfs, "ws/main/new", "artifacts/key").unwrap();
+    assert_ne!(ino(&vfs, "artifacts/key"), old);
+    assert_eq!(ino(&vfs, &hidden), old);
+    assert!(!is_writable(&vfs, &hidden).await);
+    remove(&vfs, &hidden).await.unwrap();
+    assert_eq!(vfs.getattr(old), Err(NfsStat3::Stale));
+    assert_eq!(listed(&vfs), [published("key")]);
+
+    // Nothing else takes an artifact away.
+    mkdir(&vfs, "artifacts/dir");
+    for to in [
+        "artifacts/other".to_owned(),
+        "ws/main/key".to_owned(),
+        format!("artifacts/dir/{REMOVED}"),
+    ] {
+        let refused = rename(&vfs, "artifacts/key", &to);
+        assert_eq!(refused, Err(NfsStat3::RoFs), "{to}");
+    }
+    assert_eq!(remove(&vfs, "artifacts/key").await, Err(NfsStat3::RoFs));
+    create(&vfs, &hidden).await;
+    let refused = rename(&vfs, "artifacts/key", &hidden);
+    assert_eq!(refused, Err(NfsStat3::Exist));
+}
+
+#[tokio::test]
+async fn files_in_an_unfinished_directory_are_not_published() {
+    let dir = tempfile::tempdir().unwrap();
+    let vfs = mount(dir.path());
+    mkdir(&vfs, "ws/main/dir");
+    create(&vfs, "ws/main/dir/file").await;
+    rename(&vfs, "ws/main/dir", "artifacts/.kleya-publish-dir").unwrap();
+    assert_eq!(listed(&vfs), NONE);
+    assert!(is_writable(&vfs, "artifacts/.kleya-publish-dir/file").await);
+    rename(&vfs, "artifacts/.kleya-publish-dir", "artifacts/dir").unwrap();
+    assert_eq!(listed(&vfs), [published("dir/file")]);
+}
+
+#[tokio::test]
+async fn a_listing_goes_on_after_any_path() {
+    let dir = tempfile::tempdir().unwrap();
+    let vfs = mount(dir.path());
+    let keys = [
+        "a/b/c", "a/b/d", "a/b-c", "a-b", "a0", "b/a/x", "b/a!/x", "b/c", "\u{fc}/x",
+    ];
+    for path in ["a", "a/b", "b", "b/a", "b/a!", "b/empty", "\u{fc}"] {
+        mkdir(&vfs, &format!("artifacts/{path}"));
+    }
+    for key in keys {
+        create(&vfs, &format!("artifacts/{key}")).await;
+    }
+    let no_files = [
+        "",
+        "a",
+        "a/a",
+        "a/b",
+        "a/b/cc",
+        "a/b0",
+        "a/c",
+        "a/b/c/d",
+        "a.",
+        "b",
+        "b/a",
+        "b/empty",
+        "b/empty/x",
+        "c",
+        "z",
+    ];
+    for after in keys.into_iter().chain(no_files) {
+        let page = vfs.list_artifacts(Some(after)).unwrap();
+        let found: Vec<String> = page.artifacts.into_iter().map(|file| file.key).collect();
+        let follows = |key: &&str| after.is_empty() || compare_keys(key, after).is_gt();
+        let expected: Vec<&str> = keys.into_iter().filter(follows).collect();
+        assert_eq!(found, expected, "after '{after}'");
+    }
+}
+
+#[tokio::test]
 async fn a_listing_goes_on_where_a_page_ends() {
     let dir = tempfile::tempdir().unwrap();
     let vfs = mount(dir.path());
     assert_eq!(listed(&vfs), NONE);
-    let pad = "k".repeat(200);
+    // JSON has six bytes for each of these characters.
+    let pad = "\u{1}".repeat(200);
     let mut expected = Vec::new();
     for group in ["a", "a-b", "b"] {
         mkdir(&vfs, &format!("artifacts/{group}"));
-        for index in 0..100 {
+        for index in 0..30 {
             let key = format!("{group}/{index:03}{pad}");
             create(&vfs, &format!("artifacts/{key}")).await;
             expected.push(unpublished(&key));
