@@ -491,6 +491,65 @@ async fn a_lease_that_is_missing_is_reported_and_no_check() {
     }
 }
 
+/// A connection that is dead without saying so.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_check_without_an_answer_ends_after_one_interval() {
+    let (lab, host) = holder(0xA7, LeaseMode::Optimistic).await;
+    let asked = Arc::new(Notify::new());
+    let is_asked = Arc::clone(&asked);
+    host.line.before_each(move |_| {
+        is_asked.notify_one();
+        std::future::pending()
+    });
+    lab.clock.advance(BEAT);
+    let mut beat = Box::pin(host.heartbeat());
+    tokio::select! {
+        _ = &mut beat => panic!("nothing has answered"),
+        () = asked.notified() => {}
+    }
+    lab.clock.advance(BEAT - 1);
+    // Longer than the daemon takes to look at the clock again.
+    let early = timeout(Duration::from_millis(1_500), &mut beat).await;
+    assert!(early.is_err(), "it may still be answered");
+    assert!(is_online(&host).await);
+    lab.clock.advance(1);
+    assert_eq!(timeout(PATIENCE, beat).await.unwrap(), 1);
+    assert!(!is_online(&host).await);
+    assert_eq!(lease_state(&host).await, WorkspaceLeaseState::Held);
+
+    host.line.clear();
+    lab.clock.advance(BEAT);
+    assert_eq!(host.heartbeat().await, 1);
+    assert!(is_online(&host).await);
+    host.stop().await;
+}
+
+/// The store says that the lease has changed, and is gone before the lease is read.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_changed_lease_that_cannot_be_read_is_no_refusal() {
+    let (lab, host) = holder(0xA8, LeaseMode::Optimistic).await;
+    let other = take_over(&lab).await;
+    host.line.before_each(|request| async move {
+        match request.number {
+            0 => Act::Go,
+            _ => Act::Fail,
+        }
+    });
+    lab.clock.advance(BEAT);
+    assert_eq!(host.heartbeat().await, 1);
+    assert!(host.line.requests().len() > 1);
+    assert!(!is_online(&host).await);
+    assert_eq!(durability(&host).await.last_error, None);
+    assert_eq!(lease_state(&host).await, WorkspaceLeaseState::Held);
+
+    host.line.clear();
+    lab.clock.advance(BEAT);
+    assert_eq!(host.heartbeat().await, 1);
+    assert_eq!(lease_state(&host).await, WorkspaceLeaseState::Fenced);
+    host.stop().await;
+    other.stop().await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn claims_fail_while_the_store_cannot_be_reached() {
     let (lab, host) = holder(0x9F, LeaseMode::Optimistic).await;

@@ -142,6 +142,22 @@ fn strict_holds_writes_at_its_limit_and_not_a_second_before() {
     assert_eq!(bench.writes("strict"), Writes::Held);
 }
 
+/// On macOS, replies are kept back until this tells that the hold has ended.
+#[test]
+fn whoever_waits_is_told_when_a_hold_begins_and_ends() {
+    let bench = Bench::new();
+    let mut holds = bench.watch.holds();
+    bench.clock.advance(LEASE_STRICT_GRACE_SECONDS);
+    assert_eq!(bench.writes("strict"), Writes::Held);
+    assert!(holds.has_changed().unwrap() && *holds.borrow_and_update());
+    let asked = bench.check("strict");
+    assert!(!holds.has_changed().unwrap(), "it goes on");
+    bench.watch.note_checked(&name("strict"), asked);
+    assert!(holds.has_changed().unwrap() && !*holds.borrow_and_update());
+    bench.sync(asked, &[]);
+    assert!(!holds.has_changed().unwrap(), "there is none");
+}
+
 #[test]
 fn optimistic_is_never_held_or_paused() {
     let bench = Bench::new();

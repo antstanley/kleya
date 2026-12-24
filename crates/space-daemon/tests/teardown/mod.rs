@@ -10,7 +10,8 @@ use space_core::{
     limits::{IPC_VERSION_V1, LEASE_HEARTBEAT_SECONDS, LEASE_STRICT_GRACE_SECONDS},
     model::{
         DurabilityStatus, GrantRole, LeaseMode, SpaceIpcErrorCode, SpaceIpcRequest,
-        SpaceIpcResponse, WorkspaceDurability, WorkspaceFlushState, WorkspaceLease, WorkspaceName,
+        SpaceIpcResponse, WorkspaceDurability, WorkspaceFlushState, WorkspaceLease,
+        WorkspaceLeaseState, WorkspaceName,
     },
     ports::{ObjectStore, PutCondition},
 };
@@ -337,6 +338,14 @@ async fn a_suspended_space_continues_with_its_unflushed_edits() {
         files.push(late);
 
         expire_grant(&mut t, &daemon).await;
+        // Without the keys no lease can be checked.
+        let ask = SpaceIpcRequest::WsLease {
+            ipc_version: IPC_VERSION_V1,
+            workspace: WorkspaceName::new("agent-1").unwrap(),
+        };
+        let state = WorkspaceLeaseState::Absent;
+        let told = send(&daemon, &ask).await;
+        assert_eq!(told, SpaceIpcResponse::WsLease { state });
         // A plain unmount would lose the edits, so it is refused and changes nothing.
         let reason = refusal(unmount(&daemon, false, false).await);
         assert!(reason.contains("grant expired"), "{reason}");
