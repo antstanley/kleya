@@ -125,9 +125,9 @@ A mount shows every file at once, and fetches contents when a program reads them
 
 A program that reads a large file from start to end gets the next chunks before it asks for them.
 
-You do not have to choose between them. `kleya-spaced` measures how fast each host and the bucket answer, how often they have what is asked for, and asks the best one first. If it takes unusually long, a second one is asked as well and the first answer counts. This happens for at most one in ten chunks. Occasionally a source that is not in use gets a request in the background, so that one that has become fast is noticed. Until enough has been measured, connected hosts are asked before S3.
+You do not have to choose between them. `kleya-spaced` measures how fast each host and the bucket answer and how often they have what is asked for, and asks the best one first. If it takes unusually long, a second one is asked as well and the first answer counts. This happens for at most one in ten chunks. Occasionally a source that is not in use gets a request in the background, so that one that has become fast is noticed. Until enough has been measured, connected hosts are asked before S3.
 
-A source that sends nothing for 5 seconds is given up, and after a host that is S3 if the bucket is known to have the chunk. A slow link is not a reason to give up as long as data arrives: fewer chunks are then fetched at once. On links of less than about 1 Mbit/s, reads can still take longer than 15 seconds and fail with an I/O error. Repeat them: the chunks that have arrived are cached.
+A source that sends nothing for 5 seconds is given up. If that was a host, S3 is next, provided the bucket is known to have the chunk. A slow link is not a reason to give up as long as data arrives: fewer chunks are then fetched at once. On links of less than about 1 Mbit/s, reads can still take longer than 15 seconds and fail with an I/O error. Repeat them: the chunks that have arrived are cached.
 
 ### Choosing sources yourself
 
