@@ -212,6 +212,42 @@ async fn a_link_in_the_state_of_a_worktree_does_not_move() {
     a.stop().await;
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_branch_that_another_workspace_has_checked_out_does_not_move() {
+    if !can_mount() {
+        return;
+    }
+    let lab = Lab::new(0xEE);
+    let (a, b) = (lab.host().await, lab.host().await);
+    a.attach("agent-1", false).await;
+    a.sh(GIT_REPOSITORY).await;
+    a.publish("agent-1").await;
+    a.release("agent-1").await;
+    b.attach("agent-1", false).await;
+    b.release("agent-1").await;
+    b.attach("agent-2", false).await;
+    b.sh("git -C repo/.git worktree add -q -f \"$PWD/ws/agent-2\" main")
+        .await;
+    a.attach("agent-1", false).await;
+    a.sh("cd ws/agent-1; echo two > two.txt; git add .; git commit -qm two")
+        .await;
+    a.publish("agent-1").await;
+    a.release("agent-1").await;
+
+    b.attach("agent-1", false).await;
+    // Its index would not fit to another commit.
+    b.prints("git -C ws/agent-2 status --porcelain --branch", "## main")
+        .await;
+    let subject = "git -C ws/agent-1 log -1 --format=%s";
+    b.prints(&format!("{subject} main"), "one").await;
+    b.prints(&format!("{subject} HEAD"), "two").await;
+    let copies = b.shared().await.diverged_refs;
+    assert_eq!(copies.len(), 1, "{copies:?}");
+    b.prints(&format!("{subject} {}", copies[0]), "two").await;
+    a.stop().await;
+    b.stop().await;
+}
+
 /// A commit on `topic` whose file has other content than its name says.
 const DAMAGED_COMMIT: &str = "
     cd ws/agent-1; git switch -q topic; echo good > new.txt; git add new.txt; git commit -qm new

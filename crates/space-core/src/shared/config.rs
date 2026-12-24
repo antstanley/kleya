@@ -209,6 +209,9 @@ mod tests {
             key("REMOTE.Origin.PushURL").as_str(),
             "remote.Origin.pushurl"
         );
+        let stored = key("remote.Origin.url");
+        assert_eq!(stored.to_string(), "remote.Origin.url");
+        assert_eq!(String::from(stored), "remote.Origin.url");
         for other in [
             "remote.origin.uploadpack",
             "remote.origin.receivepack",
