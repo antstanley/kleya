@@ -172,6 +172,15 @@ async fn an_unfinished_merge_of_a_contribution_can_be_finished_elsewhere() {
           git log --format=%s HEAD^2 > /dev/null",
     )
     .await;
+    c.publish("agent-2").await;
+    c.release("agent-2").await;
+
+    // The merge has ended for the host that began it, too.
+    b.attach("agent-2", false).await;
+    b.prints("git -C ws/agent-2 log -1 --format=%s", "both")
+        .await;
+    b.prints("ls repo/.git/worktrees/agent-2 | grep MERGE_ || true", "")
+        .await;
     for host in [a, b, c] {
         host.stop().await;
     }

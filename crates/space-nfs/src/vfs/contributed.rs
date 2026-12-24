@@ -284,6 +284,10 @@ pub struct NewObject {
 impl SpaceVfs {
     /// Change files outside of the workspaces. If `change` returns `None` or an error, or if this
     /// fails, nothing has changed.
+    ///
+    /// Nobody waits for the disk here. After a power failure the store can be as it was before, with
+    /// the notes of what was done, so that it is done again. A flush makes all of it durable before
+    /// a lease names its snapshot.
     pub fn change_shared<T>(
         &self,
         change: impl FnOnce(&mut SharedChange<'_>) -> Result<Option<T>>,
@@ -307,7 +311,7 @@ impl SpaceVfs {
         let (tx, places) = (change.tx, change.places);
         let added: Vec<u64> = places.keys().copied().collect();
         self.note_places(places);
-        if let Err(err) = tx.commit() {
+        if let Err(err) = tx.commit_unsynced() {
             self.forget_places(added);
             return Err(err);
         }
@@ -334,7 +338,9 @@ impl SpaceVfs {
             }
             Ok(Some(new))
         });
-        Ok(installed?.unwrap_or(0))
+        let installed = installed?.unwrap_or(0);
+        self.store.catch_up()?;
+        Ok(installed)
     }
 
     /// Begin an object that is too large to be held in memory. Nobody can see it, and it is
@@ -344,7 +350,7 @@ impl SpaceVfs {
         let mut change = self.begin_change(1, Room::Free)?;
         let inode = change.new_inode(FType3::Reg, OBJECT_MODE)?;
         change.tx.put_inode(&inode)?;
-        change.tx.commit()?;
+        change.tx.commit_unsynced()?;
         Ok(NewObject {
             ino: inode.ino,
             len: 0,
@@ -357,9 +363,9 @@ impl SpaceVfs {
         assert!(object.len.is_multiple_of(LOCAL_EXTENT_BYTES as u64));
         let mut tx = self.store.begin(Room::Free)?;
         tx.write_extents(object.ino, object.len, data)?;
-        tx.commit()?;
+        tx.commit_unsynced()?;
         object.len += data.len() as u64;
-        Ok(())
+        self.store.catch_up()
     }
 
     /// Give a complete object, whose content has been checked, its name.
@@ -391,7 +397,7 @@ impl SpaceVfs {
     pub fn drop_object(&self, object: &NewObject) -> Result<()> {
         let mut tx = self.store.begin(Room::Reserve)?;
         tx.delete_inode(object.ino)?;
-        tx.commit()
+        tx.commit_unsynced().map(drop)
     }
 
     /// Note that the pack with the hex digits `id` in its name comes from another host, or is
@@ -449,7 +455,7 @@ impl SpaceVfs {
                     tx.put_inode(&inode)?;
                 }
             }
-            tx.commit()?;
+            tx.commit_unsynced()?;
         }
         Ok(())
     }

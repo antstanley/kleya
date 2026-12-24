@@ -220,6 +220,7 @@ impl Machine {
         let vfs = self.daemon.daemon().vfs().await.unwrap();
         let dir = vfs.lookup_rel_path("artifacts").unwrap().unwrap();
         vfs.rename(dir, ".part", dir, name).unwrap();
+        self.answer().await;
     }
 
     /// Every file below `path`, or `None` if there is no such directory.
@@ -530,6 +531,7 @@ async fn act(what: &str, root: &Path) {
         "write a report" => host.publish("report", b"ours").await,
         "show" => {
             host.daemon.daemon().apply_contributions().await;
+            host.answer().await;
             mark(root, "shown");
         }
         "attach and flush" => {
