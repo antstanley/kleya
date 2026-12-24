@@ -400,7 +400,6 @@ async fn expire(host: &Machine, root: &Path) {
     assert!(is_retained(&host.unmount(true, false).await));
 }
 
-/// What a child does. It ends without cleaning up, unless it is killed before.
 /// Give up the extents of every flushed file, and return how many had any.
 async fn reclaim_all(host: &Machine) -> usize {
     let vfs = host.daemon.daemon().vfs().await.unwrap();
@@ -418,6 +417,7 @@ async fn hide(host: &Machine) {
     host.flush().await.unwrap();
 }
 
+/// What a child does. It ends without cleaning up, unless it is killed before.
 async fn act(what: &str, root: &Path) {
     match what {
         "edit" => return edit(root).await,

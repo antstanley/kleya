@@ -301,7 +301,7 @@ A revoked host has replaced the lease of a workspace after it was revoked, and t
 
 ### `412 Precondition Failed without epoch advance`
 
-A lease of the workspace reached the bucket more than five minutes late, and `kleya space recover --ws` has replaced it meanwhile. This host cannot store its edits, but keeps them.
+`kleya space recover --ws` has replaced the lease of this host without counting it, either because that lease had reached the bucket more than five minutes late, or because the command was given an older `--mark` than the one that this host prints. This host cannot store its edits, but keeps them.
 
 1. On another host, run `kleya space ws attach <SPACE> <WS> --takeover`.
 2. Wait until this host has moved its edits to quarantine, then take the workspace back here with the same command and follow the [recovery steps](#recovery-steps).

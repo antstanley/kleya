@@ -88,6 +88,9 @@ pub(super) struct AttachedSpace {
     pub(super) subkeys: AttachSubkeys,
     /// The access record that has taken effect here.
     pub(super) followed: Arc<Followed>,
+    /// Whether the mesh, the hydrator and the content store use the keys, the grant and the
+    /// access record above. Whoever changes one of these clears it.
+    pub(super) has_joined: bool,
     /// Its revocations, by which stored records are judged.
     pub(super) known: KnownAccess,
     /// Where the access record is read.

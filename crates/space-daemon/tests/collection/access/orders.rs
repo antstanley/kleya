@@ -16,6 +16,8 @@ const OWNER: usize = HOSTS;
 const KEEPER: usize = HOSTS + 1;
 const LANES: usize = HOSTS + 2;
 const NAMES: [&str; 3] = ["a", "b", "c"];
+/// What a host says that holds a lease with the epoch of someone else's.
+const SAME_EPOCH: &str = "without epoch advance";
 
 /// What a lane does, one store request at a time.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1028,19 +1030,29 @@ impl World {
                 self.run(OWNER, What::Deliver(host)).await;
             } else if said.contains("does not follow the newest one") {
                 self.run(KEEPER, What::Repair).await;
+            } else if said.contains(SAME_EPOCH) {
+                Box::pin(self.let_another_take(host)).await;
             }
         }
         panic!("{host} cannot take it after {}", self.history());
+    }
+
+    /// A repair has used the epoch of the lease that `host` holds, because it did not count that
+    /// lease, or did not know of it. Once another host has taken the workspace, `host` can follow.
+    async fn let_another_take(&mut self, host: usize) {
+        let other = (host + 1) % HOSTS;
+        if !self.has_access(other) || !self.hosts[other].is_active().await {
+            self.run(OWNER, What::Deliver(other)).await;
+        }
+        self.take_at_last(other).await;
     }
 
     async fn flush_at_last(&mut self, host: usize) {
         let before = self.tally.flushed;
         self.run(host, What::Flush).await;
         let said = self.log.last().unwrap();
-        if said.contains("without epoch advance") {
-            // Its lease was stored so late that a repair did not count it and used the same epoch.
-            // Once another host has taken the workspace over, this one can follow.
-            self.take_at_last((host + 1) % HOSTS).await;
+        if said.contains(SAME_EPOCH) {
+            self.let_another_take(host).await;
             self.run(host, What::Flush).await;
             self.take_at_last(host).await;
             self.edit(host).await;

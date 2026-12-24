@@ -7,10 +7,13 @@ use crate::{flush_pace::FlushPace, limits::FLUSH_STOP_TIMEOUT, snapshot_build::U
 use space_core::model::WorkspaceName;
 use std::{
     collections::{BTreeMap, BTreeSet},
+    future::ready,
+    pin::pin,
     sync::{Arc, Mutex, MutexGuard, PoisonError},
 };
 use tokio::{
     sync::{Mutex as AsyncMutex, Notify, OwnedMutexGuard, OwnedRwLockReadGuard, RwLock},
+    task::unconstrained,
     time::timeout,
 };
 use tokio_util::sync::CancellationToken;
@@ -172,12 +175,67 @@ impl Flushes {
     /// End every flush at once, and wait until no copy of a key is left. Flushes that begin later
     /// are not affected.
     pub(super) async fn stop(&self) {
+        // This gets in line before there is a new token, so whoever takes that has to wait until
+        // this is done. Otherwise a flush that has just begun would hold up the end of the others.
+        let mut gone = pin!(unconstrained(self.keys.write()));
+        let is_idle = tokio::select! {
+            biased;
+            idle = &mut gone => Some(idle),
+            () = ready(()) => None,
+        };
         std::mem::take(&mut self.known().stop).cancel();
-        if timeout(FLUSH_STOP_TIMEOUT, self.keys.write())
-            .await
-            .is_err()
-        {
+        if is_idle.is_none() && timeout(FLUSH_STOP_TIMEOUT, gone).await.is_err() {
             warn!("a flush that was stopped has not ended yet");
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+
+    /// Flushes begin all the time, and end as soon as they are stopped.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_flush_that_begins_does_not_hold_up_the_end_of_the_others() {
+        const STOPS: usize = 20_000;
+        let flushes = Arc::new(Flushes::default());
+        let flushing: Vec<_> = (0..4)
+            .map(|_| {
+                let flushes = Arc::clone(&flushes);
+                tokio::spawn(async move {
+                    loop {
+                        let (keys, stop) = flushes.keys().await;
+                        stop.cancelled().await;
+                        drop(keys);
+                    }
+                })
+            })
+            .collect();
+        for number in 0..STOPS {
+            let stopped = timeout(FLUSH_STOP_TIMEOUT / 2, flushes.stop()).await;
+            assert!(stopped.is_ok(), "stop {number} waits for a new flush");
+        }
+        flushing.iter().for_each(tokio::task::JoinHandle::abort);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn whoever_stops_the_flushes_waits_for_the_keys_but_not_forever() {
+        let flushes = Flushes::default();
+        let (keys, stop) = flushes.keys().await;
+        let began = tokio::time::Instant::now();
+        flushes.stop().await;
+        assert!(stop.is_cancelled());
+        assert_eq!(began.elapsed(), FLUSH_STOP_TIMEOUT);
+
+        let stopping = flushes.stop();
+        let ending = async {
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            drop(keys);
+        };
+        tokio::join!(stopping, ending);
+        assert_eq!(began.elapsed(), FLUSH_STOP_TIMEOUT + Duration::from_secs(1));
+        let (_keys, stop) = flushes.keys().await;
+        assert!(!stop.is_cancelled());
     }
 }

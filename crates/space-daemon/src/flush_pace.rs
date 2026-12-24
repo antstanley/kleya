@@ -22,8 +22,10 @@ const RETRY_FIRST: Duration = Duration::from_secs(1);
 #[derive(Debug, Clone, Copy, Default)]
 pub struct FlushPace {
     last: Option<LastFlush>,
-    /// What uploading the last `.snap` took.
-    snap_upload: Duration,
+    /// The last flush that has uploaded a listing, whether or not it succeeded.
+    listed: Option<Listed>,
+    /// What uploading the listing took for the flush under way, once that is done.
+    snap_upload: Option<Duration>,
     /// Flushes that have failed since the last one that succeeded.
     failures: u32,
 }
@@ -34,14 +36,28 @@ struct LastFlush {
     ended: Instant,
 }
 
+#[derive(Debug, Clone, Copy)]
+struct Listed {
+    /// When the flush began.
+    began: Instant,
+    /// What uploading its `.snap` took.
+    snap_upload: Duration,
+}
+
 impl FlushPace {
-    /// Note a flush that began at `began` and has just ended. `snap_upload` is what uploading its
-    /// `.snap` took, if it got that far.
-    pub fn note(&mut self, began: Instant, snap_upload: Option<Duration>, has_failed: bool) {
+    /// Note that the flush under way has uploaded its `.snap`, and what that took.
+    pub fn note_listing(&mut self, snap_upload: Duration) {
+        self.snap_upload = Some(snap_upload);
+    }
+
+    /// Note a flush that began at `began` and has just ended.
+    pub fn note(&mut self, began: Instant, has_failed: bool) {
         let ended = Instant::now();
         assert!(ended >= began);
         self.last = Some(LastFlush { began, ended });
-        self.snap_upload = snap_upload.unwrap_or(self.snap_upload);
+        let listed = self.snap_upload.take();
+        let listed = listed.map(|snap_upload| Listed { began, snap_upload });
+        self.listed = listed.or(self.listed);
         self.failures = if has_failed {
             self.failures.saturating_add(1)
         } else {
@@ -54,10 +70,11 @@ impl FlushPace {
         self.failures = 0;
     }
 
-    /// Time that the upload of the listing demands between the beginnings of two flushes.
-    fn listing_gap(&self) -> Duration {
-        let gap = self.snap_upload.saturating_mul(FLUSH_SNAPSHOT_GAP_FACTOR);
-        gap.min(INTERVAL_MAX)
+    /// When a listing may be uploaded again.
+    fn next_listing(&self) -> Option<Instant> {
+        let listed = self.listed?;
+        let gap = listed.snap_upload.saturating_mul(FLUSH_SNAPSHOT_GAP_FACTOR);
+        Some(listed.began + gap.min(INTERVAL_MAX))
     }
 
     /// Wait after the last flush, which has failed.
@@ -80,12 +97,13 @@ impl FlushPace {
             return ready;
         };
         let took = last.ended - last.began;
-        if self.failures > 0 {
+        let due = if self.failures > 0 {
             // The edits of the failed flush wait already.
-            return (last.ended + self.backoff(took)).max(last.began + self.listing_gap());
-        }
-        let gap = INTERVAL_MIN.max(took).max(self.listing_gap());
-        ready.max(last.began + gap)
+            last.ended + self.backoff(took)
+        } else {
+            ready.max(last.began + INTERVAL_MIN.max(took))
+        };
+        self.next_listing().map_or(due, |next| due.max(next))
     }
 }
 
@@ -103,7 +121,8 @@ mod tests {
     async fn flushed(took: Duration, snap_upload: Duration) -> (FlushPace, Instant) {
         let (mut pace, began) = (FlushPace::default(), Instant::now());
         tokio::time::advance(took).await;
-        pace.note(began, Some(snap_upload), false);
+        pace.note_listing(snap_upload);
+        pace.note(began, false);
         (pace, began)
     }
 
@@ -167,19 +186,19 @@ mod tests {
         let mut pace = FlushPace::default();
         for wait in [1, 2, 4, 8, 16, 32, 60, 60] {
             let now = Instant::now();
-            pace.note(now, None, true);
+            pace.note(now, true);
             assert_eq!(pace.due(Some(edits(now, now)), now), now + SECOND * wait);
             tokio::time::advance(SECOND).await;
         }
         for _ in 0..100 {
-            pace.note(Instant::now(), None, true);
+            pace.note(Instant::now(), true);
         }
         assert_eq!(pace.due(None, Instant::now()), Instant::now() + RETRY_MAX);
         pace.try_again();
         let began = Instant::now();
         assert_eq!(pace.due(None, began), began + INTERVAL_MIN);
-        pace.note(began, None, false);
-        pace.note(began, None, true);
+        pace.note(began, false);
+        pace.note(began, true);
         assert_eq!(pace.due(None, began), began + SECOND, "it starts anew");
     }
 
@@ -187,10 +206,28 @@ mod tests {
     async fn a_flush_that_fails_after_much_work_waits_longer() {
         let (mut pace, began) = (FlushPace::default(), Instant::now());
         tokio::time::advance(20 * SECOND).await;
-        pace.note(began, Some(50 * SECOND), true);
+        pace.note(began, true);
         let now = Instant::now();
-        assert_eq!(pace.due(None, now), began + 200 * SECOND, "for the listing");
-        pace.note(began, Some(Duration::ZERO), true);
         assert_eq!(pace.due(None, now), now + 20 * SECOND);
+        pace.note_listing(50 * SECOND);
+        pace.note(began, true);
+        assert_eq!(pace.due(None, now), began + 200 * SECOND, "for the listing");
+    }
+
+    /// The gap after a listing counts from the flush that has uploaded it, so one that fails
+    /// before it does is repeated as soon as any other.
+    #[tokio::test(start_paused = true)]
+    async fn a_flush_that_uploads_no_listing_does_not_begin_a_new_gap() {
+        let (mut pace, first) = flushed(80 * SECOND, INTERVAL_MAX).await;
+        let second = first + INTERVAL_MAX;
+        assert_eq!(pace.due(None, Instant::now()), second);
+        for (before, due) in [(SECOND, second), (Duration::ZERO, second + SECOND)] {
+            tokio::time::advance(second - before - Instant::now()).await;
+            let mut asked = pace;
+            asked.note(Instant::now(), true);
+            assert_eq!(asked.due(None, Instant::now()), due, "{before:?}");
+        }
+        pace.note(second, false);
+        assert_eq!(pace.due(None, second), second + INTERVAL_MIN);
     }
 }

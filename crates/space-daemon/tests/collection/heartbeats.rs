@@ -10,6 +10,7 @@ use space_core::{
     model::{WorkspaceDurability, WorkspaceLeaseState},
 };
 use space_nfs::proto::NfsStat3;
+use std::sync::atomic::{AtomicBool, Ordering};
 use tokio::{
     sync::{oneshot, Notify},
     time::timeout,
@@ -347,6 +348,62 @@ async fn a_takeover_is_noticed_while_a_flush_uploads() {
         assert_eq!(host.quarantined_files().await, [kept]);
         assert_eq!(lab.keys("quarantine/").await.len(), 1);
         assert_eq!(host.read(FILE).await, Some(content(9)));
+        Arc::into_inner(host).unwrap().stop().await;
+        other.stop().await;
+    }
+}
+
+/// With a new grant come the ignore patterns of that time, by which more files may belong to the
+/// workspace. The quarantine has these too.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn files_that_are_no_longer_ignored_get_into_the_quarantine() {
+    for (seed, stop_at) in [(0xAA, "snapshots/"), (0xAB, "quarantine/")] {
+        let lab = Lab::new(seed).await;
+        lab.put_manifest(vec!["ignored.bin".into()]).await;
+        let host = Arc::new(lab.host().await);
+        host.hold(false).await;
+        host.write("agent-1/ignored.bin", &content(1)).await;
+        host.write("agent-1/edit.bin", &content(2)).await;
+        let other = take_over(&lab).await;
+
+        let (reached, go_on) = (Arc::new(Notify::new()), Arc::new(Notify::new()));
+        let hook = (Arc::clone(&reached), Arc::clone(&go_on));
+        let is_first = Arc::new(AtomicBool::new(true));
+        host.line.before_each(move |request| {
+            let (reached, go_on) = hook.clone();
+            let stops = request.is(Op::Put, stop_at) && is_first.swap(false, Ordering::SeqCst);
+            async move {
+                if stops {
+                    reached.notify_one();
+                    go_on.notified().await;
+                }
+                Act::Go
+            }
+        });
+        let flushing = Arc::clone(&host);
+        let flush = tokio::spawn(async move { flushing.flush().await });
+        timeout(PATIENCE, reached.notified()).await.unwrap();
+        lab.put_manifest(vec!["other.bin".into()]).await;
+        assert_eq!(host.deliver_grant().await, SpaceIpcResponse::Ok);
+        assert!(host.is_read_only().await);
+        go_on.notify_one();
+        let flushed = timeout(PATIENCE, flush).await.unwrap().unwrap();
+        assert!(
+            matches!(flushed, Err(SpaceError::LeaseFenced { .. })),
+            "{flushed:?}"
+        );
+
+        let all = files(&[("edit.bin", &content(2)), ("ignored.bin", &content(1))]);
+        assert_eq!(host.quarantined_files().await, std::slice::from_ref(&all));
+        let mut stored = Vec::new();
+        for key in lab.keys("snapshots/").await {
+            let digest = key
+                .trim_start_matches("snapshots/")
+                .trim_end_matches(".snap");
+            let digest = Blake3Digest::from_hex(digest).unwrap();
+            stored.push(lab.files_of(&digest).await.unwrap());
+        }
+        assert!(stored.contains(&all), "{stored:?}");
         Arc::into_inner(host).unwrap().stop().await;
         other.stop().await;
     }

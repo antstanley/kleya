@@ -112,12 +112,30 @@ impl SpaceDaemon {
         attached: &mut AttachedSpace,
         followed: Arc<Followed>,
     ) -> Result<()> {
-        if Arc::ptr_eq(&attached.followed, &followed) {
-            return attached.check_not_revoked();
+        let is_new = !Arc::ptr_eq(&attached.followed, &followed);
+        if is_new {
+            attached.has_joined = false;
+            attached.known = followed.known();
+            attached.followed = followed;
         }
-        attached.known = followed.known();
-        attached.followed = followed;
         attached.check_not_revoked()?;
+        // This is not repeated, so a failure here must not keep the mesh from the record.
+        let published = if is_new {
+            self.adopt_keys(attached);
+            attached.publish_allowed_signers()
+        } else {
+            Ok(())
+        };
+        if !attached.has_joined {
+            // Also without new keys: sessions with revoked members are closed. A flush that was
+            // stopped here leaves this to the next request.
+            self.join_mesh(attached).await?;
+        }
+        published
+    }
+
+    /// Use the keys of the current record if this host has a delivery of them.
+    fn adopt_keys(&self, attached: &mut AttachedSpace) {
         let state = attached.followed.state();
         if attached.subkeys.domain_keys.key_id != state.key_id() {
             match self.collect_keys(attached) {
@@ -131,11 +149,6 @@ impl SpaceDaemon {
                 ),
             }
         }
-        // This record is not taken over again, so a failure here must not keep the mesh from it.
-        let published = attached.publish_allowed_signers();
-        // Also without new keys: sessions with revoked members are closed.
-        self.join_mesh(attached).await?;
-        published
     }
 
     fn collect_keys(&self, attached: &AttachedSpace) -> Result<SpaceDomainKeys> {

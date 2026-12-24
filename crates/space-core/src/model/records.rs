@@ -671,7 +671,7 @@ impl ChunkRef {
 pub enum InodePayload {
     /// Small regular file (`<= 512` bytes) stored inline in the snapshot.
     Inline {
-        /// Base64-encoded file contents (max 5,464 chars).
+        /// Base64-encoded file contents (max 684 chars).
         data_b64: String,
     },
     /// Medium regular file (`4_097..=65_536` bytes) stored as one chunk.

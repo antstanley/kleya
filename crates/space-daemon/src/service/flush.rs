@@ -54,8 +54,6 @@ pub(super) type OwnAttestations = Arc<Mutex<BTreeMap<Blake3Digest, OwnRecord<Com
 pub(super) struct Flushed {
     /// The snapshot that contains every edit made before.
     pub(super) snapshot: Blake3Digest,
-    /// What uploading its `.snap` took, if there is a new one.
-    snap_upload: Option<Duration>,
 }
 
 /// Result of one attempt to flush a workspace.
@@ -119,7 +117,6 @@ struct Commit {
     /// Objects that have to exist once the lease names the snapshot.
     objects: Vec<String>,
     files: Vec<FlushedFile>,
-    snap_upload: Option<Duration>,
 }
 
 impl FlushJob {
@@ -234,10 +231,9 @@ impl SpaceDaemon {
             let stopped = || SpaceError::Io(io::Error::other("the flush was stopped"));
             return Err(attached.map_or_else(|refused| refused, |_| stopped()));
         };
-        let snap_upload = flushed.as_ref().ok().and_then(|done| done.snap_upload);
         let has_failed = flushed.is_err();
         self.flushes
-            .change_pace(workspace, |pace| pace.note(began, snap_upload, has_failed));
+            .change_pace(workspace, |pace| pace.note(began, has_failed));
         if let Ok(mut attached) = attached {
             if let Some(active) = attached.leases.get_mut(workspace) {
                 active.note_result(workspace, flushed.as_ref().err());
@@ -295,7 +291,6 @@ impl SpaceDaemon {
         {
             return Ok(FlushAttempt::Confirmed(Flushed {
                 snapshot: job.confirmed,
-                snap_upload: None,
             }));
         }
         let Some(mut begun) = self.begin_snapshot(&job, progress).await? else {
@@ -304,6 +299,10 @@ impl SpaceDaemon {
         begun.snapshot.known_root = known_root;
         let until_ns = begun.capture.until_ns;
         let stored = store_snapshot(&begun.snapshot, begun.capture, progress).await?;
+        if let Some(snapshot) = &stored.snapshot {
+            self.flushes
+                .change_pace(workspace, |pace| pace.note_listing(snapshot.snap_upload));
+        }
         crash_point();
         let commit = Commit::new(&job, begun.start, until_ns, stored);
         self.commit(&job, commit, progress).await
@@ -483,7 +482,6 @@ impl SpaceDaemon {
             .await;
         Ok(FlushAttempt::Confirmed(Flushed {
             snapshot: commit.digest,
-            snap_upload: commit.snap_upload,
         }))
     }
 
@@ -655,7 +653,6 @@ impl Commit {
                 named: Arc::new(snapshot.chunks),
                 objects: snapshot.objects,
                 files,
-                snap_upload: Some(snapshot.snap_upload),
             };
         }
         // The confirmed snapshot has the same tree, so it stays the current one.
@@ -668,7 +665,6 @@ impl Commit {
             named: Arc::clone(&job.carry),
             objects: vec![s3_keys::snapshot(&job.confirmed)],
             files,
-            snap_upload: None,
         }
     }
 }

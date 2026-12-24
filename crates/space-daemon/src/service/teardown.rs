@@ -424,6 +424,8 @@ impl SpaceDaemon {
             return Err(err);
         }
         for (workspace, snapshot) in confirmed {
+            // A heartbeat may give the workspace up to another host at the same time.
+            let _turn = self.flushes.turn(&workspace).await;
             let released = self.release_flushed(&workspace, snapshot).await;
             if let Err(err) = released {
                 warn!(%workspace, error = %err, "workspace not released");

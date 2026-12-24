@@ -307,7 +307,7 @@ impl SpaceDaemon {
         winning: &AcceptedLease,
         progress: &mut UploadProgress,
     ) -> Result<FlushAttempt> {
-        let changed = || FlushAttempt::Repeat("the lease has changed".into());
+        let changed = || FlushAttempt::Repeat("the lease or the grant has changed".into());
         let workspace = &job.workspace;
         let winning_epoch = winning.lease().epoch;
         if !self.make_read_only(workspace, winning_epoch).await? {
@@ -327,7 +327,10 @@ impl SpaceDaemon {
         let uploaded = uploaded.ok_or_else(|| SpaceError::Validation {
             reason: "a quarantine needs a snapshot of its own".into(),
         })?;
-        assert!(!job.vfs.is_edited_since_capture(workspace)?);
+        // Nobody can edit it, but a new grant may come with patterns by which it has more files.
+        if job.vfs.is_edited_since_capture(workspace)? {
+            return Ok(changed());
+        }
         crash_point();
         let record = match self.store_quarantine(job, winning, &uploaded, &start).await {
             Ok(record) => record,
@@ -343,7 +346,8 @@ impl SpaceDaemon {
             .load_tree(job.store.as_ref(), &job.authority(), winning)
             .await;
         let mut attached = self.lock_attached().await?;
-        if attached.active_lease(workspace)?.held.accepted() != job.held.accepted() {
+        let is_same = attached.active_lease(workspace)?.held.accepted() == job.held.accepted();
+        if !is_same || job.vfs.is_edited_since_capture(workspace)? {
             return Ok(changed());
         }
         attached.quarantine(

@@ -119,7 +119,9 @@ impl SpaceDaemon {
         if let Some(followed) = self.access.followed() {
             self.adopt(attached, followed).await?;
         }
-        self.join_mesh(attached).await?;
+        if !attached.has_joined {
+            self.join_mesh(attached).await?;
+        }
         attached.check_writable()?;
         // Before the mount, so that nobody works in a tree that is about to be replaced.
         let unsettled = self.take_up_workspaces(attached).await;
@@ -627,7 +629,7 @@ impl SpaceDaemon {
     }
 
     /// Give the mesh, the hydrator and the content store the keys and data of this attachment.
-    pub(super) async fn join_mesh(&self, attached: &AttachedSpace) -> Result<()> {
+    pub(super) async fn join_mesh(&self, attached: &mut AttachedSpace) -> Result<()> {
         let keys = Arc::new(attached.subkeys.domain_keys.clone());
         let peer_auth = PeerAuth {
             space_id: attached.config.space_id,
@@ -662,6 +664,7 @@ impl SpaceDaemon {
             own_endpoint: attached.host_endpoint,
             clock: Arc::clone(&self.options.clock),
         }));
+        attached.has_joined = true;
         Ok(())
     }
 
@@ -884,6 +887,7 @@ fn renew(existing: &mut AttachedSpace, access: Access) -> Result<()> {
     existing.default_vcs = settings.default_vcs;
     existing.store_copies = settings.store_copies;
     existing.store = access.store;
+    existing.has_joined = false;
     existing.sync_watch();
     existing.use_ignore(settings.ignore)
 }
@@ -906,6 +910,7 @@ impl SpaceDaemon {
             grant: access.grant,
             known: access.followed.known(),
             followed: access.followed,
+            has_joined: false,
             source: access.source,
             subkeys: access.subkeys,
             default_vcs: access.settings.default_vcs,
