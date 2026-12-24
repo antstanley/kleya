@@ -17,7 +17,7 @@ use space_core::{
 };
 use std::{
     collections::BTreeMap,
-    sync::{MutexGuard, PoisonError},
+    sync::{Arc, MutexGuard, PoisonError},
 };
 use tracing::warn;
 
@@ -122,7 +122,7 @@ impl TreeChange<'_> {
                 let mut inode = self.new_inode(FType3::Reg, staged.mode)?;
                 inode.size = size;
                 inode.remote_payload = Some(payload);
-                inode.remote_manifest = manifest;
+                inode.remote_manifest = manifest.map(Arc::new);
                 self.tx.put_inode(&inode)?;
                 inode.ino
             }

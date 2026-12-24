@@ -384,7 +384,7 @@ impl SpaceVfs {
         let mut inode = self.new_inode(ino, FType3::Reg, mode, now_ns);
         inode.size = size;
         inode.remote_payload = Some(payload);
-        inode.remote_manifest = manifest;
+        inode.remote_manifest = manifest.map(Arc::new);
         inode.artifact_published = artifact_published;
         tx.put_inode(&inode)?;
         let mut entries = tx.dirents(parent_ino)?;

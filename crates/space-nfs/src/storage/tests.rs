@@ -1,4 +1,5 @@
 use super::*;
+use crate::limits::DECODED_LIST_CHUNKS_MIN;
 use space_core::limits::{FILE_BYTES_MAX, LOCAL_EXTENT_BYTES};
 
 const EXTENT: u64 = LOCAL_EXTENT_BYTES as u64;
@@ -213,6 +214,46 @@ fn an_edit_after_a_restart_is_newer_than_the_last_snapshot() {
     tx.commit().unwrap();
     drop(store);
     assert!(reopen(dir.path()).next_monotonic_ns() > captured);
+}
+
+/// A long chunk list is decoded once for each version of the inode, and not kept without the key.
+#[test]
+fn an_inode_with_a_long_list_stays_decoded_until_it_changes_or_the_store_is_locked() {
+    let (dir, store) = store();
+    let mut inode = StoredInode::new(20, FType3::Reg, 0o644, (0, 0), 5);
+    let chunk = |offset| ChunkRef {
+        blake3: Blake3Digest::hash(b"chunk"),
+        offset,
+        len: 1,
+    };
+    let list = |chunks: usize| Some(Arc::new((0..chunks as u64).map(chunk).collect()));
+    let put = |inode: &StoredInode| {
+        let mut tx = store.begin(Room::Free).unwrap();
+        tx.put_inode(inode).unwrap();
+        tx.commit().unwrap();
+    };
+    inode.remote_manifest = list(DECODED_LIST_CHUNKS_MIN - 1);
+    put(&inode);
+    assert_eq!(store.get_inode(20).unwrap().as_ref(), Some(&inode));
+    assert_eq!(store.decoded.numbers(), Vec::<u64>::new());
+
+    inode.remote_manifest = list(DECODED_LIST_CHUNKS_MIN);
+    put(&inode);
+    let read = || store.get_inode(20).unwrap().unwrap();
+    let lists = [read(), read()].map(|inode| inode.remote_manifest.unwrap());
+    assert!(Arc::ptr_eq(&lists[0], &lists[1]));
+    assert_eq!(store.decoded.numbers(), [20]);
+    // The same list in another version of the inode.
+    inode.size = 9;
+    put(&inode);
+    assert_eq!(read(), inode);
+
+    store.lock();
+    assert_eq!(store.decoded.numbers(), Vec::<u64>::new());
+    store.get_inode(20).unwrap_err();
+    assert_eq!(store.decoded.numbers(), Vec::<u64>::new());
+    drop(store);
+    assert_eq!(reopen(dir.path()).get_inode(20).unwrap(), Some(inode));
 }
 
 #[test]

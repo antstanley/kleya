@@ -42,6 +42,13 @@ pub const NFS_REVOKE_DRAIN_SECONDS: u64 = 2;
 /// another file while it waited. After the last one the request returns `NFS3ERR_JUKEBOX`.
 pub const CREATE_ATTEMPTS_MAX: usize = 8;
 
+/// Chunks from which on the list of a file stays decoded in memory after it was read. A file has
+/// that many at about 16 MiB.
+pub const DECODED_LIST_CHUNKS_MIN: usize = 256;
+/// Chunks in all lists that stay decoded, of which each takes 48 bytes. The largest file has no
+/// more.
+pub const DECODED_CHUNKS_MAX: usize = 1_048_576;
+
 /// Free space that a write to a file leaves on the volume of the local store, in bytes (64 MiB).
 /// Files can then still be removed, and edits be flushed, which takes new records.
 pub const STORE_RESERVE_BYTES: u64 = 64 * 1024 * 1024;
@@ -77,6 +84,11 @@ const _: () = assert!(PEER_LOOKUP_ATTEMPTS_MAX > 0);
 const _: () = assert!(STORE_RESERVE_FILE_BYTES + STORE_RECORDS_BYTES <= STORE_RESERVE_BYTES);
 // Opening the store and removing a file have room once the file is deleted.
 const _: () = assert!(2 * STORE_RECORDS_BYTES <= STORE_RESERVE_FILE_BYTES);
+const _: () = assert!(DECODED_LIST_CHUNKS_MIN > 1);
+const _: () = assert!(
+    space_core::limits::FILE_BYTES_MAX / space_core::limits::CHUNK_MIN_BYTES as u64
+        <= DECODED_CHUNKS_MAX as u64
+);
 const _: () = assert!(CACHE_EVICT_STEP_CHUNKS > 0);
 const _: () = assert!(OS_MOUNT_TABLE_TIMEOUT_SECONDS < OS_MOUNT_PREPARE_TIMEOUT_SECONDS);
 // Time is left for the mount command, which shares its limit with the reading before it.

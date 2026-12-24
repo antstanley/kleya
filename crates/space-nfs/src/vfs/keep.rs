@@ -57,8 +57,9 @@ impl StoredInode {
             Some(_) if !self.is_remote() => Vec::new(),
             Some(InodePayload::SingleChunk { blake3 }) => vec![*blake3],
             Some(InodePayload::Chunked { .. }) => {
-                let manifest = self.remote_manifest.iter().flatten();
-                manifest.map(|chunk| chunk.blake3).collect()
+                let manifest = self.remote_manifest.iter();
+                let chunks = manifest.flat_map(|manifest| manifest.iter());
+                chunks.map(|chunk| chunk.blake3).collect()
             }
             _ => Vec::new(),
         }

@@ -189,6 +189,7 @@ impl<'a> TreeCollector<'a> {
                     });
                 }
                 let digests = manifest.iter().map(|chunk| chunk.blake3).collect();
+                let manifest = Arc::unwrap_or_clone(manifest);
                 self.manifests.insert(*manifest_blake3, manifest);
                 digests
             }
