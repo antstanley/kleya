@@ -359,6 +359,9 @@ mod tests {
         let mut slice = slice();
         let next = slice.next(digest("six"), None);
         assert_eq!(next, root(6, "six", Some(2), &["five", "four"]));
+        slice.sending(&next);
+        assert!(!slice.admit(next).unwrap());
+        assert!(slice.sent.is_empty(), "it did arrive");
         slice.repair();
         assert_eq!(slice, Slice::default());
         assert_eq!(

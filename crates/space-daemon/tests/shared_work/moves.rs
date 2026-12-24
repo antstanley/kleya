@@ -1,4 +1,4 @@
-//! What must stay true of commits and branches while workspaces move between hosts that have others.
+//! What must stay true of commits and branches while workspaces move between hosts with others.
 
 use super::*;
 use std::{ffi::OsString, path::Path};
@@ -201,6 +201,44 @@ async fn a_link_in_the_state_of_a_worktree_does_not_move() {
         .await;
     b.stop().await;
     a.stop().await;
+}
+
+/// A commit on `topic` whose file has other content than its name says.
+const DAMAGED_COMMIT: &str = "
+    cd ws/agent-1; git switch -q topic; echo good > new.txt; git add new.txt; git commit -qm new
+    forged=$(echo forged | git hash-object -w --stdin); good=$(git rev-parse HEAD:new.txt)
+    git switch -q main; cd ../../repo/.git/objects
+    mv -f ${forged:0:2}/${forged:2} ${good:0:2}/${good:2}";
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_branch_with_missing_commits_is_not_taken_for_a_deleted_one() {
+    if !can_mount() {
+        return;
+    }
+    let lab = Lab::new(0xED);
+    let (a, b) = (lab.host().await, lab.host().await);
+    a.attach("agent-1", false).await;
+    a.sh(&repository_in("agent-1", "main")).await;
+    a.sh("git -C repo/.git branch topic main; git -C repo/.git branch old main")
+        .await;
+    a.publish("agent-1").await;
+    let first = a.sh("git -C repo/.git rev-parse topic").await;
+    a.release("agent-1").await;
+    b.attach("agent-1", false).await;
+    b.sh(DAMAGED_COMMIT).await;
+    b.sh("git -C repo/.git branch -D old").await;
+    b.flush("agent-1").await;
+    b.release("agent-1").await;
+
+    a.attach("agent-1", false).await;
+    let problem = a.shared().await.last_error.expect("a problem");
+    assert!(problem.contains("object"), "{problem}");
+    let branches =
+        "git -C repo/.git for-each-ref --format='%(refname:short) %(objectname)' refs/heads";
+    a.prints(branches, &format!("main {first}\ntopic {first}"))
+        .await;
+    a.stop().await;
+    b.stop().await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
