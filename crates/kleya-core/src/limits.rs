@@ -33,8 +33,9 @@ pub const IPC_FRAME_BYTES_MAX: usize = 65_536;
 pub const STREAM_CLAIM_TTL_SECONDS: u64 = 10;
 pub const STREAM_COPY_BUF_BYTES: usize = 256 * 1024;
 /// Bytes of an artifact that a copy leaves to the operating system before it waits until they are
-/// stored (64 MiB). An interrupted copy cannot end before that.
-pub const ARTIFACT_UNSTORED_BYTES_MAX: u64 = 64 * 1024 * 1024;
+/// stored (4 MiB). An interrupted copy cannot end before that. With more, Linux can have so many
+/// writes of one file under way that the server puts some of them off for seconds.
+pub const ARTIFACT_UNSTORED_BYTES_MAX: u64 = 4 * 1024 * 1024;
 /// Time that an interrupted copy of an artifact has to remove its file, in seconds.
 pub const ARTIFACT_INTERRUPT_SECONDS_MAX: u64 = 20;
 const _: () = assert!(ARTIFACT_UNSTORED_BYTES_MAX >= STREAM_COPY_BUF_BYTES as u64);

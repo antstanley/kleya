@@ -65,7 +65,7 @@
 | `ARTIFACT_KEY_BYTES_MAX` | `4_096` | Longest key of an artifact, its path below `artifacts/` |
 | `ARTIFACT_PAGE_BYTES_MAX` | `32_768` | Keys in one answer to `list-artifacts`, as the answer encodes them (32 KiB) |
 | `ARTIFACT_STAGED_AGE_MAX_SECONDS` | `86_400` | Time since its last write after which the unfinished file of an `artifact publish` that no longer runs may be deleted (24 h) |
-| `ARTIFACT_UNSTORED_BYTES_MAX` | `67_108_864` | Bytes of an artifact that `publish` or `get` writes before it has them stored, so that Ctrl-C does not wait for more (`kleya-core`, 64 MiB) |
+| `ARTIFACT_UNSTORED_BYTES_MAX` | `4_194_304` | Bytes of an artifact that `publish` or `get` writes before it has them stored, so that Ctrl-C does not wait for more (`kleya-core`, 4 MiB) |
 | `ARTIFACT_INTERRUPT_SECONDS_MAX` | `20` | Time that an interrupted `publish` or `get` has to remove its file before the command ends without that (`kleya-core`) |
 | `FLUSH_COMMIT_SECONDS_MAX` | `21_600` | Maximum time from the start of a flush to its lease update (6 h) |
 | `FLUSH_COMMIT_ATTEMPTS_MAX` | `3` | Attempts to commit and confirm one flush |

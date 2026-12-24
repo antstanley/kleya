@@ -58,10 +58,14 @@ struct Host {
 }
 
 fn endpoint(dir: &Path) -> NfsEndpoint {
-    if cfg!(target_os = "linux") {
-        return NfsEndpoint::LoopbackTcp;
-    }
-    NfsEndpoint::UnixSocket(dir.join("nfs.sock"))
+    #[cfg(target_os = "linux")]
+    let endpoint = {
+        let _ = dir;
+        NfsEndpoint::LoopbackTcp
+    };
+    #[cfg(not(target_os = "linux"))]
+    let endpoint = NfsEndpoint::UnixSocket(dir.join("nfs.sock"));
+    endpoint
 }
 
 /// Answer what `kleya` asks the daemon of the Space.
