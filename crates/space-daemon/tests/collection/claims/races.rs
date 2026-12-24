@@ -32,6 +32,17 @@ async fn holder(lab: &Lab, name: &str) -> Option<IrohEndpointId> {
     (record.state == ClaimState::Held).then_some(record.author_endpoint)
 }
 
+/// Wait until the store has a record of `name` with `wanted`.
+async fn comes_to(lab: &Lab, name: &str, wanted: ClaimState) {
+    let stored = async {
+        while state(lab, name).await != Some(wanted) {
+            tokio::task::yield_now().await;
+        }
+    };
+    let limit = Duration::from_secs(CLAIM_TIMEOUT_SECONDS);
+    timeout(limit, stored).await.expect(name);
+}
+
 /// Let no `PUT` of a claim through until the returned [`Notify`] says so.
 fn hold_puts(host: &Host) -> Arc<Notify> {
     let go_on = Arc::new(Notify::new());
@@ -63,9 +74,7 @@ async fn a_second_program_never_gets_the_outcome_of_one_that_still_waits() {
     let mut first = Box::pin(create_as(&host, "task", GUARDED));
     begin(&mut first).await;
     go_on.notify_one();
-    while state(&lab, "task").await.is_none() {
-        tokio::task::yield_now().await;
-    }
+    comes_to(&lab, "task", ClaimState::Held).await;
     let second = create_as(&host, "task", GUARDED).await;
     first.await.unwrap();
     assert_eq!(second, Err(NfsStat3::Exist));
@@ -73,9 +82,7 @@ async fn a_second_program_never_gets_the_outcome_of_one_that_still_waits() {
     let mut first = Box::pin(release(&host, "task"));
     begin(&mut first).await;
     go_on.notify_one();
-    while state(&lab, "task").await != Some(ClaimState::Released) {
-        tokio::task::yield_now().await;
-    }
+    comes_to(&lab, "task", ClaimState::Released).await;
     let second = release(&host, "task").await;
     first.await.unwrap();
     assert_eq!(second, Err(NfsStat3::NoEnt));
@@ -324,4 +331,25 @@ async fn an_attached_space_shows_the_claims_of_others_from_the_beginning() {
     other.start().await;
     assert_eq!(listed(&other).await, ["next"]);
     stop_all([host, other]).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_request_after_an_unmount_is_undecided_and_not_refused() {
+    let lab = Lab::new(0x2A).await;
+    let host = lab.host().await;
+    let vfs = vfs(&host).await;
+    let dir = claims_dir(&vfs);
+    claim(&host, "task").await.unwrap();
+    // Clients see from this time that the listing is new.
+    let changed = vfs.getattr(dir).unwrap().mtime;
+    assert_eq!(u64::from(changed.seconds), lab.clock.now_unix());
+    let ended = host.unmount().await;
+    assert!(matches!(ended, SpaceIpcResponse::Unmounted { .. }));
+    // The grant goes on, so `NFS3ERR_ACCES` would be wrong.
+    let how = CreateHow3::Exclusive(verifier());
+    let late = vfs.create(dir, "late", how).await;
+    assert_eq!(late.unwrap_err().0, NfsStat3::Io);
+    // Nor does the unmount release what a program has.
+    assert_eq!(state(&lab, "task").await, Some(ClaimState::Held));
+    host.stop().await;
 }
