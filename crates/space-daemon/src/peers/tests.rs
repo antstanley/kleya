@@ -27,6 +27,8 @@ struct Counting {
     listings: AtomicUsize,
     read: Mutex<Vec<String>>,
     refused: Mutex<Option<String>>,
+    /// Key of an object that is no record.
+    no_record: Mutex<Option<String>>,
 }
 
 #[async_trait]
@@ -39,6 +41,10 @@ impl ObjectStore for Counting {
         lock(&self.read).push(key.to_owned());
         if lock(&self.refused).as_deref() == Some(key) {
             return Err(SpaceError::Io(io::Error::other("scripted failure")));
+        }
+        if lock(&self.no_record).as_deref() == Some(key) {
+            let reason = "record is empty".into();
+            return Err(SpaceError::Serialization { reason });
         }
         self.inner.get_record(key).await
     }
@@ -110,6 +116,7 @@ impl Fixture {
                 listings: AtomicUsize::new(0),
                 read: Mutex::default(),
                 refused: Mutex::default(),
+                no_record: Mutex::default(),
             }),
             clock,
             kleyad,
@@ -352,6 +359,36 @@ async fn only_changed_records_are_read_again_and_a_failure_keeps_the_others() {
     *lock(&fixture.store.refused) = None;
     refresher.read_changed().await.unwrap();
     assert_eq!(Fixture::known(&refresher).len(), 3);
+}
+
+#[tokio::test]
+async fn a_record_that_can_never_be_read_does_not_hide_the_others() {
+    let fixture = Fixture::new().await;
+    let count = 3 * PEER_READ_CONCURRENCY;
+    let mut newest = String::new();
+    for number in 1..=count {
+        newest = fixture.announce_peer(number, NOW).await;
+        // The last one is asked for first.
+        let stored_at = NOW + number as u64;
+        fixture
+            .store
+            .inner
+            .set_stored_at(&newest, stored_at)
+            .unwrap();
+    }
+    let refresher = fixture.refresher();
+    *lock(&fixture.store.refused) = Some(newest.clone());
+    assert!(refresher.read_changed().await.is_err());
+    assert_eq!(Fixture::known(&refresher).len(), count - 1);
+
+    // What is no record at all is not asked for again.
+    *lock(&fixture.store.refused) = None;
+    *lock(&fixture.store.no_record) = Some(newest.clone());
+    lock(&fixture.store.read).clear();
+    refresher.read_changed().await.unwrap();
+    refresher.read_changed().await.unwrap();
+    assert_eq!(*lock(&fixture.store.read), [newest]);
+    assert_eq!(Fixture::known(&refresher).len(), count - 1);
 }
 
 #[tokio::test]

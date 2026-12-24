@@ -149,7 +149,7 @@ Keep this registration connection open for the lifetime of your daemon. `kleyad`
 | `register-capability` | `descriptor: CapabilityDescriptor` | `ok` or `error` |
 | `unregister-capability` | `capability`, `instance` | `ok` |
 | `list-capabilities` | *(none)* | `capabilities: [CapabilityDescriptor...]` |
-| `host-info` | *(none)* | `host-info { endpoint_id, pqc_digest, fingerprint, revision }` |
+| `host-info` | *(none)* | `host-info { endpoint_id, pqc_digest, fingerprint, revision, relay_url, direct_addrs }` |
 | `dial-peer` | `peer`, `alpn`, `route_key`, `relay_url`, `direct_addrs` | `session-opened { session_id, peer, channel_binding, verified_peer_pqc }` |
 | `close-session` | `session_id` | `ok` |
 | `session-authenticated` | `session_id` (`capability-e2e` daemons) | `ok` (raises incoming connection receive limits from 64 KiB / 1 stream to 136 MiB / 100 streams) |

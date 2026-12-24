@@ -1,8 +1,8 @@
 //! The sources that a chunk can come from, and the order in which a flight asks them.
 //!
 //! [`MeshHydrator::plan`] decides the order, and [`ask_in_turn`] puts off the peers that have
-//! failed a short time ago. A source is asked with [`Source::attempt`], which takes no longer than
-//! [`ATTEMPT_TIMEOUT`] for the transfer.
+//! failed a short time ago, and all other peers once one has failed the flight. A source is asked
+//! with [`Source::attempt`], which takes no longer than [`ATTEMPT_TIMEOUT`] for the transfer.
 
 use crate::{
     discovery::{Discovery, Mark},
@@ -84,6 +84,9 @@ trait Ask {
     /// The peer that this is, or `None` for S3.
     fn peer(&self) -> Option<IrohEndpointId>;
 
+    /// Whether it is known where S3 has `digest`. Never for a peer.
+    fn has_located(&self, digest: &Blake3Digest) -> bool;
+
     /// Ask once for `digest`. `Ok(None)` says that this source does not have it.
     ///
     /// Dropping the attempt at any time leaves the source usable.
@@ -104,6 +107,13 @@ impl Ask for Source {
         match self {
             Self::Peer(peer) => Some(*peer.peer()),
             Self::S3(..) => None,
+        }
+    }
+
+    fn has_located(&self, digest: &Blake3Digest) -> bool {
+        match self {
+            Self::Peer(_) => false,
+            Self::S3(s3, _) => s3.index.contains(digest),
         }
     }
 
@@ -155,7 +165,9 @@ impl Failures {
 /// Ask `sources` for `digest`, one after another, until one has it.
 ///
 /// Which one is next is decided after each attempt, so a flight also passes over a peer that has
-/// failed another flight meanwhile.
+/// failed another flight meanwhile. Once a peer has failed this one, S3 is next if it is known to
+/// have the chunk. Peers often hang together, when the network between the hosts does, and three
+/// attempts take all the time that a cold read has.
 ///
 /// If none has it, an error that leaves open whether the chunk can still be had is returned rather
 /// than one that says that a source has it damaged. Callers give up content for the latter.
@@ -166,7 +178,10 @@ async fn ask_in_turn<S: Ask>(
 ) -> Result<Option<Vec<u8>>> {
     let mut last_error: Option<SpaceError> = None;
     while !sources.is_empty() {
-        let source = sources.remove(failures.next(&sources));
+        let located = sources
+            .iter()
+            .position(|source| last_error.is_some() && source.has_located(digest));
+        let source = sources.remove(located.unwrap_or_else(|| failures.next(&sources)));
         let answer = source.attempt(digest).await;
         if let Some(peer) = source.peer() {
             failures.record(peer, answer.is_ok());
@@ -245,7 +260,14 @@ impl ChunkHydrator for MeshHydrator {
         digest: &Blake3Digest,
         _intent: &FetchIntent,
     ) -> Result<Option<Vec<u8>>> {
-        ask_in_turn(self.plan().await, &self.failures, digest).await
+        let sources = self.plan().await;
+        let has_s3 = sources.iter().any(|source| source.peer().is_none());
+        let found = ask_in_turn(sources, &self.failures, digest).await?;
+        if found.is_none() && !has_s3 {
+            // Nobody has looked where the chunk ought to be.
+            return Err(failure("there is no access to the store"));
+        }
+        Ok(found)
     }
 
     fn may_still_find(&self, digest: &Blake3Digest) -> bool {
@@ -265,5 +287,7 @@ fn failure(reason: &str) -> SpaceError {
 
 #[cfg(test)]
 mod order_tests;
+#[cfg(test)]
+mod slow_link_tests;
 #[cfg(test)]
 mod tests;

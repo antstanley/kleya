@@ -6,7 +6,7 @@ mod support;
 
 use async_trait::async_trait;
 use space_core::{
-    limits::{COLD_READ_JUKEBOX_SECONDS, COLD_READ_TIMEOUT_SECONDS, HYDRATION_INFLIGHT_CHUNKS_MAX},
+    limits::{COLD_READ_JUKEBOX_SECONDS, COLD_READ_TIMEOUT_SECONDS, HYDRATION_FILE_INFLIGHT_MAX},
     merkle::hash_manifest,
     model::{Blake3Digest, ChunkRef, InodePayload},
     Result,
@@ -128,8 +128,8 @@ fn open(dir: &Path, source: &Arc<Together>) -> Arc<SpaceVfs> {
 async fn the_chunks_of_one_read_are_fetched_side_by_side_and_returned_in_order() {
     for count in [
         2,
-        HYDRATION_INFLIGHT_CHUNKS_MAX - 1,
-        HYDRATION_INFLIGHT_CHUNKS_MAX,
+        HYDRATION_FILE_INFLIGHT_MAX - 1,
+        HYDRATION_FILE_INFLIGHT_MAX,
     ] {
         let dir = private_dir();
         let chunks = chunks(count);
@@ -150,18 +150,23 @@ async fn the_chunks_of_one_read_are_fetched_side_by_side_and_returned_in_order()
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_file_with_more_chunks_than_places_is_read_whole() {
-    let dir = private_dir();
-    let chunks = chunks(3 * HYDRATION_INFLIGHT_CHUNKS_MAX + 1);
-    let source = Together::new(&chunks, 1);
-    let vfs = open(dir.path(), &source);
-    let ino = seed_chunked(&vfs, "large.bin", &chunks);
-    let content = chunks.concat();
-    let read = vfs.read(ino, 0, u32::try_from(content.len()).unwrap());
-    let read = timeout(PATIENCE, read).await.unwrap().unwrap();
-    assert!(read.data == content);
-    let most = source.running_max.load(Ordering::SeqCst);
-    assert!(most <= HYDRATION_INFLIGHT_CHUNKS_MAX, "{most}");
+async fn a_read_waits_for_16_chunks_at_most_and_leaves_places_for_other_files() {
+    for count in [
+        HYDRATION_FILE_INFLIGHT_MAX + 1,
+        3 * HYDRATION_FILE_INFLIGHT_MAX + 1,
+    ] {
+        let dir = private_dir();
+        let chunks = chunks(count);
+        let source = Together::new(&chunks, 1);
+        let vfs = open(dir.path(), &source);
+        let ino = seed_chunked(&vfs, "large.bin", &chunks);
+        let content = chunks.concat();
+        let read = vfs.read(ino, 0, u32::try_from(content.len()).unwrap());
+        let read = timeout(PATIENCE, read).await.unwrap().unwrap();
+        assert!(read.data == content);
+        let most = source.running_max.load(Ordering::SeqCst);
+        assert!(most <= HYDRATION_FILE_INFLIGHT_MAX, "{most}");
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -234,12 +239,20 @@ async fn prefetches_siblings_once(policy: ColdReadPolicy) {
     assert_eq!(source.asked().len(), asked + 1);
 }
 
+/// How a server ends.
+#[derive(Debug, Clone, Copy)]
+enum End {
+    Shutdown,
+    Revoke,
+    Drop,
+}
+
 #[tokio::test]
 async fn a_stopped_server_ends_the_fetches_of_its_cold_reads() {
     let dir = private_dir();
     for (index, endpoint) in endpoints(dir.path()).into_iter().enumerate() {
-        for revoke in [false, true] {
-            let state = dir.path().join(format!("state-{index}-{revoke}"));
+        for end in [End::Shutdown, End::Revoke, End::Drop] {
+            let state = dir.path().join(format!("state-{index}-{end:?}"));
             let chunks = chunks(1);
             // It never answers.
             let source = Together::new(&chunks, usize::MAX);
@@ -267,14 +280,16 @@ async fn a_stopped_server_ends_the_fetches_of_its_cold_reads() {
                 .unwrap()
                 .unwrap();
             assert_eq!(vfs.flights().len(), 1);
-            if revoke {
-                timeout(PATIENCE, server.revoke()).await.unwrap();
-                assert!(vfs.flights().is_empty());
-                server.shutdown().await;
-            } else {
-                timeout(PATIENCE, server.shutdown()).await.unwrap();
-                assert!(vfs.flights().is_empty());
+            match end {
+                End::Shutdown => timeout(PATIENCE, server.shutdown()).await.unwrap(),
+                End::Revoke => {
+                    timeout(PATIENCE, server.revoke()).await.unwrap();
+                    assert!(vfs.flights().is_empty());
+                    server.shutdown().await;
+                }
+                End::Drop => drop(server),
             }
+            assert!(vfs.flights().is_empty());
             timeout(PATIENCE, running.wait_for(|now| *now == 0))
                 .await
                 .unwrap()

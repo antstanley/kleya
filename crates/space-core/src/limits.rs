@@ -180,6 +180,10 @@ pub const COLD_READ_BACKOFF_MAX_MS: u64 = 1_000;
 
 /// Concurrent chunk flights per daemon.
 pub const HYDRATION_INFLIGHT_CHUNKS_MAX: usize = 64;
+/// Chunks of one file that one request or flush waits for at the same time. On a slow link more
+/// of them would share the bandwidth until each takes longer than an attempt may, and one large
+/// file would leave no flight for the others.
+pub const HYDRATION_FILE_INFLIGHT_MAX: usize = 16;
 /// Portion of those flights available to prefetch.
 pub const HYDRATION_PREFETCH_INFLIGHT_MAX: usize = 16;
 /// Chunks that wait or fly for prefetch alone. More are not queued, and are read when needed.
@@ -241,6 +245,7 @@ const _: () = assert!(COLD_READ_JUKEBOX_SECONDS < COLD_READ_TIMEOUT_SECONDS);
 const _: () = assert!(COLD_READ_BACKOFF_MIN_MS < COLD_READ_BACKOFF_MAX_MS);
 const _: () = assert!(COLD_READ_BACKOFF_MAX_MS < COLD_READ_JUKEBOX_SECONDS * 1_000);
 const _: () = assert!(HYDRATION_PREFETCH_INFLIGHT_MAX < HYDRATION_INFLIGHT_CHUNKS_MAX);
+const _: () = assert!(HYDRATION_FILE_INFLIGHT_MAX < HYDRATION_INFLIGHT_CHUNKS_MAX);
 const _: () = assert!(HYDRATION_PREFETCH_INFLIGHT_MAX <= PREFETCH_MAX_FILES);
 const _: () = assert!(PREFETCH_MAX_FILES <= HYDRATION_PREFETCH_QUEUED_MAX);
 const _: () = assert!(HYDRATION_ATTEMPT_TIMEOUT_MS < COLD_READ_TIMEOUT_SECONDS * 1_000);

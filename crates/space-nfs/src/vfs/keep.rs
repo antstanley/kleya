@@ -11,7 +11,7 @@ use crate::{
     storage::{Room, StoreTx, StoredInode},
 };
 use space_core::{
-    limits::HYDRATION_INFLIGHT_CHUNKS_MAX,
+    limits::HYDRATION_FILE_INFLIGHT_MAX,
     model::{Blake3Digest, InodePayload},
     Result, SpaceError,
 };
@@ -134,7 +134,7 @@ impl SpaceVfs {
             copied += chunk.len() as u64;
             Ok(())
         };
-        in_order(HYDRATION_INFLIGHT_CHUNKS_MAX, next, store).await?;
+        in_order(HYDRATION_FILE_INFLIGHT_MAX, next, store).await?;
         if copied != inode.size {
             return Err(Unfinished::Store(SpaceError::Validation {
                 reason: format!("the chunks of a file of {} bytes have {copied}", inode.size),

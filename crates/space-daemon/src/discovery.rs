@@ -10,7 +10,7 @@
 use crate::{
     hydrate::PackletIndex,
     limits::{FETCH_TIMEOUT, PACKLET_LIST_TIMEOUT},
-    packlets::{all_done, is_damage, lock, read_packlet_header, Reader},
+    packlets::{all_ended, is_damage, lock, read_packlet_header, Reader},
 };
 use space_core::{
     crypto::{s3_keys, SpaceDomainKeys},
@@ -206,6 +206,9 @@ impl Shared {
 
     /// List the packlets and read every header that is not known. Returns the generation of a
     /// packlet that could not be opened for lack of its key.
+    ///
+    /// A reader ends with its first failed request. The others go on, or a packlet that can never
+    /// be read, such as an archived one, would hide those that are listed after it.
     async fn run(&self) -> Result<Option<KeyId>> {
         let known_before = self.index.begin_listing();
         let listing = self.store.list("packlets/");
@@ -229,7 +232,7 @@ impl Shared {
         let readers = (0..PACKLET_DISCOVERY_CONCURRENCY)
             .map(|_| -> Reader<'_> { Box::pin(read_next()) })
             .collect();
-        all_done(readers).await?;
+        all_ended(readers).await?;
         let unknown = *lock(&unknown);
         Ok(unknown)
     }

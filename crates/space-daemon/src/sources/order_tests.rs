@@ -21,7 +21,7 @@ enum Answer {
     NoKey,
 }
 
-/// Source 0 is S3, and the others are peers.
+/// Source 0 is S3, and the others are peers. If S3 has the chunk, it is known where.
 struct Scripted<'a> {
     number: u8,
     answer: Answer,
@@ -31,6 +31,10 @@ struct Scripted<'a> {
 impl Ask for Scripted<'_> {
     fn peer(&self) -> Option<IrohEndpointId> {
         (self.number != 0).then(|| IrohEndpointId::from_bytes([self.number; 32]))
+    }
+
+    fn has_located(&self, _: &Blake3Digest) -> bool {
+        self.number == 0 && matches!(self.answer, Answer::Has)
     }
 
     async fn attempt(&self, _: &Blake3Digest) -> Result<Option<Vec<u8>>> {
@@ -73,7 +77,7 @@ async fn a_peer_that_hangs_costs_one_attempt_and_is_then_asked_last() {
     let sources = [(1, Answer::Hangs), (2, Answer::Misses), (0, Answer::Has)];
     let (result, asked, took) = ask(&failures, &sources).await;
     assert!(result.unwrap().is_some());
-    assert_eq!((asked, took), (vec![1, 2, 0], ATTEMPT_TIMEOUT));
+    assert_eq!((asked, took), (vec![1, 0], ATTEMPT_TIMEOUT));
 
     let (result, asked, took) = ask(&failures, &sources).await;
     assert!(result.unwrap().is_some());
@@ -83,7 +87,42 @@ async fn a_peer_that_hangs_costs_one_attempt_and_is_then_asked_last() {
     sleep(PEER_LAST_AFTER_FAILURE.checked_sub(MILLI).unwrap()).await;
     assert_eq!(ask(&failures, &sources).await.1, [2, 0]);
     sleep(MILLI).await;
-    assert_eq!(ask(&failures, &sources).await.1, [1, 2, 0]);
+    assert_eq!(ask(&failures, &sources).await.1, [1, 0]);
+}
+
+/// As when a relay or a tunnel between the hosts fails, and the bucket can be reached.
+#[tokio::test(start_paused = true)]
+async fn peers_that_hang_together_leave_time_for_s3() {
+    let failures = Failures::default();
+    let mut sources: Vec<_> = (1..=64).map(|peer| (peer, Answer::Hangs)).collect();
+    sources.push((0, Answer::Has));
+    let (result, asked, took) = ask(&failures, &sources).await;
+    assert_eq!(result.unwrap().unwrap(), CHUNK);
+    assert_eq!((asked, took), (vec![1, 0], ATTEMPT_TIMEOUT));
+
+    // While nobody knows where S3 has the chunk, another peer may be faster. One has it here.
+    let answers = [Answer::Hangs, Answer::Has];
+    let sources = [(1, answers[0]), (2, answers[1]), (0, Answer::Misses)];
+    let (result, asked, _) = ask(&Failures::default(), &sources).await;
+    assert!(result.unwrap().is_some());
+    assert_eq!(asked, [1, 2]);
+}
+
+#[tokio::test]
+async fn without_store_access_a_chunk_does_not_count_as_missing() {
+    let dir = tempfile::tempdir().unwrap();
+    let mesh = Mesh::new(
+        crate::bus::KleyadSockets::in_run_dir(dir.path()),
+        space_core::model::SpaceName::new("alpha").unwrap(),
+        dir.path().join("alpha.sock"),
+        Arc::new(crate::content::ContentStore::new()),
+        Arc::new(space_core::ports::SystemClock),
+    );
+    let hydrator = MeshHydrator::new(mesh.unwrap(), Arc::new(PackletIndex::new()));
+    let digest = Blake3Digest::hash(CHUNK);
+    let intent = FetchIntent::foreground();
+    let err = hydrator.fetch_chunk(&digest, &intent).await.unwrap_err();
+    assert!(!is_unusable(&err), "{err}");
 }
 
 #[tokio::test(start_paused = true)]
@@ -142,4 +181,14 @@ async fn a_flight_passes_over_a_peer_that_failed_another_one_meanwhile() {
     assert_eq!(first.1, [2, 0]);
     assert_eq!(second.1, [1, 0]);
     assert_eq!(second.2, ATTEMPT_TIMEOUT);
+
+    // Also if it is not known where S3 has the chunk.
+    let failures = Failures::default();
+    let first = [(2, Answer::Hangs), (0, Answer::Misses)];
+    let second = [(1, Answer::Hangs), (2, Answer::Hangs), (0, Answer::Misses)];
+    let (_, second) = tokio::join!(ask(&failures, &first), async {
+        sleep(MILLI).await;
+        ask(&failures, &second).await
+    });
+    assert_eq!(second.1, [1, 0, 2]);
 }

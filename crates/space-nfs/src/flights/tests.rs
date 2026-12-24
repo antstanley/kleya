@@ -355,6 +355,33 @@ async fn a_flush_stops_at_what_is_settled_and_retries_a_failure() {
     assert_eq!(started.elapsed(), TIMEOUT);
 }
 
+/// The older flight may have looked for the chunk before it was stored.
+#[tokio::test(start_paused = true)]
+async fn a_flush_settles_nothing_by_a_flight_that_is_older_than_itself() {
+    for mode in [Mode::Miss, Mode::Garble, Mode::NoKey] {
+        let fixture = Fixture::new(mode, SECOND);
+        let older = fixture.spawn_read(1);
+        sleep(SECOND / 2).await;
+        let flights = Arc::clone(&fixture.flights);
+        let flush = tokio::spawn(async move { flights.read_for_flush(&digest(1)).await });
+        assert!(older.await.unwrap().is_err());
+        assert_eq!(fixture.source.asked(), 1);
+        fixture.source.set(Mode::Deliver);
+        assert_eq!(
+            *flush.await.unwrap().unwrap().unwrap(),
+            chunk(1),
+            "{mode:?}"
+        );
+        assert_eq!(fixture.source.asked(), 2);
+
+        // Its own flight does settle it.
+        fixture.source.set(mode);
+        let own = fixture.flights.read_for_flush(&digest(2)).await;
+        assert_eq!(fixture.source.asked(), 3);
+        assert!(!matches!(own, Ok(Some(_))));
+    }
+}
+
 #[tokio::test(start_paused = true)]
 async fn at_most_64_flights_run_and_the_wait_for_a_place_does_not_count() {
     for (count, side_by_side) in [
@@ -527,6 +554,43 @@ async fn after_close_nothing_flies_and_nothing_is_stored() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn flights_end_with_the_space_that_they_belong_to() {
+    let fixture = Fixture::new(Mode::Deliver, SECOND);
+    fixture.prefetch(1..3);
+    sleep(SECOND / 2).await;
+    let Fixture {
+        _dir,
+        store,
+        source,
+        flights,
+    } = fixture;
+    assert_eq!(source.running.load(Ordering::SeqCst), 2);
+    drop(flights);
+    sleep(SECOND).await;
+    assert_eq!(source.running.load(Ordering::SeqCst), 0);
+    assert!((1..3).all(|number| !store.has_cached_chunk(&digest(number))));
+    assert_eq!(Arc::strong_count(&store), 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_time_starts_anew_for_a_chunk_that_had_arrived_and_is_gone_again() {
+    let fixture = Fixture::new(Mode::Deliver, Duration::ZERO);
+    // Nothing stays in a cache that is locked.
+    fixture.store.lock();
+    let reader = fixture.spawn_read(1);
+    while fixture.source.asked() == 0 {
+        tokio::task::yield_now().await;
+    }
+    reader.abort();
+    sleep(JUKEBOX).await;
+    assert!(fixture.flights.is_empty());
+    fixture.source.set(Mode::Fail);
+    let read = fixture.flights.read(&digest(1)).await;
+    assert!(matches!(read.unwrap_err(), Unavailable::NotYet));
+    assert_eq!(fixture.source.asked(), 2);
+}
+
+#[tokio::test(start_paused = true)]
 async fn an_aborted_flight_does_not_store_what_it_has_received() {
     let fixture = Fixture::new(Mode::Deliver, Duration::ZERO);
     let (progress, _) = watch::channel(Progress::Queued);
@@ -576,11 +640,15 @@ async fn wrong_content_and_a_panic_count_as_failures() {
 #[tokio::test(start_paused = true)]
 async fn cold_chunks_that_nobody_asks_for_are_forgotten() {
     let fixture = Fixture::new(Mode::Fail, Duration::ZERO);
-    for number in 0..COLD_PRUNE_MIN {
-        assert!(fixture.flights.read(&digest(number)).await.is_err());
-    }
     let cold = || fixture.flights.shared.state().cold.len();
-    assert_eq!(cold(), COLD_PRUNE_MIN);
+    for number in 0..COLD_PRUNE_MIN {
+        if number + 1 == COLD_PRUNE_MIN {
+            // Below the number from which on they are looked for, old ones stay.
+            sleep(TIMEOUT * FORGET_COLD_AFTER_TIMEOUTS).await;
+        }
+        assert!(fixture.flights.read(&digest(number)).await.is_err());
+        assert_eq!(cold(), number + 1);
+    }
     sleep(TIMEOUT * FORGET_COLD_AFTER_TIMEOUTS).await;
     // The clock starts anew for one that was asked for long ago.
     let read = fixture.flights.read(&digest(1)).await;

@@ -9,7 +9,7 @@ use crate::{
         PEER_READ_TIMEOUT, PEER_RECORDS_MAX,
     },
     mesh::Mesh,
-    packlets::{all_done, lock, Reader},
+    packlets::{all_done, all_ended, is_damage, lock, Reader},
 };
 use space_core::{
     access::KnownAccess,
@@ -162,22 +162,28 @@ impl Refresher {
         let readers = (0..PEER_READ_CONCURRENCY)
             .map(|_| -> Reader<'_> { Box::pin(read_next()) })
             .collect();
-        all_done(readers).await
+        // A record that cannot be read does not hide the others.
+        all_ended(readers).await
     }
 
     /// Read and verify one presence record. One that is gone or refused is of no use until it is
     /// replaced.
     async fn read_one(&self, meta: ObjectMeta) -> Result<()> {
         let ObjectMeta { key, etag, .. } = meta;
-        let stored = in_time(self.source.store.get_record(&key)).await?;
-        let (etag, presence) = match stored {
-            None => (etag, None),
-            Some(stored) => {
+        let refused = |err: &SpaceError| debug!(%key, error = %err, "peer record refused");
+        let (etag, presence) = match in_time(self.source.store.get_record(&key)).await {
+            Ok(None) => (etag, None),
+            Ok(Some(stored)) => {
                 let accepted = self.source.authority().peer_presence(&key, &stored);
-                let refused = |err: &SpaceError| debug!(%key, error = %err, "peer record refused");
                 let accepted = accepted.inspect_err(refused).ok();
                 (stored.etag, accepted.map(|a| a.record().clone()))
             }
+            // Something that is no record, such as an empty object.
+            Err(err) if is_damage(&err) => {
+                refused(&err);
+                (etag, None)
+            }
+            Err(err) => return Err(err),
         };
         lock(&self.read).insert(key, Read { etag, presence });
         Ok(())

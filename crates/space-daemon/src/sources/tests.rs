@@ -247,6 +247,29 @@ async fn a_failed_request_fails_the_flight_and_the_next_run_reads_only_the_rest(
     assert_eq!(store.range_requests.load(Ordering::SeqCst), before + 3);
 }
 
+/// Such as one that a lifecycle rule has moved to an archive.
+#[tokio::test(start_paused = true)]
+async fn a_packlet_that_can_never_be_read_does_not_hide_the_others() {
+    let store = Scripted::new(&[]);
+    let count = 2 * PACKLET_DISCOVERY_CONCURRENCY;
+    let mut packlets = BTreeMap::new();
+    for number in 0..count {
+        let chunk = number.to_be_bytes();
+        let packlet = store.put_packlet(&keys(KeyId::FIRST), &[&chunk]).await;
+        packlets.insert(packlet, chunk);
+    }
+    // It is listed first.
+    let (unreadable, hidden) = packlets.pop_first().unwrap();
+    store.script(&unreadable, &[Script::Fail; 8]);
+    let s3 = source(&store);
+    for chunk in packlets.values() {
+        assert_eq!(fetch(&s3, chunk).await.unwrap().unwrap(), chunk);
+    }
+    assert_eq!(s3.index.len(), count - 1);
+    let open = fetch(&s3, &hidden).await.unwrap_err();
+    assert!(open.to_string().contains("scripted failure"), "{open}");
+}
+
 #[tokio::test(start_paused = true)]
 async fn a_slow_run_fails_the_flight_in_time_and_the_chunk_may_still_be_found() {
     let store = Scripted::new(&[SECOND]);

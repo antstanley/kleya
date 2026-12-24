@@ -25,7 +25,7 @@ use space_core::{
     access::Revocations,
     crypto::format_allowed_signers,
     limits::{
-        FILE_BYTES_MAX, HYDRATION_INFLIGHT_CHUNKS_MAX, MODE_MASK, PREFETCH_MAX_BYTES,
+        FILE_BYTES_MAX, HYDRATION_FILE_INFLIGHT_MAX, MODE_MASK, PREFETCH_MAX_BYTES,
         PREFETCH_MAX_FILES,
     },
     merkle::chunks_for_range,
@@ -1003,7 +1003,7 @@ impl SpaceVfs {
                         Ok((chunk, slice))
                     })
                 };
-                in_order(HYDRATION_INFLIGHT_CHUNKS_MAX, next, |(chunk, slice)| {
+                in_order(HYDRATION_FILE_INFLIGHT_MAX, next, |(chunk, slice)| {
                     let end = slice.in_chunk_offset + slice.copy_len;
                     let part = chunk.get(slice.in_chunk_offset..end);
                     out.extend_from_slice(part.ok_or(NfsStat3::Io)?);

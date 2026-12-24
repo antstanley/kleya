@@ -293,7 +293,8 @@ impl ChunkFlights {
     /// Read `digest` for a flush, which nobody would repeat: it waits for as long as the chunk may
     /// turn up, and otherwise until the cold-read timeout. Returns `None` if no source has it, and
     /// else the error of the source that failed. Neither content that cannot be used nor a missing
-    /// key passes with time, so these errors are returned at once.
+    /// key passes with time, so these errors are returned at once, if a flight has found them that
+    /// began after this call.
     ///
     /// The flight goes on when the server stops.
     pub async fn read_for_flush(
@@ -369,16 +370,26 @@ impl ChunkFlights {
         need: Need,
     ) -> std::result::Result<Arc<Vec<u8>>, Unavailable> {
         let joined = Instant::now();
+        let newest_before = self.shared.state().next_number;
         let mut backoff = Duration::from_millis(COLD_READ_BACKOFF_MIN_MS);
         loop {
             let Some(ticket) = self.board(digest, need) else {
                 return Err(Unavailable::Failed(failed("the Space is being closed")));
             };
+            let is_older = ticket.number <= newest_before;
             let (first, outcome) = ticket.landing(joined, &self.shared.policy).await;
             let failure = match outcome {
                 Outcome::Arrived(bytes) => return Ok(bytes),
                 Outcome::Missing => Unavailable::Missing,
                 Outcome::Failed(err) => Unavailable::Failed(err),
+            };
+            // It may have asked for the chunk before that was stored, and a flush gives content up
+            // for such an answer.
+            let settles_nothing = need == Need::Flush && is_older && failure.is_settled();
+            let failure = if settles_nothing {
+                Unavailable::Failed(failed("the chunk was asked for too early"))
+            } else {
+                failure
             };
             let now = Instant::now();
             let limit = self.shared.policy.limit(first, joined);

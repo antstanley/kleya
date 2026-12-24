@@ -2,7 +2,7 @@
 
 use space_core::{
     crypto::SpaceDomainKeys,
-    limits::PACKLET_PREFIX_BYTES,
+    limits::{PACKLET_HEADER_DECOMPRESSED_BYTES_MAX, PACKLET_PREFIX_BYTES},
     model::{Blake3Digest, PackletHeader},
     packlet::{decode_header, parse_prefix, SealedUnder},
     ports::ObjectStore,
@@ -47,6 +47,14 @@ pub async fn read_packlet_header(
     let (header_len, sealed_under) = parse_prefix(&prefix)?;
     if header_len == 0 {
         return Err(damaged(key, "has an empty header"));
+    }
+    // The prefix is not authenticated, and the header is read into memory as a whole.
+    if header_len as usize > PACKLET_HEADER_DECOMPRESSED_BYTES_MAX {
+        return Err(SpaceError::PayloadTooLarge {
+            kind: "packlet header",
+            bytes: header_len as usize,
+            max: PACKLET_HEADER_DECOMPRESSED_BYTES_MAX,
+        });
     }
     let header_len = u64::from(header_len);
     let header_bytes = read_range(store, key, prefix_len, header_len, size).await?;
@@ -133,21 +141,70 @@ pub(crate) fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 pub(crate) type Reader<'a> = Pin<Box<dyn Future<Output = Result<()>> + Send + 'a>>;
 
 /// Drive all `readers` at the same time until every one is done or the first fails.
-pub(crate) async fn all_done(mut readers: Vec<Reader<'_>>) -> Result<()> {
+pub(crate) async fn all_done(readers: Vec<Reader<'_>>) -> Result<()> {
+    drive(readers, true).await
+}
+
+/// Drive all `readers` at the same time until every one has ended. One that fails does not stop
+/// the others, so that they get past an object that cannot be read. Returns the first failure.
+pub(crate) async fn all_ended(readers: Vec<Reader<'_>>) -> Result<()> {
+    drive(readers, false).await
+}
+
+async fn drive(mut readers: Vec<Reader<'_>>, stop_at_failure: bool) -> Result<()> {
+    let mut failure = None;
     std::future::poll_fn(move |cx| {
         let mut index = 0;
         while index < readers.len() {
             match readers[index].as_mut().poll(cx) {
                 Poll::Ready(Ok(())) => drop(readers.swap_remove(index)),
-                Poll::Ready(Err(err)) => return Poll::Ready(Err(err)),
+                Poll::Ready(Err(err)) if stop_at_failure => return Poll::Ready(Err(err)),
+                Poll::Ready(Err(err)) => {
+                    drop(readers.swap_remove(index));
+                    failure.get_or_insert(err);
+                }
                 Poll::Pending => index += 1,
             }
         }
         if readers.is_empty() {
-            Poll::Ready(Ok(()))
+            Poll::Ready(failure.take().map_or(Ok(()), Err))
         } else {
             Poll::Pending
         }
     })
     .await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use space_core::{
+        fakes::InMemoryObjectStore,
+        limits::PACKLET_MAGIC,
+        model::KeyId,
+        ports::{PutCondition, SystemClock},
+    };
+    use std::sync::Arc;
+
+    #[tokio::test]
+    async fn a_header_that_claims_to_be_too_long_is_not_read() {
+        let store = InMemoryObjectStore::new(Arc::new(SystemClock));
+        let keys = SpaceDomainKeys::derive_from_master(&[2; 32], KeyId::FIRST);
+        let digest = Blake3Digest::hash(b"packlet");
+        let max = PACKLET_HEADER_DECOMPRESSED_BYTES_MAX;
+        for (claimed, is_read) in [(max - 1, true), (max, true), (max + 1, false)] {
+            let mut object = PACKLET_MAGIC.to_vec();
+            object.extend(u32::try_from(claimed).unwrap().to_be_bytes());
+            object.resize(PACKLET_PREFIX_BYTES + max + 1, 7);
+            let size = object.len() as u64;
+            let any = PutCondition::Unconditional;
+            store.put("packlets/long", object, any).await.unwrap();
+            let read = read_packlet_header(&store, &keys, "packlets/long", &digest, Some(size));
+            let err = read.await.err().unwrap();
+            // What is read cannot be opened.
+            let is_refused = matches!(err, SpaceError::PayloadTooLarge { .. });
+            assert_eq!(is_refused, !is_read, "{claimed}: {err}");
+            assert!(is_damage(&err), "{err}");
+        }
+    }
 }
