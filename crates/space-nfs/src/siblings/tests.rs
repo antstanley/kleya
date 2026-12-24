@@ -175,26 +175,29 @@ fn a_batch_ends_at_the_limit_of_bytes() {
 #[test]
 fn a_batch_looks_at_a_limited_number_of_entries() {
     let limit = PREFETCH_SCAN_ENTRIES_MAX;
+    let chunk = |number| InodePayload::SingleChunk {
+        blake3: Blake3Digest::hash(&content(number)),
+    };
+    let inline = || InodePayload::Inline {
+        data_b64: "QQ==".into(),
+    };
+    let mut bench = Bench::with_files(1, 100);
+    for number in 1..limit - 1 {
+        bench.seed(number, 1, inline());
+    }
+    // One more file lies between the first and the last one each time.
     for (others, reached) in [(limit - 1, true), (limit, false), (limit + 1, false)] {
-        let bench = Bench::new();
-        let blake3 = Blake3Digest::hash(&content(0));
-        bench.seed(0, 100, InodePayload::SingleChunk { blake3 });
-        for number in 1..=others {
-            let data_b64 = String::from("QQ==");
-            bench.seed(number, 1, InodePayload::Inline { data_b64 });
-        }
         let last = others + 1;
-        let blake3 = Blake3Digest::hash(&content(last));
-        bench.seed(last, 100, InodePayload::SingleChunk { blake3 });
+        bench.seed(others, 1, inline());
+        bench.seed(last, 100, chunk(last));
+        bench.siblings = Siblings::default();
         let expected = if reached { vec![last] } else { Vec::new() };
         assert_eq!(bench.read(0, true), expected, "{others}");
-        // The next file that has to be waited for goes on behind them.
-        if !reached {
-            let blake3 = Blake3Digest::hash(&content(last + 1));
-            bench.seed(last + 1, 100, InodePayload::SingleChunk { blake3 });
-            assert_eq!(bench.read(last + 1, true), [last]);
-        }
     }
+    // The next file that has to be waited for goes on behind them.
+    let last = limit + 2;
+    bench.seed(last + 1, 100, chunk(last + 1));
+    assert_eq!(bench.read(last + 1, true), [last]);
 }
 
 #[test]
