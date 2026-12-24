@@ -129,6 +129,7 @@
 | `CACHE_SPACE_SETTLE_MS` / `CACHE_SPACE_POLL_MS` | `1_000` / `10` | Time a volume has to report the space of removed files as free, and the pause between two looks at it |
 | `STORE_RESERVE_BYTES` | `67_108_864` | Free space that a write to a file leaves on the volume of the local store (64 MiB) |
 | `STORE_RECORDS_BYTES` | `16_777_216` | Free space without which the local database is not written (16 MiB) |
+| `STORE_INODE_RECORD_BYTES` | `1_024` | Space that is counted for each file when a renamed directory marks many files at once |
 | `STORE_RESERVE_FILE_BYTES` | `33_554_432` | Size of the file that is given up to remove a file on a full volume (32 MiB) |
 | `STORE_SYNC_DELAY_MS` | `1_000` | Longest time that a change which nobody waits for is not synced, unless the disk is slower |
 | `STORE_SYNC_AT_CHANGES` | `256` | Changes from which on the local store is synced without that delay |

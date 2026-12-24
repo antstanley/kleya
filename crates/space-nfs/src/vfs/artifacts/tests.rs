@@ -6,6 +6,7 @@ use crate::{
 };
 use space_core::{
     artifacts::compare_keys,
+    limits::{ARTIFACT_KEY_BYTES_MAX, FILE_NAME_BYTES_MAX},
     model::{SpaceName, WorkspaceName},
 };
 use std::{path::Path, sync::Arc};
@@ -339,4 +340,59 @@ async fn a_listing_goes_on_where_a_page_ends() {
     }
     assert!(pages > 2, "{pages}");
     assert_eq!(found, expected);
+}
+
+#[tokio::test]
+async fn the_longest_names_and_keys_are_listed() {
+    let dir = tempfile::tempdir().unwrap();
+    let vfs = mount(dir.path());
+    let name = |len| "n".repeat(len);
+    create(&vfs, "ws/main/f").await;
+    for (len, expected) in [
+        (FILE_NAME_BYTES_MAX, Ok(())),
+        (FILE_NAME_BYTES_MAX + 1, Err(NfsStat3::NameTooLong)),
+    ] {
+        let renamed = rename(&vfs, "ws/main/f", &format!("artifacts/{}", name(len)));
+        assert_eq!(renamed, expected, "{len}");
+        if renamed.is_ok() {
+            assert_eq!(listed(&vfs), [published(&name(len))]);
+            create(&vfs, "ws/main/f").await;
+        }
+    }
+
+    // Fifteen directories, whose names and slashes take 256 bytes each.
+    let mut deep = String::new();
+    for _ in 0..15 {
+        deep += &name(FILE_NAME_BYTES_MAX);
+        mkdir(&vfs, &format!("artifacts/d{}", &deep[1..]));
+        deep += "/";
+    }
+    let deep = format!("d{}", &deep[1..]);
+    let left = ARTIFACT_KEY_BYTES_MAX - deep.len();
+    mkdir(&vfs, &format!("artifacts/{deep}e"));
+    let below = left - "e/".len();
+    let longest = [
+        format!("{deep}e/{}", name(below - 1)),
+        format!("{deep}e/{}", name(below)),
+    ];
+    for key in &longest {
+        create(&vfs, "ws/main/g").await;
+        rename(&vfs, "ws/main/g", &format!("artifacts/{key}")).unwrap();
+    }
+    assert_eq!(longest[1].len(), ARTIFACT_KEY_BYTES_MAX);
+    create(&vfs, &format!("artifacts/{deep}e/{}", name(below + 1))).await;
+    let keys = listed(&vfs);
+    assert_eq!(keys[..2], longest.map(|key| published(&key)));
+    assert_eq!(keys.len(), 3);
+}
+
+#[tokio::test]
+async fn a_directory_cannot_move_into_itself() {
+    let dir = tempfile::tempdir().unwrap();
+    let vfs = mount(dir.path());
+    mkdir(&vfs, "artifacts/a");
+    mkdir(&vfs, "artifacts/a/b");
+    let moved = rename(&vfs, "artifacts/a", "artifacts/a/b/c");
+    assert_eq!(moved, Err(NfsStat3::Inval));
+    rename(&vfs, "artifacts/a/b", "artifacts/b").unwrap();
 }

@@ -34,6 +34,7 @@ impl SpaceVfs {
         if !is_in_artifacts(from_rel) && !is_in_artifacts(to_rel) {
             return Ok(());
         }
+        let mut changed = Vec::new();
         let mut waiting = vec![(moved.clone(), to_rel.to_owned())];
         while let Some((mut inode, path)) = waiting.pop() {
             match inode.ftype {
@@ -51,13 +52,14 @@ impl SpaceVfs {
                     if inode.artifact_published != is_published {
                         inode.artifact_published = is_published;
                         inode.ctime_ns = inode.ctime_ns.max(moved.ctime_ns);
-                        tx.put_inode(&inode)?;
+                        changed.push(inode);
                     }
                 }
                 FType3::Lnk => {}
             }
         }
-        Ok(())
+        tx.make_room_for_inodes(changed.len())?;
+        changed.iter().try_for_each(|inode| tx.put_inode(inode))
     }
 
     /// Whether a file has the name of an artifact besides those at `moved` or below it, where the
