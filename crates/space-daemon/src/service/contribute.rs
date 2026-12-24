@@ -1,0 +1,458 @@
+//! Shows what other hosts contribute, and takes contributions over with their workspaces.
+//!
+//! One pass runs at a time. It locks the state of the daemon only to copy what it needs, because
+//! Git and `jj` read through the mount, and what they need may have to be fetched first.
+
+use super::{state::AttachedSpace, turns::HasKeys, SpaceDaemon};
+use crate::{
+    contributions::{
+        applied_name,
+        apply::{needs_tools, Applier},
+        tools::{MountUse, RepoTools},
+        Unrestored,
+    },
+    lease_marks::LeaseMarksFile,
+    limits::{
+        ATTACH_RESTORE_WAIT, CONTRIBUTION_PASS_GAP, CONTRIBUTION_RETRY_MAX, REPO_TOOL_TIMEOUT,
+        TEARDOWN_PUBLISH_TIMEOUT,
+    },
+    snapshot_sync::fetch_bundle,
+};
+use space_core::{
+    access::KnownAccess,
+    authority::{AcceptedLease, RecordAuthority},
+    crypto::{s3_keys, AttachSubkeys, SpaceDomainKeys},
+    leases::WorkspaceLeaseManager,
+    limits::SHARED_POLL_SECONDS,
+    merkle::{decode_snapshot, SnapshotBundle},
+    model::{Blake3Digest, SpaceConfig, StoreCopyWindow, WorkspaceName},
+    ports::ObjectStore,
+    shared::LinkedFiles,
+    Result, SpaceError,
+};
+use space_nfs::crash_point;
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    sync::{Arc, Mutex, MutexGuard, PoisonError},
+    time::Duration,
+};
+use tokio::{
+    sync::{Mutex as AsyncMutex, Notify},
+    time::{sleep_until, timeout, Instant},
+};
+use tokio_util::sync::CancellationToken;
+use tracing::{info, warn};
+
+const DIGEST_BYTES: usize = 32;
+const POLL: Duration = Duration::from_secs(SHARED_POLL_SECONDS);
+
+/// What this daemon knows about the contributions of other hosts.
+#[derive(Default)]
+pub(super) struct Contributions {
+    /// Notified when there may be something new.
+    pub(super) wanted: Arc<Notify>,
+    /// Commands that run in the mount.
+    pub(super) in_use: Arc<MountUse>,
+    /// Held for a whole pass.
+    seen: AsyncMutex<BTreeMap<String, Seen>>,
+    report: Mutex<ApplyReport>,
+}
+
+/// What has become of the lease that was found at a key.
+struct Seen {
+    etag: String,
+    /// Set if it has to be tried again.
+    failed: Option<Failed>,
+}
+
+#[derive(Clone, Copy)]
+struct Failed {
+    wait: Duration,
+    again_at: Instant,
+}
+
+impl Failed {
+    /// Wait for twice as long after each failure.
+    fn after(before: Option<Self>, now: Instant) -> Self {
+        let wait = before.map_or(POLL, |before| (2 * before.wait).min(CONTRIBUTION_RETRY_MAX));
+        Self {
+            wait,
+            again_at: now + wait,
+        }
+    }
+}
+
+/// How the last passes ended.
+#[derive(Debug, Clone, Default)]
+pub(super) struct ApplyReport {
+    pub(super) last_applied_at: Option<u64>,
+    /// Why something was not applied, by the key of its lease or the name of its workspace.
+    errors: BTreeMap<String, String>,
+}
+
+impl ApplyReport {
+    /// One of the reasons why something is not applied.
+    pub(super) fn error(&self) -> Option<&str> {
+        self.errors.values().next().map(String::as_str)
+    }
+}
+
+impl Contributions {
+    pub(super) fn report(&self) -> MutexGuard<'_, ApplyReport> {
+        self.report.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Keep or drop the reason of a failure. One that is repeated is logged once.
+    fn note(&self, what: &str, failed: Option<String>) {
+        let mut report = self.report();
+        let before = report.errors.remove(what);
+        if let Some(reason) = failed {
+            if before.as_ref() != Some(&reason) {
+                warn!(what, %reason, "a contribution is not complete here");
+            }
+            report.errors.insert(what.to_owned(), reason);
+        }
+    }
+
+    /// Let commands use the new mount, and look for contributions.
+    pub(super) fn begin_mount(&self) {
+        self.in_use.open();
+        self.wanted.notify_one();
+    }
+}
+
+/// What a pass uses of an attachment while the state of the daemon is not locked.
+struct ApplyJob {
+    config: SpaceConfig,
+    subkeys: AttachSubkeys,
+    domain_keys: Arc<SpaceDomainKeys>,
+    known: KnownAccess,
+    store_copies: Vec<StoreCopyWindow>,
+    marks: Arc<LeaseMarksFile>,
+    store: Arc<dyn ObjectStore>,
+    applier: Applier,
+    /// Workspaces of this host, with the snapshot that was confirmed last.
+    held: BTreeMap<WorkspaceName, Blake3Digest>,
+}
+
+impl ApplyJob {
+    fn authority(&self) -> RecordAuthority<'_> {
+        RecordAuthority {
+            space_id: self.config.space_id,
+            space_name: &self.config.space_name,
+            root_public_key: &self.subkeys.root_public_key,
+            keys: &self.domain_keys,
+            store_copies: &self.store_copies,
+            access: &self.known,
+        }
+    }
+
+    /// Held workspaces whose contribution is still that of the last holder.
+    fn unrestored(&self) -> Result<Vec<(WorkspaceName, Blake3Digest)>> {
+        let store = self.applier.vfs().store();
+        let mut found = Vec::new();
+        for (workspace, confirmed) in &self.held {
+            if Unrestored::read(store, workspace)?.is_some() {
+                found.push((workspace.clone(), *confirmed));
+            }
+        }
+        Ok(found)
+    }
+
+    /// Read a snapshot that this host knows by its digest.
+    async fn own_snapshot(&self, digest: &Blake3Digest) -> Result<SnapshotBundle> {
+        let key = s3_keys::snapshot(digest);
+        let stored = self.store.get(&key).await?;
+        let stored = stored.ok_or_else(|| SpaceError::NotFound { key })?;
+        let actual = Blake3Digest::hash(&stored.bytes);
+        if actual != *digest {
+            return Err(SpaceError::IntegrityMismatch {
+                expected: digest.to_hex(),
+                actual: actual.to_hex(),
+            });
+        }
+        let bundle = decode_snapshot(&self.domain_keys, &stored.bytes)?;
+        bundle.validate_merkle()?;
+        Ok(bundle)
+    }
+}
+
+/// What is shown of a workspace: its snapshot, and the linked tree of that.
+fn applied_record(snapshot: &Blake3Digest, linked: Option<&Blake3Digest>) -> Vec<u8> {
+    let mut record = snapshot.as_bytes().to_vec();
+    record.extend(linked.into_iter().flat_map(Blake3Digest::as_bytes));
+    record
+}
+
+impl AttachedSpace {
+    fn apply_job(&self, in_use: &Arc<MountUse>, keys: &HasKeys) -> Option<ApplyJob> {
+        let tools = RepoTools::new(self.mounted_at()?, REPO_TOOL_TIMEOUT, Arc::clone(in_use));
+        let held = self.leases.iter();
+        let held = held.map(|(workspace, active)| (workspace.clone(), active.confirmed));
+        Some(ApplyJob {
+            config: self.config.clone(),
+            subkeys: self.subkeys.clone(),
+            domain_keys: Arc::new(self.subkeys.domain_keys.clone()),
+            known: self.known.clone(),
+            store_copies: self.store_copies.clone(),
+            marks: Arc::clone(&self.marks),
+            store: Arc::clone(&self.store),
+            applier: Applier::new(tools, Arc::clone(&self.vfs), Arc::clone(keys) as Arc<_>),
+            held: held.collect(),
+        })
+    }
+}
+
+impl SpaceDaemon {
+    /// Apply contributions when a peer announces something, after a mount or an attach, and every
+    /// `SHARED_POLL_SECONDS`, until `shutdown`.
+    pub async fn follow_contributions(self: Arc<Self>, shutdown: CancellationToken) {
+        loop {
+            let next = tokio::select! {
+                () = shutdown.cancelled() => return,
+                next = self.apply_contributions() => next,
+            };
+            let gap = Instant::now() + CONTRIBUTION_PASS_GAP;
+            tokio::select! {
+                () = shutdown.cancelled() => return,
+                () = self.contributions.wanted.notified() => {}
+                () = self.content.announced().notified() => {}
+                () = sleep_until(next) => {}
+            }
+            // Many hosts can announce something at the same time.
+            sleep_until(gap).await;
+        }
+    }
+
+    /// Take over what has to be, and apply what other hosts have contributed since the last time.
+    /// Returns when the next pass is due.
+    pub async fn apply_contributions(&self) -> Instant {
+        let mut seen = self.contributions.seen.lock().await;
+        let (keys, stop) = self.flushes.keys().await;
+        let applied = async {
+            let Some(job) = self.apply_job(&keys).await else {
+                return Ok(());
+            };
+            self.restore_all(&job).await?;
+            self.apply_all(&job, &mut seen).await
+        };
+        let applied = tokio::select! {
+            biased;
+            () = stop.cancelled() => Ok(()),
+            applied = applied => applied,
+        };
+        drop(keys);
+        let failed = applied.err().map(|err| err.to_string());
+        self.contributions.note("leases/", failed);
+        let retries = seen.values().filter_map(|seen| seen.failed);
+        let retry = retries.map(|failed| failed.again_at).min();
+        let poll = Instant::now() + POLL;
+        retry.map_or(poll, |retry| retry.min(poll))
+    }
+
+    /// `None` if the Space is not mounted.
+    async fn apply_job(&self, keys: &HasKeys) -> Option<ApplyJob> {
+        let attached = self.lock_attached().await.ok()?;
+        attached.apply_job(&self.contributions.in_use, keys)
+    }
+
+    async fn apply_all(&self, job: &ApplyJob, seen: &mut BTreeMap<String, Seen>) -> Result<()> {
+        let held: BTreeSet<String> = job
+            .held
+            .keys()
+            .map(|workspace| s3_keys::workspace_lease(&job.domain_keys, workspace))
+            .collect();
+        let mut found = job.store.list("leases/").await?;
+        found.retain(|object| !held.contains(&object.key));
+        // A workspace that was held here meanwhile is applied anew when it no longer is.
+        seen.retain(|key, _| found.iter().any(|object| object.key == *key));
+        for object in found {
+            let (before, now) = (seen.get(&object.key), Instant::now());
+            let is_same = before.is_some_and(|before| before.etag == object.etag);
+            let failed = before.and_then(|before| before.failed);
+            if is_same && failed.is_none_or(|failed| failed.again_at > now) {
+                continue;
+            }
+            let applied = Box::pin(self.apply_lease(job, &object.key)).await;
+            let reason = applied.unwrap_or_else(|err| Some(err.to_string()));
+            let has_failed = reason.is_some();
+            self.contributions.note(&object.key, reason);
+            let earlier = failed.filter(|_| is_same);
+            let failed = has_failed.then(|| Failed::after(earlier, Instant::now()));
+            let etag = object.etag;
+            seen.insert(object.key, Seen { etag, failed });
+        }
+        let now = self.options.clock.now_unix();
+        self.contributions.report().last_applied_at = Some(now);
+        Ok(())
+    }
+
+    /// Show the contribution of the workspace whose lease is at `key`. Returns why a part of it is
+    /// not shown.
+    async fn apply_lease(&self, job: &ApplyJob, key: &str) -> Result<Option<String>> {
+        let marks = job.marks.as_ref();
+        let manager = WorkspaceLeaseManager::new(job.authority(), job.store.as_ref(), marks);
+        // It may have been deleted since it was listed. What it named stays.
+        let Some(lease) = manager.fetch_at(key).await? else {
+            return Ok(None);
+        };
+        let (workspace, snapshot) = (&lease.lease().workspace, &lease.lease().root_snapshot);
+        let name = applied_name(workspace);
+        let vfs = job.applier.vfs();
+        let shown = vfs.store().get_meta(&name)?.unwrap_or_default();
+        let shown = shown.split_first_chunk::<DIGEST_BYTES>();
+        if shown.is_some_and(|(before, _)| before == snapshot.as_bytes()) {
+            return Ok(None);
+        }
+        let bundle = self.fetch_contribution(job, &lease).await?;
+        let linked_root = bundle.as_ref().and_then(|it| it.header.linked_tree);
+        let record = applied_record(snapshot, linked_root.as_ref());
+        if shown.is_some_and(|(_, linked)| linked == &record[DIGEST_BYTES..]) {
+            // Only files of the workspace have changed.
+            job.applier.note_applied(name, record).await?;
+            return Ok(None);
+        }
+        let linked = match &bundle {
+            Some(bundle) => bundle.linked_files()?,
+            None => LinkedFiles::default(),
+        };
+        let shown = job
+            .applier
+            .show(workspace, bundle.as_ref(), &linked, (name, record));
+        let problem = shown.await?;
+        crash_point();
+        info!(%workspace, "applied a contribution");
+        Ok(problem)
+    }
+
+    async fn fetch_contribution(
+        &self,
+        job: &ApplyJob,
+        lease: &AcceptedLease,
+    ) -> Result<Option<SnapshotBundle>> {
+        let (store, authority) = (job.store.as_ref(), job.authority());
+        let bundle = fetch_bundle(&self.mesh, store, &authority, lease).await?;
+        if let Some(bundle) = &bundle {
+            bundle.validate_merkle()?;
+        }
+        Ok(bundle)
+    }
+
+    /// Take over the contribution of each held workspace that still has that of its last holder.
+    async fn restore_all(&self, job: &ApplyJob) -> Result<()> {
+        for (workspace, confirmed) in job.unrestored()? {
+            let restored = Box::pin(self.restore_workspace(job, &workspace, &confirmed)).await;
+            if restored.is_ok() {
+                info!(%workspace, "took over the branches and operations of the workspace");
+            }
+            let reason = restored.unwrap_or_else(|err| Some(err.to_string()));
+            self.contributions.note(workspace.as_str(), reason);
+        }
+        Ok(())
+    }
+
+    async fn restore_workspace(
+        &self,
+        job: &ApplyJob,
+        workspace: &WorkspaceName,
+        confirmed: &Blake3Digest,
+    ) -> Result<Option<String>> {
+        // While it is not taken over, every snapshot of the workspace has the same linked tree.
+        let bundle = Arc::new(job.own_snapshot(confirmed).await?);
+        let linked = bundle.linked_files()?;
+        let held = job.held.keys().cloned().collect();
+        let restored = job.applier.restore(workspace, held, &bundle, &linked).await;
+        if restored.is_ok() {
+            crash_point();
+            self.flushes.wanted.notify_one();
+        }
+        restored
+    }
+
+    /// Wait for the branches, the index and the operations of a workspace that was just attached,
+    /// but not for longer than a client waits. What is left is done in the background.
+    pub(super) async fn await_restored(&self) {
+        let restored = async {
+            let _alone = self.contributions.seen.lock().await;
+            let (keys, stop) = self.flushes.keys().await;
+            let Some(job) = self.apply_job(&keys).await else {
+                return Ok(());
+            };
+            tokio::select! {
+                biased;
+                () = stop.cancelled() => Ok(()),
+                restored = self.restore_all(&job) => restored,
+            }
+        };
+        match timeout(ATTACH_RESTORE_WAIT, restored).await {
+            Ok(Ok(())) => {}
+            Ok(Err(error)) => warn!(%error, "the contribution of a workspace is taken over later"),
+            Err(_) => info!("the contribution of a workspace is still being taken over"),
+        }
+        self.contributions.wanted.notify_one();
+    }
+
+    /// Fail if a flush has stored the files of `workspace`, but not what it contributes. The
+    /// workspace is about to be given up, and then nobody would store that.
+    ///
+    /// A contribution that is still that of the last holder is in the snapshot. That is enough if
+    /// `others_may_follow`, so that another workspace can publish the changes of this host.
+    pub(super) async fn check_contributed(
+        &self,
+        workspace: &WorkspaceName,
+        others_may_follow: bool,
+    ) -> Result<()> {
+        let attached = self.lock_attached().await?;
+        let store = attached.local.store();
+        let is_kept = Unrestored::read(store, workspace)? == Some(Unrestored::All);
+        if !attached.wants_to_contribute(workspace)? || (is_kept && others_may_follow) {
+            return Ok(());
+        }
+        let error = attached.active_lease(workspace)?.contribution_error.clone();
+        Err(SpaceError::FlushIncomplete {
+            workspace: workspace.clone(),
+            reason: format!(
+                "its files are stored, but not its branches, commits and artifacts: {}",
+                error.unwrap_or_else(|| "they have changed again".into())
+            ),
+        })
+    }
+
+    /// Store contributions while Git and `jj` can still read the repository, which they do through
+    /// the mount. A failure is left to the flush that follows the unmount, and so is everything if
+    /// there is no repository.
+    pub(super) async fn publish_before_unmount(&self) {
+        let (mounted_at, vfs, waiting) = {
+            let Ok(attached) = self.lock_attached().await else {
+                return;
+            };
+            let Some(mounted_at) = attached.mounted_at() else {
+                return;
+            };
+            let held: Vec<_> = attached.leases.keys().cloned().collect();
+            (mounted_at, Arc::clone(&attached.vfs), held)
+        };
+        let published = async {
+            let asked = tokio::task::spawn_blocking(move || needs_tools(&vfs)).await;
+            if !asked.map_err(std::io::Error::other)?? {
+                return Ok(());
+            }
+            self.try_write_back(&mounted_at).await?;
+            for workspace in waiting {
+                let is_wanted = self
+                    .lock_attached()
+                    .await?
+                    .wants_to_contribute(&workspace)?;
+                if is_wanted {
+                    self.flush_workspace(&workspace).await?;
+                }
+            }
+            Ok::<_, SpaceError>(())
+        };
+        match timeout(TEARDOWN_PUBLISH_TIMEOUT, published).await {
+            Ok(Ok(())) => {}
+            Ok(Err(error)) => warn!(%error, "contributions are not stored before the unmount"),
+            Err(_) => warn!("contributions are not stored in time before the unmount"),
+        }
+    }
+}

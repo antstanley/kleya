@@ -13,6 +13,7 @@ use std::{
     collections::{BTreeMap, VecDeque},
     sync::{Arc, Mutex, PoisonError, RwLock},
 };
+use tokio::sync::Notify;
 use zeroize::Zeroize;
 
 /// In-memory decrypted session credentials whose keys and secret values are zeroized on drop.
@@ -44,6 +45,8 @@ pub struct ContentStore {
     creds: Mutex<Option<ActiveCreds>>,
     control_log: Mutex<VecDeque<(IrohEndpointId, ControlFrame)>>,
     revoked_generation: Mutex<Option<u64>>,
+    /// Notified when a peer has stored something new.
+    announced: Arc<Notify>,
 }
 
 impl ContentStore {
@@ -51,6 +54,13 @@ impl ContentStore {
     #[must_use]
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Notified when a peer says that it has stored a snapshot or operation heads. What it has
+    /// stored is read from the bucket, and not taken from the peer.
+    #[must_use]
+    pub const fn announced(&self) -> &Arc<Notify> {
+        &self.announced
     }
 
     /// Attach (or detach) the encrypted local store backing chunk lookups.
@@ -251,9 +261,10 @@ impl ContentStore {
                     let _ = creds_guard.take();
                 }
             }
-            ControlFrame::AnnounceSnapshot { .. }
-            | ControlFrame::AnnounceOpHeads { .. }
-            | ControlFrame::AnnounceCredentials { .. } => {}
+            ControlFrame::AnnounceSnapshot { .. } | ControlFrame::AnnounceOpHeads { .. } => {
+                self.announced.notify_one();
+            }
+            ControlFrame::AnnounceCredentials { .. } => {}
         }
         self.push_control_log(peer_grant.member, frame);
         Ok(())

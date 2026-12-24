@@ -10,7 +10,7 @@ use space_core::limits::{
     ACCESS_POLL_SECONDS, CHUNK_MAX_BYTES, CLAIMS_PER_WORKSPACE_MAX, CLAIM_TIMEOUT_SECONDS,
     COLD_READ_JUKEBOX_SECONDS, CONTROL_FRAME_BYTES_MAX, HYDRATION_ATTEMPT_TIMEOUT_MS,
     HYDRATION_ATTEMPT_TOTAL_MS, LEASE_HEARTBEAT_SECONDS, PEER_REFRESH_SECONDS,
-    RECLAIM_QUIET_SECONDS,
+    RECLAIM_QUIET_SECONDS, SHARED_POLL_SECONDS,
 };
 use space_nfs::limits::{
     NFS_REVOKE_DRAIN_SECONDS, OS_MOUNT_PREPARE_TIMEOUT_SECONDS, OS_MOUNT_TABLE_TIMEOUT_SECONDS,
@@ -96,6 +96,19 @@ pub const IPC_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Deadline for `git cat-file` during `verify-commit`.
 pub const GIT_TIMEOUT: Duration = Duration::from_secs(15);
+
+/// Deadline of a command that walks the repository, or adds a pack to it.
+pub const REPO_TOOL_TIMEOUT: Duration = Duration::from_secs(600);
+
+/// Deadline of the commands that find out what a snapshot contributes. The files of the workspace
+/// wait for them, and without an answer more objects are stored than necessary.
+pub const CONTRIBUTION_TOOL_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// Concurrent operations of `jj` that a snapshot can contribute.
+pub const JJ_HEADS_MAX: usize = 16;
+
+/// Oldest `jj` whose repositories can be shared: major, minor and patch.
+pub const JJ_VERSION_MIN: (u32, u32, u32) = (0, 39, 0);
 
 /// Maximum raw commit object size read from `git cat-file commit` (4 MiB).
 pub const COMMIT_OBJECT_BYTES_MAX: usize = 4 * 1024 * 1024;
@@ -190,6 +203,19 @@ pub const FLUSH_STOP_TIMEOUT: Duration = Duration::from_secs(10);
 /// Interval at which the daemon looks for flushed files whose local extents can be given up.
 pub const RECLAIM_POLL_INTERVAL: Duration = Duration::from_secs(30);
 
+/// Least time between two looks for contributions, however many peers announce one.
+pub const CONTRIBUTION_PASS_GAP: Duration = Duration::from_secs(1);
+
+/// Longest wait before a contribution that could not be applied is tried again.
+pub const CONTRIBUTION_RETRY_MAX: Duration = Duration::from_secs(600);
+
+/// How long a client that attaches a workspace waits for its branches, index and operations. They
+/// follow in the background if that takes longer.
+pub const ATTACH_RESTORE_WAIT: Duration = Duration::from_secs(8);
+
+/// Limit on storing contributions before an unmount. What is left is stored after it.
+pub const TEARDOWN_PUBLISH_TIMEOUT: Duration = Duration::from_secs(10);
+
 /// Bytes per GiB used to convert `SpaceConfig.cache_max_gib`.
 pub const BYTES_PER_GIB: u64 = 1024 * 1024 * 1024;
 
@@ -234,6 +260,10 @@ const _: () = assert!(
         + 2 * KLEYAD_FAREWELL_TIMEOUT.as_secs()
         <= SPACE_STOP_TIMEOUT_SECONDS / 2
 );
+const _: () = assert!(CONTRIBUTION_PASS_GAP.as_secs() < SHARED_POLL_SECONDS);
+const _: () = assert!(SHARED_POLL_SECONDS < CONTRIBUTION_RETRY_MAX.as_secs());
+const _: () = assert!(2 * ATTACH_RESTORE_WAIT.as_secs() < IPC_TIMEOUT.as_secs());
+const _: () = assert!(2 * TEARDOWN_PUBLISH_TIMEOUT.as_secs() < IPC_TIMEOUT.as_secs());
 const _: () = assert!(BACKGROUND_FLUSHES_MAX > 0);
 const _: () = assert!(LEASE_UPDATE_TIMEOUT.as_secs() < IPC_TIMEOUT.as_secs());
 const _: () = assert!(RECLAIM_POLL_INTERVAL.as_secs() < RECLAIM_QUIET_SECONDS);

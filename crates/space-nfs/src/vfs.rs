@@ -4,6 +4,7 @@
 mod artifacts;
 mod capture;
 mod claims;
+mod contributed;
 mod edit_times;
 mod keep;
 mod links;
@@ -13,6 +14,7 @@ mod reclaim;
 
 pub use {
     capture::{Capture, HeldFile},
+    contributed::{NewObject, SharedChange},
     edit_times::EditTimes,
     keep::{Kept, RemoteFile},
     marks::UnflushedContent,
@@ -237,6 +239,8 @@ pub struct SpaceVfs {
     meta_lock: MetaLock,
     edit_clock: edit_times::EditClock,
     reclaim: reclaim::Reclaim,
+    /// Git packs that come from other hosts, so that writing them is no edit.
+    foreign_packs: Mutex<BTreeSet<String>>,
 }
 
 impl SpaceVfs {
@@ -271,6 +275,7 @@ impl SpaceVfs {
             meta_lock,
             edit_clock: edit_times::EditClock::default(),
             reclaim: reclaim::Reclaim::default(),
+            foreign_packs: Mutex::default(),
         };
         vfs.ensure_skeleton()?;
         vfs.uncover_local_claims()?;
@@ -714,6 +719,7 @@ impl SpaceVfs {
         match route_path(rel_path, &ignore) {
             SliceRoute::ForbiddenRepoRoot => Err(NfsStat3::Acces),
             SliceRoute::QuarantineReadOnly
+            | SliceRoute::ContributionReadOnly
             | SliceRoute::RootVirtual
             | SliceRoute::Coord {
                 read_only_virtual: true,

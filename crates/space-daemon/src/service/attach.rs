@@ -8,6 +8,7 @@ use super::{build_object_store, not_attached, ActiveLease, CommitSigner, Presenc
 use crate::{
     access::{AccessSource, Followed},
     claims::ClaimSource,
+    contributions::{apply::create_repository, Unrestored},
     lease_marks::LeaseMarksFile,
     limits::{BYTES_PER_GIB, HAND_BACK_TIMEOUT},
     local_store::LocalStore,
@@ -143,6 +144,7 @@ impl SpaceDaemon {
         };
         self.publish_peer_presence(&mut attached).await;
         drop(attached);
+        self.await_restored().await;
         // What made flushes fail may be the grant that was replaced.
         self.flushes.try_again();
         Ok(SpaceIpcResponse::Ok)
@@ -609,6 +611,7 @@ impl SpaceDaemon {
         attached.vfs.set_mount_root(Some(path));
         // Noted first, so that a mount which outlives this process can be found and removed.
         attached.save_with_mountpoint(Some(mountpoint.clone()), |_| Ok(()))?;
+        create_repository(&attached.vfs)?;
         let request = MountRequest {
             space: &attached.config.space_name,
             token: server.export_token(),
@@ -633,6 +636,7 @@ impl SpaceDaemon {
         attached.nfs = Some(server);
         attached.mountpoint = Some(mountpoint.clone());
         attached.sync_watch();
+        self.contributions.begin_mount();
         Ok(())
     }
 
@@ -830,6 +834,16 @@ impl AttachedSpace {
         commit_signer: Option<CommitSigner>,
     ) -> Result<()> {
         let workspace = &lease.lease().workspace.clone();
+        // A workspace without a snapshot was never shown to anybody.
+        let unrestored = loaded.roots.map_or(b"".as_slice(), |roots| {
+            let has_contribution = roots.linked_tree.is_some();
+            let left = if has_contribution {
+                Unrestored::All
+            } else {
+                Unrestored::Shown
+            };
+            left.mark()
+        });
         let active = ActiveLease {
             confirmed: lease.lease().root_snapshot,
             held: HeldLease::new(lease),
@@ -837,7 +851,9 @@ impl AttachedSpace {
             seq: 0,
             carry: Arc::new(loaded.chunks),
             checked: taken_at,
-            confirmed_tree: loaded.root,
+            confirmed_roots: loaded.roots,
+            contribution_error: None,
+            last_contributed_at: None,
             last_flush_at: None,
             last_error: None,
             is_superseded: false,
@@ -852,6 +868,7 @@ impl AttachedSpace {
             let carry = carry.as_ref();
             self.vfs.publish_workspace(loaded.tree, workspace, |tx| {
                 put_carry(tx, workspace, carry)?;
+                tx.put_meta(&Unrestored::name(workspace), unrestored)?;
                 tx.update_edits(|edits| edits.forget(workspace))?;
                 record.put(tx)
             })

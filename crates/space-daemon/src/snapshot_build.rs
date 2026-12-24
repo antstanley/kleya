@@ -5,30 +5,43 @@
 //! copies of the keys that they have.
 
 mod files;
+mod linked;
 mod tree;
 mod uploads;
 
 pub use uploads::UploadProgress;
 
-use crate::{content::ContentStore, hydrate::PackletIndex};
+use crate::{
+    content::ContentStore,
+    contributions::{reader::RepoReader, tools::RepoTools},
+    hydrate::PackletIndex,
+};
 use files::FileReader;
 use space_core::{
     access::KnownAccess,
-    crypto::{s3_keys, sign_snapshot_header, HybridSigningKeyPair, SpaceDomainKeys},
+    crypto::{s3_keys, sign_snapshot_header, HybridSigningKeyPair, SnapshotRoots, SpaceDomainKeys},
     limits::PACKLET_TARGET_BYTES,
-    merkle::{encode_snapshot, SnapshotBundle},
-    model::{Blake3Digest, IrohEndpointId, SliceKind, SpaceGrant, SpaceId, WorkspaceLease},
+    merkle::{decode_snapshot, encode_snapshot, SnapshotBundle},
+    model::{
+        Blake3Digest, InodePayload, IrohEndpointId, SliceKind, SpaceGrant, SpaceId, WorkspaceLease,
+    },
     packlet::{EncodedPacklet, PackletBuilder},
     ports::{ObjectStore, PutCondition},
     record_time::StoreTime,
+    shared::Branches,
     slices::SpaceIgnore,
     Result, SpaceError,
 };
-use space_nfs::{Capture, FlushedFile, SpaceVfs};
-use std::{collections::BTreeSet, sync::Arc, time::Duration};
+use space_nfs::{storage::ExtentPin, Capture, FlushedFile, SpaceVfs};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    sync::Arc,
+    time::Duration,
+};
 use tokio::{sync::mpsc, task::JoinHandle, time::Instant};
 use tokio_util::sync::CancellationToken;
-use tree::{walk, FileRead, FileToRead, TreeRules, WalkedTree};
+use tracing::warn;
+use tree::{walk, BuiltTree, FileRead, FileToRead, TreeRules, WalkedTree};
 
 /// What a snapshot is made with. It owns everything, so the attachment can change meanwhile.
 #[derive(Clone)]
@@ -57,8 +70,10 @@ pub struct SnapshotJob<G> {
     pub seq: u64,
     /// Snapshot confirmed last, or `None` if there is none.
     pub parent_snapshot: Option<Blake3Digest>,
-    /// Root of the tree in that snapshot, if a snapshot with the same tree is not needed.
-    pub known_root: Option<Blake3Digest>,
+    /// Roots of the trees in that snapshot, if a snapshot with the same trees is not needed.
+    pub known_roots: Option<SnapshotRoots>,
+    /// How to find what the workspace contributes from the shared areas.
+    pub linked: LinkedJob,
     /// Local `iroh` endpoint ID.
     pub host_endpoint: IrohEndpointId,
     /// Active `.spaceignore` rules.
@@ -70,6 +85,43 @@ pub struct SnapshotJob<G> {
     pub uploads_all: bool,
     /// Kept by every thread that has keys, until it ends.
     pub guard: G,
+}
+
+/// What a snapshot needs to find its linked tree.
+#[derive(Clone)]
+pub struct LinkedJob {
+    /// Git and `jj`, or `None` while the Space is not mounted.
+    pub tools: Option<RepoTools>,
+    /// What they have said before.
+    pub reader: Arc<RepoReader>,
+    /// Whether the workspace carries the branches, the operations of `jj` and the artifacts of
+    /// this host.
+    pub with_areas: bool,
+    /// Where the linked tree comes from.
+    pub source: LinkedSource,
+    /// The snapshot that the lease names, unless that is empty.
+    pub previous: Option<Blake3Digest>,
+}
+
+/// Where a snapshot has its linked tree from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LinkedSource {
+    /// `repo/` and `artifacts/` of this host, or the previous snapshot if they cannot be read.
+    Host,
+    /// The previous snapshot, because its contribution is not taken over yet. There is no snapshot
+    /// without it.
+    Previous,
+    /// There is none.
+    Nowhere,
+}
+
+/// What a snapshot contributes.
+#[derive(Debug, Clone, Default)]
+pub struct Contribution {
+    /// Its branches.
+    pub branches: Branches,
+    /// Names of what stays on this host.
+    pub left_out: BTreeSet<String>,
 }
 
 /// Snapshot whose objects have been uploaded but that no record names yet.
@@ -86,11 +138,13 @@ pub struct UploadedSnapshot {
 
 /// What has become of a capture.
 pub struct StoredTree {
-    /// Root of the tree.
-    pub root: Blake3Digest,
+    /// Roots of the trees.
+    pub roots: SnapshotRoots,
+    /// What it contributes, or why the snapshot has an older contribution or none.
+    pub contributed: std::result::Result<Contribution, String>,
     /// Files that were read, and how a snapshot of the tree stores them.
     pub files: Vec<FlushedFile>,
-    /// The new snapshot, or `None` if the tree is the one of [`SnapshotJob::known_root`].
+    /// The new snapshot, or `None` if the trees are those of [`SnapshotJob::known_roots`].
     pub snapshot: Option<UploadedSnapshot>,
 }
 
@@ -116,22 +170,85 @@ pub async fn store_snapshot<G: Clone + Send + 'static>(
     progress: &mut UploadProgress,
 ) -> Result<StoredTree> {
     let walked = walk_tree(job, &capture).await?;
+    let is_own = job.linked.source == LinkedSource::Host;
+    let found = if is_own {
+        linked::find_linked(job, &job.linked, &capture).await
+    } else {
+        Err(SpaceError::Conflict {
+            reason: "the contribution of the last holder is not taken over yet".into(),
+        })
+    };
     let Capture { view, pin, .. } = capture;
     // The rest of the tree is known, so the database can use its space again.
     drop(view);
-    pin.narrow(walked.files.iter().map(|file| file.inode.ino).collect());
+    let linked_tree = found.as_ref().ok().and_then(|found| found.tree.as_ref());
+    let files = linked_tree.into_iter().chain([&walked]);
+    let files = files.flat_map(|tree| tree.files.iter().filter_map(FileToRead::ino));
+    pin.narrow(files.collect());
+    let pin = Arc::new(pin);
     space_nfs::crash_point();
 
-    let builder = upload_outside(job, &walked, progress).await?;
+    let (tree, mut files) = store_tree(job, walked, &pin, progress).await?;
+    let (mut linked, mut contributed) = match store_linked(job, found, &pin, progress).await {
+        Ok((linked, read, contributed)) => {
+            files.extend(read);
+            (linked, Ok(contributed))
+        }
+        Err(error) => (older_linked(job, progress).await?, Err(error.to_string())),
+    };
+    drop(pin);
+    let roots = |linked: Option<&BuiltTree>| SnapshotRoots {
+        root_tree: tree.root,
+        linked_tree: linked.map(|linked| linked.root),
+    };
+    loop {
+        let roots = roots(linked.as_ref());
+        let snapshot = if job.known_roots == Some(roots) {
+            None
+        } else {
+            match upload_snap(job, &tree, linked.as_ref(), progress).await {
+                Err(error @ SpaceError::PayloadTooLarge { .. }) if linked.is_some() && is_own => {
+                    // Without the contribution, the files of the workspace may still fit.
+                    let is_newest = contributed.is_ok();
+                    contributed = contributed.and(Err(error.to_string()));
+                    linked = None;
+                    if is_newest {
+                        linked = older_linked(job, progress).await?;
+                    }
+                    continue;
+                }
+                uploaded => Some(uploaded?),
+            }
+        };
+        if let (Err(error), true) = (&contributed, is_own) {
+            warn!(workspace = %job.held.workspace, %error, "the contribution is not the newest");
+        }
+        return Ok(StoredTree {
+            roots,
+            contributed,
+            files,
+            snapshot,
+        });
+    }
+}
+
+/// Read what is not known of a tree, and store it.
+async fn store_tree<G: Clone + Send + 'static>(
+    job: &SnapshotJob<G>,
+    walked: WalkedTree,
+    pin: &Arc<ExtentPin>,
+    progress: &mut UploadProgress,
+) -> Result<(BuiltTree, Vec<FlushedFile>)> {
+    let (builder, waiting) = upload_outside(job, &walked.outside, progress).await?;
     let (sender, packlets) = mpsc::channel(1);
     let reader = FileReader {
         vfs: Arc::clone(&job.vfs),
         workspace: job.held.workspace.clone(),
         keys: Arc::clone(&job.keys),
-        pin,
+        pin: Arc::clone(pin),
         carry: (!job.uploads_all).then(|| Arc::clone(&job.carry)),
-        uploaded: progress.chunks.iter().copied().chain(builder.1).collect(),
-        builder: builder.0,
+        uploaded: progress.chunks.iter().copied().chain(waiting).collect(),
+        builder,
         packlets: sender,
     };
     let (walked, read) = read_files(job, reader, walked, packlets, progress).await?;
@@ -141,23 +258,146 @@ pub async fn store_snapshot<G: Clone + Send + 'static>(
         walked.build(&read).map(|tree| (tree, read))
     });
     let (tree, read) = joined(built).await?;
-    let files = read.into_iter().map(|file| FlushedFile {
-        ino: file.ino,
-        content_ns: file.content_ns,
-        payload: file.payload,
-        manifest: file.manifest,
+    let files = read.into_iter().filter_map(|file| {
+        file.ino.map(|ino| FlushedFile {
+            ino,
+            content_ns: file.content_ns,
+            payload: file.payload,
+            manifest: file.manifest,
+        })
     });
-    let (root, files) = (tree.root, files.collect());
-    let snapshot = if job.known_root == Some(root) {
-        None
-    } else {
-        Some(upload_snap(job, tree, progress).await?)
+    Ok((tree, files.collect()))
+}
+
+/// A stored linked tree, its files, and what it contributes.
+type StoredLinked = (Option<BuiltTree>, Vec<FlushedFile>, Contribution);
+
+async fn store_linked<G: Clone + Send + 'static>(
+    job: &SnapshotJob<G>,
+    found: Result<linked::Found>,
+    pin: &Arc<ExtentPin>,
+    progress: &mut UploadProgress,
+) -> Result<StoredLinked> {
+    let linked::Found { tree, contributed } = found?;
+    let Some(walked) = tree else {
+        return Ok((None, Vec::new(), contributed));
     };
-    Ok(StoredTree {
+    let (tree, files) = store_tree(job, walked, pin, progress).await?;
+    Ok((Some(tree), files, contributed))
+}
+
+/// The linked tree of a snapshot that cannot have the newest one.
+///
+/// The files of the workspace do not wait for a contribution of this host. So if the previous one
+/// cannot be stored either, there is none until the next snapshot.
+async fn older_linked<G>(
+    job: &SnapshotJob<G>,
+    progress: &mut UploadProgress,
+) -> Result<Option<BuiltTree>> {
+    if job.linked.source == LinkedSource::Nowhere {
+        return Ok(None);
+    }
+    match find_previous(job, progress).await {
+        Err(error) if job.linked.source == LinkedSource::Host => {
+            warn!(workspace = %job.held.workspace, %error, "the snapshot has no contribution");
+            Ok(None)
+        }
+        found => found,
+    }
+}
+
+/// Read the linked tree of the snapshot that the lease names, and store what the bucket would lose of it.
+async fn find_previous<G>(
+    job: &SnapshotJob<G>,
+    progress: &mut UploadProgress,
+) -> Result<Option<BuiltTree>> {
+    let Some(digest) = job.linked.previous else {
+        return Ok(None);
+    };
+    let key = s3_keys::snapshot(&digest);
+    let stored = job.store.get(&key).await?;
+    let stored = stored.ok_or_else(|| SpaceError::NotFound { key })?;
+    let actual = Blake3Digest::hash(&stored.bytes);
+    if actual != digest {
+        return Err(SpaceError::IntegrityMismatch {
+            expected: digest.to_hex(),
+            actual: actual.to_hex(),
+        });
+    }
+    let bundle = decode_snapshot(&job.keys, &stored.bytes)?;
+    let Some(root) = bundle.header.linked_tree else {
+        return Ok(None);
+    };
+    let tree = linked_part(&bundle, root)?;
+    let is_outside = |digest: &Blake3Digest| job.uploads_all || !job.carry.contains(digest);
+    let chunks = tree
+        .chunks
+        .into_iter()
+        .filter(|(digest, _)| is_outside(digest));
+    let (builder, _) = upload_outside(job, &chunks.collect(), progress).await?;
+    if !builder.is_empty() {
+        let packlet = builder.finish(&job.keys)?;
+        let store = job.store.as_ref();
+        progress.upload(store, &job.packlet_index, packlet).await?;
+    }
+    Ok(Some(tree.built))
+}
+
+struct LinkedPart {
+    built: BuiltTree,
+    /// Its chunks, with one path that needs each.
+    chunks: BTreeMap<Blake3Digest, String>,
+}
+
+/// The directories and manifests below `root`.
+fn linked_part(bundle: &SnapshotBundle, root: Blake3Digest) -> Result<LinkedPart> {
+    let missing = |digest: &Blake3Digest| SpaceError::Validation {
+        reason: format!("snapshot missing {digest}"),
+    };
+    let mut built = BuiltTree {
         root,
-        files,
-        snapshot,
-    })
+        directories: BTreeMap::new(),
+        manifests: BTreeMap::new(),
+    };
+    let (mut chunks, mut open) = (BTreeMap::new(), vec![root]);
+    while let Some(digest) = open.pop() {
+        if built.directories.contains_key(&digest) {
+            continue;
+        }
+        let entries = bundle.directories.get(&digest);
+        let entries = entries.ok_or_else(|| missing(&digest))?.clone();
+        for entry in &entries {
+            match &entry.payload {
+                InodePayload::Dir { children_blake3 } => open.push(*children_blake3),
+                InodePayload::SingleChunk { blake3 } => {
+                    chunks.insert(*blake3, entry.name.clone());
+                }
+                InodePayload::Chunked { manifest_blake3 } => {
+                    let manifest = bundle.manifests.get(manifest_blake3);
+                    let manifest = manifest.ok_or_else(|| missing(manifest_blake3))?;
+                    let parts = manifest.iter();
+                    chunks.extend(parts.map(|chunk| (chunk.blake3, entry.name.clone())));
+                    built.manifests.insert(*manifest_blake3, manifest.clone());
+                }
+                InodePayload::Inline { .. } | InodePayload::Symlink { .. } => {}
+            }
+        }
+        built.directories.insert(digest, entries);
+    }
+    assert!(built.directories.contains_key(&root));
+    Ok(LinkedPart { built, chunks })
+}
+
+impl<G> SnapshotJob<G> {
+    /// Rules for a walk that ends with `stop`.
+    fn rules(&self, stop: CancellationToken) -> TreeRules {
+        TreeRules {
+            ignore: self.ignore.clone(),
+            carry: Arc::clone(&self.carry),
+            reads_all: self.uploads_all,
+            stop,
+        }
+    }
 }
 
 /// Walk the captured tree on a thread of its own, which ends when this is dropped.
@@ -166,12 +406,7 @@ async fn walk_tree<G: Clone + Send + 'static>(
     capture: &Capture,
 ) -> Result<WalkedTree> {
     let stop = CancellationToken::new();
-    let rules = TreeRules {
-        ignore: job.ignore.clone(),
-        carry: Arc::clone(&job.carry),
-        reads_all: job.uploads_all,
-        stop: stop.clone(),
-    };
+    let rules = job.rules(stop.clone());
     let _stop = stop.drop_guard();
     let (view, workspace) = (capture.view.clone(), job.held.workspace.clone());
     let guard = job.guard.clone();
@@ -182,15 +417,15 @@ async fn walk_tree<G: Clone + Send + 'static>(
     joined(walked).await
 }
 
-/// Upload the chunks of remote files that the replaced snapshot does not hold. Returns the ones
+/// Upload the chunks in `outside`, which the replaced snapshot does not hold. Returns the ones
 /// that do not fill a packlet, and their digests.
 async fn upload_outside<G>(
     job: &SnapshotJob<G>,
-    walked: &WalkedTree,
+    outside: &BTreeMap<Blake3Digest, String>,
     progress: &mut UploadProgress,
 ) -> Result<(PackletBuilder, Vec<Blake3Digest>)> {
     let (mut builder, mut waiting) = (PackletBuilder::new(), Vec::new());
-    for (digest, path) in &walked.outside {
+    for (digest, path) in outside {
         if progress.chunks.contains(digest) {
             continue;
         }
@@ -247,12 +482,23 @@ async fn read_files<G: Clone + Send + 'static>(
     joined(reading).await
 }
 
-/// Sign, seal and upload the `.snap` of `tree`. Every packlet that it needs is stored.
+/// Sign, seal and upload the `.snap` of `tree` and `linked`. Every packlet that it needs is
+/// stored.
 async fn upload_snap<G: Clone + Send + 'static>(
     job: &SnapshotJob<G>,
-    tree: tree::BuiltTree,
+    tree: &BuiltTree,
+    linked: Option<&BuiltTree>,
     progress: &UploadProgress,
 ) -> Result<UploadedSnapshot> {
+    let roots = SnapshotRoots {
+        root_tree: tree.root,
+        linked_tree: linked.map(|linked| linked.root),
+    };
+    let (mut directories, mut manifests) = (tree.directories.clone(), tree.manifests.clone());
+    if let Some(linked) = linked.cloned() {
+        directories.extend(linked.directories);
+        manifests.extend(linked.manifests);
+    }
     // The header is dated only now, after uploads that may have taken a long time.
     let after_held = job.held.updated_at.saturating_add(1);
     let time = StoreTime::sample(job.store.as_ref(), &job.access).await?;
@@ -265,15 +511,15 @@ async fn upload_snap<G: Clone + Send + 'static>(
         job.held.epoch,
         job.seq,
         job.parent_snapshot,
-        tree.root,
+        roots,
         created_at,
         job.host_endpoint,
         Some(job.grant.clone()),
     )?;
     let bundle = SnapshotBundle {
         header,
-        directories: tree.directories,
-        manifests: tree.manifests,
+        directories,
+        manifests,
     };
     let (guard, keys) = (job.guard.clone(), Arc::clone(&job.keys));
     let encoded = tokio::task::spawn_blocking(move || {

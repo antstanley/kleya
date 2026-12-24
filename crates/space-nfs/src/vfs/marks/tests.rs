@@ -279,6 +279,8 @@ async fn each_place_marks_what_is_kept_there_only() {
 
     let areas = |vfs: &SpaceVfs| vfs.store.edits().unwrap().unpublished().clone();
     apply(&vfs, Op::Create("repo/.git/objects/x")).await;
+    assert_eq!(areas(&vfs), [].into(), "nothing is lost with it");
+    apply(&vfs, Op::Create("repo/.git/refs/heads/x")).await;
     assert_eq!(areas(&vfs), [UnpublishedArea::Repo].into());
     apply(&vfs, Op::Create("artifacts/x")).await;
     apply(&vfs, Op::Create("shared/x")).await;
@@ -296,17 +298,60 @@ async fn each_place_marks_what_is_kept_there_only() {
 }
 
 #[test]
-fn a_worktree_of_the_repository_is_not_in_a_snapshot() {
+fn what_a_path_marks_follows_from_who_stores_it() {
     let ignore = SpaceIgnore::with_defaults();
+    let object = format!("repo/.git/objects/ab/{}", "c".repeat(38));
     let repo = Some(EditMark::Area(UnpublishedArea::Repo));
-    assert_eq!(edit_mark("repo/.git/worktrees/main/HEAD", &ignore), repo);
-    assert_eq!(
-        edit_mark("ws/main/src/x", &ignore),
-        Some(EditMark::Workspace(main_ws()))
-    );
-    for path in ["", "ws", "ws/.quarantine/x", "ws/main/target/x", "other"] {
+    let of_repo = [
+        &object,
+        "repo/.git/HEAD",
+        "repo/.git/packed-refs",
+        "repo/.git/config",
+        "repo/.git/refs/heads/a/b",
+        "repo/.git/refs/tags/v1",
+        "repo/.git/refs/stash",
+    ];
+    for path in of_repo {
+        assert_eq!(edit_mark(path, &ignore), repo, "{path}");
+    }
+    for path in ["ws/main/src/x", "repo/.git/worktrees/main/HEAD"] {
+        let main = Some(EditMark::Workspace(main_ws()));
+        assert_eq!(edit_mark(path, &ignore), main, "{path}");
+    }
+    let of_nobody = [
+        "",
+        "ws",
+        "ws/.quarantine/x",
+        "ws/main/target/x",
+        "other",
+        "repo/.git/HEAD.lock",
+        "repo/.git/index",
+        "repo/.git/hooks/pre-push",
+        "repo/.git/logs/HEAD",
+        "repo/.git/objects/ab/tmp_obj_x",
+        "repo/.git/worktrees/main/gitdir",
+        "repo/.git/worktrees/main/index.lock",
+        "repo/.git/refs/remotes/space/two/main",
+        "repo/.jj/repo/index/x",
+    ];
+    for path in of_nobody {
         assert_eq!(edit_mark(path, &ignore), None, "{path}");
     }
+}
+
+#[tokio::test]
+async fn the_worktree_of_a_workspace_that_is_not_held_marks_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    let vfs = mount(dir.path());
+    let marks = |workspace: &WorkspaceName| {
+        let path = format!("repo/.git/worktrees/{workspace}/HEAD");
+        let mut tx = vfs.store.begin(Room::Free).unwrap();
+        tx.put_meta("test", b"x").unwrap();
+        vfs.commit_edit(tx, &[path]).unwrap();
+        vfs.store.edits().unwrap().is_unflushed(workspace)
+    };
+    assert!(marks(&main_ws()));
+    assert!(!marks(&WorkspaceName::new("other").unwrap()));
 }
 
 #[tokio::test]
@@ -326,7 +371,7 @@ async fn a_capture_covers_what_came_before_it() {
         (found.files, found.bytes)
     };
     assert_eq!(counted(&vfs), (2, 100));
-    let captured = vfs.begin_capture(&main_ws()).unwrap().until_ns;
+    let captured = vfs.begin_capture(&main_ws(), false).unwrap().until_ns;
     assert!(!vfs.is_edited_since_capture(&main_ws()).unwrap());
     assert!(vfs.store.edits().unwrap().is_unflushed(&main_ws()));
     apply(&vfs, Op::Write("ws/main/b", 0, 2, 7)).await;
@@ -348,7 +393,7 @@ async fn a_capture_covers_what_came_before_it() {
         "only what changed since the capture is left"
     );
     assert!(vfs.store.edits().unwrap().is_unflushed(&main_ws()));
-    confirm(vfs.begin_capture(&main_ws()).unwrap().until_ns);
+    confirm(vfs.begin_capture(&main_ws(), false).unwrap().until_ns);
     assert_eq!(counted(&vfs), (0, 0));
 
     // A new name or mode is an edit without unflushed content.
@@ -369,7 +414,7 @@ async fn content_that_enters_a_workspace_is_unflushed_there() {
     ] {
         apply(&vfs, op).await;
     }
-    let captured = vfs.begin_capture(&main_ws()).unwrap().until_ns;
+    let captured = vfs.begin_capture(&main_ws(), false).unwrap().until_ns;
     let mut tx = vfs.store.begin(Room::Free).unwrap();
     tx.update_edits(|edits| {
         edits.confirm(&main_ws(), captured);
@@ -408,7 +453,7 @@ async fn loading_a_file_for_a_write_that_is_refused_is_no_edit() {
 fn confirm_all(vfs: &SpaceVfs, workspaces: &[WorkspaceName]) {
     let captured = workspaces
         .iter()
-        .map(|ws| vfs.begin_capture(ws).unwrap().until_ns);
+        .map(|ws| vfs.begin_capture(ws, false).unwrap().until_ns);
     let captured: Vec<u64> = captured.collect();
     let mut tx = vfs.store.begin(Room::Free).unwrap();
     tx.update_edits(|edits| {

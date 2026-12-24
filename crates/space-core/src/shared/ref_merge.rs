@@ -41,6 +41,11 @@ impl Ancestry {
     pub fn insert(&mut self, question: AncestryQuestion, is_ancestor: bool) {
         self.0.insert(question, is_ancestor);
     }
+
+    /// The answer to a question, if it is known.
+    pub(super) fn get(&self, question: AncestryQuestion) -> Option<bool> {
+        self.0.get(&question).copied()
+    }
 }
 
 /// A commit of a diverged ref that this host has published under another name.
@@ -224,7 +229,7 @@ impl<'a> Pass<'a> {
             ancestor,
             descendant,
         };
-        let known = self.input.ancestry.0.get(&question).copied();
+        let known = self.input.ancestry.get(question);
         known.unwrap_or_else(|| {
             self.open.borrow_mut().insert(question);
             false
@@ -575,7 +580,7 @@ impl<'a> Pass<'a> {
 }
 
 /// Directory for copies of `name`, and the part of the name that says what is copied.
-fn copy_place(name: &RefName) -> (&'static str, &str) {
+pub(super) fn copy_place(name: &RefName) -> (&'static str, &str) {
     let text = name.as_str();
     for dir in [COPIES_OF_BRANCHES, COPIES_OF_OTHERS] {
         // A copy of a copy stays beside it.
@@ -594,7 +599,7 @@ fn copy_place(name: &RefName) -> (&'static str, &str) {
 
 /// The name of a copy. If Git could not keep it as a file, it is shortened, and if it is too long as
 /// a whole, a digest stands for the name.
-fn copy_ref(dir: &str, tail: &str, suffix: &str) -> RefName {
+pub(super) fn copy_ref(dir: &str, tail: &str, suffix: &str) -> RefName {
     let (dirs, last) = tail
         .rsplit_once('/')
         .map_or(("", tail), |(dirs, last)| (dirs, last));

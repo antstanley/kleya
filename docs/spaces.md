@@ -157,7 +157,7 @@ Inside a mounted Space (for example `~/space/work/`), every path routes determin
 | Path | Consistency slice | Behavior |
 |---|---|---|
 | `repo/.git/objects/`, `repo/.jj/repo/{store,op_store,index}/`, `artifacts/` | **Slice 1 — Union-CAS** | Append-only content-addressed objects (FastCDC 16–256 KiB chunks, 64 KiB average, bundled into 8–16 MiB `.spack` packlets, files up to 1 KiB inline). `artifacts/` is publish-once and read-only once committed. |
-| `repo/.git/refs/`, `repo/.git/packed-refs`, `repo/.jj/repo/op_heads/`, `shared/`, `repo/.git/kleya-space/allowed_signers` | **Slice 2 — Coordinated** | Strongly coordinated metadata. Git `.lock` creation under `repo/.git/refs/` or `packed-refs.lock` acquires `refs/git_lock.sealed` (15s TTL). Files in `shared/claims/` are [claims](#claiming-tasks-in-sharedclaims), which the bucket decides for all hosts. The rest of `shared/` refuses to create exclusively, rename and remove while offline. `allowed_signers` is a virtual read-only OpenSSH signers file. |
+| `repo/.git/refs/`, `repo/.git/packed-refs`, `repo/.jj/repo/op_heads/`, `shared/`, `repo/.git/kleya-space/allowed_signers` | **Slice 2 — Coordinated** | Strongly coordinated metadata. Each host has its own refs, which other hosts see [below the name of its workspace](#commits-of-other-hosts). Files in `shared/claims/` are [claims](#claiming-tasks-in-sharedclaims), which the bucket decides for all hosts. The rest of `shared/` refuses to create exclusively, rename and remove while offline. `allowed_signers` is a virtual read-only OpenSSH signers file. |
 | `ws/<ws>/...`, `repo/.git/worktrees/<ws>/...` | **Slice 3 — Leased workspace** | Single-writer checkout governed by an exclusive `WorkspaceLease` with monotonically increasing `epoch`. Edits are [stored in the bucket](#when-edits-are-stored) in the background, as encrypted snapshots and `.spack` uploads. |
 | `.spaceignore` matches inside `ws/<ws>/` | **Slice 4 — Local scratch** | Strictly host-local NVMe storage; never uploaded to S3 or replicated to peers. (Top-level paths outside `repo/`, `ws/`, `artifacts/`, and `shared/` are read-only.) |
 
@@ -206,6 +206,30 @@ kleya space ws release work agent-1
 # Explicitly take over a lease held by a dead or disconnected host (bumps epoch)
 kleya space ws attach work agent-1 --takeover
 ```
+
+### Commits of other hosts
+
+What you commit in a workspace on one host appears in the repository of every other host that has the Space mounted, without a push or fetch. Look for it below the name of the workspace:
+
+```bash
+git branch -r --list 'space/*'
+#   space/agent-1/feature    the branch `feature` of the host that holds `agent-1`
+#   space/agent-1/head       the commit that `agent-1` is at, with or without a branch
+git log space/agent-1/head
+git merge space/agent-1/feature
+```
+
+With `jj`, run `jj git import` first. The bookmarks are then `agent-1/feature@space` and `agent-1/head@space`.
+
+- **It usually takes less than a minute.** The commit is stored with the next [flush of the workspace](#when-edits-are-stored), at the latest after about 30 seconds. Other hosts hear of it at once if they are connected, and otherwise look every 30 seconds. Large objects take as long as they need to download.
+- **A host needs a workspace to share its commits.** One that has the Space mounted without a workspace sees the commits of others. Its own go out with the next workspace that it attaches.
+- **Nobody moves your branches.** Hosts do not merge by themselves. `main` on your host is yours until you change it.
+- **Artifacts** of other hosts are in `artifacts/.ws/<ws>/`, which is read-only.
+- **Some things stay on their host:** tags, stashes, hooks, Git settings such as remotes, and everything in `shared/`. A branch named `head` stays too. `kleya space status` names them after `local_only=`.
+
+**When another host attaches the workspace**, it goes on where the last one stopped: with the files, the branch, what was staged, an unfinished rebase, and the history of `jj operation log`. If both hosts have changed a branch differently, yours stays and the other one is kept as `space-diverged/<branch>-<host>`. An artifact with other content becomes `<name>.conflict-<host>`. `kleya space status` lists both until you delete them. If the operations of `jj` on both hosts exclude each other, yours stay. Then make a new `jj` workspace from `space/<ws>/head`.
+
+This needs Git 2.48 or newer, and `jj` 0.39.0 or newer if you use `jj`, installed where `kleya-spaced` runs. A repository with SHA-256 objects or the `reftable` format, and a partial or shallow clone, stay on their host. `status` says why.
 
 ### When edits are stored
 
@@ -598,9 +622,9 @@ Edits are [stored in the bucket](#when-edits-are-stored) soon after you make the
 
 `kleya space status work` shows each workspace as `clean`, `pending`, `flushing`, `failing`, `paused`, `fenced` or `suspended`, with the number and size of files that are not stored. Without a running daemon it says whether a store is kept and whether that may have edits that are stored nowhere else.
 
-**`repo/`, `artifacts/` and `shared/` are never uploaded, except [`shared/claims/`](#claiming-tasks-in-sharedclaims).** Only the files of workspaces are. Commits therefore exist only on the host where you made them until you push them to a Git remote. If you have written to one of these directories, the local store is kept after every unmount, `status` lists them as `unpublished`, and `ws release` warns about `repo/`. `kleya terminate` names them, because they are lost with the Node.
+**Commits and artifacts are stored with a workspace.** Commits, branches and files in `artifacts/` go to the bucket with the next flush of a workspace that the host holds, and [other hosts see them](#commits-of-other-hosts). `shared/` is never uploaded, except [`shared/claims/`](#claiming-tasks-in-sharedclaims), and tags, stashes and Git settings are not either. A host that holds no workspace uploads nothing. If something is on this host only, the local store is kept after every unmount, `status` lists the directory as `unpublished`, and `ws release` warns about `repo/`. `kleya terminate` names it, because it is lost with the Node.
 
-**To delete a store**, run `kleya space unmount work --discard`. It stores what it can, says what would be lost and asks. It deletes the quarantine and the local commits in `repo/` as well, so rescue and push them first. Apart from terminating a Node, nothing else deletes edits that are stored nowhere else.
+**To delete a store**, run `kleya space unmount work --discard`. It stores what it can, says what would be lost and asks. It deletes the quarantine and whatever else is on this host only, so rescue that first. Apart from terminating a Node, nothing else deletes edits that are stored nowhere else.
 
 **After a power failure**, or a crash of the operating system, everything is there that a program has synced with `fsync`, as `git` and `jj` do, and every file that was created, renamed or removed. What was written last without a sync can be lost, as on a local disk. The same is true if `kleya-spaced` crashes or is killed. Each of these waits for the disk, so work that creates very many small files, such as the checkout of a large repository, depends on how fast the disk syncs. If the disk reports an error while Kleya syncs, writes to the Space fail until you [mount it again](troubleshooting.md#every-write-to-a-space-fails-with-inputoutput-error).
 

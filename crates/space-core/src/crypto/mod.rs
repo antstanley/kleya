@@ -43,5 +43,5 @@ pub use records::{
     verify_commit_attestation, verify_commit_signing_cert, verify_git_ref_lock,
     verify_git_refs_header, verify_key_check_tag, verify_op_head_record, verify_peer_presence,
     verify_quarantine_record, verify_slice_root, verify_snapshot_header, verify_space_grant,
-    verify_space_manifest, verify_workspace_lease,
+    verify_space_manifest, verify_workspace_lease, SnapshotRoots,
 };

@@ -147,7 +147,8 @@ pub const CLAIM_RETENTION_SECONDS: u64 = 2_592_000;
 /// Age from which a claim record is replaced only under `refs/git_lock.sealed`, in seconds
 /// (29 days).
 pub const CLAIM_REUSE_LOCK_SECONDS: u64 = 2_505_600;
-/// Interval at which a host looks for changes that others have made to shared data, in seconds.
+/// Interval at which a host looks in the store for claims and for what other hosts contribute, in
+/// seconds.
 pub const SHARED_POLL_SECONDS: u64 = 30;
 /// Packlet headers that `kleya space gc` or `kleya space recover` reads at the same time.
 pub const RECOVER_READS_MAX: usize = 32;
@@ -167,6 +168,21 @@ pub const FILE_NAME_BYTES_MAX: usize = 255;
 pub const REF_COMPONENT_BYTES_MAX: usize = 250;
 /// Longest full name of a shared Git ref in bytes.
 pub const REF_NAME_BYTES_MAX: usize = 1_024;
+/// Most that Git or `jj` may print when `kleya-spaced` asks it about a repository (256 MiB). The
+/// names of the objects in a repository of six million objects fit into it.
+pub const REPO_TOOL_OUTPUT_BYTES_MAX: usize = 268_435_456;
+/// Largest contributed Git object that is held in memory while it is checked, in bytes (10 MiB). A
+/// larger one is written piece by piece, after the others.
+pub const CONTRIBUTED_OBJECT_MEMORY_BYTES: u64 = 10_485_760;
+/// Largest file of a repository that `kleya-spaced` reads as a whole, like the index of a pack or
+/// of a worktree, in bytes (256 MiB).
+pub const REPO_FILE_BYTES_MAX: usize = 268_435_456;
+/// Names that the status lists of what a contribution leaves out, at most.
+pub const LEFT_OUT_NAMES_MAX: usize = 256;
+/// Files and directories in a part of a snapshot's `linked_tree` that is read, at most.
+pub const LINKED_FILES_MAX: usize = 1_000_000;
+/// Directory levels in such a part.
+pub const LINKED_DEPTH_MAX: usize = 64;
 /// Largest list of a repository's refs, in the format of `packed-refs`, in bytes (64 MiB).
 pub const SHARED_REFS_BYTES_MAX: usize = 67_108_864;
 /// Maximum number of lost files listed by one `kleya space recover --ws`.
@@ -465,6 +481,8 @@ const _: () = assert!(SNAPSHOT_DEBOUNCE_MS < FLUSH_INTERVAL_MIN_SECONDS * 1_000)
 const _: () = assert!(FLUSH_INTERVAL_MIN_SECONDS < FLUSH_DELAY_MAX_SECONDS);
 const _: () = assert!(FLUSH_DELAY_MAX_SECONDS < FLUSH_INTERVAL_MAX_SECONDS);
 const _: () = assert!(FLUSH_INTERVAL_MAX_SECONDS < FLUSH_COMMIT_SECONDS_MAX);
+const _: () = assert!(SHARED_REFS_BYTES_MAX <= REPO_FILE_BYTES_MAX);
+const _: () = assert!(CONTRIBUTED_OBJECT_MEMORY_BYTES >= LOCAL_EXTENT_BYTES as u64);
 const _: () = assert!(FLUSH_RETRY_MAX_SECONDS < FLUSH_INTERVAL_MAX_SECONDS);
 const _: () = assert!(PACKLET_HEADER_DECOMPRESSED_BYTES_MAX < PACKLET_MAX_BYTES);
 const _: () = assert!(PACKLET_HEADER_DECOMPRESSED_BYTES_MAX < SNAPSHOT_DECOMPRESSED_BYTES_MAX);

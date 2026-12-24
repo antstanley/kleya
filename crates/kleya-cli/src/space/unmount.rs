@@ -66,6 +66,7 @@ impl Kept {
         self.durability.as_ref().is_none_or(|status| {
             let areas = &status.unpublished_areas;
             status.unflushed().next().is_none()
+                && !status.shared.is_pending()
                 && !areas.is_empty()
                 && !areas.contains(&UnpublishedArea::Quarantine)
         })
@@ -244,7 +245,7 @@ fn discard_question(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use space_core::model::{SpaceId, WorkspaceFlushState, WorkspaceName};
+    use space_core::model::{SharedPublicationStatus, SpaceId, WorkspaceFlushState, WorkspaceName};
 
     fn workspace(state: WorkspaceFlushState, files: u64) -> WorkspaceDurability {
         WorkspaceDurability {
@@ -264,6 +265,7 @@ mod tests {
         DurabilityStatus {
             workspaces,
             unpublished_areas,
+            shared: SharedPublicationStatus::default(),
         }
     }
 

@@ -28,20 +28,39 @@ struct WorkspaceEdits {
     stored_until_ns: u64,
 }
 
-/// Which workspaces have unflushed edits, and which areas clients have written to that are never
-/// uploaded.
+/// A snapshot that was begun, which has every change of the shared areas made until then.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct AreaCapture {
+    workspace: WorkspaceName,
+    captured_ns: u64,
+}
+
+/// Which workspaces and areas have changes that no confirmed snapshot contains.
+///
+/// A shared area is captured with one workspace, and its changes go the same way as those of a
+/// workspace: `None` below is `Edited`, and `Some` is `Captured`. An area that is not listed is
+/// `Clean`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct EditLedger {
     workspaces: BTreeMap<WorkspaceName, WorkspaceEdits>,
-    unpublished: BTreeSet<UnpublishedArea>,
+    areas: BTreeMap<UnpublishedArea, Option<AreaCapture>>,
+    /// The workspace whose confirmed snapshot holds the shared areas, if there is one.
+    contributor: Option<WorkspaceName>,
+    /// What that snapshot leaves out of the repository, by name.
+    left_out: BTreeSet<String>,
+    /// Workspaces whose confirmed snapshot has not the contribution that it should have.
+    behind: BTreeSet<WorkspaceName>,
 }
+
+/// Areas that a snapshot of a workspace holds.
+const CONTRIBUTED: [UnpublishedArea; 2] = [UnpublishedArea::Repo, UnpublishedArea::Artifacts];
 
 /// What a change by a client has to mark.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub enum EditMark {
     /// An edit in the part of a workspace that its snapshots contain.
     Workspace(WorkspaceName),
-    /// A change in an area that stays on this host.
+    /// A change in an area that is not part of a workspace.
     Area(UnpublishedArea),
 }
 
@@ -49,7 +68,7 @@ impl EditLedger {
     /// Note a change by a client, and return whether that changes any mark.
     pub fn mark(&mut self, mark: &EditMark) -> bool {
         match mark {
-            EditMark::Area(area) => self.unpublished.insert(*area),
+            EditMark::Area(area) => self.areas.insert(*area, None) != Some(None),
             EditMark::Workspace(workspace) => {
                 let never_flushed = WorkspaceEdits {
                     state: EditState::Clean,
@@ -91,7 +110,94 @@ impl EditLedger {
 
     /// Forget a workspace whose tree is no longer this host's own.
     pub fn forget(&mut self, workspace: &WorkspaceName) -> bool {
-        self.workspaces.remove(workspace).is_some()
+        let was_behind = self.behind.remove(workspace);
+        self.give_areas_back(workspace) | self.workspaces.remove(workspace).is_some() | was_behind
+    }
+
+    /// Note that the snapshot of `workspace` begun at `captured_ns` has every change of the
+    /// shared areas until then.
+    pub fn capture_areas(&mut self, workspace: &WorkspaceName, captured_ns: u64) {
+        for area in CONTRIBUTED {
+            if let Some(captured) = self.areas.get_mut(&area) {
+                *captured = Some(AreaCapture {
+                    workspace: workspace.clone(),
+                    captured_ns,
+                });
+            }
+        }
+    }
+
+    /// Note that the last snapshot of `workspace` does not have the shared areas after all, and
+    /// return whether that changes a mark.
+    pub fn give_areas_back(&mut self, workspace: &WorkspaceName) -> bool {
+        let mut has_changed = false;
+        for captured in self.areas.values_mut() {
+            let is_its = |captured: &mut AreaCapture| captured.workspace == *workspace;
+            has_changed |= captured.take_if(is_its).is_some();
+        }
+        has_changed
+    }
+
+    /// Note that the snapshot of `workspace` begun at `captured_ns` is stored for good, and holds
+    /// the shared areas except for what `left_out` names.
+    pub fn confirm_areas(
+        &mut self,
+        workspace: &WorkspaceName,
+        captured_ns: u64,
+        left_out: BTreeSet<String>,
+    ) {
+        let stored = Some(AreaCapture {
+            workspace: workspace.clone(),
+            captured_ns,
+        });
+        self.areas.retain(|_, captured| *captured != stored);
+        // The branches that the snapshots of another workspace still have are outdated from now on.
+        let before = self.contributor.replace(workspace.clone());
+        self.behind
+            .extend(before.filter(|before| before != workspace));
+        self.left_out = left_out;
+    }
+
+    /// The workspace whose last confirmed snapshot holds the shared areas.
+    #[must_use]
+    pub const fn contributor(&self) -> Option<&WorkspaceName> {
+        self.contributor.as_ref()
+    }
+
+    /// Note whether the confirmed snapshot of `workspace` lacks something that it should
+    /// contribute.
+    pub fn set_behind(&mut self, workspace: &WorkspaceName, is_behind: bool) {
+        if is_behind {
+            self.behind.insert(workspace.clone());
+        } else {
+            self.behind.remove(workspace);
+        }
+    }
+
+    /// Whether the confirmed snapshot of `workspace` lacks something that it should contribute.
+    #[must_use]
+    pub fn is_behind(&self, workspace: &WorkspaceName) -> bool {
+        self.behind.contains(workspace)
+    }
+
+    /// Whether a snapshot of `workspace` would contribute more than its last one, or if it carries
+    /// the shared areas from now on, because it `is_contributor`.
+    #[must_use]
+    pub fn wants_contribution(&self, workspace: &WorkspaceName, is_contributor: bool) -> bool {
+        let is_new = self.contributor.as_ref().is_some_and(|it| it != workspace);
+        self.behind.contains(workspace) || is_contributor && (is_new || self.has_uncontributed())
+    }
+
+    /// Whether a snapshot can take up changes of the shared areas.
+    #[must_use]
+    pub fn has_uncontributed(&self) -> bool {
+        CONTRIBUTED.iter().any(|area| self.areas.contains_key(area))
+    }
+
+    /// Names of what stays on this host although its area is contributed.
+    #[must_use]
+    pub const fn left_out(&self) -> &BTreeSet<String> {
+        &self.left_out
     }
 
     /// State of a workspace. One that was never marked is clean.
@@ -133,10 +239,14 @@ impl EditLedger {
             .map(|(workspace, _)| workspace)
     }
 
-    /// Areas with changes that stay on this host.
+    /// Areas with something that is on this host only.
     #[must_use]
-    pub const fn unpublished(&self) -> &BTreeSet<UnpublishedArea> {
-        &self.unpublished
+    pub fn unpublished(&self) -> BTreeSet<UnpublishedArea> {
+        let mut areas: BTreeSet<UnpublishedArea> = self.areas.keys().copied().collect();
+        if !self.left_out.is_empty() {
+            areas.insert(UnpublishedArea::Repo);
+        }
+        areas
     }
 }
 
@@ -191,6 +301,33 @@ mod tests {
     }
 
     #[test]
+    fn a_new_contributor_takes_over_the_areas() {
+        let [one, two] = ["one", "two"].map(|name| WorkspaceName::new(name).unwrap());
+        let mut ledger = EditLedger::default();
+        assert!(
+            !ledger.wants_contribution(&one, true),
+            "there is nothing yet"
+        );
+        ledger.mark(&EditMark::Area(UnpublishedArea::Repo));
+        assert!(ledger.wants_contribution(&two, true) && !ledger.wants_contribution(&two, false));
+        ledger.capture_areas(&two, 1);
+        ledger.confirm_areas(&two, 1, BTreeSet::new());
+        assert!(!ledger.wants_contribution(&two, true));
+        // Nothing has changed, but the branches have to be in the snapshot of the first workspace.
+        assert!(ledger.wants_contribution(&one, true));
+        ledger.confirm_areas(&one, 2, BTreeSet::new());
+        assert!(!ledger.wants_contribution(&one, true));
+        assert!(
+            ledger.wants_contribution(&two, false),
+            "it has outdated ones"
+        );
+        ledger.set_behind(&two, false);
+        assert!(!ledger.wants_contribution(&two, false));
+        ledger.set_behind(&two, true);
+        assert!(ledger.forget(&two) && !ledger.wants_contribution(&two, false));
+    }
+
+    #[test]
     fn a_confirmed_capture_does_not_cover_later_edits() {
         let mut ledger = EditLedger::default();
         assert_eq!(ledger.state(&ws()), Clean);
@@ -206,6 +343,71 @@ mod tests {
         assert_eq!(ledger.state(&ws()), Clean);
         assert!(!ledger.capture(&ws()));
         assert!(ledger.forget(&ws()) && !ledger.forget(&ws()));
+    }
+
+    /// Every order of eight events on an area that two workspaces take turns to store.
+    #[test]
+    fn no_order_of_events_loses_a_change_of_an_area() {
+        const EVENTS: u32 = 7;
+        let names = ["one", "two"].map(|name| WorkspaceName::new(name).unwrap());
+        for order in 0..7_u32.pow(EVENTS) {
+            let mut ledger = EditLedger::default();
+            // Number of the last change, of the last one stored, and of the last one that each
+            // workspace has captured, with the time of that.
+            let (mut changed, mut stored, mut captured) = (0, 0, [(0, 0); 2]);
+            let mut rest = order;
+            for at in 1..=EVENTS {
+                let (event, which) = (rest % 7, (rest % 7 % 2) as usize);
+                let name = &names[which];
+                match event {
+                    0 => {
+                        ledger.mark(&EditMark::Area(UnpublishedArea::Repo));
+                        changed = at;
+                    }
+                    1 | 2 => {
+                        ledger.capture_areas(name, u64::from(at));
+                        captured[which] = (changed, u64::from(at));
+                    }
+                    3 | 4 => {
+                        let (has, captured_ns) = captured[which];
+                        ledger.confirm_areas(name, captured_ns, BTreeSet::new());
+                        stored = stored.max(has);
+                        assert_eq!(ledger.contributor(), Some(name));
+                    }
+                    _ => {
+                        ledger.forget(name);
+                    }
+                }
+                rest /= 7;
+                let is_clean = ledger.unpublished().is_empty();
+                assert!(!is_clean || changed == stored, "{order}");
+                assert_eq!(ledger.has_uncontributed(), !is_clean);
+            }
+        }
+    }
+
+    #[test]
+    fn what_is_left_out_and_what_is_never_contributed_stays_unpublished() {
+        let (repo, shared) = (UnpublishedArea::Repo, UnpublishedArea::Shared);
+        let mut ledger = EditLedger::default();
+        for area in [repo, shared, UnpublishedArea::Artifacts] {
+            assert!(ledger.mark(&EditMark::Area(area)));
+        }
+        ledger.capture_areas(&ws(), 5);
+        let left_out = BTreeSet::from(["refs/stash".to_owned()]);
+        ledger.confirm_areas(&ws(), 5, left_out.clone());
+        assert_eq!(ledger.unpublished(), BTreeSet::from([repo, shared]));
+        assert_eq!(ledger.left_out(), &left_out);
+        assert!(!ledger.has_uncontributed());
+        ledger.confirm_areas(&ws(), 5, BTreeSet::new());
+        assert_eq!(ledger.unpublished(), BTreeSet::from([shared]));
+
+        // A snapshot that turned out to lack the areas leaves them as they were.
+        assert!(ledger.mark(&EditMark::Area(repo)));
+        ledger.capture_areas(&ws(), 7);
+        assert!(ledger.give_areas_back(&ws()) && !ledger.give_areas_back(&ws()));
+        ledger.confirm_areas(&ws(), 7, BTreeSet::new());
+        assert!(ledger.has_uncontributed());
     }
 
     #[test]

@@ -280,6 +280,7 @@ impl Bench {
             os_mounts,
             clock: Arc::clone(&self.lab.clock) as Arc<dyn Clock>,
             flushes_in_background: false,
+            follows_contributions: false,
             heartbeats_on_request: true,
         };
         let daemon = space_daemon::run::start(options, CancellationToken::new()).unwrap();
@@ -385,7 +386,7 @@ async fn edit(host: &Host, files: &[(String, Vec<u8>)], end: Instant) -> Vec<f64
 async fn watch_edits(vfs: Arc<SpaceVfs>, ws: WorkspaceName, seen: Arc<Mutex<Vec<Instant>>>) {
     let mut oldest = None;
     loop {
-        let first = vfs.edit_times(&ws).map(|edits| edits.first);
+        let first = vfs.edit_times(&ws, false).map(|edits| edits.first);
         if oldest.is_some() && first != oldest {
             seen.lock().unwrap().extend(oldest);
         }

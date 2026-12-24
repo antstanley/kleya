@@ -7,6 +7,7 @@ use crate::{
 };
 use space_core::{
     model::{UnpublishedArea, WorkspaceName},
+    shared::{classify_repo_path, RefClass, RefName, RepoPath},
     slices::{route_path, SliceRoute, SpaceIgnore},
     Result, SpaceError,
 };
@@ -24,12 +25,12 @@ pub struct UnflushedContent {
     pub bytes: u64,
 }
 
-/// What a change at a path has to mark. Virtual and read-only paths, and host-local scratch,
-/// mark nothing.
+/// What a change at a path has to mark. Virtual and read-only paths, and what stays on this host
+/// by design, mark nothing.
 fn edit_mark(rel_path: &str, ignore: &SpaceIgnore) -> Option<EditMark> {
-    let top = rel_path.split('/').next().unwrap_or("");
+    let (top, rest) = rel_path.split_once('/').unwrap_or((rel_path, ""));
     match top {
-        "repo" => Some(EditMark::Area(UnpublishedArea::Repo)),
+        "repo" => repo_mark(rest),
         "artifacts" => Some(EditMark::Area(UnpublishedArea::Artifacts)),
         "shared" => Some(EditMark::Area(UnpublishedArea::Shared)),
         "ws" => match route_path(rel_path, ignore) {
@@ -37,6 +38,23 @@ fn edit_mark(rel_path: &str, ignore: &SpaceIgnore) -> Option<EditMark> {
             _ => None,
         },
         _ => None,
+    }
+}
+
+/// What a change at a path below `repo/` has to mark.
+fn repo_mark(path: &str) -> Option<EditMark> {
+    let area = Some(EditMark::Area(UnpublishedArea::Repo));
+    match classify_repo_path(path) {
+        RepoPath::Worktree { workspace, .. } => Some(EditMark::Workspace(workspace)),
+        RepoPath::Pointer => None,
+        RepoPath::HostLocal => {
+            // A ref that stays here, like a stash, is work that exists nowhere else.
+            let name = path.strip_prefix(".git/").map(RefName::new);
+            let name = name.and_then(Result::ok);
+            let is_own = name.is_some_and(|name| name.class() != RefClass::Managed);
+            area.filter(|_| is_own)
+        }
+        _ => area,
     }
 }
 
@@ -71,7 +89,9 @@ impl SpaceVfs {
         let ignore = self.current_ignore();
         let marks: BTreeSet<EditMark> = rel_paths
             .iter()
+            .filter(|path| !self.is_foreign_pack(path.as_ref()))
             .filter_map(|path| edit_mark(path.as_ref(), &ignore))
+            .filter(|mark| self.is_made_here(mark))
             .collect();
         if !marks.is_empty() {
             tx.update_edits(|edits| {
@@ -82,6 +102,25 @@ impl SpaceVfs {
         tx.commit_unsynced()?;
         self.edit_clock.note(&marks);
         Ok(())
+    }
+
+    /// Whether a mark is to be set at all. Git tidies the worktrees of workspaces that other hosts
+    /// hold, and this one has nothing to store of them.
+    fn is_made_here(&self, mark: &EditMark) -> bool {
+        match mark {
+            EditMark::Workspace(workspace) => {
+                let held = self.active_leases.read();
+                held.unwrap_or_else(PoisonError::into_inner)
+                    .contains(workspace)
+            }
+            EditMark::Area(_) => true,
+        }
+    }
+
+    /// Whether a path is that of a Git pack which the daemon has taken from another host.
+    fn is_foreign_pack(&self, rel_path: &str) -> bool {
+        let path = rel_path.strip_prefix("repo/").map(classify_repo_path);
+        matches!(path, Some(RepoPath::GitPack { id, .. }) if self.is_expected_pack(&id))
     }
 
     /// Count the content of a file or tree as changed if it was renamed into a workspace from

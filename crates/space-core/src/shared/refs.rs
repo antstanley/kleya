@@ -22,6 +22,11 @@ pub(super) const COPIES_OF_BRANCHES: &str = "refs/heads/space-diverged";
 pub(super) const COPIES_OF_OTHERS: &str = "refs/space-diverged";
 pub(super) const BRANCHES: &str = "refs/heads/";
 
+/// Length of a Git object name.
+pub(super) const OID_BYTES: usize = GIT_OID_HEX_LEN / 2;
+/// Symbolic refs in a row that Git follows.
+const SYMBOLIC_REFS_MAX: usize = 5;
+
 fn invalid(kind: &'static str, reason: impl Into<String>) -> SpaceError {
     SpaceError::InvalidIdentifier {
         kind,
@@ -36,21 +41,26 @@ pub(super) fn is_lock(path: &str) -> bool {
 
 /// SHA-1 name of a Git object.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct Oid([u8; GIT_OID_HEX_LEN / 2]);
+pub struct Oid([u8; OID_BYTES]);
 
 impl Oid {
+    /// Take the bytes of a name. All zeros, the name of no object, are refused.
+    pub fn from_bytes(bytes: [u8; OID_BYTES]) -> Result<Self> {
+        if bytes == [0; OID_BYTES] {
+            return Err(invalid("Oid", "must not be all zeros"));
+        }
+        Ok(Self(bytes))
+    }
+
     /// Parse 40 lowercase hex digits. The name of no object, all zeros, is refused.
     pub fn new(hex_digits: &str) -> Result<Self> {
         let refused = || invalid("Oid", "must be 40 lowercase hex digits and not all zeros");
         if hex_digits.bytes().any(|b| b.is_ascii_uppercase()) {
             return Err(refused());
         }
-        let mut bytes = [0; GIT_OID_HEX_LEN / 2];
+        let mut bytes = [0; OID_BYTES];
         hex::decode_to_slice(hex_digits, &mut bytes).map_err(|_| refused())?;
-        if bytes == [0; GIT_OID_HEX_LEN / 2] {
-            return Err(refused());
-        }
-        Ok(Self(bytes))
+        Self::from_bytes(bytes).map_err(|_| refused())
     }
 }
 
@@ -185,7 +195,9 @@ impl RefValue {
         }
     }
 
-    fn from_file(content: &[u8]) -> Option<Self> {
+    /// Read a ref from the content of its file. Returns `None` if it holds no valid ref.
+    #[must_use]
+    pub fn from_file(content: &[u8]) -> Option<Self> {
         let text = std::str::from_utf8(content).ok()?.trim_end();
         match text.strip_prefix("ref:") {
             Some(target) => RefName::new(target.trim_start()).ok().map(Self::Symbolic),
@@ -214,6 +226,19 @@ serde_as_text!(RefName, |text: &str| RefName::new(text));
 
 /// Refs by their full name.
 pub type RefMap = BTreeMap<RefName, RefValue>;
+
+/// The object to which a ref leads. A ref that leads back to itself has none.
+#[must_use]
+pub fn resolve(refs: &RefMap, value: &RefValue) -> Option<Oid> {
+    let mut value = value;
+    for _ in 0..=SYMBOLIC_REFS_MAX {
+        match value {
+            RefValue::Oid(oid) => return Some(*oid),
+            RefValue::Symbolic(name) => value = refs.get(name)?,
+        }
+    }
+    None
+}
 
 /// Whether Git cannot keep `name` beside the refs in `map`, as `feat` beside `feat/x`.
 pub(super) fn clashes<V>(map: &BTreeMap<RefName, V>, name: &str) -> bool {

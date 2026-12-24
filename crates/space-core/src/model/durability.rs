@@ -133,6 +133,85 @@ impl WorkspaceDurability {
     }
 }
 
+/// Whether what this host has changed in the shared areas is stored.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum SharedPublicationState {
+    /// Everything that this host can publish is stored.
+    #[default]
+    Clean,
+    /// There are changes that are not stored yet.
+    Pending,
+    /// They are being stored.
+    Publishing,
+    /// The last attempt to store them failed.
+    Failing,
+}
+
+impl std::fmt::Display for SharedPublicationState {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Clean => "clean",
+            Self::Pending => "pending",
+            Self::Publishing => "publishing",
+            Self::Failing => "failing",
+        })
+    }
+}
+
+/// How other hosts see what this one changes in the shared areas.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum SharedPublicationScope {
+    /// Below the name of the workspace whose snapshots have it.
+    #[default]
+    Contribution,
+}
+
+/// What is known about the shared areas on this host.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SharedPublicationStatus {
+    /// Where the changes of this host are.
+    pub state: SharedPublicationState,
+    /// How other hosts see them.
+    pub scope: SharedPublicationScope,
+    /// When this host last stored its changes, in Unix seconds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_published_at: Option<u64>,
+    /// When this host last looked for changes of others and had applied all that it could.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_applied_at: Option<u64>,
+    /// Why something is not stored, or a change of another host not applied.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_error: Option<String>,
+    /// Copies of branches that came with a workspace, and of which this host had another value.
+    pub diverged_refs: Vec<String>,
+    /// Copies of files that came with a workspace, and of which this host had another version.
+    pub conflict_paths: Vec<String>,
+    /// Refs, settings and other parts of the repository that stay on this host.
+    pub unpublished: Vec<String>,
+}
+
+impl SharedPublicationStatus {
+    /// Whether changes exist on this host only that it is about to store.
+    #[must_use]
+    pub const fn is_pending(&self) -> bool {
+        !matches!(self.state, SharedPublicationState::Clean)
+    }
+
+    fn is_valid(&self) -> bool {
+        let is_list = |names: &Vec<String>| {
+            let distinct: std::collections::BTreeSet<&String> = names.iter().collect();
+            distinct.len() == names.len() && !names.iter().any(String::is_empty)
+        };
+        self.last_error.as_deref() != Some("")
+            && [&self.diverged_refs, &self.conflict_paths, &self.unpublished]
+                .into_iter()
+                .all(is_list)
+    }
+}
+
 /// What of a Space exists on this host only.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -141,6 +220,8 @@ pub struct DurabilityStatus {
     pub workspaces: Vec<WorkspaceDurability>,
     /// Areas that clients have written to, and that are not published. Each is listed once.
     pub unpublished_areas: Vec<UnpublishedArea>,
+    /// What has become of changes in the shared areas.
+    pub shared: SharedPublicationStatus,
 }
 
 impl DurabilityStatus {
@@ -155,9 +236,12 @@ impl DurabilityStatus {
         areas.sort_unstable();
         areas.dedup();
         let no_error = |ws: &WorkspaceDurability| ws.last_error.as_deref() == Some("");
-        if areas.len() != self.unpublished_areas.len() || self.workspaces.iter().any(no_error) {
+        if areas.len() != self.unpublished_areas.len()
+            || self.workspaces.iter().any(no_error)
+            || !self.shared.is_valid()
+        {
             return Err(SpaceError::Validation {
-                reason: "durability lists an area twice or has an empty error".into(),
+                reason: "durability lists something twice or has an empty text".into(),
             });
         }
         Ok(())
@@ -375,9 +459,33 @@ mod tests {
         let mut status = DurabilityStatus {
             workspaces: Vec::new(),
             unpublished_areas: vec![UnpublishedArea::Repo, UnpublishedArea::Shared],
+            shared: SharedPublicationStatus::default(),
         };
         status.validate().unwrap();
-        status.unpublished_areas.push(UnpublishedArea::Repo);
+        status.shared.unpublished = vec!["refs/stash".into(), "refs/tags/v1".into()];
+        status.shared.last_error = Some("offline".into());
+        status.validate().unwrap();
+        let mut twice = status.clone();
+        twice.unpublished_areas.push(UnpublishedArea::Repo);
+        assert!(twice.validate().is_err());
+        for name in ["refs/stash", ""] {
+            let mut bad = status.clone();
+            bad.shared.unpublished.push(name.into());
+            assert!(bad.validate().is_err(), "{name:?}");
+        }
+        status.shared.last_error = Some(String::new());
         assert!(status.validate().is_err());
+    }
+
+    #[test]
+    fn only_a_clean_state_has_nothing_to_store() {
+        use SharedPublicationState::{Clean, Failing, Pending, Publishing};
+        for state in [Clean, Pending, Publishing, Failing] {
+            let shared = SharedPublicationStatus {
+                state,
+                ..Default::default()
+            };
+            assert_eq!(shared.is_pending(), state != Clean, "{state}");
+        }
     }
 }

@@ -133,6 +133,7 @@ impl SpaceDaemon {
     /// Unmount a suspended Space and lock its local store.
     async fn finish_suspension(&self, suspended: &mut SuspendedSpace) {
         if let (Some(server), Some(mountpoint)) = (suspended.nfs.take(), &suspended.mountpoint) {
+            self.contributions.in_use.close().await;
             match self.write_back_and_unmount(mountpoint).await {
                 Ok(()) => server.shutdown().await,
                 Err(err) => {
@@ -146,8 +147,10 @@ impl SpaceDaemon {
         }
         if let Some(vfs) = suspended.vfs.take() {
             let (leases, fenced) = (&suspended.leases, &suspended.fenced);
-            let read =
-                Durability::read(&vfs, leases, fenced, |_, _| WorkspaceFlushState::Suspended);
+            let applied = self.contributions.report().clone();
+            let read = Durability::read(&vfs, leases, fenced, &applied, |_, _| {
+                WorkspaceFlushState::Suspended
+            });
             suspended.durability = logged(read);
         }
         if let Err(err) = suspended.local.seal() {
@@ -185,6 +188,8 @@ impl SpaceDaemon {
         let _alone = self.teardown.lock().await;
         if teardown.offline {
             self.flushes.stop().await;
+        } else {
+            self.publish_before_unmount().await;
         }
         let revoked = {
             let mut state = self.state.lock().await;
@@ -271,7 +276,7 @@ impl SpaceDaemon {
         revoked: Option<RevokedServer>,
     ) -> Result<Option<Durability>> {
         assert!(attached.nfs.is_none());
-        let durability = match attached.durability(&BTreeSet::new()) {
+        let durability = match attached.durability(&BTreeSet::new(), &self.contributions.report()) {
             Err(err) if !teardown.accepts_unflushed() => return Err(err),
             read => logged(read),
         };
@@ -320,6 +325,7 @@ impl SpaceDaemon {
         let (Some(server), Some(mountpoint)) = (attached.nfs.take(), &attached.mountpoint) else {
             return Ok(None);
         };
+        self.contributions.in_use.close().await;
         let Err(err) = self.write_back_and_unmount(mountpoint).await else {
             server.shutdown().await;
             attached.sync_watch();
@@ -327,6 +333,7 @@ impl SpaceDaemon {
         };
         if !force {
             attached.nfs = Some(server);
+            self.contributions.begin_mount();
             return Err(err);
         }
         warn!(error = %err, "forcing the unmount");
@@ -415,7 +422,14 @@ impl SpaceDaemon {
         };
         let mut confirmed: Vec<(WorkspaceName, Blake3Digest)> = Vec::new();
         for workspace in workspaces {
-            match self.flush_workspace(&workspace).await {
+            let flushed = match self.flush_workspace(&workspace).await {
+                Ok(snapshot) => {
+                    let contributed = self.check_contributed(&workspace, false).await;
+                    contributed.map(|()| snapshot)
+                }
+                failed => failed,
+            };
+            match flushed {
                 Ok(snapshot) => confirmed.push((workspace, snapshot)),
                 Err(err) => {
                     warn!(%workspace, error = %err, "workspace not flushed");

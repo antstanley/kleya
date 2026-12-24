@@ -84,6 +84,14 @@ When `kleyad` does not start, `kleya` now reports its exit status and how to see
 
 **A workspace now appears in the mount only when it is complete.** `kleya space ws attach` and `kleya space mount --ws` made it visible and writable before its files were loaded. A file written in that time could be deleted without a message, and one written after an attach that had failed was never stored. A program that looked for a file too early, such as an editor or an indexer, could make the kernel report that file as missing for seconds, or until something else changed in its directory, although it was stored. Files of a newly attached workspace are now found as soon as the attach succeeds. Unmount and mount your Spaces again after updating.
 
+**Commits in a Space now reach your other hosts.** They existed only on the host where you made them until you pushed them. Now each host stores its commits, branches, `jj` bookmarks and artifacts with the workspaces it holds, and [every other host shows them](docs/spaces.md#commits-of-other-hosts), usually within a minute.
+
+- `space/<ws>/<branch>` is a branch of the host that holds `<ws>`, and `space/<ws>/head` the commit that the workspace is at. Read and merge them like any remote branch. No host moves a branch of another. Artifacts of other hosts are in `artifacts/.ws/<ws>/`.
+- A workspace that another host attaches goes on with its branch, what was staged, an unfinished rebase and its `jj` operations. It used to come without them.
+- `kleya space ws release` and `kleya space unmount` store the commits too, and fail if they cannot.
+- `kleya space status` shows when commits were last stored and applied, copies of branches that differed, and what stays on the host, such as tags and stashes. `--json` adds `durability.shared`.
+- `jj` 0.39.0 or newer is needed to share `jj` bookmarks and operations.
+
 **`kleya space ws release` no longer loses edits made while it runs.** It now stores what open files still had in the kernel's cache, and makes the workspace read-only before it reads the files. If it fails, you can write again. Files that stay open across a release and a new attach report `Stale file handle`. If another host has taken the workspace, edits made while that is being found out are kept in the [quarantine directory](docs/spaces.md#epoch-fencing-exitcode75--wsquarantine) too. Programs that change a file at several places at once, right after it was attached, no longer undo each other's changes. An attach that fails gives the lease back.
 
 **Breaking change.** `kleya terminate --yes` no longer terminates a Node whose Spaces did not confirm that their edits are stored. It names them and asks, for at most 60 seconds, and exits with status 10 if there is no terminal. Scripts that accept the loss add `--discard-unflushed`. See [`kleya terminate`](docs/cli-reference.md#kleya-terminate).

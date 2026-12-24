@@ -53,7 +53,7 @@ pub use server::{NfsServer, NfsServerHandle};
 pub use storage::{EncryptedLocalStore, Room, StoreTx, SyncStats};
 pub use tasks::beside_tasks;
 pub use vfs::{
-    Capture, EditTimes, FlushedFile, HeldFile, Kept, Reclaimed, RemoteFile, SpaceVfs, Staged,
-    UnflushedContent,
+    Capture, EditTimes, FlushedFile, HeldFile, Kept, NewObject, Reclaimed, RemoteFile,
+    SharedChange, SpaceVfs, Staged, UnflushedContent,
 };
 pub use volume::{is_out_of_space, VolumeSpace};

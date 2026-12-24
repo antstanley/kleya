@@ -218,6 +218,26 @@ impl<'a> WorkspaceLeaseManager<'a> {
         Ok(accepted)
     }
 
+    /// Fetch the lease that is stored at `key`, whatever its workspace is, and judge it like
+    /// [`WorkspaceLeaseManager::fetch`].
+    pub async fn fetch_at(&self, key: &str) -> Result<Option<AcceptedLease>> {
+        let Some(stored) = self.store.get_record(key).await? else {
+            return Ok(None);
+        };
+        let found = self.authority.lease(key, &stored)?;
+        let workspace = found.record().workspace.clone();
+        let mark = self.marks.mark(&workspace)?;
+        match self.authority.check_mark(&workspace, Some(found), mark) {
+            // The mark may be of a lease that was stored after this one was read.
+            Err(SpaceError::LeaseRolledBack { .. }) => self.fetch(&workspace).await,
+            Ok(Some(lease)) => {
+                self.marks.save(&workspace, lease.mark())?;
+                Ok(Some(lease))
+            }
+            other => other,
+        }
+    }
+
     /// Check, before a flush uploads anything, that the stored lease is acceptable and is `held`
     /// or a newer one, and return the lease that the flush is to replace.
     ///

@@ -293,7 +293,6 @@ async fn discard_tries_the_flush_and_deletes_the_store_whatever_comes_of_it() {
         let (t, daemon) = mounted(seed, &node).await;
         t.write(&daemon, "edit.txt", b"1").await;
         write_in(&daemon, "repo/.git/refs/heads", "main", b"here only").await;
-        let before = t.stored_lease().await.1.root_snapshot;
 
         // A program that uses the mount still stops it.
         node.mounts.set_busy(true);
@@ -308,6 +307,9 @@ async fn discard_tries_the_flush_and_deletes_the_store_whatever_comes_of_it() {
         assert_eq!(read(&daemon, "ws/agent-1/edit.txt").await.unwrap(), b"1");
         node.mounts.set_busy(false);
 
+        // The attempt has stored the first edit.
+        let before = t.stored_lease().await.1.root_snapshot;
+        t.write(&daemon, "later.txt", b"2").await;
         t.store.inner.set_offline(outage);
         assert_eq!(kept(send(&daemon, &unmount(how)).await), None);
         assert_eq!(daemon.wait().await.unwrap(), None);

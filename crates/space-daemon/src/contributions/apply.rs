@@ -1,0 +1,694 @@
+//! Shows what another host contributes: objects first, and then the names that lead to them.
+
+use super::{objects::ObjectCheck, tools::RepoTools};
+use crate::snapshot_sync::stage_tree;
+use space_core::{
+    limits::{
+        CONTRIBUTED_OBJECT_MEMORY_BYTES, LOCAL_EXTENT_BYTES, REPO_FILE_BYTES_MAX,
+        SHARED_REFS_BYTES_MAX,
+    },
+    merkle::SnapshotBundle,
+    model::{Blake3Digest, ChunkRef, InodeEntry, InodePayload, WorkspaceName},
+    shared::{
+        contributed_branches, pack_objects, read_refs, shown_refs, Branches, LinkedFiles, Oid,
+        RefName, MANAGED_REMOTE,
+    },
+    vcs::ensure_managed_git_config,
+    Result, SpaceError,
+};
+use space_nfs::{storage::Contributed, NewObject, SharedChange, SpaceVfs, Staged};
+use std::{
+    any::Any,
+    collections::{BTreeMap, BTreeSet},
+    sync::{Arc, Mutex, PoisonError},
+};
+use tokio::{io::AsyncWriteExt as _, task::JoinSet};
+use tracing::warn;
+
+/// Objects that are fetched and checked at the same time.
+const FETCHES_MAX: usize = 8;
+/// Objects that become visible together, at most, so that programs wait for no longer.
+const BATCH_OBJECTS: usize = 128;
+/// Their size.
+const BATCH_BYTES: u64 = CONTRIBUTED_OBJECT_MEMORY_BYTES;
+/// Chunks of a large object that are asked for ahead of the one that is needed.
+const CHUNKS_AHEAD: usize = 8;
+const OBJECT_MODE: u32 = 0o444;
+const FILE_MODE: u32 = 0o644;
+pub(super) const DIR_MODE: u32 = 0o755;
+pub(super) const GIT_DIR: &str = "repo/.git";
+/// The config of a new repository. Git adds what its worktrees need.
+const NEW_CONFIG: &str = "[core]\n\trepositoryformatversion = 0\n\tfilemode = true\n\
+                          \tbare = true\n";
+
+/// Applies contributions to the mounted Space.
+#[derive(Clone)]
+pub struct Applier {
+    pub(super) tools: RepoTools,
+    vfs: Arc<SpaceVfs>,
+    /// Kept by every thread that uses the Space, until it ends.
+    guard: Arc<dyn Any + Send + Sync>,
+}
+
+/// What a contribution says about the repository, once its objects are here.
+#[derive(Default)]
+pub struct Offered {
+    /// The current commit of the workspace.
+    pub head: Option<Oid>,
+    /// Its branches, or `None` if the workspace carries none.
+    pub branches: Option<Branches>,
+    /// Why some of the objects are not here.
+    pub problem: Option<String>,
+}
+
+/// How a file of a snapshot is stored.
+struct Stored {
+    payload: InodePayload,
+    manifest: Option<Vec<ChunkRef>>,
+    size: u64,
+}
+
+impl Stored {
+    fn of(bundle: &SnapshotBundle, entry: &InodeEntry) -> Result<Self> {
+        let manifest = match &entry.payload {
+            InodePayload::Chunked { manifest_blake3 } => {
+                let manifest = bundle.manifests.get(manifest_blake3).cloned();
+                Some(manifest.ok_or_else(|| SpaceError::Validation {
+                    reason: format!("snapshot missing manifest {manifest_blake3}"),
+                })?)
+            }
+            _ => None,
+        };
+        Ok(Self {
+            payload: entry.payload.clone(),
+            manifest,
+            size: entry.size,
+        })
+    }
+
+    fn chunks(&self) -> Vec<Blake3Digest> {
+        match (&self.payload, &self.manifest) {
+            (InodePayload::SingleChunk { blake3 }, _) => vec![*blake3],
+            (_, Some(manifest)) => manifest.iter().map(|chunk| chunk.blake3).collect(),
+            _ => Vec::new(),
+        }
+    }
+}
+
+/// Whether an error is about what was contributed, and not about reaching it.
+const fn is_refusal(error: &SpaceError) -> bool {
+    matches!(
+        error,
+        SpaceError::Validation { .. }
+            | SpaceError::IntegrityMismatch { .. }
+            | SpaceError::PayloadTooLarge { .. }
+    )
+}
+
+impl Applier {
+    /// Tools for a mounted Space.
+    #[must_use]
+    pub const fn new(
+        tools: RepoTools,
+        vfs: Arc<SpaceVfs>,
+        guard: Arc<dyn Any + Send + Sync>,
+    ) -> Self {
+        Self { tools, vfs, guard }
+    }
+
+    /// The Space.
+    #[must_use]
+    pub const fn vfs(&self) -> &Arc<SpaceVfs> {
+        &self.vfs
+    }
+
+    /// Run `work` on a thread that may wait for the disk.
+    pub(super) async fn blocking<T: Send + 'static>(
+        &self,
+        work: impl FnOnce(&SpaceVfs) -> Result<T> + Send + 'static,
+    ) -> Result<T> {
+        let (vfs, guard) = (Arc::clone(&self.vfs), Arc::clone(&self.guard));
+        let ended = tokio::task::spawn_blocking(move || {
+            let _guard = guard;
+            work(&vfs)
+        });
+        let ended = ended.await;
+        ended.map_err(|err| SpaceError::Io(std::io::Error::other(err)))?
+    }
+
+    /// Note under `name` which snapshot is shown, when nothing else has changed.
+    pub async fn note_applied(&self, name: String, record: Vec<u8>) -> Result<()> {
+        let noted = self.blocking(move |vfs| {
+            vfs.change_shared(|change| change.put_meta(&name, &record).map(Some))
+        });
+        noted.await.map(drop)
+    }
+
+    async fn chunk(&self, digest: &Blake3Digest) -> Result<Arc<Vec<u8>>> {
+        match self.vfs.flights().read_for_flush(digest).await {
+            Ok(Some(bytes)) => Ok(bytes),
+            Ok(None) => Err(SpaceError::NotFound {
+                key: format!("chunk {digest}"),
+            }),
+            Err(err) => Err(SpaceError::Io(std::io::Error::other(err))),
+        }
+    }
+
+    /// A whole file, which has at most `max` bytes.
+    async fn content(&self, stored: &Stored, max: usize) -> Result<Vec<u8>> {
+        let size = usize::try_from(stored.size).unwrap_or(usize::MAX);
+        if size > max {
+            return Err(SpaceError::PayloadTooLarge {
+                kind: "contributed file",
+                bytes: size,
+                max,
+            });
+        }
+        let mut content = inline_bytes(&stored.payload)?;
+        for digest in stored.chunks() {
+            content.extend_from_slice(&self.chunk(&digest).await?);
+        }
+        if content.len() != size {
+            return Err(SpaceError::Validation {
+                reason: "a contributed file has another size than its entry says".into(),
+            });
+        }
+        Ok(content)
+    }
+
+    /// Install the objects of a contribution that are not here, the small ones first.
+    ///
+    /// One that cannot be used is left out, and is the problem that is returned beside what leads
+    /// to the others.
+    pub async fn install(
+        &self,
+        bundle: &SnapshotBundle,
+        linked: &LinkedFiles<'_>,
+    ) -> Result<Offered> {
+        let has_objects = !linked.objects.is_empty() || !linked.packs.is_empty();
+        let mut problem = None;
+        if has_objects {
+            self.blocking(create_repository).await?;
+            let wanted = linked.objects.keys().copied().collect();
+            let missing = self.tools.missing_objects(&wanted).await?;
+            let mut objects = Vec::with_capacity(missing.len());
+            for oid in missing {
+                let entry = linked.objects.get(&oid);
+                let stored = entry.map(|entry| Stored::of(bundle, entry)).transpose()?;
+                objects.extend(stored.map(|stored| (oid, stored)));
+            }
+            objects.sort_by_key(|(oid, stored)| (stored.size, *oid));
+            let is_small =
+                |(_, stored): &(Oid, Stored)| stored.size <= CONTRIBUTED_OBJECT_MEMORY_BYTES;
+            let large = objects.split_off(objects.partition_point(is_small));
+            self.install_small(objects, &mut problem).await?;
+            self.install_packs(bundle, linked, &mut problem).await?;
+            for (oid, stored) in large {
+                let installed = self.install_large(&oid, &stored).await;
+                note_refusal(installed, &format!("object {oid}"), &mut problem)?;
+            }
+        }
+        let mut branches = None;
+        if let Some(entry) = linked.refs {
+            let stored = Stored::of(bundle, entry)?;
+            let content = self.content(&stored, SHARED_REFS_BYTES_MAX).await?;
+            let refs = read_refs(Some(&content), [])?;
+            branches = Some(contributed_branches(&refs).branches);
+        }
+        Ok(Offered {
+            head: linked.head,
+            branches,
+            problem,
+        })
+    }
+
+    async fn install_small(
+        &self,
+        objects: Vec<(Oid, Stored)>,
+        problem: &mut Option<String>,
+    ) -> Result<()> {
+        let mut waiting = objects.into_iter();
+        let mut fetching = JoinSet::new();
+        let (mut batch, mut bytes) = (BTreeMap::new(), 0);
+        loop {
+            while fetching.len() < FETCHES_MAX {
+                let Some((oid, stored)) = waiting.next() else {
+                    break;
+                };
+                let applier = self.clone();
+                fetching.spawn(async move {
+                    let size = stored.size;
+                    (oid, size, applier.checked_object(&oid, stored).await)
+                });
+            }
+            let Some(fetched) = fetching.join_next().await else {
+                break;
+            };
+            let (oid, size, object) = fetched.map_err(std::io::Error::other)?;
+            if let Some(object) = note_refusal(object, &format!("object {oid}"), problem)? {
+                batch.insert(oid, object);
+                bytes += size;
+            }
+            if batch.len() >= BATCH_OBJECTS || bytes >= BATCH_BYTES {
+                self.show_objects(std::mem::take(&mut batch)).await?;
+                bytes = 0;
+            }
+        }
+        self.show_objects(batch).await
+    }
+
+    async fn show_objects(&self, batch: BTreeMap<Oid, Staged>) -> Result<()> {
+        let shown = self.blocking(move |vfs| vfs.install_objects(batch));
+        shown.await.map(drop)
+    }
+
+    async fn checked_object(&self, oid: &Oid, stored: Stored) -> Result<Staged> {
+        let max = usize::try_from(CONTRIBUTED_OBJECT_MEMORY_BYTES).unwrap_or(usize::MAX);
+        let content = self.content(&stored, max).await?;
+        let mut check = ObjectCheck::default();
+        check.update(&content)?;
+        check.finish(oid)?;
+        let stored = (stored.payload, stored.manifest);
+        Ok(Staged::contributed(OBJECT_MODE, content, stored))
+    }
+
+    /// Install an object piece by piece. It has no name until all of it is checked.
+    async fn install_large(&self, oid: &Oid, stored: &Stored) -> Result<()> {
+        let object = self.blocking(SpaceVfs::begin_object).await?;
+        let object = Arc::new(Mutex::new(object));
+        let mut check = ObjectCheck::default();
+        let mut buffer = Vec::with_capacity(2 * LOCAL_EXTENT_BYTES);
+        let chunks = stored.chunks();
+        let fetched = async {
+            for (at, digest) in chunks.iter().enumerate() {
+                let ahead = chunks.iter().skip(at + 1).take(CHUNKS_AHEAD);
+                self.vfs
+                    .flights()
+                    .prefetch(&ahead.copied().collect::<Vec<_>>());
+                let bytes = self.chunk(digest).await?;
+                check.update(&bytes)?;
+                buffer.extend_from_slice(&bytes);
+                let rest = buffer.split_off(buffer.len() - buffer.len() % LOCAL_EXTENT_BYTES);
+                self.append(&object, std::mem::replace(&mut buffer, rest))
+                    .await?;
+            }
+            self.append(&object, buffer).await?;
+            check.finish(oid)
+        };
+        let fetched = fetched.await;
+        let oid = *oid;
+        self.blocking(move |vfs| {
+            let object = object.lock().unwrap_or_else(PoisonError::into_inner);
+            match fetched {
+                Ok(()) => vfs.finish_object(&object, &oid),
+                Err(err) => {
+                    vfs.drop_object(&object)?;
+                    Err(err)
+                }
+            }
+        })
+        .await
+    }
+
+    /// Append `data` to `object`: whole extents, or its end.
+    async fn append(&self, object: &Arc<Mutex<NewObject>>, data: Vec<u8>) -> Result<()> {
+        let object = Arc::clone(object);
+        self.blocking(move |vfs| {
+            let mut object = object.lock().unwrap_or_else(PoisonError::into_inner);
+            let mut extents = data.chunks(LOCAL_EXTENT_BYTES);
+            extents.try_for_each(|extent| vfs.append_object(&mut object, extent))
+        })
+        .await
+    }
+
+    /// Have Git check each pack with an object that is not here, and index it.
+    async fn install_packs(
+        &self,
+        bundle: &SnapshotBundle,
+        linked: &LinkedFiles<'_>,
+        problem: &mut Option<String>,
+    ) -> Result<()> {
+        let mut packs: Vec<_> = linked.packs.iter().collect();
+        packs.sort_by_key(|(id, pack)| (pack.pack.size, *id));
+        for (id, contributed) in packs {
+            if let Some(index) = contributed.index {
+                let index = Stored::of(bundle, index)?;
+                let index = self.content(&index, REPO_FILE_BYTES_MAX).await;
+                // It is of no use here but to say that the pack is not needed.
+                let objects = index.and_then(|index| pack_objects(&index));
+                if let Ok(objects) = objects {
+                    let objects = objects.into_iter().collect();
+                    if self.tools.has_objects(&objects).await? {
+                        continue;
+                    }
+                }
+            }
+            let stored = Stored::of(bundle, contributed.pack)?;
+            let installed = self.install_pack(&stored).await;
+            note_refusal(installed, &format!("pack {id}"), problem)?;
+        }
+        Ok(())
+    }
+
+    async fn install_pack(&self, stored: &Stored) -> Result<()> {
+        // Git names a pack by the checksum at its end.
+        let chunks = stored.chunks();
+        let mut end = inline_bytes(&stored.payload)?;
+        for digest in chunks.iter().rev().take(2).rev() {
+            end.extend_from_slice(&self.chunk(digest).await?);
+        }
+        let refused = |reason: &str| SpaceError::Validation {
+            reason: format!("a contributed Git pack is refused: {reason}"),
+        };
+        let checksum = end.last_chunk().copied();
+        let checksum = checksum.ok_or_else(|| refused("it is too short"))?;
+        let expected = Oid::from_bytes(checksum)?.to_string();
+        self.vfs.expect_pack(&expected);
+        let not_fetched = Mutex::new(None);
+        let first = inline_bytes(&stored.payload)?;
+        let (failure, begin, all) = (&not_fetched, &first, &chunks);
+        let added = self.tools.index_pack(|mut stdin| async move {
+            stdin.write_all(begin).await?;
+            for (at, digest) in all.iter().enumerate() {
+                let ahead = all.iter().skip(at + 1).take(CHUNKS_AHEAD);
+                self.vfs
+                    .flights()
+                    .prefetch(&ahead.copied().collect::<Vec<_>>());
+                match self.chunk(digest).await {
+                    Ok(bytes) => stdin.write_all(&bytes).await?,
+                    Err(err) => {
+                        *failure.lock().unwrap_or_else(PoisonError::into_inner) = Some(err);
+                        break;
+                    }
+                }
+            }
+            stdin.shutdown().await?;
+            Ok(())
+        });
+        let added = added.await;
+        let not_fetched = not_fetched.into_inner();
+        if let Some(err) = not_fetched.unwrap_or_else(PoisonError::into_inner) {
+            return Err(err);
+        }
+        let added = added.map_err(|err| refused(&err.to_string()))?;
+        if added != expected {
+            return Err(refused("its name does not follow from its content"));
+        }
+        self.blocking(move |vfs| mark_pack(vfs, &expected)).await
+    }
+
+    /// Of `refs`, those whose commits are here with everything that they lead to.
+    pub async fn complete(&self, refs: Branches) -> Result<(Branches, BTreeSet<RefName>)> {
+        let tips: BTreeSet<Oid> = refs.values().copied().collect();
+        if tips.is_empty() || self.tools.are_complete(&tips).await? {
+            return Ok((refs, BTreeSet::new()));
+        }
+        let mut complete = BTreeSet::new();
+        for tip in tips {
+            if self.tools.are_complete(&[tip].into()).await? {
+                complete.insert(tip);
+            }
+        }
+        let (refs, rest): (Branches, Branches) = refs
+            .into_iter()
+            .partition(|(_, oid)| complete.contains(oid));
+        Ok((refs, rest.into_keys().collect()))
+    }
+
+    /// Show what `workspace` contributes below its name, in place of what is shown there, and
+    /// store `record` under `name` with it. Returns a problem with a part of it.
+    pub async fn show(
+        &self,
+        workspace: &WorkspaceName,
+        bundle: Option<&SnapshotBundle>,
+        linked: &LinkedFiles<'_>,
+        (name, record): (String, Vec<u8>),
+    ) -> Result<Option<String>> {
+        let offered = match bundle {
+            Some(bundle) => self.install(bundle, linked).await?,
+            None => Offered::default(),
+        };
+        let branches = offered.branches.unwrap_or_default();
+        let (shown, _) = shown_refs(workspace, offered.head, &branches);
+        let (shown, incomplete) = self.complete(shown).await?;
+        let artifacts = bundle.zip(linked.artifacts);
+        let artifacts = artifacts.map(|(bundle, root)| stage_tree(bundle, &root));
+        let artifacts = artifacts.transpose()?;
+        let problem = offered.problem.or_else(|| {
+            let first = incomplete.first()?;
+            Some(format!("commits of '{first}' are missing"))
+        });
+        let is_done = problem.is_none();
+        let workspace = workspace.clone();
+        let changed = self.blocking(move |vfs| {
+            vfs.change_shared(|change| {
+                if !show_refs(change, &workspace, &shown, &incomplete)? {
+                    return Ok(None);
+                }
+                let place = format!("{}/{workspace}", space_core::slices::CONTRIBUTED_ARTIFACTS);
+                change.remove(&place)?;
+                if let Some(artifacts) = artifacts {
+                    change.put(&place, artifacts)?;
+                }
+                if is_done {
+                    change.put_meta(&name, &record)?;
+                }
+                Ok(Some(()))
+            })
+        });
+        if changed.await?.is_none() {
+            return Err(locked());
+        }
+        Ok(problem)
+    }
+}
+
+pub(super) fn locked() -> SpaceError {
+    SpaceError::Conflict {
+        reason: "a Git command has locked the refs".into(),
+    }
+}
+
+/// Keep the first refusal in `problem`, and return any other error.
+fn note_refusal<T>(
+    result: Result<T>,
+    what: &str,
+    problem: &mut Option<String>,
+) -> Result<Option<T>> {
+    match result {
+        Ok(done) => Ok(Some(done)),
+        Err(error) if is_refusal(&error) => {
+            warn!(what, %error, "a contribution is not used");
+            problem.get_or_insert_with(|| format!("{what}: {error}"));
+            Ok(None)
+        }
+        Err(error) => Err(error),
+    }
+}
+
+/// Content of a file that is small enough to be in its entry, and otherwise nothing.
+pub(super) fn inline_content(entry: &InodeEntry) -> Result<Vec<u8>> {
+    inline_bytes(&entry.payload)
+}
+
+fn inline_bytes(payload: &InodePayload) -> Result<Vec<u8>> {
+    use base64::{engine::general_purpose::STANDARD as B64, Engine as _};
+    match payload {
+        InodePayload::Inline { data_b64 } => {
+            let decoded = B64.decode(data_b64);
+            decoded.map_err(|err| SpaceError::Validation {
+                reason: format!("a contributed file is damaged: {err}"),
+            })
+        }
+        _ => Ok(Vec::new()),
+    }
+}
+
+/// Make `repo/.git` an empty repository of Git, unless it is one.
+///
+/// Every host has one from the first mount on, since any can receive commits, and programs may
+/// have asked for its files before.
+pub fn create_repository(vfs: &SpaceVfs) -> Result<()> {
+    let created = vfs.change_shared(|change| {
+        if change.exists(&format!("{GIT_DIR}/HEAD"))? {
+            return Ok(None);
+        }
+        let file = |content: &str| Staged::local(FILE_MODE, content.as_bytes().to_vec());
+        let dir = || Staged::dir(DIR_MODE, BTreeMap::new());
+        let entries = [
+            ("config", file(&ensure_managed_git_config(NEW_CONFIG))),
+            ("objects", dir()),
+            ("refs", dir()),
+            // It makes the directory a repository.
+            ("HEAD", file("ref: refs/heads/main\n")),
+        ];
+        for (name, entry) in entries {
+            let path = format!("{GIT_DIR}/{name}");
+            if !change.exists(&path)? {
+                change.put(&path, entry)?;
+            }
+        }
+        Ok(Some(()))
+    });
+    created.map(drop)
+}
+
+/// Whether a contribution of this host needs answers of Git or `jj`, which read the repository
+/// through the mount.
+pub fn needs_tools(vfs: &SpaceVfs) -> Result<bool> {
+    let needed = vfs.change_shared(|change| {
+        let mut is_needed = change.exists(&format!("{GIT_DIR}/packed-refs"))?
+            || change.exists("repo/.jj/repo/store/type")?;
+        // The directories are there from the beginning.
+        for dir in ["refs", "worktrees"] {
+            is_needed = is_needed || !change.files(&format!("{GIT_DIR}/{dir}"))?.is_empty();
+        }
+        Ok(is_needed.then_some(()))
+    });
+    Ok(needed?.is_some())
+}
+
+/// Mark the files of a pack as those of another host.
+fn mark_pack(vfs: &SpaceVfs, id: &str) -> Result<()> {
+    let mut inos = Vec::new();
+    vfs.change_shared(|change| {
+        for end in ["pack", "idx", "rev"] {
+            let path = format!("{GIT_DIR}/objects/pack/pack-{id}.{end}");
+            inos.extend(change.ino(&path)?);
+        }
+        Ok(None::<()>)
+    })?;
+    vfs.set_contributed(&inos, Contributed::Unneeded)
+}
+
+/// Whether Git is changing one of `files`, the paths of refs below `.git/`, or their list.
+pub(super) fn is_locked<'a>(
+    change: &SharedChange<'_>,
+    files: impl IntoIterator<Item = &'a str>,
+) -> Result<bool> {
+    for file in ["packed-refs"].into_iter().chain(files) {
+        if change.exists(&format!("{GIT_DIR}/{file}.lock"))? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// Replace the refs below `refs/remotes/space/<ws>/`, except the `incomplete` ones. Returns
+/// `false` if Git has locked one of them.
+fn show_refs(
+    change: &mut SharedChange<'_>,
+    workspace: &WorkspaceName,
+    shown: &Branches,
+    incomplete: &BTreeSet<RefName>,
+) -> Result<bool> {
+    let place = format!("{MANAGED_REMOTE}/{workspace}");
+    let names = shown.keys().map(RefName::as_str);
+    if is_locked(change, names)? {
+        return Ok(false);
+    }
+    let mut refs = shown.clone();
+    let mut before = BTreeMap::new();
+    for path in change.files(&format!("{GIT_DIR}/{place}"))? {
+        let name = path.strip_prefix(&format!("{GIT_DIR}/"));
+        let name = name.unwrap_or(&path).to_owned();
+        before.insert(name, change.read(&path)?.unwrap_or_default());
+    }
+    for name in incomplete {
+        let content = before.get(name.as_str());
+        let content = content.and_then(|content| std::str::from_utf8(content).ok());
+        if let Some(oid) = content.and_then(|content| Oid::new(content.trim_end()).ok()) {
+            refs.insert(name.clone(), oid);
+        }
+    }
+    let after: BTreeMap<String, Vec<u8>> = refs
+        .iter()
+        .map(|(name, oid)| (name.to_string(), format!("{oid}\n").into_bytes()))
+        .collect();
+    unpack_refs(change, |name| {
+        name.strip_prefix(&place)
+            .is_some_and(|rest| rest.starts_with('/'))
+    })?;
+    if before != after {
+        change.remove(&format!("{GIT_DIR}/{place}"))?;
+        for (name, content) in after {
+            change.put(
+                &format!("{GIT_DIR}/{name}"),
+                Staged::local(FILE_MODE, content),
+            )?;
+        }
+    }
+    Ok(true)
+}
+
+/// Remove the refs that `is_removed` names from the list `packed-refs`.
+pub(super) fn unpack_refs(
+    change: &mut SharedChange<'_>,
+    is_removed: impl Fn(&str) -> bool,
+) -> Result<()> {
+    let path = format!("{GIT_DIR}/packed-refs");
+    let Some(packed) = change.read(&path)? else {
+        return Ok(());
+    };
+    if let Some(rest) = without_refs(&packed, is_removed) {
+        change.put(&path, Staged::local(FILE_MODE, rest))?;
+    }
+    Ok(())
+}
+
+/// The lines of `packed` without the refs that `is_removed` names, or `None` if there are none.
+fn without_refs(packed: &[u8], is_removed: impl Fn(&str) -> bool) -> Option<Vec<u8>> {
+    let (mut rest, mut removes) = (Vec::with_capacity(packed.len()), false);
+    for line in packed.split_inclusive(|byte| *byte == b'\n') {
+        // A line that begins like this belongs to the ref before it.
+        if !line.starts_with(b"^") {
+            let text = String::from_utf8_lossy(line);
+            let name = text.trim_end().split_once(' ').map(|(_, name)| name);
+            removes = !line.starts_with(b"#") && name.is_some_and(&is_removed);
+        }
+        if !removes {
+            rest.extend_from_slice(line);
+        }
+    }
+    (rest.len() < packed.len()).then_some(rest)
+}
+
+/// Write `refs` as files of their own, or delete them. Nothing has locked them.
+pub(super) fn change_refs(
+    change: &mut SharedChange<'_>,
+    refs: &BTreeMap<RefName, Option<Oid>>,
+) -> Result<()> {
+    unpack_refs(change, |name| {
+        RefName::new(name).is_ok_and(|name| refs.contains_key(&name))
+    })?;
+    let path = |name: &RefName| format!("{GIT_DIR}/{name}");
+    // Deletions come first, because `a` can only become a file once `a/b` is gone.
+    for (name, _) in refs.iter().filter(|(_, oid)| oid.is_none()) {
+        change.remove(&path(name))?;
+    }
+    for (name, oid) in refs {
+        if let Some(oid) = oid {
+            let content = format!("{oid}\n").into_bytes();
+            change.put(&path(name), Staged::local(FILE_MODE, content))?;
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_packed_ref_is_removed_with_what_it_points_to() {
+        let packed = b"# pack-refs with: peeled fully-peeled sorted \n\
+            1 refs/heads/main\n2 refs/remotes/space/a/x\n^3\n4 refs/tags/v1\n^5\n";
+        let removed = |name: &str| name.starts_with("refs/remotes/space/a/");
+        let rest = without_refs(packed, removed).unwrap();
+        let expected = b"# pack-refs with: peeled fully-peeled sorted \n\
+            1 refs/heads/main\n4 refs/tags/v1\n^5\n";
+        assert_eq!(rest, expected);
+        assert_eq!(without_refs(&rest, removed), None);
+        assert_eq!(without_refs(b"", removed), None);
+    }
+}

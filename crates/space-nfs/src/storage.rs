@@ -82,6 +82,15 @@ pub const VIRTUAL_CLAIMS_DIR_INO: u64 = 3;
 /// First dynamically allocated inode number.
 pub const FIRST_DYNAMIC_INO: u64 = 16;
 
+/// Whether snapshots of this host have to hold an object that another host has contributed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Contributed {
+    /// Nothing that this host contributes itself is known to need it.
+    Unneeded,
+    /// Something needs it. The other host can drop it at any time, so this one stores it as well.
+    Needed,
+}
+
 /// Persisted inode metadata (always AEAD-sealed under `k_local` inside `redb`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StoredInode {
@@ -127,6 +136,9 @@ pub struct StoredInode {
     pub content_ns: u64,
     /// `true` once a file under `artifacts/` has been published (becomes read-only).
     pub artifact_published: bool,
+    /// Set for a Git object that the daemon has taken from another host, and says whether this
+    /// host has to store it as well.
+    pub contributed: Option<Contributed>,
 }
 
 /// Its type is what `serde` passes.
@@ -188,6 +200,7 @@ impl StoredInode {
             has_extents: false,
             content_ns: 0,
             artifact_published: false,
+            contributed: None,
         }
     }
 

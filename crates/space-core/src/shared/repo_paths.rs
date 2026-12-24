@@ -3,7 +3,7 @@
 //! This is an allow-list. Git and `jj` run commands that they find in hooks and in most of their
 //! config, so a file that is not known here stays on its host.
 
-use super::{refs::is_lock, RefClass, RefName};
+use super::{refs::is_lock, Oid, RefClass, RefName};
 use crate::{
     limits::{GIT_OID_HEX_LEN, JJ_ID_HEX_LEN},
     model::WorkspaceName,
@@ -24,7 +24,7 @@ pub enum PackPart {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RepoPath {
     /// A loose Git object. United by name.
-    GitObject,
+    GitObject(Oid),
     /// Part of a Git pack. United pack by pack.
     GitPack {
         /// Hex digits in the name of the pack.
@@ -97,7 +97,8 @@ fn is_hex(text: &str, len: usize) -> bool {
 fn classify_object(path: &str) -> Option<RepoPath> {
     let (dir, file) = path.split_once('/')?;
     if is_hex(dir, 2) && is_hex(file, GIT_OID_HEX_LEN - 2) {
-        return Some(RepoPath::GitObject);
+        let name = Oid::new(&format!("{dir}{file}")).ok();
+        return name.map(RepoPath::GitObject);
     }
     let (id, ending) = file.strip_prefix("pack-")?.split_once('.')?;
     let part = match ending {
@@ -209,7 +210,8 @@ mod tests {
     fn git_objects_and_packs_are_shared_and_what_git_leaves_beside_them_is_not() {
         let (id, object) = ("a1".repeat(20), format!("0f/{}", "c".repeat(38)));
         let classify = |path: &str| classify_repo_path(&format!(".git/objects/{path}"));
-        assert_eq!(classify(&object), RepoPath::GitObject);
+        let name = Oid::new(&object.replace('/', "")).unwrap();
+        assert_eq!(classify(&object), RepoPath::GitObject(name));
         for (ending, part) in [
             ("pack", PackPart::Pack),
             ("rev", PackPart::Reverse),

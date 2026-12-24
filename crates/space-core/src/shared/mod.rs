@@ -31,15 +31,23 @@
 
 mod bases;
 mod config;
+mod contribution;
+mod git_files;
 mod heads;
 mod paths;
 mod ref_merge;
 mod refs;
 mod repo_paths;
+mod take_over;
 mod union;
 
 pub use bases::{Agreed, Bases, RootPosition, SharedBases, SliceBases};
 pub use config::{merge_config, shareable_config, ConfigKey, ConfigMerge, SharedConfig};
+pub use contribution::{
+    contributed_branches, encode_branches, shown_refs, ContributedBranches, ContributedPack,
+    LinkedFiles, LINKED_ARTIFACTS, LINKED_HEAD, LINKED_REFS, LINKED_REPO, LINKED_WORKTREE,
+};
+pub use git_files::{index_objects, pack_objects};
 pub use heads::{merge_heads, HeadMerge};
 pub use paths::{merge_paths, PathChange, PathMerge, PathMergeInput, SharedEntry};
 pub use ref_merge::{
@@ -47,10 +55,11 @@ pub use ref_merge::{
     RefMerge, RefMergeInput,
 };
 pub use refs::{
-    encode_refs, read_refs, HeldRefs, Oid, RefClass, RefFiles, RefMap, RefName, RefValue,
+    encode_refs, read_refs, resolve, HeldRefs, Oid, RefClass, RefFiles, RefMap, RefName, RefValue,
     StoredRefs, MANAGED_REMOTE, SHOWN_REMOTE,
 };
 pub use repo_paths::{classify_repo_path, repository_blocker, PackPart, RepoPath};
+pub use take_over::{take_over, Branches, TakeOver, TakeOverInput};
 pub use union::{merge_packs, merge_union, UnionMerge};
 
 /// Which side has changed a value since the base.

@@ -1,0 +1,213 @@
+use super::*;
+use crate::{
+    flights::{ColdReadPolicy, OfflineChunkHydrator},
+    proto::{CreateHow3, NfsStat3, SAttr3},
+    storage::EncryptedLocalStore,
+};
+use space_core::{
+    merkle::build_file_entry,
+    model::{SpaceName, UnpublishedArea, WorkspaceName},
+};
+use std::{path::Path, sync::Arc};
+
+fn open(dir: &Path) -> SpaceVfs {
+    let store = EncryptedLocalStore::open(dir, [7; 32], 1 << 20).unwrap();
+    let (space, hydrator) = (
+        SpaceName::new("work").unwrap(),
+        Arc::new(OfflineChunkHydrator),
+    );
+    let policy = ColdReadPolicy::default();
+    let vfs = SpaceVfs::new(space, Arc::new(store), hydrator, policy).unwrap();
+    let main = WorkspaceName::new("main").unwrap();
+    vfs.activate_workspace_lease(&main).unwrap();
+    vfs
+}
+
+fn oid(first: u8) -> Oid {
+    Oid::from_bytes([first; 20]).unwrap()
+}
+
+fn stored(data: &[u8]) -> Staged {
+    let entry = build_file_entry("object", 0o444, 0, data).unwrap();
+    Staged::contributed(
+        0o444,
+        data.to_vec(),
+        (entry.entry.payload, entry.manifest.map(|named| named.1)),
+    )
+}
+
+fn file(data: &str) -> Staged {
+    Staged::local(0o644, data.into())
+}
+
+fn ino(vfs: &SpaceVfs, path: &str) -> u64 {
+    vfs.lookup_rel_path(path).unwrap().unwrap()
+}
+
+async fn content(vfs: &SpaceVfs, path: &str) -> Vec<u8> {
+    let ino = ino(vfs, path);
+    assert_eq!(vfs.rel_path_for(ino, None), path);
+    let size = vfs.store.get_inode(ino).unwrap().unwrap().size;
+    let read = vfs.read(ino, 0, u32::try_from(size).unwrap() + 1).await;
+    read.unwrap().data
+}
+
+async fn create(vfs: &SpaceVfs, path: &str) -> std::result::Result<u64, NfsStat3> {
+    let (dir, name) = path.rsplit_once('/').unwrap();
+    let how = CreateHow3::Unchecked(SAttr3::default());
+    let made = vfs.create(ino(vfs, dir), name, how).await;
+    made.map(|made| made.ino).map_err(|(status, _)| status)
+}
+
+fn unpublished(vfs: &SpaceVfs) -> Vec<UnpublishedArea> {
+    let areas = vfs.store.edits().unwrap().unpublished();
+    areas.into_iter().collect()
+}
+
+#[tokio::test]
+async fn contributed_objects_can_be_read_and_are_no_edits() {
+    let dir = tempfile::tempdir().unwrap();
+    let vfs = open(dir.path());
+    let (small, large) = (b"small".to_vec(), vec![5; 3 * LOCAL_EXTENT_BYTES + 7]);
+    let objects = BTreeMap::from([(oid(1), stored(&small)), (oid(2), stored(&small))]);
+    assert_eq!(vfs.install_objects(objects).unwrap(), 2);
+    let again = BTreeMap::from([(oid(1), stored(b"other")), (oid(3), stored(&small))]);
+    assert_eq!(vfs.install_objects(again).unwrap(), 1);
+    assert_eq!(content(&vfs, &object_path(&oid(1))).await, small);
+
+    let mut object = vfs.begin_object().unwrap();
+    for part in large.chunks(LOCAL_EXTENT_BYTES) {
+        vfs.append_object(&mut object, part).unwrap();
+    }
+    assert_eq!(vfs.lookup_rel_path(&object_path(&oid(4))).unwrap(), None);
+    vfs.finish_object(&object, &oid(4)).unwrap();
+    assert_eq!(content(&vfs, &object_path(&oid(4))).await, large);
+    // One that is there already is left as it is.
+    let mut second = vfs.begin_object().unwrap();
+    vfs.append_object(&mut second, b"x").unwrap();
+    vfs.finish_object(&second, &oid(4)).unwrap();
+    assert_eq!(vfs.store.get_inode(second.ino).unwrap(), None);
+    assert_eq!(content(&vfs, &object_path(&oid(4))).await, large);
+    assert_eq!(unpublished(&vfs), []);
+
+    let first = ino(&vfs, &object_path(&oid(1)));
+    let state = |vfs: &SpaceVfs| vfs.store.get_inode(first).unwrap().unwrap().contributed;
+    assert_eq!(state(&vfs), Some(Contributed::Unneeded));
+    vfs.set_contributed(&[first, 1 << 40], Contributed::Needed)
+        .unwrap();
+    assert_eq!(state(&vfs), Some(Contributed::Needed));
+    drop(vfs);
+    let vfs = open(dir.path());
+    assert_eq!(state(&vfs), Some(Contributed::Needed));
+    assert_eq!(content(&vfs, &object_path(&oid(4))).await, large);
+}
+
+#[tokio::test]
+async fn a_shared_change_takes_effect_as_a_whole() {
+    let dir = tempfile::tempdir().unwrap();
+    let vfs = open(dir.path());
+    let refs = "repo/.git/refs/remotes/space/two";
+    let made = vfs.change_shared(|change| {
+        change.put(&format!("{refs}/feat/x"), file("1"))?;
+        change.put(&format!("{refs}/head"), file("2"))?;
+        assert_eq!(change.read(&format!("{refs}/head"))?, Some(b"2".to_vec()));
+        change.put_meta("applied", b"one").map(Some)
+    });
+    made.unwrap().unwrap();
+    assert_eq!(content(&vfs, &format!("{refs}/feat/x")).await, b"1");
+    let feat = ino(&vfs, &format!("{refs}/feat"));
+    let files = |vfs: &SpaceVfs| {
+        let files = vfs.change_shared(|change| change.files(refs).map(Some));
+        files.unwrap().unwrap()
+    };
+    let before = [format!("{refs}/feat/x"), format!("{refs}/head")];
+    assert_eq!(files(&vfs), before);
+
+    // Refused by the one who makes it, or because it fails.
+    let refused = vfs.change_shared(|change| {
+        change.remove(refs)?;
+        Ok(None::<()>)
+    });
+    assert_eq!(refused.unwrap(), None);
+    let failed = vfs.change_shared(|change| {
+        change.remove(&format!("{refs}/feat"))?;
+        change.put(&format!("{refs}/head/x"), file("3"))?;
+        Ok(Some(()))
+    });
+    assert!(failed.is_err(), "a file is in the way");
+    assert_eq!(files(&vfs), before);
+    assert_eq!(vfs.rel_path_for(feat, None), format!("{refs}/feat"));
+
+    // A directory gives way to a file, and nothing is left of what was in it.
+    let done = vfs.change_shared(|change| {
+        change.put(&format!("{refs}/feat"), file("4"))?;
+        assert!(!change.exists(&format!("{refs}/feat/x"))?);
+        assert!(!change.remove(&format!("{refs}/none"))?);
+        change.put_meta("applied", b"two").map(Some)
+    });
+    done.unwrap().unwrap();
+    assert_eq!(content(&vfs, &format!("{refs}/feat")).await, b"4");
+    assert_eq!(vfs.rel_path_for(feat, None), "");
+    assert_eq!(vfs.store.get_inode(feat).unwrap(), None);
+    assert_eq!(
+        vfs.store.get_meta("applied").unwrap(),
+        Some(b"two".to_vec())
+    );
+    assert_eq!(unpublished(&vfs), []);
+    let bad = vfs.change_shared(|change| change.put("artifacts/../x", file("")).map(Some));
+    assert!(bad.is_err());
+}
+
+#[tokio::test]
+async fn the_artifacts_of_other_workspaces_are_read_only() {
+    let dir = tempfile::tempdir().unwrap();
+    let vfs = open(dir.path());
+    let tree = BTreeMap::from([("plan.md".to_owned(), file("a plan"))]);
+    let put = vfs.change_shared(|change| {
+        change
+            .put("artifacts/.ws/two", Staged::dir(0o755, tree))
+            .map(Some)
+    });
+    put.unwrap().unwrap();
+    assert_eq!(content(&vfs, "artifacts/.ws/two/plan.md").await, b"a plan");
+    for path in [
+        "artifacts/.ws/x",
+        "artifacts/.ws/two/x",
+        "artifacts/.ws/two/plan.md",
+    ] {
+        assert_eq!(create(&vfs, path).await, Err(NfsStat3::RoFs), "{path}");
+    }
+    let shown = ino(&vfs, "artifacts/.ws/two");
+    assert_eq!(
+        vfs.remove(shown, "plan.md").await.unwrap_err().0,
+        NfsStat3::RoFs
+    );
+    let artifacts = ino(&vfs, "artifacts");
+    let moved = vfs.rename(artifacts, ".ws", artifacts, "mine");
+    assert_eq!(moved.unwrap_err().0, NfsStat3::RoFs);
+    assert_eq!(unpublished(&vfs), []);
+    create(&vfs, "artifacts/mine").await.unwrap();
+    assert_eq!(unpublished(&vfs), [UnpublishedArea::Artifacts]);
+}
+
+#[tokio::test]
+async fn a_pack_from_another_host_is_no_edit() {
+    let dir = tempfile::tempdir().unwrap();
+    let vfs = open(dir.path());
+    let put = |id: &str| format!("repo/.git/objects/pack/pack-{id}.pack");
+    let (theirs, mine) = ("ab".repeat(20), "cd".repeat(20));
+    let made = vfs.change_shared(|change| {
+        change
+            .put("repo/.git/objects/pack/tmp_pack_1", file(""))
+            .map(Some)
+    });
+    made.unwrap().unwrap();
+    vfs.expect_pack(&theirs);
+    let packs = ino(&vfs, "repo/.git/objects/pack");
+    let name = put(&theirs);
+    let name = name.rsplit_once('/').unwrap().1;
+    vfs.rename(packs, "tmp_pack_1", packs, name).unwrap();
+    assert_eq!(unpublished(&vfs), []);
+    create(&vfs, &put(&mine)).await.unwrap();
+    assert_eq!(unpublished(&vfs), [UnpublishedArea::Repo]);
+}

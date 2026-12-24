@@ -23,11 +23,13 @@ base64 = { workspace = true }
 blake3 = "1"
 ciborium = "0.2"
 clap = { workspace = true }
+flate2 = "1"
 kleya-core = { path = "../kleya-core" }
 kleya-ipc = { path = "../kleya-ipc" }
 nix = { version = "0.31", features = ["fs", "user"] }
 serde = { workspace = true }
 serde_json = { workspace = true }
+sha1 = "0.11"
 space-core = { path = "../space-core" }
 space-nfs = { path = "../space-nfs" }
 space-s3 = { path = "../space-s3" }

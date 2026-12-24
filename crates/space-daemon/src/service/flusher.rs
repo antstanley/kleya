@@ -14,16 +14,30 @@ use tokio_util::sync::CancellationToken;
 use tracing::warn;
 
 impl AttachedSpace {
+    /// Whether a flush of a held workspace would store more of what this host contributes.
+    pub(super) fn wants_to_contribute(&self, workspace: &WorkspaceName) -> Result<bool> {
+        let edits = self.local.store().edits()?;
+        let is_contributor = self.contributor() == Some(workspace);
+        let active = self.leases.get(workspace);
+        let is_held = active.is_some_and(|active| !active.is_superseded);
+        let has_edits = edits.is_unflushed(workspace);
+        Ok(is_held && (has_edits || edits.wants_contribution(workspace, is_contributor)))
+    }
+
     /// Whether a flush of a held workspace has anything to do.
     fn wants_flush(&self, workspace: &WorkspaceName, active: &ActiveLease) -> Result<bool> {
         if !self.grant.allows_workspace_write(workspace) {
             return Ok(false);
         }
-        let is_edited = self.local.store().edits()?.is_unflushed(workspace);
+        let edits = self.local.store().edits()?;
+        let is_edited = edits.is_unflushed(workspace);
+        let is_contributor = self.contributor() == Some(workspace);
+        let is_behind =
+            !active.is_superseded && edits.wants_contribution(workspace, is_contributor);
         let has_new_mode = !active.is_superseded && active.mode != active.held.lease().mode;
         // Without a carry set in use, it is not certain that this host still holds the workspace.
         let is_unsettled = !active.is_superseded && !self.vfs.is_carrying(workspace);
-        Ok(is_edited || has_new_mode || is_unsettled)
+        Ok(is_edited || is_behind || has_new_mode || is_unsettled)
     }
 }
 
@@ -84,7 +98,8 @@ impl SpaceDaemon {
             }
             match attached.wants_flush(workspace, active) {
                 Ok(true) => {
-                    let edits = attached.vfs.edit_times(workspace);
+                    let is_contributor = attached.contributor() == Some(workspace);
+                    let edits = attached.vfs.edit_times(workspace, is_contributor);
                     let due = self.flushes.pace(workspace).due(edits, now);
                     waiting.push((due, workspace.clone()));
                 }

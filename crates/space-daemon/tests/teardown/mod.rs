@@ -355,6 +355,7 @@ async fn an_expired_grant_unmounts_the_space_and_keeps_only_encrypted_edits() {
                 last_error: None,
             }],
             unpublished_areas: Vec::new(),
+            ..DurabilityStatus::default()
         }),
     };
     assert_eq!(unmount(&daemon, false, true).await, kept);

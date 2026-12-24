@@ -182,6 +182,15 @@ Its grant has probably expired, or `kleya-spaced` or the host was restarted. `kl
 
 A program that had a file of the Space open may get `Stale file handle`, or hang when it next uses the file. End it with `kill -9`.
 
+### Commits of another host do not appear
+
+Look at the `shared` line of `kleya space status <SPACE>` on both hosts.
+
+- **On the host with the commits**, `state=pending` means that they are not stored yet, and `failing` that they could not be. `last_error` says why. If the host holds no workspace, attach one: commits are stored with it. `local_only=jj: …` means that `jj` is missing where `kleya-spaced` runs or older than 0.39.0, and `local_only=repository: …` that the repository has a format that cannot be shared.
+- **On the other host**, `last_error` names a contribution that could not be shown, for example because an object is damaged or Git holds a lock on the ref. It is tried again by itself, at the latest after ten minutes.
+
+If `last_error` says `snapshot CBOR exceeds limit`, the repository has too many loose objects for one snapshot. Run `git gc` in the Space on the host with the commits.
+
 ## Exit code `75` (`LeaseFenced`) recovery
 
 Exit code **`75`** (`Error::LeaseFenced`) means that this host may not write to a Space workspace any more. `kleya space status <SPACE>` says why:
@@ -216,7 +225,7 @@ After a takeover, `kleya-spaced` switches the workspace read-only, stores your v
    diff -ru ~/space/<SPACE>/ws/<WS>/ ~/space/<SPACE>/ws/.quarantine/<WS>@epoch-<N>/
    cp ~/space/<SPACE>/ws/.quarantine/<WS>@epoch-<N>/path/to/file ~/space/<SPACE>/ws/<WS>/path/to/file
    ```
-4. **Verify commits & clean up:** Commit your recovered changes in the active workspace (`jj status` / `git status`). The quarantine is read-only and stays until you delete the local store. Once you have rescued your edits and pushed your commits, `kleya space unmount <SPACE> --discard` does that.
+4. **Verify commits & clean up:** Commit your recovered changes in the active workspace (`jj status` / `git status`). The quarantine is read-only and stays until you delete the local store. Once you have rescued your edits, `kleya space unmount <SPACE> --discard` does that. Your commits are not lost with the workspace: they are contributed with the next one that this host attaches.
 
 ## Refused Space records (exit `2`, or `74` from `gc`)
 

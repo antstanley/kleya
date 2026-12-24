@@ -22,9 +22,10 @@ Every host mounts a Space as a single directory tree divided into the four consi
 ├── repo/                              # Headless repository (no root working copy)
 │   ├── .git/
 │   │   ├── objects/                   # Slice 1: UnionCas
-│   │   ├── refs/                      # Slice 2: Coord (git_lock.sealed on .lock)
-│   │   ├── packed-refs                # Slice 2: Coord (git_lock.sealed on .lock)
-│   │   ├── config                     # Slice 2: Coord (managed VCS guardrails)
+│   │   ├── refs/                      # Slice 2: Coord (each host has its own)
+│   │   │   └── remotes/space/<ws>/    # What other hosts contribute (written by kleya-spaced)
+│   │   ├── packed-refs                # Slice 2: Coord (each host has its own)
+│   │   ├── config                     # Slice 2: Coord (each host has its own, with managed guardrails)
 │   │   ├── kleya-space/allowed_signers # Slice 2: Coord (read-only synthesized OpenSSH allowed_signers)
 │   │   └── worktrees/<ws>/            # Slice 3: LeasedWorkspace(<ws>)
 │   └── .jj/
@@ -39,13 +40,65 @@ Every host mounts a Space as a single directory tree divided into the four consi
 │   │   └── target/, node_modules/...  # Slice 4: LocalScratch (.spaceignore)
 │   └── .quarantine/<ws>@epoch-<E>/    # Read-only fenced recovery trees
 ├── artifacts/                         # Slice 1: UnionCas (publish-once outputs)
+│   └── .ws/<ws>/                      # What other hosts contribute (read-only)
 └── shared/                            # Slice 2: Coord (blackboard)
     └── claims/                        # One ClaimRecord for each file (task claims)
 ```
 
 Direct working-tree file creation at `repo/` outside `.git/` and `.jj/` returns `NFS3ERR_ACCES`. All checkouts reside under `ws/<ws>/`.
 
-**What is published.** `kleya-spaced` publishes `ws/<ws>/` except `LocalScratch` paths. Each file in `shared/claims/` is a stored record that every host sees, as described [below](#coordination-in-shared). Files written under `repo/` (including `repo/.git/worktrees/<ws>/`), `artifacts/` and the rest of `shared/` stay on the host that wrote them. What this page and the [outage matrix](05-loopback-nfs-and-recovery.md#partition-degradation-and-recovery-matrix) say about replicating these areas takes effect only once something publishes them. The first client write to one of these areas marks it **unpublished** in the local store, which is then [retained](05-loopback-nfs-and-recovery.md#retained-local-store) when the Space is unmounted. `kleya space status`, `unmount` and `kleya terminate` name the unpublished areas, and `ws release` warns if `repo/` is one. Git commits reach other hosts by pushing to a Git remote.
+`repo/.git` is an empty bare repository from the first mount on, so that a host can receive commits before a program on it has made any.
+
+**What is published.** `kleya-spaced` publishes `ws/<ws>/`, except `LocalScratch` paths. From `repo/` and `artifacts/` it publishes a [contribution](#contributions) with each workspace that the host leases. Each file in `shared/claims/` is a stored record that every host sees, as described [below](#coordination-in-shared). The rest of `shared/` stays on the host that wrote it, and so does what a contribution leaves out. An area is **unpublished** while it holds a change that no confirmed snapshot has, except for changes that a contribution leaves out without naming them, such as reflogs. The local store of a Space with an unpublished area is [retained](05-loopback-nfs-and-recovery.md#retained-local-store) when the Space is unmounted. `kleya space status`, `unmount` and `kleya terminate` name these areas, and `ws release` warns if `repo/` is one.
+
+---
+
+## Contributions
+
+A contribution is what the snapshot of a workspace holds beside its files, in the [`linked_tree`](01-domain-model.md#entities) of its `SnapshotHeader`. It has the authority, the confirmation and the protection from garbage collection that the workspace has. Hosts do not merge each other's branches: each shows what the others contribute under the name of the workspace.
+
+| Part of `linked_tree` | Content | Carried by |
+|---|---|---|
+| `worktree/` | `repo/.git/worktrees/<ws>/`, except `*.lock`, `config.worktree`, `modules/`, `gitdir` and `commondir` | Every leased workspace |
+| `head` | Current commit: the working-copy commit of a `jj` workspace, or else the one that is checked out in the Git worktree | Every leased workspace |
+| `repo/.git/objects/` | Every Git object that was made on this host, and those of other hosts that its refs, `head` or index need | Every leased workspace |
+| `repo/.git/packed-refs` | The Git branches and `jj` bookmarks of this host | One workspace |
+| `repo/.jj/repo/` | `store/`, `op_store/`, `op_heads/` and the `type` files, without the index | One workspace |
+| `artifacts/` | The files of this host in `artifacts/`, without `.ws/` | One workspace |
+
+The one workspace is the first by name that the host leases, its grant permits, and no other host has taken. When that changes, the last one keeps its part until the snapshot of the new one is confirmed. A host that leases no workspace contributes nothing until it leases one.
+
+- **What stays.** Tags, stashes, notes, remote-tracking refs, reflogs, hooks and Git config do not leave the host. A branch named `head` or below `head/` does not either, because `space/<ws>/head` is the current commit. `kleya space status` lists under `local_only` what cannot be made again elsewhere, such as tags, stashes and configured remotes, at most `LEFT_OUT_NAMES_MAX` names.
+- **Repositories that cannot be shared.** One with `reftable` refs, SHA-256 objects or `objects/info/alternates`, or that is a partial or shallow clone, stays on its host with everything in it. `status` gives the reason.
+- **One moment.** The files, the refs and the names of objects come from the same read transaction as the files of the workspace. Git and `jj` write objects first and replace refs by renaming, so every captured ref has its objects. Git and `jj` are asked about captured commits and operations by name, after the capture and without a lock. They read through the mount.
+- **`jj`.** The daemon reads the working-copy commit and the bookmarks with `--ignore-working-copy` and `--at-operation`, once for each operation head, because `jj` would otherwise merge the heads and write an operation. This needs `jj` 0.39.0 or newer. With an older one, or none, the `jj` parts stay on this host, and `status` says so. The sides of a conflicted bookmark are contributed as `<name>` and `<name>-<first 8 digits of the commit>`.
+- **A failure stops no edit.** If the contribution cannot be built or stored, the files of the workspace are flushed all the same. The snapshot then has the contribution of the last one, `status` shows the error, and the daemon tries again as after a [failed flush](03-sparse-storage-and-s3.md#flush). A contribution whose list of files does not fit into a [snapshot](01-domain-model.md#identifiers-and-named-limits) is such a failure. `git gc` packs loose objects and ends that.
+
+**What other hosts see.** Every host with the Space mounted shows the contributions of all workspaces that it does not hold itself:
+
+| Contributed | Shown on other hosts |
+|---|---|
+| Branch or bookmark `<branch>` | `refs/remotes/space/<ws>/<branch>` |
+| Current commit | `refs/remotes/space/<ws>/head`, so work without a branch is visible too |
+| Artifact `<key>` | `artifacts/.ws/<ws>/<key>`, read-only |
+
+A branch and a workspace may have the same name. `refs/remotes/space/` belongs to `kleya-spaced`, which replaces what programs change there. Nothing else in a snapshot is used, whatever a writer puts into it: no hook, config, tag or other ref of another host.
+
+- **When.** A host looks for changed leases when it mounts the Space, when it attaches a workspace, when a peer announces a snapshot, and every `SHARED_POLL_SECONDS`. It lists `leases/` and reads only records whose ETag has changed. What cannot be applied is tried again after 30 seconds, then after twice as long each time, up to 10 minutes. The kernel may show the older state for up to three seconds more.
+- **Objects are checked first.** Git returns an object with the wrong content without an error. So the daemon downloads each contributed object in the background, checks that its content matches its name, and only then puts it into `repo/.git/objects/`. Packs go through `git index-pack`, which builds the index anew. An object or a pack that fails is left out.
+- **Then the refs.** A branch is shown only if every object it leads to is there. Otherwise the last shown value stays, and `status` reports the missing one. Refs, artifacts and the note of what was applied change in one transaction. If Git holds a lock on one of the refs, the change waits for the next attempt.
+- **Merging** `space/<ws>/<branch>` is an ordinary Git merge without a fetch. With `jj`, run `jj git import` first. The merged objects become part of the contribution of the host that merged them, which therefore does not depend on the other one.
+
+**Moving a workspace.** The next holder takes the contribution over as its own, in one transaction after the objects are there:
+
+- The worktree directory is replaced, so branch, index and an unfinished merge or rebase go on where they were. `gitdir` and `commondir` are written by each host itself.
+- Branches and bookmarks become branches of this host. A branch that only the last holder has changed moves, also by a rewrite or deletion, and so does one whose new value contains the local one. If both have changed it differently, or it is checked out in another workspace of this host, the local value stays and the contributed one is kept at `refs/heads/space-diverged/<branch>-<endpoint_short>`. If the branch of the workspace then has another value than the index and the files are from, the worktree's `HEAD` is detached at that commit.
+- `jj` operations are added. Their heads replace those of this host only if they contain them. `jj` cannot be relied on to merge the others: two operations that rebase in opposite directions can leave its repository unusable. In that case the operations of this host stay, `status` says so, and the work goes on in a new `jj` workspace from `space/<ws>/head`.
+- An artifact whose path has another content on this host becomes `<name>.conflict-<endpoint_short>`.
+
+`status` lists the kept branches and artifacts until they are deleted. `kleya space ws attach` waits up to 8 seconds for the takeover, which otherwise ends in the background. Until it has ended, snapshots of the workspace repeat the contribution unchanged, so nothing is lost if this host stops or gives the workspace back.
+
+A host that lost a workspace keeps its refs and objects, and contributes them through the next one that it leases. The [quarantine](01-domain-model.md#lifecycle-workspace-lease-and-partition-fencing) has them as well.
 
 ---
 
@@ -71,8 +124,8 @@ Direct working-tree file creation at `repo/` outside `.git/` and `.jj/` returns 
 Initializing a Jujutsu workspace (`ws/<ws>/`) writes `ws/<ws>/.jj/repo` containing the relative byte string `../../../repo/.jj/repo` (resolved relative to `ws/<ws>/.jj/`, with `repo/.jj/repo/store/git_target` pointing to `../../../.git`), registers `../../../ws/<ws>` in `repo/.jj/repo/workspace_store/`, and creates `ws/<ws>/.jj/working_copy/` inside Slice 3 (`LeasedWorkspace(<ws>)`).
 
 - Working-copy lock files (`working_copy.lock`), `checkout`, and `tree_state` remain private to `<ws>`'s single-writer lease.
-- New commits, trees, blobs, and operation records written under `repo/.jj/repo/store/`, `repo/.git/objects/`, `repo/.jj/repo/op_store/`, and `repo/.jj/repo/index/` replicate asynchronously as immutable Slice 1 objects.
-- Directory mutations in `repo/.jj/repo/op_heads/heads/` map to an Observed-Remove Set backed by AEAD-sealed `refs/op_heads/<op_mac>.sealed` objects in S3 (where `<op_mac>` is hex `blake3::keyed_hash(&k_name, op_id.as_bytes())` and the decrypted payload is a writer-signed `OpHeadRecord`) plus `AnnounceOpHeads` frames over `kleya/space/1`. Concurrent `jj` commands in different regions leave multiple head IDs present, which `jj` merges automatically on the next invocation using its operation DAG (`View::wc_commit_ids` keys working-copy commits by `WorkspaceId`).
+- Commits, trees and blobs in `repo/.git/objects/` reach every host as [contributions](#contributions). `repo/.jj/repo/store/` and `op_store/` only move with a workspace, and `jj` rebuilds `repo/.jj/repo/index/` on each host.
+- Each host has its own operation heads in `repo/.jj/repo/op_heads/heads/`. Bookmarks of other hosts are read from their operations and shown as Git refs, because `jj` does not export them to Git by itself in this layout. The formats for sharing operation heads, `refs/op_heads/<op_mac>.sealed` with an `OpHeadRecord` and `AnnounceOpHeads`, are specified, but nothing writes them yet.
 
 ---
 
@@ -83,7 +136,7 @@ When Git worktrees are enabled on a Space (`--vcs git` or `--vcs both`), `kleya-
 1. **Relative pointer paths.** `repo/.git/config` sets `worktree.useRelativePaths = true` (Git 2.48+). `ws/<ws>/.git` stores `gitdir: ../../repo/.git/worktrees/<ws>` and `repo/.git/worktrees/<ws>/gitdir` stores `../../../../ws/<ws>/.git` (with `commondir` set to `../..`) so mounts at `/Users/<op>/space/<name>` and `/home/ec2-user/space/<name>` resolve identically. If an older Git client writes an absolute host prefix matching the local mount root, `kleya-spaced` rewrites it to the matching relative form before snapshotting.
 2. **Lease-bound worktree index.** `repo/.git/worktrees/<ws>/` (`index`, `HEAD`, `logs/`, `commondir`) routes to `LeasedWorkspace(<ws>)`. `git status`, `git diff`, and `git add` run locally with zero network round trips.
 3. **Disabled background garbage collection.** `repo/.git/config` enforces `gc.auto = 0` and `maintenance.auto = false`. Worker hosts never unlink loose objects or rewrite packfiles implicitly. Stored snapshots, packlets and claims are deleted only by `kleya space gc`, which holds `refs/git_lock.sealed` and keeps every object younger than `GC_RETENTION_SECONDS`, as specified in ["Snapshot commit and garbage collection"](03-sparse-storage-and-s3.md#snapshot-commit-and-garbage-collection).
-4. **Coordinated ref locks with offline journal fallback.** Creating a `.lock` file under `repo/.git/refs/` or `repo/.git/packed-refs.lock` while online acquires `refs/git_lock.sealed` via S3 `If-None-Match: "*"` (`GIT_LOCK_TTL_SECONDS = 15`), flushes referenced Slice 1 objects before committing the ref rename, and releases `refs/git_lock.sealed` with `If-Match`. While offline, ref transitions `(ref_name, old_oid, new_oid)` record in the encrypted local journal and replay via compare-and-swap on reconnect; if `ref_name` moved away from `old_oid` remotely, `kleya-spaced` preserves `new_oid` at `refs/heads/space-diverged/<branch>-<endpoint_short>` without overwriting the remote ref. The age of a lock is the store's current time minus the store's modification time for `refs/git_lock.sealed`. A lock younger than `GIT_LOCK_TTL_SECONDS` blocks other writers. An older one may be replaced with `If-Match` on its ETag. A lock that verifies under the stored-record rules, with `acquired_at` as its `record_time`, may also be replaced once its own `expires_at` has passed by the store's time, so a holder can release it early. Nothing inside the lock can extend its life or prevent its replacement, and a lock that cannot be decrypted or verified ages in the same way. A holder that renews its lock writes the object again.
+4. **Local ref locks.** Git and `jj` lock and update refs on the local mount without waiting for the network, online or offline. Refs reach other hosts as [contributions](#contributions). `refs/git_lock.sealed` is held during garbage collection and repair, and while an old [claim](#coordination-in-shared) is replaced (`GIT_LOCK_TTL_SECONDS = 15`). It is acquired with `If-None-Match: "*"` and released with `If-Match`. The age of a lock is the store's current time minus the store's modification time for `refs/git_lock.sealed`. A lock younger than `GIT_LOCK_TTL_SECONDS` blocks other writers. An older one may be replaced with `If-Match` on its ETag. A lock that verifies under the stored-record rules, with `acquired_at` as its `record_time`, may also be replaced once its own `expires_at` has passed by the store's time, so a holder can release it early. Nothing inside the lock can extend its life or prevent its replacement, and a lock that cannot be decrypted or verified ages in the same way. A holder that renews its lock writes the object again.
 
 ---
 
@@ -123,7 +176,7 @@ Before an NFS client replaces or removes a file that a program has open, it rena
 **Assumptions**
 
 - An exclusive creation succeeds for a program only if the server has answered a `CREATE3`. An NFS client may refuse one by itself if its `LOOKUP3` finds the file. Measured on 2026-12-24 with five mounts of the Linux client: ten programs (`set -o noclobber` in bash, `open` with `O_CREAT|O_EXCL`, and Python's mode `x`) claimed the same name at once, three of them after listing the directory, and every name was released and claimed a second time. In 1,000 rounds each over MinIO, AWS S3 and Cloudflare R2, every round had exactly one winner. Losing took 29, 123 and 319 ms at the median, and 1.1 s at most. The Apple client is only tested with several mounts on one host.
-- Git 2.48 or newer and `jj` are installed on Kleya Nodes by the bootstrap template; the VFS relative-path normalizer covers older local Git installations on operator laptops.
+- Git 2.48 or newer and `jj` 0.39.0 or newer are installed on Kleya Nodes by the bootstrap template; the VFS relative-path normalizer covers older local Git installations on operator laptops.
 
 **Decisions**
 
@@ -134,6 +187,12 @@ Before an NFS client replaces or removes a file that a program has open, it rena
 - *Note a claim before it is sent.* **Undo what no program was told of.** A creation that has failed for its program could otherwise block the task until the grant ends. The cost is two transactions of the local store for each claim.
 - *Hold the reply for the Git lock.* **Wait instead of returning `NFS3ERR_JUKEBOX`.** Clients repeat after 4 to 16 s, which is most of `CLAIM_TIMEOUT_SECONDS`.
 - *In-place scratch default.* **Keep Slice 4 directories such as `node_modules/` and `target/` in-place inside the encrypted local upper store and expose `kleya space scratch <path|clean>` for mount-local scratch management.** Node's module resolver resolves symlinks by default and breaks peer-dependency lookup when `node_modules` points outside the project hierarchy, while in-place upper extents preserve memory-key encryption at rest.
+
+- *Contributions travel in the workspace snapshot.* **No record type of their own.** The lease already gives them a single writer, authority, confirmation and protection from garbage collection.
+- *Contribute every own object.* **Do not work out which ones the branches need.** That takes no Git command and cannot leave out an object that a program was just about to use. The cost is that objects which no branch needs any more are kept until `git gc` deletes them.
+- *Check contributed objects.* **Download and verify them before Git can see them.** Git looks in packs before loose objects, so a writer could otherwise replace a file in the history of others. The cost is that contributions do not hydrate on demand.
+- *Never move the branch of another workspace.* **Keep the contributed value beside it.** Moving it would make the next commit there undo the other host's work without a word.
+- *Hooks and config stay on the host.* **Both can run commands.** Sharing them would let a writer run code on every other host.
 
 **Open questions**
 

@@ -11,9 +11,9 @@ use kleya_ipc::{
     PrivateUnixListener, KLEYAD_SOCKET_NAME,
 };
 use space_core::model::{
-    DurabilityStatus, LocalStoreRecord, SpaceId, SpaceIpcErrorCode, SpaceIpcRequest,
-    SpaceIpcResponse, SpaceName, UnpublishedArea, WorkspaceDurability, WorkspaceFlushState,
-    WorkspaceName, LOCAL_STORE_RECORD_FILE,
+    DurabilityStatus, LocalStoreRecord, SharedPublicationState, SharedPublicationStatus, SpaceId,
+    SpaceIpcErrorCode, SpaceIpcRequest, SpaceIpcResponse, SpaceName, UnpublishedArea,
+    WorkspaceDurability, WorkspaceFlushState, WorkspaceName, LOCAL_STORE_RECORD_FILE,
 };
 use std::{
     fs,
@@ -36,6 +36,7 @@ fn edited() -> DurabilityStatus {
             last_error: None,
         }],
         unpublished_areas: vec![UnpublishedArea::Repo],
+        ..DurabilityStatus::default()
     }
 }
 
@@ -343,6 +344,24 @@ async fn status_tells_what_exists_here_only() {
     assert_eq!(durability["unpublished_areas"][0], "repo");
     assert_eq!(json["data"]["store_retained"], false);
     assert_eq!(json["data"]["store_flushed"], serde_json::Value::Null);
+    assert_eq!(durability["shared"]["state"], "clean");
+
+    let host = Host::new();
+    let shared = SharedPublicationStatus {
+        state: SharedPublicationState::Pending,
+        last_applied_at: Some(1_760_000_000),
+        unpublished: vec!["refs/stash".into(), "refs/tags/v1".into()],
+        ..SharedPublicationStatus::default()
+    };
+    let durability = DurabilityStatus {
+        shared,
+        ..DurabilityStatus::default()
+    };
+    host.serve(status(false, Some(durability)), unmounted(false, None));
+    let (_, stdout, _) = host.run(&["status", "demo"]).await;
+    let expected = "shared state=pending last_published=- last_applied=2025-10-09T08:53:20Z \
+                    local_only=refs/stash,refs/tags/v1";
+    assert_eq!(stdout.lines().nth(1), Some(expected));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -384,7 +403,10 @@ async fn a_release_warns_of_commits_that_stay_here() {
         let durability = DurabilityStatus {
             workspaces: Vec::new(),
             unpublished_areas: areas,
+            ..DurabilityStatus::default()
         };
+        let mut named = durability.clone();
+        named.shared.unpublished = vec!["refs/stash".into()];
         host.serve(status(false, Some(durability)), unmounted(false, None));
         let (code, _, stderr) = host.run(&["ws", "release", "demo", "main"]).await;
         assert_eq!(code, 0, "{stderr}");
@@ -393,6 +415,10 @@ async fn a_release_warns_of_commits_that_stay_here() {
             warns,
             "{stderr}"
         );
+        let host = Host::new();
+        host.serve(status(false, Some(named)), unmounted(false, None));
+        let (_, _, stderr) = host.run(&["ws", "release", "demo", "main"]).await;
+        assert_eq!(stderr.contains("will not have them: refs/stash"), warns);
     }
 }
 

@@ -75,6 +75,7 @@ mod mounts;
 #[path = "../../space-nfs/tests/support/mod.rs"]
 mod nfs_client;
 mod retained;
+mod shared_work;
 mod system_mount;
 mod teardown;
 
@@ -255,6 +256,7 @@ fn spawn_daemon(
         clock: Arc::new(SystemClock),
         heartbeats_on_request: false,
         flushes_in_background: false,
+        follows_contributions: false,
     };
     start(opts, CancellationToken::new()).unwrap()
 }
@@ -1369,6 +1371,7 @@ fn daemon_options(
         os_mounts,
         clock,
         flushes_in_background: false,
+        follows_contributions: false,
         heartbeats_on_request: true,
     }
 }
@@ -2044,6 +2047,7 @@ async fn duplicate_space_daemon_lock_peer_presence_cleanup_and_reader_gc_rejecte
         clock: Arc::new(SystemClock),
         heartbeats_on_request: false,
         flushes_in_background: false,
+        follows_contributions: false,
     };
     assert!(start(dup_opts, CancellationToken::new()).is_err());
 

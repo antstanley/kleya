@@ -158,6 +158,7 @@ fn main() -> ExitCode {
                     clock: Arc::new(SystemClock),
                     heartbeats_on_request: false,
                     flushes_in_background: true,
+                    follows_contributions: true,
                 })
                 .await
             }

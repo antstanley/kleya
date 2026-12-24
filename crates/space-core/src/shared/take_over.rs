@@ -1,0 +1,329 @@
+//! What becomes of the branches in a contribution when its workspace moves to another holder.
+//!
+//! The next holder has branches of its own, perhaps from an earlier time at which it held the
+//! same workspace. No commit may get lost, and what somebody has done on purpose must stay done.
+
+use super::{
+    copy_suffix,
+    ref_merge::{copy_place, copy_ref},
+    refs::clashes,
+    since, Ancestry, AncestryQuestion, HeldRefs, Oid, RefName, Since,
+};
+use std::{
+    cell::RefCell,
+    collections::{BTreeMap, BTreeSet},
+};
+
+/// Branches by their full name.
+pub type Branches = BTreeMap<RefName, Oid>;
+
+/// The three states, and what is known beside them.
+#[derive(Debug, Clone, Copy)]
+pub struct TakeOverInput<'a> {
+    /// Short name of the host that made the contribution. It ends the names of copies.
+    pub author_short: &'a str,
+    /// Branches that this host has contributed through the workspace last, or has taken over with
+    /// it. Empty if it never held the workspace.
+    pub bases: &'a Branches,
+    /// Branches of this host.
+    pub local: &'a Branches,
+    /// Names of other refs and unreadable files that no branch may replace.
+    pub blocked: &'a BTreeSet<RefName>,
+    /// Branches in the contribution.
+    pub contributed: &'a Branches,
+    /// Branches that must not move here.
+    pub held: &'a HeldRefs,
+    /// What is known about commits.
+    pub ancestry: &'a Ancestry,
+}
+
+/// What a new holder has to change.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct TakeOver {
+    /// New value of each branch that changes, or `None` for one that is deleted.
+    pub changes: BTreeMap<RefName, Option<Oid>>,
+    /// Branches of which this host has another value, with the name under which it keeps the
+    /// contributed one.
+    pub diverged: BTreeMap<RefName, RefName>,
+    /// Questions that would change the result if they were answered.
+    pub open: BTreeSet<AncestryQuestion>,
+}
+
+/// Merge the branches of a contribution into those of its new holder.
+///
+/// A missing answer about two commits counts as "neither contains the other", which only leads to
+/// a copy that was not necessary.
+#[must_use]
+pub fn take_over(input: TakeOverInput<'_>) -> TakeOver {
+    let open = RefCell::new(BTreeSet::new());
+    let contains = |descendant: Oid, ancestor: Oid| {
+        let question = AncestryQuestion {
+            ancestor,
+            descendant,
+        };
+        input.ancestry.get(question).unwrap_or_else(|| {
+            open.borrow_mut().insert(question);
+            false
+        })
+    };
+    let mut result = input.local.clone();
+    let mut done = TakeOver::default();
+    let mut copies = Vec::new();
+    let is_free = |name| !input.held.0.contains(name) && !input.blocked.contains(name);
+    // Deletions come first, because `a` can only become a branch once `a/b` is gone.
+    for (name, base) in input.bases {
+        let is_deleted = !input.contributed.contains_key(name);
+        if is_deleted && input.local.get(name) == Some(base) && is_free(name) {
+            result.remove(name);
+        }
+    }
+    for (name, theirs) in input.contributed {
+        let mine = input.local.get(name);
+        let wins = match (since(input.bases.get(name), mine, Some(theirs)), mine) {
+            (Since::Same | Since::Here, _) => continue,
+            (Since::There, _) | (Since::Both, None) => true,
+            (Since::Both, Some(mine)) if contains(*mine, *theirs) => continue,
+            (Since::Both, Some(mine)) => contains(*theirs, *mine),
+        };
+        // A branch that is here already has no name in its way.
+        let has_room = mine.is_some() || !clashes(&result, name.as_str());
+        if wins && has_room && is_free(name) {
+            result.insert(name.clone(), *theirs);
+        } else {
+            copies.push((name, *theirs));
+        }
+    }
+    for (name, oid) in copies {
+        let copy = keep_copy(&mut result, input, name, oid);
+        done.diverged.insert(name.clone(), copy);
+    }
+    for name in input.local.keys().chain(result.keys()) {
+        if input.local.get(name) != result.get(name) {
+            done.changes.insert(name.clone(), result.get(name).copied());
+        }
+    }
+    done.open = open.into_inner();
+    done
+}
+
+/// Keep `oid` under a name that says from which host and branch it comes.
+fn keep_copy(result: &mut Branches, input: TakeOverInput<'_>, name: &RefName, oid: Oid) -> RefName {
+    let (dir, tail) = copy_place(name);
+    let mut number = 1;
+    loop {
+        let copy = copy_ref(dir, tail, &copy_suffix(input.author_short, number));
+        if result.get(&copy) == Some(&oid) {
+            return copy;
+        }
+        let is_new = !result.contains_key(&copy) && !input.blocked.contains(&copy);
+        if is_new && !clashes(result, copy.as_str()) {
+            result.insert(copy.clone(), oid);
+            return copy;
+        }
+        // There are more numbers than branches.
+        number += 1;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const AUTHOR: &str = "0a0b0c0d";
+
+    fn name(text: &str) -> RefName {
+        RefName::new(text).unwrap()
+    }
+
+    /// The commit that contains the changes whose bits are set in `changes`.
+    fn commit(changes: u8) -> Oid {
+        let mut bytes = [0xc0; 20];
+        bytes[19] = changes;
+        Oid::from_bytes(bytes).unwrap()
+    }
+
+    fn changes(oid: Oid) -> u8 {
+        (0..=u8::MAX).find(|bits| commit(*bits) == oid).unwrap()
+    }
+
+    fn ancestry() -> Ancestry {
+        let mut ancestry = Ancestry::default();
+        for (ancestor, descendant) in (0..16).flat_map(|a| (0..16).map(move |b| (a, b))) {
+            let question = AncestryQuestion {
+                ancestor: commit(ancestor),
+                descendant: commit(descendant),
+            };
+            ancestry.insert(question, ancestor & descendant == ancestor);
+        }
+        ancestry
+    }
+
+    fn branches(entries: &[(&str, u8)]) -> Branches {
+        let entries = entries.iter();
+        entries
+            .map(|(branch, bits)| (name(&format!("refs/heads/{branch}")), commit(*bits)))
+            .collect()
+    }
+
+    struct Case {
+        bases: Branches,
+        local: Branches,
+        contributed: Branches,
+        held: HeldRefs,
+        blocked: BTreeSet<RefName>,
+    }
+
+    impl Case {
+        fn new(bases: &[(&str, u8)], local: &[(&str, u8)], contributed: &[(&str, u8)]) -> Self {
+            Self {
+                bases: branches(bases),
+                local: branches(local),
+                contributed: branches(contributed),
+                held: HeldRefs::default(),
+                blocked: BTreeSet::new(),
+            }
+        }
+
+        fn run(&self, ancestry: &Ancestry) -> (Branches, TakeOver) {
+            let done = take_over(TakeOverInput {
+                author_short: AUTHOR,
+                bases: &self.bases,
+                local: &self.local,
+                blocked: &self.blocked,
+                contributed: &self.contributed,
+                held: &self.held,
+                ancestry,
+            });
+            let mut result = self.local.clone();
+            for (name, value) in &done.changes {
+                result.remove(name);
+                result.extend(value.map(|oid| (name.clone(), oid)));
+            }
+            (result, done)
+        }
+    }
+
+    #[test]
+    fn the_newer_side_wins_and_deletions_stand() {
+        let cases = [
+            // Only there: new, moved, rewritten, deleted.
+            Case::new(&[], &[], &[("main", 1)]),
+            Case::new(&[("main", 1)], &[("main", 1)], &[("main", 3)]),
+            Case::new(&[("main", 1)], &[("main", 1)], &[("main", 2)]),
+            Case::new(
+                &[("main", 1), ("old", 1)],
+                &[("main", 1), ("old", 1)],
+                &[("main", 1)],
+            ),
+            // `a/b` made room for `a`, and the other way round.
+            Case::new(&[("a/b", 1)], &[("a/b", 1)], &[("a", 1)]),
+            Case::new(&[("a", 1)], &[("a", 1)], &[("a/b", 1)]),
+            // On both sides, but one contains the other.
+            Case::new(&[], &[("main", 1)], &[("main", 3)]),
+        ];
+        for case in cases {
+            let (result, done) = case.run(&ancestry());
+            assert_eq!(result, case.contributed);
+            assert!(done.diverged.is_empty() && done.open.is_empty(), "{done:?}");
+        }
+        let kept = [
+            Case::new(&[("main", 1)], &[], &[("main", 1)]),
+            Case::new(&[("main", 1)], &[("main", 2)], &[("main", 1)]),
+            Case::new(&[("main", 1)], &[("main", 2)], &[]),
+            Case::new(&[], &[("main", 3)], &[("main", 1)]),
+            Case::new(&[], &[("main", 1), ("mine", 2)], &[("main", 1)]),
+        ];
+        for case in kept {
+            let (result, done) = case.run(&ancestry());
+            assert_eq!(result, case.local);
+            assert_eq!(done, TakeOver::default());
+        }
+    }
+
+    #[test]
+    fn a_commit_that_cannot_have_its_branch_gets_a_name_of_its_own() {
+        let copy = format!("space-diverged/main-{AUTHOR}");
+        let diverged = Case::new(&[], &[("main", 1)], &[("main", 2)]);
+        let mut held = Case::new(&[("main", 1)], &[("main", 1)], &[("main", 3)]);
+        held.held.0.insert(name("refs/heads/main"));
+        let mut blocked = Case::new(&[], &[], &[("main", 3)]);
+        blocked.blocked.insert(name("refs/heads/main"));
+        let in_the_way = Case::new(&[], &[("main/x", 1)], &[("main", 3)]);
+        for case in [diverged, held, blocked, in_the_way] {
+            let (result, done) = case.run(&ancestry());
+            let mut expected = case.local.clone();
+            let main = name("refs/heads/main");
+            expected.extend(branches(&[(&copy, changes(case.contributed[&main]))]));
+            assert_eq!(result, expected);
+            assert_eq!(done.diverged.len(), 1);
+        }
+        // A copy that is there already is used, and one with another commit is kept.
+        let again = Case::new(&[], &[("main", 1), (&copy, 2)], &[("main", 2)]);
+        assert_eq!(again.run(&ancestry()).0, again.local);
+        let second = Case::new(&[], &[("main", 1), (&copy, 4)], &[("main", 2)]);
+        let (result, done) = second.run(&ancestry());
+        assert_eq!(done.changes.len(), 1);
+        assert_eq!(result.len(), 3);
+    }
+
+    #[test]
+    fn a_missing_answer_leads_to_a_copy_and_a_question() {
+        let case = Case::new(&[], &[("main", 1)], &[("main", 3)]);
+        let (result, done) = case.run(&Ancestry::default());
+        assert_eq!(done.open.len(), 2);
+        assert_eq!(result[&name("refs/heads/main")], commit(1));
+        assert_eq!(done.diverged.len(), 1);
+    }
+
+    /// Every combination of three branches, of which two are in each other's way.
+    #[test]
+    fn no_commit_gets_lost_and_a_second_time_changes_nothing() {
+        let ancestry = ancestry();
+        let values = [0_u8, 1, 2, 3];
+        let state = |number: usize| {
+            let names = ["a", "a/b", "c"];
+            let picks = [number % 4, number / 4 % 4, number / 16 % 4].map(|at| values[at]);
+            let entries: Vec<_> = names
+                .into_iter()
+                .zip(picks)
+                .filter(|(_, v)| *v > 0)
+                .collect();
+            (picks[0] == 0 || picks[1] == 0).then(|| branches(&entries))
+        };
+        let states: Vec<Branches> = (0..64).filter_map(state).collect();
+        assert_eq!(states.len(), 28);
+        for (bases, local) in states
+            .iter()
+            .flat_map(|b| states.iter().map(move |l| (b, l)))
+        {
+            for contributed in &states {
+                let mut case = Case::new(&[], &[], &[]);
+                (case.bases, case.local) = (bases.clone(), local.clone());
+                case.contributed.clone_from(contributed);
+                let (result, _) = case.run(&ancestry);
+                let is_kept = |oid: &Oid| {
+                    let has = |other: &Oid| changes(*other) & changes(*oid) == changes(*oid);
+                    result.values().any(has)
+                };
+                for (name, oid) in contributed {
+                    let is_replaced = bases.get(name) == Some(oid);
+                    assert!(
+                        is_replaced || is_kept(oid),
+                        "{bases:?} {local:?} {contributed:?}"
+                    );
+                }
+                for (name, oid) in local {
+                    let is_replaced = bases.get(name) == Some(oid);
+                    assert!(
+                        is_replaced || is_kept(oid),
+                        "{bases:?} {local:?} {contributed:?}"
+                    );
+                }
+                assert!(result.keys().all(|name| !clashes(&result, name.as_str())));
+                case.bases.clone_from(contributed);
+                case.local = result;
+                assert_eq!(case.run(&ancestry).1.changes, BTreeMap::new());
+            }
+        }
+    }
+}

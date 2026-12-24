@@ -331,12 +331,12 @@ async fn a_snapshot_contains_the_files_as_they_were_when_it_was_begun() {
         create(&vfs, "cut", &old).await,
         create(&vfs, "gone", &old).await,
     ];
-    assert!(vfs.edit_times(&dev()).is_some());
+    assert!(vfs.edit_times(&dev(), false).is_some());
     let captures = [
-        vfs.begin_capture(&dev()).unwrap(),
-        vfs.begin_capture(&dev()).unwrap(),
+        vfs.begin_capture(&dev(), false).unwrap(),
+        vfs.begin_capture(&dev(), false).unwrap(),
     ];
-    assert_eq!(vfs.edit_times(&dev()), None);
+    assert_eq!(vfs.edit_times(&dev(), false), None);
     let files_before = extent_files(dir.path());
 
     let _ = vfs.write(inos[0], extent + 1, b"new").await.unwrap();
@@ -381,7 +381,7 @@ async fn what_a_dead_process_kept_for_a_snapshot_is_removed() {
     let (vfs, _) = mount(dir.path());
     let ino = create(&vfs, "a", &[1; 600]).await;
     let files = extent_files(dir.path());
-    let capture = vfs.begin_capture(&dev()).unwrap();
+    let capture = vfs.begin_capture(&dev(), false).unwrap();
     let _ = vfs.write(ino, 0, &[2; 600]).await.unwrap();
     vfs.store.sync().unwrap();
     assert_eq!(extent_files(dir.path()), files + 1);
@@ -406,7 +406,7 @@ async fn a_file_whose_old_content_was_given_up_is_held_while_it_is_read() {
     let (vfs, _) = mount(dir.path());
     let ino = create(&vfs, "a", &[1; 600]).await;
     assert!(!vfs.store.give_up_pinned(), "nothing is kept");
-    let capture = vfs.begin_capture(&dev()).unwrap();
+    let capture = vfs.begin_capture(&dev(), false).unwrap();
     let extents = capture.view.extents(ino).unwrap();
     let _ = vfs.write(ino, 0, &[2; 600]).await.unwrap();
     assert!(vfs.store.give_up_pinned() && !vfs.store.give_up_pinned());
@@ -435,18 +435,18 @@ async fn only_the_first_edit_after_a_snapshot_is_signalled() {
     let signal = Arc::new(Notify::new());
     vfs.signal_edits(Arc::clone(&signal));
     let ino = create(&vfs, "a", &[1; 10]).await;
-    let first = vfs.edit_times(&dev()).unwrap();
+    let first = vfs.edit_times(&dev(), false).unwrap();
     signal.notified().await;
     tokio::time::advance(Duration::from_secs(5)).await;
     let _ = vfs.write(ino, 0, &[2; 10]).await.unwrap();
-    let both = vfs.edit_times(&dev()).unwrap();
+    let both = vfs.edit_times(&dev(), false).unwrap();
     assert_eq!(both.first, first.first);
     assert_eq!(both.last - first.last, Duration::from_secs(5));
     let mut again = Box::pin(signal.notified());
     assert!(timeout(Duration::from_secs(1), &mut again).await.is_err());
 
-    drop(vfs.begin_capture(&dev()).unwrap());
-    assert_eq!(vfs.edit_times(&dev()), None);
+    drop(vfs.begin_capture(&dev(), false).unwrap());
+    assert_eq!(vfs.edit_times(&dev(), false), None);
     let _ = vfs.write(ino, 0, &[3; 10]).await.unwrap();
     timeout(Duration::from_secs(1), again).await.unwrap();
 }

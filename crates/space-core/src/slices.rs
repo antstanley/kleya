@@ -21,6 +21,8 @@ pub const VIRTUAL_ALLOWED_SIGNERS_PATH: &str = "repo/.git/kleya-space/allowed_si
 pub enum SliceRoute {
     /// Virtual top-level container directories (`""`, `repo`, `repo/.git`, `repo/.jj`, `ws`).
     RootVirtual,
+    /// Artifacts of the workspaces of other hosts, which nobody can change here.
+    ContributionReadOnly,
     /// Slice 1: append-only content-addressed objects or immutable published artifacts.
     UnionCas {
         /// `true` when under `artifacts/` (publish-once, read-only once committed).
@@ -54,7 +56,10 @@ impl SliceRoute {
             Self::Coord { .. } => Some(SliceKind::Coord),
             Self::LeasedWorkspace(_) => Some(SliceKind::LeasedWorkspace),
             Self::LocalScratch(_) => Some(SliceKind::LocalScratch),
-            Self::RootVirtual | Self::QuarantineReadOnly | Self::ForbiddenRepoRoot => None,
+            Self::RootVirtual
+            | Self::QuarantineReadOnly
+            | Self::ContributionReadOnly
+            | Self::ForbiddenRepoRoot => None,
         }
     }
 }
@@ -182,6 +187,9 @@ pub fn is_git_ref_lock_path(rel_path: &str) -> bool {
                 .is_some_and(|ext| ext.eq_ignore_ascii_case("lock")))
 }
 
+/// Directory with the artifacts that other workspaces contribute, each below its name.
+pub const CONTRIBUTED_ARTIFACTS: &str = "artifacts/.ws";
+
 /// Route a Space-relative path to its consistency slice according to `02-namespace-and-vcs.md`.
 #[must_use]
 pub fn route_path(rel_path: &str, ignore: &SpaceIgnore) -> SliceRoute {
@@ -193,6 +201,10 @@ pub fn route_path(rel_path: &str, ignore: &SpaceIgnore) -> SliceRoute {
         )
     {
         return SliceRoute::RootVirtual;
+    }
+
+    if norm == CONTRIBUTED_ARTIFACTS || norm.starts_with("artifacts/.ws/") {
+        return SliceRoute::ContributionReadOnly;
     }
 
     // `artifacts/` -> Slice 1 UnionCas
@@ -303,6 +315,18 @@ mod tests {
         assert_eq!(
             route_path("repo/.jj/repo/store/git_target", &ignore),
             SliceRoute::UnionCas { is_artifact: false }
+        );
+        assert_eq!(
+            route_path("artifacts/.ws/agent-1/report.md", &ignore),
+            SliceRoute::ContributionReadOnly
+        );
+        assert_eq!(
+            route_path("artifacts/.ws", &ignore),
+            SliceRoute::ContributionReadOnly
+        );
+        assert_eq!(
+            route_path("artifacts/.wsx", &ignore),
+            SliceRoute::UnionCas { is_artifact: true }
         );
         assert_eq!(
             route_path("artifacts/v1/kleya.tar.xz", &ignore),

@@ -850,6 +850,11 @@ pub struct SnapshotHeader {
     pub parent_snapshot: Option<Blake3Digest>,
     /// Root directory `children_blake3` digest.
     pub root_tree: Blake3Digest,
+    /// Digest of a directory that belongs to the workspace but lies outside `ws/<ws>/`: its Git
+    /// worktree state, its current commit and the contribution of its writer. Only a
+    /// `LeasedWorkspace` snapshot has one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub linked_tree: Option<Blake3Digest>,
     /// Unix creation timestamp.
     pub created_at: u64,
     /// Authoring peer endpoint ID.
@@ -881,6 +886,11 @@ impl SnapshotHeader {
                 }
             }
             SliceKind::UnionCas | SliceKind::Coord => {
+                if self.linked_tree.is_some() {
+                    return Err(SpaceError::Validation {
+                        reason: "only a leased-workspace snapshot can have a linked_tree".into(),
+                    });
+                }
                 if self.workspace.is_some() || self.epoch != 0 {
                     return Err(SpaceError::Validation {
                         reason: "non-workspace snapshot requires workspace=null and epoch=0".into(),

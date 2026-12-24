@@ -477,7 +477,7 @@ async fn on_a_full_volume_flushed_files_make_room_for_edits() {
     vfs.carry_chunks(&workspace, Arc::new([chunk].into()));
     vfs.record_flushed(&flushed).unwrap();
     // One batch of 64 files is not enough for this, and two are.
-    let begun = vfs.begin_capture(&workspace).unwrap();
+    let begun = vfs.begin_capture(&workspace, false).unwrap();
     vfs.write(large, end, &mib(6, 2)).await.unwrap();
     assert_eq!(vfs.store().pinned_extents(), 0, "it would keep all of them");
     drop(begun);
@@ -488,7 +488,7 @@ async fn on_a_full_volume_flushed_files_make_room_for_edits() {
     }
 
     // A snapshot keeps what the file was, until somebody needs the space.
-    let capture = vfs.begin_capture(&workspace).unwrap();
+    let capture = vfs.begin_capture(&workspace, false).unwrap();
     capture.pin.narrow([large].into());
     vfs.write(large, 0, &mib(3, 3)).await.unwrap();
     assert_eq!(vfs.store().pinned_extents(), 3 * 16);

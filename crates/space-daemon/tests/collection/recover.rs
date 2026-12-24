@@ -609,3 +609,32 @@ async fn recover_leaves_a_lease_alone_that_passes_after_all() {
     assert_eq!((again, line.count(Op::Put, "")), (WorkerResponse::Ok, 0));
     d.host.stop().await;
 }
+
+/// Files in `artifacts/` are in the linked tree of the snapshot.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_repair_keeps_contributions_and_lists_their_lost_files() {
+    let lab = Lab::new(0xDF).await;
+    let mut host = lab.host().await;
+    host.hold(false).await;
+    // Each file has its own packlet.
+    for (n, name) in [(1, "lost.bin"), (2, "kept.bin")] {
+        host.write(&format!("agent-1/{name}"), &content(n)).await;
+        let (from, to) = (format!("ws/agent-1/{name}"), format!("artifacts/{name}"));
+        host.move_out(&from, &to).await;
+        host.flush().await.unwrap();
+    }
+    host.crash_and_lose_the_store().await;
+    lab.delete(&lab.packlet_with(&content(1)).await).await;
+    lab.clock.advance(1);
+    let plan = lab.plan(Options::default()).await;
+    assert_eq!(plan.source, PlanSource::None);
+    assert_eq!(plan.lost_files, ["artifacts/lost.bin"]);
+
+    let done = into_recovered(lab.repair(ACCEPT_LOSS).await.unwrap());
+    let key = s3_keys::snapshot(&done.1);
+    let stored = lab.disk.get(&key).await.unwrap().unwrap();
+    let mut bundle = decode_snapshot(&lab.seen(), &stored.bytes).unwrap();
+    bundle.header.root_tree = bundle.header.linked_tree.expect("a linked tree");
+    let rest = read_files(&bundle, &lab.chunks().await).unwrap();
+    assert_eq!(rest, files(&[("artifacts/kept.bin", &content(2))]));
+}

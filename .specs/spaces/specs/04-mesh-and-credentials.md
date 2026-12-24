@@ -58,7 +58,7 @@ Neither `kleyad` nor any `kleya-spaced` daemon ever retains the root signing pri
    - `0x03 FETCH_SNAPSHOT`: streams `.snap` bytes directly from the lease-holder before S3 packlet flush completes.
    - Opening a stream (`BusRequest::OpenStream` through claim) always runs to completion in a daemon-owned task, even when the requester has gone away; an unwanted stream is then dropped. Cancelling midway would leave a `StreamReady` reply queued on the shared session socket for the next caller. Once claimed, a stream can be cancelled at any time by dropping it. If `kleyad` does not answer within `HYDRATION_ATTEMPT_TIMEOUT_MS`, or the exchange breaks off, the peer session ends, because the reply could still arrive. The peer is then dialed again as after any session that has ended.
 
-Admission to the tunnel does not make a peer's data authoritative. Announcements are hints, and every snapshot or chunk is accepted only by a digest reached from a record accepted from the store.
+Admission to the tunnel does not make a peer's data authoritative. `AnnounceSnapshot` and `AnnounceOpHeads` make the receiver look in the store at once instead of at its next poll. Announcements are hints, and every snapshot or chunk is accepted only by a digest reached from a record accepted from the store.
 
 ---
 
