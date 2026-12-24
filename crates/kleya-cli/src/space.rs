@@ -56,6 +56,7 @@ use tokio_util::sync::CancellationToken;
 use zeroize::Zeroizing;
 
 mod access;
+mod exec;
 mod lost_record;
 mod node_access;
 mod owner;
@@ -238,7 +239,7 @@ pub async fn run_space(
                 &binding,
                 ws.as_deref(),
                 mountpoint.as_deref(),
-                map_lease_mode(lease_mode),
+                Some(map_lease_mode(lease_mode)),
                 grant_ttl_hours,
                 cancel,
             )
@@ -253,7 +254,7 @@ pub async fn run_space(
             run_verify_commit(cfg, &name, &rev, json, cancel).await
         }
         SpaceCommand::SignCommit(args) => run_sign_commit(&args).await,
-        SpaceCommand::Exec { name, ws, argv } => run_space_exec(&name, &ws, &argv).await,
+        SpaceCommand::Exec { name, ws, argv } => exec::run_space_exec(&name, &ws, &argv).await,
         SpaceCommand::Gc { name, dry_run } => run_space_gc(cfg, &name, dry_run, cancel).await,
         SpaceCommand::Recover {
             name,
@@ -489,7 +490,7 @@ async fn run_space_ws(action: SpaceWsCommand) -> Result<i32> {
                 &SpaceIpcRequest::WsAttach {
                     ipc_version: IPC_VERSION_V1,
                     workspace: ws_name.clone(),
-                    mode: map_lease_mode(lease_mode),
+                    mode: lease_mode.map(map_lease_mode),
                     takeover,
                 },
             )
@@ -702,44 +703,6 @@ async fn run_space_creds(
     }
 }
 
-async fn run_space_exec(name: &str, ws: &str, argv: &[String]) -> Result<i32> {
-    let space_name = parse_space_name(name)?;
-    let ws_name = parse_ws_name(ws)?;
-    let (program, cmd_args) = argv.split_first().ok_or_else(|| Error::ConfigInvalid {
-        reason: "exec requires a command".into(),
-    })?;
-    let resp = send_local_space_ipc(
-        space_name.as_str(),
-        &SpaceIpcRequest::ExecEnv {
-            ipc_version: IPC_VERSION_V1,
-            workspace: ws_name.clone(),
-        },
-    )
-    .await?;
-    let env = match resp {
-        SpaceIpcResponse::ExecEnv { env } => env,
-        SpaceIpcResponse::Error { code, reason } => {
-            return Err(map_space_ipc_error(
-                code,
-                space_name.as_str(),
-                Some(ws_name.as_str()),
-                reason,
-            ));
-        }
-        _ => return Err(Error::Io(io::Error::other("unexpected ExecEnv reply"))),
-    };
-
-    let status = Command::new(program)
-        .args(cmd_args)
-        .envs(env)
-        .stdin(Stdio::inherit())
-        .stdout(Stdio::inherit())
-        .stderr(Stdio::inherit())
-        .status()
-        .await?;
-    Ok(status.code().unwrap_or(1))
-}
-
 /// Implement the `ssh-keygen -Y <sign|verify|check-novalidate|find-principals>` shim.
 pub async fn run_sign_commit(args: &SignCommitArgs) -> Result<i32> {
     match args.operation.as_str() {
@@ -842,7 +805,8 @@ enum AttachHost<'a> {
 struct AttachOptions {
     mountpoint: Option<String>,
     workspace: Option<WorkspaceName>,
-    lease_mode: LeaseMode,
+    /// `None` leaves a held workspace in its mode, and attaches another as `strict`.
+    lease_mode: Option<LeaseMode>,
     grant_ttl_hours: u64,
 }
 
@@ -862,7 +826,7 @@ async fn mount_local_space(
     let options = AttachOptions {
         mountpoint: Some(mountpoint.display().to_string()),
         workspace,
-        lease_mode,
+        lease_mode: Some(lease_mode),
         grant_ttl_hours: 24,
     };
     attach_space(cfg, owner, AttachHost::Local, &options, cancel).await
@@ -1058,7 +1022,7 @@ pub async fn attach_remote_space(
     binding: &HostBinding,
     workspace: Option<&str>,
     mountpoint: Option<&str>,
-    lease_mode: LeaseMode,
+    lease_mode: Option<LeaseMode>,
     grant_ttl_hours: u64,
     cancel: &CancellationToken,
 ) -> Result<()> {
@@ -1116,7 +1080,7 @@ fn build_attach_grant_request(
         sealed_subkeys_b64: wrapped.sealed_subkeys_b64,
         mountpoint: options.mountpoint.clone(),
         workspace: options.workspace.clone(),
-        lease_mode: Some(options.lease_mode),
+        lease_mode: options.lease_mode,
     };
     request.validate().map_err(map_space_err)?;
     Ok((grant, request))
@@ -1930,7 +1894,7 @@ mod tests {
         let options = AttachOptions {
             mountpoint: Some("/home/dev/space/demo".into()),
             workspace: Some(WorkspaceName::new("main").unwrap()),
-            lease_mode: LeaseMode::Strict,
+            lease_mode: Some(LeaseMode::Strict),
             grant_ttl_hours: 12,
         };
         let (grant, req) = build_attach_grant_request(&owner, &current, enroll_resp, &options)?;

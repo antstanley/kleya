@@ -641,7 +641,7 @@ async fn ipc_workspace_leases_exec_env_creds_commit_signing_and_unmount() {
             &SpaceIpcRequest::WsAttach {
                 ipc_version: IPC_VERSION_V1,
                 workspace: ws.clone(),
-                mode: LeaseMode::Strict,
+                mode: Some(LeaseMode::Strict),
                 takeover: false,
             },
         )
@@ -1422,7 +1422,7 @@ async fn causal_spack_before_snap_flush_s3_range_hydration_when_kleyad_offline_a
             &SpaceIpcRequest::WsAttach {
                 ipc_version: IPC_VERSION_V1,
                 workspace: ws.clone(),
-                mode: LeaseMode::Optimistic,
+                mode: Some(LeaseMode::Optimistic),
                 takeover: false,
             },
         )
@@ -1515,7 +1515,7 @@ async fn causal_spack_before_snap_flush_s3_range_hydration_when_kleyad_offline_a
             &SpaceIpcRequest::WsAttach {
                 ipc_version: IPC_VERSION_V1,
                 workspace: ws.clone(),
-                mode: LeaseMode::Optimistic,
+                mode: Some(LeaseMode::Optimistic),
                 takeover: false,
             },
         )
@@ -1565,7 +1565,7 @@ async fn causal_spack_before_snap_flush_s3_range_hydration_when_kleyad_offline_a
             &SpaceIpcRequest::WsAttach {
                 ipc_version: IPC_VERSION_V1,
                 workspace: ws.clone(),
-                mode: LeaseMode::Optimistic,
+                mode: Some(LeaseMode::Optimistic),
                 takeover: false,
             },
         )
@@ -1595,7 +1595,7 @@ async fn causal_spack_before_snap_flush_s3_range_hydration_when_kleyad_offline_a
             &SpaceIpcRequest::WsAttach {
                 ipc_version: IPC_VERSION_V1,
                 workspace: ws.clone(),
-                mode: LeaseMode::Optimistic,
+                mode: Some(LeaseMode::Optimistic),
                 takeover: true,
             },
         )
@@ -1890,7 +1890,7 @@ async fn grant_expiry_and_peer_revoke_zeroize_keys_and_enforce_role_authorizatio
             &SpaceIpcRequest::WsAttach {
                 ipc_version: IPC_VERSION_V1,
                 workspace: ws.clone(),
-                mode: LeaseMode::Strict,
+                mode: Some(LeaseMode::Strict),
                 takeover: false,
             },
         )
@@ -2216,7 +2216,7 @@ impl Timed {
         let request = SpaceIpcRequest::WsAttach {
             ipc_version: IPC_VERSION_V1,
             workspace: self.ws.clone(),
-            mode: LeaseMode::Optimistic,
+            mode: Some(LeaseMode::Optimistic),
             takeover,
         };
         ipc_request(daemon.control_socket(), &request)

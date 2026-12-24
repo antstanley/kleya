@@ -194,9 +194,8 @@ struct Round {
     failed: Vec<String>,
     /// Reads after a successful write that did not return what it stored.
     stale_reads: usize,
-    /// Whether the store itself answered `304`, with its time within the accepted skew.
-    raw_304: bool,
-    raw_304_dated: bool,
+    /// If the store itself answered `304`: whether that had its time, within the accepted skew.
+    raw_304: Option<bool>,
     /// Whether the adapter took the object for unchanged, and one with another `ETag` for new.
     adapter_unchanged: bool,
     adapter_found: bool,
@@ -207,8 +206,7 @@ struct Round {
 impl Round {
     fn has_passed(&self) -> bool {
         self.writes_are_safe()
-            && self.raw_304
-            && self.raw_304_dated
+            && self.raw_304 == Some(true)
             && self.adapter_unchanged
             && self.adapter_found
     }
@@ -282,17 +280,18 @@ impl Contract {
         let raw = raw.key(self.path(key)).if_none_match(current).send().await;
         let refused = raw.err();
         let raw = refused.as_ref().and_then(|err| err.raw_response());
-        round.raw_304 = raw.is_some_and(|raw| raw.status().as_u16() == 304);
+        let raw = raw.filter(|raw| raw.status().as_u16() == 304);
         let format = aws_sdk_s3::primitives::DateTimeFormat::HttpDate;
         let date = raw.and_then(|raw| raw.headers().get("date"));
         let date =
             date.and_then(|date| aws_sdk_s3::primitives::DateTime::from_str(date, format).ok());
         let now = std::time::SystemTime::now();
         let now = now.duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
-        round.raw_304_dated = date.is_some_and(|date| {
+        let is_dated = date.is_some_and(|date| {
             let date = u64::try_from(date.secs()).unwrap();
             date.abs_diff(now) <= RECORD_TIME_SKEW_SECONDS
         });
+        round.raw_304 = raw.map(|_| is_dated);
         let asked = Instant::now();
         let same = self.store.get_if_changed(key, Some(current)).await.unwrap();
         round.check = asked.elapsed();
@@ -334,8 +333,8 @@ async fn conditional_requests_hold_in_every_round() {
     println!("read after write: {}", count(|r| r.stale_reads == 0));
     println!(
         "304: {}, with Date: {}",
-        count(|r| r.raw_304),
-        count(|r| r.raw_304_dated)
+        count(|r| r.raw_304.is_some()),
+        count(|r| r.raw_304 == Some(true))
     );
     println!("unchanged: {}", count(|r| r.adapter_unchanged));
     println!("changed: {}", count(|r| r.adapter_found));

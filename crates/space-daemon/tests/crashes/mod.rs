@@ -142,7 +142,7 @@ impl Machine {
         self.ask(SpaceIpcRequest::WsAttach {
             ipc_version: IPC_VERSION_V1,
             workspace: workspace(),
-            mode: LeaseMode::Optimistic,
+            mode: Some(LeaseMode::Optimistic),
             takeover,
         })
         .await

@@ -19,7 +19,7 @@ use space_core::{
         replay_offline_git_refs, CurrentLease, FlushOutcome, FlushStart, GitRefLockManager,
         HeldLease, OfflineGitRefTransition, RefReplayOutcome, WorkspaceLeaseManager,
     },
-    limits::{FILE_BYTES_MAX, GIT_LOCK_TTL_SECONDS, IPC_VERSION_V1, LEASE_STRICT_GRACE_SECONDS},
+    limits::{FILE_BYTES_MAX, GIT_LOCK_TTL_SECONDS, IPC_VERSION_V1},
     merkle::{build_file_entry, decode_snapshot, encode_snapshot, hash_directory, SnapshotBundle},
     model::{
         AuthorIdentity, Blake3Digest, CommitVcs, ControlFrame, GrantRole, IrohEndpointId, KeyId,

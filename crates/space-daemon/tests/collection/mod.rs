@@ -794,7 +794,7 @@ impl Host {
         self.ipc(SpaceIpcRequest::WsAttach {
             ipc_version: IPC_VERSION_V1,
             workspace: ws.clone(),
-            mode: LeaseMode::Optimistic,
+            mode: Some(LeaseMode::Optimistic),
             takeover,
         })
         .await

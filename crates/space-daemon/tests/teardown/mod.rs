@@ -452,7 +452,7 @@ async fn attaching_a_held_workspace_keeps_its_tree_and_records_the_new_mode() {
         let request = SpaceIpcRequest::WsAttach {
             ipc_version: IPC_VERSION_V1,
             workspace: t.ws.clone(),
-            mode: LeaseMode::Strict,
+            mode: Some(LeaseMode::Strict),
             takeover,
         };
         assert_eq!(send(&daemon, &request).await, SpaceIpcResponse::Ok);
