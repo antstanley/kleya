@@ -4,6 +4,7 @@
 //! when it is ready, whatever the calls before it wait for.
 
 use crate::{
+    inode_locks::InodeLocks,
     limits::{NFS_COLD_RPCS_MAX, NFS_INFLIGHT_RPCS_MAX},
     listener::Stream,
     proto::NfsStat3,
@@ -25,9 +26,52 @@ use tokio::{
 };
 use tracing::debug;
 
+/// Tells whether a call that waits may have to do so for long.
+pub(crate) struct Patience<'a> {
+    /// Lock that the call waits for, if it is known that it waits for nothing else unless it says
+    /// so.
+    lock: Option<(&'a InodeLocks, u64)>,
+    waits_long: watch::Sender<bool>,
+}
+
+impl<'a> Patience<'a> {
+    /// For a call that may wait for anything.
+    pub(crate) fn for_any_wait() -> Self {
+        Self {
+            lock: None,
+            waits_long: watch::Sender::new(true),
+        }
+    }
+
+    /// For a call that waits for the lock of `ino`.
+    pub(crate) fn for_lock(locks: &'a InodeLocks, ino: u64) -> Self {
+        Self {
+            lock: Some((locks, ino)),
+            waits_long: watch::Sender::new(false),
+        }
+    }
+
+    /// Say that the call is about to wait for something else.
+    pub(crate) fn wait_long(&self) {
+        self.waits_long.send_replace(true);
+    }
+
+    /// Return once the wait of the call can take long.
+    async fn is_needed(&self) {
+        let Some((locks, ino)) = self.lock else {
+            return;
+        };
+        let mut waits_long = self.waits_long.subscribe();
+        tokio::select! {
+            () = locks.held_long(ino) => {}
+            _ = waits_long.wait_for(|long| *long) => {}
+        }
+    }
+}
+
 /// What the calls of one connection share.
 pub(crate) struct Connection {
-    /// Places for calls that wait.
+    /// Places for calls that may wait for long.
     waiting: Semaphore,
     /// Whether the client has gone, so that nobody needs the reply of a call that waits.
     gone: watch::Sender<bool>,
@@ -58,10 +102,16 @@ impl Connection {
     ///
     /// A change in `shared/claims/` is the exception: the store decides it, and that goes on
     /// without the call. The client repeats the call and gets the outcome of the first one.
+    ///
+    /// A client sends many writes to one file at a time. All but one wait for the lock of the
+    /// file, and each only for as long as the ones before it take. Such calls need no place until
+    /// the holder of the lock has to wait itself, because they keep the calls behind them from
+    /// being read for no longer than any other work does.
     pub(crate) async fn run(
         &self,
         ctx: &ServerCtx,
         procedure: impl Future<Output = Vec<u8>>,
+        patience: &Patience<'_>,
     ) -> std::result::Result<Vec<u8>, NfsStat3> {
         // Without the scheduler's budget, a procedure is pending only while it waits.
         let mut procedure = pin!(unconstrained(procedure));
@@ -69,16 +119,27 @@ impl Connection {
         if let Poll::Ready(reply) = first {
             return Ok(reply);
         }
+        let mut gone = self.gone.subscribe();
+        let mut given_up = pin!(async {
+            tokio::select! {
+                () = ctx.stopped(Stop::ColdReads) => {}
+                _ = gone.wait_for(|gone| *gone) => {}
+            }
+        });
+        tokio::select! {
+            biased;
+            reply = &mut procedure => return Ok(reply),
+            () = &mut given_up => return Err(NfsStat3::Stale),
+            () = patience.is_needed() => {}
+        }
         let Ok(_place) = self.waiting.try_acquire() else {
             return Err(NfsStat3::Jukebox);
         };
         assert!(self.waiting.available_permits() < NFS_COLD_RPCS_MAX);
-        let mut gone = self.gone.subscribe();
         tokio::select! {
             biased;
             reply = procedure => Ok(reply),
-            () = ctx.stopped(Stop::ColdReads) => Err(NfsStat3::Stale),
-            _ = gone.wait_for(|gone| *gone) => Err(NfsStat3::Stale),
+            () = given_up => Err(NfsStat3::Stale),
         }
     }
 }

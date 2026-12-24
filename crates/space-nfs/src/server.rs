@@ -5,7 +5,7 @@
 
 use crate::{
     access::{authorize, authorize_mount, settle_claim, Access, Phase},
-    dispatch::{serve_connection, Connection},
+    dispatch::{serve_connection, Connection, Patience},
     gate::hold_has_ended,
     limits::{
         EXPORT_PATH_BYTES_MAX, EXPORT_TOKEN_BYTES, NFS_ACCEPT_RETRY_DELAY_MS, NFS_CONNECTIONS_MAX,
@@ -374,8 +374,9 @@ async fn handle_authorized_nfs(
     let Some(vfs) = &served.vfs else {
         return refused(NfsStat3::Stale);
     };
-    let procedure = answer_nfs(ctx, vfs, call, access);
-    let reply = match connection.run(ctx, procedure).await {
+    let patience = patience_of(ctx, vfs, call);
+    let procedure = answer_nfs(ctx, vfs, call, access, &patience);
+    let reply = match connection.run(ctx, procedure, &patience).await {
         Ok(reply) => reply,
         Err(stat) => return refused(stat),
     };
@@ -391,6 +392,7 @@ async fn answer_nfs(
     vfs: &SpaceVfs,
     call: &RpcCall<'_>,
     access: Access,
+    patience: &Patience<'_>,
 ) -> Vec<u8> {
     let mut holds = vfs.holds_to_wait_for();
     loop {
@@ -402,9 +404,25 @@ async fn answer_nfs(
             return reply;
         };
         let is_put_off = nfs_status(&reply) == Some(NfsStat3::Jukebox as u32);
-        if !is_put_off || !hold_has_ended(holds).await {
+        if !is_put_off {
             return reply;
         }
+        patience.wait_long();
+        if !hold_has_ended(holds).await {
+            return reply;
+        }
+    }
+}
+
+/// A write waits for the lock of its file, unless it says that it waits for something else.
+fn patience_of<'a>(ctx: &ServerCtx, vfs: &'a SpaceVfs, call: &RpcCall<'_>) -> Patience<'a> {
+    let file = match call.proc_num {
+        nfs_proc::WRITE => ctx.handles.decode(&mut XdrReader::new(call.args)),
+        _ => return Patience::for_any_wait(),
+    };
+    match file {
+        Ok(Ok(ino)) => Patience::for_lock(vfs.inode_locks(), ino),
+        _ => Patience::for_any_wait(),
     }
 }
 
@@ -1241,9 +1259,47 @@ mod tests {
             }
             vec![1]
         };
-        assert_eq!(connection.run(&ctx, long).await, Ok(vec![1]));
+        let patience = Patience::for_any_wait();
+        assert_eq!(connection.run(&ctx, long, &patience).await, Ok(vec![1]));
         let waits = std::future::pending();
-        assert_eq!(connection.run(&ctx, waits).await, Err(NfsStat3::Jukebox));
+        let run = connection.run(&ctx, waits, &patience).await;
+        assert_eq!(run, Err(NfsStat3::Jukebox));
+    }
+
+    /// Without a place, a write waits for the writes before it, and for nothing else.
+    #[tokio::test]
+    async fn a_call_needs_a_place_once_its_wait_can_take_long() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = context(dir.path());
+        let connection = Connection::without_places();
+        let locks = crate::InodeLocks::default();
+        let write = || async {
+            drop(locks.exclusive(20).await);
+            vec![1]
+        };
+        let patience = Patience::for_lock(&locks, 20);
+        let held = locks.exclusive(20).await;
+        let release = async move {
+            tokio::task::yield_now().await;
+            drop(held);
+        };
+        let (reply, ()) = tokio::join!(connection.run(&ctx, write(), &patience), release);
+        assert_eq!(reply, Ok(vec![1]));
+
+        let held = locks.exclusive(20).await;
+        let fetch = async {
+            tokio::task::yield_now().await;
+            held.wait_long()
+        };
+        let (reply, wait) = tokio::join!(connection.run(&ctx, write(), &patience), fetch);
+        assert_eq!(reply, Err(NfsStat3::Jukebox));
+        drop(wait);
+        let is_held = async {
+            patience.wait_long();
+            std::future::pending().await
+        };
+        let reply = connection.run(&ctx, is_held, &patience).await;
+        assert_eq!(reply, Err(NfsStat3::Jukebox));
     }
 
     #[tokio::test(start_paused = true)]

@@ -11,7 +11,8 @@ pub const EXPORT_PATH_BYTES_MAX: usize = 1_024;
 pub const NFS_CONNECTIONS_MAX: usize = 16;
 /// Concurrent RPCs per NFS connection. At the limit the server stops reading from the socket.
 pub const NFS_INFLIGHT_RPCS_MAX: usize = 128;
-/// Portion of those RPCs that may wait for the store, a peer or an inode lock.
+/// Portion of those RPCs that may wait for the store, a peer or an inode lock. A write that waits
+/// only for local changes of the same file does not count.
 pub const NFS_COLD_RPCS_MAX: usize = 96;
 /// Pause after a failed accept, in milliseconds.
 pub const NFS_ACCEPT_RETRY_DELAY_MS: u64 = 100;

@@ -109,7 +109,7 @@
 | `EXPORT_TOKEN_BYTES` | `16` | Random bytes in a single-use export token (32 hex characters) |
 | `NFS_CONNECTIONS_MAX` | `16` | Concurrent NFS connections served per mount |
 | `NFS_INFLIGHT_RPCS_MAX` | `128` | Concurrent RPCs per NFS connection |
-| `NFS_COLD_RPCS_MAX` | `96` | Portion of those RPCs that may wait for the store, a peer or an inode lock |
+| `NFS_COLD_RPCS_MAX` | `96` | Portion of those RPCs that may wait for the store, a peer or an inode lock. A `WRITE3` behind local changes of its file does not count |
 | `CACHE_LOW_WATER_PERCENT` | `90` | Share of `cache_max_gib` that eviction reduces the chunk cache to |
 | `CACHE_RECENCY_PERSIST_SECONDS` | `10` | Maximum age of an unpersisted access order of the chunk cache |
 | `PREFETCH_PROTECT_SECONDS` | `60` | Time an unread prefetched chunk is protected from early eviction |

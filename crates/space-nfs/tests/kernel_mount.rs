@@ -287,6 +287,38 @@ async fn other_users_and_root_are_refused_through_the_kernel() {
     space.server.shutdown().await;
 }
 
+/// The kernel sends more writes of one file at a time than calls may wait. Linux repeats one that
+/// is put off only after 5 s.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn no_write_of_a_large_file_is_put_off() {
+    const BYTES: usize = 32 * 1024 * 1024;
+    let Some(space) = Served::mounted(true).await else {
+        return;
+    };
+    let content: Vec<u8> = (0..BYTES / 4)
+        .flat_map(|word| u32::try_from(word).unwrap().to_le_bytes())
+        .collect();
+    let path = space.workspace.join("large.bin");
+    let (written, expected) = (path.clone(), content.clone());
+    let took = blocking(move || {
+        let started = Instant::now();
+        let mut file = File::create(written).unwrap();
+        file.write_all(&content).unwrap();
+        file.sync_all().unwrap();
+        started.elapsed()
+    })
+    .await;
+    let replies = space.tap().stored();
+    eprintln!("{} writes in {took:?}", replies.len());
+    assert!(replies.len() >= 32, "{} writes", replies.len());
+    assert!(replies.iter().all(|(_, status)| *status == Some(0)));
+    let ino = space.vfs.lookup_rel_path("ws/dev/large.bin").unwrap();
+    let stored = space.vfs.read(ino.unwrap(), 0, u32::MAX).await.unwrap();
+    assert!(stored.data == expected);
+    unmount(&space.mountpoint).await;
+    space.server.shutdown().await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn delayed_writes_carry_the_uid_of_the_owner_whoever_causes_them() {
     let Some(space) = Served::mounted(true).await else {

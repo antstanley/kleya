@@ -1105,6 +1105,7 @@ impl SpaceVfs {
             return Ok(None);
         }
         let full_len = usize::try_from(inode.size).map_err(|_| NfsStat3::FBig)?;
+        let _wait = lock.wait_long();
         let content = self.read_remote_payload(&inode, 0, full_len).await?;
         if content.len() != full_len {
             return Err(NfsStat3::Io);

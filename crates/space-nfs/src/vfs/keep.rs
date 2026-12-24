@@ -105,6 +105,7 @@ impl SpaceVfs {
 
     async fn store_content_once(&self, ino: u64) -> Result<Kept> {
         let lock = self.inode_locks.exclusive(ino).await;
+        let _wait = lock.wait_long();
         let Some(inode) = self.store.get_inode(ino)?.filter(StoredInode::is_remote) else {
             return Ok(Kept::Here);
         };
