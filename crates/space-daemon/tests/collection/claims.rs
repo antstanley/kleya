@@ -6,7 +6,7 @@ use space_core::{
     authority::CLAIM_AAD,
     limits::{
         CLAIMS_PER_WORKSPACE_MAX, CLAIM_RETENTION_SECONDS, CLAIM_REUSE_LOCK_SECONDS,
-        CLAIM_TIMEOUT_SECONDS, GIT_LOCK_TTL_SECONDS,
+        CLAIM_TIMEOUT_SECONDS, GIT_LOCK_TTL_SECONDS, SHARED_POLL_SECONDS,
     },
     model::{ClaimName, ClaimRecord, ClaimState},
 };
@@ -294,6 +294,8 @@ async fn a_claim_whose_creator_has_gone_for_good_is_released() {
     look(&host).await;
     assert_eq!(listed(&host).await, ["answered"]);
     assert_eq!(state(&lab, "task").await, Some(ClaimState::Released));
+    // No program has asked for that, so none is told that it succeeded.
+    assert_eq!(release(&host, "task").await, Err(NfsStat3::NoEnt));
     host.stop().await;
 }
 

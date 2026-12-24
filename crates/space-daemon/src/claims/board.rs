@@ -69,7 +69,7 @@ pub(super) struct Shown<'a> {
     pub(super) content: &'a Arc<[u8]>,
     pub(super) number: u64,
     pub(super) verifier: Option<Verifier>,
-    change: u64,
+    pub(super) change: u64,
 }
 
 impl Shown<'_> {

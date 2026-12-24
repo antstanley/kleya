@@ -343,8 +343,14 @@ async fn a_request_after_an_unmount_is_undecided_and_not_refused() {
     // Clients see from this time that the listing is new.
     let changed = vfs.getattr(dir).unwrap().mtime;
     assert_eq!(u64::from(changed.seconds), lab.clock.now_unix());
+    // A claim is signed again only with a new grant.
+    host.line.clear();
+    look(&host).await;
+    assert_eq!(host.line.count(Op::Put, CLAIMS), 0);
     let ended = host.unmount().await;
     assert!(matches!(ended, SpaceIpcResponse::Unmounted { .. }));
+    // Without the access record, nothing says that the claims still count.
+    assert_eq!(vfs.lookup(dir, "task").unwrap_err().0, NfsStat3::NoEnt);
     // The grant goes on, so `NFS3ERR_ACCES` would be wrong.
     let how = CreateHow3::Exclusive(verifier());
     let late = vfs.create(dir, "late", how).await;
@@ -352,4 +358,36 @@ async fn a_request_after_an_unmount_is_undecided_and_not_refused() {
     // Nor does the unmount release what a program has.
     assert_eq!(state(&lab, "task").await, Some(ClaimState::Held));
     host.stop().await;
+}
+
+/// Wait until `host` shows the claims `wanted`, for less than `SHARED_POLL_SECONDS`.
+async fn comes_to_show(host: &Host, wanted: &[&str]) {
+    let shown = async {
+        while listed(host).await != wanted {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    };
+    let limit = Duration::from_secs(SHARED_POLL_SECONDS / 2);
+    timeout(limit, shown).await.expect("not looked at");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_daemon_looks_by_itself_with_a_new_grant_and_once_the_store_is_back() {
+    let lab = Lab::new(0x2B).await;
+    let other = lab.host().await;
+    let mut host = lab.idle_host().await;
+    host.beats_by_itself = true;
+    host.start().await;
+    comes_to_show(&host, &[]).await;
+    claim(&other, "one").await.unwrap();
+    grant(&host, &[], HOUR).await;
+    comes_to_show(&host, &["one"]).await;
+
+    host.line.before_each(|_| async { Act::Fail });
+    assert!(!host.poll().await);
+    claim(&other, "two").await.unwrap();
+    host.line.clear();
+    assert!(host.poll().await);
+    comes_to_show(&host, &["one", "two"]).await;
+    stop_all([host, other]).await;
 }

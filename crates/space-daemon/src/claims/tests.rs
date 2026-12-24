@@ -154,9 +154,13 @@ fn a_file_is_the_same_until_its_name_is_claimed_anew() {
         // One that came later than the listing.
         let is_ignored = origin == listed;
         let etag = bench.etag("a");
+        let change = bench.board.by_key("a").unwrap().change;
         bench.set("a", ClaimState::Held, origin);
         assert_eq!(bench.etag("a") == etag, is_ignored);
         assert_eq!(bench.number("a"), number);
+        // Clients see from this number that the content is another one.
+        let is_unchanged = bench.board.by_key("a").unwrap().change == change;
+        assert_eq!(is_unchanged, is_ignored);
         assert_eq!(
             bench.board.by_key("a").unwrap().verifier,
             Some([1; 8]),
@@ -165,8 +169,17 @@ fn a_file_is_the_same_until_its_name_is_claimed_anew() {
     }
     assert_eq!(bench.board.changed_at(), dir);
     let listed = Origin::Listed(bench.board.version());
+    // The same object again.
+    let shown = bench.board.by_key("a").unwrap();
+    let (same, change) = (shown.stored.clone(), shown.change);
+    let own = bench.own;
+    let replaced = bench.board.set("a", Some(same), listed, &own, NOW_NS);
+    assert_eq!(replaced, None);
+    assert_eq!(bench.board.by_key("a").unwrap().change, change);
+    assert!(bench.board.is_shown("a"));
     bench.set("a", ClaimState::Released, listed);
     assert_eq!(bench.number("a"), None);
+    assert!(!bench.board.is_shown("a"));
     let after_release = bench.board.changed_at();
     assert!(after_release > dir);
     bench.set("a", ClaimState::Held, Origin::Created(None));
