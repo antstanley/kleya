@@ -530,3 +530,30 @@ async fn a_cleared_directory_leaves_no_inode_and_keeps_files_with_other_names() 
     assert_eq!(vfs.store.inode_numbers().unwrap(), before);
     assert_eq!(std::fs::read_dir(vfs.store.upper_dir()).unwrap().count(), 0);
 }
+
+/// The patterns decide which edits a flush has to store, so an edit must be judged by those that
+/// apply now.
+#[tokio::test]
+async fn the_patterns_in_use_decide_what_is_an_edit() {
+    let dir = tempfile::tempdir().unwrap();
+    let vfs = mount(dir.path());
+    let is_edited = || vfs.store.edits().unwrap().is_unflushed(&main_ws());
+    for folder in ["ws/main/docs", "ws/main/target"] {
+        apply(&vfs, Op::Mkdir(folder)).await;
+    }
+    for (patterns, path, expected) in [
+        (["target/"], "ws/main/target/a", false),
+        (["target/"], "ws/main/docs/a", true),
+        (["docs/"], "ws/main/docs/b", false),
+        (["docs/"], "ws/main/target/b", true),
+    ] {
+        confirm_all(&vfs, &[main_ws()]);
+        assert!(!is_edited());
+        vfs.set_ignore(SpaceIgnore::from_patterns(patterns));
+        apply(&vfs, Op::Create(path)).await;
+        apply(&vfs, Op::Write(path, 0, 1, 10)).await;
+        assert_eq!(is_edited(), expected, "{patterns:?}: {path}");
+        let files = vfs.unflushed_content(&main_ws()).unwrap().files;
+        assert_eq!(files, u64::from(expected), "{patterns:?}: {path}");
+    }
+}
