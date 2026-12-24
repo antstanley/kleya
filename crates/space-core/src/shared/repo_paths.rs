@@ -289,6 +289,8 @@ mod tests {
         );
         assert_eq!(classify_repo_path(".git/packed-refs"), RepoPath::PackedRefs);
         assert_eq!(classify_repo_path(".git/config"), RepoPath::GitConfig);
+        let signers = ".git/kleya-space/allowed_signers";
+        assert_eq!(classify_repo_path(signers), RepoPath::Pointer);
         for path in [
             "refs/stash",
             "logs/refs/heads/main",
@@ -392,6 +394,9 @@ mod tests {
                 "{file}"
             );
         }
+        let usual = [".git/objects/pack/pack-1.pack", ".git/x.promisor"];
+        let config = [("remote.origin.url", "x"), ("x.promisor", "true")];
+        assert_eq!(repository_blocker(usual, config), None);
         for (key, value, is_blocked) in [
             ("extensions.refStorage", "reftable", true),
             ("extensions.refstorage", "files", false),

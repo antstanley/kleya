@@ -635,6 +635,39 @@ mod tests {
     }
 
     #[test]
+    fn a_ref_set_that_no_host_could_read_is_not_written() {
+        // Each line has the object, a space, the name and its end.
+        let line = GIT_OID_HEX_LEN + 1 + REF_NAME_BYTES_MAX + 1;
+        let start = encode_refs(&RefMap::new()).unwrap().packed.len();
+        let count = (SHARED_REFS_BYTES_MAX - start) / line;
+        let rest = (SHARED_REFS_BYTES_MAX - start) % line;
+        let long = |at: usize, len: usize| {
+            let start = format!("refs/heads/{at:08}");
+            let mut name = start.clone() + &"/y".repeat((len - start.len()) / 2);
+            name.extend((name.len()..len).map(|_| 'y'));
+            (RefName::new(name).unwrap(), RefValue::Oid(oid('a')))
+        };
+        let refs: RefMap = (1..count).map(|at| long(at, REF_NAME_BYTES_MAX)).collect();
+        // Two lines share what is left.
+        let left = line + rest - 2 * (line - REF_NAME_BYTES_MAX);
+        for (extra, accepted) in [(0, true), (1, false)] {
+            let mut refs = refs.clone();
+            refs.extend([long(0, left / 2), long(count, left - left / 2 + extra)]);
+            let stored = encode_refs(&refs).map(|stored| stored.packed.len());
+            assert_eq!(stored.ok(), accepted.then_some(SHARED_REFS_BYTES_MAX));
+        }
+    }
+
+    #[test]
+    fn a_damaged_line_is_named() {
+        let packed = format!("# pack-refs\n{} refs/heads/a\nnothing\n", oid('a'));
+        let error = read_refs(Some(packed.as_bytes()), []).unwrap_err();
+        assert!(error.to_string().contains("line 3 "), "{error}");
+        let error = read_refs(Some(b"\nx refs/heads/a\n"), []).unwrap_err();
+        assert!(error.to_string().contains("line 2 "), "{error}");
+    }
+
+    #[test]
     fn names_that_git_cannot_hold_together_clash() {
         let map = RefMap::from([
             (name("refs/heads/feat/x"), RefValue::Oid(oid('a'))),

@@ -107,15 +107,15 @@ async fn commits_without_a_bookmark_keep_a_name_when_operations_are_set_aside() 
         .last_error
         .expect("operations are set aside");
     assert!(problem.contains("not used"), "{problem}");
-    let named = format!("git -C repo/.git for-each-ref --contains {current} | wc -l");
-    let (_, names) = b.try_sh(&named).await;
+    let count = format!("git -C repo/.git for-each-ref --contains {current} | wc -l");
+    let (_, names) = b.try_sh(&count).await;
     assert_ne!(names.trim(), "0", "nothing names the current commit");
     b.flush("agent-2").await;
     b.publish("agent-1").await;
     c.follow().await;
     let subject = format!("git -C repo/.git log -1 --format=%s {current}");
     c.prints(&subject, "two").await;
-    let (_, names) = c.try_sh(&named).await;
+    let (_, names) = c.try_sh(&count).await;
     assert_ne!(
         names.trim(),
         "0",
