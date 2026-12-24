@@ -441,6 +441,74 @@ async fn a_release_and_an_unmount_wait_for_a_running_flush_and_for_no_gap() {
     }
 }
 
+/// The release would miss an edit that is made while its snapshot is uploaded, and the next attach
+/// replaces the tree.
+#[tokio::test]
+async fn nothing_lets_programs_edit_a_workspace_that_is_being_released() {
+    let on = Flushing::new(0xEC).await;
+    on.host.write(FILE, &content(1)).await;
+    on.until_clean().await;
+    on.host.write(FILE, &content(2)).await;
+    let (gate, begun) = hold_uploads(&on.host.line, "snapshots/");
+    let mut release = Box::pin(on.host.ipc(SpaceIpcRequest::WsRelease {
+        ipc_version: IPC_VERSION_V1,
+        workspace: on.lab.ws.clone(),
+    }));
+    tokio::select! {
+        ended = release.as_mut() => panic!("{ended:?}"),
+        () = until_begun(&begun, 1) => {}
+    }
+    assert!(on.host.is_read_only().await);
+    assert_eq!(on.host.deliver_grant().await, SpaceIpcResponse::Ok);
+    assert!(on.host.is_read_only().await);
+    let mut attach = Box::pin(on.host.attach(&on.lab.ws, false));
+    assert!(timeout(60 * SECOND, attach.as_mut()).await.is_err());
+    assert!(on.host.is_read_only().await);
+
+    gate.add_permits(10);
+    assert_eq!(release.await, SpaceIpcResponse::Ok);
+    assert_eq!(on.committed().await, only(&content(2)));
+    // It has waited for the release, and attaches the workspace again.
+    assert_eq!(attach.await, SpaceIpcResponse::Ok);
+    assert!(!on.host.is_read_only().await);
+    on.host.write(FILE, &content(3)).await;
+    on.until_clean().await;
+    assert_eq!(on.committed().await, only(&content(3)));
+    on.end().await;
+}
+
+/// The old one may have been why the flushes failed.
+#[tokio::test]
+async fn a_new_grant_ends_the_wait_after_failures() {
+    let on = Flushing::new(0xED).await;
+    let dead = Arc::new(AtomicBool::new(true));
+    let is_dead = Arc::clone(&dead);
+    on.host.line.before_each(move |request| {
+        let fails = is_dead.load(Ordering::SeqCst) && request.is(Op::Put, "snapshots/");
+        async move {
+            if fails {
+                Act::Fail
+            } else {
+                Act::Go
+            }
+        }
+    });
+    on.host.write(FILE, &content(1)).await;
+    let tried = async || on.host.line.count(Op::Put, "snapshots/");
+    // Until it waits for a minute, which has just begun.
+    while tried().await < 8 {
+        sleep(Duration::from_millis(100)).await;
+    }
+    dead.store(false, Ordering::SeqCst);
+    sleep(10 * SECOND).await;
+    assert_eq!(on.host.state().await, Some(WorkspaceFlushState::Failing));
+    let began = Instant::now();
+    assert_eq!(on.host.deliver_grant().await, SpaceIpcResponse::Ok);
+    assert!(on.until_clean().await < began + SECOND);
+    assert_eq!(on.committed().await, only(&content(1)));
+    on.end().await;
+}
+
 #[tokio::test]
 async fn an_unmount_during_a_flush_stores_what_was_written_since() {
     let on = Flushing::new(0xFA).await;
