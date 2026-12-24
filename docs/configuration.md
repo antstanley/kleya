@@ -136,8 +136,42 @@ kleya-spaced = { url = "https://dl.kleya.dev/releases/v0.1.0-rc.7/kleya-spaced-a
 | `commit_signing` | `true` | Unattended per-(workspace, epoch) commit signing |
 | `credential_sources` | Copied from `[credentials]` on `init` | Per-Space `SessionSources` overrides merged on top of `[credentials]` during `kleya space creds sync` |
 | `author_template` | `null` | Optional `{ author_name, author_email }` for commits |
+| `hydration` | Unset | Optional [rules for the sources](#hydration-rules) that file contents are read from |
 
 When `key_store` is `"file"`, the root `KeyEnvelope` is stored at `~/.config/kleya/spaces/<name>.key` (mode `0600` in a `0700` directory).
+
+### Hydration rules
+
+`hydration` changes from where a host reads file contents that it does not have. Without it, every host [measures its sources](spaces.md#where-file-contents-come-from) and uses the best one.
+
+```json
+"hydration": {
+  "local_site": "home",
+  "rules": [
+    { "reader": "aws-eu-west-1", "source": "s3", "strategy": "prefer", "max_concurrency": 32 },
+    { "reader": "aws-eu-west-1", "source": "home", "strategy": "fallback" },
+    { "reader": "home", "source": "home", "strategy": "prefer" }
+  ]
+}
+```
+
+| Field | Default / Constraints | Description |
+|---|---|---|
+| `local_site` | Unset; `^[a-z0-9][a-z0-9-]{0,62}$`, not `s3` | Site of this machine, for `kleya space mount` without `--site` |
+| `rules` | `[]`, at most 64 | The first rule whose `reader` and `source` both match applies. Without one, a source is `adaptive` |
+| `rules[].reader` | Required | Host that reads: a site, a 64-hex endpoint ID, or `*` for all |
+| `rules[].source` | Required | Host it reads from: the same, or `s3`. `*` also covers `s3` |
+| `rules[].strategy` | Required | See below |
+| `rules[].max_concurrency` | `16` (`1..=64`); not with `never` | Chunks requested from one such source at a time |
+
+| Strategy | Meaning |
+|---|---|
+| `prefer` | Asked before all `adaptive` sources |
+| `adaptive` | Ranked by what was measured |
+| `fallback` | Asked only if every other source fails or does not have the chunk |
+| `never` | Not read from. A read fails if only such a source has the chunk. The rule does not end anyone's access |
+
+New rules take effect on a host the next time you mount or attach the Space there.
 
 ## Local files and directories
 

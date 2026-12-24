@@ -274,23 +274,66 @@ NFSPROC3_READ(inode, offset, count)
   └─▶ Map [offset, offset+count) to ChunkRef slice; for up to 16 chunks at once:
         ├─▶ Hit in local encrypted NVMe LRU cache? ──yes──▶ AEAD-open + return
         └─▶ Miss: join the chunk's flight, or start one
-              1. Ask the connected peers in endpoint order, one after another, then S3,
-                 then the peers that failed during the last 60 s
-              2. Miss, error or no answer within 5 s ──▶ ask the next source; after an error
-                 or no answer that is S3, if the chunk is indexed
-              3. First verified chunk ends the flight; seal into local LRU; wake every waiter
+              1. Rank the eligible sources (rules, then measured cost), and ask the first one
+              2. Miss, error or no byte for 5 s ──▶ ask the next source at once; after an error
+                 or silence of a peer that is S3, if the chunk is indexed
+                 No answer within the hedge delay ──▶ ask the next source as well
+              3. First verified chunk wins and cancels the other attempt; seal into local LRU;
+                 wake every waiter
         Assemble chunks in file order, then reply
 ```
 
-**Flights.** At most one flight exists per `Blake3Digest`; reads, prefetch and flushes that need the same chunk share it. A flight is owned by the daemon rather than the RPC that started it, so it survives a client retry. It ends at the first verified chunk, or when every source has missed or failed. Requests still waiting then start another flight, with the backoff and limits in [`05-loopback-nfs-and-recovery.md`](05-loopback-nfs-and-recovery.md#partition-degradation-and-recovery-matrix). The time limit of a chunk runs from the start of the first flight that a read or flush needed, so the chunks of a large file that still wait for a free flight do not time out. A flush uses the same flights for chunks outside its carry set and for [content that leaves the snapshots](#content-that-leaves-the-snapshots), of which it reads several chunks at once. It repeats a flight that failed to reach a source, until `COLD_READ_TIMEOUT_SECONDS` have passed. It stops at once, unless discovery is still reading headers, if every source has missed, if the content cannot be used or if its key is missing, because none of these passes with time. A flight that began before the flush asked for the chunk does not settle this: it may have looked before the chunk was stored, so the flush starts another.
+**Flights.** At most one flight exists per `Blake3Digest`; reads, prefetch, read-ahead and flushes that need the same chunk share it. A flight is owned by the daemon rather than the RPC that started it, so it survives a client retry. It ends at the first verified chunk, or when every source has missed or failed. It also ends if every eligible source has missed or failed while a rule excludes another one. Requests still waiting then start another flight, with the backoff and limits in [`05-loopback-nfs-and-recovery.md`](05-loopback-nfs-and-recovery.md#partition-degradation-and-recovery-matrix). The time limit of a chunk runs from the start of the first flight that a read or flush needed, so the chunks of a large file that still wait for a free flight do not time out. A flush uses the same flights for chunks outside its carry set and for [content that leaves the snapshots](#content-that-leaves-the-snapshots), of which it reads several chunks at once. It repeats a flight that failed to reach a source, until `COLD_READ_TIMEOUT_SECONDS` have passed. It stops at once, unless discovery is still reading headers, if every source has missed, if the content cannot be used or if its key is missing, because none of these passes with time. A flight that began before the flush asked for the chunk does not settle this: it may have looked before the chunk was stored, so the flush starts another.
 
 When the server stops, it aborts every flight that no flush waits for, and has stopped only when their requests have ended; the flush that follows can start its own. Before the keys are dropped, at grant expiry, revocation and the end of a teardown, all flights are aborted and no other can start. No flight outlasts the keys, and an aborted flight never writes to the cache.
 
-**Verification.** Both sources verify `blake3(plaintext) == digest`, and the flight verifies it again before it stores the chunk. "Not found", an error or a failed verification never ends a flight while another source remains. A chunk counts as missing only if every source has answered that it does not have it, S3 among them: without store access nothing is missing. If one source has it damaged and another failed for a reason that leaves open whether it has the chunk, the flight ends with the second error. A flush gives up damaged content, and must not do so while the chunk may still be had. A verified chunk is returned to its readers even when it cannot be cached.
+**Verification.** Both sources verify `blake3(plaintext) == digest`, and the flight verifies it again before it stores the chunk. "Not found", an error or a failed verification never ends a flight while another source remains. A chunk counts as missing only if every source has answered that it does not have it, S3 among them: without store access, or while a rule excludes a connected source, nothing is missing. If one source has it damaged and another failed for a reason that leaves open whether it has the chunk, the flight ends with the second error. A flush gives up damaged content, and must not do so while the chunk may still be had. A verified chunk is returned to its readers even when it cannot be cached.
 
-**Concurrency.** A daemon runs at most `HYDRATION_INFLIGHT_CHUNKS_MAX` flights. One request, and one file that a flush stores, waits for at most `HYDRATION_FILE_INFLIGHT_MAX` chunks at the same time. Prefetch holds at most `HYDRATION_PREFETCH_INFLIGHT_MAX` flights, so it cannot starve foreground reads. A foreground read that joins a prefetch flight promotes it to foreground, also while it is running, and its chunk then does not count as prefetched in the cache.
+**Concurrency.** A daemon runs at most `HYDRATION_INFLIGHT_CHUNKS_MAX` flights. One request, and one file that a flush stores, waits for at most `HYDRATION_FILE_INFLIGHT_MAX` chunks at the same time. Prefetch and read-ahead hold at most `HYDRATION_PREFETCH_INFLIGHT_MAX` flights, so they cannot starve foreground reads. A foreground read that joins a prefetch flight promotes it to foreground, also while it is running, and its chunk then does not count as prefetched in the cache.
 
 **Directory prefetch.** The first successful cold read in a directory queues sibling `SingleChunk` files, bounded by `PREFETCH_MAX_FILES` and `PREFETCH_MAX_BYTES`, once per directory per mount. A read also counts as cold if its chunk arrived after the client had been told to come back. Beyond `HYDRATION_PREFETCH_QUEUED_MAX` chunks, nothing more is queued.
+
+**Sequential read-ahead.** When two reads of a `Chunked` file cover the same or adjacent chunks and advance through the file, `kleya-spaced` queues the next `READAHEAD_CHUNKS_MIN` chunks. The window doubles on each further advance up to `READAHEAD_CHUNKS_MAX`, and resets when a read lands further behind the furthest one than the window reaches ahead, or beyond what was queued. Reads arriving out of order inside the window do not reset it. Until a reset each chunk is queued once, and only if it is not in the cache. The state of the `READAHEAD_FILES_MAX` files read last is kept in memory. Read-ahead chunks count as prefetched in the cache, so they are evicted before chunks that were read, once they are no longer protected.
+
+---
+
+## Hydration source selection
+
+Every connected peer and S3 is a **source**. A peer counts only while both hosts hold the same key generation and neither access record ends the other's grant, because no session exists otherwise. The first matching rule gives each source a strategy; an unmatched source is `adaptive`.
+
+| Strategy | Behavior |
+|---|---|
+| `prefer` | Ranked ahead of `adaptive` sources |
+| `adaptive` | Ranked by measured cost |
+| `fallback` | Attempted only after every `prefer` and `adaptive` source has missed or failed; never the target of a hedge |
+| `never` | Not used for chunk hydration |
+
+**Ranking.** Sources are ordered by strategy class, then by cost: median latency divided by hit rate over the retained outcomes, with the hit rate floored at `1/HYDRATION_HIT_RATE_FLOOR`. A source with fewer than `HYDRATION_SAMPLES_MIN` outcomes has no cost and ranks after the measured sources of its class. One with that many outcomes and no hit among them ranks after those. Ties, including a cold start, resolve to peers in endpoint order and then S3. After `HYDRATION_FAILURES_MAX` consecutive failures a source ranks last in its class for `HYDRATION_COOLDOWN_SECONDS`. S3 can be asked only for a chunk that is [indexed](#packlet-discovery). After a peer has failed or stayed silent in a flight, S3 is next in that flight if the chunk is indexed and no rule makes S3 a `fallback`.
+
+**Samples.** Each source retains up to `HYDRATION_SAMPLES_MAX` outcomes younger than `HYDRATION_SAMPLE_TTL_SECONDS`, also while a peer is disconnected. Hits record latency. Misses and failures count against the hit rate only. When an attempt is cancelled because one that started later has won, it records its elapsed time as latency and does not affect the hit rate, so a source that keeps losing still accumulates evidence of being slow. Any other cancelled attempt records nothing: a hedge stopped after a few milliseconds would make its source look fast.
+
+**Trying sources out.** One in `HYDRATION_EXPLORE_INTERVAL` prefetch flights also asks another source for its chunk, beside the flight and not in place of it: the one with the fewest outcomes that is neither the best nor a `fallback`. While that source has too few outcomes to be ranked, it is one flight in `HYDRATION_EXPLORE_INTERVAL_UNKNOWN`. Each source is tried out with one chunk at a time, and what arrives is discarded. This lets a source gain or recover its rank without delaying any read.
+
+**Hedging.** Only foreground flights hedge, and a flight has at most two concurrent attempts. The hedge delay is the active source's 95th-percentile latency clamped to `HEDGE_DELAY_MIN_MS..=HEDGE_DELAY_MAX_MS`, or `HEDGE_DELAY_DEFAULT_MS` before it has enough samples. Hedges are limited to `HEDGE_BUDGET_PERCENT` of the last `HEDGE_WINDOW_FLIGHTS` foreground flights, or to `HEDGE_ALLOWANCE` if that is more. An attempt that is started because another source has missed or failed, or because the first attempt has lasted for `HYDRATION_ATTEMPT_TIMEOUT_MS`, does not consume the budget.
+
+**Slow sources.** An attempt, including the opening of its stream, ends after `HYDRATION_ATTEMPT_TIMEOUT_MS` without a byte, and after `HYDRATION_ATTEMPT_TOTAL_MS` in any case. Once an attempt has lasted for `HYDRATION_ATTEMPT_TIMEOUT_MS`, whether or not bytes arrive, the concurrency limit of its source is halved, down to 1. Attempts that ran together halve it once. After as many hits as the limit allows attempts, the limit grows by 1, up to the configured one. A slow link then carries a few chunks at a time, each of which arrives before its reader gives up.
+
+**Saturation.** Places at a source go to foreground flights first, and then in the order of arrival. If the best source has no free place, a flight takes another one of the `prefer` and `adaptive` classes only if that is likely to answer sooner, given how many flights wait before it, or if neither has been measured. Otherwise it waits for a place; a foreground flight does so for at most the hedge delay of the best source, and then takes any of these sources. Saturation never activates a `fallback` source.
+
+**Rules.** `SpaceConfig.hydration.rules` is evaluated in order and the first rule whose `reader` and `source` both match applies. `max_concurrency` limits each matching source separately. Each daemon takes its own site from its `SpaceGrant` and each peer's site from the grant verified during the peer handshake. New rules take effect with the next attach.
+
+```json
+{
+  "local_site": "home",
+  "rules": [
+    { "reader": "aws-eu-west-1", "source": "s3", "strategy": "prefer", "max_concurrency": 32 },
+    { "reader": "aws-eu-west-1", "source": "home", "strategy": "fallback" },
+    { "reader": "home", "source": "home", "strategy": "prefer" }
+  ]
+}
+```
+
+Rules cover chunk payloads only. Snapshots, leases, roots and other control records keep their own access paths. When a read cannot get a chunk and at least one connected source is excluded by `never`, the daemon logs a warning naming the chunk and the excluded sources and increments `policy_blocked_reads` before returning `NFS3ERR_IO`. A flush that needs such a chunk fails and gives nothing up.
 
 ---
 
@@ -298,10 +341,10 @@ When the server stops, it aborts every flight that no flush waits for, and has s
 
 S3 can serve a chunk once its packlet header is indexed. `kleya-spaced` starts discovery in the background when S3 access is installed: it lists `packlets/` and reads unknown headers with `PACKLET_DISCOVERY_CONCURRENCY` concurrent requests. The index is kept in memory.
 
-A flight never runs its own listing. If no peer has the chunk and it is not indexed, the flight waits for discovery until the chunk is indexed, the run ends, or `HYDRATION_ATTEMPT_TIMEOUT_MS` passes. Reading the chunk afterwards has a limit of the same length of its own.
+A flight never runs its own listing. If no `prefer` or `adaptive` peer has the chunk and it is not indexed, the flight waits for discovery until the chunk is indexed, the run ends, or `HYDRATION_ATTEMPT_TIMEOUT_MS` passes. The wait takes no place in the concurrency limit of S3 and records no sample. The attempt to read the chunk afterwards has the limits of any other.
 
 - **Miss.** Only a run whose listing began after the flight started can show that S3 does not have the chunk, because the chunk may have been stored after an earlier listing. If the active run is older, the flight requests another. Runs start at most once per `PACKLET_DISCOVERY_INTERVAL_MS`.
-- **Failure.** If the wait times out, or a request of the run fails, S3 counts as failed for that flight. A failed request ends one of the concurrent readers, and the run fails once the others have read the rest, so that a packlet that can never be read, such as an archived one, does not hide the others. The next run reads only the headers that are still unknown. A full index also counts as a failure and is logged, never as a miss.
+- **Failure.** If the wait times out, or a request of the run fails, S3 counts as failed for that flight, and a `fallback` source may be used. A failed request ends one of the concurrent readers, and the run fails once the others have read the rest, so that a packlet that can never be read, such as an archived one, does not hide the others. The next run reads only the headers that are still unknown. A full index also counts as a failure and is logged, never as a miss.
 
 A header that is missing, fails verification or claims to be longer than `PACKLET_HEADER_DECOMPRESSED_BYTES_MAX` is logged and skipped without failing the run, so that it does not hide the intact ones. When a `Range GET` finds that an indexed packlet no longer exists, the index forgets that packlet and a new run reads the current listing and every header again, because another packlet may hold the same chunk. The flight looks its chunk up once more after that run before S3 counts as having missed. If the chunk is still not found and a packlet is of a key generation that this host does not have, the result is `UnknownKeyId`, not a miss.
 
@@ -376,10 +419,19 @@ The cache holds only chunks that can be fetched again, so any cached chunk may b
 - *A rotation leaves no live member behind unnoticed.* **Refuse to publish while a live member could not get keys.** Otherwise a rotation would cut off hosts whose presence happens to be damaged, and report success. The operator can accept the gap for an urgent revocation.
 
 - *One chunk per peer request.* **Hydration sends single-digest `FETCH_CHUNKS` requests.** Batches would tie the fate of many chunks to one stream.
-- *Peers before S3.* **Ask peers in endpoint order and S3 last, one source at a time.** Peers can have chunks that are not in S3 yet, and reading from them costs no requests. The order takes no account of speed: a host beside its bucket still asks a distant peer first.
-- *S3 after the first failure.* **Once a peer has failed or not answered a flight, ask S3 next if the chunk is indexed.** Peers often hang together, when the network between the hosts does. Three attempts of 5 seconds would use up `COLD_READ_TIMEOUT_SECONDS`, and the read would fail although the bucket has the chunk.
-- *Sixteen chunks of one file at once.* **Bound one request or stored file by `HYDRATION_FILE_INFLIGHT_MAX`.** Chunks that are fetched together share the bandwidth. With 64 at once, copying a file over a simulated link of 4 Mbit/s failed, because each chunk took longer than `HYDRATION_ATTEMPT_TIMEOUT_MS`, and so did each repetition. With 16 it succeeds at 2 Mbit/s. On a slower link, or with several large files at once, a copy can still fail with `NFS3ERR_IO`; the chunks that have arrived stay in the cache.
-- *A peer that fails goes last.* **For 60 seconds after a failed or unanswered attempt (`PEER_LAST_AFTER_FAILURE`), ask a peer only after S3.** A peer that hangs would otherwise cost every chunk the 5 seconds of an attempt. It is still asked, because it may be the only one that has a chunk, and an answer puts it back in its place. The choice is made before each attempt, so flights that are under way pass over it as well.
+- *Adaptive by default.* **Rules override measurement; they do not replace it.** Fixed bandwidth figures go stale when a laptop changes networks.
+- *Rules name both ends.* **Match on (reader, source).** One `SpaceConfig` is copied unchanged to every member, so a source-only rule would impose the operator's view of the network on each Node.
+- *Signed site labels.* **Carry `site` in `SpaceGrant`.** Endpoint IDs change when a cloud Node is replaced, and self-declared labels would let a member choose how others treat it.
+- *No separate default strategy.* **Unmatched sources are `adaptive`; a final `*` rule changes that.** Avoids two ways to express the same thing.
+- *No `race` strategy.* **`prefer` with hedging covers the latency case.** Adding `race` waits for measurements that show a need.
+- *`never` is a reader preference, not access control.* **It stops this reader using a source; it does not stop a peer serving others.** Access remains governed by `SpaceGrant`.
+- *Hedge rather than always race.* **Start a second source only after the first exceeds its own 95th-percentile latency, within a 10 % budget.** Racing every chunk doubles transfer and competes for the same downlink during bulk hydration.
+- *Measured latency instead of relay detection.* **Rank by observed cost and have no special case for relayed peers.** A slow relay ranks low from its own samples, without `kleyad` exposing path types.
+- *Try sources out beside prefetch.* **An attempt that explores is never the one that a flight depends on.** Reads often join a prefetch flight. When exploring replaced the first attempt of such a flight, the 99th percentile of chunk latency in replayed file accesses was 2.2 to 24 times that of the best single source; beside it, it is 0.9 to 1.03 times that. The cost is at most about 6 % more prefetch traffic, and 25 % for a source that has not been measured.
+- *Wait for a better source.* **A saturated source is left for another only if that is likely to be faster.** Sending the overflow of a fast source to a slow one made bursts of reads wait for the slow one.
+- *S3 after the first failure.* **Once a peer has failed or stayed silent in a flight, ask S3 next if the chunk is indexed.** Peers often hang together, when the network between the hosts does. Three attempts of 5 seconds would use up `COLD_READ_TIMEOUT_SECONDS`, and the read would fail although the bucket has the chunk.
+- *Progress instead of a fixed time.* **End an attempt after 5 seconds without a byte, not after 5 seconds in total.** With a fixed time, a sequential read over a simulated link of 1 Mbit/s and 200 ms had a 99th percentile of 13.7 seconds and wasted 40 % of the bandwidth on attempts that were cut off. By progress it is 8.6 seconds with 95 % used. Below about 1 Mbit/s some reads still take longer than `COLD_READ_TIMEOUT_SECONDS` and return `NFS3ERR_IO`; the chunks that have arrived stay in the cache.
+- *Sixteen chunks at once.* **Bound one request, one stored file and, by default, one source by 16.** Chunks that are fetched together share the bandwidth. With 32 at once, chunks of a sequential read over 1 Mbit/s take up to 10.7 seconds at the 99th percentile, and with 16 up to 8.6. The cost is on fast distant links: at 100 Mbit/s and 50 ms, a file over 1 MiB arrives at about 75 Mbit/s, because 16 chunks do not always fill the link. `max_concurrency` raises the limit of a source, not that of a file.
 - *Sixty-four header reads at once.* **Set `PACKLET_DISCOVERY_CONCURRENCY` to 64.** With 16, the same run took 19.6 to 19.9 seconds from the region of the bucket, more than the 15 seconds that a restart should cost there.
 - *The packlet index stays in memory.* **Keep `PACKLET_INDEX_ENTRIES_MAX` at 1,000,000 chunks and rebuild the index after a restart.** That covers about 61 GiB of large files, and less with many small ones. In a larger Space, some chunks cannot be read from S3. Moving the index to the local store is a separate change, to be proposed when a Space comes near that size.
 

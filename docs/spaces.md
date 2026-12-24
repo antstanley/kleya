@@ -123,7 +123,32 @@ A mount shows every file at once, and fetches contents when a program reads them
 - **Other hosts.** `kleya-spaced` connects by itself to every host that has the Space attached, right after an attach and then once a minute, up to 64 hosts. You do not have to configure anything. To be found, each host stores its relay and its network addresses in the bucket, encrypted so that only members of the Space can read them. A host that has just been attached can take a minute to appear in `kleya space status`.
 - **S3.** A chunk that no connected host has is read from the bucket. After each mount, `kleya-spaced` first has to learn which object holds which chunk. This runs in the background and takes longer the more the Space holds: for 50 GiB, about 5 seconds on a Node in the region of the bucket, and about 15 seconds at a round trip of 50 ms. Until then, reading a file that no connected host has can pause.
 
-Connected hosts are always asked before S3, one after another, even if the bucket is closer. A host that does not answer is given up after 5 seconds. The read then goes on with S3 if the bucket is known to have the chunk, and for the next minute that host is asked only after S3. Over a link of less than about 2 Mbit/s, several chunks at once can each take longer than 5 seconds. Changing a large file that is not here, or reading several, can then fail with an I/O error. Repeat it: the chunks that have arrived are cached.
+A program that reads a large file from start to end gets the next chunks before it asks for them.
+
+You do not have to choose between them. `kleya-spaced` measures how fast each host and the bucket answer, how often they have what is asked for, and asks the best one first. If it takes unusually long, a second one is asked as well and the first answer counts. This happens for at most one in ten chunks. Occasionally a source that is not in use gets a request in the background, so that one that has become fast is noticed. Until enough has been measured, connected hosts are asked before S3.
+
+A source that sends nothing for 5 seconds is given up, and after a host that is S3 if the bucket is known to have the chunk. A slow link is not a reason to give up as long as data arrives: fewer chunks are then fetched at once. On links of less than about 1 Mbit/s, reads can still take longer than 15 seconds and fail with an I/O error. Repeat them: the chunks that have arrived are cached.
+
+### Choosing sources yourself
+
+Give hosts a **site**, a label for where they are, and write rules for reading between sites. This is useful if traffic between two places costs money, or if a host should not serve others:
+
+```bash
+kleya space mount work --site home
+kleya space attach work --node dev --site aws-eu-west-1
+kleya launch --name worker --space work --site aws-eu-west-1
+```
+
+Rules are in [`hydration`](configuration.md#hydration-rules) of `~/.config/kleya/spaces/work.json`, on the machine from which you mount and attach. They go to each host with its attach, so mount or attach again after changing them. The site is signed into the host's grant: no host can choose its own, and other hosts see it only from there. Attach without `--site` and the host has none. A site never decides who has access.
+
+`kleya space status work` shows each source with its strategy, hits, misses, failures and latency:
+
+```text
+source=s3 site=- strategy=adaptive inflight=0 hits=412 misses=0 failures=0 hedge_wins=3 p50_ms=31 p95_ms=74
+site=home policy_blocked_reads=0 cache_used_bytes=27262976 cache_limit_bytes=21474836480 cache_evicted_chunks=0 cache_uncached_chunks=0
+```
+
+`policy_blocked_reads` counts reads that failed while a rule with `never` excluded a connected source.
 
 ## Namespace layout & four consistency slices
 
@@ -212,6 +237,7 @@ Optional overrides:
 - `--mountpoint <PATH>`: target directory on the remote Node where `kleya-spaced` performs the OS loopback NFSv3 mount (if omitted, `kleya-spaced` attaches the Space VFS, `kleya/space/1` mesh, and workspace lease without mounting into the remote OS directory tree)
 - `--lease-mode strict|optimistic`: [offline lease policy](#lease-heartbeats-and-offline-modes) (default `strict` on Nodes; use `optimistic` if the Node has an unreliable connection)
 - `--grant-ttl-hours <HOURS>`: grant validity window (default `24`)
+- `--site <LABEL>`: where the Node is, for [rules about sources](#choosing-sources-yourself)
 
 ### Option 2: Single-pass launch + attach
 

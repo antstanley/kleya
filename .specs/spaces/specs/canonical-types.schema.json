@@ -78,6 +78,98 @@
         }
       }
     },
+    "SiteLabel": {
+      "type": "string",
+      "pattern": "^[a-z0-9][a-z0-9-]{0,62}$",
+      "maxLength": 63,
+      "not": { "const": "s3" }
+    },
+    "HydrationStrategy": { "enum": ["adaptive", "prefer", "fallback", "never"] },
+    "HydrationReader": {
+      "anyOf": [
+        { "const": "*" },
+        { "$ref": "#/$defs/SiteLabel" },
+        { "$ref": "https://kleya.dev/schemas/canonical-types.schema.json#/$defs/IrohEndpointId" }
+      ]
+    },
+    "HydrationSource": { "anyOf": [{ "const": "s3" }, { "$ref": "#/$defs/HydrationReader" }] },
+    "HydrationRule": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["reader", "source", "strategy"],
+      "properties": {
+        "reader": { "$ref": "#/$defs/HydrationReader" },
+        "source": { "$ref": "#/$defs/HydrationSource" },
+        "strategy": { "$ref": "#/$defs/HydrationStrategy" },
+        "max_concurrency": { "type": "integer", "minimum": 1, "maximum": 64, "default": 16 }
+      },
+      "if": { "required": ["strategy"], "properties": { "strategy": { "const": "never" } } },
+      "then": { "not": { "required": ["max_concurrency"] } }
+    },
+    "HydrationPolicy": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "local_site": { "$ref": "#/$defs/SiteLabel" },
+        "rules": {
+          "type": "array",
+          "maxItems": 64,
+          "default": [],
+          "items": { "$ref": "#/$defs/HydrationRule" },
+          "description": "The first rule whose reader and source both match applies. Without one a source is adaptive."
+        }
+      }
+    },
+    "HydrationSourceStatus": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["source", "strategy", "inflight", "hits", "misses", "failures", "hedge_wins"],
+      "properties": {
+        "source": {
+          "anyOf": [
+            { "const": "s3" },
+            {
+              "$ref": "https://kleya.dev/schemas/canonical-types.schema.json#/$defs/IrohEndpointId"
+            }
+          ]
+        },
+        "site": { "$ref": "#/$defs/SiteLabel" },
+        "strategy": { "$ref": "#/$defs/HydrationStrategy" },
+        "inflight": { "type": "integer", "minimum": 0 },
+        "hits": { "type": "integer", "minimum": 0 },
+        "misses": { "type": "integer", "minimum": 0 },
+        "failures": { "type": "integer", "minimum": 0 },
+        "hedge_wins": { "type": "integer", "minimum": 0 },
+        "latency_p50_ms": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "Absent below HYDRATION_SAMPLES_MIN recent outcomes, like latency_p95_ms."
+        },
+        "latency_p95_ms": { "type": "integer", "minimum": 0 }
+      }
+    },
+    "CacheStatus": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["used_bytes", "limit_bytes", "evicted_chunks", "uncached_chunks"],
+      "properties": {
+        "used_bytes": { "type": "integer", "minimum": 0 },
+        "limit_bytes": { "type": "integer", "minimum": 1 },
+        "evicted_chunks": { "type": "integer", "minimum": 0 },
+        "uncached_chunks": { "type": "integer", "minimum": 0 }
+      }
+    },
+    "HydrationStatus": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["sources", "policy_blocked_reads", "cache"],
+      "properties": {
+        "cache": { "$ref": "#/$defs/CacheStatus" },
+        "site": { "$ref": "#/$defs/SiteLabel" },
+        "sources": { "type": "array", "items": { "$ref": "#/$defs/HydrationSourceStatus" } },
+        "policy_blocked_reads": { "type": "integer", "minimum": 0 }
+      }
+    },
     "SpaceConfig": {
       "type": "object",
       "additionalProperties": false,
@@ -104,7 +196,8 @@
         },
         "author_template": {
           "anyOf": [{ "type": "null" }, { "$ref": "#/$defs/AuthorIdentity" }]
-        }
+        },
+        "hydration": { "$ref": "#/$defs/HydrationPolicy" }
       },
       "if": {
         "required": ["key_store"],
@@ -206,6 +299,10 @@
         "workspaces": {
           "type": "array",
           "items": { "$ref": "#/$defs/WorkspaceName" }
+        },
+        "site": {
+          "$ref": "#/$defs/SiteLabel",
+          "description": "Network location of member, for hydration rules only. Left out of the signed CBOR body when unset."
         },
         "issued_at": { "type": "integer", "minimum": 0 },
         "expires_at": { "type": "integer", "minimum": 0 },
@@ -1089,6 +1186,10 @@
             "durability": {
               "$ref": "#/$defs/DurabilityStatus",
               "description": "Absent if the daemon has had no key for the local store since it started."
+            },
+            "hydration": {
+              "$ref": "#/$defs/HydrationStatus",
+              "description": "Absent if the daemon has had no grant since it started."
             }
           }
         },

@@ -15,14 +15,14 @@ kleya space init <name> --bucket <bucket> [--prefix <prefix>] [--endpoint-url <u
                  [--key-store macos-keychain|windows-credential-manager|op|file] [--key-selector <sel>]
                  [--vcs git|jj|both] [--cache-max-gib <n>] [--no-commit-signing]
                  [--author-name <name> --author-email <email>]
-kleya space mount <name> [--mountpoint <path>] [--ws <ws>] [--lease-mode strict|optimistic]
+kleya space mount <name> [--mountpoint <path>] [--ws <ws>] [--lease-mode strict|optimistic] [--site <label>]
 kleya space unmount <name> [--force] [--offline] [--discard [--yes]]
 kleya space status <name> [--json]
 kleya space ws attach <name> <ws> [--lease-mode strict|optimistic] [--takeover]
 kleya space ws release <name> <ws>
 kleya space ws list <name> [--json]
 kleya space attach <name> --node <handle> [--ws <ws>] [--mountpoint <path>]
-                   [--lease-mode strict|optimistic] [--grant-ttl-hours <hours>]
+                   [--lease-mode strict|optimistic] [--grant-ttl-hours <hours>] [--site <label>]
 kleya space scratch <path|clean> <name>
 kleya space artifact publish <name> <file> [--key <relpath>]
 kleya space artifact list <name> [--json]
@@ -66,6 +66,10 @@ kleya space daemon stop <name> [--force]
 | `suspended` | Edits wait for a grant |
 
 A `clean` workspace shows an error too if the last heartbeat could not accept its lease. The command also lists the unpublished areas, and `ws/.quarantine/` if edits are in quarantine. If the Space is not attached, it reports a retained store and, from `store.json`, whether that may hold unflushed edits. This needs no running daemon.
+
+Then it prints one line for each source of chunks with its site, strategy, running attempts, hits, misses, failures, hedge wins and latency, and one with the site of the host, the reads that a rule has blocked, and the state of the chunk cache. `--json` has the same as `hydration` ([`HydrationStatus`](canonical-types.schema.json)), which is `null` if the daemon does not run or has had no grant since it started. A suspended Space has no sources.
+
+**`--site`** sets the [signed label](04-mesh-and-credentials.md) that `hydration.rules` match. `mount` defaults to `hydration.local_site`. The rules of the `SpaceConfig` take effect at the next mount or attach.
 
 ---
 

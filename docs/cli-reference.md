@@ -109,7 +109,7 @@ Launch a cloud Node via the active `kleya-node-<provider>` compute plugin (`node
 kleya launch [--name <NAME>] [--instance-type <TYPE>] [--market spot|on-demand]
              [--connect] [--wait-bootstrap] [--no-wait-bootstrap] [--dry-run]
              [--enrollment secret|fingerprint] [--machine <FILE>] [--remote-job <FILE>]
-             [--space <SPACE> [--ws <WS>] [--lease-mode strict|optimistic]]
+             [--space <SPACE> [--ws <WS>] [--lease-mode strict|optimistic] [--site <LABEL>]]
 ```
 
 | Flag | Default | Description |
@@ -127,6 +127,7 @@ kleya launch [--name <NAME>] [--instance-type <TYPE>] [--market spot|on-demand]
 | `--space <SPACE>` | Unset | Attach a configured Space to the launched Node in a single pass (also enables `"spaces"` on first boot) |
 | `--ws <WS>` | `main` (requires `--space`) | Workspace to attach inside `--space` |
 | `--lease-mode <MODE>` | `strict` (requires `--space`) | Offline lease mode for the attached Space workspace: `strict` or `optimistic` |
+| `--site <LABEL>` | Unset (requires `--space`) | Site of the Node for [rules about sources](spaces.md#choosing-sources-yourself) |
 
 ### `kleya list`
 
@@ -219,7 +220,7 @@ Runs a single program (`1..=256` literal arguments) on the Node with separate st
 ### `kleya node harness`
 
 ```text
-kleya node harness <HANDLE> [--pty] [--space <SPACE> [--ws <WS>]] -- <ARGV>...
+kleya node harness <HANDLE> [--pty] [--space <SPACE> [--ws <WS>] [--site <LABEL>]] -- <ARGV>...
 ```
 
 Supervises a coding harness on a Node until it exits or disconnects. Returns the child's exit code.
@@ -229,6 +230,7 @@ Supervises a coding harness on a Node until it exits or disconnects. Returns the
 | `--pty` | Off (pipe mode, zstd) | Allocate a remote PTY with merged output, raw local terminal, and SIGWINCH resize (requires local TTY) |
 | `--space <SPACE>` | Unset | Attach `<SPACE>` (24h TTL) before starting the harness. A workspace that the Node holds keeps its lease mode; any other is `strict`. The program is not stopped if the [workspace is lost](spaces.md#programs-in-a-workspace-that-was-lost) |
 | `--ws <WS>` | Unset (requires `--space`) | Workspace to attach inside `--space` |
+| `--site <LABEL>` | Unset (requires `--space`) | Site of the Node for [rules about sources](spaces.md#choosing-sources-yourself) |
 
 ### `kleya node terminal`
 
@@ -366,6 +368,7 @@ kleya space init <NAME> --bucket <BUCKET> [--prefix <PREFIX>] [--endpoint-url <U
 
 ```text
 kleya space mount <NAME> [--mountpoint <DIR>] [--ws <WS>] [--lease-mode strict|optimistic]
+                  [--site <LABEL>]
 ```
 
 Auto-starts `kleya-spaced`, reads the current access record from the bucket, mints a 24-hour `SpaceGrant` + `ML-KEM-768` subkey wrap, and mounts the Space over loopback NFSv3. Only the user who runs the command can use the mount; other users and root are refused. Run it again without `--ws` to resume a Space whose grant has [expired](spaces.md#when-the-grant-expires).
@@ -375,6 +378,7 @@ Auto-starts `kleya-spaced`, reads the current access record from the bucket, min
 | `--mountpoint <DIR>` | `~/space/<NAME>` | Local mountpoint directory |
 | `--ws <WS>` | Unset | Optional workspace to attach immediately on mount |
 | `--lease-mode <MODE>` | `optimistic` | [Offline lease mode](spaces.md#lease-heartbeats-and-offline-modes) of `--ws`: `optimistic` stays writable offline, `strict` is read-only after 120 seconds without S3 |
+| `--site <LABEL>` | `hydration.local_site` | Site of this machine for [rules about sources](spaces.md#choosing-sources-yourself) |
 
 ### `kleya space unmount`
 
@@ -412,7 +416,9 @@ One line for each workspace has its `state`, `unflushed_files`, `unflushed_bytes
 
 A `pending` workspace with no unflushed files has only deletions, renames or changed modes. `unpublished=` lists the directories with data that only this host can show: those that are never uploaded, and `ws/.quarantine/`. `store=retained` means that the Space is not attached and its local store is kept, and `unflushed_edits=possible` that this may have edits that are stored nowhere else or are in quarantine.
 
-`--json` emits `JsonData`: `space_name`, `space_id`, `daemon_running`, `mounted`, `mountpoint`, `leased_workspaces`, `online_peers`, `store_retained`, `store_flushed` (`null` if no store is kept) and `durability` (`workspaces` and `unpublished_areas`, or `null` if they cannot be read without the key).
+If the daemon runs, a line for each connected host and for S3 shows how file contents are read from it: `source`, `site`, `strategy`, `inflight`, `hits`, `misses`, `failures`, `hedge_wins`, and `p50_ms` and `p95_ms` once 8 recent requests have been measured. The last line has the `site` of this host, `policy_blocked_reads`, and the use, limit, evictions and uncached chunks of the chunk cache.
+
+`--json` emits `JsonData`: `space_name`, `space_id`, `daemon_running`, `mounted`, `mountpoint`, `leased_workspaces`, `online_peers`, `store_retained`, `store_flushed` (`null` if no store is kept) `durability` (`workspaces` and `unpublished_areas`, or `null` if they cannot be read without the key), and `hydration` (`site`, `sources`, `policy_blocked_reads` and `cache`, or `null` if the daemon does not run or has had no grant).
 
 ### `kleya space ws`
 
@@ -430,7 +436,7 @@ kleya space ws list <NAME> [--json]
 
 ```text
 kleya space attach <NAME> --node <NODE> [--ws <WS>] [--mountpoint <PATH>]
-                   [--lease-mode strict|optimistic] [--grant-ttl-hours <HOURS>]
+                   [--lease-mode strict|optimistic] [--grant-ttl-hours <HOURS>] [--site <LABEL>]
 ```
 
 Mints a bounded `SpaceGrant` + `ML-KEM-768` encapsulated subkey bundle and delivers it to a paired remote Node over `kleyad`. It first reads the [access record](spaces.md#removing-a-member) from the bucket, so the machine you run it on needs the root key, `kleya-spaced` and access to the bucket.
@@ -442,6 +448,7 @@ Mints a bounded `SpaceGrant` + `ML-KEM-768` encapsulated subkey bundle and deliv
 | `--mountpoint <PATH>` | Unset (headless VFS/mesh attach) | Target directory on the remote Node to mount via loopback NFSv3 (e.g. `/home/ec2-user/space/<NAME>`) |
 | `--lease-mode <MODE>` | `strict` | [Offline lease mode](spaces.md#lease-heartbeats-and-offline-modes): `strict` or `optimistic` |
 | `--grant-ttl-hours <HOURS>` | `24` (clamped `1..=720`) | Grant validity window in hours |
+| `--site <LABEL>` | Unset | Site of the Node for [rules about sources](spaces.md#choosing-sources-yourself). Without it the Node has none, whatever it had before |
 
 ### `kleya space scratch`
 
