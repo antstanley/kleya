@@ -396,6 +396,23 @@ impl LeaseWatch {
         watched.space.is_some() && watched.entries.is_empty()
     }
 
+    /// Workspaces that this host holds the lease of.
+    pub(crate) fn leased(&self) -> Vec<WorkspaceName> {
+        let watched = self.lock();
+        let held = watched
+            .entries
+            .iter()
+            .filter(|(workspace, entry)| !entry.is_taken && !watched.fenced.contains(*workspace));
+        held.map(|(workspace, _)| workspace.clone()).collect()
+    }
+
+    /// Whether the Space is attached and its store could be reached last.
+    pub(crate) fn is_online(&self) -> bool {
+        let watched = self.lock();
+        let vfs = watched.space.as_ref().and_then(|space| space.vfs.upgrade());
+        vfs.is_some_and(|vfs| vfs.is_online())
+    }
+
     /// Note whether the store could be reached. Returns whether that is new.
     pub(crate) fn set_online(&self, online: bool) -> bool {
         let watched = self.lock();

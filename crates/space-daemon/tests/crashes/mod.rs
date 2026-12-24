@@ -33,7 +33,7 @@ use space_core::{
 use space_daemon::{ipc::ipc_request, run::RunningDaemon, worker::execute_worker};
 use space_nfs::{
     crash::{steps_taken, CRASH_AT_VAR},
-    proto::{CreateHow3, FType3, SAttr3},
+    proto::{CreateHow3, FType3, NfsStat3, SAttr3},
 };
 use std::{
     collections::BTreeMap,
@@ -350,7 +350,7 @@ async fn edit(root: &Path) {
     host.write("ws/dev/new", &chunk(2)).await;
     let vfs = host.daemon.daemon().vfs().await.unwrap();
     let dir = vfs.lookup_rel_path("ws/dev").unwrap().unwrap();
-    vfs.remove(dir, "c").unwrap();
+    vfs.remove(dir, "c").await.unwrap();
     let sub = vfs.mkdir(dir, "sub", SAttr3::default()).unwrap().ino;
     vfs.rename(dir, "big", sub, "big").unwrap();
     assert_eq!(host.tree("ws/dev").await, Some(edited()));
@@ -498,8 +498,33 @@ async fn act(what: &str, root: &Path) {
             assert_ok(&host.attach(false).await);
             write_late(&host, root).await;
         }
+        "claim" => claim_and_release(&host, root).await,
         other => panic!("nothing to do for '{other}'"),
     }
+}
+
+impl Machine {
+    /// Claim `name` for a program with this verifier, as `open` with `O_CREAT | O_EXCL` does.
+    async fn claim(&self, name: &str, verifier: [u8; 8]) -> Result<u64, NfsStat3> {
+        let vfs = self.daemon.daemon().vfs().await.unwrap();
+        let shared = vfs.lookup_rel_path("shared").unwrap().unwrap();
+        let claims = vfs.lookup(shared, "claims").unwrap().0;
+        let how = CreateHow3::Exclusive(verifier);
+        let created = vfs.create(claims, name, how).await;
+        created.map(|made| made.ino).map_err(|(status, _)| status)
+    }
+}
+
+async fn claim_and_release(host: &Machine, root: &Path) {
+    let file = host.claim("task", [1; 8]).await.unwrap();
+    mark(root, "claimed");
+    let vfs = host.daemon.daemon().vfs().await.unwrap();
+    vfs.write(file, 0, b"mine").await.unwrap();
+    mark(root, "releasing");
+    let shared = vfs.lookup_rel_path("shared").unwrap().unwrap();
+    let claims = vfs.lookup(shared, "claims").unwrap().0;
+    vfs.remove(claims, "task").await.unwrap();
+    mark(root, "released");
 }
 
 const CHILD_VAR: &str = "KLEYA_TEST_CRASH_CHILD";
@@ -811,4 +836,31 @@ fn a_crash_during_an_attach_leaves_a_workspace_that_can_be_attached() {
         assert_eq!(host.tree("ws/dev").await, Some(host.committed().await));
         host.stop().await;
     });
+}
+
+/// A claim lasts from the moment at which a program has it until the program gives it up. One
+/// that no program was told of is released by the next daemon.
+#[test]
+fn a_crash_neither_loses_a_claim_nor_leaves_one_that_nobody_has() {
+    let untold = AtomicU64::new(0);
+    let untold = &untold;
+    // The edits keep the local store, in which open creations are noted.
+    at_every_step(&["edit"], "claim", |root| async move {
+        let host = Machine::start(&root, "a").await;
+        assert_ok(&host.mount().await);
+        let other = Machine::start(&root, "b").await;
+        assert_ok(&other.mount().await);
+        let taken = other.claim("task", [2; 8]).await;
+        if is_marked(&root, "released") {
+            assert!(taken.is_ok(), "{taken:?}");
+        } else if !is_marked(&root, "claimed") {
+            // The daemon was about to answer: it cannot know that nobody hears it.
+            untold.fetch_add(u64::from(taken.is_err()), Ordering::SeqCst);
+        } else if !is_marked(&root, "releasing") {
+            assert_eq!(taken, Err(NfsStat3::Exist));
+        }
+        host.stop().await;
+        other.stop().await;
+    });
+    assert!(untold.load(Ordering::SeqCst) <= 1);
 }

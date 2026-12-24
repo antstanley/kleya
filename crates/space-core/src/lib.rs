@@ -14,6 +14,7 @@
 pub mod access;
 pub mod authority;
 pub mod chunker;
+pub mod claims;
 pub mod crypto;
 pub mod error;
 pub mod fakes;

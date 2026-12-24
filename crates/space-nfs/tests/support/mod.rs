@@ -8,7 +8,7 @@ use space_nfs::{
     rpc::{read_rpc_record, write_rpc_record, MSG_CALL, RPC_VERSION_2},
     xdr::{XdrReader, XdrWriter},
     ChunkHydrator, ColdReadPolicy, EncryptedLocalStore, FetchIntent, LeaseGate, NfsAddress,
-    NfsEndpoint, NfsServerHandle, OfflineChunkHydrator, SpaceVfs,
+    NfsEndpoint, NfsServerHandle, OfflineChunkHydrator, SharedClaims, SpaceVfs,
 };
 use std::{
     collections::BTreeMap,
@@ -21,6 +21,7 @@ use std::{
 };
 use tokio::io::{AsyncRead, AsyncWrite};
 
+pub mod claims;
 pub mod gate;
 pub mod kernel;
 pub mod scripted;
@@ -69,7 +70,18 @@ pub fn gated_space(
     Arc::new(vfs.with_lease_gate(gate))
 }
 
-/// The same, with reads of cold files answered by `policy` on every system.
+/// An empty Space whose claims are those of `claims`.
+pub fn space_with_claims(
+    dir: &Path,
+    name: &str,
+    hydrator: Arc<dyn ChunkHydrator>,
+    claims: Arc<dyn SharedClaims>,
+) -> Arc<SpaceVfs> {
+    let vfs = Arc::into_inner(space(dir, name, hydrator)).unwrap();
+    Arc::new(vfs.with_claims(claims))
+}
+
+/// An empty Space whose reads of cold files are answered by `policy` on every system.
 pub fn space_with_policy(
     dir: &Path,
     name: &str,

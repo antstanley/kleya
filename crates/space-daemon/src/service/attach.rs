@@ -7,6 +7,7 @@ use super::state::{AttachedSpace, DaemonState, GrantEnd, SpaceState, SuspendedSp
 use super::{build_object_store, not_attached, ActiveLease, CommitSigner, PresenceOf, SpaceDaemon};
 use crate::{
     access::{AccessSource, Followed},
+    claims::ClaimSource,
     lease_marks::LeaseMarksFile,
     limits::{BYTES_PER_GIB, HAND_BACK_TIMEOUT},
     local_store::LocalStore,
@@ -21,6 +22,7 @@ use space_core::{
     authority::AcceptedLease,
     crypto::{open_attach_subkeys, s3_keys, verify_space_grant, AttachSubkeys},
     leases::{CurrentLease, HeldLease},
+    limits::CLAIM_TIMEOUT_SECONDS,
     model::{
         IrohEndpointId, LeaseMode, ReaderIdentity, SpaceConfig, SpaceGrant, SpaceIpcResponse,
         SpaceName, StoreCopyWindow, VcsMode, WorkspaceName,
@@ -32,7 +34,7 @@ use space_core::{
 };
 use space_nfs::{
     crash_point, limits::OS_UNMOUNT_TIMEOUT_SECONDS, ChunkHydrator, ColdReadPolicy,
-    EncryptedLocalStore, LeaseGate, MountRequest, NfsServer, SpaceVfs,
+    EncryptedLocalStore, LeaseGate, MountRequest, NfsServer, SharedClaims, SpaceVfs,
 };
 use std::{
     collections::BTreeMap,
@@ -123,6 +125,11 @@ impl SpaceDaemon {
             self.join_mesh(attached).await?;
         }
         attached.check_writable()?;
+        // So that programs find the claims there that others hold.
+        let limit = Duration::from_secs(CLAIM_TIMEOUT_SECONDS);
+        if timeout(limit, self.claims.pass()).await.is_err() {
+            warn!("the claims in the store are still being read");
+        }
         // Before the mount, so that nobody works in a tree that is about to be replaced.
         let unsettled = self.take_up_workspaces(attached).await;
         drop(guard);
@@ -587,7 +594,8 @@ impl SpaceDaemon {
         let vfs = SpaceVfs::new(space.clone(), Arc::clone(store), hydrator, policy)?;
         vfs.signal_edits(Arc::clone(&self.flushes.wanted));
         let gate: Arc<dyn LeaseGate> = Arc::clone(&self.leases) as Arc<dyn LeaseGate>;
-        Ok(Arc::new(vfs.with_lease_gate(gate)))
+        let claims: Arc<dyn SharedClaims> = Arc::clone(&self.claims) as Arc<dyn SharedClaims>;
+        Ok(Arc::new(vfs.with_lease_gate(gate).with_claims(claims)))
     }
 
     /// Serve the attached Space and mount it. On failure it stays unmounted.
@@ -665,6 +673,16 @@ impl SpaceDaemon {
             clock: Arc::clone(&self.options.clock),
         }));
         attached.has_joined = true;
+        self.claims.set_source(Some(ClaimSource {
+            access: Arc::clone(&attached.source),
+            space_name: attached.config.space_name.clone(),
+            keys: attached.subkeys.domain_keys.clone(),
+            store_copies: attached.store_copies.clone(),
+            grant: attached.grant.clone(),
+            endpoint: attached.host_endpoint,
+            signer: Arc::clone(&self.member_signer),
+            local: Arc::clone(attached.local.store()),
+        }));
         Ok(())
     }
 

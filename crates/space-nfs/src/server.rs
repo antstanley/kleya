@@ -752,7 +752,7 @@ async fn handle_nfs(
                 return build_accepted_reply(call.xid, AcceptStat::GarbageArgs, &[]);
             };
             match fh_res {
-                Ok(dir_ino) => match vfs.remove(dir_ino, &name) {
+                Ok(dir_ino) => match vfs.remove(dir_ino, &name).await {
                     Ok(wcc) => {
                         w.write_u32(NfsStat3::Ok as u32);
                         wcc.encode(&mut w);

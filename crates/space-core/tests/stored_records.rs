@@ -10,12 +10,12 @@ use async_trait::async_trait;
 use space_core::{
     access::{read_lease, read_presence, AccessState, KnownAccess, MemberFinding},
     authority::{
-        put_record, seal_record, Accepted, NamedSnapshot, RecordAuthority, COMMIT_CERT_AAD,
-        COMMIT_SIG_AAD, GIT_LOCK_AAD, LEASE_AAD, OP_HEAD_AAD, PEER_PRESENCE_AAD, QUARANTINE_AAD,
-        SLICE_ROOT_AAD,
+        put_record, seal_record, Accepted, NamedSnapshot, RecordAuthority, CLAIM_AAD,
+        COMMIT_CERT_AAD, COMMIT_SIG_AAD, GIT_LOCK_AAD, LEASE_AAD, OP_HEAD_AAD, PEER_PRESENCE_AAD,
+        QUARANTINE_AAD, SLICE_ROOT_AAD,
     },
     crypto::{
-        open_credentials, s3_keys, seal_credentials, sign_commit_attestation,
+        open_credentials, s3_keys, seal_credentials, sign_claim_record, sign_commit_attestation,
         sign_commit_signing_cert, sign_git_ref_lock, sign_op_head_record, sign_peer_presence,
         sign_quarantine_record, sign_slice_root, sign_snapshot_header, sign_space_grant,
         sign_workspace_lease, verify_git_refs_header, verify_snapshot_header, HybridSigningKeyPair,
@@ -27,10 +27,10 @@ use space_core::{
     },
     merkle::{encode_snapshot, hash_directory, SnapshotBundle},
     model::{
-        AuthorIdentity, Blake3Digest, CommitSigningCert, CommitVcs, GrantRole, IrohEndpointId,
-        KeyId, LeaseMark, LeaseMode, OpId, PeerPresence, SealedCredentials, SliceKind,
-        SnapshotHeader, SpaceGrant, SpaceName, StoreCopyWindow, UndeliveredReason, VcsMode,
-        WorkspaceLease, WorkspaceName,
+        AuthorIdentity, Blake3Digest, ClaimName, ClaimState, CommitSigningCert, CommitVcs,
+        GrantRole, IrohEndpointId, KeyId, LeaseMark, LeaseMode, OpId, PeerPresence,
+        SealedCredentials, SliceKind, SnapshotHeader, SpaceGrant, SpaceName, StoreCopyWindow,
+        UndeliveredReason, VcsMode, WorkspaceLease, WorkspaceName,
     },
     ports::{
         Clock, Conditional, LeaseMarkStore, ObjectData, ObjectMeta, ObjectStore, PutCondition,
@@ -258,11 +258,24 @@ fn sealed_records(f: &Fixture, at: u64, grant: &SpaceGrant) -> Vec<(&'static str
             Box::new(|a, r| a.git_refs(r).map(drop)),
         ),
     ];
+    out.push(sealed_claim(f, at, grant));
     // A certificate cannot even be made outside its own validity.
     if (ISSUED..EXPIRES).contains(&at) {
         out.push(sealed_cert(f, at, grant));
     }
     out
+}
+
+fn sealed_claim(f: &Fixture, at: u64, grant: &SpaceGrant) -> (&'static str, Vec<u8>, Judge) {
+    let name = ClaimName::new("task").unwrap();
+    let key = s3_keys::claim(&f.keys, &name);
+    let (id, ws, held) = (f.root.space_id(), Some(f.ws.clone()), ClaimState::Held);
+    let claim = sign_claim_record(&f.member, id, name, ws, held, b"mine", at, grant.clone());
+    (
+        "claim",
+        seal_record(&f.keys, CLAIM_AAD, &claim.unwrap()).unwrap(),
+        Box::new(move |a, r| a.claim(&key, r).map(drop)),
+    )
 }
 
 fn sealed_cert(f: &Fixture, at: u64, grant: &SpaceGrant) -> (&'static str, Vec<u8>, Judge) {
@@ -434,7 +447,7 @@ fn a_record_counts_only_if_the_store_had_it_when_its_grant_was_revoked() {
     ] {
         // Every timestamp is earlier than both revocations.
         let records = sealed_records(&f, MID - 10, grant);
-        assert_eq!(records.len(), 7);
+        assert_eq!(records.len(), 8);
         for (kind, bytes, judge) in records {
             for at in [MID - 1, MID, MID + 1, MID + 49, MID + 50, MID + 51] {
                 let result = judge(&authority, &stored(bytes.clone(), at));

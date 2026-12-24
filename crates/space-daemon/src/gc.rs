@@ -1,4 +1,5 @@
-//! `kleya space gc`: delete what nothing references and the store has held for a day.
+//! `kleya space gc`: delete what nothing references and the store has held for a day, and claims
+//! that ended long ago.
 //!
 //! The rules and the reasons why they suffice are in "Snapshot commit and garbage collection" of
 //! `03-sparse-storage-and-s3.md`. Everything that is uncertain stops the run.
@@ -28,6 +29,8 @@ use std::{
     sync::{Mutex, PoisonError},
 };
 
+mod claims;
+
 /// Snapshots named by accepted records, each with everything the records say about it.
 type NamedSnapshots = BTreeMap<Blake3Digest, Vec<NamedSnapshot>>;
 
@@ -36,6 +39,8 @@ type NamedSnapshots = BTreeMap<Blake3Digest, Vec<NamedSnapshot>>;
 struct Garbage {
     snapshots: Vec<Blake3Digest>,
     packlets: Vec<Blake3Digest>,
+    /// Object keys of old records in `refs/claims/` that do not count.
+    claims: Vec<String>,
     retained_recent: u64,
 }
 
@@ -47,6 +52,7 @@ impl Garbage {
             unreferenced_snapshots: self.snapshots,
             unreferenced_packlets: self.packlets,
             retained_recent: self.retained_recent,
+            expired_claims: self.claims.len() as u64,
             deleted,
         }
     }
@@ -152,6 +158,7 @@ impl Scan<'_> {
         let recent = listed_count - old.len();
         garbage.retained_recent += u64::try_from(recent).unwrap_or(u64::MAX);
         garbage.packlets = self.without_live_chunks(old, &chunks).await?;
+        garbage.claims = self.expired_claims().await?;
         Ok(garbage)
     }
 
@@ -362,7 +369,8 @@ async fn sweep(
     let snapshots = garbage.snapshots.iter().map(s3_keys::snapshot);
     let packlets = garbage.packlets.iter().map(s3_keys::packlet);
     let mut deleted = 0;
-    for key in snapshots.chain(packlets) {
+    let claims = garbage.claims.iter().cloned();
+    for key in snapshots.chain(packlets).chain(claims) {
         let result = store.delete(&key).await;
         result.map_err(|e| stopped(authority, deleted, &key, &e))?;
         deleted += 1;

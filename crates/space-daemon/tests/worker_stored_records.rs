@@ -3,6 +3,9 @@
 
 #![allow(clippy::unwrap_used, clippy::panic)]
 
+#[path = "worker_stored_records/claims.rs"]
+mod claims;
+
 use base64::{engine::general_purpose::STANDARD as B64, Engine as _};
 use space_core::{
     authority::{

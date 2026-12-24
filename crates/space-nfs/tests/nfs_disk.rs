@@ -319,7 +319,7 @@ async fn a_store_on_a_full_volume_opens_and_files_can_be_removed() {
         .unwrap();
     let full = vfs.create(dev, "new", how).await.unwrap_err();
     assert_eq!(full.0, NfsStat3::NoSpc);
-    vfs.remove(dev, "removed").unwrap();
+    vfs.remove(dev, "removed").await.unwrap();
     assert_eq!(vfs.read(kept, 0, 200_000).await.unwrap().data, content);
 }
 

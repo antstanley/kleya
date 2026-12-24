@@ -347,7 +347,7 @@ async fn a_snapshot_contains_the_files_as_they_were_when_it_was_begun() {
     };
     let _ = vfs.setattr(inos[1], sattr, None).await.unwrap();
     let parent = vfs.lookup_rel_path(DEV).unwrap().unwrap();
-    let _ = vfs.remove(parent, "gone").unwrap();
+    let _ = vfs.remove(parent, "gone").await.unwrap();
     // Written after the snapshots began, so that nothing of it is kept.
     let late = create(&vfs, "late", &old).await;
     let _ = vfs.write(late, 0, &old).await.unwrap();

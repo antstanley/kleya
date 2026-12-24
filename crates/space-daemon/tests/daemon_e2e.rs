@@ -70,6 +70,7 @@ use tokio_util::sync::CancellationToken;
 
 mod collection;
 mod crashes;
+mod kernel_claims;
 mod mounts;
 #[path = "../../space-nfs/tests/support/mod.rs"]
 mod nfs_client;
@@ -1129,6 +1130,7 @@ async fn worker_init_and_gc_mark_and_sweep() {
             dry_run: true,
             unreferenced_snapshots: vec![dead_snap_digest],
             unreferenced_packlets: vec![dead_packlet.packlet_blake3],
+            expired_claims: 0,
             retained_recent: 2,
             deleted: 0,
         }
@@ -1174,6 +1176,7 @@ async fn worker_init_and_gc_mark_and_sweep() {
             dry_run: false,
             unreferenced_snapshots: vec![dead_snap_digest],
             unreferenced_packlets: vec![dead_packlet.packlet_blake3],
+            expired_claims: 0,
             retained_recent: 2,
             deleted: 2,
         }

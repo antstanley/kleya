@@ -2,6 +2,7 @@
 //! idempotency, exact `wcc_data`, virtual `allowed_signers`, and cold-chunk hydration.
 
 mod capture;
+mod claims;
 mod edit_times;
 mod keep;
 mod links;
@@ -17,6 +18,7 @@ pub use {
 };
 
 use crate::{
+    claims::SharedClaims,
     flights::{in_order, ChunkFlights, ChunkHydrator, ColdReadPolicy, Unavailable},
     gate::{LeaseGate, Writes},
     inode_locks::{ExclusiveInodeLock, InodeLocks},
@@ -53,12 +55,15 @@ use tokio::sync::watch;
 
 mod staging;
 
+use claims::Place;
+
 pub use staging::Staged;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum WriteKind {
     CreateOrMutate,
-    ExclusiveOrRename,
+    /// A change to a directory that succeeds for one program only, such as an exclusive creation.
+    Exclusive,
     ModifyInPlace,
     /// No change yet. The answer is not to depend on what the [`LeaseGate`] says at the moment.
     Permission,
@@ -215,6 +220,8 @@ pub struct SpaceVfs {
     fenced_workspaces: RwLock<BTreeSet<WorkspaceName>>,
     /// Asked before each change to a leased workspace.
     gate: Option<Arc<dyn LeaseGate>>,
+    /// The files in `shared/claims/`.
+    claims: Option<Arc<dyn SharedClaims>>,
     holds_replies: bool,
     online: AtomicBool,
     allowed_signers: RwLock<(Vec<u8>, u64)>,
@@ -250,6 +257,7 @@ impl SpaceVfs {
             active_leases: RwLock::new(BTreeSet::new()),
             fenced_workspaces: RwLock::new(BTreeSet::new()),
             gate: None,
+            claims: None,
             holds_replies: cold_policy.holds_replies(),
             online: AtomicBool::new(true),
             allowed_signers: RwLock::new((Vec::new(), now_ns)),
@@ -264,6 +272,7 @@ impl SpaceVfs {
             reclaim: reclaim::Reclaim::default(),
         };
         vfs.ensure_skeleton()?;
+        vfs.uncover_local_claims()?;
         vfs.rebuild_parent_map()?;
         Ok(vfs)
     }
@@ -366,7 +375,8 @@ impl SpaceVfs {
         self.forbid_writes(workspace);
     }
 
-    /// Note whether the object store can be reached. Claims in `shared/` fail while it cannot.
+    /// Note whether the object store can be reached. While it cannot, what is to succeed on one
+    /// host only fails in `shared/`.
     pub fn set_online(&self, online: bool) {
         self.online.store(online, Ordering::SeqCst);
     }
@@ -711,7 +721,7 @@ impl SpaceVfs {
             SliceRoute::Coord {
                 is_shared: true, ..
             } => {
-                if kind == WriteKind::ExclusiveOrRename && !self.is_online() {
+                if kind == WriteKind::Exclusive && !self.is_online() {
                     Err(NfsStat3::Io)
                 } else {
                     Ok(())
@@ -774,6 +784,9 @@ impl SpaceVfs {
         if ino == VIRTUAL_ALLOWED_SIGNERS_INO {
             return Ok(self.virtual_allowed_signers_attr());
         }
+        if let Some(found) = self.claims_getattr(ino) {
+            return found;
+        }
         let inode = self
             .store
             .get_inode(ino)
@@ -787,6 +800,9 @@ impl SpaceVfs {
         if ino == VIRTUAL_ALLOWED_SIGNERS_INO {
             let attr = self.virtual_allowed_signers_attr();
             return Ok((requested & access3::ALL_READ, attr));
+        }
+        if let Some(found) = self.claims_access(ino) {
+            return found.map(|(allowed, attr)| (requested & allowed, attr));
         }
         let inode = self
             .store
@@ -819,6 +835,9 @@ impl SpaceVfs {
         dir_ino: u64,
         name: &str,
     ) -> std::result::Result<(u64, FAttr3, FAttr3), (NfsStat3, Option<FAttr3>)> {
+        if let Some(found) = self.claims_lookup(dir_ino, name) {
+            return found;
+        }
         let dir = self
             .store
             .get_inode(dir_ino)
@@ -865,6 +884,9 @@ impl SpaceVfs {
         &self,
         ino: u64,
     ) -> std::result::Result<(String, FAttr3), (NfsStat3, Option<FAttr3>)> {
+        if Self::is_claims_object(ino) {
+            return Err((NfsStat3::Inval, self.getattr(ino).ok()));
+        }
         let inode = self
             .store
             .get_inode(ino)
@@ -978,6 +1000,9 @@ impl SpaceVfs {
             );
             let eof = offset.saturating_add(data.len() as u64) >= attr.size;
             return Ok(ReadResult { attr, data, eof });
+        }
+        if let Some(read) = self.claims_read(ino, offset, count) {
+            return read;
         }
 
         let inode = self
@@ -1225,6 +1250,9 @@ impl SpaceVfs {
                 },
             ));
         }
+        if let Some(written) = self.claims_write(ino, offset, data).await {
+            return written;
+        }
         let lock = self.inode_locks.exclusive(ino).await;
         let (_, _, err_wcc) = self.check_write(ino, offset, data.len())?;
         let content = self.fetch_remote_content(&lock).await;
@@ -1349,6 +1377,9 @@ impl SpaceVfs {
                 },
             ));
         }
+        if let Some(set) = self.claims_setattr(ino, &sattr, guard_ctime).await {
+            return set;
+        }
         let lock = self.inode_locks.exclusive(ino).await;
         let (_, _, err_wcc) = self.check_setattr(ino, &sattr, guard_ctime)?;
         let content = if sattr.size.is_some_and(|size| size > 0) {
@@ -1411,10 +1442,9 @@ impl SpaceVfs {
             return Err(refused(NfsStat3::NotDir));
         }
         let target_rel = self.rel_path_for(dir_ino, Some(name));
-        let wkind = if matches!(how, CreateHow3::Exclusive(_)) {
-            WriteKind::ExclusiveOrRename
-        } else {
-            WriteKind::CreateOrMutate
+        let wkind = match how {
+            CreateHow3::Exclusive(_) | CreateHow3::Guarded(_) => WriteKind::Exclusive,
+            CreateHow3::Unchecked(_) => WriteKind::CreateOrMutate,
         };
         self.check_write_allowed(&target_rel, wkind)
             .map_err(refused)?;
@@ -1477,6 +1507,14 @@ impl SpaceVfs {
             after: None,
         };
         validate_entry_name(name).map_err(|stat| (stat, none))?;
+        match self.claims_place(dir_ino, name) {
+            Place::Elsewhere | Place::Shared => {}
+            Place::ClaimsDir if matches!(how, CreateHow3::Unchecked(_)) => {
+                return Err((NfsStat3::IsDir, none));
+            }
+            Place::ClaimsDir => return Err((NfsStat3::Exist, none)),
+            Place::Claim => return self.claims_create(dir_ino, name, how).await,
+        }
         let asked_size = match how {
             CreateHow3::Unchecked(sattr) | CreateHow3::Guarded(sattr) => sattr.size,
             CreateHow3::Exclusive(_) => None,
@@ -1672,6 +1710,8 @@ impl SpaceVfs {
                 },
             ));
         }
+        self.refuse_in_claims(dir_ino, name)
+            .map_err(|stat| (stat, WccData::NONE))?;
         let _guard = self.meta_lock.lock().map_err(|_| {
             (
                 NfsStat3::Io,
@@ -1692,7 +1732,7 @@ impl SpaceVfs {
             return Err((NfsStat3::NotDir, err_wcc));
         }
         let target_rel = self.rel_path_for(dir_ino, Some(name));
-        if let Err(stat) = self.check_write_allowed(&target_rel, WriteKind::CreateOrMutate) {
+        if let Err(stat) = self.check_write_allowed(&target_rel, WriteKind::Exclusive) {
             return Err((stat, err_wcc));
         }
         let entries = tx
@@ -1764,6 +1804,8 @@ impl SpaceVfs {
                 },
             ));
         }
+        self.refuse_in_claims(dir_ino, name)
+            .map_err(|stat| (stat, WccData::NONE))?;
         let _guard = self.meta_lock.lock().map_err(|_| {
             (
                 NfsStat3::Io,
@@ -1784,7 +1826,7 @@ impl SpaceVfs {
             return Err((NfsStat3::NotDir, err_wcc));
         }
         let target_rel = self.rel_path_for(dir_ino, Some(name));
-        if let Err(stat) = self.check_write_allowed(&target_rel, WriteKind::CreateOrMutate) {
+        if let Err(stat) = self.check_write_allowed(&target_rel, WriteKind::Exclusive) {
             return Err((stat, err_wcc));
         }
         let entries = tx
@@ -1817,7 +1859,7 @@ impl SpaceVfs {
     }
 
     /// `NFSPROC3_REMOVE`
-    pub fn remove(
+    pub async fn remove(
         &self,
         dir_ino: u64,
         name: &str,
@@ -1830,6 +1872,9 @@ impl SpaceVfs {
                     after: None,
                 },
             ));
+        }
+        if let Place::ClaimsDir | Place::Claim = self.claims_place(dir_ino, name) {
+            return self.claims_remove(dir_ino, name).await;
         }
         let _guard = self.meta_lock.lock().map_err(|_| {
             (
@@ -1851,7 +1896,7 @@ impl SpaceVfs {
             return Err((NfsStat3::NotDir, err_wcc));
         }
         let target_rel = self.rel_path_for(dir_ino, Some(name));
-        if let Err(stat) = self.check_write_allowed(&target_rel, WriteKind::CreateOrMutate) {
+        if let Err(stat) = self.check_write_allowed(&target_rel, WriteKind::Exclusive) {
             return Err((stat, err_wcc));
         }
         let mut entries = tx
@@ -1910,6 +1955,12 @@ impl SpaceVfs {
                 },
             ));
         }
+        match self.claims_place(dir_ino, name) {
+            Place::Elsewhere => {}
+            Place::Shared => return Err((NfsStat3::NotEmpty, WccData::NONE)),
+            Place::ClaimsDir => return Err((NfsStat3::Perm, WccData::NONE)),
+            Place::Claim => return Err((NfsStat3::NotDir, WccData::NONE)),
+        }
         let _guard = self.meta_lock.lock().map_err(|_| {
             (
                 NfsStat3::Io,
@@ -1930,7 +1981,7 @@ impl SpaceVfs {
             return Err((NfsStat3::NotDir, err_wcc));
         }
         let target_rel = self.rel_path_for(dir_ino, Some(name));
-        if let Err(stat) = self.check_write_allowed(&target_rel, WriteKind::CreateOrMutate) {
+        if let Err(stat) = self.check_write_allowed(&target_rel, WriteKind::Exclusive) {
             return Err((stat, err_wcc));
         }
         let mut entries = tx
@@ -1992,6 +2043,11 @@ impl SpaceVfs {
         if let Err(stat) = validate_entry_name(to_name) {
             return Err((stat, empty_wcc, empty_wcc));
         }
+        for (dir_ino, name) in [(from_dir_ino, from_name), (to_dir_ino, to_name)] {
+            if self.claims_place(dir_ino, name) != Place::Elsewhere {
+                return Err((NfsStat3::Perm, empty_wcc, empty_wcc));
+            }
+        }
         let _guard = self
             .meta_lock
             .lock()
@@ -2021,10 +2077,10 @@ impl SpaceVfs {
 
         let from_rel = self.rel_path_for(from_dir_ino, Some(from_name));
         let to_rel = self.rel_path_for(to_dir_ino, Some(to_name));
-        if let Err(stat) = self.check_write_allowed(&from_rel, WriteKind::ExclusiveOrRename) {
+        if let Err(stat) = self.check_write_allowed(&from_rel, WriteKind::Exclusive) {
             return Err((stat, err_from, err_to));
         }
-        if let Err(stat) = self.check_write_allowed(&to_rel, WriteKind::ExclusiveOrRename) {
+        if let Err(stat) = self.check_write_allowed(&to_rel, WriteKind::Exclusive) {
             return Err((stat, err_from, err_to));
         }
 
@@ -2191,6 +2247,11 @@ impl SpaceVfs {
                 empty_wcc,
             ));
         }
+        if Self::is_claims_object(file_ino) {
+            return Err((NfsStat3::Perm, self.getattr(file_ino).ok(), empty_wcc));
+        }
+        self.refuse_in_claims(dir_ino, name)
+            .map_err(|stat| (stat, None, empty_wcc))?;
         let _guard = self
             .meta_lock
             .lock()
@@ -2230,10 +2291,10 @@ impl SpaceVfs {
         if route_path(&src_rel, &ignore) != route_path(&dest_rel, &ignore) {
             return Err((NfsStat3::XDev, Some(target.to_fattr3()), err_wcc));
         }
-        if let Err(stat) = self.check_write_allowed(&src_rel, WriteKind::CreateOrMutate) {
+        if let Err(stat) = self.check_write_allowed(&src_rel, WriteKind::Exclusive) {
             return Err((stat, Some(target.to_fattr3()), err_wcc));
         }
-        if let Err(stat) = self.check_write_allowed(&dest_rel, WriteKind::CreateOrMutate) {
+        if let Err(stat) = self.check_write_allowed(&dest_rel, WriteKind::Exclusive) {
             return Err((stat, Some(target.to_fattr3()), err_wcc));
         }
         let mut entries = tx
@@ -2277,6 +2338,9 @@ impl SpaceVfs {
         dir_ino: u64,
         cookie: u64,
     ) -> std::result::Result<ReadDirResult, (NfsStat3, Option<FAttr3>)> {
+        if let Some(listed) = self.claims_readdir(dir_ino, cookie) {
+            return listed;
+        }
         let dir = self
             .store
             .get_inode(dir_ino)
@@ -2321,10 +2385,14 @@ impl SpaceVfs {
             });
         }
 
-        let entries = self
+        let mut entries = self
             .store
             .get_dirents(dir_ino)
             .map_err(|_| (NfsStat3::Io, Some(dir_attr)))?;
+        if let Some(claims) = self.claims_dir_entry(dir_ino) {
+            entries.remove(&claims.name);
+            all.push(claims);
+        }
         for (name, child_ino) in entries {
             if let Ok(attr) = self.getattr(child_ino) {
                 all.push(DirEntryItem {

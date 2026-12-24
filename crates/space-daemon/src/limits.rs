@@ -7,9 +7,10 @@ use kleya_core::limits::{
     UNAUTHENTICATED_RECEIVE_WINDOW_BYTES,
 };
 use space_core::limits::{
-    ACCESS_POLL_SECONDS, CHUNK_MAX_BYTES, COLD_READ_JUKEBOX_SECONDS, CONTROL_FRAME_BYTES_MAX,
-    HYDRATION_ATTEMPT_TIMEOUT_MS, HYDRATION_ATTEMPT_TOTAL_MS, LEASE_HEARTBEAT_SECONDS,
-    PEER_REFRESH_SECONDS, RECLAIM_QUIET_SECONDS,
+    ACCESS_POLL_SECONDS, CHUNK_MAX_BYTES, CLAIMS_PER_WORKSPACE_MAX, CLAIM_TIMEOUT_SECONDS,
+    COLD_READ_JUKEBOX_SECONDS, CONTROL_FRAME_BYTES_MAX, HYDRATION_ATTEMPT_TIMEOUT_MS,
+    HYDRATION_ATTEMPT_TOTAL_MS, LEASE_HEARTBEAT_SECONDS, PEER_REFRESH_SECONDS,
+    RECLAIM_QUIET_SECONDS,
 };
 use space_nfs::limits::{
     NFS_REVOKE_DRAIN_SECONDS, OS_MOUNT_PREPARE_TIMEOUT_SECONDS, OS_MOUNT_TABLE_TIMEOUT_SECONDS,
@@ -146,6 +147,20 @@ pub const LEASE_LAST_CHECK_PAUSE: Duration = Duration::from_millis(500);
 /// How often the daemon looks whether a heartbeat is due or has taken too long.
 pub const LEASE_WATCH_INTERVAL: Duration = Duration::from_secs(1);
 
+/// Wait before a change in `shared/claims/` is tried again.
+pub const CLAIM_RETRY_PAUSE: Duration = Duration::from_millis(200);
+
+/// How long a claim is kept whose creator's connection has ended, so that the client can ask for
+/// it again. It is released afterwards.
+pub const CLAIM_REPEAT_LIMIT: Duration = Duration::from_secs(120);
+
+/// Objects below `refs/claims/` that this host keeps in view: those that it shows already, and
+/// then the ones stored last.
+pub const CLAIM_RECORDS_MAX: usize = 16_384;
+
+/// Claims that `shared/claims/` shows at most, not counting those of this host.
+pub const CLAIMS_SHOWN_MAX: usize = 2_048;
+
 /// Maximum number of commit attestations waiting in the journal.
 pub const ATTESTATION_JOURNAL_MAX: usize = 4_096;
 
@@ -199,14 +214,21 @@ const _: () = assert!(
         < IPC_TIMEOUT.as_secs()
 );
 // At least half of the time before systemd kills a stopped daemon is left for the flush, however
-// long the mount and `kleyad` hold up the steps around it.
+// long the mount, the open claims and `kleyad` hold up the steps around it.
 const _: () = assert!(
     2 * (OS_UNMOUNT_TIMEOUT_SECONDS + OS_MOUNT_TABLE_TIMEOUT_SECONDS)
         + NFS_REVOKE_DRAIN_SECONDS
+        + CLAIM_TIMEOUT_SECONDS
         + 2 * KLEYAD_FAREWELL_TIMEOUT.as_secs()
         <= SPACE_STOP_TIMEOUT_SECONDS / 2
 );
 const _: () = assert!(BACKGROUND_FLUSHES_MAX > 0);
 const _: () = assert!(LEASE_UPDATE_TIMEOUT.as_secs() < IPC_TIMEOUT.as_secs());
 const _: () = assert!(RECLAIM_POLL_INTERVAL.as_secs() < RECLAIM_QUIET_SECONDS);
+// Several attempts have time to fail.
+const _: () = assert!(10 * CLAIM_RETRY_PAUSE.as_millis() < CLAIM_TIMEOUT_SECONDS as u128 * 1_000);
+// A client repeats a request on a new connection long before that.
+const _: () = assert!(CLAIM_TIMEOUT_SECONDS < CLAIM_REPEAT_LIMIT.as_secs());
+const _: () = assert!(CLAIMS_PER_WORKSPACE_MAX < CLAIMS_SHOWN_MAX);
+const _: () = assert!(CLAIMS_SHOWN_MAX < CLAIM_RECORDS_MAX);
 const _: () = assert!(DAEMON_REVISION.len() <= 64);

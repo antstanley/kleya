@@ -10,8 +10,8 @@ use crate::{
 use serde::de::IgnoredAny;
 use space_core::{
     authority::{
-        open_record, COMMIT_CERT_AAD, COMMIT_SIG_AAD, GIT_LOCK_AAD, LEASE_AAD, OP_HEAD_AAD,
-        PEER_PRESENCE_AAD, QUARANTINE_AAD, SLICE_ROOT_AAD,
+        open_record, CLAIM_AAD, COMMIT_CERT_AAD, COMMIT_SIG_AAD, GIT_LOCK_AAD, LEASE_AAD,
+        OP_HEAD_AAD, PEER_PRESENCE_AAD, QUARANTINE_AAD, SLICE_ROOT_AAD,
     },
     crypto::{decrypt_credentials, s3_keys, SpaceDomainKeys},
     limits::{
@@ -48,7 +48,7 @@ enum Kind {
 }
 
 /// Every object that names a generation: its key, or the start and the end of it.
-const KINDS: [(&str, Option<&str>, Kind); 13] = [
+const KINDS: [(&str, Option<&str>, Kind); 14] = [
     (s3_keys::manifest(), None, Kind::Record(MANIFEST_AAD)),
     (s3_keys::grants_current(), None, Kind::Credentials),
     (s3_keys::git_lock(), None, Kind::Record(GIT_LOCK_AAD)),
@@ -58,6 +58,11 @@ const KINDS: [(&str, Option<&str>, Kind); 13] = [
     ("peers/", Some(".sealed"), Kind::Record(PEER_PRESENCE_AAD)),
     ("quarantine/", Some(".sealed"), Kind::Record(QUARANTINE_AAD)),
     ("refs/op_heads/", Some(".sealed"), Kind::Record(OP_HEAD_AAD)),
+    (
+        s3_keys::CLAIMS_PREFIX,
+        Some(".sealed"),
+        Kind::Record(CLAIM_AAD),
+    ),
     (
         "commits/certs/",
         Some(".sealed"),
@@ -450,7 +455,9 @@ async fn open_packlet(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use space_core::model::{Blake3Digest, IrohEndpointId, OpId, SliceKind, WorkspaceName};
+    use space_core::model::{
+        Blake3Digest, ClaimName, IrohEndpointId, OpId, SliceKind, WorkspaceName,
+    };
 
     fn kind_of(key: &str) -> Option<Kind> {
         let is_one = |(start, end, _): &&(&str, Option<&str>, Kind)| match end {
@@ -472,6 +479,7 @@ mod tests {
         );
         let workspace = WorkspaceName::new("agent-1").unwrap();
         let op = OpId::new("ab".repeat(32)).unwrap();
+        let claim = ClaimName::new("task").unwrap();
         let root = |slice| s3_keys::slice_root(slice).unwrap().to_owned();
         for (key, kind) in [
             (s3_keys::manifest().to_owned(), Kind::Record(MANIFEST_AAD)),
@@ -489,6 +497,7 @@ mod tests {
                 Kind::Record(LEASE_AAD),
             ),
             (s3_keys::op_head(&keys, &op), Kind::Record(OP_HEAD_AAD)),
+            (s3_keys::claim(&keys, &claim), Kind::Record(CLAIM_AAD)),
             (
                 s3_keys::commit_cert(&keys, &digest),
                 Kind::Record(COMMIT_CERT_AAD),

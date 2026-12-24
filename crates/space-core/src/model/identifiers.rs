@@ -3,7 +3,7 @@
 use crate::{
     error::{Result, SpaceError},
     limits::{
-        AUTHOR_FIELD_BYTES_MAX, BLAKE3_DIGEST_BYTES, BLAKE3_DIGEST_HEX_LEN,
+        AUTHOR_FIELD_BYTES_MAX, BLAKE3_DIGEST_BYTES, BLAKE3_DIGEST_HEX_LEN, CLAIM_NAME_BYTES_MAX,
         IROH_ENDPOINT_ID_HEX_LEN, KEY_ID_BYTES, SPACE_NAME_BYTES_MAX, WORKSPACE_NAME_BYTES_MAX,
     },
 };
@@ -393,6 +393,55 @@ impl fmt::Display for WorkspaceName {
 }
 
 impl<'de> Deserialize<'de> for WorkspaceName {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> std::result::Result<Self, D::Error> {
+        let s = String::deserialize(d)?;
+        Self::new(s).map_err(serde::de::Error::custom)
+    }
+}
+
+/// Name of a file in `shared/claims/`: `^[A-Za-z0-9_][A-Za-z0-9._-]{0,127}$`.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
+#[serde(transparent)]
+pub struct ClaimName(String);
+
+impl ClaimName {
+    /// Validate and construct a `ClaimName`.
+    pub fn new(raw: impl Into<String>) -> Result<Self> {
+        let s = raw.into();
+        let invalid = |reason: String| SpaceError::InvalidIdentifier {
+            kind: "ClaimName",
+            reason,
+        };
+        if s.is_empty() || s.len() > CLAIM_NAME_BYTES_MAX {
+            return Err(invalid(format!(
+                "length must be in 1..={CLAIM_NAME_BYTES_MAX}"
+            )));
+        }
+        let is_word = |b: u8| b.is_ascii_alphanumeric() || b == b'_';
+        let first_ok = is_word(s.as_bytes()[0]);
+        if !first_ok || !s.bytes().all(|b| is_word(b) || b == b'.' || b == b'-') {
+            return Err(invalid(
+                "must match ^[A-Za-z0-9_][A-Za-z0-9._-]{0,127}$".into(),
+            ));
+        }
+        debug_assert!(!s.starts_with('.') && !s.contains('/'));
+        Ok(Self(s))
+    }
+
+    /// Borrow the underlying validated string slice.
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl fmt::Display for ClaimName {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl<'de> Deserialize<'de> for ClaimName {
     fn deserialize<D: Deserializer<'de>>(d: D) -> std::result::Result<Self, D::Error> {
         let s = String::deserialize(d)?;
         Self::new(s).map_err(serde::de::Error::custom)

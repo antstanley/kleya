@@ -25,6 +25,7 @@ use space_core::{
 use space_nfs::LeaseGate as _;
 use std::{collections::BTreeMap, future::Future, pin::Pin, sync::Arc, time::Duration};
 use tokio::{sync::MutexGuard, task::JoinSet, time::Instant};
+use tokio_util::sync::CancellationToken;
 use tracing::{info, warn};
 
 const LAST_CHECK_LIMIT: Duration = Duration::from_secs(COLD_READ_JUKEBOX_SECONDS);
@@ -345,9 +346,21 @@ impl SpaceDaemon {
         }
     }
 
+    /// Look for claims that have changed, until `shutdown` is cancelled.
+    pub(crate) async fn follow_claims(self: Arc<Self>, shutdown: CancellationToken) {
+        self.claims.run(shutdown).await;
+    }
+
+    /// Read the claims in the store now, and complete what was left to do for those of this host
+    /// (for integration tests that decide on the order of all requests).
+    pub async fn poll_claims(&self) {
+        self.claims.pass().await;
+    }
+
     /// Note whether the store has answered.
     pub(super) fn note_reached(&self, is_reached: bool) {
         if self.leases.set_online(is_reached) {
+            self.claims.wake();
             info!(
                 online = is_reached,
                 "whether the object store can be reached has changed"

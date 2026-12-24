@@ -68,6 +68,8 @@ const META_EDITS: &str = "edits";
 pub const ROOT_INO: u64 = 1;
 /// Reserved synthetic inode number for virtual read-only `repo/.git/kleya-space/allowed_signers`.
 pub const VIRTUAL_ALLOWED_SIGNERS_INO: u64 = 2;
+/// Reserved inode number of the directory `shared/claims`, which is not in the store.
+pub const VIRTUAL_CLAIMS_DIR_INO: u64 = 3;
 /// First dynamically allocated inode number.
 pub const FIRST_DYNAMIC_INO: u64 = 16;
 

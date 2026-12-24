@@ -100,7 +100,7 @@ async fn apply(vfs: &SpaceVfs, op: Op) {
         }
         Op::Remove(path) => {
             let (dir, name) = place(path);
-            let _ = vfs.remove(dir, name).unwrap();
+            let _ = vfs.remove(dir, name).await.unwrap();
         }
         Op::Rmdir(path) => {
             let (dir, name) = place(path);

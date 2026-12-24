@@ -427,11 +427,13 @@ async fn run_space_gc(
             unreferenced_snapshots,
             unreferenced_packlets,
             retained_recent,
+            expired_claims,
             deleted,
         } => {
             output::line(format_args!(
                 "gc dry_run={dry_run} unreferenced_snapshots={} unreferenced_packlets={} \
-                 retained_recent={retained_recent} deleted={deleted}",
+                 retained_recent={retained_recent} expired_claims={expired_claims} \
+                 deleted={deleted}",
                 unreferenced_snapshots.len(),
                 unreferenced_packlets.len()
             ))?;

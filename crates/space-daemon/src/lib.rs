@@ -29,6 +29,7 @@
 pub mod access;
 pub mod attestations;
 pub mod bus;
+mod claims;
 mod complete;
 pub mod content;
 pub mod discovery;

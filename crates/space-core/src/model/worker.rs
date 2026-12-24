@@ -695,6 +695,8 @@ pub enum WorkerResponse {
         unreferenced_packlets: Vec<Blake3Digest>,
         /// Snapshots and packlets younger than `GC_RETENTION_SECONDS`, which were not considered.
         retained_recent: u64,
+        /// Claims at least `CLAIM_RETENTION_SECONDS` old that no longer count.
+        expired_claims: u64,
         /// Number of objects deleted (always `0` when `dry_run`).
         deleted: u64,
     },
