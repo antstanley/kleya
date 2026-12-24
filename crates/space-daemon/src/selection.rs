@@ -140,6 +140,12 @@ impl Selection {
         self.shared.places.send_replace(());
     }
 
+    /// Whether the rules let this host read chunks from the bucket.
+    #[must_use]
+    pub fn may_use_store(&self) -> bool {
+        self.selector().may_use_store()
+    }
+
     /// Note that `digest` could not be read for good. Logs and counts it if the rules exclude a
     /// source that might have had it.
     pub fn read_failed(&self, digest: &Blake3Digest) {

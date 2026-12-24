@@ -242,7 +242,8 @@ After a commit is confirmed, each file that the flush has read and whose content
 A flushed file keeps its local extents until it has not been changed for `RECLAIM_QUIET_SECONDS`, counted from its `ctime`, so a file that is written repeatedly stays local and can be changed offline. The daemon looks for such files every `RECLAIM_POLL_INTERVAL`. It first copies their chunks into the cache, where they are ordinary entries that can be evicted. Then, in one transaction for up to `RECLAIM_BATCH_FILES` files and under their exclusive inode locks, it checks again that each is flushed and unchanged, clears `has_extents` and removes the extents. From then on the file is a remote one. A file keeps its extents while
 
 - it is in use by another operation, until the next look,
-- the packlet index has not one of its chunks, for example because the index is full, as this host could then not read the chunk from S3 again, or
+- the packlet index has not one of its chunks, for example because the index is full, as this host could then not read the chunk from S3 again,
+- a [rule](#hydration-source-selection) keeps this host from reading chunks from `s3`, or
 - one of its chunks is in no carry set on this host. This is checked under the same lock under which a chunk [leaves the carry sets](#content-that-leaves-the-snapshots), so no file becomes remote in between.
 
 **Full disk.** When a write finds too little space, flushed files give up their extents without a wait, oldest change first and without a copy in the cache, until the write and the store's own reserve fit. At most `RECLAIM_SCAN_FILES_MAX` files are looked at for one write. If that is not enough, the extents that are kept for running flushes go too. The write is then repeated once. Unflushed extents are never given up and do not count against `cache_max_gib`.

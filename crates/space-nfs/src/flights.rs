@@ -58,7 +58,7 @@ pub trait ChunkHydrator: Send + Sync {
     /// Told when a read or a flush has given up on `digest`.
     fn read_failed(&self, _digest: &Blake3Digest) {}
 
-    /// Whether this host knows where `digest` is stored in the bucket.
+    /// Whether this host knows where `digest` is stored in the bucket, and may read it there.
     fn can_find(&self, _digest: &Blake3Digest) -> bool {
         false
     }

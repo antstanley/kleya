@@ -209,7 +209,7 @@ impl ChunkHydrator for MeshHydrator {
     }
 
     fn can_find(&self, digest: &Blake3Digest) -> bool {
-        self.index.contains(digest)
+        self.selection.may_use_store() && self.index.contains(digest)
     }
 }
 

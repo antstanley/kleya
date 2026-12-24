@@ -1001,14 +1001,13 @@ impl SpaceVfs {
         let read = read.map_err(|_| (NfsStat3::Io, Some(attr)))?;
         let (inode, local) = read.ok_or((NfsStat3::Stale, None))?;
         let attr = inode.to_fattr3();
-        let data = match local {
-            Some(data) => data,
-            None => {
-                self.read_ahead(&inode, offset, count as usize);
-                self.read_remote_payload(&inode, offset, count as usize)
-                    .await
-                    .map_err(|e| (e, Some(attr)))?
-            }
+        let data = if let Some(data) = local {
+            data
+        } else {
+            self.read_ahead(&inode, offset, count as usize);
+            self.read_remote_payload(&inode, offset, count as usize)
+                .await
+                .map_err(|e| (e, Some(attr)))?
         };
         let eof = offset.saturating_add(data.len() as u64) >= inode.size;
         Ok(ReadResult { attr, data, eof })

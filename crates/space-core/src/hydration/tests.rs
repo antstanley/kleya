@@ -798,6 +798,8 @@ fn excluded_sources_are_not_asked_and_failed_reads_count_them() {
     assert!(!FlightPlan::new(&mut at, true).is_restricted());
     assert_eq!(at.read_failed().len(), 0);
     assert_eq!(at.policy_blocked_reads(), 2);
+    assert!(!at.may_use_store());
+    assert!(selector(&[A], &rules[..1]).may_use_store());
 
     let mut none = selector(&[S3], &rules);
     let mut flight = FlightPlan::new(&mut none, true);
