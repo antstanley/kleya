@@ -11,6 +11,7 @@ use crate::{
     },
     recover::{recover_check, recover_copied},
     repair::{plan_lease_repair, repair_lease, RepairRequest},
+    root_repair::{plan_root_repair, repair_roots, RootRepairRequest},
     service::{build_object_store, error_code},
 };
 use base64::{engine::general_purpose::STANDARD as B64, Engine as _};
@@ -214,6 +215,23 @@ async fn run_opened(
             match apply {
                 None => plan_lease_repair(&context, &request).await,
                 Some(plan) => repair_lease(&context, &request, authority, plan).await,
+            }
+        }
+        WorkerRequest::RecoverRoots {
+            authority,
+            marks,
+            accept_loss,
+            apply,
+            ..
+        } => {
+            let context = opened.recover_context(state_dir)?;
+            let request = RootRepairRequest {
+                given: *marks,
+                accept_loss: *accept_loss,
+            };
+            match apply {
+                None => plan_root_repair(&context, &request).await,
+                Some(plan) => repair_roots(&context, &request, authority, plan).await,
             }
         }
         WorkerRequest::Init { .. }

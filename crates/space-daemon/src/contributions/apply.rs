@@ -11,7 +11,7 @@ use space_core::{
     model::{Blake3Digest, ChunkRef, InodeEntry, InodePayload, WorkspaceName},
     shared::{
         contributed_branches, pack_objects, read_refs, shown_refs, Branches, ContributedBranches,
-        ContributedPack, LinkedFiles, Oid, RefName, MANAGED_REMOTE,
+        ContributedPack, LinkedFiles, Oid, RefName, RefValue, SharedEntry, MANAGED_REMOTE,
     },
     slices::CONTRIBUTED_ARTIFACTS,
     vcs::ensure_managed_git_config,
@@ -21,6 +21,7 @@ use space_nfs::{storage::Contributed, NewObject, SharedChange, SpaceVfs, Staged}
 use std::{
     any::Any,
     collections::{BTreeMap, BTreeSet},
+    path::PathBuf,
     sync::{Arc, Mutex, MutexGuard, PoisonError},
 };
 use tokio::{
@@ -41,10 +42,10 @@ const CHUNKS_AHEAD: usize = 8;
 const OBJECT_MODE: u32 = 0o444;
 const FILE_MODE: u32 = 0o644;
 pub(super) const DIR_MODE: u32 = 0o755;
-pub(super) const GIT_DIR: &str = "repo/.git";
-/// The config of a new repository. Git adds what its worktrees need.
-const NEW_CONFIG: &str = "[core]\n\trepositoryformatversion = 0\n\tfilemode = true\n\
-                          \tbare = true\n";
+pub(crate) const GIT_DIR: &str = "repo/.git";
+/// The config of a new repository, as Git writes it for worktrees with relative paths.
+const NEW_CONFIG: &str = "[core]\n\trepositoryformatversion = 1\n\tfilemode = true\n\
+                          \tbare = true\n[extensions]\n\trelativeWorktrees = true\n";
 /// `info/exclude` of a new repository. macOS keeps extended attributes of `<name>` on a mount in a
 /// file `._<name>` beside it. They stay with the files of a workspace, but `jj` would commit them.
 const NEW_EXCLUDE: &str = "# Extended attributes of macOS\n._*\n";
@@ -110,9 +111,11 @@ pub enum Large {
 /// Applies contributions to the mounted Space.
 #[derive(Clone)]
 pub struct Applier {
-    pub(super) tools: RepoTools,
+    pub(crate) tools: RepoTools,
     pub(super) held_packs: Arc<HeldPacks>,
     vfs: Arc<SpaceVfs>,
+    /// Directory outside of the mount for copies that tools work on.
+    pub(crate) scratch: PathBuf,
     /// Kept by every thread that uses the Space, until it ends.
     guard: Arc<dyn Any + Send + Sync>,
 }
@@ -191,11 +194,13 @@ impl Applier {
         held_packs: Arc<HeldPacks>,
         vfs: Arc<SpaceVfs>,
         guard: Arc<dyn Any + Send + Sync>,
+        scratch: PathBuf,
     ) -> Self {
         Self {
             tools,
             held_packs,
             vfs,
+            scratch,
             guard,
         }
     }
@@ -207,7 +212,7 @@ impl Applier {
     }
 
     /// Run `work` on a thread that may wait for the disk.
-    pub(super) async fn blocking<T: Send + 'static>(
+    pub(crate) async fn blocking<T: Send + 'static>(
         &self,
         work: impl FnOnce(&SpaceVfs) -> Result<T> + Send + 'static,
     ) -> Result<T> {
@@ -258,6 +263,30 @@ impl Applier {
             });
         }
         Ok(content)
+    }
+
+    /// Content of a file that a listing with these `manifests` has, of at most `max` bytes.
+    pub(crate) async fn listed_content(
+        &self,
+        entry: &SharedEntry,
+        manifests: &BTreeMap<Blake3Digest, Vec<ChunkRef>>,
+        max: usize,
+    ) -> Result<Vec<u8>> {
+        let SharedEntry::File { payload, size, .. } = entry else {
+            return Err(SpaceError::Validation {
+                reason: "a file is listed as a directory".into(),
+            });
+        };
+        let manifest = match payload {
+            InodePayload::Chunked { manifest_blake3 } => manifests.get(manifest_blake3).cloned(),
+            _ => None,
+        };
+        let stored = Stored {
+            payload: payload.clone(),
+            manifest,
+            size: *size,
+        };
+        self.content(&stored, max).await
     }
 
     /// Install the objects of a contribution that are not here, the small ones first.
@@ -702,11 +731,11 @@ fn mark_pack(vfs: &SpaceVfs, id: &str) -> Result<()> {
         }
         Ok(None::<()>)
     })?;
-    vfs.set_contributed(&inos, Contributed::Unneeded)
+    vfs.set_contributed(&inos, Some(Contributed::Unneeded))
 }
 
 /// Whether Git is changing one of `files`, the paths of refs below `.git/`, or their list.
-pub(super) fn is_locked<'a>(
+pub(crate) fn is_locked<'a>(
     change: &SharedChange<'_>,
     files: impl IntoIterator<Item = &'a str>,
 ) -> Result<bool> {
@@ -720,7 +749,7 @@ pub(super) fn is_locked<'a>(
 
 /// Replace the refs below `refs/remotes/space/<ws>/`, except the `incomplete` ones. Returns
 /// `false` if Git has locked one of them.
-fn show_refs(
+pub(super) fn show_refs(
     change: &mut SharedChange<'_>,
     workspace: &WorkspaceName,
     shown: &Branches,
@@ -732,12 +761,7 @@ fn show_refs(
         return Ok(false);
     }
     let mut refs = shown.clone();
-    let mut before = BTreeMap::new();
-    for path in change.files(&format!("{GIT_DIR}/{place}"))? {
-        let name = path.strip_prefix(&format!("{GIT_DIR}/"));
-        let name = name.unwrap_or(&path).to_owned();
-        before.insert(name, change.read(&path)?.unwrap_or_default());
-    }
+    let before = refs_at(change, &place)?;
     for name in incomplete {
         let content = before.get(name.as_str());
         let content = content.and_then(|content| std::str::from_utf8(content).ok());
@@ -745,12 +769,34 @@ fn show_refs(
             refs.insert(name.clone(), oid);
         }
     }
+    replace_refs(change, &place, &refs)?;
+    Ok(true)
+}
+
+/// Contents of the files of refs below `place`, by their names.
+fn refs_at(change: &SharedChange<'_>, place: &str) -> Result<BTreeMap<String, Vec<u8>>> {
+    let mut found = BTreeMap::new();
+    for path in change.files(&format!("{GIT_DIR}/{place}"))? {
+        let name = path.strip_prefix(&format!("{GIT_DIR}/"));
+        let name = name.unwrap_or(&path).to_owned();
+        found.insert(name, change.read(&path)?.unwrap_or_default());
+    }
+    Ok(found)
+}
+
+/// Have exactly `refs` below `place`, which only this daemon changes.
+pub(crate) fn replace_refs(
+    change: &mut SharedChange<'_>,
+    place: &str,
+    refs: &Branches,
+) -> Result<()> {
+    let before = refs_at(change, place)?;
     let after: BTreeMap<String, Vec<u8>> = refs
         .iter()
         .map(|(name, oid)| (name.to_string(), format!("{oid}\n").into_bytes()))
         .collect();
     unpack_refs(change, |name| {
-        name.strip_prefix(&place)
+        name.strip_prefix(place)
             .is_some_and(|rest| rest.starts_with('/'))
     })?;
     if before != after {
@@ -762,7 +808,7 @@ fn show_refs(
             )?;
         }
     }
-    Ok(true)
+    Ok(())
 }
 
 /// Remove the refs that `is_removed` names from the list `packed-refs`.
@@ -798,21 +844,21 @@ fn without_refs(packed: &[u8], is_removed: impl Fn(&str) -> bool) -> Option<Vec<
 }
 
 /// Write `refs` as files of their own, or delete them. Nothing has locked them.
-pub(super) fn change_refs(
+pub(crate) fn change_refs(
     change: &mut SharedChange<'_>,
-    refs: &BTreeMap<RefName, Option<Oid>>,
+    refs: &BTreeMap<RefName, Option<RefValue>>,
 ) -> Result<()> {
     unpack_refs(change, |name| {
         RefName::new(name).is_ok_and(|name| refs.contains_key(&name))
     })?;
     let path = |name: &RefName| format!("{GIT_DIR}/{name}");
     // Deletions come first, because `a` can only become a file once `a/b` is gone.
-    for (name, _) in refs.iter().filter(|(_, oid)| oid.is_none()) {
+    for (name, _) in refs.iter().filter(|(_, value)| value.is_none()) {
         change.remove(&path(name))?;
     }
-    for (name, oid) in refs {
-        if let Some(oid) = oid {
-            let content = format!("{oid}\n").into_bytes();
+    for (name, value) in refs {
+        if let Some(value) = value {
+            let content = value.to_file().into_bytes();
             change.put(&path(name), Staged::local(FILE_MODE, content))?;
         }
     }

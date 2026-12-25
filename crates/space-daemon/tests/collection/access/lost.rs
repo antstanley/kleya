@@ -129,7 +129,7 @@ impl Scene {
         let (_, signer, grant) = &self.former;
         let (id, op) = (self.lab.auth.config.space_id, OpId::new("ab".repeat(32)));
         let (op, now) = (op.unwrap(), self.lab.clock.now_unix());
-        let (ws, grant) = (self.lab.ws.clone(), Some(grant.clone()));
+        let (ws, grant) = (Some(self.lab.ws.clone()), Some(grant.clone()));
         let head = sign_op_head_record(signer, id, op.clone(), ws, now, grant).unwrap();
         let (keys, key) = (
             &self.lab.auth.keys,

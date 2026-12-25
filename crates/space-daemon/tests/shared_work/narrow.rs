@@ -2,14 +2,6 @@
 
 use super::*;
 
-impl Lab {
-    /// Give `host` a new grant, for `workspaces` only.
-    async fn regrant(&self, host: &Host, workspaces: &[&str]) {
-        let attach = self.grant_for(&host.daemon, &host.mount, workspaces).await;
-        assert_eq!(host.ipc(attach).await, SpaceIpcResponse::Ok);
-    }
-}
-
 /// A commit and a staged file that are not stored yet.
 const WORK: &str = "
     cd ws/agent-1
@@ -29,7 +21,7 @@ async fn left_out_with_work(lab: &Lab) -> Host {
     host.publish("agent-1").await;
     host.sh(WORK).await;
     host.sh(BREAK_REPOSITORY).await;
-    lab.regrant(&host, &["main"]).await;
+    host.grant(lab, &["main"]).await;
     assert!(host.shared().await.is_pending());
     host.sh(REPAIR_REPOSITORY).await;
     host
@@ -54,7 +46,7 @@ async fn commits_are_stored_before_a_grant_leaves_out_their_workspace() {
     a.sh(GIT_REPOSITORY).await;
     a.publish("agent-1").await;
     a.sh(WORK).await;
-    lab.regrant(&a, &["main"]).await;
+    a.grant(&lab, &["main"]).await;
     let shared = a.shared().await;
     assert_eq!(shared.state, SharedPublicationState::Clean, "{shared:?}");
 
@@ -106,7 +98,7 @@ async fn a_wider_grant_stores_the_commits_that_a_narrower_one_left() {
     }
     let lab = Lab::new(0xEC);
     let (a, b) = (left_out_with_work(&lab).await, lab.host().await);
-    lab.regrant(&a, &["agent-1"]).await;
+    a.grant(&lab, &["agent-1"]).await;
     a.publish("agent-1").await;
     assert_unmounts(&a).await;
     b.attach("agent-1", false).await;
@@ -134,7 +126,7 @@ async fn nothing_is_taken_over_for_a_workspace_that_the_grant_leaves_out() {
 
     b.sh(BREAK_REPOSITORY).await;
     b.attach("agent-1", false).await;
-    lab.regrant(&b, &["main"]).await;
+    b.grant(&lab, &["main"]).await;
     b.sh(REPAIR_REPOSITORY).await;
     // With a branch, the unmount asks Git what is to be stored.
     let commit = "git -C repo/.git commit-tree -m own $(git -C repo/.git mktree < /dev/null)";
@@ -157,6 +149,38 @@ async fn nothing_is_taken_over_for_a_workspace_that_the_grant_leaves_out() {
     b.node.kleyad.stop().await;
 }
 
+/// Only the old grant permits publishing `shared/`, and all of the rest is then where every host
+/// finds it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn shared_data_is_published_before_a_grant_is_limited_to_workspaces() {
+    if !can_mount() {
+        return;
+    }
+    let lab = Lab::new(0xEF);
+    let (a, b) = (lab.publisher().await, lab.publisher().await);
+    a.attach("agent-1", false).await;
+    a.sh(GIT_REPOSITORY).await;
+    a.sh("echo plan > shared/plan.txt; echo built > artifacts/new; mv artifacts/new artifacts/log")
+        .await;
+    a.grant(&lab, &["agent-1"]).await;
+    let shared = a.shared().await;
+    assert_eq!(shared.state, SharedPublicationState::Clean, "{shared:?}");
+    assert!(shared.unpublished.is_empty(), "{shared:?}");
+    b.exchange().await;
+    b.prints(
+        "git -C repo/.git log -1 --format=%s main; cat shared/plan.txt artifacts/log",
+        "one\nplan\nbuilt",
+    )
+    .await;
+    // Nothing of it is a contribution as well.
+    a.flush("agent-1").await;
+    b.follow().await;
+    b.prints("ls artifacts; test ! -e artifacts/.ws/agent-1/log", "log")
+        .await;
+    a.stop().await;
+    b.stop().await;
+}
+
 /// The branches go on with the workspace that the new grant permits. What the other one still has
 /// of them is out of date, and not missing from the bucket.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -170,7 +194,7 @@ async fn a_workspace_that_is_left_out_does_not_wait_for_branches_that_another_on
     a.sh(GIT_REPOSITORY).await;
     a.sh("touch -t 202001010000 ws/agent-1/one.txt").await;
     a.publish("agent-1").await;
-    lab.regrant(&a, &["main"]).await;
+    a.grant(&lab, &["main"]).await;
     a.attach("main", false).await;
     a.sh("git -C repo/.git branch other main").await;
     // Git would note the time of the file, and goes on without.
@@ -179,21 +203,21 @@ async fn a_workspace_that_is_left_out_does_not_wait_for_branches_that_another_on
     a.publish("main").await;
 
     // It is stored again as soon as a grant permits that.
-    lab.regrant(&a, &["agent-1", "main"]).await;
+    a.grant(&lab, &["agent-1", "main"]).await;
     assert!(a.shared().await.is_pending());
     a.flush("agent-1").await;
     a.publish("main").await;
-    lab.regrant(&a, &["main"]).await;
+    a.grant(&lab, &["main"]).await;
     a.publish("main").await;
     // Nor does it count when the grant has ended.
     lab.clock.advance(11 * 86_400);
     a.daemon.daemon().evict_ended_grant_if_needed().await;
     let ended = a.shared().await;
     assert_eq!(ended.state, SharedPublicationState::Clean, "{ended:?}");
-    lab.regrant(&a, &["main"]).await;
+    a.grant(&lab, &["main"]).await;
     assert_unmounts(&a).await;
 
-    lab.regrant(&b, &[]).await;
+    b.grant(&lab, &["agent-1"]).await;
     b.follow().await;
     b.prints(
         "git -C repo/.git log -1 --format=%s space/main/other",
@@ -205,4 +229,51 @@ async fn a_workspace_that_is_left_out_does_not_wait_for_branches_that_another_on
         .await;
     b.stop().await;
     a.node.kleyad.stop().await;
+}
+
+/// A host with a grant for everything only carries on what the last holder contributed. It stays
+/// in the snapshots of the workspace, whatever the next grant permits.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_carried_contribution_outlasts_a_grant_that_leaves_out_its_workspace() {
+    if !can_mount() {
+        return;
+    }
+    let lab = Lab::new(0xF0);
+    let (a, b, c) = (lab.host().await, lab.publisher().await, lab.host().await);
+    a.attach("agent-1", false).await;
+    a.sh(GIT_REPOSITORY).await;
+    a.sh("echo built > artifacts/new; mv artifacts/new artifacts/log")
+        .await;
+    a.release("agent-1").await;
+    b.attach("agent-1", false).await;
+    b.exchange().await;
+    b.sh("echo two > ws/agent-1/two.txt").await;
+
+    b.grant(&lab, &["main"]).await;
+    b.attach("main", false).await;
+    b.sh("echo x > ws/main/x.txt").await;
+    b.publish("main").await;
+    let work = "git -C repo/.git log -1 --format=%s space/agent-1/main
+                cat artifacts/.ws/agent-1/log";
+    c.follow().await;
+    c.prints(work, "one\nbuilt").await;
+
+    b.grant(&lab, &[]).await;
+    b.exchange().await;
+    b.flush("agent-1").await;
+    c.follow().await;
+    c.prints(work, "one\nbuilt").await;
+    b.grant(&lab, &["main"]).await;
+    b.release("main").await;
+    assert_unmounts(&b).await;
+
+    c.attach("agent-1", true).await;
+    c.prints(
+        "git -C ws/agent-1 log -1 --format=%s main; cat artifacts/log ws/agent-1/two.txt",
+        "one\nbuilt\ntwo",
+    )
+    .await;
+    a.stop().await;
+    c.stop().await;
+    b.node.kleyad.stop().await;
 }

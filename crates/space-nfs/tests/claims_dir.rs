@@ -3,10 +3,7 @@
 
 mod support;
 
-use space_core::{
-    limits::{CLAIMS_PER_WORKSPACE_MAX, CLAIM_BYTES_MAX, CLAIM_NAME_BYTES_MAX},
-    model::WorkspaceName,
-};
+use space_core::limits::{CLAIMS_PER_WORKSPACE_MAX, CLAIM_BYTES_MAX, CLAIM_NAME_BYTES_MAX};
 use space_nfs::{
     proto::{access3, CreateHow3, FAttr3, FType3, NfsStat3, NfsTime3, SAttr3, WccData},
     NfsServer, OfflineChunkHydrator, SharedClaims, SpaceVfs,
@@ -329,41 +326,6 @@ async fn without_the_store_the_claims_are_shown_and_nothing_changes() {
     assert_eq!(vfs.readdir(dir, 0).unwrap().entries.len(), 2);
     assert_eq!(vfs.create(dir, "task", GUARDED).await.unwrap_err().0, io);
     assert_eq!(vfs.remove(dir, "task").await.unwrap_err().0, io);
-}
-
-/// What is to succeed on one host only fails in `shared/` while the store cannot be reached.
-#[tokio::test]
-async fn changes_of_names_in_shared_fail_offline() {
-    let bench = Bench::new();
-    let (vfs, shared) = (&bench.vfs, bench.shared);
-    let file = vfs.create(shared, "file", ANY).await.unwrap().ino;
-    vfs.mkdir(shared, "sub", SAttr3::default()).unwrap();
-    let workspace = WorkspaceName::new("dev").unwrap();
-    vfs.activate_workspace_lease(&workspace).unwrap();
-    let root = vfs.lookup_rel_path("ws/dev").unwrap().unwrap();
-    vfs.set_online(false);
-    let io = NfsStat3::Io;
-    for how in [CreateHow3::Exclusive(*b"verifier"), GUARDED] {
-        assert_eq!(vfs.create(shared, "new", how).await.unwrap_err().0, io);
-    }
-    assert_eq!(
-        vfs.mkdir(shared, "new", SAttr3::default()).unwrap_err().0,
-        io
-    );
-    let link = vfs.symlink(shared, "new", "file", SAttr3::default());
-    assert_eq!(link.unwrap_err().0, io);
-    assert_eq!(vfs.link(file, shared, "new").unwrap_err().0, io);
-    assert_eq!(vfs.rename(shared, "file", shared, "new").unwrap_err().0, io);
-    assert_eq!(vfs.remove(shared, "file").await.unwrap_err().0, io);
-    assert_eq!(vfs.rmdir(shared, "sub").unwrap_err().0, io);
-    // Everything else goes on, there and elsewhere.
-    vfs.create(shared, "plain", ANY).await.unwrap();
-    vfs.write(file, 0, b"text").await.unwrap();
-    vfs.mkdir(root, "new", SAttr3::default()).unwrap();
-    vfs.set_online(true);
-    vfs.mkdir(shared, "new", SAttr3::default()).unwrap();
-    vfs.remove(shared, "file").await.unwrap();
-    vfs.rmdir(shared, "sub").unwrap();
 }
 
 #[tokio::test]

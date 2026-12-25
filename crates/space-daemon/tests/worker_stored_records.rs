@@ -26,13 +26,14 @@ use space_core::{
             WorkerLockAuthority, WorkerRequest, WorkerResponse,
         },
         AuthorIdentity, Blake3Digest, CommitVcs, GrantRole, IrohEndpointId, KeyId, KeyStoreKind,
-        LeaseMark, LeaseMode, OpId, SliceKind, SpaceConfig, SpaceGrant, SpaceManifest, SpaceName,
-        StoreCopyWindow, VcsMode, WorkspaceLease, WorkspaceName,
+        LeaseMark, LeaseMode, OpId, SharedSlice, SliceKind, SpaceConfig, SpaceGrant, SpaceManifest,
+        SpaceName, StoreCopyWindow, VcsMode, WorkspaceLease, WorkspaceName,
     },
     ports::{
         Clock, Conditional, LeaseMarkStore, ObjectData, ObjectMeta, ObjectStore, PutCondition,
         StoredRecord,
     },
+    shared::RootPosition,
     Result, SpaceError,
 };
 use space_daemon::{lease_marks::LeaseMarksFile, records::put_sealed, worker::execute_worker};
@@ -175,16 +176,15 @@ impl Fixture {
         f.put(&key, QUARANTINE_AAD, &quarantine.unwrap()).await;
         let op = OpId::new("a".repeat(64)).unwrap();
         let key = s3_keys::op_head(&f.keys, &op);
-        let op_head = sign_op_head_record(member, id, op, ws, T0, some.clone()).unwrap();
+        let op_head = sign_op_head_record(member, id, op, Some(ws), T0, some.clone()).unwrap();
         f.put(&key, OP_HEAD_AAD, &op_head).await;
-        let digest = f.put_snapshot(SliceKind::Coord, 0, "coord").await;
-        let coord = SliceKind::Coord;
-        let slice = sign_slice_root(member, id, coord, 1, digest, T0, ep, some).unwrap();
-        f.put("roots/coord.sealed", SLICE_ROOT_AAD, &slice).await;
-        let refs = f.snapshot(SliceKind::Coord, 0, "refs");
-        let any = PutCondition::Unconditional;
-        let key = s3_keys::git_refs_snap();
-        f.bucket.put(key, refs, any).await.unwrap();
+        for slice in SharedSlice::ALL {
+            let digest = f.put_snapshot(slice.kind(), 0, slice.as_str()).await;
+            let first = RootPosition::new(1, digest);
+            let root = sign_slice_root(member, id, slice.kind(), first, T0, ep, some.clone());
+            f.put(slice.root_key(), SLICE_ROOT_AAD, &root.unwrap())
+                .await;
+        }
         f.put_presence(f.grant(), T0).await;
         f.bucket.take_changes();
         f
@@ -502,8 +502,8 @@ async fn one_refused_record_of_any_kind_stops_gc_before_it_deletes_anything() {
     let records = [
         f.lease_key(),
         quarantine,
-        "roots/coord.sealed".to_owned(),
-        s3_keys::git_refs_snap().to_owned(),
+        SharedSlice::UnionCas.root_key().to_owned(),
+        SharedSlice::Coord.root_key().to_owned(),
     ];
     for key in &records {
         let original = f.bucket.get(key).await.unwrap().unwrap().bytes;

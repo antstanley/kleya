@@ -244,7 +244,9 @@ async fn a_client_can_replace_an_artifact_that_a_program_has_open() {
         let refused = rename(&vfs, "artifacts/key", &to);
         assert_eq!(refused, Err(NfsStat3::RoFs), "{to}");
     }
+    vfs.set_writes_shared(false);
     assert_eq!(remove(&vfs, "artifacts/key").await, Err(NfsStat3::RoFs));
+    vfs.set_writes_shared(true);
     create(&vfs, &hidden).await;
     let refused = rename(&vfs, "artifacts/key", &hidden);
     assert_eq!(refused, Err(NfsStat3::Exist));

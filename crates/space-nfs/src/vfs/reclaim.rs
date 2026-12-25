@@ -6,8 +6,9 @@
 //! the bucket.
 //!
 //! That is only safe for chunks that the bucket keeps for this host, which are the ones in the
-//! carry sets of the workspaces that it holds. Whoever takes a chunk out of them looks for the
-//! files that need it. Both happen under one lock, so no file becomes remote in between.
+//! carry sets of the workspaces that it holds and of the shared slices. Whoever takes a chunk out
+//! of them looks for the files that need it. Both happen under one lock, so no file becomes remote
+//! in between.
 
 use super::SpaceVfs;
 use crate::{
@@ -18,7 +19,7 @@ use crate::{
 };
 use space_core::{
     limits::RECLAIM_QUIET_SECONDS,
-    model::{Blake3Digest, ChunkRef, InodePayload, WorkspaceName},
+    model::{Blake3Digest, ChunkRef, InodePayload, SharedSlice, WorkspaceName},
     Result,
 };
 use std::{
@@ -29,8 +30,29 @@ use tracing::{debug, warn};
 
 const QUIET_NS: u64 = RECLAIM_QUIET_SECONDS * 1_000_000_000;
 
-/// Digests that the bucket keeps for this host, by the workspace whose snapshot names them.
-type CarrySets = BTreeMap<WorkspaceName, Arc<BTreeSet<Blake3Digest>>>;
+/// Whose snapshot makes the bucket keep chunks for this host.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Carrier {
+    /// A workspace that this host holds.
+    Workspace(WorkspaceName),
+    /// A slice that all hosts share.
+    Slice(SharedSlice),
+}
+
+impl From<&WorkspaceName> for Carrier {
+    fn from(workspace: &WorkspaceName) -> Self {
+        Self::Workspace(workspace.clone())
+    }
+}
+
+impl From<SharedSlice> for Carrier {
+    fn from(slice: SharedSlice) -> Self {
+        Self::Slice(slice)
+    }
+}
+
+/// Digests that the bucket keeps for this host.
+type CarrySets = BTreeMap<Carrier, Arc<BTreeSet<Blake3Digest>>>;
 
 #[derive(Default)]
 pub(super) struct Reclaim {
@@ -88,28 +110,35 @@ pub struct Reclaimed {
 }
 
 impl SpaceVfs {
-    /// Note that the bucket keeps `chunks` for this host as long as it holds `workspace`.
-    pub fn carry_chunks(&self, workspace: &WorkspaceName, chunks: Arc<BTreeSet<Blake3Digest>>) {
-        self.reclaim.carried().insert(workspace.clone(), chunks);
+    /// Note that the bucket keeps `chunks` for this host: as long as it holds the workspace, or
+    /// as long as the root of the slice names a snapshot with them.
+    pub fn carry_chunks(&self, carrier: impl Into<Carrier>, chunks: Arc<BTreeSet<Blake3Digest>>) {
+        self.reclaim.carried().insert(carrier.into(), chunks);
+    }
+
+    /// The chunks that `of` carries, if any were noted.
+    pub fn carried_by(&self, of: impl Into<Carrier>) -> Option<Arc<BTreeSet<Blake3Digest>>> {
+        self.reclaim.carried().get(&of.into()).cloned()
     }
 
     /// Whether the bucket is known to keep chunks for this host because it holds `workspace`.
     pub fn is_carrying(&self, workspace: &WorkspaceName) -> bool {
-        self.reclaim.carried().contains_key(workspace)
+        self.reclaim.carried().contains_key(&workspace.into())
     }
 
-    /// Note that of the chunks that `workspace` has carried, which are `before`, the bucket is
+    /// Note that of the chunks that `of` has carried, which are `before`, the bucket is
     /// about to keep only those in `kept`, or none. Returns the ones that nothing keeps then. A
     /// file that needs one of them has to store its content first.
     pub fn stop_carrying(
         &self,
-        workspace: &WorkspaceName,
+        of: impl Into<Carrier>,
         before: &BTreeSet<Blake3Digest>,
         kept: Option<Arc<BTreeSet<Blake3Digest>>>,
     ) -> BTreeSet<Blake3Digest> {
         let mut carried = self.reclaim.carried();
-        carried.remove(workspace);
-        carried.extend(kept.map(|kept| (workspace.clone(), kept)));
+        let of = of.into();
+        carried.remove(&of);
+        carried.extend(kept.map(|kept| (of, kept)));
         let leaves = |chunk: &&Blake3Digest| !carried.values().any(|set| set.contains(*chunk));
         before.iter().filter(leaves).copied().collect()
     }

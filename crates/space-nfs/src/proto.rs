@@ -422,7 +422,7 @@ pub fn encode_post_op_fh(w: &mut XdrWriter, handles: &FileHandles, ino: u64) {
 }
 
 /// Decoded `sattr3` attribute change request.
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct SAttr3 {
     /// New POSIX mode bits.
     pub mode: Option<u32>,
@@ -505,7 +505,7 @@ impl SAttr3 {
 }
 
 /// Decoded `createhow3` for `NFSPROC3_CREATE`.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CreateHow3 {
     /// `UNCHECKED = 0`: open or create freely.
     Unchecked(SAttr3),

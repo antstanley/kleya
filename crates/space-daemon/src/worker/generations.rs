@@ -48,11 +48,10 @@ enum Kind {
 }
 
 /// Every object that names a generation: its key, or the start and the end of it.
-const KINDS: [(&str, Option<&str>, Kind); 14] = [
+const KINDS: [(&str, Option<&str>, Kind); 13] = [
     (s3_keys::manifest(), None, Kind::Record(MANIFEST_AAD)),
     (s3_keys::grants_current(), None, Kind::Credentials),
     (s3_keys::git_lock(), None, Kind::Record(GIT_LOCK_AAD)),
-    (s3_keys::git_refs_snap(), None, Kind::Snapshot),
     ("leases/", Some(".sealed"), Kind::Record(LEASE_AAD)),
     ("roots/", Some(".sealed"), Kind::Record(SLICE_ROOT_AAD)),
     ("peers/", Some(".sealed"), Kind::Record(PEER_PRESENCE_AAD)),
@@ -303,13 +302,9 @@ async fn read_key_id(store: &dyn ObjectStore, named: &Named) -> Result<Option<Ke
         .transpose()
 }
 
-/// Generation of the sealed record or of the Git refs that were read from `key`.
-pub(super) fn key_id_of(key: &str, bytes: &[u8]) -> Result<KeyId> {
-    if key == s3_keys::git_refs_snap() {
-        snapshot_key_id(bytes)
-    } else {
-        parse_key_id(Kind::Record(&[]), bytes)
-    }
+/// Generation of a sealed record.
+pub(super) fn key_id_of(bytes: &[u8]) -> Result<KeyId> {
+    parse_key_id(Kind::Record(&[]), bytes)
 }
 
 fn parse_key_id(kind: Kind, bytes: &[u8]) -> Result<KeyId> {
@@ -485,7 +480,6 @@ mod tests {
             (s3_keys::manifest().to_owned(), Kind::Record(MANIFEST_AAD)),
             (s3_keys::grants_current().to_owned(), Kind::Credentials),
             (s3_keys::git_lock().to_owned(), Kind::Record(GIT_LOCK_AAD)),
-            (s3_keys::git_refs_snap().to_owned(), Kind::Snapshot),
             (root(SliceKind::UnionCas), Kind::Record(SLICE_ROOT_AAD)),
             (root(SliceKind::Coord), Kind::Record(SLICE_ROOT_AAD)),
             (

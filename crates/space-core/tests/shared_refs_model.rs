@@ -440,7 +440,7 @@ impl World {
         let replaced_seq =
             replaced.map(|root| root.0.as_ref().map_or(0, |root| root.seq).max(mark));
         let snapshot = Blake3Digest::hash(format!("{}", self.now).as_bytes());
-        host.slice.next(snapshot, replaced_seq)
+        host.slice.next(snapshot, replaced_seq).unwrap()
     }
 
     fn write_root(&mut self, at: usize, merge: &RefMerge, next: RootPosition, is_repair: bool) {

@@ -715,14 +715,25 @@ impl<'a> WorkspaceLeaseManager<'a> {
         start.check(now)?;
         let key = s3_keys::workspace_lease(self.authority.keys, &start.workspace);
         now.record_time(&key).check_record(record_time)?;
-        for object in uploaded {
-            let first_byte = self.store.get_range(object, 0, 0).await?;
-            if first_byte.is_none_or(|bytes| bytes.is_empty()) {
-                return Err(start.incomplete(format!("'{object}' is gone from the store")));
-            }
+        match missing_object(self.store, uploaded).await? {
+            Some(object) => Err(start.incomplete(format!("'{object}' is gone from the store"))),
+            None => Ok(()),
         }
-        Ok(())
     }
+}
+
+/// The first of the objects in `uploaded` that the store no longer has.
+pub(crate) async fn missing_object<'k>(
+    store: &dyn ObjectStore,
+    uploaded: &'k [String],
+) -> Result<Option<&'k str>> {
+    for object in uploaded {
+        let first_byte = store.get_range(object, 0, 0).await?;
+        if first_byte.is_none_or(|bytes| bytes.is_empty()) {
+            return Ok(Some(object));
+        }
+    }
+    Ok(None)
 }
 
 /// Outcome of finding an earlier update by this daemon in place of the held lease.

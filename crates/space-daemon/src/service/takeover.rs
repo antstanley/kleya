@@ -317,7 +317,7 @@ impl SpaceDaemon {
             return Ok(changed());
         };
         // The new holder need not keep what the last snapshot of this host contains.
-        begun.snapshot.uploads_all = true;
+        begun.snapshot.files.uploads_all = true;
         // Nothing of this host is in a contribution that it has not taken over.
         if begun.snapshot.linked.source == LinkedSource::Previous {
             begun.snapshot.linked.source = LinkedSource::Nowhere;

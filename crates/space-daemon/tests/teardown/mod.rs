@@ -3,7 +3,8 @@
 
 use super::{
     build_custom_attach_request, hydration_rules::hydration_status, nfs_client::RpcClient,
-    open_record, refusal, unmounted_clean, wait_until, Node, Timed, LEASE_AAD,
+    open_record, published_clean, refusal, unmounted_clean, wait_until, without_times, Node, Timed,
+    LEASE_AAD,
 };
 use space_core::{
     crypto::s3_keys,
@@ -355,7 +356,7 @@ async fn an_expired_grant_unmounts_the_space_and_keeps_only_encrypted_edits() {
                 last_error: None,
             }],
             unpublished_areas: Vec::new(),
-            ..DurabilityStatus::default()
+            ..published_clean()
         }),
         stuck_mount: None,
         lost_writes: None,
@@ -572,7 +573,8 @@ async fn a_workspace_outside_the_new_grant_is_stored_and_read_only() {
 
     assert_eq!(t.attach_space(&daemon).await, SpaceIpcResponse::Ok);
     t.write(&daemon, "more.txt", b"3").await;
-    assert_eq!(unmount(&daemon, false, false).await, unmounted_clean());
+    let ended = without_times(unmount(&daemon, false, false).await);
+    assert_eq!(ended, unmounted_clean());
     daemon.wait().await.unwrap();
     let files = ["dirty.txt", "edit.txt", "more.txt"];
     assert_eq!(stored_files(&t, &files).await, files);

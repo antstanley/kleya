@@ -35,7 +35,7 @@ use space_core::{
 };
 use space_nfs::{
     crash_point, ChunkHydrator, ColdReadPolicy, EncryptedLocalStore, LeaseGate, MountRequest,
-    NfsServer, SharedClaims, SpaceVfs,
+    NameStore, NfsServer, SharedClaims, SpaceVfs,
 };
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -168,6 +168,7 @@ impl SpaceDaemon {
         self.await_restored().await;
         // What made flushes fail may be the grant that was replaced.
         self.flushes.try_again();
+        self.publications.try_again();
         Ok(SpaceIpcResponse::Ok)
     }
 
@@ -624,15 +625,19 @@ impl SpaceDaemon {
         let hydrator: Arc<dyn ChunkHydrator> = Arc::clone(&self.hydrator) as Arc<dyn ChunkHydrator>;
         let policy = ColdReadPolicy::default();
         let vfs = SpaceVfs::new(space.clone(), Arc::clone(store), hydrator, policy)?;
-        vfs.signal_edits(Arc::clone(&self.flushes.wanted));
+        let (edits, areas) = (&self.flushes.wanted, self.publications.wanted());
+        vfs.signal_edits(Arc::clone(edits), Arc::clone(areas));
         let gate: Arc<dyn LeaseGate> = Arc::clone(&self.leases) as Arc<dyn LeaseGate>;
         let claims: Arc<dyn SharedClaims> = Arc::clone(&self.claims) as Arc<dyn SharedClaims>;
-        Ok(Arc::new(vfs.with_lease_gate(gate).with_claims(claims)))
+        let names: Arc<dyn NameStore> = Arc::clone(&self.names) as Arc<dyn NameStore>;
+        let vfs = vfs.with_lease_gate(gate).with_claims(claims);
+        Ok(Arc::new(vfs.with_name_store(names)))
     }
 
     /// Serve the attached Space and mount it. On failure it stays unmounted.
     async fn mount_attached(&self, attached: &mut AttachedSpace, mountpoint: &Path) -> Result<()> {
         assert!(attached.nfs.is_none());
+        attached.use_scope()?;
         let os_mounts = &self.options.os_mounts;
         let mountpoint = &os_mounts.prepare(&self.options.space, mountpoint).await?;
         let endpoint = os_mounts.endpoint(&self.options.run_dir, &self.options.space)?;
@@ -666,6 +671,7 @@ impl SpaceDaemon {
         attached.mountpoint = Some(mountpoint.clone());
         attached.sync_watch();
         self.contributions.begin_mount();
+        self.publications.ask();
         Ok(())
     }
 
@@ -716,6 +722,7 @@ impl SpaceDaemon {
             signer: Arc::clone(&self.member_signer),
             local: Arc::clone(attached.local.store()),
         }));
+        self.names.set_source(Some(attached.job_source()));
         Ok(())
     }
 
@@ -823,6 +830,7 @@ impl SpaceDaemon {
     ///
     /// The others stay in the lease list, because their edits may not be flushed.
     pub(super) fn apply_grant_to_leases(&self, attached: &mut AttachedSpace) -> Result<()> {
+        attached.use_scope()?;
         let held: Vec<WorkspaceName> = attached.leases.keys().cloned().collect();
         for workspace in &held {
             let permitted = attached.grant.allows_workspace_write(workspace);

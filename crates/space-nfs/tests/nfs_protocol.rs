@@ -202,15 +202,7 @@ async fn nfsv3_create_exclusive_wcc_slices_allowed_signers_and_encryption_at_res
     let (s, _) = cli.write_file(&pub_fh.unwrap(), 0, b"overwrite").await;
     assert_eq!(s, NfsStat3::RoFs as u32);
 
-    // 7. Offline `/shared/` exclusive claim fails closed with NFS3ERR_IO (5).
-    vfs.set_online(false);
-    let (_, shared_fh) = cli.lookup(&root_fh, "shared").await;
-    let (s, _, _) = cli
-        .create_exclusive(&shared_fh.unwrap(), "claim-1", *b"claim001")
-        .await;
-    assert_eq!(s, NfsStat3::Io as u32);
-
-    // 8. Fencing active workspace immediately turns writes into NFS3ERR_ROFS (30).
+    // 7. Fencing active workspace immediately turns writes into NFS3ERR_ROFS (30).
     vfs.fence_workspace(&ws_a);
     let (s, _) = cli.write_file(&secret_fh, 0, b"after-fence").await;
     assert_eq!(s, NfsStat3::RoFs as u32);
@@ -439,17 +431,17 @@ async fn nfsv3_adversarial_hardlinks_cycles_stale_handles_and_prefetch_over(endp
     let (s_write_after, _) = cli.write_file(&orig_fh, 0, b"still-writable").await;
     assert_eq!(s_write_after, 0);
 
-    // 5. Published artifact cannot be unlinked (`REMOVE3 -> ROFS`), AND concurrent cold reads
-    // hydrate cleanly while prefetching sibling SingleChunk files in the background!
+    // 5. Nobody can change what a published artifact contains (`WRITE3 -> ROFS`), AND concurrent
+    // cold reads hydrate cleanly while prefetching sibling SingleChunk files in the background!
     let (_, art_fh) = cli.lookup(&root_fh, "artifacts").await;
     let (_, art_dir_fh) = cli.lookup(&art_fh.unwrap(), "dir").await;
     let art_dir_fh = art_dir_fh.unwrap();
-    assert_eq!(
-        cli.remove(&art_dir_fh, "file_a.bin").await,
-        NfsStat3::RoFs as u32
-    );
     let (_, fa_fh) = cli.lookup(&art_dir_fh, "file_a.bin").await;
     let fa_fh = fa_fh.unwrap();
+    assert_eq!(
+        cli.write_file(&fa_fh, 0, b"x").await.0,
+        NfsStat3::RoFs as u32
+    );
 
     // Fire 6 concurrent cold READ3 requests on `file_a.bin` to verify race-free atomic cache writes.
     let addr = server.address().clone();

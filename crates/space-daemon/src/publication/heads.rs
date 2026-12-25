@@ -1,0 +1,280 @@
+//! Heads among the operations of `jj`, which have a record each.
+
+use super::{
+    bases::{read, update, update_alone, OPERATION_HEADS},
+    coord::add_head,
+    slice::SliceJob,
+};
+use crate::{
+    contributions::{repository::find, restore::operation_heads, tools::check_jj, trial::Trial},
+    limits::JJ_HEADS_MAX,
+};
+use space_core::{
+    crypto::{s3_keys, SpaceDomainKeys},
+    model::{Blake3Digest, OpId},
+    op_heads::OpHeadManager,
+    shared::{merge_heads, Bases, Head, HeadMerge},
+    vcs::JJ_GIT_TARGET_POINTER,
+    Result, SpaceError,
+};
+use space_nfs::{crash_point, storage::StoreView, SpaceVfs, Staged};
+use std::collections::{BTreeMap, BTreeSet};
+use tracing::warn;
+
+type HeadBases = Bases<String, Head>;
+type Ids = BTreeSet<String>;
+
+const JJ_REPO: &str = "repo/.jj/repo";
+const FILE_MODE: u32 = 0o644;
+
+/// What is known about the stored heads.
+#[derive(Debug, Default)]
+pub struct HeadsMemory {
+    /// `ETag` and operation of each record that was read, or why it does not count.
+    records: BTreeMap<String, (String, std::result::Result<String, String>)>,
+    /// Sets of heads that `jj` cannot merge, with the reason.
+    refused: BTreeMap<Ids, String>,
+}
+
+/// How the heads were merged.
+#[derive(Debug, Clone, Default)]
+pub struct HeadsOutcome {
+    /// Why heads of other hosts are not used here.
+    pub problem: Option<String>,
+    /// Whether another pass can do more.
+    pub is_waiting: bool,
+    /// Operations of other hosts that are not here.
+    pub missing: Ids,
+}
+
+impl HeadsMemory {
+    /// Those of `heads` whose stored record does not count.
+    fn refused_among(&self, heads: &Ids, keys: &SpaceDomainKeys) -> Ids {
+        let mut refused = Ids::new();
+        for id in heads {
+            let Ok(op_id) = OpId::new(id) else {
+                continue;
+            };
+            let key = s3_keys::op_head(keys, &op_id);
+            if matches!(self.records.get(&key), Some((_, Err(_)))) {
+                refused.insert(id.clone());
+            }
+        }
+        refused
+    }
+}
+
+impl SliceJob {
+    /// Read the heads that other hosts and this one have published.
+    pub(super) async fn stored_heads(&self, memory: &mut HeadsMemory) -> Result<Ids> {
+        let manager = OpHeadManager::new(self.authority(), self.store.as_ref());
+        let listed = manager.list().await?;
+        memory
+            .records
+            .retain(|key, _| listed.iter().any(|object| object.key == *key));
+        for object in listed {
+            let known = memory.records.get(&object.key);
+            if known.is_some_and(|(etag, _)| *etag == object.etag) {
+                continue;
+            }
+            let read = match manager.read(&object.key).await {
+                Ok(None) => continue,
+                Ok(Some(found)) => Ok(found.record().op_id.as_str().to_owned()),
+                Err(error @ (SpaceError::Storage { .. } | SpaceError::Io(_))) => {
+                    return Err(error);
+                }
+                Err(error) => {
+                    warn!(key = %object.key, %error, "a head among the jj operations is refused");
+                    Err(error.to_string())
+                }
+            };
+            memory.records.insert(object.key, (object.etag, read));
+        }
+        let heads = memory.records.values();
+        Ok(heads.filter_map(|(_, id)| id.clone().ok()).collect())
+    }
+
+    /// Merge the heads of this host, which are `local`, with the `stored` ones.
+    pub(super) async fn merge_heads(
+        &self,
+        view: &StoreView,
+        local: &Ids,
+        stored: &Ids,
+        memory: &mut HeadsMemory,
+    ) -> Result<HeadsOutcome> {
+        let mut bases: HeadBases = read(self.vfs().store(), OPERATION_HEADS)?;
+        for id in memory.refused_among(local, &self.domain_keys) {
+            // Whoever replaces a head deletes its record. One that does not count says nothing.
+            bases.applied(&id, None);
+        }
+        let merge = merge_heads(&bases, local, stored);
+        if self.may_publish() && merge.publishes() {
+            self.publish_heads(&merge).await?;
+        }
+        let (agreed, is_published) = (merge.agreed.clone(), self.may_publish());
+        let noted = self.blocking(move |vfs| {
+            update_alone(vfs, OPERATION_HEADS, |bases: &mut HeadBases| {
+                bases.record(&agreed, is_published);
+                Ok(())
+            })
+        });
+        noted.await?;
+        if merge.add.is_empty() && merge.remove.is_empty() || !self.is_mounted {
+            return Ok(HeadsOutcome::default());
+        }
+        let missing = self.missing_operations(&merge.add).await?;
+        if !missing.is_empty() {
+            return Ok(HeadsOutcome {
+                problem: None,
+                is_waiting: true,
+                missing,
+            });
+        }
+        if let Some(problem) = self.try_heads(view, local, &merge, memory).await? {
+            // Nothing is removed either: the store keeps both sides, and so does this host.
+            return Ok(HeadsOutcome {
+                problem: Some(problem),
+                ..HeadsOutcome::default()
+            });
+        }
+        let before = local.clone();
+        let is_done = self
+            .blocking(move |vfs| apply_heads(vfs, &before, &merge))
+            .await?;
+        crash_point();
+        Ok(HeadsOutcome {
+            is_waiting: !is_done,
+            ..HeadsOutcome::default()
+        })
+    }
+
+    /// Those of `ids` whose operation is not here.
+    async fn missing_operations(&self, ids: &Ids) -> Result<Ids> {
+        let ids = ids.clone();
+        self.blocking(move |vfs| {
+            let view = vfs.store().view()?;
+            let mut missing = Ids::new();
+            for id in ids {
+                if find(&view, &format!("repo/{}", operation_path(&id)))?.is_none() {
+                    missing.insert(id);
+                }
+            }
+            Ok(missing)
+        })
+        .await
+    }
+
+    /// Publish new heads, and then delete those that they replace.
+    async fn publish_heads(&self, merge: &HeadMerge<String>) -> Result<()> {
+        if merge.publish.len() > JJ_HEADS_MAX {
+            return Err(SpaceError::Validation {
+                reason: format!("jj has more than {JJ_HEADS_MAX} concurrent operations"),
+            });
+        }
+        let ids = |ids: &Ids| ids.iter().map(OpId::new).collect::<Result<Vec<_>>>();
+        let (publish, retract) = (ids(&merge.publish)?, ids(&merge.retract)?);
+        let agreed = merge.agreed.clone();
+        let saved = self.blocking(move |vfs| {
+            update_alone(vfs, OPERATION_HEADS, |bases: &mut HeadBases| {
+                // No snapshot belongs to it, and its outcome shows in the records themselves.
+                bases.sending(Blake3Digest::hash(OPERATION_HEADS.as_bytes()), &agreed);
+                Ok(())
+            })
+        });
+        saved.await?;
+        self.vfs().store().synced().await?;
+        let manager = OpHeadManager::new(self.authority(), self.store.as_ref());
+        let workspace = self.held.first();
+        for id in publish {
+            let (signer, grant) = (&self.signer, Some(&self.grant));
+            manager.publish(signer, grant, &id, workspace).await?;
+            crash_point();
+        }
+        for id in retract {
+            manager.retract(&id).await?;
+            crash_point();
+        }
+        Ok(())
+    }
+
+    /// Why `jj` could not open the repository with the merged heads, if it could not.
+    async fn try_heads(
+        &self,
+        view: &StoreView,
+        local: &Ids,
+        merge: &HeadMerge<String>,
+        memory: &mut HeadsMemory,
+    ) -> Result<Option<String>> {
+        let heads: Ids = local.difference(&merge.remove).cloned().collect();
+        let heads: Ids = heads.union(&merge.add).cloned().collect();
+        if heads.len() > JJ_HEADS_MAX {
+            return Ok(Some(format!(
+                "jj has more than {JJ_HEADS_MAX} concurrent operations"
+            )));
+        }
+        if heads.len() < 2 {
+            return Ok(None);
+        }
+        if let Some(reason) = memory.refused.get(&heads) {
+            return Ok(Some(reason.clone()));
+        }
+        // Users can have another `jj` than this process, or install it later. So these wait until
+        // it can be asked, or until another host has merged them.
+        if let Err(reason) = check_jj().await? {
+            return Ok(Some(format!(
+                "concurrent operations of jj wait until they can be merged: {reason}"
+            )));
+        }
+        let trial = Trial::new(&self.applier, view.clone(), heads.clone());
+        let Err(reason) = trial.run().await? else {
+            return Ok(None);
+        };
+        let reason = format!(
+            "jj cannot merge the operations of other hosts with those of this one, so they are \
+             set aside: {reason}"
+        );
+        memory.refused.insert(heads, reason.clone());
+        Ok(Some(reason))
+    }
+}
+
+/// Path of an operation below `repo/`.
+pub(super) fn operation_path(id: &str) -> String {
+    format!(".jj/repo/op_store/operations/{id}")
+}
+
+/// Add heads, and then remove others. Returns `false` if `jj` has changed them since `before`.
+fn apply_heads(vfs: &SpaceVfs, before: &Ids, merge: &HeadMerge<String>) -> Result<bool> {
+    let changed = vfs.change_shared(|change| {
+        if operation_heads(change)? != *before {
+            return Ok(None);
+        }
+        for id in &merge.add {
+            if !change.exists(&format!("repo/{}", operation_path(id)))? {
+                return Ok(None);
+            }
+        }
+        let target = format!("{JJ_REPO}/store/git_target");
+        if !change.exists(&target)? {
+            let pointer = JJ_GIT_TARGET_POINTER.as_bytes().to_vec();
+            change.put(&target, Staged::local(FILE_MODE, pointer))?;
+        }
+        let head = |id: &String| format!("{JJ_REPO}/op_heads/heads/{id}");
+        for id in &merge.add {
+            add_head(change, &head(id))?;
+        }
+        for id in &merge.remove {
+            change.remove(&head(id))?;
+        }
+        update(change, OPERATION_HEADS, |bases: &mut HeadBases| {
+            merge
+                .add
+                .iter()
+                .for_each(|id| bases.applied(id, Some(&Head::Here)));
+            merge.remove.iter().for_each(|id| bases.applied(id, None));
+            Ok(())
+        })
+        .map(Some)
+    });
+    Ok(changed?.is_some())
+}

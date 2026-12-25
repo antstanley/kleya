@@ -149,8 +149,8 @@ async fn local_commits_survive_a_clean_unmount_and_the_next_mount() {
     write_in(&daemon, "shared", "notes", b"here only").await;
     let left = kept(send(&daemon, &unmount(PLAIN)).await).unwrap();
     assert!(unflushed(&left).is_empty(), "{left:?}");
-    let areas = [UnpublishedArea::Repo, UnpublishedArea::Shared];
-    assert_eq!(left.unpublished_areas, areas);
+    // What Git cannot read stays on this host, and nothing else.
+    assert_eq!(left.unpublished_areas, [UnpublishedArea::Repo]);
     let store = daemon.wait().await.unwrap();
     assert_eq!(store.as_deref(), Some(node.store_dir().as_path()));
     assert_eq!(flushed(&node), Some(true));

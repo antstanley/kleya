@@ -25,7 +25,7 @@ async fn host_with_remote(seed: u8, entries: &[(&str, &[u8])]) -> (Arc<Lab>, Hos
 }
 
 impl Host {
-    async fn inode(&self, path: &str) -> StoredInode {
+    pub(super) async fn inode(&self, path: &str) -> StoredInode {
         let vfs = self.daemon().daemon().vfs().await.unwrap();
         let inode = vfs.lookup_rel_path(path).unwrap();
         let inode = inode.unwrap_or_else(|| panic!("no '{path}'"));
@@ -43,7 +43,7 @@ impl Host {
         vfs.rename(from_dir, &from, to_dir, &to).unwrap();
     }
 
-    async fn content_at(&self, path: &str) -> Option<Vec<u8>> {
+    pub(super) async fn content_at(&self, path: &str) -> Option<Vec<u8>> {
         let inode = self.inode(path).await.ino;
         let vfs = self.daemon().daemon().vfs().await.unwrap();
         let read = vfs.read(inode, 0, 1 << 20).await.ok()?;
@@ -80,7 +80,7 @@ async fn a_file_that_leaves_the_snapshots_keeps_its_content() {
     let places = [
         "ws/agent-1/target/1.bin",
         "ws/agent-2/target/2.bin",
-        "shared/3.bin",
+        "repo/.git/3.bin",
         "artifacts/4.bin",
         "repo/.git/5.bin",
     ];
@@ -106,9 +106,9 @@ async fn a_file_that_leaves_the_snapshots_keeps_its_content() {
     lab.clock.advance(2 * DAY);
     lab.gc().await.unwrap();
     for ((_, bytes), path) in entries.iter().zip(places) {
-        // Artifacts go into the next snapshot.
-        let is_contributed = path.starts_with("artifacts/");
-        assert_eq!(is_in_bucket(&lab, bytes).await, is_contributed, "{path}");
+        // All hosts have the artifacts.
+        let is_shared = path.starts_with("artifacts/");
+        assert_eq!(is_in_bucket(&lab, bytes).await, is_shared, "{path}");
     }
     host.crash().await;
     host.start().await;
@@ -131,17 +131,17 @@ async fn content_that_another_held_workspace_has_is_kept_when_that_loses_it() {
     let daemon = host.daemon().daemon();
     host.write("agent-2/copy.bin", &content(1)).await;
     daemon.flush_workspace(&second()).await.unwrap();
-    host.move_out("ws/agent-1/a.bin", "shared/a.bin").await;
+    host.move_out("ws/agent-1/a.bin", "repo/.git/a.bin").await;
     host.flush().await.unwrap();
     // The other workspace protects it.
-    assert!(host.inode("shared/a.bin").await.is_remote());
+    assert!(host.inode("repo/.git/a.bin").await.is_remote());
     host.remove("agent-2/copy.bin").await;
     daemon.flush_workspace(&second()).await.unwrap();
-    assert!(!host.inode("shared/a.bin").await.is_remote());
+    assert!(!host.inode("repo/.git/a.bin").await.is_remote());
     lab.clock.advance(2 * DAY);
     lab.gc().await.unwrap();
     assert!(!is_in_bucket(&lab, &content(1)).await);
-    assert_eq!(host.content_at("shared/a.bin").await, Some(content(1)));
+    assert_eq!(host.content_at("repo/.git/a.bin").await, Some(content(1)));
     host.stop().await;
 }
 
@@ -161,9 +161,9 @@ async fn content_that_goes_on_here_is_kept_when_its_workspace_is_given_up() {
         // The snapshot goes on to have the content, because another file has the same.
         let twice = [("a.bin", &content(1)[..]), ("b.bin", &content(1)[..])];
         let (lab, mut host) = host_with_remote(seed, &twice).await;
-        host.move_out("ws/agent-1/b.bin", "shared/b.bin").await;
+        host.move_out("ws/agent-1/b.bin", "repo/.git/b.bin").await;
         host.flush().await.unwrap();
-        assert!(host.inode("shared/b.bin").await.is_remote(), "{way:?}");
+        assert!(host.inode("repo/.git/b.bin").await.is_remote(), "{way:?}");
         let other = lab.host().await;
         match way {
             GivenUp::Released => {
@@ -189,7 +189,7 @@ async fn content_that_goes_on_here_is_kept_when_its_workspace_is_given_up() {
             }
         }
         // The files of the workspace itself are only shown, and stay where they are.
-        assert!(!host.inode("shared/b.bin").await.is_remote(), "{way:?}");
+        assert!(!host.inode("repo/.git/b.bin").await.is_remote(), "{way:?}");
         if way != GivenUp::Fenced {
             assert!(host.inode("ws/agent-1/a.bin").await.is_remote(), "{way:?}");
         }
@@ -198,7 +198,7 @@ async fn content_that_goes_on_here_is_kept_when_its_workspace_is_given_up() {
             let packlet = lab.packlet_with(&content(1)).await;
             lab.disk.delete(&packlet).await.unwrap();
         }
-        assert_eq!(host.content_at("shared/b.bin").await, Some(content(1)));
+        assert_eq!(host.content_at("repo/.git/b.bin").await, Some(content(1)));
         host.stop().await;
         other.stop().await;
     }

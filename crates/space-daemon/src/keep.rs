@@ -4,8 +4,7 @@
 //! file whose content is only in the bucket needs its chunks in one of these sets. So before a
 //! chunk leaves the last set that has it, its content is stored with the files that go on here.
 
-use super::state::AttachedSpace;
-use crate::packlets::is_unusable;
+use crate::{packlets::is_unusable, snapshot_build::Subject};
 use space_core::{
     model::{Blake3Digest, WorkspaceName},
     Result, SpaceError,
@@ -14,13 +13,16 @@ use space_nfs::{Kept, RemoteFile, SpaceVfs};
 use std::{collections::BTreeSet, io, sync::Arc};
 use tracing::warn;
 
-/// Keeps the content of files before chunks leave the carry set of a workspace. It needs nothing
+/// Keeps the content of files before chunks leave a carry set. It needs nothing
 /// else of the attachment, so other requests go on meanwhile.
-pub(super) struct Keeper {
-    vfs: Arc<SpaceVfs>,
-    workspace: WorkspaceName,
+#[derive(Clone)]
+pub struct Keeper {
+    /// The mounted Space.
+    pub vfs: Arc<SpaceVfs>,
+    /// What the chunks leave.
+    pub subject: Subject,
     /// Workspaces that this host goes on with.
-    held: BTreeSet<WorkspaceName>,
+    pub held: BTreeSet<WorkspaceName>,
 }
 
 /// The workspace whose tree has `name`, if any has.
@@ -30,25 +32,14 @@ fn workspace_of(name: &str) -> Option<WorkspaceName> {
     workspace.and_then(|workspace| WorkspaceName::new(workspace).ok())
 }
 
-/// What a flush of `workspace` ends with because the content of the file `name` is not kept. A
+/// What a flush of `subject` ends with because the content of the file `name` is not kept. A
 /// missing key stays recognisable, as the flush is repeated with the keys that are then current.
-fn not_kept(workspace: &WorkspaceName, name: &str, cause: &SpaceError) -> SpaceError {
+fn not_kept(subject: &Subject, name: &str, cause: &SpaceError) -> SpaceError {
     match cause {
         SpaceError::UnknownKeyId { key_id } => SpaceError::UnknownKeyId { key_id: *key_id },
-        _ => SpaceError::FlushIncomplete {
-            workspace: workspace.clone(),
-            reason: format!("the content of '{name}' could not be kept: {cause}"),
-        },
-    }
-}
-
-impl AttachedSpace {
-    pub(super) fn keeper(&self, workspace: &WorkspaceName) -> Keeper {
-        Keeper {
-            vfs: Arc::clone(&self.vfs),
-            workspace: workspace.clone(),
-            held: self.leases.keys().cloned().collect(),
-        }
+        _ => subject.incomplete(format!(
+            "the content of '{name}' could not be kept: {cause}"
+        )),
     }
 }
 
@@ -75,8 +66,10 @@ impl Keeper {
     }
 
     /// Like [`Keeper::keep`], when this host gives up the workspace and whatever is in its tree.
-    pub(super) async fn keep_elsewhere(mut self, leaving: BTreeSet<Blake3Digest>) -> Result<()> {
-        self.held.remove(&self.workspace);
+    pub async fn keep_elsewhere(mut self, leaving: BTreeSet<Blake3Digest>) -> Result<()> {
+        if let Subject::Workspace(workspace) = &self.subject {
+            self.held.remove(workspace);
+        }
         self.keep(leaving).await
     }
 
@@ -86,7 +79,7 @@ impl Keeper {
     /// Content that is already gone, or damaged, holds nothing up. If that cannot be told, because
     /// the bucket or a packlet in it cannot be read, this fails, and what comes after it has to
     /// wait.
-    pub(super) async fn keep(&self, leaving: BTreeSet<Blake3Digest>) -> Result<()> {
+    pub async fn keep(&self, leaving: BTreeSet<Blake3Digest>) -> Result<()> {
         for file in self.files_to_keep(leaving).await? {
             let name = file.names.first().map_or("", String::as_str);
             let cause = match self.vfs.store_content(file.ino).await {
@@ -106,7 +99,7 @@ impl Keeper {
                 continue;
             }
             warn!(file = name, error = %cause, "the content of a file could not be kept");
-            return Err(not_kept(&self.workspace, name, &cause));
+            return Err(not_kept(&self.subject, name, &cause));
         }
         Ok(())
     }
@@ -152,12 +145,13 @@ mod tests {
     #[test]
     fn a_flush_that_lacks_a_key_stays_recognisable_and_others_name_the_file() {
         let workspace = WorkspaceName::new("main").unwrap();
+        let subject = Subject::Workspace(workspace.clone());
         let name = "ws/main/target/a";
         let key_id = space_core::model::KeyId::FIRST;
-        let unknown = not_kept(&workspace, name, &SpaceError::UnknownKeyId { key_id });
+        let unknown = not_kept(&subject, name, &SpaceError::UnknownKeyId { key_id });
         assert!(matches!(unknown, SpaceError::UnknownKeyId { key_id: id } if id == key_id));
         let io = SpaceError::Io(std::io::Error::other("no answer"));
-        let failed = not_kept(&workspace, name, &io);
+        let failed = not_kept(&subject, name, &io);
         assert!(
             matches!(&failed, SpaceError::FlushIncomplete { workspace: of, .. } if *of == workspace)
         );

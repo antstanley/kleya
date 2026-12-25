@@ -4,8 +4,8 @@
 //! The record is written in the same transaction as the change to a tree or mark that it belongs
 //! to. A crash therefore leaves what the daemon itself would go on with.
 
-use super::{contribute::ApplyReport, state::AttachedSpace, ActiveLease};
-use crate::{contributions::Copies, limits::FLUSH_ERROR_CHARS_MAX};
+use super::{publish::SharedReports, state::AttachedSpace, ActiveLease};
+use crate::{contributions::Copies, limits::FLUSH_ERROR_CHARS_MAX, publication::scope};
 use serde::{Deserialize, Serialize};
 use space_core::{
     leases::HeldLease,
@@ -246,12 +246,12 @@ impl AttachedSpace {
     pub(super) fn durability(
         &self,
         flushing: &BTreeSet<WorkspaceName>,
-        applied: &ApplyReport,
+        reports: &SharedReports,
     ) -> Result<Durability> {
         let (vfs, fenced) = (&self.vfs, &self.fenced);
         let settled: BTreeSet<WorkspaceName> = self.left_out_and_stored()?.into_iter().collect();
         let held = (&self.leases, &settled);
-        let mut durability = Durability::read(vfs, held, fenced, applied, |workspace, active| {
+        let mut durability = Durability::read(vfs, held, fenced, reports, |workspace, active| {
             if flushing.contains(workspace) {
                 WorkspaceFlushState::Flushing
             } else if active.last_error.is_some() {
@@ -287,7 +287,7 @@ impl Durability {
             &BTreeSet<WorkspaceName>,
         ),
         fenced: &BTreeMap<WorkspaceName, Fence>,
-        applied: &ApplyReport,
+        reports: &SharedReports,
         waiting: impl Fn(&WorkspaceName, &ActiveLease) -> WorkspaceFlushState,
     ) -> Result<Self> {
         let edits = vfs.store().edits()?;
@@ -331,7 +331,11 @@ impl Durability {
         let status = DurabilityStatus {
             workspaces,
             unpublished_areas: edits.unpublished().into_iter().collect(),
-            shared: shared_status(vfs, &edits, (leases, settled), applied)?,
+            shared: if scope(vfs.store())? == Some(true) {
+                published_status(vfs, &edits, reports)?
+            } else {
+                contributed_status(vfs, &edits, (leases, settled), reports)?
+            },
         };
         let must_retain = !leases.is_empty()
             || edits.unflushed().next().is_some()
@@ -345,26 +349,58 @@ impl Durability {
     }
 }
 
-/// What has become of changes in the shared areas.
-fn shared_status(
+/// What has become of changes in the shared areas that this host publishes itself.
+fn published_status(
+    vfs: &SpaceVfs,
+    edits: &EditLedger,
+    reports: &SharedReports,
+) -> Result<SharedPublicationStatus> {
+    let SharedReports { applied, published } = reports;
+    let is_waiting = edits.has_unpublished_changes() || edits.operations_wait();
+    let failure = published.last_error.as_deref();
+    let state = match (is_waiting, published.is_running, failure) {
+        (false, ..) => SharedPublicationState::Clean,
+        (true, true, _) => SharedPublicationState::Publishing,
+        (true, false, None) => SharedPublicationState::Pending,
+        (true, false, Some(_)) => SharedPublicationState::Failing,
+    };
+    let last_error = published.reason().or_else(|| applied.error());
+    let copies = Copies::read(vfs)?;
+    Ok(SharedPublicationStatus {
+        state,
+        scope: SharedPublicationScope::Shared,
+        last_published_at: published.last_published_at,
+        last_applied_at: published.last_applied_at,
+        last_error: last_error.map(bounded_text),
+        diverged_refs: copies.refs.into_iter().collect(),
+        conflict_paths: copies.paths.into_iter().collect(),
+        unpublished: edits.left_out().iter().cloned().collect(),
+    })
+}
+
+/// What has become of changes in the shared areas that a workspace contributes.
+fn contributed_status(
     vfs: &SpaceVfs,
     edits: &EditLedger,
     (leases, settled): (
         &BTreeMap<WorkspaceName, ActiveLease>,
         &BTreeSet<WorkspaceName>,
     ),
-    applied: &ApplyReport,
+    reports: &SharedReports,
 ) -> Result<SharedPublicationStatus> {
     let is_its = |(name, active): &(&WorkspaceName, &ActiveLease)| {
         !active.is_superseded && !settled.contains(*name)
     };
     let held = || leases.iter().filter(is_its);
+    let SharedReports { applied, published } = reports;
     // Without a workspace, nothing of this host is published.
     let is_waiting = held().next().is_some() && edits.has_uncontributed()
         || held().any(|(workspace, _)| edits.is_behind(workspace));
     let failure = held().find_map(|(_, active)| active.contribution_error.as_deref());
     let last_error = failure.or_else(|| applied.error());
+    let last_error = last_error.or_else(|| published.reason());
     let copies = Copies::read(vfs)?;
+    let unpublished = edits.left_out().union(&published.left_out);
     Ok(SharedPublicationStatus {
         state: match (is_waiting, failure) {
             (false, _) => SharedPublicationState::Clean,
@@ -375,11 +411,11 @@ fn shared_status(
         last_published_at: held()
             .filter_map(|(_, active)| active.last_contributed_at)
             .max(),
-        last_applied_at: applied.last_applied_at,
+        last_applied_at: applied.last_applied_at.max(published.last_applied_at),
         last_error: last_error.map(bounded_text),
         diverged_refs: copies.refs.into_iter().collect(),
         conflict_paths: copies.paths.into_iter().collect(),
-        unpublished: edits.left_out().iter().cloned().collect(),
+        unpublished: unpublished.cloned().collect(),
     })
 }
 

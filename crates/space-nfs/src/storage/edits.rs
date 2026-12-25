@@ -28,18 +28,27 @@ struct WorkspaceEdits {
     stored_until_ns: u64,
 }
 
+/// What stores the shared areas of this host.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+enum Keeper {
+    /// Snapshots of a workspace, because the grant is limited to workspaces.
+    Workspace(WorkspaceName),
+    /// The roots that all hosts share.
+    Roots,
+}
+
 /// A snapshot that was begun, which has every change of the shared areas made until then.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 struct AreaCapture {
-    workspace: WorkspaceName,
+    keeper: Keeper,
     captured_ns: u64,
 }
 
 /// Which workspaces and areas have changes that no confirmed snapshot contains.
 ///
-/// A shared area is captured with one workspace, and its changes go the same way as those of a
-/// workspace: `None` below is `Edited`, and `Some` is `Captured`. An area that is not listed is
-/// `Clean`.
+/// A shared area is captured for the shared roots, or with one workspace. Its changes go the same
+/// way as those of a workspace: `None` below is `Edited`, and `Some` is `Captured`. An area that
+/// is not listed is `Clean`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct EditLedger {
     workspaces: BTreeMap<WorkspaceName, WorkspaceEdits>,
@@ -50,15 +59,25 @@ pub struct EditLedger {
     left_out: BTreeSet<String>,
     /// Workspaces whose confirmed snapshot has not the contribution that it should have.
     behind: BTreeSet<WorkspaceName>,
-    /// Workspaces whose confirmed snapshot still has branches that another one holds from now on.
+    /// Workspaces whose confirmed snapshot still has branches that another one, or the shared
+    /// roots, hold from now on.
     outdated: BTreeSet<WorkspaceName>,
-    /// Workspaces that this host took over at some time together with branches that no snapshot of
-    /// the contributor has yet.
+    /// Workspaces that this host took over at some time together with branches that neither a
+    /// snapshot of the contributor nor the shared roots have yet.
     taken_over: BTreeMap<WorkspaceName, u64>,
+    /// Whether operations of `jj` wait that are not published before the workspaces are flushed.
+    operations_wait: bool,
 }
 
 /// Areas that a snapshot of a workspace holds.
 const CONTRIBUTED: [UnpublishedArea; 2] = [UnpublishedArea::Repo, UnpublishedArea::Artifacts];
+
+/// Areas that the shared roots hold.
+const SHARED: [UnpublishedArea; 3] = [
+    UnpublishedArea::Repo,
+    UnpublishedArea::Artifacts,
+    UnpublishedArea::Shared,
+];
 
 /// What a change by a client has to mark.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
@@ -123,14 +142,33 @@ impl EditLedger {
     /// Note that the snapshot of `workspace` begun at `captured_ns` has every change of the
     /// shared areas until then.
     pub fn capture_areas(&mut self, workspace: &WorkspaceName, captured_ns: u64) {
-        for area in CONTRIBUTED {
-            if let Some(captured) = self.areas.get_mut(&area) {
+        let keeper = Keeper::Workspace(workspace.clone());
+        self.capture_for(&keeper, &CONTRIBUTED, captured_ns);
+    }
+
+    /// Note that the snapshots of the shared slices begun at `captured_ns` have every change of
+    /// the shared areas until then. Returns whether that changes a mark.
+    pub fn capture_for_roots(&mut self, captured_ns: u64) -> bool {
+        self.capture_for(&Keeper::Roots, &SHARED, captured_ns)
+    }
+
+    fn capture_for(
+        &mut self,
+        keeper: &Keeper,
+        areas: &[UnpublishedArea],
+        captured_ns: u64,
+    ) -> bool {
+        let mut has_changed = false;
+        for area in areas {
+            if let Some(captured) = self.areas.get_mut(area) {
                 *captured = Some(AreaCapture {
-                    workspace: workspace.clone(),
+                    keeper: keeper.clone(),
                     captured_ns,
                 });
+                has_changed = true;
             }
         }
+        has_changed
     }
 
     /// Note that the last snapshot of `workspace` does not have the shared areas after all, and
@@ -138,7 +176,10 @@ impl EditLedger {
     pub fn give_areas_back(&mut self, workspace: &WorkspaceName) -> bool {
         let mut has_changed = false;
         for captured in self.areas.values_mut() {
-            let is_its = |captured: &mut AreaCapture| captured.workspace == *workspace;
+            let is_its = |captured: &mut AreaCapture| match &captured.keeper {
+                Keeper::Workspace(keeper) => keeper == workspace,
+                Keeper::Roots => false,
+            };
             has_changed |= captured.take_if(is_its).is_some();
         }
         has_changed
@@ -152,13 +193,33 @@ impl EditLedger {
         captured_ns: u64,
         left_out: BTreeSet<String>,
     ) {
+        self.confirm_for(Keeper::Workspace(workspace.clone()), captured_ns, left_out);
+        self.replace_contributor(Some(workspace), captured_ns);
+    }
+
+    /// Note that the shared roots hold every change of the shared areas until `captured_ns` for
+    /// good, except for what `left_out` names. Returns whether that changes a mark.
+    pub fn confirm_for_roots(&mut self, captured_ns: u64, left_out: BTreeSet<String>) -> bool {
+        let before = self.clone();
+        self.confirm_for(Keeper::Roots, captured_ns, left_out);
+        // No workspace has to carry them any more.
+        self.replace_contributor(None, captured_ns);
+        *self != before
+    }
+
+    fn confirm_for(&mut self, keeper: Keeper, captured_ns: u64, left_out: BTreeSet<String>) {
         let stored = Some(AreaCapture {
-            workspace: workspace.clone(),
+            keeper,
             captured_ns,
         });
         self.areas.retain(|_, captured| *captured != stored);
-        // The branches that the snapshots of another workspace still have are outdated from now on.
-        let before = self.contributor.replace(workspace.clone());
+        self.left_out = left_out;
+    }
+
+    /// Note that snapshots of `now`, or the shared roots, hold the shared areas as they were at
+    /// `captured_ns`. What the snapshots of other workspaces still have is outdated from then on.
+    fn replace_contributor(&mut self, now: Option<&WorkspaceName>, captured_ns: u64) {
+        let before = std::mem::replace(&mut self.contributor, now.cloned());
         let taken_over = self.taken_over.iter();
         let stored = taken_over.filter(|(_, since_ns)| **since_ns < captured_ns);
         let stored: Vec<WorkspaceName> = stored.map(|(other, _)| other.clone()).collect();
@@ -167,22 +228,56 @@ impl EditLedger {
         }
         let outdated = before.into_iter().chain(stored);
         self.outdated
-            .extend(outdated.filter(|before| before != workspace));
-        self.left_out = left_out;
+            .extend(outdated.filter(|before| Some(before) != now));
     }
 
     /// Note that this host has taken over the branches in the snapshot of `workspace` at `now_ns`.
-    /// They are in no other snapshot until one of the contributor is confirmed.
+    /// They are nowhere else until one of the contributor or a shared root is confirmed.
     pub fn take_over(&mut self, workspace: &WorkspaceName, now_ns: u64) {
         self.taken_over.insert(workspace.clone(), now_ns);
         self.behind.insert(workspace.clone());
     }
 
     /// Whether snapshots of `workspace` have to hold the shared areas, although it need not be the
-    /// contributor, because no other snapshot is known to have all of what its last one has.
+    /// contributor, because nothing else is known to have all of what its last one has.
     #[must_use]
     pub fn holds_areas(&self, workspace: &WorkspaceName) -> bool {
         self.contributor.as_ref() == Some(workspace) || self.taken_over.contains_key(workspace)
+    }
+
+    /// Give the shared areas to the other kind of keeper, because the grant has become limited to
+    /// workspaces, or `writes_shared` from now on.
+    ///
+    /// The shared roots may lack what a workspace has contributed, so all of it is looked at
+    /// again. Until they have it, the snapshots of the last contributor go on holding it. What the
+    /// roots have already needs no contribution.
+    pub fn change_keeper(&mut self, writes_shared: bool) {
+        for captured in self.areas.values_mut() {
+            *captured = None;
+        }
+        let waited = std::mem::take(&mut self.operations_wait);
+        for area in CONTRIBUTED {
+            if writes_shared || waited && area == UnpublishedArea::Repo {
+                self.areas.insert(area, None);
+            }
+        }
+    }
+
+    /// Note whether operations of `jj` wait for the workspaces. Returns whether that is new.
+    pub fn set_operations_wait(&mut self, waits: bool) -> bool {
+        std::mem::replace(&mut self.operations_wait, waits) != waits
+    }
+
+    /// Whether operations of `jj` are not published yet because the workspaces are not flushed.
+    #[must_use]
+    pub const fn operations_wait(&self) -> bool {
+        self.operations_wait
+    }
+
+    /// Whether the shared roots lack a change that this host has made.
+    #[must_use]
+    pub fn has_unpublished_changes(&self) -> bool {
+        !self.areas.is_empty()
     }
 
     /// The workspace whose last confirmed snapshot holds the shared areas.
@@ -281,10 +376,15 @@ impl EditLedger {
         areas.extend(self.left_out.iter().map(|name| {
             if name.starts_with("artifacts/") {
                 UnpublishedArea::Artifacts
+            } else if name.starts_with("shared/") {
+                UnpublishedArea::Shared
             } else {
                 UnpublishedArea::Repo
             }
         }));
+        if self.operations_wait {
+            areas.insert(UnpublishedArea::Repo);
+        }
         areas
     }
 }
@@ -411,6 +511,30 @@ mod tests {
     }
 
     #[test]
+    fn whatever_is_forgotten_changes_the_ledger() {
+        for kinds in 0..16_u8 {
+            let mut ledger = EditLedger::default();
+            if kinds & 1 != 0 {
+                ledger.behind.insert(ws());
+            }
+            if kinds & 2 != 0 {
+                ledger.outdated.insert(ws());
+            }
+            if kinds & 4 != 0 {
+                ledger.mark(&EditMark::Workspace(ws()));
+            }
+            if kinds & 8 != 0 {
+                ledger.mark(&EditMark::Area(UnpublishedArea::Repo));
+                ledger.capture_areas(&ws(), 1);
+            }
+            let before = ledger.clone();
+            let is_changed = ledger.forget(&ws());
+            assert_eq!(is_changed, ledger != before, "{kinds:04b}");
+            assert_eq!(is_changed, kinds != 0, "{kinds:04b}");
+        }
+    }
+
+    #[test]
     fn a_confirmed_capture_does_not_cover_later_edits() {
         let mut ledger = EditLedger::default();
         assert_eq!(ledger.state(&ws()), Clean);
@@ -498,6 +622,36 @@ mod tests {
     }
 
     #[test]
+    fn operations_wait_until_they_need_not_or_the_keeper_changes() {
+        let mut ledger = EditLedger::default();
+        assert!(!ledger.set_operations_wait(false) && !ledger.operations_wait());
+        assert!(ledger.set_operations_wait(true) && ledger.operations_wait());
+        assert!(!ledger.set_operations_wait(true) && ledger.operations_wait());
+        assert!(ledger.set_operations_wait(false) && !ledger.operations_wait());
+        assert!(ledger.set_operations_wait(true) && !ledger.has_uncontributed());
+        ledger.change_keeper(false);
+        assert!(!ledger.operations_wait() && ledger.has_uncontributed());
+        assert_eq!(ledger.unpublished(), [UnpublishedArea::Repo].into());
+    }
+
+    #[test]
+    fn a_workspace_contributes_nothing_that_the_shared_roots_have() {
+        let mut ledger = EditLedger::default();
+        let artifacts = EditMark::Area(UnpublishedArea::Artifacts);
+        ledger.mark(&EditMark::Area(UnpublishedArea::Repo));
+        ledger.capture_for_roots(1);
+        ledger.confirm_for_roots(1, BTreeSet::new());
+        let mut stored = ledger.clone();
+        stored.change_keeper(false);
+        assert!(!stored.has_unpublished_changes() && !stored.wants_contribution(&ws(), true));
+        ledger.mark(&artifacts);
+        ledger.capture_for_roots(2);
+        ledger.change_keeper(false);
+        ledger.confirm_for_roots(2, BTreeSet::new());
+        assert_eq!(ledger.unpublished(), [UnpublishedArea::Artifacts].into());
+    }
+
+    #[test]
     fn an_area_is_marked_once() {
         let mut ledger = EditLedger::default();
         assert!(ledger.mark(&EditMark::Area(UnpublishedArea::Repo)));
@@ -505,5 +659,101 @@ mod tests {
         assert!(ledger.mark(&EditMark::Area(UnpublishedArea::Shared)));
         assert_eq!(ledger.unpublished().len(), 2);
         assert_eq!(ledger.unflushed().count(), 0);
+    }
+
+    /// Every order of seven events on an area that the shared roots and a workspace take turns to
+    /// store, because the grant changes.
+    #[test]
+    fn no_change_of_the_keeper_loses_a_change_of_an_area() {
+        const EVENTS: u32 = 7;
+        let name = ws();
+        for order in 0..6_u32.pow(EVENTS) {
+            let mut ledger = EditLedger::default();
+            let (mut changed, mut stored, mut captured) = (0, [0; 2], [(0, 0); 2]);
+            let mut writes_shared = false;
+            let mut rest = order;
+            for at in 1..=EVENTS {
+                let ns = u64::from(at);
+                match rest % 6 {
+                    0 => {
+                        ledger.mark(&EditMark::Area(UnpublishedArea::Repo));
+                        changed = at;
+                    }
+                    1 if writes_shared => {
+                        ledger.capture_for_roots(ns);
+                        captured[0] = (changed, ns);
+                    }
+                    2 if !writes_shared => {
+                        ledger.capture_areas(&name, ns);
+                        captured[1] = (changed, ns);
+                    }
+                    1 | 2 => {}
+                    3 => {
+                        ledger.confirm_for_roots(captured[0].1, BTreeSet::new());
+                        stored[0] = stored[0].max(captured[0].0);
+                        assert_eq!(ledger.contributor(), None);
+                    }
+                    4 => {
+                        ledger.confirm_areas(&name, captured[1].1, BTreeSet::new());
+                        stored[1] = stored[1].max(captured[1].0);
+                    }
+                    _ => {
+                        writes_shared = !writes_shared;
+                        ledger.change_keeper(writes_shared);
+                    }
+                }
+                rest /= 6;
+                // What a workspace holds is not enough for the roots.
+                let kept = if writes_shared {
+                    stored[0]
+                } else {
+                    stored[0].max(stored[1])
+                };
+                let is_marked = ledger.has_unpublished_changes();
+                assert!(is_marked || changed == kept, "{order}");
+            }
+        }
+    }
+
+    #[test]
+    fn the_shared_roots_relieve_the_contributor() {
+        let shared = EditMark::Area(UnpublishedArea::Shared);
+        let mut ledger = EditLedger::default();
+        ledger.mark(&EditMark::Area(UnpublishedArea::Repo));
+        ledger.capture_areas(&ws(), 1);
+        ledger.confirm_areas(&ws(), 1, BTreeSet::new());
+        assert!(!ledger.wants_contribution(&ws(), false));
+
+        // The grant is no longer limited: everything is looked at again.
+        ledger.change_keeper(true);
+        assert!(ledger.has_unpublished_changes());
+        assert!(
+            ledger.holds_areas(&ws()) && !ledger.wants_contribution(&ws(), false),
+            "the store has them nowhere else"
+        );
+        let taken_over = WorkspaceName::new("taken-over").unwrap();
+        ledger.take_over(&taken_over, 1);
+        ledger.mark(&shared);
+        assert!(ledger.capture_for_roots(2) && ledger.mark(&shared));
+        assert!(ledger.holds_areas(&ws()) && ledger.holds_areas(&taken_over));
+        assert!(ledger.confirm_for_roots(2, BTreeSet::new()));
+        assert_eq!(ledger.contributor(), None);
+        for workspace in [ws(), taken_over] {
+            assert!(!ledger.holds_areas(&workspace));
+            assert!(
+                ledger.wants_contribution(&workspace, false),
+                "it has to drop them"
+            );
+        }
+        assert_eq!(
+            ledger.unpublished(),
+            BTreeSet::from([UnpublishedArea::Shared])
+        );
+        assert!(ledger.capture_for_roots(3) && ledger.confirm_for_roots(3, BTreeSet::new()));
+        assert!(!ledger.has_unpublished_changes());
+        assert!(
+            !ledger.confirm_for_roots(3, BTreeSet::new()),
+            "nothing is left to note"
+        );
     }
 }

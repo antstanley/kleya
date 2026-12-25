@@ -16,8 +16,8 @@ use space_core::{
     limits::{RECOVER_FAILURES_MAX, RECOVER_FAILURE_KEYS_BYTES_MAX},
     model::{
         worker::{LeaseFailureReason, RecordFailure, RecordFailureReason, WorkerResponse},
-        Blake3Digest, CommitAttestation, CommitSigningCert, SpaceManifest, StoreCopyWindow,
-        WorkspaceLease, WorkspaceName,
+        Blake3Digest, CommitAttestation, CommitSigningCert, SharedSlice, SpaceManifest,
+        StoreCopyWindow, WorkspaceLease, WorkspaceName,
     },
     ports::{LeaseMarkStore, ObjectStore, PutCondition, StoredRecord},
     RecordTimeReason, Result, SpaceError,
@@ -156,7 +156,9 @@ pub(crate) const fn reason_of(err: &SpaceError) -> RecordFailureReason {
             RecordFailureReason::Grant
         }
         SpaceError::GrantRevoked { .. } => RecordFailureReason::Revoked,
-        SpaceError::LeaseRolledBack { .. } => RecordFailureReason::RolledBack,
+        SpaceError::LeaseRolledBack { .. } | SpaceError::RootRolledBack { .. } => {
+            RecordFailureReason::RolledBack
+        }
         _ => RecordFailureReason::Invalid,
     }
 }
@@ -174,17 +176,25 @@ impl Checker<'_> {
     async fn check_all(&self) -> Result<Findings> {
         let mut findings = Findings::default();
         let mut certs = Certs::new();
-        let mut missing_leases = self.marks.lease_keys();
+        let mut found_keys = BTreeSet::new();
+        let mut missing = self.marks.lease_keys();
+        let roots = self.marks.roots();
+        missing.extend(roots.named().map(|root| root.slice.root_key().to_owned()));
         for (kind, prefix) in KINDS {
             for key in list_records(self.store, prefix).await? {
                 let found = self.check_one(kind, &key, &mut certs, &mut findings);
                 if found.await? {
-                    missing_leases.remove(&key);
+                    missing.remove(&key);
+                    found_keys.insert(key);
                 }
             }
         }
-        self.check_git_refs(&mut findings).await?;
-        for key in missing_leases {
+        // Refs without the list of their objects: it was lost, whether this host knows it or not.
+        let [union_cas, coord] = SharedSlice::ALL.map(SharedSlice::root_key);
+        if found_keys.contains(coord) && !found_keys.contains(union_cas) {
+            missing.insert(union_cas.to_owned());
+        }
+        for key in missing {
             findings.add(&key, Failure::of(RecordFailureReason::RolledBack));
         }
         Ok(findings)
@@ -257,18 +267,15 @@ impl Checker<'_> {
             if *digest == empty_workspace_digest() {
                 continue;
             }
-            let bytes = read_snapshot_object(self.store, digest).await?;
-            if bytes.is_some() && named.kind == Kind::Quarantine {
+            if named.kind == Kind::Quarantine
+                && read_snapshot_object(self.store, digest).await?.is_some()
+            {
                 continue;
             }
-            let bundle = bytes.and_then(|bytes| {
-                open_named_snapshot(&self.authority, &named.snapshot, None, &bytes).ok()
-            });
-            let Some(bundle) = bundle else {
+            let Some(chunks) = self.chunks_of(&named.snapshot).await? else {
                 add_incomplete(findings, &named);
                 continue;
             };
-            let chunks = bundle.chunk_digests();
             wanted.extend(chunks.iter().copied());
             opened.push((named, chunks));
         }
@@ -279,6 +286,28 @@ impl Checker<'_> {
             }
         }
         Ok(())
+    }
+
+    /// The chunks of a snapshot and its parts, or `None` if one of them cannot be read.
+    async fn chunks_of(&self, named: &NamedSnapshot) -> Result<Option<BTreeSet<Blake3Digest>>> {
+        let open =
+            |named: NamedSnapshot| async move {
+                let bytes = read_snapshot_object(self.store, named.digest()).await?;
+                Ok::<_, SpaceError>(bytes.and_then(|bytes| {
+                    open_named_snapshot(&self.authority, &named, None, &bytes).ok()
+                }))
+            };
+        let Some(bundle) = open(named.clone()).await? else {
+            return Ok(None);
+        };
+        let mut chunks = bundle.chunk_digests();
+        for part in named.parts(&bundle.header) {
+            let Some(part) = open(part).await? else {
+                return Ok(None);
+            };
+            chunks.append(&mut part.chunk_digests());
+        }
+        Ok(Some(chunks))
     }
 
     /// Say on stderr which workspace a refused lease is for: its key holds only a keyed hash.
@@ -341,7 +370,13 @@ impl Checker<'_> {
             }
             Kind::SliceRoot => {
                 let root = authority.slice_root(key, stored)?;
-                Ok(Some(NamedSnapshot::from(&root)))
+                let slice = SharedSlice::ALL.into_iter().find(|s| s.root_key() == key);
+                let slice = slice.ok_or_else(|| SpaceError::Validation {
+                    reason: format!("'{key}' is not the key of a root"),
+                })?;
+                let mark = self.marks.roots().get(slice);
+                let root = authority.check_root_mark(slice, Some(root), mark)?;
+                Ok(root.map(|root| root.snapshot()))
             }
             Kind::OpHead => authority.op_head(key, stored).map(|_| None),
             Kind::CommitCert => authority.commit_cert(key, stored).map(|_| None),
@@ -398,22 +433,6 @@ impl Checker<'_> {
         let lenient = self.authority.with_store_copies(&as_copied);
         let accepted = lenient.commit_cert(&key, &stored);
         Ok(accepted.map_err(|e| Failure::of(reason_of(&e))))
-    }
-
-    async fn check_git_refs(&self, findings: &mut Findings) -> Result<()> {
-        let key = s3_keys::git_refs_snap();
-        let Some(read) = self.read(key).await? else {
-            return Ok(());
-        };
-        findings.records_checked += 1;
-        let outcome = read.and_then(|stored| {
-            self.judge(&stored, |authority| authority.git_refs(&stored))
-                .map(drop)
-        });
-        if let Err(failure) = outcome {
-            findings.add(key, failure);
-        }
-        Ok(())
     }
 }
 

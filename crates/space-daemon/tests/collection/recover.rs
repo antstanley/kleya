@@ -614,7 +614,9 @@ async fn recover_leaves_a_lease_alone_that_passes_after_all() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_repair_keeps_contributions_and_lists_their_lost_files() {
     let lab = Lab::new(0xDF).await;
-    let mut host = lab.host().await;
+    let mut host = lab.idle_host().await;
+    host.limited_to = vec![lab.ws.clone()];
+    host.start().await;
     host.hold(false).await;
     // Each file has its own packlet.
     for (n, name) in [(1, "lost.bin"), (2, "kept.bin")] {

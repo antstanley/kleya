@@ -1,4 +1,4 @@
-//! Packlets that attempts to flush one workspace have uploaded.
+//! Packlets that attempts to store one snapshot have uploaded.
 
 use crate::{hydrate::PackletIndex, packlets::StoredPacklet};
 use space_core::{
@@ -18,8 +18,8 @@ use tracing::warn;
 /// as much time again to finish.
 const RESUME_LIMIT: Duration = Duration::from_secs(FLUSH_COMMIT_SECONDS_MAX / 2);
 
-struct Attempt {
-    start: FlushStart,
+struct Attempt<S> {
+    start: S,
     /// The same moment by the clock of this host, which nobody can set.
     began: Instant,
     /// And by the wall clock, which goes on while the host sleeps.
@@ -33,20 +33,29 @@ struct Attempt {
 /// When the connection breaks, the next attempt names the same objects, so it does not have to
 /// start again from nothing. All of them were stored after `start`, and they are only used while
 /// the garbage collection of another host counts them as recent.
-#[derive(Default)]
-pub struct UploadProgress {
-    attempt: Option<Attempt>,
+pub struct UploadProgress<S = FlushStart> {
+    attempt: Option<Attempt<S>>,
     /// Chunks in the uploaded packlets.
     pub(super) chunks: BTreeSet<Blake3Digest>,
     /// Keys of these packlets.
     pub(super) objects: Vec<String>,
 }
 
-impl UploadProgress {
+impl<S> Default for UploadProgress<S> {
+    fn default() -> Self {
+        Self {
+            attempt: None,
+            chunks: BTreeSet::new(),
+            objects: Vec::new(),
+        }
+    }
+}
+
+impl<S> UploadProgress<S> {
     /// When the attempts began whose uploads can still be used with the keys of `key_id`.
     /// Otherwise all of them are forgotten.
-    pub fn resume(&mut self, key_id: KeyId, now_unix: u64) -> Option<&FlushStart> {
-        let is_usable = |attempt: &Attempt| {
+    pub fn resume(&mut self, key_id: KeyId, now_unix: u64) -> Option<&S> {
+        let is_usable = |attempt: &Attempt<S>| {
             // A wall clock that was set back tells nothing, so the uploads count as too old.
             let slept = now_unix.checked_sub(attempt.began_unix);
             attempt.key_id == key_id
@@ -60,7 +69,7 @@ impl UploadProgress {
     }
 
     /// Begin anew at `start`, which was sampled at `began`, or `began_unix`, or later.
-    pub fn begin(&mut self, start: FlushStart, began: Instant, began_unix: u64, key_id: KeyId) {
+    pub fn begin(&mut self, start: S, began: Instant, began_unix: u64, key_id: KeyId) {
         self.forget();
         self.attempt = Some(Attempt {
             start,
@@ -73,6 +82,28 @@ impl UploadProgress {
     /// Forget every upload, because a snapshot with it is committed, or it may be gone.
     pub fn forget(&mut self) {
         *self = Self::default();
+    }
+
+    /// When the attempts began that this belongs to.
+    pub fn start(&self) -> Option<&S> {
+        self.attempt.as_ref().map(|attempt| &attempt.start)
+    }
+
+    /// Note that an object was stored that is no packlet.
+    pub(crate) fn note_object(&mut self, key: String) {
+        assert!(self.attempt.is_some());
+        self.objects.push(key);
+    }
+
+    /// Keys of everything that is uploaded.
+    #[must_use]
+    pub fn objects(&self) -> &[String] {
+        &self.objects
+    }
+
+    /// Digests of the chunks that are uploaded.
+    pub(crate) const fn chunks(&self) -> &BTreeSet<Blake3Digest> {
+        &self.chunks
     }
 
     /// Whether anything is uploaded.

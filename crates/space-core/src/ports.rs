@@ -2,7 +2,7 @@
 
 use crate::{
     error::Result,
-    model::{LeaseMark, WorkspaceName},
+    model::{LeaseMark, RootMark, SharedSlice, WorkspaceName},
 };
 use async_trait::async_trait;
 use std::{
@@ -165,6 +165,17 @@ pub trait LeaseMarkStore: Send + Sync {
 
     /// Durably save `mark` for `workspace` if it is newer than the saved one.
     fn save(&self, workspace: &WorkspaceName, mark: LeaseMark) -> Result<()>;
+}
+
+/// Port for the newest root this host has accepted for each shared slice.
+///
+/// Implementations compare marks only through [`RootMark`], never field by field.
+pub trait RootMarkStore: Send + Sync {
+    /// Return the mark of `slice`, or `None` when this host has no history of it.
+    fn root_mark(&self, slice: SharedSlice) -> Result<Option<RootMark>>;
+
+    /// Durably save `mark` for `slice` if it is newer than the saved one.
+    fn save_root(&self, slice: SharedSlice, mark: RootMark) -> Result<()>;
 }
 
 /// A moment on both clocks of a host.

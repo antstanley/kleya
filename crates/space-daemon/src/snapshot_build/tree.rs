@@ -1,7 +1,7 @@
 //! The tree of a workspace at the moment of a capture: what of it is known, and what has to be
 //! read.
 
-use crate::limits::SNAPSHOT_TREE_DEPTH_MAX;
+use crate::{contributions::repository::is_shared, limits::SNAPSHOT_TREE_DEPTH_MAX};
 use space_core::{
     artifacts::is_transient,
     limits::MODE_MASK,
@@ -94,7 +94,28 @@ pub(super) enum Slot {
     },
 }
 
+impl FileRead {
+    fn entry(&self, name: String) -> InodeEntry {
+        InodeEntry {
+            name,
+            mode: self.mode,
+            size: self.size,
+            mtime_ns: self.mtime_ns,
+            payload: self.payload.clone(),
+        }
+    }
+}
+
 impl Slot {
+    /// The entry of a file, once `read` has the content of each file that had to be read.
+    pub(super) fn entry(self, read: &[FileRead]) -> Option<InodeEntry> {
+        match self {
+            Self::Known(entry) => Some(entry),
+            Self::File { name, file } => read.get(file).map(|file| file.entry(name)),
+            Self::Dir { .. } => None,
+        }
+    }
+
     /// A directory that is only in the snapshot, or whose attributes do not matter.
     pub(super) const fn plain_dir(name: String, dir: usize) -> Self {
         Self::Dir {
@@ -221,6 +242,32 @@ impl<'a> Walk<'a> {
         }
     }
 
+    /// A file of an earlier snapshot. `path` is where it is in the snapshot.
+    pub(super) fn carried(
+        &mut self,
+        path: &str,
+        entry: &InodeEntry,
+        manifests: &BTreeMap<Blake3Digest, Vec<ChunkRef>>,
+    ) -> Slot {
+        let mut chunks = Vec::new();
+        match &entry.payload {
+            InodePayload::SingleChunk { blake3 } => chunks.push(*blake3),
+            InodePayload::Chunked { manifest_blake3 } => {
+                if let Some(manifest) = manifests.get(manifest_blake3) {
+                    chunks.extend(manifest.iter().map(|chunk| chunk.blake3));
+                    let known = &mut self.tree.manifests;
+                    known.insert(*manifest_blake3, manifest.clone());
+                }
+            }
+            _ => {}
+        }
+        for chunk in chunks.iter().filter(|it| !self.rules.carry.contains(it)) {
+            let outside = self.tree.outside.entry(*chunk);
+            outside.or_insert_with(|| path.to_owned());
+        }
+        Slot::Known(entry.clone())
+    }
+
     /// Add a directory with everything in it, and return its index.
     pub(super) fn dir(&mut self, dir_ino: u64, dir_rel: &str, depth: usize) -> Result<usize> {
         if depth > SNAPSHOT_TREE_DEPTH_MAX {
@@ -239,9 +286,7 @@ impl<'a> Walk<'a> {
             if !is_stored(&path, &self.rules.ignore) {
                 continue;
             }
-            let Some(inode) = self.view.inode(ino)? else {
-                continue;
-            };
+            let inode = self.view.named_inode(ino)?;
             let is_artifact = path.starts_with(ARTIFACTS);
             if is_artifact && is_transient(&name) {
                 continue;
@@ -271,6 +316,8 @@ impl<'a> Walk<'a> {
                         Slot::Known(entry_of(name, &inode, size, payload))
                     })
                 }
+                // What all hosts have is no contribution.
+                FType3::Reg if path.starts_with("artifacts/") && is_shared(&inode) => None,
                 FType3::Reg => Some(self.file(name, path, inode)?),
             });
         }
@@ -340,10 +387,12 @@ fn digests_of(inode: &StoredInode, payload: &InodePayload) -> Result<Vec<Blake3D
 }
 
 impl WalkedTree {
-    /// Complete the tree with what was read: one result for each of `files`, in the same order.
-    pub(super) fn build(self, read: &[FileRead]) -> Result<BuiltTree> {
-        assert_eq!(read.len(), self.files.len());
-        let mut manifests = self.manifests;
+    /// All known manifests, and those of the files that were read.
+    pub(super) fn manifests_with(
+        &self,
+        read: &[FileRead],
+    ) -> BTreeMap<Blake3Digest, Vec<ChunkRef>> {
+        let mut manifests = self.manifests.clone();
         for file in read {
             if let (InodePayload::Chunked { manifest_blake3 }, Some(manifest)) =
                 (&file.payload, &file.manifest)
@@ -351,6 +400,13 @@ impl WalkedTree {
                 manifests.insert(*manifest_blake3, manifest.as_ref().clone());
             }
         }
+        manifests
+    }
+
+    /// Complete the tree with what was read: one result for each of `files`, in the same order.
+    pub(super) fn build(self, read: &[FileRead]) -> Result<BuiltTree> {
+        assert_eq!(read.len(), self.files.len());
+        let manifests = self.manifests_with(read);
         let mut directories = BTreeMap::new();
         let mut digests: Vec<Blake3Digest> = Vec::with_capacity(self.dirs.len());
         for slots in self.dirs {
@@ -370,13 +426,7 @@ impl WalkedTree {
                         children_blake3: digests[dir],
                     },
                 },
-                Slot::File { name, file } => InodeEntry {
-                    name,
-                    mode: read[file].mode,
-                    size: read[file].size,
-                    mtime_ns: read[file].mtime_ns,
-                    payload: read[file].payload.clone(),
-                },
+                Slot::File { name, file } => read[file].entry(name),
             });
             let entries: Vec<InodeEntry> = entries.collect();
             // This validates every entry.

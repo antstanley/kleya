@@ -6,9 +6,9 @@ use crate::{
         AEAD_NONCE_BYTES, AEAD_SALT_BYTES, CACHE_MAX_GIB_DEFAULT, CACHE_MAX_GIB_MAX,
         CACHE_MAX_GIB_MIN, CHUNK_MAX_BYTES, CLAIM_B64_MAX, CLAIM_BYTES_MAX, ED25519_PUB_B64_LEN,
         ED25519_PUB_BYTES, ED25519_SIG_B64_LEN, ED25519_SIG_BYTES, FILE_BYTES_MAX,
-        INLINE_FILE_B64_MAX, INLINE_FILE_BYTES_MAX, ML_DSA_65_PUB_B64_LEN, ML_DSA_65_PUB_BYTES,
-        ML_DSA_65_SIG_B64_LEN, ML_DSA_65_SIG_BYTES, PACKLET_PREFIX_BYTES, STORE_COPIES_MAX,
-        STORE_COPY_WINDOW_SECONDS_MAX,
+        INLINE_FILE_B64_MAX, INLINE_FILE_BYTES_MAX, LISTING_PARTS_MAX, ML_DSA_65_PUB_B64_LEN,
+        ML_DSA_65_PUB_BYTES, ML_DSA_65_SIG_B64_LEN, ML_DSA_65_SIG_BYTES, PACKLET_PREFIX_BYTES,
+        STORE_COPIES_MAX, STORE_COPY_WINDOW_SECONDS_MAX,
     },
     model::{
         hydration::{HydrationPolicy, SiteLabel},
@@ -17,6 +17,7 @@ use crate::{
             KeyStoreKind, LeaseMode, OpId, SliceKind, SpaceId, SpaceName, VcsMode, WorkspaceName,
         },
     },
+    shared::RootPosition,
 };
 use base64::{engine::general_purpose::STANDARD as B64, Engine as _};
 use kleya_core::sources::SessionSources;
@@ -596,6 +597,13 @@ pub struct SliceRoot {
     pub seq: u64,
     /// Latest slice `SnapshotHeader` digest.
     pub root_snapshot: Blake3Digest,
+    /// `seq` of the newest root in the history of the slice that replaced a missing or refused
+    /// one. Every later root repeats it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repaired_seq: Option<u64>,
+    /// Snapshots of the roots directly before this one, the latest first: at most
+    /// `ROOT_HISTORY_MAX`, and none from before `repaired_seq`.
+    pub previous: Vec<Blake3Digest>,
     /// Unix update timestamp.
     pub updated_at: u64,
     /// Authoring endpoint identifier.
@@ -622,7 +630,18 @@ impl SliceRoot {
                 reason: "SliceRoot.seq must be >= 1".into(),
             });
         }
-        Ok(())
+        self.position().check()
+    }
+
+    /// Place of this root in the history of its slice.
+    #[must_use]
+    pub fn position(&self) -> RootPosition {
+        RootPosition {
+            seq: self.seq,
+            root_snapshot: self.root_snapshot,
+            repaired_seq: self.repaired_seq,
+            previous: self.previous.clone(),
+        }
     }
 }
 
@@ -634,8 +653,9 @@ pub struct OpHeadRecord {
     pub space_id: SpaceId,
     /// Jujutsu operation ID.
     pub op_id: OpId,
-    /// Publishing workspace handle.
-    pub workspace: WorkspaceName,
+    /// Workspace that the publishing host leased, if any.
+    #[serde(deserialize_with = "Option::deserialize")]
+    pub workspace: Option<WorkspaceName>,
     /// Unix creation timestamp.
     pub created_at: u64,
     /// Signer public key.
@@ -861,6 +881,13 @@ pub struct SnapshotHeader {
     /// `LeasedWorkspace` snapshot has one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub linked_tree: Option<Blake3Digest>,
+    /// Snapshots whose files belong to this one as well, in ascending order. Only a `UnionCas`
+    /// snapshot has any: most of its files never change, so not each one has to list them again.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub parts: Vec<Blake3Digest>,
+    /// Whether this is such a part. It has none itself, and no record can name it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub is_part: bool,
     /// Unix creation timestamp.
     pub created_at: u64,
     /// Authoring peer endpoint ID.
@@ -880,6 +907,20 @@ impl SnapshotHeader {
         if self.seq == 0 {
             return Err(SpaceError::Validation {
                 reason: "SnapshotHeader.seq must be >= 1".into(),
+            });
+        }
+        let is_sorted = self.parts.is_sorted_by(|a, b| a < b);
+        let has_parts = !self.parts.is_empty();
+        if !is_sorted
+            || self.parts.len() > LISTING_PARTS_MAX
+            || (has_parts && self.is_part)
+            || ((has_parts || self.is_part) && self.slice != SliceKind::UnionCas)
+        {
+            return Err(SpaceError::Validation {
+                reason: format!(
+                    "only a union-cas snapshot can have parts: at most {LISTING_PARTS_MAX}, in \
+                     order, that have none themselves"
+                ),
             });
         }
         match self.slice {

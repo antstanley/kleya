@@ -7,7 +7,7 @@
 //! | both, `flushed` is false | Edits or commit attestations may exist here only |
 //! | both, `flushed` is true | Every edit and commit attestation is in the bucket too |
 
-use crate::lease_marks::replace_file;
+use crate::{lease_marks::replace_file, publication::scope};
 use kleya_ipc::ensure_private_dir;
 use space_core::{
     crypto::SpaceDomainKeys,
@@ -239,7 +239,10 @@ impl LocalStore {
         let edits = self.store.edits()?;
         let has_edits = edits.unflushed().next().is_some()
             || edits.unpublished().contains(&UnpublishedArea::Quarantine);
-        Ok(!has_edits && self.store.journal_keys()?.is_empty())
+        // What a workspace contributes is asked for with its leases.
+        let has_shared = scope(&self.store)? == Some(true)
+            && (edits.has_unpublished_changes() || edits.operations_wait());
+        Ok(!has_edits && !has_shared && self.store.journal_keys()?.is_empty())
     }
 
     fn set_flushed(&self, flushed: bool) -> Result<()> {

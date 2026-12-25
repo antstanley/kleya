@@ -1,4 +1,5 @@
-//! Makes the contribution of a workspace that this host holds now its own.
+//! Makes the contribution of a workspace that this host holds now its own, or carries it on if
+//! this host publishes in the shared slices.
 //!
 //! The former holder has stopped, so this host is the only one that has the workspace's branches,
 //! index and operations from now on. Until all of this is done, flushes keep the contribution as
@@ -6,17 +7,27 @@
 
 use super::{
     applied_name,
-    apply::{change_refs, is_locked, locked, pack_refs, Applier, Large, Offered, GIT_DIR},
-    bases_name, Copies, Unrestored,
+    apply::{
+        change_refs, is_locked, locked, pack_refs, show_refs, Applier, Large, Offered, GIT_DIR,
+    },
+    bases_name,
+    carried::{carried_name, Carried},
+    trial::Trial,
+    Copies, Unrestored,
 };
-use crate::snapshot_sync::stage_file;
+use crate::{
+    limits::JJ_HEADS_MAX,
+    publication::CoordRefs,
+    snapshot_sync::{stage_file, stage_files},
+};
 use space_core::{
     merkle::SnapshotBundle,
     model::{Blake3Digest, InodePayload, UnpublishedArea, WorkspaceName},
     shared::{
         classify_repo_path, conflict_copy, contributed_branches, encode_branches, read_refs,
-        take_over, Ancestry, AncestryQuestion, Branches, HeldRefs, LinkedFiles, Oid, RefFiles,
-        RefName, RefValue, RepoPath, TakeOverInput, LINKED_REPO, MANAGED_REMOTE,
+        shown_refs, take_over, Ancestry, AncestryQuestion, Branches, HeldRefs, LinkedFiles, Oid,
+        RefFiles, RefName, RefValue, RepoPath, TakeOver, TakeOverInput, LINKED_REPO,
+        MANAGED_REMOTE,
     },
     slices::CONTRIBUTED_ARTIFACTS,
     vcs::{canonical_worktree_backpointer, CANONICAL_WORKTREE_COMMONDIR, JJ_GIT_TARGET_POINTER},
@@ -36,9 +47,36 @@ const JJ_HEADS: &str = "repo/.jj/repo/op_heads/heads";
 /// time makes more than a few necessary.
 const ROUNDS_MAX: usize = 16;
 
+/// A workspace whose contribution this host takes over.
+#[derive(Debug, Clone)]
+pub struct Takeover<'a> {
+    /// The workspace.
+    pub workspace: &'a WorkspaceName,
+    /// The other workspaces of this host.
+    pub others: BTreeSet<WorkspaceName>,
+    /// Whether its branches, operations and artifacts become those of this host. A host that
+    /// publishes what it has in the shared slices only carries them on.
+    pub becomes_own: bool,
+    /// Whether the files of the worktree are taken as well. They may already be this host's own.
+    pub has_worktree: bool,
+}
+
+/// What becomes of a contribution here.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Fate {
+    /// It becomes this host's own.
+    Own,
+    /// It stays that of the workspace, and all hosts share what it has.
+    Shown,
+    /// It stays that of the workspace, whose next holder needs what this one does not take.
+    Carried,
+}
+
 /// Everything that a change needs, so that it can be repeated.
 struct Plan {
     workspace: WorkspaceName,
+    fate: Fate,
+    has_worktree: bool,
     /// Ends the names of copies.
     author: String,
     offered: CompleteRefs,
@@ -84,13 +122,11 @@ enum Step {
 }
 
 impl Applier {
-    /// Take over what `bundle`, the snapshot of `workspace`, contributes. `held` are the
-    /// workspaces of this host. One transaction does all of it but the operations of `jj`. Returns
-    /// what else the user has to know.
+    /// Take over what `bundle`, the snapshot of a workspace, contributes. One transaction does all
+    /// of it but the operations of `jj`. Returns what else the user has to know.
     pub async fn restore(
         &self,
-        workspace: &WorkspaceName,
-        held: BTreeSet<WorkspaceName>,
+        takeover: Takeover<'_>,
         bundle: &Arc<SnapshotBundle>,
         linked: &LinkedFiles<'_>,
     ) -> Result<Option<String>> {
@@ -105,15 +141,34 @@ impl Applier {
         if let Some(first) = offered.missing.first() {
             problem.get_or_insert_with(|| format!("commits of '{first}' are missing"));
         }
-        let operations = self.restore_operations(workspace, bundle, linked).await?;
+        let Takeover {
+            workspace,
+            others,
+            becomes_own,
+            has_worktree,
+        } = takeover;
+        let operations = if becomes_own {
+            self.restore_operations(workspace, bundle, linked).await?
+        } else {
+            left_operations(workspace, linked)
+        };
+        let fate = if becomes_own {
+            Fate::Own
+        } else if Carried::read(bundle)?.is_needed(&offered.branches) {
+            Fate::Carried
+        } else {
+            Fate::Shown
+        };
         let bases = self.vfs().store().get_meta(&bases_name(workspace))?;
         let bases = contributed_branches(&read_refs(bases.as_deref(), [])?).branches;
         let plan = Arc::new(Plan {
             workspace: workspace.clone(),
+            fate,
+            has_worktree,
             author: bundle.header.author_endpoint.short_hex(),
             offered,
             bases: if has_branches { bases } else { Branches::new() },
-            held,
+            held: others,
             checked_out: worktree_head(bundle, linked)?,
             is_jj: !linked.operation_heads.is_empty(),
             needs_name: match operations {
@@ -188,8 +243,8 @@ impl Applier {
         })
     }
 
-    /// Take over the operations of `jj`. If this host has others that they do not contain, its own
-    /// stay: `jj` cannot be relied on to merge them.
+    /// Take over the operations of `jj`. If this host has others that they do not contain, and `jj`
+    /// cannot merge them, its own stay.
     async fn restore_operations(
         &self,
         workspace: &WorkspaceName,
@@ -222,33 +277,56 @@ impl Applier {
                 return Ok(Operations::Taken);
             }
         }
+        let mut replaced = local.clone();
         if is_newer != Ok(true) {
-            let why = is_newer
-                .err()
-                .map_or_else(String::new, |why| format!(": {why}"));
-            let head = foreign.first().map_or("", String::as_str);
-            return Ok(Operations::Aside(format!(
-                "the jj operations of '{workspace}' from its last host are not used, because this \
-                 host has others{why}; start a new jj workspace from its branches, or look at them \
-                 with 'jj --at-operation {head}'"
-            )));
+            let merged = match is_newer {
+                Ok(_) => self.can_merge(&local, foreign).await?,
+                Err(why) => Err(why),
+            };
+            if let Err(why) = merged {
+                let head = foreign.first().map_or("", String::as_str);
+                return Ok(Operations::Aside(format!(
+                    "the jj operations of '{workspace}' from its last host are not used, because \
+                     this host has others: {why}; start a new jj workspace from its branches, or \
+                     look at them with 'jj --at-operation {head}'"
+                )));
+            }
+            // Both stay, and the next command of `jj` merges them.
+            replaced.clear();
         }
-        self.replace_heads(local, foreign.clone()).await?;
+        self.replace_heads(local, replaced, foreign.clone()).await?;
         Ok(Operations::Taken)
     }
 
-    /// Let the operations `foreign` take the place of `local`, which they contain.
+    /// Whether `jj` can merge the operations of `local` with the `foreign` ones, or why not.
+    async fn can_merge(
+        &self,
+        local: &BTreeSet<String>,
+        foreign: &BTreeSet<String>,
+    ) -> Result<std::result::Result<(), String>> {
+        let heads: BTreeSet<String> = local.union(foreign).cloned().collect();
+        if heads.len() > JJ_HEADS_MAX {
+            return Ok(Err(format!("there would be more than {JJ_HEADS_MAX}")));
+        }
+        let view = self.blocking(|vfs| vfs.store().view()).await?;
+        Trial::new(self, view, heads).run().await
+    }
+
+    /// Add the operations `foreign` to those of this host, which are `local`, in place of the
+    /// `replaced` ones among these.
     async fn replace_heads(
         &self,
         local: BTreeSet<String>,
+        replaced: BTreeSet<String>,
         foreign: BTreeSet<String>,
     ) -> Result<()> {
-        let replaced = self.blocking(move |vfs| {
+        assert!(replaced.is_subset(&local));
+        let done = self.blocking(move |vfs| {
             vfs.change_shared(|change| {
                 if operation_heads(change)? != local {
                     return Ok(None);
                 }
-                for head in local.difference(&foreign) {
+                for head in replaced.difference(&foreign) {
                     change.remove(&format!("{JJ_HEADS}/{head}"))?;
                 }
                 for head in foreign.difference(&local) {
@@ -258,7 +336,7 @@ impl Applier {
                 Ok(Some(()))
             })
         });
-        replaced.await?.ok_or_else(|| SpaceError::Conflict {
+        done.await?.ok_or_else(|| SpaceError::Conflict {
             reason: "jj has changed the repository meanwhile".into(),
         })
     }
@@ -287,7 +365,19 @@ impl Applier {
     }
 }
 
-fn operation_heads(change: &SharedChange<'_>) -> Result<BTreeSet<String>> {
+/// What becomes of the operations of a workspace on a host that shares its own ones. They go on to
+/// the next holder.
+fn left_operations(workspace: &WorkspaceName, linked: &LinkedFiles<'_>) -> Operations {
+    if linked.operation_heads.is_empty() {
+        return Operations::None;
+    }
+    Operations::Aside(format!(
+        "the jj operations of '{workspace}' from its last host are not used, because this host \
+         shares its own; start a new jj workspace from 'space/{workspace}/head' or the branches"
+    ))
+}
+
+pub(crate) fn operation_heads(change: &SharedChange<'_>) -> Result<BTreeSet<String>> {
     let files = change.files(JJ_HEADS)?;
     let names = files
         .iter()
@@ -335,7 +425,7 @@ fn worktree_head(bundle: &SnapshotBundle, linked: &LinkedFiles<'_>) -> Result<Op
 }
 
 /// The refs of this host.
-fn local_refs(change: &SharedChange<'_>) -> Result<RefFiles> {
+pub(crate) fn local_refs(change: &SharedChange<'_>) -> Result<RefFiles> {
     let packed = change.read(&format!("{GIT_DIR}/packed-refs"))?;
     let mut paths = change.files(&format!("{GIT_DIR}/refs"))?;
     paths.push(format!("{GIT_DIR}/HEAD"));
@@ -352,11 +442,13 @@ fn local_refs(change: &SharedChange<'_>) -> Result<RefFiles> {
     read_refs(packed.as_deref(), loose)
 }
 
-/// Branches that are in use in the other workspaces of this host.
-fn held_refs(change: &SharedChange<'_>, plan: &Plan) -> Result<HeldRefs> {
+/// Branches that are in use in these workspaces.
+pub(crate) fn held_refs<'a>(
+    change: &SharedChange<'_>,
+    workspaces: impl IntoIterator<Item = &'a WorkspaceName>,
+) -> Result<HeldRefs> {
     let mut held = HeldRefs::default();
-    let others = plan.held.iter().filter(|other| **other != plan.workspace);
-    for other in others {
+    for other in workspaces {
         for file in HeldRefs::FILES {
             let path = format!("{GIT_DIR}/worktrees/{other}/{file}");
             if let Some(content) = change.read(&path)? {
@@ -374,6 +466,51 @@ fn has_lock(files: &[String]) -> bool {
     extensions.any(|extension| extension.is_some_and(|extension| extension == "lock"))
 }
 
+/// Decide which refs change, or what Git has to answer first.
+fn choose_refs(
+    change: &SharedChange<'_>,
+    plan: &Plan,
+    local: &Branches,
+    refs: &RefFiles,
+    ancestry: &Ancestry,
+) -> Result<TakeOver> {
+    if plan.fate != Fate::Own {
+        return Ok(TakeOver::default());
+    }
+    let (workspace, offered) = (&plan.workspace, &plan.offered);
+    let mut bases = plan.bases.clone();
+    let shared = CoordRefs::read(change)?;
+    for (name, oid) in local {
+        // What this host only has from the shared slices is no value of its own.
+        if !shared.holds(name, *oid) {
+            continue;
+        }
+        if offered.branches.contains_key(name) {
+            bases.insert(name.clone(), *oid);
+        } else {
+            // It is not in the contribution because all hosts have it, not because it was deleted.
+            bases.remove(name);
+        }
+    }
+    let others = refs.refs.keys().filter(|name| !local.contains_key(*name));
+    let blocked = others.chain(&refs.skipped).cloned().collect();
+    let is_named = |oid: &Oid| refs.refs.values().any(|value| value.oid() == Some(*oid));
+    let unnamed = offered
+        .head
+        .filter(|head| plan.needs_name && !is_named(head));
+    Ok(take_over(TakeOverInput {
+        author_short: &plan.author,
+        bases: &bases,
+        local,
+        blocked: &blocked,
+        contributed: &offered.branches,
+        missing: &offered.missing,
+        unnamed: unnamed.map(|head| (workspace, head)),
+        held: &held_refs(change, &plan.held)?,
+        ancestry,
+    }))
+}
+
 fn change_all(
     change: &mut SharedChange<'_>,
     store: &EncryptedLocalStore,
@@ -385,24 +522,7 @@ fn change_all(
     let workspace = &plan.workspace;
     let refs = local_refs(change)?;
     let local = contributed_branches(&refs).branches;
-    let others = refs.refs.keys().filter(|name| !local.contains_key(*name));
-    let blocked = others.chain(&refs.skipped).cloned().collect();
-    let offered = &plan.offered;
-    let is_named = |oid: &Oid| refs.refs.values().any(|value| value.oid() == Some(*oid));
-    let unnamed = offered
-        .head
-        .filter(|head| plan.needs_name && !is_named(head));
-    let taken = take_over(TakeOverInput {
-        author_short: &plan.author,
-        bases: &plan.bases,
-        local: &local,
-        blocked: &blocked,
-        contributed: &offered.branches,
-        missing: &offered.missing,
-        unnamed: unnamed.map(|head| (workspace, head)),
-        held: &held_refs(change, plan)?,
-        ancestry,
-    });
+    let taken = choose_refs(change, plan, &local, &refs, ancestry)?;
     if !taken.open.is_empty() {
         return Ok(Step::Ask(taken.open));
     }
@@ -413,12 +533,11 @@ fn change_all(
         return Ok(Step::Locked);
     }
     if !taken.changes.is_empty() {
-        change_refs(change, &taken.changes)?;
+        let changes = taken.changes.iter();
+        let changes = changes.map(|(name, oid)| (name.clone(), oid.map(RefValue::Oid)));
+        change_refs(change, &changes.collect())?;
     }
-    let mut kept = offered.kept.clone();
-    kept.retain(|name, _| !refs.refs.contains_key(name));
-    pack_refs(change, &kept)?;
-    if let Some(root) = &linked.worktree {
+    if let Some(root) = linked.worktree.as_ref().filter(|_| plan.has_worktree) {
         replace_worktree(change, plan, bundle, (&worktree, root))?;
         let branch = |name: &RefName| match taken.changes.get(name) {
             Some(changed) => *changed,
@@ -426,9 +545,16 @@ fn change_all(
         };
         put_pointers(change, plan, &worktree, branch)?;
     }
-    let conflicts = match &linked.artifacts {
-        Some(root) => take_artifacts(change, bundle, root, &plan.author)?,
-        None => BTreeMap::new(),
+    let artifacts = linked.artifacts.as_ref();
+    let conflicts = if plan.fate == Fate::Own {
+        let mut kept = plan.offered.kept.clone();
+        kept.retain(|name, _| !refs.refs.contains_key(name));
+        pack_refs(change, &kept)?;
+        take_rest(change, plan, bundle, artifacts)?
+    } else if show_carried(change, plan, bundle, artifacts)? {
+        BTreeMap::new()
+    } else {
+        return Ok(Step::Locked);
     };
     let copies = taken.diverged.values().chain(&taken.named);
     let copies = Copies {
@@ -436,31 +562,98 @@ fn change_all(
         paths: conflicts.into_values().collect(),
     };
     Copies::add(change, store, copies)?;
-    note_taken(change, plan, bundle.header.linked_tree.is_some())
+    note_restored(change, plan, bundle.header.linked_tree.is_some())?;
+    Ok(Step::Done)
 }
 
-/// Note that the workspace of `plan` no longer has the contribution of another host.
-fn note_taken(change: &mut SharedChange<'_>, plan: &Plan, has_linked: bool) -> Result<Step> {
+/// Note that the contribution is taken over.
+fn note_restored(change: &mut SharedChange<'_>, plan: &Plan, has_linked: bool) -> Result<()> {
+    let (workspace, offered) = (&plan.workspace, &plan.offered);
+    change.put_meta(&applied_name(workspace), b"")?;
+    change.put_meta(&Unrestored::name(workspace), b"")?;
+    let carried: &[u8] = if plan.fate == Fate::Carried {
+        b"1"
+    } else {
+        b""
+    };
+    change.put_meta(&carried_name(workspace), carried)?;
+    let mut bases = offered.branches.clone();
+    if plan.fate == Fate::Carried {
+        bases.extend(offered.kept.clone());
+    }
+    let bases = encode_branches(&bases)?;
+    change.put_meta(&bases_name(workspace), bases.as_bytes())?;
+    if !has_linked {
+        return Ok(());
+    }
+    // Its last snapshot is outdated, but has everything if another host takes it again.
+    if plan.fate == Fate::Own {
+        change.mark(&[
+            EditMark::Area(UnpublishedArea::Repo),
+            EditMark::Area(UnpublishedArea::Artifacts),
+        ])?;
+        change.take_over(workspace)
+    } else {
+        change.mark_behind(workspace)
+    }
+}
+
+/// Take the artifacts, and show nothing any more as the contribution of another host. Returns the
+/// new names of artifacts of which this host has other versions.
+fn take_rest(
+    change: &mut SharedChange<'_>,
+    plan: &Plan,
+    bundle: &SnapshotBundle,
+    artifacts: Option<&Blake3Digest>,
+) -> Result<BTreeMap<String, String>> {
     let workspace = &plan.workspace;
+    let conflicts = match artifacts {
+        Some(root) => take_artifacts(change, bundle, root, &plan.author)?,
+        None => BTreeMap::new(),
+    };
     change.remove(&format!("{GIT_DIR}/{MANAGED_REMOTE}/{workspace}"))?;
     super::apply::unpack_refs(change, |name| {
         let below = name.strip_prefix(&format!("{MANAGED_REMOTE}/{workspace}"));
         below.is_some_and(|rest| rest.starts_with('/'))
     })?;
     change.remove(&format!("{CONTRIBUTED_ARTIFACTS}/{workspace}"))?;
-    change.put_meta(&applied_name(workspace), b"")?;
-    change.put_meta(&Unrestored::name(workspace), b"")?;
-    let bases = encode_branches(&plan.offered.branches)?;
-    change.put_meta(&bases_name(workspace), bases.as_bytes())?;
-    if has_linked {
-        change.mark(&[
-            EditMark::Area(UnpublishedArea::Repo),
-            EditMark::Area(UnpublishedArea::Artifacts),
-        ])?;
-        // Its last snapshot is outdated, but has everything if another host takes it again.
-        change.take_over(workspace)?;
+    Ok(conflicts)
+}
+
+/// Go on showing the contribution as that of the workspace. Returns `false` if Git has locked one
+/// of its refs.
+fn show_carried(
+    change: &mut SharedChange<'_>,
+    plan: &Plan,
+    bundle: &SnapshotBundle,
+    artifacts: Option<&Blake3Digest>,
+) -> Result<bool> {
+    let (workspace, offered) = (&plan.workspace, &plan.offered);
+    let (shown, _) = shown_refs(workspace, offered.head, &offered.branches);
+    if !show_refs(change, workspace, &shown, &missing_refs(plan))? {
+        return Ok(false);
     }
-    Ok(Step::Done)
+    let place = format!("{CONTRIBUTED_ARTIFACTS}/{workspace}");
+    change.remove(&place)?;
+    if let Some(root) = artifacts {
+        let files = bundle.artifact_files(root)?;
+        change.put(&place, stage_files(bundle, &files)?)?;
+    }
+    Ok(true)
+}
+
+/// Names that show the refs of the contribution whose commits are not here.
+fn missing_refs(plan: &Plan) -> BTreeSet<RefName> {
+    let shown = |name: &RefName| {
+        let below = name.branch().or_else(|| {
+            let is_head = name.as_str() == "HEAD";
+            is_head.then_some("head")
+        });
+        below.and_then(|below| {
+            RefName::new(format!("{MANAGED_REMOTE}/{}/{below}", plan.workspace)).ok()
+        })
+    };
+    plan.offered.missing.iter().filter_map(shown).collect()
 }
 
 /// Put the state in `root` of a contribution into the directory `worktree`, in place of what this
@@ -504,7 +697,9 @@ fn put_pointers(
     let common = file(CANONICAL_WORKTREE_COMMONDIR);
     change.put(&format!("{worktree}/commondir"), common)?;
     if let Some(RefValue::Symbolic(name)) = &plan.checked_out {
-        let head = plan.offered.head.filter(|_| !plan.is_jj);
+        // Its operations are not in the contribution if all hosts have them.
+        let is_jj = plan.is_jj || change.exists(&format!("ws/{}/.jj", plan.workspace))?;
+        let head = plan.offered.head.filter(|_| !is_jj);
         let expected = plan.offered.branches.get(name).copied().or(head);
         if let Some(oid) = expected.filter(|oid| branch(name) != Some(*oid)) {
             change.put(&format!("{worktree}/HEAD"), file(&format!("{oid}\n")))?;

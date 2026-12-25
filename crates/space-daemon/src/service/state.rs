@@ -8,8 +8,10 @@ use super::{
 };
 use crate::{
     access::{AccessSource, Followed},
+    keep::Keeper,
     lease_marks::LeaseMarksFile,
     local_store::LocalStore,
+    snapshot_build::Subject,
 };
 use space_core::{
     access::KnownAccess,
@@ -188,6 +190,15 @@ impl SuspendedSpace {
 }
 
 impl AttachedSpace {
+    /// Keeps content before chunks leave the carry set of `workspace`.
+    pub(super) fn keeper(&self, workspace: &WorkspaceName) -> Keeper {
+        Keeper {
+            vfs: Arc::clone(&self.vfs),
+            subject: Subject::Workspace(workspace.clone()),
+            held: self.leases.keys().cloned().collect(),
+        }
+    }
+
     /// Rules by which stored records of this Space are judged.
     pub(super) fn authority<'a>(&'a self, subkeys: &'a AttachSubkeys) -> RecordAuthority<'a> {
         RecordAuthority {

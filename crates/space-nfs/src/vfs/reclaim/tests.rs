@@ -433,7 +433,7 @@ async fn only_the_first_edit_after_a_snapshot_is_signalled() {
     let dir = tempfile::tempdir().unwrap();
     let (vfs, _) = mount(dir.path());
     let signal = Arc::new(Notify::new());
-    vfs.signal_edits(Arc::clone(&signal));
+    vfs.signal_edits(Arc::clone(&signal), Arc::default());
     let ino = create(&vfs, "a", &[1; 10]).await;
     let first = vfs.edit_times(&dev(), false).unwrap();
     signal.notified().await;

@@ -25,7 +25,7 @@ use space_core::{
             WorkerRequest, WorkerResponse,
         },
         Blake3Digest, GrantRole, InodeEntry, InodePayload, IrohEndpointId, KeyId, LeaseMark,
-        LeaseMode, LocalStoreRecord, SliceKind, SpaceIpcErrorCode, SpaceIpcRequest,
+        LeaseMode, LocalStoreRecord, SharedSlice, SliceKind, SpaceIpcErrorCode, SpaceIpcRequest,
         SpaceIpcResponse, VcsMode, WorkspaceFlushState, WorkspaceLease, WorkspaceName,
     },
     packlet::{decode_full_packlet, PackletBuilder},
@@ -52,17 +52,23 @@ use std::{
 use tempfile::TempDir;
 
 mod access;
+mod artifacts;
 mod background;
 mod beside;
 mod claims;
 mod costs;
+mod endings;
 mod flush;
 mod gc;
 mod heartbeats;
 mod kept;
+mod names;
 mod narrow;
 mod orders;
+mod publishing;
 mod recover;
+mod recover_shared;
+mod shared;
 
 const HOUR: u64 = 3_600;
 const DAY: u64 = 24 * HOUR;
@@ -354,6 +360,7 @@ impl Lab {
             line: self.line(),
             daemon: None,
             beats_by_itself: false,
+            limited_to: Vec::new(),
         }
     }
 
@@ -756,6 +763,8 @@ struct Host {
     daemon: Option<RunningDaemon>,
     /// Whether the daemon checks its leases without being asked to.
     beats_by_itself: bool,
+    /// Workspaces that its grants name. If there are none, they are for everything.
+    limited_to: Vec<WorkspaceName>,
 }
 
 impl Host {
@@ -780,14 +789,15 @@ impl Host {
         assert_eq!(self.deliver_grant().await, SpaceIpcResponse::Ok);
     }
 
-    /// Attach the Space with a new grant for everything.
+    /// Attach the Space with a new grant.
     async fn deliver_grant(&self) -> SpaceIpcResponse {
         let ipc_version = IPC_VERSION_V1;
         let enroll = self.ipc(SpaceIpcRequest::EnrollInfo { ipc_version }).await;
         let now = self.lab.clock.now_unix();
         let (role, until) = (GrantRole::Writer, now + 400 * DAY);
         let auth = &self.lab.auth;
-        let attach = build_custom_attach_request(auth, &enroll, role, vec![], now, until);
+        let named = self.limited_to.clone();
+        let attach = build_custom_attach_request(auth, &enroll, role, named, now, until);
         self.ipc(attach).await
     }
 

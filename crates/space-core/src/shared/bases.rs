@@ -54,6 +54,17 @@ impl<K: Ord + Clone, V: Clone + PartialEq> Bases<K, V> {
         self.known.get(name) == value && !self.sent.contains_key(name)
     }
 
+    /// The values that this host last applied or published.
+    pub(super) const fn known(&self) -> &BTreeMap<K, V> {
+        &self.known
+    }
+
+    /// Whether the store holds just `value` for `name`, as far as this host knows.
+    #[must_use]
+    pub fn holds(&self, name: &K, value: &V) -> bool {
+        self.is_settled(name, Some(value))
+    }
+
     /// Names that have a base or may have one.
     pub fn names(&self) -> impl Iterator<Item = &K> {
         self.known.keys().chain(self.sent.keys())
@@ -146,7 +157,19 @@ pub struct RootPosition {
 }
 
 impl RootPosition {
-    fn check(&self) -> Result<()> {
+    /// Position of root `seq` in a history of which nothing else is known.
+    #[must_use]
+    pub const fn new(seq: u64, root_snapshot: Blake3Digest) -> Self {
+        Self {
+            seq,
+            root_snapshot,
+            repaired_seq: None,
+            previous: Vec::new(),
+        }
+    }
+
+    /// Check that `repaired_seq` and `previous` agree with `seq`.
+    pub fn check(&self) -> Result<()> {
         let first = self.repaired_seq.unwrap_or(1);
         let is_valid = (1..=self.seq).contains(&first)
             && self.previous.len() <= ROOT_HISTORY_MAX
@@ -248,11 +271,18 @@ impl<T: SharedBases> SliceBases<T> {
     /// Position of the root that follows the one admitted last, with `root_snapshot`.
     /// `replaced_seq` is given only when it replaces a missing or refused one: the highest `seq`
     /// among the refused root and this host's mark, or 0 if there is neither.
-    #[must_use]
-    pub fn next(&self, root_snapshot: Blake3Digest, replaced_seq: Option<u64>) -> RootPosition {
+    pub fn next(
+        &self,
+        root_snapshot: Blake3Digest,
+        replaced_seq: Option<u64>,
+    ) -> Result<RootPosition> {
         let last = self.root.as_ref();
         let last_seq = last.map_or(0, |root| root.seq);
-        let seq = last_seq.max(replaced_seq.unwrap_or(0)).saturating_add(1);
+        let highest = last_seq.max(replaced_seq.unwrap_or(0));
+        let seq = highest.checked_add(1);
+        let seq = seq.ok_or_else(|| SpaceError::Validation {
+            reason: "SliceRoot.seq overflow".into(),
+        })?;
         let (repaired_seq, previous) = match (last, replaced_seq) {
             (_, Some(_)) => (Some(seq), Vec::new()),
             (None, None) => (None, Vec::new()),
@@ -272,7 +302,7 @@ impl<T: SharedBases> SliceBases<T> {
         };
         assert!(seq > last_seq);
         assert!(root.check().is_ok());
-        root
+        Ok(root)
     }
 }
 
@@ -357,7 +387,7 @@ mod tests {
     #[test]
     fn a_new_root_continues_a_history_or_begins_one() {
         let mut slice = slice();
-        let next = slice.next(digest("six"), None);
+        let next = slice.next(digest("six"), None).unwrap();
         assert_eq!(next, root(6, "six", Some(2), &["five", "four"]));
         slice.sending(&next);
         assert!(!slice.admit(next).unwrap());
@@ -365,12 +395,15 @@ mod tests {
         slice.repair();
         assert_eq!(slice, Slice::default());
         assert_eq!(
-            slice.next(digest("six"), Some(5)),
+            slice.next(digest("six"), Some(5)).unwrap(),
             root(6, "six", Some(6), &[])
         );
-        assert_eq!(slice.next(digest("one"), None), root(1, "one", None, &[]));
+        assert_eq!(
+            slice.next(digest("one"), None).unwrap(),
+            root(1, "one", None, &[])
+        );
         for seq in 1..=ROOT_HISTORY_MAX + 2 {
-            let next = slice.next(digest(&seq.to_string()), None);
+            let next = slice.next(digest(&seq.to_string()), None).unwrap();
             assert_eq!(next.previous.len(), (seq - 1).min(ROOT_HISTORY_MAX));
             assert!(!slice.admit(next).unwrap());
         }
@@ -380,7 +413,7 @@ mod tests {
     fn a_later_root_tells_whether_a_publication_took_effect() {
         for (stored, base) in [("mine", Some(2)), ("other", Some(1))] {
             let mut slice = slice();
-            let mine = slice.next(digest("mine"), None);
+            let mine = slice.next(digest("mine"), None).unwrap();
             slice.sending(&mine);
             slice.bases.sending(mine.root_snapshot, &agreed(Some(2)));
             slice.admit(root(5, "five", Some(2), &["four"])).unwrap();
@@ -403,7 +436,7 @@ mod tests {
         for (stored, is_mine) in [("mine", true), ("other", false)] {
             let mut slice = slice();
             slice.repair();
-            let mine = slice.next(digest("mine"), Some(5));
+            let mine = slice.next(digest("mine"), Some(5)).unwrap();
             slice.sending(&mine);
             // The refused root had this value.
             let agreed = [("a".to_owned(), (Some(1), true))].into();
@@ -453,6 +486,7 @@ mod tests {
         bases.applied(&a, Some(&1));
         let settled = [None, Some(&1), Some(&2)].map(|value| bases.is_settled(&a, value));
         assert_eq!(settled, [false, true, false]);
+        assert_eq!([&1, &2].map(|value| bases.holds(&a, value)), [true, false]);
         let undecided = [(b.clone(), (Some(1), false))].into();
         bases.sending(digest("first"), &undecided);
         assert!(!bases.is_settled(&b, None) && bases.is_settled(&a, Some(&1)));
@@ -482,7 +516,7 @@ mod tests {
         ] {
             let mut slice = SliceBases::<Bases<String, usize>>::default();
             for value in 0..attempts {
-                let next = slice.next(digest(&value.to_string()), None);
+                let next = slice.next(digest(&value.to_string()), None).unwrap();
                 let agreed = [("a".into(), (Some(value), false))].into();
                 slice.sending(&next);
                 slice.bases.sending(next.root_snapshot, &agreed);

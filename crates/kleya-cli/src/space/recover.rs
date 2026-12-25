@@ -1,13 +1,15 @@
 //! `kleya space recover`: check the stored records of a Space, accept a copied bucket, and
-//! replace a lease that fails.
+//! replace a lease or the roots of the shared slices that fail.
+
+pub(super) mod shared;
 
 use super::{
     confirm_on_terminal, map_space_err, mint_worker_authority,
     owner::{overtaken, unexpected, CurrentAccess, Owner},
     parse_ws_name, utc,
 };
-use crate::output;
-use kleya_core::{ParsedConfig, Result};
+use crate::{clap_args::RecoverMark, output};
+use kleya_core::{Error, ParsedConfig, Result};
 use space_core::{
     crypto::{sign_space_manifest_with_copy, verify_space_manifest, SpaceDomainKeys},
     limits::{ACCESS_ATTEMPTS_MAX, RECOVER_FAILURES_MAX, RECOVER_LOST_FILES_MAX},
@@ -16,7 +18,7 @@ use space_core::{
             ConfirmedPlan, PlanSource, RecordFailure, RecordFailureReason, RecoverPlan,
             WorkerRequest, WorkerResponse,
         },
-        IrohEndpointId, LeaseMark, SpaceManifest, StoreCopyWindow, WorkspaceName,
+        IrohEndpointId, LeaseMark, NamedRootMark, SpaceManifest, StoreCopyWindow, WorkspaceName,
     },
 };
 use tokio_util::sync::CancellationToken;
@@ -191,6 +193,30 @@ async fn accept_copied(
     }
 }
 
+/// The value of `--mark` beside `--ws`.
+pub(super) fn lease_mark(given: &[RecoverMark]) -> Result<Option<LeaseMark>> {
+    match given {
+        [] => Ok(None),
+        [RecoverMark::Lease(mark)] => Ok(Some(*mark)),
+        _ => Err(Error::ConfigInvalid {
+            reason: "--ws takes one --mark, written EPOCH:UPDATED_AT:ROOT_SNAPSHOT".into(),
+        }),
+    }
+}
+
+/// The values of `--mark` beside `--shared`.
+pub(super) fn root_marks(given: &[RecoverMark]) -> Result<Vec<NamedRootMark>> {
+    let marks = given.iter().map(|mark| match mark {
+        RecoverMark::Root(mark) => Ok(*mark),
+        RecoverMark::Lease(_) => Err(Error::ConfigInvalid {
+            reason: "--shared takes --mark with a slice, written \
+                     SLICE:SEQ:UPDATED_AT:ROOT_SNAPSHOT"
+                .into(),
+        }),
+    });
+    marks.collect()
+}
+
 /// Options of `kleya space recover <name> --ws <ws>`.
 #[derive(Debug, Clone, Copy)]
 pub(super) struct LeaseOptions {
@@ -325,6 +351,18 @@ fn count_files(count: u64) -> String {
     format!("{count} {noun}")
 }
 
+/// Say how many files are lost `from` a snapshot, and name those that are `listed`.
+fn list_lost_files(total: u64, listed: &[String], from: &str) -> Vec<String> {
+    let verb = if total == 1 { "is" } else { "are" };
+    let mut lines = vec![format!("{} {verb} lost from {from}:", count_files(total))];
+    lines.extend(listed.iter().map(|path| format!("  {path}")));
+    let unlisted = total.saturating_sub(listed.len() as u64);
+    if unlisted > 0 {
+        lines.push(format!("  and {unlisted} more"));
+    }
+    lines
+}
+
 /// Why the lease fails, which files are lost, and the newer snapshot that the plan passes over.
 fn describe_findings(plan: &RecoverPlan) -> Vec<String> {
     let mut lines = vec![format!(
@@ -333,23 +371,13 @@ fn describe_findings(plan: &RecoverPlan) -> Vec<String> {
         plan.reason.as_str()
     )];
     if plan.lost_files_total > 0 {
-        let count = count_files(plan.lost_files_total);
-        let verb = if plan.lost_files_total == 1 {
-            "is"
-        } else {
-            "are"
-        };
         let (at, epoch) = (utc_minute(plan.lost_created_at), plan.lost_epoch);
-        lines.push(format!(
-            "{count} {verb} lost from its snapshot of {at} (epoch {}):",
-            epoch.unwrap_or_default()
+        let from = format!("its snapshot of {at} (epoch {})", epoch.unwrap_or_default());
+        lines.extend(list_lost_files(
+            plan.lost_files_total,
+            &plan.lost_files,
+            &from,
         ));
-        let listed = plan.lost_files.iter();
-        lines.extend(listed.map(|path| format!("  {path}")));
-        let unlisted = plan.lost_files_total - plan.lost_files.len() as u64;
-        if unlisted > 0 {
-            lines.push(format!("  and {unlisted} more"));
-        }
     }
     if let Some(newer) = &plan.newer {
         lines.push(format!(

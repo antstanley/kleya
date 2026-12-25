@@ -13,7 +13,7 @@ use space_core::{
 };
 use std::{
     collections::BTreeSet,
-    sync::{MutexGuard, PoisonError},
+    sync::{atomic::Ordering, MutexGuard, PoisonError},
 };
 
 /// Files of a workspace whose content is in no confirmed snapshot.
@@ -58,6 +58,12 @@ fn repo_mark(path: &str) -> Option<EditMark> {
     }
 }
 
+/// Whether a path is one of the repository that is no object, so that it can matter for refs.
+fn is_repository_state(rel_path: &str) -> bool {
+    let path = rel_path.strip_prefix("repo/").map(classify_repo_path);
+    path.is_some_and(|path| !matches!(path, RepoPath::GitObject(_) | RepoPath::GitPack { .. }))
+}
+
 impl SpaceVfs {
     pub(super) fn no_mutation(&self) -> Result<MutexGuard<'_, ()>> {
         self.meta_lock
@@ -65,7 +71,7 @@ impl SpaceVfs {
             .map_err(|_| SpaceError::Io(std::io::Error::other("meta_lock poisoned")))
     }
 
-    fn current_ignore(&self) -> SpaceIgnore {
+    pub(super) fn current_ignore(&self) -> SpaceIgnore {
         let ignore = self.ignore.read();
         ignore.unwrap_or_else(PoisonError::into_inner).clone()
     }
@@ -101,7 +107,19 @@ impl SpaceVfs {
         }
         tx.commit_unsynced()?;
         self.edit_clock.note(&marks);
+        if rel_paths
+            .iter()
+            .any(|path| is_repository_state(path.as_ref()))
+        {
+            self.repository_changes.fetch_add(1, Ordering::Release);
+        }
         Ok(())
+    }
+
+    /// Number of changes that clients have made to refs, worktrees and the rest of the repository
+    /// but its objects since the store was opened.
+    pub fn repository_changes(&self) -> u64 {
+        self.repository_changes.load(Ordering::Acquire)
     }
 
     /// Whether a mark is to be set at all. Git tidies the worktrees of workspaces that other hosts

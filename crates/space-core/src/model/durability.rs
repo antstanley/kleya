@@ -166,6 +166,8 @@ pub enum SharedPublicationScope {
     /// Below the name of the workspace whose snapshots have it.
     #[default]
     Contribution,
+    /// Where this host has them, because its grant is not limited to workspaces.
+    Shared,
 }
 
 /// What is known about the shared areas on this host.

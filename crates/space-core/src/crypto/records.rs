@@ -21,6 +21,7 @@ use crate::{
         SpaceManifest, SpaceName, StoreCopyWindow, VcsMode, WorkspaceLease, WorkspaceName,
     },
     record_time::RecordTime,
+    shared::RootPosition,
 };
 use base64::{engine::general_purpose::STANDARD as B64, Engine as _};
 use serde::{Deserialize, Serialize};
@@ -683,20 +684,20 @@ struct SliceRootBody<'a> {
     slice: SliceKind,
     seq: u64,
     root_snapshot: &'a Blake3Digest,
+    repaired_seq: Option<u64>,
+    previous: &'a [Blake3Digest],
     updated_at: u64,
     author_endpoint: &'a IrohEndpointId,
     signer_public_key: &'a HybridSigningPublicKey,
     grant: &'a Option<SpaceGrant>,
 }
 
-/// Sign a [`SliceRoot`] (`union-cas` or `coord`).
-#[allow(clippy::too_many_arguments)]
+/// Sign the [`SliceRoot`] of `slice` at `position`.
 pub fn sign_slice_root(
     signer: &HybridSigningKeyPair,
     space_id: SpaceId,
     slice: SliceKind,
-    seq: u64,
-    root_snapshot: Blake3Digest,
+    position: RootPosition,
     updated_at: u64,
     author_endpoint: IrohEndpointId,
     grant: Option<SpaceGrant>,
@@ -705,8 +706,10 @@ pub fn sign_slice_root(
     let payload = canonical_cbor(&SliceRootBody {
         space_id: &space_id,
         slice,
-        seq,
-        root_snapshot: &root_snapshot,
+        seq: position.seq,
+        root_snapshot: &position.root_snapshot,
+        repaired_seq: position.repaired_seq,
+        previous: &position.previous,
         updated_at,
         author_endpoint: &author_endpoint,
         signer_public_key: &signer_public_key,
@@ -716,8 +719,10 @@ pub fn sign_slice_root(
     let record = SliceRoot {
         space_id,
         slice,
-        seq,
-        root_snapshot,
+        seq: position.seq,
+        root_snapshot: position.root_snapshot,
+        repaired_seq: position.repaired_seq,
+        previous: position.previous,
         updated_at,
         author_endpoint,
         signer_public_key,
@@ -761,6 +766,8 @@ pub fn verify_slice_root(
         slice: record.slice,
         seq: record.seq,
         root_snapshot: &record.root_snapshot,
+        repaired_seq: record.repaired_seq,
+        previous: &record.previous,
         updated_at: record.updated_at,
         author_endpoint: &record.author_endpoint,
         signer_public_key: &record.signer_public_key,
@@ -780,7 +787,7 @@ pub fn verify_slice_root(
 struct OpHeadRecordBody<'a> {
     space_id: &'a SpaceId,
     op_id: &'a OpId,
-    workspace: &'a WorkspaceName,
+    workspace: Option<&'a WorkspaceName>,
     created_at: u64,
     signer_public_key: &'a HybridSigningPublicKey,
     grant: &'a Option<SpaceGrant>,
@@ -791,7 +798,7 @@ pub fn sign_op_head_record(
     signer: &HybridSigningKeyPair,
     space_id: SpaceId,
     op_id: OpId,
-    workspace: WorkspaceName,
+    workspace: Option<WorkspaceName>,
     created_at: u64,
     grant: Option<SpaceGrant>,
 ) -> Result<OpHeadRecord> {
@@ -799,7 +806,7 @@ pub fn sign_op_head_record(
     let payload = canonical_cbor(&OpHeadRecordBody {
         space_id: &space_id,
         op_id: &op_id,
-        workspace: &workspace,
+        workspace: workspace.as_ref(),
         created_at,
         signer_public_key: &signer_public_key,
         grant: &grant,
@@ -838,7 +845,7 @@ pub fn verify_op_head_record(
             signer_public_key: &record.signer_public_key,
             grant: record.grant.as_ref(),
             member: None,
-            scope: RecordScope::Workspace(&record.workspace),
+            scope: RecordScope::Shared,
             record_time: record.created_at,
             revoked: Some((access, time)),
         },
@@ -846,7 +853,7 @@ pub fn verify_op_head_record(
     let payload = canonical_cbor(&OpHeadRecordBody {
         space_id: &record.space_id,
         op_id: &record.op_id,
-        workspace: &record.workspace,
+        workspace: record.workspace.as_ref(),
         created_at: record.created_at,
         signer_public_key: &record.signer_public_key,
         grant: &record.grant,
@@ -974,6 +981,8 @@ struct SnapshotHeaderBody<'a> {
     parent_snapshot: &'a Option<Blake3Digest>,
     root_tree: &'a Blake3Digest,
     linked_tree: &'a Option<Blake3Digest>,
+    parts: &'a [Blake3Digest],
+    is_part: bool,
     created_at: u64,
     author_endpoint: &'a IrohEndpointId,
     signer_public_key: &'a HybridSigningPublicKey,
@@ -1008,6 +1017,27 @@ impl From<Blake3Digest> for SnapshotRoots {
     }
 }
 
+/// Everything that a snapshot holds.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SnapshotContent {
+    /// Its own directories.
+    pub roots: SnapshotRoots,
+    /// [`SnapshotHeader::parts`]
+    pub parts: Vec<Blake3Digest>,
+    /// [`SnapshotHeader::is_part`]
+    pub is_part: bool,
+}
+
+impl<T: Into<SnapshotRoots>> From<T> for SnapshotContent {
+    fn from(roots: T) -> Self {
+        Self {
+            roots: roots.into(),
+            parts: Vec::new(),
+            is_part: false,
+        }
+    }
+}
+
 /// Sign a [`SnapshotHeader`].
 #[allow(clippy::too_many_arguments)]
 pub fn sign_snapshot_header(
@@ -1018,15 +1048,20 @@ pub fn sign_snapshot_header(
     epoch: u64,
     seq: u64,
     parent_snapshot: Option<Blake3Digest>,
-    roots: impl Into<SnapshotRoots>,
+    content: impl Into<SnapshotContent>,
     created_at: u64,
     author_endpoint: IrohEndpointId,
     grant: Option<SpaceGrant>,
 ) -> Result<SnapshotHeader> {
+    let SnapshotContent {
+        roots,
+        parts,
+        is_part,
+    } = content.into();
     let SnapshotRoots {
         root_tree,
         linked_tree,
-    } = roots.into();
+    } = roots;
     let signer_public_key = signer.public_key().clone();
     let payload = canonical_cbor(&SnapshotHeaderBody {
         space_id: &space_id,
@@ -1037,6 +1072,8 @@ pub fn sign_snapshot_header(
         parent_snapshot: &parent_snapshot,
         root_tree: &root_tree,
         linked_tree: &linked_tree,
+        parts: &parts,
+        is_part,
         created_at,
         author_endpoint: &author_endpoint,
         signer_public_key: &signer_public_key,
@@ -1052,6 +1089,8 @@ pub fn sign_snapshot_header(
         parent_snapshot,
         root_tree,
         linked_tree,
+        parts,
+        is_part,
         created_at,
         author_endpoint,
         signer_public_key,
@@ -1090,24 +1129,6 @@ pub fn verify_snapshot_header(
         root_public_key,
         without_record,
     )
-}
-
-/// Verify the [`SnapshotHeader`] of `refs/git_refs.snap`, which is a stored record itself.
-pub fn verify_git_refs_header(
-    hdr: &SnapshotHeader,
-    expected_space_id: &SpaceId,
-    root_public_key: &HybridSigningPublicKey,
-    access: &Revocations,
-    time: &RecordTime,
-) -> Result<()> {
-    if hdr.slice != SliceKind::Coord {
-        return Err(SpaceError::Validation {
-            reason: "refs/git_refs.snap must hold a 'coord' snapshot".into(),
-        });
-    }
-    time.check_record(hdr.created_at)?;
-    let revoked = Some((access, time));
-    verify_header_authority(hdr, time.key(), expected_space_id, root_public_key, revoked)
 }
 
 fn verify_header_authority(
@@ -1149,6 +1170,8 @@ fn verify_header_authority(
         parent_snapshot: &hdr.parent_snapshot,
         root_tree: &hdr.root_tree,
         linked_tree: &hdr.linked_tree,
+        parts: &hdr.parts,
+        is_part: hdr.is_part,
         created_at: hdr.created_at,
         author_endpoint: &hdr.author_endpoint,
         signer_public_key: &hdr.signer_public_key,

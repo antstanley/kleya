@@ -1,11 +1,14 @@
 //! Asks Git and `jj` about the repository as a snapshot has captured it, and remembers the answers
 //! for the next one.
 
-use super::tools::{check_jj, JjState, RepoTools};
+use super::{
+    carried::Carried,
+    tools::{check_jj, JjState, RepoTools},
+};
 use space_core::{model::WorkspaceName, shared::Oid, Result, SpaceError};
 use std::{
     collections::{BTreeMap, BTreeSet},
-    sync::{Mutex, MutexGuard, PoisonError},
+    sync::{Arc, Mutex, MutexGuard, PoisonError},
 };
 
 /// What somebody on this host uses of the repository.
@@ -35,6 +38,8 @@ struct Answers {
     tips: Tips,
     /// What each workspace was at an operation. Operations never change.
     states: BTreeMap<WorkspaceName, BTreeMap<String, JjState>>,
+    /// What each workspace repeats of its last holder, by the epoch in which this host holds it.
+    carried: BTreeMap<WorkspaceName, (u64, Arc<Carried>)>,
 }
 
 /// What Git and `jj` have said since the daemon was started.
@@ -81,6 +86,21 @@ impl RepoReader {
         let mut answers = self.answers();
         answers.states.insert(workspace.clone(), states.clone());
         Ok(Ok(states))
+    }
+
+    /// What `workspace` repeats of its last holder since `epoch`, if it was read before.
+    pub fn carried(&self, workspace: &WorkspaceName, epoch: u64) -> Option<Arc<Carried>> {
+        let answers = self.answers();
+        let known = answers.carried.get(workspace);
+        known
+            .filter(|(of, _)| *of == epoch)
+            .map(|(_, carried)| Arc::clone(carried))
+    }
+
+    /// Remember what `workspace` repeats of its last holder since `epoch`.
+    pub fn note_carried(&self, workspace: &WorkspaceName, epoch: u64, carried: Arc<Carried>) {
+        let mut answers = self.answers();
+        answers.carried.insert(workspace.clone(), (epoch, carried));
     }
 
     /// Objects that `tips` lead to and the refs among earlier ones did not, or `None` if that is

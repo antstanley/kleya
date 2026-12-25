@@ -16,16 +16,15 @@ use crate::{
 };
 use base64::{engine::general_purpose::STANDARD as B64, Engine as _};
 use space_core::{
-    limits::{LOCAL_EXTENT_BYTES, SHARED_REFS_BYTES_MAX},
+    limits::{LOCAL_EXTENT_BYTES, MODE_MASK, SHARED_REFS_BYTES_MAX},
     model::{InodePayload, WorkspaceName},
     shared::Oid,
     Result, SpaceError,
 };
 use std::{
     collections::{BTreeMap, BTreeSet},
-    sync::PoisonError,
+    sync::{Arc, PoisonError},
 };
-use tracing::warn;
 
 /// Git writes its objects with this mode.
 const OBJECT_MODE: u32 = 0o444;
@@ -40,10 +39,26 @@ const TMP_PACK: &str = "tmp_pack_";
 pub struct SharedChange<'a> {
     vfs: &'a SpaceVfs,
     change: TreeChange<'a>,
-    /// Inodes that are gone.
-    removed: BTreeSet<u64>,
-    /// Whether one of them has another name, which may be anywhere.
-    keeps_names: bool,
+    /// Names that are gone or have changed, in order.
+    names: Vec<NameChange>,
+}
+
+/// Directory and name of an object.
+type Place = (u64, String);
+
+/// What has to be known of a name once the change is stored.
+enum NameChange {
+    Unlinked {
+        ino: u64,
+        place: Place,
+        /// Whether it was the last name.
+        is_gone: bool,
+    },
+    Moved {
+        ino: u64,
+        from: Place,
+        to: Place,
+    },
 }
 
 /// Whether a file or directory with a name of [`is_conflict_copy`] is at or above `path`.
@@ -72,6 +87,17 @@ fn not_a_directory(path: &str) -> SpaceError {
     SpaceError::Conflict {
         reason: format!("'{path}' is in a file"),
     }
+}
+
+fn not_shared(path: &str) -> SpaceError {
+    SpaceError::Validation {
+        reason: format!("'{path}' is not a path in a shared area"),
+    }
+}
+
+/// The directory of `path`, and the name in it.
+fn split(path: &str) -> Result<(&str, &str)> {
+    path.rsplit_once('/').ok_or_else(|| not_shared(path))
 }
 
 impl SharedChange<'_> {
@@ -116,6 +142,14 @@ impl SharedChange<'_> {
         let now_ns = self.change.now;
         self.change.tx.update_edits(|edits| {
             edits.take_over(workspace, now_ns);
+            true
+        })
+    }
+
+    /// Note that the last snapshot of `workspace` does not have what the next one has to.
+    pub fn mark_behind(&mut self, workspace: &WorkspaceName) -> Result<()> {
+        self.change.tx.update_edits(|edits| {
+            edits.set_behind(workspace, true);
             true
         })
     }
@@ -176,8 +210,7 @@ impl SharedChange<'_> {
                 continue;
             }
             for (name, ino) in self.change.tx.dirents(inode.ino)? {
-                let child = self.change.tx.inode(ino)?;
-                open.extend(child.map(|child| (child, format!("{path}/{name}"))));
+                open.push((self.change.stored_inode(ino)?, format!("{path}/{name}")));
             }
         }
         files.sort_unstable();
@@ -193,7 +226,79 @@ impl SharedChange<'_> {
             }
         }
         assert!(ino != ROOT_INO, "every path has a name");
-        self.change.tx.inode(ino)
+        self.change.stored_inode(ino).map(Some)
+    }
+
+    /// The object at `path`, if there is one.
+    pub fn inode(&self, path: &str) -> Result<Option<StoredInode>> {
+        self.find(path)
+    }
+
+    /// Names in the directory at `path`, or `None` if there is no directory.
+    pub fn entries(&self, path: &str) -> Result<Option<BTreeSet<String>>> {
+        let dir = self.find(path)?.filter(|dir| dir.ftype == FType3::Dir);
+        let names = dir.map(|dir| self.change.tx.dirents(dir.ino)).transpose()?;
+        Ok(names.map(|names| names.into_keys().collect()))
+    }
+
+    /// Give the object at `path` another mode.
+    pub fn set_mode(&mut self, path: &str, mode: u32) -> Result<()> {
+        let mut inode = self.known(path)?;
+        inode.mode = mode & MODE_MASK;
+        inode.ctime_ns = self.change.now.max(inode.ctime_ns.saturating_add(1));
+        self.change.tx.put_inode(&inode)
+    }
+
+    /// Give the file at `path` the mode and modification time that the store has for it.
+    pub fn set_attributes(&mut self, path: &str, mode: u32, mtime_ns: u64) -> Result<()> {
+        let mut inode = self.known(path)?;
+        inode.mode = mode & MODE_MASK;
+        inode.mtime_ns = mtime_ns;
+        inode.ctime_ns = self.change.now.max(inode.ctime_ns.saturating_add(1));
+        self.change.tx.put_inode(&inode)
+    }
+
+    /// Give the object at `from` the path `to`, at which there is nothing. The directories on the
+    /// way must be there.
+    pub fn rename(&mut self, from: &str, to: &str) -> Result<()> {
+        let inode = self.known(from)?;
+        let is_dir = u32::from(inode.ftype == FType3::Dir);
+        let is_below = to
+            .strip_prefix(from)
+            .is_some_and(|rest| rest.starts_with('/'));
+        if self.exists(to)? || is_below {
+            return Err(SpaceError::AlreadyExists { key: to.to_owned() });
+        }
+        let ((from_dir, from_name), (to_dir, to_name)) = (split(from)?, split(to)?);
+        if validate_entry_name(to_name).is_err() {
+            return Err(not_shared(to));
+        }
+        let mut parent = self.known(from_dir)?;
+        let mut entries = self.change.tx.dirents(parent.ino)?;
+        entries.remove(from_name);
+        parent.nlink = parent.nlink.saturating_sub(is_dir);
+        let from = (parent.ino, from_name.to_owned());
+        self.change.put_directory(parent, &entries)?;
+        let mut parent = self.known(to_dir)?;
+        if parent.ftype != FType3::Dir {
+            return Err(not_a_directory(to));
+        }
+        let mut entries = self.change.tx.dirents(parent.ino)?;
+        let before = entries.insert(to_name.to_owned(), inode.ino);
+        assert!(before.is_none() && parent.ino != inode.ino);
+        parent.nlink = parent.nlink.saturating_add(is_dir);
+        self.names.push(NameChange::Moved {
+            ino: inode.ino,
+            from,
+            to: (parent.ino, to_name.to_owned()),
+        });
+        self.change.put_directory(parent, &entries)
+    }
+
+    fn known(&self, path: &str) -> Result<StoredInode> {
+        self.find(path)?.ok_or_else(|| SpaceError::NotFound {
+            key: path.to_owned(),
+        })
     }
 
     /// Remove whatever has this path, and return whether there was something.
@@ -210,16 +315,19 @@ impl SharedChange<'_> {
         entries.remove(name);
         inode.nlink = inode.nlink.saturating_sub(1);
         if inode.ftype == FType3::Dir {
-            self.note_removed_below(inode.ino)?;
+            self.note_unlinked_below(inode.ino)?;
             self.change.tx.delete_contents(inode.ino, self.change.now)?;
             parent.nlink = parent.nlink.saturating_sub(1).max(2);
             inode.nlink = 0;
         }
+        self.names.push(NameChange::Unlinked {
+            ino: inode.ino,
+            place: (parent.ino, name.to_owned()),
+            is_gone: inode.nlink == 0,
+        });
         if inode.nlink == 0 {
-            self.removed.insert(inode.ino);
             self.change.tx.delete_inode(inode.ino)?;
         } else {
-            self.keeps_names = true;
             inode.ctime_ns = self.change.now;
             self.change.tx.put_inode(&inode)?;
         }
@@ -227,24 +335,65 @@ impl SharedChange<'_> {
         Ok(true)
     }
 
-    fn note_removed_below(&mut self, dir: u64) -> Result<()> {
+    fn note_unlinked_below(&mut self, dir: u64) -> Result<()> {
         let mut open = vec![dir];
+        let mut links: BTreeMap<u64, u32> = BTreeMap::new();
         while let Some(dir) = open.pop() {
-            for ino in self.change.tx.dirents(dir)?.into_values() {
-                let inode = self.change.tx.inode(ino)?;
-                let is_dir = inode
-                    .as_ref()
-                    .is_some_and(|inode| inode.ftype == FType3::Dir);
+            for (name, ino) in self.change.tx.dirents(dir)? {
+                let inode = self.change.stored_inode(ino)?;
+                let is_dir = inode.ftype == FType3::Dir;
                 if is_dir {
                     open.push(ino);
-                } else if inode.is_some_and(|inode| inode.nlink > 1) {
-                    self.keeps_names = true;
-                    continue;
                 }
-                self.removed.insert(ino);
+                let left = links.entry(ino).or_insert(inode.nlink);
+                *left = left.saturating_sub(1);
+                self.names.push(NameChange::Unlinked {
+                    ino,
+                    place: (dir, name),
+                    is_gone: is_dir || *left == 0,
+                });
             }
         }
         Ok(())
+    }
+
+    /// Have the file that the shared slices list at `path`: put `file` there if there is none, and
+    /// otherwise note that they hold the one that is there. Its content means the same, although
+    /// two compressed forms of one Git object can differ. Returns whether it is new here.
+    pub fn adopt(&mut self, path: &str, file: Staged) -> Result<bool> {
+        let Some(mut inode) = self.find(path)? else {
+            self.put(path, file.shared())?;
+            return Ok(true);
+        };
+        let Content::File {
+            size,
+            payload,
+            manifest,
+        } = file.content
+        else {
+            return Err(not_shared(path));
+        };
+        if inode.ftype != FType3::Reg {
+            return Err(not_a_directory(path));
+        }
+        let is_known = inode.contributed == Some(Contributed::Shared);
+        let is_same = inode.remote_payload.as_ref() == Some(&payload);
+        if is_known && (is_same || inode.has_extents) {
+            return Ok(false);
+        }
+        inode.contributed = Some(Contributed::Shared);
+        if inode.has_extents && !is_same {
+            // The bucket keeps other bytes than these, so these stay here.
+            inode.remote_payload = None;
+            inode.remote_manifest = None;
+        } else if !is_same {
+            // The snapshot that this content is from is about to give it up.
+            inode.size = size;
+            inode.remote_payload = Some(payload);
+            inode.remote_manifest = manifest.map(Arc::new);
+        }
+        self.change.tx.put_inode(&inode)?;
+        Ok(false)
     }
 
     /// Put `tree` at `path`, in place of whatever is there. Directories that are missing on the
@@ -269,9 +418,7 @@ impl SharedChange<'_> {
         let is_valid = names.iter().all(|name| validate_entry_name(name).is_ok());
         let split = names.split_last();
         let Some((name, dirs)) = split.filter(|(_, dirs)| is_valid && !dirs.is_empty()) else {
-            return Err(SpaceError::Validation {
-                reason: format!("'{path}' is not a path in a shared area"),
-            });
+            return Err(not_shared(path));
         };
         if self.obstacle(path)?.is_some() {
             return Err(not_a_directory(path));
@@ -286,6 +433,11 @@ impl SharedChange<'_> {
         assert!(before.is_none() && self.change.places.contains_key(&ino));
         parent.nlink = parent.nlink.saturating_add(u32::from(is_dir));
         self.change.put_directory(parent, &entries)
+    }
+
+    /// A value of the daemon, as it is in this change.
+    pub fn meta(&self, name: &str) -> Result<Option<Vec<u8>>> {
+        self.change.tx.meta(name)
     }
 
     /// Store a value of the daemon together with the change.
@@ -315,18 +467,12 @@ impl SpaceVfs {
         let mut shared = SharedChange {
             vfs: self,
             change: self.begin_change(1, Room::Free)?,
-            removed: BTreeSet::new(),
-            keeps_names: false,
+            names: Vec::new(),
         };
         let Some(result) = change(&mut shared)? else {
             return Ok(None);
         };
-        let SharedChange {
-            change,
-            removed,
-            keeps_names,
-            ..
-        } = shared;
+        let SharedChange { change, names, .. } = shared;
         let (tx, places) = (change.tx, change.places);
         let added: Vec<u64> = places.keys().copied().collect();
         self.note_places(places);
@@ -334,13 +480,23 @@ impl SpaceVfs {
             self.forget_places(added);
             return Err(err);
         }
-        self.forget_places(removed);
-        if keeps_names {
-            if let Err(error) = self.rebuild_parent_map() {
-                warn!(%error, "a file with several names may be known by one that is gone");
-            }
+        for name in names {
+            self.note_name(name);
         }
         Ok(Some(result))
+    }
+
+    fn note_name(&self, name: NameChange) {
+        match name {
+            NameChange::Unlinked {
+                ino,
+                place: (dir, name),
+                is_gone,
+            } => self.unlink_parent_ref(ino, dir, &name, is_gone),
+            NameChange::Moved { ino, from, to } => {
+                self.move_parent_ref(ino, (from.0, &from.1), (to.0, &to.1));
+            }
+        }
     }
 
     /// Add loose Git objects of other hosts, whose content has been checked against their names.
@@ -462,16 +618,40 @@ impl SpaceVfs {
         packs.unwrap_or_else(PoisonError::into_inner).contains(id)
     }
 
-    /// Note for files that other hosts have contributed whether this host needs them. Others are
-    /// left alone.
-    pub fn set_contributed(&self, inos: &[u64], state: Contributed) -> Result<()> {
+    /// Note that the shared slices hold these files as they were captured. Each is given with its
+    /// `content_ns` of then, and one that was changed since is left alone.
+    pub fn note_shared(&self, files: &[(u64, u64)]) -> Result<()> {
+        for batch in files.chunks(crate::limits::FLUSHED_BATCH_FILES) {
+            let _guard = self.lock_metadata();
+            let mut tx = self.store.begin(Room::Reserve)?;
+            for (ino, content_ns) in batch {
+                let inode = tx.inode(*ino)?;
+                let inode = inode.filter(|inode| inode.content_ns == *content_ns);
+                if let Some(mut inode) = inode {
+                    if inode.contributed != Some(Contributed::Shared) {
+                        inode.contributed = Some(Contributed::Shared);
+                        tx.put_inode(&inode)?;
+                    }
+                }
+            }
+            // Without it, the next publication compares the file with the root again.
+            tx.commit_unsynced()?;
+        }
+        self.store.catch_up()
+    }
+
+    /// Note where files are stored beside the snapshots of this host's workspaces, or that they
+    /// are not. Those that are gone are left out.
+    pub fn set_contributed(&self, inos: &[u64], state: Option<Contributed>) -> Result<()> {
         for batch in inos.chunks(crate::limits::FLUSHED_BATCH_FILES) {
             let _guard = self.lock_metadata();
             let mut tx = self.store.begin(Room::Reserve)?;
             for ino in batch {
                 if let Some(mut inode) = tx.inode(*ino)? {
-                    inode.contributed = Some(state);
-                    tx.put_inode(&inode)?;
+                    if inode.contributed != state {
+                        inode.contributed = state;
+                        tx.put_inode(&inode)?;
+                    }
                 }
             }
             tx.commit_unsynced()?;

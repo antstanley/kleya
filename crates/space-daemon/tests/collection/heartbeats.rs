@@ -9,7 +9,7 @@ use space_core::{
     },
     model::{WorkspaceDurability, WorkspaceLeaseState},
 };
-use space_nfs::proto::NfsStat3;
+use space_nfs::{proto::NfsStat3, NameAt, NameCall};
 use std::sync::atomic::{AtomicBool, Ordering};
 use tokio::{
     sync::{oneshot, Notify},
@@ -739,13 +739,21 @@ async fn claims_fail_while_the_store_cannot_be_reached() {
     assert!(!is_online(&host).await);
     let vfs = host.daemon().daemon().vfs().await.unwrap();
     let shared = vfs.lookup_rel_path("shared").unwrap().unwrap();
-    let claim = || vfs.create(shared, "claim", CreateHow3::Exclusive([1; 8]));
-    assert!(claim().await.is_err());
+    let claim = || async {
+        let at = NameAt {
+            dir: shared,
+            name: "claim".into(),
+        };
+        let how = CreateHow3::Exclusive([1; 8]);
+        let reply = vfs.change_names(NameCall::Create { at, how }).await;
+        reply.refusal()
+    };
+    assert_eq!(claim().await, Some(NfsStat3::Io));
     host.line.clear();
     lab.clock.advance(BEAT);
     assert_eq!(host.heartbeat().await, 1);
     assert!(is_online(&host).await);
-    claim().await.unwrap();
+    assert_eq!(claim().await, None);
     drop(vfs);
     host.stop().await;
 }

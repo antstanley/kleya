@@ -259,6 +259,7 @@ impl SpaceDaemon {
     /// Drop the store access, credentials and content that other parts of the daemon hold.
     fn forget_shared_keys(&self) {
         self.claims.set_source(None);
+        self.names.set_source(None);
         self.access.set_source(None);
         self.peers.set_source(None);
         self.hydrator.set_s3(None);
@@ -293,9 +294,9 @@ impl SpaceDaemon {
                 |workspace: &WorkspaceName| is_stored(local, workspace).unwrap_or(false);
             suspended.settled.retain(is_settled);
             let (leases, fenced) = (&suspended.leases, &suspended.fenced);
-            let applied = self.contributions.report().clone();
-            let settled = &suspended.settled;
-            let read = Durability::read(&vfs, (leases, settled), fenced, &applied, |_, _| {
+            let reports = self.shared_reports();
+            let held = (leases, &suspended.settled);
+            let read = Durability::read(&vfs, held, fenced, &reports, |_, _| {
                 WorkspaceFlushState::Suspended
             });
             suspended.durability = logged(read);
@@ -447,7 +448,7 @@ impl SpaceDaemon {
         revoked: Option<RevokedServer>,
     ) -> Result<Option<Durability>> {
         assert!(attached.nfs.is_none());
-        let durability = match attached.durability(&BTreeSet::new(), &self.contributions.report()) {
+        let durability = match attached.durability(&BTreeSet::new(), &self.shared_reports()) {
             Err(err) if !teardown.accepts_unflushed() => return Err(err),
             read => logged(read),
         };
@@ -505,6 +506,7 @@ impl SpaceDaemon {
         if !force {
             attached.nfs = Some(server);
             self.contributions.begin_mount();
+            self.publications.ask();
             return Err(err);
         }
         warn!(error = %err, "forcing the unmount");
@@ -608,16 +610,18 @@ impl SpaceDaemon {
         noted.first().map(ToString::to_string)
     }
 
-    /// Steps 3 and 4: flush every leased workspace, then release what is confirmed.
+    /// Steps 3 and 4: publish shared data, flush every leased workspace, then release what is
+    /// confirmed.
     ///
     /// Returns the first error. Unless the teardown `goes_on`, an error in step 3 leaves out
     /// step 4.
     async fn store_and_release(&self, goes_on: bool) -> Result<()> {
         // The note that says so may be deleted with the local store.
-        self.claims.settle().await;
+        tokio::join!(self.claims.settle(), self.names.settle());
         if let Err(err) = self.leave_left_out().await {
             warn!(error = %err, "workspaces that the grant does not permit are not given up");
         }
+        let mut published = self.publish_all_shared().await;
         let (mut first_error, workspaces) = {
             let mut state = self.state.lock().await;
             let SpaceState::Attached(attached) = &mut state.space else {
@@ -643,6 +647,14 @@ impl SpaceDaemon {
                     first_error.get_or_insert(err);
                 }
             }
+        }
+        if published.is_ok() {
+            // Operations of `jj` follow the workspaces.
+            published = self.publish_all_shared().await;
+        }
+        if let Err(err) = published {
+            warn!(error = %err, "the shared data is not published");
+            first_error.get_or_insert(err);
         }
         if let Some(err) = first_error.take_if(|_| !goes_on) {
             return Err(err);

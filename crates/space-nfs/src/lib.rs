@@ -21,6 +21,7 @@ pub mod inode_locks;
 pub mod limits;
 mod listener;
 pub mod mount;
+pub mod names;
 pub mod peer;
 pub mod proto;
 mod readahead;
@@ -50,11 +51,12 @@ pub use mount::{
     macos_mount_args, mount_space, prepare_mountpoint, unmount_space, MountRequest, OwnMount,
     StuckMount,
 };
+pub use names::{CheckedCall, Decided, NameAt, NameCall, NamePaths, NameReply, NameStore};
 pub use server::{NfsServer, NfsServerHandle};
 pub use storage::{EncryptedLocalStore, Room, StoreTx, SyncStats};
 pub use tasks::beside_tasks;
 pub use vfs::{
-    Capture, EditTimes, FlushedFile, HeldFile, Kept, NewObject, Reclaimed, RemoteFile,
+    Capture, Carrier, EditTimes, FlushedFile, HeldFile, Kept, NewObject, Reclaimed, RemoteFile,
     SharedChange, SpaceVfs, Staged, UnflushedContent,
 };
 pub use volume::{is_out_of_space, VolumeSpace};

@@ -81,7 +81,42 @@ fn a_change_of_one_side_stands_without_a_copy() {
 }
 
 #[test]
-fn a_deletion_never_wins_over_a_change() {
+fn a_deletion_wins_over_another_time_or_mode() {
+    let base = tree(&[("a", "1"), ("d/", ""), ("d/b", "1")]);
+    let mut local = base.clone();
+    local.insert("a".into(), file_at("1", 9));
+    local.insert("d".into(), SharedEntry::Dir { mode: 0o700 });
+    assert_eq!(merge(&base, &local, &Tree::new()).stored, Tree::new());
+    // The directory stays for what is new in it.
+    local.insert("d/new".into(), file_at("2", 9));
+    let merged = merge(&base, &local, &Tree::new());
+    let left: Vec<&String> = merged.stored.keys().collect();
+    assert_eq!(left, ["d", "d/new"]);
+}
+
+#[test]
+fn a_file_in_place_of_a_directory_leaves_it_to_new_files() {
+    let base = tree(&[("d/", ""), ("d/a", "1")]);
+    let local = tree(&[("d", "2")]);
+    let stored = tree(&[("d/", ""), ("d/a", "1"), ("d/b", "3")]);
+    let merged = merge(&base, &local, &stored);
+    let copy = format!("d{COPY}");
+    let expected = tree(&[("d/", ""), ("d/b", "3"), (&copy, "2")]);
+    assert_eq!(merged.stored, expected);
+    assert_eq!(copies(&merged), [("d", copy.as_str())]);
+}
+
+#[test]
+fn a_directory_with_files_gets_another_mode() {
+    let base = tree(&[("d/", ""), ("d/a", "1")]);
+    let mut local = base.clone();
+    local.insert("d".into(), SharedEntry::Dir { mode: 0o700 });
+    assert_eq!(merge(&base, &local, &base).stored, local);
+    assert_eq!(merge(&base, &base, &local).stored, local);
+}
+
+#[test]
+fn a_deletion_never_wins_over_new_content() {
     let (base, changed) = (tree(&[("a", "1")]), tree(&[("a", "2")]));
     for merged in [
         merge(&base, &changed, &Tree::new()),

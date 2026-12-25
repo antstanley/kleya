@@ -25,9 +25,13 @@ examine_globs = [
     "crates/space-core/src/model/durability.rs",
     "crates/space-core/src/model/hydration.rs",
     "crates/space-core/src/model/lease_mark.rs",
+    "crates/space-core/src/model/root_mark.rs",
+    "crates/space-core/src/model/root_repair.rs",
+    "crates/space-core/src/op_heads.rs",
     "crates/space-core/src/progress.rs",
     "crates/space-core/src/record_time.rs",
     "crates/space-core/src/shared/*.rs",
+    "crates/space-core/src/slice_roots.rs",
     "crates/space-daemon/src/flush_pace.rs",
     "crates/space-daemon/src/claims/board.rs",
     "crates/space-daemon/src/gc/claims.rs",
@@ -47,6 +51,7 @@ examine_globs = [
     "crates/space-nfs/src/storage/edits.rs",
     "crates/space-nfs/src/vfs/artifacts.rs",
     "crates/space-nfs/src/vfs/contributed.rs",
+    "crates/space-nfs/src/vfs/names.rs",
     "crates/space-nfs/src/volume.rs",
 ]
 

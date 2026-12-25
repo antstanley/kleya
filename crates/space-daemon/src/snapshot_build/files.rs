@@ -5,6 +5,7 @@
 
 use super::{
     stopped,
+    store::Subject,
     tree::{FileRead, FileSource, FileToRead},
 };
 use space_core::{
@@ -12,9 +13,9 @@ use space_core::{
     crypto::SpaceDomainKeys,
     limits::{CHUNK_MAX_BYTES, MODE_MASK, PACKLET_TARGET_BYTES, SINGLE_CHUNK_BYTES_MAX},
     merkle::{build_file_entry, hash_manifest},
-    model::{Blake3Digest, ChunkRef, InodePayload, WorkspaceName},
+    model::{Blake3Digest, ChunkRef, InodePayload},
     packlet::{EncodedPacklet, PackletBuilder},
-    Result, SpaceError,
+    Result,
 };
 use space_nfs::{
     storage::{ExtentPin, StoredInode},
@@ -38,7 +39,7 @@ type Stored = (InodePayload, Option<Arc<Vec<ChunkRef>>>);
 /// Everything that the thread needs. The keys are gone when it ends.
 pub(super) struct FileReader {
     pub(super) vfs: Arc<SpaceVfs>,
-    pub(super) workspace: WorkspaceName,
+    pub(super) subject: Subject,
     pub(super) keys: Arc<SpaceDomainKeys>,
     pub(super) pin: Arc<ExtentPin>,
     /// Digests that need no upload, because the snapshot may name them as they are.
@@ -87,12 +88,11 @@ impl FileReader {
             Some(held) => self.read_extents(&held.inode, &held.extents)?,
             None => None,
         };
-        read.ok_or_else(|| SpaceError::FlushIncomplete {
-            workspace: self.workspace.clone(),
-            reason: format!(
+        read.ok_or_else(|| {
+            self.subject.incomplete(format!(
                 "'{}' was replaced while the volume was full; the flush is repeated",
                 file.path
-            ),
+            ))
         })
     }
 

@@ -127,7 +127,7 @@ kleya launch [--name <NAME>] [--instance-type <TYPE>] [--market spot|on-demand]
 | `--remote-job <FILE>` | Unset | Run a `RemoteJob` JSON document (<= 64 KiB; optional script <= 1 MiB) after `--machine` |
 | `--space <SPACE>` | Unset | Attach a configured Space to the launched Node in a single pass (also enables `"spaces"` on first boot) |
 | `--ws <WS>` | `main` (requires `--space`) | Workspace to attach inside `--space`. The Node can change no other |
-| `--shared-write` | Off (requires `--space`) | Do not limit the Node to one workspace, but give it access to [the whole Space](spaces.md#what-a-node-may-change) |
+| `--shared-write` | Off (requires `--space`) | Do not limit the Node to one workspace, but let it change [the whole Space](spaces.md#what-a-node-may-change), including the branches, artifacts and `shared/` of all hosts |
 | `--lease-mode <MODE>` | `strict` (requires `--space`) | Offline lease mode for the attached Space workspace: `strict` or `optimistic` |
 | `--site <LABEL>` | Unset (requires `--space`) | Site of the Node for [rules about sources](spaces.md#choosing-sources-yourself) |
 
@@ -161,7 +161,7 @@ Asks on stderr, unmounts the Spaces on the Node, terminates it through the compu
 | `--yes` | Off | Do not ask whether to terminate this Node |
 | `--discard-unflushed` | Off | Terminate even if edits on the Node may not be stored |
 
-Commits and artifacts are stored with the workspaces that the Node holds. What [stays on the Node](spaces.md#what-stays-on-a-host), such as stashes, tags and the files in `shared/` outside `shared/claims/`, is lost. `kleya` names it on stderr and goes on.
+Commits and artifacts are stored as well. What [stays on the Node](spaces.md#what-stays-on-a-host), such as stashes, is lost. `kleya` names it on stderr and goes on.
 
 If a Space does not confirm within 35 seconds that its edits are stored, `kleya` names it with the reason and asks a second time, also with `--yes`. This includes a Space whose daemon crashed or was restarted with unstored edits: attach it again, and then unmount it. It also includes a Space with edits in [quarantine](spaces.md#epoch-fencing-exitcode75--wsquarantine), which only the Node can show: copy what you need first. A Node that is offline or revoked cannot confirm anything, so every Space configured on this host is then named. No answer within 60 seconds means no.
 
@@ -233,7 +233,7 @@ Supervises a coding harness on a Node until it exits or disconnects. Returns the
 | `--pty` | Off (pipe mode, zstd) | Allocate a remote PTY with merged output, raw local terminal, and SIGWINCH resize (requires local TTY) |
 | `--space <SPACE>` | Unset | Attach `<SPACE>` before starting the harness. If the Node has a live grant that allows what you ask for, it keeps it, and stderr says what it allows and when it ends. Otherwise it gets a new one for 24 hours. A workspace that the Node holds keeps its lease mode; any other is `strict`. The program is not stopped if the [workspace is lost](spaces.md#programs-in-a-workspace-that-was-lost) |
 | `--ws <WS>` | `main` (requires `--space`) | Workspace to attach inside `--space`. A new grant lets the Node change no other |
-| `--shared-write` | Off (requires `--space`) | Do not limit the Node to one workspace, but give it access to [the whole Space](spaces.md#what-a-node-may-change) |
+| `--shared-write` | Off (requires `--space`) | Do not limit the Node to one workspace, but let it change [the whole Space](spaces.md#what-a-node-may-change), including the branches, artifacts and `shared/` of all hosts |
 | `--site <LABEL>` | Unset (requires `--space`) | Site of the Node for [rules about sources](spaces.md#choosing-sources-yourself) |
 
 ### `kleya node terminal`
@@ -421,15 +421,15 @@ One line for each workspace has its `state`, `unflushed_files`, `unflushed_bytes
 
 A `pending` workspace with no unflushed files has only deletions, renames or changed modes. `unpublished=` lists the directories with data that only this host can show: `repo/`, `artifacts/`, `shared/` or `ws/.quarantine/`. `store=retained` means that the Space is not attached and its local store is kept, and `unflushed_edits=possible` that this may have edits that are stored nowhere else or are in quarantine.
 
-If there is something to say about `repo/` and `artifacts/`, a line starting with `shared` follows:
+If there is something to say about `repo/`, `artifacts/` and `shared/`, a line starting with `shared` follows:
 
 | Field | Meaning |
 |---|---|
-| `state` | `clean`, `pending`, `publishing` or `failing`: whether [commits and artifacts](spaces.md#commits-of-other-hosts) wait to be stored with a workspace |
+| `state` | `clean`, `pending`, `publishing` or `failing`: whether [shared data](spaces.md#branches-that-all-hosts-share) waits to be stored, or on a host limited to workspaces its [commits and artifacts](spaces.md#commits-of-other-hosts) |
 | `last_published`, `last_applied` | When this host last stored its own, and last had everything of the others |
-| `diverged_refs`, `conflict_paths` | Copies of branches and artifacts that differed when a workspace came to this host. Delete them once you have merged them |
+| `diverged_refs`, `conflict_paths` | Copies of branches and files that this host and another one had changed differently. A copy of a branch disappears once you have merged it. Delete the others when you no longer need them |
 | `local_only` | What stays on this host, such as `refs/tags/v1`, `config remote.origin.url` or `artifacts/report.txt`, if that file was not renamed into place |
-| `last_error` | Why something is not stored, or a contribution of another host not shown |
+| `last_error` | Why something is not stored, or shared data or a contribution of another host not shown |
 
 If the daemon runs, a line for each connected host and for S3 shows how file contents are read from it: `source`, `site`, `strategy`, `inflight`, `hits`, `misses`, `failures`, `hedge_wins`, and `p50_ms` and `p95_ms` once 8 recent requests have been measured. The last line has the `site` of this host, `policy_blocked_reads`, and the use, limit, evictions and uncached chunks of the chunk cache.
 
@@ -465,7 +465,7 @@ The new grant replaces the one that the Node has, with the options you give this
 |---|---|---|
 | `--node <NODE>` | Required | Paired Node name or host ID |
 | `--ws <WS>` | Required without `--shared-write` | Workspace that the Node may change. Repeat it for each one, up to 64. The first one is attached; with `--shared-write`, give at most one |
-| `--shared-write` | Off | Do not limit the Node to workspaces that you name, but give it access to [the whole Space](spaces.md#what-a-node-may-change) |
+| `--shared-write` | Off | Do not limit the Node to workspaces that you name, but let it change [the whole Space](spaces.md#what-a-node-may-change), including the branches, artifacts and `shared/` of all hosts |
 | `--mountpoint <PATH>` | Unset (headless VFS/mesh attach) | Target directory on the remote Node to mount via loopback NFSv3 (e.g. `/home/ec2-user/space/<NAME>`) |
 | `--lease-mode <MODE>` | `strict` | [Offline lease mode](spaces.md#lease-heartbeats-and-offline-modes): `strict` or `optimistic` |
 | `--grant-ttl-hours <HOURS>` | `24` (clamped `1..=720`) | Grant validity window in hours |
@@ -560,6 +560,7 @@ If a stored record, snapshot or packlet header cannot be read or accepted, `gc` 
 
 ```text
 kleya space recover <NAME> [--copied | --ws <WS> [--mark <EPOCH:UPDATED_AT:ROOT_SNAPSHOT>] [--accept-loss]
+                           | --shared [--mark <SLICE:SEQ:UPDATED_AT:ROOT_SNAPSHOT>]... [--accept-loss]
                            | --lost-record [--dry-run] [--revoked <ENDPOINT_ID>@<TIME>]... [--keep <ENDPOINT_ID>]...]
 ```
 
@@ -570,8 +571,9 @@ Checks every signed record in the bucket via `kleya-spaced worker` and that the 
 | *(none)* | Check only. Prints the object key and reason (`time`, `multipart`, `grant`, `invalid`, `rolled-back`, `incomplete` or `revoked`) of each failing record, up to 1,000, and the total |
 | `--copied` | Accept the storage times of a bucket whose objects were copied from another one |
 | `--ws <WS>` | Publish a new lease for a workspace whose stored lease is missing or refused, or names a snapshot that is incomplete. Restores a complete snapshot, and says so if a newer complete one exists |
-| `--mark <MARK>` | Newest lease known to the host that refused the stored one. Copy it from that host's message. The form is `<epoch>:<updated_at>:<root_snapshot>`: two decimal numbers and 64 lowercase hexadecimal characters. The question also prints one for a newer complete snapshot; answer no and add it as printed to use that snapshot. Requires `--ws` |
-| `--accept-loss` | Restore the marked or current snapshot, or else the newest that can be read, without the files it has lost. If none can be read, the workspace becomes empty. Still asks first. Requires `--ws` |
+| `--shared` | Publish new records for the shared branches, commits, artifacts and files, if the stored ones are missing or refused, or name data that is incomplete. Mount a host that still has the data first: it repairs them by itself. See [Repairing shared data](spaces.md#repairing-shared-data) |
+| `--mark <MARK>` | Newest lease known to the host that refused the stored one. Copy it from that host's message. The form is `<epoch>:<updated_at>:<root_snapshot>`: two decimal numbers and 64 lowercase hexadecimal characters. The question also prints one for a newer complete snapshot; answer no and add it as printed to use that snapshot. With `--shared`, `union-cas:` or `coord:` comes first, and the flag can be given once for each. Requires `--ws` or `--shared` |
+| `--accept-loss` | Restore the marked or current snapshot, or else the newest that can be read, without the files it has lost. If none can be read, the workspace or the shared data becomes empty. Still asks first. Requires `--ws` or `--shared` |
 | `--lost-record` | Replace an access record that the bucket and every machine and host have lost. **Ends the access of every host** until you attach it again. Asks first and has no `--yes`. See [A lost access record](spaces.md#a-lost-access-record) |
 | `--dry-run` | Only show what is lost, who wrote each workspace last, and which hosts you have to decide about. Requires `--lost-record` |
 | `--revoked <ENDPOINT_ID>@<TIME>` | A host that you had revoked, and when, in Unix seconds or as `2026-12-23T08:00:00Z`. What it stored later does not count. Repeat it for each host, up to 63. Requires `--lost-record` |
@@ -580,13 +582,13 @@ Checks every signed record in the bucket via `kleya-spaced worker` and that the 
 | Exit code | Meaning |
 |---|---|
 | `0` | Every record passes, the repair was made, or there was nothing to repair |
-| `1` | Failing records remain (without a flag, or with `--copied`), or no complete snapshot of the workspace is left (`--ws`). With `--lost-record`: a record is lost (`--dry-run`), only objects with unknown keys were found, or the new record is in force and stderr names what is left |
+| `1` | Failing records remain (without a flag, or with `--copied`), or no complete snapshot is left (`--ws`, `--shared`). With `--lost-record`: a record is lost (`--dry-run`), only objects with unknown keys were found, or the new record is in force and stderr names what is left |
 | `2` | Invalid arguments, no manifest in the bucket, or neither a mark nor an acceptable lease for the workspace. With `--lost-record`: also a host that you have not decided about, a time that is not before the search, or more than 1,024 unknown keys. For those, delete the objects on the `unopened` lines and repeat the command |
 | `10` | A repair was declined, or there is no terminal to ask on |
 | `74` | The store failed, or the bucket changed while the question was open. With `--lost-record`: also if it is not known whether the new record is in force, which the message says. Run the command again |
 | `130` | `--lost-record` was interrupted before anything was changed. Ctrl-C while the new record is being stored does not stop that; the command then exits `1`, or `74` if the result is not known |
 
-The check reads two small ranges of every packlet and no file content: about 262,000 requests for 1 TiB. `--ws` does this up to three times. The next `kleya space gc` may delete the snapshot that a repair replaced.
+The check reads two small ranges of every packlet and no file content: about 262,000 requests for 1 TiB. `--ws` and `--shared` do this up to three times. The next `kleya space gc` may delete the snapshot that a repair replaced.
 
 ### `kleya space members`
 

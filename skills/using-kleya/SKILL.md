@@ -111,7 +111,7 @@ kleya terminate <handle>   # interactive confirm on stderr; unmounts its Spaces 
 
 Exit `10` from `kleya terminate --yes` means that the Node still runs and that edits in the Spaces named on stderr may not be stored. Report those Spaces and the reasons. **Never add `--discard-unflushed` unless the user accepts the loss of those edits in this turn.**
 
-Commits made in a Space reach the other hosts by themselves, usually within a minute: read them at `space/<ws>/<branch>` or `space/<ws>/head` (`git log space/agent-1/head`; with `jj`, first run `jj git import`), and merge them like any branch. A host shares its commits only while it holds a workspace, and never moves a branch of another host. Tags, stashes, Git settings and `shared/`, except `shared/claims/`, stay on the host that made them. A file in `artifacts/` is shared once it is renamed into place: write `artifacts/.x.tmp`, then `mv` it. Before terminating a Node, run `kleya space ws flush` and check the `shared` line of `kleya space status`. `kleya terminate` names what would be lost but does not stop for it.
+Commits made in a Space reach the other hosts by themselves, usually within a minute. A host with access to the whole Space (the user's own machine, or a Node attached with `--shared-write`) shares its branches, tags, artifacts and `shared/`: a branch moves on every host. If two hosts changed it, the second value is at `space-diverged/<branch>-<host>`; merge it into the branch (with `jj`, run `jj git import` first). If the branch is checked out here, the new value is at `space-shared/<branch>`. The work of a host limited to workspaces with `--ws` appears beside your branches: read it at `space/<ws>/<branch>` or `space/<ws>/head` (`git log space/agent-1/head`; with `jj`, first run `jj git import`), and merge them like any branch. Such a host shares its commits only while it holds a workspace, never moves a branch of another host, keeps its tags to itself and can only read `shared/`, except for claims. Stashes and Git settings stay on every host. A file in `artifacts/` is shared once it is renamed into place: write `artifacts/.x.tmp`, then `mv` it. Before terminating a Node, run `kleya space ws flush` and check the `shared` line of `kleya space status`. `kleya terminate` names what would be lost but does not stop for it.
 
 ## Space workflows
 
@@ -130,7 +130,8 @@ kleya space ws release work agent-1
 # Attach and mount a Space on a paired remote Node (mints a bounded SpaceGrant + ML-KEM-768 subkeys)
 kleya space attach work --node dev --mountpoint /home/ec2-user/space/work --ws agent-1 --grant-ttl-hours 24
 # A Node can change only the workspaces named with --ws (repeat it for more). --shared-write lets it change the
-# whole Space: use it only if the user asks for it. Every attach replaces the last grant, so repeat all options
+# whole Space, with the branches, artifacts and shared/ of all hosts: use it only if the user asks for it.
+# Every attach replaces the last grant, so repeat all options
 kleya space attach work --node dev --ws agent-1 --ws agent-2
 kleya space members work     # what each host may change
 
@@ -157,6 +158,9 @@ kleya space verify-commit work HEAD --json
 (set -o noclobber; echo agent-1 > ~/space/work/shared/claims/issue-42)
 rm ~/space/work/shared/claims/issue-42   # when it is done or given up
 
+# Hand a file over to agents on other hosts: complete once it has its name (not for hosts limited with --ws)
+mv ~/space/work/shared/result.tmp ~/space/work/shared/result
+
 # Reclaim S3 objects that nothing has referenced for 24 hours, and cleanly unmount
 kleya space gc work --dry-run
 kleya space unmount work
@@ -175,7 +179,7 @@ kleya space revoke work --node dev
 kleya space rotate-keys work
 ```
 
-**Ask the user before `kleya space recover --copied` or `--ws`.** Both are repairs signed with the root key, and both need a terminal. Pass `--mark` exactly as a message prints it, and never write one yourself. If the question names a newer complete snapshot, show it to the user and let them choose. Never pass `--accept-loss` unless the user has seen the list of lost files and asked for it.
+**Ask the user before `kleya space recover --copied`, `--ws` or `--shared`.** They are repairs signed with the root key, and need a terminal. Before `--shared`, suggest to mount the Space on a host that still has the data: it repairs shared branches, artifacts and files by itself. Pass `--mark` exactly as a message prints it, and never write one yourself. If the question names a newer complete snapshot, show it to the user and let them choose. Never pass `--accept-loss` unless the user has seen the list of lost files and asked for it.
 
 **Ask the user before `kleya space revoke` or `kleya space rotate-keys`, and add `--yes` only after they agreed in this turn.** `revoke` ends a host's work in that Space: edits it has not stored are lost to others. You may run `kleya space members` at any time.
 

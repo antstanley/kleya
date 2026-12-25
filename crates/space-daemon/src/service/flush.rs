@@ -14,12 +14,17 @@ use super::{
 };
 use crate::{
     attestations::upload_journal,
-    contributions::{bases_name, tools::RepoTools, Unrestored},
+    contributions::{
+        bases_name,
+        carried::{carried_name, is_carried},
+        tools::RepoTools,
+        Unrestored,
+    },
     lease_marks::LeaseMarksFile,
     limits::{CONTRIBUTION_TOOL_TIMEOUT, LEASE_UPDATE_TIMEOUT},
     snapshot_build::{
-        store_snapshot, Contribution, LinkedJob, LinkedSource, SnapshotJob, StoredTree,
-        UploadProgress,
+        store_snapshot, Contribution, LinkedJob, LinkedSource, SnapshotJob, StoredTree, Subject,
+        UploadProgress, Uploader,
     },
     snapshot_sync::empty_workspace_digest,
 };
@@ -91,6 +96,8 @@ pub(super) struct FlushJob {
     /// Whether the workspace carries the shared areas, and whether it is the one that has to.
     carries_areas: bool,
     is_contributor: bool,
+    /// Whether the snapshots repeat what the last holder contributed.
+    is_carried: bool,
     attestations: OwnAttestations,
     /// Lease that the flush replaces.
     pub(super) held: HeldLease,
@@ -183,6 +190,7 @@ impl AttachedSpace {
             // The last one goes on until the new one has taken over.
             carries_areas: is_contributor || edits.holds_areas(workspace),
             is_contributor,
+            is_carried: is_carried(self.local.store(), workspace)?,
             workspace: workspace.clone(),
             config: self.config.clone(),
             grant: self.grant.clone(),
@@ -206,8 +214,11 @@ impl AttachedSpace {
     }
 
     /// The workspace whose snapshots carry the shared areas of this host: the first one that it
-    /// can flush.
+    /// can flush. A host that publishes in the shared slices needs none.
     pub(super) fn contributor(&self) -> Option<&WorkspaceName> {
+        if self.writes_shared() {
+            return None;
+        }
         let mut leases = self
             .leases
             .iter()
@@ -254,6 +265,7 @@ impl SpaceDaemon {
     ) -> Result<Blake3Digest> {
         self.lock_attached().await?.active_lease(workspace)?;
         let _flushing = self.flushes.begin(workspace);
+        self.publish_before_flush().await;
         let (keys, stop) = self.flushes.keys().await;
         let began = Instant::now();
         let flushed = tokio::select! {
@@ -265,8 +277,8 @@ impl SpaceDaemon {
         drop(keys);
         let attached = self.lock_attached().await;
         let Some(flushed) = flushed else {
-            let stopped = || SpaceError::Io(io::Error::other("the flush was stopped"));
-            return Err(attached.map_or_else(|refused| refused, |_| stopped()));
+            let stopped = super::stopped("the flush");
+            return Err(attached.map_or_else(|refused| refused, |_| stopped));
         };
         let has_failed = flushed.as_ref().map_or(true, |done| done.is_behind);
         self.flushes
@@ -450,15 +462,23 @@ impl SpaceDaemon {
         let seq = active.seq;
         let capture = job.vfs.begin_capture(&job.workspace, job.is_contributor)?;
         drop(attached);
-        let snapshot = SnapshotJob {
+        let files = Uploader {
             vfs: Arc::clone(&job.vfs),
             store: Arc::clone(&job.store),
             packlet_index: Arc::clone(&self.packlet_index),
+            keys: Arc::clone(&job.domain_keys),
+            ignore: job.ignore.clone(),
+            carry: Arc::clone(&job.carry),
+            uploads_all: false,
+            subject: Subject::Workspace(job.workspace.clone()),
+            guard: Arc::clone(&job.guard),
+        };
+        let snapshot = SnapshotJob {
+            files,
             content: Arc::clone(&self.content),
             signer: Arc::clone(&self.member_signer),
             grant: job.grant.clone(),
             access: job.known.clone(),
-            keys: Arc::clone(&job.domain_keys),
             space_id: job.config.space_id,
             held: job.held.lease().clone(),
             seq,
@@ -466,10 +486,6 @@ impl SpaceDaemon {
             known_roots: None,
             linked: self.linked_job(job, unrestored),
             host_endpoint: job.host_endpoint,
-            ignore: job.ignore.clone(),
-            carry: Arc::clone(&job.carry),
-            uploads_all: false,
-            guard: Arc::clone(&job.guard),
         };
         Ok(Some(Begun {
             start,
@@ -487,8 +503,9 @@ impl SpaceDaemon {
             tools: mounted_at.map(tools),
             reader: Arc::clone(&self.repo_reader),
             with_areas: job.carries_areas,
+            carries: job.is_carried,
             source: match unrestored {
-                Some(Unrestored::All) => LinkedSource::Previous,
+                Some(Unrestored::All | Unrestored::Areas) => LinkedSource::Previous,
                 _ => LinkedSource::Host,
             },
             // The lease can name a snapshot whose confirmation was cut off, and the one before that
@@ -629,6 +646,9 @@ impl SpaceDaemon {
                 // What the next holder changes is told from this.
                 let branches = encode_branches(&contributed.branches)?;
                 tx.put_meta(&bases_name(workspace), branches.as_bytes())?;
+                if job.is_carried && !contributed.carries {
+                    tx.put_meta(&carried_name(workspace), b"")?;
+                }
             }
             tx.update_edits(|edits| {
                 edits.confirm(workspace, commit.until_ns);

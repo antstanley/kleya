@@ -51,7 +51,7 @@ impl From<&InodeEntry> for SharedEntry {
 }
 
 impl SharedEntry {
-    const fn is_dir(&self) -> bool {
+    pub(super) const fn is_dir(&self) -> bool {
         matches!(self, Self::Dir { .. })
     }
 
@@ -66,7 +66,7 @@ impl SharedEntry {
 }
 
 /// Entries by path. Every directory on the way to an entry has an entry itself.
-type Tree = BTreeMap<String, SharedEntry>;
+pub(super) type Tree = BTreeMap<String, SharedEntry>;
 
 /// The three states of a merge.
 #[derive(Debug, Clone, Copy)]
@@ -123,9 +123,9 @@ impl PathMerge {
 
 /// Merge files path by path.
 ///
-/// A local change stands if the store still has what this host saw last, or nothing. Otherwise the
-/// stored version keeps the path, and a different local one moves to
-/// `<name>.conflict-<endpoint_short>`.
+/// A local change stands if the store still has what this host saw last. New content also stands if
+/// the store has nothing any more. Otherwise the stored version keeps the path, and different
+/// local content moves to `<name>.conflict-<endpoint_short>`.
 #[must_use]
 pub fn merge_paths(input: &PathMergeInput<'_>) -> PathMerge {
     debug_assert!(is_tree(input.local) && is_tree(input.stored));
@@ -166,7 +166,12 @@ fn unite<'a>(input: &PathMergeInput<'a>, result: &mut Tree) -> Vec<(&'a String, 
     for path in names {
         let (here, there) = (local.get(path), stored.get(path));
         let is_own = match (since(bases.get(path, there), here, there), here, there) {
-            (Since::Here, _, _) | (Since::Both, Some(_), None) => true,
+            (Since::Here, _, _) => true,
+            // Another mode or time is nothing to keep of a file that another host has moved away.
+            (Since::Both, Some(here), None) => {
+                let base = bases.get(path, None);
+                !base.is_some_and(|base| base.has_content_of(here))
+            }
             (Since::Both, Some(here), Some(there)) => {
                 if !here.has_content_of(there) {
                     displaced.push((path, here));
@@ -197,11 +202,11 @@ fn unite<'a>(input: &PathMergeInput<'a>, result: &mut Tree) -> Vec<(&'a String, 
     displaced
 }
 
-fn parents(path: &str) -> impl Iterator<Item = &str> {
+pub(super) fn parents(path: &str) -> impl Iterator<Item = &str> {
     path.match_indices('/').map(|(at, _)| &path[..at])
 }
 
-fn has_children(tree: &Tree, path: &str) -> bool {
+pub(super) fn has_children(tree: &Tree, path: &str) -> bool {
     let dir = format!("{path}/");
     let next = tree
         .range::<str, _>((Bound::Included(dir.as_str()), Bound::Unbounded))
@@ -210,34 +215,24 @@ fn has_children(tree: &Tree, path: &str) -> bool {
 }
 
 /// The first directory of `path` that is something else in `tree`.
-fn blocked_at<'p>(tree: &Tree, path: &'p str) -> Option<&'p str> {
+pub(super) fn blocked_at<'p>(tree: &Tree, path: &'p str) -> Option<&'p str> {
     parents(path).find(|dir| tree.get(*dir).is_some_and(|entry| !entry.is_dir()))
 }
 
-fn is_tree(tree: &Tree) -> bool {
+pub(super) fn is_tree(tree: &Tree) -> bool {
     let is_dir = |dir: &str| tree.get(dir).is_some_and(SharedEntry::is_dir);
     tree.keys().all(|path| parents(path).all(is_dir))
 }
 
-/// A path for the displaced file that hides no other one. If a stored file has the place of one of
-/// its directories, that directory gets the new name.
-fn conflict_path(
-    input: &PathMergeInput<'_>,
-    result: &Tree,
-    path: &str,
-    entry: &SharedEntry,
-) -> String {
-    let suffix = format!(".conflict-{}", input.endpoint.short_hex());
-    let (renamed, rest) = path.split_at(blocked_at(result, path).map_or(path.len(), str::len));
-    let (dir, name) = renamed
+/// Name number `number`, from 1, of a conflict copy of the file at `path` on the host `endpoint`.
+///
+/// A conflict copy that conflicts again gets the next number instead of another ending.
+#[must_use]
+pub fn conflict_name(path: &str, endpoint: &IrohEndpointId, number: usize) -> String {
+    let (dir, name) = path
         .rsplit_once('/')
-        .map_or(("", renamed), |(dir, name)| (dir, name));
-    let dir = if dir.is_empty() {
-        String::new()
-    } else {
-        format!("{dir}/")
-    };
-    // A conflict copy that conflicts again gets the next number.
+        .map_or(("", path), |(dir, name)| (dir, name));
+    let suffix = format!(".conflict-{}", endpoint.short_hex());
     let is_number = |text: &str| {
         text.is_empty()
             || text
@@ -248,6 +243,28 @@ fn conflict_path(
         .rsplit_once(&suffix)
         .filter(|(_, number)| is_number(number));
     let stem = numbered.map_or(name, |(stem, _)| stem);
+    let ending = if number <= 1 {
+        suffix
+    } else {
+        format!("{suffix}-{number}")
+    };
+    let name = fit(stem, &ending, FILE_NAME_BYTES_MAX);
+    if dir.is_empty() {
+        name
+    } else {
+        format!("{dir}/{name}")
+    }
+}
+
+/// A path for the displaced file that hides no other one. If a stored file has the place of one of
+/// its directories, that directory gets the new name.
+fn conflict_path(
+    input: &PathMergeInput<'_>,
+    result: &Tree,
+    path: &str,
+    entry: &SharedEntry,
+) -> String {
+    let (renamed, rest) = path.split_at(blocked_at(result, path).map_or(path.len(), str::len));
     let is_free = |copy: &String| {
         let holds = |tree: &Tree| tree.get(copy).map(|other| other.has_content_of(entry));
         let is_blocked = [result, input.local]
@@ -255,15 +272,8 @@ fn conflict_path(
             .any(|tree| blocked_at(tree, copy).is_some() || has_children(tree, copy));
         !is_blocked && holds(result) != Some(false) && holds(input.local) != Some(false)
     };
-    let candidate = |number: usize| {
-        let number = if number == 1 {
-            String::new()
-        } else {
-            format!("-{number}")
-        };
-        let name = fit(stem, &format!("{suffix}{number}"), FILE_NAME_BYTES_MAX);
-        format!("{dir}{name}{rest}")
-    };
+    let candidate =
+        |number: usize| format!("{}{rest}", conflict_name(renamed, input.endpoint, number));
     // Each number is refused only because of an entry that exists, so one of them is free.
     let last = result.len() + input.local.len() + 1;
     let free = (1..=last).map(candidate).find(is_free);

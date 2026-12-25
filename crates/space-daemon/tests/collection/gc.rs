@@ -8,7 +8,8 @@ use space_core::{
         GC_RETENTION_SECONDS, GIT_LOCK_RENEW_SECONDS, GIT_LOCK_TTL_SECONDS,
         RECORD_PUT_TIMEOUT_SECONDS, RECOVER_READS_MAX,
     },
-    model::QuarantineRecord,
+    model::{QuarantineRecord, SharedSlice},
+    shared::RootPosition,
 };
 use space_daemon::{limits::ACCESS_READ_TIMEOUT, service::error_code};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -267,13 +268,29 @@ async fn gc_stops_before_deleting() {
     let gone = Blake3Digest::hash(b"gone");
     let (root, id) = (&lab.auth.root, lab.auth.config.space_id);
     let (now, member) = (lab.clock.now_unix(), IrohEndpointId::from_bytes([1; 32]));
-    let slice = sign_slice_root(root, id, SliceKind::Coord, 1, gone, now, member, None).unwrap();
-    let (disk, keys, key) = (lab.disk.as_ref(), &lab.auth.keys, "roots/coord.sealed");
-    put_sealed(disk, keys, key, SLICE_ROOT_AAD, &slice, any)
+    let first = RootPosition::new(1, gone);
+    for slice in [SharedSlice::Coord, SharedSlice::UnionCas] {
+        let signed = sign_slice_root(root, id, slice.kind(), first.clone(), now, member, None);
+        let (disk, keys, key) = (lab.disk.as_ref(), &lab.auth.keys, slice.root_key());
+        put_sealed(
+            disk,
+            keys,
+            key,
+            SLICE_ROOT_AAD,
+            &signed.unwrap(),
+            any.clone(),
+        )
         .await
         .unwrap();
-    assert_stops(&lab, &s3_keys::snapshot(&gone), "missing root").await;
-    lab.delete(key).await;
+        let expected = match slice {
+            // Refs without the list of their objects.
+            SharedSlice::Coord => SharedSlice::UnionCas.root_key().to_owned(),
+            SharedSlice::UnionCas => s3_keys::snapshot(&gone),
+        };
+        assert_stops(&lab, &expected, "incomplete roots").await;
+    }
+    lab.delete(SharedSlice::Coord.root_key()).await;
+    lab.delete(SharedSlice::UnionCas.root_key()).await;
 
     // Whichever request fails, nothing is deleted before the scan is complete.
     let line = lab.line();
@@ -368,7 +385,7 @@ async fn gc_renews_its_lock_in_time() {
         line.before_each(move |request| {
             let clock = Arc::clone(&clock);
             async move {
-                if request.is(Op::Get, s3_keys::git_refs_snap()) {
+                if request.is(Op::List, "packlets/") {
                     clock.advance(seconds);
                     tokio::time::advance(Duration::from_secs(seconds)).await;
                 }
@@ -379,7 +396,7 @@ async fn gc_renews_its_lock_in_time() {
         // Afterwards it is written once more, to release it.
         let requests = line.requests();
         let mut later = requests.iter();
-        later.find(|request| request.is(Op::Get, s3_keys::git_refs_snap()));
+        later.find(|request| request.is(Op::List, "packlets/"));
         let puts = later.filter(|request| request.is(Op::Put, s3_keys::git_lock()));
         assert_eq!(puts.count(), 1 + usize::from(renewed), "{seconds} s");
     }
@@ -401,7 +418,7 @@ async fn gc_ends_with_its_grant() {
             let clock = Arc::clone(&clock);
             async move {
                 // The lock is due for renewal before anything is deleted.
-                if request.is(Op::Get, s3_keys::git_refs_snap()) {
+                if request.is(Op::List, "packlets/") {
                     clock.set(started + age);
                     tokio::time::advance(Duration::from_secs(GIT_LOCK_RENEW_SECONDS)).await;
                 }
@@ -632,7 +649,7 @@ async fn a_request_that_begins_late_does_not_put_off_the_renewal() {
             seen.lock().unwrap().push(tokio::time::Instant::now());
         }
         let wait = match request.op {
-            Op::Get if request.key == s3_keys::git_refs_snap() => GIT_LOCK_RENEW_SECONDS - 1,
+            Op::List if request.key == "snapshots/" => GIT_LOCK_RENEW_SECONDS - 1,
             Op::List if request.key == "packlets/" => GIT_LOCK_RENEW_SECONDS,
             _ => 0,
         };

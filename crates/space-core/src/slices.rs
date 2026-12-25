@@ -1,6 +1,9 @@
 //! Deterministic four-slice namespace router and `.spaceignore` matcher.
 
-use crate::model::{SliceKind, WorkspaceName};
+use crate::{
+    model::{SliceKind, WorkspaceName},
+    shared::{classify_repo_path, RepoPath},
+};
 
 /// Built-in default `.spaceignore` patterns routing build churn and local secrets to Slice 4.
 pub const DEFAULT_SPACEIGNORE_PATTERNS: [&str; 7] = [
@@ -23,24 +26,25 @@ pub enum SliceRoute {
     RootVirtual,
     /// Artifacts of the workspaces of other hosts, which nobody can change here.
     ContributionReadOnly,
-    /// Slice 1: append-only content-addressed objects or immutable published artifacts.
+    /// Slice 1: files that are named by their content, and artifacts.
     UnionCas {
-        /// `true` when under `artifacts/` (publish-once, read-only once committed).
+        /// `true` when under `artifacts/`.
         is_artifact: bool,
     },
-    /// Slice 2: coordinated metadata (`repo/.git/refs`, `op_heads`, `shared/`, `allowed_signers`).
+    /// Slice 2: refs and other names that hosts merge, and `shared/`.
     Coord {
-        /// `true` when path is virtual read-only `repo/.git/kleya-space/allowed_signers`.
-        read_only_virtual: bool,
-        /// `true` when creating `.lock` requires `refs/git_lock.sealed`.
-        requires_git_ref_lock: bool,
-        /// `true` when path is under `shared/` (fail-closed on offline exclusive claims).
+        /// `true` when path is under `shared/`, where the store decides who gets a name.
         is_shared: bool,
     },
     /// Slice 3: single-writer leased workspace checkout (`ws/<ws>/...` or `repo/.git/worktrees/<ws>/...`).
     LeasedWorkspace(WorkspaceName),
     /// Slice 4: host-local ignored scratch inside a leased workspace.
     LocalScratch(WorkspaceName),
+    /// Everything in `repo/.git/` and `repo/.jj/` that no slice holds, such as hooks, locks and
+    /// the index of `jj`. Every host has its own.
+    HostLocal,
+    /// The virtual `repo/.git/kleya-space/`, which nobody can change.
+    VirtualReadOnly,
     /// Read-only fenced recovery tree under `ws/.quarantine/...`.
     QuarantineReadOnly,
     /// Direct working-tree file creation inside `repo/` outside `.git/` and `.jj/` (`NFS3ERR_ACCES`).
@@ -57,10 +61,27 @@ impl SliceRoute {
             Self::LeasedWorkspace(_) => Some(SliceKind::LeasedWorkspace),
             Self::LocalScratch(_) => Some(SliceKind::LocalScratch),
             Self::RootVirtual
+            | Self::HostLocal
+            | Self::VirtualReadOnly
             | Self::QuarantineReadOnly
             | Self::ContributionReadOnly
             | Self::ForbiddenRepoRoot => None,
         }
+    }
+
+    /// Whether one file may have a name in both places. The files of the repository count as one
+    /// place, because Git gives a finished object its name with a link.
+    #[must_use]
+    pub fn allows_link_to(&self, other: &Self) -> bool {
+        let is_repository = |route: &Self| {
+            matches!(
+                route,
+                Self::HostLocal
+                    | Self::UnionCas { is_artifact: false }
+                    | Self::Coord { is_shared: false }
+            )
+        };
+        self == other || is_repository(self) && is_repository(other)
     }
 }
 
@@ -176,17 +197,6 @@ pub fn is_virtual_allowed_signers(rel_path: &str) -> bool {
     normalize_rel_path(rel_path) == VIRTUAL_ALLOWED_SIGNERS_PATH
 }
 
-/// Return `true` when creating a `.lock` file at `rel_path` requires acquiring `refs/git_lock.sealed`.
-#[must_use]
-pub fn is_git_ref_lock_path(rel_path: &str) -> bool {
-    let norm = normalize_rel_path(rel_path);
-    norm == "repo/.git/packed-refs.lock"
-        || (norm.starts_with("repo/.git/refs/")
-            && std::path::Path::new(&norm)
-                .extension()
-                .is_some_and(|ext| ext.eq_ignore_ascii_case("lock")))
-}
-
 /// Directory with the artifacts that other workspaces contribute, each below its name.
 pub const CONTRIBUTED_ARTIFACTS: &str = "artifacts/.ws";
 
@@ -214,11 +224,7 @@ pub fn route_path(rel_path: &str, ignore: &SpaceIgnore) -> SliceRoute {
 
     // `shared/` -> Slice 2 Coord (fail-closed exclusive claims)
     if norm == "shared" || norm.starts_with("shared/") {
-        return SliceRoute::Coord {
-            read_only_virtual: false,
-            requires_git_ref_lock: false,
-            is_shared: true,
-        };
+        return SliceRoute::Coord { is_shared: true };
     }
 
     // `ws/...`
@@ -236,67 +242,41 @@ pub fn route_path(rel_path: &str, ignore: &SpaceIgnore) -> SliceRoute {
         return SliceRoute::RootVirtual;
     }
 
-    // `repo/.git/...`
-    if let Some(git_rel) = norm.strip_prefix("repo/.git/") {
-        if git_rel == "objects" || git_rel.starts_with("objects/") {
-            return SliceRoute::UnionCas { is_artifact: false };
-        }
-        if let Some(wt_rest) = git_rel.strip_prefix("worktrees/") {
-            let ws_seg = wt_rest.split('/').next().unwrap_or("");
-            if let Ok(ws) = WorkspaceName::new(ws_seg) {
-                return SliceRoute::LeasedWorkspace(ws);
-            }
-            return SliceRoute::RootVirtual;
-        }
-        if git_rel == "worktrees" {
-            return SliceRoute::RootVirtual;
-        }
-        if git_rel == "kleya-space" || git_rel.starts_with("kleya-space/") {
-            return SliceRoute::Coord {
-                read_only_virtual: true,
-                requires_git_ref_lock: false,
-                is_shared: false,
-            };
-        }
-        let requires_git_ref_lock = is_git_ref_lock_path(&norm);
-        return SliceRoute::Coord {
-            read_only_virtual: false,
-            requires_git_ref_lock,
-            is_shared: false,
-        };
-    }
+    norm.strip_prefix("repo/")
+        .map_or(SliceRoute::RootVirtual, route_repo_path)
+}
 
-    // `repo/.jj/...`
-    if let Some(jj_rel) = norm.strip_prefix("repo/.jj/repo/") {
-        if jj_rel == "store"
-            || jj_rel.starts_with("store/")
-            || jj_rel == "op_store"
-            || jj_rel.starts_with("op_store/")
-            || jj_rel == "index"
-            || jj_rel.starts_with("index/")
-        {
-            return SliceRoute::UnionCas { is_artifact: false };
-        }
-        return SliceRoute::Coord {
-            read_only_virtual: false,
-            requires_git_ref_lock: false,
-            is_shared: false,
-        };
+/// Route a path below `repo/`. Only what is known to be safe and useful on every host is in a
+/// slice.
+fn route_repo_path(path: &str) -> SliceRoute {
+    if path == ".git/kleya-space" || path.starts_with(".git/kleya-space/") {
+        return SliceRoute::VirtualReadOnly;
     }
-    if norm.starts_with("repo/.jj/") {
-        return SliceRoute::Coord {
-            read_only_virtual: false,
-            requires_git_ref_lock: false,
-            is_shared: false,
-        };
+    if path == ".git/worktrees" {
+        return SliceRoute::RootVirtual;
     }
-
-    // Any other path under `repo/` is forbidden working-tree creation (`NFS3ERR_ACCES`).
-    if norm.starts_with("repo/") {
+    if let Some(worktree) = path.strip_prefix(".git/worktrees/") {
+        // Its locks and pointers are not stored either, but follow the same lease.
+        let workspace = worktree.split('/').next().unwrap_or_default();
+        let workspace = WorkspaceName::new(workspace);
+        return workspace.map_or(SliceRoute::RootVirtual, SliceRoute::LeasedWorkspace);
+    }
+    if !path.starts_with(".git/") && !path.starts_with(".jj/") {
         return SliceRoute::ForbiddenRepoRoot;
     }
-
-    SliceRoute::RootVirtual
+    match classify_repo_path(path) {
+        RepoPath::GitObject(_) | RepoPath::GitPack { .. } | RepoPath::JjObject => {
+            SliceRoute::UnionCas { is_artifact: false }
+        }
+        RepoPath::GitRef(_)
+        | RepoPath::PackedRefs
+        | RepoPath::GitConfig
+        | RepoPath::JjOperationHead(_)
+        | RepoPath::JjTableHead(_) => SliceRoute::Coord { is_shared: false },
+        RepoPath::Worktree { .. } | RepoPath::Pointer | RepoPath::HostLocal => {
+            SliceRoute::HostLocal
+        }
+    }
 }
 
 #[cfg(test)]
@@ -309,11 +289,11 @@ mod tests {
         let ws = WorkspaceName::new("agent-1").unwrap();
 
         assert_eq!(
-            route_path("repo/.git/objects/ab/cdef", &ignore),
+            route_path(&format!("repo/.git/objects/ab/{}", "c".repeat(38)), &ignore),
             SliceRoute::UnionCas { is_artifact: false }
         );
         assert_eq!(
-            route_path("repo/.jj/repo/store/git_target", &ignore),
+            route_path("repo/.jj/repo/store/type", &ignore),
             SliceRoute::UnionCas { is_artifact: false }
         );
         assert_eq!(
@@ -333,28 +313,16 @@ mod tests {
             SliceRoute::UnionCas { is_artifact: true }
         );
         assert_eq!(
-            route_path("repo/.git/refs/heads/main.lock", &ignore),
-            SliceRoute::Coord {
-                read_only_virtual: false,
-                requires_git_ref_lock: true,
-                is_shared: false,
-            }
+            route_path("repo/.git/refs/heads/main", &ignore),
+            SliceRoute::Coord { is_shared: false }
         );
         assert_eq!(
             route_path("repo/.git/kleya-space/allowed_signers", &ignore),
-            SliceRoute::Coord {
-                read_only_virtual: true,
-                requires_git_ref_lock: false,
-                is_shared: false,
-            }
+            SliceRoute::VirtualReadOnly
         );
         assert_eq!(
             route_path("shared/tasks/claim-1", &ignore),
-            SliceRoute::Coord {
-                read_only_virtual: false,
-                requires_git_ref_lock: false,
-                is_shared: true,
-            }
+            SliceRoute::Coord { is_shared: true }
         );
         assert_eq!(
             route_path("ws/agent-1/src/lib.rs", &ignore),
@@ -384,5 +352,60 @@ mod tests {
             route_path("repo/README.md", &ignore),
             SliceRoute::ForbiddenRepoRoot
         );
+    }
+
+    #[test]
+    fn what_no_slice_holds_stays_on_the_host() {
+        let ignore = SpaceIgnore::with_defaults();
+        for local in [
+            "repo/.git/hooks/pre-commit",
+            "repo/.git/info/exclude",
+            "repo/.git/config.lock",
+            "repo/.git/refs/stash",
+            "repo/.git/refs/heads/main.lock",
+            "repo/.git/refs/remotes/space/agent-1/main",
+            "repo/.git/logs/HEAD",
+            "repo/.git/objects/info/alternates",
+            "repo/.git/objects/ab/tmp_obj_x",
+            "repo/.git/objects/pack/multi-pack-index",
+            "repo/.jj/repo/store/git_target",
+            "repo/.jj/repo/index/segments/0",
+            "repo/.jj/repo/op_heads/heads/lock",
+            "repo/.git/anything-new",
+        ] {
+            assert_eq!(route_path(local, &ignore), SliceRoute::HostLocal, "{local}");
+        }
+        for (shared, route) in [
+            ("repo/.git/HEAD", SliceRoute::Coord { is_shared: false }),
+            ("repo/.git/config", SliceRoute::Coord { is_shared: false }),
+            (
+                "repo/.git/packed-refs",
+                SliceRoute::Coord { is_shared: false },
+            ),
+            (
+                "repo/.jj/repo/index/type",
+                SliceRoute::UnionCas { is_artifact: false },
+            ),
+        ] {
+            assert_eq!(route_path(shared, &ignore), route, "{shared}");
+        }
+    }
+
+    #[test]
+    fn a_file_keeps_to_one_place() {
+        let ignore = SpaceIgnore::with_defaults();
+        let route = |path: &str| route_path(path, &ignore);
+        let object = route(&format!("repo/.git/objects/ab/{}", "c".repeat(38)));
+        assert!(route("repo/.git/objects/ab/tmp_obj_x").allows_link_to(&object));
+        assert!(route("shared/a").allows_link_to(&route("shared/b")));
+        for (from, to) in [
+            ("shared/a", "artifacts/a"),
+            ("shared/a", "repo/.git/config"),
+            ("ws/a/x", "ws/b/x"),
+            ("ws/a/x", "ws/a/target/x"),
+            ("artifacts/a", "repo/.git/objects/x"),
+        ] {
+            assert!(!route(from).allows_link_to(&route(to)), "{from} {to}");
+        }
     }
 }

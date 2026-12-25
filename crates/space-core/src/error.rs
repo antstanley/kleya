@@ -2,7 +2,7 @@
 
 use crate::{
     limits::RECORD_TIME_SKEW_SECONDS,
-    model::{KeyId, LeaseMark, SpaceName, WorkspaceName},
+    model::{KeyId, LeaseMark, NamedRootMark, RootMark, SharedSlice, SpaceName, WorkspaceName},
 };
 use serde::{Deserialize, Serialize};
 
@@ -226,6 +226,24 @@ pub enum SpaceError {
         mark: Box<LeaseMark>,
     },
 
+    /// The stored root of a shared slice is missing, or older than one this host has already
+    /// accepted.
+    #[error(
+        "the stored root of '{}' {}; mount the Space on a host that has the shared data and full \
+         access, which repairs it, or run `kleya space recover {space} --shared --mark {mark}` on \
+         a machine with the root key",
+        .mark.slice,
+        describe_rollback(.found.as_deref())
+    )]
+    RootRolledBack {
+        /// Space handle, needed to print a command that can be run as it stands.
+        space: SpaceName,
+        /// Mark of the stored root (`None` when there is no root).
+        found: Option<Box<RootMark>>,
+        /// Newest root this host has accepted, with its slice.
+        mark: Box<NamedRootMark>,
+    },
+
     /// Another host has taken the workspace with a higher epoch.
     #[error(
         "workspace '{workspace}' lease fenced (local epoch {local_epoch}, remote epoch {remote_epoch})"
@@ -311,6 +329,17 @@ pub enum SpaceError {
         reason: String,
     },
 
+    /// A publication could not write a root whose content is certain to be stored.
+    ///
+    /// Local data is kept and the next publication uploads it again.
+    #[error("publication of '{slice}' is incomplete, local changes are kept: {reason}")]
+    PublicationIncomplete {
+        /// Slice that was to be published.
+        slice: SharedSlice,
+        /// What could not be read, stored or confirmed.
+        reason: String,
+    },
+
     /// Garbage collection stopped because it could not tell what is still referenced.
     #[error("garbage collection stopped after deleting {deleted} objects: {reason}")]
     GcStopped {
@@ -325,7 +354,7 @@ pub enum SpaceError {
     Io(#[from] std::io::Error),
 }
 
-fn describe_rollback(found: Option<&LeaseMark>) -> String {
+fn describe_rollback(found: Option<&impl std::fmt::Display>) -> String {
     found.map_or_else(
         || "is missing, although this host has accepted one".to_owned(),
         |found| format!("({found}) does not follow the newest one this host has accepted"),
@@ -358,7 +387,8 @@ impl SpaceError {
             | Self::AccessRecordRejected { .. }
             | Self::KeysNotDelivered { .. }
             | Self::RecordTimeRejected { .. }
-            | Self::LeaseRolledBack { .. } => SpaceExitCode::ConfigInvalid,
+            | Self::LeaseRolledBack { .. }
+            | Self::RootRolledBack { .. } => SpaceExitCode::ConfigInvalid,
             Self::NotFound { .. } => SpaceExitCode::NotFound,
             Self::Crypto { .. } | Self::SignatureInvalid { .. } | Self::UnknownKeyId { .. } => {
                 SpaceExitCode::KeyOrSignature
@@ -372,6 +402,7 @@ impl SpaceError {
             | Self::Compression { .. }
             | Self::IntegrityMismatch { .. }
             | Self::FlushIncomplete { .. }
+            | Self::PublicationIncomplete { .. }
             | Self::GcStopped { .. }
             | Self::AccessChanged
             | Self::Io(_) => SpaceExitCode::Io,
@@ -492,5 +523,32 @@ mod tests {
             );
             assert!(err.to_string().contains(&command), "{err}");
         }
+    }
+
+    #[test]
+    fn a_refused_root_exits_2_and_names_the_repair() {
+        let mark = RootMark {
+            seq: 4,
+            updated_at: 1_700_000_000,
+            root_snapshot: crate::model::Blake3Digest::from_bytes([0xab; 32]),
+        };
+        let slice = SharedSlice::Coord;
+        for found in [None, Some(Box::new(RootMark { seq: 3, ..mark }))] {
+            let err = SpaceError::RootRolledBack {
+                space: SpaceName::new("team").unwrap(),
+                found,
+                mark: Box::new(NamedRootMark { slice, mark }),
+            };
+            assert_eq!(err.exit_code().code(), 2);
+            let digest = "ab".repeat(32);
+            let command = format!("recover team --shared --mark coord:4:1700000000:{digest}`");
+            assert!(err.to_string().contains(&command), "{err}");
+        }
+        let incomplete = SpaceError::PublicationIncomplete {
+            slice: SharedSlice::UnionCas,
+            reason: "too slow".into(),
+        };
+        assert_eq!(incomplete.exit_code().code(), 74);
+        assert!(incomplete.to_string().contains("'union-cas'"));
     }
 }

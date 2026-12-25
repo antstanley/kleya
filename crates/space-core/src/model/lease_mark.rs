@@ -65,7 +65,7 @@ fn invalid(reason: &str) -> SpaceError {
 }
 
 /// Parse a decimal integer without a sign, spaces or leading zeros.
-fn parse_decimal(field: &str) -> Result<u64> {
+pub(super) fn parse_decimal(field: &str) -> Result<u64> {
     let digits_only = !field.is_empty() && field.bytes().all(|b| b.is_ascii_digit());
     let padded = field.len() > 1 && field.starts_with('0');
     if !digits_only || padded {
