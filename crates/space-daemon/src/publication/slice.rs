@@ -16,7 +16,7 @@ use crate::{
     lease_marks::LeaseMarksFile,
     mesh::Mesh,
     snapshot_build::{store_chunks, Subject, UploadProgress, Uploader},
-    snapshot_sync::{fetch_named, SnapshotSource},
+    snapshot_sync::fetch_named,
 };
 use serde::{de::DeserializeOwned, Serialize};
 use space_core::{
@@ -365,9 +365,7 @@ impl SliceJob {
 
     pub(super) async fn fetch(&self, named: &NamedSnapshot) -> Result<SnapshotBundle> {
         let authority = self.authority();
-        let store = self.store.as_ref();
-        let source = SnapshotSource::with_peers(&self.mesh, &self.content, store).await;
-        fetch_named(&source, &authority, named).await
+        fetch_named(&self.content, self.store.as_ref(), &authority, named).await
     }
 
     /// Run `work` on a thread that may wait for the disk.
