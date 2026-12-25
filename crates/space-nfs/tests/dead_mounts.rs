@@ -302,7 +302,10 @@ async fn only_a_dead_mount_of_the_space_is_removed_by_force() {
     let refused = refused.unwrap_err().to_string();
     assert!(refused.contains("still answers"), "{refused}");
     // Another program can have the port of a server that is gone, and only the user can tell.
-    let command = format!("umount -f -l '{}'", served.mountpoint.display());
+    // The mount table of macOS has the path without symbolic links.
+    let mountpoint = served.mountpoint.clone();
+    let mountpoint = blocking(move || mountpoint.canonicalize().unwrap()).await;
+    let command = format!("umount -f -l '{}'", mountpoint.display());
     let command = command.replace(" -l", if cfg!(target_os = "linux") { " -l" } else { "" });
     assert!(refused.ends_with(&command), "{refused}");
     // Mounts of another Space or server are not what is asked for, which is therefore gone.
